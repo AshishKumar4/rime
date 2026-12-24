@@ -34,7 +34,7 @@ use crate::codegen::ir::{
     encode_tcgen05_smem_desc, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::prefetch::{
-    Copies, StepRing, emit_shared_ring, insert_tmem_free, with_ring_registers,
+    Copies, StepRing, Walk, emit_shared_ring, emit_shared_ring_walks, insert_tmem_free, with_ring_registers,
 };
 use crate::codegen::tma::{
     emit_smem_ld_addr, emit_tma_swizzle, emit_tma_tile_atoms, tma_atom_bytes, tma_atom_subtile_offset,
@@ -445,10 +445,12 @@ fn emit_tile_tma(
 /// slots; the suffix keeps its labels apart.
 type CopyTile<'c> = &'c dyn Fn(&mut Vec<String>, [&str; 2], &str);
 
-/// Runs `step` for each query tile, on a ring of `spec.stages` slots at `q_off` that each hold a query tile
-/// (`%r_q_addr`) and its output gradient (`%r_do_addr`). `step` finds the tile's first token in `%r_q` and
-/// its head in `%r_bid_bh`. The key tile, loaded before with the barrier or copy group ahead of the ring's,
-/// has arrived when the first step runs and when the ring ends. Without `copy` TMA loads the tiles.
+/// Runs each walk's step for each query tile, the walks one after another (`walks`, each with what it does once its tiles
+/// are through), on a ring of `spec.stages` slots at `q_off` that each hold a query tile (`%r_q_addr`) and its output
+/// gradient (`%r_do_addr`), which loads a walk's first tiles while the last of the walk before it still run. A step finds
+/// the tile's first token in `%r_q` and its head in `%r_bid_bh`. The key tile, loaded before with the barrier or copy
+/// group ahead of the ring's, has arrived when the first step runs and when the ring ends. Without `copy` TMA loads the
+/// tiles.
 #[allow(clippy::too_many_arguments)]
 fn emit_query_ring(
     body: &mut Vec<String>,
@@ -456,7 +458,7 @@ fn emit_query_ring(
     (q_off, q_bars_off): (u32, u32),
     (threads, slots_off): (u32, u32),
     copy: Option<CopyTile<'_>>,
-    step: &dyn Fn(&mut Vec<String>),
+    walks: &[Walk<'_>],
 ) {
     let uses_tma = copy.is_none();
     let (slot_bytes, do_bytes) = query_slots(spec);
@@ -475,12 +477,17 @@ fn emit_query_ring(
         body.push("mov.pred %p_t0, %p_w0;".into());
         body.push(format!("add.u32 %r_q_bars, %r_smem32, {q_bars_off};"));
     }
+    // Walks after the first take the ring's steps on, each tile's again (`%r_wtile` of a step, `%r_wtile_l` of a load).
+    let walked = walks.len() > 1;
+    if walked {
+        body.push(format!("mul.lo.u32 %r_walk_steps, %r_tiles, {};", walks.len()));
+    }
     let ring = StepRing {
         stages: spec.stages,
         stage_stride: slot_bytes + do_bytes,
-        steps: "%r_tiles",
+        steps: if walked { "%r_walk_steps" } else { "%r_tiles" },
         smem: "%r_q_slots",
-        refills: spec.most_tiles() > spec.stages,
+        refills: walked || spec.most_tiles() > spec.stages,
     };
     let copies = if uses_tma {
         Copies::Tma { bars: "%r_q_bars", bar: "%r_q_bar" }
@@ -489,6 +496,12 @@ fn emit_query_ring(
     };
     let load = |body: &mut Vec<String>, tile: &str, suffix: &str| {
         let slots = ["%r_sbase", "%r_load_do"];
+        let tile = if walked {
+            body.push(format!("rem.u32 %r_wtile_l, {tile}, %r_tiles;"));
+            "%r_wtile_l"
+        } else {
+            tile
+        };
         body.push(format!("add.u32 %r_load_do, %r_sbase, {slot_bytes};"));
         match copy {
             None => emit_tile_tma(body, spec, tile, slots, "%r_q_bar"),
@@ -508,10 +521,29 @@ fn emit_query_ring(
         }
         body.push("mov.u32 %r_q_addr, %r_sbase;".into());
         body.push(format!("add.u32 %r_do_addr, %r_sbase, {slot_bytes};"));
-        emit_tile_origin(body, spec, "%r_kidx", ("%r_q", "%r_bid_bh", "%r_q_head"));
-        step(body);
+        if walked {
+            body.push("rem.u32 %r_wtile, %r_kidx, %r_tiles;".into());
+        }
+        emit_tile_origin(body, spec, if walked { "%r_wtile" } else { "%r_kidx" }, ("%r_q", "%r_bid_bh", "%r_q_head"));
     };
-    emit_shared_ring(body, ring, copies, "L_BWD_EPILOGUE", &load, &tile, &|_| {});
+    if let [(step, _)] = walks {
+        emit_shared_ring(body, ring, copies, "L_BWD_EPILOGUE", &load, &|body| {
+            tile(body);
+            step(body);
+        }, &|_| {});
+    } else {
+        let steps: Vec<Box<dyn Fn(&mut Vec<String>) + '_>> = walks
+            .iter()
+            .map(|&(step, _)| -> Box<dyn Fn(&mut Vec<String>) + '_> {
+                Box::new(move |body: &mut Vec<String>| {
+                    tile(body);
+                    step(body);
+                })
+            })
+            .collect();
+        let each: Vec<Walk<'_>> = steps.iter().zip(walks).map(|(step, &(_, done))| (&**step as &dyn Fn(&mut Vec<String>), done)).collect();
+        emit_shared_ring_walks(body, ring, copies, "%r_tiles", &load, &each);
+    }
     body.push("L_BWD_EPILOGUE:".into());
     // Without a query tile nothing waited for the key tile, which still lands in this CTA.
     await_keys(body, "LAST");
@@ -2325,9 +2357,8 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
 
     let kv_bar_off = 0u32;
     let q_bars_off = 64u32;
-    // 8 bytes a warp for the spans' reach, then the barriers of a second walk's ring (`hopper_passes`).
+    // 8 bytes a warp for the spans' reach.
     let slots_off = q_bars_off + 8 * spec.stages;
-    let keys_bars_off = slots_off + 8 * (threads / 32);
     let k_off = 1024u32;
     let v_off = k_off + align_up(raw_k_tile, 1024);
     let q_off = v_off + align_up(raw_v_tile, 1024);
@@ -2400,10 +2431,8 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {kv_bar_off}], 1;"),
     ]);
     let passes = hopper_passes(spec);
-    for bars in if passes.len() > 1 { vec![q_bars_off, keys_bars_off] } else { vec![q_bars_off] } {
-        for stage in 0..spec.stages {
-            body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], 1;", bars + stage * 8));
-        }
+    for stage in 0..spec.stages {
+        body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], 1;", q_bars_off + stage * 8));
     }
     body.extend([
         "fence.proxy.async.shared::cta;".into(),
@@ -2530,25 +2559,30 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         });
         emit_turn_end(body, spec, &format!("%r_smem32 + {slots_off}"), threads, "HP");
     };
-    for (walk, &pass) in passes.iter().enumerate() {
-        let start = body.len();
-        if pass.keys() {
-            zero(&mut body, "%f_dk", d_regs);
-        }
-        // The second walk's ring has barriers of its own, whose phases begin with it.
-        let bars_off = if pass == Pass::Keys { keys_bars_off } else { q_bars_off };
-        emit_query_ring(&mut body, spec, (q_off, bars_off), (threads, slots_off), None, &|body| step(body, pass));
-        let (dk, dv): (&ColumnParts, &ColumnParts) = match pass {
-            Pass::Whole => (&d_parts, &v_parts),
-            Pass::Values => (&[], &v_parts),
-            Pass::Keys => (&d_parts, &[]),
-        };
-        emit_two_row_gradient_writes(&mut body, spec, grid, (dk, dv), if pass == Pass::Values { "L_HPV" } else { "L_HP" });
-        // Each walk but the last renames its labels: the next emits them again.
-        if walk + 1 < passes.len() {
-            relabel(&mut body[start..], "_VALUES");
-        }
-    }
+    // The walks of the query tiles (`hopper_passes`): every gradient in one, or the values' and then the keys' and the
+    // queries', one ring loading the second walk's first tiles while the first's last run. The first walk renames the
+    // labels its steps emit, which the second emits again; once through, it writes `dV`, and the keys' accumulators start.
+    let whole = |body: &mut Vec<String>| step(body, Pass::Whole);
+    let values = |body: &mut Vec<String>| {
+        let mut walk = Vec::new();
+        step(&mut walk, Pass::Values);
+        relabel(&mut walk, "_VALUES");
+        body.extend(walk);
+    };
+    let keys = |body: &mut Vec<String>| step(body, Pass::Keys);
+    let values_done = |body: &mut Vec<String>| {
+        emit_two_row_gradient_writes(body, spec, grid, (&[], &v_parts), "L_HPV");
+        zero(body, "%f_dk", d_regs);
+    };
+    let walks: Vec<Walk<'_>> = if passes.len() > 1 {
+        vec![(&values, &values_done), (&keys, &|_| {})]
+    } else {
+        zero(&mut body, "%f_dk", d_regs);
+        vec![(&whole, &|_| {})]
+    };
+    emit_query_ring(&mut body, spec, (q_off, q_bars_off), (threads, slots_off), None, &walks);
+    let dv: &ColumnParts = if passes.len() > 1 { &[] } else { &v_parts };
+    emit_two_row_gradient_writes(&mut body, spec, grid, (&d_parts, dv), "L_HP");
     if spec.uses_pdl {
         body.push("bar.sync 0;".into());
         body.push("griddepcontrol.launch_dependents;".into());
@@ -2667,9 +2701,18 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                     "%f_ds_val",
                 ],
             ),
-        ], grid_registers().to_vec()]
+        ], grid_registers().to_vec(), walk_registers(passes)]
         .concat()),
         body: body.into(),
+    }
+}
+
+/// The registers of a query ring walked more than once (`emit_query_ring`): none of one walk.
+fn walk_registers(passes: &[Pass]) -> Vec<PtxRegDecl> {
+    if passes.len() > 1 {
+        vec![PtxRegDecl::named(PtxType::U32, &["%r_walk_end", "%r_walk_steps", "%r_wtile", "%r_wtile_l"])]
+    } else {
+        Vec::new()
     }
 }
 
@@ -3303,7 +3346,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         }
     };
     let copy: Option<CopyTile<'_>> = if uses_tma { None } else { Some(&copy) };
-    emit_query_ring(&mut body, spec, (q_off, q_bars_off), (threads_per_block, slots_off), copy, &step);
+    emit_query_ring(&mut body, spec, (q_off, q_bars_off), (threads_per_block, slots_off), copy, &[(&step, &|_| {})]);
     emit_two_row_gradient_writes(&mut body, spec, grid, (&d_parts, &v_parts), "L_MS");
     if spec.uses_pdl {
         body.push("bar.sync 0;".into());

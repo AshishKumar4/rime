@@ -400,6 +400,53 @@ pub(crate) fn emit_shared_ring(
     body.push("bra L_K_LOOP;".into());
 }
 
+/// What a walk of an [`emit_shared_ring_walks`] does: its step, as in [`emit_shared_ring`], and what it does once its
+/// steps are through.
+pub(crate) type Walk<'e> = (&'e dyn Fn(&mut Vec<String>), &'e dyn Fn(&mut Vec<String>));
+
+/// Emits step loops that all threads run one after another over one ring, of `each` steps apiece (a register): walk `w`
+/// (`walks[w]`) takes steps `w·each..(w+1)·each` of the ring's `steps`, which loads the next walk's first steps while the
+/// last of a walk still multiply, so that no stage idles between walks. Each step behaves as [`emit_shared_ring`]'s; past
+/// the last walk the threads go on.
+pub(crate) fn emit_shared_ring_walks(
+    body: &mut Vec<String>,
+    ring: StepRing<'_>,
+    copies: Copies<'_>,
+    each: &str,
+    load: EmitLoad<'_>,
+    walks: &[Walk<'_>],
+) {
+    ring.emit_prefill(body, copies, load);
+    let crosses = match copies {
+        Copies::Tma { .. } => true,
+        Copies::CpAsync { tensor_cores } => tensor_cores,
+    };
+    for (w, (step, done)) in walks.iter().enumerate() {
+        body.push(format!("mul.lo.u32 %r_walk_end, {each}, {};", w + 1));
+        body.push(format!("L_K_LOOP_W{w}:"));
+        body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_walk_end;".into());
+        body.push(format!("@%p_kdone bra L_WALKED_{w};"));
+        ring.emit_stage(body, copies);
+        match copies {
+            Copies::Tma { bar, .. } => emit_spin(body, &format!("L_SPIN_LOADED_W{w}"), bar, "%r_par"),
+            Copies::CpAsync { tensor_cores } => {
+                body.push(format!("cp.async.wait_group {};", pending_groups(ring.stages - 1)));
+                if tensor_cores {
+                    body.push("fence.proxy.async.shared::cta;".into());
+                }
+                body.push("bar.sync 0;".into());
+            }
+        }
+        step(body);
+        emit_slot_release(body, crosses);
+        ring.emit_load(body, copies, load, &format!("NEXT_W{w}"));
+        ring.emit_next_step(body);
+        body.push(format!("bra L_K_LOOP_W{w};"));
+        body.push(format!("L_WALKED_{w}:"));
+        done(body);
+    }
+}
+
 /// Registers with the addresses of the barriers an [`emit_overlapped_ring`]'s products complete. `%r_turn` holds the
 /// phase of both; it is 0 once they are initialized, and a kernel that runs the loop again leaves it alone.
 #[derive(Debug, Clone, Copy)]
