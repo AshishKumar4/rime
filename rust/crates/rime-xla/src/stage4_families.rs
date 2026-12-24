@@ -1649,19 +1649,17 @@ fn build_family_plan(
                                 kv_splits: 1,
                                 packed_heads: 1,
                             };
-                            plan_attention_with_facts(&spec, facts).map(|_| ()).map_err(|err| match err {
-                                EmitError::Plan(p) => p,
-                                EmitError::Internal(_) => {
-                                    rime_ptx::codegen::attention::AttentionPlanError::TileUnsupportedOnFamily
-                                }
-                            })
+                            plan_attention_with_facts(&spec, facts).map(|_| ())
                         },
                     ) {
                         Ok(p) => p,
-                        Err(err) => {
+                        Err(EmitError::Plan(err)) => {
                             return Ok(Err(format!(
                                 "Stage 4 prefill attention planner declined: {err:?}"
                             )));
+                        }
+                        Err(internal) => {
+                            return Err(emission_failure(COMPOSITE_ATTENTION, internal));
                         }
                     };
                     (
