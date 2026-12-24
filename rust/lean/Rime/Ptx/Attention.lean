@@ -3826,7 +3826,7 @@ private theorem pick_prefill_staged_spec
       have hno : deltaOfOutput is_bwd req.makes = false := hring.symm
       by_cases h : req.requested_stages > 0#u32
       · rw [ite_eq_left h, WP.spec_ok]
-        have h1 : 1 ≤ req.requested_stages.val := by scalar_tac
+        have h1 : 1 ≤ req.requested_stages.val := by clear hno hring; scalar_tac
         exact ⟨rfl, h1, fun hd => absurd (hno.symm.trans hd) (by decide)⟩
       · rw [ite_eq_right h]
         step as ⟨s, h1, h3⟩
