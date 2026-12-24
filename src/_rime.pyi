@@ -2975,6 +2975,7 @@ def codegen_emit_recurrence_chunk_fwd_ptx(
     uses_pdl: bool = False,
     requested_chunk_size: int = 0,
     requested_value_block: int = 0,
+    key_heads: int | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_row_chain_ptx(
     target_sm: str,

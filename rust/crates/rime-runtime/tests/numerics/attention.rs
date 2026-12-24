@@ -3,7 +3,7 @@
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, AttentionScheduleKind,
-    AttentionSurface, Bias, Carried, DecodeMergeSpec, Dropout, FlashDecodeSpec, Gate, GateAct, KeyCache, KeySpans, Pages,
+    AttentionSurface, Bias, Carried, DecodeMergeSpec, Dropout, FlashDecodeSpec, CodeKind, CodeScales, Codes, Gate, GateAct, KeyCache, KeySpans, Pages,
     QsaAttentionSpec, QueryPrologue, Rope, RopePullback, Rounds, Sinks, derive_attention_plan, emit_attention_ptx, emit_decode_merge_ptx,
     emit_flash_decode_direct_ptx,
     emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx, emit_qsa_attention_fwd_ptx,
@@ -237,6 +237,7 @@ fn request(kind: AttentionScheduleKind, queries: usize, heads: usize) -> Attenti
         requested_stages: 0,
         requested_splits: 0,
         keeps_probabilities: false,
+        staged_key_bytes: 0,
     }
 }
 
@@ -1182,6 +1183,7 @@ fn decoding_reads_every_cache_on_the_forward() {
         carried: Option<Carried>,
         splits: u32,
         values_in_key: bool,
+        codes: Option<Codes>,
     }
     let base = Case {
         what: "",
@@ -1195,7 +1197,13 @@ fn decoding_reads_every_cache_on_the_forward() {
         carried: None,
         splits: 1,
         values_in_key: false,
+        codes: None,
     };
+    let (s8_token, e4m3_blocks, e5m2_token) = (
+        Codes { kind: CodeKind::S8, scales: CodeScales::Token },
+        Codes { kind: CodeKind::E4m3, scales: CodeScales::Block32 },
+        Codes { kind: CodeKind::E5m2, scales: CodeScales::Token },
+    );
     let cases = [
         Case { what: "own rows", causal: true, ..base },
         Case {
@@ -1219,6 +1227,20 @@ fn decoding_reads_every_cache_on_the_forward() {
         },
         Case { what: "pages of 16, split", queries: 2, pages: Some(Pages { size: 16, head_major: false }), kv_lens: [100, 192], causal: true, splits: 2, ..base },
         Case { what: "pages of 1", pages: Some(Pages { size: 1, head_major: true }), kv_lens: [37, 190], values_in_key: true, ..base },
+        // Caches of codes: `int8` pages of 16 with each token's scales and sinks; `e4m3` own rows with scales of each 32
+        // columns, split; `e5m2` token-major pages of 64 with each token's scales; `int8` pages of one key holding the
+        // values.
+        Case { what: "int8 pages of 16", pages: Some(Pages { size: 16, head_major: true }), sinks: Some(Sinks::Head), codes: Some(s8_token), ..base },
+        Case { what: "e4m3 rows by blocks, split", queries: 2, causal: true, splits: 2, codes: Some(e4m3_blocks), ..base },
+        Case { what: "e5m2 pages of 64 by tokens", pages: Some(Pages { size: 64, head_major: false }), codes: Some(e5m2_token), ..base },
+        Case {
+            what: "int8 pages of 1 in the keys",
+            pages: Some(Pages { size: 1, head_major: true }),
+            kv_lens: [37, 190],
+            values_in_key: true,
+            codes: Some(s8_token),
+            ..base
+        },
     ];
     let (gpu, mut stream, target_sm) = device();
     let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
@@ -1229,7 +1251,50 @@ fn decoding_reads_every_cache_on_the_forward() {
         let dv = if case.values_in_key { d / 2 } else { d };
         let call = Call { layout: AttentionLayout::Bshd, batch: B, heads: HQ, kv_heads: HKV, queries: t, keys: CAP, width: d, value_width: dv };
         let q = filled(B * t * HQ * d, 3);
-        let (k, v) = (filled(B * CAP * HKV * d, 7), filled(B * CAP * HKV * dv, 11));
+        // A cache of codes: each key's and value's codes and scales (`[B, CAP, HKV]` and their columns, or blocks of 32),
+        // and what the kernel takes them to, each code times its scale rounded to BF16, which the reference reads.
+        let coded = |seed: usize, width: usize| -> (Vec<u8>, Vec<f32>, Vec<f32>) {
+            let codes = case.codes.expect("coded cases");
+            let bytes: Vec<u8> = (0..B * CAP * HKV * width)
+                .map(|i| match codes.kind {
+                    CodeKind::S8 => ((i * 29 + seed) % 255) as u8,
+                    // Every finite `e4m3` but NaN's two.
+                    CodeKind::E4m3 => ((i * 31 + seed) % 126) as u8 | if (i + seed).is_multiple_of(3) { 0x80 } else { 0 },
+                    // `e5m2`s of exponents up to 18 (to 14), subnormals among them.
+                    CodeKind::E5m2 => ((i * 37 + seed) % 76) as u8 | if (i + seed).is_multiple_of(3) { 0x80 } else { 0 },
+                })
+                .collect();
+            let per = match codes.scales {
+                CodeScales::Token => 1,
+                CodeScales::Block32 => width / 32,
+            };
+            let scales: Vec<f32> = (0..B * CAP * HKV * per)
+                .map(|i| match codes.scales {
+                    CodeScales::Token => (1 + (i * 7 + seed) % 5) as f32 / 64.0,
+                    CodeScales::Block32 => f32::from_bits(((124 + (i * 3 + seed) % 6) as u32) << 23),
+                })
+                .collect();
+            let values = bytes
+                .iter()
+                .enumerate()
+                .map(|(i, &byte)| {
+                    let code = match codes.kind {
+                        CodeKind::S8 => f64::from(byte as i8),
+                        CodeKind::E4m3 => e4m3_value(byte),
+                        CodeKind::E5m2 => e5m2_value(byte),
+                    };
+                    let scale = f64::from(scales[i / width * per + i % width / (width / per)]);
+                    bf16(f64::from((code * scale) as f32)) as f32
+                })
+                .collect();
+            (bytes, scales, values)
+        };
+        let (k_coded, v_coded) = match case.codes {
+            Some(_) => (Some(coded(7, d)), (!case.values_in_key).then(|| coded(11, dv))),
+            None => (None, None),
+        };
+        let k = k_coded.as_ref().map_or_else(|| filled(B * CAP * HKV * d, 7), |coded| coded.2.clone());
+        let v = v_coded.as_ref().map_or_else(|| filled(B * CAP * HKV * dv, 11), |coded| coded.2.clone());
         // Each query's keys: its row's, past its spans' start (and to their end), up to its place among them.
         let kv_lens = case.kv_lens;
         let starts: Vec<i32> = (0..B * t).map(|at| (at * 5 % 9) as i32).collect();
@@ -1283,14 +1348,21 @@ fn decoding_reads_every_cache_on_the_forward() {
         let (_, out, sums) = reference.forward(&wide(&q), &k_wide);
 
         // The cache as the call lays it: its rows, rows the batch rows choose (row 1 nobody's), or pages, a spare among them.
-        let laid_pool = |logical: &[f32], width: usize| -> (Vec<f32>, Vec<usize>, Option<Vec<i32>>) {
+        fn laid_pool<T: Copy>(
+            case: Case,
+            logical: &[T],
+            width: usize,
+            spare: &dyn Fn(usize) -> Vec<T>,
+            head_major: bool,
+        ) -> (Vec<T>, Vec<usize>, Option<Vec<i32>>) {
             let at = |row: usize, key: usize, head: usize| ((row * CAP + key) * HKV + head) * width;
             match (case.pages, case.sources) {
                 (Some(pages), _) => {
                     let (size, per_row) = (pages.size as usize, CAP / pages.size as usize);
                     let pool = B * per_row + 1;
                     let table: Vec<i32> = (0..B * per_row).map(|j| (B * per_row - j) as i32).collect();
-                    let mut laid = filled(pool * size * HKV * width, 13);
+                    let mut laid = spare(pool * size * HKV * width);
+                    let pages = Pages { head_major, ..pages };
                     for (row, key, head) in iproduct(B, CAP, HKV) {
                         let (page, within) = (table[row * per_row + key / size] as usize, key % size);
                         let to = if pages.head_major { ((head * pool + page) * size + within) * width } else { ((page * size + within) * HKV + head) * width };
@@ -1301,7 +1373,7 @@ fn decoding_reads_every_cache_on_the_forward() {
                 }
                 (None, true) => {
                     // Batch row 0 reads cache row 2, batch row 1 cache row 0.
-                    let mut laid = filled(3 * CAP * HKV * width, 17);
+                    let mut laid = spare(3 * CAP * HKV * width);
                     for (row, cache_row) in [(0, 2), (1, 0)] {
                         let span = CAP * HKV * width;
                         laid[cache_row * span..(cache_row + 1) * span].copy_from_slice(&logical[row * span..(row + 1) * span]);
@@ -1310,11 +1382,29 @@ fn decoding_reads_every_cache_on_the_forward() {
                 }
                 (None, false) => (logical.to_vec(), vec![B, CAP, HKV, width], None),
             }
-        };
-        let (k_laid, k_dims, table) = laid_pool(&k, d);
-        let mut args = vec![upload(&gpu, &mut stream, &sizes(&[B, t, HQ, d]), &q), upload(&gpu, &mut stream, &sizes(&k_dims), &k_laid)];
-        if !case.values_in_key {
-            let (v_laid, v_dims, _) = laid_pool(&v, dv);
+        }
+        let spare_values = |len: usize| filled(len, 13);
+        let (k_laid, k_dims, table) = laid_pool(case, &k, d, &spare_values, case.pages.is_some_and(|pages| pages.head_major));
+        let mut args = vec![upload(&gpu, &mut stream, &sizes(&[B, t, HQ, d]), &q)];
+        match &k_coded {
+            None => args.push(upload(&gpu, &mut stream, &sizes(&k_dims), &k_laid)),
+            Some(coded) => {
+                let code_dtype = match case.codes.map(|codes| codes.kind) {
+                    Some(CodeKind::E4m3) => BufferDType::F8E4M3Fn,
+                    Some(CodeKind::E5m2) => BufferDType::F8E5M2,
+                    _ => BufferDType::U8,
+                };
+                let head_major = case.pages.is_some_and(|pages| pages.head_major);
+                let (k_bytes, k_dims, _) = laid_pool(case, &coded.0, d, &|len| vec![0u8; len], head_major);
+                args.push(gpu.from_host(&mut stream, code_dtype, &sizes(&k_dims), &k_bytes).unwrap());
+                if let Some(v) = &v_coded {
+                    let (v_bytes, v_dims, _) = laid_pool(case, &v.0, dv, &|len| vec![0u8; len], head_major);
+                    args.push(gpu.from_host(&mut stream, code_dtype, &sizes(&v_dims), &v_bytes).unwrap());
+                }
+            }
+        }
+        if !case.values_in_key && k_coded.is_none() {
+            let (v_laid, v_dims, _) = laid_pool(case, &v, dv, &spare_values, case.pages.is_some_and(|pages| pages.head_major));
             args.push(upload(&gpu, &mut stream, &sizes(&v_dims), &v_laid));
         }
         if case.spans {
@@ -1325,6 +1415,45 @@ fn decoding_reads_every_cache_on_the_forward() {
             (Some(table), _) => args.push(i32s(&mut stream, &[B, table.len() / B], table)),
             (None, true) => args.push(i32s(&mut stream, &[B], &[2, 0])),
             (None, false) => {}
+        }
+        // The codes' scales, the keys' then the values' (in the keys, the keys' twice), head-major in every layout.
+        if let (Some(codes), Some(k_coded)) = (case.codes, &k_coded) {
+            let v_scales = v_coded.as_ref().map_or(&k_coded.1, |coded| &coded.1);
+            for (scales, width) in [(&k_coded.1, d), (v_scales, if case.values_in_key { d } else { dv })] {
+                let per = match codes.scales {
+                    CodeScales::Token => 1,
+                    CodeScales::Block32 => width / 32,
+                };
+                // `[B, CAP, HKV, per]` laid as the codes are, head-major.
+                let (laid, dims, _) = laid_pool(case, scales, per, &|len| vec![1.0f32; len], true);
+                let dims: Vec<usize> = match (case.pages, codes.scales) {
+                    (Some(_), CodeScales::Token) => dims[..3].to_vec(),
+                    (Some(_), CodeScales::Block32) => dims,
+                    // Rows `[R, CAP, HKV, per]` to `[R, HKV, CAP(, per)]`.
+                    (None, _) => vec![dims[0], HKV, CAP, per],
+                };
+                let laid = match case.pages {
+                    Some(_) => laid,
+                    None => {
+                        let rows = dims[0];
+                        let mut moved = vec![0.0f32; laid.len()];
+                        for (row, key, head) in iproduct(rows, CAP, HKV) {
+                            for j in 0..per {
+                                moved[((row * HKV + head) * CAP + key) * per + j] = laid[((row * CAP + key) * HKV + head) * per + j];
+                            }
+                        }
+                        moved
+                    }
+                };
+                let dims: Vec<usize> = if codes.scales == CodeScales::Token { dims.into_iter().take(3).collect() } else { dims };
+                args.push(match codes.scales {
+                    CodeScales::Token => f32s(&mut stream, &dims, &laid),
+                    CodeScales::Block32 => {
+                        let exponents: Vec<u8> = laid.iter().map(|s| (s.to_bits() >> 23) as u8).collect();
+                        gpu.from_host(&mut stream, BufferDType::U8, &sizes(&dims), &exponents).unwrap()
+                    }
+                });
+            }
         }
         // A split call's starts join at the merge.
         let mut starting: Vec<Tensor> = Vec::new();
@@ -1364,6 +1493,13 @@ fn decoding_reads_every_cache_on_the_forward() {
             mask: if case.causal { AttentionMask::Causal } else { AttentionMask::Full },
             requested_splits: case.splits,
             batch: B as u32,
+            // A cache of codes lands them in each stage too.
+            staged_key_bytes: AttentionSurface {
+                cache: Some(KeyCache { pages: None, sources: false, partials: false, codes: case.codes }),
+                values_in_key: case.values_in_key,
+                ..AttentionSurface::default()
+            }
+            .staged_key_bytes(d as u32, dv as u32),
             ..request(AttentionScheduleKind::DecodeDirect, t, HQ)
         };
         let plan = derive_attention_plan(req, facts).unwrap();
@@ -1373,7 +1509,7 @@ fn decoding_reads_every_cache_on_the_forward() {
             spans: case.spans.then_some(KeySpans { runs: 1, ids: false, bits: false }),
             sinks: case.sinks.filter(|_| !split),
             carried: case.carried.filter(|_| !split),
-            cache: Some(KeyCache { pages: case.pages, sources: case.sources, partials: split }),
+            cache: Some(KeyCache { pages: case.pages, sources: case.sources, partials: split, codes: case.codes }),
             values_in_key: case.values_in_key,
             ..AttentionSurface::default()
         };
@@ -1416,6 +1552,20 @@ fn decoding_reads_every_cache_on_the_forward() {
     }
 }
 
+
+/// The value of an `e4m3` code (finite: neither of NaN's two).
+fn e4m3_value(byte: u8) -> f64 {
+    let sign = if byte & 0x80 != 0 { -1.0 } else { 1.0 };
+    let (exponent, mantissa) = (i32::from((byte >> 3) & 15), f64::from(byte & 7));
+    sign * if exponent == 0 { mantissa / 8.0 * 2f64.powi(-6) } else { (1.0 + mantissa / 8.0) * 2f64.powi(exponent - 7) }
+}
+
+/// The value of an `e5m2` code (finite: no exponent of all ones).
+fn e5m2_value(byte: u8) -> f64 {
+    let sign = if byte & 0x80 != 0 { -1.0 } else { 1.0 };
+    let (exponent, mantissa) = (i32::from((byte >> 2) & 31), f64::from(byte & 3));
+    sign * if exponent == 0 { mantissa / 4.0 * 2f64.powi(-14) } else { (1.0 + mantissa / 4.0) * 2f64.powi(exponent - 15) }
+}
 
 /// What of each of `sums` its rounding to `f32` loses: the tail a forward keeps beside its LSE.
 fn tail_of(sums: &[f64]) -> Vec<f32> {
