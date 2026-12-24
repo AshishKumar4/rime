@@ -3597,6 +3597,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
         requested_chunks: chunks,
         reads: false,
         slots: ChunkSlots::NONE,
+        gated: false,
         req: RecurrencePlanRequest {
             kind: if is_wy_key {
                 RecurrenceKernelKind::ChunkBwdWyKey
@@ -3695,6 +3696,7 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
         requested_chunks: chunks,
         reads,
         slots: ChunkSlots::NONE,
+        gated: false,
         req: RecurrencePlanRequest {
             kind,
             dtype: io.to_mma_dtype(),

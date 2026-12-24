@@ -551,3 +551,41 @@ fn messages_say_which_device_has_what() {
     let split = Split { counts: vec![1, 2], places: vec![vec![0, 1], vec![0, 0]] };
     assert_eq!(sharding(&split), [8, 3, 26, 2, 1, 2, 34, 2, 1, 0]);
 }
+
+/// What a program serializes to loads as that program again, in place of compiling it; bytes that are not whole are
+/// refused.
+#[test]
+fn a_program_loads_again_from_its_bytes() {
+    let client = open();
+    let (executable, loaded) = add_one(client);
+    let serialized = get!(Executable_Serialize(PJRT_Executable_Serialize_Args { executable }));
+    let bytes = list(serialized.serialized_bytes.cast::<u8>(), serialized.serialized_bytes_size).to_vec();
+    // SAFETY: it was just given out, and is not used again.
+    unsafe { serialized.serialized_executable_deleter.expect("a function")(serialized.serialized_executable) };
+    get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable }));
+    get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: loaded }));
+
+    let load = |bytes: &[u8]| {
+        ask!(Executable_DeserializeAndLoad(PJRT_Executable_DeserializeAndLoad_Args {
+            client,
+            serialized_executable: bytes.as_ptr().cast(),
+            serialized_executable_size: bytes.len(),
+        }))
+    };
+    let (_, cut) = load(&bytes[..bytes.len() - 1]);
+    assert_eq!(cut.err().map(|(code, _)| code), Some(PJRT_Error_Code_INVALID_ARGUMENT));
+    let (loaded, outcome) = load(&bytes);
+    assert_eq!(outcome, Ok(()));
+    let loaded = loaded.loaded_executable;
+    let argument = buffer(client, &[1.0, 2.5, -1.0], &[3], &[]);
+    // SAFETY: options are numbers and pointers, all of which may be zero.
+    let mut options: PJRT_ExecuteOptions = unsafe { std::mem::zeroed() };
+    options.struct_size = size_of::<PJRT_ExecuteOptions>();
+    let result = run(loaded, &raw mut options, argument);
+    assert_eq!(values(result), [2.0, 3.5, 0.0]);
+    for buffer in [argument, result] {
+        get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer }));
+    }
+    get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: loaded }));
+    get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
+}
