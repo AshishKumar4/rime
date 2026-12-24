@@ -1348,6 +1348,33 @@ fn loops_that_wait_for_nothing_of_each_other_are_launched_together() {
     assert_eq!(launches(true), launches(false));
 }
 
+/// Updates in place of tensors that neither of them reads are one kernel: a program that writes a row of two pools it
+/// takes over launches as many kernels as one that writes a row of one.
+#[test]
+fn updates_of_what_the_other_does_not_read_are_launched_together() {
+    let launches = |both_pools: bool| {
+        let (pool, row, int) = ("tensor<8x16xf32>", "tensor<1x16xf32>", "tensor<i32>");
+        let second = if both_pools { "%b2" } else { "%b" };
+        let module = format!(
+            "\"builtin.module\"() ({{
+               \"func.func\"() <{{sym_name = \"main\", function_type = ({pool}, {pool}, {int}, {row}, {row}) -> ({pool}, {pool}),
+                                  arg_attrs = [{{tf.aliasing_output = 0 : i32}}, {{tf.aliasing_output = 1 : i32}}, {{}}, {{}}, {{}}]}}> ({{
+                 ^bb0(%a: {pool}, %b: {pool}, %i: {int}, %ra: {row}, %rb: {row}):
+                 %z = \"stablehlo.constant\"() <{{value = dense<0> : {int}}}> : () -> {int}
+                 %a2 = \"stablehlo.dynamic_update_slice\"(%a, %ra, %i, %z) : ({pool}, {row}, {int}, {int}) -> {pool}
+                 %b2 = \"stablehlo.dynamic_update_slice\"(%b, %rb, %i, %z) : ({pool}, {row}, {int}, {int}) -> {pool}
+                 \"func.return\"(%a2, {second}) : ({pool}, {pool}) -> ()
+               }}) : () -> ()
+             }}) : () -> ()"
+        );
+        let program = Program::read(module.as_bytes()).expect("a program");
+        let (compiled, found, want) = both(&program, &mut Random(4));
+        assert!(found == want);
+        count(&compiled.steps, &|step| matches!(step.action, Action::Launch(_)))
+    };
+    assert_eq!(launches(true), launches(false));
+}
+
 /// How many steps `is` true of, in loops and out of them.
 fn count(steps: &[Step], is: &dyn Fn(&Step) -> bool) -> usize {
     let inside = |step: &Step| if let Action::Loop { steps, .. } = &step.action { count(steps, is) } else { 0 };

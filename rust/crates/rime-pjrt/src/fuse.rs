@@ -590,9 +590,9 @@ impl Fuser<'_> {
 }
 
 /// `work` with loops that wait for nothing of each other in one kernel, one launch: each joins the latest loops before it
-/// that neither they nor anything after them makes what it reads, where one kernel has buffers for both, and no exchange
-/// is between them, which what comes after it hides. Loops that update a tensor where it is stay where they are, as the
-/// memory they update is only theirs once whatever reads it before has.
+/// that neither they nor anything after them makes what it reads or reads what it makes, where one kernel has buffers for
+/// both, and no exchange is between them, which what comes after it hides. Loops that update a tensor where it is make
+/// what they read: the memory they update is only theirs once whatever reads it before has.
 fn beside(work: Vec<Work>, same: &HashMap<Value, Value>) -> Vec<Work> {
     // A value that has the bytes of another is made where that is.
     let is = |mut value: Value| {
@@ -601,20 +601,23 @@ fn beside(work: Vec<Work>, same: &HashMap<Value, Value>) -> Vec<Work> {
         }
         value
     };
+    // One that reads what the other writes, either way, waits for it: an update writes what it reads.
     let waits = |before: &Work, next: &Work| {
-        let made: HashSet<Value> = before.writes.iter().map(|value| is(*value)).collect();
-        next.reads.iter().any(|value| made.contains(&is(*value)))
+        let made = |work: &Work| -> HashSet<Value> { work.writes.iter().map(|value| is(*value)).collect() };
+        let (before_made, next_made) = (made(before), made(next));
+        next.reads.iter().any(|value| before_made.contains(&is(*value)))
+            || before.reads.iter().any(|value| next_made.contains(&is(*value)))
     };
     let mut joined: Vec<Work> = Vec::with_capacity(work.len());
     'next: for next in work {
-        if matches!(&next.doing, Doing::Loops(loops) if loops.in_place.is_empty()) {
+        if matches!(&next.doing, Doing::Loops(_)) {
             for at in (0..joined.len()).rev() {
                 let before = &joined[at];
                 let exchanges = matches!(before.doing, Doing::Exchange(_) | Doing::Agreed { .. } | Doing::Loop { .. });
                 if exchanges || waits(before, &next) {
                     break;
                 }
-                if matches!(&before.doing, Doing::Loops(loops) if loops.in_place.is_empty()) && fit_beside(before, &next) {
+                if matches!(&before.doing, Doing::Loops(_)) && fit_beside(before, &next) {
                     let before = joined.remove(at);
                     joined.insert(at, join(before, next));
                     continue 'next;
