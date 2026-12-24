@@ -977,7 +977,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             body.push("min.u32 %r_lr_src, %r_tid, %r_last_ld;".into());
             body.push("cvt.u64.u32 %rd_tmp, %r_lr_src;".into());
             body.push("add.u64 %rd_load_src, %rd_load, %rd_tmp;".into());
-            body.push(format!("mul.lo.u64 %rd_load_src, %rd_load_src, {};", hv * 4));
+            body.push(format!("mul.lo.u64 %rd_load_src, %rd_load_src, {};", token_stride(hv, 1) * 4));
             body.push("add.u64 %rd_load_src, %rd_load_src, %rd_g;".into());
             body.push("shl.b32 %r_idx, %r_tid, 2;".into());
             body.push("add.u32 %r_saddr, %r_load_dst, %r_idx;".into());
@@ -985,26 +985,27 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             body.push("st.shared.u32 [%r_saddr], %r_g_word;".into());
             body.push(format!("L_GPH_{suffix}:"));
         }
-        let mut copy = |src: &str, slot: usize, row: [u32; 3], core_matrix: bool, tail: Tail, tag: &str| {
-            let [row_bytes, smem_row_bytes, stride_bytes] = row;
+        // Each copy's rows: its bytes read, its shared row's bytes and the bytes between its tokens' rows (a head's
+        // of every head, `token_stride`, in 64 bits).
+        let mut copy = |src: &str, slot: usize, row: (u32, u32, u64), core_matrix: bool, tail: Tail, tag: &str| {
+            let (row_bytes, smem_row_bytes, stride_bytes) = row;
             body.push(format!("add.u32 %r_load_dst, %r_sbase, {};", slots[slot].1 - layout.g_off));
             body.push(format!("mul.lo.u64 %rd_load_src, %rd_load, {stride_bytes};"));
             body.push(format!("add.u64 %rd_load_src, %rd_load_src, {src};"));
             emit_copy_rows(
-                body, "%rd_load_src", "%r_load_dst", c, row_bytes, smem_row_bytes, u64::from(stride_bytes),
-                core_matrix, tail, plan.threads_per_block, &format!("{tag}_{suffix}"),
+                body, "%rd_load_src", "%r_load_dst", c, row_bytes, smem_row_bytes, stride_bytes, core_matrix, tail,
+                plan.threads_per_block, &format!("{tag}_{suffix}"),
             );
         };
-        // Each row a token's, every head's row apart (`token_stride`).
         if matches!(req.decay, DecayKind::PerKeyDim) {
-            copy("%rd_g", 0, [dk * 4, dk * 4, hv * dk * 4], false, Tail::Last, "G");
+            copy("%rd_g", 0, (dk * 4, dk * 4, token_stride(hv, dk) * 4), false, Tail::Last, "G");
         }
-        let keys = [dk * 2, dk_pad * 2, hk * dk * 2];
+        let keys = (dk * 2, dk_pad * 2, token_stride(hk, dk) * 2);
         copy("%rd_q", 1, keys, core_matrix, Tail::Zeros, "Q");
         copy("%rd_k", 2, keys, core_matrix, Tail::Zeros, "K");
-        copy("%rd_do_v", 3, [bv * 2, bv * 2, hv * dv * 2], core_matrix, Tail::Zeros, "DO");
+        copy("%rd_do_v", 3, (bv * 2, bv * 2, token_stride(hv, dv) * 2), core_matrix, Tail::Zeros, "DO");
         if req.delta_rule {
-            copy("%rd_w", 4, [dk * 2, dk_pad * 2, hv * dk * 2], core_matrix, Tail::Zeros, "W");
+            copy("%rd_w", 4, (dk * 2, dk_pad * 2, token_stride(hv, dk) * 2), core_matrix, Tail::Zeros, "W");
         }
     };
     let step = |body: &mut Vec<String>| {
@@ -1924,14 +1925,15 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         body.push("mov.f32 %f_dgs0, 0f00000000;".into());
         body.push("mov.f32 %f_dgs1, 0f00000000;".into());
         if matches!(req.decay, DecayKind::PerHead) {
-            body.push(format!("mul.lo.u64 %rd_g_c, %rd_bht, {};", hv * 4));
+            body.push(format!("mul.lo.u64 %rd_g_c, %rd_bht, {};", token_stride(hv, 1) * 4));
             body.push("add.u64 %rd_dg_c, %rd_dg, %rd_g_c;".into());
             body.push("add.u64 %rd_g_c, %rd_g, %rd_g_c;".into());
             body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
             body.push("@!%p_in bra L_G_DONE;".into());
             // A tail's tokens past its last hold the last one's exponent: no decay past it.
             body.push("min.u32 %r_tmp, %r_tid, %r_last;".into());
-            body.push(format!("mul.wide.u32 %rd_off, %r_tmp, {};", hv * 4));
+            body.push("cvt.u64.u32 %rd_off, %r_tmp;".into());
+            body.push(format!("mul.lo.u64 %rd_off, %rd_off, {};", token_stride(hv, 1) * 4));
             body.push("add.u64 %rd_ptr, %rd_g_c, %rd_off;".into());
             body.push("ld.global.f32 %f_tmp, [%rd_ptr];".into());
             body.push("shl.b32 %r_soff, %r_tid, 2;".into());
@@ -1939,7 +1941,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
             body.push("L_G_DONE:".into());
         } else {
-            body.push(format!("mul.lo.u64 %rd_g_c, %rd_bht, {};", hv * dk * 4));
+            body.push(format!("mul.lo.u64 %rd_g_c, %rd_bht, {};", token_stride(hv, dk) * 4));
             body.push("add.u64 %rd_dg_c, %rd_dg, %rd_g_c;".into());
             body.push("add.u64 %rd_g_c, %rd_g, %rd_g_c;".into());
             body.push("mov.u32 %r_i, %r_tid;".into());
