@@ -1430,7 +1430,10 @@ fn a_plan_says_where_each_tensor_was_made_and_which_a_scan_stacks() {
     let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
     let compiled = compile(program, &Options::default(), &on).expect("a program");
     let plan = crate::plan::of(&compiled);
-    let named = |name: &str| plan.tensors.iter().find(|held| held.origin.name.as_deref() == Some(name)).expect(name);
+    let named = |name: &str| {
+        let found = plan.tensors.iter().find(|held| held.origin.name.as_deref() == Some(name));
+        found.unwrap_or_else(|| panic!("{name} in {}", crate::plan::json(&plan)))
+    };
     let kept = named("jit(scan)/tanh");
     let kept_where = (kept.origin.names.clone(), kept.origin.source.clone());
     assert_eq!(kept_where, (vec!["kept".to_owned()], Some(("scan.py".into(), 12))));
