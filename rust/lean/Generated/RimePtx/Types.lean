@@ -227,10 +227,10 @@ structure codegen.abi.FormalScratchSpec where
 @[rime_discriminant isize]
 inductive codegen.abi.DimConstraint where
 | AnyPos : codegen.abi.DimConstraint
-| Fixed : Std.U32 → codegen.abi.DimConstraint
+| Fixed : Std.U64 → codegen.abi.DimConstraint
 | MultipleOf : Std.U32 → codegen.abi.DimConstraint
 | LogicalMultipleOf : Std.U32 → codegen.abi.DimConstraint
-| LogicalFixed : Std.U32 → codegen.abi.DimConstraint
+| LogicalFixed : Std.U64 → codegen.abi.DimConstraint
 | EqArgDim : Std.U8 → Std.U8 → codegen.abi.DimConstraint
 | DivArgDim : Std.U8 → Std.U8 → Std.U16 → codegen.abi.DimConstraint
 | MulDivArgDim :
