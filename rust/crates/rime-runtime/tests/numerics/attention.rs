@@ -212,10 +212,12 @@ fn attention_goes_back_to_the_gradients_of_its_operands() {
         let operands = (all.each_ref())
             .map(|(count, values)| upload_as(&gpu, &mut stream, &sizes(&[HEADS, *count, HEAD_DIM]), values, dtype));
         let [q, k, v, cotangent] = all.each_ref().map(|(_, values)| wide(values));
-        // With `mma.sync`, a square of 32 rows too, its four warps in two column groups.
-        let tiles: &[[u32; 4]] = match family(target, dtype) {
-            NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma => &[[64, 64, 1, 2]],
-            NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => &[[64, 64, 1, 2], [32, 32, 1, 2]],
+        // With `mma.sync`, a square of 32 rows too, its four warps in two column groups; TF32's heads of 64 columns are
+        // wide (`wide_heads`), which only 32 rows take, in four.
+        let tiles: &[[u32; 4]] = match (family(target, dtype), dtype) {
+            (NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma, _) => &[[64, 64, 1, 2]],
+            (_, MmaDType::Tf32) => &[[32, 32, 1, 2]],
+            (NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma, _) => &[[64, 64, 1, 2], [32, 32, 1, 2]],
         };
         for (mask, tile) in [AttentionMask::Full, AttentionMask::Causal].into_iter().flat_map(|mask| tiles.iter().map(move |tile| (mask, *tile))) {
             let sees = |query: usize, key: usize| mask == AttentionMask::Full || key <= query;
@@ -265,7 +267,7 @@ fn attention_multiplies_fp32_at_the_highest_precision() {
     assert_near("highest output", &values(&mut stream, &output), &product(&weights, &v, KEYS, HEAD_DIM), 2e-5);
 
     let (along, expected) = gradients(&weights, [&q, &k, &v, &cotangent]);
-    let backward = load(&gpu, &attention(target, (AttentionDirection::BackwardDkvDq, dtype, true), AttentionMask::Full, [64, 64, 1, 2]));
+    let backward = load(&gpu, &attention(target, (AttentionDirection::BackwardDkvDq, dtype, true), AttentionMask::Full, [32, 32, 1, 2]));
     let tail = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[HEADS, QUERIES]), &tail_of(&sums)).unwrap();
     let [sums, along] = [sums, along].map(|values| {
         let values: Vec<f32> = values.iter().map(|x| *x as f32).collect();
