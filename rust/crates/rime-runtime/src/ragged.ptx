@@ -6,10 +6,10 @@
 .address_size 64
 
 // `table` has the received buffer of each rank of the group, in its order; update `i` is for rank `i / per_peer`.
-// Each of `input_offsets`, `send_sizes` and `output_offsets` holds an integer of each update, of the kind two bits of
-// `kinds` say, from bit 0, 2 and 4: 0 for 32 bits with a sign, 1 for 32 without, 2 for 64. Offsets and sizes are in
-// rows of `row_bytes` bytes. An update that reaches past the operand's `operand_rows` rows or the receiver's
-// `received_rows`, or that holds a negative number, moves nothing.
+// Each of `input_offsets`, `send_sizes` and `output_offsets` holds an integer of each update, of the kind three bits of
+// `kinds` say, from bit 0, 3 and 6: the low two its bytes' logarithm (1, 2, 4 or 8 bytes), the third whether it has no
+// sign. Offsets and sizes are in rows of `row_bytes` bytes. An update that reaches past the operand's `operand_rows`
+// rows or the receiver's `received_rows`, or that holds a negative number, moves nothing.
 .visible .entry rime_ragged(
     .param .u64 operand,
     .param .u64 input_offsets,
@@ -23,10 +23,10 @@
     .param .u64 received_rows
 )
 {
-    .reg .pred %p, %wide, %unsigned;
-    .reg .b32 %i, %kinds, %kind, %per, %peer, %thread, %threads, %narrow, %x, %y, %z, %w;
+    .reg .pred %p, %signed, %w1, %w2, %w4, %w8;
+    .reg .b32 %i, %kinds, %kind, %log, %u, %width, %bits, %per, %peer, %thread, %threads, %narrow, %x, %y, %z, %w;
     .reg .b64 %array, %at, %off, %size, %out, %rb, %rows, %end, %src, %dst, %base, %bytes, %k, %step, %align, %t;
-    .reg .b16 %c;
+    .reg .b16 %h, %c;
 
     mov.u32 %i, %ctaid.x;
     mov.u32 %thread, %tid.x;
@@ -36,46 +36,77 @@
     // The update's offset in the operand.
     ld.param.u64 %array, [input_offsets];
     cvta.to.global.u64 %array, %array;
-    and.b32 %kind, %kinds, 3;
-    setp.eq.u32 %wide, %kind, 2;
-    setp.eq.u32 %unsigned, %kind, 1;
-    selp.u32 %narrow, 8, 4, %wide;
-    mul.wide.u32 %t, %i, %narrow;
+    shr.b32 %kind, %kinds, 0;
+    and.b32 %kind, %kind, 7;
+    and.b32 %log, %kind, 3;
+    and.b32 %u, %kind, 4;
+    setp.eq.u32 %signed, %u, 0;
+    shl.b32 %width, 1, %log;
+    mul.wide.u32 %t, %i, %width;
     add.u64 %at, %array, %t;
-    @%wide ld.global.u64 %off, [%at];
-    @!%wide ld.global.u32 %narrow, [%at];
-    @!%wide cvt.s64.s32 %off, %narrow;
-    @%unsigned cvt.u64.u32 %off, %narrow;
+    setp.eq.u32 %w1, %log, 0;
+    setp.eq.u32 %w2, %log, 1;
+    setp.eq.u32 %w4, %log, 2;
+    setp.eq.u32 %w8, %log, 3;
+    @%w1 ld.global.u8 %h, [%at];
+    @%w2 ld.global.u16 %h, [%at];
+    cvt.u32.u16 %narrow, %h;
+    @%w4 ld.global.u32 %narrow, [%at];
+    shl.b32 %bits, %width, 3;
+    @%signed bfe.s32 %narrow, %narrow, 0, %bits;
+    @%signed cvt.s64.s32 %off, %narrow;
+    @!%signed cvt.u64.u32 %off, %narrow;
+    @%w8 ld.global.u64 %off, [%at];
 
     // Its rows.
     ld.param.u64 %array, [send_sizes];
     cvta.to.global.u64 %array, %array;
-    shr.b32 %kind, %kinds, 2;
-    and.b32 %kind, %kind, 3;
-    setp.eq.u32 %wide, %kind, 2;
-    setp.eq.u32 %unsigned, %kind, 1;
-    selp.u32 %narrow, 8, 4, %wide;
-    mul.wide.u32 %t, %i, %narrow;
+    shr.b32 %kind, %kinds, 3;
+    and.b32 %kind, %kind, 7;
+    and.b32 %log, %kind, 3;
+    and.b32 %u, %kind, 4;
+    setp.eq.u32 %signed, %u, 0;
+    shl.b32 %width, 1, %log;
+    mul.wide.u32 %t, %i, %width;
     add.u64 %at, %array, %t;
-    @%wide ld.global.u64 %size, [%at];
-    @!%wide ld.global.u32 %narrow, [%at];
-    @!%wide cvt.s64.s32 %size, %narrow;
-    @%unsigned cvt.u64.u32 %size, %narrow;
+    setp.eq.u32 %w1, %log, 0;
+    setp.eq.u32 %w2, %log, 1;
+    setp.eq.u32 %w4, %log, 2;
+    setp.eq.u32 %w8, %log, 3;
+    @%w1 ld.global.u8 %h, [%at];
+    @%w2 ld.global.u16 %h, [%at];
+    cvt.u32.u16 %narrow, %h;
+    @%w4 ld.global.u32 %narrow, [%at];
+    shl.b32 %bits, %width, 3;
+    @%signed bfe.s32 %narrow, %narrow, 0, %bits;
+    @%signed cvt.s64.s32 %size, %narrow;
+    @!%signed cvt.u64.u32 %size, %narrow;
+    @%w8 ld.global.u64 %size, [%at];
 
     // Its offset in the receiver's buffer.
     ld.param.u64 %array, [output_offsets];
     cvta.to.global.u64 %array, %array;
-    shr.b32 %kind, %kinds, 4;
-    and.b32 %kind, %kind, 3;
-    setp.eq.u32 %wide, %kind, 2;
-    setp.eq.u32 %unsigned, %kind, 1;
-    selp.u32 %narrow, 8, 4, %wide;
-    mul.wide.u32 %t, %i, %narrow;
+    shr.b32 %kind, %kinds, 6;
+    and.b32 %kind, %kind, 7;
+    and.b32 %log, %kind, 3;
+    and.b32 %u, %kind, 4;
+    setp.eq.u32 %signed, %u, 0;
+    shl.b32 %width, 1, %log;
+    mul.wide.u32 %t, %i, %width;
     add.u64 %at, %array, %t;
-    @%wide ld.global.u64 %out, [%at];
-    @!%wide ld.global.u32 %narrow, [%at];
-    @!%wide cvt.s64.s32 %out, %narrow;
-    @%unsigned cvt.u64.u32 %out, %narrow;
+    setp.eq.u32 %w1, %log, 0;
+    setp.eq.u32 %w2, %log, 1;
+    setp.eq.u32 %w4, %log, 2;
+    setp.eq.u32 %w8, %log, 3;
+    @%w1 ld.global.u8 %h, [%at];
+    @%w2 ld.global.u16 %h, [%at];
+    cvt.u32.u16 %narrow, %h;
+    @%w4 ld.global.u32 %narrow, [%at];
+    shl.b32 %bits, %width, 3;
+    @%signed bfe.s32 %narrow, %narrow, 0, %bits;
+    @%signed cvt.s64.s32 %out, %narrow;
+    @!%signed cvt.u64.u32 %out, %narrow;
+    @%w8 ld.global.u64 %out, [%at];
 
     setp.lt.s64 %p, %off, 0;
     @%p bra DONE;

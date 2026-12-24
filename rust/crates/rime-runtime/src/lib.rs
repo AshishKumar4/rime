@@ -64,6 +64,6 @@ pub use gpu::Gpu;
 pub use graph::{Graph, StepPlan};
 pub use kernel::{Kernel, Launch, Scalar};
 pub use nccl::CommunicatorId;
-pub use step::{Ragged, Step, Value};
+pub use step::{Index, Ragged, Step, Value};
 pub use stream::{Marker, Stream};
 pub use tensor::Tensor;

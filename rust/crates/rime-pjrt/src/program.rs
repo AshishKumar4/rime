@@ -1720,7 +1720,8 @@ impl Builder {
             return Ok(None);
         };
         let updates = offsets.first().and_then(|first| first.dims.first()).copied().unwrap_or(0);
-        let index = |shape: &Shape| shape.dims == [updates] && shape.element.is_integer();
+        // Integers of whole bytes, as many as the updates.
+        let index = |shape: &Shape| shape.dims == [updates] && shape.element.is_integer() && shape.element.width() >= 8;
         let rows = |shape: &Shape| shape.element == operand.element && shape.dims.get(1..) == operand.dims.get(1..);
         if offsets.len() != 4 || !offsets.iter().all(index) || operand.dims.is_empty() || !rows(output) || result != output {
             return Ok(None);

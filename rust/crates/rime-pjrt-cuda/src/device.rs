@@ -18,7 +18,7 @@ use rime_pjrt::program::{Binary, Shape};
 use rime_pjrt::{Backend, Element, Error};
 use rime_runtime::cuda_core::{Context, DriverError, sys};
 use rime_runtime::{BufferContract, BufferDType, Gpu, Graph, RuntimeError, Scalar, Step, Stream, Tensor};
-use rime_runtime::{Collective, Communicator, CommunicatorId, Kernel as LoadedKernel, Ragged, Reduction, Value};
+use rime_runtime::{Collective, Communicator, CommunicatorId, Index, Kernel as LoadedKernel, Ragged, Reduction, Value};
 use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
 /// The PTX that every driver takes which `rime-runtime` runs on, those of CUDA 13.
@@ -522,13 +522,14 @@ impl Writer<'_> {
         };
         let rows_of = &shapes[0];
         let row_bytes = rows_of.dims[1..].iter().product::<u64>() * rows_of.element.bytes() as u64;
-        let offsets = |tensor: usize, shape: &Shape| -> Result<Value, RuntimeError> {
-            let given = values[tensor].ok_or_else(|| RuntimeError::Collective("a ragged all-to-all of no updates".into()))?;
-            step.view(given, dtype(shape.element)?, &[shape.dims.iter().product()])
+        let offsets = |tensor: usize| -> Result<Value, RuntimeError> {
+            values[tensor].ok_or_else(|| RuntimeError::Collective("a ragged all-to-all of no updates".into()))
         };
-        let offsets = [offsets(starts, &shapes[2])?, offsets(sizes, &shapes[3])?, offsets(lands, &shapes[4])?];
+        let offsets = [offsets(starts)?, offsets(sizes)?, offsets(lands)?];
+        let index = |shape: &Shape| Index { bytes: shape.element.bytes() as u8, signed: shape.element.is_signed() };
+        let indices = [index(&shapes[2]), index(&shapes[3]), index(&shapes[4])];
         let among = self.joined.get(what.group(self.own));
-        step.ragged_all_to_all(among, Ragged { operand: rows, output, offsets, result, row_bytes })
+        step.ragged_all_to_all(among, Ragged { operand: rows, output, offsets, indices, result, row_bytes })
     }
 
     /// Adds an exchange of tensors, each given by its number and value beside the one that it becomes, and by what both are

@@ -85,7 +85,8 @@ fn assert_near(what: &str, got: &[f32], want: &[f64], share: f64) {
 
 /// Each rank's updates of its rows land in the result of the rank each is for, where the update says, written into the
 /// others' memory between two collectives: as many ranks as there are devices, up to four, one alone its own only peer.
-/// Rows of sixteen bytes are moved sixteen at a time, of twelve four, and of five one.
+/// Rows of sixteen bytes are moved sixteen at a time, of twelve four, and of five one; their offsets and sizes are
+/// integers of four bytes with a sign, two without, and eight.
 #[test]
 fn a_ragged_all_to_all_lands_each_ranks_rows_where_they_say() {
     const EACH: usize = 2;
@@ -95,7 +96,9 @@ fn a_ragged_all_to_all_lands_each_ranks_rows_where_they_say() {
     let start = |d: usize, i: usize| ((d + 2 * i) % 3) as i32;
     let size = |d: usize, i: usize| ((d + i) % 3) as i32;
     let land = |d: usize, i: usize| ((d * EACH + i % EACH) * 2) as i32;
-    for row_bytes in [16_usize, 12, 5] {
+    let kinds = [(16_usize, 4, true), (12, 2, false), (5, 8, true)];
+    for (row_bytes, index_bytes, signed) in kinds {
+        let index = rime_runtime::Index { bytes: index_bytes, signed };
         let byte = |d: usize, at: usize| (d * 64 + at % 61) as u8;
         let mut want = vec![vec![0xee_u8; landing * row_bytes]; ranks];
         for (to, want) in want.iter_mut().enumerate() {
@@ -118,8 +121,10 @@ fn a_ragged_all_to_all_lands_each_ranks_rows_where_they_say() {
             let output = bytes(&mut rank, &vec![0xee; landing * row_bytes]);
             let result = bytes(&mut rank, &vec![0; landing * row_bytes]);
             let indices = |rank: &mut Rank, of: &dyn Fn(usize, usize) -> i32| {
-                let numbers: Vec<i32> = (0..updates).map(|i| of(d, i)).collect();
-                rank.gpu.from_host(&mut rank.stream, BufferDType::S32, &[updates as u64], &numbers).unwrap()
+                let numbers: Vec<u8> = (0..updates)
+                    .flat_map(|i| i64::from(of(d, i)).to_le_bytes()[..usize::from(index_bytes)].to_vec())
+                    .collect();
+                bytes(rank, &numbers)
             };
             let offsets = [indices(&mut rank, &start), indices(&mut rank, &size), indices(&mut rank, &land)];
             let mut step = Step::new();
@@ -127,6 +132,7 @@ fn a_ragged_all_to_all_lands_each_ranks_rows_where_they_say() {
                 operand: step.tensor(&operand),
                 output: step.tensor(&output),
                 offsets: [step.tensor(&offsets[0]), step.tensor(&offsets[1]), step.tensor(&offsets[2])],
+                indices: [index; 3],
                 result: step.tensor(&result),
                 row_bytes: row_bytes as u64,
             };

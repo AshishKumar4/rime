@@ -147,14 +147,14 @@ pub(crate) enum Action {
         operand: usize,
         /// Its updates' offsets in it, their sizes, and their offsets in the buffers they are written into.
         offsets: [usize; 3],
-        /// The kind of integer of each of those, two bits each.
+        /// The kind of integer of each of those, three bits each: see `ragged.ptx`.
         kinds: u32,
         updates: u32,
         per_peer: u32,
         row_bytes: u64,
         /// Those of the operand, and of a received buffer.
         rows: [u64; 2],
-        /// This rank's received buffer. The others' are where `Graph::compile` finds them.
+        /// This rank's result, which the others write into. Theirs are where `Graph::compile` finds them.
         received: usize,
         /// Where `None`, this rank alone, whose buffer is the only one.
         among: Option<Communicator>,
@@ -169,11 +169,19 @@ pub struct Ragged {
     /// What its result is where no rows land.
     pub output: Value,
     /// For each update, where its rows start in the operand, how many there are, and where they start in the
-    /// result of the rank it is for: as many integers each, `S32`, `U32`, `S64` or `U64`.
+    /// result of the rank it is for: as many integers each, of the kinds `indices` says.
     pub offsets: [Value; 3],
+    pub indices: [Index; 3],
     pub result: Value,
     /// The bytes of one row of the operand, the output and the result.
     pub row_bytes: u64,
+}
+
+/// An integer of a ragged all-to-all's offsets or sizes: its bytes, 1, 2, 4 or 8, and whether it has a sign.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Index {
+    pub bytes: u8,
+    pub signed: bool,
 }
 
 /// How long a loop goes on.
@@ -631,28 +639,28 @@ impl Step {
     /// rank's result from being written before it is ready, and from being read before all have written it. All ranks
     /// must run it, on tensors of the same sizes, none of which is an argument.
     pub fn ragged_all_to_all(&mut self, among: Option<&Communicator>, ragged: Ragged) -> Result<(), RuntimeError> {
-        let Ragged { operand, output, offsets, result, row_bytes } = ragged;
+        let Ragged { operand, output, offsets, indices, result, row_bytes } = ragged;
         let (contracts, slots) = self.operands(&[operand, output, offsets[0], offsets[1], offsets[2], result])?;
         if slots.iter().any(|slot| self.is_argument(*slot)) {
             return Err(RuntimeError::ArgumentIn("a tensor of a ragged all-to-all"));
         }
         let ranks = among.map_or(1, |among| among.ranks().len() as u64);
         let bytes = |nth: usize| contracts[nth].checked_byte_len().unwrap_or(0);
-        let kind = |contract: &BufferContract| match contract.dtype {
-            BufferDType::S32 => Some(0),
-            BufferDType::U32 => Some(1),
-            BufferDType::S64 | BufferDType::U64 => Some(2),
-            _ => None,
+        // Its bytes' logarithm, and whether it has no sign.
+        let kind = |index: &Index| {
+            let log = [1, 2, 4, 8].iter().position(|bytes| *bytes == index.bytes)?;
+            Some(log as u32 | u32::from(!index.signed) << 2)
         };
-        let kinds: Option<Vec<u32>> = contracts[2..5].iter().map(kind).collect();
-        let counts: Vec<Option<u64>> = contracts[2..5].iter().map(BufferContract::checked_numel).collect();
-        let updates = counts[0].filter(|count| counts.iter().all(|other| *other == Some(*count)));
+        let kinds: Option<Vec<u32>> = indices.iter().map(kind).collect();
+        let counts: Vec<u64> = (2..5).zip(&indices).map(|(nth, index)| bytes(nth) / u64::from(index.bytes.max(1))).collect();
+        let updates = counts.iter().all(|count| *count == counts[0]).then_some(counts[0]);
+        let updates = updates.filter(|n| *n > 0 && n.is_multiple_of(ranks));
         let fits = row_bytes > 0 && bytes(0).is_multiple_of(row_bytes) && bytes(1) == bytes(5)
             && bytes(1).is_multiple_of(row_bytes);
-        let updates = updates.filter(|n| *n > 0 && n.is_multiple_of(ranks));
         let (Some(kinds), Some(updates), true) = (kinds, updates, fits) else {
             let what = format!(
-                "a ragged all-to-all among {ranks} ranks of these tensors, rows of {row_bytes} bytes: {contracts:?}"
+                "a ragged all-to-all among {ranks} ranks of these tensors, rows of {row_bytes} bytes, indices \
+                 {indices:?}: {contracts:?}"
             );
             return Err(RuntimeError::Collective(what));
         };
@@ -661,8 +669,11 @@ impl Step {
             let what = format!("{updates} updates of a ragged all-to-all, a block of threads each");
             return Err(RuntimeError::Collective(what));
         };
-        let received = self.place(bytes(5));
-        self.push(vec![read(slots[1]), write(received)], Action::Copy { from: slots[1], to: received });
+        // The result holds the output where no rows land, and the others write theirs into it.
+        let received = slots[5];
+        if slots[1] != received {
+            self.push(vec![read(slots[1]), write(received)], Action::Copy { from: slots[1], to: received });
+        }
         // A word of each rank, which the collectives around the writes add up: what they move is the order they keep.
         let token = match among {
             Some(among) => {
@@ -679,20 +690,19 @@ impl Step {
         self.push(accesses, Action::Ragged {
             operand: slots[0],
             offsets: [slots[2], slots[3], slots[4]],
-            kinds: kinds[0] | kinds[1] << 2 | kinds[2] << 4,
+            kinds: kinds[0] | kinds[1] << 3 | kinds[2] << 6,
             updates,
             per_peer: updates / ranks as u32,
             row_bytes,
-            rows: [bytes(0) / row_bytes, bytes(1) / row_bytes],
+            rows: [bytes(0) / row_bytes, bytes(5) / row_bytes],
             received,
             among: among.cloned(),
         });
-        let mut accesses = vec![read(received), write(slots[5])];
+        // What reads the result waits for the others to have written it.
         if let Some((among, token)) = token {
-            self.exchange(among, Kind::AllReduce(Reduction::Sum), Vec::new(), &[(token, token)], Vec::new())?;
-            accesses.push(read(token.slot));
+            let sum = Kind::AllReduce(Reduction::Sum);
+            self.exchange(among, sum, Vec::new(), &[(token, token)], vec![update(received)])?;
         }
-        self.push(accesses, Action::Copy { from: received, to: slots[5] });
         Ok(())
     }
 
