@@ -554,8 +554,8 @@ def outputDeltaSmem (dtype : codegen.ir.MmaDType) (bq bkv dv : Nat) : Nat :=
   1024 + alignedTileBytesNat dtype (bq * dv) + alignedTileBytesNat dtype (min bkv bq * dv)
 
 /-- Whether a backward makes a delta of the output alone (`BackwardMakes`), which runs a kernel of its own. -/
-def deltaOfOutput (is_bwd : Bool) (makes : codegen.attention.plan.BackwardMakes) : Prop :=
-  is_bwd = true ∧ makes.query_grads = false ∧ makes.delta_of_output = true
+def deltaOfOutput (is_bwd : Bool) (makes : codegen.attention.plan.BackwardMakes) : Bool :=
+  is_bwd && !makes.query_grads && makes.delta_of_output
 
 private def PrefillCandOk
     (facts : codegen.legalize.NvidiaTargetFacts)
@@ -2019,14 +2019,16 @@ private theorem compute_prefill_smem_for_cfg_spec
                               dsimp only
                               -- `P` and `dS`, where the call makes the queries' gradient.
                               apply WP.spec_bind (Pₘ := fun (n : U32) => n.val = if cfg.query_grads = true then 2 else 0)
-                              · split <;> simp_all [WP.spec_ok]
+                              · split
+                                · rename_i h; simp only [WP.spec_ok, h, ↓reduceIte]; decide
+                                · rename_i h; simp only [WP.spec_ok, h, ↓reduceIte]; decide
                               intro pn hpn
                               cases hm8 : U32.checked_mul val3 pn with
-                              | none => simp only [lift, bind_ok, WP.spec_ok]
+                              | none => simp only [WP.spec_ok]
                               | some v8 =>
                                 have hv8 := attn_u32_checked_mul_some hm8
                                 rw [hpn] at hv8
-                                simp only [lift, bind_ok]
+                                dsimp only
                                 cases ha9 : U32.checked_add 1024#u32 v4 with
                                 | none => simp only [WP.spec_ok]
                                 | some v9 =>
@@ -2282,14 +2284,23 @@ private theorem output_delta_resources_spec (family : codegen.legalize.NvidiaIsa
                 rw [← hrows, hv3, hv2, hr0, hr1, hv, hv1]
                 omega
               dsimp only
-              cases family <;> simp only [Bool.false_eq_true, ↓reduceIte]
-              all_goals first
-                | (simp only [WP.spec_ok]; exact ⟨hsm, by decide, by decide, fun h => nomatch h⟩)
-                | (split_ifs with h32 h64 h128 h256 <;> simp only [WP.spec_ok] <;>
-                    refine ⟨hsm, by decide, by decide, fun _ => ⟨by decide, fun hle => ?_⟩⟩ <;>
-                    (first | (have : rows.val ≤ 32 := by scalar_tac) | (have : rows.val ≤ 64 := by scalar_tac)
-                      | (have : rows.val ≤ 128 := by scalar_tac) | (have : rows.val ≤ 256 := by scalar_tac) | skip) <;>
-                    simp only [] <;> omega)
+              cases family
+              case BlackwellTcgen05Tmem =>
+                simp only [bind_ok, ↓reduceIte]
+                split_ifs with h32 h64 h128 h256
+                · simp only [WP.spec_ok]
+                  exact ⟨hsm, by decide, by decide, fun _ => ⟨by decide, fun _ => by rw [← hrows]; scalar_tac⟩⟩
+                · simp only [WP.spec_ok]
+                  exact ⟨hsm, by decide, by decide, fun _ => ⟨by decide, fun _ => by rw [← hrows]; scalar_tac⟩⟩
+                · simp only [WP.spec_ok]
+                  exact ⟨hsm, by decide, by decide, fun _ => ⟨by decide, fun _ => by rw [← hrows]; scalar_tac⟩⟩
+                · simp only [WP.spec_ok]
+                  exact ⟨hsm, by decide, by decide, fun _ => ⟨by decide, fun _ => by rw [← hrows]; scalar_tac⟩⟩
+                · simp only [WP.spec_ok]
+                  exact ⟨hsm, by decide, by decide, fun _ => ⟨by decide, fun hle => by rw [← hrows] at hle; scalar_tac⟩⟩
+              all_goals
+                simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+                exact ⟨hsm, by decide, by decide, fun h => nomatch h⟩
 
 @[step]
 private theorem try_prefill_candidate_spec
@@ -2362,7 +2373,7 @@ private theorem try_prefill_candidate_spec
         apply hchecks res (by simpa [deltaOfOutput] using hrr.1) hrr.2.1 hrr.2.2.1 hrr.2.2.2.1
         intro hb
         obtain ⟨h32, _, hf⟩ := hrr.2.2.2.2 hb
-        exact ⟨h32, fun h => nomatch h, fun _ => by rw [← hone]; exact hf rfl⟩
+        exact ⟨h32, fun h => absurd h (by decide), fun _ => hone ▸ hf rfl⟩
     · simp only [↓reduceIte]
       cases hq : makes.query_grads
       · simp only [Bool.false_eq_true, ↓reduceIte]
@@ -2383,7 +2394,7 @@ private theorem try_prefill_candidate_spec
             apply hchecks res (by simpa [deltaOfOutput, hq, ho] using hrr.1) hrr.2.1 hrr.2.2.1 hrr.2.2.2.1
             intro hb
             obtain ⟨h32, hbc, _⟩ := hrr.2.2.2.2 hb
-            exact ⟨h32, fun _ => by simpa [deltaOfOutput, hq, ho] using hbc rfl, fun h => nomatch h⟩
+            exact ⟨h32, fun _ => by simpa [deltaOfOutput, hq, ho] using hbc rfl, fun h => absurd h (by decide)⟩
         · -- A delta of the output: its own kernel.
           simp only [↓reduceIte]
           apply WP.spec_bind (output_delta_resources_spec facts.family dtype block_q block_kv value_dim)
@@ -2396,7 +2407,7 @@ private theorem try_prefill_candidate_spec
             apply hchecks res (by simpa [deltaOfOutput, hq, ho] using hsm) (by omega) (by omega) h512
             intro hb
             obtain ⟨h32, hmin⟩ := hbw hb
-            exact ⟨h32, fun _ => by simpa [deltaOfOutput, hq, ho] using hmin (by omega), fun h => nomatch h⟩
+            exact ⟨h32, fun _ => by simpa [deltaOfOutput, hq, ho] using hmin (by omega), fun h => absurd h (by decide)⟩
       · -- The queries' gradient, and the keys' where asked.
         simp only [↓reduceIte, bind_ok]
         step as ⟨one_tile, hone⟩
@@ -2413,7 +2424,7 @@ private theorem try_prefill_candidate_spec
           apply hchecks res (by simpa [deltaOfOutput, hq] using hrr.1) hrr.2.1 hrr.2.2.1 hrr.2.2.2.1
           intro hb
           obtain ⟨h32, hbc, _⟩ := hrr.2.2.2.2 hb
-          exact ⟨h32, fun _ => by simpa [deltaOfOutput, hq] using hbc rfl, fun h => nomatch h⟩
+          exact ⟨h32, fun _ => by simpa [deltaOfOutput, hq] using hbc rfl, fun h => absurd h (by decide)⟩
 
 @[step]
 private theorem pick_prefill_kv_spec
