@@ -108,7 +108,7 @@ where
 {
     let index = GraphIndex::build(graph);
     let mut claimed: HashSet<NodeId> = HashSet::new();
-    let contracted = RefCell::new(ContractedDag::new(graph, &index));
+    let contracted = RefCell::new(ContractedDag::new(graph));
     let safe_admit = |rep: &Replacement| -> bool {
         let mut state = contracted.borrow_mut();
         let Some(check) = state.check_replacement(graph, &index, rep) else {
@@ -162,7 +162,6 @@ struct ApprovedContraction {
 /// commits in `O(|replaced_nodes| + |operands|)` with zero graph traversal; overlapping multi-branch
 /// contractions bound BFS and topological repair strictly to `[min_rep_ord, max_prod_ord]`.
 struct ContractedDag {
-    is_dag: bool,
     node_to_rep: Vec<Option<usize>>,
     single_ord: Vec<usize>,
     super_ord: Vec<usize>,
@@ -172,51 +171,13 @@ struct ContractedDag {
 }
 
 impl ContractedDag {
-    fn new(graph: &Graph, index: &GraphIndex) -> Self {
+    /// Initializes directly from `Graph`'s sequential definition-before-use order (`ir.rs:329-351`).
+    fn new(graph: &Graph) -> Self {
         let n = graph.nodes.len();
-        let mut indegree = vec![0usize; n];
-        for (i, node) in graph.nodes.iter().enumerate() {
-            if node.id.0 as usize != i {
-                return Self {
-                    is_dag: false,
-                    node_to_rep: vec![None; n],
-                    single_ord: vec![0; n],
-                    super_ord: Vec::new(),
-                    super_operands: Vec::new(),
-                    super_results: Vec::new(),
-                    by_ord: vec![None; n],
-                };
-            }
-            for &op in &node.operands {
-                if let Some((pid, _)) = index.producer_of(op)
-                    && (pid.0 as usize) < n
-                {
-                    indegree[i] += 1;
-                }
-            }
-        }
-        let mut queue: VecDeque<usize> = (0..n).filter(|&i| indegree[i] == 0).collect();
-        let mut single_ord = vec![0usize; n];
-        let mut by_ord = vec![None; n];
-        let mut next_ord = 0usize;
-        while let Some(u) = queue.pop_front() {
-            single_ord[u] = next_ord;
-            by_ord[next_ord] = Some(DagVertex::Single(NodeId(u as u32)));
-            next_ord += 1;
-            for &res in &graph.nodes[u].results {
-                for &dst in index.users_of(res) {
-                    let di = dst.0 as usize;
-                    if di < n {
-                        indegree[di] -= 1;
-                        if indegree[di] == 0 {
-                            queue.push_back(di);
-                        }
-                    }
-                }
-            }
-        }
+        let single_ord: Vec<usize> = (0..n).collect();
+        let by_ord: Vec<Option<DagVertex>> =
+            (0..n).map(|i| Some(DagVertex::Single(NodeId(i as u32)))).collect();
         Self {
-            is_dag: next_ord == n,
             node_to_rep: vec![None; n],
             single_ord,
             super_ord: Vec::new(),
@@ -265,7 +226,7 @@ impl ContractedDag {
         index: &GraphIndex,
         rep: &Replacement,
     ) -> Option<ApprovedContraction> {
-        if !self.is_dag || rep.replaced_nodes.is_empty() {
+        if rep.replaced_nodes.is_empty() {
             return None;
         }
         let n = graph.nodes.len();
@@ -345,7 +306,7 @@ impl ContractedDag {
         // Bounded contracted-DAG reachability strictly within `ord <= max_p`.
         let mut forward_in_span: HashSet<DagVertex> = HashSet::new();
         let mut queue: VecDeque<DagVertex> = VecDeque::new();
-        let mut push_live_users =
+        let push_live_users =
             |res: ValueId, queue: &mut VecDeque<DagVertex>, seen: &mut HashSet<DagVertex>| -> bool {
                 for &u in index.users_of(res) {
                     if replaced_set.contains(&u) {
