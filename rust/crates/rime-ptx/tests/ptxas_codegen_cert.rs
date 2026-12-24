@@ -1184,6 +1184,8 @@ ptxas: &Path, version: Version) -> Report {
         ("attn_bwd_latent_sm89", TargetSm::Sm89, 32, 192, 128, SwizzleMode::None),
         ("attn_bwd_wide_sm120a", TargetSm::Sm120a, 32, 256, 256, SwizzleMode::B128),
         ("attn_bwd_latent_sm120a", TargetSm::Sm120a, 32, 192, 128, SwizzleMode::B128),
+        // Heads 144 wide take 32-byte atoms, which the column groups' parts of `P` and `dS` cross.
+        ("attn_bwd_wide_sm120a_b32", TargetSm::Sm120a, 32, 144, 144, SwizzleMode::B32),
     ] {
         if !ptxas_supports_target(version, sm) {
             continue;
@@ -2481,6 +2483,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             round_logits: true,
             emit_best: true,
             keep_oob_logsumexp: false,
+            store_logits: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2508,6 +2511,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             round_logits: false,
             emit_best: true,
             keep_oob_logsumexp: false,
+            store_logits: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2694,6 +2698,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                         round_logits: false,
                         emit_best: true,
                         keep_oob_logsumexp: false,
+                        store_logits: false,
                     })
                     .unwrap(),
                 ),
@@ -2769,6 +2774,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 round_logits: false,
                 emit_best: false,
                 keep_oob_logsumexp: false,
+                store_logits: false,
             })
             .unwrap();
             check_clean_cubin(
