@@ -14,11 +14,11 @@ use crate::codegen::gemm::plan::{
     GemmScaleMode, RawOperand,
 };
 use crate::codegen::hooks::emit::{
-    KEPT, Run, Site, defect, emit_store, emit_stored_address, emit_where, held_over, register,
+    KEPT, Run, SUM, Site, defect, emit_store, emit_stored_address, emit_where, held_over, register,
 };
 use crate::codegen::hooks::{Dtype, Extent, Kind, Program, Value};
 use crate::codegen::ir::{MmaDType, PtxParam, PtxParamKind, PtxType};
-use crate::codegen::legalize::NvidiaTargetFacts;
+use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::tma::BufferDType;
 
 /// A kernel's parameters and formal buffers as its builder lays them, which `Hooked::declare` extends.
@@ -77,7 +77,9 @@ const OUTPUT: (&str, &str) = ("p_hook_o", "%hko");
 
 /// Where a kernel that stores a row of a thread's elements at once keeps an element's further outputs: the
 /// element's column among the row's `width`, each output's row stored after it (`Hooked::store_kept`) as the
-/// kernel stores its own, so their stores coalesce as the output's do.
+/// kernel stores its own, so their stores coalesce as the output's do. Such a kernel walks a row's columns in
+/// order, a thread a row, each row of `width` starting at a multiple of `width` of its output tile: an output
+/// summed over runs of a row's columns sums each run in that order (`summed`).
 #[derive(Debug, Clone, Copy)]
 pub struct Kept {
     pub column: u32,
@@ -294,14 +296,17 @@ impl<'a> Hooks<'a> {
             _ => false,
         };
         let programs = self.epilogue.into_iter().chain([self.a, self.b].into_iter().flatten().map(|read| read.program));
-        // A row statistic summed over runs of its columns (`hooks::Output::summed`) is stored by no GEMM kernel yet.
         for program in programs {
-            if (program.reads_group() && !grouped)
-                || (program.makes_fp8() && !facts.supports_fp8)
-                || program.sums_rows()
-            {
+            if (program.reads_group() && !grouped) || (program.makes_fp8() && !facts.supports_fp8) {
                 return Err(GemmPlanError::ProgramUnfit);
             }
+        }
+        // An output summed over runs of a row's columns is a product's epilogue's, whose kernels walk its rows
+        // (`sums_on`).
+        if self.epilogue.is_some_and(Program::sums_rows)
+            && !matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
+        {
+            return Err(GemmPlanError::ProgramUnfit);
         }
         // A packed operand's rows hold K's whole groups, a row's bytes within the kernels' 32-bit row offsets.
         let packed_rows_fit = |read: Read<'_>| match read.stored {
@@ -335,6 +340,24 @@ impl<'a> Hooks<'a> {
             (_, Some(Read { stored: Stored::Packed(_), .. })) if b_kn => Err(GemmPlanError::ProgramUnfit),
             _ => Ok(()),
         }
+    }
+
+    /// Whether the kernel `plan` lays out stores the epilogue's outputs summed over runs of a row's columns
+    /// (`hooks::Output::summed`): a kernel walking each row's columns in order, a thread a row (Blackwell's
+    /// tcgen05 epilogue, `Kept`; Hopper's and the mma.sync kernels' fragments hold a row's columns across a
+    /// quad's threads, whose runs none of them sums yet), whose output tile (a gated pair's half of `tile_n`)
+    /// holds whole runs, so no run's columns lie in two CTAs.
+    pub fn sums_on(&self, family: NvidiaIsaFamily, tile_n: u32, req: GemmPlanRequest) -> Result<(), GemmPlanError> {
+        let Some(program) = self.epilogue.filter(|program| program.sums_rows()) else {
+            return Ok(());
+        };
+        let tile = if req.epilogue.is_gated_packed() { tile_n / 2 } else { tile_n };
+        let whole_runs =
+            program.outputs().iter().filter_map(|output| output.summed).all(|span| tile.is_multiple_of(u32::from(span)));
+        if family != NvidiaIsaFamily::BlackwellTcgen05Tmem || !whole_runs {
+            return Err(GemmPlanError::ProgramUnfit);
+        }
+        Ok(())
     }
 
     /// Whether its programs fit the product `req` names (`Hooked::fits`, `Read::fits`).
@@ -433,8 +456,9 @@ impl<'a> Hooked<'a> {
 
     /// The program's sides as the kernel's next arguments (`p_hook_s{i}`, `p_hook_a{i}`, `p_hook_b{i}` by
     /// role) and an epilogue's outputs past the first as its next results (`p_hook_o{j}`), each over `extents`
-    /// (`Program::side_specs`; an output the product's shape, of its own type): none where a side's runs are
-    /// ones the ABI states no divisor for.
+    /// (`Program::side_specs`; an output the product's shape, of its own type, a summed one `[ceil(cols /
+    /// span), rows]` FP32): none where a side's or a summed output's runs are ones the ABI states no divisor
+    /// for.
     pub fn declare(&self, declared: &mut Declared<'_>, extents: Extents) -> Result<(), GemmPlanError> {
         let (param, _) = self.role.sides();
         let specs = self
@@ -462,8 +486,16 @@ impl<'a> Hooked<'a> {
                 .param_roles
                 .push(FormalParamRole::DeviceRet(declared.ret_specs.len() as u8));
             let mut dims = [DimConstraint::AnyPos; 5];
-            dims[0] = rows.whole();
-            dims[1] = cols.whole();
+            match made.summed {
+                Some(span) => {
+                    dims[0] = cols.runs(span).ok_or(GemmPlanError::ProgramUnfit)?;
+                    dims[1] = rows.whole();
+                }
+                None => {
+                    dims[0] = rows.whole();
+                    dims[1] = cols.whole();
+                }
+            }
             declared.ret_specs.push(FormalBufferSpec {
                 dtype_mask: dtype_bit(made.dtype.buffer()),
                 rank: Some(2),
@@ -576,6 +608,17 @@ impl<'a> Hooked<'a> {
         self.made(body, lanes, element, accurate, None, |at| !held[at])
     }
 
+    /// The columns a thread walking whole runs of every summed output takes at once (the least common multiple
+    /// of their spans), where the program sums any: a site whose threads stride a row's columns walks such
+    /// segments in order instead (`summed`).
+    pub fn summed_segment(&self) -> Option<u32> {
+        self.program
+            .outputs()
+            .iter()
+            .filter_map(|output| output.summed.map(u32::from))
+            .reduce(|segment, span| segment / gcd(segment, span) * span)
+    }
+
     /// The register `value`'s node writes (`emit::register`).
     pub fn register(&self, value: Value) -> String {
         register(self.program, value)
@@ -620,19 +663,15 @@ impl<'a> Hooked<'a> {
             }
         };
         for (output, made) in self.program.outputs().iter().enumerate().skip(1) {
-            match (kept, row_stored(made.dtype)) {
-                (Some(kept), Some(_)) => body.push(format!(
+            let base = format!("{}{output}", OUTPUT.1);
+            match (made.summed, kept, row_stored(made.dtype)) {
+                (Some(span), _, _) => summed(body, output, u32::from(span), &outputs[output], &base, element, kept),
+                (None, Some(kept), Some(_)) => body.push(format!(
                     "mov.f32 {KEPT}{}, {};",
                     kept_index(output, kept.width, kept.column),
                     outputs[output]
                 )),
-                _ => store(
-                    body,
-                    &outputs[output],
-                    made.dtype,
-                    &format!("{}{output}", OUTPUT.1),
-                    element,
-                ),
+                (None, _, _) => store(body, &outputs[output], made.dtype, &base, element),
             }
         }
         outputs[0].clone()
@@ -647,7 +686,7 @@ impl<'a> Hooked<'a> {
         mut stores: impl FnMut(&mut Vec<String>, &[String], GemmOutputDType, &str),
     ) {
         for (output, made) in self.program.outputs().iter().enumerate().skip(1) {
-            if let Some(dtype) = row_stored(made.dtype) {
+            if let (None, Some(dtype)) = (made.summed, row_stored(made.dtype)) {
                 let row: Vec<String> = (0..width)
                     .map(|column| format!("{KEPT}{}", kept_index(output, width, column)))
                     .collect();
@@ -667,6 +706,86 @@ const fn kept_index(output: usize, width: u32, column: u32) -> u32 {
 fn store(body: &mut Vec<String>, value: &str, dtype: Dtype, base: &str, element: Element<'_>) {
     emit_stored_address(body, dtype, base, element.stored, element.col, element.cols);
     emit_store(body, value, dtype, "%hkd0");
+}
+
+/// `value`, output `output` at `element`, added to its run's sum (`SUM`): runs of `span` of a row's columns,
+/// the run's sum stored in FP32 at `[col / span, row]` of the `[ceil(cols / span), rows]` buffer at `base`
+/// at its last column inside the output (the run's or the output's last), a column past the output adding
+/// nothing. The thread walks each run's columns in order, a row of them kept at `kept` where the kernel keeps
+/// rows (`Kept`), else whole runs (`Hooked::summed_segment`): a run's first and last columns are known as the
+/// kernel is built where its rows hold whole runs (`width % span == 0`) or its runs whole rows (`span % width
+/// == 0`), else found at each column; each sum adds the run's values in column order, the same order every
+/// launch.
+fn summed(
+    body: &mut Vec<String>,
+    output: usize,
+    span: u32,
+    value: &str,
+    base: &str,
+    element: Element<'_>,
+    kept: Option<Kept>,
+) {
+    let (sum, col, cols) = (format!("{SUM}{output}"), element.col, element.cols);
+    // Whether this column starts and ends its run: `Some` where the kernel's layout says so, `None` where its
+    // column says so at run time.
+    let (starts, ends) = match kept {
+        Some(Kept { column, width }) if width.is_multiple_of(span) => {
+            (Some(column % span == 0), Some(column % span == span - 1))
+        }
+        Some(Kept { column, width }) if span.is_multiple_of(width) => {
+            ((column != 0).then_some(false), (column + 1 != width).then_some(false))
+        }
+        _ => (None, None),
+    };
+    body.push(format!("setp.lt.u32 %hkq0, {col}, {cols};"));
+    match starts {
+        Some(true) => body.push(format!("mov.f32 {sum}, 0f00000000;")),
+        Some(false) => {}
+        None => {
+            emit_run_place(body, "%hkr0", col, span);
+            body.push("setp.eq.u32 %hkq1, %hkr0, 0;".into());
+            body.push(format!("@%hkq1 mov.f32 {sum}, 0f00000000;"));
+        }
+    }
+    body.push(format!("@%hkq0 add.f32 {sum}, {sum}, {value};"));
+    match ends {
+        Some(true) => body.push("mov.pred %hkq1, %hkq0;".into()),
+        Some(false) => {
+            body.push(format!("add.u32 %hkr1, {col}, 1;"));
+            body.push(format!("setp.eq.and.u32 %hkq1, %hkr1, {cols}, %hkq0;"));
+        }
+        None => {
+            body.push(format!("add.u32 %hkr1, {col}, 1;"));
+            emit_run_place(body, "%hkr0", "%hkr1", span);
+            body.push("setp.eq.u32 %hkq1, %hkr0, 0;".into());
+            body.push(format!("setp.eq.or.u32 %hkq1, %hkr1, {cols}, %hkq1;"));
+            body.push("and.pred %hkq1, %hkq1, %hkq0;".into());
+        }
+    }
+    if span.is_power_of_two() {
+        body.push(format!("@%hkq1 shr.u32 %hkr0, {col}, {};", span.trailing_zeros()));
+    } else {
+        body.push(format!("@%hkq1 div.u32 %hkr0, {col}, {span};"));
+    }
+    body.push(format!("@%hkq1 mul.wide.u32 %hkd1, %hkr0, {};", element.rows));
+    body.push(format!("@%hkq1 cvt.u64.u32 %hkd2, {};", element.stored));
+    body.push("@%hkq1 add.u64 %hkd1, %hkd1, %hkd2;".into());
+    body.push("@%hkq1 shl.b64 %hkd1, %hkd1, 2;".into());
+    body.push(format!("@%hkq1 add.u64 %hkd1, %hkd1, {base};"));
+    body.push(format!("@%hkq1 st.global.f32 [%hkd1], {sum};"));
+}
+
+const fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+/// `col`'s place in its run of `span` columns (`col % span`) into `dst`.
+fn emit_run_place(body: &mut Vec<String>, dst: &str, col: &str, span: u32) {
+    if span.is_power_of_two() {
+        body.push(format!("and.b32 {dst}, {col}, {};", span - 1));
+    } else {
+        body.push(format!("rem.u32 {dst}, {col}, {span};"));
+    }
 }
 
 /// One element of a GEMM's epilogue: the element program where the call gives one (`hook`, its lanes the

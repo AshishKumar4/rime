@@ -3115,6 +3115,7 @@ pub fn plan_grouped_gmm_called(
     } else {
         plan.exec_family()
     };
+    hooks.sums_on(exec_family, plan.tile_n, req)?;
     hooks.read_on(!spec.b_kn || b_kn_swz.is_some())?;
     // A block's own `cp.async` ring (no copying warpgroup beside it, `plan::copies_beside`) drains at each of a CTA's
     // tiles before it fills for the next: the protocol audit rejects that bubble wherever its launches hold many deep
