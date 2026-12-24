@@ -28,6 +28,7 @@ pub const F64: Format = Format { exponent: 11, fraction: 52, top: Top::Ieee };
 pub const F32: Format = Format { exponent: 8, fraction: 23, top: Top::Ieee };
 pub const F16: Format = Format { exponent: 5, fraction: 10, top: Top::Ieee };
 pub const BF16: Format = Format { exponent: 8, fraction: 7, top: Top::Ieee };
+pub const TF32: Format = Format { exponent: 8, fraction: 10, top: Top::Ieee };
 pub const E4M3: Format = Format { exponent: 4, fraction: 3, top: Top::OneNan };
 pub const E5M2: Format = Format { exponent: 5, fraction: 2, top: Top::Ieee };
 pub const E2M1: Format = Format { exponent: 2, fraction: 1, top: Top::Numbers };
@@ -37,6 +38,8 @@ pub const E2M1: Format = Format { exponent: 2, fraction: 1, top: Top::Numbers };
 pub enum Rounding {
     /// The nearer, and of two that are as near, the one that ends in zero.
     Nearest,
+    /// The nearer, and of two that are as near, the one further from zero (`.rna`).
+    NearestAway,
     Zero,
     Down,
     Up,
@@ -164,7 +167,7 @@ impl Format {
     /// What is beyond the largest number, once it is rounded.
     const fn beyond(self, rounding: Rounding, saturates: bool, negative: bool) -> u64 {
         let away = match rounding {
-            Rounding::Nearest => true,
+            Rounding::Nearest | Rounding::NearestAway => true,
             Rounding::Zero => false,
             Rounding::Down => negative,
             Rounding::Up => !negative,
@@ -218,6 +221,7 @@ const fn kept(rounding: Rounding, negative: bool, digits: u128, cut: u32, more: 
     let is_between = rest != 0 || more;
     let up = match rounding {
         Rounding::Nearest => rest > half || rest == half && (more || whole % 2 == 1),
+        Rounding::NearestAway => rest >= half,
         Rounding::Zero => false,
         Rounding::Down => negative && is_between,
         Rounding::Up => !negative && is_between,
@@ -994,6 +998,25 @@ mod tests {
                 assert_eq!(rounded, sign + if is_past { beyond } else { *nearest }, "{of:?} {x:e}");
             }
         }
+    }
+
+    #[test]
+    fn fp32_becomes_the_nearest_tf32_away_from_zero() {
+        let tf32 = |bits: u64| convert(F32, TF32, Rounding::NearestAway, false, bits) << 13;
+        let mut bits = Bits(11);
+        for _ in 0..200_000 {
+            let own = bits.float(F32);
+            let want = match F32.decode(own).kind {
+                Kind::Nan => TF32.nan() << 13,
+                Kind::Infinity => own,
+                // Half a TF32 unit onto the magnitude, the 13 bits past TF32's 10 cleared.
+                Kind::Number => (own + 0x1000) & 0xFFFF_E000,
+            };
+            assert_eq!(tf32(own), want, "{own:x}");
+        }
+        // Half way between 1 and the TF32 after it: away from zero, where the nearest even is 1.
+        let tie = 0x3F80_1000;
+        assert_eq!([tf32(tie), convert(F32, TF32, Rounding::Nearest, false, tie) << 13], [0x3F80_2000, 0x3F80_0000]);
     }
 
     #[test]

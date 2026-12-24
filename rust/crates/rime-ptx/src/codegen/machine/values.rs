@@ -6,7 +6,7 @@
 //! what an instruction computes: [`eval_val`] alone says that.
 
 use crate::codegen::inst::ScalarOp;
-use crate::codegen::semantics::{self, BF16, Comparison, E2M1, E4M3, E5M2, F16, F32, F64, Format, Rounding};
+use crate::codegen::semantics::{self, BF16, Comparison, E2M1, E4M3, E5M2, F16, F32, F64, Format, Rounding, TF32};
 
 pub(super) const LANES: usize = 32;
 pub(super) const ALL_LANES: u32 = u32::MAX;
@@ -88,7 +88,7 @@ const fn pair(to: Format, saturates: bool, high: u64, low: u64) -> u64 {
 #[inline(always)]
 pub(super) const fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
     use Comparison::{Eq, Ge, Gt, Le, Lt, Ne};
-    use Rounding::{Down, Nearest, Up, Zero};
+    use Rounding::{Down, Nearest, NearestAway, Up, Zero};
     use semantics as sem;
     let [a, b, c] = s;
     // Of a register of 64 bits, those that one of 32 has.
@@ -254,6 +254,8 @@ pub(super) const fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
         ScalarOp::CvtF32F16 => sem::convert(F16, F32, Nearest, false, sem::low(16, a)),
         ScalarOp::CvtBf16F32 => sem::convert(F32, BF16, Nearest, false, x),
         ScalarOp::CvtF16F32 => sem::convert(F32, F16, Nearest, false, x),
+        // As devices hold a TF32: the fp32 it stands for, 13 bits past its fraction cleared.
+        ScalarOp::CvtTf32F32 => sem::convert(F32, TF32, NearestAway, false, x) << 13,
         ScalarOp::CvtBf16x2F32 => pair(BF16, false, x, y),
         ScalarOp::CvtF16x2F32 => pair(F16, false, x, y),
         ScalarOp::CvtE4m3x2F32 => pair(E4M3, true, x, y),
