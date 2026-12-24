@@ -7047,7 +7047,15 @@ mod tests {
             }
         }
         // Grouped: rows gathered over three matrices `W[3, 48, 72]`, the second group empty.
-        let (groups, n, k, m_src, m_out) = (3usize, 72usize, 48usize, 10usize, 12usize);
+        let mut report = Vec::new();
+        for (tag, groups, n, offsets, grid) in [
+            ("empty", 3usize, 72usize, vec![0i32, 5, 5, 12], 2u32),
+            ("two", 2, 72, vec![0, 5, 12], 2),
+            ("n64", 3, 64, vec![0, 5, 5, 12], 2),
+            ("grid1", 3, 72, vec![0, 5, 5, 12], 1),
+            ("grid4", 3, 72, vec![0, 5, 5, 12], 4),
+        ] {
+        let (k, m_src, m_out) = (48usize, 10usize, 12usize);
         let req = GemmPlanRequest {
             kind: GemmKernelKind::GroupedGmm,
             output_dtype: GemmOutputDType::F32,
@@ -7064,13 +7072,13 @@ mod tests {
         req,
         b_kn: true, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
+        let entry = kern.ptx_text.lines().find(|l| l.contains(".entry")).unwrap_or("").to_string();
         let (a, w) = (draw(m_src * k, 3), draw(groups * k * n, 4));
-        let offsets: [i32; 4] = [0, 5, 5, 12];
         let gather: [i32; 12] = [9, 0, 4, 2, 7, 1, 8, 3, 6, 5, 2, 0];
         let words = |values: &[i32]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
         let res = run_ptx_grid(
             &kern.ptx_text,
-            [2, 1],
+            [grid, 1],
             kern.threads_per_block,
             kern.smem_bytes,
             &[
@@ -7088,15 +7096,23 @@ mod tests {
             vec![bf16_bytes(&a), bf16_bytes(&w), words(&offsets), words(&gather), vec![0u8; m_out * n * 4]],
         );
         let out = read_f32s(&res.buffers[4]);
+        let mut bad = Vec::new();
         for t in 0..m_out {
-            let group = if t < 5 { 0 } else { 2 };
+            let group = (0..groups).find(|&g| (offsets[g] as usize) <= t && t < offsets[g + 1] as usize).unwrap();
             let row = gather[t] as usize;
             for c in 0..n {
                 let want: f64 = (0..k).map(|i| a[row * k + i] as f64 * w[(group * k + i) * n + c] as f64).sum();
                 let got = out[t * n + c] as f64;
-                assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "grouped ({t},{c}): {got} vs {want}");
+                if (got - want).abs() > 1e-4 * want.abs().max(1.0) {
+                    bad.push((t, c));
+                }
             }
         }
+        let rows: std::collections::BTreeSet<usize> = bad.iter().map(|b| b.0).collect();
+        let cols: std::collections::BTreeSet<usize> = bad.iter().map(|b| b.1).collect();
+        report.push(format!("{tag}: {entry} thr {} bad {} rows {:?} cols {:?}..{:?}", kern.threads_per_block, bad.len(), rows, cols.first(), cols.last()));
+        }
+        panic!("DIAG {}", report.join(" | "));
     }
 
     #[test]
