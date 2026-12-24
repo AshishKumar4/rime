@@ -83,6 +83,24 @@ impl HookBuilder {
         self.made(made)
     }
 
+    /// A side operand held whole declared as `side` lays it (one axis `#*/count` or `+*/count`, every slot or
+    /// part of its `count` entries), read entry by entry (`entry`): its place among the program's sides.
+    fn declare(&mut self, dtype_tag: &str, group: bool, row: &str, col: &str) -> PyResult<u8> {
+        let index = Index {
+            group,
+            row: Axis::parse(row).map_err(hook_err)?,
+            col: Axis::parse(col).map_err(hook_err)?,
+        };
+        let dtype = dtype(dtype_tag)?;
+        self.building()?.declare(dtype, index).map_err(hook_err)
+    }
+
+    /// Entry `at` of the side held whole `declare` made `side`, at the element.
+    fn entry(&mut self, side: u8, at: u16) -> PyResult<usize> {
+        let made = self.building()?.entry(side, at);
+        self.made(made)
+    }
+
     /// The element's `"row"`, `"col"` or `"group"`, an FP32 value, or an unsigned one where `unsigned`.
     #[pyo3(signature = (name, unsigned = false))]
     fn coordinate(&mut self, name: &str, unsigned: bool) -> PyResult<usize> {
