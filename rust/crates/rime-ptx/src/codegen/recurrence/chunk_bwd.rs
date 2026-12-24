@@ -1049,11 +1049,10 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         }
         reversed(body, "%r_kidx", "%r_cidx");
         // The chunk's tokens: a tail's rows past them store nothing; a table's chunk of none (past its row's last)
-        // leaves the state's gradient as it is.
+        // leaves the state's gradient as it is, its slice of the tape zero (step 1).
         emit_chunk_span(body, spec, c, "%r_cidx", "%r_valid", "%rd_cidx");
         if spec.requested_chunks > 0 {
             body.push("setp.eq.u32 %p_oob, %r_valid, 0;".into());
-            body.push("@%p_oob bra L_CHUNK_SKIP;".into());
         }
         body.push(format!("mul.lo.u64 %rd_dvn_c, %rd_cidx, {};", token_stride(hv, dv) * 2));
         body.push("add.u64 %rd_dvn_c, %rd_dvn_c, %rd_dvn;".into());
@@ -1076,6 +1075,9 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         body.push("shl.b32 %r_soff, %r_i, 2;".into());
         body.push("add.u32 %r_saddr, %r_dhf_addr, %r_soff;".into());
         body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
+        if spec.requested_chunks > 0 {
+            body.push("@%p_oob mov.f32 %f_tmp, 0f00000000;".into());
+        }
         body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
         body.push("@!%p_in bra L_SAVE_DH_PACK;".into());
         body.push(format!("mad.lo.u32 %r_idx, %r_lr, {dv}, %r_lc;"));
@@ -1095,6 +1097,9 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         body.push("add.u32 %r_i, %r_i, 128;".into());
         body.push("bra L_SAVE_DH;".into());
         body.push("L_SAVE_DHE:".into());
+        if spec.requested_chunks > 0 {
+            body.push("@%p_oob bra L_CHUNK_SKIP;".into());
+        }
 
         // 2. Compute causal decayed `S[C, C]` (BF16/F16 core-matrix or row-major).
         if by_threads {

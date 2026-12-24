@@ -4456,7 +4456,7 @@ mod tests {
         //    key heads, interleaved and each head's values its own, a nonzero entering state, and `T = 100`: a whole
         //    chunk and a tail, then a packed row's chunk table of documents starting at tokens 40 and 90 (each a chunk
         //    of its own, its state entering as zero, the state before it taking none of its gradient) and an entry
-        //    past the row's last chunk of no tokens.
+        //    past the row's last chunk of no tokens at the row's end (`[T, 0, 0]`), its slice of the dH tape zero.
         let (hv_n, hk_n, c_sz, dk_c, dv_c, vq_c) = (4usize, 2usize, 64usize, 16usize, 32usize, 16usize);
         let group = hv_n / hk_n;
         let t_sz = 100usize;
@@ -4485,7 +4485,7 @@ mod tests {
             // The table, `[1, NC, 3]` words: each chunk's first token, tokens and document start, then none.
             let entry = |ch: usize| match spans.get(ch) {
                 Some(&(first, n)) => [first as i32, n as i32, i32::from(resets[ch])],
-                None => [0, 0, 0],
+                None => [t_sz as i32, 0, 0],
             };
             let table: Vec<i32> = (0..table_chunks).flat_map(entry).collect();
             let table_bytes: Vec<u8> = table.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -4558,6 +4558,7 @@ mod tests {
 
             // Exact f64 backward reference, each value head's (the chunked equations with `H_chunks` and `V_new`).
             let mut ref_dh0 = vec![0.0f64; hv_n * dk_c * dv_c];
+            let mut ref_dhc = vec![0.0f64; hv_n * nc * dk_c * dv_c];
             let mut ref_dv_new = vec![0.0f64; t_sz * hv_n * dv_c];
             let [mut ref_dq, mut ref_dk, mut ref_dw] = [(); 3].map(|()| vec![0.0f64; t_sz * hv_n * dk_c]);
             let mut ref_dg = vec![0.0f64; t_sz * hv_n];
@@ -4573,6 +4574,7 @@ mod tests {
                 let mut dh_exit: Vec<f64> = (0..dk_c * dv_c).map(|i| dhf_init[h * dk_c * dv_c + i] as f64).collect();
                 for ch in (0..spans.len()).rev() {
                     let (t0, n) = spans[ch];
+                    ref_dhc[(h * nc + ch) * dk_c * dv_c..][..dk_c * dv_c].copy_from_slice(&dh_exit);
                     let g_end = g(ch, c_sz - 1, h);
                     let decayed = |i: usize, j: usize| (g(ch, i, h) - g(ch, j, h)).exp2();
                     let s_mat: Vec<f64> = (0..c_sz * c_sz)
@@ -4714,13 +4716,15 @@ mod tests {
                         bf16_bytes(&cw),
                         f32_bytes(&cg),
                         f32_bytes(&dhf_init),
-                        vec![0u8; hv_n * nc * dk_c * dv_c * 4],
+                        f32_bytes(&vec![7.0; hv_n * nc * dk_c * dv_c]),
                         vec![0u8; hv_n * dk_c * dv_c * 4],
                         vec![0u8; t_sz * hv_n * dv_c * 2],
                         table_bytes.clone(),
                     ],
                 );
                 near(&format!("ChunkBwdDqDh ({sm:?}, {layout}) dH0"), &read_f32s(&r1.buffers[7]), &ref_dh0, 2e-2);
+                // Each chunk's exiting gradient on the tape, a table's entry past the row's last zero over 7.0.
+                near(&format!("ChunkBwdDqDh ({sm:?}, {layout}) dH_c"), &read_f32s(&r1.buffers[6]), &ref_dhc, 2e-2);
                 let dv_new = read_bf16s(&r1.buffers[8]);
                 near(&format!("ChunkBwdDqDh ({sm:?}, {layout}) dV_new"), &dv_new, &ref_dv_new, 2e-2);
 
@@ -5354,7 +5358,7 @@ mod tests {
                 if i == c_w - 1 {
                     s += ref_dg_end;
                 }
-                ref_dg_w[i] = ln2 * s;
+                ref_dg_w[i] = std::f64::consts::LN_2 * s;
             }
             let tight_tmem = NvidiaTargetFacts {
                 max_tmem_columns: 64,

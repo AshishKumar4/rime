@@ -1171,10 +1171,11 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         body.push(format!("mul.lo.u64 %rd_dst, %rd_cidx, {value_rows};"));
         body.push("add.u64 %rd_dst, %rd_dst, %rd_vn_v;".into());
         if spec.requested_chunks > 0 {
-            // A table's chunk of no tokens (past its row's last) leaves the state as it is; one starting a document
-            // enters it as zero, the row's state before it another document's.
+            // A table's chunk of no tokens (past its row's last) leaves the state as it is, its entering state on the
+            // tape zero (step 1); one starting a document enters it as zero, the row's state before it another
+            // document's.
             body.push("setp.eq.u32 %p_oob, %r_valid, 0;".into());
-            body.push("@%p_oob bra L_CHUNK_SKIP;".into());
+            body.push("@%p_oob bra L_CHUNK_KEPT;".into());
             emit_chunk_reset(body, spec, "%r_kidx");
             body.push("@!%p_reset bra L_CHUNK_KEPT;".into());
             emit_each_element(body, dk_pad, bv, "HR", |body| {
@@ -1197,6 +1198,9 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
             body.push("shl.b32 %r_soff, %r_i, 2;".into());
             body.push("add.u32 %r_saddr, %r_hf_addr, %r_soff;".into());
             body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
+            if spec.requested_chunks > 0 {
+                body.push("@%p_oob mov.f32 %f_tmp, 0f00000000;".into());
+            }
             body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
             body.push(format!("mad.lo.u32 %r_idx, %r_lr, {dv}, %r_lc;"));
             body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
@@ -1211,6 +1215,9 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
             body.push("fence.proxy.async.shared::cta;".into());
         }
         body.push("bar.sync 0;".into());
+        if spec.requested_chunks > 0 {
+            body.push("@%p_oob bra L_CHUNK_SKIP;".into());
+        }
 
         // 2. `V_new = U - W H_c` a slice of values at a time, to `p_v_new` (a tail's rows none) and in place of
         //    `U`'s slice, which the state's update reads.
@@ -2807,8 +2814,9 @@ mod tests {
     /// A packed row's documents through the WY and state launches of a chunk table on every family, against float64
     /// of each document alone: two batch rows of 150 tokens whose documents start at tokens 40 and 130 (the first
     /// continuing the row's entering state), each document starting a chunk of its own (`[0, 40)`, `[40, 104)`,
-    /// `[104, 130)`, `[130, 150)`) and a table entry past the row's last chunk of no tokens; each chunk's decays a
-    /// head's, cumulative from its first token. `W` and `U` are each chunk's own, each chunk's entering state the one
+    /// `[104, 130)`, `[130, 150)`) and a table entry past the row's last chunk of no tokens at the row's end
+    /// (`[T, 0, 0]`), its entering state on the tape zero; each chunk's decays a head's, cumulative from its first
+    /// token. `W` and `U` are each chunk's own, each chunk's entering state the one
     /// its document leaves before it (a document's first chunk's zero), `V_new` and the final state the last
     /// document's, within the bf16 rounding the launches' tensor cores read.
     #[test]
@@ -2822,7 +2830,7 @@ mod tests {
             for (&(first, n), &reset) in spans.iter().zip(&starts_document) {
                 table.extend([first as i32, n as i32, i32::from(reset)]);
             }
-            table.extend([0, 0, 0]);
+            table.extend([t as i32, 0, 0]);
         }
         let mut state = 0x9e37_79b9u32;
         let mut draw = || {
@@ -2922,9 +2930,9 @@ mod tests {
                 f32_bytes(&tokens(&g, HEADS, t, 1)),
                 f32_bytes(&h0),
                 table_bytes.clone(),
-                vec![0u8; heads * table_chunks * dk * dv * 4],
-                vec![0u8; heads * t * dv * 2],
-                vec![0u8; heads * dk * dv * 4],
+                f32_bytes(&vec![SENTINEL; heads * table_chunks * dk * dv]),
+                bf16_bytes(&vec![SENTINEL; heads * t * dv]),
+                f32_bytes(&vec![SENTINEL; heads * dk * dv]),
             ];
             let names = ["p_k", "p_w", "p_u", "p_g", "p_h0", "p_chunks", "p_h_chunks", "p_v_new", "p_h_final"];
             let GridDimRule::Fixed(blocks) = kernel.formal_abi.grid_rules[1] else { panic!("a head's value blocks") };
@@ -2941,9 +2949,9 @@ mod tests {
                     );
                 }
             }
-            // The entering states of the row's chunks; the table's entry past them holds none.
+            // The entering states of the row's chunks, the table's entry past them zero over its sentinel.
             for h in 0..heads {
-                for chunk in 0..spans.len() {
+                for chunk in 0..table_chunks {
                     let at = (h * table_chunks + chunk) * dk * dv;
                     let (got, want) = (&got_hc[at..at + dk * dv], &want_hc[at..at + dk * dv]);
                     for (index, (&got, &want)) in got.iter().zip(want).enumerate() {
@@ -2956,6 +2964,9 @@ mod tests {
             }
         }
     }
+
+    /// What a launch's outputs hold before it runs, so a slot it leaves unwritten reads as neither zero nor a value.
+    const SENTINEL: f32 = 7.0;
 
     /// Runs `kernel` over `grid` with `params` naming `buffers` in order and the batch and token counts, returning its
     /// buffers.

@@ -71,8 +71,8 @@ pub(super) fn push_chunk_table(
 }
 
 /// The registers a launch's chunk spans hold (`emit_chunk_span`, `emit_chunk_reset`): the table's pointer and a
-/// chunk's entry, its first token and its document's start.
-pub(super) const SPAN_U32: [&str; 2] = ["%r_cfirst", "%r_creset"];
+/// chunk's entry, its first token, the tokens the row holds from it and its document's start.
+pub(super) const SPAN_U32: [&str; 3] = ["%r_cfirst", "%r_croom", "%r_creset"];
 pub(super) const SPAN_U64: [&str; 2] = ["%rd_chunks", "%rd_ct"];
 pub(super) const SPAN_PRED: [&str; 1] = ["%p_reset"];
 
@@ -106,7 +106,9 @@ fn emit_table_entry(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, chunk:
 
 /// Chunk `chunk`'s span of row `%r_b`: its tokens in `valid` (a tail's fewer than `c`, none past a table's last
 /// chunk) and its first token's row of the batch's in the 64-bit `row` (`b T + t0`), from `%r_T` or the table at
-/// `%rd_chunks` (`emit_chunk_count`).
+/// `%rd_chunks` (`emit_chunk_count`). A table's entry is the caller's data, read where it is used: its first token
+/// held within `[0, T]` and its tokens within `[0, min(c, T - first)]`, and a span of none addresses the row's
+/// first token, so no entry reads or writes past its row (a padding entry `[T, 0, 0]` included).
 pub(super) fn emit_chunk_span(
     body: &mut Vec<String>,
     spec: ChunkRecurrenceBwdSpec,
@@ -123,8 +125,17 @@ pub(super) fn emit_chunk_span(
         body.push(format!("mul.wide.u32 %rd_tmp, {chunk}, {c};"));
     } else {
         emit_table_entry(body, spec, chunk);
-        body.push("ld.global.u32 %r_cfirst, [%rd_ct];".into());
-        body.push(format!("ld.global.u32 {valid}, [%rd_ct+4];"));
+        body.push("ld.global.s32 %r_cfirst, [%rd_ct];".into());
+        body.push(format!("ld.global.s32 {valid}, [%rd_ct+4];"));
+        body.push("max.s32 %r_cfirst, %r_cfirst, 0;".into());
+        body.push("min.u32 %r_cfirst, %r_cfirst, %r_T;".into());
+        body.push(format!("max.s32 {valid}, {valid}, 0;"));
+        body.push("sub.u32 %r_croom, %r_T, %r_cfirst;".into());
+        body.push(format!("min.u32 %r_croom, %r_croom, {c};"));
+        body.push(format!("min.u32 {valid}, {valid}, %r_croom;"));
+        // `first` times whether the span holds a token: none's at the row's first.
+        body.push(format!("min.u32 %r_croom, {valid}, 1;"));
+        body.push("mul.lo.u32 %r_cfirst, %r_cfirst, %r_croom;".into());
         body.push(format!("mul.wide.u32 {row}, %r_b, %r_T;"));
         body.push("cvt.u64.u32 %rd_tmp, %r_cfirst;".into());
     }
