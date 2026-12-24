@@ -242,9 +242,11 @@ with jax.default_matmul_precision("highest"):
 same(lambda x: [x.sum(), x.max(), (x * x).mean(1)], normal(7, 3, 5000), by=3e-5)
 
 
-# Orders, scatters, windows and random bits.
-for function, *args in PROGRAMS:
-    same(function, *args, by=3e-5)
+# Orders, scatters, windows and random bits; their products of floats of 32 bits at the highest precision, as the CPU's
+# are, where the default lets the GPU's round to TF32.
+with jax.default_matmul_precision("highest"):
+    for function, *args in PROGRAMS:
+        same(function, *args, by=3e-5)
 
 
 # Loops whose turns are known, are not, or are none; loops in loops; branches.
