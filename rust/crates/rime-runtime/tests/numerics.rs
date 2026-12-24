@@ -175,6 +175,36 @@ fn ranks_add_up_their_words_in_each_turn_of_a_loop() {
     assert_eq!(found, vec![vec![all]; ranks]);
 }
 
+/// Graphs of one device that run one at a time share one workspace, as large as the largest needs: each computes as by
+/// itself, before, beside and after a larger one, which the workspace grows for and shrinks after.
+#[test]
+fn graphs_that_share_a_workspace_compute_as_by_themselves() {
+    let (gpu, mut stream, _) = device();
+    gpu.share_workspace().unwrap();
+    let through = |stream: &mut Stream, count: u32, first: u32| {
+        let words: Vec<u32> = (first..first + count).collect();
+        let from = gpu.from_host(stream, BufferDType::U32, &[u64::from(count)], &words).unwrap();
+        let to = gpu.zeros(stream, BufferDType::U32, &[u64::from(count)]).unwrap();
+        let mut step = Step::new();
+        let (from_, to_) = (step.tensor(&from), step.tensor(&to));
+        let between = step.workspace(BufferDType::U32, &[u64::from(count)]).unwrap();
+        step.copy(from_, between).unwrap();
+        step.copy(between, to_).unwrap();
+        (gpu.compile(stream, step).unwrap(), to, words)
+    };
+    let (mut small, small_to, small_words) = through(&mut stream, 1024, 7);
+    {
+        let (mut large, large_to, large_words) = through(&mut stream, 3 << 20, 11);
+        stream.replay(&mut small).unwrap();
+        stream.replay(&mut large).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(large_to.to_host::<u32>(&mut stream).unwrap(), large_words);
+    }
+    stream.replay(&mut small).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(small_to.to_host::<u32>(&mut stream).unwrap(), small_words);
+}
+
 #[test]
 fn a_row_norm_computes_each_row() {
     let (gpu, mut stream, target) = device();

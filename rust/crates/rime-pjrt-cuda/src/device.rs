@@ -93,6 +93,8 @@ impl Ends {
 impl Device {
     fn open(ordinal: usize) -> Result<Self, RuntimeError> {
         let gpu = Gpu::open(ordinal)?;
+        // Its programs run one at a time, on `work`, so their workspaces may be one.
+        gpu.share_workspace()?;
         Ok(Self {
             kind: gpu.context().device_name()?,
             limit: gpu.free_memory()?,

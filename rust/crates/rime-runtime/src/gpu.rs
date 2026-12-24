@@ -1,5 +1,5 @@
 use std::ffi::{c_int, c_void};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use cuda_core::bytemuck::NoUninit;
 use cuda_core::{
@@ -13,6 +13,7 @@ use crate::error::INVALID_CONTEXT;
 use crate::owned::Owned;
 use crate::retire::{RawStream, Retired, Retirement};
 use crate::tensor::contract;
+use crate::workspace::Workspace;
 use crate::{Communicator, CommunicatorId, Graph, RuntimeError, Step, Stream, Tensor};
 
 /// A CUDA device: its context, the memory pool [`Tensor`]s are allocated from, and a thread that lets go of
@@ -26,6 +27,9 @@ pub struct Gpu {
     pool: Arc<Owned<Arc<MemPool>>>,
     retirement: Retirement,
     network: Arc<Network>,
+    /// The workspace its graphs share, where whoever runs them runs them one at a time: see
+    /// [`share_workspace`](Self::share_workspace).
+    workspace: Arc<Mutex<Option<Arc<Workspace>>>>,
 }
 
 impl Gpu {
@@ -60,7 +64,24 @@ impl Gpu {
             pool,
             retirement,
             network,
+            workspace: Arc::default(),
         })
+    }
+
+    /// Has the graphs compiled after this share one workspace, as large as the largest of them needs, which grows and
+    /// shrinks at the same addresses as they come and go, in place of one each that each holds for as long as it is
+    /// there. Whoever calls it runs this device's graphs one at a time, on one stream, as their workspaces are one.
+    pub fn share_workspace(&self) -> Result<(), RuntimeError> {
+        let mut shared = self.workspace.lock().unwrap_or_else(PoisonError::into_inner);
+        if shared.is_none() {
+            *shared = Some(Arc::new(Workspace::new(&self.context, self.total_memory()?)?));
+        }
+        Ok(())
+    }
+
+    /// The workspace its graphs share, if they do.
+    pub(crate) fn shared_workspace(&self) -> Option<Arc<Workspace>> {
+        self.workspace.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     pub fn context(&self) -> &Arc<Context> {
