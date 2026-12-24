@@ -4691,6 +4691,7 @@ mod tests {
                     io_dtype: ReductionIoDType::Bf16,
                     requested_key_heads: hk_n as u32,
                     requested_chunks: table_chunks as u32,
+                    reads: false,
                     req: dqdh_req,
                 })
                 .unwrap();
@@ -4736,6 +4737,7 @@ mod tests {
                     io_dtype: ReductionIoDType::Bf16,
                     requested_key_heads: hk_n as u32,
                     requested_chunks: table_chunks as u32,
+                    reads: false,
                     req: RecurrencePlanRequest {
                         kind: RecurrenceKernelKind::ChunkBwdWyKey,
                         has_state_out: false,
@@ -4918,6 +4920,7 @@ mod tests {
                     io_dtype: ReductionIoDType::Bf16,
                     requested_key_heads: 0,
                     requested_chunks: 0,
+                    reads: false,
                     req: bwd_req,
                 })
                 .unwrap();
@@ -4950,6 +4953,7 @@ mod tests {
                     io_dtype: ReductionIoDType::Bf16,
                     requested_key_heads: 0,
                     requested_chunks: 0,
+                    reads: false,
                     req: RecurrencePlanRequest { kind: RecurrenceKernelKind::ChunkBwdWyKey, ..bwd_req },
                 })
                 .unwrap();
@@ -5068,6 +5072,7 @@ mod tests {
                 io_dtype: ReductionIoDType::Bf16,
                 requested_key_heads: 0,
                 requested_chunks: 0,
+                reads: false,
                 req: bwd_ph_req,
             })
             .unwrap();
@@ -5148,6 +5153,7 @@ mod tests {
                     io_dtype: ReductionIoDType::Bf16,
                     requested_key_heads: 0,
                     requested_chunks: 0,
+                    reads: false,
                     req: RecurrencePlanRequest {
                         kind: RecurrenceKernelKind::ChunkBwdDqDh,
                         decay: DecayKind::None,
@@ -5243,6 +5249,7 @@ mod tests {
                 io_dtype: ReductionIoDType::Bf16,
                 requested_key_heads: 0,
                 requested_chunks: 0,
+                reads: false,
                 req: RecurrencePlanRequest {
                     kind: RecurrenceKernelKind::ChunkBwdDqDh,
                     decay: DecayKind::PerKeyDim,
@@ -5373,6 +5380,7 @@ mod tests {
                     io_dtype: ReductionIoDType::Bf16,
                     requested_key_heads: 0,
                     requested_chunks: 0,
+                    reads: false,
                     req: RecurrencePlanRequest {
                         kind: RecurrenceKernelKind::ChunkBwdWyKey,
                         dtype: MmaDType::Bf16,
@@ -5564,6 +5572,7 @@ mod tests {
                     io_dtype: ReductionIoDType::Bf16,
                     requested_key_heads: 0,
                     requested_chunks: 0,
+                    reads: false,
                     req: RecurrencePlanRequest { kind, has_state_out: kind == RecurrenceKernelKind::ChunkBwdDqDh, ..req },
                 };
                 let first = emit_recurrence_chunk_bwd_dq_dh_ptx(spec(RecurrenceKernelKind::ChunkBwdDqDh)).unwrap();
@@ -5999,6 +6008,7 @@ mod tests {
                 io_dtype: ReductionIoDType::Bf16,
                 requested_key_heads: 0,
                 requested_chunks: 0,
+                reads: false,
                 req: RecurrencePlanRequest {
                     kind,
                     seq_len: 128,

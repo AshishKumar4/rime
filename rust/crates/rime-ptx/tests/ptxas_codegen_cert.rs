@@ -3849,6 +3849,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 io_dtype: ReductionIoDType::Bf16,
                 requested_key_heads: 2,
                 requested_chunks: 0,
+                reads: false,
                 req: RecurrencePlanRequest { decay, ..cbwd_base },
             })
             .unwrap();
@@ -3868,6 +3869,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             io_dtype: ReductionIoDType::Bf16,
             requested_key_heads: 2,
             requested_chunks: 0,
+            reads: false,
             req: RecurrencePlanRequest {
                 kind: RecurrenceKernelKind::ChunkBwdWyKey,
                 has_state_out: false,
@@ -3892,6 +3894,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             io_dtype: ReductionIoDType::Bf16,
             requested_key_heads: 2,
             requested_chunks: 9,
+            reads: false,
             req: RecurrencePlanRequest { kind, has_state_in: states, has_state_out: states, ..cbwd_base },
         };
         use RecurrenceKernelKind::{ChunkBwdDqDh, ChunkBwdWyKey, ChunkIntra, ChunkOutput, ChunkState};
@@ -3902,14 +3905,32 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             ("rec_s4_chunk_fwd_h_table", emit_recurrence_chunk_fwd_h_ptx(tabled(ChunkState, true))),
             ("rec_s4_chunk_fwd_o_table", emit_recurrence_chunk_fwd_o_ptx(tabled(ChunkOutput, false))),
         ];
-        // The WY backward holds a chunk's six `[C, C]` products beside its `[C, D]` tiles in shared memory: a
-        // target whose CTA holds fewer bytes (sm89's, sm120's) is one its planner refuses, which Dew's selector
-        // reads; every target that holds its layout emits it.
+        // The WY backward holds a chunk's six `[C, C]` products beside its `[C, D]` tiles in shared memory (a key
+        // dimension's decay its exponents too): a target whose CTA holds fewer bytes (sm89's, sm120's) is one
+        // its planner refuses, which Dew's selector reads; every target that holds its layout emits it, a head's
+        // decay and a key dimension's.
         let wy_facts = NvidiaTargetFacts::for_sm(sm).unwrap();
-        let wy_fits = derive_chunk_wu_bwd_layout(cbwd_dim, cbwd_base.value_dim)
-            .is_ok_and(|layout| layout.total_bytes <= wy_facts.max_smem_bytes);
-        let wy_kernels = wy_fits
-            .then(|| ("rec_s4_chunk_wu_bwd_table", emit_recurrence_chunk_wu_bwd_ptx(tabled(ChunkIntra, false))));
+        let by_key = |mut spec: ChunkRecurrenceBwdSpec| {
+            spec.req.decay = DecayKind::PerKeyDim;
+            spec
+        };
+        // A correction's reads of its own: the WY launch's and its backward's reads tile beside.
+        let reading = |mut spec: ChunkRecurrenceBwdSpec| {
+            spec.reads = true;
+            spec
+        };
+        let wy_kernels = [
+            ("rec_s4_chunk_wu_bwd_table", tabled(ChunkIntra, false)),
+            ("rec_s4_chunk_wu_bwd_table_pkd", by_key(tabled(ChunkIntra, false))),
+            ("rec_s4_chunk_wu_bwd_table_reads", reading(tabled(ChunkIntra, false))),
+        ]
+        .into_iter()
+        .filter(|(_, spec)| {
+            derive_chunk_wu_bwd_layout(spec.req.decay, spec.req.key_dim, spec.req.value_dim, spec.reads)
+                .is_ok_and(|layout| layout.total_bytes <= wy_facts.max_smem_bytes)
+        })
+        .map(|(label, spec)| (label, emit_recurrence_chunk_wu_bwd_ptx(spec)))
+        .chain([("rec_s4_chunk_fwd_wu_table_reads", emit_recurrence_chunk_fwd_wu_ptx(reading(tabled(ChunkIntra, false))))]);
         for (label, kernel) in table_kernels.into_iter().chain(wy_kernels) {
             let kernel = kernel.unwrap_or_else(|e| panic!("emit {label}: {e:?}"));
             check_clean_cubin(label, &kernel, sm, &kernel.module.kernels[0].name, ptxas, &scratch, &mut report);

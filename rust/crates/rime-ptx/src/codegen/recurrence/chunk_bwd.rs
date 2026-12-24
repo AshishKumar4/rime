@@ -62,6 +62,11 @@ pub struct ChunkRecurrenceBwdSpec {
     /// own and its state enters as zero, the table's chunks past a row's last of no tokens; zero, a row's tokens in
     /// turn, `ceil(T / C)` chunks.
     pub requested_chunks: u32,
+    /// Whether the delta rule's correction reads along reads of its own, `R` (the keys' heads and width, the WY
+    /// launch's and its backward's operand after the decays): an erase along a read, `S' = (I - beta k r^T) D S +
+    /// beta k v^T`, its Gram `beta_i R_i . K_j 2^(g_i - g_j)` and `W = T (beta R 2^g)`; false, the keys' own (`R =
+    /// K`). The states' and outputs' launches read `W` alone, so they take none.
+    pub reads: bool,
     pub req: RecurrencePlanRequest,
 }
 
@@ -69,6 +74,12 @@ impl ChunkRecurrenceBwdSpec {
     /// The keys' heads (`requested_key_heads`, else the value heads').
     pub const fn key_heads(&self) -> u32 {
         if self.requested_key_heads == 0 { self.req.num_heads } else { self.requested_key_heads }
+    }
+
+    /// Whether the launch takes the reads `spec` asks of it (`reads`): the WY launch and its backward alone
+    /// (`ChunkIntra`) read reads of their own; every other chunked launch reads `W` or the keys.
+    pub const fn reads_taken(&self) -> bool {
+        !self.reads || matches!(self.req.kind, RecurrenceKernelKind::ChunkIntra)
     }
 
     /// Whether the value heads group evenly over the key heads, each key head read by `num_heads / key_heads`
@@ -682,6 +693,9 @@ fn plan_chunk_bwd_dq_dh_internal(
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if !matches!(spec.req.kind, RecurrenceKernelKind::ChunkBwdDqDh) {
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+    }
+    if !spec.reads_taken() {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
@@ -1661,6 +1675,9 @@ fn plan_chunk_bwd_wy_key_internal(
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if !matches!(spec.req.kind, RecurrenceKernelKind::ChunkBwdWyKey) {
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+    }
+    if !spec.reads_taken() {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
