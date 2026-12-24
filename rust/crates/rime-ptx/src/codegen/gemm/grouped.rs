@@ -1122,11 +1122,11 @@ fn build_gmm_hopper(
             );
         };
         if staged {
-            // The aux warps settle the fetched rows into the stage, first copying the gathered ones right there.
+            // The aux warps settle the fetched rows into the stage. Gathered rows copied right to their place need TMA to
+            // load the rest, which then leaves nothing staged (`a_copied`).
             let coords = Coords { step: "%r_kidx", b_col: "%r_bcol", half: "%r_ldo" };
             walk(&mut body, "A", &WsRing::start, &mut |body: &mut Vec<String>| {
-                let copied = a_copied.then_some(|body: &mut Vec<String>, kidx: &str, sbase: &str| copy_rows(body, kidx, sbase));
-                rings.push(ring.settle_staged(body, ("A", "L_AK_LOOP", "L_AT_NEXT"), raw, copied,
+                rings.push(ring.settle_staged(body, ("A", "L_AK_LOOP", "L_AT_NEXT"), raw,
                     |body: &mut Vec<String>, _kidx: &str, sbase: &str| {
                         staging.emit_moves(body, sbase, "%r_tid", Some(coords));
                     }));

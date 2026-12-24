@@ -468,21 +468,18 @@ impl WsRing<'_> {
     /// A staged ring's settling threads' walk of the K steps (loop `k_loop`, leaving to `done`; this ring the
     /// stages'): each step waits until its raw slot's rows have come, at its phase, and where the fetching lanes wait
     /// for the rows to move on (`raw.moved`) and not for the stage to be read, until the stage has been, at the phase
-    /// before; fences the async proxy (the tensor cores read the stage last), has gathered rows copied right into the
-    /// stage where `copied` says (given the step's index and the stage's base), arriving as the copies land and once
-    /// for what the thread wrote itself, `settle`s the rows into the stage (given the step's index and the stage's
-    /// base), fences again (the tensor cores read them next), gives the raw slot back where it is waited for, and
-    /// every thread arrives on the stage's full barrier. `role` names its labels (`L_<role>_SPIN_R`, `L_<role>_SPIN_E`).
-    pub(crate) fn settle_staged<C, S>(
+    /// before; fences the async proxy (the tensor cores read the stage last), `settle`s the rows into the stage (given
+    /// the step's index and the stage's base), fences again (the tensor cores read them next), gives the raw slot back
+    /// where it is waited for, and every thread arrives on the stage's full barrier. `role` names its labels
+    /// (`L_<role>_SPIN_R`, `L_<role>_SPIN_E`).
+    pub(crate) fn settle_staged<S>(
         &self,
         body: &mut Vec<String>,
         (role, k_loop, done): (&str, &str, &str),
         raw: RawSlots<'_>,
-        copied: Option<C>,
         settle: S,
     ) -> Ring
     where
-        C: FnOnce(&mut Vec<String>, &str, &str),
         S: FnOnce(&mut Vec<String>, &str, &str),
     {
         if let Some(turns) = &self.turns {
@@ -506,14 +503,6 @@ impl WsRing<'_> {
         }
         body.push("fence.proxy.async.shared::cta;".into());
         body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {}, %r_smem;", self.stride));
-        let copies = copied.is_some();
-        if let Some(copy) = copied {
-            copy(body, "%r_kidx", "%r_sbase");
-            body.push(format!("add.u32 %r_fbar, {}, %r_boff;", self.full));
-            body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_fbar];".into());
-            body.push("fence.proxy.async.shared::cta;".into());
-            body.push(format!("{} [%r_fbar];", self.arrive));
-        }
         settle(body, "%r_kidx", "%r_sbase");
         body.push("fence.proxy.async.shared::cta;".into());
         if let Some(moved) = raw.moved {
@@ -531,7 +520,6 @@ impl WsRing<'_> {
             done: done.into(),
             rows: raw.rows.into(),
             moved: raw.moved.map(Into::into),
-            copied: copies,
         })
     }
 

@@ -698,10 +698,9 @@ fn build_syrk_hopper(
     body.push("setp.eq.u32 %p_prod, %r_wg, 0;".into());
     body.push("@!%p_prod bra L_CONSUMER;".into());
     body.push(format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec};"));
-    let ring = StepRing { stages, stage_stride, steps: "%r_kt", smem: "%r_smem", refills: true };
     let ws = WsRing::acquiring(stages, stage_stride, "%r_full_bars", "%r_empty_bars");
     let mut rings: Vec<Ring> = Vec::new();
-    rings.extend(emit_producer(&mut body, ring, &staging, (ws, tx_bytes), &|body, step, sbase, bar| {
+    rings.extend(emit_producer(&mut body, &staging, (ws, tx_bytes), &|body, step, sbase, bar| {
         body.push(format!("mul.lo.u32 %r_kcoord, {step}, {tile_k};"));
         emit_single_tma_atoms(
             body, spec.dtype, plan.swizzle, tile_k, tile,
@@ -1762,10 +1761,9 @@ fn build_chained_hopper(
     body.push("setp.eq.u32 %p_prod, %r_wg, 0;".into());
     body.push("@!%p_prod bra L_CONSUMER;".into());
     body.push(format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec};"));
-    let ring = StepRing { stages, stage_stride, steps: "%r_kt", smem: "%r_smem", refills: true };
     let ws = WsRing::acquiring(stages, stage_stride, "%r_full_bars", "%r_empty_bars");
     let mut rings: Vec<Ring> = Vec::new();
-    rings.extend(emit_producer(&mut body, ring, &staging, (ws, tx_bytes), &|body, step, sbase, bar| {
+    rings.extend(emit_producer(&mut body, &staging, (ws, tx_bytes), &|body, step, sbase, bar| {
         body.push(format!("mul.lo.u32 %r_kcoord, {step}, {tile_k};"));
         emit_single_tma_atoms(
             body, spec.dtype, plan.swizzle, tile_k, tile_m,
@@ -2883,10 +2881,9 @@ fn build_batched_hopper(
     body.push("setp.eq.u32 %p_prod, %r_wg, 0;".into());
     body.push("@!%p_prod bra L_CONSUMER;".into());
     body.push(format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec};"));
-    let ring = StepRing { stages, stage_stride, steps: "%r_kt", smem: "%r_smem", refills: true };
     let ws = WsRing::acquiring(stages, stage_stride, "%r_full_bars", "%r_empty_bars");
     let mut rings: Vec<Ring> = Vec::new();
-    rings.extend(emit_producer(&mut body, ring, &staging, (ws, tx_bytes), &|body, step, sbase, bar| {
+    rings.extend(emit_producer(&mut body, &staging, (ws, tx_bytes), &|body, step, sbase, bar| {
         body.push(format!("mul.lo.u32 %r_kcoord, {step}, {tile_k};"));
         emit_single_tma_atoms(
             body, spec.dtype, plan.swizzle, tile_k, tile_m,

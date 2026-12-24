@@ -879,8 +879,7 @@ fn build_stage4_hopper_wgmma(
         body.push("L_PROD_SETTLE:".into());
         body.push("sub.u32 %r_tid, %r_tid, 64;".into());
         walk(&mut body, "SETTLE", &WsRing::start, &mut |body: &mut Vec<String>| {
-            let copied = None::<fn(&mut Vec<String>, &str, &str)>;
-            rings.push(producer_ring.settle_staged(body, ("SETTLE", "L_SETTLE_K", "L_SETTLE_NEXT_TILE"), raw, copied,
+            rings.push(producer_ring.settle_staged(body, ("SETTLE", "L_SETTLE_K", "L_SETTLE_NEXT_TILE"), raw,
                 |body: &mut Vec<String>, _kidx: &str, sbase: &str| {
                     staging.emit_moves(body, sbase, "%r_tid", Some(coords));
                 }));
