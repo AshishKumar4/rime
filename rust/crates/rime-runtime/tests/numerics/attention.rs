@@ -662,13 +662,13 @@ fn surface_spec(
     pair: bool,
 ) -> AttentionCodegenSpec {
     let family = NvidiaTargetFacts::for_sm(target_sm).unwrap().family;
-    // Heads 256 wide hold one stage of queries on a backward with `mma.sync` (an A100's 164 KiB) and two on Hopper's 227,
-    // two column groups of warps taking each gradient's columns in parts.
-    let one_stage = call.width.max(call.value_width) > 192 && !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma);
+    // Heads wider than 128 take a backward's tiles of 32 rows with `mma.sync`, four column groups of warps taking each
+    // gradient's columns in parts, two stages of them in an A100's 164 KiB.
+    let quarter_rows = call.width.max(call.value_width) > 128 && !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma);
     let [block_q, block_kv, cluster_ctas, stages] = match (target_sm, direction) {
         (TargetSm::Sm100a | TargetSm::Sm103a, AttentionDirection::Forward) if pair => [256, 128, 2, 2],
         (TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm90a, AttentionDirection::Forward) => [128, 64, 1, 2],
-        (_, AttentionDirection::BackwardDkvDq) if one_stage => [64, 64, 1, 1],
+        (_, AttentionDirection::BackwardDkvDq) if quarter_rows => [32, 32, 1, 2],
         _ => [64, 64, 1, 2],
     };
     AttentionCodegenSpec {
