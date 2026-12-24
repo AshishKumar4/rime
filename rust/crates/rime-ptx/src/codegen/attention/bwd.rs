@@ -3525,11 +3525,6 @@ pub(super) fn build_attention_delta_kernel(
     (kernel, smem, tmem)
 }
 
-/// Emits a gated delta call's rows for its thread's query `%r_tok` (`emit_delta_gate_chunk`): the gate's (`%rd_gate_row`),
-/// its gradient's (`%rd_dg_row`), the output gradient through the gate's (`%rd_de_row`) and the ungated output's in `D`'s
-/// place (`%rd_ou_row`); a gate of each head is read here once, its activation and derivative kept.
-/// Emits the adds of a separable bias's query terms of the two rows a thread's lanes share (`%f_grow0`, `%f_grow1`) into its
-/// gradient, from each row's leading lane; a deterministic call runs it in its turn, so that the key tiles add in order.
 /// Emits, where a deterministic call sums its bias's gradient over each key's rows (`Bias::grads_sum_columns`), the adds of
 /// a tile's columns once its products have read `dS` (after a meeting of the CTA's `threads` where `meet_first`, as when
 /// each warp's products finish apart): each of the `warps` warps' sums of the columns its leading lanes hold (`%f_gcol`,
@@ -3613,6 +3608,8 @@ fn emit_ordered_row_columns(body: &mut Vec<String>, spec: &AttentionCodegenSpec,
     body.push("bar.sync 0;".into());
 }
 
+/// Emits the adds of a separable bias's query terms of the two rows a thread's lanes share (`%f_grow0`, `%f_grow1`) into its
+/// gradient, from each row's leading lane; a deterministic call runs it in its turn, so that the key tiles add in order.
 fn emit_two_row_bias_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     if !surface::bias_sums_rows(spec) {
         return;
@@ -3624,6 +3621,9 @@ fn emit_two_row_bias_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     }
 }
 
+/// Emits a gated delta call's rows for its thread's query `%r_tok` (`emit_delta_gate_chunk`): the gate's (`%rd_gate_row`),
+/// its gradient's (`%rd_dg_row`), the output gradient through the gate's (`%rd_de_row`) and the ungated output's in `D`'s
+/// place (`%rd_ou_row`); a gate of each head is read here once, its activation and derivative kept.
 fn emit_delta_gate_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec, gate: surface::Gate) {
     let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
     let (dv, width) = (spec.value_dim, if gate.per_head { 1 } else { spec.value_dim });
