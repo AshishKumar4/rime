@@ -173,6 +173,8 @@ fn with_read_registers(mut kernels: Vec<PtxRegDecl>, words: u32) -> Vec<PtxRegDe
         // A fragment's lane (`g`, and `t` times its elements a register), and each of its rows' place in the copy,
         // in the operand, and whether the operand has it (`emit_read_fragment`).
         PtxRegDecl::named(PtxType::U32, &["%r_fr_g", "%r_fr_t", "%r_fr_first"]),
+        // Each stream's bit of the thread's first code past its quad's (`emit_read_fragment`).
+        PtxRegDecl::bank(PtxType::U32, "%r_fr_tsh", 2),
         PtxRegDecl::bank(PtxType::U32, "%r_fr_raw", 2),
         PtxRegDecl::bank(PtxType::U32, "%r_fr_row", 2),
         PtxRegDecl::bank(PtxType::U32, "%r_fr_in", 2),
@@ -592,7 +594,8 @@ impl StagedRows<'_> {
                     if let Some(scaled) = scaled {
                         // One stream (`scaled_e2m1`): each element's code its first.
                         let codes: Vec<(String, u32)> = codes.into_iter().flat_map(|streams| streams.into_iter().take(1)).collect();
-                        emit_scaled_e2m1(body, &codes, &read.hooked.register(scaled.scale), scaled.raised);
+                        let outs: Vec<String> = (0..elements / 2).map(|j| format!("%r_sg_o{j}")).collect();
+                        emit_scaled_e2m1(body, &codes, &read.hooked.register(scaled.scale), scaled.raised, &outs);
                     } else {
                         for (e, streams) in (0..elements).zip(&codes) {
                             body.push(format!("add.u32 %r_sg_kc, %r_sg_k0, {};", first + e));
@@ -879,22 +882,21 @@ fn emit_e2m1_constants(body: &mut Vec<String>, scaled: ScaledE2m1) {
     }
 }
 
-/// A column's BF16 words `%r_sg_o*`, each two elements' E2M1 codes (`codes`, each element's word register and
-/// bit) times the FP32 `scale`, zero where the column lies past K or its row is the operand's none: each code
+/// BF16 words `outs`, each two elements' E2M1 codes (`codes`, each element's word register and bit) times the
+/// FP32 `scale`, zero where `%p_sg_kin` does not hold (the elements past K, or of a row the operand has not): each code
 /// placed as a BF16 short of its value by 2^126 (its two exponent bits and mantissa bit those of the BF16, a
 /// subnormal at the least, its sign the BF16's), a pair multiplied by the scale raised by 2^126 in one
 /// `fma.rn.bf16x2` (`raised`), else by 2^126 and then the scale. PTX keeps a subnormal BF16 operand as it is,
 /// and the scale and every product are BF16 numbers (`scaled_e2m1`), so each element is its code's value times
 /// the scale rounded once, as the program's FP32 product narrowed is.
-fn emit_scaled_e2m1(body: &mut Vec<String>, codes: &[(String, u32)], scale: &str, raised: bool) {
+fn emit_scaled_e2m1(body: &mut Vec<String>, codes: &[(String, u32)], scale: &str, raised: bool, outs: &[String]) {
     if raised {
         body.push(format!("mul.f32 %f_sg_e0, {scale}, 0f7E800000;"));
         body.push("cvt.rn.bf16x2.f32 %r_sg_ps, %f_sg_e0, %f_sg_e0;".into());
     } else {
         body.push(format!("cvt.rn.bf16x2.f32 %r_sg_ps, {scale}, {scale};"));
     }
-    for (j, pair) in codes.chunks_exact(2).enumerate() {
-        let ((low, low_bit), (high, high_bit)) = (&pair[0], &pair[1]);
+    for ([(low, low_bit), (high, high_bit)], out) in codes.as_chunks::<2>().0.iter().zip(outs) {
         body.push(format!("shr.u32 %r_sg_pa, {low}, {low_bit};"));
         body.push("and.b32 %r_sg_pa, %r_sg_pa, 15;".into());
         body.push(format!("shr.u32 %r_sg_pb, {high}, {high_bit};"));
@@ -906,7 +908,6 @@ fn emit_scaled_e2m1(body: &mut Vec<String>, codes: &[(String, u32)], scale: &str
         body.push("and.b32 %r_sg_pa, %r_sg_pa, 0x00070007;".into());
         body.push("shl.b32 %r_sg_pa, %r_sg_pa, 6;".into());
         body.push("or.b32 %r_sg_pa, %r_sg_pa, %r_sg_pb;".into());
-        let out = format!("%r_sg_o{j}");
         if raised {
             body.push(format!("fma.rn.bf16x2 {out}, %r_sg_pa, %r_sg_ps, %r_sg_pz;"));
         } else {
@@ -1078,14 +1079,44 @@ pub(crate) fn emit_read_fragment(
         Stored::Packed(packing) => (0..packing.planes().count()).map(|p| format!("%r_sg_code{p}")).collect(),
     };
     let lanes: Vec<&str> = lanes.iter().map(String::as_str).collect();
+    // Where a step holds whole groups, a group whole registers, and each stream's word a quad of threads' depths of
+    // a register's half-step (`words` one, its block past them), every register's codes lie at a word its step
+    // fixes, read once, and at the thread's bit past the quad's first (`%r_fr_tsh*`); a register lies wholly within
+    // K or past it, K a whole number of groups (`Hooks::admitted`). There a program making each element an E2M1
+    // code times a value the register holds makes the register's pair in one instruction (`emit_scaled_e2m1`).
+    let fixed = match read.stored {
+        Stored::Packed(packing) => {
+            let fits = |offset: u32| {
+                packing.planes().all(|plane| plane.words == 1 && offset % plane.block() + 4 * per_reg <= plane.block())
+            };
+            tile.depths.is_multiple_of(packing.group)
+                && packing.group.is_multiple_of(per_reg)
+                && fits(k_step)
+                && fits(k_step + half)
+        }
+        Stored::Elements(_) => false,
+    };
+    let held = read.hooked.held(Run { along: Coordinate::Col, length: per_reg as u16 });
+    let scaled = match read.stored {
+        Stored::Packed(packing) if fixed && placed == MmaDType::Bf16 => scaled_e2m1(read.hooked.program, packing, &held),
+        _ => None,
+    };
     body.push(format!("sub.u32 %r_sg_klast, {k}, 1;"));
     if let Stored::Packed(packing) = read.stored {
         body.push(format!("div.u32 %r_sg_g0, {k0}, {};", packing.group));
+    }
+    if let Some(scaled) = scaled {
+        emit_e2m1_constants(body, scaled);
     }
     body.push("and.b32 %r_fr_g, %r_tid, 31;".into());
     body.push("and.b32 %r_fr_t, %r_fr_g, 3;".into());
     body.push(format!("mul.lo.u32 %r_fr_t, %r_fr_t, {per_reg};"));
     body.push("shr.u32 %r_fr_g, %r_fr_g, 2;".into());
+    if let (true, Stored::Packed(packing)) = (fixed, read.stored) {
+        for (p, plane) in packing.planes().enumerate() {
+            body.push(format!("mul.lo.u32 %r_fr_tsh{p}, %r_fr_t, {};", plane.bits));
+        }
+    }
     // Each fragment row once: where its copy lies, its place in the operand, and whether it has one.
     let fragment_rows: u32 = match operand {
         Fragment::A => 2,
@@ -1114,6 +1145,47 @@ pub(crate) fn emit_read_fragment(
         body.push(format!("setp.ne.u32 %p_r_in, %r_fr_in{j}, 0;"));
         body.push(format!("mov.u32 %r_sg_rrow, %r_fr_raw{j};"));
         let element = Element { row: "%r_lr", col: "%r_sg_kc", stored: "%r_lr", group: read.group, rows: read.rows, cols: k };
+        if let (true, Stored::Packed(packing)) = (fixed, read.stored) {
+            let offset = k_step + h * half;
+            // The register's first depth clamped within K, where the nodes it holds read their sides, and whether
+            // the register lies within K and the operand has its row.
+            body.push(format!("add.u32 %r_sg_k0, %r_fr_t, {offset};"));
+            body.push(format!("add.u32 %r_sg_kc, %r_sg_k0, {k0};"));
+            body.push(format!("setp.lt.u32 %p_sg_kin, %r_sg_kc, {k};"));
+            body.push("and.pred %p_sg_kin, %p_sg_kin, %p_r_in;".into());
+            body.push("min.u32 %r_sg_kc, %r_sg_kc, %r_sg_klast;".into());
+            read.hooked.hold(body, &lanes, element, read.accurate, &held);
+            let mut codes: Vec<Vec<(String, u32)>> = vec![Vec::new(); per_reg as usize];
+            for (p, plane) in packing.planes().enumerate() {
+                let (block, within) = (plane.block(), offset % packing.group);
+                let word = offset / packing.group * packing.words + u32::from(plane.offset) + within / block;
+                body.push(format!("ld.shared.b32 %r_sg_pw{p}, {};", at("%r_sg_rrow", 4 * word)));
+                body.push(format!("shr.u32 %r_sg_pw{p}, %r_sg_pw{p}, %r_fr_tsh{p};"));
+                for (i, streams) in (0..per_reg).zip(&mut codes) {
+                    streams.push((format!("%r_sg_pw{p}"), (offset % block + i) * u32::from(plane.bits)));
+                }
+            }
+            if let Some(scaled) = scaled {
+                let codes: Vec<(String, u32)> = codes.into_iter().flat_map(|streams| streams.into_iter().take(1)).collect();
+                emit_scaled_e2m1(body, &codes, &read.hooked.register(scaled.scale), scaled.raised, &[(*reg).to_string()]);
+                continue;
+            }
+            for (i, streams) in (0..per_reg).zip(&codes) {
+                body.push(format!("add.u32 %r_sg_kc, %r_sg_k0, {i};"));
+                body.push(format!("add.u32 %r_sg_kc, %r_sg_kc, {k0};"));
+                body.push("min.u32 %r_sg_kc, %r_sg_kc, %r_sg_klast;".into());
+                for ((lane, plane), (word, shift)) in lanes.iter().zip(packing.planes()).zip(streams) {
+                    body.push(format!("shr.u32 {lane}, {word}, {shift};"));
+                    if plane.bits < 32 {
+                        body.push(format!("and.b32 {lane}, {lane}, {};", (1_u32 << plane.bits) - 1));
+                    }
+                }
+                let made = read.hooked.element_held(body, &lanes, element, read.accurate, &held);
+                body.push(format!("selp.f32 %f_sg_e{i}, {made}, 0f00000000, %p_sg_kin;"));
+            }
+            emit_narrow_word(body, placed, 0, reg);
+            continue;
+        }
         for i in 0..per_reg {
             body.push(format!("add.u32 %r_sg_k0, %r_fr_t, {};", k_step + h * half + i));
             body.push(format!("add.u32 %r_sg_kc, %r_sg_k0, {k0};"));

@@ -159,7 +159,8 @@ pub fn held_over(program: &Program, run: Run) -> Vec<bool> {
             Node::Lane(_) => false,
             Node::Side(side) => {
                 let index = program.sides()[usize::from(side)].index;
-                match if run.along == Coordinate::Col { index.col } else { index.row } {
+                let along = if run.along == Coordinate::Col { index.col } else { index.row };
+                match along {
                     Axis::Broadcast | Axis::Slot { .. } => true,
                     Axis::Block(span) | Axis::Member { span, .. } => run.length > 0 && span.is_multiple_of(run.length),
                     Axis::Periodic(period) => period == 1,

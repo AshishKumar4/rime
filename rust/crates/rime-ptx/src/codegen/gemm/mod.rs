@@ -1763,6 +1763,12 @@ mod tests {
     /// each 16 depths of a row one E4M3 scale, a grouped W's by its matrix where `grouped`): their packing, and
     /// the program that makes each weight `e2m1(code) * scale[(group,) row, depth / 16]` in BF16.
     fn nvfp4_natural(grouped: bool) -> (Packing, crate::codegen::hooks::Program) {
+        nvfp4_scaled(grouped, None)
+    }
+
+    /// `nvfp4_natural`'s weights, each scale times `by` where given (Dew's decoded values, which owe 2^8):
+    /// `e2m1(code) * (scale * by)`.
+    fn nvfp4_scaled(grouped: bool, by: Option<f32>) -> (Packing, crate::codegen::hooks::Program) {
         use crate::codegen::hooks::{Axis, Binary, Bits, Builder, Compare, Convert, Dtype, Index, Kind};
         let mut b = Builder::with_lanes(&[Kind::U32]).unwrap();
         let code = b.lane(0).unwrap();
@@ -1785,6 +1791,13 @@ mod tests {
         let bits = b.bits(Bits::Or, unsigned, sign).unwrap();
         let value = b.convert(Convert::FromBits, bits).unwrap();
         let scale = b.side(Dtype::F8E4M3, Index { group: grouped, row: Axis::EACH, col: Axis::Block(16) }).unwrap();
+        let scale = match by {
+            Some(by) => {
+                let by = b.constant(by).unwrap();
+                b.binary(Binary::Mul, scale, by).unwrap()
+            }
+            None => scale,
+        };
         let scaled = b.binary(Binary::Mul, value, scale).unwrap();
         b.output(scaled, Dtype::Bf16).unwrap();
         let packing = Packing { group: 16, words: 2, planes: [Some(Plane { bits: 4, words: 1, offset: 0 }), None] };
@@ -7897,16 +7910,18 @@ mod tests {
             }
             let scales: Vec<f32> = (0..n as usize).map(|row| 0.5 + row as f32 * 0.25).collect();
             let (nvfp4, nvfp4_program) = nvfp4_natural(true);
+            let (_, owed_program) = nvfp4_scaled(true, Some(1.0 / 256.0));
             let e2m1_codes: Vec<u8> = (0..(groups * n * k) as usize).map(|i| ((i * 7 + 3) % 16) as u8).collect();
             let block_scales: Vec<u8> =
                 (0..(groups * n * k / 16) as usize).map(|i| f32_to_e4m3fn_satfinite(0.25 + (i % 5) as f32 * 0.375)).collect();
             let offsets: Vec<u8> = offsets.iter().flat_map(|v| v.to_le_bytes()).collect();
             let sm80 = sm80_2cta;
-            for format in ["e4m3", "ternary", "nvfp4"] {
+            for format in ["e4m3", "ternary", "nvfp4", "nvfp4 owing 2^8"] {
                 let (stored, program) = match format {
                     "e4m3" => (Stored::Elements(MmaDType::F8E4M3), &read),
                     "ternary" => (Stored::Packed(packing), &ternary),
-                    _ => (Stored::Packed(nvfp4), &nvfp4_program),
+                    "nvfp4" => (Stored::Packed(nvfp4), &nvfp4_program),
+                    _ => (Stored::Packed(nvfp4), &owed_program),
                 };
                 let kernel = emit_grouped_gmm_ptx_called(
                     GroupedGemmSpec {
@@ -7971,7 +7986,8 @@ mod tests {
                                 let weight = match format {
                                     "e4m3" => 2.0 * e4m3fn_to_f32(codes[at]),
                                     "ternary" => [0.0_f32, 1.0, -1.0][ternary_code(g, c, kk) as usize] * scales[c],
-                                    _ => e2m1(e2m1_codes[at]) * e4m3fn_to_f32(block_scales[at / 16]),
+                                    "nvfp4" => e2m1(e2m1_codes[at]) * e4m3fn_to_f32(block_scales[at / 16]),
+                                    _ => e2m1(e2m1_codes[at]) * (e4m3fn_to_f32(block_scales[at / 16]) / 256.0),
                                 };
                                 let weight = bf16_to_f32(f32_to_bf16(weight));
                                 f64::from(a[r * k as usize + kk]) * f64::from(weight)
