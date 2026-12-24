@@ -192,7 +192,7 @@ def PrefillFamilyTilesOk (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : B
       (block_q = 32 ∧ is_bwd = true ∧ family ≠ .HopperWgmmaTma)) ∧
     (is_bwd = true → block_kv = block_q) ∧
     (family ≠ .HopperWgmmaTma → block_kv ≤ 128) ∧
-    (is_bwd = true → 128 < head_dim ∨ 128 < value_dim → block_q = 32))
+    (is_bwd = true → 128 < head_dim ∨ 128 < value_dim → block_q = 32 ∨ family = .HopperWgmmaTma))
 
 private theorem alignUp_eq_of_bounds {x v a : Nat}
     (ha : a = 8 ∨ a = 16 ∨ a = 32 ∨ a = 64)
@@ -1457,7 +1457,8 @@ private theorem wide_heads_spec (head_dim value_dim : Std.U32) :
 @[step]
 private theorem warpgroups_hold_spec (is_hopper is_bwd wide : Bool) (rows : Std.U32) :
     codegen.attention.plan.warpgroups_hold is_hopper is_bwd wide rows ⦃ r =>
-      r = true → (rows.val = 64 ∧ (is_bwd = true → wide = false)) ∨ (rows.val = 128 ∧ is_hopper = true ∧ is_bwd = false) ∨
+      r = true → (rows.val = 64 ∧ (is_bwd = true → wide = true → is_hopper = true)) ∨
+        (rows.val = 128 ∧ is_hopper = true ∧ is_bwd = false) ∨
         (rows.val = 32 ∧ is_bwd = true ∧ is_hopper = false) ⦄ := by
   unfold codegen.attention.plan.warpgroups_hold
   by_cases h64 : rows = 64#u32
@@ -1800,13 +1801,11 @@ private theorem validate_prefill_tiles_spec
                 rcases hq_ok with ⟨h, hnw⟩ | ⟨_, _, hb⟩ | ⟨h, _, hh⟩
                 · refine ⟨by omega, by omega, by omega, hd16, hd256, hdm, hv16, hv256, hvm,
                     (fun h => nomatch h), fun _ => ⟨Or.inl h, fun _ => hkv_eq, fun _ => by omega, fun _ hw => ?_⟩⟩
-                  have hw' := hwide.mpr hw
-                  rw [hnw rfl] at hw'
-                  cases hw'
+                  first | exact Or.inr rfl | exact absurd (hnw rfl (hwide.mpr hw)) (by decide)
                 · exact absurd hb (by decide)
                 · refine ⟨by omega, by omega, by omega, hd16, hd256, hdm, hv16, hv256, hvm,
                     (fun h => nomatch h), fun _ => ⟨Or.inr (Or.inr ⟨h, rfl, ?_⟩), fun _ => hkv_eq, fun _ => by omega,
-                      fun _ _ => h⟩⟩
+                      fun _ _ => Or.inl h⟩⟩
                   intro hhop
                   simp at hh hhop
             · simp only [↓reduceIte, WP.spec_ok]
