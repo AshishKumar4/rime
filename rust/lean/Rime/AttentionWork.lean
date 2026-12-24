@@ -109,22 +109,37 @@ theorem forward_macs_gap (heads sq skv bq bkv pvk dcols vpart parts dim : ℕ) :
     _ = (sq + bq - 1) * (skv + bkv - 1) * (parts * (bkv * dcols + pvk * vpart)) * (2 * (heads * (sq * skv)) * dim) := by
         ring
 
-/-- **The gap of a forward plan Rime derives**, against NV's term of the call `a` (`specs_attention_macs`): a prefill
-forward of `req` over `a.seq` queries and keys of `batch × num_q_heads` heads, planned with tiles
-`p.block_q × p.block_kv`, heads as wide as their tiles (`p.head_dim`), `valueParts` parts of `valuePart` columns and
-`P · V` over `prefillPvK` keys, beside NV's `2 · heads · seq² · dim` of heads `a.dim` wide. -/
-theorem plan_forward_macs (p : codegen.attention.plan.AttentionLaunchPlan)
-    (req : codegen.attention.plan.AttentionPlanRequest) (a : NV.Bounds.Specs.Attn)
-    (hheads : req.batch.val * req.num_q_heads.val = a.heads) (hq : req.seq_q.val = a.seq) (hkv : req.seq_kv.val = a.seq) :
-    2 * p.block_kv.val * a.dim * a.seq * a.seq *
-        forwardMacs (req.batch.val * req.num_q_heads.val) req.seq_q.val req.seq_kv.val p.block_q.val p.block_kv.val
-          (Rime.Ptx.prefillPvK p.family false req.dtype p.block_kv.val) p.head_dim.val
-          (Rime.Ptx.valuePart false p.value_dim.val) (Rime.Ptx.valueParts false p.value_dim.val) ≤
-      (a.seq + p.block_q.val - 1) * (a.seq + p.block_kv.val - 1) *
-        (Rime.Ptx.valueParts false p.value_dim.val *
-          (p.block_kv.val * p.head_dim.val +
-            Rime.Ptx.prefillPvK p.family false req.dtype p.block_kv.val * Rime.Ptx.valuePart false p.value_dim.val)) *
-        (2 * (a.heads * (a.seq * a.seq)) * a.dim) := by
+/-- **The gap of a forward plan Rime derives**, against NV's term of the call `a`. The call: a prefill forward of `req`
+under the full mask (whose walk is every tile, as `forwardMacs` counts), its query, key and value heads `a.dim` wide,
+over `a.seq` queries and keys of `batch × num_q_heads` heads, and `a` non-causal. Its plan from `derive_attention_plan`
+has tiles of positive extents (`derive_attention_plan_sound`), and its multiply-adds, with its tiles, its heads as wide
+as their tiles (`p.head_dim`), `valueParts` parts of `valuePart` columns and `P · V` over `prefillPvK` keys, are within
+`forward_macs_gap` of the multiply-adds NV charges every exact attention of the call (`specs_attention_macs`). -/
+theorem plan_forward_macs (req : codegen.attention.plan.AttentionPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts)
+    (p : codegen.attention.plan.AttentionLaunchPlan)
+    (hplan : codegen.attention.plan.derive_attention_plan req facts = ok (.Ok p))
+    (_hkind : req.kind = .PrefillForward) (_hmask : req.mask = .Full)
+    (np : NV.Core.Params) (a : NV.Bounds.Specs.Attn) (hcausal : a.causal = false)
+    (hheads : req.batch.val * req.num_q_heads.val = a.heads) (hq : req.seq_q.val = a.seq) (hkv : req.seq_kv.val = a.seq)
+    (_hd : req.head_dim.val = a.dim) (_hv : req.value_dim.val = a.dim) :
+    0 < p.block_q.val ∧ 0 < p.block_kv.val ∧
+      (∃ scope reason,
+        (NV.Bounds.Part.macs np a.name a.tensor a.tensorField).term (2 * (a.heads * (a.seq * a.seq)) * a.dim) scope reason
+          ∈ (NV.Bounds.Specs.attention np a).terms) ∧
+      2 * p.block_kv.val * a.dim * a.seq * a.seq *
+          forwardMacs (req.batch.val * req.num_q_heads.val) req.seq_q.val req.seq_kv.val p.block_q.val p.block_kv.val
+            (Rime.Ptx.prefillPvK p.family false req.dtype p.block_kv.val) p.head_dim.val
+            (Rime.Ptx.valuePart false p.value_dim.val) (Rime.Ptx.valueParts false p.value_dim.val) ≤
+        (a.seq + p.block_q.val - 1) * (a.seq + p.block_kv.val - 1) *
+          (Rime.Ptx.valueParts false p.value_dim.val *
+            (p.block_kv.val * p.head_dim.val +
+              Rime.Ptx.prefillPvK p.family false req.dtype p.block_kv.val * Rime.Ptx.valuePart false p.value_dim.val)) *
+          (2 * (a.heads * (a.seq * a.seq)) * a.dim) := by
+  have hs := Rime.Ptx.derive_attention_plan_sound req facts
+  rw [hplan, WP.spec_ok] at hs
+  obtain ⟨_, _, _, hok⟩ := hs
+  obtain ⟨_, _, _, _, _, hbq, hbkv, _⟩ := hok
+  refine ⟨hbq, hbkv, specs_attention_macs np a hcausal, ?_⟩
   rw [hheads, hq, hkv]
   exact forward_macs_gap _ _ _ _ _ _ _ _ _ _
 
