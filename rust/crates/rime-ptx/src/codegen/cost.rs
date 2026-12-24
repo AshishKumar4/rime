@@ -225,12 +225,13 @@ pub fn gemm_plan_rank_key(
 }
 
 type DenseGemmCacheKey = (GemmPlanRequest, NvidiaTargetFacts, (bool, u8), GemmReads);
+type TileTriple = (u32, u32, u32);
 
 struct RankedGemmTiles {
     own_err: Option<GemmPlanError>,
     /// Legal tile overrides sorted stably by CM02 rank key (`None` denotes the planner's own
     /// un-overridden `req`, inserted first so ties preserve the planner's default tile).
-    tiles: Vec<Option<(u32, u32, u32)>>,
+    tiles: Vec<Option<TileTriple>>,
 }
 
 fn dense_gemm_rank_cache() -> &'static Mutex<HashMap<DenseGemmCacheKey, Arc<RankedGemmTiles>>> {
@@ -265,7 +266,7 @@ fn rank_dense_gemm_tiles(
     b_layout: (bool, u8),
     reads: GemmReads,
 ) -> Result<RankedGemmTiles, GemmPlanError> {
-    let mut scored: Vec<(f64, Option<(u32, u32, u32)>)> = Vec::new();
+    let mut scored: Vec<(f64, Option<TileTriple>)> = Vec::new();
     let own_err = match derive_gemm_plan_for_layout(req, *facts, b_layout, reads) {
         Ok((plan, _)) => {
             if let Some(key) = gemm_plan_rank_key(&req, &plan, facts)? {
