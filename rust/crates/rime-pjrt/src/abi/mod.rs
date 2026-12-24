@@ -29,6 +29,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use types::*;
 
+use rime_xla::wire::DeviceTarget;
+
 use crate::client::{Backend, Buffer, Client, Event, Executable, strided};
 use crate::program::Shape;
 use crate::sharding::Split;
@@ -278,6 +280,34 @@ struct DeviceHandle {
     text: String,
     /// The one memory it has.
     memories: [*mut PJRT_Memory; 1],
+    /// What it says of itself by name, whose texts `_capability` holds.
+    attributes: Vec<PJRT_NamedValue>,
+    _capability: String,
+}
+
+/// What a device of `target` says of itself by name, as XLA's CUDA devices do: its compute capability, `major.minor`
+/// (in `capability`, whose bytes stay where they are as long as it does), and how many multiprocessors it has.
+fn attributes(target: Option<&DeviceTarget>, capability: &str) -> Vec<PJRT_NamedValue> {
+    let named = |name: &'static str, type_, value, value_size| PJRT_NamedValue {
+        struct_size: PJRT_NamedValue::SIZE,
+        extension_start: null_mut(),
+        name: name.as_ptr().cast(),
+        name_size: name.len(),
+        type_,
+        value,
+        value_size,
+    };
+    target.map_or_else(Vec::new, |target| {
+        vec![
+            named(
+                "compute_capability",
+                PJRT_NamedValue_kString,
+                PJRT_NamedValue_Value { string_value: capability.as_ptr().cast() },
+                capability.len(),
+            ),
+            named("core_count", PJRT_NamedValue_kInt64, PJRT_NamedValue_Value { int64_value: target.sm_count.into() }, 1),
+        ]
+    })
 }
 
 type Destructor = Option<unsafe extern "C" fn(*mut c_void)>;
@@ -428,7 +458,12 @@ impl ClientHandle {
             }));
             let text = format!("{}:{id}", handle.name);
             let client = Arc::clone(&handle.client);
-            let device = DeviceHandle { client, id: *id, nth, kind, text, memories: [memory.cast()] };
+            let target = handle.client.backend().target().device.as_ref();
+            let capability = target.map_or_else(String::new, |target| format!("{}.{}", target.sm_major, target.sm_minor));
+            let attributes = attributes(target, &capability);
+            let memories = [memory.cast()];
+            let device =
+                DeviceHandle { client, id: *id, nth, kind, text, memories, attributes, _capability: capability };
             let device: *mut PJRT_Device = Box::into_raw(Box::new(device)).cast();
             // SAFETY: the memory was just made, and nothing else has it yet.
             unsafe { (*memory).devices = [device] };
@@ -734,7 +769,8 @@ functions! {
     }
 
     fn description_attributes(args: PJRT_DeviceDescription_Attributes_Args) {
-        ((*args).attributes, (*args).num_attributes) = (null(), 0);
+        let device: &DeviceHandle = behind((*args).device_description)?;
+        ((*args).attributes, (*args).num_attributes) = (device.attributes.as_ptr(), device.attributes.len());
     }
 
     fn description_kind(args: PJRT_DeviceDescription_Kind_Args) {

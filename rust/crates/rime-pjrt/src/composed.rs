@@ -283,8 +283,8 @@ impl Maker<'_> {
     pub(crate) fn product(&mut self, dot: &Dot, [a, b]: [Value; 2], arithmetic: &Arithmetic, result: Value) {
         let pairs = products_of_parts(arithmetic.products);
         let count = |side: fn(&(usize, usize)) -> usize| pairs.iter().map(side).max().map_or(1, |most| most + 1);
-        let a_parts = self.parts(a, arithmetic.rounded[0], count(|pair| pair.0));
-        let b_parts = self.parts(b, arithmetic.rounded[1], count(|pair| pair.1));
+        let a_parts = self.split(a, arithmetic.rounded[0], count(|pair| pair.0));
+        let b_parts = self.split(b, arithmetic.rounded[1], count(|pair| pair.1));
         let to = self.shape(result);
         let product = |maker: &mut Self, (i, j): (usize, usize)| {
             maker.op(Op::Dot(dot.clone()), &[a_parts[i], b_parts[j]], arithmetic.sum, &to.dims)
@@ -302,7 +302,7 @@ impl Maker<'_> {
 
     /// The `count` parts of `value` that are each the rest of it `rounded`, the largest first; where there is one, it
     /// rounded to a type of its own, and as it is where it is rounded to TF32.
-    fn parts(&mut self, value: Value, rounded: Rounded, count: usize) -> Vec<Value> {
+    fn split(&mut self, value: Value, rounded: Rounded, count: usize) -> Vec<Value> {
         let element = self.shape(value).element;
         let mut rest = value;
         let mut parts = Vec::with_capacity(count);
