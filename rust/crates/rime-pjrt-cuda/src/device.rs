@@ -480,8 +480,8 @@ impl Writer<'_> {
             nths.iter().map(|nth| value(of[*nth as usize])).collect()
         };
         for code in &kernel.launches {
-            let own: Vec<(Value, u64)> = code.scratch.iter().map(|(nth, first)| Ok((value(scratch[*nth as usize])?, *first)));
-            let own = own.into_iter().collect::<Result<Vec<_>, RuntimeError>>()?;
+            let own = code.scratch.iter().map(|(nth, first)| Ok((value(scratch[*nth as usize])?, *first)));
+            let own = own.collect::<Result<Vec<(Value, u64)>, RuntimeError>>()?;
             for zero in &code.zeroed_scratch {
                 step.zero_part(value(scratch[zero.scratch_index as usize])?, zero.offset_bytes, zero.size_bytes)?;
             }
