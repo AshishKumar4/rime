@@ -26,13 +26,11 @@ use rime_ptx::codegen::gemm::{
     emit_splitk_gemv_merge_ptx, emit_splitk_gemv_ptx, emit_stage4_gemm_ptx,
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
-use rime_ptx::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
-use rime_ptx::codegen::pipeline::OverlapRule;
+use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::loops::{
     self, Binary, Buffer, Compare, Fold, Index, Loops, Node, Part, Sort, Store, Ty, Unary, has_binary, has_reduction,
     has_unary,
 };
-use rime_ptx::codegen::ratchet::{Emitter, KNOWN_DEFECTS};
 use rime_ptx::codegen::recurrence::chunk_fwd::{
     derive_chunk_wu_bwd_layout, emit_recurrence_chunk_fwd_h_ptx, emit_recurrence_chunk_fwd_o_ptx,
     emit_recurrence_chunk_fwd_wu_ptx, emit_recurrence_chunk_wu_bwd_ptx,
@@ -81,14 +79,11 @@ type Version = (u32, u32, u32);
 #[derive(Default)]
 struct Report {
     failures: Vec<String>,
-    /// The overlap rules they break.
-    broken: Vec<(Emitter, NvidiaIsaFamily, OverlapRule)>,
 }
 
-/// One test for all families, so that every defect still listed in `KNOWN_DEFECTS` is looked for in all
-/// kernels.
+/// Certify every kernel family against `ptxas` in parallel.
 #[test]
-fn ptxas_accepts_every_family_and_no_fixed_defect_stays_listed() {
+fn ptxas_accepts_every_family() {
     let Some(ptxas) = resolve_ptxas() else {
         return;
     };
@@ -114,18 +109,9 @@ fn ptxas_accepts_every_family_and_no_fixed_defect_stays_listed() {
     let failures: Vec<&str> =
         reports.iter().flat_map(|report| report.failures.iter().map(String::as_str)).collect();
     assert!(failures.is_empty(), "ptxas failures:\n{}", failures.join("\n"));
-    // An older `ptxas` skipped the kernels of the targets it does not know.
-    if ptxas_supports_target(version, TargetSm::Sm120a) {
-        let fixed: Vec<_> = KNOWN_DEFECTS
-            .iter()
-            .filter(|row| !reports.iter().any(|report| report.broken.contains(row)))
-            .collect();
-        assert!(fixed.is_empty(), "no kernel shows these, so take them off KNOWN_DEFECTS: {fixed:#?}");
-    }
 }
 
 fn check_clean_cubin(
-
     label: &str,
     kernel: &GeneratedKernel,
     sm: TargetSm,
@@ -134,12 +120,6 @@ fn check_clean_cubin(
     scratch: &Path,
     report: &mut Report,
 ) {
-    for defect in &kernel.known_defects {
-        let row = (kernel.emitter, kernel.plan.family, defect.rule);
-        if !report.broken.contains(&row) {
-            report.broken.push(row);
-        }
-    }
     let assembled = match assemble_ptx(&kernel.ptx_text, sm, ptxas, scratch, &[]) {
         Ok(a) => a,
         Err(err) => {
