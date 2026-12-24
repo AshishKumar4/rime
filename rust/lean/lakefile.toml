@@ -1,5 +1,9 @@
 name = "rime"
 defaultTargets = ["Rime"]
+# Each module's build is kept in Lake's cache ($LAKE_CACHE_DIR) by Lake's own trace of what it is built from, and
+# copied from there into the build directory.
+enableArtifactCache = true
+restoreAllArtifacts = true
 
 [[require]]
 name = "aeneas"

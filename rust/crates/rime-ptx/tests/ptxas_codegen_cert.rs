@@ -1045,6 +1045,19 @@ ptxas: &Path, version: Version) -> Report {
                     ..AttentionSurface::default()
                 },
             ),
+            // Deterministic with a separable bias's gradients: its queries' terms in the turns, its keys' in the order of
+            // the warps.
+            (
+                "deterministic_bias",
+                AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 8,
+                    deterministic: true,
+                    bias: Some(Bias::Separable),
+                    bias_grads: true,
+                    ..AttentionSurface::default()
+                },
+            ),
             (
                 "deterministic",
                 AttentionSurface {
@@ -1372,10 +1385,11 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
         }
 
-        for (tag, dim, backward) in [
-            ("rows_sinkhorn_h4_i20_fwd", 4u32, false),
-            ("rows_sinkhorn_h4_i20_bwd", 4u32, true),
-            ("rows_sinkhorn_h12_i20_bwd", 12u32, true),
+        for (tag, dim, backward, threads) in [
+            ("rows_sinkhorn_h4_i20_fwd", 4u32, false, 0u32),
+            ("rows_sinkhorn_h4_i20_bwd", 4u32, true, 0u32),
+            ("rows_sinkhorn_h12_i20_fwd_t256", 12u32, false, 256u32),
+            ("rows_sinkhorn_h12_i20_bwd", 12u32, true, 0u32),
         ] {
             let g = emit_sinkhorn_ptx(SinkhornSpec {
                 target_sm: sm,
@@ -1385,7 +1399,7 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                 backward,
                 accurate: false,
                 uses_pdl: pdl,
-                threads_per_block: 0,
+                threads_per_block: threads,
             })
             .unwrap();
             let sym = &g.module.kernels[0].name;
