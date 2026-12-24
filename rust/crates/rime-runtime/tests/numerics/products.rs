@@ -319,9 +319,9 @@ fn decode_products_for_their_cycles() {
     let facts = rime_ptx::codegen::legalize::NvidiaTargetFacts::for_sm(target_sm).unwrap();
     let k = 4096u64;
     for n in [1024u64, 2048, 4096, 151936] {
-        let w = upload(&gpu, &mut stream, &[n, k], &vec![1.0; (n * k) as usize]);
+        let w = upload(&gpu, &mut stream, &[n, k], &vec![1; (n * k) as usize]);
         for m in [1u64, 4, 16, 32] {
-            let x = upload(&gpu, &mut stream, &[m, k], &vec![1.0; (m * k) as usize]);
+            let x = upload(&gpu, &mut stream, &[m, k], &vec![1; (m * k) as usize]);
             let lanes: &[u32] = if n <= 4096 && m <= 16 { &[0, 1] } else { &[0] };
             for &rows in lanes {
                 let req = GemmPlanRequest {
