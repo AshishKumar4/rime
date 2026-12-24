@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use rime_facts::catalog::target_for_sm;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 
-use crate::ir::{Graph, GraphIndex, NodeId, Replacement, RewritePlan};
+use crate::ir::{Graph, GraphIndex, NodeId, Replacement, RewritePlan, ValueId};
 
 /// Returns the catalog DRAM streaming bandwidth (bytes/s) for `facts.target_sm`.
 pub(crate) fn dram_bytes_per_sec(facts: NvidiaTargetFacts) -> f64 {
