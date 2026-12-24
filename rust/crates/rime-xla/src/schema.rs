@@ -70,6 +70,8 @@ pub const COMPOSITE_DEPTHWISE_CONV1D_BWD: &str = "rime.depthwise_conv1d_bwd";
 // Stage 4 channel walks.
 pub const COMPOSITE_DIAGONAL_SCAN: &str = "rime.diagonal_scan";
 pub const COMPOSITE_DIAGONAL_SCAN_BWD: &str = "rime.diagonal_scan_bwd";
+pub const COMPOSITE_SELECTIVE_SCAN: &str = "rime.selective_scan";
+pub const COMPOSITE_SELECTIVE_SCAN_BWD: &str = "rime.selective_scan_bwd";
 
 /// Dispatch family owning planning and compilation for a `stablehlo.composite`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -453,6 +455,7 @@ macro_rules! attention_attrs {
             opt_str_none("initial", &["carried", "carried_values"]),
             opt_str("values", "value", &["value", "key"]),
             opt_bool("accurate", false),
+            opt_str("precision", "default", &["default", "highest"]),
             opt_str("grads", "all", &["all", "dq"]),
             opt_str_none("bias", &["key", "dense", "separable", "band"]),
             opt_bool("bias_grads", false),
@@ -530,6 +533,7 @@ const ATTENTION_DECODE_MERGE_ATTRS: &[AttrSpec] = &[
     opt_str_none("gate", &["sigmoid", "silu", "softplus", "softplus2"]),
     opt_f64_none("output_scale"),
     opt_bool("accurate", false),
+    opt_str("precision", "default", &["default", "highest"]),
     opt_bool("uses_pdl", false),
 ];
 
@@ -543,6 +547,7 @@ const QSA_ATTENTION_ATTRS: &[AttrSpec] = &[
     opt_bool("has_doc_ids", false),
     opt_u32("requested_block_kv", 0),
     opt_bool("accurate", false),
+    opt_str("precision", "default", &["default", "highest"]),
     opt_bool("uses_pdl", false),
 ];
 
@@ -571,6 +576,9 @@ macro_rules! gemm_attrs {
             opt_u32("requested_tile_k", 0),
             opt_u32("requested_stages", 0),
             opt_str("b_layout", "nk", &["nk", "kn"]),
+            // B in parts side by side, each its own operand after A (`Stage4GemmPlan::b_parts`); a kernel
+            // gradient's one (any other refused, `validate_kind_fields`).
+            opt_u32("b_parts", 1),
             opt_bool("has_a_tensor_scale", false),
             opt_bool("has_b_tensor_scale", false),
             opt_bool("has_b_column_scales", false),
@@ -857,6 +865,9 @@ const DEPTHWISE_CONV1D_BWD_ATTRS: &[AttrSpec] = &[
 ];
 
 const CHANNEL_WALK_ATTRS: &[AttrSpec] = &[opt_u32("span_tokens", 0), opt_bool("uses_pdl", false)];
+/// A selective scan's: the channel walk's, and whether its step is `softplus(dt + bias)` of a `bias` operand.
+const SELECTIVE_SCAN_ATTRS: &[AttrSpec] =
+    &[opt_u32("span_tokens", 0), opt_bool("uses_pdl", false), opt_bool("biased", false)];
 
 /// Complete catalog of every `rime.*` composite lowered by `librime_xla.a`.
 pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
@@ -1692,6 +1703,53 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             req_slot("dfinal"),
         ],
         results: &[req_slot("dx"), req_slot("dg"), req_slot("dstate")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_SELECTIVE_SCAN,
+        family: CompositeFamily::ChannelWalk,
+        version: COMPOSITE_VERSION,
+        attrs: SELECTIVE_SCAN_ATTRS,
+        operands: &[
+            req_slot("x"),
+            req_slot("dt"),
+            req_slot("A"),
+            req_slot("B"),
+            req_slot("C"),
+            req_slot("D"),
+            req_slot("state"),
+            opt_slot("bias", "biased"),
+            opt_slot("starts", "packed documents"),
+        ],
+        results: &[req_slot("y"), req_slot("final"), req_slot("entering")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_SELECTIVE_SCAN_BWD,
+        family: CompositeFamily::ChannelWalk,
+        version: COMPOSITE_VERSION,
+        attrs: SELECTIVE_SCAN_ATTRS,
+        operands: &[
+            req_slot("x"),
+            req_slot("dt"),
+            req_slot("A"),
+            req_slot("B"),
+            req_slot("C"),
+            req_slot("D"),
+            req_slot("entering"),
+            opt_slot("bias", "biased"),
+            opt_slot("starts", "packed documents"),
+            req_slot("dy"),
+            req_slot("dfinal"),
+        ],
+        results: &[
+            req_slot("dx"),
+            req_slot("ddt"),
+            req_slot("dA"),
+            req_slot("dB"),
+            req_slot("dC"),
+            req_slot("dD"),
+            req_slot("dstate"),
+            opt_slot("dbias", "biased"),
+        ],
     },
 ];
 

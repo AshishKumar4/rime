@@ -2370,6 +2370,7 @@ def codegen_emit_attention_ptx(
     keeps_prologued: bool = False,
     deterministic: bool = False,
     delta_form: Literal["output", "products"] | None = None,
+    precision: Literal["default", "highest"] = "default",
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_ptx(
     symbol: str,
@@ -3080,6 +3081,23 @@ def codegen_emit_diagonal_scan_ptx(
     io_dtype: str = "bf16",
     gate_dtype: str | None = None,
     gate_group: int = 1,
+    has_starts: bool = False,
+    backward: bool = False,
+    uses_pdl: bool = False,
+    span_tokens: int = 0,
+    sm_count: int = 0,
+) -> ChannelWalkDict: ...
+def codegen_emit_selective_scan_ptx(
+    target_sm: str,
+    batch: int,
+    seq_len: int,
+    channels: int,
+    states: int,
+    *,
+    io_dtype: str = "bf16",
+    gate_dtype: str | None = None,
+    rows_dtype: str | None = None,
+    biased: bool = False,
     has_starts: bool = False,
     backward: bool = False,
     uses_pdl: bool = False,

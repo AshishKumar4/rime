@@ -122,9 +122,9 @@ pub const fn delta_of_output(is_bwd: bool, makes: BackwardMakes) -> bool {
 }
 
 /// Whether a call's passes of 16-bit elements, the delta's, the gate's, the query prologue's and the rotations'
-/// pullback's loads and stores, take `dtype`: every type but those of 8 bits.
+/// pullback's loads and stores, take `dtype`: the 16-bit types.
 pub const fn passes_take(dtype: MmaDType) -> bool {
-    dtype.element_bits() != 8
+    dtype.element_bits() == 16
 }
 
 /// Whether a backward of `dtype` makes what `makes` asks as its emission takes it: a delta call (no queries' gradient),
@@ -1487,15 +1487,20 @@ const fn blackwell_rows_hold(rows: u32, is_bwd: bool, uses_cta_group_2: bool) ->
     }
 }
 
-/// Whether a backward's heads are wider than 128, the columns its warps' gradients take in column groups
-/// (`derive_prefill_resources`, `warpgroups_hold`).
-pub const fn wide_heads(head_dim: u32, value_dim: u32) -> bool {
-    head_dim > 128 || value_dim > 128
+/// Whether a backward's heads in `dtype` are wider than its warps' gradients take whole, which column groups then take
+/// (`derive_prefill_resources`, `warpgroups_hold`): past 128 columns, or 64 of TF32, whose products take twice the steps
+/// of `K` (8 columns a step) and so twice the operand loads beside the same accumulators (heads 128 wide spill).
+pub const fn wide_heads(dtype: MmaDType, head_dim: u32, value_dim: u32) -> bool {
+    let widest = match dtype {
+        MmaDType::Tf32 => 64,
+        _ => 128,
+    };
+    head_dim > widest || value_dim > widest
 }
 
 /// Whether warpgroups hold `rows` of queries: 64 each, and a Hopper forward has one or two that share keys and values;
-/// a backward with `mma.sync` also holds 32, its warps in two column groups, or four where a head is wider than 128
-/// (`wide`, `derive_prefill_resources`), and only 32 there: 64 rows' accumulators of such heads, two column groups' half
+/// a backward with `mma.sync` also holds 32, its warps in two column groups, or four where its heads are wide
+/// (`wide_heads`, `derive_prefill_resources`), and only 32 there: 64 rows' accumulators of such heads, two column groups' half
 /// of the tile's gradients a thread, leave its surfaces too few of a thread's 255 registers. Hopper's warpgroups, whose
 /// products take 64 rows, walk such a backward's queries twice instead (`bwd::hopper_passes`), each gradient's
 /// accumulators alone.
@@ -1506,6 +1511,17 @@ const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, wide: bool, rows: u32) -
         is_hopper && !is_bwd
     } else {
         rows == 32 && is_bwd && !is_hopper
+    }
+}
+
+/// Whether the tensor cores of a family other than Blackwell's take attention's operands of `dtype`: 16-bit types, and
+/// TF32 with `mma.sync` (`m16n8k8`), but not with `wgmma`, which transposes only 16-bit operands, where Hopper's `P · V`
+/// reads the values MN-major.
+const fn warp_mma_takes(is_hopper: bool, dtype: MmaDType) -> bool {
+    match dtype {
+        MmaDType::Bf16 | MmaDType::F16 => true,
+        MmaDType::Tf32 => !is_hopper,
+        MmaDType::F8E4M3 | MmaDType::F8E5M2 | MmaDType::NvFp4 | MmaDType::MxFp4 => false,
     }
 }
 
@@ -1524,6 +1540,8 @@ const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, wide: bool, rows: u32) -
     let is_blackwell_dc = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
     let is_hopper = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
     if is_blackwell_dc {
+        // `kind::tf32` reads its operands MN-major only swizzled 128 bytes in pieces of 32 (PTX ISA 9.7.18.10, CUTLASS's
+        // `MmaTF32Op`), which no stage here takes, and `P · V` reads the values MN-major.
         if dtype.is_block_scaled_fp4() || matches!(dtype, MmaDType::Tf32) {
             return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
         }
@@ -1557,10 +1575,10 @@ const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, wide: bool, rows: u32) -
         }
         Ok(())
     } else {
-        if !matches!(dtype, MmaDType::Bf16 | MmaDType::F16) {
+        if !warp_mma_takes(is_hopper, dtype) {
             return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
         }
-        if uses_cta_group_2 || !warpgroups_hold(is_hopper, is_bwd, wide_heads(head_dim, value_dim), local_q) {
+        if uses_cta_group_2 || !warpgroups_hold(is_hopper, is_bwd, wide_heads(dtype, head_dim, value_dim), local_q) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
         let max_kv = if is_hopper { 256 } else { 128 };
@@ -1821,9 +1839,9 @@ pub fn derive_prefill_resources(
     // that loads and one that multiplies beside a softmax warpgroup for every 128. Beside two, those two warps fill a
     // warpgroup that hands its registers to the softmax: ten warps would cap every thread at 168.
     // A backward on Hopper or with `mma.sync` has a warp for every 16 rows of queries in each of its column groups, which
-    // take parts of each gradient's columns: two for a tile of 32 rows, and where a head is wider than 128 two for 64 rows
-    // and four for 32, whose accumulators then take at most 64 of a thread's registers.
-    let wide = wide_heads(cfg.head_dim, cfg.value_dim);
+    // take parts of each gradient's columns: two for a tile of 32 rows, and where its heads are wide (`wide_heads`) two for
+    // 64 rows and four for 32, whose accumulators then take at most 64 of a thread's registers.
+    let wide = wide_heads(cfg.dtype, cfg.head_dim, cfg.value_dim);
     let threads_per_block = if cfg.is_bwd {
         if !is_blackwell_dc && wide { 256 } else { 128 }
     } else if is_hopper {

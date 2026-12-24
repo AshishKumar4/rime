@@ -665,12 +665,24 @@ impl<'a> WireReader<'a> {
         min_item_bytes: usize,
         label: &'static str,
     ) -> Result<usize, XlaError> {
-        let count = self.read_u32()? as usize;
+        let count = self.read_remaining_bounded_count(min_item_bytes, label)?;
         if count > max_count {
             return Err(XlaError::Wire(format!(
                 "{label} count {count} exceeds cap {max_count}"
             )));
         }
+        Ok(count)
+    }
+
+    /// Reads a `u32` count bounded strictly by remaining frame bytes (`count * min_item_bytes <=
+    /// self.remaining()`), with no static ceiling that could reject valid high-rank or large
+    /// computations; kernel-specific rank/arity constraints stay local to each planner.
+    pub(crate) fn read_remaining_bounded_count(
+        &mut self,
+        min_item_bytes: usize,
+        label: &'static str,
+    ) -> Result<usize, XlaError> {
+        let count = self.read_u32()? as usize;
         let min_needed = count
             .checked_mul(min_item_bytes)
             .ok_or_else(|| XlaError::Wire(format!("{label} byte-size overflow")))?;
