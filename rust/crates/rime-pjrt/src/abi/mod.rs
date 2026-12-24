@@ -1465,9 +1465,10 @@ unsafe fn layout_strides(
     element: Element,
     dims: &[u64],
 ) -> Result<Vec<i64>, Error> {
-    // SAFETY: its type says which of the two it is, and its lists are as long as it says.
+    // SAFETY: its type says which of the two it is, and its lists are as long as it says. Its size is not read: XLA's
+    // client leaves it unset (`ConvertToBufferMemoryLayoutData`), and the struct has had these fields from the first.
     unsafe {
-        let layout = whole(layout)?;
+        present(layout)?;
         if (*layout).type_ == PJRT_Buffer_MemoryLayout_Type_Strides {
             let strides = (*layout).value.strides;
             return Ok(elements(strides.byte_strides, strides.num_byte_strides)?.to_vec());
