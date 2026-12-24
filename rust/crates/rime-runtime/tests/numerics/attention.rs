@@ -1313,6 +1313,9 @@ fn mla_heads(d: usize, dv: usize) {
 /// packs a key head's 8), each row its own number of keys. Its own rows, causal; rows the batch rows choose, three
 /// queries each with sinks of each query and a carried state, split and merged; head-major pages of 64 keys with spans
 /// and sinks of each head; pages of 16 keys split; pages of one key that it gathers, the values the keys' leading half.
+/// Under a bias of each query head that the packed rows each read their own of: a band from each query's origin with
+/// spans, sinks of each query and a cap (a speculative verify's); a key's over pages; a dense one over the cache's whole
+/// reach, which rows of their own lengths walk, split.
 #[test]
 fn decoding_reads_every_cache_on_the_forward() {
     const B: usize = 2;
@@ -1333,6 +1336,8 @@ fn decoding_reads_every_cache_on_the_forward() {
         splits: u32,
         values_in_key: bool,
         codes: Option<Codes>,
+        bias: Option<Bias>,
+        cap: Option<f32>,
         width: usize,
     }
     let base = Case {
@@ -1348,6 +1353,8 @@ fn decoding_reads_every_cache_on_the_forward() {
         splits: 1,
         values_in_key: false,
         codes: None,
+        bias: None,
+        cap: None,
         width: HEAD_DIM,
     };
     let (s8_token, e4m3_blocks, e5m2_token) = (
@@ -1392,6 +1399,17 @@ fn decoding_reads_every_cache_on_the_forward() {
             codes: Some(s8_token),
             ..base
         },
+        Case {
+            what: "band, sinks of each query, capped",
+            queries: 4,
+            spans: true,
+            sinks: Some(Sinks::Query),
+            bias: Some(Bias::Band { width: BAND as u32, rows: false, heads: true, queries: true, origin_rows: false }),
+            cap: Some(20.0),
+            ..base
+        },
+        Case { what: "a key's bias over pages of 16", pages: Some(Pages { size: 16, head_major: true }), bias: Some(Bias::Key { rows: false, heads: true }), ..base },
+        Case { what: "a dense bias, split", queries: 2, causal: true, splits: 2, bias: Some(Bias::Dense { rows: true, heads: false }), ..base },
         // Heads 72 wide (DiT-XL's), whose tiles' 8 columns past each head the loads fill with zeros.
         Case { what: "heads 72 wide over pages of 16", pages: Some(Pages { size: 16, head_major: true }), sinks: Some(Sinks::Head), width: 72, ..base },
         Case { what: "heads 72 wide, split", queries: 3, causal: true, splits: 2, width: 72, ..base },
@@ -1487,15 +1505,17 @@ fn decoding_reads_every_cache_on_the_forward() {
             }
         };
         let (k_wide, v_wide) = (wide(&k), wide(&v));
+        let bias = case.bias.map(|bias| BiasCase::new(bias, call));
+        let bias_of = |row: usize, head: usize, query: usize, key: usize| bias.as_ref().map_or(0.0, |bias| bias.of(row, head, query, key));
         let reference = Reference {
             call,
             sees: &sees,
             initial: &initial,
             values: if case.values_in_key { &k_wide } else { &v_wide },
             value_heads_width: if case.values_in_key { d } else { dv },
-            bias: &|_, _, _, _| 0.0,
+            bias: &bias_of,
             fill: None,
-            cap: None,
+            cap: case.cap.map(f64::from),
             drop: &|_, _, _, _| 1.0,
             scales: &|_, _, _, _| 1.0,
             rounds: None,
@@ -1610,6 +1630,9 @@ fn decoding_reads_every_cache_on_the_forward() {
                 });
             }
         }
+        if let Some(bias) = &bias {
+            args.extend(bias.operands(&gpu, &mut stream));
+        }
         // A split call's starts join at the merge.
         let mut starting: Vec<Tensor> = Vec::new();
         match case.sinks {
@@ -1647,6 +1670,7 @@ fn decoding_reads_every_cache_on_the_forward() {
             value_dim: dv as u32,
             page_size: case.pages.map_or(0, |pages| pages.size),
             mask: if case.causal { AttentionMask::Causal } else { AttentionMask::Full },
+            softcap: case.cap.is_some(),
             requested_splits: case.splits,
             batch: B as u32,
             // A cache of codes lands them in each stage too.
@@ -1668,8 +1692,10 @@ fn decoding_reads_every_cache_on_the_forward() {
             carried: case.carried.filter(|_| !split),
             cache: Some(KeyCache { pages: case.pages, sources: case.sources, partials: split, codes: case.codes }),
             values_in_key: case.values_in_key,
+            bias: case.bias,
             ..AttentionSurface::default()
         };
+        let scalars: Vec<Scalar> = [scale].into_iter().chain(case.cap.map(Scalar::F32)).collect();
         let kernel = emit_attention_ptx(&AttentionCodegenSpec::decoding("decode".into(), target_sm, &req, &plan, surface))
         .unwrap_or_else(|e| panic!("{}: {e}", case.what));
         let refs: Vec<&Tensor> = args.iter().collect();
@@ -1677,7 +1703,7 @@ fn decoding_reads_every_cache_on_the_forward() {
             let splits = plan.kv_splits as usize;
             let parts = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[B * HQ, t, splits, dv])).unwrap();
             let part_sums = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[B * HQ, t, splits])).unwrap();
-            stream.run(load(&gpu, &kernel).launch(&refs, &[&parts, &part_sums], &[scale]).unwrap()).unwrap();
+            stream.run(load(&gpu, &kernel).launch(&refs, &[&parts, &part_sums], &scalars).unwrap()).unwrap();
             let merge = emit_decode_merge_ptx(DecodeMergeSpec {
                 target_sm,
                 io_dtype: ReductionIoDType::Bf16,
@@ -1700,7 +1726,7 @@ fn decoding_reads_every_cache_on_the_forward() {
         } else {
             let output = gpu.zeros(&mut stream, BufferDType::Bf16, &sizes(&[B, t, HQ, dv])).unwrap();
             let lse = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[B, HQ, t])).unwrap();
-            stream.run(load(&gpu, &kernel).launch(&refs, &[&output, &lse], &[scale]).unwrap()).unwrap();
+            stream.run(load(&gpu, &kernel).launch(&refs, &[&output, &lse], &scalars).unwrap()).unwrap();
             (values(&mut stream, &output), values(&mut stream, &lse))
         };
         let want = if split { out.clone() } else { laid(call, &out, dv) };

@@ -590,9 +590,6 @@ pub fn plan_attention_with_facts(
             && (!gqa_packs
                 || surface.layout != AttentionLayout::Bshd
                 || spec.uses_cta_group_2
-                || surface.bias.is_some()
-                || surface.dropout.is_some()
-                || surface.quantized()
                 || !forward)
         || surface.cache.is_some() && (!forward || spec.uses_cta_group_2)
         || spec.kv_splits == 0
@@ -1633,7 +1630,7 @@ fn emit_two_row_scores(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s_gr
                 ] {
                     let sr = format!("%f_s{s_idx}");
                     body.push(format!("mul.rn.f32 {sr}, {sr}, %f_scale;"));
-                    surface::emit_scales(body, spec, slot, &sr);
+                    surface::emit_scales(body, spec, slot, "%r_kv_tok", &sr);
                     emit_forward_softcap(body, spec, &sr);
                     surface::emit_bias(body, spec, slot, "%r_kv_tok", &sr);
                     if cut {
@@ -3151,7 +3148,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     }
     surface::emit_initial_row(&mut body, spec, &row0, ("%f_m", "%f_l", "%f_sf_al0"), "SM");
     surface::emit_span_row(&mut body, spec, "0", "%r_q_tok", "SM");
-    surface::emit_row_terms(&mut body, spec, "0", "%r_q_tok");
+    surface::emit_row_terms(&mut body, spec, "0");
     if rounds {
         body.push("mov.f32 %f_peak0, 0fFF800000;".into());
     }
@@ -3215,7 +3212,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         }
         surface::emit_key_scale(body, spec, "%r_kv_tok");
         body.push(format!("mul.rn.f32 {sr}, {sr}, %f_scale;"));
-        surface::emit_scales(body, spec, "0", sr);
+        surface::emit_scales(body, spec, "0", "%r_kv_tok", sr);
         emit_forward_softcap(body, spec, sr);
         surface::emit_bias(body, spec, "0", "%r_kv_tok", sr);
         if masked {
@@ -4002,8 +3999,8 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     emit_two_row_initial(&mut body, spec, o_groups, "L_H_INIT");
     surface::emit_span_row(&mut body, spec, "0", "%r_q_tok", "H0");
     surface::emit_span_row(&mut body, spec, "1", "%r_q_tok1", "H1");
-    surface::emit_row_terms(&mut body, spec, "0", "%r_q_tok");
-    surface::emit_row_terms(&mut body, spec, "1", "%r_q_tok1");
+    surface::emit_row_terms(&mut body, spec, "0");
+    surface::emit_row_terms(&mut body, spec, "1");
     body.extend([
         "mov.u32 %r_phase, 0;".into(),
         "mov.u32 %r_stage, 0;".into(),
@@ -4363,8 +4360,8 @@ fn build_mma_sync_attn_kernel(
     emit_two_row_initial(&mut body, spec, o_n_tiles, "L_MMA_INIT");
     surface::emit_span_row(&mut body, spec, "0", "%r_q_tok", "M0");
     surface::emit_span_row(&mut body, spec, "1", "%r_q_tok1", "M1");
-    surface::emit_row_terms(&mut body, spec, "0", "%r_q_tok");
-    surface::emit_row_terms(&mut body, spec, "1", "%r_q_tok1");
+    surface::emit_row_terms(&mut body, spec, "0");
+    surface::emit_row_terms(&mut body, spec, "1");
     if uses_tma {
         body.extend(["mov.u64 %rd_tmap_q, tmap_q;".into(), "cvta.param.u64 %rd_tmap_q, %rd_tmap_q;".into()]);
         emit_key_sources(&mut body, spec);

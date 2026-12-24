@@ -2266,6 +2266,7 @@ pub fn plan_stage4_gemm_hooked(
     }
     let (plan, b_kn_swz) = derive_gemm_plan_for_layout(spec.req, facts, spec.b_kn, hooks.reads())?;
     let exec_family = plan.exec_family();
+    hooks.sums_on(exec_family, plan.tile_n, spec.req)?;
     if matches!(
         exec_family,
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync

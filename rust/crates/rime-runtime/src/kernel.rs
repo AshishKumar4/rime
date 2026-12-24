@@ -8,7 +8,6 @@ use rime_ptx::codegen::abi::{
     CertifiedLaunch, FormalKernelAbi, decode_formal_abi, validate_runtime_buffers,
     verify_ptx_header_matches_abi,
 };
-use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::tma::{BufferContract, KernelParamBinding, TmaTiledSpec};
 
 use crate::error::INVALID_CONTEXT;
@@ -69,19 +68,23 @@ impl Kernel {
         Self::from_module(&module, &record.entry_symbol, abi, record.target_sm)
     }
 
-    /// Loads a kernel from the PTX `rime-ptx` emitted, which the driver compiles for `gpu`.
+    /// Loads entry `symbol` of `ptx`, PTX for `target` that `rime-ptx` emitted with `abi`, which the driver compiles
+    /// for `gpu`.
     ///
     /// # Safety
     /// As for [`load`](Self::load), of the PTX and the ABI beside it.
-    pub unsafe fn load_ptx(gpu: &Gpu, kernel: &GeneratedKernel) -> Result<Self, RuntimeError> {
-        let abi = &kernel.formal_abi;
-        verify_ptx_header_matches_abi(&kernel.ptx_text, &kernel.symbol, abi)
-            .map_err(RuntimeError::Abi)?;
-        let target = kernel.module.target_sm;
+    pub unsafe fn load_ptx(
+        gpu: &Gpu,
+        ptx: &str,
+        symbol: &str,
+        abi: &FormalKernelAbi,
+        target: TargetSm,
+    ) -> Result<Self, RuntimeError> {
+        verify_ptx_header_matches_abi(ptx, symbol, abi).map_err(RuntimeError::Abi)?;
         require_target(gpu, target, Code::Ptx)?;
-        let module = gpu.context().load_module_from_ptx_src(&kernel.ptx_text)?;
+        let module = gpu.context().load_module_from_ptx_src(ptx)?;
         let module = Owned::new(gpu.context().clone(), module);
-        Self::from_module(&module, &kernel.symbol, abi.clone(), target)
+        Self::from_module(&module, symbol, abi.clone(), target)
     }
 
     fn from_module(

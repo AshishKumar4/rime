@@ -174,7 +174,7 @@ fn emit_scale_address(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (dst,
                     "%r_cc_x"
                 }
             };
-            body.push(format!("mul.wide.u32 {dst}, {row}, %r_kv_capacity;"));
+            body.push(format!("mul.wide.u32 {dst}, {row}, {};", super::surface::key_extent(spec)));
             body.extend([format!("cvt.u64.u32 %rd_sf, {kv};"), format!("add.u64 {dst}, {dst}, %rd_sf;")]);
         }
     }
