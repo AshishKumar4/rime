@@ -28,7 +28,7 @@ pub use decode::{
     emit_flash_decode_split_kv_ptx, emit_flash_decode_split_kv_ptx_with_facts,
 };
 pub use plan::{
-    AttentionLaunchPlan, BackwardMakes, GRADIENTS_MADE, output_delta_resources,
+    AttentionLaunchPlan, BackwardMakes, GRADIENTS_MADE, output_delta_resources, passes_take,
     AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind, CUDA_MAX_GRID_X,
     CUDA_MAX_GRID_YZ, PrefillResources, PrefillTileConfig, backward_columns, blackwell_prefill_consumers, owns_probability_tile, splits_key_tile,
     blackwell_prefill_lookahead, derive_attention_gqa_ratio, derive_attention_plan,
@@ -596,8 +596,9 @@ pub fn plan_attention_with_facts(
         || surface.deterministic && surface.bias_grads && surface.bias.is_some_and(Bias::grads_meet_across_ctas)
         // Rows the batch rows choose and a table of pages each say where a row's keys lie; a cache takes one.
         || surface.cache.is_some_and(|cache| cache.sources && cache.pages.is_some())
-        // The gate's, the query prologue's and the delta pass's loads and stores are of 16-bit elements.
-        || spec.dtype.element_bits() == 8
+        // The gate's, the query prologue's, the delta pass's and the pullback's loads and stores are of 16-bit elements, as
+        // a plan of a delta call has them (`plan::makes_take`).
+        || !passes_take(spec.dtype)
             && (surface.gate.is_some() || surface.query_prologue.is_some() || surface.delta || surface.rope_pullback.is_some())
         // A cache of codes takes them into queries of 16 bits, block scales in whole blocks of 32 columns, and scales of no
         // other quantized form.
@@ -4936,7 +4937,8 @@ mod tests {
     /// stage and no code that such a loop never gets to.
     /// A delta call's plan holds what it makes, so that what it emits is what it planned: a walk's tiles of queries and no
     /// `P` or `dS`, as many stages as those leave room for (two on an SM103 square of 128 keys at heads 128, and on SM120's
-    /// 99 KiB at 64, where a full backward's tiles leave one), and the output's own kernel, smaller than any walk.
+    /// 99 KiB at 64, where a full backward's tiles leave one), and the output's own kernel, smaller than any walk, of one
+    /// stage on a forward's grid. Neither form takes 8-bit types, which its passes do not.
     #[test]
     fn a_delta_call_plans_what_it_makes() {
         let request = |head: u32, block: u32, makes: BackwardMakes| AttentionPlanRequest {
@@ -4974,6 +4976,7 @@ mod tests {
             } else {
                 let own = output_delta_resources(facts.family, MmaDType::Bf16, plan.block_q, plan.block_kv, head).unwrap();
                 assert_eq!(plan.smem_bytes, own.smem_bytes, "{sm:?} {head}: the output delta's own kernel");
+                assert_eq!(plan.stages, 1, "{sm:?} {head}: the output delta's kernel has no ring");
             }
             let spec = AttentionCodegenSpec {
                 symbol: format!("rime_delta_{head}"),
@@ -4999,6 +5002,17 @@ mod tests {
             };
             let kernel = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("{sm:?} {head}: {e}"));
             assert_eq!(kernel.smem_bytes, plan.smem_bytes, "{sm:?} {head}: the shared memory planned is what it takes");
+        }
+        // 1024 batch rows of 64 query heads pass the 65535 rows of the forward's grid that the output delta takes, though
+        // those of their 8 key heads would fit a backward's; 1023 rows fit.
+        let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let wide = AttentionPlanRequest { batch: 1024, num_q_heads: 64, num_kv_heads: 8, seq_q: 64, seq_kv: 64, ..request(64, 64, of_output) };
+        assert_eq!(derive_attention_plan(wide, b200).unwrap_err(), AttentionPlanError::InvalidDimensions);
+        assert!(derive_attention_plan(AttentionPlanRequest { batch: 1023, ..wide }, b200).is_ok());
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        for makes in [walk, of_output] {
+            let fp8 = AttentionPlanRequest { dtype: MmaDType::F8E4M3, ..request(128, 128, makes) };
+            assert_eq!(derive_attention_plan(fp8, b300).unwrap_err(), AttentionPlanError::UnsupportedDTypeOnTarget);
         }
     }
 
