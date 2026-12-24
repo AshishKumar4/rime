@@ -1278,7 +1278,7 @@ fn what_constants_make_and_what_is_computed_again_cost_no_launches() {
         let [x, y] = [0; 2].map(|_| maker.param(Element::F32, &[8, 16]));
         let (row, at) = (maker.param(Element::F32, &[1, 16]), maker.param(Element::S32, &[]));
         let scalar = (Element::S32, &[][..]);
-        let mut start = |maker: &mut Maker| {
+        let start = |maker: &mut Maker| {
             let seven = if once {
                 maker.splat(0, Element::S32, &[], 7)
             } else {

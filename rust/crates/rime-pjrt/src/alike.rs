@@ -7,7 +7,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::Error;
 use crate::eval::{self, Alone, Bytes};
 use crate::exchange::Kind;
 use crate::frames::{Doing, Frame, Turns, Work};
