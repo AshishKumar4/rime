@@ -303,8 +303,8 @@ fn devices_by_themselves_over_a_mesh_in_another_order_play_its_devices() {
     let mut maker = Maker::new(1);
     let all = Axis { stride: 1, size: 8 };
     let x = maker.param(Element::S32, &[8]);
-    let part = maker.value(Element::S32, &[1]);
-    let manual = maker.body(&[part]);
+    let element = maker.value(Element::S32, &[1]);
+    let manual = maker.body(&[element]);
     let own = maker.program.bodies[manual].args[0];
     let device = maker.op(manual, Op::PartitionId, &[], (Element::U32, &[]));
     let device = maker.op(manual, Op::Convert, &[device], (Element::S32, &[]));
