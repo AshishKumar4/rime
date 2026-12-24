@@ -488,18 +488,16 @@ fn try_fuse_matmul(
                 && ce_materialized
             {
                 let out_bytes = graph.value_shape(mm.out_val).byte_size().unwrap_or(0);
-                let primary_bytes = graph.value_shape(primary_out_val).byte_size().unwrap_or(0);
-                // `bare_s - fused_s` already includes `bytes(mm.out_val) - bytes(primary_out_val)`.
-                // Adding `bytes(mm.out_val) + bytes(primary_out_val)` when `mm.out_val` does not
-                // escape yields exact total saved DRAM `2 * bytes(mm.out_val)` (the unfused
-                // epilogue's read of `mm.out_val` + write of `primary_out_val`); when `mm.out_val`
-                // escapes, adding `bytes(primary_out_val)` yields exact total saved DRAM
-                // `bytes(mm.out_val)` (accounting for fused's extra escaping write of `mm.out_val`).
+                // Both `bare_lp` and `fused_lp` are quoted on `bare_req` below so `bare_s - fused_s`
+                // measures only tile/stage/split differences (zero spurious GBDT step-function
+                // drift from `output_dtype`). Eliminating the intermediate `mm.out_val` buffer
+                // saves `2 * bytes(mm.out_val)` when private (write + read) or `bytes(mm.out_val)`
+                // when escaping (read only).
                 boundary_saved_bytes = boundary_saved_bytes.saturating_add(
                     if !index.escapes(mm.out_val, &replaced_set) {
-                        out_bytes.saturating_add(primary_bytes)
+                        out_bytes.saturating_mul(2)
                     } else {
-                        primary_bytes
+                        out_bytes
                     },
                 );
                 let (s_bytes, s_cnt) = crate::hook_build::severed_side_materialization_cost(
@@ -587,7 +585,7 @@ fn try_fuse_matmul(
                 .and_then(|bare_planned| {
                     let fused_lp = fused_planned.launch_plan.as_ref()?;
                     let bare_lp = bare_planned.launch_plan.as_ref()?;
-                    let fused_s = gemm_plan_seconds(&req, fused_lp, &target).ok()??;
+                    let fused_s = gemm_plan_seconds(&bare_req, fused_lp, &target).ok()??;
                     let bare_s = gemm_plan_seconds(&bare_req, bare_lp, &target).ok()??;
                     Some((bare_s + unfused_extra_s) - fused_s)
                 });
