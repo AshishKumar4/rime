@@ -77,8 +77,8 @@ private theorem i128_zero_val : (0#i128 : Std.I128).val = 0 := rfl
 private theorem ite_not {c : Prop} [Decidable c] {α : Type} {a b : α} (h : ¬ c) : (if c then a else b) = b := by
   simp [h]
 
-/-- `1 << width`, an `i128`, is `2 ^ width` for every width up to 64. -/
-theorem shl_one_spec (width : Std.U32) (hw : width.val ≤ 64) :
+/-- `1 << width`, an `i128`, is `2 ^ width` for every unsigned amount up to 64. -/
+theorem shl_one_spec {ty : UScalarTy} (width : UScalar ty) (hw : width.val ≤ 64) :
     (1#i128 <<< width) ⦃ z => z.val = 2 ^ width.val ⦄ := by
   apply WP.spec_mono (IScalar.ShiftLeft_spec 1#i128 width (by simp [IScalarTy.numBits]; omega))
   intro z ⟨hz, _⟩
@@ -747,23 +747,6 @@ theorem int_abs_spec (width : Std.U32) (a : Std.U64) (hw : IntWidth width.val) :
     intro r hr
     rw [hr, abs_of_nonneg (by omega)]
 
-/-- `(1 << n) : i128`, for every amount up to 64, is `2 ^ n`. -/
-private theorem shl_one_i128_spec (n : Std.U64) (hn : n.val ≤ 64) :
-    (1#i128 <<< n) ⦃ z => z.val = 2 ^ n.val ⦄ := by
-  apply WP.spec_mono (I128.ShiftLeft_spec 1#i128 n (by omega))
-  intro z ⟨hz, _⟩
-  have h1 : ((1#i128 : Std.I128) : Int) = 1 := rfl
-  have hp : (2 : Int) ^ n.val ≤ 2 ^ 64 := pow_le_pow_right₀ (by norm_num) hn
-  rw [hz, Int.shiftLeft_eq, h1, one_mul]
-  apply Int.bmod_eq_of_le_mul_two
-  · simp only [I128.size, I128.numBits, IScalarTy.numBits]
-    have : (0 : Int) ≤ 2 ^ n.val := by positivity
-    push_cast
-    omega
-  · simp only [I128.size, I128.numBits, IScalarTy.numBits]
-    push_cast
-    omega
-
 /-- The tail of `shr` once its amount `by2` is settled: the reading over `2 ^ by2`, rounded toward minus infinity
 (`i128::div_euclid` by a positive divisor), modulo `2 ^ width`. -/
 private theorem shr_tail_spec (s : Bool) (width : Std.U32) (a by2 : Std.U64) (hw : IntWidth width.val)
@@ -776,7 +759,7 @@ private theorem shr_tail_spec (s : Bool) (width : Std.U32) (a by2 : Std.U64) (hw
       (r.val : Int) = NV.PTX.Sem.toInt s width.val (UInt64.ofNat a.val) / 2 ^ by2.val % 2 ^ width.val ⦄ := by
   apply WP.spec_bind (number_spec s width a hw)
   intro x hx
-  apply WP.spec_bind (shl_one_i128_spec by2 hby2)
+  apply WP.spec_bind (shl_one_spec by2 hby2)
   intro p hp
   have hpos : (0 : Int) < p.val := by rw [hp]; positivity
   have hpmax : p.val ≤ 2 ^ 64 := by rw [hp]; exact pow_le_pow_right₀ (by norm_num) hby2
