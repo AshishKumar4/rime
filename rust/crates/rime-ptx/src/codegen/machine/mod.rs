@@ -446,6 +446,8 @@ impl<'a> Program<'a> {
             }
         }
         let mut names = Names::default();
+        // The accumulators some product writes, which no operation defines.
+        let mut updated = HashSet::new();
         let mut ops: Vec<Op> = Vec::with_capacity(n_ops);
         let mut loops = Vec::new();
         for (index, stmt) in stmts.iter().enumerate() {
@@ -459,7 +461,9 @@ impl<'a> Program<'a> {
                     Role::Def => defs.push(reg),
                     Role::Use => uses.push(reg),
                     // An accumulator is ordered by the queue that owns it.
-                    Role::Update => {}
+                    Role::Update => {
+                        updated.insert(reg);
+                    }
                 }
                 reg
             });
@@ -501,6 +505,16 @@ impl<'a> Program<'a> {
                 guard, inst, target, repeats, counts: false, uses, defs, stmt: index, plain, srcs, differs, decides, around,
                 ticket: false,
             });
+        }
+        // A register that nothing writes holds what the GPU leaves undefined, on every path that reads it.
+        let mut written = updated;
+        written.extend(ops.iter().flat_map(|op| op.defs.iter().copied()));
+        let unwritten: HashMap<u32, &Reg> =
+            names.regs.iter().filter(|(_, reg)| !written.contains(*reg)).map(|(name, reg)| (*reg, name)).collect();
+        for op in &ops {
+            if let Some(name) = op.uses.iter().find_map(|reg| unwritten.get(reg)) {
+                return Err(format!("`{}` reads `{name}`, which nothing writes", stmts[op.stmt]));
+            }
         }
         for (pc, op) in ops.iter_mut().enumerate() {
             if let PtxInst::Store { space: Space::Global, .. }
