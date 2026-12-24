@@ -75,22 +75,41 @@ pub fn rewrite_graph(
     target: NvidiaTargetFacts,
     options: &RewriteOptions,
 ) -> RewritePlan {
+    rewrite_graph_with_admission(graph, target, options, |_| true)
+}
+
+/// Runs recognition, product-region fusion, and row-hook fusion over `graph` for `target`,
+/// calling `admit(&candidate)` BEFORE claiming a candidate's nodes.
+///
+/// Any candidate declined by `admit` leaves its nodes unclaimed so downstream passes (or the
+/// original unfused graph) can keep running without ever turning a valid program into a refusal.
+/// Callers with a target composite planner (such as `rime-xla::plan::plan_region` or `rime-pjrt`)
+/// pass their exact planner admission check here.
+pub fn rewrite_graph_with_admission<F>(
+    graph: &Graph,
+    target: NvidiaTargetFacts,
+    options: &RewriteOptions,
+    admit: F,
+) -> RewritePlan
+where
+    F: Fn(&Replacement) -> bool,
+{
     let index = GraphIndex::build(graph);
     let mut claimed: HashSet<NodeId> = HashSet::new();
     let mut replacements: Vec<Replacement> = Vec::new();
 
     if options.recognize_patterns {
-        for rep in recognize::recognize_all(graph, &index, target, options, &mut claimed) {
+        for rep in recognize::recognize_all(graph, &index, target, options, &admit, &mut claimed) {
             replacements.push(rep);
         }
     }
     if options.fuse_products {
-        for rep in product_fusion::fuse_products(graph, &index, target, options, &mut claimed) {
+        for rep in product_fusion::fuse_products(graph, &index, target, options, &admit, &mut claimed) {
             replacements.push(rep);
         }
     }
     if options.fuse_row_hooks {
-        for rep in row_hook_fusion::fuse_row_hooks(graph, &index, target, options, &mut claimed) {
+        for rep in row_hook_fusion::fuse_row_hooks(graph, &index, target, options, &admit, &mut claimed) {
             replacements.push(rep);
         }
     }
@@ -318,5 +337,35 @@ mod tests {
         assert_eq!(bwd.results[1].value, Some(bwd_r[1]));
         assert_eq!(bwd.results[2].value, Some(dx_sum[0]));
         assert!(bwd.attrs.iter().any(|(k, _)| k == "hook"));
+    }
+
+    #[test]
+    fn declined_candidates_leave_nodes_unclaimed_and_fall_back_cleanly() {
+        // 1. A GEMM with bias+SiLU epilogue: when admission declines hooked variants,
+        //    product_fusion falls back to bare `rime.gemm`; when all are declined, 0 nodes claimed.
+        let mut g = Graph::default();
+        let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+        let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [256, 256])]);
+        let (_, bias) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [256])]);
+        let (dot_id, dot) = g.push_node(
+            Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+            vec![a[0], b[0]],
+            vec![Shape::new(Dtype::F32, [128, 256])],
+        );
+        let (_, bias_b) = g.push_node(Op::Broadcast { dims: vec![1] }, vec![bias[0]], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+        let (_, biased) = g.push_node(Op::Binary(BinaryOp::Add), vec![dot[0], bias_b[0]], vec![Shape::new(Dtype::F32, [128, 256])]);
+        let (_, out) = g.push_node(Op::Convert, vec![biased[0]], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+        g.outputs = vec![out[0]];
+
+        let bare_only = rewrite_graph_with_admission(&g, sm103_facts(), &RewriteOptions::default(), |rep| {
+            !rep.attrs.iter().any(|(k, _)| k == "hook")
+        });
+        assert_eq!(bare_only.replacements.len(), 1);
+        assert_eq!(bare_only.replacements[0].anchor, dot_id);
+        assert_eq!(bare_only.replacements[0].replaced_nodes, vec![dot_id]);
+        assert!(!bare_only.replacements[0].attrs.iter().any(|(k, _)| k == "hook"));
+
+        let none_admitted = rewrite_graph_with_admission(&g, sm103_facts(), &RewriteOptions::default(), |_| false);
+        assert!(none_admitted.replacements.is_empty());
     }
 }

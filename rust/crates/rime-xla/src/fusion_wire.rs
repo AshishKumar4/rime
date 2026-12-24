@@ -11,11 +11,12 @@ use rime_fusion::ir::{
 };
 
 use crate::XlaError;
-use crate::plan::driver_ptx_supports_target;
+use crate::plan::{PlanOutcome, driver_ptx_supports_target, plan_region};
 use crate::stage4_bridge::device_facts;
 use crate::wire::{
-    DeviceTarget, MAGIC_GRAPH_REQ, MAGIC_GRAPH_RESP, MAX_ATTR_LIST_LEN, MAX_ATTRS, MAX_TENSOR_RANK,
-    WireReader, WireWriter,
+    AttrValue, DeviceTarget, Dtype as WireDtype, MAGIC_GRAPH_REQ, MAGIC_GRAPH_RESP,
+    MAX_ATTR_LIST_LEN, MAX_ATTRS, MAX_TENSOR_RANK, RegionPlanRequest, TensorDesc, WireReader,
+    WireWriter,
 };
 
 /// Upper bound on values/nodes in a single serialized computation (further bounded by remaining
@@ -37,18 +38,112 @@ pub struct GraphRewriteResponse {
     pub plan: RewritePlan,
 }
 
-/// Runs `rime_fusion::rewrite_graph` on a validated [`GraphRewriteRequest`].
-pub fn rewrite_computation(req: &GraphRewriteRequest) -> Result<GraphRewriteResponse, XlaError> {
-    let sm = req
-        .target
+fn fusion_dtype_to_wire(dt: FusionDtype) -> Option<WireDtype> {
+    match dt {
+        FusionDtype::Bf16 => Some(WireDtype::Bf16),
+        FusionDtype::F16 => Some(WireDtype::F16),
+        FusionDtype::F32 => Some(WireDtype::F32),
+        FusionDtype::F64 => Some(WireDtype::F64),
+        FusionDtype::F8E4M3Fn => Some(WireDtype::F8E4M3Fn),
+        FusionDtype::F8E5M2 => Some(WireDtype::F8E5M2),
+        FusionDtype::S32 => Some(WireDtype::S32),
+        FusionDtype::U32 => Some(WireDtype::U32),
+        FusionDtype::S64 => Some(WireDtype::S64),
+        FusionDtype::U64 => Some(WireDtype::U64),
+        FusionDtype::Pred => Some(WireDtype::Pred),
+        FusionDtype::U8 => Some(WireDtype::U8),
+        FusionDtype::S8 | FusionDtype::F8E8M0Fnu => None,
+    }
+}
+
+fn fusion_attr_to_wire(v: &AttrVal) -> AttrValue {
+    match v {
+        AttrVal::Bool(b) => AttrValue::Bool(*b),
+        AttrVal::I64(i) => AttrValue::I64(*i),
+        AttrVal::F64(f) => AttrValue::F64(*f),
+        AttrVal::Str(s) => AttrValue::Str(s.clone()),
+        AttrVal::I64List(xs) => AttrValue::I64List(xs.clone()),
+    }
+}
+
+fn row_major_layout(rank: usize) -> Vec<u32> {
+    (0..rank as u32).rev().collect()
+}
+
+/// Converts a candidate [`Replacement`] into a [`RegionPlanRequest`] and checks whether
+/// [`plan_region`] accepts it at those exact shapes, attributes, and hardware target.
+///
+/// Guarantees that neither Stage 5 (`rime-xla`) nor Stage 6 (`rime-pjrt`) ever turns a running
+/// program into a composite refusal.
+pub fn replacement_is_admitted(target: DeviceTarget, rep: &Replacement) -> bool {
+    let Some(operands) = rep
+        .operands
+        .iter()
+        .map(|s| {
+            Some(TensorDesc {
+                dtype: fusion_dtype_to_wire(s.dtype)?,
+                dims: s.composite_dims.clone(),
+                minor_to_major: row_major_layout(s.composite_dims.len()),
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let Some(results) = rep
+        .results
+        .iter()
+        .map(|s| {
+            Some(TensorDesc {
+                dtype: fusion_dtype_to_wire(s.dtype)?,
+                dims: s.composite_dims.clone(),
+                minor_to_major: row_major_layout(s.composite_dims.len()),
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let attrs = rep
+        .attrs
+        .iter()
+        .map(|(k, v)| (k.clone(), fusion_attr_to_wire(v)))
+        .collect();
+    let plan_req = RegionPlanRequest {
+        target,
+        composite_name: rep.composite_name.clone(),
+        composite_version: 1,
+        operands,
+        results,
+        attrs,
+        has_inplace_accumulator: false,
+    };
+    matches!(plan_region(&plan_req), Ok(PlanOutcome::Accepted(_)))
+}
+
+/// Runs `rime_fusion::rewrite_graph_with_admission` gated by [`plan_region`] at the exact
+/// replacement shapes, attributes, and `target`, ensuring every emitted composite is admitted.
+pub fn rewrite_graph_admitted(
+    graph: &Graph,
+    target: DeviceTarget,
+    options: &RewriteOptions,
+) -> Result<RewritePlan, XlaError> {
+    let sm = target
         .to_target_sm()
         .filter(|sm| {
-            driver_ptx_supports_target(*sm, req.target.driver_ptx_major, req.target.driver_ptx_minor)
+            driver_ptx_supports_target(*sm, target.driver_ptx_major, target.driver_ptx_minor)
         })
-        .ok_or_else(|| XlaError::Wire(format!("unsupported CUDA target {:?}", req.target)))?;
-    let facts = device_facts(sm, req.target.smem_per_block_optin, req.target.sm_count)
+        .ok_or_else(|| XlaError::Wire(format!("unsupported CUDA target {target:?}")))?;
+    let facts = device_facts(sm, target.smem_per_block_optin, target.sm_count)
         .map_err(XlaError::Verification)?;
-    let plan = rime_fusion::rewrite_graph(&req.graph, facts, &req.options);
+    Ok(rime_fusion::rewrite_graph_with_admission(graph, facts, options, |rep| {
+        replacement_is_admitted(target, rep)
+    }))
+}
+
+/// Runs [`rewrite_graph_admitted`] on a validated [`GraphRewriteRequest`].
+pub fn rewrite_computation(req: &GraphRewriteRequest) -> Result<GraphRewriteResponse, XlaError> {
+    let plan = rewrite_graph_admitted(&req.graph, req.target, &req.options)?;
     Ok(GraphRewriteResponse { plan })
 }
 
@@ -604,11 +699,7 @@ fn decode_reduce_kind(tag: u8) -> Result<ReduceKind, XlaError> {
 mod tests {
     use super::*;
     use crate::compile::compile_kernel;
-    use crate::plan::{PlanOutcome, plan_region};
-    use crate::wire::{
-        ArchSuffix, AttrValue, CompileKernelRequest, Dtype as WireDtype, RegionPlanRequest,
-        TensorDesc,
-    };
+    use crate::wire::{ArchSuffix, CompileKernelRequest};
 
     fn sm103_target() -> DeviceTarget {
         DeviceTarget {
@@ -622,38 +713,6 @@ mod tests {
             driver_ptx_major: 9,
             driver_ptx_minor: 0,
         }
-    }
-
-    fn to_wire_dtype(dt: FusionDtype) -> WireDtype {
-        match dt {
-            FusionDtype::Bf16 => WireDtype::Bf16,
-            FusionDtype::F16 => WireDtype::F16,
-            FusionDtype::F32 => WireDtype::F32,
-            FusionDtype::F64 => WireDtype::F64,
-            FusionDtype::F8E4M3Fn => WireDtype::F8E4M3Fn,
-            FusionDtype::F8E5M2 => WireDtype::F8E5M2,
-            FusionDtype::S32 => WireDtype::S32,
-            FusionDtype::U32 => WireDtype::U32,
-            FusionDtype::S64 => WireDtype::S64,
-            FusionDtype::U64 => WireDtype::U64,
-            FusionDtype::Pred => WireDtype::Pred,
-            FusionDtype::U8 => WireDtype::U8,
-            other => panic!("unsupported test wire dtype {other:?}"),
-        }
-    }
-
-    fn to_wire_attr(v: &AttrVal) -> AttrValue {
-        match v {
-            AttrVal::Bool(b) => AttrValue::Bool(*b),
-            AttrVal::I64(i) => AttrValue::I64(*i),
-            AttrVal::F64(f) => AttrValue::F64(*f),
-            AttrVal::Str(s) => AttrValue::Str(s.clone()),
-            AttrVal::I64List(xs) => AttrValue::I64List(xs.clone()),
-        }
-    }
-
-    fn row_major(rank: usize) -> Vec<u32> {
-        (0..rank as u32).rev().collect()
     }
 
     #[test]
@@ -753,21 +812,21 @@ mod tests {
                 .operands
                 .iter()
                 .map(|s| TensorDesc {
-                    dtype: to_wire_dtype(s.dtype),
+                    dtype: fusion_dtype_to_wire(s.dtype).expect("admitted wire dtype"),
                     dims: s.composite_dims.clone(),
-                    minor_to_major: row_major(s.composite_dims.len()),
+                    minor_to_major: row_major_layout(s.composite_dims.len()),
                 })
                 .collect();
             let results: Vec<TensorDesc> = rep
                 .results
                 .iter()
                 .map(|s| TensorDesc {
-                    dtype: to_wire_dtype(s.dtype),
+                    dtype: fusion_dtype_to_wire(s.dtype).expect("admitted wire dtype"),
                     dims: s.composite_dims.clone(),
-                    minor_to_major: row_major(s.composite_dims.len()),
+                    minor_to_major: row_major_layout(s.composite_dims.len()),
                 })
                 .collect();
-            let attrs = rep.attrs.iter().map(|(k, v)| (k.clone(), to_wire_attr(v))).collect();
+            let attrs = rep.attrs.iter().map(|(k, v)| (k.clone(), fusion_attr_to_wire(v))).collect();
 
             let plan_req = RegionPlanRequest {
                 target,
@@ -798,5 +857,73 @@ mod tests {
                 crate::wire::CompiledKernelPayload::Cubin(bytes) => assert!(!bytes.is_empty()),
             }
         }
+    }
+
+    #[test]
+    fn rewrite_graph_admitted_skips_declined_composites_without_refusal() {
+        let target = sm103_target();
+        let mut g = Graph::default();
+
+        // 1. Valid `rime.row_norm_bwd` (4 operands: dy, x, stats, weight; 2 results: dx, dw) + residual add -> ADMITTED.
+        let (_, dy) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [32, 256])]);
+        let (_, x) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [32, 256])]);
+        let (_, stats) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::F32, [32])]);
+        let (_, w) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [256])]);
+        let (_, d_res) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::Bf16, [32, 256])]);
+        let (good_bwd_id, good_bwd) = g.push_node(
+            Op::Composite {
+                name: "rime.row_norm_bwd".into(),
+                version: 1,
+                attrs: vec![
+                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                    ("has_weight".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![dy[0], x[0], stats[0], w[0]],
+            vec![Shape::new(FusionDtype::Bf16, [32, 256]), Shape::new(FusionDtype::F32, [32, 256])],
+        );
+        let (_, good_sum) = g.push_node(
+            Op::Binary(BinaryOp::Add),
+            vec![good_bwd[0], d_res[0]],
+            vec![Shape::new(FusionDtype::Bf16, [32, 256])],
+        );
+
+        // 2. Malformed `rime.row_norm_bwd` (missing stats/weight operands for has_weight=true) + add:
+        //    unadmitted `rewrite_graph` would hook it, whereas `rewrite_graph_admitted` MUST decline
+        //    it cleanly via `plan_region` so downstream `rime-pjrt`/`rime-xla` never refuses it.
+        let (bad_bwd_id, bad_bwd) = g.push_node(
+            Op::Composite {
+                name: "rime.row_norm_bwd".into(),
+                version: 1,
+                attrs: vec![
+                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                    ("has_weight".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![dy[0], x[0]],
+            vec![Shape::new(FusionDtype::Bf16, [32, 256]), Shape::new(FusionDtype::F32, [256])],
+        );
+        let (_, bad_sum) = g.push_node(
+            Op::Binary(BinaryOp::Add),
+            vec![bad_bwd[0], d_res[0]],
+            vec![Shape::new(FusionDtype::Bf16, [32, 256])],
+        );
+
+        g.outputs = vec![good_sum[0], good_bwd[1], bad_sum[0], bad_bwd[1]];
+
+        let facts = device_facts(
+            target.to_target_sm().unwrap(),
+            target.smem_per_block_optin,
+            target.sm_count,
+        )
+        .unwrap();
+        let unadmitted = rime_fusion::rewrite_graph(&g, facts, &RewriteOptions::default());
+        assert_eq!(unadmitted.replacements.len(), 2, "unadmitted pass sees both bwd anchors");
+        assert!(unadmitted.replacements.iter().any(|r| r.anchor == bad_bwd_id));
+
+        let admitted = rewrite_graph_admitted(&g, target, &RewriteOptions::default()).unwrap();
+        assert_eq!(admitted.replacements.len(), 1, "admitted pass keeps only plan_region-accepted composite");
+        assert_eq!(admitted.replacements[0].anchor, good_bwd_id);
+        assert!(replacement_is_admitted(target, &admitted.replacements[0]));
     }
 }

@@ -51,6 +51,7 @@ pub fn fuse_products(
     index: &GraphIndex,
     target: NvidiaTargetFacts,
     options: &RewriteOptions,
+    admit: &dyn Fn(&Replacement) -> bool,
     claimed: &mut HashSet<NodeId>,
 ) -> Vec<Replacement> {
     let mut out = Vec::new();
@@ -64,7 +65,7 @@ pub fn fuse_products(
         let Some(mm) = match_dense_matmul(graph, node.id, dims) else {
             continue;
         };
-        if let Some(rep) = try_fuse_matmul(graph, index, target, options, claimed, node.id, &mm) {
+        if let Some(rep) = try_fuse_matmul(graph, index, target, options, admit, claimed, node.id, &mm) {
             for &nid in &rep.replaced_nodes {
                 claimed.insert(nid);
             }
@@ -138,11 +139,13 @@ struct EpilogueCapture {
     saved_bytes: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_fuse_matmul(
     graph: &Graph,
     index: &GraphIndex,
     target: NvidiaTargetFacts,
     options: &RewriteOptions,
+    admit: &dyn Fn(&Replacement) -> bool,
     claimed: &HashSet<NodeId>,
     dot_id: NodeId,
     mm: &DenseMatmul,
@@ -334,7 +337,7 @@ fn try_fuse_matmul(
             attrs.push(("prologue_b".to_owned(), AttrVal::Str(b.hook.program.canonical())));
         }
 
-        return Some(Replacement {
+        let candidate = Replacement {
             anchor: dot_id,
             replaced_nodes,
             composite_name: "rime.gemm".to_owned(),
@@ -342,7 +345,10 @@ fn try_fuse_matmul(
             operands,
             results,
             estimated_saved_seconds: saved_seconds,
-        });
+        };
+        if admit(&candidate) {
+            return Some(candidate);
+        }
     }
     None
 }

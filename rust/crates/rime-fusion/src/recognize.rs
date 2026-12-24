@@ -37,6 +37,7 @@ pub fn recognize_all(
     index: &GraphIndex,
     target: NvidiaTargetFacts,
     options: &RewriteOptions,
+    admit: &dyn Fn(&Replacement) -> bool,
     claimed: &mut HashSet<NodeId>,
 ) -> Vec<Replacement> {
     let mut out = Vec::new();
@@ -47,6 +48,7 @@ pub fn recognize_all(
         }
         if matches!(node.op, Op::Dot(_))
             && let Some(rep) = try_recognize_attention(graph, index, target, options, claimed, node.id)
+            && admit(&rep)
         {
             for &nid in &rep.replaced_nodes {
                 claimed.insert(nid);
@@ -61,7 +63,11 @@ pub fn recognize_all(
         }
         if matches!(node.op, Op::Unary(UnaryOp::Rsqrt)) {
             let matched = try_recognize_layernorm(graph, index, target, options, claimed, node.id)
-                .or_else(|| try_recognize_rmsnorm(graph, index, target, options, claimed, node.id));
+                .filter(|rep| admit(rep))
+                .or_else(|| {
+                    try_recognize_rmsnorm(graph, index, target, options, claimed, node.id)
+                        .filter(|rep| admit(rep))
+                });
             if let Some(rep) = matched {
                 for &nid in &rep.replaced_nodes {
                     claimed.insert(nid);
@@ -77,6 +83,7 @@ pub fn recognize_all(
         }
         if matches!(node.op, Op::Binary(BinaryOp::Mul))
             && let Some(rep) = try_recognize_swiglu(graph, index, target, options, claimed, node.id)
+            && admit(&rep)
         {
             for &nid in &rep.replaced_nodes {
                 claimed.insert(nid);
@@ -1221,6 +1228,10 @@ fn try_recognize_attention(
     let probs_val = pv.operands[0];
     let v_val = pv.operands[1];
     let out_val = pv.results[0];
+    // `rime.attention` forward outputs F32 `O`.
+    if graph.value_shape(out_val).dtype != Dtype::F32 {
+        return None;
+    }
     let v_shape = graph.value_shape(v_val);
     let probs_shape = graph.value_shape(probs_val);
     let rank = v_shape.rank();
@@ -1386,7 +1397,7 @@ fn try_recognize_attention(
         head_dim: u32::try_from(head_dim).ok()?,
         value_dim: u32::try_from(value_dim).ok()?,
         page_size: 0,
-        mask: AttentionMask::None,
+        mask: AttentionMask::Full,
         softcap: false,
         has_sinks: false,
         has_doc_ids: false,
@@ -1416,7 +1427,7 @@ fn try_recognize_attention(
         composite_name: "rime.attention".to_owned(),
         attrs: vec![
             ("direction".to_owned(), AttrVal::Str("forward".to_owned())),
-            ("mask".to_owned(), AttrVal::Str("none".to_owned())),
+            ("mask".to_owned(), AttrVal::Str("full".to_owned())),
             ("scale".to_owned(), AttrVal::F64(scale_f64)),
             ("head_dim".to_owned(), AttrVal::I64(head_dim as i64)),
             ("accurate".to_owned(), AttrVal::Bool(options.accurate)),

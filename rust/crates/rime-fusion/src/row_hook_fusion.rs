@@ -22,6 +22,7 @@ pub fn fuse_row_hooks(
     index: &GraphIndex,
     target: NvidiaTargetFacts,
     _options: &RewriteOptions,
+    admit: &dyn Fn(&Replacement) -> bool,
     claimed: &mut HashSet<NodeId>,
 ) -> Vec<Replacement> {
     let mut out = Vec::new();
@@ -49,6 +50,9 @@ pub fn fuse_row_hooks(
         else {
             continue;
         };
+        if !admit(&rep) {
+            continue;
+        }
         for &nid in &rep.replaced_nodes {
             claimed.insert(nid);
         }
