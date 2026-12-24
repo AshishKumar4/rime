@@ -88,6 +88,9 @@ pub struct AttentionPlanRequest {
     /// The bytes each key lands in its stage beside the stage's tiles before the loader takes them into the queries'
     /// type: a cache of codes' keys and values with their scales (`AttentionSurface` `Codes`), else 0.
     pub staged_key_bytes: u32,
+    /// The values are the leading columns of the keys (`AttentionSurface::values_in_key`), which a forward may read from
+    /// the keys' own tile (`values_share_keys`).
+    pub values_in_key: bool,
     /// Backward: what the call makes, which its tiles and tensor memory hold (`BackwardMakes`); a forward's
     /// `GRADIENTS_MADE`, unread.
     pub makes: BackwardMakes,
@@ -180,6 +183,8 @@ pub struct PrefillTileConfig {
     pub keeps_probabilities: bool,
     /// Forward: the bytes each key lands in its stage beside the stage's tiles (`AttentionPlanRequest::staged_key_bytes`).
     pub staged_key_bytes: u32,
+    /// The values are the leading columns of the keys (`AttentionPlanRequest::values_in_key`).
+    pub values_in_key: bool,
 }
 
 /// Exact prefill hardware resources shared by both `plan.rs` and `attention/mod.rs`.
@@ -511,8 +516,8 @@ fn plan_attention_decode(
 }
 
 /// Whether a decode call (`DecodeDirect` or `DecodeSplitKv`) runs on the prefill forward over a cache
-/// (`plan_decode_forward`): where tensor cores take its type and the forward's tiles its heads. The vector kernels
-/// (`plan_attention_decode`) take the rest: fp32, and heads past the forward's tiles (MLA's 576 and 512).
+/// (`plan_decode_forward`): where tensor cores take its type and the forward's tiles its heads, MLA's 576 and 512 among
+/// them (a part of the values a CTA, `value_parts`). The vector kernels (`plan_attention_decode`) take the rest: fp32.
 pub fn decode_runs_on_forward(family: NvidiaIsaFamily, dtype: MmaDType, head_dim: u32, value_dim: u32) -> bool {
     match dtype {
         MmaDType::Bf16 | MmaDType::F16 => {
@@ -657,7 +662,8 @@ fn plan_decode_forward(
         let tiles = (req.seq_kv - 1) / block_kv + 1;
         split_parts(ctas, tiles, 1, PARTS_MERGED_AT_ONCE, facts.multiprocessors.saturating_mul(2))
     };
-    if (heads as u64).saturating_mul(kv_splits as u64) > CUDA_MAX_GRID_YZ as u64 {
+    let parts = value_parts(false, req.value_dim);
+    if (heads as u64).saturating_mul(kv_splits as u64).saturating_mul(parts as u64) > CUDA_MAX_GRID_YZ as u64 {
         return Err(AttentionPlanError::InvalidSplitCount);
     }
     Ok(AttentionLaunchPlan {
@@ -1203,6 +1209,56 @@ fn prefill_pv_k(
     }
 }
 
+/// The parts a forward's value head splits into, each a CTA's that multiplies the whole scores by its own columns: the
+/// fewest whose columns a product's `N` holds, 256 on every family's tensor cores (and 128 registers a thread of an
+/// `mma.sync` output). A backward takes its value head whole.
+pub const fn value_parts(is_bwd: bool, value_dim: u32) -> u32 {
+    if is_bwd || value_dim <= 256 {
+        1
+    } else if value_dim.is_multiple_of(256) {
+        value_dim / 256
+    } else {
+        value_dim / 256 + 1
+    }
+}
+
+/// The columns of each part of a forward's value head (`value_parts`): the whole head where one part holds it, else the
+/// parts' even share rounded up to whole 16 columns, the last part's first column moved back so that it ends with the
+/// head (`AttentionCodegenSpec::value_part_start`): at most 256 either way.
+pub const fn value_part(is_bwd: bool, value_dim: u32) -> u32 {
+    let parts = value_parts(is_bwd, value_dim);
+    if parts == 1 {
+        return value_dim;
+    }
+    let share = if value_dim.is_multiple_of(parts) { value_dim / parts } else { value_dim / parts + 1 };
+    if share.is_multiple_of(16) { share } else { (share / 16 + 1) * 16 }
+}
+
+/// Whether a forward reads its values from the tile of its keys, whose leading columns they are (`values_in_key`): the
+/// CTA's tile holds every key (`cta_div` 1) with no rows past them that the products read (`pv_k` the tile's keys), no
+/// cache of codes converts the values by scales of their own (`staged_key_bytes` 0), and each part of the values
+/// (`value_part`) starts on a 128-byte atom of the keys' layout: a part's row (`part_bytes`) and the value head's
+/// (`value_bytes`, which the last part ends with) whole atoms.
+#[allow(clippy::too_many_arguments)]
+pub const fn values_share_keys(
+    is_bwd: bool,
+    values_in_key: bool,
+    staged_key_bytes: u32,
+    cta_div: u32,
+    block_kv: u32,
+    pv_k: u32,
+    part_bytes: u32,
+    value_bytes: u32,
+) -> bool {
+    !is_bwd
+        && values_in_key
+        && staged_key_bytes == 0
+        && cta_div == 1
+        && pv_k == block_kv
+        && part_bytes.is_multiple_of(128)
+        && value_bytes.is_multiple_of(128)
+}
+
 /// Softmax warpgroups of a Blackwell forward: one for each 128 rows of queries a CTA holds (at most 256), all sharing its
 /// ring of keys and values.
 pub const fn blackwell_prefill_consumers(local_q: u32) -> u32 {
@@ -1400,11 +1456,12 @@ pub const fn wide_heads(head_dim: u32, value_dim: u32) -> bool {
 /// Whether warpgroups hold `rows` of queries: 64 each, and a Hopper forward has one or two that share keys and values;
 /// a backward with `mma.sync` also holds 32, its warps in two column groups, or four where a head is wider than 128
 /// (`wide`, `derive_prefill_resources`), and only 32 there: 64 rows' accumulators of such heads, two column groups' half
-/// of the tile's gradients a thread, leave its surfaces too few of a thread's 255 registers (Hopper's warpgroups, whose
-/// products take 64 rows, have no backward of such heads).
+/// of the tile's gradients a thread, leave its surfaces too few of a thread's 255 registers. Hopper's warpgroups, whose
+/// products take 64 rows, walk such a backward's queries twice instead (`bwd::hopper_passes`), each gradient's
+/// accumulators alone.
 const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, wide: bool, rows: u32) -> bool {
     if rows == 64 {
-        !(is_bwd && wide)
+        is_hopper || !(is_bwd && wide)
     } else if rows == 128 {
         is_hopper && !is_bwd
     } else {
@@ -1433,8 +1490,11 @@ const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, wide: bool, rows: u32) -
         if !blackwell_rows_hold(local_q, is_bwd, uses_cta_group_2) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
+        let tc_k = dtype.tcgen05_k();
+        // A forward's query and key heads are the `K` of its scores, as wide as shared memory holds their tiles; a
+        // backward's at most 256, its value head the `K` of `dO · V^T` too.
         if is_bwd {
-            if block_kv != 64 && block_kv != 128 {
+            if block_kv != 64 && block_kv != 128 || head_dim > 256 || !value_dim.is_multiple_of(tc_k) {
                 return Err(AttentionPlanError::TileUnsupportedOnFamily);
             }
         } else {
@@ -1445,18 +1505,14 @@ const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, wide: bool, rows: u32) -
                 return Err(AttentionPlanError::TileUnsupportedOnFamily);
             }
         }
-        let tc_k = dtype.tcgen05_k();
         if head_dim < 16 || !head_dim.is_multiple_of(16) || !head_dim.is_multiple_of(tc_k) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
-        if head_dim > 256 {
+        // A part of the value head (`value_part`, the whole backward) is the `N` of `P · V`.
+        if value_dim < 16 || !value_dim.is_multiple_of(16) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
-        // A value head is the `N` of `P · V` (and the `K` of `dO · V^T` backward).
-        if value_dim < 16 || !value_dim.is_multiple_of(16) || is_bwd && !value_dim.is_multiple_of(tc_k) {
-            return Err(AttentionPlanError::TileUnsupportedOnFamily);
-        }
-        if value_dim > 256 {
+        if value_part(is_bwd, value_dim) > 256 {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
         Ok(())
@@ -1469,8 +1525,10 @@ const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, wide: bool, rows: u32) -
         }
         let max_kv = if is_hopper { 256 } else { 128 };
         if is_bwd {
-            // A backward's tile is square: its warps' rows of keys are those of its queries.
-            if block_kv != local_q {
+            // A backward's tile is square, its warps' rows of keys those of its queries, and its heads at most 256 (its
+            // column groups take parts of them); a forward's query and key heads are the `K` of its scores, as wide as
+            // shared memory holds their tiles.
+            if block_kv != local_q || head_dim > 256 {
                 return Err(AttentionPlanError::TileUnsupportedOnFamily);
             }
         } else {
@@ -1484,13 +1542,11 @@ const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, wide: bool, rows: u32) -
         if head_dim < 16 || !head_dim.is_multiple_of(16) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
-        if head_dim > 256 {
-            return Err(AttentionPlanError::TileUnsupportedOnFamily);
-        }
+        // A part of the value head (`value_part`, the whole backward) is the `N` of `P · V`.
         if value_dim < 16 || !value_dim.is_multiple_of(16) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
-        if value_dim > 256 {
+        if value_part(is_bwd, value_dim) > 256 {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
         Ok(())
@@ -1684,10 +1740,23 @@ pub fn derive_prefill_resources(
     }
     let local_q = cfg.block_q / cfg.cta_div;
     let local_kv = cfg.block_kv / cfg.cta_div;
-    let local_dv = cfg.value_dim / cfg.cta_div;
+    // A forward's CTA multiplies by one part of the values (`value_parts`), whose tile it reads from the keys' where they
+    // hold it (`values_share_keys`).
+    let part = value_part(cfg.is_bwd, cfg.value_dim);
     let is_blackwell_dc = matches!(cfg.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
     let is_hopper = matches!(cfg.family, NvidiaIsaFamily::HopperWgmmaTma);
     let pv_k = prefill_pv_k(is_blackwell_dc, cfg.is_bwd, cfg.dtype, cfg.block_kv)?;
+    let part_bytes = match cfg.dtype.checked_tile_bytes(part) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let value_bytes = match cfg.dtype.checked_tile_bytes(cfg.value_dim) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let shares =
+        values_share_keys(cfg.is_bwd, cfg.values_in_key, cfg.staged_key_bytes, cfg.cta_div, cfg.block_kv, pv_k, part_bytes, value_bytes);
+    let local_dv = if shares { 0 } else { part / cfg.cta_div };
     let smem_bytes = compute_prefill_smem_for_cfg(cfg, local_q, local_kv, local_dv, pv_k)?;
     // `P` packs `32 / bits` elements a column.
     let p_cols = match pv_k.checked_mul(cfg.dtype.element_bits()) {
@@ -1701,7 +1770,7 @@ pub fn derive_prefill_resources(
         local_q,
         cfg.block_kv,
         cfg.head_dim,
-        cfg.value_dim,
+        part,
         cfg.key_grads,
         cfg.query_grads,
         p_cols,
@@ -1744,6 +1813,7 @@ pub fn derive_prefill_resources(
     stages: u32,
     keeps: bool,
     staged: u32,
+    values_in_key: bool,
     makes: BackwardMakes,
 ) -> Result<PrefillResources, AttentionPlanError> {
     validate_prefill_tiles(facts.family, is_bwd, dtype, block_q, block_kv, head_dim, value_dim, false)?;
@@ -1767,6 +1837,7 @@ pub fn derive_prefill_resources(
             query_grads: !is_bwd || makes.query_grads,
             keeps_probabilities: keeps,
             staged_key_bytes: staged,
+            values_in_key,
         })?
     };
     if res.smem_bytes > facts.max_smem_bytes {
@@ -1798,7 +1869,7 @@ fn pick_prefill_kv(
             req.requested_block_kv,
             req.head_dim, req.value_dim,
             stages,
-            req.keeps_probabilities, req.staged_key_bytes, req.makes,
+            req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes,
         )?;
         return Ok((req.requested_block_kv, res));
     }
@@ -1817,6 +1888,7 @@ fn pick_prefill_kv(
             stages,
             req.keeps_probabilities,
             req.staged_key_bytes,
+            req.values_in_key,
             req.makes,
         ) {
             Ok(res) => Ok((block_q, res)),
@@ -1836,6 +1908,7 @@ fn pick_prefill_kv(
                     stages,
                     req.keeps_probabilities,
                     req.staged_key_bytes,
+                    req.values_in_key,
                     req.makes,
                 ) {
                     Ok(res) => Ok((64, res)),
@@ -1844,10 +1917,10 @@ fn pick_prefill_kv(
             }
         };
     }
-    match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes, req.makes) {
+    match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes) {
         Ok(res) => Ok((64, res)),
         Err(first_err) => {
-            match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 32, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes, req.makes)
+            match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 32, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes)
             {
                 Ok(res) => Ok((32, res)),
                 Err(_) => match try_prefill_candidate(
@@ -1859,7 +1932,7 @@ fn pick_prefill_kv(
                     16,
                     req.head_dim, req.value_dim,
                     stages,
-                    req.keeps_probabilities, req.staged_key_bytes, req.makes,
+                    req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes,
                 ) {
                     Ok(res) => Ok((16, res)),
                     Err(_) => Err(first_err),
@@ -1989,7 +2062,8 @@ fn check_prefill_caps(
     } else {
         req.num_q_heads
     };
-    let grid_y = (req.batch as u64) * (grid_y_heads as u64);
+    // A forward's parts of the value head (`value_parts`) are CTAs of their own beside the heads.
+    let grid_y = ((req.batch as u64) * (grid_y_heads as u64)).saturating_mul(value_parts(is_bwd, req.value_dim) as u64);
     if grid_y > CUDA_MAX_GRID_YZ as u64 {
         return Err(AttentionPlanError::InvalidDimensions);
     }

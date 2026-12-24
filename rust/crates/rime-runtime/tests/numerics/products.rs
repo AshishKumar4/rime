@@ -376,6 +376,7 @@ fn cross_entropy_is_that_of_the_products() {
         round_logits: false,
         emit_best: false,
         keep_oob_logsumexp: false,
+        store_logits: false,
     };
     let tiles = [vocabulary.div_ceil(u64::from(TILE)), m];
     let forward = emit_linear_ce_fwd_ptx(spec(GemmKernelKind::LinearCe)).unwrap();

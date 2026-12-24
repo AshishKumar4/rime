@@ -47,6 +47,7 @@ pub(crate) fn fingerprint(program: &Program, options: &Options, target: &Target)
     out.write_u64(main.params.len() as u64);
     for param in &main.params {
         out.write_u64(param.alias.map_or(0, |result| result as u64 + 1));
+        out.write_u64(u64::from(param.donor));
         out.write_str(&format!("{:?}", param.sharding));
     }
     out.write_str(&format!("{:?}", main.results));
@@ -214,7 +215,7 @@ impl Writer<'_> {
                 self.inner(*body);
             }
             Op::Dot(dot) => {
-                self.out.write_str("dot");
+                self.out.write_str(if dot.tf32 { "dot tf32" } else { "dot" });
                 for pairs in [&dot.batch, &dot.contract] {
                     let flat: Vec<u64> = pairs.iter().flat_map(|(a, b)| [*a as u64, *b as u64]).collect();
                     self.numbers(flat.into_iter());

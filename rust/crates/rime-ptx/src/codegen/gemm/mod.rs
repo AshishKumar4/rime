@@ -6031,7 +6031,7 @@ mod tests {
     #[test]
     fn behavioral_witness_stage4_theme6_linear_ce_vocab_tiles_bias_round_and_nan_best() {
         use crate::codegen::machine::launch::{
-            ParamVal, bf16_bytes, f32_bytes, read_f32s, run_ptx_grid,
+            ParamVal, bf16_bytes, f32_bytes, read_bf16s, read_f32s, run_ptx_grid,
         };
 
         let round_bf16 = |x: f32| -> f32 {
@@ -6071,6 +6071,7 @@ mod tests {
                 round_logits: true,
                 emit_best: true,
                 keep_oob_logsumexp: false,
+                store_logits: true,
             })
             .unwrap();
             let k_mg = emit_linear_ce_merge_ptx(LinearCeSpec {
@@ -6083,6 +6084,7 @@ mod tests {
                 round_logits: false,
                 emit_best: true,
                 keep_oob_logsumexp: false,
+                store_logits: false,
             })
             .unwrap();
 
@@ -6130,6 +6132,7 @@ mod tests {
                     ("p_out_t", ParamVal::Buf(6)),
                     ("p_out_r", ParamVal::Buf(7)),
                     ("p_out_b", ParamVal::Buf(8)),
+                    ("p_out_z", ParamVal::Buf(9)),
                     ("p_m", ParamVal::U32(m as u32)),
                     ("p_v", ParamVal::U32(v as u32)),
                     ("p_k", ParamVal::U32(k as u32)),
@@ -6144,8 +6147,11 @@ mod tests {
                     vec![0u8; col_tiles * m * 4],
                     vec![0u8; col_tiles * m * 4],
                     vec![0u8; col_tiles * m * 4],
+                    vec![0u8; m * v * 2],
                 ],
             );
+            // Each logit stored as its softmax read it, in the input dtype: its bf16 product plus its bias, rounded.
+            let got_z = read_bf16s(&fwd_res.buffers[9]);
             let mg_res = run_ptx_grid(
                 &k_mg.ptx_text,
                 [(m as u32).div_ceil(128), 1],
@@ -6206,6 +6212,7 @@ mod tests {
                         dot += f64::from(x_mut[r * k + kk]) * f64::from(w[c * k + kk]);
                     }
                     let z = f64::from(round_bf16(dot as f32) + bias[c]);
+                    assert_eq!(got_z[r * v + c], round_bf16(z as f32), "stored logit mismatch at ({r}, {c})");
                     logits[c] = z;
                     if z > peak {
                         peak = z;
@@ -6445,6 +6452,7 @@ mod tests {
                 round_logits: false,
                 emit_best: false,
                 keep_oob_logsumexp: false,
+                store_logits: false,
             }).unwrap();
             assert!(!l48.uses_tma && l48.tmem_columns > 0);
             // Contrast: `tile_n=192` keeps legal `B64` TMA descriptor contract (`64B` atoms).
@@ -6492,7 +6500,7 @@ mod tests {
             l_req.m = 128;
             l_req.n = 256;
             l_req.k = 65;
-            let kl = emit_linear_ce_fwd_ptx(LinearCeSpec { target_sm: TargetSm::Sm103a, req: l_req, round_logits: false, emit_best: false, keep_oob_logsumexp: false }).unwrap();
+            let kl = emit_linear_ce_fwd_ptx(LinearCeSpec { target_sm: TargetSm::Sm103a, req: l_req, round_logits: false, emit_best: false, keep_oob_logsumexp: false, store_logits: false }).unwrap();
             assert!(!kl.uses_tma && kl.tmem_columns > 0);
             // `accurate=true` switches LinearCe forward & merge from `.ftz.` to IEEE-subnormal `ex2`/`lg2`.
             assert!(kl.ptx_text.contains("ex2.approx.ftz.f32"));
@@ -6502,18 +6510,20 @@ mod tests {
                 round_logits: false,
                 emit_best: false,
                 keep_oob_logsumexp: false,
+                store_logits: false,
             }).unwrap();
             assert!(kl_acc.ptx_text.contains("ex2.approx.f32"));
             assert!(!kl_acc.ptx_text.contains("ex2.approx.ftz.f32"));
             // `LinearCeMerge` rejects `has_bias` and `round_logits`.
             let m_req = GemmPlanRequest { kind: GemmKernelKind::LinearCeMerge, ..l_req };
-            assert!(emit_linear_ce_merge_ptx(LinearCeSpec { target_sm: TargetSm::Sm103a, req: m_req, round_logits: true, emit_best: false, keep_oob_logsumexp: false }).is_err());
+            assert!(emit_linear_ce_merge_ptx(LinearCeSpec { target_sm: TargetSm::Sm103a, req: m_req, round_logits: true, emit_best: false, keep_oob_logsumexp: false, store_logits: false }).is_err());
             assert!(emit_linear_ce_merge_ptx(LinearCeSpec {
                 target_sm: TargetSm::Sm103a,
                 req: GemmPlanRequest { epilogue: GemmEpilogue::Bias, ..m_req },
                 round_logits: false,
                 emit_best: false,
                 keep_oob_logsumexp: false,
+                store_logits: false,
             }).is_err());
         }
     }
@@ -6552,6 +6562,7 @@ mod tests {
             round_logits: false,
             emit_best: false,
             keep_oob_logsumexp: false,
+            store_logits: false,
         })
         .unwrap();
         let k_lse = emit_linear_ce_merge_ptx(LinearCeSpec {
@@ -6560,6 +6571,7 @@ mod tests {
             round_logits: false,
             emit_best: false,
             keep_oob_logsumexp: true,
+            store_logits: false,
         })
         .unwrap();
         // Forward rejects `keep_oob_logsumexp=true`.
@@ -6569,6 +6581,7 @@ mod tests {
             round_logits: false,
             emit_best: false,
             keep_oob_logsumexp: true,
+            store_logits: false,
         }).is_err());
 
         // 1 tile, 3 rows: row 0 valid target=5 (`tsum=1.5`), row 1 target=-1 (`tsum=0`), row 2 target=100 (`tsum=0`).
@@ -9957,6 +9970,7 @@ mod tests {
             round_logits: false,
             emit_best: true,
             keep_oob_logsumexp: false,
+            store_logits: false,
         };
         assert_planned_gemm_matches_emitted(
             "linear_ce_fwd",
@@ -9973,6 +9987,7 @@ mod tests {
             round_logits: false,
             emit_best: true,
             keep_oob_logsumexp: true,
+            store_logits: false,
         };
         assert_planned_gemm_matches_emitted(
             "linear_ce_merge",
