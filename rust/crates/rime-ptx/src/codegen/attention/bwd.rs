@@ -1901,6 +1901,14 @@ pub(super) enum Pass {
 }
 
 impl Pass {
+    /// What tags the labels of the walk's steps, which the walk after emits again.
+    const fn tag(self) -> &'static str {
+        match self {
+            Pass::Values => "_VALUES",
+            Pass::Whole | Pass::Keys => "",
+        }
+    }
+
     /// Whether the walk makes `dV`, of the probabilities `P`.
     const fn values(self) -> bool {
         !matches!(self, Pass::Keys)
@@ -1920,37 +1928,6 @@ pub(super) fn hopper_passes(spec: &AttentionCodegenSpec) -> &'static [Pass] {
         &[Pass::Values, Pass::Keys]
     } else {
         &[Pass::Whole]
-    }
-}
-
-/// Renames every label `body` defines, and each branch to it there, with `suffix`: a loop emitted twice in one kernel.
-fn relabel(body: &mut [String], suffix: &str) {
-    let labels: std::collections::BTreeSet<String> = body
-        .iter()
-        .filter_map(|line| line.strip_suffix(':'))
-        .filter(|label| label.starts_with("L_") && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-        .map(str::to_owned)
-        .collect();
-    for line in body.iter_mut() {
-        let mut out = String::with_capacity(line.len() + 8);
-        let mut word = String::new();
-        let flush = |word: &mut String, out: &mut String| {
-            out.push_str(word);
-            if labels.contains(word.as_str()) {
-                out.push_str(suffix);
-            }
-            word.clear();
-        };
-        for c in line.chars() {
-            if c.is_ascii_alphanumeric() || c == '_' {
-                word.push(c);
-            } else {
-                flush(&mut word, &mut out);
-                out.push(c);
-            }
-        }
-        flush(&mut word, &mut out);
-        *line = out;
     }
 }
 
@@ -1975,7 +1952,7 @@ fn emit_two_row_bwd_p_and_ds_stage(
         "mov.u32 %r_kv_w, %r_kv_base;".into()
     });
     for (slot, q_tok) in [("0", "%r_q_tok"), ("1", "%r_q_tok1")] {
-        surface::emit_span_row(body, spec, slot, q_tok, &format!("BWD{slot}"));
+        surface::emit_span_row(body, spec, slot, q_tok, &format!("BWD{slot}{}", pass.tag()));
         surface::emit_row_terms(body, spec, slot, q_tok);
         surface::emit_span_bits(body, spec, slot, "%r_kv_w", Some("%r_kv_col"));
     }
@@ -2456,10 +2433,8 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
             "add.u32 %r_q_tok, %r_q, %r_local_q;".into(),
             "add.u32 %r_q_tok1, %r_q_tok, 8;".into(),
         ]);
-        for (q_tok, lse_r, drow_r, lbl, slot) in [
-            ("%r_q_tok", "%f_lse0", "%f_drow0", "L_SKIP_LD0", "0"),
-            ("%r_q_tok1", "%f_lse1", "%f_drow1", "L_SKIP_LD1", "1"),
-        ] {
+        for (q_tok, lse_r, drow_r, slot) in [("%r_q_tok", "%f_lse0", "%f_drow0", "0"), ("%r_q_tok1", "%f_lse1", "%f_drow1", "1")] {
+            let lbl = format!("L_SKIP_LD{slot}{}", pass.tag());
             body.extend([format!("mov.f32 {lse_r}, 0f00000000;"), format!("mov.f32 {drow_r}, 0f00000000;")]);
             surface::emit_lse_tail_zero(body, spec, slot);
             body.extend([
@@ -2479,7 +2454,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         }
 
         // 1. S = Q @ K^T  and  2. dP = dO @ V^T (where the walk makes `dS`), each warpgroup its part of the keys.
-        grid.emit_parts(body, &s_parts, "HP_S", |body, first, len| {
+        grid.emit_parts(body, &s_parts, &format!("HP_S{}", pass.tag()), |body, first, len| {
             emit_hopper_wgmma_ss(
                 body,
                 spec.dtype,
@@ -2565,15 +2540,11 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         emit_turn_end(body, spec, &format!("%r_smem32 + {slots_off}"), threads, "HP");
     };
     // The walks of the query tiles (`hopper_passes`): every gradient in one, or the values' and then the keys' and the
-    // queries', one ring loading the second walk's first tiles while the first's last run. The first walk renames the
-    // labels its steps emit, which the second emits again; once through, it writes `dV`, and the keys' accumulators start.
+    // queries', one ring loading the second walk's first tiles while the first's last run. The first walk tags the labels
+    // its steps emit (`Pass::tag`), which the second emits again; once through, it writes `dV`, and the keys'
+    // accumulators start.
     let whole = |body: &mut Vec<String>| step(body, Pass::Whole);
-    let values = |body: &mut Vec<String>| {
-        let mut walk = Vec::new();
-        step(&mut walk, Pass::Values);
-        relabel(&mut walk, "_VALUES");
-        body.extend(walk);
-    };
+    let values = |body: &mut Vec<String>| step(body, Pass::Values);
     let keys = |body: &mut Vec<String>| step(body, Pass::Keys);
     let values_done = |body: &mut Vec<String>| {
         emit_two_row_gradient_writes(body, spec, grid, (&[], &v_parts), "L_HPV");
