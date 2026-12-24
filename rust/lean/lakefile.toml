@@ -1,5 +1,9 @@
 name = "rime"
 defaultTargets = ["Rime"]
+# Each module's build is kept in Lake's cache ($LAKE_CACHE_DIR) by Lake's own trace of what it is built from, and
+# copied from there into the build directory.
+enableArtifactCache = true
+restoreAllArtifacts = true
 
 [[require]]
 name = "aeneas"
@@ -10,7 +14,7 @@ rev = "b89ab1eb38812ae8d668fae9974bbb92ca3eb37f"
 [[require]]
 name = "nvgpu"
 git = "https://github.com/AshishKumar4/nvgpu-lean"
-rev = "9150b615eddc3b1ee41a24402d50e2e979835361"
+rev = "078ebdc505795d455dae3af8b981dc60990dae4f"
 
 # The proofs: theorems over the extracted crates, the float model, and the audit of every guarantee.
 [[lean_lib]]

@@ -710,15 +710,17 @@ fn build_attention_plan(
                     detail: "rime.attention_decode_merge requires partial_o [BH, Sq, splits, Dv] and partial_lse [BH, Sq, splits]".into(),
                 });
             }
-            let io_dtype = if results_optional && req.results.is_empty() {
-                ReductionIoDType::F32
-            } else if let Some(dt) = wire_dtype_to_io_dtype(req.results[0].dtype) {
-                dt
-            } else {
-                return Ok(Err(format!(
-                    "unsupported decode merge output dtype {:?}",
-                    req.results[0].dtype
-                )));
+            // The output's type: the result's, or where the results are left to the plan (above), the gate's (in the
+            // output's type), else `f32`.
+            let out_dtype = match (req.results.first(), act) {
+                (Some(out), _) => Some(out.dtype),
+                (None, Some(_)) => Some(req.operands[states].dtype),
+                (None, None) => None,
+            };
+            let io_dtype = match out_dtype.map(|dtype| (dtype, wire_dtype_to_io_dtype(dtype))) {
+                None => ReductionIoDType::F32,
+                Some((_, Some(dt))) => dt,
+                Some((dtype, None)) => return Ok(Err(format!("unsupported decode merge output dtype {dtype:?}"))),
             };
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));

@@ -486,7 +486,11 @@ def SinkhornPlanOk (p : codegen.rows.plan.SinkhornPlan)
   (backward = true → iters.val > 1 → p.kept_checkpoints.val > 0 →
     (p.kept_checkpoints.val - 1) * p.checkpoint_every.val < iters.val - 1 ∧
     iters.val - 1 ≤ p.kept_checkpoints.val * p.checkpoint_every.val) ∧
-  (p.min_cta_per_sm.val = 1 ∨ p.min_cta_per_sm.val = 2)
+  (p.min_cta_per_sm.val = 1 ∨ p.min_cta_per_sm.val = 2) ∧
+  (p.min_cta_per_sm.val = 2 →
+    (if p.working_in_regs = true then
+      (if backward = true then 5 * (dim.val * dim.val) + 2 * dim.val else dim.val * dim.val) + 48
+     else 48) ≤ facts.block_registers.val / (p.threads_per_block.val * 2))
 
 /-- `derive_sinkhorn_plan` never panics and certifies the exact SMEM-backed workspace, 128B-aligned
 SMEM budget `<= facts.max_smem_bytes`, constant scalar register feasibility, and complete
@@ -599,6 +603,37 @@ private theorem sinkhorn_choose_checkpoints_spec
     rw [hc_ak, hc_st]
     exact ⟨hcov_lo, hcov_hi⟩
 
+private theorem sinkhorn_fits_two_spec
+    (tot half_smem threads res_threads live_regs block_regs : Std.U32)
+    (hth_pos : 1 ≤ threads.val) :
+    (if tot ≤ half_smem then
+      if threads ≤ 512#u32 then do
+        let i2 ← threads * 2#u32
+        if i2 ≤ res_threads then do
+          let i3 ← block_regs / i2
+          ok (decide (live_regs ≤ i3))
+        else ok false
+      else ok false
+    else ok false) ⦃ b =>
+      b = true → live_regs.val ≤ block_regs.val / (threads.val * 2) ⦄ := by
+  by_cases h1 : tot ≤ half_smem
+  · simp only [h1, ↓reduceIte]
+    by_cases h2 : threads ≤ 512#u32
+    · simp only [h2, ↓reduceIte]
+      have hth_le : threads.val ≤ 512 := by scalar_tac
+      step as ⟨i2, hi2⟩
+      have hi2_pos : 0 < i2.val := by omega
+      by_cases h3 : i2 ≤ res_threads
+      · simp only [h3, ↓reduceIte]
+        step as ⟨i3, hi3⟩
+        intro hdec
+        have hle : live_regs.val ≤ i3.val := by
+          have := of_decide_eq_true hdec; scalar_tac
+        rw [hi3, hi2] at hle; exact hle
+      · simp only [h3, ↓reduceIte, WP.spec_ok]; intro h; cases h
+    · simp only [h2, ↓reduceIte, WP.spec_ok]; intro h; cases h
+  · simp only [h1, ↓reduceIte, WP.spec_ok]; intro h; cases h
+
 @[step]
 theorem derive_sinkhorn_plan_spec
     (dim iters : Std.U32) (backward : Bool) (warps : Std.U32)
@@ -687,12 +722,19 @@ theorem derive_sinkhorn_plan_spec
                           let per_thread_floats ← base_floats + i
                           let i1 ← threads * per_thread_floats
                           let smem_bytes ← i1 * 4#u32
+                          let live_regs ←
+                            if work_floats ≤ avail_work_regs then
+                              work_floats + codegen.rows.plan.ROW_CONTROL_REGISTERS
+                            else ok codegen.rows.plan.ROW_CONTROL_REGISTERS
                           let i2 ← facts.max_smem_bytes / 2#u32
                           let fits_two ←
                             if smem_bytes ≤ i2 then
                               if threads ≤ 512#u32 then do
                                 let i3 ← threads * 2#u32
-                                ok (decide (i3 ≤ facts.resident_threads))
+                                if i3 ≤ facts.resident_threads then do
+                                  let i4 ← facts.block_registers / i3
+                                  ok (decide (live_regs ≤ i4))
+                                else ok false
                               else ok false
                             else ok false
                           if fits_two = true then
@@ -775,18 +817,38 @@ theorem derive_sinkhorn_plan_spec
                          else if backward = true then 5 * (dim.val * dim.val) + 2 * dim.val
                          else dim.val * dim.val) + kept_checkpoints.val * (dim.val * dim.val) := by
                       rw [hptf, hbf_val, hwf_eq, hi1, hhh]
+                    have hlive_spec :
+                        (if work_floats ≤ avail_work_regs then
+                          work_floats + codegen.rows.plan.ROW_CONTROL_REGISTERS
+                        else ok codegen.rows.plan.ROW_CONTROL_REGISTERS) ⦃ lr =>
+                          lr.val =
+                            if decide (work_floats ≤ avail_work_regs) = true then
+                              (if backward = true then 5 * (dim.val * dim.val) + 2 * dim.val else dim.val * dim.val) + 48
+                            else 48 ⦄ := by
+                      by_cases hle : work_floats ≤ avail_work_regs
+                      · simp only [hle, ↓reduceIte]
+                        have hle_v : work_floats.val ≤ avail_work_regs.val := by scalar_tac
+                        have h48 : codegen.rows.plan.ROW_CONTROL_REGISTERS.val = 48 := by
+                          simp [codegen.rows.plan.ROW_CONTROL_REGISTERS]
+                        step as ⟨lr, hlr⟩
+                        simp only [decide_true, ↓reduceIte]; omega
+                      · simp only [hle, ↓reduceIte, WP.spec_ok, decide_false, Bool.false_eq_true,
+                          codegen.rows.plan.ROW_CONTROL_REGISTERS]
+                        rfl
+                    apply WP.spec_bind hlive_spec
+                    intro live_regs hlr_eq
                     step as ⟨i3, _⟩
-                    apply WP.spec_bind (row_fits_two_spec smem_bytes i3 threads facts.resident_threads)
-                    intro fits_two _
+                    apply WP.spec_bind (sinkhorn_fits_two_spec smem_bytes i3 threads facts.resident_threads live_regs facts.block_registers (by omega))
+                    intro fits_two hft_reg
                     cases fits_two
                     · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, SinkhornPlanOk]
                       exact ⟨hd_lo, hit_pos, hw_lo, hw_hi, hthreads, by omega, by omega, hth_hw,
                         by omega, hreg_ge, hwir_spec, hptf_spec, by rw [hsmem, hi2], hsmem_le, hsmem_mod,
-                        hce_pos, hfwd_eq, hcov, Or.inl rfl⟩
+                        hce_pos, hfwd_eq, hcov, Or.inl rfl, fun h => by simp at h⟩
                     · simp only [↓reduceIte, WP.spec_ok, SinkhornPlanOk]
                       exact ⟨hd_lo, hit_pos, hw_lo, hw_hi, hthreads, by omega, by omega, hth_hw,
                         by omega, hreg_ge, hwir_spec, hptf_spec, by rw [hsmem, hi2], hsmem_le, hsmem_mod,
-                        hce_pos, hfwd_eq, hcov, Or.inr rfl⟩
+                        hce_pos, hfwd_eq, hcov, Or.inr rfl, fun _ => by rw [← hlr_eq]; exact hft_reg rfl⟩
                   have h_base_step :
                       ∀ (work_floats : Std.U32),
                         (if work_floats ≤ avail_work_regs then ok 0#u32 else ok work_floats) ⦃ bf =>
@@ -2129,43 +2191,31 @@ private theorem validate_topk_radix_plan_spec
       obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h10b, _, _, _, _, _⟩ := hrp
       have hex_val : codegen.rows.plan.TOPK_RADIX_WORKSPACE_BYTES.val = 8448 := by
         unfold codegen.rows.plan.TOPK_RADIX_WORKSPACE_BYTES; decide
-      simp only [lift, bind_ok]
-      cases ha : U32.checked_add p.reduce_scratch_bytes codegen.rows.plan.TOPK_RADIX_WORKSPACE_BYTES with
-      | none => dsimp only; simp only [WP.spec_ok]
-      | some v =>
-        dsimp only
-        have hv := u32_checked_add_some_rows ha
-        by_cases hgt : v > facts.max_smem_bytes
-        · simp only [hgt, ↓reduceIte, WP.spec_ok]
-        · simp only [hgt, ↓reduceIte]
-          have hv_le : v.val ≤ facts.max_smem_bytes.val := by scalar_tac
-          step as ⟨i, _⟩
-          have hfits :
-              (if v ≤ i then
-                if p.threads_per_block ≤ 512#u32 then do
-                  let i1 ← p.threads_per_block * 2#u32
-                  ok (decide (i1 ≤ facts.resident_threads))
-                else ok false
-              else ok false) ⦃ _ => True ⦄ := by
-            by_cases h1f : v ≤ i
-            · simp only [h1f, ↓reduceIte]
-              by_cases h2f : p.threads_per_block ≤ 512#u32
-              · simp only [h2f, ↓reduceIte]
-                have h2_fit : p.threads_per_block.val * 2 ≤ U32.max := by
-                  have : p.threads_per_block.val ≤ 512 := by scalar_tac
-                  rw [U32.max_eq]; omega
-                step as ⟨i1, _⟩
-              · simp only [h2f, ↓reduceIte, WP.spec_ok]
-            · simp only [h1f, ↓reduceIte, WP.spec_ok]
-          apply WP.spec_bind hfits
-          intro fits_two _
-          cases fits_two
-          · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, RowPlanOk]
-            exact ⟨hlo, hex_val,
-              ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h10b, by omega, hv, by omega, hv_le, Or.inl rfl⟩⟩
-          · simp only [↓reduceIte, WP.spec_ok, RowPlanOk]
-            exact ⟨hlo, hex_val,
-              ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h10b, by omega, hv, by omega, hv_le, Or.inr rfl⟩⟩
+      step as ⟨r_per_t, _⟩
+      by_cases hreg : r_per_t < codegen.rows.plan.TOPK_RADIX_REGISTERS
+      · simp only [hreg, ↓reduceIte, WP.spec_ok]
+      · simp only [hreg, ↓reduceIte, lift, bind_ok]
+        cases ha : U32.checked_add p.reduce_scratch_bytes codegen.rows.plan.TOPK_RADIX_WORKSPACE_BYTES with
+        | none => dsimp only; simp only [WP.spec_ok]
+        | some v =>
+          dsimp only
+          have hv := u32_checked_add_some_rows ha
+          by_cases hgt : v > facts.max_smem_bytes
+          · simp only [hgt, ↓reduceIte, WP.spec_ok]
+          · simp only [hgt, ↓reduceIte]
+            have hv_le : v.val ≤ facts.max_smem_bytes.val := by scalar_tac
+            step as ⟨i, _⟩
+            apply WP.spec_bind
+              (sinkhorn_fits_two_spec v i p.threads_per_block facts.resident_threads
+                codegen.rows.plan.TOPK_RADIX_REGISTERS facts.block_registers (by omega))
+            intro fits_two _
+            cases fits_two
+            · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, RowPlanOk]
+              exact ⟨hlo, hex_val,
+                ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h10b, by omega, hv, by omega, hv_le, Or.inl rfl⟩⟩
+            · simp only [↓reduceIte, WP.spec_ok, RowPlanOk]
+              exact ⟨hlo, hex_val,
+                ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h10b, by omega, hv, by omega, hv_le, Or.inr rfl⟩⟩
 
 /-- `validate_top_k_mask_spec` never panics and certifies PDL, `top_k >= 1`, 128B-aligned extra
 SMEM holding at least `warps * 8 + 8` bytes (and exact 8,448B SMEM radix workspace when mask-only),

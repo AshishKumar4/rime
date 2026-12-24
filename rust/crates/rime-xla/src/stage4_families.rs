@@ -261,6 +261,10 @@ fn parse_attention_edges(
         return Ok(Err("rime.attention rotary_dim, rope_span, query_rope and key_rope describe rope, query_norm_eps query_norm".into()));
     }
     let rope = pairing.map(|interleaved| Rope { rotary_dim, interleaved, trailing, rows: false });
+    // `Q'` is the queries as their prologue leaves them: a forward keeps it only where it has one.
+    if forward && keeps && !(query_norm || query_rope) {
+        return Ok(Err("keeps_prologued keeps the queries' prologue: set query_norm or a rope that turns the queries".into()));
+    }
     if forward {
         let prologue = (query_norm || query_rope).then(|| QueryPrologue {
             norm_eps: query_norm.then(|| eps.unwrap_or(1e-6).to_bits()),
@@ -1790,12 +1794,12 @@ fn build_family_plan(
                     0
                 }
             };
-            let requested_chunk_size = if req_chunk_size > 0 {
-                req_chunk_size
+            let (requested_chunk_size, inferred_exact_divisor) = if req_chunk_size > 0 {
+                (req_chunk_size, false)
             } else if let Some(res0) = req.results.first().filter(|r| r.dims.len() == 4) {
                 match stage {
                     RecurrenceStage::IntraChunkSolve | RecurrenceStage::ChunkOutput => {
-                        u32::try_from(res0.dims[2]).unwrap_or(0)
+                        (u32::try_from(res0.dims[2]).unwrap_or(0), false)
                     }
                     // The states' chunks name no size when a sequence ends in a tail: read C from
                     // g (when decay != none) or beta (when delta_rule), falling back to exact
@@ -1803,19 +1807,19 @@ fn build_family_plan(
                     RecurrenceStage::InterChunkState => {
                         let from_ops = infer_chunk_from_operands();
                         if from_ops > 0 {
-                            from_ops
+                            (from_ops, false)
                         } else {
                             let num_chunks = res0.dims[1];
                             if num_chunks > 0 && u64::from(seq_len).is_multiple_of(num_chunks) {
-                                u32::try_from(u64::from(seq_len) / num_chunks).unwrap_or(0)
+                                (u32::try_from(u64::from(seq_len) / num_chunks).unwrap_or(0), true)
                             } else {
-                                0
+                                (0, false)
                             }
                         }
                     }
                 }
             } else {
-                infer_chunk_from_operands()
+                (infer_chunk_from_operands(), false)
             };
             let facts = match device_facts(
                 target_sm,
@@ -1830,31 +1834,39 @@ fn build_family_plan(
                 RecurrenceStage::InterChunkState => RecurrenceKernelKind::ChunkState,
                 RecurrenceStage::ChunkOutput => RecurrenceKernelKind::ChunkOutput,
             };
-            let derived = match derive_recurrence_plan(
-                RecurrencePlanRequest {
-                    kind: kernel_kind,
-                    dtype,
-                    decay,
-                    delta_rule,
-                    batch: bh,
-                    seq_len,
-                    num_heads: 1,
-                    key_dim,
-                    value_dim: value_block,
-                    conv_width: 0,
-                    has_skip: false,
-                    has_state_in: false,
-                    has_state_out: false,
-                    has_silu: false,
-                    has_bias: false,
-                    accurate: false,
-                    uses_pdl,
-                    requested_chunk_size,
-                    requested_value_block: value_block,
-                },
-                facts,
-            ) {
+            let make_plan_req = |cs: u32| RecurrencePlanRequest {
+                kind: kernel_kind,
+                dtype,
+                decay,
+                delta_rule,
+                batch: bh,
+                seq_len,
+                num_heads: 1,
+                key_dim,
+                value_dim: value_block,
+                conv_width: 0,
+                has_skip: false,
+                has_state_in: false,
+                has_state_out: false,
+                has_silu: false,
+                has_bias: false,
+                accurate: false,
+                uses_pdl,
+                requested_chunk_size: cs,
+                requested_value_block: value_block,
+            };
+            let derived = match derive_recurrence_plan(make_plan_req(requested_chunk_size), facts) {
                 Ok(p) => p,
+                Err(_) if inferred_exact_divisor && requested_chunk_size > 0 => {
+                    match derive_recurrence_plan(make_plan_req(0), facts) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            return Ok(Err(format!(
+                                "rime.recurrence hardware planner declined: {err:?}"
+                            )));
+                        }
+                    }
+                }
                 Err(err) => {
                     return Ok(Err(format!(
                         "rime.recurrence hardware planner declined: {err:?}"
@@ -1978,7 +1990,10 @@ fn decode_on_forward(
     let head_major = attrs.take_bool("kv_head_major_pages", false)?;
     let sources = attrs.take_bool("sources", false)?;
     let requested_block_kv = attrs.take_u32("requested_block_kv", 0)?;
-    let requested_splits = if direct { 1 } else { attrs.take_u32("requested_splits", 0)? };
+    // A split call's count of parts, and the keys it plans them over (`seq_kv`, the cache's capacity where 0); each part's
+    // keys follow at run time from the row's own.
+    let (requested_splits, planned_keys) =
+        if direct { (1, 0) } else { (attrs.take_u32("requested_splits", 0)?, attrs.take_u32("seq_kv", 0)?) };
     if let Some(form) = attrs.take_str("kv_scales")? {
         return Ok(Err(format!("{name} kv_scales {form:?}: a cache's codes come with A4b")));
     }
@@ -2048,10 +2063,14 @@ fn decode_on_forward(
     if !heads.is_multiple_of(kv_heads) || surface.values_in_key && value_dim > head_dim {
         return Ok(Err(format!("{name}: {heads} query heads over {kv_heads} key heads, value_dim {value_dim} of {head_dim}")));
     }
+    let seq_kv = if planned_keys > 0 { planned_keys } else { seq_kv };
     // A gate of each head is one wide; the query tables' rows are each batch row's or one; a rotation of 0 channels is the
     // head's.
     let gate = surface.gate.map(|gate| Gate { per_head: value_dim != 1 && dims(gate_at).and_then(<[u64]>::last) == Some(&1), ..gate });
-    let tables_at = req.operands.len() - prologue_operands(&surface) + usize::from(surface.query_prologue.is_some_and(|p| p.norm_eps.is_some()));
+    let Some(prologue_at) = req.operands.len().checked_sub(prologue_operands(&surface)) else {
+        return Ok(Err(format!("{name} takes its query prologue's operands last")));
+    };
+    let tables_at = prologue_at + usize::from(surface.query_prologue.is_some_and(|p| p.norm_eps.is_some()));
     let query_prologue = surface.query_prologue.map(|prologue| QueryPrologue {
         rope: prologue.rope.map(|rope| Rope {
             rotary_dim: if rope.rotary_dim == 0 { head_dim } else { rope.rotary_dim },
@@ -3286,6 +3305,25 @@ mod tests {
             panic!("expected Recurrence plan");
         };
         assert_eq!(c48_nodelta_cs, 48);
+
+        // 2d. SM103a chunked recurrence T=100, decay=none, delta_rule=false, dummy g[1],
+        // H[1, 2, 64, 64]: inferred exact-divisor C=50 is illegal for BF16 tcgen05, so it falls
+        // back to auto C=64 (ceil(100/64) == 2), while an explicit chunk_size=50 still declines.
+        let mut t100_nodelta_req = c48_nodelta_req;
+        t100_nodelta_req.operands[0] = tensor(Dtype::Bf16, &[1, 100, 64], false);
+        t100_nodelta_req.operands[1] = tensor(Dtype::Bf16, &[1, 100, 64], false);
+        let PlanOutcome::Accepted(t100_plan) = plan_region(&t100_nodelta_req).unwrap() else {
+            panic!("T=100 NC=2 decay=none delta_rule=false should fall back to auto C=64");
+        };
+        let Stage4FamilyPlan::Recurrence { chunk_size: t100_cs, .. } =
+            Stage4FamilyPlan::decode(&t100_plan.backend_config).unwrap()
+        else {
+            panic!("expected Recurrence plan");
+        };
+        assert_eq!(t100_cs, 64);
+        let mut explicit_c50_req = t100_nodelta_req;
+        explicit_c50_req.attrs.push(("chunk_size".into(), AttrValue::I64(50)));
+        assert!(matches!(plan_region(&explicit_c50_req).unwrap(), PlanOutcome::Declined(_)));
 
         // 3. H100 cluster_ctas=2 with Sq=192 and explicit block_q=64 produces grid.x=3 which
         // splits the 2-CTA cluster; omitted-results planning must decline via abi.rs grid check.

@@ -54,15 +54,17 @@ pub(super) fn grid_axis(spec: &AttentionCodegenSpec, axis: char) -> String {
 }
 
 /// Emits a deterministic backward's draw of its tile (`AttentionSurface::deterministic`): thread 0 takes the next ticket
-/// (`ptr_ticket`, its zeros the count), which the CTA's threads read as grid coordinates `%r_tk_x`, `%r_tk_y` and
-/// `%r_tk_z`, `x` the fastest: tickets come in the order CTAs start, so one waits only on CTAs already running.
-pub(super) fn emit_ticket(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+/// (`ptr_ticket`, its zeros the count) and hands it to the CTA's threads through shared byte `slot`, which they read as
+/// grid coordinates `%r_tk_x`, `%r_tk_y` and `%r_tk_z`, `x` the fastest. Tickets come in the order CTAs hold all they
+/// block for (a CTA draws once it has its tensor memory), so one waits only on CTAs that can run to their end.
+pub(super) fn emit_ticket(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: u32) {
     if !spec.surface.deterministic {
         return;
     }
     body.extend([
         "mov.u64 %rd_tk, smem_buf;".into(),
         "cvt.u32.u64 %r_tk_s, %rd_tk;".into(),
+        format!("add.u32 %r_tk_s, %r_tk_s, {slot};"),
         "setp.eq.u32 %p_tk, %r_tid, 0;".into(),
         "@!%p_tk bra L_TICKET_DRAWN;".into(),
         "ld.param.u64 %rd_ticket, [ptr_ticket];".into(),
@@ -197,18 +199,19 @@ pub(super) fn emit_rope_pullback_rows(body: &mut Vec<String>, spec: &AttentionCo
         Side::Key => ("%r_seq_kv", "ptr_key_cos", "ptr_key_sin"),
     };
     surface::emit_row_address(body, spec, side, "%rd_rt_row", base, (tok, seq), (bh, head), 4 * d);
-    let batch = match spec.surface.layout {
-        AttentionLayout::Bshd => "%r_batch".to_string(),
-        AttentionLayout::Bhsd => {
-            let heads = match side {
-                Side::Query => spec.surface.heads,
-                Side::Key => spec.surface.heads / spec.gqa_ratio,
-            };
-            body.push(format!("div.u32 %r_rt_b, {bh}, {heads};"));
-            "%r_rt_b".to_string()
-        }
-    };
+    // Tables of each batch row take the token's batch row (whose heads are whole groups, `reads_rows`).
     if rope.rows {
+        let batch = match spec.surface.layout {
+            AttentionLayout::Bshd => "%r_batch".to_string(),
+            AttentionLayout::Bhsd => {
+                let heads = match side {
+                    Side::Query => spec.surface.heads,
+                    Side::Key => spec.surface.heads / spec.gqa_ratio,
+                };
+                body.push(format!("div.u32 %r_rt_b, {bh}, {heads};"));
+                "%r_rt_b".to_string()
+            }
+        };
         body.push(format!("mad.lo.u32 %r_rt_t, {batch}, {seq}, {tok};"));
     } else {
         body.push(format!("mov.u32 %r_rt_t, {tok};"));
@@ -835,6 +838,8 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     let kv_bar_off = 0u32;
     let s_bar_off = 8u32;
     let dp_bar_off = 16u32;
+    // The word a deterministic call's ticket passes through.
+    let ticket_off = 24u32;
     let tmem_slot_off = 32u32;
     let dq_bar_off = 40u32;
     let dv_bar_off = 48u32;
@@ -873,46 +878,12 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     if spec.uses_pdl {
         body.push("griddepcontrol.wait;".into());
     }
-    body.push("mov.u32 %r_tid, %tid.x;".into());
-    emit_ticket(&mut body, spec);
-    body.push(format!("mov.u32 %r_bid_kv_blk, {};", grid_axis(spec, 'x')));
-    if split {
-        // Of the two CTAs of a tile of keys, the second accumulates `dV`, the first `dK` and `dQ`.
-        body.extend([
-            "and.b32 %r_kv_base, %r_bid_kv_blk, 1;".into(),
-            "setp.ne.u32 %p_values, %r_kv_base, 0;".into(),
-            "not.pred %p_keys, %p_values;".into(),
-            "shr.u32 %r_bid_kv_blk, %r_bid_kv_blk, 1;".into(),
-        ]);
-    }
     body.extend([
-        format!("mul.lo.u32 %r_kv_base, %r_bid_kv_blk, {};", spec.block_kv),
+        "mov.u32 %r_tid, %tid.x;".into(),
         "shr.u32 %r_warp, %r_tid, 5;".into(),
         "setp.eq.u32 %p_w0, %r_tid, 0;".into(),
         "setp.eq.u32 %p_alloc, %r_warp, 0;".into(),
-        "ld.param.u32 %r_seq_q, [seq_q];".into(),
-        "ld.param.u32 %r_seq_kv, [seq_kv];".into(),
-        "ld.param.f32 %f_scale, [scale_log2e];".into(),
-        format!("mul.f32 %f_scale_ln, %f_scale, {LN2_F32_HEX};"),
-        "mov.u64 %rd_tmap_q, tmap_q;".into(),
-        "cvta.param.u64 %rd_tmap_q, %rd_tmap_q;".into(),
-        "mov.u64 %rd_tmap_k, tmap_k;".into(),
-        "cvta.param.u64 %rd_tmap_k, %rd_tmap_k;".into(),
-        "mov.u64 %rd_tmap_v, tmap_v;".into(),
-        "cvta.param.u64 %rd_tmap_v, %rd_tmap_v;".into(),
-        "mov.u64 %rd_tmap_do, tmap_do;".into(),
-        "cvta.param.u64 %rd_tmap_do, %rd_tmap_do;".into(),
-        "ld.param.u64 %rd_lse_base, [ptr_lse];".into(),
-        "cvta.to.global.u64 %rd_lse_base, %rd_lse_base;".into(),
-        "ld.param.u64 %rd_drow_base, [ptr_d_row];".into(),
-        "cvta.to.global.u64 %rd_drow_base, %rd_drow_base;".into(),
-        "ld.param.u64 %rd_dq_base, [ptr_dq];".into(),
-        "cvta.to.global.u64 %rd_dq_base, %rd_dq_base;".into(),
     ]);
-    emit_gradient_bases(&mut body, spec);
-    surface::emit_backward_heads(&mut body, spec);
-    surface::emit_surface_setup(&mut body, spec);
-    emit_softcap_constants(&mut body, spec);
     body.extend([
         "mov.u64 %rd_smem, smem_buf;".into(),
         "cvt.u32.u64 %r_smem32, %rd_smem;".into(),
@@ -950,6 +921,44 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         "add.u32 %r_tmem_dv_row, %r_tmem_row, %r_tmem_dv;".into(),
         "add.u32 %r_tmem_scr_row, %r_tmem_row, %r_tmem_scr;".into(),
     ]);
+    // A deterministic call draws its tile once its tensor memory is its own, so that a CTA it waits on holds its own: the
+    // ticket passes through a word of the header no barrier holds.
+    emit_ticket(&mut body, spec, ticket_off);
+    body.push(format!("mov.u32 %r_bid_kv_blk, {};", grid_axis(spec, 'x')));
+    if split {
+        // Of the two CTAs of a tile of keys, the second accumulates `dV`, the first `dK` and `dQ`.
+        body.extend([
+            "and.b32 %r_kv_base, %r_bid_kv_blk, 1;".into(),
+            "setp.ne.u32 %p_values, %r_kv_base, 0;".into(),
+            "not.pred %p_keys, %p_values;".into(),
+            "shr.u32 %r_bid_kv_blk, %r_bid_kv_blk, 1;".into(),
+        ]);
+    }
+    body.extend([
+        format!("mul.lo.u32 %r_kv_base, %r_bid_kv_blk, {};", spec.block_kv),
+        "ld.param.u32 %r_seq_q, [seq_q];".into(),
+        "ld.param.u32 %r_seq_kv, [seq_kv];".into(),
+        "ld.param.f32 %f_scale, [scale_log2e];".into(),
+        format!("mul.f32 %f_scale_ln, %f_scale, {LN2_F32_HEX};"),
+        "mov.u64 %rd_tmap_q, tmap_q;".into(),
+        "cvta.param.u64 %rd_tmap_q, %rd_tmap_q;".into(),
+        "mov.u64 %rd_tmap_k, tmap_k;".into(),
+        "cvta.param.u64 %rd_tmap_k, %rd_tmap_k;".into(),
+        "mov.u64 %rd_tmap_v, tmap_v;".into(),
+        "cvta.param.u64 %rd_tmap_v, %rd_tmap_v;".into(),
+        "mov.u64 %rd_tmap_do, tmap_do;".into(),
+        "cvta.param.u64 %rd_tmap_do, %rd_tmap_do;".into(),
+        "ld.param.u64 %rd_lse_base, [ptr_lse];".into(),
+        "cvta.to.global.u64 %rd_lse_base, %rd_lse_base;".into(),
+        "ld.param.u64 %rd_drow_base, [ptr_d_row];".into(),
+        "cvta.to.global.u64 %rd_drow_base, %rd_drow_base;".into(),
+        "ld.param.u64 %rd_dq_base, [ptr_dq];".into(),
+        "cvta.to.global.u64 %rd_dq_base, %rd_dq_base;".into(),
+    ]);
+    emit_gradient_bases(&mut body, spec);
+    surface::emit_backward_heads(&mut body, spec);
+    surface::emit_surface_setup(&mut body, spec);
+    emit_softcap_constants(&mut body, spec);
     emit_tcgen05_local_row_map(
         &mut body,
         spec.block_q,
@@ -1268,7 +1277,9 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         let place = (col_base == 0, col_base + 8 >= spec.block_kv);
         surface::emit_bias_grad_points(body, spec, "0", "%r_kv_tok", "%f_pu", place);
         if surface::bias_sums_columns(spec) {
-            surface::emit_bias_grad_columns(body, "%r_kv_tok", "%f_pu");
+            // A deterministic call keeps the chunk's sums until its warps add them in order (`emit_ordered_columns`).
+            let keep = spec.surface.deterministic.then(|| format!("%f_gcol{}", col_base / 8));
+            surface::emit_bias_grad_columns(body, "%r_kv_tok", "%f_pu", keep.as_deref());
         }
     };
     for chunk in 0..s_col_chunks {
@@ -1434,13 +1445,22 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         body.push("setp.eq.u32 %p_acc_kv, %r_tid, %r_tid;".into());
         if bias_grads {
             add_bias_grads(&mut body, (s_col_chunks - 1) * 8);
+        }
+        // A separable bias's query term, as `dQ` adds: in the turn where the call is deterministic.
+        let bias_rows = |body: &mut Vec<String>| {
             if surface::bias_sums_rows(spec) {
-                surface::emit_bias_grad_row(&mut body, "0", "%r_q_tok", "%f_grow0", "%p_load_q");
+                surface::emit_bias_grad_row(body, "0", "%r_q_tok", "%f_grow0", "%p_load_q");
             }
+        };
+        if !spec.surface.deterministic {
+            bias_rows(&mut body);
         }
         emit_mbarrier_wait_phase(&mut body, dq_bar_off, "%r_iter_phase", false, "DQ");
         body.push("tcgen05.fence::after_thread_sync;".into());
         emit_turn_wait(&mut body, spec, "BQ");
+        if spec.surface.deterministic {
+            bias_rows(&mut body);
+        }
         surface::emit_row_address(
             &mut body,
             spec,
@@ -1471,6 +1491,9 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             }
         }
         emit_turn_end(&mut body, spec, &format!("%r_smem32 + {slots_off}"), threads_per_block, "BQ");
+        // The tile's columns, in the order of the warps, through the header's words past the spans' reach.
+        debug_assert!(slots_off + 8 * (threads_per_block / 32) <= BLACKWELL_COLUMNS_OFF && BLACKWELL_COLUMNS_OFF + 4 * spec.block_kv <= k_off);
+        emit_ordered_row_columns(&mut body, spec, BLACKWELL_COLUMNS_OFF, threads_per_block / 32);
     }
     if split {
         body.extend(["bra L_STEP_DONE;".into(), "L_VALUES_STEP:".into()]);
@@ -1554,10 +1577,13 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 );
             }
             // `%p_m2`: whether the CTA reads the chunk from tensor memory, which holds it where a query tile came.
+            // `%p_tk_store`: whether the row's chunk goes to memory, `%p_in_kv` (the row's, which its rotation takes after) but
+            // past the narrower gradient.
             body.extend([
                 "selp.b64 %rd_dk_ptr, %rd_dv_ptr, %rd_dk_ptr, %p_values;".into(),
                 format!("selp.u32 %r_q_lim, {}, {}, %p_values;", spec.value_dim, spec.head_dim),
                 "mov.pred %p_m2, %p_acc_kv;".into(),
+                "mov.pred %p_tk_store, %p_in_kv;".into(),
             ]);
             for chunk in 0..wide / 8 {
                 let col_base = chunk * 8;
@@ -1566,7 +1592,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                     body.extend([
                         format!("setp.lt.u32 %p_mask, {col_base}, %r_q_lim;"),
                         "and.pred %p_m2, %p_m2, %p_mask;".into(),
-                        "and.pred %p_in_kv, %p_in_kv, %p_mask;".into(),
+                        "and.pred %p_tk_store, %p_tk_store, %p_mask;".into(),
                     ]);
                 }
                 body.extend((0..8).map(|c| format!("mov.f32 %f_s{c}, 0f00000000;")));
@@ -1580,7 +1606,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 drained = body.len();
                 for c in [0u32, 4] {
                     body.push(format!(
-                        "@%p_in_kv st.global.v4.f32 [%rd_dk_ptr + {}], {};",
+                        "@%p_tk_store st.global.v4.f32 [%rd_dk_ptr + {}], {};",
                         (col_base + c) * 4,
                         lanes_of_four("%f_s", c)
                     ));
@@ -1638,6 +1664,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                         "%p_q_end",
                         "%p_in_q",
                         "%p_in_kv",
+                        "%p_tk_store",
                         "%p_load_q",
                         "%p_mask",
                         "%p_m2",
@@ -1898,16 +1925,18 @@ fn emit_two_row_bwd_p_and_ds_stage(
             }
             if columns {
                 surface::emit_lane_sum(body, "%f_gsum", &[4, 8, 16]);
-                surface::emit_bias_grad_column(body, "%r_kv_tok", "%f_gsum", "%p_lead");
+                if spec.surface.deterministic {
+                    // Kept until the tile's warps add its columns in their order (`emit_ordered_columns`).
+                    body.push(format!("mov.f32 %f_gcol{}, %f_gsum;", g * 2 + col_delta));
+                } else {
+                    surface::emit_bias_grad_column(body, "%r_kv_tok", "%f_gsum", "%p_lead");
+                }
             }
         }
     }
-    if rows {
-        for (slot, q_tok) in [("0", "%r_q_tok"), ("1", "%r_q_tok1")] {
-            let sum = format!("%f_grow{slot}");
-            surface::emit_lane_sum(body, &sum, &[1, 2]);
-            surface::emit_bias_grad_row(body, slot, q_tok, &sum, "%p_lead_row");
-        }
+    // A deterministic call adds them in its turn, with `dQ` (`emit_two_row_bias_rows`).
+    if rows && !spec.surface.deterministic {
+        emit_two_row_bias_rows(body, spec);
     }
     // A delta call adds each row's part of `D` into it (`ptr_dq`), from the row's leading lane.
     if spec.surface.delta {
@@ -2205,7 +2234,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec) ->
         body.push("griddepcontrol.wait;".into());
     }
     body.push("mov.u32 %r_tid, %tid.x;".into());
-    emit_ticket(&mut body, spec);
+    emit_ticket(&mut body, spec, 0);
     body.extend([
         format!("mov.u32 %r_bid_kv_blk, {};", grid_axis(spec, 'x')),
         format!("mul.lo.u32 %r_kv_base, %r_bid_kv_blk, {};", spec.block_kv),
@@ -2365,7 +2394,12 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec) ->
             &dq_reg_list,
             false,
         );
+        // The warpgroup's products are done with `dS` (each waits for its group).
+        emit_ordered_columns(body, spec, "%r_ds_addr", 4, false, "HP");
         emit_turn_wait(body, spec, "HP");
+        if spec.surface.deterministic {
+            emit_two_row_bias_rows(body, spec);
+        }
         emit_two_row_matrix_write(
             body,
             spec,
@@ -2820,7 +2854,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         "mov.u32 %r_zero, 0;".into(),
         "shl.b32 %r_tid16, %r_tid, 4;".into(),
     ]);
-    emit_ticket(&mut body, spec);
+    emit_ticket(&mut body, spec, 0);
     body.extend([
         format!("mov.u32 %r_bid_kv_blk, {};", grid_axis(spec, 'x')),
         format!("mul.lo.u32 %r_kv_base, %r_bid_kv_blk, {};", spec.block_kv),
@@ -3028,7 +3062,12 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             "%f_dq",
             true,
         );
+        // Each warp's products read `dS` until they end, apart from the others'.
+        emit_ordered_columns(body, spec, "%r_ds_addr", threads_per_block / 32, true, "MS");
         emit_turn_wait(body, spec, "MS");
+        if spec.surface.deterministic {
+            emit_two_row_bias_rows(body, spec);
+        }
         emit_two_row_matrix_write(
             body,
             spec,
@@ -3488,6 +3527,102 @@ pub(super) fn build_attention_delta_kernel(
 /// Emits a gated delta call's rows for its thread's query `%r_tok` (`emit_delta_gate_chunk`): the gate's (`%rd_gate_row`),
 /// its gradient's (`%rd_dg_row`), the output gradient through the gate's (`%rd_de_row`) and the ungated output's in `D`'s
 /// place (`%rd_ou_row`); a gate of each head is read here once, its activation and derivative kept.
+/// Emits the adds of a separable bias's query terms of the two rows a thread's lanes share (`%f_grow0`, `%f_grow1`) into its
+/// gradient, from each row's leading lane; a deterministic call runs it in its turn, so that the key tiles add in order.
+/// Emits, where a deterministic call sums its bias's gradient over each key's rows (`Bias::grads_sum_columns`), the adds of
+/// a tile's columns once its products have read `dS` (after a meeting of the CTA's `threads` where `meet_first`, as when
+/// each warp's products finish apart): each of the `warps` warps' sums of the columns its leading lanes hold (`%f_gcol`,
+/// two of each group of eight, `emit_two_row_bwd_p_and_ds_stage`) into a row of the tile of `dS` at `scratch`, and once
+/// the CTA meets, thread `t`'s column summed over the warps in their order and added by it alone. Each word of the
+/// gradient, which one CTA alone adds into, so takes its adds in one order.
+fn emit_ordered_columns(body: &mut Vec<String>, spec: &AttentionCodegenSpec, scratch: &str, warps: u32, meet_first: bool, tag: &str) {
+    if !(spec.surface.deterministic && surface::bias_sums_columns(spec)) {
+        return;
+    }
+    let row_bytes = 4 * spec.block_kv;
+    if meet_first {
+        body.push("bar.sync 0;".into());
+    }
+    body.extend([
+        "shr.u32 %r_gc_w, %r_tid, 5;".into(),
+        format!("mul.lo.u32 %r_gc_at, %r_gc_w, {row_bytes};"),
+        "mad.lo.u32 %r_gc_at, %r_col_lane, 8, %r_gc_at;".into(),
+        format!("add.u32 %r_gc_at, %r_gc_at, {scratch};"),
+    ]);
+    for g in 0..(spec.block_kv / 8).max(2) {
+        for delta in 0..2 {
+            body.push(format!("@%p_lead st.shared.f32 [%r_gc_at + {}], %f_gcol{};", (g * 8 + delta) * 4, g * 2 + delta));
+        }
+    }
+    body.extend([
+        "bar.sync 0;".into(),
+        format!("setp.lt.u32 %p_gc, %r_tid, {};", spec.block_kv),
+        format!("@!%p_gc bra L_GC_DONE_{tag};"),
+        "shl.b32 %r_gc_at, %r_tid, 2;".into(),
+        format!("add.u32 %r_gc_at, %r_gc_at, {scratch};"),
+        "ld.shared.f32 %f_gsum, [%r_gc_at];".into(),
+    ]);
+    for w in 1..warps {
+        body.extend([format!("ld.shared.f32 %f_gshfl, [%r_gc_at + {}];", w * row_bytes), "add.f32 %f_gsum, %f_gsum, %f_gshfl;".into()]);
+    }
+    body.push("add.u32 %r_bias_c, %r_kv_base, %r_tid;".into());
+    surface::emit_bias_grad_column(body, "%r_bias_c", "%f_gsum", "%p_gc");
+    // The next tile writes its `dS` over the sums once every thread has read them.
+    body.extend([format!("L_GC_DONE_{tag}:"), "bar.sync 0;".into()]);
+}
+
+/// Where a Blackwell backward's header (`build_blackwell_tcgen05_attn_bwd_kernel`) holds a tile's sums of each column
+/// (`emit_ordered_row_columns`): past its barriers and the spans' reach, a word a key of the tile.
+const BLACKWELL_COLUMNS_OFF: u32 = 512;
+
+/// Emits the Blackwell form of `emit_ordered_columns`, whose threads hold a row each and whose leading lanes keep the
+/// sum of column `%r_gcol` of each chunk of eight (`surface::emit_bias_grad_columns`, `%f_gcol`): each of the `warps`
+/// warps in turn adds them into the words at byte `at` of shared memory, the first storing them, the CTA meeting after
+/// each; then thread `t` adds column `t` alone, and the CTA meets before the next tile writes the words again.
+fn emit_ordered_row_columns(body: &mut Vec<String>, spec: &AttentionCodegenSpec, at: u32, warps: u32) {
+    if !(spec.surface.deterministic && surface::bias_sums_columns(spec)) {
+        return;
+    }
+    body.extend(["shr.u32 %r_gc_w, %r_tid, 5;".into(), "shl.b32 %r_gc_at, %r_gcol, 2;".into(), "add.u32 %r_gc_at, %r_gc_at, %r_smem32;".into()]);
+    for w in 0..warps {
+        body.extend([format!("setp.eq.u32 %p_gc, %r_gc_w, {w};"), "and.pred %p_gc, %p_gc, %p_lead;".into()]);
+        for chunk in 0..spec.block_kv / 8 {
+            let word = format!("[%r_gc_at + {}]", at + chunk * 32);
+            if w == 0 {
+                body.push(format!("@%p_gc st.shared.f32 {word}, %f_gcol{chunk};"));
+            } else {
+                body.extend([
+                    format!("@%p_gc ld.shared.f32 %f_gshfl, {word};"),
+                    format!("@%p_gc add.f32 %f_gshfl, %f_gshfl, %f_gcol{chunk};"),
+                    format!("@%p_gc st.shared.f32 {word}, %f_gshfl;"),
+                ]);
+            }
+        }
+        body.push("bar.sync 0;".into());
+    }
+    body.extend([
+        format!("setp.lt.u32 %p_gc, %r_tid, {};", spec.block_kv),
+        "shl.b32 %r_gc_at, %r_tid, 2;".into(),
+        "add.u32 %r_gc_at, %r_gc_at, %r_smem32;".into(),
+        "mov.f32 %f_gsum, 0f00000000;".into(),
+        format!("@%p_gc ld.shared.f32 %f_gsum, [%r_gc_at + {at}];"),
+        "add.u32 %r_bias_c, %r_kv_base, %r_tid;".into(),
+    ]);
+    surface::emit_bias_grad_column(body, "%r_bias_c", "%f_gsum", "%p_gc");
+    body.push("bar.sync 0;".into());
+}
+
+fn emit_two_row_bias_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+    if !surface::bias_sums_rows(spec) {
+        return;
+    }
+    for (slot, q_tok) in [("0", "%r_q_tok"), ("1", "%r_q_tok1")] {
+        let sum = format!("%f_grow{slot}");
+        surface::emit_lane_sum(body, &sum, &[1, 2]);
+        surface::emit_bias_grad_row(body, slot, q_tok, &sum, "%p_lead_row");
+    }
+}
+
 fn emit_delta_gate_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec, gate: surface::Gate) {
     let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
     let (dv, width) = (spec.value_dim, if gate.per_head { 1 } else { spec.value_dim });

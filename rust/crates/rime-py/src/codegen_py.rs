@@ -49,9 +49,15 @@ use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::{
     IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts, legalize_nvidia_request,
 };
+use rime_ptx::codegen::recurrence::gates::StepGates;
 use rime_ptx::codegen::recurrence::step::{
-    ConvChannelOrder, RecurrenceStagedStepSpec, StagedReadout, StepGates, emit_recurrence_step_staged_ptx,
+    ConvChannelOrder, RecurrenceStagedStepSpec, StagedReadout, emit_recurrence_step_staged_ptx,
 };
+use rime_ptx::codegen::recurrence::chunk_fwd::{
+    emit_recurrence_chunk_fwd_h_ptx, emit_recurrence_chunk_fwd_o_ptx, emit_recurrence_chunk_fwd_wu_ptx,
+    emit_recurrence_chunk_wu_bwd_ptx,
+};
+use rime_ptx::codegen::recurrence::walk::{ChannelWalkSpec, WalkKind, emit_channel_walk_with_facts};
 use rime_ptx::codegen::recurrence::conv1d::{
     ConvPiece, conv1d_scratch, derive_conv1d_layout, emit_depthwise_conv1d_bwd_sums_ptx_with_facts,
 };
@@ -277,8 +283,8 @@ fn codegen_emit_gemm_ptx<'py>(
     rope_span="leading",
     rope_rows=false,
     prologue_order="norm_rope",
-    query_rope=false,
-    key_rope=false,
+    query_rope=None,
+    key_rope=None,
     keeps_prologued=false,
     deterministic=false,
 ))]
@@ -344,8 +350,8 @@ fn codegen_emit_attention_ptx<'py>(
     rope_span: &str,
     rope_rows: bool,
     prologue_order: &str,
-    query_rope: bool,
-    key_rope: bool,
+    query_rope: Option<bool>,
+    key_rope: Option<bool>,
     keeps_prologued: bool,
     deterministic: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -461,7 +467,27 @@ fn codegen_emit_attention_ptx<'py>(
         "rope_norm" => true,
         other => return Err(val_err(format!("unknown attention prologue_order {other:?}"))),
     };
-    let surface = if direction == "forward" || direction == "fwd" {
+    // As `rime.attention` reads them (`stage4_families::parse_attention_edges`): a rope turns the queries, and a backward's
+    // keys too, unless told otherwise; a forward takes its keys prologued, and a backward its queries.
+    let forward = direction == "forward" || direction == "fwd";
+    let query_rope = query_rope.unwrap_or(rotation.is_some());
+    let key_rope = key_rope.unwrap_or(rotation.is_some() && !forward);
+    if rotation.is_none() && (query_rope || key_rope) {
+        return Err(val_err("query_rope and key_rope describe rope"));
+    }
+    if forward && key_rope {
+        return Err(val_err("a forward takes its keys prologued: the caller normalizes and rotates them"));
+    }
+    if !forward && (query_norm_eps.is_some() || keeps_prologued) {
+        return Err(val_err("a backward takes the prologued queries; the norm's pullback is the caller's"));
+    }
+    if forward && keeps_prologued && query_norm_eps.is_none() && !query_rope {
+        return Err(val_err("keeps_prologued keeps the queries' prologue: set query_norm_eps or a rope that turns the queries"));
+    }
+    if gate.is_none() && (output_scale != 1.0 || keeps_ungated) {
+        return Err(val_err("output_scale and keeps_ungated describe a gate: set gate"));
+    }
+    let surface = if forward {
         let query = query_norm_eps.is_some() || query_rope;
         AttentionSurface {
             query_prologue: query.then_some(QueryPrologue {
@@ -2602,9 +2628,8 @@ fn codegen_emit_flash_decode_ptx<'py>(
     };
     let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(|e| val_err(format!("{e:?}")))?;
     let generated = if merge {
-        // The merge of the split this request plans, its splits' and the sinks' that a split leaves to it.
-        let split = AttentionPlanRequest { kind: AttentionScheduleKind::DecodeSplitKv, ..spec.req };
-        let splits = derive_attention_plan(split, facts).map_err(|e| val_err(format!("{e:?}")))?.kv_splits;
+        // `derive_attention_plan` plans `DecodeMerge` from the sink-free split count and validates merge limits.
+        let splits = derive_attention_plan(spec.req, facts).map_err(|e| val_err(format!("{e:?}")))?.kv_splits;
         emit_decode_merge_ptx(DecodeMergeSpec {
             target_sm: spec.target_sm,
             io_dtype: io,
@@ -3316,6 +3341,83 @@ fn codegen_emit_depthwise_conv1d_bwd_ptx<'py>(
     Ok(d)
 }
 
+/// Emits a channel walk's launches through its scratch: the diagonal recurrence `h_t = exp(g_t) h_{t-1} + x_t`
+/// (HGRN's, RG-LRU's and MinGRU's carry), its forward (`x`, `g [B, T, C / gate_group]`, `state [B, C]` fp32 and
+/// the optional `starts [B, T]` S32 to `y`, `final` and each span's entering state) or its `backward` (with the
+/// forward's entering states in the state's place, `dy` and `dfinal`, to `dx`, `dg` and `dstate`); `launches`,
+/// each its stage (`summary`, `join` or `walk`), kernel and composite bindings; `scratch`, its buffers' bytes;
+/// `layout`, its programs (`tokens`, the span the composites' `span_tokens` names).
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    batch,
+    seq_len,
+    channels,
+    *,
+    io_dtype="bf16",
+    gate_dtype=None,
+    gate_group=1,
+    has_starts=false,
+    backward=false,
+    uses_pdl=false,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_diagonal_scan_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    batch: u32,
+    seq_len: u32,
+    channels: u32,
+    io_dtype: &str,
+    gate_dtype: Option<&str>,
+    gate_group: u32,
+    has_starts: bool,
+    backward: bool,
+    uses_pdl: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let io = parse_io_dtype(io_dtype)?;
+    let spec = ChannelWalkSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        kind: WalkKind::Diagonal,
+        io_dtype: io,
+        gate_dtype: gate_dtype.map_or(Ok(io), parse_io_dtype)?,
+        gate_group,
+        batch,
+        seq_len,
+        channels,
+        has_starts,
+        uses_pdl,
+    };
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let walk = emit_channel_walk_with_facts(spec, facts, backward).map_err(|err| emit_err("diagonal scan", err))?;
+    let launches = PyList::empty(py);
+    for launch in &walk.launches {
+        let d = PyDict::new(py);
+        d.set_item("stage", format!("{:?}", launch.stage).to_lowercase())?;
+        d.set_item("kernel", kernel_to_py(py, &launch.kernel)?)?;
+        d.set_item("operands", launch.operands.clone())?;
+        d.set_item("results", launch.results.clone())?;
+        d.set_item("scratch", launch.scratch.clone())?;
+        launches.append(d)?;
+    }
+    let d = PyDict::new(py);
+    d.set_item("launches", launches)?;
+    d.set_item("scratch", walk.scratch.buffers())?;
+    let layout = PyDict::new(py);
+    for (name, value) in [
+        ("threads", walk.layout.threads),
+        ("vec", walk.layout.vec),
+        ("blocks", walk.layout.blocks),
+        ("tokens", walk.layout.tokens),
+        ("spans", walk.layout.spans),
+        ("turn", walk.layout.turn),
+    ] {
+        layout.set_item(name, value)?;
+    }
+    d.set_item("layout", layout)?;
+    Ok(d)
+}
+
 /// Emits forked/checkpointed state-pool single-step recurrent decode (`RecurrentStepPool`) with
 /// `src_slots`/`dst_slots` slot indirection and coalesced `LDG.E.128` state accesses.
 #[pyfunction]
@@ -3461,6 +3563,88 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
         emit_recurrence_chunk_bwd_dq_dh_ptx(spec)
     }
     .map_err(|err| emit_err("recurrence chunk_bwd", err))?;
+    kernel_to_py(py, &generated)
+}
+
+/// Emits a delta rule's chunked launch (`stage="wu"` the WY form, `"h"` the states with `V_new`, `"o"` the output,
+/// `"wu_bwd"` the WY form's backward): its kernel, planned as `rime.recurrence_chunk_{stage}` plans it.
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    batch,
+    seq_len,
+    num_heads,
+    key_dim,
+    value_dim,
+    *,
+    stage="wu",
+    io_dtype="bf16",
+    decay="per_head",
+    has_state_in=false,
+    has_state_out=false,
+    accurate=false,
+    uses_pdl=false,
+    requested_chunk_size=0,
+    requested_value_block=0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    batch: u32,
+    seq_len: u32,
+    num_heads: u32,
+    key_dim: u32,
+    value_dim: u32,
+    stage: &str,
+    io_dtype: &str,
+    decay: &str,
+    has_state_in: bool,
+    has_state_out: bool,
+    accurate: bool,
+    uses_pdl: bool,
+    requested_chunk_size: u32,
+    requested_value_block: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let io = parse_io_dtype(io_dtype)?;
+    let kind = match stage {
+        "wu" | "wu_bwd" => RecurrenceKernelKind::ChunkIntra,
+        "h" => RecurrenceKernelKind::ChunkState,
+        "o" => RecurrenceKernelKind::ChunkOutput,
+        other => return Err(val_err(format!("unknown chunked forward stage {other:?}"))),
+    };
+    let spec = ChunkRecurrenceBwdSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        io_dtype: io,
+        req: RecurrencePlanRequest {
+            kind,
+            dtype: io.to_mma_dtype(),
+            decay: parse_decay_kind_str(decay)?,
+            delta_rule: true,
+            batch,
+            seq_len,
+            num_heads,
+            key_dim,
+            value_dim,
+            conv_width: 0,
+            has_skip: false,
+            has_state_in,
+            has_state_out,
+            has_silu: false,
+            has_bias: false,
+            accurate,
+            uses_pdl,
+            requested_chunk_size,
+            requested_value_block,
+        },
+    };
+    let generated = match stage {
+        "h" => emit_recurrence_chunk_fwd_h_ptx(spec),
+        "o" => emit_recurrence_chunk_fwd_o_ptx(spec),
+        "wu_bwd" => emit_recurrence_chunk_wu_bwd_ptx(spec),
+        _ => emit_recurrence_chunk_fwd_wu_ptx(spec),
+    }
+    .map_err(|err| emit_err("recurrence chunk_fwd", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -4145,8 +4329,10 @@ pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(codegen_emit_recurrence_step_staged_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_recurrence_step_pool_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_recurrence_chunk_bwd_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_recurrence_chunk_fwd_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_depthwise_conv1d_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_depthwise_conv1d_bwd_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_diagonal_scan_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_reduction_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_row_launch, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_row_norm_ptx, m)?)?;
