@@ -26,7 +26,7 @@ use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::prefetch::{Copies, StepRing, emit_shared_ring, insert_tmem_free, with_ring_registers};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::recurrence::chunk_bwd::{
-    ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, READOUT_PRED, READOUT_U32, SLICE, SmemAccumMode, Tail,
+    ChunkRecurrenceBwdSpec, ChunkSlots, READOUT_PRED, READOUT_U32, SLICE, SmemAccumMode, Tail,
     decay_tag, emit_copy_rows, emit_core_matrix_addr, emit_drain_tc_to_smem_f32, emit_load_global_ptr,
     emit_non_bw_lane_setup, emit_pack_f32_to_16, emit_query_exponent, emit_readout_mask, emit_rec_bwd_tc_mma_ss,
     emit_unpack_16_to_f32, slice_byte_offset,
@@ -2809,6 +2809,9 @@ mod tests {
     use super::*;
     use crate::codegen::machine::launch::{
         ParamVal, bf16_bytes, f32_bytes, read_bf16s, read_f32s, run_ptx_grid, run_ptx_grid_3d,
+    };
+    use crate::codegen::recurrence::chunk_bwd::{
+        ChunkReadout, emit_recurrence_chunk_bwd_dq_dh_ptx, emit_recurrence_chunk_bwd_wy_key_ptx,
     };
     use crate::codegen::reduction::ReductionIoDType;
 
