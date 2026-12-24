@@ -19,12 +19,14 @@ use crate::codegen::attention::plan::{
     AttentionLaunchPlan, AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind,
     blackwell_prefill_consumers, derive_attention_plan,
 };
+use crate::codegen::gemm::epilogue::derive_gemm_plan_for_layout;
 use crate::codegen::gemm::plan::{
-    GemmKernelKind, GemmLaunchPlan, GemmPlanError, GemmPlanRequest, derive_gemm_plan,
+    GemmKernelKind, GemmLaunchPlan, GemmPlanError, GemmPlanRequest, GemmReads,
 };
 use crate::codegen::ir::MmaDType;
 use crate::codegen::legalize::{IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
+use crate::codegen::tma::SwizzleMode;
 use crate::codegen::rows::plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GatherRowKind,
     GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesSpec, ROW_CONTROL_REGISTERS,
@@ -218,38 +220,74 @@ pub fn gemm_plan_rank_key(
     ranked(facts, "gemm", work, launch).map(Some).map_err(GemmPlanError::Legalize)
 }
 
-/// `req` with the tile whose plan has the lowest rank key, of those the planner allows. Sides that `req` states stay, and
-/// at the same rank key so does the planner's own tile, which is also the answer for kinds that have no price. The
-/// planner's error stands only where no tile is legal.
-pub fn cheapest_gemm_request(
+/// `req` with the tile whose plan has the lowest CM02 rank key among legal plans accepted by
+/// `derive_gemm_plan_for_layout` and `admit`. Sides that `req` states stay, and at the same rank
+/// key so does the planner's own tile (also returned directly when all three tile sides are pinned
+/// or when the kind has no CM02 price). The planner's error stands only where no legal tile exists.
+pub fn cheapest_gemm_request_for_layout(
     req: GemmPlanRequest,
     facts: &NvidiaTargetFacts,
-) -> Result<GemmPlanRequest, GemmPlanError> {
-    let own = derive_gemm_plan(req, *facts);
+    b_layout: (bool, u8),
+    reads: GemmReads,
+    admit: impl Fn(&GemmLaunchPlan, Option<SwizzleMode>) -> bool,
+) -> Result<(GemmPlanRequest, GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
+    let own = derive_gemm_plan_for_layout(req, *facts, b_layout, reads);
     let mut least = match &own {
-        Ok(plan) => match gemm_plan_rank_key(&req, plan, facts)? {
-            Some(key) => key,
-            None => return Ok(req),
-        },
-        Err(_) => f64::INFINITY,
+        Ok((plan, swz)) => {
+            if !admit(plan, *swz) {
+                f64::INFINITY
+            } else {
+                match gemm_plan_rank_key(&req, plan, facts)? {
+                    Some(key) => {
+                        if req.requested_tile_m > 0
+                            && req.requested_tile_n > 0
+                            && req.requested_tile_k > 0
+                        {
+                            return Ok((req, *plan, *swz));
+                        }
+                        key
+                    }
+                    None => return Ok((req, *plan, *swz)),
+                }
+            }
+        }
+        Err(err) => {
+            if req.kind != GemmKernelKind::Dense {
+                return Err(*err);
+            }
+            f64::INFINITY
+        }
     };
-    // Every side the planner could take: a multiple of the finest step an instruction takes along it (8 rows or columns,
-    // and along K the dtype's least step of K on any family), with an accumulator no larger than a CTA's registers (tensor
-    // memory holds as many words) and a stage within its shared memory. A CTA stages at least half of each side: a pair
-    // splits both, and Hopper's ping-pong stages the rows of one warpgroup.
+
     let dtype = req.dtype;
-    let step_k = dtype.tcgen05_k().min(dtype.wgmma_k()).min(dtype.mma_sync_k());
+    let (m_default, n_step, n_cap, area_cap, step_k): (&[u32], u32, u32, u64, u32) =
+        match facts.family {
+            NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+                (&[64, 128, 256], 8, 256, 256 * 256, dtype.tcgen05_k())
+            }
+            NvidiaIsaFamily::HopperWgmmaTma => (&[64, 128], 8, 256, 128 * 256, dtype.wgmma_k()),
+            NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
+                (&[32, 64, 96, 128, 160, 192], 16, 256, 192 * 128, dtype.mma_sync_k())
+            }
+        };
+    let m_pinned = [req.requested_tile_m];
+    let m_sides: &[u32] = if req.requested_tile_m > 0 { &m_pinned } else { m_default };
     let sides = |asked: u32, step: u32, most: u64| {
-        let (from, to, step) = if asked > 0 { (asked, asked, 1) } else { (step, most.min(u32::MAX.into()) as u32, step) };
+        let (from, to, step) = if asked > 0 {
+            (asked, asked, 1)
+        } else {
+            (step, most.min(u32::MAX.into()) as u32, step)
+        };
         (from..=to).step_by(step as usize)
     };
-    let registers = u64::from(facts.block_registers);
     let deepest = |tile_m: u32, tile_n: u32| {
-        u64::from(facts.max_smem_bytes) * 16 / ((u64::from(tile_m) + u64::from(tile_n)) * u64::from(dtype.element_bits()))
+        u64::from(facts.max_smem_bytes) * 16
+            / ((u64::from(tile_m) + u64::from(tile_n)) * u64::from(dtype.element_bits()))
     };
-    let mut best = own.map(|_| req);
-    for tile_m in sides(req.requested_tile_m, 8, registers / 8) {
-        for tile_n in sides(req.requested_tile_n, 8, registers / u64::from(tile_m)) {
+    let mut best = own.map(|(plan, swz)| (req, plan, swz));
+    for &tile_m in m_sides {
+        let max_n = u64::from(n_cap).min(area_cap / u64::from(tile_m.max(1)));
+        for tile_n in sides(req.requested_tile_n, n_step, max_n) {
             for tile_k in sides(req.requested_tile_k, step_k, deepest(tile_m, tile_n)) {
                 let asked = GemmPlanRequest {
                     requested_tile_m: tile_m,
@@ -257,15 +295,32 @@ pub fn cheapest_gemm_request(
                     requested_tile_k: tile_k,
                     ..req
                 };
-                let Ok(plan) = derive_gemm_plan(asked, *facts) else { continue };
+                let Ok((plan, swz)) = derive_gemm_plan_for_layout(asked, *facts, b_layout, reads)
+                else {
+                    continue;
+                };
+                if !admit(&plan, swz) {
+                    continue;
+                }
                 let key = gemm_plan_rank_key(&asked, &plan, facts)?;
                 if let Some(key) = key.filter(|key| *key < least) {
-                    (least, best) = (key, Ok(asked));
+                    (least, best) = (key, Ok((asked, plan, swz)));
                 }
             }
         }
     }
     best
+}
+
+/// `req` with the tile whose plan has the lowest rank key, of those the planner allows. Sides that `req` states stay, and
+/// at the same rank key so does the planner's own tile, which is also the answer for kinds that have no price. The
+/// planner's error stands only where no tile is legal.
+pub fn cheapest_gemm_request(
+    req: GemmPlanRequest,
+    facts: &NvidiaTargetFacts,
+) -> Result<GemmPlanRequest, GemmPlanError> {
+    cheapest_gemm_request_for_layout(req, facts, (false, 1), GemmReads::NONE, |_, _| true)
+        .map(|(asked, _, _)| asked)
 }
 
 /// The tiles of keys each tile of `block_q` queries of a prefill forward walks, as its kernel bounds them: all keys, those
@@ -1240,6 +1295,31 @@ mod tests {
         };
         assert!(derive_gemm_plan(paired, b200).is_err());
         assert!(price(cheapest_gemm_request(paired, &b200).unwrap(), b200).is_finite());
+    }
+
+    #[test]
+    fn production_dense_gemm_planner_uses_cm02_ranker() {
+        use crate::codegen::gemm::{Stage4GemmSpec, plan_stage4_gemm_with_facts};
+        for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm103a] {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            for (m, n, k) in [(300, 1000, 256), (1024, 1024, 64), (128, 4096, 4096)] {
+                let req = request(m, n, k);
+                let expected_req = cheapest_gemm_request(req, &facts).unwrap();
+                let expected = derive_gemm_plan(expected_req, facts).unwrap();
+                let spec = Stage4GemmSpec::new(sm, req);
+                let planned = plan_stage4_gemm_with_facts(spec, facts).unwrap();
+                let got = planned.launch_plan.unwrap();
+                assert_eq!(
+                    (got.tile_m, got.tile_n, got.tile_k),
+                    (expected.tile_m, expected.tile_n, expected.tile_k),
+                    "{sm:?} {m}x{n}x{k}: production planner must match CM02 cheapest tile"
+                );
+            }
+            // Explicit caller tile pin stays honored in production.
+            let pinned = GemmPlanRequest { requested_tile_n: 64, ..request(1024, 1024, 256) };
+            let planned = plan_stage4_gemm_with_facts(Stage4GemmSpec::new(sm, pinned), facts).unwrap();
+            assert_eq!(planned.launch_plan.unwrap().tile_n, 64);
+        }
     }
 
     fn prefill(seq: u32, head_dim: u32, mask: AttentionMask) -> AttentionPlanRequest {
