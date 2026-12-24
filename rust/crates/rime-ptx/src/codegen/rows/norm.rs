@@ -822,7 +822,7 @@ fn build_norm_fwd_abi(spec: RowNormSpec, plan: RowLaunchPlan) -> FormalKernelAbi
     let wb_spec = if spec.weight_period == 1 {
         FormalBufferSpec { dtype_mask: io_mask, rank: Some(1), dims: [eq_c, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) }
     } else {
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [DimConstraint::Fixed(spec.weight_period), eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) }
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [DimConstraint::Fixed(spec.weight_period.into()), eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) }
     };
     if spec.has_weight {
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
@@ -1528,7 +1528,7 @@ fn build_norm_bwd_abi_and_params(
         arg_specs.push(if spec.weight_period == 1 {
             FormalBufferSpec { dtype_mask: io_mask, rank: Some(1), dims: [eq_c, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) }
         } else {
-            FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [DimConstraint::Fixed(spec.weight_period), eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) }
+            FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [DimConstraint::Fixed(spec.weight_period.into()), eq_c, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) }
         });
     }
     if is_gated {

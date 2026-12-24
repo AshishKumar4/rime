@@ -298,11 +298,11 @@ impl Part {
     fn buffer(self, spec: &ChannelWalkSpec, layout: &WalkLayout) -> FormalBufferSpec {
         let d_any = DimConstraint::AnyPos;
         let (rows, tokens, channels) =
-            (DimConstraint::Fixed(spec.batch), DimConstraint::Fixed(spec.seq_len), DimConstraint::Fixed(spec.channels));
+            (DimConstraint::Fixed(spec.batch.into()), DimConstraint::Fixed(spec.seq_len.into()), DimConstraint::Fixed(spec.channels.into()));
         let tokened = |dtype: ReductionIoDType, width: u32| FormalBufferSpec {
             dtype_mask: dtype_bit(io_to_buffer_dtype(dtype)),
             rank: Some(3),
-            dims: [rows, tokens, DimConstraint::Fixed(width), d_any, d_any],
+            dims: [rows, tokens, DimConstraint::Fixed(width.into()), d_any, d_any],
             same_dtype_as_arg: None,
         };
         let row = FormalBufferSpec {
@@ -319,7 +319,7 @@ impl Part {
             Part::Entering => FormalBufferSpec {
                 dtype_mask: dtype_bit(BufferDType::F32),
                 rank: Some(3),
-                dims: [rows, DimConstraint::Fixed(layout.spans), channels, d_any, d_any],
+                dims: [rows, DimConstraint::Fixed(layout.spans.into()), channels, d_any, d_any],
                 same_dtype_as_arg: None,
             },
             Part::Starts => FormalBufferSpec {

@@ -258,9 +258,9 @@ fn plan_recurrence_step_core(
         PtxParam { name: "p_v".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
     ];
     let mut arg_specs = vec![
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [d_any, DimConstraint::Fixed(heads), DimConstraint::Fixed(dk), d_any, d_any], same_dtype_as_arg: None },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [d_any, DimConstraint::Fixed(heads.into()), DimConstraint::Fixed(dk.into()), d_any, d_any], same_dtype_as_arg: None },
         FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_b, eq_h, eq_dk, d_any, d_any], same_dtype_as_arg: Some(0) },
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_b, eq_h, DimConstraint::Fixed(dv), d_any, d_any], same_dtype_as_arg: Some(0) },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_b, eq_h, DimConstraint::Fixed(dv.into()), d_any, d_any], same_dtype_as_arg: Some(0) },
     ];
     let mut param_roles = vec![
         FormalParamRole::DeviceArg(0),
@@ -1217,11 +1217,11 @@ pub fn plan_recurrence_bwd_with_facts(
         PtxParam { name: "p_h_states".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
     ];
     let mut arg_specs = vec![
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [DimConstraint::MultipleOf(heads), d_any, DimConstraint::Fixed(dk), d_any, d_any], same_dtype_as_arg: None },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [DimConstraint::MultipleOf(heads), d_any, DimConstraint::Fixed(dk.into()), d_any, d_any], same_dtype_as_arg: None },
         FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any, d_any], same_dtype_as_arg: Some(0) },
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, DimConstraint::Fixed(dv), d_any, d_any], same_dtype_as_arg: Some(0) },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, DimConstraint::Fixed(dv.into()), d_any, d_any], same_dtype_as_arg: Some(0) },
         FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dv, d_any, d_any], same_dtype_as_arg: Some(0) },
-        FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [eq_bh, eq_t, DimConstraint::Fixed(state_elems), d_any, d_any], same_dtype_as_arg: None },
+        FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [eq_bh, eq_t, DimConstraint::Fixed(state_elems.into()), d_any, d_any], same_dtype_as_arg: None },
     ];
     let mut param_roles = vec![
         FormalParamRole::DeviceArg(0),
@@ -1238,7 +1238,7 @@ pub fn plan_recurrence_bwd_with_facts(
         dh_final_arg_idx = Some(idx);
         params.push(PtxParam { name: "p_dh_final".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(idx));
-        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_bh, DimConstraint::Fixed(state_elems), d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
+        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_bh, DimConstraint::Fixed(state_elems.into()), d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
 
@@ -1266,7 +1266,7 @@ pub fn plan_recurrence_bwd_with_facts(
     if req.has_skip {
         params.push(PtxParam { name: "p_skip".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [DimConstraint::Fixed(heads), d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
+        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [DimConstraint::Fixed(heads.into()), d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
 
@@ -1274,7 +1274,7 @@ pub fn plan_recurrence_bwd_with_facts(
         FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any, d_any], same_dtype_as_arg: Some(0) },
         FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any, d_any], same_dtype_as_arg: Some(0) },
         FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dv, d_any, d_any], same_dtype_as_arg: Some(0) },
-        FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_bh, DimConstraint::Fixed(state_elems), d_any, d_any, d_any], same_dtype_as_arg: None },
+        FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_bh, DimConstraint::Fixed(state_elems.into()), d_any, d_any, d_any], same_dtype_as_arg: None },
     ];
     params.extend([
         PtxParam { name: "p_dq".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
@@ -2526,7 +2526,7 @@ fn plan_recurrence_step_staged_internal(
         arg_specs.push(FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(3),
-            dims: [d_any, d_any, DimConstraint::Fixed(total_conv_c), d_any, d_any],
+            dims: [d_any, d_any, DimConstraint::Fixed(total_conv_c.into()), d_any, d_any],
             same_dtype_as_arg: None,
         });
         scalar_rules.push(ScalarParamRule::Any);
@@ -2536,7 +2536,7 @@ fn plan_recurrence_step_staged_internal(
         arg_specs.push(FormalBufferSpec {
             dtype_mask: hist_mask,
             rank: Some(3),
-            dims: [eq_b, DimConstraint::Fixed(hist_len), DimConstraint::Fixed(total_conv_c), d_any, d_any],
+            dims: [eq_b, DimConstraint::Fixed(hist_len.into()), DimConstraint::Fixed(total_conv_c.into()), d_any, d_any],
             same_dtype_as_arg: None,
         });
         scalar_rules.push(ScalarParamRule::Any);
@@ -2546,7 +2546,7 @@ fn plan_recurrence_step_staged_internal(
         arg_specs.push(FormalBufferSpec {
             dtype_mask: taps_mask,
             rank: Some(2),
-            dims: [DimConstraint::Fixed(total_conv_c), DimConstraint::Fixed(req.conv_width), d_any, d_any, d_any],
+            dims: [DimConstraint::Fixed(total_conv_c.into()), DimConstraint::Fixed(req.conv_width.into()), d_any, d_any, d_any],
             same_dtype_as_arg: None,
         });
         scalar_rules.push(ScalarParamRule::Any);
@@ -2557,7 +2557,7 @@ fn plan_recurrence_step_staged_internal(
             arg_specs.push(FormalBufferSpec {
                 dtype_mask: cbias_mask,
                 rank: Some(1),
-                dims: [DimConstraint::Fixed(total_conv_c), d_any, d_any, d_any, d_any],
+                dims: [DimConstraint::Fixed(total_conv_c.into()), d_any, d_any, d_any, d_any],
                 same_dtype_as_arg: None,
             });
             scalar_rules.push(ScalarParamRule::Any);
@@ -2569,7 +2569,7 @@ fn plan_recurrence_step_staged_internal(
         arg_specs.push(FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(4),
-            dims: [d_any, d_any, DimConstraint::Fixed(hk), DimConstraint::Fixed(dk), d_any],
+            dims: [d_any, d_any, DimConstraint::Fixed(hk.into()), DimConstraint::Fixed(dk.into()), d_any],
             same_dtype_as_arg: None,
         });
         scalar_rules.push(ScalarParamRule::Any);
@@ -2579,7 +2579,7 @@ fn plan_recurrence_step_staged_internal(
         arg_specs.push(FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(4),
-            dims: [eq_b, eq_s, DimConstraint::Fixed(hk), DimConstraint::Fixed(dk), d_any],
+            dims: [eq_b, eq_s, DimConstraint::Fixed(hk.into()), DimConstraint::Fixed(dk.into()), d_any],
             same_dtype_as_arg: Some(0),
         });
         scalar_rules.push(ScalarParamRule::Any);
@@ -2589,7 +2589,7 @@ fn plan_recurrence_step_staged_internal(
         arg_specs.push(FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(4),
-            dims: [eq_b, eq_s, DimConstraint::Fixed(hv), DimConstraint::Fixed(dv), d_any],
+            dims: [eq_b, eq_s, DimConstraint::Fixed(hv.into()), DimConstraint::Fixed(dv.into()), d_any],
             same_dtype_as_arg: Some(0),
         });
         scalar_rules.push(ScalarParamRule::Any);
@@ -2602,7 +2602,7 @@ fn plan_recurrence_step_staged_internal(
     arg_specs.push(FormalBufferSpec {
         dtype_mask: st_mask,
         rank: Some(4),
-        dims: [eq_b, DimConstraint::Fixed(hv), DimConstraint::Fixed(dk), DimConstraint::Fixed(dv), d_any],
+        dims: [eq_b, DimConstraint::Fixed(hv.into()), DimConstraint::Fixed(dk.into()), DimConstraint::Fixed(dv.into()), d_any],
         same_dtype_as_arg: None,
     });
     scalar_rules.push(ScalarParamRule::Any);
@@ -2618,13 +2618,13 @@ fn plan_recurrence_step_staged_internal(
     let tokened = |mask: u16, vector: bool| FormalBufferSpec {
         dtype_mask: mask,
         rank: Some(if vector { 4 } else { 3 }),
-        dims: [eq_b, eq_s, DimConstraint::Fixed(hv), if vector { DimConstraint::Fixed(dk) } else { d_any }, d_any],
+        dims: [eq_b, eq_s, DimConstraint::Fixed(hv.into()), if vector { DimConstraint::Fixed(dk.into()) } else { d_any }, d_any],
         same_dtype_as_arg: None,
     };
     let headed = |vector: bool| FormalBufferSpec {
         dtype_mask: f32_mask,
         rank: Some(if vector { 2 } else { 1 }),
-        dims: [DimConstraint::Fixed(hv), if vector { DimConstraint::Fixed(dk) } else { d_any }, d_any, d_any, d_any],
+        dims: [DimConstraint::Fixed(hv.into()), if vector { DimConstraint::Fixed(dk.into()) } else { d_any }, d_any, d_any, d_any],
         same_dtype_as_arg: None,
     };
     let vector = matches!(req.decay, DecayKind::PerKeyDim);
@@ -2664,7 +2664,7 @@ fn plan_recurrence_step_staged_internal(
         arg_specs.push(FormalBufferSpec {
             dtype_mask: f32_mask,
             rank: Some(1),
-            dims: [DimConstraint::Fixed(hv), d_any, d_any, d_any, d_any],
+            dims: [DimConstraint::Fixed(hv.into()), d_any, d_any, d_any, d_any],
             same_dtype_as_arg: None,
         });
         scalar_rules.push(ScalarParamRule::Any);
@@ -2675,7 +2675,7 @@ fn plan_recurrence_step_staged_internal(
         arg_specs.push(FormalBufferSpec {
             dtype_mask: f32_mask,
             rank: Some(2),
-            dims: [DimConstraint::Fixed(hv), DimConstraint::Fixed(dk), d_any, d_any, d_any],
+            dims: [DimConstraint::Fixed(hv.into()), DimConstraint::Fixed(dk.into()), d_any, d_any, d_any],
             same_dtype_as_arg: None,
         });
         scalar_rules.push(ScalarParamRule::Any);
@@ -2697,7 +2697,7 @@ fn plan_recurrence_step_staged_internal(
         arg_specs.push(FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(4),
-            dims: [eq_b, eq_s, DimConstraint::Fixed(hv), DimConstraint::Fixed(dv), d_any],
+            dims: [eq_b, eq_s, DimConstraint::Fixed(hv.into()), DimConstraint::Fixed(dv.into()), d_any],
             same_dtype_as_arg: Some(0),
         });
         scalar_rules.push(ScalarParamRule::Any);
@@ -2707,7 +2707,7 @@ fn plan_recurrence_step_staged_internal(
         arg_specs.push(FormalBufferSpec {
             dtype_mask: ow_mask,
             rank: Some(1),
-            dims: [DimConstraint::Fixed(dv), d_any, d_any, d_any, d_any],
+            dims: [DimConstraint::Fixed(dv.into()), d_any, d_any, d_any, d_any],
             same_dtype_as_arg: None,
         });
         scalar_rules.push(ScalarParamRule::Any);
@@ -2720,7 +2720,7 @@ fn plan_recurrence_step_staged_internal(
         let out_spec = FormalBufferSpec {
             dtype_mask: dtype_bit(io_to_buffer_dtype(spec.out_dtype)),
             rank: Some(4),
-            dims: [eq_b, eq_s, DimConstraint::Fixed(hv), DimConstraint::Fixed(dv), d_any],
+            dims: [eq_b, eq_s, DimConstraint::Fixed(hv.into()), DimConstraint::Fixed(dv.into()), d_any],
             same_dtype_as_arg: None,
         };
         rets.push(("p_out", out_spec));
@@ -2729,14 +2729,14 @@ fn plan_recurrence_step_staged_internal(
         FormalBufferSpec {
             dtype_mask: st_mask,
             rank: Some(4),
-            dims: [eq_b, DimConstraint::Fixed(hv), DimConstraint::Fixed(dk), DimConstraint::Fixed(dv), d_any],
+            dims: [eq_b, DimConstraint::Fixed(hv.into()), DimConstraint::Fixed(dk.into()), DimConstraint::Fixed(dv.into()), d_any],
             same_dtype_as_arg: None,
         }
     } else {
         FormalBufferSpec {
             dtype_mask: st_mask,
             rank: Some(5),
-            dims: [eq_s, eq_b, DimConstraint::Fixed(hv), DimConstraint::Fixed(dk), DimConstraint::Fixed(dv)],
+            dims: [eq_s, eq_b, DimConstraint::Fixed(hv.into()), DimConstraint::Fixed(dk.into()), DimConstraint::Fixed(dv.into())],
             same_dtype_as_arg: None,
         }
     };
@@ -2746,14 +2746,14 @@ fn plan_recurrence_step_staged_internal(
             FormalBufferSpec {
                 dtype_mask: hist_mask,
                 rank: Some(3),
-                dims: [eq_b, DimConstraint::Fixed(hist_len), DimConstraint::Fixed(total_conv_c), d_any, d_any],
+                dims: [eq_b, DimConstraint::Fixed(hist_len.into()), DimConstraint::Fixed(total_conv_c.into()), d_any, d_any],
                 same_dtype_as_arg: None,
             }
         } else {
             FormalBufferSpec {
                 dtype_mask: hist_mask,
                 rank: Some(4),
-                dims: [eq_s, eq_b, DimConstraint::Fixed(hist_len), DimConstraint::Fixed(total_conv_c), d_any],
+                dims: [eq_s, eq_b, DimConstraint::Fixed(hist_len.into()), DimConstraint::Fixed(total_conv_c.into()), d_any],
                 same_dtype_as_arg: None,
             }
         };

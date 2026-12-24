@@ -34,7 +34,7 @@ pub(super) const EQ_NC: DimConstraint = DimConstraint::CeilDivArgDim { arg: 0, d
 pub(super) const fn chunk_dim(spec: ChunkRecurrenceBwdSpec) -> DimConstraint {
     match spec.requested_chunks {
         0 => EQ_NC,
-        chunks => DimConstraint::Fixed(chunks),
+        chunks => DimConstraint::Fixed(chunks as u64),
     }
 }
 
@@ -385,7 +385,7 @@ pub(super) fn token_operand(io: u16, heads: u32, width: u32) -> FormalBufferSpec
 /// gradients.
 pub(super) fn token_vector(heads: u32) -> FormalBufferSpec {
     let any = DimConstraint::AnyPos;
-    let dims = [EQ_B, EQ_T, DimConstraint::Fixed(heads), any, any];
+    let dims = [EQ_B, EQ_T, DimConstraint::Fixed(heads.into()), any, any];
     FormalBufferSpec { dtype_mask: dtype_bit(BufferDType::F32), rank: Some(3), dims, same_dtype_as_arg: None }
 }
 
