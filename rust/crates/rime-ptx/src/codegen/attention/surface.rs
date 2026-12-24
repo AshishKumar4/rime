@@ -302,6 +302,11 @@ pub struct AttentionSurface {
     /// every run, from two operands of zeros after `dQ`'s: a turn each head and query tile (`i32 [B, Hq, Sq]`) and the
     /// ticket (`i32 [1]`) its CTAs draw their tiles by.
     pub deterministic: bool,
+    /// The call's products at the highest precision (JAX's `Precision.HIGHEST`): fp32 operands, which tensor cores multiply
+    /// as TF32, each split into its leading TF32 part and the rest (`hi + lo`), whose three products `lo·hi`, `hi·lo` and
+    /// `hi·hi` keep an fp32 product but its `lo·lo` term (`emit_split_products`). Of 16- and 8-bit operands every
+    /// product is exact already.
+    pub highest: bool,
 }
 
 impl Default for AttentionSurface {
@@ -329,6 +334,7 @@ impl Default for AttentionSurface {
             query_prologue: None,
             rope_pullback: None,
             deterministic: false,
+            highest: false,
         }
     }
 }
@@ -553,6 +559,7 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
             b32s.extend((0..spans.runs).flat_map(|r| [format!("%r_sf_lo{slot}_{r}"), format!("%r_sf_hi{slot}_{r}")]));
             if spans.ids {
                 b32s.push(format!("%r_sf_id{slot}"));
+                b32s.extend((0..spec.bit_words()).map(|j| format!("%r_sf_im{slot}_{j}")));
             }
             if spans.bits {
                 b32s.extend((0..spec.bit_words()).map(|j| format!("%r_sf_m{slot}_{j}")));
@@ -561,7 +568,7 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
         }
         if spans.ids {
             u64s.extend(["%rd_sf_qids", "%rd_sf_kids"].map(String::from));
-            b32s.push("%r_sf_kv_last".into());
+            b32s.extend(["%r_sf_kv_last", "%r_sf_kt"].map(String::from));
         }
         if spans.bits {
             u64s.push("%rd_sf_bits".into());
@@ -1938,12 +1945,33 @@ pub(super) fn emit_key_id(body: &mut Vec<String>, spec: &AttentionCodegenSpec, k
     ]);
 }
 
+/// Emits the words `%r_sf_im{slot}_{w}` whose bit `b` says whether key `kv0 + 32 w + b` of a tile is of slot `slot`'s
+/// document: a row's ids of a whole tile ahead of its scores, whose loads then never meet them.
+pub(super) fn emit_id_bits(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv0: &str) {
+    if !spec.surface.spans.is_some_and(|spans| spans.ids) {
+        return;
+    }
+    for word in 0..spec.bit_words() {
+        body.push(format!("mov.u32 %r_sf_im{slot}_{word}, 0;"));
+        for bit in 0..32.min(spec.block_kv - 32 * word) {
+            body.push(format!("add.u32 %r_sf_kt, {kv0}, {};", 32 * word + bit));
+            emit_key_id(body, spec, "%r_sf_kt");
+            body.extend([
+                format!("setp.eq.u32 %p_sf, %r_sf_id{slot}, %r_sf_kid;"),
+                format!("selp.b32 %r_sf_t, {}, 0, %p_sf;", 1u32 << bit),
+                format!("or.b32 %r_sf_im{slot}_{word}, %r_sf_im{slot}_{word}, %r_sf_t;"),
+            ]);
+        }
+    }
+}
+
 /// Ands into `%p_mask` whether slot `slot`'s row sees key `kv_tok` by its spans: in one of its runs, of its document (the
-/// key's id in `%r_sf_kid`, from `emit_key_id`) and with its bit set, bit `bit` of mask `chunk` (`emit_span_bits`).
+/// key's id in `%r_sf_kid`, from `emit_key_id`, or bit `bit` of word `chunk` of `emit_id_bits`'s where `id_bits`) and with
+/// its bit set, bit `bit` of mask `chunk` (`emit_span_bits`).
 pub(super) fn emit_span_pred(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
-    slot: &str,
+    (slot, id_bits): (&str, bool),
     kv_tok: &str,
     (chunk, bit): (u32, u32),
 ) {
@@ -1959,7 +1987,13 @@ pub(super) fn emit_span_pred(
         body.push(if r == 0 { "mov.pred %p_sf_run, %p_sf;".into() } else { "or.pred %p_sf_run, %p_sf_run, %p_sf;".into() });
     }
     body.push("and.pred %p_mask, %p_mask, %p_sf_run;".into());
-    if spans.ids {
+    if spans.ids && id_bits {
+        body.extend([
+            format!("and.b32 %r_sf_t, %r_sf_im{slot}_{chunk}, {};", 1u32 << bit),
+            "setp.ne.u32 %p_sf, %r_sf_t, 0;".into(),
+            "and.pred %p_mask, %p_mask, %p_sf;".into(),
+        ]);
+    } else if spans.ids {
         body.extend([
             format!("setp.eq.u32 %p_sf, %r_sf_id{slot}, %r_sf_kid;"),
             "and.pred %p_mask, %p_mask, %p_sf;".into(),

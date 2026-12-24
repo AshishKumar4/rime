@@ -410,20 +410,27 @@ impl Writer<'_> {
 
 /// Calls `see` with every operation in `bodies`, and in the bodies that those have or call.
 pub(crate) fn visit(program: &Program, bodies: &[usize], see: &mut dyn FnMut(&Op)) {
-    let mut open = bodies.to_vec();
-    let mut seen = BTreeSet::new();
+    for body in within(program, bodies) {
+        program.bodies[body].nodes.iter().for_each(|node| see(&node.op));
+    }
+}
+
+/// `bodies`, and the bodies that those have or call, each once and before those within it.
+pub(crate) fn within(program: &Program, bodies: &[usize]) -> Vec<usize> {
+    let (mut found, mut open, mut seen) = (Vec::new(), bodies.to_vec(), BTreeSet::new());
     while let Some(body) = open.pop() {
         if !seen.insert(body) {
             continue;
         }
+        found.push(body);
         for node in &program.bodies[body].nodes {
-            see(&node.op);
             if let Op::Composite(Composite { function, .. }) = node.op {
                 open.push(program.functions[function].body);
             }
             open.extend(node.op.bodies());
         }
     }
+    found
 }
 
 impl Frame {

@@ -11,7 +11,7 @@ use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, BackwardMakes, GRADIENTS_MADE,
     AttentionScheduleKind, AttentionSurface, Bias, CUDA_MAX_GRID_YZ, Carried, CodeKind, CodeScales, Codes, Dropout, Gate,
     GateAct, KeyCache, KeySpans, Pages, PrefillTileConfig, QueryPrologue, Rope, RopePullback,
-    Rounds, Sinks, decode_runs_on_forward, tensor_cores_take_decode, derive_attention_plan, derive_prefill_resources,
+    Rounds, Sinks, checked_tile_cols, decode_runs_on_forward, tensor_cores_take_decode, derive_attention_plan, derive_prefill_resources,
     emit_attention_ptx_with_facts, output_delta_resources, output_over_scores, plan_attention_with_facts,
     validate_prefill_tiles,
 };
@@ -111,7 +111,8 @@ struct AttentionShape {
 /// keys' leading `value_dim` columns), `accurate`, `grads` (`"dq"`), `bias` (`"key"`, `"dense"`, `"separable"`,
 /// `"band"`) with `bias_grads`, `fill` (the hidden keys' logit), `dropout` (its rate, in `[0, 1)`) with
 /// `drop_queries` and `drop_keys` (whether the call passes the places of its queries and keys), and a quantized
-/// forward's `query_scales`, `key_scales` (whether it passes them) and `rounds` (the bound of its weights' codes).
+/// forward's `query_scales`, `key_scales` (whether it passes them) and `rounds` (the bound of its weights' codes), and the
+/// products' `precision` (`"default"`, `"highest"`).
 fn parse_attention_surface(
     attrs: &mut AttrMap<'_>,
     direction: AttentionDirection,
@@ -181,6 +182,13 @@ fn parse_attention_surface(
         Ok(edges) => edges,
         Err(reason) => return Ok(Err(reason)),
     };
+    // The products' precision as JAX states it: TF32 for fp32 operands by default, three of their TF32 parts at
+    // `"highest"` (`AttentionSurface::highest`).
+    let highest = match attrs.take_str("precision")? {
+        None | Some("default") => false,
+        Some("highest") => true,
+        Some(other) => return Ok(Err(format!("unsupported attention precision {other:?}: \"default\" or \"highest\""))),
+    };
     let surface = AttentionSurface {
         layout,
         heads,
@@ -204,6 +212,7 @@ fn parse_attention_surface(
         query_prologue,
         rope_pullback,
         deterministic: attrs.take_bool("deterministic", false)?,
+        highest,
     };
     Ok(Ok(ParsedSurface { surface, bias, fill }))
 }
@@ -293,11 +302,7 @@ fn attention_shape(
         AttentionLayout::Bhsd => 3,
         AttentionLayout::Bshd => 4,
     };
-    let terms = match bias {
-        None => 0,
-        Some(BiasForm::Key | BiasForm::Dense | BiasForm::Band) => 1,
-        Some(BiasForm::Separable) => 2,
-    };
+    let terms = bias_terms(bias);
     let (bias_at, count) = operand_layout(surface, direction, (terms, bias == Some(BiasForm::Band)));
     if operands.len() != count {
         return Err(format!("rime.attention takes {count} operands as its attributes state, got {}", operands.len()));
@@ -399,6 +404,15 @@ fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (te
 fn prologue_operands(surface: &AttentionSurface) -> usize {
     let prologue = surface.query_prologue.map_or(0, |prologue| usize::from(prologue.norm_eps.is_some()) + 2 * usize::from(prologue.rope.is_some()));
     prologue + surface.rope_pullback.map_or(0, |back| 2 * (usize::from(back.query) + usize::from(back.key)))
+}
+
+/// The operands of a bias's terms, which a band's origins follow.
+const fn bias_terms(bias: Option<BiasForm>) -> usize {
+    match bias {
+        None => 0,
+        Some(BiasForm::Key | BiasForm::Dense | BiasForm::Band) => 1,
+        Some(BiasForm::Separable) => 2,
+    }
 }
 
 /// The bias of form `form` that `operands` (its terms, then a band's origins) hold for a call of `batch` rows of `heads`
@@ -519,7 +533,7 @@ fn encode_attention_surface(out: &mut Vec<u8>, surface: AttentionSurface, extend
 }
 
 /// Whether an attention plan carries extensions past a v4 plan's last field: a cache, splits or packed heads, a gate, a
-/// query prologue, a pullback of rotations or ordered adds.
+/// query prologue, a pullback of rotations, ordered adds or products at the highest precision.
 fn attention_extended(surface: &AttentionSurface, kv_splits: u32, packed_heads: u32) -> bool {
     surface.cache.is_some()
         || kv_splits != 1
@@ -528,11 +542,12 @@ fn attention_extended(surface: &AttentionSurface, kv_splits: u32, packed_heads: 
         || surface.query_prologue.is_some()
         || surface.rope_pullback.is_some()
         || surface.deterministic
+        || surface.highest
 }
 
 /// Encodes an attention plan's extensions (`attention_extended`), after its last v4 field: a byte of which follow (bit 0
 /// the cache, bit 1 the splits and packed heads, bit 2 the gate, bit 3 the query prologue, bit 4 the pullback of
-/// rotations, bit 5 ordered adds), then each that does: the cache (whether the batch rows choose its rows, its pages'
+/// rotations, bit 5 ordered adds, bit 6 products at the highest precision), then each that does: the cache (whether the batch rows choose its rows, its pages'
 /// size and order, whether it writes partials); the splits and packed heads; the gate (its activation, each head's and
 /// kept ungated, and its scale); the query prologue (whether it norms, rotates, rotates first and keeps, the norm's
 /// epsilon and the rotation); the pullback (of which sides, and the rotation).
@@ -544,7 +559,8 @@ fn encode_attention_extensions(out: &mut Vec<u8>, surface: &AttentionSurface, kv
             | (u8::from(surface.gate.is_some()) << 2)
             | (u8::from(surface.query_prologue.is_some()) << 3)
             | (u8::from(surface.rope_pullback.is_some()) << 4)
-            | (u8::from(surface.deterministic) << 5),
+            | (u8::from(surface.deterministic) << 5)
+            | (u8::from(surface.highest) << 6),
     );
     if let Some(cache) = surface.cache {
         let pages = cache.pages;
@@ -604,9 +620,10 @@ fn encode_attention_extensions(out: &mut Vec<u8>, surface: &AttentionSurface, kv
 fn decode_attention_extensions(cur: &mut PlanCursor<'_>, surface: &mut AttentionSurface) -> Result<(u32, u32), XlaError> {
     let wire = |what: &str, v: u8| XlaError::Wire(format!("unknown attention {what} {v}"));
     let present = cur.read_u8()?;
-    if present == 0 || present >> 6 != 0 {
+    if present == 0 || present >> 7 != 0 {
         return Err(wire("extensions", present));
     }
+    surface.highest = present & 64 != 0;
     if present & 1 != 0 {
         let v = cur.read_u8()?;
         // Bits 0-3 the cache's rows, pages and partials; 4 its codes, 5 and 7 their kind (`e4m3`, `e5m2`, else `int8`)
@@ -759,6 +776,7 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<(AttentionSurfac
         query_prologue: None,
         rope_pullback: None,
         deterministic: false,
+        highest: false,
     }, extended))
 }
 
@@ -1640,8 +1658,15 @@ fn build_family_plan(
                 } else {
                     1u32
                 };
+                // The tiles take the heads as wide as whole steps of the products (`checked_tile_cols`), as the
+                // planner's own tiles do; the spec keeps the heads' widths, its loads filling the columns past them.
+                let (Some(tile_head), Some(tile_value)) =
+                    (checked_tile_cols(dtype, head_dim), checked_tile_cols(dtype, value_dim))
+                else {
+                    return Ok(Err(format!("rime.attention heads {head_dim} and {value_dim} past u32 as whole tiles")));
+                };
                 let sw = req_swizzle
-                    .unwrap_or_else(|| derive_gemm_swizzle(facts.family, dtype, head_dim));
+                    .unwrap_or_else(|| derive_gemm_swizzle(facts.family, dtype, tile_head));
                 if req_block_q > 0 && req_block_kv > 0 && req_stages > 0 {
                     (req_block_q, req_block_kv, req_stages, sw)
                 } else {
@@ -1679,8 +1704,8 @@ fn build_family_plan(
                             for &bkv in bkv_cands {
                                 if !bq.is_multiple_of(cta_div)
                                     || !bkv.is_multiple_of(cta_div)
-                                    || !head_dim.is_multiple_of(cta_div)
-                                    || !value_dim.is_multiple_of(cta_div)
+                                    || !tile_head.is_multiple_of(cta_div)
+                                    || !tile_value.is_multiple_of(cta_div)
                                 {
                                     continue;
                                 }
@@ -1691,8 +1716,8 @@ fn build_family_plan(
                                     dtype,
                                     local_q,
                                     bkv,
-                                    head_dim,
-                                    value_dim,
+                                    tile_head,
+                                    tile_value,
                                     uses_cta_group_2,
                                 )
                                 .is_err()
@@ -1701,7 +1726,7 @@ fn build_family_plan(
                                 }
                                 // A delta of the output runs a kernel of its own (`output_delta_resources`).
                                 let resources = if is_bwd && surface.delta && !surface.delta_products {
-                                    output_delta_resources(facts.family, dtype, bq, bkv, value_dim)
+                                    output_delta_resources(facts.family, dtype, bq, bkv, tile_value)
                                 } else {
                                     derive_prefill_resources(PrefillTileConfig {
                                         family: facts.family,
@@ -1709,8 +1734,8 @@ fn build_family_plan(
                                         dtype,
                                         block_q: bq,
                                         block_kv: bkv,
-                                        head_dim,
-                                        value_dim,
+                                        head_dim: tile_head,
+                                        value_dim: tile_value,
                                         stages: st,
                                         cta_div,
                                         one_tile: output_over_scores(is_bwd, walk_mask, (bq, bkv), &surface),
@@ -2032,7 +2057,9 @@ pub(crate) fn decodes_on_forward(req: &RegionPlanRequest) -> bool {
 /// cache's keys (a pool of pages `[P, page, Hkv, D]` or head-major `[Hkv, P, page, D]` with `page_size` and
 /// `kv_head_major_pages`, else rows `[R, S, Hkv, D]`, `sources` choosing them), its values unless `values` is `"key"`
 /// (`value_dim` of the keys' columns), the spans (`spans`, `runs`, `ids`, `bits`), `kv_lens` (`i32 [B]`), the table or
-/// sources and, direct, the sinks (`sinks`) and the carried state (`initial`), as `rime.attention` takes them;
+/// sources, the bias (`bias`: its terms, a band's `[B|1, Hq|1, T|1, width]` beside its origins `i32 [B|1, T]`) and,
+/// direct, the sinks (`sinks`: `"head"` `[Hq]`, `"query"` `[B, T, Hq]`) and the carried state (`initial`), as
+/// `rime.attention` takes them;
 /// `requested_splits` on a split (`0` derives them), `requested_block_kv`, the scale, cap, mask, `accurate` and
 /// `uses_pdl`. Direct, the output in the queries' type `[B, T, Hq, Dv]` and the LSE `[B, Hq, T]`; split, partials
 /// `[B * Hq, T, splits, Dv]` and their LSEs `[B * Hq, T, splits]`, which `rime.attention_decode_merge` folds with the
@@ -2148,8 +2175,8 @@ fn decode_forward_call(
         (true, None) => surface.sinks = Some(Sinks::Head),
         (true, Some(_)) => return Ok(Err(format!("{name} takes has_sinks or sinks, not both"))),
     }
-    if bias.is_some() || fill.is_some() || surface.dropout.is_some() || surface.quantized() || head_major && page_size == 0 || sources && page_size > 0 {
-        return Ok(Err(format!("{name} takes no bias, fill, dropout or scales, head-major pages without a page size, or sources with pages")));
+    if fill.is_some() || surface.dropout.is_some() || surface.quantized() || head_major && page_size == 0 || sources && page_size > 0 {
+        return Ok(Err(format!("{name} takes no fill, dropout or scales, head-major pages without a page size, or sources with pages")));
     }
     if !direct && (surface.starts_with_state() || surface.gate.is_some()) {
         return Ok(Err(format!("{name}: a split call's sinks, carried state and gate go to its merge")));
@@ -2202,6 +2229,7 @@ fn decode_forward_call(
     if !heads.is_multiple_of(kv_heads) || surface.values_in_key && value_dim > head_dim {
         return Ok(Err(format!("{name}: {heads} query heads over {kv_heads} key heads, value_dim {value_dim} of {head_dim}")));
     }
+    let capacity = seq_kv;
     let seq_kv = if planned_keys > 0 { planned_keys } else { seq_kv };
     // A gate of each head is one wide; the query tables' rows are each batch row's or one; a rotation of 0 channels is the
     // head's.
@@ -2219,6 +2247,21 @@ fn decode_forward_call(
         ..prologue
     });
     let surface = AttentionSurface { layout: AttentionLayout::Bshd, heads, cache: Some(cache), gate, query_prologue, ..surface };
+    // The bias's terms and a band's origins, after the table or sources and a cache's scales, as `rime.attention` takes
+    // them: of the batch rows, query heads and queries, and the keys a row's cache holds.
+    let terms = bias_terms(bias);
+    let (bias_at, _) = operand_layout(&surface, AttentionDirection::Forward, (terms, bias == Some(BiasForm::Band)));
+    let bias = match bias {
+        None => None,
+        Some(_) if req.operands.len() < bias_at + terms + usize::from(bias == Some(BiasForm::Band)) => {
+            return Ok(Err(format!("{name} takes its bias's operands after the table or sources")));
+        }
+        Some(form) => match bias_of(form, &req.operands[bias_at..], (batch, heads, seq_q, capacity)) {
+            Ok(bias) => Some(bias),
+            Err(reason) => return Ok(Err(format!("{name}: {reason}"))),
+        },
+    };
+    let surface = AttentionSurface { bias, ..surface };
     let facts = match device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count) {
         Ok(f) => f,
         Err(reason) => return Ok(Err(reason)),
@@ -2962,6 +3005,35 @@ mod tests {
         assert_eq!(a100_compiled.launches.len(), 1);
         assert!(a100_compiled.launches[0].tma_descriptors.is_empty());
 
+        // fp32 operands at the highest precision (`precision = "highest"`): the plan carries it on its wire, and the A100
+        // kernel multiplies three TF32 parts of each.
+        let f32_ops = |laid: bool| gqa_ops(laid).into_iter().map(|t| tensor(Dtype::F32, &t.dims, laid)).collect::<Vec<_>>();
+        let highest_req = RegionPlanRequest {
+            operands: f32_ops(false),
+            attrs: [a100_req.attrs.clone(), vec![("precision".into(), AttrValue::Str("highest".into()))]].concat(),
+            ..a100_req.clone()
+        };
+        let PlanOutcome::Accepted(highest_plan) = plan_region(&highest_req).unwrap() else {
+            panic!("expected fp32 attention at the highest precision accepted on A100");
+        };
+        let decoded = Stage4FamilyPlan::decode(&highest_plan.backend_config).unwrap();
+        let Stage4FamilyPlan::Attention { surface, .. } = &decoded else {
+            panic!("expected Attention plan");
+        };
+        assert!(surface.highest);
+        assert_eq!(decoded.encode(), highest_plan.backend_config);
+        let highest_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: highest_plan.backend_config,
+            target: a100,
+            operands: f32_ops(true),
+            results: gqa_rets(true),
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert_eq!(highest_compiled.launches.len(), 1);
+
         // 3. Feasible tight SMEM budget on H100 D=128 automatically steps down stages/block_kv
         //    instead of failing on default 2-stage 64x64 SMEM.
         let d128_ops = |laid: bool| {
@@ -3184,6 +3256,50 @@ mod tests {
         .unwrap();
         assert_eq!(b300_2cta_compiled.launches[0].cluster_dims, [2, 1, 1]);
         assert!(b300_2cta_compiled.launches[0].shared_memory_bytes <= 131_072);
+
+        // Heads 88 wide, two CTAs a cluster, the tiles left to the picker: tiles of 96 columns, whose loads fill the 8 past
+        // each head, each CTA's half of the values' 48 a swizzled row. The picker sizes the tiles, not the heads.
+        let b300 = target(10, 3, true, 232_448, 8);
+        let d88 = |laid: bool| -> (Vec<TensorDesc>, Vec<TensorDesc>) {
+            let rows = |width: u64, dtype: Dtype| tensor(dtype, &[2, 512, width], laid);
+            (
+                vec![rows(88, Dtype::Bf16), rows(88, Dtype::Bf16), rows(88, Dtype::Bf16)],
+                vec![rows(88, Dtype::F32), tensor(Dtype::F32, &[2, 512], laid), tensor(Dtype::F32, &[2, 512], laid)],
+            )
+        };
+        let (operands, results) = d88(false);
+        let d88_req = RegionPlanRequest {
+            target: b300,
+            operands,
+            results,
+            attrs: vec![
+                ("direction".into(), AttrValue::Str("forward".into())),
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(0.10660035817780521)),
+                ("cluster_ctas".into(), AttrValue::I64(2)),
+                ("uses_cta_group_2".into(), AttrValue::Bool(true)),
+            ],
+            ..b300_2cta_req
+        };
+        let d88_plan = match plan_region(&d88_req).unwrap() {
+            PlanOutcome::Accepted(plan) => plan,
+            PlanOutcome::Declined(reason) => panic!("a 2-CTA forward of heads 88 wide declined: {reason}"),
+        };
+        let Stage4FamilyPlan::Attention { head_dim: 88, value_dim: 88, .. } = Stage4FamilyPlan::decode(&d88_plan.backend_config).unwrap() else {
+            panic!("expected an attention plan of heads 88 wide");
+        };
+        let (operands, results) = d88(true);
+        let d88_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: d88_plan.backend_config,
+            target: b300,
+            operands,
+            results,
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert_eq!(d88_compiled.launches[0].cluster_dims, [2, 1, 1]);
     }
 
     #[test]

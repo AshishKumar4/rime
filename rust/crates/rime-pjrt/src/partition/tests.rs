@@ -295,6 +295,71 @@ fn a_mesh_in_the_devices_own_order_meets_another() {
     }
 }
 
+/// What devices do by themselves over a mesh whose order shares no axes with the program's first is done by the devices
+/// of the first's numbers, each for the device of its number in that mesh: each has the parts that one would, gathers
+/// with those it would and in its place, sends to whom it would, and its number is that one's. So it is where that is in
+/// the definition of a composite, which is taken apart.
+#[test]
+fn devices_by_themselves_over_a_mesh_in_another_order_play_its_devices() {
+    let all = Axis { stride: 1, size: 8 };
+    let program = |defined: bool| {
+        let mut maker = Maker::new(1);
+        let x = maker.param(Element::S32, &[8]);
+        let element = maker.value(Element::S32, &[1]);
+        let manual = maker.body(&[element]);
+        let own = maker.program.bodies[manual].args[0];
+        let device = maker.op(manual, Op::PartitionId, &[], (Element::U32, &[]));
+        let device = maker.op(manual, Op::Convert, &[device], (Element::S32, &[]));
+        let device = maker.op(manual, Op::Broadcast { dims: Vec::new() }, &[device], (Element::S32, &[1]));
+        let mine = maker.op(manual, Op::Binary(Binary::Add), &[own, device], (Element::S32, &[1]));
+        // Each with the other of its pair, the second first, and then to the next of the mesh.
+        let pairs: Vec<Vec<u32>> = (0..4).map(|pair| vec![ORDER[2 * pair + 1], ORDER[2 * pair]]).collect();
+        let both = Exchange { kind: Kind::AllGather { dim: 0 }, groups: pairs };
+        let both = maker.op(manual, Op::Exchange(both), &[mine], (Element::S32, &[2]));
+        let sent = (0..8).map(|number| (ORDER[number], ORDER[(number + 1) % 8])).collect();
+        let next = Exchange { kind: Kind::Permute(sent), groups: vec![ORDER.to_vec()] };
+        let next = maker.op(manual, Op::Exchange(next), &[both], (Element::S32, &[2]));
+        maker.program.bodies[manual].results = vec![next];
+        let theirs = || vec![Sharding { devices: ORDER.to_vec(), dims: vec![along(&[all])], replicated: Vec::new() }];
+        let op = Op::Manual { body: manual, inputs: theirs(), outputs: theirs(), manual: vec![all] };
+        let found = if defined {
+            let inner = maker.body(&[x]);
+            let tensor = maker.program.bodies[inner].args[0];
+            let found = maker.op(inner, op, &[tensor], (Element::S32, &[16]));
+            maker.program.bodies[inner].results = vec![found];
+            let function = Function { name: "played".into(), body: inner, params: vec![Default::default()], results: vec![None] };
+            maker.program.functions.push(function);
+            let composite = Composite { name: "played".into(), version: 1, attrs: Vec::new(), function: 1 };
+            maker.op(0, Op::Composite(composite), &[x], (Element::S32, &[16]))
+        } else {
+            maker.op(0, op, &[x], (Element::S32, &[16]))
+        };
+        let mut program = maker.returns(&[found]);
+        program.partitions = 8;
+        let ours = || Some(Sharding { devices: Vec::new(), dims: vec![along(&[all])], replicated: Vec::new() });
+        program.functions[0].params[0].sharding = ours();
+        program.functions[0].results[0] = ours();
+        program
+    };
+    let bytes = |numbers: &[i32]| -> Vec<u8> { numbers.iter().flat_map(|val| val.to_le_bytes()).collect() };
+    let numbers: Vec<i32> = (0..8).map(|nth| 100 * nth).collect();
+    // The device of each number in their mesh has that element and adds its own number to it; that of the next number
+    // gets both of its pair's, the second first.
+    let mine = |number: usize| numbers[number] + ORDER[number] as i32;
+    let want: Vec<i32> = (0..8).map(|number| (number + 7) % 8).flat_map(|from| [mine(from | 1), mine(from & !1)]).collect();
+    let [given, made] = [8, 16].map(|size| Shape { element: Element::S32, dims: vec![size] });
+    for defined in [false, true] {
+        for target in [Target::default(), Target { device: Some(B200), devices: (0..8).collect(), ..Target::default() }] {
+            let compiled = compile(program(defined), &anywhere(), &target).expect("a program");
+            let (split, made_split) = (compiled.splits.0[0].as_ref(), compiled.splits.1[0].as_ref());
+            let found = run(&compiled, &(0..8).map(|device| vec![part(&bytes(&numbers), &given, split, device)]).collect());
+            for (device, found) in found.iter().enumerate() {
+                assert_eq!(found[0], part(&bytes(&want), &made, made_split, device), "defined {defined}, device {device}");
+            }
+        }
+    }
+}
+
 /// Nothing is exchanged that need not be, and results stay as they are made.
 #[test]
 fn a_step_of_training_takes_as_few_exchanges_as_it_can() {

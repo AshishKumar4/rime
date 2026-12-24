@@ -725,6 +725,30 @@ ptxas: &Path, version: Version) -> Report {
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
             check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
         }
+        // Packed documents by their ids on a Blackwell tile of 128 keys, a row's every score in registers beside the
+        // document bits of its keys (Dew's packed bf16 heads of 64, row 20043).
+        if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) && !g2 {
+            let label = format!("{label}_documents_128x128");
+            let surface = AttentionSurface {
+                layout: AttentionLayout::Bshd,
+                heads: 2,
+                spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
+                ..AttentionSurface::default()
+            };
+            let spec = AttentionCodegenSpec {
+                symbol: format!("rime_{label}"),
+                block_kv: 128,
+                head_dim: 64,
+                value_dim: 64,
+                mask: AttentionMask::Full,
+                softcap: false,
+                gqa_ratio: 1,
+                surface,
+                ..spec.clone()
+            };
+            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+            check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+        }
         // Decoding on the forward over a cache, its tiles packing a key head's 8 query heads (`[B, T, H, D]`): rows that the
         // batch rows choose with spans, sinks of each query and a carried state, split; pages of 64 keys head-major that
         // boxes place, with sinks of each head; pages of one key that it gathers, values in the keys; each packed row's
@@ -1291,8 +1315,18 @@ ptxas: &Path, version: Version) -> Report {
     }
     // Heads 72 wide (DiT-XL's 1152 over 16 heads) and 8 wide, forward and backward on every family as the planner tiles
     // them: tiles of whole steps of the products' 16 columns, those past the head zeros that the loads fill (a tensor
-    // map's past its tensor, a copy's of no bytes) and no store writes back.
-    for (sm, width) in [(TargetSm::Sm80, 72), (TargetSm::Sm90a, 72), (TargetSm::Sm100a, 72), (TargetSm::Sm120a, 72), (TargetSm::Sm90a, 8), (TargetSm::Sm100a, 8)] {
+    // map's past its tensor, a copy's of no bytes) and no store writes back; and fp32 operands as `mma.sync`'s TF32
+    // (`m16n8k8`), at the highest precision too.
+    for (sm, width, dtype) in [
+        (TargetSm::Sm80, 72, MmaDType::Bf16),
+        (TargetSm::Sm90a, 72, MmaDType::Bf16),
+        (TargetSm::Sm100a, 72, MmaDType::Bf16),
+        (TargetSm::Sm120a, 72, MmaDType::Bf16),
+        (TargetSm::Sm90a, 8, MmaDType::Bf16),
+        (TargetSm::Sm100a, 8, MmaDType::Bf16),
+        (TargetSm::Sm80, 128, MmaDType::Tf32),
+        (TargetSm::Sm120a, 72, MmaDType::Tf32),
+    ] {
         if !ptxas_supports_target(version, sm) {
             continue;
         }
@@ -1300,10 +1334,15 @@ ptxas: &Path, version: Version) -> Report {
             (AttentionDirection::Forward, AttentionScheduleKind::PrefillForward),
             (AttentionDirection::BackwardDkvDq, AttentionScheduleKind::PrefillBackward),
         ] {
-            let label = format!("attn_{}_d{width}_{}", if kind == AttentionScheduleKind::PrefillForward { "fwd" } else { "bwd" }, sm.ptx_arch_name().unwrap_or("sm"));
+            let label = format!(
+                "attn_{}_{}_d{width}_{}",
+                if kind == AttentionScheduleKind::PrefillForward { "fwd" } else { "bwd" },
+                dtype.ptx_elem(),
+                sm.ptx_arch_name().unwrap_or("sm")
+            );
             let request = AttentionPlanRequest {
                 kind,
-                dtype: MmaDType::Bf16,
+                dtype,
                 batch: 1,
                 seq_q: 1024,
                 seq_kv: 1024,
@@ -1332,7 +1371,7 @@ ptxas: &Path, version: Version) -> Report {
                 symbol: format!("rime_{label}"),
                 target_sm: sm,
                 direction,
-                dtype: MmaDType::Bf16,
+                dtype,
                 block_q: plan.block_q,
                 block_kv: plan.block_kv,
                 head_dim: width,
@@ -1352,6 +1391,17 @@ ptxas: &Path, version: Version) -> Report {
             };
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
             check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+            // At the highest precision, fp32 operands' products of three of their TF32 parts.
+            if dtype == MmaDType::Tf32 {
+                let label = format!("{label}_highest");
+                let spec = AttentionCodegenSpec {
+                    symbol: format!("rime_{label}"),
+                    surface: AttentionSurface { highest: true, ..spec.surface },
+                    ..spec
+                };
+                let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+                check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+            }
         }
     }
     // Heads wider than 128 with `mma.sync` and on Hopper: column groups of warps (warpgroups) take each gradient's columns
