@@ -1197,7 +1197,7 @@ fn what_rime_recognizes_runs_as_its_kernel() {
     let (compiled, found, want) = both(&program, &mut maker.random);
     let is_norm = |step: &Step| matches!(&step.action, Action::Launch(kernel) if kernel.name == "rime.row_norm_fwd");
     assert_eq!(count(&compiled.steps, &is_norm), 1);
-    let numbers = |bytes: &[u8]| -> Vec<f64> { bytes.chunks_exact(2).map(|two| Number::read(Element::Bf16, two).float()).collect() };
+    let numbers = |bytes: &[u8]| -> Vec<f64> { bytes.as_chunks::<2>().0.iter().map(|two| Number::read(Element::Bf16, two).float()).collect() };
     for (found, want) in numbers(&found[0][0]).into_iter().zip(numbers(&want[0][0])) {
         // One rounding of BF16 apart at most, the kernel's sums in another order.
         assert!((found - want).abs() <= want.abs() / 128.0 + 1e-6, "{found} for {want}");
