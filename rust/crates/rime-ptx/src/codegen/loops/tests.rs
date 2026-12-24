@@ -274,6 +274,22 @@ fn folds_go_over_every_element_once() {
     }
 }
 
+/// One sum over a row of 2^21 elements: its one thread walks every element, well past the 2^24 steps a warp once had
+/// before the audit took it for one that never exits (row 20066), which the launch's memory now bounds.
+#[test]
+fn a_fold_walks_a_long_row_whole() {
+    let len = 1u64 << 21;
+    let nodes = vec![Node::Const(Ty::F32, 0), Node::Held(0), load(0, Index::dim(0)), Node::Binary(Binary::Add, 1, 2)];
+    let fold = Fold { dims: vec![len], inits: vec![0], next: vec![3] };
+    let part = Part { dims: Vec::new(), nodes, fold: Some(fold), stores: vec![Store::new(0, Index::default(), 1)] };
+    let loops = one(vec![buffer(Ty::F32, len)], buffer(Ty::F32, 1), part);
+    let kernel = emit(&loops, TargetSm::Sm103a).expect("a kernel");
+    let places: HashMap<String, usize> = [("in0".to_string(), 0), ("out0".to_string(), 1)].into();
+    let mut memory = vec![floats(&vec![1.0; len as usize]), vec![0xa5; 4]];
+    launch(&kernel, &places, &mut memory, 0);
+    assert_eq!(read(&memory[1]), [len as f32]);
+}
+
 #[test]
 fn parts_fill_one_output_and_update_another_in_place() {
     // Six elements of one buffer from an odd place on, then ten of another.
