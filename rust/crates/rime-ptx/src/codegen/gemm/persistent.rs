@@ -2379,7 +2379,7 @@ pub fn plan_stage4_gemm_hooked(
         legalize_gemm_isa_request(spec.target_sm, spec.req, *plan, ef, facts)?;
         Ok(())
     };
-    let (_, plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_request_for_layout(
+    let (_, mut plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_request_for_layout(
         spec.req,
         &facts,
         (spec.b_kn, spec.b_parts),
@@ -2387,6 +2387,11 @@ pub fn plan_stage4_gemm_hooked(
         admit_plan,
     )?;
     let exec_family = plan.exec_family();
+    if !plan.uses_tma && matches!(exec_family, NvidiaIsaFamily::AmpereAdaMmaSync) {
+        // Non-TMA `mma.sync` uses no mbarrier/TMEM/CLC trailer (`%r_bars` is never dereferenced),
+        // so allocating the 1024 B trailer wastes SMEM and trips `live-buffers` on small stages.
+        plan.smem_bytes = plan.stages * plan.stage_stride_bytes;
+    }
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let sc_tag = if spec.epilogue_scales.any() {
         format!("_sc{:x}", spec.epilogue_scales.to_mask())

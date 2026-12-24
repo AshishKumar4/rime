@@ -267,16 +267,16 @@ fn rank_dense_gemm_tiles(
     reads: GemmReads,
 ) -> Result<RankedGemmTiles, GemmPlanError> {
     let mut scored: Vec<(f64, Option<TileTriple>)> = Vec::new();
-    let own_err = match derive_gemm_plan_for_layout(req, *facts, b_layout, reads) {
+    let (own_err, own_tma) = match derive_gemm_plan_for_layout(req, *facts, b_layout, reads) {
         Ok((plan, _)) => {
             if let Some(key) = gemm_plan_rank_key(&req, &plan, facts)? {
                 scored.push((key, None));
-                None
+                (None, (plan.uses_tma, plan.b_uses_tma))
             } else {
                 return Ok(RankedGemmTiles { own_err: None, tiles: vec![None] });
             }
         }
-        Err(err) => Some(err),
+        Err(err) => (Some(err), (false, false)),
     };
 
     let dtype = req.dtype;
@@ -350,6 +350,11 @@ fn rank_dense_gemm_tiles(
                 else {
                     continue;
                 };
+                // Never drop hardware TMA when the planner's own tile uses TMA (`gemm_work` does
+                // not price software thread-copy overhead against async TMA loads).
+                if (own_tma.0 && !plan.uses_tma) || (own_tma.1 && !plan.b_uses_tma) {
+                    continue;
+                }
                 if let Some(key) = gemm_plan_rank_key(&asked, &plan, facts)? {
                     scored.push((key, Some((tile_m, tile_n, tile_k))));
                 }
