@@ -246,8 +246,7 @@ fn check_chunk_request(
         ChunkStage::H => rows <= u64::from(CUDA_MAX_GRID_X),
         _ => req.seq_len.div_ceil(CHUNK) <= CUDA_MAX_GRID_X && rows <= u64::from(CUDA_MAX_GRID_YZ),
     };
-    let grouped = spec.key_heads() > 0 && req.num_heads.is_multiple_of(spec.key_heads());
-    if rows == 0 || req.seq_len == 0 || !width(req.key_dim) || !width(req.value_dim) || !grouped || !gridded
+    if rows == 0 || req.seq_len == 0 || !width(req.key_dim) || !width(req.value_dim) || !spec.grouped() || !gridded
         || THREADS > facts.max_threads_per_block
     {
         return Err(RecurrencePlanError::InvalidDimensions);
@@ -487,7 +486,7 @@ fn emit_padded_tiles(
             body.push("setp.lt.u32 %p_rowok, %r_lr, %r_valid;".into());
             body.push("and.pred %p_in, %p_in, %p_rowok;".into());
             body.push("mov.b16 %h0, 0;".into());
-            emit_row_address(body, "%rd_src", "%r_lr", stride * 2, Column::Of("%r_lc"));
+            emit_row_address(body, "%rd_src", "%r_lr", stride * 2, Column::Of("%r_lc"), 2);
             body.push("@%p_in ld.global.b16 %h0, [%rd_ptr];".into());
             body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
             emit_tile_addr(body, core_matrix, dst, "%r_lr", "%r_lcb", padded * 2);
@@ -553,7 +552,7 @@ fn emit_store_product(
             for pair in 0..4u32 {
                 body.push(format!("{pack} %r_pk{pair}, %f_c{}, %f_c{};", pair * 2 + 1, pair * 2));
             }
-            emit_row_address(body, "%rd_dst", "%r_lrow", stride * 2, Column::At(col_off + col0));
+            emit_row_address(body, "%rd_dst", "%r_lrow", stride * 2, Column::At(col_off + col0), 2);
             body.push("setp.lt.u32 %p_rowok, %r_lrow, %r_valid;".into());
             body.push("@%p_rowok st.global.v4.b32 [%rd_ptr], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
             body.push(format!("L_SP_{tag}_{c8}:"));
@@ -567,7 +566,7 @@ fn emit_store_product(
                 let f = g * 4 + ri * 2;
                 body.push(format!("{pack} %r_pk0, %f_c{}, %f_c{f};", f + 1));
                 body.push(format!("add.u32 %r_dc, %r_c2, {};", col_off + g * 8));
-                emit_row_address(body, "%rd_dst", row, stride * 2, Column::Of("%r_dc"));
+                emit_row_address(body, "%rd_dst", row, stride * 2, Column::Of("%r_dc"), 2);
                 body.push(format!("setp.lt.u32 %p_rowok, {row}, %r_valid;"));
                 body.push("@%p_rowok st.global.b32 [%rd_ptr], %r_pk0;".into());
             }
@@ -830,7 +829,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
         emit_tile_addr(body, core_matrix, "%r_t_addr", "%r_lr", "%r_lcb", c * 2);
         body.push("st.shared.b16 [%r_saddr], %h0;".into());
         body.push("setp.lt.u32 %p_rowok, %r_lr, %r_valid;".into());
-        emit_row_address(body, "%rd_dst", "%r_lr", token_stride(hv, c) * 2, Column::Of("%r_lc"));
+        emit_row_address(body, "%rd_dst", "%r_lr", token_stride(hv, c) * 2, Column::Of("%r_lc"), 2);
         body.push("@%p_rowok st.global.b16 [%rd_ptr], %h0;".into());
     });
     for (base, width, padded, scaled, tag) in [("%r_k_addr", dk, dk_pad, decays, "KS"), ("%r_v_addr", dv, dv, false, "VS")] {
@@ -1252,7 +1251,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                         body.push(format!("{pack} %r_pk{pair}, %f_c{}, %f_c{};", pair * 2 + 1, pair * 2));
                     }
                     body.push("st.shared.v4.b32 [%r_saddr], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
-                    emit_row_address(body, "%rd_dst", "%r_lrow", value_rows, Column::At(col0));
+                    emit_row_address(body, "%rd_dst", "%r_lrow", value_rows, Column::At(col0), 2);
                     body.push("setp.lt.u32 %p_rowok, %r_lrow, %r_valid;".into());
                     body.push("@%p_rowok st.global.v4.b32 [%rd_ptr], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
                     body.push(format!("L_VN_{at}_{c8}:"));
@@ -1273,7 +1272,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                         body.push(format!("sub.f32 %f_c{}, %f_tmp, %f_c{};", f + 1, f + 1));
                         body.push(format!("{pack} %r_pk0, %f_c{}, %f_c{f};", f + 1));
                         body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
-                        emit_row_address(body, "%rd_dst", row, value_rows, Column::Of("%r_dc"));
+                        emit_row_address(body, "%rd_dst", row, value_rows, Column::Of("%r_dc"), 2);
                         body.push(format!("setp.lt.u32 %p_rowok, {row}, %r_valid;"));
                         body.push("@%p_rowok st.global.b32 [%rd_ptr], %r_pk0;".into());
                     }
