@@ -481,19 +481,25 @@ fn try_fuse_matmul(
             let mut boundary_saved_bytes = 0u64;
             let mut severed_bytes = 0u64;
             let mut net_eliminated_kernels: f64 = 0.0;
+            let mut seen_severed: HashSet<ValueId> = HashSet::new();
+            let mut only_region_memo: std::collections::HashMap<ValueId, bool> =
+                std::collections::HashMap::new();
             if let Some(e) = ce
                 && ce_materialized
             {
                 let out_bytes = graph.value_shape(mm.out_val).byte_size().unwrap_or(0);
-                // `bare_s` already charges writing `mm.out_val` and `fused_s` charges writing
-                // `primary_out_val`. When `mm.out_val` does not escape, fusion eliminates both
-                // writing and reading `mm.out_val` (2x); when it escapes, fusion eliminates only
-                // the epilogue's read of `mm.out_val` (1x).
+                let primary_bytes = graph.value_shape(primary_out_val).byte_size().unwrap_or(0);
+                // `bare_s - fused_s` already includes `bytes(mm.out_val) - bytes(primary_out_val)`.
+                // Adding `bytes(mm.out_val) + bytes(primary_out_val)` when `mm.out_val` does not
+                // escape yields exact total saved DRAM `2 * bytes(mm.out_val)` (the unfused
+                // epilogue's read of `mm.out_val` + write of `primary_out_val`); when `mm.out_val`
+                // escapes, adding `bytes(primary_out_val)` yields exact total saved DRAM
+                // `bytes(mm.out_val)` (accounting for fused's extra escaping write of `mm.out_val`).
                 boundary_saved_bytes = boundary_saved_bytes.saturating_add(
                     if !index.escapes(mm.out_val, &replaced_set) {
-                        out_bytes.saturating_mul(2)
+                        out_bytes.saturating_add(primary_bytes)
                     } else {
-                        out_bytes
+                        primary_bytes
                     },
                 );
                 let (s_bytes, s_cnt) = crate::hook_build::severed_side_materialization_cost(
@@ -501,6 +507,8 @@ fn try_fuse_matmul(
                     index,
                     &e.hook.sides,
                     &replaced_set,
+                    &mut seen_severed,
+                    &mut only_region_memo,
                 );
                 severed_bytes = severed_bytes.saturating_add(s_bytes);
                 if s_cnt == 0 {
@@ -546,6 +554,8 @@ fn try_fuse_matmul(
                         index,
                         &pro.hook.sides,
                         &replaced_set,
+                        &mut seen_severed,
+                        &mut only_region_memo,
                     );
                     severed_bytes = severed_bytes.saturating_add(s_bytes);
                     if s_cnt == 0 {

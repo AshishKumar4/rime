@@ -313,8 +313,17 @@ fn row_hook_saved_seconds(
     } else {
         primary_bytes
     };
-    let (severed_bytes, severed_cnt) =
-        severed_side_materialization_cost(graph, index, sides, region_set);
+    let mut seen_severed: HashSet<ValueId> = HashSet::new();
+    let mut only_region_memo: std::collections::HashMap<ValueId, bool> =
+        std::collections::HashMap::new();
+    let (severed_bytes, severed_cnt) = severed_side_materialization_cost(
+        graph,
+        index,
+        sides,
+        region_set,
+        &mut seen_severed,
+        &mut only_region_memo,
+    );
     let bw = crate::dram_bytes_per_sec(target);
     let launch_s = if severed_cnt == 0 { crate::kernel_launch_seconds(target) } else { 0.0 };
     launch_s + (saved_bytes as f64 - severed_bytes as f64) / bw
