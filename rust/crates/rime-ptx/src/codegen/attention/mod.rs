@@ -3715,14 +3715,7 @@ fn emit_pack_p(body: &mut Vec<String>, dtype: MmaDType, base: u32, word: u32) ->
             }
             4
         }
-        // `kind::tf32` reads each fp32's leading 19 bits, a column of tensor memory each.
-        MmaDType::Tf32 => {
-            for i in 0..16 {
-                body.push(format!("mov.b32 %r_p{}, %f_s{};", word + i, base + i));
-            }
-            16
-        }
-        MmaDType::NvFp4 | MmaDType::MxFp4 => unreachable!("rejected in to_isa_request"),
+        MmaDType::Tf32 | MmaDType::NvFp4 | MmaDType::MxFp4 => unreachable!("rejected in to_isa_request"),
     }
 }
 
