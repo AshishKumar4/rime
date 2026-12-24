@@ -9,7 +9,8 @@ use crate::frames::name_of;
 use crate::program::{Node, Op, Program, Space, Value};
 
 /// The values of `program`, which is as `flat` has it, that are in the host's memory. Only what moves them reads one: its
-/// placement elsewhere, a reshape, a slice of it, an update of it or into it, or a loop that hands it on. Anything else
+/// placement elsewhere, a reshape, transpose, broadcast or slice of it, an update of it or into it, or a loop that hands
+/// it on. Anything else
 /// would compute with the host's memory, over the bus, where the program says it is to be brought back first.
 pub(crate) fn hosted(program: &Program) -> Result<HashSet<Value>, Error> {
     let mut hosted = HashSet::new();
@@ -43,7 +44,7 @@ fn spread(program: &Program, node: &Node, hosted: &mut HashSet<Value>) {
         Op::Place(Space::PinnedHost) => {
             hosted.insert(node.results[0]);
         }
-        Op::Reshape | Op::Bitcast | Op::Constrain(_) | Op::DynamicSlice if is(hosted, &node.operands[0]) => {
+        op if (op.is_move() || matches!(op, Op::Bitcast | Op::Constrain(_))) && is(hosted, &node.operands[0]) => {
             hosted.insert(node.results[0]);
         }
         Op::Same => {
@@ -78,9 +79,8 @@ fn spread(program: &Program, node: &Node, hosted: &mut HashSet<Value>) {
 /// Whether `op` only moves its operand number `nth`, without computing with its elements.
 const fn moves(op: &Op, nth: usize) -> bool {
     match op {
-        Op::Place(_) | Op::Reshape | Op::Bitcast | Op::Constrain(_) | Op::Same | Op::While { .. } => true,
-        Op::DynamicSlice => nth == 0,
+        Op::Place(_) | Op::Bitcast | Op::Constrain(_) | Op::Same | Op::While { .. } => true,
         Op::DynamicUpdateSlice => nth < 2,
-        _ => false,
+        op => op.is_move() && nth == 0,
     }
 }

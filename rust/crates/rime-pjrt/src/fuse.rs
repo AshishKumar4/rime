@@ -524,8 +524,7 @@ impl Fuser<'_> {
             reads.push(into);
         }
         // A copy into another memory is a copy all the same.
-        let apart = self.hosted.contains(&group.results[0]) != self.hosted.contains(&reads[0]);
-        if copies(&loops) && !apart {
+        if copies(&loops) && self.hosted.contains(&group.results[0]) == self.hosted.contains(&reads[0]) {
             self.same.insert(group.results[0], reads[0]);
             return None;
         }

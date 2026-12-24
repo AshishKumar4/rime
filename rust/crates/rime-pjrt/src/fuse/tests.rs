@@ -1268,7 +1268,7 @@ fn nothing_computes_with_what_is_in_the_hosts_memory() {
     let found = maker.op(0, Op::Unary(Unary::Tanh), &[away], (Element::F32, &[8, 16]));
     let program = maker.returns(&[found]);
     let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
-    let refused = compile(program, &Options::default(), &on).err().expect("a refusal");
+    let refused = compile(program, &Options::default(), &on).expect_err("a refusal");
     assert_eq!(refused.code, crate::Code::Unimplemented, "{}", refused.message);
 }
 
