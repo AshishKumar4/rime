@@ -7532,7 +7532,11 @@ mod kani_proofs {
                 assert!(tmem >= 32 && tmem.is_power_of_two());
             } else {
                 assert_eq!(tmem, 0);
-                assert!(matches!(spec.dtype, MmaDType::Bf16 | MmaDType::F16));
+                // `wgmma` multiplies 16-bit types here, `mma.sync` TF32 too.
+                assert!(
+                    matches!(spec.dtype, MmaDType::Bf16 | MmaDType::F16)
+                        || spec.dtype == MmaDType::Tf32 && plan.family != NvidiaIsaFamily::HopperWgmmaTma
+                );
             }
         } else if target_sm == TargetSm::Sm100a
             && direction == AttentionDirection::Forward
