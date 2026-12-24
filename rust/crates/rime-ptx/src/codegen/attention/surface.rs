@@ -86,6 +86,25 @@ pub enum Bias {
     Band { width: u32, rows: bool, heads: bool, queries: bool, origin_rows: bool },
 }
 
+impl Bias {
+    /// Whether its gradient sums the logits' gradients of each key over the rows, which a CTA's warps each add their part
+    /// of into the same word (`emit_bias_grad_columns`; in order where the call is deterministic,
+    /// `bwd::emit_ordered_columns`): a key's bias, and a separable bias's columns.
+    pub(super) const fn grads_sum_columns(self) -> bool {
+        matches!(self, Self::Key { .. } | Self::Separable)
+    }
+
+    /// Whether CTAs of different batch rows, heads or tiles of keys add into one place of its gradient: a term shared by
+    /// the rows or heads, or a band's shared by the queries (whose column `k - origin` keys of several tiles reach).
+    pub(super) fn grads_meet_across_ctas(self) -> bool {
+        match self {
+            Self::Key { rows, heads } | Self::Dense { rows, heads } => !rows || !heads,
+            Self::Band { rows, heads, queries, .. } => !rows || !heads || !queries,
+            Self::Separable => false,
+        }
+    }
+}
+
 /// Dropout of the probabilities (Dew's `Draw`): a key a row sees stays where `fmix32(word ^ key) >= keep_above`, its
 /// probability then weighing `scale` (the bits of `f32` `1 / (1 - rate)`) in the output, and nothing otherwise; the
 /// statistics stay those before the drop. A row's `word` hashes the seed (`u32 [2]`) and the row's places: its batch
@@ -320,15 +339,19 @@ impl AttentionCodegenSpec {
         self.surface.heads / self.gqa_ratio
     }
 
-    /// Whether some operand gives each batch row its own: its index is then needed.
+    /// Whether some operand gives each batch row its own: its index is then needed. Rotations' tables of each batch row
+    /// are such operands.
     pub(super) fn reads_rows(&self) -> bool {
         let s = &self.surface;
+        let row_tables = s.query_prologue.and_then(|prologue| prologue.rope).is_some_and(|rope| rope.rows)
+            || s.rope_pullback.is_some_and(|back| back.rope.rows);
         s.layout == AttentionLayout::Bshd
             || s.spans.is_some()
             || s.starts_with_state()
             || s.cache.is_some()
             || s.bias.is_some()
             || s.dropout.is_some()
+            || row_tables
     }
 
     /// The mask that decides which tiles a CTA walks: every one where a fill gives hidden keys a logit.
@@ -534,6 +557,13 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
             u64s.extend(["%rd_dbias", "%rd_dbias_k"].map(String::from));
             f32s.extend(["%f_g", "%f_gsum", "%f_gshfl", "%f_gsend", "%f_gkeep"].map(String::from));
             b32s.extend(["%r_gsh_in", "%r_gsh_out", "%r_gcol"].map(String::from));
+            // A deterministic call's sums of each column, a tile's, until its warps add them in order
+            // (`bwd::emit_ordered_columns`).
+            if spec.surface.deterministic && bias_sums_columns(spec) {
+                f32s.extend((0..spec.block_kv / 4).map(|i| format!("%f_gcol{i}")));
+                b32s.extend(["%r_gc_w", "%r_gc_at"].map(String::from));
+                preds.push("%p_gc".into());
+            }
             preds.extend(["%p_lead", "%p_lead_row", "%p_bias_v", "%p_bias_s", "%p_g16", "%p_g8", "%p_g4"].map(String::from));
             // The phase of a row of a dense bias or a band and its windows' terms (`emit_bias_grad_points`).
             preds.extend(["%p_bias_n", "%p_bias_h0", "%p_bias_h1", "%p_bias_h2", "%p_bias_h3"].map(String::from));
@@ -679,7 +709,8 @@ pub(super) fn emit_forward_heads(body: &mut Vec<String>, spec: &AttentionCodegen
         }
     }
     emit_divide(body, "%r_bid_kv", "%r_bid_bh", spec.gqa_ratio);
-    if spec.surface.layout == AttentionLayout::Bshd && !packed {
+    // The key head of the query head, which `[B, S, H, D]` rows and a cache's pages (in any layout of the queries) take.
+    if !packed && (spec.surface.layout == AttentionLayout::Bshd || spec.reads_rows()) {
         emit_divide(body, "%r_kv_head", "%r_q_head", spec.gqa_ratio);
     }
 }
@@ -1403,7 +1434,7 @@ pub(super) fn emit_round_codes(body: &mut Vec<String>, spec: &AttentionCodegenSp
 /// Whether the bias's gradient sums the logits' gradients of each key over the rows (a key's, a separable bias's
 /// columns).
 pub(super) fn bias_sums_columns(spec: &AttentionCodegenSpec) -> bool {
-    spec.surface.bias_grads && matches!(spec.surface.bias, Some(Bias::Key { .. } | Bias::Separable))
+    spec.surface.bias_grads && spec.surface.bias.is_some_and(Bias::grads_sum_columns)
 }
 
 /// Whether the bias's gradient sums the logits' gradients of each row over the keys (a separable bias's rows).
@@ -1578,8 +1609,8 @@ pub(super) fn emit_lane_columns(body: &mut Vec<String>) {
 /// Sums `g0` to `g7` of bank `g`, the logits' gradients of the eight keys from `kv_first` where each lane of the warp
 /// holds a row, over the warp's 32 rows: each exchange sends the half of the columns a lane's partner keeps, so a
 /// fourth lane ends with column `(lane >> 2) & 7` ([`emit_lane_columns`]), which it adds into the gradient of a key's
-/// bias or a separable bias's columns. Leaves `g` spent.
-pub(super) fn emit_bias_grad_columns(body: &mut Vec<String>, kv_first: &str, g: &str) {
+/// bias or a separable bias's columns, or keeps in `keep` for a deterministic call to add in order. Leaves `g` spent.
+pub(super) fn emit_bias_grad_columns(body: &mut Vec<String>, kv_first: &str, g: &str, keep: Option<&str>) {
     for (lane, half) in [(16u32, 4u32), (8, 2), (4, 1)] {
         for j in 0..half {
             let (low, high) = (format!("{g}{j}"), format!("{g}{}", j + half));
@@ -1595,6 +1626,10 @@ pub(super) fn emit_bias_grad_columns(body: &mut Vec<String>, kv_first: &str, g: 
     }
     let sum = format!("{g}0");
     emit_lane_sum(body, &sum, &[2, 1]);
+    if let Some(keep) = keep {
+        body.push(format!("mov.f32 {keep}, {sum};"));
+        return;
+    }
     body.push(format!("add.u32 %r_bias_c, {kv_first}, %r_gcol;"));
     emit_bias_grad_column(body, "%r_bias_c", &sum, "%p_lead");
 }
@@ -2080,63 +2115,67 @@ pub(super) fn carried_alpha(spec: &AttentionCodegenSpec, slot: &str) -> Option<S
 /// `ln 2` and `1 / ln 2` as `f32` bits.
 const LN2: &str = "0f3F317218";
 
-/// Emits the gate's activation of `%f_gx` into `%f_ga` and, with `slope`, its derivative into `%f_gd`, in `f32`. A softplus
-/// adds to `max(x, 0)` the log of `1 + e` for `e = 2^(-|x| log2 e)` (natural) or `2^(-|x|)` (base 2), which `log1p`'s
-/// identity `log(u) e / (u - 1)` keeps exact where `u = 1 + e` rounds.
+/// The gate's registers `emit_gate_act` takes, with those its callers add.
+pub(super) const GATE_ACT_F32S: [&str; 8] = ["%f_gx", "%f_ga", "%f_gd", "%f_gs", "%f_gn", "%f_gt0", "%f_gt1", "%f_gt2"];
+pub(super) const GATE_ACT_PREDS: [&str; 2] = ["%p_gz", "%p_gneg"];
+
+/// Emits the gate's activation of `%f_gx` into `%f_ga` and, with `slope`, its derivative into `%f_gd`, in `f32`. All follow
+/// from `u = e^(-|x|)` (`2^(-|x|)` for the base-2 softplus) without cancelling: `σ(|x|) = 1 / (1 + u)` and `σ(-|x|) = u σ(|x|)`,
+/// so a sigmoid's slope `σ(x) σ(-x)` and a SiLU's `σ(x) (1 + x σ(-x))` keep their tails (at `x = 17`, `4.1e-8`, not 0). A
+/// softplus adds to `max(x, 0)` the log of `1 + u`, which `log1p`'s identity `log(1 + u) u / ((1 + u) - 1)` keeps exact
+/// where `1 + u` rounds; its slope is `σ(x)` (of `x ln 2` for base 2, which the same `u` gives).
 pub(super) fn emit_gate_act(body: &mut Vec<String>, act: GateAct, slope: bool) {
-    // `%f_gs`: the sigmoid of `x` (of `x ln 2` for the base-2 softplus).
-    let sigmoid = |body: &mut Vec<String>, base2: bool| {
-        let to_two = if base2 { "0fBF800000" } else { "0fBFB8AA3B" };
+    let base2 = act == GateAct::Softplus2;
+    body.extend([
+        "abs.f32 %f_gt0, %f_gx;".into(),
+        format!("mul.f32 %f_gt0, %f_gt0, {};", if base2 { "0fBF800000" } else { "0fBFB8AA3B" }),
+        "ex2.approx.ftz.f32 %f_gt0, %f_gt0;".into(),
+        "add.f32 %f_gt1, %f_gt0, 0f3F800000;".into(),
+    ]);
+    // `%f_gs = σ(x)` and `%f_gn = σ(-x)`.
+    let sigmoids = |body: &mut Vec<String>| {
         body.extend([
-            format!("mul.f32 %f_gt0, %f_gx, {to_two};"),
-            "ex2.approx.ftz.f32 %f_gt0, %f_gt0;".into(),
-            "add.f32 %f_gt0, %f_gt0, 0f3F800000;".into(),
-            "rcp.approx.ftz.f32 %f_gs, %f_gt0;".into(),
+            "rcp.approx.ftz.f32 %f_gs, %f_gt1;".into(),
+            "mul.f32 %f_gn, %f_gt0, %f_gs;".into(),
+            "setp.lt.f32 %p_gneg, %f_gx, 0f00000000;".into(),
+            "selp.f32 %f_gt2, %f_gn, %f_gs, %p_gneg;".into(),
+            "selp.f32 %f_gn, %f_gs, %f_gn, %p_gneg;".into(),
+            "mov.f32 %f_gs, %f_gt2;".into(),
         ]);
     };
     match act {
         GateAct::Sigmoid => {
-            sigmoid(body, false);
+            sigmoids(body);
             body.push("mov.f32 %f_ga, %f_gs;".into());
             if slope {
-                body.extend(["sub.f32 %f_gt0, 0f3F800000, %f_gs;".into(), "mul.f32 %f_gd, %f_gs, %f_gt0;".into()]);
+                body.push("mul.f32 %f_gd, %f_gs, %f_gn;".into());
             }
         }
         GateAct::Silu => {
-            sigmoid(body, false);
+            sigmoids(body);
             body.push("mul.f32 %f_ga, %f_gx, %f_gs;".into());
             if slope {
-                // `σ (1 + x (1 - σ))`.
-                body.extend([
-                    "sub.f32 %f_gt0, 0f3F800000, %f_gs;".into(),
-                    "fma.rn.f32 %f_gt0, %f_gx, %f_gt0, 0f3F800000;".into(),
-                    "mul.f32 %f_gd, %f_gs, %f_gt0;".into(),
-                ]);
+                body.extend(["fma.rn.f32 %f_gd, %f_gx, %f_gn, 0f3F800000;".into(), "mul.f32 %f_gd, %f_gd, %f_gs;".into()]);
             }
         }
         GateAct::Softplus | GateAct::Softplus2 => {
-            let base2 = act == GateAct::Softplus2;
+            if slope {
+                sigmoids(body);
+                body.push("mov.f32 %f_gd, %f_gs;".into());
+            }
             body.extend([
-                "abs.f32 %f_gt0, %f_gx;".into(),
-                format!("mul.f32 %f_gt0, %f_gt0, {};", if base2 { "0fBF800000" } else { "0fBFB8AA3B" }),
-                "ex2.approx.ftz.f32 %f_gt0, %f_gt0;".into(),
-                "add.f32 %f_gt1, %f_gt0, 0f3F800000;".into(),
                 "sub.f32 %f_gt2, %f_gt1, 0f3F800000;".into(),
                 "setp.eq.f32 %p_gz, %f_gt2, 0f00000000;".into(),
                 "lg2.approx.ftz.f32 %f_gt1, %f_gt1;".into(),
                 "div.approx.f32 %f_gt2, %f_gt0, %f_gt2;".into(),
                 "mul.f32 %f_gt1, %f_gt1, %f_gt2;".into(),
-                // Where `u` rounds to 1, `log2(1 + e) = e log2 e`.
+                // Where `1 + u` rounds to 1, `log2(1 + u) = u log2 e`.
                 format!("@%p_gz mul.f32 %f_gt1, %f_gt0, {LOG2E};"),
             ]);
             if !base2 {
                 body.push(format!("mul.f32 %f_gt1, %f_gt1, {LN2};"));
             }
             body.extend(["max.f32 %f_ga, %f_gx, 0f00000000;".into(), "add.f32 %f_ga, %f_ga, %f_gt1;".into()]);
-            if slope {
-                sigmoid(body, base2);
-                body.push("mov.f32 %f_gd, %f_gs;".into());
-            }
         }
     }
 }
@@ -2207,11 +2246,12 @@ pub(super) fn gate_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
         return Vec::new();
     }
     vec![
-        PtxRegDecl::named(PtxType::F32, &["%f_gx", "%f_ga", "%f_gd", "%f_gs", "%f_gt0", "%f_gt1", "%f_gt2", "%f_gsum"]),
+        PtxRegDecl::named(PtxType::F32, &GATE_ACT_F32S),
+        PtxRegDecl::named(PtxType::F32, &["%f_gsum"]),
         PtxRegDecl::named(PtxType::B32, &["%r_gw", "%r_gcv", "%r_gw0", "%r_gw1", "%r_gw2", "%r_gw3", "%r_dg0", "%r_dg1", "%r_dg2", "%r_dg3"]),
         PtxRegDecl::named(PtxType::B16, &["%h_glo", "%h_ghi"]),
         PtxRegDecl::named(PtxType::U64, &["%rd_gate_row", "%rd_ou_row", "%rd_gate_at", "%rd_dg_row", "%rd_de_row"]),
-        PtxRegDecl::named(PtxType::Pred, &["%p_gz"]),
+        PtxRegDecl::named(PtxType::Pred, &GATE_ACT_PREDS),
     ]
 }
 
@@ -2260,15 +2300,22 @@ fn emit_store_query_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec,
     body.extend([format!("{cvt} %h_pl, {src};"), format!("st.shared.b16 [{at}], %h_pl;")]);
 }
 
-/// Emits the query prologue (`AttentionSurface::query_prologue`) of row `local` of the tile of queries at `tile` laid out
-/// `layout`, by the thread that holds it where `active` does: the RMS of the row in `f32` (a rotation keeps each pair's,
-/// so either order takes the row's own), each element times it and its weight, and each rotated pair turned by the angle
-/// of its query's row of the tables, in the stated order; each element rounded once back in its place and, where the
-/// forward keeps it, in `Q'`. Rows past the queries stay as they came.
-pub(super) fn emit_query_prologue(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (tile, layout): (&str, QueryTile), (local, active): (&str, &str), tag: &str) {
+/// Emits the query prologue (`AttentionSurface::query_prologue`) of the tile's row `local` of the tile of queries at
+/// `tile` laid out `layout`, the block's row `logical` (its coordinates), by the thread that holds it where `active` does:
+/// the RMS in `f32` of the row as the norm meets it (rotated first where the rotation comes first, whose tables may scale
+/// as well as turn), each element times it and its weight, and each rotated pair turned by the angle of its query's row of
+/// the tables, in the stated order; each element rounded once back in its place and, where the forward keeps it, in `Q'`.
+/// Rows past the queries stay as they came.
+pub(super) fn emit_query_prologue(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    (tile, layout): (&str, QueryTile),
+    (local, logical, active): (&str, &str, &str),
+    tag: &str,
+) {
     let Some(prologue) = spec.surface.query_prologue else { return };
     let d = spec.head_dim;
-    let row = emit_query_row(body, spec, "p", local);
+    let row = emit_query_row(body, spec, "p", logical);
     body.extend([
         format!("setp.lt.u32 %p_pl_in, {}, %r_seq_q;", row.tok),
         format!("and.pred %p_pl_in, %p_pl_in, {active};"),
@@ -2280,20 +2327,113 @@ pub(super) fn emit_query_prologue(body: &mut Vec<String>, spec: &AttentionCodege
         body.extend(["ld.param.u64 %rd_pl_ptr, [ptr_q_prologued];".into(), "cvta.to.global.u64 %rd_pl_ptr, %rd_pl_ptr;".into()]);
         emit_row_address(body, spec, Side::Query, "%rd_pl_row", "%rd_pl_ptr", (&row.tok, "%r_seq_q"), (&row.bh, &row.head), elem * d);
     }
-    // The norm's factor `1 / sqrt(mean(x^2) + eps)`, which the weight multiplies element by element.
-    if let Some(eps) = prologue.norm_eps {
+    // The rotation's columns `[first, last)` and the tables' row of the query (`[B|1, Sq, rotary_dim / 2]`).
+    let (first, last) = match prologue.rope {
+        Some(rope) => {
+            let half = rope.rotary_dim / 2;
+            // Tables of each batch row take the query's batch row.
+            if rope.rows {
+                let batch = match spec.surface.layout {
+                    AttentionLayout::Bshd => "%r_batch".to_string(),
+                    AttentionLayout::Bhsd => {
+                        body.push(format!("div.u32 %r_pl_b, {}, {};", row.bh, spec.surface.heads));
+                        "%r_pl_b".to_string()
+                    }
+                };
+                body.push(format!("mad.lo.u32 %r_pl_t, {batch}, %r_seq_q, {};", row.tok));
+            } else {
+                body.push(format!("mov.u32 %r_pl_t, {};", row.tok));
+            }
+            body.extend([
+                format!("mul.wide.u32 %rd_pl_cs, %r_pl_t, {};", 4 * half),
+                "ld.param.u64 %rd_pl_ptr, [ptr_query_cos];".into(),
+                "cvta.to.global.u64 %rd_pl_ptr, %rd_pl_ptr;".into(),
+                "add.u64 %rd_pl_cos, %rd_pl_cs, %rd_pl_ptr;".into(),
+                "ld.param.u64 %rd_pl_ptr, [ptr_query_sin];".into(),
+                "cvta.to.global.u64 %rd_pl_ptr, %rd_pl_ptr;".into(),
+                "add.u64 %rd_pl_cs, %rd_pl_cs, %rd_pl_ptr;".into(),
+            ]);
+            let start = if rope.trailing { d - rope.rotary_dim } else { 0 };
+            (start, start + rope.rotary_dim)
+        }
+        None => (0, 0),
+    };
+    // Pair `%r_pl_p`'s two elements, `%f_pl_xa` and `%f_pl_xb` at `%r_pl_a` and `%r_pl_bb`: columns `start + 2p` and the
+    // next, or `start + p` and `half` past it.
+    let pair = |body: &mut Vec<String>| {
+        let Some(rope) = prologue.rope else { return };
+        if rope.interleaved {
+            body.extend([format!("mad.lo.u32 %r_pl_ca, %r_pl_p, 2, {first};"), "add.u32 %r_pl_cb, %r_pl_ca, 1;".into()]);
+        } else {
+            body.extend([format!("add.u32 %r_pl_ca, %r_pl_p, {first};"), format!("add.u32 %r_pl_cb, %r_pl_ca, {};", rope.rotary_dim / 2)]);
+        }
+        element(body, "%r_pl_ca", "%r_pl_a");
+        element(body, "%r_pl_cb", "%r_pl_bb");
+        emit_load_query_element(body, spec, "%r_pl_a", "%f_pl_xa");
+        emit_load_query_element(body, spec, "%r_pl_bb", "%f_pl_xb");
+    };
+    // `(a cos - b sin, b cos + a sin)` of the pair into `%f_pl_ya` and `%f_pl_yb`.
+    let turn = |body: &mut Vec<String>| {
         body.extend([
-            "mov.f32 %f_pl_ss, 0f00000000;".into(),
-            "mov.u32 %r_pl_c, 0;".into(),
-            format!("L_PL_SUM_{tag}:"),
+            "mul.wide.u32 %rd_pl_ptr, %r_pl_p, 4;".into(),
+            "add.u64 %rd_pl_ptr, %rd_pl_ptr, %rd_pl_cos;".into(),
+            "ld.global.f32 %f_pl_c, [%rd_pl_ptr];".into(),
+            "mul.wide.u32 %rd_pl_ptr, %r_pl_p, 4;".into(),
+            "add.u64 %rd_pl_ptr, %rd_pl_ptr, %rd_pl_cs;".into(),
+            "ld.global.f32 %f_pl_s, [%rd_pl_ptr];".into(),
+            "mul.f32 %f_pl_ya, %f_pl_xb, %f_pl_s;".into(),
+            "neg.f32 %f_pl_ya, %f_pl_ya;".into(),
+            "fma.rn.f32 %f_pl_ya, %f_pl_xa, %f_pl_c, %f_pl_ya;".into(),
+            "mul.f32 %f_pl_yb, %f_pl_xa, %f_pl_s;".into(),
+            "fma.rn.f32 %f_pl_yb, %f_pl_xb, %f_pl_c, %f_pl_yb;".into(),
         ]);
+    };
+    let pairs = prologue.rope.map_or(0, |rope| rope.rotary_dim / 2);
+    // Columns `0..d` outside `[skip_from, skip_to)`, column `%r_pl_c`, each through `each`.
+    let columns = |body: &mut Vec<String>, (skip_from, skip_to): (u32, u32), label: &str, each: &dyn Fn(&mut Vec<String>)| {
+        body.extend(["mov.u32 %r_pl_c, 0;".into(), format!("L_PL_{label}_{tag}:")]);
+        if skip_to > skip_from {
+            body.extend([
+                format!("setp.ge.u32 %p_pl_skip, %r_pl_c, {skip_from};"),
+                format!("setp.lt.u32 %p_pl_loop, %r_pl_c, {skip_to};"),
+                "and.pred %p_pl_skip, %p_pl_skip, %p_pl_loop;".into(),
+                format!("@%p_pl_skip bra L_PL_{label}_NEXT_{tag};"),
+            ]);
+        }
         element(body, "%r_pl_c", "%r_pl_a");
         emit_load_query_element(body, spec, "%r_pl_a", "%f_pl_xa");
+        each(body);
         body.extend([
-            "fma.rn.f32 %f_pl_ss, %f_pl_xa, %f_pl_xa, %f_pl_ss;".into(),
+            format!("L_PL_{label}_NEXT_{tag}:"),
             "add.u32 %r_pl_c, %r_pl_c, 1;".into(),
             format!("setp.lt.u32 %p_pl_loop, %r_pl_c, {d};"),
-            format!("@%p_pl_loop bra L_PL_SUM_{tag};"),
+            format!("@%p_pl_loop bra L_PL_{label}_{tag};"),
+        ]);
+    };
+    // Pairs `0..pairs`, pair `%r_pl_p`, each through `each`.
+    let each_pair = |body: &mut Vec<String>, label: &str, each: &dyn Fn(&mut Vec<String>)| {
+        body.extend(["mov.u32 %r_pl_p, 0;".into(), format!("L_PL_{label}_{tag}:")]);
+        pair(body);
+        each(body);
+        body.extend([
+            "add.u32 %r_pl_p, %r_pl_p, 1;".into(),
+            format!("setp.lt.u32 %p_pl_loop, %r_pl_p, {pairs};"),
+            format!("@%p_pl_loop bra L_PL_{label}_{tag};"),
+        ]);
+    };
+    // The norm's factor `1 / sqrt(mean(y^2) + eps)` of the row `y` it meets, which the weight multiplies element by element.
+    let rope_first = prologue.rope.is_some() && prologue.rope_first;
+    if let Some(eps) = prologue.norm_eps {
+        body.push("mov.f32 %f_pl_ss, 0f00000000;".into());
+        if rope_first {
+            each_pair(body, "SUMPAIR", &|body: &mut Vec<String>| {
+                turn(body);
+                body.extend(["fma.rn.f32 %f_pl_ss, %f_pl_ya, %f_pl_ya, %f_pl_ss;".into(), "fma.rn.f32 %f_pl_ss, %f_pl_yb, %f_pl_yb, %f_pl_ss;".into()]);
+            });
+        }
+        let skip = if rope_first { (first, last) } else { (0, 0) };
+        columns(body, skip, "SUM", &|body: &mut Vec<String>| body.push("fma.rn.f32 %f_pl_ss, %f_pl_xa, %f_pl_xa, %f_pl_ss;".into()));
+        body.extend([
             format!("mul.f32 %f_pl_ss, %f_pl_ss, 0f{:08X};", (1.0f32 / d as f32).to_bits()),
             format!("add.f32 %f_pl_ss, %f_pl_ss, 0f{eps:08X};"),
             "rsqrt.approx.f32 %f_pl_r, %f_pl_ss;".into(),
@@ -2313,98 +2453,27 @@ pub(super) fn emit_query_prologue(body: &mut Vec<String>, spec: &AttentionCodege
             ]);
         }
     };
-    let (first, last) = match prologue.rope {
-        Some(rope) => {
-            let start = if rope.trailing { d - rope.rotary_dim } else { 0 };
-            let half = rope.rotary_dim / 2;
-            // The tables' row of the query: `[B|1, Sq, rotary_dim / 2]`.
-            let batch = match spec.surface.layout {
-                AttentionLayout::Bshd => "%r_batch".to_string(),
-                AttentionLayout::Bhsd => {
-                    body.push(format!("div.u32 %r_pl_b, {}, {};", row.bh, spec.surface.heads));
-                    "%r_pl_b".to_string()
-                }
-            };
-            if rope.rows {
-                body.push(format!("mad.lo.u32 %r_pl_t, {batch}, %r_seq_q, {};", row.tok));
-            } else {
-                body.push(format!("mov.u32 %r_pl_t, {};", row.tok));
-            }
-            body.extend([
-                format!("mul.wide.u32 %rd_pl_cs, %r_pl_t, {};", 4 * half),
-                "ld.param.u64 %rd_pl_ptr, [ptr_query_cos];".into(),
-                "cvta.to.global.u64 %rd_pl_ptr, %rd_pl_ptr;".into(),
-                "add.u64 %rd_pl_cos, %rd_pl_cs, %rd_pl_ptr;".into(),
-                "ld.param.u64 %rd_pl_ptr, [ptr_query_sin];".into(),
-                "cvta.to.global.u64 %rd_pl_ptr, %rd_pl_ptr;".into(),
-                "add.u64 %rd_pl_cs, %rd_pl_cs, %rd_pl_ptr;".into(),
-                "mov.u32 %r_pl_p, 0;".into(),
-                format!("L_PL_PAIR_{tag}:"),
-            ]);
-            // Pair `p`: columns `start + 2p` and the next, or `start + p` and `half` past it.
-            if rope.interleaved {
-                body.extend([format!("mad.lo.u32 %r_pl_ca, %r_pl_p, 2, {start};"), "add.u32 %r_pl_cb, %r_pl_ca, 1;".into()]);
-            } else {
-                body.extend([format!("add.u32 %r_pl_ca, %r_pl_p, {start};"), format!("add.u32 %r_pl_cb, %r_pl_ca, {half};")]);
-            }
-            element(body, "%r_pl_ca", "%r_pl_a");
-            element(body, "%r_pl_cb", "%r_pl_bb");
-            emit_load_query_element(body, spec, "%r_pl_a", "%f_pl_xa");
-            emit_load_query_element(body, spec, "%r_pl_bb", "%f_pl_xb");
-            if !prologue.rope_first {
+    if prologue.rope.is_some() {
+        each_pair(body, "PAIR", &|body: &mut Vec<String>| {
+            if !rope_first {
                 normed(body, "%f_pl_xa", "%r_pl_ca");
                 normed(body, "%f_pl_xb", "%r_pl_cb");
             }
-            body.extend([
-                "mul.wide.u32 %rd_pl_ptr, %r_pl_p, 4;".into(),
-                "add.u64 %rd_pl_ptr, %rd_pl_ptr, %rd_pl_cos;".into(),
-                "ld.global.f32 %f_pl_c, [%rd_pl_ptr];".into(),
-                "mul.wide.u32 %rd_pl_ptr, %r_pl_p, 4;".into(),
-                "add.u64 %rd_pl_ptr, %rd_pl_ptr, %rd_pl_cs;".into(),
-                "ld.global.f32 %f_pl_s, [%rd_pl_ptr];".into(),
-                // `(a cos - b sin, b cos + a sin)`.
-                "mul.f32 %f_pl_ya, %f_pl_xb, %f_pl_s;".into(),
-                "neg.f32 %f_pl_ya, %f_pl_ya;".into(),
-                "fma.rn.f32 %f_pl_ya, %f_pl_xa, %f_pl_c, %f_pl_ya;".into(),
-                "mul.f32 %f_pl_yb, %f_pl_xa, %f_pl_s;".into(),
-                "fma.rn.f32 %f_pl_yb, %f_pl_xb, %f_pl_c, %f_pl_yb;".into(),
-            ]);
-            if prologue.rope_first {
+            turn(body);
+            if rope_first {
                 normed(body, "%f_pl_ya", "%r_pl_ca");
                 normed(body, "%f_pl_yb", "%r_pl_cb");
             }
             emit_store_query_element(body, spec, "%r_pl_a", "%f_pl_ya");
             emit_store_query_element(body, spec, "%r_pl_bb", "%f_pl_yb");
-            body.extend([
-                "add.u32 %r_pl_p, %r_pl_p, 1;".into(),
-                format!("setp.lt.u32 %p_pl_loop, %r_pl_p, {half};"),
-                format!("@%p_pl_loop bra L_PL_PAIR_{tag};"),
-            ]);
-            (start, start + rope.rotary_dim)
-        }
-        None => (0, 0),
-    };
+        });
+    }
     // The columns no rotation takes, normed.
     if prologue.norm_eps.is_some() {
-        body.extend(["mov.u32 %r_pl_c, 0;".into(), format!("L_PL_REST_{tag}:")]);
-        if last > first {
-            body.extend([
-                format!("setp.ge.u32 %p_pl_skip, %r_pl_c, {first};"),
-                format!("setp.lt.u32 %p_pl_loop, %r_pl_c, {last};"),
-                "and.pred %p_pl_skip, %p_pl_skip, %p_pl_loop;".into(),
-                format!("@%p_pl_skip bra L_PL_NEXT_{tag};"),
-            ]);
-        }
-        element(body, "%r_pl_c", "%r_pl_a");
-        emit_load_query_element(body, spec, "%r_pl_a", "%f_pl_xa");
-        normed(body, "%f_pl_xa", "%r_pl_c");
-        emit_store_query_element(body, spec, "%r_pl_a", "%f_pl_xa");
-        body.extend([
-            format!("L_PL_NEXT_{tag}:"),
-            "add.u32 %r_pl_c, %r_pl_c, 1;".into(),
-            format!("setp.lt.u32 %p_pl_loop, %r_pl_c, {d};"),
-            format!("@%p_pl_loop bra L_PL_REST_{tag};"),
-        ]);
+        columns(body, (first, last), "REST", &|body: &mut Vec<String>| {
+            normed(body, "%f_pl_xa", "%r_pl_c");
+            emit_store_query_element(body, spec, "%r_pl_a", "%f_pl_xa");
+        });
     }
     // Where the forward keeps `Q'`, the row as it now lies in the tile, 16 bytes at a time (eight elements lie together
     // in any of the tile's layouts).

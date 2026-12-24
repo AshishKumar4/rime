@@ -296,6 +296,16 @@ impl AttentionCodegenSpec {
         )
     }
 
+    /// The heads a forward's grid counts in its third axis, beside the splits of the keys: `[B, S, H, D]`'s query heads,
+    /// or key heads where a tile packs a group's query heads; none of `[BH, S, D]`, whose second axis holds them.
+    pub(super) fn grid_heads(&self) -> u32 {
+        match (self.surface.layout, self.packed_heads > 1) {
+            (AttentionLayout::Bhsd, _) => 1,
+            (AttentionLayout::Bshd, true) => self.surface.heads / self.gqa_ratio,
+            (AttentionLayout::Bshd, false) => self.surface.heads,
+        }
+    }
+
     /// The queries of a tile: its rows, over the heads it packs.
     pub(super) fn tile_tokens(&self) -> u32 {
         self.block_q / self.packed_heads.max(1)
@@ -510,6 +520,11 @@ pub fn plan_attention_with_facts(
     {
         return Err(AttentionPlanError::InvalidGqaRatio.into());
     }
+    // A forward's grid holds the heads (key heads where a tile packs a group's) times the splits of the keys in its third
+    // axis, within CUDA's.
+    if forward && u64::from(spec.grid_heads()) * u64::from(spec.kv_splits) > u64::from(CUDA_MAX_GRID_YZ) {
+        return Err(AttentionPlanError::InvalidSplitCount.into());
+    }
     // A tile packs whole groups of a key head's query heads, of the rows a model's projections lay out, by itself; a cache
     // and splits belong to a forward, whose partials take no fill's tail.
     let packed = spec.packed_heads.max(1);
@@ -562,6 +577,16 @@ pub fn plan_attention_with_facts(
             forward || surface.delta || !(back.query || back.key) || back.key && surface.dq_only || !rope_fits(back.rope, spec.head_dim)
         })
         || surface.deterministic && forward
+        // A deterministic call orders the key tiles' adds into `dQ` (and a separable bias's query terms); a bias's
+        // gradient that CTAs of several rows, heads or key tiles share has no order.
+        // A deterministic call's adds into one word come in a fixed order: those of one CTA's warps in their order
+        // (`bwd::emit_ordered_columns`), and of CTAs only in their turns.
+        || surface.deterministic && surface.bias_grads && surface.bias.is_some_and(Bias::grads_meet_across_ctas)
+        // Rows the batch rows choose and a table of pages each say where a row's keys lie; a cache takes one.
+        || surface.cache.is_some_and(|cache| cache.sources && cache.pages.is_some())
+        // The gate's, the query prologue's and the delta pass's loads and stores are of 16-bit elements.
+        || spec.dtype.element_bits() == 8
+            && (surface.gate.is_some() || surface.query_prologue.is_some() || surface.delta || surface.rope_pullback.is_some())
     {
         return Err(AttentionPlanError::InvalidDimensions.into());
     }
@@ -866,11 +891,10 @@ fn build_attention_formal_abi(
         let mut rets = if spec.writes_partials() {
             let bh = if tokens { Dim::MulDivArgDim { arg: q, dim: 0, mul: heads16, div: 1 } } else { Dim::EqArgDim { arg: q, dim: 0 } };
             let parts = Dim::Fixed(spec.kv_splits);
-            // The partials' columns are the values' (their last), or the keys' leading ones.
-            let columns = if surface.values_in_key {
-                Dim::Fixed(spec.value_dim)
-            } else {
-                Dim::EqArgDim { arg: v, dim: if tokens || !own_rows { 3 } else { 2 } }
+            // The partials' columns are the values' (their last axis, whatever their layout), or the keys' leading ones.
+            let columns = match args[usize::from(v)].rank {
+                Some(rank) if !surface.values_in_key => Dim::EqArgDim { arg: v, dim: rank - 1 },
+                _ => Dim::Fixed(spec.value_dim),
             };
             vec![
                 buffer(f32_mask, &[bh, Dim::EqArgDim { arg: q, dim: 1 }, parts, columns], None),
@@ -1127,14 +1151,15 @@ fn build_attention_formal_abi(
         let [inner, _, rows, ..] = head_rows.box_dim;
         Ok::<_, String>(crate::codegen::abi::FormalTmaExpectation { box_dim: [inner, spec.packed_heads, rows, 1, 1], ..head_rows })
     };
-    let key_map = |param: u8, rows: u32, inner: u32, swizzle: SwizzleMode| {
-        if pages.is_some_and(|pages| pages.head_major) {
+    let key_map = |param: u8, rows: u32, inner: u32, swizzle: SwizzleMode| match pages {
+        Some(Pages { head_major: true, .. }) => {
             let page_rows = derive_expected_tma_spec(param, 3, rows, inner, spec.dtype, swizzle)?;
             let [inner, rows, ..] = page_rows.box_dim;
             Ok(crate::codegen::abi::FormalTmaExpectation { rank: 4, box_dim: [inner, rows, 1, 1, 1], ..page_rows })
-        } else {
-            map(param, rows, inner, swizzle)
         }
+        // A page-major pool `[P, size, Hkv, W]` lies as `[B, S, H, W]` rows do, whatever the queries' layout.
+        Some(_) => derive_expected_head_tma_spec(param, rows, inner, spec.dtype, swizzle),
+        None => map(param, rows, inner, swizzle),
     };
     let mut tma_expectations = Vec::new();
     if uses_tma {
@@ -1164,7 +1189,7 @@ fn build_attention_formal_abi(
         let packed = spec.packed_heads.max(1);
         let groups = gqa / packed;
         let (x_div, x_mul) = if packed > 1 { (spec.tile_tokens(), groups) } else { (spec.block_q, plan.cta_group_size) };
-        let z_heads = if !tokens { 1 } else if packed > 1 { kv_heads } else { heads };
+        let z_heads = spec.grid_heads();
         (
             [
                 GridDimRule::CeilDivArgDim { arg: q, dim: 1, div: x_div, mul: x_mul },
@@ -2745,7 +2770,8 @@ fn build_blackwell_tcgen05_attn_kernel(
         }
         body.extend([format!("mad.lo.u32 %r_pl_local, %r_g, {rows}, %r_local_q;"), format!("add.u32 %r_pl_tile, %r_smem32, {q_off};")]);
         let tile = surface::QueryTile::Atoms { pitch: local_q, swizzle: spec.swizzle };
-        surface::emit_query_prologue(&mut body, spec, ("%r_pl_tile", tile), ("%r_pl_local", "%p_active_warp"), "SM");
+        // The tile's row, and the block's (`%r_q_r0`), the second CTA's of a pair past the first's.
+        surface::emit_query_prologue(&mut body, spec, ("%r_pl_tile", tile), ("%r_pl_local", "%r_q_r0", "%p_active_warp"), "SM");
         body.extend([
             "fence.proxy.async.shared::cta;".into(),
             "bar.warp.sync 0xffffffff;".into(),
@@ -3524,7 +3550,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             format!("add.u32 %r_pl_tile, %r_smem32, {q_off};"),
         ]);
         let tile = surface::QueryTile::Atoms { pitch: spec.block_q, swizzle: spec.swizzle };
-        surface::emit_query_prologue(&mut body, spec, ("%r_pl_tile", tile), ("%r_pl_local", "%p_pl_act"), "H");
+        surface::emit_query_prologue(&mut body, spec, ("%r_pl_tile", tile), ("%r_pl_local", "%r_pl_local", "%p_pl_act"), "H");
         body.extend(["fence.proxy.async.shared::cta;".into(), format!("bar.sync 1, {};", 128 * consumers)]);
     }
     // Consumer warpgroup row coordinates: wgmma Table-139 (`warp = (tid - 128) >> 5`, `group = lane >> 2`),
@@ -4115,7 +4141,7 @@ fn build_mma_sync_attn_kernel(
             if spec.surface.query_prologue.is_some() {
                 body.push(format!("setp.lt.u32 %p_pl_act, %r_tid, {};", spec.block_q));
                 let tile = if uses_tma { surface::QueryTile::Atoms { pitch: spec.block_q, swizzle: spec.swizzle } } else { surface::QueryTile::Rows };
-                surface::emit_query_prologue(body, spec, ("%r_q_addr", tile), ("%r_tid", "%p_pl_act"), "MS");
+                surface::emit_query_prologue(body, spec, ("%r_q_addr", tile), ("%r_tid", "%r_tid", "%p_pl_act"), "MS");
                 body.push("bar.sync 0;".into());
             }
             body.push("L_QUERIES_HERE:".into());
@@ -4249,6 +4275,15 @@ fn build_mma_sync_attn_kernel(
     await_queries(&mut body, "LAST");
     if !uses_tma {
         body.push("cp.async.wait_group 0;".into());
+    }
+    // A tile of queries no key reaches (its spans' or its cache's) still keeps `Q'`, which the first step's prologue would
+    // have written.
+    if spec.surface.query_prologue.is_some_and(|prologue| prologue.keeps) && (spec.surface.spans.is_some() || spec.surface.cache.is_some()) {
+        body.extend(["setp.ne.u32 %p_done, %r_kv_tiles, 0;".into(), "@%p_done bra L_PL_WALKED;".into(), "bar.sync 0;".into()]);
+        body.push(format!("setp.lt.u32 %p_pl_act, %r_tid, {};", spec.block_q));
+        let tile = if uses_tma { surface::QueryTile::Atoms { pitch: spec.block_q, swizzle: spec.swizzle } } else { surface::QueryTile::Rows };
+        surface::emit_query_prologue(&mut body, spec, ("%r_q_addr", tile), ("%r_tid", "%r_tid", "%p_pl_act"), "ME");
+        body.push("L_PL_WALKED:".into());
     }
     emit_two_row_o_epilogue(&mut body, spec, o_n_tiles, "L_MMA");
     body.push("bar.sync 0;".into());
@@ -4829,7 +4864,7 @@ mod tests {
             page_size: 16,
             mask: AttentionMask::SlidingWindow { window_size: 4096 },
             softcap: true,
-            has_sinks: true,
+            has_sinks: false,
             has_doc_ids: false,
             accurate: false,
             uses_pdl: true,
@@ -4840,6 +4875,10 @@ mod tests {
             keeps_probabilities: false,
         };
         let p_dec = derive_attention_plan(dec_req, b300).unwrap();
+        // A split call's sinks join at its merge, on the forward and the vector kernels alike.
+        for planned in [derive_attention_plan, derive_vector_decode_plan] {
+            assert_eq!(planned(AttentionPlanRequest { has_sinks: true, ..dec_req }, b300).unwrap_err(), AttentionPlanError::InvalidSplitCount);
+        }
         assert_eq!(p_dec.gqa_ratio, 8);
         assert!(p_dec.gqa_packed_q);
         assert!(p_dec.kv_splits >= 8);
@@ -5026,6 +5065,7 @@ mod tests {
                 seq_kv: 1024,
                 page_size: 0,
                 has_doc_ids: true,
+                has_sinks: true,
                 uses_pdl: pdl,
                 ..dec_req
             };
@@ -5048,6 +5088,7 @@ mod tests {
                 seq_kv: 1024,
                 page_size: 0,
                 has_doc_ids: true,
+                has_sinks: true,
                 uses_pdl: pdl,
                 ..dec_req
             };
@@ -5347,7 +5388,7 @@ mod tests {
             page_size: page_size as u32,
             mask: AttentionMask::SlidingWindow { window_size: 6 },
             softcap: true,
-            has_sinks: true,
+            has_sinks: false,
             has_doc_ids: false,
             accurate: true,
             uses_pdl: false,
@@ -5364,10 +5405,11 @@ mod tests {
             kv_head_major_pages: false,
         })
         .unwrap();
-        let merge_k = emit_decode_merge_ptx(merge_of(TargetSm::Sm100a, ReductionIoDType::F32, AttentionPlanRequest {
-                kind: AttentionScheduleKind::DecodeMerge,
-                ..dec_req
-            }))
+        // The merge folds the heads' sinks after the parts.
+        let merge_k = emit_decode_merge_ptx(DecodeMergeSpec {
+            sinks: Some(Sinks::Head),
+            ..merge_of(TargetSm::Sm100a, ReductionIoDType::F32, AttentionPlanRequest { kind: AttentionScheduleKind::DecodeMerge, ..dec_req })
+        })
         .unwrap();
 
         let q: Vec<f32> = (0..batch * sq * hq * dqk)
@@ -5400,9 +5442,8 @@ mod tests {
                 ("p_v", ParamVal::Buf(2)),
                 ("p_kv_lens", ParamVal::Buf(3)),
                 ("p_page_table", ParamVal::Buf(4)),
-                ("p_sinks", ParamVal::Buf(5)),
-                ("p_po", ParamVal::Buf(6)),
-                ("p_plse", ParamVal::Buf(7)),
+                ("p_po", ParamVal::Buf(5)),
+                ("p_plse", ParamVal::Buf(6)),
                 ("p_batch", ParamVal::U32(batch as u32)),
                 ("p_seq_q", ParamVal::U32(sq as u32)),
                 ("p_kv_stride", ParamVal::U32(page_size as u32)),
@@ -5417,7 +5458,6 @@ mod tests {
                 f32_bytes(&v_pages),
                 s32_bytes(&kv_lens),
                 s32_bytes(&page_table),
-                f32_bytes(&sinks),
                 vec![0u8; batch * hq * sq * splits * dv * 4],
                 vec![0u8; batch * hq * sq * splits * 4],
             ],
@@ -5433,14 +5473,16 @@ mod tests {
                 ("p_plse", ParamVal::Buf(1)),
                 ("p_out", ParamVal::Buf(2)),
                 ("p_lse", ParamVal::Buf(3)),
+                ("p_sinks", ParamVal::Buf(4)),
                 ("p_bh", ParamVal::U32((batch * hq) as u32)),
                 ("p_seq_q", ParamVal::U32(sq as u32)),
             ],
             vec![
+                split_res.buffers[5].clone(),
                 split_res.buffers[6].clone(),
-                split_res.buffers[7].clone(),
                 vec![0u8; batch * hq * sq * dv * 4],
                 vec![0u8; batch * hq * sq * 4],
+                f32_bytes(&sinks),
             ],
         );
         let dec_out = read_f32s(&merge_res.buffers[2]);
@@ -5980,11 +6022,16 @@ mod tests {
         }
         let mut nan_plse = vec![f32::NEG_INFINITY; batch * hq * sq * splits];
         nan_plse[0] = 1.0;
+        let plain = emit_decode_merge_ptx(merge_of(TargetSm::Sm100a, ReductionIoDType::F32, AttentionPlanRequest {
+            kind: AttentionScheduleKind::DecodeMerge,
+            ..dec_req
+        }))
+        .unwrap();
         let nan_mrg = run_ptx_grid(
-            &merge_k.ptx_text,
+            &plain.ptx_text,
             [(batch * hq) as u32, sq as u32],
-            merge_k.threads_per_block,
-            merge_k.smem_bytes,
+            plain.threads_per_block,
+            plain.smem_bytes,
             &[
                 ("p_po", ParamVal::Buf(0)),
                 ("p_plse", ParamVal::Buf(1)),
@@ -6391,8 +6438,8 @@ mod tests {
             }
         }
 
-        // 4. Planner witnesses: `page_size=96` lines up with key tiles of 32, on the forward and the merge after it;
-        //    tight `max_smem=49,152` BF16 D=192 finds a legal `64x16` tensor-core QSA tile, auto and at `block_q=64`.
+        // 4. Planner witnesses: `page_size=96` lines up with key tiles of 32 on the forward, whose merge walks no keys and
+        //    takes the split's parts whatever its tile; tight `max_smem=49,152` BF16 D=192 finds a legal `64x16` tensor-core QSA tile, auto and at `block_q=64`.
         {
             let facts103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
             for kind in [
@@ -6400,34 +6447,36 @@ mod tests {
                 AttentionScheduleKind::DecodeDirect,
                 AttentionScheduleKind::DecodeMerge,
             ] {
-                let p = derive_attention_plan(
-                    AttentionPlanRequest {
-                        kind,
-                        dtype: MmaDType::Bf16,
-                        batch: 1,
-                        seq_q: 1,
-                        seq_kv: 384,
-                        num_q_heads: 32,
-                        num_kv_heads: 4,
-                        head_dim: 128,
-                        value_dim: 128,
-                        page_size: 96,
-                        mask: AttentionMask::Full,
-                        softcap: false,
-                        has_sinks: false,
-                        has_doc_ids: false,
-                        accurate: false,
-                        uses_pdl: false,
-                        requested_block_q: 0,
-                        requested_block_kv: 0,
-                        requested_stages: 0,
-                        requested_splits: 0,
-                        keeps_probabilities: false,
-                    },
-                    facts103,
-                )
-                .unwrap();
-                assert_eq!(p.block_kv, 32, "page_size=96 must select legal block_kv=32 for {kind:?}");
+                let request = AttentionPlanRequest {
+                    kind,
+                    dtype: MmaDType::Bf16,
+                    batch: 1,
+                    seq_q: 1,
+                    seq_kv: 384,
+                    num_q_heads: 32,
+                    num_kv_heads: 4,
+                    head_dim: 128,
+                    value_dim: 128,
+                    page_size: 96,
+                    mask: AttentionMask::Full,
+                    softcap: false,
+                    has_sinks: false,
+                    has_doc_ids: false,
+                    accurate: false,
+                    uses_pdl: false,
+                    requested_block_q: 0,
+                    requested_block_kv: 0,
+                    requested_stages: 0,
+                    requested_splits: 0,
+                    keeps_probabilities: false,
+                };
+                let p = derive_attention_plan(request, facts103).unwrap();
+                if kind == AttentionScheduleKind::DecodeMerge {
+                    let split = derive_attention_plan(AttentionPlanRequest { kind: AttentionScheduleKind::DecodeSplitKv, ..request }, facts103).unwrap();
+                    assert_eq!((p.block_kv, p.kv_splits), (1, split.kv_splits));
+                } else {
+                    assert_eq!(p.block_kv, 32, "page_size=96 must select legal block_kv=32 for {kind:?}");
+                }
             }
             let tight = NvidiaTargetFacts { max_smem_bytes: 49_152, ..facts103 };
             for req_bq in [0u32, 64] {

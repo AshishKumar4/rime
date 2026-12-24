@@ -26,10 +26,10 @@ use rime_ptx::codegen::reduction::ReductionIoDType;
 use crate::plan::{PlanOutcome, PlanResult};
 use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
-    AttrMap, PlanCursor, check_compile_target, check_plan_target,
-    device_facts, emission_failure, emit_reason, finalize_stage4_compile, finalize_stage4_plan_abi,
-    io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8,
-    positive_u32_dim, wire_dtype_to_io_dtype, wire_dtype_to_mma_dtype,
+    AttrMap, PlanCursor, check_compile_target, check_plan_target, decode_hook_program,
+    device_facts, emission_failure, emit_reason, encode_hook_program, finalize_stage4_compile,
+    finalize_stage4_plan_abi, io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8,
+    mma_dtype_to_u8, positive_u32_dim, wire_dtype_to_io_dtype, wire_dtype_to_mma_dtype,
 };
 use crate::wire::{
     CompileKernelRequest, Dtype, OutputAlias, RegionPlanRequest,
@@ -385,22 +385,6 @@ impl PlanHooks {
     pub fn is_empty(&self) -> bool {
         self.epilogue.is_none() && self.a.is_none() && self.b.is_none()
     }
-}
-
-/// A program's canonical text, its length first.
-fn encode_program(out: &mut Vec<u8>, program: &Program) -> Result<(), XlaError> {
-    let text = program.canonical();
-    let length = u32::try_from(text.len()).map_err(|_| XlaError::Wire("a GEMM hook program past 4 GiB".into()))?;
-    out.extend_from_slice(&length.to_le_bytes());
-    out.extend_from_slice(text.as_bytes());
-    Ok(())
-}
-
-fn decode_program(cur: &mut PlanCursor<'_>) -> Result<Program, XlaError> {
-    let length = cur.read_u32()? as usize;
-    let bytes = (0..length).map(|_| cur.read_u8()).collect::<Result<Vec<u8>, _>>()?;
-    let text = String::from_utf8(bytes).map_err(|_| XlaError::Wire("a GEMM hook program not UTF-8".into()))?;
-    Program::parse(&text).map_err(|error| XlaError::Wire(format!("unreadable GEMM hook program: {error}")))
 }
 
 /// The product type a program's one output is, which an operand read through it is multiplied as.
@@ -862,11 +846,11 @@ impl Stage4GemmPlan {
                 }
                 // Each program as its canonical text, an operand's after the type it lies as.
                 if let Some(program) = &self.hooks.epilogue {
-                    encode_program(&mut out, program)?;
+                    encode_hook_program(&mut out, program)?;
                 }
                 for (stored, program) in [&self.hooks.a, &self.hooks.b].into_iter().flatten() {
                     encode_stored(&mut out, *stored);
-                    encode_program(&mut out, program)?;
+                    encode_hook_program(&mut out, program)?;
                 }
             }
         }
@@ -975,14 +959,14 @@ impl Stage4GemmPlan {
                     requested_splits = rs;
                 }
                 if (flags & 0x08) != 0 {
-                    hooks.epilogue = Some(decode_program(&mut cur)?);
+                    hooks.epilogue = Some(decode_hook_program(&mut cur)?);
                 }
                 first = (flags & 0x40) != 0;
                 scatter = (flags & 0x80) != 0;
                 for (bit, read) in [(0x10, &mut hooks.a), (0x20, &mut hooks.b)] {
                     if (flags & bit) != 0 {
                         let stored = decode_stored(&mut cur)?;
-                        *read = Some((stored, decode_program(&mut cur)?));
+                        *read = Some((stored, decode_hook_program(&mut cur)?));
                     }
                 }
                 (flags & 0x01) != 0
