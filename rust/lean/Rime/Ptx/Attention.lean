@@ -4282,7 +4282,7 @@ private theorem decode_tile_request_spec (req : codegen.attention.plan.Attention
         requested_block_q := rows, requested_splits := 1#u32 } ⦄ := by
   unfold codegen.attention.plan.decode_tile_request
   step as ⟨s, _⟩
-  first | exact (WP.spec_ok _).mpr ⟨s, rfl⟩ | exact ⟨s, rfl⟩
+  exact ⟨s, rfl⟩
 
 /-- Whether a forward tile fits a decode (`decode_tile_fits`) is decided without failing. -/
 private theorem decode_tile_fits_spec (req : codegen.attention.plan.AttentionPlanRequest)
