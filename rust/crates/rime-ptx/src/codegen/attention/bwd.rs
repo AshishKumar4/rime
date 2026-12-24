@@ -36,7 +36,7 @@ use crate::codegen::prefetch::{
     Copies, StepRing, emit_shared_ring, insert_tmem_free, with_ring_registers,
 };
 use crate::codegen::tma::{
-    emit_smem_ld_addr, emit_tma_swizzle, emit_tma_tile_atoms, tma_atom_bytes, tma_atom_subtile_offset,
+    emit_smem_ld_addr, emit_tma_tile_atoms, tma_atom_bytes, tma_atom_subtile_offset,
 };
 
 const LN2_F32_HEX: &str = "0f3F317218";
@@ -547,13 +547,33 @@ fn with_query_ring(mut registers: Vec<PtxRegDecl>) -> Vec<PtxRegDecl> {
     with_ring_registers(registers)
 }
 
-/// Emits swizzled 8-element row chunk store of `%f_v0..%f_v7` into SMEM (`dst_base_reg`, row `row_reg`,
-/// column `col_base` inside `[rows, block_kv]`) matching `spec.dtype` and `p_swizzle`.
+/// The shared address `%r_p_off` of the 8-element chunk of row `row_reg` from column `col_base` of a `[rows, block_kv]`
+/// tile at `base_reg`, laid out as the tensor cores' loaders read it (`emit_smem_ld_addr`): atoms of `swizzle` where
+/// TMA lands the family's tiles (`uses_tma`), plain rows where copies do.
+#[allow(clippy::too_many_arguments)]
+fn emit_chunk_addr(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    (uses_tma, swizzle): (bool, SwizzleMode),
+    rows: u32,
+    block_kv: u32,
+    base_reg: &str,
+    row_reg: &str,
+    col_base: u32,
+) {
+    let row_bytes = dtype.checked_tile_bytes(block_kv).unwrap_or(0);
+    let atom_bytes = tma_atom_bytes(dtype, swizzle, block_kv);
+    let byte_col = dtype.checked_tile_bytes(col_base).unwrap_or(0);
+    emit_smem_ld_addr(body, "%r_p_off", base_reg, row_reg, "0", rows, row_bytes, atom_bytes, byte_col, uses_tma, swizzle, "%r_swz");
+}
+
+/// Emits the 8-element row chunk store of `%f_v0..%f_v7` into SMEM (`dst_base_reg`, row `row_reg`, column `col_base`
+/// inside `[rows, block_kv]`) in `spec.dtype`, laid out as `layout` has it (`emit_chunk_addr`).
 #[allow(clippy::too_many_arguments)]
 fn emit_store_8_elems_swizzled(
     body: &mut Vec<String>,
     dtype: MmaDType,
-    p_swizzle: SwizzleMode,
+    layout: (bool, SwizzleMode),
     rows: u32,
     block_kv: u32,
     dst_base_reg: &str,
@@ -563,20 +583,7 @@ fn emit_store_8_elems_swizzled(
     pred: Option<&str>,
 ) {
     let pfx = pred.map_or_else(String::new, |p| format!("@{p} "));
-    let p_atom_bytes = tma_atom_bytes(dtype, p_swizzle, block_kv).max(16);
-    let elem_bytes = (dtype.element_bits() / 8).max(1);
-    let col_bytes = col_base * elem_bytes;
-    let atom_idx = col_bytes / p_atom_bytes;
-    let in_atom_bytes = col_bytes % p_atom_bytes;
-    let atom_base_off = atom_idx * rows * p_atom_bytes;
-    body.push(format!(
-        "mad.lo.u32 %r_p_off, {row_reg}, {p_atom_bytes}, {in_atom_bytes};"
-    ));
-    emit_tma_swizzle(body, "%r_p_off", "%r_swz", p_swizzle);
-    if atom_base_off > 0 {
-        body.push(format!("add.u32 %r_p_off, %r_p_off, {atom_base_off};"));
-    }
-    body.push(format!("add.u32 %r_p_off, %r_p_off, {dst_base_reg};"));
+    emit_chunk_addr(body, dtype, layout, rows, block_kv, dst_base_reg, row_reg, col_base);
     match dtype {
         MmaDType::Bf16 | MmaDType::F16 => {
             let cvt = if matches!(dtype, MmaDType::F16) {
@@ -612,18 +619,7 @@ fn emit_store_8_elems_swizzled(
             body.push(format!(
                 "{pfx}st.shared.v4.f32 [%r_p_off], {{{val_prefix}0, {val_prefix}1, {val_prefix}2, {val_prefix}3}};"
             ));
-            let col4_bytes = (col_base + 4) * elem_bytes;
-            let atom4_idx = col4_bytes / p_atom_bytes;
-            let in_atom4_bytes = col4_bytes % p_atom_bytes;
-            let atom4_base = atom4_idx * rows * p_atom_bytes;
-            body.push(format!(
-                "mad.lo.u32 %r_p_off, {row_reg}, {p_atom_bytes}, {in_atom4_bytes};"
-            ));
-            emit_tma_swizzle(body, "%r_p_off", "%r_swz", p_swizzle);
-            if atom4_base > 0 {
-                body.push(format!("add.u32 %r_p_off, %r_p_off, {atom4_base};"));
-            }
-            body.push(format!("add.u32 %r_p_off, %r_p_off, {dst_base_reg};"));
+            emit_chunk_addr(body, dtype, layout, rows, block_kv, dst_base_reg, row_reg, col_base + 4);
             body.push(format!(
                 "{pfx}st.shared.v4.f32 [%r_p_off], {{{val_prefix}4, {val_prefix}5, {val_prefix}6, {val_prefix}7}};"
             ));
@@ -632,13 +628,13 @@ fn emit_store_8_elems_swizzled(
     }
 }
 
-/// Emits swizzled 8-element row chunk load from SMEM into `%f_p0..%f_p7` (`f32`), matching
-/// `emit_store_8_elems_swizzled` bit-for-bit.
+/// Emits the 8-element row chunk load from SMEM into `%f_p0..%f_p7` (`f32`) at the address its store takes
+/// (`emit_chunk_addr`).
 #[allow(clippy::too_many_arguments)]
 fn emit_load_8_elems_swizzled(
     body: &mut Vec<String>,
     dtype: MmaDType,
-    p_swizzle: SwizzleMode,
+    layout: (bool, SwizzleMode),
     rows: u32,
     block_kv: u32,
     src_base_reg: &str,
@@ -648,20 +644,7 @@ fn emit_load_8_elems_swizzled(
     pred: Option<&str>,
 ) {
     let pfx = pred.map_or_else(String::new, |p| format!("@{p} "));
-    let p_atom_bytes = tma_atom_bytes(dtype, p_swizzle, block_kv).max(16);
-    let elem_bytes = (dtype.element_bits() / 8).max(1);
-    let col_bytes = col_base * elem_bytes;
-    let atom_idx = col_bytes / p_atom_bytes;
-    let in_atom_bytes = col_bytes % p_atom_bytes;
-    let atom_base_off = atom_idx * rows * p_atom_bytes;
-    body.push(format!(
-        "mad.lo.u32 %r_p_off, {row_reg}, {p_atom_bytes}, {in_atom_bytes};"
-    ));
-    emit_tma_swizzle(body, "%r_p_off", "%r_swz", p_swizzle);
-    if atom_base_off > 0 {
-        body.push(format!("add.u32 %r_p_off, %r_p_off, {atom_base_off};"));
-    }
-    body.push(format!("add.u32 %r_p_off, %r_p_off, {src_base_reg};"));
+    emit_chunk_addr(body, dtype, layout, rows, block_kv, src_base_reg, row_reg, col_base);
     match dtype {
         MmaDType::Bf16 => {
             body.push(format!(
@@ -710,18 +693,7 @@ fn emit_load_8_elems_swizzled(
             body.push(format!(
                 "{pfx}ld.shared.v4.f32 {{{dst_prefix}0, {dst_prefix}1, {dst_prefix}2, {dst_prefix}3}}, [%r_p_off];"
             ));
-            let col4_bytes = (col_base + 4) * elem_bytes;
-            let atom4_idx = col4_bytes / p_atom_bytes;
-            let in_atom4_bytes = col4_bytes % p_atom_bytes;
-            let atom4_base = atom4_idx * rows * p_atom_bytes;
-            body.push(format!(
-                "mad.lo.u32 %r_p_off, {row_reg}, {p_atom_bytes}, {in_atom4_bytes};"
-            ));
-            emit_tma_swizzle(body, "%r_p_off", "%r_swz", p_swizzle);
-            if atom4_base > 0 {
-                body.push(format!("add.u32 %r_p_off, %r_p_off, {atom4_base};"));
-            }
-            body.push(format!("add.u32 %r_p_off, %r_p_off, {src_base_reg};"));
+            emit_chunk_addr(body, dtype, layout, rows, block_kv, src_base_reg, row_reg, col_base + 4);
             body.push(format!(
                 "{pfx}ld.shared.v4.f32 {{{dst_prefix}4, {dst_prefix}5, {dst_prefix}6, {dst_prefix}7}}, [%r_p_off];"
             ));
@@ -1228,7 +1200,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             emit_store_8_elems_swizzled(
                 &mut body,
                 spec.dtype,
-                p_swizzle,
+                (true, p_swizzle),
                 spec.block_q,
                 spec.block_kv,
                 "%r_p_addr",
@@ -1242,7 +1214,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             emit_store_8_elems_swizzled(
                 &mut body,
                 spec.dtype,
-                p_swizzle,
+                (true, p_swizzle),
                 spec.block_q,
                 spec.block_kv,
                 "%r_own_addr",
@@ -1264,7 +1236,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         emit_store_8_elems_swizzled(
             &mut body,
             spec.dtype,
-            p_swizzle,
+            (true, p_swizzle),
             spec.block_q,
             spec.block_kv,
             "%r_ds_addr",
@@ -1328,7 +1300,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             emit_load_8_elems_swizzled(
                 &mut body,
                 spec.dtype,
-                p_swizzle,
+                (true, p_swizzle),
                 spec.block_q,
                 spec.block_kv,
                 "%r_ds_addr",
@@ -1342,7 +1314,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             emit_load_8_elems_swizzled(
                 &mut body,
                 spec.dtype,
-                p_swizzle,
+                (true, p_swizzle),
                 spec.block_q,
                 spec.block_kv,
                 if own_p { "%r_own_addr" } else { "%r_p_addr" },
@@ -1390,7 +1362,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             emit_store_8_elems_swizzled(
                 &mut body,
                 spec.dtype,
-                p_swizzle,
+                (true, p_swizzle),
                 spec.block_q,
                 spec.block_kv,
                 "%r_ds_addr",
@@ -3383,6 +3355,9 @@ pub(super) fn build_attention_delta_kernel(
         NvidiaIsaFamily::BlackwellConsumerMmaTma => DpFamily::MmaSync { uses_tma: true },
         NvidiaIsaFamily::AmpereAdaMmaSync => DpFamily::MmaSync { uses_tma: false },
     };
+    // `dO` and `O` as the backward's loaders land them, which its product reads: atoms where TMA lands them, plain rows where
+    // copies do.
+    let layout = (!matches!(dp_family, DpFamily::MmaSync { uses_tma: false }), v_swz);
     // Where the product is in registers, each column group's part of its columns (`WarpGrid`): 32 rows of queries take
     // two column groups of the four warps.
     let s_parts = if blackwell { vec![(0, bkv)] } else { WarpGrid::of(bq, threads).parts(bkv, 8) };
@@ -3472,7 +3447,7 @@ pub(super) fn build_attention_delta_kernel(
                 if let Some(gate) = gate {
                     emit_delta_gate_chunk(&mut body, spec, gate, c);
                 }
-                emit_store_8_elems_swizzled(&mut body, spec.dtype, v_swz, rows, dv, addr, "%r_tid", c * 8, "%f_p", Some("%p_stage"));
+                emit_store_8_elems_swizzled(&mut body, spec.dtype, layout, rows, dv, addr, "%r_tid", c * 8, "%f_p", Some("%p_stage"));
             }
             if gate.is_some_and(|gate| gate.per_head) {
                 let cvt = if spec.dtype == MmaDType::F16 { "cvt.rn.f16.f32" } else { "cvt.rn.bf16.f32" };

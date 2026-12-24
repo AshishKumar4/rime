@@ -112,6 +112,24 @@ pub struct BackwardMakes {
 /// What a backward of every gradient makes, and what a forward's request names.
 pub const GRADIENTS_MADE: BackwardMakes = BackwardMakes { key_grads: true, query_grads: true, delta_of_output: false };
 
+/// Whether a call is a backward's delta of the output alone (`BackwardMakes::delta_of_output`), which runs a kernel of
+/// its own without a ring, on a forward's grid of its queries' tiles, heads and batch rows.
+pub const fn delta_of_output(is_bwd: bool, makes: BackwardMakes) -> bool {
+    is_bwd && !makes.query_grads && makes.delta_of_output
+}
+
+/// Whether a call's passes of 16-bit elements, the delta's, the gate's, the query prologue's and the rotations'
+/// pullback's loads and stores, take `dtype`: every type but those of 8 bits.
+pub const fn passes_take(dtype: MmaDType) -> bool {
+    dtype.element_bits() != 8
+}
+
+/// Whether a backward of `dtype` makes what `makes` asks as its emission takes it: a delta call (no queries' gradient),
+/// of either form, only of the 16-bit passes (`passes_take`).
+pub const fn makes_take(is_bwd: bool, makes: BackwardMakes, dtype: MmaDType) -> bool {
+    !is_bwd || makes.query_grads || passes_take(dtype)
+}
+
 /// Certified hardware launch plan for Stage 4 attention / decode / QSA kernels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttentionLaunchPlan {
@@ -1720,7 +1738,7 @@ pub fn derive_prefill_resources(
     validate_prefill_tiles(facts.family, is_bwd, dtype, block_q, block_kv, head_dim, value_dim, false)?;
     // A backward makes what the request says (`AttentionPlanRequest::makes`); a delta of the output runs a kernel of its
     // own.
-    let res = if is_bwd && !makes.query_grads && makes.delta_of_output {
+    let res = if delta_of_output(is_bwd, makes) {
         output_delta_resources(facts.family, dtype, block_q, block_kv, value_dim)?
     } else {
         derive_prefill_resources(PrefillTileConfig {
@@ -1892,9 +1910,16 @@ fn pick_prefill_staged(
     is_bwd: bool,
     rows: u32,
 ) -> Result<(u32, u32, u32, PrefillResources), AttentionPlanError> {
+    // A delta of the output has no ring: its kernel's one stage, whatever a request asks (as its emission takes it).
+    let ringless = delta_of_output(is_bwd, req.makes);
     let asked = req.requested_stages > 0;
-    let mut stages =
-        if asked { req.requested_stages } else { overlapped_stages(facts.family, is_bwd) };
+    let mut stages = if ringless {
+        1
+    } else if asked {
+        req.requested_stages
+    } else {
+        overlapped_stages(facts.family, is_bwd)
+    };
     loop {
         match pick_prefill_for_stages(req, facts, is_bwd, rows, stages) {
             Ok((block_q, block_kv, res)) => return Ok((stages, block_q, block_kv, res)),
@@ -1918,7 +1943,13 @@ fn check_prefill_caps(
     if req.requested_splits > 1 {
         return Err(AttentionPlanError::InvalidSplitCount);
     }
-    let grid_y_heads = if is_bwd {
+    // A delta call of either form takes the 16-bit passes; a backward walks its keys' tiles on its grid, but a delta of
+    // the output alone runs on a forward's, of its queries' tiles.
+    if !makes_take(is_bwd, req.makes, req.dtype) {
+        return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
+    }
+    let walks_keys = is_bwd && !delta_of_output(is_bwd, req.makes);
+    let grid_y_heads = if walks_keys {
         req.num_kv_heads
     } else {
         req.num_q_heads
@@ -1927,7 +1958,7 @@ fn check_prefill_caps(
     if grid_y > CUDA_MAX_GRID_YZ as u64 {
         return Err(AttentionPlanError::InvalidDimensions);
     }
-    let seq_axis = if is_bwd { req.seq_kv } else { req.seq_q };
+    let seq_axis = if walks_keys { req.seq_kv } else { req.seq_q };
     if seq_axis > CUDA_MAX_GRID_X {
         return Err(AttentionPlanError::InvalidDimensions);
     }
