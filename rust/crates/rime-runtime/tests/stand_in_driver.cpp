@@ -633,6 +633,8 @@ CUresult CUDAAPI cuMemPoolDestroy(CUmemoryPool pool) {
     return CUDA_SUCCESS;
 }
 CUresult CUDAAPI cuMemPoolSetAttribute(CUmemoryPool, CUmemPool_attribute, void*) { return CUDA_SUCCESS; }
+// What a pool keeps of what was let go of goes back to the host's allocator at once here.
+CUresult CUDAAPI cuMemPoolTrimTo(CUmemoryPool, size_t) { return CUDA_SUCCESS; }
 CUresult CUDAAPI cuMemAllocFromPoolAsync(CUdeviceptr* out, size_t bytes, CUmemoryPool, CUstream stream) {
     Guard guard(lock);
     CUresult allocated = allocate(out, bytes);
