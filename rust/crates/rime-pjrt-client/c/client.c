@@ -451,8 +451,11 @@ int rime_run_client(const PJRT_Api* api, const char* program, size_t size) {
     CHECK(failed(api, api->PJRT_Client_Devices(&nobody), PJRT_Error_Code_INVALID_ARGUMENT));
   }
   {
+    /* An executable that is not there serializes to nothing; a function the plugin lacks says so. */
     ARGS(PJRT_Executable_Serialize, missing);
-    CHECK(failed(api, api->PJRT_Executable_Serialize(&missing), PJRT_Error_Code_UNIMPLEMENTED));
+    CHECK(failed(api, api->PJRT_Executable_Serialize(&missing), PJRT_Error_Code_INVALID_ARGUMENT));
+    ARGS(PJRT_Buffer_UnsafePointer, unsafe_pointer);
+    CHECK(failed(api, api->PJRT_Buffer_UnsafePointer(&unsafe_pointer), PJRT_Error_Code_UNIMPLEMENTED));
   }
 
   create.struct_size = PJRT_Client_Create_Args_STRUCT_SIZE;
