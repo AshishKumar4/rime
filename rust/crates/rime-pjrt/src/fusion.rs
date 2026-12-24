@@ -18,7 +18,7 @@ use rime_xla::wire::{DeviceTarget, RegionPlanResponse};
 use crate::Error;
 use crate::kernel::{on_tensor_cores, stored_by_rows};
 use crate::number::{Element, Number};
-use crate::program::{Binary, Body, Compare, Composite, Function, Literal, Node, Op, Param, Program, Setting, Shape, Unary, Value};
+use crate::program::{Binary, Body, Compare, Composite, Function, Literal, Node, Op, Param, Program, Setting, Shape, Space, Unary, Value};
 
 /// Has each body of `program` that a device runs take Rime's composites where recognition finds them on `device`.
 pub(crate) fn recognize(program: &mut Program, device: &DeviceTarget) -> Result<(), Error> {
@@ -255,7 +255,8 @@ impl Read {
         program.bodies.push(Body { args, nodes: inside, results: defined });
         let (params, sharded) = (vec![Param::default(); found.operands.len()], vec![None; found.results.len()]);
         let name = found.composite_name.clone();
-        program.functions.push(Function { name: name.clone(), body: program.bodies.len() - 1, params, results: sharded });
+        let (body, spaces) = (program.bodies.len() - 1, vec![Space::Device; sharded.len()]);
+        program.functions.push(Function { name: name.clone(), body, params, results: sharded, spaces });
         let attrs = found.attrs.iter().map(|(name, value)| (name.clone(), setting(value))).collect();
         let composite = Composite { name, version: COMPOSITE_VERSION, attrs, function: program.functions.len() - 1 };
         let mut nodes = before;

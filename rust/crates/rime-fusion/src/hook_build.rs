@@ -1100,3 +1100,125 @@ const fn map_compare(c: CompareOp) -> Compare {
         CompareOp::Ne => Compare::Ne,
     }
 }
+
+/// Returns whether `v` has NO escaping live consumer outside `replaced_set` — walking forward
+/// through any peeled view/convert chain (`Reshape`, `Bitcast`, `Broadcast`, `Transpose`,
+/// `Convert`) so values stripped by `resolve_side_index` (such as `f32(term_bf16)`) or private
+/// view chains (`Reshape(Mul(...))`) are accurately recognized as feeding ONLY `replaced_set`.
+fn value_feeds_only_region(
+    graph: &Graph,
+    index: &GraphIndex,
+    v: ValueId,
+    replaced_set: &HashSet<NodeId>,
+    memo: &mut HashMap<ValueId, bool>,
+) -> bool {
+    if let Some(&res) = memo.get(&v) {
+        return res;
+    }
+    if index.is_graph_output(v) {
+        memo.insert(v, false);
+        return false;
+    }
+    // Insert `true` optimistically to break any hypothetical cycle in malformed graphs.
+    memo.insert(v, true);
+    for &u in index.users_of(v) {
+        if replaced_set.contains(&u) {
+            continue;
+        }
+        let unode = graph.node(u);
+        let is_peeled_wrapper = matches!(
+            unode.op,
+            Op::Convert | Op::Reshape | Op::Bitcast | Op::Broadcast { .. } | Op::Transpose { .. }
+        );
+        if !is_peeled_wrapper
+            || unode.results.len() != 1
+            || !value_feeds_only_region(graph, index, unode.results[0], replaced_set, memo)
+        {
+            memo.insert(v, false);
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns whether `sv` is a private external side operand whose unabsorbed producer would stay
+/// register-fused inside XLA's elementwise fusion rather than being materialized in DRAM (an
+/// elementwise compute op, or an expanding broadcast, reachable through private view ops whose
+/// values feed ONLY `replaced_set`).
+fn is_private_fusable_side(
+    graph: &Graph,
+    index: &GraphIndex,
+    sv: ValueId,
+    replaced_set: &HashSet<NodeId>,
+    only_region_memo: &mut HashMap<ValueId, bool>,
+) -> bool {
+    if !value_feeds_only_region(graph, index, sv, replaced_set, only_region_memo) {
+        return false;
+    }
+    let mut cur = sv;
+    let mut seen: HashSet<ValueId> = HashSet::new();
+    while seen.insert(cur) {
+        let Some((pid, _)) = index.producer_of(cur) else {
+            return false;
+        };
+        if replaced_set.contains(&pid) {
+            return false;
+        }
+        let node = graph.node(pid);
+        // Classify pure view/layout ops (`Bitcast`, `Reshape`, `Transpose`, `Broadcast`) BEFORE
+        // `is_elementwise()` (since `Bitcast` is marked elementwise in `ir.rs`).
+        match &node.op {
+            Op::Broadcast { .. } => {
+                let src = node.operands[0];
+                if graph.value_shape(cur).num_elements() > graph.value_shape(src).num_elements() {
+                    return true;
+                }
+                if !value_feeds_only_region(graph, index, src, replaced_set, only_region_memo) {
+                    return false;
+                }
+                cur = src;
+            }
+            Op::Reshape | Op::Bitcast | Op::Transpose { .. } => {
+                let src = node.operands[0];
+                if !value_feeds_only_region(graph, index, src, replaced_set, only_region_memo) {
+                    return false;
+                }
+                cur = src;
+            }
+            Op::Constant(_) => return false,
+            op if op.is_elementwise() => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Computes `(extra_materialized_bytes, severed_producers)` when a hook's external `sides` sever
+/// unabsorbed private elementwise/broadcast producers across an opaque custom-call boundary: each
+/// distinct severed value (deduplicated across caller-shared `seen`) forces an extra DRAM write +
+/// read (`2 * byte_size`) that unfused XLA fusion would have kept in registers.
+pub(crate) fn severed_side_materialization_cost(
+    graph: &Graph,
+    index: &GraphIndex,
+    sides: &[SlotShape],
+    replaced_set: &HashSet<NodeId>,
+    seen: &mut HashSet<ValueId>,
+    only_region_memo: &mut HashMap<ValueId, bool>,
+) -> (u64, usize) {
+    let mut bytes = 0u64;
+    let mut count = 0usize;
+    for side in sides {
+        let Some(sv) = side.value else {
+            continue;
+        };
+        if !seen.insert(sv) {
+            continue;
+        }
+        if is_private_fusable_side(graph, index, sv, replaced_set, only_region_memo) {
+            bytes = bytes
+                .saturating_add(graph.value_shape(sv).byte_size().unwrap_or(0).saturating_mul(2));
+            count += 1;
+        }
+    }
+    (bytes, count)
+}

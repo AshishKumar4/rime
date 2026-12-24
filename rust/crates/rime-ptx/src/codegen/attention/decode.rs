@@ -273,8 +273,8 @@ fn plan_flash_decode_core(
             dims: [
                 d_any,
                 d_any,
-                DimConstraint::Fixed(req.num_q_heads),
-                DimConstraint::Fixed(req.head_dim),
+                DimConstraint::Fixed(req.num_q_heads.into()),
+                DimConstraint::Fixed(req.head_dim.into()),
                 d_any,
             ],
             same_dtype_as_arg: None,
@@ -284,17 +284,17 @@ fn plan_flash_decode_core(
             rank: Some(4),
             dims: if is_paged && spec.kv_head_major_pages {
                 [
-                    DimConstraint::Fixed(req.num_kv_heads),
+                    DimConstraint::Fixed(req.num_kv_heads.into()),
                     d_any,
-                    DimConstraint::Fixed(plan.page_size),
+                    DimConstraint::Fixed(plan.page_size.into()),
                     eq_dqk,
                     d_any,
                 ]
             } else {
                 [
                     if is_paged { d_any } else { eq_b },
-                    if is_paged { DimConstraint::Fixed(plan.page_size) } else { d_any },
-                    DimConstraint::Fixed(req.num_kv_heads),
+                    if is_paged { DimConstraint::Fixed(plan.page_size.into()) } else { d_any },
+                    DimConstraint::Fixed(req.num_kv_heads.into()),
                     eq_dqk,
                     d_any,
                 ]
@@ -306,18 +306,18 @@ fn plan_flash_decode_core(
             rank: Some(4),
             dims: if is_paged && spec.kv_head_major_pages {
                 [
-                    DimConstraint::Fixed(req.num_kv_heads),
+                    DimConstraint::Fixed(req.num_kv_heads.into()),
                     DimConstraint::EqArgDim { arg: 1, dim: 1 },
-                    DimConstraint::Fixed(plan.page_size),
-                    DimConstraint::Fixed(req.value_dim),
+                    DimConstraint::Fixed(plan.page_size.into()),
+                    DimConstraint::Fixed(req.value_dim.into()),
                     d_any,
                 ]
             } else {
                 [
                     if is_paged { DimConstraint::EqArgDim { arg: 1, dim: 0 } } else { eq_b },
                     DimConstraint::EqArgDim { arg: 1, dim: 1 },
-                    DimConstraint::Fixed(req.num_kv_heads),
-                    DimConstraint::Fixed(req.value_dim),
+                    DimConstraint::Fixed(req.num_kv_heads.into()),
+                    DimConstraint::Fixed(req.value_dim.into()),
                     d_any,
                 ]
             },
@@ -383,13 +383,13 @@ fn plan_flash_decode_core(
             FormalBufferSpec {
                 dtype_mask: f32_mask,
                 rank: Some(4),
-                dims: [bh_dim, eq_sq, DimConstraint::Fixed(plan.kv_splits), eq_dv, d_any],
+                dims: [bh_dim, eq_sq, DimConstraint::Fixed(plan.kv_splits.into()), eq_dv, d_any],
                 same_dtype_as_arg: None,
             },
             FormalBufferSpec {
                 dtype_mask: f32_mask,
                 rank: Some(3),
-                dims: [bh_dim, eq_sq, DimConstraint::Fixed(plan.kv_splits), d_any, d_any],
+                dims: [bh_dim, eq_sq, DimConstraint::Fixed(plan.kv_splits.into()), d_any, d_any],
                 same_dtype_as_arg: None,
             },
         ]
@@ -1292,28 +1292,28 @@ pub fn plan_decode_merge_with_facts(
     let pointer = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
     let mut params = vec![pointer("p_po"), pointer("p_plse")];
     let mut arg_specs = vec![
-        buffer(f32_mask, &[any, any, DimConstraint::Fixed(splits), DimConstraint::Fixed(dv)]),
-        buffer(f32_mask, &[bh, sq, DimConstraint::Fixed(splits)]),
+        buffer(f32_mask, &[any, any, DimConstraint::Fixed(splits.into()), DimConstraint::Fixed(dv.into())]),
+        buffer(f32_mask, &[bh, sq, DimConstraint::Fixed(splits.into())]),
     ];
     match spec.sinks {
-        Some(Sinks::Head) => arg_specs.push(buffer(f32_mask, &[DimConstraint::Fixed(heads)])),
-        Some(Sinks::Query) => arg_specs.push(buffer(f32_mask, &[batch, sq, DimConstraint::Fixed(heads)])),
+        Some(Sinks::Head) => arg_specs.push(buffer(f32_mask, &[DimConstraint::Fixed(heads.into())])),
+        Some(Sinks::Query) => arg_specs.push(buffer(f32_mask, &[batch, sq, DimConstraint::Fixed(heads.into())])),
         None => {}
     }
     if spec.sinks.is_some() {
         params.push(pointer("p_sinks"));
     }
     if let Some(carried) = spec.carried {
-        let stats = buffer(f32_mask, &[batch, DimConstraint::Fixed(heads), sq]);
+        let stats = buffer(f32_mask, &[batch, DimConstraint::Fixed(heads.into()), sq]);
         arg_specs.extend([stats, stats]);
         params.extend([pointer("p_cm"), pointer("p_cl")]);
         if carried.values {
-            arg_specs.push(buffer(f32_mask, &[batch, sq, DimConstraint::Fixed(heads), DimConstraint::Fixed(dv)]));
+            arg_specs.push(buffer(f32_mask, &[batch, sq, DimConstraint::Fixed(heads.into()), DimConstraint::Fixed(dv.into())]));
             params.push(pointer("p_cacc"));
         }
     }
     if let Some(gate) = spec.gate {
-        arg_specs.push(buffer(io_mask, &[batch, sq, DimConstraint::Fixed(heads), DimConstraint::Fixed(if gate.per_head { 1 } else { dv })]));
+        arg_specs.push(buffer(io_mask, &[batch, sq, DimConstraint::Fixed(heads.into()), DimConstraint::Fixed(u64::from(if gate.per_head { 1 } else { dv }))]));
         params.push(pointer("p_gate"));
     }
     let mut param_roles: Vec<FormalParamRole> = (0..arg_specs.len() as u8).map(FormalParamRole::DeviceArg).collect();

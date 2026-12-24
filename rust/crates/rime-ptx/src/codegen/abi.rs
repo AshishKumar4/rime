@@ -24,7 +24,7 @@ pub const CUDA_MAX_GRID_Y: u32 = 65_535;
 pub const CUDA_MAX_GRID_Z: u32 = 65_535;
 
 const ABI_MAGIC: &[u8; 4] = b"RABI";
-const ABI_VERSION: u8 = 4;
+const ABI_VERSION: u8 = 5;
 
 /// Canonical length-delimited BLAKE3 fingerprint of emitted PTX source text, matching
 /// `rime_canon::framing::blake3_domain(b"dew.ptx.source.v1", ptx_text.as_bytes())`.
@@ -345,10 +345,10 @@ impl FormalScratchSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DimConstraint {
     AnyPos,
-    Fixed(u32),
+    Fixed(u64),
     MultipleOf(u32),
     LogicalMultipleOf(u32),
-    LogicalFixed(u32),
+    LogicalFixed(u64),
     EqArgDim { arg: u8, dim: u8 },
     DivArgDim { arg: u8, dim: u8, div: u16 },
     MulDivArgDim { arg: u8, dim: u8, mul: u16, div: u16 },
@@ -1173,10 +1173,10 @@ impl<'a> AbiCursor<'a> {
     fn read_dim_constraint(&mut self) -> Result<DimConstraint, String> {
         match self.read_u8()? {
             0 => Ok(DimConstraint::AnyPos),
-            1 => Ok(DimConstraint::Fixed(self.read_u32()?)),
+            1 => Ok(DimConstraint::Fixed(self.read_u64()?)),
             2 => Ok(DimConstraint::MultipleOf(self.read_u32()?)),
             3 => Ok(DimConstraint::LogicalMultipleOf(self.read_u32()?)),
-            4 => Ok(DimConstraint::LogicalFixed(self.read_u32()?)),
+            4 => Ok(DimConstraint::LogicalFixed(self.read_u64()?)),
             5 => Ok(DimConstraint::EqArgDim {
                 arg: self.read_u8()?,
                 dim: self.read_u8()?,
@@ -1832,13 +1832,13 @@ fn dim_rule_holds(
 ) -> bool {
     match rule {
         DimConstraint::AnyPos => extent > 0,
-        DimConstraint::Fixed(c) => extent == c as u64,
+        DimConstraint::Fixed(c) => extent == c,
         DimConstraint::AtLeast(min) => extent >= min as u64,
         DimConstraint::MultipleOf(m) => positive_multiple(Some(extent), m as u64),
         DimConstraint::LogicalMultipleOf(m) => {
             positive_multiple(extent.checked_mul(pack), m as u64)
         }
-        DimConstraint::LogicalFixed(c) => equals(extent.checked_mul(pack), c as u64),
+        DimConstraint::LogicalFixed(c) => equals(extent.checked_mul(pack), c),
         DimConstraint::EqArgDim { arg, dim } => equals(extent_of(args, arg, dim), extent),
         DimConstraint::EqRetDim { ret, dim } => equals(extent_of(rets, ret, dim), extent),
         DimConstraint::DivArgDim { arg, dim, div } => {
