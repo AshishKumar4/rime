@@ -642,7 +642,19 @@ pub fn derive_gemm_plan_for_layout(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    let plan = super::plan::derive_gemm_plan_for_b(req, facts, (b_kn, b_parts), reads)?;
+    if !matches!(b_parts, 1 | 2) {
+        return Err(GemmPlanError::InvalidDimensions);
+    }
+    // An N-minor B in parts lies in one buffer each, a row a part's `N / b_parts` columns: where those rows are no
+    // TMA stride, it is staged as it lies (`GemmReads`), though the parts' rows side by side would be one.
+    let parted =
+        b_kn && b_parts > 1 && !super::plan::gemm_row_stride_tma_aligned(req.dtype, req.n / u32::from(b_parts));
+    let reads = if parted {
+        GemmReads { b: Some(reads.b.unwrap_or(super::plan::RawOperand::Elements(req.dtype))), ..reads }
+    } else {
+        reads
+    };
+    let plan = super::plan::derive_gemm_plan_for_b(req, facts, b_kn, reads)?;
     Ok((plan, if b_kn { gemm_kn_b_swizzle(req, plan) } else { None }))
 }
 

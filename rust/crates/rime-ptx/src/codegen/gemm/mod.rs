@@ -6736,7 +6736,19 @@ mod tests {
                         round_pre_act: false,
                     };
                     let kernel = emit_stage4_gemm_ptx(spec).unwrap_or_else(|error| panic!("{what}: {error:?}"));
-                    assert!(kernel.module.kernels[0].name.contains("_p2"), "{what}");
+                    // A, the gates and the values as they lie: the kernel's ABI takes them (a TMA-loaded part's
+                    // rows its stride's, which the emulator's maps do not check).
+                    let (rows, cols) = if b_kn { (k, half) } else { (half, k) };
+                    let bf16 = crate::codegen::tma::BufferDType::Bf16;
+                    crate::codegen::abi::check_operands_and_grid_against_abi(
+                        &kernel.formal_abi,
+                        &[
+                            buf2(bf16, m as u64, k as u64),
+                            buf2(bf16, rows as u64, cols as u64),
+                            buf2(bf16, rows as u64, cols as u64),
+                        ],
+                    )
+                    .unwrap_or_else(|error| panic!("{what}: {error:?}"));
                     let a: Vec<f32> = (0..m * k).map(|i| value(i, 7)).collect();
                     let gates: Vec<f32> = (0..half * k).map(|i| value(i, 11)).collect();
                     let ups: Vec<f32> = (0..half * k).map(|i| value(i, 5)).collect();
@@ -6744,7 +6756,6 @@ mod tests {
                     let at = |part: &[f32], n: usize, kk: usize| {
                         if b_kn { part[kk * half + n] } else { part[n * k + kk] }
                     };
-                    let (rows, cols) = if b_kn { (k, half) } else { (half, k) };
                     let tma = |buf: usize, param: usize, rows: usize, cols: usize| {
                         let expected = kernel.formal_abi.tma_expectations.iter()
                             .find(|expected| usize::from(expected.param_index) == param)
