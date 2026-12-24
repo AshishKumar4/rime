@@ -46,7 +46,17 @@ use crate::codegen::tma::BufferDType;
 pub struct ChunkRecurrenceBwdSpec {
     pub target_sm: TargetSm,
     pub io_dtype: ReductionIoDType,
+    /// The keys' (and queries') heads, each read by `num_heads / key_heads` value heads (`Hk < Hv`, grouped
+    /// queries); zero, the value heads' own.
+    pub requested_key_heads: u32,
     pub req: RecurrencePlanRequest,
+}
+
+impl ChunkRecurrenceBwdSpec {
+    /// The keys' heads (`requested_key_heads`, else the value heads').
+    pub const fn key_heads(&self) -> u32 {
+        if self.requested_key_heads == 0 { self.req.num_heads } else { self.requested_key_heads }
+    }
 }
 
 pub(super) fn decay_tag(decay: DecayKind) -> &'static str {

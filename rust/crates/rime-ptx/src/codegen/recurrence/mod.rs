@@ -4629,6 +4629,7 @@ mod tests {
             let k1 = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
                 target_sm: sm,
                 io_dtype: ReductionIoDType::Bf16,
+                requested_key_heads: 0,
                 req: dqdh_req,
             })
             .unwrap();
@@ -4684,6 +4685,7 @@ mod tests {
             let k2 = emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec {
                 target_sm: sm,
                 io_dtype: ReductionIoDType::Bf16,
+                requested_key_heads: 0,
                 req: RecurrencePlanRequest {
                     kind: RecurrenceKernelKind::ChunkBwdWyKey,
                     has_state_out: false,
@@ -4890,6 +4892,7 @@ mod tests {
                 let k_dqdh = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
                     target_sm: bwd_sm,
                     io_dtype: ReductionIoDType::Bf16,
+                    requested_key_heads: 0,
                     req: bwd_req,
                 })
                 .unwrap();
@@ -4920,6 +4923,7 @@ mod tests {
                 let k_wy = emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec {
                     target_sm: bwd_sm,
                     io_dtype: ReductionIoDType::Bf16,
+                    requested_key_heads: 0,
                     req: RecurrencePlanRequest { kind: RecurrenceKernelKind::ChunkBwdWyKey, ..bwd_req },
                 })
                 .unwrap();
@@ -5035,6 +5039,7 @@ mod tests {
             let k_dqdh_ph = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
                 target_sm: TargetSm::Sm80,
                 io_dtype: ReductionIoDType::Bf16,
+                requested_key_heads: 0,
                 req: bwd_ph_req,
             })
             .unwrap();
@@ -5113,6 +5118,7 @@ mod tests {
                 let k_dqdh_dr = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
                     target_sm: bwd_sm,
                     io_dtype: ReductionIoDType::Bf16,
+                    requested_key_heads: 0,
                     req: RecurrencePlanRequest {
                         kind: RecurrenceKernelKind::ChunkBwdDqDh,
                         decay: DecayKind::None,
@@ -5206,6 +5212,7 @@ mod tests {
             let k_dqdh_pkd = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
                 target_sm: TargetSm::Sm80,
                 io_dtype: ReductionIoDType::Bf16,
+                requested_key_heads: 0,
                 req: RecurrencePlanRequest {
                     kind: RecurrenceKernelKind::ChunkBwdDqDh,
                     decay: DecayKind::PerKeyDim,
@@ -5334,6 +5341,7 @@ mod tests {
                 ChunkRecurrenceBwdSpec {
                     target_sm: TargetSm::Sm103a,
                     io_dtype: ReductionIoDType::Bf16,
+                    requested_key_heads: 0,
                     req: RecurrencePlanRequest {
                         kind: RecurrenceKernelKind::ChunkBwdWyKey,
                         dtype: MmaDType::Bf16,
@@ -5523,6 +5531,7 @@ mod tests {
                 let spec = |kind| ChunkRecurrenceBwdSpec {
                     target_sm: sm,
                     io_dtype: ReductionIoDType::Bf16,
+                    requested_key_heads: 0,
                     req: RecurrencePlanRequest { kind, has_state_out: kind == RecurrenceKernelKind::ChunkBwdDqDh, ..req },
                 };
                 let first = emit_recurrence_chunk_bwd_dq_dh_ptx(spec(RecurrenceKernelKind::ChunkBwdDqDh)).unwrap();
@@ -5956,6 +5965,7 @@ mod tests {
             let spec = ChunkRecurrenceBwdSpec {
                 target_sm: sm,
                 io_dtype: ReductionIoDType::Bf16,
+                requested_key_heads: 0,
                 req: RecurrencePlanRequest {
                     kind,
                     seq_len: 128,
