@@ -18,7 +18,7 @@ pub mod recognize;
 pub mod row_hook_fusion;
 
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use rime_facts::catalog::target_for_sm;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
@@ -117,7 +117,7 @@ where
         if !admit(rep) {
             return false;
         }
-        state.commit_replacement(rep, check);
+        state.commit_replacement(graph, rep, check);
         true
     };
     let mut replacements: Vec<Replacement> = Vec::new();
@@ -165,8 +165,13 @@ struct ContractedDag {
     node_to_rep: Vec<Option<usize>>,
     single_ord: Vec<usize>,
     super_ord: Vec<usize>,
-    super_operands: Vec<Vec<ValueId>>,
     super_results: Vec<Vec<ValueId>>,
+    /// Reverse map from each actual bound operand `ValueId` to the committed supernodes reading it
+    /// (captures edges where a supernode bypassed a cast/view and bound an ancestor value directly).
+    super_operand_users: HashMap<ValueId, Vec<usize>>,
+    /// Values produced by already-erased internal nodes of committed supernodes (must never be
+    /// bound as an operand or result of any later replacement).
+    erased_values: Vec<bool>,
     by_ord: Vec<Option<DagVertex>>,
 }
 
@@ -181,8 +186,9 @@ impl ContractedDag {
             node_to_rep: vec![None; n],
             single_ord,
             super_ord: Vec::new(),
-            super_operands: Vec::new(),
             super_results: Vec::new(),
+            super_operand_users: HashMap::new(),
+            erased_values: vec![false; graph.values.len()],
             by_ord,
         }
     }
@@ -255,6 +261,9 @@ impl ContractedDag {
                 return None;
             }
             if let Some(v) = slot.value {
+                if self.erased_values.get(v.0 as usize).copied().unwrap_or(true) {
+                    return None;
+                }
                 bound_results.insert(v);
             }
         }
@@ -263,6 +272,9 @@ impl ContractedDag {
         let mut max_prod_ord: Option<usize> = None;
         for slot in &rep.operands {
             let v = slot.value?;
+            if self.erased_values.get(v.0 as usize).copied().unwrap_or(true) {
+                return None;
+            }
             if !slot_matches_graph(slot) {
                 return None;
             }
@@ -277,10 +289,19 @@ impl ContractedDag {
             }
         }
 
-        // Check no non-result value of any erased node escapes to any surviving user or graph output.
+        // Check no non-result value of any erased node escapes to any surviving original user,
+        // graph output, or previously committed supernode that rebound an ancestor operand.
         for &nid in &rep.replaced_nodes {
             for &r in &graph.node(nid).results {
-                if !bound_results.contains(&r) && index.escapes(r, &replaced_set) {
+                if bound_results.contains(&r) {
+                    continue;
+                }
+                if index.is_graph_output(r)
+                    || self.super_operand_users.get(&r).is_some_and(|us| !us.is_empty())
+                    || index.users_of(r).iter().any(|&u| {
+                        !replaced_set.contains(&u) && self.node_to_rep[u.0 as usize].is_none()
+                    })
+                {
                     return None;
                 }
             }
@@ -303,21 +324,17 @@ impl ContractedDag {
             });
         }
 
-        // Bounded contracted-DAG reachability strictly within `ord <= max_p`.
+        // Bounded contracted-DAG reachability strictly within `ord <= max_p` over both remaining
+        // singleton users and actual bound operands of committed supernodes.
         let mut forward_in_span: HashSet<DagVertex> = HashSet::new();
         let mut queue: VecDeque<DagVertex> = VecDeque::new();
         let push_live_users =
             |res: ValueId, queue: &mut VecDeque<DagVertex>, seen: &mut HashSet<DagVertex>| -> bool {
                 for &u in index.users_of(res) {
-                    if replaced_set.contains(&u) {
+                    if replaced_set.contains(&u) || self.node_to_rep[u.0 as usize].is_some() {
                         continue;
                     }
-                    let dst = self.vertex_of(u);
-                    if let DagVertex::Super(r) = dst
-                        && !self.super_operands[r].contains(&res)
-                    {
-                        continue;
-                    }
+                    let dst = DagVertex::Single(u);
                     if self.vertex_ord(dst) > max_p {
                         continue;
                     }
@@ -326,6 +343,20 @@ impl ContractedDag {
                     }
                     if seen.insert(dst) {
                         queue.push_back(dst);
+                    }
+                }
+                if let Some(super_users) = self.super_operand_users.get(&res) {
+                    for &r in super_users {
+                        let dst = DagVertex::Super(r);
+                        if self.vertex_ord(dst) > max_p {
+                            continue;
+                        }
+                        if prod_vertices.contains(&dst) {
+                            return false;
+                        }
+                        if seen.insert(dst) {
+                            queue.push_back(dst);
+                        }
                     }
                 }
                 true
@@ -355,11 +386,25 @@ impl ContractedDag {
         })
     }
 
-    fn commit_replacement(&mut self, rep: &Replacement, check: ApprovedContraction) {
+    fn commit_replacement(&mut self, graph: &Graph, rep: &Replacement, check: ApprovedContraction) {
         let rep_idx = self.super_ord.len();
-        let operands: Vec<ValueId> = rep.operands.iter().filter_map(|s| s.value).collect();
         let results: Vec<ValueId> = rep.results.iter().filter_map(|s| s.value).collect();
-        self.super_operands.push(operands);
+        let bound_results: HashSet<ValueId> = results.iter().copied().collect();
+        for slot in &rep.operands {
+            if let Some(v) = slot.value {
+                let users = self.super_operand_users.entry(v).or_default();
+                if !users.contains(&rep_idx) {
+                    users.push(rep_idx);
+                }
+            }
+        }
+        for &nid in &rep.replaced_nodes {
+            for &r in &graph.node(nid).results {
+                if !bound_results.contains(&r) {
+                    self.erased_values[r.0 as usize] = true;
+                }
+            }
+        }
         self.super_results.push(results);
         self.super_ord.push(check.min_rep_ord);
 
@@ -1434,6 +1479,95 @@ mod tests {
             g.outputs = vec![cur[0]];
             let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
             assert_eq!(plan.replacements.len(), 200);
+        }
+        //     (e) Rebound-ancestor live-user tracking (Astra 18Z):
+        //         `A = dot(...):f32; B = dot(...):bf16; C = f32(B); y = A + C` with cost gate off.
+        //         If `A`'s epilogue bypasses `C` and binds `B` directly as a side input, a later
+        //         `B + C` replacement MUST NOT erase `B` while `A` still reads `B`.
+        {
+            let mut g = Graph::default();
+            let (_, x0) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            let (_, w0) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [256, 256])]);
+            let (_, x1) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            let (_, w1) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16, [256, 256])]);
+            let (_, a) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+                vec![x0[0], w0[0]],
+                vec![Shape::new(Dtype::F32, [128, 256])],
+            );
+            let (_, b) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+                vec![x1[0], w1[0]],
+                vec![Shape::new(Dtype::Bf16, [128, 256])],
+            );
+            let (_, c) = g.push_node(Op::Convert, vec![b[0]], vec![Shape::new(Dtype::F32, [128, 256])]);
+            let (_, y) = g.push_node(Op::Binary(BinaryOp::Add), vec![a[0], c[0]], vec![Shape::new(Dtype::F32, [128, 256])]);
+            g.outputs = vec![y[0]];
+            let opts = RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() };
+            let plan = rewrite_graph(&g, sm103_facts(), &opts);
+            let mut erased: HashSet<ValueId> = HashSet::new();
+            for rep in &plan.replacements {
+                let bound_r: HashSet<ValueId> = rep.results.iter().filter_map(|s| s.value).collect();
+                for &nid in &rep.replaced_nodes {
+                    for &rv in &g.node(nid).results {
+                        if !bound_r.contains(&rv) {
+                            erased.insert(rv);
+                        }
+                    }
+                }
+            }
+            for rep in &plan.replacements {
+                for op in &rep.operands {
+                    if let Some(v) = op.value {
+                        assert!(!erased.contains(&v), "replacement reads erased value {v:?}");
+                    }
+                }
+            }
+        }
+        //     (f) Flattened leading prefix GQA repeats: `[Hkv,G,S,D] -> [1,Hq,S,D]` AND
+        //         `[B,Hkv,G,S,D] -> [B*Hq,S,D]` both unwrap to `k_kv` / `v_kv` cleanly.
+        for (q_dims, kv_dims, mid_dims, bdims, want_bh_q, want_bh_kv) in [
+            (vec![1u64, 4, 256, 64], vec![2u64, 256, 64], vec![2u64, 2, 256, 64], vec![0usize, 2, 3], 4u64, 2u64),
+            (vec![8u64, 256, 64], vec![2u64, 2, 256, 64], vec![2u64, 2, 2, 256, 64], vec![0usize, 1, 3, 4], 8u64, 4u64),
+        ] {
+            let rank = q_dims.len();
+            let batch_axes: Vec<usize> = (0..rank - 2).collect();
+            let mut score_dims = q_dims[..rank - 1].to_vec();
+            score_dims.push(256);
+            let mut g = Graph::default();
+            let (_, q) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, q_dims.clone())]);
+            let (_, k_kv) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, kv_dims.clone())]);
+            let (_, v_kv) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, kv_dims)]);
+            let (_, k_b) = g.push_node(Op::Broadcast { dims: bdims.clone() }, vec![k_kv[0]], vec![Shape::new(Dtype::Bf16, mid_dims.clone())]);
+            let (_, k_rep) = g.push_node(Op::Reshape, vec![k_b[0]], vec![Shape::new(Dtype::Bf16, q_dims.clone())]);
+            let (_, v_b) = g.push_node(Op::Broadcast { dims: bdims }, vec![v_kv[0]], vec![Shape::new(Dtype::Bf16, mid_dims)]);
+            let (_, v_rep) = g.push_node(Op::Reshape, vec![v_b[0]], vec![Shape::new(Dtype::Bf16, q_dims.clone())]);
+            let (_, qk) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: batch_axes.clone(), rhs_batch: batch_axes.clone(), lhs_contract: vec![rank - 1], rhs_contract: vec![rank - 1] }),
+                vec![q[0], k_rep[0]],
+                vec![Shape::new(Dtype::F32, score_dims.clone())],
+            );
+            let (_, smax) = g.push_node(Op::Reduce { dims: vec![rank - 1], kind: ReduceKind::Max }, vec![qk[0]], vec![Shape::new(Dtype::F32, q_dims[..rank - 1].to_vec())]);
+            let (_, smax_b) = g.push_node(Op::Broadcast { dims: (0..rank - 1).collect() }, vec![smax[0]], vec![Shape::new(Dtype::F32, score_dims.clone())]);
+            let (_, sdiff) = g.push_node(Op::Binary(BinaryOp::Sub), vec![qk[0], smax_b[0]], vec![Shape::new(Dtype::F32, score_dims.clone())]);
+            let (_, sexp) = g.push_node(Op::Unary(UnaryOp::Exp), vec![sdiff[0]], vec![Shape::new(Dtype::F32, score_dims.clone())]);
+            let (_, ssum) = g.push_node(Op::Reduce { dims: vec![rank - 1], kind: ReduceKind::Sum }, vec![sexp[0]], vec![Shape::new(Dtype::F32, q_dims[..rank - 1].to_vec())]);
+            let (_, ssum_b) = g.push_node(Op::Broadcast { dims: (0..rank - 1).collect() }, vec![ssum[0]], vec![Shape::new(Dtype::F32, score_dims.clone())]);
+            let (_, probs32) = g.push_node(Op::Binary(BinaryOp::Div), vec![sexp[0], ssum_b[0]], vec![Shape::new(Dtype::F32, score_dims.clone())]);
+            let (_, probs16) = g.push_node(Op::Convert, vec![probs32[0]], vec![Shape::new(Dtype::Bf16, score_dims)]);
+            let (_, attn_o) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: batch_axes.clone(), rhs_batch: batch_axes, lhs_contract: vec![rank - 1], rhs_contract: vec![rank - 2] }),
+                vec![probs16[0], v_rep[0]],
+                vec![Shape::new(Dtype::F32, q_dims)],
+            );
+            g.outputs = vec![attn_o[0]];
+            let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.attention");
+            assert_eq!(rep.operands[0].composite_dims, vec![want_bh_q, 256, 64]);
+            assert_eq!(rep.operands[1].value, Some(k_kv[0]));
+            assert_eq!(rep.operands[1].composite_dims, vec![want_bh_kv, 256, 64]);
         }
     }
 }

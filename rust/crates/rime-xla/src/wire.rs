@@ -665,19 +665,10 @@ impl<'a> WireReader<'a> {
         min_item_bytes: usize,
         label: &'static str,
     ) -> Result<usize, XlaError> {
-        let count = self.read_u32()? as usize;
+        let count = self.read_remaining_bounded_count(min_item_bytes, label)?;
         if count > max_count {
             return Err(XlaError::Wire(format!(
                 "{label} count {count} exceeds cap {max_count}"
-            )));
-        }
-        let min_needed = count
-            .checked_mul(min_item_bytes)
-            .ok_or_else(|| XlaError::Wire(format!("{label} byte-size overflow")))?;
-        if min_needed > self.remaining() {
-            return Err(XlaError::Wire(format!(
-                "{label} count {count} needs at least {min_needed} bytes, only {} remaining",
-                self.remaining()
             )));
         }
         Ok(count)

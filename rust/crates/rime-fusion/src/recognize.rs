@@ -1457,11 +1457,7 @@ fn try_recognize_attention(
     if &v_shape_raw.dims[..rank - 2] != lead_dims || &k_shape_raw.dims[..rank - 2] != lead_dims {
         return None;
     }
-    let batch_prod = lead_dims[..lead_dims.len() - 1]
-        .iter()
-        .try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
-    let heads_q = *lead_dims.last()?;
-    let bh_q = batch_prod.checked_mul(heads_q)?;
+    let bh_q = lead_dims.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
     let seq_q = q_shape.dims[rank - 2];
     let seq_kv = k_shape_raw.dims[rank - 2];
     let head_dim = q_shape.dims[rank - 1];
@@ -1470,24 +1466,23 @@ fn try_recognize_attention(
         return None;
     }
 
-    // Unwrap matching GQA K/V head repeats (`[...B, Hkv, S, D] -> [...B, Hkv, G, S, D] -> [...B, Hq, S, D]`).
-    let (k_val, v_val, heads_kv, gqa_ratio, gqa_aux_nodes) = match (
-        unwrap_gqa_head_repeat(graph, index, claimed, k_val_raw, lead_dims),
-        unwrap_gqa_head_repeat(graph, index, claimed, v_val_raw, lead_dims),
+    // Unwrap matching GQA K/V head repeats by flattened leading prefix product (`bh_kv * g == bh_q`).
+    let (k_val, v_val, bh_kv, gqa_ratio, gqa_aux_nodes) = match (
+        unwrap_gqa_head_repeat(graph, index, claimed, k_val_raw, bh_q),
+        unwrap_gqa_head_repeat(graph, index, claimed, v_val_raw, bh_q),
     ) {
-        (Some((ks, hk_kv, gk, kn)), Some((vs, hv_kv, gv, vn)))
-            if hk_kv == hv_kv
+        (Some((ks, bhk_kv, gk, kn)), Some((vs, bhv_kv, gv, vn)))
+            if bhk_kv == bhv_kv
                 && gk == gv
                 && graph.value_shape(ks).dtype == q_shape.dtype
                 && graph.value_shape(vs).dtype == q_shape.dtype =>
         {
             let mut aux = kn;
             aux.extend(vn);
-            (ks, vs, hk_kv, gk, aux)
+            (ks, vs, bhk_kv, gk, aux)
         }
-        _ => (k_val_raw, v_val_raw, heads_q, 1, Vec::new()),
+        _ => (k_val_raw, v_val_raw, bh_q, 1, Vec::new()),
     };
-    let bh_kv = batch_prod.checked_mul(heads_kv)?;
 
     let mut region: HashSet<NodeId> = [
         pv_dot_id, div_id, sum_red_id, exp_id, sub_id, max_red_id, qk_dot_id,
@@ -1942,15 +1937,15 @@ fn match_attention_softcap(
     (pre_cap, Some(cap), vec![div_id, tanh_id, mul_id])
 }
 
-/// Unwraps canonical JAX/XLA GQA head expansion for any rank `>= 3`:
-/// `[...B, Hkv, S, D]` -> (optional `Reshape([...B, Hkv, 1, S, D])`) -> `Broadcast([...B, Hkv, G, S, D])`
-/// -> `Reshape([...B, Hq, S, D])` where `Hkv * G == Hq` and `G > 1`.
+/// Unwraps canonical JAX/XLA GQA head expansion by flattened leading prefix product:
+/// `[...prefix, S, D]` -> (optional `Reshape([...prefix, 1, S, D])`) -> `Broadcast([...prefix, G, S, D])`
+/// -> `Reshape([...lead, S, D])` where `prod(prefix) * G == bh_q` and `G > 1`.
 fn unwrap_gqa_head_repeat(
     graph: &Graph,
     index: &GraphIndex,
     claimed: &HashSet<NodeId>,
     v: ValueId,
-    lead_dims: &[u64],
+    bh_q: u64,
 ) -> Option<(ValueId, u64, u64, Vec<NodeId>)> {
     let (resh_id, _) = index.producer_of(v)?;
     if claimed.contains(&resh_id) || !matches!(graph.node(resh_id).op, Op::Reshape) {
@@ -1969,33 +1964,19 @@ fn unwrap_gqa_head_repeat(
     let bsrc_dims = &graph.value_shape(bsrc).dims;
     let out_dims = &graph.value_shape(v).dims;
     let rank = out_dims.len();
-    if rank < 3 || lead_dims.len() != rank - 2 {
+    let mid_rank = mid_dims.len();
+    if rank < 3 || mid_rank < 4 {
         return None;
     }
     let seq = out_dims[rank - 2];
     let dim = out_dims[rank - 1];
-    let batch_prefix = &lead_dims[..lead_dims.len() - 1];
-    let heads_q = *lead_dims.last()?;
-
-    // Match `[...batch_prefix, Hkv, G, S, D]` (rank + 1), or `[1, Hkv, G, S, D]` when `rank == 3`.
-    let (hkv, g, g_axis) = if mid_dims.len() == rank + 1
-        && mid_dims[..batch_prefix.len()] == *batch_prefix
-        && mid_dims[rank - 1] == seq
-        && mid_dims[rank] == dim
-    {
-        let hkv_axis = batch_prefix.len();
-        (mid_dims[hkv_axis], mid_dims[hkv_axis + 1], hkv_axis + 1)
-    } else if rank == 3
-        && mid_dims.len() == 5
-        && mid_dims[0] == 1
-        && mid_dims[3] == seq
-        && mid_dims[4] == dim
-    {
-        (mid_dims[1], mid_dims[2], 2usize)
-    } else {
+    if mid_dims[mid_rank - 2] != seq || mid_dims[mid_rank - 1] != dim {
         return None;
-    };
-    if g <= 1 || hkv == 0 || hkv.checked_mul(g) != Some(heads_q) {
+    }
+    let g_axis = mid_rank - 3;
+    let g = mid_dims[g_axis];
+    let bh_kv = mid_dims[..g_axis].iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
+    if g <= 1 || bh_kv == 0 || bh_kv.checked_mul(g) != Some(bh_q) {
         return None;
     }
 
@@ -2013,7 +1994,7 @@ fn unwrap_gqa_head_repeat(
     let mut aux = vec![bcast_id, resh_id];
     let want_skip: Vec<usize> = (0..mid_dims.len()).filter(|&a| a != g_axis).collect();
     if bdims.as_slice() == want_skip.as_slice() && non_group_extents_match(bdims, bsrc_dims) {
-        return Some((bsrc, hkv, g, aux));
+        return Some((bsrc, bh_kv, g, aux));
     }
     let want_all: Vec<usize> = (0..mid_dims.len()).collect();
     if bdims.as_slice() == want_all.as_slice()
@@ -2027,10 +2008,10 @@ fn unwrap_gqa_head_repeat(
             let orig = graph.node(ur_id).operands[0];
             if graph.value_shape(orig).num_elements() == graph.value_shape(bsrc).num_elements() {
                 aux.push(ur_id);
-                return Some((orig, hkv, g, aux));
+                return Some((orig, bh_kv, g, aux));
             }
         }
-        return Some((bsrc, hkv, g, aux));
+        return Some((bsrc, bh_kv, g, aux));
     }
     None
 }
