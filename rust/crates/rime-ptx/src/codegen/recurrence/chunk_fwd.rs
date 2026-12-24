@@ -3403,6 +3403,9 @@ mod tests {
         (w, u, inv)
     }
 
+    /// A chunk's WY gradients in float64: `(dk, dr, dv, dbeta, dg [n, gw])`.
+    type WyGrads = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
+
     /// The WY form's gradients in float64 of `<dW, W> + <dU, U>` over one chunk, the decays `[n, gw]` and the reads
     /// `r` (`wy64`): `(dk, dr, dv, dbeta, dg [n, gw])`, the keys' through `M`'s columns alone (the keys' whole the sum
     /// of both where the reads are the keys).
@@ -3410,7 +3413,7 @@ mod tests {
     fn wy64_grad(
         k: &[f64], r: &[f64], v: &[f64], beta: &[f64], g: &[f64], gw: usize, dw: &[f64], du: &[f64], n: usize,
         dk: usize, dv: usize,
-    ) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    ) -> WyGrads {
         let (_, _, t) = wy64(k, r, v, beta, g, gw, n, dk, dv);
         let e = |a: usize, d: usize| exponent(g, gw, a, d);
         // A token's exponent's gradient's place, its key dimension's or the head's.
