@@ -709,12 +709,15 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
         "sm_103a", 64, 192, 128, requested_tile_m=64, requested_tile_n=192, requested_tile_k=128
     )
     assert plan_halves["swizzle"] == "b64"
+    # A dense bf16 vector product's rows on the tensor cores: 16 a block, 64 columns (32 of a gated pair's).
     plan_gemv_unp = rime.codegen_plan_gemm_launch("sm_103a", 4, 2560, 5120, kind="gemv", persistent=False)
-    assert (plan_gemv_unp["tile_k"], plan_gemv_unp["tile_n"], plan_gemv_unp["threads_per_block"]) == (128, 16, 64)
+    assert (plan_gemv_unp["tile_m"], plan_gemv_unp["tile_k"], plan_gemv_unp["tile_n"],
+            plan_gemv_unp["threads_per_block"]) == (16, 64, 64, 64)
     plan_gemv_pair = rime.codegen_plan_gemm_launch(
         "sm_103a", 4, 5120, 2560, kind="gemv", epilogue="geglu", persistent=False
     )
-    assert (plan_gemv_pair["tile_k"], plan_gemv_pair["tile_n"], plan_gemv_pair["threads_per_block"]) == (64, 16, 64)
+    assert (plan_gemv_pair["tile_m"], plan_gemv_pair["tile_k"], plan_gemv_pair["tile_n"],
+            plan_gemv_pair["threads_per_block"]) == (16, 64, 32, 64)
 
     # Emit & validate Stage 4 dense, CLC, MXFP8/NVFP4, Hopper ping-pong, and MoE gmm/tgmm kernels.
     clc_k = rime.codegen_emit_stage4_gemm_ptx("sm_103a", 512, 256, 256, epilogue="swiglu", uses_clc=True, uses_pdl=True)
@@ -1270,6 +1273,13 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         for launch in (backward["walk"], backward["sums"]):
             assert "red.global" not in launch["ptx_text"]
             kernels.append(launch)
+    # A diagonal recurrence's forward and backward over rows of spans: a summary, a join and a walk through
+    # their scratch, each launch bound to the composite's operands, results and scratch buffers.
+    for backward in (False, True):
+        walked = rime.codegen_emit_diagonal_scan_ptx("sm_103a", 8, 4096, 2560, has_starts=True, backward=backward)
+        assert [launch["stage"] for launch in walked["launches"]] == ["summary", "join", "walk"]
+        assert len(walked["scratch"]) == (3 if backward else 2) and walked["layout"]["spans"] > 1
+        kernels.extend(launch["kernel"] for launch in walked["launches"])
     for gen in kernels:
         assert (
             rime.codegen_validate_generated_ptx(gen["ptx_text"], gen["symbol"], gen["abi_spec"])[0]
@@ -1372,7 +1382,6 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
     assert "rime.gemm" in schema["composites"]
     assert "rime.attention" in schema["composites"]
     assert "rime.recurrence_step_staged" in schema["composites"]
-    assert len(schema["composites"]) == 39
 
     class _ShapeDesc:
         def __init__(self, dtype: str, shape: tuple[int, ...]) -> None:

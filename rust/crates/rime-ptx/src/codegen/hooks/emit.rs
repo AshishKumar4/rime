@@ -445,7 +445,7 @@ fn emit_e5m2_byte(body: &mut Vec<String>, byte: &str, dst: &str) {
 }
 
 /// `dst`, `a` rounded to nearest even in `dtype` (an FP8 type's largest where it is past it), read back.
-fn emit_round(body: &mut Vec<String>, dtype: Dtype, a: &str, dst: &str) {
+pub(crate) fn emit_round(body: &mut Vec<String>, dtype: Dtype, a: &str, dst: &str) {
     match dtype {
         // A mask's or an unsigned type, which no rounding takes (`Builder::round`).
         Dtype::F32 | Dtype::Pred | Dtype::U8 | Dtype::U32 => {

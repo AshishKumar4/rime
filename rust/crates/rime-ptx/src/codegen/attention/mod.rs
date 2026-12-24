@@ -296,6 +296,16 @@ impl AttentionCodegenSpec {
         )
     }
 
+    /// The heads a forward's grid counts in its third axis, beside the splits of the keys: `[B, S, H, D]`'s query heads,
+    /// or key heads where a tile packs a group's query heads; none of `[BH, S, D]`, whose second axis holds them.
+    pub(super) fn grid_heads(&self) -> u32 {
+        match (self.surface.layout, self.packed_heads > 1) {
+            (AttentionLayout::Bhsd, _) => 1,
+            (AttentionLayout::Bshd, true) => self.surface.heads / self.gqa_ratio,
+            (AttentionLayout::Bshd, false) => self.surface.heads,
+        }
+    }
+
     /// The queries of a tile: its rows, over the heads it packs.
     pub(super) fn tile_tokens(&self) -> u32 {
         self.block_q / self.packed_heads.max(1)
@@ -510,6 +520,11 @@ pub fn plan_attention_with_facts(
     {
         return Err(AttentionPlanError::InvalidGqaRatio.into());
     }
+    // A forward's grid holds the heads (key heads where a tile packs a group's) times the splits of the keys in its third
+    // axis, within CUDA's.
+    if forward && u64::from(spec.grid_heads()) * u64::from(spec.kv_splits) > u64::from(CUDA_MAX_GRID_YZ) {
+        return Err(AttentionPlanError::InvalidSplitCount.into());
+    }
     // A tile packs whole groups of a key head's query heads, of the rows a model's projections lay out, by itself; a cache
     // and splits belong to a forward, whose partials take no fill's tail.
     let packed = spec.packed_heads.max(1);
@@ -564,6 +579,8 @@ pub fn plan_attention_with_facts(
         || surface.deterministic && forward
         // A deterministic call orders the key tiles' adds into `dQ` (and a separable bias's query terms); a bias's
         // gradient that CTAs of several rows, heads or key tiles share has no order.
+        // A deterministic call's adds into one word come in a fixed order: those of one CTA's warps in their order
+        // (`bwd::emit_ordered_columns`), and of CTAs only in their turns.
         || surface.deterministic && surface.bias_grads && surface.bias.is_some_and(Bias::grads_meet_across_ctas)
         // Rows the batch rows choose and a table of pages each say where a row's keys lie; a cache takes one.
         || surface.cache.is_some_and(|cache| cache.sources && cache.pages.is_some())
@@ -1172,7 +1189,7 @@ fn build_attention_formal_abi(
         let packed = spec.packed_heads.max(1);
         let groups = gqa / packed;
         let (x_div, x_mul) = if packed > 1 { (spec.tile_tokens(), groups) } else { (spec.block_q, plan.cta_group_size) };
-        let z_heads = if !tokens { 1 } else if packed > 1 { kv_heads } else { heads };
+        let z_heads = spec.grid_heads();
         (
             [
                 GridDimRule::CeilDivArgDim { arg: q, dim: 1, div: x_div, mul: x_mul },
@@ -1442,11 +1459,14 @@ fn emit_kv_loop_bounds(body: &mut Vec<String>, spec: &AttentionCodegenSpec, thre
         }
     }
     if let AttentionMask::SlidingWindow { window_size } = spec.walk_mask() {
-        // Start at max(0, first + 1 - window_size) rounded down to block_kv.
-        body.push(format!("setp.ge.s32 %p_m2, %r_win_hi, {window_size};"));
-        body.push(format!("sub.u32 %r_win_hi, %r_win_hi, {window_size};"));
-        body.push("add.u32 %r_win_hi, %r_win_hi, 1;".into());
-        body.push("selp.u32 %r_kv, %r_win_hi, 0, %p_m2;".into());
+        // Start at max(first + 1 - window_size, 0) rounded down to block_kv, in unsigned words whatever the window; a cache's
+        // first query before its first key starts there.
+        let reach = window_size - 1;
+        if cached {
+            body.push("max.s32 %r_win_hi, %r_win_hi, 0;".into());
+        }
+        body.push(format!("max.u32 %r_win_hi, %r_win_hi, {reach};"));
+        body.push(format!("sub.u32 %r_kv, %r_win_hi, {reach};"));
         let mask_align = !(spec.block_kv - 1);
         if spec.block_kv.is_power_of_two() {
             body.push(format!("and.b32 %r_kv, %r_kv, {mask_align};"));

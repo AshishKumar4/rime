@@ -1,13 +1,16 @@
 //! What Rime quotes a launch plan at: Rime's analytic price, calibrated on GPU receipts, and never less than the
 //! physics bound of the same launches (`#![forbid(unsafe_code)]`).
 //!
-//! The calibration is `tools/fit_calibrator.py`'s fit, with a within-group ranking loss, of the receipts it names.
+//! The calibration is CM02's fit (December 2026) of every GPU timing Dew held that its launches could be priced for:
+//! the CM01 receipts, the multi-GPU boards (A100, H100, GH200, B200, B300, RTX PRO 6000: GEMM, attention, recurrence,
+//! rows) and the dispatch windows' kernels joined to the launches they make, 1396 timings of 23 (SKU, family) cells,
+//! at the settings whose held-out MAPE and within-group top-1 regret were least over 48, without the ranking loss.
 
 use std::sync::OnceLock;
 
 use crate::bounds::{BoundsError, ResidualCalibrator};
 use crate::TargetSm;
-use crate::catalog::{default_sku, pinned_facts_for};
+use crate::catalog::{TargetSpec, catalog_skus, default_sku, pinned_facts_for};
 use crate::gbdt::{LaunchFeatureInput, extract_residual_features};
 
 /// The calibration Rime ships.
@@ -22,6 +25,20 @@ pub fn shipped() -> &'static ResidualCalibrator {
 /// The SKU the catalog prices `sm` as, which the calibration and the physics bound name.
 pub fn sku_of(sm: TargetSm) -> Option<&'static str> {
     sm.catalog_generation().and_then(default_sku)
+}
+
+/// The SKU a target `spec` describes, which the calibration and the physics bound name: the catalog SKU of its device
+/// kind, else the one the catalog prices its generation as.
+pub fn sku_of_spec(spec: &TargetSpec) -> Option<String> {
+    static BY_DEVICE: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    let by_device = BY_DEVICE.get_or_init(|| {
+        catalog_skus().into_iter().map(|((sku, _isa), spec)| (spec.device_kind, sku)).collect()
+    });
+    by_device
+        .iter()
+        .find(|(device_kind, _)| *device_kind == spec.device_kind)
+        .map(|(_, sku)| sku.clone())
+        .or_else(|| default_sku(&spec.generation).map(str::to_owned))
 }
 
 /// What `launches` of a kernel `family` on `sku` are quoted at, of Rime's `analytic` price for them: that price times
@@ -47,6 +64,20 @@ pub fn rank_key(sku: &str, family: &str, launches: &[LaunchFeatureInput], analyt
 mod tests {
     use super::*;
     use crate::work::Work;
+
+    /// A target names the SKU of its device kind, a GH200 its own though the catalog prices sm90 as an H100's, and a
+    /// device kind the catalog lists no SKU of its generation's.
+    #[test]
+    fn a_target_names_its_devices_sku() {
+        let gh200 = catalog_skus()
+            .into_iter()
+            .find_map(|((sku, _isa), spec)| (sku == "gh200").then_some(spec))
+            .expect("the catalog's GH200");
+        assert_eq!(sku_of_spec(&gh200).as_deref(), Some("gh200"));
+        let unlisted = TargetSpec { device_kind: "an unlisted part".into(), ..gh200.clone() };
+        assert_eq!(sku_of_spec(&unlisted).as_deref(), default_sku(&gh200.generation));
+        assert_ne!(default_sku(&gh200.generation), Some("gh200"));
+    }
 
     /// On every SKU the calibration names, a quote is finite and never less than the physics bound of its launches.
     #[test]
