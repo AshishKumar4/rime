@@ -1469,6 +1469,17 @@ const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, wide: bool, rows: u32) -
     }
 }
 
+/// Whether the tensor cores of a family other than Blackwell's take attention's operands of `dtype`: 16-bit types, and
+/// TF32 with `mma.sync` (`m16n8k8`), but not with `wgmma`, which transposes only 16-bit operands, where Hopper's `P · V`
+/// reads the values MN-major.
+const fn warp_mma_takes(is_hopper: bool, dtype: MmaDType) -> bool {
+    match dtype {
+        MmaDType::Bf16 | MmaDType::F16 => true,
+        MmaDType::Tf32 => !is_hopper,
+        MmaDType::F8E4M3 | MmaDType::F8E5M2 | MmaDType::NvFp4 | MmaDType::MxFp4 => false,
+    }
+}
+
 /// Validates tensor-core FlashAttention prefill tile shapes and dtype legality for `family`.
 /// Shared by both the certifying planner (`plan.rs`) and `AttentionCodegenSpec::to_isa_request`.
 #[allow(clippy::too_many_arguments)] pub fn validate_prefill_tiles(
@@ -1518,7 +1529,7 @@ const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, wide: bool, rows: u32) -
         }
         Ok(())
     } else {
-        if !matches!(dtype, MmaDType::Bf16 | MmaDType::F16) {
+        if !warp_mma_takes(is_hopper, dtype) {
             return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
         }
         if uses_cta_group_2 || !warpgroups_hold(is_hopper, is_bwd, wide_heads(head_dim, value_dim), local_q) {

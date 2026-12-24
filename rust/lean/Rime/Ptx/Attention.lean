@@ -1679,6 +1679,13 @@ private theorem values_share_keys_spec (is_bwd values_in_key : Bool)
         simp [valuesShareKeys, hs']
   · simp [valuesShareKeys]
 
+/-- The types of a warp MMA other than Blackwell's (`warp_mma_takes`): 16-bit, and TF32 off Hopper. -/
+private theorem warp_mma_takes_spec (is_hopper : Bool) (dtype : codegen.ir.MmaDType) :
+    codegen.attention.plan.warp_mma_takes is_hopper dtype ⦃ b =>
+      b = true → dtype = .Bf16 ∨ dtype = .F16 ∨ (dtype = .Tf32 ∧ is_hopper = false) ⦄ := by
+  unfold codegen.attention.plan.warp_mma_takes
+  cases dtype <;> cases is_hopper <;> simp [WP.spec_ok]
+
 @[step]
 private theorem validate_prefill_tiles_spec
     (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
@@ -1856,11 +1863,11 @@ private theorem validate_prefill_tiles_spec
     · simp only [↓reduceIte, WP.spec_ok]
   | AmpereAdaMmaSync | HopperWgmmaTma | BlackwellConsumerMmaTma =>
     simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-    cases dtype with
-    | Tf32 | F8E4M3 | F8E5M2 | NvFp4 | MxFp4 =>
-      simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-    | Bf16 | F16 =>
-      simp only [bind_ok, ↓reduceIte]
+    apply WP.spec_bind (warp_mma_takes_spec _ dtype)
+    intro takes _
+    cases takes
+    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    · simp only [↓reduceIte]
       cases uses_cta_group_2
       · simp only [Bool.false_eq_true, ↓reduceIte]
         -- Heads wider than 128 hold 32 rows (`warpgroups_hold`).

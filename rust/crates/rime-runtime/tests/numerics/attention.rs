@@ -103,11 +103,12 @@ fn gradients(weights: &[f64], [q, k, v, cotangent]: [&[f64]; 4]) -> (Vec<f64>, [
     (along, gradients)
 }
 
-/// The operand types a target's attention takes: BF16 everywhere, and fp32 through `kind::tf32` on Blackwell.
+/// The operand types a target's attention takes: BF16 everywhere, and fp32 as TF32 but with Hopper's `wgmma`, which
+/// transposes only 16-bit operands.
 fn dtypes(target_sm: TargetSm) -> &'static [MmaDType] {
     match NvidiaTargetFacts::for_sm(target_sm).unwrap().family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => &[MmaDType::Bf16, MmaDType::Tf32],
-        _ => &[MmaDType::Bf16],
+        NvidiaIsaFamily::HopperWgmmaTma => &[MmaDType::Bf16],
+        _ => &[MmaDType::Bf16, MmaDType::Tf32],
     }
 }
 
@@ -165,7 +166,7 @@ fn attention_does_not_depend_on_its_tiles() {
             .map(|(rows, values)| upload_as(&gpu, &mut stream, &sizes(&[HEADS, rows, HEAD_DIM]), values, dtype));
         let tiles: &[[u32; 4]] = match target {
             // fp32 rows of keys and values twice as wide in shared memory as BF16's.
-            _ if dtype == MmaDType::Tf32 => &[[128, 64, 1, 2], [256, 128, 2, 2], [128, 128, 1, 3]],
+            TargetSm::Sm100a | TargetSm::Sm103a if dtype == MmaDType::Tf32 => &[[128, 64, 1, 2], [256, 128, 2, 2], [128, 128, 1, 3]],
             TargetSm::Sm100a | TargetSm::Sm103a => &[
                 [128, 128, 1, 2],
                 [256, 128, 2, 2],
