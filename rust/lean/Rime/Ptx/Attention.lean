@@ -1449,6 +1449,19 @@ private theorem derive_prefill_tmem_spec
           have hle := hr.2.2.2
           exact ⟨hr.1, hr.2.2.1, hr.2.1, by omega, fun h => by cases h⟩
 
+/-- Whether a backward's heads are wider than 128 (`wide_heads`). -/
+@[step]
+private theorem wide_heads_spec (head_dim value_dim : Std.U32) :
+    codegen.attention.plan.wide_heads head_dim value_dim ⦃ b => b = true ↔ (128 < head_dim.val ∨ 128 < value_dim.val) ⦄ := by
+  unfold codegen.attention.plan.wide_heads
+  by_cases hh : head_dim > 128#u32
+  · rw [ite_eq_left hh, WP.spec_ok]
+    exact ⟨fun _ => Or.inl (by scalar_tac), fun _ => rfl⟩
+  · rw [ite_eq_right hh, WP.spec_ok]
+    have hn : ¬ 128 < head_dim.val := by scalar_tac
+    simp only [decide_eq_true_eq, hn, false_or]
+    constructor <;> intro h <;> scalar_tac
+
 @[step]
 private theorem warpgroups_hold_spec (is_hopper is_bwd wide : Bool) (rows : Std.U32) :
     codegen.attention.plan.warpgroups_hold is_hopper is_bwd wide rows ⦃ r =>
@@ -1744,17 +1757,7 @@ private theorem validate_prefill_tiles_spec
       cases uses_cta_group_2
       · simp only [Bool.false_eq_true, ↓reduceIte]
         -- Heads wider than 128 hold 32 rows (`warpgroups_hold`).
-        apply WP.spec_bind (Pₘ := fun (w : Bool) => w = true ↔ (128 < head_dim.val ∨ 128 < value_dim.val))
-        · by_cases hh : head_dim > 128#u32
-          · simp only [hh, ↓reduceIte, WP.spec_ok, true_iff]
-            exact Or.inl (by scalar_tac)
-          · simp only [hh, ↓reduceIte, WP.spec_ok, decide_eq_true_eq]
-            constructor
-            · intro hv; exact Or.inr (by scalar_tac)
-            · rintro (hd | hv)
-              · exact absurd hd (by scalar_tac)
-              · scalar_tac
-        intro wide hwide
+        step as ⟨wide, hwide⟩
         apply WP.spec_bind (warpgroups_hold_spec _ is_bwd wide local_q)
         intro holds hholds
         cases holds
@@ -2229,7 +2232,8 @@ private theorem derive_prefill_resources_spec
                 refine ⟨h32c, hb, fun hfw => ?_⟩
                 rw [← hpc hbw hfw]
                 exact hf hfw
-              -- Every family's thread count lies in `128..=384`: a backward's 128, or 256 with two column groups.
+              -- Every family's thread count lies in `128..=384`: a backward's 128, or 256 with two or four column groups.
+              step as ⟨wide, _⟩
               split
               · split_ifs <;> simp only [WP.spec_ok] <;> exact ⟨hr1, by decide, by decide, hr2.2.1, htm⟩
               · cases is_hopper
