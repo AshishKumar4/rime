@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use pyo3::exceptions::{PyAttributeError, PyTypeError};
+use pyo3::exceptions::{PyAttributeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{
     PyBool, PyBytes, PyComplex, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PySet, PyString,
@@ -154,7 +154,8 @@ struct At<'py> {
 enum Step<'py> {
     Text(Bound<'py, PyString>),
     Index(usize),
-    Key(Bound<'py, PyAny>),
+    /// A mapping's key, as its `repr` writes it, read once where the walk meets the entry.
+    Key(String),
     Field(Bound<'py, PyString>),
 }
 
@@ -183,7 +184,7 @@ impl<'py> At<'py> {
             match &part.step {
                 Step::Text(text) => out.push_str(text.to_str()?),
                 Step::Index(pos) => out.push_str(&format!("[{pos}]")),
-                Step::Key(key) => out.push_str(&format!("[{}]", key.repr()?.to_str()?)),
+                Step::Key(key) => out.push_str(&format!("[{key}]")),
                 Step::Field(name) => out.push_str(&format!(".{}", name.to_str()?)),
             }
         }
@@ -265,8 +266,8 @@ struct Walk<'py> {
     /// and held no longer, since a class may be registered as a mapping's or given an attribute
     /// between two.
     records: HashMap<usize, Option<Rc<[Bound<'py, PyString>]>>>,
-    /// Each object `ask` stated as a leaf, which no context changes.
-    leaves: HashMap<usize, (NodeKind, Vec<u8>)>,
+    /// Each object `ask` stated as a leaf in a context, by its identity and the context.
+    leaves: HashMap<(usize, u64), (NodeKind, Vec<u8>)>,
     slots: Vec<Vec<NodeId>>,
     stack: Vec<Frame<'py>>,
 }
@@ -471,6 +472,8 @@ impl<'py> Walk<'py> {
             return Ok(id);
         }
         if use_known && let Some(held) = self.known.get(&(value.as_ptr() as usize)).cloned() {
+            // Held while the walk keys by its identity, so no object freed within it takes that.
+            self.pinned.push(value.clone());
             let node = self.alloc(NodeKind::KnownOverride, b"")?;
             let children = vec![self.child(held, &at, &entry)];
             self.push(node, children, false);
@@ -586,10 +589,11 @@ impl<'py> Walk<'py> {
             if inserted {
                 let mut entries = Vec::new();
                 for pair in value.call_method0("items")?.try_iter()? {
-                    let (key, held): (Bound<'py, PyAny>, Bound<'py, PyAny>) = pair?.extract()?;
+                    let (key, held) = unpacked(&pair?)?;
+                    let written = key.repr()?.to_str()?.to_owned();
                     let held = Child {
                         item: Item::Value(held),
-                        at: At::below(at, Step::Key(key.clone())),
+                        at: At::below(at, Step::Key(written)),
                         entry: entry.clone(),
                     };
                     let pair = vec![self.child(key, at, entry), held];
@@ -747,8 +751,9 @@ impl<'py> Walk<'py> {
         Ok(None)
     }
 
-    /// A value the walk states no form of, as `ask` answers: an object it met before in this context
-    /// is its node again, and one `ask` stated as a leaf that leaf again, without asking.
+    /// A value the walk states no form of, as `ask` answers, which answers one object in one context
+    /// alike within a walk: an object it met before in this context is its node again, and one `ask`
+    /// stated as a leaf in it that leaf again, without asking.
     fn asked(
         &mut self,
         value: Bound<'py, PyAny>,
@@ -761,7 +766,7 @@ impl<'py> Walk<'py> {
         if let Some(node) = self.arena.interned(key as u64, context) {
             return Ok(node);
         }
-        if let Some((kind, payload)) = self.leaves.get(&key) {
+        if let Some((kind, payload)) = self.leaves.get(&(key, context)) {
             return self.arena.alloc_node(*kind, payload).map_err(val_err);
         }
         let answer = self.ask.call1((&value, at.string(self.py)?, &entry))?;
@@ -777,7 +782,8 @@ impl<'py> Walk<'py> {
         }
         if let Ok(leaf) = answer.downcast_exact::<StatedLeaf>() {
             let leaf = leaf.get();
-            self.leaves.insert(key, (leaf.kind, leaf.payload.clone()));
+            self.leaves
+                .insert((key, context), (leaf.kind, leaf.payload.clone()));
             self.pinned.push(value);
             return self.alloc(leaf.kind, &leaf.payload);
         }
@@ -799,6 +805,21 @@ impl<'py> Walk<'py> {
             self.push(id, children, use_known);
         }
         Ok(id)
+    }
+}
+
+/// A mapping's entry as Python unpacks one (`for key, value in items()`): any iterable of two.
+fn unpacked<'py>(pair: &Bound<'py, PyAny>) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    let mut held = pair.try_iter()?;
+    let mut next = || held.next().transpose();
+    match (next()?, next()?, next()?) {
+        (Some(key), Some(value), None) => Ok((key, value)),
+        (Some(_), Some(_), Some(_)) => Err(PyValueError::new_err(
+            "too many values to unpack (expected 2)",
+        )),
+        (_, None, _) | (None, _, _) => Err(PyValueError::new_err(
+            "not enough values to unpack (expected 2)",
+        )),
     }
 }
 

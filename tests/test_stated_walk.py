@@ -134,6 +134,52 @@ def test_each_object_is_asked_once_a_walk_in_a_context_and_each_class_its_fields
     assert read.count(Point) == 1 and read.count(Opaque) == 1
 
 
+def test_a_leaf_asked_in_one_context_is_none_of_another_s():
+    """An object `ask` states as a leaf by the context it is met in is stated in each as an equal object
+    met in that context alone is."""
+    held, fresh, method = Opaque(), Opaque(), Opaque()
+    elsewhere = (Opaque, frozenset({"name"}))
+
+    def ask(value, at, entry):
+        if value is method:
+            return rime.StatedNode(K.METHOD, b"", [(fresh if moved else held, at, elsewhere)], interned=True)
+        if isinstance(value, Opaque):
+            return rime.StatedLeaf(K.NATIVE, b"root" if entry == ROOT else b"method")
+        return named(value, at, entry)
+
+    moved = False
+    once = walk(ask).digest([held, method], "v", ROOT)[0]
+    moved = True
+    assert once == walk(ask).digest([held, method], "v", ROOT)[0]
+
+
+def test_a_mapping_s_entries_are_any_pairs_its_items_give():
+    """A registered mapping whose `items` gives lists of two is stated as one giving tuples, as Python
+    unpacks each; a mapping's key is written into the paths below it."""
+
+    class Rows(collections.abc.Mapping):
+        def __init__(self, rows):
+            self.rows = rows
+
+        def __getitem__(self, key):
+            return dict(self.rows)[key]
+
+        def __iter__(self):
+            return iter(dict(self.rows))
+
+        def __len__(self):
+            return len(self.rows)
+
+        def items(self):
+            return self.rows
+
+    assert digest(Rows([["a", 1], ["b", 2]])) == digest(Rows([("a", 1), ("b", 2)]))
+    with pytest.raises(ValueError, match="not enough values to unpack"):
+        digest(Rows([["a"]]))
+    with pytest.raises(Refused, match=r"^v\[\('t', 1\)\]\[0\]: no form"):
+        digest({("t", 1): [object()]})
+
+
 def test_a_known_object_is_stated_as_its_caller_knows_it():
     held, other = Opaque(), Opaque()
     assert digest([held], known={id(held): "the step"}) != digest([held])
