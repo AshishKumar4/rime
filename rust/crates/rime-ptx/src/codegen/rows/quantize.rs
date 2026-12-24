@@ -1057,7 +1057,7 @@ pub fn emit_router_ptx_with_facts(
     if spec.emit_counts {
         body.push("mov.u32 %r_oi, 0; add.u64 %rd_ptr, %rd_cnt, %rd_off; st.global.u32 [%rd_ptr], %r_oi;".into());
     }
-    body.push(format!("add.u32 %r_e, %r_e, {stride}; bra L_rmax; L_rmaxe:"));
+    body.push(format!("sub.u32 %r_p, %r_E, %r_e; setp.le.u32 %p_d, %r_p, {stride}; @%p_d bra L_rmaxe; add.u32 %r_e, %r_e, {stride}; bra L_rmax; L_rmaxe:"));
     emit_block_reduce_f32_disjoint(&mut body, "%f_acc", "%f_rmax", ReduceOp::Max, warps, 0, "rt_max");
 
     // Pass 2: exp sum (keeps raw logits intact in `%f_c{i}` when renormalizing).
@@ -1076,7 +1076,7 @@ pub fn emit_router_ptx_with_facts(
     body.push("mul.wide.u32 %rd_off, %r_e, 4; add.u64 %rd_ptr, %rd_log_row, %rd_off; ld.global.f32 %f_v, [%rd_ptr];".into());
     body.push(format!("sub.f32 %f_v, %f_v, %f_rmax; mul.f32 %f_v, %f_v, 0f3fb8aa3b; {ex2} %f_v, %f_v;"));
     body.push("add.f32 %f_acc, %f_acc, %f_v;".into());
-    body.push(format!("add.u32 %r_e, %r_e, {stride}; bra L_rsum; L_rsume:"));
+    body.push(format!("sub.u32 %r_p, %r_E, %r_e; setp.le.u32 %p_d, %r_p, {stride}; @%p_d bra L_rsume; add.u32 %r_e, %r_e, {stride}; bra L_rsum; L_rsume:"));
     emit_block_reduce_f32_disjoint(&mut body, "%f_acc", "%f_rsum", ReduceOp::Sum, warps, warps * 4, "rt_sum");
     if !spec.accurate {
         body.push("rcp.approx.ftz.f32 %f_inv, %f_rsum;".into());
@@ -1111,7 +1111,7 @@ pub fn emit_router_ptx_with_facts(
         body.push("mul.f32 %f_v, %f_v, %f_inv;".into());
     }
     body.push("add.u64 %rd_ptr, %rd_sc_row, %rd_off; st.global.f32 [%rd_ptr], %f_v;".into());
-    body.push(format!("add.u32 %r_e, %r_e, {stride}; bra L_rsc; L_rsce:"));
+    body.push(format!("sub.u32 %r_p, %r_E, %r_e; setp.le.u32 %p_d, %r_p, {stride}; @%p_d bra L_rsce; add.u32 %r_e, %r_e, {stride}; bra L_rsc; L_rsce:"));
     if !ping_pong && warps > 1 {
         // Without ping-pong, bank 0 reuses Pass 1/2 scratch at offset 0.
         body.push("bar.sync 0;".into());
@@ -1159,7 +1159,7 @@ pub fn emit_router_ptx_with_facts(
     body.push("setp.gt.u32 %p_gt, %r_key, %r_bk; setp.eq.u32 %p_eq, %r_key, %r_bk; setp.lt.u32 %p_lti, %r_e, %r_bi;".into());
     body.push("and.pred %p_eq, %p_eq, %p_lti; or.pred %p_gt, %p_gt, %p_eq;".into());
     body.push("selp.u32 %r_bk, %r_key, %r_bk, %p_gt; selp.u32 %r_bi, %r_e, %r_bi, %p_gt; selp.f32 %f_bv, %f_v, %f_bv, %p_gt;".into());
-    body.push(format!("L_scann: add.u32 %r_e, %r_e, {stride}; bra L_scan; L_scane:"));
+    body.push(format!("L_scann: sub.u32 %r_p, %r_E, %r_e; setp.le.u32 %p_d, %r_p, {stride}; @%p_d bra L_scane; add.u32 %r_e, %r_e, {stride}; bra L_scan; L_scane:"));
 
     // Warp-butterfly argmax over `(%r_bk, %r_bi, %f_bv)`.
     emit_warp_argmax_key_idx_val(
