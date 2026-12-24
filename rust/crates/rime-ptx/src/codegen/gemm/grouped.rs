@@ -3762,32 +3762,51 @@ fn build_tgmm_hopper(
     }
     body.push("mov.u32 %r_did_k, 0;".into());
     body.push("mov.u32 %r_t, %r_sstart;".into());
+    if mn {
+        // Thread 0's next step to load and its stage: a tile's loads all consumed, its ring is where the last
+        // tile's left it.
+        body.push("mov.u32 %r_tld, %r_sstart;".into());
+        body.push("mov.u32 %r_lstage, %r_stage;".into());
+    }
     body.push("L_T_LOOP:".into());
     body.push("setp.ge.u32 %p_kdone, %r_t, %r_send;".into());
     body.push("@%p_kdone bra L_EPILOGUE;".into());
     body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
 
     if let (Some((a_swizzle, b_swizzle)), Some((atom_a, atom_b))) = (mn_major, mn_atoms) {
-        // Thread 0 has TMA load each operand's `[tile_k, columns]` rows from `%r_t` on as they lie; every thread
-        // waits for them, then zeroes the step's rows past its part.
-        body.push("shl.b32 %r_hoff, %r_stage, 3;".into());
-        body.push("add.u32 %r_hbar, %r_tbar, %r_hoff;".into());
+        // Thread 0 keeps every stage loading: each operand's `[tile_k, columns]` rows from `%r_tld` on, as they
+        // lie, into the stages past those the steps from `%r_t` on hold. Every thread waits for this step's, then
+        // zeroes its rows past its part.
         body.push("@!%p_t0 bra L_HTMA_ISSUED;".into());
+        body.push(format!("add.u32 %r_hoff, %r_t, {};", plan.stages * tile_k));
+        body.push("min.u32 %r_hoff, %r_hoff, %r_send;".into());
+        body.push("L_HTMA_ISSUE:".into());
+        body.push("setp.lt.u32 %p_ld, %r_tld, %r_hoff;".into());
+        body.push("@!%p_ld bra L_HTMA_ISSUED;".into());
+        body.push(format!("mad.lo.u32 %r_bbase, %r_lstage, {stage_stride}, %r_smem;"));
+        body.push("shl.b32 %r_hbar, %r_lstage, 3;".into());
+        body.push("add.u32 %r_hbar, %r_tbar, %r_hbar;".into());
         body.push(format!(
             "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_hbar], {};",
             a_bytes + b_bytes
         ));
-        body.push(format!("add.u32 %r_bbase, %r_sbase, {a_bytes};"));
-        for (swizzle, columns, map, base, first) in [
-            (a_swizzle, tile_m, "%rd_tmap_a", "%r_sbase", "%r_nbase"),
-            (b_swizzle, tile_n, "%rd_tmap_b", "%r_bbase", "%r_kbase"),
-        ] {
-            emit_tma_kn_b_atoms(
-                &mut body, req.dtype, swizzle, tile_k, columns, map, base, first, "%r_t", None, (map, first),
-                "%r_hbar", false,
-            );
-        }
+        emit_tma_kn_b_atoms(
+            &mut body, req.dtype, a_swizzle, tile_k, tile_m, "%rd_tmap_a", "%r_bbase", "%r_nbase", "%r_tld", None,
+            ("%rd_tmap_a", "%r_nbase"), "%r_hbar", false,
+        );
+        body.push(format!("add.u32 %r_bbase, %r_bbase, {a_bytes};"));
+        emit_tma_kn_b_atoms(
+            &mut body, req.dtype, b_swizzle, tile_k, tile_n, "%rd_tmap_b", "%r_bbase", "%r_kbase", "%r_tld", None,
+            ("%rd_tmap_b", "%r_kbase"), "%r_hbar", false,
+        );
+        body.push(format!("add.u32 %r_tld, %r_tld, {tile_k};"));
+        body.push("add.u32 %r_lstage, %r_lstage, 1;".into());
+        body.push(format!("setp.eq.u32 %p_ld, %r_lstage, {};", plan.stages));
+        body.push("@%p_ld mov.u32 %r_lstage, 0;".into());
+        body.push("bra L_HTMA_ISSUE;".into());
         body.push("L_HTMA_ISSUED:".into());
+        body.push("shl.b32 %r_hoff, %r_stage, 3;".into());
+        body.push("add.u32 %r_hbar, %r_tbar, %r_hoff;".into());
         body.push("L_HTMA_WAIT:".into());
         body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_hw, [%r_hbar], %r_hpar;".into());
         body.push("@!%p_hw bra L_HTMA_WAIT;".into());
@@ -3937,7 +3956,7 @@ fn build_tgmm_hopper(
             PtxType::Pred,
             &[
                 "%p_tdone", "%p_kdone", "%p_v", "%p_r_in", "%p_k_in", "%p_wrap", "%p_r0_ok",
-                "%p_r1_ok", "%p_col_ok", "%p_store", "%p_sp0", "%p_t0", "%p_hw", "%p_mz",
+                "%p_r1_ok", "%p_col_ok", "%p_store", "%p_sp0", "%p_t0", "%p_hw", "%p_mz", "%p_ld",
             ],
         ),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
@@ -3954,7 +3973,7 @@ fn build_tgmm_hopper(
                 "%r_soff", "%r_dst", "%r_tmp", "%r_da", "%r_db", "%r_slot", "%r_w4", "%r_ln",
                 "%r_grp", "%r_pr", "%r_gr0", "%r_gr1", "%r_cbase", "%r_gcol", "%r_cvt", "%r_tbar",
                 "%r_hoff", "%r_hbar", "%r_hpar", "%r_bbase", "%r_bcol_u", "%r_mvalid", "%r_mz", "%r_mza",
-                "%r_mzero",
+                "%r_mzero", "%r_tld", "%r_lstage",
             ],
         ),
         PtxRegDecl::named(
