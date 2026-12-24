@@ -973,8 +973,52 @@ theorem derive_sinkhorn_plan_spec
                                         (by simp [hwf_val]) hbf_val hbs hbs_le hkept_bound hce_pos (by simp)
                                         (fun _ _ hkpos => by have := hcov hkpos; omega)
 
+private theorem norm_epilogue_staged_rows_spec
+    (spec : codegen.rows.plan.RowNormSpec)
+    (facts : codegen.legalize.NvidiaTargetFacts) :
+    codegen.rows.plan.norm_epilogue_staged_rows spec facts ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok _ =>
+        (spec.epilogue = .RowQuantizeFp8E4M3 → facts.supports_fp8 = true) ∧
+        (spec.epilogue = .StatsOnly →
+          spec.kind = .RmsNorm ∧ spec.has_weight = false ∧
+          spec.has_bias = false ∧ spec.gate_form = .None) ⦄ := by
+  unfold codegen.rows.plan.norm_epilogue_staged_rows
+  cases h_ep : spec.epilogue with
+  | Plain =>
+    step as ⟨_, _⟩
+    exact ⟨by simp, by simp⟩
+  | RowQuantizeFp8E4M3 =>
+    cases hfp8 : facts.supports_fp8 with
+    | false => simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    | true =>
+      simp only [↓reduceIte]
+      step as ⟨_, _⟩
+      simp
+  | StatsOnly =>
+    cases hkind : spec.kind with
+    | LayerNorm =>
+      simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    | RmsNorm =>
+      simp only [bind_ok, ↓reduceIte]
+      cases hw : spec.has_weight with
+      | true => simp only [↓reduceIte, WP.spec_ok]
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        cases hb : spec.has_bias with
+        | true => simp only [↓reduceIte, WP.spec_ok]
+        | false =>
+          simp only [Bool.false_eq_true, ↓reduceIte]
+          cases hgf : spec.gate_form with
+          | None =>
+            simp only [gate_form_is_gated_eq, bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+            exact ⟨by simp, by simp⟩
+          | GateAfter | GateAfterRounded | GateFirst | GateFirstRounded =>
+            simp only [gate_form_is_gated_eq, bind_ok, ↓reduceIte, WP.spec_ok]
+
 /-- `validate_row_norm_spec` never panics and certifies all PDL, period, bias, gate, injected-group,
-FP8 epilogue, and `RowPlanOk` launch invariants. -/
+FP8/stats-only epilogue, and `RowPlanOk` launch invariants. -/
 theorem validate_row_norm_spec_sound
     (spec : codegen.rows.plan.RowNormSpec)
     (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -988,6 +1032,9 @@ theorem validate_row_norm_spec_sound
         (spec.gate_form ≠ .None → spec.kind = .RmsNorm) ∧
         (spec.residual = .Injected → spec.inject_group_size.val > 0) ∧
         (spec.epilogue = .RowQuantizeFp8E4M3 → facts.supports_fp8 = true) ∧
+        (spec.epilogue = .StatsOnly →
+          spec.kind = .RmsNorm ∧ spec.has_weight = false ∧
+          spec.has_bias = false ∧ spec.gate_form = .None) ∧
         RowPlanOk p facts ⦄ := by
   unfold codegen.rows.plan.validate_row_norm_spec
   by_cases hfail : spec.uses_pdl = true ∧ facts.supports_pdl = false
@@ -998,95 +1045,187 @@ theorem validate_row_norm_spec_sound
   · simp only [hwp, ↓reduceIte, WP.spec_ok]
   · simp only [hwp, ↓reduceIte]
     have hwp_pos : spec.weight_period.val > 0 := by scalar_tac
-    have htail : ∀ (gf : codegen.rows.plan.GateForm) (g : Bool),
+    have htail : ∀ (g : Bool) (f : codegen.rows.plan.ResidualMode → codegen.rows.plan.RowNormSpec),
+        f spec.residual = spec →
         (do
-          let b3 ← match spec.residual with
-            | .None => ok false | .Add => ok false | .Injected => ok true
+          let (rm, b3) ← match spec.residual with
+            | .None => ok (codegen.rows.plan.ResidualMode.None, false)
+            | .Add => ok (codegen.rows.plan.ResidualMode.Add, false)
+            | .Injected => ok (codegen.rows.plan.ResidualMode.Injected, true)
           if b3 = true then
             if spec.inject_group_size = 0#u32 then
               ok (core.result.Result.Err codegen.rows.plan.RowSpecError.InjectedRequiresAddOrStream)
-            else
-              let b4 ← match spec.epilogue with
-                | .Plain => ok false | .RowQuantizeFp8E4M3 => ok true
-              if b4 = true then
-                if facts.supports_fp8 = true then do
-                  let staged_rows ← codegen.rows.plan.norm_stage_rows_count gf spec.io_dtype
-                  codegen.rows.plan.derive_row_launch_plan spec.io_dtype spec.row_width_hint staged_rows g spec.threads_per_block facts
-                else ok (core.result.Result.Err codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
-              else do
-                let staged_rows ← codegen.rows.plan.norm_stage_rows_count gf spec.io_dtype
-                codegen.rows.plan.derive_row_launch_plan spec.io_dtype spec.row_width_hint staged_rows g spec.threads_per_block facts
-          else
-            let b4 ← match spec.epilogue with
-              | .Plain => ok false | .RowQuantizeFp8E4M3 => ok true
-            if b4 = true then
-              if facts.supports_fp8 = true then do
-                let staged_rows ← codegen.rows.plan.norm_stage_rows_count gf spec.io_dtype
-                codegen.rows.plan.derive_row_launch_plan spec.io_dtype spec.row_width_hint staged_rows g spec.threads_per_block facts
-              else ok (core.result.Result.Err codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
             else do
-              let staged_rows ← codegen.rows.plan.norm_stage_rows_count gf spec.io_dtype
-              codegen.rows.plan.derive_row_launch_plan spec.io_dtype spec.row_width_hint staged_rows g spec.threads_per_block facts) ⦃ r =>
+              let r ← codegen.rows.plan.norm_epilogue_staged_rows (f rm) facts
+              match r with
+              | .Ok rows =>
+                codegen.rows.plan.derive_row_launch_plan spec.io_dtype spec.row_width_hint rows g spec.threads_per_block facts
+              | .Err err => ok (.Err err)
+          else do
+            let r ← codegen.rows.plan.norm_epilogue_staged_rows (f rm) facts
+            match r with
+            | .Ok rows =>
+              codegen.rows.plan.derive_row_launch_plan spec.io_dtype spec.row_width_hint rows g spec.threads_per_block facts
+            | .Err err => ok (.Err err)) ⦃ r =>
           match r with
           | .Err _ => True
           | .Ok p =>
             (spec.residual = .Injected → spec.inject_group_size.val > 0) ∧
             (spec.epilogue = .RowQuantizeFp8E4M3 → facts.supports_fp8 = true) ∧
+            (spec.epilogue = .StatsOnly →
+              spec.kind = .RmsNorm ∧ spec.has_weight = false ∧
+              spec.has_bias = false ∧ spec.gate_form = .None) ∧
             RowPlanOk p facts ⦄ := by
-      intro gf g
+      intro g f hf
       have hep :
           (do
-            let b4 ← match spec.epilogue with
-              | .Plain => ok false | .RowQuantizeFp8E4M3 => ok true
-            if b4 = true then
-              if facts.supports_fp8 = true then do
-                let staged_rows ← codegen.rows.plan.norm_stage_rows_count gf spec.io_dtype
-                codegen.rows.plan.derive_row_launch_plan spec.io_dtype spec.row_width_hint staged_rows g spec.threads_per_block facts
-              else ok (core.result.Result.Err codegen.rows.plan.RowSpecError.Fp8UnsupportedOnTarget)
-            else do
-              let staged_rows ← codegen.rows.plan.norm_stage_rows_count gf spec.io_dtype
-              codegen.rows.plan.derive_row_launch_plan spec.io_dtype spec.row_width_hint staged_rows g spec.threads_per_block facts) ⦃ r =>
+            let r ← codegen.rows.plan.norm_epilogue_staged_rows spec facts
+            match r with
+            | .Ok rows =>
+              codegen.rows.plan.derive_row_launch_plan spec.io_dtype spec.row_width_hint rows g spec.threads_per_block facts
+            | .Err err => ok (.Err err)) ⦃ r =>
             match r with
             | .Err _ => True
             | .Ok p =>
               (spec.epilogue = .RowQuantizeFp8E4M3 → facts.supports_fp8 = true) ∧
+              (spec.epilogue = .StatsOnly →
+                spec.kind = .RmsNorm ∧ spec.has_weight = false ∧
+                spec.has_bias = false ∧ spec.gate_form = .None) ∧
               RowPlanOk p facts ⦄ := by
-        cases h_ep : spec.epilogue with
-        | Plain =>
-          simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-          step as ⟨staged_rows, _⟩
+        apply WP.spec_bind (norm_epilogue_staged_rows_spec spec facts)
+        intro r hr
+        cases r with
+        | Err _ => simp only [WP.spec_ok]
+        | Ok rows =>
           apply WP.spec_mono (derive_row_launch_plan_spec _ _ _ _ _ _)
-          intro r hr; cases r with | Err _ => trivial | Ok p => exact ⟨by simp, hr⟩
-        | RowQuantizeFp8E4M3 =>
-          simp only [bind_ok, ↓reduceIte]
-          cases hfp8 : facts.supports_fp8
-          · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-          · simp only [↓reduceIte]
-            step as ⟨staged_rows, _⟩
-            apply WP.spec_mono (derive_row_launch_plan_spec _ _ _ _ _ _)
-            intro r hr; cases r with | Err _ => trivial | Ok p => exact hr
+          intro res hres
+          cases res with
+          | Err _ => trivial
+          | Ok p => exact ⟨hr.1, hr.2, hres⟩
       cases hres : spec.residual with
       | None | Add =>
-        simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-        apply WP.spec_mono hep
-        intro r hr; cases r with | Err _ => trivial | Ok p => exact ⟨by simp, hr.1, hr.2⟩
+        simp only [bind_ok]
+        show (if false = true then _ else _) ⦃ _ ⦄
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        rw [hres] at hf; rw [hf]
+        exact WP.spec_mono hep (fun r hr => by
+          cases r with | Err _ => trivial | Ok p => exact ⟨by simp, hr.1, hr.2.1, hr.2.2⟩)
       | Injected =>
-        simp only [bind_ok, ↓reduceIte]
+        simp only [bind_ok]
+        show (if true = true then _ else _) ⦃ _ ⦄
+        simp only [↓reduceIte]
         by_cases hig : spec.inject_group_size = 0#u32
         · simp only [hig, ↓reduceIte, WP.spec_ok]
         · simp only [hig, ↓reduceIte]
           have hig_pos : spec.inject_group_size.val > 0 := by scalar_tac
-          apply WP.spec_mono hep
-          intro r hr; cases r with | Err _ => trivial | Ok p => exact ⟨by simp [hig_pos], hr.1, hr.2⟩
+          rw [hres] at hf; rw [hf]
+          exact WP.spec_mono hep (fun r hr => by
+            cases r with | Err _ => trivial | Ok p => exact ⟨by simp [hig_pos], hr.1, hr.2.1, hr.2.2⟩)
     cases hbias : spec.has_bias with
     | false =>
       simp only [Bool.false_eq_true, ↓reduceIte]
-      cases hkind : spec.kind <;> cases hgf : spec.gate_form
-      all_goals simp only [gate_form_is_gated_eq, bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-      all_goals
-        apply WP.spec_mono (htail _ _); intro r hr; cases r with
+      have hgate_rms : ∀ (gf : codegen.rows.plan.GateForm),
+          spec.gate_form = gf → gf ≠ .None →
+          codegen.rows.plan.GateForm.is_gated gf = ok true →
+          (do
+            let b ← codegen.rows.plan.GateForm.is_gated gf
+            if b = true then
+              let (rnk, b1) ← match spec.kind with
+                | .RmsNorm => ok (codegen.rows.plan.RowNormKind.RmsNorm, true)
+                | .LayerNorm => ok (codegen.rows.plan.RowNormKind.LayerNorm, false)
+              if b1 = true then
+                let (rm, b2) ← match spec.residual with
+                  | .None => ok (codegen.rows.plan.ResidualMode.None, false)
+                  | .Add => ok (codegen.rows.plan.ResidualMode.Add, false)
+                  | .Injected => ok (codegen.rows.plan.ResidualMode.Injected, true)
+                if b2 = true then
+                  if spec.inject_group_size = 0#u32 then
+                    ok (core.result.Result.Err codegen.rows.plan.RowSpecError.InjectedRequiresAddOrStream)
+                  else do
+                    let r ← codegen.rows.plan.norm_epilogue_staged_rows
+                      { spec with kind := rnk, residual := rm, gate_form := gf, has_bias := false } facts
+                    match r with
+                    | .Ok rows =>
+                      codegen.rows.plan.derive_row_launch_plan spec.io_dtype spec.row_width_hint rows b spec.threads_per_block facts
+                    | .Err err => ok (.Err err)
+                else do
+                  let r ← codegen.rows.plan.norm_epilogue_staged_rows
+                    { spec with kind := rnk, residual := rm, gate_form := gf, has_bias := false } facts
+                  match r with
+                  | .Ok rows =>
+                    codegen.rows.plan.derive_row_launch_plan spec.io_dtype spec.row_width_hint rows b spec.threads_per_block facts
+                  | .Err err => ok (.Err err)
+              else ok (core.result.Result.Err codegen.rows.plan.RowSpecError.GateRequiresRmsNorm)
+            else
+              let (rm, b1) ← match spec.residual with
+                | .None => ok (codegen.rows.plan.ResidualMode.None, false)
+                | .Add => ok (codegen.rows.plan.ResidualMode.Add, false)
+                | .Injected => ok (codegen.rows.plan.ResidualMode.Injected, true)
+              if b1 = true then
+                if spec.inject_group_size = 0#u32 then
+                  ok (core.result.Result.Err codegen.rows.plan.RowSpecError.InjectedRequiresAddOrStream)
+                else do
+                  let r ← codegen.rows.plan.norm_epilogue_staged_rows
+                    { spec with residual := rm, gate_form := gf, has_bias := false } facts
+                  match r with
+                  | .Ok rows =>
+                    codegen.rows.plan.derive_row_launch_plan spec.io_dtype spec.row_width_hint rows b spec.threads_per_block facts
+                  | .Err err => ok (.Err err)
+              else do
+                let r ← codegen.rows.plan.norm_epilogue_staged_rows
+                  { spec with residual := rm, gate_form := gf, has_bias := false } facts
+                match r with
+                | .Ok rows =>
+                  codegen.rows.plan.derive_row_launch_plan spec.io_dtype spec.row_width_hint rows b spec.threads_per_block facts
+                | .Err err => ok (.Err err)) ⦃ r =>
+            match r with
+            | .Err _ => True
+            | .Ok p =>
+              spec.weight_period.val > 0 ∧
+              (False → spec.kind = .LayerNorm) ∧
+              (gf ≠ .None → spec.kind = .RmsNorm) ∧
+              (spec.residual = .Injected → spec.inject_group_size.val > 0) ∧
+              (spec.epilogue = .RowQuantizeFp8E4M3 → facts.supports_fp8 = true) ∧
+              (spec.epilogue = .StatsOnly →
+                spec.kind = .RmsNorm ∧ spec.has_weight = false ∧
+                True ∧ gf = .None) ∧
+              RowPlanOk p facts ⦄ := by
+        intro gf hgf _ hg_true
+        simp only [hg_true, bind_ok, ↓reduceIte]
+        cases hkind : spec.kind with
+        | LayerNorm =>
+          simp only [bind_ok]
+          show (if false = true then _ else ok _) ⦃ _ ⦄
+          simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+        | RmsNorm =>
+          simp only [bind_ok]
+          show (if true = true then _ else _) ⦃ _ ⦄
+          simp only [↓reduceIte]
+          have hf_rms :
+              { spec with kind := .RmsNorm, residual := spec.residual, gate_form := gf, has_bias := false } =
+              spec := by
+            cases spec; simp_all
+          refine WP.spec_mono
+            (htail true (fun rm => { spec with kind := .RmsNorm, residual := rm, gate_form := gf, has_bias := false }) hf_rms) ?_
+          intro r hr
+          cases r with
+          | Err _ => trivial
+          | Ok p => exact ⟨hwp_pos, by simp, by simp, hr.1, hr.2.1, by simpa [hbias, hgf, hkind] using hr.2.2.1, hr.2.2.2⟩
+      cases hgf : spec.gate_form with
+      | None =>
+        simp only [gate_form_is_gated_eq, bind_ok, Bool.false_eq_true, ↓reduceIte]
+        have hf_none : { spec with residual := spec.residual, gate_form := .None, has_bias := false } = spec := by
+          cases spec; simp_all
+        refine WP.spec_mono
+          (htail false (fun rm => { spec with residual := rm, gate_form := .None, has_bias := false }) hf_none) ?_
+        intro r hr
+        cases r with
         | Err _ => trivial
-        | Ok p => exact ⟨hwp_pos, by simp, by simp, hr.1, hr.2.1, hr.2.2⟩
+        | Ok p => exact ⟨hwp_pos, by simp, by simp, hr.1, hr.2.1, by simpa [hbias, hgf] using hr.2.2.1, hr.2.2.2⟩
+      | GateAfter => exact hgate_rms .GateAfter hgf (by simp) (by simp [gate_form_is_gated_eq])
+      | GateAfterRounded => exact hgate_rms .GateAfterRounded hgf (by simp) (by simp [gate_form_is_gated_eq])
+      | GateFirst => exact hgate_rms .GateFirst hgf (by simp) (by simp [gate_form_is_gated_eq])
+      | GateFirstRounded => exact hgate_rms .GateFirstRounded hgf (by simp) (by simp [gate_form_is_gated_eq])
     | true =>
       simp only [↓reduceIte]
       cases hkind : spec.kind with
@@ -1098,11 +1237,21 @@ theorem validate_row_norm_spec_sound
         simp only [bind_ok]
         show (if true = true then _ else _) ⦃ _ ⦄
         simp only [↓reduceIte]
-        cases hgf : spec.gate_form
-        all_goals simp only [gate_form_is_gated_eq, bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-        apply WP.spec_mono (htail _ _); intro r hr; cases r with
-        | Err _ => trivial
-        | Ok p => exact ⟨hwp_pos, by simp, by simp, hr.1, hr.2.1, hr.2.2⟩
+        cases hgf : spec.gate_form with
+        | None =>
+          simp only [gate_form_is_gated_eq, bind_ok, Bool.false_eq_true, ↓reduceIte]
+          have hf_ln :
+              { spec with kind := .LayerNorm, residual := spec.residual, gate_form := .None, has_bias := true } =
+              spec := by
+            cases spec; simp_all
+          refine WP.spec_mono
+            (htail false (fun rm => { spec with kind := .LayerNorm, residual := rm, gate_form := .None, has_bias := true }) hf_ln) ?_
+          intro r hr
+          cases r with
+          | Err _ => trivial
+          | Ok p => exact ⟨hwp_pos, by simp, by simp, hr.1, hr.2.1, by simpa [hbias, hkind, hgf] using hr.2.2.1, hr.2.2.2⟩
+        | GateAfter | GateAfterRounded | GateFirst | GateFirstRounded =>
+          simp only [gate_form_is_gated_eq, bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
 
 private theorem swiglu_is_mixed_eq (spec : codegen.rows.plan.SwigluSpec) :
     codegen.rows.plan.SwigluSpec.is_mixed spec =
