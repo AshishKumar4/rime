@@ -413,7 +413,7 @@ fn a_ragged_all_to_all_lands_each_devices_rows_where_they_say() {
     let each = |of: &dyn Fn(usize, usize) -> i32| words((0..DEVICES).flat_map(|d| (0..updates).map(move |i| of(d, i))).collect());
     // What each device gets of each, as its receiving says: the sizes of its updates from each.
     let received = |d: usize, i: usize| size(i / EACH, d * EACH + i % EACH);
-    let inputs = vec![
+    let inputs = [
         words((0..DEVICES).flat_map(|d| (0..rows).flat_map(move |r| row(d, r))).collect()),
         words(vec![-1; DEVICES * landing * 2]),
         each(&start),

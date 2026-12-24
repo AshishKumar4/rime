@@ -2,7 +2,7 @@
 //! (`stand_in_nccl.h`), which moves and reduces the bytes but only once every rank has come.
 
 use rime_graph::Disagreement::Stuck;
-use rime_runtime::{Collective, Communicator, Reduction};
+use rime_runtime::{Collective, Communicator, CommunicatorId, Reduction};
 
 use super::*;
 use crate::common::ranks::{Rank, on_ranks};
