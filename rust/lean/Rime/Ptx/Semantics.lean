@@ -285,9 +285,6 @@ theorem lanewise_scalar (t : NV.PTX.Ty) (f : Int → Int → UInt64) (a b : UInt
 
 /-! ## Signed types: nvgpu-lean reads their values sign-extended, the same words modulo `2 ^ w` -/
 
-private theorem ite_not' {c : Prop} [Decidable c] {α : Type} {a b : α} (h : ¬ c) : (if c then a else b) = b := by
-  simp [h]
-
 open NV.PTX.Sem in
 /-- The low `w` bits of `x`, read signed, for `w` of 8, 16 or 32: `sext`'s shifts through `Int64`. -/
 theorem toInt_signed_narrow (w : Nat) (hw : w = 8 ∨ w = 16 ∨ w = 32) (x : UInt64) :
@@ -297,7 +294,7 @@ theorem toInt_signed_narrow (w : Nat) (hw : w = 8 ∨ w = 16 ∨ w = 32) (x : UI
   rcases hw with rfl | rfl | rfl
   · unfold toInt sext
     simp only [↓reduceIte]
-    rw [ite_not' (by decide)]
+    rw [ite_not (by decide)]
     rw [← Int64.toInt_toBitVec, UInt64.toBitVec_toInt64, Int64.toBitVec_toUInt64, Int64.toBitVec_shiftRight,
       UInt64.toBitVec_toInt64, UInt64.toBitVec_toInt64, UInt64.toBitVec_shiftLeft]
     have h1 : (Nat.toUInt64 (64 - 8)).toBitVec % 64 = 56#64 := by decide
@@ -310,7 +307,7 @@ theorem toInt_signed_narrow (w : Nat) (hw : w = 8 ∨ w = 16 ∨ w = 32) (x : UI
     split_ifs <;> omega
   · unfold toInt sext
     simp only [↓reduceIte]
-    rw [ite_not' (by decide)]
+    rw [ite_not (by decide)]
     rw [← Int64.toInt_toBitVec, UInt64.toBitVec_toInt64, Int64.toBitVec_toUInt64, Int64.toBitVec_shiftRight,
       UInt64.toBitVec_toInt64, UInt64.toBitVec_toInt64, UInt64.toBitVec_shiftLeft]
     have h1 : (Nat.toUInt64 (64 - 16)).toBitVec % 64 = 48#64 := by decide
@@ -323,7 +320,7 @@ theorem toInt_signed_narrow (w : Nat) (hw : w = 8 ∨ w = 16 ∨ w = 32) (x : UI
     split_ifs <;> omega
   · unfold toInt sext
     simp only [↓reduceIte]
-    rw [ite_not' (by decide)]
+    rw [ite_not (by decide)]
     rw [← Int64.toInt_toBitVec, UInt64.toBitVec_toInt64, Int64.toBitVec_toUInt64, Int64.toBitVec_shiftRight,
       UInt64.toBitVec_toInt64, UInt64.toBitVec_toInt64, UInt64.toBitVec_shiftLeft]
     have h1 : (Nat.toUInt64 (64 - 32)).toBitVec % 64 = 32#64 := by decide
