@@ -887,6 +887,37 @@ mod tests {
             assert_eq!((results[0].space(), bytes), (Space::PinnedHost, words(&[2.0, 4.0, 6.0])));
         }
 
+        /// The gradient of a scan that offloads what its turns keep for the way back to the host's pinned memory, run on a
+        /// device that maps the host's memory: as it is computed by definition, and its residuals are in the host's memory.
+        #[test]
+        #[ignore = "it needs a device that maps the host's memory and runs kernels, as nvgpu-lean's do"]
+        fn what_a_program_offloads_to_the_host_comes_back_for_the_way_back() {
+            let program = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../rime-pjrt/tests/fixtures/offload.generic.mlir"));
+            let device = Client::new(Box::new(Cuda::open().expect("a device")));
+            let defined = Client::new(Box::new(rime_pjrt::host::Host::new(1)));
+            let (ws, x) = ([4, 16, 16], [8, 16]);
+            let numbers = |count: usize, scale: f32| -> Vec<u8> {
+                (0..count).flat_map(|nth| ((nth % 7) as f32 * scale - 0.3).to_le_bytes()).collect()
+            };
+            let run = |client: &Client| -> Vec<f32> {
+                let program = client.compile(program, &[]).expect("a program");
+                let hosted = program.compiled().tensors.iter().filter(|tensor| tensor.space == Space::PinnedHost).count();
+                let shape = |dims: &[u64]| Shape { element: Element::F32, dims: dims.to_vec() };
+                let ws = client.buffer(0, Space::Device, shape(&ws), &numbers(4 * 16 * 16, 0.05)).expect("weights");
+                let x = client.buffer(0, Space::Device, shape(&x), &numbers(8 * 16, 0.1)).expect("inputs");
+                let (results, end) = program.execute(&[&ws, &x], &[]).expect("a run").remove(0);
+                end.wait().expect("results");
+                let mut bytes = vec![0; 4 * 16 * 16 * 4];
+                results[0].read(0, &mut bytes).expect("its bytes");
+                assert_eq!(hosted, 1);
+                bytes.chunks_exact(4).map(|word| f32::from_le_bytes(word.try_into().expect("a word"))).collect()
+            };
+            let (found, want) = (run(&device), run(&defined));
+            for (found, want) in found.iter().zip(&want) {
+                assert!((found - want).abs() <= 1e-4 * want.abs().max(1.0), "{found} for {want}");
+            }
+        }
+
         /// JAX's `ragged_all_to_all` within `shard_map`, compiled and run on four devices: each device's updates of its rows
         /// land in the output of the device each is for, where the update says. The stand-in computes no kernels, which
         /// write the rows; nvgpu-lean's devices do.

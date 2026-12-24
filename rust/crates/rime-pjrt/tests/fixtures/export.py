@@ -102,6 +102,12 @@ def offload(ws, x):
     return jax.grad(lambda ws: lax.scan(turn, x, ws)[0].sum())(ws)
 
 
+@jax.jit
+def quantized(w, x):
+    """Weights of 8-bit floats held as they are where Shardy says so, then widened for a product."""
+    return x @ lax.with_sharding_constraint(w, split(None, None)).astype(jnp.float32)
+
+
 sharded = jax.jit(
     lambda x, w: lax.with_sharding_constraint(x @ w, split("data", None)),
     in_shardings=(split("data", None), split(None, "model")),
@@ -118,6 +124,7 @@ PROGRAMS = {
     "manual": (manual, f32(8, 4)),
     "mlp": (mlp, f32(4, 8), f32(8), f32(8, 2), f32(5, 4)),
     "offload": (offload, f32(4, 16, 16), f32(8, 16)),
+    "quantized": (quantized, jnp.zeros((16, 8), jnp.float8_e4m3fn), f32(4, 16)),
     "rnd": (rnd, jax.random.PRNGKey(0)),
     "shapes": (shapes, f32(4, 5), jnp.int32(1)),
     "sharded": (sharded, f32(8, 16), f32(16, 4)),
