@@ -277,7 +277,7 @@ impl Open {
                 moved(from.map(|(dim, size)| if *size == 1 { Index::default() } else { at[*dim].clone() }).collect())
             }
             Op::Reshape => moved(Index::ravel(&at, &to.dims).unravel(&of[0].dims, &extents)),
-            Op::Place(_) => moved(at),
+            Op::Place(_) => moved(at.clone()),
             Op::Transpose { dims } => {
                 let mut from = at.clone();
                 dims.iter().zip(&at).for_each(|(dim, at)| from[*dim].clone_from(at));
