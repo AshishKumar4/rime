@@ -37,7 +37,7 @@ use crate::codegen::gemm::grouped::{
 use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, Kept, epilogue_element};
 use crate::codegen::gemm::persistent::{
     Stage4GemmSpec, b_rows, emit_gated_rows, emit_load_b_part, emit_tma_2d_atoms_stage4, tma_up,
-};;
+};
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmLaunchPlan, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
     block_scale_sf_slots, block_scale_smem_bytes_per_stage,

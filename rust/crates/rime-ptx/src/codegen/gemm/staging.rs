@@ -1020,14 +1020,16 @@ fn emit_copy_rows(
             }
             body.push("add.u32 %r_lc, %r_lc, %r_sg_rfirst;".into());
             body.push("setp.lt.u32 %p_k_in, %r_lc, %r_sg_rstride;".into());
-            emit_resolve_tile_row(body, row_src, "%r_lr", &format!("L_RC{piece}R_{tag}_{v}"));
+            // The row's buffer: the operand's, or a gated pair's values' own (`%rd_ep_ptr`, read before it is written).
+            let row_base = emit_resolve_tile_row(body, row_src, "%r_lr", &format!("L_RC{piece}R_{tag}_{v}"), Some(base))
+                .unwrap_or_default();
             body.push("sub.u32 %r_remk, %r_sg_rstride, %r_lc;".into());
             body.push(format!("min.u32 %r_remk, %r_remk, {piece};"));
             body.push("selp.u32 %r_remk, %r_remk, 0, %p_r_in;".into());
             body.push("mul.wide.u32 %rd_ep_off, %r_lr, %r_sg_rstride;".into());
+            body.push(format!("add.u64 %rd_ep_off, {row_base}, %rd_ep_off;"));
             body.push("cvt.u64.u32 %rd_ep_ptr, %r_lc;".into());
-            body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-            body.push(format!("add.u64 %rd_ep_ptr, {base}, %rd_ep_off;"));
+            body.push("add.u64 %rd_ep_ptr, %rd_ep_off, %rd_ep_ptr;".into());
             if piece == 16 {
                 body.push("cp.async.cg.shared.global [%r_dst], [%rd_ep_ptr], 16, %r_remk;".into());
             } else {
@@ -1046,6 +1048,11 @@ fn emit_copy_rows(
     };
     if row_bytes.is_multiple_of(16) {
         body.push(format!("cvt.u32.u64 %r_remk, {base};"));
+        if let TileRowSource::SwigluHalves { up: Some(up), .. } = row_src {
+            // The values' own buffer on a 16-byte multiple too.
+            body.push(format!("cvt.u32.u64 %r_lr, {up};"));
+            body.push("or.b32 %r_remk, %r_remk, %r_lr;".into());
+        }
         body.push("or.b32 %r_remk, %r_remk, %r_sg_rstride;".into());
         body.push("or.b32 %r_remk, %r_remk, %r_sg_rfirst;".into());
         body.push("and.b32 %r_remk, %r_remk, 15;".into());
