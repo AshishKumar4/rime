@@ -27,6 +27,7 @@ pub mod chunk_bwd;
 pub mod chunk_fwd;
 pub mod conv1d;
 pub mod gates;
+mod heads;
 mod lanes;
 pub mod plan;
 pub mod step;
@@ -2959,6 +2960,15 @@ mod tests {
     use crate::codegen::legalize::NvidiaTargetFacts;
     use crate::codegen::ir::audit_kernel_ir;
 
+    /// A forward's exit states (`H_{c+1}` at chunk `c`, `InterChunkState`'s tape of one head's `chunks`, each
+    /// `state_bytes`) as the chunks' entering states the backward reads (`H_c` at chunk `c`, `ChunkFwdH`'s), chunk
+    /// 0's the zero initial state.
+    fn entering_states(exits: &[u8], chunks: usize, state_bytes: usize) -> Vec<u8> {
+        let mut entering = vec![0u8; exits.len()];
+        entering[state_bytes..].copy_from_slice(&exits[..(chunks - 1) * state_bytes]);
+        entering
+    }
+
     #[test]
     fn emits_and_audits_recurrence_stages_across_all_nvidia_families() {
         let cases = [
@@ -4648,7 +4658,7 @@ mod tests {
                     ("p_dh_chunks", ParamVal::Buf(6)),
                     ("p_dh0", ParamVal::Buf(7)),
                     ("p_dv_new", ParamVal::Buf(8)),
-                    ("p_bh", ParamVal::U32(bh_c as u32)),
+                    ("p_batch", ParamVal::U32(bh_c as u32)),
                     ("p_seq", ParamVal::U32(t_sz as u32)),
                 ],
                 vec![
@@ -4711,7 +4721,7 @@ mod tests {
                     ("p_dk", ParamVal::Buf(9)),
                     ("p_dw", ParamVal::Buf(10)),
                     ("p_dg", ParamVal::Buf(11)),
-                    ("p_bh", ParamVal::U32(bh_c as u32)),
+                    ("p_batch", ParamVal::U32(bh_c as u32)),
                     ("p_seq", ParamVal::U32(t_sz as u32)),
                 ],
                 vec![
@@ -4719,7 +4729,7 @@ mod tests {
                     bf16_bytes(&ck),
                     bf16_bytes(&v_new_bf16),
                     bf16_bytes(&cdo),
-                    f32_bytes(&h_exit_chunks_f32),
+                    f32_bytes(&h_chunks_f32),
                     r1.buffers[6].clone(),
                     r1.buffers[8].clone(),
                     f32_bytes(&cg),
@@ -4908,7 +4918,7 @@ mod tests {
                         ("p_dh_chunks", ParamVal::Buf(3)),
                         ("p_dh0", ParamVal::Buf(4)),
                         ("p_dv_new", ParamVal::Buf(5)),
-                        ("p_bh", ParamVal::U32(1)),
+                        ("p_batch", ParamVal::U32(1)),
                         ("p_seq", ParamVal::U32(t_e as u32)),
                     ],
                     vec![
@@ -4941,7 +4951,7 @@ mod tests {
                         ("p_dh_chunks", ParamVal::Buf(5)),
                         ("p_dq", ParamVal::Buf(6)),
                         ("p_dk", ParamVal::Buf(7)),
-                        ("p_bh", ParamVal::U32(1)),
+                        ("p_batch", ParamVal::U32(1)),
                         ("p_seq", ParamVal::U32(t_e as u32)),
                     ],
                     vec![
@@ -4949,7 +4959,8 @@ mod tests {
                         bf16_bytes(&k_e),
                         bf16_bytes(&v_e),
                         bf16_bytes(&do_e),
-                        fwd_res.buffers[3].clone(), // ACTUAL forward InterChunkState output buffer!
+                        // The forward's exit tape as the chunks' entering states the backward reads.
+                        entering_states(&fwd_res.buffers[3], nc_e, d_e * d_e * 4),
                         r_dqdh.buffers[3].clone(),
                         vec![0u8; t_e * d_e * 2],
                         vec![0u8; t_e * d_e * 2],
@@ -5057,7 +5068,7 @@ mod tests {
                     ("p_dh_chunks", ParamVal::Buf(5)),
                     ("p_dh0", ParamVal::Buf(6)),
                     ("p_dv_new", ParamVal::Buf(7)),
-                    ("p_bh", ParamVal::U32(1)),
+                    ("p_batch", ParamVal::U32(1)),
                     ("p_seq", ParamVal::U32(c_e as u32)),
                 ],
                 vec![
@@ -5143,7 +5154,7 @@ mod tests {
                         ("p_dh_chunks", ParamVal::Buf(5)),
                         ("p_dh0", ParamVal::Buf(6)),
                         ("p_dv_new", ParamVal::Buf(7)),
-                        ("p_bh", ParamVal::U32(1)),
+                        ("p_batch", ParamVal::U32(1)),
                         ("p_seq", ParamVal::U32(c_e as u32)),
                     ],
                     vec![
@@ -5235,7 +5246,7 @@ mod tests {
                     ("p_dh_chunks", ParamVal::Buf(5)),
                     ("p_dh0", ParamVal::Buf(6)),
                     ("p_dv_new", ParamVal::Buf(7)),
-                    ("p_bh", ParamVal::U32(1)),
+                    ("p_batch", ParamVal::U32(1)),
                     ("p_seq", ParamVal::U32(t_e as u32)),
                 ],
                 vec![
@@ -5384,7 +5395,7 @@ mod tests {
                     ("p_dq", ParamVal::Buf(7)),
                     ("p_dk", ParamVal::Buf(8)),
                     ("p_dg", ParamVal::Buf(9)),
-                    ("p_bh", ParamVal::U32(1)),
+                    ("p_batch", ParamVal::U32(1)),
                     ("p_seq", ParamVal::U32(t_w as u32)),
                 ],
                 vec![
@@ -5392,7 +5403,7 @@ mod tests {
                     bf16_bytes(&k_w),
                     bf16_bytes(&vn_w),
                     bf16_bytes(&do_w),
-                    f32_bytes(&h_exit_w),
+                    entering_states(&f32_bytes(&h_exit_w), nc_w, dk_w * dv_w * 4),
                     f32_bytes(&dhc_w),
                     f32_bytes(&g_w),
                     vec![0u8; t_w * dk_w * 2],
@@ -5550,7 +5561,7 @@ mod tests {
                         ("p_dh_chunks", ParamVal::Buf(6)),
                         ("p_dh0", ParamVal::Buf(7)),
                         ("p_dv_new", ParamVal::Buf(8)),
-                        ("p_bh", ParamVal::U32(1)),
+                        ("p_batch", ParamVal::U32(1)),
                         ("p_seq", ParamVal::U32(n as u32)),
                     ],
                     vec![
@@ -5584,7 +5595,7 @@ mod tests {
                         ("p_dk", ParamVal::Buf(9)),
                         ("p_dw", ParamVal::Buf(10)),
                         ("p_dg", ParamVal::Buf(11)),
-                        ("p_bh", ParamVal::U32(1)),
+                        ("p_batch", ParamVal::U32(1)),
                         ("p_seq", ParamVal::U32(n as u32)),
                     ],
                     vec![
