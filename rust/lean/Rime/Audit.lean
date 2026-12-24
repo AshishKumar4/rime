@@ -611,6 +611,11 @@ def guarantees : List Guarantee := [
   { entry := `rime_ptx.codegen.semantics.mad_lo, proof := `Rime.Ptx.Semantics.mad_lo_refines
     domain := "every integer type of 8, 16, 32 or 64 bits, signed or not, and three words: NV.PTX.Sem.Int.mad .lo unsaturated"
     trusts := [`core.num.I128.rem_euclid] },
+  { entry := `rime_ptx.codegen.semantics.int_neg, proof := `Rime.Ptx.Semantics.int_neg_refines
+    domain := "every scalar integer type of 8, 16, 32 or 64 bits, signed or not, and word: NV.PTX.Sem.Int.neg"
+    trusts := [`core.num.I128.rem_euclid] },
+  { entry := `rime_ptx.codegen.semantics.shl, proof := `Rime.Ptx.Semantics.shl_refines
+    domain := "every integer width of 8, 16, 32 or 64 bits, word and 32-bit amount: NV.PTX.Sem.Int.shl" },
   { entry := `rime_ptx.codegen.semantics.low, proof := `Rime.Ptx.Semantics.low_refines
     domain := "every width up to 64 and word: NV.PTX.Sem.mask" },
   { entry := `rime_ptx.codegen.ir.swizzle_lbo_sbo,
