@@ -1995,7 +1995,7 @@ fn check_prefill_caps(
         req.num_q_heads
     };
     // A forward's parts of the value head (`value_parts`) are CTAs of their own beside the heads.
-    let grid_y = (req.batch as u64) * (grid_y_heads as u64) * (value_parts(is_bwd, req.value_dim) as u64);
+    let grid_y = ((req.batch as u64) * (grid_y_heads as u64)).saturating_mul(value_parts(is_bwd, req.value_dim) as u64);
     if grid_y > CUDA_MAX_GRID_YZ as u64 {
         return Err(AttentionPlanError::InvalidDimensions);
     }
