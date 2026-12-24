@@ -17,7 +17,8 @@ pub mod product_fusion;
 pub mod recognize;
 pub mod row_hook_fusion;
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use rime_facts::catalog::target_for_sm;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
@@ -96,10 +97,28 @@ where
 {
     let index = GraphIndex::build(graph);
     let mut claimed: HashSet<NodeId> = HashSet::new();
-    let mut replacements: Vec<Replacement> = Vec::new();
+    // Track already-accepted contracted regions so every subsequent candidate is checked for
+    // acyclicity on the graph WITH all earlier replacements contracted (prevents mutual cycles
+    // such as `A + transpose(B)` & `B + transpose(A)`).
+    let contracted_state: RefCell<(Vec<Vec<NodeId>>, HashMap<NodeId, usize>)> =
+        RefCell::new((Vec::new(), HashMap::new()));
     let safe_admit = |rep: &Replacement| -> bool {
-        validate_replacement_graph_safety(graph, &index, rep) && admit(rep)
+        let mut state = contracted_state.borrow_mut();
+        let (ref mut accepted_regions, ref mut node_to_rep) = *state;
+        if !validate_replacement_graph_safety(graph, &index, accepted_regions, node_to_rep, rep) {
+            return false;
+        }
+        if !admit(rep) {
+            return false;
+        }
+        let idx = accepted_regions.len();
+        for &nid in &rep.replaced_nodes {
+            node_to_rep.insert(nid, idx);
+        }
+        accepted_regions.push(rep.replaced_nodes.clone());
+        true
     };
+    let mut replacements: Vec<Replacement> = Vec::new();
 
     if options.recognize_patterns {
         for rep in recognize::recognize_all(graph, &index, target, options, &safe_admit, &mut claimed) {
@@ -123,16 +142,20 @@ where
 }
 
 /// Universal graph-validity invariant enforced on EVERY replacement before its nodes are claimed:
-/// 1. No replacement operand may be produced by a node in `replaced_nodes` (no self-cycle or
+/// 1. No replacement operand may be produced by a node in `rep.replaced_nodes` (no self-cycle or
 ///    dangling read of an erased prologue/composite result).
-/// 2. No replacement operand's producer may be transitively reachable from `replaced_nodes`
-///    (acyclic spliced graph).
-/// 3. Every value produced by `replaced_nodes` that is NOT bound as a replacement result must
-///    have zero users outside `replaced_nodes` and must not be a graph output (preserves every
+/// 2. No replacement operand's producer may be transitively reachable from `rep.replaced_nodes`
+///    in the **contracted graph** where every previously accepted replacement's `replaced_nodes`
+///    is collapsed into a single supernode (prevents both single-region and multi-region mutual
+///    cycles such as `A + transpose(B)` and `B + transpose(A)`).
+/// 3. Every value produced by `rep.replaced_nodes` that is NOT bound as a replacement result must
+///    have zero users outside `rep.replaced_nodes` and must not be a graph output (preserves every
 ///    transitive dependency of kept shared prologues and every live escaping value).
 fn validate_replacement_graph_safety(
     graph: &Graph,
     index: &GraphIndex,
+    accepted_regions: &[Vec<NodeId>],
+    node_to_rep: &HashMap<NodeId, usize>,
     rep: &Replacement,
 ) -> bool {
     if rep.replaced_nodes.is_empty() {
@@ -142,12 +165,24 @@ fn validate_replacement_graph_safety(
     let bound_results: HashSet<ValueId> =
         rep.results.iter().filter_map(|s| s.value).collect();
 
-    // 1 & 2. Check all bound operands do not depend on `replaced_nodes`.
+    // 1. Collect all external operand producers, reject any operand defined inside `rep`, and
+    //    verify every bound operand/result slot matches its original graph value's dtype & count.
+    let slot_matches_graph = |slot: &crate::ir::SlotShape| -> bool {
+        let Some(v) = slot.value else {
+            return true;
+        };
+        let sh = graph.value_shape(v);
+        let slot_elems = slot.composite_dims.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d));
+        sh.dtype == slot.dtype && slot_elems.is_some() && slot_elems == sh.num_elements()
+    };
     let mut operand_producers: HashSet<NodeId> = HashSet::new();
     for slot in &rep.operands {
         let Some(v) = slot.value else {
             return false;
         };
+        if !slot_matches_graph(slot) {
+            return false;
+        }
         if let Some((prod_id, _)) = index.producer_of(v) {
             if replaced_set.contains(&prod_id) {
                 return false;
@@ -155,10 +190,47 @@ fn validate_replacement_graph_safety(
             operand_producers.insert(prod_id);
         }
     }
-    if !operand_producers.is_empty()
-        && index.reaches_any(graph, &rep.replaced_nodes, &operand_producers)
-    {
-        return false;
+    for slot in &rep.results {
+        if !slot_matches_graph(slot) {
+            return false;
+        }
+    }
+
+    // 2. Contracted-DAG reachability: BFS from `rep.replaced_nodes` expanding every member of any
+    //    previously accepted replacement supernode whenever any member of that supernode is reached.
+    if !operand_producers.is_empty() {
+        let mut seen: HashSet<NodeId> = HashSet::new();
+        let mut seen_reps: HashSet<usize> = HashSet::new();
+        let mut queue: VecDeque<NodeId> = VecDeque::new();
+        for &nid in &rep.replaced_nodes {
+            if seen.insert(nid) {
+                queue.push_back(nid);
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            if operand_producers.contains(&cur) {
+                return false;
+            }
+            if let Some(&rep_idx) = node_to_rep.get(&cur)
+                && seen_reps.insert(rep_idx)
+            {
+                for &peer in &accepted_regions[rep_idx] {
+                    if operand_producers.contains(&peer) {
+                        return false;
+                    }
+                    if seen.insert(peer) {
+                        queue.push_back(peer);
+                    }
+                }
+            }
+            for &res in &graph.node(cur).results {
+                for &u in index.users_of(res) {
+                    if seen.insert(u) {
+                        queue.push_back(u);
+                    }
+                }
+            }
+        }
     }
 
     // 3. Check no non-result value of any erased node escapes to any surviving user or graph output.
@@ -727,6 +799,132 @@ mod tests {
             assert_eq!(rep.operands[1].value, Some(k_kv[0]));
             assert_eq!(rep.operands[1].composite_dims, vec![2, 256, 64]);
             assert_eq!(rep.operands[2].value, Some(v_kv[0]));
+        }
+
+        // 9. Mutual multi-replacement cycle guard:
+        //    `A = dot(...)`, `B = dot(...)`, outputs `A + transpose(B)` and `B + transpose(A)`.
+        //    Each epilogue is individually acyclic, yet contracting BOTH creates a cycle between
+        //    the two supernodes (`rep_A <-> rep_B`). At most ONE may absorb its epilogue!
+        {
+            let mut g = Graph::default();
+            let (_, x0) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 128])]);
+            let (_, w0) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [128, 128])]);
+            let (_, x1) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [128, 128])]);
+            let (_, w1) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16, [128, 128])]);
+            let (_, a) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+                vec![x0[0], w0[0]],
+                vec![Shape::new(Dtype::F32, [128, 128])],
+            );
+            let (_, b) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+                vec![x1[0], w1[0]],
+                vec![Shape::new(Dtype::F32, [128, 128])],
+            );
+            let (_, ta) = g.push_node(Op::Transpose { perm: vec![1, 0] }, vec![a[0]], vec![Shape::new(Dtype::F32, [128, 128])]);
+            let (_, tb) = g.push_node(Op::Transpose { perm: vec![1, 0] }, vec![b[0]], vec![Shape::new(Dtype::F32, [128, 128])]);
+            let (_, y1) = g.push_node(Op::Binary(BinaryOp::Add), vec![a[0], tb[0]], vec![Shape::new(Dtype::F32, [128, 128])]);
+            let (_, y2) = g.push_node(Op::Binary(BinaryOp::Add), vec![b[0], ta[0]], vec![Shape::new(Dtype::F32, [128, 128])]);
+            g.outputs = vec![y1[0], y2[0]];
+            g.validate().expect("valid SSA");
+
+            let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
+            let hooked_count = plan
+                .replacements
+                .iter()
+                .filter(|r| r.attrs.iter().any(|(k, _)| k == "hook"))
+                .count();
+            assert!(
+                hooked_count <= 1,
+                "contracting both A+transpose(B) and B+transpose(A) would create a supernode cycle!"
+            );
+        }
+
+        // 10. GQA batch-broadcast rejection + BF16/U32 iota coordinate soundness:
+        //     - K/V `[1, 2, 256, 64]` broadcast over BOTH batch `1->2` and group `4` MUST NOT
+        //       unwrap to a `[4, 256, 64]` slot (only `2*256*64` elements exist!).
+        //     - BF16 iota causal mask on 512 tokens (256 == 257 in BF16) MUST NOT match causal.
+        //     - U32 iota sliding-window subtraction `iq - ik < 128` wraps when `iq < ik` and
+        //       MUST NOT match sliding_window.
+        {
+            let mut g = Graph::default();
+            let (_, q) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [2, 8, 256, 64])]);
+            let (_, k_1) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [1, 2, 256, 64])]);
+            let (_, v_1) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [1, 2, 256, 64])]);
+            let (_, k_b) = g.push_node(Op::Broadcast { dims: vec![0, 1, 3, 4] }, vec![k_1[0]], vec![Shape::new(Dtype::Bf16, [2, 2, 4, 256, 64])]);
+            let (_, k_rep) = g.push_node(Op::Reshape, vec![k_b[0]], vec![Shape::new(Dtype::Bf16, [2, 8, 256, 64])]);
+            let (_, v_b) = g.push_node(Op::Broadcast { dims: vec![0, 1, 3, 4] }, vec![v_1[0]], vec![Shape::new(Dtype::Bf16, [2, 2, 4, 256, 64])]);
+            let (_, v_rep) = g.push_node(Op::Reshape, vec![v_b[0]], vec![Shape::new(Dtype::Bf16, [2, 8, 256, 64])]);
+            let (_, qk) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![0, 1], rhs_batch: vec![0, 1], lhs_contract: vec![3], rhs_contract: vec![3] }),
+                vec![q[0], k_rep[0]],
+                vec![Shape::new(Dtype::F32, [2, 8, 256, 256])],
+            );
+            let (_, smax) = g.push_node(Op::Reduce { dims: vec![3], kind: ReduceKind::Max }, vec![qk[0]], vec![Shape::new(Dtype::F32, [2, 8, 256])]);
+            let (_, smax_b) = g.push_node(Op::Broadcast { dims: vec![0, 1, 2] }, vec![smax[0]], vec![Shape::new(Dtype::F32, [2, 8, 256, 256])]);
+            let (_, sdiff) = g.push_node(Op::Binary(BinaryOp::Sub), vec![qk[0], smax_b[0]], vec![Shape::new(Dtype::F32, [2, 8, 256, 256])]);
+            let (_, sexp) = g.push_node(Op::Unary(UnaryOp::Exp), vec![sdiff[0]], vec![Shape::new(Dtype::F32, [2, 8, 256, 256])]);
+            let (_, ssum) = g.push_node(Op::Reduce { dims: vec![3], kind: ReduceKind::Sum }, vec![sexp[0]], vec![Shape::new(Dtype::F32, [2, 8, 256])]);
+            let (_, ssum_b) = g.push_node(Op::Broadcast { dims: vec![0, 1, 2] }, vec![ssum[0]], vec![Shape::new(Dtype::F32, [2, 8, 256, 256])]);
+            let (_, probs32) = g.push_node(Op::Binary(BinaryOp::Div), vec![sexp[0], ssum_b[0]], vec![Shape::new(Dtype::F32, [2, 8, 256, 256])]);
+            let (_, probs16) = g.push_node(Op::Convert, vec![probs32[0]], vec![Shape::new(Dtype::Bf16, [2, 8, 256, 256])]);
+            let (_, attn_o) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![0, 1], rhs_batch: vec![0, 1], lhs_contract: vec![3], rhs_contract: vec![2] }),
+                vec![probs16[0], v_rep[0]],
+                vec![Shape::new(Dtype::F32, [2, 8, 256, 64])],
+            );
+            g.outputs = vec![attn_o[0]];
+            let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            // Must keep `k_rep` / `v_rep` (16 heads) rather than illegally unwrapping batch-1 `k_1`!
+            assert_eq!(plan.replacements[0].operands[1].value, Some(k_rep[0]));
+            assert_eq!(plan.replacements[0].operands[1].composite_dims, vec![16, 256, 64]);
+        }
+
+        for (bad_dt, make_window) in [(Dtype::Bf16, false), (Dtype::U32, true)] {
+            let mut g = Graph::default();
+            let (_, q) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1, 2, 512, 64])]);
+            let (_, k) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [1, 2, 512, 64])]);
+            let (_, v) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [1, 2, 512, 64])]);
+            let (_, qk) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![0, 1], rhs_batch: vec![0, 1], lhs_contract: vec![3], rhs_contract: vec![3] }),
+                vec![q[0], k[0]],
+                vec![Shape::new(Dtype::F32, [1, 2, 512, 512])],
+            );
+            let (_, iq_1d) = g.push_node(Op::Iota { dim: 0 }, vec![], vec![Shape::new(bad_dt, [512])]);
+            let (_, ik_1d) = g.push_node(Op::Iota { dim: 0 }, vec![], vec![Shape::new(bad_dt, [512])]);
+            let (_, iq) = g.push_node(Op::Broadcast { dims: vec![2] }, vec![iq_1d[0]], vec![Shape::new(bad_dt, [1, 2, 512, 512])]);
+            let (_, ik) = g.push_node(Op::Broadcast { dims: vec![3] }, vec![ik_1d[0]], vec![Shape::new(bad_dt, [1, 2, 512, 512])]);
+            let (_, causal_p) = g.push_node(Op::Compare(CompareOp::Ge), vec![iq[0], ik[0]], vec![Shape::new(Dtype::Pred, [1, 2, 512, 512])]);
+            let mask_p = if make_window {
+                let (_, cw) = g.push_node(Op::Constant(ScalarConst::U32(128)), vec![], vec![Shape::new(Dtype::U32, [])]);
+                let (_, q_sub) = g.push_node(Op::Binary(BinaryOp::Sub), vec![iq[0], cw[0]], vec![Shape::new(Dtype::U32, [1, 2, 512, 512])]);
+                let (_, wp) = g.push_node(Op::Compare(CompareOp::Gt), vec![ik[0], q_sub[0]], vec![Shape::new(Dtype::Pred, [1, 2, 512, 512])]);
+                g.push_node(Op::Binary(BinaryOp::And), vec![causal_p[0], wp[0]], vec![Shape::new(Dtype::Pred, [1, 2, 512, 512])]).1[0]
+            } else {
+                causal_p[0]
+            };
+            let (_, neg_inf) = g.push_node(Op::Constant(ScalarConst::from_f32(f32::NEG_INFINITY)), vec![], vec![Shape::new(Dtype::F32, [])]);
+            let (_, masked) = g.push_node(Op::Select, vec![mask_p, qk[0], neg_inf[0]], vec![Shape::new(Dtype::F32, [1, 2, 512, 512])]);
+            let (_, smax) = g.push_node(Op::Reduce { dims: vec![3], kind: ReduceKind::Max }, vec![masked[0]], vec![Shape::new(Dtype::F32, [1, 2, 512])]);
+            let (_, smax_b) = g.push_node(Op::Broadcast { dims: vec![0, 1, 2] }, vec![smax[0]], vec![Shape::new(Dtype::F32, [1, 2, 512, 512])]);
+            let (_, sdiff) = g.push_node(Op::Binary(BinaryOp::Sub), vec![masked[0], smax_b[0]], vec![Shape::new(Dtype::F32, [1, 2, 512, 512])]);
+            let (_, sexp) = g.push_node(Op::Unary(UnaryOp::Exp), vec![sdiff[0]], vec![Shape::new(Dtype::F32, [1, 2, 512, 512])]);
+            let (_, ssum) = g.push_node(Op::Reduce { dims: vec![3], kind: ReduceKind::Sum }, vec![sexp[0]], vec![Shape::new(Dtype::F32, [1, 2, 512])]);
+            let (_, ssum_b) = g.push_node(Op::Broadcast { dims: vec![0, 1, 2] }, vec![ssum[0]], vec![Shape::new(Dtype::F32, [1, 2, 512, 512])]);
+            let (_, probs32) = g.push_node(Op::Binary(BinaryOp::Div), vec![sexp[0], ssum_b[0]], vec![Shape::new(Dtype::F32, [1, 2, 512, 512])]);
+            let (_, probs16) = g.push_node(Op::Convert, vec![probs32[0]], vec![Shape::new(Dtype::Bf16, [1, 2, 512, 512])]);
+            let (_, attn_o) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![0, 1], rhs_batch: vec![0, 1], lhs_contract: vec![3], rhs_contract: vec![2] }),
+                vec![probs16[0], v[0]],
+                vec![Shape::new(Dtype::F32, [1, 2, 512, 64])],
+            );
+            g.outputs = vec![attn_o[0]];
+            let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
+            assert!(
+                plan.replacements.iter().all(|r| r.composite_name != "rime.attention"),
+                "inexact/wrapping mask dtype {bad_dt:?} (window={make_window}) must NOT match rime.attention"
+            );
         }
     }
 }

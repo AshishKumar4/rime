@@ -219,60 +219,53 @@ pub fn resolve_side_index(
     value: ValueId,
     grid: &TileGrid,
 ) -> Option<(ValueId, Index, Vec<u64>)> {
-    let mut cur = unwrap_lossless_widen(graph, index, value);
+    let cur = unwrap_lossless_widen(graph, index, value);
     // Unwrap explicit Convert / Broadcast / Reshape that project a smaller tensor onto `grid`.
-    for _ in 0..8 {
-        cur = unwrap_lossless_widen(graph, index, cur);
-        if let Some((nid, _)) = index.producer_of(cur) {
-            let node = graph.node(nid);
-            match &node.op {
-                Op::Broadcast { dims } => {
-                    let src = unwrap_lossless_widen(graph, index, *node.operands.first()?);
-                    let src_shape = graph.value_shape(src);
-                    let dst_shape = graph.value_shape(cur);
-                    if let Some((idx, abi_dims)) =
-                        broadcast_to_index(src_shape, dst_shape, dims, grid)
-                    {
-                        let leaf = unwrap_unit_shape_and_widen(graph, index, src);
-                        return Some((leaf, idx, abi_dims));
-                    }
-                    // Never drop an unmatched broadcast into shape-only inference (e.g.
-                    // `[B, N]` broadcast over `[B, S, N]` must not be misread as Periodic);
-                    // keep the broadcast output `cur` as an ELEMENT side instead.
-                    break;
+    if let Some((nid, _)) = index.producer_of(cur) {
+        let node = graph.node(nid);
+        match &node.op {
+            Op::Broadcast { dims } => {
+                let src = unwrap_lossless_widen(graph, index, *node.operands.first()?);
+                let src_shape = graph.value_shape(src);
+                let dst_shape = graph.value_shape(cur);
+                if let Some((idx, abi_dims)) = broadcast_to_index(src_shape, dst_shape, dims, grid) {
+                    let leaf = unwrap_unit_shape_and_widen(graph, index, src);
+                    return Some((leaf, idx, abi_dims));
                 }
-                Op::Reshape => {
-                    let mid = unwrap_lossless_widen(graph, index, *node.operands.first()?);
-                    let mid_shape = graph.value_shape(mid);
-                    let dst_shape = graph.value_shape(cur);
-                    // Recognize XLA's `Reshape(Broadcast(src))` for column-blocked repeat
-                    // (`[*row_dims, streams] -> [*row_dims, streams, span] -> [*row_dims, cols]`)
-                    // and row-periodic tile (`[period, cols] -> [repeats, period, cols] -> [rows, cols]`).
-                    if grid.matches_element_grid(dst_shape)
-                        && let Some((bid, _)) = index.producer_of(mid)
-                        && let Op::Broadcast { dims: bdims } = &graph.node(bid).op
-                        && let Some(&bsrc_raw) = graph.node(bid).operands.first()
-                    {
-                        let bsrc = unwrap_lossless_widen(graph, index, bsrc_raw);
-                        if let Some((idx, abi_dims)) =
-                            reshape_broadcast_to_index(graph.value_shape(bsrc), mid_shape, bdims, grid)
-                        {
-                            return Some((bsrc, idx, abi_dims));
-                        }
-                    }
-                    if let Some((idx, abi_dims)) = direct_shape_to_index(mid_shape, grid) {
-                        // Guard against non-trivial reshapes that change element ordering on
-                        // multi-dimensional tensors; only unwrap when rank drops to a canonical
-                        // scalar/row/col/element/block-stream view preserving contiguous layout.
-                        if mid_shape.num_elements() == dst_shape.num_elements() {
-                            return Some((mid, idx, abi_dims));
-                        }
-                    }
-                }
-                _ => {}
+                // Never drop an unmatched broadcast into shape-only inference (e.g.
+                // `[B, N]` broadcast over `[B, S, N]` must not be misread as Periodic);
+                // keep the broadcast output `cur` as an ELEMENT side instead.
             }
+            Op::Reshape => {
+                let mid = unwrap_lossless_widen(graph, index, *node.operands.first()?);
+                let mid_shape = graph.value_shape(mid);
+                let dst_shape = graph.value_shape(cur);
+                // Recognize XLA's `Reshape(Broadcast(src))` for column-blocked repeat
+                // (`[*row_dims, streams] -> [*row_dims, streams, span] -> [*row_dims, cols]`)
+                // and row-periodic tile (`[period, cols] -> [repeats, period, cols] -> [rows, cols]`).
+                if grid.matches_element_grid(dst_shape)
+                    && let Some((bid, _)) = index.producer_of(mid)
+                    && let Op::Broadcast { dims: bdims } = &graph.node(bid).op
+                    && let Some(&bsrc_raw) = graph.node(bid).operands.first()
+                {
+                    let bsrc = unwrap_lossless_widen(graph, index, bsrc_raw);
+                    if let Some((idx, abi_dims)) =
+                        reshape_broadcast_to_index(graph.value_shape(bsrc), mid_shape, bdims, grid)
+                    {
+                        return Some((bsrc, idx, abi_dims));
+                    }
+                }
+                if let Some((idx, abi_dims)) = direct_shape_to_index(mid_shape, grid) {
+                    // Guard against non-trivial reshapes that change element ordering on
+                    // multi-dimensional tensors; only unwrap when rank drops to a canonical
+                    // scalar/row/col/element/block-stream view preserving contiguous layout.
+                    if mid_shape.num_elements() == dst_shape.num_elements() {
+                        return Some((mid, idx, abi_dims));
+                    }
+                }
+            }
+            _ => {}
         }
-        break;
     }
 
     let shape = graph.value_shape(cur);

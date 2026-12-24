@@ -1573,9 +1573,36 @@ fn is_neg_inf(graph: &Graph, index: &GraphIndex, v: ValueId) -> bool {
         .is_some_and(|x| x.is_infinite() && x < 0.0)
 }
 
-/// Checks whether `v` represents the monotonic coordinate `0..score_dims[target_axis]` along
+/// Returns whether `dtype` represents every integer coordinate in `0..len` (and signed
+/// differences when `requires_signed_diff` is true) without rounding or wraparound.
+fn is_exact_coord_dtype(dtype: Dtype, len: u64, requires_signed_diff: bool) -> bool {
+    match dtype {
+        Dtype::S32 => {
+            if requires_signed_diff {
+                len <= (i32::MAX as u64) / 2
+            } else {
+                len <= i32::MAX as u64
+            }
+        }
+        Dtype::S64 => {
+            if requires_signed_diff {
+                len <= (i64::MAX as u64) / 2
+            } else {
+                len <= i64::MAX as u64
+            }
+        }
+        Dtype::U32 => !requires_signed_diff && len <= u32::MAX as u64,
+        Dtype::U64 => !requires_signed_diff,
+        Dtype::F32 => len <= (1u64 << 24),
+        Dtype::F64 => len <= (1u64 << 53),
+        // Narrow floats (BF16/F16/F8) and 8-bit ints lose precision or wrap on sequence indices.
+        _ => false,
+    }
+}
+
+/// Checks whether `v` represents the exact monotonic coordinate `0..score_dims[target_axis]` along
 /// `target_axis` of `score_dims`, proven strictly from `Op::Iota` through axis-preserving
-/// `Broadcast`/`Reshape` steps (never confusing `q_axis` and `k_axis` on square `Sq == Sk`).
+/// `Broadcast`/`Reshape` steps with exact coordinate arithmetic (`is_exact_coord_dtype`).
 fn trace_axis_iota(
     graph: &Graph,
     index: &GraphIndex,
@@ -1583,9 +1610,11 @@ fn trace_axis_iota(
     mut v: ValueId,
     target_axis: usize,
     score_dims: &[u64],
+    requires_signed_diff: bool,
 ) -> Option<Vec<NodeId>> {
     let want_len = *score_dims.get(target_axis)?;
-    if graph.value_shape(v).dims != score_dims {
+    let v_shape = graph.value_shape(v);
+    if v_shape.dims != score_dims || !is_exact_coord_dtype(v_shape.dtype, want_len, requires_signed_diff) {
         return None;
     }
     let mut cur_axis = target_axis;
@@ -1598,7 +1627,11 @@ fn trace_axis_iota(
         let node = graph.node(nid);
         match &node.op {
             Op::Iota { dim } => {
-                if *dim == cur_axis && graph.value_shape(v).dims.get(*dim) == Some(&want_len) {
+                let sh = graph.value_shape(v);
+                if *dim == cur_axis
+                    && sh.dims.get(*dim) == Some(&want_len)
+                    && is_exact_coord_dtype(sh.dtype, want_len, requires_signed_diff)
+                {
                     nodes.push(nid);
                     return Some(nodes);
                 }
@@ -1686,14 +1719,14 @@ fn match_causal_cmp(
     } else {
         *cmp
     };
-    // Valid causal keep predicate: `q >= k` or `k <= q`.
+    // Valid causal keep predicate: `q >= k` or `k <= q` (no subtraction -> unsigned OK).
     let (q_cand, k_cand) = match effective {
         CompareOp::Ge => (lhs, rhs),
         CompareOp::Le => (rhs, lhs),
         _ => return None,
     };
-    let mut ns = trace_axis_iota(graph, index, claimed, q_cand, q_axis, score_dims)?;
-    ns.extend(trace_axis_iota(graph, index, claimed, k_cand, k_axis, score_dims)?);
+    let mut ns = trace_axis_iota(graph, index, claimed, q_cand, q_axis, score_dims, false)?;
+    ns.extend(trace_axis_iota(graph, index, claimed, k_cand, k_axis, score_dims, false)?);
     ns.push(nid);
     Some(ns)
 }
@@ -1716,41 +1749,47 @@ fn match_window_cmp(
     };
     let (lhs, rhs) = (graph.node(nid).operands[0], graph.node(nid).operands[1]);
 
-    // Form 1: `(q - k) < W` or `(q - k) <= W - 1`
+    // Form 1: `(q - k) < W` or `(q - k) <= W - 1` (requires non-wrapping signed/exact subtraction!)
     let try_q_minus_k = |diff_v: ValueId, bound_v: ValueId, strict: bool| -> Option<(u32, Vec<NodeId>)> {
         let (sub_id, _) = index.producer_of(diff_v)?;
         if claimed.contains(&sub_id) || !matches!(graph.node(sub_id).op, Op::Binary(BinaryOp::Sub)) {
             return None;
         }
         let sn = graph.node(sub_id);
-        let mut ns = trace_axis_iota(graph, index, claimed, sn.operands[0], q_axis, score_dims)?;
-        ns.extend(trace_axis_iota(graph, index, claimed, sn.operands[1], k_axis, score_dims)?);
+        let mut ns = trace_axis_iota(graph, index, claimed, sn.operands[0], q_axis, score_dims, true)?;
+        ns.extend(trace_axis_iota(graph, index, claimed, sn.operands[1], k_axis, score_dims, true)?);
         let raw = index.scalar_const(graph, bound_v)?.as_f64()?;
         if !raw.is_finite() || raw.fract() != 0.0 || raw < 0.0 {
             return None;
         }
         let w = if strict { raw as i64 } else { (raw as i64) + 1 };
         let w_u32 = u32::try_from(w).ok().filter(|&v| v >= 1)?;
+        if !is_exact_coord_dtype(graph.value_shape(diff_v).dtype, u64::from(w_u32), true) {
+            return None;
+        }
         ns.push(sub_id);
         ns.push(nid);
         Some((w_u32, ns))
     };
 
-    // Form 2: `k > (q - W)` or `k >= (q - (W - 1))`
+    // Form 2: `k > (q - W)` or `k >= (q - (W - 1))` (requires non-wrapping signed/exact subtraction!)
     let try_k_vs_q_sub = |k_v: ValueId, q_sub_v: ValueId, strict: bool| -> Option<(u32, Vec<NodeId>)> {
-        let mut ns = trace_axis_iota(graph, index, claimed, k_v, k_axis, score_dims)?;
+        let mut ns = trace_axis_iota(graph, index, claimed, k_v, k_axis, score_dims, true)?;
         let (sub_id, _) = index.producer_of(q_sub_v)?;
         if claimed.contains(&sub_id) || !matches!(graph.node(sub_id).op, Op::Binary(BinaryOp::Sub)) {
             return None;
         }
         let sn = graph.node(sub_id);
-        ns.extend(trace_axis_iota(graph, index, claimed, sn.operands[0], q_axis, score_dims)?);
+        ns.extend(trace_axis_iota(graph, index, claimed, sn.operands[0], q_axis, score_dims, true)?);
         let raw = index.scalar_const(graph, sn.operands[1])?.as_f64()?;
         if !raw.is_finite() || raw.fract() != 0.0 || raw < 0.0 {
             return None;
         }
         let w = if strict { raw as i64 } else { (raw as i64) + 1 };
         let w_u32 = u32::try_from(w).ok().filter(|&v| v >= 1)?;
+        if !is_exact_coord_dtype(graph.value_shape(q_sub_v).dtype, u64::from(w_u32), true) {
+            return None;
+        }
         ns.push(sub_id);
         ns.push(nid);
         Some((w_u32, ns))
@@ -1906,15 +1945,27 @@ fn unwrap_gqa_head_repeat(
         return None;
     }
 
+    // Verify EVERY non-`g_axis` dimension matches `mid_dims` verbatim (never unwrap a broadcast
+    // that also expands batch, seq, or head_dim!).
+    let non_group_extents_match = |bdims: &[usize], src_dims: &[u64]| -> bool {
+        bdims
+            .iter()
+            .enumerate()
+            .all(|(sa, &da)| da == g_axis || src_dims.get(sa) == mid_dims.get(da))
+    };
+
     // Either `bsrc` omits `g_axis` (`dims` skips `g_axis`), or `bsrc` has a unit dim at `g_axis`
     // produced by a unit-inserting `Reshape`.
     let mut aux = vec![bcast_id, resh_id];
     let want_skip: Vec<usize> = (0..mid_dims.len()).filter(|&a| a != g_axis).collect();
-    if bdims.as_slice() == want_skip.as_slice() {
+    if bdims.as_slice() == want_skip.as_slice() && non_group_extents_match(bdims, bsrc_dims) {
         return Some((bsrc, hkv, g, aux));
     }
     let want_all: Vec<usize> = (0..mid_dims.len()).collect();
-    if bdims.as_slice() == want_all.as_slice() && bsrc_dims.get(g_axis) == Some(&1) {
+    if bdims.as_slice() == want_all.as_slice()
+        && bsrc_dims.get(g_axis) == Some(&1)
+        && non_group_extents_match(bdims, bsrc_dims)
+    {
         if let Some((ur_id, _)) = index.producer_of(bsrc)
             && !claimed.contains(&ur_id)
             && matches!(graph.node(ur_id).op, Op::Reshape)

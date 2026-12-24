@@ -34,7 +34,38 @@ use crate::ir::{
 /// Maximum prologue or epilogue nodes absorbed into one GEMM hook.
 const MAX_HOOK_NODES: usize = 32;
 
-/// Parsed 2D dense matrix multiplication geometry extracted from an `Op::Dot`.
+/// Schedule and execution controls carried identically through `plan_stage4_gemm_hooked`,
+/// CM02 costing, and emitted `rime.gemm` composite attributes (matching `stage4_gemm.rs` defaults).
+#[derive(Debug, Clone, Copy)]
+struct GemmControls {
+    persistent: bool,
+    uses_pdl: bool,
+    uses_clc: bool,
+    accurate: bool,
+    requested_tile_m: u32,
+    requested_tile_n: u32,
+    requested_tile_k: u32,
+    requested_stages: u32,
+    requested_splits: u32,
+}
+
+impl Default for GemmControls {
+    fn default() -> Self {
+        Self {
+            persistent: true,
+            uses_pdl: false,
+            uses_clc: false,
+            accurate: false,
+            requested_tile_m: 0,
+            requested_tile_n: 0,
+            requested_tile_k: 0,
+            requested_stages: 0,
+            requested_splits: 0,
+        }
+    }
+}
+
+/// Parsed 2D dense matrix multiplication geometry extracted from an `Op::Dot` or plain `rime.gemm`.
 struct DenseMatmul {
     a_val: ValueId,
     b_val: ValueId,
@@ -45,7 +76,7 @@ struct DenseMatmul {
     row_dims: Vec<u64>,
     b_kn: bool,
     mma_dtype: MmaDType,
-    accurate: bool,
+    controls: GemmControls,
 }
 
 /// Fuses eligible `Op::Dot` and plain `rime.gemm` composite regions in `graph` into `rime.gemm`
@@ -100,13 +131,34 @@ fn match_plain_gemm_composite(
         return None;
     }
     let mut b_kn = false; // `rime.gemm` schema default `b_layout = "nk"`.
-    let mut accurate = false;
+    let mut controls = GemmControls::default();
+    let req_u32 = |v: &AttrVal| -> Option<u32> {
+        let AttrVal::I64(x) = v else { return None };
+        u32::try_from(*x).ok()
+    };
     for (k, v) in attrs {
         match k.as_str() {
             "accurate" => {
                 let AttrVal::Bool(b) = v else { return None };
-                accurate = *b;
+                controls.accurate = *b;
             }
+            "persistent" => {
+                let AttrVal::Bool(b) = v else { return None };
+                controls.persistent = *b;
+            }
+            "uses_pdl" => {
+                let AttrVal::Bool(b) = v else { return None };
+                controls.uses_pdl = *b;
+            }
+            "uses_clc" => {
+                let AttrVal::Bool(b) = v else { return None };
+                controls.uses_clc = *b;
+            }
+            "requested_tile_m" => controls.requested_tile_m = req_u32(v)?,
+            "requested_tile_n" => controls.requested_tile_n = req_u32(v)?,
+            "requested_tile_k" => controls.requested_tile_k = req_u32(v)?,
+            "requested_stages" => controls.requested_stages = req_u32(v)?,
+            "requested_splits" => controls.requested_splits = req_u32(v)?,
             "b_layout" => {
                 let AttrVal::Str(s) = v else { return None };
                 b_kn = match s.as_str() {
@@ -114,6 +166,9 @@ fn match_plain_gemm_composite(
                     "nk" => false,
                     _ => return None,
                 };
+            }
+            "output_dtype" => {
+                let AttrVal::Str(_) = v else { return None };
             }
             "epilogue" => {
                 if !matches!(v, AttrVal::Str(s) if s == "plain" || s == "none") {
@@ -126,14 +181,14 @@ fn match_plain_gemm_composite(
                 }
             }
             "accumulate" | "first" | "scatter" | "has_a_tensor_scale" | "has_b_tensor_scale"
-            | "has_b_column_scales" | "has_out_tensor_scale_buf" | "tiled_scales" => {
+            | "has_b_column_scales" | "has_out_tensor_scale_buf" | "tiled_scales"
+            | "round_pre_act" => {
                 if *v != AttrVal::Bool(false) {
                     return None;
                 }
             }
-            "hook" | "prologue_a" | "prologue_b" | "prologue_a_packing" | "prologue_b_packing"
-            | "input_dtype" | "out_tensor_scale" => return None,
-            _ => {}
+            // Decline any hooked, packed, scaled, or unrecognized attribute rather than dropping it.
+            _ => return None,
         }
     }
     let a_val = node.operands[0];
@@ -156,7 +211,7 @@ fn match_plain_gemm_composite(
     if m == 0 || out_shape.num_elements() != m.checked_mul(n) {
         return None;
     }
-    Some(DenseMatmul { a_val, b_val, out_val, m, n, k, row_dims, b_kn, mma_dtype, accurate })
+    Some(DenseMatmul { a_val, b_val, out_val, m, n, k, row_dims, b_kn, mma_dtype, controls })
 }
 
 fn match_dense_matmul(graph: &Graph, dot_id: NodeId, dims: &DotDims) -> Option<DenseMatmul> {
@@ -204,7 +259,18 @@ fn match_dense_matmul(graph: &Graph, dot_id: NodeId, dims: &DotDims) -> Option<D
     if out_shape.num_elements() != Some(expected_out_elems) {
         return None;
     }
-    Some(DenseMatmul { a_val, b_val, out_val, m, n, k, row_dims, b_kn, mma_dtype, accurate: false })
+    Some(DenseMatmul {
+        a_val,
+        b_val,
+        out_val,
+        m,
+        n,
+        k,
+        row_dims,
+        b_kn,
+        mma_dtype,
+        controls: GemmControls::default(),
+    })
 }
 
 struct PrologueCapture {
@@ -291,15 +357,15 @@ fn try_fuse_matmul(
             groups: 1,
             accumulate: false,
             tiled_scales: false,
-            persistent: false,
-            uses_pdl: false,
-            uses_clc: false,
-            accurate: options.accurate || mm.accurate,
-            requested_tile_m: 0,
-            requested_tile_n: 0,
-            requested_tile_k: 0,
-            requested_stages: 0,
-            requested_splits: 0,
+            persistent: mm.controls.persistent,
+            uses_pdl: mm.controls.uses_pdl,
+            uses_clc: mm.controls.uses_clc,
+            accurate: options.accurate || mm.controls.accurate,
+            requested_tile_m: mm.controls.requested_tile_m,
+            requested_tile_n: mm.controls.requested_tile_n,
+            requested_tile_k: mm.controls.requested_tile_k,
+            requested_stages: mm.controls.requested_stages,
+            requested_splits: mm.controls.requested_splits,
         };
 
         let hooks = Hooks {
@@ -361,29 +427,31 @@ fn try_fuse_matmul(
 
         let mut keep: HashSet<NodeId> = HashSet::new();
         let mut keep_q: VecDeque<NodeId> = VecDeque::new();
-        let mut mark_keep = |nid: NodeId| {
-            if region_set.contains(&nid) && keep.insert(nid) {
-                keep_q.push_back(nid);
-            }
-        };
         for op_slot in &operands {
             if let Some(v) = op_slot.value
                 && let Some((pid, _)) = index.producer_of(v)
+                && region_set.contains(&pid)
+                && keep.insert(pid)
             {
-                mark_keep(pid);
+                keep_q.push_back(pid);
             }
         }
         for pro in [ca, cb].into_iter().flatten() {
             for &nid in &pro.all_nodes {
-                if graph.node(nid).results.iter().any(|&r| index.escapes(r, &region_set)) {
-                    mark_keep(nid);
+                if graph.node(nid).results.iter().any(|&r| index.escapes(r, &region_set))
+                    && keep.insert(nid)
+                {
+                    keep_q.push_back(nid);
                 }
             }
         }
         while let Some(nid) = keep_q.pop_front() {
             for &op_v in &graph.node(nid).operands {
-                if let Some((pid, _)) = index.producer_of(op_v) {
-                    mark_keep(pid);
+                if let Some((pid, _)) = index.producer_of(op_v)
+                    && region_set.contains(&pid)
+                    && keep.insert(pid)
+                {
+                    keep_q.push_back(pid);
                 }
             }
         }
@@ -465,8 +533,30 @@ fn try_fuse_matmul(
 
         let mut attrs = vec![
             ("b_layout".to_owned(), AttrVal::Str(if mm.b_kn { "kn" } else { "nk" }.to_owned())),
-            ("accurate".to_owned(), AttrVal::Bool(options.accurate || mm.accurate)),
+            ("accurate".to_owned(), AttrVal::Bool(options.accurate || mm.controls.accurate)),
+            ("persistent".to_owned(), AttrVal::Bool(mm.controls.persistent)),
         ];
+        if mm.controls.uses_pdl {
+            attrs.push(("uses_pdl".to_owned(), AttrVal::Bool(true)));
+        }
+        if mm.controls.uses_clc {
+            attrs.push(("uses_clc".to_owned(), AttrVal::Bool(true)));
+        }
+        if mm.controls.requested_tile_m > 0 {
+            attrs.push(("requested_tile_m".to_owned(), AttrVal::I64(i64::from(mm.controls.requested_tile_m))));
+        }
+        if mm.controls.requested_tile_n > 0 {
+            attrs.push(("requested_tile_n".to_owned(), AttrVal::I64(i64::from(mm.controls.requested_tile_n))));
+        }
+        if mm.controls.requested_tile_k > 0 {
+            attrs.push(("requested_tile_k".to_owned(), AttrVal::I64(i64::from(mm.controls.requested_tile_k))));
+        }
+        if mm.controls.requested_stages > 0 {
+            attrs.push(("requested_stages".to_owned(), AttrVal::I64(i64::from(mm.controls.requested_stages))));
+        }
+        if mm.controls.requested_splits > 0 {
+            attrs.push(("requested_splits".to_owned(), AttrVal::I64(i64::from(mm.controls.requested_splits))));
+        }
         if let Some(e) = ce {
             attrs.push(("hook".to_owned(), AttrVal::Str(e.hook.program.canonical())));
         }
