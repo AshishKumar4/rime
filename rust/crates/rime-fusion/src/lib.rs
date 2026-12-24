@@ -1610,9 +1610,28 @@ mod tests {
             }
             let (_, out) = g.push_node(Op::Convert, vec![acc], vec![Shape::new(Dtype::Bf16, [128, 256])]);
             g.outputs = vec![out[0]];
-            let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
+            // With cost gate off, the 8-term epilogue actually reaches hooking (non-vacuous witness).
+            let ungated = rewrite_graph(
+                &g,
+                sm103_facts(),
+                &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() },
+            );
             assert!(
-                plan.replacements.iter().all(|r| !r.attrs.iter().any(|(k, _)| k == "hook")),
+                ungated.replacements.iter().any(|r| {
+                    r.composite_name == "rime.gemm" && r.attrs.iter().any(|(k, _)| k == "hook")
+                }),
+                "ungated rewrite must reach epilogue hooking on the 8-term chain (widen={widen_bf16_terms}): {ungated:?}"
+            );
+            // With cost gate on, CM02 declines the severed-side hook and retains the bare GEMM.
+            let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
+            assert_eq!(
+                plan.replacements.len(),
+                1,
+                "gated rewrite should retain bare rime.gemm (widen={widen_bf16_terms}): {plan:?}"
+            );
+            assert_eq!(plan.replacements[0].composite_name, "rime.gemm");
+            assert!(
+                !plan.replacements[0].attrs.iter().any(|(k, _)| k == "hook"),
                 "CM02 must decline hooking an epilogue that severs 8 private full-tile terms into DRAM (widen={widen_bf16_terms}): {plan:?}"
             );
         }

@@ -521,7 +521,10 @@ fn try_fuse_matmul(
             let mut credited_pro_nodes: HashSet<NodeId> = HashSet::new();
             let mut any_pro_materialized = false;
             let mut replayed_bytes = 0u64;
-            for pro in [ca, cb].into_iter().flatten() {
+            for (pro, target_val) in [(ca, mm.a_val), (cb, mm.b_val)] {
+                let Some(pro) = pro else {
+                    continue;
+                };
                 let mat_nodes: Vec<NodeId> = pro
                     .all_nodes
                     .iter()
@@ -546,9 +549,12 @@ fn try_fuse_matmul(
                     for &n in &mat_nodes {
                         credited_pro_nodes.insert(n);
                     }
-                    let root_bytes = graph.value_shape(pro.root_val).byte_size().unwrap_or(0);
+                    // The eliminated intermediate buffer is `target_val` (written by the standalone
+                    // prologue and read by the bare GEMM); both paths still read `pro.root_val`,
+                    // while `bare_s` and `fused_s` both price the operand at the MMA dtype.
+                    let target_bytes = graph.value_shape(target_val).byte_size().unwrap_or(0);
                     boundary_saved_bytes =
-                        boundary_saved_bytes.saturating_add(root_bytes.saturating_mul(2));
+                        boundary_saved_bytes.saturating_add(target_bytes.saturating_mul(2));
                     let (s_bytes, s_cnt) = crate::hook_build::severed_side_materialization_cost(
                         graph,
                         index,
