@@ -268,11 +268,7 @@ fn seconds(step: &Step, tensors: &[Tensor], speeds: &Speeds) -> f64 {
             let turn: f64 = steps.iter().map(|step| seconds(step, tensors, speeds)).sum();
             turn * if let Until::Count(count) = until { f64::from(*count) } else { crate::partition::SOME }
         }
-        Action::Launch(kernel) if kernel.plain.is_none() && step.reads.len() > 1 => {
-            // Rows by columns, columns by more, and rows by those.
-            let sizes = [step.reads[0], step.reads[1], step.writes[0]].map(|tensor| tensors[tensor].shape.count() as f64);
-            (all / speeds.memory).max(sizes.iter().product::<f64>().sqrt() / speeds.products)
-        }
+        Action::Launch(kernel) => (all / speeds.memory).max(kernel.products / speeds.products),
         _ => all / speeds.memory,
     }
 }
