@@ -2093,7 +2093,7 @@ fn build_gmm_mma_sync(
                 psbase,
                 a_region,
                 "%rd_wg",
-                "%r_N",
+                b_rows(spec.b_parts),
                 "%r_K",
                 "%r_kcoord",
                 b_row_src,

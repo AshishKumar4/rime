@@ -1269,8 +1269,9 @@ pub fn emit_stage_rowmajor_tile_to_smem(
     body.push(format!("L_STG_DONE_{tag}:"));
 }
 
-/// Cooperatively transposes a `[tile_k, tile_n]` slice of N-minor global `B[K, N]` into K-major
-/// SMEM `[tile_n, tile_k]` (`core_matrix_layout` or flat row-major) with exact OOB zero-fill.
+/// Cooperatively transposes a `[tile_k, tile_n]` slice of N-minor global `B[K, N]` (`n_reg` its rows' length: a
+/// part's where B lies in parts, `persistent::b_rows`) into K-major SMEM `[tile_n, tile_k]` (`core_matrix_layout`
+/// or flat row-major) with exact OOB zero-fill.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_stage_kn_b_tile_to_smem(
     body: &mut Vec<String>,
