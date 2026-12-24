@@ -458,10 +458,10 @@ enum Integers {
     Alternating,
     /// `0..=end` split evenly, as group offsets are.
     Split { end: u64 },
-    /// 0 in the first integer operand and `end` in every one past it: bounds `[start, end)` in the first two then hold
-    /// every element, however late their place, while the operands past them agree, as ids that must match do, and
-    /// hold bits.
-    Raised { end: u64 },
+    /// 0 in the first integer operand and the largest in every one past it: bounds `[start, end)` in the first two then
+    /// hold every element, however late their place (lengths past every end, a cache's keys a row of its table's pages
+    /// holds among them), while the operands past them agree, as ids that must match do, and hold bits.
+    Raised,
     Negative,
     Largest,
 }
@@ -475,7 +475,7 @@ impl Integers {
             Self::Reversed => (n - 1 - i) as u32,
             Self::Alternating => (i & 1) as u32,
             Self::Split { end } => (i * end / (n - 1).max(1)) as u32,
-            Self::Raised { end } => (before.min(1) * end) as u32,
+            Self::Raised => before.min(1) as u32 * i32::MAX as u32,
             Self::Negative => u32::MAX,
             Self::Largest => i32::MAX as u32,
         }
@@ -1544,7 +1544,7 @@ impl Audit<'_> {
         let steered = integer_operands > 0;
         let most = ends.last().copied().unwrap_or(0);
         // Bounds in two operands hold elements only where the operands differ; one integer operand has nothing to raise.
-        let raised = (integer_operands > 1).then_some(Integers::Raised { end: most });
+        let raised = (integer_operands > 1).then_some(Integers::Raised);
         let contents = match (steered, values) {
             (false, _) => vec![Integers::Zero],
             (true, Values::Ordinary) => vec![split(most)],
@@ -1925,6 +1925,51 @@ mod tests {
     ];
 
     /// A deterministic backward, whose CTAs take turns at each query tile's `dQ` (`Program::find_turns`).
+    /// A server's decode split three and eight ways over 16-key pages, each query within its own span (a server's
+    /// admitting step): the walks the audit runs reach past what its operands' extents count, a row of the table's
+    /// pages of keys, so that each split's walk takes its stages again on Blackwell's ring and Hopper's alike.
+    #[test]
+    fn a_split_decode_within_spans_walks_its_ring_round() {
+        use crate::codegen::attention::{AttentionLayout, KeyCache, KeySpans, Pages, derive_attention_plan};
+        for (target_sm, splits) in [(TargetSm::Sm100a, 3), (TargetSm::Sm100a, 8), (TargetSm::Sm90a, 8)] {
+            let req = AttentionPlanRequest {
+                kind: AttentionScheduleKind::DecodeSplitKv,
+                dtype: MmaDType::Bf16,
+                batch: 5,
+                seq_q: 128,
+                seq_kv: 1024,
+                num_q_heads: 16,
+                num_kv_heads: 4,
+                head_dim: 128,
+                value_dim: 128,
+                page_size: 16,
+                mask: AttentionMask::Full,
+                softcap: false,
+                has_sinks: false,
+                has_doc_ids: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: splits,
+                keeps_probabilities: false,
+                staged_key_bytes: 0,
+                makes: GRADIENTS_MADE,
+            };
+            let plan = derive_attention_plan(req, facts(target_sm)).unwrap();
+            let surface = AttentionSurface {
+                layout: AttentionLayout::Bshd,
+                heads: 16,
+                spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
+                cache: Some(KeyCache { pages: Some(Pages { size: 16, head_major: true }), sources: false, partials: true, codes: None }),
+                ..AttentionSurface::default()
+            };
+            let spec = AttentionCodegenSpec::decoding("split_decode".into(), target_sm, &req, &plan, surface);
+            emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("{target_sm:?} split {splits}: {e}"));
+        }
+    }
+
     fn turning_backward(target_sm: TargetSm, mask: AttentionMask) -> GeneratedKernel {
         emit_attention_ptx(&AttentionCodegenSpec {
             symbol: "turns".into(),
@@ -4390,6 +4435,7 @@ mod tests {
             requested_splits: 0,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            values_in_key: false,
             makes: GRADIENTS_MADE,
         };
         let spec = QsaAttentionSpec { target_sm, io_dtype: ReductionIoDType::Bf16, req };

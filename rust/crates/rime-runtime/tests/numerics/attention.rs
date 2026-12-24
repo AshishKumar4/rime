@@ -9,7 +9,7 @@ use rime_ptx::codegen::attention::{
     emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx, emit_qsa_attention_fwd_ptx,
 };
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
-use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
+use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_runtime::{BufferDType, Gpu, Scalar, Stream, Tensor};
@@ -243,6 +243,7 @@ fn request(kind: AttentionScheduleKind, queries: usize, heads: usize) -> Attenti
         requested_splits: 0,
         keeps_probabilities: false,
         staged_key_bytes: 0,
+        values_in_key: false,
         makes: GRADIENTS_MADE,
     }
 }
@@ -662,13 +663,30 @@ fn surface_spec(
     pair: bool,
 ) -> AttentionCodegenSpec {
     let family = NvidiaTargetFacts::for_sm(target_sm).unwrap().family;
-    // Heads wider than 128 take a backward's tiles of 32 rows with `mma.sync`, four column groups of warps taking each
-    // gradient's columns in parts, two stages of them in an A100's 164 KiB.
-    let quarter_rows = call.width.max(call.value_width) > 128 && !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma);
+    // Heads wider than 128 take tiles as the planner has them with `mma.sync`, whose shared memory holds as many stages as
+    // it does: a backward's 32 rows, four column groups of warps taking each gradient's columns in parts.
+    let wide_heads = call.width.max(call.value_width) > 128 && !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma);
+    let planned = || {
+        let kind = match direction {
+            AttentionDirection::Forward => AttentionScheduleKind::PrefillForward,
+            AttentionDirection::BackwardDkvDq => AttentionScheduleKind::PrefillBackward,
+        };
+        let req = AttentionPlanRequest {
+            batch: call.batch as u32,
+            seq_kv: call.keys as u32,
+            num_kv_heads: call.kv_heads as u32,
+            head_dim: call.width as u32,
+            value_dim: call.value_width as u32,
+            softcap,
+            ..request(kind, call.queries, call.heads)
+        };
+        let plan = derive_attention_plan(req, NvidiaTargetFacts::for_sm(target_sm).unwrap()).unwrap();
+        [plan.block_q, plan.block_kv, 1, plan.stages]
+    };
     let [block_q, block_kv, cluster_ctas, stages] = match (target_sm, direction) {
         (TargetSm::Sm100a | TargetSm::Sm103a, AttentionDirection::Forward) if pair => [256, 128, 2, 2],
         (TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm90a, AttentionDirection::Forward) => [128, 64, 1, 2],
-        (_, AttentionDirection::BackwardDkvDq) if quarter_rows => [32, 32, 1, 2],
+        _ if wide_heads => planned(),
         _ => [64, 64, 1, 2],
     };
     AttentionCodegenSpec {
@@ -1050,7 +1068,11 @@ fn attention_takes_its_whole_surface() {
         let mut d_errors = Vec::new();
         for products in [false, true].into_iter().filter(|products| *products || surface.dropout.is_none()) {
             let delta_surface = AttentionSurface { delta: true, delta_products: products, dq_only: true, bias_grads: false, deterministic: false, ..surface };
-            let delta = load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDkvDq, call, (delta_surface, cap.is_some()), false));
+            // With `mma.sync` and no TMA, the 128-byte swizzle the public emitter defaults to: copies land plain rows.
+            let delta_spec = surface_spec(target_sm, AttentionDirection::BackwardDkvDq, call, (delta_surface, cap.is_some()), false);
+            let copies = matches!(NvidiaTargetFacts::for_sm(target_sm).unwrap().family, NvidiaIsaFamily::AmpereAdaMmaSync);
+            let delta_spec = AttentionCodegenSpec { swizzle: if copies { SwizzleMode::B128 } else { delta_spec.swizzle }, ..delta_spec };
+            let delta = load(&gpu, &emit_attention_ptx(&delta_spec).unwrap());
             let got = if products {
                 f32s(&mut stream, &call.stats(), &carried_part)
             } else {
@@ -1188,6 +1210,91 @@ fn attention_takes_its_whole_surface() {
             }
         }
     }
+}
+
+/// Absorbed MLA on the forward: 16 query heads over one head of keys 576 wide whose leading columns are the values,
+/// causal, as the planner tiles it: each CTA multiplies the whole scores by a part of the values (`value_part`), from
+/// its keys' tile where the parts start on its atoms.
+#[test]
+fn attention_takes_mla_heads() {
+    // DeepSeek's 576 and 512, two parts of 256; and values 400 wide, whose second part of 208 starts at 192 and leaves the
+    // first's 16 columns.
+    for (d, dv) in [(576, 512), (576, 400)] {
+        mla_heads(d, dv);
+    }
+}
+
+/// An MLA forward of heads `d` wide over the keys' leading `dv` columns as values.
+fn mla_heads(d: usize, dv: usize) {
+    const SEQ: usize = 80;
+    const HQ: usize = 16;
+    let (gpu, mut stream, target) = device();
+    let facts = NvidiaTargetFacts::for_sm(target).unwrap();
+    let req = AttentionPlanRequest {
+        seq_kv: SEQ as u32,
+        num_kv_heads: 1,
+        head_dim: d as u32,
+        value_dim: dv as u32,
+        mask: AttentionMask::Causal,
+        values_in_key: true,
+        ..request(AttentionScheduleKind::PrefillForward, SEQ, HQ)
+    };
+    let plan = derive_attention_plan(req, facts).unwrap();
+    let kernel = load(
+        &gpu,
+        &emit_attention_ptx(&AttentionCodegenSpec {
+            symbol: "mla".into(),
+            target_sm: target,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16,
+            block_q: plan.block_q,
+            block_kv: plan.block_kv,
+            head_dim: d as u32,
+            value_dim: dv as u32,
+            stages: plan.stages,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: HQ as u32,
+            swizzle: plan.swizzle,
+            surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: HQ as u32, values_in_key: true, ..AttentionSurface::default() },
+            kv_splits: 1,
+            packed_heads: 1,
+        })
+        .unwrap(),
+    );
+    // `[1, S, Hq, D]` queries and `[1, S, 1, D]` keys, in multiples of 1/32.
+    let q: Vec<f32> = filled(SEQ * HQ * d, 3).iter().map(|x| x / 4.0).collect();
+    let k: Vec<f32> = filled(SEQ * d, 9).iter().map(|x| x / 4.0).collect();
+    let (qw, kw) = (wide(&q), wide(&k));
+    let scale = scale_of(d);
+    let mut want_out = vec![0.0; SEQ * HQ * dv];
+    let mut want_sums = vec![0.0; HQ * SEQ];
+    for t in 0..SEQ {
+        for h in 0..HQ {
+            let row = &qw[(t * HQ + h) * d..][..d];
+            let logits: Vec<f64> = (0..=t).map(|j| row.iter().zip(&kw[j * d..][..d]).map(|(a, b)| a * b).sum::<f64>() * scale).collect();
+            let peak = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let weights: Vec<f64> = logits.iter().map(|logit| (logit - peak).exp()).collect();
+            let total: f64 = weights.iter().sum();
+            want_sums[h * SEQ + t] = (peak + total.ln()) * std::f64::consts::LOG2_E;
+            let out = &mut want_out[(t * HQ + h) * dv..][..dv];
+            for (j, weight) in weights.iter().enumerate() {
+                out.iter_mut().zip(&kw[j * d..][..dv]).for_each(|(o, v)| *o += weight / total * v);
+            }
+        }
+    }
+    let q = upload(&gpu, &mut stream, &sizes(&[1, SEQ, HQ, d]), &q);
+    let k = upload(&gpu, &mut stream, &sizes(&[1, SEQ, 1, d]), &k);
+    let output = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[1, SEQ, HQ, dv])).unwrap();
+    let [sums, tail] = [(); 2].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[1, HQ, SEQ])).unwrap());
+    let scale_log2e = Scalar::F32((scale * std::f64::consts::LOG2_E) as f32);
+    stream.run(kernel.launch(&[&q, &k], &[&output, &sums, &tail], &[scale_log2e]).unwrap()).unwrap();
+    assert_near(&format!("MLA {d}/{dv} outputs"), &values(&mut stream, &output), &want_out, 0.01);
+    assert_near(&format!("MLA {d}/{dv} sums"), &values(&mut stream, &sums), &want_sums, 1e-4);
 }
 
 /// A server's decode on the forward, over each cache it keeps: two batch rows of 16 query heads over 2 of keys (a tile
@@ -1530,6 +1637,7 @@ fn decoding_reads_every_cache_on_the_forward() {
                 ..AttentionSurface::default()
             }
             .staged_key_bytes(d as u32, dv as u32),
+            values_in_key: case.values_in_key,
             ..request(AttentionScheduleKind::DecodeDirect, t, HQ)
         };
         let plan = derive_attention_plan(req, facts).unwrap();

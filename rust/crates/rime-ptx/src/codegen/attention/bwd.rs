@@ -37,7 +37,7 @@ use crate::codegen::prefetch::{
     Copies, Emit, StepRing, Walk, emit_shared_ring, emit_shared_ring_walks, insert_tmem_free, with_ring_registers,
 };
 use crate::codegen::tma::{
-    emit_smem_ld_addr, emit_tma_swizzle, emit_tma_tile_atoms, tma_atom_bytes, tma_atom_subtile_offset,
+    emit_smem_ld_addr, emit_tma_tile_atoms, tma_atom_bytes, tma_atom_subtile_offset,
 };
 
 const LN2_F32_HEX: &str = "0f3F317218";
@@ -582,13 +582,33 @@ fn with_query_ring(mut registers: Vec<PtxRegDecl>) -> Vec<PtxRegDecl> {
     with_ring_registers(registers)
 }
 
-/// Emits swizzled 8-element row chunk store of `%f_v0..%f_v7` into SMEM (`dst_base_reg`, row `row_reg`,
-/// column `col_base` inside `[rows, block_kv]`) matching `spec.dtype` and `p_swizzle`.
+/// The shared address `%r_p_off` of the 8-element chunk of row `row_reg` from column `col_base` of a `[rows, block_kv]`
+/// tile at `base_reg`, laid out as the tensor cores' loaders read it (`emit_smem_ld_addr`): atoms of `swizzle` where
+/// TMA lands the family's tiles (`uses_tma`), plain rows where copies do.
+#[allow(clippy::too_many_arguments)]
+fn emit_chunk_addr(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    (uses_tma, swizzle): (bool, SwizzleMode),
+    rows: u32,
+    block_kv: u32,
+    base_reg: &str,
+    row_reg: &str,
+    col_base: u32,
+) {
+    let row_bytes = dtype.checked_tile_bytes(block_kv).unwrap_or(0);
+    let atom_bytes = tma_atom_bytes(dtype, swizzle, block_kv);
+    let byte_col = dtype.checked_tile_bytes(col_base).unwrap_or(0);
+    emit_smem_ld_addr(body, "%r_p_off", base_reg, row_reg, "0", rows, row_bytes, atom_bytes, byte_col, uses_tma, swizzle, "%r_swz");
+}
+
+/// Emits the 8-element row chunk store of `%f_v0..%f_v7` into SMEM (`dst_base_reg`, row `row_reg`, column `col_base`
+/// inside `[rows, block_kv]`) in `spec.dtype`, laid out as `layout` has it (`emit_chunk_addr`).
 #[allow(clippy::too_many_arguments)]
 fn emit_store_8_elems_swizzled(
     body: &mut Vec<String>,
     dtype: MmaDType,
-    p_swizzle: SwizzleMode,
+    layout: (bool, SwizzleMode),
     rows: u32,
     block_kv: u32,
     dst_base_reg: &str,
@@ -598,20 +618,7 @@ fn emit_store_8_elems_swizzled(
     pred: Option<&str>,
 ) {
     let pfx = pred.map_or_else(String::new, |p| format!("@{p} "));
-    let p_atom_bytes = tma_atom_bytes(dtype, p_swizzle, block_kv).max(16);
-    let elem_bytes = (dtype.element_bits() / 8).max(1);
-    let col_bytes = col_base * elem_bytes;
-    let atom_idx = col_bytes / p_atom_bytes;
-    let in_atom_bytes = col_bytes % p_atom_bytes;
-    let atom_base_off = atom_idx * rows * p_atom_bytes;
-    body.push(format!(
-        "mad.lo.u32 %r_p_off, {row_reg}, {p_atom_bytes}, {in_atom_bytes};"
-    ));
-    emit_tma_swizzle(body, "%r_p_off", "%r_swz", p_swizzle);
-    if atom_base_off > 0 {
-        body.push(format!("add.u32 %r_p_off, %r_p_off, {atom_base_off};"));
-    }
-    body.push(format!("add.u32 %r_p_off, %r_p_off, {dst_base_reg};"));
+    emit_chunk_addr(body, dtype, layout, rows, block_kv, dst_base_reg, row_reg, col_base);
     match dtype {
         MmaDType::Bf16 | MmaDType::F16 => {
             let cvt = if matches!(dtype, MmaDType::F16) {
@@ -647,18 +654,7 @@ fn emit_store_8_elems_swizzled(
             body.push(format!(
                 "{pfx}st.shared.v4.f32 [%r_p_off], {{{val_prefix}0, {val_prefix}1, {val_prefix}2, {val_prefix}3}};"
             ));
-            let col4_bytes = (col_base + 4) * elem_bytes;
-            let atom4_idx = col4_bytes / p_atom_bytes;
-            let in_atom4_bytes = col4_bytes % p_atom_bytes;
-            let atom4_base = atom4_idx * rows * p_atom_bytes;
-            body.push(format!(
-                "mad.lo.u32 %r_p_off, {row_reg}, {p_atom_bytes}, {in_atom4_bytes};"
-            ));
-            emit_tma_swizzle(body, "%r_p_off", "%r_swz", p_swizzle);
-            if atom4_base > 0 {
-                body.push(format!("add.u32 %r_p_off, %r_p_off, {atom4_base};"));
-            }
-            body.push(format!("add.u32 %r_p_off, %r_p_off, {dst_base_reg};"));
+            emit_chunk_addr(body, dtype, layout, rows, block_kv, dst_base_reg, row_reg, col_base + 4);
             body.push(format!(
                 "{pfx}st.shared.v4.f32 [%r_p_off], {{{val_prefix}4, {val_prefix}5, {val_prefix}6, {val_prefix}7}};"
             ));
@@ -667,13 +663,13 @@ fn emit_store_8_elems_swizzled(
     }
 }
 
-/// Emits swizzled 8-element row chunk load from SMEM into `%f_p0..%f_p7` (`f32`), matching
-/// `emit_store_8_elems_swizzled` bit-for-bit.
+/// Emits the 8-element row chunk load from SMEM into `%f_p0..%f_p7` (`f32`) at the address its store takes
+/// (`emit_chunk_addr`).
 #[allow(clippy::too_many_arguments)]
 fn emit_load_8_elems_swizzled(
     body: &mut Vec<String>,
     dtype: MmaDType,
-    p_swizzle: SwizzleMode,
+    layout: (bool, SwizzleMode),
     rows: u32,
     block_kv: u32,
     src_base_reg: &str,
@@ -683,20 +679,7 @@ fn emit_load_8_elems_swizzled(
     pred: Option<&str>,
 ) {
     let pfx = pred.map_or_else(String::new, |p| format!("@{p} "));
-    let p_atom_bytes = tma_atom_bytes(dtype, p_swizzle, block_kv).max(16);
-    let elem_bytes = (dtype.element_bits() / 8).max(1);
-    let col_bytes = col_base * elem_bytes;
-    let atom_idx = col_bytes / p_atom_bytes;
-    let in_atom_bytes = col_bytes % p_atom_bytes;
-    let atom_base_off = atom_idx * rows * p_atom_bytes;
-    body.push(format!(
-        "mad.lo.u32 %r_p_off, {row_reg}, {p_atom_bytes}, {in_atom_bytes};"
-    ));
-    emit_tma_swizzle(body, "%r_p_off", "%r_swz", p_swizzle);
-    if atom_base_off > 0 {
-        body.push(format!("add.u32 %r_p_off, %r_p_off, {atom_base_off};"));
-    }
-    body.push(format!("add.u32 %r_p_off, %r_p_off, {src_base_reg};"));
+    emit_chunk_addr(body, dtype, layout, rows, block_kv, src_base_reg, row_reg, col_base);
     match dtype {
         MmaDType::Bf16 => {
             body.push(format!(
@@ -745,18 +728,7 @@ fn emit_load_8_elems_swizzled(
             body.push(format!(
                 "{pfx}ld.shared.v4.f32 {{{dst_prefix}0, {dst_prefix}1, {dst_prefix}2, {dst_prefix}3}}, [%r_p_off];"
             ));
-            let col4_bytes = (col_base + 4) * elem_bytes;
-            let atom4_idx = col4_bytes / p_atom_bytes;
-            let in_atom4_bytes = col4_bytes % p_atom_bytes;
-            let atom4_base = atom4_idx * rows * p_atom_bytes;
-            body.push(format!(
-                "mad.lo.u32 %r_p_off, {row_reg}, {p_atom_bytes}, {in_atom4_bytes};"
-            ));
-            emit_tma_swizzle(body, "%r_p_off", "%r_swz", p_swizzle);
-            if atom4_base > 0 {
-                body.push(format!("add.u32 %r_p_off, %r_p_off, {atom4_base};"));
-            }
-            body.push(format!("add.u32 %r_p_off, %r_p_off, {src_base_reg};"));
+            emit_chunk_addr(body, dtype, layout, rows, block_kv, src_base_reg, row_reg, col_base + 4);
             body.push(format!(
                 "{pfx}ld.shared.v4.f32 {{{dst_prefix}4, {dst_prefix}5, {dst_prefix}6, {dst_prefix}7}}, [%r_p_off];"
             ));
@@ -1263,7 +1235,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             emit_store_8_elems_swizzled(
                 &mut body,
                 spec.dtype,
-                p_swizzle,
+                (true, p_swizzle),
                 spec.block_q,
                 spec.block_kv,
                 "%r_p_addr",
@@ -1277,7 +1249,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             emit_store_8_elems_swizzled(
                 &mut body,
                 spec.dtype,
-                p_swizzle,
+                (true, p_swizzle),
                 spec.block_q,
                 spec.block_kv,
                 "%r_own_addr",
@@ -1299,7 +1271,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         emit_store_8_elems_swizzled(
             &mut body,
             spec.dtype,
-            p_swizzle,
+            (true, p_swizzle),
             spec.block_q,
             spec.block_kv,
             "%r_ds_addr",
@@ -1363,7 +1335,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             emit_load_8_elems_swizzled(
                 &mut body,
                 spec.dtype,
-                p_swizzle,
+                (true, p_swizzle),
                 spec.block_q,
                 spec.block_kv,
                 "%r_ds_addr",
@@ -1377,7 +1349,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             emit_load_8_elems_swizzled(
                 &mut body,
                 spec.dtype,
-                p_swizzle,
+                (true, p_swizzle),
                 spec.block_q,
                 spec.block_kv,
                 if own_p { "%r_own_addr" } else { "%r_p_addr" },
@@ -1425,7 +1397,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             emit_store_8_elems_swizzled(
                 &mut body,
                 spec.dtype,
-                p_swizzle,
+                (true, p_swizzle),
                 spec.block_q,
                 spec.block_kv,
                 "%r_ds_addr",
@@ -1871,6 +1843,9 @@ fn emit_two_row_fragment_store_smem(
     if grid.cols > 1 {
         body.push(format!("mad.lo.u32 %r_col_b, %r_wcol, {}, %r_col_b;", part * 2));
     }
+    // A column group's offset is a thread's, past the atoms a static column splits: where the tile's rows take several,
+    // each column's atom comes of the column at run time, as the products' loads take it (`emit_mma_sync_gemm`).
+    let split_atoms = grid.cols > 1 && uses_tma && atom_bytes > 0 && atom_bytes < row_bytes;
     for g in 0..s_groups {
         let byte_col = g * 16; // 8 BF16/F16 elems = 16 bytes
         let r0 = g * 4;
@@ -1879,20 +1854,37 @@ fn emit_two_row_fragment_store_smem(
             ("%r_local_q1", r0 + 2, r0 + 3),
         ] {
             body.push(format!("{pack_op} %r_pack, {val_prefix}{hi}, {val_prefix}{lo};"));
-            emit_smem_ld_addr(
-                body,
-                "%r_p_off",
-                dst_base_reg,
-                row_reg,
-                "%r_col_b",
-                rows,
-                row_bytes,
-                atom_bytes,
-                byte_col,
-                uses_tma,
-                swizzle,
-                "%r_swz",
-            );
+            if split_atoms {
+                body.push(format!("add.u32 %r_fs_col, %r_col_b, {byte_col};"));
+                if atom_bytes.is_power_of_two() {
+                    body.extend([
+                        format!("shr.u32 %r_fs_atom, %r_fs_col, {};", atom_bytes.trailing_zeros()),
+                        format!("and.b32 %r_fs_col, %r_fs_col, {};", atom_bytes - 1),
+                    ]);
+                } else {
+                    body.extend([
+                        format!("div.u32 %r_fs_atom, %r_fs_col, {atom_bytes};"),
+                        format!("rem.u32 %r_fs_col, %r_fs_col, {atom_bytes};"),
+                    ]);
+                }
+                emit_smem_ld_addr(body, "%r_p_off", dst_base_reg, row_reg, "%r_fs_col", rows, row_bytes, atom_bytes, 0, uses_tma, swizzle, "%r_swz");
+                body.push(format!("mad.lo.u32 %r_p_off, %r_fs_atom, {}, %r_p_off;", rows * atom_bytes));
+            } else {
+                emit_smem_ld_addr(
+                    body,
+                    "%r_p_off",
+                    dst_base_reg,
+                    row_reg,
+                    "%r_col_b",
+                    rows,
+                    row_bytes,
+                    atom_bytes,
+                    byte_col,
+                    uses_tma,
+                    swizzle,
+                    "%r_swz",
+                );
+            }
             body.push("st.shared.b32 [%r_p_off], %r_pack;".into());
         }
     }
@@ -2100,18 +2092,22 @@ fn emit_two_row_bwd_p_and_ds_stage(
     }
     // A deterministic call adds them in its turn, with `dQ` (`emit_two_row_bias_rows`).
     if rows && !spec.surface.deterministic {
-        emit_two_row_bias_rows(body, spec);
+        emit_two_row_bias_rows(body, spec, grid, "%r_ds_addr", "BWD");
     }
     // A delta call adds each row's part of `D` into it (`ptr_dq`), from the row's leading lane.
     if spec.surface.delta {
         emit_turn_wait(body, spec, "TD");
         body.push("setp.eq.u32 %p_dlead, %r_col_lane, 0;".into());
+        for slot in ["0", "1"] {
+            surface::emit_lane_sum(body, &format!("%f_dsum{slot}"), &[1, 2]);
+        }
+        // `P`'s tile, which a delta call stores none of, holds the column groups' parts.
+        let lead = emit_ordered_rows(body, spec, grid, "%r_p_addr", ["%f_dsum0", "%f_dsum1"], "%p_dlead", "TD");
         for (slot, q_tok) in [("0", "%r_q_tok"), ("1", "%r_q_tok1")] {
             let sum = format!("%f_dsum{slot}");
-            surface::emit_lane_sum(body, &sum, &[1, 2]);
             body.extend([
                 format!("setp.lt.u32 %p_dvalid, {q_tok}, %r_seq_q;"),
-                "and.pred %p_dvalid, %p_dvalid, %p_dlead;".into(),
+                format!("and.pred %p_dvalid, %p_dvalid, {lead};"),
             ]);
             surface::emit_stats_row_offset(body, ("%r_bid_bh", q_tok), "%rd_tmp");
             body.extend([
@@ -2544,7 +2540,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         emit_ordered_columns(body, spec, grid, "%r_ds_addr", grid.cols > 1, "HP");
         emit_turn_wait(body, spec, "HP");
         if spec.surface.deterministic {
-            emit_two_row_bias_rows(body, spec);
+            emit_two_row_bias_rows(body, spec, grid, "%r_ds_addr", "HP");
         }
         grid.emit_parts(body, &d_parts, "HP_DQW", |body, first, len| {
             emit_two_row_matrix_write(
@@ -2782,8 +2778,12 @@ impl WarpGrid {
 
 /// The registers of a warp grid's place (`WarpGrid::emit`), its parts' branches and a two-row stage's first key
 /// (`emit_two_row_bwd_p_and_ds_stage`).
-fn grid_registers() -> [PtxRegDecl; 2] {
-    [PtxRegDecl::named(PtxType::U32, &["%r_wrow", "%r_wcol", "%r_kv_w"]), PtxRegDecl::named(PtxType::Pred, &["%p_part"])]
+fn grid_registers() -> [PtxRegDecl; 3] {
+    [
+        PtxRegDecl::named(PtxType::U32, &["%r_wrow", "%r_wcol", "%r_kv_w", "%r_fs_col", "%r_fs_atom", "%r_or_at", "%r_or_row"]),
+        PtxRegDecl::named(PtxType::Pred, &["%p_part", "%p_or_first"]),
+        PtxRegDecl::named(PtxType::F32, &["%f_or_t"]),
+    ]
 }
 
 /// The `ldmatrix` lane offsets every `emit_mma_sync_gemm` reads, from `%r_lane` and the warp's row `%r_wrow`.
@@ -3311,7 +3311,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         emit_ordered_columns(body, spec, grid, "%r_ds_addr", true, "MS");
         emit_turn_wait(body, spec, "MS");
         if spec.surface.deterministic {
-            emit_two_row_bias_rows(body, spec);
+            emit_two_row_bias_rows(body, spec, grid, "%r_ds_addr", "MS");
         }
         grid.emit_parts(body, &d_parts, "MS_DQW", |body, first, len| {
             emit_two_row_matrix_write(
@@ -3532,6 +3532,9 @@ pub(super) fn build_attention_delta_kernel(
         NvidiaIsaFamily::BlackwellConsumerMmaTma => DpFamily::MmaSync { uses_tma: true },
         NvidiaIsaFamily::AmpereAdaMmaSync => DpFamily::MmaSync { uses_tma: false },
     };
+    // `dO` and `O` as the backward's loaders land them, which its product reads: atoms where TMA lands them, plain rows where
+    // copies do.
+    let layout = (!matches!(dp_family, DpFamily::MmaSync { uses_tma: false }), v_swz);
     // Where the product is in registers, each column group's part of its columns (`WarpGrid`): 32 rows of queries take
     // two column groups of the four warps.
     let s_parts = if blackwell { vec![(0, bkv)] } else { WarpGrid::of(bq, threads).parts(bkv, 8) };
@@ -3621,7 +3624,7 @@ pub(super) fn build_attention_delta_kernel(
                 if let Some(gate) = gate {
                     emit_delta_gate_chunk(&mut body, spec, gate, c);
                 }
-                emit_store_8_elems_swizzled(&mut body, spec.dtype, v_swz, rows, dv, addr, "%r_tid", c * 8, "%f_p", Some("%p_stage"));
+                emit_store_8_elems_swizzled(&mut body, spec.dtype, layout, rows, dv, addr, "%r_tid", c * 8, "%f_p", Some("%p_stage"));
             }
             if gate.is_some_and(|gate| gate.per_head) {
                 let cvt = if spec.dtype == MmaDType::F16 { "cvt.rn.f16.f32" } else { "cvt.rn.bf16.f32" };
@@ -3855,15 +3858,64 @@ fn emit_ordered_row_columns(body: &mut Vec<String>, spec: &AttentionCodegenSpec,
 
 /// Emits the adds of a separable bias's query terms of the two rows a thread's lanes share (`%f_grow0`, `%f_grow1`) into its
 /// gradient, from each row's leading lane; a deterministic call runs it in its turn, so that the key tiles add in order.
-fn emit_two_row_bias_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+fn emit_two_row_bias_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec, grid: WarpGrid, scratch: &str, tag: &str) {
     if !surface::bias_sums_rows(spec) {
         return;
     }
-    for (slot, q_tok) in [("0", "%r_q_tok"), ("1", "%r_q_tok1")] {
-        let sum = format!("%f_grow{slot}");
-        surface::emit_lane_sum(body, &sum, &[1, 2]);
-        surface::emit_bias_grad_row(body, slot, q_tok, &sum, "%p_lead_row");
+    for slot in ["0", "1"] {
+        surface::emit_lane_sum(body, &format!("%f_grow{slot}"), &[1, 2]);
     }
+    let lead = emit_ordered_rows(body, spec, grid, scratch, ["%f_grow0", "%f_grow1"], "%p_lead_row", tag);
+    for (slot, q_tok) in [("0", "%r_q_tok"), ("1", "%r_q_tok1")] {
+        surface::emit_bias_grad_row(body, slot, q_tok, &format!("%f_grow{slot}"), lead);
+    }
+}
+
+/// Leaves a deterministic call's sums of its thread's two rows (`sums`, a warp's part of the keys' in the lane that leads
+/// the row, `lead`) in column group 0's leads, the column groups' parts added in their order through `scratch` (a word a
+/// row of each column group, which `2 * cols <= block_kv` keeps within a tile of `P` or `dS`), and gives the predicate
+/// of the lanes that then add them: the other axis of `emit_ordered_columns`. A call that is not deterministic, or of one
+/// column group, adds each warp's part as it is, from `lead`.
+fn emit_ordered_rows<'a>(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    grid: WarpGrid,
+    scratch: &str,
+    sums: [&str; 2],
+    lead: &'a str,
+    tag: &str,
+) -> &'a str {
+    if !spec.surface.deterministic || grid.cols == 1 {
+        return lead;
+    }
+    // The second row of a thread lies 8 rows on (`%r_local_q1`); the scratch is the CTA's once its products are done with
+    // it.
+    let stride = 4 * spec.block_q;
+    body.extend([
+        "bar.sync 0;".into(),
+        "shl.b32 %r_or_row, %r_local_q, 2;".into(),
+        format!("mad.lo.u32 %r_or_at, %r_wcol, {stride}, {scratch};"),
+        "add.u32 %r_or_at, %r_or_at, %r_or_row;".into(),
+        format!("@{lead} st.shared.f32 [%r_or_at], {};", sums[0]),
+        format!("@{lead} st.shared.f32 [%r_or_at + 32], {};", sums[1]),
+        "bar.sync 0;".into(),
+        "setp.eq.u32 %p_or_first, %r_wcol, 0;".into(),
+        format!("and.pred %p_or_first, %p_or_first, {lead};"),
+        format!("@!%p_or_first bra L_ORDERED_ROWS_{tag};"),
+        format!("add.u32 %r_or_at, %r_or_row, {scratch};"),
+    ]);
+    for (k, sum) in sums.iter().enumerate() {
+        body.push(format!("ld.shared.f32 {sum}, [%r_or_at + {}];", 32 * k));
+        for c in 1..grid.cols {
+            body.extend([
+                format!("ld.shared.f32 %f_or_t, [%r_or_at + {}];", c * stride + 32 * k as u32),
+                format!("add.f32 {sum}, {sum}, %f_or_t;"),
+            ]);
+        }
+    }
+    // The scratch is the next products' once every row is read.
+    body.extend([format!("L_ORDERED_ROWS_{tag}:"), "bar.sync 0;".into()]);
+    "%p_or_first"
 }
 
 /// Emits a gated delta call's rows for its thread's query `%r_tok` (`emit_delta_gate_chunk`): the gate's (`%rd_gate_row`),
