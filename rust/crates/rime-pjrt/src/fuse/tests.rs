@@ -35,10 +35,11 @@ pub(crate) const B200: DeviceTarget = DeviceTarget {
 
 // --- running a compiled program -----------------------------------------------------------------
 
-/// What `kernel` leaves in what it `writes`, of `memory`, each tensor at some address of its own: launched as its ABI
-/// derives the launch from the tensors it was compiled for (`eval_launch`), tensor maps among its parameters.
-fn launch(kernel: &EmittedKernel, reads: &[usize], writes: &[usize], memory: &mut [Vec<u8>]) {
-    let mut tensors: Vec<usize> = reads.iter().chain(writes).copied().collect();
+/// What `kernel` leaves in what it `writes` and in its `scratch` (each a tensor and the byte its parameter starts at), of
+/// `memory`, each tensor at some address of its own: launched as its ABI derives the launch from the tensors it was
+/// compiled for (`eval_launch`), tensor maps among its parameters.
+fn launch(kernel: &EmittedKernel, reads: &[usize], writes: &[usize], scratch: &[(usize, usize)], memory: &mut [Vec<u8>]) {
+    let mut tensors: Vec<usize> = reads.iter().chain(writes).chain(scratch.iter().map(|(tensor, _)| tensor)).copied().collect();
     tensors.sort_unstable();
     tensors.dedup();
     let buffer = |tensor: &usize| tensors.binary_search(tensor).expect("one of them");
@@ -76,7 +77,10 @@ fn launch(kernel: &EmittedKernel, reads: &[usize], writes: &[usize], memory: &mu
             KernelParamBinding::TmaOutput { ret_index, spec } => map(&writes[*ret_index as usize], spec),
             KernelParamBinding::ScalarU32(bits) | KernelParamBinding::ScalarF32Bits(bits) => Argument::Word((*bits).into()),
             KernelParamBinding::ScalarU64(bits) | KernelParamBinding::ScalarF64Bits(bits) => Argument::Word(*bits),
-            KernelParamBinding::Scratch(nth) => refused(&code.symbol, format!("scratch buffer {nth}")),
+            KernelParamBinding::Scratch(nth) => {
+                let (tensor, first) = scratch[*nth as usize];
+                Argument::Buffer { buffer: buffer(&tensor), first }
+            }
         };
         (param.name.as_str(), argument)
     }).collect();
@@ -87,7 +91,8 @@ fn launch(kernel: &EmittedKernel, reads: &[usize], writes: &[usize], memory: &mu
     let after = numbers::run(body, own.extern_shared_sym.as_deref(), shape, &arguments, buffers);
     let after = after.unwrap_or_else(|why| refused(&code.symbol, why));
     for (tensor, bytes) in tensors.iter().zip(after.buffers) {
-        assert!(writes.contains(tensor) || memory[*tensor] == bytes, "{} writes what it reads", code.symbol);
+        let written = writes.contains(tensor) || scratch.iter().any(|(own, _)| own == tensor);
+        assert!(written || memory[*tensor] == bytes, "{} writes what it reads", code.symbol);
         memory[*tensor] = bytes;
     }
 }
@@ -156,7 +161,16 @@ fn steps(compiled: &Compiled, steps_: &[Step], memory: &mut [Vec<u8>], peer: &dy
                     }
                     assert!(loops.in_place.iter().all(|(to, from)| writes[*to] == reads[*from]));
                 }
-                launch(&kernel.code, reads, writes, memory);
+                let (results, scratch) = writes.split_at(writes.len() - kernel.scratch.len());
+                let at = |of: &[usize], nths: &[u32]| nths.iter().map(|nth| of[*nth as usize]).collect::<Vec<usize>>();
+                for code in &kernel.launches {
+                    let own: Vec<(usize, usize)> = code.scratch.iter().map(|(nth, first)| (scratch[*nth as usize], *first as usize)).collect();
+                    for zero in &code.zeroed_scratch {
+                        let (first, bytes) = (zero.offset_bytes as usize, zero.size_bytes as usize);
+                        memory[scratch[zero.scratch_index as usize]][first..][..bytes].fill(0);
+                    }
+                    launch(code, &at(reads, &code.operands), &at(results, &code.results), &own, memory);
+                }
             }
             Action::Loop { until, own, steps: turn } => {
                 let mut taken = 0;

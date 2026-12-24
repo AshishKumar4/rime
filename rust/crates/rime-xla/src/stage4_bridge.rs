@@ -1947,7 +1947,7 @@ pub(crate) fn finalize_stage4_compile_launches(
             arg_bindings: evaluated.arg_bindings,
             tma_descriptors: evaluated.tma_descriptors,
             zeroed_output_indices,
-            zeroed_scratch_regions: input.zeroed_scratch_regions,
+            zeroed_scratch_regions: input.zeroed_scratch_regions.clone(),
             use_pdl: input.use_pdl,
             metrics,
         });
@@ -1956,6 +1956,10 @@ pub(crate) fn finalize_stage4_compile_launches(
             args: evaluated.args,
             rets: evaluated.rets,
             scalars,
+            operands: input.operand_indices,
+            results: input.result_indices,
+            scratch: input.scratch_bindings,
+            zeroed_scratch: input.zeroed_scratch_regions,
         });
     }
 

@@ -12,12 +12,16 @@ use crate::Error;
 use crate::number::Element;
 use crate::program::{Composite, Dot, Node, Op, Program, Setting, Shape, Value};
 
-/// A kernel that computes one operation, or many in one loop, with all a launch of it needs.
+/// Kernels that compute one operation, or many in one loop, launched one after the other, with all a launch of them needs.
 #[derive(Debug)]
 pub struct Kernel {
-    /// The composite it computes, or `loops` or `sort`.
+    /// The composite they compute, or `loops` or `sort`.
     pub name: String,
-    pub code: EmittedKernel,
+    /// Each launch, on the operation's operands and results, and on the bytes of `scratch`.
+    pub launches: Vec<EmittedKernel>,
+    /// The bytes of each buffer that only its launches use, which a step writes after its results. A buffer of the device
+    /// is aligned to any that a kernel asks for.
+    pub scratch: Vec<u64>,
     /// What it computes, where that is no composite.
     pub plain: Option<Plain>,
     /// Results that it adds into, each with the operand that holds what it adds to.
@@ -30,6 +34,9 @@ pub enum Plain {
     Loops(Loops),
     Sort(Sort),
 }
+
+// Where the device puts a buffer, it is aligned for any scratch buffer.
+const _: () = assert!(rime_xla::wire::MAX_SCRATCH_ALIGN_BYTES as u64 <= rime_graph::ALIGN);
 
 const fn dtype(element: Element) -> Option<Dtype> {
     Some(match element {
@@ -177,7 +184,7 @@ impl Kernel {
             XlaError::UnsupportedLoops(_) => Error::unimplemented(why.to_string()),
             _ => Error::internal(format!("{plain:?}: {why}")),
         })?;
-        Ok(Self { name: name.into(), code, updates, plain: Some(plain) })
+        Ok(Self { name: name.into(), launches: vec![code], scratch: Vec::new(), updates, plain: Some(plain) })
     }
 
     /// The kernel for `node` on `target`, where Rime has one.
@@ -212,9 +219,6 @@ impl Kernel {
         if !as_they_are(&plan.operand_layouts, &operands) || !as_they_are(&plan.result_layouts, &results) {
             return because("not stored by rows");
         }
-        if !plan.scratch_buffers.is_empty() {
-            return because("requires scratch buffers");
-        }
         let updates = plan.output_aliases.iter();
         let updates = updates.map(|alias| (alias.result_index as usize, alias.operand_index as usize)).collect();
         let request = CompileKernelRequest {
@@ -227,11 +231,8 @@ impl Kernel {
             ptxas_path: None,
             scratch_dir: None,
         };
-        let mut compiled = compile_kernel_with_abi(&request).map_err(|why| Error::internal(format!("{name}: {why}")))?;
-        if compiled.emitted.len() != 1 {
-            return because("requires multiple ordered launches");
-        }
-        let code = compiled.emitted.remove(0);
-        Ok(Found::Kernel(Box::new(Self { name, code, updates, plain: None })))
+        let compiled = compile_kernel_with_abi(&request).map_err(|why| Error::internal(format!("{name}: {why}")))?;
+        let scratch = compiled.response.scratch_buffers.iter().map(|buffer| buffer.size_bytes).collect();
+        Ok(Found::Kernel(Box::new(Self { name, launches: compiled.emitted, scratch, updates, plain: None })))
     }
 }

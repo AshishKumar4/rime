@@ -19,6 +19,7 @@ use rime_pjrt::{Backend, Element, Error};
 use rime_runtime::cuda_core::{Context, DriverError, sys};
 use rime_runtime::{BufferContract, BufferDType, Gpu, Graph, RuntimeError, Scalar, Step, Stream, Tensor};
 use rime_runtime::{Collective, Communicator, CommunicatorId, Kernel as LoadedKernel, Reduction, Value};
+use rime_xla::compile::EmittedKernel;
 use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
 /// The PTX that every driver takes which `rime-runtime` runs on, those of CUDA 13.
@@ -296,17 +297,17 @@ impl Part {
             }
         }
         // By their ABIs, which hold a digest of the code. Kernels that do different things may have one symbol.
-        let mut kernels: HashMap<_, &Kernel> = HashMap::new();
+        let mut kernels: HashMap<_, &EmittedKernel> = HashMap::new();
         for_each(&compiled.steps, &mut |step| {
             if let Action::Launch(kernel) = &step.action {
-                kernels.entry(&kernel.code.kernel.formal_abi).or_insert(kernel);
+                kernel.launches.iter().for_each(|code| drop(kernels.entry(&code.kernel.formal_abi).or_insert(code)));
             }
         });
-        let code_bytes = kernels.values().map(|kernel| kernel.code.kernel.ptx_text.len()).sum();
+        let code_bytes = kernels.values().map(|code| code.kernel.ptx_text.len()).sum();
         let loaded = load_kernels(&device.gpu, kernels)?;
         let joined = join(compiled, &device.gpu, peer)?;
         let writer = Writer {
-            kernel: &|kernel| &loaded[&kernel.code.kernel.formal_abi],
+            kernel: &|code| &loaded[&code.kernel.formal_abi],
             own: peer.own(),
             joined: &joined,
             tensors: &compiled.tensors,
@@ -402,7 +403,7 @@ fn dtype(element: Element) -> Result<BufferDType, RuntimeError> {
 
 /// Writes steps down for the runtime.
 struct Writer<'c> {
-    kernel: &'c dyn Fn(&Kernel) -> &'c LoadedKernel,
+    kernel: &'c dyn Fn(&EmittedKernel) -> &'c LoadedKernel,
     /// The number of the device, and its communicators by the groups they are of.
     own: u32,
     joined: &'c HashMap<Vec<u32>, Communicator>,
@@ -432,7 +433,7 @@ impl Writer<'_> {
                     }
                 }
                 Action::Zero => writes.iter().try_for_each(|to| step.zero(*to))?,
-                Action::Launch(kernel) => launch(step, (self.kernel)(kernel), kernel, &reads, &writes)?,
+                Action::Launch(kernel) => self.launch(step, kernel, operation, values)?,
                 Action::Exchange(what, elements) => {
                     let pairs = elements.iter().zip(operation.reads.iter().zip(&operation.writes));
                     let pairs = pairs.filter_map(|(of, (from, to))| Some((*of, [(*from, values[*from]?), (*to, values[*to]?)])));
@@ -459,6 +460,33 @@ impl Writer<'_> {
                 // A program for a device has none that is computed so.
                 Action::Define(_) => {}
             }
+        }
+        Ok(())
+    }
+
+    /// Adds the launches of `kernel` for `operation`, which writes its results and then its scratch.
+    fn launch(
+        &self,
+        step: &mut Step,
+        kernel: &Kernel,
+        operation: &Operation,
+        values: &[Option<Value>],
+    ) -> Result<(), RuntimeError> {
+        let (results, scratch) = operation.writes.split_at(operation.writes.len() - kernel.scratch.len());
+        let value = |tensor: usize| {
+            values[tensor].ok_or_else(|| RuntimeError::Buffers(format!("{} launches on a tensor of no bytes", kernel.name)))
+        };
+        let at = |of: &[usize], nths: &[u32]| -> Result<Vec<Value>, RuntimeError> {
+            nths.iter().map(|nth| value(of[*nth as usize])).collect()
+        };
+        for code in &kernel.launches {
+            let own: Vec<(Value, u64)> = code.scratch.iter().map(|(nth, first)| Ok((value(scratch[*nth as usize])?, *first)));
+            let own = own.into_iter().collect::<Result<Vec<_>, RuntimeError>>()?;
+            for zero in &code.zeroed_scratch {
+                step.zero_part(value(scratch[zero.scratch_index as usize])?, zero.offset_bytes, zero.size_bytes)?;
+            }
+            let (reads, writes) = (at(&operation.reads, &code.operands)?, at(results, &code.results)?);
+            launch(step, (self.kernel)(code), code, &reads, &writes, &own)?;
         }
         Ok(())
     }
@@ -501,20 +529,20 @@ impl Writer<'_> {
 
 /// Each of `kernels`, which the driver compiles for `gpu` as it loads them, on as many threads as there are to compile
 /// them at once.
-fn load_kernels<'k, K: Eq + std::hash::Hash + Send>(
+fn load_kernels<K: Eq + std::hash::Hash + Send>(
     gpu: &Gpu,
-    kernels: HashMap<K, &'k Kernel>,
+    kernels: HashMap<K, &EmittedKernel>,
 ) -> Result<HashMap<K, LoadedKernel>, Error> {
     let workers = std::thread::available_parallelism().map_or(1, std::num::NonZero::get).min(kernels.len().max(1));
-    let kernels: Vec<(K, &Kernel)> = kernels.into_iter().collect();
+    let kernels: Vec<(K, &EmittedKernel)> = kernels.into_iter().collect();
     let share = kernels.len().div_ceil(workers);
     std::thread::scope(|scope| {
         let mut left = kernels;
         let mut workers = Vec::with_capacity(workers);
         while !left.is_empty() {
-            let mine: Vec<(K, &Kernel)> = left.drain(..share.min(left.len())).collect();
+            let mine: Vec<(K, &EmittedKernel)> = left.drain(..share.min(left.len())).collect();
             workers.push(scope.spawn(move || -> Result<Vec<(K, LoadedKernel)>, Error> {
-                mine.into_iter().map(|(key, kernel)| Ok((key, load_kernel(gpu, kernel)?))).collect()
+                mine.into_iter().map(|(key, code)| Ok((key, load_kernel(gpu, code)?))).collect()
             }));
         }
         let mut loaded = HashMap::new();
@@ -526,20 +554,22 @@ fn load_kernels<'k, K: Eq + std::hash::Hash + Send>(
     })
 }
 
-fn load_kernel(gpu: &Gpu, kernel: &Kernel) -> Result<LoadedKernel, Error> {
+fn load_kernel(gpu: &Gpu, code: &EmittedKernel) -> Result<LoadedKernel, Error> {
     #[allow(unsafe_code)]
     // SAFETY: `rime-ptx` emitted the PTX and its ABI together, and certified that the one does what the other says.
-    let loaded = unsafe { LoadedKernel::load_ptx(gpu, &kernel.code.kernel) };
-    loaded.map_err(|why| Error::internal(format!("{}: {why}", kernel.name)))
+    let loaded = unsafe { LoadedKernel::load_ptx(gpu, &code.kernel) };
+    loaded.map_err(|why| Error::internal(format!("{}: {why}", code.kernel.symbol)))
 }
 
-/// Adds a launch of `kernel` to `step`, with the bytes of its operands and results in `reads` and `writes`.
+/// Adds a launch of `code` to `step`, on `reads` and `writes`, its operands and results, and on `scratch`, each scratch
+/// parameter's memory and the byte it starts at.
 fn launch(
     step: &mut Step,
     loaded: &LoadedKernel,
-    kernel: &Kernel,
+    code: &EmittedKernel,
     reads: &[Value],
     writes: &[Value],
+    scratch: &[(Value, u64)],
 ) -> Result<(), RuntimeError> {
     let seen_as = |values: &[Value], contracts: &[BufferContract]| -> Result<Vec<Value>, RuntimeError> {
         let views = values.iter().zip(contracts).map(|(value, contract)| {
@@ -547,10 +577,10 @@ fn launch(
         });
         views.collect()
     };
-    let args = seen_as(reads, &kernel.code.args)?;
-    let rets = seen_as(writes, &kernel.code.rets)?;
-    let scalars: Vec<Scalar> = kernel.code.scalars.iter().map(|bits| Scalar::F32(f32::from_bits(*bits))).collect();
-    step.launch(loaded, &args, &rets, &scalars)
+    let args = seen_as(reads, &code.args)?;
+    let rets = seen_as(writes, &code.rets)?;
+    let scalars: Vec<Scalar> = code.scalars.iter().map(|bits| Scalar::F32(f32::from_bits(*bits))).collect();
+    step.launch_with_scratch(loaded, &args, &rets, scratch, &scalars)
 }
 
 impl Part {

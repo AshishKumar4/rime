@@ -483,7 +483,7 @@ fn sums_that_are_folded_together_are_whole_where_one_has_to_be() {
 #[test]
 fn layers_hold_only_the_weights_they_are_about_to_use() {
     const LAYERS: usize = 12;
-    let compiled = |back: bool, memory: Option<u64>| {
+    let compiled = |back: bool, memory: Option<u64>, way: fn(Program, &Options, &Target) -> Result<Compiled, Error>| {
         let mut maker = Maker::new(1);
         // It takes less to bring a layer's weights together than to add up its results in parts, and less than the layer.
         let of = (Element::F32, &[1 << 16, 4096][..]);
@@ -497,7 +497,7 @@ fn layers_hold_only_the_weights_they_are_about_to_use() {
         program.partitions = 8;
         program.functions[0].params.iter_mut().for_each(|param| param.sharding = Some(over(vec![along(&[DATA]), along(&[])])));
         let on = Target { device: Some(B200), devices: (0..8).collect(), memory };
-        let compiled = compile(program, &anywhere(), &on).expect("a program");
+        let compiled = way(program, &anywhere(), &on).expect("a program");
         let is_gather = |step: &&Step| matches!(&step.action, Action::Exchange(what, _) if matches!(what.kind, Kind::AllGather { .. }));
         let gathers: Vec<&Step> = compiled.steps.iter().filter(is_gather).collect();
         let tensors: BTreeSet<usize> = gathers.iter().flat_map(|step| &step.writes).copied().collect();
@@ -505,11 +505,12 @@ fn layers_hold_only_the_weights_they_are_about_to_use() {
         assert!(waits < 1.01 * one, "{waits} s of waiting, where an exchange takes {one}: {back} {memory:?}");
         (gathers.len(), tensors.len(), compiled.plan.bytes)
     };
-    let (gathers, tensors, few) = compiled(false, None);
+    let (gathers, tensors, few) = compiled(false, None, compile);
     assert!(gathers == LAYERS && tensors <= 4, "{tensors} tensors of {gathers}");
-    let (gathers, tensors, all) = compiled(true, Some(1 << 40));
+    let (gathers, tensors, all) = compiled(true, Some(1 << 40), compile);
     assert_eq!((gathers, tensors), (LAYERS, LAYERS));
-    let (gathers, tensors, less) = compiled(true, Some(1 << 30));
+    // In a memory that no way of it fits, which compiling refuses, the way of it that takes the least.
+    let (gathers, tensors, less) = compiled(true, Some(1 << 30), least);
     // Those that are used again soon are held from one use to the other, beside those on their way.
     let held = 2 * LAYERS - gathers;
     assert!((3 * LAYERS / 2..2 * LAYERS).contains(&gathers) && tensors <= held + 4, "{tensors} tensors of {gathers}");

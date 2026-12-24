@@ -325,6 +325,25 @@ def deep(x, down, up):
 layered = normal(40, M, K, dtype=BF16), normal(41, 2, K, N, dtype=BF16) / 32, normal(42, 2, N, K, dtype=BF16) / 12
 same(deep, *layered, by=1e-3)
 
+
+# A walk over spans of a row's tokens, `h = exp(g) h + x`: a launch sums each span up, one joins them, one walks each
+# from the state that enters it, all through memory that only they use.
+def diagonal_scan(x, g, state):
+    def define(x, g, state, span_tokens):
+        def token(h, given):
+            h = jnp.exp(given[1]) * h + given[0]
+            return h, h
+
+        final, states = lax.scan(token, state, (x.swapaxes(0, 1), g.swapaxes(0, 1)))
+        y = states.swapaxes(0, 1)
+        entering = jnp.concatenate([state[:, None], y[:, :-1]], axis=1)[:, ::span_tokens]
+        return y, final, entering
+
+    return lax.composite(define, "rime.diagonal_scan", version=1)(x, g, state, span_tokens=64)
+
+
+same(diagonal_scan, normal(60, 2, 256, 64), -np.abs(normal(61, 2, 256, 64)), normal(62, 2, 64), by=1e-4)
+
 # What nothing computes is said by name, and leaves the device usable.
 try:
     jax.jit(lax.linalg.cholesky)(np.eye(3, dtype=np.complex64))

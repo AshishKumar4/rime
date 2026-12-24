@@ -99,11 +99,14 @@ pub(crate) enum Action {
         certified: CertifiedLaunch,
         args: Vec<Operand>,
         rets: Vec<Operand>,
+        /// The memory each of its scratch parameters is, by its slot and the byte it starts at.
+        scratch: Vec<(usize, u64)>,
     },
-    /// Sets every byte of `slot`.
+    /// Sets every byte of `slot`, or of the bytes `span` says, by the first and how many.
     Fill {
         slot: usize,
         byte: u8,
+        span: Option<(u64, u64)>,
     },
     Copy {
         from: usize,
@@ -287,12 +290,43 @@ impl Step {
         rets: &[Value],
         scalars: &[Scalar],
     ) -> Result<(), RuntimeError> {
+        self.launch_with_scratch(kernel, args, rets, &[], scalars)
+    }
+
+    /// Launches `kernel` as [`Self::launch`] does, its scratch parameters `scratch` in order: each the memory of a
+    /// value from the byte it says on, which the kernel reads only where something before it wrote.
+    pub fn launch_with_scratch(
+        &mut self,
+        kernel: &Kernel,
+        args: &[Value],
+        rets: &[Value],
+        scratch: &[(Value, u64)],
+        scalars: &[Scalar],
+    ) -> Result<(), RuntimeError> {
+        let (_, scratch_slots) = self.operands(&scratch.iter().map(|(value, _)| *value).collect::<Vec<_>>())?;
+        let scratch: Vec<(usize, u64)> = scratch_slots.into_iter().zip(scratch.iter().map(|(_, offset)| *offset)).collect();
         let (arg_contracts, args) = self.operands(args)?;
         let (ret_contracts, rets) = self.operands(rets)?;
         let certified = kernel.certify(&arg_contracts, &ret_contracts, scalars)?;
+        // Each scratch parameter's view lies in its memory, from a byte its ABI aligns.
+        let specs = &kernel.abi().scratch_specs;
+        if specs.len() != scratch.len() {
+            return Err(RuntimeError::Buffers(format!("{} scratch views for a kernel of {}", scratch.len(), specs.len())));
+        }
+        for (spec, &(slot, first)) in specs.iter().zip(&scratch) {
+            let span = spec.eval_size_bytes(&arg_contracts, &ret_contracts, certified.grid());
+            let span = span.map_err(RuntimeError::Buffers)?;
+            let bytes = self.slots[slot].bytes;
+            if !first.is_multiple_of(u64::from(spec.min_align)) || first.checked_add(span).is_none_or(|end| end > bytes) {
+                let align = spec.min_align;
+                return Err(RuntimeError::Buffers(format!(
+                    "a scratch view of {span} bytes aligned to {align} from byte {first} of {bytes}"
+                )));
+            }
+        }
         let zeroed: Vec<usize> = kernel.zeroed().map(|index| rets[index]).collect();
         for &slot in &zeroed {
-            self.push(vec![write(slot)], Action::Fill { slot, byte: 0 });
+            self.push(vec![write(slot)], Action::Fill { slot, byte: 0, span: None });
         }
         let results = rets.iter().map(|&slot| {
             // One the kernel adds into, or that is also an argument, holds something it reads.
@@ -306,7 +340,11 @@ impl Step {
             .iter()
             .filter(|slot| !rets.contains(slot))
             .map(|&slot| read(slot));
-        let accesses = inputs.chain(results).collect();
+        // What it writes of its scratch, it may also read.
+        let mut held: Vec<usize> = scratch.iter().map(|(slot, _)| *slot).collect();
+        held.sort_unstable();
+        held.dedup();
+        let accesses = inputs.chain(results).chain(held.into_iter().map(update)).collect();
         let kernel = kernel.clone();
         let operands = |slots: Vec<usize>, contracts: Vec<BufferContract>| -> Vec<Operand> {
             let pairs = slots.into_iter().zip(contracts);
@@ -321,8 +359,21 @@ impl Step {
                 certified,
                 args: operands(args, arg_contracts),
                 rets: operands(rets, ret_contracts),
+                scratch,
             },
         );
+        Ok(())
+    }
+
+    /// Fills `bytes` bytes of `value` from its byte `offset` on with zeros, as a kernel that adds into part of its
+    /// scratch may need.
+    pub fn zero_part(&mut self, value: Value, offset: u64, bytes: u64) -> Result<(), RuntimeError> {
+        let (_, slots) = self.operands(&[value])?;
+        let whole = self.slots[slots[0]].bytes;
+        if offset.checked_add(bytes).is_none_or(|end| end > whole) {
+            return Err(RuntimeError::Buffers(format!("{bytes} bytes from byte {offset} of {whole}")));
+        }
+        self.push(vec![update(slots[0])], Action::Fill { slot: slots[0], byte: 0, span: Some((offset, bytes)) });
         Ok(())
     }
 
@@ -334,6 +385,7 @@ impl Step {
             Action::Fill {
                 slot: slots[0],
                 byte: 0,
+                span: None,
             },
         );
         Ok(())
@@ -506,6 +558,7 @@ impl Step {
             let action = Action::Fill {
                 slot: counter,
                 byte: 0xff,
+                span: None,
             };
             step.push(vec![write(counter)], action);
             advance(step);

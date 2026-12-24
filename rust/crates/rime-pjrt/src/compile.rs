@@ -98,6 +98,7 @@ pub struct Step {
 pub enum Action {
     /// Computed by its definition.
     Define(Node),
+    /// It writes the kernels' results, and then their scratch.
     Launch(Arc<Kernel>),
     /// The one tensor it reads becomes the one it writes.
     Copy,
@@ -412,7 +413,7 @@ impl Placer<'_> {
             return Ok(());
         }
         let mut from = self.all(&reads);
-        let to = self.all(&writes);
+        let mut to = self.all(&writes);
         // Where a result is wanted that updates something else, that is there first.
         for (write, read) in updates {
             if from[read] != to[write] {
@@ -423,7 +424,13 @@ impl Placer<'_> {
         let action = match doing {
             Doing::Node(Node { op: Op::Reshape | Op::Bitcast, .. }) => Action::Copy,
             Doing::Node(node) => Action::Define(node),
-            Doing::Kernel(kernel) => Action::Launch(kernel),
+            Doing::Kernel(kernel) => {
+                // Its scratch, which only its launches use, comes after its results.
+                let scratch = kernel.scratch.iter().map(|bytes| Shape { element: Element::U8, dims: vec![*bytes] });
+                let scratch: Vec<Shape> = scratch.collect();
+                to.extend(scratch.iter().map(|shape| self.workspace(shape)));
+                Action::Launch(kernel)
+            }
             Doing::Loops(loops) => Action::Launch(self.kernel(Plain::Loops(*loops))?),
             Doing::Sort(sort) => Action::Launch(self.kernel(Plain::Sort(*sort))?),
             Doing::Exchange(what) | Doing::Agreed { what, .. } => {
