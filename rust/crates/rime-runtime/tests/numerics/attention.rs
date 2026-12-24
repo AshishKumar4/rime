@@ -1147,12 +1147,6 @@ fn decoding_reads_every_cache_on_the_forward() {
     let f32s = |stream: &mut Stream, dims: &[usize], values: &[f32]| gpu.from_host(stream, BufferDType::F32, &sizes(dims), values).unwrap();
     let i32s = |stream: &mut Stream, dims: &[usize], values: &[i32]| gpu.from_host(stream, BufferDType::S32, &sizes(dims), values).unwrap();
     for case in cases {
-        // nvgpu-lean's bundle-9150b615eddc decodes no `cp.async.mbarrier.arrive.noinc`, by which a row gather of pages
-        // under 8 keys completes on Hopper and Blackwell (run 51323106223): those cases run on silicon until it does.
-        let emulated = std::env::var_os("NVGPU_LEAN_GPU").is_some();
-        if emulated && case.pages.is_some_and(|pages| pages.size < 8) && matches!(target_sm, TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a) {
-            continue;
-        }
         let (t, d) = (case.queries, HEAD_DIM);
         let dv = if case.values_in_key { d / 2 } else { d };
         let call = Call { layout: AttentionLayout::Bshd, batch: B, heads: HQ, kv_heads: HKV, queries: t, keys: CAP, width: d, value_width: dv };
@@ -1501,23 +1495,29 @@ fn attention_takes_its_edges() {
         };
         let back_spec = AttentionCodegenSpec { mask: AttentionMask::Causal, ..surface_spec(target_sm, AttentionDirection::BackwardDkvDq, call, (back_surface, false), false) };
         let back = load(&gpu, &emit_attention_ptx(&back_spec).unwrap_or_else(|e| panic!("{what} backward: {e}")));
+        // A window wider than any sequence sees what the causal mask does, its turns from the same first tile of keys.
+        let wide_spec = AttentionCodegenSpec { mask: AttentionMask::SlidingWindow { window_size: u32::MAX }, ..back_spec.clone() };
+        let wide = load(&gpu, &emit_attention_ptx(&wide_spec).unwrap_or_else(|e| panic!("{what} widest window: {e}")));
         let q_prime_t = upload(&gpu, &mut stream, &call.dims(h, sq, d), &q_prime.iter().map(|x| *x as f32).collect::<Vec<_>>());
         let d_out = upload(&gpu, &mut stream, &call.dims(h, sq, dv), &cotangent);
         let lse_t = f32s(&mut stream, &[b, h, sq], &sums.iter().map(|x| *x as f32).collect::<Vec<_>>());
         let along_t = f32s(&mut stream, &[b, h, sq], &along.iter().map(|x| *x as f32).collect::<Vec<_>>());
         let mut runs = Vec::new();
-        for _ in 0..2 {
+        for kernel in [&back, &back, &wide] {
             let dq = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(h, sq, d)).unwrap();
             let dk = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(call.kv_heads, call.keys, d)).unwrap();
             let dvt = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(call.kv_heads, call.keys, dv)).unwrap();
             let (turns, ticket) = (zeros_i32(&mut stream, &[b, h, sq]), zeros_i32(&mut stream, &[1]));
             let tables = [f32s(&mut stream, &[table_rows, sq, half], &cos), f32s(&mut stream, &[table_rows, sq, half], &sin)];
             let back_args = [&q_prime_t, &k, &v, &d_out, &lse_t, &along_t, &dq, &turns, &ticket, &tables[0], &tables[1], &tables[0], &tables[1]];
-            stream.run(back.launch(&back_args, &[&dq, &dk, &dvt, &turns, &ticket], &[scale]).unwrap()).unwrap();
+            stream.run(kernel.launch(&back_args, &[&dq, &dk, &dvt, &turns, &ticket], &[scale]).unwrap()).unwrap();
             runs.push((values(&mut stream, &dq), values(&mut stream, &dk), values(&mut stream, &dvt)));
         }
         let (dq_got, dk_got, dv_got) = &runs[0];
-        assert!(runs[1].0.iter().zip(dq_got).all(|(a, b)| a.to_bits() == b.to_bits()), "{what}: a deterministic dQ differs between runs");
+        let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
+        assert!(same(&runs[1].0, dq_got), "{what}: a deterministic dQ differs between runs");
+        let (dq_wide, dk_wide, dv_wide) = &runs[2];
+        assert!(same(dq_wide, dq_got) && same(dk_wide, dk_got) && same(dv_wide, dv_got), "{what}: the widest window's gradients are not the causal's");
         assert_near(&format!("{what} dQ"), dq_got, &turned_back(&dq_turned, h), 0.02);
         assert_near(&format!("{what} dK"), dk_got, &turned_back(&dk_turned, call.kv_heads), 0.02);
         assert_near(&format!("{what} dV"), dv_got, &dv_ref, 0.02);

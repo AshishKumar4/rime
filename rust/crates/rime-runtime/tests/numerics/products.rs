@@ -308,6 +308,49 @@ fn a_product_of_few_rows_is_exact_whole_and_in_parts() {
     assert!(y.to_host::<f32>(&mut stream).unwrap() == expected, "in parts");
 }
 
+/// The decode products a server's steps run, for their cycles (`NVGPU_LEAN_TIMED=rime_gemv NVGPU_LEAN_VERBOSE=1`
+/// prints each launch's): 1 to 32 rows by bf16 matrices of 1024 to 151936 columns and 4096 depths, split as the planner
+/// derives, on the tensor cores, and for the measure of what they replace a row a block on the FMA lanes at the
+/// widths a decode step's projections have. The timing job runs it (`--ignored`).
+#[test]
+#[ignore]
+fn decode_products_for_their_cycles() {
+    let (gpu, mut stream, target_sm) = device();
+    let facts = rime_ptx::codegen::legalize::NvidiaTargetFacts::for_sm(target_sm).unwrap();
+    let k = 4096u64;
+    for n in [1024u64, 2048, 4096, 151936] {
+        let w = upload(&gpu, &mut stream, &[n, k], &vec![1; (n * k) as usize]);
+        for m in [1u64, 4, 16, 32] {
+            let x = upload(&gpu, &mut stream, &[m, k], &vec![1; (m * k) as usize]);
+            let lanes: &[u32] = if n <= 4096 && m <= 16 { &[0, 1] } else { &[0] };
+            for &rows in lanes {
+                let req = GemmPlanRequest {
+                    kind: GemmKernelKind::SplitKGemv,
+                    requested_tile_m: rows,
+                    persistent: false,
+                    ..dense(MmaDType::Bf16, [m, n, k])
+                };
+                let splits = rime_ptx::codegen::gemm::derive_gemm_plan(req, facts).unwrap().splits;
+                let spec = |kind| SplitKGemvSpec {
+                    target_sm,
+                    io_dtype: ReductionIoDType::Bf16,
+                    req: GemmPlanRequest { kind, requested_splits: splits, ..req },
+                    round_pre_act: false,
+                };
+                let product = emit_splitk_gemv_ptx(spec(GemmKernelKind::SplitKGemv)).unwrap();
+                eprintln!("decode product {m}x{n}x{k}: {} in {splits}", product.symbol);
+                if splits == 1 {
+                    run(&gpu, &mut stream, &product, &[&x, &w], [&[m, n]]);
+                } else {
+                    let [parts] = run(&gpu, &mut stream, &product, &[&x, &w], [&[m, u64::from(splits), n]]);
+                    let merge = emit_splitk_gemv_merge_ptx(spec(GemmKernelKind::SplitKGemvMerge)).unwrap();
+                    run(&gpu, &mut stream, &merge, &[&parts], [&[m, n]]);
+                }
+            }
+        }
+    }
+}
+
 /// Cross-entropy of the products as logits, by tiles of them and then of the tiles.
 #[test]
 fn cross_entropy_is_that_of_the_products() {

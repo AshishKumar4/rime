@@ -1297,14 +1297,19 @@ mod tests {
     fn a_diagonal_walk_at_a_training_shape_certifies_on_its_whole_grid() {
         // RG-LRU's carry over 4096-token rows of 2560 channels, forward and backward: each launch's scratch proven
         // on its grid whole by its addresses' affine form (`machine::affine`).
+        // Each walk certified on a thread of its own: the four take every core, not one after another.
         let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
-        for backward in [false, true] {
-            let mut grouped = spec(8, 4096, 2560, true);
-            grouped.gate_group = 128;
-            for each in [spec(8, 4096, 2560, true), grouped] {
-                let walk = emit_channel_walk_with_facts(each, b300, backward).unwrap();
-                assert_eq!(walk.launches.len(), 3, "{:?}", walk.layout);
+        let mut grouped = spec(8, 4096, 2560, true);
+        grouped.gate_group = 128;
+        std::thread::scope(|scope| {
+            for backward in [false, true] {
+                for each in [spec(8, 4096, 2560, true), grouped] {
+                    scope.spawn(move || {
+                        let walk = emit_channel_walk_with_facts(each, b300, backward).unwrap();
+                        assert_eq!(walk.launches.len(), 3, "{:?}", walk.layout);
+                    });
+                }
             }
-        }
+        });
     }
 }
