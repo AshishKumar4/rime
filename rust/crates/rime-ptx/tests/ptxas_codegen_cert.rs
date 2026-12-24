@@ -871,6 +871,20 @@ ptxas: &Path, version: Version) -> Report {
             };
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}_mla: {e}"));
             check_clean_cubin(&format!("{label}_mla"), &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+            // Values 400 wide: two parts of 208, the second from column 192.
+            let uneven = AttentionPlanRequest { value_dim: 400, ..prefill };
+            let plan = derive_attention_plan(uneven, facts).unwrap_or_else(|e| panic!("plan {label}_mla_400: {e:?}"));
+            let spec = AttentionCodegenSpec {
+                symbol: format!("rime_{label}_mla_400"),
+                block_q: plan.block_q,
+                block_kv: plan.block_kv,
+                value_dim: 400,
+                stages: plan.stages,
+                swizzle: plan.swizzle,
+                ..spec.clone()
+            };
+            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}_mla_400: {e}"));
+            check_clean_cubin(&format!("{label}_mla_400"), &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
             let decode = AttentionPlanRequest { kind: AttentionScheduleKind::DecodeSplitKv, seq_q: 2, seq_kv: 4096, page_size: 64, ..prefill };
             let plan = derive_attention_plan(decode, facts).unwrap_or_else(|e| panic!("plan {label}_mla_decode: {e:?}"));
             assert!(plan.uses_tensor_core, "{label}: MLA decodes on the forward");

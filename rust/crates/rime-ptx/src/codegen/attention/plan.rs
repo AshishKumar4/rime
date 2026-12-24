@@ -1141,10 +1141,24 @@ pub const fn value_parts(is_bwd: bool, value_dim: u32) -> u32 {
     }
 }
 
+/// The columns of each part of a forward's value head (`value_parts`): the whole head where one part holds it, else the
+/// parts' even share rounded up to whole 16 columns, the last part's first column moved back so that it ends with the
+/// head (`AttentionCodegenSpec::value_part_start`): at most 256 either way.
+pub const fn value_part(is_bwd: bool, value_dim: u32) -> u32 {
+    let parts = value_parts(is_bwd, value_dim);
+    if parts == 1 {
+        return value_dim;
+    }
+    let share = if value_dim.is_multiple_of(parts) { value_dim / parts } else { value_dim / parts + 1 };
+    (share + 15) / 16 * 16
+}
+
 /// Whether a forward reads its values from the tile of its keys, whose leading columns they are (`values_in_key`): the
 /// CTA's tile holds every key (`cta_div` 1) with no rows past them that the products read (`pv_k` the tile's keys), no
 /// cache of codes converts the values by scales of their own (`staged_key_bytes` 0), and each part of the values
-/// (`value_parts`) starts on a 128-byte atom of the keys' layout (`part_bytes` a part's row).
+/// (`value_part`) starts on a 128-byte atom of the keys' layout: a part's row (`part_bytes`) and the value head's
+/// (`value_bytes`, which the last part ends with) whole atoms.
+#[allow(clippy::too_many_arguments)]
 pub const fn values_share_keys(
     is_bwd: bool,
     values_in_key: bool,
@@ -1153,8 +1167,15 @@ pub const fn values_share_keys(
     block_kv: u32,
     pv_k: u32,
     part_bytes: u32,
+    value_bytes: u32,
 ) -> bool {
-    !is_bwd && values_in_key && staged_key_bytes == 0 && cta_div == 1 && pv_k == block_kv && part_bytes.is_multiple_of(128)
+    !is_bwd
+        && values_in_key
+        && staged_key_bytes == 0
+        && cta_div == 1
+        && pv_k == block_kv
+        && part_bytes.is_multiple_of(128)
+        && value_bytes.is_multiple_of(128)
 }
 
 /// Softmax warpgroups of a Blackwell forward: one for each 128 rows of queries a CTA holds (at most 256), all sharing its
@@ -1398,14 +1419,12 @@ const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, rows: u32) -> bool {
         if is_bwd && head_dim > 256 {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
-        // A part of the value head (`value_parts`, the whole backward) is the `N` of `P · V` (and the `K` of `dO · V^T`
+        // A part of the value head (`value_part`, the whole backward) is the `N` of `P · V` (and the `K` of `dO · V^T`
         // backward).
-        let parts = value_parts(is_bwd, value_dim);
-        let part = value_dim / parts;
-        if !value_dim.is_multiple_of(parts) || part < 16 || !part.is_multiple_of(16) || is_bwd && !value_dim.is_multiple_of(tc_k) {
+        if value_dim < 16 || !value_dim.is_multiple_of(16) || is_bwd && !value_dim.is_multiple_of(tc_k) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
-        if part > 256 {
+        if value_part(is_bwd, value_dim) > 256 {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
         Ok(())
@@ -1439,12 +1458,10 @@ const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, rows: u32) -> bool {
         if is_bwd && head_dim > 256 {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
-        let parts = value_parts(is_bwd, value_dim);
-        let part = value_dim / parts;
-        if !value_dim.is_multiple_of(parts) || part < 16 || !part.is_multiple_of(16) {
+        if value_dim < 16 || !value_dim.is_multiple_of(16) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
-        if part > 256 {
+        if value_part(is_bwd, value_dim) > 256 {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
         Ok(())
@@ -1639,7 +1656,7 @@ pub fn derive_prefill_resources(
     let local_kv = cfg.block_kv / cfg.cta_div;
     // A forward's CTA multiplies by one part of the values (`value_parts`), whose tile it reads from the keys' where they
     // hold it (`values_share_keys`).
-    let part = cfg.value_dim / value_parts(cfg.is_bwd, cfg.value_dim);
+    let part = value_part(cfg.is_bwd, cfg.value_dim);
     let is_blackwell_dc = matches!(cfg.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
     let is_hopper = matches!(cfg.family, NvidiaIsaFamily::HopperWgmmaTma);
     let pv_k = prefill_pv_k(is_blackwell_dc, cfg.is_bwd, cfg.dtype, cfg.block_kv)?;
@@ -1647,7 +1664,12 @@ pub fn derive_prefill_resources(
         Some(v) => v,
         None => return Err(AttentionPlanError::SmemBudgetExceeded),
     };
-    let shares = values_share_keys(cfg.is_bwd, cfg.values_in_key, cfg.staged_key_bytes, cfg.cta_div, cfg.block_kv, pv_k, part_bytes);
+    let value_bytes = match cfg.dtype.checked_tile_bytes(cfg.value_dim) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let shares =
+        values_share_keys(cfg.is_bwd, cfg.values_in_key, cfg.staged_key_bytes, cfg.cta_div, cfg.block_kv, pv_k, part_bytes, value_bytes);
     let local_dv = if shares { 0 } else { part / cfg.cta_div };
     let smem_bytes = compute_prefill_smem_for_cfg(cfg, local_q, local_kv, local_dv, pv_k)?;
     // `P` packs `32 / bits` elements a column.

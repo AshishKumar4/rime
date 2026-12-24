@@ -595,6 +595,10 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
         u64s.push("%rd_vpart_off".into());
         preds.push("%p_vpart0".into());
     }
+    if spec.value_parts_overlap() {
+        b32s.extend(["%r_vpart_keep", "%r_vkeep_at"].map(String::from));
+        preds.push("%p_vkeep".into());
+    }
     if spec.narrow_output() {
         // The output's pairs in the queries' type (`emit_output_values`).
         b32s.extend((0..8).map(|i| format!("%r_o_pk{i}")));
@@ -745,8 +749,9 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
 
 /// Emits `%r_bid_bh`, `%r_bid_kv`, `%r_batch`, `%r_q_head` and `%r_kv_head` of a forward CTA, `%r_split` where the
 /// call splits its keys, and where it splits its value head (`AttentionCodegenSpec::value_parts`) its part `%r_vpart`,
-/// that part's first column `%r_vpart_col` and whether it is the first (`%p_vpart0`, which alone writes what every part
-/// shares: the LSE and `Q'`). The grid is `(query tiles, BH, splits * parts)` for `[BH, S, D]` and `(query tiles, B,
+/// that part's first column `%r_vpart_col` (the last's moved back to end with the head, the columns before `%r_vpart_keep`
+/// the part before's, where the parts overlap) and whether it is the first (`%p_vpart0`, which alone writes what every
+/// part shares: the LSE and `Q'`). The grid is `(query tiles, BH, splits * parts)` for `[BH, S, D]` and `(query tiles, B,
 /// Hq * splits * parts)` for `[B, S, H, D]`, the part the fastest of the third axis after the heads; a tile of packed
 /// heads (`AttentionCodegenSpec::packed_heads`) is one group of a key head's query heads, over `(query tiles * groups, B,
 /// Hkv * splits * parts)`, `%r_q_head` its first and `%r_q_row_base` (which the caller set from `%ctaid.x`) its first
@@ -763,6 +768,12 @@ pub(super) fn emit_forward_heads(body: &mut Vec<String>, spec: &AttentionCodegen
             format!("mul.lo.u32 %r_vpart_col, %r_vpart, {};", spec.value_part()),
             "setp.eq.u32 %p_vpart0, %r_vpart, 0;".into(),
         ]);
+        if spec.value_parts_overlap() {
+            body.extend([
+                "mov.u32 %r_vpart_keep, %r_vpart_col;".into(),
+                format!("min.u32 %r_vpart_col, %r_vpart_col, {};", spec.value_dim - spec.value_part()),
+            ]);
+        }
         if splits > 1 {
             body.push(format!("div.u32 %r_split, %r_zrest, {parts};"));
         }

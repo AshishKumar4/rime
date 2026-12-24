@@ -1171,22 +1171,29 @@ fn attention_takes_its_whole_surface() {
     }
 }
 
-/// Absorbed MLA on the forward: 16 query heads over one head of keys 576 wide whose leading 512 columns are the values,
-/// causal, as the planner tiles it: each CTA multiplies the whole scores by a part of 256 of the values (`value_parts`),
-/// which it reads from its keys' tile.
+/// Absorbed MLA on the forward: 16 query heads over one head of keys 576 wide whose leading columns are the values,
+/// causal, as the planner tiles it: each CTA multiplies the whole scores by a part of the values (`value_part`), from
+/// its keys' tile where the parts start on its atoms.
 #[test]
 fn attention_takes_mla_heads() {
+    // DeepSeek's 576 and 512, two parts of 256; and values 400 wide, whose second part of 208 starts at 192 and leaves the
+    // first's 16 columns.
+    for (d, dv) in [(576, 512), (576, 400)] {
+        mla_heads(d, dv);
+    }
+}
+
+/// An MLA forward of heads `d` wide over the keys' leading `dv` columns as values.
+fn mla_heads(d: usize, dv: usize) {
     const SEQ: usize = 80;
     const HQ: usize = 16;
-    const D: usize = 576;
-    const DV: usize = 512;
     let (gpu, mut stream, target) = device();
     let facts = NvidiaTargetFacts::for_sm(target).unwrap();
     let req = AttentionPlanRequest {
         seq_kv: SEQ as u32,
         num_kv_heads: 1,
-        head_dim: D as u32,
-        value_dim: DV as u32,
+        head_dim: d as u32,
+        value_dim: dv as u32,
         mask: AttentionMask::Causal,
         values_in_key: true,
         ..request(AttentionScheduleKind::PrefillForward, SEQ, HQ)
@@ -1201,8 +1208,8 @@ fn attention_takes_mla_heads() {
             dtype: MmaDType::Bf16,
             block_q: plan.block_q,
             block_kv: plan.block_kv,
-            head_dim: D as u32,
-            value_dim: DV as u32,
+            head_dim: d as u32,
+            value_dim: dv as u32,
             stages: plan.stages,
             cluster_ctas: 1,
             allow_nonportable_cluster: false,
@@ -1219,34 +1226,34 @@ fn attention_takes_mla_heads() {
         .unwrap(),
     );
     // `[1, S, Hq, D]` queries and `[1, S, 1, D]` keys, in multiples of 1/32.
-    let q: Vec<f32> = filled(SEQ * HQ * D, 3).iter().map(|x| x / 4.0).collect();
-    let k: Vec<f32> = filled(SEQ * D, 9).iter().map(|x| x / 4.0).collect();
+    let q: Vec<f32> = filled(SEQ * HQ * d, 3).iter().map(|x| x / 4.0).collect();
+    let k: Vec<f32> = filled(SEQ * d, 9).iter().map(|x| x / 4.0).collect();
     let (qw, kw) = (wide(&q), wide(&k));
-    let scale = scale_of(D);
-    let mut want_out = vec![0.0; SEQ * HQ * DV];
+    let scale = scale_of(d);
+    let mut want_out = vec![0.0; SEQ * HQ * dv];
     let mut want_sums = vec![0.0; HQ * SEQ];
     for t in 0..SEQ {
         for h in 0..HQ {
-            let row = &qw[(t * HQ + h) * D..][..D];
-            let logits: Vec<f64> = (0..=t).map(|j| row.iter().zip(&kw[j * D..][..D]).map(|(a, b)| a * b).sum::<f64>() * scale).collect();
+            let row = &qw[(t * HQ + h) * d..][..d];
+            let logits: Vec<f64> = (0..=t).map(|j| row.iter().zip(&kw[j * d..][..d]).map(|(a, b)| a * b).sum::<f64>() * scale).collect();
             let peak = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             let weights: Vec<f64> = logits.iter().map(|logit| (logit - peak).exp()).collect();
             let total: f64 = weights.iter().sum();
             want_sums[h * SEQ + t] = (peak + total.ln()) * std::f64::consts::LOG2_E;
-            let out = &mut want_out[(t * HQ + h) * DV..][..DV];
+            let out = &mut want_out[(t * HQ + h) * dv..][..dv];
             for (j, weight) in weights.iter().enumerate() {
-                out.iter_mut().zip(&kw[j * D..][..DV]).for_each(|(o, v)| *o += weight / total * v);
+                out.iter_mut().zip(&kw[j * d..][..dv]).for_each(|(o, v)| *o += weight / total * v);
             }
         }
     }
-    let q = upload(&gpu, &mut stream, &sizes(&[1, SEQ, HQ, D]), &q);
-    let k = upload(&gpu, &mut stream, &sizes(&[1, SEQ, 1, D]), &k);
-    let output = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[1, SEQ, HQ, DV])).unwrap();
+    let q = upload(&gpu, &mut stream, &sizes(&[1, SEQ, HQ, d]), &q);
+    let k = upload(&gpu, &mut stream, &sizes(&[1, SEQ, 1, d]), &k);
+    let output = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[1, SEQ, HQ, dv])).unwrap();
     let [sums, tail] = [(); 2].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[1, HQ, SEQ])).unwrap());
     let scale_log2e = Scalar::F32((scale * std::f64::consts::LOG2_E) as f32);
     stream.run(kernel.launch(&[&q, &k], &[&output, &sums, &tail], &[scale_log2e]).unwrap()).unwrap();
-    assert_near("MLA outputs", &values(&mut stream, &output), &want_out, 0.01);
-    assert_near("MLA sums", &values(&mut stream, &sums), &want_sums, 1e-4);
+    assert_near(&format!("MLA {d}/{dv} outputs"), &values(&mut stream, &output), &want_out, 0.01);
+    assert_near(&format!("MLA {d}/{dv} sums"), &values(&mut stream, &sums), &want_sums, 1e-4);
 }
 
 /// A server's decode on the forward, over each cache it keeps: two batch rows of 16 query heads over 2 of keys (a tile

@@ -35,7 +35,7 @@ pub use plan::{
     decode_merge_smem_bytes, decode_packed_heads, decode_pages_line_up, decode_runs_on_forward,
     derive_decode_gqa_group_tile, derive_decode_kv_splits, derive_prefill_resources, derive_vector_decode_plan,
     validate_paged_kv_alignment,
-    validate_prefill_tiles, value_parts, values_share_keys, walks_one_key_tile,
+    validate_prefill_tiles, value_part, value_parts, values_share_keys, walks_one_key_tile,
 };
 pub use qsa::{
     QsaAttentionSpec, emit_qsa_attention_bwd_ptx, emit_qsa_attention_bwd_ptx_with_facts,
@@ -303,9 +303,15 @@ impl AttentionCodegenSpec {
         value_parts(self.direction == AttentionDirection::BackwardDkvDq, self.value_dim)
     }
 
-    /// The columns of the value head that a CTA multiplies by: its part's.
+    /// The columns of the value head that a CTA multiplies by: its part's (`plan::value_part`).
     pub(super) fn value_part(&self) -> u32 {
-        self.value_dim / self.value_parts()
+        value_part(self.direction == AttentionDirection::BackwardDkvDq, self.value_dim)
+    }
+
+    /// Whether the last part of the value head starts before the others' end, so that it ends with the head: its first
+    /// columns, which the part before writes, it multiplies but leaves (`%r_vpart_keep`, `surface::emit_forward_heads`).
+    pub(super) fn value_parts_overlap(&self) -> bool {
+        self.value_parts() * self.value_part() != self.value_dim
     }
 
     /// Whether the forward reads its values from the keys' tile, of which they are the leading columns
@@ -319,8 +325,9 @@ impl AttentionCodegenSpec {
             self.block_kv
         };
         let part_bytes = self.dtype.checked_tile_bytes(self.value_part()).unwrap_or(0);
+        let value_bytes = self.dtype.checked_tile_bytes(self.value_dim).unwrap_or(0);
         let staged = self.surface.staged_key_bytes(self.head_dim, self.value_dim);
-        values_share_keys(!forward, self.surface.values_in_key, staged, cta_div, self.block_kv, pv_k, part_bytes)
+        values_share_keys(!forward, self.surface.values_in_key, staged, cta_div, self.block_kv, pv_k, part_bytes, value_bytes)
     }
 
     /// The heads a forward's grid counts in its third axis, beside the splits of the keys: `[B, S, H, D]`'s query heads,
@@ -1934,6 +1941,23 @@ fn emit_output_row_address(body: &mut Vec<String>, spec: &AttentionCodegenSpec, 
 /// where the output is narrow (`narrow_output`). A gated output stores them before its gate where the forward keeps them
 /// (`%rd_ou_row`), then gated (`surface::emit_gate_values`).
 fn emit_output_values(body: &mut Vec<String>, spec: &AttentionCodegenSpec, row: &str, (col_reg, col): (Option<&str>, u32), regs: &[String], pred: &str) {
+    // The last part of an overlapping value head leaves the columns the part before writes (`value_parts_overlap`): a
+    // call's columns lie in one group of 16, which the parts' first columns are multiples of.
+    let kept;
+    let pred = if spec.value_parts_overlap() {
+        body.push(format!("add.u32 %r_vkeep_at, %r_vpart_col, {};", col_reg.unwrap_or("0")));
+        if col > 0 {
+            body.push(format!("add.u32 %r_vkeep_at, %r_vkeep_at, {col};"));
+        }
+        body.push("setp.ge.u32 %p_vkeep, %r_vkeep_at, %r_vpart_keep;".into());
+        if let Some(guard) = pred.trim().strip_prefix('@') {
+            body.push(format!("and.pred %p_vkeep, %p_vkeep, {guard};"));
+        }
+        kept = "@%p_vkeep ".to_string();
+        kept.as_str()
+    } else {
+        pred
+    };
     let elem = if spec.narrow_output() { spec.dtype.checked_tile_bytes(1).unwrap_or(2) } else { 4 };
     let store = |body: &mut Vec<String>, row: &str| {
         let addr = match col_reg {
