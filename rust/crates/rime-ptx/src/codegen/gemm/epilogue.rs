@@ -1036,12 +1036,7 @@ pub enum TileRowSource<'a> {
     },
 }
 
-pub(crate) fn emit_resolve_tile_row(
-    body: &mut Vec<String>,
-    row_src: TileRowSource<'_>,
-    lr_reg: &str,
-    pfx_lbl: &str,
-) {
+pub(crate) fn emit_resolve_tile_row(body: &mut Vec<String>, row_src: TileRowSource<'_>, lr_reg: &str) {
     match row_src {
         TileRowSource::Direct { base_row, row_lim } => {
             body.push(format!("add.u32 {lr_reg}, {base_row}, {lr_reg};"));
@@ -1058,16 +1053,17 @@ pub(crate) fn emit_resolve_tile_row(
             body.push(format!("add.u32 {lr_reg}, {base_row}, {lr_reg};"));
             body.push(format!("setp.lt.u32 %p_r_in, {lr_reg}, {row_lim};"));
             body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
+            // The table's entry loaded under the row's predicate, no branch around it: a tile's rows' loads, each
+            // its own piece's, issue together rather than each after the last's (row 20047: a gathered decode's
+            // copies waited for sixteen loads in turn a step).
             body.push("mov.u32 %r_src_row, 0;".into());
-            body.push(format!("@!%p_r_in bra {pfx_lbl}_G;"));
             body.push(format!("mul.wide.u32 %rd_ep_off, {lr_reg}, 4;"));
             body.push(format!("add.u64 %rd_ep_ptr, {gather_ptr}, %rd_ep_off;"));
-            body.push("ld.global.u32 %r_src_row, [%rd_ep_ptr];".into());
+            body.push("@%p_r_in ld.global.u32 %r_src_row, [%rd_ep_ptr];".into());
             body.push("setp.lt.u32 %p_k_in, %r_src_row, 0x80000000;".into());
             body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
             body.push(format!("setp.lt.u32 %p_k_in, %r_src_row, {m_src};"));
             body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
-            body.push(format!("{pfx_lbl}_G:"));
             body.push(format!("selp.u32 {lr_reg}, %r_src_row, 0, %p_r_in;"));
         }
         TileRowSource::SwigluHalves {
@@ -1200,8 +1196,12 @@ pub(crate) fn emit_stage_rows(
             } else {
                 body.push(format!("add.u32 %r_off, %r_t16, {off_bytes};"));
             }
-            body.push(format!("setp.lt.u32 %p_v, %r_off, {total_bytes};"));
-            body.push(format!("@!%p_v bra L_{path}_{tag}_{v};"));
+            // Every thread's pieces within the tile where it is whole rounds of them: no branch between the pieces'
+            // copies, whose loads then issue together.
+            if !total_bytes.is_multiple_of(vec_stride) {
+                body.push(format!("setp.lt.u32 %p_v, %r_off, {total_bytes};"));
+                body.push(format!("@!%p_v bra L_{path}_{tag}_{v};"));
+            }
             body.push(format!("div.u32 %r_lr, %r_off, {row_bytes};"));
             body.push(format!("rem.u32 %r_lc, %r_off, {row_bytes};"));
             if let StageLayout::Swizzled { mask } = layout {
@@ -1234,7 +1234,7 @@ pub(crate) fn emit_stage_rows(
             }
             body.push(format!("add.u32 %r_lc, %r_lc, {k_off};"));
             body.push(format!("setp.lt.u32 %p_k_in, %r_lc, {k_bytes};"));
-            emit_resolve_tile_row(body, row_src, "%r_lr", &format!("L_{path}R_{tag}_{v}"));
+            emit_resolve_tile_row(body, row_src, "%r_lr");
             if layout == StageLayout::Rows {
                 if smem_off == 0 {
                     body.push(format!("add.u32 %r_dst, {sbase}, %r_off;"));
@@ -1441,7 +1441,7 @@ pub fn emit_stage_kn_b_tile_to_smem(
     }
     body.push(format!("add.u32 %r_lc, %r_lc, {k_start_reg};"));
     body.push(format!("setp.lt.u32 %p_k_in, %r_lc, {k_reg};"));
-    emit_resolve_tile_row(body, row_src, "%r_lr", &format!("L_KNR_{tag}"));
+    emit_resolve_tile_row(body, row_src, "%r_lr");
     body.push("mov.u32 %r_cvt, 0;".into());
     body.push("mov.u16 %uh0, 0;".into());
     body.push(format!("@!%p_r_in bra L_KNS_{tag};"));

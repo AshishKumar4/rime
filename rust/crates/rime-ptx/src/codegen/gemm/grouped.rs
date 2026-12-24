@@ -2837,7 +2837,7 @@ fn build_gmm_weight_only_mxfp8(
                 body.push(format!("mov.u32 %r_kblk, {pk};"));
             }
             body.push("setp.lt.u32 %p_k_in, %r_kblk, %r_kblks;".into());
-            emit_resolve_tile_row(body, b_src, "%r_lr", &format!("L_WMR_{itag}"));
+            emit_resolve_tile_row(body, b_src, "%r_lr");
             body.push("mov.u32 %r_cvt, 127;".into());
             body.push(format!("@!%p_r_in bra L_WMST_{itag};"));
             body.push("mul.wide.u32 %rd_ep_off, %r_lr, %r_kblks;".into());
