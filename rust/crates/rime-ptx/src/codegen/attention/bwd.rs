@@ -1808,6 +1808,9 @@ fn emit_two_row_fragment_store_smem(
     if grid.cols > 1 {
         body.push(format!("mad.lo.u32 %r_col_b, %r_wcol, {}, %r_col_b;", part * 2));
     }
+    // A column group's offset is a thread's, past the atoms a static column splits: where the tile's rows take several,
+    // each column's atom comes of the column at run time, as the products' loads take it (`emit_mma_sync_gemm`).
+    let split_atoms = grid.cols > 1 && uses_tma && atom_bytes > 0 && atom_bytes < row_bytes;
     for g in 0..s_groups {
         let byte_col = g * 16; // 8 BF16/F16 elems = 16 bytes
         let r0 = g * 4;
@@ -1816,20 +1819,37 @@ fn emit_two_row_fragment_store_smem(
             ("%r_local_q1", r0 + 2, r0 + 3),
         ] {
             body.push(format!("{pack_op} %r_pack, {val_prefix}{hi}, {val_prefix}{lo};"));
-            emit_smem_ld_addr(
-                body,
-                "%r_p_off",
-                dst_base_reg,
-                row_reg,
-                "%r_col_b",
-                rows,
-                row_bytes,
-                atom_bytes,
-                byte_col,
-                uses_tma,
-                swizzle,
-                "%r_swz",
-            );
+            if split_atoms {
+                body.push(format!("add.u32 %r_fs_col, %r_col_b, {byte_col};"));
+                if atom_bytes.is_power_of_two() {
+                    body.extend([
+                        format!("shr.u32 %r_fs_atom, %r_fs_col, {};", atom_bytes.trailing_zeros()),
+                        format!("and.b32 %r_fs_col, %r_fs_col, {};", atom_bytes - 1),
+                    ]);
+                } else {
+                    body.extend([
+                        format!("div.u32 %r_fs_atom, %r_fs_col, {atom_bytes};"),
+                        format!("rem.u32 %r_fs_col, %r_fs_col, {atom_bytes};"),
+                    ]);
+                }
+                emit_smem_ld_addr(body, "%r_p_off", dst_base_reg, row_reg, "%r_fs_col", rows, row_bytes, atom_bytes, 0, uses_tma, swizzle, "%r_swz");
+                body.push(format!("mad.lo.u32 %r_p_off, %r_fs_atom, {}, %r_p_off;", rows * atom_bytes));
+            } else {
+                emit_smem_ld_addr(
+                    body,
+                    "%r_p_off",
+                    dst_base_reg,
+                    row_reg,
+                    "%r_col_b",
+                    rows,
+                    row_bytes,
+                    atom_bytes,
+                    byte_col,
+                    uses_tma,
+                    swizzle,
+                    "%r_swz",
+                );
+            }
             body.push("st.shared.b32 [%r_p_off], %r_pack;".into());
         }
     }
@@ -1961,15 +1981,19 @@ fn emit_two_row_bwd_p_and_ds_stage(
     }
     // A deterministic call adds them in its turn, with `dQ` (`emit_two_row_bias_rows`).
     if rows && !spec.surface.deterministic {
-        emit_two_row_bias_rows(body, spec);
+        emit_two_row_bias_rows(body, spec, grid, "%r_ds_addr", "BWD");
     }
     // A delta call adds each row's part of `D` into it (`ptr_dq`), from the row's leading lane.
     if spec.surface.delta {
         emit_turn_wait(body, spec, "TD");
         body.push("setp.eq.u32 %p_dlead, %r_col_lane, 0;".into());
+        for slot in ["0", "1"] {
+            surface::emit_lane_sum(body, &format!("%f_dsum{slot}"), &[1, 2]);
+        }
+        // `P`'s tile, which a delta call stores none of, holds the column groups' parts.
+        emit_ordered_rows(body, spec, grid, "%r_p_addr", ["%f_dsum0", "%f_dsum1"], "%p_dlead", "TD");
         for (slot, q_tok) in [("0", "%r_q_tok"), ("1", "%r_q_tok1")] {
             let sum = format!("%f_dsum{slot}");
-            surface::emit_lane_sum(body, &sum, &[1, 2]);
             body.extend([
                 format!("setp.lt.u32 %p_dvalid, {q_tok}, %r_seq_q;"),
                 "and.pred %p_dvalid, %p_dvalid, %p_dlead;".into(),
@@ -2399,7 +2423,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         emit_ordered_columns(body, spec, grid, "%r_ds_addr", grid.cols > 1, "HP");
         emit_turn_wait(body, spec, "HP");
         if spec.surface.deterministic {
-            emit_two_row_bias_rows(body, spec);
+            emit_two_row_bias_rows(body, spec, grid, "%r_ds_addr", "HP");
         }
         grid.emit_parts(body, &d_parts, "HP_DQW", |body, first, len| {
             emit_two_row_matrix_write(
@@ -2605,8 +2629,12 @@ impl WarpGrid {
 
 /// The registers of a warp grid's place (`WarpGrid::emit`), its parts' branches and a two-row stage's first key
 /// (`emit_two_row_bwd_p_and_ds_stage`).
-fn grid_registers() -> [PtxRegDecl; 2] {
-    [PtxRegDecl::named(PtxType::U32, &["%r_wrow", "%r_wcol", "%r_kv_w"]), PtxRegDecl::named(PtxType::Pred, &["%p_part"])]
+fn grid_registers() -> [PtxRegDecl; 3] {
+    [
+        PtxRegDecl::named(PtxType::U32, &["%r_wrow", "%r_wcol", "%r_kv_w", "%r_fs_col", "%r_fs_atom", "%r_or_at", "%r_or_row"]),
+        PtxRegDecl::named(PtxType::Pred, &["%p_part", "%p_or_first"]),
+        PtxRegDecl::named(PtxType::F32, &["%f_or_t"]),
+    ]
 }
 
 /// The `ldmatrix` lane offsets every `emit_mma_sync_gemm` reads, from `%r_lane` and the warp's row `%r_wrow`.
@@ -3134,7 +3162,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         emit_ordered_columns(body, spec, grid, "%r_ds_addr", true, "MS");
         emit_turn_wait(body, spec, "MS");
         if spec.surface.deterministic {
-            emit_two_row_bias_rows(body, spec);
+            emit_two_row_bias_rows(body, spec, grid, "%r_ds_addr", "MS");
         }
         grid.emit_parts(body, &d_parts, "MS_DQW", |body, first, len| {
             emit_two_row_matrix_write(
@@ -3681,15 +3709,62 @@ fn emit_ordered_row_columns(body: &mut Vec<String>, spec: &AttentionCodegenSpec,
 
 /// Emits the adds of a separable bias's query terms of the two rows a thread's lanes share (`%f_grow0`, `%f_grow1`) into its
 /// gradient, from each row's leading lane; a deterministic call runs it in its turn, so that the key tiles add in order.
-fn emit_two_row_bias_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+fn emit_two_row_bias_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec, grid: WarpGrid, scratch: &str, tag: &str) {
     if !surface::bias_sums_rows(spec) {
         return;
     }
-    for (slot, q_tok) in [("0", "%r_q_tok"), ("1", "%r_q_tok1")] {
-        let sum = format!("%f_grow{slot}");
-        surface::emit_lane_sum(body, &sum, &[1, 2]);
-        surface::emit_bias_grad_row(body, slot, q_tok, &sum, "%p_lead_row");
+    for slot in ["0", "1"] {
+        surface::emit_lane_sum(body, &format!("%f_grow{slot}"), &[1, 2]);
     }
+    emit_ordered_rows(body, spec, grid, scratch, ["%f_grow0", "%f_grow1"], "%p_lead_row", tag);
+    for (slot, q_tok) in [("0", "%r_q_tok"), ("1", "%r_q_tok1")] {
+        surface::emit_bias_grad_row(body, slot, q_tok, &format!("%f_grow{slot}"), "%p_lead_row");
+    }
+}
+
+/// Leaves a deterministic call's sums of its thread's two rows (`sums`, a warp's part of the keys' in the lane that leads
+/// the row, `lead`) in column group 0's leads, the column groups' parts added in their order through `scratch` (a word a
+/// row of each column group), and keeps `lead` there alone: the other axis of `emit_ordered_columns`. A call that is not
+/// deterministic, or of one column group, adds each warp's part as it is.
+fn emit_ordered_rows(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    grid: WarpGrid,
+    scratch: &str,
+    sums: [&str; 2],
+    lead: &str,
+    tag: &str,
+) {
+    if !spec.surface.deterministic || grid.cols == 1 {
+        return;
+    }
+    // The second row of a thread lies 8 rows on (`%r_local_q1`); the scratch is the CTA's once its products are done with
+    // it.
+    let stride = 4 * spec.block_q;
+    body.extend([
+        "bar.sync 0;".into(),
+        "shl.b32 %r_or_row, %r_local_q, 2;".into(),
+        format!("mad.lo.u32 %r_or_at, %r_wcol, {stride}, {scratch};"),
+        "add.u32 %r_or_at, %r_or_at, %r_or_row;".into(),
+        format!("@{lead} st.shared.f32 [%r_or_at], {};", sums[0]),
+        format!("@{lead} st.shared.f32 [%r_or_at + 32], {};", sums[1]),
+        "bar.sync 0;".into(),
+        "setp.eq.u32 %p_or_first, %r_wcol, 0;".into(),
+        format!("and.pred {lead}, {lead}, %p_or_first;"),
+        format!("@!{lead} bra L_ORDERED_ROWS_{tag};"),
+        format!("add.u32 %r_or_at, %r_or_row, {scratch};"),
+    ]);
+    for (k, sum) in sums.iter().enumerate() {
+        body.push(format!("ld.shared.f32 {sum}, [%r_or_at + {}];", 32 * k));
+        for c in 1..grid.cols {
+            body.extend([
+                format!("ld.shared.f32 %f_or_t, [%r_or_at + {}];", c * stride + 32 * k as u32),
+                format!("add.f32 {sum}, {sum}, %f_or_t;"),
+            ]);
+        }
+    }
+    // The scratch is the next products' once every row is read.
+    body.extend([format!("L_ORDERED_ROWS_{tag}:"), "bar.sync 0;".into()]);
 }
 
 /// Emits a gated delta call's rows for its thread's query `%r_tok` (`emit_delta_gate_chunk`): the gate's (`%rd_gate_row`),

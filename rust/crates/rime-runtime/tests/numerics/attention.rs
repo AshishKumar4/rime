@@ -662,13 +662,42 @@ fn surface_spec(
     pair: bool,
 ) -> AttentionCodegenSpec {
     let family = NvidiaTargetFacts::for_sm(target_sm).unwrap().family;
-    // Heads wider than 128 take a backward's tiles of 32 rows with `mma.sync`, four column groups of warps taking each
-    // gradient's columns in parts, two stages of them in an A100's 164 KiB.
+    // Heads wider than 128 take a backward's tiles as the planner has them with `mma.sync`: 32 rows, four column groups of
+    // warps taking each gradient's columns in parts, as many stages as shared memory holds.
     let quarter_rows = call.width.max(call.value_width) > 128 && !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma);
+    let wide_plan = || {
+        let request = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillBackward,
+            dtype: MmaDType::Bf16,
+            batch: call.batch as u32,
+            seq_q: call.queries as u32,
+            seq_kv: call.keys as u32,
+            num_q_heads: call.heads as u32,
+            num_kv_heads: call.kv_heads as u32,
+            head_dim: call.width as u32,
+            value_dim: call.value_width as u32,
+            page_size: 0,
+            mask: AttentionMask::Full,
+            softcap,
+            has_sinks: false,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: false,
+            requested_block_q: 0,
+            requested_block_kv: 0,
+            requested_stages: 0,
+            requested_splits: 0,
+            keeps_probabilities: false,
+            staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
+        };
+        let plan = derive_attention_plan(request, NvidiaTargetFacts::for_sm(target_sm).unwrap()).unwrap();
+        [plan.block_q, plan.block_kv, 1, plan.stages]
+    };
     let [block_q, block_kv, cluster_ctas, stages] = match (target_sm, direction) {
         (TargetSm::Sm100a | TargetSm::Sm103a, AttentionDirection::Forward) if pair => [256, 128, 2, 2],
         (TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm90a, AttentionDirection::Forward) => [128, 64, 1, 2],
-        (_, AttentionDirection::BackwardDkvDq) if quarter_rows => [32, 32, 1, 2],
+        (_, AttentionDirection::BackwardDkvDq) if quarter_rows => wide_plan(),
         _ => [64, 64, 1, 2],
     };
     AttentionCodegenSpec {
