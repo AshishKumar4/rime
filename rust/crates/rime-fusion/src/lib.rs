@@ -103,13 +103,12 @@ pub fn rewrite_graph(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{BinaryOp, DotDims, Dtype, Op, ReduceKind, ScalarConst, Shape, UnaryOp};
+    use crate::ir::{AttrVal, BinaryOp, DotDims, Dtype, Op, ReduceKind, ScalarConst, Shape, UnaryOp};
     use rime_facts::TargetSm;
     use rime_ptx::codegen::hooks::Program;
-    use rime_ptx::codegen::legalize::target_facts;
 
     fn sm103_facts() -> NvidiaTargetFacts {
-        target_facts(TargetSm::Sm103a).expect("sm_103a target facts")
+        NvidiaTargetFacts::for_sm(TargetSm::Sm103a).expect("sm_103a target facts")
     }
 
     #[test]
