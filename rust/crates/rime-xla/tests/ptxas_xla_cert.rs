@@ -9,7 +9,8 @@
 #![cfg(not(miri))]
 
 use std::path::Path;
-use std::slice;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{slice, thread};
 
 use rime_ptx::ptxas::{
     fingerprint_ptxas, ptxas_scratch_dir, ptxas_supports_target,
@@ -4148,14 +4149,23 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
         },
     ];
 
-    let mut failures = Vec::new();
-    for case in &cases {
-        let sm = case.target.to_target_sm().expect("valid TargetSm");
-        if !ptxas_supports_target(fp.version, sm) {
-            continue;
+    // Each core takes the next case.
+    let next = AtomicUsize::new(0);
+    let certify = || {
+        let mut failures = Vec::new();
+        while let Some(case) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let sm = case.target.to_target_sm().expect("valid TargetSm");
+            if ptxas_supports_target(fp.version, sm) {
+                certify_case(case, &ptxas, &scratch, &mut failures);
+            }
         }
-        certify_case(case, &ptxas, &scratch, &mut failures);
-    }
+        failures
+    };
+    let failures: Vec<String> = thread::scope(|scope| {
+        let cores = thread::available_parallelism().expect("the cores");
+        let running: Vec<_> = (0..cores.get()).map(|_| scope.spawn(certify)).collect();
+        running.into_iter().flat_map(|core| core.join().expect("a core's cases")).collect()
+    });
     assert!(
         failures.is_empty(),
         "rime-xla C ABI ptxas certification failed ({} / {} cases):\n{}",

@@ -1257,6 +1257,7 @@ mod tests {
             keeps_probabilities: false,
             staged_key_bytes: 0,
             values_in_key: false,
+            makes: crate::codegen::attention::GRADIENTS_MADE,
         }
     }
 

@@ -29,7 +29,7 @@ use rime_ptx::codegen::abi::{
 };
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionSurface, Bias, Dropout,
-    Carried, Gate, GateAct, KeyCache, KeySpans, Pages, QueryPrologue, Rope, RopePullback, Sinks, AttentionPlanRequest,
+    Carried, Gate, GateAct, KeyCache, KeySpans, Pages, QueryPrologue, Rope, RopePullback, Sinks, AttentionPlanRequest, BackwardMakes, GRADIENTS_MADE,
     AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec, Rounds,
     derive_attention_plan, emit_attention_ptx, emit_flash_decode_direct_ptx,
     DecodeMergeSpec, emit_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
@@ -2476,6 +2476,8 @@ fn parse_attention_mask_str(mask: &str, window_size: u32) -> PyResult<AttentionM
     requested_splits=0,
     keeps_probabilities=false,
     values_in_key=false,
+    dq_only=false,
+    delta_form=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_plan_attention_launch<'py>(
@@ -2504,9 +2506,19 @@ fn codegen_plan_attention_launch<'py>(
     requested_splits: u32,
     keeps_probabilities: bool,
     values_in_key: bool,
+    dq_only: bool,
+    delta_form: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let sm = parse_target_sm(target_sm)?;
     let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
+    // What a backward makes (`BackwardMakes`): a delta call's `D` alone where it names its form, else the queries'
+    // gradient alone or every gradient.
+    let makes = match delta_form {
+        None => BackwardMakes { key_grads: !dq_only, query_grads: true, delta_of_output: false },
+        Some("products") => BackwardMakes { key_grads: false, query_grads: false, delta_of_output: false },
+        Some("output") => BackwardMakes { key_grads: false, query_grads: false, delta_of_output: true },
+        Some(other) => return Err(val_err(format!("unknown attention delta_form {other:?}"))),
+    };
     let req = AttentionPlanRequest {
         kind: parse_attention_schedule_kind(kind)?,
         dtype: parse_mma_dtype(dtype)?,
@@ -2531,6 +2543,7 @@ fn codegen_plan_attention_launch<'py>(
         keeps_probabilities,
         staged_key_bytes: 0,
         values_in_key,
+        makes,
     };
     let plan =
         derive_attention_plan(req, facts).map_err(|err| val_err(format!("attention launch plan rejected: {err:?}")))?;
@@ -2642,6 +2655,7 @@ fn codegen_emit_flash_decode_ptx<'py>(
             keeps_probabilities: false,
             staged_key_bytes: 0,
             values_in_key: false,
+            makes: GRADIENTS_MADE,
         },
         kv_head_major_pages,
     };
@@ -2778,6 +2792,7 @@ fn codegen_emit_qsa_attention_ptx<'py>(
             keeps_probabilities: false,
             staged_key_bytes: 0,
             values_in_key: false,
+            makes: GRADIENTS_MADE,
         },
     };
     let generated = if backward {

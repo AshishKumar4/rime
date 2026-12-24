@@ -14,6 +14,18 @@ public import Rime.Models.Std
 @[expose] public section
 open Aeneas Aeneas.Std Result rime_ptx
 
+/-- `i128::div_euclid`: the quotient whose remainder is non-negative (`Int.ediv`); a zero divisor, or `i128::MIN` by
+`-1`, whose quotient overflows, panics. -/
+def core.num.I128.div_euclid (x y : Std.I128) : Result Std.I128 :=
+  if y.val = 0 ∨ (x.val = IScalar.min .I128 ∧ y.val = -1) then fail .panic
+  else ok ⟨BitVec.ofInt _ (x.val / y.val)⟩
+
+/-- `i128::rem_euclid`: the least non-negative remainder (`Int.emod`); a zero divisor, or `i128::MIN` by `-1`, whose
+division overflows, panics. -/
+def core.num.I128.rem_euclid (x y : Std.I128) : Result Std.I128 :=
+  if y.val = 0 ∨ (x.val = IScalar.min .I128 ∧ y.val = -1) then fail .panic
+  else ok ⟨BitVec.ofInt _ (x.val % y.val)⟩
+
 /-- `u8::is_ascii_alphabetic`: ASCII `'A'..'Z'` or `'a'..'z'`. -/
 def core.num.U8.is_ascii_alphabetic (b : Std.U8) : Result Bool :=
   ok (decide ((65 ≤ b.val ∧ b.val ≤ 90) ∨ (97 ≤ b.val ∧ b.val ≤ 122)))

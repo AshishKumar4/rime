@@ -91,12 +91,29 @@ pub struct AttentionPlanRequest {
     /// The values are the leading columns of the keys (`AttentionSurface::values_in_key`), which a forward may read from
     /// the keys' own tile (`values_share_keys`).
     pub values_in_key: bool,
+    /// Backward: what the call makes, which its tiles and tensor memory hold (`BackwardMakes`); a forward's
+    /// `GRADIENTS_MADE`, unread.
+    pub makes: BackwardMakes,
     /// Optional explicit overrides (`0` = hardware-derived).
     pub requested_block_q: u32,
     pub requested_block_kv: u32,
     pub requested_stages: u32,
     pub requested_splits: u32,
 }
+
+/// What a backward call makes, which its tiles and tensor memory hold: the keys' and values' gradients (`key_grads`,
+/// `AttentionSurface::dq_only` false), the queries' (`query_grads`, `AttentionSurface::delta` false), or a delta call's
+/// `D` alone, by the walk's products or from the output (`delta_of_output`, `AttentionSurface::delta_products` false),
+/// whose kernel is the output's own (`output_delta_resources`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackwardMakes {
+    pub key_grads: bool,
+    pub query_grads: bool,
+    pub delta_of_output: bool,
+}
+
+/// What a backward of every gradient makes, and what a forward's request names.
+pub const GRADIENTS_MADE: BackwardMakes = BackwardMakes { key_grads: true, query_grads: true, delta_of_output: false };
 
 /// Certified hardware launch plan for Stage 4 attention / decode / QSA kernels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1101,6 +1118,52 @@ fn plan_attention_qsa(
     plan_attention_qsa_scalar(req, facts, gqa_ratio, is_bwd)
 }
 
+/// The resources of a delta call from the output (`BackwardMakes::delta_of_output`): a CTA of 128 threads a tile of
+/// `block_q` queries, `D` from the backward's own `dP` product over the tile's `dO` and the rows of `O` in `V`'s place
+/// (`bwd::build_attention_delta_kernel`), `min(block_kv, block_q)` of them: the header and the two tiles, each aligned
+/// to 1024 bytes; on Blackwell, `dP`'s columns of tensor memory.
+pub fn output_delta_resources(
+    family: NvidiaIsaFamily,
+    dtype: MmaDType,
+    block_q: u32,
+    block_kv: u32,
+    value_dim: u32,
+) -> Result<PrefillResources, AttentionPlanError> {
+    let rows = if block_kv < block_q { block_kv } else { block_q };
+    let do_elems = match block_q.checked_mul(value_dim) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let do_bytes = checked_aligned_tile_bytes(dtype, do_elems)?;
+    let o_elems = match rows.checked_mul(value_dim) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let o_bytes = checked_aligned_tile_bytes(dtype, o_elems)?;
+    let tiles = match do_bytes.checked_add(o_bytes) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let smem_bytes = match tiles.checked_add(1024) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let tmem_columns = if !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+        0
+    } else if rows <= 32 {
+        32
+    } else if rows <= 64 {
+        64
+    } else if rows <= 128 {
+        128
+    } else if rows <= 256 {
+        256
+    } else {
+        512
+    };
+    Ok(PrefillResources { smem_bytes, tmem_columns, threads_per_block: 128, pv_k: rows })
+}
+
 fn checked_aligned_tile_bytes(dtype: MmaDType, elems: u32) -> Result<u32, AttentionPlanError> {
     let raw = match dtype.checked_tile_bytes(elems) {
         Some(v) => v,
@@ -1529,7 +1592,8 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        let p2 = match p_bytes.checked_mul(2) {
+        // `P` and `dS`, which a delta call stages neither of (its threads keep `P`, `query_grads` false).
+        let p2 = match p_bytes.checked_mul(if cfg.query_grads { 2 } else { 0 }) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
@@ -1720,25 +1784,32 @@ pub fn derive_prefill_resources(
     keeps: bool,
     staged: u32,
     values_in_key: bool,
+    makes: BackwardMakes,
 ) -> Result<PrefillResources, AttentionPlanError> {
     validate_prefill_tiles(facts.family, is_bwd, dtype, block_q, block_kv, head_dim, value_dim, false)?;
-    let res = derive_prefill_resources(PrefillTileConfig {
-        family: facts.family,
-        is_bwd,
-        dtype,
-        block_q,
-        block_kv,
-        head_dim,
-        value_dim,
-        stages,
-        cta_div: 1,
-        one_tile: walks_one_key_tile(is_bwd, mask, block_q, block_kv),
-        key_grads: true,
-        query_grads: true,
-        keeps_probabilities: keeps,
-        staged_key_bytes: staged,
-        values_in_key,
-    })?;
+    // A backward makes what the request says (`AttentionPlanRequest::makes`); a delta of the output runs a kernel of its
+    // own.
+    let res = if is_bwd && !makes.query_grads && makes.delta_of_output {
+        output_delta_resources(facts.family, dtype, block_q, block_kv, value_dim)?
+    } else {
+        derive_prefill_resources(PrefillTileConfig {
+            family: facts.family,
+            is_bwd,
+            dtype,
+            block_q,
+            block_kv,
+            head_dim,
+            value_dim,
+            stages,
+            cta_div: 1,
+            one_tile: walks_one_key_tile(is_bwd, mask, block_q, block_kv),
+            key_grads: !is_bwd || makes.key_grads,
+            query_grads: !is_bwd || makes.query_grads,
+            keeps_probabilities: keeps,
+            staged_key_bytes: staged,
+            values_in_key,
+        })?
+    };
     if res.smem_bytes > facts.max_smem_bytes {
         return Err(AttentionPlanError::SmemBudgetExceeded);
     }
@@ -1768,7 +1839,7 @@ fn pick_prefill_kv(
             req.requested_block_kv,
             req.head_dim, req.value_dim,
             stages,
-            req.keeps_probabilities, req.staged_key_bytes, req.values_in_key,
+            req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes,
         )?;
         return Ok((req.requested_block_kv, res));
     }
@@ -1787,13 +1858,14 @@ fn pick_prefill_kv(
             req.keeps_probabilities,
             req.staged_key_bytes,
             req.values_in_key,
+            req.makes,
         )?;
         return Ok((block_q, res));
     }
-    match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes, req.values_in_key) {
+    match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes) {
         Ok(res) => Ok((64, res)),
         Err(first_err) => {
-            match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 32, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes, req.values_in_key)
+            match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 32, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes)
             {
                 Ok(res) => Ok((32, res)),
                 Err(_) => match try_prefill_candidate(
@@ -1805,7 +1877,7 @@ fn pick_prefill_kv(
                     16,
                     req.head_dim, req.value_dim,
                     stages,
-                    req.keeps_probabilities, req.staged_key_bytes, req.values_in_key,
+                    req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes,
                 ) {
                     Ok(res) => Ok((16, res)),
                     Err(_) => Err(first_err),
