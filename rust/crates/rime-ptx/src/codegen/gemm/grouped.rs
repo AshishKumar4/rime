@@ -4275,13 +4275,6 @@ pub fn plan_grouped_tgmm_with_facts(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    // Blockwise FP8's kernel gradient promotes its steps on Hopper's consumer (`emit_promote_tgmm_step`) and the
-    // `mma.sync` warps (`emit_promote_tgmm_mma_sync_step`); tcgen05's is 19717's remaining part.
-    if matches!(req.scale_mode, GemmScaleMode::StepScales1x128)
-        && matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-    {
-        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
-    }
 
     let isa_plan =
         legalize_gemm_isa_request(spec.target_sm, req, plan, plan.family, facts)?;
