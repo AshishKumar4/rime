@@ -92,7 +92,8 @@ jobs:
   numerics:
     name: Check the kernels' numbers on an emulated ${{ matrix.gpu }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The emulated A100 takes the longest, near half an hour of attention alone.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       # With the build and test job, three of the account's jobs at most.

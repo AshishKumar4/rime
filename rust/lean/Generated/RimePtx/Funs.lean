@@ -6079,9 +6079,14 @@ def codegen.ir.MmaDType.tcgen05_k
 /-- [rime_ptx::codegen::attention::plan::warpgroups_hold]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 1396:0-1404:1 -/
 def codegen.attention.plan.warpgroups_hold
-  (is_hopper : Bool) (is_bwd : Bool) (rows : Std.U32) : Result Bool := do
+  (is_hopper : Bool) (is_bwd : Bool) (wide : Bool) (rows : Std.U32) :
+  Result Bool
+  := do
   if rows = 64#u32
-  then ok true
+  then let wide1 ← if is_bwd
+                     then ok wide
+                     else ok false
+       ok (¬ wide1)
   else
     if rows = 128#u32
     then if is_hopper
@@ -6372,8 +6377,12 @@ def codegen.attention.plan.validate_prefill_tiles
           codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
       else
         let b1 ←
-          codegen.attention.plan.warpgroups_hold is_hopper is_bwd local_q
-        if b1
+          if head_dim > 128#u32
+          then ok true
+          else ok (value_dim > 128#u32)
+        let b2 ←
+          codegen.attention.plan.warpgroups_hold is_hopper is_bwd b1 local_q
+        if b2
         then
           let max_kv ← if is_hopper
                          then ok 256#u32
@@ -6390,8 +6399,8 @@ def codegen.attention.plan.validate_prefill_tiles
                 ok (core.result.Result.Err
                   codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
               else
-                let b2 ← core.num.U32.is_multiple_of head_dim 16#u32
-                if b2
+                let b3 ← core.num.U32.is_multiple_of head_dim 16#u32
+                if b3
                 then
                   if head_dim > 256#u32
                   then
@@ -6403,8 +6412,8 @@ def codegen.attention.plan.validate_prefill_tiles
                       ok (core.result.Result.Err
                         codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
                     else
-                      let b3 ← core.num.U32.is_multiple_of value_dim 16#u32
-                      if b3
+                      let b4 ← core.num.U32.is_multiple_of value_dim 16#u32
+                      if b4
                       then
                         if value_dim > 256#u32
                         then
@@ -6423,8 +6432,8 @@ def codegen.attention.plan.validate_prefill_tiles
               ok (core.result.Result.Err
                 codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
             else
-              let b2 ← core.num.U32.is_multiple_of block_kv 16#u32
-              if b2
+              let b3 ← core.num.U32.is_multiple_of block_kv 16#u32
+              if b3
               then
                 if block_kv > max_kv
                 then
@@ -6436,8 +6445,8 @@ def codegen.attention.plan.validate_prefill_tiles
                     ok (core.result.Result.Err
                       codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
                   else
-                    let b3 ← core.num.U32.is_multiple_of head_dim 16#u32
-                    if b3
+                    let b4 ← core.num.U32.is_multiple_of head_dim 16#u32
+                    if b4
                     then
                       if head_dim > 256#u32
                       then
@@ -6449,9 +6458,9 @@ def codegen.attention.plan.validate_prefill_tiles
                           ok (core.result.Result.Err
                             codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
                         else
-                          let b4 ←
+                          let b5 ←
                             core.num.U32.is_multiple_of value_dim 16#u32
-                          if b4
+                          if b5
                           then
                             if value_dim > 256#u32
                             then
@@ -7302,9 +7311,17 @@ def codegen.attention.plan.derive_prefill_resources
                               pv_k := val
                             })
                         else
-                          if local_q = 64#u32
+                          if cfg.head_dim > 128#u32
                           then
-                            if cfg.head_dim > 128#u32
+                            ok (core.result.Result.Ok
+                              {
+                                smem_bytes := val1,
+                                tmem_columns := val2,
+                                threads_per_block := 256#u32,
+                                pv_k := val
+                              })
+                          else
+                            if cfg.value_dim > 128#u32
                             then
                               ok (core.result.Result.Ok
                                 {
@@ -7314,31 +7331,13 @@ def codegen.attention.plan.derive_prefill_resources
                                   pv_k := val
                                 })
                             else
-                              if cfg.value_dim > 128#u32
-                              then
-                                ok (core.result.Result.Ok
-                                  {
-                                    smem_bytes := val1,
-                                    tmem_columns := val2,
-                                    threads_per_block := 256#u32,
-                                    pv_k := val
-                                  })
-                              else
-                                ok (core.result.Result.Ok
-                                  {
-                                    smem_bytes := val1,
-                                    tmem_columns := val2,
-                                    threads_per_block := 128#u32,
-                                    pv_k := val
-                                  })
-                          else
-                            ok (core.result.Result.Ok
-                              {
-                                smem_bytes := val1,
-                                tmem_columns := val2,
-                                threads_per_block := 128#u32,
-                                pv_k := val
-                              })
+                              ok (core.result.Result.Ok
+                                {
+                                  smem_bytes := val1,
+                                  tmem_columns := val2,
+                                  threads_per_block := 128#u32,
+                                  pv_k := val
+                                })
                       else
                         if is_hopper
                         then
@@ -7493,9 +7492,17 @@ def codegen.attention.plan.derive_prefill_resources
                             pv_k := val
                           })
                       else
-                        if local_q = 64#u32
+                        if cfg.head_dim > 128#u32
                         then
-                          if cfg.head_dim > 128#u32
+                          ok (core.result.Result.Ok
+                            {
+                              smem_bytes := val1,
+                              tmem_columns := val2,
+                              threads_per_block := 256#u32,
+                              pv_k := val
+                            })
+                        else
+                          if cfg.value_dim > 128#u32
                           then
                             ok (core.result.Result.Ok
                               {
@@ -7505,31 +7512,13 @@ def codegen.attention.plan.derive_prefill_resources
                                 pv_k := val
                               })
                           else
-                            if cfg.value_dim > 128#u32
-                            then
-                              ok (core.result.Result.Ok
-                                {
-                                  smem_bytes := val1,
-                                  tmem_columns := val2,
-                                  threads_per_block := 256#u32,
-                                  pv_k := val
-                                })
-                            else
-                              ok (core.result.Result.Ok
-                                {
-                                  smem_bytes := val1,
-                                  tmem_columns := val2,
-                                  threads_per_block := 128#u32,
-                                  pv_k := val
-                                })
-                        else
-                          ok (core.result.Result.Ok
-                            {
-                              smem_bytes := val1,
-                              tmem_columns := val2,
-                              threads_per_block := 128#u32,
-                              pv_k := val
-                            })
+                            ok (core.result.Result.Ok
+                              {
+                                smem_bytes := val1,
+                                tmem_columns := val2,
+                                threads_per_block := 128#u32,
+                                pv_k := val
+                              })
                     else
                       if is_hopper
                       then
