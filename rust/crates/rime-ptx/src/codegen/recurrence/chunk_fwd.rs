@@ -235,7 +235,7 @@ fn check_chunk_request(
         || req.kind != stage.kind()
         || !req.delta_rule
         || (stage != ChunkStage::H && (req.has_state_in || req.has_state_out))
-        || (spec.reads && !matches!(stage, ChunkStage::Wu | ChunkStage::WuBwd))
+        || !spec.reads_taken()
         || req.accurate
     {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
@@ -461,6 +461,64 @@ fn emit_key_exponents(body: &mut Vec<String>, c: u32, dk: u32, stride: u64) {
         body.push("shl.b32 %r_soff, %r_i, 2;".into());
         body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
         body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
+    });
+}
+
+/// A chunk's Gram matrix under a key dimension's decay, `F32 [C, C]` at `dst`: `G[i, j] = sum_d R[i, d] K[j, d]
+/// 2^(g[i, d] - g[j, d])` below the diagonal (`j < i`, the exponent's difference at most zero) and zero on and above
+/// it, scaled by the row's `beta_i` where `scale` holds the write gates (`F32 [C]`), on the threads: each pair's own
+/// exponent sits inside the keys' sum, which no tensor core forms. `R` is the tile at `rows` (the reads, else the
+/// keys), `K` the keys' at `%r_k_addr`, the exponents `F32 [C, Dk]` at `%r_g_addr`; `tag` its labels'.
+#[allow(clippy::too_many_arguments)]
+fn emit_key_gram(
+    body: &mut Vec<String>,
+    c: u32,
+    dk: u32,
+    dk_pad: u32,
+    core_matrix: bool,
+    dtype: MmaDType,
+    rows: &str,
+    scale: Option<&str>,
+    dst: &str,
+    tag: &str,
+) {
+    emit_each_element(body, c, c, tag, |body| {
+        body.push("mov.f32 %f_sum, 0f00000000;".into());
+        body.push("setp.ge.u32 %p_oob_s, %r_lc, %r_lr;".into());
+        body.push(format!("@%p_oob_s bra L_{tag}_ST;"));
+        body.push("mov.u32 %r_d, 0;".into());
+        body.push(format!("L_{tag}_D:"));
+        body.push(format!("setp.ge.u32 %p_ddone, %r_d, {dk};"));
+        body.push(format!("@%p_ddone bra L_{tag}_B;"));
+        body.push("shl.b32 %r_dcb, %r_d, 1;".into());
+        for (tile, row, value) in [(rows, "%r_lr", "%f_qv"), ("%r_k_addr", "%r_lc", "%f_kv")] {
+            emit_tile_addr(body, core_matrix, tile, row, "%r_dcb", dk_pad * 2);
+            body.push("ld.shared.b16 %h0, [%r_saddr];".into());
+            emit_unpack_16_to_f32(body, value, dtype);
+        }
+        for (row, exponent) in [("%r_lr", "%f_gi"), ("%r_lc", "%f_gj")] {
+            body.push(format!("mad.lo.u32 %r_idx, {row}, {dk}, %r_d;"));
+            body.push("shl.b32 %r_soff, %r_idx, 2;".into());
+            body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
+            body.push(format!("ld.shared.f32 {exponent}, [%r_saddr];"));
+        }
+        body.push("sub.f32 %f_dg, %f_gi, %f_gj;".into());
+        body.push("ex2.approx.ftz.f32 %f_dg, %f_dg;".into());
+        body.push("mul.f32 %f_tmp, %f_qv, %f_kv;".into());
+        body.push("fma.rn.f32 %f_sum, %f_tmp, %f_dg, %f_sum;".into());
+        body.push("add.u32 %r_d, %r_d, 1;".into());
+        body.push(format!("bra L_{tag}_D;"));
+        body.push(format!("L_{tag}_B:"));
+        if let Some(gates) = scale {
+            body.push("shl.b32 %r_soff, %r_lr, 2;".into());
+            body.push(format!("add.u32 %r_saddr, {gates}, %r_soff;"));
+            body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
+            body.push("mul.f32 %f_sum, %f_sum, %f_tmp;".into());
+        }
+        body.push(format!("L_{tag}_ST:"));
+        body.push("shl.b32 %r_soff, %r_i, 2;".into());
+        body.push(format!("add.u32 %r_saddr, {dst}, %r_soff;"));
+        body.push("st.shared.f32 [%r_saddr], %f_sum;".into());
     });
 }
 
@@ -722,42 +780,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     //    below the diagonal: a head's decay (or none) a factor of the tensor cores' product, a key dimension's each
     //    pair's own exponent inside the keys' sum, which no tensor core forms, by the threads.
     if by_key {
-        emit_each_element(&mut body, c, c, "AK", |body| {
-            body.push("mov.f32 %f_sum, 0f00000000;".into());
-            body.push("setp.ge.u32 %p_oob_s, %r_lc, %r_lr;".into());
-            body.push("@%p_oob_s bra L_AK_ST;".into());
-            body.push("mov.u32 %r_d, 0;".into());
-            body.push("L_AK_D:".into());
-            body.push(format!("setp.ge.u32 %p_ddone, %r_d, {dk};"));
-            body.push("@%p_ddone bra L_AK_B;".into());
-            body.push("shl.b32 %r_dcb, %r_d, 1;".into());
-            for (tile, row, value) in [(rows_addr, "%r_lr", "%f_qv"), ("%r_k_addr", "%r_lc", "%f_kv")] {
-                emit_tile_addr(body, core_matrix, tile, row, "%r_dcb", dk_pad * 2);
-                body.push("ld.shared.b16 %h0, [%r_saddr];".into());
-                emit_unpack_16_to_f32(body, value, dtype);
-            }
-            for (row, exponent) in [("%r_lr", "%f_gi"), ("%r_lc", "%f_gj")] {
-                body.push(format!("mad.lo.u32 %r_idx, {row}, {dk}, %r_d;"));
-                body.push("shl.b32 %r_soff, %r_idx, 2;".into());
-                body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
-                body.push(format!("ld.shared.f32 {exponent}, [%r_saddr];"));
-            }
-            body.push("sub.f32 %f_dg, %f_gi, %f_gj;".into());
-            body.push(format!("{ex2} %f_dg, %f_dg;"));
-            body.push("mul.f32 %f_tmp, %f_qv, %f_kv;".into());
-            body.push("fma.rn.f32 %f_sum, %f_tmp, %f_dg, %f_sum;".into());
-            body.push("add.u32 %r_d, %r_d, 1;".into());
-            body.push("bra L_AK_D;".into());
-            body.push("L_AK_B:".into());
-            body.push("shl.b32 %r_soff, %r_lr, 2;".into());
-            body.push("add.u32 %r_saddr, %r_b_addr, %r_soff;".into());
-            body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
-            body.push("mul.f32 %f_sum, %f_sum, %f_tmp;".into());
-            body.push("L_AK_ST:".into());
-            body.push("shl.b32 %r_soff, %r_i, 2;".into());
-            body.push("add.u32 %r_saddr, %r_a_addr, %r_soff;".into());
-            body.push("st.shared.f32 [%r_saddr], %f_sum;".into());
-        });
+        emit_key_gram(&mut body, c, dk, dk_pad, core_matrix, dtype, rows_addr, Some("%r_b_addr"), "%r_a_addr", "AK");
     } else {
         emit_rec_bwd_tc_mma_ss(
             &mut body, family, SLICE, dtype, c, dk_pad, rows_addr, 0, dk_pad * 2, false, "%r_k_addr", 0,
@@ -1832,10 +1855,12 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
 /// Shared memory of a chunk's WY backward (`emit_recurrence_chunk_wu_bwd_ptx`), after the header: the chunk's
 /// exponents, write gates and the write gates' and exponents' gradients (`F32 [C]` each, one piece), a key
 /// dimension's exponents (`F32 [C, Dk]`, a decay a key dimension's, else none), a correction's reads of its own
-/// (`[C, Dk_pad]`, `ChunkRecurrenceBwdSpec::reads`, else none), its keys and
-/// keys `K 2^g` (`[C, Dk_pad]`), values (`[C, Dv]`), `dW` (`[C, Dk_pad]`) and `dU` (`[C, Dv]`), its inverse `T`,
-/// `T`'s columns scaled, `dT` then `X = dT T^T`, and the scores' gradient `dS` (`[C, C]` each, the tensor cores'
-/// layout), and two `F32 [C, C]` products.
+/// (`[C, Dk_pad]`, `ChunkRecurrenceBwdSpec::reads`, else none), its keys and keys `K 2^g` (`[C, Dk_pad]`), values
+/// (`[C, Dv]`), `dW` (`[C, Dk_pad]`) and `dU` (`[C, Dv]`), its inverse `T`, `T`'s columns scaled, `dT` then `X = dT
+/// T^T`, and the scores' gradient `dS` (`[C, C]` each, the tensor cores' layout), and two `F32 [C, C]` products.
+/// Pieces whose lives do not meet share their bytes: `K 2^g` (read last by `dW (K 2^g)^T`), then `dT` and `X`
+/// (read last by `T^T X`), then `dS` beside `T`'s scaled columns; and the values (read last by `dU V^T`), then the
+/// second product (zeroed once they are read).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkWuBwdLayout {
     pub vecs_off: u32,
@@ -1882,16 +1907,18 @@ pub fn derive_chunk_wu_bwd_layout(
     };
     let r_off = if reads { next(c * dk_pad * 2)? } else { 0 };
     let k_off = next(c * dk_pad * 2)?;
-    let kg_off = next(c * dk_pad * 2)?;
-    let v_off = next(c * dv * 2)?;
+    // `K 2^g`, then `dT` and `X`, then `dS` and `T`'s scaled columns beside it (`[C, C]` 16-bit each).
+    let tile = u64::from(piece(c * c * 2)?);
+    let kg_off = next((c * dk_pad * 2).max(2 * tile))?;
+    let (d16_off, s16_off) = (kg_off, kg_off);
+    let ts_off = kg_off + u32::try_from(tile).map_err(|_| budget)?;
+    // The values, then the second product.
+    let v_off = next((c * dv * 2).max(c * c * 4))?;
+    let f2_off = v_off;
     let dw_off = next(c * dk_pad * 2)?;
     let du_off = next(c * dv * 2)?;
     let t_off = next(c * c * 2)?;
-    let ts_off = next(c * c * 2)?;
-    let d16_off = next(c * c * 2)?;
-    let s16_off = next(c * c * 2)?;
     let f1_off = next(c * c * 4)?;
-    let f2_off = next(c * c * 4)?;
     let total_bytes = at;
     Ok(ChunkWuBwdLayout {
         vecs_off, gk_off, r_off, k_off, kg_off, v_off, dw_off, du_off, t_off, ts_off, d16_off, s16_off, f1_off,
@@ -2132,12 +2159,11 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     if by_key {
         emit_key_exponents(&mut body, c, dk, token_stride(hv, dk));
     }
+    // The first product zeroed; the second shares the values' bytes, zeroed once they are read (`DT`).
     emit_each_element(&mut body, c, c, "FZ", |body| {
         body.push("shl.b32 %r_soff, %r_i, 2;".into());
-        for base in ["%r_f1_addr", "%r_f2_addr"] {
-            body.push(format!("add.u32 %r_saddr, {base}, %r_soff;"));
-            body.push("st.shared.f32 [%r_saddr], 0f00000000;".into());
-        }
+        body.push("add.u32 %r_saddr, %r_f1_addr, %r_soff;".into());
+        body.push("st.shared.f32 [%r_saddr], 0f00000000;".into());
     });
     body.push("bar.sync 0;".into());
     let mut tiles = vec![
@@ -2236,6 +2262,10 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     body.push("st.shared.f32 [%r_saddr], %f_sum;".into());
     body.push("L_DB_DONE:".into());
     emit_each_element(&mut body, c, c, "DT", |body| {
+        // The values read (`dU V^T` drained), the second product they share bytes with zeroed for `X`.
+        body.push("shl.b32 %r_soff, %r_i, 2;".into());
+        body.push("add.u32 %r_saddr, %r_f2_addr, %r_soff;".into());
+        body.push("st.shared.f32 [%r_saddr], 0f00000000;".into());
         product_at(body, "%r_f1_addr", "%r_lr", "%r_lc");
         body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
         vec_at(body, b_vec, "%r_lc");
@@ -2287,29 +2317,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     emit_drain_tc_to_smem_f32(&mut body, family, c, "%r_f1_addr", 0, 0, c, SmemAccumMode::Add, "WB_TX");
     body.push("bar.sync 0;".into());
     if by_key {
-        emit_each_element(&mut body, c, c, "GM", |body| {
-            body.push("mov.f32 %f_sum, 0f00000000;".into());
-            body.push("setp.ge.u32 %p_oob_s, %r_lc, %r_lr;".into());
-            body.push("@%p_oob_s bra L_GM_ST;".into());
-            body.push("mov.u32 %r_d, 0;".into());
-            body.push("L_GM_D:".into());
-            body.push(format!("setp.ge.u32 %p_ddone, %r_d, {dk};"));
-            body.push("@%p_ddone bra L_GM_ST;".into());
-            tile_key(body, rows_addr, "%r_lr", "%r_d", "%f_qv");
-            tile_key(body, "%r_k_addr", "%r_lc", "%r_d", "%f_kv");
-            key_exponent(body, "%r_lr", "%r_d", "%f_gi");
-            key_exponent(body, "%r_lc", "%r_d", "%f_gj");
-            body.push("sub.f32 %f_dg, %f_gi, %f_gj;".into());
-            body.push(format!("{ex2} %f_dg, %f_dg;"));
-            body.push("mul.f32 %f_tmp, %f_qv, %f_kv;".into());
-            body.push("fma.rn.f32 %f_sum, %f_tmp, %f_dg, %f_sum;".into());
-            body.push("add.u32 %r_d, %r_d, 1;".into());
-            body.push("bra L_GM_D;".into());
-            body.push("L_GM_ST:".into());
-            body.push("shl.b32 %r_soff, %r_i, 2;".into());
-            body.push("add.u32 %r_saddr, %r_f2_addr, %r_soff;".into());
-            body.push("st.shared.f32 [%r_saddr], %f_sum;".into());
-        });
+        emit_key_gram(&mut body, c, dk, dk_pad, core_matrix, dtype, rows_addr, None, "%r_f2_addr", "GM");
     } else {
         emit_rec_bwd_tc_mma_ss(
             &mut body, family, SLICE, dtype, c, dk_pad, rows_addr, 0, dk_pad * 2, false, "%r_k_addr", 0,
@@ -2616,7 +2624,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         "%r_lm_arow", "%r_lm_acol", "%r_lm_brow", "%r_lm_bcol", "%r_lm_atrow", "%r_lm_atcol", "%r_i", "%r_d", "%r_lr",
         "%r_lc", "%r_lcb", "%r_dr", "%r_dc", "%r_idx", "%r_soff", "%r_saddr", "%r_aptr", "%r_cvt", "%r_cm_rg",
         "%r_cm_rl", "%r_cm_cg", "%r_cm_cl", "%r_cm_o", "%r_da", "%r_db", "%r_ar", "%r_ac", "%r_br", "%r_ld",
-        "%r_g_addr", "%r_r_addr", "%r_kd", "%r_j",
+        "%r_g_addr", "%r_r_addr", "%r_kd", "%r_j", "%r_dcb",
     ];
     let u64s = [
         "%rd_k", "%rd_v", "%rd_beta", "%rd_g", "%rd_a", "%rd_dw", "%rd_du", "%rd_dk", "%rd_dv", "%rd_dbeta", "%rd_dg",

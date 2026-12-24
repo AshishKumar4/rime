@@ -76,6 +76,12 @@ impl ChunkRecurrenceBwdSpec {
         if self.requested_key_heads == 0 { self.req.num_heads } else { self.requested_key_heads }
     }
 
+    /// Whether the launch takes the reads `spec` asks of it (`reads`): the WY launch and its backward alone
+    /// (`ChunkIntra`) read reads of their own; every other chunked launch reads `W` or the keys.
+    pub const fn reads_taken(&self) -> bool {
+        !self.reads || matches!(self.req.kind, RecurrenceKernelKind::ChunkIntra)
+    }
+
     /// Whether the value heads group evenly over the key heads, each key head read by `num_heads / key_heads`
     /// of them (`emit_heads`' `%r_hk`): every chunked launch's heads, forward and backward.
     pub const fn grouped(&self) -> bool {
@@ -687,6 +693,9 @@ fn plan_chunk_bwd_dq_dh_internal(
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if !matches!(spec.req.kind, RecurrenceKernelKind::ChunkBwdDqDh) {
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+    }
+    if !spec.reads_taken() {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
@@ -1666,6 +1675,9 @@ fn plan_chunk_bwd_wy_key_internal(
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if !matches!(spec.req.kind, RecurrenceKernelKind::ChunkBwdWyKey) {
+        return Err(RecurrencePlanError::TileUnsupportedOnFamily);
+    }
+    if !spec.reads_taken() {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
