@@ -1932,6 +1932,8 @@ pub(crate) struct Machine<'a> {
     unzeroed: Vec<Option<Bytes>>,
     /// Global loads that read a buffer whose rows may start where `cp.async` cannot copy from.
     ragged_loads: HashSet<usize>,
+    /// The warps' shared stores of global bytes come through registers inside a loop, by CTA, warp and statement.
+    staged: HashSet<(usize, usize, usize)>,
     /// Per writable scratch buffer, sparse byte intervals this cluster may write or read.
     scratch_writes: Vec<Option<Spans>>,
     scratch_reads: Vec<Option<Spans>>,
@@ -2049,6 +2051,7 @@ impl<'a> Machine<'a> {
             conditional_store: false,
             unzeroed,
             ragged_loads: HashSet::new(),
+            staged: HashSet::new(),
             scratch_writes,
             scratch_reads,
             may_scratch,
@@ -3187,18 +3190,24 @@ impl<'a> Machine<'a> {
     }
 
     /// The lanes of `mask` store `src`, `bytes` each, at the shared addresses `addr` names.
-    /// A value a global load gave, stored into shared memory as it came by the statement at `pc` in a loop: bytes that
-    /// `cp.async` or TMA would have carried without registers (`OverlapRule::AsyncStaging`).
-    fn note_staging(&mut self, pc: usize, vals: &[Val]) {
+    /// The global load whose value, as it came, a lane stores into shared memory by the statement at `pc` in a loop.
+    fn staged_load(&self, pc: usize, vals: &[Val]) -> Option<usize> {
         let program = self.program;
         if !program.loops.iter().any(|staged| staged.contains(pc)) {
-            return;
+            return None;
         }
         let loaded = |val: &Val| (val.by != 0 && val.by != NOTHING).then(|| val.by as usize - 1);
         let from_global = |at: &usize| {
             matches!(program.ops[*at].inst, PtxInst::Load { space: Space::Global, .. }) && !self.ragged_loads.contains(at)
         };
-        if let Some(load) = vals.iter().filter_map(loaded).find(from_global) {
+        vals.iter().filter_map(loaded).find(from_global)
+    }
+
+    /// Warp `(c, w)` stored into shared memory at `pc` what `load` brought from global memory, in a loop: the second
+    /// time it does, a loop carries those bytes through registers turn after turn, which `cp.async` or TMA would have
+    /// carried without them (`OverlapRule::AsyncStaging`).
+    fn note_staging(&mut self, (c, w): (usize, usize), pc: usize, load: usize) {
+        if !self.staged.insert((c, w, pc)) {
             self.coverage.pipelines.note_break(OverlapRule::AsyncStaging, pc, load);
         }
     }
@@ -3229,11 +3238,12 @@ impl<'a> Machine<'a> {
         // The word last stored to and the bytes of it that lanes did so far, which merge there.
         let mut merging = (usize::MAX, 0);
         let mut vals = Vec::with_capacity(src.len());
+        let mut staged = None;
         for lane in lanes(mask) {
             let place = (c, w, lane);
             vals.clear();
             vals.extend(src.iter().map(|src| self.operand(place, src)));
-            self.note_staging(pc, &vals);
+            staged = staged.or_else(|| self.staged_load(pc, &vals));
             let (at, last) = match &places {
                 Some(places) => (places.at[lane], places.at[lane]),
                 None => self.shared_range(place, addr)?,
@@ -3274,6 +3284,9 @@ impl<'a> Machine<'a> {
         }
         for part in footprint.iter().flat_map(|footprint| &footprint.parts) {
             self.ctas[c].smem.pages[part.page].note_write(part, access.class, None, &self.events);
+        }
+        if let Some(load) = staged {
+            self.note_staging((c, w), pc, load);
         }
         Ok(())
     }
