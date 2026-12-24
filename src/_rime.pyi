@@ -2700,6 +2700,7 @@ def codegen_emit_grouped_tgmm_ptx(
     dtype: str = "bf16",
     output_dtype: str = "f32",
     scale_mode: str = "none",
+    gathered_rows: bool = False,
     gathered_steps: bool = False,
     accumulate: bool = False,
     uses_pdl: bool = False,

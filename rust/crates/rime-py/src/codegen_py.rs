@@ -2182,7 +2182,8 @@ fn codegen_emit_grouped_gmm_ptx<'py>(
     kernel_to_py(py, &generated)
 }
 
-/// Emits Stage 4 MoE split-K weight-gradient grouped GEMM (`tgmm`) with optional gathered steps.
+/// Emits Stage 4 MoE split-K weight-gradient grouped GEMM (`tgmm`), its `dY` rows (`gathered_rows`, its tokens)
+/// and its `X` rows (`gathered_steps`) each optionally gathered by a table.
 #[pyfunction]
 #[pyo3(signature = (
     target_sm,
@@ -2194,6 +2195,7 @@ fn codegen_emit_grouped_gmm_ptx<'py>(
     dtype="bf16",
     output_dtype="f32",
     scale_mode="none",
+    gathered_rows=false,
     gathered_steps=false,
     accumulate=false,
     uses_pdl=false,
@@ -2216,6 +2218,7 @@ fn codegen_emit_grouped_tgmm_ptx<'py>(
     dtype: &str,
     output_dtype: &str,
     scale_mode: &str,
+    gathered_rows: bool,
     gathered_steps: bool,
     accumulate: bool,
     uses_pdl: bool,
@@ -2235,7 +2238,12 @@ fn codegen_emit_grouped_tgmm_ptx<'py>(
         output_dtype,
         "plain",
         scale_mode,
-        if gathered_steps { "steps" } else { "none" },
+        match (gathered_rows, gathered_steps) {
+            (false, false) => "none",
+            (true, false) => "rows",
+            (false, true) => "steps",
+            (true, true) => "both",
+        },
         m,
         n,
         k,

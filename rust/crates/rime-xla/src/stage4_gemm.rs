@@ -155,6 +155,7 @@ fn gather_mode_to_u8(mode: GemmGatherMode) -> u8 {
         GemmGatherMode::None => 0,
         GemmGatherMode::GatheredRows => 1,
         GemmGatherMode::GatheredSteps => 2,
+        GemmGatherMode::GatheredBoth => 3,
     }
 }
 
@@ -163,6 +164,7 @@ fn gather_mode_from_u8(v: u8) -> Result<GemmGatherMode, XlaError> {
         0 => Ok(GemmGatherMode::None),
         1 => Ok(GemmGatherMode::GatheredRows),
         2 => Ok(GemmGatherMode::GatheredSteps),
+        3 => Ok(GemmGatherMode::GatheredBoth),
         other => Err(XlaError::Wire(format!("unknown GemmGatherMode tag {other}"))),
     }
 }
@@ -581,7 +583,7 @@ impl Stage4GemmPlan {
                         "SplitKGemv plan carries unsupported dense GEMM tiling/scale fields".into(),
                     );
                 }
-                if matches!(self.req.gather_mode, GemmGatherMode::GatheredSteps)
+                if matches!(self.req.gather_mode, GemmGatherMode::GatheredSteps | GemmGatherMode::GatheredBoth)
                     || (matches!(self.req.gather_mode, GemmGatherMode::None)
                         && self.req.groups != 1)
                 {
@@ -1098,9 +1100,9 @@ fn parse_gemv_gather_mode(
     };
     let explicit_routed = attrs.take_opt_bool("routed")?;
     match (explicit_routed, gather_mode_attr) {
-        (_, Some(GemmGatherMode::GatheredSteps)) => Ok(Err(
-            "SplitKGemv does not support gather_mode=gathered_steps".into(),
-        )),
+        (_, Some(mode @ (GemmGatherMode::GatheredSteps | GemmGatherMode::GatheredBoth))) => {
+            Ok(Err(format!("SplitKGemv gathers its rows, not {mode:?}")))
+        }
         (Some(false), Some(GemmGatherMode::GatheredRows)) => {
             Ok(Err("contradictory routed=false and gather_mode=gathered_rows".into()))
         }
@@ -1497,11 +1499,27 @@ fn build_gemm_plan(
                         };
                         (raw_m, req.operands[0].dims[0], req.operands[1].dims[0])
                     } else {
-                        (
-                            req.operands[0].dims[0],
-                            req.operands[0].dims[1],
-                            req.operands[1].dims[1],
-                        )
+                        // The call's rows are its token table's where a table gathers dY's (right after the
+                        // offsets: gathered rows read no scales), else dY's own.
+                        let rows = if matches!(gather_mode, GemmGatherMode::GatheredRows | GemmGatherMode::GatheredBoth)
+                        {
+                            match req.operands.get(past + 3) {
+                                Some(table) if table.dims.len() == 1 => table.dims[0],
+                                _ => {
+                                    return Err(XlaError::InvalidContract {
+                                        composite: req.composite_name.clone(),
+                                        detail: format!(
+                                            "rime.grouped_tgmm gather_mode={gather_mode:?} requires operand {} its \
+                                             token table, rank 1",
+                                            past + 3
+                                        ),
+                                    });
+                                }
+                            }
+                        } else {
+                            req.operands[0].dims[0]
+                        };
+                        (rows, req.operands[0].dims[1], req.operands[1].dims[1])
                     };
                     let (Ok(m), Ok(n), Ok(k), Ok(g)) = (
                         positive_u32_dim(m_raw, "M"),

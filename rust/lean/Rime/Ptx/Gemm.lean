@@ -409,7 +409,8 @@ theorem derive_planar_snake_band_spec
     codegen.gemm.plan.derive_planar_snake_band (tile_m, tile_n) (tiles_m, tiles_n) programs gather_mode ⦃ b =>
       1 ≤ b.val ∧ b.val ≤ max 1 tiles_n.val ∧ (gather_mode = .GatheredSteps → b.val = 1) ⦄ := by
   unfold codegen.gemm.plan.derive_planar_snake_band
-  apply WP.spec_bind (Pₘ := fun (b : Bool) => b = true ↔ gather_mode = .GatheredSteps)
+  apply WP.spec_bind (Pₘ := fun (b : Bool) =>
+    b = true ↔ (gather_mode = .GatheredSteps ∨ gather_mode = .GatheredBoth))
   · cases gather_mode <;> simp
   intro b hb
   by_cases h : b = true
@@ -418,7 +419,7 @@ theorem derive_planar_snake_band_spec
   · rw [ite_eq_right h]
     apply WP.spec_mono (snake_band_spec programs tile_m tile_n tiles_n tiles_m 1#u32)
     rintro r ⟨h1, h2⟩
-    exact ⟨h1, h2, fun hg => absurd (hb.mpr hg) h⟩
+    exact ⟨h1, h2, fun hg => absurd (hb.mpr (Or.inl hg)) h⟩
 
 /-- `gemm_stage_budget_of` never panics and certifies `stages ∈ [1, 6]` (`≥ 2` when auto-derived), a 1024-byte-aligned
 positive `stage_stride`, and exact `total = stride * stages + 1024 ≤ max_smem_bytes`. -/
@@ -711,6 +712,7 @@ private theorem check_gemm_dims_groups_spec (req : codegen.gemm.plan.GemmPlanReq
                 else do
                   let b3 ← match req.gather_mode with
                     | .None => ok true | .GatheredRows => ok false | .GatheredSteps => ok false
+                    | .GatheredBoth => ok false
                   if b3 = true then ok (core.result.Result.Ok ())
                   else ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
               else do
@@ -721,15 +723,11 @@ private theorem check_gemm_dims_groups_spec (req : codegen.gemm.plan.GemmPlanReq
                 if b3 = true then do
                   let b4 ← match req.gather_mode with
                     | .None => ok false | .GatheredRows => ok false | .GatheredSteps => ok true
+                    | .GatheredBoth => ok true
                   if b4 = true then
                     ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
                   else ok (core.result.Result.Ok ())
-                else do
-                  let b4 ← match req.gather_mode with
-                    | .None => ok false | .GatheredRows => ok true | .GatheredSteps => ok false
-                  if b4 = true then
-                    ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-                  else ok (core.result.Result.Ok ())) ⦃ r =>
+                else ok (core.result.Result.Ok ())) ⦃ r =>
               match r with
               | .Err _ => True
               | .Ok _ =>
@@ -772,6 +770,7 @@ private theorem check_gemm_dims_groups_spec (req : codegen.gemm.plan.GemmPlanReq
                     fun _ => by rw [hge1]; rfl⟩
                 · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
                 · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+                · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
               · simp only [↓reduceIte, WP.spec_ok]
         have hrest :
             (if req.groups = 0#u32 then
@@ -792,6 +791,7 @@ private theorem check_gemm_dims_groups_spec (req : codegen.gemm.plan.GemmPlanReq
                 else do
                   let b3 ← match req.gather_mode with
                     | .None => ok true | .GatheredRows => ok false | .GatheredSteps => ok false
+                    | .GatheredBoth => ok false
                   if b3 = true then ok (core.result.Result.Ok ())
                   else ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
               else do
@@ -802,15 +802,11 @@ private theorem check_gemm_dims_groups_spec (req : codegen.gemm.plan.GemmPlanReq
                 if b3 = true then do
                   let b4 ← match req.gather_mode with
                     | .None => ok false | .GatheredRows => ok false | .GatheredSteps => ok true
+                    | .GatheredBoth => ok true
                   if b4 = true then
                     ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
                   else ok (core.result.Result.Ok ())
-                else do
-                  let b4 ← match req.gather_mode with
-                    | .None => ok false | .GatheredRows => ok true | .GatheredSteps => ok false
-                  if b4 = true then
-                    ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-                  else ok (core.result.Result.Ok ())) ⦃ r =>
+                else ok (core.result.Result.Ok ())) ⦃ r =>
               match r with
               | .Err _ => True
               | .Ok _ =>
@@ -857,6 +853,7 @@ private theorem check_gemm_dims_groups_spec (req : codegen.gemm.plan.GemmPlanReq
                 · simp only [bind_ok, ↓reduceIte, WP.spec_ok]
                   exact ⟨by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac,
                     fun _ => by rw [hge1]; rfl⟩
+                · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
                 · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
                 · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
               · simp only [↓reduceIte, WP.spec_ok]
@@ -2968,7 +2965,8 @@ private theorem blackwell_can_pair_spec
           (match req.gather_mode with
            | .None => ok (codegen.gemm.plan.GemmGatherMode.None, false)
            | .GatheredRows => ok (codegen.gemm.plan.GemmGatherMode.GatheredRows, true)
-           | .GatheredSteps => ok (codegen.gemm.plan.GemmGatherMode.GatheredSteps, false)) ⦃ p =>
+           | .GatheredSteps => ok (codegen.gemm.plan.GemmGatherMode.GatheredSteps, false)
+           | .GatheredBoth => ok (codegen.gemm.plan.GemmGatherMode.GatheredBoth, true)) ⦃ p =>
             p.2 = false → req.gather_mode ≠ .GatheredRows ⦄ := by
         cases req.gather_mode <;> simp
       apply WP.spec_bind hgm_m
@@ -3076,7 +3074,8 @@ private theorem blackwell_select_raw_tile_spec
       (match req.gather_mode with
        | .None => ok (codegen.gemm.plan.GemmGatherMode.None, false)
        | .GatheredRows => ok (codegen.gemm.plan.GemmGatherMode.GatheredRows, true)
-       | .GatheredSteps => ok (codegen.gemm.plan.GemmGatherMode.GatheredSteps, false)) ⦃ p =>
+       | .GatheredSteps => ok (codegen.gemm.plan.GemmGatherMode.GatheredSteps, false)
+       | .GatheredBoth => ok (codegen.gemm.plan.GemmGatherMode.GatheredBoth, true)) ⦃ p =>
         p.1 = req.gather_mode ∧ (p.2 = true ↔ req.gather_mode = .GatheredRows) ⦄ := by
     cases req.gather_mode <;> simp
   apply WP.spec_bind hgm_spec

@@ -36,10 +36,13 @@ use crate::codegen::gemm::epilogue::{
     step_scale_row, validate_gemm_round_pre_act,
 };
 use crate::codegen::gemm::gemv::{emit_e4m3_byte_to_f32, emit_ue8m0_byte_to_f32};
-use crate::codegen::gemm::hooked::{Declared, Element, Extents, Hooked, Hooks, Role, epilogue_element};
+use crate::codegen::gemm::hooked::{
+    Declared, Element, Extents, Hooked, Hooks, Role, Stored, element_type, epilogue_element,
+};
 use crate::codegen::gemm::persistent::{b_rows, emit_gated_rows, emit_load_b_part, parts_taken, tma_up};
 use crate::codegen::gemm::plan::GemmReads;
-use crate::codegen::hooks::Extent;
+use crate::codegen::hooks::emit::{defect, emit_load_in};
+use crate::codegen::hooks::{Dtype, Extent};
 use crate::codegen::gemm::plan::{
     GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
     GemmPlanRequest, GemmScaleMode, copy_bytes, derive_gemm_box_mn, derive_gemm_tma_box_mn,
@@ -51,8 +54,8 @@ use crate::codegen::gemm::ring::{
 };
 use crate::codegen::sync_check::Ring;
 use crate::codegen::gemm::staging::{
-    Coords, FETCH_LANES, Fragment, ReadTile, SETTLE_THREADS, Staging, emit_issue_read_tile, emit_read_fragment,
-    stage_atom_bytes, stage_lbo_sbo, staged_reads, with_tile_read_registers,
+    Coords, FETCH_LANES, Fragment, ReadTile, SETTLE_THREADS, StagedRead, Staging, emit_issue_read_tile,
+    emit_read_fragment, stage_atom_bytes, stage_lbo_sbo, staged_reads, with_tile_read_registers,
 };
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
@@ -3285,6 +3288,76 @@ pub fn emit_grouped_gmm_ptx_called(
     )
 }
 
+/// The operands a `tgmm` reads the rows of through a table, `dY`'s then `X`'s: `GatheredRows` gathers `dY`'s (its
+/// tokens, as a product's rows are gathered), `GatheredSteps` `X`'s (its cotangent's steps), `GatheredBoth` both,
+/// each table holding a row of the operand for each of the call's `M_tok` rows.
+pub(crate) const fn tgmm_gathers(mode: GemmGatherMode) -> [bool; 2] {
+    match mode {
+        GemmGatherMode::None => [false, false],
+        GemmGatherMode::GatheredRows => [true, false],
+        GemmGatherMode::GatheredSteps => [false, true],
+        GemmGatherMode::GatheredBoth => [true, true],
+    }
+}
+
+/// Loads a `tgmm`'s tables where it gathers (`tgmm_gathers`): `dY`'s (`p_gather_a` to `%rd_gath_a`, its own rows
+/// `p_m_a` to `%r_M_a`) and `X`'s (`p_gather` to `%rd_gath`, its rows `%r_M_src`).
+pub(crate) fn emit_load_tgmm_gathers(body: &mut Vec<String>, [gather_a, gather_b]: [bool; 2]) {
+    if gather_a {
+        body.push("ld.param.u64 %rd_gath_a, [p_gather_a];".into());
+        body.push("cvta.to.global.u64 %rd_gath_a, %rd_gath_a;".into());
+        body.push("ld.param.u32 %r_M_a, [p_m_a];".into());
+    }
+    if gather_b {
+        body.push("ld.param.u64 %rd_gath, [p_gather];".into());
+        body.push("cvta.to.global.u64 %rd_gath, %rd_gath;".into());
+    }
+}
+
+/// The registers `emit_load_tgmm_gathers` loads beyond the kernel's own (`%rd_gath`), and the one
+/// `emit_tgmm_transpose_stage` widens an element read through a program into.
+pub(crate) fn tgmm_stage_registers() -> [PtxRegDecl; 3] {
+    [
+        PtxRegDecl::named(PtxType::U64, &["%rd_gath_a"]),
+        PtxRegDecl::named(PtxType::U32, &["%r_M_a"]),
+        PtxRegDecl::named(PtxType::F32, &["%f_tg_e"]),
+    ]
+}
+
+/// A `tgmm`'s operands read through programs (`Hooks::a`, `Hooks::b`), each staged through its program by
+/// `emit_tgmm_transpose_stage`: `dY`'s sides over its own rows (`%r_M_a` where a table gathers them, else the
+/// call's) and `N`, `X`'s over its rows and `K`, each by the tile's group.
+pub(crate) fn tgmm_reads<'a>(
+    hooks: Hooks<'a>,
+    [gather_a, _]: [bool; 2],
+    accurate: bool,
+) -> (Option<StagedRead<'a>>, Option<StagedRead<'a>>) {
+    let a_rows = if gather_a { "%r_M_a" } else { "%r_M_tok" };
+    staged_reads(hooks, (a_rows, "%r_M_src"), Some(("%r_g", "%r_g")), accurate)
+}
+
+/// The element a `tgmm` operand's program made (`made`, its FP32 register) rounded to the program's type, the
+/// product's (`Read::fits`), where the staging store reads it: `%uh0` for a 2-byte element, `%r_val` else.
+fn emit_tgmm_made_element(body: &mut Vec<String>, made_as: Dtype, made: &str) {
+    match made_as {
+        Dtype::Bf16 | Dtype::F16 => {
+            let to = if made_as == Dtype::Bf16 { "bf16" } else { "f16" };
+            body.push(format!("cvt.rn.{to}.f32 %hkh0, {made};"));
+            body.push("mov.b16 %uh0, %hkh0;".into());
+        }
+        // A TF32 product reads the FP32 value's leading bits, as it reads one TMA loads.
+        Dtype::F32 => body.push(format!("mov.b32 %r_val, {made};")),
+        Dtype::F8E4M3 | Dtype::F8E5M2 => {
+            let to = if made_as == Dtype::F8E4M3 { "e4m3x2" } else { "e5m2x2" };
+            body.push(format!("cvt.rn.satfinite.{to}.f32 %hkh0, 0f00000000, {made};"));
+            body.push("mov.b16 %uh0, %hkh0;".into());
+            body.push("cvt.u32.u16 %r_val, %uh0;".into());
+            body.push("and.b32 %r_val, %r_val, 255;".into());
+        }
+        other => defect(body, &format!("a tgmm operand's program makes {other:?}, no product's element")),
+    }
+}
+
 /// Emits cooperative on-the-fly transpose staging of `dY^T[tile_m, tile_k]` and `X^T[tile_n, tile_k]`
 /// into either core-matrix SMEM (`core_matrix_layout = true`, for Blackwell `tcgen05` & Hopper
 /// `wgmma`) or flat row-major SMEM (`core_matrix_layout = false`, for Ampere/Ada/SM120 `ldmatrix`).
@@ -3298,17 +3371,26 @@ pub(crate) fn emit_tgmm_transpose_stage(
     a_bytes: u32,
     row_bytes: u32,
     threads_per_block: u32,
-    has_gather: bool,
+    [gather_a, gather_b]: [bool; 2],
+    (read_a, read_b): (Option<StagedRead<'_>>, Option<StagedRead<'_>>),
     core_matrix_layout: bool,
     dy_base_reg: &str,
     x_base_reg: &str,
 ) {
     let a_elems = tile_m * tile_k;
     let b_elems = tile_n * tile_k;
-    for (total_el, tile_cols, base_c_reg, lim_c_reg, gptr, s_off, use_gath, pfx) in [
-        (a_elems, tile_m, dy_base_reg, "%r_N", "%rd_dy", 0u32, false, "DY"),
-        (b_elems, tile_n, x_base_reg, "%r_K", "%rd_x", a_bytes, has_gather, "X"),
+    // Each operand's table and the rows it names where its rows are gathered (`tgmm_gathers`), and its program
+    // where it is read through one (`tgmm_reads`).
+    for (total_el, tile_cols, base_c_reg, lim_c_reg, gptr, s_off, gathered, read, pfx) in [
+        (a_elems, tile_m, dy_base_reg, "%r_N", "%rd_dy", 0u32, gather_a.then_some(("%rd_gath_a", "%r_M_a")), read_a, "DY"),
+        (b_elems, tile_n, x_base_reg, "%r_K", "%rd_x", a_bytes, gather_b.then_some(("%rd_gath", "%r_M_src")), read_b, "X"),
     ] {
+        // An element read through a program lies as its own type, the program making the product's.
+        let stored = read.and_then(|read| match read.stored {
+            Stored::Elements(dtype) => element_type(dtype),
+            Stored::Packed(_) => None,
+        });
+        let load_bytes = stored.map_or(elem_bytes, |dtype| dtype.bytes());
         body.push("mov.u32 %r_el, %r_tid;".into());
         body.push(format!("L_LD_{pfx}:"));
         body.push(format!("setp.ge.u32 %p_v, %r_el, {total_el};"));
@@ -3325,27 +3407,45 @@ pub(crate) fn emit_tgmm_transpose_stage(
         body.push("mov.u32 %r_val, 0;".into());
         body.push("mov.u16 %uh0, 0;".into());
         body.push(format!("@!%p_r_in bra L_ST_{pfx};"));
-        if use_gath {
+        if let Some((table, rows)) = gathered {
             body.push("mul.wide.u32 %rd_ep_off, %r_gt, 4;".into());
-            body.push("add.u64 %rd_ep_ptr, %rd_gath, %rd_ep_off;".into());
+            body.push(format!("add.u64 %rd_ep_ptr, {table}, %rd_ep_off;"));
             body.push("ld.global.u32 %r_gt, [%rd_ep_ptr];".into());
             body.push("setp.lt.u32 %p_k_in, %r_gt, 0x80000000;".into());
             body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
-            body.push("setp.lt.u32 %p_k_in, %r_gt, %r_M_src;".into());
+            body.push(format!("setp.lt.u32 %p_k_in, %r_gt, {rows};"));
             body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
             body.push(format!("@!%p_r_in bra L_ST_{pfx};"));
         }
         body.push(format!("mul.wide.u32 %rd_ep_off, %r_gt, {lim_c_reg};"));
         body.push("cvt.u64.u32 %rd_ep_ptr, %r_gc;".into());
         body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-        if elem_bytes > 1 {
-            body.push(format!("mul.lo.u64 %rd_ep_off, %rd_ep_off, {elem_bytes};"));
+        if load_bytes > 1 {
+            body.push(format!("mul.lo.u64 %rd_ep_off, %rd_ep_off, {load_bytes};"));
         }
         body.push(format!("add.u64 %rd_ep_ptr, {gptr}, %rd_ep_off;"));
-        match elem_bytes {
-            4 => body.push("ld.global.u32 %r_val, [%rd_ep_ptr];".into()),
-            2 => body.push("ld.global.u16 %uh0, [%rd_ep_ptr];".into()),
-            _ => body.push("ld.global.u8 %r_val, [%rd_ep_ptr];".into()),
+        match (read, stored) {
+            (Some(read), Some(stored)) => {
+                // The element widened, its program at its row (where it lies, a table's entry where gathered)
+                // and column, the made element rounded to the product's type.
+                emit_load_in(body, "global", stored, "%rd_ep_ptr", "%f_tg_e");
+                let element = Element {
+                    row: "%r_gt",
+                    col: "%r_gc",
+                    stored: "%r_gt",
+                    group: read.group,
+                    rows: read.rows,
+                    cols: lim_c_reg,
+                };
+                let made = read.hooked.element(body, &["%f_tg_e"], element, read.accurate);
+                let made_as = read.hooked.program.outputs().first().map_or(Dtype::F32, |output| output.dtype);
+                emit_tgmm_made_element(body, made_as, &made);
+            }
+            _ => match elem_bytes {
+                4 => body.push("ld.global.u32 %r_val, [%rd_ep_ptr];".into()),
+                2 => body.push("ld.global.u16 %uh0, [%rd_ep_ptr];".into()),
+                _ => body.push("ld.global.u8 %r_val, [%rd_ep_ptr];".into()),
+            },
         }
         body.push(format!("L_ST_{pfx}:"));
         if core_matrix_layout {
@@ -3390,8 +3490,8 @@ pub(crate) fn emit_tgmm_transpose_stage(
 /// How a `tgmm`'s operands reach its stages: loaded by TMA K-major, as block-scaled codes lie transposed (`KMajor`);
 /// loaded by TMA as they lie, each a `[tile_k, columns]` box of its rows MN-major (`MnMajor`, the swizzle of `a`'s
 /// atoms, `dY`'s, and of `b`'s, `X`'s), which both tensor cores' descriptors read untransposed; or copied through a
-/// transpose by the staging threads (`Transposed`): rows a table gathers, rows not whole 16-byte pieces apart, or
-/// a type no MN-major descriptor of the family reads. Copied through a transpose, a B300's step of 64 rows waited
+/// transpose by the staging threads (`Transposed`): rows a table gathers or a program reads (`tgmm_reads`), rows
+/// not whole 16-byte pieces apart, or a type no MN-major descriptor of the family reads. Copied through a transpose, a B300's step of 64 rows waited
 /// on 64 threads' scalar loads in turn, 0.16% of its tensor cores' rate (row 20063).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TgmmLoads {
@@ -3406,10 +3506,10 @@ impl TgmmLoads {
         !matches!(self, Self::Transposed)
     }
 
-    /// The loads of `req`'s operands as `plan` tiles them. Unscaled rows load MN-major on Blackwell and Hopper where no table
-    /// gathers them, both lie whole 16-byte pieces apart (`N` and `K` columns) and each CTA's columns of either
+    /// The loads of `req`'s operands as `plan` tiles them, read through `reads`' programs. Unscaled rows load
+    /// MN-major on Blackwell and Hopper where no table gathers them and no program reads them, both lie whole 16-byte pieces apart (`N` and `K` columns) and each CTA's columns of either
     /// are an atom a swizzle lays, the ABI stating the columns' multiple (`plan_grouped_tgmm_called`).
-    pub(crate) fn planned(req: GemmPlanRequest, plan: GemmLaunchPlan) -> Self {
+    pub(crate) fn planned(req: GemmPlanRequest, plan: GemmLaunchPlan, reads: GemmReads) -> Self {
         if matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4) {
             return if plan.uses_tma { Self::KMajor } else { Self::Transposed };
         }
@@ -3419,7 +3519,8 @@ impl TgmmLoads {
                 .filter(|&swizzle| gemm_tma_swizzle_legal(plan.family, req.dtype, columns, swizzle))
         };
         let rows_lie = matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma)
-            && !matches!(req.gather_mode, GemmGatherMode::GatheredSteps)
+            && matches!(req.gather_mode, GemmGatherMode::None)
+            && reads == GemmReads::NONE
             && gemm_row_stride_tma_aligned(req.dtype, req.n)
             && gemm_row_stride_tma_aligned(req.dtype, req.k);
         match (atoms(plan.tile_m / cta_group), atoms(plan.tile_n / cta_group)) {
@@ -3630,7 +3731,7 @@ fn build_tgmm_hopper(
 ) -> PtxKernel {
     let req = spec.req;
     let hooked = hooks.epilogue();
-    let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredSteps);
+    let gathers = tgmm_gathers(req.gather_mode);
     let splits = plan.splits.max(1);
     let tile_m = plan.tile_m;
     let tile_n = plan.tile_n;
@@ -3684,10 +3785,7 @@ fn build_tgmm_hopper(
     }
     body.push("ld.param.u64 %rd_off, [p_offsets];".into());
     body.push("cvta.to.global.u64 %rd_off, %rd_off;".into());
-    if has_gather {
-        body.push("ld.param.u64 %rd_gath, [p_gather];".into());
-        body.push("cvta.to.global.u64 %rd_gath, %rd_gath;".into());
-    }
+    emit_load_tgmm_gathers(&mut body, gathers);
     emit_load_epilogue_scales(&mut body, spec.epilogue_scales, true);
     if req.accumulate {
         body.push("ld.param.u64 %rd_acc_in, [p_acc_in];".into());
@@ -3807,7 +3905,8 @@ fn build_tgmm_hopper(
             a_bytes,
             row_bytes,
             plan.threads_per_block,
-            has_gather,
+            gathers,
+            tgmm_reads(hooks, gathers, req.accurate),
             true,
             "%r_nbase",
             "%r_kbase",
@@ -3968,6 +4067,8 @@ fn build_tgmm_hopper(
         PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),
         PtxRegDecl::named(PtxType::F32, &["%f_ab_ts", "%f_ep_tmp"]),
     ];
+    let mut reg_decls = reg_decls;
+    reg_decls.extend(tgmm_stage_registers());
     let reg_decls = if has_step_scales {
         let mut decls = reg_decls;
         decls.extend([
@@ -4106,7 +4207,7 @@ fn build_tgmm_mma_sync(
 ) -> PtxKernel {
     let req = spec.req;
     let hooked = hooks.epilogue();
-    let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredSteps);
+    let gathers = tgmm_gathers(req.gather_mode);
     let splits = plan.splits.max(1);
     let tile_m = plan.tile_m;
     let tile_n = plan.tile_n;
@@ -4144,10 +4245,7 @@ fn build_tgmm_mma_sync(
     body.push("cvta.to.global.u64 %rd_x, %rd_x;".into());
     body.push("ld.param.u64 %rd_off, [p_offsets];".into());
     body.push("cvta.to.global.u64 %rd_off, %rd_off;".into());
-    if has_gather {
-        body.push("ld.param.u64 %rd_gath, [p_gather];".into());
-        body.push("cvta.to.global.u64 %rd_gath, %rd_gath;".into());
-    }
+    emit_load_tgmm_gathers(&mut body, gathers);
     emit_load_epilogue_scales(&mut body, spec.epilogue_scales, true);
     if req.accumulate {
         body.push("ld.param.u64 %rd_acc_in, [p_acc_in];".into());
@@ -4235,7 +4333,8 @@ fn build_tgmm_mma_sync(
         a_bytes,
         row_bytes,
         threads_per_block,
-        has_gather,
+        gathers,
+        tgmm_reads(hooks, gathers, req.accurate),
         false,
         "%r_nbase",
         "%r_kbase",
@@ -4402,6 +4501,8 @@ fn build_tgmm_mma_sync(
         PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),
         PtxRegDecl::named(PtxType::F32, &["%f_ab_ts", "%f_ep_tmp"]),
     ];
+    let mut reg_decls = reg_decls;
+    reg_decls.extend(tgmm_stage_registers());
     let reg_decls = if has_step_scales {
         let mut decls = reg_decls;
         decls.extend([
@@ -4479,8 +4580,10 @@ pub fn plan_grouped_tgmm_called(
     facts: NvidiaTargetFacts,
     hooks: Hooks<'_>,
 ) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
-    // An operand's program is a product's; an epilogue's further outputs lie `[rows, cols]`, one group's.
-    if hooks.a.is_some() || hooks.b.is_some() || hooks.epilogue.is_some_and(|program| program.outputs().len() > 1) {
+    // An epilogue's further outputs lie `[rows, cols]`, one group's; an operand's program reads its elements
+    // (`emit_tgmm_transpose_stage`), whose columns no packing's groups lie along.
+    let packed = [hooks.a, hooks.b].into_iter().flatten().any(|read| matches!(read.stored, Stored::Packed(_)));
+    if packed || hooks.epilogue.is_some_and(|program| program.outputs().len() > 1) {
         return Err(GemmPlanError::ProgramUnfit.into());
     }
     let spec = tgmm_summed_whole(spec, hooks);
@@ -4503,11 +4606,14 @@ pub fn plan_grouped_tgmm_called(
     let (plan, _) = derive_gemm_plan_for_layout(spec.req, facts, (false, 1), GemmReads::NONE)?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredSteps);
+    let gathers = tgmm_gathers(req.gather_mode);
     let splits = plan.splits.max(1);
-    let loads = TgmmLoads::planned(req, plan);
+    let loads = TgmmLoads::planned(req, plan, hooks.reads());
+    // Block-scaled codes lie transposed (`[N, M]`, `[K, M]`), their rows the products' columns: no table gathers them.
     if is_block_scaled_in
-        && (!matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) || loads != TgmmLoads::KMajor)
+        && (!matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+            || loads != TgmmLoads::KMajor
+            || gathers != [false, false])
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
@@ -4530,7 +4636,12 @@ pub fn plan_grouped_tgmm_called(
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         splits,
-        if has_gather { "gath" } else { "seq" },
+        match gathers {
+            [false, false] => "seq",
+            [true, false] => "gtok",
+            [false, true] => "gath",
+            [true, true] => "gboth",
+        },
         if matches!(loads, TgmmLoads::MnMajor { .. }) { "_mn" } else { "" },
         bs_tag,
         if spec.input_tiled_scales { "_its" } else { "" },
@@ -4602,19 +4713,23 @@ pub fn plan_grouped_tgmm_called(
             FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [DimConstraint::AtLeast(2), d_any, d_any, d_any, d_any], same_dtype_as_arg: None },
         ]
     } else {
-        let x_rows_dim = if has_gather {
-            d_any
-        } else {
+        // X's rows are dY's where neither is gathered; a table's entries are the call's rows otherwise.
+        let x_rows_dim = if gathers == [false, false] {
             DimConstraint::EqArgDim { arg: 0, dim: 0 }
+        } else {
+            d_any
         };
         // Rows TMA loads as they lie start whole 16-byte pieces apart (`TgmmLoads::MnMajor`).
         let columns = match (loads, req.dtype.checked_tile_bytes(1)) {
             (TgmmLoads::MnMajor { .. }, Some(bytes)) => DimConstraint::LogicalMultipleOf(16 / bytes),
             _ => d_any,
         };
+        // An operand read through a program lies as its own type (`hooked::Read`), each other as the product's.
+        let [a_mask, b_mask] = [hooks.a, hooks.b].map(|read| read.map_or(in_mask, |read| read.stored.buffer_mask()));
+        let b_same = (hooks.a.is_none() && hooks.b.is_none()).then_some(0);
         vec![
-            FormalBufferSpec { dtype_mask: in_mask, rank: Some(2), dims: [d_any, columns, d_any, d_any, d_any], same_dtype_as_arg: None },
-            FormalBufferSpec { dtype_mask: in_mask, rank: Some(2), dims: [x_rows_dim, columns, d_any, d_any, d_any], same_dtype_as_arg: Some(0) },
+            FormalBufferSpec { dtype_mask: a_mask, rank: Some(2), dims: [d_any, columns, d_any, d_any, d_any], same_dtype_as_arg: None },
+            FormalBufferSpec { dtype_mask: b_mask, rank: Some(2), dims: [x_rows_dim, columns, d_any, d_any, d_any], same_dtype_as_arg: b_same },
             FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [DimConstraint::AtLeast(2), d_any, d_any, d_any, d_any], same_dtype_as_arg: None },
         ]
     };
@@ -4687,15 +4802,26 @@ pub fn plan_grouped_tgmm_called(
         }
         scalar_rules.extend([ScalarParamRule::Any, ScalarParamRule::Any]);
     }
-    if has_gather {
+    // Each gathered operand's table, an entry for each of the call's rows: dY's (`p_gather_a`), then X's (`p_gather`).
+    // The call's rows are X's where only dY's are gathered, dY's where they are not, else its table's.
+    let table = |dims: DimConstraint| FormalBufferSpec {
+        dtype_mask: s32_mask,
+        rank: Some(1),
+        dims: [dims, d_any, d_any, d_any, d_any],
+        same_dtype_as_arg: None,
+    };
+    let mut table_a = None;
+    if gathers[0] {
+        table_a = Some(arg_specs.len() as u8);
+        params.push(PtxParam { name: "p_gather_a".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        arg_specs.push(table(if gathers[1] { d_any } else { DimConstraint::EqArgDim { arg: 1, dim: 0 } }));
+        scalar_rules.push(ScalarParamRule::Any);
+    }
+    if gathers[1] {
         params.push(PtxParam { name: "p_gather".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: s32_mask,
-            rank: Some(1),
-            dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, d_any, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
+        arg_specs.push(table(DimConstraint::EqArgDim { arg: table_a.unwrap_or(0), dim: 0 }));
         scalar_rules.push(ScalarParamRule::Any);
     }
     let scales = spec.epilogue_scales;
@@ -4813,9 +4939,15 @@ pub fn plan_grouped_tgmm_called(
             ScalarParamRule::SubArgDim { arg: 2, dim: 0, sub: 1 },
             ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
             ScalarParamRule::EqArgDim { arg: 1, dim: 1 },
-            ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
+            ScalarParamRule::EqArgDim { arg: table_a.unwrap_or(0), dim: 0 },
             ScalarParamRule::EqArgDim { arg: 1, dim: 0 },
         ]);
+    }
+    // dY's own rows, which its table names (`tgmm_gathers`).
+    if table_a.is_some() {
+        params.push(PtxParam { name: "p_m_a".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+        param_roles.push(FormalParamRole::ScalarU32);
+        scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
     }
 
     if let Some(hooked) = hooks.epilogue() {
@@ -4830,6 +4962,21 @@ pub fn plan_grouped_tgmm_called(
         };
         let groups = DimConstraint::SubMulArgDim { arg: 2, dim: 0, sub: 1, mul: 1 };
         hooked.declare(&mut declared, Extents { rows, cols, groups })?;
+    }
+    // An operand's program's sides over its own rows and columns: dY's `[M, N]` (its own rows where a table
+    // gathers them), X's `[M_src, K]`, each by its group (`tgmm_reads`).
+    for (read, role, arg) in [(hooks.a, Role::A, 0u8), (hooks.b, Role::B, 1u8)] {
+        let Some(read) = read else { continue };
+        let mut declared = Declared {
+            params: &mut params,
+            param_roles: &mut param_roles,
+            scalar_rules: &mut scalar_rules,
+            arg_specs: &mut arg_specs,
+            ret_specs: &mut ret_specs,
+        };
+        let groups = DimConstraint::SubMulArgDim { arg: 2, dim: 0, sub: 1, mul: 1 };
+        let extents = Extents { rows: Extent::of(arg, 0), cols: Extent::of(arg, 1), groups };
+        Hooked::of(read.program, role).declare(&mut declared, extents)?;
     }
     let zeroed_ret_indices = if splits > 1 && !req.accumulate {
         vec![0]
@@ -4897,7 +5044,7 @@ pub fn emit_grouped_tgmm_ptx_called(
         NvidiaIsaFamily::BlackwellTcgen05Tmem => build_tgmm_blackwell(
             spec,
             plan,
-            TgmmLoads::planned(spec.req, plan),
+            TgmmLoads::planned(spec.req, plan, hooks.reads()),
             planned.kernel_name,
             planned.params,
             hooks,
@@ -4905,7 +5052,7 @@ pub fn emit_grouped_tgmm_ptx_called(
         NvidiaIsaFamily::HopperWgmmaTma => build_tgmm_hopper(
             spec,
             plan,
-            TgmmLoads::planned(spec.req, plan),
+            TgmmLoads::planned(spec.req, plan, hooks.reads()),
             planned.kernel_name,
             planned.params,
             hooks,
