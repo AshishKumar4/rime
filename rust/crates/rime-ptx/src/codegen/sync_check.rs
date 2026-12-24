@@ -21,7 +21,7 @@
 //! of these statements and their semantics as `nvgpu-lean` states them.
 
 use crate::codegen::abi::FormalKernelAbi;
-use crate::codegen::inst::{Access, Operand, PtxBody, PtxInst, PtxStmt, Reg, ScalarOp, parse_ptx_body};
+use crate::codegen::inst::{Access, Operand, PtxBody, PtxInst, PtxStmt, Reg, ScalarOp, Space, parse_ptx_body};
 use crate::codegen::ir::PtxKernel;
 
 /// What a Mode B ring printed, which its kernel's body checks its sync ops against (`sync_check`): the labels its
@@ -56,19 +56,30 @@ pub(crate) struct WsSide {
 /// What a side of a warp-specialized ring does each step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WsRole {
-    /// Waits for its slot's full barrier, multiplies, and frees the slot (after a proxy fence where TMA writes it,
-    /// `async_writes`), its loop `L_WS_CK`.
-    Consumer { async_writes: bool },
+    /// Waits for its slot's full barrier, multiplies, and frees the slot as `Consumed` says, its loop `L_WS_CK`.
+    Consumer(Consumed),
     /// Waits for its slot's empty barrier, writes its stage and completes the full one as `arrival` says (its owned
     /// spellings), its loop `k_loop` leaving to `done` and its spin `L_<role>_SPIN_E`.
     Producer { role: String, k_loop: String, done: String, arrival: OwnedArrival },
+}
+
+/// How consumers multiply a slot and free it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Consumed {
+    /// Synchronous products (`mma.sync`), then the consumers' named barrier and thread 0's arrival on the empty
+    /// barrier, after a proxy fence where TMA writes the slot next (`async_writes`).
+    Synchronously { async_writes: bool },
+    /// Hopper's asynchronous products (`wgmma`) between `wgmma.fence` and their commit, after a proxy fence where
+    /// `cp.async` wrote the slot (`copied`); once they have read it, every consumer thread arrives on the empty barrier,
+    /// and a stage of the products' registers alone follows.
+    Wgmma { copied: bool },
 }
 
 /// [`Arrival`], owned by the side it describes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum OwnedArrival {
     Transactions(u32),
-    Copies(String),
+    Copies { arrive: String, proxied: bool },
 }
 
 /// Every ring a kernel prints, each as its engine knows it.
@@ -197,6 +208,12 @@ enum Item {
     Issue { loads: bool },
     /// What a step computes from its slot: no synchronization at all.
     Compute,
+    /// The asynchronous products of a Hopper step (`wgmma`), between `wgmma.fence` and their commit: one at least,
+    /// with the register arithmetic of their descriptors, unconditional and straight through.
+    Multiply,
+    /// What a Hopper step does once its slot is free: register arithmetic, loads from global memory (its scales) and
+    /// branches of its own, never a product or an access to shared memory, where the freed slot lies.
+    After,
 }
 
 /// A ring's protocol as its statements: the template, whether its barriers are mbarriers (whose phases never
@@ -227,6 +244,8 @@ fn template(
             "<issue>" => Item::Issue { loads: false },
             "<load>" => Item::Issue { loads: true },
             "<compute>" => Item::Compute,
+            "<multiply>" => Item::Multiply,
+            "<after>" => Item::After,
             text => Item::Stmt(Box::new(stmt_of(text))),
         })
         .collect();
@@ -328,8 +347,7 @@ fn ws_side(side: &WsSide) -> Template {
     let WsSide { stages, stride, full, empty, wait, arrive, role } = side;
     let mut lines: Vec<String> = Vec::new();
     let name = match role {
-        WsRole::Consumer { async_writes } => {
-            let (id, threads) = CONSUMERS;
+        WsRole::Consumer(consumed) => {
             lines.extend([
                 "mov.u32 %r_kidx, 0;".into(),
                 "L_WS_CK:".into(),
@@ -341,18 +359,37 @@ fn ws_side(side: &WsSide) -> Template {
                 "L_WS_SPIN_F:".into(),
                 format!("{wait} %p_wait, [%r_fbar], %r_par;"),
                 "@!%p_wait bra L_WS_SPIN_F;".into(),
-                "<compute>".into(),
             ]);
-            if *async_writes {
-                lines.push("fence.proxy.async.shared::cta;".into());
+            match *consumed {
+                Consumed::Synchronously { async_writes } => {
+                    let (id, threads) = CONSUMERS;
+                    lines.push("<compute>".into());
+                    if async_writes {
+                        lines.push("fence.proxy.async.shared::cta;".into());
+                    }
+                    lines.extend([
+                        format!("bar.sync {id}, {threads};"),
+                        "@!%p_t0 bra L_WS_SKIP_E;".into(),
+                        format!("add.u32 %r_fbar, {empty}, %r_boff;"),
+                        format!("{arrive} [%r_fbar];"),
+                        "L_WS_SKIP_E:".into(),
+                    ]);
+                }
+                Consumed::Wgmma { copied } => {
+                    if copied {
+                        lines.push("fence.proxy.async.shared::cta;".into());
+                    }
+                    lines.extend([
+                        "wgmma.fence.sync.aligned;".into(),
+                        "<multiply>".into(),
+                        "wgmma.commit_group.sync.aligned;".into(),
+                        "wgmma.wait_group.sync.aligned 0;".into(),
+                        format!("add.u32 %r_fbar, {empty}, %r_boff;"),
+                        format!("{arrive} [%r_fbar];"),
+                        "<after>".into(),
+                    ]);
+                }
             }
-            lines.extend([
-                format!("bar.sync {id}, {threads};"),
-                "@!%p_t0 bra L_WS_SKIP_E;".into(),
-                format!("add.u32 %r_fbar, {empty}, %r_boff;"),
-                format!("{arrive} [%r_fbar];"),
-                "L_WS_SKIP_E:".into(),
-            ]);
             lines.extend(ws_step(*stages));
             lines.extend(["add.u32 %r_kidx, %r_kidx, 1;".into(), "bra L_WS_CK;".into(), "L_WS_CK_DONE:".into()]);
             "ring side L_WS_CK".to_owned()
@@ -377,12 +414,13 @@ fn ws_side(side: &WsSide) -> Template {
                     format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_pbar], {bytes};"),
                     "<load>".into(),
                 ]),
-                OwnedArrival::Copies(copies_arrive) => lines.extend([
-                    "<issue>".into(),
-                    format!("add.u32 %r_pbar, {full}, %r_boff;"),
-                    format!("{copies_arrive} [%r_pbar];"),
-                    format!("{arrive} [%r_pbar];"),
-                ]),
+                OwnedArrival::Copies { arrive: copies_arrive, proxied } => {
+                    let fence = "fence.proxy.async.shared::cta;".to_owned();
+                    lines.extend(proxied.then(|| fence.clone()));
+                    lines.extend(["<issue>".into(), format!("add.u32 %r_pbar, {full}, %r_boff;"), format!("{copies_arrive} [%r_pbar];")]);
+                    lines.extend(proxied.then_some(fence));
+                    lines.push(format!("{arrive} [%r_pbar];"));
+                }
             }
             lines.extend(ws_step(*stages));
             lines.extend(["add.u32 %r_kidx, %r_kidx, 1;".into(), format!("bra {k_loop};")]);
@@ -506,7 +544,7 @@ fn matched(stmts: &[PtxStmt], template: &Template) -> Result<(usize, usize), Str
                 }
                 q += 1;
             }
-            Item::Issue { .. } | Item::Compute => {
+            Item::Issue { .. } | Item::Compute | Item::Multiply | Item::After => {
                 let Some(Item::Stmt(next)) = template.items.get(i + 1) else {
                     return Err(format!("{name}: a stage ends its template"));
                 };
@@ -525,11 +563,17 @@ fn matched(stmts: &[PtxStmt], template: &Template) -> Result<(usize, usize), Str
 /// slot's barrier in `%r_pbar` that complete the transactions its producer expects, straight through.
 fn inert(span: &[PtxStmt], stage: &Item, inputs: &[String]) -> Result<(), String> {
     let own = |target: &str| span.iter().any(|stmt| matches!(stmt, PtxStmt::Label(l) if l == target));
+    let unconditional = || span.iter().all(|stmt| matches!(stmt, PtxStmt::Op { guard: None, inst } if !matches!(inst, PtxInst::Bra { .. })));
     if let Item::Issue { loads: true } = stage {
-        let unconditional = span.iter().all(|stmt| matches!(stmt, PtxStmt::Op { guard: None, inst } if !matches!(inst, PtxInst::Bra { .. })));
         let loaded = span.iter().any(|stmt| matches!(stmt, PtxStmt::Op { inst: PtxInst::TmaLoad { .. }, .. }));
-        if !(unconditional && loaded) {
+        if !(unconditional() && loaded) {
             return Err("its producer's loads are not unconditional, straight through and at least one".into());
+        }
+    }
+    if let Item::Multiply = stage {
+        let multiplied = span.iter().any(|stmt| matches!(stmt, PtxStmt::Op { inst: PtxInst::WgmmaMma { .. }, .. }));
+        if !(unconditional() && multiplied) {
+            return Err("its products are not unconditional, straight through and at least one".into());
         }
     }
     for stmt in span {
@@ -539,7 +583,19 @@ fn inert(span: &[PtxStmt], stage: &Item, inputs: &[String]) -> Result<(), String
             return Err(format!("its stage's `{stmt}` writes the ring's {register}"));
         }
         let fits = match (stage, inst) {
+            (Item::Multiply, inst) => {
+                matches!(inst, PtxInst::Scalar { .. } | PtxInst::Pack { .. } | PtxInst::Unpack { .. } | PtxInst::WgmmaMma { .. })
+            }
+            (Item::After, PtxInst::Bra { target }) => own(target),
+            (Item::After, inst) => matches!(
+                inst,
+                PtxInst::Scalar { .. }
+                    | PtxInst::Pack { .. }
+                    | PtxInst::Unpack { .. }
+                    | PtxInst::Load { space: Space::Global, .. }
+            ),
             (_, PtxInst::Bra { target }) => own(target),
+            (_, PtxInst::WgmmaMma { .. }) => false,
             (Item::Issue { loads: false }, PtxInst::CpAsync { .. }) => true,
             (Item::Issue { loads: true }, PtxInst::TmaLoad { bar, .. }) => {
                 bar.offset == 0 && matches!(&bar.base, Operand::Reg(r) if r.as_str() == "%r_pbar")
@@ -684,7 +740,7 @@ mod tests {
         WsRing::start(&mut body);
         body.push("L_P_TILE:".to_owned());
         let arrival =
-            if transactions { Arrival::Transactions(4096) } else { Arrival::Copies("cp.async.mbarrier.arrive.noinc.shared::cta.b64") };
+            if transactions { Arrival::Transactions(4096) } else { Arrival::Copies { arrive: "cp.async.mbarrier.arrive.noinc.shared::cta.b64", proxied: false } };
         let producer = ring.produce(&mut body, ("P", "L_PK", "L_P_NEXT"), arrival, |body, _kidx, psbase, pbar| {
             if transactions {
                 assert_eq!((psbase, pbar), ("%r_psbase", "%r_pbar"));
@@ -695,6 +751,67 @@ mod tests {
         });
         body.extend(["L_P_NEXT:".to_owned(), "@%p_tile bra L_P_TILE;".to_owned(), "L_EXIT:".to_owned(), "ret;".to_owned()]);
         (parsed(&body), vec![consumer, producer])
+    }
+
+    /// The one product the Hopper test kernels issue.
+    fn hopper_product() -> String {
+        crate::codegen::gemm::epilogue::format_hopper_wgmma_ss_inst_major(
+            crate::codegen::ir::MmaDType::Bf16,
+            8,
+            16,
+            "%f0,%f1,%f2,%f3",
+            "%rd_da",
+            "%rd_db",
+            false,
+        )
+    }
+
+    /// A warp-specialized ring as Hopper's kernels print it: the consumers' `wgmma` walk, whose products' registers a
+    /// stage after the slot's release scales, and a TMA producer's, beside a gathered-rows producer copying into the
+    /// slots the tensor cores read (`copied`), each side's counters started before its tile loop.
+    fn hopper(copied: bool) -> (Vec<PtxStmt>, Vec<Ring>) {
+        let ring = WsRing {
+            stages: 3,
+            stride: 8192,
+            full: "%r_bars",
+            empty: "%r_ebars",
+            wait: "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64",
+            arrive: "mbarrier.arrive.release.cta.shared::cta.b64 _,",
+        };
+        let product = hopper_product();
+        let mut body = vec!["mov.u32 %r_tid, %tid.x;".to_owned(), "@%p_prod bra L_PROD;".to_owned()];
+        WsRing::start(&mut body);
+        body.push("L_C_TILE:".to_owned());
+        let consumer = ring.consume_wgmma(
+            &mut body,
+            copied,
+            |body, _kidx, sbase| {
+                body.push(format!("shr.u32 %r_da, {sbase}, 4;"));
+                body.push("cvt.u64.u32 %rd_da, %r_da;".to_owned());
+                body.push(product.clone());
+            },
+            |body, _kidx| body.push("add.f32 %f_s0, %f_s0, %f0;".to_owned()),
+        );
+        body.extend(["@%p_tile bra L_C_TILE;".to_owned(), "bra L_EXIT;".to_owned(), "L_PROD:".to_owned()]);
+        body.push("@%p_aux bra L_AUX;".to_owned());
+        WsRing::start(&mut body);
+        body.push("L_P_TILE:".to_owned());
+        let loads = ring.produce(&mut body, ("P", "L_PK", "L_P_NEXT"), Arrival::Transactions(4096), |body, _, _, _| {
+            body.push(TMA_LOAD.to_owned());
+        });
+        body.extend(["L_P_NEXT:".to_owned(), "@%p_tile bra L_P_TILE;".to_owned(), "bra L_EXIT;".to_owned(), "L_AUX:".to_owned()]);
+        let mut rings = vec![consumer, loads];
+        if copied {
+            WsRing::start(&mut body);
+            body.push("L_A_TILE:".to_owned());
+            let arrival = Arrival::Copies { arrive: "cp.async.mbarrier.arrive.noinc.shared::cta.b64", proxied: true };
+            rings.push(ring.produce(&mut body, ("A", "L_AK", "L_A_NEXT"), arrival, |body, _, psbase, _| {
+                body.push(format!("cp.async.cg.shared.global [{psbase}], [%rd_a], 16;"));
+            }));
+            body.extend(["L_A_NEXT:".to_owned(), "@%p_tile bra L_A_TILE;".to_owned()]);
+        }
+        body.extend(["L_EXIT:".to_owned(), "ret;".to_owned()]);
+        (parsed(&body), rings)
     }
 
     /// Every ring the engines print, at every depth with its steps known or not and on both transports, is its template.
@@ -709,6 +826,45 @@ mod tests {
         for transactions in [true, false] {
             let (stmts, rings) = warp_specialized(transactions);
             check_rings(&stmts, &rings).unwrap_or_else(|why| panic!("{transactions}: {why}"));
+        }
+        for copied in [false, true] {
+            let (stmts, rings) = hopper(copied);
+            check_rings(&stmts, &rings).unwrap_or_else(|why| panic!("Hopper, copied {copied}: {why}"));
+        }
+    }
+
+    /// A Hopper side off its template is refused: a free before the products have read the slot, products past their
+    /// commit or before their fence, a free by one thread, no proxy fence before products read gathered rows, copies
+    /// whose thread arrives before fencing its own writes or that write the slot before fencing the tensor cores'
+    /// reads, a stage after the free that waits on the products, issues one or reads the freed slot, and a step with
+    /// no product or a guarded one.
+    #[test]
+    fn a_hopper_side_off_its_template_is_refused() {
+        let (plain, rings) = hopper(false);
+        let (copied, copied_rings) = hopper(true);
+        let release = "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];";
+        let fence = "fence.proxy.async.shared::cta;";
+        let product = hopper_product();
+        // A second product just after the slot's release, the first still between its fence and commit.
+        let product_past_free = |stmts: &[PtxStmt]| {
+            edited(stmts, "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];", &[&product], true)
+        };
+        let cases: [(&str, Vec<PtxStmt>, &[Ring]); 12] = [
+            ("a free before the products read the slot", edited(&plain, "wgmma.wait_group.sync.aligned 0;", &[], false), &rings),
+            ("products past their commit", edited(&plain, "wgmma.commit_group.sync.aligned;", &[], false), &rings),
+            ("products before their fence", edited(&plain, "wgmma.fence.sync.aligned;", &[], false), &rings),
+            ("a free by thread 0 alone", edited(&plain, release, &[&format!("@%p_t0 {release}")], false), &rings),
+            ("products of gathered rows without a proxy fence", without_nth(&copied, fence, 0), &copied_rings),
+            ("copies that write before fencing the tensor cores' reads", without_nth(&copied, fence, 1), &copied_rings),
+            ("a copier arriving before fencing its own writes", without_nth(&copied, fence, 2), &copied_rings),
+            ("a stage after the free that waits on products", edited(&plain, "add.f32 %f_s0, %f_s0, %f0;", &["wgmma.wait_group.sync.aligned 0;"], true), &rings),
+            ("a product past the free", product_past_free(&plain), &rings),
+            ("a read of the freed slot", edited(&plain, "add.f32 %f_s0, %f_s0, %f0;", &["ld.shared.u32 %r_da, [%r_sbase];"], true), &rings),
+            ("no product", without_nth(&plain, &product, 0), &rings),
+            ("a guarded product", edited(&plain, &product, &[&format!("@%p_row {product}")], false), &rings),
+        ];
+        for (what, stmts, rings) in &cases {
+            refused(stmts, rings, what);
         }
     }
 

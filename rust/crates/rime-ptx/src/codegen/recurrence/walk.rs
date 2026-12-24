@@ -65,6 +65,9 @@ pub struct ChannelWalkSpec {
     /// `starts: S32[B, T]`: a packed document's first token (nonzero), its state from zero.
     pub has_starts: bool,
     pub uses_pdl: bool,
+    /// The tokens a span walks, whose entering states the forward leaves (`entering [B, spans, C]`): zero, as
+    /// many as fill the target's multiprocessors (`derive_walk_layout`); else those, whole turns of the forward's.
+    pub span_tokens: u32,
 }
 
 /// A channel walk's program layout (`derive_walk_layout`): `threads` a program, `vec` adjacent channels a thread,
@@ -96,7 +99,8 @@ const WALK_SCALARS: u32 = 40;
 /// divides the channels, else one; a program whole warps, at most four, as few as the channels take; a turn the
 /// most tokens, a power of two, whose loads (the writes and decays, and the backward's output gradients) a
 /// thread's share of the register file holds beside its scalars; as many spans a row as fill the target's
-/// multiprocessors at that residency, each whole turns.
+/// multiprocessors at that residency, each whole turns, or the spans of `spec.span_tokens` where it states them
+/// (another target's layout, whose turns are this one's: they read the family's register file, not its count).
 pub fn derive_walk_layout(
     spec: &ChannelWalkSpec,
     facts: NvidiaTargetFacts,
@@ -131,13 +135,21 @@ pub fn derive_walk_layout(
     let turn = if backward { turn_of(3) } else { forward_turn };
     let registers = 2 * vec * forward_turn + WALK_SCALARS;
     let resident = (facts.block_registers / (threads * registers)).clamp(1, (facts.resident_threads / threads).max(1));
-    let wanted = facts.multiprocessors.max(1) * resident;
-    let spans_wanted = wanted.div_ceil(blocks.saturating_mul(rows)).max(1);
-    let fewest = length.div_ceil(CUDA_MAX_GRID_YZ);
-    let tokens = length.div_ceil(spans_wanted).max(fewest).div_ceil(forward_turn) * forward_turn;
+    let tokens = if spec.span_tokens == 0 {
+        let wanted = facts.multiprocessors.max(1).saturating_mul(resident);
+        let spans_wanted = wanted.div_ceil(blocks.saturating_mul(rows)).max(1);
+        let fewest = length.div_ceil(CUDA_MAX_GRID_YZ);
+        let least = length.div_ceil(spans_wanted).max(fewest);
+        least.checked_next_multiple_of(forward_turn).ok_or(RecurrencePlanError::InvalidDimensions)?
+    } else if spec.span_tokens.is_multiple_of(forward_turn) {
+        spec.span_tokens
+    } else {
+        return Err(RecurrencePlanError::InvalidDimensions);
+    };
     let spans = length.div_ceil(tokens);
-    // A token's position is a `u32` register: the last span's furthest, past the row, too.
-    if u64::from(spans) * u64::from(tokens) > u64::from(u32::MAX) {
+    // A row's spans lie along the grid's second axis; a token's position is a `u32` register: the last span's
+    // furthest, past the row, too.
+    if spans > CUDA_MAX_GRID_YZ || u64::from(spans) * u64::from(tokens) > u64::from(u32::MAX) {
         return Err(RecurrencePlanError::InvalidDimensions);
     }
     Ok(WalkLayout { threads, vec, blocks, tokens, spans, turn, turns: tokens / turn })
@@ -1145,6 +1157,7 @@ mod tests {
             channels,
             has_starts,
             uses_pdl: false,
+            span_tokens: 0,
         }
     }
 
@@ -1193,6 +1206,30 @@ mod tests {
             }
         }
         [y, fin, dx, dg, dstate]
+    }
+
+    #[test]
+    fn a_walk_spans_the_tokens_another_targets_layout_states_and_refuses_a_span_it_cannot_lay() {
+        // RG-LRU's 2560 channels over four 2048-token rows on a PCIe H100 (114 multiprocessors), given the span
+        // the catalog part's 132 derive: both directions planned at it, whole turns; a span not whole turns, and
+        // a row of every u32 token, refused, not wrapped.
+        let catalog = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let pcie = NvidiaTargetFacts { multiprocessors: 114, ..catalog };
+        let mut walk = ChannelWalkSpec { target_sm: TargetSm::Sm90a, ..spec(4, 2048, 2560, true) };
+        let stated = derive_walk_layout(&walk, catalog, false).unwrap();
+        assert_ne!(stated.tokens, derive_walk_layout(&walk, pcie, false).unwrap().tokens);
+        walk.span_tokens = stated.tokens;
+        for backward in [false, true] {
+            let layout = derive_walk_layout(&walk, pcie, backward).unwrap();
+            assert_eq!((layout.tokens, layout.spans), (stated.tokens, stated.spans));
+            assert_eq!(layout.turns * layout.turn, layout.tokens);
+        }
+        walk.span_tokens = stated.tokens + 1;
+        assert_eq!(derive_walk_layout(&walk, pcie, false), Err(RecurrencePlanError::InvalidDimensions));
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        for widest in [spec(256, u32::MAX, 2048, false), spec(1, u32::MAX, 32, false)] {
+            assert_eq!(derive_walk_layout(&widest, b300, false), Err(RecurrencePlanError::InvalidDimensions));
+        }
     }
 
     #[test]
