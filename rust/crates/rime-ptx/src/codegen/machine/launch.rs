@@ -185,6 +185,30 @@ pub fn run_ptx_grid_3d(
     params: &[(&str, ParamVal)],
     buffers: Vec<Vec<u8>>,
 ) -> EvalResult {
+    run_ptx_clusters(ptx_text, (grid, [1; 3]), threads, smem_bytes, params, buffers)
+}
+
+/// Runs `ptx_text` across `grid = [gx, gy, 1]` CTAs in clusters of `cluster` CTAs along x (a kernel whose CTAs pair,
+/// `.reqnctapercluster`), `gx` a multiple of it.
+pub fn run_ptx_cluster_grid(
+    ptx_text: &str,
+    (grid, cluster): ([u32; 2], u32),
+    threads: u32,
+    smem_bytes: u32,
+    params: &[(&str, ParamVal)],
+    buffers: Vec<Vec<u8>>,
+) -> EvalResult {
+    run_ptx_clusters(ptx_text, ([grid[0], grid[1], 1], [cluster, 1, 1]), threads, smem_bytes, params, buffers)
+}
+
+fn run_ptx_clusters(
+    ptx_text: &str,
+    (grid, cluster): ([u32; 3], [u32; 3]),
+    threads: u32,
+    smem_bytes: u32,
+    params: &[(&str, ParamVal)],
+    buffers: Vec<Vec<u8>>,
+) -> EvalResult {
     let lines = || ptx_text.lines().map(str::trim);
     // `.extern .shared .align 128 .b8 name[];`
     let shared = lines().find(|line| line.starts_with('.') && line.contains(".shared "));
@@ -192,7 +216,7 @@ pub fn run_ptx_grid_3d(
     let body = lines().skip_while(|line| *line != "{").skip(1).take_while(|line| *line != "}");
     let body: Vec<&str> = body.filter(|line| !line.starts_with('.')).collect();
     let body = parse_ptx_body(&body).unwrap_or_else(|why| panic!("{why}"));
-    let shape = Shape { grid, block: [threads, 1, 1], cluster: [1; 3], shared_bytes: smem_bytes };
+    let shape = Shape { grid, block: [threads, 1, 1], cluster, shared_bytes: smem_bytes };
     let arguments: Vec<(&str, Argument)> = params.iter().map(|(name, val)| (*name, argument(val))).collect();
     let run = numbers::run(&body, shared, shape, &arguments, buffers).unwrap_or_else(|why| panic!("{why}"));
     EvalResult {

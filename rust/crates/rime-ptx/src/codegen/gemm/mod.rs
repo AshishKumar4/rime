@@ -2866,10 +2866,10 @@ mod tests {
         // Row 20063: an unscaled `tgmm` whose rows `dY [T, N]` and `X [T, K]` lie whole 16-byte pieces apart loads
         // them by TMA as they lie (`TgmmLoads::MnMajor`: its tensor maps' boxes `tile_k` rows deep), and each step's
         // rows past its part of the group are zeroed: every group's `dY^T X` is exact past ragged bounds, an empty
-        // group, the operand's last row and a split of a group's rows, over one atom of `X` and two of `dY`. (A
-        // pair's CTAs share a cluster, which these launches give no block.)
+        // group, the operand's last row and a split of a group's rows, over one atom of `X` and two of `dY`, on one
+        // CTA and on a pair (a cluster of two, each loading its half of the tile's columns).
         use crate::codegen::machine::launch::{
-            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_f32s, run_ptx_grid, s32_bytes,
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_f32s, run_ptx_cluster_grid, s32_bytes,
         };
 
         let mut facts = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
@@ -2883,7 +2883,7 @@ mod tests {
                 .map(|i| bf16_to_f32(f32_to_bf16((((i * (2 * salt + 1) + salt) % 13) as f32 - 6.0) * 0.125)))
                 .collect()
         };
-        for (n_dim, k_dim, splits) in [(128usize, 64usize, 1u32), (128, 128, 2)] {
+        for (n_dim, k_dim, splits) in [(128usize, 64usize, 1u32), (128, 128, 2), (256, 128, 1), (256, 128, 2)] {
             let req = GemmPlanRequest {
                 kind: GemmKernelKind::GroupedTgmm,
                 output_dtype: GemmOutputDType::F32,
@@ -2918,9 +2918,9 @@ mod tests {
                 box_cols: dims[0],
                 elem_bytes: 2,
             };
-            let res = run_ptx_grid(
+            let res = run_ptx_cluster_grid(
                 &kern.ptx_text,
-                [plan.active_ctas, 1],
+                ([plan.active_ctas, 1], plan.cluster_ctas),
                 kern.threads_per_block,
                 kern.smem_bytes,
                 &[
