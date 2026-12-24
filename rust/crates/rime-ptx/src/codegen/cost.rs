@@ -1882,9 +1882,23 @@ mod tests {
             spec: rms_norm_spec(TargetSm::Sm103a, 4096),
             backward: true,
             fixed_ctas: Some(64),
+            opts: RowNormPriceOpts::default(),
         };
         let (_, bwd_progs, ..) = row_launch_work(bwd_fixed, 2048, 4096, &sm103).unwrap();
         assert_eq!(bwd_progs, 64);
+        let fwd_tot = RowPriceSpec::RowNorm {
+            spec: rms_norm_spec(TargetSm::Sm103a, 4096),
+            backward: false,
+            fixed_ctas: None,
+            opts: RowNormPriceOpts {
+                weight_dtype: Some(ReductionIoDType::F32),
+                has_total: true,
+                ..Default::default()
+            },
+        };
+        let (w_tot, _, _, smem_tot, _) = row_launch_work(fwd_tot, 2048, 4096, &sm103).unwrap();
+        assert_eq!(w_tot.whole_reductions, 0.0);
+        assert!(smem_tot <= 512);
     }
 
     #[test]
