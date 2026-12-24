@@ -495,7 +495,7 @@ impl Graph {
                 let module = Owned::new(context.clone(), module);
                 let kernel = Arc::new(EntryPoint::new(context.clone(), module.load_function("rime_ragged")?));
                 let mut tables = Vec::with_capacity(found.len());
-                for (received, among) in found {
+                for (received, among, _) in found {
                     let ranks = among.as_ref().map_or(1, |among| among.ranks().len() as u64);
                     let table = gpu.zeros(stream, BufferDType::U64, &[ranks])?;
                     // This rank's own is the whole table of one alone. The others' are given in `compile`.
@@ -1059,12 +1059,14 @@ fn one_thread(function: Arc<EntryPoint>, params: Vec<Param>) -> Work {
 /// The threads of a block of the ragged all-to-all's kernel, each moving sixteen bytes at a time where it can.
 const RAGGED_THREADS: u32 = 256;
 
-/// The received buffer of each ragged all-to-all of `frame` and its loops, with the ranks it is among, in the order
-/// the graph is built.
-fn ragged(frame: &Frame, found: &mut Vec<(usize, Option<Communicator>)>) {
+/// The received buffer of each ragged all-to-all of `frame` and its loops, with the ranks it is among and the bytes of
+/// its rows and its updates, in the order the graph is built.
+fn ragged(frame: &Frame, found: &mut Vec<(usize, Option<Communicator>, (u64, u32))>) {
     for node in &frame.nodes {
         match &node.action {
-            Action::Ragged { received, among, .. } => found.push((*received, among.clone())),
+            Action::Ragged { received, among, row_bytes, updates, .. } => {
+                found.push((*received, among.clone(), (*row_bytes, *updates)));
+            }
             Action::Loop { body, .. } => ragged(body, found),
             _ => {}
         }
@@ -1085,54 +1087,131 @@ fn process() -> [u8; 16] {
 }
 
 impl Graph {
-    /// Gives each ragged all-to-all among ranks the received buffer of each, by place, and has this rank's memory
-    /// reachable from the devices that write there. Every rank of the program calls `exchange` here, where any has
-    /// one; all must be of this process, on devices that reach each other's memory.
+    /// Gives each ragged all-to-all among ranks the received buffer of each rank of its group, and has this rank's
+    /// memory reachable from the devices that write there. Every rank calls `exchange` here, those too that have none,
+    /// before any makes its collectives: first to give where each of its own is, by its communicator and how many of
+    /// its own came before it among those of that communicator, with what it moves; then, where any rank has one,
+    /// whether all could reach the others and write their tables. A rank of another process than its peers, a device
+    /// that cannot reach another's memory, or one that moves other sizes than its peers is refused on every rank.
     fn find_peers(&self, stream: &mut Stream, exchange: Exchange) -> Result<(), RuntimeError> {
-        let State::Unbuilt(prepared) = &self.state else {
-            return Ok(());
-        };
         let mut found = Vec::new();
-        ragged(&prepared.frame, &mut found);
-        let among: Vec<(usize, usize, Communicator)> = (found.into_iter().enumerate())
-            .filter_map(|(nth, (received, among))| Some((nth, received, among?)))
-            .collect();
-        if among.is_empty() {
+        let tables = match &self.state {
+            State::Unbuilt(prepared) => {
+                ragged(&prepared.frame, &mut found);
+                prepared.ragged.as_ref().map(|(_, tables)| tables)
+            }
+            State::Built { .. } | State::Lost => None,
+        };
+        let mut mine = Shared {
+            process: process(),
+            device: self.gpu.context().cu_device(),
+            own: Vec::new(),
+        };
+        // By the table of each, those among others.
+        let mut among = Vec::new();
+        for (nth, (received, of, moved)) in found.into_iter().enumerate() {
+            let Some(of) = of else { continue };
+            let name = of.group().name;
+            let before = mine.own.iter().filter(|own| own.name == name).count() as u32;
+            let at = self.layout.addresses[received];
+            mine.own.push(Own { name, before, at, bytes: self.layout.slots[received].bytes, moved });
+            among.push((nth, of));
+        }
+        let given = mine.to_bytes();
+        let theirs: Vec<Shared> = (all_well(exchange, &given)?.iter().enumerate())
+            .map(|(rank, bytes)| Shared::from_bytes(bytes).ok_or(RuntimeError::Peer { rank }))
+            .collect::<Result<_, _>>()?;
+        if theirs.iter().all(|shared| shared.own.is_empty()) {
             return Ok(());
         }
-        let context = self.gpu.context();
-        let mut mine = process().to_vec();
-        mine.extend(context.cu_device().to_le_bytes());
-        for (_, received, _) in &among {
-            mine.extend(self.layout.addresses[*received].to_le_bytes());
-        }
-        let theirs = all_well(exchange, &mine)?;
-        let word = |bytes: &[u8], at: usize| -> Option<u64> {
-            Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
-        };
-        let mut devices = Vec::new();
-        for (rank, given) in theirs.iter().enumerate() {
-            if given.len() != mine.len() || given[..16] != mine[..16] {
-                let what = format!(
-                    "a ragged all-to-all writes into the memory of the other ranks, and rank {rank} is of another \
-                     process or has others: ranks of several processes need NCCL's symmetric memory"
-                );
-                return Err(RuntimeError::Collective(what));
+        let placed = |stream: &mut Stream| -> Result<(), RuntimeError> {
+            let mut reached = Vec::new();
+            for ((nth, of), own) in among.iter().zip(&mine.own) {
+                let mut table = Vec::with_capacity(of.ranks().len());
+                for &rank in of.ranks() {
+                    let theirs = &theirs[rank];
+                    let peer = theirs.own.iter().find(|peer| peer.name == own.name && peer.before == own.before);
+                    let what = match peer {
+                        _ if theirs.process != mine.process => "is of another process: ranks of several need NCCL's \
+                            symmetric memory",
+                        None => "has no ragged all-to-all there",
+                        Some(peer) if (peer.bytes, peer.moved) != (own.bytes, own.moved) => "moves other sizes there",
+                        Some(peer) => {
+                            table.push(peer.at);
+                            reached.push(theirs.device);
+                            continue;
+                        }
+                    };
+                    let what = format!("rank {rank} of ragged all-to-all {} among {:?} {what}", own.before, of.ranks());
+                    return Err(RuntimeError::Collective(what));
+                }
+                let tables = tables.expect("a step with ragged all-to-alls has their tables");
+                tables[*nth].write(stream, &table)?;
             }
-            devices.push(i32::from_le_bytes(given[16..20].try_into().expect("four bytes")));
+            reached.sort_unstable();
+            reached.dedup();
+            reach(&self.gpu, &reached)
+        };
+        // All go on, or none, before any makes its collectives, in which the others would wait for it.
+        let placed = placed(stream);
+        let all = all_well(exchange, if placed.is_ok() { b"placed" } else { b"" });
+        placed?;
+        all.map(drop)
+    }
+}
+
+/// A ragged all-to-all of this rank's among others, as it tells them of it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Own {
+    /// Its communicator's name, which all its ranks know it by, and how many of this rank's among it came before.
+    name: u64,
+    before: u32,
+    /// Where its received buffer is, and how many bytes it has.
+    at: u64,
+    bytes: u64,
+    /// Its rows' bytes and its updates.
+    moved: (u64, u32),
+}
+
+/// What a rank tells all the others of its ragged all-to-alls: its process, its device and each of them.
+struct Shared {
+    process: [u8; 16],
+    device: sys::CUdevice,
+    own: Vec<Own>,
+}
+
+impl Shared {
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = self.process.to_vec();
+        bytes.extend(self.device.to_le_bytes());
+        for own in &self.own {
+            bytes.extend(own.name.to_le_bytes());
+            bytes.extend(own.before.to_le_bytes());
+            bytes.extend(own.at.to_le_bytes());
+            bytes.extend(own.bytes.to_le_bytes());
+            bytes.extend(own.moved.0.to_le_bytes());
+            bytes.extend(own.moved.1.to_le_bytes());
         }
-        let ragged = &prepared.ragged.as_ref().expect("a step with ragged all-to-alls has their tables").1;
-        let mut reached = Vec::new();
-        for (place, (nth, _, among)) in among.iter().enumerate() {
-            let at = 20 + 8 * place;
-            let table: Vec<u64> = among.ranks().iter().map(|rank| word(&theirs[*rank], at)).collect::<Option<_>>()
-                .ok_or(RuntimeError::Peer { rank: among.ranks()[0] })?;
-            ragged[*nth].write(stream, &table)?;
-            reached.extend(among.ranks().iter().map(|rank| devices[*rank]));
+        bytes
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (process, rest) = bytes.split_first_chunk::<16>()?;
+        let (device, rest) = rest.split_first_chunk::<4>()?;
+        let (entries, left) = rest.as_chunks::<40>();
+        if !left.is_empty() {
+            return None;
         }
-        reached.sort_unstable();
-        reached.dedup();
-        reach(&self.gpu, &reached)
+        let word = |entry: &[u8; 40], at: usize| u64::from_le_bytes(entry[at..at + 8].try_into().expect("eight bytes"));
+        let half = |entry: &[u8; 40], at: usize| u32::from_le_bytes(entry[at..at + 4].try_into().expect("four bytes"));
+        let own = entries.iter().map(|entry| Own {
+            name: word(entry, 0),
+            before: half(entry, 8),
+            at: word(entry, 12),
+            bytes: word(entry, 20),
+            moved: (word(entry, 28), half(entry, 36)),
+        });
+        Some(Self { process: *process, device: i32::from_le_bytes(*device), own: own.collect() })
     }
 }
 
