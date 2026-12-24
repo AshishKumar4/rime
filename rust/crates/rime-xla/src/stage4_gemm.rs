@@ -2785,6 +2785,31 @@ mod tests {
             tgmm_det_plan.backend_config
         );
 
+        // Its tokens gathered too (`gathered_both`, row 20075): the call's rows its token table's 16384 entries
+        // into dY's own 6000 rows, X's steps by their own table into its 8192.
+        let both_ops = vec![
+            tensor(Dtype::Bf16, &[6_000, 128], false),  // dY's own rows [M_a, N]
+            tensor(Dtype::Bf16, &[8_192, 128], false),  // X [M_src, K]
+            tensor(Dtype::S32, &[5], false),            // offsets [G + 1]
+            tensor(Dtype::S32, &[16_384], false),       // token table [M_tok]
+            tensor(Dtype::S32, &[16_384], false),       // step table [M_tok]
+        ];
+        let (_, tgmm_both) = plan_and_compile(
+            COMPOSITE_GROUPED_TGMM,
+            b300,
+            both_ops,
+            vec![tensor(Dtype::F32, &[4, 128, 128], false)],
+            vec![
+                ("gather_mode".into(), AttrValue::Str("gathered_both".into())),
+                ("requested_splits".into(), AttrValue::I64(1)),
+            ],
+            false,
+        );
+        assert!(tgmm_both.entry_symbol.contains("rime_tgmm_bf16_f32_sp1_gboth"), "{}", tgmm_both.entry_symbol);
+        for rows in [16_384, 6_000, 8_192] {
+            assert!(tgmm_both.arg_bindings.contains(&KernelArgBinding::ScalarU32(rows)), "{rows}");
+        }
+
         let (_, tgmm_bf16) = plan_and_compile(
             COMPOSITE_GROUPED_TGMM,
             b300,

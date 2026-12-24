@@ -4089,8 +4089,9 @@ mod tests {
         let p_gmm3 = derive_gemm_plan(GemmPlanRequest { kind: GemmKernelKind::GroupedGmm, groups: 4, requested_stages: 3, uses_pdl: false, ..base }, b200).unwrap();
         assert_eq!(p_gmm3.stages, 3);
         assert!(p_gmm3.uses_tma && p_gmm3.tmem_columns > 0);
-        assert!(derive_gemm_plan(GemmPlanRequest { kind: GemmKernelKind::GroupedGmm, gather_mode: GemmGatherMode::GatheredSteps, groups: 4, uses_pdl: false, ..base }, b200).is_err());
-        assert!(derive_gemm_plan(GemmPlanRequest { kind: GemmKernelKind::GroupedTgmm, gather_mode: GemmGatherMode::GatheredRows, groups: 4, uses_pdl: false, ..base }, b200).is_err());
+        for gather_mode in [GemmGatherMode::GatheredSteps, GemmGatherMode::GatheredBoth] {
+            assert!(derive_gemm_plan(GemmPlanRequest { kind: GemmKernelKind::GroupedGmm, gather_mode, groups: 4, uses_pdl: false, ..base }, b200).is_err());
+        }
         assert!(emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm80, req: GemmPlanRequest { kind: GemmKernelKind::GroupedGmm, groups: 4, uses_pdl: false, ..base }, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).is_err());
 
         // 5. Planner/emitter parity: SM120 step128 512x256x256, SM100 MXFP8 M=64, H100 grouped, TGMM non-Plain.
