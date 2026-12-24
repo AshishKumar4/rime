@@ -1352,15 +1352,21 @@ fn loops_that_wait_for_nothing_of_each_other_are_launched_together() {
 /// takes over launches as many kernels as one that writes a row of one.
 #[test]
 fn updates_of_what_the_other_does_not_read_are_launched_together() {
-    let launches = |both_pools: bool| {
+    let launches = |both_pools: Option<bool>| {
         let (pool, row, int) = ("tensor<8x16xf32>", "tensor<1x16xf32>", "tensor<i32>");
-        let second = if both_pools { "%b2" } else { "%b" };
+        let second = match both_pools {
+            Some(true) => "%b2",
+            Some(false) => "%b",
+            // A loop that reads the pool before it is written, which the update then waits for.
+            None => "%old",
+        };
         let module = format!(
             "\"builtin.module\"() ({{
                \"func.func\"() <{{sym_name = \"main\", function_type = ({pool}, {pool}, {int}, {row}, {row}) -> ({pool}, {pool}),
                                   arg_attrs = [{{tf.aliasing_output = 0 : i32}}, {{tf.aliasing_output = 1 : i32}}, {{}}, {{}}, {{}}]}}> ({{
                  ^bb0(%a: {pool}, %b: {pool}, %i: {int}, %ra: {row}, %rb: {row}):
                  %z = \"stablehlo.constant\"() <{{value = dense<0> : {int}}}> : () -> {int}
+                 %old = \"stablehlo.negate\"(%a) : ({pool}) -> {pool}
                  %a2 = \"stablehlo.dynamic_update_slice\"(%a, %ra, %i, %z) : ({pool}, {row}, {int}, {int}) -> {pool}
                  %b2 = \"stablehlo.dynamic_update_slice\"(%b, %rb, %i, %z) : ({pool}, {row}, {int}, {int}) -> {pool}
                  \"func.return\"(%a2, {second}) : ({pool}, {pool}) -> ()
@@ -1372,7 +1378,8 @@ fn updates_of_what_the_other_does_not_read_are_launched_together() {
         assert!(found == want);
         count(&compiled.steps, &|step| matches!(step.action, Action::Launch(_)))
     };
-    assert_eq!(launches(true), launches(false));
+    assert_eq!(launches(Some(true)), launches(Some(false)));
+    launches(None);
 }
 
 /// Two tensors side by side, as rotary embeddings turn halves of a row, are computed where they are asked for: the

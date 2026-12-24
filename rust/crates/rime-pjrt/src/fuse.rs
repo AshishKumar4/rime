@@ -620,7 +620,13 @@ fn beside(work: Vec<Work>, same: &HashMap<Value, Value>) -> Vec<Work> {
     };
     // One that reads what the other writes, either way, waits for it: an update writes what it reads.
     let waits = |before: &Work, next: &Work| {
-        let made = |work: &Work| -> HashSet<Value> { work.writes.iter().map(|value| is(*value)).collect() };
+        let made = |work: &Work| -> HashSet<Value> {
+            let updated: Vec<Value> = match &work.doing {
+                Doing::Loops(loops) => loops.in_place.iter().map(|(_, input)| work.reads[*input]).collect(),
+                _ => Vec::new(),
+            };
+            work.writes.iter().chain(&updated).map(|value| is(*value)).collect()
+        };
         let (before_made, next_made) = (made(before), made(next));
         next.reads.iter().any(|value| before_made.contains(&is(*value)))
             || before.reads.iter().any(|value| next_made.contains(&is(*value)))
