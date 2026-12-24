@@ -93,10 +93,10 @@ pub(super) fn emit_code_gather(
 ) {
     let (hd, dv) = (spec.head_dim, spec.value_dim);
     body.push(format!("add.u32 %r_cc_stage, {base}, {};", stage.keys));
-    super::emit_key_gather(body, spec, ("%r_cc_stage", "%rd_k", hd), TileLayout::rows(hd), (kv, rows), (lane, lanes), &format!("{tag}_CK"));
+    super::emit_key_gather(body, spec, ("%r_cc_stage", "%rd_k".into(), hd), TileLayout::rows(hd), (kv, rows), (lane, lanes), &format!("{tag}_CK"));
     if let Some(values) = stage.values {
         body.push(format!("add.u32 %r_cc_stage, {base}, {values};"));
-        super::emit_key_gather(body, spec, ("%r_cc_stage", "%rd_v", dv), TileLayout::rows(dv), (kv, rows), (lane, lanes), &format!("{tag}_CV"));
+        super::emit_key_gather(body, spec, ("%r_cc_stage", "%rd_v".into(), dv), TileLayout::rows(dv), (kv, rows), (lane, lanes), &format!("{tag}_CV"));
     }
     // The scales of each row: a key's and a value's, each head-major whatever the codes' layout.
     for (param, at, bytes, what) in

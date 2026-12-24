@@ -600,6 +600,11 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
         b32s.extend(["%r_vpart_keep", "%r_vkeep_at"].map(String::from));
         preds.push("%p_vkeep".into());
     }
+    // The bound of the output's columns where the value head is narrower than its tile (`emit_output_values`).
+    if spec.value_dim < spec.value_cols() {
+        b32s.push("%r_ocol_at".into());
+        preds.push("%p_ocol".into());
+    }
     if spec.narrow_output() {
         // The output's pairs in the queries' type (`emit_output_values`).
         b32s.extend((0..8).map(|i| format!("%r_o_pk{i}")));
@@ -781,7 +786,7 @@ pub(super) fn emit_forward_heads(body: &mut Vec<String>, spec: &AttentionCodegen
         if spec.value_parts_overlap() {
             body.extend([
                 "mov.u32 %r_vpart_keep, %r_vpart_col;".into(),
-                format!("min.u32 %r_vpart_col, %r_vpart_col, {};", spec.value_dim - spec.value_part()),
+                format!("min.u32 %r_vpart_col, %r_vpart_col, {};", spec.value_cols() - spec.value_part()),
             ]);
         }
         if splits > 1 {
@@ -2454,7 +2459,7 @@ fn emit_query_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (tile
     body.push(format!("mul.lo.u32 %r_pl_bytes, {col}, {elem};"));
     match layout {
         QueryTile::Atoms { pitch, swizzle } => {
-            let atom = crate::codegen::tma::tma_atom_bytes(spec.dtype, swizzle, spec.head_dim);
+            let atom = crate::codegen::tma::tma_atom_bytes(spec.dtype, swizzle, spec.head_cols());
             body.extend([
                 format!("div.u32 %r_pl_atom, %r_pl_bytes, {atom};"),
                 format!("rem.u32 %r_pl_bytes, %r_pl_bytes, {atom};"),
@@ -2463,7 +2468,7 @@ fn emit_query_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (tile
             crate::codegen::tma::emit_tma_swizzle(body, dst, "%r_pl_bytes", swizzle);
             body.push(format!("mad.lo.u32 {dst}, %r_pl_atom, {}, {dst};", pitch * atom));
         }
-        QueryTile::Rows => body.push(format!("mad.lo.u32 {dst}, {local}, {}, %r_pl_bytes;", elem * spec.head_dim)),
+        QueryTile::Rows => body.push(format!("mad.lo.u32 {dst}, {local}, {}, %r_pl_bytes;", elem * spec.head_cols())),
     }
     body.push(format!("add.u32 {dst}, {dst}, {tile};"));
 }
