@@ -2365,7 +2365,7 @@ pub fn plan_stage4_gemm_hooked(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    let (plan, b_kn_swz) = derive_gemm_plan_for_layout(spec.req, facts, spec.b_kn, hooks.reads())?;
+    let (plan, b_kn_swz) = derive_gemm_plan_for_layout(spec.req, facts, (spec.b_kn, spec.b_parts), hooks.reads())?;
     let exec_family = plan.exec_family();
     hooks.sums_on(exec_family, plan.tile_n, spec.req)?;
     if matches!(

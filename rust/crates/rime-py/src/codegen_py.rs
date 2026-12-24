@@ -1934,7 +1934,7 @@ fn codegen_plan_gemm_launch<'py>(
     {
         return Err(val_err("grouped_tgmm spec unsupported on target"));
     }
-    let (plan, _) = derive_gemm_plan_for_layout(req, facts, b_kn, GemmReads::NONE)
+    let (plan, _) = derive_gemm_plan_for_layout(req, facts, (b_kn, 1), GemmReads::NONE)
         .map_err(|err| val_err(format!("gemm launch plan rejected: {err:?}")))?;
     let d = PyDict::new(py);
     d.set_item("admitted", true)?;

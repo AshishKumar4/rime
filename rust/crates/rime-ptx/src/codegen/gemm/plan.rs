@@ -2724,7 +2724,7 @@ pub fn derive_gemm_plan(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
 ) -> Result<GemmLaunchPlan, GemmPlanError> {
-    derive_gemm_plan_for_b(req, facts, false, GemmReads::NONE)
+    derive_gemm_plan_for_b(req, facts, (false, 1), GemmReads::NONE)
 }
 
 /// Whether A's rows start whole pieces of 16 bytes apart. They are of K, but a `tgmm` multiplies over M: with block
@@ -2739,12 +2739,13 @@ fn gemm_a_rows_tma_aligned(req: GemmPlanRequest) -> bool {
     }
 }
 
-/// As [`derive_gemm_plan`], where B lies N-minor in global memory if `b_n_minor`: `B[K, N]`, and the operands
+/// As [`derive_gemm_plan`], where B lies N-minor in global memory if `b_n_minor`: `B[K, N]`, in `b_parts` buffers
+/// side by side along N, each row a part's `N / b_parts` columns (`Stage4GemmSpec::b_parts`), and the operands
 /// `reads` names are read through element programs from the types they lie as.
 pub fn derive_gemm_plan_for_b(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
-    b_n_minor: bool,
+    (b_n_minor, b_parts): (bool, u8),
     reads: GemmReads,
 ) -> Result<GemmLaunchPlan, GemmPlanError> {
     validate_gemm_epilogue_and_scales(req, facts)?;
@@ -2768,8 +2769,9 @@ pub fn derive_gemm_plan_for_b(
     let a_tma =
         facts.supports_tma && (tensor_cores || !b_n_minor) && gemm_a_rows_tma_aligned(req);
     let b_n_minor = b_n_minor && tensor_cores;
+    // A part's rows, each its own buffer's: TMA's stride.
     let b_tma = if b_n_minor {
-        facts.supports_tma && gemm_row_stride_tma_aligned(req.dtype, req.n)
+        facts.supports_tma && gemm_row_stride_tma_aligned(req.dtype, req.n / u32::from(b_parts.max(1)))
     } else {
         a_tma
     };

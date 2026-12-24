@@ -425,6 +425,9 @@ impl Stage4GemmPlan {
         if self.scatter && !matches!(self.req.kind, GemmKernelKind::GroupedGmm) {
             return Err("rows are scattered by rime.grouped_gmm alone".into());
         }
+        if self.b_parts != 1 && !matches!(self.req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm) {
+            return Err("B lies in parts for rime.gemm and rime.grouped_gmm alone".into());
+        }
         let gemv_read = matches!(self.req.kind, GemmKernelKind::SplitKGemv)
             && self.hooks.epilogue.is_none()
             && self.hooks.a.is_none();
@@ -723,7 +726,7 @@ impl Stage4GemmPlan {
                     target_sm: self.target_sm,
                     req: self.req,
                     b_kn: false,
-                    b_parts: 1,
+                    b_parts: self.b_parts,
                     epilogue_scales: self.epilogue_scales,
                     input_tiled_scales: self.input_tiled_scales,
                     round_pre_act: false,
@@ -1016,7 +1019,8 @@ impl Stage4GemmPlan {
                 }
                 if cur.remaining() > 0 {
                     b_parts = cur.read_u8()?;
-                    if b_parts < 2 {
+                    // Absent where one; two, a gated pair's halves, the parts a kernel takes.
+                    if b_parts != 2 {
                         return Err(XlaError::Wire(format!("non-canonical Stage4GemmPlan b_parts {b_parts}")));
                     }
                 }
@@ -1548,9 +1552,10 @@ fn build_gemm_plan(
                 GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
             );
             let scale_op_idx = past + if matches!(kind, GemmKernelKind::Dense) { 2usize } else { 3usize };
-            // B's step scales one each 128 columns (blockwise FP8's 128×128 weight blocks, read where they lie)
-            // where their last axis holds N's 128s, not N.
+            // A product's B step scales one each 128 columns (blockwise FP8's 128×128 weight blocks, read where
+            // they lie) where their last axis holds N's 128s, not N; a kernel gradient's lie as its operands.
             let tiled_steps = matches!(scale_mode, GemmScaleMode::StepScales1x128)
+                && matches!(kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
                 && req.operands.get(scale_op_idx + 1).and_then(|scales| scales.dims.last()).is_some_and(
                     |&columns| columns != u64::from(n) && columns == u64::from(n).div_ceil(128),
                 );

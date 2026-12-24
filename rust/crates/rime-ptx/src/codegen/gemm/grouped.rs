@@ -3165,7 +3165,7 @@ pub fn plan_grouped_gmm_called(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    let (plan, b_kn_swz) = derive_gemm_plan_for_layout(spec.req, facts, spec.b_kn, hooks.reads())?;
+    let (plan, b_kn_swz) = derive_gemm_plan_for_layout(spec.req, facts, (spec.b_kn, spec.b_parts), hooks.reads())?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
@@ -4334,8 +4334,10 @@ pub fn plan_grouped_tgmm_called(
         spec.req.scale_mode,
         GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
     );
+    // A kernel gradient's one cotangent buffer: B in parts is a product's alone.
     if !matches!(spec.req.kind, GemmKernelKind::GroupedTgmm)
         || spec.b_kn
+        || spec.b_parts != 1
         || spec.round_pre_act
         || spec.epilogue_scales.has_out_tensor_scale_buf
         || (spec.input_tiled_scales && !is_block_scaled_in)
@@ -4343,7 +4345,7 @@ pub fn plan_grouped_tgmm_called(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    let (plan, _) = derive_gemm_plan_for_layout(spec.req, facts, false, GemmReads::NONE)?;
+    let (plan, _) = derive_gemm_plan_for_layout(spec.req, facts, (false, 1), GemmReads::NONE)?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredSteps);

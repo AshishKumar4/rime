@@ -2244,7 +2244,7 @@ mod tests {
                         requested_stages: 0,
                         requested_splits: 0,
                     };
-                    let (plan, _) = derive_gemm_plan_for_layout(req, facts, b_kn, GemmReads::NONE).unwrap();
+                    let (plan, _) = derive_gemm_plan_for_layout(req, facts, (b_kn, 1), GemmReads::NONE).unwrap();
                     assert_eq!(plan.exec_family(), family, "{what}");
                     if tensor_cores {
                         let by_tma = (plan.uses_tma, plan.b_uses_tma);

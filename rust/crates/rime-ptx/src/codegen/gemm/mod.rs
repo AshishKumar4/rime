@@ -2792,6 +2792,8 @@ mod tests {
         let splits = plan.splits as usize;
         assert!(splits >= 2, "expected split-K tgmm, got splits={splits}");
         let kern = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm80, req, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+        // Its cotangent one buffer: no kernel gradient takes B in parts.
+        assert!(emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm80, req, b_kn: false, b_parts: 2, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).is_err());
         assert!(kern.formal_abi.zeroed_ret_indices.is_empty());
         assert_eq!(kern.formal_abi.allowed_aliases.len(), 1);
         assert!(kern.formal_abi.allowed_aliases[0].required);
@@ -6701,14 +6703,15 @@ mod tests {
     #[test]
     fn a_gated_pairs_halves_in_two_buffers_multiply_as_their_gated_product_behavioral_ptx_eval() {
         // A gated pair's gates and values each their own B (`b_parts = 2`): on Blackwell, Hopper and Ampere, B
-        // as [N, K] or [K, N], loaded by TMA (K 64) or copied (K 37, rows TMA cannot load), the product is
-        // each output column's gate times its value's, each half read from its own buffer.
+        // as [N, K] or [K, N], loaded by TMA (K 64) or copied (K 37, or an N-minor part's rows of 36 columns,
+        // rows TMA cannot load though the parts' 72 side by side could be), the product is each output
+        // column's gate times its value's, each half read from its own buffer.
         use crate::codegen::machine::launch::{ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid};
 
-        let (m, half) = (64usize, 32usize);
+        let m = 64usize;
         let value = |i: usize, salt: usize| bf16_to_f32(f32_to_bf16((((i * salt + 1) % 13) as f32 - 6.0) * 0.125));
         for target_sm in [TargetSm::Sm100a, TargetSm::Sm90a, TargetSm::Sm80] {
-            for b_kn in [false, true] {
+            for (b_kn, half) in [(false, 32usize), (true, 32), (true, 36)] {
                 for k in [64usize, 37] {
                     let req = GemmPlanRequest {
                         epilogue: GemmEpilogue::SwigluPacked,
@@ -6722,7 +6725,7 @@ mod tests {
                         requested_tile_n: 64,
                         ..base_stage4_req()
                     };
-                    let what = format!("{target_sm:?} b_kn {b_kn} k {k}");
+                    let what = format!("{target_sm:?} b_kn {b_kn} half {half} k {k}");
                     let spec = Stage4GemmSpec {
                         target_sm,
                         req,
@@ -6775,7 +6778,7 @@ mod tests {
                         .collect();
                     let result = run_ptx_grid(
                         &kernel.ptx_text,
-                        [1, 1],
+                        [2, 1],
                         kernel.threads_per_block,
                         kernel.smem_bytes,
                         &params,
@@ -7335,7 +7338,7 @@ mod tests {
                 ..base
             };
             assert_eq!(
-                derive_gemm_plan_for_layout(req, facts, true, GemmReads::NONE),
+                derive_gemm_plan_for_layout(req, facts, (true, 1), GemmReads::NONE),
                 Err(GemmPlanError::TileUnsupportedOnFamily)
             );
             assert!(
@@ -7401,7 +7404,7 @@ mod tests {
         };
         for uses_clc in [true, false] {
             let req = GemmPlanRequest { uses_clc, ..kn17_clc };
-            let (plan, swizzle) = derive_gemm_plan_for_layout(req, b300, true, GemmReads::NONE).unwrap();
+            let (plan, swizzle) = derive_gemm_plan_for_layout(req, b300, (true, 1), GemmReads::NONE).unwrap();
             // TMA loads A, whose K is even, and not B.
             assert!(plan.uses_tma && !plan.b_uses_tma && swizzle.is_some());
             assert!(plan.uses_clc == uses_clc && plan.tmem_columns > 0);
@@ -7436,7 +7439,7 @@ mod tests {
                 ..base
             };
             let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
-            let (plan, swizzle) = derive_gemm_plan_for_layout(req, facts, true, GemmReads::NONE).unwrap();
+            let (plan, swizzle) = derive_gemm_plan_for_layout(req, facts, (true, 1), GemmReads::NONE).unwrap();
             assert!(!plan.uses_tma && !plan.b_uses_tma && swizzle.is_none() && plan.stages >= 2);
             emit_grouped_gmm_ptx(GroupedGemmSpec {
                 target_sm,

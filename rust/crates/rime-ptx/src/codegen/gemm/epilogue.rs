@@ -621,13 +621,14 @@ pub fn gemm_kn_b_swizzle(req: GemmPlanRequest, plan: GemmLaunchPlan) -> Option<S
     super::plan::gemm_n_minor_swizzle(plan.family, req.dtype, box_n, plan.swizzle)
 }
 
-/// Plans a GEMM whose B lies N-minor in global memory where `b_kn`, its operands `reads` names read through element
+/// Plans a GEMM whose B lies N-minor in global memory where `b_kn`, in `b_parts` buffers side by side along N
+/// (`Stage4GemmSpec::b_parts`, each row a part's columns), its operands `reads` names read through element
 /// programs, for dense `rime.gemm`, grouped `rime.grouped_gmm`, XLA planning and Python's `codegen_plan_gemm_launch`.
 /// Returns with the plan how such a B lies in its stages: N-minor with that swizzle, or K-minor where `None`.
 pub fn derive_gemm_plan_for_layout(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
-    b_kn: bool,
+    (b_kn, b_parts): (bool, u8),
     reads: GemmReads,
 ) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
     if b_kn
@@ -641,7 +642,7 @@ pub fn derive_gemm_plan_for_layout(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    let plan = super::plan::derive_gemm_plan_for_b(req, facts, b_kn, reads)?;
+    let plan = super::plan::derive_gemm_plan_for_b(req, facts, (b_kn, b_parts), reads)?;
     Ok((plan, if b_kn { gemm_kn_b_swizzle(req, plan) } else { None }))
 }
 
