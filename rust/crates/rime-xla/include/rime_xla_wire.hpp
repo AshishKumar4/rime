@@ -1074,6 +1074,7 @@ enum class GraphOpTag : uint8_t {
   kReduce = 16,
   kComposite = 17,
   kOpaque = 18,
+  kIota = 19,
 };
 
 struct GraphShape {
@@ -1282,6 +1283,7 @@ inline bool EncodeGraphRewriteRequest(const GraphRewriteRequest& req,
     switch (node.tag) {
       case GraphOpTag::kParameter:
       case GraphOpTag::kConcatenate:
+      case GraphOpTag::kIota:
         w.WriteU32(node.param_or_dim);
         break;
       case GraphOpTag::kConstant:
