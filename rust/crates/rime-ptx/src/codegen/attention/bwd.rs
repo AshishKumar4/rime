@@ -1091,6 +1091,11 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             "%p_acc_zero",
             s_bar_off,
         );
+        // A delta call's `dP` lands past its probabilities (`dp_tmem_off`), so it follows the scores at once.
+        if spec.surface.delta {
+            body.push(format!("add.u32 %r_do_addr, %r_sbase, {q_slot};"));
+            emit_dp_product(body, spec, DpFamily::Tcgen05 { bar_off: dp_bar_off }, ("%r_do_addr", "%r_v_addr"), "%r_tmem_dp", (0, spec.block_kv));
+        }
         body.push(format!("L_SCORES_{tag}:"));
     };
     body.extend([
@@ -1281,8 +1286,10 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         body.push("@%p_values bra L_VALUES_STEP;".into());
     }
 
-    // Step 3: dP = dO @ V^T -> TMEM scratch [0..block_kv)
-    emit_dp_product(&mut body, spec, DpFamily::Tcgen05 { bar_off: dp_bar_off }, ("%r_do_addr", "%r_v_addr"), "%r_tmem_dp", (0, spec.block_kv));
+    // Step 3: dP = dO @ V^T -> TMEM scratch [0..block_kv); a delta call issued its own with its scores, past them.
+    if !spec.surface.delta {
+        emit_dp_product(&mut body, spec, DpFamily::Tcgen05 { bar_off: dp_bar_off }, ("%r_do_addr", "%r_v_addr"), "%r_tmem_dp", (0, spec.block_kv));
+    }
     emit_mbarrier_wait_phase(&mut body, dp_bar_off, "%r_iter_phase", false, "DP");
     body.push("tcgen05.fence::after_thread_sync;".into());
     if !keys_too && ring.refills {

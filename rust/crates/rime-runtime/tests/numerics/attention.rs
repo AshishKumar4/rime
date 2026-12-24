@@ -10,7 +10,7 @@ use rime_ptx::codegen::attention::{
 };
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
-use rime_ptx::codegen::legalize::NvidiaTargetFacts;
+use rime_ptx::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_runtime::{BufferDType, Gpu, Scalar, Stream, Tensor};
 
@@ -661,9 +661,9 @@ fn surface_spec(
     pair: bool,
 ) -> AttentionCodegenSpec {
     let family = NvidiaTargetFacts::for_sm(target_sm).unwrap().family;
-    // Heads 256 wide hold one stage of queries on a backward with `mma.sync` or on Hopper, two column groups of warps
-    // taking each gradient's columns in parts.
-    let one_stage = call.width.max(call.value_width) > 192 && !matches!(target_sm, TargetSm::Sm100a | TargetSm::Sm103a);
+    // Heads 256 wide hold one stage of queries on a backward with `mma.sync` (an A100's 164 KiB) and two on Hopper's 227,
+    // two column groups of warps taking each gradient's columns in parts.
+    let one_stage = call.width.max(call.value_width) > 192 && !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma);
     let [block_q, block_kv, cluster_ctas, stages] = match (target_sm, direction) {
         (TargetSm::Sm100a | TargetSm::Sm103a, AttentionDirection::Forward) if pair => [256, 128, 2, 2],
         (TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm90a, AttentionDirection::Forward) => [128, 64, 1, 2],
