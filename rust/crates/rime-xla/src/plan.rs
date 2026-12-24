@@ -76,6 +76,9 @@ fn dispatch_plan(req: &RegionPlanRequest, results_optional: bool) -> Result<Plan
         }
         CompositeFamily::Gemm => plan_stage4_gemm_composite_detailed(req, results_optional),
         CompositeFamily::GemmExt => plan_stage4_gemm_ext_composite_detailed(req, results_optional),
+        CompositeFamily::ChannelWalk => {
+            crate::stage4_walk::plan_stage4_walk_composite_detailed(req, results_optional)
+        }
     }
 }
 

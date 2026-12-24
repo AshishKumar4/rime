@@ -280,7 +280,8 @@ pub(super) fn emit_code_convert(
 }
 
 /// Emits codes `2 * pair` and `2 * pair + 1` of word `word` (`%r_cv{word}`, low byte first) as `f32` in `%f_cc0` and
-/// `%f_cc1`, exactly: an `int8`'s value, or an `e4m3`'s (the hardware's conversion from `sm_89` on, else its fields).
+/// `%f_cc1`, exactly: an `int8`'s value, or an `e4m3`'s or `e5m2`'s (the hardware's conversion from `sm_89` on, else its
+/// fields; an `e5m2` is the high byte of its `f16`).
 fn emit_code_pair(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kind: CodeKind, (word, pair): (u32, u32)) {
     let src = format!("%r_cv{word}");
     match kind {
@@ -293,10 +294,11 @@ fn emit_code_pair(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kind: Cod
                 ]);
             }
         }
-        CodeKind::E4m3 if e4m3_converts(spec.target_sm) => {
+        CodeKind::E4m3 | CodeKind::E5m2 if fp8_converts(spec.target_sm) => {
+            let fp8 = if kind == CodeKind::E4m3 { "e4m3" } else { "e5m2" };
             body.extend([
                 format!("mov.b32 {{%h_cc0, %h_cc1}}, {src};"),
-                format!("cvt.rn.f16x2.e4m3x2 %b_cc_h2, %h_cc{pair};"),
+                format!("cvt.rn.f16x2.{fp8}x2 %b_cc_h2, %h_cc{pair};"),
                 "mov.b32 {%h_cc2, %h_cc3}, %b_cc_h2;".into(),
                 "cvt.f32.f16 %f_cc0, %h_cc2;".into(),
                 "cvt.f32.f16 %f_cc1, %h_cc3;".into(),
@@ -330,10 +332,25 @@ fn emit_code_pair(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kind: Cod
                 ]);
             }
         }
+        CodeKind::E5m2 => {
+            // The pair's bytes as the high bytes of an `f16` pair.
+            body.extend([
+                format!("shr.u32 %r_cc_x, {src}, {};", 16 * pair),
+                "and.b32 %r_cc_b, %r_cc_x, 255;".into(),
+                "shl.b32 %r_cc_b, %r_cc_b, 8;".into(),
+                "and.b32 %r_cc_tmp, %r_cc_x, 0xFF00;".into(),
+                "shl.b32 %r_cc_tmp, %r_cc_tmp, 16;".into(),
+                "or.b32 %b_cc_h2, %r_cc_b, %r_cc_tmp;".into(),
+                "mov.b32 {%h_cc2, %h_cc3}, %b_cc_h2;".into(),
+                "cvt.f32.f16 %f_cc0, %h_cc2;".into(),
+                "cvt.f32.f16 %f_cc1, %h_cc3;".into(),
+            ]);
+        }
     }
 }
 
-/// Whether `target` converts `e4m3` pairs to `f16` pairs by one instruction (`cvt.rn.f16x2.e4m3x2`, `sm_89` on).
-const fn e4m3_converts(target: TargetSm) -> bool {
+/// Whether `target` converts `e4m3` or `e5m2` pairs to `f16` pairs by one instruction (`cvt.rn.f16x2.e4m3x2`,
+/// `cvt.rn.f16x2.e5m2x2`, `sm_89` on).
+const fn fp8_converts(target: TargetSm) -> bool {
     !matches!(target, TargetSm::Sm80 | TargetSm::Sm86)
 }

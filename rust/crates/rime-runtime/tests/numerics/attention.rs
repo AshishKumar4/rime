@@ -1295,8 +1295,11 @@ fn decoding_reads_every_cache_on_the_forward() {
         values_in_key: false,
         codes: None,
     };
-    let (s8_token, e4m3_blocks) =
-        (Codes { kind: CodeKind::S8, scales: CodeScales::Token }, Codes { kind: CodeKind::E4m3, scales: CodeScales::Block32 });
+    let (s8_token, e4m3_blocks, e5m2_token) = (
+        Codes { kind: CodeKind::S8, scales: CodeScales::Token },
+        Codes { kind: CodeKind::E4m3, scales: CodeScales::Block32 },
+        Codes { kind: CodeKind::E5m2, scales: CodeScales::Token },
+    );
     let cases = [
         Case { what: "own rows", causal: true, ..base },
         Case {
@@ -1321,9 +1324,11 @@ fn decoding_reads_every_cache_on_the_forward() {
         Case { what: "pages of 16, split", queries: 2, pages: Some(Pages { size: 16, head_major: false }), kv_lens: [100, 192], causal: true, splits: 2, ..base },
         Case { what: "pages of 1", pages: Some(Pages { size: 1, head_major: true }), kv_lens: [37, 190], values_in_key: true, ..base },
         // Caches of codes: `int8` pages of 16 with each token's scales and sinks; `e4m3` own rows with scales of each 32
-        // columns, split; `int8` pages of one key holding the values.
+        // columns, split; `e5m2` token-major pages of 64 with each token's scales; `int8` pages of one key holding the
+        // values.
         Case { what: "int8 pages of 16", pages: Some(Pages { size: 16, head_major: true }), sinks: Some(Sinks::Head), codes: Some(s8_token), ..base },
         Case { what: "e4m3 rows by blocks, split", queries: 2, causal: true, splits: 2, codes: Some(e4m3_blocks), ..base },
+        Case { what: "e5m2 pages of 64 by tokens", pages: Some(Pages { size: 64, head_major: false }), codes: Some(e5m2_token), ..base },
         Case {
             what: "int8 pages of 1 in the keys",
             pages: Some(Pages { size: 1, head_major: true }),
@@ -1338,12 +1343,6 @@ fn decoding_reads_every_cache_on_the_forward() {
     let f32s = |stream: &mut Stream, dims: &[usize], values: &[f32]| gpu.from_host(stream, BufferDType::F32, &sizes(dims), values).unwrap();
     let i32s = |stream: &mut Stream, dims: &[usize], values: &[i32]| gpu.from_host(stream, BufferDType::S32, &sizes(dims), values).unwrap();
     for case in cases {
-        // nvgpu-lean's bundle-9150b615eddc decodes no `cp.async.mbarrier.arrive.noinc`, by which a row gather of pages
-        // under 8 keys completes on Hopper and Blackwell (run 51323106223): those cases run on silicon until it does.
-        let emulated = std::env::var_os("NVGPU_LEAN_GPU").is_some();
-        if emulated && case.pages.is_some_and(|pages| pages.size < 8) && matches!(target_sm, TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a) {
-            continue;
-        }
         let (t, d) = (case.queries, HEAD_DIM);
         let dv = if case.values_in_key { d / 2 } else { d };
         let call = Call { layout: AttentionLayout::Bshd, batch: B, heads: HQ, kv_heads: HKV, queries: t, keys: CAP, width: d, value_width: dv };
@@ -1357,6 +1356,8 @@ fn decoding_reads_every_cache_on_the_forward() {
                     CodeKind::S8 => ((i * 29 + seed) % 255) as u8,
                     // Every finite `e4m3` but NaN's two.
                     CodeKind::E4m3 => ((i * 31 + seed) % 126) as u8 | if (i + seed).is_multiple_of(3) { 0x80 } else { 0 },
+                    // `e5m2`s of exponents up to 18 (to 14), subnormals among them.
+                    CodeKind::E5m2 => ((i * 37 + seed) % 76) as u8 | if (i + seed).is_multiple_of(3) { 0x80 } else { 0 },
                 })
                 .collect();
             let per = match codes.scales {
@@ -1376,6 +1377,7 @@ fn decoding_reads_every_cache_on_the_forward() {
                     let code = match codes.kind {
                         CodeKind::S8 => f64::from(byte as i8),
                         CodeKind::E4m3 => e4m3_value(byte),
+                        CodeKind::E5m2 => e5m2_value(byte),
                     };
                     let scale = f64::from(scales[i / width * per + i % width / (width / per)]);
                     bf16(f64::from((code * scale) as f32)) as f32
@@ -1483,7 +1485,11 @@ fn decoding_reads_every_cache_on_the_forward() {
         match &k_coded {
             None => args.push(upload(&gpu, &mut stream, &sizes(&k_dims), &k_laid)),
             Some(coded) => {
-                let code_dtype = if case.codes.is_some_and(|codes| codes.kind == CodeKind::E4m3) { BufferDType::F8E4M3Fn } else { BufferDType::U8 };
+                let code_dtype = match case.codes.map(|codes| codes.kind) {
+                    Some(CodeKind::E4m3) => BufferDType::F8E4M3Fn,
+                    Some(CodeKind::E5m2) => BufferDType::F8E5M2,
+                    _ => BufferDType::U8,
+                };
                 let head_major = case.pages.is_some_and(|pages| pages.head_major);
                 let (k_bytes, k_dims, _) = laid_pool(case, &coded.0, d, &|len| vec![0u8; len], head_major);
                 args.push(gpu.from_host(&mut stream, code_dtype, &sizes(&k_dims), &k_bytes).unwrap());
@@ -1651,6 +1657,13 @@ fn e4m3_value(byte: u8) -> f64 {
     sign * if exponent == 0 { mantissa / 8.0 * 2f64.powi(-6) } else { (1.0 + mantissa / 8.0) * 2f64.powi(exponent - 7) }
 }
 
+/// The value of an `e5m2` code (finite: no exponent of all ones).
+fn e5m2_value(byte: u8) -> f64 {
+    let sign = if byte & 0x80 != 0 { -1.0 } else { 1.0 };
+    let (exponent, mantissa) = (i32::from((byte >> 2) & 31), f64::from(byte & 3));
+    sign * if exponent == 0 { mantissa / 4.0 * 2f64.powi(-14) } else { (1.0 + mantissa / 4.0) * 2f64.powi(exponent - 15) }
+}
+
 /// What of each of `sums` its rounding to `f32` loses: the tail a forward keeps beside its LSE.
 fn tail_of(sums: &[f64]) -> Vec<f32> {
     sums.iter().map(|&s| (s - f64::from(s as f32)) as f32).collect()
@@ -1812,24 +1825,30 @@ fn attention_takes_its_edges() {
         };
         let back_spec = AttentionCodegenSpec { mask: AttentionMask::Causal, ..surface_spec(target_sm, AttentionDirection::BackwardDkvDq, call, (back_surface, false), false) };
         let back = load(&gpu, &emit_attention_ptx(&back_spec).unwrap_or_else(|e| panic!("{what} backward: {e}")));
+        // A window wider than any sequence sees what the causal mask does, its turns from the same first tile of keys.
+        let wide_spec = AttentionCodegenSpec { mask: AttentionMask::SlidingWindow { window_size: u32::MAX }, ..back_spec.clone() };
+        let wide = load(&gpu, &emit_attention_ptx(&wide_spec).unwrap_or_else(|e| panic!("{what} widest window: {e}")));
         let q_prime_t = upload(&gpu, &mut stream, &call.dims(h, sq, d), &q_prime.iter().map(|x| *x as f32).collect::<Vec<_>>());
         let d_out = upload(&gpu, &mut stream, &call.dims(h, sq, dv), &cotangent);
         let lse_t = f32s(&mut stream, &[b, h, sq], &sums.iter().map(|x| *x as f32).collect::<Vec<_>>());
         let tail_t = f32s(&mut stream, &[b, h, sq], &tail_of(&sums));
         let along_t = f32s(&mut stream, &[b, h, sq], &along.iter().map(|x| *x as f32).collect::<Vec<_>>());
         let mut runs = Vec::new();
-        for _ in 0..2 {
+        for kernel in [&back, &back, &wide] {
             let dq = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(h, sq, d)).unwrap();
             let dk = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(call.kv_heads, call.keys, d)).unwrap();
             let dvt = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(call.kv_heads, call.keys, dv)).unwrap();
             let (turns, ticket) = (zeros_i32(&mut stream, &[b, h, sq]), zeros_i32(&mut stream, &[1]));
             let tables = [f32s(&mut stream, &[table_rows, sq, half], &cos), f32s(&mut stream, &[table_rows, sq, half], &sin)];
             let back_args = [&q_prime_t, &k, &v, &d_out, &lse_t, &tail_t, &along_t, &dq, &turns, &ticket, &tables[0], &tables[1], &tables[0], &tables[1]];
-            stream.run(back.launch(&back_args, &[&dq, &dk, &dvt, &turns, &ticket], &[scale]).unwrap()).unwrap();
+            stream.run(kernel.launch(&back_args, &[&dq, &dk, &dvt, &turns, &ticket], &[scale]).unwrap()).unwrap();
             runs.push((values(&mut stream, &dq), values(&mut stream, &dk), values(&mut stream, &dvt)));
         }
         let (dq_got, dk_got, dv_got) = &runs[0];
-        assert!(runs[1].0.iter().zip(dq_got).all(|(a, b)| a.to_bits() == b.to_bits()), "{what}: a deterministic dQ differs between runs");
+        let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
+        assert!(same(&runs[1].0, dq_got), "{what}: a deterministic dQ differs between runs");
+        let (dq_wide, dk_wide, dv_wide) = &runs[2];
+        assert!(same(dq_wide, dq_got) && same(dk_wide, dk_got) && same(dv_wide, dv_got), "{what}: the widest window's gradients are not the causal's");
         assert_near(&format!("{what} dQ"), dq_got, &turned_back(&dq_turned, h), 0.02);
         assert_near(&format!("{what} dK"), dk_got, &turned_back(&dk_turned, call.kv_heads), 0.02);
         assert_near(&format!("{what} dV"), dv_got, &dv_ref, 0.02);

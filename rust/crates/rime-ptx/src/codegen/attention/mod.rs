@@ -852,11 +852,12 @@ fn build_attention_formal_abi(
     let in_mask = mma_dtype_mask(spec.dtype);
     let f32_mask = dtype_bit(BufferDType::F32);
     let i32_mask = dtype_bit(BufferDType::S32) | dtype_bit(BufferDType::U32);
-    // A cache of codes holds its keys and values as bytes: an `int8`'s on the wire's `u8`, or `e4m3`s.
+    // A cache of codes holds its keys and values as bytes: an `int8`'s on the wire's `u8`, `e4m3`s or `e5m2`s.
     let codes = surface.codes();
     let kv_mask = match codes.map(|codes| codes.kind) {
         Some(CodeKind::S8) => dtype_bit(BufferDType::U8),
         Some(CodeKind::E4m3) => dtype_bit(BufferDType::F8E4M3Fn),
+        Some(CodeKind::E5m2) => dtype_bit(BufferDType::F8E5M2),
         None => in_mask,
     };
     // `emit_attention_ptx_with_facts` holds both at least 1 and, where any operand reads batch rows, the heads whole
@@ -1538,11 +1539,14 @@ fn emit_kv_loop_bounds(body: &mut Vec<String>, spec: &AttentionCodegenSpec, thre
         }
     }
     if let AttentionMask::SlidingWindow { window_size } = spec.walk_mask() {
-        // Start at max(0, first + 1 - window_size) rounded down to block_kv.
-        body.push(format!("setp.ge.s32 %p_m2, %r_win_hi, {window_size};"));
-        body.push(format!("sub.u32 %r_win_hi, %r_win_hi, {window_size};"));
-        body.push("add.u32 %r_win_hi, %r_win_hi, 1;".into());
-        body.push("selp.u32 %r_kv, %r_win_hi, 0, %p_m2;".into());
+        // Start at max(first + 1 - window_size, 0) rounded down to block_kv, in unsigned words whatever the window; a cache's
+        // first query before its first key starts there.
+        let reach = window_size - 1;
+        if cached {
+            body.push("max.s32 %r_win_hi, %r_win_hi, 0;".into());
+        }
+        body.push(format!("max.u32 %r_win_hi, %r_win_hi, {reach};"));
+        body.push(format!("sub.u32 %r_kv, %r_win_hi, {reach};"));
         let mask_align = !(spec.block_kv - 1);
         if spec.block_kv.is_power_of_two() {
             body.push(format!("and.b32 %r_kv, %r_kv, {mask_align};"));

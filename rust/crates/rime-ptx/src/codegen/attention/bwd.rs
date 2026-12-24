@@ -130,12 +130,13 @@ pub(super) fn emit_turn_wait(body: &mut Vec<String>, spec: &AttentionCodegenSpec
                 "min.u32 %r_turns, %r_turns, %r_tk_last;".into(),
             ]);
             if let AttentionMask::SlidingWindow { window_size } = spec.walk_mask() {
-                // And where the tile starts below its last query's reach: `j >= ceil((i bq + 2 - bkv - window) / bkv)`.
+                // And where the tile's last key reaches its first query (`emit_q_loop_bounds`): `(j + 1) bkv > i bq + 1 -
+                // window`, so `j >= max(i bq + 1 - window, 0) / bkv`, in unsigned words whatever the window.
+                let reach = window_size - 1;
                 body.extend([
                     format!("mul.lo.u32 %r_tk_first, %r_tq, {bq};"),
-                    format!("add.u32 %r_tk_first, %r_tk_first, {};", 2 + bkv - 1),
-                    format!("sub.u32 %r_tk_first, %r_tk_first, {};", bkv + window_size),
-                    "max.s32 %r_tk_first, %r_tk_first, 0;".into(),
+                    format!("max.u32 %r_tk_first, %r_tk_first, {reach};"),
+                    format!("sub.u32 %r_tk_first, %r_tk_first, {reach};"),
                     format!("div.u32 %r_tk_first, %r_tk_first, {bkv};"),
                 ]);
             }
@@ -1008,7 +1009,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         ("%p_active_q", "%p_active_q")
     };
     if surface::bias_sums_columns(spec) {
-        surface::emit_lane_columns(&mut body);
+        surface::emit_lane_columns(&mut body, "%r_tid");
     }
     // Waits for the products of the tile before into the gradients of the keys, toggling the phase where `toggle`: `dV`
     // and `dK`, or where each tile of keys takes two CTAs, the one that this CTA holds.
@@ -3643,11 +3644,6 @@ pub(super) fn build_attention_delta_kernel(
     (kernel, smem, tmem)
 }
 
-/// Emits a gated delta call's rows for its thread's query `%r_tok` (`emit_delta_gate_chunk`): the gate's (`%rd_gate_row`),
-/// its gradient's (`%rd_dg_row`), the output gradient through the gate's (`%rd_de_row`) and the ungated output's in `D`'s
-/// place (`%rd_ou_row`); a gate of each head is read here once, its activation and derivative kept.
-/// Emits the adds of a separable bias's query terms of the two rows a thread's lanes share (`%f_grow0`, `%f_grow1`) into its
-/// gradient, from each row's leading lane; a deterministic call runs it in its turn, so that the key tiles add in order.
 /// Emits, where a deterministic call sums its bias's gradient over each key's rows (`Bias::grads_sum_columns`), the adds of
 /// a tile's columns once its products have read `dS` (after a meeting of the CTA's `threads` where `meet_first`, as when
 /// each warp's products finish apart): each warp's sums of the columns its leading lanes hold (`%f_gcol`, two of each
@@ -3733,6 +3729,8 @@ fn emit_ordered_row_columns(body: &mut Vec<String>, spec: &AttentionCodegenSpec,
     body.push("bar.sync 0;".into());
 }
 
+/// Emits the adds of a separable bias's query terms of the two rows a thread's lanes share (`%f_grow0`, `%f_grow1`) into its
+/// gradient, from each row's leading lane; a deterministic call runs it in its turn, so that the key tiles add in order.
 fn emit_two_row_bias_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     if !surface::bias_sums_rows(spec) {
         return;
@@ -3744,6 +3742,9 @@ fn emit_two_row_bias_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     }
 }
 
+/// Emits a gated delta call's rows for its thread's query `%r_tok` (`emit_delta_gate_chunk`): the gate's (`%rd_gate_row`),
+/// its gradient's (`%rd_dg_row`), the output gradient through the gate's (`%rd_de_row`) and the ungated output's in `D`'s
+/// place (`%rd_ou_row`); a gate of each head is read here once, its activation and derivative kept.
 fn emit_delta_gate_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec, gate: surface::Gate) {
     let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
     let (dv, width) = (spec.value_dim, if gate.per_head { 1 } else { spec.value_dim });
