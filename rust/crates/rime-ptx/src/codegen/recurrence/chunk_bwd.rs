@@ -75,8 +75,111 @@ pub struct ChunkRecurrenceBwdSpec {
     /// The linear rule's write gate, `F32 [B, T, Hv]` after its values (`p_beta`): the states launch scales its
     /// decayed keys by it in fp32, `K 2^(g_last - g) beta` rounded once, its values as they come; none elsewhere.
     pub gated: bool,
+    /// The state each token's query reads (`ChunkReadout`): the output's launch and the two that pull it back,
+    /// which read the queries; every other launch the state's own, after each update.
+    pub readout: ChunkReadout,
     pub req: RecurrencePlanRequest,
 }
+
+/// The state a token's query reads, which the output's launch and its two backward launches read alike: its scores'
+/// mask over a chunk's tokens (`j < limit(i)`) and its query's exponent, each token's decay the chunk's cumulative
+/// base-2 log `g` (zero before its first token).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChunkReadout {
+    /// The state after the token's update, `o_i = q_i^T S_i`: `j <= i`, its query decayed to `g_i`.
+    After,
+    /// The state entering the token, `o_i = q_i^T S_{i-1}` (RWKV6's): `j < i`, its query decayed to `g_{i-1}`, zero
+    /// at a chunk's first token, so no exponent is negated (`2^(-g)` overflows at strong decay).
+    Before,
+    /// The state after the token's decay less every write of its group of `ranks` tokens (Mamba-3's, its MIMO ranks
+    /// laid in turn), `o_i = q_i^T (S_i - sum_{j in group(i)} 2^(g_i - g_j) k_j v_j^T)`: `j / R < i / R`, its query
+    /// decayed to `g_i`; a group a chunk's alone (`R` divides `C`).
+    Apart { ranks: u32 },
+}
+
+impl ChunkReadout {
+    /// Whether a chunk holds whole groups of the readout's tokens.
+    pub const fn grouped(self) -> bool {
+        match self {
+            Self::Apart { ranks } => ranks > 0 && CHUNK.is_multiple_of(ranks),
+            Self::After | Self::Before => true,
+        }
+    }
+
+    /// The kernel name's part naming the readout (none after the update).
+    pub fn tag(self) -> String {
+        match self {
+            Self::After => String::new(),
+            Self::Before => "_rb".into(),
+            Self::Apart { ranks } => format!("_ra{ranks}"),
+        }
+    }
+}
+
+/// `pred` where token `row`'s query reads token `col`'s write within their chunk (`ChunkReadout`: `col <= row`
+/// after the update, `col < row` before it or apart from its own, `col / R < row / R` apart from its group's), each
+/// a register or an immediate; a group's bound in `%r_rlim`.
+pub(super) fn emit_readout_mask(body: &mut Vec<String>, readout: ChunkReadout, pred: &str, col: &str, row: &str) {
+    match readout {
+        ChunkReadout::After => body.push(format!("setp.le.u32 {pred}, {col}, {row};")),
+        ChunkReadout::Before | ChunkReadout::Apart { ranks: 1 } => {
+            body.push(format!("setp.lt.u32 {pred}, {col}, {row};"));
+        }
+        ChunkReadout::Apart { ranks } => {
+            body.push(format!("div.u32 %r_rlim, {row}, {ranks};"));
+            body.push(format!("mul.lo.u32 %r_rlim, %r_rlim, {ranks};"));
+            body.push(format!("setp.lt.u32 {pred}, {col}, %r_rlim;"));
+        }
+    }
+}
+
+/// Loads into `dst` token `row`'s query exponent from the chunk's cumulative exponents at `g_addr` (`F32 [C]`, or
+/// `[C, Dk]` at key dimension `key` where given): `g[row]`, or before the update `g[row - 1]` and zero at the
+/// chunk's first token. `index` and `addr` are scratch registers; `%r_qrow` and `%p_q0` the readout's.
+pub(super) fn emit_query_exponent(
+    body: &mut Vec<String>,
+    readout: ChunkReadout,
+    dst: &str,
+    g_addr: &str,
+    row: &str,
+    key: Option<(&str, u32)>,
+    (index, addr): (&str, &str),
+) {
+    let before = matches!(readout, ChunkReadout::Before);
+    let at = if before {
+        body.push(format!("setp.eq.u32 %p_q0, {row}, 0;"));
+        body.push(format!("sub.u32 %r_qrow, {row}, 1;"));
+        body.push("@%p_q0 mov.u32 %r_qrow, 0;".into());
+        "%r_qrow"
+    } else {
+        row
+    };
+    match key {
+        Some((d, dk)) => body.push(format!("mad.lo.u32 {index}, {at}, {dk}, {d};")),
+        None => body.push(format!("mov.u32 {index}, {at};")),
+    }
+    body.push(format!("shl.b32 {index}, {index}, 2;"));
+    body.push(format!("add.u32 {addr}, {g_addr}, {index};"));
+    body.push(format!("ld.shared.f32 {dst}, [{addr}];"));
+    if before {
+        body.push(format!("@%p_q0 mov.f32 {dst}, 0f00000000;"));
+    }
+}
+
+/// Before the update a token's query term of its exponent's gradient is the next token's (`ChunkReadout::Before`):
+/// `%r_qrow` the row after `%r_lr`, `%p_qn` where it is one of the chunk's tokens (`%r_lr` before `%r_last`), else
+/// `%r_lr` itself, whose term its caller zeroes. Returns the row's register.
+pub(super) fn emit_next_query_row(body: &mut Vec<String>) -> &'static str {
+    body.push("add.u32 %r_qrow, %r_lr, 1;".into());
+    body.push("setp.lt.u32 %p_qn, %r_lr, %r_last;".into());
+    body.push("@!%p_qn mov.u32 %r_qrow, %r_lr;".into());
+    "%r_qrow"
+}
+
+/// The readout's registers: a group's bound and the token before a query's.
+pub(super) const READOUT_U32: [&str; 2] = ["%r_rlim", "%r_qrow"];
+/// The readout's predicates: a chunk's first token, and a row's successor within its chunk's tokens.
+pub(super) const READOUT_PRED: [&str; 2] = ["%p_q0", "%p_qn"];
 
 /// A forked call's table of memories: its `given` memories (`F32 [B, S', Hv, Dk, Dv]`, the states' walk's
 /// operand in the entering state's place, a row's start and a cache's; at least one), then the `held` slots its
@@ -118,6 +221,19 @@ impl ChunkRecurrenceBwdSpec {
     /// Whether the launch takes the write gate `spec` asks of it (`gated`): the linear rule's states launch alone.
     pub const fn gated_taken(&self) -> bool {
         !self.gated || (matches!(self.req.kind, RecurrenceKernelKind::ChunkState) && !self.req.delta_rule)
+    }
+
+    /// Whether the launch takes the readout `spec` asks of it (`readout`): any after the update; another the launches
+    /// that read the queries (the output's and its two backward launches) alone, over whole groups a chunk.
+    pub const fn readout_taken(&self) -> bool {
+        matches!(self.readout, ChunkReadout::After)
+            || (self.readout.grouped()
+                && matches!(
+                    self.req.kind,
+                    RecurrenceKernelKind::ChunkOutput
+                        | RecurrenceKernelKind::ChunkBwdDqDh
+                        | RecurrenceKernelKind::ChunkBwdWyKey
+                ))
     }
 
     /// Whether the launch takes the table of memories `spec` asks of it (`slots`): the states' walk (its given
@@ -747,7 +863,7 @@ fn plan_chunk_bwd_dq_dh_internal(
     if !matches!(spec.req.kind, RecurrenceKernelKind::ChunkBwdDqDh) {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
-    if !spec.reads_taken() || !spec.gated_taken() || !spec.slots_taken() {
+    if !spec.reads_taken() || !spec.gated_taken() || !spec.slots_taken() || !spec.readout_taken() {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
@@ -768,7 +884,7 @@ fn plan_chunk_bwd_dq_dh_internal(
     let layout = derive_chunk_bwd_smem_layout(false, req.decay, req.delta_rule, c, dk, bv)?;
 
     let kernel_name = format!(
-        "rime_rec_cbwd_dqdh_{}_{}_{}_c{}_dk{}_dv{}_bv{}{}{}{}{}_{}",
+        "rime_rec_cbwd_dqdh_{}_{}_{}_c{}_dk{}_dv{}_bv{}{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         if req.delta_rule { "delta" } else { "lin" },
         decay_tag(req.decay),
@@ -777,6 +893,7 @@ fn plan_chunk_bwd_dq_dh_internal(
         dv,
         bv,
         table_tag(spec),
+        spec.readout.tag(),
         if req.has_state_out { "_dhf" } else { "" },
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
@@ -913,6 +1030,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
     let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     // Exponents per key make `S` a sum no tensor core computes. The threads write it to a buffer of its own.
     let by_threads = matches!(req.decay, DecayKind::PerKeyDim);
+    let readout = spec.readout;
     let gram = if by_threads { "%r_s_addr" } else { "%r_q_addr" };
     // The operands of a chunk lie together from `g_off` to `s_off`. The first stage is followed by the buffers of
     // the chunk being worked on, and the second comes after those.
@@ -1224,9 +1342,10 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             body.push("@%p_oob bra L_CHUNK_SKIP;".into());
         }
 
-        // 2. Compute causal decayed `S[C, C]` (BF16/F16 core-matrix or row-major).
+        // 2. Compute the readout's decayed `S[C, C]` (BF16/F16 core-matrix or row-major): its mask and its queries'
+        //    exponents the readout's (`ChunkReadout`).
         if by_threads {
-            // Exact FP32 relative-exponent Gram `S[i, j] = (j<=i) ? sum_d Q[i,d]*K[j,d]*exp2(g[i,d]-g[j,d]) : 0`.
+            // Exact FP32 relative-exponent Gram `S[i, j] = mask(i, j) ? sum_d Q[i,d]*K[j,d]*exp2(gq[i,d]-g[j,d]) : 0`.
             body.push("mov.u32 %r_i, %r_tid;".into());
             body.push("L_SPKD:".into());
             body.push(format!("setp.ge.u32 %p_done, %r_i, {};", c * c));
@@ -1234,8 +1353,8 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             body.push(format!("div.u32 %r_lr, %r_i, {c};"));
             body.push(format!("rem.u32 %r_lc, %r_i, {c};"));
             body.push("mov.f32 %f_sum, 0f00000000;".into());
-            body.push("setp.gt.u32 %p_oob_s, %r_lc, %r_lr;".into());
-            body.push("@%p_oob_s bra L_SPKD_ST;".into());
+            emit_readout_mask(body, readout, "%p_oob_s", "%r_lc", "%r_lr");
+            body.push("@!%p_oob_s bra L_SPKD_ST;".into());
             body.push("mov.u32 %r_d, 0;".into());
             body.push("L_SPKD_D:".into());
             body.push(".pragma \"nounroll\";".into());
@@ -1258,10 +1377,8 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             }
             body.push("ld.shared.b16 %h0, [%r_saddr];".into());
             emit_unpack_16_to_f32(body, "%f_kv", req.dtype);
-            body.push(format!("mad.lo.u32 %r_idx, %r_lr, {dk}, %r_d;"));
-            body.push("shl.b32 %r_soff, %r_idx, 2;".into());
-            body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
-            body.push("ld.shared.f32 %f_gi, [%r_saddr];".into());
+            let key = Some(("%r_d", dk));
+            emit_query_exponent(body, readout, "%f_gi", "%r_g_addr", "%r_lr", key, ("%r_idx", "%r_saddr"));
             body.push(format!("mad.lo.u32 %r_idx, %r_lc, {dk}, %r_d;"));
             body.push("shl.b32 %r_soff, %r_idx, 2;".into());
             body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
@@ -1348,7 +1465,8 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             body.push("bar.sync 0;".into());
         }
 
-        // 4. Decay `smem_dh_f32[d, v] *= exp2(g_end[d])` and scale `Q_c` in-place to `Q_dec = Q_c * exp2(g)`.
+        // 4. Decay `smem_dh_f32[d, v] *= exp2(g_end[d])` and scale `Q_c` in-place to `Q_dec = Q_c * exp2(gq)`, its
+        //    exponent the readout's.
         if !matches!(req.decay, DecayKind::None) {
             body.push("mov.u32 %r_i, %r_tid;".into());
             body.push("L_DHDEC:".into());
@@ -1388,16 +1506,8 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             }
             body.push("ld.shared.b16 %h0, [%r_saddr];".into());
             emit_unpack_16_to_f32(body, "%f_qv", req.dtype);
-            if matches!(req.decay, DecayKind::PerHead) {
-                body.push("shl.b32 %r_soff, %r_lr, 2;".into());
-                body.push("add.u32 %r_gptr, %r_g_addr, %r_soff;".into());
-                body.push("ld.shared.f32 %f_gi, [%r_gptr];".into());
-            } else {
-                body.push(format!("mad.lo.u32 %r_idx, %r_lr, {dk}, %r_lc;"));
-                body.push("shl.b32 %r_soff, %r_idx, 2;".into());
-                body.push("add.u32 %r_gptr, %r_g_addr, %r_soff;".into());
-                body.push("ld.shared.f32 %f_gi, [%r_gptr];".into());
-            }
+            let key = by_threads.then_some(("%r_lc", dk));
+            emit_query_exponent(body, readout, "%f_gi", "%r_g_addr", "%r_lr", key, ("%r_idx", "%r_gptr"));
             body.push(format!("{ex2} %f_dg, %f_gi;"));
             body.push("mul.f32 %f_qv, %f_qv, %f_dg;".into());
             emit_pack_f32_to_16(body, "%f_qv", req.dtype);
@@ -1438,9 +1548,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         if !by_threads {
             if is_bw {
                 if matches!(req.decay, DecayKind::PerHead) {
-                    body.push("shl.b32 %r_soff, %r_lrow, 2;".into());
-                    body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
-                    body.push("ld.shared.f32 %f_gi, [%r_saddr];".into());
+                    emit_query_exponent(body, readout, "%f_gi", "%r_g_addr", "%r_lrow", None, ("%r_soff", "%r_saddr"));
                 }
                 for c8 in 0..(c / 8) {
                     let col0 = c8 * 8;
@@ -1453,7 +1561,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
                     body.push(format!("@!%p_lrow_ok bra L_BS_{c8};"));
                     for j in 0..8u32 {
                         let col = col0 + j;
-                        body.push(format!("setp.le.u32 %p_in, {col}, %r_lrow;"));
+                        emit_readout_mask(body, readout, "%p_in", &col.to_string(), "%r_lrow");
                         if matches!(req.decay, DecayKind::PerHead) {
                             body.push(format!("ld.shared.f32 %f_gj, [%r_g_addr + {}];", col * 4));
                             body.push("sub.f32 %f_dg, %f_gi, %f_gj;".into());
@@ -1480,14 +1588,13 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
                     let r0 = g * 4;
                     for (ri, row_r) in [(0u32, "%r_row0"), (1u32, "%r_row1")] {
                         if matches!(req.decay, DecayKind::PerHead) {
-                            body.push(format!("shl.b32 %r_soff, {row_r}, 2;"));
-                            body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
-                            body.push("ld.shared.f32 %f_gi, [%r_saddr];".into());
+                            let scratch = ("%r_soff", "%r_saddr");
+                            emit_query_exponent(body, readout, "%f_gi", "%r_g_addr", row_r, None, scratch);
                         }
                         for d in 0..2u32 {
                             let f = r0 + ri * 2 + d;
                             body.push(format!("add.u32 %r_dc, %r_c2, {};", g * 8 + d));
-                            body.push(format!("setp.le.u32 %p_in, %r_dc, {row_r};"));
+                            emit_readout_mask(body, readout, "%p_in", "%r_dc", row_r);
                             if matches!(req.decay, DecayKind::PerHead) {
                                 body.push("shl.b32 %r_soff, %r_dc, 2;".into());
                                 body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
@@ -1729,7 +1836,9 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             ],
         ),
         PtxRegDecl::named(PtxType::Pred, &SPAN_PRED),
+        PtxRegDecl::named(PtxType::Pred, &READOUT_PRED),
         PtxRegDecl::named(PtxType::U32, &SPAN_U32),
+        PtxRegDecl::named(PtxType::U32, &READOUT_U32),
         PtxRegDecl::named(PtxType::U64, &SPAN_U64),
         PtxRegDecl::named(PtxType::F32, &SPAN_F32),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
@@ -1809,7 +1918,7 @@ fn plan_chunk_bwd_wy_key_internal(
     if !matches!(spec.req.kind, RecurrenceKernelKind::ChunkBwdWyKey) {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
-    if !spec.reads_taken() || !spec.gated_taken() || !spec.slots_taken() {
+    if !spec.reads_taken() || !spec.gated_taken() || !spec.slots_taken() || !spec.readout_taken() {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
@@ -1831,7 +1940,7 @@ fn plan_chunk_bwd_wy_key_internal(
     debug_assert_eq!(layout.total_bytes, smem_bytes);
 
     let kernel_name = format!(
-        "rime_rec_cbwd_wykey_{}_{}_{}_c{}_dk{}_dv{}_vq{}{}{}{}_{}",
+        "rime_rec_cbwd_wykey_{}_{}_{}_c{}_dk{}_dv{}_vq{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         if req.delta_rule { "delta" } else { "lin" },
         decay_tag(req.decay),
@@ -1840,6 +1949,7 @@ fn plan_chunk_bwd_wy_key_internal(
         dv,
         vq,
         table_tag(spec),
+        spec.readout.tag(),
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
         arch,
@@ -1979,6 +2089,10 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     let dv = req.value_dim;
     let vq = plan.value_block; // held-sum width (128 on B300/H100 when Dv >= 128!)
     let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
+    // The readout's queries' exponents (`ChunkReadout`): before the update each its token's before, apart from it
+    // in every other readout.
+    let readout = spec.readout;
+    let before = matches!(readout, ChunkReadout::Before);
     let g_off = layout.g_off;
     let ds_off = layout.ds_off;
     let dq_off = layout.dq_off;
@@ -2316,8 +2430,8 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     body.push("bra L_VLOOP;".into());
     body.push("L_VLOOP_END:".into());
 
-    // 2. Scale inter-chunk `dQ_inter[i, d] *= exp2(g[i, d])`, `dK_inter[i, d] *= exp2(g_end[d] - g[i, d])`,
-    //    and stage `Q_c[C, dk]` into `stage_a` and `K_c[C, dk]` into `stage_b`.
+    // 2. Scale inter-chunk `dQ_inter[i, d] *= exp2(gq[i, d])` (the readout's query exponent), `dK_inter[i, d] *=
+    //    exp2(g_end[d] - g[i, d])`, and stage `Q_c[C, dk]` into `stage_a` and `K_c[C, dk]` into `stage_b`.
     emit_stage_gmem_2d_16(&mut body, "%rd_q_c", "%r_sa_addr", c, dk, dk, hk * dk, core_matrix, "QC");
     emit_stage_gmem_2d_16(&mut body, "%rd_k_c", "%r_sb_addr", c, dk, dk, hk * dk, core_matrix, "KC");
     if !matches!(req.decay, DecayKind::None) {
@@ -2342,7 +2456,14 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             body.push("add.u32 %r_gptr, %r_g_addr, %r_soff;".into());
             body.push("ld.shared.f32 %f_gi, [%r_gptr];".into());
         }
-        body.push(format!("{ex2} %f_dg, %f_gi;"));
+        let query = if before {
+            let key = matches!(req.decay, DecayKind::PerKeyDim).then_some(("%r_lc", dk));
+            emit_query_exponent(&mut body, readout, "%f_gq", "%r_g_addr", "%r_lr", key, ("%r_idx", "%r_gptr"));
+            "%f_gq"
+        } else {
+            "%f_gi"
+        };
+        body.push(format!("{ex2} %f_dg, {query};"));
         body.push("shl.b32 %r_soff, %r_i, 2;".into());
         body.push("add.u32 %r_saddr, %r_dq_addr, %r_soff;".into());
         body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
@@ -2426,14 +2547,22 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         body.push("shl.b32 %r_soff, %r_i, 2;".into());
         body.push("add.u32 %r_gptr, %r_g_addr, %r_soff;".into());
         body.push("ld.shared.f32 %f_gi, [%r_gptr];".into());
+        // Row `lr`'s query exponent, its key's (`%f_gi`) before the update its token's before.
+        let query = if before {
+            emit_query_exponent(&mut body, readout, "%f_gq", "%r_g_addr", "%r_lr", Some(("%r_lc", dk)),
+                                ("%r_idx", "%r_gptr"));
+            "%f_gq"
+        } else {
+            "%f_gi"
+        };
         body.push("mov.f32 %f_sum, 0f00000000;".into());
         body.push("mov.f32 %f_sum2, 0f00000000;".into());
-        // `dQ_intra[lr, lc] = sum_{j <= lr} dS_raw[lr, j] * K[j, lc] * exp2(g[lr, lc] - g[j, lc])`.
+        // `dQ_intra[lr, lc] = sum_{mask(lr, j)} dS_raw[lr, j] * K[j, lc] * exp2(gq[lr, lc] - g[j, lc])`.
         body.push("mov.u32 %r_j, 0;".into());
         body.push("L_PKD_J1:".into());
         body.push(".pragma \"nounroll\";".into());
-        body.push("setp.gt.u32 %p_jdone, %r_j, %r_lr;".into());
-        body.push("@%p_jdone bra L_PKD_J1E;".into());
+        emit_readout_mask(&mut body, readout, "%p_in", "%r_j", "%r_lr");
+        body.push("@!%p_in bra L_PKD_J1E;".into());
         body.push(format!("mad.lo.u32 %r_idx, %r_lr, {c}, %r_j;"));
         body.push("shl.b32 %r_soff, %r_idx, 2;".into());
         body.push("add.u32 %r_saddr, %r_ds_addr, %r_soff;".into());
@@ -2450,7 +2579,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         body.push("shl.b32 %r_soff, %r_idx, 2;".into());
         body.push("add.u32 %r_gptr, %r_g_addr, %r_soff;".into());
         body.push("ld.shared.f32 %f_gj, [%r_gptr];".into());
-        body.push("sub.f32 %f_dg, %f_gi, %f_gj;".into());
+        body.push(format!("sub.f32 %f_dg, {query}, %f_gj;"));
         body.push(format!("{ex2} %f_dg, %f_dg;"));
         body.push("mul.f32 %f_tmp, %f_dsv, %f_kv;".into());
         body.push("fma.rn.f32 %f_sum, %f_tmp, %f_dg, %f_sum;".into());
@@ -2458,12 +2587,17 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         body.push("bra L_PKD_J1;".into());
         body.push("L_PKD_J1E:".into());
 
-        // `dK_intra[lr, lc] = sum_{r >= lr} dS_raw[r, lr] * Q[r, lc] * exp2(g[r, lc] - g[lr, lc])`.
+        // `dK_intra[lr, lc] = sum_{mask(r, lr)} dS_raw[r, lr] * Q[r, lc] * exp2(gq[r, lc] - g[lr, lc])`, its rows from
+        // `lr` on, each past the readout's mask skipped.
         body.push("mov.u32 %r_j, %r_lr;".into());
         body.push("L_PKD_J2:".into());
         body.push(".pragma \"nounroll\";".into());
         body.push(format!("setp.ge.u32 %p_jdone, %r_j, {c};"));
         body.push("@%p_jdone bra L_PKD_J2E;".into());
+        if !matches!(readout, ChunkReadout::After) {
+            emit_readout_mask(&mut body, readout, "%p_in", "%r_lr", "%r_j");
+            body.push("@!%p_in bra L_PKD_J2N;".into());
+        }
         body.push(format!("mad.lo.u32 %r_idx, %r_j, {c}, %r_lr;"));
         body.push("shl.b32 %r_soff, %r_idx, 2;".into());
         body.push("add.u32 %r_saddr, %r_ds_addr, %r_soff;".into());
@@ -2476,14 +2610,13 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         }
         body.push("ld.shared.b16 %h0, [%r_saddr];".into());
         emit_unpack_16_to_f32(&mut body, "%f_qv", req.dtype);
-        body.push(format!("mad.lo.u32 %r_idx, %r_j, {dk}, %r_lc;"));
-        body.push("shl.b32 %r_soff, %r_idx, 2;".into());
-        body.push("add.u32 %r_gptr, %r_g_addr, %r_soff;".into());
-        body.push("ld.shared.f32 %f_gj, [%r_gptr];".into());
+        let key = Some(("%r_lc", dk));
+        emit_query_exponent(&mut body, readout, "%f_gj", "%r_g_addr", "%r_j", key, ("%r_idx", "%r_gptr"));
         body.push("sub.f32 %f_dg, %f_gj, %f_gi;".into());
         body.push(format!("{ex2} %f_dg, %f_dg;"));
         body.push("mul.f32 %f_tmp, %f_dsv, %f_qv;".into());
         body.push("fma.rn.f32 %f_sum2, %f_tmp, %f_dg, %f_sum2;".into());
+        body.push("L_PKD_J2N:".into());
         body.push("add.u32 %r_j, %r_j, 1;".into());
         body.push("bra L_PKD_J2;".into());
         body.push("L_PKD_J2E:".into());
@@ -2517,15 +2650,13 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             body.push(format!("div.u32 %r_lr, %r_e0, {c};"));
             body.push(format!("rem.u32 %r_lc, %r_e0, {c};"));
             if matches!(req.decay, DecayKind::PerHead) {
-                body.push("shl.b32 %r_soff, %r_lr, 2;".into());
-                body.push("add.u32 %r_gptr, %r_g_addr, %r_soff;".into());
-                body.push("ld.shared.f32 %f_gi, [%r_gptr];".into());
+                emit_query_exponent(&mut body, readout, "%f_gi", "%r_g_addr", "%r_lr", None, ("%r_soff", "%r_gptr"));
             }
             // Element 0 (`lr, lc`)
             body.push("shl.b32 %r_soff, %r_e0, 2;".into());
             body.push("add.u32 %r_saddr, %r_ds_addr, %r_soff;".into());
             body.push("ld.shared.f32 %f_v0, [%r_saddr];".into());
-            body.push("setp.le.u32 %p_in, %r_lc, %r_lr;".into());
+            emit_readout_mask(&mut body, readout, "%p_in", "%r_lc", "%r_lr");
             if matches!(req.decay, DecayKind::PerHead) {
                 body.push("shl.b32 %r_soff, %r_lc, 2;".into());
                 body.push("add.u32 %r_gptr, %r_g_addr, %r_soff;".into());
@@ -2538,7 +2669,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             // Element 1 (`lr, lc + 1`)
             body.push("add.u32 %r_lc1, %r_lc, 1;".into());
             body.push("ld.shared.f32 %f_v1, [%r_saddr + 4];".into());
-            body.push("setp.le.u32 %p_in, %r_lc1, %r_lr;".into());
+            emit_readout_mask(&mut body, readout, "%p_in", "%r_lc1", "%r_lr");
             if matches!(req.decay, DecayKind::PerHead) {
                 body.push("shl.b32 %r_soff, %r_lc1, 2;".into());
                 body.push("add.u32 %r_gptr, %r_g_addr, %r_soff;".into());
@@ -2656,14 +2787,25 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         body.push(format!("div.u32 %r_lr, %r_i, {dk};"));
         body.push(format!("rem.u32 %r_lc, %r_i, {dk};"));
         body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
+        // The query term's row: the token's own, or before the update the next token's (whose exponent is this
+        // token's), none past the chunk's last.
+        let query_row = if before { emit_next_query_row(&mut body) } else { "%r_lr" };
         if core_matrix {
-            emit_core_matrix_addr(&mut body, "%r_saddr", "%r_sa_addr", "%r_lr", "%r_lcb", dk * 2);
+            emit_core_matrix_addr(&mut body, "%r_saddr", "%r_sa_addr", query_row, "%r_lcb", dk * 2);
         } else {
-            body.push(format!("mad.lo.u32 %r_saddr, %r_lr, {}, %r_lcb;", dk * 2));
+            body.push(format!("mad.lo.u32 %r_saddr, {query_row}, {}, %r_lcb;", dk * 2));
             body.push("add.u32 %r_saddr, %r_sa_addr, %r_saddr;".into());
         }
         body.push("ld.shared.b16 %h0, [%r_saddr];".into());
         emit_unpack_16_to_f32(&mut body, "%f_qv", req.dtype);
+        if before {
+            // The next token's `dQ`, its query's zero past the chunk's last.
+            body.push(format!("mad.lo.u32 %r_idx, %r_qrow, {dk}, %r_lc;"));
+            body.push("shl.b32 %r_idx, %r_idx, 2;".into());
+            body.push("add.u32 %r_saddr, %r_dq_addr, %r_idx;".into());
+            body.push("ld.shared.f32 %f_v0, [%r_saddr];".into());
+            body.push("@!%p_qn mov.f32 %f_qv, 0f00000000;".into());
+        }
         if core_matrix {
             emit_core_matrix_addr(&mut body, "%r_saddr", "%r_sb_addr", "%r_lr", "%r_lcb", dk * 2);
         } else {
@@ -2699,6 +2841,8 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         body.push("setp.lt.u32 %p_in, %r_tid, %r_valid;".into());
         body.push("@!%p_in bra L_PHD_DGE;".into());
         body.push("mov.u32 %r_lr, %r_tid;".into());
+        // The query term's row (before the update the next token's, none past the chunk's last).
+        let query_row = if before { emit_next_query_row(&mut body) } else { "%r_lr" };
         body.push("mov.f32 %f_sum, 0f00000000;".into());
         body.push("mov.u32 %r_d, 0;".into());
         body.push("L_PHD_D:".into());
@@ -2707,13 +2851,16 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         body.push("@%p_ddone bra L_PHD_DE;".into());
         body.push("shl.b32 %r_dcb, %r_d, 1;".into());
         if core_matrix {
-            emit_core_matrix_addr(&mut body, "%r_saddr", "%r_sa_addr", "%r_lr", "%r_dcb", dk * 2);
+            emit_core_matrix_addr(&mut body, "%r_saddr", "%r_sa_addr", query_row, "%r_dcb", dk * 2);
         } else {
-            body.push(format!("mad.lo.u32 %r_saddr, %r_lr, {}, %r_dcb;", dk * 2));
+            body.push(format!("mad.lo.u32 %r_saddr, {query_row}, {}, %r_dcb;", dk * 2));
             body.push("add.u32 %r_saddr, %r_sa_addr, %r_saddr;".into());
         }
         body.push("ld.shared.b16 %h0, [%r_saddr];".into());
         emit_unpack_16_to_f32(&mut body, "%f_qv", req.dtype);
+        if before {
+            body.push("@!%p_qn mov.f32 %f_qv, 0f00000000;".into());
+        }
         if core_matrix {
             emit_core_matrix_addr(&mut body, "%r_saddr", "%r_sb_addr", "%r_lr", "%r_dcb", dk * 2);
         } else {
@@ -2722,10 +2869,12 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         }
         body.push("ld.shared.b16 %h0, [%r_saddr];".into());
         emit_unpack_16_to_f32(&mut body, "%f_kv", req.dtype);
-        body.push(format!("mad.lo.u32 %r_idx, %r_lr, {dk}, %r_d;"));
+        body.push(format!("mad.lo.u32 %r_idx, {query_row}, {dk}, %r_d;"));
         body.push("shl.b32 %r_soff, %r_idx, 2;".into());
         body.push("add.u32 %r_saddr, %r_dq_addr, %r_soff;".into());
         body.push("ld.shared.f32 %f_v0, [%r_saddr];".into());
+        body.push(format!("mad.lo.u32 %r_idx, %r_lr, {dk}, %r_d;"));
+        body.push("shl.b32 %r_soff, %r_idx, 2;".into());
         body.push("add.u32 %r_saddr, %r_dk_addr, %r_soff;".into());
         body.push("ld.shared.f32 %f_v1, [%r_saddr];".into());
         body.push("fma.rn.f32 %f_sum, %f_qv, %f_v0, %f_sum;".into());
@@ -2785,6 +2934,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         "%f_dg".into(),
         "%f_dgs0".into(),
         "%f_dgs1".into(),
+        "%f_gq".into(),
     ];
     f32_names.extend(f_acc_names);
 
@@ -2797,7 +2947,9 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             ],
         ),
         PtxRegDecl::named(PtxType::Pred, &SPAN_PRED),
+        PtxRegDecl::named(PtxType::Pred, &READOUT_PRED),
         PtxRegDecl::named(PtxType::U32, &SPAN_U32),
+        PtxRegDecl::named(PtxType::U32, &READOUT_U32),
         PtxRegDecl::named(PtxType::U64, &SPAN_U64),
         PtxRegDecl::named(PtxType::F32, &SPAN_F32),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),

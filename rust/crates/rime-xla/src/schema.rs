@@ -220,7 +220,9 @@ const SWIZZLE_NAMES: &[&str] = &["none", "b32", "32", "b64", "64", "b128", "128"
 const DECAY_NAMES: &[&str] = &["none", "per_head", "per_key_dim"];
 const MASK_NAMES: &[&str] = &["full", "causal", "sliding_window"];
 const CONV_ORDER_NAMES: &[&str] = &["qkv", "vqk", "kqv", "qvk", "kvq", "vkq"];
-const STAGED_READOUT_NAMES: &[&str] = &["after", "before", "apart"];
+/// The state a query reads: after its token's update, before it, or apart from its own write (a staged step's) or
+/// its group's (a chunk's, `ranks`).
+const READOUT_NAMES: &[&str] = &["after", "before", "apart"];
 const STEP_GATES_NAMES: &[&str] = &["given", "law", "rated"];
 const GEMM_SCALE_MODES: &[&str] = &[
     "none", "unscaled", "step_scales", "step_scales_1x128", "step128",
@@ -799,7 +801,7 @@ const RECURRENCE_STEP_STAGED_ATTRS: &[AttrSpec] = &[
     opt_bool("has_write_gate", false),
     opt_bool("has_own", false),
     opt_bool("norm_rounded", false),
-    opt_str("readout", "after", STAGED_READOUT_NAMES),
+    opt_str("readout", "after", READOUT_NAMES),
     opt_str("gate_activation", "silu", &["silu", "sigmoid"]),
     opt_str("conv_order", "vqk", CONV_ORDER_NAMES),
     opt_u32("key_heads", 0),
@@ -838,21 +840,25 @@ const RECURRENCE_CHUNK_BWD_DQ_DH_ATTRS: &[AttrSpec] = &[
     opt_bool("has_chunks", false),
     opt_u32("slots_given", 0),
     opt_u32("slots_held", 0),
+    opt_str("readout", "after", READOUT_NAMES),
+    opt_u32("ranks", 1),
     opt_bool("inplace", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
 ];
 
-/// The delta rule's chunked forward launches' and its WY form's backward's attributes: the decay, the states
-/// launch's entering and final states, the chunk size and value block a caller asks for, and a packed row's chunk
-/// table (`has_chunks`, the launch's last operand).
-const RECURRENCE_CHUNK_FWD_ATTRS: &[AttrSpec] = &[
+/// The output launch's attributes: the decay, the chunk size and value block a caller asks for, a packed row's chunk
+/// table (`has_chunks`, the launch's last operand) and the state its queries read (`readout`, apart from each group
+/// of `ranks` tokens' writes; `ChunkRecurrenceBwdSpec::readout`).
+const RECURRENCE_CHUNK_O_ATTRS: &[AttrSpec] = &[
     req_str("decay", DECAY_NAMES),
     opt_bool("has_state_in", false),
     opt_bool("has_state_out", false),
     opt_u32("requested_chunk_size", 0),
     opt_u32("requested_value_block", 0),
     opt_bool("has_chunks", false),
+    opt_str("readout", "after", READOUT_NAMES),
+    opt_u32("ranks", 1),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
 ];
@@ -896,6 +902,8 @@ const RECURRENCE_CHUNK_BWD_WY_KEY_ATTRS: &[AttrSpec] = &[
     opt_u32("requested_chunk_size", 0),
     opt_u32("requested_value_block", 0),
     opt_bool("has_chunks", false),
+    opt_str("readout", "after", READOUT_NAMES),
+    opt_u32("ranks", 1),
     opt_bool("inplace", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
@@ -1662,7 +1670,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         name: COMPOSITE_RECURRENCE_CHUNK_O,
         family: CompositeFamily::RecurrenceStep,
         version: COMPOSITE_VERSION,
-        attrs: RECURRENCE_CHUNK_FWD_ATTRS,
+        attrs: RECURRENCE_CHUNK_O_ATTRS,
         operands: &[
             req_slot("q"),
             req_slot("k"),
