@@ -89,7 +89,7 @@ theorem mask_skip (kt S c a d : ℕ) (h : ∀ i, a ≤ i → i < a + d → owner
   | succ d ih =>
     have ho : owner kt (a + d) ≠ c := h (a + d) (by omega) (by omega)
     show mask kt S c (a + d + 1) = _
-    simp only [mask, ho, if_false]
+    simp only [mask, ho, ↓reduceIte]
     exact ih (fun i h1 h2 => h i h1 (by omega))
 
 /-- A consumer's own mask, flipped at each of its steps, is the mask of the producer's steps it has taken. -/
@@ -101,7 +101,7 @@ theorem cmask_eq (kt S c n : ℕ) (hkt : 0 < kt) (hc : c < 2) :
     rw [hg, mask_skip]
     · simp [cmask, mask]
     · intro i _ hi
-      interval_cases c
+      rcases (by omega : c = 0 ∨ c = 1) with rfl | rfl
       · omega
       · have h0 : owner kt i = 0 := by
           unfold owner
@@ -151,7 +151,7 @@ theorem cmask_eq (kt S c n : ℕ) (hkt : 0 < kt) (hc : c < 2) :
 
 /-- `(m >> s) & 1`, the template's read of a slot's phase, is the mask's bit `s`. -/
 theorem shiftRight_and_one (m s : ℕ) : (m >>> s) &&& 1 = if m.testBit s then 1 else 0 := by
-  rw [Nat.and_one_is_mod, Nat.shiftRight_eq_div_pow, Nat.testBit_to_div_mod]
+  rw [Nat.and_one_is_mod, Nat.shiftRight_eq_div_pow, Nat.testBit_eq_decide_div_mod_eq]
   rcases Nat.mod_two_eq_zero_or_one (m / 2 ^ s) with h | h <;> simp [h]
 
 /-- A turn's slot counter, started at the slot of the turn's first step `a` and stepped `j` times, is at slot
@@ -160,15 +160,17 @@ theorem turn_stage (S a j : ℕ) (hS : 0 < S) : (advance S)^[j] (a % S) = (a + j
   induction j with
   | zero => simp
   | succ j ih =>
-    rw [Function.iterate_succ_apply', ih]
-    have hr := Nat.div_add_mod (a + j) S
-    have hlt := Nat.mod_lt (a + j) hS
+    rw [Function.iterate_succ_apply', ih, ← Nat.add_assoc]
+    generalize a + j = n
+    have hlt := Nat.mod_lt n hS
     unfold advance
     split_ifs with h
-    · have hsplit : a + (j + 1) = S * ((a + j) / S + 1) := by rw [Nat.mul_add, Nat.mul_one]; omega
+    · have hsplit : n + 1 = S * (n / S + 1) := by
+        conv_lhs => rw [← Nat.div_add_mod n S]
+        rw [Nat.add_assoc, h, Nat.mul_add, Nat.mul_one]
       rw [hsplit, Nat.mul_mod_right]
-    · have hsplit : a + (j + 1) = S * ((a + j) / S) + ((a + j) % S + 1) := by omega
-      rw [hsplit, Nat.mul_add_mod, Nat.mod_eq_of_lt (by omega)]
+    · have hlt' : n % S + 1 < S := by omega
+      rw [Nat.add_mod, Nat.mod_eq_of_lt (show 1 < S by omega), Nat.mod_eq_of_lt hlt']
 
 /-- **Warpgroup `c`'s `n`-th step waits for the stage it reads**: the producer's step `g = gstep kt c n` it takes is
 its own (`owner kt g = c`), its turn's parity selects its barriers, and the phase it reads from its mask at slot
@@ -184,7 +186,7 @@ theorem turn_waits_the_stage_it_reads (kt S c n : ℕ) (hkt : 0 < kt) (hc : c < 
     omega
   refine ⟨hown, by omega, ?_⟩
   rw [cmask_eq kt S c n hkt hc, shiftRight_and_one, testBit_mask, filled_succ]
-  simp only [hown, and_self, if_true, Nat.add_sub_cancel]
+  simp only [hown, and_self, ↓reduceIte, Nat.add_sub_cancel]
   rcases Nat.mod_two_eq_zero_or_one (filled kt S c (gstep kt c n) (gstep kt c n % S)) with h | h <;> simp [h]
 
 /-- **The producer fills its turn's barriers**: its step `j` of its tile `p` is turn `p`'s, owned by the warpgroup
