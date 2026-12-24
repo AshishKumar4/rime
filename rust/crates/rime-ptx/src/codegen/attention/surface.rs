@@ -447,7 +447,7 @@ impl AttentionCodegenSpec {
     }
 
     /// The columns of a tile of keys that one 32-bit word of bits covers, then one past, as the bit masks hold them.
-    fn bit_words(&self) -> u32 {
+    pub(super) fn bit_words(&self) -> u32 {
         self.block_kv.div_ceil(32)
     }
 }
@@ -1839,6 +1839,45 @@ pub(super) fn emit_lane_sum(body: &mut Vec<String>, value: &str, lanes: &[u32]) 
             format!("add.f32 {value}, {value}, %f_gshfl;"),
         ]);
     }
+}
+
+/// Whether a row-a-thread tile takes its keys' terms of a bias (a key's, a separable bias's columns) a tile ahead
+/// (`emit_key_terms_ahead`): the rows of a warp share them, as those of one head and batch row do, every tile's but a
+/// packed one's.
+pub(super) fn key_terms_ahead(spec: &AttentionCodegenSpec) -> bool {
+    matches!(spec.surface.bias, Some(Bias::Key { .. } | Bias::Separable)) && spec.packed_heads <= 1
+}
+
+/// Emits the terms of the tile's keys from `kv0` on, lane `%r_lane` holding key `kv0 + 32 w + lane`'s in `%r_kb{w}` (none
+/// past the keys), loads that meet no score: `emit_key_bias_ahead` hands each row its key's by shuffle.
+pub(super) fn emit_key_terms_ahead(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv0: &str) {
+    if !key_terms_ahead(spec) {
+        return;
+    }
+    for word in 0..spec.bit_words() {
+        body.extend([
+            format!("add.u32 %r_kb_at, %r_lane, {};", 32 * word),
+            format!("add.u32 %r_kb_at, %r_kb_at, {kv0};"),
+            "setp.lt.u32 %p_bias, %r_kb_at, %r_seq_kv;".into(),
+            format!("mov.b32 %r_kb{word}, 0;"),
+            "mul.wide.u32 %rd_sf, %r_kb_at, 4;".into(),
+            format!("add.u64 %rd_sf_ptr, {}, %rd_sf;", key_terms(spec, "0")),
+            format!("@%p_bias ld.global.b32 %r_kb{word}, [%rd_sf_ptr];"),
+        ]);
+    }
+}
+
+/// `emit_bias` of key column `col` of a tile whose terms `emit_key_terms_ahead` loaded, into score `s` of row slot `slot`:
+/// the term from the lane that holds it.
+pub(super) fn emit_key_bias_ahead(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, col: u32, s: &str) {
+    body.extend([
+        format!("shfl.sync.idx.b32 %r_kb_col, %r_kb{}, {}, 31, 0xffffffff;", col / 32, col % 32),
+        "mov.b32 %f_bias, %r_kb_col;".into(),
+    ]);
+    if spec.surface.bias == Some(Bias::Separable) {
+        body.push(format!("add.f32 %f_bias, %f_bias, %f_bias_row{slot};"));
+    }
+    body.push(format!("fma.rn.f32 {s}, %f_bias, {LOG2E}, {s};"));
 }
 
 /// Adds the bias of row slot `slot` and key `kv_tok`, times `log2(e)`, into score `s` (weighed by powers of 2, past the

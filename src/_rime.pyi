@@ -3085,6 +3085,23 @@ def codegen_emit_diagonal_scan_ptx(
     span_tokens: int = 0,
     sm_count: int = 0,
 ) -> ChannelWalkDict: ...
+def codegen_emit_selective_scan_ptx(
+    target_sm: str,
+    batch: int,
+    seq_len: int,
+    channels: int,
+    states: int,
+    *,
+    io_dtype: str = "bf16",
+    gate_dtype: str | None = None,
+    rows_dtype: str | None = None,
+    biased: bool = False,
+    has_starts: bool = False,
+    backward: bool = False,
+    uses_pdl: bool = False,
+    span_tokens: int = 0,
+    sm_count: int = 0,
+) -> ChannelWalkDict: ...
 def codegen_derive_tma_2d(
     rows: int,
     cols: int,
