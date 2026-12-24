@@ -602,6 +602,7 @@ impl Graph {
             capture: None,
             captured: Vec::new(),
             hosted: vec![false; layout.slots.len()],
+            first: Executable::new(context)?,
         };
         prepared.bind(&layout, false)?;
         if collective {
@@ -745,6 +746,9 @@ struct Prepared {
     captured: Vec<Captured>,
     /// Whether each slot is the condition of a loop the host turns: see [`hosted_loops`].
     hosted: Vec<bool>,
+    /// The graph of its run's first piece, made before any rank waits for another, as one that cannot be made fails by
+    /// itself. Of a run with loops the host turns, the others are made as it is built.
+    first: Executable,
 }
 
 impl Prepared {
@@ -776,6 +780,7 @@ impl Prepared {
             ragged,
             captured,
             hosted,
+            first,
             ..
         } = self;
         let (ragged_kernels, tables) = match ragged {
@@ -796,6 +801,7 @@ impl Prepared {
             writing_out: false,
             written: vec![false; layout.slots.len()],
             hosted,
+            first: Some(first),
             executables: Vec::new(),
             current: 0,
             uses: Vec::new(),
@@ -932,7 +938,8 @@ struct Builder<'a> {
     writing_out: bool,
     written: Vec<bool>,
     hosted: Vec<bool>,
-    /// The graphs of the run, and the one it is adding to.
+    /// The graph made first, until a piece takes it; the graphs of the run, and the one it is adding to.
+    first: Option<Executable>,
     executables: Vec<Executable>,
     current: usize,
     /// The nodes of operations that use arguments, those in loops among them, each of its graph's number.
@@ -969,7 +976,11 @@ impl Builder<'_> {
 
     /// A graph of its own of the operations `range` of `frame`.
     fn graph_of(&mut self, frame: &Frame, plan: &StepPlan, range: Range<usize>) -> Result<Piece, RuntimeError> {
-        self.executables.push(Executable::new(self.gpu.context())?);
+        let made = match self.first.take() {
+            Some(first) => first,
+            None => Executable::new(self.gpu.context())?,
+        };
+        self.executables.push(made);
         self.current = self.executables.len() - 1;
         let graph = self.executables[self.current].graph;
         self.add(graph, frame, plan, &[], range)?;
