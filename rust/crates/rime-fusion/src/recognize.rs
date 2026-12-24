@@ -1181,9 +1181,13 @@ fn single_weight_mul_user(
     let node = graph.node(u);
     let other = if node.operands[0] == v { node.operands[1] } else { node.operands[0] };
     // Unwrap broadcast, optional `1 + w` / `w + 1` offset, and optional f32 upcast on 1D weight `[cols]`.
+    // `rows/norm.rs` computes `io_dtype(f32(w) + 1.0)` when `weight_offset` is true, so for narrow
+    // `io_dtype` an `Add(..., 1)` is only eligible when it executes in `io_dtype` or is immediately
+    // rounded back to `io_dtype` before widening to F32 (never collapsing unrounded `f32(w_bf16) + 1`).
     let mut extra = Vec::new();
     let mut cur = other;
     let mut weight_offset = false;
+    let mut rounded_to_io = false;
     let mut seen: HashSet<ValueId> = HashSet::new();
     while seen.insert(cur) {
         if let Some((pid, _)) = index.producer_of(cur)
@@ -1196,25 +1200,44 @@ fn single_weight_mul_user(
                     continue;
                 }
                 Op::Convert => {
+                    let cur_dt = graph.value_shape(cur).dtype;
                     let src = graph.node(pid).operands[0];
-                    if graph.value_shape(src).dtype == io_dtype {
+                    let src_dt = graph.value_shape(src).dtype;
+                    if cur_dt == Dtype::F32 && src_dt == io_dtype && !rounded_to_io {
                         extra.push(pid);
                         cur = src;
                         continue;
                     }
+                    if cur_dt == io_dtype
+                        && src_dt == Dtype::F32
+                        && io_dtype != Dtype::F32
+                        && !weight_offset
+                        && !rounded_to_io
+                    {
+                        extra.push(pid);
+                        cur = src;
+                        rounded_to_io = true;
+                        continue;
+                    }
                 }
-                Op::Binary(BinaryOp::Add) if !weight_offset && graph.node(pid).operands.len() == 2 => {
+                Op::Binary(BinaryOp::Add)
+                    if !weight_offset
+                        && graph.node(pid).operands.len() == 2
+                        && (graph.value_shape(cur).dtype == io_dtype || rounded_to_io) =>
+                {
                     let pn = graph.node(pid);
                     if index.scalar_const(graph, pn.operands[0]).and_then(|c| c.as_f64()) == Some(1.0) {
                         extra.push(pid);
                         cur = pn.operands[1];
                         weight_offset = true;
+                        rounded_to_io = false;
                         continue;
                     }
                     if index.scalar_const(graph, pn.operands[1]).and_then(|c| c.as_f64()) == Some(1.0) {
                         extra.push(pid);
                         cur = pn.operands[0];
                         weight_offset = true;
+                        rounded_to_io = false;
                         continue;
                     }
                 }
@@ -1224,7 +1247,7 @@ fn single_weight_mul_user(
         break;
     }
     let w_shape = graph.value_shape(cur);
-    if w_shape.dims.as_slice() == [grid.cols] && w_shape.dtype == io_dtype {
+    if !rounded_to_io && w_shape.dims.as_slice() == [grid.cols] && w_shape.dtype == io_dtype {
         // Keep only private broadcast/cast/offset helpers in `extra`.
         let extra_set: HashSet<NodeId> = extra.iter().copied().chain([u]).collect();
         extra.retain(|&nid| !index.escapes(graph.node(nid).results[0], &extra_set));
@@ -1235,8 +1258,9 @@ fn single_weight_mul_user(
 }
 
 /// Recognizes plain HLO scaled dot-product attention `softmax(mask(softcap(scale * (Q @ K^T)))) @ V`
-/// on `[BH, S, D]` or `[B, H, S, D]` (full, causal, or sliding-window mask; optional tanh softcap;
-/// optional GQA K/V head repeat; arbitrary `value_dim`) into `rime.attention(direction="forward")`.
+/// on any rank `>= 3` (`[..., S, D]`, flattening leading batch/head axes into `BH`; full, causal,
+/// or sliding-window mask; optional tanh softcap; optional GQA K/V head repeat; arbitrary `value_dim`)
+/// into `rime.attention(direction="forward")`.
 fn try_recognize_attention(
     graph: &Graph,
     index: &GraphIndex,
@@ -1255,14 +1279,14 @@ fn try_recognize_attention(
     let probs_val = pv.operands[0];
     let v_val_raw = pv.operands[1];
     let out_val = pv.results[0];
-    // `rime.attention` forward outputs F32 `O`.
+    // Prefill `rime.attention(direction="forward")` writes F32 `O` (`attention/mod.rs:369,990`).
     if graph.value_shape(out_val).dtype != Dtype::F32 {
         return None;
     }
     let v_shape_raw = graph.value_shape(v_val_raw);
     let probs_shape = graph.value_shape(probs_val);
     let rank = v_shape_raw.rank();
-    if !(rank == 3 || rank == 4) || probs_shape.rank() != rank {
+    if rank < 3 || probs_shape.rank() != rank {
         return None;
     }
     let batch_axes: Vec<usize> = (0..rank - 2).collect();
@@ -1278,17 +1302,21 @@ fn try_recognize_attention(
         return None;
     }
 
-    // Unwrap optional probs cast (`f32 -> bf16/f16`).
-    let (probs_f32, probs_cast) = match index.producer_of(probs_val) {
-        Some((cid, _))
-            if !claimed.contains(&cid)
-                && matches!(graph.node(cid).op, Op::Convert)
-                && graph.value_shape(graph.node(cid).operands[0]).dtype == Dtype::F32 =>
-        {
-            (graph.node(cid).operands[0], Some(cid))
-        }
-        _ => (probs_val, None),
-    };
+    // `rime.attention` computes QK logits and softmax in F32, then narrows P to `v_shape_raw.dtype`
+    // for tensor-core PV MMA. Require an explicit `Convert(F32 -> io_dtype)` (or F32 probs already
+    // feeding narrow MMA is rejected so source rounding sites are preserved).
+    if probs_shape.dtype != v_shape_raw.dtype {
+        return None;
+    }
+    let (probs_cast_id, _) = index.producer_of(probs_val)?;
+    if claimed.contains(&probs_cast_id) || !matches!(graph.node(probs_cast_id).op, Op::Convert) {
+        return None;
+    }
+    let probs_f32 = graph.node(probs_cast_id).operands[0];
+    if graph.value_shape(probs_f32).dtype != Dtype::F32 {
+        return None;
+    }
+    let probs_cast = Some(probs_cast_id);
     let score_dims = &graph.value_shape(probs_f32).dims;
     if score_dims.len() != rank {
         return None;
@@ -1296,7 +1324,7 @@ fn try_recognize_attention(
     let score_row_dims = &score_dims[..rank - 1];
     let score_cols = score_dims[rank - 1];
 
-    // Match `probs_f32 = exp_scores / broadcast(sum_exp)` (axis-verified row broadcast!).
+    // Match `probs_f32 = exp_scores / broadcast(sum_exp)` in F32 (axis-verified row broadcast!).
     let (div_id, _) = index.producer_of(probs_f32)?;
     if claimed.contains(&div_id) {
         return None;
@@ -1306,6 +1334,9 @@ fn try_recognize_attention(
         return None;
     }
     let exp_val = div.operands[0];
+    if graph.value_shape(exp_val).dtype != Dtype::F32 {
+        return None;
+    }
     let (sum_bcast_nodes, sum_val) = unwrap_producer_broadcast_chain(
         graph,
         index,
@@ -1314,22 +1345,31 @@ fn try_recognize_attention(
         score_row_dims,
         score_cols,
     )?;
+    if graph.value_shape(sum_val).dtype != Dtype::F32 {
+        return None;
+    }
     let (sum_red_id, sum_in, _) = match_last_axis_sum(graph, index, claimed, sum_val)?;
     if sum_in != exp_val {
         return None;
     }
 
-    // Match `exp_val = Exp(scores - broadcast(max_scores))` (axis-verified row broadcast!).
+    // Match `exp_val = Exp(scores - broadcast(max_scores))` in F32 (axis-verified row broadcast!).
     let (exp_id, _) = index.producer_of(exp_val)?;
     if claimed.contains(&exp_id) || !matches!(graph.node(exp_id).op, Op::Unary(UnaryOp::Exp)) {
         return None;
     }
     let shifted_val = graph.node(exp_id).operands[0];
+    if graph.value_shape(shifted_val).dtype != Dtype::F32 {
+        return None;
+    }
     let (sub_id, _) = index.producer_of(shifted_val)?;
     if claimed.contains(&sub_id) || !matches!(graph.node(sub_id).op, Op::Binary(BinaryOp::Sub)) {
         return None;
     }
     let scores_val = graph.node(sub_id).operands[0];
+    if graph.value_shape(scores_val).dtype != Dtype::F32 {
+        return None;
+    }
     let (max_bcast_nodes, max_val) = unwrap_producer_broadcast_chain(
         graph,
         index,
@@ -1338,6 +1378,9 @@ fn try_recognize_attention(
         score_row_dims,
         score_cols,
     )?;
+    if graph.value_shape(max_val).dtype != Dtype::F32 {
+        return None;
+    }
     let (max_red_id, _) = index.producer_of(max_val)?;
     if claimed.contains(&max_red_id) {
         return None;
@@ -1354,10 +1397,16 @@ fn try_recognize_attention(
     let score_axes = ScoreAxes { q_axis: rank - 2, k_axis: rank - 1, dims: score_dims };
     let (unmasked_val, mask, mask_select_node, aux_mask_nodes) =
         match_attention_mask(graph, index, claimed, scores_val, score_axes);
+    if graph.value_shape(unmasked_val).dtype != Dtype::F32 {
+        return None;
+    }
 
     // Match optional softcap `cap * tanh(pre_cap / cap)` (or `cap * tanh(pre_cap * (1/cap))`).
     let (pre_cap_val, softcap_val, softcap_nodes) =
         match_attention_softcap(graph, index, claimed, unmasked_val);
+    if graph.value_shape(pre_cap_val).dtype != Dtype::F32 {
+        return None;
+    }
 
     // Match optional scalar `scale * (Q @ K^T)` or bare `Q @ K^T` (`scale = 1.0`).
     let (qk_val, scale_f64, scale_node) = match index.producer_of(pre_cap_val) {
@@ -1375,11 +1424,11 @@ fn try_recognize_attention(
         }
         _ => (pre_cap_val, 1.0, None),
     };
-    if !scale_f64.is_finite() || scale_f64 <= 0.0 {
+    if !scale_f64.is_finite() || scale_f64 <= 0.0 || graph.value_shape(qk_val).dtype != Dtype::F32 {
         return None;
     }
 
-    // Match `qk_val = Dot(Q, K)` contracting last axis of both Q and K.
+    // Match `qk_val = Dot(Q, K)` producing F32 logits (never dropping BF16/F16 QK rounding!).
     let (qk_dot_id, _) = index.producer_of(qk_val)?;
     if claimed.contains(&qk_dot_id) {
         return None;
@@ -1404,17 +1453,11 @@ fn try_recognize_attention(
     if q_shape.rank() != rank || k_shape_raw.rank() != rank {
         return None;
     }
-    if q_shape.dims[..rank - 2] != v_shape_raw.dims[..rank - 2]
-        || k_shape_raw.dims[..rank - 2] != v_shape_raw.dims[..rank - 2]
-    {
+    let lead_dims = &q_shape.dims[..rank - 2];
+    if &v_shape_raw.dims[..rank - 2] != lead_dims || &k_shape_raw.dims[..rank - 2] != lead_dims {
         return None;
     }
-    let (batch, heads_q) = if rank == 4 {
-        (q_shape.dims[0], q_shape.dims[1])
-    } else {
-        (1, q_shape.dims[0])
-    };
-    let bh_q = batch.checked_mul(heads_q)?;
+    let bh_q = lead_dims.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
     let seq_q = q_shape.dims[rank - 2];
     let seq_kv = k_shape_raw.dims[rank - 2];
     let head_dim = q_shape.dims[rank - 1];
@@ -1423,24 +1466,23 @@ fn try_recognize_attention(
         return None;
     }
 
-    // Unwrap matching GQA K/V head repeats (`[B, Hkv, S, D] -> [B, Hkv, G, S, D] -> [B, Hq, S, D]`).
-    let (k_val, v_val, heads_kv, gqa_ratio, gqa_aux_nodes) = match (
-        unwrap_gqa_head_repeat(graph, index, claimed, k_val_raw, batch, heads_q),
-        unwrap_gqa_head_repeat(graph, index, claimed, v_val_raw, batch, heads_q),
+    // Unwrap matching GQA K/V head repeats by flattened leading prefix product (`bh_kv * g == bh_q`).
+    let (k_val, v_val, bh_kv, gqa_ratio, gqa_aux_nodes) = match (
+        unwrap_gqa_head_repeat(graph, index, claimed, k_val_raw, bh_q),
+        unwrap_gqa_head_repeat(graph, index, claimed, v_val_raw, bh_q),
     ) {
-        (Some((ks, hk_kv, gk, kn)), Some((vs, hv_kv, gv, vn)))
-            if hk_kv == hv_kv
+        (Some((ks, bhk_kv, gk, kn)), Some((vs, bhv_kv, gv, vn)))
+            if bhk_kv == bhv_kv
                 && gk == gv
                 && graph.value_shape(ks).dtype == q_shape.dtype
                 && graph.value_shape(vs).dtype == q_shape.dtype =>
         {
             let mut aux = kn;
             aux.extend(vn);
-            (ks, vs, hk_kv, gk, aux)
+            (ks, vs, bhk_kv, gk, aux)
         }
-        _ => (k_val_raw, v_val_raw, heads_q, 1, Vec::new()),
+        _ => (k_val_raw, v_val_raw, bh_q, 1, Vec::new()),
     };
-    let bh_kv = batch.checked_mul(heads_kv)?;
 
     let mut region: HashSet<NodeId> = [
         pv_dot_id, div_id, sum_red_id, exp_id, sub_id, max_red_id, qk_dot_id,
@@ -1895,16 +1937,15 @@ fn match_attention_softcap(
     (pre_cap, Some(cap), vec![div_id, tanh_id, mul_id])
 }
 
-/// Unwraps canonical JAX/XLA GQA head expansion:
-/// `[B, Hkv, S, D]` -> (optional `Reshape([B, Hkv, 1, S, D])`) -> `Broadcast([B, Hkv, G, S, D])`
-/// -> `Reshape([B, Hq, S, D] or [B*Hq, S, D])` where `Hkv * G == Hq` and `G > 1`.
+/// Unwraps canonical JAX/XLA GQA head expansion by flattened leading prefix product:
+/// `[...prefix, S, D]` -> (optional `Reshape([...prefix, 1, S, D])`) -> `Broadcast([...prefix, G, S, D])`
+/// -> `Reshape([...lead, S, D])` where `prod(prefix) * G == bh_q` and `G > 1`.
 fn unwrap_gqa_head_repeat(
     graph: &Graph,
     index: &GraphIndex,
     claimed: &HashSet<NodeId>,
     v: ValueId,
-    batch: u64,
-    heads_q: u64,
+    bh_q: u64,
 ) -> Option<(ValueId, u64, u64, Vec<NodeId>)> {
     let (resh_id, _) = index.producer_of(v)?;
     if claimed.contains(&resh_id) || !matches!(graph.node(resh_id).op, Op::Reshape) {
@@ -1922,22 +1963,20 @@ fn unwrap_gqa_head_repeat(
     let bsrc = graph.node(bcast_id).operands[0];
     let bsrc_dims = &graph.value_shape(bsrc).dims;
     let out_dims = &graph.value_shape(v).dims;
-    let seq = out_dims[out_dims.len() - 2];
-    let dim = out_dims[out_dims.len() - 1];
-
-    // Check 5D `[B, Hkv, G, S, D]` or 4D (when `batch == 1`) `[Hkv, G, S, D]`.
-    let (hkv, g, g_axis) = if mid_dims.len() == 5
-        && mid_dims[0] == batch
-        && mid_dims[3] == seq
-        && mid_dims[4] == dim
-    {
-        (mid_dims[1], mid_dims[2], 2usize)
-    } else if batch == 1 && mid_dims.len() == 4 && mid_dims[2] == seq && mid_dims[3] == dim {
-        (mid_dims[0], mid_dims[1], 1usize)
-    } else {
+    let rank = out_dims.len();
+    let mid_rank = mid_dims.len();
+    if rank < 3 || mid_rank < 4 {
         return None;
-    };
-    if g <= 1 || hkv == 0 || hkv.checked_mul(g) != Some(heads_q) {
+    }
+    let seq = out_dims[rank - 2];
+    let dim = out_dims[rank - 1];
+    if mid_dims[mid_rank - 2] != seq || mid_dims[mid_rank - 1] != dim {
+        return None;
+    }
+    let g_axis = mid_rank - 3;
+    let g = mid_dims[g_axis];
+    let bh_kv = mid_dims[..g_axis].iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
+    if g <= 1 || bh_kv == 0 || bh_kv.checked_mul(g) != Some(bh_q) {
         return None;
     }
 
@@ -1955,7 +1994,7 @@ fn unwrap_gqa_head_repeat(
     let mut aux = vec![bcast_id, resh_id];
     let want_skip: Vec<usize> = (0..mid_dims.len()).filter(|&a| a != g_axis).collect();
     if bdims.as_slice() == want_skip.as_slice() && non_group_extents_match(bdims, bsrc_dims) {
-        return Some((bsrc, hkv, g, aux));
+        return Some((bsrc, bh_kv, g, aux));
     }
     let want_all: Vec<usize> = (0..mid_dims.len()).collect();
     if bdims.as_slice() == want_all.as_slice()
@@ -1969,10 +2008,10 @@ fn unwrap_gqa_head_repeat(
             let orig = graph.node(ur_id).operands[0];
             if graph.value_shape(orig).num_elements() == graph.value_shape(bsrc).num_elements() {
                 aux.push(ur_id);
-                return Some((orig, hkv, g, aux));
+                return Some((orig, bh_kv, g, aux));
             }
         }
-        return Some((bsrc, hkv, g, aux));
+        return Some((bsrc, bh_kv, g, aux));
     }
     None
 }

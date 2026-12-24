@@ -209,10 +209,16 @@ def qsaTcSmemBytes (family : codegen.legalize.NvidiaIsaFamily) (is_bwd has_doc_i
        | .BlackwellTcgen05Tmem => alignedTileBytesNat dtype (block_q * block_kv)
        | _ => 0)
 
+/-- The widest heads of `dtype` a backward's warps take whole (`wide_heads`): 128 columns, 64 of TF32. -/
+def wideLimit (dtype : codegen.ir.MmaDType) : Std.U32 :=
+  match dtype with
+  | .Tf32 => 64#u32
+  | _ => 128#u32
+
 /-- Exact family-specific tile legality enforced by `validate_prefill_tiles`, of heads `head_dim` wide (a backward's at
 most 256, a forward's as wide as shared memory holds its tiles) and values `value_dim` wide, a part of which
-(`valuePart`, a backward's whole) is the `N` of `P · V`. -/
-def PrefillFamilyTilesOk (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
+(`valuePart`, a backward's whole) is the `N` of `P · V`, in `dtype`. -/
+def PrefillFamilyTilesOk (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) (is_bwd : Bool)
     (block_q block_kv head_dim value_dim : Nat) : Prop :=
   16 ≤ block_kv ∧ block_kv ≤ 256 ∧ block_kv % 16 = 0 ∧
   16 ≤ head_dim ∧ (is_bwd = true → head_dim ≤ 256) ∧ head_dim % 16 = 0 ∧
@@ -225,7 +231,8 @@ def PrefillFamilyTilesOk (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : B
       (block_q = 32 ∧ is_bwd = true ∧ family ≠ .HopperWgmmaTma)) ∧
     (is_bwd = true → block_kv = block_q) ∧
     (family ≠ .HopperWgmmaTma → block_kv ≤ 128) ∧
-    (is_bwd = true → 128 < head_dim ∨ 128 < value_dim → block_q = 32 ∨ family = .HopperWgmmaTma))
+    (is_bwd = true → (wideLimit dtype).val < head_dim ∨ (wideLimit dtype).val < value_dim →
+      block_q = 32 ∨ family = .HopperWgmmaTma))
 
 private theorem alignUp_eq_of_bounds {x v a : Nat}
     (ha : a = 8 ∨ a = 16 ∨ a = 32 ∨ a = 64)
@@ -603,7 +610,7 @@ private def PrefillCandOk
     (values_in_key : Bool) (makes : codegen.attention.plan.BackwardMakes)
     (block_q block_kv head_dim value_dim stages : Std.U32)
     (res : codegen.attention.plan.PrefillResources) : Prop :=
-  PrefillFamilyTilesOk facts.family is_bwd block_q.val block_kv.val head_dim.val value_dim.val ∧
+  PrefillFamilyTilesOk facts.family dtype is_bwd block_q.val block_kv.val head_dim.val value_dim.val ∧
   (if deltaOfOutput is_bwd makes then outputDeltaSmem dtype block_q.val block_kv.val value_dim.val ≤ res.smem_bytes.val
    else
     prefillSmemBytesMin facts.family is_bwd dtype block_q.val block_kv.val head_dim.val
@@ -715,7 +722,7 @@ def AttentionPlanOk (p : codegen.attention.plan.AttentionLaunchPlan)
     req.page_size.val = 0 ∧
     req.batch.val * req.num_q_heads.val ≤ 65535 ∧ req.num_q_heads.val * valueParts false req.value_dim.val ≤ 65535 ∧
     req.seq_q.val ≤ 2147483647 ∧
-    PrefillFamilyTilesOk facts.family false p.block_q.val p.block_kv.val p.head_dim.val p.value_dim.val ∧
+    PrefillFamilyTilesOk facts.family req.dtype false p.block_q.val p.block_kv.val p.head_dim.val p.value_dim.val ∧
     prefillSmemBytesMin facts.family false req.dtype p.block_q.val p.block_kv.val p.head_dim.val
       (prefillLocalDv facts.family false req.values_in_key req.dtype req.staged_key_bytes.val p.block_kv.val p.value_dim.val)
       p.block_kv.val p.stages.val
@@ -731,7 +738,7 @@ def AttentionPlanOk (p : codegen.attention.plan.AttentionLaunchPlan)
     (if deltaOfOutput true req.makes then req.batch.val * req.num_q_heads.val ≤ 65535 ∧ req.seq_q.val ≤ 2147483647
      else req.batch.val * req.num_kv_heads.val ≤ 65535 ∧ req.seq_kv.val ≤ 2147483647) ∧
     (deltaOfOutput true req.makes → p.stages.val = 1) ∧
-    PrefillFamilyTilesOk facts.family true p.block_q.val p.block_kv.val p.head_dim.val p.value_dim.val ∧
+    PrefillFamilyTilesOk facts.family req.dtype true p.block_q.val p.block_kv.val p.head_dim.val p.value_dim.val ∧
     (if deltaOfOutput true req.makes then outputDeltaSmem req.dtype p.block_q.val p.block_kv.val p.value_dim.val ≤ p.smem_bytes.val
      else
       prefillSmemBytesMin facts.family true req.dtype p.block_q.val p.block_kv.val p.head_dim.val p.value_dim.val
@@ -1504,18 +1511,25 @@ private theorem derive_prefill_tmem_spec
           have hle := hr.2.2.2
           exact ⟨hr.1, hr.2.2.1, hr.2.1, by omega, fun h => by cases h⟩
 
-/-- Whether a backward's heads are wider than 128 (`wide_heads`). -/
-@[step]
-private theorem wide_heads_spec (head_dim value_dim : Std.U32) :
-    codegen.attention.plan.wide_heads head_dim value_dim ⦃ b => b = true ↔ (128 < head_dim.val ∨ 128 < value_dim.val) ⦄ := by
-  unfold codegen.attention.plan.wide_heads
-  by_cases hh : head_dim > 128#u32
+/-- Whether heads pass the widest `widest` (`wide_heads`' test). -/
+private theorem wide_heads_past (widest head_dim value_dim : Std.U32) :
+    (if head_dim > widest then ok true else ok (decide (value_dim > widest))) ⦃ b =>
+      b = true ↔ (widest.val < head_dim.val ∨ widest.val < value_dim.val) ⦄ := by
+  by_cases hh : head_dim > widest
   · rw [ite_eq_left hh, WP.spec_ok]
     exact ⟨fun _ => Or.inl (by scalar_tac), fun _ => rfl⟩
   · rw [ite_eq_right hh, WP.spec_ok]
-    have hn : ¬ 128 < head_dim.val := by scalar_tac
+    have hn : ¬ widest.val < head_dim.val := by scalar_tac
     simp only [decide_eq_true_eq, hn, false_or]
     constructor <;> intro h <;> scalar_tac
+
+/-- Whether a backward's heads in `dtype` are wider than its warps take whole (`wide_heads`, `wideLimit`). -/
+@[step]
+private theorem wide_heads_spec (dtype : codegen.ir.MmaDType) (head_dim value_dim : Std.U32) :
+    codegen.attention.plan.wide_heads dtype head_dim value_dim ⦃ b =>
+      b = true ↔ ((wideLimit dtype).val < head_dim.val ∨ (wideLimit dtype).val < value_dim.val) ⦄ := by
+  unfold codegen.attention.plan.wide_heads
+  cases dtype <;> simp only [bind_ok] <;> exact wide_heads_past _ head_dim value_dim
 
 @[step]
 private theorem warpgroups_hold_spec (is_hopper is_bwd wide : Bool) (rows : Std.U32) :
@@ -1698,6 +1712,13 @@ private theorem values_share_keys_spec (is_bwd values_in_key : Bool)
         simp [valuesShareKeys, hs']
   · simp [valuesShareKeys]
 
+/-- The types of a warp MMA other than Blackwell's (`warp_mma_takes`): 16-bit, and TF32 off Hopper. -/
+private theorem warp_mma_takes_spec (is_hopper : Bool) (dtype : codegen.ir.MmaDType) :
+    codegen.attention.plan.warp_mma_takes is_hopper dtype ⦃ b =>
+      b = true → dtype = .Bf16 ∨ dtype = .F16 ∨ (dtype = .Tf32 ∧ is_hopper = false) ⦄ := by
+  unfold codegen.attention.plan.warp_mma_takes
+  cases dtype <;> cases is_hopper <;> simp [WP.spec_ok]
+
 @[step]
 private theorem validate_prefill_tiles_spec
     (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
@@ -1706,7 +1727,7 @@ private theorem validate_prefill_tiles_spec
       uses_cta_group_2 ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok _ => PrefillFamilyTilesOk family is_bwd local_q.val block_kv.val head_dim.val value_dim.val ⦄ := by
+      | .Ok _ => PrefillFamilyTilesOk family dtype is_bwd local_q.val block_kv.val head_dim.val value_dim.val ⦄ := by
   unfold codegen.attention.plan.validate_prefill_tiles
   -- The value head's checks, last in every branch: whole 16 columns, a part of them (`value_part`) at most 256.
   have hv :
@@ -1886,11 +1907,11 @@ private theorem validate_prefill_tiles_spec
     · simp only [↓reduceIte, WP.spec_ok]
   | AmpereAdaMmaSync | HopperWgmmaTma | BlackwellConsumerMmaTma =>
     simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
-    cases dtype with
-    | Tf32 | F8E4M3 | F8E5M2 | NvFp4 | MxFp4 =>
-      simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-    | Bf16 | F16 =>
-      simp only [bind_ok, ↓reduceIte]
+    apply WP.spec_bind (warp_mma_takes_spec _ dtype)
+    intro takes _
+    cases takes
+    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    · simp only [↓reduceIte]
       cases uses_cta_group_2
       · simp only [Bool.false_eq_true, ↓reduceIte]
         -- Heads wider than 128 hold 32 rows (`warpgroups_hold`).
@@ -4683,11 +4704,18 @@ private theorem plan_attention_prefill_spec
       simp only [attn_try_branch_ok, bind_ok]
       exact hmk st bq bkv res hr1.1 hr1.2.1 hr1.2.2
 
+/-- The step of a tile's columns of a head (`checked_tile_cols`): the products' `K`, 32 of an 8-bit type and 16 of any
+other. -/
+def tileStep (dtype : codegen.ir.MmaDType) : Nat := if mmaElemBits dtype = 8 then 32 else 16
+
+private theorem tileStep_cases (dtype : codegen.ir.MmaDType) : tileStep dtype = 16 ∨ tileStep dtype = 32 := by
+  unfold tileStep; split <;> simp
+
 /-- The request a plan of a call is planned on (`derive_attention_plan`): the call's own, or its heads as wide as their
-tiles (`checked_tile_cols`), at least as wide as the heads. -/
+tiles (`checked_tile_cols`), each rounded up to a whole step (`tileStep`). -/
 def PlannedOn (req planned : codegen.attention.plan.AttentionPlanRequest) : Prop :=
-  planned = req ∨ ∃ h v : Std.U32, req.head_dim.val ≤ h.val ∧ req.value_dim.val ≤ v.val ∧
-    planned = { req with head_dim := h, value_dim := v }
+  planned = req ∨ ∃ h v : Std.U32, h.val = alignUp req.head_dim.val (tileStep req.dtype) ∧
+    v.val = alignUp req.value_dim.val (tileStep req.dtype) ∧ planned = { req with head_dim := h, value_dim := v }
 
 /-- A request planned on for a call keeps the call's every field but the heads' widths, which it widens. -/
 private theorem planned_on_request {req t : codegen.attention.plan.AttentionPlanRequest} (hp : PlannedOn req t) :
@@ -4696,7 +4724,13 @@ private theorem planned_on_request {req t : codegen.attention.plan.AttentionPlan
       req.head_dim.val ≤ t.head_dim.val ∧ req.value_dim.val ≤ t.value_dim.val := by
   rcases hp with rfl | ⟨h, v, hh, hv, rfl⟩
   · exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, Nat.le_refl _, Nat.le_refl _⟩
-  · exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, hh, hv⟩
+  · refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_⟩
+    · show req.head_dim.val ≤ h.val
+      rw [hh]; unfold alignUp
+      rcases tileStep_cases req.dtype with hs | hs <;> rw [hs] <;> omega
+    · show req.value_dim.val ≤ v.val
+      rw [hv]; unfold alignUp
+      rcases tileStep_cases req.dtype with hs | hs <;> rw [hs] <;> omega
 
 /-- A plan certified on a request planned on for a call is the call's. -/
 private theorem planned_spec {req t : codegen.attention.plan.AttentionPlanRequest}
@@ -4719,21 +4753,36 @@ private theorem checked_tile_cols_spec (dtype : codegen.ir.MmaDType) (width : St
     codegen.attention.plan.checked_tile_cols dtype width ⦃ r =>
       match r with
       | none => True
-      | some c => width.val ≤ c.val ⦄ := by
+      | some c => c.val = alignUp width.val (tileStep dtype) ⦄ := by
   unfold codegen.attention.plan.checked_tile_cols
   have hbits : codegen.ir.MmaDType.element_bits dtype ⦃ b => b.val = mmaElemBits dtype ⦄ := by
     cases dtype <;> simp [codegen.ir.MmaDType.element_bits, mmaElemBits]
-  have hstep : ∀ step : Std.U32, codegen.ir.checked_align_up width step ⦃ r =>
+  have hstep : ∀ step : Std.U32, step.val = tileStep dtype → codegen.ir.checked_align_up width step ⦃ r =>
       match r with
       | none => True
-      | some c => width.val ≤ c.val ⦄ := fun step =>
+      | some c => c.val = alignUp width.val (tileStep dtype) ⦄ := fun step hs =>
     WP.spec_mono (checked_align_up_spec width step) (fun r hr => by
       cases r with
       | none => trivial
-      | some c => exact hr.2.2.1)
+      | some c =>
+        obtain ⟨_, _, h1, h2, h3⟩ := hr
+        rw [hs] at h2 h3
+        have ha : tileStep dtype = 8 ∨ tileStep dtype = 16 ∨ tileStep dtype = 32 ∨ tileStep dtype = 64 := by
+          rcases tileStep_cases dtype with h | h <;> simp [h]
+        exact alignUp_eq_of_bounds ha h1 h2 h3)
   apply WP.spec_bind hbits
-  intro b _
-  split <;> simp only [bind_ok] <;> exact hstep _
+  intro b hb
+  split
+  · rename_i h8
+    simp only [bind_ok]
+    apply hstep
+    have h8' : mmaElemBits dtype = 8 := by simp [← hb, h8]
+    simp [tileStep, h8']
+  · rename_i h8
+    simp only [bind_ok]
+    apply hstep
+    have h8' : mmaElemBits dtype ≠ 8 := fun h => h8 (by scalar_tac)
+    simp [tileStep, h8']
 
 /-- The request a tensor-core plan takes (`tiled_request`) is planned on for the call. -/
 @[step]

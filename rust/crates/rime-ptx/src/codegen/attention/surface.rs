@@ -302,6 +302,11 @@ pub struct AttentionSurface {
     /// every run, from two operands of zeros after `dQ`'s: a turn each head and query tile (`i32 [B, Hq, Sq]`) and the
     /// ticket (`i32 [1]`) its CTAs draw their tiles by.
     pub deterministic: bool,
+    /// The call's products at the highest precision (JAX's `Precision.HIGHEST`): fp32 operands, which tensor cores multiply
+    /// as TF32, each split into its leading TF32 part and the rest (`hi + lo`), whose three products `lo·hi`, `hi·lo` and
+    /// `hi·hi` keep an fp32 product but its `lo·lo` term (`emit_split_products`). Of 16- and 8-bit operands every
+    /// product is exact already.
+    pub highest: bool,
 }
 
 impl Default for AttentionSurface {
@@ -329,6 +334,7 @@ impl Default for AttentionSurface {
             query_prologue: None,
             rope_pullback: None,
             deterministic: false,
+            highest: false,
         }
     }
 }
