@@ -326,6 +326,9 @@ pub struct Stage4RecurrencePlan {
     /// A forked chunked plan's table of memories (`slots_given`, `slots_held`, `ChunkRecurrenceBwdSpec::slots`):
     /// the states' walk and its gradient's; none elsewhere.
     pub slots: ChunkSlots,
+    /// The linear rule's states launch's write gate (`has_write_gate`, `ChunkRecurrenceBwdSpec::gated`); false
+    /// elsewhere.
+    pub gated: bool,
     pub max_smem_bytes: u32,
     pub sm_count: u32,
     pub staged: Option<StagedStepExtra>,
@@ -728,6 +731,7 @@ impl Stage4RecurrencePlan {
                     requested_chunks: self.chunks,
                     reads: self.reads,
                     slots: self.slots,
+                    gated: self.gated,
                     req,
                 })
             }
@@ -739,6 +743,7 @@ impl Stage4RecurrencePlan {
                     requested_chunks: self.chunks,
                     reads: self.reads,
                     slots: self.slots,
+                    gated: self.gated,
                     req,
                 })
             }
@@ -753,6 +758,7 @@ impl Stage4RecurrencePlan {
                     requested_chunks: self.chunks,
                     reads: self.reads,
                     slots: self.slots,
+                    gated: self.gated,
                     req,
                 };
                 Stage4RecurrenceSpec::ChunkFwd(self.kind, chunked)
@@ -854,6 +860,7 @@ impl Stage4RecurrencePlan {
             out.push(u8::from(self.reads));
             out.extend_from_slice(&self.slots.given.to_le_bytes());
             out.extend_from_slice(&self.slots.held.to_le_bytes());
+            out.push(u8::from(self.gated));
         } else if matches!(self.kind, Stage4RecurrenceKind::RecurrentStepStaged) {
             let st = self.staged.ok_or_else(|| {
                 XlaError::Wire("RecurrentStepStaged missing staged metadata".into())
@@ -1031,6 +1038,7 @@ impl Stage4RecurrencePlan {
         } else {
             ChunkSlots::NONE
         };
+        let gated = kind.chunked() && cur.read_u8()? != 0;
         let conv = if matches!(kind, Stage4RecurrenceKind::DepthwiseConv1dFwd | Stage4RecurrenceKind::DepthwiseConv1dBwd)
             && cur.remaining() > 0
         {
@@ -1097,6 +1105,7 @@ impl Stage4RecurrencePlan {
             chunks,
             reads,
             slots,
+            gated,
             max_smem_bytes,
             sm_count,
             staged,
@@ -1250,6 +1259,7 @@ fn build_recurrence_plan(
                 chunks: 0,
                 reads: false,
                 slots: ChunkSlots::NONE,
+                gated: false,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1475,6 +1485,7 @@ fn build_recurrence_plan(
                 chunks: 0,
                 reads: false,
                 slots: ChunkSlots::NONE,
+                gated: false,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: Some(StagedStepExtra {
@@ -1580,6 +1591,7 @@ fn build_recurrence_plan(
                 chunks,
                 reads: false,
                 slots,
+                gated: false,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1624,6 +1636,8 @@ fn build_recurrence_plan(
             // The WY launch's and its backward's reads of their own; the states' and outputs' launches read `W`.
             let reads = attrs.declares("has_reads") && attrs.take_bool("has_reads", false)?;
             let slots = slots_of(&mut attrs)?;
+            // The linear rule's states launch's write gate, its operand after `U`.
+            let gated = attrs.declares("has_write_gate") && attrs.take_bool("has_write_gate", false)?;
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
@@ -1668,6 +1682,7 @@ fn build_recurrence_plan(
                 chunks,
                 reads,
                 slots,
+                gated,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1769,6 +1784,7 @@ fn build_recurrence_plan(
                 chunks: 0,
                 reads: false,
                 slots: ChunkSlots::NONE,
+                gated: false,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1888,6 +1904,7 @@ fn build_recurrence_plan(
                 chunks: 0,
                 reads: false,
                 slots: ChunkSlots::NONE,
+                gated: false,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,

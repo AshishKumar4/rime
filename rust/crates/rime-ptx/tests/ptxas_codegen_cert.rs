@@ -3768,6 +3768,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 requested_chunks: 0,
                 reads: false,
                 slots: ChunkSlots::NONE,
+                gated: false,
                 req: RecurrencePlanRequest { decay, ..cbwd_base },
             })
             .unwrap();
@@ -3789,6 +3790,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             requested_chunks: 0,
             reads: false,
             slots: ChunkSlots::NONE,
+            gated: false,
             req: RecurrencePlanRequest {
                 kind: RecurrenceKernelKind::ChunkBwdWyKey,
                 has_state_out: false,
@@ -3815,6 +3817,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             requested_chunks: 9,
             reads: false,
             slots: ChunkSlots::NONE,
+            gated: false,
             req: RecurrencePlanRequest { kind, has_state_in: states, has_state_out: states, ..cbwd_base },
         };
         use RecurrenceKernelKind::{ChunkBwdDqDh, ChunkBwdWyKey, ChunkIntra, ChunkOutput, ChunkState};

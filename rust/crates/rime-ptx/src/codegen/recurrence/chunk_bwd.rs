@@ -72,6 +72,9 @@ pub struct ChunkRecurrenceBwdSpec {
     /// entering a slot's memory and leaving its final in one, the state's walk and its gradient's alone; none
     /// for an unforked call.
     pub slots: ChunkSlots,
+    /// The linear rule's write gate, `F32 [B, T, Hv]` after its values (`p_beta`): the states launch scales its
+    /// decayed keys by it in fp32, `K 2^(g_last - g) beta` rounded once, its values as they come; none elsewhere.
+    pub gated: bool,
     pub req: RecurrencePlanRequest,
 }
 
@@ -110,6 +113,11 @@ impl ChunkRecurrenceBwdSpec {
     /// (`ChunkIntra`) read reads of their own; every other chunked launch reads `W` or the keys.
     pub const fn reads_taken(&self) -> bool {
         !self.reads || matches!(self.req.kind, RecurrenceKernelKind::ChunkIntra)
+    }
+
+    /// Whether the launch takes the write gate `spec` asks of it (`gated`): the linear rule's states launch alone.
+    pub const fn gated_taken(&self) -> bool {
+        !self.gated || (matches!(self.req.kind, RecurrenceKernelKind::ChunkState) && !self.req.delta_rule)
     }
 
     /// Whether the launch takes the table of memories `spec` asks of it (`slots`): the states' walk (its given
@@ -739,7 +747,7 @@ fn plan_chunk_bwd_dq_dh_internal(
     if !matches!(spec.req.kind, RecurrenceKernelKind::ChunkBwdDqDh) {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
-    if !spec.reads_taken() || !spec.slots_taken() {
+    if !spec.reads_taken() || !spec.gated_taken() || !spec.slots_taken() {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
@@ -1801,7 +1809,7 @@ fn plan_chunk_bwd_wy_key_internal(
     if !matches!(spec.req.kind, RecurrenceKernelKind::ChunkBwdWyKey) {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
-    if !spec.reads_taken() || !spec.slots_taken() {
+    if !spec.reads_taken() || !spec.gated_taken() || !spec.slots_taken() {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
