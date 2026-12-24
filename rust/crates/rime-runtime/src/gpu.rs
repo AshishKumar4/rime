@@ -74,7 +74,7 @@ impl Gpu {
     pub fn share_workspace(&self) -> Result<(), RuntimeError> {
         let mut shared = self.workspace.lock().unwrap_or_else(PoisonError::into_inner);
         if shared.is_none() {
-            *shared = Some(Arc::new(Workspace::new(&self.context, self.total_memory()?)?));
+            *shared = Some(Arc::new(Workspace::new(&self.context, self.total_memory()?, Arc::clone(&self.pool))?));
         }
         Ok(())
     }
