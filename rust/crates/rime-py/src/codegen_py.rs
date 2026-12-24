@@ -3589,6 +3589,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
         io_dtype: io,
         requested_key_heads: key_heads_of(key_heads, num_heads)?,
         requested_chunks: chunks,
+        reads: false,
         req: RecurrencePlanRequest {
             kind: if is_wy_key {
                 RecurrenceKernelKind::ChunkBwdWyKey
@@ -3649,6 +3650,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
     requested_value_block=0,
     key_heads=None,
     chunks=0,
+    reads=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
@@ -3670,6 +3672,7 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
     requested_value_block: u32,
     key_heads: Option<u32>,
     chunks: u32,
+    reads: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let kind = match stage {
@@ -3683,6 +3686,7 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
         io_dtype: io,
         requested_key_heads: key_heads_of(key_heads, num_heads)?,
         requested_chunks: chunks,
+        reads,
         req: RecurrencePlanRequest {
             kind,
             dtype: io.to_mma_dtype(),

@@ -70,6 +70,16 @@ pub(super) fn push_chunk_table(
     });
 }
 
+/// A correction's reads of its own where `spec` reads them (`ChunkRecurrenceBwdSpec::reads`), `[B, T, Hk, Dk]` in
+/// the keys' dtype and heads: the WY launch's and its backward's operand after the decays (`p_r`).
+pub(super) fn push_reads(spec: ChunkRecurrenceBwdSpec, params: &mut Vec<PtxParam>, args: &mut Vec<FormalBufferSpec>) {
+    if !spec.reads {
+        return;
+    }
+    params.push(pointer("p_r"));
+    args.push(token_operand(args[0].dtype_mask, spec.key_heads(), spec.req.key_dim));
+}
+
 /// The registers a launch's chunk spans hold (`emit_chunk_span`, `emit_chunk_reset`): the table's pointer and a
 /// chunk's entry, its first token, the tokens the row holds from it and its document's start.
 pub(super) const SPAN_U32: [&str; 3] = ["%r_cfirst", "%r_croom", "%r_creset"];

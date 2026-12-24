@@ -850,6 +850,20 @@ const RECURRENCE_CHUNK_FWD_ATTRS: &[AttrSpec] = &[
     opt_bool("uses_pdl", false),
 ];
 
+/// The WY launch's and its backward's attributes: the chunked forward's and whether the correction reads along
+/// reads of its own (`has_reads`, its operand after the decays).
+const RECURRENCE_CHUNK_WY_ATTRS: &[AttrSpec] = &[
+    req_str("decay", DECAY_NAMES),
+    opt_bool("has_state_in", false),
+    opt_bool("has_state_out", false),
+    opt_u32("requested_chunk_size", 0),
+    opt_u32("requested_value_block", 0),
+    opt_bool("has_chunks", false),
+    opt_bool("has_reads", false),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+];
+
 const RECURRENCE_CHUNK_BWD_WY_KEY_ATTRS: &[AttrSpec] = &[
     req_str("decay", DECAY_NAMES),
     req_bool("delta_rule"),
@@ -1583,12 +1597,13 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         name: COMPOSITE_RECURRENCE_CHUNK_WU,
         family: CompositeFamily::RecurrenceStep,
         version: COMPOSITE_VERSION,
-        attrs: RECURRENCE_CHUNK_FWD_ATTRS,
+        attrs: RECURRENCE_CHUNK_WY_ATTRS,
         operands: &[
             req_slot("k"),
             req_slot("v"),
             req_slot("beta"),
             opt_slot("decay", "decay != none"),
+            opt_slot("reads", "has_reads"),
             opt_slot("chunks", "has_chunks"),
         ],
         results: &[req_slot("w"), req_slot("u"), req_slot("inverse")],
@@ -1627,18 +1642,25 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         name: COMPOSITE_RECURRENCE_CHUNK_WU_BWD,
         family: CompositeFamily::RecurrenceStep,
         version: COMPOSITE_VERSION,
-        attrs: RECURRENCE_CHUNK_FWD_ATTRS,
+        attrs: RECURRENCE_CHUNK_WY_ATTRS,
         operands: &[
             req_slot("k"),
             req_slot("v"),
             req_slot("beta"),
             opt_slot("decay", "decay != none"),
+            opt_slot("reads", "has_reads"),
             req_slot("inverse"),
             req_slot("dw"),
             req_slot("du"),
             opt_slot("chunks", "has_chunks"),
         ],
-        results: &[req_slot("dk"), req_slot("dv"), req_slot("dbeta"), opt_slot("ddecay", "decay != none")],
+        results: &[
+            req_slot("dk"),
+            req_slot("dv"),
+            req_slot("dbeta"),
+            opt_slot("ddecay", "decay != none"),
+            opt_slot("dreads", "has_reads"),
+        ],
     },
     CompositeSchema {
         name: COMPOSITE_DEPTHWISE_CONV1D_FWD,
