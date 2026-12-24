@@ -3830,12 +3830,13 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             requested_chunk_size: 64,
             requested_value_block: 0,
         };
-        // Per-key exponents take so much shared memory that some of these hold one chunk.
+        // Eight value heads reading two key heads' queries and keys (grouped, in place). Per-key exponents take so
+        // much shared memory that some of these hold one chunk.
         for decay in [DecayKind::PerHead, DecayKind::PerKeyDim] {
             let dqdh_k = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
                 target_sm: sm,
                 io_dtype: ReductionIoDType::Bf16,
-                requested_key_heads: 0,
+                requested_key_heads: 2,
                 req: RecurrencePlanRequest { decay, ..cbwd_base },
             })
             .unwrap();
@@ -3853,7 +3854,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         let wykey_k = emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec {
             target_sm: sm,
             io_dtype: ReductionIoDType::Bf16,
-            requested_key_heads: 0,
+            requested_key_heads: 2,
             req: RecurrencePlanRequest {
                 kind: RecurrenceKernelKind::ChunkBwdWyKey,
                 has_state_out: false,
