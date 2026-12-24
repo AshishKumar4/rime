@@ -2621,46 +2621,51 @@ mod tests {
         let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let mut narrow = b300;
         narrow.thread_registers = 32;
-        for (facts, streamed) in [(b300, false), (narrow, true)] {
-            let mut req = conv_req(1, 4096, 8192, 4);
-            req.kind = RecurrenceKernelKind::DepthwiseConv1dBwd;
-            let mut spec = DepthwiseConv1dSpec::whole(TargetSm::Sm103a, ReductionIoDType::Bf16, req);
-            spec.pieces = vec![
-                ConvPiece { width: 2048, head: 128, out_dtype: ReductionIoDType::Bf16 },
-                ConvPiece { width: 2048, head: 128, out_dtype: ReductionIoDType::Bf16 },
-                ConvPiece { width: 4096, head: 0, out_dtype: ReductionIoDType::F32 },
-            ];
-            spec.has_valid = true;
-            spec.has_documents = true;
-            let layout = derive_conv1d_layout(&spec, facts, true).unwrap();
-            assert_eq!(layout.streamed, streamed, "{layout:?}");
-            let mut forward = spec.clone();
-            forward.req.kind = RecurrenceKernelKind::DepthwiseConv1dFwd;
-            emit_depthwise_conv1d_fwd_ptx_with_facts(forward, facts).unwrap();
-            for kernel in [
-                emit_depthwise_conv1d_bwd_ptx_with_facts(spec.clone(), facts).unwrap(),
-                emit_depthwise_conv1d_bwd_sums_ptx_with_facts(spec.clone(), facts).unwrap(),
-            ] {
-                let programs: u32 = kernel
-                    .formal_abi
-                    .grid_rules
-                    .iter()
-                    .map(|rule| match rule {
-                        GridDimRule::Fixed(extent) => *extent,
-                        other => panic!("{other:?}"),
-                    })
-                    .product();
-                assert!(programs > 64, "{}: {programs} programs", kernel.symbol);
+        type Emit = fn(DepthwiseConv1dSpec, NvidiaTargetFacts) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>>;
+        let grid_whole = |spec: DepthwiseConv1dSpec, facts: NvidiaTargetFacts, emit: Emit| {
+            let kernel = emit(spec, facts).unwrap();
+            let programs: u32 = kernel
+                .formal_abi
+                .grid_rules
+                .iter()
+                .map(|rule| match rule {
+                    GridDimRule::Fixed(extent) => *extent,
+                    other => panic!("{other:?}"),
+                })
+                .product();
+            assert!(programs > 64, "{}: {programs} programs", kernel.symbol);
+        };
+        // Each kernel's audit is a thread's.
+        std::thread::scope(|scope| {
+            for (facts, streamed) in [(b300, false), (narrow, true)] {
+                let mut req = conv_req(1, 4096, 8192, 4);
+                req.kind = RecurrenceKernelKind::DepthwiseConv1dBwd;
+                let mut spec = DepthwiseConv1dSpec::whole(TargetSm::Sm103a, ReductionIoDType::Bf16, req);
+                spec.pieces = vec![
+                    ConvPiece { width: 2048, head: 128, out_dtype: ReductionIoDType::Bf16 },
+                    ConvPiece { width: 2048, head: 128, out_dtype: ReductionIoDType::Bf16 },
+                    ConvPiece { width: 4096, head: 0, out_dtype: ReductionIoDType::F32 },
+                ];
+                spec.has_valid = true;
+                spec.has_documents = true;
+                let layout = derive_conv1d_layout(&spec, facts, true).unwrap();
+                assert_eq!(layout.streamed, streamed, "{layout:?}");
+                let mut forward = spec.clone();
+                forward.req.kind = RecurrenceKernelKind::DepthwiseConv1dFwd;
+                scope.spawn(move || emit_depthwise_conv1d_fwd_ptx_with_facts(forward, facts).unwrap());
+                let sums = spec.clone();
+                scope.spawn(move || grid_whole(spec, facts, emit_depthwise_conv1d_bwd_ptx_with_facts));
+                scope.spawn(move || grid_whole(sums, facts, emit_depthwise_conv1d_bwd_sums_ptx_with_facts));
             }
-        }
-        // A streamed filter of 48 taps over enough spans that a program's walk passes the verifier's unrolled
-        // steps: its constant-trip token and tap loops each proven once by their affine form.
-        let mut req = conv_req(1, 24960, 512, 48);
-        req.kind = RecurrenceKernelKind::DepthwiseConv1dBwd;
-        let spec = DepthwiseConv1dSpec::whole(TargetSm::Sm103a, ReductionIoDType::Bf16, req);
-        let layout = derive_conv1d_layout(&spec, b300, true).unwrap();
-        assert!(layout.streamed && layout.spans * layout.blocks > 64, "{layout:?}");
-        emit_depthwise_conv1d_bwd_ptx_with_facts(spec, b300).unwrap();
+            // A streamed filter of 48 taps over enough spans that a program's walk passes the verifier's unrolled
+            // steps: its constant-trip token and tap loops each proven once by their affine form.
+            let mut req = conv_req(1, 24960, 512, 48);
+            req.kind = RecurrenceKernelKind::DepthwiseConv1dBwd;
+            let spec = DepthwiseConv1dSpec::whole(TargetSm::Sm103a, ReductionIoDType::Bf16, req);
+            let layout = derive_conv1d_layout(&spec, b300, true).unwrap();
+            assert!(layout.streamed && layout.spans * layout.blocks > 64, "{layout:?}");
+            scope.spawn(move || emit_depthwise_conv1d_bwd_ptx_with_facts(spec, b300).unwrap());
+        });
     }
 
     #[test]
