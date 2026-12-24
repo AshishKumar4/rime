@@ -85,8 +85,8 @@ fn row_norm_mixed_dtypes_total_and_epilogue_match_truth() {
         ..Default::default()
     };
     let k_fwd = load(&gpu, &emit_row_norm_fwd_ptx_with_operands(spec, mixed_ops, facts).unwrap());
-    let y_out = gpu.empty(BufferDType::Bf16, &[rows as u64, cols as u64]).unwrap();
-    let msq_out = gpu.empty(BufferDType::F32, &[rows as u64]).unwrap();
+    let y_out = gpu.zeros(&mut stream, BufferDType::Bf16, &[rows as u64, cols as u64]).unwrap();
+    let msq_out = gpu.zeros(&mut stream, BufferDType::F32, &[rows as u64]).unwrap();
     stream
         .run(k_fwd.launch(&[&x_dev, &w_dev], &[&y_out, &msq_out], &[Scalar::F32(eps)]).unwrap())
         .unwrap();
@@ -97,8 +97,8 @@ fn row_norm_mixed_dtypes_total_and_epilogue_match_truth() {
     let tot_dev = upload_f32(&gpu, &mut stream, &[rows as u64], &totals);
     let total_ops = RowNormOperands { has_total: true, ..mixed_ops };
     let k_tot = load(&gpu, &emit_row_norm_fwd_ptx_with_operands(spec, total_ops, facts).unwrap());
-    let y_tot = gpu.empty(BufferDType::Bf16, &[rows as u64, cols as u64]).unwrap();
-    let msq_tot = gpu.empty(BufferDType::F32, &[rows as u64]).unwrap();
+    let y_tot = gpu.zeros(&mut stream, BufferDType::Bf16, &[rows as u64, cols as u64]).unwrap();
+    let msq_tot = gpu.zeros(&mut stream, BufferDType::F32, &[rows as u64]).unwrap();
     stream
         .run(
             k_tot
@@ -145,8 +145,8 @@ fn row_norm_mixed_dtypes_total_and_epilogue_match_truth() {
         )
         .unwrap(),
     );
-    let y_ep = gpu.empty(BufferDType::Bf16, &[rows as u64, cols as u64]).unwrap();
-    let msq_ep = gpu.empty(BufferDType::F32, &[rows as u64]).unwrap();
+    let y_ep = gpu.zeros(&mut stream, BufferDType::Bf16, &[rows as u64, cols as u64]).unwrap();
+    let msq_ep = gpu.zeros(&mut stream, BufferDType::F32, &[rows as u64]).unwrap();
     stream
         .run(k_ep_fwd.launch(&[&x_dev, &w_dev], &[&y_ep, &msq_ep], &[Scalar::F32(eps)]).unwrap())
         .unwrap();
@@ -164,9 +164,9 @@ fn row_norm_mixed_dtypes_total_and_epilogue_match_truth() {
         )
         .unwrap(),
     );
-    let dx_out = gpu.empty(BufferDType::Bf16, &[rows as u64, cols as u64]).unwrap();
-    let dw_part = gpu.empty(BufferDType::F32, &[rows as u64, cols as u64]).unwrap();
-    let hook_out = gpu.empty(BufferDType::Bf16, &[rows as u64, cols as u64]).unwrap();
+    let dx_out = gpu.zeros(&mut stream, BufferDType::Bf16, &[rows as u64, cols as u64]).unwrap();
+    let dw_part = gpu.zeros(&mut stream, BufferDType::F32, &[rows as u64, cols as u64]).unwrap();
+    let hook_out = gpu.zeros(&mut stream, BufferDType::Bf16, &[rows as u64, cols as u64]).unwrap();
     stream
         .run(
             k_ep_bwd
@@ -278,8 +278,8 @@ fn mixed_sources_partial_stream_and_backward_match_truth() {
     let d_dstr = upload_f32(&gpu, &mut stream, &[rows as u64, cols as u64], &dstr_host);
 
     let k_fwd = load(&gpu, &emit_mixed_sources_ptx_with_options(spec, fwd_opts, facts).unwrap());
-    let out_t = gpu.empty(BufferDType::F32, &[rows as u64, cols as u64]).unwrap();
-    let str_t = gpu.empty(BufferDType::F32, &[rows as u64, cols as u64]).unwrap();
+    let out_t = gpu.zeros(&mut stream, BufferDType::F32, &[rows as u64, cols as u64]).unwrap();
+    let str_t = gpu.zeros(&mut stream, BufferDType::F32, &[rows as u64, cols as u64]).unwrap();
     stream
         .run(
             k_fwd
@@ -293,13 +293,13 @@ fn mixed_sources_partial_stream_and_backward_match_truth() {
         .unwrap();
 
     let k_bwd = load(&gpu, &emit_mixed_sources_ptx_with_options(spec, bwd_opts, facts).unwrap());
-    let r_dsrc = gpu.empty(BufferDType::F32, &[rows as u64, (exp_n * cols) as u64]).unwrap();
-    let r_dq = gpu.empty(BufferDType::F32, &[rows as u64, cols as u64]).unwrap();
-    let r_dst = gpu.empty(BufferDType::F32, &[rows as u64, n as u64]).unwrap();
-    let r_dbias = gpu.empty(BufferDType::F32, &[rows as u64, (n * cols) as u64]).unwrap();
-    let r_dkn = gpu.empty(BufferDType::F32, &[rows as u64, n as u64]).unwrap();
-    let r_dstate = gpu.empty(BufferDType::F32, &[rows as u64, cols as u64]).unwrap();
-    let r_danch = gpu.empty(BufferDType::F32, &[rows as u64, cols as u64]).unwrap();
+    let r_dsrc = gpu.zeros(&mut stream, BufferDType::F32, &[rows as u64, (exp_n * cols) as u64]).unwrap();
+    let r_dq = gpu.zeros(&mut stream, BufferDType::F32, &[rows as u64, cols as u64]).unwrap();
+    let r_dst = gpu.zeros(&mut stream, BufferDType::F32, &[rows as u64, n as u64]).unwrap();
+    let r_dbias = gpu.zeros(&mut stream, BufferDType::F32, &[rows as u64, (n * cols) as u64]).unwrap();
+    let r_dkn = gpu.zeros(&mut stream, BufferDType::F32, &[rows as u64, n as u64]).unwrap();
+    let r_dstate = gpu.zeros(&mut stream, BufferDType::F32, &[rows as u64, cols as u64]).unwrap();
+    let r_danch = gpu.zeros(&mut stream, BufferDType::F32, &[rows as u64, cols as u64]).unwrap();
     stream
         .run(
             k_bwd
@@ -462,7 +462,7 @@ fn gated_read_interleaved_forward_and_reverse_match_truth() {
         row_width_hint: cols as u32,
     };
     let k_fwd = load(&gpu, &emit_gated_read_ptx_with_facts(fwd_spec, None, facts).unwrap());
-    let out_t = gpu.empty(BufferDType::Bf16, &[rows as u64, cols as u64]).unwrap();
+    let out_t = gpu.zeros(&mut stream, BufferDType::Bf16, &[rows as u64, cols as u64]).unwrap();
     stream.run(k_fwd.launch(&[&d_up, &d_st], &[&out_t], &[]).unwrap()).unwrap();
 
     let bwd_spec = GatedReadSpec {
@@ -471,8 +471,8 @@ fn gated_read_interleaved_forward_and_reverse_match_truth() {
         ..fwd_spec
     };
     let k_bwd = load(&gpu, &emit_gated_read_ptx_with_facts(bwd_spec, None, facts).unwrap());
-    let r_dup = gpu.empty(BufferDType::Bf16, &[rows as u64, (ways * cols) as u64]).unwrap();
-    let r_dst = gpu.empty(BufferDType::Bf16, &[rows as u64, (ways * cols) as u64]).unwrap();
+    let r_dup = gpu.zeros(&mut stream, BufferDType::Bf16, &[rows as u64, (ways * cols) as u64]).unwrap();
+    let r_dst = gpu.zeros(&mut stream, BufferDType::Bf16, &[rows as u64, (ways * cols) as u64]).unwrap();
     stream
         .run(k_bwd.launch(&[&d_up, &d_st, &d_dr, &d_oth], &[&r_dup, &r_dst], &[]).unwrap())
         .unwrap();
@@ -491,8 +491,8 @@ fn gated_read_interleaved_forward_and_reverse_match_truth() {
         )
         .unwrap(),
     );
-    let r_dup2 = gpu.empty(BufferDType::Bf16, &[rows as u64, (ways * cols) as u64]).unwrap();
-    let r_hk = gpu.empty(BufferDType::Bf16, &[rows as u64, (ways * cols) as u64]).unwrap();
+    let r_dup2 = gpu.zeros(&mut stream, BufferDType::Bf16, &[rows as u64, (ways * cols) as u64]).unwrap();
+    let r_hk = gpu.zeros(&mut stream, BufferDType::Bf16, &[rows as u64, (ways * cols) as u64]).unwrap();
     stream
         .run(k_bwd_hk.launch(&[&d_up, &d_st, &d_dr, &d_oth], &[&r_dup2, &r_hk], &[]).unwrap())
         .unwrap();
