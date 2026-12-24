@@ -201,9 +201,10 @@ impl Client {
         let devices = self.devices_for(asked.partitions, &devices)?;
         // Compiled under other options, or where its devices had more memory than this process's have: compiled again
         // as it would be here.
-        let alike = |options: &Options| (options.replicas, options.partitions, &options.inputs, &options.outputs);
+        let alike = (asked.replicas, asked.partitions, &asked.inputs, &asked.outputs)
+            == (own.replicas, own.partitions, &own.inputs, &own.outputs);
         let fits = self.backend.target().memory.is_none_or(|most| compiled.bytes() <= most);
-        if !fits || alike(&asked) != alike(&own) {
+        if !fits || !alike {
             let options = Options { devices: devices.clone(), ..asked };
             let compiled = compile(Program::read(&made.code)?, &options, self.backend.target())?;
             return self.load(compiled, (made.code, given), devices);
