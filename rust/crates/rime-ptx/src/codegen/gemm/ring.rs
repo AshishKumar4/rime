@@ -31,8 +31,8 @@ use crate::codegen::gemm::epilogue::{
 };
 use crate::codegen::gemm::grouped::{
     GroupedCall, GroupedGemmSpec, TgmmLoads, bank_group, emit_bank_group, emit_gmm_tma_atoms, emit_load_first,
-    emit_load_scatter, emit_scattered_row, emit_tgmm_tile_header, emit_tgmm_transpose_stage, first_registers,
-    scatter_registers, tgmm_element,
+    emit_load_scatter, emit_scattered_row, emit_tgmm_rows_past_part, emit_tgmm_tile_header, emit_tgmm_transpose_stage,
+    first_registers, scatter_registers, tgmm_element,
 };
 use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, Kept, epilogue_element};
 use crate::codegen::gemm::persistent::{
@@ -3062,39 +3062,6 @@ pub(crate) fn build_ws_tcgen05_gmm_kernel(
         params,
         call,
     )
-}
-
-/// Zeroes the rows of a `tgmm` stage at `%r_sbase` that TMA loaded past the step's part of its group: of its
-/// `tile_k` rows from `%r_t` on, those from `%r_send` on (the next part's, the next group's, or zeros past the
-/// operand). Each operand (`at`, `bytes`, `atom`) lies from byte `at` of the stage in atoms of `tile_k` MN-major rows
-/// of `atom` bytes; a swizzle moves a row's pieces within the row, so a row past the part is its `atom` bytes in
-/// each of its atoms. `threads` threads (`%r_tid` from 0) zero them 16 bytes at a time.
-fn emit_tgmm_rows_past_part(body: &mut Vec<String>, tile_k: u32, operands: [(u32, u32, u32); 2], threads: u32) {
-    body.push("sub.u32 %r_mvalid, %r_send, %r_t;".into());
-    body.push(format!("setp.lt.u32 %p_mz, %r_mvalid, {tile_k};"));
-    body.push("@!%p_mz bra L_AUX_ROWS_ZEROED;".into());
-    body.push("mov.u32 %r_mzero, 0;".into());
-    for (i, (at, bytes, atom)) in operands.into_iter().enumerate() {
-        let atom_rows = tile_k * atom;
-        // Each thread's 16 bytes from the first row past the part on, in every atom at once.
-        body.push(format!("mul.lo.u32 %r_mz, %r_mvalid, {atom};"));
-        body.push("shl.b32 %r_mza, %r_tid, 4;".into());
-        body.push("add.u32 %r_mz, %r_mz, %r_mza;".into());
-        body.push(format!("L_AUX_ROWS_{i}:"));
-        body.push(format!("setp.lt.u32 %p_mz, %r_mz, {atom_rows};"));
-        body.push(format!("@!%p_mz bra L_AUX_ROWS_{i}_DONE;"));
-        for first in (at..at + bytes).step_by(atom_rows as usize) {
-            body.push("add.u32 %r_mza, %r_sbase, %r_mz;".into());
-            if first > 0 {
-                body.push(format!("add.u32 %r_mza, %r_mza, {first};"));
-            }
-            body.push("st.shared.v4.u32 [%r_mza], {%r_mzero, %r_mzero, %r_mzero, %r_mzero};".into());
-        }
-        body.push(format!("add.u32 %r_mz, %r_mz, {};", threads * 16));
-        body.push(format!("bra L_AUX_ROWS_{i};"));
-        body.push(format!("L_AUX_ROWS_{i}_DONE:"));
-    }
-    body.push("L_AUX_ROWS_ZEROED:".into());
 }
 
 /// Mode A (`WarpSpecializedTcgen05`) 256-thread 3-role Blackwell `tcgen05` `RingPipeline` for

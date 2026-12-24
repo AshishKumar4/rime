@@ -2959,6 +2959,101 @@ mod tests {
     }
 
     #[test]
+    fn a_hopper_tgmm_loads_its_rows_as_they_lie_and_zeroes_each_steps_rows_past_its_part_behavioral_ptx_eval() {
+        // Row 20063 on Hopper: a `tgmm`'s rows loaded by TMA as they lie and read by `wgmma` transposed, each step's
+        // rows past its part zeroed by its threads: every group's `dY^T X` exact past ragged bounds, an empty group,
+        // the operand's last row and a split of a group's rows.
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_f32s, run_ptx_grid, s32_bytes,
+        };
+
+        let mut facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        facts.multiprocessors = 2;
+        let base = base_stage4_req();
+        let m_tok = 200usize;
+        let offsets = [0i32, 37, 37, 130, 200];
+        let groups = offsets.len() - 1;
+        let draw = |count: usize, salt: usize| -> Vec<f32> {
+            (0..count)
+                .map(|i| bf16_to_f32(f32_to_bf16((((i * (2 * salt + 1) + salt) % 13) as f32 - 6.0) * 0.125)))
+                .collect()
+        };
+        for (n_dim, k_dim, splits) in [(128usize, 64usize, 1u32), (128, 128, 2)] {
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedTgmm,
+                output_dtype: GemmOutputDType::F32,
+                m: m_tok as u32,
+                n: n_dim as u32,
+                k: k_dim as u32,
+                groups: groups as u32,
+                uses_pdl: false,
+                requested_splits: splits,
+                ..base
+            };
+            let spec = GroupedGemmSpec {
+                target_sm: TargetSm::Sm90a,
+                req,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let kern = emit_grouped_tgmm_ptx_with_facts(spec, facts).unwrap();
+            let plan = derive_gemm_plan(req, facts).unwrap();
+            let tile_k = plan.tile_k;
+            let boxes = [kern.formal_abi.tma_expectations[0].box_dim, kern.formal_abi.tma_expectations[1].box_dim];
+            assert_eq!([boxes[0][1], boxes[1][1]], [tile_k, tile_k], "{n_dim}x{k_dim}: {boxes:?}");
+            let (dy, x) = (draw(m_tok * n_dim, 1), draw(m_tok * k_dim, 2));
+            let map = |buf: usize, cols: usize, dims: [u32; 5]| ParamVal::Tma2d {
+                buf,
+                rows: m_tok as u32,
+                cols: cols as u32,
+                box_rows: dims[1],
+                box_cols: dims[0],
+                elem_bytes: 2,
+            };
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [plan.active_ctas, 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &[
+                    ("tmap_a", map(0, n_dim, boxes[0])),
+                    ("tmap_b", map(1, k_dim, boxes[1])),
+                    ("p_offsets", ParamVal::Buf(2)),
+                    ("p_dw", ParamVal::Buf(3)),
+                    ("p_groups", ParamVal::U32(groups as u32)),
+                    ("p_n", ParamVal::U32(n_dim as u32)),
+                    ("p_k", ParamVal::U32(k_dim as u32)),
+                    ("p_m_tok", ParamVal::U32(m_tok as u32)),
+                    ("p_m_src", ParamVal::U32(m_tok as u32)),
+                ],
+                vec![
+                    bf16_bytes(&dy),
+                    bf16_bytes(&x),
+                    s32_bytes(&offsets),
+                    f32_bytes(&vec![0.0f32; groups * n_dim * k_dim]),
+                ],
+            );
+            let out = read_f32s(&res.buffers[3]);
+            for g in 0..groups {
+                let (t0, t1) = (offsets[g] as usize, offsets[g + 1] as usize);
+                for r in (0..n_dim).step_by(7) {
+                    for c in (0..k_dim).step_by(5) {
+                        let want: f64 = (t0..t1).map(|t| dy[t * n_dim + r] as f64 * x[t * k_dim + c] as f64).sum();
+                        let got = out[(g * n_dim + r) * k_dim + c] as f64;
+                        assert!(
+                            (got - want).abs() <= 1e-4 * want.abs().max(1.0),
+                            "Hopper MN-major tgmm {n_dim}x{k_dim} sp={splits} g={g} ({r},{c}): got={got} want={want}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn grouped_tgmm_block_scaled_ragged_boundary_poison_ptx_eval() {
         use crate::codegen::machine::launch::{
             ParamVal, f32_bytes, read_f32s, run_ptx_grid, s32_bytes,
