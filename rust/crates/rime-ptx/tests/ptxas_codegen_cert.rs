@@ -3829,16 +3829,23 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             spec.req.decay = DecayKind::PerKeyDim;
             spec
         };
+        // A correction's reads of its own: the WY launch's and its backward's reads tile beside.
+        let reading = |mut spec: ChunkRecurrenceBwdSpec| {
+            spec.reads = true;
+            spec
+        };
         let wy_kernels = [
             ("rec_s4_chunk_wu_bwd_table", tabled(ChunkIntra, false)),
             ("rec_s4_chunk_wu_bwd_table_pkd", by_key(tabled(ChunkIntra, false))),
+            ("rec_s4_chunk_wu_bwd_table_reads", reading(tabled(ChunkIntra, false))),
         ]
         .into_iter()
         .filter(|(_, spec)| {
-            derive_chunk_wu_bwd_layout(spec.req.decay, spec.req.key_dim, spec.req.value_dim)
+            derive_chunk_wu_bwd_layout(spec.req.decay, spec.req.key_dim, spec.req.value_dim, spec.reads)
                 .is_ok_and(|layout| layout.total_bytes <= wy_facts.max_smem_bytes)
         })
-        .map(|(label, spec)| (label, emit_recurrence_chunk_wu_bwd_ptx(spec)));
+        .map(|(label, spec)| (label, emit_recurrence_chunk_wu_bwd_ptx(spec)))
+        .chain([("rec_s4_chunk_fwd_wu_table_reads", emit_recurrence_chunk_fwd_wu_ptx(reading(tabled(ChunkIntra, false))))]);
         for (label, kernel) in table_kernels.into_iter().chain(wy_kernels) {
             let kernel = kernel.unwrap_or_else(|e| panic!("emit {label}: {e:?}"));
             check_clean_cubin(label, &kernel, sm, &kernel.module.kernels[0].name, ptxas, &scratch, &mut report);
