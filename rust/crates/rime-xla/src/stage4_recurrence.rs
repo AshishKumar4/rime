@@ -1169,7 +1169,7 @@ fn chunk_table(req: &RegionPlanRequest, has_chunks: bool, slots: ChunkSlots) -> 
 /// A chunked plan's readout (`readout`: 'after', 'before', or 'apart' from each group of `ranks` tokens' writes;
 /// `ChunkRecurrenceBwdSpec::readout`), after the update where it names none; another form the reason it is none.
 fn readout_of(attrs: &mut AttrMap) -> Result<Result<ChunkReadout, String>, XlaError> {
-    let form = if attrs.declares("readout") { attrs.take_req_str("readout")? } else { "after" };
+    let form = if attrs.declares("readout") { attrs.take_str("readout")?.unwrap_or("after") } else { "after" };
     let ranks = if attrs.declares("ranks") { attrs.take_u32("ranks", 1)? } else { 1 };
     Ok(match (form, ranks) {
         ("after", 1) => Ok(ChunkReadout::After),

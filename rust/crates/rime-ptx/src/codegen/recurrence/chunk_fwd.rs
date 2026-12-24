@@ -3746,7 +3746,7 @@ mod tests {
                 let reads = |a: usize, b: usize| match readout {
                     ChunkReadout::After => b <= a,
                     ChunkReadout::Before => b < a,
-                    ChunkReadout::Apart { ranks } => b / ranks as usize < a / ranks as usize,
+                    ChunkReadout::Apart { ranks } => b / (ranks as usize) < a / (ranks as usize),
                 };
                 let at = |h: usize, i: usize, w: usize, x: usize| (h * t + i) * w + x;
                 let mut want_dhc = vec![0.0f64; heads * nc * dk * dv];
