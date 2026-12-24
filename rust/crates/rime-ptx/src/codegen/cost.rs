@@ -1503,15 +1503,22 @@ mod tests {
             b: Some(RawOperand::Packed { group: 32, words: 4 }),
         };
         let deep_base = request(32, 128, 640);
-        let deep_explicit = GemmPlanRequest {
-            requested_tile_m: 32,
-            requested_tile_n: 128,
-            requested_tile_k: 640,
-            ..deep_base
-        };
-        let (deep_plan, _) =
-            derive_gemm_plan_for_layout(deep_explicit, a100, (false, 1), packed_reads).unwrap();
-        let deep_key = gemm_plan_rank_key(&deep_explicit, &deep_plan, &a100).unwrap().unwrap();
+        let (found_req, found_plan, _) = cheapest_gemm_request_for_layout(
+            deep_base,
+            &a100,
+            (false, 1),
+            packed_reads,
+            |plan, _| {
+                if (plan.tile_m, plan.tile_n, plan.tile_k) == (32, 128, 640) {
+                    Ok(())
+                } else {
+                    Err(GemmPlanError::ProgramUnfit)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!((found_plan.tile_m, found_plan.tile_n, found_plan.tile_k), (32, 128, 640));
+        let deep_key = gemm_plan_rank_key(&found_req, &found_plan, &a100).unwrap().unwrap();
         let (best_packed_req, best_packed_plan, _) = cheapest_gemm_request_for_layout(
             deep_base,
             &a100,
