@@ -14,8 +14,6 @@ use crate::RewriteOptions;
 use crate::hook_build::{TileGrid, collect_forward_elementwise_region, compile_hook_subgraph};
 use crate::ir::{AttrVal, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, ValueId};
 
-const MAX_ROW_HOOK_NODES: usize = 24;
-
 /// Absorbs fusible elementwise consumers of `rime.row_norm_bwd` primary outputs (`dx`) into `hook=`.
 pub fn fuse_row_hooks(
     graph: &Graph,
@@ -79,7 +77,6 @@ fn try_hook_row_norm_bwd(
         anchor_id,
         dx_val,
         grid,
-        MAX_ROW_HOOK_NODES,
         |op| op.is_elementwise(),
         false,
     )?;

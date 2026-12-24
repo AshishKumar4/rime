@@ -24,8 +24,7 @@ use crate::codegen::attention::surface::{self, Side};
 use crate::codegen::attention::plan::wide_heads;
 use crate::codegen::attention::{
     AttentionCodegenSpec, AttentionLayout, AttentionMask, attention_params, effective_local_swizzle,
-    emit_large_products, emit_score_mask_pred, emit_small_products, emit_tf32_leading, emit_tf32_split, lanes_of_four, Products,
-    split_registers, splits_products,
+    emit_score_mask_pred, emit_split_products, emit_tf32_split, lanes_of_four, split_registers, splits_products,
 };
 use crate::codegen::gemm::epilogue::emit_tmem_barrier;
 use crate::codegen::legalize::NvidiaIsaFamily;
@@ -1207,7 +1206,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             surface::emit_bias(&mut body, spec, "0", "%r_kv_tok", &format!("%f_s{c}"));
             emit_score_mask_pred(&mut body, spec, ("%r_q_tok", "%r_q_tok"), "%r_kv_tok");
             surface::emit_key_id(&mut body, spec, "%r_kv_tok");
-            surface::emit_span_pred(&mut body, spec, "0", "%r_kv_tok", (col / 32, col % 32));
+            surface::emit_span_pred(&mut body, spec, ("0", false), "%r_kv_tok", (col / 32, col % 32));
             let stands = surface::emit_hide_backward(&mut body, spec, &format!("%f_s{c}"), ("%r_q_tok", "%r_kv_tok"));
             body.push(format!("sub.f32 %f_p{c}, %f_s{c}, %f_lse;"));
             surface::emit_lse_tail(&mut body, spec, "0", &format!("%f_p{c}"));
@@ -1925,7 +1924,7 @@ impl Pass {
 /// both gradients' accumulators beside a step's products pass a thread's 255 registers (64 rows of `dK` and `dV`, half
 /// their columns, take 128); every gradient in one walk otherwise, and in any call that makes no keys' gradient.
 pub(super) fn hopper_passes(spec: &AttentionCodegenSpec) -> &'static [Pass] {
-    if !spec.surface.dq_only && !spec.surface.delta && wide_heads(spec.head_cols(), spec.value_cols()) {
+    if !spec.surface.dq_only && !spec.surface.delta && wide_heads(spec.dtype, spec.head_cols(), spec.value_cols()) {
         &[Pass::Values, Pass::Keys]
     } else {
         &[Pass::Whole]
@@ -2001,7 +2000,7 @@ fn emit_two_row_bwd_p_and_ds_stage(
                 }
                 surface::emit_bias(body, spec, slot, "%r_kv_tok", &format!("%f_s{idx}"));
                 emit_score_mask_pred(body, spec, (q_reg, q_reg), "%r_kv_tok");
-                surface::emit_span_pred(body, spec, slot, "%r_kv_tok", (col_off / 32, col_off % 32));
+                surface::emit_span_pred(body, spec, (slot, false), "%r_kv_tok", (col_off / 32, col_off % 32));
                 let stands = surface::emit_hide_backward(body, spec, &format!("%f_s{idx}"), (q_reg, "%r_kv_tok"));
                 body.push(format!("sub.f32 %f_p_val, %f_s{idx}, {lse_reg};"));
                 surface::emit_lse_tail(body, spec, slot, "%f_p_val");
@@ -2850,7 +2849,6 @@ fn emit_mma_sync_gemm(
     zero_acc: bool,
 ) {
     let mk = dtype.mma_sync_k(); // 16 for BF16/F16
-    let passes: &[Products] = if split { &[Products::Small, Products::Large] } else { &[Products::Whole] };
     let k_steps = (k_dim / mk).max(1);
     let n_groups = (n_cols / 8).max(1);
     let acc_regs = n_groups * 4;
@@ -2887,130 +2885,119 @@ fn emit_mma_sync_gemm(
     for ks in 0..k_steps {
         let k_elem_off = ks * mk;
         let k_byte_off = ks * mk_bytes;
-        // Split operands take two walks of the step's tiles, which load them again: the small products' (A's remainders
-        // against B's leading parts), then the large ones', so that a thread holds one of A's parts at a time.
-        for &pass in passes {
-            if a_mn_major && tf32 {
-                for (reg, dk, dm) in [("%r_a0", 0, 0), ("%r_a1", 0, 8), ("%r_a2", 4, 0), ("%r_a3", 4, 8)] {
+        if a_mn_major && tf32 {
+            for (reg, dk, dm) in [("%r_a0", 0, 0), ("%r_a1", 0, 8), ("%r_a2", 4, 0), ("%r_a3", 4, 8)] {
+                body.extend([
+                    format!("add.u32 %r_row_ld, %r_col_lane, {};", k_elem_off + dk),
+                    "mad.lo.u32 %r_col_ld, %r_wrow, 16, %r_group;".into(),
+                    format!("add.u32 %r_col_ld, %r_col_ld, {dm};"),
+                    format!("mul.lo.u32 %r_col_ld, %r_col_ld, {elem};"),
+                ]);
+                a_layout.emit_place(body, ("%r_ld_a", a_base_reg), ("%r_row_ld", "%r_col_ld", "%r_atom"));
+                body.push(format!("ld.shared.b32 {reg}, [%r_ld_a];"));
+            }
+        } else if a_mn_major {
+            // A^T[m, k] stored in SMEM as [k_dim, m_rows]:
+            // ldmatrix.x4.trans reads 4 8x8 sub-matrices: rows = k + (lane & 7) + ((lane & 16)>>1),
+            // cols = warp*16 + ((lane & 8) ? 8 : 0).
+            body.push(format!("add.u32 %r_row_ld, %r_lm_b_row, {k_elem_off};"));
+            body.push("shl.b32 %r_col_ld, %r_wrow, 5;".into()); // warp row * 16 elems * 2B
+            body.push("add.u32 %r_col_ld, %r_col_ld, %r_lm_col8_b;".into());
+            // The column's atom comes of it at run time (`TileLayout::emit_place`), where TMA lands the tile's rows in atoms.
+            a_layout.emit_place(body, ("%r_ld_a", a_base_reg), ("%r_row_ld", "%r_col_ld", "%r_atom"));
+        } else {
+            // K-major A[m_rows, k_dim]
+            emit_smem_ld_addr(
+                body,
+                "%r_ld_a",
+                a_base_reg,
+                "%r_warp_arow",
+                "%r_lm_acol",
+                a_tile_rows,
+                a_row_bytes,
+                a_atom_bytes,
+                k_byte_off,
+                uses_tma,
+                a_swizzle,
+                "%r_swz",
+            );
+        }
+        if !(a_mn_major && tf32) {
+            body.push(format!("{ld_a} {{%r_a0, %r_a1, %r_a2, %r_a3}}, [%r_ld_a];"));
+        }
+        if split {
+            emit_tf32_split(body, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"], "%r_sa");
+        }
+        for ng in 0..n_groups {
+            let n_elem_off = first + ng * 8;
+            let n_byte_off = n_elem_off * elem;
+            if b_mn_major && tf32 {
+                for (reg, dk) in [("%r_b0", 0), ("%r_b1", 4)] {
                     body.extend([
                         format!("add.u32 %r_row_ld, %r_col_lane, {};", k_elem_off + dk),
-                        "mad.lo.u32 %r_col_ld, %r_wrow, 16, %r_group;".into(),
-                        format!("add.u32 %r_col_ld, %r_col_ld, {dm};"),
+                        format!("add.u32 %r_col_ld, %r_group, {n_elem_off};"),
                         format!("mul.lo.u32 %r_col_ld, %r_col_ld, {elem};"),
                     ]);
-                    a_layout.emit_place(body, ("%r_ld_a", a_base_reg), ("%r_row_ld", "%r_col_ld", "%r_atom"));
-                    body.push(format!("ld.shared.b32 {reg}, [%r_ld_a];"));
+                    b_layout.emit_place(body, ("%r_ld_b", b_base_reg), ("%r_row_ld", "%r_col_ld", "%r_atom"));
+                    body.push(format!("ld.shared.b32 {reg}, [%r_ld_b];"));
                 }
-            } else if a_mn_major {
-                // A^T[m, k] stored in SMEM as [k_dim, m_rows]:
-                // ldmatrix.x4.trans reads 4 8x8 sub-matrices: rows = k + (lane & 7) + ((lane & 16)>>1),
-                // cols = warp*16 + ((lane & 8) ? 8 : 0).
-                body.push(format!("add.u32 %r_row_ld, %r_lm_b_row, {k_elem_off};"));
-                body.push("shl.b32 %r_col_ld, %r_wrow, 5;".into()); // warp row * 16 elems * 2B
-                body.push("add.u32 %r_col_ld, %r_col_ld, %r_lm_col8_b;".into());
-                // The column's atom comes of it at run time (`TileLayout::emit_place`), where TMA lands the tile's rows in atoms.
-                a_layout.emit_place(body, ("%r_ld_a", a_base_reg), ("%r_row_ld", "%r_col_ld", "%r_atom"));
-            } else {
-                // K-major A[m_rows, k_dim]
+            } else if b_mn_major {
+                // MN-major B[k_dim, n_cols]: ldmatrix.x2.trans rows = k + (lane & 15), col = ng * 16B.
+                body.push(format!("add.u32 %r_row_ld, %r_lm_b_krow, {k_elem_off};"));
                 emit_smem_ld_addr(
                     body,
-                    "%r_ld_a",
-                    a_base_reg,
-                    "%r_warp_arow",
-                    "%r_lm_acol",
-                    a_tile_rows,
-                    a_row_bytes,
-                    a_atom_bytes,
+                    "%r_ld_b",
+                    b_base_reg,
+                    "%r_row_ld",
+                    "%r_zero",
+                    b_tile_rows,
+                    b_row_bytes,
+                    b_atom_bytes,
+                    n_byte_off,
+                    uses_tma,
+                    b_swizzle,
+                    "%r_swz",
+                );
+            } else {
+                // K-major B[n_cols, k_dim]
+                body.push(format!("add.u32 %r_row_ld, %r_lm_n_row, {n_elem_off};"));
+                emit_smem_ld_addr(
+                    body,
+                    "%r_ld_b",
+                    b_base_reg,
+                    "%r_row_ld",
+                    "%r_lm_bcol",
+                    b_tile_rows,
+                    b_row_bytes,
+                    b_atom_bytes,
                     k_byte_off,
                     uses_tma,
-                    a_swizzle,
+                    b_swizzle,
                     "%r_swz",
                 );
             }
-            if !(a_mn_major && tf32) {
-                body.push(format!("{ld_a} {{%r_a0, %r_a1, %r_a2, %r_a3}}, [%r_ld_a];"));
+            if !(b_mn_major && tf32) {
+                body.push(format!("{ld_b} {{%r_b0, %r_b1}}, [%r_ld_b];"));
             }
-            match pass {
-                Products::Whole => {}
-                Products::Small => emit_tf32_split(body, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"], "%r_sa"),
-                Products::Large => emit_tf32_leading(body, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"], "%r_sa"),
-            }
-            for ng in 0..n_groups {
-                let n_elem_off = first + ng * 8;
-                let n_byte_off = n_elem_off * elem;
-                if b_mn_major && tf32 {
-                    for (reg, dk) in [("%r_b0", 0), ("%r_b1", 4)] {
-                        body.extend([
-                            format!("add.u32 %r_row_ld, %r_col_lane, {};", k_elem_off + dk),
-                            format!("add.u32 %r_col_ld, %r_group, {n_elem_off};"),
-                            format!("mul.lo.u32 %r_col_ld, %r_col_ld, {elem};"),
-                        ]);
-                        b_layout.emit_place(body, ("%r_ld_b", b_base_reg), ("%r_row_ld", "%r_col_ld", "%r_atom"));
-                        body.push(format!("ld.shared.b32 {reg}, [%r_ld_b];"));
-                    }
-                } else if b_mn_major {
-                    // MN-major B[k_dim, n_cols]: ldmatrix.x2.trans rows = k + (lane & 15), col = ng * 16B.
-                    body.push(format!("add.u32 %r_row_ld, %r_lm_b_krow, {k_elem_off};"));
-                    emit_smem_ld_addr(
-                        body,
-                        "%r_ld_b",
-                        b_base_reg,
-                        "%r_row_ld",
-                        "%r_zero",
-                        b_tile_rows,
-                        b_row_bytes,
-                        b_atom_bytes,
-                        n_byte_off,
-                        uses_tma,
-                        b_swizzle,
-                        "%r_swz",
-                    );
-                } else {
-                    // K-major B[n_cols, k_dim]
-                    body.push(format!("add.u32 %r_row_ld, %r_lm_n_row, {n_elem_off};"));
-                    emit_smem_ld_addr(
-                        body,
-                        "%r_ld_b",
-                        b_base_reg,
-                        "%r_row_ld",
-                        "%r_lm_bcol",
-                        b_tile_rows,
-                        b_row_bytes,
-                        b_atom_bytes,
-                        k_byte_off,
-                        uses_tma,
-                        b_swizzle,
-                        "%r_swz",
-                    );
-                }
-                if !(b_mn_major && tf32) {
-                    body.push(format!("{ld_b} {{%r_b0, %r_b1}}, [%r_ld_b];"));
-                }
-                let r0 = ng * 4;
-                let acc_quad = format!(
-                    "{{{acc_prefix}{r0}, {acc_prefix}{}, {acc_prefix}{}, {acc_prefix}{}}}",
-                    r0 + 1,
-                    r0 + 2,
-                    r0 + 3
-                );
-                match pass {
-                    Products::Whole => body.push(dtype.mma_sync_instruction(
-                        &acc_quad,
-                        "{%r_a0, %r_a1, %r_a2, %r_a3}",
-                        "{%r_b0, %r_b1}",
-                        &acc_quad,
-                        "%r_zero",
-                        "%r_zero",
-                    )),
-                    Products::Small => {
-                        emit_tf32_leading(body, &["%r_b0", "%r_b1"], "%r_sb");
-                        emit_small_products(body, dtype, &acc_quad);
-                    }
-                    Products::Large => {
-                        emit_tf32_split(body, &["%r_b0", "%r_b1"], "%r_sb");
-                        emit_large_products(body, dtype, &acc_quad);
-                    }
-                }
+            let r0 = ng * 4;
+            let acc_quad = format!(
+                "{{{acc_prefix}{r0}, {acc_prefix}{}, {acc_prefix}{}, {acc_prefix}{}}}",
+                r0 + 1,
+                r0 + 2,
+                r0 + 3
+            );
+            if split {
+                emit_tf32_split(body, &["%r_b0", "%r_b1"], "%r_sb");
+                emit_split_products(body, dtype, (&acc_quad, &acc_quad));
+            } else {
+                body.push(dtype.mma_sync_instruction(
+                    &acc_quad,
+                    "{%r_a0, %r_a1, %r_a2, %r_a3}",
+                    "{%r_b0, %r_b1}",
+                    &acc_quad,
+                    "%r_zero",
+                    "%r_zero",
+                ));
             }
         }
     }

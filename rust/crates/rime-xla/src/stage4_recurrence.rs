@@ -326,6 +326,9 @@ pub struct Stage4RecurrencePlan {
     /// A forked chunked plan's table of memories (`slots_given`, `slots_held`, `ChunkRecurrenceBwdSpec::slots`):
     /// the states' walk and its gradient's; none elsewhere.
     pub slots: ChunkSlots,
+    /// The linear rule's states launch's write gate (`has_write_gate`, `ChunkRecurrenceBwdSpec::gated`); false
+    /// elsewhere.
+    pub gated: bool,
     pub max_smem_bytes: u32,
     pub sm_count: u32,
     pub staged: Option<StagedStepExtra>,
@@ -475,13 +478,15 @@ impl Stage4RecurrencePlan {
             | Stage4RecurrenceKind::ChunkFwdH
             | Stage4RecurrenceKind::ChunkFwdO
             | Stage4RecurrenceKind::ChunkWuBwd => {
-                // The state's entering and final values are the states launch's alone.
+                // The state's entering and final values are the states launch's alone, as are the linear rule
+                // (`delta_rule` false) and its write gate (`gated`).
                 let states = matches!(self.kind, Stage4RecurrenceKind::ChunkFwdH);
                 if self.num_heads == 0
                     || self.key_heads == 0
                     || !self.num_heads.is_multiple_of(self.key_heads)
                     || self.key_dim == 0
-                    || !self.delta_rule
+                    || (!states && !self.delta_rule)
+                    || (self.gated && (!states || self.delta_rule))
                     || self.conv_width != 0
                     || self.has_skip
                     || self.has_silu
@@ -728,6 +733,7 @@ impl Stage4RecurrencePlan {
                     requested_chunks: self.chunks,
                     reads: self.reads,
                     slots: self.slots,
+                    gated: self.gated,
                     req,
                 })
             }
@@ -739,6 +745,7 @@ impl Stage4RecurrencePlan {
                     requested_chunks: self.chunks,
                     reads: self.reads,
                     slots: self.slots,
+                    gated: self.gated,
                     req,
                 })
             }
@@ -753,6 +760,7 @@ impl Stage4RecurrencePlan {
                     requested_chunks: self.chunks,
                     reads: self.reads,
                     slots: self.slots,
+                    gated: self.gated,
                     req,
                 };
                 Stage4RecurrenceSpec::ChunkFwd(self.kind, chunked)
@@ -854,6 +862,7 @@ impl Stage4RecurrencePlan {
             out.push(u8::from(self.reads));
             out.extend_from_slice(&self.slots.given.to_le_bytes());
             out.extend_from_slice(&self.slots.held.to_le_bytes());
+            out.push(u8::from(self.gated));
         } else if matches!(self.kind, Stage4RecurrenceKind::RecurrentStepStaged) {
             let st = self.staged.ok_or_else(|| {
                 XlaError::Wire("RecurrentStepStaged missing staged metadata".into())
@@ -1031,6 +1040,7 @@ impl Stage4RecurrencePlan {
         } else {
             ChunkSlots::NONE
         };
+        let gated = kind.chunked() && cur.read_u8()? != 0;
         let conv = if matches!(kind, Stage4RecurrenceKind::DepthwiseConv1dFwd | Stage4RecurrenceKind::DepthwiseConv1dBwd)
             && cur.remaining() > 0
         {
@@ -1097,6 +1107,7 @@ impl Stage4RecurrencePlan {
             chunks,
             reads,
             slots,
+            gated,
             max_smem_bytes,
             sm_count,
             staged,
@@ -1251,6 +1262,7 @@ fn build_recurrence_plan(
                 chunks: 0,
                 reads: false,
                 slots: ChunkSlots::NONE,
+                gated: false,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1476,6 +1488,7 @@ fn build_recurrence_plan(
                 chunks: 0,
                 reads: false,
                 slots: ChunkSlots::NONE,
+                gated: false,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: Some(StagedStepExtra {
@@ -1581,6 +1594,7 @@ fn build_recurrence_plan(
                 chunks,
                 reads: false,
                 slots,
+                gated: false,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1591,10 +1605,14 @@ fn build_recurrence_plan(
         | Stage4RecurrenceKind::ChunkFwdH
         | Stage4RecurrenceKind::ChunkFwdO
         | Stage4RecurrenceKind::ChunkWuBwd => {
+            // The states' launch of the delta rule (its WY form's `W` beside its keys) or the linear rule's (its
+            // values as they come, `delta_rule` false); every other chunked launch the delta rule's.
+            let delta_rule = !attrs.declares("delta_rule") || attrs.take_bool("delta_rule", true)?;
             // The operand whose last dimension is the values': `V` (the WY form's and its backward's), `U` (the
-            // states') or `V_new` (the output's).
+            // states', after `W` under the delta rule) or `V_new` (the output's).
             let values = match kind {
-                Stage4RecurrenceKind::ChunkFwdH | Stage4RecurrenceKind::ChunkFwdO => 2,
+                Stage4RecurrenceKind::ChunkFwdH => 1 + usize::from(delta_rule),
+                Stage4RecurrenceKind::ChunkFwdO => 2,
                 _ => 1,
             };
             if req.operands.len() <= values
@@ -1621,6 +1639,8 @@ fn build_recurrence_plan(
             // The WY launch's and its backward's reads of their own; the states' and outputs' launches read `W`.
             let reads = attrs.declares("has_reads") && attrs.take_bool("has_reads", false)?;
             let slots = slots_of(&mut attrs)?;
+            // The linear rule's states launch's write gate, its operand after `U`.
+            let gated = attrs.declares("has_write_gate") && attrs.take_bool("has_write_gate", false)?;
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
@@ -1644,7 +1664,7 @@ fn build_recurrence_plan(
                 kind,
                 io_dtype,
                 decay,
-                delta_rule: true,
+                delta_rule,
                 batch,
                 seq_len,
                 num_heads,
@@ -1665,6 +1685,7 @@ fn build_recurrence_plan(
                 chunks,
                 reads,
                 slots,
+                gated,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1766,6 +1787,7 @@ fn build_recurrence_plan(
                 chunks: 0,
                 reads: false,
                 slots: ChunkSlots::NONE,
+                gated: false,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1885,6 +1907,7 @@ fn build_recurrence_plan(
                 chunks: 0,
                 reads: false,
                 slots: ChunkSlots::NONE,
+                gated: false,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -2876,7 +2899,9 @@ mod tests {
     /// batch rows of two value heads reading one key head, 128-wide keys and values over 100 tokens, a chunk and a
     /// tail of 36, a head's decay), its operands as the layer holds them (`[B, T, H, D]`), its plan round-tripped and
     /// compiled to its own kernel; the states launch's entering and final states each where stated, and the WY
-    /// launch and its backward reading reads of their own beside, the states' launch refusing them.
+    /// launch and its backward reading reads of their own beside, the states' launch refusing them. The linear
+    /// rule's states launch (`delta_rule` false: no `W`, no `V_new`) alike, with its write gate after `U` and
+    /// without.
     #[test]
     fn the_delta_rules_chunked_forward_and_wy_backward_plan_and_compile() {
         let b300 = b300_target(232_448);
@@ -2937,5 +2962,24 @@ mod tests {
         let h = read(COMPOSITE_RECURRENCE_CHUNK_H, vec![keys(), tokens(d), tokens(d), gates(), state()],
                      vec![chunks(), tokens(d), state()], true, true);
         assert!(!matches!(plan_region(&h).unwrap(), PlanOutcome::Accepted(_)), "the states' launch reads `W` alone");
+        for gated in [false, true] {
+            let gate = if gated { vec![gates()] } else { vec![] };
+            let operands = [vec![keys(), tokens(d)], gate, vec![gates(), state()]].concat();
+            let mut linear = request(COMPOSITE_RECURRENCE_CHUNK_H, operands, vec![chunks(), state()], true);
+            linear.attrs.push(("delta_rule".into(), AttrValue::Bool(false)));
+            if gated {
+                linear.attrs.push(("has_write_gate".into(), AttrValue::Bool(true)));
+            }
+            let PlanOutcome::Accepted(plan) = plan_region(&linear).unwrap() else {
+                panic!("the linear rule's states launch (gated {gated}) must be accepted");
+            };
+            let decoded = Stage4RecurrencePlan::decode(&plan.backend_config).unwrap();
+            assert_eq!(decoded.encode().unwrap(), plan.backend_config);
+            assert!(!decoded.delta_rule && decoded.gated == gated);
+            let compiled = compile_planned(&linear, &plan);
+            let form = if gated { "_lin_g_c" } else { "_lin_c" };
+            assert!(compiled.entry_symbol.starts_with("rime_rec_cfwd_h_") && compiled.entry_symbol.contains(form),
+                    "{}", compiled.entry_symbol);
+        }
     }
 }
