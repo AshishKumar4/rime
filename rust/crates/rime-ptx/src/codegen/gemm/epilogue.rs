@@ -16,7 +16,7 @@ use crate::codegen::gemm::plan::{
 use crate::codegen::gemm::grouped::emit_scattered_row;
 use crate::codegen::gemm::hooked::{Element, Hooked};
 use crate::codegen::gemm::staging::at;
-use crate::codegen::ir::{MmaDType, PtxParam, SwizzleMode};
+use crate::codegen::ir::{MmaDType, PtxParam, PtxRegDecl, PtxType, SwizzleMode};
 use crate::codegen::legalize::{
     IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, NvidiaTargetFacts,
     legalize_nvidia_request_with_facts,
@@ -1097,8 +1097,21 @@ pub(crate) fn emit_resolve_tile_row(
     }
 }
 
+/// How a staged tile's rows lie in shared memory (`emit_stage_rowmajor_tile_to_smem`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageLayout {
+    /// Each row whole after the last.
+    Rows,
+    /// The tensor cores' core matrices: 8 rows of 16 bytes together (LBO 128, SBO eight rows).
+    CoreMatrix,
+    /// Each row whole after the last, its 16-byte pieces swizzled by its row (piece `p` of row `r` at piece
+    /// `p ^ (r & mask)`): the same piece of eight rows in eight distinct banks where a row holds eight pieces or
+    /// more, as `ldmatrix.trans` reads an N-minor B (`NMinorB`).
+    Swizzled { mask: u32 },
+}
+
 /// Copies the row-major tile `[tile_rows, tile_k]` from global memory to `[sbase + smem_off .. +total_bytes]` in shared
-/// memory, zeros where a row or its columns end.
+/// memory as `layout` lays its rows, zeros where a row or its columns end.
 ///
 /// The threads copy pieces of 16 bytes with `cp.async.cg` where every piece starts at a multiple of 16 bytes: the operand
 /// at `gptr` does, and its rows of `k_bytes` lie a multiple of 16 bytes apart. Otherwise they load and store one element
@@ -1117,7 +1130,7 @@ pub fn emit_stage_rowmajor_tile_to_smem(
     k_bytes: &str,
     k_off: &str,
     row_src: TileRowSource<'_>,
-    core_matrix_layout: bool,
+    layout: StageLayout,
     tag: &str,
 ) {
     let (elem_bytes, ty, elem, zero) = match dtype {
@@ -1153,7 +1166,18 @@ pub fn emit_stage_rowmajor_tile_to_smem(
             body.push(format!("@!%p_v bra L_{path}_{tag}_{v};"));
             body.push(format!("div.u32 %r_lr, %r_off, {row_bytes};"));
             body.push(format!("rem.u32 %r_lc, %r_off, {row_bytes};"));
-            if core_matrix_layout {
+            if let StageLayout::Swizzled { mask } = layout {
+                // A row's pieces swizzled by its row (`StageLayout::Swizzled`): `off` with its piece's low bits
+                // flipped by the row's, the row still whole after the last.
+                body.push(format!("and.b32 %r_dst, %r_lr, {mask};"));
+                body.push("shl.b32 %r_dst, %r_dst, 4;".into());
+                body.push("xor.b32 %r_dst, %r_dst, %r_off;".into());
+                body.push(format!("add.u32 %r_dst, {sbase}, %r_dst;"));
+                if smem_off > 0 {
+                    body.push(format!("add.u32 %r_dst, %r_dst, {smem_off};"));
+                }
+            }
+            if layout == StageLayout::CoreMatrix {
                 // Core matrix (8 rows x 16B = 128B, LBO = 128, SBO = 8 * row_bytes).
                 body.push("shr.u32 %r_dst, %r_lr, 3;".into());
                 body.push(format!("mul.lo.u32 %r_dst, %r_dst, {};", 8 * row_bytes));
@@ -1173,7 +1197,7 @@ pub fn emit_stage_rowmajor_tile_to_smem(
             body.push(format!("add.u32 %r_lc, %r_lc, {k_off};"));
             body.push(format!("setp.lt.u32 %p_k_in, %r_lc, {k_bytes};"));
             emit_resolve_tile_row(body, row_src, "%r_lr", &format!("L_{path}R_{tag}_{v}"));
-            if !core_matrix_layout {
+            if layout == StageLayout::Rows {
                 if smem_off == 0 {
                     body.push(format!("add.u32 %r_dst, {sbase}, %r_off;"));
                 } else {
@@ -1202,6 +1226,107 @@ pub fn emit_stage_rowmajor_tile_to_smem(
         }
     }
     body.push(format!("L_STG_DONE_{tag}:"));
+}
+
+/// An N-minor B as an `mma.sync` stage holds it (`B[K, N]`, a 16-bit element's): the tile's `[tile_k, tile_n]` rows
+/// as they lie, each copied by `cp.async` (`emit_stage_rowmajor_tile_to_smem`, `StageLayout::Swizzled`), and
+/// each fragment read across its rows by `ldmatrix.trans`. Copied through a transpose element by element, a step
+/// waited for every load of its tile in turn and read each a row of N apart (an A100's 64-row decode products 50
+/// times slower than its tensor cores, row 20047).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NMinorB {
+    /// The tile's columns, a row of the stage.
+    pub(crate) tile_n: u32,
+    /// A warp's columns of the tile.
+    pub(crate) warp_n: u32,
+}
+
+impl NMinorB {
+    /// The stage for a tile of `tile_n` columns, `warp_n` a warp's, of `dtype`: one where `ldmatrix.trans` reads its
+    /// 16-bit elements, every column a warp reads in its own whole pieces.
+    pub(crate) fn of(dtype: MmaDType, tile_n: u32, warp_n: u32) -> Option<Self> {
+        (matches!(dtype, MmaDType::Bf16 | MmaDType::F16) && warp_n % 8 == 0).then_some(Self { tile_n, warp_n })
+    }
+
+    const fn row_bytes(self) -> u32 {
+        self.tile_n * 2
+    }
+
+    /// The row bits a piece is swizzled by: the largest of eight a row's pieces hold whole runs of.
+    const fn mask(self) -> u32 {
+        let pieces = self.row_bytes() / 16;
+        let run = pieces & pieces.wrapping_neg();
+        (if run > 8 { 8 } else { run }) - 1
+    }
+
+    /// Registers the stage uses beside the kernel's.
+    pub(crate) fn registers() -> PtxRegDecl {
+        PtxRegDecl::named(PtxType::U32, &["%r_nb_row", "%r_nb_col", "%r_nb_lk", "%r_nb_lx", "%r_nb_wp", "%r_nb_p"])
+    }
+
+    /// Copies steps `[k_start, k_start + tile_k)` of the tile at column `col` of B at `gptr` (`n` columns a row,
+    /// `k` rows) to byte `smem_off` of the stage at `sbase`, zeros past either.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_copy(
+        self,
+        body: &mut Vec<String>,
+        dtype: MmaDType,
+        tile_k: u32,
+        threads: u32,
+        (sbase, smem_off): (&str, u32),
+        gptr: &str,
+        (n, col): (&str, &str),
+        (k, k_start): (&str, &str),
+        tag: &str,
+    ) {
+        body.push(format!("shl.b32 %r_nb_row, {n}, 1;"));
+        body.push(format!("shl.b32 %r_nb_col, {col}, 1;"));
+        emit_stage_rowmajor_tile_to_smem(
+            body,
+            dtype,
+            tile_k,
+            self.tile_n,
+            threads,
+            sbase,
+            smem_off,
+            gptr,
+            "%r_nb_row",
+            "%r_nb_col",
+            TileRowSource::Direct { base_row: k_start, row_lim: k },
+            StageLayout::Swizzled { mask: self.mask() },
+            tag,
+        );
+    }
+
+    /// Each thread's place in the fragments it reads, once `warp_col` holds its warp's index along N: its row of the
+    /// sixteen an `ldmatrix.trans` reads, that row's swizzle and its warp's first piece.
+    pub(crate) fn emit_lanes(self, body: &mut Vec<String>, warp_col: &str) {
+        body.push("and.b32 %r_nb_lk, %r_tid, 15;".into());
+        body.push(format!("and.b32 %r_nb_lx, %r_nb_lk, {};", self.mask()));
+        body.push(format!("mul.lo.u32 %r_nb_lk, %r_nb_lk, {};", self.row_bytes()));
+        body.push(format!("mul.lo.u32 %r_nb_wp, {warp_col}, {};", self.warp_n / 8));
+    }
+
+    /// Loads the B fragment (`regs`, an `m16n8k16`'s two) of steps `[16 ks, 16 ks + 16)` and the warp's columns
+    /// `[8 ni, 8 ni + 8)` from the stage at byte `b_off` of `sbase`.
+    pub(crate) fn emit_fragment(
+        self,
+        body: &mut Vec<String>,
+        (sbase, b_off): (&str, u32),
+        (ks, ni): (u32, u32),
+        regs: [&str; 2],
+    ) {
+        body.push(format!("add.u32 %r_nb_p, %r_nb_wp, {ni};"));
+        body.push("xor.b32 %r_nb_p, %r_nb_p, %r_nb_lx;".into());
+        body.push("shl.b32 %r_nb_p, %r_nb_p, 4;".into());
+        body.push("add.u32 %r_nb_p, %r_nb_p, %r_nb_lk;".into());
+        let at = b_off + ks * 16 * self.row_bytes();
+        if at > 0 {
+            body.push(format!("add.u32 %r_nb_p, %r_nb_p, {at};"));
+        }
+        body.push(format!("add.u32 %r_nb_p, %r_nb_p, {sbase};"));
+        body.push(format!("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {{{},{}}}, [%r_nb_p];", regs[0], regs[1]));
+    }
 }
 
 /// Cooperatively transposes a `[tile_k, tile_n]` slice of N-minor global `B[K, N]` into K-major

@@ -23,7 +23,7 @@ use crate::codegen::gemm::epilogue::{
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_load_block_scale_word, emit_load_epilogue_scales, emit_planar_snake_coords,
     emit_quadlane_block_quantize_store, emit_stage_kn_b_tile_to_smem,
-    emit_stage_rowmajor_tile_to_smem, emit_tma_kn_b_atoms,
+    NMinorB, StageLayout, emit_stage_rowmajor_tile_to_smem, emit_tma_kn_b_atoms,
     format_hopper_wgmma_ss_inst_major, legalize_gemm_isa_request, validate_gemm_round_pre_act,
 };
 use crate::codegen::gemm::plan::{
@@ -1357,6 +1357,10 @@ fn build_stage4_mma_sync(
     let warp_m_bytes = warp_m * atom_bytes;
     let warp_n_bytes = warp_n * atom_bytes;
     let is_swiglu = req.epilogue.is_gated_packed();
+    // An N-minor B whose stage `ldmatrix.trans` reads as it lies (`NMinorB`): copied row by row, not transposed.
+    let n_minor = (spec.b_kn && !uses_tma && !is_swiglu && b_read.is_none())
+        .then(|| NMinorB::of(req.dtype, plan.tile_n, warp_n))
+        .flatten();
     let has_step_scales = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
     let is_mxfp8 = matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8);
     let is_block_scaled_in = matches!(
@@ -1480,6 +1484,9 @@ fn build_stage4_mma_sync(
     body.push("and.b32 %r_wni, %r_w, 1;".into());
     body.push(format!("mul.lo.u32 %r_wm, %r_wmi, {warp_m_bytes};"));
     body.push(format!("mul.lo.u32 %r_wn, %r_wni, {warp_n_bytes};"));
+    if let Some(n_minor) = n_minor {
+        n_minor.emit_lanes(&mut body, "%r_wni");
+    }
     body.push("and.b32 %r_l0, %r_tid, 15;".into());
     body.push("and.b32 %r_l1, %r_tid, 16;".into());
     body.push(format!("mad.lo.u32 %r_la, %r_l0, {atom_bytes}, %r_l1;"));
@@ -1590,16 +1597,20 @@ fn build_stage4_mma_sync(
                             }
                             body.push(format!("add.u32 %r_aaddr, %r_aaddr, {sbase};"));
                             body.push("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_fa0,%r_fa1,%r_fa2,%r_fa3}, [%r_aaddr];".into());
-                            let b_in_atom = ni * 8 * atom_bytes + sub_off;
-                            body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
-                            if b_in_atom > 0 {
-                                body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
+                            if let Some(n_minor) = n_minor {
+                                n_minor.emit_fragment(body, (sbase, a_region), (ks, ni), ["%r_fb0", "%r_fb1"]);
+                            } else {
+                                let b_in_atom = ni * 8 * atom_bytes + sub_off;
+                                body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
+                                if b_in_atom > 0 {
+                                    body.push(format!("add.u32 %r_baddr, %r_baddr, {b_in_atom};"));
+                                }
+                                emit_tma_swizzle(body, "%r_baddr", "%r_swz", swizzle);
+                                let b_base_off = a_region + b_blk_off;
+                                body.push(format!("add.u32 %r_baddr, %r_baddr, {b_base_off};"));
+                                body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
+                                body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
                             }
-                            emit_tma_swizzle(body, "%r_baddr", "%r_swz", swizzle);
-                            let b_base_off = a_region + b_blk_off;
-                            body.push(format!("add.u32 %r_baddr, %r_baddr, {b_base_off};"));
-                            body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
-                            body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
                             body.push(req.dtype.mma_sync_instruction(
                                 "{%f_p0,%f_p1,%f_p2,%f_p3}",
                                 "{%r_fa0,%r_fa1,%r_fa2,%r_fa3}",
@@ -1746,7 +1757,9 @@ fn build_stage4_mma_sync(
                                     &format!("sb_{ks}_{mi}_{ni}"),
                                 );
                             }
-                            if let (Some(read), Some(tile)) = (b_read, b_tile) {
+                            if let Some(n_minor) = n_minor {
+                                n_minor.emit_fragment(body, (sbase, a_region), (ks, ni), ["%r_fb0", "%r_fb1"]);
+                            } else if let (Some(read), Some(tile)) = (b_read, b_tile) {
                                 body.push(format!("mad.lo.u32 %r_fr_first, %r_wni, {warp_n}, {};", ni * 8));
                                 emit_read_fragment(
                                     body, read, tile, req.dtype, Fragment::B, (sbase, "%r_fr_first"), ks * mk,
@@ -1822,11 +1835,17 @@ fn build_stage4_mma_sync(
                         "%r_kbytes",
                         "%r_koff",
                         a_row_src,
-                        false,
+                        StageLayout::Rows,
                         &format!("MA_{itag}"),
                     );
                 }
-                if spec.b_kn {
+                if let Some(n_minor) = n_minor {
+                    body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {};", plan.tile_k));
+                    n_minor.emit_copy(
+                        body, req.dtype, plan.tile_k, plan.threads_per_block, (psbase, a_region), "%rd_b",
+                        ("%r_N", "%r_bcol"), ("%r_K", "%r_kcoord"), &format!("MB_{itag}"),
+                    );
+                } else if spec.b_kn {
                     body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {};", plan.tile_k));
                     emit_stage_kn_b_tile_to_smem(
                         body,
@@ -1863,7 +1882,7 @@ fn build_stage4_mma_sync(
                         "%r_kbytes",
                         "%r_koff",
                         b_row_src,
-                        false,
+                        StageLayout::Rows,
                         &format!("MB_{itag}"),
                     );
                 }
@@ -2183,6 +2202,9 @@ fn build_stage4_mma_sync(
     ];
     if a_read.is_some() || b_read.is_some() {
         reg_decls = with_tile_read_registers(reg_decls);
+    }
+    if n_minor.is_some() {
+        reg_decls.push(NMinorB::registers());
     }
 
     PtxKernel {

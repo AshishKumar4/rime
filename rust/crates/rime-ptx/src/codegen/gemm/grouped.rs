@@ -31,7 +31,7 @@ use crate::codegen::gemm::epilogue::{
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32, emit_epilogue_load_f32,
     emit_epilogue_store_f32, emit_gmm_unrouted_tail_fill, emit_load_block_scale_word, emit_load_epilogue_scales,
     emit_planar_snake_coords, emit_resolve_tile_row, emit_stage_kn_b_tile_to_smem,
-    emit_stage_rowmajor_tile_to_smem, emit_tma_kn_b_atoms, epilogue_side_elem_bytes,
+    NMinorB, StageLayout, emit_stage_rowmajor_tile_to_smem, emit_tma_kn_b_atoms, epilogue_side_elem_bytes,
     format_hopper_wgmma_ss_inst, format_hopper_wgmma_ss_inst_major, legalize_gemm_isa_request,
     validate_gemm_round_pre_act,
 };
@@ -1119,7 +1119,7 @@ fn build_gmm_hopper(
                     gather_ptr: "%rd_gath",
                     m_src: "%r_M_src",
                 },
-                true,
+                StageLayout::CoreMatrix,
                 "HGA",
             );
         };
@@ -1542,6 +1542,10 @@ fn build_gmm_mma_sync(
     let has_step_scales = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
     let a_uses_tma = plan.uses_tma && !has_gather;
     let w_uses_tma = plan.b_uses_tma;
+    // An N-minor B whose stage `ldmatrix.trans` reads as it lies (`NMinorB`): copied row by row, not transposed.
+    let n_minor = (spec.b_kn && !w_uses_tma && !is_gated && b_read.is_none())
+        .then(|| NMinorB::of(req.dtype, plan.tile_n, (plan.tile_n / 2).max(8)))
+        .flatten();
     // A warpgroup of its own copies the operands with `cp.async` (`plan::copies_beside`), streaming a CTA's tiles
     // through the ring without draining it between them; the other multiplies.
     let ws_cp = !w_uses_tma && plan.threads_per_block == 256;
@@ -1735,6 +1739,9 @@ fn build_gmm_mma_sync(
     body.push("and.b32 %r_wni, %r_w, 1;".into());
     body.push(format!("mul.lo.u32 %r_wm, %r_wmi, {warp_m_bytes};"));
     body.push(format!("mul.lo.u32 %r_wn, %r_wni, {warp_n_bytes};"));
+    if let Some(n_minor) = n_minor {
+        n_minor.emit_lanes(&mut body, "%r_wni");
+    }
     body.push("and.b32 %r_l0, %r_tid, 15;".into());
     body.push("and.b32 %r_l1, %r_tid, 16;".into());
     body.push(format!("mad.lo.u32 %r_la, %r_l0, {atom_bytes_a}, %r_l1;"));
@@ -1954,7 +1961,9 @@ fn build_gmm_mma_sync(
                                 &format!("gsb_{ks}_{mi}_{ni}"),
                             );
                         }
-                        if let (Some(read), Some(tile)) = (b_read, b_tile) {
+                        if let Some(n_minor) = n_minor {
+                            n_minor.emit_fragment(body, (sbase, a_region), (ks, ni), ["%r_fb0", "%r_fb1"]);
+                        } else if let (Some(read), Some(tile)) = (b_read, b_tile) {
                             body.push(format!("mad.lo.u32 %r_fr_first, %r_wni, {warp_n}, {};", ni * 8));
                             emit_read_fragment(
                                 body, read, tile, req.dtype, Fragment::B, (sbase, "%r_fr_first"), ks * mk,
@@ -2025,11 +2034,17 @@ fn build_gmm_mma_sync(
                 "%r_kbytes",
                 "%r_koff",
                 a_row_src,
-                false,
+                StageLayout::Rows,
                 &format!("GA_{itag}"),
             );
         }
-        if spec.b_kn {
+        if let Some(n_minor) = n_minor {
+            body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {tile_k};"));
+            n_minor.emit_copy(
+                body, req.dtype, tile_k, copy_threads, (psbase, a_region), "%rd_wg", ("%r_N", "%r_bcol"),
+                ("%r_K", "%r_kcoord"), &format!("GB_{itag}"),
+            );
+        } else if spec.b_kn {
             body.push(format!("mul.lo.u32 %r_kcoord, {pk}, {tile_k};"));
             emit_stage_kn_b_tile_to_smem(
                 body,
@@ -2066,7 +2081,7 @@ fn build_gmm_mma_sync(
                 "%r_kbytes",
                 "%r_koff",
                 b_row_src,
-                false,
+                StageLayout::Rows,
                 &format!("GB_{itag}"),
             );
         }
@@ -2390,7 +2405,7 @@ fn build_gmm_mma_sync(
                         gather_ptr: "%rd_gath",
                         m_src: "%r_M_src",
                     },
-                    false,
+                    StageLayout::Rows,
                     "GMA",
                 );
             };
@@ -2484,6 +2499,9 @@ fn build_gmm_mma_sync(
     }
     if a_read.is_some() || b_read.is_some() {
         reg_decls = with_tile_read_registers(reg_decls);
+    }
+    if n_minor.is_some() {
+        reg_decls.push(NMinorB::registers());
     }
 
     PtxKernel {
@@ -2782,7 +2800,7 @@ fn build_gmm_weight_only_mxfp8(
                 "%r_kbytes",
                 "%r_koff",
                 a_src,
-                false,
+                StageLayout::Rows,
                 &format!("WMA_{itag}"),
             );
             // 2. Stage `W_codes[tile_n, tile_k]` (`F8E4M3`) via 16B `cp.async.cg`.
@@ -2804,7 +2822,7 @@ fn build_gmm_weight_only_mxfp8(
                 "%r_K",
                 "%r_koff",
                 b_src,
-                false,
+                StageLayout::Rows,
                 &format!("WMW_{itag}"),
             );
             // 3. Stage `W_scales[tile_n, tile_k / 32]` (`<= 128 B`, 1 byte/thread!).

@@ -25,7 +25,7 @@ use crate::codegen::prefetch::{
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
     PlannedGemmKernel, TileRowSource, emit_epilogue_elem_f32, emit_epilogue_load_f32,
-    emit_epilogue_store_f32, emit_stage_rowmajor_tile_to_smem, epilogue_side_elem_bytes,
+    emit_epilogue_store_f32, StageLayout, emit_stage_rowmajor_tile_to_smem, epilogue_side_elem_bytes,
     format_hopper_wgmma_ss_inst, legalize_gemm_isa_request,
 };
 use crate::codegen::gemm::plan::{
@@ -957,12 +957,12 @@ fn build_syrk_mma_sync(
             emit_stage_rowmajor_tile_to_smem(
                 body, spec.dtype, tile, tile_k, plan.threads_per_block, "%r_sbase", 0, "%rd_a",
                 "%r_kbytes", "%r_koff",
-                TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_M" }, false, &format!("SYA_{suffix}"),
+                TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_M" }, StageLayout::Rows, &format!("SYA_{suffix}"),
             );
             emit_stage_rowmajor_tile_to_smem(
                 body, spec.dtype, tile, tile_k, plan.threads_per_block, "%r_sbase", a_bytes, "%rd_a",
                 "%r_kbytes", "%r_koff",
-                TileRowSource::Direct { base_row: "%r_bcol", row_lim: "%r_M" }, false, &format!("SYB_{suffix}"),
+                TileRowSource::Direct { base_row: "%r_bcol", row_lim: "%r_M" }, StageLayout::Rows, &format!("SYB_{suffix}"),
             );
         }
     };
@@ -2051,7 +2051,7 @@ fn build_chained_mma_sync(
             emit_stage_rowmajor_tile_to_smem(
                 body, spec.dtype, tile_m, tile_k, plan.threads_per_block, "%r_sbase", 0, "%rd_x",
                 "%r_kbytes", "%r_koff",
-                TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_M" }, false, &format!("CHX_{suffix}"),
+                TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_M" }, StageLayout::Rows, &format!("CHX_{suffix}"),
             );
             for p in 0..p_cnt {
                 let w_off = a_bytes + (p as u32) * b_bytes;
@@ -2059,7 +2059,7 @@ fn build_chained_mma_sync(
                     body, spec.dtype, tile_n, tile_k, plan.threads_per_block, "%r_sbase", w_off,
                     &format!("%rd_w{p}"), "%r_kbytes", "%r_koff",
                     TileRowSource::Direct { base_row: "%r_bcol", row_lim: &format!("%r_N{p}") },
-                    false, &format!("CHW{p}_{suffix}"),
+                    StageLayout::Rows, &format!("CHW{p}_{suffix}"),
                 );
             }
         }
@@ -3177,12 +3177,12 @@ fn build_batched_mma_sync(
             emit_stage_rowmajor_tile_to_smem(
                 body, spec.dtype, tile_m, tile_k, plan.threads_per_block, "%r_sbase", 0, "%rd_a",
                 "%r_kbytes", "%r_koff",
-                TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_M" }, false, &format!("BGA_{suffix}"),
+                TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_M" }, StageLayout::Rows, &format!("BGA_{suffix}"),
             );
             emit_stage_rowmajor_tile_to_smem(
                 body, spec.dtype, tile_n, tile_k, plan.threads_per_block, "%r_sbase", a_bytes, "%rd_b",
                 "%r_kbytes", "%r_koff",
-                TileRowSource::Direct { base_row: "%r_bcol", row_lim: "%r_N" }, false, &format!("BGB_{suffix}"),
+                TileRowSource::Direct { base_row: "%r_bcol", row_lim: "%r_N" }, StageLayout::Rows, &format!("BGB_{suffix}"),
             );
         }
     };
