@@ -453,6 +453,7 @@ macro_rules! attention_attrs {
             opt_str_none("initial", &["carried", "carried_values"]),
             opt_str("values", "value", &["value", "key"]),
             opt_bool("accurate", false),
+            opt_str("precision", "default", &["default", "highest"]),
             opt_str("grads", "all", &["all", "dq"]),
             opt_str_none("bias", &["key", "dense", "separable", "band"]),
             opt_bool("bias_grads", false),
@@ -530,6 +531,7 @@ const ATTENTION_DECODE_MERGE_ATTRS: &[AttrSpec] = &[
     opt_str_none("gate", &["sigmoid", "silu", "softplus", "softplus2"]),
     opt_f64_none("output_scale"),
     opt_bool("accurate", false),
+    opt_str("precision", "default", &["default", "highest"]),
     opt_bool("uses_pdl", false),
 ];
 
@@ -543,6 +545,7 @@ const QSA_ATTENTION_ATTRS: &[AttrSpec] = &[
     opt_bool("has_doc_ids", false),
     opt_u32("requested_block_kv", 0),
     opt_bool("accurate", false),
+    opt_str("precision", "default", &["default", "highest"]),
     opt_bool("uses_pdl", false),
 ];
 
@@ -571,6 +574,9 @@ macro_rules! gemm_attrs {
             opt_u32("requested_tile_k", 0),
             opt_u32("requested_stages", 0),
             opt_str("b_layout", "nk", &["nk", "kn"]),
+            // B in parts side by side, each its own operand after A (`Stage4GemmPlan::b_parts`); a kernel
+            // gradient's one (any other refused, `validate_kind_fields`).
+            opt_u32("b_parts", 1),
             opt_bool("has_a_tensor_scale", false),
             opt_bool("has_b_tensor_scale", false),
             opt_bool("has_b_column_scales", false),

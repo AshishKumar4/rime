@@ -111,7 +111,8 @@ struct AttentionShape {
 /// keys' leading `value_dim` columns), `accurate`, `grads` (`"dq"`), `bias` (`"key"`, `"dense"`, `"separable"`,
 /// `"band"`) with `bias_grads`, `fill` (the hidden keys' logit), `dropout` (its rate, in `[0, 1)`) with
 /// `drop_queries` and `drop_keys` (whether the call passes the places of its queries and keys), and a quantized
-/// forward's `query_scales`, `key_scales` (whether it passes them) and `rounds` (the bound of its weights' codes).
+/// forward's `query_scales`, `key_scales` (whether it passes them) and `rounds` (the bound of its weights' codes), and the
+/// products' `precision` (`"default"`, `"highest"`).
 fn parse_attention_surface(
     attrs: &mut AttrMap<'_>,
     direction: AttentionDirection,
@@ -181,6 +182,13 @@ fn parse_attention_surface(
         Ok(edges) => edges,
         Err(reason) => return Ok(Err(reason)),
     };
+    // The products' precision as JAX states it: TF32 for fp32 operands by default, three of their TF32 parts at
+    // `"highest"` (`AttentionSurface::highest`).
+    let highest = match attrs.take_str("precision")? {
+        None | Some("default") => false,
+        Some("highest") => true,
+        Some(other) => return Ok(Err(format!("unsupported attention precision {other:?}: \"default\" or \"highest\""))),
+    };
     let surface = AttentionSurface {
         layout,
         heads,
@@ -204,6 +212,7 @@ fn parse_attention_surface(
         query_prologue,
         rope_pullback,
         deterministic: attrs.take_bool("deterministic", false)?,
+        highest,
     };
     Ok(Ok(ParsedSurface { surface, bias, fill }))
 }
@@ -524,7 +533,7 @@ fn encode_attention_surface(out: &mut Vec<u8>, surface: AttentionSurface, extend
 }
 
 /// Whether an attention plan carries extensions past a v4 plan's last field: a cache, splits or packed heads, a gate, a
-/// query prologue, a pullback of rotations or ordered adds.
+/// query prologue, a pullback of rotations, ordered adds or products at the highest precision.
 fn attention_extended(surface: &AttentionSurface, kv_splits: u32, packed_heads: u32) -> bool {
     surface.cache.is_some()
         || kv_splits != 1
@@ -533,11 +542,12 @@ fn attention_extended(surface: &AttentionSurface, kv_splits: u32, packed_heads: 
         || surface.query_prologue.is_some()
         || surface.rope_pullback.is_some()
         || surface.deterministic
+        || surface.highest
 }
 
 /// Encodes an attention plan's extensions (`attention_extended`), after its last v4 field: a byte of which follow (bit 0
 /// the cache, bit 1 the splits and packed heads, bit 2 the gate, bit 3 the query prologue, bit 4 the pullback of
-/// rotations, bit 5 ordered adds), then each that does: the cache (whether the batch rows choose its rows, its pages'
+/// rotations, bit 5 ordered adds, bit 6 products at the highest precision), then each that does: the cache (whether the batch rows choose its rows, its pages'
 /// size and order, whether it writes partials); the splits and packed heads; the gate (its activation, each head's and
 /// kept ungated, and its scale); the query prologue (whether it norms, rotates, rotates first and keeps, the norm's
 /// epsilon and the rotation); the pullback (of which sides, and the rotation).
@@ -549,7 +559,8 @@ fn encode_attention_extensions(out: &mut Vec<u8>, surface: &AttentionSurface, kv
             | (u8::from(surface.gate.is_some()) << 2)
             | (u8::from(surface.query_prologue.is_some()) << 3)
             | (u8::from(surface.rope_pullback.is_some()) << 4)
-            | (u8::from(surface.deterministic) << 5),
+            | (u8::from(surface.deterministic) << 5)
+            | (u8::from(surface.highest) << 6),
     );
     if let Some(cache) = surface.cache {
         let pages = cache.pages;
@@ -609,9 +620,10 @@ fn encode_attention_extensions(out: &mut Vec<u8>, surface: &AttentionSurface, kv
 fn decode_attention_extensions(cur: &mut PlanCursor<'_>, surface: &mut AttentionSurface) -> Result<(u32, u32), XlaError> {
     let wire = |what: &str, v: u8| XlaError::Wire(format!("unknown attention {what} {v}"));
     let present = cur.read_u8()?;
-    if present == 0 || present >> 6 != 0 {
+    if present == 0 || present >> 7 != 0 {
         return Err(wire("extensions", present));
     }
+    surface.highest = present & 64 != 0;
     if present & 1 != 0 {
         let v = cur.read_u8()?;
         // Bits 0-3 the cache's rows, pages and partials; 4 its codes, 5 and 7 their kind (`e4m3`, `e5m2`, else `int8`)
@@ -764,6 +776,7 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<(AttentionSurfac
         query_prologue: None,
         rope_pullback: None,
         deterministic: false,
+        highest: false,
     }, extended))
 }
 
@@ -2991,6 +3004,35 @@ mod tests {
         .unwrap();
         assert_eq!(a100_compiled.launches.len(), 1);
         assert!(a100_compiled.launches[0].tma_descriptors.is_empty());
+
+        // fp32 operands at the highest precision (`precision = "highest"`): the plan carries it on its wire, and the A100
+        // kernel multiplies three TF32 parts of each.
+        let f32_ops = |laid: bool| gqa_ops(laid).into_iter().map(|t| tensor(Dtype::F32, &t.dims, laid)).collect::<Vec<_>>();
+        let highest_req = RegionPlanRequest {
+            operands: f32_ops(false),
+            attrs: [a100_req.attrs.clone(), vec![("precision".into(), AttrValue::Str("highest".into()))]].concat(),
+            ..a100_req.clone()
+        };
+        let PlanOutcome::Accepted(highest_plan) = plan_region(&highest_req).unwrap() else {
+            panic!("expected fp32 attention at the highest precision accepted on A100");
+        };
+        let decoded = Stage4FamilyPlan::decode(&highest_plan.backend_config).unwrap();
+        let Stage4FamilyPlan::Attention { surface, .. } = &decoded else {
+            panic!("expected Attention plan");
+        };
+        assert!(surface.highest);
+        assert_eq!(decoded.encode(), highest_plan.backend_config);
+        let highest_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: highest_plan.backend_config,
+            target: a100,
+            operands: f32_ops(true),
+            results: gqa_rets(true),
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert_eq!(highest_compiled.launches.len(), 1);
 
         // 3. Feasible tight SMEM budget on H100 D=128 automatically steps down stages/block_kv
         //    instead of failing on default 2-stage 64x64 SMEM.
