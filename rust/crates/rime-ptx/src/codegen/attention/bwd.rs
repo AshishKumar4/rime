@@ -1991,12 +1991,12 @@ fn emit_two_row_bwd_p_and_ds_stage(
             surface::emit_lane_sum(body, &format!("%f_dsum{slot}"), &[1, 2]);
         }
         // `P`'s tile, which a delta call stores none of, holds the column groups' parts.
-        emit_ordered_rows(body, spec, grid, "%r_p_addr", ["%f_dsum0", "%f_dsum1"], "%p_dlead", "TD");
+        let lead = emit_ordered_rows(body, spec, grid, "%r_p_addr", ["%f_dsum0", "%f_dsum1"], "%p_dlead", "TD");
         for (slot, q_tok) in [("0", "%r_q_tok"), ("1", "%r_q_tok1")] {
             let sum = format!("%f_dsum{slot}");
             body.extend([
                 format!("setp.lt.u32 %p_dvalid, {q_tok}, %r_seq_q;"),
-                "and.pred %p_dvalid, %p_dvalid, %p_dlead;".into(),
+                format!("and.pred %p_dvalid, %p_dvalid, {lead};"),
             ]);
             surface::emit_stats_row_offset(body, ("%r_bid_bh", q_tok), "%rd_tmp");
             body.extend([
@@ -3716,27 +3716,28 @@ fn emit_two_row_bias_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec, g
     for slot in ["0", "1"] {
         surface::emit_lane_sum(body, &format!("%f_grow{slot}"), &[1, 2]);
     }
-    emit_ordered_rows(body, spec, grid, scratch, ["%f_grow0", "%f_grow1"], "%p_lead_row", tag);
+    let lead = emit_ordered_rows(body, spec, grid, scratch, ["%f_grow0", "%f_grow1"], "%p_lead_row", tag);
     for (slot, q_tok) in [("0", "%r_q_tok"), ("1", "%r_q_tok1")] {
-        surface::emit_bias_grad_row(body, slot, q_tok, &format!("%f_grow{slot}"), "%p_lead_row");
+        surface::emit_bias_grad_row(body, slot, q_tok, &format!("%f_grow{slot}"), lead);
     }
 }
 
 /// Leaves a deterministic call's sums of its thread's two rows (`sums`, a warp's part of the keys' in the lane that leads
 /// the row, `lead`) in column group 0's leads, the column groups' parts added in their order through `scratch` (a word a
-/// row of each column group), and keeps `lead` there alone: the other axis of `emit_ordered_columns`. A call that is not
-/// deterministic, or of one column group, adds each warp's part as it is.
-fn emit_ordered_rows(
+/// row of each column group, which `2 * cols <= block_kv` keeps within a tile of `P` or `dS`), and gives the predicate
+/// of the lanes that then add them: the other axis of `emit_ordered_columns`. A call that is not deterministic, or of one
+/// column group, adds each warp's part as it is, from `lead`.
+fn emit_ordered_rows<'a>(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     grid: WarpGrid,
     scratch: &str,
     sums: [&str; 2],
-    lead: &str,
+    lead: &'a str,
     tag: &str,
-) {
+) -> &'a str {
     if !spec.surface.deterministic || grid.cols == 1 {
-        return;
+        return lead;
     }
     // The second row of a thread lies 8 rows on (`%r_local_q1`); the scratch is the CTA's once its products are done with
     // it.
@@ -3750,8 +3751,8 @@ fn emit_ordered_rows(
         format!("@{lead} st.shared.f32 [%r_or_at + 32], {};", sums[1]),
         "bar.sync 0;".into(),
         "setp.eq.u32 %p_or_first, %r_wcol, 0;".into(),
-        format!("and.pred {lead}, {lead}, %p_or_first;"),
-        format!("@!{lead} bra L_ORDERED_ROWS_{tag};"),
+        format!("and.pred %p_or_first, %p_or_first, {lead};"),
+        format!("@!%p_or_first bra L_ORDERED_ROWS_{tag};"),
         format!("add.u32 %r_or_at, %r_or_row, {scratch};"),
     ]);
     for (k, sum) in sums.iter().enumerate() {
@@ -3765,6 +3766,7 @@ fn emit_ordered_rows(
     }
     // The scratch is the next products' once every row is read.
     body.extend([format!("L_ORDERED_ROWS_{tag}:"), "bar.sync 0;".into()]);
+    "%p_or_first"
 }
 
 /// Emits a gated delta call's rows for its thread's query `%r_tok` (`emit_delta_gate_chunk`): the gate's (`%rd_gate_row`),
