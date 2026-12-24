@@ -6,7 +6,7 @@
 use crate::codegen::abi::{DimConstraint, FormalBufferSpec, GridDimRule, dtype_bit};
 use crate::codegen::ir::{PtxParam, PtxParamKind, PtxType};
 use crate::codegen::recurrence::DecayKind;
-use crate::codegen::recurrence::chunk_bwd::ChunkRecurrenceBwdSpec;
+use crate::codegen::recurrence::chunk_bwd::{ChunkRecurrenceBwdSpec, ChunkSlots};
 use crate::codegen::tma::BufferDType;
 
 /// The tokens of a chunk: the trained geometry's, a sequence's last chunk a tail of the rest.
@@ -50,8 +50,15 @@ pub(super) const fn chunk_grid(spec: ChunkRecurrenceBwdSpec) -> GridDimRule {
 /// chunk) and whether it starts a document (one) or continues the one before it (zero).
 pub(super) const TABLE_WORDS: u32 = 3;
 
+/// The words of a chunk's entry in a forked call's forks table (`ChunkSlots`): the table slot its document enters at
+/// its first chunk (one-based over the given memories, then the held; zero, a zero memory; -1 at every other chunk)
+/// and the held slot its document leaves its final in at its last chunk (one-based; zero at every other chunk, and
+/// for a document storing none).
+pub(super) const FORK_WORDS: u32 = 2;
+
 /// A packed row's chunk table where `spec` reads one (`requested_chunks`), `S32 [B, NC, 3]` (`TABLE_WORDS`), the
-/// launch's last operand (`p_chunks`) after the parameters and operands it has without one.
+/// launch's last operand (`p_chunks`) after the parameters and operands it has without one; then a forked call's
+/// forks table (`ChunkSlots`), `S32 [B, NC, 2]` (`FORK_WORDS`, `p_forks`).
 pub(super) fn push_chunk_table(
     spec: ChunkRecurrenceBwdSpec,
     params: &mut Vec<PtxParam>,
@@ -61,23 +68,147 @@ pub(super) fn push_chunk_table(
         return;
     }
     let (any, fixed) = (DimConstraint::AnyPos, DimConstraint::Fixed);
-    params.push(pointer("p_chunks"));
-    args.push(FormalBufferSpec {
+    let table = |words| FormalBufferSpec {
         dtype_mask: dtype_bit(BufferDType::S32),
         rank: Some(3),
-        dims: [EQ_B, fixed(spec.requested_chunks), fixed(TABLE_WORDS), any, any],
+        dims: [EQ_B, fixed(spec.requested_chunks), fixed(words), any, any],
         same_dtype_as_arg: None,
-    });
+    };
+    params.push(pointer("p_chunks"));
+    args.push(table(TABLE_WORDS));
+    if spec.slots.forked() {
+        params.push(pointer("p_forks"));
+        args.push(table(FORK_WORDS));
+    }
+}
+
+/// A kernel name's mark of a packed row's table of `requested_chunks` chunks and a forked call's table of memories
+/// (`ChunkSlots`), none without them.
+pub(super) fn table_tag(spec: ChunkRecurrenceBwdSpec) -> String {
+    let ChunkSlots { given, held } = spec.slots;
+    match (spec.requested_chunks, spec.slots.forked()) {
+        (0, _) => String::new(),
+        (chunks, false) => format!("_t{chunks}"),
+        (chunks, true) => format!("_t{chunks}_f{given}x{held}"),
+    }
+}
+
+/// A forked call's memories, `F32 [B, slots, Hv, Dk, Dv]`: its given ones (`ChunkSlots::given`), or those its
+/// documents leave (`ChunkSlots::held`), and their gradients.
+pub(super) fn slot_states(heads: u32, key_dim: u32, value_dim: u32, slots: u32) -> FormalBufferSpec {
+    let fixed = DimConstraint::Fixed;
+    FormalBufferSpec {
+        dtype_mask: dtype_bit(BufferDType::F32),
+        rank: Some(5),
+        dims: [EQ_B, fixed(slots), fixed(heads), fixed(key_dim), fixed(value_dim)],
+        same_dtype_as_arg: None,
+    }
+}
+
+/// Chunk `chunk`'s forks entry of row `%r_b` (`FORK_WORDS`, a forked call's, at `%rd_forks`): `%r_fload`, the table
+/// slot its document enters (-1 but at its first chunk), and `%r_fstore`, the held slot it leaves its final in (zero
+/// but at its last chunk), each the caller's data held to the table (`[-1, given + held]`, `[0, held]`), so no entry
+/// reads or writes past it; `%p_enter` whether the chunk enters a slot.
+pub(super) fn emit_fork_entry(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, chunk: &str) {
+    let entry = u64::from(FORK_WORDS) * 4;
+    let ChunkSlots { given, held } = spec.slots;
+    body.push("cvt.u64.u32 %rd_ft, %r_b;".into());
+    body.push(format!("mul.lo.u64 %rd_ft, %rd_ft, {};", u64::from(spec.requested_chunks) * entry));
+    body.push(format!("mul.wide.u32 %rd_tmp, {chunk}, {entry};"));
+    body.push("add.u64 %rd_ft, %rd_ft, %rd_tmp;".into());
+    body.push("add.u64 %rd_ft, %rd_ft, %rd_forks;".into());
+    body.push("ld.global.s32 %r_fload, [%rd_ft];".into());
+    body.push("ld.global.s32 %r_fstore, [%rd_ft+4];".into());
+    body.push("max.s32 %r_fload, %r_fload, -1;".into());
+    body.push(format!("min.s32 %r_fload, %r_fload, {};", u64::from(given) + u64::from(held)));
+    body.push("max.s32 %r_fstore, %r_fstore, 0;".into());
+    body.push(format!("min.s32 %r_fstore, %r_fstore, {held};"));
+    body.push("setp.ge.s32 %p_enter, %r_fload, 0;".into());
+}
+
+/// Every element `(%r_lr, %r_lc)` of a `[rows, cols]` tile by the CTA's `threads` in turn (`%r_i` its index),
+/// `each` emitting its work.
+pub(super) fn emit_each_element(
+    body: &mut Vec<String>,
+    rows: u32,
+    cols: u32,
+    threads: u32,
+    tag: &str,
+    each: impl FnOnce(&mut Vec<String>),
+) {
+    body.push("mov.u32 %r_i, %r_tid;".into());
+    body.push(format!("L_EL_{tag}:"));
+    body.push(format!("setp.ge.u32 %p_done, %r_i, {};", rows * cols));
+    body.push(format!("@%p_done bra L_ELE_{tag};"));
+    body.push(format!("div.u32 %r_lr, %r_i, {cols};"));
+    body.push(format!("rem.u32 %r_lc, %r_i, {cols};"));
+    each(body);
+    body.push(format!("add.u32 %r_i, %r_i, {threads};"));
+    body.push(format!("bra L_EL_{tag};"));
+    body.push(format!("L_ELE_{tag}:"));
+}
+
+/// `%rd_ptr`, element `(%r_lr, %r_lc)` of the slot block at `%rd_slot` (`emit_slot_block`), its rows `value_dim`
+/// floats apart.
+pub(super) fn emit_slot_element(body: &mut Vec<String>, value_dim: u32) {
+    body.push(format!("mad.lo.u32 %r_idx, %r_lr, {value_dim}, %r_lc;"));
+    body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
+    body.push("add.u64 %rd_ptr, %rd_slot, %rd_off;".into());
+}
+
+/// `%rd_slot`, the address of the CTA's block of table slot `slot` (a register, one-based, past zero; `ChunkSlots`)
+/// at row `%r_b` and value head `%r_h`, its values from `voff_bytes` on: in the given memories at `given` (`[B, S',
+/// Hv, Dk, Dv]`), or past them in the held at `held` (`[B, H, Hv, Dk, Dv]`), each `heads` value heads of `key_dim`
+/// by `value_dim`.
+pub(super) fn emit_slot_block(
+    body: &mut Vec<String>,
+    spec: ChunkRecurrenceBwdSpec,
+    (heads, key_dim, value_dim): (u32, u32, u32),
+    slot: &str,
+    (given, held): (&str, &str),
+    voff_bytes: &str,
+) {
+    let ChunkSlots { given: count, held: stored } = spec.slots;
+    body.push(format!("sub.u32 %r_fslot, {slot}, 1;"));
+    body.push(format!("setp.lt.u32 %p_given, %r_fslot, {count};"));
+    body.push(format!("@!%p_given sub.u32 %r_fslot, %r_fslot, {count};"));
+    body.push(format!("selp.u32 %r_frows, {count}, {stored}, %p_given;"));
+    // `((b rows + slot) Hv + h) Dk Dv` floats, in 64 bits.
+    body.push("mul.wide.u32 %rd_slot, %r_b, %r_frows;".into());
+    body.push("cvt.u64.u32 %rd_tmp, %r_fslot;".into());
+    body.push("add.u64 %rd_slot, %rd_slot, %rd_tmp;".into());
+    body.push(format!("mul.lo.u64 %rd_slot, %rd_slot, {heads};"));
+    body.push("cvt.u64.u32 %rd_tmp, %r_h;".into());
+    body.push("add.u64 %rd_slot, %rd_slot, %rd_tmp;".into());
+    body.push(format!("mul.lo.u64 %rd_slot, %rd_slot, {};", u64::from(key_dim) * u64::from(value_dim) * 4));
+    body.push(format!("add.u64 %rd_slot, %rd_slot, {voff_bytes};"));
+    body.push(format!("selp.b64 %rd_tmp, {given}, {held}, %p_given;"));
+    body.push("add.u64 %rd_slot, %rd_slot, %rd_tmp;".into());
+}
+
+/// A correction's reads of its own where `spec` reads them (`ChunkRecurrenceBwdSpec::reads`), `[B, T, Hk, Dk]` in
+/// the keys' dtype and heads: the WY launch's and its backward's operand after the decays (`p_r`).
+pub(super) fn push_reads(spec: ChunkRecurrenceBwdSpec, params: &mut Vec<PtxParam>, args: &mut Vec<FormalBufferSpec>) {
+    if !spec.reads {
+        return;
+    }
+    params.push(pointer("p_r"));
+    args.push(token_operand(args[0].dtype_mask, spec.key_heads(), spec.req.key_dim));
 }
 
 /// The registers a launch's chunk spans hold (`emit_chunk_span`, `emit_chunk_reset`): the table's pointer and a
-/// chunk's entry, its first token, the tokens the row holds from it and its document's start.
-pub(super) const SPAN_U32: [&str; 3] = ["%r_cfirst", "%r_croom", "%r_creset"];
-pub(super) const SPAN_U64: [&str; 2] = ["%rd_chunks", "%rd_ct"];
-pub(super) const SPAN_PRED: [&str; 1] = ["%p_reset"];
+/// chunk's entry, its first token, the tokens the row holds from it and its document's start; and a forked call's
+/// (`emit_fork_entry`, `emit_slot_block`): its forks table's pointer and a chunk's entry, the slots it enters and
+/// leaves (`%r_fload`, `%r_fstore`, read once a chunk), a held slot's table slot, a slot's place and block, the held
+/// memories' pointer and a slot's element, and whether a chunk leaves a held slot.
+pub(super) const SPAN_U32: [&str; 8] =
+    ["%r_cfirst", "%r_croom", "%r_creset", "%r_fload", "%r_fstore", "%r_fheld", "%r_fslot", "%r_frows"];
+pub(super) const SPAN_U64: [&str; 6] = ["%rd_chunks", "%rd_ct", "%rd_forks", "%rd_ft", "%rd_slot", "%rd_held"];
+pub(super) const SPAN_PRED: [&str; 4] = ["%p_reset", "%p_enter", "%p_given", "%p_left"];
+pub(super) const SPAN_F32: [&str; 1] = ["%f_slot"];
 
 /// `%r_NC`, a launch's chunks a row (`chunk_dim`'s): `ceil(T / C)` of `%r_T`'s tokens in chunks of `c`, or its
-/// table's, whose pointer it loads into `%rd_chunks`.
+/// table's, whose pointer it loads into `%rd_chunks` (and a forked call's forks table's into `%rd_forks`).
 pub(super) fn emit_chunk_count(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, c: u32) {
     match spec.requested_chunks {
         0 => {
@@ -90,6 +221,10 @@ pub(super) fn emit_chunk_count(body: &mut Vec<String>, spec: ChunkRecurrenceBwdS
             body.push(format!("mov.u32 %r_NC, {chunks};"));
             body.push("ld.param.u64 %rd_chunks, [p_chunks];".into());
             body.push("cvta.to.global.u64 %rd_chunks, %rd_chunks;".into());
+            if spec.slots.forked() {
+                body.push("ld.param.u64 %rd_forks, [p_forks];".into());
+                body.push("cvta.to.global.u64 %rd_forks, %rd_forks;".into());
+            }
         }
     }
 }

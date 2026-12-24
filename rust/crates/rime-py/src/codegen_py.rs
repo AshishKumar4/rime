@@ -62,7 +62,7 @@ use rime_ptx::codegen::recurrence::conv1d::{
     ConvPiece, conv1d_scratch, derive_conv1d_layout, emit_depthwise_conv1d_bwd_sums_ptx_with_facts,
 };
 use rime_ptx::codegen::recurrence::{
-    ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
+    ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
     RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStage,
     RecurrenceStepSpec, derive_recurrence_plan, emit_depthwise_conv1d_bwd_ptx_with_facts,
     emit_depthwise_conv1d_fwd_ptx, emit_recurrence_bwd_ptx, emit_recurrence_chunk_bwd_dq_dh_ptx,
@@ -3595,6 +3595,8 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
         io_dtype: io,
         requested_key_heads: key_heads_of(key_heads, num_heads)?,
         requested_chunks: chunks,
+        reads: false,
+        slots: ChunkSlots::NONE,
         req: RecurrencePlanRequest {
             kind: if is_wy_key {
                 RecurrenceKernelKind::ChunkBwdWyKey
@@ -3655,6 +3657,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
     requested_value_block=0,
     key_heads=None,
     chunks=0,
+    reads=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
@@ -3676,6 +3679,7 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
     requested_value_block: u32,
     key_heads: Option<u32>,
     chunks: u32,
+    reads: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let kind = match stage {
@@ -3689,6 +3693,8 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
         io_dtype: io,
         requested_key_heads: key_heads_of(key_heads, num_heads)?,
         requested_chunks: chunks,
+        reads,
+        slots: ChunkSlots::NONE,
         req: RecurrencePlanRequest {
             kind,
             dtype: io.to_mma_dtype(),

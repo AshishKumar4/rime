@@ -17,12 +17,13 @@ pub mod product_fusion;
 pub mod recognize;
 pub mod row_hook_fusion;
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use rime_facts::catalog::target_for_sm;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 
-use crate::ir::{Graph, GraphIndex, NodeId, Replacement, RewritePlan};
+use crate::ir::{Graph, GraphIndex, NodeId, Replacement, RewritePlan, ValueId};
 
 /// Returns the catalog DRAM streaming bandwidth (bytes/s) for `facts.target_sm`.
 pub(crate) fn dram_bytes_per_sec(facts: NvidiaTargetFacts) -> f64 {
@@ -31,6 +32,17 @@ pub(crate) fn dram_bytes_per_sec(facts: NvidiaTargetFacts) -> f64 {
         .and_then(|spec| spec.memory_bandwidth)
         .filter(|&bw| bw > 0.0)
         .unwrap_or(1.5e12)
+}
+
+/// Returns the catalog per-kernel launch overhead (seconds) for `facts.target_sm`:
+/// prefers measured `launch_seconds`, falling back to `step_seconds` (never `kernel_step_seconds`,
+/// which is an intra-kernel scheduler tick rather than a separate kernel launch).
+pub(crate) fn kernel_launch_seconds(facts: NvidiaTargetFacts) -> f64 {
+    target_for_sm(facts.target_sm)
+        .ok()
+        .and_then(|spec| spec.launch_seconds().or_else(|| spec.step_seconds()))
+        .filter(|&s| s.is_finite() && s > 0.0)
+        .unwrap_or(0.0)
 }
 
 /// Controls which fusion and recognition passes [`rewrite_graph`] runs.
@@ -96,20 +108,52 @@ where
 {
     let index = GraphIndex::build(graph);
     let mut claimed: HashSet<NodeId> = HashSet::new();
+    // Track already-accepted contracted regions so every subsequent candidate is checked for
+    // acyclicity on the graph WITH all earlier replacements contracted (prevents mutual cycles
+    // such as `A + transpose(B)` & `B + transpose(A)`).
+    struct ContractedGraph {
+        regions: Vec<Vec<NodeId>>,
+        node_to_rep: HashMap<NodeId, usize>,
+    }
+    let contracted = RefCell::new(ContractedGraph {
+        regions: Vec::new(),
+        node_to_rep: HashMap::new(),
+    });
+    let safe_admit = |rep: &Replacement| -> bool {
+        let mut state = contracted.borrow_mut();
+        if !validate_replacement_graph_safety(
+            graph,
+            &index,
+            &state.regions,
+            &state.node_to_rep,
+            rep,
+        ) {
+            return false;
+        }
+        if !admit(rep) {
+            return false;
+        }
+        let idx = state.regions.len();
+        for &nid in &rep.replaced_nodes {
+            state.node_to_rep.insert(nid, idx);
+        }
+        state.regions.push(rep.replaced_nodes.clone());
+        true
+    };
     let mut replacements: Vec<Replacement> = Vec::new();
 
     if options.recognize_patterns {
-        for rep in recognize::recognize_all(graph, &index, target, options, &admit, &mut claimed) {
+        for rep in recognize::recognize_all(graph, &index, target, options, &safe_admit, &mut claimed) {
             replacements.push(rep);
         }
     }
     if options.fuse_products {
-        for rep in product_fusion::fuse_products(graph, &index, target, options, &admit, &mut claimed) {
+        for rep in product_fusion::fuse_products(graph, &index, target, options, &safe_admit, &mut claimed) {
             replacements.push(rep);
         }
     }
     if options.fuse_row_hooks {
-        for rep in row_hook_fusion::fuse_row_hooks(graph, &index, target, options, &admit, &mut claimed) {
+        for rep in row_hook_fusion::fuse_row_hooks(graph, &index, target, options, &safe_admit, &mut claimed) {
             replacements.push(rep);
         }
     }
@@ -117,6 +161,109 @@ where
     // Sort replacements deterministically by anchor node order in the original graph.
     replacements.sort_by_key(|r| r.anchor);
     RewritePlan { replacements }
+}
+
+/// Universal graph-validity invariant enforced on EVERY replacement before its nodes are claimed:
+/// 1. No replacement operand may be produced by a node in `rep.replaced_nodes` (no self-cycle or
+///    dangling read of an erased prologue/composite result).
+/// 2. No replacement operand's producer may be transitively reachable from `rep.replaced_nodes`
+///    in the **contracted graph** where every previously accepted replacement's `replaced_nodes`
+///    is collapsed into a single supernode (prevents both single-region and multi-region mutual
+///    cycles such as `A + transpose(B)` and `B + transpose(A)`).
+/// 3. Every value produced by `rep.replaced_nodes` that is NOT bound as a replacement result must
+///    have zero users outside `rep.replaced_nodes` and must not be a graph output (preserves every
+///    transitive dependency of kept shared prologues and every live escaping value).
+fn validate_replacement_graph_safety(
+    graph: &Graph,
+    index: &GraphIndex,
+    accepted_regions: &[Vec<NodeId>],
+    node_to_rep: &HashMap<NodeId, usize>,
+    rep: &Replacement,
+) -> bool {
+    if rep.replaced_nodes.is_empty() {
+        return false;
+    }
+    let replaced_set: HashSet<NodeId> = rep.replaced_nodes.iter().copied().collect();
+    let bound_results: HashSet<ValueId> =
+        rep.results.iter().filter_map(|s| s.value).collect();
+
+    // 1. Collect all external operand producers, reject any operand defined inside `rep`, and
+    //    verify every bound operand/result slot matches its original graph value's dtype & count.
+    let slot_matches_graph = |slot: &crate::ir::SlotShape| -> bool {
+        let Some(v) = slot.value else {
+            return true;
+        };
+        let sh = graph.value_shape(v);
+        let slot_elems = slot.composite_dims.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d));
+        sh.dtype == slot.dtype && slot_elems.is_some() && slot_elems == sh.num_elements()
+    };
+    let mut operand_producers: HashSet<NodeId> = HashSet::new();
+    for slot in &rep.operands {
+        let Some(v) = slot.value else {
+            return false;
+        };
+        if !slot_matches_graph(slot) {
+            return false;
+        }
+        if let Some((prod_id, _)) = index.producer_of(v) {
+            if replaced_set.contains(&prod_id) {
+                return false;
+            }
+            operand_producers.insert(prod_id);
+        }
+    }
+    for slot in &rep.results {
+        if !slot_matches_graph(slot) {
+            return false;
+        }
+    }
+
+    // 2. Contracted-DAG reachability: BFS from `rep.replaced_nodes` expanding every member of any
+    //    previously accepted replacement supernode whenever any member of that supernode is reached.
+    if !operand_producers.is_empty() {
+        let mut seen: HashSet<NodeId> = HashSet::new();
+        let mut seen_reps: HashSet<usize> = HashSet::new();
+        let mut queue: VecDeque<NodeId> = VecDeque::new();
+        for &nid in &rep.replaced_nodes {
+            if seen.insert(nid) {
+                queue.push_back(nid);
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            if operand_producers.contains(&cur) {
+                return false;
+            }
+            if let Some(&rep_idx) = node_to_rep.get(&cur)
+                && seen_reps.insert(rep_idx)
+            {
+                for &peer in &accepted_regions[rep_idx] {
+                    if operand_producers.contains(&peer) {
+                        return false;
+                    }
+                    if seen.insert(peer) {
+                        queue.push_back(peer);
+                    }
+                }
+            }
+            for &res in &graph.node(cur).results {
+                for &u in index.users_of(res) {
+                    if seen.insert(u) {
+                        queue.push_back(u);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Check no non-result value of any erased node escapes to any surviving user or graph output.
+    for &nid in &rep.replaced_nodes {
+        for &r in &graph.node(nid).results {
+            if !bound_results.contains(&r) && index.escapes(r, &replaced_set) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -421,5 +568,485 @@ mod tests {
         assert_eq!(rep.operands[4].value, Some(inv[0]));
         assert_eq!(rep.operands[4].dtype, Dtype::F32);
         assert_eq!(rep.operands[4].composite_dims, vec![128, 4]);
+    }
+
+    #[test]
+    fn regression_fixes_all_soundness_and_graph_validity_edges() {
+        use crate::ir::CompareOp;
+        use rime_ptx::codegen::hooks::{Axis, Index};
+
+        // 1. RMSNorm & LayerNorm: escaping raw `mean_sq` stays unfused; escaping `mean_sq + eps`
+        //    binds to stat0 (matching `rows/norm.rs:582-591`).
+        let build_rms = |export_raw: bool, export_plus_eps: bool, bcast_dim: usize| {
+            let mut g = Graph::default();
+            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 128])]);
+            let (_, x32) = g.push_node(Op::Convert, vec![x[0]], vec![Shape::new(Dtype::F32, [128, 128])]);
+            let (_, sq) = g.push_node(Op::Binary(BinaryOp::Mul), vec![x32[0], x32[0]], vec![Shape::new(Dtype::F32, [128, 128])]);
+            let (_, sum) = g.push_node(Op::Reduce { dims: vec![1], kind: ReduceKind::Sum }, vec![sq[0]], vec![Shape::new(Dtype::F32, [128])]);
+            let (_, c128) = g.push_node(Op::Constant(ScalarConst::from_f32(128.0)), vec![], vec![Shape::new(Dtype::F32, [])]);
+            let (_, msq) = g.push_node(Op::Binary(BinaryOp::Div), vec![sum[0], c128[0]], vec![Shape::new(Dtype::F32, [128])]);
+            let (_, eps) = g.push_node(Op::Constant(ScalarConst::from_f32(1e-6)), vec![], vec![Shape::new(Dtype::F32, [])]);
+            let (_, msq_eps) = g.push_node(Op::Binary(BinaryOp::Add), vec![msq[0], eps[0]], vec![Shape::new(Dtype::F32, [128])]);
+            let (_, inv) = g.push_node(Op::Unary(UnaryOp::Rsqrt), vec![msq_eps[0]], vec![Shape::new(Dtype::F32, [128])]);
+            let (_, inv_b) = g.push_node(Op::Broadcast { dims: vec![bcast_dim] }, vec![inv[0]], vec![Shape::new(Dtype::F32, [128, 128])]);
+            let (_, normed) = g.push_node(Op::Binary(BinaryOp::Mul), vec![x32[0], inv_b[0]], vec![Shape::new(Dtype::F32, [128, 128])]);
+            let (_, out) = g.push_node(Op::Convert, vec![normed[0]], vec![Shape::new(Dtype::Bf16, [128, 128])]);
+            g.outputs = vec![out[0]];
+            if export_raw {
+                g.outputs.push(msq[0]);
+            }
+            if export_plus_eps {
+                g.outputs.push(msq_eps[0]);
+            }
+            (g, msq_eps[0])
+        };
+        let (g_raw, _) = build_rms(true, false, 0);
+        assert!(rewrite_graph(&g_raw, sm103_facts(), &RewriteOptions::default()).replacements.is_empty());
+        let (g_eps, msq_eps_v) = build_rms(false, true, 0);
+        let p_eps = rewrite_graph(&g_eps, sm103_facts(), &RewriteOptions::default());
+        assert_eq!(p_eps.replacements.len(), 1);
+        assert_eq!(p_eps.replacements[0].results[1].value, Some(msq_eps_v));
+        // 2. Square [128, 128] RMSNorm with column broadcast `dims=[1]` MUST be rejected.
+        let (g_col, _) = build_rms(false, false, 1);
+        assert!(rewrite_graph(&g_col, sm103_facts(), &RewriteOptions::default()).replacements.is_empty());
+
+        // 3. `[B=2, S=64, N=128]` + `bias[B=2, N=128]` broadcast `dims=[0,2]` maps to Block(64),
+        //    NOT Periodic(2)!
+        {
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [2, 64, 128])]);
+            let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [128, 128])]);
+            let (_, b_bn) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [2, 128])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![2], rhs_contract: vec![0] }),
+                vec![a[0], w[0]],
+                vec![Shape::new(Dtype::F32, [2, 64, 128])],
+            );
+            let (_, b_bcast) = g.push_node(Op::Broadcast { dims: vec![0, 2] }, vec![b_bn[0]], vec![Shape::new(Dtype::Bf16, [2, 64, 128])]);
+            let (_, b_f32) = g.push_node(Op::Convert, vec![b_bcast[0]], vec![Shape::new(Dtype::F32, [2, 64, 128])]);
+            let (_, added) = g.push_node(Op::Binary(BinaryOp::Add), vec![dot[0], b_f32[0]], vec![Shape::new(Dtype::F32, [2, 64, 128])]);
+            let (_, out) = g.push_node(Op::Convert, vec![added[0]], vec![Shape::new(Dtype::Bf16, [2, 64, 128])]);
+            g.outputs = vec![out[0]];
+
+            let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let AttrVal::Str(epi_s) = &plan.replacements[0]
+                .attrs
+                .iter()
+                .find(|(k, _)| k == "hook")
+                .unwrap_or_else(|| panic!("expected hook in {:?}", plan.replacements[0]))
+                .1
+            else {
+                panic!("expected hook");
+            };
+            let prog = Program::parse(epi_s).unwrap();
+            assert_eq!(
+                prog.sides()[0].index,
+                Index { group: false, row: Axis::Block(64), col: Axis::EACH }
+            );
+        }
+
+        // 3b. Permuting inner broadcast `[128, 2]` dims=[1, 0] -> `[2, 128]`, then dims=[0, 2] ->
+        //     `[2, 64, 128]`: MUST NOT strip the permuting `[1, 0]` broadcast!
+        {
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [2, 64, 128])]);
+            let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [128, 128])]);
+            let (_, b_nb) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [128, 2])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![2], rhs_contract: vec![0] }),
+                vec![a[0], w[0]],
+                vec![Shape::new(Dtype::F32, [2, 64, 128])],
+            );
+            let (_, b_bn) = g.push_node(Op::Broadcast { dims: vec![1, 0] }, vec![b_nb[0]], vec![Shape::new(Dtype::Bf16, [2, 128])]);
+            let (_, b_bcast) = g.push_node(Op::Broadcast { dims: vec![0, 2] }, vec![b_bn[0]], vec![Shape::new(Dtype::Bf16, [2, 64, 128])]);
+            let (_, b_f32) = g.push_node(Op::Convert, vec![b_bcast[0]], vec![Shape::new(Dtype::F32, [2, 64, 128])]);
+            let (_, added) = g.push_node(Op::Binary(BinaryOp::Add), vec![dot[0], b_f32[0]], vec![Shape::new(Dtype::F32, [2, 64, 128])]);
+            let (_, out) = g.push_node(Op::Convert, vec![added[0]], vec![Shape::new(Dtype::Bf16, [2, 64, 128])]);
+            g.outputs = vec![out[0]];
+
+            let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            // Side operand MUST bind to transposed `b_bn` (`[2, 128]`), NEVER raw `b_nb` (`[128, 2]`)!
+            assert_eq!(plan.replacements[0].operands[2].value, Some(b_bn[0]));
+            assert_eq!(plan.replacements[0].operands[2].composite_dims, vec![2, 128]);
+        }
+
+        // 4. BF16 Dot result followed by `f32(bf16_dot) - f32(bf16(1.001))`:
+        //    - epilogue MUST emit `round_bf16` on lane 0 before subtracting;
+        //    - scalar_const MUST round `1.001` through BF16 to `1.0` (not `1.001`).
+        {
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 128])]);
+            let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [128, 128])]);
+            let (_, dot_bf16) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+                vec![a[0], w[0]],
+                vec![Shape::new(Dtype::Bf16, [128, 128])],
+            );
+            let (_, dot_f32) = g.push_node(Op::Convert, vec![dot_bf16[0]], vec![Shape::new(Dtype::F32, [128, 128])]);
+            let (_, c_raw) = g.push_node(Op::Constant(ScalarConst::from_f32(1.001)), vec![], vec![Shape::new(Dtype::F32, [])]);
+            let (_, c_bf16) = g.push_node(Op::Convert, vec![c_raw[0]], vec![Shape::new(Dtype::Bf16, [])]);
+            let (_, c_f32) = g.push_node(Op::Convert, vec![c_bf16[0]], vec![Shape::new(Dtype::F32, [])]);
+            let (_, c_b) = g.push_node(Op::Broadcast { dims: vec![] }, vec![c_f32[0]], vec![Shape::new(Dtype::F32, [128, 128])]);
+            let (_, sub) = g.push_node(Op::Binary(BinaryOp::Sub), vec![dot_f32[0], c_b[0]], vec![Shape::new(Dtype::F32, [128, 128])]);
+            g.outputs = vec![sub[0]];
+
+            let idx = GraphIndex::build(&g);
+            assert_eq!(idx.scalar_const(&g, c_b[0]).and_then(|c| c.as_f64()), Some(1.0));
+            let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let AttrVal::Str(epi_s) = &plan.replacements[0]
+                .attrs
+                .iter()
+                .find(|(k, _)| k == "hook")
+                .unwrap_or_else(|| panic!("expected hook in {:?}", plan.replacements[0]))
+                .1
+            else {
+                panic!("expected hook");
+            };
+            let prog = Program::parse(epi_s).unwrap();
+            assert!(
+                prog.nodes().iter().any(|n| matches!(
+                    n,
+                    rime_ptx::codegen::hooks::Node::Round(rime_ptx::codegen::hooks::Dtype::Bf16, _)
+                )),
+                "expected explicit BF16 rounding of dot lane 0"
+            );
+            assert!(
+                prog.nodes().iter().any(|n| matches!(
+                    n,
+                    rime_ptx::codegen::hooks::Node::Constant(bits) if *bits == 1.0_f32.to_bits()
+                )),
+                "expected BF16-rounded constant 1.0 (not 1.001)"
+            );
+        }
+
+        // 5. Multi-output `rime.row_norm_bwd` `(dx, dgate, dw)` followed by `dx + dgate` MUST NOT
+        //    create a self-cycle reading `dgate` as a side operand.
+        {
+            let mut g = Graph::default();
+            let (_, dy) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [64, 256])]);
+            let (_, x) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [64, 256])]);
+            let (_, bwd) = g.push_node(
+                Op::Composite {
+                    name: "rime.row_norm_bwd".into(),
+                    version: 1,
+                    attrs: vec![("kind".into(), AttrVal::Str("rmsnorm".into()))],
+                },
+                vec![dy[0], x[0]],
+                vec![
+                    Shape::new(Dtype::Bf16, [64, 256]),
+                    Shape::new(Dtype::Bf16, [64, 256]),
+                    Shape::new(Dtype::F32, [64, 256]),
+                ],
+            );
+            let (_, sum_self) = g.push_node(
+                Op::Binary(BinaryOp::Add),
+                vec![bwd[0], bwd[1]],
+                vec![Shape::new(Dtype::Bf16, [64, 256])],
+            );
+            g.outputs = vec![sum_self[0], bwd[1], bwd[2]];
+            assert!(rewrite_graph(&g, sm103_facts(), &RewriteOptions::default()).replacements.is_empty());
+        }
+
+        // 6. Transitive kept prologue producers & epilogue reading prologue output:
+        //    `t = neg(x); h = silu(t); y = dot(h, W) + h` + returning `h` MUST keep BOTH `t` and `h`!
+        {
+            let mut g = Graph::default();
+            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [256, 256])]);
+            let (neg_id, neg_r) = g.push_node(Op::Unary(UnaryOp::Neg), vec![x[0]], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            let (silu_id, silu_r) = g.push_node(Op::Unary(UnaryOp::Silu), vec![neg_r[0]], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            let (_, dot_r) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+                vec![silu_r[0], w[0]],
+                vec![Shape::new(Dtype::F32, [128, 256])],
+            );
+            let (_, s_f32) = g.push_node(Op::Convert, vec![silu_r[0]], vec![Shape::new(Dtype::F32, [128, 256])]);
+            let (_, add_r) = g.push_node(Op::Binary(BinaryOp::Add), vec![dot_r[0], s_f32[0]], vec![Shape::new(Dtype::F32, [128, 256])]);
+            let (_, out) = g.push_node(Op::Convert, vec![add_r[0]], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            g.outputs = vec![out[0]];
+
+            let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert!(!rep.replaced_nodes.contains(&silu_id), "epilogue side `h` must survive");
+            assert!(!rep.replaced_nodes.contains(&neg_id), "transitive producer `neg(x)` of kept `h` must survive");
+        }
+
+        // 7. A-only prologue `(x * scale) @ W` with NO epilogue MUST fuse (variant `(true, false, false)`).
+        {
+            let mut g = Graph::default();
+            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            let (_, sc) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [256])]);
+            let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [256, 256])]);
+            let (_, sc_b) = g.push_node(Op::Broadcast { dims: vec![1] }, vec![sc[0]], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            let (_, mul) = g.push_node(Op::Binary(BinaryOp::Mul), vec![x[0], sc_b[0]], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+                vec![mul[0], w[0]],
+                vec![Shape::new(Dtype::Bf16, [128, 256])],
+            );
+            g.outputs = vec![dot[0]];
+
+            let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            assert!(plan.replacements[0].attrs.iter().any(|(k, _)| k == "prologue_a"));
+            assert!(!plan.replacements[0].attrs.iter().any(|(k, _)| k == "hook"));
+        }
+
+        // 8. Causal + sliding-window + softcap + GQA plain-HLO SDPA recognition!
+        {
+            let mut g = Graph::default();
+            let (_, q) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1, 4, 256, 64])]);
+            let (_, k_kv) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [1, 2, 256, 64])]);
+            let (_, v_kv) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [1, 2, 256, 64])]);
+            let (_, k_b) = g.push_node(Op::Broadcast { dims: vec![0, 1, 3, 4] }, vec![k_kv[0]], vec![Shape::new(Dtype::Bf16, [1, 2, 2, 256, 64])]);
+            let (_, k_rep) = g.push_node(Op::Reshape, vec![k_b[0]], vec![Shape::new(Dtype::Bf16, [1, 4, 256, 64])]);
+            let (_, v_b) = g.push_node(Op::Broadcast { dims: vec![0, 1, 3, 4] }, vec![v_kv[0]], vec![Shape::new(Dtype::Bf16, [1, 2, 2, 256, 64])]);
+            let (_, v_rep) = g.push_node(Op::Reshape, vec![v_b[0]], vec![Shape::new(Dtype::Bf16, [1, 4, 256, 64])]);
+
+            let (_, qk) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![0, 1], rhs_batch: vec![0, 1], lhs_contract: vec![3], rhs_contract: vec![3] }),
+                vec![q[0], k_rep[0]],
+                vec![Shape::new(Dtype::F32, [1, 4, 256, 256])],
+            );
+            let (_, cscale) = g.push_node(Op::Constant(ScalarConst::from_f32(0.125)), vec![], vec![Shape::new(Dtype::F32, [])]);
+            let (_, sc) = g.push_node(Op::Binary(BinaryOp::Mul), vec![qk[0], cscale[0]], vec![Shape::new(Dtype::F32, [1, 4, 256, 256])]);
+            // Softcap: 50.0 * tanh(sc / 50.0)
+            let (_, ccap) = g.push_node(Op::Constant(ScalarConst::from_f32(50.0)), vec![], vec![Shape::new(Dtype::F32, [])]);
+            let (_, sc_div) = g.push_node(Op::Binary(BinaryOp::Div), vec![sc[0], ccap[0]], vec![Shape::new(Dtype::F32, [1, 4, 256, 256])]);
+            let (_, sc_tanh) = g.push_node(Op::Unary(UnaryOp::Tanh), vec![sc_div[0]], vec![Shape::new(Dtype::F32, [1, 4, 256, 256])]);
+            let (_, sc_cap) = g.push_node(Op::Binary(BinaryOp::Mul), vec![sc_tanh[0], ccap[0]], vec![Shape::new(Dtype::F32, [1, 4, 256, 256])]);
+            // Sliding-window causal mask: (iq >= ik) & ((iq - ik) < 128)
+            let (_, iq_1d) = g.push_node(Op::Iota { dim: 0 }, vec![], vec![Shape::new(Dtype::S32, [256])]);
+            let (_, ik_1d) = g.push_node(Op::Iota { dim: 0 }, vec![], vec![Shape::new(Dtype::S32, [256])]);
+            let (_, iq) = g.push_node(Op::Broadcast { dims: vec![2] }, vec![iq_1d[0]], vec![Shape::new(Dtype::S32, [1, 4, 256, 256])]);
+            let (_, ik) = g.push_node(Op::Broadcast { dims: vec![3] }, vec![ik_1d[0]], vec![Shape::new(Dtype::S32, [1, 4, 256, 256])]);
+            let (_, causal_p) = g.push_node(Op::Compare(CompareOp::Ge), vec![iq[0], ik[0]], vec![Shape::new(Dtype::Pred, [1, 4, 256, 256])]);
+            let (_, diff_qk) = g.push_node(Op::Binary(BinaryOp::Sub), vec![iq[0], ik[0]], vec![Shape::new(Dtype::S32, [1, 4, 256, 256])]);
+            let (_, cw) = g.push_node(Op::Constant(ScalarConst::I64(128)), vec![], vec![Shape::new(Dtype::S32, [])]);
+            let (_, win_p) = g.push_node(Op::Compare(CompareOp::Lt), vec![diff_qk[0], cw[0]], vec![Shape::new(Dtype::Pred, [1, 4, 256, 256])]);
+            let (_, mask_p) = g.push_node(Op::Binary(BinaryOp::And), vec![causal_p[0], win_p[0]], vec![Shape::new(Dtype::Pred, [1, 4, 256, 256])]);
+            let (_, neg_inf) = g.push_node(Op::Constant(ScalarConst::from_f32(f32::NEG_INFINITY)), vec![], vec![Shape::new(Dtype::F32, [])]);
+            let (_, masked) = g.push_node(Op::Select, vec![mask_p[0], sc_cap[0], neg_inf[0]], vec![Shape::new(Dtype::F32, [1, 4, 256, 256])]);
+
+            let (_, smax) = g.push_node(Op::Reduce { dims: vec![3], kind: ReduceKind::Max }, vec![masked[0]], vec![Shape::new(Dtype::F32, [1, 4, 256])]);
+            let (_, smax_b) = g.push_node(Op::Broadcast { dims: vec![0, 1, 2] }, vec![smax[0]], vec![Shape::new(Dtype::F32, [1, 4, 256, 256])]);
+            let (_, sdiff) = g.push_node(Op::Binary(BinaryOp::Sub), vec![masked[0], smax_b[0]], vec![Shape::new(Dtype::F32, [1, 4, 256, 256])]);
+            let (_, sexp) = g.push_node(Op::Unary(UnaryOp::Exp), vec![sdiff[0]], vec![Shape::new(Dtype::F32, [1, 4, 256, 256])]);
+            let (_, ssum) = g.push_node(Op::Reduce { dims: vec![3], kind: ReduceKind::Sum }, vec![sexp[0]], vec![Shape::new(Dtype::F32, [1, 4, 256])]);
+            let (_, ssum_b) = g.push_node(Op::Broadcast { dims: vec![0, 1, 2] }, vec![ssum[0]], vec![Shape::new(Dtype::F32, [1, 4, 256, 256])]);
+            let (_, probs32) = g.push_node(Op::Binary(BinaryOp::Div), vec![sexp[0], ssum_b[0]], vec![Shape::new(Dtype::F32, [1, 4, 256, 256])]);
+            let (_, probs16) = g.push_node(Op::Convert, vec![probs32[0]], vec![Shape::new(Dtype::Bf16, [1, 4, 256, 256])]);
+            let (_, attn_o) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![0, 1], rhs_batch: vec![0, 1], lhs_contract: vec![3], rhs_contract: vec![2] }),
+                vec![probs16[0], v_rep[0]],
+                vec![Shape::new(Dtype::F32, [1, 4, 256, 64])],
+            );
+            g.outputs = vec![attn_o[0]];
+            g.validate().expect("valid SSA");
+
+            let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.attention");
+            assert!(rep.attrs.iter().any(|(k, v)| k == "mask" && *v == AttrVal::Str("sliding_window".into())));
+            assert!(rep.attrs.iter().any(|(k, v)| k == "window_size" && *v == AttrVal::I64(128)));
+            assert!(rep.attrs.iter().any(|(k, v)| k == "gqa_ratio" && *v == AttrVal::I64(2)));
+            assert!(rep.attrs.iter().any(|(k, v)| k == "softcap" && *v == AttrVal::Bool(true)));
+            assert_eq!(rep.operands[1].value, Some(k_kv[0]));
+            assert_eq!(rep.operands[1].composite_dims, vec![2, 256, 64]);
+            assert_eq!(rep.operands[2].value, Some(v_kv[0]));
+        }
+
+        // 9. Mutual multi-replacement cycle guard:
+        //    `A = dot(...)`, `B = dot(...)`, outputs `A + transpose(B)` and `B + transpose(A)`.
+        //    Each epilogue is individually acyclic, yet contracting BOTH creates a cycle between
+        //    the two supernodes (`rep_A <-> rep_B`). At most ONE may absorb its epilogue!
+        {
+            let mut g = Graph::default();
+            let (_, x0) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 128])]);
+            let (_, w0) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [128, 128])]);
+            let (_, x1) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [128, 128])]);
+            let (_, w1) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16, [128, 128])]);
+            let (_, a) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+                vec![x0[0], w0[0]],
+                vec![Shape::new(Dtype::F32, [128, 128])],
+            );
+            let (_, b) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+                vec![x1[0], w1[0]],
+                vec![Shape::new(Dtype::F32, [128, 128])],
+            );
+            let (_, ta) = g.push_node(Op::Transpose { perm: vec![1, 0] }, vec![a[0]], vec![Shape::new(Dtype::F32, [128, 128])]);
+            let (_, tb) = g.push_node(Op::Transpose { perm: vec![1, 0] }, vec![b[0]], vec![Shape::new(Dtype::F32, [128, 128])]);
+            let (_, y1) = g.push_node(Op::Binary(BinaryOp::Add), vec![a[0], tb[0]], vec![Shape::new(Dtype::F32, [128, 128])]);
+            let (_, y2) = g.push_node(Op::Binary(BinaryOp::Add), vec![b[0], ta[0]], vec![Shape::new(Dtype::F32, [128, 128])]);
+            g.outputs = vec![y1[0], y2[0]];
+            g.validate().expect("valid SSA");
+
+            let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
+            let hooked_count = plan
+                .replacements
+                .iter()
+                .filter(|r| r.attrs.iter().any(|(k, _)| k == "hook"))
+                .count();
+            assert!(
+                hooked_count <= 1,
+                "contracting both A+transpose(B) and B+transpose(A) would create a supernode cycle!"
+            );
+        }
+
+        // 10. GQA batch-broadcast rejection + BF16/U32 iota coordinate soundness:
+        //     - K/V `[1, 2, 256, 64]` broadcast over BOTH batch `1->2` and group `4` MUST NOT
+        //       unwrap to a `[4, 256, 64]` slot (only `2*256*64` elements exist!).
+        //     - BF16 iota causal mask on 512 tokens (256 == 257 in BF16) MUST NOT match causal.
+        //     - U32 iota sliding-window subtraction `iq - ik < 128` wraps when `iq < ik` and
+        //       MUST NOT match sliding_window.
+        {
+            let mut g = Graph::default();
+            let (_, q) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [2, 8, 256, 64])]);
+            let (_, k_1) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [1, 2, 256, 64])]);
+            let (_, v_1) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [1, 2, 256, 64])]);
+            let (_, k_b) = g.push_node(Op::Broadcast { dims: vec![0, 1, 3, 4] }, vec![k_1[0]], vec![Shape::new(Dtype::Bf16, [2, 2, 4, 256, 64])]);
+            let (_, k_rep) = g.push_node(Op::Reshape, vec![k_b[0]], vec![Shape::new(Dtype::Bf16, [2, 8, 256, 64])]);
+            let (_, v_b) = g.push_node(Op::Broadcast { dims: vec![0, 1, 3, 4] }, vec![v_1[0]], vec![Shape::new(Dtype::Bf16, [2, 2, 4, 256, 64])]);
+            let (_, v_rep) = g.push_node(Op::Reshape, vec![v_b[0]], vec![Shape::new(Dtype::Bf16, [2, 8, 256, 64])]);
+            let (_, qk) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![0, 1], rhs_batch: vec![0, 1], lhs_contract: vec![3], rhs_contract: vec![3] }),
+                vec![q[0], k_rep[0]],
+                vec![Shape::new(Dtype::F32, [2, 8, 256, 256])],
+            );
+            let (_, smax) = g.push_node(Op::Reduce { dims: vec![3], kind: ReduceKind::Max }, vec![qk[0]], vec![Shape::new(Dtype::F32, [2, 8, 256])]);
+            let (_, smax_b) = g.push_node(Op::Broadcast { dims: vec![0, 1, 2] }, vec![smax[0]], vec![Shape::new(Dtype::F32, [2, 8, 256, 256])]);
+            let (_, sdiff) = g.push_node(Op::Binary(BinaryOp::Sub), vec![qk[0], smax_b[0]], vec![Shape::new(Dtype::F32, [2, 8, 256, 256])]);
+            let (_, sexp) = g.push_node(Op::Unary(UnaryOp::Exp), vec![sdiff[0]], vec![Shape::new(Dtype::F32, [2, 8, 256, 256])]);
+            let (_, ssum) = g.push_node(Op::Reduce { dims: vec![3], kind: ReduceKind::Sum }, vec![sexp[0]], vec![Shape::new(Dtype::F32, [2, 8, 256])]);
+            let (_, ssum_b) = g.push_node(Op::Broadcast { dims: vec![0, 1, 2] }, vec![ssum[0]], vec![Shape::new(Dtype::F32, [2, 8, 256, 256])]);
+            let (_, probs32) = g.push_node(Op::Binary(BinaryOp::Div), vec![sexp[0], ssum_b[0]], vec![Shape::new(Dtype::F32, [2, 8, 256, 256])]);
+            let (_, probs16) = g.push_node(Op::Convert, vec![probs32[0]], vec![Shape::new(Dtype::Bf16, [2, 8, 256, 256])]);
+            let (_, attn_o) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![0, 1], rhs_batch: vec![0, 1], lhs_contract: vec![3], rhs_contract: vec![2] }),
+                vec![probs16[0], v_rep[0]],
+                vec![Shape::new(Dtype::F32, [2, 8, 256, 64])],
+            );
+            g.outputs = vec![attn_o[0]];
+            let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            // Must keep `k_rep` / `v_rep` (16 heads) rather than illegally unwrapping batch-1 `k_1`!
+            assert_eq!(plan.replacements[0].operands[1].value, Some(k_rep[0]));
+            assert_eq!(plan.replacements[0].operands[1].composite_dims, vec![16, 256, 64]);
+        }
+
+        for (bad_dt, make_window) in [(Dtype::Bf16, false), (Dtype::U32, true)] {
+            let mut g = Graph::default();
+            let (_, q) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1, 2, 512, 64])]);
+            let (_, k) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [1, 2, 512, 64])]);
+            let (_, v) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [1, 2, 512, 64])]);
+            let (_, qk) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![0, 1], rhs_batch: vec![0, 1], lhs_contract: vec![3], rhs_contract: vec![3] }),
+                vec![q[0], k[0]],
+                vec![Shape::new(Dtype::F32, [1, 2, 512, 512])],
+            );
+            let (_, iq_1d) = g.push_node(Op::Iota { dim: 0 }, vec![], vec![Shape::new(bad_dt, [512])]);
+            let (_, ik_1d) = g.push_node(Op::Iota { dim: 0 }, vec![], vec![Shape::new(bad_dt, [512])]);
+            let (_, iq) = g.push_node(Op::Broadcast { dims: vec![2] }, vec![iq_1d[0]], vec![Shape::new(bad_dt, [1, 2, 512, 512])]);
+            let (_, ik) = g.push_node(Op::Broadcast { dims: vec![3] }, vec![ik_1d[0]], vec![Shape::new(bad_dt, [1, 2, 512, 512])]);
+            let (_, causal_p) = g.push_node(Op::Compare(CompareOp::Ge), vec![iq[0], ik[0]], vec![Shape::new(Dtype::Pred, [1, 2, 512, 512])]);
+            let mask_p = if make_window {
+                let (_, cw) = g.push_node(Op::Constant(ScalarConst::U32(128)), vec![], vec![Shape::new(Dtype::U32, [])]);
+                let (_, q_sub) = g.push_node(Op::Binary(BinaryOp::Sub), vec![iq[0], cw[0]], vec![Shape::new(Dtype::U32, [1, 2, 512, 512])]);
+                let (_, wp) = g.push_node(Op::Compare(CompareOp::Gt), vec![ik[0], q_sub[0]], vec![Shape::new(Dtype::Pred, [1, 2, 512, 512])]);
+                g.push_node(Op::Binary(BinaryOp::And), vec![causal_p[0], wp[0]], vec![Shape::new(Dtype::Pred, [1, 2, 512, 512])]).1[0]
+            } else {
+                causal_p[0]
+            };
+            let (_, neg_inf) = g.push_node(Op::Constant(ScalarConst::from_f32(f32::NEG_INFINITY)), vec![], vec![Shape::new(Dtype::F32, [])]);
+            let (_, masked) = g.push_node(Op::Select, vec![mask_p, qk[0], neg_inf[0]], vec![Shape::new(Dtype::F32, [1, 2, 512, 512])]);
+            let (_, smax) = g.push_node(Op::Reduce { dims: vec![3], kind: ReduceKind::Max }, vec![masked[0]], vec![Shape::new(Dtype::F32, [1, 2, 512])]);
+            let (_, smax_b) = g.push_node(Op::Broadcast { dims: vec![0, 1, 2] }, vec![smax[0]], vec![Shape::new(Dtype::F32, [1, 2, 512, 512])]);
+            let (_, sdiff) = g.push_node(Op::Binary(BinaryOp::Sub), vec![masked[0], smax_b[0]], vec![Shape::new(Dtype::F32, [1, 2, 512, 512])]);
+            let (_, sexp) = g.push_node(Op::Unary(UnaryOp::Exp), vec![sdiff[0]], vec![Shape::new(Dtype::F32, [1, 2, 512, 512])]);
+            let (_, ssum) = g.push_node(Op::Reduce { dims: vec![3], kind: ReduceKind::Sum }, vec![sexp[0]], vec![Shape::new(Dtype::F32, [1, 2, 512])]);
+            let (_, ssum_b) = g.push_node(Op::Broadcast { dims: vec![0, 1, 2] }, vec![ssum[0]], vec![Shape::new(Dtype::F32, [1, 2, 512, 512])]);
+            let (_, probs32) = g.push_node(Op::Binary(BinaryOp::Div), vec![sexp[0], ssum_b[0]], vec![Shape::new(Dtype::F32, [1, 2, 512, 512])]);
+            let (_, probs16) = g.push_node(Op::Convert, vec![probs32[0]], vec![Shape::new(Dtype::Bf16, [1, 2, 512, 512])]);
+            let (_, attn_o) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![0, 1], rhs_batch: vec![0, 1], lhs_contract: vec![3], rhs_contract: vec![2] }),
+                vec![probs16[0], v[0]],
+                vec![Shape::new(Dtype::F32, [1, 2, 512, 64])],
+            );
+            g.outputs = vec![attn_o[0]];
+            let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
+            assert!(
+                plan.replacements.iter().all(|r| r.composite_name != "rime.attention"),
+                "inexact/wrapping mask dtype {bad_dt:?} (window={make_window}) must NOT match rime.attention"
+            );
+        }
+
+        // 11. CM02 launch/materialization accounting:
+        //     - Shared prologue `h = silu(x); h @ h.T` (NK) removes ONE materialized prologue
+        //       region, so its `estimated_saved_seconds` MUST NOT double-count a second launch
+        //       relative to single-prologue `h = silu(x); h @ W.T`.
+        //     - Pure-view (`Reshape`-only) epilogue or prologue MUST NOT receive fake launch or
+        //       materialization credit to beat bare GEMM.
+        {
+            let mut g_shared = Graph::default();
+            let (_, x) = g_shared.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            let (_, h) = g_shared.push_node(Op::Unary(UnaryOp::Silu), vec![x[0]], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            let (_, dot) = g_shared.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![1] }),
+                vec![h[0], h[0]],
+                vec![Shape::new(Dtype::Bf16, [128, 128])],
+            );
+            g_shared.outputs = vec![dot[0]];
+
+            let mut g_single = Graph::default();
+            let (_, sx) = g_single.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            let (_, sw) = g_single.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            let (_, sh) = g_single.push_node(Op::Unary(UnaryOp::Silu), vec![sx[0]], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            let (_, sdot) = g_single.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![1] }),
+                vec![sh[0], sw[0]],
+                vec![Shape::new(Dtype::Bf16, [128, 128])],
+            );
+            g_single.outputs = vec![sdot[0]];
+
+            let plan_shared = rewrite_graph(&g_shared, sm103_facts(), &RewriteOptions::default());
+            let plan_single = rewrite_graph(&g_single, sm103_facts(), &RewriteOptions::default());
+            assert_eq!(plan_shared.replacements.len(), 1);
+            assert_eq!(plan_single.replacements.len(), 1);
+            assert!(
+                plan_shared.replacements[0].estimated_saved_seconds
+                    <= plan_single.replacements[0].estimated_saved_seconds + 1e-12,
+                "shared prologue `h @ h.T` ({:.3e}s) must not credit a second launch over single-prologue `h @ W.T` ({:.3e}s)",
+                plan_shared.replacements[0].estimated_saved_seconds,
+                plan_single.replacements[0].estimated_saved_seconds,
+            );
+
+            // View-only Reshape epilogue on `[128, 256] -> [2, 64, 256]` must NOT attach a hook.
+            let mut g_view = Graph::default();
+            let (_, vx) = g_view.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [2, 64, 256])]);
+            let (_, vx2) = g_view.push_node(Op::Reshape, vec![vx[0]], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            let (_, vw) = g_view.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [256, 256])]);
+            let (_, vdot) = g_view.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+                vec![vx2[0], vw[0]],
+                vec![Shape::new(Dtype::Bf16, [128, 256])],
+            );
+            let (_, vout) = g_view.push_node(Op::Reshape, vec![vdot[0]], vec![Shape::new(Dtype::Bf16, [2, 64, 256])]);
+            g_view.outputs = vec![vout[0]];
+
+            let plan_view = rewrite_graph(&g_view, sm103_facts(), &RewriteOptions::default());
+            assert_eq!(plan_view.replacements.len(), 1);
+            assert!(
+                !plan_view.replacements[0].attrs.iter().any(|(k, _)| matches!(k.as_str(), "hook" | "prologue_a" | "prologue_b")),
+                "pure-view Reshape prologue/epilogue must not gain fake launch/HBM credit: {:?}",
+                plan_view.replacements[0].attrs
+            );
+        }
     }
 }

@@ -26,7 +26,7 @@ use rime_ptx::codegen::recurrence::conv1d::{
     plan_depthwise_conv1d_bwd_sums_with_facts,
 };
 use rime_ptx::codegen::recurrence::{
-    ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, PlannedRecurrenceKernel,
+    ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, PlannedRecurrenceKernel,
     RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStepSpec,
     emit_depthwise_conv1d_bwd_ptx_with_facts, emit_depthwise_conv1d_fwd_ptx_with_facts,
     emit_recurrence_bwd_ptx_with_facts, emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts,
@@ -320,6 +320,12 @@ pub struct Stage4RecurrencePlan {
     /// A chunked plan's packed row table's chunks (its last operand, `S32 [B, NC, 3]`); zero, a row's tokens in
     /// turn (`ChunkRecurrenceBwdSpec::requested_chunks`).
     pub chunks: u32,
+    /// Whether a chunked plan's WY launch or its backward reads reads of its own, its operand after the decays
+    /// (`has_reads`, `ChunkRecurrenceBwdSpec::reads`).
+    pub reads: bool,
+    /// A forked chunked plan's table of memories (`slots_given`, `slots_held`, `ChunkRecurrenceBwdSpec::slots`):
+    /// the states' walk and its gradient's; none elsewhere.
+    pub slots: ChunkSlots,
     pub max_smem_bytes: u32,
     pub sm_count: u32,
     pub staged: Option<StagedStepExtra>,
@@ -720,6 +726,8 @@ impl Stage4RecurrencePlan {
                     io_dtype: self.io_dtype,
                     requested_key_heads: self.key_heads,
                     requested_chunks: self.chunks,
+                    reads: self.reads,
+                    slots: self.slots,
                     req,
                 })
             }
@@ -729,6 +737,8 @@ impl Stage4RecurrencePlan {
                     io_dtype: self.io_dtype,
                     requested_key_heads: self.key_heads,
                     requested_chunks: self.chunks,
+                    reads: self.reads,
+                    slots: self.slots,
                     req,
                 })
             }
@@ -741,6 +751,8 @@ impl Stage4RecurrencePlan {
                     io_dtype: self.io_dtype,
                     requested_key_heads: self.key_heads,
                     requested_chunks: self.chunks,
+                    reads: self.reads,
+                    slots: self.slots,
                     req,
                 };
                 Stage4RecurrenceSpec::ChunkFwd(self.kind, chunked)
@@ -839,6 +851,9 @@ impl Stage4RecurrencePlan {
             out.extend_from_slice(&self.requested_value_block.to_le_bytes());
             out.extend_from_slice(&self.key_heads.to_le_bytes());
             out.extend_from_slice(&self.chunks.to_le_bytes());
+            out.push(u8::from(self.reads));
+            out.extend_from_slice(&self.slots.given.to_le_bytes());
+            out.extend_from_slice(&self.slots.held.to_le_bytes());
         } else if matches!(self.kind, Stage4RecurrenceKind::RecurrentStepStaged) {
             let st = self.staged.ok_or_else(|| {
                 XlaError::Wire("RecurrentStepStaged missing staged metadata".into())
@@ -1010,6 +1025,12 @@ impl Stage4RecurrencePlan {
         };
         let key_heads = if kind.chunked() { cur.read_u32()? } else { 0 };
         let chunks = if kind.chunked() { cur.read_u32()? } else { 0 };
+        let reads = kind.chunked() && cur.read_u8()? != 0;
+        let slots = if kind.chunked() {
+            ChunkSlots { given: cur.read_u32()?, held: cur.read_u32()? }
+        } else {
+            ChunkSlots::NONE
+        };
         let conv = if matches!(kind, Stage4RecurrenceKind::DepthwiseConv1dFwd | Stage4RecurrenceKind::DepthwiseConv1dBwd)
             && cur.remaining() > 0
         {
@@ -1074,6 +1095,8 @@ impl Stage4RecurrencePlan {
             requested_value_block,
             key_heads,
             chunks,
+            reads,
+            slots,
             max_smem_bytes,
             sm_count,
             staged,
@@ -1086,16 +1109,28 @@ impl Stage4RecurrencePlan {
 
 /// A chunked composite's packed row table (`has_chunks`, its last operand `S32 [B, NC, 3]`): its chunks a row, `NC`;
 /// zero without one.
-fn chunk_table(req: &RegionPlanRequest, has_chunks: bool) -> Result<u32, String> {
+fn chunk_table(req: &RegionPlanRequest, has_chunks: bool, slots: ChunkSlots) -> Result<u32, String> {
     if !has_chunks {
         return Ok(0);
     }
-    match req.operands.last() {
+    // A forked call's forks table follows it (`ChunkSlots`).
+    let after = usize::from(slots.forked());
+    match req.operands.len().checked_sub(1 + after).map(|at| &req.operands[at]) {
         Some(table) if table.dtype == Dtype::S32 && table.dims.len() == 3 && table.dims[2] == 3 => {
             positive_u32_dim(table.dims[1], "chunks")
         }
-        _ => Err(format!("{}'s chunk table is its last operand, S32 [B, NC, 3]", req.composite_name)),
+        _ => Err(format!(
+            "{}'s chunk table is its last operand, S32 [B, NC, 3], a forked call's forks table after it",
+            req.composite_name
+        )),
     }
+}
+
+/// A forked chunked composite's table of memories (`slots_given`, `slots_held`) where its schema declares them,
+/// else none.
+fn slots_of(attrs: &mut AttrMap) -> Result<ChunkSlots, XlaError> {
+    let mut count = |key: &str| if attrs.declares(key) { attrs.take_u32(key, 0) } else { Ok(0) };
+    Ok(ChunkSlots { given: count("slots_given")?, held: count("slots_held")? })
 }
 
 /// `req`'s plan and whether its caller lets it write a state over its own input (`inplace`, a caller's
@@ -1214,6 +1249,8 @@ fn build_recurrence_plan(
                 requested_value_block: 0,
                 key_heads: 0,
                 chunks: 0,
+                reads: false,
+                slots: ChunkSlots::NONE,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1437,6 +1474,8 @@ fn build_recurrence_plan(
                 requested_value_block: 0,
                 key_heads: 0,
                 chunks: 0,
+                reads: false,
+                slots: ChunkSlots::NONE,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: Some(StagedStepExtra {
@@ -1494,10 +1533,11 @@ fn build_recurrence_plan(
             let requested_chunk_size = attrs.take_u32("requested_chunk_size", 0)?;
             let requested_value_block = attrs.take_u32("requested_value_block", 0)?;
             let has_chunks = attrs.take_bool("has_chunks", false)?;
+            let slots = slots_of(&mut attrs)?;
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
-            let chunks = match chunk_table(req, has_chunks) {
+            let chunks = match chunk_table(req, has_chunks, slots) {
                 Ok(chunks) => chunks,
                 Err(reason) => return Ok(Err(reason)),
             };
@@ -1539,6 +1579,8 @@ fn build_recurrence_plan(
                 requested_value_block,
                 key_heads,
                 chunks,
+                reads: false,
+                slots,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1576,10 +1618,13 @@ fn build_recurrence_plan(
             let requested_chunk_size = attrs.take_u32("requested_chunk_size", 0)?;
             let requested_value_block = attrs.take_u32("requested_value_block", 0)?;
             let has_chunks = attrs.take_bool("has_chunks", false)?;
+            // The WY launch's and its backward's reads of their own; the states' and outputs' launches read `W`.
+            let reads = attrs.declares("has_reads") && attrs.take_bool("has_reads", false)?;
+            let slots = slots_of(&mut attrs)?;
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
-            let chunks = match chunk_table(req, has_chunks) {
+            let chunks = match chunk_table(req, has_chunks, slots) {
                 Ok(chunks) => chunks,
                 Err(reason) => return Ok(Err(reason)),
             };
@@ -1618,6 +1663,8 @@ fn build_recurrence_plan(
                 requested_value_block,
                 key_heads,
                 chunks,
+                reads,
+                slots,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1717,6 +1764,8 @@ fn build_recurrence_plan(
                 requested_value_block: 0,
                 key_heads: 0,
                 chunks: 0,
+                reads: false,
+                slots: ChunkSlots::NONE,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1834,6 +1883,8 @@ fn build_recurrence_plan(
                 requested_value_block: 0,
                 key_heads: 0,
                 chunks: 0,
+                reads: false,
+                slots: ChunkSlots::NONE,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -2824,28 +2875,33 @@ mod tests {
     /// The delta rule's chunked forward and its WY form's backward, each planned at a gated delta net's shape (two
     /// batch rows of two value heads reading one key head, 128-wide keys and values over 100 tokens, a chunk and a
     /// tail of 36, a head's decay), its operands as the layer holds them (`[B, T, H, D]`), its plan round-tripped and
-    /// compiled to its own kernel; the states launch's entering and final states each where stated.
+    /// compiled to its own kernel; the states launch's entering and final states each where stated, and the WY
+    /// launch and its backward reading reads of their own beside, the states' launch refusing them.
     #[test]
     fn the_delta_rules_chunked_forward_and_wy_backward_plan_and_compile() {
         let b300 = b300_target(232_448);
         let (b, t, d, hv, hk) = (2u64, 100u64, 128u64, 2u64, 1u64);
         let nc = t.div_ceil(64);
-        let request = |name: &str, operands: Vec<TensorDesc>, results: Vec<TensorDesc>, states: bool| RegionPlanRequest {
-            composite_name: name.into(),
-            composite_version: 1,
-            target: b300,
-            operands,
-            results,
-            attrs: [
-                Some(("decay".into(), AttrValue::Str("per_head".into()))),
-                states.then(|| ("has_state_in".into(), AttrValue::Bool(true))),
-                states.then(|| ("has_state_out".into(), AttrValue::Bool(true))),
-            ]
-            .into_iter()
-            .flatten()
-            .collect(),
-            has_inplace_accumulator: false,
+        let read = |name: &str, operands: Vec<TensorDesc>, results: Vec<TensorDesc>, states: bool, reads: bool| {
+            RegionPlanRequest {
+                composite_name: name.into(),
+                composite_version: 1,
+                target: b300,
+                operands,
+                results,
+                attrs: [
+                    Some(("decay".into(), AttrValue::Str("per_head".into()))),
+                    states.then(|| ("has_state_in".into(), AttrValue::Bool(true))),
+                    states.then(|| ("has_state_out".into(), AttrValue::Bool(true))),
+                    reads.then(|| ("has_reads".into(), AttrValue::Bool(true))),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+                has_inplace_accumulator: false,
+            }
         };
+        let request = |name: &str, operands, results, states| read(name, operands, results, states, false);
         // Keys and queries a key head's, `[B, T, Hk, D]`; the rest a value head's, `[B, T, Hv, ..]`.
         let keys = || tensor(Dtype::Bf16, &[b, t, hk, d]);
         let tokens = |width: u64| tensor(Dtype::Bf16, &[b, t, hv, width]);
@@ -2862,6 +2918,12 @@ mod tests {
             (request(COMPOSITE_RECURRENCE_CHUNK_WU_BWD,
                      vec![keys(), tokens(d), gates(), gates(), tokens(64), tokens(d), tokens(d)],
                      vec![tokens(d), tokens(d), gates(), gates()], false), "rime_rec_cwu_bwd_"),
+            // The reads a key head's as the keys, after the decays; their gradient a value head's, after the decays'.
+            (read(COMPOSITE_RECURRENCE_CHUNK_WU, vec![keys(), tokens(d), gates(), gates(), keys()],
+                  vec![tokens(d), tokens(d), tokens(64)], false, true), "rime_rec_cfwd_wu_"),
+            (read(COMPOSITE_RECURRENCE_CHUNK_WU_BWD,
+                  vec![keys(), tokens(d), gates(), gates(), keys(), tokens(64), tokens(d), tokens(d)],
+                  vec![tokens(d), tokens(d), gates(), gates(), tokens(d)], false, true), "rime_rec_cwu_bwd_"),
         ];
         for (req, symbol) in cases {
             let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap() else {
@@ -2872,5 +2934,8 @@ mod tests {
             let compiled = compile_planned(&req, &plan);
             assert!(compiled.entry_symbol.starts_with(symbol), "{}", compiled.entry_symbol);
         }
+        let h = read(COMPOSITE_RECURRENCE_CHUNK_H, vec![keys(), tokens(d), tokens(d), gates(), state()],
+                     vec![chunks(), tokens(d), state()], true, true);
+        assert!(!matches!(plan_region(&h).unwrap(), PlanOutcome::Accepted(_)), "the states' launch reads `W` alone");
     }
 }

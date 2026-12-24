@@ -28,11 +28,11 @@ pub use decode::{
     emit_flash_decode_split_kv_ptx, emit_flash_decode_split_kv_ptx_with_facts,
 };
 pub use plan::{
-    AttentionLaunchPlan, BackwardMakes, GRADIENTS_MADE, output_delta_resources, passes_take,
+    AttentionLaunchPlan, BackwardMakes, GRADIENTS_MADE, checked_tile_cols, output_delta_resources, passes_take,
     AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind, CUDA_MAX_GRID_X,
     CUDA_MAX_GRID_YZ, PrefillResources, PrefillTileConfig, backward_columns, blackwell_prefill_consumers, owns_probability_tile, splits_key_tile,
     blackwell_prefill_lookahead, derive_attention_gqa_ratio, derive_attention_plan,
-    decode_merge_smem_bytes, decode_packed_heads, decode_pages_line_up, decode_runs_on_forward,
+    decode_merge_smem_bytes, decode_packed_heads, decode_pages_line_up, decode_runs_on_forward, tensor_cores_take_decode,
     derive_decode_gqa_group_tile, derive_decode_kv_splits, derive_prefill_resources, derive_vector_decode_plan,
     validate_paged_kv_alignment,
     validate_prefill_tiles, value_part, value_parts, values_share_keys, walks_one_key_tile,
@@ -288,10 +288,21 @@ pub(super) fn emit_softcap_tanh_f32(
 pub(super) use crate::codegen::ir::effective_local_swizzle;
 
 impl AttentionCodegenSpec {
+    /// The columns a tile holds of the query and key heads (`plan::checked_tile_cols`): the head's, then zeros up to the
+    /// products' step, which the loads fill and no store writes back; 0 past `u32`, which no tile takes.
+    pub(super) fn head_cols(&self) -> u32 {
+        checked_tile_cols(self.dtype, self.head_dim).unwrap_or(0)
+    }
+
+    /// The columns a tile holds of the value head, as of the query and key heads (`head_cols`).
+    pub(super) fn value_cols(&self) -> u32 {
+        checked_tile_cols(self.dtype, self.value_dim).unwrap_or(0)
+    }
+
     /// Whether each tile of keys of a Blackwell backward takes two CTAs (`backward_columns`): one accumulates `dV`, the
     /// other `dK` and `dQ`. A backward of the queries alone holds neither.
     pub(super) fn splits_key_gradients(&self) -> bool {
-        splits_key_tile(self.block_kv, self.head_dim, self.value_dim, !self.surface.dq_only)
+        splits_key_tile(self.block_kv, self.head_cols(), self.value_cols(), !self.surface.dq_only)
     }
 
     /// Blackwell backward: whether those probabilities take a tile of their own (`owns_probability_tile`).
@@ -299,28 +310,28 @@ impl AttentionCodegenSpec {
         owns_probability_tile(
             NvidiaIsaFamily::BlackwellTcgen05Tmem,
             self.block_kv,
-            self.head_dim,
-            self.value_dim,
+            self.head_cols(),
+            self.value_cols(),
             !self.surface.dq_only,
             self.surface.keeps_probabilities(),
         )
     }
 
-    /// The parts of the value head whose columns a forward's CTAs split (`plan::value_parts`), each multiplying the whole
-    /// scores by its own: `%r_vpart`, from column `%r_vpart_col` on (`surface::emit_forward_heads`).
+    /// The parts of the value head's columns that a forward's CTAs split (`plan::value_parts`), each multiplying the
+    /// whole scores by its own: `%r_vpart`, from column `%r_vpart_col` on (`surface::emit_forward_heads`).
     pub(super) fn value_parts(&self) -> u32 {
-        value_parts(self.direction == AttentionDirection::BackwardDkvDq, self.value_dim)
+        value_parts(self.direction == AttentionDirection::BackwardDkvDq, self.value_cols())
     }
 
-    /// The columns of the value head that a CTA multiplies by: its part's (`plan::value_part`).
+    /// The columns of the value head's tile that a CTA multiplies by: its part's (`plan::value_part`).
     pub(super) fn value_part(&self) -> u32 {
-        value_part(self.direction == AttentionDirection::BackwardDkvDq, self.value_dim)
+        value_part(self.direction == AttentionDirection::BackwardDkvDq, self.value_cols())
     }
 
     /// Whether the last part of the value head starts before the others' end, so that it ends with the head: its first
     /// columns, which the part before writes, it multiplies but leaves (`%r_vpart_keep`, `surface::emit_forward_heads`).
     pub(super) fn value_parts_overlap(&self) -> bool {
-        self.value_parts() * self.value_part() != self.value_dim
+        self.value_parts() * self.value_part() != self.value_cols()
     }
 
     /// Whether the forward reads its values from the keys' tile, of which they are the leading columns
@@ -334,7 +345,7 @@ impl AttentionCodegenSpec {
             self.block_kv
         };
         let part_bytes = self.dtype.checked_tile_bytes(self.value_part()).unwrap_or(0);
-        let value_bytes = self.dtype.checked_tile_bytes(self.value_dim).unwrap_or(0);
+        let value_bytes = self.dtype.checked_tile_bytes(self.value_cols()).unwrap_or(0);
         let staged = self.surface.staged_key_bytes(self.head_dim, self.value_dim);
         values_share_keys(!forward, self.surface.values_in_key, staged, cta_div, self.block_kv, pv_k, part_bytes, value_bytes)
     }
@@ -408,11 +419,12 @@ impl AttentionCodegenSpec {
             return Err(IsaLegalityError::CtaGroup2UnsupportedOnTarget);
         }
         let cta_div = if is_blackwell_dc && self.uses_cta_group_2 { 2u32 } else { 1u32 };
-        if !self.block_q.is_multiple_of(cta_div)
-            || !self.block_kv.is_multiple_of(cta_div)
-            || !self.head_dim.is_multiple_of(cta_div)
-            || !self.value_dim.is_multiple_of(cta_div)
-        {
+        if !self.block_q.is_multiple_of(cta_div) || !self.block_kv.is_multiple_of(cta_div) {
+            return Err(self.tile_misaligned());
+        }
+        // A head's columns go 16 bytes at a time, which a load fills past the head with zeros (`head_cols`).
+        let unit = 16 / self.dtype.checked_tile_bytes(1).unwrap_or(2);
+        if !self.head_dim.is_multiple_of(unit) || !self.value_dim.is_multiple_of(unit) {
             return Err(self.tile_misaligned());
         }
         validate_prefill_tiles(
@@ -421,8 +433,8 @@ impl AttentionCodegenSpec {
             self.dtype,
             self.block_q / cta_div,
             self.block_kv,
-            self.head_dim,
-            self.value_dim,
+            self.head_cols(),
+            self.value_cols(),
             self.uses_cta_group_2,
         )
         .map_err(|err| self.plan_error(err))?;
@@ -430,7 +442,7 @@ impl AttentionCodegenSpec {
     }
 
     fn tile_misaligned(&self) -> IsaLegalityError {
-        IsaLegalityError::TileAlignmentInvalid { tile_m: self.block_q, tile_n: self.block_kv, tile_k: self.head_dim }
+        IsaLegalityError::TileAlignmentInvalid { tile_m: self.block_q, tile_n: self.block_kv, tile_k: self.head_cols() }
     }
 
     /// A planner's refusal as the legalizer states it.
@@ -456,8 +468,8 @@ impl AttentionCodegenSpec {
             dtype: self.dtype,
             block_q: self.block_q,
             block_kv: self.block_kv,
-            head_dim: self.head_dim,
-            value_dim: self.value_dim,
+            head_dim: self.head_cols(),
+            value_dim: self.value_cols(),
             stages: self.stages,
             cta_div,
             one_tile: output_over_scores(is_bwd, self.walk_mask(), (self.block_q, self.block_kv), &self.surface),
@@ -470,7 +482,7 @@ impl AttentionCodegenSpec {
         .map_err(|err| self.plan_error(err))?;
         let uses_tma = target_supports_tma(self.target_sm);
         if uses_tma {
-            check_tma_swizzle_row(self.target_sm, self.dtype, self.head_dim, self.swizzle)?;
+            check_tma_swizzle_row(self.target_sm, self.dtype, self.head_cols(), self.swizzle)?;
             if is_blackwell_dc || is_bwd {
                 let p_swz = effective_local_swizzle(self.dtype, res.pv_k, self.swizzle);
                 check_tma_swizzle_row(self.target_sm, self.dtype, res.pv_k, p_swz)?;
@@ -491,7 +503,7 @@ impl AttentionCodegenSpec {
             mma_dtype: self.dtype,
             tile_m,
             tile_n: self.block_kv,
-            tile_k: self.head_dim,
+            tile_k: self.head_cols(),
             stages: self.stages,
             smem_bytes,
             tmem_columns: res.tmem_columns,
@@ -641,6 +653,8 @@ pub fn plan_attention_with_facts(
             !matches!(spec.dtype, MmaDType::Bf16 | MmaDType::F16)
                 || surface.quantized()
                 || codes.scales == CodeScales::Block32 && !(spec.head_dim.is_multiple_of(32) && spec.value_dim.is_multiple_of(32))
+                // A row of codes lands 16 of them a copy, its rows 16 bytes apart.
+                || !(spec.head_dim.is_multiple_of(16) && spec.value_dim.is_multiple_of(16))
         })
     {
         return Err(AttentionPlanError::InvalidDimensions.into());
@@ -682,7 +696,7 @@ pub fn plan_attention_with_facts(
             normalized_spec.dtype,
             normalized_spec.block_q,
             normalized_spec.block_kv,
-            normalized_spec.value_dim,
+            normalized_spec.value_cols(),
         )?;
         let (delta_smem, delta_tmem) = (resources.smem_bytes, resources.tmem_columns);
         let delta_req = IsaRequest {
@@ -690,7 +704,7 @@ pub fn plan_attention_with_facts(
             mma_dtype: normalized_spec.dtype,
             tile_m: normalized_spec.block_q,
             tile_n: normalized_spec.block_kv.min(normalized_spec.block_q),
-            tile_k: normalized_spec.value_dim,
+            tile_k: normalized_spec.value_cols(),
             stages: 1,
             smem_bytes: delta_smem,
             tmem_columns: delta_tmem,
@@ -748,7 +762,7 @@ pub fn plan_attention_with_facts(
     };
     legalize_nvidia_request_with_facts(pv_req, facts).map_err(AttentionPlanError::Legalize)?;
     if matches!(normalized_spec.direction, AttentionDirection::BackwardDkvDq) {
-        for width in [normalized_spec.head_dim, normalized_spec.value_dim] {
+        for width in [normalized_spec.head_cols(), normalized_spec.value_cols()] {
             let dk_dv_req = IsaRequest {
                 tile_m: normalized_spec.block_kv,
                 tile_n: width,
@@ -1264,16 +1278,17 @@ fn build_attention_formal_abi(
             (spec.block_q, spec.block_kv, spec.value_part())
         };
         let v_swz = effective_local_swizzle(spec.dtype, local_dv, spec.swizzle);
-        let qk_swz = if forward { spec.swizzle } else { effective_local_swizzle(spec.dtype, spec.head_dim, spec.swizzle) };
-        tma_expectations.push(if spec.packed_heads > 1 { packed_map(0, spec.head_dim, qk_swz)? } else { map(0, local_q, spec.head_dim, qk_swz)? });
+        // A box spans the tile's columns: those past the head lie past the tensor, which fills them with zeros.
+        let qk_swz = if forward { spec.swizzle } else { effective_local_swizzle(spec.dtype, spec.head_cols(), spec.swizzle) };
+        tma_expectations.push(if spec.packed_heads > 1 { packed_map(0, spec.head_cols(), qk_swz)? } else { map(0, local_q, spec.head_cols(), qk_swz)? });
         if keys_by_tma {
-            tma_expectations.push(key_map(1, surface::keys_a_load(spec, local_kv), spec.head_dim, qk_swz)?);
+            tma_expectations.push(key_map(1, surface::keys_a_load(spec, local_kv), spec.head_cols(), qk_swz)?);
             // Values in the keys come through the keys' map.
             let v_rows = if surface.values_in_key { local_kv } else { spec.block_kv };
             tma_expectations.push(key_map(2, surface::keys_a_load(spec, v_rows), local_dv, v_swz)?);
         }
         if !forward {
-            tma_expectations.push(map(3, spec.block_q, spec.value_dim, v_swz)?);
+            tma_expectations.push(map(3, spec.block_q, spec.value_cols(), v_swz)?);
         }
     }
 
@@ -1431,7 +1446,7 @@ fn emit_tma_head_rows(
         body,
         spec.dtype,
         spec.swizzle,
-        spec.head_dim,
+        spec.head_cols(),
         rows,
         dst_reg,
         tmap_reg,
@@ -1834,8 +1849,9 @@ fn emit_two_row_initial(body: &mut Vec<String>, spec: &AttentionCodegenSpec, o_g
                 format!("add.u32 %r_col_cur, %r_col_base, {};", g * 8),
                 "mul.wide.u32 %rd_off, %r_col_cur, 4;".into(),
                 "add.u64 %rd_ptr, %rd_bh_off, %rd_off;".into(),
-                format!("@%p_in_q ld.global.v2.f32 {{%f_o{even}, %f_o{odd}}}, [%rd_ptr];"),
             ]);
+            let guard = emit_value_columns_bound(body, spec, (Some("%r_col_cur"), 0), "@%p_in_q ");
+            body.push(format!("{guard}ld.global.v2.f32 {{%f_o{even}, %f_o{odd}}}, [%rd_ptr];"));
             if let Some(alpha) = &alpha {
                 body.extend([format!("mul.f32 %f_o{even}, %f_o{even}, {alpha};"), format!("mul.f32 %f_o{odd}, %f_o{odd}, {alpha};")]);
             }
@@ -1950,8 +1966,13 @@ fn emit_output_row_address(body: &mut Vec<String>, spec: &AttentionCodegenSpec, 
 /// Emits the store of the output's columns from `col` on (`col_reg` a register holding it, else the immediate `col`), the
 /// values in `regs` (an even count), of the row at `row` under `pred` (`""` none): `f32`, or pairs in the queries' type
 /// where the output is narrow (`narrow_output`). A gated output stores them before its gate where the forward keeps them
-/// (`%rd_ou_row`), then gated (`surface::emit_gate_values`).
+/// (`%rd_ou_row`), then gated (`surface::emit_gate_values`). A value head narrower than its tile (`value_cols`) has no
+/// columns past it: the columns of one call lie on one side of its end (of 8 columns each, as its width is), a call
+/// known to lie past it stores nothing, and one whose columns a register holds stores under their bound.
 fn emit_output_values(body: &mut Vec<String>, spec: &AttentionCodegenSpec, row: &str, (col_reg, col): (Option<&str>, u32), regs: &[String], pred: &str) {
+    if value_columns_past(spec, (col_reg, col)) {
+        return;
+    }
     // The last part of an overlapping value head leaves the columns the part before writes (`value_parts_overlap`): a
     // call's columns lie in one group of 16, which the parts' first columns are multiples of.
     let kept;
@@ -1969,6 +1990,8 @@ fn emit_output_values(body: &mut Vec<String>, spec: &AttentionCodegenSpec, row: 
     } else {
         pred
     };
+    let bounded = emit_value_columns_bound(body, spec, (col_reg, col), pred);
+    let pred = bounded.as_str();
     let elem = if spec.narrow_output() { spec.dtype.checked_tile_bytes(1).unwrap_or(2) } else { 4 };
     let store = |body: &mut Vec<String>, row: &str| {
         let addr = match col_reg {
@@ -2010,6 +2033,37 @@ fn emit_output_values(body: &mut Vec<String>, spec: &AttentionCodegenSpec, row: 
     store(body, row);
 }
 
+/// Whether the value head's columns from `col` on (`col_reg` a register holding them, else the immediate `col`) lie past
+/// a head narrower than its tile (`value_cols`), as known when they are emitted: of one part, at known columns.
+fn value_columns_past(spec: &AttentionCodegenSpec, (col_reg, col): (Option<&str>, u32)) -> bool {
+    col_reg.is_none() && spec.value_parts() == 1 && col >= spec.value_dim
+}
+
+/// The guard of an access to the value head's columns from `col` on (`col_reg` a register holding them, else the
+/// immediate `col`), under `pred` (`""` none), the columns of one access on one side of the head's end (8 of them each, as
+/// a head's width is): `pred`, beside the columns' bound in `%p_ocol` where the head is narrower than its tile
+/// (`value_cols`) and where they are is known only as the kernel runs (a register's, or past a part's first column).
+fn emit_value_columns_bound(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (col_reg, col): (Option<&str>, u32), pred: &str) -> String {
+    let parted = spec.value_parts() > 1;
+    if spec.value_dim == spec.value_cols() || col_reg.is_none() && !parted {
+        return pred.to_string();
+    }
+    // The columns' first of the head: past the part's first (`%r_vpart_col`) where the head is in parts.
+    let first = match col_reg {
+        Some(reg) if parted => {
+            body.push(format!("add.u32 %r_ocol_at, %r_vpart_col, {reg};"));
+            "%r_ocol_at"
+        }
+        Some(reg) => reg,
+        None => "%r_vpart_col",
+    };
+    body.extend([format!("add.u32 %r_ocol_at, {first}, {col};"), format!("setp.lt.u32 %p_ocol, %r_ocol_at, {};", spec.value_dim)]);
+    if let Some(guard) = pred.trim().strip_prefix('@') {
+        body.push(format!("and.pred %p_ocol, %p_ocol, {guard};"));
+    }
+    "@%p_ocol ".into()
+}
+
 /// Emits `%r_v_part_off`, where a forward reads its part of the values (`value_parts`) from the keys' tile
 /// (`values_share_keys`): the bytes before the part's first column in a tile `layout` lays out, whose atoms (or rows)
 /// that column starts.
@@ -2033,13 +2087,27 @@ fn values_at(spec: &AttentionCodegenSpec, dst: &str, keys: &str, kv_tile_bytes: 
 
 /// Emits, where a forward gathers its values a row at a time from `src` and takes a part of them (`value_parts`), the
 /// address `%rd_v_part` of the part's first column of `src`'s first row, and returns the register its rows start at.
-fn emit_values_source(body: &mut Vec<String>, spec: &AttentionCodegenSpec, src: &'static str) -> &'static str {
+fn emit_values_source(body: &mut Vec<String>, spec: &AttentionCodegenSpec, src: &'static str) -> Source {
     if spec.value_parts() == 1 || spec.values_share_keys() {
-        return src;
+        return Source { at: src, first: None };
     }
     let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
     body.extend([format!("mul.wide.u32 %rd_v_part, %r_vpart_col, {elem};"), format!("add.u64 %rd_v_part, %rd_v_part, {src};")]);
-    "%rd_v_part"
+    Source { at: "%rd_v_part", first: Some("%r_vpart_col") }
+}
+
+/// Where a gather's rows start (`emit_key_gather`): the operand's register, and where they start a part of its rows,
+/// the register of the part's first column.
+#[derive(Clone, Copy)]
+struct Source {
+    at: &'static str,
+    first: Option<&'static str>,
+}
+
+impl From<&'static str> for Source {
+    fn from(at: &'static str) -> Self {
+        Self { at, first: None }
+    }
 }
 
 /// The registers of a forward's part of the values (`emit_shared_values_offset`, `emit_values_source`, and the column of
@@ -2082,9 +2150,9 @@ fn key_load_registers(spec: &AttentionCodegenSpec, has: &[&str]) -> Vec<PtxRegDe
     let gathers = spec.gathers_keys() || !target_supports_tma(spec.target_sm);
     let (mut u32s, mut u64s, mut preds) = (Vec::new(), Vec::new(), Vec::new());
     if gathers {
-        u32s.extend(["%r_cp", "%r_cp_row", "%r_cp_col", "%r_cp_bytes", "%r_g_row", "%r_dst", "%r_src_size"]);
+        u32s.extend(["%r_cp", "%r_cp_row", "%r_cp_col", "%r_cp_bytes", "%r_g_row", "%r_dst", "%r_src_size", "%r_cp_lim"]);
         u64s.extend(["%rd_k", "%rd_v", "%rd_ptr", "%rd_tmp"]);
-        preds.extend(["%p_cp_done", "%p_cp_in"]);
+        preds.extend(["%p_cp_done", "%p_cp_in", "%p_cp_col"]);
         if pages.is_some() {
             preds.push("%p_cp_pg");
         }
@@ -2114,7 +2182,7 @@ fn emit_query_tile(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &st
             body,
             spec.dtype,
             spec.swizzle,
-            spec.head_dim,
+            spec.head_cols(),
             (spec.block_q, tokens, tokens),
             dst,
             "%rd_tmap_q",
@@ -2219,12 +2287,13 @@ impl TileLayout {
 
 /// Emits the copy of a tile of keys or values, `rows` rows from key `kv` on, into `dst` as `layout` lays them, 16 bytes
 /// at a time by the `lanes` threads that `lane` numbers: each row from where `emit_key_row_address` finds it (`src`, rows
-/// of `src_row_bytes`), zeros past the keys or from a page outside the pool.
+/// of `src_row_bytes`), zeros past the keys, from a page outside the pool, or past the row (the tile's columns past a
+/// head, `head_cols`, from the source's first column on).
 #[allow(clippy::too_many_arguments)]
 fn emit_key_gather(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
-    (dst, src, src_row_bytes): (&str, &str, u32),
+    (dst, src, src_row_bytes): (&str, Source, u32),
     layout: TileLayout,
     (kv, rows): (&str, u32),
     (lane, lanes): (&str, u32),
@@ -2251,8 +2320,22 @@ fn emit_key_gather(
             "selp.u32 %r_kv_page, %r_kv_page, 0, %p_cp_in;".into(),
         ]);
     }
+    // The tile's columns that pass the row's end, of a head narrower than its tile or a part's past the head, are zeros.
+    let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
+    match src.first {
+        Some(first) => body.extend([
+            format!("mad.lo.u32 %r_cp_lim, {first}, {elem}, %r_cp_col;"),
+            format!("setp.lt.u32 %p_cp_col, %r_cp_lim, {src_row_bytes};"),
+            "and.pred %p_cp_in, %p_cp_in, %p_cp_col;".into(),
+        ]),
+        None if layout.row_bytes > src_row_bytes => body.extend([
+            format!("setp.lt.u32 %p_cp_col, %r_cp_col, {src_row_bytes};"),
+            "and.pred %p_cp_in, %p_cp_in, %p_cp_col;".into(),
+        ]),
+        None => {}
+    }
     body.push("selp.u32 %r_src_size, 16, 0, %p_cp_in;".into());
-    surface::emit_key_row_address(body, spec, "%rd_ptr", src, "%r_g_row", src_row_bytes);
+    surface::emit_key_row_address(body, spec, "%rd_ptr", src.at, "%r_g_row", src_row_bytes);
     body.extend(["cvt.u64.u32 %rd_tmp, %r_cp_col;".into(), "add.u64 %rd_ptr, %rd_ptr, %rd_tmp;".into()]);
     layout.emit_place(body, ("%r_dst", dst), ("%r_cp_row", "%r_cp_col", "%r_cp_bytes"));
     body.extend([
@@ -2335,9 +2418,9 @@ fn build_blackwell_tcgen05_attn_kernel(
     let tc_k = spec.dtype.tcgen05_k();
     let bits = spec.dtype.element_bits();
     let pv_k = align_up(spec.block_kv, tc_k);
-    let raw_q_bytes = spec.dtype.checked_tile_bytes(local_q * spec.head_dim).unwrap_or(0);
+    let raw_q_bytes = spec.dtype.checked_tile_bytes(local_q * spec.head_cols()).unwrap_or(0);
     let q_bytes = align_up(raw_q_bytes, 1024);
-    let k_tile_bytes = spec.dtype.checked_tile_bytes(local_kv * spec.head_dim).unwrap_or(0);
+    let k_tile_bytes = spec.dtype.checked_tile_bytes(local_kv * spec.head_cols()).unwrap_or(0);
     let v_tile_bytes = if shares { 0 } else { spec.dtype.checked_tile_bytes(spec.block_kv * local_dv).unwrap_or(0) };
     let v_stage_bytes = if shares { 0 } else { spec.dtype.checked_tile_bytes(pv_k * local_dv).unwrap_or(0) };
     let kv_tx_bytes = k_tile_bytes + v_tile_bytes;
@@ -2382,9 +2465,9 @@ fn build_blackwell_tcgen05_attn_kernel(
     let (v_lbo, v_sbo) = swizzle_mn_major_lbo_sbo(v_swz, pv_k);
     let qk_desc_hi = encode_tcgen05_smem_desc(0, lbo, sbo, 0, spec.swizzle);
     let v_desc_hi = encode_tcgen05_smem_desc(0, v_lbo, v_sbo, 0, v_swz);
-    let qk_steps = (spec.head_dim / tc_k).max(1);
+    let qk_steps = (spec.head_cols() / tc_k).max(1);
     let pv_steps = (pv_k / tc_k).max(1);
-    let d_atom_bytes = tma_atom_bytes(spec.dtype, spec.swizzle, spec.head_dim);
+    let d_atom_bytes = tma_atom_bytes(spec.dtype, spec.swizzle, spec.head_cols());
     let v_atom_bytes = tma_atom_bytes(spec.dtype, v_swz, local_dv);
     let tc_k_bytes = spec.dtype.checked_tile_bytes(tc_k).unwrap_or(16);
     let p_step_cols = tc_k / per_col;
@@ -2472,7 +2555,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     ]);
     emit_key_sources(&mut body, spec);
     surface::emit_forward_heads(&mut body, spec);
-    emit_shared_values_offset(&mut body, spec, TileLayout::of(spec, (spec.head_dim, spec.swizzle, local_kv, true)));
+    emit_shared_values_offset(&mut body, spec, TileLayout::of(spec, (spec.head_cols(), spec.swizzle, local_kv, true)));
     // A pair's CTA loads its half of its part's columns.
     if pair && spec.value_parts() > 1 {
         body.push("add.u32 %r_v_col_base, %r_v_col_base, %r_vpart_col;".into());
@@ -2893,7 +2976,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
     let (k_row_bytes, v_row_bytes) = (elem * spec.head_dim, if spec.surface.values_in_key { elem * spec.head_dim } else { elem * spec.value_dim });
     let v_src = if spec.surface.values_in_key { "%rd_k" } else { "%rd_v" };
-    let k_layout = TileLayout::of(spec, (spec.head_dim, spec.swizzle, local_kv, true));
+    let k_layout = TileLayout::of(spec, (spec.head_cols(), spec.swizzle, local_kv, true));
     let v_layout = TileLayout::of(spec, (local_dv, v_swz, pv_k, true));
     if let Some(codes) = &codes {
         // This stage's codes as a group of copies, then the stage before's, landed, into its tiles: its products wait on
@@ -2920,7 +3003,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         emit_key_gather(
             &mut body,
             spec,
-            ("%r_load_k", "%rd_k", k_row_bytes),
+            ("%r_load_k", "%rd_k".into(), k_row_bytes),
             k_layout,
             ("%r_k_kv_row", local_kv),
             ("%r_lane", 32),
@@ -2939,7 +3022,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             &mut body,
             spec,
             ("%r_load_k", "%rd_tmap_k", "%r_load_bar"),
-            (spec.head_dim, spec.swizzle),
+            (spec.head_cols(), spec.swizzle),
             (local_kv, local_kv),
             "%r_k_kv_row",
             None,
@@ -3079,10 +3162,12 @@ fn build_blackwell_tcgen05_attn_kernel(
         let alpha = surface::carried_alpha(spec, "0");
         for chunk in 0..o_chunks {
             for i in 0..16 {
-                body.extend([
-                    format!("mov.f32 %f_o{i}, 0f00000000;"),
-                    format!("@%p_in_q ld.global.f32 %f_o{i}, [%rd_out + {}];", (chunk * 16 + i) * 4),
-                ]);
+                let col = chunk * 16 + i;
+                body.push(format!("mov.f32 %f_o{i}, 0f00000000;"));
+                if !value_columns_past(spec, (None, col)) {
+                    let guard = emit_value_columns_bound(&mut body, spec, (None, col), "@%p_in_q ");
+                    body.push(format!("{guard}ld.global.f32 %f_o{i}, [%rd_out + {}];", col * 4));
+                }
                 if let Some(alpha) = &alpha {
                     body.push(format!("mul.f32 %f_o{i}, %f_o{i}, {alpha};"));
                 }
@@ -3356,7 +3441,16 @@ fn build_blackwell_tcgen05_attn_kernel(
     emit_output_row_address(&mut body, spec, &row0, "%rd_out", "%rd_off");
 
     let o_regs: Vec<String> = (0..16).map(|i| format!("%f_o{i}")).collect();
-    let store_o = |body: &mut Vec<String>, chunk: u32| emit_output_values(body, spec, "%rd_out", (None, chunk * 16), &o_regs, "@%p_in_q ");
+    // A value head narrower than its tile ends within a chunk: its halves of 8 columns, each on one side of the end.
+    let store_o = |body: &mut Vec<String>, chunk: u32| {
+        if spec.value_dim < spec.value_cols() {
+            for half in 0..2 {
+                emit_output_values(body, spec, "%rd_out", (None, chunk * 16 + half * 8), &o_regs[8 * half as usize..8 * (half as usize + 1)], "@%p_in_q ");
+            }
+        } else {
+            emit_output_values(body, spec, "%rd_out", (None, chunk * 16), &o_regs, "@%p_in_q ");
+        }
+    };
     for chunk in 0..o_chunks {
         // Without a tile of keys the output holds nothing, unless a carried sum of values is there.
         if !carried {
@@ -3586,12 +3680,12 @@ fn emit_pack_p(body: &mut Vec<String>, dtype: MmaDType, base: u32, word: u32) ->
 fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block: u32) -> PtxKernel {
     let raw_q_bytes = spec
         .dtype
-        .checked_tile_bytes(spec.block_q * spec.head_dim)
+        .checked_tile_bytes(spec.block_q * spec.head_cols())
         .unwrap_or(0);
     let q_bytes = align_up(raw_q_bytes, 1024);
     let kv_tile_bytes = spec
         .dtype
-        .checked_tile_bytes(spec.block_kv * spec.head_dim)
+        .checked_tile_bytes(spec.block_kv * spec.head_cols())
         .unwrap_or(0);
     // The CTA's part of the values (`value_parts`), a tile of its own unless it reads them from the keys' tile.
     let part = spec.value_part();
@@ -3614,7 +3708,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     let desc_v_base = encode_smem_matrix_desc(0, v_lbo, v_sbo, 0, v_swz);
     let dtype_ptx = spec.dtype.ptx_elem();
     let wk = spec.dtype.wgmma_k();
-    let qk_steps = (spec.head_dim / wk).max(1);
+    let qk_steps = (spec.head_cols() / wk).max(1);
     let pv_steps = (spec.block_kv / wk).max(1);
     let wgmma_n = spec.block_kv;
     let o_n = part;
@@ -3634,7 +3728,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         .collect::<Vec<_>>()
         .join(", ");
     let consumers = spec.block_q / 64;
-    let d_atom_bytes = tma_atom_bytes(spec.dtype, spec.swizzle, spec.head_dim);
+    let d_atom_bytes = tma_atom_bytes(spec.dtype, spec.swizzle, spec.head_cols());
 
     let mut body: Vec<String> = Vec::new();
     if spec.uses_pdl {
@@ -3657,7 +3751,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     emit_key_sources(&mut body, spec);
     surface::emit_forward_heads(&mut body, spec);
     surface::emit_surface_setup(&mut body, spec);
-    emit_shared_values_offset(&mut body, spec, TileLayout::of(spec, (spec.head_dim, spec.swizzle, spec.block_kv, true)));
+    emit_shared_values_offset(&mut body, spec, TileLayout::of(spec, (spec.head_cols(), spec.swizzle, spec.block_kv, true)));
     if spec.softcap {
         // Fold `log2(e)` into `%f_cap` once in the prologue so `(s * log2e) / (cap * log2e) == s / cap`
         // and `tanh(s / cap) * (cap * log2e)` directly feeds `ex2.approx.f32` with zero inner-loop tax.
@@ -3764,7 +3858,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
     let k_row_bytes = elem * spec.head_dim;
     let (v_src, v_row_bytes) = if spec.surface.values_in_key { ("%rd_k", k_row_bytes) } else { ("%rd_v", elem * spec.value_dim) };
-    let k_layout = TileLayout::of(spec, (spec.head_dim, spec.swizzle, spec.block_kv, true));
+    let k_layout = TileLayout::of(spec, (spec.head_cols(), spec.swizzle, spec.block_kv, true));
     let v_layout = TileLayout::of(spec, (part, v_swz, spec.block_kv, true));
     if let Some(codes) = &codes {
         // This stage's codes as a group of copies, then the stage before's, landed, into its tiles (`emit_code_stage_end`).
@@ -3789,7 +3883,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         emit_key_gather(
             &mut body,
             spec,
-            ("%r_k_addr", "%rd_k", k_row_bytes),
+            ("%r_k_addr", "%rd_k".into(), k_row_bytes),
             k_layout,
             ("%r_kv", spec.block_kv),
             ("%r_lane", 32),
@@ -3807,7 +3901,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
                 kv_tile_bytes + v_tile_bytes
             ));
         }
-        emit_key_tile(&mut body, spec, ("%r_k_addr", "%rd_tmap_k", "%r_kv_bar"), (spec.head_dim, spec.swizzle), (spec.block_kv, spec.block_kv), "%r_kv", None);
+        emit_key_tile(&mut body, spec, ("%r_k_addr", "%rd_tmap_k", "%r_kv_bar"), (spec.head_cols(), spec.swizzle), (spec.block_kv, spec.block_kv), "%r_kv", None);
     }
     if rounds {
         body.push("@%p_peak bra L_H_PROD_NEXT;".into());
@@ -4188,12 +4282,12 @@ fn build_mma_sync_attn_kernel(
     let mk = spec.dtype.mma_sync_k();
     let raw_q_bytes = spec
         .dtype
-        .checked_tile_bytes(spec.block_q * spec.head_dim)
+        .checked_tile_bytes(spec.block_q * spec.head_cols())
         .unwrap_or(0);
     let q_bytes = align_up(raw_q_bytes, 1024);
     let kv_tile_bytes = spec
         .dtype
-        .checked_tile_bytes(spec.block_kv * spec.head_dim)
+        .checked_tile_bytes(spec.block_kv * spec.head_cols())
         .unwrap_or(0);
     // The CTA's part of the values (`value_parts`), a tile of its own unless it reads them from the keys' tile.
     let part = spec.value_part();
@@ -4207,14 +4301,22 @@ fn build_mma_sync_attn_kernel(
     // A cache of codes lands each stage's codes in its area, the ring's stage, which every thread takes into the one set
     // of tiles right before it multiplies them (`plan::key_tile_sets` of an `mma.sync` family).
     let codes = codes::CodeStage::of(spec, kv_base + kv_stage_stride);
-    let q_row_bytes = spec.dtype.checked_tile_bytes(spec.head_dim).unwrap_or(0);
+    // A row of the query and key tiles, and of the heads in memory, which the tiles' columns pass where a head is narrower.
+    let q_row_bytes = spec.dtype.checked_tile_bytes(spec.head_cols()).unwrap_or(0);
+    let head_bytes = spec.dtype.checked_tile_bytes(spec.head_dim).unwrap_or(0);
     // The values' rows in memory: the keys' where the values are their leading columns.
-    let v_src_row_bytes = if spec.surface.values_in_key { q_row_bytes } else { spec.dtype.checked_tile_bytes(spec.value_dim).unwrap_or(0) };
+    let v_src_row_bytes = if spec.surface.values_in_key { head_bytes } else { spec.dtype.checked_tile_bytes(spec.value_dim).unwrap_or(0) };
     // The CTA's tile of values: its part's columns, or the keys' tile where it reads them from there.
     let v_swz = if shares { spec.swizzle } else { effective_local_swizzle(spec.dtype, part, spec.swizzle) };
     let v_row_bytes = if shares { q_row_bytes } else { spec.dtype.checked_tile_bytes(part).unwrap_or(0) };
-    let v_width = if shares { spec.head_dim } else { part };
-    let qk_steps = (spec.head_dim / mk).max(1);
+    let v_width = if shares { spec.head_cols() } else { part };
+    // A part of the values that the keys' atoms hold (`TileLayout::emit_place`), each load placed by its own column from
+    // the part's first on: an unswizzled map's atoms, up to a box's 256 columns, may hold a part's first column inside.
+    let places_part = shares && spec.value_parts() > 1 && uses_tma;
+    let key_layout = TileLayout::of(spec, (spec.head_cols(), spec.swizzle, spec.block_kv, uses_tma));
+    // A stage's values from its keys at `tiles`: the keys' tile itself where each load places its own column.
+    let values_of = |tiles: &str| if places_part { format!("mov.u32 %r_v_addr, {tiles};") } else { values_at(spec, "%r_v_addr", tiles, kv_tile_bytes) };
+    let qk_steps = (spec.head_cols() / mk).max(1);
     let pv_steps = (spec.block_kv / mk).max(1);
     let s_groups = (spec.block_kv / 8).max(2);
     let s_regs = s_groups * 4;
@@ -4241,7 +4343,9 @@ fn build_mma_sync_attn_kernel(
     ]);
     surface::emit_forward_heads(&mut body, spec);
     surface::emit_surface_setup(&mut body, spec);
-    emit_shared_values_offset(&mut body, spec, TileLayout::of(spec, (spec.head_dim, spec.swizzle, spec.block_kv, uses_tma)));
+    if !places_part {
+        emit_shared_values_offset(&mut body, spec, key_layout);
+    }
     surface::emit_query_row(&mut body, spec, "0", "%r_local_q");
     body.push("add.u32 %r_q_r1, %r_local_q, 8;".into());
     surface::emit_query_row(&mut body, spec, "1", "%r_q_r1");
@@ -4315,8 +4419,12 @@ fn build_mma_sync_attn_kernel(
         body.extend([
             "setp.lt.u32 %p_cp_in, %r_g_row, %r_seq_q;".into(),
             "selp.u32 %r_g_row, %r_g_row, 0, %p_cp_in;".into(),
-            "selp.u32 %r_src_size, 16, 0, %p_cp_in;".into(),
         ]);
+        // The tile's columns past a narrower head are zeros.
+        if q_row_bytes > head_bytes {
+            body.extend([format!("setp.lt.u32 %p_cp_col, %r_cp_col, {head_bytes};"), "and.pred %p_cp_in, %p_cp_in, %p_cp_col;".into()]);
+        }
+        body.push("selp.u32 %r_src_size, 16, 0, %p_cp_in;".into());
         surface::emit_row_address(
             &mut body,
             spec,
@@ -4325,7 +4433,7 @@ fn build_mma_sync_attn_kernel(
             "%rd_q",
             ("%r_g_row", "%r_seq_q"),
             ("%r_bid_bh", q_head),
-            q_row_bytes,
+            head_bytes,
         );
         body.extend([
             "cvt.u64.u32 %rd_tmp, %r_cp_col;".into(),
@@ -4390,7 +4498,7 @@ fn build_mma_sync_attn_kernel(
     // The first walk loads the keys alone.
     let load = |body: &mut Vec<String>, tile: &str, suffix: &str| {
         position(body, tile, "%r_load_kv");
-        body.push(values_at(spec, "%r_v_addr", "%r_sbase", kv_tile_bytes));
+        body.push(values_of("%r_sbase"));
         if keys_by_tma {
             if rounds {
                 body.extend([
@@ -4403,7 +4511,7 @@ fn build_mma_sync_attn_kernel(
                     kv_tile_bytes + v_tile_bytes
                 ));
             }
-            emit_key_tile(body, spec, ("%r_sbase", "%rd_tmap_k", "%r_kv_bar"), (spec.head_dim, spec.swizzle), (block_kv, block_kv), "%r_load_kv", None);
+            emit_key_tile(body, spec, ("%r_sbase", "%rd_tmap_k", "%r_kv_bar"), (spec.head_cols(), spec.swizzle), (block_kv, block_kv), "%r_load_kv", None);
             if shares {
                 return;
             }
@@ -4427,8 +4535,8 @@ fn build_mma_sync_attn_kernel(
         emit_key_gather(
             body,
             spec,
-            ("%r_sbase", "%rd_k", q_row_bytes),
-            TileLayout::of(spec, (spec.head_dim, spec.swizzle, block_kv, uses_tma)),
+            ("%r_sbase", "%rd_k".into(), head_bytes),
+            TileLayout::of(spec, (spec.head_cols(), spec.swizzle, block_kv, uses_tma)),
             ("%r_load_kv", block_kv),
             ("%r_tid", threads_per_block),
             &format!("K_{suffix}"),
@@ -4501,7 +4609,7 @@ fn build_mma_sync_attn_kernel(
         position(body, "%r_kidx", "%r_kv");
         // The stage's tiles, or with codes the one set.
         let tiles = if codes.is_some() { "%r_kv_smem" } else { "%r_sbase" };
-        body.extend([format!("mov.u32 %r_k_addr, {tiles};"), values_at(spec, "%r_v_addr", tiles, kv_tile_bytes)]);
+        body.extend([format!("mov.u32 %r_k_addr, {tiles};"), values_of(tiles)]);
         // The stage's codes, landed and seen by every thread, into its tiles, before any product reads them.
         if let Some(codes) = &codes {
             codes::emit_code_convert(
@@ -4509,7 +4617,7 @@ fn build_mma_sync_attn_kernel(
                 spec,
                 codes,
                 "%r_sbase",
-                ("%r_k_addr", TileLayout::of(spec, (spec.head_dim, spec.swizzle, block_kv, uses_tma))),
+                ("%r_k_addr", TileLayout::of(spec, (spec.head_cols(), spec.swizzle, block_kv, uses_tma))),
                 ("%r_v_addr", TileLayout::of(spec, (part, v_swz, block_kv, uses_tma))),
                 block_kv,
                 ("%r_tid", threads_per_block),
@@ -4523,7 +4631,8 @@ fn build_mma_sync_attn_kernel(
         // Full-tile `QK^T` across ALL `qk_steps = head_dim / 16` and ALL `s_groups = block_kv / 8` N-tiles.
         let mk_bytes = spec.dtype.checked_tile_bytes(mk).unwrap_or(32);
         let n8_bytes = spec.dtype.checked_tile_bytes(8).unwrap_or(16);
-        let d_atom_bytes = tma_atom_bytes(spec.dtype, spec.swizzle, spec.head_dim);
+        let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
+        let d_atom_bytes = tma_atom_bytes(spec.dtype, spec.swizzle, spec.head_cols());
         let v_atom_bytes = tma_atom_bytes(spec.dtype, v_swz, v_width);
         for step in 0..qk_steps {
             let k_byte = step * mk_bytes;
@@ -4609,20 +4718,25 @@ fn build_mma_sync_attn_kernel(
                 let d1 = format!("%f_o{}", n_tile * 4 + 1);
                 let d2 = format!("%f_o{}", n_tile * 4 + 2);
                 let d3 = format!("%f_o{}", n_tile * 4 + 3);
-                emit_smem_ld_addr(
-                    body,
-                    "%r_ld_b",
-                    "%r_v_addr",
-                    "%r_v_row",
-                    "0",
-                    spec.block_kv,
-                    v_row_bytes,
-                    v_atom_bytes,
-                    n_col_byte,
-                    uses_tma,
-                    v_swz,
-                    "%r_swz",
-                );
+                if places_part {
+                    body.push(format!("mad.lo.u32 %r_v_colb, %r_vpart_col, {elem}, {n_col_byte};"));
+                    key_layout.emit_place(body, ("%r_ld_b", "%r_v_addr"), ("%r_v_row", "%r_v_colb", "%r_v_atom"));
+                } else {
+                    emit_smem_ld_addr(
+                        body,
+                        "%r_ld_b",
+                        "%r_v_addr",
+                        "%r_v_row",
+                        "0",
+                        spec.block_kv,
+                        v_row_bytes,
+                        v_atom_bytes,
+                        n_col_byte,
+                        uses_tma,
+                        v_swz,
+                        "%r_swz",
+                    );
+                }
                 body.extend([
                     "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%r_b0, %r_b1}, [%r_ld_b];".into(),
                     mma_op(&p_regs_arg, &d0, &d1, &d2, &d3, &d0, &d1, &d2, &d3),
@@ -4671,7 +4785,8 @@ fn build_mma_sync_attn_kernel(
         reg_decls: with_ring_registers([surface::surface_registers(spec, &["0", "1"]), value_part_registers(spec), key_load_registers(spec, &[
             "%r_cp", "%r_cp_row", "%r_cp_col", "%r_cp_bytes", "%r_g_row", "%r_dst", "%r_src_size", "%rd_k", "%rd_v", "%rd_ptr",
             "%rd_tmp", "%p_cp_done", "%p_cp_in",
-        ]), (spec.packed_heads > 1).then(|| PtxRegDecl::named(PtxType::U32, &["%r_g_head"])).into_iter().collect(), vec![
+        ]), (spec.packed_heads > 1).then(|| PtxRegDecl::named(PtxType::U32, &["%r_g_head"])).into_iter().collect(),
+        places_part.then(|| PtxRegDecl::named(PtxType::U32, &["%r_v_colb", "%r_v_atom"])).into_iter().collect(), vec![
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[
@@ -5703,6 +5818,47 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mla576_qsab.smem_bytes, 6784);
+        // A forward's parts of the value head sit beside its heads on the grid's third axis, and `[BH, S, D]`'s rows are
+        // the batch rows' heads: 512 rows of 64 heads, two parts each, plan; values in the keys are no wider than them.
+        let wide = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillForward,
+            batch: 512,
+            seq_q: 16,
+            seq_kv: 16,
+            num_q_heads: 64,
+            num_kv_heads: 64,
+            page_size: 0,
+            mask: AttentionMask::Full,
+            uses_pdl: false,
+            ..mla
+        };
+        assert!(derive_attention_plan(wide, b300).is_ok());
+        let narrow_keys = AttentionPlanRequest { head_dim: 128, ..wide };
+        assert!(matches!(derive_attention_plan(narrow_keys, b300), Err(AttentionPlanError::InvalidDimensions)));
+        // Heads 640 wide (512 and 128 of rope), values 512, whose queries leave no tile of keys room in 99 KiB (sm_86),
+        // decode on the vector kernels; Hopper's 227 KiB hold a tile of the forward.
+        let mla640 = AttentionPlanRequest {
+            kind: AttentionScheduleKind::DecodeDirect,
+            batch: 1,
+            num_q_heads: 8,
+            num_kv_heads: 1,
+            head_dim: 640,
+            value_dim: 512,
+            page_size: 0,
+            mask: AttentionMask::Full,
+            softcap: false,
+            uses_pdl: false,
+            ..dec_req
+        };
+        // Keys asked for 16 at a time route alike, the vector kernels taking them as asked (Astra on 4cbc2006).
+        for (sm, on_forward) in [(TargetSm::Sm86, false), (TargetSm::Sm90a, true)] {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            for requested_block_kv in [0, 16] {
+                let req = AttentionPlanRequest { requested_block_kv, ..mla640 };
+                assert_eq!(decode_runs_on_forward(req, facts, 8), on_forward, "{sm:?} {requested_block_kv}");
+                assert_eq!(derive_attention_plan(req, facts).unwrap().uses_tensor_core, on_forward, "{sm:?} {requested_block_kv}");
+            }
+        }
 
         // Auto prefill tile/stage selection on tight-SMEM sm_89 (L4, 99 KiB) for D=192 BF16:
         // auto picks (64, 32, 2) = 74752 B; explicit block_kv=64 auto-falls back to stages=1;
