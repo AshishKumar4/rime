@@ -55,5 +55,15 @@ fn emitted(
 ) -> Result<EmittedKernel, XlaError> {
     let kernel = kernel.map_err(refused)?;
     let contracts = |buffers: &[Buffer]| buffers.iter().map(Buffer::contract).collect();
-    Ok(EmittedKernel { kernel, args: contracts(inputs), rets: contracts(outputs), scalars: Vec::new() })
+    let all = |buffers: &[Buffer]| (0..buffers.len() as u32).collect();
+    Ok(EmittedKernel {
+        kernel,
+        args: contracts(inputs),
+        rets: contracts(outputs),
+        scalars: Vec::new(),
+        operands: all(inputs),
+        results: all(outputs),
+        scratch: Vec::new(),
+        zeroed_scratch: Vec::new(),
+    })
 }

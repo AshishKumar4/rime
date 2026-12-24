@@ -252,7 +252,7 @@ pub(crate) fn groups(axes: &[Axis], order: &[u32], devices: u32) -> Vec<Vec<u32>
     groups.into_values().map(|group| group.into_values().collect()).collect()
 }
 
-fn device(order: &[u32], number: u64) -> u32 {
+pub(crate) fn device(order: &[u32], number: u64) -> u32 {
     order.get(number as usize).copied().unwrap_or(number as u32)
 }
 

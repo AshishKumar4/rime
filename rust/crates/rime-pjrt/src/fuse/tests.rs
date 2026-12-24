@@ -2,8 +2,10 @@
 
 use std::rc::Rc;
 
-use rime_ptx::codegen::ir::GeneratedKernel;
-use rime_ptx::codegen::numbers::{self, Argument};
+use rime_ptx::codegen::numbers::{self, Argument, TensorMap};
+use rime_ptx::codegen::semantics::Swizzle;
+use rime_ptx::codegen::tma::{KernelParamBinding, TmaSwizzle, TmaTiledSpec};
+use rime_xla::compile::EmittedKernel;
 use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
 use super::*;
@@ -33,25 +35,71 @@ pub(crate) const B200: DeviceTarget = DeviceTarget {
 
 // --- running a compiled program -----------------------------------------------------------------
 
-/// What `kernel` leaves in what it `writes`, of `memory`, each tensor at some address of its own.
-fn launch(kernel: &GeneratedKernel, reads: &[usize], writes: &[usize], memory: &mut [Vec<u8>]) {
-    let mut tensors: Vec<usize> = reads.iter().chain(writes).copied().collect();
+/// What `kernel` leaves in what it `writes` and in its `scratch` (each a tensor and the byte its parameter starts at), of
+/// `memory`, each tensor at some address of its own: launched as its ABI derives the launch from the tensors it was
+/// compiled for (`eval_launch`), tensor maps among its parameters.
+fn launch(kernel: &EmittedKernel, reads: &[usize], writes: &[usize], scratch: &[(usize, usize)], memory: &mut [Vec<u8>]) {
+    let mut tensors: Vec<usize> = reads.iter().chain(writes).chain(scratch.iter().map(|(tensor, _)| tensor)).copied().collect();
     tensors.sort_unstable();
     tensors.dedup();
-    let named = |what: &str, all: &[usize]| -> Vec<(String, usize)> {
-        all.iter().enumerate().map(|(nth, tensor)| (format!("{what}{nth}"), *tensor)).collect()
-    };
-    let names = [named("in", reads), named("out", writes)].concat();
     let buffer = |tensor: &usize| tensors.binary_search(tensor).expect("one of them");
-    let arguments: Vec<(&str, Argument)> = names.iter().map(|(name, tensor)| {
-        (name.as_str(), Argument::Buffer { buffer: buffer(tensor), first: 0 })
+    let code = &kernel.kernel;
+    let scalars: Vec<KernelParamBinding> = kernel.scalars.iter().copied().map(KernelParamBinding::ScalarF32Bits).collect();
+    let abi = &code.formal_abi;
+    let certified = (abi.eval_launch(code.module.target_sm, &kernel.args, &kernel.rets, &scalars, None))
+        .unwrap_or_else(|why| refused(&code.symbol, format!("{why:?}")));
+    let [own] = &code.module.kernels[..] else { refused(&code.symbol, format!("a module of {} kernels", code.module.kernels.len())) };
+    // Rows that lie next to each other, the innermost dimension first in the spec.
+    let map = |tensor: &usize, spec: &TmaTiledSpec| {
+        let dims = spec.global_dim;
+        let sizes = if spec.rank == 3 { [dims[2], dims[1], dims[0]] } else { [1, dims[1], dims[0]] };
+        let swizzle = match spec.swizzle {
+            TmaSwizzle::None => Swizzle::None,
+            TmaSwizzle::B32 => Swizzle::B32,
+            TmaSwizzle::B64 => Swizzle::B64,
+            TmaSwizzle::B128 => Swizzle::B128,
+            other => refused(&code.symbol, format!("{other:?} is not modelled")),
+        };
+        let element_bytes = spec.data_type.element_bytes().unwrap_or_else(|| refused(&code.symbol, "packed elements".into()));
+        Argument::Map(TensorMap {
+            buffer: buffer(tensor),
+            sizes: sizes.map(|size| size as u32),
+            box_sizes: [spec.box_dim[1], spec.box_dim[0]],
+            element_bytes: element_bytes as u32,
+            swizzle,
+        })
+    };
+    let arguments: Vec<(&str, Argument)> = own.params.iter().zip(certified.bindings()).map(|(param, binding)| {
+        let argument = match binding {
+            KernelParamBinding::DeviceArg(nth) => Argument::Buffer { buffer: buffer(&reads[*nth as usize]), first: 0 },
+            KernelParamBinding::DeviceRet(nth) => Argument::Buffer { buffer: buffer(&writes[*nth as usize]), first: 0 },
+            KernelParamBinding::TmaInput { arg_index, spec } => map(&reads[*arg_index as usize], spec),
+            KernelParamBinding::TmaOutput { ret_index, spec } => map(&writes[*ret_index as usize], spec),
+            KernelParamBinding::ScalarU32(bits) | KernelParamBinding::ScalarF32Bits(bits) => Argument::Word((*bits).into()),
+            KernelParamBinding::ScalarU64(bits) | KernelParamBinding::ScalarF64Bits(bits) => Argument::Word(*bits),
+            KernelParamBinding::Scratch(nth) => {
+                let (tensor, first) = scratch[*nth as usize];
+                Argument::Buffer { buffer: buffer(&tensor), first }
+            }
+        };
+        (param.name.as_str(), argument)
     }).collect();
+    let (grid, block, cluster) = (certified.grid(), abi.required_block, abi.required_cluster);
+    let shape = numbers::Shape { grid, block, cluster, shared_bytes: code.smem_bytes };
     let buffers = tensors.iter().map(|tensor| memory[*tensor].clone()).collect();
-    let after = numbers::launch(kernel, &arguments, buffers).unwrap_or_else(|why| panic!("{}: {why}", kernel.symbol));
+    let body = own.body.stmts().unwrap_or_else(|why| refused(&code.symbol, why));
+    let after = numbers::run(body, own.extern_shared_sym.as_deref(), shape, &arguments, buffers);
+    let after = after.unwrap_or_else(|why| refused(&code.symbol, why));
     for (tensor, bytes) in tensors.iter().zip(after.buffers) {
-        assert!(writes.contains(tensor) || memory[*tensor] == bytes, "{} writes what it reads", kernel.symbol);
+        let written = writes.contains(tensor) || scratch.iter().any(|(own, _)| own == tensor);
+        assert!(written || memory[*tensor] == bytes, "{} writes what it reads", code.symbol);
         memory[*tensor] = bytes;
     }
+}
+
+/// A kernel that cannot be launched here, and why.
+fn refused(kernel: &str, why: String) -> ! {
+    panic!("{kernel}: {why}")
 }
 
 /// What a device gets of `mine` by an exchange of rows of elements.
@@ -113,7 +161,16 @@ fn steps(compiled: &Compiled, steps_: &[Step], memory: &mut [Vec<u8>], peer: &dy
                     }
                     assert!(loops.in_place.iter().all(|(to, from)| writes[*to] == reads[*from]));
                 }
-                launch(&kernel.code.kernel, reads, writes, memory);
+                let (results, scratch) = writes.split_at(writes.len() - kernel.scratch.len());
+                let at = |of: &[usize], nths: &[u32]| nths.iter().map(|nth| of[*nth as usize]).collect::<Vec<usize>>();
+                for code in &kernel.launches {
+                    let own: Vec<(usize, usize)> = code.scratch.iter().map(|(nth, first)| (scratch[*nth as usize], *first as usize)).collect();
+                    for zero in &code.zeroed_scratch {
+                        let (first, bytes) = (zero.offset_bytes as usize, zero.size_bytes as usize);
+                        memory[scratch[zero.scratch_index as usize]][first..][..bytes].fill(0);
+                    }
+                    launch(code, &at(reads, &code.operands), &at(results, &code.results), &own, memory);
+                }
             }
             Action::Loop { until, own, steps: turn } => {
                 let mut taken = 0;
@@ -504,7 +561,7 @@ impl Maker {
             21 if rank > 0 && calculates => {
                 let b = self.another(pool, a);
                 let batch = if rank > 1 && self.random.below(2) == 0 { vec![(0, 0)] } else { Vec::new() };
-                let dot = Dot { batch, contract: vec![(rank - 1, rank - 1)] };
+                let dot = Dot { batch, contract: vec![(rank - 1, rank - 1)], tf32: false };
                 let (rows, columns) = dot.free(rank, rank);
                 let to: Vec<u64> = dot.batch.iter().map(|(dim, _)| dim).chain(&rows).chain(&columns).map(|dim| dims[*dim]).collect();
                 self.op(body, Op::Dot(dot), &[a, b], (element, &to))
@@ -1019,7 +1076,13 @@ fn near(found: &Held, want: &Held, compiled: &Compiled) {
 #[test]
 fn exported_programs_compute_the_same_on_a_device() {
     for name in ["add_one", "consts", "loop", "loss_grad", "mlp", "rnd", "shapes"] {
-        let program = Program::read(&crate::fixtures::read(&format!("{name}.1.27.3.mixed.mlirbc"))).expect(name);
+        let mut program = Program::read(&crate::fixtures::read(&format!("{name}.1.27.3.mixed.mlirbc"))).expect(name);
+        // Products of floats of 32 bits as the definition computes them, which TF32 is not near enough to.
+        for node in program.bodies.iter_mut().flat_map(|body| &mut body.nodes) {
+            if let Op::Dot(dot) = &mut node.op {
+                dot.tf32 = false;
+            }
+        }
         let (compiled, found, want) = both(&program, &mut Random(7));
         near(&found, &want, &compiled);
     }
@@ -1055,7 +1118,7 @@ fn long_reductions_and_products_are_folded_in_pieces() {
     let y = maker.param(Element::Bf16, &[2, 5000]);
     let all = maker.reduce(0, x, &[0, 1, 2], Binary::Add, 0);
     let some = maker.reduce(0, x, &[2, 1], Binary::Add, 0);
-    let dot = Dot { batch: vec![(0, 0)], contract: vec![(1, 1)] };
+    let dot = Dot { batch: vec![(0, 0)], contract: vec![(1, 1)], tf32: false };
     let dot = maker.op(0, Op::Dot(dot), &[y, y], (Element::Bf16, &[2]));
     let program = maker.returns(&[all, some, dot]);
     let (compiled, found, want) = both(&program, &mut maker.random);

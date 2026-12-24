@@ -10,6 +10,7 @@ use rime_xla::loops::sort_passes;
 use rime_xla::wire::DeviceTarget;
 
 use crate::Error;
+use crate::kernel::{kernel_order, on_tensor_cores};
 use crate::number::{Class, Element, Number};
 use crate::program::{Along, Binary, Body, Compare, Dot, Gather, Literal, Node, Op, Program, Scatter, Shape, Unary, Value};
 
@@ -188,20 +189,24 @@ impl Maker<'_> {
     /// Has `result` be the floats `value` with no more bits than so many for the `exponent` and the `mantissa`, as XLA has
     /// them (`EmitReducePrecisionIR` in its `elemental_ir_emitter.cc`): what is too large for them is infinite, and what is
     /// too small to be normal is zero. Whether they are floats that have either.
-    pub(crate) fn cut(&mut self, value: Value, (exponent, mantissa): (u32, u32), result: Value) -> bool {
-        let Shape { element, dims } = self.shape(value);
-        let Some((own_exponent, own_mantissa)) = element.fields() else {
+    pub(crate) fn cut(&mut self, value: Value, fields: (u32, u32), result: Value) -> bool {
+        let Some(cut) = self.rounded(value, fields) else {
             return false;
         };
+        self.becomes(cut, result);
+        true
+    }
+
+    /// The floats `value` with no more bits than so many for the exponent and the mantissa, as [`Self::cut`] has them.
+    fn rounded(&mut self, value: Value, (exponent, mantissa): (u32, u32)) -> Option<Value> {
+        let Shape { element, dims } = self.shape(value);
+        let (own_exponent, own_mantissa) = element.fields()?;
         if exponent >= own_exponent && mantissa >= own_mantissa {
             // JAX says so of what is kept for the way back, for compilers that calculate with more bits than a type has.
-            self.becomes(value, result);
-            return true;
+            return Some(value);
         }
         // What is cut rounds to infinities, of a type this crate calculates with.
-        let Some(integer) = unsigned(element).filter(|_| exponent > 0 && element.has_infinities()) else {
-            return false;
-        };
+        let integer = unsigned(element).filter(|_| exponent > 0 && element.has_infinities())?;
         let bits = self.bits(value, integer);
         let sign = self.by(Binary::And, bits, 1i64 << (element.width() - 1));
         let size = self.binary(Binary::Xor, bits, sign);
@@ -231,9 +236,97 @@ impl Maker<'_> {
         let is_none = self.compare(Compare::Gt, size, most);
         cut = self.select(is_none, size, cut);
         let cut = self.binary(Binary::Or, cut, sign);
-        let cut = self.bits(cut, element);
-        self.becomes(cut, result);
-        true
+        Some(self.bits(cut, element))
+    }
+}
+
+// --- products as an algorithm computes them -------------------------------------------------------
+
+/// What the operands of a product are rounded to: a type, or TF32, which is no type of its own but the floats of 32 bits
+/// that have no more than 10 bits of mantissa.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rounded {
+    To(Element),
+    Tf32,
+}
+
+/// How a product rounds its operands and sums their products: StableHLO's `DotAlgorithm`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Arithmetic {
+    /// Of each operand.
+    pub(crate) rounded: [Rounded; 2],
+    pub(crate) sum: Element,
+    /// How many parts each operand is taken as, which XLA has as one: the parts of `products` are its own.
+    pub(crate) components: [u32; 2],
+    /// How many products of parts of the operands are summed.
+    pub(crate) products: u32,
+}
+
+/// The `count` products of parts `(i, j)` of two operands that an algorithm sums, the largest first: of the fewest parts
+/// whose products are as many, those of the largest parts, as those of each part are smaller by about as much (XLA's
+/// `dot_algorithm_rewriter.cc`: three of two parts leave out the smallest; six of three, the three smallest; nine are all
+/// of three).
+fn products_of_parts(count: u32) -> Vec<(usize, usize)> {
+    let parts = (1..).find(|parts| parts * parts >= count as usize).unwrap_or(1);
+    let mut pairs: Vec<(usize, usize)> = (0..parts).flat_map(|i| (0..parts).map(move |j| (i, j))).collect();
+    pairs.sort_by_key(|(i, j)| (i + j, i.abs_diff(*j)));
+    pairs.truncate(count as usize);
+    pairs
+}
+
+impl Maker<'_> {
+    /// Has `result` be product `dot` of `a` and `b` as `arithmetic` says: each operand split into parts, each the rest of
+    /// it rounded as it says, the largest first, and the products of parts it says summed in its type from the smallest,
+    /// then rounded to the result's. One product of operands of the precision of their own is the product of them. An
+    /// operand rounded to TF32 is rounded where it is split, whatever then computes the product: tensor cores, which
+    /// round it again to no change, or loops, on whatever part of it a device has. The sum of the smaller products is zero where
+    /// it is no number, before the largest is added, as an infinite operand times a part of zero is (XLA's
+    /// `dot_algorithm_rewriter.cc`, `ReplaceNaNWithZeros`).
+    pub(crate) fn product(&mut self, dot: &Dot, [a, b]: [Value; 2], arithmetic: &Arithmetic, result: Value) {
+        let pairs = products_of_parts(arithmetic.products);
+        let count = |side: fn(&(usize, usize)) -> usize| pairs.iter().map(side).max().map_or(1, |most| most + 1);
+        let to = self.shape(result);
+        let a_parts = self.split(a, arithmetic.rounded[0], count(|pair| pair.0));
+        let b_parts = self.split(b, arithmetic.rounded[1], count(|pair| pair.1));
+        let product = |maker: &mut Self, (i, j): (usize, usize)| {
+            maker.op(Op::Dot(dot.clone()), &[a_parts[i], b_parts[j]], arithmetic.sum, &to.dims)
+        };
+        // The smallest first; there is one at least, the largest, which is added last.
+        let mut pairs: Vec<(usize, usize)> = pairs.into_iter().rev().collect();
+        let largest = pairs.pop().unwrap_or((0, 0));
+        let mut smaller: Option<Value> = None;
+        for pair in pairs {
+            let next = product(self, pair);
+            smaller = Some(smaller.map_or(next, |sum| self.binary(Binary::Add, sum, next)));
+        }
+        let mut sum = product(self, largest);
+        if let Some(smaller) = smaller {
+            let is_number = self.compare(Compare::Eq, smaller, smaller);
+            let zero = self.all(arithmetic.sum, &to.dims, 0);
+            let smaller = self.select(is_number, smaller, zero);
+            sum = self.binary(Binary::Add, smaller, sum);
+        }
+        let found = self.convert(sum, to.element);
+        self.becomes(found, result);
+    }
+
+    /// The `count` parts of `value` that are each the rest of it `rounded`, the largest first.
+    fn split(&mut self, value: Value, rounded: Rounded, count: usize) -> Vec<Value> {
+        let element = self.shape(value).element;
+        let mut rest = value;
+        let mut parts = Vec::with_capacity(count);
+        for nth in 0..count {
+            let part = match rounded {
+                Rounded::To(narrow) => self.convert(rest, narrow),
+                Rounded::Tf32 => self.rounded(rest, (8, 10)).unwrap_or(rest),
+            };
+            parts.push(part);
+            if nth + 1 < count {
+                let back = self.convert(part, element);
+                rest = self.binary(Binary::Subtract, rest, back);
+            }
+        }
+        parts
     }
 }
 
@@ -292,7 +385,7 @@ impl Maker<'_> {
         let matrix = self.complexes(element, &[from, to], |at| entry(at / to, at % to));
         dims.remove(dim);
         dims.push(to);
-        let product = self.op(Op::Dot(Dot { batch: Vec::new(), contract: vec![(dim, 0)] }), &[value, matrix], element, &dims);
+        let product = self.op(Op::Dot(Dot { batch: Vec::new(), contract: vec![(dim, 0)], tf32: false }), &[value, matrix], element, &dims);
         let mut order: Vec<usize> = (0..rank - 1).collect();
         order.insert(dim, rank - 1);
         self.transpose(product, order)
@@ -741,7 +834,7 @@ impl Maker<'_> {
         let mut dims = a_dims[..=batch].to_vec();
         dims.extend(b_dims[batch..].iter().enumerate().filter(|(dim, _)| batch + dim != along).map(|(_, size)| *size));
         let element = self.shape(a).element;
-        self.op(Op::Dot(Dot { batch: pairs, contract: vec![(batch + 1, along)] }), &[a, b], element, &dims)
+        self.op(Op::Dot(Dot { batch: pairs, contract: vec![(batch + 1, along)], tf32: false }), &[a, b], element, &dims)
     }
 
     /// Has `result` be the factor `L` of each matrix `A` of `a` with `L Lᵀ = A`, which is zero above its diagonal, or
@@ -837,7 +930,7 @@ impl Maker<'_> {
         let mut dims = row_dims[..batch].to_vec();
         dims.push(x_dims[batch + 1]);
         let element = self.shape(row).element;
-        self.op(Op::Dot(Dot { batch: pairs, contract: vec![(batch, batch)] }), &[row, x], element, &dims)
+        self.op(Op::Dot(Dot { batch: pairs, contract: vec![(batch, batch)], tf32: false }), &[row, x], element, &dims)
     }
 }
 
@@ -1199,6 +1292,8 @@ pub(crate) struct Convolution {
     /// In how many groups features go in, each for some that come out, and in how many batches do.
     pub(crate) feature_groups: u64,
     pub(crate) batch_groups: u64,
+    /// Whether its products may round floats of 32 bits to TF32 (`Dot::tf32`).
+    pub(crate) tf32: bool,
 }
 
 impl Maker<'_> {
@@ -1276,10 +1371,10 @@ impl Maker<'_> {
             let x = self.reshape(x, &x_dims[1..]);
             let kernel = self.reshape(kernel, &[&sizes[..], &[inside, outside]].concat());
             let contract = contract.into_iter().map(|(a, b)| (a - 1, b)).collect();
-            self.op(Op::Dot(Dot { batch: Vec::new(), contract }), &[x, kernel], to.element, &want)
+            self.op(Op::Dot(Dot { batch: Vec::new(), contract, tf32: own.tf32 }), &[x, kernel], to.element, &want)
         } else {
             let dims = [&[groups, batch][..], places, &[outside / groups]].concat();
-            let found = self.op(Op::Dot(Dot { batch: vec![(0, over)], contract }), &[x, kernel], to.element, &dims);
+            let found = self.op(Op::Dot(Dot { batch: vec![(0, over)], contract, tf32: own.tf32 }), &[x, kernel], to.element, &dims);
             // The groups are next to the features that they are of.
             let order = [&(1..count + 2).collect::<Vec<_>>()[..], &[0, count + 2]].concat();
             let found = self.transpose(found, order);
@@ -1308,6 +1403,12 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget) -> Resul
     });
     rewrite(program, &mut |maker, _, node| {
         if !maker.complex(&node) {
+            maker.nodes.push(node);
+        }
+    });
+    // A product that tensor cores compute reads its operands in the order their kernels do.
+    rewrite(program, &mut |maker, _, node| {
+        if !maker.in_kernel_order(&node) {
             maker.nodes.push(node);
         }
     });
@@ -1355,6 +1456,31 @@ fn rewrite(program: &mut Program, each: &mut dyn FnMut(&mut Maker<'_>, &Ends, No
         nodes.into_iter().for_each(|node| each(&mut maker, &read, node));
         let written = maker.nodes;
         program.bodies[body].nodes = written;
+    }
+}
+
+impl Maker<'_> {
+    /// Whether `node` is a product that tensor cores compute (`kernel::on_tensor_cores`) of operands whose dimensions are
+    /// not in the order their kernels read them (`kernel::kernel_order`); then it is one of them transposed into it, each
+    /// its batch, then its rows or columns, then what is summed over.
+    fn in_kernel_order(&mut self, node: &Node) -> bool {
+        let (Op::Dot(dot), [a, b], [result]) = (&node.op, &node.operands[..], &node.results[..]) else {
+            return false;
+        };
+        let (x, y) = (self.shape(*a), self.shape(*b));
+        if !on_tensor_cores(dot, &x, &y, &self.shape(*result)) || kernel_order(dot, x.dims.len(), y.dims.len()).is_some() {
+            return false;
+        }
+        let (rows, columns) = dot.free(x.dims.len(), y.dims.len());
+        let (a_batch, b_batch): (Vec<usize>, Vec<usize>) = dot.batch.iter().copied().unzip();
+        let (over, by): (Vec<usize>, Vec<usize>) = dot.contract.iter().copied().unzip();
+        let a = self.transpose(*a, [&a_batch[..], &rows, &over].concat());
+        let b = self.transpose(*b, [&b_batch[..], &columns, &by].concat());
+        let count = dot.batch.len();
+        let contract = (0..over.len()).map(|nth| (count + rows.len() + nth, count + columns.len() + nth)).collect();
+        let dot = Dot { batch: (0..count).map(|nth| (nth, nth)).collect(), contract, tf32: dot.tf32 };
+        self.nodes.push(Node { op: Op::Dot(dot), operands: vec![a, b], ..node.clone() });
+        true
     }
 }
 

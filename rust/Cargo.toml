@@ -10,6 +10,7 @@ members = [
     "crates/rime-graph",
     "crates/rime-ptx",
     "crates/rime-ffi",
+    "crates/rime-fusion",
     "crates/rime-xla",
     "crates/rime-pjrt",
     "crates/rime-pjrt-host",

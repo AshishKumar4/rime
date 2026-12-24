@@ -2431,6 +2431,7 @@ fn codegen_emit_linear_ce_ptx<'py>(
         round_logits,
         emit_best,
         keep_oob_logsumexp,
+        store_logits: false,
     };
     let generated = if merge {
         emit_linear_ce_merge_ptx(spec)
