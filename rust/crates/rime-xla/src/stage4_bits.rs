@@ -1,16 +1,23 @@
-//! Stage 5.2 in-process XLA:GPU bridge for QSA's selection packed as bits (`rime.packed_bits`, row 20095):
+//! Stage 5.2 in-process XLA:GPU bridge for QSA's selections packed as bits (`rime.packed_bits`, `rime.packed_slot_bits`,
+//! row 20095):
 //! `rime_ptx::codegen::attention::bits`, `#![forbid(unsafe_code)]`.
 //!
 //! `rime.packed_bits` takes `chosen [B, Q, T]` U8 (not 0 where a query chose an entry), `entry [B, 32 W]` S32 (each
 //! key's entry, outside `[0, T)` none), and optionally a query's own run of keys `own [B, Q, 2]` S32 and the ids of
 //! the queries' and keys' documents `[B, Q]` and `[B, 32 W]` S32; it returns the words `[B, W, Q]` S32, bit `b` of
 //! word `w` key `32 w + b`'s (Dew's `packed_bits`). What a call states is its operands' count: three with `own`,
-//! four with the documents, five with both. Its one attribute, `uses_pdl`, is optional.
+//! four with the documents, five with both. `rime.packed_slot_bits` takes each query's ascending kept `slots [B, Q, K]`
+//! S32, the live ones' `count [B, Q]` S32 and the documents' ids, and returns the words `[B, ceil(keys / 32), Q]` of the
+//! live slots of each query's document (Dew's `packed_slot_bits`). Each has one optional attribute, `uses_pdl`.
 
 #![forbid(unsafe_code)]
 
 use rime_facts::TargetSm;
-use rime_ptx::codegen::attention::bits::{PackedBitsSpec, emit_packed_bits_ptx_with_facts, plan_packed_bits_with_facts};
+use rime_ptx::codegen::attention::bits::{
+    PackedBitsSpec, PackedSlotBitsSpec, emit_packed_bits_ptx_with_facts, emit_packed_slot_bits_ptx_with_facts,
+    plan_packed_bits_with_facts, plan_packed_slot_bits_with_facts,
+};
+use rime_ptx::codegen::certify::EmitError;
 
 use crate::compile::CompiledKernel;
 use crate::plan::PlanResult;
@@ -21,28 +28,60 @@ use crate::stage4_bridge::{
 use crate::wire::{CompileKernelRequest, Dtype, RegionPlanRequest};
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
-pub use crate::schema::COMPOSITE_PACKED_BITS;
+pub use crate::schema::{COMPOSITE_PACKED_BITS, COMPOSITE_PACKED_SLOT_BITS};
 
 /// Binary magic header for encoded Stage 4 bit-packing plans (`"RXB4"`).
 pub const MAGIC_STAGE4_BITS_PLAN: &[u8; 4] = b"RXB4";
 
+/// What a call packs: a selection's choices, or kept slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Packing {
+    Selection(PackedBitsSpec),
+    Slots(PackedSlotBitsSpec),
+}
+
 /// A planned packing, as its `backend_config` carries it from plan to compile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BitsPlan {
-    spec: PackedBitsSpec,
+    packing: Packing,
     max_smem_bytes: u32,
     sm_count: u32,
 }
 
 impl BitsPlan {
+    const fn composite_name(&self) -> &'static str {
+        match self.packing {
+            Packing::Selection(_) => COMPOSITE_PACKED_BITS,
+            Packing::Slots(_) => COMPOSITE_PACKED_SLOT_BITS,
+        }
+    }
+
+    const fn target_sm(&self) -> TargetSm {
+        match self.packing {
+            Packing::Selection(spec) => spec.target_sm,
+            Packing::Slots(spec) => spec.target_sm,
+        }
+    }
+
+    const fn uses_pdl(&self) -> bool {
+        match self.packing {
+            Packing::Selection(spec) => spec.uses_pdl,
+            Packing::Slots(spec) => spec.uses_pdl,
+        }
+    }
+
     fn encode(&self) -> Vec<u8> {
-        let spec = &self.spec;
-        let mut out = Vec::with_capacity(40);
+        let mut out = Vec::with_capacity(44);
         out.extend_from_slice(MAGIC_STAGE4_BITS_PLAN);
         out.extend_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
-        out.extend_from_slice(&spec.target_sm.as_u16().to_le_bytes());
-        out.extend([u8::from(spec.own), u8::from(spec.documents), u8::from(spec.uses_pdl)]);
-        for value in [spec.rows, spec.queries, spec.entries, spec.words, self.max_smem_bytes, self.sm_count] {
+        out.extend_from_slice(&self.target_sm().as_u16().to_le_bytes());
+        let (kind, flags, sizes) = match self.packing {
+            Packing::Selection(s) => (0, [s.own, s.documents, s.uses_pdl], [s.rows, s.queries, s.entries, s.words]),
+            Packing::Slots(s) => (1, [false, false, s.uses_pdl], [s.rows, s.queries, s.kept, s.keys]),
+        };
+        out.push(kind);
+        out.extend(flags.map(u8::from));
+        for value in sizes.into_iter().chain([self.max_smem_bytes, self.sm_count]) {
             out.extend_from_slice(&value.to_le_bytes());
         }
         out
@@ -53,19 +92,38 @@ impl BitsPlan {
         let sm_code = cur.read_u16()?;
         let target_sm =
             TargetSm::from_u16(sm_code).ok_or_else(|| XlaError::Wire(format!("unknown TargetSm code {sm_code}")))?;
+        let kind = cur.read_u8()?;
         let (own, documents, uses_pdl) = (cur.read_bool()?, cur.read_bool()?, cur.read_bool()?);
-        let (rows, queries, entries, words) = (cur.read_u32()?, cur.read_u32()?, cur.read_u32()?, cur.read_u32()?);
+        let (rows, queries, third, fourth) = (cur.read_u32()?, cur.read_u32()?, cur.read_u32()?, cur.read_u32()?);
         let (max_smem_bytes, sm_count) = (cur.read_u32()?, cur.read_u32()?);
         if cur.remaining() != 0 {
             return Err(XlaError::Wire("trailing bytes after Stage4BitsPlan".into()));
         }
-        let spec = PackedBitsSpec { target_sm, rows, queries, entries, words, own, documents, uses_pdl };
-        Ok(Self { spec, max_smem_bytes, sm_count })
+        let packing = match kind {
+            0 => Packing::Selection(PackedBitsSpec {
+                target_sm,
+                rows,
+                queries,
+                entries: third,
+                words: fourth,
+                own,
+                documents,
+                uses_pdl,
+            }),
+            1 if !own && !documents => {
+                Packing::Slots(PackedSlotBitsSpec { target_sm, rows, queries, kept: third, keys: fourth, uses_pdl })
+            }
+            other => return Err(XlaError::Wire(format!("Stage4BitsPlan of packing {other} with flags {own} {documents}"))),
+        };
+        Ok(Self { packing, max_smem_bytes, sm_count })
     }
 }
 
 /// The packing `req` asks for on `target_sm`, `Err` a reason to decline it: its spec from its operands' count, dtypes
 /// and shapes. The kernel's ABI checks every operand's and result's shape (`finalize_stage4_plan_abi`).
+///
+/// A selection's call states its own runs and documents by its operands' count: three with `own`, four with the
+/// documents, five with both. Kept slots' takes `slots`, `count` and the documents always.
 fn build_bits_plan(req: &RegionPlanRequest, target_sm: TargetSm) -> Result<Result<BitsPlan, String>, XlaError> {
     let name = req.composite_name.as_str();
     let mut attrs = AttrMap::build(name, &req.attrs)?;
@@ -73,38 +131,47 @@ fn build_bits_plan(req: &RegionPlanRequest, target_sm: TargetSm) -> Result<Resul
     if let Err(reason) = attrs.ensure_empty() {
         return Ok(Err(reason));
     }
-    let (own, documents) = match req.operands.len() {
-        2 => (false, false),
-        3 => (true, false),
-        4 => (false, true),
-        5 => (true, true),
-        n => return Ok(Err(format!("{name} takes 2 to 5 operands, not {n}"))),
+    let slots = name == COMPOSITE_PACKED_SLOT_BITS;
+    let count = req.operands.len();
+    let (own, documents) = match (slots, count) {
+        (false, 2) => (false, false),
+        (false, 3) => (true, false),
+        (false, 4) => (false, true),
+        (false, 5) => (true, true),
+        (true, 4) => (false, true),
+        (_, n) => return Ok(Err(format!("{name} takes no call of {n} operands"))),
     };
-    let (chosen, entry) = (&req.operands[0], &req.operands[1]);
-    if chosen.dtype != Dtype::U8 || req.operands[1..].iter().any(|operand| operand.dtype != Dtype::S32) {
-        return Ok(Err(format!("{name}: chosen is U8 and every other operand S32")));
+    let first = &req.operands[0];
+    let bytes = if slots { Dtype::S32 } else { Dtype::U8 };
+    if first.dtype != bytes || req.operands[1..].iter().any(|operand| operand.dtype != Dtype::S32) {
+        return Ok(Err(format!("{name}: its first operand is {bytes:?} and every other S32")));
     }
-    if chosen.dims.len() != 3 || entry.dims.len() != 2 {
-        return Ok(Err(format!("{name}: chosen must be [B, Q, T] and entry [B, 32 W]")));
+    let keyed = &req.operands[if slots { 3 } else { 1 }];
+    if first.dims.len() != 3 || keyed.dims.len() != 2 {
+        return Ok(Err(format!("{name}: its first operand must be [B, Q, *] and its keys' [B, keys]")));
     }
-    let (Ok(rows), Ok(queries), Ok(entries), Ok(keys)) = (
-        positive_u32_dim(chosen.dims[0], "rows"),
-        positive_u32_dim(chosen.dims[1], "queries"),
-        positive_u32_dim(chosen.dims[2], "entries"),
-        positive_u32_dim(entry.dims[1], "keys"),
+    let (Ok(rows), Ok(queries), Ok(third), Ok(keys)) = (
+        positive_u32_dim(first.dims[0], "rows"),
+        positive_u32_dim(first.dims[1], "queries"),
+        positive_u32_dim(first.dims[2], "entries"),
+        positive_u32_dim(keyed.dims[1], "keys"),
     ) else {
         return Ok(Err(format!("{name}: dimensions exceed u32 or are zero")));
     };
-    if !keys.is_multiple_of(32) {
+    let packing = if slots {
+        Packing::Slots(PackedSlotBitsSpec { target_sm, rows, queries, kept: third, keys, uses_pdl })
+    } else if keys.is_multiple_of(32) {
+        let words = keys / 32;
+        Packing::Selection(PackedBitsSpec { target_sm, rows, queries, entries: third, words, own, documents, uses_pdl })
+    } else {
         return Ok(Err(format!("{name}: {keys} keys fill no whole words of 32")));
-    }
-    let spec = PackedBitsSpec { target_sm, rows, queries, entries, words: keys / 32, own, documents, uses_pdl };
+    };
     let (max_smem_bytes, sm_count) = (req.target.smem_per_block_optin, req.target.sm_count);
-    Ok(Ok(BitsPlan { spec, max_smem_bytes, sm_count }))
+    Ok(Ok(BitsPlan { packing, max_smem_bytes, sm_count }))
 }
 
-/// Plans one `rime.packed_bits` request; with `results_optional`, a request stating no results gets its results'
-/// dims from the kernel's formal ABI.
+/// Plans one `rime.packed_bits` or `rime.packed_slot_bits` request; with `results_optional`, a request stating no
+/// results gets its results' dims from the kernel's formal ABI.
 pub(crate) fn plan_stage4_bits_composite_detailed(
     req: &RegionPlanRequest,
     results_optional: bool,
@@ -124,9 +191,13 @@ pub(crate) fn plan_stage4_bits_composite_detailed(
         Ok(facts) => facts,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    let planned = match plan_packed_bits_with_facts(plan.spec, facts) {
+    let planned = match plan.packing {
+        Packing::Selection(spec) => plan_packed_bits_with_facts(spec, facts),
+        Packing::Slots(spec) => plan_packed_slot_bits_with_facts(spec, facts),
+    };
+    let planned = match planned {
         Ok(planned) => planned,
-        Err(reason) => return Ok(PlanResult::declined(format!("Stage 4 {COMPOSITE_PACKED_BITS} rejected: {reason:?}"))),
+        Err(reason) => return Ok(PlanResult::declined(format!("Stage 4 {} rejected: {reason:?}", plan.composite_name()))),
     };
     finalize_stage4_plan_abi(
         req,
@@ -137,20 +208,24 @@ pub(crate) fn plan_stage4_bits_composite_detailed(
         &[],
         plan.encode(),
         b"rime.xla.plan.stage4_bits.v1",
-        COMPOSITE_PACKED_BITS,
+        plan.composite_name(),
         results_optional,
     )
 }
 
-/// Compiles a planned `rime.packed_bits` `"__rime$kernel"` custom call: its kernel, emitted and certified.
+/// Compiles a planned packing's `"__rime$kernel"` custom call: its kernel, emitted and certified.
 pub fn compile_stage4_bits_kernel(req: &CompileKernelRequest) -> Result<CompiledKernel, XlaError> {
     let plan = BitsPlan::decode(&req.backend_config)?;
-    let target_sm = check_compile_target(req, plan.spec.target_sm, COMPOSITE_PACKED_BITS)?;
+    let name = plan.composite_name();
+    let target_sm = check_compile_target(req, plan.target_sm(), name)?;
     let facts = device_facts(target_sm, plan.max_smem_bytes, plan.sm_count)
-        .map_err(|reason| emission_failure(COMPOSITE_PACKED_BITS, rime_ptx::codegen::certify::EmitError::Internal(reason)))?;
-    let emitted = emit_packed_bits_ptx_with_facts(plan.spec, facts)
-        .map_err(|err| emission_failure(COMPOSITE_PACKED_BITS, emit_reason(err)))?;
-    finalize_stage4_compile(req, target_sm, emitted, &[], plan.spec.uses_pdl, COMPOSITE_PACKED_BITS)
+        .map_err(|reason| emission_failure(name, EmitError::Internal(reason)))?;
+    let emitted = match plan.packing {
+        Packing::Selection(spec) => emit_packed_bits_ptx_with_facts(spec, facts),
+        Packing::Slots(spec) => emit_packed_slot_bits_ptx_with_facts(spec, facts),
+    };
+    let emitted = emitted.map_err(|err| emission_failure(name, emit_reason(err)))?;
+    finalize_stage4_compile(req, target_sm, emitted, &[], plan.uses_pdl(), name)
 }
 
 #[cfg(all(test, not(miri)))]
@@ -242,5 +317,42 @@ mod tests {
         for declined in [wide, ragged, crowded] {
             assert!(matches!(plan_region(&declined).unwrap(), PlanOutcome::Declined(_)));
         }
+    }
+
+    /// Kept slots' packing at 4096 queries keeping 64 slots of 4000 keys (words of which the last is partial): planned,
+    /// round-tripped and compiled to one kernel; a call without the documents is declined.
+    #[test]
+    fn kept_slots_plan_and_compile() {
+        let (rows, queries, kept, keys) = (2u64, 4096u64, 64u64, 4000u64);
+        let per_query = tensor(Dtype::S32, &[rows, queries]);
+        let operands =
+            vec![tensor(Dtype::S32, &[rows, queries, kept]), per_query.clone(), per_query, tensor(Dtype::S32, &[rows, keys])];
+        let req = RegionPlanRequest {
+            composite_name: COMPOSITE_PACKED_SLOT_BITS.into(),
+            composite_version: 1,
+            target: b300(),
+            operands,
+            results: vec![tensor(Dtype::S32, &[rows, keys.div_ceil(32), queries])],
+            attrs: Vec::new(),
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap() else {
+            panic!("kept slots must be accepted");
+        };
+        assert_eq!(BitsPlan::decode(&plan.backend_config).unwrap().encode(), plan.backend_config);
+        let compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: plan.backend_config.clone(),
+            target: b300(),
+            operands: laid(&req.operands, &plan.operand_layouts),
+            results: laid(&req.results, &plan.result_layouts),
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert_eq!(compiled.launches[0].grid_dims, [64 * 16, rows as u32, 1]);
+        let mut bare = req.clone();
+        bare.operands.truncate(3);
+        assert!(matches!(plan_region(&bare).unwrap(), PlanOutcome::Declined(_)));
     }
 }

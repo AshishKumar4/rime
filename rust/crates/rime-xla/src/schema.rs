@@ -70,6 +70,7 @@ pub const COMPOSITE_DEPTHWISE_CONV1D_BWD: &str = "rime.depthwise_conv1d_bwd";
 // Stage 4 channel walks.
 pub const COMPOSITE_DIAGONAL_SCAN: &str = "rime.diagonal_scan";
 pub const COMPOSITE_PACKED_BITS: &str = "rime.packed_bits";
+pub const COMPOSITE_PACKED_SLOT_BITS: &str = "rime.packed_slot_bits";
 pub const COMPOSITE_DIAGONAL_SCAN_BWD: &str = "rime.diagonal_scan_bwd";
 pub const COMPOSITE_SELECTIVE_SCAN: &str = "rime.selective_scan";
 pub const COMPOSITE_SELECTIVE_SCAN_BWD: &str = "rime.selective_scan_bwd";
@@ -1770,6 +1771,14 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("query_ids", "four or five operands"),
             opt_slot("key_ids", "four or five operands"),
         ],
+        results: &[req_slot("words")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_PACKED_SLOT_BITS,
+        family: CompositeFamily::BitPacking,
+        version: COMPOSITE_VERSION,
+        attrs: PACKED_BITS_ATTRS,
+        operands: &[req_slot("slots"), req_slot("count"), req_slot("query_ids"), req_slot("key_ids")],
         results: &[req_slot("words")],
     },
 ];

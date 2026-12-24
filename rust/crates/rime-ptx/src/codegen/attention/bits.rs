@@ -53,69 +53,42 @@ impl PackedBitsSpec {
         self.words * 32
     }
 
-    fn tiles(self) -> u32 {
-        self.queries.div_ceil(BITS_QUERIES)
-    }
-
-    fn blocks(self) -> u32 {
-        self.words.div_ceil(BITS_WORDS)
-    }
-
     /// The keys' entries, then (with documents) their ids, then four bounds of ids a warp.
     fn smem_bytes(self) -> u32 {
         if self.documents { 2 * BLOCK_KEYS * 4 + THREADS / 32 * 16 } else { BLOCK_KEYS * 4 }
     }
 }
 
-/// Plans `spec` on `facts`: a CTA of 128 threads a row's 64 queries and 8 words, the CTAs of a row's words and queries
-/// along `x` (its queries first) and its rows along `y`.
-pub fn plan_packed_bits_with_facts(
-    spec: PackedBitsSpec,
+/// An S32 or U8 buffer of fixed `dims`.
+fn fixed_buffer(dtype: BufferDType, dims: &[u32]) -> FormalBufferSpec {
+    let mut all = [DimConstraint::AnyPos; 5];
+    dims.iter().zip(&mut all).for_each(|(dim, at)| *at = DimConstraint::Fixed(*dim));
+    FormalBufferSpec { dtype_mask: dtype_bit(dtype), rank: Some(dims.len() as u8), dims: all, same_dtype_as_arg: None }
+}
+
+/// A packing's kernel: `operands` named and laid as given, its words `[rows, words, queries]` the one result, a CTA of
+/// 128 threads each 64 queries and 8 words of a row, along `x` a row's word blocks of its query tiles, along `y` rows.
+fn packing_plan(
+    (target_sm, uses_pdl): (TargetSm, bool),
+    kernel_name: String,
+    operands: Vec<(&str, FormalBufferSpec)>,
+    (rows, queries, words): (u32, u32, u32),
+    smem_bytes: u32,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedAttentionKernel, AttentionPlanError> {
-    let PackedBitsSpec { rows, queries, entries, words, .. } = spec;
-    let ctas = spec.tiles().checked_mul(spec.blocks()).filter(|ctas| *ctas <= CUDA_MAX_GRID_X);
-    // Entries compare as signed 32-bit integers.
-    if rows == 0 || queries == 0 || entries == 0 || entries > i32::MAX as u32 || words == 0 || words.checked_mul(32).is_none() {
-        return Err(AttentionPlanError::InvalidDimensions);
-    }
-    let (Some(ctas), true) = (ctas, rows <= CUDA_MAX_GRID_YZ) else {
-        return Err(AttentionPlanError::InvalidDimensions);
-    };
-    let smem_bytes = spec.smem_bytes();
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let kernel_name = format!(
-        "rime_packed_bits_b{rows}_q{queries}_t{entries}_w{words}{}{}{}_{arch}",
-        if spec.own { "_own" } else { "" },
-        if spec.documents { "_docs" } else { "" },
-        if spec.uses_pdl { "_pdl" } else { "" },
-    );
-    let any = DimConstraint::AnyPos;
-    let buffer = |dtype: BufferDType, dims: &[u32]| {
-        let mut all = [any; 5];
-        dims.iter().zip(&mut all).for_each(|(dim, at)| *at = DimConstraint::Fixed(*dim));
-        FormalBufferSpec { dtype_mask: dtype_bit(dtype), rank: Some(dims.len() as u8), dims: all, same_dtype_as_arg: None }
-    };
-    let keys = spec.keys();
+    let ctas = queries.div_ceil(BITS_QUERIES).checked_mul(words.div_ceil(BITS_WORDS));
+    let ctas = ctas.filter(|ctas| *ctas <= CUDA_MAX_GRID_X && rows <= CUDA_MAX_GRID_YZ);
+    let ctas = ctas.ok_or(AttentionPlanError::InvalidDimensions)?;
     let pointer = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
-    let mut params = vec![pointer("p_chosen"), pointer("p_entry")];
-    let mut arg_specs = vec![buffer(BufferDType::U8, &[rows, queries, entries]), buffer(BufferDType::S32, &[rows, keys])];
-    if spec.own {
-        params.push(pointer("p_own"));
-        arg_specs.push(buffer(BufferDType::S32, &[rows, queries, 2]));
-    }
-    if spec.documents {
-        params.extend([pointer("p_qid"), pointer("p_kid")]);
-        arg_specs.extend([buffer(BufferDType::S32, &[rows, queries]), buffer(BufferDType::S32, &[rows, keys])]);
-    }
-    let mut param_roles: Vec<FormalParamRole> = (0..arg_specs.len() as u8).map(FormalParamRole::DeviceArg).collect();
+    let mut params: Vec<PtxParam> = operands.iter().map(|(name, _)| pointer(name)).collect();
     params.push(pointer("p_out"));
+    let mut param_roles: Vec<FormalParamRole> = (0..operands.len() as u8).map(FormalParamRole::DeviceArg).collect();
     param_roles.push(FormalParamRole::DeviceRet(0));
     let formal_abi = FormalKernelAbi {
         scalar_rules: vec![crate::codegen::abi::ScalarParamRule::Any; param_roles.len()],
         param_roles,
-        arg_specs,
-        ret_specs: vec![buffer(BufferDType::S32, &[rows, words, queries])],
+        arg_specs: operands.into_iter().map(|(_, spec)| spec).collect(),
+        ret_specs: vec![fixed_buffer(BufferDType::S32, &[rows, words, queries])],
         scratch_specs: Vec::new(),
         allowed_aliases: Vec::new(),
         zeroed_ret_indices: Vec::new(),
@@ -129,7 +102,7 @@ pub fn plan_packed_bits_with_facts(
         ptx_blake3: [0u8; 32],
     };
     let legalize_req = IsaRequest {
-        target_sm: spec.target_sm,
+        target_sm,
         mma_dtype: MmaDType::Bf16,
         tile_m: 16,
         tile_n: 8,
@@ -144,7 +117,7 @@ pub fn plan_packed_bits_with_facts(
         uses_mma: false,
         uses_cta_group_2: false,
         uses_clc: false,
-        uses_pdl: spec.uses_pdl,
+        uses_pdl,
     };
     let isa_plan = legalize_attention_request(legalize_req, facts)?;
     let launch_plan = AttentionLaunchPlan {
@@ -168,7 +141,7 @@ pub fn plan_packed_bits_with_facts(
         swizzle: SwizzleMode::None,
     };
     Ok(PlannedAttentionKernel {
-        target_sm: spec.target_sm,
+        target_sm,
         isa_plan,
         launch_plan,
         tmem_columns: 0,
@@ -177,6 +150,96 @@ pub fn plan_packed_bits_with_facts(
         kernel_name,
         params,
     })
+}
+
+/// Plans `spec` on `facts` (`packing_plan`).
+pub fn plan_packed_bits_with_facts(
+    spec: PackedBitsSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedAttentionKernel, AttentionPlanError> {
+    let PackedBitsSpec { rows, queries, entries, words, .. } = spec;
+    // Entries compare as signed 32-bit integers.
+    if rows == 0 || queries == 0 || entries == 0 || entries > i32::MAX as u32 || words == 0 || words.checked_mul(32).is_none() {
+        return Err(AttentionPlanError::InvalidDimensions);
+    }
+    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
+    let kernel_name = format!(
+        "rime_packed_bits_b{rows}_q{queries}_t{entries}_w{words}{}{}{}_{arch}",
+        if spec.own { "_own" } else { "" },
+        if spec.documents { "_docs" } else { "" },
+        if spec.uses_pdl { "_pdl" } else { "" },
+    );
+    let keys = spec.keys();
+    let mut operands = vec![
+        ("p_chosen", fixed_buffer(BufferDType::U8, &[rows, queries, entries])),
+        ("p_entry", fixed_buffer(BufferDType::S32, &[rows, keys])),
+    ];
+    if spec.own {
+        operands.push(("p_own", fixed_buffer(BufferDType::S32, &[rows, queries, 2])));
+    }
+    if spec.documents {
+        operands.push(("p_qid", fixed_buffer(BufferDType::S32, &[rows, queries])));
+        operands.push(("p_kid", fixed_buffer(BufferDType::S32, &[rows, keys])));
+    }
+    let shape = (rows, queries, words);
+    packing_plan((spec.target_sm, spec.uses_pdl), kernel_name, operands, shape, spec.smem_bytes(), facts)
+}
+
+/// What every packing does first: its pointers (to global memory), its CTA's row, query tile and word block, the
+/// thread's query (`%r_q`, `%p_held` where within the row, `%rd_rq` its place among all of them), its CTA's first key
+/// (`%r_key0`) and the first of its words (`%r_w0`).
+fn emit_preamble(body: &mut Vec<String>, pointers: &[(&str, &str)], queries: u32, uses_pdl: bool) {
+    if uses_pdl {
+        body.push("griddepcontrol.wait;".into());
+    }
+    for (reg, param) in pointers {
+        body.extend([format!("ld.param.u64 {reg}, [{param}];"), format!("cvta.to.global.u64 {reg}, {reg};")]);
+    }
+    let tiles = queries.div_ceil(BITS_QUERIES);
+    body.extend([
+        "mov.u32 %r_tid, %tid.x;".into(),
+        "mov.u32 %r_cta, %ctaid.x;".into(),
+        "mov.u32 %r_row, %ctaid.y;".into(),
+        format!("rem.u32 %r_tile, %r_cta, {tiles};"),
+        format!("div.u32 %r_blk, %r_cta, {tiles};"),
+        format!("and.b32 %r_ql, %r_tid, {};", BITS_QUERIES - 1),
+        format!("shr.u32 %r_half, %r_tid, {};", BITS_QUERIES.trailing_zeros()),
+        format!("mad.lo.u32 %r_q, %r_tile, {BITS_QUERIES}, %r_ql;"),
+        format!("setp.lt.u32 %p_held, %r_q, {queries};"),
+        format!("shl.b32 %r_key0, %r_blk, {};", BLOCK_KEYS.trailing_zeros()),
+        format!("mul.wide.u32 %rd_rq, %r_row, {queries};"),
+        "cvt.u64.u32 %rd_t, %r_q;".into(),
+        "add.u64 %rd_rq, %rd_rq, %rd_t;".into(),
+        format!("mul.lo.u32 %r_w0, %r_blk, {BITS_WORDS};"),
+        format!("mad.lo.u32 %r_w0, %r_half, {THREAD_WORDS}, %r_w0;"),
+    ]);
+}
+
+/// A store of the thread's word `nth`, `value`, where the word lies within the row and the query is held.
+fn emit_store(body: &mut Vec<String>, (nth, value): (u32, &str), (queries, words): (u32, u32)) {
+    body.extend([
+        format!("add.u32 %r_w, %r_w0, {nth};"),
+        format!("setp.lt.u32 %p_st, %r_w, {words};"),
+        "and.pred %p_st, %p_st, %p_held;".into(),
+        format!("mul.wide.u32 %rd_t, %r_row, {words};"),
+        "cvt.u64.u32 %rd_ptr, %r_w;".into(),
+        "add.u64 %rd_t, %rd_t, %rd_ptr;".into(),
+        format!("mul.lo.u64 %rd_t, %rd_t, {queries};"),
+        "cvt.u64.u32 %rd_ptr, %r_q;".into(),
+        "add.u64 %rd_t, %rd_t, %rd_ptr;".into(),
+        "shl.b64 %rd_t, %rd_t, 2;".into(),
+        "add.u64 %rd_ptr, %rd_out, %rd_t;".into(),
+        format!("@%p_st st.global.u32 [%rd_ptr], {value};"),
+    ]);
+}
+
+/// The registers of a packing, its own (`own`) beside those every packing has.
+fn packing_registers(own: (&[&str], &[&str], &[&str])) -> Vec<PtxRegDecl> {
+    let preds = ["%p_held", "%p_t", "%p_st"].iter().chain(own.0).copied().collect::<Vec<_>>();
+    let words = ["%r_tid", "%r_cta", "%r_row", "%r_tile", "%r_blk", "%r_ql", "%r_half", "%r_q", "%r_key0", "%r_w0", "%r_w"];
+    let words = words.iter().chain(own.1).copied().collect::<Vec<_>>();
+    let wide = ["%rd_out", "%rd_rq", "%rd_t", "%rd_ptr"].iter().chain(own.2).copied().collect::<Vec<_>>();
+    vec![PtxRegDecl::named(PtxType::Pred, &preds), PtxRegDecl::named(PtxType::U32, &words), PtxRegDecl::named(PtxType::U64, &wide)]
 }
 
 pub fn emit_packed_bits_ptx(spec: PackedBitsSpec) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
@@ -191,11 +254,8 @@ pub fn emit_packed_bits_ptx_with_facts(
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     let planned = plan_packed_bits_with_facts(spec, facts)?;
     let PackedBitsSpec { queries, entries, words, .. } = spec;
-    let (keys, tiles) = (spec.keys(), spec.tiles());
+    let keys = spec.keys();
     let mut body: Vec<String> = Vec::with_capacity(256);
-    if spec.uses_pdl {
-        body.push("griddepcontrol.wait;".into());
-    }
     let mut pointers = vec![("%rd_chosen", "p_chosen"), ("%rd_entry", "p_entry"), ("%rd_out", "p_out")];
     if spec.own {
         pointers.push(("%rd_own", "p_own"));
@@ -203,30 +263,12 @@ pub fn emit_packed_bits_ptx_with_facts(
     if spec.documents {
         pointers.extend([("%rd_qid", "p_qid"), ("%rd_kid", "p_kid")]);
     }
-    for (reg, param) in pointers {
-        body.extend([format!("ld.param.u64 {reg}, [{param}];"), format!("cvta.to.global.u64 {reg}, {reg};")]);
-    }
+    emit_preamble(&mut body, &pointers, queries, spec.uses_pdl);
     body.extend([
-        "mov.u32 %r_tid, %tid.x;".into(),
-        "mov.u32 %r_cta, %ctaid.x;".into(),
-        "mov.u32 %r_row, %ctaid.y;".into(),
-        format!("rem.u32 %r_tile, %r_cta, {tiles};"),
-        format!("div.u32 %r_blk, %r_cta, {tiles};"),
-        format!("and.b32 %r_ql, %r_tid, {};", BITS_QUERIES - 1),
-        format!("shr.u32 %r_half, %r_tid, {};", BITS_QUERIES.trailing_zeros()),
-        format!("mad.lo.u32 %r_q, %r_tile, {BITS_QUERIES}, %r_ql;"),
-        format!("setp.lt.u32 %p_held, %r_q, {queries};"),
-        format!("shl.b32 %r_key0, %r_blk, {};", BLOCK_KEYS.trailing_zeros()),
-        // The query's place among all of them, and the words' first a thread stores.
-        format!("mul.wide.u32 %rd_rq, %r_row, {queries};"),
-        "cvt.u64.u32 %rd_t, %r_q;".into(),
-        "add.u64 %rd_rq, %rd_rq, %rd_t;".into(),
-        format!("mul.lo.u64 %rd_t, %rd_rq, {entries};"),
-        "add.u64 %rd_sel, %rd_chosen, %rd_t;".into(),
-        format!("mul.lo.u32 %r_w0, %r_blk, {BITS_WORDS};"),
-        format!("mad.lo.u32 %r_w0, %r_half, {THREAD_WORDS}, %r_w0;"),
         "mov.u64 %rd_smem, smem_bits;".into(),
         "cvt.u32.u64 %r_sm, %rd_smem;".into(),
+        format!("mul.lo.u64 %rd_t, %rd_rq, {entries};"),
+        "add.u64 %rd_sel, %rd_chosen, %rd_t;".into(),
         "cvt.u64.u32 %rd_krow, %r_row;".into(),
         format!("mul.lo.u64 %rd_krow, %rd_krow, {};", u64::from(keys) * 4),
     ]);
@@ -321,23 +363,6 @@ pub fn emit_packed_bits_ptx_with_facts(
     } else {
         body.push("bar.sync 0;".into());
     }
-    // A store of each word the thread holds whose word is within the row.
-    let store = |body: &mut Vec<String>, nth: u32, value: &str| {
-        body.extend([
-            format!("add.u32 %r_w, %r_w0, {nth};"),
-            format!("setp.lt.u32 %p_st, %r_w, {words};"),
-            "and.pred %p_st, %p_st, %p_held;".into(),
-            format!("mul.wide.u32 %rd_t, %r_row, {words};"),
-            "cvt.u64.u32 %rd_ptr, %r_w;".into(),
-            "add.u64 %rd_t, %rd_t, %rd_ptr;".into(),
-            format!("mul.lo.u64 %rd_t, %rd_t, {queries};"),
-            "cvt.u64.u32 %rd_ptr, %r_q;".into(),
-            "add.u64 %rd_t, %rd_t, %rd_ptr;".into(),
-            "shl.b64 %rd_t, %rd_t, 2;".into(),
-            "add.u64 %rd_ptr, %rd_out, %rd_t;".into(),
-            format!("@%p_st st.global.u32 [%rd_ptr], {value};"),
-        ]);
-    };
     for nth in 0..THREAD_WORDS {
         let label = format!("L_BIT{nth}");
         body.extend([
@@ -390,37 +415,198 @@ pub fn emit_packed_bits_ptx_with_facts(
             "setp.lt.u32 %p_t, %r_bit, 32;".into(),
             format!("@%p_t bra {label};"),
         ]);
-        store(&mut body, nth, "%r_acc");
+        emit_store(&mut body, (nth, "%r_acc"), (queries, words));
     }
     if spec.documents {
         body.push("bra L_END;".into());
         body.extend(["L_ZERO:".into(), "mov.u32 %r_acc, 0;".into()]);
         for nth in 0..THREAD_WORDS {
-            store(&mut body, nth, "%r_acc");
+            emit_store(&mut body, (nth, "%r_acc"), (queries, words));
         }
         body.push("L_END:".into());
     }
     body.push("ret;".into());
-    let reg_decls = vec![
-        PtxRegDecl::named(PtxType::Pred, &["%p_held", "%p_k", "%p_live", "%p_lead", "%p_meet", "%p_t", "%p_st", "%p_named", "%p_same", "%p_seen", "%p_run"]),
-        PtxRegDecl::named(
-            PtxType::U32,
-            &[
-                "%r_tid", "%r_cta", "%r_row", "%r_tile", "%r_blk", "%r_ql", "%r_half", "%r_q", "%r_key0", "%r_w0", "%r_sm", "%r_k",
-                "%r_kg", "%r_e", "%r_ka", "%r_kid", "%r_klo", "%r_khi", "%r_qid", "%r_qlo", "%r_qhi", "%r_t", "%r_b0", "%r_b1",
-                "%r_b2", "%r_b3", "%r_rs", "%r_re", "%r_w", "%r_acc", "%r_bit", "%r_kl", "%r_c",
-            ],
-        ),
-        PtxRegDecl::named(
-            PtxType::U64,
-            &["%rd_chosen", "%rd_entry", "%rd_out", "%rd_own", "%rd_qid", "%rd_kid", "%rd_rq", "%rd_t", "%rd_sel", "%rd_smem", "%rd_krow", "%rd_ptr"],
-        ),
-    ];
+    let reg_decls = packing_registers((
+        &["%p_k", "%p_live", "%p_lead", "%p_meet", "%p_named", "%p_same", "%p_seen", "%p_run"],
+        &[
+            "%r_k", "%r_kg", "%r_e", "%r_ka", "%r_kid", "%r_klo", "%r_khi", "%r_qid", "%r_qlo", "%r_qhi", "%r_t", "%r_b0",
+            "%r_b1", "%r_b2", "%r_b3", "%r_rs", "%r_re", "%r_acc", "%r_bit", "%r_kl", "%r_c", "%r_sm",
+        ],
+        &["%rd_chosen", "%rd_entry", "%rd_own", "%rd_qid", "%rd_kid", "%rd_sel", "%rd_krow", "%rd_smem"],
+    ));
     let kernel = PtxKernel {
         name: planned.kernel_name.clone(),
         params: planned.params.clone(),
         directives: KernelDirectives { reqntid: Some([THREADS, 1, 1]), maxntid: None, minnctapersm: None, reqnctapercluster: None },
         extern_shared_sym: Some("smem_bits".into()),
+        reg_decls,
+        body: body.into(),
+    };
+    certify_kernel(Emitter::PackedBits, facts, planned.isa_plan, 0, kernel, planned.formal_abi)
+}
+
+/// One packing of kept slots: `rows` rows of `queries` queries, each the first `count [B, Q]` of its `kept` ascending
+/// slots `slots [B, Q, kept]`, over `keys` keys whose documents' ids `[B, keys]` and the queries' `[B, Q]` keep a slot's
+/// bit to the queries of its id, never id 0 (Dew's `packed_slot_bits`, `selected_slot_bits`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PackedSlotBitsSpec {
+    pub target_sm: TargetSm,
+    pub rows: u32,
+    pub queries: u32,
+    pub kept: u32,
+    pub keys: u32,
+    pub uses_pdl: bool,
+}
+
+impl PackedSlotBitsSpec {
+    fn words(self) -> u32 {
+        self.keys.div_ceil(32)
+    }
+}
+
+/// Plans `spec` on `facts` (`packing_plan`): each thread finds where its query's slots enter and leave its 128 keys by
+/// two binary searches, and needs no shared memory.
+pub fn plan_packed_slot_bits_with_facts(
+    spec: PackedSlotBitsSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedAttentionKernel, AttentionPlanError> {
+    let PackedSlotBitsSpec { rows, queries, kept, keys, .. } = spec;
+    // Slots and keys compare as signed 32-bit integers.
+    if rows == 0 || queries == 0 || kept == 0 || kept > i32::MAX as u32 || keys == 0 || keys > i32::MAX as u32 {
+        return Err(AttentionPlanError::InvalidDimensions);
+    }
+    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
+    let pdl = if spec.uses_pdl { "_pdl" } else { "" };
+    let kernel_name = format!("rime_packed_slot_bits_b{rows}_q{queries}_k{kept}_n{keys}{pdl}_{arch}");
+    let operands = vec![
+        ("p_slots", fixed_buffer(BufferDType::S32, &[rows, queries, kept])),
+        ("p_count", fixed_buffer(BufferDType::S32, &[rows, queries])),
+        ("p_qid", fixed_buffer(BufferDType::S32, &[rows, queries])),
+        ("p_kid", fixed_buffer(BufferDType::S32, &[rows, keys])),
+    ];
+    packing_plan((spec.target_sm, spec.uses_pdl), kernel_name, operands, (rows, queries, spec.words()), 0, facts)
+}
+
+pub fn emit_packed_slot_bits_ptx(spec: PackedSlotBitsSpec) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(AttentionPlanError::Legalize)?;
+    emit_packed_slot_bits_ptx_with_facts(spec, facts)
+}
+
+/// Emits `spec` on `facts`: each thread takes its query's first `count` slots between the bounds of its 128 keys,
+/// found by binary search, and sets each one's bit in the one of its four words it falls in where its key's document
+/// is its query's.
+pub fn emit_packed_slot_bits_ptx_with_facts(
+    spec: PackedSlotBitsSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+    let planned = plan_packed_slot_bits_with_facts(spec, facts)?;
+    let PackedSlotBitsSpec { queries, kept, keys, .. } = spec;
+    let words = spec.words();
+    let mut body: Vec<String> = Vec::with_capacity(192);
+    let pointers = [("%rd_slots", "p_slots"), ("%rd_count", "p_count"), ("%rd_qid", "p_qid"), ("%rd_kid", "p_kid"), ("%rd_out", "p_out")];
+    emit_preamble(&mut body, &pointers, queries, spec.uses_pdl);
+    body.extend([
+        // The thread's keys `[%r_klo, %r_khi)`, its query's live slots and document.
+        format!("mad.lo.u32 %r_klo, %r_half, {}, %r_key0;", THREAD_WORDS * 32),
+        format!("add.u32 %r_khi, %r_klo, {};", THREAD_WORDS * 32),
+        format!("min.u32 %r_khi, %r_khi, {keys};"),
+        "mov.u32 %r_cnt, 0;".into(),
+        "mov.u32 %r_qid, 0;".into(),
+        "shl.b64 %rd_t, %rd_rq, 2;".into(),
+        "add.u64 %rd_ptr, %rd_count, %rd_t;".into(),
+        "@%p_held ld.global.u32 %r_cnt, [%rd_ptr];".into(),
+        "add.u64 %rd_ptr, %rd_qid, %rd_t;".into(),
+        "@%p_held ld.global.u32 %r_qid, [%rd_ptr];".into(),
+        format!("min.s32 %r_cnt, %r_cnt, {kept};"),
+        "max.s32 %r_cnt, %r_cnt, 0;".into(),
+        format!("mul.lo.u64 %rd_t, %rd_rq, {};", u64::from(kept) * 4),
+        "add.u64 %rd_srow, %rd_slots, %rd_t;".into(),
+        "cvt.u64.u32 %rd_krow, %r_row;".into(),
+        format!("mul.lo.u64 %rd_krow, %rd_krow, {};", u64::from(keys) * 4),
+        "add.u64 %rd_krow, %rd_kid, %rd_krow;".into(),
+    ]);
+    // The first of the live slots not below `target`, in as many halvings as `kept` has bits.
+    let steps = u32::BITS - kept.leading_zeros();
+    for (target, found, label) in [("%r_klo", "%r_ilo", "L_LOW"), ("%r_khi", "%r_ihi", "L_HIGH")] {
+        body.extend([
+            "mov.u32 %r_lo, 0;".into(),
+            "mov.u32 %r_hi, %r_cnt;".into(),
+            "mov.u32 %r_step, 0;".into(),
+            format!("{label}:"),
+            "setp.lt.u32 %p_act, %r_lo, %r_hi;".into(),
+            "add.u32 %r_mid, %r_lo, %r_hi;".into(),
+            "shr.u32 %r_mid, %r_mid, 1;".into(),
+            "mul.wide.u32 %rd_t, %r_mid, 4;".into(),
+            "add.u64 %rd_ptr, %rd_srow, %rd_t;".into(),
+            "mov.u32 %r_v, 0;".into(),
+            "@%p_act ld.global.u32 %r_v, [%rd_ptr];".into(),
+            format!("setp.lt.s32 %p_less, %r_v, {target};"),
+            "and.pred %p_up, %p_act, %p_less;".into(),
+            "not.pred %p_less, %p_less;".into(),
+            "and.pred %p_down, %p_act, %p_less;".into(),
+            "@%p_up add.u32 %r_lo, %r_mid, 1;".into(),
+            "@%p_down mov.u32 %r_hi, %r_mid;".into(),
+            "add.u32 %r_step, %r_step, 1;".into(),
+            format!("setp.lt.u32 %p_t, %r_step, {steps};"),
+            format!("@%p_t bra {label};"),
+            format!("mov.u32 {found}, %r_lo;"),
+        ]);
+    }
+    body.extend((0..THREAD_WORDS).map(|nth| format!("mov.u32 %r_acc{nth}, 0;")));
+    body.extend([
+        "mov.u32 %r_i, %r_ilo;".into(),
+        "L_SLOT:".into(),
+        "setp.ge.u32 %p_t, %r_i, %r_ihi;".into(),
+        "@%p_t bra L_SLOTS;".into(),
+        "mul.wide.u32 %rd_t, %r_i, 4;".into(),
+        "add.u64 %rd_ptr, %rd_srow, %rd_t;".into(),
+        "ld.global.u32 %r_v, [%rd_ptr];".into(),
+        "setp.ge.s32 %p_live, %r_v, %r_klo;".into(),
+        "setp.lt.s32 %p_t, %r_v, %r_khi;".into(),
+        "and.pred %p_live, %p_live, %p_t;".into(),
+        "mov.u32 %r_kid, 0;".into(),
+        "mul.wide.u32 %rd_t, %r_v, 4;".into(),
+        "add.u64 %rd_ptr, %rd_krow, %rd_t;".into(),
+        "@%p_live ld.global.u32 %r_kid, [%rd_ptr];".into(),
+        "setp.eq.s32 %p_t, %r_kid, %r_qid;".into(),
+        "and.pred %p_live, %p_live, %p_t;".into(),
+        "setp.ne.u32 %p_t, %r_kid, 0;".into(),
+        "and.pred %p_live, %p_live, %p_t;".into(),
+        "sub.u32 %r_rel, %r_v, %r_klo;".into(),
+        "and.b32 %r_bit, %r_rel, 31;".into(),
+        "mov.u32 %r_one, 1;".into(),
+        "shl.b32 %r_one, %r_one, %r_bit;".into(),
+        "shr.u32 %r_rel, %r_rel, 5;".into(),
+    ]);
+    for nth in 0..THREAD_WORDS {
+        body.extend([
+            format!("setp.eq.u32 %p_t, %r_rel, {nth};"),
+            "and.pred %p_t, %p_t, %p_live;".into(),
+            "selp.b32 %r_v, %r_one, 0, %p_t;".into(),
+            format!("or.b32 %r_acc{nth}, %r_acc{nth}, %r_v;"),
+        ]);
+    }
+    body.extend(["add.u32 %r_i, %r_i, 1;".into(), "bra L_SLOT;".into(), "L_SLOTS:".into()]);
+    for nth in 0..THREAD_WORDS {
+        emit_store(&mut body, (nth, &format!("%r_acc{nth}")), (queries, words));
+    }
+    body.push("ret;".into());
+    let accumulators: Vec<String> = (0..THREAD_WORDS).map(|nth| format!("%r_acc{nth}")).collect();
+    let mut words_own = vec![
+        "%r_klo", "%r_khi", "%r_cnt", "%r_qid", "%r_lo", "%r_hi", "%r_step", "%r_mid", "%r_v", "%r_ilo", "%r_ihi", "%r_i",
+        "%r_kid", "%r_rel", "%r_bit", "%r_one",
+    ];
+    words_own.extend(accumulators.iter().map(String::as_str));
+    let reg_decls = packing_registers((
+        &["%p_act", "%p_less", "%p_up", "%p_down", "%p_live"],
+        &words_own,
+        &["%rd_slots", "%rd_count", "%rd_qid", "%rd_kid", "%rd_srow", "%rd_krow"],
+    ));
+    let kernel = PtxKernel {
+        name: planned.kernel_name.clone(),
+        params: planned.params.clone(),
+        directives: KernelDirectives { reqntid: Some([THREADS, 1, 1]), maxntid: None, minnctapersm: None, reqnctapercluster: None },
+        extern_shared_sym: None,
         reg_decls,
         body: body.into(),
     };
@@ -523,6 +709,64 @@ mod tests {
                 };
                 assert_eq!(packed(spec, &packing), expected(spec, &packing), "{spec:?}");
             }
+        }
+    }
+
+    /// `packed_slot_bits`' words: a query's first `count` slots (at most all), each within the keys and of its query's
+    /// document (not 0).
+    fn expected_slots(spec: PackedSlotBitsSpec, slots: &[i32], count: &[i32], (qids, kids): (&[i32], &[i32])) -> Vec<i32> {
+        let PackedSlotBitsSpec { rows, queries, kept, keys, .. } = spec;
+        let (rows, queries, kept, keys) = (rows as usize, queries as usize, kept as usize, keys as usize);
+        let words = keys.div_ceil(32);
+        let mut out = vec![0i32; rows * words * queries];
+        for row in 0..rows {
+            for q in 0..queries {
+                let live = count[row * queries + q].clamp(0, kept as i32) as usize;
+                for &slot in &slots[(row * queries + q) * kept..][..live] {
+                    let Ok(slot) = usize::try_from(slot) else { continue };
+                    let kid = if slot < keys { kids[row * keys + slot] } else { 0 };
+                    if kid != 0 && kid == qids[row * queries + q] {
+                        out[(row * words + slot / 32) * queries + q] |= 1 << (slot % 32);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Every bit is a live slot's of its query's document, on every target: counts past the slots and below 0, slots
+    /// past the keys, and keys that fill no whole word.
+    #[test]
+    fn every_bit_is_a_live_slots() {
+        let (rows, queries, kept, keys) = (2u32, 70u32, 20u32, 330u32);
+        let n = |count: u32| count as usize;
+        // Each query's slots ascending, 0 to 400 apart by 1 to 39.
+        let slots: Vec<i32> = (0..n(rows * queries))
+            .flat_map(|q| (0..kept as usize).scan(q % 7, move |at, nth| {
+                *at += 1 + (q * 11 + nth * 17) % 39;
+                Some(*at as i32)
+            }))
+            .collect();
+        let count: Vec<i32> = (0..n(rows * queries)).map(|q| (q % 26) as i32 - 3).collect();
+        let qids: Vec<i32> = (0..n(rows * queries)).map(|q| (q / 15 % 4) as i32).collect();
+        let kids: Vec<i32> = (0..n(rows * keys)).map(|k| (k / 70 % 4) as i32).collect();
+        for target_sm in TARGETS {
+            let spec = PackedSlotBitsSpec { target_sm, rows, queries, kept, keys, uses_pdl: false };
+            let kernel = emit_packed_slot_bits_ptx(spec).unwrap_or_else(|e| panic!("{spec:?}: {e}"));
+            let words = spec.words();
+            let memory = vec![
+                bytes(&slots, i32::to_le_bytes),
+                bytes(&count, i32::to_le_bytes),
+                bytes(&qids, i32::to_le_bytes),
+                bytes(&kids, i32::to_le_bytes),
+                vec![0xa5; (rows * words * queries * 4) as usize],
+            ];
+            let names = ["p_slots", "p_count", "p_qid", "p_kid", "p_out"];
+            let arguments: Vec<(&str, Argument)> =
+                names.iter().enumerate().map(|(buffer, name)| (*name, Argument::Buffer { buffer, first: 0 })).collect();
+            let run = numbers::launch(&kernel, &arguments, memory).unwrap_or_else(|why| panic!("{spec:?}: {why}"));
+            let found: Vec<i32> = run.buffers[4].as_chunks::<4>().0.iter().map(|word| i32::from_le_bytes(*word)).collect();
+            assert_eq!(found, expected_slots(spec, &slots, &count, (&qids, &kids)), "{spec:?}");
         }
     }
 }
