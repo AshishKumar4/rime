@@ -16,6 +16,7 @@
 //!   and barrier budgets.
 
 mod bwd;
+mod codes;
 pub mod decode;
 pub mod plan;
 pub mod qsa;
@@ -41,8 +42,8 @@ pub use qsa::{
     emit_qsa_attention_fwd_ptx, emit_qsa_attention_fwd_ptx_with_facts,
 };
 pub use surface::{
-    AttentionLayout, AttentionSurface, Bias, Carried, Dropout, Gate, GateAct, KeyCache, KeySpans, Pages, QueryPrologue, Rope,
-    RopePullback, Rounds, Sinks,
+    AttentionLayout, AttentionSurface, Bias, Carried, CodeKind, CodeScales, Codes, Dropout, Gate, GateAct, KeyCache, KeySpans,
+    Pages, QueryPrologue, Rope, RopePullback, Rounds, Sinks,
 };
 
 use rime_facts::TargetSm;
@@ -421,6 +422,7 @@ impl AttentionCodegenSpec {
             key_grads: !self.surface.dq_only,
             query_grads: !self.surface.delta,
             keeps_probabilities: self.surface.keeps_probabilities(),
+            staged_key_bytes: self.surface.staged_key_bytes(self.head_dim, self.value_dim),
         })
         .map_err(|err| self.plan_error(err))?;
         let uses_tma = target_supports_tma(self.target_sm);
@@ -590,6 +592,13 @@ pub fn plan_attention_with_facts(
         // The gate's, the query prologue's and the delta pass's loads and stores are of 16-bit elements.
         || spec.dtype.element_bits() == 8
             && (surface.gate.is_some() || surface.query_prologue.is_some() || surface.delta || surface.rope_pullback.is_some())
+        // A cache of codes takes them into queries of 16 bits, block scales in whole blocks of 32 columns, and scales of no
+        // other quantized form.
+        || surface.codes().is_some_and(|codes| {
+            !matches!(spec.dtype, MmaDType::Bf16 | MmaDType::F16)
+                || surface.quantized()
+                || codes.scales == CodeScales::Block32 && !(spec.head_dim.is_multiple_of(32) && spec.value_dim.is_multiple_of(32))
+        })
     {
         return Err(AttentionPlanError::InvalidDimensions.into());
     }
@@ -807,6 +816,14 @@ fn build_attention_formal_abi(
     let in_mask = mma_dtype_mask(spec.dtype);
     let f32_mask = dtype_bit(BufferDType::F32);
     let i32_mask = dtype_bit(BufferDType::S32) | dtype_bit(BufferDType::U32);
+    // A cache of codes holds its keys and values as bytes: an `int8`'s on the wire's `u8`, `e4m3`s or `e5m2`s.
+    let codes = surface.codes();
+    let kv_mask = match codes.map(|codes| codes.kind) {
+        Some(CodeKind::S8) => dtype_bit(BufferDType::U8),
+        Some(CodeKind::E4m3) => dtype_bit(BufferDType::F8E4M3Fn),
+        Some(CodeKind::E5m2) => dtype_bit(BufferDType::F8E5M2),
+        None => in_mask,
+    };
     // `emit_attention_ptx_with_facts` holds both at least 1 and, where any operand reads batch rows, the heads whole
     // groups of the keys'.
     let (heads, gqa) = (surface.heads, spec.gqa_ratio);
@@ -838,26 +855,29 @@ fn build_attention_formal_abi(
     };
     // A cache's keys: a pool of pages, or rows of which the batch rows read their own or those `sources` names.
     let head_width = Dim::EqArgDim { arg: q, dim: if tokens { 3 } else { 2 } };
+    // Keys in the queries' type, or codes, the values' of the keys' kind.
     let cache_keys = |width: Dim, like: Option<u8>| {
         let at = |dim: u8| like.map_or(any, |arg| Dim::EqArgDim { arg, dim });
+        let same = if codes.is_some() { like } else { Some(q) };
         match surface.cache {
             Some(KeyCache { pages: Some(Pages { size, head_major: true }), .. }) => {
-                buffer(in_mask, &[Dim::LogicalFixed(kv_heads), at(1), Dim::Fixed(size), width], Some(q))
+                buffer(kv_mask, &[Dim::LogicalFixed(kv_heads), at(1), Dim::Fixed(size), width], same)
             }
             Some(KeyCache { pages: Some(Pages { size, .. }), .. }) => {
-                buffer(in_mask, &[at(0), Dim::Fixed(size), Dim::LogicalFixed(kv_heads), width], Some(q))
+                buffer(kv_mask, &[at(0), Dim::Fixed(size), Dim::LogicalFixed(kv_heads), width], same)
             }
-            _ if tokens => buffer(in_mask, &[at(0), at(1), Dim::LogicalFixed(kv_heads), width], Some(q)),
-            _ => buffer(in_mask, &[at(0), at(1), width], Some(q)),
+            _ if tokens => buffer(kv_mask, &[at(0), at(1), Dim::LogicalFixed(kv_heads), width], same),
+            _ => buffer(kv_mask, &[at(0), at(1), width], same),
         }
     };
     let own_rows = surface.cache.is_none_or(|cache| !cache.sources && cache.pages.is_none());
+    let k_same = if codes.is_some() { None } else { Some(q) };
     let k_spec = if !own_rows {
         cache_keys(head_width, None)
     } else if tokens {
-        buffer(in_mask, &[Dim::EqArgDim { arg: q, dim: 0 }, any, Dim::LogicalFixed(kv_heads), head_width], Some(q))
+        buffer(kv_mask, &[Dim::EqArgDim { arg: q, dim: 0 }, any, Dim::LogicalFixed(kv_heads), head_width], k_same)
     } else {
-        buffer(in_mask, &[Dim::DivArgDim { arg: q, dim: 0, div: gqa16 }, any, head_width], Some(q))
+        buffer(kv_mask, &[Dim::DivArgDim { arg: q, dim: 0, div: gqa16 }, any, head_width], k_same)
     };
     let mut args = vec![q_spec, k_spec];
     let v = if surface.values_in_key {
@@ -866,7 +886,7 @@ fn build_attention_formal_abi(
         args.push(if !own_rows {
             cache_keys(Dim::LogicalFixed(spec.value_dim), Some(k))
         } else {
-            rows_like(in_mask, k, Dim::LogicalFixed(spec.value_dim), Some(q))
+            rows_like(kv_mask, k, Dim::LogicalFixed(spec.value_dim), Some(if codes.is_some() { k } else { q }))
         });
         2
     };
@@ -1012,6 +1032,23 @@ fn build_attention_formal_abi(
         Some(KeyCache { pages: Some(_), .. }) => extra.push(buffer(i32_mask, &[batch, any], None)),
         Some(KeyCache { sources: true, .. }) => extra.push(buffer(i32_mask, &[batch], None)),
         _ => {}
+    }
+    // A cache's codes' scales, the keys' then the values', head-major: `[Hkv, P, size]` of a pool, `[R, Hkv, Skv]` of
+    // rows; `f32` of each token, or an `e8m0` byte of each 32 of its columns.
+    if let (Some(codes), Some(cache)) = (codes, surface.cache) {
+        let places = match cache.pages {
+            Some(Pages { size, head_major }) => {
+                [Dim::Fixed(kv_heads), Dim::EqArgDim { arg: k, dim: if head_major { 1 } else { 0 } }, Dim::Fixed(size)]
+            }
+            None => [Dim::EqArgDim { arg: k, dim: 0 }, Dim::Fixed(kv_heads), Dim::EqArgDim { arg: k, dim: 1 }],
+        };
+        // Values in the keys take their keys' scales, which both operands hold.
+        for width in [spec.head_dim, if surface.values_in_key { spec.head_dim } else { spec.value_dim }] {
+            extra.push(match codes.scales {
+                CodeScales::Token => buffer(f32_mask, &places, None),
+                CodeScales::Block32 => buffer(dtype_bit(BufferDType::U8), &[places[0], places[1], places[2], Dim::Fixed(width / 32)], None),
+            });
+        }
     }
     // The bias's operands: its own batch rows, heads and queries, or one of each that all share.
     let own = |yes: bool, dim: Dim| if yes { dim } else { Dim::Fixed(1) };
@@ -1536,7 +1573,7 @@ fn emit_two_row_scores(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s_gr
                     ("%r_q_tok1", "1", bot_r, "%f_row_max1"),
                 ] {
                     let sr = format!("%f_s{s_idx}");
-                    body.push(format!("mul.f32 {sr}, {sr}, %f_scale;"));
+                    body.push(format!("mul.rn.f32 {sr}, {sr}, %f_scale;"));
                     surface::emit_scales(body, spec, slot, &sr);
                     emit_forward_softcap(body, spec, &sr);
                     surface::emit_bias(body, spec, slot, "%r_kv_tok", &sr);
@@ -1947,6 +1984,10 @@ fn key_load_registers(spec: &AttentionCodegenSpec, has: &[&str]) -> Vec<PtxRegDe
             decls.push(PtxRegDecl::named(ty, &names));
         }
     }
+    // A cache of codes' gather and conversion (`codes`).
+    if spec.surface.codes().is_some() {
+        decls.extend(codes::code_registers());
+    }
     decls
 }
 
@@ -2014,23 +2055,68 @@ fn emit_key_tile(
     }
 }
 
-/// Emits the copy of a tile of keys or values, `rows` rows from key `kv` on and `inner` of their columns, into `dst`
-/// (swizzled atoms of `pitch` rows where `atoms`, as TMA lays them, else rows `inner` wide), 16 bytes at a time by the
-/// `lanes` threads that `lane` numbers: each row from where `emit_key_row_address` finds it (`src`, rows of
-/// `src_row_bytes`), zeros past the keys or from a page outside the pool.
+/// The layout of a tile of keys or values in shared memory: rows of `row_bytes`, in swizzled atoms of `atom_bytes` of
+/// each of `pitch` rows where `atoms` (as TMA lays them), else rows one after another.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TileLayout {
+    pub row_bytes: u32,
+    pub swizzle: SwizzleMode,
+    pub atom_bytes: u32,
+    pub pitch: u32,
+    pub atoms: bool,
+}
+
+impl TileLayout {
+    /// A tile of `spec`'s keys or values `inner` wide in its queries' type.
+    pub(super) fn of(spec: &AttentionCodegenSpec, (inner, swizzle, pitch, atoms): (u32, SwizzleMode, u32, bool)) -> Self {
+        Self {
+            row_bytes: spec.dtype.checked_tile_bytes(inner).unwrap_or(0),
+            swizzle,
+            atom_bytes: tma_atom_bytes(spec.dtype, swizzle, inner).max(16),
+            pitch,
+            atoms,
+        }
+    }
+
+    /// Rows of `row_bytes` one after another, unswizzled.
+    pub(super) const fn rows(row_bytes: u32) -> Self {
+        Self { row_bytes, swizzle: SwizzleMode::None, atom_bytes: row_bytes, pitch: 0, atoms: false }
+    }
+
+    /// Emits `dst = base +` the place of byte `col` (a multiple of 16, a register it overwrites) of row `row` (`tmp`
+    /// overwritten too).
+    pub(super) fn emit_place(&self, body: &mut Vec<String>, (dst, base): (&str, &str), (row, col, tmp): (&str, &str, &str)) {
+        if self.atoms {
+            // The 16 bytes' place as a box of the tensor map would land them: atom, row within it, swizzled.
+            let atom_bytes = self.atom_bytes;
+            body.extend([
+                format!("div.u32 {tmp}, {col}, {atom_bytes};"),
+                format!("rem.u32 {col}, {col}, {atom_bytes};"),
+                format!("mad.lo.u32 {dst}, {row}, {atom_bytes}, {col};"),
+            ]);
+            crate::codegen::tma::emit_tma_swizzle(body, dst, col, self.swizzle);
+            body.push(format!("mad.lo.u32 {dst}, {tmp}, {}, {dst};", self.pitch * atom_bytes));
+        } else {
+            body.push(format!("mad.lo.u32 {dst}, {row}, {}, {col};", self.row_bytes));
+        }
+        body.push(format!("add.u32 {dst}, {dst}, {base};"));
+    }
+}
+
+/// Emits the copy of a tile of keys or values, `rows` rows from key `kv` on, into `dst` as `layout` lays them, 16 bytes
+/// at a time by the `lanes` threads that `lane` numbers: each row from where `emit_key_row_address` finds it (`src`, rows
+/// of `src_row_bytes`), zeros past the keys or from a page outside the pool.
 #[allow(clippy::too_many_arguments)]
 fn emit_key_gather(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     (dst, src, src_row_bytes): (&str, &str, u32),
-    (inner, swizzle, pitch, atoms): (u32, SwizzleMode, u32, bool),
+    layout: TileLayout,
     (kv, rows): (&str, u32),
     (lane, lanes): (&str, u32),
     tag: &str,
 ) {
-    let row_bytes = spec.dtype.checked_tile_bytes(inner).unwrap_or(0);
-    let chunks = row_bytes / 16;
-    let atom_bytes = tma_atom_bytes(spec.dtype, swizzle, inner).max(16);
+    let chunks = layout.row_bytes / 16;
     body.extend([
         format!("mov.u32 %r_cp, {lane};"),
         format!("L_GATHER_{tag}:"),
@@ -2054,25 +2140,44 @@ fn emit_key_gather(
     body.push("selp.u32 %r_src_size, 16, 0, %p_cp_in;".into());
     surface::emit_key_row_address(body, spec, "%rd_ptr", src, "%r_g_row", src_row_bytes);
     body.extend(["cvt.u64.u32 %rd_tmp, %r_cp_col;".into(), "add.u64 %rd_ptr, %rd_ptr, %rd_tmp;".into()]);
-    if atoms {
-        // The 16 bytes' place as a box of the tensor map would land them: atom, row within it, swizzled.
-        body.extend([
-            format!("div.u32 %r_cp_bytes, %r_cp_col, {atom_bytes};"),
-            format!("rem.u32 %r_cp_col, %r_cp_col, {atom_bytes};"),
-            format!("mad.lo.u32 %r_dst, %r_cp_row, {atom_bytes}, %r_cp_col;"),
-        ]);
-        crate::codegen::tma::emit_tma_swizzle(body, "%r_dst", "%r_cp_col", swizzle);
-        body.push(format!("mad.lo.u32 %r_dst, %r_cp_bytes, {}, %r_dst;", pitch * atom_bytes));
-    } else {
-        body.push(format!("mad.lo.u32 %r_dst, %r_cp_row, {row_bytes}, %r_cp_col;"));
-    }
+    layout.emit_place(body, ("%r_dst", dst), ("%r_cp_row", "%r_cp_col", "%r_cp_bytes"));
     body.extend([
-        format!("add.u32 %r_dst, %r_dst, {dst};"),
         "cp.async.cg.shared.global [%r_dst], [%rd_ptr], 16, %r_src_size;".into(),
         format!("add.u32 %r_cp, %r_cp, {lanes};"),
         format!("bra L_GATHER_{tag};"),
         format!("L_GATHER_DONE_{tag}:"),
     ]);
+}
+
+/// Emits the end of a stage of codes whose copies the loading warp has waited for (`cp.async.wait_group`): once the
+/// products of the tile `stages` before have read its tiles (where the ring `refills`, `%p_cc_pend_refill` of its
+/// empty barrier `%r_cc_pend_ebar` at parity `%r_cc_pend_epar`), its lanes meet, take the stage the `%r_cc_pend_*`
+/// registers name (its area, tiles and barrier) into its tiles (`codes::emit_code_convert`, `rows` keys), hand
+/// what they wrote to the async proxy the products read through, and each arrives at the stage's barrier.
+#[allow(clippy::too_many_arguments)]
+fn emit_code_stage_end(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    codes: &codes::CodeStage,
+    (keys, values): (TileLayout, TileLayout),
+    rows: u32,
+    refills: bool,
+    tag: &str,
+) {
+    // The products read the tiles through the async proxy; the lanes write them through the generic one.
+    if refills {
+        body.extend([
+            format!("@!%p_cc_pend_refill bra L_CC_FREE_{tag};"),
+            format!("L_CC_EMPTY_{tag}:"),
+            "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_cc, [%r_cc_pend_ebar], %r_cc_pend_epar;".into(),
+            format!("@!%p_cc bra L_CC_EMPTY_{tag};"),
+            "fence.proxy.async.shared::cta;".into(),
+            format!("L_CC_FREE_{tag}:"),
+        ]);
+    }
+    body.push("bar.warp.sync 0xffffffff;".into());
+    codes::emit_code_convert(body, spec, codes, "%r_cc_pend_area", ("%r_cc_pend_k", keys), ("%r_cc_pend_v", values), rows, ("%r_lane", 32), tag);
+    body.extend(["fence.proxy.async.shared::cta;".into(), "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_cc_pend_bar];".into()]);
 }
 
 /// Blackwell Datacenter (`sm_100a`/`sm_103a`): a warp-specialized FlashAttention forward. One warp loads the CTA's queries
@@ -2136,6 +2241,8 @@ fn build_blackwell_tcgen05_attn_kernel(
     let slots_off = align_up(tmem_slot_off + 4, 8);
     let q_off = align_up(slots_off + 8 * threads_per_block / 32, 1024);
     let kv_base = q_off + q_bytes;
+    // A cache of codes lands each stage's codes past the stages' tiles (`codes`), which the load warp takes into them.
+    let codes = codes::CodeStage::of(spec, kv_base + spec.stages * kv_stage_stride);
     // `P` packs `32 / bits` elements a column of tensor memory, low element first; a product takes `tc_k` of them.
     let per_col = 32 / bits;
     let p_cols = pv_k / per_col;
@@ -2621,15 +2728,22 @@ fn build_blackwell_tcgen05_attn_kernel(
         "mov.u32 %r_stage, 0;".into(),
         "mov.u32 %r_phase, 0;".into(),
         "mov.u32 %r_loads, 0;".into(),
+    ]);
+    if codes.is_some() {
+        // No stage of codes waits for its conversion yet.
+        body.push("setp.ne.u32 %p_cc_pending, %r_lane, %r_lane;".into());
+    }
+    body.extend([
         "L_LOAD_LOOP:".into(),
         format!("setp.ge.u32 %p_kv_end, {load_walk}, %r_kv_end;"),
-        format!("@%p_kv_end bra {role_exit};"),
+        format!("@%p_kv_end bra {};", if codes.is_some() { "L_LOAD_DRAIN" } else { role_exit }),
     ]);
     if rounds {
         surface::emit_walk_position(&mut body, "%r_walk", "%r_load_kv");
     }
-    if refills {
-        // A stage is filled again once the products of the tile `stages` before have read it.
+    // A stage is filled again once the products of the tile `stages` before have read it; a stage of codes lands in its
+    // own area, and only its conversion into the tiles waits (`emit_code_stage_end`).
+    if refills && codes.is_none() {
         body.extend([
             format!("setp.lt.u32 %p_first_round, %r_loads, {};", spec.stages),
             "@%p_first_round bra L_LOAD_ISSUE;".into(),
@@ -2656,12 +2770,35 @@ fn build_blackwell_tcgen05_attn_kernel(
     let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
     let (k_row_bytes, v_row_bytes) = (elem * spec.head_dim, if spec.surface.values_in_key { elem * spec.head_dim } else { elem * spec.value_dim });
     let v_src = if spec.surface.values_in_key { "%rd_k" } else { "%rd_v" };
-    if gathers {
+    let k_layout = TileLayout::of(spec, (spec.head_dim, spec.swizzle, local_kv, true));
+    let v_layout = TileLayout::of(spec, (local_dv, v_swz, pv_k, true));
+    if let Some(codes) = &codes {
+        // This stage's codes as a group of copies, then the stage before's, landed, into its tiles: its products wait on
+        // its barrier, at which every lane arrives once its part is in.
+        // The lanes' reads of the area when they last took it into its tiles come before their copies into it now.
+        body.push("bar.warp.sync 0xffffffff;".into());
+        codes.emit_area(&mut body, "%r_cc_area", "%r_loads", "%r_smem32");
+        codes::emit_code_gather(&mut body, spec, codes, "%r_cc_area", ("%r_k_kv_row", local_kv), ("%r_lane", 32), "LOAD");
+        body.extend(["cp.async.commit_group;".into(), "@!%p_cc_pending bra L_LOAD_CONVERTED;".into(), "cp.async.wait_group 1;".into()]);
+        emit_code_stage_end(&mut body, spec, codes, (k_layout, v_layout), local_kv, refills, "LOAD");
+        body.extend([
+            "L_LOAD_CONVERTED:".into(),
+            "setp.eq.u32 %p_cc_pending, %r_lane, %r_lane;".into(),
+            "mov.u32 %r_cc_pend_area, %r_cc_area;".into(),
+            "mov.u32 %r_cc_pend_k, %r_load_k;".into(),
+            "mov.u32 %r_cc_pend_v, %r_load_v;".into(),
+            "mov.u32 %r_cc_pend_bar, %r_load_bar;".into(),
+            format!("setp.ge.u32 %p_cc_pend_refill, %r_loads, {};", spec.stages),
+            "mad.lo.u32 %r_cc_pend_ebar, %r_stage, 8, %r_smem32;".into(),
+            format!("add.u32 %r_cc_pend_ebar, %r_cc_pend_ebar, {kv_empty_off};"),
+            "xor.b32 %r_cc_pend_epar, %r_phase, 1;".into(),
+        ]);
+    } else if gathers {
         emit_key_gather(
             &mut body,
             spec,
             ("%r_load_k", "%rd_k", k_row_bytes),
-            (spec.head_dim, spec.swizzle, local_kv, true),
+            k_layout,
             ("%r_k_kv_row", local_kv),
             ("%r_lane", 32),
             "LOAD_K",
@@ -2690,12 +2827,13 @@ fn build_blackwell_tcgen05_attn_kernel(
     }
     // The tile's keys load into `pv_k` rows of each atom, the padded rows staying zero; values in the keys come through
     // the keys' map, its boxes of `local_kv` rows.
-    if gathers {
+    if codes.is_some() {
+    } else if gathers {
         emit_key_gather(
             &mut body,
             spec,
             ("%r_load_v", v_src, v_row_bytes),
-            (local_dv, v_swz, pv_k, true),
+            v_layout,
             ("%r_load_kv", spec.block_kv),
             ("%r_lane", 32),
             "LOAD_V",
@@ -2729,7 +2867,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     if rounds {
         body.push("L_LOAD_VALUED:".into());
     }
-    if gathers {
+    if gathers && codes.is_none() {
         body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_load_bar];".into());
     }
     body.extend([
@@ -2738,6 +2876,12 @@ fn build_blackwell_tcgen05_attn_kernel(
     ]);
     emit_ring_advance(&mut body, spec.stages, "LOAD");
     body.push("bra L_LOAD_LOOP;".into());
+    // The last stage of codes, once its copies land.
+    if let Some(codes) = &codes {
+        body.extend(["L_LOAD_DRAIN:".into(), format!("@!%p_cc_pending bra {role_exit};"), "cp.async.wait_group 0;".into()]);
+        emit_code_stage_end(&mut body, spec, codes, (k_layout, v_layout), local_kv, refills, "DRAIN");
+        body.push(format!("bra {role_exit};"));
+    }
     if registers.is_some() {
         body.extend(["L_ROLE_EXIT:".into(), "ret;".into()]);
     }
@@ -2859,7 +3003,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             body.push(format!("add.u32 %r_kv_tok, %r_kv, {col};"));
         }
         surface::emit_key_scale(body, spec, "%r_kv_tok");
-        body.push(format!("mul.f32 {sr}, {sr}, %f_scale;"));
+        body.push(format!("mul.rn.f32 {sr}, {sr}, %f_scale;"));
         surface::emit_scales(body, spec, "0", sr);
         emit_forward_softcap(body, spec, sr);
         surface::emit_bias(body, spec, "0", "%r_kv_tok", sr);
@@ -3328,6 +3472,9 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     let slots_off = 8 + spec.stages * 16;
     let q_off = align_up(slots_off + 8 * threads_per_block / 32, 1024);
     let kv_base = q_off + q_bytes;
+    // A cache of codes lands each stage's codes past the stages' tiles (`codes`), which the producer's first warp takes
+    // into them.
+    let codes = codes::CodeStage::of(spec, kv_base + spec.stages * kv_stage_stride);
     let (lbo, sbo) = swizzle_lbo_sbo(spec.swizzle);
     let desc_base = encode_smem_matrix_desc(0, lbo, sbo, 0, spec.swizzle);
     // `V` is loaded `[block_kv, value_dim]` (MN-major: `N = value_dim` contiguous, `K = block_kv`
@@ -3446,11 +3593,14 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         "mov.u32 %r_stage, 0;".into(),
         "mov.u32 %r_phase, 0;".into(),
     ]);
+    if codes.is_some() {
+        body.push("setp.ne.u32 %p_cc_pending, %r_lane, %r_lane;".into());
+    }
     walk_start(&mut body);
     body.extend([
         "L_H_PROD_LOOP:".into(),
         format!("setp.ge.u32 %p_done, {walk}, %r_kv_end;"),
-        "@%p_done bra L_H_PROD_EXIT;".into(),
+        format!("@%p_done bra {};", if codes.is_some() { "L_H_PROD_DRAIN" } else { "L_H_PROD_EXIT" }),
     ]);
     walk_position(&mut body);
     body.extend([
@@ -3458,7 +3608,9 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         format!("add.u32 %r_empty_bar, %r_kv_bar, {empty_bar_base};"),
         "add.u32 %r_kv_bar, %r_kv_bar, 8;".into(),
     ]);
-    if spec.walked_tiles() > spec.stages {
+    // A stage of codes lands in its own area, and only its conversion into the tiles waits (`emit_code_stage_end`).
+    let refills = spec.walked_tiles() > spec.stages;
+    if refills && codes.is_none() {
         body.extend([
             format!("setp.lt.u32 %p_prefill, %r_iter, {};", spec.stages),
             "@%p_prefill bra L_H_PROD_ISSUE;".into(),
@@ -3481,12 +3633,33 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
     let k_row_bytes = elem * spec.head_dim;
     let (v_src, v_row_bytes) = if spec.surface.values_in_key { ("%rd_k", k_row_bytes) } else { ("%rd_v", elem * spec.value_dim) };
-    if gathers {
+    let k_layout = TileLayout::of(spec, (spec.head_dim, spec.swizzle, spec.block_kv, true));
+    let v_layout = TileLayout::of(spec, (spec.value_dim, v_swz, spec.block_kv, true));
+    if let Some(codes) = &codes {
+        // This stage's codes as a group of copies, then the stage before's, landed, into its tiles (`emit_code_stage_end`).
+        // The lanes' reads of the area when they last took it into its tiles come before their copies into it now.
+        body.push("bar.warp.sync 0xffffffff;".into());
+        codes.emit_area(&mut body, "%r_cc_area", "%r_iter", "%r_smem32");
+        codes::emit_code_gather(&mut body, spec, codes, "%r_cc_area", ("%r_kv", spec.block_kv), ("%r_lane", 32), "H");
+        body.extend(["cp.async.commit_group;".into(), "@!%p_cc_pending bra L_H_CONVERTED;".into(), "cp.async.wait_group 1;".into()]);
+        emit_code_stage_end(&mut body, spec, codes, (k_layout, v_layout), spec.block_kv, refills, "H");
+        body.extend([
+            "L_H_CONVERTED:".into(),
+            "setp.eq.u32 %p_cc_pending, %r_lane, %r_lane;".into(),
+            "mov.u32 %r_cc_pend_area, %r_cc_area;".into(),
+            "mov.u32 %r_cc_pend_k, %r_k_addr;".into(),
+            "mov.u32 %r_cc_pend_v, %r_v_addr;".into(),
+            "mov.u32 %r_cc_pend_bar, %r_kv_bar;".into(),
+            format!("setp.ge.u32 %p_cc_pend_refill, %r_iter, {};", spec.stages),
+            "mov.u32 %r_cc_pend_ebar, %r_empty_bar;".into(),
+            "mov.u32 %r_cc_pend_epar, %r_phase;".into(),
+        ]);
+    } else if gathers {
         emit_key_gather(
             &mut body,
             spec,
             ("%r_k_addr", "%rd_k", k_row_bytes),
-            (spec.head_dim, spec.swizzle, spec.block_kv, true),
+            k_layout,
             ("%r_kv", spec.block_kv),
             ("%r_lane", 32),
             "H_K",
@@ -3508,12 +3681,13 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     if rounds {
         body.push("@%p_peak bra L_H_PROD_NEXT;".into());
     }
-    if gathers {
+    if codes.is_some() {
+    } else if gathers {
         emit_key_gather(
             &mut body,
             spec,
             ("%r_v_addr", v_src, v_row_bytes),
-            (spec.value_dim, v_swz, spec.block_kv, true),
+            v_layout,
             ("%r_kv", spec.block_kv),
             ("%r_lane", 32),
             "H_V",
@@ -3522,7 +3696,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         emit_key_tile(&mut body, spec, ("%r_v_addr", "%rd_tmap_v", "%r_kv_bar"), (spec.value_dim, v_swz), (spec.block_kv, spec.block_kv), "%r_kv", None);
     }
     body.push("L_H_PROD_NEXT:".into());
-    if gathers {
+    if gathers && codes.is_none() {
         body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_kv_bar];".into());
     }
     if spec.stages == 1 {
@@ -3544,6 +3718,13 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         "add.u32 %r_iter, %r_iter, 1;".into(),
         format!("add.u32 {walk}, {walk}, {};", spec.block_kv),
         "bra L_H_PROD_LOOP;".into(),
+    ]);
+    // The last stage of codes, once its copies land.
+    if let Some(codes) = &codes {
+        body.extend(["L_H_PROD_DRAIN:".into(), "@!%p_cc_pending bra L_H_PROD_EXIT;".into(), "cp.async.wait_group 0;".into()]);
+        emit_code_stage_end(&mut body, spec, codes, (k_layout, v_layout), spec.block_kv, refills, "H_DRAIN");
+    }
+    body.extend([
         "L_H_PROD_EXIT:".into(),
         "ret;".into(),
         // Consumer warpgroup (`wg == 1`): claim derived launch-pool registers (`setmaxnreg.inc`),
@@ -3888,6 +4069,9 @@ fn build_mma_sync_attn_kernel(
     let slots_off = 8 + spec.stages * 16;
     let q_off = align_up(slots_off + 8 * threads_per_block / 32, 1024);
     let kv_base = q_off + q_bytes;
+    // A cache of codes lands each stage's codes in its area, the ring's stage, which every thread takes into the one set
+    // of tiles right before it multiplies them (`plan::key_tile_sets` of an `mma.sync` family).
+    let codes = codes::CodeStage::of(spec, kv_base + kv_stage_stride);
     let q_row_bytes = spec.dtype.checked_tile_bytes(spec.head_dim).unwrap_or(0);
     let v_row_bytes = spec.dtype.checked_tile_bytes(spec.value_dim).unwrap_or(0);
     // The values' rows in memory: the keys' where the values are their leading columns.
@@ -4028,6 +4212,9 @@ fn build_mma_sync_attn_kernel(
         format!("div.u32 %r_kv_tiles, %r_kv_tiles, {block_kv};"),
         format!("add.u32 %r_kv_smem, %r_smem32, {kv_base};"),
     ]);
+    if let Some(codes) = &codes {
+        body.push(format!("add.u32 %r_cc_smem, %r_smem32, {};", codes.start));
+    }
     if keys_by_tma {
         body.push("mov.pred %p_t0, %p_w0;".into());
         body.push("add.u32 %r_kv_bars, %r_smem32, 8;".into());
@@ -4052,9 +4239,9 @@ fn build_mma_sync_attn_kernel(
     };
     let ring = StepRing {
         stages: spec.stages,
-        stage_stride: kv_stage_stride,
+        stage_stride: codes.as_ref().map_or(kv_stage_stride, |codes| codes.stride),
         steps: if rounds { "%r_kv_steps" } else { "%r_kv_tiles" },
-        smem: "%r_kv_smem",
+        smem: if codes.is_some() { "%r_cc_smem" } else { "%r_kv_smem" },
         refills: spec.walked_tiles() > spec.stages,
     };
     let copies = if keys_by_tma {
@@ -4088,6 +4275,11 @@ fn build_mma_sync_attn_kernel(
             }
             return;
         }
+        // A cache of codes lands them past the stage's tiles, which the step takes them into.
+        if let Some(codes) = &codes {
+            codes::emit_code_gather(body, spec, codes, "%r_sbase", ("%r_load_kv", block_kv), ("%r_tid", threads_per_block), suffix);
+            return;
+        }
         // Keys, then values, 16 bytes a thread at a time, in the layout the tensor maps would give them where they exist;
         // a row past the keys is zeros.
         let v_src = if spec.surface.values_in_key { "%rd_k" } else { "%rd_v" };
@@ -4095,7 +4287,7 @@ fn build_mma_sync_attn_kernel(
             body,
             spec,
             ("%r_sbase", "%rd_k", q_row_bytes),
-            (spec.head_dim, spec.swizzle, block_kv, uses_tma),
+            TileLayout::of(spec, (spec.head_dim, spec.swizzle, block_kv, uses_tma)),
             ("%r_load_kv", block_kv),
             ("%r_tid", threads_per_block),
             &format!("K_{suffix}"),
@@ -4107,7 +4299,7 @@ fn build_mma_sync_attn_kernel(
             body,
             spec,
             ("%r_v_addr", v_src, v_src_row_bytes),
-            (spec.value_dim, v_swz, block_kv, uses_tma),
+            TileLayout::of(spec, (spec.value_dim, v_swz, block_kv, uses_tma)),
             ("%r_load_kv", block_kv),
             ("%r_tid", threads_per_block),
             &format!("V_{suffix}"),
@@ -4162,10 +4354,27 @@ fn build_mma_sync_attn_kernel(
             body.push("L_QUERIES_HERE:".into());
         }
         position(body, "%r_kidx", "%r_kv");
+        // The stage's tiles, or with codes the one set.
+        let tiles = if codes.is_some() { "%r_kv_smem" } else { "%r_sbase" };
         body.extend([
-            "mov.u32 %r_k_addr, %r_sbase;".into(),
-            format!("add.u32 %r_v_addr, %r_sbase, {kv_tile_bytes};"),
+            format!("mov.u32 %r_k_addr, {tiles};"),
+            format!("add.u32 %r_v_addr, {tiles}, {kv_tile_bytes};"),
         ]);
+        // The stage's codes, landed and seen by every thread, into its tiles, before any product reads them.
+        if let Some(codes) = &codes {
+            codes::emit_code_convert(
+                body,
+                spec,
+                codes,
+                "%r_sbase",
+                ("%r_k_addr", TileLayout::of(spec, (spec.head_dim, spec.swizzle, block_kv, uses_tma))),
+                ("%r_v_addr", TileLayout::of(spec, (spec.value_dim, v_swz, block_kv, uses_tma))),
+                block_kv,
+                ("%r_tid", threads_per_block),
+                "MS",
+            );
+            body.push("bar.sync 0;".into());
+        }
         for i in 0..s_regs {
             body.push(format!("mov.f32 %f_s{i}, 0f00000000;"));
         }
@@ -4748,6 +4957,7 @@ mod tests {
                     requested_stages: 0,
                     requested_splits: 0,
                     keeps_probabilities: false,
+                    staged_key_bytes: 0,
                 };
                 let emitted = |what: &str, kernel: Result<GeneratedKernel, EmitError<AttentionPlanError>>| {
                     kernel.unwrap_or_else(|e| panic!("{what} with a window of {window_size} on {sm}: {e}"));
@@ -4888,6 +5098,7 @@ mod tests {
             requested_stages: 0,
             requested_splits: 0,
             keeps_probabilities: false,
+            staged_key_bytes: 0,
         };
         let p_dec = derive_attention_plan(dec_req, b300).unwrap();
         // A split call's sinks join at its merge, on the forward and the vector kernels alike.
@@ -4965,6 +5176,7 @@ mod tests {
             requested_stages: 1,
             requested_splits: 0,
             keeps_probabilities: false,
+            staged_key_bytes: 0,
         };
         let wide_plan = derive_attention_plan(wide, b300).unwrap();
         assert_eq!((wide_plan.tmem_columns, wide_plan.stages), (512, 1));
@@ -5015,6 +5227,7 @@ mod tests {
                     requested_stages: 0,
                     requested_splits: 0,
                     keeps_probabilities: false,
+                    staged_key_bytes: 0,
                 };
                 let pre_plan = derive_attention_plan(pre_req, hw).unwrap();
                 let pre_gen = emit_attention_ptx(&AttentionCodegenSpec {
@@ -5184,6 +5397,7 @@ mod tests {
             requested_stages: 0,
             requested_splits: 0,
             keeps_probabilities: false,
+            staged_key_bytes: 0,
         };
         let big_qsa = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
             target_sm: TargetSm::Sm100a,
@@ -5269,6 +5483,7 @@ mod tests {
             requested_stages: 0,
             requested_splits: 0,
             keeps_probabilities: false,
+            staged_key_bytes: 0,
         };
         let l4_auto = derive_attention_plan(l4_base, l4).unwrap();
         assert_eq!((l4_auto.block_q, l4_auto.block_kv, l4_auto.stages), (64, 32, 2));
@@ -5412,6 +5627,7 @@ mod tests {
             requested_stages: 0,
             requested_splits: splits as u32,
             keeps_probabilities: false,
+            staged_key_bytes: 0,
         };
         let split_k = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
             target_sm: TargetSm::Sm100a,
@@ -5626,6 +5842,7 @@ mod tests {
             requested_stages: 0,
             requested_splits: 0,
             keeps_probabilities: false,
+            staged_key_bytes: 0,
         };
         let qsa_fwd = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
             target_sm: TargetSm::Sm100a,
@@ -5851,6 +6068,7 @@ mod tests {
                 requested_stages: 0,
                 requested_splits: 0,
                 keeps_probabilities: false,
+                staged_key_bytes: 0,
             };
             let sw_fwd = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
                 target_sm: TargetSm::Sm100a,
@@ -6113,6 +6331,7 @@ mod tests {
             requested_stages: 0,
             requested_splits: 0,
             keeps_probabilities: false,
+            staged_key_bytes: 0,
         };
         let mla_k_gen = emit_flash_decode_direct_ptx(FlashDecodeSpec {
             target_sm: TargetSm::Sm103a,
@@ -6300,6 +6519,7 @@ mod tests {
                 requested_stages: 0,
                 requested_splits: 0,
                 keeps_probabilities: false,
+                staged_key_bytes: 0,
             };
             let fwd_k = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
                 target_sm: sm,
@@ -6484,6 +6704,7 @@ mod tests {
                     requested_stages: 0,
                     requested_splits: 0,
                     keeps_probabilities: false,
+                    staged_key_bytes: 0,
                 };
                 let p = derive_attention_plan(request, facts103).unwrap();
                 if kind == AttentionScheduleKind::DecodeMerge {
@@ -6518,6 +6739,7 @@ mod tests {
                         requested_stages: 0,
                         requested_splits: 1,
                         keeps_probabilities: false,
+                        staged_key_bytes: 0,
                     },
                     tight,
                 )
@@ -6590,6 +6812,7 @@ mod tests {
                 requested_stages: 0,
                 requested_splits: 1,
                 keeps_probabilities: false,
+                staged_key_bytes: 0,
             };
             let scale_log2e = (1.0f32 / (d as f32).sqrt()) * std::f32::consts::LOG2_E;
             let k_pm_gen = emit_flash_decode_direct_ptx(FlashDecodeSpec {
@@ -6670,6 +6893,7 @@ mod tests {
                 requested_stages: 0,
                 requested_splits: 1,
                 keeps_probabilities: false,
+                staged_key_bytes: 0,
             },
             kv_head_major_pages: true,
         }).is_err());

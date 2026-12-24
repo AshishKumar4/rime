@@ -2587,6 +2587,7 @@ mod tests {
                 requested_stages: 0,
                 requested_splits: 2,
                 keeps_probabilities: false,
+                staged_key_bytes: 0,
             },
             kv_head_major_pages: false,
         };
