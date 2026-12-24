@@ -789,11 +789,11 @@ pub fn verify_protocol_trace(
 }
 
 /// Exhaustively explores ALL concurrent interleavings of the production Rule 4 `step_ring_lts`
-/// state machine for `cfg` and optional tile mask bitvector `masked_tile_mask`.
+/// state machine for `cfg`, of which the tiles `masked` are masked participants.
 ///
 /// Certifies deadlock-freedom, zero slot data races, zero 1-bit phase-wrap aliasing, zero
 /// visibility violations, and zero leaked TMEM columns directly over the production LTS.
-pub fn explore_ring_lts(cfg: RingLtsConfig, masked_tile_mask: u64) -> Result<usize, String> {
+pub fn explore_ring_lts(cfg: RingLtsConfig, masked: &BTreeSet<u64>) -> Result<usize, String> {
     let init = RingLtsState::initial(cfg).map_err(|e| format!("invalid LTS config: {e:?}"))?;
     let mut visited: BTreeSet<RingLtsState> = BTreeSet::new();
     let mut queue: VecDeque<RingLtsState> = VecDeque::new();
@@ -845,8 +845,7 @@ pub fn explore_ring_lts(cfg: RingLtsConfig, masked_tile_mask: u64) -> Result<usi
             && (!st.cfg.uses_tmem || (st.tmem.allocated && st.tmem.relinquished))
             && st.prod_tile < st.cfg.total_tiles
         {
-            let masked = st.prod_tile < 64 && ((masked_tile_mask >> st.prod_tile) & 1) != 0;
-            candidates.push(ProtocolAction::ProducerBeginFill { masked });
+            candidates.push(ProtocolAction::ProducerBeginFill { masked: masked.contains(&st.prod_tile) });
         }
         for c in 0..st.cfg.consumers {
             let cs = st.consumers[c as usize];
@@ -854,10 +853,9 @@ pub fn explore_ring_lts(cfg: RingLtsConfig, masked_tile_mask: u64) -> Result<usi
                 candidates.push(ProtocolAction::ConsumerWarpReconverge { consumer: c });
             }
             if cs.acq_tile < st.cfg.total_tiles {
-                let masked = cs.acq_tile < 64 && ((masked_tile_mask >> cs.acq_tile) & 1) != 0;
                 candidates.push(ProtocolAction::ConsumerAcquire {
                     consumer: c,
-                    masked,
+                    masked: masked.contains(&cs.acq_tile),
                 });
             }
             if cs.retired_tile < cs.acq_tile {
@@ -906,83 +904,59 @@ pub fn explore_ring_lts(cfg: RingLtsConfig, masked_tile_mask: u64) -> Result<usi
     Ok(visited.len())
 }
 
+impl RingLtsConfig {
+    /// One producer's and one consumer's ring of `stages` slots over `total_tiles` tiles, synchronous, of one CTA, with
+    /// no transaction bytes and no tensor memory: what the model checks below vary.
+    pub fn ring(stages: u8, total_tiles: u8) -> Self {
+        Self {
+            stages: stages.into(),
+            consumers: 1,
+            in_flight: 0,
+            total_tiles: total_tiles.into(),
+            tx_bytes_per_tile: 0,
+            cluster_ctas: 1,
+            multicast_mask: 0,
+            cta_group: 1,
+            uses_tmem: false,
+            tmem_columns: 0,
+        }
+    }
+}
+
 /// Exhaustively verifies the `stages`-deep async `mbarrier` producer/consumer ring over
 /// `total_tiles` across ALL concurrent interleavings using the production Rule 4 LTS.
 pub fn model_check_ring_protocol(stages: u8, total_tiles: u8) -> Result<usize, String> {
-    let cfg = RingLtsConfig {
-        stages: stages as u32,
-        consumers: 1,
-        in_flight: 0,
-        total_tiles: total_tiles as u64,
-        tx_bytes_per_tile: 0,
-        cluster_ctas: 1,
-        multicast_mask: 0,
-        cta_group: 1,
-        uses_tmem: false,
-        tmem_columns: 0,
-    };
-    explore_ring_lts(cfg, 0)
+    explore_ring_lts(RingLtsConfig::ring(stages, total_tiles), &BTreeSet::new())
 }
 
 /// Exhaustively verifies Blackwell 2-CTA (`cta_group::2`) leader/peer TMEM allocation, ring
 /// execution, peer release, and deallocation across ALL interleavings via the production LTS.
 pub fn model_check_2cta_tmem_protocol() -> Result<usize, String> {
     let cfg = RingLtsConfig {
-        stages: 2,
-        consumers: 1,
-        in_flight: 0,
-        total_tiles: 3,
         tx_bytes_per_tile: 16384,
         cluster_ctas: 2,
         multicast_mask: 0x3,
         cta_group: 2,
         uses_tmem: true,
         tmem_columns: 256,
+        ..RingLtsConfig::ring(2, 3)
     };
-    explore_ring_lts(cfg, 0)
+    explore_ring_lts(cfg, &BTreeSet::new())
 }
 
-/// Exhaustively verifies masked-participant barrier draining across ALL interleavings for every
-/// combination of active/masked boundary tiles (`masked_tile_mask` bitmask over `total_tiles`).
-pub fn model_check_masked_participant_drain(
-    stages: u8,
-    total_tiles: u8,
-    masked_tile_mask: u8,
-) -> Result<usize, String> {
-    if total_tiles > 8 {
-        return Err("masked participant check supports at most 8 tiles per 8-bit mask".into());
+/// Exhaustively verifies masked-participant barrier draining across ALL interleavings, the tiles `masked` of the
+/// `total_tiles` masked; a tile past them is none of the trace's.
+pub fn model_check_masked_participant_drain(stages: u8, total_tiles: u8, masked: &[u64]) -> Result<usize, String> {
+    if let Some(tile) = masked.iter().find(|tile| **tile >= u64::from(total_tiles)) {
+        return Err(format!("masked tile {tile} is past the {total_tiles} tiles of the trace"));
     }
-    let cfg = RingLtsConfig {
-        stages: stages as u32,
-        consumers: 1,
-        in_flight: 0,
-        total_tiles: total_tiles as u64,
-        tx_bytes_per_tile: 0,
-        cluster_ctas: 1,
-        multicast_mask: 0,
-        cta_group: 1,
-        uses_tmem: false,
-        tmem_columns: 0,
-    };
-    explore_ring_lts(cfg, masked_tile_mask as u64)
+    explore_ring_lts(RingLtsConfig::ring(stages, total_tiles), &masked.iter().copied().collect())
 }
 
 /// Exhaustively verifies multi-consumer gradient-formed / remat barriers (1 remat producer +
 /// 2 concurrent gradient consumers `dV/dK` and `dQ`) via the production Rule 4 LTS.
 pub fn model_check_gradient_remat_barrier(stages: u8, total_tiles: u8) -> Result<usize, String> {
-    let cfg = RingLtsConfig {
-        stages: stages as u32,
-        consumers: 2,
-        in_flight: 0,
-        total_tiles: total_tiles as u64,
-        tx_bytes_per_tile: 0,
-        cluster_ctas: 1,
-        multicast_mask: 0,
-        cta_group: 1,
-        uses_tmem: false,
-        tmem_columns: 0,
-    };
-    explore_ring_lts(cfg, 0)
+    explore_ring_lts(RingLtsConfig { consumers: 2, ..RingLtsConfig::ring(stages, total_tiles) }, &BTreeSet::new())
 }
 
 /// Exhaustively verifies the multi-consumer (`consumers >= 1`) pipelined (`0 <= in_flight < stages`)
@@ -995,18 +969,11 @@ pub fn model_check_multi_consumer_inflight_ring(
     total_tiles: u8,
 ) -> Result<usize, String> {
     let cfg = RingLtsConfig {
-        stages: stages as u32,
-        consumers: consumers as u32,
-        in_flight: in_flight as u32,
-        total_tiles: total_tiles as u64,
-        tx_bytes_per_tile: 0,
-        cluster_ctas: 1,
-        multicast_mask: 0,
-        cta_group: 1,
-        uses_tmem: false,
-        tmem_columns: 0,
+        consumers: consumers.into(),
+        in_flight: in_flight.into(),
+        ..RingLtsConfig::ring(stages, total_tiles)
     };
-    explore_ring_lts(cfg, 0)
+    explore_ring_lts(cfg, &BTreeSet::new())
 }
 
 #[cfg(test)]
@@ -1043,14 +1010,17 @@ mod tests {
         assert!(states >= 15);
     }
 
+    /// Every set of masked tiles of six drains, and a trace longer than eight tiles does too.
     #[test]
     fn exhaustive_masked_participant_barrier_drain_all_masks() {
         for stages in [2u8, 3u8] {
-            for mask in 0u8..64u8 {
-                let states = model_check_masked_participant_drain(stages, 6, mask).unwrap();
+            for mask in 0u64..64 {
+                let masked: Vec<u64> = (0..6).filter(|tile| mask >> tile & 1 == 1).collect();
+                let states = model_check_masked_participant_drain(stages, 6, &masked).unwrap();
                 assert!(states >= 7);
             }
         }
+        assert!(model_check_masked_participant_drain(2, 9, &[0]).unwrap() >= 10);
     }
 
     #[test]

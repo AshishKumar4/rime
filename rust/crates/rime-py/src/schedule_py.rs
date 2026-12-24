@@ -453,19 +453,19 @@ fn schedule_derive_fitting_tile<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (stages, total_tiles, consumers=2, in_flight=None, masked_tile_mask=0b0101))]
+#[pyo3(signature = (stages, total_tiles, consumers=2, in_flight=None, masked_tiles=vec![0, 2]))]
 fn schedule_model_check_protocols<'py>(
     py: Python<'py>,
     stages: u8,
     total_tiles: u8,
     consumers: u8,
     in_flight: Option<u8>,
-    masked_tile_mask: u8,
+    masked_tiles: Vec<u64>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let eff_in_flight = in_flight.unwrap_or_else(|| stages.saturating_sub(1).min(1));
     let ring = model_check_ring_protocol(stages, total_tiles).map_err(val_err)?;
     let tmem = model_check_2cta_tmem_protocol().map_err(val_err)?;
-    let masked = model_check_masked_participant_drain(stages, total_tiles, masked_tile_mask)
+    let masked = model_check_masked_participant_drain(stages, total_tiles, &masked_tiles)
         .map_err(val_err)?;
     let remat = model_check_gradient_remat_barrier(stages, total_tiles).map_err(val_err)?;
     let multi = model_check_multi_consumer_inflight_ring(

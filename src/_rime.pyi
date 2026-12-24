@@ -2105,7 +2105,7 @@ def schedule_model_check_protocols(
     total_tiles: int,
     consumers: int = 2,
     in_flight: int | None = None,
-    masked_tile_mask: int = 0b0101,
+    masked_tiles: Sequence[int] = (0, 2),
 ) -> ProtocolCheckDict: ...
 def schedule_role_registers(
     target: object,
