@@ -274,6 +274,21 @@ fn folds_go_over_every_element_once() {
     }
 }
 
+/// A buffer of more elements than 32 bits count (row 20067): its kernel is audited and launched for exactly that many,
+/// and a launch of as many as their low 32 bits is not one of it.
+#[test]
+fn buffers_hold_more_elements_than_32_bits_count() {
+    let count = (1u64 << 32) + 3;
+    let filled = each(&[count], vec![Node::Const(Ty::F32, 1f32.to_bits().into())]);
+    let loops = one(Vec::new(), buffer(Ty::F32, count), filled);
+    for target in TARGETS {
+        let kernel = emit(&loops, target).unwrap_or_else(|why| panic!("{target:?}: {why:?}"));
+        let launch = |count: u64| kernel.formal_abi.eval_launch(target, &[], &[buffer(Ty::F32, count).contract()], &[], None);
+        assert!(launch(count).is_ok(), "{target:?}");
+        assert!(launch(count as u32 as u64).is_err(), "{target:?}");
+    }
+}
+
 /// A fold of 2^16 turns into one word that reads no memory (each turn its own count), and 32 steps that multiply one
 /// word by 3, each trying again for as many steps as changed it before: loops whose turns walk no memory, which the
 /// kernel states (`certify_kernel_turning`), past those of the memory its launch holds (row 20066).

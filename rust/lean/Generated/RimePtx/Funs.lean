@@ -475,9 +475,7 @@ def codegen.abi.dim_rule_holds
   := do
   match rule with
   | codegen.abi.DimConstraint.AnyPos => ok (extent > 0#u64)
-  | codegen.abi.DimConstraint.Fixed c =>
-    let i ← lift (UScalar.cast .U64 c)
-    ok (extent = i)
+  | codegen.abi.DimConstraint.Fixed c => ok (extent = c)
   | codegen.abi.DimConstraint.MultipleOf m =>
     let i ← lift (UScalar.cast .U64 m)
     codegen.abi.positive_multiple (some extent) i
@@ -487,8 +485,7 @@ def codegen.abi.dim_rule_holds
     codegen.abi.positive_multiple o i
   | codegen.abi.DimConstraint.LogicalFixed c =>
     let o ← lift (U64.checked_mul extent pack)
-    let i ← lift (UScalar.cast .U64 c)
-    codegen.abi.equals o i
+    codegen.abi.equals o c
   | codegen.abi.DimConstraint.EqArgDim arg dim =>
     let o ← codegen.abi.extent_of args arg dim
     codegen.abi.equals o extent
