@@ -177,6 +177,9 @@ impl GateActivation {
 pub enum RowNormEpilogue {
     Plain,
     RowQuantizeFp8E4M3,
+    /// Emits `inv_rms` (`f32[R]`, plus `stream` when `residual != None`) without materializing
+    /// the normalized activation matrix; backward consumes `inv_rms` and `d_inv_rms` directly.
+    StatsOnly,
 }
 
 impl RowNormEpilogue {
@@ -184,6 +187,7 @@ impl RowNormEpilogue {
         match self {
             Self::Plain => "plain",
             Self::RowQuantizeFp8E4M3 => "fp8q",
+            Self::StatsOnly => "stats",
         }
     }
 }
@@ -719,6 +723,36 @@ const fn norm_stage_rows_count(gate_form: GateForm, io_dtype: ReductionIoDType) 
     }
 }
 
+const fn norm_epilogue_staged_rows(
+    spec: RowNormSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<u32, RowSpecError> {
+    // Gate-first stages unrounded FP32 (`2 * io_elem_bytes` for BF16/FP16) so staged and
+    // streaming passes agree bit-for-bit; stats-only skips Pass 2 (0 staged rows); other norms
+    // stage 1 IO-dtype row.
+    match spec.epilogue {
+        RowNormEpilogue::Plain => Ok(norm_stage_rows_count(spec.gate_form, spec.io_dtype)),
+        RowNormEpilogue::RowQuantizeFp8E4M3 => {
+            if facts.supports_fp8 {
+                Ok(norm_stage_rows_count(spec.gate_form, spec.io_dtype))
+            } else {
+                Err(RowSpecError::Fp8UnsupportedOnTarget)
+            }
+        }
+        RowNormEpilogue::StatsOnly => {
+            if matches!(spec.kind, RowNormKind::RmsNorm)
+                && !spec.has_weight
+                && !spec.has_bias
+                && !spec.gate_form.is_gated()
+            {
+                Ok(0)
+            } else {
+                Err(RowSpecError::InvalidBlockQuantConfig)
+            }
+        }
+    }
+}
+
 /// Certifies `RowNormSpec` against `facts` and derives its exact launch & SMEM plan (Aeneas-clean).
 pub const fn validate_row_norm_spec(
     spec: RowNormSpec,
@@ -734,12 +768,11 @@ pub const fn validate_row_norm_spec(
         Err(RowSpecError::GateRequiresRmsNorm)
     } else if matches!(spec.residual, ResidualMode::Injected) && spec.inject_group_size == 0 {
         Err(RowSpecError::InjectedRequiresAddOrStream)
-    } else if matches!(spec.epilogue, RowNormEpilogue::RowQuantizeFp8E4M3) && !facts.supports_fp8 {
-        Err(RowSpecError::Fp8UnsupportedOnTarget)
     } else {
-        // Gate-first stages unrounded FP32 (`2 * io_elem_bytes` for BF16/FP16) so staged and
-        // streaming passes agree bit-for-bit; other norms stage 1 IO-dtype row.
-        let staged_rows = norm_stage_rows_count(spec.gate_form, spec.io_dtype);
+        let staged_rows = match norm_epilogue_staged_rows(spec, facts) {
+            Ok(rows) => rows,
+            Err(err) => return Err(err),
+        };
         derive_row_launch_plan(
             spec.io_dtype,
             spec.row_width_hint,

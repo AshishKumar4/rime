@@ -1254,6 +1254,8 @@ ptxas: &Path, version: Version) -> Report {
         ("attn_bwd_latent_sm89", TargetSm::Sm89, 32, 192, 128, SwizzleMode::None),
         ("attn_bwd_wide_sm120a", TargetSm::Sm120a, 32, 256, 256, SwizzleMode::B128),
         ("attn_bwd_latent_sm120a", TargetSm::Sm120a, 32, 192, 128, SwizzleMode::B128),
+        // Heads 144 wide take 32-byte atoms, which the column groups' parts of `P` and `dS` cross.
+        ("attn_bwd_wide_sm120a_b32", TargetSm::Sm120a, 32, 144, 144, SwizzleMode::B32),
     ] {
         if !ptxas_supports_target(version, sm) {
             continue;
@@ -3833,6 +3835,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             let dqdh_k = emit_recurrence_chunk_bwd_dq_dh_ptx(ChunkRecurrenceBwdSpec {
                 target_sm: sm,
                 io_dtype: ReductionIoDType::Bf16,
+                requested_key_heads: 0,
                 req: RecurrencePlanRequest { decay, ..cbwd_base },
             })
             .unwrap();
@@ -3850,6 +3853,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         let wykey_k = emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec {
             target_sm: sm,
             io_dtype: ReductionIoDType::Bf16,
+            requested_key_heads: 0,
             req: RecurrencePlanRequest {
                 kind: RecurrenceKernelKind::ChunkBwdWyKey,
                 has_state_out: false,

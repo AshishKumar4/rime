@@ -251,6 +251,7 @@ int main() {
   attn_req.results = {
       {rime::xla_wire::Dtype::kF32, {4, 256, 64}, {2, 1, 0}},
       {rime::xla_wire::Dtype::kF32, {4, 256}, {1, 0}},
+      {rime::xla_wire::Dtype::kF32, {4, 256}, {1, 0}},
   };
   attn_req.attrs = {
       {"direction", std::string("forward")},
