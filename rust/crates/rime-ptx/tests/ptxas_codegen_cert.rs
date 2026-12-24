@@ -901,6 +901,22 @@ ptxas: &Path, version: Version) -> Report {
             };
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}_mla_400: {e}"));
             check_clean_cubin(&format!("{label}_mla_400"), &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+            // Unswizzled, `mma.sync`'s tensor maps take boxes of up to 256 columns, whose atoms hold a part's first column
+            // inside (keys 512 wide, values 384 in parts of 192): each load is placed by its own column.
+            if sm == TargetSm::Sm120a {
+                let spec = AttentionCodegenSpec {
+                    symbol: format!("rime_{label}_mla_unswizzled"),
+                    block_q: 64,
+                    block_kv: 16,
+                    head_dim: 512,
+                    value_dim: 384,
+                    stages: 1,
+                    swizzle: SwizzleMode::None,
+                    ..spec.clone()
+                };
+                let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}_mla_unswizzled: {e}"));
+                check_clean_cubin(&format!("{label}_mla_unswizzled"), &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+            }
             let decode = AttentionPlanRequest { kind: AttentionScheduleKind::DecodeSplitKv, seq_q: 2, seq_kv: 4096, page_size: 64, ..prefill };
             let plan = derive_attention_plan(decode, facts).unwrap_or_else(|e| panic!("plan {label}_mla_decode: {e:?}"));
             assert!(plan.uses_tensor_core, "{label}: MLA decodes on the forward");
