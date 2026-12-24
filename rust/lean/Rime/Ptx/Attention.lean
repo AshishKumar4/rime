@@ -1200,13 +1200,12 @@ private theorem backward_columns_spec (block_kv head_dim value_dim : Std.U32) (k
   · cases query_grads
     · simp only [Bool.false_eq_true, ↓reduceIte]
       cases hm : U32.checked_mul block_kv 2#u32 with
-      | none => simp only [WP.spec_ok]
+      | none => simp only [lift, bind_ok, WP.spec_ok]
       | some v =>
         have hv := attn_u32_checked_mul_some hm
         have h2 : (2#u32 : U32).val = 2 := by decide
         rw [h2] at hv
-        dsimp only
-        simp only [WP.spec_ok]
+        simp only [lift, bind_ok, WP.spec_ok]
         show v.val = prefillBwdCols block_kv.val head_dim.val value_dim.val false false
         unfold prefillBwdCols
         simp only [Bool.false_eq_true, ↓reduceIte]
