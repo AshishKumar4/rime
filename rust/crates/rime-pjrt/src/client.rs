@@ -319,12 +319,9 @@ impl Buffer {
         memory.as_ref().ok_or_else(deleted)?.read(at, into)
     }
 
-    /// Another tensor with the same elements, in another memory of its client: another device's, or another of its
-    /// device's.
+    /// Another tensor with the same elements, in any memory of its client: another device's, another of its device's,
+    /// or its own, as a copy apart from it (JAX's `device_put(..., may_alias=False)`).
     pub fn copy_to(&self, device: i64, space: Space) -> Result<Self, Error> {
-        if (device, space) == (self.device, self.space) {
-            return Err(Error::invalid(format!("the buffer is in device {device}'s {} memory already", space.name())));
-        }
         let mut bytes = crate::eval::zeroed(self.shape.bytes())?;
         self.read(0, &mut bytes)?;
         Self::holding(&self.backend, (device, space), self.shape.clone(), &bytes)
@@ -824,10 +821,11 @@ mod tests {
         assert!(program.execute(&[&floats(&client, &[4], &[0.0; 4])], &[]).is_err());
         let elsewhere = good.copy_to(client.devices()[1], Space::Device).expect("a copy");
         assert!(program.execute(&[&elsewhere], &[]).is_err());
-        assert!(good.copy_to(good.device(), good.space()).is_err());
+        let apart = good.copy_to(good.device(), good.space()).expect("a copy in its own memory");
         let other = self::client();
         assert!(program.execute(&[&floats(&other, &[3], &[0.0; 3])], &[]).is_err());
         good.delete();
+        assert_eq!(numbers(&apart), [0.0; 3]);
         assert_eq!(program.execute(&[&good], &[]).err().expect("an error").code, crate::Code::FailedPrecondition);
         program.delete();
         assert!(program.execute(&[&elsewhere], &[]).is_err());
