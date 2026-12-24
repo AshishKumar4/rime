@@ -2554,7 +2554,7 @@ pub fn check_operands_and_grid_against_abi(
 mod tests {
     use super::*;
     use crate::codegen::attention::{
-        AttentionMask, AttentionPlanRequest, AttentionScheduleKind, FlashDecodeSpec,
+        AttentionMask, AttentionPlanRequest, GRADIENTS_MADE, AttentionScheduleKind, FlashDecodeSpec,
         emit_flash_decode_split_kv_ptx,
     };
     use crate::codegen::ir::MmaDType;
@@ -2587,6 +2587,8 @@ mod tests {
                 requested_stages: 0,
                 requested_splits: 2,
                 keeps_probabilities: false,
+                staged_key_bytes: 0,
+                makes: GRADIENTS_MADE,
             },
             kv_head_major_pages: false,
         };
