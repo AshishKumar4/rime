@@ -954,7 +954,8 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
 }
 
 /// Shared memory of the delta rule's state launch (`emit_recurrence_chunk_fwd_h_ptx`): after the header, the state's
-/// block `F32 [Dk_pad, Bv]` and its copy in the tokens' dtype (the tensor cores' layout), then `stages` stages of a
+/// block `F32 [Dk_pad, Bv]` and, under the delta rule, its copy in the tokens' dtype (the tensor cores' layout, `W H`'s
+/// operand; the linear rule reads none, its region empty), then `stages` stages of a
 /// chunk's operands, each the chunk's exponents (`F32 [C]`, a key dimension's `[C, Dk]`), keys and `W` (`[C,
 /// Dk_pad]`) and `U`'s block (`[C, Bv]`, replaced by `V_new`'s once formed), offsets from the stage's start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -990,7 +991,8 @@ pub fn derive_chunk_fwd_h_layout(
     let (c, bv) = (u64::from(CHUNK), u64::from(value_block));
     let h32_off = 1024;
     let h16_off = h32_off + piece(dk_pad * bv * 4)?;
-    let ring_off = h16_off.checked_add(piece(dk_pad * bv * 2)?).ok_or(budget)?;
+    let h16_bytes = if delta_rule { piece(dk_pad * bv * 2)? } else { 0 };
+    let ring_off = h16_off.checked_add(h16_bytes).ok_or(budget)?;
     let g_bytes = match decay {
         DecayKind::None => 0,
         DecayKind::PerHead => piece(c * 4)?,
@@ -1354,12 +1356,15 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
             body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
             body.push("add.u64 %rd_ptr, %rd_hc_c, %rd_off;".into());
             body.push("@%p_in st.global.f32 [%rd_ptr], %f_tmp;".into());
-            emit_pack_f32_to_16(body, "%f_tmp", dtype);
-            body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
-            emit_tile_addr(body, core_matrix, "%r_h16_addr", "%r_lr", "%r_lcb", bv * 2);
-            body.push("st.shared.b16 [%r_saddr], %h0;".into());
+            // `W H`'s operand, the delta rule's alone.
+            if delta {
+                emit_pack_f32_to_16(body, "%f_tmp", dtype);
+                body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
+                emit_tile_addr(body, core_matrix, "%r_h16_addr", "%r_lr", "%r_lcb", bv * 2);
+                body.push("st.shared.b16 [%r_saddr], %h0;".into());
+            }
         });
-        if core_matrix {
+        if core_matrix && delta {
             body.push("fence.proxy.async.shared::cta;".into());
         }
         body.push("bar.sync 0;".into());
@@ -3080,6 +3085,21 @@ mod tests {
         spec.req.has_state_in = true;
         spec.req.has_state_out = true;
         spec
+    }
+
+    /// The linear rule's states launch holds no copy of its state in the tokens' dtype (`W H`'s operand, the delta
+    /// rule's alone): an sm86's 99 KiB hold a gated, head-decayed call's whole block of 128 values over keys of 128 in
+    /// one stage, its header, state, exponents, gates, keys and values (1 + 64 + 1 + 1 + 16 + 16 KiB), which that copy
+    /// (32 KiB more) would cut to 64 values.
+    #[test]
+    fn a_linear_rules_states_take_a_whole_value_block_without_the_delta_rules_state_copy() {
+        let mut linear = h_spec(TargetSm::Sm86, DecayKind::PerHead, 256, 128, 128);
+        linear.req.delta_rule = false;
+        linear.gated = true;
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm86).unwrap();
+        let (planned, layout) = plan_chunk_fwd_h_internal(linear, facts).unwrap();
+        let plan = planned.launch_plan.unwrap();
+        assert_eq!((plan.value_block, plan.stages, layout.total_bytes), (128, 1, 99 * 1024));
     }
 
     /// The delta rule's state launch on every family against float64 over the WY launch's own `W` and `U`: two heads
