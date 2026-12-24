@@ -183,7 +183,7 @@ fn try_fuse_matmul(
             continue;
         }
 
-        let primary_out_val = ce.map_or(mm.out_val, |e| e.hook.outputs[0].value);
+        let primary_out_val = ce.and_then(|e| e.hook.outputs[0].value).unwrap_or(mm.out_val);
         let Some(output_dtype) = wire_to_gemm_out_dtype(graph.value_shape(primary_out_val).dtype) else {
             continue;
         };
@@ -292,14 +292,14 @@ fn try_fuse_matmul(
         }
 
         // Exact `rime.gemm` operand order: [A, B, epilogue_sides..., a_sides..., b_sides...].
-        let a_operand = SlotShape {
-            value: ca.map_or(mm.a_val, |a| a.root_val),
-            composite_dims: vec![mm.m, mm.k],
-        };
-        let b_operand = SlotShape {
-            value: cb.map_or(mm.b_val, |b| b.root_val),
-            composite_dims: if mm.b_kn { vec![mm.k, mm.n] } else { vec![mm.n, mm.k] },
-        };
+        let a_val = ca.map_or(mm.a_val, |a| a.root_val);
+        let b_val = cb.map_or(mm.b_val, |b| b.root_val);
+        let a_operand = SlotShape::bound(a_val, graph.value_shape(a_val).dtype, vec![mm.m, mm.k]);
+        let b_operand = SlotShape::bound(
+            b_val,
+            graph.value_shape(b_val).dtype,
+            if mm.b_kn { vec![mm.k, mm.n] } else { vec![mm.n, mm.k] },
+        );
         let mut operands = vec![a_operand, b_operand];
         if let Some(e) = ce {
             operands.extend(e.hook.sides.iter().cloned());
@@ -313,7 +313,11 @@ fn try_fuse_matmul(
 
         let results = match ce {
             Some(e) => e.hook.outputs.clone(),
-            None => vec![SlotShape { value: mm.out_val, composite_dims: vec![mm.m, mm.n] }],
+            None => vec![SlotShape::bound(
+                mm.out_val,
+                graph.value_shape(mm.out_val).dtype,
+                vec![mm.m, mm.n],
+            )],
         };
 
         let mut attrs = vec![

@@ -225,7 +225,14 @@ impl GraphRewriteResponse {
 fn encode_slots(w: &mut WireWriter, slots: &[SlotShape]) -> Result<(), XlaError> {
     w.write_u32(u32::try_from(slots.len()).map_err(|_| XlaError::Wire("slot count overflow".into()))?);
     for s in slots {
-        w.write_u32(s.value.0);
+        match s.value {
+            Some(v) => {
+                w.write_bool(true);
+                w.write_u32(v.0);
+            }
+            None => w.write_bool(false),
+        }
+        w.write_u8(encode_dtype(s.dtype));
         w.write_u32(u32::try_from(s.composite_dims.len()).map_err(|_| XlaError::Wire("slot rank overflow".into()))?);
         for &d in &s.composite_dims {
             w.write_u64(d);
@@ -235,16 +242,17 @@ fn encode_slots(w: &mut WireWriter, slots: &[SlotShape]) -> Result<(), XlaError>
 }
 
 fn decode_slots(r: &mut WireReader<'_>) -> Result<Vec<SlotShape>, XlaError> {
-    let n = r.read_bounded_count(MAX_GRAPH_VALUES, 8, "slots")?;
+    let n = r.read_bounded_count(MAX_GRAPH_VALUES, 6, "slots")?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
-        let value = ValueId(r.read_u32()?);
+        let value = if r.read_bool()? { Some(ValueId(r.read_u32()?)) } else { None };
+        let dtype = decode_dtype(r.read_u8()?)?;
         let rank = r.read_bounded_count(MAX_TENSOR_RANK, 8, "slot rank")?;
         let mut composite_dims = Vec::with_capacity(rank);
         for _ in 0..rank {
             composite_dims.push(r.read_u64()?);
         }
-        out.push(SlotShape { value, composite_dims });
+        out.push(SlotShape { value, dtype, composite_dims });
     }
     Ok(out)
 }
@@ -673,67 +681,97 @@ mod tests {
         let (_, biased) = g.push_node(Op::Binary(BinaryOp::Add), vec![dot[0], bias_b[0]], vec![Shape::new(FusionDtype::F32, [2, 64, 512])]);
         let (_, act) = g.push_node(Op::Unary(UnaryOp::Silu), vec![biased[0]], vec![Shape::new(FusionDtype::F32, [2, 64, 512])]);
         let (_, y) = g.push_node(Op::Convert, vec![act[0]], vec![Shape::new(FusionDtype::Bf16, [2, 64, 512])]);
-        g.outputs = vec![y[0]];
+
+        // Also include a plain HLO LayerNorm and packed SwiGLU in the same computation!
+        let (_, ln_x) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::Bf16, [64, 256])]);
+        let (_, ln_w) = g.push_node(Op::Parameter(5), vec![], vec![Shape::new(FusionDtype::Bf16, [256])]);
+        let (_, ln_b) = g.push_node(Op::Parameter(6), vec![], vec![Shape::new(FusionDtype::Bf16, [256])]);
+        let (_, x32) = g.push_node(Op::Convert, vec![ln_x[0]], vec![Shape::new(FusionDtype::F32, [64, 256])]);
+        let (_, sx) = g.push_node(Op::Reduce { dims: vec![1], kind: ReduceKind::Sum }, vec![x32[0]], vec![Shape::new(FusionDtype::F32, [64])]);
+        let (_, c256) = g.push_node(Op::Constant(ScalarConst::from_f32(256.0)), vec![], vec![Shape::new(FusionDtype::F32, [])]);
+        let (_, mu) = g.push_node(Op::Binary(BinaryOp::Div), vec![sx[0], c256[0]], vec![Shape::new(FusionDtype::F32, [64])]);
+        let (_, mub) = g.push_node(Op::Broadcast { dims: vec![0] }, vec![mu[0]], vec![Shape::new(FusionDtype::F32, [64, 256])]);
+        let (_, diff) = g.push_node(Op::Binary(BinaryOp::Sub), vec![x32[0], mub[0]], vec![Shape::new(FusionDtype::F32, [64, 256])]);
+        let (_, sq) = g.push_node(Op::Binary(BinaryOp::Mul), vec![diff[0], diff[0]], vec![Shape::new(FusionDtype::F32, [64, 256])]);
+        let (_, ssq) = g.push_node(Op::Reduce { dims: vec![1], kind: ReduceKind::Sum }, vec![sq[0]], vec![Shape::new(FusionDtype::F32, [64])]);
+        let (_, var) = g.push_node(Op::Binary(BinaryOp::Div), vec![ssq[0], c256[0]], vec![Shape::new(FusionDtype::F32, [64])]);
+        let (_, ceps) = g.push_node(Op::Constant(ScalarConst::from_f32(1e-5)), vec![], vec![Shape::new(FusionDtype::F32, [])]);
+        let (_, ve) = g.push_node(Op::Binary(BinaryOp::Add), vec![var[0], ceps[0]], vec![Shape::new(FusionDtype::F32, [64])]);
+        let (_, inv_v) = g.push_node(Op::Unary(UnaryOp::Rsqrt), vec![ve[0]], vec![Shape::new(FusionDtype::F32, [64])]);
+        let (_, inv_b) = g.push_node(Op::Broadcast { dims: vec![0] }, vec![inv_v[0]], vec![Shape::new(FusionDtype::F32, [64, 256])]);
+        let (_, norm) = g.push_node(Op::Binary(BinaryOp::Mul), vec![diff[0], inv_b[0]], vec![Shape::new(FusionDtype::F32, [64, 256])]);
+        let (_, w32) = g.push_node(Op::Convert, vec![ln_w[0]], vec![Shape::new(FusionDtype::F32, [256])]);
+        let (_, wb) = g.push_node(Op::Broadcast { dims: vec![1] }, vec![w32[0]], vec![Shape::new(FusionDtype::F32, [64, 256])]);
+        let (_, nw) = g.push_node(Op::Binary(BinaryOp::Mul), vec![norm[0], wb[0]], vec![Shape::new(FusionDtype::F32, [64, 256])]);
+        let (_, b32) = g.push_node(Op::Convert, vec![ln_b[0]], vec![Shape::new(FusionDtype::F32, [256])]);
+        let (_, bb) = g.push_node(Op::Broadcast { dims: vec![1] }, vec![b32[0]], vec![Shape::new(FusionDtype::F32, [64, 256])]);
+        let (_, nwb) = g.push_node(Op::Binary(BinaryOp::Add), vec![nw[0], bb[0]], vec![Shape::new(FusionDtype::F32, [64, 256])]);
+        let (_, ln_y) = g.push_node(Op::Convert, vec![nwb[0]], vec![Shape::new(FusionDtype::Bf16, [64, 256])]);
+
+        g.outputs = vec![y[0], ln_y[0]];
 
         let target = sm103_target();
-        let req = GraphRewriteRequest { target, options: RewriteOptions::default(), graph: g.clone() };
+        let req = GraphRewriteRequest { target, options: RewriteOptions::default(), graph: g };
         let encoded = req.encode().expect("encode RXGW");
         let decoded = GraphRewriteRequest::decode(&encoded).expect("decode RXGW");
         let resp = rewrite_computation(&decoded).expect("rewrite_computation");
         let resp_bytes = resp.encode().expect("encode RXGR");
         let resp_rt = GraphRewriteResponse::decode(&resp_bytes).expect("decode RXGR");
 
-        assert_eq!(resp_rt.plan.replacements.len(), 1);
-        let rep = &resp_rt.plan.replacements[0];
-        assert_eq!(rep.composite_name, "rime.gemm");
+        assert_eq!(resp_rt.plan.replacements.len(), 2);
+        let names: Vec<&str> = resp_rt.plan.replacements.iter().map(|r| r.composite_name.as_str()).collect();
+        assert_eq!(names, vec!["rime.gemm", "rime.row_norm_fwd"]);
 
-        // Feed the replacement straight into Stage 5 `plan_region` + `compile_kernel` -> real PTX!
-        let operands: Vec<TensorDesc> = rep
-            .operands
-            .iter()
-            .map(|s| TensorDesc {
-                dtype: to_wire_dtype(g.value_shape(s.value).dtype),
-                dims: s.composite_dims.clone(),
-                minor_to_major: row_major(s.composite_dims.len()),
-            })
-            .collect();
-        let results: Vec<TensorDesc> = rep
-            .results
-            .iter()
-            .map(|s| TensorDesc {
-                dtype: to_wire_dtype(g.value_shape(s.value).dtype),
-                dims: s.composite_dims.clone(),
-                minor_to_major: row_major(s.composite_dims.len()),
-            })
-            .collect();
-        let attrs = rep.attrs.iter().map(|(k, v)| (k.clone(), to_wire_attr(v))).collect();
+        // Feed every replacement straight into Stage 5 `plan_region` + `compile_kernel` -> real PTX!
+        for rep in &resp_rt.plan.replacements {
+            let operands: Vec<TensorDesc> = rep
+                .operands
+                .iter()
+                .map(|s| TensorDesc {
+                    dtype: to_wire_dtype(s.dtype),
+                    dims: s.composite_dims.clone(),
+                    minor_to_major: row_major(s.composite_dims.len()),
+                })
+                .collect();
+            let results: Vec<TensorDesc> = rep
+                .results
+                .iter()
+                .map(|s| TensorDesc {
+                    dtype: to_wire_dtype(s.dtype),
+                    dims: s.composite_dims.clone(),
+                    minor_to_major: row_major(s.composite_dims.len()),
+                })
+                .collect();
+            let attrs = rep.attrs.iter().map(|(k, v)| (k.clone(), to_wire_attr(v))).collect();
 
-        let plan_req = RegionPlanRequest {
-            target,
-            composite_name: rep.composite_name.clone(),
-            composite_version: 1,
-            operands: operands.clone(),
-            results: results.clone(),
-            attrs,
-        };
-        let PlanOutcome::Accepted(plan_resp) = plan_region(&plan_req).expect("plan_region ok") else {
-            panic!("expected plan_region to admit fused rime.gemm");
-        };
-        let compile_req = CompileKernelRequest {
-            target,
-            backend_config: plan_resp.backend_config,
-            operands,
-            results,
-            output_aliases: plan_resp.output_aliases,
-            ptxas_path: None,
-            scratch_dir: None,
-        };
-        let compiled = compile_kernel(&compile_req).expect("compile_kernel to real verified PTX");
-        assert!(!compiled.launches.is_empty());
-        assert!(!compiled.launches[0].entry_symbol.is_empty());
-        match &compiled.launches[0].payload {
-            crate::wire::CompiledKernelPayload::Ptx(ptx) => assert!(ptx.contains(".visible .entry")),
-            crate::wire::CompiledKernelPayload::Cubin(bytes) => assert!(!bytes.is_empty()),
+            let plan_req = RegionPlanRequest {
+                target,
+                composite_name: rep.composite_name.clone(),
+                composite_version: 1,
+                operands: operands.clone(),
+                results: results.clone(),
+                attrs,
+                has_inplace_accumulator: false,
+            };
+            let PlanOutcome::Accepted(plan_resp) = plan_region(&plan_req).expect("plan_region ok") else {
+                panic!("expected plan_region to admit {}", rep.composite_name);
+            };
+            let compile_req = CompileKernelRequest {
+                target,
+                backend_config: plan_resp.backend_config,
+                operands,
+                results,
+                output_aliases: plan_resp.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            };
+            let compiled = compile_kernel(&compile_req).expect("compile_kernel to real verified PTX");
+            assert!(!compiled.launches.is_empty());
+            assert!(!compiled.launches[0].entry_symbol.is_empty());
+            match &compiled.launches[0].payload {
+                crate::wire::CompiledKernelPayload::Ptx(ptx) => assert!(ptx.contains(".visible .entry")),
+                crate::wire::CompiledKernelPayload::Cubin(bytes) => assert!(!bytes.is_empty()),
+            }
         }
     }
 }

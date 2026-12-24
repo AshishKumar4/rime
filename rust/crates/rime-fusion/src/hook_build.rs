@@ -278,7 +278,7 @@ pub fn compile_hook_subgraph(
         } else {
             let id = builder.declare(hook_dt, side_idx).ok()?;
             side_map.insert((src, side_idx), id);
-            sides.push(SlotShape { value: src, composite_dims: abi_dims });
+            sides.push(SlotShape::bound(src, graph.value_shape(src).dtype, abi_dims));
             id
         };
         let hv = builder.read(side_id).ok()?;
@@ -385,7 +385,7 @@ pub fn compile_hook_subgraph(
         let out_shape = graph.value_shape(out_v);
         let hdt = out_shape.dtype.to_hook_dtype()?;
         builder.output(hv, hdt).ok()?;
-        outputs.push(SlotShape { value: out_v, composite_dims: vec![grid.rows, grid.cols] });
+        outputs.push(SlotShape::bound(out_v, out_shape.dtype, vec![grid.rows, grid.cols]));
     }
 
     let program = builder.finish().ok()?;

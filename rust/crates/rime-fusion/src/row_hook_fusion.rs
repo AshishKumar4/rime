@@ -131,9 +131,6 @@ fn try_hook_row_norm_bwd(
             hook_outs.push(r);
         }
     }
-    if index.escapes(dx_val, &region_set) {
-        hook_outs.push(dx_val);
-    }
     if hook_outs.is_empty() {
         return None;
     }
@@ -148,16 +145,29 @@ fn try_hook_row_norm_bwd(
     let mut operands: Vec<SlotShape> = anchor_node
         .operands
         .iter()
-        .map(|&v| SlotShape { value: v, composite_dims: graph.value_shape(v).dims.clone() })
+        .map(|&v| {
+            let sh = graph.value_shape(v);
+            SlotShape::bound(v, sh.dtype, sh.dims.clone())
+        })
         .collect();
     operands.extend(compiled.sides.iter().cloned());
 
-    // Result layout for hooked `rime.row_norm_bwd`: hook outputs replace result 0, followed by
-    // original remaining results (dgate, dinject, dw, db).
-    let mut results = compiled.outputs.clone();
+    // Exact `rime.row_norm_bwd` hooked ABI (`rows/norm.rs:1573-1628`):
+    // `[dx (slot 0, auxiliary if absorbed privately), original non-dx results..., hook_outs...]`.
+    let dx_shape = graph.value_shape(dx_val);
+    let dx_slot = if index.escapes(dx_val, &region_set) {
+        SlotShape::bound(dx_val, dx_shape.dtype, vec![grid.rows, grid.cols])
+    } else {
+        SlotShape::auxiliary(dx_shape.dtype, vec![grid.rows, grid.cols])
+    };
+    let mut results = vec![dx_slot];
     for &orig_r in anchor_node.results.iter().skip(1) {
-        results.push(SlotShape { value: orig_r, composite_dims: graph.value_shape(orig_r).dims.clone() });
+        let sh = graph.value_shape(orig_r);
+        results.push(SlotShape::bound(orig_r, sh.dtype, sh.dims.clone()));
     }
+    // Avoid duplicating `dx_val` in `hook_outs` if it is already kept at slot 0; only emit
+    // `compiled.outputs` that are not bare `dx_val` (already covered by slot 0).
+    results.extend(compiled.outputs.iter().cloned());
 
     let mut attrs = orig_attrs.to_vec();
     attrs.push(("hook".to_owned(), AttrVal::Str(compiled.program.canonical())));

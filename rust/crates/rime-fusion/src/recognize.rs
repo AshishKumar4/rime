@@ -41,13 +41,15 @@ pub fn recognize_all(
         if claimed.contains(&node.id) {
             continue;
         }
-        if matches!(node.op, Op::Unary(UnaryOp::Rsqrt))
-            && let Some(rep) = try_recognize_rmsnorm(graph, index, target, options, claimed, node.id)
-        {
-            for &nid in &rep.replaced_nodes {
-                claimed.insert(nid);
+        if matches!(node.op, Op::Unary(UnaryOp::Rsqrt)) {
+            let matched = try_recognize_layernorm(graph, index, target, options, claimed, node.id)
+                .or_else(|| try_recognize_rmsnorm(graph, index, target, options, claimed, node.id));
+            if let Some(rep) = matched {
+                for &nid in &rep.replaced_nodes {
+                    claimed.insert(nid);
+                }
+                out.push(rep);
             }
-            out.push(rep);
         }
     }
     // 2. SwiGLU anchored on `Mul`.
@@ -124,15 +126,15 @@ fn try_recognize_swiglu(
         if let Some((packed, s0, s1)) = match_packed_halves(graph, index, claimed, gate_io, up_io) {
             (
                 SwigluLayout::Packed,
-                vec![SlotShape { value: packed, composite_dims: vec![grid.rows, grid.cols * 2] }],
+                vec![SlotShape::bound(packed, graph.value_shape(packed).dtype, vec![grid.rows, grid.cols * 2])],
                 vec![s0, s1],
             )
         } else {
             (
                 SwigluLayout::Apart,
                 vec![
-                    SlotShape { value: gate_io, composite_dims: vec![grid.rows, grid.cols] },
-                    SlotShape { value: up_io, composite_dims: vec![grid.rows, grid.cols] },
+                    SlotShape::bound(gate_io, gate_shape.dtype, vec![grid.rows, grid.cols]),
+                    SlotShape::bound(up_io, up_shape.dtype, vec![grid.rows, grid.cols]),
                 ],
                 Vec::new(),
             )
@@ -195,7 +197,7 @@ fn try_recognize_swiglu(
             ("accurate".to_owned(), AttrVal::Bool(options.accurate)),
         ],
         operands,
-        results: vec![SlotShape { value: out_val, composite_dims: vec![grid.rows, grid.cols] }],
+        results: vec![SlotShape::bound(out_val, out_shape.dtype, vec![grid.rows, grid.cols])],
         estimated_saved_seconds,
     })
 }
@@ -421,14 +423,19 @@ fn try_recognize_rmsnorm(
         return None;
     }
 
-    let mut operands = vec![SlotShape { value: x_io, composite_dims: vec![grid.rows, grid.cols] }];
+    let mut operands = vec![SlotShape::bound(x_io, x_shape.dtype, vec![grid.rows, grid.cols])];
     if let Some(w) = weight_val {
-        operands.push(SlotShape { value: w, composite_dims: vec![grid.cols] });
+        operands.push(SlotShape::bound(w, graph.value_shape(w).dtype, vec![grid.cols]));
     }
-    let mut results = vec![SlotShape { value: out_val, composite_dims: vec![grid.rows, grid.cols] }];
-    if keep_stat0 {
-        results.push(SlotShape { value: mean_sq_val, composite_dims: vec![grid.rows] });
-    }
+    let stat0_slot = if keep_stat0 {
+        SlotShape::bound(mean_sq_val, Dtype::F32, vec![grid.rows])
+    } else {
+        SlotShape::auxiliary(Dtype::F32, vec![grid.rows])
+    };
+    let results = vec![
+        SlotShape::bound(out_val, x_shape.dtype, vec![grid.rows, grid.cols]),
+        stat0_slot,
+    ];
 
     let mut replaced_nodes: Vec<NodeId> = region.into_iter().collect();
     replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
@@ -455,6 +462,373 @@ fn try_recognize_rmsnorm(
         results,
         estimated_saved_seconds,
     })
+}
+
+/// Recognizes `(x - mean(x)) * rsqrt(mean((x - mean(x))^2) + eps) [* w] [+ b]` -> `rime.row_norm_fwd(kind="layernorm")`.
+fn try_recognize_layernorm(
+    graph: &Graph,
+    index: &GraphIndex,
+    target: NvidiaTargetFacts,
+    options: &RewriteOptions,
+    claimed: &HashSet<NodeId>,
+    rsqrt_id: NodeId,
+) -> Option<Replacement> {
+    let rsqrt = graph.node(rsqrt_id);
+    if rsqrt.operands.len() != 1 || rsqrt.results.len() != 1 {
+        return None;
+    }
+    let rsqrt_val = rsqrt.results[0];
+    let add_eps_val = rsqrt.operands[0];
+
+    let (add_id, _) = index.producer_of(add_eps_val)?;
+    if claimed.contains(&add_id) {
+        return None;
+    }
+    let add = graph.node(add_id);
+    if !matches!(add.op, Op::Binary(BinaryOp::Add)) || add.operands.len() != 2 {
+        return None;
+    }
+    let (var_val, eps_f64) = if let Some(c) = index.scalar_const(graph, add.operands[1]) {
+        (add.operands[0], c.as_f64()?)
+    } else {
+        let c = index.scalar_const(graph, add.operands[0])?;
+        (add.operands[1], c.as_f64()?)
+    };
+    if !eps_f64.is_finite() || eps_f64 <= 0.0 {
+        return None;
+    }
+
+    // var = sum(diff^2, axis=-1) / C
+    let (vdiv_id, sum_sq_val, vdenom) = match_row_div(graph, index, claimed, var_val)?;
+    let (vred_id, sq_val, cols) = match_last_axis_sum(graph, index, claimed, sum_sq_val)?;
+    if ((vdenom - cols as f64) / (cols as f64)).abs() > 1e-5 {
+        return None;
+    }
+    let (sq_id, _) = index.producer_of(sq_val)?;
+    if claimed.contains(&sq_id) {
+        return None;
+    }
+    let sq_node = graph.node(sq_id);
+    if !matches!(sq_node.op, Op::Binary(BinaryOp::Mul))
+        || sq_node.operands.len() != 2
+        || sq_node.operands[0] != sq_node.operands[1]
+    {
+        return None;
+    }
+    let diff_val = sq_node.operands[0];
+
+    // diff = x_f32 - broadcast(mean), mean = sum(x_f32, axis=-1) / C
+    let (sub_id, _) = index.producer_of(diff_val)?;
+    if claimed.contains(&sub_id) {
+        return None;
+    }
+    let sub = graph.node(sub_id);
+    if !matches!(sub.op, Op::Binary(BinaryOp::Sub)) || sub.operands.len() != 2 {
+        return None;
+    }
+    let x_f32 = sub.operands[0];
+    let (mean_bcast_nodes, mean_val) = unwrap_producer_broadcast_chain(graph, index, claimed, sub.operands[1]);
+    let (mdiv_id, sum_x_val, mdenom) = match_row_div(graph, index, claimed, mean_val)?;
+    if ((mdenom - cols as f64) / (cols as f64)).abs() > 1e-5 {
+        return None;
+    }
+    let (mred_id, red_in, red_cols) = match_last_axis_sum(graph, index, claimed, sum_x_val)?;
+    if red_in != x_f32 || red_cols != cols {
+        return None;
+    }
+
+    let (x_io, x_upcast_node) = match index.producer_of(x_f32) {
+        Some((cid, _)) if !claimed.contains(&cid) && matches!(graph.node(cid).op, Op::Convert) => {
+            let src = graph.node(cid).operands[0];
+            if graph.value_shape(src).dtype.to_row_io_dtype().is_some() {
+                (src, Some(cid))
+            } else {
+                (x_f32, None)
+            }
+        }
+        _ => (x_f32, None),
+    };
+    let x_shape = graph.value_shape(x_io);
+    let io_dtype = x_shape.dtype.to_row_io_dtype()?;
+    let grid = TileGrid::from_shape(x_shape)?;
+
+    // normed = diff * broadcast(rsqrt_val)
+    let (bcast_nodes, rsqrt_bcast) = unwrap_single_broadcast_chain(graph, index, rsqrt_val, &grid);
+    let norm_mul_id = index.users_of(rsqrt_bcast).iter().copied().find(|&u| {
+        !claimed.contains(&u)
+            && matches!(graph.node(u).op, Op::Binary(BinaryOp::Mul))
+            && graph.node(u).operands.contains(&rsqrt_bcast)
+            && graph.node(u).operands.contains(&diff_val)
+    })?;
+    let norm_mul_res = graph.node(norm_mul_id).results[0];
+
+    let mut region: HashSet<NodeId> = [
+        rsqrt_id, add_id, vdiv_id, vred_id, sq_id, sub_id, mdiv_id, mred_id, norm_mul_id,
+    ]
+    .into_iter()
+    .collect();
+    region.extend(mean_bcast_nodes);
+    region.extend(bcast_nodes);
+    if let Some(u) = x_upcast_node
+        && !index.escapes(x_f32, &region)
+    {
+        region.insert(u);
+    }
+
+    let (mut cur_val, mut anchor_id) = (norm_mul_res, norm_mul_id);
+    let mut weight_val: Option<ValueId> = None;
+    let mut bias_val: Option<ValueId> = None;
+
+    if let Some((w_mul_id, w_val, w_res, extra_nodes)) =
+        single_weight_mul_user(graph, index, claimed, cur_val, &grid, x_shape.dtype)
+    {
+        region.insert(w_mul_id);
+        region.extend(extra_nodes);
+        cur_val = w_res;
+        anchor_id = w_mul_id;
+        weight_val = Some(w_val);
+    }
+    if let Some((b_add_id, b_val, b_res, extra_nodes)) =
+        single_bias_add_user(graph, index, claimed, cur_val, &grid, x_shape.dtype)
+    {
+        region.insert(b_add_id);
+        region.extend(extra_nodes);
+        cur_val = b_res;
+        anchor_id = b_add_id;
+        bias_val = Some(b_val);
+    }
+    if let Some((cast_id, cast_res)) = single_downcast_user(graph, index, claimed, cur_val, x_shape.dtype) {
+        region.insert(cast_id);
+        cur_val = cast_res;
+        anchor_id = cast_id;
+    }
+
+    let out_val = cur_val;
+    if graph.value_shape(out_val).dtype != x_shape.dtype {
+        return None;
+    }
+
+    let mut keep_mean = false;
+    let mut keep_var = false;
+    for &nid in &region {
+        if claimed.contains(&nid) {
+            return None;
+        }
+        let r = graph.node(nid).results[0];
+        if r == out_val {
+            continue;
+        }
+        if r == mean_val && index.escapes(r, &region) {
+            keep_mean = true;
+            continue;
+        }
+        if r == var_val && index.escapes(r, &region) {
+            keep_var = true;
+            continue;
+        }
+        if index.escapes(r, &region) {
+            return None;
+        }
+    }
+
+    let spec = RowNormSpec {
+        target_sm: target.target_sm,
+        kind: RowNormKind::LayerNorm,
+        io_dtype,
+        residual: ResidualMode::None,
+        gate_form: GateForm::None,
+        gate_activation: GateActivation::Silu,
+        epilogue: RowNormEpilogue::Plain,
+        has_weight: weight_val.is_some(),
+        has_bias: bias_val.is_some(),
+        weight_offset: false,
+        after_cast: false,
+        inverse_rounded: false,
+        weight_first: false,
+        weight_period: 1,
+        inject_group_size: 1,
+        has_stream_cotangent: false,
+        accurate: options.accurate,
+        uses_pdl: false,
+        threads_per_block: 0,
+        row_width_hint: u32::try_from(grid.cols).ok()?,
+    };
+    if plan_row_norm_fwd_with_facts(spec, target).is_err() {
+        return None;
+    }
+
+    let mut operands = vec![SlotShape::bound(x_io, x_shape.dtype, vec![grid.rows, grid.cols])];
+    if let Some(w) = weight_val {
+        operands.push(SlotShape::bound(w, graph.value_shape(w).dtype, vec![grid.cols]));
+    }
+    if let Some(b) = bias_val {
+        operands.push(SlotShape::bound(b, graph.value_shape(b).dtype, vec![grid.cols]));
+    }
+    let stat0_slot = if keep_mean {
+        SlotShape::bound(mean_val, Dtype::F32, vec![grid.rows])
+    } else {
+        SlotShape::auxiliary(Dtype::F32, vec![grid.rows])
+    };
+    let stat1_slot = if keep_var {
+        SlotShape::bound(var_val, Dtype::F32, vec![grid.rows])
+    } else {
+        SlotShape::auxiliary(Dtype::F32, vec![grid.rows])
+    };
+    let results = vec![
+        SlotShape::bound(out_val, x_shape.dtype, vec![grid.rows, grid.cols]),
+        stat0_slot,
+        stat1_slot,
+    ];
+
+    let mut replaced_nodes: Vec<NodeId> = region.into_iter().collect();
+    replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+    let bw = crate::dram_bytes_per_sec(target);
+    let estimated_saved_seconds = (x_shape.byte_size().unwrap_or(0) * 4) as f64 / bw;
+
+    Some(Replacement {
+        anchor: anchor_id,
+        replaced_nodes,
+        composite_name: "rime.row_norm_fwd".to_owned(),
+        attrs: vec![
+            ("kind".to_owned(), AttrVal::Str("layernorm".to_owned())),
+            ("residual".to_owned(), AttrVal::Str("none".to_owned())),
+            ("gate_form".to_owned(), AttrVal::Str("none".to_owned())),
+            ("epilogue".to_owned(), AttrVal::Str("plain".to_owned())),
+            ("has_weight".to_owned(), AttrVal::Bool(weight_val.is_some())),
+            ("has_bias".to_owned(), AttrVal::Bool(bias_val.is_some())),
+            ("eps".to_owned(), AttrVal::F64(eps_f64)),
+            ("accurate".to_owned(), AttrVal::Bool(options.accurate)),
+        ],
+        operands,
+        results,
+        estimated_saved_seconds,
+    })
+}
+
+fn match_row_div(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    v: ValueId,
+) -> Option<(NodeId, ValueId, f64)> {
+    let (div_id, _) = index.producer_of(v)?;
+    if claimed.contains(&div_id) {
+        return None;
+    }
+    let div_node = graph.node(div_id);
+    match &div_node.op {
+        Op::Binary(BinaryOp::Div) => {
+            let d = index.scalar_const(graph, div_node.operands[1])?.as_f64()?;
+            Some((div_id, div_node.operands[0], d))
+        }
+        Op::Binary(BinaryOp::Mul) => {
+            if let Some(c) = index.scalar_const(graph, div_node.operands[1]).and_then(|c| c.as_f64()) {
+                Some((div_id, div_node.operands[0], 1.0 / c))
+            } else {
+                let c = index.scalar_const(graph, div_node.operands[0]).and_then(|c| c.as_f64())?;
+                Some((div_id, div_node.operands[1], 1.0 / c))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn match_last_axis_sum(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    v: ValueId,
+) -> Option<(NodeId, ValueId, u64)> {
+    let (red_id, _) = index.producer_of(v)?;
+    if claimed.contains(&red_id) {
+        return None;
+    }
+    let red = graph.node(red_id);
+    let Op::Reduce { dims, kind: ReduceKind::Sum } = &red.op else {
+        return None;
+    };
+    let inp = *red.operands.first()?;
+    let inp_shape = graph.value_shape(inp);
+    let last_axis = inp_shape.rank().checked_sub(1)?;
+    if dims.as_slice() != [last_axis] {
+        return None;
+    }
+    let cols = inp_shape.dims[last_axis];
+    (cols > 0).then_some((red_id, inp, cols))
+}
+
+fn unwrap_producer_broadcast_chain(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    mut v: ValueId,
+) -> (Vec<NodeId>, ValueId) {
+    let mut nodes = Vec::new();
+    for _ in 0..4 {
+        if let Some((pid, _)) = index.producer_of(v)
+            && !claimed.contains(&pid)
+            && matches!(graph.node(pid).op, Op::Broadcast { .. } | Op::Reshape)
+        {
+            nodes.push(pid);
+            v = graph.node(pid).operands[0];
+            continue;
+        }
+        break;
+    }
+    (nodes, v)
+}
+
+fn single_bias_add_user(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    v: ValueId,
+    grid: &TileGrid,
+    io_dtype: Dtype,
+) -> Option<(NodeId, ValueId, ValueId, Vec<NodeId>)> {
+    let users = index.users_of(v);
+    if users.len() != 1 || index.is_graph_output(v) {
+        return None;
+    }
+    let u = users[0];
+    if claimed.contains(&u) || !matches!(graph.node(u).op, Op::Binary(BinaryOp::Add)) {
+        return None;
+    }
+    let node = graph.node(u);
+    let other = if node.operands[0] == v { node.operands[1] } else { node.operands[0] };
+    let mut extra = Vec::new();
+    let mut cur = other;
+    for _ in 0..3 {
+        if let Some((pid, _)) = index.producer_of(cur)
+            && !claimed.contains(&pid)
+        {
+            match &graph.node(pid).op {
+                Op::Broadcast { dims } if dims.as_slice() == [graph.value_shape(cur).rank() - 1] => {
+                    extra.push(pid);
+                    cur = graph.node(pid).operands[0];
+                    continue;
+                }
+                Op::Convert => {
+                    let src = graph.node(pid).operands[0];
+                    if graph.value_shape(src).dtype == io_dtype {
+                        extra.push(pid);
+                        cur = src;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        break;
+    }
+    let b_shape = graph.value_shape(cur);
+    if b_shape.dims.as_slice() == [grid.cols] && b_shape.dtype == io_dtype {
+        let extra_set: HashSet<NodeId> = extra.iter().copied().chain([u]).collect();
+        extra.retain(|&nid| !index.escapes(graph.node(nid).results[0], &extra_set));
+        Some((u, cur, node.results[0], extra))
+    } else {
+        None
+    }
 }
 
 fn unwrap_optional_downcast(

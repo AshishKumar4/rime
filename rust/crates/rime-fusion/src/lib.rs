@@ -183,14 +183,14 @@ mod tests {
         assert_eq!(pro_prog.sides().len(), 2, "inv_rms [128,4] + weight [256]");
         // Operands: [stream, w_gemm, bias, inv_rms, w_norm]
         assert_eq!(rep.operands.len(), 5);
-        assert_eq!(rep.operands[0].value, stream);
-        assert_eq!(rep.operands[1].value, w_gemm);
-        assert_eq!(rep.operands[2].value, bias);
-        assert_eq!(rep.operands[3].value, inv_rms);
+        assert_eq!(rep.operands[0].value, Some(stream));
+        assert_eq!(rep.operands[1].value, Some(w_gemm));
+        assert_eq!(rep.operands[2].value, Some(bias));
+        assert_eq!(rep.operands[3].value, Some(inv_rms));
         assert_eq!(rep.operands[3].composite_dims, vec![128, 4]);
-        assert_eq!(rep.operands[4].value, w_norm);
+        assert_eq!(rep.operands[4].value, Some(w_norm));
         assert_eq!(rep.results.len(), 1);
-        assert_eq!(rep.results[0].value, out[0]);
+        assert_eq!(rep.results[0].value, Some(out[0]));
     }
 
     #[test]
@@ -306,15 +306,18 @@ mod tests {
         // Verify packed SwiGLU took the single packed operand.
         let sw = &plan.replacements[1];
         assert_eq!(sw.operands.len(), 1);
-        assert_eq!(sw.operands[0].value, packed[0]);
+        assert_eq!(sw.operands[0].value, Some(packed[0]));
         assert!(sw.attrs.iter().any(|(k, v)| k == "layout" && *v == AttrVal::Str("packed".into())));
 
-        // Verify row_norm_bwd absorbed `dx + d_res` into `hook=` with `d_res` as side 0.
+        // Verify row_norm_bwd absorbed `dx + d_res` into `hook=` with `d_res` as side 0 and
+        // exact ABI result layout `[aux dx, dw, hook_out]`.
         let bwd = &plan.replacements[2];
         assert_eq!(bwd.operands.len(), 3);
-        assert_eq!(bwd.operands[2].value, d_res[0]);
-        assert_eq!(bwd.results[0].value, dx_sum[0]);
-        assert_eq!(bwd.results[1].value, bwd_r[1]);
+        assert_eq!(bwd.operands[2].value, Some(d_res[0]));
+        assert_eq!(bwd.results.len(), 3);
+        assert_eq!(bwd.results[0].value, None);
+        assert_eq!(bwd.results[1].value, Some(bwd_r[1]));
+        assert_eq!(bwd.results[2].value, Some(dx_sum[0]));
         assert!(bwd.attrs.iter().any(|(k, _)| k == "hook"));
     }
 }

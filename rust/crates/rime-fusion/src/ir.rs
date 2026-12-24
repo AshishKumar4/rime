@@ -437,12 +437,28 @@ impl GraphIndex {
 }
 
 /// Optional view adaptation between a graph value's shape and a composite slot's expected rank.
+///
+/// For operands, `value` is always `Some(vid)`. For results, `Some(vid)` binds the composite's
+/// result slot to an existing graph value being replaced, while `None` denotes an auxiliary
+/// kernel output (such as `stat0`/`lse`/`lse_tail` on forward norms/attention) that the caller
+/// materializes as an unused tuple slot when constructing the composite call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotShape {
-    pub value: ValueId,
+    pub value: Option<ValueId>,
+    pub dtype: Dtype,
     /// Shape passed to / returned by the `rime.*` composite (e.g. flattened `[M, K]` for a
     /// `[B, S, K]` tensor). Equal to `graph.value_shape(value)` when no reshape is needed.
     pub composite_dims: Vec<u64>,
+}
+
+impl SlotShape {
+    pub fn bound(value: ValueId, dtype: Dtype, composite_dims: Vec<u64>) -> Self {
+        Self { value: Some(value), dtype, composite_dims }
+    }
+
+    pub fn auxiliary(dtype: Dtype, composite_dims: Vec<u64>) -> Self {
+        Self { value: None, dtype, composite_dims }
+    }
 }
 
 /// One composite replacement produced by [`crate::rewrite_graph`].
