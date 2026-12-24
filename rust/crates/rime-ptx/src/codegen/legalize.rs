@@ -799,6 +799,7 @@ mod kani_proofs {
                 assert!(req.cluster_ctas >= 2 && req.cluster_ctas.is_multiple_of(2));
             }
         } else if target_sm == TargetSm::Sm90a
+            && facts.family == NvidiaIsaFamily::HopperWgmmaTma
             && mma_dtype == MmaDType::Bf16
             && req.tile_m == 128
             && req.tile_n == 128
