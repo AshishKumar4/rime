@@ -21,10 +21,12 @@ on Aeneas's extraction of Rime's functions, for every width up to 64:
   other than zero, where nvgpu-lean states no value;
 - `shr_refines`: `shr` is `shr`, arithmetic on signed types and logical on the rest, for every amount a 32-bit
   register holds;
+- `not_refines`, `select_refines`, `extended_refines`, `funnel_refines`: `not`, `select`, `extended` and `funnel` are
+  `not`, `selp`, `sext` and `shf.r.clamp`;
 - `low_refines`: `low`, the bits moves and conversions between integers keep, is `NV.PTX.Sem.mask`.
 
 Each is a statement about every 64-bit word of each operand: Rime's value, as the word it is, is nvgpu-lean's. The
-extended, joined and funnel moves, the bit counts and the floats follow.
+bit counts and the floats follow.
 -/
 
 open Aeneas Aeneas.Std Result rime_ptx
@@ -821,6 +823,127 @@ theorem shr_spec (s : Bool) (width : Std.U32) (a b : Std.U64) (hw : IntWidth wid
     intro r hr
     rw [hr, hby, min_eq_left hle']
 
+/-- `joined(width, high, low)`, for widths up to 32: the last `width` bits of `high` above those of `low`. -/
+theorem joined_spec (width : Std.U32) (high low : Std.U64) (hw : width.val ≤ 32) :
+    codegen.semantics.joined width high low ⦃ r =>
+      r.val = high.val % 2 ^ width.val * 2 ^ width.val + low.val % 2 ^ width.val ⦄ := by
+  unfold codegen.semantics.joined
+  apply WP.spec_bind (U64.ShiftLeft_spec 1#u64 width (by omega))
+  intro i ⟨hi, _⟩
+  have h1u : (1#u64 : Std.U64).val = 1 := rfl
+  have hp : (2 : Nat) ^ width.val ≤ 2 ^ 32 := Nat.pow_le_pow_right (by norm_num) hw
+  have hi' : i.val = 2 ^ width.val := by
+    rw [hi, h1u, Nat.one_shiftLeft]
+    exact Nat.mod_eq_of_lt (by simp only [U64.size, U64.numBits, UScalarTy.numBits]; omega)
+  have hnz : i.val ≠ 0 := by rw [hi']; positivity
+  apply WP.spec_bind (U64.rem_spec high hnz)
+  intro i1 hi1
+  have hm1 : i1.val < 2 ^ width.val := by rw [hi1, hi']; exact Nat.mod_lt _ (by positivity)
+  have hhigh : i1.val * 2 ^ width.val ≤ (2 ^ 32 - 1) * 2 ^ 32 := Nat.mul_le_mul (by omega) hp
+  have hprod : i1.val * i.val ≤ UScalar.max .U64 := by
+    rw [hi']
+    exact le_trans hhigh (by simp only [UScalar.max, UScalarTy.numBits]; norm_num)
+  apply WP.spec_bind (UScalar.mul_spec (x := i1) (y := i) hprod)
+  intro i2 hi2
+  apply WP.spec_bind (U64.rem_spec low hnz)
+  intro i3 hi3
+  have hm3 : i3.val < 2 ^ width.val := by rw [hi3, hi']; exact Nat.mod_lt _ (by positivity)
+  have hsum : i2.val + i3.val ≤ UScalar.max .U64 := by
+    rw [hi2, hi']
+    simp only [UScalar.max, UScalarTy.numBits]
+    generalize i1.val * 2 ^ width.val = P at hhigh ⊢
+    omega
+  apply WP.spec_mono (UScalar.add_spec hsum)
+  intro r hr
+  rw [hr, hi2, hi1, hi3, hi']
+
+/-- `funnel(low, high, by)`, `by` a 32-bit amount: the 64 bits of `high` above `low` (32 each) shifted right by the
+smaller of `by` and 32, their last 32 bits (`shf.r.clamp`). -/
+theorem funnel_spec (low high b : Std.U64) (hb : b.val < 2 ^ 32) :
+    codegen.semantics.funnel low high b ⦃ r =>
+      r.val = (high.val % 2 ^ 32 * 2 ^ 32 + low.val % 2 ^ 32) / 2 ^ min b.val 32 % 2 ^ 32 ⦄ := by
+  unfold codegen.semantics.funnel
+  apply WP.spec_bind (joined_spec 32#u32 high low (by decide))
+  intro all hall
+  have h32u : (32#u32 : Std.U32).val = 32 := rfl
+  rw [h32u] at hall
+  apply WP.spec_bind (U64.ShiftLeft_IScalar_spec 1#u64 32#i32 (by decide) (by decide))
+  intro i ⟨hi, _⟩
+  have h1u : (1#u64 : Std.U64).val = 1 := rfl
+  have h32 : (32#i32 : Std.I32).toNat = 32 := rfl
+  have hi' : i.val = 2 ^ 32 := by
+    rw [hi, h1u, h32, Nat.one_shiftLeft]
+    exact Nat.mod_eq_of_lt (by simp only [U64.size, U64.numBits, UScalarTy.numBits]; norm_num)
+  have hnz : i.val ≠ 0 := by rw [hi']; positivity
+  apply WP.spec_bind (U64.rem_spec b hnz)
+  intro by1 hby1
+  have hby : by1.val = b.val := by rw [hby1, hi', Nat.mod_eq_of_lt hb]
+  have h32v : (32#u64 : Std.U64).val = 32 := rfl
+  have tail : ∀ by2 : Std.U64, by2.val = min b.val 32 →
+      (do
+        let i1 ← 1#u64 <<< by2
+        let i2 ← all / i1
+        i2 % i) ⦃ r => r.val = (high.val % 2 ^ 32 * 2 ^ 32 + low.val % 2 ^ 32) / 2 ^ min b.val 32 % 2 ^ 32 ⦄ := by
+    intro by2 hby2
+    have hle : by2.val ≤ 32 := by rw [hby2]; exact min_le_right _ _
+    apply WP.spec_bind (U64.ShiftLeft_spec 1#u64 by2 (by omega))
+    intro i1 ⟨hi1, _⟩
+    have hi1' : i1.val = 2 ^ by2.val := by
+      rw [hi1, h1u, Nat.one_shiftLeft]
+      have : (2 : Nat) ^ by2.val ≤ 2 ^ 32 := Nat.pow_le_pow_right (by norm_num) hle
+      exact Nat.mod_eq_of_lt (by simp only [U64.size, U64.numBits, UScalarTy.numBits]; omega)
+    have hnz1 : i1.val ≠ 0 := by rw [hi1']; positivity
+    obtain ⟨i2, hd, hi2⟩ := UScalar.div_spec all hnz1
+    rw [hd]
+    simp only [bind_ok]
+    apply WP.spec_mono (U64.rem_spec i2 hnz)
+    intro r hr
+    rw [hr, hi2, hall, hi1', hby2, hi']
+  split
+  · rename_i hgt
+    have hlt : 32 < b.val := by
+      have := (UScalar.lt_equiv _ _).mp hgt
+      rwa [h32v, hby] at this
+    simp only [bind_ok]
+    exact tail _ (by rw [h32v, min_eq_right hlt.le])
+  · rename_i hle
+    have hle' : b.val ≤ 32 := by
+      by_contra h
+      exact hle ((UScalar.lt_equiv _ _).mpr (by rw [h32v, hby]; omega))
+    simp only [bind_ok]
+    exact tail _ (by rw [hby, min_eq_left hle'])
+
+/-- `not(width, a)`: the complement of the last `width` bits of `a`. -/
+theorem not_spec (width : Std.U32) (a : Std.U64) (hw : IntWidth width.val) :
+    codegen.semantics.not width a ⦃ r => r.val = 2 ^ width.val - 1 - a.val % 2 ^ width.val ⦄ := by
+  unfold codegen.semantics.not
+  apply WP.spec_bind (low_spec width core.num.U64.MAX hw.le_64)
+  intro i hi
+  apply WP.spec_bind (low_spec width a hw.le_64)
+  intro i1 hi1
+  have hmax : (core.num.U64.MAX : Std.U64).val = 2 ^ 64 - 1 := rfl
+  have hall : (2 ^ 64 - 1) % 2 ^ width.val = 2 ^ width.val - 1 := by
+    rcases hw with h | h | h | h <;> rw [h] <;> norm_num
+  have hle : i1.val ≤ i.val := by
+    rw [hi, hi1, hmax, hall]
+    have := Nat.mod_lt a.val (show 0 < 2 ^ width.val by positivity)
+    omega
+  apply WP.spec_mono (UScalar.sub_spec hle)
+  intro r ⟨hr, _⟩
+  rw [hr, hi, hi1, hmax, hall]
+
+/-- `extended(width, a)`: the signed reading of the last `width` bits of `a` as a 64-bit word. -/
+theorem extended_spec (width : Std.U32) (a : Std.U64) (hw : IntWidth width.val) :
+    codegen.semantics.extended width a ⦃ r =>
+      (r.val : Int) = NV.PTX.Sem.toInt true width.val (UInt64.ofNat a.val) % 2 ^ 64 ⦄ := by
+  unfold codegen.semantics.extended
+  apply WP.spec_bind (number_spec true width a hw)
+  intro x hx
+  apply WP.spec_mono (wrapped_spec 64#u32 x (by decide))
+  intro r hr
+  rw [hr, hx]
+  rfl
+
 /-! ## The refinement -/
 
 open NV.PTX.Sem.Int in
@@ -1063,5 +1186,65 @@ theorem shr_refines (t : NV.PTX.Ty) (width : Std.U32) (a b : Std.U64) (hw : IntW
       norm_cast
     rw [← hsh] at hr
     exact_mod_cast hr.trans h.symm
+
+open NV.PTX.Sem in
+/-- `sext w y`'s word: the signed reading of `y`'s last `w` bits modulo `2 ^ 64`. -/
+theorem sext_toNat (w : Nat) (y : UInt64) : ((sext w y).toNat : Int) = toInt true w y % 2 ^ 64 := by
+  unfold toInt
+  simp only [↓reduceIte]
+  rw [← Int64.toInt_toBitVec, UInt64.toBitVec_toInt64, BitVec.toInt_eq_toNat_bmod, UInt64.toNat_toBitVec]
+  have h := Int.bmod_emod (x := ((sext w y).toNat : Int)) (m := 2 ^ 64)
+  rw [Nat.cast_pow, Nat.cast_ofNat] at h
+  rw [h, Int.emod_eq_of_lt (by positivity) (by exact_mod_cast (sext w y).toNat_lt)]
+
+open NV.PTX.Sem in
+/-- `extended` is nvgpu-lean's `sext` of every integer width of PTX: the sign extension conversions and moves take. -/
+theorem extended_refines (width : Std.U32) (a : Std.U64) (hw : IntWidth width.val) :
+    codegen.semantics.extended width a ⦃ r => UInt64.ofNat r.val = sext width.val (UInt64.ofNat a.val) ⦄ := by
+  apply WP.spec_mono (extended_spec width a hw)
+  intro r hr
+  apply UInt64.toNat_inj.mp
+  rw [toNat_ofNat_val]
+  exact_mod_cast hr.trans (sext_toNat _ _).symm
+
+open NV.PTX.Sem in
+/-- `not` is nvgpu-lean's `not` of an integer register of every width of PTX (`~~~a`, written to the register's
+width). -/
+theorem not_refines (width : Std.U32) (a : Std.U64) (hw : IntWidth width.val) :
+    codegen.semantics.not width a ⦃ r => UInt64.ofNat r.val = mask width.val (~~~UInt64.ofNat a.val) ⦄ := by
+  apply WP.spec_mono (not_spec width a hw)
+  intro r hr
+  apply UInt64.toNat_inj.mp
+  rw [toNat_ofNat_val, mask_toNat _ _ hw.le_64, UInt64.toNat_not, toNat_ofNat_val, hr]
+  have ha : a.val < 2 ^ 64 := by scalar_tac
+  simp only [UInt64.size]
+  rcases hw with h | h | h | h <;> rw [h] <;> omega
+
+/-- `select` is nvgpu-lean's `selp`: the first operand where the predicate's word is not zero, else the second. -/
+theorem select_refines (p : UInt64) (a b : Std.U64) :
+    codegen.semantics.select (p != 0) a b ⦃ r =>
+      UInt64.ofNat r.val = if p != 0 then UInt64.ofNat a.val else UInt64.ofNat b.val ⦄ := by
+  unfold codegen.semantics.select
+  split <;> simp_all
+
+open NV.PTX.Sem in
+/-- `funnel` is nvgpu-lean's `shf.r.clamp` of the two 32-bit registers (`low` the low word) for every amount a 32-bit
+register holds. -/
+theorem funnel_refines (low high b : Std.U64) (hb : b.val < 2 ^ 32) :
+    codegen.semantics.funnel low high b ⦃ r =>
+      UInt64.ofNat r.val = Int.shf false true (mask 32 (UInt64.ofNat low.val)) (mask 32 (UInt64.ofNat high.val))
+        (UInt64.ofNat b.val) ⦄ := by
+  apply WP.spec_mono (funnel_spec low high b hb)
+  intro r hr
+  apply UInt64.toNat_inj.mp
+  rw [toNat_ofNat_val]
+  unfold Int.shf
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  rw [mask_toNat _ _ (by norm_num), mask_toNat _ _ (by norm_num), toNat_ofNat_val, toNat_ofNat_val, toNat_ofNat_val,
+    show Nat.min b.val 32 = min b.val 32 from rfl]
+  have hl : low.val % 2 ^ 32 < 2 ^ 32 := Nat.mod_lt _ (by positivity)
+  rw [← Nat.shiftLeft_add_eq_or_of_lt hl, Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow, UInt64.toNat_and,
+    Nat.toUInt64_eq, UInt64.toNat_ofNat', show (0xFFFFFFFF : UInt64).toNat = 2 ^ 32 - 1 from rfl,
+    Nat.and_two_pow_sub_one_eq_mod, Nat.mod_mod_of_dvd _ (by norm_num : 2 ^ 32 ∣ 2 ^ 64), hr]
 
 end Rime.Ptx.Semantics
