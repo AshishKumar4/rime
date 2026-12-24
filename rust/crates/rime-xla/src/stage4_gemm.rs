@@ -2511,6 +2511,61 @@ mod tests {
     }
 
     #[test]
+    fn a_grouped_composite_of_blockwise_fp8_steps_binds_its_scales_on_hopper_and_blackwell() {
+        // Row 19717 through XLA: `rime.grouped_gmm` of E4M3 rows a table gathers (`[384]` of 512) by a bank's
+        // matrices from `first` (8 of 10), each 128-deep step scaled by its rows' (`[K / 128, M_src]`, operand 3)
+        // and its matrix's columns' (`[bank, K / 128, N]`, operand 4), the table operand 5, `first` operand 6;
+        // and `rime.grouped_tgmm`'s kernel gradient, its steps 128 rows (`[M / 128, N]`, `[M / 128, K]`).
+        let h100 = target(9, 0, true, 232_448, 132, 8);
+        let b300 = target(10, 3, true, 232_448, 148, 8);
+        for tgt in [h100, b300] {
+            let (_, gmm) = plan_and_compile(
+                COMPOSITE_GROUPED_GMM,
+                tgt,
+                vec![
+                    tensor(Dtype::F8E4M3Fn, &[512, 256], false),     // A [M_src, K]
+                    tensor(Dtype::F8E4M3Fn, &[10, 256, 256], false), // W, a bank [10, N, K]
+                    tensor(Dtype::S32, &[9], false),                 // offsets [G + 1]
+                    tensor(Dtype::F32, &[2, 512], false),            // sfa [K / 128, M_src]
+                    tensor(Dtype::F32, &[10, 2, 256], false),        // sfb [bank, K / 128, N]
+                    tensor(Dtype::S32, &[384], false),               // gather_indices [M_out]
+                    tensor(Dtype::S32, &[1], false),                 // first
+                ],
+                vec![tensor(Dtype::Bf16, &[384, 256], false)],
+                vec![
+                    ("scale_mode".into(), AttrValue::Str("step_scales".into())),
+                    ("gather_mode".into(), AttrValue::Str("gathered_rows".into())),
+                    ("output_dtype".into(), AttrValue::Str("bfloat16".into())),
+                    ("first".into(), AttrValue::Bool(true)),
+                ],
+                false,
+            );
+            for operand in 0..7 {
+                let bound = gmm.arg_bindings.contains(&KernelArgBinding::Operand(operand))
+                    || gmm.tma_descriptors.iter().any(|map| map.buffer_index == operand);
+                assert!(bound, "{tgt:?}: operand {operand} unbound in {:?}", gmm.arg_bindings);
+            }
+        }
+        let (_, tgmm) = plan_and_compile(
+            COMPOSITE_GROUPED_TGMM,
+            h100,
+            vec![
+                tensor(Dtype::F8E4M3Fn, &[1024, 128], false), // dY [M, N]
+                tensor(Dtype::F8E4M3Fn, &[1024, 256], false), // X [M, K]
+                tensor(Dtype::S32, &[5], false),              // offsets [G + 1]
+                tensor(Dtype::F32, &[8, 128], false),         // sfa [M / 128, N]
+                tensor(Dtype::F32, &[8, 256], false),         // sfb [M / 128, K]
+            ],
+            vec![tensor(Dtype::F32, &[4, 128, 256], false)],
+            vec![("scale_mode".into(), AttrValue::Str("step_scales".into()))],
+            false,
+        );
+        for operand in 3..5 {
+            assert!(tgmm.arg_bindings.contains(&KernelArgBinding::Operand(operand)), "tgmm operand {operand} unbound");
+        }
+    }
+
+    #[test]
     fn stage4_grouped_gmm_and_tgmm_roundtrip_with_gather_and_multi_split_sub_arg_dim() {
         let b300 = target(10, 3, true, 232_448, 148, 8);
 
