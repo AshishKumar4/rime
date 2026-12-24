@@ -7750,89 +7750,101 @@ mod tests {
             }
         }
 
-        //    And W packed as Dew's NvFp4 (natural order) times each matrix's E4M3 block scales, through Hopper's
-        //    wgmma staging and Blackwell's tcgen05 alike: each weight its code's value times its scale, bit for bit.
+        //    And W packed as Dew's NvFp4 (natural order) times each matrix's E4M3 block scales, as they are and owing
+        //    2^8 as Dew's decoded values do, through Hopper's wgmma staging and Blackwell's tcgen05 alike, a bank's
+        //    matrices and scales read from its second (`GroupedCall::first`): each row of A one depth's one, so each
+        //    output is a weight, its code's value times its scale, bit for bit, at every code and at E4M3's largest,
+        //    least and zero scales.
         {
             use crate::codegen::machine::launch::{e4m3fn_to_f32, f32_to_e4m3fn_satfinite};
-            let (nvfp4, program) = nvfp4_natural(true);
-            let codes: Vec<u8> = (0..(groups * n * k) as usize).map(|i| ((i * 5 + 1) % 16) as u8).collect();
+            let bank = groups + 1;
+            let code = |matrix: usize, c: usize, depth: usize| ((matrix * 5 + c * 3 + depth) % 16) as u8;
+            let codes: Vec<u8> = (0..(bank * n * k) as usize)
+                .map(|at| code(at / (n * k) as usize, at / k as usize % n as usize, at % k as usize))
+                .collect();
+            let scale_values = [0.5_f32, 0.75, 1.0, 448.0, 0.001_953_125, 6.0, 0.0, 0.3125];
             let block_scales: Vec<u8> =
-                (0..(groups * n * k / 16) as usize).map(|i| f32_to_e4m3fn_satfinite(0.5 + (i % 3) as f32 * 0.25)).collect();
-            for target_sm in [TargetSm::Sm90a, TargetSm::Sm100a] {
-                let mut facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
-                facts.multiprocessors = 2;
-                let kernel = emit_grouped_gmm_ptx_called(
-                    GroupedGemmSpec {
-                        target_sm,
-                        req: GemmPlanRequest {
-                            kind: GemmKernelKind::GroupedGmm,
-                            output_dtype: GemmOutputDType::F32,
-                            epilogue: GemmEpilogue::Plain,
-                            m: m_out,
-                            n,
-                            k,
-                            groups,
-                            uses_pdl: false,
-                            ..base
+                (0..(bank * n * k / 16) as usize).map(|i| f32_to_e4m3fn_satfinite(scale_values[(i * 3 + i / 7) % 8])).collect();
+            let depth_of = |r: usize| (r * 37 + 5) % k as usize;
+            let mut a = vec![0.0_f32; (m_out * k) as usize];
+            for r in 0..m_out as usize {
+                a[r * k as usize + depth_of(r)] = 1.0;
+            }
+            for by in [None, Some(1.0_f32 / 256.0)] {
+                let (nvfp4, program) = nvfp4_scaled(true, by);
+                for target_sm in [TargetSm::Sm90a, TargetSm::Sm100a] {
+                    let mut facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+                    facts.multiprocessors = 2;
+                    let kernel = emit_grouped_gmm_ptx_called(
+                        GroupedGemmSpec {
+                            target_sm,
+                            req: GemmPlanRequest {
+                                kind: GemmKernelKind::GroupedGmm,
+                                output_dtype: GemmOutputDType::F32,
+                                epilogue: GemmEpilogue::Plain,
+                                m: m_out,
+                                n,
+                                k,
+                                groups,
+                                uses_pdl: false,
+                                ..base
+                            },
+                            b_kn: false,
+                            epilogue_scales: GemmEpilogueScales::default(),
+                            input_tiled_scales: false,
+                            round_pre_act: false,
                         },
-                        b_kn: false,
-                        epilogue_scales: GemmEpilogueScales::default(),
-                        input_tiled_scales: false,
-                        round_pre_act: false,
-                    },
-                    facts,
-                    GroupedCall {
-                        hooks: Hooks { b: Some(Read { stored: Stored::Packed(nvfp4), program: &program }), ..Hooks::default() },
-                        ..GroupedCall::default()
-                    },
-                )
-                .unwrap();
-                let grid_x = match kernel.formal_abi.grid_rules[0] {
-                    GridDimRule::Fixed(count) => count,
-                    _ => 1,
-                };
-                let offsets: Vec<u8> = [0u32, 10, 24].iter().flat_map(|v| v.to_le_bytes()).collect();
-                let res = run_ptx_grid(
-                    &kernel.ptx_text,
-                    [grid_x, 1],
-                    kernel.threads_per_block,
-                    kernel.smem_bytes,
-                    &[
-                        ("p_a", ParamVal::Buf(0)),
-                        ("p_w", ParamVal::Buf(1)),
-                        ("p_offsets", ParamVal::Buf(2)),
-                        ("p_out", ParamVal::Buf(3)),
-                        ("p_groups", ParamVal::U32(groups)),
-                        ("p_n", ParamVal::U32(n)),
-                        ("p_k", ParamVal::U32(k)),
-                        ("p_m_src", ParamVal::U32(m_out)),
-                        ("p_m_out", ParamVal::U32(m_out)),
-                        ("p_hook_b0", ParamVal::Buf(4)),
-                    ],
-                    vec![
-                        bf16_bytes(&a),
-                        nvfp4_words(&codes),
-                        offsets,
-                        f32_bytes(&vec![999.0; (m_out * n) as usize]),
-                        block_scales.clone(),
-                    ],
-                );
-                let out = read_f32s(&res.buffers[3]);
-                for r in 0..m_out as usize {
-                    let g = usize::from(r >= 10);
-                    for c in 0..n as usize {
-                        let want: f64 = (0..k as usize)
-                            .map(|kk| {
-                                let at = (g * n as usize + c) * k as usize + kk;
-                                let weight = bf16_to_f32(f32_to_bf16(e2m1(codes[at]) * e4m3fn_to_f32(block_scales[at / 16])));
-                                f64::from(a[r * k as usize + kk]) * f64::from(weight)
-                            })
-                            .sum();
-                        let got = f64::from(out[r * n as usize + c]);
-                        assert!(
-                            (got - want).abs() <= 1e-3 * want.abs().max(1.0),
-                            "{target_sm:?} NvFp4 ({r}, {c}): {got} != {want}"
-                        );
+                        facts,
+                        GroupedCall {
+                            hooks: Hooks { b: Some(Read { stored: Stored::Packed(nvfp4), program: &program }), ..Hooks::default() },
+                            first: true,
+                            ..GroupedCall::default()
+                        },
+                    )
+                    .unwrap();
+                    let grid_x = match kernel.formal_abi.grid_rules[0] {
+                        GridDimRule::Fixed(count) => count,
+                        _ => 1,
+                    };
+                    let offsets: Vec<u8> = [0u32, 10, 24].iter().flat_map(|v| v.to_le_bytes()).collect();
+                    let res = run_ptx_grid(
+                        &kernel.ptx_text,
+                        [grid_x, 1],
+                        kernel.threads_per_block,
+                        kernel.smem_bytes,
+                        &[
+                            ("p_a", ParamVal::Buf(0)),
+                            ("p_w", ParamVal::Buf(1)),
+                            ("p_offsets", ParamVal::Buf(2)),
+                            ("p_out", ParamVal::Buf(3)),
+                            ("p_groups", ParamVal::U32(groups)),
+                            ("p_n", ParamVal::U32(n)),
+                            ("p_k", ParamVal::U32(k)),
+                            ("p_m_src", ParamVal::U32(m_out)),
+                            ("p_m_out", ParamVal::U32(m_out)),
+                            ("p_hook_b0", ParamVal::Buf(4)),
+                            ("p_first", ParamVal::Buf(5)),
+                            ("p_bank", ParamVal::U32(bank)),
+                        ],
+                        vec![
+                            bf16_bytes(&a),
+                            nvfp4_words(&codes),
+                            offsets,
+                            f32_bytes(&vec![999.0; (m_out * n) as usize]),
+                            block_scales.clone(),
+                            1_u32.to_le_bytes().to_vec(),
+                        ],
+                    );
+                    let out = read_f32s(&res.buffers[3]);
+                    for r in 0..m_out as usize {
+                        let (matrix, depth) = (1 + usize::from(r >= 10), depth_of(r));
+                        for c in 0..n as usize {
+                            let at = (matrix * n as usize + c) * k as usize + depth;
+                            let scale = e4m3fn_to_f32(block_scales[at / 16]) * by.unwrap_or(1.0);
+                            let want = bf16_to_f32(f32_to_bf16(e2m1(codes[at]) * scale));
+                            let got = out[r * n as usize + c];
+                            assert!(got == want, "{target_sm:?} NvFp4 by {by:?} ({r}, {c}): {got} != {want}");
+                        }
                     }
                 }
             }

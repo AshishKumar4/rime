@@ -696,7 +696,9 @@ fn build_gmm_abi_and_params(
         Hooked::of(read.program, Role::A).declare(&mut declared, extents)?;
     }
     if let Some(read) = hooks.b {
-        let extents = Extents { rows: Extent::of(1, w_n_dim), cols: Extent::of(0, 1), groups };
+        // Laid by the bank's matrices, as W is, from the first the call reads (`bank_group`).
+        let banked = DimConstraint::EqArgDim { arg: 1, dim: 0 };
+        let extents = Extents { rows: Extent::of(1, w_n_dim), cols: Extent::of(0, 1), groups: banked };
         Hooked::of(read.program, Role::B).declare(&mut declared, extents)?;
     }
     if first {
@@ -794,7 +796,7 @@ fn build_gmm_hopper(
     let mut staging =
         Staging::new(req.dtype, tile_k, "%r_K", spec.b_kn.then_some("%r_N"), stages, tx_bytes > 0, a_bytes + b_bytes);
     // Operands read through programs (`hooked::Read`): A's rows span `M_src`, W's its N, each by its group.
-    let (a_read, b_read) = staged_reads(hooks, ("%r_M_src", "%r_N"), Some("%r_g"), req.accurate);
+    let (a_read, b_read) = staged_reads(hooks, ("%r_M_src", "%r_N"), Some(("%r_g", gw)), req.accurate);
     if !plan.uses_tma {
         let rows = if has_gather {
             TileRowSource::Gathered {
@@ -1575,9 +1577,9 @@ fn build_gmm_mma_sync(
 ) -> PtxKernel {
     let (hooks, first) = (call.hooks, call.first);
     let hooked = hooks.epilogue();
-    // Operands read through programs (`hooked::Read`): A's rows span `M_src`, W's its N, by the group.
-    let (a_read, b_read) = staged_reads(hooks, ("%r_M_src", "%r_N"), Some("%r_g"), spec.req.accurate);
     let gw = bank_group(first);
+    // Operands read through programs (`hooked::Read`): A's rows span `M_src`, W's its N, by the group.
+    let (a_read, b_read) = staged_reads(hooks, ("%r_M_src", "%r_N"), Some(("%r_g", gw)), spec.req.accurate);
     let req = spec.req;
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let is_gated = req.epilogue.is_gated_packed();
