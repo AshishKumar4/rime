@@ -3257,39 +3257,40 @@ mod tests {
         assert_eq!(b300_2cta_compiled.launches[0].cluster_dims, [2, 1, 1]);
         assert!(b300_2cta_compiled.launches[0].shared_memory_bytes <= 131_072);
 
-        // Heads 72 wide (DiT-XL's), two CTAs a cluster, the tiles left to the picker: tiles of 80 columns, whose loads
-        // fill the 8 past each head, under heads 72 wide.
+        // Heads 88 wide, two CTAs a cluster, the tiles left to the picker: tiles of 96 columns, whose loads fill the 8 past
+        // each head, each CTA's half of the values' 48 a swizzled row. The picker sizes the tiles, not the heads.
         let b300 = target(10, 3, true, 232_448, 8);
-        let d72 = |laid: bool| -> (Vec<TensorDesc>, Vec<TensorDesc>) {
+        let d88 = |laid: bool| -> (Vec<TensorDesc>, Vec<TensorDesc>) {
             let rows = |width: u64, dtype: Dtype| tensor(dtype, &[2, 512, width], laid);
             (
-                vec![rows(72, Dtype::Bf16), rows(72, Dtype::Bf16), rows(72, Dtype::Bf16)],
-                vec![rows(72, Dtype::F32), tensor(Dtype::F32, &[2, 512], laid), tensor(Dtype::F32, &[2, 512], laid)],
+                vec![rows(88, Dtype::Bf16), rows(88, Dtype::Bf16), rows(88, Dtype::Bf16)],
+                vec![rows(88, Dtype::F32), tensor(Dtype::F32, &[2, 512], laid), tensor(Dtype::F32, &[2, 512], laid)],
             )
         };
-        let (operands, results) = d72(false);
-        let d72_req = RegionPlanRequest {
+        let (operands, results) = d88(false);
+        let d88_req = RegionPlanRequest {
             target: b300,
             operands,
             results,
             attrs: vec![
                 ("direction".into(), AttrValue::Str("forward".into())),
                 ("mask".into(), AttrValue::Str("causal".into())),
-                ("scale".into(), AttrValue::F64(0.1178511301977579)),
+                ("scale".into(), AttrValue::F64(0.10660035817780521)),
                 ("cluster_ctas".into(), AttrValue::I64(2)),
                 ("uses_cta_group_2".into(), AttrValue::Bool(true)),
             ],
             ..b300_2cta_req
         };
-        let PlanOutcome::Accepted(d72_plan) = plan_region(&d72_req).unwrap() else {
-            panic!("expected a 2-CTA forward of heads 72 wide accepted with tiles of its own picking");
+        let d88_plan = match plan_region(&d88_req).unwrap() {
+            PlanOutcome::Accepted(plan) => plan,
+            PlanOutcome::Declined(reason) => panic!("a 2-CTA forward of heads 88 wide declined: {reason}"),
         };
-        let Stage4FamilyPlan::Attention { head_dim: 72, value_dim: 72, .. } = Stage4FamilyPlan::decode(&d72_plan.backend_config).unwrap() else {
-            panic!("expected an attention plan of heads 72 wide");
+        let Stage4FamilyPlan::Attention { head_dim: 88, value_dim: 88, .. } = Stage4FamilyPlan::decode(&d88_plan.backend_config).unwrap() else {
+            panic!("expected an attention plan of heads 88 wide");
         };
-        let (operands, results) = d72(true);
-        let d72_compiled = compile_kernel(&CompileKernelRequest {
-            backend_config: d72_plan.backend_config,
+        let (operands, results) = d88(true);
+        let d88_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: d88_plan.backend_config,
             target: b300,
             operands,
             results,
@@ -3298,7 +3299,7 @@ mod tests {
             scratch_dir: None,
         })
         .unwrap();
-        assert_eq!(d72_compiled.launches[0].cluster_dims, [2, 1, 1]);
+        assert_eq!(d88_compiled.launches[0].cluster_dims, [2, 1, 1]);
     }
 
     #[test]
