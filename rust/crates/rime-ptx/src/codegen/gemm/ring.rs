@@ -224,6 +224,24 @@ pub(crate) struct Turns<'a> {
     pub full: [&'a str; 2],
 }
 
+/// A staged ring's raw slots (`Staging`), one beside each stage: `rows`' barriers complete once a slot's rows have
+/// come (the fetching lanes' copies and their notes), `moved`'s once the settling threads have moved them on, where
+/// the fetching lanes wait for that and not for the stage to be read (`Staging::waits_for_slots`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RawSlots<'a> {
+    pub rows: &'a str,
+    pub moved: Option<&'a str>,
+}
+
+/// What a staged ring's fetching lanes wait for before they overwrite a raw slot: its rows moved on, or, where TMA
+/// loads the stage's other operands beside them, the stage read, thread 0 then expecting the loads' `bytes` on the
+/// stage's full barrier and `load`ing the step there (given the step's index, the stage's base and the barrier's
+/// register).
+pub(crate) enum Fetched<L> {
+    Alone,
+    BesideTma { bytes: u32, load: L },
+}
+
 impl Turns<'_> {
     /// A consumer's slot phases at the start of its tiles: every slot at phase 0.
     pub(crate) fn start(body: &mut Vec<String>) {
@@ -381,6 +399,140 @@ impl WsRing<'_> {
         after(body, "%r_kidx");
         self.consume_tail(body);
         self.side(WsRole::Consumer(Consumed::Wgmma { copied }))
+    }
+
+    /// A staged ring's fetching lanes' walk of the K steps (loop `k_loop`, leaving to `done`; this ring the stages'):
+    /// each step waits until its raw slot is free (`raw.moved`'s barrier, or where TMA loads beside, this ring's
+    /// empty one) at the phase before the settling threads' (its first lap passes at once), has TMA's loads expected
+    /// and issued where `fetched` says, then `copy`s the step's rows into the raw slot (given the step's index and the
+    /// stage's base) and arrives on its rows barrier as the copies land, then once for the lanes' notes. `role` names
+    /// its labels (`L_<role>_SPIN_E`, `L_<role>_ISSUED`).
+    pub(crate) fn fetch_staged<L, C>(
+        &self,
+        body: &mut Vec<String>,
+        (role, k_loop, done): (&str, &str, &str),
+        raw: RawSlots<'_>,
+        fetched: Fetched<L>,
+        copy: C,
+    ) -> Ring
+    where
+        L: FnOnce(&mut Vec<String>, &str, &str, &str),
+        C: FnOnce(&mut Vec<String>, &str, &str),
+    {
+        if let Some(turns) = &self.turns {
+            turns.select(body, self.full);
+        }
+        let free = match &fetched {
+            Fetched::Alone => raw.moved.unwrap_or(self.empty),
+            Fetched::BesideTma { .. } => self.empty,
+        };
+        body.push("mov.u32 %r_kidx, 0;".into());
+        body.push(format!("{k_loop}:"));
+        body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
+        body.push(format!("@%p_kdone bra {done};"));
+        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+        body.push(format!("add.u32 %r_pbar, {free}, %r_boff;"));
+        body.push("xor.b32 %r_epar, %r_par, 1;".into());
+        body.push(format!("L_{role}_SPIN_E:"));
+        body.push(format!("{} %p_wait, [%r_pbar], %r_epar;", self.wait));
+        body.push(format!("@!%p_wait bra L_{role}_SPIN_E;"));
+        body.push(format!("mad.lo.u32 %r_psbase, %r_stage, {}, %r_smem;", self.stride));
+        let beside = match fetched {
+            Fetched::Alone => None,
+            Fetched::BesideTma { bytes, load } => {
+                body.push(format!("add.u32 %r_pbar, {}, %r_boff;", self.full));
+                body.push(format!("@!%p_t0 bra L_{role}_ISSUED;"));
+                body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_pbar], {bytes};"));
+                load(body, "%r_kidx", "%r_psbase", "%r_pbar");
+                body.push(format!("L_{role}_ISSUED:"));
+                Some(bytes)
+            }
+        };
+        copy(body, "%r_kidx", "%r_psbase");
+        body.push(format!("add.u32 %r_pbar, {}, %r_boff;", raw.rows));
+        body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_pbar];".into());
+        body.push(format!("{} [%r_pbar];", self.arrive));
+        self.step(body);
+        body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
+        body.push(format!("bra {k_loop};"));
+        self.side(WsRole::Fetch {
+            role: role.into(),
+            k_loop: k_loop.into(),
+            done: done.into(),
+            rows: raw.rows.into(),
+            free: free.into(),
+            beside,
+        })
+    }
+
+    /// A staged ring's settling threads' walk of the K steps (loop `k_loop`, leaving to `done`; this ring the
+    /// stages'): each step waits until its raw slot's rows have come, at its phase, and where the fetching lanes wait
+    /// for the rows to move on (`raw.moved`) and not for the stage to be read, until the stage has been, at the phase
+    /// before; fences the async proxy (the tensor cores read the stage last), has gathered rows copied right into the
+    /// stage where `copied` says (given the step's index and the stage's base), arriving as the copies land and once
+    /// for what the thread wrote itself, `settle`s the rows into the stage (given the step's index and the stage's
+    /// base), fences again (the tensor cores read them next), gives the raw slot back where it is waited for, and
+    /// every thread arrives on the stage's full barrier. `role` names its labels (`L_<role>_SPIN_R`, `L_<role>_SPIN_E`).
+    pub(crate) fn settle_staged<C, S>(
+        &self,
+        body: &mut Vec<String>,
+        (role, k_loop, done): (&str, &str, &str),
+        raw: RawSlots<'_>,
+        copied: Option<C>,
+        settle: S,
+    ) -> Ring
+    where
+        C: FnOnce(&mut Vec<String>, &str, &str),
+        S: FnOnce(&mut Vec<String>, &str, &str),
+    {
+        if let Some(turns) = &self.turns {
+            turns.select(body, self.full);
+        }
+        body.push("mov.u32 %r_kidx, 0;".into());
+        body.push(format!("{k_loop}:"));
+        body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
+        body.push(format!("@%p_kdone bra {done};"));
+        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+        body.push(format!("add.u32 %r_fbar, {}, %r_boff;", raw.rows));
+        body.push(format!("L_{role}_SPIN_R:"));
+        body.push(format!("{} %p_wait, [%r_fbar], %r_par;", self.wait));
+        body.push(format!("@!%p_wait bra L_{role}_SPIN_R;"));
+        if raw.moved.is_some() {
+            body.push(format!("add.u32 %r_pbar, {}, %r_boff;", self.empty));
+            body.push("xor.b32 %r_epar, %r_par, 1;".into());
+            body.push(format!("L_{role}_SPIN_E:"));
+            body.push(format!("{} %p_wait, [%r_pbar], %r_epar;", self.wait));
+            body.push(format!("@!%p_wait bra L_{role}_SPIN_E;"));
+        }
+        body.push("fence.proxy.async.shared::cta;".into());
+        body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {}, %r_smem;", self.stride));
+        let copies = copied.is_some();
+        if let Some(copy) = copied {
+            copy(body, "%r_kidx", "%r_sbase");
+            body.push(format!("add.u32 %r_fbar, {}, %r_boff;", self.full));
+            body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_fbar];".into());
+            body.push("fence.proxy.async.shared::cta;".into());
+            body.push(format!("{} [%r_fbar];", self.arrive));
+        }
+        settle(body, "%r_kidx", "%r_sbase");
+        body.push("fence.proxy.async.shared::cta;".into());
+        if let Some(moved) = raw.moved {
+            body.push(format!("add.u32 %r_pbar, {moved}, %r_boff;"));
+            body.push(format!("{} [%r_pbar];", self.arrive));
+        }
+        body.push(format!("add.u32 %r_fbar, {}, %r_boff;", self.full));
+        body.push(format!("{} [%r_fbar];", self.arrive));
+        self.step(body);
+        body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
+        body.push(format!("bra {k_loop};"));
+        self.side(WsRole::Settle {
+            role: role.into(),
+            k_loop: k_loop.into(),
+            done: done.into(),
+            rows: raw.rows.into(),
+            moved: raw.moved.map(Into::into),
+            copied: copies,
+        })
     }
 
     fn side(&self, role: WsRole) -> Ring {
