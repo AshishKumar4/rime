@@ -26,7 +26,8 @@ use crate::exchange::{Exchange, Kind, together};
 use crate::flat::{definition, flat, rename};
 use crate::frames::visit;
 use crate::options::Options;
-use crate::program::{Composite, Node, Op, Program};
+use crate::number::Element;
+use crate::program::{Composite, Literal, Node, Op, Program, Shape};
 use crate::sharding::{Grid, Sharding, Split, device, moved};
 use choose::{Again, Layout, Open};
 pub(crate) use choose::{SOME, Speeds, sent_at_start};
@@ -61,7 +62,7 @@ pub(crate) fn partition(
         }
         take_apart(&mut program, &places);
     }
-    let moved = one_order(&mut program)?;
+    let moved = one_order(&mut program);
     let mut grid = grid(&program)?;
     let speeds = Speeds::of(device);
     let open = Open { inputs: &|nth| options.inputs.has(nth), outputs: &|nth| options.outputs.has(nth) };
@@ -141,8 +142,10 @@ fn moved_places(places: &[Vec<u64>], (order, theirs): (&[u32], &[u32])) -> Vec<V
 /// Has all shardings of `program` be by axes of the numbers that the first mesh gives the devices. Where a mesh has
 /// them in an order that shares no axes with it, the same axes are taken of the first mesh's numbers, which only says
 /// where parts are: those of arguments and results are moved there and back as the program starts and ends
-/// ([`Moved`]). Devices by themselves are for the numbers of one mesh.
-fn one_order(program: &mut Program) -> Result<Moved, Error> {
+/// ([`Moved`]). What devices do by themselves over such a mesh is done by the device of each number in the first mesh,
+/// for the device of that number in its own, which it plays ([`play`]); outer ones first, as an inner one is then over
+/// the devices that play its own.
+fn one_order(program: &mut Program) -> Moved {
     // One that names no axes is for devices in any order.
     let mut orders = said(program).into_iter().filter(|sharding| sharding.axes().next().is_some()).map(|sharding| &sharding.devices);
     let nodes = program.bodies.iter().flat_map(|body| &body.nodes);
@@ -162,8 +165,7 @@ fn one_order(program: &mut Program) -> Result<Moved, Error> {
             None => Some(std::mem::replace(&mut sharding.devices, order.clone())),
         }
     };
-    // Each order with every device of its numbers, where a mesh in the devices' own order names none.
-    let every = |order: &[u32]| (0..u64::from(devices)).map(|number| device(order, number)).collect::<Vec<u32>>();
+    let every = |order: &[u32]| numbered(order, devices);
     let mut given = Moved { order: every(&order), params: Vec::new(), results: Vec::new() };
     let main = &mut program.functions[program.main];
     for (nth, param) in main.params.iter_mut().enumerate() {
@@ -172,19 +174,115 @@ fn one_order(program: &mut Program) -> Result<Moved, Error> {
     for (nth, result) in main.results.iter_mut().enumerate() {
         given.results.extend(result.as_mut().and_then(ordered).map(|theirs| (nth, every(&theirs))));
     }
-    let refused = || Error::unimplemented("devices by themselves over meshes that have the same devices in orders that share no axes");
-    for node in program.bodies.iter_mut().flat_map(|body| &mut body.nodes) {
-        match &mut node.op {
-            Op::Constrain(sharding) => drop(ordered(sharding)),
-            Op::Manual { inputs, outputs, manual, .. } => {
-                *manual = moved(manual, (&order_of(inputs, outputs), &order), devices).ok_or_else(refused)?;
-                let each = |sharding: &mut Sharding| sharding.in_order(&order, devices).map(|found| *sharding = found);
-                inputs.iter_mut().chain(outputs).try_for_each(|sharding| each(sharding).ok_or_else(refused))?;
+    let mut bodies = within(program, program.main().body);
+    let seen: BTreeSet<usize> = bodies.iter().copied().collect();
+    bodies.extend((0..program.bodies.len()).filter(|body| !seen.contains(body)));
+    for body in bodies {
+        for nth in 0..program.bodies[body].nodes.len() {
+            let mut played = None;
+            match &mut program.bodies[body].nodes[nth].op {
+                Op::Constrain(sharding) => drop(ordered(sharding)),
+                Op::Manual { body: inside, inputs, outputs, manual } => {
+                    let theirs = order_of(inputs, outputs);
+                    let found: Option<Vec<Sharding>> =
+                        inputs.iter().chain(outputs.iter()).map(|sharding| sharding.in_order(&order, devices)).collect();
+                    match moved(manual, (&theirs, &order), devices).zip(found) {
+                        Some((axes, found)) => {
+                            *manual = axes;
+                            inputs.iter_mut().chain(outputs.iter_mut()).zip(found).for_each(|(sharding, found)| *sharding = found);
+                        }
+                        // Its axes are of the numbers of the first mesh, whose device of each plays that of its own.
+                        None => {
+                            inputs.iter_mut().chain(outputs.iter_mut()).for_each(|sharding| sharding.devices.clone_from(&order));
+                            let mut plays = vec![0; devices as usize];
+                            every(&theirs).into_iter().zip(&given.order).for_each(|(theirs, ours)| plays[theirs as usize] = *ours);
+                            played = Some((*inside, plays));
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+            if let Some((inside, plays)) = played {
+                play(program, inside, &plays);
+            }
         }
     }
-    Ok(given)
+    given
+}
+
+/// The device of each number in `order` of `devices` devices, where a mesh in the devices' own order names none.
+fn numbered(order: &[u32], devices: u32) -> Vec<u32> {
+    (0..u64::from(devices)).map(|number| device(order, number)).collect()
+}
+
+/// `body`, then each body within it, each before those within it.
+fn within(program: &Program, body: usize) -> Vec<usize> {
+    let (mut found, mut open, mut seen) = (Vec::new(), vec![body], BTreeSet::new());
+    while let Some(body) = open.pop() {
+        if !seen.insert(body) {
+            continue;
+        }
+        found.push(body);
+        for node in &program.bodies[body].nodes {
+            open.extend(node.op.bodies());
+            if let Op::Composite(Composite { function, .. }) = node.op {
+                open.push(program.functions[function].body);
+            }
+        }
+    }
+    found
+}
+
+/// Has what devices do in `body`, and within it, be done by those that play them: `plays` has, by device, the one that
+/// does what it did. They exchange with each other's players and in their places in groups, are split as their mesh says
+/// of those, and the number of each is that of the one it plays.
+fn play(program: &mut Program, body: usize, plays: &[u32]) {
+    let devices = program.partitions;
+    let mut played = vec![0u32; plays.len()];
+    plays.iter().enumerate().for_each(|(device, player)| played[*player as usize] = device as u32);
+    let table: Vec<u8> = played.iter().flat_map(|device| device.to_le_bytes()).collect();
+    let player = |device: &mut u32| *device = plays[*device as usize];
+    for body in within(program, body) {
+        let mut nodes = Vec::with_capacity(program.bodies[body].nodes.len());
+        for mut node in std::mem::take(&mut program.bodies[body].nodes) {
+            match &mut node.op {
+                Op::Exchange(Exchange { kind, groups }) => {
+                    groups.iter_mut().flatten().for_each(player);
+                    if let Kind::Permute(pairs) = kind {
+                        pairs.iter_mut().for_each(|(from, to)| [from, to].into_iter().for_each(player));
+                    }
+                }
+                Op::Constrain(sharding) => {
+                    sharding.devices = numbered(&sharding.devices, devices);
+                    sharding.devices.iter_mut().for_each(player);
+                }
+                Op::Manual { inputs, outputs, .. } => {
+                    for sharding in inputs.iter_mut().chain(outputs.iter_mut()) {
+                        sharding.devices = numbered(&sharding.devices, devices);
+                        sharding.devices.iter_mut().for_each(player);
+                    }
+                }
+                // Looked up by its own number.
+                Op::PartitionId => {
+                    let mut value = |dims: Vec<u64>| {
+                        program.values.push(Shape { element: Element::U32, dims });
+                        program.values.len() - 1
+                    };
+                    let (numbers, own, one) = (value(vec![u64::from(devices)]), value(Vec::new()), value(vec![1]));
+                    let numbers_op = Op::Constant(Literal { bytes: table.clone(), splat: false });
+                    for (op, operands, result) in
+                        [(numbers_op, vec![], numbers), (Op::PartitionId, vec![], own), (Op::DynamicSlice, vec![numbers, own], one)]
+                    {
+                        nodes.push(Node { op, operands, results: vec![result], captures: Vec::new() });
+                    }
+                    node = Node { op: Op::Reshape, operands: vec![one], results: node.results, captures: Vec::new() };
+                }
+                _ => {}
+            }
+            nodes.push(node);
+        }
+        program.bodies[body].nodes = nodes;
+    }
 }
 
 /// The device of each number in the mesh that the shardings `inputs` and `outputs` are over, and so the axes along which
