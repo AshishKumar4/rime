@@ -28,7 +28,7 @@ use crate::kernel::{Kernel, Kernels, Plain};
 use crate::number::Element;
 use crate::options::Options;
 use crate::partition::{Local, Speeds, partition};
-use crate::program::{Node, Op, Program, Shape, Value};
+use crate::program::{Node, Op, Program, Shape, Space, Value};
 use crate::sharding::Split;
 
 /// What programs are compiled for.
@@ -107,9 +107,10 @@ pub enum Action {
     /// The one tensor it writes becomes all zeros.
     Zero,
     /// Each tensor it writes is what the device gets of the one it reads at that place, all of them as rows of elements:
-    /// parts of or for other devices lie one after the other. Beside it, what the elements of each pair are: a tensor may
-    /// be in the memory of another, of which it has the bytes and not the type.
-    Exchange(Exchange, Vec<Element>),
+    /// parts of or for other devices lie one after the other; or, of a ragged all-to-all, the rows of the first land in
+    /// the one it writes. Beside it, the shape of each tensor it reads as the program has it: a tensor may be in the
+    /// memory of another, of which it has the bytes and not the type or the dimensions.
+    Exchange(Exchange, Vec<Shape>),
     /// Steps taken in order, again and again. It reads and writes what they do, but for tensors of its `own`, which hold
     /// nothing from one turn to the next.
     Loop { until: Until, own: Vec<usize>, steps: Vec<Step> },
@@ -445,7 +446,7 @@ impl Placer<'_> {
             Doing::Loops(loops) => Action::Launch(self.kernel(Plain::Loops(*loops))?),
             Doing::Sort(sort) => Action::Launch(self.kernel(Plain::Sort(*sort))?),
             Doing::Exchange(what) | Doing::Agreed { what, .. } => {
-                let elements = reads.iter().map(|value| self.program.values[*value].element).collect();
+                let shapes = reads.iter().map(|value| self.program.values[*value].clone()).collect();
                 // It takes no tensor twice, and none that the caller gives.
                 for nth in 0..from.len() {
                     if self.is_given(from[nth]) || from[..nth].contains(&from[nth]) {
@@ -455,7 +456,7 @@ impl Placer<'_> {
                         from[nth] = own;
                     }
                 }
-                Action::Exchange(what, elements)
+                Action::Exchange(what, shapes)
             }
             Doing::Loop { turns, body } => {
                 return self.turns(turns, body, &to, steps);
@@ -573,12 +574,17 @@ impl Placer<'_> {
 
     /// `steps` with what they make long before it is needed held no longer than it takes, and made again for later uses where
     /// the program has more than `most` bytes on the device otherwise; and their plan.
-    fn held(&mut self, mut steps: Vec<Step>, most: Option<u64>) -> Result<(Vec<Step>, rime_graph::Program, Plan), Error> {
+    fn held(
+        &mut self,
+        mut steps: Vec<Step>,
+        most: Option<u64>,
+        hosted: &BTreeSet<usize>,
+    ) -> Result<(Vec<Step>, rime_graph::Program, Plan), Error> {
         let speeds = Speeds::of(self.device);
         let first = steps.clone();
         ahead::share(&mut steps, None, &self.tensors, &self.memory, &speeds);
         let (graph, plan) = self.plan(&steps)?;
-        if most.is_none_or(|most| footprint(&self.tensors, &self.memory, &plan) <= most) {
+        if most.is_none_or(|most| footprint(&self.tensors, &self.memory, &plan, hosted) <= most) {
             return Ok((steps, graph, plan));
         }
         let mut again = first;
@@ -595,16 +601,31 @@ impl Placer<'_> {
     }
 }
 
-/// The bytes that a program of `tensors` in `memory` has on a device by `plan`: its arguments and results, and the plan's.
-fn footprint(tensors: &[Tensor], memory: &[Memory], plan: &Plan) -> u64 {
-    let outside = tensors.iter().zip(memory).filter(|(_, memory)| matches!(memory, Memory::Elsewhere));
-    outside.map(|(tensor, _)| tensor.shape.bytes() as u64).sum::<u64>().saturating_add(plan.bytes)
+/// The bytes that a program of `tensors` in `memory` has of a device's memory by `plan`: its arguments and results but
+/// those `hosted` in the host's, and the plan's.
+fn footprint(tensors: &[Tensor], memory: &[Memory], plan: &Plan, hosted: &BTreeSet<usize>) -> u64 {
+    let outside = (tensors.iter().zip(memory).enumerate())
+        .filter(|(nth, (_, memory))| matches!(memory, Memory::Elsewhere) && !hosted.contains(nth));
+    outside.map(|(_, (tensor, _))| tensor.shape.bytes() as u64).sum::<u64>().saturating_add(plan.bytes)
+}
+
+/// The tensors of `program`'s arguments, `inputs`, and results, `outputs`, that are in the host's pinned memory.
+fn hosted(program: &Program, inputs: &[usize], outputs: &[usize]) -> BTreeSet<usize> {
+    let main = program.main();
+    let inputs = inputs.iter().zip(main.params.iter().map(|param| param.space));
+    let outputs = outputs.iter().zip(main.spaces.iter().copied());
+    inputs.chain(outputs).filter(|(_, space)| *space == Space::PinnedHost).map(|(tensor, _)| *tensor).collect()
 }
 
 impl Compiled {
-    /// The bytes it has on a device.
+    /// The bytes it has of a device's memory.
     pub(crate) fn bytes(&self) -> u64 {
-        footprint(&self.tensors, &self.graph.tensors, &self.plan)
+        footprint(&self.tensors, &self.graph.tensors, &self.plan, &self.hosted())
+    }
+
+    /// Its arguments' and results' tensors that are in the host's pinned memory, each once.
+    pub fn hosted(&self) -> BTreeSet<usize> {
+        hosted(&self.program, &self.inputs, &self.outputs)
     }
 }
 
@@ -639,13 +660,17 @@ fn place(
         // A result takes an argument's memory over where the caller allows it and that is right.
         let value = placer.is(main.results[nth]);
         let alias = program.main().params.iter().position(|param| param.alias == Some(nth));
-        let bytes = program.values[main.results[nth]].bytes();
-        let alias = alias.filter(|param| program.values[main.args[*param]].bytes() == bytes);
+        // Of as many bytes, in the memory the result is to be in.
+        let (bytes, space) = (program.values[main.results[nth]].bytes(), program.main().spaces[nth]);
+        let fits = |param: &usize| {
+            program.values[main.args[*param]].bytes() == bytes && program.main().params[*param].space == space
+        };
+        let alias = alias.filter(fits);
         // Where it names none, an argument that the caller lets go of for whichever result of as many bytes.
         let donors: Vec<usize> = (program.main().params.iter().enumerate())
             .filter(|(param, own)| own.donor && aliases[*param].is_none())
             .map(|(param, _)| param)
-            .filter(|param| program.values[main.args[*param]].bytes() == bytes)
+            .filter(fits)
             .collect();
         let mut takes = |param: &usize| {
             let goal = Goal { tensor: inputs[*param], old: Some(main.args[*param]) };
@@ -664,11 +689,11 @@ fn place(
             }
         });
     }
-    let outputs = goals.iter().map(|goal| goal.tensor).collect();
+    let outputs: Vec<usize> = goals.iter().map(|goal| goal.tensor).collect();
     let results = main.results.iter().map(|value| program.values[*value].clone()).collect();
     let steps = placer.steps(main, &goals)?;
     let (steps, graph, plan) = if target.device.is_some() {
-        placer.held(steps, target.memory)?
+        placer.held(steps, target.memory, &hosted(&program, &inputs, &outputs))?
     } else {
         let (graph, plan) = placer.plan(&steps)?;
         (steps, graph, plan)

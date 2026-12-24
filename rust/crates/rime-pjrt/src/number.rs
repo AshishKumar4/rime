@@ -141,6 +141,11 @@ impl Element {
         matches!(self.class(), Class::Signed | Class::Unsigned)
     }
 
+    /// Whether it is an integer with a sign.
+    pub const fn is_signed(self) -> bool {
+        matches!(self.class(), Class::Signed)
+    }
+
     /// The largest integer of its type.
     pub(crate) const fn most(self) -> Option<i128> {
         match self.class() {

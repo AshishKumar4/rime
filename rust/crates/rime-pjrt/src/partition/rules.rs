@@ -395,6 +395,16 @@ pub(super) fn rule(program: &Program, node: &Node) -> Rule {
                 to += usize::from(!folded);
             }
         }
+        // Rows move whole, where each device says, each with its other dimensions: those its rows, its output and its
+        // result may have split alike over other axes. Where rows start and how many there are is all of it.
+        Op::Exchange(Exchange { kind: Kind::RaggedAllToAll, .. }) => {
+            for (dim, size) in ins[0].dims.iter().enumerate().skip(1).filter(|(_, size)| splits(**size)) {
+                let factor = rule.factor(*size, Role::Each);
+                rule.operands[0][dim].push(factor);
+                rule.operands[1][dim].push(factor);
+                rule.results[0][dim].push(factor);
+            }
+        }
         // Devices that do this among each other have the same part along any other axis.
         Op::Exchange(Exchange { kind, .. }) => {
             for (nth, shape) in ins.iter().enumerate() {
@@ -403,6 +413,7 @@ pub(super) fn rule(program: &Program, node: &Node) -> Rule {
                         Kind::AllReduce(_) | Kind::Permute(_) => false,
                         Kind::AllGather { dim: along } | Kind::ReduceScatter { dim: along, .. } => *along == dim,
                         Kind::AllToAll { split, concat } => [*split, *concat].contains(&dim),
+                        Kind::RaggedAllToAll => true,
                     };
                     if !changed {
                         let factor = rule.factor(*size, Role::Each);

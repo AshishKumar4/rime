@@ -13,6 +13,7 @@ use crate::client::{Backend, Event, Held, Loaded, Memory, Run};
 use crate::compile::{Action, Compiled, Target};
 use crate::eval::{self, Bytes};
 use crate::exchange::{Peers, Room};
+use crate::program::Space;
 
 /// The host, as several devices.
 pub struct Host {
@@ -75,8 +76,11 @@ impl Backend for Host {
         Ok(None)
     }
 
-    fn allocate(&self, _: i64, bytes: usize) -> Result<Arc<dyn Memory>, Error> {
-        Ok(Arc::new(HostMemory(RwLock::new(eval::zeroed(bytes)?))))
+    /// The host's memory, whichever the device's is to be.
+    fn allocate(&self, _: i64, _: Space, bytes: usize) -> Result<Arc<dyn Memory>, Error> {
+        // Its devices' memory is the host's.
+        let held = eval::zeroed(bytes).map_err(|_| Error::exhausted(format!("no memory for {bytes} bytes of a device's")))?;
+        Ok(Arc::new(HostMemory(RwLock::new(held))))
     }
 
     fn load(&self, compiled: Arc<Compiled>, devices: &[i64]) -> Result<Arc<dyn Loaded>, Error> {
