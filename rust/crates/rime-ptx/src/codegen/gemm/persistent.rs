@@ -31,7 +31,7 @@ use crate::codegen::gemm::plan::{
     GemmPlanError, GemmPlanRequest, GemmScaleMode, copy_bytes, derive_gemm_tma_box_mn,
 };
 use crate::codegen::gemm::ring::{
-    Arrival, WsRing, build_ws_tcgen05_dense_kernel, emit_pipelined_mma_sync_k_loop,
+    Arrival, Turns, WsRing, build_ws_tcgen05_dense_kernel, emit_pipelined_mma_sync_k_loop,
 };
 use crate::codegen::sync_check::Ring;
 use crate::codegen::gemm::staging::{
@@ -787,10 +787,16 @@ fn build_stage4_hopper_wgmma(
     }
     let out_tile_n = if is_swiglu { plan.tile_n / 2 } else { plan.tile_n };
     // The ring the producers fill and the consumers drain, each side's walk the engine's (`WsRing`) but a staged
-    // producer's, whose rows come by barriers of their own (`Staging`), and the ping-pong consumers', each of which
-    // keeps its slots' phases apart: a kernel with neither is checked against the engine's templates (`sync_check`).
-    // A tile's slots fill on its owner's full barriers (`%r_fb_sel`, the one set but in ping-pong).
-    let ring = WsRing::acquiring(stages, stage_stride, "%r_fb_sel", "%r_empty_bars");
+    // producer's, whose rows come by barriers of their own (`Staging`): a kernel without one is checked against the
+    // engine's templates (`sync_check`). Ping-pong consumers take the tiles in turns, the producer's tile `piter`
+    // warpgroup `piter % 2`'s, each tile's slots filling on its warpgroup's full barriers (`%r_fb_sel`).
+    let full = if plan.pingpong { "%r_fb_sel" } else { "%r_full_bars" };
+    let ring = WsRing::acquiring(stages, stage_stride, full, "%r_empty_bars");
+    // A side's view of the ring, its turn counted in `counter` where it takes turns.
+    let side = |counter| {
+        if plan.pingpong { ring.taking_turns(Turns { counter, full: ["%r_full_bars", "%r_full_bars1"] }) } else { ring }
+    };
+    let producer_ring = side("%r_piter");
     let staged = !staging.is_empty();
     let mut rings: Vec<Ring> = Vec::new();
     // Goes through every tile of this CTA, `steps` printing each tile's walk of its K steps, which leaves to
@@ -825,13 +831,6 @@ fn build_stage4_hopper_wgmma(
         }
         body.push(format!("mul.lo.u32 %r_arow, %r_mt, {};", plan.tile_m));
         body.push(format!("mul.lo.u32 %r_bcol, %r_nt, {out_tile_n};"));
-        if plan.pingpong {
-            body.push("and.b32 %r_owner, %r_piter, 1;".into());
-            body.push("setp.eq.u32 %p_cwg1, %r_owner, 1;".into());
-            body.push("selp.u32 %r_fb_sel, %r_full_bars1, %r_full_bars, %p_cwg1;".into());
-        } else {
-            body.push("mov.u32 %r_fb_sel, %r_full_bars;".into());
-        }
         steps(body);
         body.push(format!("L_{p}_NEXT_TILE:"));
         if plan.persistent {
@@ -850,12 +849,15 @@ fn build_stage4_hopper_wgmma(
         body.push("mov.u32 %r_total_k, 0;".into());
     };
     let staged_steps = |body: &mut Vec<String>, p: &str, rows_come: bool, load: &dyn Fn(&mut Vec<String>)| {
+        if let Some(turns) = &producer_ring.turns {
+            turns.select(body, producer_ring.full);
+        }
         body.push("mov.u32 %r_kidx, 0;".into());
         body.push(format!("L_{p}_K:"));
         body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
         body.push(format!("@%p_kdone bra L_{p}_NEXT_TILE;"));
         body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-        body.push("add.u32 %r_fbar, %r_fb_sel, %r_boff;".into());
+        body.push(format!("add.u32 %r_fbar, {}, %r_boff;", producer_ring.full));
         if rows_come {
             staging.emit_await(body, "%r_epar", "%r_empty_bars", "cta");
         } else {
@@ -939,7 +941,7 @@ fn build_stage4_hopper_wgmma(
     } else {
         // Unstaged, TMA loads A and B (staging takes either otherwise), so there are transactions to expect.
         walk(&mut body, "PROD", &WsRing::start, &mut |body: &mut Vec<String>| {
-            rings.push(ring.produce(body, ("PROD", "L_PROD_K", "L_PROD_NEXT_TILE"), Arrival::Transactions(tx_bytes), load_tma));
+            rings.push(producer_ring.produce(body, ("PROD", "L_PROD_K", "L_PROD_NEXT_TILE"), Arrival::Transactions(tx_bytes), load_tma));
         });
     }
     body.push("L_PROD_EXIT:".into());
@@ -952,14 +954,11 @@ fn build_stage4_hopper_wgmma(
     body.push(format!("setmaxnreg.inc.sync.aligned.u32 {cons_inc_regs};"));
     body.push("sub.u32 %r_cwg, %r_wg, 1;".into());
     body.push(format!("mul.lo.u32 %r_cwg_a, %r_cwg, {cwg_a_stride_bytes};"));
-    body.push("setp.eq.u32 %p_cwg1, %r_cwg, 1;".into());
     if plan.pingpong {
-        body.push("selp.u32 %r_fb_sel, %r_full_bars1, %r_full_bars, %p_cwg1;".into());
-        body.push("mov.u32 %r_fpar_mask, 0;".into());
+        Turns::start(&mut body);
         body.push("mov.u32 %r_citer, %r_cwg;".into());
         body.push(format!("mad.lo.u32 %r_tile_idx, %r_cwg, {}, %r_cx;", plan.active_ctas));
     } else {
-        body.push("mov.u32 %r_fb_sel, %r_full_bars;".into());
         WsRing::start(&mut body);
         if plan.persistent {
             body.push("mov.u32 %r_tile_idx, %r_cx;".into());
@@ -983,10 +982,6 @@ fn build_stage4_hopper_wgmma(
     } else {
         body.push("mov.u32 %r_mt, %r_cy;".into());
         body.push("mov.u32 %r_nt, %r_cx;".into());
-    }
-    if plan.pingpong {
-        body.push("mul.lo.u32 %r_stage, %r_citer, %r_kt;".into());
-        body.push(format!("rem.u32 %r_stage, %r_stage, {stages};"));
     }
     for fi in 0..n_acc_regs {
         body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
@@ -1100,40 +1095,8 @@ fn build_stage4_hopper_wgmma(
             }
         }
     };
-    if plan.pingpong {
-        // Ping-pong: each warpgroup takes every other tile, so it keeps each slot's phase on its own (`%r_fpar_mask`)
-        // and starts a tile's walk at the slot of its first step.
-        body.push("mov.u32 %r_kidx, 0;".into());
-        body.push("L_CONS_K:".into());
-        body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
-        body.push("@%p_kdone bra L_CONS_EPILOGUE;".into());
-        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-        body.push("add.u32 %r_fbar, %r_fb_sel, %r_boff;".into());
-        body.push("add.u32 %r_ebar, %r_empty_bars, %r_boff;".into());
-        body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
-        body.push("shr.u32 %r_fpar, %r_fpar_mask, %r_stage;".into());
-        body.push("and.b32 %r_fpar, %r_fpar, 1;".into());
-        body.push("L_SPIN_FULL:".into());
-        body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_fbar], %r_fpar;".into());
-        body.push("@!%p_wait bra L_SPIN_FULL;".into());
-        body.push("mov.u32 %r_bit, 1;".into());
-        body.push("shl.b32 %r_bit, %r_bit, %r_stage;".into());
-        body.push("xor.b32 %r_fpar_mask, %r_fpar_mask, %r_bit;".into());
-        body.push("wgmma.fence.sync.aligned;".into());
-        multiply(&mut body, "%r_kidx", "%r_sbase");
-        body.push("wgmma.commit_group.sync.aligned;".into());
-        body.push("wgmma.wait_group.sync.aligned 0;".into());
-        body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_ebar];".into());
-        promote(&mut body, "%r_kidx");
-        body.push("add.u32 %r_stage, %r_stage, 1;".into());
-        body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
-        body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
-        body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
-        body.push("bra L_CONS_K;".into());
-        body.push("L_CONS_EPILOGUE:".into());
-    } else {
-        rings.push(ring.consume_wgmma(&mut body, false, multiply, promote));
-    }
+    // Ping-pong: each warpgroup takes every other tile, its turn `%r_citer`.
+    rings.push(side("%r_citer").consume_wgmma(&mut body, false, multiply, promote));
     if has_step_scales {
         for fi in 0..n_acc_regs {
             body.push(format!("mov.f32 %f{fi}, %f_s{fi};"));
@@ -1340,7 +1303,7 @@ fn build_stage4_hopper_wgmma(
             PtxType::Pred,
             &[
                 "%p_t0", "%p_prod", "%p_tdone", "%p_kdone", "%p_pre", "%p_wait", "%p_wrap",
-                "%p_not_pre", "%p_flip", "%p_cwg1", "%p_m_ok", "%p_r0_ok", "%p_r1_ok", "%p_col_ok",
+                "%p_not_pre", "%p_flip", "%p_owner", "%p_m_ok", "%p_r0_ok", "%p_r1_ok", "%p_col_ok",
                 "%p_store", "%p_ps0", "%p_sig_zero", "%p_qfin", "%p_qgt8", "%p_qpos",
             ],
         ),
@@ -1353,7 +1316,7 @@ fn build_stage4_hopper_wgmma(
                 "%r_M", "%r_N", "%r_K", "%r_ldo", "%r_tm", "%r_tn", "%r_kt", "%r_total_tiles",
                 "%r_tid", "%r_wg", "%r_cwg", "%r_cwg_a", "%r_cx", "%r_cy", "%r_smem",
                 "%r_full_bars", "%r_empty_bars", "%r_full_bars1", "%r_fb_sel", "%r_stage",
-                "%r_par", "%r_epar", "%r_pbar", "%r_psbase", "%r_fpar", "%r_fpar_mask", "%r_bit", "%r_total_k",
+                "%r_par", "%r_epar", "%r_pbar", "%r_psbase", "%r_fpar_mask", "%r_bit", "%r_total_k",
                 "%r_piter",
                 "%r_citer", "%r_owner", "%r_tile_idx", "%r_mt", "%r_nt", "%r_arow", "%r_bcol",
                 "%r_bcol_u", "%r_kidx", "%r_boff", "%r_fbar", "%r_ebar", "%r_sbase", "%r_bbase",
@@ -1401,9 +1364,8 @@ fn build_stage4_hopper_wgmma(
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,
-        // Staged rows come by barriers of their own, and ping-pong consumers keep their slots' phases apart, which no
-        // template of the engine prints yet.
-        body: if staged || plan.pingpong { body.into() } else { crate::codegen::sync_check::checked(body, &rings) },
+        // Staged rows come by barriers of their own, which no template of the engine prints yet.
+        body: if staged { body.into() } else { crate::codegen::sync_check::checked(body, &rings) },
     }
 }
 
@@ -1883,14 +1845,7 @@ fn build_stage4_mma_sync(
 
 
     // `sm_120a`'s ring: warp 4's TMA producer beside the multiplying warpgroup.
-    let ws_ring = WsRing {
-        stages,
-        stride: stage_stride,
-        full: "%r_bars",
-        empty: "%r_ebars",
-        wait: "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64",
-        arrive: "mbarrier.arrive.release.cta.shared::cta.b64 _,",
-    };
+    let ws_ring = WsRing::acquiring(stages, stage_stride, "%r_bars", "%r_ebars");
     if uses_tma {
         rings.push(ws_ring.consume(&mut body, true, emit_compute_stage));
     } else {
