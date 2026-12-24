@@ -796,6 +796,19 @@ ptxas: &Path, version: Version) -> Report {
                 2,
             ),
             (
+                "decode_e5m2_token",
+                AttentionSurface {
+                    cache: Some(KeyCache {
+                        pages: None,
+                        sources: false,
+                        partials: true,
+                        codes: Some(Codes { kind: CodeKind::E5m2, scales: CodeScales::Token }),
+                    }),
+                    ..decoding
+                },
+                2,
+            ),
+            (
                 "decode_s8_pages1_in_key",
                 AttentionSurface {
                     cache: Some(KeyCache {

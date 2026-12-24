@@ -1199,8 +1199,11 @@ fn decoding_reads_every_cache_on_the_forward() {
         values_in_key: false,
         codes: None,
     };
-    let (s8_token, e4m3_blocks) =
-        (Codes { kind: CodeKind::S8, scales: CodeScales::Token }, Codes { kind: CodeKind::E4m3, scales: CodeScales::Block32 });
+    let (s8_token, e4m3_blocks, e5m2_token) = (
+        Codes { kind: CodeKind::S8, scales: CodeScales::Token },
+        Codes { kind: CodeKind::E4m3, scales: CodeScales::Block32 },
+        Codes { kind: CodeKind::E5m2, scales: CodeScales::Token },
+    );
     let cases = [
         Case { what: "own rows", causal: true, ..base },
         Case {
@@ -1225,9 +1228,11 @@ fn decoding_reads_every_cache_on_the_forward() {
         Case { what: "pages of 16, split", queries: 2, pages: Some(Pages { size: 16, head_major: false }), kv_lens: [100, 192], causal: true, splits: 2, ..base },
         Case { what: "pages of 1", pages: Some(Pages { size: 1, head_major: true }), kv_lens: [37, 190], values_in_key: true, ..base },
         // Caches of codes: `int8` pages of 16 with each token's scales and sinks; `e4m3` own rows with scales of each 32
-        // columns, split; `int8` pages of one key holding the values.
+        // columns, split; `e5m2` token-major pages of 64 with each token's scales; `int8` pages of one key holding the
+        // values.
         Case { what: "int8 pages of 16", pages: Some(Pages { size: 16, head_major: true }), sinks: Some(Sinks::Head), codes: Some(s8_token), ..base },
         Case { what: "e4m3 rows by blocks, split", queries: 2, causal: true, splits: 2, codes: Some(e4m3_blocks), ..base },
+        Case { what: "e5m2 pages of 64 by tokens", pages: Some(Pages { size: 64, head_major: false }), codes: Some(e5m2_token), ..base },
         Case {
             what: "int8 pages of 1 in the keys",
             pages: Some(Pages { size: 1, head_major: true }),
@@ -1261,6 +1266,8 @@ fn decoding_reads_every_cache_on_the_forward() {
                     CodeKind::S8 => ((i * 29 + seed) % 255) as u8,
                     // Every finite `e4m3` but NaN's two.
                     CodeKind::E4m3 => ((i * 31 + seed) % 126) as u8 | if (i + seed).is_multiple_of(3) { 0x80 } else { 0 },
+                    // `e5m2`s of exponents up to 18 (to 14), subnormals among them.
+                    CodeKind::E5m2 => ((i * 37 + seed) % 76) as u8 | if (i + seed).is_multiple_of(3) { 0x80 } else { 0 },
                 })
                 .collect();
             let per = match codes.scales {
@@ -1280,6 +1287,7 @@ fn decoding_reads_every_cache_on_the_forward() {
                     let code = match codes.kind {
                         CodeKind::S8 => f64::from(byte as i8),
                         CodeKind::E4m3 => e4m3_value(byte),
+                        CodeKind::E5m2 => e5m2_value(byte),
                     };
                     let scale = f64::from(scales[i / width * per + i % width / (width / per)]);
                     bf16(f64::from((code * scale) as f32)) as f32
@@ -1387,7 +1395,11 @@ fn decoding_reads_every_cache_on_the_forward() {
         match &k_coded {
             None => args.push(upload(&gpu, &mut stream, &sizes(&k_dims), &k_laid)),
             Some(coded) => {
-                let code_dtype = if case.codes.is_some_and(|codes| codes.kind == CodeKind::E4m3) { BufferDType::F8E4M3Fn } else { BufferDType::U8 };
+                let code_dtype = match case.codes.map(|codes| codes.kind) {
+                    Some(CodeKind::E4m3) => BufferDType::F8E4M3Fn,
+                    Some(CodeKind::E5m2) => BufferDType::F8E5M2,
+                    _ => BufferDType::U8,
+                };
                 let head_major = case.pages.is_some_and(|pages| pages.head_major);
                 let (k_bytes, k_dims, _) = laid_pool(case, &coded.0, d, &|len| vec![0u8; len], head_major);
                 args.push(gpu.from_host(&mut stream, code_dtype, &sizes(&k_dims), &k_bytes).unwrap());
@@ -1552,6 +1564,13 @@ fn e4m3_value(byte: u8) -> f64 {
     let sign = if byte & 0x80 != 0 { -1.0 } else { 1.0 };
     let (exponent, mantissa) = (i32::from((byte >> 3) & 15), f64::from(byte & 7));
     sign * if exponent == 0 { mantissa / 8.0 * 2f64.powi(-6) } else { (1.0 + mantissa / 8.0) * 2f64.powi(exponent - 7) }
+}
+
+/// The value of an `e5m2` code (finite: no exponent of all ones).
+fn e5m2_value(byte: u8) -> f64 {
+    let sign = if byte & 0x80 != 0 { -1.0 } else { 1.0 };
+    let (exponent, mantissa) = (i32::from((byte >> 2) & 31), f64::from(byte & 3));
+    sign * if exponent == 0 { mantissa / 4.0 * 2f64.powi(-14) } else { (1.0 + mantissa / 4.0) * 2f64.powi(exponent - 15) }
 }
 
 /// What of each of `sums` its rounding to `f32` loses: the tail a forward keeps beside its LSE.

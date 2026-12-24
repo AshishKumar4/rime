@@ -816,11 +816,12 @@ fn build_attention_formal_abi(
     let in_mask = mma_dtype_mask(spec.dtype);
     let f32_mask = dtype_bit(BufferDType::F32);
     let i32_mask = dtype_bit(BufferDType::S32) | dtype_bit(BufferDType::U32);
-    // A cache of codes holds its keys and values as bytes: an `int8`'s on the wire's `u8`, or `e4m3`s.
+    // A cache of codes holds its keys and values as bytes: an `int8`'s on the wire's `u8`, `e4m3`s or `e5m2`s.
     let codes = surface.codes();
     let kv_mask = match codes.map(|codes| codes.kind) {
         Some(CodeKind::S8) => dtype_bit(BufferDType::U8),
         Some(CodeKind::E4m3) => dtype_bit(BufferDType::F8E4M3Fn),
+        Some(CodeKind::E5m2) => dtype_bit(BufferDType::F8E5M2),
         None => in_mask,
     };
     // `emit_attention_ptx_with_facts` holds both at least 1 and, where any operand reads batch rows, the heads whole

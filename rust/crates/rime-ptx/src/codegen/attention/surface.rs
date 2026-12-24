@@ -76,12 +76,13 @@ pub struct Codes {
     pub scales: CodeScales,
 }
 
-/// What a code is: a byte of an `int8` (on the wire, `u8`), or an `e4m3` (`f8e4m3fn`). Both are exact in `bf16` and
-/// `f16`.
+/// What a code is: a byte of an `int8` (on the wire, `u8`), an `e4m3` (`f8e4m3fn`) or an `e5m2` (`f8e5m2`, the high byte
+/// of its `f16`). Each is exact in `bf16` and `f16`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CodeKind {
     S8,
     E4m3,
+    E5m2,
 }
 
 /// A code's scale: `f32` of its token (`Token`, its key's or value's every column alike), or an `e8m0` exponent byte of

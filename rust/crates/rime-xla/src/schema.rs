@@ -505,7 +505,7 @@ macro_rules! decode_attrs {
             opt_u32("requested_block_kv", 0),
             opt_u32("value_dim", 0),
             opt_str("values", "value", &["value", "key"]),
-            opt_str_none("codes", &["s8", "e4m3"]),
+            opt_str_none("codes", &["s8", "e4m3", "e5m2"]),
             opt_str_none("kv_scales", &["token", "block32"]),
             opt_str("layout", "bhsd", &["bhsd", "bshd"]),
             opt_u32("heads", 0),
