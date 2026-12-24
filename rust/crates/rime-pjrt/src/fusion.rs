@@ -30,7 +30,10 @@ pub(crate) fn recognize(program: &mut Program, device: &DeviceTarget) -> Result<
         if plan.replacements.is_empty() {
             continue;
         }
-        let spliced: Vec<Splice> = plan.replacements.iter().map(|found| read.splice(program, found)).collect::<Result<_, _>>()?;
+        let mut spliced = Vec::with_capacity(plan.replacements.len());
+        for found in &plan.replacements {
+            spliced.extend(read.splice(program, found)?);
+        }
         let removed: HashSet<usize> = spliced.iter().flat_map(|splice| splice.removed.iter().copied()).collect();
         let mut at: HashMap<usize, Vec<Node>> = spliced.into_iter().map(|splice| (splice.at, splice.nodes)).collect();
         let old = std::mem::take(&mut program.bodies[body].nodes);
@@ -41,7 +44,7 @@ pub(crate) fn recognize(program: &mut Program, device: &DeviceTarget) -> Result<
             }
             nodes.extend(at.remove(&nth).into_iter().flatten());
         }
-        program.bodies[body].nodes = in_order(&program.bodies[body].args, nodes);
+        program.bodies[body].nodes = in_order(&program.bodies[body].args, nodes)?;
     }
     Ok(())
 }
@@ -55,7 +58,8 @@ fn running(program: &Program) -> Vec<usize> {
         let mut more = Vec::new();
         for node in &program.bodies[found[next]].nodes {
             match &node.op {
-                Op::While { body, .. } | Op::Manual { body, .. } => more.push(*body),
+                Op::While { condition, body } => more.extend([*condition, *body]),
+                Op::Manual { body, .. } => more.push(*body),
                 Op::Case { bodies } => more.extend(bodies),
                 Op::Call { function } => more.push(program.functions[*function].body),
                 _ => {}
@@ -137,7 +141,7 @@ impl Read {
 
     /// `found` as the body takes it: its composite in place of the nodes it removes, its operands and results reshaped
     /// where the composite has them otherwise, and its definition those nodes, each result it has of no value zeros.
-    fn splice(&self, program: &mut Program, found: &Replacement) -> Result<Splice, Error> {
+    fn splice(&self, program: &mut Program, found: &Replacement) -> Result<Option<Splice>, Error> {
         let broken = |why: &str| Error::internal(format!("Rime's recognition of {}: {why}", found.composite_name));
         let removed: Option<Vec<usize>> = found.replaced_nodes.iter().map(|node| self.nodes[node.0 as usize]).collect();
         let mut removed = removed.ok_or_else(|| broken("it replaces a value from around the body"))?;
@@ -159,10 +163,55 @@ impl Read {
                 operands.push(reshaped);
             }
         }
-        // Its definition is the nodes it removes, which read the values around them as they did, each value they make
-        // another of its own.
-        let mut inside: Vec<Node> = removed.iter().map(|nth| program.bodies[self.body].nodes[*nth].clone()).collect();
+        // Its definition reads its operands as its arguments, and makes again of them what else the nodes it removes
+        // read around them: constants, and what a prologue they share with others computes. Where something they read
+        // is made of nothing it has, it has no definition of its own, and the nodes stay as they are.
+        let body = &program.bodies[self.body];
+        let maker: HashMap<Value, usize> = body.nodes.iter().enumerate()
+            .flat_map(|(nth, node)| node.results.iter().map(move |value| (*value, nth))).collect();
+        let bound: HashSet<Value> = found.operands.iter().filter_map(|slot| slot.value).map(|id| self.values[id.0 as usize]).collect();
+        let mut taken: HashSet<usize> = removed.iter().copied().collect();
+        let mut left: Vec<Value> = removed.iter().flat_map(|nth| body.nodes[*nth].operands.iter().chain(&body.nodes[*nth].captures)).copied().collect();
+        while let Some(value) = left.pop() {
+            if bound.contains(&value) {
+                continue;
+            }
+            let Some(&nth) = maker.get(&value) else {
+                return Ok(None);
+            };
+            if taken.contains(&nth) {
+                continue;
+            }
+            if !node_alone(&body.nodes[nth]) {
+                return Ok(None);
+            }
+            taken.insert(nth);
+            left.extend(body.nodes[nth].operands.iter().copied());
+        }
+        let mut order: Vec<usize> = taken.into_iter().collect();
+        order.sort_unstable();
+        let mut inside: Vec<Node> = order.iter().map(|nth| body.nodes[*nth].clone()).collect();
+        // Each operand read as its argument, reshaped back where the composite has it otherwise.
         let mut own: HashMap<Value, Value> = HashMap::new();
+        let mut prelude = Vec::new();
+        let mut args = Vec::with_capacity(operands.len());
+        for (slot, operand) in found.operands.iter().zip(&operands) {
+            let shape = program.values[*operand].clone();
+            let arg = fresh(program, shape);
+            args.push(arg);
+            let value = self.values[slot.value.ok_or_else(|| broken("an operand of no value"))?.0 as usize];
+            if own.contains_key(&value) {
+                continue;
+            }
+            if value == *operand {
+                own.insert(value, arg);
+            } else {
+                let shape = program.values[value].clone();
+                let back = fresh(program, shape);
+                prelude.push(node(Op::Reshape, vec![arg], vec![back]));
+                own.insert(value, back);
+            }
+        }
         for value in inside.iter_mut().flat_map(|node| node.results.iter_mut()) {
             let shape = program.values[*value].clone();
             let renamed = fresh(program, shape);
@@ -171,6 +220,8 @@ impl Read {
         for value in inside.iter_mut().flat_map(|node| node.operands.iter_mut().chain(node.captures.iter_mut())) {
             *value = own.get(value).copied().unwrap_or(*value);
         }
+        prelude.append(&mut inside);
+        let mut inside = prelude;
         let mine = |value: Value| own.get(&value).copied().ok_or_else(|| broken("a result it does not make"));
         let (mut results, mut after, mut defined) = (Vec::new(), Vec::new(), Vec::new());
         for slot in &found.results {
@@ -201,17 +252,6 @@ impl Read {
                 }
             }
         }
-        // What it reads around it that is not among its operands, it captures.
-        let made: HashSet<Value> = inside.iter().flat_map(|node| node.results.iter().copied()).collect();
-        let read = inside.iter().flat_map(|node| node.operands.iter().chain(&node.captures)).copied();
-        let mut captures: Vec<Value> = read.filter(|value| !made.contains(value) && !operands.contains(value)).collect();
-        captures.sort_unstable();
-        captures.dedup();
-        let mut args = Vec::with_capacity(operands.len());
-        for operand in &operands {
-            let shape = program.values[*operand].clone();
-            args.push(fresh(program, shape));
-        }
         program.bodies.push(Body { args, nodes: inside, results: defined });
         let (params, sharded) = (vec![Param::default(); found.operands.len()], vec![None; found.results.len()]);
         let name = found.composite_name.clone();
@@ -219,9 +259,9 @@ impl Read {
         let attrs = found.attrs.iter().map(|(name, value)| (name.clone(), setting(value))).collect();
         let composite = Composite { name, version: COMPOSITE_VERSION, attrs, function: program.functions.len() - 1 };
         let mut nodes = before;
-        nodes.push(Node { op: Op::Composite(composite), operands, results, captures });
+        nodes.push(node(Op::Composite(composite), operands, results));
         nodes.append(&mut after);
-        Ok(Splice { at, removed, nodes })
+        Ok(Some(Splice { at, removed, nodes }))
     }
 }
 
@@ -236,7 +276,7 @@ fn node(op: Op, operands: Vec<Value>, results: Vec<Value>) -> Node {
 }
 
 /// `nodes` in an order in which each comes after what it reads, as near the one they had as that lets them be.
-fn in_order(args: &[Value], nodes: Vec<Node>) -> Vec<Node> {
+fn in_order(args: &[Value], nodes: Vec<Node>) -> Result<Vec<Node>, Error> {
     let mut maker: HashMap<Value, usize> = HashMap::new();
     for (nth, node) in nodes.iter().enumerate() {
         maker.extend(node.results.iter().map(|value| (*value, nth)));
@@ -263,8 +303,23 @@ fn in_order(args: &[Value], nodes: Vec<Node>) -> Vec<Node> {
             }
         }
     }
+    if order.len() < nodes.len() {
+        return Err(Error::internal("Rime's recognition left a body whose nodes wait for each other"));
+    }
     let mut nodes: Vec<Option<Node>> = nodes.into_iter().map(Some).collect();
-    order.into_iter().filter_map(|nth| nodes[nth].take()).collect()
+    Ok(order.into_iter().filter_map(|nth| nodes[nth].take()).collect())
+}
+
+/// Whether `node` computes from its operands alone, so a definition may make its result again: no body, nothing
+/// shared between devices, nothing it does but compute.
+fn node_alone(node: &Node) -> bool {
+    node.captures.is_empty()
+        && matches!(
+            node.op,
+            Op::Constant(_) | Op::Iota { .. } | Op::Unary(_) | Op::Binary(_) | Op::Compare(_) | Op::Select | Op::Clamp
+                | Op::Convert | Op::Bitcast | Op::Broadcast { .. } | Op::Reshape | Op::Transpose { .. } | Op::Slice { .. }
+                | Op::Concatenate { .. }
+        )
 }
 
 /// `shape` as recognition reads it; one of a type it has none of is a byte array, which only opaque nodes read.

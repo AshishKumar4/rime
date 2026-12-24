@@ -1197,6 +1197,8 @@ fn what_rime_recognizes_runs_as_its_kernel() {
     let (compiled, found, want) = both(&program, &mut maker.random);
     let is_norm = |step: &Step| matches!(&step.action, Action::Launch(kernel) if kernel.name == "rime.row_norm_fwd");
     assert_eq!(count(&compiled.steps, &is_norm), 1);
+    // Its definition is a function of its own, which reads nothing but its arguments.
+    compiled.program.clone().checked().expect("a program whose functions read only their own");
     let numbers = |bytes: &[u8]| -> Vec<f64> { bytes.as_chunks::<2>().0.iter().map(|two| Number::read(Element::Bf16, two).float()).collect() };
     for (found, want) in numbers(&found[0][0]).into_iter().zip(numbers(&want[0][0])) {
         // One rounding of BF16 apart at most, the kernel's sums in another order.
