@@ -21,6 +21,7 @@
 //! Pure safe Rust (`#![forbid(unsafe_code)]`), zero stubs, zero forward-code fallback.
 
 use crate::codegen::attention::surface::{self, Side};
+use crate::codegen::attention::plan::wide_heads;
 use crate::codegen::attention::{
     AttentionCodegenSpec, AttentionLayout, AttentionMask, attention_params, effective_local_swizzle,
     emit_score_mask_pred, lanes_of_four,
@@ -1891,7 +1892,7 @@ impl Pass {
 /// both gradients' accumulators beside a step's products pass a thread's 255 registers (64 rows of `dK` and `dV`, half
 /// their columns, take 128); every gradient in one walk otherwise, and in any call that makes no keys' gradient.
 pub(super) fn hopper_passes(spec: &AttentionCodegenSpec) -> &'static [Pass] {
-    if !spec.surface.dq_only && !spec.surface.delta && (spec.head_dim > 128 || spec.value_dim > 128) {
+    if !spec.surface.dq_only && !spec.surface.delta && wide_heads(spec.head_dim, spec.value_dim) {
         &[Pass::Values, Pass::Keys]
     } else {
         &[Pass::Whole]
