@@ -32,9 +32,9 @@ use crate::codegen::recurrence::chunk_bwd::{
 };
 use crate::codegen::recurrence::heads::{
     CHUNK, Column, SPAN_PRED, SPAN_U32, SPAN_U64, chunk_grid, chunk_states, decay_operand, emit_batch_rows,
-    emit_chunk_count, emit_chunk_reset, emit_heads, emit_launch_chunk, emit_load_chunk, emit_row_address,
-    head_state, leading_operand, pointer, push_chunk_table, scalar, token_operand, token_stride, token_vector,
-    value_head_rows,
+    emit_chunk_count, emit_chunk_reset, emit_chunk_span, emit_heads, emit_launch_chunk, emit_load_chunk,
+    emit_row_address, head_state, leading_operand, pointer, push_chunk_table, scalar, token_operand,
+    token_stride, token_vector, value_head_rows,
 };
 use crate::codegen::recurrence::plan::{
     CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ, RecurrenceKernelKind, RecurrenceLaunchPlan, RecurrencePlanError,
