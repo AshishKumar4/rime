@@ -1373,12 +1373,24 @@ const fn blackwell_rows_hold(rows: u32, is_bwd: bool, uses_cta_group_2: bool) ->
     }
 }
 
-/// Whether warpgroups hold `rows` of queries: 64 each, and a Hopper forward has one or two that share keys and values.
-const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, rows: u32) -> bool {
+/// Whether a backward's heads are wider than 128, the columns its warps' gradients take in column groups
+/// (`derive_prefill_resources`, `warpgroups_hold`).
+pub const fn wide_heads(head_dim: u32, value_dim: u32) -> bool {
+    head_dim > 128 || value_dim > 128
+}
+
+/// Whether warpgroups hold `rows` of queries: 64 each, and a Hopper forward has one or two that share keys and values;
+/// a backward with `mma.sync` also holds 32, its warps in two column groups, or four where a head is wider than 128
+/// (`wide`, `derive_prefill_resources`), and only 32 there: 64 rows' accumulators of such heads, two column groups' half
+/// of the tile's gradients a thread, leave its surfaces too few of a thread's 255 registers (Hopper's warpgroups, whose
+/// products take 64 rows, have no backward of such heads).
+const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, wide: bool, rows: u32) -> bool {
     if rows == 64 {
-        true
+        !(is_bwd && wide)
+    } else if rows == 128 {
+        is_hopper && !is_bwd
     } else {
-        rows == 128 && is_hopper && !is_bwd
+        rows == 32 && is_bwd && !is_hopper
     }
 }
 
@@ -1434,13 +1446,13 @@ const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, rows: u32) -> bool {
         if !matches!(dtype, MmaDType::Bf16 | MmaDType::F16) {
             return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
         }
-        if uses_cta_group_2 || !warpgroups_hold(is_hopper, is_bwd, local_q) {
+        if uses_cta_group_2 || !warpgroups_hold(is_hopper, is_bwd, wide_heads(head_dim, value_dim), local_q) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
         let max_kv = if is_hopper { 256 } else { 128 };
-        let max_d = if is_bwd { 128 } else { 256 };
         if is_bwd {
-            if block_kv != 64 {
+            // A backward's tile is square: its warps' rows of keys are those of its queries.
+            if block_kv != local_q {
                 return Err(AttentionPlanError::TileUnsupportedOnFamily);
             }
         } else {
@@ -1454,13 +1466,13 @@ const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, rows: u32) -> bool {
         if head_dim < 16 || !head_dim.is_multiple_of(16) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
-        if head_dim > max_d {
+        if head_dim > 256 {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
         if value_dim < 16 || !value_dim.is_multiple_of(16) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
-        if value_dim > max_d {
+        if value_dim > 256 {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
         Ok(())
@@ -1681,8 +1693,12 @@ pub fn derive_prefill_resources(
     // A Hopper forward has a warpgroup that loads beside one for every 64 rows of queries; a Blackwell forward a warp
     // that loads and one that multiplies beside a softmax warpgroup for every 128. Beside two, those two warps fill a
     // warpgroup that hands its registers to the softmax: ten warps would cap every thread at 168.
+    // A backward on Hopper or with `mma.sync` has a warp for every 16 rows of queries in each of its column groups, which
+    // take parts of each gradient's columns: two for a tile of 32 rows, and where a head is wider than 128 two for 64 rows
+    // and four for 32, whose accumulators then take at most 64 of a thread's registers.
+    let wide = wide_heads(cfg.head_dim, cfg.value_dim);
     let threads_per_block = if cfg.is_bwd {
-        128
+        if !is_blackwell_dc && wide { 256 } else { 128 }
     } else if is_hopper {
         if local_q == 128 { 384 } else { 256 }
     } else if is_blackwell_dc {
@@ -1768,10 +1784,23 @@ fn pick_prefill_kv(
         )?;
         return Ok((req.requested_block_kv, res));
     }
+    // A backward's tile is square (`validate_prefill_tiles`).
     if is_bwd {
-        let res =
-            try_prefill_candidate(facts, true, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes, req.makes)?;
-        return Ok((64, res));
+        let res = try_prefill_candidate(
+            facts,
+            true,
+            req.dtype,
+            req.mask,
+            block_q,
+            block_q,
+            req.head_dim,
+            req.value_dim,
+            stages,
+            req.keeps_probabilities,
+            req.staged_key_bytes,
+            req.makes,
+        )?;
+        return Ok((block_q, res));
     }
     match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes, req.makes) {
         Ok(res) => Ok((64, res)),
@@ -1798,21 +1827,19 @@ fn pick_prefill_kv(
     }
 }
 
+/// The tile of `rows` rows of queries with `stages` stages, or where `rows` is 0 (a forward), as the family has it.
 fn pick_prefill_for_stages(
     req: AttentionPlanRequest,
     facts: NvidiaTargetFacts,
     is_bwd: bool,
+    rows: u32,
     stages: u32,
 ) -> Result<(u32, u32, PrefillResources), AttentionPlanError> {
-    if req.requested_block_q > 0 {
-        let (bkv, res) = pick_prefill_kv(req, facts, is_bwd, req.requested_block_q, stages)?;
-        return Ok((req.requested_block_q, bkv, res));
+    if rows > 0 {
+        let (bkv, res) = pick_prefill_kv(req, facts, is_bwd, rows, stages)?;
+        return Ok((rows, bkv, res));
     }
     // A forward has two warpgroups share keys and values where they fit: 256 rows on Blackwell, 128 on Hopper.
-    if is_bwd {
-        let (bkv, res) = pick_prefill_kv(req, facts, true, 64, stages)?;
-        return Ok((64, bkv, res));
-    }
     match facts.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => match pick_prefill_kv(req, facts, false, 256, stages) {
             Ok((bkv, res)) => Ok((256, bkv, res)),
@@ -1845,18 +1872,42 @@ fn pick_prefill_rows(
     }
 }
 
-/// The tile of a prefill kernel, as `(stages, block_q, block_kv, resources)`, with the stages that are asked for, as many
-/// as overlap its loads, or the most that fit.
+/// The tile of a prefill kernel, as `(stages, block_q, block_kv, resources)`: of the rows of queries that are asked for,
+/// or a backward's square of 64 where it fits with any stages and else of 32 (`warpgroups_hold`), or a forward's as the
+/// family has it (`pick_prefill_for_stages`).
 fn pick_prefill(
     req: AttentionPlanRequest,
     facts: NvidiaTargetFacts,
     is_bwd: bool,
 ) -> Result<(u32, u32, u32, PrefillResources), AttentionPlanError> {
+    if req.requested_block_q > 0 {
+        return pick_prefill_staged(req, facts, is_bwd, req.requested_block_q);
+    }
+    if !is_bwd {
+        return pick_prefill_staged(req, facts, false, 0);
+    }
+    match pick_prefill_staged(req, facts, true, 64) {
+        Ok(tile) => Ok(tile),
+        Err(first_err) => match pick_prefill_staged(req, facts, true, 32) {
+            Ok(tile) => Ok(tile),
+            Err(_) => Err(first_err),
+        },
+    }
+}
+
+/// The tile of `rows` rows (`pick_prefill_for_stages`) with the stages that are asked for, as many as overlap its loads,
+/// or the most that fit.
+fn pick_prefill_staged(
+    req: AttentionPlanRequest,
+    facts: NvidiaTargetFacts,
+    is_bwd: bool,
+    rows: u32,
+) -> Result<(u32, u32, u32, PrefillResources), AttentionPlanError> {
     let asked = req.requested_stages > 0;
     let mut stages =
         if asked { req.requested_stages } else { overlapped_stages(facts.family, is_bwd) };
     loop {
-        match pick_prefill_for_stages(req, facts, is_bwd, stages) {
+        match pick_prefill_for_stages(req, facts, is_bwd, rows, stages) {
             Ok((block_q, block_kv, res)) => return Ok((stages, block_q, block_kv, res)),
             Err(why) => {
                 if asked || stages <= 1 {

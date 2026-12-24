@@ -140,15 +140,15 @@ impl Stage4RecurrenceKind {
         }
     }
 
-    /// Whether its plan carries the requested chunk size and value block (a chunked kind's).
+    /// Whether it is a chunked stage, whose plan carries the requested chunk size and value block and states its
+    /// keys' heads (`Stage4RecurrencePlan::key_heads`): each reads the layer's `[B, T, H, D]` operands and grouped
+    /// keys in place.
     const fn chunked(self) -> bool {
-        matches!(self, Self::ChunkBwdDqDh | Self::ChunkBwdWyKey) || self.grouped()
-    }
-
-    /// Whether its plan states its keys' heads (`Stage4RecurrencePlan::key_heads`): the delta rule's chunked
-    /// stages, which read the layer's `[B, T, H, D]` operands and grouped keys in place.
-    const fn grouped(self) -> bool {
-        matches!(self, Self::ChunkFwdWu | Self::ChunkFwdH | Self::ChunkFwdO | Self::ChunkWuBwd)
+        matches!(
+            self,
+            Self::ChunkBwdDqDh | Self::ChunkBwdWyKey | Self::ChunkFwdWu | Self::ChunkFwdH | Self::ChunkFwdO
+                | Self::ChunkWuBwd
+        )
     }
 
     fn from_u8(tag: u8) -> Result<Self, XlaError> {
@@ -445,31 +445,21 @@ impl Stage4RecurrencePlan {
                     return Err("invalid RecurrentBackward plan invariants".into());
                 }
             }
-            Stage4RecurrenceKind::ChunkBwdDqDh => {
-                if self.num_heads != 1
-                    || self.key_heads != 0
+            Stage4RecurrenceKind::ChunkBwdDqDh | Stage4RecurrenceKind::ChunkBwdWyKey => {
+                // The final state's adjoint enters the state carry alone; the entering state's is its output.
+                let carries = matches!(self.kind, Stage4RecurrenceKind::ChunkBwdDqDh);
+                if self.num_heads == 0
+                    || self.key_heads == 0
+                    || !self.num_heads.is_multiple_of(self.key_heads)
                     || self.key_dim == 0
                     || self.conv_width != 0
                     || self.has_skip
                     || self.has_state_in
+                    || (!carries && self.has_state_out)
                     || self.has_silu
                     || self.has_bias
                 {
-                    return Err("invalid ChunkBwdDqDh plan invariants".into());
-                }
-            }
-            Stage4RecurrenceKind::ChunkBwdWyKey => {
-                if self.num_heads != 1
-                    || self.key_heads != 0
-                    || self.key_dim == 0
-                    || self.conv_width != 0
-                    || self.has_skip
-                    || self.has_state_in
-                    || self.has_state_out
-                    || self.has_silu
-                    || self.has_bias
-                {
-                    return Err("invalid ChunkBwdWyKey plan invariants".into());
+                    return Err(format!("invalid {:?} plan invariants", self.kind));
                 }
             }
             Stage4RecurrenceKind::ChunkFwdWu
@@ -725,7 +715,7 @@ impl Stage4RecurrencePlan {
                 Stage4RecurrenceSpec::ChunkBwdDqDh(ChunkRecurrenceBwdSpec {
                     target_sm: self.target_sm,
                     io_dtype: self.io_dtype,
-                    requested_key_heads: 0,
+                    requested_key_heads: self.key_heads,
                     req,
                 })
             }
@@ -733,7 +723,7 @@ impl Stage4RecurrencePlan {
                 Stage4RecurrenceSpec::ChunkBwdWyKey(ChunkRecurrenceBwdSpec {
                     target_sm: self.target_sm,
                     io_dtype: self.io_dtype,
-                    requested_key_heads: 0,
+                    requested_key_heads: self.key_heads,
                     req,
                 })
             }
@@ -841,9 +831,7 @@ impl Stage4RecurrencePlan {
         } else if self.kind.chunked() {
             out.extend_from_slice(&self.requested_chunk_size.to_le_bytes());
             out.extend_from_slice(&self.requested_value_block.to_le_bytes());
-            if self.kind.grouped() {
-                out.extend_from_slice(&self.key_heads.to_le_bytes());
-            }
+            out.extend_from_slice(&self.key_heads.to_le_bytes());
         } else if matches!(self.kind, Stage4RecurrenceKind::RecurrentStepStaged) {
             let st = self.staged.ok_or_else(|| {
                 XlaError::Wire("RecurrentStepStaged missing staged metadata".into())
@@ -1013,7 +1001,7 @@ impl Stage4RecurrencePlan {
         } else {
             (false, 0, 0, None)
         };
-        let key_heads = if kind.grouped() { cur.read_u32()? } else { 0 };
+        let key_heads = if kind.chunked() { cur.read_u32()? } else { 0 };
         let conv = if matches!(kind, Stage4RecurrenceKind::DepthwiseConv1dFwd | Stage4RecurrenceKind::DepthwiseConv1dBwd)
             && cur.remaining() > 0
         {
@@ -1458,15 +1446,12 @@ fn build_recurrence_plan(
         Stage4RecurrenceKind::ChunkBwdDqDh | Stage4RecurrenceKind::ChunkBwdWyKey => {
             let is_wy_key = matches!(kind, Stage4RecurrenceKind::ChunkBwdWyKey);
             let min_ops = if is_wy_key { 6 } else { 3 };
-            if req.operands.len() < min_ops
-                || req.operands[0].dims.len() != 3
-                || req.operands[1].dims.len() != 3
-                || req.operands[2].dims.len() != 3
-            {
+            if req.operands.len() < min_ops || req.operands[0].dims.len() != 4 || req.operands[2].dims.len() != 4 {
                 return Err(XlaError::InvalidContract {
                     composite: req.composite_name.clone(),
                     detail: format!(
-                        "{} requires at least {min_ops} operands starting with rank-3 Q/K/V_or_dO",
+                        "{} requires at least {min_ops} operands, Q [B, T, Hk, Dk] first and V_new or dO [B, T, Hv, \
+                         Dv] third",
                         req.composite_name
                     ),
                 });
@@ -1486,11 +1471,14 @@ fn build_recurrence_plan(
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
-            let (Ok(bh), Ok(seq_len), Ok(key_dim), Ok(value_dim)) = (
-                positive_u32_dim(req.operands[0].dims[0], "bh"),
-                positive_u32_dim(req.operands[0].dims[1], "seq_len"),
-                positive_u32_dim(req.operands[0].dims[2], "key_dim"),
-                positive_u32_dim(req.operands[2].dims[2], "value_dim"),
+            let (keys, held) = (&req.operands[0].dims, &req.operands[2].dims);
+            let (Ok(batch), Ok(seq_len), Ok(key_heads), Ok(key_dim), Ok(num_heads), Ok(value_dim)) = (
+                positive_u32_dim(keys[0], "batch"),
+                positive_u32_dim(keys[1], "seq_len"),
+                positive_u32_dim(keys[2], "key_heads"),
+                positive_u32_dim(keys[3], "key_dim"),
+                positive_u32_dim(held[2], "value_heads"),
+                positive_u32_dim(held[3], "value_dim"),
             ) else {
                 return Ok(Err(format!(
                     "{} dimensions exceed u32 or are zero",
@@ -1503,9 +1491,9 @@ fn build_recurrence_plan(
                 io_dtype,
                 decay,
                 delta_rule,
-                batch: bh,
+                batch,
                 seq_len,
-                num_heads: 1,
+                num_heads,
                 key_dim,
                 value_dim,
                 conv_width: 0,
@@ -1519,7 +1507,7 @@ fn build_recurrence_plan(
                 uses_pdl,
                 requested_chunk_size,
                 requested_value_block,
-                key_heads: 0,
+                key_heads,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -2396,23 +2384,24 @@ mod tests {
         bad_pool_alias.has_inplace_accumulator = true;
         assert!(matches!(plan_region(&bad_pool_alias).unwrap(), PlanOutcome::Declined(_)));
 
-        // 2. ChunkBwdDqDh with `dH_final` aliased into `dH_0` (`ret 1 -> op 5`) + ChunkBwdWyKey.
+        // 2. ChunkBwdDqDh with `dH_final` aliased into `dH_0` (`ret 1 -> op 5`) + ChunkBwdWyKey, over the layer's
+        //    `[B, T, H, D]` operands: two rows of two value heads, the queries and keys one key head's.
         let dqdh_req = RegionPlanRequest {
             composite_name: COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH.into(),
             composite_version: 1,
             target: b300,
             operands: vec![
-                tensor(Dtype::Bf16, &[4, 256, 64]),
-                tensor(Dtype::Bf16, &[4, 256, 64]),
-                tensor(Dtype::Bf16, &[4, 256, 128]),
-                tensor(Dtype::Bf16, &[4, 256, 64]),
-                tensor(Dtype::F32, &[4, 256]),
-                tensor(Dtype::F32, &[4, 64, 128]),
+                tensor(Dtype::Bf16, &[2, 256, 1, 64]),
+                tensor(Dtype::Bf16, &[2, 256, 1, 64]),
+                tensor(Dtype::Bf16, &[2, 256, 2, 128]),
+                tensor(Dtype::Bf16, &[2, 256, 2, 64]),
+                tensor(Dtype::F32, &[2, 256, 2]),
+                tensor(Dtype::F32, &[2, 2, 64, 128]),
             ],
             results: vec![
-                tensor(Dtype::F32, &[4, 4, 64, 128]),
-                tensor(Dtype::F32, &[4, 64, 128]),
-                tensor(Dtype::Bf16, &[4, 256, 128]),
+                tensor(Dtype::F32, &[2, 2, 4, 64, 128]),
+                tensor(Dtype::F32, &[2, 2, 64, 128]),
+                tensor(Dtype::Bf16, &[2, 256, 2, 128]),
             ],
             attrs: vec![
                 ("decay".into(), AttrValue::Str("per_head".into())),
@@ -2463,20 +2452,20 @@ mod tests {
             composite_version: 1,
             target: b300,
             operands: vec![
-                tensor(Dtype::Bf16, &[4, 256, 64]),
-                tensor(Dtype::Bf16, &[4, 256, 64]),
-                tensor(Dtype::Bf16, &[4, 256, 128]),
-                tensor(Dtype::Bf16, &[4, 256, 128]),
-                tensor(Dtype::F32, &[4, 4, 64, 128]),
-                tensor(Dtype::F32, &[4, 4, 64, 128]),
-                tensor(Dtype::Bf16, &[4, 256, 128]),
-                tensor(Dtype::F32, &[4, 256]),
+                tensor(Dtype::Bf16, &[2, 256, 1, 64]),
+                tensor(Dtype::Bf16, &[2, 256, 1, 64]),
+                tensor(Dtype::Bf16, &[2, 256, 2, 128]),
+                tensor(Dtype::Bf16, &[2, 256, 2, 128]),
+                tensor(Dtype::F32, &[2, 2, 4, 64, 128]),
+                tensor(Dtype::F32, &[2, 2, 4, 64, 128]),
+                tensor(Dtype::Bf16, &[2, 256, 2, 128]),
+                tensor(Dtype::F32, &[2, 256, 2]),
             ],
             results: vec![
-                tensor(Dtype::Bf16, &[4, 256, 64]),
-                tensor(Dtype::Bf16, &[4, 256, 64]),
-                tensor(Dtype::Bf16, &[4, 256, 64]),
-                tensor(Dtype::F32, &[4, 256]),
+                tensor(Dtype::Bf16, &[2, 256, 2, 64]),
+                tensor(Dtype::Bf16, &[2, 256, 2, 64]),
+                tensor(Dtype::Bf16, &[2, 256, 2, 64]),
+                tensor(Dtype::F32, &[2, 256, 2]),
             ],
             attrs: vec![
                 ("decay".into(), AttrValue::Str("per_head".into())),
@@ -2506,8 +2495,8 @@ mod tests {
                 .iter()
                 .map(|each| {
                     let dims = match each.dims.as_slice() {
-                        [bh, 256, rest @ ..] => [&[*bh, 101][..], rest].concat(),
-                        [bh, 4, rest @ ..] => [&[*bh, 2][..], rest].concat(),
+                        [b, 256, rest @ ..] => [&[*b, 101][..], rest].concat(),
+                        [b, h, 4, rest @ ..] => [&[*b, *h, 2][..], rest].concat(),
                         dims => dims.to_vec(),
                     };
                     tensor(each.dtype, &dims)

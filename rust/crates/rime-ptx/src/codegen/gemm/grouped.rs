@@ -44,7 +44,8 @@ use crate::codegen::gemm::plan::{
     GemmPlanRequest, GemmScaleMode, copy_bytes, derive_gemm_tma_box_mn,
 };
 use crate::codegen::gemm::ring::{
-    Arrival, WsRing, build_ws_tcgen05_gmm_kernel, build_ws_tcgen05_tgmm_kernel, emit_pipelined_mma_sync_k_loop,
+    Arrival, Fetched, WsRing, build_ws_tcgen05_gmm_kernel, build_ws_tcgen05_tgmm_kernel,
+    emit_pipelined_mma_sync_k_loop,
 };
 use crate::codegen::sync_check::Ring;
 use crate::codegen::gemm::staging::{
@@ -696,7 +697,9 @@ fn build_gmm_abi_and_params(
         Hooked::of(read.program, Role::A).declare(&mut declared, extents)?;
     }
     if let Some(read) = hooks.b {
-        let extents = Extents { rows: Extent::of(1, w_n_dim), cols: Extent::of(0, 1), groups };
+        // Laid by the bank's matrices, as W is, from the first the call reads (`bank_group`).
+        let banked = DimConstraint::EqArgDim { arg: 1, dim: 0 };
+        let extents = Extents { rows: Extent::of(1, w_n_dim), cols: Extent::of(0, 1), groups: banked };
         Hooked::of(read.program, Role::B).declare(&mut declared, extents)?;
     }
     if first {
@@ -794,7 +797,7 @@ fn build_gmm_hopper(
     let mut staging =
         Staging::new(req.dtype, tile_k, "%r_K", spec.b_kn.then_some("%r_N"), stages, tx_bytes > 0, a_bytes + b_bytes);
     // Operands read through programs (`hooked::Read`): A's rows span `M_src`, W's its N, each by its group.
-    let (a_read, b_read) = staged_reads(hooks, ("%r_M_src", "%r_N"), Some("%r_g"), req.accurate);
+    let (a_read, b_read) = staged_reads(hooks, ("%r_M_src", "%r_N"), Some(("%r_g", gw)), req.accurate);
     if !plan.uses_tma {
         let rows = if has_gather {
             TileRowSource::Gathered {
@@ -986,9 +989,9 @@ fn build_gmm_hopper(
         body.push(format!("setp.ge.u32 %p_aux, %r_tid, {FETCH_LANES};"));
         body.push("@%p_aux bra L_PROD_EXIT;".into());
     }
-    // The ring the producers fill and the consumers drain, each side's walk the engine's (`WsRing`) but a staged
-    // producer's, whose rows come by barriers of their own (`Staging`): a kernel without one is checked against the
-    // engine's templates (`sync_check`), every side's walk claimed.
+    // The ring the producers fill and the consumers drain, each side's walk the engine's (`WsRing`), a staged
+    // operand's through raw slots of its own (`Staging`): every kernel is checked against the engine's templates
+    // (`sync_check`), every side's walk claimed.
     let ring = WsRing::acquiring(stages, stage_stride, "%r_full_bars", "%r_empty_bars");
     let staged = !staging.is_empty();
     let mut rings: Vec<Ring> = Vec::new();
@@ -1050,55 +1053,6 @@ fn build_gmm_hopper(
         body.push("add.u32 %r_g, %r_g, 1;".into());
         body.push(format!("bra L_{p}G_LOOP;"));
     };
-    // A staged producer's counters, and its steps: each waits until its stage is free (its first lap at once), or
-    // (`rows_come`) until its rows have come, then `load`s it into `%r_sbase` onto the full barrier in `%r_fbar`.
-    let staged_start = |body: &mut Vec<String>| {
-        body.push("mov.u32 %r_stage, 0;".into());
-        body.push("mov.u32 %r_epar, 0;".into());
-        body.push("mov.u32 %r_total_k, 0;".into());
-    };
-    let staged_steps = |body: &mut Vec<String>, p: &str, rows_come: bool, load: &dyn Fn(&mut Vec<String>)| {
-        body.push("mov.u32 %r_kidx, 0;".into());
-        body.push(format!("L_{p}K_LOOP:"));
-        body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
-        body.push(format!("@%p_kdone bra L_{p}T_NEXT;"));
-        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-        body.push("add.u32 %r_fbar, %r_full_bars, %r_boff;".into());
-        if rows_come {
-            staging.emit_await(body, "%r_epar", "%r_empty_bars", "cta");
-        } else {
-            let free_bar = if staging.waits_for_slots() {
-                staging.emit_slot_bar(body);
-                "%r_sg_bar"
-            } else {
-                body.push("add.u32 %r_ebar, %r_empty_bars, %r_boff;".into());
-                "%r_ebar"
-            };
-            body.push(format!("setp.lt.u32 %p_pre, %r_total_k, {stages};"));
-            body.push(format!("@%p_pre bra L_{p}_FREE;"));
-            body.push(format!("L_{p}_SPIN:"));
-            body.push(format!(
-                "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [{free_bar}], %r_epar;"
-            ));
-            body.push(format!("@!%p_wait bra L_{p}_SPIN;"));
-            body.push(format!("L_{p}_FREE:"));
-        }
-        body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
-        load(body);
-        body.push("add.u32 %r_stage, %r_stage, 1;".into());
-        body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
-        body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
-        if rows_come {
-            body.push("@%p_wrap xor.b32 %r_epar, %r_epar, 1;".into());
-        } else {
-            body.push(format!("setp.ge.u32 %p_not_pre, %r_total_k, {stages};"));
-            body.push("and.pred %p_flip, %p_wrap, %p_not_pre;".into());
-            body.push("@%p_flip xor.b32 %r_epar, %r_epar, 1;".into());
-        }
-        body.push("add.u32 %r_total_k, %r_total_k, 1;".into());
-        body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
-        body.push(format!("bra L_{p}K_LOOP;"));
-    };
     let tma_k_step = if req.dtype.is_block_scaled_fp4() { tile_k / 2 } else { tile_k };
     // A stage's TMA loads of its K step into the slot at `sbase`, completing the transactions on the barrier in `bar`.
     let load_tma = |body: &mut Vec<String>, kidx: &str, sbase: &str, bar: &str| {
@@ -1124,19 +1078,16 @@ fn build_gmm_hopper(
             b_kn_swz,
         );
     };
+    // A staged operand's rows come through raw slots beside the stages: the fetching lanes fill them (lane 0 having
+    // TMA load the stage's other operands beside them), the aux warps move them into the stage.
+    let raw = staging.raw_slots();
     if staged {
-        walk(&mut body, "P", &staged_start, &mut |body: &mut Vec<String>| {
-            staged_steps(body, "P", false, &|body: &mut Vec<String>| {
-                if tx_bytes > 0 {
-                    body.push("@!%p_t0 bra L_ISSUED;".into());
-                    body.push(format!(
-                        "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_fbar], {tx_bytes};"
-                    ));
-                    load_tma(body, "%r_kidx", "%r_sbase", "%r_fbar");
-                    body.push("L_ISSUED:".into());
-                }
-                staging.emit_fetch(body, "%r_kidx", ("%r_bcol", "%r_ldo"), "%r_sbase", "%r_tid");
-            });
+        walk(&mut body, "P", &WsRing::start, &mut |body: &mut Vec<String>| {
+            let fetched = if tx_bytes > 0 { Fetched::BesideTma { bytes: tx_bytes, load: load_tma } } else { Fetched::Alone };
+            rings.push(ring.fetch_staged(body, ("P", "L_PK_LOOP", "L_PT_NEXT"), raw, fetched,
+                |body: &mut Vec<String>, kidx: &str, sbase: &str| {
+                    staging.emit_copies(body, kidx, ("%r_bcol", "%r_ldo"), sbase, "%r_tid");
+                }));
         });
     } else {
         // Unstaged, TMA loads B (staging takes it otherwise), so there are transactions to expect.
@@ -1173,21 +1124,14 @@ fn build_gmm_hopper(
             );
         };
         if staged {
-            walk(&mut body, "A", &staged_start, &mut |body: &mut Vec<String>| {
-                staged_steps(body, "A", true, &|body: &mut Vec<String>| {
-                    if a_copied {
-                        // The tensor cores have read this stage; what follows writes it.
-                        body.push("fence.proxy.async.shared::cta;".into());
-                        copy_rows(body, "%r_kidx", "%r_sbase");
-                        // Arrives when this thread's copies are there, so that it need not wait for them, and once for
-                        // what it wrote itself.
-                        body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_fbar];".into());
-                        body.push("fence.proxy.async.shared::cta;".into());
-                        body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];".into());
-                    }
-                    staging.emit_settle(body, "%r_sbase", "%r_tid", Some(Coords { step: "%r_kidx", b_col: "%r_bcol", half: "%r_ldo" }));
-                    body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];".into());
-                });
+            // The aux warps settle the fetched rows into the stage. Gathered rows copied right to their place need TMA to
+            // load the rest, which then leaves nothing staged (`a_copied`).
+            let coords = Coords { step: "%r_kidx", b_col: "%r_bcol", half: "%r_ldo" };
+            walk(&mut body, "A", &WsRing::start, &mut |body: &mut Vec<String>| {
+                rings.push(ring.settle_staged(body, ("A", "L_AK_LOOP", "L_AT_NEXT"), raw,
+                    |body: &mut Vec<String>, _kidx: &str, sbase: &str| {
+                        staging.emit_moves(body, sbase, "%r_tid", Some(coords));
+                    }));
             });
         } else {
             // Unstaged, the aux warps are there for the gathered rows alone.
@@ -1420,7 +1364,7 @@ fn build_gmm_hopper(
             PtxType::Pred,
             &[
                 "%p_t0", "%p_aux", "%p_a0", "%p_prod", "%p_gdone", "%p_empty", "%p_tdone",
-                "%p_kdone", "%p_pre", "%p_wait", "%p_wrap", "%p_not_pre", "%p_flip", "%p_r0_ok",
+                "%p_kdone", "%p_wait", "%p_wrap", "%p_r0_ok",
                 "%p_r1_ok", "%p_col_ok", "%p_store", "%p_ps0", "%p_sig_zero", "%p_v", "%p_r_in",
                 "%p_k_in",
             ],
@@ -1435,9 +1379,9 @@ fn build_gmm_hopper(
                 "%r_kt", "%r_tid", "%r_wg", "%r_cwg", "%r_cwg_a", "%r_cx", "%r_smem", "%r_t16",
                 "%r_full_bars", "%r_empty_bars", "%r_g", "%r_gtile_base", "%r_gtile_end",
                 "%r_my_tile", "%r_stage", "%r_astage", "%r_rem", "%r_par", "%r_epar", "%r_pbar",
-                "%r_psbase", "%r_total_k", "%r_gstart",
+                "%r_psbase", "%r_gstart",
                 "%r_gend", "%r_glen", "%r_gtm", "%r_gtiles", "%r_ltile", "%r_mt", "%r_nt",
-                "%r_arow", "%r_bcol", "%r_bcol_u", "%r_kidx", "%r_boff", "%r_fbar", "%r_ebar",
+                "%r_arow", "%r_bcol", "%r_bcol_u", "%r_kidx", "%r_boff", "%r_fbar",
                 "%r_sbase", "%r_bbase", "%r_kcoord", "%r_koff", "%r_off", "%r_lr", "%r_lc",
                 "%r_src_row", "%r_dst", "%r_remk", "%r_da", "%r_db", "%r_twg", "%r_w4", "%r_ln",
                 "%r_grp", "%r_lquad", "%r_pr", "%r_gr0", "%r_gr1", "%r_gc0", "%r_gcol", "%r_cvt",
@@ -1492,8 +1436,7 @@ fn build_gmm_hopper(
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,
-        // Staged rows come by barriers of their own, which no template of the engine prints yet.
-        body: if staged { body.into() } else { crate::codegen::sync_check::checked(body, &rings) },
+        body: crate::codegen::sync_check::checked(body, &rings),
     }
 }
 
@@ -1575,9 +1518,9 @@ fn build_gmm_mma_sync(
 ) -> PtxKernel {
     let (hooks, first) = (call.hooks, call.first);
     let hooked = hooks.epilogue();
-    // Operands read through programs (`hooked::Read`): A's rows span `M_src`, W's its N, by the group.
-    let (a_read, b_read) = staged_reads(hooks, ("%r_M_src", "%r_N"), Some("%r_g"), spec.req.accurate);
     let gw = bank_group(first);
+    // Operands read through programs (`hooked::Read`): A's rows span `M_src`, W's its N, by the group.
+    let (a_read, b_read) = staged_reads(hooks, ("%r_M_src", "%r_N"), Some(("%r_g", gw)), spec.req.accurate);
     let req = spec.req;
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let is_gated = req.epilogue.is_gated_packed();
@@ -2136,6 +2079,7 @@ fn build_gmm_mma_sync(
         empty: "%r_ebars",
         wait: wait_parity,
         arrive,
+        turns: None,
     };
     if w_uses_tma || ws_cp {
         rings.push(ws_ring.consume(&mut body, !ws_cp, emit_compute_stage));

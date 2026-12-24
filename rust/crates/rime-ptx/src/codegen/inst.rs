@@ -347,6 +347,7 @@ spelled! {
         DivU64 = "div.u64",
         Ex2F32 = "ex2.approx.f32",
         Ex2FtzF32 = "ex2.approx.ftz.f32",
+        FmaBf16x2 = "fma.rn.bf16x2",
         FmaF32 = "fma.rn.f32",
         FmaF64 = "fma.rn.f64",
         Lg2F32 = "lg2.approx.f32",
@@ -546,7 +547,8 @@ impl ScalarOp {
             | Self::TanhF32
             | Self::TruncF32
             | Self::TruncF64 => 1,
-            Self::FmaF32
+            Self::FmaBf16x2
+            | Self::FmaF32
             | Self::FmaF64
             | Self::MadLoU32
             | Self::MadLoU64

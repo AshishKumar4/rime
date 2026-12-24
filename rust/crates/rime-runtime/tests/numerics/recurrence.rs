@@ -150,82 +150,123 @@ fn sum(a: impl Fn(usize) -> f64, b: impl Fn(usize) -> f64) -> f64 {
     (0..SIDE).map(|i| a(i) * b(i)).sum()
 }
 
-/// The gradients of `sum(cotangent * output)` by the states between chunks, and by the queries, keys, values and decays
-/// of each, from two launches: one back over the chunks, one for each of them.
+/// The value heads and key heads of `a_recurrence_by_chunks_goes_back_to_its_gradients`, each key head read by two
+/// value heads, and its tokens: short of three whole chunks, so its last chunk is a tail.
+const VALUE_HEADS: usize = 4;
+const KEY_HEADS: usize = 2;
+const TOKENS: usize = CHUNKS * SIDE - 17;
+
+/// `len` values from -0.17 to 0.17, other ones for each seed, each element its own (heads interleaved, so a head's
+/// values are none of another's).
+fn drawn(len: usize, seed: usize) -> Vec<f32> {
+    (0..len).map(|i| ((i * 37 + i / SIDE * 11 + seed) % 23) as f32 / 64.0 - 0.171875).collect()
+}
+
+/// The gradients of `sum(cotangent * output)` by the states between chunks, the entering state, and the queries, keys,
+/// values and decays of a `[1, T, H, D]` recurrence of four value heads over two key heads, from two launches: one
+/// back over the chunks, one for each of them. Its tokens end in a tail chunk, its entering state is not zero, and
+/// each value head's gradient is held to that head's own VJP, computed in float64 chunk by chunk from its key head's
+/// queries and keys (a grouped head reading contiguous rows, or a first chunk reading no entering state, is off).
 #[test]
 fn a_recurrence_by_chunks_goes_back_to_its_gradients() {
     let (gpu, mut stream, target_sm) = device();
-    let [q, k, v, cotangent] = [3, 1, 2, 4].map(rows);
-    let exits = expected(RecurrenceStage::InterChunkState, DecayKind::PerHead, &k, &v);
-    let mut into_state = vec![0.0; exits.len()];
-    let mut into_first = Vec::new();
-    let [mut dq, mut dk, mut dv] = [(); 3].map(|()| vec![0.0; exits.len()]);
-    let mut decays = vec![0.0; HEADS * CHUNKS * SIDE];
-    for head in 0..HEADS {
-        let mut exit = vec![0.0; SIDE * SIDE];
+    let (q, k) = (drawn(TOKENS * KEY_HEADS * SIDE, 3), drawn(TOKENS * KEY_HEADS * SIDE, 1));
+    let (v, cotangent) = (drawn(TOKENS * VALUE_HEADS * SIDE, 2), drawn(TOKENS * VALUE_HEADS * SIDE, 4));
+    let h0: Vec<f32> = drawn(VALUE_HEADS * SIDE * SIDE, 9).iter().map(|x| x / 4.0).collect();
+    let valid = |chunk: usize| (TOKENS - chunk * SIDE).min(SIDE);
+    let left = |head: usize, row: usize| decayed(DecayKind::PerHead, head, row, 0);
+    let square_len = SIDE * SIDE;
+    let [mut entering, mut into_state] = [(); 2].map(|()| vec![0.0; VALUE_HEADS * CHUNKS * square_len]);
+    let mut into_first = vec![0.0; VALUE_HEADS * square_len];
+    let [mut dq, mut dk, mut dv] = [(); 3].map(|()| vec![0.0; TOKENS * VALUE_HEADS * SIDE]);
+    let mut decays = vec![0.0; TOKENS * VALUE_HEADS];
+    for head in 0..VALUE_HEADS {
+        let key_head = head / (VALUE_HEADS / KEY_HEADS);
+        // A chunk's row of a `[1, T, H, D]` operand at its head, zero past the chunk's tokens.
+        let at = |of: &[f32], heads: usize, head: usize, chunk: usize, row: usize, col: usize| {
+            if row < valid(chunk) { f64::from(of[((chunk * SIDE + row) * heads + head) * SIDE + col]) } else { 0.0 }
+        };
+        let q = |chunk, row, dim| at(&q, KEY_HEADS, key_head, chunk, row, dim);
+        let k = |chunk, row, dim| at(&k, KEY_HEADS, key_head, chunk, row, dim);
+        let v = |chunk, row, col| at(&v, VALUE_HEADS, head, chunk, row, col);
+        let c = |chunk, row, col| at(&cotangent, VALUE_HEADS, head, chunk, row, col);
+        // A chunk's exponent at a row, a tail's past its last token its last one's.
+        let left = |chunk: usize, row: usize| left(head, row.min(valid(chunk) - 1));
+        let state = |chunk: usize| (head * CHUNKS + chunk) * square_len;
+        // The forward's state entering each chunk, the first the entering state.
+        let mut carried: Vec<f64> = h0[head * square_len..][..square_len].iter().map(|x| f64::from(*x)).collect();
+        for chunk in 0..CHUNKS {
+            entering[state(chunk)..][..square_len].copy_from_slice(&carried);
+            let end = left(chunk, SIDE - 1);
+            carried = square(|dim, col| {
+                end.exp2() * carried[dim * SIDE + col]
+                    + sum(|row| k(chunk, row, dim) * (end - left(chunk, row)).exp2(), |row| v(chunk, row, col))
+            });
+        }
+        let mut exit = vec![0.0; square_len];
         for chunk in (0..CHUNKS).rev() {
-            let first = (head * CHUNKS + chunk) * SIDE * SIDE;
-            let [q, k, v, c] = [&q, &k, &v, &cotangent]
-                .map(|of| move |row: usize, col: usize| f64::from(of[first + row * SIDE + col]));
-            let entry = |dim: usize, col: usize| {
-                if chunk == 0 { 0.0 } else { exits[first - SIDE * SIDE + dim * SIDE + col] }
-            };
-            let left = |row| decayed(DecayKind::PerHead, head, row, 0);
-            let end = left(SIDE - 1);
+            let entry = |dim: usize, col: usize| entering[state(chunk) + dim * SIDE + col];
+            let end = left(chunk, SIDE - 1);
             // What a row keeps of one before it, or of its own.
-            let kept = |row: usize, before: usize| if before <= row { (left(row) - left(before)).exp2() } else { 0.0 };
-            let scores = square(|row, before| kept(row, before) * sum(|dim| q(row, dim), |dim| k(before, dim)));
-            let gains = square(|row, before| kept(row, before) * sum(|col| c(row, col), |col| v(before, col)));
+            let kept = |row: usize, before: usize| {
+                if before <= row { (left(chunk, row) - left(chunk, before)).exp2() } else { 0.0 }
+            };
+            let scores =
+                square(|row, before| kept(row, before) * sum(|dim| q(chunk, row, dim), |dim| k(chunk, before, dim)));
+            let gains =
+                square(|row, before| kept(row, before) * sum(|col| c(chunk, row, col), |col| v(chunk, before, col)));
             let by_state = square(|row, dim| {
-                (end - left(row)).exp2() * sum(|col| v(row, col), |col| exit[dim * SIDE + col])
+                (end - left(chunk, row)).exp2() * sum(|col| v(chunk, row, col), |col| exit[dim * SIDE + col])
             });
             let of_v = square(|row, col| {
-                sum(|after| scores[after * SIDE + row], |after| c(after, col))
-                    + (end - left(row)).exp2() * sum(|dim| k(row, dim), |dim| exit[dim * SIDE + col])
+                sum(|after| scores[after * SIDE + row], |after| c(chunk, after, col))
+                    + (end - left(chunk, row)).exp2() * sum(|dim| k(chunk, row, dim), |dim| exit[dim * SIDE + col])
             });
             let of_q = square(|row, dim| {
-                left(row).exp2() * sum(|col| c(row, col), |col| entry(dim, col))
-                    + sum(|before| gains[row * SIDE + before], |before| k(before, dim))
+                left(chunk, row).exp2() * sum(|col| c(chunk, row, col), |col| entry(dim, col))
+                    + sum(|before| gains[row * SIDE + before], |before| k(chunk, before, dim))
             });
             let of_k = square(|row, dim| {
-                by_state[row * SIDE + dim] + sum(|after| gains[after * SIDE + row], |after| q(after, dim))
+                by_state[row * SIDE + dim] + sum(|after| gains[after * SIDE + row], |after| q(chunk, after, dim))
             });
-            for row in 0..SIDE {
-                let of_row = |of: &[f64], dim: usize| of[row * SIDE + dim];
-                decays[first / SIDE + row] = sum(|dim| q(row, dim), |dim| of_row(&of_q, dim))
-                    - sum(|dim| k(row, dim), |dim| of_row(&of_k, dim));
-            }
             let through: f64 = (0..SIDE)
                 .map(|i| {
                     end.exp2() * sum(|col| entry(i, col), |col| exit[i * SIDE + col])
-                        + sum(|dim| k(i, dim), |dim| by_state[i * SIDE + dim])
+                        + sum(|dim| k(chunk, i, dim), |dim| by_state[i * SIDE + dim])
                 })
                 .sum();
-            decays[first / SIDE + SIDE - 1] += through;
-            into_state[first..][..SIDE * SIDE].copy_from_slice(&exit);
-            for (all, of_chunk) in [(&mut dq, of_q), (&mut dk, of_k), (&mut dv, of_v)] {
-                all[first..][..SIDE * SIDE].copy_from_slice(&of_chunk);
+            into_state[state(chunk)..][..square_len].copy_from_slice(&exit);
+            for row in 0..valid(chunk) {
+                let token = chunk * SIDE + row;
+                let of_row = |of: &[f64], dim: usize| of[row * SIDE + dim];
+                decays[token * VALUE_HEADS + head] = sum(|dim| q(chunk, row, dim), |dim| of_row(&of_q, dim))
+                    - sum(|dim| k(chunk, row, dim), |dim| of_row(&of_k, dim))
+                    + if row + 1 == valid(chunk) { through } else { 0.0 };
+                for (all, of_chunk) in [(&mut dq, &of_q), (&mut dk, &of_k), (&mut dv, &of_v)] {
+                    all[(token * VALUE_HEADS + head) * SIDE..][..SIDE].copy_from_slice(&of_chunk[row * SIDE..][..SIDE]);
+                }
             }
             exit = square(|dim, col| {
-                end.exp2() * exit[dim * SIDE + col] + sum(|row| q(row, dim) * left(row).exp2(), |row| c(row, col))
+                end.exp2() * exit[dim * SIDE + col]
+                    + sum(|row| q(chunk, row, dim) * left(chunk, row).exp2(), |row| c(chunk, row, col))
             });
         }
-        into_first.extend(exit);
+        into_first[head * square_len..][..square_len].copy_from_slice(&exit);
     }
     decays.iter_mut().for_each(|decay| *decay *= std::f64::consts::LN_2);
 
     let spec = |kind| ChunkRecurrenceBwdSpec {
         target_sm,
         io_dtype: ReductionIoDType::Bf16,
-        requested_key_heads: 0,
+        requested_key_heads: KEY_HEADS as u32,
         req: RecurrencePlanRequest {
             kind,
             dtype: MmaDType::Bf16,
             decay: DecayKind::PerHead,
             delta_rule: false,
             batch: 1,
-            seq_len: (CHUNKS * SIDE) as u32,
-            num_heads: HEADS as u32,
+            seq_len: TOKENS as u32,
+            num_heads: VALUE_HEADS as u32,
             key_dim: SIDE as u32,
             value_dim: SIDE as u32,
             conv_width: 0,
@@ -240,35 +281,38 @@ fn a_recurrence_by_chunks_goes_back_to_its_gradients() {
             requested_value_block: 0,
         },
     };
-    let (sequence, states) = (sizes(&[HEADS, CHUNKS * SIDE, SIDE]), sizes(&[HEADS, CHUNKS, SIDE, SIDE]));
-    let [q, k, v, cotangent] = [&q, &k, &v, &cotangent].map(|values| upload(&gpu, &mut stream, &sequence, values));
-    let left: Vec<f32> = (0..HEADS * CHUNKS * SIDE)
-        .map(|at| decayed(DecayKind::PerHead, at / (CHUNKS * SIDE), at % SIDE, 0) as f32)
-        .collect();
-    let left = gpu.from_host(&mut stream, BufferDType::F32, &sequence[..2], &left).unwrap();
-    let exits: Vec<f32> = exits.iter().map(|x| *x as f32).collect();
-    let exits = gpu.from_host(&mut stream, BufferDType::F32, &states, &exits).unwrap();
+    let keys = sizes(&[1, TOKENS, KEY_HEADS, SIDE]);
+    let tokens = sizes(&[1, TOKENS, VALUE_HEADS, SIDE]);
+    let states = sizes(&[1, VALUE_HEADS, CHUNKS, SIDE, SIDE]);
+    let [q, k] = [&q, &k].map(|values| upload(&gpu, &mut stream, &keys, values));
+    let [v, cotangent] = [&v, &cotangent].map(|values| upload(&gpu, &mut stream, &tokens, values));
+    let exponents: Vec<f32> =
+        (0..TOKENS * VALUE_HEADS).map(|at| left(at % VALUE_HEADS, at / VALUE_HEADS % SIDE) as f32).collect();
+    let exponents = gpu.from_host(&mut stream, BufferDType::F32, &tokens[..3], &exponents).unwrap();
+    // Each chunk's entering state (`ChunkFwdH`'s), the first chunk's the entering state.
+    let entering: Vec<f32> = entering.iter().map(|x| *x as f32).collect();
+    let entering = gpu.from_host(&mut stream, BufferDType::F32, &states, &entering).unwrap();
     let back = emit_recurrence_chunk_bwd_dq_dh_ptx(spec(RecurrenceKernelKind::ChunkBwdDqDh)).unwrap();
     let state = gpu.zeros(&mut stream, BufferDType::F32, &states).unwrap();
-    let first = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[HEADS, SIDE, SIDE])).unwrap();
-    let [of_q, of_k, of_v] = [(); 3].map(|()| gpu.zeros(&mut stream, BufferDType::Bf16, &sequence).unwrap());
-    let launch = load(&gpu, &back).launch(&[&q, &k, &cotangent, &left], &[&state, &first, &of_v], &[]);
+    let first = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[1, VALUE_HEADS, SIDE, SIDE])).unwrap();
+    let [of_q, of_k, of_v] = [(); 3].map(|()| gpu.zeros(&mut stream, BufferDType::Bf16, &tokens).unwrap());
+    let launch = load(&gpu, &back).launch(&[&q, &k, &cotangent, &exponents], &[&state, &first, &of_v], &[]);
     stream.run(launch.unwrap()).unwrap();
     let each = emit_recurrence_chunk_bwd_wy_key_ptx(spec(RecurrenceKernelKind::ChunkBwdWyKey)).unwrap();
-    let of_left = gpu.zeros(&mut stream, BufferDType::F32, &sequence[..2]).unwrap();
+    let of_exponents = gpu.zeros(&mut stream, BufferDType::F32, &tokens[..3]).unwrap();
     let launch = load(&gpu, &each).launch(
-        &[&q, &k, &v, &cotangent, &exits, &state, &left],
-        &[&of_q, &of_k, &of_left],
+        &[&q, &k, &v, &cotangent, &entering, &state, &exponents],
+        &[&of_q, &of_k, &of_exponents],
         &[],
     );
     stream.run(launch.unwrap()).unwrap();
     for (name, got, want) in [
         ("states", &state, &into_state),
-        ("first state", &first, &into_first),
+        ("entering state", &first, &into_first),
         ("values", &of_v, &dv),
         ("queries", &of_q, &dq),
         ("keys", &of_k, &dk),
-        ("decays", &of_left, &decays),
+        ("decays", &of_exponents, &decays),
     ] {
         assert_near(name, &values(&mut stream, got), want, 0.02);
     }

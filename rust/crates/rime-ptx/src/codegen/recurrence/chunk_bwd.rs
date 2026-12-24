@@ -3,19 +3,23 @@
 //!
 //! - **`emit_recurrence_chunk_bwd_dq_dh_ptx[_with_facts]` (`ChunkBwdDqDh`):**
 //!   Reverse-chunk tensor-core state-adjoint carry (`tcgen05`+TMEM / `wgmma` / `ldmatrix`+`mma.sync`)
-//!   parallelized across `(bh, v_block)` with ZERO atomics, persisting per-chunk adjoint states
-//!   `dH_chunks[BH, num_chunks, Dk, Dv]`, terminal `dH_0[BH, Dk, Dv]`, and `dV_new[BH, T, Dv]`.
+//!   parallelized across `(b hv, v_block)` with ZERO atomics, persisting per-chunk adjoint states
+//!   `dH_chunks[B, Hv, num_chunks, Dk, Dv]`, terminal `dH_0[B, Hv, Dk, Dv]`, and `dV_new[B, T, Hv, Dv]`.
 //! - **`emit_recurrence_chunk_bwd_wy_key_ptx[_with_facts]` (`ChunkBwdWyKey`):**
 //!   Parallel per-chunk tensor-core **`vq = value_block` (`vq=128` on B300/H100) held-sum**
 //!   `dS_qk[C, C] = sum_{v_tile} dO[:, vq] @ V_new[:, vq]^T` + inter-chunk `dQ_inter`/`dK_inter`/
 //!   `dW` + intra-chunk `dS @ K` / `dS^T @ Q` + exact `ln(2)` chain-rule `dG` (`PerHead`/`PerKeyDim`)
 //!   with ZERO `[C, C]` HBM materialization and ZERO atomics.
+//!
+//! Both read the layer's operands as it holds them, `[B, T, H, D]` (`heads`): the queries and keys a key head's,
+//! read in place by its `Hv / Hk` value heads, the rest and every gradient a value head's (a key head's own the
+//! caller's sum of its value heads'); the chunks' states are the forward's entering ones (`ChunkFwdH`'s,
+//! `H_c` at chunk `c`, the first the initial state).
 
 use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
-    AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
-    ScalarParamRule, dtype_bit,
+    AliasRule, FormalKernelAbi, FormalParamRole, GridDimRule, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
 use crate::codegen::gemm::epilogue::emit_tmem_barrier;
@@ -24,14 +28,17 @@ use crate::codegen::prefetch::{
 };
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
-    GeneratedKernel, MmaDType, PtxParam, PtxParamKind, PtxRegDecl, PtxType, SwizzleMode,
-    align_up, core_matrix_lbo_sbo, emit_tcgen05_local_row_map, encode_smem_matrix_desc,
-    encode_tcgen05_idesc_major, encode_tcgen05_smem_desc,
+    GeneratedKernel, MmaDType, PtxRegDecl, PtxType, SwizzleMode, align_up, core_matrix_lbo_sbo,
+    emit_tcgen05_local_row_map, encode_smem_matrix_desc, encode_tcgen05_idesc_major, encode_tcgen05_smem_desc,
 };
 use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::recurrence::{
     DecayKind, PlannedRecurrenceKernel, finalize_planned_recurrence_kernel,
     legalize_recurrence_request,
+};
+use crate::codegen::recurrence::heads::{
+    Column, chunk_states, decay_operand, emit_batch_rows, emit_heads, emit_row_address, head_state, leading_operand,
+    pointer, scalar, token_operand, token_stride, value_head_rows,
 };
 use crate::codegen::recurrence::plan::{
     ChunkBwdSmemLayout, RecurrenceKernelKind, RecurrenceLaunchPlan, RecurrencePlanError,
@@ -39,7 +46,6 @@ use crate::codegen::recurrence::plan::{
 };
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::primitives::{emit_scalar_store_from_f32, io_to_buffer_dtype};
-use crate::codegen::tma::BufferDType;
 
 /// Complete specification for Stage 4 chunked recurrence backward kernels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +62,13 @@ impl ChunkRecurrenceBwdSpec {
     /// The keys' heads (`requested_key_heads`, else the value heads').
     pub const fn key_heads(&self) -> u32 {
         if self.requested_key_heads == 0 { self.req.num_heads } else { self.requested_key_heads }
+    }
+
+    /// Whether the value heads group evenly over the key heads, each key head read by `num_heads / key_heads`
+    /// of them (`emit_heads`' `%r_hk`): every chunked launch's heads, forward and backward.
+    pub const fn grouped(&self) -> bool {
+        let key_heads = self.key_heads();
+        key_heads > 0 && self.req.num_heads.is_multiple_of(key_heads)
     }
 }
 
@@ -610,8 +623,8 @@ pub(super) fn slice_byte_offset(slice_start: u32, row_bytes: u32, is_mn: bool, c
 /// - Runs across chunks `c = num_chunks - 1` down to `0` per `(bh, v_block)` with ZERO atomics.
 /// - Emits `tcgen05`+TMEM (`sm_100a`/`sm_103a`), `wgmma` (`sm_90a`), or `ldmatrix`+`mma.sync`
 ///   (`sm_80`..`sm_89`, `sm_120a`) for every matrix contraction.
-/// - Outputs exact per-chunk exit adjoint states `p_dh_chunks[BH, num_chunks, Dk, Dv]`,
-///   initial-state adjoint `p_dh0[BH, Dk, Dv]`, and total value gradient `p_dv_new[BH, T, Dv]`.
+/// - Outputs exact per-chunk exit adjoint states `p_dh_chunks[B, Hv, num_chunks, Dk, Dv]`,
+///   initial-state adjoint `p_dh0[B, Hv, Dk, Dv]`, and total value gradient `p_dv_new[B, T, Hv, Dv]`.
 pub fn emit_recurrence_chunk_bwd_dq_dh_ptx(
     spec: ChunkRecurrenceBwdSpec,
 ) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
@@ -632,6 +645,9 @@ fn plan_chunk_bwd_dq_dh_internal(
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
         return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
+    }
+    if !spec.grouped() {
+        return Err(RecurrencePlanError::InvalidDimensions);
     }
     let plan: RecurrenceLaunchPlan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
@@ -660,25 +676,13 @@ fn plan_chunk_bwd_dq_dh_internal(
     );
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
-    let f32_mask = dtype_bit(BufferDType::F32);
-    let d_any = DimConstraint::AnyPos;
-    let eq_bh = DimConstraint::EqArgDim { arg: 0, dim: 0 };
-    let eq_t = DimConstraint::EqArgDim { arg: 0, dim: 1 };
-    let eq_dk = DimConstraint::EqArgDim { arg: 0, dim: 2 };
-    let eq_dv = DimConstraint::EqArgDim { arg: 2, dim: 2 };
-    // A chunk a `C` tokens of the sequence, its last a tail of the rest.
-    let eq_nc = DimConstraint::CeilDivArgDim { arg: 0, dim: 1, div: c as u16 };
+    let (hv, hk) = (req.num_heads, spec.key_heads());
 
-    let mut params = vec![
-        PtxParam { name: "p_q".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-        PtxParam { name: "p_k".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-        PtxParam { name: "p_do".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-    ];
-    let mut arg_specs = vec![
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [d_any, d_any, DimConstraint::Fixed(dk), d_any, d_any], same_dtype_as_arg: None },
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any, d_any], same_dtype_as_arg: Some(0) },
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, DimConstraint::Fixed(dv), d_any, d_any], same_dtype_as_arg: Some(0) },
-    ];
+    // The layer's operands as it holds them, `[B, T, H, D]`: the queries and keys a key head's, the rest a
+    // value head's (`heads`).
+    let mut params = vec![pointer("p_q"), pointer("p_k"), pointer("p_do")];
+    let mut arg_specs =
+        vec![leading_operand(io_mask, hk, dk), token_operand(io_mask, hk, dk), token_operand(io_mask, hv, dv)];
     let mut param_roles = vec![
         FormalParamRole::DeviceArg(0),
         FormalParamRole::DeviceArg(1),
@@ -686,52 +690,26 @@ fn plan_chunk_bwd_dq_dh_internal(
     ];
     let mut scalar_rules = vec![ScalarParamRule::Any; 3];
 
-    if req.delta_rule {
-        let idx = arg_specs.len() as u8;
-        params.push(PtxParam { name: "p_w".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(idx));
-        arg_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
-        scalar_rules.push(ScalarParamRule::Any);
-    }
-    match req.decay {
-        DecayKind::None => {}
-        DecayKind::PerHead => {
-            let idx = arg_specs.len() as u8;
-            params.push(PtxParam { name: "p_g".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceArg(idx));
-            arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_bh, eq_t, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-            scalar_rules.push(ScalarParamRule::Any);
-        }
-        DecayKind::PerKeyDim => {
-            let idx = arg_specs.len() as u8;
-            params.push(PtxParam { name: "p_g".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceArg(idx));
-            arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-            scalar_rules.push(ScalarParamRule::Any);
-        }
-    }
     let mut dhf_arg_idx: Option<u8> = None;
-    if req.has_state_out {
+    let optional = [
+        req.delta_rule.then(|| ("p_w", token_operand(io_mask, hv, dk))),
+        decay_operand(req.decay, hv, dk).map(|g| ("p_g", g)),
+        req.has_state_out.then(|| ("p_dh_final", head_state(hv, dk, dv))),
+    ];
+    for (name, arg) in optional.into_iter().flatten() {
         let idx = arg_specs.len() as u8;
-        dhf_arg_idx = Some(idx);
-        params.push(PtxParam { name: "p_dh_final".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        if name == "p_dh_final" {
+            dhf_arg_idx = Some(idx);
+        }
         param_roles.push(FormalParamRole::DeviceArg(idx));
-        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [eq_bh, eq_dk, eq_dv, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
+        params.push(pointer(name));
+        arg_specs.push(arg);
         scalar_rules.push(ScalarParamRule::Any);
     }
 
-    let ret_specs = vec![
-        FormalBufferSpec { dtype_mask: f32_mask, rank: Some(4), dims: [eq_bh, eq_nc, eq_dk, eq_dv, d_any], same_dtype_as_arg: None },
-        FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [eq_bh, eq_dk, eq_dv, d_any, d_any], same_dtype_as_arg: None },
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dv, d_any, d_any], same_dtype_as_arg: Some(0) },
-    ];
-    params.extend([
-        PtxParam { name: "p_dh_chunks".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-        PtxParam { name: "p_dh0".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-        PtxParam { name: "p_dv_new".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-        PtxParam { name: "p_bh".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-        PtxParam { name: "p_seq".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-    ]);
+    let ret_specs = vec![chunk_states(hv, dk, dv), head_state(hv, dk, dv), token_operand(io_mask, hv, dv)];
+    params.extend([pointer("p_dh_chunks"), pointer("p_dh0"), pointer("p_dv_new")]);
+    params.extend(["p_batch", "p_seq"].map(scalar));
     param_roles.extend([
         FormalParamRole::DeviceRet(0),
         FormalParamRole::DeviceRet(1),
@@ -757,11 +735,7 @@ fn plan_chunk_bwd_dq_dh_internal(
     arg_specs,
     ret_specs, scratch_specs: Vec::new(), allowed_aliases, zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
     required_cluster: [1, 1, 1],
-    grid_rules: [
-        GridDimRule::EqArgDim { arg: 0, dim: 0 },
-        GridDimRule::Fixed(dv / bv),
-        GridDimRule::Fixed(1),
-    ],
+    grid_rules: [value_head_rows(hv), GridDimRule::Fixed(dv / bv), GridDimRule::Fixed(1)],
     smem_bytes,
     subbyte_fp4: false,
     tma_expectations: Vec::new(),
@@ -818,6 +792,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         .launch_plan
         .ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
     let req = spec.req;
+    let (hv, hk) = (req.num_heads, spec.key_heads());
     let family = plan.family;
     let is_bw = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
     let is_hopper = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
@@ -874,7 +849,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
     emit_load_global_ptr(&mut body, "%rd_dhc", "p_dh_chunks");
     emit_load_global_ptr(&mut body, "%rd_dh0", "p_dh0");
     emit_load_global_ptr(&mut body, "%rd_dvn", "p_dv_new");
-    body.push("ld.param.u32 %r_BH, [p_bh];".into());
+    emit_batch_rows(&mut body, hv);
     body.push("ld.param.u32 %r_T, [p_seq];".into());
     // The chunks, the last a tail of the sequence's remaining tokens where `C` does not divide it.
     // `ceil(T / C)` as `1 + (T - 1) / C`, which no sequence of a u32's tokens wraps.
@@ -894,6 +869,18 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
     body.push("@%p_oob bra L_EXIT;".into());
     body.push(format!("setp.ge.u32 %p_oob, %r_voff, {dv};"));
     body.push("@%p_oob bra L_EXIT;".into());
+    // Each operand advanced to the head the CTA reads: the queries' and keys' its key head.
+    let mut columns = vec![("%rd_q", "%r_hk", dk * 2), ("%rd_k", "%r_hk", dk * 2), ("%rd_do", "%r_h", dv * 2)];
+    if req.delta_rule {
+        columns.push(("%rd_w", "%r_h", dk * 2));
+    }
+    match req.decay {
+        DecayKind::None => {}
+        DecayKind::PerHead => columns.push(("%rd_g", "%r_h", 4)),
+        DecayKind::PerKeyDim => columns.push(("%rd_g", "%r_h", dk * 4)),
+    }
+    columns.push(("%rd_dvn", "%r_h", dv * 2));
+    emit_heads(&mut body, spec, &columns);
 
     body.push("mov.u64 %rd_smem, smem_cbwd;".into());
     body.push("cvt.u32.u64 %r_smem_base, %rd_smem;".into());
@@ -969,7 +956,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
     let first_row = |body: &mut Vec<String>, step: &str, of: &str| {
         body.push(format!("sub.u32 %r_{of}, %r_NC, {step};"));
         body.push(format!("sub.u32 %r_{of}, %r_{of}, 1;"));
-        body.push(format!("mul.wide.u32 %rd_{of}, %r_bh, %r_T;"));
+        body.push(format!("mul.wide.u32 %rd_{of}, %r_b, %r_T;"));
         body.push(format!("mul.wide.u32 %rd_tmp, %r_{of}, {c};"));
         body.push(format!("add.u64 %rd_{of}, %rd_{of}, %rd_tmp;"));
     };
@@ -990,7 +977,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             body.push("min.u32 %r_lr_src, %r_tid, %r_last_ld;".into());
             body.push("cvt.u64.u32 %rd_tmp, %r_lr_src;".into());
             body.push("add.u64 %rd_load_src, %rd_load, %rd_tmp;".into());
-            body.push("shl.b64 %rd_load_src, %rd_load_src, 2;".into());
+            body.push(format!("mul.lo.u64 %rd_load_src, %rd_load_src, {};", token_stride(hv, 1) * 4));
             body.push("add.u64 %rd_load_src, %rd_load_src, %rd_g;".into());
             body.push("shl.b32 %r_idx, %r_tid, 2;".into());
             body.push("add.u32 %r_saddr, %r_load_dst, %r_idx;".into());
@@ -998,25 +985,27 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             body.push("st.shared.u32 [%r_saddr], %r_g_word;".into());
             body.push(format!("L_GPH_{suffix}:"));
         }
-        let mut copy = |src: &str, slot: usize, row: [u32; 3], core_matrix: bool, tail: Tail, tag: &str| {
-            let [row_bytes, smem_row_bytes, stride_bytes] = row;
+        // Each copy's rows: its bytes read, its shared row's bytes and the bytes between its tokens' rows (a head's
+        // of every head, `token_stride`, in 64 bits).
+        let mut copy = |src: &str, slot: usize, row: (u32, u32, u64), core_matrix: bool, tail: Tail, tag: &str| {
+            let (row_bytes, smem_row_bytes, stride_bytes) = row;
             body.push(format!("add.u32 %r_load_dst, %r_sbase, {};", slots[slot].1 - layout.g_off));
             body.push(format!("mul.lo.u64 %rd_load_src, %rd_load, {stride_bytes};"));
             body.push(format!("add.u64 %rd_load_src, %rd_load_src, {src};"));
             emit_copy_rows(
-                body, "%rd_load_src", "%r_load_dst", c, row_bytes, smem_row_bytes, u64::from(stride_bytes),
-                core_matrix, tail, plan.threads_per_block, &format!("{tag}_{suffix}"),
+                body, "%rd_load_src", "%r_load_dst", c, row_bytes, smem_row_bytes, stride_bytes, core_matrix, tail,
+                plan.threads_per_block, &format!("{tag}_{suffix}"),
             );
         };
         if matches!(req.decay, DecayKind::PerKeyDim) {
-            copy("%rd_g", 0, [dk * 4; 3], false, Tail::Last, "G");
+            copy("%rd_g", 0, (dk * 4, dk * 4, token_stride(hv, dk) * 4), false, Tail::Last, "G");
         }
-        let keys = [dk * 2, dk_pad * 2, dk * 2];
+        let keys = (dk * 2, dk_pad * 2, token_stride(hk, dk) * 2);
         copy("%rd_q", 1, keys, core_matrix, Tail::Zeros, "Q");
         copy("%rd_k", 2, keys, core_matrix, Tail::Zeros, "K");
-        copy("%rd_do_v", 3, [bv * 2, bv * 2, dv * 2], core_matrix, Tail::Zeros, "DO");
+        copy("%rd_do_v", 3, (bv * 2, bv * 2, token_stride(hv, dv) * 2), core_matrix, Tail::Zeros, "DO");
         if req.delta_rule {
-            copy("%rd_w", 4, keys, core_matrix, Tail::Zeros, "W");
+            copy("%rd_w", 4, (dk * 2, dk_pad * 2, token_stride(hv, dk) * 2), core_matrix, Tail::Zeros, "W");
         }
     };
     let step = |body: &mut Vec<String>| {
@@ -1028,7 +1017,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         body.push(format!("mul.lo.u32 %r_valid, %r_cidx, {c};"));
         body.push("sub.u32 %r_valid, %r_T, %r_valid;".into());
         body.push(format!("min.u32 %r_valid, %r_valid, {c};"));
-        body.push(format!("mul.lo.u64 %rd_dvn_c, %rd_cidx, {};", dv * 2));
+        body.push(format!("mul.lo.u64 %rd_dvn_c, %rd_cidx, {};", token_stride(hv, dv) * 2));
         body.push("add.u64 %rd_dvn_c, %rd_dvn_c, %rd_dvn;".into());
         body.push("mul.wide.u32 %rd_tmp, %r_voff, 2;".into());
         body.push("add.u64 %rd_dvn_c, %rd_dvn_c, %rd_tmp;".into());
@@ -1403,9 +1392,9 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
                         let (hi, lo) = (pair * 2 + 1, pair * 2);
                         body.push(format!("{pack_op} %r_pk{pair}, %f_c{hi}, %f_c{lo};"));
                     }
-                    body.push(format!("mad.lo.u32 %r_idx, %r_lrow, {dv}, {};", bv_off + col0));
-                    body.push("mul.wide.u32 %rd_off, %r_idx, 2;".into());
-                    body.push("add.u64 %rd_ptr, %rd_dvn_c, %rd_off;".into());
+                    emit_row_address(
+                        body, "%rd_dvn_c", "%r_lrow", token_stride(hv, dv) * 2, Column::At(bv_off + col0), 2,
+                    );
                     body.push("setp.lt.u32 %p_rowok, %r_lrow, %r_valid;".into());
                     body.push("@%p_rowok st.global.v4.b32 [%rd_ptr], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
                     if req.delta_rule {
@@ -1422,9 +1411,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
                         let f = r0 + ri * 2;
                         body.push(format!("{pack_op} %r_pk0, %f_c{}, %f_c{f};", f + 1));
                         body.push(format!("add.u32 %r_dc, %r_c2, {};", bv_off + g * 8));
-                        body.push(format!("mad.lo.u32 %r_idx, {row_r}, {dv}, %r_dc;"));
-                        body.push("mul.wide.u32 %rd_off, %r_idx, 2;".into());
-                        body.push("add.u64 %rd_ptr, %rd_dvn_c, %rd_off;".into());
+                        emit_row_address(body, "%rd_dvn_c", row_r, token_stride(hv, dv) * 2, Column::Of("%r_dc"), 2);
                         body.push(format!("setp.lt.u32 %p_rowok, {row_r}, %r_valid;"));
                         body.push("@%p_rowok st.global.b32 [%rd_ptr], %r_pk0;".into());
                         if req.delta_rule {
@@ -1547,8 +1534,8 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         PtxRegDecl::named(
             PtxType::U32,
             &[
-                "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_voff", "%r_valid", "%r_last",
-                "%r_valid_ld", "%r_last_ld", "%r_lr_src", "%r_g_word",
+                "%r_B", "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_b", "%r_h", "%r_hk",
+                "%r_voff", "%r_valid", "%r_last", "%r_valid_ld", "%r_last_ld", "%r_lr_src", "%r_g_word",
                 "%r_smem_base", "%r_g_addr", "%r_q_addr", "%r_k_addr", "%r_do_addr", "%r_s_addr",
                 "%r_dhf_addr", "%r_dh16_addr", "%r_bar_mma", "%r_taddr", "%r_tmem_row",
                 "%r_tcol", "%r_lrow", "%r_par", "%r_tmp", "%r_grp", "%r_clane", "%r_c2", "%r_row0",
@@ -1591,9 +1578,9 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
 /// Emits Stage 4 parallel per-chunk `ChunkBwdWyKey` kernel (`vq = value_block`, `128` on B300/
 /// H100) holding `dS_qk[C, C]` across all `v_off = 0, vq, ... < Dv` tiles with ZERO `[C, C]` HBM
 /// materialization and ZERO atomics:
-/// - Computes exact `p_dq[BH, T, Dk]`, `p_dk[BH, T, Dk]`, optional `p_dw[BH, T, Dk]`
+/// - Computes exact `p_dq[B, T, Hv, Dk]`, `p_dk[B, T, Hv, Dk]`, optional `p_dw[B, T, Hv, Dk]`
 ///   (`delta_rule=true`, `- dV_new @ H_c^T`), and optional exact chain-rule `p_dg` (`PerHead`
-///   `[BH, T]` or `PerKeyDim` `[BH, T, Dk]`) using `tcgen05` / `wgmma` / `mma.sync`.
+///   `[B, T, Hv]` or `PerKeyDim` `[B, T, Hv, Dk]`) using `tcgen05` / `wgmma` / `mma.sync`.
 pub fn emit_recurrence_chunk_bwd_wy_key_ptx(
     spec: ChunkRecurrenceBwdSpec,
 ) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
@@ -1614,6 +1601,9 @@ fn plan_chunk_bwd_wy_key_internal(
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
         return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
+    }
+    if !spec.grouped() {
+        return Err(RecurrencePlanError::InvalidDimensions);
     }
     let plan: RecurrenceLaunchPlan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
@@ -1642,30 +1632,18 @@ fn plan_chunk_bwd_wy_key_internal(
     );
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
-    let f32_mask = dtype_bit(BufferDType::F32);
-    let d_any = DimConstraint::AnyPos;
-    let eq_bh = DimConstraint::EqArgDim { arg: 0, dim: 0 };
-    let eq_t = DimConstraint::EqArgDim { arg: 0, dim: 1 };
-    let eq_dk = DimConstraint::EqArgDim { arg: 0, dim: 2 };
-    let eq_dv = DimConstraint::EqArgDim { arg: 2, dim: 2 };
-    // A chunk a `C` tokens of the sequence, its last a tail of the rest.
-    let eq_nc = DimConstraint::CeilDivArgDim { arg: 0, dim: 1, div: c as u16 };
+    let (hv, hk) = (req.num_heads, spec.key_heads());
 
-    let mut params = vec![
-        PtxParam { name: "p_q".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-        PtxParam { name: "p_k".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-        PtxParam { name: "p_v_new".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-        PtxParam { name: "p_do".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-        PtxParam { name: "p_h_chunks".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-        PtxParam { name: "p_dh_chunks".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-    ];
+    // The layer's operands as it holds them, `[B, T, H, D]`: the queries and keys a key head's, the rest and
+    // every gradient a value head's (a key head's own the caller's sum of its value heads').
+    let mut params = ["p_q", "p_k", "p_v_new", "p_do", "p_h_chunks", "p_dh_chunks"].map(pointer).to_vec();
     let mut arg_specs = vec![
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [d_any, d_any, DimConstraint::Fixed(dk), d_any, d_any], same_dtype_as_arg: None },
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any, d_any], same_dtype_as_arg: Some(0) },
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, DimConstraint::Fixed(dv), d_any, d_any], same_dtype_as_arg: Some(0) },
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dv, d_any, d_any], same_dtype_as_arg: Some(0) },
-        FormalBufferSpec { dtype_mask: f32_mask, rank: Some(4), dims: [eq_bh, eq_nc, eq_dk, eq_dv, d_any], same_dtype_as_arg: None },
-        FormalBufferSpec { dtype_mask: f32_mask, rank: Some(4), dims: [eq_bh, eq_nc, eq_dk, eq_dv, d_any], same_dtype_as_arg: None },
+        leading_operand(io_mask, hk, dk),
+        token_operand(io_mask, hk, dk),
+        token_operand(io_mask, hv, dv),
+        token_operand(io_mask, hv, dv),
+        chunk_states(hv, dk, dv),
+        chunk_states(hv, dk, dv),
     ];
     let mut param_roles = vec![
         FormalParamRole::DeviceArg(0),
@@ -1677,71 +1655,33 @@ fn plan_chunk_bwd_wy_key_internal(
     ];
     let mut scalar_rules = vec![ScalarParamRule::Any; 6];
 
-    if req.delta_rule {
-        let idx = arg_specs.len() as u8;
-        params.push(PtxParam { name: "p_dv_new".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(idx));
-        arg_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dv, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
+    let optional = [
+        req.delta_rule.then(|| ("p_dv_new", token_operand(io_mask, hv, dv))),
+        decay_operand(req.decay, hv, dk).map(|g| ("p_g", g)),
+    ];
+    for (name, arg) in optional.into_iter().flatten() {
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        params.push(pointer(name));
+        arg_specs.push(arg);
         scalar_rules.push(ScalarParamRule::Any);
     }
-    match req.decay {
-        DecayKind::None => {}
-        DecayKind::PerHead => {
-            let idx = arg_specs.len() as u8;
-            params.push(PtxParam { name: "p_g".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceArg(idx));
-            arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_bh, eq_t, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-            scalar_rules.push(ScalarParamRule::Any);
-        }
-        DecayKind::PerKeyDim => {
-            let idx = arg_specs.len() as u8;
-            params.push(PtxParam { name: "p_g".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceArg(idx));
-            arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-            scalar_rules.push(ScalarParamRule::Any);
-        }
-    }
 
-    let mut ret_specs = vec![
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any, d_any], same_dtype_as_arg: Some(0) },
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any, d_any], same_dtype_as_arg: Some(0) },
-    ];
-    params.extend([
-        PtxParam { name: "p_dq".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-        PtxParam { name: "p_dk".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-    ]);
+    let mut ret_specs = vec![token_operand(io_mask, hv, dk), token_operand(io_mask, hv, dk)];
+    params.extend([pointer("p_dq"), pointer("p_dk")]);
     param_roles.extend([FormalParamRole::DeviceRet(0), FormalParamRole::DeviceRet(1)]);
     scalar_rules.extend([ScalarParamRule::Any; 2]);
-
-    if req.delta_rule {
-        let ridx = ret_specs.len() as u8;
-        params.push(PtxParam { name: "p_dw".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(ridx));
-        ret_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
+    let returned = [
+        req.delta_rule.then(|| ("p_dw", token_operand(io_mask, hv, dk))),
+        decay_operand(req.decay, hv, dk).map(|g| ("p_dg", g)),
+    ];
+    for (name, ret) in returned.into_iter().flatten() {
+        param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
+        params.push(pointer(name));
+        ret_specs.push(ret);
         scalar_rules.push(ScalarParamRule::Any);
     }
-    match req.decay {
-        DecayKind::None => {}
-        DecayKind::PerHead => {
-            let ridx = ret_specs.len() as u8;
-            params.push(PtxParam { name: "p_dg".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceRet(ridx));
-            ret_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_bh, eq_t, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-            scalar_rules.push(ScalarParamRule::Any);
-        }
-        DecayKind::PerKeyDim => {
-            let ridx = ret_specs.len() as u8;
-            params.push(PtxParam { name: "p_dg".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceRet(ridx));
-            ret_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [eq_bh, eq_t, eq_dk, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-            scalar_rules.push(ScalarParamRule::Any);
-        }
-    }
 
-    params.extend([
-        PtxParam { name: "p_bh".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-        PtxParam { name: "p_seq".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-    ]);
+    params.extend(["p_batch", "p_seq"].map(scalar));
     param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
     scalar_rules.extend([
         ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
@@ -1755,7 +1695,7 @@ fn plan_chunk_bwd_wy_key_internal(
     required_cluster: [1, 1, 1],
     grid_rules: [
         GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: c, mul: 1 },
-        GridDimRule::EqArgDim { arg: 0, dim: 0 },
+        value_head_rows(hv),
         GridDimRule::Fixed(1),
     ],
     smem_bytes,
@@ -1814,6 +1754,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         .launch_plan
         .ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
     let req = spec.req;
+    let (hv, hk) = (req.num_heads, spec.key_heads());
     let family = plan.family;
     let is_bw = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
     let is_hopper = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
@@ -1852,7 +1793,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     }
     emit_load_global_ptr(&mut body, "%rd_dq", "p_dq");
     emit_load_global_ptr(&mut body, "%rd_dk", "p_dk");
-    body.push("ld.param.u32 %r_BH, [p_bh];".into());
+    emit_batch_rows(&mut body, hv);
     body.push("ld.param.u32 %r_T, [p_seq];".into());
     // The chunks, the last a tail of the sequence's remaining tokens where `C` does not divide it.
     // `ceil(T / C)` as `1 + (T - 1) / C`, which no sequence of a u32's tokens wraps.
@@ -1871,6 +1812,25 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     body.push("@%p_oob bra L_EXIT;".into());
     body.push("setp.ge.u32 %p_oob, %r_bh, %r_BH;".into());
     body.push("@%p_oob bra L_EXIT;".into());
+    // Each operand and gradient advanced to the head the CTA reads or writes: the queries and keys its key
+    // head's.
+    let mut columns = vec![
+        ("%rd_q", "%r_hk", dk * 2),
+        ("%rd_k", "%r_hk", dk * 2),
+        ("%rd_vn", "%r_h", dv * 2),
+        ("%rd_do", "%r_h", dv * 2),
+        ("%rd_dq", "%r_h", dk * 2),
+        ("%rd_dk", "%r_h", dk * 2),
+    ];
+    if req.delta_rule {
+        columns.extend([("%rd_dvn", "%r_h", dv * 2), ("%rd_dw", "%r_h", dk * 2)]);
+    }
+    match req.decay {
+        DecayKind::None => {}
+        DecayKind::PerHead => columns.extend([("%rd_g", "%r_h", 4), ("%rd_dg", "%r_h", 4)]),
+        DecayKind::PerKeyDim => columns.extend([("%rd_g", "%r_h", dk * 4), ("%rd_dg", "%r_h", dk * 4)]),
+    }
+    emit_heads(&mut body, spec, &columns);
 
     body.push("mov.u64 %rd_smem, smem_cbwd;".into());
     body.push("cvt.u32.u64 %r_smem_base, %rd_smem;".into());
@@ -1914,22 +1874,24 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     }
 
     // Compute per-chunk global pointers, and the chunk's tokens (`%r_valid`, fewer than `C` in a tail).
-    body.push("mul.wide.u32 %rd_bht, %r_bh, %r_T;".into());
+    // The chunk's first token's row of the batch row's, `b T + t0`, each operand's every head's row apart.
+    body.push("mul.wide.u32 %rd_bht, %r_b, %r_T;".into());
     body.push(format!("mul.lo.u32 %r_t0, %r_cidx, {c};"));
     body.push("sub.u32 %r_valid, %r_T, %r_t0;".into());
     body.push(format!("min.u32 %r_valid, %r_valid, {c};"));
     body.push("sub.u32 %r_last, %r_valid, 1;".into());
     body.push("cvt.u64.u32 %rd_tmp, %r_t0;".into());
     body.push("add.u64 %rd_bht, %rd_bht, %rd_tmp;".into());
-    body.push(format!("mul.lo.u64 %rd_qk_off, %rd_bht, {};", dk * 2));
+    body.push(format!("mul.lo.u64 %rd_qk_off, %rd_bht, {};", token_stride(hk, dk) * 2));
     body.push("add.u64 %rd_q_c, %rd_q, %rd_qk_off;".into());
     body.push("add.u64 %rd_k_c, %rd_k, %rd_qk_off;".into());
+    body.push(format!("mul.lo.u64 %rd_qk_off, %rd_bht, {};", token_stride(hv, dk) * 2));
     body.push("add.u64 %rd_dq_c, %rd_dq, %rd_qk_off;".into());
     body.push("add.u64 %rd_dk_c, %rd_dk, %rd_qk_off;".into());
     if req.delta_rule {
         body.push("add.u64 %rd_dw_c, %rd_dw, %rd_qk_off;".into());
     }
-    body.push(format!("mul.lo.u64 %rd_v_off, %rd_bht, {};", dv * 2));
+    body.push(format!("mul.lo.u64 %rd_v_off, %rd_bht, {};", token_stride(hv, dv) * 2));
     body.push("add.u64 %rd_vn_c, %rd_vn, %rd_v_off;".into());
     body.push("add.u64 %rd_do_c, %rd_do, %rd_v_off;".into());
     if req.delta_rule {
@@ -1940,16 +1902,9 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     body.push("add.u64 %rd_bhc, %rd_bhc, %rd_tmp;".into());
     body.push(format!("mul.lo.u64 %rd_h_off, %rd_bhc, {};", dk * dv * 4));
     body.push("add.u64 %rd_dhc_c, %rd_dhc, %rd_h_off;".into());
-    // Forward `InterChunkState` persists post-update exit states `p_h_chunks[bh, c] = H_{c+1}`.
-    // Chunk `0` therefore enters with `H_0 = 0` (`%p_has_h = false`, skipping `1b`/`1c`/`1d`),
-    // while chunk `c > 0` reads its true entry state from `p_h_chunks[bh, c - 1]`.
-    body.push("setp.gt.u32 %p_has_h, %r_cidx, 0;".into());
-    body.push("sub.u32 %r_prev_c, %r_cidx, 1;".into());
-    body.push("selp.u32 %r_prev_c, %r_prev_c, 0, %p_has_h;".into());
-    body.push("mul.wide.u32 %rd_bhc, %r_bh, %r_NC;".into());
-    body.push("cvt.u64.u32 %rd_tmp, %r_prev_c;".into());
-    body.push("add.u64 %rd_bhc, %rd_bhc, %rd_tmp;".into());
-    body.push(format!("mul.lo.u64 %rd_h_off, %rd_bhc, {};", dk * dv * 4));
+    // The chunked forward (`ChunkFwdH`) holds each chunk's entering state at its own index,
+    // `p_h_chunks[bh, c] = H_c` (chunk 0's the call's initial state, zero or not): the same row as the
+    // adjoints' `p_dh_chunks[bh, c]`.
     body.push("add.u64 %rd_hc_c, %rd_hc, %rd_h_off;".into());
 
     // Zero held FP32 accumulators `smem_ds`, `smem_dq`, `smem_dk`, and optional `smem_dw`.
@@ -1970,14 +1925,15 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         body.push("mov.f32 %f_dgs0, 0f00000000;".into());
         body.push("mov.f32 %f_dgs1, 0f00000000;".into());
         if matches!(req.decay, DecayKind::PerHead) {
-            body.push("shl.b64 %rd_g_c, %rd_bht, 2;".into());
+            body.push(format!("mul.lo.u64 %rd_g_c, %rd_bht, {};", token_stride(hv, 1) * 4));
             body.push("add.u64 %rd_dg_c, %rd_dg, %rd_g_c;".into());
             body.push("add.u64 %rd_g_c, %rd_g, %rd_g_c;".into());
             body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
             body.push("@!%p_in bra L_G_DONE;".into());
             // A tail's tokens past its last hold the last one's exponent: no decay past it.
             body.push("min.u32 %r_tmp, %r_tid, %r_last;".into());
-            body.push("mul.wide.u32 %rd_off, %r_tmp, 4;".into());
+            body.push("cvt.u64.u32 %rd_off, %r_tmp;".into());
+            body.push(format!("mul.lo.u64 %rd_off, %rd_off, {};", token_stride(hv, 1) * 4));
             body.push("add.u64 %rd_ptr, %rd_g_c, %rd_off;".into());
             body.push("ld.global.f32 %f_tmp, [%rd_ptr];".into());
             body.push("shl.b32 %r_soff, %r_tid, 2;".into());
@@ -1985,7 +1941,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
             body.push("L_G_DONE:".into());
         } else {
-            body.push(format!("mul.lo.u64 %rd_g_c, %rd_bht, {};", dk * 4));
+            body.push(format!("mul.lo.u64 %rd_g_c, %rd_bht, {};", token_stride(hv, dk) * 4));
             body.push("add.u64 %rd_dg_c, %rd_dg, %rd_g_c;".into());
             body.push("add.u64 %rd_g_c, %rd_g, %rd_g_c;".into());
             body.push("mov.u32 %r_i, %r_tid;".into());
@@ -1995,9 +1951,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             body.push(format!("div.u32 %r_lr, %r_i, {dk};"));
             body.push(format!("rem.u32 %r_lc, %r_i, {dk};"));
             body.push("min.u32 %r_lr, %r_lr, %r_last;".into());
-            body.push(format!("mad.lo.u32 %r_tmp, %r_lr, {dk}, %r_lc;"));
-            body.push("mul.wide.u32 %rd_off, %r_tmp, 4;".into());
-            body.push("add.u64 %rd_ptr, %rd_g_c, %rd_off;".into());
+            emit_row_address(&mut body, "%rd_g_c", "%r_lr", token_stride(hv, dk) * 4, Column::Of("%r_lc"), 4);
             body.push("ld.global.f32 %f_tmp, [%rd_ptr];".into());
             body.push("shl.b32 %r_soff, %r_i, 2;".into());
             body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
@@ -2023,8 +1977,8 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     body.push("add.u64 %rd_dhc_v, %rd_dhc_c, %rd_voff_f32;".into());
 
     // 1a. `dS_raw[64, 64] += dO[64, vq] @ V_new[64, vq]^T` (`vq=128` held-sum on B300/H100!).
-    emit_stage_gmem_2d_16(&mut body, "%rd_do_v", "%r_sa_addr", c, vq, vq, dv, core_matrix, "DOV");
-    emit_stage_gmem_2d_16(&mut body, "%rd_vn_v", "%r_sb_addr", c, vq, vq, dv, core_matrix, "VNV");
+    emit_stage_gmem_2d_16(&mut body, "%rd_do_v", "%r_sa_addr", c, vq, vq, hv * dv, core_matrix, "DOV");
+    emit_stage_gmem_2d_16(&mut body, "%rd_vn_v", "%r_sb_addr", c, vq, vq, hv * dv, core_matrix, "VNV");
     if core_matrix {
         body.push("fence.proxy.async.shared::cta;".into());
     }
@@ -2038,8 +1992,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     );
     body.push("bar.sync 0;".into());
 
-    // 1b..1d depend on chunk entry state `H_c` (`0` on `cidx == 0` -> skip cleanly!).
-    body.push("@!%p_has_h bra L_SKIP_H_V;".into());
+    // 1b..1d read the chunk's entering state `H_c`.
 
     // 1b. Stage `H_c[dk, vq]` into `stage_b` -> `dQ_inter[64, dk] += dO[64, vq] @ H_c[dk, vq]^T`.
     emit_stage_gmem_f32_to_smem_16(
@@ -2070,7 +2023,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     // 1c. Delta-rule: `dW[64, dk] -= dV_new[64, vq] @ H_c[dk, vq]^T` (`H_c` still hot in `stage_b`!).
     if req.delta_rule {
         body.push("add.u64 %rd_dvn_v, %rd_dvn_c, %rd_voff_16;".into());
-        emit_stage_gmem_2d_16(&mut body, "%rd_dvn_v", "%r_sa_addr", c, vq, vq, dv, core_matrix, "DVNV");
+        emit_stage_gmem_2d_16(&mut body, "%rd_dvn_v", "%r_sa_addr", c, vq, vq, hv * dv, core_matrix, "DVNV");
         if core_matrix {
             body.push("fence.proxy.async.shared::cta;".into());
         }
@@ -2122,11 +2075,10 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             body.push(format!("L_DGSE_{slot}:"));
         }
     }
-    body.push("L_SKIP_H_V:".into());
 
     // 1e. Stage `V_new[64, vq]` into `stage_a` and `dH_{c+1}[dk, vq]` into `stage_b` ->
     //     `dK_inter[64, dk] += V_new[64, vq] @ dH_{c+1}[dk, vq]^T`.
-    emit_stage_gmem_2d_16(&mut body, "%rd_vn_v", "%r_sa_addr", c, vq, vq, dv, core_matrix, "VNV2");
+    emit_stage_gmem_2d_16(&mut body, "%rd_vn_v", "%r_sa_addr", c, vq, vq, hv * dv, core_matrix, "VNV2");
     emit_stage_gmem_f32_to_smem_16(
         &mut body, "%rd_dhc_v", "%r_sb_addr", dk, vq, dv, req.dtype, core_matrix, "DHCV",
     );
@@ -2158,8 +2110,8 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
 
     // 2. Scale inter-chunk `dQ_inter[i, d] *= exp2(g[i, d])`, `dK_inter[i, d] *= exp2(g_end[d] - g[i, d])`,
     //    and stage `Q_c[C, dk]` into `stage_a` and `K_c[C, dk]` into `stage_b`.
-    emit_stage_gmem_2d_16(&mut body, "%rd_q_c", "%r_sa_addr", c, dk, dk, dk, core_matrix, "QC");
-    emit_stage_gmem_2d_16(&mut body, "%rd_k_c", "%r_sb_addr", c, dk, dk, dk, core_matrix, "KC");
+    emit_stage_gmem_2d_16(&mut body, "%rd_q_c", "%r_sa_addr", c, dk, dk, hk * dk, core_matrix, "QC");
+    emit_stage_gmem_2d_16(&mut body, "%rd_k_c", "%r_sb_addr", c, dk, dk, hk * dk, core_matrix, "KC");
     if !matches!(req.decay, DecayKind::None) {
         body.push("mov.u32 %r_i, %r_tid;".into());
         body.push("L_SCALE_INTER:".into());
@@ -2468,7 +2420,12 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     body.push("setp.ge.u32 %p_oob, %r_lr, %r_valid;".into());
     body.push("@%p_oob bra L_ST_GRADS_NEXT;".into());
     body.push("shl.b32 %r_soff, %r_i, 2;".into());
-    body.push("mul.wide.u32 %rd_off, %r_i, 2;".into());
+    // A gradient's row a token's, every value head's row apart, its place in 64 bits (`token_stride`).
+    body.push(format!("rem.u32 %r_lc, %r_i, {dk};"));
+    body.push("cvt.u64.u32 %rd_off, %r_lr;".into());
+    body.push(format!("mul.lo.u64 %rd_off, %rd_off, {};", token_stride(hv, dk) * 2));
+    body.push("mul.wide.u32 %rd_tmp, %r_lc, 2;".into());
+    body.push("add.u64 %rd_off, %rd_off, %rd_tmp;".into());
 
     body.push("add.u32 %r_saddr, %r_dq_addr, %r_soff;".into());
     body.push("ld.shared.f32 %f_v0, [%r_saddr];".into());
@@ -2518,7 +2475,8 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         body.push("add.f32 %f_tmp, %f_tmp, %f_old;".into());
         body.push("L_PKD_DG_ST:".into());
         body.push("mul.f32 %f_tmp, %f_tmp, 0f3f317218;".into()); // * ln(2)
-        body.push("mul.wide.u32 %rd_off4, %r_i, 4;".into());
+        // The gradient's fp32 element at the 16-bit one's place doubled.
+        body.push("shl.b64 %rd_off4, %rd_off, 1;".into());
         body.push("add.u64 %rd_ptr, %rd_dg_c, %rd_off4;".into());
         body.push("st.global.f32 [%rd_ptr], %f_tmp;".into());
     }
@@ -2576,7 +2534,8 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         body.push("bra L_PHD_D;".into());
         body.push("L_PHD_DE:".into());
         body.push("mul.f32 %f_sum, %f_sum, 0f3f317218;".into()); // * ln(2)
-        body.push("mul.wide.u32 %rd_off4, %r_lr, 4;".into());
+        body.push(format!("mul.lo.u32 %r_idx, %r_lr, {hv};"));
+        body.push("mul.wide.u32 %rd_off4, %r_idx, 4;".into());
         body.push("add.u64 %rd_ptr, %rd_dg_c, %rd_off4;".into());
         body.push("st.global.f32 [%rd_ptr], %f_sum;".into());
         body.push("L_PHD_DGE:".into());
@@ -2625,7 +2584,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         PtxRegDecl::named(
             PtxType::Pred,
             &[
-                "%p_t0", "%p_w0", "%p_oob", "%p_done", "%p_in", "%p_has_h", "%p_vdone", "%p_rdone",
+                "%p_t0", "%p_w0", "%p_oob", "%p_done", "%p_in", "%p_vdone", "%p_rdone",
                 "%p_jdone", "%p_ddone", "%p_end", "%p_lrow_ok", "%p_acc", "%p_wait", "%p_cp_row",
             ],
         ),
@@ -2641,8 +2600,8 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         PtxRegDecl::named(
             PtxType::U32,
             &[
-                "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_cidx", "%r_valid", "%r_last",
-                "%r_prev_c", "%r_t0", "%r_voff", "%r_vi", "%r_smem_base", "%r_g_addr",
+                "%r_B", "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_b", "%r_h", "%r_hk",
+                "%r_cidx", "%r_valid", "%r_last", "%r_t0", "%r_voff", "%r_vi", "%r_smem_base", "%r_g_addr",
                 "%r_ds_addr", "%r_dq_addr", "%r_dk_addr", "%r_dw_addr", "%r_sa_addr", "%r_sb_addr",
                 "%r_dgs_addr", "%r_bar_mma", "%r_taddr", "%r_tmem_row", "%r_tcol",
                 "%r_lrow", "%r_turn", "%r_tmp", "%r_grp", "%r_clane", "%r_c2", "%r_row0",

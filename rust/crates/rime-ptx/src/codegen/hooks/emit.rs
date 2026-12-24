@@ -3,7 +3,7 @@
 //! certified (`declared`), each output an FP32 register the family stores as its output's type.
 
 use super::{
-    Axis, Binary, Bits, Compare, Convert, Coordinate, Dtype, Kind, Logic, Node, Program, Unary, Value,
+    Axis, Binary, Bits, Compare, Convert, Coordinate, Dtype, Kind, Logic, Node, Program, Unary, Value, operands,
 };
 use crate::codegen::inst::{PtxStmt, Reg};
 use crate::codegen::ir::{PtxKernel, PtxRegDecl, PtxType};
@@ -135,6 +135,61 @@ pub fn emit(
     program: &Program,
     site: &Site<'_>,
 ) -> Result<Vec<String>, SiteError> {
+    emit_where(body, program, site, |_| true)
+}
+
+/// A run of elements a family makes one after another, at one place along the other coordinate and in one
+/// group: `length` consecutive places along `along` (`Coordinate::Row` or `Coordinate::Col`), the first of them
+/// a multiple of `length`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Run {
+    pub along: Coordinate,
+    pub length: u16,
+}
+
+/// Whether each of `program`'s nodes takes one value at every element of `run`: none reading a lane, which
+/// each element holds its own of, the coordinate along the run, or a side at a place that moves along it. A
+/// side broadcast along the run's coordinate or read at one slot of it keeps its place, and one laid in blocks
+/// along it keeps it where a block is a whole number of runs long, the run starting at a multiple of its length.
+/// A family runs the held nodes once at the run's first element and the rest at each (`emit_where`).
+pub fn held_over(program: &Program, run: Run) -> Vec<bool> {
+    let mut held: Vec<bool> = Vec::with_capacity(program.nodes().len());
+    for node in program.nodes() {
+        let own = match *node {
+            Node::Lane(_) => false,
+            Node::Side(side) => {
+                let index = program.sides()[usize::from(side)].index;
+                let along = if run.along == Coordinate::Col { index.col } else { index.row };
+                match along {
+                    Axis::Broadcast | Axis::Slot { .. } => true,
+                    Axis::Block(span) | Axis::Member { span, .. } => run.length > 0 && span.is_multiple_of(run.length),
+                    Axis::Periodic(period) => period == 1,
+                    Axis::Part { .. } => false,
+                }
+            }
+            Node::Coordinate(coordinate) | Node::Index(coordinate) => coordinate != run.along,
+            _ => true,
+        };
+        let operands_held = operands(node).iter().all(|operand| held[operand.index()]);
+        held.push(own && operands_held);
+    }
+    held
+}
+
+/// The register `value`'s node writes (`emit`), which a family reads a held value from (`held_over`).
+pub fn register(program: &Program, value: Value) -> String {
+    self::value(program, value)
+}
+
+/// [`emit`] of the nodes `wanted` names alone, each into its own register, every output's register returned:
+/// a family runs those a run holds (`held_over`) once and the rest at each of its elements, each reading the
+/// held ones' registers as they were written.
+pub fn emit_where(
+    body: &mut Vec<String>,
+    program: &Program,
+    site: &Site<'_>,
+    wanted: impl Fn(usize) -> bool,
+) -> Result<Vec<String>, SiteError> {
     if site.lanes.len() < usize::from(program.lanes()) {
         return Err(SiteError::Lanes);
     }
@@ -145,6 +200,9 @@ pub fn emit(
         return Err(SiteError::Group);
     }
     for (at, node) in program.nodes().iter().enumerate() {
+        if !wanted(at) {
+            continue;
+        }
         let dst = value(program, Value(at as u16));
         let of = |operand: Value| value(program, operand);
         match *node {
