@@ -1593,9 +1593,11 @@ pub(super) fn emit_bias_grad_points(
     }
 }
 
-/// Lanes whose bits 4, 3 and 2 pick one of eight columns that [`emit_bias_grad_columns`] sums into each fourth lane.
-pub(super) fn emit_lane_columns(body: &mut Vec<String>) {
+/// Lanes whose bits 4, 3 and 2 pick one of eight columns that [`emit_bias_grad_columns`] sums into each fourth lane: the
+/// lane `%r_lane` of thread `tid`, which no map of rows need have made.
+pub(super) fn emit_lane_columns(body: &mut Vec<String>, tid: &str) {
     body.extend([
+        format!("and.b32 %r_lane, {tid}, 31;"),
         "and.b32 %r_gcol, %r_lane, 3;".into(),
         "setp.eq.u32 %p_lead, %r_gcol, 0;".into(),
         "shr.u32 %r_gcol, %r_lane, 2;".into(),
