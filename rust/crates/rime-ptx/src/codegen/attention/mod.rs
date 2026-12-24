@@ -1046,13 +1046,15 @@ fn build_attention_formal_abi(
         _ => {}
     }
     // A cache's codes' scales, the keys' then the values', head-major: `[Hkv, P, size]` of a pool, `[R, Hkv, Skv]` of
-    // rows; `f32` of each token, or an `e8m0` byte of each 32 of its columns.
+    // rows (`[B, S, H, D]` keys' first axis, `[BH, S, D]` keys' over their heads); `f32` of each token, or an `e8m0` byte
+    // of each 32 of its columns.
     if let (Some(codes), Some(cache)) = (codes, surface.cache) {
+        let rows = if tokens { Dim::EqArgDim { arg: k, dim: 0 } } else { Dim::DivArgDim { arg: k, dim: 0, div: heads16 / gqa16 } };
         let places = match cache.pages {
             Some(Pages { size, head_major }) => {
                 [Dim::Fixed(kv_heads), Dim::EqArgDim { arg: k, dim: if head_major { 1 } else { 0 } }, Dim::Fixed(size)]
             }
-            None => [Dim::EqArgDim { arg: k, dim: 0 }, Dim::Fixed(kv_heads), Dim::EqArgDim { arg: k, dim: 1 }],
+            None => [rows, Dim::Fixed(kv_heads), Dim::EqArgDim { arg: k, dim: 1 }],
         };
         // Values in the keys take their keys' scales, which both operands hold.
         for width in [spec.head_dim, if surface.values_in_key { spec.head_dim } else { spec.value_dim }] {
