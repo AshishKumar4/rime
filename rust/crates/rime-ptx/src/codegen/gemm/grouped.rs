@@ -4781,10 +4781,6 @@ pub fn emit_grouped_tgmm_ptx_called(
     let plan = planned
         .launch_plan
         .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
-    let is_block_scaled_in = matches!(
-        spec.req.scale_mode,
-        GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
-    );
     let kernel = match plan.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => build_tgmm_blackwell(
             spec,
