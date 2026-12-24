@@ -373,6 +373,11 @@ impl<'a> AttrMap<'a> {
         })
     }
 
+    /// Whether the composite's schema declares `key`: an attribute it does not is left for `ensure_empty` to refuse.
+    pub(crate) fn declares(&self, key: &str) -> bool {
+        self.schema.is_some_and(|schema| schema.attr(key).is_some())
+    }
+
     fn debug_assert_declared(&self, key: &str, static_default: Option<AttrDefault>) {
         if let Some(schema) = self.schema {
             let spec = schema.attr(key);

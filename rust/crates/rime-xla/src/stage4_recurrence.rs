@@ -1122,7 +1122,8 @@ fn build_recurrence_plan(
     };
     let accurate = attrs.take_bool("accurate", false)?;
     let uses_pdl = attrs.take_bool("uses_pdl", false)?;
-    let inplace = attrs.take_bool("inplace", false)?;
+    // Only the composites that declare it update their state in place; another's `inplace` is refused, not dropped.
+    let inplace = attrs.declares("inplace") && attrs.take_bool("inplace", false)?;
 
     let plan = match kind {
         Stage4RecurrenceKind::RecurrentStep | Stage4RecurrenceKind::RecurrentStepPool => {
