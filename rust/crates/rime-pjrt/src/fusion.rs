@@ -413,6 +413,7 @@ fn fused(program: &Program, node: &Node, constants: &HashMap<Value, ScalarConst>
     }
     let found = match &node.op {
         Op::Constant(literal) => scalar(shape(&node.results[0]).element, literal).map(Fused::Constant),
+        Op::Iota { dim } => Some(Fused::Iota { dim: *dim }),
         Op::Unary(unary) => unary_op(*unary).map(Fused::Unary),
         Op::Binary(binary) => binary_op(*binary).map(Fused::Binary),
         Op::Compare(compare) => Some(Fused::Compare(compare_op(*compare))),
