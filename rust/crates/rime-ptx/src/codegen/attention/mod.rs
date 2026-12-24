@@ -1640,7 +1640,7 @@ fn emit_two_row_scores(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s_gr
                     if cut {
                         let row = surface::query_row(spec, slot);
                         emit_score_mask_pred(body, spec, (&row.tok, &row.pos), "%r_kv_tok");
-                        surface::emit_span_pred(body, spec, slot, "%r_kv_tok", (col_off / 32, col_off % 32));
+                        surface::emit_span_pred(body, spec, (slot, false), "%r_kv_tok", (col_off / 32, col_off % 32));
                         surface::emit_hide(body, spec, &sr, (q_reg, "%r_kv_tok"));
                     }
                     body.push(format!("max.f32 {max_reg}, {max_reg}, %f_s{s_idx};"));
@@ -3324,6 +3324,8 @@ fn build_blackwell_tcgen05_attn_kernel(
     body.extend([
         "mad.lo.u32 %r_bar, %r_b, 8, %r_sbar;".into(),
     ]);
+    // A row's ids of the tile's keys, while its scores are still made: the 128 loads would otherwise meet the 128 scores.
+    surface::emit_id_bits(&mut body, spec, "0", "%r_kv");
     wait(&mut body, "%r_bar", "%r_round", "SM_S", false);
     body.extend([
         "tcgen05.fence::after_thread_sync;".into(),
@@ -3343,8 +3345,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         if masked {
             let row = surface::query_row(spec, "0");
             emit_score_mask_pred(body, spec, (&row.tok, &row.pos), "%r_kv_tok");
-            surface::emit_key_id(body, spec, "%r_kv_tok");
-            surface::emit_span_pred(body, spec, "0", "%r_kv_tok", (col / 32, col % 32));
+            surface::emit_span_pred(body, spec, ("0", true), "%r_kv_tok", (col / 32, col % 32));
             surface::emit_hide(body, spec, sr, ("%r_q_tok", "%r_kv_tok"));
         }
         body.push(format!("max.f32 %f_row_max, %f_row_max, {sr};"));
