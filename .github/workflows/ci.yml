@@ -45,12 +45,13 @@ permissions:
   contents: read
 
 # The account's 40 jobs at once, for all of its repositories, are shared with Dew's trains, so Rime keeps to a few: a
-# branch's run takes four; a run of main those its commit has not passed on its branch, of Linux's tests and packages
-# beside Verus, Miri, Kani and Lean, and then the runtime's three; a release's tag and the nightly run, every platform's
-# eight. Each branch's runs are apart from every other branch's. A run of one job is apart from runs of all, so it ends
-# none of them; a release's run and the nightly one are apart from all.
+# branch's run takes four, its long ones four branches at a time (`passed`); a run of main those its commit has not passed
+# on its branch, of Linux's tests and packages beside Verus, Miri, Kani and Lean, and then the runtime's three; a
+# release's tag and the nightly run, every platform's eight. Each branch's runs are apart from every other branch's. A run
+# of one job is apart from runs of all, so it ends none of them; a release's run, whatever branch starts it, and the
+# nightly one are apart from all.
 concurrency:
-  group: ${{ (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'schedule') && format('ci-{0}', github.run_id) || format('ci-{0}-{1}', github.ref, inputs.job || 'all') }}
+  group: ${{ (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'schedule' || inputs.upload_artifacts) && format('ci-{0}', github.run_id) || format('ci-{0}-{1}', github.ref, inputs.job || 'all') }}
   # A run of main that has started finishes, the newest commit's waiting behind it in place of any older one: a main that
   # moves faster than its matrix runs still has every run it starts finish. A newer run of a branch ends an older one.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -61,9 +62,13 @@ jobs:
   # whole, on every platform, and starts main's where it does not pass (release.yml's `main`). The packages and the
   # runtime no branch's run has. A pull request's run checks its merge, not its commit. Where GitHub does not say, every
   # job runs.
+  #
+  # And a branch's run's lane, one of four. A lane has one of each long job at a time, the next runs' waiting in their order
+  # and holding no runner: the branches' runs of a busy hour took 24 of the account's 40 jobs, and a train of Dew's waited
+  # twelve minutes for its runners.
   passed:
     name: What this commit passed already
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    if: ${{ !startsWith(github.ref, 'refs/tags/') && !inputs.upload_artifacts && (github.event_name == 'push' || github.ref != 'refs/heads/main') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     continue-on-error: true
@@ -72,8 +77,14 @@ jobs:
       contents: read
     outputs:
       jobs: ${{ steps.asked.outputs.jobs }}
+      lane: ${{ steps.placed.outputs.lane }}
     steps:
+      - id: placed
+        if: github.ref != 'refs/heads/main'
+        run: echo "lane=$((GITHUB_RUN_NUMBER % 4 + 1))" >> "$GITHUB_OUTPUT"
+
       - id: asked
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -107,6 +118,9 @@ jobs:
     name: Build, test & package (${{ matrix.name }}, ${{ matrix.part }})
     needs: passed
     if: ${{ !cancelled() && !(contains(needs.passed.outputs.jobs, 'tests') && contains(needs.passed.outputs.jobs, 'packages')) && (!inputs.job || inputs.job == 'all' || inputs.job == 'rust' || inputs.job == 'packages') }}
+    concurrency:
+      group: ${{ matrix.name }}-${{ matrix.part }}-${{ needs.passed.outputs.lane || github.run_id }}
+      queue: max
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
@@ -447,6 +461,9 @@ jobs:
     name: Kani harnesses
     needs: passed
     if: ${{ !cancelled() && !contains(needs.passed.outputs.jobs, 'kani') && (!inputs.job || inputs.job == 'all' || inputs.job == 'kani') }}
+    concurrency:
+      group: kani-${{ needs.passed.outputs.lane || github.run_id }}
+      queue: max
     runs-on: ubuntu-latest
     # Every harness, two at a time, each at its limit below.
     timeout-minutes: 180
@@ -517,6 +534,9 @@ jobs:
     name: Aeneas Lean 4 proofs & audit
     needs: passed
     if: ${{ !cancelled() && !contains(needs.passed.outputs.jobs, 'lean') && (!inputs.job || inputs.job == 'all' || inputs.job == 'lean') }}
+    concurrency:
+      group: lean-${{ needs.passed.outputs.lane || github.run_id }}
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
