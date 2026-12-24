@@ -22,6 +22,9 @@ pub struct Kernel {
     /// The bytes of each buffer that only its launches use, which a step writes after its results. A buffer of the device
     /// is aligned to any that a kernel asks for.
     pub scratch: Vec<u64>,
+    /// The products it multiplies and adds, where it multiplies matrices; none for any other, which takes as long as its
+    /// memory does.
+    pub products: f64,
     /// What it computes, where that is no composite.
     pub plain: Option<Plain>,
     /// Results that it adds into, each with the operand that holds what it adds to.
@@ -184,7 +187,7 @@ impl Kernel {
             XlaError::UnsupportedLoops(_) => Error::unimplemented(why.to_string()),
             _ => Error::internal(format!("{plain:?}: {why}")),
         })?;
-        Ok(Self { name: name.into(), launches: vec![code], scratch: Vec::new(), updates, plain: Some(plain) })
+        Ok(Self { name: name.into(), launches: vec![code], scratch: Vec::new(), products: 0.0, updates, plain: Some(plain) })
     }
 
     /// The kernel for `node` on `target`, where Rime has one.
@@ -196,6 +199,10 @@ impl Kernel {
         let Some(Wanted { name, version, attrs, operands, results }) = wanted(program, node) else {
             return Ok(Found::Nothing(None));
         };
+        // A product's every result sums the depth of its first operand's rows, `[.., M, K]` in kernel order.
+        let is_product = name == COMPOSITE_STAGE4_GEMM || name == COMPOSITE_BATCHED_GEMM;
+        let depth = operands.first().and_then(|first| first.dims.last()).copied().unwrap_or(0);
+        let products = if is_product { results.iter().map(|to| to.count() as f64).sum::<f64>() * depth as f64 } else { 0.0 };
         let because = |why: &str| Ok(Found::Nothing(Some(format!("{name}, {why}"))));
         let (Some(operands), Some(results)) = (tensors(operands.iter()), tensors(results.iter())) else {
             return because("of types no kernel takes");
@@ -233,6 +240,6 @@ impl Kernel {
         };
         let compiled = compile_kernel_with_abi(&request).map_err(|why| Error::internal(format!("{name}: {why}")))?;
         let scratch = compiled.response.scratch_buffers.iter().map(|buffer| buffer.size_bytes).collect();
-        Ok(Found::Kernel(Box::new(Self { name, launches: compiled.emitted, scratch, updates, plain: None })))
+        Ok(Found::Kernel(Box::new(Self { name, launches: compiled.emitted, scratch, products, updates, plain: None })))
     }
 }
