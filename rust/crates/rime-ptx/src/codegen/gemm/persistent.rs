@@ -2364,20 +2364,19 @@ pub fn plan_stage4_gemm_hooked(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    let admit_plan = |plan: &GemmLaunchPlan, swz: Option<SwizzleMode>| -> bool {
+    let admit_plan = |plan: &GemmLaunchPlan, swz: Option<SwizzleMode>| -> Result<(), GemmPlanError> {
         let ef = plan.exec_family();
-        if hooks.sums_on(ef, plan.tile_n, spec.req).is_err() {
-            return false;
-        }
+        hooks.sums_on(ef, plan.tile_n, spec.req)?;
         if matches!(
             ef,
             NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync
         ) && spec.req.dtype.is_block_scaled_fp4()
             && matches!(plan.family, NvidiaIsaFamily::AmpereAdaMmaSync)
         {
-            return false;
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
-        hooks.read_on(!spec.b_kn || swz.is_some()).is_ok()
+        hooks.read_on(!spec.b_kn || swz.is_some())?;
+        Ok(())
     };
     let (_, plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_request_for_layout(
         spec.req,
@@ -2387,16 +2386,6 @@ pub fn plan_stage4_gemm_hooked(
         admit_plan,
     )?;
     let exec_family = plan.exec_family();
-    hooks.sums_on(exec_family, plan.tile_n, spec.req)?;
-    if matches!(
-        exec_family,
-        NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync
-    ) && spec.req.dtype.is_block_scaled_fp4()
-        && matches!(plan.family, NvidiaIsaFamily::AmpereAdaMmaSync)
-    {
-        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
-    }
-    hooks.read_on(!spec.b_kn || b_kn_swz.is_some())?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let sc_tag = if spec.epilogue_scales.any() {
         format!("_sc{:x}", spec.epilogue_scales.to_mask())
