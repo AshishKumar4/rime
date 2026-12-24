@@ -143,6 +143,7 @@ pub fn rewrite_graph_admitted_with(
         .ok_or_else(|| XlaError::Wire(format!("unsupported CUDA target {target:?}")))?;
     let facts = device_facts(sm, target.smem_per_block_optin, target.sm_count)
         .map_err(XlaError::Verification)?;
+    graph.validate().map_err(XlaError::Wire)?;
     Ok(rime_fusion::rewrite_graph_with_admission(graph, facts, options, |rep| {
         plan_replacement(target, rep).is_some_and(|plan| also(rep, &plan))
     }))
@@ -276,7 +277,9 @@ impl GraphRewriteRequest {
             outputs.push(ValueId(vid));
         }
         r.finish()?;
-        Ok(Self { target, options, graph: Graph { values, nodes, outputs } })
+        let graph = Graph { values, nodes, outputs };
+        graph.validate().map_err(XlaError::Wire)?;
+        Ok(Self { target, options, graph })
     }
 }
 
@@ -576,6 +579,10 @@ fn encode_op(w: &mut WireWriter, op: &Op) -> Result<(), XlaError> {
             w.write_u8(18);
             w.write_str(opcode)?;
         }
+        Op::Iota { dim } => {
+            w.write_u8(19);
+            w.write_u32(u32::try_from(*dim).map_err(|_| XlaError::Wire("iota dim overflow".into()))?);
+        }
     }
     Ok(())
 }
@@ -634,6 +641,7 @@ fn decode_op(r: &mut WireReader<'_>) -> Result<Op, XlaError> {
             Op::Composite { name, version, attrs }
         }
         18 => Op::Opaque { opcode: r.read_str("opaque opcode")? },
+        19 => Op::Iota { dim: r.read_u32()? as usize },
         tag => return Err(XlaError::Wire(format!("unknown Op tag {tag}"))),
     })
 }
@@ -952,5 +960,54 @@ mod tests {
         .unwrap();
         assert!(saw_plan.get(), "caller predicate receives the exact RegionPlanResponse");
         assert!(filtered.replacements.is_empty());
+
+        // Verify RXGW decode rejects SSA cycles / arity mismatches cleanly.
+        let mut bad_g = Graph::default();
+        let (_, p) = bad_g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::F32, [4])]);
+        bad_g.nodes.push(Node {
+            id: NodeId(1),
+            op: Op::Convert,
+            operands: vec![ValueId(1)], // self-cycle
+            results: vec![ValueId(1)],
+        });
+        bad_g.values.push(Shape::new(FusionDtype::F32, [4]));
+        bad_g.outputs = vec![p[0]];
+        let bad_bytes = GraphRewriteRequest {
+            target,
+            options: RewriteOptions::default(),
+            graph: bad_g,
+        }
+        .encode()
+        .unwrap();
+        assert!(GraphRewriteRequest::decode(&bad_bytes).is_err());
+
+        // Verify existing plain `rime.gemm` composite absorbs surrounding bias+SiLU into `hook=`
+        // and passes real `plan_region` + `compile_kernel` -> PTX.
+        let mut cg = Graph::default();
+        let (_, ca) = cg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [128, 256])]);
+        let (_, cb) = cg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
+        let (_, cbias) = cg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [256])]);
+        let (_, cgemm) = cg.push_node(
+            Op::Composite {
+                name: "rime.gemm".into(),
+                version: 1,
+                attrs: vec![
+                    ("b_layout".into(), AttrVal::Str("kn".into())),
+                    ("epilogue".into(), AttrVal::Str("plain".into())),
+                ],
+            },
+            vec![ca[0], cb[0]],
+            vec![Shape::new(FusionDtype::F32, [128, 256])],
+        );
+        let (_, cb_b) = cg.push_node(Op::Broadcast { dims: vec![1] }, vec![cbias[0]], vec![Shape::new(FusionDtype::Bf16, [128, 256])]);
+        let (_, cb_f) = cg.push_node(Op::Convert, vec![cb_b[0]], vec![Shape::new(FusionDtype::F32, [128, 256])]);
+        let (_, cadd) = cg.push_node(Op::Binary(BinaryOp::Add), vec![cgemm[0], cb_f[0]], vec![Shape::new(FusionDtype::F32, [128, 256])]);
+        let (_, csilu) = cg.push_node(Op::Unary(UnaryOp::Silu), vec![cadd[0]], vec![Shape::new(FusionDtype::F32, [128, 256])]);
+        let (_, cout) = cg.push_node(Op::Convert, vec![csilu[0]], vec![Shape::new(FusionDtype::Bf16, [128, 256])]);
+        cg.outputs = vec![cout[0]];
+        let cplan = rewrite_graph_admitted(&cg, target, &RewriteOptions::default()).unwrap();
+        assert_eq!(cplan.replacements.len(), 1);
+        assert!(cplan.replacements[0].attrs.iter().any(|(k, _)| k == "hook"));
+        assert!(plan_replacement(target, &cplan.replacements[0]).is_some());
     }
 }

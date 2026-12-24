@@ -526,22 +526,22 @@ fn plan_attention_decode(
 
 /// Whether a decode call (`DecodeDirect`, `DecodeSplitKv` or the `DecodeMerge` after one) runs on the prefill forward
 /// over a cache (`plan_decode_forward`): where tensor cores take its type and heads (`tensor_cores_take_decode`) and a
-/// tile of the forward fits the target, the one asked for (`requested_block_kv`, which the forward takes or refuses) or
-/// one `decode_tile_fits` finds. The vector kernels (`plan_attention_decode`) take the rest: fp32, and heads whose queries
-/// leave no tile of keys room beside them (MLA's on 99 KiB of shared memory).
+/// tile of the forward fits the target (`decode_tile_fits`, of the keys asked for where `requested_block_kv` asks). The
+/// vector kernels (`plan_attention_decode`), which take the keys asked for alike, take the rest: fp32, and heads whose
+/// queries leave no tile of keys room beside them (MLA's on 99 KiB of shared memory).
 pub fn decode_runs_on_forward(req: AttentionPlanRequest, facts: NvidiaTargetFacts, gqa_ratio: u32) -> bool {
     // Of the heads as wide as the forward's tiles (`tiled_request`), none where they tile on no tensor core.
     match tiled_request(req) {
         Ok(tiled) => {
             tensor_cores_take_decode(facts.family, tiled.dtype, tiled.head_dim, tiled.value_dim)
-                && (tiled.requested_block_kv > 0 || decode_tile_fits(tiled, facts, gqa_ratio))
+                && decode_tile_fits(tiled, facts, gqa_ratio)
         }
         Err(_) => false,
     }
 }
 
-/// Whether some tile of the forward a decode runs on fits the target: `pick_decode_key_tile`'s, of the rows and packed
-/// heads `plan_decode_forward` takes.
+/// Whether some tile of the forward a decode runs on fits the target: `pick_decode_key_tile`'s (of the keys asked for
+/// where the call asks), of the rows and packed heads `plan_decode_forward` takes.
 fn decode_tile_fits(req: AttentionPlanRequest, facts: NvidiaTargetFacts, gqa_ratio: u32) -> bool {
     let rows = decode_tile_rows(req, facts.family, gqa_ratio);
     let packed = decode_packed_heads(gqa_ratio, rows);

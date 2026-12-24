@@ -5922,10 +5922,14 @@ mod tests {
             uses_pdl: false,
             ..dec_req
         };
+        // Keys asked for 16 at a time route alike, the vector kernels taking them as asked (Astra on 4cbc2006).
         for (sm, on_forward) in [(TargetSm::Sm86, false), (TargetSm::Sm90a, true)] {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
-            assert_eq!(decode_runs_on_forward(mla640, facts, 8), on_forward, "{sm:?}");
-            assert_eq!(derive_attention_plan(mla640, facts).unwrap().uses_tensor_core, on_forward, "{sm:?}");
+            for requested_block_kv in [0, 16] {
+                let req = AttentionPlanRequest { requested_block_kv, ..mla640 };
+                assert_eq!(decode_runs_on_forward(req, facts, 8), on_forward, "{sm:?} {requested_block_kv}");
+                assert_eq!(derive_attention_plan(req, facts).unwrap().uses_tensor_core, on_forward, "{sm:?} {requested_block_kv}");
+            }
         }
 
         // Auto prefill tile/stage selection on tight-SMEM sm_89 (L4, 99 KiB) for D=192 BF16:

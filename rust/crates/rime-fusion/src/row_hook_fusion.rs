@@ -5,13 +5,13 @@
 //! casts, broadcasts, multiple escaping outputs) directly into the composite's `hook=` attribute,
 //! eliminating the extra memory round-trip of `dx`.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::rows::hooked::validate_row_program;
 
 use crate::RewriteOptions;
-use crate::hook_build::{TileGrid, compile_hook_subgraph};
+use crate::hook_build::{TileGrid, collect_forward_elementwise_region, compile_hook_subgraph};
 use crate::ir::{AttrVal, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, ValueId};
 
 const MAX_ROW_HOOK_NODES: usize = 24;
@@ -30,7 +30,7 @@ pub fn fuse_row_hooks(
         if claimed.contains(&node.id) {
             continue;
         }
-        let Op::Composite { name, attrs, .. } = &node.op else {
+        let Op::Composite { name, version: 1, attrs } = &node.op else {
             continue;
         };
         if name != "rime.row_norm_bwd" {
@@ -72,74 +72,28 @@ fn try_hook_row_norm_bwd(
     dx_val: ValueId,
     grid: &TileGrid,
 ) -> Option<Replacement> {
-    let mut region_nodes: Vec<NodeId> = Vec::new();
-    let mut region_set: HashSet<NodeId> = HashSet::new();
-    region_set.insert(anchor_id);
+    let region = collect_forward_elementwise_region(
+        graph,
+        index,
+        claimed,
+        anchor_id,
+        dx_val,
+        grid,
+        MAX_ROW_HOOK_NODES,
+        |op| op.is_elementwise(),
+        false,
+    )?;
 
-    let mut frontier: VecDeque<NodeId> = VecDeque::new();
-    for &u in index.users_of(dx_val) {
-        frontier.push_back(u);
-    }
-
-    while let Some(cand_id) = frontier.pop_front() {
-        if region_nodes.len() >= MAX_ROW_HOOK_NODES {
-            break;
-        }
-        if claimed.contains(&cand_id) || region_set.contains(&cand_id) {
-            continue;
-        }
-        let cand = graph.node(cand_id);
-        if cand.results.len() != 1 || !cand.op.is_elementwise() {
-            continue;
-        }
-        let res = cand.results[0];
-        if !grid.matches_element_grid(graph.value_shape(res)) {
-            continue;
-        }
-
-        // Cycle-freedom check: no external operand of `cand` may depend on `region_set`.
-        let side_targets: HashSet<NodeId> = cand
-            .operands
-            .iter()
-            .filter_map(|&op| index.producer_of(op).map(|(p, _)| p))
-            .filter(|p| !region_set.contains(p))
-            .collect();
-        if !side_targets.is_empty() {
-            let region_vec: Vec<NodeId> = region_set.iter().copied().collect();
-            if index.reaches_any(graph, &region_vec, &side_targets) {
-                continue;
-            }
-        }
-
-        region_set.insert(cand_id);
-        region_nodes.push(cand_id);
-        for &u in index.users_of(res) {
-            frontier.push_back(u);
-        }
-    }
-
-    if region_nodes.is_empty() {
-        return None;
-    }
-
-    region_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
-
-    let mut hook_outs: Vec<ValueId> = Vec::new();
-    let last_res = graph.node(*region_nodes.last()?).results[0];
-    if index.escapes(last_res, &region_set) {
-        hook_outs.push(last_res);
-    }
-    for &nid in &region_nodes {
-        let r = graph.node(nid).results[0];
-        if r != last_res && index.escapes(r, &region_set) {
-            hook_outs.push(r);
-        }
-    }
-    if hook_outs.is_empty() {
-        return None;
-    }
-
-    let compiled = compile_hook_subgraph(graph, index, grid, &[dx_val], &region_nodes, &hook_outs)?;
+    // `rows/norm.rs:1335` already rounds `dx` to `io_dtype` before feeding hook lane 0.
+    let compiled = compile_hook_subgraph(
+        graph,
+        index,
+        grid,
+        &[dx_val],
+        &region.nodes,
+        &region.outputs,
+        false,
+    )?;
     // Validate against Rime's real row-hook contract (lane kind, FP8 target support, side rank).
     if validate_row_program(&compiled.program, 1, target).is_err() {
         return None;
@@ -159,7 +113,7 @@ fn try_hook_row_norm_bwd(
     // Exact `rime.row_norm_bwd` hooked ABI (`rows/norm.rs:1573-1628`):
     // `[dx (slot 0, auxiliary if absorbed privately), original non-dx results..., hook_outs...]`.
     let dx_shape = graph.value_shape(dx_val);
-    let dx_slot = if index.escapes(dx_val, &region_set) {
+    let dx_slot = if index.escapes(dx_val, &region.region_set) {
         SlotShape::bound(dx_val, dx_shape.dtype, vec![grid.rows, grid.cols])
     } else {
         SlotShape::auxiliary(dx_shape.dtype, vec![grid.rows, grid.cols])
@@ -169,23 +123,21 @@ fn try_hook_row_norm_bwd(
         let sh = graph.value_shape(orig_r);
         results.push(SlotShape::bound(orig_r, sh.dtype, sh.dims.clone()));
     }
-    // Avoid duplicating `dx_val` in `hook_outs` if it is already kept at slot 0; only emit
-    // `compiled.outputs` that are not bare `dx_val` (already covered by slot 0).
     results.extend(compiled.outputs.iter().cloned());
 
     let mut attrs = orig_attrs.to_vec();
     attrs.push(("hook".to_owned(), AttrVal::Str(compiled.program.canonical())));
 
     let mut replaced_nodes = vec![anchor_id];
-    replaced_nodes.extend(&region_nodes);
+    replaced_nodes.extend(&region.nodes);
 
     let mut eliminated_bytes = 0u64;
-    if !index.escapes(dx_val, &region_set) {
+    if !index.escapes(dx_val, &region.region_set) {
         eliminated_bytes += graph.value_shape(dx_val).byte_size().unwrap_or(0);
     }
-    for &nid in &region_nodes {
+    for &nid in &region.nodes {
         let r = graph.node(nid).results[0];
-        if !index.escapes(r, &region_set) {
+        if !index.escapes(r, &region.region_set) {
             eliminated_bytes += graph.value_shape(r).byte_size().unwrap_or(0);
         }
     }
