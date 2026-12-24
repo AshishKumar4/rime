@@ -282,6 +282,20 @@ theorem int_neg_spec (width : Std.U32) (a : Std.U64) (hw : width.val ≤ 64) :
   intro r hr
   rw [hr, hi1, hi]
 
+/-- `1 << 32 : u64`: `2 ^ 32`, the modulus Rime reads a 32-bit amount by. -/
+private theorem two32_spec : (1#u64 <<< 32#i32) ⦃ i => i.val = 2 ^ 32 ⦄ := by
+  apply WP.spec_mono (U64.ShiftLeft_IScalar_spec 1#u64 32#i32 (by decide) (by decide))
+  intro i ⟨hi, _⟩
+  rw [hi, show (1#u64 : Std.U64).val = 1 from rfl, show (32#i32 : Std.I32).toNat = 32 from rfl, Nat.one_shiftLeft]
+  exact Nat.mod_eq_of_lt (by simp only [U64.size, U64.numBits, UScalarTy.numBits]; norm_num)
+
+/-- A 32-bit amount as Rime reads it, `b % 2 ^ 32`: `b` itself for every amount a 32-bit register holds. -/
+private theorem amount_spec (b i : Std.U64) (hi : i.val = 2 ^ 32) (hb : b.val < 2 ^ 32) :
+    (b % i) ⦃ by1 => by1.val = b.val ⦄ := by
+  apply WP.spec_mono (U64.rem_spec b (by rw [hi]; positivity))
+  intro by1 h
+  rw [h, hi, Nat.mod_eq_of_lt hb]
+
 /-- `shl(width, a, by)`, `by` a 32-bit amount: none of `a`'s bits where `by` is the width or more, else the last `width`
 bits of `a` shifted by `by`. -/
 theorem shl_spec (width : Std.U32) (a b : Std.U64) (hw : width.val ≤ 64) (hb : b.val < 2 ^ 32) :
@@ -290,17 +304,10 @@ theorem shl_spec (width : Std.U32) (a b : Std.U64) (hw : width.val ≤ 64) (hb :
   have ha : a.val < 2 ^ 64 := by scalar_tac
   unfold codegen.semantics.shl
   simp only [lift, bind_ok]
-  apply WP.spec_bind (U64.ShiftLeft_IScalar_spec 1#u64 32#i32 (by decide) (by decide))
-  intro i ⟨hi, _⟩
-  have h1u : (1#u64 : Std.U64).val = 1 := rfl
-  have h32 : (32#i32 : Std.I32).toNat = 32 := rfl
-  have hi' : i.val = 2 ^ 32 := by
-    rw [hi, h1u, h32, Nat.one_shiftLeft]
-    exact Nat.mod_eq_of_lt (by simp only [U64.size, U64.numBits, UScalarTy.numBits]; norm_num)
-  have hnz : i.val ≠ 0 := by rw [hi']; positivity
-  apply WP.spec_bind (U64.rem_spec b hnz)
-  intro by1 hby1
-  have hby : by1.val = b.val := by rw [hby1, hi', Nat.mod_eq_of_lt hb]
+  apply WP.spec_bind two32_spec
+  intro i hi'
+  apply WP.spec_bind (amount_spec b i hi' hb)
+  intro by1 hby
   have hwc : (UScalar.cast .U64 width).val = width.val := by
     rw [UScalar.cast_val_eq]; apply Nat.mod_eq_of_lt; simp only [UScalarTy.numBits]; omega
   by_cases hge : width.val ≤ b.val
@@ -792,17 +799,10 @@ theorem shr_spec (s : Bool) (width : Std.U32) (a b : Std.U64) (hw : IntWidth wid
   have hw64 := hw.le_64
   unfold codegen.semantics.shr
   simp only [lift, bind_ok]
-  apply WP.spec_bind (U64.ShiftLeft_IScalar_spec 1#u64 32#i32 (by decide) (by decide))
-  intro i ⟨hi, _⟩
-  have h1u : (1#u64 : Std.U64).val = 1 := rfl
-  have h32 : (32#i32 : Std.I32).toNat = 32 := rfl
-  have hi' : i.val = 2 ^ 32 := by
-    rw [hi, h1u, h32, Nat.one_shiftLeft]
-    exact Nat.mod_eq_of_lt (by simp only [U64.size, U64.numBits, UScalarTy.numBits]; norm_num)
-  have hnz : i.val ≠ 0 := by rw [hi']; positivity
-  apply WP.spec_bind (U64.rem_spec b hnz)
-  intro by1 hby1
-  have hby : by1.val = b.val := by rw [hby1, hi', Nat.mod_eq_of_lt hb]
+  apply WP.spec_bind two32_spec
+  intro i hi'
+  apply WP.spec_bind (amount_spec b i hi' hb)
+  intro by1 hby
   have hwc : (UScalar.cast .U64 width).val = width.val := by
     rw [UScalar.cast_val_eq]; apply Nat.mod_eq_of_lt; simp only [UScalarTy.numBits]; omega
   split
@@ -867,17 +867,12 @@ theorem funnel_spec (low high b : Std.U64) (hb : b.val < 2 ^ 32) :
   intro all hall
   have h32u : (32#u32 : Std.U32).val = 32 := rfl
   rw [h32u] at hall
-  apply WP.spec_bind (U64.ShiftLeft_IScalar_spec 1#u64 32#i32 (by decide) (by decide))
-  intro i ⟨hi, _⟩
+  apply WP.spec_bind two32_spec
+  intro i hi'
+  apply WP.spec_bind (amount_spec b i hi' hb)
+  intro by1 hby
   have h1u : (1#u64 : Std.U64).val = 1 := rfl
-  have h32 : (32#i32 : Std.I32).toNat = 32 := rfl
-  have hi' : i.val = 2 ^ 32 := by
-    rw [hi, h1u, h32, Nat.one_shiftLeft]
-    exact Nat.mod_eq_of_lt (by simp only [U64.size, U64.numBits, UScalarTy.numBits]; norm_num)
   have hnz : i.val ≠ 0 := by rw [hi']; positivity
-  apply WP.spec_bind (U64.rem_spec b hnz)
-  intro by1 hby1
-  have hby : by1.val = b.val := by rw [hby1, hi', Nat.mod_eq_of_lt hb]
   have h32v : (32#u64 : Std.U64).val = 32 := rfl
   have tail : ∀ by2 : Std.U64, by2.val = min b.val 32 →
       (do
