@@ -630,6 +630,9 @@ def guarantees : List Guarantee := [
   { entry := `rime_ptx.codegen.semantics.int_rem, proof := `Rime.Ptx.Semantics.int_rem_refines
     domain := "every integer type of 8, 16, 32 or 64 bits, signed or not, and pair of words whose divisor reads other than zero: NV.PTX.Sem.Int.rem"
     trusts := [`core.num.I128.rem_euclid] },
+  { entry := `rime_ptx.codegen.semantics.shr, proof := `Rime.Ptx.Semantics.shr_refines
+    domain := "every integer type of 8, 16, 32 or 64 bits, signed or not, word and 32-bit amount: NV.PTX.Sem.Int.shr"
+    trusts := [`core.num.I128.div_euclid, `core.num.I128.rem_euclid] },
   { entry := `rime_ptx.codegen.semantics.low, proof := `Rime.Ptx.Semantics.low_refines
     domain := "every width up to 64 and word: NV.PTX.Sem.mask" },
   { entry := `rime_ptx.codegen.ir.swizzle_lbo_sbo,

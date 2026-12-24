@@ -19,10 +19,12 @@ on Aeneas's extraction of Rime's functions, for every width up to 64:
 - `int_min_max_refines`, `int_abs_refines`: `int_min_max` and `int_abs` are `min`, `max` and `abs` unclamped;
 - `int_div_refines`, `int_rem_refines`: `int_div` and `int_rem` are `div` and `rem` for every divisor that reads
   other than zero, where nvgpu-lean states no value;
+- `shr_refines`: `shr` is `shr`, arithmetic on signed types and logical on the rest, for every amount a 32-bit
+  register holds;
 - `low_refines`: `low`, the bits moves and conversions between integers keep, is `NV.PTX.Sem.mask`.
 
 Each is a statement about every 64-bit word of each operand: Rime's value, as the word it is, is nvgpu-lean's. The
-right shifts, the extended, joined and funnel moves, and the floats follow.
+extended, joined and funnel moves, the bit counts and the floats follow.
 -/
 
 open Aeneas Aeneas.Std Result rime_ptx
@@ -745,6 +747,97 @@ theorem int_abs_spec (width : Std.U32) (a : Std.U64) (hw : IntWidth width.val) :
     intro r hr
     rw [hr, abs_of_nonneg (by omega)]
 
+/-- `(1 << n) : i128`, for every amount up to 64, is `2 ^ n`. -/
+private theorem shl_one_i128_spec (n : Std.U64) (hn : n.val ≤ 64) :
+    (1#i128 <<< n) ⦃ z => z.val = 2 ^ n.val ⦄ := by
+  apply WP.spec_mono (I128.ShiftLeft_spec 1#i128 n (by omega))
+  intro z ⟨hz, _⟩
+  have h1 : ((1#i128 : Std.I128) : Int) = 1 := rfl
+  have hp : (2 : Int) ^ n.val ≤ 2 ^ 64 := pow_le_pow_right₀ (by norm_num) hn
+  rw [hz, Int.shiftLeft_eq, h1, one_mul]
+  apply Int.bmod_eq_of_le_mul_two
+  · simp only [I128.size, I128.numBits, IScalarTy.numBits]
+    have : (0 : Int) ≤ 2 ^ n.val := by positivity
+    push_cast
+    omega
+  · simp only [I128.size, I128.numBits, IScalarTy.numBits]
+    push_cast
+    omega
+
+/-- The tail of `shr` once its amount `by2` is settled: the reading over `2 ^ by2`, rounded toward minus infinity
+(`i128::div_euclid` by a positive divisor), modulo `2 ^ width`. -/
+private theorem shr_tail_spec (s : Bool) (width : Std.U32) (a by2 : Std.U64) (hw : IntWidth width.val)
+    (hby2 : by2.val ≤ 64) :
+    (do
+      let i2 ← codegen.semantics.number s width a
+      let i3 ← 1#i128 <<< by2
+      let i4 ← core.num.I128.div_euclid i2 i3
+      codegen.semantics.wrapped width i4) ⦃ r =>
+      (r.val : Int) = NV.PTX.Sem.toInt s width.val (UInt64.ofNat a.val) / 2 ^ by2.val % 2 ^ width.val ⦄ := by
+  apply WP.spec_bind (number_spec s width a hw)
+  intro x hx
+  apply WP.spec_bind (shl_one_i128_spec by2 hby2)
+  intro p hp
+  have hpos : (0 : Int) < p.val := by rw [hp]; positivity
+  have hpmax : p.val ≤ 2 ^ 64 := by rw [hp]; exact pow_le_pow_right₀ (by norm_num) hby2
+  have hxb := toInt_bounds s width.val hw (UInt64.ofNat a.val)
+  rw [← hx] at hxb
+  unfold core.num.I128.div_euclid
+  rw [ite_not (show ¬(p.val = 0 ∨ (x.val = IScalar.min .I128 ∧ p.val = -1)) by omega)]
+  simp only [bind_ok]
+  apply WP.spec_mono (wrapped_spec width _ hw.le_64)
+  intro r hr
+  have hq1 := Int.ediv_mul_le x.val hpos.ne'
+  have hq2 := Int.lt_ediv_add_one_mul_self x.val hpos
+  have hlo : -(2 : Int) ^ 64 ≤ x.val / p.val := by nlinarith
+  have hhi : x.val / p.val < 2 ^ 64 := by nlinarith
+  have hq : (BitVec.ofInt IScalarTy.I128.numBits (x.val / p.val)).toInt = x.val / p.val := by
+    rw [BitVec.toInt_ofInt]
+    apply Int.bmod_eq_of_le_mul_two
+    · simp only [IScalarTy.numBits]; push_cast; omega
+    · simp only [IScalarTy.numBits]; push_cast; omega
+  rw [hr, mk_val, hq, hx, hp]
+
+/-- `shr(signed, width, a, by)`, `by` a 32-bit amount: the reading over `2` to the smaller of `by` and the width,
+rounded toward minus infinity, modulo `2 ^ width`. -/
+theorem shr_spec (s : Bool) (width : Std.U32) (a b : Std.U64) (hw : IntWidth width.val) (hb : b.val < 2 ^ 32) :
+    codegen.semantics.shr s width a b ⦃ r =>
+      (r.val : Int) =
+        NV.PTX.Sem.toInt s width.val (UInt64.ofNat a.val) / 2 ^ min b.val width.val % 2 ^ width.val ⦄ := by
+  have hw64 := hw.le_64
+  unfold codegen.semantics.shr
+  simp only [lift, bind_ok]
+  apply WP.spec_bind (U64.ShiftLeft_IScalar_spec 1#u64 32#i32 (by decide) (by decide))
+  intro i ⟨hi, _⟩
+  have h1u : (1#u64 : Std.U64).val = 1 := rfl
+  have h32 : (32#i32 : Std.I32).toNat = 32 := rfl
+  have hi' : i.val = 2 ^ 32 := by
+    rw [hi, h1u, h32, Nat.one_shiftLeft]
+    exact Nat.mod_eq_of_lt (by simp only [U64.size, U64.numBits, UScalarTy.numBits]; norm_num)
+  have hnz : i.val ≠ 0 := by rw [hi']; positivity
+  apply WP.spec_bind (U64.rem_spec b hnz)
+  intro by1 hby1
+  have hby : by1.val = b.val := by rw [hby1, hi', Nat.mod_eq_of_lt hb]
+  have hwc : (UScalar.cast .U64 width).val = width.val := by
+    rw [UScalar.cast_val_eq]; apply Nat.mod_eq_of_lt; simp only [UScalarTy.numBits]; omega
+  split
+  · rename_i hgt
+    have hlt : width.val < b.val := by
+      have := (UScalar.lt_equiv _ _).mp hgt
+      rwa [hwc, hby] at this
+    simp only [bind_ok]
+    apply WP.spec_mono (shr_tail_spec s width a (UScalar.cast .U64 width) hw (by rw [hwc]; exact hw64))
+    intro r hr
+    rw [hr, hwc, min_eq_right hlt.le]
+  · rename_i hle
+    have hle' : b.val ≤ width.val := by
+      by_contra h
+      exact hle ((UScalar.lt_equiv _ _).mpr (by rw [hwc, hby]; omega))
+    simp only [bind_ok]
+    apply WP.spec_mono (shr_tail_spec s width a by1 hw (by rw [hby]; omega))
+    intro r hr
+    rw [hr, hby, min_eq_left hle']
+
 /-! ## The refinement -/
 
 open NV.PTX.Sem.Int in
@@ -937,5 +1030,55 @@ theorem int_abs_refines (t : NV.PTX.Ty) (width : Std.U32) (a : Std.U64) (hw : In
   have h := ofInt_mod_toNat width.val ((toInt true width.val (UInt64.ofNat a.val)).natAbs : Int) hw.le_64
   rw [Int.natCast_natAbs] at h
   exact_mod_cast hr.trans h.symm
+
+open NV.PTX.Sem NV.PTX.Sem.Int in
+/-- `shr` is nvgpu-lean's `shr` on every integer type of PTX, signed or not, for every amount a 32-bit register holds
+(the shift's amount operand). -/
+theorem shr_refines (t : NV.PTX.Ty) (width : Std.U32) (a b : Std.U64) (hw : IntWidth width.val)
+    (hb : t.bits = width.val) (hb32 : b.val < 2 ^ 32) :
+    codegen.semantics.shr t.isSigned width a b ⦃ r =>
+      UInt64.ofNat r.val = NV.PTX.Sem.Int.shr t (UInt64.ofNat a.val) (UInt64.ofNat b.val) ⦄ := by
+  apply WP.spec_mono (shr_spec t.isSigned width a b hw hb32)
+  intro r hr
+  apply UInt64.toNat_inj.mp
+  rw [toNat_ofNat_val]
+  unfold NV.PTX.Sem.Int.shr
+  dsimp only
+  rw [hb, toNat_ofNat_val, show Nat.min b.val width.val = min b.val width.val from rfl]
+  have hmin : min b.val width.val ≤ width.val := min_le_right _ _
+  cases hs : t.isSigned
+  · rw [hs, toInt_unsigned _ _ hw.le_64, toNat_ofNat_val] at hr
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    have hm : a.val % 2 ^ width.val < 2 ^ width.val := Nat.mod_lt _ (by positivity)
+    split_ifs with hge
+    · have hn : min b.val width.val = width.val := by omega
+      rw [hn] at hr
+      have hz : ((a.val % 2 ^ width.val : Nat) : Int) / 2 ^ width.val = 0 :=
+        Int.ediv_eq_zero_of_lt (by positivity) (by exact_mod_cast hm)
+      rw [hz, Int.zero_emod] at hr
+      exact_mod_cast hr
+    · have hn64 : min b.val width.val < 64 := by have := hw.le_64; omega
+      rw [UInt64.toNat_shiftRight, mask_toNat _ _ hw.le_64, toNat_ofNat_val]
+      have htn : (min b.val width.val).toUInt64.toNat = min b.val width.val :=
+        Nat.mod_eq_of_lt (by have := hw.le_64; omega)
+      rw [htn, Nat.mod_eq_of_lt hn64, Nat.shiftRight_eq_div_pow]
+      have hd : a.val % 2 ^ width.val / 2 ^ min b.val width.val < 2 ^ width.val :=
+        lt_of_le_of_lt (Nat.div_le_self _ _) hm
+      have hcast : ((a.val % 2 ^ width.val : Nat) : Int) / 2 ^ min b.val width.val =
+          ((a.val % 2 ^ width.val / 2 ^ min b.val width.val : Nat) : Int) := by norm_cast
+      have hc : (((a.val % 2 ^ width.val / 2 ^ min b.val width.val : Nat) : Int)) % 2 ^ width.val =
+          ((a.val % 2 ^ width.val / 2 ^ min b.val width.val : Nat) : Int) :=
+        Int.emod_eq_of_lt (by positivity) (by exact_mod_cast hd)
+      rw [hcast, hc] at hr
+      exact_mod_cast hr
+  · rw [hs] at hr
+    simp only [↓reduceIte]
+    have h := ofInt_toNat width.val (toInt true width.val (UInt64.ofNat a.val) >>> min b.val width.val) hw.le_64
+    have hsh : toInt true width.val (UInt64.ofNat a.val) >>> min b.val width.val =
+        toInt true width.val (UInt64.ofNat a.val) / 2 ^ min b.val width.val := by
+      rw [Int.shiftRight_eq_div_pow]
+      norm_cast
+    rw [← hsh] at hr
+    exact_mod_cast hr.trans h.symm
 
 end Rime.Ptx.Semantics
