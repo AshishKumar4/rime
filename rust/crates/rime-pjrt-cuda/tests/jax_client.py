@@ -358,6 +358,62 @@ def diagonal_scan(x, g, state):
 
 same(diagonal_scan, normal(60, 2, 256, 64), -np.abs(normal(61, 2, 256, 64)), normal(62, 2, 64), by=1e-4)
 
+
+# Mamba's selective scan, a channel's states walked over spans of a row's tokens: `h = exp(dt A) h + dt x B`, `y = C.h
+# + D x`. The rates and the skip are a call's, or each span's (`[B, spans, ...]`), whose gradients are each span's
+# share, as the backward returns them.
+def selective(x, dt, a, b, c, d, state, span_tokens):
+    rows, length, _ = x.shape
+    span = np.arange(length) // span_tokens
+    a = jnp.broadcast_to(a[None, None] if a.ndim == 2 else a[:, span], (rows, length, *a.shape[-2:]))
+    d = jnp.broadcast_to(d[None, None] if d.ndim == 1 else d[:, span], (rows, length, d.shape[-1]))
+
+    def token(h, given):
+        xt, dtt, bt, ct, at, dd = given
+        h = jnp.exp(dtt[..., None] * at) * h + (dtt * xt)[..., None] * bt[:, None, :]
+        return h, (jnp.einsum("bcn,bn->bc", h, ct) + dd * xt, h)
+
+    final, (y, states) = lax.scan(token, state, tuple(v.swapaxes(0, 1) for v in (x, dt, b, c, a, d)))
+    states = states.swapaxes(0, 1)
+    entering = jnp.concatenate([state[:, None], states[:, :-1]], axis=1)[:, ::span_tokens]
+    return y.swapaxes(0, 1), final, entering
+
+
+def selective_scan(x, dt, a, b, c, d, state):
+    def define(*operands, span_tokens):
+        return selective(*operands, span_tokens)
+
+    return lax.composite(define, "rime.selective_scan", version=1)(x, dt, a, b, c, d, state, span_tokens=32)
+
+
+def selective_scan_grads(x, dt, a, b, c, d, state, dy, dfinal):
+    def define(x, dt, a, b, c, d, entering, dy, dfinal, span_tokens):
+        def spread(p):
+            return jnp.broadcast_to(p, (x.shape[0], entering.shape[1], *p.shape))
+
+        def walked(x, dt, a, b, c, d, state):
+            return selective(x, dt, a, b, c, d, state, span_tokens)[:2]
+
+        _, pull = jax.vjp(walked, x, dt, spread(a), b, c, spread(d), entering[:, 0])
+        return pull((dy, dfinal))
+
+    entering = selective_scan(x, dt, a, b, c, d, state)[2]
+    grads = lax.composite(define, "rime.selective_scan_bwd", version=1)
+    return grads(x, dt, a, b, c, d, entering, dy, dfinal, span_tokens=32)
+
+
+scanned = (
+    normal(70, 2, 64, 64),
+    np.abs(normal(71, 2, 64, 64)) * 0.1,
+    -np.abs(normal(72, 64, 4)) - 0.5,
+    normal(73, 2, 64, 4),
+    normal(74, 2, 64, 4),
+    normal(75, 64),
+    normal(76, 2, 64, 4),
+)
+same(selective_scan, *scanned, by=1e-3)
+same(selective_scan_grads, *scanned, normal(77, 2, 64, 64), normal(78, 2, 64, 4), by=1e-3)
+
 # What nothing computes is said by name, and leaves the device usable.
 try:
     jax.jit(lax.linalg.cholesky)(np.eye(3, dtype=np.complex64))
