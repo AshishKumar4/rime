@@ -2862,6 +2862,85 @@ mod tests {
     }
 
     #[test]
+    fn scratch_grouped_multi_tile_diag() {
+        use crate::codegen::machine::launch::{ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid};
+        let base = base_stage4_req();
+        let draw = |count: usize, salt: usize| -> Vec<f32> {
+            (0..count)
+                .map(|i| bf16_to_f32(f32_to_bf16((((i * (2 * salt + 1) + salt) % 13) as f32 - 6.0) * 0.125)))
+                .collect()
+        };
+        // Grouped: rows gathered over three matrices `W[3, 48, 72]`, the second group empty.
+        let mut report = Vec::new();
+        for (tag, groups, n, offsets, grid, b_kn) in [
+            ("kn_grid1", 3usize, 72usize, vec![0i32, 5, 5, 12], 1u32, true),
+            ("nk_grid1", 3, 72, vec![0, 5, 5, 12], 1, false),
+            ("nk64_grid1", 3, 64, vec![0, 5, 5, 12], 1, false),
+            ("nk_grid4", 3, 72, vec![0, 5, 5, 12], 4, false),
+        ] {
+        let (k, m_src, m_out) = (48usize, 10usize, 12usize);
+        let req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm,
+            output_dtype: GemmOutputDType::F32,
+            gather_mode: GemmGatherMode::GatheredRows,
+            m: m_out as u32,
+            n: n as u32,
+            k: k as u32,
+            groups: groups as u32,
+            persistent: true,
+            uses_pdl: false,
+            ..base
+        };
+        let kern = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm80,
+        req,
+        b_kn, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+        .unwrap();
+        let entry = kern.ptx_text.lines().find(|l| l.contains(".entry")).unwrap_or("").to_string();
+        let (a, w) = (draw(m_src * k, 3), draw(groups * k * n, 4));
+        let gather: [i32; 12] = [9, 0, 4, 2, 7, 1, 8, 3, 6, 5, 2, 0];
+        let words = |values: &[i32]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let res = run_ptx_grid(
+            &kern.ptx_text,
+            [grid, 1],
+            kern.threads_per_block,
+            kern.smem_bytes,
+            &[
+                ("p_a", ParamVal::Buf(0)),
+                ("p_w", ParamVal::Buf(1)),
+                ("p_offsets", ParamVal::Buf(2)),
+                ("p_gather", ParamVal::Buf(3)),
+                ("p_out", ParamVal::Buf(4)),
+                ("p_groups", ParamVal::U32(groups as u32)),
+                ("p_n", ParamVal::U32(n as u32)),
+                ("p_k", ParamVal::U32(k as u32)),
+                ("p_m_src", ParamVal::U32(m_src as u32)),
+                ("p_m_out", ParamVal::U32(m_out as u32)),
+            ],
+            vec![bf16_bytes(&a), bf16_bytes(&w), words(&offsets), words(&gather), vec![0u8; m_out * n * 4]],
+        );
+        let out = read_f32s(&res.buffers[4]);
+        let mut bad = Vec::new();
+        let mut first = Vec::new();
+        for t in 0..m_out {
+            let group = (0..groups).find(|&g| (offsets[g] as usize) <= t && t < offsets[g + 1] as usize).unwrap();
+            let row = gather[t] as usize;
+            for c in 0..n {
+                let want: f64 = (0..k).map(|i| a[row * k + i] as f64 * if b_kn { w[(group * k + i) * n + c] } else { w[(group * n + c) * k + i] } as f64).sum();
+                let got = out[t * n + c] as f64;
+                if (got - want).abs() > 1e-4 * want.abs().max(1.0) {
+                    if bad.len() < 3 { first.push((t, c, got, want)); }
+                    bad.push((t, c));
+                }
+            }
+        }
+        let rows: std::collections::BTreeSet<usize> = bad.iter().map(|b| b.0).collect();
+        let cols: std::collections::BTreeSet<usize> = bad.iter().map(|b| b.1).collect();
+        report.push(format!("{tag}: {entry} thr {} bad {} rows {:?} cols {:?}..{:?} first {:?}", kern.threads_per_block, bad.len(), rows, cols.first(), cols.last(), first));
+        }
+        panic!("DIAG {}", report.join(" | "));
+    }
+
+    #[test]
     fn grouped_tgmm_block_scaled_ragged_boundary_poison_ptx_eval() {
         use crate::codegen::machine::launch::{
             ParamVal, f32_bytes, read_f32s, run_ptx_grid, s32_bytes,
