@@ -323,6 +323,9 @@ pub struct Stage4RecurrencePlan {
     /// Whether a chunked plan's WY launch or its backward reads reads of its own, its operand after the decays
     /// (`has_reads`, `ChunkRecurrenceBwdSpec::reads`).
     pub reads: bool,
+    /// A forked chunked plan's table of memories (`slots_given`, `slots_held`, `ChunkRecurrenceBwdSpec::slots`):
+    /// the states' walk and its gradient's; none elsewhere.
+    pub slots: ChunkSlots,
     pub max_smem_bytes: u32,
     pub sm_count: u32,
     pub staged: Option<StagedStepExtra>,
@@ -849,6 +852,8 @@ impl Stage4RecurrencePlan {
             out.extend_from_slice(&self.key_heads.to_le_bytes());
             out.extend_from_slice(&self.chunks.to_le_bytes());
             out.push(u8::from(self.reads));
+            out.extend_from_slice(&self.slots.given.to_le_bytes());
+            out.extend_from_slice(&self.slots.held.to_le_bytes());
         } else if matches!(self.kind, Stage4RecurrenceKind::RecurrentStepStaged) {
             let st = self.staged.ok_or_else(|| {
                 XlaError::Wire("RecurrentStepStaged missing staged metadata".into())
@@ -1021,6 +1026,11 @@ impl Stage4RecurrencePlan {
         let key_heads = if kind.chunked() { cur.read_u32()? } else { 0 };
         let chunks = if kind.chunked() { cur.read_u32()? } else { 0 };
         let reads = kind.chunked() && cur.read_u8()? != 0;
+        let slots = if kind.chunked() {
+            ChunkSlots { given: cur.read_u32()?, held: cur.read_u32()? }
+        } else {
+            ChunkSlots::NONE
+        };
         let conv = if matches!(kind, Stage4RecurrenceKind::DepthwiseConv1dFwd | Stage4RecurrenceKind::DepthwiseConv1dBwd)
             && cur.remaining() > 0
         {
@@ -1109,6 +1119,13 @@ fn chunk_table(req: &RegionPlanRequest, has_chunks: bool) -> Result<u32, String>
         }
         _ => Err(format!("{}'s chunk table is its last operand, S32 [B, NC, 3]", req.composite_name)),
     }
+}
+
+/// A forked chunked composite's table of memories (`slots_given`, `slots_held`) where its schema declares them,
+/// else none.
+fn slots_of(attrs: &mut AttrMap) -> Result<ChunkSlots, XlaError> {
+    let mut count = |key: &str| if attrs.declares(key) { attrs.take_u32(key, 0) } else { Ok(0) };
+    Ok(ChunkSlots { given: count("slots_given")?, held: count("slots_held")? })
 }
 
 /// `req`'s plan and whether its caller lets it write a state over its own input (`inplace`, a caller's
@@ -1510,6 +1527,7 @@ fn build_recurrence_plan(
             let requested_chunk_size = attrs.take_u32("requested_chunk_size", 0)?;
             let requested_value_block = attrs.take_u32("requested_value_block", 0)?;
             let has_chunks = attrs.take_bool("has_chunks", false)?;
+            let slots = slots_of(&mut attrs)?;
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
@@ -1556,7 +1574,7 @@ fn build_recurrence_plan(
                 key_heads,
                 chunks,
                 reads: false,
-                slots: ChunkSlots::NONE,
+                slots,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1596,6 +1614,7 @@ fn build_recurrence_plan(
             let has_chunks = attrs.take_bool("has_chunks", false)?;
             // The WY launch's and its backward's reads of their own; the states' and outputs' launches read `W`.
             let reads = attrs.declares("has_reads") && attrs.take_bool("has_reads", false)?;
+            let slots = slots_of(&mut attrs)?;
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
