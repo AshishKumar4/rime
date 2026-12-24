@@ -2790,6 +2790,8 @@ def codegen_plan_attention_launch(
     requested_stages: int = 0,
     requested_splits: int = 0,
     keeps_probabilities: bool = False,
+    dq_only: bool = False,
+    delta_form: str | None = None,
 ) -> AttentionLaunchPlanDict: ...
 def codegen_emit_flash_decode_ptx(
     target_sm: str,

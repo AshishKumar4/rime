@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
-    AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest,
+    AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, GRADIENTS_MADE,
     AttentionScheduleKind, AttentionSurface, Bias, Carried, CodeKind, CodeScales, Codes, DecodeMergeSpec, Dropout, FlashDecodeSpec, KeyCache, KeySpans, Pages,
     Gate, GateAct, QsaAttentionSpec, QueryPrologue, Rope, RopePullback, Sinks,
     Rounds, emit_attention_ptx,
@@ -601,6 +601,8 @@ ptxas: &Path, version: Version) -> Report {
 
     let fwd_cases = [
         ("attn_fwd_sm80", TargetSm::Sm80, 64, 64, 64, 2, 1, false, SwizzleMode::None),
+        // Orin: `mma.sync` without `fp8`, whose caches of codes convert by their bits.
+        ("attn_fwd_sm87", TargetSm::Sm87, 64, 64, 64, 2, 1, false, SwizzleMode::None),
         ("attn_fwd_sm90a", TargetSm::Sm90a, 64, 64, 128, 2, 1, false, SwizzleMode::B128),
         ("attn_fwd_1cta_sm100a", TargetSm::Sm100a, 128, 64, 128, 2, 1, false, SwizzleMode::B128),
         ("attn_fwd_2cta_sm100a", TargetSm::Sm100a, 256, 64, 128, 2, 2, true, SwizzleMode::B128),
@@ -3007,6 +3009,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             requested_splits: 0,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
         };
         let sp = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
             target_sm: sm,
@@ -3183,6 +3186,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             requested_splits: 0,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
         };
         let sp576 = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
             target_sm: TargetSm::Sm103a,
@@ -3250,6 +3254,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 requested_splits: 0,
                 keeps_probabilities: false,
                 staged_key_bytes: 0,
+                makes: GRADIENTS_MADE,
             },
             l4_hw,
         )
@@ -3325,6 +3330,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             requested_splits: 0,
             keeps_probabilities: false,
             staged_key_bytes: 0,
+            makes: GRADIENTS_MADE,
         };
         let qsa_f = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
             target_sm: sm,
@@ -3387,6 +3393,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 requested_splits: 0,
                 keeps_probabilities: false,
                 staged_key_bytes: 0,
+                makes: GRADIENTS_MADE,
             },
             kv_head_major_pages: false,
         })

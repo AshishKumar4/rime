@@ -6,6 +6,7 @@
 use super::surface::{self, CodeKind, CodeScales, Codes};
 use super::{AttentionCodegenSpec, AttentionLayout, TileLayout};
 use crate::codegen::ir::{MmaDType, PtxRegDecl, PtxType};
+use crate::codegen::legalize::dtype_supported_on;
 use rime_facts::TargetSm;
 
 /// Where one stage of a cache of codes lands in its staging area: each key's row of codes, its value's unless the keys
@@ -334,7 +335,7 @@ fn emit_code_pair(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kind: Cod
 }
 
 /// Whether `target` converts `e4m3` or `e5m2` pairs to `f16` pairs by one instruction (`cvt.rn.f16x2.e4m3x2`,
-/// `cvt.rn.f16x2.e5m2x2`, `sm_89` on).
+/// `cvt.rn.f16x2.e5m2x2`): where its tensor cores take `fp8` (`legalize::dtype_supported_on`).
 const fn fp8_converts(target: TargetSm) -> bool {
-    !matches!(target, TargetSm::Sm80 | TargetSm::Sm86)
+    dtype_supported_on(target, MmaDType::F8E4M3)
 }
