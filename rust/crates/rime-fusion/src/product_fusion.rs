@@ -32,8 +32,6 @@ use crate::ir::{
 };
 
 /// Maximum prologue or epilogue nodes absorbed into one GEMM hook.
-const MAX_HOOK_NODES: usize = 32;
-
 /// Schedule and execution controls carried identically through `plan_stage4_gemm_hooked`,
 /// CM02 costing, and emitted `rime.gemm` composite attributes (matching `stage4_gemm.rs` defaults).
 #[derive(Debug, Clone, Copy)]
@@ -655,7 +653,7 @@ fn capture_prologue(
     let mut primary_root: Option<ValueId> = None;
 
     let mut cur = target_val;
-    while visited.len() < MAX_HOOK_NODES {
+    loop {
         let Some((nid, _)) = index.producer_of(cur) else {
             primary_root = Some(cur);
             break;
@@ -745,7 +743,6 @@ fn capture_epilogue(
         dot_id,
         dot_out,
         grid,
-        MAX_HOOK_NODES,
         is_fusible_epilogue_op,
         true,
     )?;

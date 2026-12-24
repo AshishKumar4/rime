@@ -541,7 +541,8 @@ impl GraphIndex {
     pub fn scalar_const(&self, graph: &Graph, mut v: ValueId) -> Option<ScalarConst> {
         let mut casts: Vec<Dtype> = Vec::new();
         let mut base: Option<ScalarConst> = None;
-        for _ in 0..8 {
+        let mut seen: HashSet<ValueId> = HashSet::new();
+        while seen.insert(v) {
             let (nid, _) = self.producer_of(v)?;
             let node = graph.node(nid);
             match &node.op {

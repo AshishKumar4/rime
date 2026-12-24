@@ -42,7 +42,6 @@ pub(crate) fn collect_forward_elementwise_region(
     anchor_id: NodeId,
     seed_val: ValueId,
     grid: &TileGrid,
-    max_nodes: usize,
     allow_op: impl Fn(&Op) -> bool,
     include_escaping_seed: bool,
 ) -> Option<ForwardElementwiseRegion> {
@@ -56,9 +55,6 @@ pub(crate) fn collect_forward_elementwise_region(
     }
 
     while let Some(cand_id) = frontier.pop_front() {
-        if region_nodes.len() >= max_nodes {
-            break;
-        }
         if claimed.contains(&cand_id) || region_set.contains(&cand_id) {
             continue;
         }
@@ -174,7 +170,8 @@ impl TileGrid {
 /// Unwraps lossless float widening casts (`bf16 -> f32`, `f16 -> f32`), since `hooks::Builder::read`
 /// always widens BF16/F16 side buffers to F32 in registers bit-identically.
 fn unwrap_lossless_widen(graph: &Graph, index: &GraphIndex, mut v: ValueId) -> ValueId {
-    for _ in 0..4 {
+    let mut seen: HashSet<ValueId> = HashSet::new();
+    while seen.insert(v) {
         if let Some((nid, _)) = index.producer_of(v)
             && matches!(graph.node(nid).op, Op::Convert)
             && let Some(&src) = graph.node(nid).operands.first()
@@ -195,8 +192,12 @@ fn unwrap_lossless_widen(graph: &Graph, index: &GraphIndex, mut v: ValueId) -> V
 /// that keep the exact same element count and linear order, plus lossless float widening casts.
 /// Never strips a permuting broadcast (e.g. `[128, 2]` `dims=[1, 0]` -> `[2, 128]`).
 fn unwrap_unit_shape_and_widen(graph: &Graph, index: &GraphIndex, mut v: ValueId) -> ValueId {
-    for _ in 0..6 {
+    let mut seen: HashSet<ValueId> = HashSet::new();
+    loop {
         v = unwrap_lossless_widen(graph, index, v);
+        if !seen.insert(v) {
+            break;
+        }
         if let Some((nid, _)) = index.producer_of(v) {
             let node = graph.node(nid);
             match &node.op {

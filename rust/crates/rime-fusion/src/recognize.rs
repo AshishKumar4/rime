@@ -830,7 +830,8 @@ fn unwrap_producer_broadcast_chain(
     cols: u64,
 ) -> Option<(Vec<NodeId>, ValueId)> {
     let mut nodes = Vec::new();
-    for _ in 0..4 {
+    let mut seen: HashSet<ValueId> = HashSet::new();
+    while seen.insert(v) {
         if graph.value_shape(v).dims.as_slice() == row_dims {
             return Some((nodes, v));
         }
@@ -852,7 +853,7 @@ fn unwrap_producer_broadcast_chain(
         nodes.push(pid);
         v = src;
     }
-    (graph.value_shape(v).dims.as_slice() == row_dims).then_some((nodes, v))
+    None
 }
 
 fn single_bias_add_user(
@@ -875,7 +876,8 @@ fn single_bias_add_user(
     let other = if node.operands[0] == v { node.operands[1] } else { node.operands[0] };
     let mut extra = Vec::new();
     let mut cur = other;
-    for _ in 0..3 {
+    let mut seen: HashSet<ValueId> = HashSet::new();
+    while seen.insert(cur) {
         if let Some((pid, _)) = index.producer_of(cur)
             && !claimed.contains(&pid)
         {
@@ -1111,7 +1113,8 @@ fn unwrap_single_broadcast_chain(
     grid: &TileGrid,
 ) -> Option<(Vec<NodeId>, ValueId)> {
     let mut nodes = Vec::new();
-    for _ in 0..4 {
+    let mut seen: HashSet<ValueId> = HashSet::new();
+    while seen.insert(v) {
         if grid.matches_element_grid(graph.value_shape(v)) {
             return Some((nodes, v));
         }
@@ -1134,8 +1137,7 @@ fn unwrap_single_broadcast_chain(
         nodes.push(u);
         v = dst;
     }
-    grid.matches_element_grid(graph.value_shape(v))
-        .then_some((nodes, v))
+    None
 }
 
 fn single_downcast_user(
@@ -1182,7 +1184,8 @@ fn single_weight_mul_user(
     let mut extra = Vec::new();
     let mut cur = other;
     let mut weight_offset = false;
-    for _ in 0..4 {
+    let mut seen: HashSet<ValueId> = HashSet::new();
+    while seen.insert(cur) {
         if let Some((pid, _)) = index.producer_of(cur)
             && !claimed.contains(&pid)
         {
@@ -1621,7 +1624,8 @@ fn trace_axis_iota(
     }
     let mut cur_axis = target_axis;
     let mut nodes = Vec::new();
-    for _ in 0..6 {
+    let mut seen: HashSet<ValueId> = HashSet::new();
+    while seen.insert(v) {
         let (nid, _) = index.producer_of(v)?;
         if claimed.contains(&nid) {
             return None;
