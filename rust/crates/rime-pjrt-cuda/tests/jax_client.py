@@ -4,6 +4,7 @@
 """
 
 import os
+import re
 import sys
 
 os.environ["JAX_PLATFORMS"] = "rime_cuda,cpu"
@@ -367,4 +368,7 @@ def functions(x, y):
 
 
 same(functions, *normal(52, 2, 41, dtype=np.float64), by=1e-14)
+# A device says of itself what XLA's CUDA devices do, which JAX reads as its attributes.
+gpu = jax.devices()[0]
+assert re.fullmatch(r"[0-9]+\.[0-9]+", gpu.compute_capability) and gpu.core_count > 0, gpu
 print("JAX", jax.__version__, "ran on", jax.devices()[0].device_kind, "with", jax.devices()[0].client.platform_version)

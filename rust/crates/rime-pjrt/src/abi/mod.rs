@@ -826,9 +826,12 @@ functions! {
         (*args).memory = behind::<_, DeviceHandle>((*args).device)?.memories[0];
     }
 
+    /// What its description says: XLA's client of API 0.92 and later asks the device, not its description.
     fn device_attributes(args: PJRT_Device_GetAttributes_Args) {
+        // The device holds them for as long as the client is.
         unsafe extern "C" fn nothing(_: *mut PJRT_Device_Attributes) {}
-        ((*args).attributes, (*args).num_attributes) = (null(), 0);
+        let device: &DeviceHandle = behind((*args).device)?;
+        ((*args).attributes, (*args).num_attributes) = (device.attributes.as_ptr(), device.attributes.len());
         (*args).device_attributes = null_mut();
         (*args).attributes_deleter = Some(nothing);
     }
