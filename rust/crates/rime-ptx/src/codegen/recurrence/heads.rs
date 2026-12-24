@@ -70,7 +70,7 @@ pub(super) fn push_chunk_table(
     if spec.requested_chunks == 0 {
         return;
     }
-    let (any, fixed) = (DimConstraint::AnyPos, DimConstraint::Fixed);
+    let (any, fixed) = (DimConstraint::AnyPos, |extent: u32| DimConstraint::Fixed(extent.into()));
     let table = |words| FormalBufferSpec {
         dtype_mask: dtype_bit(BufferDType::S32),
         rank: Some(3),
@@ -100,7 +100,7 @@ pub(super) fn table_tag(spec: ChunkRecurrenceBwdSpec) -> String {
 /// A forked call's memories, `F32 [B, slots, Hv, Dk, Dv]`: its given ones (`ChunkSlots::given`), or those its
 /// documents leave (`ChunkSlots::held`), and their gradients.
 pub(super) fn slot_states(heads: u32, key_dim: u32, value_dim: u32, slots: u32) -> FormalBufferSpec {
-    let fixed = DimConstraint::Fixed;
+    let fixed = |extent: u32| DimConstraint::Fixed(extent.into());
     FormalBufferSpec {
         dtype_mask: dtype_bit(BufferDType::F32),
         rank: Some(5),
@@ -369,14 +369,14 @@ pub(super) fn emit_load_chunk(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSp
 /// A launch's first operand, its keys or queries `[B, T, Hk, Dk]` in the tokens' dtype (`io`): the dims and dtype
 /// the others follow.
 pub(super) fn leading_operand(io: u16, key_heads: u32, key_dim: u32) -> FormalBufferSpec {
-    let (any, fixed) = (DimConstraint::AnyPos, DimConstraint::Fixed);
+    let (any, fixed) = (DimConstraint::AnyPos, |extent: u32| DimConstraint::Fixed(extent.into()));
     let dims = [any, any, fixed(key_heads), fixed(key_dim), any];
     FormalBufferSpec { dtype_mask: io, rank: Some(4), dims, same_dtype_as_arg: None }
 }
 
 /// An operand or result `[B, T, heads, width]` in the first operand's dtype: its keys' heads (`Hk`) or values'.
 pub(super) fn token_operand(io: u16, heads: u32, width: u32) -> FormalBufferSpec {
-    let fixed = DimConstraint::Fixed;
+    let fixed = |extent: u32| DimConstraint::Fixed(extent.into());
     let dims = [EQ_B, EQ_T, fixed(heads), fixed(width), DimConstraint::AnyPos];
     FormalBufferSpec { dtype_mask: io, rank: Some(4), dims, same_dtype_as_arg: Some(0) }
 }
@@ -405,7 +405,7 @@ pub(super) fn decay_operand(decay: DecayKind, heads: u32, key_dim: u32) -> Optio
 
 /// A value head's state, `F32 [B, Hv, Dk, Dv]`.
 pub(super) fn head_state(heads: u32, key_dim: u32, value_dim: u32) -> FormalBufferSpec {
-    let fixed = DimConstraint::Fixed;
+    let fixed = |extent: u32| DimConstraint::Fixed(extent.into());
     FormalBufferSpec {
         dtype_mask: dtype_bit(BufferDType::F32),
         rank: Some(4),
@@ -416,7 +416,7 @@ pub(super) fn head_state(heads: u32, key_dim: u32, value_dim: u32) -> FormalBuff
 
 /// Each chunk's state, `F32 [B, Hv, NC, Dk, Dv]` (`chunk_dim`'s chunks), a value head's chunks in turn.
 pub(super) fn chunk_states(spec: ChunkRecurrenceBwdSpec, value_dim: u32) -> FormalBufferSpec {
-    let fixed = DimConstraint::Fixed;
+    let fixed = |extent: u32| DimConstraint::Fixed(extent.into());
     FormalBufferSpec {
         dtype_mask: dtype_bit(BufferDType::F32),
         rank: Some(5),

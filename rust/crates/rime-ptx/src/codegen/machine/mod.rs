@@ -1007,6 +1007,10 @@ impl Words {
     fn get(&self, element: u64) -> Option<u32> {
         (element < self.count).then(|| (self.at)(element))
     }
+
+    pub(crate) fn all(&self) -> impl Iterator<Item = u32> + '_ {
+        (0..self.count).map(|element| (self.at)(element))
+    }
 }
 
 impl std::fmt::Debug for Words {
