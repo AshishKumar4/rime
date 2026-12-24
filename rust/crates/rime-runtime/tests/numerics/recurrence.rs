@@ -223,9 +223,9 @@ fn a_recurrence_by_chunks_goes_back_to_its_gradients() {
             dtype: MmaDType::Bf16,
             decay: DecayKind::PerHead,
             delta_rule: false,
-            batch: 1,
+            batch: HEADS as u32,
             seq_len: (CHUNKS * SIDE) as u32,
-            num_heads: HEADS as u32,
+            num_heads: 1,
             key_dim: SIDE as u32,
             value_dim: SIDE as u32,
             conv_width: 0,
@@ -240,24 +240,28 @@ fn a_recurrence_by_chunks_goes_back_to_its_gradients() {
             requested_value_block: 0,
         },
     };
-    let (sequence, states) = (sizes(&[HEADS, CHUNKS * SIDE, SIDE]), sizes(&[HEADS, CHUNKS, SIDE, SIDE]));
+    // Each head a row of the batch, `[B, T, H, D]` of one head each.
+    let (sequence, states) = (sizes(&[HEADS, CHUNKS * SIDE, 1, SIDE]), sizes(&[HEADS, 1, CHUNKS, SIDE, SIDE]));
     let [q, k, v, cotangent] = [&q, &k, &v, &cotangent].map(|values| upload(&gpu, &mut stream, &sequence, values));
     let left: Vec<f32> = (0..HEADS * CHUNKS * SIDE)
         .map(|at| decayed(DecayKind::PerHead, at / (CHUNKS * SIDE), at % SIDE, 0) as f32)
         .collect();
-    let left = gpu.from_host(&mut stream, BufferDType::F32, &sequence[..2], &left).unwrap();
-    let exits: Vec<f32> = exits.iter().map(|x| *x as f32).collect();
-    let exits = gpu.from_host(&mut stream, BufferDType::F32, &states, &exits).unwrap();
+    let left = gpu.from_host(&mut stream, BufferDType::F32, &sequence[..3], &left).unwrap();
+    // Each chunk's entering state, the forward's exit state before it (`ChunkFwdH`'s), the first chunk's zero.
+    let entering: Vec<f32> = (0..exits.len())
+        .map(|at| if at / (SIDE * SIDE) % CHUNKS == 0 { 0.0 } else { exits[at - SIDE * SIDE] as f32 })
+        .collect();
+    let entering = gpu.from_host(&mut stream, BufferDType::F32, &states, &entering).unwrap();
     let back = emit_recurrence_chunk_bwd_dq_dh_ptx(spec(RecurrenceKernelKind::ChunkBwdDqDh)).unwrap();
     let state = gpu.zeros(&mut stream, BufferDType::F32, &states).unwrap();
-    let first = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[HEADS, SIDE, SIDE])).unwrap();
+    let first = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[HEADS, 1, SIDE, SIDE])).unwrap();
     let [of_q, of_k, of_v] = [(); 3].map(|()| gpu.zeros(&mut stream, BufferDType::Bf16, &sequence).unwrap());
     let launch = load(&gpu, &back).launch(&[&q, &k, &cotangent, &left], &[&state, &first, &of_v], &[]);
     stream.run(launch.unwrap()).unwrap();
     let each = emit_recurrence_chunk_bwd_wy_key_ptx(spec(RecurrenceKernelKind::ChunkBwdWyKey)).unwrap();
-    let of_left = gpu.zeros(&mut stream, BufferDType::F32, &sequence[..2]).unwrap();
+    let of_left = gpu.zeros(&mut stream, BufferDType::F32, &sequence[..3]).unwrap();
     let launch = load(&gpu, &each).launch(
-        &[&q, &k, &v, &cotangent, &exits, &state, &left],
+        &[&q, &k, &v, &cotangent, &entering, &state, &left],
         &[&of_q, &of_k, &of_left],
         &[],
     );

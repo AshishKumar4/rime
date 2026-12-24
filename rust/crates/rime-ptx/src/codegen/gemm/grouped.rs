@@ -2138,6 +2138,7 @@ fn build_gmm_mma_sync(
         empty: "%r_ebars",
         wait: wait_parity,
         arrive,
+        turns: None,
     };
     if w_uses_tma || ws_cp {
         rings.push(ws_ring.consume(&mut body, !ws_cp, emit_compute_stage));

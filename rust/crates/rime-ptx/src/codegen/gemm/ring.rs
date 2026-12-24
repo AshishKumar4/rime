@@ -47,7 +47,7 @@ use crate::codegen::ir::{
     swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::NvidiaIsaFamily;
-use crate::codegen::sync_check::{CONSUMERS, Consumed, OwnedArrival, Ring, RingSkeleton, WsRole, WsSide};
+use crate::codegen::sync_check::{CONSUMERS, Consumed, OwnedArrival, OwnedTurns, Ring, RingSkeleton, WsRole, WsSide};
 use crate::codegen::tma::{target_reduces_vectors, tma_atom_bytes, tma_atom_subtile_offset};
 
 /// Execution pipeline topology derived from `(req, exec_family, uses_tma)`.
@@ -198,7 +198,8 @@ where
 /// its full barrier among the 8-byte mbarriers from `full` (complete once its stage is written) and its empty one from
 /// `empty` (the consumers' arrival frees it). Each side walks the launch's K steps (`%r_kt`) with its own `%r_stage` and
 /// `%r_par`, which start at zero before its walk ([`WsRing::start`]), waiting with `wait` (`try_wait.parity`, or
-/// Ampere's `test_wait`) and arriving with `arrive`.
+/// Ampere's `test_wait`) and arriving with `arrive`. Where two consumer warpgroups take the tiles in `turns`, the side
+/// fills or drains its turn's own full barriers.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WsRing<'a> {
     pub stages: u32,
@@ -207,6 +208,34 @@ pub(crate) struct WsRing<'a> {
     pub empty: &'a str,
     pub wait: &'a str,
     pub arrive: &'a str,
+    pub turns: Option<Turns<'a>>,
+}
+
+/// Two consumer warpgroups taking a ring's tiles in turns (ping-pong): turn `t`, the tile count in `counter` (the
+/// producer's, or a consumer's own, which starts at its warpgroup and steps by two), is warpgroup `t % 2`'s, whose slots
+/// fill on that warpgroup's full barriers, `full[t % 2]`, selected into the ring's `full` register as the turn starts
+/// ([`Turns::select`]). Both share the empty barriers. A consumer keeps each slot's phase apart, as bit `s` of
+/// `%r_fpar_mask` (started at zero before its tiles, [`Turns::start`]; a 32-bit mask, so 32 slots at most), and starts
+/// a turn's walk at the slot of its first step, `t * %r_kt % stages`, which it takes as `(t % stages) * (%r_kt %
+/// stages) % stages`: the product of the counts themselves outgrows 32 bits on a long enough launch.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Turns<'a> {
+    pub counter: &'a str,
+    pub full: [&'a str; 2],
+}
+
+impl Turns<'_> {
+    /// A consumer's slot phases at the start of its tiles: every slot at phase 0.
+    pub(crate) fn start(body: &mut Vec<String>) {
+        body.push("mov.u32 %r_fpar_mask, 0;".into());
+    }
+
+    /// The turn's full barriers into the register `full`: its warpgroup's, `self.full[counter % 2]`.
+    pub(crate) fn select(&self, body: &mut Vec<String>, full: &str) {
+        body.push(format!("and.b32 %r_owner, {}, 1;", self.counter));
+        body.push("setp.eq.u32 %p_owner, %r_owner, 1;".into());
+        body.push(format!("selp.u32 {full}, {}, {}, %p_owner;", self.full[1], self.full[0]));
+    }
 }
 
 /// How a producer's stage completes its slot's full barrier.
@@ -232,7 +261,14 @@ impl<'a> WsRing<'a> {
             empty,
             wait: "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64",
             arrive: "mbarrier.arrive.release.cta.shared::cta.b64 _,",
+            turns: None,
         }
+    }
+
+    /// The ring as a side whose tiles go to two consumer warpgroups in `turns` sees it: its full barriers the turn's,
+    /// selected into `self.full`.
+    pub(crate) const fn taking_turns(self, turns: Turns<'a>) -> Self {
+        Self { turns: Some(turns), ..self }
     }
 }
 
@@ -252,8 +288,16 @@ impl WsRing<'_> {
     }
 
     /// The head of the consumers' walk of the K steps (loop `L_WS_CK`): the step's slot base and full barrier, and the
-    /// wait for that barrier at the side's phase.
+    /// wait for that barrier at the side's phase. A consumer taking turns first selects its turn's full barriers and
+    /// starts at the slot of the turn's first step, and waits at the slot's own phase (its bit of `%r_fpar_mask`).
     fn consume_head(&self, body: &mut Vec<String>) {
+        if let Some(turns) = &self.turns {
+            turns.select(body, self.full);
+            body.push(format!("rem.u32 %r_stage, {}, {};", turns.counter, self.stages));
+            body.push(format!("rem.u32 %r_tkt, %r_kt, {};", self.stages));
+            body.push("mul.lo.u32 %r_stage, %r_stage, %r_tkt;".into());
+            body.push(format!("rem.u32 %r_stage, %r_stage, {};", self.stages));
+        }
         body.push("mov.u32 %r_kidx, 0;".into());
         body.push("L_WS_CK:".into());
         body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
@@ -261,14 +305,28 @@ impl WsRing<'_> {
         body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {}, %r_smem;", self.stride));
         body.push("shl.b32 %r_boff, %r_stage, 3;".into());
         body.push(format!("add.u32 %r_fbar, {}, %r_boff;", self.full));
+        if self.turns.is_some() {
+            body.push("shr.u32 %r_par, %r_fpar_mask, %r_stage;".into());
+            body.push("and.b32 %r_par, %r_par, 1;".into());
+        }
         body.push("L_WS_SPIN_F:".into());
         body.push(format!("{} %p_wait, [%r_fbar], %r_par;", self.wait));
         body.push("@!%p_wait bra L_WS_SPIN_F;".into());
     }
 
-    /// The tail of the consumers' walk: the next slot and step.
+    /// The tail of the consumers' walk: the next slot and step. A consumer taking turns flips the phase of the slot it
+    /// leaves, and no other.
     fn consume_tail(&self, body: &mut Vec<String>) {
-        self.step(body);
+        if self.turns.is_some() {
+            body.push("mov.u32 %r_bit, 1;".into());
+            body.push("shl.b32 %r_bit, %r_bit, %r_stage;".into());
+            body.push("xor.b32 %r_fpar_mask, %r_fpar_mask, %r_bit;".into());
+            body.push("add.u32 %r_stage, %r_stage, 1;".into());
+            body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {};", self.stages));
+            body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
+        } else {
+            self.step(body);
+        }
         body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
         body.push("bra L_WS_CK;".into());
         body.push("L_WS_CK_DONE:".into());
@@ -333,6 +391,9 @@ impl WsRing<'_> {
             empty: self.empty.into(),
             wait: self.wait.into(),
             arrive: self.arrive.into(),
+            turns: self
+                .turns
+                .map(|turns| Box::new(OwnedTurns { counter: turns.counter.into(), full: turns.full.map(Into::into) })),
             role,
         })
     }
@@ -341,7 +402,8 @@ impl WsRing<'_> {
     /// barrier at the phase before the consumers' (its first lap passes at once), then `issue`s its stage into the slot
     /// (given the step's index, the slot's base and the barrier register, `%r_kidx`, `%r_psbase`, `%r_pbar`; for
     /// `Transactions` the slot's full barrier, which the loads complete, for `Copies` still its empty one), and
-    /// completes the slot's full barrier as `arrival` does. `role` names its spin (`L_<role>_SPIN_E`).
+    /// completes the slot's full barrier as `arrival` does. `role` names its spin (`L_<role>_SPIN_E`). A producer whose
+    /// tiles go to consumers in turns first selects its turn's full barriers.
     pub(crate) fn produce<F: FnOnce(&mut Vec<String>, &str, &str, &str)>(
         &self,
         body: &mut Vec<String>,
@@ -349,6 +411,9 @@ impl WsRing<'_> {
         arrival: Arrival<'_>,
         issue: F,
     ) -> Ring {
+        if let Some(turns) = &self.turns {
+            turns.select(body, self.full);
+        }
         body.push("mov.u32 %r_kidx, 0;".into());
         body.push(format!("{k_loop}:"));
         body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
