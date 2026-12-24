@@ -807,7 +807,7 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     assert kernels[5]["ptx_version"] == (8, 4)
     assert not kernels[6]["uses_tma"]
     assert not kernels[11]["uses_tma"]
-    assert kernels[11]["tmem_columns"] >= 128
+    assert kernels[11]["tmem_columns"] >= 32 and kernels[12]["tmem_columns"] >= 128
     for odd_k in (63, 65):
         with pytest.raises(ValueError):
             rime.codegen_emit_stage4_gemm_ptx("sm_120a", 128, 128, odd_k, dtype="nvfp4")
