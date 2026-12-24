@@ -5129,7 +5129,7 @@ mod tests {
                 ("emit_stream", AttrValue::Bool(true)),
             ],
         );
-        assert!(sp_compiled.block[0] >= 32);
+        assert!(sp_compiled.block_dims[0] >= 32);
 
         // R3: gated_read forward + interleaved backward (with other + with parted cotangent hook)
         // exercising CM02 thread ranking (`threads_per_block` omitted = 0).
@@ -5146,7 +5146,7 @@ mod tests {
                 ("run_cols", AttrValue::I64(16)),
             ],
         );
-        assert!(gr_fwd_compiled.block[0] >= 32);
+        assert!(gr_fwd_compiled.block_dims[0] >= 32);
         let _ = plan_and_compile(
             COMPOSITE_GATED_READ,
             vec![
