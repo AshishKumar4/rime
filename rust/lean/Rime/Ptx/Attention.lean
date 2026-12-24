@@ -4773,9 +4773,7 @@ private theorem decode_runs_on_forward_spec (req : codegen.attention.plan.Attent
     dsimp only
     step as ⟨takes⟩
     split
-    · split
-      · simp only [WP.spec_ok]
-      · exact decode_tile_fits_spec tiled facts gqa_ratio
+    · exact decode_tile_fits_spec tiled facts gqa_ratio
     · simp only [WP.spec_ok]
 
 /-- `derive_attention_plan` never panics and certifies every GQA, paged-KV, split-KV, direct-decode,
