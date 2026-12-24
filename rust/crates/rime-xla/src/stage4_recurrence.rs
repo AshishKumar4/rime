@@ -1590,10 +1590,14 @@ fn build_recurrence_plan(
         | Stage4RecurrenceKind::ChunkFwdH
         | Stage4RecurrenceKind::ChunkFwdO
         | Stage4RecurrenceKind::ChunkWuBwd => {
+            // The states' launch of the delta rule (its WY form's `W` beside its keys) or the linear rule's (its
+            // values as they come, `delta_rule` false); every other chunked launch the delta rule's.
+            let delta_rule = !attrs.declares("delta_rule") || attrs.take_bool("delta_rule", true)?;
             // The operand whose last dimension is the values': `V` (the WY form's and its backward's), `U` (the
-            // states') or `V_new` (the output's).
+            // states', after `W` under the delta rule) or `V_new` (the output's).
             let values = match kind {
-                Stage4RecurrenceKind::ChunkFwdH | Stage4RecurrenceKind::ChunkFwdO => 2,
+                Stage4RecurrenceKind::ChunkFwdH => 1 + usize::from(delta_rule),
+                Stage4RecurrenceKind::ChunkFwdO => 2,
                 _ => 1,
             };
             if req.operands.len() <= values
@@ -1643,7 +1647,7 @@ fn build_recurrence_plan(
                 kind,
                 io_dtype,
                 decay,
-                delta_rule: true,
+                delta_rule,
                 batch,
                 seq_len,
                 num_heads,
