@@ -50,8 +50,7 @@ struct Device {
     gpu: Gpu,
     /// What it is called.
     kind: String,
-    /// The most of its memory this process's tensors may have: what was free when it was opened, read once so that it
-    /// stays what programs were checked and named by.
+    /// What of its memory was free when it was opened, read once so that what programs are compiled to fit stays.
     limit: u64,
     work: Arc<Mutex<Stream>>,
     reads: Mutex<Stream>,
@@ -155,9 +154,14 @@ impl Cuda {
                 devices[other].kind, devices[0].kind
             )));
         }
-        // The driver, code and what other programs hold take some, which nobody can say beforehand.
-        let whole: Vec<u64> = devices.iter().map(|device| device.gpu.total_memory()).collect::<Result<_, _>>().map_err(failed)?;
-        let memory = whole.into_iter().min().map(|bytes| bytes - bytes / 16);
+        // What programs are compiled to fit, and the most this process's tensors may have: of each device what was
+        // free when it was opened, up to fifteen sixteenths of it, as the driver and code take some once programs load.
+        let mut memory = None;
+        for device in &devices {
+            let whole = device.gpu.total_memory().map_err(failed)?;
+            let most = device.limit.min(whole - whole / 16);
+            memory = Some(memory.map_or(most, |least: u64| least.min(most)));
+        }
         let target = Target { device: Some(first), devices: (0..count as i64).collect(), memory, ..Target::default() };
         Ok(Self { target, devices, order: Arc::default() })
     }
@@ -186,12 +190,11 @@ impl Backend for Cuda {
     }
 
     /// What the driver says is free of the device, of all it has, and what a program can have of it.
-    /// This process's tensors' memory, which its pool holds, of what they may have: the target's limit, or what was free
-    /// when the device was opened where that is less.
+    /// This process's tensors' memory, which its pool holds, of what they may have: what programs are compiled to fit.
     fn memory(&self, device: i64) -> Result<Option<Held>, Error> {
         let device = self.device(device)?;
         let held = device.gpu.pool_held().map_err(failed)?;
-        let limit = self.target.memory.map_or(device.limit, |most| most.min(device.limit));
+        let limit = self.target.memory.unwrap_or(device.limit);
         let pool = Some((held.reserved, held.reserved_most));
         Ok(Some(Held { in_use: held.used, peak: Some(held.used_most), limit, pool }))
     }
