@@ -857,11 +857,14 @@ const RECURRENCE_CHUNK_FWD_ATTRS: &[AttrSpec] = &[
     opt_bool("uses_pdl", false),
 ];
 
-/// The states' launch's attributes: the chunked forward's and a forked call's table of memories (`slots_given`,
-/// `slots_held`: its given memories in the entering state's place, its forks table after the chunk table and its held
-/// memories after its results).
+/// The states' launch's attributes: the chunked forward's, the rule (`delta_rule`: the delta rule's `W` and `V_new`,
+/// the linear rule's values as they come, its write gate scaling its decayed keys where `has_write_gate`) and a forked
+/// call's table of memories (`slots_given`, `slots_held`: its given memories in the entering state's place, its forks
+/// table after the chunk table and its held memories after its results).
 const RECURRENCE_CHUNK_H_ATTRS: &[AttrSpec] = &[
     req_str("decay", DECAY_NAMES),
+    opt_bool("delta_rule", true),
+    opt_bool("has_write_gate", false),
     opt_bool("has_state_in", false),
     opt_bool("has_state_out", false),
     opt_u32("requested_chunk_size", 0),
@@ -1640,8 +1643,9 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         attrs: RECURRENCE_CHUNK_H_ATTRS,
         operands: &[
             req_slot("k"),
-            req_slot("w"),
+            opt_slot("w", "delta_rule"),
             req_slot("u"),
+            opt_slot("beta", "has_write_gate"),
             opt_slot("decay", "decay != none"),
             opt_slot("h0", "has_state_in"),
             opt_slot("chunks", "has_chunks"),
@@ -1649,7 +1653,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         ],
         results: &[
             req_slot("h_chunks"),
-            req_slot("v_new"),
+            opt_slot("v_new", "delta_rule"),
             opt_slot("h_final", "has_state_out"),
             opt_slot("held", "slots_held > 0"),
         ],

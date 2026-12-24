@@ -3932,6 +3932,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 requested_chunks: 0,
                 reads: false,
                 slots: ChunkSlots::NONE,
+                gated: false,
                 req: RecurrencePlanRequest { decay, ..cbwd_base },
             })
             .unwrap();
@@ -3953,6 +3954,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             requested_chunks: 0,
             reads: false,
             slots: ChunkSlots::NONE,
+            gated: false,
             req: RecurrencePlanRequest {
                 kind: RecurrenceKernelKind::ChunkBwdWyKey,
                 has_state_out: false,
@@ -3979,12 +3981,18 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             requested_chunks: 9,
             reads: false,
             slots: ChunkSlots::NONE,
+            gated: false,
             req: RecurrencePlanRequest { kind, has_state_in: states, has_state_out: states, ..cbwd_base },
         };
         use RecurrenceKernelKind::{ChunkBwdDqDh, ChunkBwdWyKey, ChunkIntra, ChunkOutput, ChunkState};
         // A forked call's walks over a table of two given memories and three held (`ChunkSlots`).
         let forked = |mut spec: ChunkRecurrenceBwdSpec| {
             spec.slots = ChunkSlots { given: 2, held: 3 };
+            spec
+        };
+        // The linear rule's states, its values as they come.
+        let linear = |mut spec: ChunkRecurrenceBwdSpec| {
+            spec.req.delta_rule = false;
             spec
         };
         let table_kernels = [
@@ -3994,6 +4002,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             ("rec_s4_chunk_fwd_h_table", emit_recurrence_chunk_fwd_h_ptx(tabled(ChunkState, true))),
             ("rec_s4_chunk_fwd_o_table", emit_recurrence_chunk_fwd_o_ptx(tabled(ChunkOutput, false))),
             ("rec_s4_chunk_fwd_h_forked", emit_recurrence_chunk_fwd_h_ptx(forked(tabled(ChunkState, true)))),
+            ("rec_s4_chunk_fwd_h_linear", emit_recurrence_chunk_fwd_h_ptx(linear(tabled(ChunkState, true)))),
             ("rec_s4_chunk_bwd_dq_dh_forked", emit_recurrence_chunk_bwd_dq_dh_ptx(forked(tabled(ChunkBwdDqDh, false)))),
         ];
         // The WY backward holds a chunk's six `[C, C]` products beside its `[C, D]` tiles in shared memory (a key
