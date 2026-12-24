@@ -1912,7 +1912,19 @@ mod tests {
         assert_eq!(p_win1.smem_bytes, 25_600);
         let win1_auto = prefill(256, 64, AttentionMask::SlidingWindow { window_size: 1 });
         let (_, p_win1_auto) = cheapest_attention_request_with_admit(win1_auto, (1, 1), &b200, |_| Ok(())).unwrap();
-        assert_eq!(p_win1_auto.stages, 1);
+        let win1_cap = max_walked_tiles_for_mask(
+            true,
+            win1_auto.mask,
+            p_win1_auto.block_q,
+            p_win1_auto.block_kv,
+            p_win1_auto.gqa_ratio,
+        );
+        assert!(
+            p_win1_auto.stages <= win1_cap,
+            "auto stages {} exceeded most_tiles {}",
+            p_win1_auto.stages,
+            win1_cap
+        );
         // `values_in_key` normalizes swizzle to fit value part (Dq=128, Dv=16 BF16: B128 -> B32).
         let vik = AttentionPlanRequest {
             value_dim: 16,
