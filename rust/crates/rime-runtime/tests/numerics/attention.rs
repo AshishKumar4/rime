@@ -1247,12 +1247,6 @@ fn decoding_reads_every_cache_on_the_forward() {
     let f32s = |stream: &mut Stream, dims: &[usize], values: &[f32]| gpu.from_host(stream, BufferDType::F32, &sizes(dims), values).unwrap();
     let i32s = |stream: &mut Stream, dims: &[usize], values: &[i32]| gpu.from_host(stream, BufferDType::S32, &sizes(dims), values).unwrap();
     for case in cases {
-        // nvgpu-lean's bundle-9150b615eddc decodes no `cp.async.mbarrier.arrive.noinc`, by which a row gather of pages
-        // under 8 keys completes on Hopper and Blackwell (run 51323106223): those cases run on silicon until it does.
-        let emulated = std::env::var_os("NVGPU_LEAN_GPU").is_some();
-        if emulated && case.pages.is_some_and(|pages| pages.size < 8) && matches!(target_sm, TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a) {
-            continue;
-        }
         let (t, d) = (case.queries, HEAD_DIM);
         let dv = if case.values_in_key { d / 2 } else { d };
         let call = Call { layout: AttentionLayout::Bshd, batch: B, heads: HQ, kv_heads: HKV, queries: t, keys: CAP, width: d, value_width: dv };
