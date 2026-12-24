@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use super::{Speeds, partition};
 use crate::ahead::exposed;
 use crate::Error;
-use crate::compile::{Action, Compiled, Step, Target, Until, compile, finish};
+use crate::compile::{Action, Compiled, Step, Target, Until, compile, finish, least};
 use crate::exchange::{Exchange, Kind};
 use crate::fuse::tests::{B200, Held, Maker, run};
 use crate::number::{Element, Number};
@@ -100,8 +100,9 @@ fn part(bytes: &[u8], shape: &Shape, split: Option<&Split>, device: usize) -> Ve
 /// Checks that as many devices as `options` say compute what one does of `program`, by its definition and as compiled for a device, which is
 /// returned.
 fn check(program: &Program, options: &Options, maker: &mut Maker, name: &str) -> Compiled {
-    // No program fits into nothing.
-    check_by(program, options, maker, name, (|maker| (maker.random.below(2) == 0).then_some(0), compile))
+    // The way that takes the least memory, or the first.
+    let by: Compiler = if maker.random.below(2) == 0 { least } else { compile };
+    check_by(program, options, maker, name, (|_| None, by))
 }
 
 type Compiler = fn(Program, &Options, &Target) -> Result<Compiled, Error>;
@@ -252,7 +253,8 @@ fn step(maker: &mut Maker, weights: [[Dim; 2]; 2]) -> Program {
 }
 
 /// What two meshes say of one tensor is compared by the devices, in whatever order each has them: nothing is exchanged
-/// where both say the same, and what has no axis of the first is refused.
+/// where both say the same. Where one has them in no order of the other's axes, the parts of a result are moved to the
+/// devices it has them on as the program ends, each device's where that mesh says.
 #[test]
 fn meshes_may_have_the_devices_in_another_order() {
     let compiled = |devices: Vec<u32>, axis: Axis| {
@@ -263,16 +265,15 @@ fn meshes_may_have_the_devices_in_another_order() {
         program.partitions = 8;
         program.functions[0].params[0].sharding = Some(over(vec![along(&[Axis { stride: 4, size: 2 }])]));
         program.functions[0].results[0] = Some(Sharding { devices, ..over(vec![along(&[axis])]) });
-        let on = Target { device: Some(B200), devices: (0..8).collect(), ..Target::default() };
-        compile(program, &anywhere(), &on).map(|compiled| exchanges(&compiled.steps).len())
+        let exchanged = check(&program, &anywhere(), &mut maker, &format!("{axis:?}")).steps;
+        exchanges(&exchanged)
     };
     // The first axis of one is the last of the other.
-    assert_eq!(compiled(turned(), Axis { stride: 1, size: 2 }).ok(), Some(0));
-    assert_eq!(compiled(turned(), Axis { stride: 4, size: 2 }).ok(), Some(1));
+    assert_eq!(compiled(turned(), Axis { stride: 1, size: 2 }), []);
+    assert_eq!(compiled(turned(), Axis { stride: 4, size: 2 }).len(), 1);
     let mut swapped = ORDER.to_vec();
     swapped.swap(0, 7);
-    let refused = compiled(swapped, Axis { stride: 4, size: 2 }).expect_err("devices in no order of the first mesh's axes");
-    assert!(refused.to_string().contains("share no axes"), "{refused}");
+    assert!(matches!(compiled(swapped, Axis { stride: 4, size: 2 })[..], [Kind::Permute(_)]));
 }
 
 /// Nothing is exchanged that need not be, and results stay as they are made.

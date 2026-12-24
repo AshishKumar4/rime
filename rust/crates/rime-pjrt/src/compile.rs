@@ -134,13 +134,45 @@ pub fn compile(program: Program, options: &Options, target: &Target) -> Result<C
     if !unknown.is_empty() {
         return Err(Error::unimplemented(format!("these operations: {}", unknown.join(", "))));
     }
-    let fingerprint = to_hex(&fingerprint(&program, options, target));
     let fits = |compiled: &Compiled| target.memory.is_none_or(|most| compiled.bytes() <= most);
-    // Loops that gather for their next turns hold two turns' worth: where that does not fit, they stay as they are. Where
-    // that does not fit either, what was gathered whole before a loop is gathered in each turn.
     let mut least: Option<u64> = None;
+    let found = each_way(&program, options, target, &mut |compiled| {
+        least = Some(least.map_or(compiled.bytes(), |least| least.min(compiled.bytes())));
+        fits(&compiled).then_some(compiled)
+    })?;
+    // What does not fit fails where it is compiled, as it would where it ran, and says by how much.
+    let (least, most) = (least.unwrap_or_default(), target.memory.unwrap_or_default());
+    found.ok_or_else(|| {
+        Error::exhausted(format!("the program takes {least} bytes of each device's memory at least, of {most} it can have"))
+    })
+}
+
+/// Of the ways `program` compiles for `target`, the one that takes the least of a device's memory.
+#[cfg(test)]
+pub(crate) fn least(program: Program, options: &Options, target: &Target) -> Result<Compiled, Error> {
+    let mut least: Option<Compiled> = None;
+    each_way(&program, options, target, &mut |compiled| {
+        if least.as_ref().is_none_or(|least| compiled.bytes() < least.bytes()) {
+            least = Some(compiled);
+        }
+        None
+    })?;
+    least.ok_or_else(|| Error::internal("no program was compiled"))
+}
+
+/// Compiles `program` for `target` in each of its ways, from the one that likely runs fastest to the one that takes the
+/// least memory, until `take` takes one, which is returned: loops that gather for their next turns hold two turns'
+/// worth, and where that is too much they stay as they are; then what was gathered whole before a loop is gathered in
+/// each turn.
+fn each_way(
+    program: &Program,
+    options: &Options,
+    target: &Target,
+    take: &mut dyn FnMut(Compiled) -> Option<Compiled>,
+) -> Result<Option<Compiled>, Error> {
+    let fingerprint = to_hex(&fingerprint(program, options, target));
     for hoist in [true, false] {
-        let local = partition(&program, options, target.device.as_ref(), hoist)?;
+        let local = partition(program, options, target.device.as_ref(), hoist)?;
         let hoists = local.hoists;
         let mut tries = Vec::with_capacity(2);
         if target.device.is_some() {
@@ -151,20 +183,16 @@ pub fn compile(program: Program, options: &Options, target: &Target) -> Result<C
         }
         tries.push(local);
         for local in tries {
-            let compiled = finish(local, target, fingerprint.clone())?;
-            if fits(&compiled) {
-                return Ok(compiled);
+            if let Some(taken) = take(finish(local, target, fingerprint.clone())?) {
+                return Ok(Some(taken));
             }
-            least = Some(least.map_or(compiled.bytes(), |least| least.min(compiled.bytes())));
         }
         // Only what was exchanged once before a loop could take less memory in each turn instead.
         if target.device.is_none() || !hoists {
             break;
         }
     }
-    // What does not fit fails where it is compiled, as it would where it ran, and says by how much.
-    let (least, most) = (least.unwrap_or_default(), target.memory.unwrap_or_default());
-    Err(Error::exhausted(format!("the program takes {least} bytes of each device's memory at least, of {most} it can have")))
+    Ok(None)
 }
 
 /// [`compile`] once the program is what each device does.

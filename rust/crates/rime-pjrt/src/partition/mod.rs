@@ -22,10 +22,11 @@ use std::collections::{BTreeSet, HashMap};
 use rime_xla::wire::DeviceTarget;
 
 use crate::Error;
+use crate::exchange::{Exchange, Kind, together};
 use crate::flat::{definition, flat, rename};
 use crate::frames::visit;
 use crate::options::Options;
-use crate::program::{Composite, Op, Program};
+use crate::program::{Composite, Node, Op, Program};
 use crate::sharding::{Grid, Sharding, Split, moved};
 use choose::{Again, Layout, Open};
 pub(crate) use choose::{SOME, Speeds, sent_at_start};
@@ -60,7 +61,7 @@ pub(crate) fn partition(
         }
         take_apart(&mut program, &places);
     }
-    one_order(&mut program)?;
+    let moved = one_order(&mut program)?;
     let mut grid = grid(&program)?;
     let speeds = Speeds::of(device);
     let open = Open { inputs: &|nth| options.inputs.has(nth), outputs: &|nth| options.outputs.has(nth) };
@@ -74,14 +75,73 @@ pub(crate) fn partition(
     };
     let split = |class: &usize| grid.split(&layout.classes[*class].held.dims);
     let args = program.bodies[program.main().body].args.iter().map(|arg| layout.of[arg]);
-    let (inputs, outputs) = (args.map(|class| split(&class)).collect(), layout.results.iter().map(split).collect());
+    let (mut inputs, mut outputs) = (args.map(|class| split(&class)).collect(), layout.results.iter().map(split).collect());
     let hoists = layout.hoists();
-    let (program, shared) = lower::lower(&program, &layout, &grid)?;
+    let (mut program, shared) = lower::lower(&program, &layout, &grid)?;
+    moved.place(&mut program, &mut inputs, &mut outputs);
     Ok(Local { program, inputs, outputs, shared, hoists })
 }
 
-/// Has all shardings of `program` be by axes of the numbers that the first mesh gives the devices.
-fn one_order(program: &mut Program) -> Result<(), Error> {
+/// The arguments and results that the caller has over the program's devices in another order than the program's
+/// own, by their places, with that order: the devices of each number of their mesh.
+struct Moved {
+    order: Vec<u32>,
+    params: Vec<(usize, Vec<u32>)>,
+    results: Vec<(usize, Vec<u32>)>,
+}
+
+impl Moved {
+    /// Has each argument and result of local `program` that the caller has in another order of the devices be as it
+    /// has them: split so, its parts moved to where the program has them as it starts, and back as it ends.
+    fn place(&self, program: &mut Program, inputs: &mut [Option<Split>], outputs: &mut [Option<Split>]) {
+        let (main, devices) = (program.main().body, program.partitions);
+        // Of each number of the mesh, the device that gives its part and the one that gets it.
+        let exchange = |from: &[u32], to: &[u32]| {
+            let pairs: Vec<(u32, u32)> = from.iter().copied().zip(to.iter().copied()).collect();
+            let joined: Vec<[u32; 2]> = pairs.iter().map(|(from, to)| [*from, *to]).collect();
+            let groups = together(devices, joined.iter().map(|pair| &pair[..]));
+            Op::Exchange(Exchange { kind: Kind::Permute(pairs), groups })
+        };
+        for (nth, theirs) in &self.params {
+            let Some(split) = &mut inputs[*nth] else { continue };
+            split.places = moved_places(&split.places, (&self.order, theirs));
+            let arg = program.bodies[main].args[*nth];
+            let shape = program.values[arg].clone();
+            program.values.push(shape);
+            let ours = program.values.len() - 1;
+            rename(program, &[main], &HashMap::from([(arg, ours)]));
+            let op = exchange(theirs, &self.order);
+            program.bodies[main].nodes.insert(0, Node { op, operands: vec![arg], results: vec![ours], captures: Vec::new() });
+        }
+        for (nth, theirs) in &self.results {
+            let Some(split) = &mut outputs[*nth] else { continue };
+            split.places = moved_places(&split.places, (&self.order, theirs));
+            let ours = program.bodies[main].results[*nth];
+            let shape = program.values[ours].clone();
+            program.values.push(shape);
+            let given = program.values.len() - 1;
+            let op = exchange(&self.order, theirs);
+            program.bodies[main].nodes.push(Node { op, operands: vec![ours], results: vec![given], captures: Vec::new() });
+            program.bodies[main].results[*nth] = given;
+        }
+    }
+}
+
+/// The places of the parts that devices have in `order`, of which the device of each number of the mesh is the one
+/// there, as devices have them in `theirs`.
+fn moved_places(places: &[Vec<u64>], (order, theirs): (&[u32], &[u32])) -> Vec<Vec<u64>> {
+    let mut moved = places.to_vec();
+    for (ours, theirs) in order.iter().zip(theirs) {
+        moved[*theirs as usize].clone_from(&places[*ours as usize]);
+    }
+    moved
+}
+
+/// Has all shardings of `program` be by axes of the numbers that the first mesh gives the devices. Where a mesh has
+/// them in an order that shares no axes with it, the same axes are taken of the first mesh's numbers, which only says
+/// where parts are: those of arguments and results are moved there and back as the program starts and ends
+/// ([`Moved`]). Devices by themselves are for the numbers of one mesh.
+fn one_order(program: &mut Program) -> Result<Moved, Error> {
     // One that names no axes is for devices in any order.
     let mut orders = said(program).into_iter().filter(|sharding| sharding.axes().next().is_some()).map(|sharding| &sharding.devices);
     let nodes = program.bodies.iter().flat_map(|body| &body.nodes);
@@ -91,25 +151,37 @@ fn one_order(program: &mut Program) -> Result<(), Error> {
     });
     let order = orders.next().cloned().or_else(|| manual.next()).unwrap_or_default();
     let devices = program.partitions;
-    let refused = || Error::unimplemented("shardings over meshes that have the same devices in orders that share no axes");
-    let ordered = |sharding: &mut Sharding| -> Result<(), Error> {
-        *sharding = sharding.in_order(&order, devices).ok_or_else(refused)?;
-        Ok(())
+    // The same axes of the first mesh's numbers, and the order the sharding had, where none of its axes are.
+    let ordered = |sharding: &mut Sharding| -> Option<Vec<u32>> {
+        match sharding.in_order(&order, devices) {
+            Some(found) => {
+                *sharding = found;
+                None
+            }
+            None => Some(std::mem::replace(&mut sharding.devices, order.clone())),
+        }
     };
+    let mut given = Moved { order: order.clone(), params: Vec::new(), results: Vec::new() };
     let main = &mut program.functions[program.main];
-    main.params.iter_mut().filter_map(|param| param.sharding.as_mut()).try_for_each(ordered)?;
-    main.results.iter_mut().flatten().try_for_each(ordered)?;
+    for (nth, param) in main.params.iter_mut().enumerate() {
+        given.params.extend(param.sharding.as_mut().and_then(ordered).map(|theirs| (nth, theirs)));
+    }
+    for (nth, result) in main.results.iter_mut().enumerate() {
+        given.results.extend(result.as_mut().and_then(ordered).map(|theirs| (nth, theirs)));
+    }
+    let refused = || Error::unimplemented("devices by themselves over meshes that have the same devices in orders that share no axes");
     for node in program.bodies.iter_mut().flat_map(|body| &mut body.nodes) {
         match &mut node.op {
-            Op::Constrain(sharding) => ordered(sharding)?,
+            Op::Constrain(sharding) => drop(ordered(sharding)),
             Op::Manual { inputs, outputs, manual, .. } => {
                 *manual = moved(manual, (&order_of(inputs, outputs), &order), devices).ok_or_else(refused)?;
-                inputs.iter_mut().chain(outputs).try_for_each(ordered)?;
+                let each = |sharding: &mut Sharding| sharding.in_order(&order, devices).map(|found| *sharding = found);
+                inputs.iter_mut().chain(outputs).try_for_each(|sharding| each(sharding).ok_or_else(refused))?;
             }
             _ => {}
         }
     }
-    Ok(())
+    Ok(given)
 }
 
 /// The device of each number in the mesh that the shardings `inputs` and `outputs` are over, and so the axes along which
