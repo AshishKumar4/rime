@@ -1279,6 +1279,16 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         assert [launch["stage"] for launch in walked["launches"]] == ["summary", "join", "walk"]
         assert len(walked["scratch"]) == (3 if backward else 2) and walked["layout"]["spans"] > 1
         kernels.extend(launch["kernel"] for launch in walked["launches"])
+    # Mamba's selective scan over one 4096-token row of 5120 channels and 16 states, its step biased: spans, and the
+    # backward's B and C gradients summed over the blocks by a reduction of its own.
+    for backward in (False, True):
+        scanned = rime.codegen_emit_selective_scan_ptx(
+            "sm_103a", 1, 4096, 5120, 16, biased=True, has_starts=True, backward=backward
+        )
+        stages = ["summary", "join", "walk"] + (["reduce"] if backward else [])
+        assert [launch["stage"] for launch in scanned["launches"]] == stages
+        assert len(scanned["scratch"]) == (4 if backward else 2) and scanned["layout"]["spans"] > 1
+        kernels.extend(launch["kernel"] for launch in scanned["launches"])
     for gen in kernels:
         assert (
             rime.codegen_validate_generated_ptx(gen["ptx_text"], gen["symbol"], gen["abi_spec"])[0]
