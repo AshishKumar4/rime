@@ -2574,11 +2574,12 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         emit_two_row_gradient_writes(body, spec, grid, (&[], &v_parts), "L_HPV");
         zero(body, "%f_dk", d_regs);
     };
+    let nothing = |_: &mut Vec<String>| {};
     let walks: Vec<Walk<'_>> = if passes.len() > 1 {
-        vec![(&values, &values_done), (&keys, &|_| {})]
+        vec![(&values, &values_done), (&keys, &nothing)]
     } else {
         zero(&mut body, "%f_dk", d_regs);
-        vec![(&whole, &|_| {})]
+        vec![(&whole, &nothing)]
     };
     emit_query_ring(&mut body, spec, (q_off, q_bars_off), (threads, slots_off), None, &walks);
     let dv: &ColumnParts = if passes.len() > 1 { &[] } else { &v_parts };
