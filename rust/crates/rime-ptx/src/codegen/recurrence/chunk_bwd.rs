@@ -37,8 +37,8 @@ use crate::codegen::recurrence::{
     legalize_recurrence_request,
 };
 use crate::codegen::recurrence::heads::{
-    chunk_states, decay_operand, emit_batch_rows, emit_heads, head_state, leading_operand, pointer, scalar,
-    token_operand, token_stride, value_head_rows,
+    Column, chunk_states, decay_operand, emit_batch_rows, emit_heads, emit_row_address, head_state, leading_operand,
+    pointer, scalar, token_operand, token_stride, value_head_rows,
 };
 use crate::codegen::recurrence::plan::{
     ChunkBwdSmemLayout, RecurrenceKernelKind, RecurrenceLaunchPlan, RecurrencePlanError,
@@ -62,6 +62,13 @@ impl ChunkRecurrenceBwdSpec {
     /// The keys' heads (`requested_key_heads`, else the value heads').
     pub const fn key_heads(&self) -> u32 {
         if self.requested_key_heads == 0 { self.req.num_heads } else { self.requested_key_heads }
+    }
+
+    /// Whether the value heads group evenly over the key heads, each key head read by `num_heads / key_heads`
+    /// of them (`emit_heads`' `%r_hk`): every chunked launch's heads, forward and backward.
+    pub const fn grouped(&self) -> bool {
+        let key_heads = self.key_heads();
+        key_heads > 0 && self.req.num_heads.is_multiple_of(key_heads)
     }
 }
 
@@ -638,6 +645,9 @@ fn plan_chunk_bwd_dq_dh_internal(
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
         return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
+    }
+    if !spec.grouped() {
+        return Err(RecurrencePlanError::InvalidDimensions);
     }
     let plan: RecurrenceLaunchPlan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
@@ -1381,9 +1391,9 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
                         let (hi, lo) = (pair * 2 + 1, pair * 2);
                         body.push(format!("{pack_op} %r_pk{pair}, %f_c{hi}, %f_c{lo};"));
                     }
-                    body.push(format!("mad.lo.u32 %r_idx, %r_lrow, {}, {};", hv * dv, bv_off + col0));
-                    body.push("mul.wide.u32 %rd_off, %r_idx, 2;".into());
-                    body.push("add.u64 %rd_ptr, %rd_dvn_c, %rd_off;".into());
+                    emit_row_address(
+                        body, "%rd_dvn_c", "%r_lrow", token_stride(hv, dv) * 2, Column::At(bv_off + col0), 2,
+                    );
                     body.push("setp.lt.u32 %p_rowok, %r_lrow, %r_valid;".into());
                     body.push("@%p_rowok st.global.v4.b32 [%rd_ptr], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
                     if req.delta_rule {
@@ -1400,9 +1410,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
                         let f = r0 + ri * 2;
                         body.push(format!("{pack_op} %r_pk0, %f_c{}, %f_c{f};", f + 1));
                         body.push(format!("add.u32 %r_dc, %r_c2, {};", bv_off + g * 8));
-                        body.push(format!("mad.lo.u32 %r_idx, {row_r}, {}, %r_dc;", hv * dv));
-                        body.push("mul.wide.u32 %rd_off, %r_idx, 2;".into());
-                        body.push("add.u64 %rd_ptr, %rd_dvn_c, %rd_off;".into());
+                        emit_row_address(body, "%rd_dvn_c", row_r, token_stride(hv, dv) * 2, Column::Of("%r_dc"), 2);
                         body.push(format!("setp.lt.u32 %p_rowok, {row_r}, %r_valid;"));
                         body.push("@%p_rowok st.global.b32 [%rd_ptr], %r_pk0;".into());
                         if req.delta_rule {
@@ -1592,6 +1600,9 @@ fn plan_chunk_bwd_wy_key_internal(
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
         return Err(RecurrencePlanError::UnsupportedDTypeOnTarget);
+    }
+    if !spec.grouped() {
+        return Err(RecurrencePlanError::InvalidDimensions);
     }
     let plan: RecurrenceLaunchPlan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
@@ -1938,9 +1949,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             body.push(format!("div.u32 %r_lr, %r_i, {dk};"));
             body.push(format!("rem.u32 %r_lc, %r_i, {dk};"));
             body.push("min.u32 %r_lr, %r_lr, %r_last;".into());
-            body.push(format!("mad.lo.u32 %r_tmp, %r_lr, {}, %r_lc;", hv * dk));
-            body.push("mul.wide.u32 %rd_off, %r_tmp, 4;".into());
-            body.push("add.u64 %rd_ptr, %rd_g_c, %rd_off;".into());
+            emit_row_address(&mut body, "%rd_g_c", "%r_lr", token_stride(hv, dk) * 4, Column::Of("%r_lc"), 4);
             body.push("ld.global.f32 %f_tmp, [%rd_ptr];".into());
             body.push("shl.b32 %r_soff, %r_i, 2;".into());
             body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
@@ -2409,10 +2418,12 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     body.push("setp.ge.u32 %p_oob, %r_lr, %r_valid;".into());
     body.push("@%p_oob bra L_ST_GRADS_NEXT;".into());
     body.push("shl.b32 %r_soff, %r_i, 2;".into());
-    // A gradient's row a token's, every value head's row apart.
+    // A gradient's row a token's, every value head's row apart, its place in 64 bits (`token_stride`).
     body.push(format!("rem.u32 %r_lc, %r_i, {dk};"));
-    body.push(format!("mad.lo.u32 %r_idx, %r_lr, {}, %r_lc;", hv * dk));
-    body.push("mul.wide.u32 %rd_off, %r_idx, 2;".into());
+    body.push("cvt.u64.u32 %rd_off, %r_lr;".into());
+    body.push(format!("mul.lo.u64 %rd_off, %rd_off, {};", token_stride(hv, dk) * 2));
+    body.push("mul.wide.u32 %rd_tmp, %r_lc, 2;".into());
+    body.push("add.u64 %rd_off, %rd_off, %rd_tmp;".into());
 
     body.push("add.u32 %r_saddr, %r_dq_addr, %r_soff;".into());
     body.push("ld.shared.f32 %f_v0, [%r_saddr];".into());
@@ -2462,8 +2473,8 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         body.push("add.f32 %f_tmp, %f_tmp, %f_old;".into());
         body.push("L_PKD_DG_ST:".into());
         body.push("mul.f32 %f_tmp, %f_tmp, 0f3f317218;".into()); // * ln(2)
-        body.push(format!("mad.lo.u32 %r_idx, %r_lr, {}, %r_lc;", hv * dk));
-        body.push("mul.wide.u32 %rd_off4, %r_idx, 4;".into());
+        // The gradient's fp32 element at the 16-bit one's place doubled.
+        body.push("shl.b64 %rd_off4, %rd_off, 1;".into());
         body.push("add.u64 %rd_ptr, %rd_dg_c, %rd_off4;".into());
         body.push("st.global.f32 [%rd_ptr], %f_tmp;".into());
     }
