@@ -2701,13 +2701,12 @@ private theorem pick_prefill_kv_spec
           rintro ⟨nif, b⟩ hnif
           dsimp only at hnif ⊢
           subst hnif
-          cases b
-          · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-          · simp only [↓reduceIte]
-            step as ⟨r1, hr1⟩
+          split
+          · step as ⟨r1, hr1⟩
             cases r1 with
             | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
             | Ok res => simp only [attn_try_branch_ok, bind_ok, WP.spec_ok]; exact hr1
+          · simp only [WP.spec_ok]
 
 @[step]
 private theorem pick_prefill_rows_spec
