@@ -708,6 +708,7 @@ const LINEAR_CE_ATTRS: &[AttrSpec] = &[
     opt_bool_inferred("has_bias"),
     opt_bool("round_logits", false),
     opt_bool_inferred("emit_best"),
+    opt_bool("store_logits", false),
     opt_u32("requested_tile_m", 0),
     opt_u32("requested_tile_n", 0),
     opt_u32("requested_tile_k", 0),
@@ -1387,6 +1388,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             req_slot("tile_target_logit"),
             req_slot("tile_rest"),
             opt_slot("tile_best_idx", "emit_best"),
+            opt_slot("logits", "store_logits"),
         ],
     },
     CompositeSchema {

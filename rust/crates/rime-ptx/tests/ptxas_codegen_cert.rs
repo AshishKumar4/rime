@@ -2557,6 +2557,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             round_logits: true,
             emit_best: true,
             keep_oob_logsumexp: false,
+            store_logits: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2584,6 +2585,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             round_logits: false,
             emit_best: true,
             keep_oob_logsumexp: false,
+            store_logits: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -2770,6 +2772,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                         round_logits: false,
                         emit_best: true,
                         keep_oob_logsumexp: false,
+                        store_logits: false,
                     })
                     .unwrap(),
                 ),
@@ -2845,6 +2848,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 round_logits: false,
                 emit_best: false,
                 keep_oob_logsumexp: false,
+                store_logits: false,
             })
             .unwrap();
             check_clean_cubin(
