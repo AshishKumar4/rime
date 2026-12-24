@@ -103,9 +103,27 @@ fn gradients(weights: &[f64], [q, k, v, cotangent]: [&[f64]; 4]) -> (Vec<f64>, [
     (along, gradients)
 }
 
+/// The operand types a target's attention takes: BF16 everywhere, and fp32 as TF32 with `mma.sync`; `wgmma` transposes
+/// only 16-bit operands, and `tcgen05` TF32 only swizzled 128 bytes in pieces of 32.
+fn dtypes(target_sm: TargetSm) -> &'static [MmaDType] {
+    match NvidiaTargetFacts::for_sm(target_sm).unwrap().family {
+        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => &[MmaDType::Bf16, MmaDType::Tf32],
+        NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem => &[MmaDType::Bf16],
+    }
+}
+
+/// `values` as operands of `dtype`: BF16 (`upload`), or the fp32 a `tf32` call reads, the same values, which TF32 holds
+/// exactly.
+fn upload_as(gpu: &Gpu, stream: &mut Stream, dims: &[u64], values: &[f32], dtype: MmaDType) -> Tensor {
+    match dtype {
+        MmaDType::Tf32 => gpu.from_host(stream, BufferDType::F32, dims, values).unwrap(),
+        _ => upload(gpu, stream, dims, values),
+    }
+}
+
 fn attention(
     target_sm: TargetSm,
-    direction: AttentionDirection,
+    (direction, dtype, highest): (AttentionDirection, MmaDType, bool),
     mask: AttentionMask,
     [block_q, block_kv, cluster_ctas, stages]: [u32; 4],
 ) -> GeneratedKernel {
@@ -114,7 +132,7 @@ fn attention(
         symbol: "attention".into(),
         target_sm,
         direction,
-        dtype: MmaDType::Bf16,
+        dtype,
         block_q,
         block_kv,
         head_dim: HEAD_DIM as u32,
@@ -127,8 +145,8 @@ fn attention(
         mask,
         softcap: false,
         gqa_ratio: 1,
-        swizzle: derive_gemm_swizzle(family, MmaDType::Bf16, HEAD_DIM as u32),
-        surface: Default::default(),
+        swizzle: derive_gemm_swizzle(family, dtype, HEAD_DIM as u32),
+        surface: AttentionSurface { highest, ..AttentionSurface::default() },
         kv_splits: 1,
         packed_heads: 1,
     })
@@ -143,43 +161,45 @@ fn attention(
 fn attention_does_not_depend_on_its_tiles() {
     let (gpu, mut stream, target) = device();
     let (q, k, v) = (rows(QUERIES, 1), rows(KEYS, 2), rows(KEYS, 5));
-    let operands = [(QUERIES, &q), (KEYS, &k), (KEYS, &v)]
-        .map(|(rows, values)| upload(&gpu, &mut stream, &sizes(&[HEADS, rows, HEAD_DIM]), values));
-    let tiles: &[[u32; 4]] = match target {
-        TargetSm::Sm100a | TargetSm::Sm103a => &[
-            [128, 128, 1, 2],
-            [256, 128, 2, 2],
-            [128, 256, 1, 2],
-            [256, 256, 2, 2],
-            [256, 64, 1, 2],
-            [256, 128, 1, 2],
-            [64, 128, 1, 2],
-            [128, 64, 1, 3],
-            [256, 64, 1, 3],
-            [256, 64, 1, 4],
-        ],
-        TargetSm::Sm90a => &[[64, 128, 1, 2], [128, 128, 1, 2], [128, 64, 1, 2], [128, 64, 1, 3]],
-        _ => &[[64, 128, 1, 2]],
-    };
-    let dims = sizes(&[HEADS, QUERIES, HEAD_DIM]);
-    let windows = [40, 1].map(|window_size| AttentionMask::SlidingWindow { window_size });
-    for mask in [AttentionMask::Full, AttentionMask::Causal].into_iter().chain(windows) {
-        let sees = |query: usize, key: usize| match mask {
-            AttentionMask::Full => true,
-            AttentionMask::Causal => key <= query,
-            AttentionMask::SlidingWindow { window_size } => key <= query && query - key < window_size as usize,
+    for &dtype in dtypes(target) {
+        let operands = [(QUERIES, &q), (KEYS, &k), (KEYS, &v)]
+            .map(|(rows, values)| upload_as(&gpu, &mut stream, &sizes(&[HEADS, rows, HEAD_DIM]), values, dtype));
+        let tiles: &[[u32; 4]] = match target {
+            TargetSm::Sm100a | TargetSm::Sm103a => &[
+                [128, 128, 1, 2],
+                [256, 128, 2, 2],
+                [128, 256, 1, 2],
+                [256, 256, 2, 2],
+                [256, 64, 1, 2],
+                [256, 128, 1, 2],
+                [64, 128, 1, 2],
+                [128, 64, 1, 3],
+                [256, 64, 1, 3],
+                [256, 64, 1, 4],
+            ],
+            TargetSm::Sm90a => &[[64, 128, 1, 2], [128, 128, 1, 2], [128, 64, 1, 2], [128, 64, 1, 3]],
+            _ => &[[64, 128, 1, 2]],
         };
-        let (weights, expected_sums) = weights(&wide(&q), &wide(&k), sees);
-        let expected = product(&weights, &wide(&v), KEYS, HEAD_DIM);
-        for tile in tiles {
-            let kernel = load(&gpu, &attention(target, AttentionDirection::Forward, mask, *tile));
-            let output = gpu.zeros(&mut stream, BufferDType::F32, &dims).unwrap();
-            let [sums, tail] = [(); 2].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &dims[..2]).unwrap());
-            let launch = kernel.launch(&operands.each_ref(), &[&output, &sums, &tail], &[scale_log2e()]);
-            stream.run(launch.unwrap()).unwrap();
-            let what = format!("{mask:?}, {tile:?}");
-            assert_near(&what, &values(&mut stream, &output), &expected, 0.01);
-            assert_near(&what, &values(&mut stream, &sums), &expected_sums, 1e-4);
+        let dims = sizes(&[HEADS, QUERIES, HEAD_DIM]);
+        let windows = [40, 1].map(|window_size| AttentionMask::SlidingWindow { window_size });
+        for mask in [AttentionMask::Full, AttentionMask::Causal].into_iter().chain(windows) {
+            let sees = |query: usize, key: usize| match mask {
+                AttentionMask::Full => true,
+                AttentionMask::Causal => key <= query,
+                AttentionMask::SlidingWindow { window_size } => key <= query && query - key < window_size as usize,
+            };
+            let (weights, expected_sums) = weights(&wide(&q), &wide(&k), sees);
+            let expected = product(&weights, &wide(&v), KEYS, HEAD_DIM);
+            for tile in tiles {
+                let kernel = load(&gpu, &attention(target, (AttentionDirection::Forward, dtype, false), mask, *tile));
+                let output = gpu.zeros(&mut stream, BufferDType::F32, &dims).unwrap();
+                let [sums, tail] = [(); 2].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &dims[..2]).unwrap());
+                let launch = kernel.launch(&operands.each_ref(), &[&output, &sums, &tail], &[scale_log2e()]);
+                stream.run(launch.unwrap()).unwrap();
+                let what = format!("{dtype:?} {mask:?}, {tile:?}");
+                assert_near(&what, &values(&mut stream, &output), &expected, 0.01);
+                assert_near(&what, &values(&mut stream, &sums), &expected_sums, 1e-4);
+            }
         }
     }
 }
@@ -188,20 +208,64 @@ fn attention_does_not_depend_on_its_tiles() {
 fn attention_goes_back_to_the_gradients_of_its_operands() {
     let (gpu, mut stream, target) = device();
     let all = [(QUERIES, 1), (KEYS, 2), (KEYS, 5), (QUERIES, 7)].map(|(count, seed)| (count, rows(count, seed)));
-    let operands = (all.each_ref())
-        .map(|(count, values)| upload(&gpu, &mut stream, &sizes(&[HEADS, *count, HEAD_DIM]), values));
-    let [q, k, v, cotangent] = all.map(|(_, values)| wide(&values));
-    // With `mma.sync`, a square of 32 rows too, its four warps in two column groups.
-    let tiles: &[[u32; 4]] = match target {
-        TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm90a => &[[64, 64, 1, 2]],
-        _ => &[[64, 64, 1, 2], [32, 32, 1, 2]],
+    for &dtype in dtypes(target) {
+        let operands = (all.each_ref())
+            .map(|(count, values)| upload_as(&gpu, &mut stream, &sizes(&[HEADS, *count, HEAD_DIM]), values, dtype));
+        let [q, k, v, cotangent] = all.each_ref().map(|(_, values)| wide(values));
+        // With `mma.sync`, a square of 32 rows too, its four warps in two column groups.
+        let tiles: &[[u32; 4]] = match target {
+            TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm90a => &[[64, 64, 1, 2]],
+            _ => &[[64, 64, 1, 2], [32, 32, 1, 2]],
+        };
+        for (mask, tile) in [AttentionMask::Full, AttentionMask::Causal].into_iter().flat_map(|mask| tiles.iter().map(move |tile| (mask, *tile))) {
+            let sees = |query: usize, key: usize| mask == AttentionMask::Full || key <= query;
+            let (weights, sums) = weights(&q, &k, sees);
+            let (along, expected) = gradients(&weights, [&q, &k, &v, &cotangent]);
+            let kernel = load(&gpu, &attention(target, (AttentionDirection::BackwardDkvDq, dtype, false), mask, tile));
+            // Each row's LSE and what its rounding to `f32` lost, as a forward keeps them.
+            let tail = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[HEADS, QUERIES]), &tail_of(&sums)).unwrap();
+            let [sums, along] = [sums, along].map(|values| {
+                let values: Vec<f32> = values.iter().map(|x| *x as f32).collect();
+                gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[HEADS, QUERIES]), &values).unwrap()
+            });
+            let [dq, dk, dv] = [QUERIES, KEYS, KEYS]
+                .map(|rows| gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[HEADS, rows, HEAD_DIM])).unwrap());
+            let [q, k, v, cotangent] = &operands;
+            let args = [q, k, v, cotangent, &sums, &tail, &along, &dq];
+            stream.run(kernel.launch(&args, &[&dq, &dk, &dv], &[scale_log2e()]).unwrap()).unwrap();
+            for ((name, got), want) in [("dq", &dq), ("dk", &dk), ("dv", &dv)].into_iter().zip(&expected) {
+                assert_near(&format!("{dtype:?} {mask:?} {tile:?} {name}"), &values(&mut stream, got), want, 0.01);
+            }
+        }
+    }
+}
+
+/// fp32 queries, keys and values off TF32's grid at the highest precision (`AttentionSurface::highest`): three TF32
+/// products of each operand's parts keep fp32's accuracy, where one TF32 product keeps its operands' 10 bits. Forward and
+/// backward, on the targets whose `mma.sync` multiplies TF32.
+#[test]
+fn attention_multiplies_fp32_at_the_highest_precision() {
+    let (gpu, mut stream, target) = device();
+    // Each value's low bits past TF32's 10, which a lone TF32 product drops.
+    let fine = |count: usize, seed: usize| -> Vec<f32> {
+        rows(count, seed).iter().enumerate().map(|(i, x)| x + ((i * 7919 + seed) % 1013) as f32 * 9.765_625e-5).collect()
     };
-    for (mask, tile) in [AttentionMask::Full, AttentionMask::Causal].into_iter().flat_map(|mask| tiles.iter().map(move |tile| (mask, *tile))) {
-        let sees = |query: usize, key: usize| mask == AttentionMask::Full || key <= query;
-        let (weights, sums) = weights(&q, &k, sees);
+    let all = [(QUERIES, 1), (KEYS, 2), (KEYS, 5), (QUERIES, 7)].map(|(count, seed)| (count, fine(count, seed)));
+    for &dtype in dtypes(target).iter().filter(|&&dtype| dtype == MmaDType::Tf32) {
+        let operands = (all.each_ref())
+            .map(|(count, values)| upload_as(&gpu, &mut stream, &sizes(&[HEADS, *count, HEAD_DIM]), values, dtype));
+        let [q, k, v, cotangent] = all.each_ref().map(|(_, values)| wide(values));
+        let (weights, sums) = weights(&q, &k, |_, _| true);
+        let dims = sizes(&[HEADS, QUERIES, HEAD_DIM]);
+        let forward = load(&gpu, &attention(target, (AttentionDirection::Forward, dtype, true), AttentionMask::Full, [64, 128, 1, 2]));
+        let output = gpu.zeros(&mut stream, BufferDType::F32, &dims).unwrap();
+        let [lse, tail] = [(); 2].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &dims[..2]).unwrap());
+        let launch = forward.launch(&[&operands[0], &operands[1], &operands[2]], &[&output, &lse, &tail], &[scale_log2e()]);
+        stream.run(launch.unwrap()).unwrap();
+        assert_near("highest output", &values(&mut stream, &output), &product(&weights, &v, KEYS, HEAD_DIM), 2e-5);
+
         let (along, expected) = gradients(&weights, [&q, &k, &v, &cotangent]);
-        let kernel = load(&gpu, &attention(target, AttentionDirection::BackwardDkvDq, mask, tile));
-        // Each row's LSE and what its rounding to `f32` lost, as a forward keeps them.
+        let backward = load(&gpu, &attention(target, (AttentionDirection::BackwardDkvDq, dtype, true), AttentionMask::Full, [64, 64, 1, 2]));
         let tail = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[HEADS, QUERIES]), &tail_of(&sums)).unwrap();
         let [sums, along] = [sums, along].map(|values| {
             let values: Vec<f32> = values.iter().map(|x| *x as f32).collect();
@@ -211,9 +275,9 @@ fn attention_goes_back_to_the_gradients_of_its_operands() {
             .map(|rows| gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[HEADS, rows, HEAD_DIM])).unwrap());
         let [q, k, v, cotangent] = &operands;
         let args = [q, k, v, cotangent, &sums, &tail, &along, &dq];
-        stream.run(kernel.launch(&args, &[&dq, &dk, &dv], &[scale_log2e()]).unwrap()).unwrap();
+        stream.run(backward.launch(&args, &[&dq, &dk, &dv], &[scale_log2e()]).unwrap()).unwrap();
         for ((name, got), want) in [("dq", &dq), ("dk", &dk), ("dv", &dv)].into_iter().zip(&expected) {
-            assert_near(&format!("{mask:?} {tile:?} {name}"), &values(&mut stream, got), want, 0.01);
+            assert_near(&format!("highest {name}"), &values(&mut stream, got), want, 1e-4);
         }
     }
 }

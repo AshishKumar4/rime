@@ -4,13 +4,6 @@ name: Runtime
 # and a newer commit's CI ends it with the rest of the older run.
 on:
   workflow_call:
-  pull_request:
-    branches: ["main"]
-    paths:
-      - "rust/**"
-      - "rust-toolchain.toml"
-      - "tools/rust_toolchain.sh"
-      - ".github/workflows/runtime.yml"
   workflow_dispatch:
 
 permissions:
