@@ -26,13 +26,11 @@ use rime_ptx::codegen::gemm::{
     emit_splitk_gemv_merge_ptx, emit_splitk_gemv_ptx, emit_stage4_gemm_ptx,
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
-use rime_ptx::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
-use rime_ptx::codegen::pipeline::OverlapRule;
+use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::loops::{
     self, Binary, Buffer, Compare, Fold, Index, Loops, Node, Part, Sort, Store, Ty, Unary, has_binary, has_reduction,
     has_unary,
 };
-use rime_ptx::codegen::ratchet::{Emitter, KNOWN_DEFECTS};
 use rime_ptx::codegen::recurrence::chunk_fwd::{
     derive_chunk_wu_bwd_layout, emit_recurrence_chunk_fwd_h_ptx, emit_recurrence_chunk_fwd_o_ptx,
     emit_recurrence_chunk_fwd_wu_ptx, emit_recurrence_chunk_wu_bwd_ptx,
@@ -81,14 +79,11 @@ type Version = (u32, u32, u32);
 #[derive(Default)]
 struct Report {
     failures: Vec<String>,
-    /// The overlap rules they break.
-    broken: Vec<(Emitter, NvidiaIsaFamily, OverlapRule)>,
 }
 
-/// One test for all families, so that every defect still listed in `KNOWN_DEFECTS` is looked for in all
-/// kernels.
+/// Certify every kernel family against `ptxas` in parallel.
 #[test]
-fn ptxas_accepts_every_family_and_no_fixed_defect_stays_listed() {
+fn ptxas_accepts_every_family() {
     let Some(ptxas) = resolve_ptxas() else {
         return;
     };
@@ -114,18 +109,9 @@ fn ptxas_accepts_every_family_and_no_fixed_defect_stays_listed() {
     let failures: Vec<&str> =
         reports.iter().flat_map(|report| report.failures.iter().map(String::as_str)).collect();
     assert!(failures.is_empty(), "ptxas failures:\n{}", failures.join("\n"));
-    // An older `ptxas` skipped the kernels of the targets it does not know.
-    if ptxas_supports_target(version, TargetSm::Sm120a) {
-        let fixed: Vec<_> = KNOWN_DEFECTS
-            .iter()
-            .filter(|row| !reports.iter().any(|report| report.broken.contains(row)))
-            .collect();
-        assert!(fixed.is_empty(), "no kernel shows these, so take them off KNOWN_DEFECTS: {fixed:#?}");
-    }
 }
 
 fn check_clean_cubin(
-
     label: &str,
     kernel: &GeneratedKernel,
     sm: TargetSm,
@@ -134,12 +120,6 @@ fn check_clean_cubin(
     scratch: &Path,
     report: &mut Report,
 ) {
-    for defect in &kernel.known_defects {
-        let row = (kernel.emitter, kernel.plan.family, defect.rule);
-        if !report.broken.contains(&row) {
-            report.broken.push(row);
-        }
-    }
     let assembled = match assemble_ptx(&kernel.ptx_text, sm, ptxas, scratch, &[]) {
         Ok(a) => a,
         Err(err) => {
@@ -747,7 +727,9 @@ ptxas: &Path, version: Version) -> Report {
         }
         // Decoding on the forward over a cache, its tiles packing a key head's 8 query heads (`[B, T, H, D]`): rows that the
         // batch rows choose with spans, sinks of each query and a carried state, split; pages of 64 keys head-major that
-        // boxes place, with sinks of each head; pages of one key that it gathers, values in the keys.
+        // boxes place, with sinks of each head; pages of one key that it gathers, values in the keys; each packed row's
+        // own terms of a band with spans and sinks of each query, of a key's bias with dropout, and of a dense bias, split;
+        // each its own scales of its query and keys, quantized.
         if g2 {
             continue;
         }
@@ -770,6 +752,47 @@ ptxas: &Path, version: Version) -> Report {
             (
                 "decode_pages1_in_key",
                 AttentionSurface { cache: Some(KeyCache { pages: Some(Pages { size: 1, head_major: true }), sources: false, partials: true, codes: None }), values_in_key: true, ..decoding },
+                2,
+            ),
+            (
+                "decode_band_sinks",
+                AttentionSurface {
+                    cache: Some(KeyCache { pages: None, sources: true, partials: false, codes: None }),
+                    spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
+                    sinks: Some(Sinks::Query),
+                    bias: Some(Bias::Band { width: 64, rows: true, heads: true, queries: true, origin_rows: true }),
+                    ..decoding
+                },
+                1,
+            ),
+            (
+                "decode_key_bias_dropped",
+                AttentionSurface {
+                    cache: Some(KeyCache { pages: Some(Pages { size: 64, head_major: true }), sources: false, partials: false, codes: None }),
+                    bias: Some(Bias::Key { rows: true, heads: true }),
+                    dropout: Some(Dropout::of_rate(0.1, true, false)),
+                    ..decoding
+                },
+                1,
+            ),
+            (
+                "decode_quantized",
+                AttentionSurface {
+                    cache: Some(KeyCache { pages: None, sources: false, partials: false, codes: None }),
+                    query_scales: true,
+                    key_scales: true,
+                    rounds: Some(Rounds::of(127.5)),
+                    ..decoding
+                },
+                1,
+            ),
+            (
+                "decode_dense_split",
+                AttentionSurface {
+                    cache: Some(KeyCache { pages: Some(Pages { size: 16, head_major: false }), sources: false, partials: true, codes: None }),
+                    bias: Some(Bias::Dense { rows: true, heads: true }),
+                    ..decoding
+                },
                 2,
             ),
             // A cache of codes: `int8` pages of 16 keys with each token's scales, whole; `e4m3` rows of the batch rows' own
@@ -1265,6 +1288,71 @@ ptxas: &Path, version: Version) -> Report {
         let spec = AttentionCodegenSpec { symbol: format!("rime_{label}"), softcap: true, surface, ..spec };
         let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
         check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+    }
+    // Heads 72 wide (DiT-XL's 1152 over 16 heads) and 8 wide, forward and backward on every family as the planner tiles
+    // them: tiles of whole steps of the products' 16 columns, those past the head zeros that the loads fill (a tensor
+    // map's past its tensor, a copy's of no bytes) and no store writes back.
+    for (sm, width) in [(TargetSm::Sm80, 72), (TargetSm::Sm90a, 72), (TargetSm::Sm100a, 72), (TargetSm::Sm120a, 72), (TargetSm::Sm90a, 8), (TargetSm::Sm100a, 8)] {
+        if !ptxas_supports_target(version, sm) {
+            continue;
+        }
+        for (direction, kind) in [
+            (AttentionDirection::Forward, AttentionScheduleKind::PrefillForward),
+            (AttentionDirection::BackwardDkvDq, AttentionScheduleKind::PrefillBackward),
+        ] {
+            let label = format!("attn_{}_d{width}_{}", if kind == AttentionScheduleKind::PrefillForward { "fwd" } else { "bwd" }, sm.ptx_arch_name().unwrap_or("sm"));
+            let request = AttentionPlanRequest {
+                kind,
+                dtype: MmaDType::Bf16,
+                batch: 1,
+                seq_q: 1024,
+                seq_kv: 1024,
+                num_q_heads: 16,
+                num_kv_heads: 4,
+                head_dim: width,
+                value_dim: width,
+                page_size: 0,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                has_sinks: false,
+                has_doc_ids: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: 0,
+                keeps_probabilities: false,
+                staged_key_bytes: 0,
+                values_in_key: false,
+                makes: GRADIENTS_MADE,
+            };
+            let plan = derive_attention_plan(request, NvidiaTargetFacts::for_sm(sm).unwrap()).unwrap_or_else(|e| panic!("plan {label}: {e:?}"));
+            let spec = AttentionCodegenSpec {
+                symbol: format!("rime_{label}"),
+                target_sm: sm,
+                direction,
+                dtype: MmaDType::Bf16,
+                block_q: plan.block_q,
+                block_kv: plan.block_kv,
+                head_dim: width,
+                value_dim: width,
+                stages: plan.stages,
+                cluster_ctas: plan.cluster_ctas,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: plan.uses_cta_group_2,
+                uses_pdl: false,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                gqa_ratio: 4,
+                swizzle: plan.swizzle,
+                surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: 16, ..AttentionSurface::default() },
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+            check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+        }
     }
     // Heads wider than 128 with `mma.sync` and on Hopper: column groups of warps (warpgroups) take each gradient's columns
     // in parts, four on `mma.sync`'s 32 rows, two on Hopper's 64, which walk the queries twice, `dV` and then `dK` with

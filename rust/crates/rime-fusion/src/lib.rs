@@ -986,5 +986,109 @@ mod tests {
                 "inexact/wrapping mask dtype {bad_dt:?} (window={make_window}) must NOT match rime.attention"
             );
         }
+
+        // 11. CM02 launch/materialization accounting:
+        //     - Shared prologue `h = silu(x); h @ h.T` (NK) removes ONE materialized prologue
+        //       region, so its `estimated_saved_seconds` MUST NOT double-count a second launch
+        //       relative to single-prologue `h = silu(x); h @ W.T`.
+        //     - Pure-view (`Reshape`-only) epilogue or prologue MUST NOT receive fake launch or
+        //       materialization credit to beat bare GEMM.
+        {
+            let mut g_shared = Graph::default();
+            let (_, x) = g_shared.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            let (_, h) = g_shared.push_node(Op::Unary(UnaryOp::Silu), vec![x[0]], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            let (_, dot) = g_shared.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![1] }),
+                vec![h[0], h[0]],
+                vec![Shape::new(Dtype::Bf16, [128, 128])],
+            );
+            g_shared.outputs = vec![dot[0]];
+
+            let mut g_single = Graph::default();
+            let (_, sx) = g_single.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            let (_, sw) = g_single.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            let (_, sh) = g_single.push_node(Op::Unary(UnaryOp::Silu), vec![sx[0]], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            let (_, sdot) = g_single.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![1] }),
+                vec![sh[0], sw[0]],
+                vec![Shape::new(Dtype::Bf16, [128, 128])],
+            );
+            g_single.outputs = vec![sdot[0]];
+
+            let plan_shared = rewrite_graph(&g_shared, sm103_facts(), &RewriteOptions::default());
+            let plan_single = rewrite_graph(&g_single, sm103_facts(), &RewriteOptions::default());
+            assert_eq!(plan_shared.replacements.len(), 1);
+            assert_eq!(plan_single.replacements.len(), 1);
+            assert!(
+                plan_shared.replacements[0].estimated_saved_seconds
+                    <= plan_single.replacements[0].estimated_saved_seconds + 1e-12,
+                "shared prologue `h @ h.T` ({:.3e}s) must not credit a second launch over single-prologue `h @ W.T` ({:.3e}s)",
+                plan_shared.replacements[0].estimated_saved_seconds,
+                plan_single.replacements[0].estimated_saved_seconds,
+            );
+
+            // View-only Reshape epilogue on `[128, 256] -> [2, 64, 256]` must NOT attach a hook.
+            let mut g_view = Graph::default();
+            let (_, vx) = g_view.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [2, 64, 256])]);
+            let (_, vx2) = g_view.push_node(Op::Reshape, vec![vx[0]], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            let (_, vw) = g_view.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [256, 256])]);
+            let (_, vdot) = g_view.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+                vec![vx2[0], vw[0]],
+                vec![Shape::new(Dtype::Bf16, [128, 256])],
+            );
+            let (_, vout) = g_view.push_node(Op::Reshape, vec![vdot[0]], vec![Shape::new(Dtype::Bf16, [2, 64, 256])]);
+            g_view.outputs = vec![vout[0]];
+
+            let plan_view = rewrite_graph(&g_view, sm103_facts(), &RewriteOptions::default());
+            assert_eq!(plan_view.replacements.len(), 1);
+            assert!(
+                !plan_view.replacements[0].attrs.iter().any(|(k, _)| matches!(k.as_str(), "hook" | "prologue_a" | "prologue_b")),
+                "pure-view Reshape prologue/epilogue must not gain fake launch/HBM credit: {:?}",
+                plan_view.replacements[0].attrs
+            );
+        }
+
+        // 12. No static depth/node caps: a scalar constant behind 12 Broadcast/Reshape/Convert
+        //     wrappers still resolves, and a 36-node epilogue chain still absorbs cleanly.
+        {
+            let mut g = Graph::default();
+            let (_, c0) = g.push_node(Op::Constant(ScalarConst::from_f32(1e-6)), vec![], vec![Shape::new(Dtype::F32, [])]);
+            let mut cur = c0[0];
+            for step in 0..12 {
+                cur = if step % 3 == 0 {
+                    g.push_node(Op::Reshape, vec![cur], vec![Shape::new(Dtype::F32, [1])]).1[0]
+                } else if step % 3 == 1 {
+                    g.push_node(Op::Reshape, vec![cur], vec![Shape::new(Dtype::F32, [])]).1[0]
+                } else {
+                    g.push_node(Op::Convert, vec![cur], vec![Shape::new(Dtype::F32, [])]).1[0]
+                };
+            }
+            let (_, cb) = g.push_node(Op::Broadcast { dims: vec![] }, vec![cur], vec![Shape::new(Dtype::F32, [64])]);
+            g.outputs = vec![cb[0]];
+            let idx = GraphIndex::build(&g);
+            let got = idx.scalar_const(&g, cb[0]).and_then(|c| c.as_f64());
+            assert!(got.is_some_and(|v| (v - 1e-6).abs() < 1e-12), "deep constant chain must unwrap without cap: {got:?}");
+
+            // 36-node elementwise epilogue chain on a BF16 GEMM (above old MAX_HOOK_NODES=32).
+            let mut eg = Graph::default();
+            let (_, ea) = eg.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            let (_, eb) = eg.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [256, 256])]);
+            let (_, edot) = eg.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+                vec![ea[0], eb[0]],
+                vec![Shape::new(Dtype::F32, [128, 256])],
+            );
+            let mut ecur = edot[0];
+            for _ in 0..36 {
+                ecur = eg.push_node(Op::Unary(UnaryOp::Neg), vec![ecur], vec![Shape::new(Dtype::F32, [128, 256])]).1[0];
+            }
+            let (_, eout) = eg.push_node(Op::Convert, vec![ecur], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            eg.outputs = vec![eout[0]];
+            let eplan = rewrite_graph(&eg, sm103_facts(), &RewriteOptions::default());
+            assert_eq!(eplan.replacements.len(), 1);
+            assert!(eplan.replacements[0].attrs.iter().any(|(k, _)| k == "hook"));
+            assert_eq!(eplan.replacements[0].replaced_nodes.len(), 38, "all 36 negs + convert + dot absorbed");
+        }
     }
 }

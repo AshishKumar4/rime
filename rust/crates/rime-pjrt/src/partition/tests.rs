@@ -123,7 +123,7 @@ fn check_by(
     let want = run(&one, &vec![inputs.clone()]).remove(0);
     let count = options.partitions as usize;
     let memory = memory(maker);
-    let on = Target { device: Some(B200), devices: (0..i64::from(options.partitions)).collect(), memory };
+    let on = Target { device: Some(B200), devices: (0..i64::from(options.partitions)).collect(), memory, ..Target::default() };
     let [defined, compiled] = [&Target::default(), &on].map(|target| {
         by(program.clone(), options, target).unwrap_or_else(|why| panic!("{name}: {why}\n{program:#?}"))
     });
@@ -515,7 +515,7 @@ fn layers_hold_only_the_weights_they_are_about_to_use() {
         let mut program = maker.returns(&[x]);
         program.partitions = 8;
         program.functions[0].params.iter_mut().for_each(|param| param.sharding = Some(over(vec![along(&[DATA]), along(&[])])));
-        let on = Target { device: Some(B200), devices: (0..8).collect(), memory };
+        let on = Target { device: Some(B200), devices: (0..8).collect(), memory, ..Target::default() };
         let compiled = way(program, &anywhere(), &on).expect("a program");
         let is_gather = |step: &&Step| matches!(&step.action, Action::Exchange(what, _) if matches!(what.kind, Kind::AllGather { .. }));
         let gathers: Vec<&Step> = compiled.steps.iter().filter(is_gather).collect();
@@ -606,7 +606,7 @@ fn a_loop_of_layers_gathers_the_next_layer_behind_its_work() {
         };
         check_by(&program, &anywhere(), &mut maker, &format!("{layers} layers"), (|_| None, ahead));
     }
-    let on = |memory| Target { device: Some(B200), devices: (0..8).collect(), memory };
+    let on = |memory| Target { device: Some(B200), devices: (0..8).collect(), memory, ..Target::default() };
     let shape = [1 << 16, 4096];
     for layers in [6, 7] {
         let compiled = compile(scanned(&mut Maker::new(1), layers, shape, false), &anywhere(), &on(None)).expect("a program");
@@ -639,7 +639,7 @@ fn an_exchange_goes_behind_a_kernel_where_nothing_is_shared() {
     for (param, axes) in program.functions[0].params.iter_mut().zip([&[DATA][..], &[], &[DATA]]) {
         param.sharding = Some(over(vec![along(axes), along(&[])]));
     }
-    let on = Target { device: Some(B200), devices: (0..8).collect(), memory: None };
+    let on = Target { device: Some(B200), devices: (0..8).collect(), ..Target::default() };
     let compiled = compile(program, &anywhere(), &on).expect("a program");
     let found = exchanges(&compiled.steps);
     assert!(matches!(found[..], [Kind::AllGather { .. }]), "{found:?}");

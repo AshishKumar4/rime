@@ -19,7 +19,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.9"
+version = "0.2.10"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Ashish Kumar Singh <ashishkmr472@gmail.com>"]

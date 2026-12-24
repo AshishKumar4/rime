@@ -420,11 +420,14 @@ pub enum Kind {
     U32,
 }
 
-/// An output: a value stored as `dtype`.
+/// An output: a value stored as `dtype` at each element; or, `summed` over each run of that many columns of a
+/// row, its sum stored in FP32 at `[col / summed, row]` (a row statistic's partials, the runs' sum the caller's):
+/// a run lies whole among one row's elements a family's kernel holds, so each run sums in one order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Output {
     pub value: Value,
     pub dtype: Dtype,
+    pub summed: Option<u16>,
 }
 
 /// Why a program cannot be built or read.
@@ -504,6 +507,12 @@ impl Program {
 
     pub fn outputs(&self) -> &[Output] {
         &self.outputs
+    }
+
+    /// Whether an output past the first is summed over runs of a row's columns (`Output::summed`), which only a
+    /// family that holds each run among one row's elements stores.
+    pub fn sums_rows(&self) -> bool {
+        self.outputs.iter().any(|output| output.summed.is_some())
     }
 
     /// Whether it reads its element's group: a side laid by group, or the group's coordinate, as FP32 or unsigned.
@@ -671,6 +680,9 @@ impl Program {
         }
         for output in &self.outputs {
             let _ = write!(text, ";o {} {}", output.value.0, output.dtype.tag());
+            if let Some(span) = output.summed {
+                let _ = write!(text, " sum{span}");
+            }
         }
         text
     }
@@ -708,6 +720,11 @@ impl Program {
                 }
                 ["o", at, dtype] => {
                     builder.output(made_at(&made, at)?, Dtype::parse(dtype)?)?;
+                    continue;
+                }
+                ["o", at, "f32", summed] => {
+                    let span = summed.strip_prefix("sum").and_then(|span| span.parse().ok()).ok_or(HookError::Unreadable)?;
+                    builder.output_summed(made_at(&made, at)?, span)?;
                     continue;
                 }
                 ["lane", lane] => builder.lane(lane.parse().map_err(|_| HookError::Unreadable)?)?,
@@ -1143,7 +1160,18 @@ impl Builder {
         if dtype.kind() != Kind::F32 {
             return Err(HookError::KindMismatch);
         }
-        self.outputs.push(Output { value, dtype });
+        self.outputs.push(Output { value, dtype, summed: None });
+        Ok(())
+    }
+
+    /// `value` summed over each run of `span` columns of a row, the next of the family's outputs (`Output`'s
+    /// `summed`), in FP32. Never the first: that one is the element a family stores.
+    pub fn output_summed(&mut self, value: Value, span: u16) -> Result<(), HookError> {
+        let value = self.checked(value, Kind::F32)?;
+        if span == 0 || self.outputs.is_empty() {
+            return Err(HookError::Unreadable);
+        }
+        self.outputs.push(Output { value, dtype: Dtype::F32, summed: Some(span) });
         Ok(())
     }
 
@@ -1198,6 +1226,7 @@ impl Builder {
             .map(|output| Output {
                 value: renamed[output.value.index()],
                 dtype: output.dtype,
+                summed: output.summed,
             })
             .collect();
         Ok(Program {

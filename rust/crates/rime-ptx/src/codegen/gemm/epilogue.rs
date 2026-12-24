@@ -1731,7 +1731,13 @@ pub(crate) fn emit_gmm_unrouted_tail_fill(
         // A row scattered where the output has none stores nothing.
         body.push("@!%p_sct bra L_TAIL_ROW_NEXT;".into());
     }
-    body.push("mov.u32 %r_gcol, %r_ps5;".into());
+    // A thread takes every `local_threads`-th column of the row; where the program sums runs of the row's
+    // columns, every `local_threads`-th segment of whole runs (`Hooked::summed_segment`), its columns in order.
+    let segment = hooked.and_then(Hooked::summed_segment);
+    match segment {
+        Some(segment) => body.push(format!("mul.lo.u32 %r_gcol, %r_ps5, {segment};")),
+        None => body.push("mov.u32 %r_gcol, %r_ps5;".into()),
+    }
     body.push("L_TAIL_COL:".into());
     body.push("setp.ge.u32 %p_ps0, %r_gcol, %r_ldo;".into());
     body.push("@%p_ps0 bra L_TAIL_ROW_NEXT;".into());
@@ -1782,7 +1788,17 @@ pub(crate) fn emit_gmm_unrouted_tail_fill(
         "%r_gcol",
         "%r_ldo",
     );
-    body.push(format!("add.u32 %r_gcol, %r_gcol, {local_threads};"));
+    match segment {
+        Some(segment) => {
+            // The program's own index registers (`hooks::emit`), free past its element.
+            body.push("add.u32 %r_gcol, %r_gcol, 1;".into());
+            body.push(format!("rem.u32 %hkr0, %r_gcol, {segment};"));
+            body.push("setp.ne.u32 %p_ps0, %hkr0, 0;".into());
+            body.push("@%p_ps0 bra L_TAIL_COL;".into());
+            body.push(format!("add.u32 %r_gcol, %r_gcol, {};", (local_threads - 1) * segment));
+        }
+        None => body.push(format!("add.u32 %r_gcol, %r_gcol, {local_threads};")),
+    }
     body.push("bra L_TAIL_COL;".into());
     body.push("L_TAIL_ROW_NEXT:".into());
     body.push(format!("add.u32 %r_ps3, %r_ps3, {num_ctas};"));
