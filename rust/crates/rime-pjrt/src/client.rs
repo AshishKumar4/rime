@@ -195,19 +195,20 @@ impl Client {
     pub fn deserialize(&self, bytes: &[u8], options: Option<&[u8]>) -> Result<Executable, Error> {
         let (compiled, made) = serial::read(bytes, self.backend.target().device.as_ref())?;
         let given = options.map_or_else(|| made.options.clone(), <[u8]>::to_vec);
-        // Compiled where its devices had more memory than this process's have: compiled again to fit, as it would be.
-        if self.backend.target().memory.is_some_and(|most| compiled.bytes() > most) {
-            return self.compile(&made.code, &given);
+        let (asked, own) = (Options::read(&given)?, Options::read(&made.options)?);
+        // On the devices asked for, else those it was compiled for, however it comes to be compiled.
+        let devices = if asked.devices.is_empty() { made.devices } else { asked.devices.clone() };
+        let devices = self.devices_for(asked.partitions, &devices)?;
+        // Compiled under other options, or where its devices had more memory than this process's have: compiled again
+        // as it would be here.
+        let alike = |options: &Options| (options.replicas, options.partitions, &options.inputs, &options.outputs);
+        let fits = self.backend.target().memory.is_none_or(|most| compiled.bytes() <= most);
+        if !fits || alike(&asked) != alike(&own) {
+            let options = Options { devices: devices.clone(), ..asked };
+            let compiled = compile(Program::read(&made.code)?, &options, self.backend.target())?;
+            return self.load(compiled, (made.code, given), devices);
         }
-        let options = options.map(Options::read).transpose()?;
-        if let Some(options) = &options {
-            fit(&compiled.program, options)?;
-        }
-        let devices = match options {
-            Some(options) if !options.devices.is_empty() => options.devices,
-            _ => made.devices,
-        };
-        let devices = self.devices_for(compiled.program.partitions, &devices)?;
+        fit(&compiled.program, &asked)?;
         self.load(compiled, (made.code, given), devices)
     }
 
