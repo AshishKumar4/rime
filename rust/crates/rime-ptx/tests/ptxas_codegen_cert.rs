@@ -36,7 +36,7 @@ use rime_ptx::codegen::recurrence::chunk_fwd::{
     emit_recurrence_chunk_fwd_wu_ptx, emit_recurrence_chunk_wu_bwd_ptx,
 };
 use rime_ptx::codegen::recurrence::{
-    ChunkRecurrenceBwdSpec, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
+    ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
     RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStage, RecurrenceStepSpec,
     emit_depthwise_conv1d_bwd_ptx, emit_depthwise_conv1d_fwd_ptx, emit_recurrence_bwd_ptx,
     emit_recurrence_chunk_bwd_dq_dh_ptx, emit_recurrence_chunk_bwd_wy_key_ptx, emit_recurrence_ptx,
@@ -3846,6 +3846,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 requested_key_heads: 2,
                 requested_chunks: 0,
                 reads: false,
+                slots: ChunkSlots::NONE,
                 req: RecurrencePlanRequest { decay, ..cbwd_base },
             })
             .unwrap();
@@ -3866,6 +3867,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             requested_key_heads: 2,
             requested_chunks: 0,
             reads: false,
+            slots: ChunkSlots::NONE,
             req: RecurrencePlanRequest {
                 kind: RecurrenceKernelKind::ChunkBwdWyKey,
                 has_state_out: false,
@@ -3891,15 +3893,23 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             requested_key_heads: 2,
             requested_chunks: 9,
             reads: false,
+            slots: ChunkSlots::NONE,
             req: RecurrencePlanRequest { kind, has_state_in: states, has_state_out: states, ..cbwd_base },
         };
         use RecurrenceKernelKind::{ChunkBwdDqDh, ChunkBwdWyKey, ChunkIntra, ChunkOutput, ChunkState};
+        // A forked call's walks over a table of two given memories and three held (`ChunkSlots`).
+        let forked = |mut spec: ChunkRecurrenceBwdSpec| {
+            spec.slots = ChunkSlots { given: 2, held: 3 };
+            spec
+        };
         let table_kernels = [
             ("rec_s4_chunk_bwd_dq_dh_table", emit_recurrence_chunk_bwd_dq_dh_ptx(tabled(ChunkBwdDqDh, false))),
             ("rec_s4_chunk_bwd_wy_key_table", emit_recurrence_chunk_bwd_wy_key_ptx(tabled(ChunkBwdWyKey, false))),
             ("rec_s4_chunk_fwd_wu_table", emit_recurrence_chunk_fwd_wu_ptx(tabled(ChunkIntra, false))),
             ("rec_s4_chunk_fwd_h_table", emit_recurrence_chunk_fwd_h_ptx(tabled(ChunkState, true))),
             ("rec_s4_chunk_fwd_o_table", emit_recurrence_chunk_fwd_o_ptx(tabled(ChunkOutput, false))),
+            ("rec_s4_chunk_fwd_h_forked", emit_recurrence_chunk_fwd_h_ptx(forked(tabled(ChunkState, true)))),
+            ("rec_s4_chunk_bwd_dq_dh_forked", emit_recurrence_chunk_bwd_dq_dh_ptx(forked(tabled(ChunkBwdDqDh, false)))),
         ];
         // The WY backward holds a chunk's six `[C, C]` products beside its `[C, D]` tiles in shared memory (a key
         // dimension's decay its exponents too): a target whose CTA holds fewer bytes (sm89's, sm120's) is one
