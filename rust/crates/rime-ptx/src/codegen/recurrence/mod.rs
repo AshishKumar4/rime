@@ -27,6 +27,7 @@ pub mod chunk_bwd;
 pub mod chunk_fwd;
 pub mod conv1d;
 pub mod gates;
+mod heads;
 mod lanes;
 pub mod plan;
 pub mod step;

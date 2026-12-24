@@ -14,7 +14,7 @@
 //!   CTA a chunk of a head's block of values.
 
 use crate::codegen::abi::{
-    DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule, ScalarParamRule, dtype_bit,
+    FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
 use crate::codegen::gemm::epilogue::emit_tmem_barrier;
@@ -30,6 +30,10 @@ use crate::codegen::recurrence::chunk_bwd::{
     emit_drain_tc_to_smem_f32, emit_load_global_ptr, emit_non_bw_lane_setup, emit_pack_f32_to_16,
     emit_rec_bwd_tc_mma_ss, emit_unpack_16_to_f32, slice_byte_offset,
 };
+use crate::codegen::recurrence::heads::{
+    CHUNK, Column, chunk_states, decay_operand, emit_batch_rows, emit_heads, emit_row_address, head_state,
+    leading_operand, pointer, token_operand, token_stride, token_vector, value_head_rows,
+};
 use crate::codegen::recurrence::plan::{
     CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ, RecurrenceKernelKind, RecurrenceLaunchPlan, RecurrencePlanError,
     RecurrencePlanRequest,
@@ -38,10 +42,7 @@ use crate::codegen::recurrence::{
     DecayKind, PlannedRecurrenceKernel, finalize_planned_recurrence_kernel, legalize_recurrence_request,
 };
 use crate::codegen::rows::primitives::io_to_buffer_dtype;
-use crate::codegen::tma::BufferDType;
 
-/// The tokens of a chunk: the trained geometry's, a sequence's last chunk a tail of the rest.
-const CHUNK: u32 = 64;
 
 /// The threads of a CTA: four warps, two rows of 16 tokens each in `mma.sync`'s tiles.
 const THREADS: u32 = 128;
@@ -276,82 +277,6 @@ fn value_block(req: RecurrencePlanRequest, fits: impl Fn(u32) -> bool) -> Result
         .ok_or(RecurrencePlanError::SmemBudgetExceeded)
 }
 
-/// A launch's pointer parameter.
-fn pointer(name: &str) -> PtxParam {
-    PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) }
-}
-
-/// The batch (`B`, the first operand's first dim) and tokens (`T`, its second) every chunk launch reads.
-const EQ_B: DimConstraint = DimConstraint::EqArgDim { arg: 0, dim: 0 };
-const EQ_T: DimConstraint = DimConstraint::EqArgDim { arg: 0, dim: 1 };
-
-/// A sequence's chunks, `NC = ceil(T / C)`.
-const EQ_NC: DimConstraint = DimConstraint::CeilDivArgDim { arg: 0, dim: 1, div: CHUNK as u16 };
-
-/// A launch's first operand, its keys or queries `[B, T, Hk, Dk]` in the tokens' dtype (`io`): the dims and dtype
-/// the others follow.
-fn leading_operand(io: u16, key_heads: u32, key_dim: u32) -> FormalBufferSpec {
-    let (any, fixed) = (DimConstraint::AnyPos, DimConstraint::Fixed);
-    let dims = [any, any, fixed(key_heads), fixed(key_dim), any];
-    FormalBufferSpec { dtype_mask: io, rank: Some(4), dims, same_dtype_as_arg: None }
-}
-
-/// An operand or result `[B, T, heads, width]` in the first operand's dtype: its keys' heads (`Hk`) or values'.
-fn token_operand(io: u16, heads: u32, width: u32) -> FormalBufferSpec {
-    let fixed = DimConstraint::Fixed;
-    let dims = [EQ_B, EQ_T, fixed(heads), fixed(width), DimConstraint::AnyPos];
-    FormalBufferSpec { dtype_mask: io, rank: Some(4), dims, same_dtype_as_arg: Some(0) }
-}
-
-/// A value head's fp32 scalar a token, `F32 [B, T, Hv]`: write gates, a head's cumulative exponents and their
-/// gradients.
-fn token_vector(heads: u32) -> FormalBufferSpec {
-    let any = DimConstraint::AnyPos;
-    let dims = [EQ_B, EQ_T, DimConstraint::Fixed(heads), any, any];
-    FormalBufferSpec { dtype_mask: dtype_bit(BufferDType::F32), rank: Some(3), dims, same_dtype_as_arg: None }
-}
-
-/// The cumulative base-2 log decays `decay` reads, a value head's: `F32 [B, T, Hv]`, a key dimension's `F32 [B, T,
-/// Hv, Dk]`.
-fn decay_operand(decay: DecayKind, heads: u32, key_dim: u32) -> Option<FormalBufferSpec> {
-    match decay {
-        DecayKind::None => None,
-        DecayKind::PerHead => Some(token_vector(heads)),
-        DecayKind::PerKeyDim => Some(FormalBufferSpec {
-            dtype_mask: dtype_bit(BufferDType::F32),
-            same_dtype_as_arg: None,
-            ..token_operand(0, heads, key_dim)
-        }),
-    }
-}
-
-/// A value head's state, `F32 [B, Hv, Dk, Dv]`.
-fn head_state(heads: u32, key_dim: u32, value_dim: u32) -> FormalBufferSpec {
-    let fixed = DimConstraint::Fixed;
-    FormalBufferSpec {
-        dtype_mask: dtype_bit(BufferDType::F32),
-        rank: Some(4),
-        dims: [EQ_B, fixed(heads), fixed(key_dim), fixed(value_dim), DimConstraint::AnyPos],
-        same_dtype_as_arg: None,
-    }
-}
-
-/// Each chunk's entering state, `F32 [B, Hv, NC, Dk, Dv]`, a value head's chunks in turn.
-fn chunk_states(heads: u32, key_dim: u32, value_dim: u32) -> FormalBufferSpec {
-    let fixed = DimConstraint::Fixed;
-    FormalBufferSpec {
-        dtype_mask: dtype_bit(BufferDType::F32),
-        rank: Some(5),
-        dims: [EQ_B, fixed(heads), EQ_NC, fixed(key_dim), fixed(value_dim)],
-        same_dtype_as_arg: None,
-    }
-}
-
-/// The grid's axis over the batch's value heads, `B Hv` CTAs.
-const fn value_head_rows(heads: u32) -> GridDimRule {
-    GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: 1, mul: heads }
-}
-
 /// A chunk stage's launch: its name's shape, its pointers (operands then results), operands and results, grid, block
 /// of a head's values, stages, shared memory and tensor cores' tile width.
 struct ChunkLaunch {
@@ -495,26 +420,6 @@ fn emit_lane_setup(body: &mut Vec<String>, is_bw: bool) {
     body.push("mov.u32 %r_turn, 0;".into());
 }
 
-/// A launch's batch (`p_batch`, `%r_B`) and its rows of value heads, `%r_BH = B Hv`.
-fn emit_batch_rows(body: &mut Vec<String>, heads: u32) {
-    body.push("ld.param.u32 %r_B, [p_batch];".into());
-    body.push(format!("mul.lo.u32 %r_BH, %r_B, {heads};"));
-}
-
-/// A launch's CTA among the batch's value heads, once bound (`%r_bh` below `%r_BH`): its batch row `%r_b`, value head
-/// `%r_h` and the key head it reads, `%r_hk` (a key head `Hv / Hk` value heads'); and each of `columns`, a `[B, T,
-/// H, D]` operand's pointer, the head it reads (`%r_h` or `%r_hk`) and a head's bytes a token, advanced to its head.
-fn emit_heads(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, columns: &[(&str, &str, u32)]) {
-    let heads = spec.req.num_heads;
-    body.push(format!("div.u32 %r_b, %r_bh, {heads};"));
-    body.push(format!("rem.u32 %r_h, %r_bh, {heads};"));
-    body.push(format!("div.u32 %r_hk, %r_h, {};", heads / spec.key_heads()));
-    for (pointer, head, bytes) in columns {
-        body.push(format!("mul.wide.u32 %rd_tmp, {head}, {bytes};"));
-        body.push(format!("add.u64 {pointer}, {pointer}, %rd_tmp;"));
-    }
-}
-
 /// A launch's tensor-memory slice released, on Blackwell DC (`is_bw`).
 fn emit_tmem_release(body: &mut Vec<String>, is_bw: bool) {
     if is_bw {
@@ -614,34 +519,6 @@ fn chunk_registers(preds: &[&str], u32s: &[&str], u64s: &[&str], f32s: &[&str]) 
         PtxRegDecl::named(PtxType::U64, u64s),
         PtxRegDecl::Named { ty: PtxType::F32, names: f32_names },
     ]
-}
-
-/// The elements between a head's consecutive tokens' rows of a `[B, T, heads, width]` operand: every head's row.
-const fn token_stride(heads: u32, width: u32) -> u64 {
-    heads as u64 * width as u64
-}
-
-/// A column of a row (`emit_row_address`): a register's, or one the emitter knows.
-#[derive(Debug, Clone, Copy)]
-enum Column<'a> {
-    Of(&'a str),
-    At(u32),
-}
-
-/// `%rd_ptr`, the address of `col` (`Column`, a 16-bit element's) of row `row` of `base`'s rows `row_bytes` apart:
-/// the row's place in 64 bits, rows of many heads' tokens lying further apart than a u32 reaches (`[B, T, H, D]`).
-fn emit_row_address(body: &mut Vec<String>, base: &str, row: &str, row_bytes: u64, col: Column<'_>) {
-    body.push(format!("cvt.u64.u32 %rd_off, {row};"));
-    body.push(format!("mul.lo.u64 %rd_off, %rd_off, {row_bytes};"));
-    body.push(format!("add.u64 %rd_ptr, {base}, %rd_off;"));
-    match col {
-        Column::Of(register) => {
-            body.push(format!("mul.wide.u32 %rd_off, {register}, 2;"));
-            body.push("add.u64 %rd_ptr, %rd_ptr, %rd_off;".into());
-        }
-        Column::At(0) => {}
-        Column::At(at) => body.push(format!("add.u64 %rd_ptr, %rd_ptr, {};", u64::from(at) * 2)),
-    }
 }
 
 /// Stores a finished `64 x n` product (tensor memory's or `%f_c`'s) in the tokens' dtype to the rows of `width`
