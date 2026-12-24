@@ -298,7 +298,8 @@ fn attention_work(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) -> Opt
     let longest = tiles.iter().copied().max().unwrap_or(0) as f64;
     let heads = f64::from(req.batch) * f64::from(req.num_q_heads);
     let kv_heads = f64::from(req.batch) * f64::from(req.num_kv_heads);
-    let (block_q, block_kv, head_dim) = (f64::from(plan.block_q), f64::from(plan.block_kv), f64::from(plan.head_dim));
+    let (block_q, block_kv) = (f64::from(plan.block_q), f64::from(plan.block_kv));
+    let (head_dim, value_dim) = (f64::from(plan.head_dim), f64::from(plan.value_dim));
     let element = f64::from(req.dtype.element_bits()) / 8.0;
     // Blackwell multiplies `P` by `V` a whole `tcgen05` step of keys at a time.
     let pv_k = f64::from(match plan.family {
@@ -312,9 +313,11 @@ fn attention_work(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) -> Opt
         _ => (block_q / block_kv).ceil().max(1.0) * tiles.len() as f64,
     }
     .min(walked);
-    let mut work = products_of(req.dtype, 2.0 * walked * block_q * (block_kv + pv_k) * head_dim * heads)?;
-    let stage_bytes = (block_kv + pv_k) * head_dim * element;
+    // The scores' products take the query and key heads, `P · V`'s the value heads.
+    let mut work = products_of(req.dtype, 2.0 * walked * block_q * (block_kv * head_dim + pv_k * value_dim) * heads)?;
+    let stage_bytes = (block_kv * head_dim + pv_k * value_dim) * element;
     let queries = f64::from(req.seq_q) * head_dim * heads;
+    let outputs = f64::from(req.seq_q) * value_dim * heads;
     let staged = walked * stage_bytes * heads + queries * element;
     let consumers = f64::from(match plan.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
@@ -327,17 +330,18 @@ fn attention_work(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) -> Opt
     work.operations = 4.0 * scores + 3.0 * cut * block_q * block_kv * heads;
     work.conversions = scores / 2.0;
     work.device_bytes = queries * element
-        + 2.0 * f64::from(req.seq_kv) * head_dim * element * kv_heads
-        + queries * 4.0
+        + f64::from(req.seq_kv) * (head_dim + value_dim) * element * kv_heads
+        + outputs * 4.0
         + f64::from(req.seq_q) * heads * 4.0;
-    work.l2_bytes = staged + queries * 4.0;
+    work.l2_bytes = staged + outputs * 4.0;
     // Each warpgroup's products read its queries, the keys and the values of a tile.
-    work.shared_bytes = staged + walked * (block_q + consumers * 2.0 * block_kv) * head_dim * element * heads;
+    work.shared_bytes =
+        staged + walked * (block_q * head_dim + consumers * block_kv * (head_dim + value_dim)) * element * heads;
     work.kernels = 1.0;
     let steps = longest * consumers;
     work.chains = vec![Chain {
         products: 2.0 * steps,
-        columns: steps * (block_kv + head_dim),
+        columns: steps * (block_kv + value_dim),
         barriers: steps,
         copies: longest,
         copy_bytes: longest * stage_bytes,
