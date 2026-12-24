@@ -417,7 +417,8 @@ impl WalkBody<'_> {
     /// The lane's bits `%p_b0..%p_b4`, and `%r_red`: its share of its warp's halved B and C gradients in shared
     /// memory, `[warps, N, 2 turn]` after the staged rows: a lane's `2 turn / 2^S` values from `base = (lane >>
     /// (5 - S)) 2 turn / 2^S`, the halvings `S = min(5, log2(2 turn))` leaving a lane the values whose index's top
-    /// bits are its own top `S`.
+    /// bits are its own top `S`, which the lanes sharing those bits all hold and the first of them stores
+    /// (`%p_red`).
     fn emit_lane_bits(&self, body: &mut Vec<String>) {
         let (states, turn) = (self.states(), self.layout.turn);
         let values = 2 * turn;
@@ -427,6 +428,12 @@ impl WalkBody<'_> {
         for bit in 0..5 {
             body.push(format!("and.b32 %r_x, %r_lane, {};", 1 << bit));
             body.push(format!("setp.ne.u32 %p_b{bit}, %r_x, 0;"));
+        }
+        // A lane past its group's first holds its group's sums again (the halvings past them butterflies): the
+        // group's first alone stores them (`%p_red`).
+        if halvings < 5 {
+            body.push(format!("and.b32 %r_x, %r_lane, {};", (1u32 << (5 - halvings)) - 1));
+            body.push("setp.eq.u32 %p_red, %r_x, 0;".into());
         }
         body.push(format!("shr.u32 %r_x, %r_lane, {};", 5 - halvings));
         body.push(format!("mul.lo.u32 %r_x, %r_x, {};", values >> halvings));
@@ -512,8 +519,10 @@ impl WalkBody<'_> {
                     }
                 }
                 let kept = emit_halving(body, &names("%f_kv", turn), &later);
+                let elected = if (2 * turn).ilog2() < 5 { "@%p_red " } else { "" };
                 for (j, value) in kept.iter().enumerate() {
-                    body.push(format!("st.shared.f32 [%r_red+{}], {value};", (n * 2 * turn + j as u32) * 4));
+                    let offset = (n * 2 * turn + j as u32) * 4;
+                    body.push(format!("{elected}st.shared.f32 [%r_red+{offset}], {value};"));
                 }
             }
             self.emit_token_gradients(body);
@@ -681,7 +690,7 @@ impl WalkBody<'_> {
         u32_.extend(names("%r_ss", transfers));
         f32_.extend(names("%f_st", transfers));
         pred.extend(names("%p_b", 5));
-        pred.extend(["%p_x", "%p_y", "%p_o", "%p_k", "%p_w"].map(String::from));
+        pred.extend(["%p_x", "%p_y", "%p_o", "%p_k", "%p_w", "%p_red"].map(String::from));
         u32_.extend(
             ["%r_smem", "%r_lane", "%r_warp", "%r_red", "%r_e", "%r_a", "%r_x", "%r_y", "%r_n", "%r_o", "%r_i"]
                 .map(String::from),
