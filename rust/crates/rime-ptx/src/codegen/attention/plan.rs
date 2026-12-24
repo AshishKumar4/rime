@@ -1150,7 +1150,7 @@ pub const fn value_part(is_bwd: bool, value_dim: u32) -> u32 {
         return value_dim;
     }
     let share = if value_dim.is_multiple_of(parts) { value_dim / parts } else { value_dim / parts + 1 };
-    (share + 15) / 16 * 16
+    if share.is_multiple_of(16) { share } else { (share / 16 + 1) * 16 }
 }
 
 /// Whether a forward reads its values from the tile of its keys, whose leading columns they are (`values_in_key`): the
