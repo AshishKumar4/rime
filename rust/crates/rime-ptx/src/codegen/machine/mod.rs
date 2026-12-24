@@ -344,6 +344,30 @@ struct Op {
     around: Around,
     /// Of an atomic add, whether it draws the CTA's ticket ([`Program::find_turns`]).
     ticket: bool,
+    /// Of a store into shared memory in a loop, whether it stores what global loads brought, as it came ([`as_loaded`]).
+    as_loaded: bool,
+}
+
+/// Whether the statements of `body` that write `reg` all load it from global memory, or move into it what such
+/// statements wrote, and some does: a register that only carries loaded bytes turn after turn, which a computation
+/// from them never is.
+fn as_loaded(ops: &[Op], body: Loop, reg: u32, seen: &mut Vec<u32>) -> bool {
+    if seen.contains(&reg) {
+        return true;
+    }
+    seen.push(reg);
+    let mut writes = ops[body.first..=body.last].iter().filter(|op| op.defs.contains(&reg)).peekable();
+    writes.peek().is_some()
+        && writes.all(|op| match &op.inst {
+            PtxInst::Load { space: Space::Global, .. } => true,
+            PtxInst::Scalar {
+                op: ScalarOp::MovB16 | ScalarOp::MovU16 | ScalarOp::MovB32 | ScalarOp::MovF32 | ScalarOp::MovS32
+                    | ScalarOp::MovU32 | ScalarOp::MovB64 | ScalarOp::MovU64,
+                srcs,
+                ..
+            } => matches!(srcs.as_slice(), [Operand::Reg(from)] if as_loaded(ops, body, *from, seen)),
+            _ => false,
+        })
 }
 
 /// A kernel body with dense registers and resolved branch targets.
@@ -503,7 +527,7 @@ impl<'a> Program<'a> {
             let (differs, around) = (false, Around::default());
             ops.push(Op {
                 guard, inst, target, repeats, counts: false, uses, defs, stmt: index, plain, srcs, differs, decides, around,
-                ticket: false,
+                ticket: false, as_loaded: false,
             });
         }
         // A register that nothing writes holds what the GPU leaves undefined, on every path that reads it.
@@ -525,6 +549,17 @@ impl<'a> Program<'a> {
             {
                 op.around = Around::new(&loops, pc);
             }
+        }
+        for pc in 0..ops.len() {
+            let PtxInst::Store { space: Space::Shared, src, .. } = &ops[pc].inst else {
+                continue;
+            };
+            let Some(body) = loops.iter().filter(|body| body.contains(pc)).min_by_key(|body| body.last - body.first) else {
+                continue;
+            };
+            let regs = src.iter().filter_map(|src| if let Operand::Reg(reg) = src { Some(*reg) } else { None });
+            let regs: Vec<u32> = regs.collect();
+            ops[pc].as_loaded = !regs.is_empty() && regs.iter().all(|reg| as_loaded(&ops, *body, *reg, &mut Vec::new()));
         }
         let uses = |want: fn(&PtxInst<u32>) -> bool| ops.iter().any(|op| want(&op.inst));
         let shares_threads = uses(|inst| matches!(inst, PtxInst::MmaSync { .. }));
@@ -3202,11 +3237,10 @@ impl<'a> Machine<'a> {
             })
     }
 
-    /// The lanes of `mask` store `src`, `bytes` each, at the shared addresses `addr` names.
     /// The global load whose value, as it came, a lane stores into shared memory by the statement at `pc` in a loop.
     fn staged_load(&self, pc: usize, vals: &[Val]) -> Option<usize> {
         let program = self.program;
-        if !program.loops.iter().any(|staged| staged.contains(pc)) {
+        if !program.ops[pc].as_loaded {
             return None;
         }
         let loaded = |val: &Val| (val.by != 0 && val.by != NOTHING).then(|| val.by as usize - 1);
@@ -3225,6 +3259,7 @@ impl<'a> Machine<'a> {
         }
     }
 
+    /// The lanes of `mask` store `src`, `bytes` each, at the shared addresses `addr` names.
     fn shared_store(
         &mut self,
         (c, w): (usize, usize),
