@@ -29,6 +29,7 @@ import Rime.Ptx.Gemm
 import Rime.Ptx.Attention
 import Rime.Ptx.Recurrence
 import Rime.Ptx.Tma
+import Rime.Ptx.Semantics
 import Rime.Schedule.Pipeline
 import Rime.Schedule.Plan
 import Rime.Schedule.Protocol
@@ -598,6 +599,20 @@ def guarantees : List Guarantee := [
   { entry := `rime_ptx.codegen.ir.decode_tcgen05_idesc,
     proof := `Rime.Ptx.decode_tcgen05_idesc_reads_as_nv
     domain := "every 32-bit instruction descriptor: M, N and majors as nvgpu-lean's IDesc.decode reads them, and for the block-scaled kinds as every descriptor IDesc.decodeScaled accepts" },
+  -- What instructions make of their operands (`codegen::semantics`), as nvgpu-lean's semantics says.
+  { entry := `rime_ptx.codegen.semantics.int_add, proof := `Rime.Ptx.Semantics.int_add_refines
+    domain := "every width up to 64, unsigned scalar type and pair of words: NV.PTX.Sem.Int.add unsaturated"
+    trusts := [`core.num.I128.rem_euclid] },
+  { entry := `rime_ptx.codegen.semantics.int_sub, proof := `Rime.Ptx.Semantics.int_sub_refines
+    domain := "every width up to 64, unsigned scalar type and pair of words: NV.PTX.Sem.Int.sub unsaturated"
+    trusts := [`core.num.I128.rem_euclid] },
+  { entry := `rime_ptx.codegen.semantics.mul_lo, proof := `Rime.Ptx.Semantics.mul_lo_refines
+    domain := "every width up to 64, unsigned type of that width and pair of words: NV.PTX.Sem.Int.mul .lo" },
+  { entry := `rime_ptx.codegen.semantics.mad_lo, proof := `Rime.Ptx.Semantics.mad_lo_refines
+    domain := "every width up to 64, unsigned type of that width and three words: NV.PTX.Sem.Int.mad .lo unsaturated"
+    trusts := [`core.num.I128.rem_euclid] },
+  { entry := `rime_ptx.codegen.semantics.low, proof := `Rime.Ptx.Semantics.low_refines
+    domain := "every width up to 64 and word: NV.PTX.Sem.mask" },
   { entry := `rime_ptx.codegen.ir.swizzle_lbo_sbo,
     proof := `Rime.Ptx.k_major_swizzled_descriptor_reads_tma_rows
     domain := "every swizzle and 16-byte start below 256 KiB: a K-major tcgen05 descriptor reads each element where a TMA copy of rows one span wide stored it"

@@ -2,7 +2,7 @@
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
-    AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, AttentionScheduleKind,
+    AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, GRADIENTS_MADE, AttentionScheduleKind,
     AttentionSurface, Bias, Carried, DecodeMergeSpec, Dropout, FlashDecodeSpec, CodeKind, CodeScales, Codes, Gate, GateAct, KeyCache, KeySpans, Pages,
     QsaAttentionSpec, QueryPrologue, Rope, RopePullback, Rounds, Sinks, derive_attention_plan, emit_attention_ptx, emit_decode_merge_ptx,
     emit_flash_decode_direct_ptx,
@@ -243,6 +243,7 @@ fn request(kind: AttentionScheduleKind, queries: usize, heads: usize) -> Attenti
         requested_splits: 0,
         keeps_probabilities: false,
         staged_key_bytes: 0,
+        makes: GRADIENTS_MADE,
     }
 }
 
@@ -1026,16 +1027,33 @@ fn attention_takes_its_whole_surface() {
         };
         let back = load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDkvDq, call, (surface, cap.is_some()), false));
         let d_out = upload_at(&mut stream, h, sq, call.value_width, &cotangent_host);
-        // `D` alone by the backward's own products (a delta call on the backward's layout: the other terms, here none, in
-        // `dQ`'s zeros', which `D` adds into), against the reference's: from `O` in `D`'s place, and by the walk's products
-        // (`Σ P z dP`, which reads no `O`), a dropout's only form.
+        // `D` alone by the backward's own products (a delta call on the backward's layout: the other terms in `dQ`'s zeros',
+        // which `D` adds into), against the reference's: from `O` in `D`'s place, and by the walk's products (`Σ P z dP`,
+        // which reads no `O`), a dropout's only form, whose other terms carry a carried state's part of `D`, as a caller
+        // adds it: `⟨dO, acc⟩ e^(m - ln 2 LSE)` of each row (none of `[B, S, H, D]`'s sinks, whose values are none).
+        let carried_part: Vec<f32> = iproduct(b, h, sq)
+            .map(|(row, head, query)| {
+                let at = (row * h + head) * sq + query;
+                let Some((m, _, acc)) = initial(row, head, query) else { return 0.0 };
+                let dot: f64 = acc
+                    .iter()
+                    .enumerate()
+                    .map(|(c, a)| a * f64::from(cotangent_host[call.at((row, head, h), (query, sq), (c, call.value_width))]))
+                    .sum();
+                (dot * (m - std::f64::consts::LN_2 * sums[at]).exp()) as f32
+            })
+            .collect();
         let mut along_got = None;
         // Each form's largest error of `D` and the row, query and head it falls at, which a gradient's failure states.
         let mut d_errors = Vec::new();
         for products in [false, true].into_iter().filter(|products| *products || surface.dropout.is_none()) {
             let delta_surface = AttentionSurface { delta: true, delta_products: products, dq_only: true, bias_grads: false, deterministic: false, ..surface };
             let delta = load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDkvDq, call, (delta_surface, cap.is_some()), false));
-            let got = gpu.zeros(&mut stream, BufferDType::F32, &call.stats()).unwrap();
+            let got = if products {
+                f32s(&mut stream, &call.stats(), &carried_part)
+            } else {
+                gpu.zeros(&mut stream, BufferDType::F32, &call.stats()).unwrap()
+            };
             let mut delta_args = vec![q.clone(), k.clone()];
             if !values_in_key {
                 delta_args.push(v.clone());

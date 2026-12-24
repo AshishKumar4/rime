@@ -25,6 +25,8 @@ use crate::codegen::prefetch::{
     Copies, SplitBarriers, StepRing, emit_producer, emit_shared_ring, emit_split_ring,
     insert_tmem_free, one_tile, with_ring_registers,
 };
+use crate::codegen::gemm::ring::WsRing;
+use crate::codegen::sync_check::Ring;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
     PlannedGemmKernel, TileRowSource, emit_stage_rowmajor_tile_to_smem, format_hopper_wgmma_ss_inst,
@@ -817,10 +819,9 @@ fn build_linear_ce_hopper(
     // Producer warpgroup: dec regs collectively, retire non-leader lanes immediately.
     body.push(format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec_regs};"));
     let ring = StepRing { stages, stage_stride, steps: "%r_kt", smem: "%r_smem", refills: true };
-    emit_producer(&mut body, ring, &staging, &|body, step, _| {
-        body.push(format!(
-            "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_fbar], {tx_bytes};"
-        ));
+    let ws = WsRing::acquiring(stages, stage_stride, "%r_full_bars", "%r_empty_bars");
+    let mut rings: Vec<Ring> = Vec::new();
+    rings.extend(emit_producer(&mut body, ring, &staging, (ws, tx_bytes), &|body, step, sbase, bar| {
         body.push(format!("mul.lo.u32 %r_kcoord, {step}, {};", plan.tile_k));
         emit_lce_tma_2d(
             body,
@@ -829,15 +830,15 @@ fn build_linear_ce_hopper(
             plan.tile_k,
             plan.tile_m,
             plan.tile_n,
-            "%r_sbase",
+            sbase,
             "%r_bbase",
             "%r_kcoord",
             "%r_arow",
             "%r_bcol",
-            "%r_fbar",
+            bar,
             a_bytes,
         );
-    });
+    }));
     body.push("L_PROD_EXIT:".into());
     body.push("ret;".into());
 
@@ -855,52 +856,33 @@ fn build_linear_ce_hopper(
         .join(",");
     let wgmma_inst =
         format_hopper_wgmma_ss_inst(req.dtype, plan.tile_n, wk, &acc_tuple, "%rd_da", "%rd_db");
-    body.push("mov.u32 %r_stage, 0;".into());
-    body.push("mov.u32 %r_fpar, 0;".into());
-    body.push("mov.u32 %r_kidx, 0;".into());
-    body.push("L_CONS_K:".into());
-    body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
-    body.push("@%p_kdone bra L_CONS_EPILOGUE;".into());
-    body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-    body.push("add.u32 %r_fbar, %r_full_bars, %r_boff;".into());
-    body.push("add.u32 %r_ebar, %r_empty_bars, %r_boff;".into());
-    body.push("L_SPIN_FULL:".into());
-    body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_fbar], %r_fpar;".into());
-    body.push("@!%p_wait bra L_SPIN_FULL;".into());
-    body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
-    body.push("wgmma.fence.sync.aligned;".into());
-    for ks in 0..k_subtiles {
-        let a_off = tma_atom_subtile_offset(plan.tile_m, atom_bytes, k_sub_stride_bytes, ks);
-        let b_off =
-            a_bytes + tma_atom_subtile_offset(plan.tile_n, atom_bytes, k_sub_stride_bytes, ks);
-        body.push("add.u32 %r_da, %r_sbase, %r_cwg_a;".into());
-        if a_off > 0 {
-            body.push(format!("add.u32 %r_da, %r_da, {a_off};"));
+    WsRing::start(&mut body);
+    // Each step's products of its slot, its K sub-tiles one `wgmma` each from the descriptors of its A and B atoms.
+    let multiply = |body: &mut Vec<String>, _kidx: &str, _sbase: &str| {
+        for ks in 0..k_subtiles {
+            let a_off = tma_atom_subtile_offset(plan.tile_m, atom_bytes, k_sub_stride_bytes, ks);
+            let b_off =
+                a_bytes + tma_atom_subtile_offset(plan.tile_n, atom_bytes, k_sub_stride_bytes, ks);
+            body.push("add.u32 %r_da, %r_sbase, %r_cwg_a;".into());
+            if a_off > 0 {
+                body.push(format!("add.u32 %r_da, %r_da, {a_off};"));
+            }
+            body.push("shr.u32 %r_da, %r_da, 4;".into());
+            body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
+            body.push("cvt.u64.u32 %rd_da, %r_da;".into());
+            body.push(format!("or.b64 %rd_da, %rd_da, {desc_a};"));
+            body.push(format!("add.u32 %r_db, %r_sbase, {b_off};"));
+            body.push("shr.u32 %r_db, %r_db, 4;".into());
+            body.push("and.b32 %r_db, %r_db, 0x3FFF;".into());
+            body.push("cvt.u64.u32 %rd_db, %r_db;".into());
+            body.push(format!("or.b64 %rd_db, %rd_db, {desc_b};"));
+            body.push(wgmma_inst.clone());
         }
-        body.push("shr.u32 %r_da, %r_da, 4;".into());
-        body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
-        body.push("cvt.u64.u32 %rd_da, %r_da;".into());
-        body.push(format!("or.b64 %rd_da, %rd_da, {desc_a};"));
-        body.push(format!("add.u32 %r_db, %r_sbase, {b_off};"));
-        body.push("shr.u32 %r_db, %r_db, 4;".into());
-        body.push("and.b32 %r_db, %r_db, 0x3FFF;".into());
-        body.push("cvt.u64.u32 %rd_db, %r_db;".into());
-        body.push(format!("or.b64 %rd_db, %rd_db, {desc_b};"));
-        body.push(wgmma_inst.clone());
-    }
-    body.push("wgmma.commit_group.sync.aligned;".into());
-    body.push("wgmma.wait_group.sync.aligned 0;".into());
-    body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_ebar];".into());
-    body.push("add.u32 %r_stage, %r_stage, 1;".into());
-    body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
-    body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
-    body.push("@%p_wrap xor.b32 %r_fpar, %r_fpar, 1;".into());
-    body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
-    body.push("bra L_CONS_K;".into());
+    };
+    rings.push(ws.consume_wgmma(&mut body, false, multiply, |_, _| {}));
 
     // Table 139 register mapping: each quad of 4 lanes (`lane & 3 == 0..3`) owns ALL `tile_n`
     // columns of two rows (`%r_gr0` and `%r_gr1`).
-    body.push("L_CONS_EPILOGUE:".into());
     body.push("and.b32 %r_twg, %r_tid, 127;".into());
     body.push("shr.u32 %r_w4, %r_twg, 5;".into());
     body.push("and.b32 %r_ln, %r_twg, 31;".into());
@@ -1011,7 +993,7 @@ fn build_linear_ce_hopper(
             &[
                 "%r_M", "%r_V", "%r_K", "%r_kt", "%r_tid", "%r_wg", "%r_cwg", "%r_cwg_a",
                 "%r_nt", "%r_mt", "%r_arow", "%r_bcol", "%r_smem", "%r_full_bars", "%r_empty_bars",
-                "%r_stage", "%r_epar", "%r_fpar", "%r_kidx", "%r_boff", "%r_fbar", "%r_ebar",
+                "%r_stage", "%r_epar", "%r_par", "%r_pbar", "%r_psbase", "%r_kidx", "%r_boff", "%r_fbar", "%r_ebar",
                 "%r_sbase", "%r_bbase", "%r_kcoord", "%r_da", "%r_db", "%r_twg", "%r_w4", "%r_ln",
                 "%r_grp", "%r_lquad", "%r_pr", "%r_gr0", "%r_gr1", "%r_gc0", "%r_gcol",
                 "%r_tgt_col", "%r_best", "%r_shfl", "%r_cvt",
@@ -1043,7 +1025,8 @@ fn build_linear_ce_hopper(
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls: staging.with_registers(reg_decls),
-        body: body.into(),
+        // Staged operands come by barriers of their own, which no template of the engine prints yet.
+        body: if staging.is_empty() { crate::codegen::sync_check::checked(body, &rings) } else { body.into() },
     }
 }
 
