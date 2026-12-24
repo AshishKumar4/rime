@@ -2904,7 +2904,8 @@ mod tests {
                 round_pre_act: false,
             };
             let kern = emit_grouped_tgmm_ptx_with_facts(spec, facts).unwrap();
-            let tile_k = derive_gemm_plan(req, facts).unwrap().tile_k;
+            let plan = derive_gemm_plan(req, facts).unwrap();
+            let tile_k = plan.tile_k;
             let boxes = [kern.formal_abi.tma_expectations[0].box_dim, kern.formal_abi.tma_expectations[1].box_dim];
             assert_eq!([boxes[0][1], boxes[1][1]], [tile_k, tile_k], "{n_dim}x{k_dim}: {boxes:?}");
             let (dy, x) = (draw(m_tok * n_dim, 1), draw(m_tok * k_dim, 2));
@@ -2918,7 +2919,7 @@ mod tests {
             };
             let res = run_ptx_grid(
                 &kern.ptx_text,
-                [2, 1],
+                [plan.active_ctas, 1],
                 kern.threads_per_block,
                 kern.smem_bytes,
                 &[
