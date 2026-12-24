@@ -24,7 +24,7 @@ use crate::codegen::attention::surface::{self, Side};
 use crate::codegen::attention::plan::wide_heads;
 use crate::codegen::attention::{
     AttentionCodegenSpec, AttentionLayout, AttentionMask, attention_params, effective_local_swizzle,
-    emit_score_mask_pred, emit_split_products, emit_tf32_split, lanes_of_four, split_registers, splits_products,
+    emit_score_mask_pred, emit_split_products, emit_tf32_nearest, emit_tf32_split, lanes_of_four, split_registers, splits_products,
 };
 use crate::codegen::gemm::epilogue::emit_tmem_barrier;
 use crate::codegen::legalize::NvidiaIsaFamily;
@@ -2927,6 +2927,8 @@ fn emit_mma_sync_gemm(
         }
         if split {
             emit_tf32_split(body, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"], "%r_sa");
+        } else if tf32 {
+            emit_tf32_nearest(body, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"]);
         }
         for ng in 0..n_groups {
             let n_elem_off = first + ng * 8;
@@ -2990,6 +2992,9 @@ fn emit_mma_sync_gemm(
                 emit_tf32_split(body, &["%r_b0", "%r_b1"], "%r_sb");
                 emit_split_products(body, dtype, (&acc_quad, &acc_quad));
             } else {
+                if tf32 {
+                    emit_tf32_nearest(body, &["%r_b0", "%r_b1"]);
+                }
                 body.push(dtype.mma_sync_instruction(
                     &acc_quad,
                     "{%r_a0, %r_a1, %r_a2, %r_a3}",

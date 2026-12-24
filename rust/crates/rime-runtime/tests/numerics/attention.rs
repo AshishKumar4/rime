@@ -283,6 +283,33 @@ fn attention_multiplies_fp32_at_the_highest_precision() {
     }
 }
 
+/// fp32 values off TF32's grid over one key, whose weight is exactly 1: each output is its value rounded to the nearest
+/// TF32 (ties away from zero), as XLA's TF32 products round their operands, where the tensor cores alone would cut it.
+#[test]
+fn attention_rounds_fp32_operands_to_the_nearest_tf32() {
+    let (gpu, mut stream, target) = device();
+    let dtype = MmaDType::Tf32;
+    let fine: Vec<f32> =
+        rows(1, 3).iter().enumerate().map(|(i, x)| x + ((i * 7919 + 3) % 1013) as f32 * 9.765_625e-5).collect();
+    let q = upload_as(&gpu, &mut stream, &sizes(&[HEADS, QUERIES, HEAD_DIM]), &rows(QUERIES, 1), dtype);
+    let [k, v] = [rows(1, 2), fine.clone()].map(|values| upload_as(&gpu, &mut stream, &sizes(&[HEADS, 1, HEAD_DIM]), &values, dtype));
+    let dims = sizes(&[HEADS, QUERIES, HEAD_DIM]);
+    let forward = load(&gpu, &attention(target, (AttentionDirection::Forward, dtype, false), AttentionMask::Full, [64, 128, 1, 2]));
+    let output = gpu.zeros(&mut stream, BufferDType::F32, &dims).unwrap();
+    let [lse, tail] = [(); 2].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &dims[..2]).unwrap());
+    stream.run(forward.launch(&[&q, &k, &v], &[&output, &lse, &tail], &[scale_log2e()]).unwrap()).unwrap();
+    // The two TF32s around a value, the nearer of them; ties away from zero.
+    let cut = |x: f32| f32::from_bits(x.to_bits() & 0xFFFF_E000);
+    let nearest = |x: f32| {
+        let (low, high) = (cut(x), f32::from_bits(cut(x).to_bits() + 0x2000));
+        if (x - low).abs() < (high - x).abs() { low } else { high }
+    };
+    let got = values(&mut stream, &output);
+    let want: Vec<f32> = (0..HEADS * QUERIES * HEAD_DIM).map(|at| nearest(fine[at / (QUERIES * HEAD_DIM) * HEAD_DIM + at % HEAD_DIM])).collect();
+    assert!(fine.iter().any(|x| nearest(*x) != cut(*x)), "some value rounds up");
+    assert_eq!(got, want);
+}
+
 /// Attention over `keys` keys of a batch of one, with everything about its kernel left to the planner.
 fn request(kind: AttentionScheduleKind, queries: usize, heads: usize) -> AttentionPlanRequest {
     AttentionPlanRequest {

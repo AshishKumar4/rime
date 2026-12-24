@@ -1861,6 +1861,15 @@ pub(super) fn emit_tf32_split(body: &mut Vec<String>, regs: &[&str], prefix: &st
     }
 }
 
+/// Emits the rounding of fp32 operand registers `regs` to their nearest TF32 in place, as XLA's TF32 products round
+/// their operands (`cvt.rna.tf32.f32` by integer steps, as `emit_tf32_split`'s leading part): the tensor cores would
+/// drop the 13 bits past TF32's 10, truncating toward zero.
+pub(super) fn emit_tf32_nearest(body: &mut Vec<String>, regs: &[&str]) {
+    for reg in regs {
+        body.extend([format!("add.u32 {reg}, {reg}, 4096;"), format!("and.b32 {reg}, {reg}, 0xFFFFE000;")]);
+    }
+}
+
 /// Emits `D = A · B + C` of one `mma.sync` step whose operands split in two (`splits_products`), from the TF32 parts
 /// `emit_tf32_split` left A in (`%r_sa…`) and B in (`%r_sb…`): three products, the small terms first, `lo·hi` into `D`
 /// from `C`, then `hi·lo` and `hi·hi` onto it.
@@ -4794,6 +4803,8 @@ fn build_mma_sync_attn_kernel(
             body.push("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_a0, %r_a1, %r_a2, %r_a3}, [%r_ld_a];".into());
             if split {
                 emit_tf32_split(body, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"], "%r_sa");
+            } else if spec.dtype == MmaDType::Tf32 {
+                emit_tf32_nearest(body, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"]);
             }
             for g in 0..s_groups {
                 let k_row_off = g * 8;
@@ -4826,6 +4837,9 @@ fn build_mma_sync_attn_kernel(
                     let quad = format!("{{{s0}, {s1}, {s2}, {s3}}}");
                     emit_split_products(body, spec.dtype, (&quad, &quad));
                 } else {
+                    if spec.dtype == MmaDType::Tf32 {
+                        emit_tf32_nearest(body, &["%r_b0", "%r_b1"]);
+                    }
                     body.push(mma_op(
                         "{%r_a0, %r_a1, %r_a2, %r_a3}",
                         &s0,
@@ -4857,9 +4871,12 @@ fn build_mma_sync_attn_kernel(
                 p_base + 3
             );
             let v_row_base = step * mk;
+            let p: Vec<String> = (p_base..p_base + 4).map(|i| format!("%r_p{i}")).collect();
+            let p: Vec<&str> = p.iter().map(String::as_str).collect();
             if split {
-                let p: Vec<String> = (p_base..p_base + 4).map(|i| format!("%r_p{i}")).collect();
-                emit_tf32_split(body, &p.iter().map(String::as_str).collect::<Vec<_>>(), "%r_sa");
+                emit_tf32_split(body, &p, "%r_sa");
+            } else if spec.dtype == MmaDType::Tf32 {
+                emit_tf32_nearest(body, &p);
             }
             // A `tf32` call's loads below place their own rows.
             if spec.dtype != MmaDType::Tf32 {
@@ -4916,6 +4933,9 @@ fn build_mma_sync_attn_kernel(
                     let quad = format!("{{{d0}, {d1}, {d2}, {d3}}}");
                     emit_split_products(body, spec.dtype, (&quad, &quad));
                 } else {
+                    if spec.dtype == MmaDType::Tf32 {
+                        emit_tf32_nearest(body, &["%r_b0", "%r_b1"]);
+                    }
                     body.push(mma_op(&p_regs_arg, &d0, &d1, &d2, &d3, &d0, &d1, &d2, &d3));
                 }
             }
