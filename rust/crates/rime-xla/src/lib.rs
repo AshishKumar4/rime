@@ -18,6 +18,7 @@ pub mod loops;
 pub mod plan;
 pub mod schema;
 pub(crate) mod stage4_bridge;
+pub use stage4_bridge::device_facts;
 pub mod stage4_families;
 pub mod stage4_gemm;
 pub mod stage4_gemm_ext;

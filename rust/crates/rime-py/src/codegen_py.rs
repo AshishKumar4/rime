@@ -3380,7 +3380,8 @@ fn codegen_emit_depthwise_conv1d_bwd_ptx<'py>(
 /// forward's entering states in the state's place, `dy` and `dfinal`, to `dx`, `dg` and `dstate`); `launches`,
 /// each its stage (`summary`, `join` or `walk`), kernel and composite bindings; `scratch`, its buffers' bytes;
 /// `layout`, its programs (`tokens`, the span the composites' `span_tokens` names): at `span_tokens` where stated
-/// (whole turns, another part's layout), else those the target's catalog part derives.
+/// (whole turns, another part's layout), else those the device's `sm_count` multiprocessors derive (zero: the
+/// target's catalog part's), as XLA's planner derives them (`codegen_plan_xla_composite`'s `sm_count`).
 #[pyfunction]
 #[pyo3(signature = (
     target_sm,
@@ -3395,6 +3396,7 @@ fn codegen_emit_depthwise_conv1d_bwd_ptx<'py>(
     backward=false,
     uses_pdl=false,
     span_tokens=0,
+    sm_count=0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_diagonal_scan_ptx<'py>(
@@ -3410,6 +3412,7 @@ fn codegen_emit_diagonal_scan_ptx<'py>(
     backward: bool,
     uses_pdl: bool,
     span_tokens: u32,
+    sm_count: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let spec = ChannelWalkSpec {
@@ -3425,7 +3428,7 @@ fn codegen_emit_diagonal_scan_ptx<'py>(
         uses_pdl,
         span_tokens,
     };
-    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let facts = rime_xla::device_facts(spec.target_sm, 0, sm_count).map_err(val_err)?;
     let walk = emit_channel_walk_with_facts(spec, facts, backward).map_err(|err| emit_err("diagonal scan", err))?;
     let launches = PyList::empty(py);
     for launch in &walk.launches {
