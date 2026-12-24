@@ -638,8 +638,8 @@ theorem legalize_nvidia_request_with_facts_sound
       match r with
       | .Err _ => True
       | .Ok plan =>
-        (plan.family = facts.family ∧ ∃ native, codegen.legalize.isa_family_for req.target_sm = ok (.Ok native) ∧
-          RunsOn plan.family native) ∧
+        plan.family = facts.family ∧
+        (∃ native, codegen.legalize.isa_family_for req.target_sm = ok (.Ok native) ∧ RunsOn plan.family native) ∧
         req.stages.val > 0 ∧
         req.threads_per_block.val > 0 ∧
         req.threads_per_block.val ≤ facts.max_threads_per_block.val ∧
@@ -669,10 +669,9 @@ theorem legalize_nvidia_request_with_facts_sound
     step as ⟨rf, hrf⟩
     cases rf with
     | Err e =>
-      simp [core.result.Result.Insts.CoreOpsTry.branch,
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
+      simp [core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
     | Ok fam =>
-      simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
+      simp only [bind_ok]
       have hrf' : fam = facts.family ∧ RunsOn facts.family native := hrf
       obtain ⟨hfam_eq, hruns⟩ := hrf'
       have hfam : fam = facts.family ∧ ∃ n, codegen.legalize.isa_family_for req.target_sm = ok (.Ok n) ∧ RunsOn fam n :=
@@ -725,8 +724,8 @@ theorem legalize_nvidia_request_with_facts_sound
                 match r with
                 | core.result.Result.Err _ => True
                 | core.result.Result.Ok plan =>
-                  (plan.family = facts.family ∧ ∃ native, codegen.legalize.isa_family_for req.target_sm = ok (.Ok native) ∧
-                    RunsOn plan.family native) ∧
+                  plan.family = facts.family ∧
+                  (∃ native, codegen.legalize.isa_family_for req.target_sm = ok (.Ok native) ∧ RunsOn plan.family native) ∧
                   req.stages.val > 0 ∧
                   req.threads_per_block.val > 0 ∧
                   req.threads_per_block.val ≤ facts.max_threads_per_block.val ∧
@@ -762,12 +761,12 @@ theorem legalize_nvidia_request_with_facts_sound
               · rename_i hcta
                 simp only [WP.spec_ok]
                 obtain ⟨hbf, hc2, hcm⟩ := hr2.2.2.2.2 hcta
-                exact ⟨hfam, hr1.1, hr1.2.1, hr1.2.2.1, hr1.2.2.2.1, hr1.2.2.2.2.2.2.1,
+                exact ⟨hfam.1, hfam.2, hr1.1, hr1.2.1, hr1.2.2.1, hr1.2.2.2.1, hr1.2.2.2.2.2.2.1,
                   hr1.2.2.2.2.2.2.2.2.1, hr2.1, hr2.2.1, hr2.2.2.1, fun _ => ⟨trivial, hbf, hc2, hcm⟩,
                   fun hm => ⟨hr1.2.2.2.2.1 hm, (hr3 hm).1, (hr3 hm).2.1, (hr3 hm).2.2.1⟩⟩
               · rename_i hcta
                 simp only [WP.spec_ok]
-                exact ⟨hfam, hr1.1, hr1.2.1, hr1.2.2.1, hr1.2.2.2.1, hr1.2.2.2.2.2.2.1,
+                exact ⟨hfam.1, hfam.2, hr1.1, hr1.2.1, hr1.2.2.1, hr1.2.2.2.1, hr1.2.2.2.2.2.2.1,
                   hr1.2.2.2.2.2.2.2.2.1, hr2.1, hr2.2.1, hr2.2.2.1, fun h => absurd h hcta,
                   fun hm => ⟨hr1.2.2.2.2.1 hm, (hr3 hm).1, (hr3 hm).2.1, (hr3 hm).2.2.1⟩⟩
             have hfeat :
