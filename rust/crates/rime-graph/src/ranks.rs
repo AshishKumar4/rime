@@ -58,6 +58,9 @@ pub enum Kind {
     /// Each rank gets what one of them has, or nothing, as this one of the schedule's permutations says. Every rank of
     /// the group comes to it, those too that neither give nor get.
     Permute(usize),
+    /// Each rank writes rows of what it has into the results of the others, where it says: its devices wait for the
+    /// others' before and after, as in a collective, though not in NCCL.
+    RaggedAllToAll,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -678,6 +681,7 @@ impl Schedule {
                         Kind::ReduceScatter(reduction) => (2, reduction as u64, 0),
                         Kind::AllToAll => (3, 0, 0),
                         Kind::Permute(permutation) => (7, 0, permutation as u64),
+                        Kind::RaggedAllToAll => (8, 0, 0),
                     };
                     let what =
                         kind | reduction << 8 | u64::from(joined) << 16 | u64::from(element) << 32;
@@ -742,6 +746,7 @@ impl Schedule {
                             2 => Kind::ReduceScatter(reduction),
                             3 => Kind::AllToAll,
                             7 => Kind::Permute(permutation),
+                            8 => Kind::RaggedAllToAll,
                             _ => return None,
                         },
                         element: (what >> 32) as u32,

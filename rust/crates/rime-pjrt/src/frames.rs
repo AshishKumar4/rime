@@ -344,6 +344,11 @@ impl Writer<'_> {
 
     /// Writes an exchange out as one of rows of elements, with what brings its operands and results in that form.
     fn exchange(&mut self, what: &Exchange, operands: &[Value], results: Vec<Value>, work: &mut Vec<Work>) {
+        // Rows, wherever they start, into an output: in the form they have, a device alone too.
+        if what.kind == Kind::RaggedAllToAll {
+            work.push(Work { reads: operands.to_vec(), writes: results, doing: Doing::Exchange(what.clone()) });
+            return;
+        }
         let count = what.groups.first().map_or(1, |group| group.len() as u64);
         // A device alone gets what it gives, unless a permutation says that it gets nothing.
         if count == 1 && !matches!(what.kind, Kind::Permute(_)) {
@@ -402,6 +407,7 @@ impl Writer<'_> {
             Kind::AllGather { .. } => Kind::AllGather { dim: 0 },
             Kind::AllToAll { .. } => Kind::AllToAll { split: 0, concat: 0 },
             Kind::Permute(pairs) => Kind::Permute(pairs.clone()),
+            Kind::RaggedAllToAll => Kind::RaggedAllToAll,
         };
         work.push(Work { reads: given, writes: got, doing: Doing::Exchange(Exchange { kind, groups: what.groups.clone() }) });
         work.append(&mut after);
@@ -455,10 +461,15 @@ impl Frame {
         let sent = |work: &Work| bytes(&work.reads).max(bytes(&work.writes));
         let mut done: Vec<Work> = Vec::with_capacity(self.work.len());
         for work in std::mem::take(&mut self.work) {
+            // A ragged all-to-all's rows land where each device says, of one output.
             let Doing::Exchange(what) = &work.doing else {
                 done.push(work);
                 continue;
             };
+            if what.kind == Kind::RaggedAllToAll {
+                done.push(work);
+                continue;
+            }
             let alike = |other: &Work| matches!(&other.doing, Doing::Exchange(other) if other == what);
             let first = done.iter().rposition(alike).filter(|first| sent(&done[*first]) + sent(&work) <= most);
             let mut made: HashSet<Value> = HashSet::new();

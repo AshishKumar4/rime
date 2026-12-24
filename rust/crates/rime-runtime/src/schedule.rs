@@ -64,6 +64,18 @@ impl Writer<'_> {
                         }));
                     }
                 }
+                // Its devices meet as in a collective, in the order of the others.
+                Action::Ragged { among: Some(among), row_bytes, updates, .. } => {
+                    firsts[op] = Some(self.schedule.events.len());
+                    let group = add(&mut self.schedule.groups, among.group());
+                    self.schedule.events.push(Event::Collective(Collective {
+                        group,
+                        kind: Kind::RaggedAllToAll,
+                        element: *updates,
+                        count: *row_bytes,
+                        joined: false,
+                    }));
+                }
                 Action::Loop { until, body, .. } => {
                     let (_, turn) = loops.next().expect("every loop has a plan");
                     if !node
