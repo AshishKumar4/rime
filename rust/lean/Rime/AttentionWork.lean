@@ -70,7 +70,8 @@ theorem tiled_le (heads sq skv bq bkv : ℕ) :
 theorem specs_attention_macs (p : NV.Core.Params) (a : NV.Bounds.Specs.Attn) (h : a.causal = false) :
     ∃ scope reason, (NV.Bounds.Part.macs p a.name a.tensor a.tensorField).term (2 * (a.heads * (a.seq * a.seq)) * a.dim)
       scope reason ∈ (NV.Bounds.Specs.attention p a).terms := by
-  simp only [NV.Bounds.Specs.attention, h, Bool.false_eq_true, ↓reduceIte]
+  cases a
+  subst h
   exact ⟨_, _, List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_self ..)))⟩
 
 /-- The multiply-adds NV charges a causal attention: `2 · scores · dim`, the lower triangle of each head's scores with its
@@ -79,7 +80,8 @@ theorem specs_attention_causal_macs (p : NV.Core.Params) (a : NV.Bounds.Specs.At
     ∃ scope reason,
       (NV.Bounds.Part.macs p a.name a.tensor a.tensorField).term (2 * (a.heads * (a.seq * (a.seq + 1) / 2)) * a.dim)
         scope reason ∈ (NV.Bounds.Specs.attention p a).terms := by
-  simp only [NV.Bounds.Specs.attention, h, ↓reduceIte]
+  cases a
+  subst h
   exact ⟨_, _, List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_self ..)))⟩
 
 /-- **A forward's multiply-adds beside NV's floor.** Heads `dim` wide over `seq` queries and keys: the
