@@ -2,10 +2,10 @@
 
 use std::rc::Rc;
 
+use rime_ptx::codegen::inst::{PtxStmt, parse_ptx_body};
 use rime_ptx::codegen::numbers::{self, Argument, TensorMap};
 use rime_ptx::codegen::semantics::Swizzle;
 use rime_ptx::codegen::tma::{KernelParamBinding, TmaSwizzle, TmaTiledSpec};
-use rime_xla::compile::EmittedKernel;
 use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
 use super::*;
@@ -14,7 +14,7 @@ use crate::Error;
 use crate::compile::{Action, Compiled, Step, Target, Until, compile};
 use crate::eval;
 use crate::exchange::{Exchange, Kind, Peers, Room, together};
-use crate::kernel::Plain;
+use crate::kernel::{Code, Launch};
 use crate::number::Number;
 use crate::options::Options;
 use crate::program::{Along, Body, Function, Param};
@@ -35,20 +35,40 @@ pub(crate) const B200: DeviceTarget = DeviceTarget {
 
 // --- running a compiled program -----------------------------------------------------------------
 
+/// The entry of `code` as a device gets it: the names of its parameters in their order, the shared memory it names, and
+/// its statements.
+fn entry(code: &Code) -> (Vec<&str>, Option<&str>, Vec<PtxStmt>) {
+    let lines = || code.ptx.lines().map(str::trim);
+    let header = format!(".visible .entry {}(", code.symbol);
+    let params = lines().skip_while(|line| *line != header).skip(1).take_while(|line| !line.starts_with(')'));
+    // `.param .u64 name,` and `.param .align 64 .b8 name[128],`.
+    let name = |line: &'_ str| {
+        let last = line.trim_end_matches(',').rsplit(' ').next().unwrap_or(line);
+        last.split_once('[').map_or(last, |(name, _)| name)
+    };
+    let params = params.map(name).collect();
+    let shared = lines().find_map(|line| line.strip_prefix(".extern .shared "));
+    let shared = shared.and_then(|rest| rest.split_once('[')?.0.split_whitespace().last());
+    let body = lines().skip_while(|line| *line != "{").skip(1).take_while(|line| *line != "}");
+    let body: Vec<&str> = body.filter(|line| !line.starts_with('.')).collect();
+    (params, shared, parse_ptx_body(&body).unwrap_or_else(|why| refused(&code.symbol, why)))
+}
+
 /// What `kernel` leaves in what it `writes` and in its `scratch` (each a tensor and the byte its parameter starts at), of
-/// `memory`, each tensor at some address of its own: launched as its ABI derives the launch from the tensors it was
+/// `memory`, each tensor at some address of its own: its PTX run as its ABI derives the launch from the tensors it was
 /// compiled for (`eval_launch`), tensor maps among its parameters.
-fn launch(kernel: &EmittedKernel, reads: &[usize], writes: &[usize], scratch: &[(usize, usize)], memory: &mut [Vec<u8>]) {
+fn launch(kernel: &Launch, reads: &[usize], writes: &[usize], scratch: &[(usize, usize)], memory: &mut [Vec<u8>]) {
     let mut tensors: Vec<usize> = reads.iter().chain(writes).chain(scratch.iter().map(|(tensor, _)| tensor)).copied().collect();
     tensors.sort_unstable();
     tensors.dedup();
     let buffer = |tensor: &usize| tensors.binary_search(tensor).expect("one of them");
-    let code = &kernel.kernel;
+    let code = &kernel.code;
     let scalars: Vec<KernelParamBinding> = kernel.scalars.iter().copied().map(KernelParamBinding::ScalarF32Bits).collect();
-    let abi = &code.formal_abi;
-    let certified = (abi.eval_launch(code.module.target_sm, &kernel.args, &kernel.rets, &scalars, None))
+    let abi = &code.abi;
+    let certified = (abi.eval_launch(code.target, &kernel.args, &kernel.rets, &scalars, None))
         .unwrap_or_else(|why| refused(&code.symbol, format!("{why:?}")));
-    let [own] = &code.module.kernels[..] else { refused(&code.symbol, format!("a module of {} kernels", code.module.kernels.len())) };
+    let (params, shared, body) = entry(code);
+    assert_eq!(params.len(), abi.param_roles.len(), "{}: its parameters", code.symbol);
     // Rows that lie next to each other, the innermost dimension first in the spec.
     let map = |tensor: &usize, spec: &TmaTiledSpec| {
         let dims = spec.global_dim;
@@ -69,7 +89,7 @@ fn launch(kernel: &EmittedKernel, reads: &[usize], writes: &[usize], scratch: &[
             swizzle,
         })
     };
-    let arguments: Vec<(&str, Argument)> = own.params.iter().zip(certified.bindings()).map(|(param, binding)| {
+    let arguments: Vec<(&str, Argument)> = params.iter().zip(certified.bindings()).map(|(param, binding)| {
         let argument = match binding {
             KernelParamBinding::DeviceArg(nth) => Argument::Buffer { buffer: buffer(&reads[*nth as usize]), first: 0 },
             KernelParamBinding::DeviceRet(nth) => Argument::Buffer { buffer: buffer(&writes[*nth as usize]), first: 0 },
@@ -82,13 +102,12 @@ fn launch(kernel: &EmittedKernel, reads: &[usize], writes: &[usize], scratch: &[
                 Argument::Buffer { buffer: buffer(&tensor), first }
             }
         };
-        (param.name.as_str(), argument)
+        (*param, argument)
     }).collect();
     let (grid, block, cluster) = (certified.grid(), abi.required_block, abi.required_cluster);
-    let shape = numbers::Shape { grid, block, cluster, shared_bytes: code.smem_bytes };
+    let shape = numbers::Shape { grid, block, cluster, shared_bytes: abi.smem_bytes };
     let buffers = tensors.iter().map(|tensor| memory[*tensor].clone()).collect();
-    let body = own.body.stmts().unwrap_or_else(|why| refused(&code.symbol, why));
-    let after = numbers::run(body, own.extern_shared_sym.as_deref(), shape, &arguments, buffers);
+    let after = numbers::run(&body, shared, shape, &arguments, buffers);
     let after = after.unwrap_or_else(|why| refused(&code.symbol, why));
     for (tensor, bytes) in tensors.iter().zip(after.buffers) {
         let written = writes.contains(tensor) || scratch.iter().any(|(own, _)| own == tensor);
@@ -154,22 +173,20 @@ fn steps(compiled: &Compiled, steps_: &[Step], memory: &mut [Vec<u8>], peer: &dy
                 }
             }
             Action::Launch(kernel) => {
-                if let Some(Plain::Loops(loops)) = &kernel.plain {
-                    for (nth, from) in reads.iter().enumerate() {
-                        let to = writes.iter().position(|to| to == from);
-                        assert!(to.is_none_or(|to| loops.in_place.contains(&(to, nth))), "a kernel writes what it reads");
-                    }
-                    assert!(loops.in_place.iter().all(|(to, from)| writes[*to] == reads[*from]));
+                for (nth, from) in reads.iter().enumerate() {
+                    let to = writes.iter().position(|to| to == from);
+                    assert!(to.is_none_or(|to| kernel.updates.contains(&(to, nth))), "a kernel writes what it reads");
                 }
+                assert!(kernel.updates.iter().all(|(to, from)| writes[*to] == reads[*from]));
                 let (results, scratch) = writes.split_at(writes.len() - kernel.scratch.len());
                 let at = |of: &[usize], nths: &[u32]| nths.iter().map(|nth| of[*nth as usize]).collect::<Vec<usize>>();
-                for code in &kernel.launches {
-                    let own: Vec<(usize, usize)> = code.scratch.iter().map(|(nth, first)| (scratch[*nth as usize], *first as usize)).collect();
-                    for zero in &code.zeroed_scratch {
+                for each in &kernel.launches {
+                    let own: Vec<(usize, usize)> = each.scratch.iter().map(|(nth, first)| (scratch[*nth as usize], *first as usize)).collect();
+                    for zero in &each.zeroed_scratch {
                         let (first, bytes) = (zero.offset_bytes as usize, zero.size_bytes as usize);
                         memory[scratch[zero.scratch_index as usize]][first..][..bytes].fill(0);
                     }
-                    launch(code, &at(reads, &code.operands), &at(results, &code.results), &own, memory);
+                    launch(each, &at(reads, &each.operands), &at(results, &each.results), &own, memory);
                 }
             }
             Action::Loop { until, own, steps: turn } => {

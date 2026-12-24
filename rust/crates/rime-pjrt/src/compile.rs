@@ -518,7 +518,7 @@ impl Placer<'_> {
             return Ok(Arc::clone(kernel));
         }
         let device = self.device.ok_or_else(|| Error::internal("loops are for a device that runs kernels"))?;
-        let kernel = Arc::new(Kernel::for_plain(plain.clone(), device)?);
+        let kernel = Arc::new(Kernel::for_plain(&plain, device)?);
         self.kernels.insert(plain, Arc::clone(&kernel));
         Ok(kernel)
     }

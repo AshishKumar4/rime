@@ -459,6 +459,7 @@ dependencies = [
  "rime-canon",
  "rime-facts",
  "rime-graph",
+ "rime-ptx",
  "rime-xla",
 ]
 

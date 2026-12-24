@@ -1287,6 +1287,51 @@ impl Args for PJRT_Executable_OutputMemoryKinds_Args {
 }
 
 #[repr(C)]
+pub(crate) struct PJRT_Executable_Serialize_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) executable: *const PJRT_Executable,
+    pub(crate) serialized_bytes: *const c_char,
+    pub(crate) serialized_bytes_size: usize,
+    pub(crate) serialized_executable: *mut PJRT_SerializedExecutable,
+    pub(crate) serialized_executable_deleter: Option<unsafe extern "C" fn(*mut PJRT_SerializedExecutable)>,
+}
+
+impl Args for PJRT_Executable_Serialize_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, serialized_executable_deleter)
+        + size_of::<Option<unsafe extern "C" fn(*mut PJRT_SerializedExecutable)>>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_LoadOptions {
+    pub(crate) struct_size: usize,
+    pub(crate) computation_origin: *const i32,
+    pub(crate) computation_origin_size: usize,
+    pub(crate) multi_slice_config: *mut PJRT_MultiSlice_Config,
+}
+
+impl Args for PJRT_LoadOptions {
+    const SIZE: usize = std::mem::offset_of!(Self, multi_slice_config) + size_of::<*mut PJRT_MultiSlice_Config>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_Executable_DeserializeAndLoad_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) client: *mut PJRT_Client,
+    pub(crate) serialized_executable: *const c_char,
+    pub(crate) serialized_executable_size: usize,
+    pub(crate) loaded_executable: *mut PJRT_LoadedExecutable,
+    pub(crate) overridden_serialized_compile_options: *const c_char,
+    pub(crate) overridden_serialized_compile_options_size: usize,
+    pub(crate) load_options: *mut PJRT_LoadOptions,
+}
+
+impl Args for PJRT_Executable_DeserializeAndLoad_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, load_options) + size_of::<*mut PJRT_LoadOptions>();
+}
+
+#[repr(C)]
 pub(crate) struct PJRT_LoadedExecutable_Fingerprint_Args {
     pub(crate) struct_size: usize,
     pub(crate) extension_start: *mut PJRT_Extension_Base,
@@ -1618,14 +1663,14 @@ pub(crate) struct PJRT_Api {
     pub(crate) Executable_GetCostAnalysis: Option<unsafe extern "C" fn(*mut PJRT_Executable_GetCostAnalysis_Args) -> *mut PJRT_Error>,
     pub(crate) Executable_OutputMemoryKinds: Option<unsafe extern "C" fn(*mut PJRT_Executable_OutputMemoryKinds_Args) -> *mut PJRT_Error>,
     pub(crate) Executable_OptimizedProgram: Option<unsafe extern "C" fn(*mut PJRT_Executable_OptimizedProgram_Args) -> *mut PJRT_Error>,
-    pub(crate) Executable_Serialize: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
+    pub(crate) Executable_Serialize: Option<unsafe extern "C" fn(*mut PJRT_Executable_Serialize_Args) -> *mut PJRT_Error>,
     pub(crate) LoadedExecutable_Destroy: Option<unsafe extern "C" fn(*mut PJRT_LoadedExecutable_Destroy_Args) -> *mut PJRT_Error>,
     pub(crate) LoadedExecutable_GetExecutable: Option<unsafe extern "C" fn(*mut PJRT_LoadedExecutable_GetExecutable_Args) -> *mut PJRT_Error>,
     pub(crate) LoadedExecutable_AddressableDevices: Option<unsafe extern "C" fn(*mut PJRT_LoadedExecutable_AddressableDevices_Args) -> *mut PJRT_Error>,
     pub(crate) LoadedExecutable_Delete: Option<unsafe extern "C" fn(*mut PJRT_LoadedExecutable_Delete_Args) -> *mut PJRT_Error>,
     pub(crate) LoadedExecutable_IsDeleted: Option<unsafe extern "C" fn(*mut PJRT_LoadedExecutable_IsDeleted_Args) -> *mut PJRT_Error>,
     pub(crate) LoadedExecutable_Execute: Option<unsafe extern "C" fn(*mut PJRT_LoadedExecutable_Execute_Args) -> *mut PJRT_Error>,
-    pub(crate) Executable_DeserializeAndLoad: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
+    pub(crate) Executable_DeserializeAndLoad: Option<unsafe extern "C" fn(*mut PJRT_Executable_DeserializeAndLoad_Args) -> *mut PJRT_Error>,
     pub(crate) LoadedExecutable_Fingerprint: Option<unsafe extern "C" fn(*mut PJRT_LoadedExecutable_Fingerprint_Args) -> *mut PJRT_Error>,
     pub(crate) Buffer_Destroy: Option<unsafe extern "C" fn(*mut PJRT_Buffer_Destroy_Args) -> *mut PJRT_Error>,
     pub(crate) Buffer_ElementType: Option<unsafe extern "C" fn(*mut PJRT_Buffer_ElementType_Args) -> *mut PJRT_Error>,
@@ -1940,6 +1985,12 @@ pub(crate) struct PJRT_MultiSlice_Config {
 
 /// Only ever behind a pointer.
 #[repr(C)]
+pub(crate) struct PJRT_SerializedExecutable {
+    _opaque: [u8; 0],
+}
+
+/// Only ever behind a pointer.
+#[repr(C)]
 pub(crate) struct PJRT_TopologyDescription {
     _opaque: [u8; 0],
 }
@@ -2113,6 +2164,15 @@ pub(crate) fn layout() -> Vec<(&'static str, usize)> {
         }
         PJRT_Executable_OutputMemoryKinds_Args {
             struct_size extension_start executable num_outputs memory_kinds memory_kind_sizes
+        }
+        PJRT_Executable_Serialize_Args {
+            struct_size extension_start executable serialized_bytes serialized_bytes_size serialized_executable
+            serialized_executable_deleter
+        }
+        PJRT_LoadOptions { struct_size computation_origin computation_origin_size multi_slice_config }
+        PJRT_Executable_DeserializeAndLoad_Args {
+            struct_size extension_start client serialized_executable serialized_executable_size loaded_executable
+            overridden_serialized_compile_options overridden_serialized_compile_options_size load_options
         }
         PJRT_LoadedExecutable_Fingerprint_Args {
             struct_size extension_start executable executable_fingerprint executable_fingerprint_size

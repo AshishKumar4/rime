@@ -1,12 +1,20 @@
 //! Kernels for the operations Rime has them for.
 
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+
+use rime_facts::TargetSm;
+use rime_ptx::codegen::abi::FormalKernelAbi;
+use rime_ptx::codegen::tma::BufferContract;
 use rime_xla::XlaError;
 use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
 use rime_xla::loops::{Loops, Sort, compile_loops, compile_sort};
 use rime_xla::plan::{PlanOutcome, plan_region};
 use rime_xla::stage4_gemm::COMPOSITE_STAGE4_GEMM;
 use rime_xla::stage4_gemm_ext::COMPOSITE_BATCHED_GEMM;
-use rime_xla::wire::{AttrValue, CompileKernelRequest, DeviceTarget, Dtype, RegionPlanRequest, TensorDesc};
+use rime_xla::wire::{
+    AttrValue, CompileKernelRequest, DeviceTarget, Dtype, RegionPlanRequest, ScratchZeroRegion, TensorDesc,
+};
 
 use crate::Error;
 use crate::number::Element;
@@ -18,17 +26,51 @@ pub struct Kernel {
     /// The composite they compute, or `loops` or `sort`.
     pub name: String,
     /// Each launch, on the operation's operands and results, and on the bytes of `scratch`.
-    pub launches: Vec<EmittedKernel>,
+    pub launches: Vec<Launch>,
     /// The bytes of each buffer that only its launches use, which a step writes after its results. A buffer of the device
     /// is aligned to any that a kernel asks for.
     pub scratch: Vec<u64>,
     /// The products it multiplies and adds, where it multiplies matrices; none for any other, which takes as long as its
     /// memory does.
     pub products: f64,
-    /// What it computes, where that is no composite.
-    pub plain: Option<Plain>,
     /// Results that it adds into, each with the operand that holds what it adds to.
     pub updates: Vec<(usize, usize)>,
+}
+
+/// A kernel's code as a device loads it: the PTX of one entry, which the driver compiles for the device it finds, and the
+/// ABI it is launched by, which holds the digest of that text.
+#[derive(Clone, Debug)]
+pub struct Code {
+    pub symbol: String,
+    pub target: TargetSm,
+    pub ptx: String,
+    pub abi: FormalKernelAbi,
+}
+
+/// One launch of a kernel's code, on tensors of the operation that launches it.
+#[derive(Clone, Debug)]
+pub struct Launch {
+    pub code: Code,
+    /// The tensors it was compiled for, as the ABI sees them.
+    pub args: Vec<BufferContract>,
+    pub rets: Vec<BufferContract>,
+    /// The bits of the F32 parameters that the ABI leaves to the caller, in its order.
+    pub scalars: Vec<u32>,
+    /// The operation's operand that each of its arguments is, and its result that each of its results is.
+    pub operands: Vec<u32>,
+    pub results: Vec<u32>,
+    /// The operation's scratch buffer that each of its scratch parameters is in, and the byte that it starts at.
+    pub scratch: Vec<(u32, u64)>,
+    /// What of the scratch buffers holds zeros when it starts.
+    pub zeroed_scratch: Vec<ScratchZeroRegion>,
+}
+
+impl From<EmittedKernel> for Launch {
+    fn from(emitted: EmittedKernel) -> Self {
+        let EmittedKernel { kernel, args, rets, scalars, operands, results, scratch, zeroed_scratch } = emitted;
+        let code = Code { target: kernel.module.target_sm, symbol: kernel.symbol, ptx: kernel.ptx_text, abi: kernel.formal_abi };
+        Self { code, args, rets, scalars, operands, results, scratch, zeroed_scratch }
+    }
 }
 
 /// What a kernel computes that nothing but the program names.
@@ -36,6 +78,15 @@ pub struct Kernel {
 pub enum Plain {
     Loops(Loops),
     Sort(Sort),
+}
+
+/// What was found for each composite of Rime's that this process asked for a kernel for, by the request for it
+/// ([`Kernel::for_node`]).
+static FOUND: LazyLock<Mutex<HashMap<String, Found>>> = LazyLock::new(Mutex::default);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Nothing here panics halfway through a change, so what a panicking thread leaves is whole.
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 // Where the device puts a buffer, it is aligned for any scratch buffer.
@@ -170,16 +221,17 @@ fn wanted(program: &Program, node: &Node) -> Option<Wanted> {
 }
 
 /// What Rime has for an operation.
+#[derive(Clone)]
 pub(crate) enum Found {
-    Kernel(Box<Kernel>),
+    Kernel(Arc<Kernel>),
     /// No kernel, and why, where the operation is one Rime has kernels for.
     Nothing(Option<String>),
 }
 
 impl Kernel {
     /// The kernel for `plain` on `target`.
-    pub(crate) fn for_plain(plain: Plain, target: &DeviceTarget) -> Result<Self, Error> {
-        let (name, code, updates) = match &plain {
+    pub(crate) fn for_plain(plain: &Plain, target: &DeviceTarget) -> Result<Self, Error> {
+        let (name, code, updates) = match plain {
             Plain::Loops(loops) => ("loops", compile_loops(loops, target), loops.in_place.clone()),
             Plain::Sort(sort) => ("sort", compile_sort(sort, target), Vec::new()),
         };
@@ -187,10 +239,11 @@ impl Kernel {
             XlaError::UnsupportedLoops(_) => Error::unimplemented(why.to_string()),
             _ => Error::internal(format!("{plain:?}: {why}")),
         })?;
-        Ok(Self { name: name.into(), launches: vec![code], scratch: Vec::new(), products: 0.0, updates, plain: Some(plain) })
+        Ok(Self { name: name.into(), launches: vec![code.into()], scratch: Vec::new(), products: 0.0, updates })
     }
 
-    /// The kernel for `node` on `target`, where Rime has one.
+    /// The kernel for `node` on `target`, where Rime has one: found once in a process for each composite of the same
+    /// shapes on the same device, however many programs, ways of compiling one, or layers of one ask for it.
     pub(crate) fn for_node(
         program: &Program,
         node: &Node,
@@ -199,38 +252,53 @@ impl Kernel {
         let Some(Wanted { name, version, attrs, operands, results }) = wanted(program, node) else {
             return Ok(Found::Nothing(None));
         };
-        // A product's every result sums the depth of its first operand's rows, `[.., M, K]` in kernel order.
-        let is_product = name == COMPOSITE_STAGE4_GEMM || name == COMPOSITE_BATCHED_GEMM;
-        let depth = operands.first().and_then(|first| first.dims.last()).copied().unwrap_or(0);
-        let products = if is_product { results.iter().map(|to| to.count() as f64).sum::<f64>() * depth as f64 } else { 0.0 };
-        let because = |why: &str| Ok(Found::Nothing(Some(format!("{name}, {why}"))));
         let (Some(operands), Some(results)) = (tensors(operands.iter()), tensors(results.iter())) else {
-            return because("of types no kernel takes");
+            return Ok(Found::Nothing(Some(format!("{name}, of types no kernel takes"))));
         };
         let request = RegionPlanRequest {
-            composite_name: name.clone(),
+            composite_name: name,
             composite_version: version,
             target: *target,
-            operands: operands.clone(),
-            results: results.clone(),
+            operands,
+            results,
             attrs,
             has_inplace_accumulator: false,
         };
+        // All of what it asks for, field by field.
+        let key = format!("{request:?}");
+        if let Some(found) = lock(&FOUND).get(&key) {
+            return Ok(found.clone());
+        }
+        let found = Self::planned(request)?;
+        lock(&FOUND).insert(key, found.clone());
+        Ok(found)
+    }
+
+    /// The kernel that `request` is planned and compiled into, or why there is none.
+    fn planned(request: RegionPlanRequest) -> Result<Found, Error> {
+        let name = request.composite_name.clone();
+        let because = |why: &str| Ok(Found::Nothing(Some(format!("{name}, {why}"))));
         let plan = match plan_region(&request).map_err(|why| Error::invalid(why.to_string()))? {
             PlanOutcome::Accepted(plan) => plan,
             PlanOutcome::Declined(why) => return because(&why),
         };
+        let RegionPlanRequest { operands, results, target, .. } = request;
         let as_they_are = |layouts: &[Vec<u32>], tensors: &[TensorDesc]| {
             layouts.iter().zip(tensors).all(|(layout, tensor)| *layout == tensor.minor_to_major)
         };
         if !as_they_are(&plan.operand_layouts, &operands) || !as_they_are(&plan.result_layouts, &results) {
             return because("not stored by rows");
         }
+        // A product's every result sums the depth of its first operand's rows, `[.., M, K]` in kernel order.
+        let is_product = name == COMPOSITE_STAGE4_GEMM || name == COMPOSITE_BATCHED_GEMM;
+        let depth = operands.first().and_then(|first| first.dims.last()).copied().unwrap_or(0);
+        let count = |tensor: &TensorDesc| tensor.dims.iter().product::<u64>() as f64;
+        let products = if is_product { results.iter().map(count).sum::<f64>() * depth as f64 } else { 0.0 };
         let updates = plan.output_aliases.iter();
         let updates = updates.map(|alias| (alias.result_index as usize, alias.operand_index as usize)).collect();
         let request = CompileKernelRequest {
             backend_config: plan.backend_config,
-            target: *target,
+            target,
             operands,
             results,
             output_aliases: plan.output_aliases,
@@ -240,6 +308,7 @@ impl Kernel {
         };
         let compiled = compile_kernel_with_abi(&request).map_err(|why| Error::internal(format!("{name}: {why}")))?;
         let scratch = compiled.response.scratch_buffers.iter().map(|buffer| buffer.size_bytes).collect();
-        Ok(Found::Kernel(Box::new(Self { name, launches: compiled.emitted, scratch, products, updates, plain: None })))
+        let launches = compiled.emitted.into_iter().map(Launch::from).collect();
+        Ok(Found::Kernel(Arc::new(Self { name, launches, scratch, products, updates })))
     }
 }

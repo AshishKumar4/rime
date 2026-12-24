@@ -163,7 +163,7 @@ impl Writer<'_> {
                 match Kernel::for_node(self.program, &node, device)? {
                     Found::Kernel(kernel) => {
                         let Node { operands: reads, results: writes, .. } = node;
-                        work.push(Work { reads, writes, doing: Doing::Kernel(Arc::from(kernel)) });
+                        work.push(Work { reads, writes, doing: Doing::Kernel(kernel) });
                         continue;
                     }
                     // A composite of Rime's own that its kernels decline is refused, with why, and not computed by its

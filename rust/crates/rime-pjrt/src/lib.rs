@@ -11,7 +11,8 @@
 //! 5. A [`Backend`] runs the plan: [`host`] here, by the definition of each operation ([`eval`]).
 //!
 //! [`client`] is a PJRT client in safe Rust. [`abi`] is the only unsafe part: it turns the C API's arguments into
-//! calls of the client and back, and does nothing else.
+//! calls of the client and back, and does nothing else. A compiled program is written down as bytes, which another
+//! process of the same build loads with nothing compiled, by [`serial`].
 
 // Constants keep the names C has for them.
 #[allow(unsafe_code, non_upper_case_globals)]
@@ -38,6 +39,7 @@ pub mod options;
 mod partition;
 pub mod program;
 mod read;
+mod serial;
 pub mod sharding;
 
 pub use abi::{Api, Plugin, Value, api, layout};

@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use crate::compile::{Compiled, Target, compile};
 use crate::options::Options;
 use crate::program::{Program, Shape};
-use crate::{Element, Error};
+use crate::{Element, Error, serial};
 
 /// What runs compiled programs.
 pub trait Backend: Send + Sync {
@@ -180,18 +180,48 @@ impl Client {
     /// Compiles a module, in MLIR bytecode or generic text, with a serialized `CompileOptionsProto`.
     pub fn compile(&self, code: &[u8], options: &[u8]) -> Result<Executable, Error> {
         let options = Options::read(options)?;
-        let compiled = Arc::new(compile(Program::read(code)?, &options, self.backend.target())?);
-        let count = options.partitions as usize;
-        let devices = if options.devices.is_empty() { self.devices().get(..count) } else { Some(&options.devices[..]) };
+        let compiled = compile(Program::read(code)?, &options, self.backend.target())?;
+        let devices = self.devices_for(options.partitions, &options.devices)?;
+        self.load(compiled, code.to_vec(), devices)
+    }
+
+    /// The executable that `bytes`, which [`Executable::serialize`] made, are, with nothing compiled: on the devices it
+    /// was compiled for, or on those that `options`, a serialized `CompileOptionsProto`, name. Bytes that another build of
+    /// this plugin made, or that are for another kind of device, are refused.
+    pub fn deserialize(&self, bytes: &[u8], options: Option<&[u8]>) -> Result<Executable, Error> {
+        let (compiled, made) = serial::read(bytes, self.backend.target().device.as_ref())?;
+        let partitions = compiled.program.partitions;
+        let devices = match options.map(Options::read).transpose()? {
+            Some(options) if options.partitions != partitions => {
+                let asked = options.partitions;
+                return Err(Error::invalid(format!("an executable for {partitions} partitions is to be loaded for {asked}")));
+            }
+            Some(options) if !options.devices.is_empty() => options.devices,
+            _ => made.devices,
+        };
+        let devices = self.devices_for(partitions, &devices)?;
+        self.load(compiled, made.code, devices)
+    }
+
+    /// The devices that a program for `count` runs on: those `asked` for, or the first `count`.
+    fn devices_for(&self, count: u32, asked: &[i64]) -> Result<Vec<i64>, Error> {
+        let count = count as usize;
+        let devices = if asked.is_empty() { self.devices().get(..count) } else { Some(asked) };
         let devices = devices.ok_or_else(|| {
             Error::precondition(format!("a program for {count} devices, of which there are {}", self.devices().len()))
         })?;
         if devices.len() != count || (1..count).any(|nth| devices[..nth].contains(&devices[nth])) {
             return Err(Error::invalid(format!("the devices {devices:?} for a program for {count}")));
         }
-        let loaded = self.backend.load(Arc::clone(&compiled), devices)?;
-        let (backend, devices) = (Arc::clone(&self.backend), devices.to_vec());
-        Ok(Executable { backend, compiled, devices, code: code.to_vec(), loaded: Mutex::new(Some(loaded)) })
+        Ok(devices.to_vec())
+    }
+
+    /// `compiled`, made of `code`, ready to run on `devices`.
+    fn load(&self, compiled: Compiled, code: Vec<u8>, devices: Vec<i64>) -> Result<Executable, Error> {
+        let compiled = Arc::new(compiled);
+        let loaded = self.backend.load(Arc::clone(&compiled), &devices)?;
+        let backend = Arc::clone(&self.backend);
+        Ok(Executable { backend, compiled, devices, code, loaded: Mutex::new(Some(loaded)) })
     }
 
     /// A tensor on `device` with these elements, in row-major order.
@@ -301,6 +331,11 @@ impl Executable {
 
     pub fn code(&self) -> &[u8] {
         &self.code
+    }
+
+    /// Bytes that [`Client::deserialize`] makes it of again, in another process of this build of the plugin.
+    pub fn serialize(&self) -> Result<Vec<u8>, Error> {
+        serial::write(&self.compiled, &self.code, &self.devices, self.backend.target().device.as_ref())
     }
 
     pub fn delete(&self) {

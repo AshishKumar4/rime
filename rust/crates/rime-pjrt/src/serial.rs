@@ -1,0 +1,587 @@
+//! Compiled programs as bytes and back: what `PJRT_Executable_Serialize` gives a frontend to keep, which
+//! `PJRT_Executable_DeserializeAndLoad` makes the same executable of again in another process, with nothing compiled.
+//!
+//! The bytes start with what made them: the format, this crate's version, the digest of the file its code was loaded from
+//! and the device it was compiled for. Bytes that another build or another device made are refused for that, by name,
+//! before anything of them is read as a program, so that a frontend's cache never gives one a program it cannot run.
+//! Each field is then written in the order its type declares it, numbers as little-endian words and lists after their
+//! lengths; kernels, which steps share, once each.
+
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+
+use rime_canon::framing::{blake3_domain, to_hex};
+use rime_facts::TargetSm;
+use rime_graph::{Access, AccessKind, Bound, Memory, Plan};
+use rime_ptx::codegen::abi::{FormalKernelAbi, decode_formal_abi, encode_formal_abi};
+use rime_ptx::codegen::tma::{BufferContract, BufferDType};
+use rime_xla::loops::Pass;
+use rime_xla::wire::{ArchSuffix, DeviceTarget, ScratchZeroRegion};
+
+use crate::Error;
+use crate::compile::{Action, Compiled, Constant, Step, Tensor, Until};
+use crate::exchange::{Exchange, Kind};
+use crate::kernel::{Code, Kernel, Launch};
+use crate::number::Element;
+use crate::program::{
+    Along, Binary, Body, Compare, Composite, Dot, Function, Gather, Literal, Node, Op, Param, Program, Scatter, Setting,
+    Shape, Unary,
+};
+use crate::sharding::{Axis, Dim, Sharding, Split};
+
+/// What the bytes say they are.
+const DOMAIN: &str = "rime.pjrt.executable";
+
+/// The layout of what follows the domain, which changes whenever a type here does.
+const FORMAT: u32 = 1;
+
+/// What an executable was made from and for, beside its program.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Made {
+    /// The program it was compiled from.
+    pub(crate) code: Vec<u8>,
+    /// The devices it runs on, each by its number in the program.
+    pub(crate) devices: Vec<i64>,
+}
+
+/// `compiled` as bytes, compiled from `code` for `devices` of `target`.
+pub(crate) fn write(
+    compiled: &Compiled,
+    code: &[u8],
+    devices: &[i64],
+    target: Option<&DeviceTarget>,
+) -> Result<Vec<u8>, Error> {
+    let mut out = Writer::default();
+    out.text(DOMAIN);
+    FORMAT.put(&mut out)?;
+    out.text(env!("CARGO_PKG_VERSION"));
+    out.bytes.extend_from_slice(build()?);
+    target.copied().put(&mut out)?;
+    out.text(code);
+    list(devices, &mut out)?;
+    // Kernels before the steps that launch them, each once however many steps do.
+    let mut kernels: Vec<&Arc<Kernel>> = Vec::new();
+    each_kernel(&compiled.steps, &mut |kernel| {
+        if out.kernels.insert(Arc::as_ptr(kernel), kernels.len()).is_none() {
+            kernels.push(kernel);
+        }
+    });
+    kernels.len().put(&mut out)?;
+    for kernel in kernels {
+        Kernel::put(kernel, &mut out)?;
+    }
+    compiled.put(&mut out)?;
+    Ok(out.bytes)
+}
+
+/// What `bytes` that [`write`] made hold: the program and what it was made of, which a device of `target` runs. Bytes
+/// of another format, version, build or device are refused, saying which.
+pub(crate) fn read(bytes: &[u8], target: Option<&DeviceTarget>) -> Result<(Compiled, Made), Error> {
+    let mut from = Reader { bytes, at: 0, kernels: Vec::new() };
+    let domain: String = from.field("domain")?;
+    if domain != DOMAIN {
+        return Err(Error::invalid(format!("the bytes are no serialized executable of Rime's but of `{domain}`")));
+    }
+    let format: u32 = from.field("format")?;
+    let version: String = from.field("version")?;
+    let made_by: [u8; 32] = from.word("build")?;
+    let (own, built) = (env!("CARGO_PKG_VERSION"), build()?);
+    if (format, version.as_str(), &made_by) != (FORMAT, own, built) {
+        let (made_by, built) = (to_hex(&made_by), to_hex(built));
+        return Err(Error::invalid(format!(
+            "the executable was serialized by Rime {version} of format {format}, build {made_by}, and this plugin is \
+             Rime {own} of format {FORMAT}, build {built}"
+        )));
+    }
+    let made_for: Option<DeviceTarget> = from.field("target")?;
+    if made_for.as_ref() != target {
+        return Err(Error::invalid(format!(
+            "the executable was compiled for {made_for:?}, and this plugin's devices are {target:?}"
+        )));
+    }
+    let made = Made { code: from.field("code")?, devices: from.field("devices")? };
+    let count: usize = from.field("kernels")?;
+    for _ in 0..count {
+        let kernel = Arc::new(from.field("kernel")?);
+        from.kernels.push(kernel);
+    }
+    let compiled = from.field("program")?;
+    if from.at != bytes.len() {
+        return Err(Error::invalid(format!("{} bytes follow the serialized executable", bytes.len() - from.at)));
+    }
+    Ok((compiled, made))
+}
+
+/// The digest of the file that this code was loaded from, which names its build: the plugin's shared library, or the
+/// program it is part of.
+static BUILD: LazyLock<Result<[u8; 32], String>> = LazyLock::new(own_file);
+
+fn build() -> Result<&'static [u8; 32], Error> {
+    BUILD.as_ref().map_err(|why| Error::internal(format!("the plugin's build cannot be named: {why}")))
+}
+
+/// The digest of the file whose mapping holds this function's code.
+fn own_file() -> Result<[u8; 32], String> {
+    let here = own_file as fn() -> Result<[u8; 32], String> as usize;
+    let maps = std::fs::read_to_string("/proc/self/maps").map_err(|why| format!("/proc/self/maps: {why}"))?;
+    // `start-end perms offset device inode path`
+    let file = maps.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let (start, end) = fields.next()?.split_once('-')?;
+        let (start, end) = (usize::from_str_radix(start, 16).ok()?, usize::from_str_radix(end, 16).ok()?);
+        (start..end).contains(&here).then(|| fields.nth(4)).flatten()
+    });
+    let file = file.ok_or("no file of /proc/self/maps holds the plugin's code")?;
+    let bytes = std::fs::read(file).map_err(|why| format!("{file}: {why}"))?;
+    Ok(blake3_domain(b"rime.pjrt.build", &bytes))
+}
+
+/// Calls `visit` with each kernel that `steps` and the loops among them launch.
+fn each_kernel<'s>(steps: &'s [Step], visit: &mut impl FnMut(&'s Arc<Kernel>)) {
+    for step in steps {
+        match &step.action {
+            Action::Launch(kernel) => visit(kernel),
+            Action::Loop { steps, .. } => each_kernel(steps, visit),
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct Writer {
+    bytes: Vec<u8>,
+    /// The number of each kernel written, by where it is.
+    kernels: HashMap<*const Kernel, usize>,
+}
+
+impl Writer {
+    /// `text`, or other bytes, after their length.
+    fn text(&mut self, text: impl AsRef<[u8]>) {
+        let text = text.as_ref();
+        self.bytes.extend_from_slice(&(text.len() as u64).to_le_bytes());
+        self.bytes.extend_from_slice(text);
+    }
+}
+
+/// `items` after their count.
+fn list<T: Serial>(items: &[T], out: &mut Writer) -> Result<(), Error> {
+    items.len().put(out)?;
+    items.iter().try_for_each(|each| each.put(out))
+}
+
+struct Reader<'b> {
+    bytes: &'b [u8],
+    at: usize,
+    /// The kernels read so far, in their order.
+    kernels: Vec<Arc<Kernel>>,
+}
+
+impl<'b> Reader<'b> {
+    /// The next `count` bytes, which hold `what`.
+    fn take(&mut self, count: usize, what: &str) -> Result<&'b [u8], Error> {
+        let taken = self.at.checked_add(count).and_then(|end| self.bytes.get(self.at..end)).ok_or_else(|| self.short(what))?;
+        self.at += count;
+        Ok(taken)
+    }
+
+    fn short(&self, what: &str) -> Error {
+        Error::invalid(format!("the serialized executable ends inside its {what}, at byte {}", self.at))
+    }
+
+    /// The next value, which is `what`.
+    fn field<T: Serial>(&mut self, what: &str) -> Result<T, Error> {
+        T::take(self, what)
+    }
+
+    fn word<const N: usize>(&mut self, what: &str) -> Result<[u8; N], Error> {
+        let mut word = [0; N];
+        word.copy_from_slice(self.take(N, what)?);
+        Ok(word)
+    }
+
+    fn unknown(&self, what: &str, tag: u8) -> Error {
+        Error::invalid(format!("the serialized executable has no {what} numbered {tag}, at byte {}", self.at))
+    }
+}
+
+/// What is written as bytes and read back as it was. Reading says what is read, for where it fails.
+trait Serial: Sized {
+    fn put(&self, out: &mut Writer) -> Result<(), Error>;
+    fn take(from: &mut Reader<'_>, what: &str) -> Result<Self, Error>;
+}
+
+macro_rules! words {
+    ($($ty:ty),*) => {$(
+        impl Serial for $ty {
+            fn put(&self, out: &mut Writer) -> Result<(), Error> {
+                out.bytes.extend_from_slice(&self.to_le_bytes());
+                Ok(())
+            }
+
+            fn take(from: &mut Reader<'_>, what: &str) -> Result<Self, Error> {
+                from.word(what).map(<$ty>::from_le_bytes)
+            }
+        }
+    )*};
+}
+
+words!(u8, u16, u32, u64, i32, i64);
+
+impl Serial for usize {
+    fn put(&self, out: &mut Writer) -> Result<(), Error> {
+        (*self as u64).put(out)
+    }
+
+    fn take(from: &mut Reader<'_>, what: &str) -> Result<Self, Error> {
+        let number: u64 = from.field(what)?;
+        Self::try_from(number).map_err(|_| Error::invalid(format!("the serialized executable's {what} is {number}")))
+    }
+}
+
+impl Serial for f64 {
+    fn put(&self, out: &mut Writer) -> Result<(), Error> {
+        self.to_bits().put(out)
+    }
+
+    fn take(from: &mut Reader<'_>, what: &str) -> Result<Self, Error> {
+        from.field(what).map(Self::from_bits)
+    }
+}
+
+impl Serial for bool {
+    fn put(&self, out: &mut Writer) -> Result<(), Error> {
+        u8::from(*self).put(out)
+    }
+
+    fn take(from: &mut Reader<'_>, what: &str) -> Result<Self, Error> {
+        match from.field::<u8>(what)? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(from.unknown(what, other)),
+        }
+    }
+}
+
+impl Serial for String {
+    fn put(&self, out: &mut Writer) -> Result<(), Error> {
+        out.text(self);
+        Ok(())
+    }
+
+    fn take(from: &mut Reader<'_>, what: &str) -> Result<Self, Error> {
+        let bytes: Vec<u8> = from.field(what)?;
+        Self::from_utf8(bytes).map_err(|_| Error::invalid(format!("the serialized executable's {what} is no text")))
+    }
+}
+
+impl<T: Serial> Serial for Vec<T> {
+    fn put(&self, out: &mut Writer) -> Result<(), Error> {
+        list(self, out)
+    }
+
+    fn take(from: &mut Reader<'_>, what: &str) -> Result<Self, Error> {
+        let count: usize = from.field(what)?;
+        // Each takes a byte at least, so a count beyond what is left is a fault, not a reason to hold that much.
+        if count > from.bytes.len() - from.at {
+            return Err(from.short(what));
+        }
+        (0..count).map(|_| from.field(what)).collect()
+    }
+}
+
+impl<T: Serial> Serial for Option<T> {
+    fn put(&self, out: &mut Writer) -> Result<(), Error> {
+        self.is_some().put(out)?;
+        self.as_ref().map_or(Ok(()), |each| each.put(out))
+    }
+
+    fn take(from: &mut Reader<'_>, what: &str) -> Result<Self, Error> {
+        if from.field(what)? { from.field(what).map(Some) } else { Ok(None) }
+    }
+}
+
+impl<A: Serial, B: Serial> Serial for (A, B) {
+    fn put(&self, out: &mut Writer) -> Result<(), Error> {
+        self.0.put(out)?;
+        self.1.put(out)
+    }
+
+    fn take(from: &mut Reader<'_>, what: &str) -> Result<Self, Error> {
+        Ok((from.field(what)?, from.field(what)?))
+    }
+}
+
+impl<const N: usize> Serial for [u64; N] {
+    fn put(&self, out: &mut Writer) -> Result<(), Error> {
+        self.iter().try_for_each(|each| each.put(out))
+    }
+
+    fn take(from: &mut Reader<'_>, what: &str) -> Result<Self, Error> {
+        let mut all = [0; N];
+        for each in &mut all {
+            *each = from.field(what)?;
+        }
+        Ok(all)
+    }
+}
+
+/// A struct as its fields, in the order they are named.
+macro_rules! fields {
+    ($ty:ty { $($field:ident),* $(,)? }) => {
+        impl Serial for $ty {
+            fn put(&self, out: &mut Writer) -> Result<(), Error> {
+                $( self.$field.put(out)?; )*
+                Ok(())
+            }
+
+            fn take(from: &mut Reader<'_>, _: &str) -> Result<Self, Error> {
+                Ok(Self { $( $field: from.field(stringify!($field))?, )* })
+            }
+        }
+    };
+}
+
+/// An enum as the number of its variant and that variant's fields: those of a tuple variant are named here only to be
+/// written and read.
+macro_rules! variants {
+    ($ty:ty { $( $tag:literal => $variant:ident $( ( $($tuple:ident),* ) )? $( { $($field:ident),* } )? ),* $(,)? }) => {
+        impl Serial for $ty {
+            fn put(&self, out: &mut Writer) -> Result<(), Error> {
+                match self {
+                    $( Self::$variant $( ( $($tuple),* ) )? $( { $($field),* } )? => {
+                        out.bytes.push($tag);
+                        $( $( $tuple.put(out)?; )* )?
+                        $( $( $field.put(out)?; )* )?
+                    } )*
+                }
+                Ok(())
+            }
+
+            fn take(from: &mut Reader<'_>, what: &str) -> Result<Self, Error> {
+                Ok(match from.field::<u8>(what)? {
+                    $( $tag => Self::$variant
+                        $( ( $( from.field(stringify!($tuple))? ),* ) )?
+                        $( { $( $field: from.field(stringify!($field))? ),* } )?, )*
+                    tag => return Err(from.unknown(stringify!($ty), tag)),
+                })
+            }
+        }
+    };
+}
+
+fields!(Compiled { program, steps, graph, plan, tensors, inputs, outputs, results, splits, aliases, fingerprint });
+fields!(Tensor { shape, constant });
+variants!(Constant { 0 => Literal(literal), 1 => Device });
+fields!(Step { action, reads, writes });
+variants!(Action {
+    0 => Define(node),
+    1 => Launch(kernel),
+    2 => Copy,
+    3 => Zero,
+    4 => Exchange(exchange, elements),
+    5 => Loop { until, own, steps },
+});
+variants!(Until { 0 => Count(count), 1 => Zero(flag) });
+
+/// A kernel that steps launch is the number of its place among those written before them.
+impl Serial for Arc<Kernel> {
+    fn put(&self, out: &mut Writer) -> Result<(), Error> {
+        let nth = out.kernels.get(&Arc::as_ptr(self)).copied();
+        nth.ok_or_else(|| Error::internal(format!("the kernel {} was not written before its launch", self.name)))?.put(out)
+    }
+
+    fn take(from: &mut Reader<'_>, what: &str) -> Result<Self, Error> {
+        let nth: usize = from.field(what)?;
+        let kernel = from.kernels.get(nth).map(Self::clone);
+        kernel.ok_or_else(|| Error::invalid(format!("the serialized executable launches kernel {nth}, which it lacks")))
+    }
+}
+
+fields!(Kernel { name, launches, scratch, products, updates });
+fields!(Launch { code, args, rets, scalars, operands, results, scratch, zeroed_scratch });
+fields!(Code { symbol, target, ptx, abi });
+fields!(BufferContract { dtype, rank, dims });
+fields!(ScratchZeroRegion { scratch_index, offset_bytes, size_bytes });
+
+impl Serial for TargetSm {
+    fn put(&self, out: &mut Writer) -> Result<(), Error> {
+        self.as_u16().put(out)
+    }
+
+    fn take(from: &mut Reader<'_>, what: &str) -> Result<Self, Error> {
+        let code: u16 = from.field(what)?;
+        Self::from_u16(code).ok_or_else(|| Error::invalid(format!("the serialized executable has no target {code}")))
+    }
+}
+
+impl Serial for BufferDType {
+    fn put(&self, out: &mut Writer) -> Result<(), Error> {
+        (*self as u8).put(out)
+    }
+
+    fn take(from: &mut Reader<'_>, what: &str) -> Result<Self, Error> {
+        let tag: u8 = from.field(what)?;
+        Self::from_u8(tag).ok_or_else(|| from.unknown(what, tag))
+    }
+}
+
+/// An ABI as `rime-ptx` writes ABIs down for kernels that are loaded from a bundle.
+impl Serial for FormalKernelAbi {
+    fn put(&self, out: &mut Writer) -> Result<(), Error> {
+        encode_formal_abi(self).map_err(|why| Error::internal(format!("a kernel's ABI cannot be written: {why}")))?.put(out)
+    }
+
+    fn take(from: &mut Reader<'_>, what: &str) -> Result<Self, Error> {
+        let bytes: Vec<u8> = from.field(what)?;
+        decode_formal_abi(&bytes).map_err(|why| Error::invalid(format!("the serialized executable's {what}: {why}")))
+    }
+}
+
+fields!(DeviceTarget {
+    sm_major,
+    sm_minor,
+    arch_suffix,
+    sm_count,
+    clock_mhz,
+    smem_per_block_optin,
+    l2_bytes,
+    driver_ptx_major,
+    driver_ptx_minor,
+});
+variants!(ArchSuffix { 0 => Base, 1 => Accelerated });
+
+fields!(Exchange { kind, groups });
+variants!(Kind {
+    0 => AllReduce(by),
+    1 => AllGather { dim },
+    2 => ReduceScatter { by, dim },
+    3 => AllToAll { split, concat },
+    4 => Permute(pairs),
+});
+fields!(Split { counts, places });
+fields!(Sharding { devices, dims, replicated });
+fields!(Dim { axes, open });
+fields!(Axis { stride, size });
+
+fields!(rime_graph::Program { tensors, ops });
+variants!(Memory { 0 => At { start, bytes }, 1 => Elsewhere, 2 => Workspace { bytes, least } });
+fields!(Access { tensor, kind });
+variants!(AccessKind { 0 => Read, 1 => Write { reads, all } });
+fields!(Plan { waits, offsets, bytes, bound });
+fields!(Bound { tensors, bytes });
+
+fields!(Program { name, values, functions, main, bodies, replicas, partitions });
+fields!(Shape { element, dims });
+fields!(Function { name, body, params, results });
+fields!(Param { alias, donor, sharding });
+fields!(Body { args, nodes, results });
+fields!(Node { op, operands, results, captures });
+fields!(Literal { bytes, splat });
+variants!(Op {
+    0 => Constant(literal),
+    1 => Iota { dim },
+    2 => Unary(unary),
+    3 => Binary(binary),
+    4 => Compare(compare),
+    5 => Order(compare),
+    6 => Select,
+    7 => Clamp,
+    8 => Fma,
+    9 => Convert,
+    10 => Bitcast,
+    11 => Broadcast { dims },
+    12 => Reshape,
+    13 => Transpose { dims },
+    14 => Slice { start, stride },
+    15 => Concatenate { dim },
+    16 => Pad { low, interior },
+    17 => Reverse { dims },
+    18 => DynamicSlice,
+    19 => DynamicUpdateSlice,
+    20 => Gather(gather),
+    21 => Scatter(scatter),
+    22 => Sort { dim, body },
+    23 => Merge { body, pass },
+    24 => Dot(dot),
+    25 => Reduce { dims, body },
+    26 => While { condition, body },
+    27 => Case { bodies },
+    28 => Call { function },
+    29 => Composite(composite),
+    30 => Same,
+    31 => Constrain(sharding),
+    32 => Manual { body, inputs, outputs, manual },
+    33 => Exchange(exchange),
+    34 => PartitionId,
+    35 => Unknown(name),
+});
+fields!(Gather { from, starts });
+fields!(Scatter { to, starts, by });
+fields!(Along { start, at, size });
+fields!(Dot { batch, contract, tf32 });
+fields!(Composite { name, version, attrs, function });
+variants!(Setting { 0 => Bool(value), 1 => Integer(value), 2 => Float(value), 3 => Text(value), 4 => Integers(values) });
+fields!(Pass { from, to, keep });
+variants!(Unary {
+    0 => Abs,
+    1 => Cbrt,
+    2 => Ceil,
+    3 => Cosine,
+    4 => Exp,
+    5 => Exp2,
+    6 => ExpMinusOne,
+    7 => Floor,
+    8 => Imag,
+    9 => IsFinite,
+    10 => LeadingZeros,
+    11 => Log,
+    12 => Log2,
+    13 => LogPlusOne,
+    14 => Logistic,
+    15 => Negate,
+    16 => Not,
+    17 => Popcnt,
+    18 => Real,
+    19 => RoundAwayFromZero,
+    20 => RoundEven,
+    21 => Rsqrt,
+    22 => Sign,
+    23 => Sine,
+    24 => Sqrt,
+    25 => Tan,
+    26 => Tanh,
+});
+variants!(Binary {
+    0 => Add,
+    1 => And,
+    2 => Atan2,
+    3 => Complex,
+    4 => Divide,
+    5 => Maximum,
+    6 => Minimum,
+    7 => Multiply,
+    8 => Or,
+    9 => Power,
+    10 => Remainder,
+    11 => ShiftLeft,
+    12 => ShiftRightArithmetic,
+    13 => ShiftRightLogical,
+    14 => Subtract,
+    15 => Xor,
+});
+variants!(Compare { 0 => Eq, 1 => Ne, 2 => Ge, 3 => Gt, 4 => Le, 5 => Lt });
+
+/// An element type as PJRT numbers it.
+impl Serial for Element {
+    fn put(&self, out: &mut Writer) -> Result<(), Error> {
+        self.code().put(out)
+    }
+
+    fn take(from: &mut Reader<'_>, what: &str) -> Result<Self, Error> {
+        let code: i32 = from.field(what)?;
+        Self::from_code(code).ok_or_else(|| Error::invalid(format!("the serialized executable has no type {code}")))
+    }
+}
+
+#[cfg(test)]
+mod tests;
