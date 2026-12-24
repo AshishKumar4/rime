@@ -8374,6 +8374,133 @@ mod tests {
     }
 
     #[test]
+    fn a_grouped_gemm_promotes_blockwise_fp8_steps_of_gathered_rows_from_a_banks_first_behavioral_ptx_eval() {
+        use crate::codegen::abi::GridDimRule;
+        use crate::codegen::machine::launch::{
+            ParamVal, e4m3fn_to_f32, f32_bytes, f32_to_e4m3fn_satfinite, read_f32s, run_ptx_grid,
+        };
+
+        // Row 19717's blockwise FP8 steps over rows a table gathers from 20 source rows (one -1, one `M_src`: rows
+        // no source holds, whose A the copies zero and whose row scales are read nowhere) by a bank's matrices from
+        // `first` = 1: each group's column scales its bank matrix's (`sfb[first + g]`), on Hopper's consumer,
+        // Ada's mma.sync stages and Blackwell's tcgen05 epilogue.
+        let base = base_stage4_req();
+        let (m_src, m_out, n, k, groups, bank) = (20u32, 24u32, 16u32, 256u32, 2u32, 3u32);
+        let steps = (k / 128) as usize;
+        let gather: Vec<i32> = (0..m_out as i32).map(|r| match r {
+            3 => -1,
+            17 => m_src as i32,
+            _ => (r * 7 + 2) % m_src as i32,
+        }).collect();
+        for target_sm in [TargetSm::Sm90a, TargetSm::Sm89, TargetSm::Sm100a] {
+            let mut facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+            facts.multiprocessors = 2;
+            let kernel = emit_grouped_gmm_ptx_called(
+                GroupedGemmSpec {
+                    target_sm,
+                    req: GemmPlanRequest {
+                        kind: GemmKernelKind::GroupedGmm,
+                        dtype: MmaDType::F8E4M3,
+                        output_dtype: GemmOutputDType::F32,
+                        epilogue: GemmEpilogue::Plain,
+                        scale_mode: GemmScaleMode::StepScales1x128,
+                        gather_mode: GemmGatherMode::GatheredRows,
+                        m: m_out,
+                        n,
+                        k,
+                        groups,
+                        uses_pdl: false,
+                        ..base
+                    },
+                    b_kn: false,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                facts,
+                GroupedCall { first: true, ..GroupedCall::default() },
+            );
+            let kernel = kernel.unwrap();
+            let grid_x = match kernel.formal_abi.grid_rules[0] {
+                GridDimRule::Fixed(count) => count,
+                _ => 1,
+            };
+            let a: Vec<u8> = (0..(m_src * k) as usize).map(|i| f32_to_e4m3fn_satfinite(((i * 3 + 1) % 7) as f32 - 3.0)).collect();
+            let w: Vec<u8> =
+                (0..(bank * n * k) as usize).map(|i| f32_to_e4m3fn_satfinite(((i * 5 + 2) % 9) as f32 - 4.0)).collect();
+            let sfa: Vec<f32> = (0..steps * m_src as usize).map(|i| 0.25 + (i % 7) as f32 * 0.125).collect();
+            let sfb: Vec<f32> = (0..bank as usize * steps * n as usize).map(|i| 0.5 + (i % 5) as f32 * 0.25).collect();
+            let offsets: Vec<u8> = [0u32, 10, 24].iter().flat_map(|v| v.to_le_bytes()).collect();
+            let table: Vec<u8> = gather.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut params = vec![
+                ("p_a", ParamVal::Buf(0)),
+                ("p_w", ParamVal::Buf(1)),
+                ("p_offsets", ParamVal::Buf(2)),
+                ("p_out", ParamVal::Buf(3)),
+                ("p_groups", ParamVal::U32(groups)),
+                ("p_n", ParamVal::U32(n)),
+                ("p_k", ParamVal::U32(k)),
+                ("p_m_src", ParamVal::U32(m_src)),
+                ("p_m_out", ParamVal::U32(m_out)),
+                ("p_sfa", ParamVal::Buf(4)),
+                ("p_sfb", ParamVal::Buf(5)),
+                ("p_gather", ParamVal::Buf(6)),
+                ("p_first", ParamVal::Buf(7)),
+                ("p_bank", ParamVal::U32(bank)),
+            ];
+            // A TMA load's map by its rank: A's rows `[M_src, K]`, the bank's matrices `[bank, N, K]`.
+            for expected in &kernel.formal_abi.tma_expectations {
+                let (cols, rows) = (expected.box_dim[0], expected.box_dim[1]);
+                params.push(if expected.rank == 2 {
+                    ("tmap_a", ParamVal::Tma2d { buf: 0, rows: m_src, cols: k, box_rows: rows, box_cols: cols, elem_bytes: 1 })
+                } else {
+                    ("tmap_w", ParamVal::Tma3d { buf: 1, batches: bank, rows: n, cols: k, box_rows: rows, box_cols: cols, elem_bytes: 1 })
+                });
+            }
+            let res = run_ptx_grid(
+                &kernel.ptx_text,
+                [grid_x, 1],
+                kernel.threads_per_block,
+                kernel.smem_bytes,
+                &params,
+                vec![
+                    a.clone(),
+                    w.clone(),
+                    offsets,
+                    f32_bytes(&vec![999.0; (m_out * n) as usize]),
+                    f32_bytes(&sfa),
+                    f32_bytes(&sfb),
+                    table,
+                    1_i32.to_le_bytes().to_vec(),
+                ],
+            );
+            let out = read_f32s(&res.buffers[3]);
+            for r in 0..m_out as usize {
+                let matrix = 1 + usize::from(r >= 10);
+                let source = usize::try_from(gather[r]).ok().filter(|row| *row < m_src as usize);
+                for c in 0..n as usize {
+                    let want: f64 = source.map_or(0.0, |row| {
+                        (0..steps)
+                            .map(|step| {
+                                let sum: f64 = (step * 128..(step + 1) * 128)
+                                    .map(|depth| {
+                                        f64::from(e4m3fn_to_f32(a[row * k as usize + depth]))
+                                            * f64::from(e4m3fn_to_f32(w[(matrix * n as usize + c) * k as usize + depth]))
+                                    })
+                                    .sum();
+                                sum * f64::from(sfa[step * m_src as usize + row])
+                                    * f64::from(sfb[(matrix * steps + step) * n as usize + c])
+                            })
+                            .sum()
+                    });
+                    let got = f64::from(out[r * n as usize + c]);
+                    assert!((got - want).abs() <= 1e-3 * want.abs().max(1.0), "{target_sm:?} ({r}, {c}): {got} != {want}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_grouped_gemm_multiplies_a_banks_matrices_from_its_first_behavioral_ptx_eval() {
         use crate::codegen::abi::GridDimRule;
         use crate::codegen::machine::launch::{

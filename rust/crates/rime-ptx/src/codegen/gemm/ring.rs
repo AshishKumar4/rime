@@ -2432,11 +2432,14 @@ fn build_ws_tcgen05_kernel(
 
         body.push("mov.f32 %f_rs, 0f00000000;".into());
         body.push("@!%p_row_ok bra L_SS_RS_DONE;".into());
-        // A grouped product's row scale is its A row's: a gathered row's its source row's, of `M_src`.
+        // A grouped product's row scale is its A row's: a gathered row's its source row's, of `M_src`; one past the
+        // source's (a table's -1 or `M_src`, whose A the copies zero) none.
         let scale_row = if has_gather {
             body.push("mul.wide.u32 %rd_ep_off, %r_grow, 4;".into());
             body.push("add.u64 %rd_ep_ptr, %rd_gath, %rd_ep_off;".into());
             body.push("ld.global.u32 %r_src_row, [%rd_ep_ptr];".into());
+            body.push("setp.lt.u32 %p_m_ok, %r_src_row, %r_M_src;".into());
+            body.push("@!%p_m_ok bra L_SS_RS_DONE;".into());
             "%r_src_row"
         } else {
             "%r_grow"
