@@ -75,7 +75,8 @@ pub(crate) fn partition(
     };
     let split = |class: &usize| grid.split(&layout.classes[*class].held.dims);
     let args = program.bodies[program.main().body].args.iter().map(|arg| layout.of[arg]);
-    let (mut inputs, mut outputs) = (args.map(|class| split(&class)).collect(), layout.results.iter().map(split).collect());
+    let mut inputs: Vec<Option<Split>> = args.map(|class| split(&class)).collect();
+    let mut outputs: Vec<Option<Split>> = layout.results.iter().map(split).collect();
     let hoists = layout.hoists();
     let (mut program, shared) = lower::lower(&program, &layout, &grid)?;
     moved.place(&mut program, &mut inputs, &mut outputs);
