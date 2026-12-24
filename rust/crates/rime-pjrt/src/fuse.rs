@@ -795,7 +795,7 @@ impl Pass<'_, '_> {
             captures: Vec::new(),
         };
         let (zero, held, one, two, next, out) =
-            (scalar(sum), scalar(sum), scalar(of), scalar(of), scalar(sum), scalar(of));
+            (scalar(sum), scalar(sum), scalar(a.element), scalar(b.element), scalar(sum), scalar(of));
         let (x, y, product) = (scalar(sum), scalar(sum), scalar(sum));
         let mut nodes = vec![node_of(Op::Convert, &[one], x), node_of(Op::Convert, &[two], y)];
         if ty(sum).is_some_and(Ty::is_float) {

@@ -66,6 +66,38 @@ for dtype in BF16, np.float16:
             np.testing.assert_array_equal(np.asarray(result), product(left, other.T))
 
 
+# Products of floats of 16 bits are summed in floats of 32, and those of 32 bits in TF32 where their precision is no more
+# than HIGH or their algorithm says so: of these integers, exactly. Batches of products are exact too, whichever way the
+# second has its columns.
+DOTS = lax.DotAlgorithmPreset
+sixteen = integers(10, 2, M, K), integers(11, 2, K, N)
+wanted = sixteen[0].astype(np.float64) @ sixteen[1].astype(np.float64)
+for precision in None, DOTS.BF16_BF16_F32:
+    found = jax.jit(lambda a, b: jnp.dot(a[0], b[0], precision=precision, preferred_element_type=jnp.float32))(*sixteen)
+    assert found.dtype == np.float32
+    np.testing.assert_array_equal(np.asarray(found), wanted[0])
+for spelled in "bmk,bkn->bmn", "bmk,bnk->bmn":
+    second = sixteen[1] if spelled == "bmk,bkn->bmn" else sixteen[1].transpose(0, 2, 1).copy()
+    found = jax.jit(lambda a, b: jnp.einsum(spelled, a, b, preferred_element_type=jnp.float32))(sixteen[0], second)
+    np.testing.assert_array_equal(np.asarray(found), wanted)
+whole = [part.astype(np.float32) for part in sixteen]
+for precision in None, lax.Precision.HIGH, DOTS.TF32_TF32_F32:
+    found = jax.jit(lambda a, b: jnp.dot(a[1], b[1], precision=precision))(*whole)
+    np.testing.assert_array_equal(np.asarray(found), wanted[1])
+
+# An algorithm that sums products of parts of its operands is the nearer for each part it sums.
+a, b = normal(12, 64, 256), normal(13, 256, 64)
+wanted = a.astype(np.float64) @ b.astype(np.float64)
+presets = DOTS.BF16_BF16_F32, DOTS.BF16_BF16_F32_X3, DOTS.BF16_BF16_F32_X6, DOTS.BF16_BF16_F32_X9, DOTS.TF32_TF32_F32_X3, DOTS.F32_F32_F32
+off = {}
+for preset in presets:
+    found = jax.jit(lambda a, b: jnp.dot(a, b, precision=preset, preferred_element_type=jnp.float32))(a, b)
+    off[preset] = np.abs(np.asarray(found).astype(np.float64) - wanted).max()
+assert off[DOTS.BF16_BF16_F32_X3] < off[DOTS.BF16_BF16_F32] / 30, off
+assert max(off[DOTS.BF16_BF16_F32_X6], off[DOTS.BF16_BF16_F32_X9], off[DOTS.F32_F32_F32]) < off[DOTS.BF16_BF16_F32_X3] / 4, off
+assert off[DOTS.TF32_TF32_F32_X3] < off[DOTS.BF16_BF16_F32_X3], off
+
+
 # What one operation makes, the next one reads.
 @jax.jit
 def layer(x, w):
@@ -207,7 +239,9 @@ def folded(x, y):
     return [*results, *products, jnp.prod(x[0, :2], 1), x.std(2), jax.nn.softmax(x), jax.nn.logsumexp(x, axis=1)]
 
 
-same(folded, normal(5, 3, 7, 40), normal(6, 3, 7, 40), by=3e-5)
+# The CPU's products of floats of 32 bits are as exact as the GPU's are at the highest precision.
+with jax.default_matmul_precision("highest"):
+    same(folded, normal(5, 3, 7, 40), normal(6, 3, 7, 40), by=3e-5)
 same(lambda x: [x.sum(), x.max(), (x * x).mean(1)], normal(7, 3, 5000), by=3e-5)
 
 
@@ -277,7 +311,8 @@ layers = {name: normal(seed, LAYERS, *size) * 0.2 for seed, (name, size) in enum
 layers["bias"] = np.zeros((LAYERS, 32), np.float32)
 params = {"embed": normal(30, WORDS, WIDTH) * 0.2, "layers": layers}
 tokens = np.random.default_rng(31).integers(0, WORDS, (4, 2, LENGTH + 1))
-_, losses = same(train, params, tokens, by=2e-3)
+with jax.default_matmul_precision("highest"):
+    _, losses = same(train, params, tokens, by=2e-3)
 assert losses[-1] < losses[0]
 
 

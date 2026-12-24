@@ -5,6 +5,7 @@ use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
 use rime_xla::loops::{Loops, Sort, compile_loops, compile_sort};
 use rime_xla::plan::{PlanOutcome, plan_region};
 use rime_xla::stage4_gemm::COMPOSITE_STAGE4_GEMM;
+use rime_xla::stage4_gemm_ext::COMPOSITE_BATCHED_GEMM;
 use rime_xla::wire::{AttrValue, CompileKernelRequest, DeviceTarget, Dtype, RegionPlanRequest, TensorDesc};
 
 use crate::Error;
@@ -71,22 +72,48 @@ struct Wanted {
     results: Vec<Shape>,
 }
 
-/// The matrices that a product of `Bf16` or `F16` tensors is one of, as the operands and the result, and whether the
-/// second has its columns as rows. Neighbouring dimensions that go the same way are one. Products of these types are
-/// exact in what sums them, as their precision asks of any.
-fn matrices(dot: &Dot, a: &Shape, b: &Shape) -> Option<([Shape; 3], bool)> {
-    let (rows, columns) = dot.free(a.dims.len(), b.dims.len());
+/// Whether tensor cores multiply the operands of product `dot`, of shapes `a` and `b`, into `to`: floats of 16 bits,
+/// whose products are exact in what sums them, as any precision asks, or of 32 bits that it lets round to TF32, into
+/// floats of 16 or 32 bits.
+pub(crate) fn on_tensor_cores(dot: &Dot, a: &Shape, b: &Shape, to: &Shape) -> bool {
+    let operands = a.element == b.element
+        && match a.element {
+            Element::Bf16 | Element::F16 => true,
+            Element::F32 => dot.tf32,
+            _ => false,
+        };
+    operands && matches!(to.element, Element::Bf16 | Element::F16 | Element::F32) && [a, b].iter().all(|shape| shape.count() > 0)
+}
+
+/// Whether the dimensions of the operands of `dot`, of ranks `a` and `b`, are in the order the kernels for products read
+/// them, each its batch, then its rows or columns, then what is summed over, or for the second where there is no batch,
+/// what is summed over first: then whether the second has its columns first.
+pub(crate) fn kernel_order(dot: &Dot, a: usize, b: usize) -> Option<bool> {
+    let (rows, columns) = dot.free(a, b);
+    let (a_batch, b_batch): (Vec<usize>, Vec<usize>) = dot.batch.iter().copied().unzip();
     let (over, by): (Vec<usize>, Vec<usize>) = dot.contract.iter().copied().unzip();
-    let order = |parts: [&[usize]; 2]| parts.concat().into_iter().enumerate().all(|(nth, dim)| nth == dim);
-    let columns_first = order([&columns, &by]);
-    let fits = dot.batch.is_empty() && order([&rows, &over]) && (columns_first || order([&by, &columns]));
+    let order = |parts: &[&[usize]]| parts.concat().into_iter().enumerate().all(|(nth, dim)| nth == dim);
+    let columns_first = order(&[&b_batch, &columns, &by]);
+    let over_first = dot.batch.is_empty() && order(&[&by, &columns]);
+    (order(&[&a_batch, &rows, &over]) && (columns_first || over_first)).then_some(columns_first)
+}
+
+/// The matrices that product `dot` of `a` and `b` into `to` is of, where tensor cores compute it and its operands are in
+/// the order their kernels read them, as the operands and the result, each with its batch first where it has one; and
+/// whether the second has its columns as rows. Neighbouring dimensions that go the same way are one.
+fn matrices(dot: &Dot, a: &Shape, b: &Shape, to: &Shape) -> Option<([Shape; 3], bool)> {
+    let columns_first = kernel_order(dot, a.dims.len(), b.dims.len()).filter(|_| on_tensor_cores(dot, a, b, to))?;
+    let (rows, columns) = dot.free(a.dims.len(), b.dims.len());
+    let firsts = |pairs: &[(usize, usize)]| -> Vec<usize> { pairs.iter().map(|pair| pair.0).collect() };
+    let (a_batch, over) = (firsts(&dot.batch), firsts(&dot.contract));
     let size = |shape: &Shape, dims: &[usize]| -> u64 { dims.iter().map(|dim| shape.dims[*dim]).product() };
-    let (m, n, k) = (size(a, &rows), size(b, &columns), size(a, &over));
-    let element = a.element;
-    let matrix = |dims: [u64; 2]| Shape { element, dims: dims.into() };
-    let all = [matrix([m, k]), matrix(if columns_first { [n, k] } else { [k, n] }), matrix([m, n])];
-    let plain = matches!(element, Element::Bf16 | Element::F16) && [a, b].iter().all(|shape| shape.count() > 0);
-    (fits && plain).then_some((all, columns_first))
+    let (batch, m, n, k) = (size(a, &a_batch), size(a, &rows), size(b, &columns), size(a, &over));
+    let matrix = |element: Element, [first, second]: [u64; 2]| {
+        let dims = if dot.batch.is_empty() { vec![first, second] } else { vec![batch, first, second] };
+        Shape { element, dims }
+    };
+    let second = matrix(b.element, if columns_first { [n, k] } else { [k, n] });
+    Some(([matrix(a.element, [m, k]), second, matrix(to.element, [m, n])], columns_first))
 }
 
 /// The composite that `node` is, or that computes the same.
@@ -109,18 +136,19 @@ fn wanted(program: &Program, node: &Node) -> Option<Wanted> {
             Some(Wanted { name: name.clone(), version: *version, attrs, operands: operands(), results: results() })
         }
         Op::Dot(dot) => {
-            let [a, b] = &operands()[..] else {
+            let (operands, results) = (operands(), results());
+            let ([a, b], [to]) = (&operands[..], &results[..]) else {
                 return None;
             };
-            let ([a, b, to], columns_first) = matrices(dot, a, b)?;
-            let layout = AttrValue::Str(if columns_first { "nk" } else { "kn" }.into());
-            Some(Wanted {
-                name: COMPOSITE_STAGE4_GEMM.into(),
-                version: 1,
-                attrs: vec![("b_layout".to_owned(), layout)],
-                operands: vec![a, b],
-                results: vec![to],
-            })
+            let ([a, b, to], columns_first) = matrices(dot, a, b, to)?;
+            // Batches of products take the second with its columns first, as `kernel_order` has it.
+            let (name, attrs) = if dot.batch.is_empty() {
+                let layout = AttrValue::Str(if columns_first { "nk" } else { "kn" }.into());
+                (COMPOSITE_STAGE4_GEMM, vec![("b_layout".to_owned(), layout)])
+            } else {
+                (COMPOSITE_BATCHED_GEMM, Vec::new())
+            };
+            Some(Wanted { name: name.into(), version: 1, attrs, operands: vec![a, b], results: vec![to] })
         }
         _ => None,
     }

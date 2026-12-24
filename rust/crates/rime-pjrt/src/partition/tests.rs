@@ -214,7 +214,7 @@ fn programs_compute_the_same_however_they_are_split() {
 }
 
 fn dot(batch: &[(usize, usize)], contract: &[(usize, usize)]) -> Op {
-    Op::Dot(Dot { batch: batch.to_vec(), contract: contract.to_vec() })
+    Op::Dot(Dot { batch: batch.to_vec(), contract: contract.to_vec(), tf32: false })
 }
 
 fn along(axes: &[Axis]) -> Dim {

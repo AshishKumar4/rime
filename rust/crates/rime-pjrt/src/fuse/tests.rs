@@ -504,7 +504,7 @@ impl Maker {
             21 if rank > 0 && calculates => {
                 let b = self.another(pool, a);
                 let batch = if rank > 1 && self.random.below(2) == 0 { vec![(0, 0)] } else { Vec::new() };
-                let dot = Dot { batch, contract: vec![(rank - 1, rank - 1)] };
+                let dot = Dot { batch, contract: vec![(rank - 1, rank - 1)], tf32: false };
                 let (rows, columns) = dot.free(rank, rank);
                 let to: Vec<u64> = dot.batch.iter().map(|(dim, _)| dim).chain(&rows).chain(&columns).map(|dim| dims[*dim]).collect();
                 self.op(body, Op::Dot(dot), &[a, b], (element, &to))
@@ -1055,7 +1055,7 @@ fn long_reductions_and_products_are_folded_in_pieces() {
     let y = maker.param(Element::Bf16, &[2, 5000]);
     let all = maker.reduce(0, x, &[0, 1, 2], Binary::Add, 0);
     let some = maker.reduce(0, x, &[2, 1], Binary::Add, 0);
-    let dot = Dot { batch: vec![(0, 0)], contract: vec![(1, 1)] };
+    let dot = Dot { batch: vec![(0, 0)], contract: vec![(1, 1)], tf32: false };
     let dot = maker.op(0, Op::Dot(dot), &[y, y], (Element::Bf16, &[2]));
     let program = maker.returns(&[all, some, dot]);
     let (compiled, found, want) = both(&program, &mut maker.random);
