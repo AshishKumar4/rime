@@ -16,10 +16,13 @@ queries in tiles of `bq` rows, and each over the keys in tiles of `bkv`, multipl
 - `tiled_macs_gap`: so, with heads `dim` wide, a forward's multiply-adds are within
   `((Sq + bq - 1) / Sq) · ((Skv + bkv - 1) / Skv)` of the `2 · scores · dim` NV charges every program of the class;
 - `plan_macs_gap`: every forward plan `derive_attention_plan` returns walks tiles of positive extents, so the gap holds
-  of its tiles.
+  of its tiles;
+- `causal_le`: under the causal mask a forward walks, for its query tile `i`, the tiles of keys up to that tile's last
+  row (`causalKeyTiles`, as `cost::prefill_key_tiles` counts them): with `W` the queries its tiles cover, at most
+  `W · (W + bq) / 2 + W · (bkv - 1)` scores a head, beside the `seq · (seq + 1) / 2` NV charges a causal head
+  (`specs_attention_causal_macs`).
 
-They count what the tiles multiply, not what an emitted kernel issues (a cut tile's masked scores are multiplied
-too); the causal mask, whose tiles past the diagonal a forward skips, is not taken here.
+They count what the tiles multiply, not what an emitted kernel issues (a cut tile's masked scores are multiplied too).
 -/
 
 namespace Rime.AttentionWork
@@ -70,6 +73,15 @@ theorem specs_attention_macs (p : NV.Core.Params) (a : NV.Bounds.Specs.Attn) (h 
   simp only [NV.Bounds.Specs.attention, h, Bool.false_eq_true, ↓reduceIte]
   exact ⟨_, _, List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_self ..)))⟩
 
+/-- The multiply-adds NV charges a causal attention: `2 · scores · dim`, the lower triangle of each head's scores with its
+diagonal. -/
+theorem specs_attention_causal_macs (p : NV.Core.Params) (a : NV.Bounds.Specs.Attn) (h : a.causal = true) :
+    ∃ scope reason,
+      (NV.Bounds.Part.macs p a.name a.tensor a.tensorField).term (2 * (a.heads * (a.seq * (a.seq + 1) / 2)) * a.dim)
+        scope reason ∈ (NV.Bounds.Specs.attention p a).terms := by
+  simp only [NV.Bounds.Specs.attention, h, ↓reduceIte]
+  exact ⟨_, _, List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_self ..)))⟩
+
 /-- **A forward's multiply-adds beside NV's floor.** Heads `dim` wide over `seq` queries and keys: the
 `2 · tiledScores · dim` multiply-adds of a forward's tiles are at most
 `((seq + bq - 1) / seq) · ((seq + bkv - 1) / seq)` times the `2 · heads · seq² · dim` NV charges. -/
@@ -97,5 +109,46 @@ theorem plan_macs_gap (p : codegen.attention.plan.AttentionLaunchPlan)
           ((2 * (heads * (seq * seq)) * dim : ℕ) : ℚ) := by
   obtain ⟨_, _, _, _, _, hbq, hbkv, _⟩ := hok
   exact ⟨scores_le_tiled heads seq seq _ _ hbq hbkv, tiled_macs_gap heads seq dim _ _ hseq⟩
+
+/-- The tiles of keys a causal forward walks for its query tile `i`: those that hold a key of its rows, every key up to
+its last row's (`cost::prefill_key_tiles`). -/
+def causalKeyTiles (seq bq bkv i : ℕ) : ℕ := tiles (min seq ((i + 1) * bq)) bkv
+
+/-- The scores a causal forward's tiles form over `heads` heads of `seq` queries and keys. -/
+def causalScores (heads seq bq bkv : ℕ) : ℕ :=
+  heads * (bq * bkv * ∑ i ∈ Finset.range (tiles seq bq), causalKeyTiles seq bq bkv i)
+
+/-- Twice a ramp's sum: `2 · ∑_{i < n} ((i + 1) · a + c) = n · (n + 1) · a + 2 · n · c`. -/
+theorem two_sum_ramp (n a c : ℕ) : 2 * ∑ i ∈ Finset.range n, ((i + 1) * a + c) = n * (n + 1) * a + 2 * n * c := by
+  induction n with
+  | zero => simp
+  | succ n ih =>
+    rw [Finset.sum_range_succ, mul_add, ih]
+    ring
+
+/-- **A causal forward's tiles beside the triangle.** With `W = tiles seq bq · bq` the queries its tiles cover (at most
+`seq + bq - 1`, `tiles_mul_le`), twice its scores are at most `heads · (W · (W + bq) + 2 · W · (bkv - 1))`. -/
+theorem causal_le (heads seq bq bkv : ℕ) :
+    2 * causalScores heads seq bq bkv ≤
+      heads * (tiles seq bq * bq * (tiles seq bq * bq + bq) + 2 * (tiles seq bq * bq) * (bkv - 1)) := by
+  unfold causalScores
+  have hterm : ∀ i ∈ Finset.range (tiles seq bq), causalKeyTiles seq bq bkv i * bkv ≤ (i + 1) * bq + (bkv - 1) := by
+    intro i _
+    unfold causalKeyTiles
+    have h1 := tiles_mul_le (min seq ((i + 1) * bq)) bkv
+    have h2 : min seq ((i + 1) * bq) ≤ (i + 1) * bq := min_le_right _ _
+    omega
+  have hsum : (∑ i ∈ Finset.range (tiles seq bq), causalKeyTiles seq bq bkv i) * bkv ≤
+      ∑ i ∈ Finset.range (tiles seq bq), ((i + 1) * bq + (bkv - 1)) := by
+    rw [Finset.sum_mul]
+    exact Finset.sum_le_sum hterm
+  have hramp := two_sum_ramp (tiles seq bq) bq (bkv - 1)
+  calc 2 * (heads * (bq * bkv * ∑ i ∈ Finset.range (tiles seq bq), causalKeyTiles seq bq bkv i))
+      = heads * bq * (2 * ((∑ i ∈ Finset.range (tiles seq bq), causalKeyTiles seq bq bkv i) * bkv)) := by ring
+    _ ≤ heads * bq * (2 * ∑ i ∈ Finset.range (tiles seq bq), ((i + 1) * bq + (bkv - 1))) :=
+        Nat.mul_le_mul_left _ (Nat.mul_le_mul_left 2 hsum)
+    _ = heads * (tiles seq bq * bq * (tiles seq bq * bq + bq) + 2 * (tiles seq bq * bq) * (bkv - 1)) := by
+        rw [hramp]
+        ring
 
 end Rime.AttentionWork
