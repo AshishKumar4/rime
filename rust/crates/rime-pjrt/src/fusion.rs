@@ -115,6 +115,10 @@ impl Read {
             }
             read.nodes.push(Some(nth));
         }
+        // A result may be a value from around the body that nothing in it reads, as a branch that returns its input is.
+        for value in results {
+            read.parameter(program, &mut ids, *value);
+        }
         read.graph.outputs = results.iter().map(|value| ids[value]).collect();
         read
     }

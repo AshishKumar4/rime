@@ -1203,3 +1203,20 @@ fn what_rime_recognizes_runs_as_its_kernel() {
         assert!((found - want).abs() <= want.abs() / 128.0 + 1e-6, "{found} for {want}");
     }
 }
+
+/// A branch may return what is around it, which nothing in it reads, as `lax.cond` of an identity does: recognition
+/// reads that as the branch's result too.
+#[test]
+fn a_branch_may_return_what_is_around_it() {
+    let mut maker = Maker::new(4);
+    let (which, x) = (maker.param(Element::S32, &[]), maker.param(Element::F32, &[8]));
+    let (alone, more) = (maker.body(&[]), maker.body(&[]));
+    maker.program.bodies[alone].results = vec![x];
+    let one = maker.splat(more, Element::F32, &[8], 1);
+    let sum = maker.op(more, Op::Binary(Binary::Add), &[x, one], (Element::F32, &[8]));
+    maker.program.bodies[more].results = vec![sum];
+    let chosen = maker.op(0, Op::Case { bodies: vec![alone, more] }, &[which], (Element::F32, &[8]));
+    let program = maker.returns(&[chosen]);
+    let (_, found, want) = both(&program, &mut maker.random);
+    assert_eq!(found, want);
+}
