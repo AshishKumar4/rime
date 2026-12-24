@@ -364,9 +364,14 @@ same(diagonal_scan, normal(60, 2, 256, 64), -np.abs(normal(61, 2, 256, 64)), nor
 # share, as the backward returns them.
 def selective(x, dt, a, b, c, d, state, span_tokens):
     rows, length, _ = x.shape
-    span = np.arange(length) // span_tokens
-    a = jnp.broadcast_to(a[None, None] if a.ndim == 2 else a[:, span], (rows, length, *a.shape[-2:]))
-    d = jnp.broadcast_to(d[None, None] if d.ndim == 1 else d[:, span], (rows, length, d.shape[-1]))
+
+    def tokens(p, shared):
+        # Each token's span's, repeated (a gather would close over its indices, which a composite takes as
+        # operands of its own).
+        p = p[None, None] if p.ndim == shared else jnp.repeat(p, span_tokens, axis=1)[:, :length]
+        return jnp.broadcast_to(p, (rows, length, *p.shape[2:]))
+
+    a, d = tokens(a, 2), tokens(d, 1)
 
     def token(h, given):
         xt, dtt, bt, ct, at, dd = given
