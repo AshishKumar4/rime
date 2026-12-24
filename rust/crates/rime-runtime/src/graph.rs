@@ -486,11 +486,34 @@ impl Graph {
             true => None,
             false => Some(ConditionKernels::load(context)?),
         };
+        let mut found = Vec::new();
+        ragged(&frame, &mut found);
+        let ragged = match found.is_empty() {
+            true => None,
+            false => {
+                let module = context.load_module_from_ptx_src(include_str!("ragged.ptx"))?;
+                let module = Owned::new(context.clone(), module);
+                let kernel = Arc::new(EntryPoint::new(context.clone(), module.load_function("rime_ragged")?));
+                let mut tables = Vec::with_capacity(found.len());
+                for (received, among) in found {
+                    let ranks = among.map_or(1, |among| among.ranks().len() as u64);
+                    let table = gpu.zeros(stream, BufferDType::U64, &[ranks])?;
+                    // This rank's own is the whole table of one alone. The others' are given in `compile`.
+                    if among.is_none() {
+                        table.write(stream, &[addresses[received]])?;
+                    }
+                    buffers.push((table.storage().clone(), false));
+                    tables.push(table);
+                }
+                Some((kernel, tables))
+            }
+        };
         let layout = Layout { slots, addresses };
         let mut prepared = Prepared {
             frame,
             works: Vec::new(),
             conditions,
+            ragged,
             capture: None,
             captured: Vec::new(),
             executable: Executable::new(context)?,
@@ -552,6 +575,7 @@ impl Graph {
             .map(|(rank, bytes)| Schedule::from_bytes(bytes).ok_or(RuntimeError::Peer { rank }))
             .collect::<Result<_, _>>()?;
         rime_graph::agree(&schedules)?;
+        graph.find_peers(stream, exchange)?;
         let built = graph.complete();
         let built_too = all_well(exchange, if built.is_ok() { b"built" } else { b"" });
         built?;
@@ -628,6 +652,8 @@ struct Prepared {
     works: Vec<Option<Work>>,
     /// Where its loops need them.
     conditions: Option<ConditionKernels>,
+    /// Where it has ragged all-to-alls, their kernel, and the table of each, in the order [`ragged`] has them.
+    ragged: Option<(Arc<EntryPoint>, Vec<Tensor>)>,
     /// Where it has collectives, until they are captured.
     capture: Option<Capture>,
     /// Its collectives, once they are.
@@ -660,11 +686,17 @@ impl Prepared {
             frame,
             works,
             conditions,
+            ragged,
             captured,
             executable,
             ..
         } = self;
         let graph = executable.graph;
+        let (ragged_kernel, tables) = match ragged {
+            Some((kernel, tables)) => (Some(kernel), tables),
+            None => (None, Vec::new()),
+        };
+        let tables: Vec<u64> = tables.iter().map(|table| table.storage().cu_deviceptr()).collect();
         let mut builder = Builder {
             gpu,
             layout,
@@ -672,6 +704,8 @@ impl Prepared {
             captured: captured.into_iter(),
             conditions: vec![0; layout.slots.len()],
             condition_kernels: conditions,
+            ragged_kernel,
+            tables: tables.into_iter(),
             executable,
             uses: Vec::new(),
         };
@@ -712,7 +746,7 @@ fn bind_all(
                 let bound = known.then(|| layout.bind(kernel, certified, args, rets, scratch));
                 works.push(bound.transpose()?);
             }
-            Action::Copy { .. } | Action::Collective { .. } if known => {
+            Action::Copy { .. } | Action::Collective { .. } | Action::Ragged { .. } if known => {
                 layout.check_apart(&node.accesses)?
             }
             Action::Loop { body, .. } => bind_all(layout, body, given, works)?,
@@ -758,6 +792,9 @@ fn of_device(frame: &Frame, gpu: &Gpu) -> bool {
         Action::Launch { kernel, .. } => kernel.context() == gpu.context(),
         // Not only of its context, but one that shares what keeps its collectives in order.
         Action::Collective { among, .. } => Arc::ptr_eq(among.network(), gpu.network()),
+        Action::Ragged { among, .. } => {
+            among.as_ref().is_none_or(|among| Arc::ptr_eq(among.network(), gpu.network()))
+        }
         Action::Loop { body, .. } => of_device(body, gpu),
         Action::Fill { .. } | Action::Copy { .. } | Action::Count { .. } | Action::Test { .. } => {
             true
@@ -794,6 +831,9 @@ struct Builder<'a> {
     /// CUDA's handle for each slot that is a loop's condition.
     conditions: Vec<sys::CUgraphConditionalHandle>,
     condition_kernels: Option<ConditionKernels>,
+    ragged_kernel: Option<Arc<EntryPoint>>,
+    /// The address of the table of each ragged all-to-all, in the order the builder comes to them.
+    tables: std::vec::IntoIter<u64>,
     executable: Executable,
     /// The nodes of operations that use arguments, those in loops among them.
     uses: Vec<(sys::CUgraphNode, Action)>,
@@ -847,6 +887,42 @@ impl Builder<'_> {
                     ];
                     let function = self.condition_kernels().test.clone();
                     self.launch(graph, &waits, one_thread(function, params))?
+                }
+                Action::Ragged {
+                    operand,
+                    offsets,
+                    kinds,
+                    updates,
+                    per_peer,
+                    row_bytes,
+                    rows,
+                    ..
+                } => {
+                    let at = |slot: usize| Param::U64(self.layout.addresses[slot]);
+                    let table = self.tables.next().expect("every ragged all-to-all has a table");
+                    let params = vec![
+                        at(operand),
+                        at(offsets[0]),
+                        at(offsets[1]),
+                        at(offsets[2]),
+                        Param::U64(table),
+                        Param::U32(kinds),
+                        Param::U32(per_peer),
+                        Param::U64(row_bytes),
+                        Param::U64(rows[0]),
+                        Param::U64(rows[1]),
+                    ];
+                    let function = (self.ragged_kernel.clone()).expect("a step with ragged all-to-alls has its kernel");
+                    // A block of threads for each update.
+                    let work = Work {
+                        function,
+                        grid: [updates, 1, 1],
+                        block: [RAGGED_THREADS, 1, 1],
+                        cluster: [1; 3],
+                        smem_bytes: 0,
+                        params,
+                    };
+                    self.launch(graph, &waits, work)?
                 }
                 Action::Loop {
                     condition, body, ..
@@ -978,4 +1054,110 @@ fn one_thread(function: Arc<EntryPoint>, params: Vec<Param>) -> Work {
         smem_bytes: 0,
         params,
     }
+}
+
+/// The threads of a block of the ragged all-to-all's kernel, each moving sixteen bytes at a time where it can.
+const RAGGED_THREADS: u32 = 256;
+
+/// The received buffer of each ragged all-to-all of `frame` and its loops, with the ranks it is among, in the order
+/// the graph is built.
+fn ragged(frame: &Frame, found: &mut Vec<(usize, Option<Communicator>)>) {
+    for node in &frame.nodes {
+        match &node.action {
+            Action::Ragged { received, among, .. } => found.push((*received, among.clone())),
+            Action::Loop { body, .. } => ragged(body, found),
+            _ => {}
+        }
+    }
+}
+
+/// What tells one process from another, as alike as two can be: its number, and when it first asked.
+fn process() -> [u8; 16] {
+    static PROCESS: std::sync::OnceLock<[u8; 16]> = std::sync::OnceLock::new();
+    *PROCESS.get_or_init(|| {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let since = u64::try_from(since.as_nanos()).unwrap_or(u64::MAX);
+        let mut own = [0; 16];
+        own[..8].copy_from_slice(&u64::from(std::process::id()).to_le_bytes());
+        own[8..].copy_from_slice(&since.to_le_bytes());
+        own
+    })
+}
+
+impl Graph {
+    /// Gives each ragged all-to-all among ranks the received buffer of each, by place, and has this rank's memory
+    /// reachable from the devices that write there. Every rank of the program calls `exchange` here, where any has
+    /// one; all must be of this process, on devices that reach each other's memory.
+    fn find_peers(&self, stream: &mut Stream, exchange: Exchange) -> Result<(), RuntimeError> {
+        let State::Unbuilt(prepared) = &self.state else {
+            return Ok(());
+        };
+        let mut found = Vec::new();
+        ragged(&prepared.frame, &mut found);
+        let among: Vec<(usize, usize, Communicator)> = (found.into_iter().enumerate())
+            .filter_map(|(nth, (received, among))| Some((nth, received, among?)))
+            .collect();
+        if among.is_empty() {
+            return Ok(());
+        }
+        let context = self.gpu.context();
+        let mut mine = process().to_vec();
+        mine.extend(context.cu_device().to_le_bytes());
+        for (_, received, _) in &among {
+            mine.extend(self.layout.addresses[*received].to_le_bytes());
+        }
+        let theirs = all_well(exchange, &mine)?;
+        let word = |bytes: &[u8], at: usize| -> Option<u64> {
+            Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
+        };
+        let mut devices = Vec::new();
+        for (rank, given) in theirs.iter().enumerate() {
+            if given.len() != mine.len() || given[..16] != mine[..16] {
+                let what = format!(
+                    "a ragged all-to-all writes into the memory of the other ranks, and rank {rank} is of another \
+                     process or has others: ranks of several processes need NCCL's symmetric memory"
+                );
+                return Err(RuntimeError::Collective(what));
+            }
+            devices.push(i32::from_le_bytes(given[16..20].try_into().expect("four bytes")));
+        }
+        let ragged = &prepared.ragged.as_ref().expect("a step with ragged all-to-alls has their tables").1;
+        let mut reached = Vec::new();
+        for (place, (nth, _, among)) in among.iter().enumerate() {
+            let at = 20 + 8 * place;
+            let table: Vec<u64> = among.ranks().iter().map(|rank| word(&theirs[*rank], at)).collect::<Option<_>>()
+                .ok_or(RuntimeError::Peer { rank: among.ranks()[0] })?;
+            ragged[*nth].write(stream, &table)?;
+            reached.extend(among.ranks().iter().map(|rank| devices[*rank]));
+        }
+        reached.sort_unstable();
+        reached.dedup();
+        reach(&self.gpu, &reached)
+    }
+}
+
+/// Has the memory of `gpu`'s pool reachable from each of `devices`, which `gpu`'s own device must reach in turn.
+fn reach(gpu: &Gpu, devices: &[sys::CUdevice]) -> Result<(), RuntimeError> {
+    let own = gpu.context().cu_device();
+    gpu.context().bind_to_thread()?;
+    for &device in devices.iter().filter(|device| **device != own) {
+        let mut can = 0;
+        // SAFETY: both are devices of the driver, which writes one integer.
+        unsafe { sys::cuDeviceCanAccessPeer(&mut can, own, device) }.result()?;
+        if can == 0 {
+            let what = format!(
+                "a ragged all-to-all writes into the memory of the other ranks' devices, and device {own} cannot reach \
+                 device {device}'s: devices that are not peers need NCCL's symmetric memory"
+            );
+            return Err(RuntimeError::Collective(what));
+        }
+        // SAFETY: all of a `CUmemAccessDesc`'s bytes zero are one, which is then filled in.
+        let mut access: sys::CUmemAccessDesc = unsafe { std::mem::zeroed() };
+        access.location.type_ = sys::CUmemLocationType_enum_CU_MEM_LOCATION_TYPE_DEVICE;
+        sys::set_mem_location_id(&mut access.location, device);
+        access.flags = sys::CUmemAccess_flags_enum_CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        // SAFETY: the pool is the device's, whose context is current, and the one description outlives the call.
+        unsafe { sys::cuMemPoolSetAccess(gpu.pool().cu_pool(), &access, 1) }.result()?;
+    }
+    Ok(())
 }

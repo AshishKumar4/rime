@@ -146,6 +146,7 @@ fn exchange(what: &Exchange, element: Element, mine: &[u8], size: usize, peer: &
         Kind::ReduceScatter { by, .. } => part(&reduced(*by)),
         Kind::AllToAll { .. } => all.iter().flat_map(|bytes| part(bytes)).collect(),
         Kind::Permute(_) => what.givers(group)[place].map_or_else(|| vec![0; size], |giver| all[giver].to_vec()),
+        Kind::RaggedAllToAll => unreachable!("a ragged all-to-all is not of each operand by itself"),
     };
     assert_eq!(found.len(), size, "{what:?}");
     Ok(found)
@@ -168,6 +169,12 @@ fn steps(compiled: &Compiled, steps_: &[Step], memory: &mut [Vec<u8>], peer: &dy
             Action::Exchange(what, elements) => {
                 let given = |tensor: &usize| compiled.inputs.contains(tensor) || compiled.outputs.contains(tensor);
                 assert!(!reads.iter().chain(writes).any(given), "an exchange of what the caller gives");
+                if what.kind == Kind::RaggedAllToAll {
+                    let of: Vec<&Shape> = reads.iter().map(|tensor| &compiled.tensors[*tensor].shape).collect();
+                    let ins: Vec<&[u8]> = ins.iter().map(|bytes| &bytes[..]).collect();
+                    memory[writes[0]] = eval::ragged(what.group(peer.own()), peer, &of, &ins)?;
+                    continue;
+                }
                 for ((element, mine), to) in elements.iter().zip(&ins).zip(writes) {
                     memory[*to] = exchange(what, *element, mine, memory[*to].len(), peer)?;
                 }

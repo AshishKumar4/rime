@@ -1197,6 +1197,9 @@ impl Builder {
                 }
                 (one == out).then_some(Op::Same)
             }
+            ("custom_call", _, _) if self.text(op, "call_target_name")? == "ragged_all_to_all" => {
+                return self.ragged(op, ins, outs)?.map_or_else(misshapen, Ok);
+            }
             ("custom_call", _, _) => {
                 return Ok(Op::Unknown(format!("{name} to {}", self.text(op, "call_target_name")?)));
             }
@@ -1577,7 +1580,12 @@ impl Builder {
 
     /// Which devices do `op` among each other, in as large groups.
     fn groups(&self, op: OpId, name: &str) -> Result<Vec<Vec<u32>>, Error> {
-        let is_set = |name: &str| match self.attr(op, name).map(|attr| &self.module.attrs[attr]) {
+        self.groups_of(op, name, &|field| self.attr(op, field))
+    }
+
+    /// [`Self::groups`], where `attr` finds the attributes that say: `op`'s own, or those of its configuration.
+    fn groups_of(&self, op: OpId, name: &str, attr: &dyn Fn(&str) -> Option<AttrId>) -> Result<Vec<Vec<u32>>, Error> {
+        let is_set = |name: &str| match attr(name).map(|attr| &self.module.attrs[attr]) {
             Some(Attr::Integer { value, .. }) => *value > 0,
             Some(Attr::Bool(set)) => *set,
             Some(Attr::Unit) => true,
@@ -1588,18 +1596,21 @@ impl Builder {
             // Among replicas, of which there is one.
             return Ok((0..self.partitions).map(|device| vec![device]).collect());
         }
-        if !is_set("use_global_device_ids") && !matches!(name, "all_to_all" | "collective_permute") {
+        if !is_set("use_global_device_ids") && !matches!(name, "all_to_all" | "collective_permute" | "ragged_all_to_all") {
             // Among all devices of these replicas.
             return Ok(all());
         }
-        let groups = match self.value(op, "replica_groups")? {
+        let Some(given) = attr("replica_groups") else {
+            return invalid(format!("stablehlo.{name} has no replica_groups"));
+        };
+        let groups = match &self.module.attrs[given] {
             Attr::Dict(fields) => self.meshes.groups(&self.module, fields)?,
             Attr::Dense(dense) => {
                 let rows = match &self.module.types[dense.ty] {
                     Type::Tensor { dims, .. } => dims.first().copied().flatten().unwrap_or(0) as usize,
                     _ => 0,
                 };
-                let ids = self.integers(op, "replica_groups")?;
+                let ids = self.listed(given).map_or_else(|| self.unfit(op, "replica_groups"), Ok)?;
                 if rows == 0 {
                     return Ok(all());
                 }
@@ -1695,6 +1706,33 @@ impl Builder {
         };
         let fits = !ins.is_empty() && want.as_deref() == Some(outs);
         Ok(fits.then_some(Op::Exchange(Exchange { kind, groups })))
+    }
+
+    /// JAX's `ragged_all_to_all`, a custom call whose operands are the rows that a device sends, the output they land in,
+    /// and the offset in the rows of each update, its rows and its offset in the output; and whose devices its
+    /// configuration says. Each device has as many updates for each of its group.
+    fn ragged(&self, op: OpId, ins: &[Shape], outs: &[Shape]) -> Result<Option<Op>, Error> {
+        let name = "ragged_all_to_all";
+        if self.replicas != 1 {
+            return Ok(Some(Op::Unknown(format!("{name} among replicas"))));
+        }
+        let ([operand, output, offsets @ ..], [result]) = (ins, outs) else {
+            return Ok(None);
+        };
+        let updates = offsets.first().and_then(|first| first.dims.first()).copied().unwrap_or(0);
+        let index = |shape: &Shape| shape.dims == [updates] && shape.element.is_integer();
+        let rows = |shape: &Shape| shape.element == operand.element && shape.dims.get(1..) == operand.dims.get(1..);
+        if offsets.len() != 4 || !offsets.iter().all(index) || operand.dims.is_empty() || !rows(output) || result != output {
+            return Ok(None);
+        }
+        let config = match self.attr(op, "backend_config").map(|attr| &self.module.attrs[attr]) {
+            Some(Attr::Dict(fields)) => fields.clone(),
+            _ => return self.unfit(op, "backend_config"),
+        };
+        let field = |wanted: &str| config.iter().find(|(name, _)| name == wanted).map(|(_, attr)| *attr);
+        let groups = self.groups_of(op, name, &field)?;
+        let count = groups.first().map_or(1, |group| group.len() as u64);
+        Ok((updates > 0 && updates.is_multiple_of(count)).then_some(Op::Exchange(Exchange { kind: Kind::RaggedAllToAll, groups })))
     }
 
     /// Whether `op` is among replicas, and not among the devices of one.
@@ -2062,6 +2100,33 @@ mod tests {
             .filter_map(|node| match &node.op { Op::Composite(found) => Some(&found.attrs), _ => None })
             .collect();
         assert_eq!(composites, [&vec![("k".to_owned(), Setting::Integer(2))]]);
+    }
+
+    /// JAX's `ragged_all_to_all` within `shard_map` is a custom call whose devices its configuration says; its updates
+    /// are as many for each device of a group, or it is no exchange.
+    #[test]
+    fn a_ragged_all_to_all_is_read_as_the_exchange_it_is() {
+        let read = |updates: u64| {
+            let (rows, landing, index) = ("tensor<8x3xf32>", "tensor<6x3xf32>", format!("tensor<{updates}xi32>"));
+            let module = format!(
+                "\"builtin.module\"() ({{
+                   \"func.func\"() <{{sym_name = \"main\", function_type = ({rows}, {landing}, {index}, {index}, {index}, {index}) -> {landing}}}> ({{
+                     ^bb0(%r: {rows}, %o: {landing}, %a: {index}, %b: {index}, %c: {index}, %d: {index}):
+                     %y = \"stablehlo.custom_call\"(%r, %o, %a, %b, %c, %d) <{{api_version = 4 : i32,
+                       backend_config = {{channel_id = 1 : i64, replica_groups = dense<[[0, 1, 2, 3]]> : tensor<1x4xi64>}},
+                       call_target_name = \"ragged_all_to_all\"}}> : ({rows}, {landing}, {index}, {index}, {index}, {index}) -> {landing}
+                     \"func.return\"(%y) : ({landing}) -> ()
+                   }}) : () -> ()
+                 }}) {{mhlo.num_partitions = 4 : i32, mhlo.num_replicas = 1 : i32}} : () -> ()"
+            );
+            Program::read(module.as_bytes())
+        };
+        let program = read(8).expect("a program");
+        let exchanges: Vec<&Exchange> = program.bodies.iter().flat_map(|body| &body.nodes)
+            .filter_map(|node| match &node.op { Op::Exchange(what) => Some(what), _ => None })
+            .collect();
+        assert_eq!(exchanges, [&Exchange { kind: Kind::RaggedAllToAll, groups: vec![vec![0, 1, 2, 3]] }]);
+        assert!(read(6).is_err(), "six updates among four devices");
     }
 
     #[test]

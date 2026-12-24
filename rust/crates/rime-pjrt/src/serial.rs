@@ -433,6 +433,7 @@ variants!(Kind {
     2 => ReduceScatter { by, dim },
     3 => AllToAll { split, concat },
     4 => Permute(pairs),
+    5 => RaggedAllToAll,
 });
 fields!(Split { counts, places });
 fields!(Sharding { devices, dims, replicated });

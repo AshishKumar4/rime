@@ -1,0 +1,164 @@
+// A ragged all-to-all's sending, one block of threads for each of a rank's updates: the rows the update names of the
+// rank's operand are written into the received buffer of the rank it is for, where it says, through that rank's
+// pointer (`Step::ragged_all_to_all`).
+.version 8.0
+.target sm_80
+.address_size 64
+
+// `table` has the received buffer of each rank of the group, in its order; update `i` is for rank `i / per_peer`.
+// Each of `input_offsets`, `send_sizes` and `output_offsets` holds an integer of each update, of the kind two bits of
+// `kinds` say, from bit 0, 2 and 4: 0 for 32 bits with a sign, 1 for 32 without, 2 for 64. Offsets and sizes are in
+// rows of `row_bytes` bytes. An update that reaches past the operand's `operand_rows` rows or the receiver's
+// `received_rows`, or that holds a negative number, moves nothing.
+.visible .entry rime_ragged(
+    .param .u64 operand,
+    .param .u64 input_offsets,
+    .param .u64 send_sizes,
+    .param .u64 output_offsets,
+    .param .u64 table,
+    .param .u32 kinds,
+    .param .u32 per_peer,
+    .param .u64 row_bytes,
+    .param .u64 operand_rows,
+    .param .u64 received_rows
+)
+{
+    .reg .pred %p, %wide, %unsigned;
+    .reg .b32 %i, %kinds, %kind, %per, %peer, %tid, %ntid, %narrow, %x, %y, %z, %w;
+    .reg .b64 %array, %at, %off, %size, %out, %rb, %rows, %end, %src, %dst, %base, %bytes, %k, %step, %align, %t;
+    .reg .b16 %c;
+
+    mov.u32 %i, %ctaid.x;
+    mov.u32 %tid, %tid.x;
+    mov.u32 %ntid, %ntid.x;
+    ld.param.u32 %kinds, [kinds];
+
+    // The update's offset in the operand.
+    ld.param.u64 %array, [input_offsets];
+    cvta.to.global.u64 %array, %array;
+    and.b32 %kind, %kinds, 3;
+    setp.eq.u32 %wide, %kind, 2;
+    setp.eq.u32 %unsigned, %kind, 1;
+    selp.u32 %narrow, 8, 4, %wide;
+    mul.wide.u32 %t, %i, %narrow;
+    add.u64 %at, %array, %t;
+    @%wide ld.global.u64 %off, [%at];
+    @!%wide ld.global.u32 %narrow, [%at];
+    @!%wide cvt.s64.s32 %off, %narrow;
+    @%unsigned cvt.u64.u32 %off, %narrow;
+
+    // Its rows.
+    ld.param.u64 %array, [send_sizes];
+    cvta.to.global.u64 %array, %array;
+    shr.b32 %kind, %kinds, 2;
+    and.b32 %kind, %kind, 3;
+    setp.eq.u32 %wide, %kind, 2;
+    setp.eq.u32 %unsigned, %kind, 1;
+    selp.u32 %narrow, 8, 4, %wide;
+    mul.wide.u32 %t, %i, %narrow;
+    add.u64 %at, %array, %t;
+    @%wide ld.global.u64 %size, [%at];
+    @!%wide ld.global.u32 %narrow, [%at];
+    @!%wide cvt.s64.s32 %size, %narrow;
+    @%unsigned cvt.u64.u32 %size, %narrow;
+
+    // Its offset in the receiver's buffer.
+    ld.param.u64 %array, [output_offsets];
+    cvta.to.global.u64 %array, %array;
+    shr.b32 %kind, %kinds, 4;
+    and.b32 %kind, %kind, 3;
+    setp.eq.u32 %wide, %kind, 2;
+    setp.eq.u32 %unsigned, %kind, 1;
+    selp.u32 %narrow, 8, 4, %wide;
+    mul.wide.u32 %t, %i, %narrow;
+    add.u64 %at, %array, %t;
+    @%wide ld.global.u64 %out, [%at];
+    @!%wide ld.global.u32 %narrow, [%at];
+    @!%wide cvt.s64.s32 %out, %narrow;
+    @%unsigned cvt.u64.u32 %out, %narrow;
+
+    setp.lt.s64 %p, %off, 0;
+    @%p bra DONE;
+    setp.le.s64 %p, %size, 0;
+    @%p bra DONE;
+    setp.lt.s64 %p, %out, 0;
+    @%p bra DONE;
+    ld.param.u64 %rows, [operand_rows];
+    add.u64 %end, %off, %size;
+    setp.gt.u64 %p, %end, %rows;
+    @%p bra DONE;
+    ld.param.u64 %rows, [received_rows];
+    add.u64 %end, %out, %size;
+    setp.gt.u64 %p, %end, %rows;
+    @%p bra DONE;
+
+    // From the operand's rows to the receiver's.
+    ld.param.u32 %per, [per_peer];
+    div.u32 %peer, %i, %per;
+    ld.param.u64 %array, [table];
+    cvta.to.global.u64 %array, %array;
+    mul.wide.u32 %t, %peer, 8;
+    add.u64 %at, %array, %t;
+    ld.global.u64 %base, [%at];
+    ld.param.u64 %rb, [row_bytes];
+    mul.lo.u64 %bytes, %size, %rb;
+    ld.param.u64 %src, [operand];
+    mad.lo.u64 %src, %off, %rb, %src;
+    mad.lo.u64 %dst, %out, %rb, %base;
+    cvta.to.global.u64 %src, %src;
+    cvta.to.global.u64 %dst, %dst;
+    or.b64 %align, %src, %dst;
+    or.b64 %align, %align, %bytes;
+
+    // Sixteen bytes at a time where all of it is so aligned, else four, else one.
+    and.b64 %t, %align, 15;
+    setp.ne.u64 %p, %t, 0;
+    @%p bra WORDS;
+    cvt.u64.u32 %k, %tid;
+    shl.b64 %k, %k, 4;
+    cvt.u64.u32 %step, %ntid;
+    shl.b64 %step, %step, 4;
+VECTORS:
+    setp.ge.u64 %p, %k, %bytes;
+    @%p bra DONE;
+    add.u64 %at, %src, %k;
+    ld.global.v4.u32 {%x, %y, %z, %w}, [%at];
+    add.u64 %at, %dst, %k;
+    st.global.v4.u32 [%at], {%x, %y, %z, %w};
+    add.u64 %k, %k, %step;
+    bra VECTORS;
+
+WORDS:
+    and.b64 %t, %align, 3;
+    setp.ne.u64 %p, %t, 0;
+    @%p bra BYTES;
+    cvt.u64.u32 %k, %tid;
+    shl.b64 %k, %k, 2;
+    cvt.u64.u32 %step, %ntid;
+    shl.b64 %step, %step, 2;
+WORD:
+    setp.ge.u64 %p, %k, %bytes;
+    @%p bra DONE;
+    add.u64 %at, %src, %k;
+    ld.global.u32 %x, [%at];
+    add.u64 %at, %dst, %k;
+    st.global.u32 [%at], %x;
+    add.u64 %k, %k, %step;
+    bra WORD;
+
+BYTES:
+    cvt.u64.u32 %k, %tid;
+    cvt.u64.u32 %step, %ntid;
+BYTE:
+    setp.ge.u64 %p, %k, %bytes;
+    @%p bra DONE;
+    add.u64 %at, %src, %k;
+    ld.global.u8 %c, [%at];
+    add.u64 %at, %dst, %k;
+    st.global.u8 [%at], %c;
+    add.u64 %k, %k, %step;
+    bra BYTE;
+
+DONE:
+    ret;
+}

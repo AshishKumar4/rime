@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rime_graph::{Access, AccessKind, Kind};
+use rime_graph::{Access, AccessKind, Kind, Reduction};
 use rime_ptx::codegen::abi::CertifiedLaunch;
 use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 
@@ -141,6 +141,39 @@ pub(crate) enum Action {
         condition: usize,
         flag: usize,
     },
+    /// Writes the rows of each update of `operand` into the received buffer of the rank it is for: see
+    /// [`Step::ragged_all_to_all`] and `ragged.ptx`, whose parameters these are but for the buffers' addresses.
+    Ragged {
+        operand: usize,
+        /// Its updates' offsets in it, their sizes, and their offsets in the buffers they are written into.
+        offsets: [usize; 3],
+        /// The kind of integer of each of those, two bits each.
+        kinds: u32,
+        updates: u32,
+        per_peer: u32,
+        row_bytes: u64,
+        /// Those of the operand, and of a received buffer.
+        rows: [u64; 2],
+        /// This rank's received buffer. The others' are where `Graph::compile` finds them.
+        received: usize,
+        /// Where `None`, this rank alone, whose buffer is the only one.
+        among: Option<Communicator>,
+    },
+}
+
+/// The tensors of a ragged all-to-all: see [`Step::ragged_all_to_all`].
+#[derive(Clone, Copy, Debug)]
+pub struct Ragged {
+    /// The rows this rank sends.
+    pub operand: Value,
+    /// What its result is where no rows land.
+    pub output: Value,
+    /// For each update, where its rows start in the operand, how many there are, and where they start in the
+    /// result of the rank it is for: as many integers each, `S32`, `U32`, `S64` or `U64`.
+    pub offsets: [Value; 3],
+    pub result: Value,
+    /// The bytes of one row of the operand, the output and the result.
+    pub row_bytes: u64,
 }
 
 /// How long a loop goes on.
@@ -478,7 +511,7 @@ impl Step {
             let what = "a permutation says who gets from whom: see `Step::permute`";
             return Err(RuntimeError::Collective(what.into()));
         }
-        self.exchange(among, kind, Vec::new(), pairs)
+        self.exchange(among, kind, Vec::new(), pairs, Vec::new())
     }
 
     /// Has each rank of `among` get a tensor of another: the one at place `i` gets what the one at place `from[i]` has,
@@ -501,7 +534,7 @@ impl Step {
             return Err(RuntimeError::Collective(what));
         }
         let places = from.iter().map(|from| from.unwrap_or(ranks)).collect();
-        self.exchange(among, Kind::Permute(0), places, pairs)?;
+        self.exchange(among, Kind::Permute(0), places, pairs, Vec::new())?;
         if from[among.own()].is_none() {
             for &(_, to) in pairs {
                 self.zero(to)?;
@@ -510,12 +543,14 @@ impl Step {
         Ok(())
     }
 
+    /// Adds a collective, which also waits for the operations before it that have the accesses `after`.
     fn exchange(
         &mut self,
         among: &Communicator,
         kind: Kind,
         from: Vec<usize>,
         pairs: &[(Value, Value)],
+        after: Vec<Access>,
     ) -> Result<(), RuntimeError> {
         if pairs.is_empty() {
             return Ok(());
@@ -570,6 +605,7 @@ impl Step {
             }
         };
         accesses.push(write(network));
+        accesses.extend(after);
         let among = among.clone();
         self.push(
             accesses,
@@ -580,6 +616,78 @@ impl Step {
                 pairs: exchanged,
             },
         );
+        Ok(())
+    }
+
+    /// Has each rank of `among` (this one alone where `None`) send rows of its operand to the ranks they are for, as
+    /// StableHLO's `ragged_all_to_all` does. Of `p` ranks, each has `n` updates for each, `p * n` of each of the three
+    /// `offsets`; update `i` is for the rank at place `i / n` of `among`, whose result gets the update's `send_sizes[i]`
+    /// rows from `input_offsets[i]` of the operand at row `output_offsets[i]`. Its result is `output` where no rows land.
+    /// An update that would reach past the operand or the result, or that has a negative number, moves nothing.
+    ///
+    /// Each rank's device writes the rows into the memory of the others', which it must reach, as GPUs of one machine
+    /// on NVLink or PCI Express do: [`Graph::compile`](crate::Gpu::compile_among) finds where each rank's is, and is
+    /// refused where a device cannot reach another's. Collectives among the ranks before and after the writes keep a
+    /// rank's result from being written before it is ready, and from being read before all have written it. All ranks
+    /// must run it, on tensors of the same sizes, none of which is an argument.
+    pub fn ragged_all_to_all(&mut self, among: Option<&Communicator>, ragged: Ragged) -> Result<(), RuntimeError> {
+        let Ragged { operand, output, offsets, result, row_bytes } = ragged;
+        let (contracts, slots) = self.operands(&[operand, output, offsets[0], offsets[1], offsets[2], result])?;
+        if slots.iter().any(|slot| self.is_argument(*slot)) {
+            return Err(RuntimeError::ArgumentIn("a tensor of a ragged all-to-all"));
+        }
+        let ranks = among.map_or(1, |among| among.ranks().len() as u64);
+        let bytes = |nth: usize| contracts[nth].checked_byte_len().unwrap_or(0);
+        let kind = |contract: &BufferContract| match contract.dtype {
+            BufferDType::S32 => Some(0),
+            BufferDType::U32 => Some(1),
+            BufferDType::S64 | BufferDType::U64 => Some(2),
+            _ => None,
+        };
+        let kinds: Option<Vec<u32>> = contracts[2..5].iter().map(kind).collect();
+        let counts: Vec<Option<u64>> = contracts[2..5].iter().map(BufferContract::checked_numel).collect();
+        let updates = counts[0].filter(|count| counts.iter().all(|other| *other == Some(*count)));
+        let fits = row_bytes > 0 && bytes(0).is_multiple_of(row_bytes) && bytes(1) == bytes(5)
+            && bytes(1).is_multiple_of(row_bytes);
+        let (Some(kinds), Some(updates), true) = (kinds, updates.filter(|n| *n > 0 && n.is_multiple_of(ranks)), fits) else {
+            let what = format!("a ragged all-to-all among {ranks} ranks of these tensors, rows of {row_bytes} bytes: {contracts:?}");
+            return Err(RuntimeError::Collective(what));
+        };
+        let updates = u32::try_from(updates).ok().filter(|n| i32::try_from(*n).is_ok());
+        let Some(updates) = updates else {
+            return Err(RuntimeError::Collective(format!("{} updates of a ragged all-to-all, one block each", counts[0].unwrap_or(0))));
+        };
+        let received = self.place(bytes(5));
+        self.push(vec![read(slots[1]), write(received)], Action::Copy { from: slots[1], to: received });
+        // A word of each rank, which the collectives around the writes add up: what they move is the order they keep.
+        let token = match among {
+            Some(among) => {
+                let token = self.workspace(BufferDType::U32, &[1])?;
+                self.zero(token)?;
+                self.exchange(among, Kind::AllReduce(Reduction::Sum), Vec::new(), &[(token, token)], vec![read(received)])?;
+                Some((among, token))
+            }
+            None => None,
+        };
+        let mut accesses = vec![read(slots[0]), read(slots[2]), read(slots[3]), read(slots[4]), update(received)];
+        accesses.extend(token.map(|(_, token)| read(token.slot)));
+        self.push(accesses, Action::Ragged {
+            operand: slots[0],
+            offsets: [slots[2], slots[3], slots[4]],
+            kinds: kinds[0] | kinds[1] << 2 | kinds[2] << 4,
+            updates,
+            per_peer: updates / ranks as u32,
+            row_bytes,
+            rows: [bytes(0) / row_bytes, bytes(1) / row_bytes],
+            received,
+            among: among.cloned(),
+        });
+        let mut accesses = vec![read(received), write(slots[5])];
+        if let Some((among, token)) = token {
+            self.exchange(among, Kind::AllReduce(Reduction::Sum), Vec::new(), &[(token, token)], Vec::new())?;
+            accesses.push(read(token.slot));
+        }
+        self.push(accesses, Action::Copy { from: received, to: slots[5] });
         Ok(())
     }
 

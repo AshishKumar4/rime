@@ -18,6 +18,8 @@ use rime_ptx::codegen::rows::{
 use rime_ptx::ptxas::assemble_ptx;
 use rime_runtime::{Gpu, Kernel};
 
+pub mod ranks;
+
 /// A GEMM long enough in `K` that its blocks each add part of the sum into a zeroed result.
 pub const SPLIT_K: [u64; 3] = [128, 128, 1024];
 /// A GEMM tall enough that its blocks launch in clusters of two.

@@ -18,7 +18,7 @@ use rime_pjrt::program::Binary;
 use rime_pjrt::{Backend, Element, Error};
 use rime_runtime::cuda_core::{Context, DriverError, sys};
 use rime_runtime::{BufferContract, BufferDType, Gpu, Graph, RuntimeError, Scalar, Step, Stream, Tensor};
-use rime_runtime::{Collective, Communicator, CommunicatorId, Kernel as LoadedKernel, Reduction, Value};
+use rime_runtime::{Collective, Communicator, CommunicatorId, Kernel as LoadedKernel, Ragged, Reduction, Value};
 use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
 /// The PTX that every driver takes which `rime-runtime` runs on, those of CUDA 13.
@@ -435,6 +435,9 @@ impl Writer<'_> {
                 }
                 Action::Zero => writes.iter().try_for_each(|to| step.zero(*to))?,
                 Action::Launch(kernel) => self.launch(step, kernel, operation, values)?,
+                Action::Exchange(what, elements) if what.kind == Kind::RaggedAllToAll => {
+                    self.ragged(step, what, operation, elements, values)?;
+                }
                 Action::Exchange(what, elements) => {
                     let pairs = elements.iter().zip(operation.reads.iter().zip(&operation.writes));
                     let pairs = pairs.filter_map(|(of, (from, to))| Some((*of, [(*from, values[*from]?), (*to, values[*to]?)])));
@@ -492,6 +495,37 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// Adds a ragged all-to-all of `operation`'s rows into its result: its operands are the rows, the output where none
+    /// land, and the offsets and sizes of the updates, of the `elements` each is of.
+    fn ragged(
+        &self,
+        step: &mut Step,
+        what: &Exchange,
+        operation: &Operation,
+        elements: &[Element],
+        values: &[Option<Value>],
+    ) -> Result<(), RuntimeError> {
+        let (&[operand, output, starts, sizes, lands], &[result]) = (&operation.reads[..], &operation.writes[..]) else {
+            return Err(RuntimeError::Collective(format!("a ragged all-to-all of {operation:?}")));
+        };
+        // Of no bytes, it is nothing; of rows of no bytes, it is its output, which no device sends rows into.
+        let (Some(output), Some(result)) = (values[output], values[result]) else {
+            return Ok(());
+        };
+        let Some(rows) = values[operand] else {
+            return step.copy(output, result);
+        };
+        let shape = &self.tensors[operand].shape;
+        let row_bytes = shape.dims[1..].iter().product::<u64>() * shape.element.bytes() as u64;
+        let offsets = |tensor: usize, element: Element| -> Result<Value, RuntimeError> {
+            let given = values[tensor].ok_or_else(|| RuntimeError::Collective("a ragged all-to-all of no updates".into()))?;
+            step.view(given, dtype(element)?, &[self.tensors[tensor].shape.dims[0]])
+        };
+        let offsets = [offsets(starts, elements[2])?, offsets(sizes, elements[3])?, offsets(lands, elements[4])?];
+        let among = self.joined.get(what.group(self.own));
+        step.ragged_all_to_all(among, Ragged { operand: rows, output, offsets, result, row_bytes })
+    }
+
     /// Adds an exchange of tensors, each given by its number and value beside the one that it becomes, and by what both are
     /// of.
     fn exchange(
@@ -506,6 +540,9 @@ impl Writer<'_> {
             Kind::AllGather { .. } => Some(Collective::AllGather),
             Kind::AllToAll { .. } => Some(Collective::AllToAll),
             Kind::Permute(_) => None,
+            Kind::RaggedAllToAll => {
+                return Err(RuntimeError::Collective("a ragged all-to-all is not of each tensor by itself".into()));
+            }
         };
         let reduces = matches!(what.kind, Kind::AllReduce(_) | Kind::ReduceScatter { .. });
         let mut seen = Vec::with_capacity(pairs.len());
