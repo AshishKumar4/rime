@@ -1311,7 +1311,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
             if forked {
                 emit_fork_entry(body, spec, "%r_kidx");
                 body.push("@!%p_enter bra L_CHUNK_KEPT;".into());
-                body.push("setp.ne.s32 %p_reset, %r_fload, 0;".into());
+                body.push("setp.ne.u32 %p_reset, %r_fload, 0;".into());
                 body.push("@!%p_reset bra L_SLOT_TAKEN;".into());
                 emit_slot_block(body, spec, (hv, dk, dv), "%r_fload", slot_tables, "%rd_voff4");
                 body.push("L_SLOT_TAKEN:".into());
@@ -1322,7 +1322,8 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
             emit_each_element(body, dk_pad, bv, THREADS, "HR", |body| {
                 body.push("mov.f32 %f_tmp, 0f00000000;".into());
                 if forked {
-                    body.push(format!("setp.lt.and.u32 %p_in, %r_lr, {dk}, %p_reset;"));
+                    body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
+                    body.push("and.pred %p_in, %p_in, %p_reset;".into());
                     emit_slot_element(body, dv);
                     body.push("@%p_in ld.global.f32 %f_tmp, [%rd_ptr];".into());
                 }
@@ -1517,7 +1518,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         if held > 0 {
             // 5. A storing document's last chunk leaves its final in its held slot (`%r_fstore`, read at the chunk's
             //    start), which a later document of the row enters.
-            body.push("setp.ne.s32 %p_left, %r_fstore, 0;".into());
+            body.push("setp.ne.u32 %p_left, %r_fstore, 0;".into());
             body.push("@!%p_left bra L_SLOT_LEFT;".into());
             body.push(format!("add.u32 %r_fheld, %r_fstore, {given};"));
             emit_slot_block(body, spec, (hv, dk, dv), "%r_fheld", slot_tables, "%rd_voff4");

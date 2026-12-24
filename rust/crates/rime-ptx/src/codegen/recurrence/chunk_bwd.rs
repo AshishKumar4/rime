@@ -1164,7 +1164,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         if held > 0 {
             // A storing document's last chunk: its final's gradient the held slot's, every later document entering
             // it walked already.
-            body.push("setp.ne.s32 %p_left, %r_fstore, 0;".into());
+            body.push("setp.ne.u32 %p_left, %r_fstore, 0;".into());
             body.push("@!%p_left bra L_HELD_TAKEN;".into());
             body.push(format!("add.u32 %r_fheld, %r_fstore, {given};"));
             emit_slot_block(body, spec, (hv, dk, dv), "%r_fheld", slot_tables, "%rd_voff_f32");
@@ -1632,7 +1632,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             // chunk), and the state before it, another document's, none (`%r_fload`, `%p_enter`: the entry the
             // chunk's start read).
             body.push("@!%p_enter bra L_CHUNK_SKIP;".into());
-            body.push("setp.ne.s32 %p_reset, %r_fload, 0;".into());
+            body.push("setp.ne.u32 %p_reset, %r_fload, 0;".into());
             body.push("@!%p_reset bra L_SLOT_FOUND;".into());
             emit_slot_block(body, spec, (hv, dk, dv), "%r_fload", slot_tables, "%rd_voff_f32");
             body.push("L_SLOT_FOUND:".into());
