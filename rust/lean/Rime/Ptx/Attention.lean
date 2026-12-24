@@ -725,7 +725,7 @@ def AttentionPlanOk (p : codegen.attention.plan.AttentionLaunchPlan)
     (if deltaOfOutput true req.makes then outputDeltaSmem req.dtype p.block_q.val p.block_kv.val p.value_dim.val ≤ p.smem_bytes.val
      else
       prefillSmemBytesMin facts.family true req.dtype p.block_q.val p.block_kv.val p.head_dim.val p.value_dim.val
-        p.block_kv.val p.stages.val req.staged_key_bytes.val req.values_in_key req.makes.query_grads
+        p.block_kv.val p.stages.val req.staged_key_bytes.val req.makes.query_grads
         (ownsProbTile facts.family p.block_kv.val p.head_dim.val p.value_dim.val req.makes.key_grads req.keeps_probabilities)
         ≤ p.smem_bytes.val) ∧
     (facts.family = .BlackwellTcgen05Tmem →
@@ -1528,8 +1528,8 @@ private theorem blackwell_rows_hold_spec (rows : Std.U32) (is_bwd uses_cta_group
 theorem valueParts_pos (is_bwd : Bool) (dv : Nat) : 0 < valueParts is_bwd dv := by
   unfold valueParts
   by_cases h : is_bwd = true ∨ dv ≤ 256
-  · rw [if_pos h]; omega
-  · rw [if_neg h]
+  · rw [ite_eq_left h]; omega
+  · rw [ite_eq_right h]
     have h256 : 256 < dv := by
       rcases Nat.lt_or_ge 256 dv with h' | h'
       · exact h'
@@ -1622,11 +1622,11 @@ private theorem values_share_keys_spec (is_bwd values_in_key : Bool)
     · simp [valuesShareKeys]
     · simp only [Bool.false_eq_true, ↓reduceIte]
       by_cases hs : staged = 0#u32
-      · rw [if_pos hs]
+      · rw [ite_eq_left hs]
         by_cases hc : cta_div = 1#u32
-        · rw [if_pos hc]
+        · rw [ite_eq_left hc]
           by_cases hp : pv_k = block_kv
-          · rw [if_pos hp]
+          · rw [ite_eq_left hp]
             have hs' : staged.val = 0 := by scalar_tac
             have hc' : cta_div.val = 1 := by scalar_tac
             have hp' : pv_k.val = block_kv.val := by rw [hp]
@@ -1637,16 +1637,20 @@ private theorem values_share_keys_spec (is_bwd values_in_key : Bool)
             · have hm : part_bytes.val % 128 = 0 := by simpa [core.num.U32.is_multiple_of] using hb
               simp only [↓reduceIte]
               step as ⟨b1, hb1⟩
-              rw [hb1]
-              simp [valuesShareKeys, hs', hc', hp', hm]
+              have hv : (b1 = true) ↔ value_bytes.val % 128 = 0 := by rw [hb1]
+              cases b1
+              · have hvm : ¬ value_bytes.val % 128 = 0 := fun h => absurd (hv.mpr h) (by decide)
+                simp [valuesShareKeys, hs', hc', hp', hm, hvm]
+              · have hvm : value_bytes.val % 128 = 0 := hv.mp rfl
+                simp [valuesShareKeys, hs', hc', hp', hm, hvm]
           · have hp' : pv_k.val ≠ block_kv.val := fun h => hp (by scalar_tac)
-            rw [if_neg hp]
+            rw [ite_eq_right hp]
             simp [valuesShareKeys, hp']
         · have hc' : cta_div.val ≠ 1 := by scalar_tac
-          rw [if_neg hc]
+          rw [ite_eq_right hc]
           simp [valuesShareKeys, hc']
       · have hs' : staged.val ≠ 0 := by scalar_tac
-        rw [if_neg hs]
+        rw [ite_eq_right hs]
         simp [valuesShareKeys, hs']
   · simp [valuesShareKeys]
 
@@ -2014,7 +2018,7 @@ private theorem compute_prefill_smem_for_cfg_spec
                     have hv6_eq : v6.val = alignUp1024 v5.val := alignUp1024_eq_of_bounds h6a h6b h6c
                     have hkv_eq :
                         v6.val = alignUp1024 (tileBytesNat cfg.dtype (local_kv.val * cfg.head_dim.val) +
-                                              tileBytesNat cfg.dtype (prefillPvK cfg.family false cfg.dtype cfg.block_kv.val * cfg.value_dim.val)) := by
+                                              tileBytesNat cfg.dtype (prefillPvK cfg.family false cfg.dtype cfg.block_kv.val * local_dv.val)) := by
                       rw [hv6_eq, hv5, ho2, ho4]
                     -- The sets of tiles, then each stage's area of the bytes its keys land in.
                     step as ⟨sets, hsets⟩
@@ -2051,7 +2055,7 @@ private theorem compute_prefill_smem_for_cfg_spec
                               have htiles :
                                   v8.val = keyTileSets cfg.family cfg.stages.val cfg.staged_key_bytes.val *
                                     alignUp1024 (tileBytesNat cfg.dtype (local_kv.val * cfg.head_dim.val) +
-                                      tileBytesNat cfg.dtype (prefillPvK cfg.family false cfg.dtype cfg.block_kv.val * cfg.value_dim.val)) := by
+                                      tileBytesNat cfg.dtype (prefillPvK cfg.family false cfg.dtype cfg.block_kv.val * local_dv.val)) := by
                                 rw [hv8, hkv_eq, hsets, Nat.mul_comm (alignUp1024 _)]
                               have hstaged :
                                   vt.val = codeAreas cfg.family cfg.stages.val * alignUp1024 (local_kv.val * cfg.staged_key_bytes.val) := by
