@@ -526,16 +526,22 @@ fn plan_attention_decode(
 
 /// Whether a decode call (`DecodeDirect`, `DecodeSplitKv` or the `DecodeMerge` after one) runs on the prefill forward
 /// over a cache (`plan_decode_forward`): where tensor cores take its type and heads (`tensor_cores_take_decode`) and a
-/// tile of the forward fits the target, the one asked for (`requested_block_kv`, which the forward takes or refuses) or
-/// one `decode_tile_fits` finds. The vector kernels (`plan_attention_decode`) take the rest: fp32, and heads whose queries
-/// leave no tile of keys room beside them (MLA's on 99 KiB of shared memory).
+/// tile of the forward fits the target (`decode_tile_fits`, of the keys asked for where `requested_block_kv` asks). The
+/// vector kernels (`plan_attention_decode`), which take the keys asked for alike, take the rest: fp32, and heads whose
+/// queries leave no tile of keys room beside them (MLA's on 99 KiB of shared memory).
 pub fn decode_runs_on_forward(req: AttentionPlanRequest, facts: NvidiaTargetFacts, gqa_ratio: u32) -> bool {
-    tensor_cores_take_decode(facts.family, req.dtype, req.head_dim, req.value_dim)
-        && (req.requested_block_kv > 0 || decode_tile_fits(req, facts, gqa_ratio))
+    // Of the heads as wide as the forward's tiles (`tiled_request`), none where they tile on no tensor core.
+    match tiled_request(req) {
+        Ok(tiled) => {
+            tensor_cores_take_decode(facts.family, tiled.dtype, tiled.head_dim, tiled.value_dim)
+                && decode_tile_fits(tiled, facts, gqa_ratio)
+        }
+        Err(_) => false,
+    }
 }
 
-/// Whether some tile of the forward a decode runs on fits the target: `pick_decode_key_tile`'s, of the rows and packed
-/// heads `plan_decode_forward` takes.
+/// Whether some tile of the forward a decode runs on fits the target: `pick_decode_key_tile`'s (of the keys asked for
+/// where the call asks), of the rows and packed heads `plan_decode_forward` takes.
 fn decode_tile_fits(req: AttentionPlanRequest, facts: NvidiaTargetFacts, gqa_ratio: u32) -> bool {
     let rows = decode_tile_rows(req, facts.family, gqa_ratio);
     let packed = decode_packed_heads(gqa_ratio, rows);
@@ -2163,11 +2169,13 @@ pub fn derive_attention_plan(
     facts: NvidiaTargetFacts,
 ) -> Result<AttentionLaunchPlan, AttentionPlanError> {
     let gqa_ratio = check_attention_request(req, facts)?;
+    // The tensor cores' plans take the heads as wide as their tiles; the vector decode, as they are.
+    let tiled = tiled_request(req);
     let on_forward = decode_runs_on_forward(req, facts, gqa_ratio);
     match req.kind {
         AttentionScheduleKind::DecodeSplitKv | AttentionScheduleKind::DecodeDirect => {
             if on_forward {
-                plan_decode_forward(req, facts, gqa_ratio)
+                plan_decode_forward(tiled?, facts, gqa_ratio)
             } else {
                 plan_attention_decode(req, facts, gqa_ratio)
             }
@@ -2175,7 +2183,7 @@ pub fn derive_attention_plan(
         // The merge of the parts the split it follows plans: on the forward, of their count alone.
         AttentionScheduleKind::DecodeMerge => {
             if on_forward {
-                let split = AttentionPlanRequest { kind: AttentionScheduleKind::DecodeSplitKv, has_sinks: false, ..req };
+                let split = AttentionPlanRequest { kind: AttentionScheduleKind::DecodeSplitKv, has_sinks: false, ..tiled? };
                 let parts = plan_decode_forward(split, facts, gqa_ratio)?;
                 plan_decode_merge(req, facts, gqa_ratio, parts.kv_splits)
             } else {
@@ -2186,7 +2194,28 @@ pub fn derive_attention_plan(
             plan_attention_qsa(req, facts, gqa_ratio)
         }
         AttentionScheduleKind::PrefillForward | AttentionScheduleKind::PrefillBackward => {
-            plan_attention_prefill(req, facts, gqa_ratio)
+            plan_attention_prefill(tiled?, facts, gqa_ratio)
         }
+    }
+}
+
+/// The columns a tile holds of a head `width` wide in `dtype` (`AttentionCodegenSpec::head_cols`): whole steps of the
+/// products' `K`, 16 of a 16-bit type and 32 of an 8-bit one, the columns past the head zeros that its loads fill;
+/// `None` past `u32`.
+pub fn checked_tile_cols(dtype: MmaDType, width: u32) -> Option<u32> {
+    checked_align_up(width, if dtype.element_bits() == 8 { 32 } else { 16 })
+}
+
+/// The request a tensor-core plan takes of `req`: its heads as wide as their tiles (`checked_tile_cols`), whose columns
+/// past a head its loads fill with zeros 16 bytes at a time, so that a head tiles where it is a whole number of 16-byte
+/// granules.
+fn tiled_request(req: AttentionPlanRequest) -> Result<AttentionPlanRequest, AttentionPlanError> {
+    let granule = 128 / req.dtype.element_bits();
+    if !req.head_dim.is_multiple_of(granule) || !req.value_dim.is_multiple_of(granule) {
+        return Err(AttentionPlanError::TileUnsupportedOnFamily);
+    }
+    match (checked_tile_cols(req.dtype, req.head_dim), checked_tile_cols(req.dtype, req.value_dim)) {
+        (Some(head_dim), Some(value_dim)) => Ok(AttentionPlanRequest { head_dim, value_dim, ..req }),
+        _ => Err(AttentionPlanError::InvalidDimensions),
     }
 }
