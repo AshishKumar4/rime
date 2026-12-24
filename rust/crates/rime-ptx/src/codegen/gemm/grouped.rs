@@ -1424,7 +1424,7 @@ fn build_gmm_hopper(
                 "%r_sbase", "%r_bbase", "%r_kcoord", "%r_koff", "%r_off", "%r_lr", "%r_lc",
                 "%r_src_row", "%r_dst", "%r_remk", "%r_da", "%r_db", "%r_twg", "%r_w4", "%r_ln",
                 "%r_grp", "%r_lquad", "%r_pr", "%r_gr0", "%r_gr1", "%r_gc0", "%r_gcol", "%r_cvt",
-                "%r_ps0", "%r_ps1", "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5",
+                "%r_ps0", "%r_ps1", "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5", "%r_ps6",
             ],
         ),
         PtxRegDecl::named(
@@ -2481,7 +2481,7 @@ fn build_gmm_mma_sync(
                 "%r_swz_r", "%r_ln", "%r_grp", "%r_lquad", "%r_pr", "%r_a_lane_hi", "%r_rbase",
                 "%r_cbase_tile", "%r_cbase", "%r_gr0", "%r_gr1", "%r_gcol", "%r_cvt", "%r_kblks",
                 "%r_kblk", "%r_sb_acc", "%r_sb_k", "%r_sb_u", "%r_tmp", "%r_ps0", "%r_ps1",
-                "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5",
+                "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5", "%r_ps6",
             ],
         ),
         PtxRegDecl::named(
@@ -3045,7 +3045,7 @@ fn build_gmm_weight_only_mxfp8(
                 "%r_lr", "%r_lc", "%r_src_row", "%r_dst", "%r_remk", "%r_aaddr", "%r_baddr",
                 "%r_brow", "%r_wb", "%r_nsgn", "%r_nexp", "%r_nman", "%r_nbits", "%r_tmp",
                 "%r_gr0", "%r_gr1", "%r_cbase", "%r_gcol", "%r_cvt", "%r_ps0", "%r_ps1",
-                "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5",
+                "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5", "%r_ps6",
             ],
         ),
         PtxRegDecl::named(

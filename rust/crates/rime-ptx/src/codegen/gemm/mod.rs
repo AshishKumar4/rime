@@ -7447,6 +7447,129 @@ mod tests {
     }
 
     #[test]
+    fn a_grouped_gemms_element_program_runs_at_a_zero_sum_on_rows_past_its_groups_behavioral_ptx_eval() {
+        use crate::codegen::abi::GridDimRule;
+        use crate::codegen::hooks::{Binary, Builder, Dtype, Index, Unary};
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, read_f32s, run_ptx_grid,
+        };
+
+        // silu(acc + bias[g, col]) and the biased sum (bf16, a further output) over groups covering rows 2..20 of
+        // 24: the rows before them the program at a zero sum with the first group's bias, those past them with
+        // the last's, as the product's rows then the program over them read it, on Ada's mma.sync stages,
+        // Hopper's consumer and Blackwell's tcgen05 ring.
+        let mut b = Builder::new(1);
+        let acc = b.lane(0).unwrap();
+        let bias = b.side(Dtype::F32, Index { group: true, ..Index::COL }).unwrap();
+        let sum = b.binary(Binary::Add, acc, bias).unwrap();
+        let act = b.unary(Unary::Silu, sum).unwrap();
+        b.output(act, Dtype::F32).unwrap();
+        b.output(sum, Dtype::Bf16).unwrap();
+        let program = b.finish().unwrap();
+
+        let base = base_stage4_req();
+        let (m_out, n, k, groups) = (24u32, 16u32, 64u32, 2u32);
+        let bounds = [2usize, 10, 20];
+        let a: Vec<f32> = (0..(m_out * k) as usize)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 3 + 1) % 7) as f32 - 3.0) * 0.25)))
+            .collect();
+        let w: Vec<f32> = (0..(groups * n * k) as usize)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 2) % 9) as f32 - 4.0) * 0.25)))
+            .collect();
+        let bias: Vec<f32> = (0..(groups * n) as usize).map(|i| (i as f32) * 0.125 - 1.0).collect();
+        for target_sm in [TargetSm::Sm89, TargetSm::Sm90a, TargetSm::Sm100a] {
+            let mut facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+            facts.multiprocessors = 2;
+            let kernel = emit_grouped_gmm_ptx_called(
+                GroupedGemmSpec {
+                    target_sm,
+                    req: GemmPlanRequest {
+                        kind: GemmKernelKind::GroupedGmm,
+                        output_dtype: GemmOutputDType::F32,
+                        epilogue: GemmEpilogue::Plain,
+                        m: m_out,
+                        n,
+                        k,
+                        groups,
+                        uses_pdl: false,
+                        accurate: true,
+                        ..base
+                    },
+                    b_kn: false,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                facts,
+                GroupedCall { hooks: Hooks { epilogue: Some(&program), ..Hooks::default() }, ..GroupedCall::default() },
+            )
+            .unwrap();
+            let grid_x = match kernel.formal_abi.grid_rules[0] {
+                GridDimRule::Fixed(count) => count,
+                _ => 1,
+            };
+            let offsets: Vec<u8> = bounds.iter().flat_map(|v| (*v as u32).to_le_bytes()).collect();
+            let mut params = vec![
+                ("p_a", ParamVal::Buf(0)),
+                ("p_w", ParamVal::Buf(1)),
+                ("p_offsets", ParamVal::Buf(2)),
+                ("p_out", ParamVal::Buf(3)),
+                ("p_groups", ParamVal::U32(groups)),
+                ("p_n", ParamVal::U32(n)),
+                ("p_k", ParamVal::U32(k)),
+                ("p_m_src", ParamVal::U32(m_out)),
+                ("p_m_out", ParamVal::U32(m_out)),
+                ("p_hook_s0", ParamVal::Buf(4)),
+                ("p_hook_o1", ParamVal::Buf(5)),
+            ];
+            // A TMA load's map by its rank: A's rows `[M, K]`, the matrices `[G, N, K]`.
+            for expected in &kernel.formal_abi.tma_expectations {
+                let (cols, rows) = (expected.box_dim[0], expected.box_dim[1]);
+                params.push(if expected.rank == 2 {
+                    ("tmap_a", ParamVal::Tma2d { buf: 0, rows: m_out, cols: k, box_rows: rows, box_cols: cols, elem_bytes: 2 })
+                } else {
+                    ("tmap_w", ParamVal::Tma3d { buf: 1, batches: groups, rows: n, cols: k, box_rows: rows, box_cols: cols, elem_bytes: 2 })
+                });
+            }
+            let res = run_ptx_grid(
+                &kernel.ptx_text,
+                [grid_x, 1],
+                kernel.threads_per_block,
+                kernel.smem_bytes,
+                &params,
+                vec![
+                    bf16_bytes(&a),
+                    bf16_bytes(&w),
+                    offsets,
+                    f32_bytes(&vec![999.0; (m_out * n) as usize]),
+                    f32_bytes(&bias),
+                    vec![0xFFu8; (2 * m_out * n) as usize],
+                ],
+            );
+            let (out, sums) = (read_f32s(&res.buffers[3]), read_bf16s(&res.buffers[5]));
+            for r in 0..m_out as usize {
+                let routed = (bounds[0]..bounds[2]).contains(&r);
+                let g = usize::from(r >= bounds[1]);
+                for c in 0..n as usize {
+                    let acc: f64 = if routed {
+                        (0..k as usize)
+                            .map(|kk| f64::from(a[r * k as usize + kk]) * f64::from(w[(g * n as usize + c) * k as usize + kk]))
+                            .sum()
+                    } else {
+                        0.0
+                    };
+                    let sum = acc + f64::from(bias[g * n as usize + c]);
+                    let want = sum / (1.0 + (-sum).exp());
+                    let got = f64::from(out[r * n as usize + c]);
+                    assert!((got - want).abs() <= 1e-3 * want.abs().max(1.0), "{target_sm:?} ({r}, {c}): {got} != {want}");
+                    let kept = f64::from(sums[r * n as usize + c]);
+                    assert!((kept - sum).abs() <= 1e-2 * sum.abs().max(1.0), "{target_sm:?} ({r}, {c}) sum: {kept} != {sum}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_grouped_gemm_runs_its_element_program_at_every_element_behavioral_ptx_eval() {
         use crate::codegen::abi::GridDimRule;
         use crate::codegen::hooks::{Binary, Builder, Dtype, Index, Unary};

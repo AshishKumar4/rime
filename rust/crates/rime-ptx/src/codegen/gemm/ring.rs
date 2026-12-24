@@ -2675,7 +2675,7 @@ fn build_ws_tcgen05_kernel(
                 "%r_kblk", "%r_sb_acc", "%r_sb_k", "%r_sb_u", "%r_sf_base", "%r_sf_wbit",
                 "%r_sf_r16", "%r_sf_q", "%r_sf_row", "%r_sf_col", "%r_sf_dst", "%r_sf_slot",
                 "%r_sf_ch", "%r_ch", "%r_ch_off", "%r_ps0", "%r_ps1",
-                "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5", "%r_qpeak", "%r_qabs", "%r_qbi",
+                "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5", "%r_ps6", "%r_qpeak", "%r_qabs", "%r_qbi",
                 "%r_qtmp", "%r_qib", "%r_qst", "%r_qblk", "%r_qnblks", "%r_st0", "%r_st1",
                 "%r_st2",
             ],
