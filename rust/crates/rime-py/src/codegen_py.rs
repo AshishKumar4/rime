@@ -3567,6 +3567,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
     let spec = ChunkRecurrenceBwdSpec {
         target_sm: parse_target_sm(target_sm)?,
         io_dtype: io,
+        requested_key_heads: 0,
         req: RecurrencePlanRequest {
             kind: if is_wy_key {
                 RecurrenceKernelKind::ChunkBwdWyKey
@@ -3603,7 +3604,9 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
 }
 
 /// Emits a delta rule's chunked launch (`stage="wu"` the WY form, `"h"` the states with `V_new`, `"o"` the output,
-/// `"wu_bwd"` the WY form's backward): its kernel, planned as `rime.recurrence_chunk_{stage}` plans it.
+/// `"wu_bwd"` the WY form's backward): its kernel, planned as `rime.recurrence_chunk_{stage}` plans it, its operands
+/// `[batch, seq_len, heads, dim]`, `num_heads` the values' and `key_heads` the keys' (each read by `num_heads /
+/// key_heads` value heads; None, the values').
 #[pyfunction]
 #[pyo3(signature = (
     target_sm,
@@ -3622,6 +3625,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
     uses_pdl=false,
     requested_chunk_size=0,
     requested_value_block=0,
+    key_heads=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
@@ -3641,6 +3645,7 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
     uses_pdl: bool,
     requested_chunk_size: u32,
     requested_value_block: u32,
+    key_heads: Option<u32>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let kind = match stage {
@@ -3652,6 +3657,7 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
     let spec = ChunkRecurrenceBwdSpec {
         target_sm: parse_target_sm(target_sm)?,
         io_dtype: io,
+        requested_key_heads: key_heads.unwrap_or(num_heads),
         req: RecurrencePlanRequest {
             kind,
             dtype: io.to_mma_dtype(),
