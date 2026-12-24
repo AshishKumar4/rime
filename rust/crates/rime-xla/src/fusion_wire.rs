@@ -14,17 +14,12 @@ use crate::XlaError;
 use crate::plan::{PlanOutcome, driver_ptx_supports_target, plan_region};
 use crate::stage4_bridge::device_facts;
 use crate::wire::{
-    AttrValue, DeviceTarget, Dtype as WireDtype, MAX_ATTR_LIST_LEN, MAX_ATTRS, MAX_TENSOR_RANK,
-    RegionPlanRequest, RegionPlanResponse, TensorDesc, WireReader, WireWriter,
+    AttrValue, DeviceTarget, Dtype as WireDtype, RegionPlanRequest, RegionPlanResponse,
+    TensorDesc, WireReader, WireWriter,
 };
 
 pub const MAGIC_GRAPH_REQ: &[u8; 4] = b"RXGW";
 pub const MAGIC_GRAPH_RESP: &[u8; 4] = b"RXGR";
-
-/// Upper bound on values/nodes in a single serialized computation (further bounded by remaining
-/// wire bytes before allocation).
-const MAX_GRAPH_VALUES: usize = 1 << 20;
-const MAX_GRAPH_NODES: usize = 1 << 20;
 
 /// Stage 5 request: rewrite one XLA `HloComputation` serialized as a [`Graph`].
 #[derive(Debug, Clone)]
@@ -225,11 +220,11 @@ impl GraphRewriteRequest {
             use_cost_gate: (flags & 0x10) != 0,
         };
 
-        let val_count = r.read_bounded_count(MAX_GRAPH_VALUES, 5, "graph values")?;
+        let val_count = r.read_remaining_bounded_count(5, "graph values")?;
         let mut values = Vec::with_capacity(val_count);
         for _ in 0..val_count {
             let dtype = decode_dtype(r.read_u8()?)?;
-            let rank = r.read_bounded_count(MAX_TENSOR_RANK, 8, "value rank")?;
+            let rank = r.read_remaining_bounded_count(8, "value rank")?;
             let mut dims = Vec::with_capacity(rank);
             for _ in 0..rank {
                 dims.push(r.read_u64()?);
@@ -237,7 +232,7 @@ impl GraphRewriteRequest {
             values.push(Shape { dtype, dims });
         }
 
-        let node_count = r.read_bounded_count(MAX_GRAPH_NODES, 13, "graph nodes")?;
+        let node_count = r.read_remaining_bounded_count(13, "graph nodes")?;
         let mut nodes = Vec::with_capacity(node_count);
         for expected_idx in 0..node_count {
             let id = NodeId(r.read_u32()?);
@@ -248,7 +243,7 @@ impl GraphRewriteRequest {
                 )));
             }
             let op = decode_op(&mut r)?;
-            let op_count = r.read_bounded_count(MAX_GRAPH_VALUES, 4, "node operands")?;
+            let op_count = r.read_remaining_bounded_count(4, "node operands")?;
             let mut operands = Vec::with_capacity(op_count);
             for _ in 0..op_count {
                 let vid = r.read_u32()?;
@@ -257,7 +252,7 @@ impl GraphRewriteRequest {
                 }
                 operands.push(ValueId(vid));
             }
-            let res_count = r.read_bounded_count(MAX_GRAPH_VALUES, 4, "node results")?;
+            let res_count = r.read_remaining_bounded_count(4, "node results")?;
             let mut results = Vec::with_capacity(res_count);
             for _ in 0..res_count {
                 let vid = r.read_u32()?;
@@ -269,7 +264,7 @@ impl GraphRewriteRequest {
             nodes.push(Node { id, op, operands, results });
         }
 
-        let out_count = r.read_bounded_count(MAX_GRAPH_VALUES, 4, "graph outputs")?;
+        let out_count = r.read_remaining_bounded_count(4, "graph outputs")?;
         let mut outputs = Vec::with_capacity(out_count);
         for _ in 0..out_count {
             let vid = r.read_u32()?;
@@ -309,11 +304,11 @@ impl GraphRewriteResponse {
 
     pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
         let mut r = WireReader::new(bytes, MAGIC_GRAPH_RESP)?;
-        let count = r.read_bounded_count(MAX_GRAPH_NODES, 24, "replacements")?;
+        let count = r.read_remaining_bounded_count(24, "replacements")?;
         let mut replacements = Vec::with_capacity(count);
         for _ in 0..count {
             let anchor = NodeId(r.read_u32()?);
-            let rep_n = r.read_bounded_count(MAX_GRAPH_NODES, 4, "replaced_nodes")?;
+            let rep_n = r.read_remaining_bounded_count(4, "replaced_nodes")?;
             let mut replaced_nodes = Vec::with_capacity(rep_n);
             for _ in 0..rep_n {
                 replaced_nodes.push(NodeId(r.read_u32()?));
@@ -358,12 +353,12 @@ fn encode_slots(w: &mut WireWriter, slots: &[SlotShape]) -> Result<(), XlaError>
 }
 
 fn decode_slots(r: &mut WireReader<'_>) -> Result<Vec<SlotShape>, XlaError> {
-    let n = r.read_bounded_count(MAX_GRAPH_VALUES, 6, "slots")?;
+    let n = r.read_remaining_bounded_count(6, "slots")?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let value = if r.read_bool()? { Some(ValueId(r.read_u32()?)) } else { None };
         let dtype = decode_dtype(r.read_u8()?)?;
-        let rank = r.read_bounded_count(MAX_TENSOR_RANK, 8, "slot rank")?;
+        let rank = r.read_remaining_bounded_count(8, "slot rank")?;
         let mut composite_dims = Vec::with_capacity(rank);
         for _ in 0..rank {
             composite_dims.push(r.read_u64()?);
@@ -407,7 +402,7 @@ fn encode_attrs(w: &mut WireWriter, attrs: &[(String, AttrVal)]) -> Result<(), X
 }
 
 fn decode_attrs(r: &mut WireReader<'_>) -> Result<Vec<(String, AttrVal)>, XlaError> {
-    let n = r.read_bounded_count(MAX_ATTRS, 6, "attrs")?;
+    let n = r.read_remaining_bounded_count(6, "attrs")?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let k = r.read_str("attr key")?;
@@ -417,7 +412,7 @@ fn decode_attrs(r: &mut WireReader<'_>) -> Result<Vec<(String, AttrVal)>, XlaErr
             2 => AttrVal::F64(r.read_f64()?),
             3 => AttrVal::Str(r.read_str("attr str")?),
             4 => {
-                let len = r.read_bounded_count(MAX_ATTR_LIST_LEN, 8, "attr i64 list")?;
+                let len = r.read_remaining_bounded_count(8, "attr i64 list")?;
                 let mut xs = Vec::with_capacity(len);
                 for _ in 0..len {
                     xs.push(r.read_i64()?);
@@ -479,7 +474,7 @@ fn encode_usize_vec(w: &mut WireWriter, xs: &[usize]) -> Result<(), XlaError> {
 }
 
 fn decode_usize_vec(r: &mut WireReader<'_>, label: &'static str) -> Result<Vec<usize>, XlaError> {
-    let n = r.read_bounded_count(MAX_TENSOR_RANK, 4, label)?;
+    let n = r.read_remaining_bounded_count(4, label)?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         out.push(r.read_u32()? as usize);
@@ -614,7 +609,7 @@ fn decode_op(r: &mut WireReader<'_>) -> Result<Op, XlaError> {
         11 => Op::Reshape,
         12 => Op::Transpose { perm: decode_usize_vec(r, "transpose perm")? },
         13 => {
-            let rank = r.read_bounded_count(MAX_TENSOR_RANK, 24, "slice rank")?;
+            let rank = r.read_remaining_bounded_count(24, "slice rank")?;
             let (mut starts, mut limits, mut strides) =
                 (Vec::with_capacity(rank), Vec::with_capacity(rank), Vec::with_capacity(rank));
             for _ in 0..rank {
@@ -1070,5 +1065,101 @@ mod tests {
         assert_eq!(cplan.replacements.len(), 1);
         assert!(cplan.replacements[0].attrs.iter().any(|(k, _)| k == "hook"));
         assert!(plan_replacement(target, &cplan.replacements[0]).is_some());
+
+        // Row 20026: `rime.mhc_collapsed_norm(backward=true)` + reshaped residual cotangent add
+        // fuses into one hooked `rime.mhc_collapsed_norm`, plans cleanly, and compiles to PTX.
+        let mut mg = Graph::default();
+        let (_, mst) = mg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [32, 512])]);
+        let (_, mpre) = mg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [32, 2])]);
+        let (_, mdy) = mg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [32, 256])]);
+        let (_, mmsq) = mg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::F32, [32])]);
+        let (_, mw) = mg.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::Bf16, [256])]);
+        let (_, mdres) = mg.push_node(Op::Parameter(5), vec![], vec![Shape::new(FusionDtype::Bf16, [2, 16, 2, 256])]);
+        let (_, mbwd) = mg.push_node(
+            Op::Composite {
+                name: "rime.mhc_collapsed_norm".into(),
+                version: 1,
+                attrs: vec![
+                    ("streams".into(), AttrVal::I64(2)),
+                    ("backward".into(), AttrVal::Bool(true)),
+                    ("has_weight".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![mst[0], mpre[0], mdy[0], mmsq[0], mw[0]],
+            vec![
+                Shape::new(FusionDtype::Bf16, [32, 512]),
+                Shape::new(FusionDtype::F32, [32, 2]),
+                Shape::new(FusionDtype::F32, [32, 256]),
+            ],
+        );
+        let (_, mdst4) = mg.push_node(Op::Reshape, vec![mbwd[0]], vec![Shape::new(FusionDtype::Bf16, [2, 16, 2, 256])]);
+        let (_, msum) = mg.push_node(Op::Binary(BinaryOp::Add), vec![mdst4[0], mdres[0]], vec![Shape::new(FusionDtype::Bf16, [2, 16, 2, 256])]);
+        mg.outputs = vec![msum[0], mbwd[1], mbwd[2]];
+        let mplan = rewrite_graph_admitted(&mg, target, &RewriteOptions::default()).unwrap();
+        assert_eq!(mplan.replacements.len(), 1);
+        let mrep = &mplan.replacements[0];
+        assert_eq!(mrep.composite_name, "rime.mhc_collapsed_norm");
+        assert!(mrep.attrs.iter().any(|(k, v)| k == "hook_outs" && v == &AttrVal::Str("parted".into())));
+        let m_plan_resp = plan_replacement(target, mrep).expect("hooked mhc_collapsed_norm must plan");
+        #[cfg(not(miri))]
+        {
+            let creq = CompileKernelRequest {
+                target,
+                backend_config: m_plan_resp.backend_config,
+                operands: mrep
+                    .operands
+                    .iter()
+                    .map(|s| TensorDesc {
+                        dtype: fusion_dtype_to_wire(s.dtype).unwrap(),
+                        dims: s.composite_dims.clone(),
+                        minor_to_major: row_major_layout(s.composite_dims.len()),
+                    })
+                    .collect(),
+                results: mrep
+                    .results
+                    .iter()
+                    .map(|s| TensorDesc {
+                        dtype: fusion_dtype_to_wire(s.dtype).unwrap(),
+                        dims: s.composite_dims.clone(),
+                        minor_to_major: row_major_layout(s.composite_dims.len()),
+                    })
+                    .collect(),
+                output_aliases: Vec::new(),
+                ptxas_path: None,
+                scratch_dir: None,
+            };
+            let compiled = compile_kernel(&creq).expect("hooked mhc_collapsed_norm must emit PTX");
+            assert_eq!(compiled.launches.len(), 1);
+        }
+
+        // Astra 18Z P0: an unrelated rank-17 tensor/broadcast/slice in the same computation must
+        // decode over RXGW without hitting a static rank-16 cap and still rewrite the GEMM.
+        let mut hg = Graph::default();
+        let rank17_dims = vec![1u64; 17];
+        let (_, r17_p) = hg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::F32, rank17_dims.clone())]);
+        let (_, r17_b) = hg.push_node(
+            Op::Broadcast { dims: (0..17).collect() },
+            vec![r17_p[0]],
+            vec![Shape::new(FusionDtype::F32, rank17_dims.clone())],
+        );
+        let (_, r17_s) = hg.push_node(
+            Op::Slice { starts: vec![0; 17], limits: vec![1; 17], strides: vec![1; 17] },
+            vec![r17_b[0]],
+            vec![Shape::new(FusionDtype::F32, rank17_dims)],
+        );
+        let (_, ha) = hg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [128, 256])]);
+        let (_, hb) = hg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
+        let (_, hdot) = hg.push_node(
+            Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+            vec![ha[0], hb[0]],
+            vec![Shape::new(FusionDtype::Bf16, [128, 256])],
+        );
+        hg.outputs = vec![r17_s[0], hdot[0]];
+        let hreq = GraphRewriteRequest { target, options: RewriteOptions::default(), graph: hg };
+        let henc = hreq.encode().expect("encode rank-17 RXGW");
+        let hdec = GraphRewriteRequest::decode(&henc).expect("decode rank-17 RXGW without static cap");
+        let hresp = rewrite_computation(&hdec).expect("rewrite rank-17 computation");
+        assert_eq!(hresp.plan.replacements.len(), 1);
+        assert_eq!(hresp.plan.replacements[0].composite_name, "rime.gemm");
     }
 }

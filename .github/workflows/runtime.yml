@@ -4,13 +4,6 @@ name: Runtime
 # and a newer commit's CI ends it with the rest of the older run.
 on:
   workflow_call:
-  pull_request:
-    branches: ["main"]
-    paths:
-      - "rust/**"
-      - "rust-toolchain.toml"
-      - "tools/rust_toolchain.sh"
-      - ".github/workflows/runtime.yml"
   workflow_dispatch:
 
 permissions:
@@ -91,25 +84,6 @@ jobs:
           PJRT_NAMES_AND_LIBRARY_PATHS="rime_cuda:$target/release/librime_pjrt_cuda.so" \
             "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-cuda/tests/jax_client.py
 
-  numerics:
-    name: Check the kernels' numbers on an emulated ${{ matrix.gpu }}
-    runs-on: ubuntu-latest
-    # The emulated A100 takes the longest, near half an hour of attention alone.
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      # With the build and test job, three of the account's jobs at most.
-      max-parallel: 2
-      matrix:
-        gpu: [b200, h100, a100-80]
-    steps:
-      - *checkout
-      - *cache
-      - *cuda
-      - *emulator
-      - name: Test
-        env:
-          NVGPU_LEAN_GPU: ${{ matrix.gpu }}
-        run: |
-          . "$RUNNER_TEMP/nvgpu-lean/env.sh"
-          sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-runtime/Cargo.toml --release --locked --test numerics -- --test-threads 1
+  # Emulated full-kernel numerics (`b200`, `h100`, `a100-80`) run off GHA on Modal CPU via
+  # `tools/ci/modal_numerics.py --ref <branch-or-sha>` so 30-45 min emulation runs do not
+  # consume GitHub Actions' shared concurrency budget.

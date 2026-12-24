@@ -34,7 +34,7 @@ pub mod step;
 pub mod walk;
 
 pub use chunk_bwd::{
-    ChunkRecurrenceBwdSpec, ChunkSlots, emit_recurrence_chunk_bwd_dq_dh_ptx,
+    ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, emit_recurrence_chunk_bwd_dq_dh_ptx,
     emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts, emit_recurrence_chunk_bwd_wy_key_ptx,
     emit_recurrence_chunk_bwd_wy_key_ptx_with_facts, plan_recurrence_chunk_bwd_dq_dh_with_facts,
     plan_recurrence_chunk_bwd_wy_key_with_facts,
@@ -4458,7 +4458,8 @@ mod tests {
         //    of its own, its state entering as zero, the state before it taking none of its gradient) and an entry
         //    past the row's last chunk of no tokens at the row's end (`[T, 0, 0]`), its slice of the dH tape zero;
         //    then those documents forked (`ChunkSlots`): each entering a slot of a table of memories, two given and
-        //    two held, each slot's gradient the sum of its documents' and a held slot's its leaver's final's.
+        //    two held, each slot's gradient the sum of its documents' and a held slot's its leaver's final's; then each
+        //    also adding an entry write to the memory it enters (`ChunkSlots::entries`), its gradient the memory's.
         let (hv_n, hk_n, c_sz, dk_c, dv_c, vq_c) = (4usize, 2usize, 64usize, 16usize, 32usize, 16usize);
         let group = hv_n / hk_n;
         let t_sz = 100usize;
@@ -4473,19 +4474,26 @@ mod tests {
             forks: &'static [(i32, i32)],
             given: usize,
             held: usize,
+            entries: bool,
         }
         let packed: &[(usize, usize)] = &[(0, 40), (40, 50), (90, 10)];
         let layouts = [
             Layout { name: "tokens in turn", spans: &[(0, 64), (64, 36)], resets: &[false, false], table_chunks: 0,
-                     forks: &[], given: 0, held: 0 },
+                     forks: &[], given: 0, held: 0, entries: false },
             Layout { name: "packed documents", spans: packed, resets: &[false, true, true], table_chunks: 4,
-                     forks: &[], given: 0, held: 0 },
+                     forks: &[], given: 0, held: 0, entries: false },
             // The first document enters the second given memory and leaves its final in the first held, which the
             // second and the third enter; the second leaves its final in the second held, which none enters; the
             // first given none enters.
             Layout { name: "forked documents", spans: packed, resets: &[true, true, true], table_chunks: 4,
-                     forks: &[(2, 1), (3, 2), (3, 0)], given: 2, held: 2 },
+                     forks: &[(2, 1), (3, 2), (3, 0)], given: 2, held: 2, entries: false },
+            Layout { name: "forked documents with entries", spans: packed, resets: &[true, true, true],
+                     table_chunks: 4, forks: &[(2, 1), (3, 2), (3, 0)], given: 2, held: 2, entries: true },
         ];
+        // Each document's entry write where a layout's documents add one, `[D, Hv, Dk, Dv]` of the row, a document a
+        // chunk.
+        let entry_writes: Vec<f32> =
+            (0..3 * hv_n * dk_c * dv_c).map(|i| (((i * 29 + 11) % 13) as f32 - 6.0) * 0.02).collect();
         // An element's place: the queries' and keys' (a key head's), `W`'s and the key gradients' (a value head's),
         // the values' (a value head's), a decay's and a state's.
         let kx = |t: usize, h: usize, d: usize| (t * hk_n + h) * dk_c + d;
@@ -4505,14 +4513,21 @@ mod tests {
         // A forked call's given memories, `[S', Hv, Dk, Dv]` of the row.
         let given_init: Vec<f32> =
             (0..2 * hv_n * dk_c * dv_c).map(|i| (((i * 23 + 7) % 13) as f32 - 6.0) * 0.03).collect();
-        for Layout { name: layout, spans, resets, table_chunks, forks, given, held } in layouts {
+        for Layout { name: layout, spans, resets, table_chunks, forks, given, held, entries } in layouts {
             let nc = if table_chunks == 0 { spans.len() } else { table_chunks };
             let forked = !forks.is_empty();
-            // The forks table, `[1, NC, 2]` words: each chunk's slot entered and held slot left, then none.
+            let documents = if entries { forks.len() } else { 0 };
+            // The forks table, `[1, NC, 2]` words: each chunk's slot entered and held slot left, then none; with
+            // entries a third, the document whose entry write the chunk adds (each forked chunk a document's).
             let fork_bytes: Vec<u8> = (0..table_chunks)
-                .flat_map(|ch| forks.get(ch).map_or([-1, 0], |&(load, store)| [load, store]))
+                .flat_map(|ch| {
+                    let (load, store) = forks.get(ch).copied().unwrap_or((-1, 0));
+                    let document = if ch < forks.len() { ch as i32 } else { -1 };
+                    [load, store, document].into_iter().take(if entries { 3 } else { 2 })
+                })
                 .flat_map(i32::to_le_bytes)
                 .collect();
+            let entry_at = |ch: usize, h: usize| (ch * hv_n + h) * dk_c * dv_c;
             // The table, `[1, NC, 3]` words: each chunk's first token, tokens and document start, then none.
             let entry = |ch: usize| match spans.get(ch) {
                 Some(&(first, n)) => [first as i32, n as i32, i32::from(resets[ch])],
@@ -4566,6 +4581,10 @@ mod tests {
                                     .collect(),
                                 _ => stored[load - 1 - given].clone(),
                             };
+                            if entries {
+                                let at = entry_at(ch, h);
+                                h_cur.iter_mut().zip(&entry_writes[at..]).for_each(|(x, &e)| *x += f64::from(e));
+                            }
                         }
                         Some(_) => {}
                         None if resets[ch] => h_cur = vec![0.0; dk_c * dv_c],
@@ -4610,6 +4629,8 @@ mod tests {
             let mut ref_dh0 = vec![0.0f64; hv_n * dk_c * dv_c];
             // A forked call's slots' gradients, `[S' + H, Hv, Dk, Dv]`: the given memories', then the held ones'.
             let mut ref_dslots = vec![0.0f64; (given + held) * hv_n * dk_c * dv_c];
+            // Each document's entry write's gradient, the memory's it entered, `[D, Hv, Dk, Dv]`.
+            let mut ref_dentries = vec![0.0f64; documents * hv_n * dk_c * dv_c];
             let slot_at = |slot: usize, h: usize| (slot * hv_n + h) * dk_c * dv_c;
             let mut ref_dhc = vec![0.0f64; hv_n * nc * dk_c * dv_c];
             let mut ref_dv_new = vec![0.0f64; t_sz * hv_n * dv_c];
@@ -4709,6 +4730,9 @@ mod tests {
                                 let at = slot_at(load as usize - 1, h);
                                 ref_dslots[at..at + dk_c * dv_c].iter_mut().zip(&dh_exit).for_each(|(s, x)| *s += x);
                             }
+                            if entries {
+                                ref_dentries[entry_at(ch, h)..][..dk_c * dv_c].copy_from_slice(&dh_exit);
+                            }
                             dh_exit = vec![0.0; dk_c * dv_c];
                         }
                         Some(_) => {}
@@ -4758,8 +4782,9 @@ mod tests {
                     requested_key_heads: hk_n as u32,
                     requested_chunks: table_chunks as u32,
                     reads: false,
-                    slots: ChunkSlots { given: given as u32, held: held as u32 },
+                    slots: ChunkSlots { entries: documents as u32, ..ChunkSlots::of(given as u32, held as u32) },
                     gated: false,
+                    readout: ChunkReadout::After,
                     req: dqdh_req,
                 })
                 .unwrap();
@@ -4795,6 +4820,10 @@ mod tests {
                     params.extend([("p_forks", ParamVal::Buf(10)), ("p_dheld", ParamVal::Buf(11))]);
                     buffers.extend([fork_bytes.clone(), f32_bytes(&vec![7.0; held * hv_n * dk_c * dv_c])]);
                 }
+                if entries {
+                    params.push(("p_dentries", ParamVal::Buf(12)));
+                    buffers.push(f32_bytes(&vec![7.0; documents * hv_n * dk_c * dv_c]));
+                }
                 let r1 = run_ptx_grid(
                     &k1.ptx_text,
                     [hv_n as u32, (dv_c / vq_c) as u32],
@@ -4809,6 +4838,10 @@ mod tests {
                          2e-2);
                     near(&format!("ChunkBwdDqDh ({sm:?}, {layout}) dHeld"), &read_f32s(&r1.buffers[11]), held_part,
                          2e-2);
+                    if entries {
+                        near(&format!("ChunkBwdDqDh ({sm:?}, {layout}) dEntries"), &read_f32s(&r1.buffers[12]),
+                             &ref_dentries, 2e-2);
+                    }
                 } else {
                     near(&format!("ChunkBwdDqDh ({sm:?}, {layout}) dH0"), &read_f32s(&r1.buffers[7]), &ref_dh0, 2e-2);
                 }
@@ -4825,6 +4858,7 @@ mod tests {
                     reads: false,
                     slots: ChunkSlots::NONE,
                     gated: false,
+                    readout: ChunkReadout::After,
                     req: RecurrencePlanRequest {
                         kind: RecurrenceKernelKind::ChunkBwdWyKey,
                         has_state_out: false,
@@ -5010,6 +5044,7 @@ mod tests {
                     reads: false,
                     slots: ChunkSlots::NONE,
                     gated: false,
+                    readout: ChunkReadout::After,
                     req: bwd_req,
                 })
                 .unwrap();
@@ -5045,6 +5080,7 @@ mod tests {
                     reads: false,
                     slots: ChunkSlots::NONE,
                     gated: false,
+                    readout: ChunkReadout::After,
                     req: RecurrencePlanRequest { kind: RecurrenceKernelKind::ChunkBwdWyKey, ..bwd_req },
                 })
                 .unwrap();
@@ -5166,6 +5202,7 @@ mod tests {
                 reads: false,
                 slots: ChunkSlots::NONE,
                 gated: false,
+                readout: ChunkReadout::After,
                 req: bwd_ph_req,
             })
             .unwrap();
@@ -5249,6 +5286,7 @@ mod tests {
                     reads: false,
                     slots: ChunkSlots::NONE,
                     gated: false,
+                    readout: ChunkReadout::After,
                     req: RecurrencePlanRequest {
                         kind: RecurrenceKernelKind::ChunkBwdDqDh,
                         decay: DecayKind::None,
@@ -5347,6 +5385,7 @@ mod tests {
                 reads: false,
                 slots: ChunkSlots::NONE,
                 gated: false,
+                readout: ChunkReadout::After,
                 req: RecurrencePlanRequest {
                     kind: RecurrenceKernelKind::ChunkBwdDqDh,
                     decay: DecayKind::PerKeyDim,
@@ -5480,6 +5519,7 @@ mod tests {
                     reads: false,
                     slots: ChunkSlots::NONE,
                     gated: false,
+                    readout: ChunkReadout::After,
                     req: RecurrencePlanRequest {
                         kind: RecurrenceKernelKind::ChunkBwdWyKey,
                         dtype: MmaDType::Bf16,
@@ -5674,6 +5714,7 @@ mod tests {
                     reads: false,
                     slots: ChunkSlots::NONE,
                     gated: false,
+                    readout: ChunkReadout::After,
                     req: RecurrencePlanRequest { kind, has_state_out: kind == RecurrenceKernelKind::ChunkBwdDqDh, ..req },
                 };
                 let first = emit_recurrence_chunk_bwd_dq_dh_ptx(spec(RecurrenceKernelKind::ChunkBwdDqDh)).unwrap();
@@ -6112,6 +6153,7 @@ mod tests {
                 reads: false,
                 slots: ChunkSlots::NONE,
                 gated: false,
+                readout: ChunkReadout::After,
                 req: RecurrencePlanRequest {
                     kind,
                     seq_len: 128,

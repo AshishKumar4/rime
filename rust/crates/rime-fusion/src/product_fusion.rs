@@ -376,6 +376,7 @@ fn try_fuse_matmul(
             target_sm: target.target_sm,
             req,
             b_kn: mm.b_kn,
+            b_parts: 1,
             epilogue_scales: GemmEpilogueScales::default(),
             input_tiled_scales: false,
             round_pre_act: false,
@@ -465,9 +466,10 @@ fn try_fuse_matmul(
         let mut replaced_nodes: Vec<NodeId> = replaced_set.iter().copied().collect();
         replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
 
-        // Verify CM02 cost gate strictly over ACTUALLY REMOVED materialized nodes (never crediting
-        // kept shared prologue nodes, double-crediting one shared prologue used on both A and B, or
-        // crediting pure-view Reshape/Bitcast/Broadcast/Constant ops with launches or HBM traffic).
+        // Verify CM02 cost gate strictly over boundary DRAM traffic of ACTUALLY REMOVED regions:
+        // XLA fuses an elementwise epilogue/prologue chain into one kernel (so intermediate ops
+        // inside the chain never touch DRAM), while any unabsorbed private elementwise/broadcast
+        // side operand severed across the opaque hook boundary forces an extra DRAM round-trip.
         let is_materialized_op = |op: &Op| {
             !matches!(op, Op::Reshape | Op::Bitcast | Op::Broadcast { .. } | Op::Constant(_))
         };
@@ -476,37 +478,51 @@ fn try_fuse_matmul(
             let ce_materialized = ce.is_some_and(|e| {
                 e.nodes.iter().any(|&nid| is_materialized_op(&graph.node(nid).op))
             });
-            let mut eliminated_bytes = 0u64;
-            let mut extra_unfused_bytes = 0u64;
-            if ce_materialized {
-                if !index.escapes(mm.out_val, &replaced_set) {
-                    // Unfused epilogue reads `mm.out_val` and writes `primary_out_val`, while
-                    // `bare_s` already charged writing `mm.out_val` and `fused_s` charges writing
-                    // `primary_out_val`.
-                    extra_unfused_bytes += graph.value_shape(mm.out_val).byte_size().unwrap_or(0)
-                        + graph.value_shape(primary_out_val).byte_size().unwrap_or(0);
-                } else {
-                    extra_unfused_bytes += graph.value_shape(mm.out_val).byte_size().unwrap_or(0);
+            let mut boundary_saved_bytes = 0u64;
+            let mut severed_bytes = 0u64;
+            let mut net_eliminated_kernels: f64 = 0.0;
+            let mut seen_severed: HashSet<ValueId> = HashSet::new();
+            let mut only_region_memo: std::collections::HashMap<ValueId, bool> =
+                std::collections::HashMap::new();
+            if let Some(e) = ce
+                && ce_materialized
+            {
+                let out_bytes = graph.value_shape(mm.out_val).byte_size().unwrap_or(0);
+                // Both `bare_lp` and `fused_lp` are quoted on `bare_req` below so `bare_s - fused_s`
+                // measures only tile/stage/split differences (zero spurious GBDT step-function
+                // drift from `output_dtype`). Eliminating the intermediate `mm.out_val` buffer
+                // saves `2 * bytes(mm.out_val)` when private (write + read) or `bytes(mm.out_val)`
+                // when escaping (read only).
+                boundary_saved_bytes = boundary_saved_bytes.saturating_add(
+                    if !index.escapes(mm.out_val, &replaced_set) {
+                        out_bytes.saturating_mul(2)
+                    } else {
+                        out_bytes
+                    },
+                );
+                let (s_bytes, s_cnt) = crate::hook_build::severed_side_materialization_cost(
+                    graph,
+                    index,
+                    &e.hook.sides,
+                    &replaced_set,
+                    &mut seen_severed,
+                    &mut only_region_memo,
+                );
+                severed_bytes = severed_bytes.saturating_add(s_bytes);
+                if s_cnt == 0 {
+                    net_eliminated_kernels += 1.0;
                 }
             }
-            for &nid in &replaced_nodes {
-                if nid == dot_id || !is_materialized_op(&graph.node(nid).op) {
-                    continue;
-                }
-                for &r in &graph.node(nid).results {
-                    if !index.escapes(r, &replaced_set) {
-                        eliminated_bytes += graph.value_shape(r).byte_size().unwrap_or(0);
-                    }
-                }
-            }
-            // Count distinct eliminated standalone kernel launches: 1 for a materialized epilogue,
-            // plus 1 per distinct removed materialized prologue region (deduplicating shared
-            // prologues like `h = silu(x); h @ h.T`, and skipping pure-view prologues).
-            let mut eliminated_kernels: usize = usize::from(ce_materialized);
+            // Count distinct eliminated standalone prologue launches and boundary traffic
+            // (deduplicating shared prologues like `h = silu(x); h @ h.T`, and skipping pure-view
+            // prologues).
             let mut credited_pro_nodes: HashSet<NodeId> = HashSet::new();
             let mut any_pro_materialized = false;
             let mut replayed_bytes = 0u64;
-            for pro in [ca, cb].into_iter().flatten() {
+            for (pro, target_val) in [(ca, mm.a_val), (cb, mm.b_val)] {
+                let Some(pro) = pro else {
+                    continue;
+                };
                 let mat_nodes: Vec<NodeId> = pro
                     .all_nodes
                     .iter()
@@ -519,17 +535,36 @@ fn try_fuse_matmul(
                 any_pro_materialized = true;
                 let any_kept = mat_nodes.iter().any(|n| keep.contains(n));
                 if any_kept {
-                    replayed_bytes += graph.value_shape(pro.root_val).byte_size().unwrap_or(0);
+                    replayed_bytes = replayed_bytes
+                        .saturating_add(graph.value_shape(pro.root_val).byte_size().unwrap_or(0));
                     for side in &pro.hook.sides {
                         if let Some(sv) = side.value {
-                            replayed_bytes += graph.value_shape(sv).byte_size().unwrap_or(0);
+                            replayed_bytes = replayed_bytes
+                                .saturating_add(graph.value_shape(sv).byte_size().unwrap_or(0));
                         }
                     }
                 } else if mat_nodes.iter().any(|&n| credited_pro_nodes.insert(n)) {
                     for &n in &mat_nodes {
                         credited_pro_nodes.insert(n);
                     }
-                    eliminated_kernels += 1;
+                    // The eliminated intermediate buffer is `target_val` (written by the standalone
+                    // prologue and read by the bare GEMM); both paths still read `pro.root_val`,
+                    // while `bare_s` and `fused_s` both price the operand at the MMA dtype.
+                    let target_bytes = graph.value_shape(target_val).byte_size().unwrap_or(0);
+                    boundary_saved_bytes =
+                        boundary_saved_bytes.saturating_add(target_bytes.saturating_mul(2));
+                    let (s_bytes, s_cnt) = crate::hook_build::severed_side_materialization_cost(
+                        graph,
+                        index,
+                        &pro.hook.sides,
+                        &replaced_set,
+                        &mut seen_severed,
+                        &mut only_region_memo,
+                    );
+                    severed_bytes = severed_bytes.saturating_add(s_bytes);
+                    if s_cnt == 0 {
+                        net_eliminated_kernels += 1.0;
+                    }
                 }
             }
             if !ce_materialized && !any_pro_materialized {
@@ -537,9 +572,8 @@ fn try_fuse_matmul(
             }
             let bw_bytes_per_s = crate::dram_bytes_per_sec(target);
             let launch_s = crate::kernel_launch_seconds(target);
-            let unfused_extra_s = (eliminated_kernels as f64) * launch_s
-                + (2.0 * eliminated_bytes as f64 + extra_unfused_bytes as f64
-                    - replayed_bytes as f64)
+            let unfused_extra_s = net_eliminated_kernels * launch_s
+                + (boundary_saved_bytes as f64 - replayed_bytes as f64 - severed_bytes as f64)
                     / bw_bytes_per_s;
 
             let bare_out_dt = wire_to_gemm_out_dtype(graph.value_shape(mm.out_val).dtype)
@@ -551,7 +585,7 @@ fn try_fuse_matmul(
                 .and_then(|bare_planned| {
                     let fused_lp = fused_planned.launch_plan.as_ref()?;
                     let bare_lp = bare_planned.launch_plan.as_ref()?;
-                    let fused_s = gemm_plan_seconds(&req, fused_lp, &target).ok()??;
+                    let fused_s = gemm_plan_seconds(&bare_req, fused_lp, &target).ok()??;
                     let bare_s = gemm_plan_seconds(&bare_req, bare_lp, &target).ok()??;
                     Some((bare_s + unfused_extra_s) - fused_s)
                 });
