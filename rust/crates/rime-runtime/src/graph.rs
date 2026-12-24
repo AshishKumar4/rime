@@ -3,7 +3,7 @@ use std::ptr::null_mut;
 use std::sync::Arc;
 
 use cuda_core::{Context, DriverError, IntoResult, RawDeviceBuffer, sys};
-use rime_graph::{Access, Memory, Plan, Program, Schedule};
+use rime_graph::{Access, Memory, Plan, PlanError, Program, Schedule};
 use rime_ptx::codegen::abi::CertifiedLaunch;
 use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 
@@ -559,9 +559,15 @@ impl Graph {
             })
             .collect();
         if plan.plan.bytes > 0 {
-            let workspace = gpu.zeros(stream, BufferDType::U8, &[plan.plan.bytes])?;
-            plan.place(workspace.storage().cu_deviceptr(), &frame, &mut addresses);
-            buffers.push((workspace.storage().clone(), true));
+            let workspace = match gpu.shared_workspace() {
+                Some(shared) => {
+                    let bytes = usize::try_from(plan.plan.bytes).map_err(|_| PlanError::TooLarge)?;
+                    RawDeviceBuffer::foreign(Arc::new(shared.lease(bytes)?), bytes)
+                }
+                None => gpu.zeros(stream, BufferDType::U8, &[plan.plan.bytes])?.storage().clone(),
+            };
+            plan.place(workspace.cu_deviceptr(), &frame, &mut addresses);
+            buffers.push((workspace, true));
         }
         let collective = !schedule.events.is_empty();
         let conditions = match plan.loops.is_empty() {
@@ -1450,6 +1456,10 @@ impl Graph {
             reached.sort_unstable();
             reached.dedup();
             reach(&self.gpu, &reached)?;
+            // Where its workspace is shared, the others write into that too.
+            if let Some(shared) = self.gpu.shared_workspace() {
+                shared.reach(&reached)?;
+            }
             // Its counts are none before any other is told it may go on, and so writes there.
             stream.synchronize()
         };
