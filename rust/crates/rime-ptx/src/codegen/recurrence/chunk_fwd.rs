@@ -3666,7 +3666,7 @@ mod tests {
             for readout in [ChunkReadout::After, ChunkReadout::Before, ChunkReadout::Apart { ranks: 2 }] {
                 // Token `i`'s query's exponent and the chunk's tokens its scores read, `[start, start + limit)`.
                 let query = |h: usize, i: usize, d: usize| match readout {
-                    ChunkReadout::Before if i % c == 0 => 0.0,
+                    ChunkReadout::Before if i.is_multiple_of(c) => 0.0,
                     ChunkReadout::Before => exponent(h, i - 1, d),
                     _ => exponent(h, i, d),
                 };
@@ -3785,7 +3785,7 @@ mod tests {
             for readout in [ChunkReadout::After, ChunkReadout::Before, ChunkReadout::Apart { ranks: 2 }] {
                 let before = matches!(readout, ChunkReadout::Before);
                 let query = |h: usize, i: usize, d: usize| match readout {
-                    ChunkReadout::Before if i % c == 0 => 0.0,
+                    ChunkReadout::Before if i.is_multiple_of(c) => 0.0,
                     ChunkReadout::Before => exponent(h, i - 1, d),
                     _ => exponent(h, i, d),
                 };
