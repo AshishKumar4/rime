@@ -148,7 +148,7 @@ fn moved_places(places: &[Vec<u64>], (order, theirs): (&[u32], &[u32])) -> Vec<V
 fn one_order(program: &mut Program) -> Moved {
     // One that names no axes is for devices in any order.
     let mut orders = said(program).into_iter().filter(|sharding| sharding.axes().next().is_some()).map(|sharding| &sharding.devices);
-    let nodes = program.bodies.iter().flat_map(|body| &body.nodes);
+    let nodes = live(program).into_iter().flat_map(|body| &program.bodies[body].nodes);
     let mut manual = nodes.filter_map(|node| match &node.op {
         Op::Manual { inputs, outputs, manual, .. } if !manual.is_empty() => Some(order_of(inputs, outputs)),
         _ => None,
@@ -174,10 +174,7 @@ fn one_order(program: &mut Program) -> Moved {
     for (nth, result) in main.results.iter_mut().enumerate() {
         given.results.extend(result.as_mut().and_then(ordered).map(|theirs| (nth, every(&theirs))));
     }
-    let mut bodies = within(program, program.main().body);
-    let seen: BTreeSet<usize> = bodies.iter().copied().collect();
-    bodies.extend((0..program.bodies.len()).filter(|body| !seen.contains(body)));
-    for body in bodies {
+    for body in live(program) {
         for nth in 0..program.bodies[body].nodes.len() {
             let mut played = None;
             match &mut program.bodies[body].nodes[nth].op {
@@ -213,6 +210,13 @@ fn one_order(program: &mut Program) -> Moved {
 /// The device of each number in `order` of `devices` devices, where a mesh in the devices' own order names none.
 fn numbered(order: &[u32], devices: u32) -> Vec<u32> {
     (0..u64::from(devices)).map(|number| device(order, number)).collect()
+}
+
+/// The bodies that the program runs: not the definition of a composite that was taken apart, whose bodies its operations
+/// still name, so that nothing is done to those twice, or said of the program as it no longer is. Each comes before those
+/// within it.
+fn live(program: &Program) -> Vec<usize> {
+    within(program, program.main().body)
 }
 
 /// `body`, then each body within it, each before those within it.
@@ -298,7 +302,7 @@ fn said(program: &Program) -> Vec<&Sharding> {
     let main = program.main();
     let mut shardings: Vec<&Sharding> = main.params.iter().filter_map(|param| param.sharding.as_ref()).collect();
     shardings.extend(main.results.iter().flatten());
-    for node in program.bodies.iter().flat_map(|body| &body.nodes) {
+    for node in live(program).into_iter().flat_map(|body| &program.bodies[body].nodes) {
         match &node.op {
             Op::Constrain(sharding) => shardings.push(sharding),
             Op::Manual { inputs, outputs, .. } => shardings.extend(inputs.iter().chain(outputs)),
@@ -310,7 +314,7 @@ fn said(program: &Program) -> Vec<&Sharding> {
 
 /// The axes of all shardings that `program` has.
 fn grid(program: &Program) -> Result<Grid, Error> {
-    let nodes = program.bodies.iter().flat_map(|body| &body.nodes);
+    let nodes = live(program).into_iter().flat_map(|body| &program.bodies[body].nodes);
     let manual = nodes.filter_map(|node| if let Op::Manual { manual, .. } = &node.op { Some(manual) } else { None });
     Grid::new(program.partitions, said(program), manual.flatten().copied())
 }
@@ -319,8 +323,8 @@ fn grid(program: &Program) -> Result<Grid, Error> {
 /// Nothing stands for one of these.
 fn over_devices(program: &Program) -> BTreeSet<(usize, usize)> {
     let mut found = BTreeSet::new();
-    for (body, of) in program.bodies.iter().enumerate() {
-        for (nth, node) in of.nodes.iter().enumerate() {
+    for body in live(program) {
+        for (nth, node) in program.bodies[body].nodes.iter().enumerate() {
             if let Op::Composite(Composite { function, .. }) = node.op {
                 visit(program, &[program.functions[function].body], &mut |op| {
                     if matches!(op, Op::Manual { .. } | Op::Exchange(_) | Op::PartitionId) {
