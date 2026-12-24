@@ -1302,6 +1302,34 @@ fn what_constants_make_and_what_is_computed_again_cost_no_launches() {
     assert_eq!(launches(false), launches(true));
 }
 
+/// What a few instructions compute of a row's numbers, that two loops ask for at every element of theirs, is computed in
+/// both: the program launches as many kernels as one handed it, and computes as by its definition.
+#[test]
+fn what_costs_a_few_instructions_is_computed_in_each_loop_that_asks_for_it() {
+    let program = |given: bool| {
+        let mut maker = Maker::new(1);
+        let (x, s) = (maker.param(Element::F32, &[8, 16]), maker.param(Element::F32, &[8]));
+        let scaled = if given {
+            s
+        } else {
+            let two = maker.splat(0, Element::F32, &[8], 2);
+            let doubled = maker.op(0, Op::Binary(Binary::Multiply), &[s, two], (Element::F32, &[8]));
+            maker.op(0, Op::Binary(Binary::Add), &[doubled, s], (Element::F32, &[8]))
+        };
+        let wide = maker.op(0, Op::Broadcast { dims: vec![0] }, &[scaled], (Element::F32, &[8, 16]));
+        let added = maker.op(0, Op::Binary(Binary::Add), &[x, wide], (Element::F32, &[8, 16]));
+        let product = maker.op(0, Op::Binary(Binary::Multiply), &[x, wide], (Element::F32, &[8, 16]));
+        let sums = maker.reduce(0, product, &[1], Binary::Add, 0);
+        maker.returns(&[added, sums])
+    };
+    let launches = |given: bool| {
+        let (compiled, found, want) = both(&program(given), &mut Random(6));
+        near(&found, &want, &compiled);
+        count(&compiled.steps, &|step| matches!(step.action, Action::Launch(_)))
+    };
+    assert_eq!(launches(false), launches(true));
+}
+
 /// How many steps `is` true of, in loops and out of them.
 fn count(steps: &[Step], is: &dyn Fn(&Step) -> bool) -> usize {
     let inside = |step: &Step| if let Action::Loop { steps, .. } = &step.action { count(steps, is) } else { 0 };

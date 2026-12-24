@@ -8,7 +8,7 @@
 //! operation that joins it asks for the elements of its operands that those come from. By the time an operation is
 //! looked at, everything that uses it has asked.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rime_xla::loops::{
     self, Buffer, Fold, Index, Loops, MOST_BUFFERS, Part, Sort, Store, Ty, has_binary, has_reduction, has_unary,
@@ -222,6 +222,30 @@ const fn is_free(op: &Op) -> bool {
             | Op::Convert
             | Op::Bitcast
     )
+}
+
+/// Whether `op` computes an element of elements at one place in a few instructions: what XLA too computes again in each
+/// loop that asks for it (`InstructionFusion::IsExpensive` in its `instruction_fusion.cc` names the others).
+const fn is_cheap(op: &Op) -> bool {
+    match op {
+        Op::Binary(op) => !matches!(op, Binary::Divide | Binary::Remainder | Binary::Power | Binary::Atan2),
+        Op::Unary(op) => matches!(
+            op,
+            Unary::Abs
+                | Unary::Ceil
+                | Unary::Floor
+                | Unary::IsFinite
+                | Unary::LeadingZeros
+                | Unary::Negate
+                | Unary::Not
+                | Unary::Popcnt
+                | Unary::RoundAwayFromZero
+                | Unary::RoundEven
+                | Unary::Sign
+        ),
+        Op::Compare(_) | Op::Order(_) | Op::Select | Op::Clamp | Op::Fma => true,
+        _ => false,
+    }
 }
 
 /// Whether `op` is only ever where a loop starts.
@@ -621,9 +645,15 @@ impl Pass<'_, '_> {
             return few;
         }
         // Each in a part of its own, so that a part only ever grows by the operations there are.
-        let parts: BTreeMap<usize, usize> = asked.iter().map(|(group, part, _)| (*part, *group)).collect();
+        let parts: BTreeSet<(usize, usize)> = asked.iter().map(|(group, part, _)| (*group, *part)).collect();
+        let once_each = parts.len() == asked.len();
+        // What costs about as little as moving an element is computed again wherever it is asked for: there it is hidden
+        // behind what those loops read and write, and a loop of its own is a launch.
+        if is_cheap(&node.op) {
+            return few && once_each;
+        }
         let (first, _, _) = asked[0];
-        let alone = parts.len() == asked.len() && asked.iter().all(|(group, _, _)| *group == first);
+        let alone = once_each && asked.iter().all(|(group, _, _)| *group == first);
         let steps = asked.iter().map(|(group, part, _)| self.groups[*group].parts[*part].steps());
         few && alone && steps.sum::<u64>() <= of.count() as u64
     }
