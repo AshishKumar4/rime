@@ -1176,12 +1176,15 @@ ptxas: &Path, version: Version) -> Report {
         let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
         check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
     }
-    // Heads wider than 128 with `mma.sync`: four column groups of warps take each gradient's columns in parts of a tile of
-    // 32 rows; heads 256 wide, and 192 over values of 128. Each also over packed documents with selected keys, a separable
-    // bias's gradient and a dropout.
+    // Heads wider than 128 with `mma.sync` and on Hopper: column groups of warps (warpgroups) take each gradient's columns
+    // in parts, four on `mma.sync`'s 32 rows, two on Hopper's 64, which walk the queries twice, `dV` and then `dK` with
+    // `dQ`; heads 256 wide, and 192 over values of 128 (on Hopper in parts of 128 and 64 columns, whole atoms). Each also
+    // over packed documents with selected keys, a separable bias's gradient and a dropout.
     for (label, sm, rows, hd, dv, swz) in [
         ("attn_bwd_wide_sm80", TargetSm::Sm80, 32, 256, 256, SwizzleMode::None),
         ("attn_bwd_latent_sm89", TargetSm::Sm89, 32, 192, 128, SwizzleMode::None),
+        ("attn_bwd_wide_sm90a", TargetSm::Sm90a, 64, 256, 256, SwizzleMode::B128),
+        ("attn_bwd_latent_sm90a", TargetSm::Sm90a, 64, 192, 128, SwizzleMode::B128),
         ("attn_bwd_wide_sm120a", TargetSm::Sm120a, 32, 256, 256, SwizzleMode::B128),
         ("attn_bwd_latent_sm120a", TargetSm::Sm120a, 32, 192, 128, SwizzleMode::B128),
     ] {
