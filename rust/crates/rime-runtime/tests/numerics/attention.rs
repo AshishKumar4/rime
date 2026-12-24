@@ -10,7 +10,7 @@ use rime_ptx::codegen::attention::{
 };
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
-use rime_ptx::codegen::legalize::NvidiaTargetFacts;
+use rime_ptx::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_runtime::{BufferDType, Gpu, Scalar, Stream, Tensor};
 
@@ -191,11 +191,16 @@ fn attention_goes_back_to_the_gradients_of_its_operands() {
     let operands = (all.each_ref())
         .map(|(count, values)| upload(&gpu, &mut stream, &sizes(&[HEADS, *count, HEAD_DIM]), values));
     let [q, k, v, cotangent] = all.map(|(_, values)| wide(&values));
-    for mask in [AttentionMask::Full, AttentionMask::Causal] {
+    // With `mma.sync`, a square of 32 rows too, its four warps in two column groups.
+    let tiles: &[[u32; 4]] = match target {
+        TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm90a => &[[64, 64, 1, 2]],
+        _ => &[[64, 64, 1, 2], [32, 32, 1, 2]],
+    };
+    for (mask, tile) in [AttentionMask::Full, AttentionMask::Causal].into_iter().flat_map(|mask| tiles.iter().map(move |tile| (mask, *tile))) {
         let sees = |query: usize, key: usize| mask == AttentionMask::Full || key <= query;
         let (weights, sums) = weights(&q, &k, sees);
         let (along, expected) = gradients(&weights, [&q, &k, &v, &cotangent]);
-        let kernel = load(&gpu, &attention(target, AttentionDirection::BackwardDkvDq, mask, [64, 64, 1, 2]));
+        let kernel = load(&gpu, &attention(target, AttentionDirection::BackwardDkvDq, mask, tile));
         // Each row's LSE and what its rounding to `f32` lost, as a forward keeps them.
         let tail = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[HEADS, QUERIES]), &tail_of(&sums)).unwrap();
         let [sums, along] = [sums, along].map(|values| {
@@ -208,7 +213,7 @@ fn attention_goes_back_to_the_gradients_of_its_operands() {
         let args = [q, k, v, cotangent, &sums, &tail, &along, &dq];
         stream.run(kernel.launch(&args, &[&dq, &dk, &dv], &[scale_log2e()]).unwrap()).unwrap();
         for ((name, got), want) in [("dq", &dq), ("dk", &dk), ("dv", &dv)].into_iter().zip(&expected) {
-            assert_near(&format!("{mask:?} {name}"), &values(&mut stream, got), want, 0.01);
+            assert_near(&format!("{mask:?} {tile:?} {name}"), &values(&mut stream, got), want, 0.01);
         }
     }
 }
@@ -657,9 +662,13 @@ fn surface_spec(
     pair: bool,
 ) -> AttentionCodegenSpec {
     let family = NvidiaTargetFacts::for_sm(target_sm).unwrap().family;
+    // Heads 256 wide hold one stage of queries on a backward with `mma.sync` (an A100's 164 KiB) and two on Hopper's 227,
+    // two column groups of warps taking each gradient's columns in parts.
+    let one_stage = call.width.max(call.value_width) > 192 && !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma);
     let [block_q, block_kv, cluster_ctas, stages] = match (target_sm, direction) {
         (TargetSm::Sm100a | TargetSm::Sm103a, AttentionDirection::Forward) if pair => [256, 128, 2, 2],
         (TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm90a, AttentionDirection::Forward) => [128, 64, 1, 2],
+        (_, AttentionDirection::BackwardDkvDq) if one_stage => [64, 64, 1, 1],
         _ => [64, 64, 1, 2],
     };
     AttentionCodegenSpec {
@@ -847,10 +856,11 @@ fn attention_takes_its_whole_surface() {
     let (gpu, mut stream, target_sm) = device();
     let call = Call { layout: AttentionLayout::Bshd, batch: 2, heads: 4, kv_heads: 2, queries: 160, keys: 160, width: 64, value_width: 32 };
     let band = Bias::Band { width: BAND as u32, rows: false, heads: true, queries: true, origin_rows: false };
-    let blackwell = matches!(target_sm, TargetSm::Sm100a | TargetSm::Sm103a);
     // Each call with its bias, fill, cap, dropout (its rate, and whether it reads places of the queries and keys) and,
     // quantized, the bound of its codes.
     let qwen = (Call { width: 256, value_width: 256, ..call }, Bias::Key { rows: false, heads: true }, None, Some(20.0f32), Some((0.1, false)), None);
+    // Query and key heads 192 wide over values of 128, as DeepSeek's latent heads train.
+    let latent = (Call { width: 192, value_width: 128, ..call }, Bias::Separable, None, None, None, None);
     let bhsd = Call { layout: AttentionLayout::Bhsd, ..call };
     let cases = [
         (call, band, Some(-0.7 * f32::MAX), None, Some((0.25, true)), None),
@@ -858,7 +868,7 @@ fn attention_takes_its_whole_surface() {
         (bhsd, Bias::Dense { rows: true, heads: false }, Some(-1.5f32), None, None, None),
         (bhsd, Bias::Key { rows: false, heads: true }, None, Some(20.0), None, Some(127.5)),
     ];
-    for (call, bias, fill, cap, dropout, rounds) in cases.into_iter().chain(blackwell.then_some(qwen)) {
+    for (call, bias, fill, cap, dropout, rounds) in cases.into_iter().chain([qwen, latent]) {
         let layout = call.layout;
         let (b, h, sq) = (call.batch, call.heads, call.queries);
         let bias = BiasCase::new(bias, call);

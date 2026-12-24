@@ -187,8 +187,9 @@ def PrefillFamilyTilesOk (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : B
     (block_q = 64 ∨ block_q = 128 ∨ (block_q = 256 ∧ is_bwd = false)) ∧
     (is_bwd = true → block_kv = 64 ∨ block_kv = 128)) ∧
   (family ≠ .BlackwellTcgen05Tmem →
-    (block_q = 64 ∨ (block_q = 128 ∧ family = .HopperWgmmaTma ∧ is_bwd = false)) ∧
-    (is_bwd = true → block_kv = 64 ∧ head_dim ≤ 128 ∧ value_dim ≤ 128) ∧
+    (block_q = 64 ∨ (block_q = 128 ∧ family = .HopperWgmmaTma ∧ is_bwd = false) ∨
+      (block_q = 32 ∧ is_bwd = true ∧ family ≠ .HopperWgmmaTma)) ∧
+    (is_bwd = true → block_kv = block_q) ∧
     (family ≠ .HopperWgmmaTma → block_kv ≤ 128))
 
 private theorem alignUp_eq_of_bounds {x v a : Nat}
@@ -1424,7 +1425,8 @@ private theorem derive_prefill_tmem_spec
 @[step]
 private theorem warpgroups_hold_spec (is_hopper is_bwd : Bool) (rows : Std.U32) :
     codegen.attention.plan.warpgroups_hold is_hopper is_bwd rows ⦃ r =>
-      r = true → rows.val = 64 ∨ (rows.val = 128 ∧ is_hopper = true ∧ is_bwd = false) ⦄ := by
+      r = true → rows.val = 64 ∨ (rows.val = 128 ∧ is_hopper = true ∧ is_bwd = false) ∨
+        (rows.val = 32 ∧ is_bwd = true ∧ is_hopper = false) ⦄ := by
   unfold codegen.attention.plan.warpgroups_hold
   by_cases h64 : rows = 64#u32
   · simp only [h64, ↓reduceIte, WP.spec_ok]; intro _; exact Or.inl rfl
@@ -1435,9 +1437,18 @@ private theorem warpgroups_hold_spec (is_hopper is_bwd : Bool) (rows : Std.U32) 
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; exact absurd h (by decide)
       · simp only [↓reduceIte, WP.spec_ok]
         cases is_bwd
-        · intro _; right; refine ⟨rfl, ?_, ?_⟩ <;> simp
+        · intro _; right; left; refine ⟨rfl, ?_, ?_⟩ <;> simp
         · intro h; exact absurd h (by decide)
-    · simp only [h128, ↓reduceIte, WP.spec_ok]; intro h; cases h
+    · simp only [h128, ↓reduceIte]
+      by_cases h32 : rows = 32#u32
+      · simp only [h32, ↓reduceIte]
+        cases is_bwd
+        · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; exact absurd h (by decide)
+        · simp only [↓reduceIte, WP.spec_ok]
+          cases is_hopper
+          · intro _; right; right; refine ⟨rfl, ?_, ?_⟩ <;> simp
+          · intro h; exact absurd h (by decide)
+      · simp only [h32, ↓reduceIte, WP.spec_ok]; intro h; cases h
 
 @[step]
 private theorem blackwell_rows_hold_spec (rows : Std.U32) (is_bwd uses_cta_group_2 : Bool) :
@@ -1730,29 +1741,35 @@ private theorem validate_prefill_tiles_spec
                     rw [h256] at hr
                     refine ⟨by scalar_tac, by scalar_tac, hkv_mod, hr.1, hr.2.1, hr.2.2.1, hr.2.2.2.1, hr.2.2.2.2.1,
                       hr.2.2.2.2.2, (fun h => nomatch h), fun _ => ⟨?_, (fun h => by cases h), ?_⟩⟩
-                    · rcases hq_ok with h | ⟨h, hh, hb⟩
+                    · rcases hq_ok with h | ⟨h, hh, hb⟩ | ⟨_, hb, _⟩
                       · exact Or.inl h
-                      · first | exact absurd hh (by decide) | exact Or.inr ⟨h, rfl, hb⟩
+                      · first | exact absurd hh (by decide) | exact Or.inr (Or.inl ⟨h, rfl, hb⟩)
+                      · exact absurd hb (by decide)
                     intro hnhop
                     first | (exact absurd rfl hnhop) | scalar_tac
           · simp only [↓reduceIte, bind_ok]
-            cases hkv64 : (block_kv != 64#u32)
+            -- A backward's tile is square: its keys are its rows of queries, 64 or 32 of them.
+            cases hkvq : (block_kv != local_q)
             · simp only [Bool.false_eq_true, ↓reduceIte]
-              have hkv_eq : block_kv.val = 64 := by
-                have hne : ¬ (block_kv != 64#u32) = true := by simp [hkv64]
-                simpa [bne_iff_ne] using hne
-              apply WP.spec_mono (hnon_bw_d 128#u32)
+              have hkv_eq : block_kv.val = local_q.val := by
+                have hne : ¬ (block_kv != local_q) = true := by simp [hkvq]
+                have heq : block_kv = local_q := by simpa [bne_iff_ne] using hne
+                rw [heq]
+              apply WP.spec_mono (hnon_bw_d 256#u32)
               intro r hr; cases r with
               | Err _ => trivial
               | Ok _ =>
-                have h128 : (128#u32 : U32).val = 128 := by decide
-                rw [h128] at hr
-                obtain ⟨hd16, hd128, hdm, hv16, hv128, hvm⟩ := hr
-                refine ⟨by omega, by omega, by omega, hd16, by omega, hdm, hv16, by omega, hvm,
-                  (fun h => nomatch h), fun _ => ⟨?_, fun _ => ⟨hkv_eq, hd128, hv128⟩, fun _ => by omega⟩⟩
-                rcases hq_ok with h | ⟨_, _, hb⟩
-                · exact Or.inl h
+                have h256 : (256#u32 : U32).val = 256 := by decide
+                rw [h256] at hr
+                obtain ⟨hd16, hd256, hdm, hv16, hv256, hvm⟩ := hr
+                rcases hq_ok with h | ⟨_, _, hb⟩ | ⟨h, _, hh⟩
+                · exact ⟨by omega, by omega, by omega, hd16, hd256, hdm, hv16, hv256, hvm,
+                    (fun h => nomatch h), fun _ => ⟨Or.inl h, fun _ => hkv_eq, fun _ => by omega⟩⟩
                 · exact absurd hb (by decide)
+                · refine ⟨by omega, by omega, by omega, hd16, hd256, hdm, hv16, hv256, hvm,
+                    (fun h => nomatch h), fun _ => ⟨Or.inr (Or.inr ⟨h, rfl, ?_⟩), fun _ => hkv_eq, fun _ => by omega⟩⟩
+                  intro hhop
+                  first | exact absurd hhop (by decide) | exact absurd hh (by decide)
             · simp only [↓reduceIte, WP.spec_ok]
       · simp only [↓reduceIte, WP.spec_ok]
 
@@ -2162,10 +2179,9 @@ private theorem derive_prefill_resources_spec
                 refine ⟨h32c, hb, fun hfw => ?_⟩
                 rw [← hpc hbw hfw]
                 exact hf hfw
-              -- Every family's thread count lies in `128..=384`.
+              -- Every family's thread count lies in `128..=384`: a backward's 128, or 256 with two column groups.
               split
-              · simp only [WP.spec_ok]
-                exact ⟨hr1, by decide, by decide, hr2.2.1, htm⟩
+              · split_ifs <;> simp only [WP.spec_ok] <;> exact ⟨hr1, by decide, by decide, hr2.2.1, htm⟩
               · cases is_hopper
                 · simp only [Bool.false_eq_true, ↓reduceIte]
                   cases is_blackwell_dc

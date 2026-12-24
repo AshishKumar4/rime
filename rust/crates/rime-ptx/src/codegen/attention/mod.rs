@@ -785,7 +785,7 @@ pub fn emit_attention_ptx_with_facts(
             bwd::build_blackwell_tcgen05_attn_bwd_kernel(spec, tmem_columns, threads_per_block)
         }
         (AttentionDirection::BackwardDkvDq, NvidiaIsaFamily::HopperWgmmaTma) => {
-            bwd::build_hopper_wgmma_attn_bwd_kernel(spec)
+            bwd::build_hopper_wgmma_attn_bwd_kernel(spec, threads_per_block)
         }
         (AttentionDirection::BackwardDkvDq, NvidiaIsaFamily::BlackwellConsumerMmaTma) => {
             bwd::build_mma_sync_attn_bwd_kernel(spec, threads_per_block, true)
@@ -7082,8 +7082,8 @@ mod kani_proofs {
             if matches!(direction, AttentionDirection::BackwardDkvDq) {
                 assert!(!spec.uses_cta_group_2);
                 if !matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
-                    assert!(spec.head_dim <= 128);
-                    assert_eq!(spec.block_kv, 64);
+                    assert!(spec.head_dim <= 256);
+                    assert_eq!(spec.block_kv, spec.block_q);
                 }
             }
             if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {

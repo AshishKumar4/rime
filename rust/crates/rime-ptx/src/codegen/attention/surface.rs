@@ -2202,6 +2202,17 @@ pub(super) fn emit_reciprocal(body: &mut Vec<String>, spec: &AttentionCodegenSpe
     });
 }
 
+/// Emits `%rd_off`, the byte offset of the statistic (`f32`) of query `tok` of head `bh` (flattened) in `[BH, Sq]`
+/// (`[B, Hq, Sq]`), through `tmp`.
+pub(super) fn emit_stats_row_offset(body: &mut Vec<String>, (bh, tok): (&str, &str), tmp: &str) {
+    body.extend([
+        format!("mul.wide.u32 %rd_off, {bh}, %r_seq_q;"),
+        format!("cvt.u64.u32 {tmp}, {tok};"),
+        format!("add.u64 %rd_off, %rd_off, {tmp};"),
+        "shl.b64 %rd_off, %rd_off, 2;".into(),
+    ]);
+}
+
 /// Emits `dst`, the address of row `row`'s carried sum of values (the output's layout).
 pub(super) fn emit_initial_values_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str, row: &QueryRow) {
     body.extend(["ld.param.u64 %rd_sf_ptr, [ptr_initial_acc];".into(), "cvta.to.global.u64 %rd_sf_ptr, %rd_sf_ptr;".into()]);
