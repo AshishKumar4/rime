@@ -15,6 +15,7 @@
 //! - Passes EVERY variant through `legalize_nvidia_request` with derived SMEM, TMEM, register,
 //!   and barrier budgets.
 
+pub mod bits;
 mod bwd;
 mod codes;
 pub mod decode;

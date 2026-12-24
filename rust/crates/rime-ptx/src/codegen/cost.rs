@@ -17,7 +17,8 @@ use rime_facts::work::{
 use crate::codegen::attention::AttentionMask;
 use crate::codegen::attention::plan::{
     AttentionLaunchPlan, AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind,
-    blackwell_prefill_consumers, derive_attention_plan,
+    blackwell_prefill_consumers, derive_attention_plan, prefill_pv_k, value_part, value_parts,
+    values_share_keys,
 };
 use crate::codegen::gemm::plan::{
     GemmKernelKind, GemmLaunchPlan, GemmPlanError, GemmPlanRequest, derive_gemm_plan,
@@ -289,9 +290,13 @@ fn prefill_key_tiles(req: &AttentionPlanRequest, block_q: u32, block_kv: u32) ->
         .collect()
 }
 
-/// What a prefill forward of `plan` makes the device do: per tile of keys, both products of every softmax warpgroup, a
-/// probability for each score (masked ones on the tiles a mask cuts), its stage of keys and values, and per tile of
-/// queries its queries, outputs and sums. The program that walks the most tiles is the longest chain.
+/// What a prefill forward of `plan` makes the device do. Each part of the value head (`value_parts`, a CTA's) walks the
+/// tiles of keys: both products of every softmax warpgroup over the heads' tile columns, the scores' by the query and key
+/// heads and `P · V`'s by its part of the values (Lean `forwardMacs`), a probability for each score (masked ones on the
+/// tiles a mask cuts), its stage of keys and of its values unless it reads them from the keys' (`values_share_keys`), and
+/// per tile of queries its queries. The call reads its queries, keys and values (none past the keys where they are the
+/// keys' leading columns) and writes its outputs and both words of each row's statistics once. The program that walks the
+/// most tiles is the longest chain.
 fn attention_work(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) -> Option<Work> {
     let tiles = prefill_key_tiles(req, plan.block_q, plan.block_kv);
     let walked = tiles.iter().sum::<u64>() as f64;
@@ -299,26 +304,29 @@ fn attention_work(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) -> Opt
     let heads = f64::from(req.batch) * f64::from(req.num_q_heads);
     let kv_heads = f64::from(req.batch) * f64::from(req.num_kv_heads);
     let (block_q, block_kv) = (f64::from(plan.block_q), f64::from(plan.block_kv));
-    let (head_dim, value_dim) = (f64::from(plan.head_dim), f64::from(plan.value_dim));
+    // The plan's heads are as wide as their tiles.
+    let (head_cols, value_cols) = (plan.head_dim, plan.value_dim);
+    let (parts, part) = (value_parts(false, value_cols), value_part(false, value_cols));
+    let blackwell = plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem;
+    let pv_k = prefill_pv_k(blackwell, false, req.dtype, plan.block_kv).ok()?;
+    let (part_bytes, value_bytes) = (req.dtype.checked_tile_bytes(part)?, req.dtype.checked_tile_bytes(value_cols)?);
+    let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
+    let shares =
+        values_share_keys(false, req.values_in_key, req.staged_key_bytes, cta_div, plan.block_kv, pv_k, part_bytes, value_bytes);
+    let (head_cols, part, pv_k, parts) = (f64::from(head_cols), f64::from(part), f64::from(pv_k), f64::from(parts));
     let element = f64::from(req.dtype.element_bits()) / 8.0;
-    // Blackwell multiplies `P` by `V` a whole `tcgen05` step of keys at a time.
-    let pv_k = f64::from(match plan.family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => plan.block_kv.next_multiple_of(req.dtype.tcgen05_k()),
-        _ => plan.block_kv,
-    });
-    let scores = walked * block_q * block_kv * heads;
+    let rows = f64::from(req.seq_q) * heads;
+    let scores = parts * walked * block_q * block_kv * heads;
     // A mask cuts the tiles that hold the diagonal or the end of the keys, which take a compare and a select a score.
     let cut = match req.mask {
         AttentionMask::Full => f64::from(u32::from(!req.seq_kv.is_multiple_of(plan.block_kv))) * tiles.len() as f64,
         _ => (block_q / block_kv).ceil().max(1.0) * tiles.len() as f64,
     }
-    .min(walked);
-    // The scores' products take the query and key heads, `P · V`'s the value heads.
-    let mut work = products_of(req.dtype, 2.0 * walked * block_q * (block_kv * head_dim + pv_k * value_dim) * heads)?;
-    let stage_bytes = (block_kv * head_dim + pv_k * value_dim) * element;
-    let queries = f64::from(req.seq_q) * head_dim * heads;
-    let outputs = f64::from(req.seq_q) * value_dim * heads;
-    let staged = walked * stage_bytes * heads + queries * element;
+    .min(walked)
+        * parts;
+    let mut work = products_of(req.dtype, 2.0 * parts * walked * block_q * (block_kv * head_cols + pv_k * part) * heads)?;
+    let stage_bytes = (block_kv * head_cols + if shares { 0.0 } else { pv_k * part }) * element;
+    let staged = parts * (walked * stage_bytes * heads + rows * head_cols * element);
     let consumers = f64::from(match plan.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
             blackwell_prefill_consumers(plan.block_q / if plan.uses_cta_group_2 { 2 } else { 1 })
@@ -326,22 +334,24 @@ fn attention_work(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) -> Opt
         NvidiaIsaFamily::HopperWgmmaTma => (plan.block_q / 64).max(1),
         _ => 1,
     });
-    work.exponentials = scores + walked * block_q * heads;
+    let outputs = rows * f64::from(req.value_dim) * 4.0;
+    let values = if req.values_in_key { 0.0 } else { f64::from(req.value_dim) };
+    work.exponentials = scores + parts * walked * block_q * heads;
     work.operations = 4.0 * scores + 3.0 * cut * block_q * block_kv * heads;
     work.conversions = scores / 2.0;
-    work.device_bytes = queries * element
-        + f64::from(req.seq_kv) * (head_dim + value_dim) * element * kv_heads
-        + outputs * 4.0
-        + f64::from(req.seq_q) * heads * 4.0;
-    work.l2_bytes = staged + outputs * 4.0;
+    work.device_bytes = rows * f64::from(req.head_dim) * element
+        + f64::from(req.seq_kv) * (f64::from(req.head_dim) + values) * element * kv_heads
+        + outputs
+        + 2.0 * rows * 4.0;
+    work.l2_bytes = staged + outputs;
     // Each warpgroup's products read its queries, the keys and the values of a tile.
     work.shared_bytes =
-        staged + walked * (block_q * head_dim + consumers * block_kv * (head_dim + value_dim)) * element * heads;
+        staged + parts * walked * (block_q * head_cols + consumers * (block_kv * head_cols + pv_k * part)) * element * heads;
     work.kernels = 1.0;
     let steps = longest * consumers;
     work.chains = vec![Chain {
         products: 2.0 * steps,
-        columns: steps * (block_kv + value_dim),
+        columns: steps * (block_kv + part),
         barriers: steps,
         copies: longest,
         copy_bytes: longest * stage_bytes,
@@ -363,7 +373,8 @@ fn attention_launch_geometry(
     let programs = i64::from(req.seq_q.div_ceil(plan.block_q))
         * i64::from(req.batch)
         * i64::from(req.num_q_heads)
-        * i64::from(plan.cluster_ctas.max(1));
+        * i64::from(plan.cluster_ctas.max(1))
+        * i64::from(value_parts(false, plan.value_dim));
     let by_threads = facts.resident_threads / plan.threads_per_block.max(1);
     let by_memory = facts.max_smem_bytes / plan.smem_bytes.max(1);
     let by_tmem = facts.max_tmem_columns.checked_div(plan.tmem_columns).unwrap_or(u32::MAX);
@@ -1296,6 +1307,40 @@ mod tests {
                 let asked = AttentionPlanRequest { requested_block_kv: 32, ..req };
                 assert_eq!(cheapest_attention_request(asked, &facts).unwrap().requested_block_kv, 32);
             }
+        }
+    }
+
+    /// Lean's `forwardMacs`: each of `parts` CTAs multiplies every tile's `bq × bkv` scores over `dcols` columns and
+    /// `P · V` over `pvk` keys and its part's `vpart` columns.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_macs(heads: u64, sq: u64, skv: u64, bq: u64, bkv: u64, pvk: u64, dcols: u64, vpart: u64, parts: u64) -> u64 {
+        heads * (sq.div_ceil(bq) * skv.div_ceil(bkv)) * (parts * (bq * (bkv * dcols + pvk * vpart)))
+    }
+
+    /// Absorbed MLA, keys 576 wide whose leading 400 columns are the values: each of the two parts of 208 columns
+    /// multiplies the whole scores again (Lean `forwardMacs`, which `plan_forward_macs` bounds), and the call reads the
+    /// values with the keys, once.
+    #[test]
+    fn value_parts_multiply_the_scores_again_and_values_in_keys_come_once() {
+        let req = AttentionPlanRequest {
+            num_q_heads: 16,
+            num_kv_heads: 1,
+            head_dim: 576,
+            value_dim: 400,
+            values_in_key: true,
+            ..prefill(1024, 576, AttentionMask::Full)
+        };
+        for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm103a] {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            let plan = derive_attention_plan(req, facts).unwrap_or_else(|e| panic!("{sm:?}: {e:?}"));
+            let work = attention_work(&req, &plan).unwrap();
+            let blackwell = plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem;
+            let pv_k = prefill_pv_k(blackwell, false, req.dtype, plan.block_kv).unwrap();
+            let (bq, bkv) = (u64::from(plan.block_q), u64::from(plan.block_kv));
+            let macs = forward_macs(16, 1024, 1024, bq, bkv, pv_k.into(), 576, 208, 2);
+            assert_eq!(work.flops, 2.0 * macs as f64, "{sm:?}");
+            let apart = attention_work(&AttentionPlanRequest { values_in_key: false, ..req }, &plan).unwrap();
+            assert_eq!(apart.device_bytes - work.device_bytes, 1024.0 * 400.0 * 2.0, "{sm:?}");
         }
     }
 
