@@ -241,7 +241,7 @@ fn try_fuse_matmul(
             let bare_req = GemmPlanRequest { output_dtype: bare_out_dt, ..req };
             let bare_spec = Stage4GemmSpec { req: bare_req, ..spec };
             if let (Ok(bare_planned), Some(fused_lp)) =
-                (plan_stage4_gemm_hooked(bare_spec, target, Hooks::NONE), fused_planned.launch_plan.as_ref())
+                (plan_stage4_gemm_hooked(bare_spec, target, Hooks::default()), fused_planned.launch_plan.as_ref())
             {
                 if let (Some(bare_lp), Ok(Some(fused_s))) = (
                     bare_planned.launch_plan.as_ref(),

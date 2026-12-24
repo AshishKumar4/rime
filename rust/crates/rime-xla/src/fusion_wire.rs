@@ -725,9 +725,15 @@ mod tests {
             operands,
             results,
             output_aliases: plan_resp.output_aliases,
+            ptxas_path: None,
+            scratch_dir: None,
         };
         let compiled = compile_kernel(&compile_req).expect("compile_kernel to real verified PTX");
         assert!(!compiled.launches.is_empty());
-        assert!(compiled.launches[0].ptx_text.contains(".visible .entry"));
+        assert!(!compiled.launches[0].entry_symbol.is_empty());
+        match &compiled.launches[0].payload {
+            crate::wire::CompiledKernelPayload::Ptx(ptx) => assert!(ptx.contains(".visible .entry")),
+            crate::wire::CompiledKernelPayload::Cubin(bytes) => assert!(!bytes.is_empty()),
+        }
     }
 }

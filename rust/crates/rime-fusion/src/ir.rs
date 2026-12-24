@@ -68,8 +68,8 @@ impl Dtype {
         match self {
             Self::Bf16 => Some(MmaDType::Bf16),
             Self::F16 => Some(MmaDType::F16),
-            Self::F8E4M3Fn => Some(MmaDType::Fp8E4M3),
-            Self::F8E5M2 => Some(MmaDType::Fp8E5M2),
+            Self::F8E4M3Fn => Some(MmaDType::F8E4M3),
+            Self::F8E5M2 => Some(MmaDType::F8E5M2),
             _ => None,
         }
     }

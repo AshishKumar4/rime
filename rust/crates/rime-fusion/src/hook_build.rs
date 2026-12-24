@@ -254,7 +254,7 @@ pub fn compile_hook_subgraph(
         env.insert(seed, hv);
     }
 
-    let mut resolve_operand = |v: ValueId,
+    let resolve_operand = |v: ValueId,
                                builder: &mut Builder,
                                env: &mut HashMap<ValueId, HookVal>,
                                side_map: &mut HashMap<(ValueId, Index), u8>,
