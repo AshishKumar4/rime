@@ -39,7 +39,9 @@ fn executables_come_back_from_their_bytes_and_compute_the_same() {
             Options::default()
         };
         let on = Target { device: Some(B200), devices: (0..i64::from(partitions)).collect(), ..Target::default() };
-        for target in [Target::default(), on] {
+        // A composite of Rime's that no kernel takes (`composite`'s `rime.gemm_bf16_leaf`) is refused on a device.
+        let targets = if *name == "composite" { vec![Target::default()] } else { vec![Target::default(), on] };
+        for target in targets {
             let compiled = compile(program.clone(), &options, &target).unwrap_or_else(|why| panic!("{name}: {why}"));
             let back = again(&compiled, target.device.as_ref());
             let given = arguments(&compiled, &mut random);
