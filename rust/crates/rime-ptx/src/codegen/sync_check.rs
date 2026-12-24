@@ -55,7 +55,7 @@ pub(crate) struct WsSide {
     pub empty: String,
     pub wait: String,
     pub arrive: String,
-    pub turns: Option<OwnedTurns>,
+    pub turns: Option<Box<OwnedTurns>>,
     pub role: WsRole,
 }
 

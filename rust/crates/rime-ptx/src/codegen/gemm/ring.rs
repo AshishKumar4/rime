@@ -388,7 +388,9 @@ impl WsRing<'_> {
             empty: self.empty.into(),
             wait: self.wait.into(),
             arrive: self.arrive.into(),
-            turns: self.turns.map(|turns| OwnedTurns { counter: turns.counter.into(), full: turns.full.map(Into::into) }),
+            turns: self
+                .turns
+                .map(|turns| Box::new(OwnedTurns { counter: turns.counter.into(), full: turns.full.map(Into::into) })),
             role,
         })
     }
