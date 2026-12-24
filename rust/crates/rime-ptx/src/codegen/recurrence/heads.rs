@@ -145,17 +145,11 @@ pub(super) fn emit_fork_entry(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSp
 pub(super) fn emit_entry_block(
     body: &mut Vec<String>,
     spec: ChunkRecurrenceBwdSpec,
-    (heads, key_dim, value_dim): (u32, u32, u32),
+    state: (u32, u32, u32),
     voff_bytes: &str,
 ) {
-    body.push(format!("mul.wide.u32 %rd_entry, %r_b, {};", spec.slots.entries));
-    body.push("cvt.u64.u32 %rd_tmp, %r_fentry;".into());
-    body.push("add.u64 %rd_entry, %rd_entry, %rd_tmp;".into());
-    body.push(format!("mul.lo.u64 %rd_entry, %rd_entry, {heads};"));
-    body.push("cvt.u64.u32 %rd_tmp, %r_h;".into());
-    body.push("add.u64 %rd_entry, %rd_entry, %rd_tmp;".into());
-    body.push(format!("mul.lo.u64 %rd_entry, %rd_entry, {};", u64::from(key_dim) * u64::from(value_dim) * 4));
-    body.push(format!("add.u64 %rd_entry, %rd_entry, {voff_bytes};"));
+    let rows = spec.slots.entries.to_string();
+    emit_block_address(body, "%rd_entry", (&rows, "%r_fentry"), state, voff_bytes);
     body.push("add.u64 %rd_entry, %rd_entry, %rd_entries;".into());
 }
 
@@ -164,9 +158,35 @@ pub(super) fn emit_entry_block(
 pub(super) fn emit_entry_element(body: &mut Vec<String>, (key_dim, value_dim): (u32, u32)) {
     body.push(format!("setp.lt.u32 %p_entered, %r_lr, {key_dim};"));
     body.push("and.pred %p_entered, %p_entered, %p_entry;".into());
+    emit_block_element(body, "%rd_entry", value_dim);
+}
+
+/// `dst`, the byte offset of the CTA's block of `slot` (a register) of a `[B, rows, Hv, Dk, Dv]` table of states
+/// (`rows` a register or an immediate) at row `%r_b` and value head `%r_h`, its values from `voff_bytes` on: `((b
+/// rows + slot) Hv + h) Dk Dv` floats, in 64 bits. A table's slots' and its documents' entry writes' alike.
+fn emit_block_address(
+    body: &mut Vec<String>,
+    dst: &str,
+    (rows, slot): (&str, &str),
+    (heads, key_dim, value_dim): (u32, u32, u32),
+    voff_bytes: &str,
+) {
+    body.push(format!("mul.wide.u32 {dst}, %r_b, {rows};"));
+    body.push(format!("cvt.u64.u32 %rd_tmp, {slot};"));
+    body.push(format!("add.u64 {dst}, {dst}, %rd_tmp;"));
+    body.push(format!("mul.lo.u64 {dst}, {dst}, {heads};"));
+    body.push("cvt.u64.u32 %rd_tmp, %r_h;".into());
+    body.push(format!("add.u64 {dst}, {dst}, %rd_tmp;"));
+    body.push(format!("mul.lo.u64 {dst}, {dst}, {};", u64::from(key_dim) * u64::from(value_dim) * 4));
+    body.push(format!("add.u64 {dst}, {dst}, {voff_bytes};"));
+}
+
+/// `%rd_ptr`, element `(%r_lr, %r_lc)` of the block at `block` (`emit_block_address`'s), its rows `value_dim` floats
+/// apart.
+fn emit_block_element(body: &mut Vec<String>, block: &str, value_dim: u32) {
     body.push(format!("mad.lo.u32 %r_idx, %r_lr, {value_dim}, %r_lc;"));
     body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
-    body.push("add.u64 %rd_ptr, %rd_entry, %rd_off;".into());
+    body.push(format!("add.u64 %rd_ptr, {block}, %rd_off;"));
 }
 
 /// Every element `(%r_lr, %r_lc)` of a `[rows, cols]` tile by the CTA's `threads` in turn (`%r_i` its index),
@@ -194,9 +214,7 @@ pub(super) fn emit_each_element(
 /// `%rd_ptr`, element `(%r_lr, %r_lc)` of the slot block at `%rd_slot` (`emit_slot_block`), its rows `value_dim`
 /// floats apart.
 pub(super) fn emit_slot_element(body: &mut Vec<String>, value_dim: u32) {
-    body.push(format!("mad.lo.u32 %r_idx, %r_lr, {value_dim}, %r_lc;"));
-    body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
-    body.push("add.u64 %rd_ptr, %rd_slot, %rd_off;".into());
+    emit_block_element(body, "%rd_slot", value_dim);
 }
 
 /// `%rd_slot`, the address of the CTA's block of table slot `slot` (a register, one-based, past zero; `ChunkSlots`)
@@ -206,7 +224,7 @@ pub(super) fn emit_slot_element(body: &mut Vec<String>, value_dim: u32) {
 pub(super) fn emit_slot_block(
     body: &mut Vec<String>,
     spec: ChunkRecurrenceBwdSpec,
-    (heads, key_dim, value_dim): (u32, u32, u32),
+    state: (u32, u32, u32),
     slot: &str,
     (given, held): (&str, &str),
     voff_bytes: &str,
@@ -216,15 +234,7 @@ pub(super) fn emit_slot_block(
     body.push(format!("setp.lt.u32 %p_given, %r_fslot, {count};"));
     body.push(format!("@!%p_given sub.u32 %r_fslot, %r_fslot, {count};"));
     body.push(format!("selp.u32 %r_frows, {count}, {stored}, %p_given;"));
-    // `((b rows + slot) Hv + h) Dk Dv` floats, in 64 bits.
-    body.push("mul.wide.u32 %rd_slot, %r_b, %r_frows;".into());
-    body.push("cvt.u64.u32 %rd_tmp, %r_fslot;".into());
-    body.push("add.u64 %rd_slot, %rd_slot, %rd_tmp;".into());
-    body.push(format!("mul.lo.u64 %rd_slot, %rd_slot, {heads};"));
-    body.push("cvt.u64.u32 %rd_tmp, %r_h;".into());
-    body.push("add.u64 %rd_slot, %rd_slot, %rd_tmp;".into());
-    body.push(format!("mul.lo.u64 %rd_slot, %rd_slot, {};", u64::from(key_dim) * u64::from(value_dim) * 4));
-    body.push(format!("add.u64 %rd_slot, %rd_slot, {voff_bytes};"));
+    emit_block_address(body, "%rd_slot", ("%r_frows", "%r_fslot"), state, voff_bytes);
     body.push(format!("selp.b64 %rd_tmp, {given}, {held}, %p_given;"));
     body.push("add.u64 %rd_slot, %rd_slot, %rd_tmp;".into());
 }

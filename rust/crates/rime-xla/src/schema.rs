@@ -1608,7 +1608,13 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("chunks", "has_chunks"),
             opt_slot("forks", "slots_given > 0"),
         ],
-        results: &[req_slot("dh_chunks"), req_slot("dh0"), req_slot("dv_new"), opt_slot("dheld", "slots_held > 0")],
+        results: &[
+            req_slot("dh_chunks"),
+            req_slot("dh0"),
+            req_slot("dv_new"),
+            opt_slot("dheld", "slots_held > 0"),
+            opt_slot("dentries", "slots_entries > 0"),
+        ],
     },
     CompositeSchema {
         name: COMPOSITE_RECURRENCE_CHUNK_BWD_WY_KEY,
@@ -1662,6 +1668,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("h0", "has_state_in"),
             opt_slot("chunks", "has_chunks"),
             opt_slot("forks", "slots_given > 0"),
+            opt_slot("entries", "slots_entries > 0"),
         ],
         results: &[
             req_slot("h_chunks"),
