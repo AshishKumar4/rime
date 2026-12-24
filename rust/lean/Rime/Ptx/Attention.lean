@@ -1781,7 +1781,7 @@ private theorem key_tile_sets_spec (family : codegen.legalize.NvidiaIsaFamily) (
 private theorem code_areas_spec (family : codegen.legalize.NvidiaIsaFamily) (stages : Std.U32) :
     codegen.attention.plan.code_areas family stages ⦃ n => n.val = codeAreas family stages.val ⦄ := by
   unfold codegen.attention.plan.code_areas
-  cases family <;> simp [codeAreas] <;> decide
+  cases family <;> simp [codeAreas]
 
 @[step]
 private theorem compute_prefill_smem_for_cfg_spec
