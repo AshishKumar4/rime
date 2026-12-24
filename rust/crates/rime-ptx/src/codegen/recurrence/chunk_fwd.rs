@@ -1691,8 +1691,14 @@ fn plan_chunk_fwd_o_internal(
     let layout = derive_chunk_fwd_o_layout(req.decay, req.key_dim, bv)?;
     let (dk, dv, hv, hk) = (req.key_dim, req.value_dim, req.num_heads, spec.key_heads());
     let io = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
-    // Its output in the tokens' dtype, or fp32 where its caller reads it wide (`ChunkRecurrenceBwdSpec::wide`).
-    let out = if spec.wide { dtype_bit(BufferDType::F32) } else { io };
+    // Its output in the tokens' dtype, or fp32 whatever theirs where its caller reads it wide
+    // (`ChunkRecurrenceBwdSpec::wide`).
+    let narrow = token_operand(io, hv, dv);
+    let output = if spec.wide {
+        FormalBufferSpec { dtype_mask: dtype_bit(BufferDType::F32), same_dtype_as_arg: None, ..narrow }
+    } else {
+        narrow
+    };
     let mut params = ["p_q", "p_k", "p_v_new", "p_h_chunks"].map(pointer).to_vec();
     let mut arg_specs = vec![
         leading_operand(io, hk, dk),
@@ -1710,7 +1716,7 @@ fn plan_chunk_fwd_o_internal(
         shape: format!("_bv{bv}{}", if spec.wide { "_wide" } else { "" }),
         params,
         arg_specs,
-        ret_specs: vec![token_operand(out, hv, dv)],
+        ret_specs: vec![output],
         grid_rules: [chunk_grid(spec), value_head_rows(hv), GridDimRule::Fixed(dv / bv)],
         value_block: bv,
         stages: 1,
