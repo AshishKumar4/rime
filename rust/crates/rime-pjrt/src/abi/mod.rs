@@ -441,7 +441,8 @@ unsafe extern "C" fn attach(
 impl ClientHandle {
     fn new(client: Client) -> Self {
         let backend = client.backend();
-        let (name, version) = (backend.name().to_owned(), backend.version().to_owned());
+        // A frontend keys what it keeps compiled by the version, which names the build that compiled it.
+        let (name, version) = (backend.name().to_owned(), format!("{} (build {})", backend.version(), crate::BUILD));
         let mut handle =
             Self { name, version, devices: vec![], memories: vec![], descriptions: vec![], client: Arc::new(client) };
         for (nth, id) in handle.client.devices().iter().enumerate() {
@@ -480,6 +481,16 @@ impl ClientHandle {
         let nth = self.client.devices().iter().position(|known| *known == device);
         let nth = nth.ok_or_else(|| Error::not_found(format!("there is no device {device}")))?;
         Ok((self.devices[nth], self.memories[nth]))
+    }
+
+    /// The handle of `executable`, one of this client's, on its devices.
+    fn loaded(&self, executable: Executable) -> Result<*mut PJRT_LoadedExecutable, Error> {
+        let executable = Arc::new(executable);
+        let places = executable.devices().iter().map(|device| self.place(*device));
+        let (devices, memories) = places.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
+        let numbers = (0..executable.devices().len() as c_int).map(|partition| PJRT_LogicalDeviceIds { replica: 0, partition });
+        let numbers = numbers.collect();
+        Ok(Box::into_raw(Box::new(LoadedHandle { executable, devices, memories, numbers })).cast())
     }
 }
 
@@ -683,12 +694,24 @@ functions! {
         }
         let code = elements((*program).code.cast_const().cast::<u8>(), (*program).code_size)?;
         let options = elements((*args).compile_options.cast::<u8>(), (*args).compile_options_size)?;
-        let executable = Arc::new(client.client.compile(code, options)?);
-        let places = executable.devices().iter().map(|device| client.place(*device));
-        let (devices, memories) = places.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
-        let numbers = (0..executable.devices().len() as c_int).map(|partition| PJRT_LogicalDeviceIds { replica: 0, partition });
-        let numbers = numbers.collect();
-        (*args).executable = Box::into_raw(Box::new(LoadedHandle { executable, devices, memories, numbers })).cast();
+        (*args).executable = client.loaded(client.client.compile(code, options)?)?;
+    }
+
+    fn executable_deserialize(args: PJRT_Executable_DeserializeAndLoad_Args) {
+        let client: &ClientHandle = behind((*args).client)?;
+        let load = (*args).load_options;
+        if !load.is_null() {
+            let load = whole(load)?;
+            if (*load).computation_origin_size > 0 || !(*load).multi_slice_config.is_null() {
+                return Err(Error::unimplemented("executables loaded at an origin or over slices"));
+            }
+        }
+        let bytes = elements((*args).serialized_executable.cast::<u8>(), (*args).serialized_executable_size)?;
+        let options = (*args).overridden_serialized_compile_options;
+        let size = (*args).overridden_serialized_compile_options_size;
+        let options = if options.is_null() { None } else { Some(elements(options.cast::<u8>(), size)?) };
+        let executable = client.client.deserialize(bytes, options)?;
+        (*args).loaded_executable = client.loaded(executable)?;
     }
 
     fn client_buffer_from_host(args: PJRT_Client_BufferFromHostBuffer_Args) {
@@ -945,6 +968,18 @@ functions! {
         ((*args).serialized_bytes, (*args).serialized_bytes_size) = (assignment.as_ptr().cast(), assignment.len());
         (*args).serialized_device_assignment = Box::into_raw(assignment).cast();
         (*args).serialized_device_assignment_deleter = Some(delete);
+    }
+
+    fn executable_serialize(args: PJRT_Executable_Serialize_Args) {
+        unsafe extern "C" fn delete(serialized: *mut PJRT_SerializedExecutable) {
+            // SAFETY: the caller got it from here and calls this once.
+            unsafe { drop_handle::<_, Vec<u8>>(serialized) };
+        }
+        let executable: &ExecutableHandle = behind((*args).executable)?;
+        let serialized = Box::new(executable.executable.serialize()?);
+        ((*args).serialized_bytes, (*args).serialized_bytes_size) = (serialized.as_ptr().cast(), serialized.len());
+        (*args).serialized_executable = Box::into_raw(serialized).cast();
+        (*args).serialized_executable_deleter = Some(delete);
     }
 
     fn loaded_delete(args: PJRT_LoadedExecutable_Delete_Args) {
@@ -1515,14 +1550,14 @@ pub const fn api<P: Plugin>() -> Api {
         Executable_GetCostAnalysis: Some(executable_cost),
         Executable_OutputMemoryKinds: Some(executable_output_memories),
         Executable_OptimizedProgram: Some(executable_program),
-        Executable_Serialize: Some(unsupported),
+        Executable_Serialize: Some(executable_serialize),
         LoadedExecutable_Destroy: Some(loaded_destroy),
         LoadedExecutable_GetExecutable: Some(loaded_executable),
         LoadedExecutable_AddressableDevices: Some(loaded_devices),
         LoadedExecutable_Delete: Some(loaded_delete),
         LoadedExecutable_IsDeleted: Some(loaded_is_deleted),
         LoadedExecutable_Execute: Some(loaded_execute),
-        Executable_DeserializeAndLoad: Some(unsupported),
+        Executable_DeserializeAndLoad: Some(executable_deserialize),
         LoadedExecutable_Fingerprint: Some(loaded_fingerprint),
         Buffer_Destroy: Some(buffer_destroy),
         Buffer_ElementType: Some(buffer_type),

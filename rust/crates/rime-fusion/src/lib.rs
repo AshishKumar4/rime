@@ -1048,5 +1048,47 @@ mod tests {
                 plan_view.replacements[0].attrs
             );
         }
+
+        // 12. No static depth/node caps: a scalar constant behind 12 Broadcast/Reshape/Convert
+        //     wrappers still resolves, and a 36-node epilogue chain still absorbs cleanly.
+        {
+            let mut g = Graph::default();
+            let (_, c0) = g.push_node(Op::Constant(ScalarConst::from_f32(1e-6)), vec![], vec![Shape::new(Dtype::F32, [])]);
+            let mut cur = c0[0];
+            for step in 0..12 {
+                cur = if step % 3 == 0 {
+                    g.push_node(Op::Reshape, vec![cur], vec![Shape::new(Dtype::F32, [1])]).1[0]
+                } else if step % 3 == 1 {
+                    g.push_node(Op::Reshape, vec![cur], vec![Shape::new(Dtype::F32, [])]).1[0]
+                } else {
+                    g.push_node(Op::Convert, vec![cur], vec![Shape::new(Dtype::F32, [])]).1[0]
+                };
+            }
+            let (_, cb) = g.push_node(Op::Broadcast { dims: vec![] }, vec![cur], vec![Shape::new(Dtype::F32, [64])]);
+            g.outputs = vec![cb[0]];
+            let idx = GraphIndex::build(&g);
+            let got = idx.scalar_const(&g, cb[0]).and_then(|c| c.as_f64());
+            assert!(got.is_some_and(|v| (v - 1e-6).abs() < 1e-12), "deep constant chain must unwrap without cap: {got:?}");
+
+            // 36-node elementwise epilogue chain on a BF16 GEMM (above old MAX_HOOK_NODES=32).
+            let mut eg = Graph::default();
+            let (_, ea) = eg.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            let (_, eb) = eg.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [256, 256])]);
+            let (_, edot) = eg.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+                vec![ea[0], eb[0]],
+                vec![Shape::new(Dtype::F32, [128, 256])],
+            );
+            let mut ecur = edot[0];
+            for _ in 0..36 {
+                ecur = eg.push_node(Op::Unary(UnaryOp::Neg), vec![ecur], vec![Shape::new(Dtype::F32, [128, 256])]).1[0];
+            }
+            let (_, eout) = eg.push_node(Op::Convert, vec![ecur], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            eg.outputs = vec![eout[0]];
+            let eplan = rewrite_graph(&eg, sm103_facts(), &RewriteOptions::default());
+            assert_eq!(eplan.replacements.len(), 1);
+            assert!(eplan.replacements[0].attrs.iter().any(|(k, _)| k == "hook"));
+            assert_eq!(eplan.replacements[0].replaced_nodes.len(), 38, "all 36 negs + convert + dot absorbed");
+        }
     }
 }

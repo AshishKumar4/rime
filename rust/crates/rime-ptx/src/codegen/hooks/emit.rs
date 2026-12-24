@@ -60,9 +60,12 @@ pub const KEPT: &str = "%hkc";
 const PAIR: &str = "%hkw";
 /// A program's unsigned values (`Kind::U32`).
 const INTEGER: &str = "%hki";
+/// A family's running sums of an epilogue's summed outputs over a row's run of columns
+/// (`gemm::hooked::Summing`).
+pub const SUM: &str = "%hku";
 
 /// Each register bank a program writes, by its prefix (all of them `%hk`, the programs' own) and its type.
-const BANKS: [(&str, PtxType); 14] = [
+const BANKS: [(&str, PtxType); 15] = [
     (VALUE, PtxType::F32),
     (PREDICATE, PtxType::Pred),
     (SCRATCH, PtxType::F32),
@@ -77,6 +80,7 @@ const BANKS: [(&str, PtxType); 14] = [
     (KEPT, PtxType::F32),
     (PAIR, PtxType::B32),
     (INTEGER, PtxType::U32),
+    (SUM, PtxType::F32),
 ];
 
 /// `kernel` with the program registers its body writes and reads declared, each bank as many as its body

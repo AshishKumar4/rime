@@ -19,7 +19,7 @@ use crate::codegen::pipeline::Defect;
 #[cfg(not(miri))]
 use crate::codegen::protocol::audit_protocol;
 use crate::codegen::protocol::Audited;
-use crate::codegen::ratchet::{Emitter, is_known};
+use crate::codegen::ratchet::Emitter;
 
 /// Why an emitter returned no kernel. `P` is the family's own `Copy`, Aeneas-extractable planning
 /// error; an audit's diagnosis is text, so it lives here and never in the planner's error.
@@ -83,7 +83,7 @@ fn audit_once(
 }
 
 /// Audits `kernel`, planned for the device `facts` describe, prints it, and binds the printed text to
-/// `formal_abi`. A kernel that breaks an overlap rule is a defect unless `emitter` is known to (`ratchet`).
+/// `formal_abi`. Any kernel that breaks an overlap rule is refused.
 ///
 /// `formal_abi.ptx_blake3` is computed here from the exact bytes returned, and `formal_abi.starts` is what the audit
 /// finds, whatever the emitter left in them; shared memory, block and TMA use are the ABI's, so the artifact cannot disagree
@@ -128,8 +128,7 @@ pub fn certify_kernel<P>(
     }
     let Audited { defects: known_defects, starts } = audited.map_err(EmitError::<P>::Internal)?;
     formal_abi.starts = starts;
-    let new = known_defects.iter().find(|defect| !is_known(emitter, plan.family, defect.rule));
-    if let Some(Defect { rule, what }) = new {
+    if let Some(Defect { rule, what }) = known_defects.first() {
         return Err(EmitError::Internal(format!("kernel {symbol} breaks {rule}: {what}")));
     }
     Ok(GeneratedKernel {

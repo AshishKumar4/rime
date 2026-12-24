@@ -24,7 +24,7 @@ use crate::fingerprint::fingerprint;
 pub use crate::frames::Constant;
 use crate::frames::{Doing, Frame, Turns, Work, frames};
 use crate::fuse::Fuser;
-use crate::kernel::{Kernel, Plain};
+use crate::kernel::{Kernel, Kernels, Plain};
 use crate::number::Element;
 use crate::options::Options;
 use crate::partition::{Local, Speeds, partition};
@@ -41,6 +41,8 @@ pub struct Target {
     pub devices: Vec<i64>,
     /// Bytes of memory that a program can have on each, with its arguments and results. `None` where nobody has to care.
     pub memory: Option<u64>,
+    /// What its compiles found of Rime's kernels, which the next compile for it takes again; not what it is.
+    pub kernels: Kernels,
 }
 
 /// A program ready to run.
@@ -123,14 +125,7 @@ pub enum Until {
 
 /// Compiles `program` for `target`.
 pub fn compile(program: Program, options: &Options, target: &Target) -> Result<Compiled, Error> {
-    if options.replicas != 1 || program.replicas != 1 {
-        let replicas = options.replicas.max(program.replicas);
-        return Err(Error::unimplemented(format!("programs for {replicas} replicas")));
-    }
-    if options.partitions != program.partitions {
-        let (asked, own) = (options.partitions, program.partitions);
-        return Err(Error::invalid(format!("a program for {own} partitions is to be compiled for {asked}")));
-    }
+    fit(&program, options)?;
     let unknown = program.unknown();
     if !unknown.is_empty() {
         return Err(Error::unimplemented(format!("these operations: {}", unknown.join(", "))));
@@ -146,6 +141,20 @@ pub fn compile(program: Program, options: &Options, target: &Target) -> Result<C
     found.ok_or_else(|| {
         Error::exhausted(format!("the program takes {least} bytes of each device's memory at least, of {most} it can have"))
     })
+}
+
+/// Refuses `options` that ask `program` to run as another program does: over replicas, or over other partitions than
+/// it is for. Its compile and a load of what it compiled to read them alike.
+pub(crate) fn fit(program: &Program, options: &Options) -> Result<(), Error> {
+    if options.replicas != 1 || program.replicas != 1 {
+        let replicas = options.replicas.max(program.replicas);
+        return Err(Error::unimplemented(format!("programs for {replicas} replicas")));
+    }
+    if options.partitions != program.partitions {
+        let (asked, own) = (options.partitions, program.partitions);
+        return Err(Error::invalid(format!("a program for {own} partitions is to be compiled for {asked}")));
+    }
+    Ok(())
 }
 
 /// Of the ways `program` compiles for `target`, the one that takes the least of a device's memory.
@@ -198,11 +207,13 @@ fn each_way(
 
 /// [`compile`] once the program is what each device does.
 pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> Result<Compiled, Error> {
+    // What Rime's recognition finds of its kernels becomes their composites, before products are put in their order.
     if let Some(device) = &target.device {
+        crate::fusion::recognize(&mut local.program, device)?;
         for_kernels(&mut local.program, device)?;
     }
     let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-    let mut main = frames(&mut local, target.device.as_ref(), &mut without, &mut declined, &mut refused)?;
+    let mut main = frames(&mut local, target, &mut without, &mut declined, &mut refused)?;
     if !declined.is_empty() {
         let declined: Vec<String> = declined.into_iter().collect();
         return Err(Error::unimplemented(format!("these composites, which no kernel takes: {}", declined.join("; "))));
@@ -518,7 +529,7 @@ impl Placer<'_> {
             return Ok(Arc::clone(kernel));
         }
         let device = self.device.ok_or_else(|| Error::internal("loops are for a device that runs kernels"))?;
-        let kernel = Arc::new(Kernel::for_plain(plain.clone(), device)?);
+        let kernel = Arc::new(Kernel::for_plain(&plain, device)?);
         self.kernels.insert(plain, Arc::clone(&kernel));
         Ok(kernel)
     }
