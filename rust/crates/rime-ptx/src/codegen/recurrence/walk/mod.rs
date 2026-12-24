@@ -15,10 +15,17 @@
 //! checkpoint its walk forward from the span's entering state (the forward's) left in the scratch. A decay may
 //! serve a group of adjacent channels (`gate_group`, a head's), its gradient written a channel's.
 //!
+//! Mamba's selective scan (`WalkKind::Selective`, `selective`) walks the same spans with each channel's `N` states
+//! in its thread's registers: `h_t = exp(delta_t A) h_{t-1} + delta_t x_t B_t`, `y_t = C_t . h_t + D x_t`, its
+//! states the walk's cells (a channel's `N`, `ChannelWalkSpec::width`), each a diagonal recurrence of its own, so
+//! the summary, the join and the scratch are the diagonal's a cell at a time.
+//!
 //! Every launch walks the same whole turns, a token past the row's (the last span's) its decay one and its write
 //! and its output's gradient zero; a launch's scratch rows are its program's, written by unguarded vector stores,
 //! so each scratch address is affine in the program and every program writes its rows whole (`machine::affine`).
 //! Every value is fp32, a token's decay one `ex2`, each state one `fma`.
+
+mod selective;
 
 use rime_facts::TargetSm;
 
@@ -45,6 +52,11 @@ use crate::codegen::tma::BufferDType;
 pub enum WalkKind {
     /// `h_t = exp(g_t) h_{t-1} + x_t`, each token's output its state.
     Diagonal,
+    /// Mamba's selective scan (mamba_ssm's `selective_scan_fn`): a channel's `states` states `h_t = exp(delta_t
+    /// A) h_{t-1} + delta_t x_t B_t`, its output `y_t = C_t . h_t + D x_t`, of `A [C, states]`, `B` and `C [B, T,
+    /// states]` in `rows_dtype` and the skip `D [C]`, both fp32; its step `delta_t` the channel's `dt` (`g`'s
+    /// place) or, `biased`, `softplus(dt + bias)` of a fp32 `bias [C]`.
+    Selective { states: u32, biased: bool, rows_dtype: ReductionIoDType },
 }
 
 /// Complete specification of a channel walk, forward or backward.
@@ -54,10 +66,11 @@ pub struct ChannelWalkSpec {
     pub kind: WalkKind,
     /// The writes' dtype (`x`), the outputs' and the writes' gradient's.
     pub io_dtype: ReductionIoDType,
-    /// The log decays' dtype (`g`) and their gradient's.
+    /// The log decays' dtype (`g`, a selective scan's step `dt`) and their gradient's.
     pub gate_dtype: ReductionIoDType,
     /// The adjacent channels one log decay serves, `g [B, T, C / gate_group]` (a head's channels sharing its
-    /// decay; one, each channel its own); the backward's `dg` stays a channel's, `[B, T, C]`.
+    /// decay; one, each channel its own); the backward's `dg` stays a channel's, `[B, T, C]`. A selective scan's
+    /// step is a channel's, one.
     pub gate_group: u32,
     pub batch: u32,
     pub seq_len: u32,
@@ -68,6 +81,20 @@ pub struct ChannelWalkSpec {
     /// The tokens a span walks, whose entering states the forward leaves (`entering [B, spans, C]`): zero, as
     /// many as fill the target's multiprocessors (`derive_walk_layout`); else those, whole turns of the forward's.
     pub span_tokens: u32,
+}
+
+impl ChannelWalkSpec {
+    /// A channel's states, the cells its thread walks of each channel it holds: one, or a selective scan's.
+    pub fn width(&self) -> u32 {
+        match self.kind {
+            WalkKind::Diagonal => 1,
+            WalkKind::Selective { states, .. } => states,
+        }
+    }
+
+    fn selective(&self) -> bool {
+        matches!(self.kind, WalkKind::Selective { .. })
+    }
 }
 
 /// A channel walk's program layout (`derive_walk_layout`): `threads` a program, `vec` adjacent channels a thread,
@@ -101,6 +128,9 @@ const WALK_SCALARS: u32 = 40;
 /// thread's share of the register file holds beside its scalars; as many spans a row as fill the target's
 /// multiprocessors at that residency, each whole turns, or the spans of `spec.span_tokens` where it states them
 /// (another target's layout, whose turns are this one's: they read the family's register file, not its count).
+/// A selective scan's thread holds one channel, its states its registers' bulk, and one turn serves both
+/// directions: the most tokens, a power of two no longer than the call, whose values its walk back holds beside
+/// them (`selective::turn`).
 pub fn derive_walk_layout(
     spec: &ChannelWalkSpec,
     facts: NvidiaTargetFacts,
@@ -110,37 +140,53 @@ pub fn derive_walk_layout(
     if facts.target_sm != spec.target_sm {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
-    if rows == 0 || length == 0 || channels == 0 || spec.gate_group == 0 || !channels.is_multiple_of(spec.gate_group) {
+    let selective = spec.selective();
+    if rows == 0
+        || length == 0
+        || channels == 0
+        || spec.width() == 0
+        || spec.gate_group == 0
+        || !channels.is_multiple_of(spec.gate_group)
+        || (selective && spec.gate_group != 1)
+    {
         return Err(RecurrencePlanError::InvalidDimensions);
     }
     let filling = (128 / (32 * spec.io_dtype.element_bytes())).max(1);
-    let vec = if channels.is_multiple_of(filling) { filling } else { 1 };
+    let vec = if !selective && channels.is_multiple_of(filling) { filling } else { 1 };
     let threads = channels.div_ceil(vec).div_ceil(32).clamp(1, 4) * 32;
     let blocks = channels.div_ceil(threads * vec);
     // The rows lie along the grid's first axis, a row's spans along its second and their blocks along its third.
     if blocks > CUDA_MAX_GRID_YZ || rows > CUDA_MAX_GRID_X {
         return Err(RecurrencePlanError::InvalidDimensions);
     }
-    // A thread's share of the register file at three eighths of the multiprocessor's resident threads (the
-    // residency a walk's loads want in flight); a turn's token a register a channel for each value it loads.
-    let budget = facts.block_registers / (facts.resident_threads * 3 / 8).max(1);
-    let turn_of = |loads: u32| {
-        let room = budget.saturating_sub(WALK_SCALARS) / (loads * vec);
-        if room >= 2 { 1 << room.ilog2() } else { 1 }
+    let (forward_turn, turn, registers) = if selective {
+        // No longer than the call's tokens, a power of two: a decode step's turn its one token.
+        let turn = selective::turn(spec.width(), facts).min(length.checked_next_power_of_two().unwrap_or(1 << 31));
+        (turn, turn, selective::registers(spec.width(), turn))
+    } else {
+        // A thread's share of the register file at three eighths of the multiprocessor's resident threads (the
+        // residency a walk's loads want in flight); a turn's token a register a channel for each value it loads.
+        let budget = facts.block_registers / (facts.resident_threads * 3 / 8).max(1);
+        let turn_of = |loads: u32| {
+            let room = budget.saturating_sub(WALK_SCALARS) / (loads * vec);
+            if room >= 2 { 1 << room.ilog2() } else { 1 }
+        };
+        // The forward's turn sets both directions' spans and their tokens: the backward's turn, a power of two
+        // no wider (it loads the output gradients too), divides them, so its spans' entering states are the
+        // forward's (`Part::Entering`).
+        let forward_turn = turn_of(2);
+        (forward_turn, if backward { turn_of(3) } else { forward_turn }, 2 * vec * forward_turn + WALK_SCALARS)
     };
-    // The forward's turn sets both directions' spans and their tokens: the backward's turn, a power of two no
-    // wider (it loads the output gradients too), divides them, so its spans' entering states are the forward's
-    // (`Part::Entering`).
-    let forward_turn = turn_of(2);
-    let turn = if backward { turn_of(3) } else { forward_turn };
-    let registers = 2 * vec * forward_turn + WALK_SCALARS;
     let resident = (facts.block_registers / (threads * registers)).clamp(1, (facts.resident_threads / threads).max(1));
+    // A selective scan's backward reduces each turn of each span in a program of its own, a span's turns along the
+    // grid's third axis (`WalkStage::Reduce`): a span at most that many turns.
+    let most = if selective { CUDA_MAX_GRID_YZ.saturating_mul(turn) } else { u32::MAX };
     let tokens = if spec.span_tokens == 0 {
         let wanted = facts.multiprocessors.max(1).saturating_mul(resident);
         let spans_wanted = wanted.div_ceil(blocks.saturating_mul(rows)).max(1);
         let fewest = length.div_ceil(CUDA_MAX_GRID_YZ);
         let least = length.div_ceil(spans_wanted).max(fewest);
-        least.checked_next_multiple_of(forward_turn).ok_or(RecurrencePlanError::InvalidDimensions)?
+        least.checked_next_multiple_of(forward_turn).ok_or(RecurrencePlanError::InvalidDimensions)?.min(most)
     } else if spec.span_tokens.is_multiple_of(forward_turn) {
         spec.span_tokens
     } else {
@@ -149,48 +195,60 @@ pub fn derive_walk_layout(
     let spans = length.div_ceil(tokens);
     // A row's spans lie along the grid's second axis; a token's position is a `u32` register: the last span's
     // furthest, past the row, too.
-    if spans > CUDA_MAX_GRID_YZ || u64::from(spans) * u64::from(tokens) > u64::from(u32::MAX) {
+    if spans > CUDA_MAX_GRID_YZ || tokens > most || u64::from(spans) * u64::from(tokens) > u64::from(u32::MAX) {
         return Err(RecurrencePlanError::InvalidDimensions);
     }
     Ok(WalkLayout { threads, vec, blocks, tokens, spans, turn, turns: tokens / turn })
 }
 
 /// A channel walk's scratch buffers' bytes (`walk_scratch`), each a row a program's of its block's `threads vec`
-/// channels, fp32, a lane past the channels zero: each span's map, `[B spans blocks, MAP_ROWS, threads vec]`, its
-/// decay and the forward's last state from zero or the backward's carry out from zero; each span's entering value,
-/// `[B blocks spans, threads vec]` (a join program's spans in turn), the forward's state or the backward's carry
-/// in; and the backward's checkpoints, `[B spans blocks, turns, threads vec]`, each turn's entering state. A
-/// buffer a walk takes none of is zero bytes.
+/// channels, fp32, a lane past the channels zero, a cell's (a channel's state `n` of `width`, `width` rows where
+/// one stands): each span's map, `[B spans blocks, MAP_ROWS width, threads vec]`, its decays and the forward's
+/// last states from zero or the backward's carries out from zero; each span's entering values, `[B blocks spans,
+/// width, threads vec]` (a join program's spans in turn), the forward's states or the backward's carries in; the
+/// backward's checkpoints, `[B spans blocks, turns width, threads vec]`, each turn's entering states; and a
+/// selective scan's backward's partial sums of B's and C's gradients over each block's channels, `[B spans blocks,
+/// turns rows, threads]` (`selective::partial_rows`). A buffer a walk takes none of is zero bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalkScratch {
     pub maps_bytes: u64,
     pub states_bytes: u64,
     pub checkpoints_bytes: u64,
+    pub partials_bytes: u64,
 }
 
 impl WalkScratch {
     /// The nonzero buffers' bytes in order: the composite's scratch buffers.
     pub fn buffers(&self) -> Vec<u64> {
-        [self.maps_bytes, self.states_bytes, self.checkpoints_bytes].into_iter().filter(|bytes| *bytes != 0).collect()
+        [self.maps_bytes, self.states_bytes, self.checkpoints_bytes, self.partials_bytes]
+            .into_iter()
+            .filter(|bytes| *bytes != 0)
+            .collect()
     }
 }
 
 /// The scratch a walk of `layout` takes (`WalkScratch`), every size checked.
 pub fn walk_scratch(spec: &ChannelWalkSpec, layout: &WalkLayout, backward: bool) -> Result<WalkScratch, RecurrencePlanError> {
     let programs = u64::from(spec.batch) * u64::from(layout.spans) * u64::from(layout.blocks);
-    let bytes = |rows: u64| {
+    let rows_bytes = |rows: u64| {
         programs.checked_mul(rows).and_then(|n| n.checked_mul(layout.row_bytes())).ok_or(RecurrencePlanError::InvalidDimensions)
     };
+    let celled = |rows: u32| rows_bytes(u64::from(rows) * u64::from(spec.width()));
     let joined = layout.spans > 1;
+    let partials = match spec.kind {
+        WalkKind::Selective { states, .. } if backward => u64::from(layout.turns) * u64::from(selective::partial_rows(layout, states)),
+        _ => 0,
+    };
     Ok(WalkScratch {
-        maps_bytes: if joined { bytes(u64::from(MAP_ROWS))? } else { 0 },
-        states_bytes: if joined { bytes(1)? } else { 0 },
-        checkpoints_bytes: if backward { bytes(u64::from(layout.turns))? } else { 0 },
+        maps_bytes: if joined { celled(MAP_ROWS)? } else { 0 },
+        states_bytes: if joined { celled(1)? } else { 0 },
+        checkpoints_bytes: if backward { celled(layout.turns)? } else { 0 },
+        partials_bytes: rows_bytes(partials)?,
     })
 }
 
-/// A summary's map rows a span: its decay `prod a_t`, then the forward's last state from zero or the backward's
-/// carry out from zero.
+/// A summary's map rows a span and a cell: its decay `prod a_t`, then the forward's last state from zero or the
+/// backward's carry out from zero; a span's map the decays of its cells, then their states.
 const MAP_ROWS: u32 = 2;
 
 /// A walk launch's role.
@@ -202,6 +260,9 @@ pub enum WalkStage {
     Join,
     /// Each span's tokens from its entering values: the outputs (forward) or the gradients (backward).
     Walk,
+    /// A selective scan's backward's gradients of B and C, each token's partial sums over the blocks in order
+    /// (`WalkScratch::partials_bytes`).
+    Reduce,
 }
 
 /// A walk launch and its bindings to the composite's operands, results and scratch buffers (indices into each),
@@ -223,30 +284,92 @@ pub struct ChannelWalk<K> {
     pub layout: WalkLayout,
 }
 
-/// A buffer a walk launch reads or writes, by its part in the composite.
+/// A buffer a walk launch reads or writes, by its part in the composite (`operand_parts`, `result_parts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part {
-    /// `x [B, T, C]` (the writes), operand 0.
+    /// `x [B, T, C]` (the writes).
     Writes,
-    /// `g [B, T, C]` (the log decays), operand 1.
+    /// `g [B, T, C / G]` (the log decays; a selective scan's step `dt`).
     Gates,
-    /// `state [B, C]` fp32 (the state entering), the forward's operand 2.
+    /// `A [C, N]` fp32, a selective scan's rates.
+    Rates,
+    /// `B [B, T, N]`, a selective scan's writes' rows.
+    Inputs,
+    /// `C [B, T, N]`, a selective scan's reads' rows.
+    Reads,
+    /// `D [C]` fp32, a selective scan's skip.
+    Skip,
+    /// `bias [C]` fp32, a biased selective scan's step's.
+    Bias,
+    /// `state [B, C, width]` fp32 (the states entering).
     State,
-    /// `entering [B, spans, C]` fp32, each span's entering state: the forward's result 2, written as its walk
-    /// reads it, and the backward's operand 2, its walk's states recomputed from it.
+    /// `entering [B, spans, C, width]` fp32, each span's entering states: the forward's result, written as its
+    /// walk reads them, and the backward's operand in the state's place, its walk's states recomputed from it.
     Entering,
-    /// `starts [B, T]` S32, operand 3 where the walk has them.
+    /// `starts [B, T]` S32 where the walk has them.
     Starts,
-    /// `dy [B, T, C]` (the outputs' cotangent), the backward's operand after the starts.
+    /// `dy [B, T, C]` (the outputs' cotangent).
     OutputsBar,
-    /// `dfinal [B, C]` fp32 (the final state's cotangent), the backward's last operand.
+    /// `dfinal [B, C, width]` fp32 (the final states' cotangent), the backward's last operand.
     FinalBar,
-    /// `y [B, T, C]`, the forward's result 0; or `dx`, the backward's.
+    /// `y [B, T, C]`, the forward's first result; or `dx`, the backward's.
     Tokens,
-    /// `final [B, C]` fp32, the forward's result 1; or `dstate`, the backward's result 2.
+    /// `final [B, C, width]` fp32, the forward's; or `dstate`, the backward's.
     Row,
-    /// `dg [B, T, C]`, each channel's share of its decay's gradient, the backward's result 1.
+    /// `dg [B, T, C]`, each channel's share of its decay's gradient (a selective scan's `ddt`, its step's).
     GatesBar,
+    /// `dA [B, spans, C, N]` fp32, each span's share of the rates' gradient.
+    RatesBar,
+    /// `dB [B, T, N]` in B's dtype.
+    InputsBar,
+    /// `dC [B, T, N]` in C's dtype.
+    ReadsBar,
+    /// `dD [B, spans, C]` fp32, each span's share of the skip's gradient.
+    SkipBar,
+    /// `dbias [B, spans, C]` fp32, each span's share of the step's bias's gradient.
+    BiasBar,
+}
+
+/// The composite's operands in order: the diagonal's `[x, g, state, starts?]` forward and `[x, g, entering,
+/// starts?, dy, dfinal]` backward; the selective scan's `[x, dt, A, B, C, D, state, bias?, starts?]` forward and,
+/// backward, the entering states in the state's place and `dy` and `dfinal` after.
+fn operand_parts(spec: &ChannelWalkSpec, backward: bool) -> Vec<Part> {
+    let entering = if backward { Part::Entering } else { Part::State };
+    let mut parts = match spec.kind {
+        WalkKind::Diagonal => vec![Part::Writes, Part::Gates, entering],
+        WalkKind::Selective { biased, .. } => {
+            let mut parts = vec![Part::Writes, Part::Gates, Part::Rates, Part::Inputs, Part::Reads, Part::Skip, entering];
+            parts.extend(biased.then_some(Part::Bias));
+            parts
+        }
+    };
+    parts.extend(spec.has_starts.then_some(Part::Starts));
+    if backward {
+        parts.extend([Part::OutputsBar, Part::FinalBar]);
+    }
+    parts
+}
+
+/// The composite's results in order: the diagonal's `[y, final, entering]` forward and `[dx, dg, dstate]` backward;
+/// the selective scan's `[y, final, entering]` forward and `[dx, ddt, dA, dB, dC, dD, dstate, dbias?]` backward.
+fn result_parts(spec: &ChannelWalkSpec, backward: bool) -> Vec<Part> {
+    match (spec.kind, backward) {
+        (_, false) => vec![Part::Tokens, Part::Row, Part::Entering],
+        (WalkKind::Diagonal, true) => vec![Part::Tokens, Part::GatesBar, Part::Row],
+        (WalkKind::Selective { biased, .. }, true) => {
+            let mut parts = vec![
+                Part::Tokens,
+                Part::GatesBar,
+                Part::RatesBar,
+                Part::InputsBar,
+                Part::ReadsBar,
+                Part::SkipBar,
+                Part::Row,
+            ];
+            parts.extend(biased.then_some(Part::BiasBar));
+            parts
+        }
+    }
 }
 
 impl Part {
@@ -254,6 +377,11 @@ impl Part {
         match self {
             Part::Writes => "p_x",
             Part::Gates => "p_g",
+            Part::Rates => "p_a",
+            Part::Inputs => "p_b",
+            Part::Reads => "p_c",
+            Part::Skip => "p_d",
+            Part::Bias => "p_bias",
             Part::State => "p_state",
             Part::Entering => "p_entering",
             Part::Starts => "p_starts",
@@ -262,6 +390,11 @@ impl Part {
             Part::Tokens => "p_out",
             Part::Row => "p_row",
             Part::GatesBar => "p_dg",
+            Part::RatesBar => "p_da",
+            Part::InputsBar => "p_db",
+            Part::ReadsBar => "p_dc",
+            Part::SkipBar => "p_dd",
+            Part::BiasBar => "p_dbias",
         }
     }
 
@@ -269,6 +402,11 @@ impl Part {
         match self {
             Part::Writes => "%rd_x",
             Part::Gates => "%rd_g",
+            Part::Rates => "%rd_a",
+            Part::Inputs => "%rd_b",
+            Part::Reads => "%rd_cr",
+            Part::Skip => "%rd_d",
+            Part::Bias => "%rd_bias",
             Part::State => "%rd_state",
             Part::Entering => "%rd_entering",
             Part::Starts => "%rd_starts",
@@ -277,57 +415,61 @@ impl Part {
             Part::Tokens => "%rd_out",
             Part::Row => "%rd_row_out",
             Part::GatesBar => "%rd_dg",
+            Part::RatesBar => "%rd_da",
+            Part::InputsBar => "%rd_db",
+            Part::ReadsBar => "%rd_dc",
+            Part::SkipBar => "%rd_dd",
+            Part::BiasBar => "%rd_dbias",
         }
     }
 
-    /// Its index among the composite's operands, an operand's; or among its results, a result's: the forward's
-    /// `y`, `final` and `entering`, the backward's `dx`, `dg` and `dstate`.
+    /// Its index among the composite's operands (`operand_parts`), an operand's; or among its results
+    /// (`result_parts`), a result's.
     fn binding(self, spec: &ChannelWalkSpec, backward: bool) -> u32 {
-        let starts = u32::from(spec.has_starts);
-        match self {
-            Part::Writes | Part::Tokens => 0,
-            Part::Gates | Part::GatesBar => 1,
-            Part::State | Part::Entering => 2,
-            Part::Starts => 3,
-            Part::OutputsBar => 3 + starts,
-            Part::FinalBar => 4 + starts,
-            Part::Row => 1 + u32::from(backward),
-        }
+        let (operands, results) = (operand_parts(spec, backward), result_parts(spec, backward));
+        let at = operands.iter().position(|part| *part == self).or_else(|| results.iter().position(|part| *part == self));
+        at.expect("a launch's part is the composite's") as u32
     }
 
     fn buffer(self, spec: &ChannelWalkSpec, layout: &WalkLayout) -> FormalBufferSpec {
         let d_any = DimConstraint::AnyPos;
-        let (rows, tokens, channels) =
-            (DimConstraint::Fixed(spec.batch.into()), DimConstraint::Fixed(spec.seq_len.into()), DimConstraint::Fixed(spec.channels.into()));
-        let tokened = |dtype: ReductionIoDType, width: u32| FormalBufferSpec {
-            dtype_mask: dtype_bit(io_to_buffer_dtype(dtype)),
-            rank: Some(3),
-            dims: [rows, tokens, DimConstraint::Fixed(width.into()), d_any, d_any],
-            same_dtype_as_arg: None,
+        let (rows, tokens, channels, spans) = (
+            DimConstraint::Fixed(spec.batch.into()),
+            DimConstraint::Fixed(spec.seq_len.into()),
+            DimConstraint::Fixed(spec.channels.into()),
+            DimConstraint::Fixed(layout.spans.into()),
+        );
+        let (width, cells) = (spec.width(), DimConstraint::Fixed(spec.width().into()));
+        let shaped = |dtype: BufferDType, dims: &[DimConstraint]| {
+            let mut all = [d_any; 5];
+            all[..dims.len()].copy_from_slice(dims);
+            FormalBufferSpec { dtype_mask: dtype_bit(dtype), rank: Some(dims.len() as u8), dims: all, same_dtype_as_arg: None }
         };
-        let row = FormalBufferSpec {
-            dtype_mask: dtype_bit(BufferDType::F32),
-            rank: Some(2),
-            dims: [rows, channels, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
+        let tokened = |dtype: ReductionIoDType, width: u32| shaped(io_to_buffer_dtype(dtype), &[rows, tokens, DimConstraint::Fixed(width.into())]);
+        // A row's (and each span's) states: a channel's value, or a selective scan's `N`.
+        let celled = |leading: &[DimConstraint]| {
+            let mut dims = leading.to_vec();
+            dims.push(channels);
+            if spec.selective() {
+                dims.push(cells);
+            }
+            shaped(BufferDType::F32, &dims)
+        };
+        let rows_dtype = match spec.kind {
+            WalkKind::Selective { rows_dtype, .. } => rows_dtype,
+            WalkKind::Diagonal => spec.io_dtype,
         };
         match self {
             Part::Writes | Part::OutputsBar | Part::Tokens => tokened(spec.io_dtype, spec.channels),
             Part::Gates => tokened(spec.gate_dtype, spec.channels / spec.gate_group),
             Part::GatesBar => tokened(spec.gate_dtype, spec.channels),
-            Part::State | Part::FinalBar | Part::Row => row,
-            Part::Entering => FormalBufferSpec {
-                dtype_mask: dtype_bit(BufferDType::F32),
-                rank: Some(3),
-                dims: [rows, DimConstraint::Fixed(layout.spans.into()), channels, d_any, d_any],
-                same_dtype_as_arg: None,
-            },
-            Part::Starts => FormalBufferSpec {
-                dtype_mask: dtype_bit(BufferDType::S32),
-                rank: Some(2),
-                dims: [rows, tokens, d_any, d_any, d_any],
-                same_dtype_as_arg: None,
-            },
+            Part::Rates => shaped(BufferDType::F32, &[channels, cells]),
+            Part::Inputs | Part::Reads | Part::InputsBar | Part::ReadsBar => tokened(rows_dtype, width),
+            Part::Skip | Part::Bias => shaped(BufferDType::F32, &[channels]),
+            Part::State | Part::FinalBar | Part::Row => celled(&[rows]),
+            Part::Entering | Part::RatesBar => celled(&[rows, spans]),
+            Part::SkipBar | Part::BiasBar => shaped(BufferDType::F32, &[rows, spans, channels]),
+            Part::Starts => shaped(BufferDType::S32, &[rows, tokens]),
         }
     }
 }
@@ -338,6 +480,7 @@ enum Scratch {
     Maps,
     States,
     Checkpoints,
+    Partials,
 }
 
 impl Scratch {
@@ -346,6 +489,7 @@ impl Scratch {
             Scratch::Maps => "p_maps",
             Scratch::States => "p_states",
             Scratch::Checkpoints => "p_checkpoints",
+            Scratch::Partials => "p_partials",
         }
     }
 
@@ -354,6 +498,7 @@ impl Scratch {
             Scratch::Maps => "%rd_maps",
             Scratch::States => "%rd_states",
             Scratch::Checkpoints => "%rd_checkpoints",
+            Scratch::Partials => "%rd_partials",
         }
     }
 
@@ -362,6 +507,7 @@ impl Scratch {
             Scratch::Maps => scratch.maps_bytes,
             Scratch::States => scratch.states_bytes,
             Scratch::Checkpoints => scratch.checkpoints_bytes,
+            Scratch::Partials => scratch.partials_bytes,
         }
     }
 
@@ -371,6 +517,7 @@ impl Scratch {
             Scratch::Maps => &[],
             Scratch::States => &[scratch.maps_bytes],
             Scratch::Checkpoints => &[scratch.maps_bytes, scratch.states_bytes],
+            Scratch::Partials => &[scratch.maps_bytes, scratch.states_bytes, scratch.checkpoints_bytes],
         };
         before.iter().filter(|bytes| **bytes != 0).count() as u32
     }
@@ -388,26 +535,55 @@ struct Buffers {
 fn stage_buffers(spec: &ChannelWalkSpec, layout: &WalkLayout, backward: bool, stage: WalkStage) -> Buffers {
     let joined = layout.spans > 1;
     let starts = spec.has_starts.then_some(Part::Starts);
-    // The parts a launch reads: `x` where it walks the states (a backward's summary walks its carry alone), the
-    // decays, each span's entering state (`entering`, the backward's, or the call's `state` where the forward is
+    // The tokens' parts a launch walks: `x` where it walks the states (a backward's summary walks its carry
+    // alone), the decays and, a selective scan's, the rates, the rows its states read (B where they are walked,
+    // C where they are read: the forward's walk and the backward's) and the skip where the outputs are, and the
+    // step's bias.
+    let walked = |states: bool, read: bool| -> Vec<Part> {
+        let mut parts: Vec<Part> = states.then_some(Part::Writes).into_iter().chain([Part::Gates]).collect();
+        if let WalkKind::Selective { biased, .. } = spec.kind {
+            parts.push(Part::Rates);
+            parts.extend(states.then_some(Part::Inputs));
+            parts.extend(read.then_some(Part::Reads));
+            parts.extend((states && read).then_some(Part::Skip));
+            parts.extend(biased.then_some(Part::Bias));
+        }
+        parts
+    };
+    // Those, each span's entering state (`entering`, the backward's, or the call's `state` where the forward is
     // one span), the documents and the backward's output gradients.
-    let reads = |writes: bool, entering: Option<Part>, extra: &[Part]| -> Vec<Part> {
-        writes
-            .then_some(Part::Writes)
+    let reads = |states: bool, read: bool, entering: Option<Part>, extra: &[Part]| -> Vec<Part> {
+        walked(states, read)
             .into_iter()
-            .chain([Part::Gates])
             .chain(entering)
             .chain(starts)
             .chain(backward.then_some(Part::OutputsBar))
             .chain(extra.iter().copied())
             .collect()
     };
+    // A backward walk's gradients: the writes' and the decays', and a selective scan's span's shares of its
+    // rates', its skip's and its step's bias's (B's and C's leave through its partials, `WalkStage::Reduce`).
+    let pulled = |row: bool| -> Vec<Part> {
+        let mut parts = vec![Part::Tokens, Part::GatesBar];
+        if let WalkKind::Selective { biased, .. } = spec.kind {
+            parts.extend([Part::RatesBar, Part::SkipBar]);
+            parts.extend(biased.then_some(Part::BiasBar));
+        }
+        parts.extend(row.then_some(Part::Row));
+        parts
+    };
+    let partials = (spec.selective() && backward).then_some((Scratch::Partials, true));
     let spread = [spec.batch, layout.spans, layout.blocks];
     let rowwise = [spec.batch, 1, layout.blocks];
+    let selective = spec.selective();
     match (backward, stage) {
-        (_, WalkStage::Summary) => {
-            Buffers { args: reads(!backward, None, &[]), rets: Vec::new(), scratch: vec![(Scratch::Maps, true)], grid: spread }
-        }
+        // The forward's summary walks the states (B, not C); the backward's its carries, which C reads.
+        (_, WalkStage::Summary) => Buffers {
+            args: reads(!backward, backward && selective, None, &[]),
+            rets: Vec::new(),
+            scratch: vec![(Scratch::Maps, true)],
+            grid: spread,
+        },
         (false, WalkStage::Join) => Buffers {
             args: vec![Part::State],
             rets: vec![Part::Row],
@@ -421,35 +597,49 @@ fn stage_buffers(spec: &ChannelWalkSpec, layout: &WalkLayout, backward: bool, st
             grid: rowwise,
         },
         (false, WalkStage::Walk) if joined => Buffers {
-            args: reads(true, None, &[]),
+            args: reads(true, true, None, &[]),
             rets: vec![Part::Tokens, Part::Entering],
             scratch: vec![(Scratch::States, false)],
             grid: spread,
         },
         (false, WalkStage::Walk) => Buffers {
-            args: reads(true, Some(Part::State), &[]),
+            args: reads(true, true, Some(Part::State), &[]),
             rets: vec![Part::Tokens, Part::Row, Part::Entering],
             scratch: Vec::new(),
             grid: spread,
         },
         (true, WalkStage::Walk) if joined => Buffers {
-            args: reads(true, Some(Part::Entering), &[]),
-            rets: vec![Part::Tokens, Part::GatesBar],
-            scratch: vec![(Scratch::States, false), (Scratch::Checkpoints, true)],
+            args: reads(true, true, Some(Part::Entering), &[]),
+            rets: pulled(false),
+            scratch: [(Scratch::States, false), (Scratch::Checkpoints, true)].into_iter().chain(partials).collect(),
             grid: spread,
         },
         (true, WalkStage::Walk) => Buffers {
-            args: reads(true, Some(Part::Entering), &[Part::FinalBar]),
-            rets: vec![Part::Tokens, Part::GatesBar, Part::Row],
-            scratch: vec![(Scratch::Checkpoints, true)],
+            args: reads(true, true, Some(Part::Entering), &[Part::FinalBar]),
+            rets: pulled(true),
+            scratch: [(Scratch::Checkpoints, true)].into_iter().chain(partials).collect(),
             grid: spread,
+        },
+        // Each turn of each span a program, its tokens' B and C gradients summed over the blocks.
+        (_, WalkStage::Reduce) => Buffers {
+            args: Vec::new(),
+            rets: vec![Part::InputsBar, Part::ReadsBar],
+            scratch: vec![(Scratch::Partials, false)],
+            grid: [spec.batch, layout.spans, layout.turns],
         },
     }
 }
 
-/// The stages of a walk of `layout`: one walk, or the summary, the join and the walk.
-fn stages(layout: &WalkLayout) -> &'static [WalkStage] {
-    if layout.spans > 1 { &[WalkStage::Summary, WalkStage::Join, WalkStage::Walk] } else { &[WalkStage::Walk] }
+/// The stages of a walk of `spec` over `layout`: one walk, or the summary, the join and the walk; a selective
+/// scan's backward then its reduction.
+fn stages(spec: &ChannelWalkSpec, layout: &WalkLayout, backward: bool) -> Vec<WalkStage> {
+    let mut stages = if layout.spans > 1 {
+        vec![WalkStage::Summary, WalkStage::Join, WalkStage::Walk]
+    } else {
+        vec![WalkStage::Walk]
+    };
+    stages.extend((spec.selective() && backward).then_some(WalkStage::Reduce));
+    stages
 }
 
 /// A planned walk launch: its plan, its buffers and its bindings.
@@ -476,9 +666,16 @@ fn plan_stage(
         WalkStage::Summary => "summary",
         WalkStage::Join => "join",
         WalkStage::Walk => "walk",
+        WalkStage::Reduce => "reduce",
+    };
+    let kind = match spec.kind {
+        WalkKind::Diagonal => "diagonal".to_string(),
+        WalkKind::Selective { states, biased, rows_dtype } => {
+            format!("selective{}_s{states}_{}", if biased { "_biased" } else { "" }, rows_dtype.tag())
+        }
     };
     let mut kernel_name = format!(
-        "rime_rec_diagonal_{}{role}_{}_g{}_t{}_v{}_n{}x{}_r{}_l{}_c{}",
+        "rime_rec_{kind}_{}{role}_{}_g{}_t{}_v{}_n{}x{}_r{}_l{}_c{}",
         if backward { "bwd_" } else { "" },
         spec.io_dtype.tag(),
         spec.gate_dtype.tag(),
@@ -536,6 +733,11 @@ fn plan_stage(
         param_roles.push(FormalParamRole::ScalarU32);
         scalar_rules.push(ScalarParamRule::Fixed(value));
     }
+    // A selective scan's launches stage its rows and sum its partials in shared memory (`selective::smem_bytes`).
+    let smem_bytes = match spec.kind {
+        WalkKind::Selective { states, .. } => selective::smem_bytes(layout, states, backward, stage),
+        WalkKind::Diagonal => 0,
+    };
     let formal_abi = FormalKernelAbi {
         param_roles,
         scalar_rules,
@@ -547,18 +749,13 @@ fn plan_stage(
         required_block: [layout.threads, 1, 1],
         required_cluster: [1, 1, 1],
         grid_rules: buffers.grid.map(GridDimRule::Fixed),
-        smem_bytes: 0,
+        smem_bytes,
         subbyte_fp4: false,
         tma_expectations: Vec::new(),
         starts: Default::default(),
         ptx_blake3: [0u8; 32],
     };
-    let launch = LaneLaunch {
-        dtype: spec.io_dtype.to_mma_dtype(),
-        threads: layout.threads,
-        smem_bytes: 0,
-        uses_pdl: spec.uses_pdl,
-    };
+    let launch = LaneLaunch { dtype: spec.io_dtype.to_mma_dtype(), threads: layout.threads, smem_bytes, uses_pdl: spec.uses_pdl };
     let planned = plan_lane_kernel(spec.target_sm, facts, launch, kernel_name, params, formal_abi)?;
     Ok(PlannedStage { planned, buffers, operands, results, scratch: scratch_bindings })
 }
@@ -570,9 +767,9 @@ type PlannedWalk = (WalkLayout, WalkScratch, Vec<(WalkStage, PlannedStage)>);
 fn planned_walk(spec: &ChannelWalkSpec, facts: NvidiaTargetFacts, backward: bool) -> Result<PlannedWalk, RecurrencePlanError> {
     let layout = derive_walk_layout(spec, facts, backward)?;
     let scratch = walk_scratch(spec, &layout, backward)?;
-    let launches = stages(&layout)
-        .iter()
-        .map(|&stage| plan_stage(spec, facts, &layout, &scratch, backward, stage).map(|planned| (stage, planned)))
+    let launches = stages(spec, &layout, backward)
+        .into_iter()
+        .map(|stage| plan_stage(spec, facts, &layout, &scratch, backward, stage).map(|planned| (stage, planned)))
         .collect::<Result<_, _>>()?;
     Ok((layout, scratch, launches))
 }
@@ -602,7 +799,9 @@ pub fn plan_channel_walk_with_facts(
 /// C]` fp32 and the optional `starts [B, T]` to `y [B, T, C]` in `x`'s dtype, `final [B, C]` fp32 and each span's
 /// entering state `entering [B, spans, C]` fp32) or its backward (`x`, `g`, the forward's `entering`, the
 /// optional `starts`, `dy [B, T, C]` and `dfinal [B, C]` fp32 to `dx` in `x`'s dtype, `dg [B, T, C]` in `g`'s and
-/// `dstate [B, C]` fp32): its launches in order, each certified with its bindings, and its scratch.
+/// `dstate [B, C]` fp32): its launches in order, each certified with its bindings, and its scratch. A selective
+/// scan's composites (`operand_parts`, `result_parts`) carry its states a channel's `N` each, `[B, C, N]` and
+/// `[B, spans, C, N]`.
 pub fn emit_channel_walk_with_facts(
     spec: ChannelWalkSpec,
     facts: NvidiaTargetFacts,
@@ -613,12 +812,13 @@ pub fn emit_channel_walk_with_facts(
     for (stage, planned) in launches {
         let body = WalkBody { spec: &spec, layout: &layout, buffers: &planned.buffers, backward };
         let (body, reg_decls) = body.emit(stage);
+        let shared = (planned.planned.formal_abi.smem_bytes != 0).then(|| SMEM_SYMBOL.to_string());
         let kernel = finalize_planned_recurrence_kernel(
             Emitter::ChannelWalk,
             facts,
             planned.planned,
             1,
-            None,
+            shared,
             reg_decls,
             body,
         )?;
@@ -636,6 +836,31 @@ pub fn emit_channel_walk_with_facts(
 /// `log2(e)`, a decay's `exp(g) = 2^(g log2 e)`.
 const LOG2_E_BITS: u32 = 0x3fb8_aa3b;
 
+/// A launch's shared memory, where it takes any (a selective scan's, `selective::smem_bytes`).
+const SMEM_SYMBOL: &str = "smem_walk";
+
+/// fp32 `regs` adjacent at `%rd_ptr` loaded (zero where `pred` fails) or stored (where it holds), in the widest
+/// transfers their run's alignment takes: a thread's run starts at a multiple of its own bytes, so its widest
+/// transfer is the largest power of two of fp32 (at most four) dividing its length.
+fn emit_f32_run(body: &mut Vec<String>, store: bool, regs: &[String], pred: &str) {
+    let width = [4, 2, 1].into_iter().find(|width| regs.len().is_multiple_of(*width)).unwrap_or(1);
+    for (at, chunk) in regs.chunks(width).enumerate() {
+        let (shape, list) = match chunk.len() {
+            1 => (String::new(), chunk[0].clone()),
+            n => (format!(".v{n}"), format!("{{{}}}", chunk.join(", "))),
+        };
+        let offset = if at == 0 { String::new() } else { format!("+{}", at * width * 4) };
+        if store {
+            body.push(format!("@{pred} st.global{shape}.f32 [%rd_ptr{offset}], {list};"));
+        } else {
+            for reg in chunk {
+                body.push(format!("mov.f32 {reg}, 0f00000000;"));
+            }
+            body.push(format!("@{pred} ld.global{shape}.f32 {list}, [%rd_ptr{offset}];"));
+        }
+    }
+}
+
 /// A walk launch's body being emitted.
 struct WalkBody<'a> {
     spec: &'a ChannelWalkSpec,
@@ -649,19 +874,45 @@ impl WalkBody<'_> {
         (0..self.layout.vec).map(|v| format!("{prefix}{v}")).collect()
     }
 
+    /// The thread's cells under `prefix`, a row each state's, its channels' lanes: the diagonal's one row, its
+    /// lanes (`lane`); a selective scan's `N`, its one channel's state each.
+    fn cells(&self, prefix: &str) -> Vec<Vec<String>> {
+        match self.spec.kind {
+            WalkKind::Diagonal => vec![self.lane(prefix)],
+            WalkKind::Selective { states, .. } => {
+                (0..states).map(|n| (0..self.layout.vec).map(|v| format!("{prefix}{v}_{n}")).collect()).collect()
+            }
+        }
+    }
+
+    /// The thread's cells `cells` loaded from (zero where `pred` fails) or stored to (where it holds) a `[.., C,
+    /// width]` fp32 tensor at `%rd_ptr`: its channels' states adjacent, channel by channel (`emit_f32_run`).
+    fn emit_cells_run(&self, body: &mut Vec<String>, store: bool, cells: &[Vec<String>], pred: &str) {
+        let run: Vec<String> =
+            (0..self.layout.vec as usize).flat_map(|v| cells.iter().map(move |row| row[v].clone())).collect();
+        emit_f32_run(body, store, &run, pred);
+    }
+
     fn emit(&self, stage: WalkStage) -> (Vec<String>, Vec<crate::codegen::ir::PtxRegDecl>) {
         let mut body = Vec::with_capacity(512);
-        body.push(format!("// Stage 4 channel walk: the diagonal recurrence's {stage:?}"));
+        let selective = self.spec.selective();
+        let kind = if selective { "selective scan" } else { "diagonal recurrence" };
+        body.push(format!("// Stage 4 channel walk: the {kind}'s {stage:?}"));
         if self.spec.uses_pdl {
             body.push("griddepcontrol.wait;".into());
         }
         self.emit_program(&mut body);
-        match (stage, self.backward) {
-            (WalkStage::Summary, false) => self.emit_summary(&mut body),
-            (WalkStage::Summary, true) => self.emit_carry_summary(&mut body),
-            (WalkStage::Join, _) => self.emit_join(&mut body),
-            (WalkStage::Walk, false) => self.emit_walk(&mut body),
-            (WalkStage::Walk, true) => self.emit_walk_back(&mut body),
+        match (stage, self.backward, selective) {
+            (WalkStage::Join, _, _) => self.emit_join(&mut body),
+            (WalkStage::Summary, false, false) => self.emit_summary(&mut body),
+            (WalkStage::Summary, true, false) => self.emit_carry_summary(&mut body),
+            (WalkStage::Walk, false, false) => self.emit_walk(&mut body),
+            (WalkStage::Walk, true, false) => self.emit_walk_back(&mut body),
+            (WalkStage::Summary, false, true) => self.emit_selective_summary(&mut body),
+            (WalkStage::Summary, true, true) => self.emit_selective_carry_summary(&mut body),
+            (WalkStage::Walk, false, true) => self.emit_selective_walk(&mut body),
+            (WalkStage::Walk, true, true) => self.emit_selective_walk_back(&mut body),
+            (WalkStage::Reduce, _, _) => self.emit_selective_reduce(&mut body),
         }
         if self.spec.uses_pdl {
             body.push("griddepcontrol.launch_dependents;".into());
@@ -706,11 +957,11 @@ impl WalkBody<'_> {
         body.push(format!("mul.wide.u32 %rd_lane, %r_tid, {};", layout.vec * 4));
     }
 
-    /// `%rd_ptr`: a `[B, C]` fp32 row's element at the program's row and the thread's first channel.
+    /// `%rd_ptr`: a `[B, C, width]` fp32 row's first cell at the program's row and the thread's first channel.
     fn emit_row_ptr(&self, body: &mut Vec<String>, base: &str) {
         body.push(format!("mul.wide.u32 %rd_el, %r_b, {};", self.spec.channels));
         body.push("add.u64 %rd_el, %rd_el, %rd_c;".into());
-        body.push(format!("mad.lo.u64 %rd_ptr, %rd_el, 4, {base};"));
+        body.push(format!("mad.lo.u64 %rd_ptr, %rd_el, {}, {base};", 4 * self.spec.width()));
     }
 
     /// `%rd_sp`: the thread's lanes of row `row` (an immediate) of the program's `rows` rows in `scratch`, laid as
@@ -826,9 +1077,15 @@ impl WalkBody<'_> {
         body.push(format!("mad.lo.u32 %r_tk, %r_k, {}, %r_t0;", self.layout.turn));
     }
 
-    /// A forward loop over the span's turns, `%r_k` from zero, around `inner`.
+    /// A forward loop over the span's turns, `%r_k` from zero, around `inner`; a span of one turn runs it once,
+    /// straight, no back edge that no launch takes.
     fn emit_turns(&self, body: &mut Vec<String>, tag: &str, inner: impl Fn(&mut Vec<String>)) {
         body.push("mov.u32 %r_k, 0;".into());
+        if self.layout.turns == 1 {
+            self.emit_turn_start(body);
+            inner(body);
+            return;
+        }
         body.push(format!("L_{tag}:"));
         self.emit_turn_start(body);
         inner(body);
@@ -837,9 +1094,15 @@ impl WalkBody<'_> {
         body.push(format!("@%p_more bra L_{tag};"));
     }
 
-    /// A reverse loop over the span's turns, `%r_k` from the last, around `inner`.
+    /// A reverse loop over the span's turns, `%r_k` from the last, around `inner`; a span of one turn runs it
+    /// once, straight.
     fn emit_turns_back(&self, body: &mut Vec<String>, tag: &str, inner: impl Fn(&mut Vec<String>)) {
         body.push(format!("mov.u32 %r_k, {};", self.layout.turns - 1));
+        if self.layout.turns == 1 {
+            self.emit_turn_start(body);
+            inner(body);
+            return;
+        }
         body.push(format!("L_{tag}:"));
         self.emit_turn_start(body);
         inner(body);
@@ -904,26 +1167,30 @@ impl WalkBody<'_> {
         emit_scratch_lanes(body, true, "%rd_sp", &carry);
     }
 
-    /// Each row's spans' maps in order, a program a row and a block: the forward's each span's entering state to the
-    /// states, from the state entering the call, then the row's final state; the backward's each span's carry in,
-    /// from the final state's cotangent, the last span's first, then the entering state's cotangent.
+    /// Each row's spans' maps in order, a program a row and a block: the forward's each span's entering states to
+    /// the states, from the states entering the call, then the row's final states; the backward's each span's
+    /// carries in, from the final states' cotangent, the last span's first, then the entering states' cotangent.
+    /// A cell at a time, its map's decay and state rows (`MAP_ROWS`).
     fn emit_join(&self, body: &mut Vec<String>) {
-        let vec = self.layout.vec;
-        let (value, decay, written) = (self.lane("%f_h"), self.lane("%f_m"), self.lane("%f_r"));
+        let width = self.spec.width();
+        let (value, decay, written) = (self.cells("%f_h"), self.cells("%f_m"), self.cells("%f_r"));
         let entering = if self.backward { Part::FinalBar } else { Part::State };
         self.emit_row_ptr(body, entering.register());
-        emit_lanes_load(body, &value, ReductionIoDType::F32, "%p_live");
+        self.emit_cells_run(body, false, &value, "%p_live");
         let (first, step) = if self.backward { (self.layout.spans - 1, "sub") } else { (0, "add") };
         body.push(format!("mov.u32 %r_s, {first};"));
         body.push("L_J:".into());
-        self.emit_scratch_ptr(body, Scratch::States, 1, 0, Some("%r_s"));
-        emit_scratch_lanes(body, true, "%rd_sp", &value);
-        self.emit_map_ptr(body, MAP_ROWS, 0, "%r_s");
-        emit_scratch_lanes(body, false, "%rd_sp", &decay);
-        self.emit_map_ptr(body, MAP_ROWS, 1, "%r_s");
-        emit_scratch_lanes(body, false, "%rd_sp", &written);
-        for v in 0..vec as usize {
-            body.push(format!("fma.rn.f32 {0}, {1}, {0}, {2};", value[v], decay[v], written[v]));
+        for (n, (value, (decay, written))) in value.iter().zip(decay.iter().zip(&written)).enumerate() {
+            let n = n as u32;
+            self.emit_scratch_ptr(body, Scratch::States, width, n, Some("%r_s"));
+            emit_scratch_lanes(body, true, "%rd_sp", value);
+            self.emit_map_ptr(body, MAP_ROWS * width, n, "%r_s");
+            emit_scratch_lanes(body, false, "%rd_sp", decay);
+            self.emit_map_ptr(body, MAP_ROWS * width, width + n, "%r_s");
+            emit_scratch_lanes(body, false, "%rd_sp", written);
+            for ((value, decay), written) in value.iter().zip(decay).zip(written) {
+                body.push(format!("fma.rn.f32 {value}, {decay}, {value}, {written};"));
+            }
         }
         if self.backward {
             body.push("setp.eq.u32 %p_done, %r_s, 0;".into());
@@ -935,35 +1202,38 @@ impl WalkBody<'_> {
         body.push("bra L_J;".into());
         body.push("L_JE:".into());
         self.emit_row_ptr(body, Part::Row.register());
-        emit_lanes_store(body, &value, ReductionIoDType::F32, "%p_live");
+        self.emit_cells_run(body, true, &value, "%p_live");
     }
 
-    /// The span's entering value into `value`: the forward's state, the join's (`WalkScratch` states) or the call's
-    /// where the row is one span, and the backward's, the forward's entering states (`Part::Entering`); or
-    /// (`carry`) the backward's carry in, the join's or the final state's cotangent where the row is one span.
-    fn emit_entering(&self, body: &mut Vec<String>, value: &[String], carry: bool) {
+    /// The span's entering cells into `cells`: the forward's states, the join's (`WalkScratch` states) or the
+    /// call's where the row is one span, and the backward's, the forward's entering states (`Part::Entering`); or
+    /// (`carry`) the backward's carries in, the join's or the final states' cotangent where the row is one span.
+    fn emit_entering(&self, body: &mut Vec<String>, cells: &[Vec<String>], carry: bool) {
         if self.backward && !carry {
-            self.emit_entering_ptr(body);
-            emit_lanes_load(body, value, ReductionIoDType::F32, "%p_live");
+            self.emit_entering_ptr(body, Part::Entering.register(), self.spec.width());
+            self.emit_cells_run(body, false, cells, "%p_live");
         } else if self.layout.spans > 1 {
-            self.emit_scratch_ptr(body, Scratch::States, 1, 0, Some("%r_span"));
-            emit_scratch_lanes(body, false, "%rd_sp", value);
+            for (n, lanes) in cells.iter().enumerate() {
+                self.emit_scratch_ptr(body, Scratch::States, self.spec.width(), n as u32, Some("%r_span"));
+                emit_scratch_lanes(body, false, "%rd_sp", lanes);
+            }
         } else {
             let part = if carry { Part::FinalBar } else { Part::State };
             self.emit_row_ptr(body, part.register());
-            emit_lanes_load(body, value, ReductionIoDType::F32, "%p_live");
+            self.emit_cells_run(body, false, cells, "%p_live");
         }
     }
 
-    /// `%rd_ptr`: the program's span's entering state at its row and the thread's first channel in `entering [B,
-    /// spans, C]`.
-    fn emit_entering_ptr(&self, body: &mut Vec<String>) {
+    /// `%rd_ptr`: the program's span's first value at its row and the thread's first channel in a `[B, spans, C,
+    /// cells]` fp32 tensor at `base` (`entering`, `width` cells; a selective scan's span's shares of its
+    /// gradients).
+    fn emit_entering_ptr(&self, body: &mut Vec<String>, base: &str, cells: u32) {
         body.push(format!("mul.wide.u32 %rd_el, %r_b, {};", self.layout.spans));
         body.push("cvt.u64.u32 %rd_k, %r_span;".into());
         body.push("add.u64 %rd_el, %rd_el, %rd_k;".into());
         body.push(format!("mul.lo.u64 %rd_el, %rd_el, {};", self.spec.channels));
         body.push("add.u64 %rd_el, %rd_el, %rd_c;".into());
-        body.push(format!("mad.lo.u64 %rd_ptr, %rd_el, 4, {};", Part::Entering.register()));
+        body.push(format!("mad.lo.u64 %rd_ptr, %rd_el, {}, {base};", 4 * cells));
     }
 
     /// Each token's state from the span's entering one, written in `x`'s dtype, and that entering state to
@@ -972,8 +1242,8 @@ impl WalkBody<'_> {
         let spec = self.spec;
         let (xs, as_) = (self.turn_names("%f_x"), self.turn_names("%f_a"));
         let state = self.lane("%f_h");
-        self.emit_entering(body, &state, false);
-        self.emit_entering_ptr(body);
+        self.emit_entering(body, std::slice::from_ref(&state), false);
+        self.emit_entering_ptr(body, Part::Entering.register(), 1);
         emit_lanes_store(body, &state, ReductionIoDType::F32, "%p_live");
         self.emit_turns(body, "W", |body| {
             self.emit_turn_loads(body, Some(&xs[..]), &as_, None);
@@ -1002,7 +1272,7 @@ impl WalkBody<'_> {
         let (vec, turn) = (self.layout.vec as usize, self.layout.turn as usize);
         let (xs, as_, dys) = (self.turn_names("%f_x"), self.turn_names("%f_a"), self.turn_names("%f_d"));
         let (state, carry, grad) = (self.lane("%f_h"), self.lane("%f_q"), self.lane("%f_r"));
-        self.emit_entering(body, &state, false);
+        self.emit_entering(body, std::slice::from_ref(&state), false);
         let checkpoint = |body: &mut Vec<String>| {
             body.push(format!("mul.wide.u32 %rd_k, %r_k, {};", self.layout.row_bytes()));
             self.emit_scratch_ptr(body, Scratch::Checkpoints, self.layout.turns, 0, None);
@@ -1018,7 +1288,7 @@ impl WalkBody<'_> {
                 }
             }
         });
-        self.emit_entering(body, &carry, true);
+        self.emit_entering(body, std::slice::from_ref(&carry), true);
         self.emit_turns_back(body, "B", |body| {
             checkpoint(body);
             emit_scratch_lanes(body, false, "%rd_sp", &state);
@@ -1055,24 +1325,28 @@ impl WalkBody<'_> {
 
     fn registers(&self) -> Vec<crate::codegen::ir::PtxRegDecl> {
         let mut f32_names: Vec<String> = ["%f_w"].map(String::from).to_vec();
-        for names in [self.turn_names("%f_x"), self.turn_names("%f_a"), self.turn_names("%f_d")] {
-            f32_names.extend(names.concat());
-        }
         for prefix in ["%f_h", "%f_m", "%f_q", "%f_r"] {
-            f32_names.extend(self.lane(prefix));
+            f32_names.extend(self.cells(prefix).concat());
         }
-        let u32_names: Vec<String> = [
+        let mut u32_names: Vec<String> = [
             "%r_B", "%r_T", "%r_C", "%r_tid", "%r_b", "%r_span", "%r_blk", "%r_t0", "%r_c", "%r_k", "%r_tk", "%r_t",
             "%r_s", "%r_first", "%r_gc",
         ]
         .map(String::from)
         .to_vec();
-        let pred_names: Vec<String> =
+        let mut pred_names: Vec<String> =
             ["%p_live", "%p_tok", "%p_ld", "%p_first", "%p_more", "%p_done"].map(String::from).to_vec();
         let mut u64_names: Vec<String> =
             ["%rd_row", "%rd_c", "%rd_gc", "%rd_prog", "%rd_lane", "%rd_el", "%rd_k", "%rd_ptr", "%rd_sp"]
                 .map(String::from)
                 .to_vec();
+        if self.spec.selective() {
+            self.selective_registers(&mut pred_names, &mut u32_names, &mut f32_names);
+        } else {
+            for names in [self.turn_names("%f_x"), self.turn_names("%f_a"), self.turn_names("%f_d")] {
+                f32_names.extend(names.concat());
+            }
+        }
         for part in self.buffers.args.iter().chain(&self.buffers.rets) {
             u64_names.push(part.register().into());
         }
