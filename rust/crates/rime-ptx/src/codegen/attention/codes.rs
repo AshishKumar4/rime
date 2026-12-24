@@ -1,0 +1,340 @@
+//! A cache of codes (`surface::Codes`): its keys' and values' bytes land in a staging area of each stage past every
+//! stage's tiles, with their scales, and the loader takes them into a stage's tiles in the queries' type, as a gather
+//! would have laid them: each code times its scale in `f32`, rounded once (Dew's `KVFormat.decode`). The products, the
+//! softmax and everything past them read the tiles as ever.
+
+use super::surface::{self, CodeKind, CodeScales, Codes};
+use super::{AttentionCodegenSpec, AttentionLayout, TileLayout};
+use crate::codegen::ir::{MmaDType, PtxRegDecl, PtxType};
+use rime_facts::TargetSm;
+
+/// Where one stage of a cache of codes lands in its staging area: each key's row of codes, its value's unless the keys
+/// hold the values, then the keys' scales and the values'. An area is `stride` bytes, `block_kv *
+/// AttentionSurface::staged_key_bytes` aligned to 1024, and the areas (`plan::code_areas` of them) lie one after another
+/// from `start`, past the `key_tile_sets` sets of tiles, as the planner counts them.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CodeStage {
+    pub codes: Codes,
+    /// Bytes from the shared memory's start to the first area, and from one area to the next.
+    pub start: u32,
+    pub stride: u32,
+    /// Bytes from an area's start to the keys' codes, the values' (`None` in the keys), and the two scales.
+    pub keys: u32,
+    pub values: Option<u32>,
+    pub key_scales: u32,
+    pub value_scales: u32,
+    /// Bytes of a key's scales and of a value's: `f32`, or an `e8m0` byte of each 32 columns.
+    pub key_scale_bytes: u32,
+    pub value_scale_bytes: u32,
+}
+
+impl CodeStage {
+    /// The staging of `spec`'s cache of codes, its areas from `start`; `None` without codes.
+    pub(super) fn of(spec: &AttentionCodegenSpec, start: u32) -> Option<Self> {
+        let codes = spec.surface.codes()?;
+        let (rows, hd, dv) = (spec.block_kv, spec.head_dim, spec.value_dim);
+        let values = (!spec.surface.values_in_key).then_some(rows * hd);
+        let key_scales = rows * hd + values.map_or(0, |_| rows * dv);
+        let (key_scale_bytes, value_scale_bytes) = match codes.scales {
+            CodeScales::Token => (4, 4),
+            CodeScales::Block32 => (hd / 32, dv / 32),
+        };
+        let stride = (rows * spec.surface.staged_key_bytes(hd, dv)).next_multiple_of(1024);
+        let value_scales = key_scales + rows * key_scale_bytes;
+        Some(Self { codes, start, stride, keys: 0, values, key_scales, value_scales, key_scale_bytes, value_scale_bytes })
+    }
+
+    /// Emits `dst =` the shared address of the area that a loader which takes stages into their tiles itself (`plan::code_areas`,
+    /// two areas) lands its `load`-th stage (a register) in, from the shared memory's `smem`: the stages alternate, so
+    /// that each gather overwrites the area the loader last read, right after the wait for the tiles that reading wrote,
+    /// and waits for nothing it does not need.
+    pub(super) fn emit_area(&self, body: &mut Vec<String>, dst: &str, load: &str, smem: &str) {
+        body.extend([
+            format!("and.b32 {dst}, {load}, 1;"),
+            format!("mad.lo.u32 {dst}, {dst}, {}, {smem};", self.stride),
+            format!("add.u32 {dst}, {dst}, {};", self.start),
+        ]);
+    }
+}
+
+/// The registers the gather and the conversion of a cache of codes take beyond a forward's.
+pub(super) fn code_registers() -> Vec<PtxRegDecl> {
+    vec![
+        PtxRegDecl::named(PtxType::Pred, &["%p_cc", "%p_cc_in", "%p_cc_lo", "%p_cc_hi", "%p_cc_pending", "%p_cc_pend_refill"]),
+        PtxRegDecl::named(
+            PtxType::U32,
+            &["%r_cc", "%r_cc_row", "%r_cc_col", "%r_cc_tmp", "%r_cc_dst", "%r_cc_e", "%r_cc_b", "%r_cc_x", "%r_cc_stage"],
+        ),
+        PtxRegDecl::named(PtxType::U32, &["%r_cc_smem", "%r_cc_area", "%r_cc_pend_area", "%r_cc_pend_k", "%r_cc_pend_v", "%r_cc_pend_bar", "%r_cc_pend_ebar", "%r_cc_pend_epar"]),
+        PtxRegDecl::bank(PtxType::B32, "%r_cv", 4),
+        PtxRegDecl::bank(PtxType::B32, "%r_co", 8),
+        // An `f16x2` pair, which `cvt` takes in a `.b32` register.
+        PtxRegDecl::named(PtxType::B32, &["%b_cc_h2"]),
+        PtxRegDecl::named(PtxType::B16, &["%h_cc0", "%h_cc1", "%h_cc2", "%h_cc3"]),
+        PtxRegDecl::named(PtxType::F32, &["%f_cc0", "%f_cc1", "%f_cc2", "%f_cc_s"]),
+        PtxRegDecl::named(PtxType::U64, &["%rd_cc", "%rd_cc_scales"]),
+    ]
+}
+
+/// Emits the gather of a stage of codes into `stage` (`CodeStage`) from register `base`, the stage's start: `rows` rows of
+/// keys' (and values') codes from key `kv` on, 16 bytes at a time, as one `cp.async` group, then each row's scales, a
+/// row a thread, by plain loads (`0` past the keys) that the conversion reads once the group has landed. The `lanes`
+/// threads that `lane` numbers each take their part.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_code_gather(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    stage: &CodeStage,
+    base: &str,
+    (kv, rows): (&str, u32),
+    (lane, lanes): (&str, u32),
+    tag: &str,
+) {
+    let (hd, dv) = (spec.head_dim, spec.value_dim);
+    body.push(format!("add.u32 %r_cc_stage, {base}, {};", stage.keys));
+    super::emit_key_gather(body, spec, ("%r_cc_stage", "%rd_k", hd), TileLayout::rows(hd), (kv, rows), (lane, lanes), &format!("{tag}_CK"));
+    if let Some(values) = stage.values {
+        body.push(format!("add.u32 %r_cc_stage, {base}, {values};"));
+        super::emit_key_gather(body, spec, ("%r_cc_stage", "%rd_v", dv), TileLayout::rows(dv), (kv, rows), (lane, lanes), &format!("{tag}_CV"));
+    }
+    // The scales of each row: a key's and a value's, each head-major whatever the codes' layout.
+    for (param, at, bytes, what) in
+        [("ptr_key_code_scales", stage.key_scales, stage.key_scale_bytes, "K"), ("ptr_value_code_scales", stage.value_scales, stage.value_scale_bytes, "V")]
+    {
+        body.extend([
+            format!("ld.param.u64 %rd_cc_scales, [{param}];"),
+            "cvta.to.global.u64 %rd_cc_scales, %rd_cc_scales;".into(),
+            format!("mov.u32 %r_cc, {lane};"),
+            format!("L_CS_{tag}_{what}:"),
+            format!("setp.ge.u32 %p_cc, %r_cc, {rows};"),
+            format!("@%p_cc bra L_CS_DONE_{tag}_{what};"),
+            format!("add.u32 %r_cc_row, {kv}, %r_cc;"),
+            "setp.lt.u32 %p_cc_in, %r_cc_row, %r_seq_kv;".into(),
+            "selp.u32 %r_cc_row, %r_cc_row, 0, %p_cc_in;".into(),
+        ]);
+        surface::emit_key_place(body, spec, "%r_cc_row");
+        if spec.surface.cache.is_some_and(|cache| cache.pages.is_some()) {
+            // A page outside the pool reads nothing.
+            body.extend([
+                "setp.lt.u32 %p_cc_lo, %r_kv_page, %r_pool_pages;".into(),
+                "and.pred %p_cc_in, %p_cc_in, %p_cc_lo;".into(),
+                "selp.u32 %r_kv_page, %r_kv_page, 0, %p_cc_in;".into(),
+            ]);
+        }
+        // Of the operand's rows, this one's: a value in the keys has its key's scales, the keys' every column's.
+        let row_bytes = match stage.codes.scales {
+            CodeScales::Token => 4,
+            CodeScales::Block32 => (if what == "V" && spec.surface.values_in_key { hd } else if what == "V" { dv } else { hd }) / 32,
+        };
+        emit_scale_address(body, spec, ("%rd_cc", "%rd_cc_scales"), "%r_cc_row", row_bytes);
+        body.push(format!("mad.lo.u32 %r_cc_dst, %r_cc, {bytes}, {base};"));
+        body.push(format!("add.u32 %r_cc_dst, %r_cc_dst, {at};"));
+        match stage.codes.scales {
+            CodeScales::Token => body.extend([
+                "mov.b32 %r_cc_x, 0;".into(),
+                "@%p_cc_in ld.global.b32 %r_cc_x, [%rd_cc];".into(),
+                "st.shared.b32 [%r_cc_dst], %r_cc_x;".into(),
+            ]),
+            CodeScales::Block32 => {
+                for j in 0..bytes {
+                    body.extend([
+                        // An exponent of 127 is 1: a row past the keys reads as codes of 0 at scale 1.
+                        "mov.b32 %r_cc_x, 127;".into(),
+                        format!("@%p_cc_in ld.global.u8 %r_cc_x, [%rd_cc + {j}];"),
+                        format!("st.shared.u8 [%r_cc_dst + {j}], %r_cc_x;"),
+                    ]);
+                }
+            }
+        }
+        body.extend([format!("add.u32 %r_cc, %r_cc, {lanes};"), format!("bra L_CS_{tag}_{what};"), format!("L_CS_DONE_{tag}_{what}:")]);
+    }
+}
+
+/// Emits `dst = base +` the place of key `kv`'s scales in a cache's scale operand (rows of `row_bytes`), head-major:
+/// `[Hkv, P, size]` of a pool (its page and offset as `emit_key_place` found them, run first), `[R, Hkv, Skv]` of rows.
+fn emit_scale_address(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (dst, base): (&str, &str), kv: &str, row_bytes: u32) {
+    match spec.surface.cache.and_then(|cache| cache.pages) {
+        Some(pages) => body.extend([
+            format!("mul.wide.u32 {dst}, %r_kv_head, %r_pool_pages;"),
+            "cvt.u64.u32 %rd_sf, %r_kv_page;".into(),
+            format!("add.u64 {dst}, {dst}, %rd_sf;"),
+            format!("mul.lo.u64 {dst}, {dst}, {};", pages.size),
+            "cvt.u64.u32 %rd_sf, %r_kv_in;".into(),
+            format!("add.u64 {dst}, {dst}, %rd_sf;"),
+        ]),
+        None => {
+            // The key head's row of the cache the batch row reads: its own (`%r_bid_kv`), or of the row `sources` names
+            // (`%r_kv_batch`, which in `[BH, S, D]` is the key head's already).
+            let row = match (spec.surface.cache.is_some_and(|cache| cache.sources), spec.surface.layout) {
+                (false, _) => "%r_bid_kv",
+                (true, AttentionLayout::Bhsd) => "%r_kv_batch",
+                (true, AttentionLayout::Bshd) => {
+                    body.push(format!("mad.lo.u32 %r_cc_x, %r_kv_batch, {}, %r_kv_head;", spec.kv_heads()));
+                    "%r_cc_x"
+                }
+            };
+            body.push(format!("mul.wide.u32 {dst}, {row}, %r_kv_capacity;"));
+            body.extend([format!("cvt.u64.u32 %rd_sf, {kv};"), format!("add.u64 {dst}, {dst}, %rd_sf;")]);
+        }
+    }
+    body.extend([format!("mul.lo.u64 {dst}, {dst}, {row_bytes};"), format!("add.u64 {dst}, {dst}, {base};")]);
+}
+
+/// Emits the conversion of a stage of codes that has landed (its group done and the converting threads met) into the
+/// stage's tiles: the keys' `rows` rows into `keys` as `key_layout` lays them, the values' into `values` as
+/// `value_layout` does (from the keys' codes where they hold the values, their leading columns), each code times its
+/// scale in `f32`, rounded once to the queries' type. The `lanes` threads that `lane` numbers each take 16 codes a step.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_code_convert(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    stage: &CodeStage,
+    base: &str,
+    (keys, key_layout): (&str, TileLayout),
+    (values, value_layout): (&str, TileLayout),
+    rows: u32,
+    (lane, lanes): (&str, u32),
+    tag: &str,
+) {
+    let (hd, dv) = (spec.head_dim, spec.value_dim);
+    let (values_at, values_pitch) = match stage.values {
+        Some(at) => (at, dv),
+        None => (stage.keys, hd),
+    };
+    for (codes_at, pitch, width, scales_at, scale_bytes, dst, layout, what) in [
+        (stage.keys, hd, hd, stage.key_scales, stage.key_scale_bytes, keys, key_layout, "K"),
+        (values_at, values_pitch, dv, stage.value_scales, stage.value_scale_bytes, values, value_layout, "V"),
+    ] {
+        let chunks = width / 16;
+        body.extend([
+            format!("mov.u32 %r_cc, {lane};"),
+            format!("L_CC_{tag}_{what}:"),
+            format!("setp.ge.u32 %p_cc, %r_cc, {};", rows * chunks),
+            format!("@%p_cc bra L_CC_DONE_{tag}_{what};"),
+            format!("div.u32 %r_cc_row, %r_cc, {chunks};"),
+            format!("rem.u32 %r_cc_col, %r_cc, {chunks};"),
+            // The 16 codes.
+            format!("mad.lo.u32 %r_cc_x, %r_cc_row, {pitch}, {base};"),
+            format!("add.u32 %r_cc_x, %r_cc_x, {codes_at};"),
+            "shl.b32 %r_cc_tmp, %r_cc_col, 4;".into(),
+            "add.u32 %r_cc_x, %r_cc_x, %r_cc_tmp;".into(),
+            "ld.shared.v4.b32 {%r_cv0, %r_cv1, %r_cv2, %r_cv3}, [%r_cc_x];".into(),
+            // Their scale: the row's, or the exponent of their 32 columns.
+            format!("mad.lo.u32 %r_cc_x, %r_cc_row, {scale_bytes}, {base};"),
+            format!("add.u32 %r_cc_x, %r_cc_x, {scales_at};"),
+        ]);
+        match stage.codes.scales {
+            CodeScales::Token => body.push("ld.shared.f32 %f_cc_s, [%r_cc_x];".into()),
+            CodeScales::Block32 => body.extend([
+                "shr.u32 %r_cc_tmp, %r_cc_col, 1;".into(),
+                "add.u32 %r_cc_x, %r_cc_x, %r_cc_tmp;".into(),
+                "ld.shared.u8 %r_cc_e, [%r_cc_x];".into(),
+                // `2^(e - 127)`: the exponent field, but the smallest (a subnormal's) and NaN at 0xFF.
+                "shl.b32 %r_cc_x, %r_cc_e, 23;".into(),
+                "setp.eq.u32 %p_cc_lo, %r_cc_e, 0;".into(),
+                "setp.eq.u32 %p_cc_hi, %r_cc_e, 255;".into(),
+                "selp.b32 %r_cc_x, 0x00400000, %r_cc_x, %p_cc_lo;".into(),
+                "selp.b32 %r_cc_x, 0x7FC00000, %r_cc_x, %p_cc_hi;".into(),
+                "mov.b32 %f_cc_s, %r_cc_x;".into(),
+            ]),
+        }
+        for word in 0..4 {
+            for pair in 0..2 {
+                emit_code_pair(body, spec, stage.codes.kind, (word, pair));
+                body.extend([
+                    "mul.f32 %f_cc0, %f_cc0, %f_cc_s;".into(),
+                    "mul.f32 %f_cc1, %f_cc1, %f_cc_s;".into(),
+                    format!(
+                        "{} %r_co{}, %f_cc1, %f_cc0;",
+                        if spec.dtype == MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" },
+                        word * 2 + pair
+                    ),
+                ]);
+            }
+        }
+        // The 32 bytes they take in the tile, where a gather of the queries' type would have put them.
+        for half in 0..2u32 {
+            body.extend(["shl.b32 %r_cc_tmp, %r_cc_col, 5;".into(), format!("add.u32 %r_cc_tmp, %r_cc_tmp, {};", half * 16)]);
+            layout.emit_place(body, ("%r_cc_dst", dst), ("%r_cc_row", "%r_cc_tmp", "%r_cc_x"));
+            let w = half * 4;
+            body.push(format!("st.shared.v4.b32 [%r_cc_dst], {{%r_co{w}, %r_co{}, %r_co{}, %r_co{}}};", w + 1, w + 2, w + 3));
+        }
+        body.extend([format!("add.u32 %r_cc, %r_cc, {lanes};"), format!("bra L_CC_{tag}_{what};"), format!("L_CC_DONE_{tag}_{what}:")]);
+    }
+}
+
+/// Emits codes `2 * pair` and `2 * pair + 1` of word `word` (`%r_cv{word}`, low byte first) as `f32` in `%f_cc0` and
+/// `%f_cc1`, exactly: an `int8`'s value, or an `e4m3`'s or `e5m2`'s (the hardware's conversion from `sm_89` on, else its
+/// fields; an `e5m2` is the high byte of its `f16`).
+fn emit_code_pair(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kind: CodeKind, (word, pair): (u32, u32)) {
+    let src = format!("%r_cv{word}");
+    match kind {
+        CodeKind::S8 => {
+            for (i, dst) in [(2 * pair, "%f_cc0"), (2 * pair + 1, "%f_cc1")] {
+                body.extend([
+                    format!("shl.b32 %r_cc_x, {src}, {};", 24 - 8 * i),
+                    "shr.s32 %r_cc_x, %r_cc_x, 24;".into(),
+                    format!("cvt.rn.f32.s32 {dst}, %r_cc_x;"),
+                ]);
+            }
+        }
+        CodeKind::E4m3 | CodeKind::E5m2 if fp8_converts(spec.target_sm) => {
+            let fp8 = if kind == CodeKind::E4m3 { "e4m3" } else { "e5m2" };
+            body.extend([
+                format!("mov.b32 {{%h_cc0, %h_cc1}}, {src};"),
+                format!("cvt.rn.f16x2.{fp8}x2 %b_cc_h2, %h_cc{pair};"),
+                "mov.b32 {%h_cc2, %h_cc3}, %b_cc_h2;".into(),
+                "cvt.f32.f16 %f_cc0, %h_cc2;".into(),
+                "cvt.f32.f16 %f_cc1, %h_cc3;".into(),
+            ]);
+        }
+        CodeKind::E4m3 => {
+            for (i, dst) in [(2 * pair, "%f_cc0"), (2 * pair + 1, "%f_cc1")] {
+                body.extend([
+                    // The byte, its sign to bit 31, and its exponent and mantissa where `f32`'s go, rebiased by 120.
+                    format!("shr.u32 %r_cc_b, {src}, {};", 8 * i),
+                    "and.b32 %r_cc_b, %r_cc_b, 255;".into(),
+                    "shl.b32 %r_cc_tmp, %r_cc_b, 24;".into(),
+                    "and.b32 %r_cc_tmp, %r_cc_tmp, 0x80000000;".into(),
+                    "and.b32 %r_cc_x, %r_cc_b, 127;".into(),
+                    "shl.b32 %r_cc_x, %r_cc_x, 20;".into(),
+                    "add.u32 %r_cc_x, %r_cc_x, 0x3C000000;".into(),
+                    "or.b32 %r_cc_x, %r_cc_x, %r_cc_tmp;".into(),
+                    format!("mov.b32 {dst}, %r_cc_x;"),
+                    // A subnormal (no exponent) is its mantissa times 2^-9, signed; 0x7F and 0xFF are NaN.
+                    "and.b32 %r_cc_x, %r_cc_b, 120;".into(),
+                    "setp.eq.u32 %p_cc_lo, %r_cc_x, 0;".into(),
+                    "and.b32 %r_cc_x, %r_cc_b, 7;".into(),
+                    "cvt.rn.f32.u32 %f_cc2, %r_cc_x;".into(),
+                    "mul.f32 %f_cc2, %f_cc2, 0f3B000000;".into(),
+                    "setp.ne.u32 %p_cc_hi, %r_cc_tmp, 0;".into(),
+                    "@%p_cc_hi neg.f32 %f_cc2, %f_cc2;".into(),
+                    format!("@%p_cc_lo mov.f32 {dst}, %f_cc2;"),
+                    "and.b32 %r_cc_x, %r_cc_b, 127;".into(),
+                    "setp.eq.u32 %p_cc_hi, %r_cc_x, 127;".into(),
+                    format!("@%p_cc_hi mov.b32 {dst}, 0x7FC00000;"),
+                ]);
+            }
+        }
+        CodeKind::E5m2 => {
+            // The pair's bytes as the high bytes of an `f16` pair.
+            body.extend([
+                format!("shr.u32 %r_cc_x, {src}, {};", 16 * pair),
+                "and.b32 %r_cc_b, %r_cc_x, 255;".into(),
+                "shl.b32 %r_cc_b, %r_cc_b, 8;".into(),
+                "and.b32 %r_cc_tmp, %r_cc_x, 0xFF00;".into(),
+                "shl.b32 %r_cc_tmp, %r_cc_tmp, 16;".into(),
+                "or.b32 %b_cc_h2, %r_cc_b, %r_cc_tmp;".into(),
+                "mov.b32 {%h_cc2, %h_cc3}, %b_cc_h2;".into(),
+                "cvt.f32.f16 %f_cc0, %h_cc2;".into(),
+                "cvt.f32.f16 %f_cc1, %h_cc3;".into(),
+            ]);
+        }
+    }
+}
+
+/// Whether `target` converts `e4m3` or `e5m2` pairs to `f16` pairs by one instruction (`cvt.rn.f16x2.e4m3x2`,
+/// `cvt.rn.f16x2.e5m2x2`, `sm_89` on).
+const fn fp8_converts(target: TargetSm) -> bool {
+    !matches!(target, TargetSm::Sm80 | TargetSm::Sm86)
+}

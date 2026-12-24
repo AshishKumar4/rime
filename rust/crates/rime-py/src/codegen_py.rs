@@ -402,6 +402,7 @@ fn codegen_emit_attention_ptx<'py>(
             pages: (page_size > 0).then_some(Pages { size: page_size, head_major: head_major_pages }),
             sources,
             partials,
+            codes: None,
         }),
         values_in_key,
         accurate,
@@ -2526,6 +2527,7 @@ fn codegen_plan_attention_launch<'py>(
         requested_stages,
         requested_splits,
         keeps_probabilities,
+        staged_key_bytes: 0,
     };
     let plan =
         derive_attention_plan(req, facts).map_err(|err| val_err(format!("attention launch plan rejected: {err:?}")))?;
@@ -2635,6 +2637,7 @@ fn codegen_emit_flash_decode_ptx<'py>(
             requested_stages: 0,
             requested_splits,
             keeps_probabilities: false,
+            staged_key_bytes: 0,
         },
         kv_head_major_pages,
     };
@@ -2669,6 +2672,7 @@ fn codegen_emit_flash_decode_ptx<'py>(
                     pages: (page_size > 0).then_some(Pages { size: page_size, head_major: kv_head_major_pages }),
                     sources: false,
                     partials: !direct,
+                    codes: None,
                 }),
                 accurate,
                 ..AttentionSurface::default()
@@ -2768,6 +2772,7 @@ fn codegen_emit_qsa_attention_ptx<'py>(
             requested_stages: 0,
             requested_splits: 0,
             keeps_probabilities: false,
+            staged_key_bytes: 0,
         },
     };
     let generated = if backward {
