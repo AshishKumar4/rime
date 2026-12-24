@@ -30381,7 +30381,7 @@ def codegen.rows.plan.validate_chunked_prefix_scan_spec
     | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::semantics::length]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 232:4-238:5 -/
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 236:4-242:5 -/
 @[rust_loop_body]
 def codegen.semantics.length_loop.body
   (left : Std.U128) (found : Std.U32) («by» : Std.U32) :
@@ -30403,7 +30403,7 @@ def codegen.semantics.length_loop.body
   else ok (done (left, found))
 
 /-- [rime_ptx::codegen::semantics::length]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 232:4-238:5 -/
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 236:4-242:5 -/
 @[rust_loop]
 def codegen.semantics.length_loop
   (left : Std.U128) (found : Std.U32) («by» : Std.U32) :
@@ -30415,14 +30415,14 @@ def codegen.semantics.length_loop
     (left, found, «by»)
 
 /-- [rime_ptx::codegen::semantics::length]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 229:0-240:1 -/
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 233:0-244:1 -/
 def codegen.semantics.length (val : Std.U128) : Result Std.U32 := do
   let (left, found) ← codegen.semantics.length_loop val 0#u32 64#u32
   let i ← lift (UScalar.cast .U32 left)
   found + i
 
 /-- [rime_ptx::codegen::semantics::holds]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 424:0-433:1 -/
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 428:0-437:1 -/
 def codegen.semantics.holds
   («by» : codegen.semantics.Comparison) (a : Std.I128) (b : Std.I128) :
   Result Bool
@@ -30436,7 +30436,7 @@ def codegen.semantics.holds
   | codegen.semantics.Comparison.Ge => ok (a >= b)
 
 /-- [rime_ptx::codegen::semantics::number]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 513:0-516:1 -/
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 517:0-520:1 -/
 def codegen.semantics.number
   (signed : Bool) (width : Std.U32) (a : Std.U64) : Result Std.I128 := do
   let i ← lift (UScalar.hcast .I128 a)
@@ -30452,7 +30452,7 @@ def codegen.semantics.number
   else ok val
 
 /-- [rime_ptx::codegen::semantics::wrapped]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 519:0-521:1 -/
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 523:0-525:1 -/
 def codegen.semantics.wrapped
   (width : Std.U32) (val : Std.I128) : Result Std.U64 := do
   let i ← 1#i128 <<< width
@@ -30460,7 +30460,7 @@ def codegen.semantics.wrapped
   ok (IScalar.hcast .U64 i1)
 
 /-- [rime_ptx::codegen::semantics::int_add]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 523:0-525:1
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 527:0-529:1
     Visibility: public -/
 def codegen.semantics.int_add
   (width : Std.U32) (a : Std.U64) (b : Std.U64) : Result Std.U64 := do
@@ -30470,7 +30470,7 @@ def codegen.semantics.int_add
   codegen.semantics.wrapped width i2
 
 /-- [rime_ptx::codegen::semantics::int_sub]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 527:0-529:1
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 531:0-533:1
     Visibility: public -/
 def codegen.semantics.int_sub
   (width : Std.U32) (a : Std.U64) (b : Std.U64) : Result Std.U64 := do
@@ -30480,7 +30480,7 @@ def codegen.semantics.int_sub
   codegen.semantics.wrapped width i2
 
 /-- [rime_ptx::codegen::semantics::int_neg]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 531:0-533:1
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 535:0-537:1
     Visibility: public -/
 def codegen.semantics.int_neg
   (width : Std.U32) (a : Std.U64) : Result Std.U64 := do
@@ -30489,7 +30489,7 @@ def codegen.semantics.int_neg
   codegen.semantics.wrapped width i1
 
 /-- [rime_ptx::codegen::semantics::int_abs]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 535:0-538:1
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 539:0-542:1
     Visibility: public -/
 def codegen.semantics.int_abs
   (width : Std.U32) (a : Std.U64) : Result Std.U64 := do
@@ -30500,7 +30500,7 @@ def codegen.semantics.int_abs
   codegen.semantics.wrapped width val1
 
 /-- [rime_ptx::codegen::semantics::mul_lo]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 541:0-544:1
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 545:0-548:1
     Visibility: public -/
 def codegen.semantics.mul_lo
   (width : Std.U32) (a : Std.U64) (b : Std.U64) : Result Std.U64 := do
@@ -30514,7 +30514,7 @@ def codegen.semantics.mul_lo
   ok (UScalar.cast .U64 i5)
 
 /-- [rime_ptx::codegen::semantics::mul_hi]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 547:0-550:1
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 551:0-554:1
     Visibility: public -/
 def codegen.semantics.mul_hi
   (width : Std.U32) (a : Std.U64) (b : Std.U64) : Result Std.U64 := do
@@ -30528,7 +30528,7 @@ def codegen.semantics.mul_hi
   ok (UScalar.cast .U64 i5)
 
 /-- [rime_ptx::codegen::semantics::mul_wide]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 553:0-555:1
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 557:0-559:1
     Visibility: public -/
 def codegen.semantics.mul_wide
   (a : Std.U64) (b : Std.U64) : Result Std.U64 := do
@@ -30538,7 +30538,7 @@ def codegen.semantics.mul_wide
   i1 * i2
 
 /-- [rime_ptx::codegen::semantics::mad_lo]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 557:0-559:1
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 561:0-563:1
     Visibility: public -/
 def codegen.semantics.mad_lo
   (width : Std.U32) (a : Std.U64) (b : Std.U64) (c : Std.U64) :
@@ -30548,7 +30548,7 @@ def codegen.semantics.mad_lo
   codegen.semantics.int_add width i c
 
 /-- [rime_ptx::codegen::semantics::int_div]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 562:0-565:1
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 566:0-569:1
     Visibility: public -/
 def codegen.semantics.int_div
   (signed : Bool) (width : Std.U32) (a : Std.U64) (b : Std.U64) :
@@ -30563,7 +30563,7 @@ def codegen.semantics.int_div
     codegen.semantics.wrapped width i1
 
 /-- [rime_ptx::codegen::semantics::int_rem]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 568:0-571:1
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 572:0-575:1
     Visibility: public -/
 def codegen.semantics.int_rem
   (signed : Bool) (width : Std.U32) (a : Std.U64) (b : Std.U64) :
@@ -30577,7 +30577,7 @@ def codegen.semantics.int_rem
   codegen.semantics.wrapped width val1
 
 /-- [rime_ptx::codegen::semantics::int_min_max]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 573:0-576:1
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 577:0-580:1
     Visibility: public -/
 def codegen.semantics.int_min_max
   (signed : Bool) (larger : Bool) (width : Std.U32) (a : Std.U64) (b : Std.U64)
@@ -30592,7 +30592,7 @@ def codegen.semantics.int_min_max
   codegen.semantics.wrapped width x1
 
 /-- [rime_ptx::codegen::semantics::int_compare]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 578:0-580:1
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 582:0-584:1
     Visibility: public -/
 def codegen.semantics.int_compare
   («by» : codegen.semantics.Comparison) (signed : Bool) (width : Std.U32)
@@ -30604,7 +30604,7 @@ def codegen.semantics.int_compare
   codegen.semantics.holds «by» i i1
 
 /-- [rime_ptx::codegen::semantics::shl]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 583:0-586:1
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 587:0-590:1
     Visibility: public -/
 def codegen.semantics.shl
   (width : Std.U32) (a : Std.U64) («by» : Std.U64) : Result Std.U64 := do
@@ -30622,7 +30622,7 @@ def codegen.semantics.shl
     ok (UScalar.cast .U64 i6)
 
 /-- [rime_ptx::codegen::semantics::shr]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 589:0-593:1
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 593:0-597:1
     Visibility: public -/
 def codegen.semantics.shr
   (signed : Bool) (width : Std.U32) (a : Std.U64) («by» : Std.U64) :
@@ -30640,7 +30640,7 @@ def codegen.semantics.shr
   codegen.semantics.wrapped width i4
 
 /-- [rime_ptx::codegen::semantics::low]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 596:0-598:1
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 600:0-602:1
     Visibility: public -/
 def codegen.semantics.low
   (width : Std.U32) (a : Std.U64) : Result Std.U64 := do
@@ -30650,7 +30650,7 @@ def codegen.semantics.low
   ok (UScalar.cast .U64 i2)
 
 /-- [rime_ptx::codegen::semantics::extended]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 601:0-603:1
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 605:0-607:1
     Visibility: public -/
 def codegen.semantics.extended
   (width : Std.U32) (a : Std.U64) : Result Std.U64 := do
@@ -30658,7 +30658,7 @@ def codegen.semantics.extended
   codegen.semantics.wrapped 64#u32 i
 
 /-- [rime_ptx::codegen::semantics::joined]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 606:0-608:1
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 610:0-612:1
     Visibility: public -/
 def codegen.semantics.joined
   (width : Std.U32) (high : Std.U64) (low : Std.U64) : Result Std.U64 := do
@@ -30669,7 +30669,7 @@ def codegen.semantics.joined
   i2 + i3
 
 /-- [rime_ptx::codegen::semantics::not]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 610:0-612:1
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 614:0-616:1
     Visibility: public -/
 def codegen.semantics.not
   (width : Std.U32) (a : Std.U64) : Result Std.U64 := do
@@ -30678,7 +30678,7 @@ def codegen.semantics.not
   i - i1
 
 /-- [rime_ptx::codegen::semantics::select]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 614:0-616:1
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 618:0-620:1
     Visibility: public -/
 def codegen.semantics.select
   (first : Bool) (a : Std.U64) (b : Std.U64) : Result Std.U64 := do
@@ -30687,7 +30687,7 @@ def codegen.semantics.select
   else ok b
 
 /-- [rime_ptx::codegen::semantics::funnel]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 619:0-623:1
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 623:0-627:1
     Visibility: public -/
 def codegen.semantics.funnel
   (low : Std.U64) (high : Std.U64) («by» : Std.U64) : Result Std.U64 := do
@@ -30702,7 +30702,7 @@ def codegen.semantics.funnel
   i2 % i
 
 /-- [rime_ptx::codegen::semantics::clz]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 625:0-627:1
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 629:0-631:1
     Visibility: public -/
 def codegen.semantics.clz
   (width : Std.U32) (a : Std.U64) : Result Std.U64 := do
@@ -30713,7 +30713,7 @@ def codegen.semantics.clz
   ok (UScalar.cast .U64 i3)
 
 /-- [rime_ptx::codegen::semantics::popc]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 631:4-634:5
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 635:4-638:5
     Visibility: public -/
 @[rust_loop_body]
 def codegen.semantics.popc_loop.body
@@ -30729,7 +30729,7 @@ def codegen.semantics.popc_loop.body
   else ok (done ones)
 
 /-- [rime_ptx::codegen::semantics::popc]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 631:4-634:5
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 635:4-638:5
     Visibility: public -/
 @[rust_loop]
 def codegen.semantics.popc_loop
@@ -30739,7 +30739,7 @@ def codegen.semantics.popc_loop
     (left, ones)
 
 /-- [rime_ptx::codegen::semantics::popc]:
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 629:0-636:1
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 633:0-640:1
     Visibility: public -/
 def codegen.semantics.popc
   (width : Std.U32) (a : Std.U64) : Result Std.U64 := do

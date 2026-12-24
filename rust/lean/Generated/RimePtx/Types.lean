@@ -1486,7 +1486,7 @@ structure codegen.rows.plan.ChunkedPrefixScanSpec where
   threads_per_block : Std.U32
 
 /-- [rime_ptx::codegen::semantics::Comparison]
-    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 415:0-422:1
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs', lines 419:0-426:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.semantics.Comparison where
