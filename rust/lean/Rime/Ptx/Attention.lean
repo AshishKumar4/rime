@@ -1767,7 +1767,7 @@ private theorem validate_prefill_tiles_spec
                 · refine ⟨by omega, by omega, by omega, hd16, hd256, hdm, hv16, hv256, hvm,
                     (fun h => nomatch h), fun _ => ⟨Or.inr (Or.inr ⟨h, rfl, ?_⟩), fun _ => hkv_eq, fun _ => by omega⟩⟩
                   intro hhop
-                  first | exact nomatch hhop | exact nomatch hh | simp_all
+                  simp_all
             · simp only [↓reduceIte, WP.spec_ok]
       · simp only [↓reduceIte, WP.spec_ok]
 
