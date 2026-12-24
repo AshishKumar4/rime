@@ -35,6 +35,9 @@ pub struct Held {
     pub peak: Option<u64>,
     pub limit: u64,
     pub pool: Option<(u64, u64)>,
+    /// What is held apart from `in_use` for programs' workspaces, where the device has that: as much as the largest
+    /// program loaded needs, whether one runs or not.
+    pub reserved: Option<u64>,
 }
 
 /// Bytes on a device. Whoever writes to them, or runs a program that does, sees to it that nobody else calls this
