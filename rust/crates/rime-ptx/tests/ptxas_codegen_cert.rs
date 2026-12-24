@@ -3818,6 +3818,15 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             ("rec_s4_chunk_fwd_o_table", emit_recurrence_chunk_fwd_o_ptx(tabled(ChunkOutput, false))),
             ("rec_s4_chunk_wu_bwd_table", emit_recurrence_chunk_wu_bwd_ptx(tabled(ChunkIntra, false))),
         ];
+        // The WY backward of a key dimension's decay, its Gram and keys' gradient through `M` on the threads.
+        let by_key = |mut spec: ChunkRecurrenceBwdSpec| {
+            spec.req.decay = DecayKind::PerKeyDim;
+            spec
+        };
+        let table_kernels = table_kernels.into_iter().chain([(
+            "rec_s4_chunk_wu_bwd_table_pkd",
+            emit_recurrence_chunk_wu_bwd_ptx(by_key(tabled(ChunkIntra, false))),
+        )]);
         for (label, kernel) in table_kernels {
             let kernel = kernel.unwrap_or_else(|e| panic!("emit {label}: {e:?}"));
             check_clean_cubin(label, &kernel, sm, &kernel.module.kernels[0].name, ptxas, &scratch, &mut report);
