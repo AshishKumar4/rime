@@ -1245,7 +1245,7 @@ impl NMinorB {
     /// The stage for a tile of `tile_n` columns, `warp_n` a warp's, of `dtype`: one where `ldmatrix.trans` reads its
     /// 16-bit elements, every column a warp reads in its own whole pieces.
     pub(crate) fn of(dtype: MmaDType, tile_n: u32, warp_n: u32) -> Option<Self> {
-        (matches!(dtype, MmaDType::Bf16 | MmaDType::F16) && warp_n % 8 == 0).then_some(Self { tile_n, warp_n })
+        (matches!(dtype, MmaDType::Bf16 | MmaDType::F16) && warp_n.is_multiple_of(8)).then_some(Self { tile_n, warp_n })
     }
 
     const fn row_bytes(self) -> u32 {
@@ -1254,8 +1254,7 @@ impl NMinorB {
 
     /// The row bits a piece is swizzled by: the largest of eight a row's pieces hold whole runs of.
     const fn mask(self) -> u32 {
-        let pieces = self.row_bytes() / 16;
-        let run = pieces & pieces.wrapping_neg();
+        let run = (self.row_bytes() / 16).isolate_lowest_one();
         (if run > 8 { 8 } else { run }) - 1
     }
 
