@@ -4460,7 +4460,10 @@ mod tests {
         let (hv_n, hk_n, c_sz, dk_c, dv_c, vq_c) = (4usize, 2usize, 64usize, 16usize, 32usize, 16usize);
         let group = hv_n / hk_n;
         let t_sz = 100usize;
-        let layouts: [(&str, &[(usize, usize)], &[bool], usize); 2] = [
+        // Each layout's name, its chunks' first tokens and tokens, whether each starts a document, and its table's
+        // chunks (none without a table).
+        type Spans = &'static [(usize, usize)];
+        let layouts: [(&str, Spans, &[bool], usize); 2] = [
             ("tokens in turn", &[(0, 64), (64, 36)], &[false, false], 0),
             ("packed documents", &[(0, 40), (40, 50), (90, 10)], &[false, true, true], 4),
         ];
