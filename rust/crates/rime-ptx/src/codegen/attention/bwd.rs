@@ -1990,8 +1990,10 @@ fn emit_two_row_bwd_p_and_ds_stage(
         for slot in ["0", "1"] {
             surface::emit_lane_sum(body, &format!("%f_dsum{slot}"), &[1, 2]);
         }
-        // `P`'s tile, which a delta call stores none of, holds the column groups' parts.
-        let lead = emit_ordered_rows(body, spec, grid, "%r_p_addr", ["%f_dsum0", "%f_dsum1"], "%p_dlead", "TD");
+        // The tile's slot of queries, which the products are done with, holds the column groups' parts: a delta call has no
+        // tile of `P` or `dS` (`plan::compute_prefill_smem_for_cfg`, of `query_grads`), and the ring refills the slot only
+        // once the step ends.
+        let lead = emit_ordered_rows(body, spec, grid, "%r_q_addr", ["%f_dsum0", "%f_dsum1"], "%p_dlead", "TD");
         for (slot, q_tok) in [("0", "%r_q_tok"), ("1", "%r_q_tok1")] {
             let sum = format!("%f_dsum{slot}");
             body.extend([
@@ -3724,7 +3726,8 @@ fn emit_two_row_bias_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec, g
 
 /// Leaves a deterministic call's sums of its thread's two rows (`sums`, a warp's part of the keys' in the lane that leads
 /// the row, `lead`) in column group 0's leads, the column groups' parts added in their order through `scratch` (a word a
-/// row of each column group, which `2 * cols <= block_kv` keeps within a tile of `P` or `dS`), and gives the predicate
+/// row of each column group, which `2 * cols <= block_kv` keeps within a tile of `P` or `dS`, and `2 * cols <= 16 <= head`
+/// within a slot of queries), and gives the predicate
 /// of the lanes that then add them: the other axis of `emit_ordered_columns`. A call that is not deterministic, or of one
 /// column group, adds each warp's part as it is, from `lead`.
 fn emit_ordered_rows<'a>(
