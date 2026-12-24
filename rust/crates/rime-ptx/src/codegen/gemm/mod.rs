@@ -3631,8 +3631,8 @@ mod tests {
                     buf: 0,
                     rows: 256,
                     cols: 192,
-                    box_rows: hbox_m,
-                    box_cols: h_plan.tile_k,
+                    box_rows: htma_a.box_dim[1],
+                    box_cols: htma_a.box_dim[0],
                     elem_bytes: 2,
                 },
             ),
@@ -3642,8 +3642,8 @@ mod tests {
                     buf: 1,
                     rows: 128,
                     cols: 192,
-                    box_rows: hbox_n,
-                    box_cols: h_plan.tile_k,
+                    box_rows: htma_b.box_dim[1],
+                    box_cols: htma_b.box_dim[0],
                     elem_bytes: 2,
                 },
             ),
@@ -4186,6 +4186,8 @@ mod tests {
             b_kn: false,
             b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false };
             let planned = plan_stage4_gemm_with_facts(spec, b200).unwrap();
+            let p_launch = planned.launch_plan.unwrap();
+            let p_grid = [(n as u32).div_ceil(p_launch.tile_n), (m as u32).div_ceil(p_launch.tile_m), 1];
             let kern = emit_stage4_gemm_ptx(spec)
             .unwrap();
             assert!(!kern.uses_tma);
@@ -4213,7 +4215,7 @@ mod tests {
                     TargetSm::Sm100a,
                     &[buf2(in_dt, m as u64, in_k), buf2(in_dt, n as u64, in_k)],
                     &[buf2(Bt::F32, m as u64, n as u64)],
-                    [1, 1, 1],
+                    p_grid,
                     kern.formal_abi.required_block,
                     kern.formal_abi.required_cluster,
                     kern.smem_bytes,
@@ -4237,7 +4239,7 @@ mod tests {
                     TargetSm::Sm100a,
                     &[buf2(Bt::F4E2M1Fn, m as u64, 65), buf2(Bt::F4E2M1Fn, n as u64, 65)],
                     &[buf2(Bt::F32, m as u64, n as u64)],
-                    [1, 1, 1],
+                    p_grid,
                     kern.formal_abi.required_block,
                     kern.formal_abi.required_cluster,
                     kern.smem_bytes,
@@ -4283,7 +4285,7 @@ mod tests {
             }
             let res = run_ptx_grid(
                 &kern.ptx_text,
-                [1, 1],
+                [p_grid[0], p_grid[1]],
                 kern.threads_per_block,
                 kern.smem_bytes,
                 &[
