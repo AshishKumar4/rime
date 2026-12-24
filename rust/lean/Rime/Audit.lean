@@ -616,6 +616,20 @@ def guarantees : List Guarantee := [
     trusts := [`core.num.I128.rem_euclid] },
   { entry := `rime_ptx.codegen.semantics.shl, proof := `Rime.Ptx.Semantics.shl_refines
     domain := "every integer width of 8, 16, 32 or 64 bits, word and 32-bit amount: NV.PTX.Sem.Int.shl" },
+  { entry := `rime_ptx.codegen.semantics.int_compare, proof := `Rime.Ptx.Semantics.int_compare_refines
+    domain := "every comparison, integer type of 8, 16, 32 or 64 bits, signed or not, and pair of words: NV.PTX.Sem.Int.cmp" },
+  { entry := `rime_ptx.codegen.semantics.int_min_max, proof := `Rime.Ptx.Semantics.int_min_max_refines
+    domain := "every scalar integer type of 8, 16, 32 or 64 bits, signed or not, and pair of words: NV.PTX.Sem.Int.min and .max unclamped"
+    trusts := [`core.num.I128.rem_euclid] },
+  { entry := `rime_ptx.codegen.semantics.int_abs, proof := `Rime.Ptx.Semantics.int_abs_refines
+    domain := "every signed scalar integer type of 8, 16, 32 or 64 bits and word: NV.PTX.Sem.Int.abs"
+    trusts := [`core.num.I128.rem_euclid] },
+  { entry := `rime_ptx.codegen.semantics.int_div, proof := `Rime.Ptx.Semantics.int_div_refines
+    domain := "every integer type of 8, 16, 32 or 64 bits, signed or not, and pair of words whose divisor reads other than zero: NV.PTX.Sem.Int.div"
+    trusts := [`core.num.I128.rem_euclid] },
+  { entry := `rime_ptx.codegen.semantics.int_rem, proof := `Rime.Ptx.Semantics.int_rem_refines
+    domain := "every integer type of 8, 16, 32 or 64 bits, signed or not, and pair of words whose divisor reads other than zero: NV.PTX.Sem.Int.rem"
+    trusts := [`core.num.I128.rem_euclid] },
   { entry := `rime_ptx.codegen.semantics.low, proof := `Rime.Ptx.Semantics.low_refines
     domain := "every width up to 64 and word: NV.PTX.Sem.mask" },
   { entry := `rime_ptx.codegen.ir.swizzle_lbo_sbo,
