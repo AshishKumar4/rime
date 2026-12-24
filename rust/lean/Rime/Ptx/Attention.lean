@@ -2679,11 +2679,26 @@ private theorem pick_prefill_kv_spec
           cases r2 with
           | Ok res => simp only [WP.spec_ok]; exact hr2
           | Err _ => simp only [WP.spec_ok]
-    · simp only [↓reduceIte]
+    · -- A backward's square tile, or on Blackwell 64 keys where the square does not fit.
+      simp only [↓reduceIte]
       step as ⟨r, hr⟩
       cases r with
-      | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
-      | Ok res => simp only [attn_try_branch_ok, bind_ok, WP.spec_ok]; exact hr
+      | Ok res => simp only [WP.spec_ok]; exact hr
+      | Err _ =>
+        dsimp only
+        by_cases h64 : block_q = 64#u32
+        · simp only [h64, ↓reduceIte, WP.spec_ok]
+        · simp only [h64, ↓reduceIte]
+          cases hfam : facts.family
+          case BlackwellTcgen05Tmem =>
+            have hfe : ({ facts with family := .BlackwellTcgen05Tmem } : codegen.legalize.NvidiaTargetFacts) = facts := by
+              rw [← hfam]
+            simp only [bind_ok, ↓reduceIte, hfe]
+            step as ⟨r1, hr1⟩
+            cases r1 with
+            | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+            | Ok res => simp only [attn_try_branch_ok, bind_ok, WP.spec_ok]; exact hr1
+          all_goals simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
 
 @[step]
 private theorem pick_prefill_rows_spec
