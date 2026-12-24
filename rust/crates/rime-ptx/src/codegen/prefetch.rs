@@ -69,6 +69,9 @@ pub(crate) struct Pair<'a> {
 /// Emits code given the register that holds its step and a suffix that keeps its labels apart.
 pub(crate) type EmitLoad<'e> = &'e dyn Fn(&mut Vec<String>, &str, &str);
 
+/// Issues a ring step's loads given the register that holds its step, the slot's base and the barrier they complete.
+pub(crate) type EmitIssue<'e> = &'e dyn Fn(&mut Vec<String>, &str, &str, &str);
+
 /// A kernel's registers and those the loops add to them.
 pub(crate) fn with_ring_registers(mut kernels: Vec<PtxRegDecl>) -> Vec<PtxRegDecl> {
     kernels.extend([
@@ -310,7 +313,7 @@ pub(crate) fn emit_producer(
     ring: StepRing<'_>,
     staging: &Staging<'_>,
     (ws, bytes): (WsRing<'_>, u32),
-    load: &dyn Fn(&mut Vec<String>, &str, &str, &str),
+    load: EmitIssue<'_>,
 ) -> Option<Ring> {
     if staging.is_empty() {
         body.push("@!%p_t0 bra L_PROD_EXIT;".into());
