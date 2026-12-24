@@ -595,6 +595,8 @@ pub fn plan_attention_with_facts(
         || spec.kv_splits == 0
         || spec.kv_splits > 1 && !spec.writes_partials()
         || spec.writes_partials() && (surface.fill || surface.starts_with_state())
+        // A rounded call's codes take each row's peak over all its keys, which no split of them sees.
+        || spec.kv_splits > 1 && surface.rounds.is_some()
         // The ABI ties the operands along a pool's keys to its table by the page's size, a 16-bit factor.
         || surface.cache.is_some_and(|cache| cache.pages.is_some_and(|pages| pages.size == 0 || pages.size > u32::from(u16::MAX)))
         || surface.values_in_key && spec.value_dim > spec.head_dim
@@ -666,9 +668,11 @@ pub fn plan_attention_with_facts(
     } else {
         spec.swizzle
     };
+    // Packed heads of none are one, as every emitter reads them.
     let normalized_spec = AttentionCodegenSpec {
         stages: spec.stages.min(spec.most_tiles()),
         swizzle,
+        packed_heads: packed,
         ..spec.clone()
     };
     if matches!(normalized_spec.direction, AttentionDirection::BackwardDkvDq)
