@@ -328,7 +328,7 @@ impl<'a> Hooks<'a> {
             .into_iter()
             .flatten()
             .any(|read| matches!(read.stored, Stored::Packed(_)))
-            .then_some(DimConstraint::Fixed(req.k))
+            .then_some(DimConstraint::Fixed(req.k.into()))
     }
 
     /// Whether the operands it reads lie as `b_kn` says B does: a packed B's words run along K, each row one of

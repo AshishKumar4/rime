@@ -28,6 +28,11 @@ pub enum Kind {
     AllToAll { split: usize, concat: usize },
     /// That of the device that is named with it, first the one that gives, or zeros where it is not.
     Permute(Vec<(u32, u32)>),
+    /// Rows that each device sends to others, of the first operand, into the second, which is what each gets where no
+    /// rows land: StableHLO's `ragged_all_to_all`. The other operands say of each update of a device where its rows
+    /// start, how many there are, and where they land in the output of the device it is for: of `n` updates for each
+    /// device of a group, update `i` is for the one at place `i / n`. Not each operand by itself, but one result.
+    RaggedAllToAll,
 }
 
 impl Exchange {
@@ -129,7 +134,7 @@ impl Room {
                 let started = std::thread::Builder::new().spawn_scoped(scope, move || run(own, device));
                 threads.push(started.map_err(|why| {
                     room.leave(true);
-                    Error::exhausted(format!("no thread for a device: {why}"))
+                    Error::unavailable(format!("no thread for a device: {why}"))
                 })?);
             }
             let ended = threads.into_iter().map(|thread| match thread.join() {

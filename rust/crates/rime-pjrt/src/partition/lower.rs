@@ -37,7 +37,8 @@ pub(super) fn lower(program: &Program, layout: &Layout, grid: &Grid) -> Result<(
     let mut writer =
         Writer { from: program, layout, grid, to, scopes: Vec::new(), numbers: HashMap::new(), alone: Vec::new(), shared: BTreeSet::new() };
     let results = vec![None; main.results.len()];
-    writer.to.functions.push(Function { name: main.name.clone(), body: 0, params: main.params.clone(), results });
+    let (params, spaces) = (main.params.clone(), main.spaces.clone());
+    writer.to.functions.push(Function { name: main.name.clone(), body: 0, params, results, spaces });
     writer.to.functions[0].params.iter_mut().for_each(|param| param.sharding = None);
     let body = writer.body(main.body, &|nth| layout.results[nth])?;
     writer.to.functions[0].body = body;

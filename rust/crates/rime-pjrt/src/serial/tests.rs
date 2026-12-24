@@ -8,12 +8,12 @@ use crate::fuse::tests::{B200, Held, Random, run};
 use crate::options::{Options, Which};
 use crate::{Code as ErrorCode, Error};
 
-/// `compiled`, made of `code` for its devices of `target`, written and read back, which is what it was.
+/// `compiled`, made of `code` under its options for its devices of `target`, written and read back, which is what it was.
 fn again(compiled: &Compiled, target: Option<&DeviceTarget>) -> Compiled {
     let devices: Vec<i64> = (0..i64::from(compiled.program.partitions)).collect();
-    let bytes = write(compiled, b"its code", &devices, target).expect("bytes");
+    let bytes = write(compiled, (b"its code", b"its options"), &devices, target).expect("bytes");
     let (back, made) = read(&bytes, target).expect("an executable");
-    assert_eq!(made, Made { code: b"its code".to_vec(), devices });
+    assert_eq!(made, Made { code: b"its code".to_vec(), options: b"its options".to_vec(), devices });
     assert_eq!(format!("{back:?}"), format!("{compiled:?}"));
     back
 }
@@ -101,7 +101,7 @@ fn bytes_from_elsewhere_are_refused() {
     let program = Program::read(&fixtures::read("mlp.1.27.3.mixed.mlirbc")).expect("a program");
     let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
     let compiled = compile(program, &Options::default(), &on).expect("a program");
-    let bytes = write(&compiled, b"", &[0], Some(&B200)).expect("bytes");
+    let bytes = write(&compiled, (b"", b""), &[0], Some(&B200)).expect("bytes");
     let refused = |bytes: &[u8], target: Option<&DeviceTarget>| {
         let found: Result<_, Error> = read(bytes, target);
         assert_eq!(found.err().map(|why| why.code), Some(ErrorCode::InvalidArgument));
