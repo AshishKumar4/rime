@@ -174,8 +174,8 @@ fn attention_does_not_depend_on_its_tiles() {
         for tile in tiles {
             let kernel = load(&gpu, &attention(target, AttentionDirection::Forward, mask, *tile));
             let output = gpu.zeros(&mut stream, BufferDType::F32, &dims).unwrap();
-            let sums = gpu.zeros(&mut stream, BufferDType::F32, &dims[..2]).unwrap();
-            let launch = kernel.launch(&operands.each_ref(), &[&output, &sums], &[scale_log2e()]);
+            let [sums, tail] = [(); 2].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &dims[..2]).unwrap());
+            let launch = kernel.launch(&operands.each_ref(), &[&output, &sums, &tail], &[scale_log2e()]);
             stream.run(launch.unwrap()).unwrap();
             let what = format!("{mask:?}, {tile:?}");
             assert_near(&what, &values(&mut stream, &output), &expected, 0.01);
@@ -196,6 +196,8 @@ fn attention_goes_back_to_the_gradients_of_its_operands() {
         let (weights, sums) = weights(&q, &k, sees);
         let (along, expected) = gradients(&weights, [&q, &k, &v, &cotangent]);
         let kernel = load(&gpu, &attention(target, AttentionDirection::BackwardDkvDq, mask, [64, 64, 1, 2]));
+        // Each row's LSE and what its rounding to `f32` lost, as a forward keeps them.
+        let tail = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[HEADS, QUERIES]), &tail_of(&sums)).unwrap();
         let [sums, along] = [sums, along].map(|values| {
             let values: Vec<f32> = values.iter().map(|x| *x as f32).collect();
             gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[HEADS, QUERIES]), &values).unwrap()
@@ -203,7 +205,7 @@ fn attention_goes_back_to_the_gradients_of_its_operands() {
         let [dq, dk, dv] = [QUERIES, KEYS, KEYS]
             .map(|rows| gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[HEADS, rows, HEAD_DIM])).unwrap());
         let [q, k, v, cotangent] = &operands;
-        let args = [q, k, v, cotangent, &sums, &along, &dq];
+        let args = [q, k, v, cotangent, &sums, &tail, &along, &dq];
         stream.run(kernel.launch(&args, &[&dq, &dk, &dv], &[scale_log2e()]).unwrap()).unwrap();
         for ((name, got), want) in [("dq", &dq), ("dk", &dk), ("dv", &dv)].into_iter().zip(&expected) {
             assert_near(&format!("{mask:?} {name}"), &values(&mut stream, got), want, 0.01);
@@ -975,7 +977,7 @@ fn attention_takes_its_whole_surface() {
         let lse = gpu.zeros(&mut stream, BufferDType::F32, &call.stats()).unwrap();
         let lse_tail = gpu.zeros(&mut stream, BufferDType::F32, &call.stats()).unwrap();
         let arg_refs: Vec<&Tensor> = args.iter().collect();
-        let rets: Vec<&Tensor> = [&output, &lse].into_iter().chain(fill.map(|_| &lse_tail)).collect();
+        let rets: Vec<&Tensor> = vec![&output, &lse, &lse_tail];
         stream.run(forward.launch(&arg_refs, &rets, &scalars).unwrap()).unwrap();
         assert_near(&format!("{what} outputs"), &values(&mut stream, &output), &laid(call, &out, call.value_width), 0.01);
         // A row that sees no key sums the fill's logits, which f32 holds only to its rounding (the tail keeps the rest).
@@ -1013,25 +1015,62 @@ fn attention_takes_its_whole_surface() {
         };
         let back = load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDkvDq, call, (surface, cap.is_some()), false));
         let d_out = upload_at(&mut stream, h, sq, call.value_width, &cotangent_host);
-        // `D` alone by the backward's own products (a delta call on the backward's layout: `O` in `D`'s place and the
-        // other terms, here none, in `dQ`'s zeros', which `D` adds into), against the reference's.
-        let delta_surface = AttentionSurface { delta: true, dq_only: true, bias_grads: false, deterministic: false, ..surface };
-        let delta = load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDkvDq, call, (delta_surface, cap.is_some()), false));
-        let along_got = gpu.zeros(&mut stream, BufferDType::F32, &call.stats()).unwrap();
-        let mut delta_args = vec![q.clone(), k.clone()];
-        if !values_in_key {
-            delta_args.push(v.clone());
+        // `D` alone by the backward's own products (a delta call on the backward's layout: the other terms, here none, in
+        // `dQ`'s zeros', which `D` adds into), against the reference's: from `O` in `D`'s place, and by the walk's products
+        // (`Σ P z dP`, which reads no `O`), a dropout's only form.
+        let mut along_got = None;
+        // Each form's largest error of `D` and the row, query and head it falls at, which a gradient's failure states.
+        let mut d_errors = Vec::new();
+        for products in [false, true].into_iter().filter(|products| *products || surface.dropout.is_none()) {
+            let delta_surface = AttentionSurface { delta: true, delta_products: products, dq_only: true, bias_grads: false, deterministic: false, ..surface };
+            let delta = load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDkvDq, call, (delta_surface, cap.is_some()), false));
+            let got = gpu.zeros(&mut stream, BufferDType::F32, &call.stats()).unwrap();
+            let mut delta_args = vec![q.clone(), k.clone()];
+            if !values_in_key {
+                delta_args.push(v.clone());
+            }
+            delta_args.extend([d_out.clone(), lse.clone(), lse_tail.clone()]);
+            if !products {
+                delta_args.push(output.clone());
+            }
+            delta_args.push(got.clone());
+            delta_args.extend(span_operands(&gpu, &mut stream, call, spans_form, &operands));
+            delta_args.extend(bias.operands(&gpu, &mut stream));
+            delta_args.extend(drop_operands(&mut stream));
+            let delta_refs: Vec<&Tensor> = delta_args.iter().collect();
+            stream.run(delta.launch(&delta_refs, &[&got], &scalars).unwrap()).unwrap();
+            let got_d = values(&mut stream, &got);
+            let (at, error) = got_d.iter().zip(&along).map(|(g, w)| (f64::from(*g) - w).abs()).enumerate().fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
+            let (row, rest) = (at / (h * sq), at % (h * sq));
+            let (head, query) = (rest / sq, rest % sq);
+            // The reference's `P z dP` of that row over each 32 keys, where a tile the kernel missed or took twice shows.
+            let kv = (row, head / (h / call.kv_heads), call.kv_heads);
+            let stat = (row * h + head) * sq + query;
+            let parts: Vec<String> = (0..call.keys.div_ceil(32))
+                .map(|part| {
+                    let sum: f64 = (part * 32..call.keys.min(part * 32 + 32))
+                        .map(|key| {
+                            let dp: f64 = (0..call.value_width)
+                                .map(|c| f64::from(cotangent_host[call.at((row, head, h), (query, sq), (c, call.value_width))]) * values_wide[call.at(kv, (key, call.keys), (c, value_heads_width))])
+                                .sum();
+                            weights[stat * call.keys + key] * drop_of(row, head, query, key) * dp
+                        })
+                        .sum();
+                    format!("{sum:.4}")
+                })
+                .collect();
+            d_errors.push(format!(
+                "D (products: {products}) off by up to {error} at row {row} head {head} query {query}, {} of {}, its 32 keys' parts {parts:?}",
+                got_d[at],
+                along[at]
+            ));
+            assert_near(&format!("{what} D (products: {products})"), &got_d, &along, 1e-2);
+            along_got = Some(got);
         }
-        delta_args.extend([d_out.clone(), lse.clone()]);
-        delta_args.extend(fill.map(|_| lse_tail.clone()));
-        delta_args.extend([output.clone(), along_got.clone()]);
-        delta_args.extend(span_operands(&gpu, &mut stream, call, spans_form, &operands));
-        delta_args.extend(bias.operands(&gpu, &mut stream));
-        delta_args.extend(drop_operands(&mut stream));
-        let delta_refs: Vec<&Tensor> = delta_args.iter().collect();
-        stream.run(delta.launch(&delta_refs, &[&along_got], &scalars).unwrap()).unwrap();
-        assert_near(&format!("{what} D"), &values(&mut stream, &along_got), &along, 1e-2);
-        let along = along_got;
+        let along_want = along;
+        let along = along_got.expect("a delta of either form");
+        // Each row's LSE tail and `D`, which a row of one key's `dQ` follows from.
+        let (got_tails, got_deltas) = (values(&mut stream, &lse_tail), values(&mut stream, &along));
         let zeros = |stream: &mut Stream, dims: &[u64]| gpu.zeros(stream, BufferDType::F32, dims).unwrap();
         // A deterministic call's launches, two of them, give the same bits.
         let mut runs: Vec<Vec<Vec<f32>>> = Vec::new();
@@ -1042,9 +1081,7 @@ fn attention_takes_its_whole_surface() {
             if !values_in_key {
                 args.push(v.clone());
             }
-            args.extend([d_out.clone(), lse.clone()]);
-            args.extend(fill.map(|_| lse_tail.clone()));
-            args.extend([along.clone(), dq_got.clone()]);
+            args.extend([d_out.clone(), lse.clone(), lse_tail.clone(), along.clone(), dq_got.clone()]);
             // Its turns, a word a head and tile of queries, and its ticket, counted up from zeros.
             let counters: Vec<Tensor> = if deterministic {
                 [call.stats(), vec![1]].iter().map(|dims| gpu.zeros(&mut stream, BufferDType::S32, dims).unwrap()).collect()
@@ -1070,12 +1107,53 @@ fn attention_takes_its_whole_surface() {
         if bshd {
             wants.extend([("dk".to_string(), dk), ("dv".to_string(), dv)]);
         }
+        // A band's gradient of each query's keys (`[1, Hq, Sq, BAND]`), whose keys a row's logits took gradients at.
+        let band_grads = matches!(bias.bias, Bias::Band { .. }).then(|| runs[0][wants.len()].clone());
         wants.extend(bias.grads(call, &dlogit).into_iter().enumerate().map(|(i, want)| (format!("dbias{i}"), want)));
         for (at, (name, want)) in wants.iter().enumerate() {
-            assert_near(&format!("{what} backward {name}"), &runs[0][at], want, 0.02);
+            let got = &runs[0][at];
+            assert_near(&format!("{what} backward {name} ({})", d_errors.join("; ")), got, want, 0.02);
             if let Some(again) = runs.get(1) {
-                let same = runs[0][at].iter().zip(&again[at]).all(|(a, b)| a.to_bits() == b.to_bits());
+                let same = got.iter().zip(&again[at]).all(|(a, b)| a.to_bits() == b.to_bits());
                 assert!(same, "{what}: a deterministic call's {name} differs between launches");
+            }
+            // A row whose keys but one weigh nothing (none hidden, or hidden under a fill no power of 2 holds) and that no
+            // sink weighs beside them weighs that one 1 exactly, so its `D` is the key's `dP` by the same products and its
+            // `dQ` exactly nothing (A2b). A sink's row weighs its one key below 1, and its `dQ` is `P dP (1 - P)`.
+            let one_hot = |row: usize, query: usize| (0..call.keys).filter(|key| sees(row, query, *key)).count() == 1;
+            let sinkless = !(bshd && sinks_here);
+            if name == "dq" && sinkless && fill.is_none_or(|fill| f64::from(fill) * std::f64::consts::LOG2_E < -150.0) {
+                // Each such row's largest `dQ`, with what it follows from: its key's dropout weight and `dP`, and `D`, the
+                // kernel's and the reference's.
+                let mut off = Vec::new();
+                for (row, query, head) in iproduct(b, sq, h).filter(|&(row, query, _)| one_hot(row, query)) {
+                    let largest = (0..call.width).map(|col| got[call.at((row, head, h), (query, sq), (col, call.width))].abs()).fold(0.0f32, f32::max);
+                    if largest == 0.0 {
+                        continue;
+                    }
+                    let key = (0..call.keys).find(|key| sees(row, query, *key)).unwrap_or(0);
+                    let stat = (row * h + head) * sq + query;
+                    let kv_head = head / (h / call.kv_heads);
+                    let dp: f64 = (0..call.value_width)
+                        .map(|c| {
+                            f64::from(cotangent_host[call.at((row, head, h), (query, sq), (c, call.value_width))])
+                                * values_wide[call.at((row, kv_head, call.kv_heads), (key, call.keys), (c, value_heads_width))]
+                        })
+                        .sum();
+                    let band_keys: Vec<(i64, f32)> = band_grads.as_ref().map_or(Vec::new(), |grads| {
+                        (0..BAND).map(|c| (i64::from(band_origin(query)) + c as i64, grads[(head * sq + query) * BAND + c])).filter(|(_, g)| *g != 0.0).collect()
+                    });
+                    off.push(format!(
+                        "row {row} query {query} head {head}: dQ up to {largest}, key {key} weighs {} and its dP {dp}, D {} of {}, LSE {} of {}, tail {}; the band's keys with gradients {band_keys:?}",
+                        drop_of(row, head, query, key),
+                        got_deltas[stat],
+                        along_want[stat],
+                        got_sums[stat],
+                        sums[stat],
+                        got_tails[stat],
+                    ));
+                }
+                assert!(off.is_empty(), "{what}: rows of one key with a dQ ({} of them): {}", off.len(), off.iter().take(6).cloned().collect::<Vec<_>>().join("; "));
             }
         }
     }
@@ -1339,6 +1417,11 @@ fn decoding_reads_every_cache_on_the_forward() {
 }
 
 
+/// What of each of `sums` its rounding to `f32` loses: the tail a forward keeps beside its LSE.
+fn tail_of(sums: &[f64]) -> Vec<f32> {
+    sums.iter().map(|&s| (s - f64::from(s as f32)) as f32).collect()
+}
+
 /// `x` rounded to BF16, as a kernel stores it.
 fn bf16(x: f64) -> f64 {
     let bits = (x as f32).to_bits();
@@ -1460,10 +1543,10 @@ fn attention_takes_its_edges() {
         args.extend([f32s(&mut stream, &[table_rows, sq, half], &cos), f32s(&mut stream, &[table_rows, sq, half], &sin)]);
         let out_dims = sizes(&[b, sq, h, dv]);
         let [o, o_u] = [(); 2].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &out_dims).unwrap());
-        let lse = gpu.zeros(&mut stream, BufferDType::F32, &call.stats()).unwrap();
+        let [lse, tail] = [(); 2].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &call.stats()).unwrap());
         let q_kept = gpu.zeros(&mut stream, BufferDType::Bf16, &call.dims(h, sq, d)).unwrap();
         let refs: Vec<&Tensor> = args.iter().collect();
-        stream.run(forward.launch(&refs, &[&o, &lse, &o_u, &q_kept], &[scale]).unwrap()).unwrap();
+        stream.run(forward.launch(&refs, &[&o, &lse, &tail, &o_u, &q_kept], &[scale]).unwrap()).unwrap();
         assert_near(&format!("{what} output"), &values(&mut stream, &o), &laid(call, &gated, dv), 0.01);
         assert_near(&format!("{what} ungated output"), &values(&mut stream, &o_u), &laid(call, &ungated, dv), 0.01);
         assert_near(&format!("{what} LSE"), &values(&mut stream, &lse), &sums, 1e-3);
@@ -1501,6 +1584,7 @@ fn attention_takes_its_edges() {
         let q_prime_t = upload(&gpu, &mut stream, &call.dims(h, sq, d), &q_prime.iter().map(|x| *x as f32).collect::<Vec<_>>());
         let d_out = upload(&gpu, &mut stream, &call.dims(h, sq, dv), &cotangent);
         let lse_t = f32s(&mut stream, &[b, h, sq], &sums.iter().map(|x| *x as f32).collect::<Vec<_>>());
+        let tail_t = f32s(&mut stream, &[b, h, sq], &tail_of(&sums));
         let along_t = f32s(&mut stream, &[b, h, sq], &along.iter().map(|x| *x as f32).collect::<Vec<_>>());
         let mut runs = Vec::new();
         for kernel in [&back, &back, &wide] {
@@ -1509,7 +1593,7 @@ fn attention_takes_its_edges() {
             let dvt = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(call.kv_heads, call.keys, dv)).unwrap();
             let (turns, ticket) = (zeros_i32(&mut stream, &[b, h, sq]), zeros_i32(&mut stream, &[1]));
             let tables = [f32s(&mut stream, &[table_rows, sq, half], &cos), f32s(&mut stream, &[table_rows, sq, half], &sin)];
-            let back_args = [&q_prime_t, &k, &v, &d_out, &lse_t, &along_t, &dq, &turns, &ticket, &tables[0], &tables[1], &tables[0], &tables[1]];
+            let back_args = [&q_prime_t, &k, &v, &d_out, &lse_t, &tail_t, &along_t, &dq, &turns, &ticket, &tables[0], &tables[1], &tables[0], &tables[1]];
             stream.run(kernel.launch(&back_args, &[&dq, &dk, &dvt, &turns, &ticket], &[scale]).unwrap()).unwrap();
             runs.push((values(&mut stream, &dq), values(&mut stream, &dk), values(&mut stream, &dvt)));
         }
@@ -1536,7 +1620,7 @@ fn attention_takes_its_edges() {
         let d_eff = gpu.zeros(&mut stream, BufferDType::Bf16, &call.dims(h, sq, dv)).unwrap();
         let d_gate = gpu.zeros(&mut stream, BufferDType::Bf16, &sizes(&[b, sq, h, gate_width])).unwrap();
         let o_u_t = f32s(&mut stream, &[b, sq, h, dv], &laid(call, &ungated, dv).iter().map(|x| *x as f32).collect::<Vec<_>>());
-        stream.run(delta.launch(&[&q_prime_t, &k, &v, &gate, &d_out, &lse_t, &o_u_t, &terms], &[&terms, &d_eff, &d_gate], &[scale]).unwrap()).unwrap();
+        stream.run(delta.launch(&[&q_prime_t, &k, &v, &gate, &d_out, &lse_t, &tail_t, &o_u_t, &terms], &[&terms, &d_eff, &d_gate], &[scale]).unwrap()).unwrap();
         let (mut want_eff, mut want_gate, mut want_d) = (vec![0.0; b * sq * h * dv], vec![0.0; b * sq * h * gate_width], vec![0.0; b * h * sq]);
         for (row, token, head) in iproduct(b, sq, h) {
             let at_ou = ((row * h + head) * sq + token) * dv;

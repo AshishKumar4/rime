@@ -47,7 +47,7 @@ use crate::codegen::ir::{
     swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::NvidiaIsaFamily;
-use crate::codegen::sync_check::{CONSUMERS, OwnedArrival, Ring, RingSkeleton, WsRole, WsSide};
+use crate::codegen::sync_check::{CONSUMERS, Consumed, OwnedArrival, Ring, RingSkeleton, WsRole, WsSide};
 use crate::codegen::tma::{target_reduces_vectors, tma_atom_bytes, tma_atom_subtile_offset};
 
 /// Execution pipeline topology derived from `(req, exec_family, uses_tma)`.
@@ -192,8 +192,9 @@ where
     ring
 }
 
-/// Mode C: a warp-specialized mbarrier ring, copying warps beside multiplying ones (`sm_80`'s `cp.async` copiers or
-/// `sm_120a`'s TMA producer and gathered-`A` stagers): `stages` slots `stride` bytes apart from `%r_smem`, each with
+/// Mode C: a warp-specialized mbarrier ring, copying warps beside multiplying ones (`sm_80`'s `cp.async` copiers,
+/// `sm_120a`'s TMA producer and gathered-`A` stagers, or Hopper's TMA producer and gathered-rows copiers beside its
+/// `wgmma` consumers): `stages` slots `stride` bytes apart from `%r_smem`, each with
 /// its full barrier among the 8-byte mbarriers from `full` (complete once its stage is written) and its empty one from
 /// `empty` (the consumers' arrival frees it). Each side walks the launch's K steps (`%r_kt`) with its own `%r_stage` and
 /// `%r_par`, which start at zero before its walk ([`WsRing::start`]), waiting with `wait` (`try_wait.parity`, or
@@ -213,8 +214,26 @@ pub(crate) struct WsRing<'a> {
 pub(crate) enum Arrival<'a> {
     /// Its TMA loads complete the `u32` bytes of transactions its one producing thread expects of the barrier first.
     Transactions(u32),
-    /// Its threads' `cp.async` copies each arrive once they land (the spelling given, `.noinc`), then each thread does.
-    Copies(&'a str),
+    /// Its threads' `cp.async` copies each arrive once they land (`arrive`, the spelling given, `.noinc`), then each
+    /// thread does. Where the tensor cores read the slot through the async proxy (`proxied`, Hopper's `wgmma`), a proxy
+    /// fence comes before the copies, after those reads of the slot's last stage, and another between the copies'
+    /// arrival and the thread's own, after what the thread wrote itself.
+    Copies { arrive: &'a str, proxied: bool },
+}
+
+impl<'a> WsRing<'a> {
+    /// A ring of `stages` slots `stride` bytes apart, its barriers from `full` and `empty`, whose sides wait with
+    /// `try_wait.parity.acquire` and arrive with `arrive.release` (`sm_90` and later).
+    pub(crate) const fn acquiring(stages: u32, stride: u32, full: &'a str, empty: &'a str) -> Self {
+        Self {
+            stages,
+            stride,
+            full,
+            empty,
+            wait: "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64",
+            arrive: "mbarrier.arrive.release.cta.shared::cta.b64 _,",
+        }
+    }
 }
 
 impl WsRing<'_> {
@@ -232,6 +251,29 @@ impl WsRing<'_> {
         body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
     }
 
+    /// The head of the consumers' walk of the K steps (loop `L_WS_CK`): the step's slot base and full barrier, and the
+    /// wait for that barrier at the side's phase.
+    fn consume_head(&self, body: &mut Vec<String>) {
+        body.push("mov.u32 %r_kidx, 0;".into());
+        body.push("L_WS_CK:".into());
+        body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
+        body.push("@%p_kdone bra L_WS_CK_DONE;".into());
+        body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {}, %r_smem;", self.stride));
+        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+        body.push(format!("add.u32 %r_fbar, {}, %r_boff;", self.full));
+        body.push("L_WS_SPIN_F:".into());
+        body.push(format!("{} %p_wait, [%r_fbar], %r_par;", self.wait));
+        body.push("@!%p_wait bra L_WS_SPIN_F;".into());
+    }
+
+    /// The tail of the consumers' walk: the next slot and step.
+    fn consume_tail(&self, body: &mut Vec<String>) {
+        self.step(body);
+        body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
+        body.push("bra L_WS_CK;".into());
+        body.push("L_WS_CK_DONE:".into());
+    }
+
     /// The consumers' walk of the K steps (loop `L_WS_CK`): each step waits for its slot's full barrier at its phase,
     /// `compute`s its stage (given the step's index and the slot's base, `%r_kidx` and `%r_sbase`), then frees the slot:
     /// a proxy fence first where the slot's next stage is written by TMA (`async_writes`), the consumers' barrier, and
@@ -243,16 +285,7 @@ impl WsRing<'_> {
         compute: F,
     ) -> Ring {
         let (id, threads) = CONSUMERS;
-        body.push("mov.u32 %r_kidx, 0;".into());
-        body.push("L_WS_CK:".into());
-        body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kt;".into());
-        body.push("@%p_kdone bra L_WS_CK_DONE;".into());
-        body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {}, %r_smem;", self.stride));
-        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-        body.push(format!("add.u32 %r_fbar, {}, %r_boff;", self.full));
-        body.push("L_WS_SPIN_F:".into());
-        body.push(format!("{} %p_wait, [%r_fbar], %r_par;", self.wait));
-        body.push("@!%p_wait bra L_WS_SPIN_F;".into());
+        self.consume_head(body);
         compute(body, "%r_kidx", "%r_sbase");
         if async_writes {
             body.push("fence.proxy.async.shared::cta;".into());
@@ -262,11 +295,34 @@ impl WsRing<'_> {
         body.push(format!("add.u32 %r_fbar, {}, %r_boff;", self.empty));
         body.push(format!("{} [%r_fbar];", self.arrive));
         body.push("L_WS_SKIP_E:".into());
-        self.step(body);
-        body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
-        body.push("bra L_WS_CK;".into());
-        body.push("L_WS_CK_DONE:".into());
-        self.side(WsRole::Consumer { async_writes })
+        self.consume_tail(body);
+        self.side(WsRole::Consumer(Consumed::Synchronously { async_writes }))
+    }
+
+    /// The consumers' walk of the K steps as Hopper's tensor cores take them (`wgmma`, loop `L_WS_CK`): each step waits
+    /// for its slot's full barrier at its phase, fences the async proxy where producers wrote the slot through the
+    /// generic one (`copied`, `cp.async`'s gathered rows), issues `multiply`'s asynchronous products of the slot (given
+    /// `%r_kidx` and `%r_sbase`) between `wgmma.fence` and their commit, waits for them to have read it, and frees it:
+    /// every consumer thread arrives on its empty barrier. Then `after` (given `%r_kidx`) does what the step's products
+    /// leave to its registers alone, the slot already free.
+    pub(crate) fn consume_wgmma<M, A>(&self, body: &mut Vec<String>, copied: bool, multiply: M, after: A) -> Ring
+    where
+        M: FnOnce(&mut Vec<String>, &str, &str),
+        A: FnOnce(&mut Vec<String>, &str),
+    {
+        self.consume_head(body);
+        if copied {
+            body.push("fence.proxy.async.shared::cta;".into());
+        }
+        body.push("wgmma.fence.sync.aligned;".into());
+        multiply(body, "%r_kidx", "%r_sbase");
+        body.push("wgmma.commit_group.sync.aligned;".into());
+        body.push("wgmma.wait_group.sync.aligned 0;".into());
+        body.push(format!("add.u32 %r_fbar, {}, %r_boff;", self.empty));
+        body.push(format!("{} [%r_fbar];", self.arrive));
+        after(body, "%r_kidx");
+        self.consume_tail(body);
+        self.side(WsRole::Consumer(Consumed::Wgmma { copied }))
     }
 
     fn side(&self, role: WsRole) -> Ring {
@@ -310,10 +366,16 @@ impl WsRing<'_> {
                 body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_pbar], {bytes};"));
                 issue(body, "%r_kidx", "%r_psbase", "%r_pbar");
             }
-            Arrival::Copies(copies_arrive) => {
+            Arrival::Copies { arrive, proxied } => {
+                if proxied {
+                    body.push("fence.proxy.async.shared::cta;".into());
+                }
                 issue(body, "%r_kidx", "%r_psbase", "%r_pbar");
                 body.push(format!("add.u32 %r_pbar, {}, %r_boff;", self.full));
-                body.push(format!("{copies_arrive} [%r_pbar];"));
+                body.push(format!("{arrive} [%r_pbar];"));
+                if proxied {
+                    body.push("fence.proxy.async.shared::cta;".into());
+                }
                 body.push(format!("{} [%r_pbar];", self.arrive));
             }
         }
@@ -322,7 +384,7 @@ impl WsRing<'_> {
         body.push(format!("bra {k_loop};"));
         let arrival = match arrival {
             Arrival::Transactions(bytes) => OwnedArrival::Transactions(bytes),
-            Arrival::Copies(spelling) => OwnedArrival::Copies(spelling.into()),
+            Arrival::Copies { arrive, proxied } => OwnedArrival::Copies { arrive: arrive.into(), proxied },
         };
         self.side(WsRole::Producer { role: role.into(), k_loop: k_loop.into(), done: done.into(), arrival })
     }

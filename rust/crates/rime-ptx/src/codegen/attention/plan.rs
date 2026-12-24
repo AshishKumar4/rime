@@ -1186,8 +1186,9 @@ pub const fn splits_key_tile(block_kv: u32, head_dim: u32, value_dim: u32, key_g
 /// The tensor-memory columns of a Blackwell backward CTA, and whether each tile of keys takes two CTAs. A CTA holds `dK`
 /// (`head_dim` columns), `dV` (`value_dim`) and a tail that holds in turn the scores and `dP` (`block_kv` each) and `dQ`
 /// (`head_dim`); one of the queries' gradient alone (`key_grads` false) holds the tail, and a delta call's (no gradient)
-/// the scores and `dP` alone. Where its 512 columns hold not all three, one CTA of a tile accumulates `dV` from the
-/// probabilities alone and the other `dK` and `dQ`, either's gradient at the start and the tail past the wider.
+/// the probabilities, exact over the scores, beside `dP`. Where its 512 columns hold not all three, one CTA of a tile
+/// accumulates `dV` from the probabilities alone and the other `dK` and `dQ`, either's gradient at the start and the tail
+/// past the wider.
 pub const fn backward_columns(
     block_kv: u32,
     head_dim: u32,
@@ -1197,7 +1198,13 @@ pub const fn backward_columns(
 ) -> Option<(u32, bool)> {
     let tail = if block_kv >= head_dim { block_kv } else { head_dim };
     if !key_grads {
-        return Some((if query_grads { tail } else { block_kv }, false));
+        if query_grads {
+            return Some((tail, false));
+        }
+        return match block_kv.checked_mul(2) {
+            Some(v) => Some((v, false)),
+            None => None,
+        };
     }
     if !splits_key_tile(block_kv, head_dim, value_dim, key_grads) {
         // At most 512 columns, so no sum overflows.
