@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 
-use crate::compile::{Compiled, Target, compile};
+use crate::compile::{Compiled, Target, compile, fit};
 use crate::options::Options;
 use crate::program::{Program, Shape};
 use crate::{Element, Error, serial};
@@ -190,16 +190,15 @@ impl Client {
     /// this plugin made, or that are for another kind of device, are refused.
     pub fn deserialize(&self, bytes: &[u8], options: Option<&[u8]>) -> Result<Executable, Error> {
         let (compiled, made) = serial::read(bytes, self.backend.target().device.as_ref())?;
-        let partitions = compiled.program.partitions;
-        let devices = match options.map(Options::read).transpose()? {
-            Some(options) if options.partitions != partitions => {
-                let asked = options.partitions;
-                return Err(Error::invalid(format!("an executable for {partitions} partitions is to be loaded for {asked}")));
-            }
+        let options = options.map(Options::read).transpose()?;
+        if let Some(options) = &options {
+            fit(&compiled.program, options)?;
+        }
+        let devices = match options {
             Some(options) if !options.devices.is_empty() => options.devices,
             _ => made.devices,
         };
-        let devices = self.devices_for(partitions, &devices)?;
+        let devices = self.devices_for(compiled.program.partitions, &devices)?;
         self.load(compiled, made.code, devices)
     }
 

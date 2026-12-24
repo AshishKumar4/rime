@@ -1,7 +1,8 @@
 //! Kernels for the operations Rime has them for.
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::abi::FormalKernelAbi;
@@ -80,9 +81,21 @@ pub enum Plain {
     Sort(Sort),
 }
 
-/// What was found for each composite of Rime's that this process asked for a kernel for, by the request for it
-/// ([`Kernel::for_node`]).
-static FOUND: LazyLock<Mutex<HashMap<String, Found>>> = LazyLock::new(Mutex::default);
+/// What a backend found for each composite of Rime's that its compiles asked a kernel for ([`Kernel::for_node`]), by
+/// the request planned for it as XLA's wire writes it (`RegionPlanRequest::encode`): each found once, however many
+/// programs, ways of compiling one, or layers of one ask for it, and while threads compile them at once, and kept as
+/// long as the backend whose target holds it (`Target::kernels`).
+#[derive(Clone, Default)]
+pub struct Kernels(Arc<Mutex<HashMap<Vec<u8>, Finding>>>);
+
+/// What is found for one request, once, whichever compile asks first; the others wait for it.
+type Finding = Arc<OnceLock<Result<Found, Error>>>;
+
+impl fmt::Debug for Kernels {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Kernels({} found)", lock(&self.0).len())
+    }
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // Nothing here panics halfway through a change, so what a panicking thread leaves is whole.
@@ -221,7 +234,7 @@ fn wanted(program: &Program, node: &Node) -> Option<Wanted> {
 }
 
 /// What Rime has for an operation.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) enum Found {
     Kernel(Arc<Kernel>),
     /// No kernel, and why, where the operation is one Rime has kernels for.
@@ -242,12 +255,12 @@ impl Kernel {
         Ok(Self { name: name.into(), launches: vec![code.into()], scratch: Vec::new(), products: 0.0, updates })
     }
 
-    /// The kernel for `node` on `target`, where Rime has one: found once in a process for each composite of the same
-    /// shapes on the same device, however many programs, ways of compiling one, or layers of one ask for it.
+    /// The kernel for `node` on `target`, where Rime has one, as `kernels` found it for the same request before.
     pub(crate) fn for_node(
         program: &Program,
         node: &Node,
         target: &DeviceTarget,
+        kernels: &Kernels,
     ) -> Result<Found, Error> {
         let Some(Wanted { name, version, attrs, operands, results }) = wanted(program, node) else {
             return Ok(Found::Nothing(None));
@@ -264,14 +277,9 @@ impl Kernel {
             attrs,
             has_inplace_accumulator: false,
         };
-        // All of what it asks for, field by field.
-        let key = format!("{request:?}");
-        if let Some(found) = lock(&FOUND).get(&key) {
-            return Ok(found.clone());
-        }
-        let found = Self::planned(request)?;
-        lock(&FOUND).insert(key, found.clone());
-        Ok(found)
+        let key = request.encode().map_err(|why| Error::invalid(format!("{}: {why}", request.composite_name)))?;
+        let finding = Arc::clone(lock(&kernels.0).entry(key).or_default());
+        finding.get_or_init(move || Self::planned(request)).clone()
     }
 
     /// The kernel that `request` is planned and compiled into, or why there is none.
