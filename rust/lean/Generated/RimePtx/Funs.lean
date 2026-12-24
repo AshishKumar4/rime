@@ -5176,7 +5176,7 @@ def codegen.attention.plan.values_fit_keys
   else ok true
 
 /-- [rime_ptx::codegen::legalize::dtype_supported_on]:
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 194:0-222:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 214:0-242:1
     Visibility: public -/
 def codegen.legalize.dtype_supported_on
   (sm : rime_facts.TargetSm) (dtype : codegen.ir.MmaDType) : Result Bool := do
@@ -19577,8 +19577,54 @@ def codegen.ir.is_valid_ptx_symbol («name» : Str) : Result Bool := do
         then ok false
         else codegen.ir.is_valid_ptx_symbol_loop3 bytes 1#usize true
 
+/-- [rime_ptx::codegen::legalize::family_runs_on]:
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 171:0-178:1
+    Visibility: public -/
+def codegen.legalize.family_runs_on
+  (family : codegen.legalize.NvidiaIsaFamily)
+  (native : codegen.legalize.NvidiaIsaFamily) :
+  Result Bool
+  := do
+  match family with
+  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok true
+  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+    match native with
+    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
+    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
+    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
+    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+    match native with
+    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
+    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
+    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
+    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+    let b ←
+      match native with
+      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok true
+      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
+      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
+      | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+    ok (¬ b)
+
+/-- [rime_ptx::codegen::legalize::family_on]:
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 181:0-183:1 -/
+def codegen.legalize.family_on
+  (family : codegen.legalize.NvidiaIsaFamily)
+  (native : codegen.legalize.NvidiaIsaFamily) :
+  Result (core.result.Result codegen.legalize.NvidiaIsaFamily
+    codegen.legalize.IsaLegalityError)
+  := do
+  let b ← codegen.legalize.family_runs_on family native
+  if b
+  then ok (core.result.Result.Ok family)
+  else
+    ok (core.result.Result.Err
+      codegen.legalize.IsaLegalityError.FamilyUnsupportedOnTarget)
+
 /-- [rime_ptx::codegen::legalize::isa_family_for]:
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 167:0-191:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 187:0-211:1
     Visibility: public -/
 def codegen.legalize.isa_family_for
   (sm : rime_facts.TargetSm) :
@@ -19651,7 +19697,7 @@ def codegen.legalize.isa_family_for
     ok (core.result.Result.Err codegen.legalize.IsaLegalityError.NotCudaTarget)
 
 /-- [rime_ptx::codegen::legalize::threads_invalid]:
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 224:0-234:1 -/
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 244:0-254:1 -/
 def codegen.legalize.threads_invalid
   (req : codegen.legalize.IsaRequest)
   (family : codegen.legalize.NvidiaIsaFamily) (max_threads : Std.U32) :
@@ -19682,7 +19728,7 @@ def codegen.legalize.threads_invalid
       else ok true
 
 /-- [rime_ptx::codegen::legalize::tmem_required_missing]:
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 236:0-240:1 -/
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 256:0-260:1 -/
 def codegen.legalize.tmem_required_missing
   (req : codegen.legalize.IsaRequest)
   (family : codegen.legalize.NvidiaIsaFamily) :
@@ -19702,7 +19748,7 @@ def codegen.legalize.tmem_required_missing
   else ok false
 
 /-- [rime_ptx::codegen::legalize::tmem_alignment_invalid]:
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 242:0-244:1 -/
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 262:0-264:1 -/
 def codegen.legalize.tmem_alignment_invalid
   (cols : Std.U32) : Result Bool := do
   if cols > 0#u32
@@ -19715,7 +19761,7 @@ def codegen.legalize.tmem_alignment_invalid
   else ok false
 
 /-- [rime_ptx::codegen::legalize::supports_tma_for]:
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 246:0-248:1 -/
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 266:0-268:1 -/
 def codegen.legalize.supports_tma_for
   (family : codegen.legalize.NvidiaIsaFamily)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -19733,7 +19779,7 @@ def codegen.legalize.supports_tma_for
   else ok false
 
 /-- [rime_ptx::codegen::legalize::mma_tiles_invalid]:
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 250:0-274:1 -/
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 270:0-294:1 -/
 def codegen.legalize.mma_tiles_invalid
   (req : codegen.legalize.IsaRequest)
   (family : codegen.legalize.NvidiaIsaFamily) (align_m : Std.U32)
@@ -19777,7 +19823,7 @@ def codegen.legalize.mma_tiles_invalid
         else ok true
 
 /-- [rime_ptx::codegen::legalize::legalize_threads_and_mem]:
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 276:0-315:1 -/
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 296:0-335:1 -/
 def codegen.legalize.legalize_threads_and_mem
   (req : codegen.legalize.IsaRequest)
   (family : codegen.legalize.NvidiaIsaFamily)
@@ -19931,7 +19977,7 @@ def codegen.legalize.legalize_threads_and_mem
                   ok (core.result.Result.Ok (facts.max_smem_bytes, max_tmem))
 
 /-- [rime_ptx::codegen::legalize::legalize_features_and_cluster]:
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 317:0-362:1 -/
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 337:0-382:1 -/
 def codegen.legalize.legalize_features_and_cluster
   (req : codegen.legalize.IsaRequest)
   (family : codegen.legalize.NvidiaIsaFamily)
@@ -21002,7 +21048,7 @@ def codegen.legalize.legalize_features_and_cluster
                   else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::legalize::legalize_mma_tiles]:
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 364:0-400:1 -/
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 384:0-420:1 -/
 def codegen.legalize.legalize_mma_tiles
   (req : codegen.legalize.IsaRequest)
   (family : codegen.legalize.NvidiaIsaFamily) :
@@ -21060,7 +21106,7 @@ def codegen.legalize.legalize_mma_tiles
   else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::legalize::legalize_nvidia_request_with_facts]:
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 404:0-443:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 424:0-464:1
     Visibility: public -/
 def codegen.legalize.legalize_nvidia_request_with_facts
   (req : codegen.legalize.IsaRequest)
@@ -21072,89 +21118,98 @@ def codegen.legalize.legalize_nvidia_request_with_facts
   let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
-    let r1 ← codegen.legalize.legalize_threads_and_mem req val facts
+    let r1 ← codegen.legalize.family_on facts.family val
     let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue val1 =>
-      let (max_smem, max_tmem) := val1
-      let r2 ← codegen.legalize.legalize_features_and_cluster req val facts
+      let r2 ← codegen.legalize.legalize_threads_and_mem req val1 facts
       let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
       match cf2 with
-      | core.ops.control_flow.ControlFlow.Continue _ =>
-        let r3 ← codegen.legalize.legalize_mma_tiles req val
+      | core.ops.control_flow.ControlFlow.Continue val2 =>
+        let (max_smem, max_tmem) := val2
+        let r3 ←
+          codegen.legalize.legalize_features_and_cluster req val1 facts
         let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
         match cf3 with
         | core.ops.control_flow.ControlFlow.Continue _ =>
-          let o ← rime_facts.TargetSm.min_ptx_isa req.target_sm
-          let min_from_facts ←
-            lift (core.option.Option.unwrap_or o (7#u32, 8#u32))
-          let (i, i1) ←
-            match req.target_sm with
-            | rime_facts.TargetSm.Sm75 => ok (7#u32, 8#u32)
-            | rime_facts.TargetSm.Sm80 => ok (7#u32, 8#u32)
-            | rime_facts.TargetSm.Sm86 => ok (7#u32, 8#u32)
-            | rime_facts.TargetSm.Sm87 => ok (7#u32, 8#u32)
-            | rime_facts.TargetSm.Sm89 => ok (8#u32, 1#u32)
-            | rime_facts.TargetSm.Sm90 => ok (7#u32, 8#u32)
-            | rime_facts.TargetSm.Sm90a => ok (8#u32, 6#u32)
-            | rime_facts.TargetSm.Sm100 => ok (7#u32, 8#u32)
-            | rime_facts.TargetSm.Sm100a => ok (8#u32, 7#u32)
-            | rime_facts.TargetSm.Sm103 => ok (7#u32, 8#u32)
-            | rime_facts.TargetSm.Sm103a => ok (8#u32, 8#u32)
-            | rime_facts.TargetSm.Sm110 => ok (7#u32, 8#u32)
-            | rime_facts.TargetSm.Sm110a => ok (7#u32, 8#u32)
-            | rime_facts.TargetSm.Sm120 => ok (7#u32, 8#u32)
-            | rime_facts.TargetSm.Sm120a => ok (8#u32, 7#u32)
-            | rime_facts.TargetSm.Sm121 => ok (7#u32, 8#u32)
-            | rime_facts.TargetSm.Sm121a => ok (8#u32, 8#u32)
-            | rime_facts.TargetSm.TpuV2 => ok (7#u32, 8#u32)
-            | rime_facts.TargetSm.TpuV3 => ok (7#u32, 8#u32)
-            | rime_facts.TargetSm.TpuV4 => ok (7#u32, 8#u32)
-            | rime_facts.TargetSm.TpuV5e => ok (7#u32, 8#u32)
-            | rime_facts.TargetSm.TpuV5p => ok (7#u32, 8#u32)
-            | rime_facts.TargetSm.TpuV6e => ok (7#u32, 8#u32)
-            | rime_facts.TargetSm.Tpu7x => ok (7#u32, 8#u32)
-          let (i2, i3) := min_from_facts
-          let (i4, i5) ←
-            if i2 > i
-            then ok min_from_facts
+          let r4 ← codegen.legalize.legalize_mma_tiles req val1
+          let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+          match cf4 with
+          | core.ops.control_flow.ControlFlow.Continue _ =>
+            let o ← rime_facts.TargetSm.min_ptx_isa req.target_sm
+            let min_from_facts ←
+              lift (core.option.Option.unwrap_or o (7#u32, 8#u32))
+            let (i, i1) ←
+              match req.target_sm with
+              | rime_facts.TargetSm.Sm75 => ok (7#u32, 8#u32)
+              | rime_facts.TargetSm.Sm80 => ok (7#u32, 8#u32)
+              | rime_facts.TargetSm.Sm86 => ok (7#u32, 8#u32)
+              | rime_facts.TargetSm.Sm87 => ok (7#u32, 8#u32)
+              | rime_facts.TargetSm.Sm89 => ok (8#u32, 1#u32)
+              | rime_facts.TargetSm.Sm90 => ok (7#u32, 8#u32)
+              | rime_facts.TargetSm.Sm90a => ok (8#u32, 6#u32)
+              | rime_facts.TargetSm.Sm100 => ok (7#u32, 8#u32)
+              | rime_facts.TargetSm.Sm100a => ok (8#u32, 7#u32)
+              | rime_facts.TargetSm.Sm103 => ok (7#u32, 8#u32)
+              | rime_facts.TargetSm.Sm103a => ok (8#u32, 8#u32)
+              | rime_facts.TargetSm.Sm110 => ok (7#u32, 8#u32)
+              | rime_facts.TargetSm.Sm110a => ok (7#u32, 8#u32)
+              | rime_facts.TargetSm.Sm120 => ok (7#u32, 8#u32)
+              | rime_facts.TargetSm.Sm120a => ok (8#u32, 7#u32)
+              | rime_facts.TargetSm.Sm121 => ok (7#u32, 8#u32)
+              | rime_facts.TargetSm.Sm121a => ok (8#u32, 8#u32)
+              | rime_facts.TargetSm.TpuV2 => ok (7#u32, 8#u32)
+              | rime_facts.TargetSm.TpuV3 => ok (7#u32, 8#u32)
+              | rime_facts.TargetSm.TpuV4 => ok (7#u32, 8#u32)
+              | rime_facts.TargetSm.TpuV5e => ok (7#u32, 8#u32)
+              | rime_facts.TargetSm.TpuV5p => ok (7#u32, 8#u32)
+              | rime_facts.TargetSm.TpuV6e => ok (7#u32, 8#u32)
+              | rime_facts.TargetSm.Tpu7x => ok (7#u32, 8#u32)
+            let (i2, i3) := min_from_facts
+            let (i4, i5) ←
+              if i2 > i
+              then ok min_from_facts
+              else
+                if i2 = i
+                then if i3 > i1
+                     then ok min_from_facts
+                     else ok (i, i1)
+                else ok (i, i1)
+            let warp_group_threads ←
+              match val1 with
+              | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok 32#u32
+              | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok 128#u32
+              | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                ok 32#u32
+              | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+                ok 32#u32
+            if req.uses_cta_group_2
+            then
+              ok (core.result.Result.Ok
+                {
+                  family := val1,
+                  ptx_version := (i4, i5),
+                  max_smem_bytes := max_smem,
+                  max_tmem_columns := max_tmem,
+                  resident_threads := facts.resident_threads,
+                  warp_group_threads,
+                  cta_group_size := 2#u32
+                })
             else
-              if i2 = i
-              then if i3 > i1
-                   then ok min_from_facts
-                   else ok (i, i1)
-              else ok (i, i1)
-          let warp_group_threads ←
-            match val with
-            | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok 32#u32
-            | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok 128#u32
-            | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-              ok 32#u32
-            | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-              ok 32#u32
-          if req.uses_cta_group_2
-          then
-            ok (core.result.Result.Ok
-              {
-                family := val,
-                ptx_version := (i4, i5),
-                max_smem_bytes := max_smem,
-                max_tmem_columns := max_tmem,
-                resident_threads := facts.resident_threads,
-                warp_group_threads,
-                cta_group_size := 2#u32
-              })
-          else
-            ok (core.result.Result.Ok
-              {
-                family := val,
-                ptx_version := (i4, i5),
-                max_smem_bytes := max_smem,
-                max_tmem_columns := max_tmem,
-                resident_threads := facts.resident_threads,
-                warp_group_threads,
-                cta_group_size := 1#u32
-              })
+              ok (core.result.Result.Ok
+                {
+                  family := val1,
+                  ptx_version := (i4, i5),
+                  max_smem_bytes := max_smem,
+                  max_tmem_columns := max_tmem,
+                  resident_threads := facts.resident_threads,
+                  warp_group_threads,
+                  cta_group_size := 1#u32
+                })
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              codegen.legalize.LegalizedIsaPlan (core.convert.FromSame
+              codegen.legalize.IsaLegalityError) residual
         | core.ops.control_flow.ControlFlow.Break residual =>
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
             codegen.legalize.LegalizedIsaPlan (core.convert.FromSame
