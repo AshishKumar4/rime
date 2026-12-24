@@ -85,6 +85,38 @@ def codeAreas (family : codegen.legalize.NvidiaIsaFamily) (stages : Nat) : Nat :
   | .AmpereAdaMmaSync | .BlackwellConsumerMmaTma => stages
   | _ => 2
 
+/-- The parts a forward's value head splits into (`value_parts`), each a CTA's: the fewest of at most 256 columns; a
+backward takes its value head whole. -/
+def valueParts (is_bwd : Bool) (dv : Nat) : Nat :=
+  if is_bwd = true ∨ dv ≤ 256 then 1 else if dv % 256 = 0 then dv / 256 else dv / 256 + 1
+
+/-- The columns of each part of a forward's value head (`value_part`): the whole head where one part holds it, else the
+parts' even share rounded up to whole 16 columns. -/
+def valuePart (is_bwd : Bool) (dv : Nat) : Nat :=
+  if valueParts is_bwd dv = 1 then dv
+  else
+    let share := if dv % valueParts is_bwd dv = 0 then dv / valueParts is_bwd dv else dv / valueParts is_bwd dv + 1
+    if share % 16 = 0 then share else (share / 16 + 1) * 16
+
+/-- Whether a forward reads its values from the tile of its keys, whose leading columns they are (`values_share_keys`). -/
+def valuesShareKeys (is_bwd values_in_key : Bool) (staged cta_div bkv pv_k part_bytes value_bytes : Nat) : Bool :=
+  !is_bwd && values_in_key && staged == 0 && cta_div == 1 && pv_k == bkv && part_bytes % 128 == 0 &&
+    value_bytes % 128 == 0
+
+/-- The value columns each stage of a prefill CTA holds beside its keys (`derive_prefill_resources`): none where a
+forward reads them from its keys' tile (`valuesShareKeys`), else its part of the value head (`valuePart`). -/
+def prefillLocalDv (family : codegen.legalize.NvidiaIsaFamily) (is_bwd values_in_key : Bool)
+    (dtype : codegen.ir.MmaDType) (staged bkv dv : Nat) : Nat :=
+  if valuesShareKeys is_bwd values_in_key staged 1 bkv (prefillPvK family is_bwd dtype bkv)
+      (tileBytesNat dtype (valuePart is_bwd dv)) (tileBytesNat dtype dv) then 0
+  else valuePart is_bwd dv
+
+theorem valuePart_bwd (dv : Nat) : valuePart true dv = dv := by simp [valuePart, valueParts]
+
+theorem prefillLocalDv_bwd (family : codegen.legalize.NvidiaIsaFamily) (values_in_key : Bool)
+    (dtype : codegen.ir.MmaDType) (staged bkv dv : Nat) : prefillLocalDv family true values_in_key dtype staged bkv dv = dv := by
+  simp [prefillLocalDv, valuesShareKeys, valuePart_bwd]
+
 /-- Exact layout-size SMEM lower bound for FlashAttention prefill of heads `hd` wide and values `dv` wide (covering
 aligned Q, KV tiles with exact aligned PV K extent for V (`keyTileSets` of them), the `codeAreas` areas of the `staged`
 bytes a key lands in, and trailer for forward, whose `P` stays in registers or tensor memory; and control header + K + V + `stages` × (Q + dO) for backward, with
@@ -177,13 +209,14 @@ def qsaTcSmemBytes (family : codegen.legalize.NvidiaIsaFamily) (is_bwd has_doc_i
        | .BlackwellTcgen05Tmem => alignedTileBytesNat dtype (block_q * block_kv)
        | _ => 0)
 
-/-- Exact family-specific tile legality enforced by `validate_prefill_tiles`, of heads `head_dim` wide and values
-`value_dim` wide. -/
+/-- Exact family-specific tile legality enforced by `validate_prefill_tiles`, of heads `head_dim` wide (a backward's at
+most 256, a forward's as wide as shared memory holds its tiles) and values `value_dim` wide, a part of which
+(`valuePart`, a backward's whole) is the `N` of `P · V`. -/
 def PrefillFamilyTilesOk (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
     (block_q block_kv head_dim value_dim : Nat) : Prop :=
   16 ≤ block_kv ∧ block_kv ≤ 256 ∧ block_kv % 16 = 0 ∧
-  16 ≤ head_dim ∧ head_dim ≤ 256 ∧ head_dim % 16 = 0 ∧
-  16 ≤ value_dim ∧ value_dim ≤ 256 ∧ value_dim % 16 = 0 ∧
+  16 ≤ head_dim ∧ (is_bwd = true → head_dim ≤ 256) ∧ head_dim % 16 = 0 ∧
+  16 ≤ value_dim ∧ valuePart is_bwd value_dim ≤ 256 ∧ value_dim % 16 = 0 ∧
   (family = .BlackwellTcgen05Tmem →
     (block_q = 64 ∨ block_q = 128 ∨ (block_q = 256 ∧ is_bwd = false)) ∧
     (is_bwd = true → block_kv = 64 ∨ block_kv = 128)) ∧
@@ -192,7 +225,7 @@ def PrefillFamilyTilesOk (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : B
       (block_q = 32 ∧ is_bwd = true ∧ family ≠ .HopperWgmmaTma)) ∧
     (is_bwd = true → block_kv = block_q) ∧
     (family ≠ .HopperWgmmaTma → block_kv ≤ 128) ∧
-    (is_bwd = true → 128 < head_dim ∨ 128 < value_dim → block_q = 32))
+    (is_bwd = true → 128 < head_dim ∨ 128 < value_dim → block_q = 32 ∨ family = .HopperWgmmaTma))
 
 private theorem alignUp_eq_of_bounds {x v a : Nat}
     (ha : a = 8 ∨ a = 16 ∨ a = 32 ∨ a = 64)
@@ -567,13 +600,14 @@ def walksKeys (is_bwd : Bool) (makes : codegen.attention.plan.BackwardMakes) : B
 private def PrefillCandOk
     (facts : codegen.legalize.NvidiaTargetFacts)
     (is_bwd : Bool) (dtype : codegen.ir.MmaDType) (mask : codegen.attention.AttentionMask) (keeps : Bool) (staged : Nat)
-    (makes : codegen.attention.plan.BackwardMakes)
+    (values_in_key : Bool) (makes : codegen.attention.plan.BackwardMakes)
     (block_q block_kv head_dim value_dim stages : Std.U32)
     (res : codegen.attention.plan.PrefillResources) : Prop :=
   PrefillFamilyTilesOk facts.family is_bwd block_q.val block_kv.val head_dim.val value_dim.val ∧
   (if deltaOfOutput is_bwd makes then outputDeltaSmem dtype block_q.val block_kv.val value_dim.val ≤ res.smem_bytes.val
    else
-    prefillSmemBytesMin facts.family is_bwd dtype block_q.val block_kv.val head_dim.val value_dim.val block_kv.val
+    prefillSmemBytesMin facts.family is_bwd dtype block_q.val block_kv.val head_dim.val
+      (prefillLocalDv facts.family is_bwd values_in_key dtype staged block_kv.val value_dim.val) block_kv.val
       stages.val staged (!is_bwd || makes.query_grads)
       (ownsProbTile facts.family block_kv.val head_dim.val value_dim.val (!is_bwd || makes.key_grads) keeps) ≤ res.smem_bytes.val) ∧
   res.smem_bytes.val ≤ facts.max_smem_bytes.val ∧
@@ -587,7 +621,7 @@ private def PrefillCandOk
       else prefillBwdCols block_kv.val head_dim.val value_dim.val makes.key_grads makes.query_grads ≤ res.tmem_columns.val) ∧
     (is_bwd = false →
       prefillTmemNeed (walksOneTile is_bwd mask block_q.val block_kv.val) (prefillPCols dtype block_kv.val) block_q.val
-        block_kv.val value_dim.val stages.val ≤ res.tmem_columns.val))
+        block_kv.val (valuePart false value_dim.val) stages.val ≤ res.tmem_columns.val))
 
 /-- A merge's shared memory (`decode_merge_smem_bytes`): a weight a part and the carried values', in 16-byte units. -/
 def mergeSmemBytes (splits : Nat) : Nat := (4 * (splits + 1) + 15) / 16 * 16
@@ -600,10 +634,11 @@ def DecodeForwardOk (p : codegen.attention.plan.AttentionLaunchPlan)
     (facts : codegen.legalize.NvidiaTargetFacts) : Prop :=
   req.has_doc_ids = false ∧ 1 ≤ p.gqa_group_tile.val ∧ req.batch.val ≤ 65535 ∧
   (∃ res : codegen.attention.plan.PrefillResources,
-    PrefillCandOk facts false req.dtype .Full req.keeps_probabilities req.staged_key_bytes.val req.makes p.block_q p.block_kv req.head_dim req.value_dim
+    PrefillCandOk facts false req.dtype .Full req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes p.block_q p.block_kv req.head_dim req.value_dim
       p.stages res ∧
     p.smem_bytes = res.smem_bytes ∧ p.tmem_columns = res.tmem_columns ∧ p.threads_per_block = res.threads_per_block) ∧
-  (if 1 < p.gqa_group_tile.val then req.num_kv_heads.val else req.num_q_heads.val) * p.kv_splits.val ≤ 65535
+  (if 1 < p.gqa_group_tile.val then req.num_kv_heads.val else req.num_q_heads.val) * p.kv_splits.val *
+    valueParts false req.value_dim.val ≤ 65535
 
 /-- Certified hardware-legality invariant satisfied by every accepted `AttentionLaunchPlan`,
 including exact GQA quotient, exact requested dimensions, CUDA grid bounds, exact per-family
@@ -678,16 +713,17 @@ def AttentionPlanOk (p : codegen.attention.plan.AttentionLaunchPlan)
       (facts.family = .BlackwellTcgen05Tmem → req.head_dim.val + max p.block_kv.val req.head_dim.val ≤ p.tmem_columns.val))) ∧
   (req.kind = .PrefillForward →
     req.page_size.val = 0 ∧
-    req.batch.val * req.num_q_heads.val ≤ 65535 ∧ req.seq_q.val ≤ 2147483647 ∧
+    req.batch.val * req.num_q_heads.val * valueParts false req.value_dim.val ≤ 65535 ∧ req.seq_q.val ≤ 2147483647 ∧
     PrefillFamilyTilesOk facts.family false p.block_q.val p.block_kv.val p.head_dim.val p.value_dim.val ∧
-    prefillSmemBytesMin facts.family false req.dtype p.block_q.val p.block_kv.val p.head_dim.val p.value_dim.val
+    prefillSmemBytesMin facts.family false req.dtype p.block_q.val p.block_kv.val p.head_dim.val
+      (prefillLocalDv facts.family false req.values_in_key req.dtype req.staged_key_bytes.val p.block_kv.val p.value_dim.val)
       p.block_kv.val p.stages.val
       req.staged_key_bytes.val true (ownsProbTile facts.family p.block_kv.val p.head_dim.val p.value_dim.val true req.keeps_probabilities)
       ≤ p.smem_bytes.val ∧
     (facts.family = .BlackwellTcgen05Tmem →
       32 ≤ p.tmem_columns.val ∧
       prefillTmemNeed (walksOneTile false req.mask p.block_q.val p.block_kv.val) (prefillPCols req.dtype p.block_kv.val)
-        p.block_q.val p.block_kv.val p.value_dim.val p.stages.val ≤ p.tmem_columns.val)) ∧
+        p.block_q.val p.block_kv.val (valuePart false p.value_dim.val) p.stages.val ≤ p.tmem_columns.val)) ∧
   (req.kind = .PrefillBackward →
     req.page_size.val = 0 ∧
     (req.makes.query_grads = false → mmaElemBits req.dtype ≠ 8) ∧
@@ -1465,7 +1501,8 @@ private theorem wide_heads_spec (head_dim value_dim : Std.U32) :
 @[step]
 private theorem warpgroups_hold_spec (is_hopper is_bwd wide : Bool) (rows : Std.U32) :
     codegen.attention.plan.warpgroups_hold is_hopper is_bwd wide rows ⦃ r =>
-      r = true → (rows.val = 64 ∧ (is_bwd = true → wide = false)) ∨ (rows.val = 128 ∧ is_hopper = true ∧ is_bwd = false) ∨
+      r = true → (rows.val = 64 ∧ (is_bwd = true → wide = true → is_hopper = true)) ∨
+        (rows.val = 128 ∧ is_hopper = true ∧ is_bwd = false) ∨
         (rows.val = 32 ∧ is_bwd = true ∧ is_hopper = false) ⦄ := by
   unfold codegen.attention.plan.warpgroups_hold
   by_cases h64 : rows = 64#u32
@@ -1513,6 +1550,135 @@ private theorem blackwell_rows_hold_spec (rows : Std.U32) (is_bwd uses_cta_group
         · simp only [h256, ↓reduceIte, WP.spec_ok]; intro h; cases h
     · simp only [↓reduceIte, WP.spec_ok]; intro h; cases h
 
+theorem valueParts_pos (is_bwd : Bool) (dv : Nat) : 0 < valueParts is_bwd dv := by
+  unfold valueParts
+  by_cases h : is_bwd = true ∨ dv ≤ 256
+  · rw [ite_eq_left h]; omega
+  · rw [ite_eq_right h]
+    have h256 : 256 < dv := by
+      rcases Nat.lt_or_ge 256 dv with h' | h'
+      · exact h'
+      · exact absurd (Or.inr h') h
+    split <;> omega
+
+@[step]
+private theorem value_parts_spec (is_bwd : Bool) (value_dim : Std.U32) :
+    codegen.attention.plan.value_parts is_bwd value_dim ⦃ p => p.val = valueParts is_bwd value_dim.val ⦄ := by
+  unfold codegen.attention.plan.value_parts
+  cases is_bwd
+  · by_cases h : value_dim ≤ 256#u32
+    · have h' : value_dim.val ≤ 256 := by scalar_tac
+      simp [valueParts, h, h']
+    · have h' : ¬ value_dim.val ≤ 256 := by scalar_tac
+      simp only [Bool.false_eq_true, ↓reduceIte, h]
+      step as ⟨b, hb⟩
+      cases b
+      · have hm : ¬ value_dim.val % 256 = 0 := by simpa [core.num.U32.is_multiple_of] using hb
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        step as ⟨q, hq⟩
+        step as ⟨p, hp⟩
+        simp only [valueParts, Bool.false_eq_true, false_or, h', hm, ↓reduceIte]
+        scalar_tac
+      · have hm : value_dim.val % 256 = 0 := by simpa [core.num.U32.is_multiple_of] using hb
+        simp only [↓reduceIte]
+        step as ⟨q, hq⟩
+        simp only [valueParts, Bool.false_eq_true, false_or, h', hm, ↓reduceIte]
+        scalar_tac
+  · simp [valueParts]
+
+@[step]
+private theorem value_part_spec (is_bwd : Bool) (value_dim : Std.U32) :
+    codegen.attention.plan.value_part is_bwd value_dim ⦃ p => p.val = valuePart is_bwd value_dim.val ⦄ := by
+  unfold codegen.attention.plan.value_part
+  step as ⟨parts, hparts⟩
+  by_cases h1 : parts = 1#u32
+  · have h1' : valueParts is_bwd value_dim.val = 1 := by simp [← hparts, h1]
+    simp [valuePart, h1, h1']
+  · have h1v : parts.val ≠ 1 := by scalar_tac
+    have h1' : valueParts is_bwd value_dim.val ≠ 1 := by rw [← hparts]; exact h1v
+    have h2 : 2 ≤ parts.val := by
+      have := valueParts_pos is_bwd value_dim.val
+      omega
+    have hq2 : value_dim.val / parts.val ≤ value_dim.val / 2 := by
+      have hmul := Nat.div_mul_le_self value_dim.val parts.val
+      have hmono := Nat.mul_le_mul (Nat.le_refl (value_dim.val / parts.val)) h2
+      omega
+    simp only [h1, ↓reduceIte]
+    step as ⟨b, hb⟩
+    apply WP.spec_bind (Pₘ := fun (s : Std.U32) =>
+      s.val = (if value_dim.val % parts.val = 0 then value_dim.val / parts.val else value_dim.val / parts.val + 1) ∧
+        s.val ≤ value_dim.val / 2 + 1)
+    · cases b
+      · have hm : ¬ value_dim.val % parts.val = 0 := by simpa [core.num.U32.is_multiple_of] using hb
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        step as ⟨q, hq⟩
+        step as ⟨s, hs⟩
+        simp only [hm, ↓reduceIte]
+        constructor <;> scalar_tac
+      · have hm : value_dim.val % parts.val = 0 := by simpa [core.num.U32.is_multiple_of] using hb
+        simp only [↓reduceIte]
+        step as ⟨q, hq⟩
+        simp only [hm, ↓reduceIte]
+        constructor <;> scalar_tac
+    intro share ⟨hs, hsb⟩
+    unfold valuePart
+    simp only [h1', ↓reduceIte]
+    rw [← hparts, ← hs]
+    step as ⟨b1, hb1⟩
+    cases b1
+    · have hm16 : ¬ share.val % 16 = 0 := by simpa [core.num.U32.is_multiple_of] using hb1
+      simp only [Bool.false_eq_true, ↓reduceIte, hm16]
+      step as ⟨i, hi⟩
+      step as ⟨i1, hi1⟩
+      step as ⟨r, hr⟩
+      scalar_tac
+    · have hm16 : share.val % 16 = 0 := by simpa [core.num.U32.is_multiple_of] using hb1
+      simp only [↓reduceIte, hm16, WP.spec_ok]
+
+@[step]
+private theorem values_share_keys_spec (is_bwd values_in_key : Bool)
+    (staged cta_div block_kv pv_k part_bytes value_bytes : Std.U32) :
+    codegen.attention.plan.values_share_keys is_bwd values_in_key staged cta_div block_kv pv_k part_bytes value_bytes ⦃ b =>
+      b = valuesShareKeys is_bwd values_in_key staged.val cta_div.val block_kv.val pv_k.val part_bytes.val
+        value_bytes.val ⦄ := by
+  unfold codegen.attention.plan.values_share_keys
+  cases is_bwd
+  · cases values_in_key
+    · simp [valuesShareKeys]
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      by_cases hs : staged = 0#u32
+      · rw [ite_eq_left hs]
+        by_cases hc : cta_div = 1#u32
+        · rw [ite_eq_left hc]
+          by_cases hp : pv_k = block_kv
+          · rw [ite_eq_left hp]
+            have hs' : staged.val = 0 := by scalar_tac
+            have hc' : cta_div.val = 1 := by scalar_tac
+            have hp' : pv_k.val = block_kv.val := by rw [hp]
+            step as ⟨b, hb⟩
+            cases b
+            · have hm : ¬ part_bytes.val % 128 = 0 := by simpa [core.num.U32.is_multiple_of] using hb
+              simp [valuesShareKeys, hs', hc', hp', hm]
+            · have hm : part_bytes.val % 128 = 0 := by simpa [core.num.U32.is_multiple_of] using hb
+              simp only [↓reduceIte]
+              step as ⟨b1, hb1⟩
+              have hv : (b1 = true) ↔ value_bytes.val % 128 = 0 := by rw [hb1]
+              cases b1
+              · have hvm : ¬ value_bytes.val % 128 = 0 := fun h => absurd (hv.mpr h) (by decide)
+                simp [valuesShareKeys, hs', hc', hp', hm, hvm]
+              · have hvm : value_bytes.val % 128 = 0 := hv.mp rfl
+                simp [valuesShareKeys, hs', hc', hp', hm, hvm]
+          · have hp' : pv_k.val ≠ block_kv.val := fun h => hp (by scalar_tac)
+            rw [ite_eq_right hp]
+            simp [valuesShareKeys, hp']
+        · have hc' : cta_div.val ≠ 1 := by scalar_tac
+          rw [ite_eq_right hc]
+          simp [valuesShareKeys, hc']
+      · have hs' : staged.val ≠ 0 := by scalar_tac
+        rw [ite_eq_right hs]
+        simp [valuesShareKeys, hs']
+  · simp [valuesShareKeys]
+
 @[step]
 private theorem validate_prefill_tiles_spec
     (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
@@ -1523,46 +1689,19 @@ private theorem validate_prefill_tiles_spec
       | .Err _ => True
       | .Ok _ => PrefillFamilyTilesOk family is_bwd local_q.val block_kv.val head_dim.val value_dim.val ⦄ := by
   unfold codegen.attention.plan.validate_prefill_tiles
-  -- The value head's checks, after the query head's: plain, or (a Blackwell backward) also of whole `tc_k` steps.
-  have hv_plain : ∀ (vmax : U32),
-      (if value_dim < 16#u32 then ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-       else do
-         let b ← core.num.U32.is_multiple_of value_dim 16#u32
-         if b = true then
-           if value_dim > vmax then ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-           else ok (core.result.Result.Ok ())
-         else ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)) ⦃ r =>
-        match r with
-        | .Err _ => True
-        | .Ok _ => 16 ≤ value_dim.val ∧ value_dim.val ≤ vmax.val ∧ value_dim.val % 16 = 0 ⦄ := by
-    intro vmax
-    by_cases hv16 : value_dim < 16#u32
-    · simp only [hv16, ↓reduceIte, WP.spec_ok]
-    · simp only [hv16, ↓reduceIte]
-      step as ⟨b, hb⟩
-      cases b
-      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-      · simp only [↓reduceIte]
-        have hv_mod : value_dim.val % 16 = 0 := by simpa [core.num.U32.is_multiple_of] using hb
-        by_cases hvm : value_dim > vmax
-        · simp only [hvm, ↓reduceIte, WP.spec_ok]
-        · simp only [hvm, ↓reduceIte, WP.spec_ok]
-          exact ⟨by scalar_tac, by scalar_tac, hv_mod⟩
-  have hv_tc : ∀ (tc_k : U32),
+  -- The value head's checks, last in every branch: whole 16 columns, a part of them (`value_part`) at most 256.
+  have hv :
       (if value_dim < 16#u32 then ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
        else do
          let b ← core.num.U32.is_multiple_of value_dim 16#u32
          if b = true then do
-           let b' ← core.num.U32.is_multiple_of value_dim tc_k
-           if b' = true then
-             if value_dim > 256#u32 then ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-             else ok (core.result.Result.Ok ())
-           else ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+           let i ← codegen.attention.plan.value_part is_bwd value_dim
+           if i > 256#u32 then ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+           else ok (core.result.Result.Ok ())
          else ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)) ⦃ r =>
         match r with
         | .Err _ => True
-        | .Ok _ => 16 ≤ value_dim.val ∧ value_dim.val ≤ 256 ∧ value_dim.val % 16 = 0 ⦄ := by
-    intro tc_k
+        | .Ok _ => 16 ≤ value_dim.val ∧ valuePart is_bwd value_dim.val ≤ 256 ∧ value_dim.val % 16 = 0 ⦄ := by
     by_cases hv16 : value_dim < 16#u32
     · simp only [hv16, ↓reduceIte, WP.spec_ok]
     · simp only [hv16, ↓reduceIte]
@@ -1571,114 +1710,89 @@ private theorem validate_prefill_tiles_spec
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
       · simp only [↓reduceIte]
         have hv_mod : value_dim.val % 16 = 0 := by simpa [core.num.U32.is_multiple_of] using hb
-        step as ⟨b', _⟩
-        cases b'
-        · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-        · simp only [↓reduceIte]
-          by_cases hvm : value_dim > 256#u32
-          · simp only [hvm, ↓reduceIte, WP.spec_ok]
-          · simp only [hvm, ↓reduceIte, WP.spec_ok]
-            exact ⟨by scalar_tac, by scalar_tac, hv_mod⟩
-  -- The query head's checks on Blackwell, then the value head's: those of a forward (`bwd = false`) or a backward.
-  have hbw_d : ∀ (bwd : Bool),
-      (do
-        let tc_k ← codegen.ir.MmaDType.tcgen05_k dtype
-        if head_dim < 16#u32 then ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-        else
-          let b1 ← core.num.U32.is_multiple_of head_dim 16#u32
-          if b1 = true then
-            let b2 ← core.num.U32.is_multiple_of head_dim tc_k
-            if b2 = true then
-              if head_dim > 256#u32 then ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-              else
-                if value_dim < 16#u32 then ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-                else do
-                  let b ← core.num.U32.is_multiple_of value_dim 16#u32
-                  if b = true then
-                    if bwd = true then do
-                      let b' ← core.num.U32.is_multiple_of value_dim tc_k
-                      if b' = true then
-                        if value_dim > 256#u32 then ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-                        else ok (core.result.Result.Ok ())
-                      else ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-                    else
-                      if value_dim > 256#u32 then ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-                      else ok (core.result.Result.Ok ())
-                  else ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-            else ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-          else ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)) ⦃ r =>
-        match r with
-        | .Err _ => True
-        | .Ok _ => 16 ≤ head_dim.val ∧ head_dim.val ≤ 256 ∧ head_dim.val % 16 = 0 ∧
-            16 ≤ value_dim.val ∧ value_dim.val ≤ 256 ∧ value_dim.val % 16 = 0 ⦄ := by
-    intro bwd
-    step as ⟨tc_k, _⟩
-    by_cases hd16 : head_dim < 16#u32
-    · simp only [hd16, ↓reduceIte, WP.spec_ok]
-    · simp only [hd16, ↓reduceIte]
-      step as ⟨b1, hb1⟩
-      cases b1
-      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-      · simp only [↓reduceIte]
-        have hd_mod : head_dim.val % 16 = 0 := by simpa [core.num.U32.is_multiple_of] using hb1
-        step as ⟨b2, _⟩
-        cases b2
-        · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-        · simp only [↓reduceIte]
-          by_cases hd256 : head_dim > 256#u32
-          · simp only [hd256, ↓reduceIte, WP.spec_ok]
-          · simp only [hd256, ↓reduceIte]
-            have hd : 16 ≤ head_dim.val ∧ head_dim.val ≤ 256 := ⟨by scalar_tac, by scalar_tac⟩
-            cases bwd
-            · simp only [Bool.false_eq_true, ↓reduceIte]
-              apply WP.spec_mono (hv_plain 256#u32)
-              intro r hr; cases r with
-              | Err _ => trivial
-              | Ok _ => exact ⟨hd.1, hd.2, hd_mod, hr.1, by simpa using hr.2.1, hr.2.2⟩
-            · simp only [↓reduceIte]
-              apply WP.spec_mono (hv_tc tc_k)
-              intro r hr; cases r with
-              | Err _ => trivial
-              | Ok _ => exact ⟨hd.1, hd.2, hd_mod, hr⟩
-  have hnon_bw_d : ∀ (max_d : U32),
+        step as ⟨i, hi⟩
+        by_cases hi256 : i > 256#u32
+        · simp only [hi256, ↓reduceIte, WP.spec_ok]
+        · simp only [hi256, ↓reduceIte, WP.spec_ok]
+          exact ⟨by scalar_tac, by rw [← hi]; scalar_tac, hv_mod⟩
+  -- Blackwell's query head checks, whole 16 columns and `tcgen05` K steps, then the value head's.
+  have hbwK : ∀ (tc_k : U32),
       (if head_dim < 16#u32 then ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
        else do
-         let b1 ← core.num.U32.is_multiple_of head_dim 16#u32
-         if b1 = true then
-           if head_dim > max_d then ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
-           else
+         let b4 ← core.num.U32.is_multiple_of head_dim 16#u32
+         if b4 = true then do
+           let b5 ← core.num.U32.is_multiple_of head_dim tc_k
+           if b5 = true then
              if value_dim < 16#u32 then ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
              else do
                let b ← core.num.U32.is_multiple_of value_dim 16#u32
-               if b = true then
-                 if value_dim > max_d then ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+               if b = true then do
+                 let i ← codegen.attention.plan.value_part is_bwd value_dim
+                 if i > 256#u32 then ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
                  else ok (core.result.Result.Ok ())
                else ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+           else ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
          else ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)) ⦃ r =>
         match r with
         | .Err _ => True
-        | .Ok _ => 16 ≤ head_dim.val ∧ head_dim.val ≤ max_d.val ∧ head_dim.val % 16 = 0 ∧
-            16 ≤ value_dim.val ∧ value_dim.val ≤ max_d.val ∧ value_dim.val % 16 = 0 ⦄ := by
-    intro max_d
+        | .Ok _ => 16 ≤ head_dim.val ∧ head_dim.val % 16 = 0 ∧
+            16 ≤ value_dim.val ∧ valuePart is_bwd value_dim.val ≤ 256 ∧ value_dim.val % 16 = 0 ⦄ := by
+    intro tc_k
     by_cases hd16 : head_dim < 16#u32
     · simp only [hd16, ↓reduceIte, WP.spec_ok]
     · simp only [hd16, ↓reduceIte]
-      step as ⟨b1, hb1⟩
-      cases b1
+      step as ⟨b4, hb4⟩
+      cases b4
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
       · simp only [↓reduceIte]
-        have hd_mod : head_dim.val % 16 = 0 := by simpa [core.num.U32.is_multiple_of] using hb1
-        by_cases hdm : head_dim > max_d
-        · simp only [hdm, ↓reduceIte, WP.spec_ok]
-        · simp only [hdm, ↓reduceIte]
-          apply WP.spec_mono (hv_plain max_d)
+        have hd_mod : head_dim.val % 16 = 0 := by simpa [core.num.U32.is_multiple_of] using hb4
+        step as ⟨b5, _⟩
+        cases b5
+        · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+        · simp only [↓reduceIte]
+          apply WP.spec_mono hv
           intro r hr; cases r with
           | Err _ => trivial
-          | Ok _ => exact ⟨by scalar_tac, by scalar_tac, hd_mod, hr⟩
-  have hbw_fwd := hbw_d false
-  have hbw_bwd := hbw_d true
-  simp only [Bool.false_eq_true, ↓reduceIte] at hbw_fwd
-  simp only [↓reduceIte] at hbw_bwd
+          | Ok _ => exact ⟨by scalar_tac, hd_mod, hr⟩
+  -- A Blackwell backward's: heads at most 256 and values of whole `tcgen05` K steps first.
+  have hbwB : ∀ (tc_k : U32),
+      (if head_dim > 256#u32 then ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+       else do
+         let b3 ← core.num.U32.is_multiple_of value_dim tc_k
+         if b3 = true then
+           if head_dim < 16#u32 then ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+           else do
+             let b4 ← core.num.U32.is_multiple_of head_dim 16#u32
+             if b4 = true then do
+               let b5 ← core.num.U32.is_multiple_of head_dim tc_k
+               if b5 = true then
+                 if value_dim < 16#u32 then ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+                 else do
+                   let b ← core.num.U32.is_multiple_of value_dim 16#u32
+                   if b = true then do
+                     let i ← codegen.attention.plan.value_part is_bwd value_dim
+                     if i > 256#u32 then ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+                     else ok (core.result.Result.Ok ())
+                   else ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+               else ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+             else ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
+         else ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)) ⦃ r =>
+        match r with
+        | .Err _ => True
+        | .Ok _ => head_dim.val ≤ 256 ∧ 16 ≤ head_dim.val ∧ head_dim.val % 16 = 0 ∧
+            16 ≤ value_dim.val ∧ valuePart is_bwd value_dim.val ≤ 256 ∧ value_dim.val % 16 = 0 ⦄ := by
+    intro tc_k
+    by_cases hd256 : head_dim > 256#u32
+    · simp only [hd256, ↓reduceIte, WP.spec_ok]
+    · simp only [hd256, ↓reduceIte]
+      step as ⟨b3, _⟩
+      cases b3
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+      · simp only [↓reduceIte]
+        apply WP.spec_mono (hbwK tc_k)
+        intro r hr; cases r with
+        | Err _ => trivial
+        | Ok _ => exact ⟨by scalar_tac, hr⟩
   cases family with
   | BlackwellTcgen05Tmem =>
     simp only [bind_ok, ↓reduceIte]
@@ -1701,36 +1815,39 @@ private theorem validate_prefill_tiles_spec
         · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
         · simp only [↓reduceIte]
           have hq_ok := hvq rfl
+          step as ⟨tc_k, _⟩
           cases is_bwd
           · simp only [Bool.false_eq_true, ↓reduceIte]
             by_cases hkv16 : block_kv < 16#u32
             · simp only [hkv16, ↓reduceIte, WP.spec_ok]
             · simp only [hkv16, ↓reduceIte]
-              step as ⟨b1, hb1⟩
-              cases b1
+              step as ⟨b3, hb3⟩
+              cases b3
               · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
               · simp only [↓reduceIte]
-                have hkv_mod : block_kv.val % 16 = 0 := by simpa [core.num.U32.is_multiple_of] using hb1
+                have hkv_mod : block_kv.val % 16 = 0 := by simpa [core.num.U32.is_multiple_of] using hb3
                 by_cases hkv256 : block_kv > 256#u32
                 · simp only [hkv256, ↓reduceIte, WP.spec_ok]
                 · simp only [hkv256, ↓reduceIte]
-                  apply WP.spec_mono hbw_fwd
+                  apply WP.spec_mono (hbwK tc_k)
                   intro r hr; cases r with
                   | Err _ => trivial
                   | Ok _ =>
-                    exact ⟨by scalar_tac, by scalar_tac, hkv_mod, hr.1, hr.2.1, hr.2.2.1, hr.2.2.2.1, hr.2.2.2.2.1,
-                      hr.2.2.2.2.2, fun _ => ⟨hq_ok, (fun h => by cases h)⟩, fun h => absurd rfl h⟩
+                    obtain ⟨hd16, hdm, hv16, hvp, hvm⟩ := hr
+                    exact ⟨by scalar_tac, by scalar_tac, hkv_mod, hd16, fun h => absurd h (by decide), hdm, hv16, hvp,
+                      hvm, fun _ => ⟨hq_ok, fun h => absurd h (by decide)⟩, fun h => absurd rfl h⟩
           · simp only [↓reduceIte]
             cases hkv64 : (block_kv != 64#u32)
             · simp only [Bool.false_eq_true, ↓reduceIte]
               have hkv_eq : block_kv.val = 64 := by
                 have hne : ¬ (block_kv != 64#u32) = true := by simp [hkv64]
                 simpa [bne_iff_ne] using hne
-              apply WP.spec_mono hbw_bwd
+              apply WP.spec_mono (hbwB tc_k)
               intro r hr; cases r with
               | Err _ => trivial
               | Ok _ =>
-                exact ⟨by omega, by omega, by omega, hr.1, hr.2.1, hr.2.2.1, hr.2.2.2.1, hr.2.2.2.2.1, hr.2.2.2.2.2,
+                obtain ⟨hd256, hd16, hdm, hv16, hvp, hvm⟩ := hr
+                exact ⟨by omega, by omega, by omega, hd16, fun _ => hd256, hdm, hv16, hvp, hvm,
                   fun _ => ⟨hq_ok, fun _ => Or.inl hkv_eq⟩, fun h => absurd rfl h⟩
             · simp only [↓reduceIte]
               cases hkv128 : (block_kv != 128#u32)
@@ -1738,11 +1855,12 @@ private theorem validate_prefill_tiles_spec
                 have hkv_eq : block_kv.val = 128 := by
                   have hne : ¬ (block_kv != 128#u32) = true := by simp [hkv128]
                   simpa [bne_iff_ne] using hne
-                apply WP.spec_mono hbw_bwd
+                apply WP.spec_mono (hbwB tc_k)
                 intro r hr; cases r with
                 | Err _ => trivial
                 | Ok _ =>
-                  exact ⟨by omega, by omega, by omega, hr.1, hr.2.1, hr.2.2.1, hr.2.2.2.1, hr.2.2.2.2.1, hr.2.2.2.2.2,
+                  obtain ⟨hd256, hd16, hdm, hv16, hvp, hvm⟩ := hr
+                  exact ⟨by omega, by omega, by omega, hd16, fun _ => hd256, hdm, hv16, hvp, hvm,
                     fun _ => ⟨hq_ok, fun _ => Or.inr hkv_eq⟩, fun h => absurd rfl h⟩
               · simp only [↓reduceIte, WP.spec_ok]
       · simp only [↓reduceIte, WP.spec_ok]
@@ -1769,28 +1887,35 @@ private theorem validate_prefill_tiles_spec
             by_cases hkv16 : block_kv < 16#u32
             · simp only [hkv16, ↓reduceIte, WP.spec_ok]
             · simp only [hkv16, ↓reduceIte]
-              step as ⟨b1, hb1⟩
-              cases b1
+              step as ⟨b2, hb2⟩
+              cases b2
               · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
               · simp only [↓reduceIte]
-                have hkv_mod : block_kv.val % 16 = 0 := by simpa [core.num.U32.is_multiple_of] using hb1
+                have hkv_mod : block_kv.val % 16 = 0 := by simpa [core.num.U32.is_multiple_of] using hb2
                 split
                 · simp only [WP.spec_ok]
                 · rename_i hkv_gt
-                  apply WP.spec_mono (hnon_bw_d 256#u32)
-                  intro r hr; cases r with
-                  | Err _ => trivial
-                  | Ok _ =>
-                    have h256 : (256#u32 : U32).val = 256 := by decide
-                    rw [h256] at hr
-                    refine ⟨by scalar_tac, by scalar_tac, hkv_mod, hr.1, hr.2.1, hr.2.2.1, hr.2.2.2.1, hr.2.2.2.2.1,
-                      hr.2.2.2.2.2, (fun h => nomatch h), fun _ => ⟨?_, (fun h => by cases h), ?_, (fun h => by cases h)⟩⟩
-                    · rcases hq_ok with ⟨h, _⟩ | ⟨h, hh, hb⟩ | ⟨_, hb, _⟩
-                      · exact Or.inl h
-                      · first | exact absurd hh (by decide) | exact Or.inr (Or.inl ⟨h, rfl, hb⟩)
-                      · exact absurd hb (by decide)
-                    intro hnhop
-                    first | (exact absurd rfl hnhop) | scalar_tac
+                  by_cases hd16 : head_dim < 16#u32
+                  · simp only [hd16, ↓reduceIte, WP.spec_ok]
+                  · simp only [hd16, ↓reduceIte]
+                    step as ⟨b3, hb3⟩
+                    cases b3
+                    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+                    · simp only [↓reduceIte]
+                      have hd_mod : head_dim.val % 16 = 0 := by simpa [core.num.U32.is_multiple_of] using hb3
+                      apply WP.spec_mono hv
+                      intro r hr; cases r with
+                      | Err _ => trivial
+                      | Ok _ =>
+                        obtain ⟨hv16, hvp, hvm⟩ := hr
+                        refine ⟨by scalar_tac, by scalar_tac, hkv_mod, by scalar_tac, fun h => absurd h (by decide), hd_mod,
+                          hv16, hvp, hvm, (fun h => nomatch h), fun _ => ⟨?_, (fun h => by cases h), ?_, (fun h => by cases h)⟩⟩
+                        · rcases hq_ok with ⟨h, _⟩ | ⟨h, hh, hb⟩ | ⟨_, hb, _⟩
+                          · exact Or.inl h
+                          · first | exact absurd hh (by decide) | exact Or.inr (Or.inl ⟨h, rfl, hb⟩)
+                          · exact absurd hb (by decide)
+                        intro hnhop
+                        first | (exact absurd rfl hnhop) | scalar_tac
           · simp only [↓reduceIte]
             -- A backward's tile is square: its keys are its rows of queries, 64 or 32 of them.
             cases hkvq : (block_kv != local_q)
@@ -1798,25 +1923,32 @@ private theorem validate_prefill_tiles_spec
               have hkv_eq : block_kv.val = local_q.val := by
                 have hne : ¬ (block_kv != local_q) = true := by simp [hkvq]
                 simpa [bne_iff_ne] using hne
-              apply WP.spec_mono (hnon_bw_d 256#u32)
-              intro r hr; cases r with
-              | Err _ => trivial
-              | Ok _ =>
-                have h256 : (256#u32 : U32).val = 256 := by decide
-                rw [h256] at hr
-                obtain ⟨hd16, hd256, hdm, hv16, hv256, hvm⟩ := hr
-                rcases hq_ok with ⟨h, hnw⟩ | ⟨_, _, hb⟩ | ⟨h, _, hh⟩
-                · refine ⟨by omega, by omega, by omega, hd16, hd256, hdm, hv16, hv256, hvm,
-                    (fun h => nomatch h), fun _ => ⟨Or.inl h, fun _ => hkv_eq, fun _ => by omega, fun _ hw => ?_⟩⟩
-                  have hw' := hwide.mpr hw
-                  rw [hnw rfl] at hw'
-                  cases hw'
-                · exact absurd hb (by decide)
-                · refine ⟨by omega, by omega, by omega, hd16, hd256, hdm, hv16, hv256, hvm,
-                    (fun h => nomatch h), fun _ => ⟨Or.inr (Or.inr ⟨h, rfl, ?_⟩), fun _ => hkv_eq, fun _ => by omega,
-                      fun _ _ => h⟩⟩
-                  intro hhop
-                  simp at hh hhop
+              by_cases hd256 : head_dim > 256#u32
+              · simp only [hd256, ↓reduceIte, WP.spec_ok]
+              · simp only [hd256, ↓reduceIte]
+                by_cases hd16 : head_dim < 16#u32
+                · simp only [hd16, ↓reduceIte, WP.spec_ok]
+                · simp only [hd16, ↓reduceIte]
+                  step as ⟨b2, hb2⟩
+                  cases b2
+                  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+                  · simp only [↓reduceIte]
+                    have hd_mod : head_dim.val % 16 = 0 := by simpa [core.num.U32.is_multiple_of] using hb2
+                    apply WP.spec_mono hv
+                    intro r hr; cases r with
+                    | Err _ => trivial
+                    | Ok _ =>
+                      obtain ⟨hv16, hvp, hvm⟩ := hr
+                      rcases hq_ok with ⟨h, hnw⟩ | ⟨_, _, hb⟩ | ⟨h, _, hh⟩
+                      · refine ⟨by omega, by omega, by omega, by scalar_tac, fun _ => by scalar_tac, hd_mod, hv16, hvp, hvm,
+                          (fun h => nomatch h), fun _ => ⟨Or.inl h, fun _ => hkv_eq, fun _ => by omega, fun _ hw => ?_⟩⟩
+                        first | exact Or.inr rfl | exact absurd (hnw rfl (hwide.mpr hw)) (by decide)
+                      · exact absurd hb (by decide)
+                      · refine ⟨by omega, by omega, by omega, by scalar_tac, fun _ => by scalar_tac, hd_mod, hv16, hvp, hvm,
+                          (fun h => nomatch h), fun _ => ⟨Or.inr (Or.inr ⟨h, rfl, ?_⟩), fun _ => hkv_eq, fun _ => by omega,
+                            fun _ _ => Or.inl h⟩⟩
+                        intro hhop
+                        simp at hh hhop
             · simp only [↓reduceIte, WP.spec_ok]
       · simp only [↓reduceIte, WP.spec_ok]
 
@@ -1852,13 +1984,13 @@ private theorem compute_prefill_smem_for_cfg_spec
     (cfg : codegen.attention.plan.PrefillTileConfig)
     (local_q local_kv local_dv pv_k : Std.U32)
     (hpvk : pv_k.val = prefillPvK cfg.family cfg.is_bwd cfg.dtype cfg.block_kv.val)
-    (hd_eq : local_dv.val = cfg.value_dim.val) :
+    (hd_eq : cfg.is_bwd = true → local_dv.val = cfg.value_dim.val) :
     codegen.attention.plan.compute_prefill_smem_for_cfg cfg local_q local_kv local_dv pv_k ⦃ r =>
       match r with
       | .Err _ => True
       | .Ok smem =>
         prefillSmemBytesMin cfg.family cfg.is_bwd cfg.dtype
-          local_q.val local_kv.val cfg.head_dim.val cfg.value_dim.val cfg.block_kv.val cfg.stages.val
+          local_q.val local_kv.val cfg.head_dim.val local_dv.val cfg.block_kv.val cfg.stages.val
           cfg.staged_key_bytes.val cfg.query_grads (ownsProbTile cfg.family cfg.block_kv.val cfg.head_dim.val cfg.value_dim.val cfg.key_grads cfg.keeps_probabilities) ≤ smem.val ⦄ := by
   unfold codegen.attention.plan.compute_prefill_smem_for_cfg
   simp only [lift, bind_ok]
@@ -1897,7 +2029,7 @@ private theorem compute_prefill_smem_for_cfg_spec
               cases o4 with
               | none => simp only [WP.spec_ok]
               | some v4 =>
-                rw [hv3, hd_eq, hpvk_f] at ho4
+                rw [hv3, hpvk_f] at ho4
                 dsimp only
                 cases ha_kv : U32.checked_add v2 v4 with
                 | none => simp only [WP.spec_ok]
@@ -1915,7 +2047,7 @@ private theorem compute_prefill_smem_for_cfg_spec
                     have hv6_eq : v6.val = alignUp1024 v5.val := alignUp1024_eq_of_bounds h6a h6b h6c
                     have hkv_eq :
                         v6.val = alignUp1024 (tileBytesNat cfg.dtype (local_kv.val * cfg.head_dim.val) +
-                                              tileBytesNat cfg.dtype (prefillPvK cfg.family false cfg.dtype cfg.block_kv.val * cfg.value_dim.val)) := by
+                                              tileBytesNat cfg.dtype (prefillPvK cfg.family false cfg.dtype cfg.block_kv.val * local_dv.val)) := by
                       rw [hv6_eq, hv5, ho2, ho4]
                     -- The sets of tiles, then each stage's area of the bytes its keys land in.
                     step as ⟨sets, hsets⟩
@@ -1952,7 +2084,7 @@ private theorem compute_prefill_smem_for_cfg_spec
                               have htiles :
                                   v8.val = keyTileSets cfg.family cfg.stages.val cfg.staged_key_bytes.val *
                                     alignUp1024 (tileBytesNat cfg.dtype (local_kv.val * cfg.head_dim.val) +
-                                      tileBytesNat cfg.dtype (prefillPvK cfg.family false cfg.dtype cfg.block_kv.val * cfg.value_dim.val)) := by
+                                      tileBytesNat cfg.dtype (prefillPvK cfg.family false cfg.dtype cfg.block_kv.val * local_dv.val)) := by
                                 rw [hv8, hkv_eq, hsets, Nat.mul_comm (alignUp1024 _)]
                               have hstaged :
                                   vt.val = codeAreas cfg.family cfg.stages.val * alignUp1024 (local_kv.val * cfg.staged_key_bytes.val) := by
@@ -1997,6 +2129,7 @@ private theorem compute_prefill_smem_for_cfg_spec
                                         simp only [Bool.false_eq_true, ↓reduceIte]
                                         omega
       · simp only [↓reduceIte]
+        rw [hd_eq hisbwd]
         have hpvk_eq : pv_k.val = cfg.block_kv.val := by
           rw [hisbwd] at hpvk
           cases hfc : cfg.family <;> simp [prefillPvK, hfc] at hpvk <;> exact hpvk
@@ -2124,7 +2257,9 @@ private theorem derive_prefill_resources_spec
       | .Err _ => True
       | .Ok res =>
         prefillSmemBytesMin cfg.family cfg.is_bwd cfg.dtype
-          cfg.block_q.val cfg.block_kv.val cfg.head_dim.val cfg.value_dim.val cfg.block_kv.val cfg.stages.val
+          cfg.block_q.val cfg.block_kv.val cfg.head_dim.val
+          (prefillLocalDv cfg.family cfg.is_bwd cfg.values_in_key cfg.dtype cfg.staged_key_bytes.val cfg.block_kv.val
+            cfg.value_dim.val) cfg.block_kv.val cfg.stages.val
           cfg.staged_key_bytes.val cfg.query_grads (ownsProbTile cfg.family cfg.block_kv.val cfg.head_dim.val cfg.value_dim.val cfg.key_grads cfg.keeps_probabilities) ≤ res.smem_bytes.val ∧
         128 ≤ res.threads_per_block.val ∧ res.threads_per_block.val ≤ 384 ∧
         res.tmem_columns.val ≤ 512 ∧
@@ -2134,7 +2269,7 @@ private theorem derive_prefill_resources_spec
             prefillBwdCols cfg.block_kv.val cfg.head_dim.val cfg.value_dim.val cfg.key_grads cfg.query_grads ≤ res.tmem_columns.val) ∧
           (cfg.is_bwd = false →
             prefillTmemNeed cfg.one_tile (prefillPCols cfg.dtype cfg.block_kv.val) cfg.block_q.val cfg.block_kv.val
-              cfg.value_dim.val cfg.stages.val ≤ res.tmem_columns.val)) ⦄ := by
+              (valuePart false cfg.value_dim.val) cfg.stages.val ≤ res.tmem_columns.val)) ⦄ := by
   unfold codegen.attention.plan.derive_prefill_resources
   have hne1 : (cfg.cta_div != 1#u32) = false := by rw [hdiv1]; decide
   simp only [hne1, Bool.false_eq_true, ↓reduceIte]
@@ -2157,10 +2292,9 @@ private theorem derive_prefill_resources_spec
         have hdiv_val : cfg.cta_div.val = 1 := by rw [hdiv1]; rfl
         step as ⟨local_q, hlq⟩
         step as ⟨local_kv, hlkv⟩
-        step as ⟨local_dv, hld⟩
+        step as ⟨part, hpart⟩
         have hlq_eq : local_q.val = cfg.block_q.val := by rw [hlq, hdiv_val, Nat.div_one]
         have hlkv_eq : local_kv.val = cfg.block_kv.val := by rw [hlkv, hdiv_val, Nat.div_one]
-        have hld_eq : local_dv.val = cfg.value_dim.val := by rw [hld, hdiv_val, Nat.div_one]
         have hfam :
             (match cfg.family with
              | .AmpereAdaMmaSync => ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync, false)
@@ -2188,15 +2322,49 @@ private theorem derive_prefill_resources_spec
             rw [hnif, hr]
             unfold prefillPvK
             cases hfc : cfg.family <;> cases hbdc : is_blackwell_dc <;> simp_all
+          -- The value columns each stage holds: none where a forward reads them from its keys' tile, else its part.
+          have hpvk' : pv_k.val = prefillPvK cfg.family cfg.is_bwd cfg.dtype cfg.block_kv.val := by
+            rw [← hnif]; exact hpvk
+          step as ⟨o, ho⟩
+          cases o
+          · simp only [WP.spec_ok]
+          rename_i tpb
+          dsimp only at ho ⊢
+          step as ⟨o1, ho1⟩
+          cases o1
+          · simp only [WP.spec_ok]
+          rename_i tvb
+          dsimp only at ho1 ⊢
+          step as ⟨shares, hshares⟩
+          have hldv : (if shares = true then ok 0#u32 else part / cfg.cta_div) ⦃ d =>
+              d.val = prefillLocalDv cfg.family cfg.is_bwd cfg.values_in_key cfg.dtype cfg.staged_key_bytes.val
+                cfg.block_kv.val cfg.value_dim.val ∧ (cfg.is_bwd = true → d.val = cfg.value_dim.val) ⦄ := by
+            have hsh : shares = valuesShareKeys cfg.is_bwd cfg.values_in_key cfg.staged_key_bytes.val 1 cfg.block_kv.val
+                (prefillPvK cfg.family cfg.is_bwd cfg.dtype cfg.block_kv.val)
+                (tileBytesNat cfg.dtype (valuePart cfg.is_bwd cfg.value_dim.val)) (tileBytesNat cfg.dtype cfg.value_dim.val) := by
+              rw [hshares, hdiv_val, hpvk', ho, ho1, hpart]
+            have hbwd_no : cfg.is_bwd = true → shares = false := by
+              intro hb; rw [hsh, hb]; simp [valuesShareKeys]
+            unfold prefillLocalDv
+            rw [← hsh]
+            cases shares
+            · simp only [Bool.false_eq_true, ↓reduceIte]
+              step as ⟨d, hd⟩
+              rw [hd, hdiv_val, Nat.div_one, hpart]
+              exact ⟨rfl, fun hb => by rw [hb, valuePart_bwd]⟩
+            · simp only [↓reduceIte, WP.spec_ok]
+              exact ⟨by decide, fun hb => absurd (hbwd_no hb) (by decide)⟩
+          apply WP.spec_bind hldv
+          rintro local_dv ⟨hld, hld_bwd⟩
           apply WP.spec_bind
-            (compute_prefill_smem_for_cfg_spec { cfg with family := nif } local_q local_kv local_dv pv_k hpvk hld_eq)
+            (compute_prefill_smem_for_cfg_spec { cfg with family := nif } local_q local_kv local_dv pv_k hpvk hld_bwd)
           intro r1 hr1
           cases r1 with
           | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
           | Ok smem =>
             simp only [attn_try_branch_ok, bind_ok]
             dsimp only at hr1
-            rw [hnif, hlq_eq, hlkv_eq] at hr1
+            rw [hnif, hlq_eq, hlkv_eq, hld] at hr1
             have hbits : codegen.ir.MmaDType.element_bits cfg.dtype ⦃ b => b.val = mmaElemBits cfg.dtype ⦄ := by
               generalize cfg.dtype = dt
               cases dt <;> simp [codegen.ir.MmaDType.element_bits, mmaElemBits]
@@ -2219,19 +2387,22 @@ private theorem derive_prefill_resources_spec
             | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
             | Ok tmem =>
               simp only [attn_try_branch_ok, bind_ok]
-              rw [hnif, hlq_eq] at hr2
+              rw [hnif, hlq_eq, hpart] at hr2
               have htm : cfg.family = .BlackwellTcgen05Tmem →
                   32 ≤ tmem.val ∧
                   (cfg.is_bwd = true →
                     prefillBwdCols cfg.block_kv.val cfg.head_dim.val cfg.value_dim.val cfg.key_grads cfg.query_grads ≤ tmem.val) ∧
                   (cfg.is_bwd = false →
                     prefillTmemNeed cfg.one_tile (prefillPCols cfg.dtype cfg.block_kv.val) cfg.block_q.val
-                      cfg.block_kv.val cfg.value_dim.val cfg.stages.val ≤ tmem.val) := by
+                      cfg.block_kv.val (valuePart false cfg.value_dim.val) cfg.stages.val ≤ tmem.val) := by
                 intro hbw
                 obtain ⟨h32c, hb, hf⟩ := hr2.2.2 hbw
-                refine ⟨h32c, hb, fun hfw => ?_⟩
-                rw [← hpc hbw hfw]
-                exact hf hfw
+                refine ⟨h32c, fun hbt => ?_, fun hfw => ?_⟩
+                · have hcols := hb hbt
+                  rwa [hbt, valuePart_bwd] at hcols
+                · rw [← hpc hbw hfw]
+                  have hneed := hf hfw
+                  rwa [hfw] at hneed
               -- Every family's thread count lies in `128..=384`: a backward's 128, or 256 with two or four column groups.
               step as ⟨wide, _⟩
               split
@@ -2370,13 +2541,13 @@ private theorem makes_take_spec (is_bwd : Bool) (makes : codegen.attention.plan.
 private theorem try_prefill_candidate_spec
     (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool)
     (dtype : codegen.ir.MmaDType) (mask : codegen.attention.AttentionMask)
-    (block_q block_kv head_dim value_dim stages : Std.U32) (keeps : Bool) (staged : Std.U32)
+    (block_q block_kv head_dim value_dim stages : Std.U32) (keeps : Bool) (staged : Std.U32) (values_in_key : Bool)
     (makes : codegen.attention.plan.BackwardMakes) :
     codegen.attention.plan.try_prefill_candidate facts is_bwd dtype mask block_q block_kv head_dim value_dim stages
-      keeps staged makes ⦃ r =>
+      keeps staged values_in_key makes ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok res => PrefillCandOk facts is_bwd dtype mask keeps staged.val makes block_q block_kv head_dim value_dim stages res ⦄ := by
+      | .Ok res => PrefillCandOk facts is_bwd dtype mask keeps staged.val values_in_key makes block_q block_kv head_dim value_dim stages res ⦄ := by
   unfold codegen.attention.plan.try_prefill_candidate
   step as ⟨rv, hrv⟩
   cases rv with
@@ -2387,7 +2558,8 @@ private theorem try_prefill_candidate_spec
     have hchecks : ∀ (res : codegen.attention.plan.PrefillResources),
         (if deltaOfOutput is_bwd makes then outputDeltaSmem dtype block_q.val block_kv.val value_dim.val ≤ res.smem_bytes.val
          else
-          prefillSmemBytesMin facts.family is_bwd dtype block_q.val block_kv.val head_dim.val value_dim.val block_kv.val
+          prefillSmemBytesMin facts.family is_bwd dtype block_q.val block_kv.val head_dim.val
+            (prefillLocalDv facts.family is_bwd values_in_key dtype staged.val block_kv.val value_dim.val) block_kv.val
             stages.val staged.val (!is_bwd || makes.query_grads)
             (ownsProbTile facts.family block_kv.val head_dim.val value_dim.val (!is_bwd || makes.key_grads) keeps) ≤ res.smem_bytes.val) →
         128 ≤ res.threads_per_block.val → res.threads_per_block.val ≤ 384 → res.tmem_columns.val ≤ 512 →
@@ -2398,7 +2570,7 @@ private theorem try_prefill_candidate_spec
             else prefillBwdCols block_kv.val head_dim.val value_dim.val makes.key_grads makes.query_grads ≤ res.tmem_columns.val) ∧
           (is_bwd = false →
             prefillTmemNeed (walksOneTile is_bwd mask block_q.val block_kv.val) (prefillPCols dtype block_kv.val) block_q.val
-              block_kv.val value_dim.val stages.val ≤ res.tmem_columns.val)) →
+              block_kv.val (valuePart false value_dim.val) stages.val ≤ res.tmem_columns.val)) →
         (if res.smem_bytes > facts.max_smem_bytes then
             ok (core.result.Result.Err codegen.attention.plan.AttentionPlanError.SmemBudgetExceeded)
           else if res.tmem_columns > facts.max_tmem_columns then
@@ -2408,7 +2580,7 @@ private theorem try_prefill_candidate_spec
           else ok (core.result.Result.Ok res)) ⦃ r =>
           match r with
           | .Err _ => True
-          | .Ok res => PrefillCandOk facts is_bwd dtype mask keeps staged.val makes block_q block_kv head_dim value_dim stages res ⦄ := by
+          | .Ok res => PrefillCandOk facts is_bwd dtype mask keeps staged.val values_in_key makes block_q block_kv head_dim value_dim stages res ⦄ := by
       intro res hsm h128 h384 h512 hbw
       by_cases hsmx : res.smem_bytes > facts.max_smem_bytes
       · simp only [hsmx, ↓reduceIte, WP.spec_ok]
@@ -2430,7 +2602,7 @@ private theorem try_prefill_candidate_spec
         apply WP.spec_bind
           (derive_prefill_resources_spec
             { family := facts.family, is_bwd := false, dtype, block_q, block_kv, head_dim, value_dim, stages, cta_div := 1#u32,
-              one_tile, key_grads := true, query_grads := true, keeps_probabilities := keeps, staged_key_bytes := staged } rfl)
+              one_tile, key_grads := true, query_grads := true, keeps_probabilities := keeps, staged_key_bytes := staged, values_in_key } rfl)
         intro rr hrr
         cases rr with
         | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
@@ -2446,7 +2618,7 @@ private theorem try_prefill_candidate_spec
           (derive_prefill_resources_spec
             { family := facts.family, is_bwd := true, dtype, block_q, block_kv, head_dim, value_dim, stages, cta_div := 1#u32,
               one_tile, key_grads := makes.key_grads, query_grads := makes.query_grads, keeps_probabilities := keeps,
-              staged_key_bytes := staged } rfl)
+              staged_key_bytes := staged, values_in_key } rfl)
         intro rr hrr
         cases rr with
         | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
@@ -2483,7 +2655,7 @@ private theorem pick_prefill_kv_spec
     codegen.attention.plan.pick_prefill_kv req facts is_bwd block_q stages ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok p => PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.makes block_q p.1 req.head_dim req.value_dim stages p.2 ⦄ := by
+      | .Ok p => PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes block_q p.1 req.head_dim req.value_dim stages p.2 ⦄ := by
   unfold codegen.attention.plan.pick_prefill_kv
   by_cases hreq : req.requested_block_kv > 0#u32
   · simp only [hreq, ↓reduceIte]
@@ -2527,7 +2699,7 @@ private theorem pick_prefill_rows_spec
     codegen.attention.plan.pick_prefill_rows req facts rows stages ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok t => PrefillCandOk facts false req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.makes t.1 t.2.1 req.head_dim req.value_dim stages t.2.2 ⦄ := by
+      | .Ok t => PrefillCandOk facts false req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes t.1 t.2.1 req.head_dim req.value_dim stages t.2.2 ⦄ := by
   unfold codegen.attention.plan.pick_prefill_rows
   step as ⟨r, hr⟩
   cases r with
@@ -2552,7 +2724,7 @@ private theorem pick_prefill_for_stages_spec
     codegen.attention.plan.pick_prefill_for_stages req facts is_bwd rows stages ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok t => PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.makes t.1 t.2.1 req.head_dim req.value_dim stages t.2.2 ⦄ := by
+      | .Ok t => PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes t.1 t.2.1 req.head_dim req.value_dim stages t.2.2 ⦄ := by
   unfold codegen.attention.plan.pick_prefill_for_stages
   by_cases hrows : rows > 0#u32
   · simp only [hrows, ↓reduceIte]
@@ -2583,7 +2755,7 @@ private theorem pick_prefill_for_stages_spec
               (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual) ⦃ r =>
           match r with
           | .Err _ => True
-          | .Ok t => PrefillCandOk facts false req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.makes t.1 t.2.1 req.head_dim req.value_dim stages t.2.2 ⦄ := by
+          | .Ok t => PrefillCandOk facts false req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes t.1 t.2.1 req.head_dim req.value_dim stages t.2.2 ⦄ := by
       step as ⟨r, hr⟩
       cases r with
       | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
@@ -2620,7 +2792,7 @@ private theorem check_prefill_caps_spec
         req.page_size.val = 0 ∧
         (is_bwd = true → req.makes.query_grads = false → mmaElemBits req.dtype ≠ 8) ∧
         (walksKeys is_bwd req.makes = false →
-          req.batch.val * req.num_q_heads.val ≤ 65535 ∧ req.seq_q.val ≤ 2147483647) ∧
+          req.batch.val * req.num_q_heads.val * valueParts is_bwd req.value_dim.val ≤ 65535 ∧ req.seq_q.val ≤ 2147483647) ∧
         (walksKeys is_bwd req.makes = true →
           req.batch.val * req.num_kv_heads.val ≤ 65535 ∧ req.seq_kv.val ≤ 2147483647) ⦄ := by
   unfold codegen.attention.plan.check_prefill_caps
@@ -2660,16 +2832,22 @@ private theorem check_prefill_caps_spec
         have h2 : (UScalar.cast .U64 grid_y_heads).val ≤ U32.max := by scalar_tac
         rw [U32.max_eq, U64.max_eq] at *
         have := Nat.mul_le_mul h1 h2; omega
+      step as ⟨heads_rows, hheads_rows⟩
+      -- A forward's parts of the value head are CTAs of their own beside its rows and heads, saturating past `u64`.
+      step as ⟨parts, hparts⟩
       step as ⟨grid_y, hgrid_y⟩
       by_cases hgt : grid_y > UScalar.cast .U64 codegen.attention.plan.CUDA_MAX_GRID_YZ
       · simp only [hgt, ↓reduceIte, WP.spec_ok]
       · simp only [hgt, ↓reduceIte]
-        have hgy_le : req.batch.val * grid_y_heads.val ≤ 65535 := by
+        have hgy_le : req.batch.val * grid_y_heads.val * parts.val ≤ 65535 := by
           have h1 : (UScalar.cast .U64 req.batch).val = req.batch.val := by scalar_tac
           have h2 : (UScalar.cast .U64 grid_y_heads).val = grid_y_heads.val := by scalar_tac
+          have hp : (UScalar.cast .U64 parts).val = parts.val := by scalar_tac
           have h3 : (UScalar.cast .U64 codegen.attention.plan.CUDA_MAX_GRID_YZ).val = codegen.attention.plan.CUDA_MAX_GRID_YZ.val := by scalar_tac
           have hle : grid_y.val ≤ (UScalar.cast .U64 codegen.attention.plan.CUDA_MAX_GRID_YZ).val := by scalar_tac
-          rw [hgrid_y, h1, h2] at hle; omega
+          have hm : grid_y.val = min U64.max (heads_rows.val * (UScalar.cast .U64 parts).val) := hgrid_y
+          rw [hheads_rows, h1, h2, hp, U64.max_eq] at hm
+          omega
         have hseq :
             (if walks = true then ok req.seq_kv else ok req.seq_q) ⦃ s =>
               s = (if walks = true then req.seq_kv else req.seq_q) ⦄ := by
@@ -2687,13 +2865,15 @@ private theorem check_prefill_caps_spec
             rw [← hwalks] at hf
             rw [hf] at hgy_eq hseq_eq
             simp only [Bool.false_eq_true, ↓reduceIte] at hgy_eq hseq_eq
-            rw [hgy_eq] at hgy_le; rw [hseq_eq] at hs_le
+            rw [hgy_eq, hparts] at hgy_le; rw [hseq_eq] at hs_le
             exact ⟨hgy_le, hs_le⟩
           · intro ht
+            have hb : is_bwd = true := by revert ht; cases is_bwd <;> simp [walksKeys]
             rw [← hwalks] at ht
             rw [ht] at hgy_eq hseq_eq
             simp only [↓reduceIte] at hgy_eq hseq_eq
-            rw [hgy_eq] at hgy_le; rw [hseq_eq] at hs_le
+            have hp1 : parts.val = 1 := by rw [hparts, hb]; simp [valueParts]
+            rw [hgy_eq, hp1, Nat.mul_one] at hgy_le; rw [hseq_eq] at hs_le
             exact ⟨hgy_le, hs_le⟩
 
 @[step]
@@ -3827,7 +4007,7 @@ private theorem pick_prefill_staged_spec
       match r with
       | .Err _ => True
       | .Ok t => 1 ≤ t.1.val ∧ (deltaOfOutput is_bwd req.makes = true → t.1.val = 1) ∧
-          PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.makes t.2.1 t.2.2.1 req.head_dim req.value_dim t.1 t.2.2.2 ⦄ := by
+          PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes t.2.1 t.2.2.1 req.head_dim req.value_dim t.1 t.2.2.2 ⦄ := by
   unfold codegen.attention.plan.pick_prefill_staged
   -- A delta of the output has no ring: one stage, which the loop never lowers.
   step as ⟨ringless, hring⟩
@@ -3884,7 +4064,7 @@ private theorem pick_prefill_spec
       match r with
       | .Err _ => True
       | .Ok t => 1 ≤ t.1.val ∧ (deltaOfOutput is_bwd req.makes = true → t.1.val = 1) ∧
-          PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.makes t.2.1 t.2.2.1 req.head_dim req.value_dim t.1 t.2.2.2 ⦄ := by
+          PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes t.2.1 t.2.2.1 req.head_dim req.value_dim t.1 t.2.2.2 ⦄ := by
   unfold codegen.attention.plan.pick_prefill
   by_cases hreq : req.requested_block_q > 0#u32
   · simp only [hreq, ↓reduceIte]
@@ -3964,7 +4144,7 @@ private theorem pick_decode_key_tile_spec
       match r with
       | .Err _ => True
       | .Ok t => 1 ≤ t.1.val ∧
-          PrefillCandOk facts false tile_req.dtype tile_req.mask tile_req.keeps_probabilities tile_req.staged_key_bytes.val tile_req.makes t.2.1 t.2.2.1
+          PrefillCandOk facts false tile_req.dtype tile_req.mask tile_req.keeps_probabilities tile_req.staged_key_bytes.val tile_req.values_in_key tile_req.makes t.2.1 t.2.2.1
             tile_req.head_dim tile_req.value_dim t.1 t.2.2.2 ⦄ := by
   unfold codegen.attention.plan.pick_decode_key_tile
   split
@@ -3990,7 +4170,7 @@ private theorem pick_decode_key_tile_spec
       match found with
       | .Err _ => True
       | .Ok t => 1 ≤ t.1.val ∧
-          PrefillCandOk facts false tile_req.dtype tile_req.mask tile_req.keeps_probabilities tile_req.staged_key_bytes.val tile_req.makes t.2.1 t.2.2.1
+          PrefillCandOk facts false tile_req.dtype tile_req.mask tile_req.keeps_probabilities tile_req.staged_key_bytes.val tile_req.values_in_key tile_req.makes t.2.1 t.2.2.1
             tile_req.head_dim tile_req.value_dim t.1 t.2.2.2)
     · unfold codegen.attention.plan.pick_decode_key_tile_loop
       apply loop.spec_decr_nat
@@ -3999,7 +4179,7 @@ private theorem pick_decode_key_tile_spec
         (fun s => match s.1 with
           | .Err _ => True
           | .Ok t => 1 ≤ t.1.val ∧
-              PrefillCandOk facts false tile_req.dtype tile_req.mask tile_req.keeps_probabilities tile_req.staged_key_bytes.val tile_req.makes t.2.1 t.2.2.1
+              PrefillCandOk facts false tile_req.dtype tile_req.mask tile_req.keeps_probabilities tile_req.staged_key_bytes.val tile_req.values_in_key tile_req.makes t.2.1 t.2.2.1
                 tile_req.head_dim tile_req.value_dim t.1 t.2.2.2)
       · rintro ⟨found, bkv⟩ hinv
         unfold codegen.attention.plan.pick_decode_key_tile_loop.body
@@ -4012,7 +4192,7 @@ private theorem pick_decode_key_tile_spec
             match f with
             | .Err _ => True
             | .Ok t => 1 ≤ t.1.val ∧
-                PrefillCandOk facts false tile_req.dtype tile_req.mask tile_req.keeps_probabilities tile_req.staged_key_bytes.val tile_req.makes t.2.1 t.2.2.1
+                PrefillCandOk facts false tile_req.dtype tile_req.mask tile_req.keeps_probabilities tile_req.staged_key_bytes.val tile_req.values_in_key tile_req.makes t.2.1 t.2.2.1
                   tile_req.head_dim tile_req.value_dim t.1 t.2.2.2)
           · split
             · apply WP.spec_mono (pick_prefill_spec _ facts false)
@@ -4302,21 +4482,33 @@ private theorem plan_decode_forward_spec
           intro k hk
           exact ⟨hk.1, fun hd => absurd (hdirect.mpr hd) hnd, fun _ hpos => absurd hpos (by scalar_tac)⟩
     intro kv_splits ⟨hk1, hk_dir, hk_req⟩
+    -- Each part of the value head (`value_parts`) is a CTA of its own beside the heads of every split.
+    step as ⟨parts, hparts⟩
     step as ⟨i11, hi11⟩
+    step as ⟨i13, hi13⟩
     split
     · exact (WP.spec_ok _).mpr trivial
     rename_i hfit
-    have hhk : heads.val * kv_splits.val ≤ 65535 := by
+    have hhkp : heads.val * kv_splits.val * parts.val ≤ 65535 := by
       have hyz : codegen.attention.plan.CUDA_MAX_GRID_YZ.val = 65535 := by
         simp [codegen.attention.plan.CUDA_MAX_GRID_YZ]
-      have hle : i11.val ≤ 65535 := by
-        have : i11.val ≤ (UScalar.cast .U64 codegen.attention.plan.CUDA_MAX_GRID_YZ).val := by scalar_tac
+      have hle : i13.val ≤ 65535 := by
+        have : i13.val ≤ (UScalar.cast .U64 codegen.attention.plan.CUDA_MAX_GRID_YZ).val := by scalar_tac
         have hc : (UScalar.cast .U64 codegen.attention.plan.CUDA_MAX_GRID_YZ).val = 65535 := by
           rw [U32.cast_U64_val_eq, hyz]
         omega
       have hm : i11.val = min U64.max ((UScalar.cast .U64 heads).val * (UScalar.cast .U64 kv_splits).val) := hi11
+      have hm13 : i13.val = min U64.max (i11.val * (UScalar.cast .U64 parts).val) := hi13
       rw [U32.cast_U64_val_eq, U32.cast_U64_val_eq, U64.max_eq] at hm
+      rw [U32.cast_U64_val_eq, U64.max_eq] at hm13
+      have hfit_hk : heads.val * kv_splits.val ≤ 4294967295 * 4294967295 :=
+        Nat.mul_le_mul (by scalar_tac) (by scalar_tac)
+      have hi11v : i11.val = heads.val * kv_splits.val := by omega
+      rw [hi11v] at hm13
       omega
+    have hp_pos : 0 < parts.val := by rw [hparts]; exact valueParts_pos false req.value_dim.val
+    have hhk : heads.val * kv_splits.val ≤ 65535 :=
+      Nat.le_trans (Nat.le_mul_of_pos_right (heads.val * kv_splits.val) hp_pos) hhkp
     have hk_le : kv_splits.val ≤ 65535 := by
       have := Nat.le_mul_of_pos_left kv_splits.val hheads_pos
       omega
@@ -4332,7 +4524,7 @@ private theorem plan_decode_forward_spec
       fun _ => ⟨rfl, fun h => (by cases h)⟩, hpdl_ok,
       fun _ h => (by cases h), fun h => False.elim (hnot_dm h),
       fun hd => ⟨hk_dir hd, fun h => (by cases h)⟩,
-      fun _ _ => ⟨hdoc_f, hp1, hbatch_le, ⟨res, hcand, rfl, rfl, rfl⟩, by rw [← hheads]; exact hhk⟩,
+      fun _ _ => ⟨hdoc_f, hp1, hbatch_le, ⟨res, hcand, rfl, rfl, rfl⟩, by rw [← hheads, ← hparts]; exact hhkp⟩,
       fun h => False.elim (hnot_qf h), fun h => False.elim (hnot_qb h),
       fun h => False.elim (hnot_pf h), fun h => False.elim (hnot_pb h)⟩
 
@@ -4370,7 +4562,7 @@ private theorem plan_attention_prefill_spec
     have hnot_qb : req.kind ≠ .QsaBackward := by rcases hkind with h | h <;> simp [h]
     have hmk : ∀ (st bq bkv : U32) (res : codegen.attention.plan.PrefillResources),
         1 ≤ st.val → (deltaOfOutput is_bwd req.makes = true → st.val = 1) →
-        PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.makes bq bkv req.head_dim req.value_dim st res →
+        PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes bq bkv req.head_dim req.value_dim st res →
         (do
           let swizzle ← codegen.gemm.plan.derive_gemm_swizzle facts.family req.dtype req.head_dim
           ok (core.result.Result.Ok (E := codegen.attention.plan.AttentionPlanError)
@@ -4408,7 +4600,7 @@ private theorem plan_attention_prefill_spec
           | false => rfl
           | true => have := hisbwd_iff.mp h; rw [hpf] at this; cases this
         obtain ⟨hg1, hg2⟩ := hgf (by simp [walksKeys, hf])
-        rw [hf] at htiles hsm_min
+        rw [hf] at htiles hsm_min hg1
         refine ⟨hpg0, hg1, hg2, htiles, by simpa [deltaOfOutput] using hsm_min, fun hbw => ?_⟩
         obtain ⟨hc32, _, hcf⟩ := htm_bw hbw
         exact ⟨hc32, by simpa [hf] using hcf hf⟩
@@ -4420,8 +4612,11 @@ private theorem plan_attention_prefill_spec
           · simp only [Bool.false_eq_true, ↓reduceIte]
             exact hgb (by simp [walksKeys, ht, hd])
           · simp only [↓reduceIte]
-            exact hgf (by simp [walksKeys, ht, hd])
-        rw [ht] at htiles hsm_min hst_one
+            have hq := hgf (by simp [walksKeys, ht, hd])
+            rw [ht] at hq
+            simpa [valueParts] using hq
+        rw [ht, prefillLocalDv_bwd] at hsm_min
+        rw [ht] at htiles hst_one
         refine ⟨hpg0, fun hq => hdt ht hq, hgrid, hst_one, htiles, by simpa using hsm_min, fun hbw => ?_⟩
         obtain ⟨hc32, hcb, _⟩ := htm_bw hbw
         exact ⟨hc32, by simpa [ht] using hcb ht⟩
