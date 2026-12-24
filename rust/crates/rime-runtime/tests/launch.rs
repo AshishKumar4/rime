@@ -1642,7 +1642,9 @@ fn a_launch_its_abi_forbids_is_refused_before_the_driver_sees_it() {
 
     driver.set_capability(10, 0);
     // SAFETY: rime-ptx emitted the PTX and its ABI together.
-    let elsewhere = unsafe { Kernel::load_ptx(&gpu, &emitted) };
+    let elsewhere = unsafe {
+        Kernel::load_ptx(&gpu, &emitted.ptx_text, &emitted.symbol, &emitted.formal_abi, emitted.module.target_sm)
+    };
     assert!(matches!(
         elsewhere,
         Err(RuntimeError::Target {

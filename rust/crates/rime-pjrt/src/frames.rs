@@ -11,7 +11,8 @@ use rime_xla::loops::{Loops, Sort};
 
 use crate::Error;
 use crate::exchange::{Exchange, Kind, reduced_as, together};
-use crate::kernel::{Found, Kernel};
+use crate::compile::Target;
+use crate::kernel::{Found, Kernel, Kernels};
 use crate::flat::{constants, definition, turns};
 use crate::number::{Element, Number};
 use crate::partition::Local;
@@ -101,7 +102,7 @@ pub enum Constant {
 /// and `refused` what cannot be done over several devices.
 pub(crate) fn frames(
     local: &mut Local,
-    device: Option<&rime_xla::wire::DeviceTarget>,
+    target: &Target,
     without: &mut BTreeSet<String>,
     declined: &mut BTreeSet<String>,
     refused: &mut BTreeSet<String>,
@@ -109,7 +110,9 @@ pub(crate) fn frames(
     let Local { program, inputs, shared, .. } = local;
     let (main, fixed) = (program.main().body, constants(program));
     let refused = &mut *refused;
-    let mut writer = Writer { program: &mut *program, device, without, declined, refused, same: HashMap::new(), fixed, shared };
+    let (device, kernels) = (target.device.as_ref(), &target.kernels);
+    let mut writer =
+        Writer { program: &mut *program, device, kernels, without, declined, refused, same: HashMap::new(), fixed, shared };
     let frame = writer.frame(main)?;
     crate::alike::check(program, &frame, inputs, refused);
     Ok(frame)
@@ -118,6 +121,7 @@ pub(crate) fn frames(
 struct Writer<'p> {
     program: &'p mut Program,
     device: Option<&'p rime_xla::wire::DeviceTarget>,
+    kernels: &'p Kernels,
     without: &'p mut BTreeSet<String>,
     declined: &'p mut BTreeSet<String>,
     refused: &'p mut BTreeSet<String>,
@@ -160,10 +164,10 @@ impl Writer<'_> {
             let captured = self.named(&node.captures);
             node.operands = self.named(&node.operands);
             if let Some(device) = self.device {
-                match Kernel::for_node(self.program, &node, device)? {
+                match Kernel::for_node(self.program, &node, device, self.kernels)? {
                     Found::Kernel(kernel) => {
                         let Node { operands: reads, results: writes, .. } = node;
-                        work.push(Work { reads, writes, doing: Doing::Kernel(Arc::from(kernel)) });
+                        work.push(Work { reads, writes, doing: Doing::Kernel(kernel) });
                         continue;
                     }
                     // A composite of Rime's own that its kernels decline is refused, with why, and not computed by its

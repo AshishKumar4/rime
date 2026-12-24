@@ -167,6 +167,13 @@ impl HookBuilder {
         self.building()?.output(a, dtype).map_err(hook_err)
     }
 
+    /// `a` summed over each run of `span` columns of a row as the program's next output, in FP32 at `[col / span,
+    /// row]` (`hooks::Output::summed`).
+    fn output_summed(&mut self, a: usize, span: u16) -> PyResult<()> {
+        let a = self.value(a)?;
+        self.building()?.output_summed(a, span).map_err(hook_err)
+    }
+
     /// The finished program's canonical text.
     fn finish(&mut self) -> PyResult<String> {
         let builder = self
