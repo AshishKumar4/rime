@@ -352,8 +352,11 @@ impl<'a> Hooks<'a> {
             return Ok(());
         };
         let tile = if req.epilogue.is_gated_packed() { tile_n / 2 } else { tile_n };
-        let whole_runs =
-            program.outputs().iter().filter_map(|output| output.summed).all(|span| tile.is_multiple_of(u32::from(span)));
+        let whole_runs = program
+            .outputs()
+            .iter()
+            .filter_map(|output| output.summed)
+            .all(|span| tile.is_multiple_of(u32::from(span)));
         if family != NvidiaIsaFamily::BlackwellTcgen05Tmem || !whole_runs {
             return Err(GemmPlanError::ProgramUnfit);
         }
@@ -748,31 +751,37 @@ fn summed(
         }
     }
     body.push(format!("@%hkq0 add.f32 {sum}, {sum}, {value};"));
-    match ends {
-        Some(true) => body.push("mov.pred %hkq1, %hkq0;".into()),
+    // Whether the column is its run's last inside the output (`%hkq1`, or the bounds' own where the layout
+    // says it is).
+    let stores = match ends {
+        Some(true) => "%hkq0",
         Some(false) => {
             body.push(format!("add.u32 %hkr1, {col}, 1;"));
-            body.push(format!("setp.eq.and.u32 %hkq1, %hkr1, {cols}, %hkq0;"));
+            body.push(format!("setp.eq.u32 %hkq1, %hkr1, {cols};"));
+            body.push("and.pred %hkq1, %hkq1, %hkq0;".into());
+            "%hkq1"
         }
         None => {
             body.push(format!("add.u32 %hkr1, {col}, 1;"));
             emit_run_place(body, "%hkr0", "%hkr1", span);
             body.push("setp.eq.u32 %hkq1, %hkr0, 0;".into());
-            body.push(format!("setp.eq.or.u32 %hkq1, %hkr1, {cols}, %hkq1;"));
+            body.push(format!("setp.eq.u32 %hkq2, %hkr1, {cols};"));
+            body.push("or.pred %hkq1, %hkq1, %hkq2;".into());
             body.push("and.pred %hkq1, %hkq1, %hkq0;".into());
+            "%hkq1"
         }
-    }
+    };
     if span.is_power_of_two() {
-        body.push(format!("@%hkq1 shr.u32 %hkr0, {col}, {};", span.trailing_zeros()));
+        body.push(format!("@{stores} shr.u32 %hkr0, {col}, {};", span.trailing_zeros()));
     } else {
-        body.push(format!("@%hkq1 div.u32 %hkr0, {col}, {span};"));
+        body.push(format!("@{stores} div.u32 %hkr0, {col}, {span};"));
     }
-    body.push(format!("@%hkq1 mul.wide.u32 %hkd1, %hkr0, {};", element.rows));
-    body.push(format!("@%hkq1 cvt.u64.u32 %hkd2, {};", element.stored));
-    body.push("@%hkq1 add.u64 %hkd1, %hkd1, %hkd2;".into());
-    body.push("@%hkq1 shl.b64 %hkd1, %hkd1, 2;".into());
-    body.push(format!("@%hkq1 add.u64 %hkd1, %hkd1, {base};"));
-    body.push(format!("@%hkq1 st.global.f32 [%hkd1], {sum};"));
+    body.push(format!("@{stores} mul.wide.u32 %hkd1, %hkr0, {};", element.rows));
+    body.push(format!("@{stores} cvt.u64.u32 %hkd2, {};", element.stored));
+    body.push(format!("@{stores} add.u64 %hkd1, %hkd1, %hkd2;"));
+    body.push(format!("@{stores} shl.b64 %hkd1, %hkd1, 2;"));
+    body.push(format!("@{stores} add.u64 %hkd1, %hkd1, {base};"));
+    body.push(format!("@{stores} st.global.f32 [%hkd1], {sum};"));
 }
 
 const fn gcd(a: u32, b: u32) -> u32 {
