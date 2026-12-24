@@ -2137,7 +2137,7 @@ mod tests {
             assert_eq!(work.dram_candidates, work.read_bytes, "{target_sm:?}");
             assert_eq!(work.write_bytes, heads * seq * (dim + 2) * 4, "{target_sm:?}");
             // Bound by its work, not by waiting on its plain loads (`floor::work_binds`).
-            let ctas = u64::from(seq.div_ceil(bq) as u32) * heads * u64::from(plan.cluster_ctas.max(1));
+            let ctas = seq.div_ceil(bq) * heads * u64::from(plan.cluster_ctas.max(1));
             let shape = crate::codegen::floor::LaunchShape {
                 ctas,
                 threads: generated.threads_per_block,
