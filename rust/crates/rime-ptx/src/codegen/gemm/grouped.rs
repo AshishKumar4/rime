@@ -49,7 +49,7 @@ use crate::codegen::gemm::plan::{
     gemm_n_minor_swizzle, gemm_row_stride_tma_aligned, gemm_tma_swizzle_legal, tgmm_gathers,
 };
 use crate::codegen::gemm::ring::{
-    Arrival, Fetched, WsRing, build_ws_tcgen05_gmm_kernel, build_ws_tcgen05_tgmm_kernel,
+    Arrival, Fetched, RawSlots, WsRing, build_ws_tcgen05_gmm_kernel, build_ws_tcgen05_tgmm_kernel,
     emit_pipelined_mma_sync_k_loop,
 };
 use crate::codegen::sync_check::Ring;
@@ -3428,7 +3428,7 @@ fn emit_tgmm_made_element(body: &mut Vec<String>, made_as: Dtype, made: &str) {
 }
 
 /// Emits cooperative on-the-fly transpose staging of `dY^T[tile_m, tile_k]` and `X^T[tile_n, tile_k]`
-/// into either core-matrix SMEM (`core_matrix_layout = true`, for Blackwell `tcgen05` & Hopper
+/// into the stage at `stage` (a register), either core-matrix SMEM (`core_matrix_layout = true`, for Blackwell `tcgen05` & Hopper
 /// `wgmma`) or flat row-major SMEM (`core_matrix_layout = false`, for Ampere/Ada/SM120 `ldmatrix`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_tgmm_transpose_stage(
@@ -3445,6 +3445,7 @@ pub(crate) fn emit_tgmm_transpose_stage(
     core_matrix_layout: bool,
     dy_base_reg: &str,
     x_base_reg: &str,
+    stage: &str,
 ) {
     let a_elems = tile_m * tile_k;
     let b_elems = tile_n * tile_k;
@@ -3530,7 +3531,7 @@ pub(crate) fn emit_tgmm_transpose_stage(
             body.push("add.u32 %r_dst, %r_dst, %r_tmp;".into());
             body.push("and.b32 %r_tmp, %r_soff, 15;".into());
             body.push("add.u32 %r_dst, %r_dst, %r_tmp;".into());
-            body.push("add.u32 %r_dst, %r_sbase, %r_dst;".into());
+            body.push(format!("add.u32 %r_dst, {stage}, %r_dst;"));
             if s_off > 0 {
                 body.push(format!("add.u32 %r_dst, %r_dst, {s_off};"));
             }
@@ -3539,7 +3540,7 @@ pub(crate) fn emit_tgmm_transpose_stage(
             if elem_bytes > 1 {
                 body.push(format!("mul.lo.u32 %r_soff, %r_soff, {elem_bytes};"));
             }
-            body.push(format!("add.u32 %r_dst, %r_sbase, {s_off};"));
+            body.push(format!("add.u32 %r_dst, {stage}, {s_off};"));
             body.push("add.u32 %r_dst, %r_dst, %r_soff;".into());
         }
         match elem_bytes {
@@ -3620,6 +3621,7 @@ impl TgmmLoads {
 
 /// A `tgmm` operand the staging threads copy as it lies into its MN-major atoms (`TgmmLoads::MnMajor`'s that TMA does
 /// not load), `emit_tgmm_mn_rows_copy`'s.
+#[derive(Clone, Copy)]
 pub(crate) struct MnCopy<'a> {
     /// Its rows' first byte (a `u64` register) and its columns a row (`%r_N`, `%r_K`).
     pub(crate) src: &'a str,
@@ -3966,8 +3968,12 @@ fn build_tgmm_blackwell(
     build_ws_tcgen05_tgmm_kernel(spec, plan, loads, kernel_name, params, hooks)
 }
 
-/// Hopper (`sm_90a`) split-K `tgmm`: its rows loaded by TMA MN-major (`loads`, `TgmmLoads::MnMajor`), each step's rows
-/// past its part zeroed by its threads, or copied through a cooperative core-matrix transpose; `wgmma.mma_async`.
+/// Hopper (`sm_90a`) split-K `tgmm`, warp-specialized over a ring of `plan.stages` stages: a producer warpgroup fills
+/// each stage of each tile's steps (lane 0 of its warp 0 has TMA load the operands whose rows TMA loads, `loads`'
+/// `TgmmLoads::MnMajor`, and warp 1 zeroes their rows past the step's part; its other warps, or all four where TMA loads
+/// neither, copy the others MN-major, or through a cooperative core-matrix transpose, `cp.async`'s arriving as they
+/// land), while `plan.warpgroups` consumer warpgroups, 64 of the tile's rows each, multiply it with `wgmma.mma_async`
+/// and store the tile. Every side walks the CTA's tiles alike, each tile's steps those of its part.
 fn build_tgmm_hopper(
     spec: GroupedGemmSpec,
     plan: GemmLaunchPlan,
@@ -3984,8 +3990,10 @@ fn build_tgmm_hopper(
     let tile_n = plan.tile_n;
     let tile_k = plan.tile_k;
     let a_bytes = req.dtype.checked_tile_bytes(tile_m * tile_k).unwrap_or(0);
+    let b_bytes = req.dtype.checked_tile_bytes(tile_n * tile_k).unwrap_or(0);
     let row_bytes = req.dtype.checked_tile_bytes(tile_k).unwrap_or(0);
     let stage_stride = plan.stage_stride_bytes;
+    let stages = plan.stages;
     let active_ctas = plan.active_ctas;
     let elem_bytes = match req.dtype {
         MmaDType::Tf32 => 4u32,
@@ -3993,6 +4001,10 @@ fn build_tgmm_hopper(
         _ => 1u32,
     };
     let out_eb = req.output_dtype.element_bytes();
+    let has_step_scales = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
+    let consumer_wgs = plan.warpgroups;
+    let consumer_threads = consumer_wgs * 128;
+    let (prod_dec_regs, cons_inc_regs) = hopper_setmaxnreg_budgets(1 + consumer_wgs, 1);
     let (lbo, sbo) = core_matrix_lbo_sbo(row_bytes, false);
     let desc_core = encode_smem_matrix_desc(0, lbo, sbo, 0, SwizzleMode::None);
     let wk = req.dtype.wgmma_k();
@@ -4013,10 +4025,31 @@ fn build_tgmm_hopper(
     let mn_atoms = mn_major.map(|(a, b)| {
         (stage_atom_bytes(req.dtype, a.swizzle, tile_m), stage_atom_bytes(req.dtype, b.swizzle, tile_n))
     });
-    let b_bytes = req.dtype.checked_tile_bytes(tile_n * tile_k).unwrap_or(0);
+    // A consumer warpgroup's 64 rows of A, MN-major atoms or core matrices alike: 64 rows of the step's `tile_k` on.
+    let cwg_a_stride_bytes = 64 * row_bytes;
+    let (a_tma, b_tma) = mn_major.map_or((false, false), |(a, b)| (a.tma, b.tma));
+    let tx_bytes = u32::from(a_tma) * a_bytes + u32::from(b_tma) * b_bytes;
+    let tma = tx_bytes > 0;
+    // The operands the producer's threads copy: MN-major ones TMA does not load, or both through the transpose.
+    let copied: Vec<(MnCopy<'_>, char)> = match mn_major {
+        Some((a, b)) => tgmm_mn_copies(req, (a, b), (tile_m, tile_n), a_bytes, gathers, ("%r_nbase", "%r_kbase"))
+            .into_iter()
+            .filter_map(|(rows, copy, tag)| (!rows.tma).then_some((copy, tag)))
+            .collect(),
+        None => Vec::new(),
+    };
+    let copies = !copied.is_empty() || mn_major.is_none();
+    // Where TMA loads an operand, lane 0 of warp 0 issues its loads onto a barrier of their own and warp 1 waits for
+    // them, zeroes their rows past the step's part and arrives on the stage's full barrier, every lane; the producer's
+    // other warps copy, each thread arriving twice (`Arrival::Copies`).
+    let copier_threads = if tma { 64 } else { 128 };
+    let full_arrivals = 32 * u32::from(tma) + 2 * copier_threads * u32::from(copies);
+    let full_bars = stage_stride * stages;
+    let empty_bars = full_bars + stages * 8;
+    let loaded_bars = empty_bars + stages * 8;
 
-    let mut body = Vec::with_capacity(420);
-    body.push("// Stage 4 Hopper WGMMA split-K grouped weight gradient (tgmm)".into());
+    let mut body = Vec::with_capacity(640);
+    body.push("// Stage 4 Hopper warp-specialized WGMMA split-K grouped weight gradient (tgmm)".into());
     if req.uses_pdl {
         body.push("griddepcontrol.wait;".into());
     }
@@ -4037,6 +4070,14 @@ fn build_tgmm_hopper(
     body.push("ld.param.u32 %r_K, [p_k];".into());
     body.push("ld.param.u32 %r_M_tok, [p_m_tok];".into());
     body.push("ld.param.u32 %r_M_src, [p_m_src];".into());
+    // Blockwise FP8 (`StepScales1x128`): each 128-row step's products summed apart, then added into `%f_s*` times
+    // its output rows' scales (`sfa[step][row]`) and columns' (`sfb[step][col]`), each group's rows whole steps.
+    if has_step_scales {
+        for name in ["sfa", "sfb"] {
+            body.push(format!("ld.param.u64 %rd_{name}, [p_{name}];"));
+            body.push(format!("cvta.to.global.u64 %rd_{name}, %rd_{name};"));
+        }
+    }
 
     body.push("mul.wide.u32 %rd_dw_stride, %r_N, %r_K;".into());
     if out_eb > 1 {
@@ -4054,250 +4095,255 @@ fn build_tgmm_hopper(
     body.push("mov.u32 %r_cx, %ctaid.x;".into());
     body.push("mov.u64 %rd_smem, smem_pool;".into());
     body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
-    if loads.tma() {
-        // A barrier each stage that its TMA loads complete, past the stages.
-        body.push(format!("add.u32 %r_tbar, %r_smem, {};", plan.stages * stage_stride));
-        body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
-        body.push("@!%p_t0 bra L_HBAR_DONE;".into());
-        for s in 0..plan.stages {
-            body.push(format!("mbarrier.init.shared::cta.b64 [%r_tbar + {}], 1;", s * 8));
+    body.push(format!("add.u32 %r_full_bars, %r_smem, {full_bars};"));
+    body.push(format!("add.u32 %r_empty_bars, %r_smem, {empty_bars};"));
+    body.push(format!("add.u32 %r_tmad_bars, %r_smem, {loaded_bars};"));
+    body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
+    body.push("@!%p_t0 bra L_MBAR_DONE;".into());
+    for s in 0..stages {
+        let off = s * 8;
+        body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars + {off}], {full_arrivals};"));
+        body.push(format!("mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {consumer_threads};"));
+        if tma {
+            body.push(format!("mbarrier.init.shared::cta.b64 [%r_tmad_bars + {off}], 1;"));
         }
-        body.push("L_HBAR_DONE:".into());
-        body.push("fence.proxy.async.shared::cta;".into());
-        body.push("bar.sync 0;".into());
-        body.push("mov.u32 %r_hpar, 0;".into());
     }
+    body.push("L_MBAR_DONE:".into());
+    body.push("fence.proxy.async.shared::cta;".into());
+    body.push("bar.sync 0;".into());
 
-    // Blockwise FP8 (`StepScales1x128`): each 128-row step's products summed apart, then added into `%f_s*` times
-    // its output rows' scales (`sfa[step][row]`) and columns' (`sfb[step][col]`), each group's rows whole steps.
-    let has_step_scales = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
-    if has_step_scales {
-        for name in ["sfa", "sfb"] {
-            body.push(format!("ld.param.u64 %rd_{name}, [p_{name}];"));
-            body.push(format!("cvta.to.global.u64 %rd_{name}, %rd_{name};"));
-        }
+    // Each side's walk of the CTA's tiles: a tile's group, split, rows and columns, and its steps, those of its part
+    // (`%r_kt`, none where the part is empty), which `steps` walks and leaves to `L_<p>T_NEXT`; past the last, `done`.
+    let walk = |body: &mut Vec<String>, p: &str, done: &str, steps: &mut dyn FnMut(&mut Vec<String>)| {
+        body.push("mov.u32 %r_tile_idx, %r_cx;".into());
+        WsRing::start(body);
+        body.push(format!("L_{p}T_LOOP:"));
+        body.push("setp.ge.u32 %p_tdone, %r_tile_idx, %r_total_tiles;".into());
+        body.push(format!("@%p_tdone bra {done};"));
+        // A step-scaled product's parts of a group's rows are whole steps, so no stage spans two.
+        emit_tgmm_tile_header(body, tile_m, tile_n, splits, if has_step_scales { 128 } else { 1 }, 0);
+        body.push("sub.u32 %r_kt, %r_send, %r_sstart;".into());
+        body.push(format!("add.u32 %r_kt, %r_kt, {};", tile_k - 1));
+        body.push(format!("div.u32 %r_kt, %r_kt, {tile_k};"));
+        steps(body);
+        body.push(format!("L_{p}T_NEXT:"));
+        body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {active_ctas};"));
+        body.push(format!("bra L_{p}T_LOOP;"));
+    };
+    let ring = WsRing::acquiring(stages, stage_stride, "%r_full_bars", "%r_empty_bars");
+    let mut rings: Vec<Ring> = Vec::new();
+
+    body.push("setp.ge.u32 %p_cons, %r_tid, 128;".into());
+    body.push("@%p_cons bra L_CONSUMER;".into());
+    body.push(format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec_regs};"));
+    if let (true, Some((a, b)), Some((atom_a, atom_b))) = (tma, mn_major, mn_atoms) {
+        body.push("setp.ge.u32 %p_v, %r_tid, 64;".into());
+        body.push(format!("@%p_v bra {};", if copies { "L_PROD_COPY" } else { "L_PROD_EXIT" }));
+        body.push("setp.ge.u32 %p_v, %r_tid, 32;".into());
+        body.push("@%p_v bra L_PROD_ZERO;".into());
+        // Lane 0 of warp 0 has TMA load each step's `[tile_k, columns]` rows of the operands it loads, as they lie,
+        // onto the stage's barrier of its loads.
+        body.push("@!%p_t0 bra L_PROD_EXIT;".into());
+        let loads_ring = WsRing::acquiring(stages, stage_stride, "%r_tmad_bars", "%r_empty_bars");
+        walk(&mut body, "P", "L_PROD_EXIT", &mut |body: &mut Vec<String>| {
+            let load = |body: &mut Vec<String>, kidx: &str, sbase: &str, bar: &str| {
+                body.push(format!("mad.lo.u32 %r_tld, {kidx}, {tile_k}, %r_sstart;"));
+                if a.tma {
+                    emit_tma_kn_b_atoms(
+                        body, req.dtype, a.swizzle, tile_k, tile_m, "%rd_tmap_a", sbase, "%r_nbase", "%r_tld", None,
+                        ("%rd_tmap_a", "%r_nbase"), bar, false, None,
+                    );
+                }
+                if b.tma {
+                    body.push(format!("add.u32 %r_bbase, {sbase}, {a_bytes};"));
+                    emit_tma_kn_b_atoms(
+                        body, req.dtype, b.swizzle, tile_k, tile_n, "%rd_tmap_b", "%r_bbase", "%r_kbase", "%r_tld", None,
+                        ("%rd_tmap_b", "%r_kbase"), bar, false, None,
+                    );
+                }
+            };
+            rings.push(loads_ring.produce(body, ("P", "L_PK_LOOP", "L_PT_NEXT"), Arrival::Transactions(tx_bytes), load));
+        });
+        // Warp 1 waits for each step's loads, zeroes their rows past the step's part (the next part's, the next
+        // group's), and arrives on the stage's full barrier.
+        body.push("L_PROD_ZERO:".into());
+        body.push("sub.u32 %r_tid, %r_tid, 32;".into());
+        let loaded = [(a, (0, a_bytes, atom_a)), (b, (a_bytes, b_bytes, atom_b))]
+            .into_iter()
+            .filter_map(|(rows, operand)| rows.tma.then_some(operand))
+            .collect::<Vec<_>>();
+        let raw = RawSlots { rows: "%r_tmad_bars", moved: None };
+        walk(&mut body, "Z", "L_PROD_EXIT", &mut |body: &mut Vec<String>| {
+            let zero = |body: &mut Vec<String>, kidx: &str, _sbase: &str| {
+                body.push(format!("mad.lo.u32 %r_t, {kidx}, {tile_k}, %r_sstart;"));
+                emit_tgmm_rows_past_part(body, tile_k, &loaded, 32);
+            };
+            rings.push(ring.settle_staged(body, ("Z", "L_ZK_LOOP", "L_ZT_NEXT"), raw, zero));
+        });
     }
+    if copies {
+        // The copying threads stage each step's rows of the operands TMA does not load, `cp.async`'s arriving on the
+        // stage's full barrier as they land: MN-major as they lie, or both operands through the transpose.
+        body.push("L_PROD_COPY:".into());
+        if tma {
+            body.push("sub.u32 %r_tid, %r_tid, 64;".into());
+        }
+        let arrival = Arrival::Copies { arrive: "cp.async.mbarrier.arrive.noinc.shared::cta.b64", proxied: true };
+        walk(&mut body, "A", "L_PROD_EXIT", &mut |body: &mut Vec<String>| {
+            let copy = |body: &mut Vec<String>, kidx: &str, sbase: &str, _bar: &str| {
+                body.push(format!("mad.lo.u32 %r_t, {kidx}, {tile_k}, %r_sstart;"));
+                if mn_major.is_some() {
+                    for (copy, tag) in &copied {
+                        emit_tgmm_mn_rows_copy(
+                            body, req.dtype, *copy, (tile_k, copier_threads), (sbase, "%r_t"), true,
+                            &format!("H{tag}"),
+                        );
+                    }
+                } else {
+                    emit_tgmm_transpose_stage(
+                        body,
+                        elem_bytes,
+                        tile_m,
+                        tile_n,
+                        tile_k,
+                        a_bytes,
+                        row_bytes,
+                        copier_threads,
+                        gathers,
+                        tgmm_reads(hooks, gathers, req.accurate),
+                        true,
+                        "%r_nbase",
+                        "%r_kbase",
+                        sbase,
+                    );
+                }
+            };
+            rings.push(ring.produce(body, ("A", "L_AK_LOOP", "L_AT_NEXT"), arrival, copy));
+        });
+    }
+    body.push("L_PROD_EXIT:".into());
+    body.push("ret;".into());
+
+    // Consumer warpgroups: each multiplies its 64 rows of every tile's steps, then stores them.
+    body.push("L_CONSUMER:".into());
+    body.push(format!("setmaxnreg.inc.sync.aligned.u32 {cons_inc_regs};"));
+    body.push("sub.u32 %r_tid, %r_tid, 128;".into());
+    body.push("shr.u32 %r_cwg, %r_tid, 7;".into());
+    body.push(format!("mul.lo.u32 %r_cwg_a, %r_cwg, {cwg_a_stride_bytes};"));
     let acc_tuple: String = (0..n_acc_regs).map(|i| format!("%f{i}")).collect::<Vec<_>>().join(",");
     let mn = mn_major.is_some();
     let wgmma_inst =
         format_hopper_wgmma_ss_inst_major(req.dtype, tile_n, wk, &acc_tuple, "%rd_da", "%rd_db", (mn, mn));
-
-    body.push("mov.u32 %r_tile_idx, %r_cx;".into());
-    body.push("mov.u32 %r_stage, 0;".into());
-    body.push("L_TILE_LOOP:".into());
-    body.push("setp.ge.u32 %p_tdone, %r_tile_idx, %r_total_tiles;".into());
-    body.push("@%p_tdone bra L_EXIT;".into());
-    // A step-scaled product's parts of a group's rows are whole steps, so no stage spans two.
-    emit_tgmm_tile_header(&mut body, tile_m, tile_n, splits, if has_step_scales { 128 } else { 1 }, 0);
-
-    for fi in 0..n_acc_regs {
-        body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
-        if has_step_scales {
-            body.push(format!("mov.f32 %f_s{fi}, 0f00000000;"));
-        }
-    }
-    body.push("mov.u32 %r_did_k, 0;".into());
-    body.push("mov.u32 %r_t, %r_sstart;".into());
-    if loads.tma() {
-        // Thread 0's next step to load and its stage: a tile's loads all consumed, its ring is where the last
-        // tile's left it.
-        body.push("mov.u32 %r_tld, %r_sstart;".into());
-        body.push("mov.u32 %r_lstage, %r_stage;".into());
-    }
-    body.push("L_T_LOOP:".into());
-    body.push("setp.ge.u32 %p_kdone, %r_t, %r_send;".into());
-    body.push("@%p_kdone bra L_EPILOGUE;".into());
-    body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
-
-    if let (Some((a, b)), Some((atom_a, atom_b))) = (mn_major, mn_atoms) {
-        // Thread 0 keeps every stage loading the operands TMA loads: each one's `[tile_k, columns]` rows from `%r_tld`
-        // on, as they lie, into the stages past those the steps from `%r_t` on hold. Every thread copies this step's
-        // rows of the others as they lie, then waits for TMA's and zeroes their rows past its part.
-        let tx_bytes = u32::from(a.tma) * a_bytes + u32::from(b.tma) * b_bytes;
-        if loads.tma() {
-            body.push("@!%p_t0 bra L_HTMA_ISSUED;".into());
-            body.push(format!("add.u32 %r_hoff, %r_t, {};", plan.stages * tile_k));
-            body.push("min.u32 %r_hoff, %r_hoff, %r_send;".into());
-            body.push("L_HTMA_ISSUE:".into());
-            body.push("setp.lt.u32 %p_ld, %r_tld, %r_hoff;".into());
-            body.push("@!%p_ld bra L_HTMA_ISSUED;".into());
-            body.push(format!("mad.lo.u32 %r_bbase, %r_lstage, {stage_stride}, %r_smem;"));
-            body.push("shl.b32 %r_hbar, %r_lstage, 3;".into());
-            body.push("add.u32 %r_hbar, %r_tbar, %r_hbar;".into());
-            body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_hbar], {tx_bytes};"));
-            if a.tma {
-                emit_tma_kn_b_atoms(
-                    &mut body, req.dtype, a.swizzle, tile_k, tile_m, "%rd_tmap_a", "%r_bbase", "%r_nbase", "%r_tld",
-                    None, ("%rd_tmap_a", "%r_nbase"), "%r_hbar", false, None,
-                );
-            }
-            if b.tma {
-                body.push(format!("add.u32 %r_bbase, %r_bbase, {a_bytes};"));
-                emit_tma_kn_b_atoms(
-                    &mut body, req.dtype, b.swizzle, tile_k, tile_n, "%rd_tmap_b", "%r_bbase", "%r_kbase", "%r_tld",
-                    None, ("%rd_tmap_b", "%r_kbase"), "%r_hbar", false, None,
-                );
-            }
-            body.push(format!("add.u32 %r_tld, %r_tld, {tile_k};"));
-            body.push("add.u32 %r_lstage, %r_lstage, 1;".into());
-            body.push(format!("setp.eq.u32 %p_ld, %r_lstage, {};", plan.stages));
-            body.push("@%p_ld mov.u32 %r_lstage, 0;".into());
-            body.push("bra L_HTMA_ISSUE;".into());
-            body.push("L_HTMA_ISSUED:".into());
-        }
-        // The threads copy each step's rows of an operand TMA does not load, 16 bytes at a time, beside TMA's.
-        for (rows, copy, tag) in tgmm_mn_copies(req, (a, b), (tile_m, tile_n), a_bytes, gathers, ("%r_nbase", "%r_kbase")) {
-            if !rows.tma {
-                emit_tgmm_mn_rows_copy(
-                    &mut body, req.dtype, copy, (tile_k, plan.threads_per_block), ("%r_sbase", "%r_t"), false,
-                    &format!("H{tag}"),
-                );
-            }
-        }
-        if loads.tma() {
-            body.push("shl.b32 %r_hoff, %r_stage, 3;".into());
-            body.push("add.u32 %r_hbar, %r_tbar, %r_hoff;".into());
-            body.push("L_HTMA_WAIT:".into());
-            body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_hw, [%r_hbar], %r_hpar;".into());
-            body.push("@!%p_hw bra L_HTMA_WAIT;".into());
-            let loaded: Vec<_> = [(a, (0, a_bytes, atom_a)), (b, (a_bytes, b_bytes, atom_b))]
-                .into_iter()
-                .filter_map(|(rows, operand)| rows.tma.then_some(operand))
-                .collect();
-            emit_tgmm_rows_past_part(&mut body, tile_k, &loaded, plan.threads_per_block);
-        }
-    } else {
-        emit_tgmm_transpose_stage(
-            &mut body,
-            elem_bytes,
-            tile_m,
-            tile_n,
-            tile_k,
-            a_bytes,
-            row_bytes,
-            plan.threads_per_block,
-            gathers,
-            tgmm_reads(hooks, gathers, req.accurate),
-            true,
-            "%r_nbase",
-            "%r_kbase",
-        );
-    }
-    body.push("fence.proxy.async.shared::cta;".into());
-    body.push("bar.sync 0;".into());
-    if has_step_scales {
+    walk(&mut body, "C", "L_CONS_DONE", &mut |body: &mut Vec<String>| {
         for fi in 0..n_acc_regs {
             body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
+            if has_step_scales {
+                body.push(format!("mov.f32 %f_s{fi}, 0f00000000;"));
+            }
         }
-    }
-    body.push("wgmma.fence.sync.aligned;".into());
-    for ks in 0..k_subtiles {
-        // A K step `wk` rows on in an MN-major operand's atoms.
-        let (a_off, b_off) = match mn_atoms {
-            Some((atom_a, atom_b)) => (ks * wk * atom_a, a_bytes + ks * wk * atom_b),
-            None => {
-                let sub_off = ks * (k_sub_stride_bytes / 16) * 128;
-                (sub_off, a_bytes + sub_off)
+        // Each step's products of its stage, its K sub-tiles one `wgmma` each from the descriptors of its A and B atoms.
+        let multiply = |body: &mut Vec<String>, kidx: &str, sbase: &str| {
+            body.push(format!("mad.lo.u32 %r_t, {kidx}, {tile_k}, %r_sstart;"));
+            for ks in 0..k_subtiles {
+                // A K step `wk` rows on in an MN-major operand's atoms.
+                let (a_off, b_off) = match mn_atoms {
+                    Some((atom_a, atom_b)) => (ks * wk * atom_a, a_bytes + ks * wk * atom_b),
+                    None => {
+                        let sub_off = ks * (k_sub_stride_bytes / 16) * 128;
+                        (sub_off, a_bytes + sub_off)
+                    }
+                };
+                body.push(format!("add.u32 %r_da, {sbase}, %r_cwg_a;"));
+                if a_off > 0 {
+                    body.push(format!("add.u32 %r_da, %r_da, {a_off};"));
+                }
+                body.push("shr.u32 %r_da, %r_da, 4;".into());
+                body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
+                body.push("cvt.u64.u32 %rd_da, %r_da;".into());
+                body.push(format!("or.b64 %rd_da, %rd_da, {desc_a};"));
+                body.push(format!("add.u32 %r_db, {sbase}, {b_off};"));
+                body.push("shr.u32 %r_db, %r_db, 4;".into());
+                body.push("and.b32 %r_db, %r_db, 0x3FFF;".into());
+                body.push("cvt.u64.u32 %rd_db, %r_db;".into());
+                body.push(format!("or.b64 %rd_db, %rd_db, {desc_b};"));
+                body.push(wgmma_inst.clone());
             }
         };
-        if a_off == 0 {
-            body.push("shr.u32 %r_da, %r_sbase, 4;".into());
+        // Blockwise FP8: the step's products scaled into the sums, which the next step's start again from zero.
+        let promote = |body: &mut Vec<String>, _kidx: &str| {
+            if has_step_scales {
+                emit_promote_tgmm_step(body, n_groups);
+                for fi in 0..n_acc_regs {
+                    body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
+                }
+            }
+        };
+        // Step scales read each step's products as they land; plain sums leave them in flight.
+        rings.push(if has_step_scales {
+            ring.consume_wgmma_read(body, copies, multiply, promote)
         } else {
-            body.push(format!("add.u32 %r_da, %r_sbase, {a_off};"));
-            body.push("shr.u32 %r_da, %r_da, 4;".into());
-        }
-        body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
-        body.push("cvt.u64.u32 %rd_da, %r_da;".into());
-        body.push(format!("or.b64 %rd_da, %rd_da, {desc_a};"));
-        body.push(format!("add.u32 %r_db, %r_sbase, {b_off};"));
-        body.push("shr.u32 %r_db, %r_db, 4;".into());
-        body.push("and.b32 %r_db, %r_db, 0x3FFF;".into());
-        body.push("cvt.u64.u32 %rd_db, %r_db;".into());
-        body.push(format!("or.b64 %rd_db, %rd_db, {desc_b};"));
-        body.push(wgmma_inst.clone());
-    }
-    body.push("wgmma.commit_group.sync.aligned;".into());
-    body.push("wgmma.wait_group.sync.aligned 0;".into());
-    if has_step_scales {
-        emit_promote_tgmm_step(&mut body, n_groups);
-    }
-    body.push("bar.sync 0;".into());
-    body.push("mov.u32 %r_did_k, 1;".into());
-    body.push("add.u32 %r_stage, %r_stage, 1;".into());
-    body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {};", plan.stages));
-    body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
-    if loads.tma() {
-        body.push("@%p_wrap xor.b32 %r_hpar, %r_hpar, 1;".into());
-    }
-    body.push(format!("add.u32 %r_t, %r_t, {tile_k};"));
-    body.push("bra L_T_LOOP;".into());
+            ring.consume_wgmma(body, copies, None, multiply)
+        });
 
-    body.push("L_EPILOGUE:".into());
-    if has_step_scales {
-        for fi in 0..n_acc_regs {
-            body.push(format!("mov.f32 %f{fi}, %f_s{fi};"));
+        if has_step_scales {
+            for fi in 0..n_acc_regs {
+                body.push(format!("mov.f32 %f{fi}, %f_s{fi};"));
+            }
         }
-    }
-    if splits > 1 {
-        body.push("setp.eq.u32 %p_kdone, %r_did_k, 0;".into());
-        body.push("@%p_kdone bra L_SKIP_EPILOGUE;".into());
-    }
-    body.push("cvt.u64.u32 %rd_ep_off, %r_g;".into());
-    body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_dw_stride;".into());
-    body.push("add.u64 %rd_dw_g, %rd_dw, %rd_ep_off;".into());
-    if spec.epilogue_scales.has_b_column_scales {
-        body.push("mul.wide.u32 %rd_ep_off, %r_g, %r_K;".into());
-        body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
-        body.push("add.u64 %rd_b_col_s, %rd_b_col_all, %rd_ep_off;".into());
-    }
-    if req.accumulate && splits == 1 {
+        if splits > 1 {
+            // A split of no rows adds nothing.
+            body.push("setp.eq.u32 %p_kdone, %r_kt, 0;".into());
+            body.push("@%p_kdone bra L_CT_NEXT;".into());
+        }
         body.push("cvt.u64.u32 %rd_ep_off, %r_g;".into());
         body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_dw_stride;".into());
-        body.push("add.u64 %rd_acc_g, %rd_acc_in, %rd_ep_off;".into());
-    }
-    let b_col_ptr = spec.epilogue_scales.has_b_column_scales.then_some("%rd_b_col_s");
-    body.push("shr.u32 %r_w4, %r_tid, 5;".into());
-    body.push("and.b32 %r_ln, %r_tid, 31;".into());
-    body.push("shr.u32 %r_grp, %r_ln, 2;".into());
-    body.push("and.b32 %r_pr, %r_ln, 3;".into());
-    body.push("shl.b32 %r_pr, %r_pr, 1;".into());
-    body.push("mad.lo.u32 %r_gr0, %r_w4, 16, %r_nbase;".into());
-    body.push("add.u32 %r_gr0, %r_gr0, %r_grp;".into());
-    body.push("add.u32 %r_gr1, %r_gr0, 8;".into());
-    body.push("setp.lt.u32 %p_r0_ok, %r_gr0, %r_N;".into());
-    body.push("setp.lt.u32 %p_r1_ok, %r_gr1, %r_N;".into());
-    body.push("add.u32 %r_cbase, %r_kbase, %r_pr;".into());
-    for g in 0..n_groups {
-        let br = g * 4;
-        for (rreg, rok, ri, coff, tag) in [
-            ("%r_gr0", "%p_r0_ok", br, g * 8, format!("L_HTE0_{g}")),
-            ("%r_gr0", "%p_r0_ok", br + 1, g * 8 + 1, format!("L_HTE1_{g}")),
-            ("%r_gr1", "%p_r1_ok", br + 2, g * 8, format!("L_HTE2_{g}")),
-            ("%r_gr1", "%p_r1_ok", br + 3, g * 8 + 1, format!("L_HTE3_{g}")),
-        ] {
-            let reg = format!("%f{ri}");
-            body.push(format!("add.u32 %r_gcol, %r_cbase, {coff};"));
-            body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_K;".into());
-            body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
-            body.push(format!("@!%p_store bra {tag};"));
-            emit_apply_epilogue_input_scales_f32(
-                &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
-            );
-            let out = tgmm_element(&mut body, hooked.as_ref(), &reg, rreg, "%r_gcol", req.accurate);
-            emit_tgmm_store_elem(
-                &mut body, &out, rreg, "%r_gcol", req.output_dtype, req.accumulate, splits, &tag,
-            );
-            body.push(format!("{tag}:"));
+        body.push("add.u64 %rd_dw_g, %rd_dw, %rd_ep_off;".into());
+        if spec.epilogue_scales.has_b_column_scales {
+            body.push("mul.wide.u32 %rd_ep_off, %r_g, %r_K;".into());
+            body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
+            body.push("add.u64 %rd_b_col_s, %rd_b_col_all, %rd_ep_off;".into());
         }
-    }
-
-    body.push("L_SKIP_EPILOGUE:".into());
-    body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {active_ctas};"));
-    body.push("bra L_TILE_LOOP;".into());
-
-    body.push("L_EXIT:".into());
+        if req.accumulate && splits == 1 {
+            body.push("cvt.u64.u32 %rd_ep_off, %r_g;".into());
+            body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_dw_stride;".into());
+            body.push("add.u64 %rd_acc_g, %rd_acc_in, %rd_ep_off;".into());
+        }
+        let b_col_ptr = spec.epilogue_scales.has_b_column_scales.then_some("%rd_b_col_s");
+        // Table 139: warp `w` of the consumers holds rows `16w + g` and `16w + g + 8` from `%r_nbase`.
+        body.push("shr.u32 %r_w4, %r_tid, 5;".into());
+        body.push("and.b32 %r_ln, %r_tid, 31;".into());
+        body.push("shr.u32 %r_grp, %r_ln, 2;".into());
+        body.push("and.b32 %r_pr, %r_ln, 3;".into());
+        body.push("shl.b32 %r_pr, %r_pr, 1;".into());
+        body.push("mad.lo.u32 %r_gr0, %r_w4, 16, %r_nbase;".into());
+        body.push("add.u32 %r_gr0, %r_gr0, %r_grp;".into());
+        body.push("add.u32 %r_gr1, %r_gr0, 8;".into());
+        body.push("setp.lt.u32 %p_r0_ok, %r_gr0, %r_N;".into());
+        body.push("setp.lt.u32 %p_r1_ok, %r_gr1, %r_N;".into());
+        body.push("add.u32 %r_cbase, %r_kbase, %r_pr;".into());
+        for g in 0..n_groups {
+            let br = g * 4;
+            for (rreg, rok, ri, coff, tag) in [
+                ("%r_gr0", "%p_r0_ok", br, g * 8, format!("L_HTE0_{g}")),
+                ("%r_gr0", "%p_r0_ok", br + 1, g * 8 + 1, format!("L_HTE1_{g}")),
+                ("%r_gr1", "%p_r1_ok", br + 2, g * 8, format!("L_HTE2_{g}")),
+                ("%r_gr1", "%p_r1_ok", br + 3, g * 8 + 1, format!("L_HTE3_{g}")),
+            ] {
+                let reg = format!("%f{ri}");
+                body.push(format!("add.u32 %r_gcol, %r_cbase, {coff};"));
+                body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_K;".into());
+                body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
+                body.push(format!("@!%p_store bra {tag};"));
+                emit_apply_epilogue_input_scales_f32(body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr);
+                let out = tgmm_element(body, hooked.as_ref(), &reg, rreg, "%r_gcol", req.accurate);
+                emit_tgmm_store_elem(body, &out, rreg, "%r_gcol", req.output_dtype, req.accumulate, splits, &tag);
+                body.push(format!("{tag}:"));
+            }
+        }
+    });
+    body.push("L_CONS_DONE:".into());
     if req.uses_pdl {
-        body.push("bar.sync 0;".into());
+        body.push(format!("bar.sync 1, {consumer_threads};"));
         body.push("griddepcontrol.launch_dependents;".into());
     }
     body.push("ret;".into());
@@ -4306,8 +4352,8 @@ fn build_tgmm_hopper(
         PtxRegDecl::named(
             PtxType::Pred,
             &[
-                "%p_tdone", "%p_kdone", "%p_v", "%p_r_in", "%p_k_in", "%p_wrap", "%p_r0_ok",
-                "%p_r1_ok", "%p_col_ok", "%p_store", "%p_sp0", "%p_t0", "%p_hw", "%p_mz", "%p_ld",
+                "%p_tdone", "%p_kdone", "%p_v", "%p_r_in", "%p_k_in", "%p_wrap", "%p_r0_ok", "%p_r1_ok", "%p_col_ok",
+                "%p_store", "%p_sp0", "%p_t0", "%p_mz", "%p_cons", "%p_wait", "%p_held",
             ],
         ),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
@@ -4318,13 +4364,14 @@ fn build_tgmm_hopper(
             &[
                 "%r_G", "%r_N", "%r_K", "%r_M_tok", "%r_M_src", "%r_tm", "%r_tn", "%r_tiles_per_g",
                 "%r_tiles_per_sg", "%r_total_tiles", "%r_tid", "%r_cx", "%r_smem", "%r_tile_idx",
-                "%r_stage", "%r_g", "%r_rem0", "%r_sp", "%r_rem1", "%r_mt", "%r_nt", "%r_nbase",
+                "%r_stage", "%r_par", "%r_epar", "%r_kt", "%r_kidx", "%r_boff", "%r_hoff", "%r_pbar", "%r_fbar",
+                "%r_psbase",
+                "%r_full_bars", "%r_empty_bars", "%r_tmad_bars", "%r_g", "%r_rem0", "%r_sp", "%r_rem1", "%r_mt", "%r_nt", "%r_nbase",
                 "%r_kbase", "%r_gstart", "%r_gend", "%r_glen", "%r_sp_sz", "%r_sstart", "%r_send",
-                "%r_t", "%r_did_k", "%r_sbase", "%r_el", "%r_lr", "%r_lt", "%r_gc", "%r_gt", "%r_val",
+                "%r_t", "%r_sbase", "%r_el", "%r_lr", "%r_lt", "%r_gc", "%r_gt", "%r_val",
                 "%r_soff", "%r_dst", "%r_tmp", "%r_da", "%r_db", "%r_slot", "%r_w4", "%r_ln",
-                "%r_grp", "%r_pr", "%r_gr0", "%r_gr1", "%r_cbase", "%r_gcol", "%r_cvt", "%r_tbar",
-                "%r_hoff", "%r_hbar", "%r_hpar", "%r_bbase", "%r_bcol_u", "%r_mvalid", "%r_mz", "%r_mza",
-                "%r_mzero", "%r_tld", "%r_lstage",
+                "%r_grp", "%r_pr", "%r_gr0", "%r_gr1", "%r_cbase", "%r_gcol", "%r_cvt", "%r_cwg", "%r_cwg_a",
+                "%r_bbase", "%r_bcol_u", "%r_mvalid", "%r_mz", "%r_mza", "%r_mzero", "%r_tld",
             ],
         ),
         PtxRegDecl::named(
@@ -4341,19 +4388,15 @@ fn build_tgmm_hopper(
     let mut reg_decls = reg_decls;
     reg_decls.extend(tgmm_stage_registers());
     reg_decls.extend(tgmm_copy_registers());
-    let reg_decls = if has_step_scales {
-        let mut decls = reg_decls;
-        decls.extend([
+    if has_step_scales {
+        reg_decls.extend([
             PtxRegDecl::bank(PtxType::F32, "%f_s", n_acc_regs),
             PtxRegDecl::named(PtxType::F32, &["%f_rs0", "%f_rs1", "%f_cs"]),
             PtxRegDecl::named(PtxType::U64, &["%rd_sfa", "%rd_sfb", "%rd_sfb_k"]),
             PtxRegDecl::named(PtxType::U32, &["%r_step"]),
             PtxRegDecl::named(PtxType::Pred, &["%p_m_ok"]),
         ]);
-        decls
-    } else {
-        reg_decls
-    };
+    }
 
     PtxKernel {
         name: kernel_name,
@@ -4366,7 +4409,7 @@ fn build_tgmm_hopper(
         },
         extern_shared_sym: Some("smem_pool".into()),
         reg_decls,
-        body: body.into(),
+        body: crate::codegen::sync_check::checked(body, &rings),
     }
 }
 
@@ -4610,6 +4653,7 @@ fn build_tgmm_mma_sync(
         false,
         "%r_nbase",
         "%r_kbase",
+        "%r_sbase",
     );
     body.push("bar.sync 0;".into());
     if has_step_scales {
