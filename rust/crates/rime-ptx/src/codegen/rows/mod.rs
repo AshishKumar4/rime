@@ -4349,7 +4349,7 @@ mod tests {
             audit_kernel_ir(&k_g4.module.kernels[0]).unwrap();
             // Bit-exact simulator check for NVFP4 multi-term residual slices (`[0, 1, 0]`)
             // against `bits.nvfp4_slices` Dekker-split reference on Blackwell (`sm_100a`).
-            if sm == TargetSm::Sm100a {
+            if bq_sm == TargetSm::Sm100a {
                 let k_sl = emit_block_quantize_ptx_with_options(
                     BlockQuantizeSpec { format: BlockQuantFormat::NvFp4, ..base_bq },
                     BlockQuantizeOptions { slices: &[0, 1, 0], ..Default::default() },
