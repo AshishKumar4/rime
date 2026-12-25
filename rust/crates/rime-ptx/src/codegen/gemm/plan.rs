@@ -20,7 +20,7 @@ pub const GEMM_MAX_STAGES: u32 = 6;
 /// GEMM execution family: dense `A @ B^T`, ragged grouped `gmm`, grouped weight gradient `tgmm`,
 /// skinny-M / decode split-K GEMV (`SplitKGemv` + `SplitKGemvMerge`), or vocab-tiled fused
 /// linear cross-entropy (`LinearCe` + `LinearCeMerge`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GemmKernelKind {
     Dense,
     GroupedGmm,
@@ -38,7 +38,7 @@ pub enum GemmKernelKind {
 /// - `GatheredSteps`: `tgmm` contraction rows of `X` are gathered -> keeps cluster multicast (cotangent
 ///   shared across peers) and sets `grid_block_n = 1` (walk each column tile down all rows).
 /// - `GatheredBoth`: a `tgmm`'s `dY` and `X` each gathered by a table of their own, as both above.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GemmGatherMode {
     None,
     GatheredRows,
@@ -47,7 +47,7 @@ pub enum GemmGatherMode {
 }
 
 /// GEMM output storage format (including fused post-GEMM quantizing epilogues).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GemmOutputDType {
     F32,
     Bf16,
@@ -114,7 +114,7 @@ impl GemmOutputDType {
 }
 
 /// Fused elementwise / activation epilogue applied to FP32 accumulators before store/quantize.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GemmEpilogue {
     Plain,
     Bias,
@@ -158,7 +158,7 @@ impl GemmEpilogue {
 }
 
 /// Input quantization / scaling protocol for the GEMM mainloop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GemmScaleMode {
     None,
     /// Blockwise FP8 (`1×128` row scales × `1×128` or `128×128` col scales) promoted per K=128 step.
@@ -225,7 +225,7 @@ pub enum GemmPlanError {
 }
 
 /// Complete Stage 4 GEMM / MoE grouped-GEMM planning request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GemmPlanRequest {
     pub kind: GemmKernelKind,
     pub dtype: MmaDType,
@@ -2049,7 +2049,7 @@ pub const fn block_scale_tmem_cols(req: GemmPlanRequest, tile_n: u32, tile_k: u3
 /// How an operand that TMA cannot load lies in global memory, which a stage's raw slot keeps (`gemm::staging`):
 /// as elements of a type, or packed in 32-bit words, `words` of them for each `group` of its depths
 /// (`gemm::hooked::Packing`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RawOperand {
     Elements(MmaDType),
     Packed { group: u32, words: u32 },
@@ -2139,7 +2139,7 @@ pub fn copy_bytes(raw: RawOperand, rows: u32, inner: u32) -> Result<u32, GemmPla
 /// How a GEMM's operands lie in global memory, where threads read each through an element program
 /// (`gemm::hooked::Read`) rather than as the product's own type: such an operand is staged, never loaded by TMA,
 /// and so is a B that lies K-minor beside it (`GemmLaunchPlan::uses_tma`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GemmReads {
     pub a: Option<RawOperand>,
     pub b: Option<RawOperand>,

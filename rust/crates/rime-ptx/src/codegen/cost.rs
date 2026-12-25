@@ -5,7 +5,9 @@
 //! The planner decides in integers, and Lean proves it. Its default tiles and warp counts come from measured policies;
 //! a quote ranks the candidates a caller compares.
 
+use std::collections::HashMap;
 use std::num::NonZeroU32;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rime_facts::catalog::target_for_sm;
 use rime_facts::gbdt::LaunchFeatureInput;
@@ -20,12 +22,16 @@ use crate::codegen::attention::plan::{
     blackwell_prefill_consumers, derive_attention_plan, prefill_pv_k, value_part, value_parts,
     values_share_keys,
 };
+use crate::codegen::gemm::epilogue::derive_gemm_plan_for_layout;
 use crate::codegen::gemm::plan::{
-    GemmKernelKind, GemmLaunchPlan, GemmPlanError, GemmPlanRequest, derive_gemm_plan,
+    GemmKernelKind, GemmLaunchPlan, GemmPlanError, GemmPlanRequest, GemmReads, GemmScaleMode,
+    RawOperand,
 };
-use crate::codegen::ir::MmaDType;
+use crate::codegen::ir::{MmaDType, SwizzleMode};
 use crate::codegen::legalize::{IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
+use crate::codegen::rows::gated_read::{GatedReadSpec, validate_gated_read_spec};
+use crate::codegen::rows::norm::RowNormPriceOpts;
 use crate::codegen::rows::plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GatherRowKind,
     GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesSpec, ROW_CONTROL_REGISTERS,
@@ -33,9 +39,12 @@ use crate::codegen::rows::plan::{
     RowNormSpec, RowSpecError, SINKHORN_WORKING_MATRICES, SinkhornSpec, StreamMixKind, SwigluSpec,
     TOPK_RADIX_REGISTERS, TopKMaskSpec, derive_persistent_ctas, derive_row_launch_plan,
     validate_block_quant_spec, validate_chunked_prefix_scan_spec, validate_gather_row_spec,
-    validate_mhc_collapsed_spec, validate_mhc_stream_mix_spec, validate_mixed_sources_spec,
-    validate_router_spec, validate_row_chain_spec, validate_row_norm_spec, validate_sinkhorn_spec,
+    validate_mhc_collapsed_spec, validate_mhc_stream_mix_spec, validate_router_spec,
+    validate_row_chain_spec, validate_row_norm_spec, validate_sinkhorn_spec,
     validate_swiglu_spec, validate_top_k_mask_spec,
+};
+use crate::codegen::rows::pointwise::{
+    MixedSourcesOptions, validate_mixed_sources_plan_with_options,
 };
 
 /// The device `facts` describes, at its catalogued rates and its own multiprocessor count.
@@ -158,8 +167,9 @@ fn gemm_work(
     };
     let element = f64::from(req.dtype.element_bits()) / 8.0;
     let operands = (f64::from(req.m) + f64::from(req.n)) * f64::from(req.k) * element;
+    let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
     let result =
-        f64::from(req.m) * f64::from(req.n) * f64::from(req.output_dtype.element_bytes());
+        f64::from(req.m) * f64::from(out_n) * f64::from(req.output_dtype.element_bytes());
     let staged = tiles_m as f64
         * tiles_n as f64
         * f64::from(plan.tile_m + plan.tile_n)
@@ -219,38 +229,121 @@ pub fn gemm_plan_rank_key(
     ranked(facts, "gemm", work, launch).map(Some).map_err(GemmPlanError::Legalize)
 }
 
-/// `req` with the tile whose plan has the lowest rank key, of those the planner allows. Sides that `req` states stay, and
-/// at the same rank key so does the planner's own tile, which is also the answer for kinds that have no price. The
-/// planner's error stands only where no tile is legal.
-pub fn cheapest_gemm_request(
+type DenseGemmCacheKey = (GemmPlanRequest, NvidiaTargetFacts, (bool, u8), GemmReads);
+type TileTriple = (u32, u32, u32);
+
+struct RankedGemmTiles {
+    own_err: Option<GemmPlanError>,
+    /// Legal tile overrides sorted stably by CM02 rank key (`None` denotes the planner's own
+    /// un-overridden `req`, inserted first so ties preserve the planner's default tile).
+    tiles: Vec<Option<TileTriple>>,
+}
+
+fn dense_gemm_rank_cache() -> &'static Mutex<HashMap<DenseGemmCacheKey, Arc<RankedGemmTiles>>> {
+    static CACHE: OnceLock<Mutex<HashMap<DenseGemmCacheKey, Arc<RankedGemmTiles>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Rational lower bound `(bits_numerator, elems_denominator)` on one staged operand element.
+/// Taking the minimum of `raw` and the MMA dtype bounds both `copy_bytes` (unscaled `mma.sync`)
+/// and `placed_stage_bytes` without excluding narrow packed operands such as 4-bit weights.
+fn staged_operand_bits_bound(raw: Option<RawOperand>, mma_dtype: MmaDType) -> (u64, u64) {
+    let mma_bits = u64::from(mma_dtype.element_bits());
+    let (num, den) = match raw {
+        None => (mma_bits, 1),
+        Some(RawOperand::Elements(dt)) => (u64::from(dt.element_bits()), 1),
+        Some(RawOperand::Packed { group, words }) if group > 0 => {
+            (u64::from(words) * 32, u64::from(group))
+        }
+        Some(RawOperand::Packed { .. }) => (mma_bits, 1),
+    };
+    if num <= mma_bits.saturating_mul(den) {
+        (num, den)
+    } else {
+        (mma_bits, 1)
+    }
+}
+
+fn rank_dense_gemm_tiles(
     req: GemmPlanRequest,
     facts: &NvidiaTargetFacts,
-) -> Result<GemmPlanRequest, GemmPlanError> {
-    let own = derive_gemm_plan(req, *facts);
-    let mut least = match &own {
-        Ok(plan) => match gemm_plan_rank_key(&req, plan, facts)? {
-            Some(key) => key,
-            None => return Ok(req),
-        },
-        Err(_) => f64::INFINITY,
+    b_layout: (bool, u8),
+    reads: GemmReads,
+) -> Result<RankedGemmTiles, GemmPlanError> {
+    let mut scored: Vec<(f64, Option<TileTriple>)> = Vec::new();
+    let (own_err, own_tma) = match derive_gemm_plan_for_layout(req, *facts, b_layout, reads) {
+        Ok((plan, _)) => {
+            if let Some(key) = gemm_plan_rank_key(&req, &plan, facts)? {
+                scored.push((key, None));
+                (None, (plan.uses_tma, plan.b_uses_tma))
+            } else {
+                return Ok(RankedGemmTiles { own_err: None, tiles: vec![None] });
+            }
+        }
+        Err(err) => (Some(err), (false, false)),
     };
-    // Every side the planner could take: a multiple of the finest step an instruction takes along it (8 rows or columns,
-    // and along K the dtype's least step of K on any family), with an accumulator no larger than a CTA's registers (tensor
-    // memory holds as many words) and a stage within its shared memory. A CTA stages at least half of each side: a pair
-    // splits both, and Hopper's ping-pong stages the rows of one warpgroup.
+
     let dtype = req.dtype;
-    let step_k = dtype.tcgen05_k().min(dtype.wgmma_k()).min(dtype.mma_sync_k());
+    let (m_default, n_step, n_cap, area_cap, step_k, smem_scale): (
+        Vec<u32>,
+        u32,
+        u32,
+        u64,
+        u32,
+        u64,
+    ) = match facts.family {
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+            (vec![64, 128, 256], 8, 256, 256 * 256, dtype.tcgen05_k(), 16)
+        }
+        NvidiaIsaFamily::HopperWgmmaTma => (vec![64, 128], 8, 256, 128 * 256, dtype.wgmma_k(), 8),
+        NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
+            // `derive_mma_sync_tile` bounds `(tile_m, tile_n)` solely by area and alignment
+            // (`tile_m % 32 == 0`, `tile_n % n_align == 0`, `tile_m * tile_n <= max_area`).
+            let area = if matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
+                64 * 64
+            } else {
+                192 * 128
+            };
+            let n_step = if req.epilogue.is_gated_packed() { 32 } else { 16 };
+            let max_m = (area / u64::from(n_step)) as u32;
+            (
+                (32..=max_m).step_by(32).collect(),
+                n_step,
+                u32::MAX,
+                area,
+                dtype.mma_sync_k(),
+                8,
+            )
+        }
+    };
+    let (a_num, a_den) = staged_operand_bits_bound(reads.a, dtype);
+    let (b_num, b_den) = staged_operand_bits_bound(reads.b, dtype);
+    let m_sides = if req.requested_tile_m > 0 { vec![req.requested_tile_m] } else { m_default };
     let sides = |asked: u32, step: u32, most: u64| {
-        let (from, to, step) = if asked > 0 { (asked, asked, 1) } else { (step, most.min(u32::MAX.into()) as u32, step) };
+        let (from, to, step) = if asked > 0 {
+            (asked, asked, 1)
+        } else {
+            (step, most.min(u32::MAX.into()) as u32, step)
+        };
         (from..=to).step_by(step as usize)
     };
-    let registers = u64::from(facts.block_registers);
-    let deepest = |tile_m: u32, tile_n: u32| {
-        u64::from(facts.max_smem_bytes) * 16 / ((u64::from(tile_m) + u64::from(tile_n)) * u64::from(dtype.element_bits()))
+    let deepest = |tile_m: u32, tile_n: u32| -> u64 {
+        let den = u128::from(a_den) * u128::from(b_den);
+        let bits_num = u128::from(tile_m) * u128::from(a_num) * u128::from(b_den)
+            + u128::from(tile_n) * u128::from(b_num) * u128::from(a_den);
+        if bits_num == 0 {
+            return 0;
+        }
+        let max_k = (u128::from(facts.max_smem_bytes) * u128::from(smem_scale) * den) / bits_num;
+        u64::try_from(max_k).unwrap_or(u64::MAX)
     };
-    let mut best = own.map(|_| req);
-    for tile_m in sides(req.requested_tile_m, 8, registers / 8) {
-        for tile_n in sides(req.requested_tile_n, 8, registers / u64::from(tile_m)) {
+    for tile_m in m_sides {
+        let max_n = u64::from(n_cap).min(area_cap / u64::from(tile_m.max(1)));
+        if req.requested_tile_n > 0 && u64::from(req.requested_tile_n) > max_n {
+            continue;
+        }
+        for tile_n in sides(req.requested_tile_n, n_step, max_n) {
             for tile_k in sides(req.requested_tile_k, step_k, deepest(tile_m, tile_n)) {
                 let asked = GemmPlanRequest {
                     requested_tile_m: tile_m,
@@ -258,15 +351,103 @@ pub fn cheapest_gemm_request(
                     requested_tile_k: tile_k,
                     ..req
                 };
-                let Ok(plan) = derive_gemm_plan(asked, *facts) else { continue };
-                let key = gemm_plan_rank_key(&asked, &plan, facts)?;
-                if let Some(key) = key.filter(|key| *key < least) {
-                    (least, best) = (key, Ok(asked));
+                let Ok((plan, _)) = derive_gemm_plan_for_layout(asked, *facts, b_layout, reads)
+                else {
+                    continue;
+                };
+                // Never drop hardware TMA when the planner's own tile uses TMA (`gemm_work` does
+                // not price software thread-copy overhead against async TMA loads).
+                if (own_tma.0 && !plan.uses_tma) || (own_tma.1 && !plan.b_uses_tma) {
+                    continue;
+                }
+                if let Some(key) = gemm_plan_rank_key(&asked, &plan, facts)? {
+                    scored.push((key, Some((tile_m, tile_n, tile_k))));
                 }
             }
         }
     }
-    best
+
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let tiles = scored.into_iter().map(|(_, tile)| tile).collect();
+    Ok(RankedGemmTiles { own_err, tiles })
+}
+
+/// `req` with the tile whose plan has the lowest CM02 rank key among legal plans accepted by
+/// `derive_gemm_plan_for_layout` and `admit`. Sides that `req` states stay, and at the same rank
+/// key so does the planner's own tile (also returned directly when all three tile sides are pinned
+/// or when the kind has no CM02 price). The planner's or `admit`'s error stands when no legal
+/// admitted tile exists.
+pub fn cheapest_gemm_request_for_layout(
+    req: GemmPlanRequest,
+    facts: &NvidiaTargetFacts,
+    b_layout: (bool, u8),
+    reads: GemmReads,
+    admit: impl Fn(&GemmLaunchPlan, Option<SwizzleMode>) -> Result<(), GemmPlanError>,
+) -> Result<(GemmPlanRequest, GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
+    if req.kind != GemmKernelKind::Dense
+        || (req.requested_tile_m > 0 && req.requested_tile_n > 0 && req.requested_tile_k > 0)
+    {
+        let (plan, swz) = derive_gemm_plan_for_layout(req, *facts, b_layout, reads)?;
+        admit(&plan, swz)?;
+        return Ok((req, plan, swz));
+    }
+
+    let cache_key: DenseGemmCacheKey = (req, *facts, b_layout, reads);
+    let cached = {
+        let guard = dense_gemm_rank_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(&cache_key).cloned()
+    };
+    let ranked = match cached {
+        Some(entry) => entry,
+        None => {
+            let computed = Arc::new(rank_dense_gemm_tiles(req, facts, b_layout, reads)?);
+            let mut guard = dense_gemm_rank_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() >= 4096 {
+                guard.clear();
+            }
+            guard.insert(cache_key, Arc::clone(&computed));
+            computed
+        }
+    };
+
+    let mut own_admit_err: Option<GemmPlanError> = None;
+    for &tile in &ranked.tiles {
+        let asked = match tile {
+            None => req,
+            Some((tm, tn, tk)) => GemmPlanRequest {
+                requested_tile_m: tm,
+                requested_tile_n: tn,
+                requested_tile_k: tk,
+                ..req
+            },
+        };
+        let Ok((plan, swz)) = derive_gemm_plan_for_layout(asked, *facts, b_layout, reads) else {
+            continue;
+        };
+        match admit(&plan, swz) {
+            Ok(()) => return Ok((asked, plan, swz)),
+            Err(err) if tile.is_none() => own_admit_err = Some(err),
+            Err(_) => {}
+        }
+    }
+    Err(own_admit_err
+        .or(ranked.own_err)
+        .unwrap_or(GemmPlanError::TileUnsupportedOnFamily))
+}
+
+/// `req` with the tile whose plan has the lowest rank key, of those the planner allows. Sides that `req` states stay, and
+/// at the same rank key so does the planner's own tile, which is also the answer for kinds that have no price. The
+/// planner's error stands only where no tile is legal.
+pub fn cheapest_gemm_request(
+    req: GemmPlanRequest,
+    facts: &NvidiaTargetFacts,
+) -> Result<GemmPlanRequest, GemmPlanError> {
+    cheapest_gemm_request_for_layout(req, facts, (false, 1), GemmReads::NONE, |_, _| Ok(()))
+        .map(|(asked, _, _)| asked)
 }
 
 /// The tiles of keys each tile of `block_q` queries of a prefill forward walks, as its kernel bounds them: all keys, those
@@ -454,12 +635,18 @@ pub fn cheapest_attention_request(
 /// Rime's calibrated `"rows"` quote (`rime_facts::quote::quote`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowPriceSpec {
-    RowNorm { spec: RowNormSpec, backward: bool, fixed_ctas: Option<u32> },
+    RowNorm {
+        spec: RowNormSpec,
+        backward: bool,
+        fixed_ctas: Option<u32>,
+        opts: RowNormPriceOpts,
+    },
     Swiglu(SwigluSpec),
     MhcCollapsedNorm(MhcCollapsedNormSpec),
     MhcStreamMix(MhcStreamMixSpec),
     Sinkhorn(SinkhornSpec),
-    MixedSources(MixedSourcesSpec),
+    MixedSources(MixedSourcesSpec, MixedSourcesOptions),
+    GatedRead(GatedReadSpec),
     BlockQuantize(BlockQuantizeSpec),
     Router(RouterSpec),
     GatherRow(GatherRowSpec),
@@ -477,7 +664,8 @@ impl RowPriceSpec {
             Self::MhcCollapsedNorm(spec) => spec.threads_per_block,
             Self::MhcStreamMix(spec) => spec.threads_per_block,
             Self::Sinkhorn(spec) => spec.threads_per_block,
-            Self::MixedSources(spec) => spec.threads_per_block,
+            Self::MixedSources(spec, _) => spec.threads_per_block,
+            Self::GatedRead(spec) => spec.threads_per_block,
             Self::BlockQuantize(spec) => spec.threads_per_block,
             Self::Router(spec) => spec.threads_per_block,
             Self::GatherRow(spec) => spec.threads_per_block,
@@ -490,10 +678,11 @@ impl RowPriceSpec {
     /// Copy of this spec with `threads_per_block` set to `threads`.
     pub const fn with_threads(self, threads: u32) -> Self {
         match self {
-            Self::RowNorm { spec, backward, fixed_ctas } => Self::RowNorm {
+            Self::RowNorm { spec, backward, fixed_ctas, opts } => Self::RowNorm {
                 spec: RowNormSpec { threads_per_block: threads, ..spec },
                 backward,
                 fixed_ctas,
+                opts,
             },
             Self::Swiglu(spec) => Self::Swiglu(SwigluSpec { threads_per_block: threads, ..spec }),
             Self::MhcCollapsedNorm(spec) => {
@@ -503,9 +692,10 @@ impl RowPriceSpec {
                 Self::MhcStreamMix(MhcStreamMixSpec { threads_per_block: threads, ..spec })
             }
             Self::Sinkhorn(spec) => Self::Sinkhorn(SinkhornSpec { threads_per_block: threads, ..spec }),
-            Self::MixedSources(spec) => {
-                Self::MixedSources(MixedSourcesSpec { threads_per_block: threads, ..spec })
+            Self::MixedSources(spec, opts) => {
+                Self::MixedSources(MixedSourcesSpec { threads_per_block: threads, ..spec }, opts)
             }
+            Self::GatedRead(spec) => Self::GatedRead(GatedReadSpec { threads_per_block: threads, ..spec }),
             Self::BlockQuantize(spec) => {
                 Self::BlockQuantize(BlockQuantizeSpec { threads_per_block: threads, ..spec })
             }
@@ -565,69 +755,93 @@ fn row_launch_work(
     let warp_reduce_smem = |ctas: f64, warps: u32, passes: f64| ctas * f64::from(warps) * 16.0 * passes;
 
     match spec {
-        RowPriceSpec::RowNorm { spec, backward, fixed_ctas } => {
+        RowPriceSpec::RowNorm { spec, backward, fixed_ctas, opts } => {
             let base = validate_row_norm_spec(spec, *facts)?;
             let elem = f64::from(spec.io_dtype.element_bytes());
+            let y_elem = f64::from(opts.out_dtype(spec).element_bytes());
+            let w_elem = f64::from(opts.weight_dtype(spec).element_bytes());
+            let g_elem = f64::from(opts.gate_dtype(spec).element_bytes());
+            let br_elem = f64::from(opts.branch_dtype(spec).element_bytes());
             let is_ln = matches!(spec.kind, RowNormKind::LayerNorm);
             let is_gated = spec.gate_form.is_gated();
             let is_stats_only = matches!(spec.epilogue, RowNormEpilogue::StatsOnly);
-            let red_count = if is_ln { 2.0 } else { 1.0 };
+            let red_count = if !backward && opts.has_total {
+                0.0
+            } else if is_ln {
+                2.0
+            } else {
+                1.0
+            };
             if !backward {
                 let out_elem = match spec.epilogue {
-                    RowNormEpilogue::Plain => elem,
+                    RowNormEpilogue::Plain => y_elem,
                     RowNormEpilogue::RowQuantizeFp8E4M3 => 1.0,
                     RowNormEpilogue::StatsOnly => 0.0,
                 };
                 let res_reads = match spec.residual {
                     ResidualMode::None => 0.0,
-                    ResidualMode::Add => elems * elem,
+                    ResidualMode::Add => elems * br_elem,
                     ResidualMode::Injected => {
-                        f64::from(rows.div_ceil(spec.inject_group_size.max(1))) * c * elem + r * 4.0
+                        f64::from(rows.div_ceil(spec.inject_group_size.max(1))) * c * br_elem + r * 4.0
                     }
                 };
                 let reads = elems * elem
                     + res_reads
-                    + if spec.has_weight { f64::from(spec.weight_period) * c * elem } else { 0.0 }
-                    + if spec.has_bias { f64::from(spec.weight_period) * c * elem } else { 0.0 }
-                    + if is_gated { elems * elem } else { 0.0 };
+                    + if spec.has_weight { f64::from(spec.weight_period) * c * w_elem } else { 0.0 }
+                    + if spec.has_bias { f64::from(spec.weight_period) * c * w_elem } else { 0.0 }
+                    + if is_gated { elems * g_elem } else { 0.0 }
+                    + if opts.has_total { r * 4.0 } else { 0.0 };
                 let writes = elems * out_elem
                     + if matches!(spec.epilogue, RowNormEpilogue::RowQuantizeFp8E4M3) { r * 4.0 } else { 0.0 }
                     + if !matches!(spec.residual, ResidualMode::None) { elems * elem } else { 0.0 }
                     + r * if is_ln { 8.0 } else { 4.0 };
                 let device_bytes = reads + writes;
-                let reread = if is_stats_only {
+                let reread = if is_stats_only || opts.has_total {
                     0.0
                 } else {
                     match base.cache_tier {
-                        RowCacheTier::Streaming => elems * elem * if spec.gate_form.is_gate_first() { 2.0 } else { 1.0 },
+                        RowCacheTier::Streaming => {
+                            elems * elem + if spec.gate_form.is_gate_first() { elems * g_elem } else { 0.0 }
+                        }
                         RowCacheTier::SmemStaged { .. } => 0.0,
                     }
                 };
-                let l2_bytes = device_bytes + reread + if spec.has_weight { elems * elem } else { 0.0 };
-                let stage_traffic = match base.cache_tier {
-                    RowCacheTier::SmemStaged { stage_bytes } => r * f64::from(stage_bytes) * 2.0,
-                    RowCacheTier::Streaming => 0.0,
+                let l2_bytes = device_bytes + reread + if spec.has_weight { elems * w_elem } else { 0.0 };
+                let (stage_traffic, smem_bytes) = if opts.has_total {
+                    (0.0, base.reduce_scratch_bytes)
+                } else {
+                    let st = match base.cache_tier {
+                        RowCacheTier::SmemStaged { stage_bytes } => r * f64::from(stage_bytes) * 2.0,
+                        RowCacheTier::Streaming => 0.0,
+                    };
+                    (st, base.total_smem_bytes)
                 };
+                let narrow_terms = f64::from(u8::from(elem < 4.0))
+                    + f64::from(u8::from(out_elem > 0.0 && out_elem < 4.0))
+                    + f64::from(u8::from(is_gated && g_elem < 4.0))
+                    + f64::from(u8::from(spec.has_weight && w_elem < 4.0))
+                    + f64::from(u8::from(!matches!(spec.residual, ResidualMode::None) && br_elem < 4.0));
                 let work = Work {
                     device_bytes,
                     l2_bytes,
                     shared_bytes: warp_reduce_smem(r, base.warps_per_block, red_count) + stage_traffic,
                     operations: elems
-                        * (if is_ln { 7.0 } else { 4.0 }
-                            + if is_gated { 5.0 } else { 0.0 }
+                        * (if opts.has_total {
+                            2.0
+                        } else if is_ln {
+                            7.0
+                        } else {
+                            4.0
+                        } + if is_gated { 5.0 } else { 0.0 }
                             + if !matches!(spec.residual, ResidualMode::None) { 2.0 } else { 0.0 }),
                     exponentials: if is_gated { elems } else { 0.0 },
-                    conversions: if elem < 4.0 {
-                        elems * (2.0 + f64::from(u8::from(is_gated)) + f64::from(u8::from(spec.has_weight)))
-                    } else {
-                        0.0
-                    },
+                    conversions: elems * narrow_terms,
                     shuffles: warp_reduce_shuffles(r, base.threads_per_block, red_count),
                     whole_reductions: r * red_count,
                     kernels: 1.0,
                     ..Work::default()
                 };
-                Ok((work, i64::from(rows), base.threads_per_block, base.total_smem_bytes, 0))
+                Ok((work, i64::from(rows), base.threads_per_block, smem_bytes, 0))
             } else {
                 if matches!(spec.epilogue, RowNormEpilogue::RowQuantizeFp8E4M3) {
                     return Err(RowSpecError::InvalidBlockQuantConfig);
@@ -651,13 +865,14 @@ fn row_launch_work(
                     i64::from(rows)
                 };
                 let has_inject = matches!(spec.residual, ResidualMode::Injected);
-                let reads = (if is_stats_only { 1.0 } else { 2.0 }) * elems * elem
+                let reads = elems * elem
+                    + if is_stats_only { 0.0 } else { elems * y_elem }
                     + r * if is_ln || is_stats_only { 8.0 } else { 4.0 }
-                    + if spec.has_weight { f64::from(spec.weight_period) * c * elem } else { 0.0 }
-                    + if is_gated { elems * elem } else { 0.0 }
+                    + if spec.has_weight { f64::from(spec.weight_period) * c * w_elem } else { 0.0 }
+                    + if is_gated { elems * g_elem } else { 0.0 }
                     + if spec.has_stream_cotangent { elems * elem } else { 0.0 }
                     + if has_inject {
-                        f64::from(rows.div_ceil(spec.inject_group_size.max(1))) * c * elem
+                        f64::from(rows.div_ceil(spec.inject_group_size.max(1))) * c * br_elem
                     } else {
                         0.0
                     };
@@ -669,7 +884,7 @@ fn row_launch_work(
                     _ => (r * partial_f * c * 8.0, 0.0),
                 };
                 let writes = elems * elem
-                    + if is_gated { elems * elem } else { 0.0 }
+                    + if is_gated { elems * g_elem } else { 0.0 }
                     + if has_inject { r * 4.0 } else { 0.0 }
                     + partial_gmem;
                 let device_bytes = reads + writes;
@@ -677,20 +892,22 @@ fn row_launch_work(
                     + if is_stats_only {
                         0.0
                     } else {
-                        (2.0 + f64::from(u8::from(is_gated)) + f64::from(u8::from(spec.has_weight))) * elems * elem
+                        elems * (elem + y_elem)
+                            + if is_gated { elems * g_elem } else { 0.0 }
+                            + if spec.has_weight { elems * w_elem } else { 0.0 }
                     };
                 let passes = (if is_stats_only { 0.0 } else { red_count }) + f64::from(u8::from(has_inject));
+                let narrow_terms = f64::from(u8::from(elem < 4.0)) * 2.0
+                    + f64::from(u8::from(!is_stats_only && y_elem < 4.0)) * 2.0
+                    + f64::from(u8::from(is_gated && g_elem < 4.0)) * 2.0
+                    + f64::from(u8::from(spec.has_weight && w_elem < 4.0));
                 let work = Work {
                     device_bytes,
                     l2_bytes,
                     shared_bytes: warp_reduce_smem(r, plan.warps_per_block, passes) + partial_smem,
                     operations: elems * (if is_ln { 12.0 } else { 8.0 } + if is_gated { 8.0 } else { 0.0 }),
                     exponentials: if is_gated { 2.0 * elems } else { 0.0 },
-                    conversions: if elem < 4.0 {
-                        elems * (4.0 + 2.0 * f64::from(u8::from(is_gated)))
-                    } else {
-                        0.0
-                    },
+                    conversions: elems * narrow_terms,
                     shuffles: warp_reduce_shuffles(r, plan.threads_per_block, passes),
                     whole_reductions: r * passes,
                     kernels: 1.0,
@@ -853,41 +1070,104 @@ fn row_launch_work(
             let programs = i64::from(rows.div_ceil(plan.threads_per_block));
             Ok((work, programs, plan.threads_per_block, plan.smem_bytes, live_regs))
         }
-        RowPriceSpec::MixedSources(spec) => {
-            let plan = validate_mixed_sources_spec(spec, *facts)?;
+        RowPriceSpec::MixedSources(spec, opts) => {
+            let plan = validate_mixed_sources_plan_with_options(spec, opts, *facts)?;
             let elem = f64::from(spec.io_dtype.element_bytes());
             let s = f64::from(spec.sources);
+            let explicit_s = f64::from(spec.sources - u32::from(opts.last_partial));
             let is_anchored = matches!(spec.kind, crate::codegen::rows::plan::MixedSourcesKind::Anchored);
             let out_elem = if spec.shifted { elem } else { 4.0 };
-            let reads = elems * elem * s
+            let has_state = spec.shifted || opts.last_partial;
+            let src_io_tensors = explicit_s + f64::from(u8::from(has_state)) + f64::from(u8::from(opts.last_partial));
+            let base_reads = elems * elem * src_io_tensors
                 + elems * 4.0 // p_query: f32[R, D]
                 + s * 4.0 // p_starts: f32[S]
                 + if is_anchored { elems * 4.0 * s } else { 0.0 } // p_bias: f32[R, S*D]
                 + if spec.has_known { r * s * 4.0 } else { 0.0 }
-                + if spec.has_valid { s * 4.0 } else { 0.0 }
-                + if spec.shifted { elems * elem } else { 0.0 }; // p_state: io[R, D]
-            let device_bytes = reads + elems * out_elem;
-            // Pass 1 loops over every source performing 2 block reductions (`ms_sq`, `ms_dt`)
-            // and reading `p_query` per source; Pass 2 re-reads `p_sources`.
-            let passes = 2.0 * s;
-            let l2_reread = elems * elem * s + elems * 4.0 * (s - 1.0).max(0.0);
+                + if spec.has_valid { s * 4.0 } else { 0.0 };
+            let (device_bytes, l2_reread, passes, ops, smem_tables, narrow_elems) = if !opts.backward {
+                let writes = elems * out_elem * if opts.emit_stream { 2.0 } else { 1.0 };
+                let db = base_reads + writes;
+                let reread = elems * elem * src_io_tensors + elems * 4.0 * (s - 1.0).max(0.0);
+                let conv = if elem < 4.0 {
+                    elems * (src_io_tensors + if spec.shifted { if opts.emit_stream { 2.0 } else { 1.0 } } else { 0.0 })
+                } else {
+                    0.0
+                };
+                (db, reread, 2.0 * s, elems * (4.0 * s + 2.0), r * s * 16.0, conv)
+            } else {
+                let cot_reads = elems * out_elem * if opts.emit_stream { 2.0 } else { 1.0 };
+                let writes = elems * elem * src_io_tensors
+                    + elems * 4.0 // d_query
+                    + r * s * 4.0 // d_starts_row
+                    + if is_anchored { elems * 4.0 * s } else { 0.0 } // d_bias
+                    + if spec.has_known { r * s * 4.0 } else { 0.0 }; // d_known
+                let db = base_reads + cot_reads + writes;
+                let reread = elems * elem * src_io_tensors
+                    + elems * 4.0 * s
+                    + if is_anchored { elems * 4.0 * s } else { 0.0 }
+                    + cot_reads * s;
+                let red_per_s = 3.0 + f64::from(u8::from(is_anchored)) + f64::from(u8::from(opts.emit_stream));
+                let conv = if elem < 4.0 {
+                    elems * (2.0 * src_io_tensors + if spec.shifted { if opts.emit_stream { 2.0 } else { 1.0 } } else { 0.0 })
+                } else {
+                    0.0
+                };
+                (db, reread, red_per_s * s, elems * (9.0 * s + 4.0), r * s * 64.0, conv)
+            };
             let work = Work {
                 device_bytes,
                 l2_bytes: device_bytes + l2_reread,
-                shared_bytes: warp_reduce_smem(r, plan.warps_per_block, passes) + r * s * 16.0,
-                operations: elems * (4.0 * s + 2.0),
+                shared_bytes: warp_reduce_smem(r, plan.warps_per_block, passes) + smem_tables,
+                operations: ops,
                 exponentials: r * s,
-                conversions: if elem < 4.0 {
-                    elems * (s + if spec.shifted { 2.0 } else { 0.0 })
-                } else {
-                    0.0
-                },
+                conversions: narrow_elems,
                 shuffles: warp_reduce_shuffles(r, plan.threads_per_block, passes),
                 whole_reductions: r * passes,
                 kernels: 1.0,
                 ..Work::default()
             };
             Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes, 0))
+        }
+        RowPriceSpec::GatedRead(spec) => {
+            let plan = validate_gated_read_spec(spec, None, *facts)?;
+            let w = f64::from(spec.ways);
+            let io_e = f64::from(spec.io_dtype.element_bytes());
+            let up_e = f64::from(spec.up_dtype.element_bytes());
+            let out_e = f64::from(spec.out_dtype.element_bytes());
+            let (device_bytes, ops, exps, narrow) = if !spec.backward {
+                let db = elems * (w * (up_e + io_e) + out_e);
+                let conv = elems
+                    * (w * (f64::from(u8::from(up_e < 4.0)) + f64::from(u8::from(io_e < 4.0)))
+                        + f64::from(u8::from(out_e < 4.0)));
+                (db, elems * (5.0 * w + 1.0), elems * w, conv)
+            } else {
+                let db = elems
+                    * (2.0 * w * (up_e + io_e)
+                        + out_e
+                        + if spec.has_other { w * io_e } else { 0.0 });
+                let conv = elems
+                    * (w * (2.0 * f64::from(u8::from(up_e < 4.0))
+                        + (2.0 + f64::from(u8::from(spec.has_other))) * f64::from(u8::from(io_e < 4.0)))
+                        + f64::from(u8::from(out_e < 4.0)));
+                (
+                    db,
+                    elems * (9.0 * w + 1.0),
+                    elems * w * if spec.accurate { 2.0 } else { 1.0 },
+                    conv,
+                )
+            };
+            let work = Work {
+                device_bytes,
+                l2_bytes: device_bytes,
+                shared_bytes: 0.0,
+                operations: ops,
+                exponentials: exps,
+                conversions: narrow,
+                kernels: 1.0,
+                ..Work::default()
+            };
+            Ok((work, i64::from(rows), plan.threads_per_block, 0, 0))
         }
         RowPriceSpec::BlockQuantize(spec) => {
             let threads = validate_block_quant_spec(spec, *facts)?;
@@ -1146,7 +1426,9 @@ pub fn cheapest_row_spec(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codegen::gemm::plan::{GemmEpilogue, GemmGatherMode, GemmOutputDType, GemmScaleMode};
+    use crate::codegen::gemm::plan::{
+        GemmEpilogue, GemmGatherMode, GemmOutputDType, derive_gemm_plan,
+    };
     use rime_facts::TargetSm;
 
     fn request(m: u32, n: u32, k: u32) -> GemmPlanRequest {
@@ -1255,6 +1537,166 @@ mod tests {
         };
         assert!(derive_gemm_plan(paired, b200).is_err());
         assert!(price(cheapest_gemm_request(paired, &b200).unwrap(), b200).is_finite());
+    }
+
+    #[test]
+    fn production_dense_gemm_planner_uses_cm02_ranker() {
+        use crate::codegen::gemm::{GemmEpilogueScales, Stage4GemmSpec, plan_stage4_gemm_with_facts};
+        let make_spec = |sm, req| Stage4GemmSpec {
+            target_sm: sm,
+            req,
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm103a] {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            for (m, n, k) in [(300, 1000, 256), (1024, 1024, 64), (128, 4096, 4096)] {
+                let req = request(m, n, k);
+                let expected_req = cheapest_gemm_request(req, &facts).unwrap();
+                let expected = derive_gemm_plan(expected_req, facts).unwrap();
+                let planned = plan_stage4_gemm_with_facts(make_spec(sm, req), facts).unwrap();
+                let got = planned.launch_plan.unwrap();
+                assert_eq!(
+                    (got.tile_m, got.tile_n, got.tile_k),
+                    (expected.tile_m, expected.tile_n, expected.tile_k),
+                    "{sm:?} {m}x{n}x{k}: production planner must match CM02 cheapest tile"
+                );
+            }
+            // Explicit caller tile pin stays honored in production.
+            let pinned = GemmPlanRequest { requested_tile_n: 64, ..request(1024, 1024, 256) };
+            let planned = plan_stage4_gemm_with_facts(make_spec(sm, pinned), facts).unwrap();
+            assert_eq!(planned.launch_plan.unwrap().tile_n, 64);
+        }
+        // Legal SM80 rectangular mma.sync tiles (256x64x16 and 32x384x16) stay in the search.
+        let a100 = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
+        for (m, n, k, tm, tn, tk) in [(256, 64, 256, 256, 64, 16), (32, 384, 256, 32, 384, 16)] {
+            let req = request(m, n, k);
+            let explicit = GemmPlanRequest {
+                requested_tile_m: tm,
+                requested_tile_n: tn,
+                requested_tile_k: tk,
+                ..req
+            };
+            let explicit_plan = derive_gemm_plan(explicit, a100).unwrap();
+            let explicit_key = gemm_plan_rank_key(&explicit, &explicit_plan, &a100).unwrap().unwrap();
+            let best_req = cheapest_gemm_request(req, &a100).unwrap();
+            let best_plan = derive_gemm_plan(best_req, a100).unwrap();
+            let best_key = gemm_plan_rank_key(&best_req, &best_plan, &a100).unwrap().unwrap();
+            assert!(best_key <= explicit_key, "SM80 {tm}x{tn}x{tk} missed: {best_key} > {explicit_key}");
+        }
+        // Rejecting a fully pinned request propagates the admit error rather than returning Ok.
+        let pinned_all = GemmPlanRequest {
+            requested_tile_m: 128,
+            requested_tile_n: 128,
+            requested_tile_k: 64,
+            ..request(256, 256, 256)
+        };
+        let err = cheapest_gemm_request_for_layout(
+            pinned_all,
+            &a100,
+            (false, 1),
+            GemmReads::NONE,
+            |_, _| Err(GemmPlanError::ProgramUnfit),
+        )
+        .unwrap_err();
+        assert_eq!(err, GemmPlanError::ProgramUnfit);
+        // Gated packed epilogue writes N/2 output columns, not N.
+        let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let plain_req = request(256, 512, 256);
+        let gated_req = GemmPlanRequest { epilogue: GemmEpilogue::SwigluPacked, ..plain_req };
+        let plain_plan = derive_gemm_plan(plain_req, b200).unwrap();
+        let gated_plan = derive_gemm_plan(gated_req, b200).unwrap();
+        let plain_work = gemm_work(&plain_req, &plain_plan, b200.family).unwrap();
+        let gated_work = gemm_work(&gated_req, &gated_plan, b200.family).unwrap();
+        let half_out_bytes = 256.0 * 256.0 * 2.0;
+        assert!(
+            ((plain_work.device_bytes - gated_work.device_bytes) - half_out_bytes).abs() < 1e-6,
+            "gated packed output should write N/2 columns: plain={} gated={}",
+            plain_work.device_bytes,
+            gated_work.device_bytes
+        );
+        // Unscaled mma.sync with narrow packed 4-bit B reaches deep K tiles (32x128x640 on SM80).
+        let packed_reads = GemmReads {
+            a: None,
+            b: Some(RawOperand::Packed { group: 32, words: 4 }),
+        };
+        let deep_base = request(32, 128, 640);
+        let (found_req, found_plan, _) = cheapest_gemm_request_for_layout(
+            deep_base,
+            &a100,
+            (false, 1),
+            packed_reads,
+            |plan, _| {
+                if (plan.tile_m, plan.tile_n, plan.tile_k) == (32, 128, 640) {
+                    Ok(())
+                } else {
+                    Err(GemmPlanError::ProgramUnfit)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!((found_plan.tile_m, found_plan.tile_n, found_plan.tile_k), (32, 128, 640));
+        let deep_key = gemm_plan_rank_key(&found_req, &found_plan, &a100).unwrap().unwrap();
+        let (best_packed_req, best_packed_plan, _) = cheapest_gemm_request_for_layout(
+            deep_base,
+            &a100,
+            (false, 1),
+            packed_reads,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        let best_packed_key =
+            gemm_plan_rank_key(&best_packed_req, &best_packed_plan, &a100).unwrap().unwrap();
+        assert!(
+            best_packed_key <= deep_key,
+            "packed 4-bit B 32x128x640 missed by search: {best_packed_key} > {deep_key}"
+        );
+        // TMA outer box > 256 is rejected for both explicit and automatic plans (SM120 NK & SM100 KN).
+        let sm120 = NvidiaTargetFacts::for_sm(TargetSm::Sm120a).unwrap();
+        let bad_sm120_nk = GemmPlanRequest {
+            requested_tile_m: 32,
+            requested_tile_n: 384,
+            requested_tile_k: 64,
+            ..request(32, 384, 64)
+        };
+        assert!(derive_gemm_plan_for_layout(bad_sm120_nk, sm120, (false, 1), GemmReads::NONE).is_err());
+        let planned_sm120 = plan_stage4_gemm_with_facts(
+            make_spec(TargetSm::Sm120a, request(32, 384, 64)),
+            sm120,
+        )
+        .unwrap();
+        for tma in &planned_sm120.formal_abi.tma_expectations {
+            assert!(
+                tma.box_dim.iter().all(|&d| (1..=256).contains(&d)),
+                "SM120 TMA box out of range: {:?}",
+                tma.box_dim
+            );
+        }
+        let bad_sm100_kn = GemmPlanRequest {
+            requested_tile_m: 128,
+            requested_tile_n: 32,
+            requested_tile_k: 320,
+            ..request(128, 32, 320)
+        };
+        assert!(derive_gemm_plan_for_layout(bad_sm100_kn, b200, (true, 1), GemmReads::NONE).is_err());
+        let planned_sm100_kn = plan_stage4_gemm_with_facts(
+            Stage4GemmSpec {
+                b_kn: true,
+                ..make_spec(TargetSm::Sm100a, request(128, 32, 320))
+            },
+            b200,
+        )
+        .unwrap();
+        for tma in &planned_sm100_kn.formal_abi.tma_expectations {
+            assert!(
+                tma.box_dim.iter().all(|&d| (1..=256).contains(&d)),
+                "SM100 KN TMA box out of range: {:?}",
+                tma.box_dim
+            );
+        }
     }
 
     fn prefill(seq: u32, head_dim: u32, mask: AttentionMask) -> AttentionPlanRequest {
@@ -1412,8 +1854,26 @@ mod tests {
         ] {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let mut cases = vec![
-                (RowPriceSpec::RowNorm { spec: rms_norm_spec(sm, 4096), backward: false, fixed_ctas: None }, 2048, 4096),
-                (RowPriceSpec::RowNorm { spec: rms_norm_spec(sm, 4096), backward: true, fixed_ctas: None }, 2048, 4096),
+                (
+                    RowPriceSpec::RowNorm {
+                        spec: rms_norm_spec(sm, 4096),
+                        backward: false,
+                        fixed_ctas: None,
+                        opts: RowNormPriceOpts::default(),
+                    },
+                    2048,
+                    4096,
+                ),
+                (
+                    RowPriceSpec::RowNorm {
+                        spec: rms_norm_spec(sm, 4096),
+                        backward: true,
+                        fixed_ctas: None,
+                        opts: RowNormPriceOpts::default(),
+                    },
+                    2048,
+                    4096,
+                ),
                 (RowPriceSpec::Swiglu(swiglu_spec(sm, 8192, false)), 2048, 8192),
                 (RowPriceSpec::Swiglu(swiglu_spec(sm, 8192, true)), 2048, 8192),
                 (
@@ -1464,22 +1924,43 @@ mod tests {
                     4096,
                 ),
                 (
-                    RowPriceSpec::MixedSources(MixedSourcesSpec {
+                    RowPriceSpec::MixedSources(
+                        MixedSourcesSpec {
+                            target_sm: sm,
+                            io_dtype: ReductionIoDType::Bf16,
+                            kind: crate::codegen::rows::plan::MixedSourcesKind::Mixture,
+                            sources: 4,
+                            scaled: true,
+                            has_known: false,
+                            has_valid: false,
+                            shifted: false,
+                            accurate: false,
+                            uses_pdl: false,
+                            threads_per_block: 0,
+                            row_width_hint: 4096,
+                        },
+                        MixedSourcesOptions::default(),
+                    ),
+                    1024,
+                    4096,
+                ),
+                (
+                    RowPriceSpec::GatedRead(GatedReadSpec {
                         target_sm: sm,
                         io_dtype: ReductionIoDType::Bf16,
-                        kind: crate::codegen::rows::plan::MixedSourcesKind::Mixture,
-                        sources: 4,
-                        scaled: true,
-                        has_known: false,
-                        has_valid: false,
-                        shifted: false,
+                        up_dtype: ReductionIoDType::Bf16,
+                        out_dtype: ReductionIoDType::Bf16,
+                        ways: 4,
+                        run_cols: 16,
+                        backward: true,
+                        has_other: true,
                         accurate: false,
                         uses_pdl: false,
                         threads_per_block: 0,
-                        row_width_hint: 4096,
+                        row_width_hint: 2048,
                     }),
                     1024,
-                    4096,
+                    2048,
                 ),
                 (
                     RowPriceSpec::Router(RouterSpec {
@@ -1646,11 +2127,35 @@ mod tests {
             shifted: true,
             ..ms_plain
         };
-        let (w_plain, ..) = row_launch_work(RowPriceSpec::MixedSources(ms_plain), 16, 256, &sm103).unwrap();
-        let (w_anch, ..) = row_launch_work(RowPriceSpec::MixedSources(ms_anch), 16, 256, &sm103).unwrap();
+        let (w_plain, ..) = row_launch_work(
+            RowPriceSpec::MixedSources(ms_plain, MixedSourcesOptions::default()),
+            16,
+            256,
+            &sm103,
+        )
+        .unwrap();
+        let (w_anch, ..) = row_launch_work(
+            RowPriceSpec::MixedSources(ms_anch, MixedSourcesOptions::default()),
+            16,
+            256,
+            &sm103,
+        )
+        .unwrap();
+        let (w_bwd, ..) = row_launch_work(
+            RowPriceSpec::MixedSources(
+                ms_anch,
+                MixedSourcesOptions { backward: true, last_partial: true, emit_stream: true },
+            ),
+            16,
+            256,
+            &sm103,
+        )
+        .unwrap();
         assert_eq!(w_plain.whole_reductions, 16.0 * 8.0);
         assert_eq!(w_anch.whole_reductions, 16.0 * 8.0);
         assert!(w_anch.device_bytes > w_plain.device_bytes, "anchored+shifted must include bias and state bytes");
+        assert!(w_bwd.device_bytes > w_anch.device_bytes, "backward+partial+stream must exceed forward bytes");
+        assert!(w_bwd.whole_reductions > w_anch.whole_reductions);
 
         // 3. Router models p_scores writes, E + optional K exps, and cached vs uncached L2 traffic.
         let rt = RouterSpec {
@@ -1715,9 +2220,23 @@ mod tests {
             spec: rms_norm_spec(TargetSm::Sm103a, 4096),
             backward: true,
             fixed_ctas: Some(64),
+            opts: RowNormPriceOpts::default(),
         };
         let (_, bwd_progs, ..) = row_launch_work(bwd_fixed, 2048, 4096, &sm103).unwrap();
         assert_eq!(bwd_progs, 64);
+        let fwd_tot = RowPriceSpec::RowNorm {
+            spec: rms_norm_spec(TargetSm::Sm103a, 4096),
+            backward: false,
+            fixed_ctas: None,
+            opts: RowNormPriceOpts {
+                weight_dtype: Some(ReductionIoDType::F32),
+                has_total: true,
+                ..Default::default()
+            },
+        };
+        let (w_tot, _, _, smem_tot, _) = row_launch_work(fwd_tot, 2048, 4096, &sm103).unwrap();
+        assert_eq!(w_tot.whole_reductions, 0.0);
+        assert!(smem_tot <= 512);
     }
 
     #[test]
