@@ -379,6 +379,7 @@ variants!(Action {
     3 => Zero,
     4 => Exchange(exchange, shapes),
     5 => Loop { until, own, steps },
+    6 => Transfer { channel, to_host },
 });
 variants!(Until { 0 => Count(count), 1 => Zero(flag) });
 
@@ -516,6 +517,9 @@ variants!(Op {
     34 => PartitionId,
     35 => Unknown(name),
     36 => Place(space),
+    37 => After,
+    38 => Send { channel },
+    39 => Recv { channel },
 });
 fields!(Gather { from, starts });
 fields!(Scatter { to, starts, by });

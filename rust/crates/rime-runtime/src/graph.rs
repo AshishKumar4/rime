@@ -337,10 +337,26 @@ unsafe impl Send for Run {}
 // SAFETY: as above: a shared `Run` only launches, from code that has `&mut Graph`.
 unsafe impl Sync for Run {}
 
-/// A graph of a run's, by its number, or a loop of them.
+/// A graph of a run's, by its number, a loop of them, or a transfer to or from the host (`Step::transfer`).
 enum Piece {
     Graph(usize),
     Loop { until: Turned, body: Vec<Piece> },
+    Transfer { channel: i64, slot: Option<usize>, bytes: usize, to_host: bool },
+}
+
+/// Where a replay's transfers go ([`Step::transfer`]): the host's own calls, by channel.
+pub trait Host {
+    /// Takes what the replay sends on `channel`.
+    fn send(&self, channel: i64, bytes: &[u8]) -> Result<(), String>;
+    /// Fills `into` with what the replay receives on `channel`.
+    fn receive(&self, channel: i64, into: &mut [u8]) -> Result<(), String>;
+}
+
+/// A replay's host, and where the step's slots are for it.
+#[derive(Clone, Copy)]
+pub(crate) struct Hosted<'h> {
+    pub(crate) host: Option<&'h dyn Host>,
+    pub(crate) addresses: &'h [sys::CUdeviceptr],
 }
 
 /// How long a loop the host turns goes on: so many turns, or while the word at this address is not zero.
@@ -351,18 +367,19 @@ enum Turned {
 }
 
 impl Run {
-    /// Puts it on `stream`, waiting there for the word that says whether a loop goes on.
+    /// Puts it on `stream`, waiting there for the word that says whether a loop goes on, and for what is before each
+    /// transfer, which `hosted` takes or gives.
     ///
     /// # Safety
     /// `stream` must be of its context, which must be current, and nothing else may launch its graphs meanwhile.
-    pub(crate) unsafe fn launch(&self, stream: sys::CUstream) -> Result<(), DriverError> {
+    pub(crate) unsafe fn launch(&self, stream: sys::CUstream, hosted: Hosted<'_>) -> Result<(), RuntimeError> {
         // SAFETY: the caller's promise.
-        unsafe { self.run(&self.pieces, stream) }
+        unsafe { self.run(&self.pieces, stream, hosted) }
     }
 
     /// # Safety
     /// As for [`launch`](Self::launch).
-    unsafe fn run(&self, pieces: &[Piece], stream: sys::CUstream) -> Result<(), DriverError> {
+    unsafe fn run(&self, pieces: &[Piece], stream: sys::CUstream, hosted: Hosted<'_>) -> Result<(), RuntimeError> {
         for piece in pieces {
             match piece {
                 // SAFETY: the caller's promise, and the graph is complete.
@@ -370,20 +387,49 @@ impl Run {
                 Piece::Loop { until: Turned::Turns(turns), body } => {
                     for _ in 0..*turns {
                         // SAFETY: as above.
-                        unsafe { self.run(body, stream) }?;
+                        unsafe { self.run(body, stream, hosted) }?;
                     }
                 }
                 Piece::Loop { until: Turned::Zero(flag), body } => {
                     // SAFETY: as above, and the word is the step's, which its graphs write.
                     while unsafe { word(*flag, stream) }? != 0 {
                         // SAFETY: as above.
-                        unsafe { self.run(body, stream) }?;
+                        unsafe { self.run(body, stream, hosted) }?;
+                    }
+                }
+                &Piece::Transfer { channel, slot, bytes, to_host } => {
+                    let failed = |why: String| RuntimeError::Transfer { channel, why };
+                    let host = hosted.host.ok_or_else(|| failed("the replay has no host".into()))?;
+                    let address = slot.map(|slot| hosted.addresses[slot]);
+                    let mut on_host = vec![0u8; bytes];
+                    if to_host {
+                        if let Some(address) = address {
+                            // SAFETY: the slot holds `bytes` bytes, as does `on_host`, which the wait keeps.
+                            unsafe { copied(stream, || sys::cuMemcpyDtoHAsync_v2(on_host.as_mut_ptr().cast(), address, bytes, stream)) }?;
+                        }
+                        host.send(channel, &on_host).map_err(failed)?;
+                    } else {
+                        host.receive(channel, &mut on_host).map_err(failed)?;
+                        if let Some(address) = address {
+                            // SAFETY: as above.
+                            unsafe { copied(stream, || sys::cuMemcpyHtoDAsync_v2(address, on_host.as_ptr().cast(), bytes, stream)) }?;
+                        }
                     }
                 }
             }
         }
         Ok(())
     }
+}
+
+/// Puts the copy `copy` on `stream` and waits for all on it to be done.
+///
+/// # Safety
+/// The copy's memory must be there until it is done, and `stream` must be of the current context.
+unsafe fn copied(stream: sys::CUstream, copy: impl FnOnce() -> sys::CUresult) -> Result<(), DriverError> {
+    copy().result()?;
+    // SAFETY: the caller's promise.
+    unsafe { sys::cuStreamSynchronize(stream) }.result()
 }
 
 /// The word at `at` once all that is on `stream` is done.
@@ -404,6 +450,11 @@ impl Graph {
     /// How the step was ordered and its workspace packed.
     pub fn plan(&self) -> &StepPlan {
         &self.plan
+    }
+
+    /// Where each slot is, of those that are memory and are known: after a replay, its arguments too.
+    pub(crate) fn addresses(&self) -> &[u64] {
+        &self.layout.addresses
     }
 
     pub(crate) fn context(&self) -> &Arc<Context> {
@@ -907,7 +958,7 @@ fn of_device(frame: &Frame, gpu: &Gpu) -> bool {
             among.as_ref().is_none_or(|among| Arc::ptr_eq(among.network(), gpu.network()))
         }
         Action::Loop { body, .. } => of_device(body, gpu),
-        Action::Fill { .. } | Action::Copy { .. } | Action::Count { .. } | Action::Test { .. } => {
+        Action::Fill { .. } | Action::Copy { .. } | Action::Count { .. } | Action::Test { .. } | Action::Transfer { .. } => {
             true
         }
     })
@@ -966,26 +1017,49 @@ impl Builder<'_> {
     fn pieces(&mut self, frame: &Frame, plan: &StepPlan) -> Result<Vec<Piece>, RuntimeError> {
         let mut pieces = Vec::new();
         let (mut start, mut loops) = (0, plan.loops.iter());
+        // Each graph is built in the order of the operations, as what it takes of the step's launches and collectives
+        // comes in that order (`Cursor`): what is before a piece, before what is in it.
         for (nth, node) in frame.nodes.iter().enumerate() {
-            let Action::Loop { condition, until, ref body, .. } = node.action else { continue };
-            let (_, turn) = loops.next().expect("every loop has a plan");
-            if !self.hosted[condition] {
-                continue;
-            }
-            if start < nth {
-                pieces.push(self.graph_of(frame, plan, start..nth)?);
-            }
-            let until = match until {
-                Until::Turns(turns) => Turned::Turns(turns),
-                Until::Zero(flag) => Turned::Zero(self.layout.addresses[flag]),
+            let piece = match node.action {
+                Action::Transfer { channel, slot, to_host } => {
+                    self.graph_before(&mut pieces, (frame, plan), start..nth)?;
+                    let bytes = slot.map_or(0, |slot| self.layout.slots[slot].bytes as usize);
+                    Piece::Transfer { channel, slot, bytes, to_host }
+                }
+                Action::Loop { condition, until, ref body, .. } => {
+                    let (_, turn) = loops.next().expect("every loop has a plan");
+                    if !self.hosted[condition] {
+                        continue;
+                    }
+                    self.graph_before(&mut pieces, (frame, plan), start..nth)?;
+                    let until = match until {
+                        Until::Turns(turns) => Turned::Turns(turns),
+                        Until::Zero(flag) => Turned::Zero(self.layout.addresses[flag]),
+                    };
+                    Piece::Loop { until, body: self.pieces(body, turn)? }
+                }
+                _ => continue,
             };
-            pieces.push(Piece::Loop { until, body: self.pieces(body, turn)? });
+            pieces.push(piece);
             start = nth + 1;
         }
         if start < frame.nodes.len() {
             pieces.push(self.graph_of(frame, plan, start..frame.nodes.len())?);
         }
         Ok(pieces)
+    }
+
+    /// Adds to `pieces` a graph of the operations `range` of `frame`, where there are any.
+    fn graph_before(
+        &mut self,
+        pieces: &mut Vec<Piece>,
+        (frame, plan): (&Frame, &StepPlan),
+        range: Range<usize>,
+    ) -> Result<(), RuntimeError> {
+        if !range.is_empty() {
+            pieces.push(self.graph_of(frame, plan, range)?);
+        }
+        Ok(())
     }
 
     /// A graph of its own of the operations `range` of `frame`.
@@ -1057,6 +1131,8 @@ impl Builder<'_> {
             let given = self.layout.uses_arguments(node);
             nodes.push(match node.action {
                 Action::Collective { .. } => self.collective(graph, &waits)?,
+                // The host's, between the graphs of a run (`pieces`).
+                Action::Transfer { .. } => self.empty(graph, &waits)?,
                 Action::Launch { .. } | Action::Fill { .. } | Action::Copy { .. } => {
                     let added = self.plain(graph, &waits, &node.action)?;
                     if given {
@@ -1330,6 +1406,8 @@ fn hosted_loops(frame: &Frame, captured: &[Captured], at: &mut usize, hosted: &m
                 calls_host |= captured[*at].calls_host;
                 *at += 1;
             }
+            // The host takes part in each turn of a loop around a transfer.
+            Action::Transfer { .. } => turned = true,
             Action::Loop { condition, until, body, .. } => {
                 let (calls, within) = hosted_loops(body, captured, at, hosted);
                 hosted[*condition] = within || (calls && matches!(until, Until::Zero(_)));

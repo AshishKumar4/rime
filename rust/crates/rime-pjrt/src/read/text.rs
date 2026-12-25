@@ -692,6 +692,17 @@ impl<'t, 'm> Parser<'t, 'm> {
         if !self.take("<")? {
             return Ok(Attr::Other(name.into()));
         }
+        // `#stablehlo.channel_handle<handle = 1, type = 2>`, as a dictionary of the two.
+        if name == "stablehlo.channel_handle" {
+            let fields = self.list(">", |parser| {
+                let field = parser.word("a field of a channel handle")?.to_owned();
+                parser.expect("=")?;
+                let ty = parser.type_id(Type::Element("i64".into()));
+                let value = parser.integer()?;
+                Ok((field, parser.attr_id(Attr::Integer { ty, value })))
+            })?;
+            return Ok(Attr::Dict(fields));
+        }
         // `#stablehlo<precision DEFAULT>`.
         if name == "stablehlo" {
             let kind = self.word("an attribute of the stablehlo dialect")?;

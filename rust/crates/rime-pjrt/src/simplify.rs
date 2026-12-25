@@ -13,8 +13,9 @@ use crate::eval::{self, Alone, Bytes};
 use crate::flat::rename;
 use crate::program::{Literal, Node, Op, Program, Shape, Value};
 
-/// What makes two nodes of one body alike: what they do, of what, and what they make.
-type Key = (String, Vec<Value>, Vec<Value>, Vec<Shape>);
+/// What makes two nodes of one body alike: what they do, their bodies by what those compute, of what, and what they
+/// make. A constant is what it holds, which is not written out as text.
+type Key = (String, Option<Literal>, Vec<Value>, Vec<Value>, Vec<Shape>);
 
 /// Folds and joins what `program`, which is as `flat` has it, computes.
 pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
@@ -64,9 +65,69 @@ fn constant(value: Value, literal: Literal) -> Node {
 /// What makes `node` alike to others, where it computes nothing but its results of its operands. An exchange is met by
 /// other devices, and what goes on in a loop, a branch or a device's own part has values of its own.
 fn key(program: &Program, node: &Node) -> Option<Key> {
-    let own = matches!(node.op, Op::Exchange(_) | Op::While { .. } | Op::Case { .. } | Op::Manual { .. } | Op::Unknown(_));
+    let own = matches!(
+        node.op,
+        Op::Exchange(_)
+            | Op::While { .. }
+            | Op::Case { .. }
+            | Op::Manual { .. }
+            | Op::Unknown(_)
+            | Op::After
+            | Op::Send { .. }
+            | Op::Recv { .. }
+    );
+    if own {
+        return None;
+    }
     let made = node.results.iter().map(|value| program.values[*value].clone()).collect();
-    (!own).then(|| (format!("{:?}", node.op), node.operands.clone(), node.captures.clone(), made))
+    let (op, held) = match &node.op {
+        Op::Constant(literal) => (String::new(), Some(literal.clone())),
+        op => (what(program, op), None),
+    };
+    Some((op, held, node.operands.clone(), node.captures.clone(), made))
+}
+
+/// What `op` does, as text, its bodies and its composite's function by what they compute and not by their numbers:
+/// each call of a function has bodies of its own, which compute alike where the calls do.
+fn what(program: &Program, op: &Op) -> String {
+    let mut own = op.clone();
+    match &mut own {
+        Op::Composite(composite) => composite.function = usize::MAX,
+        Op::Reduce { body, .. } | Op::Sort { body, .. } | Op::Merge { body, .. } => *body = usize::MAX,
+        _ => {}
+    }
+    let bodies = match op {
+        Op::Composite(composite) => vec![program.functions[composite.function].body],
+        op => op.bodies(),
+    };
+    let bodies: Vec<String> = bodies.into_iter().map(|body| body_text(program, body)).collect();
+    if bodies.is_empty() { format!("{own:?}") } else { format!("{own:?} {bodies:?}") }
+}
+
+/// What `body` computes, as text: its values by where they are made in it, those around it by themselves.
+fn body_text(program: &Program, body: usize) -> String {
+    let body = &program.bodies[body];
+    let mut names: HashMap<Value, usize> = HashMap::new();
+    let mut text = String::new();
+    let name = |value: &Value, names: &HashMap<Value, usize>| match names.get(value) {
+        Some(nth) => format!("{nth}"),
+        None => format!("around {value}"),
+    };
+    for arg in &body.args {
+        names.insert(*arg, names.len());
+        text.push_str(&format!("{:?};", program.values[*arg]));
+    }
+    for node in &body.nodes {
+        let read: Vec<String> = node.operands.iter().chain(&node.captures).map(|value| name(value, &names)).collect();
+        text.push_str(&format!("{} {read:?};", what(program, &node.op)));
+        for result in &node.results {
+            names.insert(*result, names.len());
+            text.push_str(&format!("{:?};", program.values[*result]));
+        }
+    }
+    let results: Vec<String> = body.results.iter().map(|value| name(value, &names)).collect();
+    text.push_str(&format!("{results:?}"));
+    text
 }
 
 /// Whether each element that `op` makes is of an element of each operand at one place, by itself: so of operands that
@@ -102,6 +163,9 @@ fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Re
             | Op::Constrain(_)
             | Op::Place(_)
             | Op::Unknown(_)
+            | Op::After
+            | Op::Send { .. }
+            | Op::Recv { .. }
     );
     let read: Vec<Value> = node.operands.iter().chain(&node.captures).copied().collect();
     let numbers = read.iter().chain(&node.results).all(|value| program.values[*value].element.is_number());
@@ -141,5 +205,91 @@ fn literal(bytes: &[u8], shape: &Shape) -> Literal {
     match elements.next() {
         Some(first) if elements.all(|element| element == first) => Literal { bytes: first.to_vec(), splat: true },
         _ => Literal { bytes: bytes.to_vec(), splat: false },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two calls of one function on the same operand, as a decode's layers each ask for the places of their rows by a
+    /// sum over a window, compute the same: once, and so does what is made of either.
+    #[test]
+    fn what_two_calls_compute_of_the_same_is_computed_once() {
+        let (rows, floats) = ("tensor<64x1xi32>", "tensor<64x1xf32>");
+        let module = format!(
+            "\"builtin.module\"() ({{
+               \"func.func\"() <{{sym_name = \"main\", function_type = ({rows}) -> ({floats}, {floats})}}> ({{
+                 ^bb0(%x: {rows}):
+                 %a = \"func.call\"(%x) <{{callee = @cumsum}}> : ({rows}) -> {rows}
+                 %b = \"func.call\"(%x) <{{callee = @cumsum}}> : ({rows}) -> {rows}
+                 %fa = \"stablehlo.convert\"(%a) : ({rows}) -> {floats}
+                 %fb = \"stablehlo.convert\"(%b) : ({rows}) -> {floats}
+                 %ca = \"stablehlo.cosine\"(%fa) : ({floats}) -> {floats}
+                 %cb = \"stablehlo.cosine\"(%fb) : ({floats}) -> {floats}
+                 \"func.return\"(%ca, %cb) : ({floats}, {floats}) -> ()
+               }}) : () -> ()
+               \"func.func\"() <{{sym_name = \"cumsum\", sym_visibility = \"private\", function_type = ({rows}) -> {rows}}}> ({{
+                 ^bb0(%arg: {rows}):
+                 %z = \"stablehlo.constant\"() <{{value = dense<0> : tensor<i32>}}> : () -> tensor<i32>
+                 %w = \"stablehlo.reduce_window\"(%arg, %z) <{{window_dimensions = array<i64: 1, 1>}}> ({{
+                   ^bb0(%l: tensor<i32>, %r: tensor<i32>):
+                   %s = \"stablehlo.add\"(%l, %r) : (tensor<i32>, tensor<i32>) -> tensor<i32>
+                   \"stablehlo.return\"(%s) : (tensor<i32>) -> ()
+                 }}) : ({rows}, tensor<i32>) -> {rows}
+                 \"func.return\"(%w) : ({rows}) -> ()
+               }}) : () -> ()
+             }}) : () -> ()"
+        );
+        let program = Program::read(module.as_bytes()).expect("a program");
+        let mut program = crate::flat::flat(&program).expect("a flat program");
+        simplify(&mut program).expect("simplified");
+        let cosines = program.bodies.iter().flat_map(|body| &body.nodes);
+        let cosines = cosines.filter(|node| matches!(node.op, Op::Unary(crate::program::Unary::Cosine))).count();
+        assert_eq!(cosines, 1);
+    }
+
+    /// Calls of a function that calls another for the sums of all before each element, on one operand, as each of an
+    /// expert layer's products asks for where its groups end, are one sum.
+    #[test]
+    fn calls_of_a_running_sum_on_one_operand_are_one() {
+        let (counts, ends) = ("tensor<16xi32>", "tensor<17xi32>");
+        let module = format!(
+            "\"builtin.module\"() ({{
+               \"func.func\"() <{{sym_name = \"main\", function_type = ({counts}) -> ({ends}, {ends}, {ends})}}> ({{
+                 ^bb0(%x: {counts}):
+                 %z = \"stablehlo.constant\"() <{{value = dense<0> : tensor<1xi32>}}> : () -> tensor<1xi32>
+                 %a = \"func.call\"(%x) <{{callee = @outer}}> : ({counts}) -> {counts}
+                 %b = \"func.call\"(%x) <{{callee = @outer}}> : ({counts}) -> {counts}
+                 %c = \"func.call\"(%x) <{{callee = @outer}}> : ({counts}) -> {counts}
+                 %ea = \"stablehlo.concatenate\"(%z, %a) <{{dimension = 0 : i64}}> : (tensor<1xi32>, {counts}) -> {ends}
+                 %eb = \"stablehlo.concatenate\"(%z, %b) <{{dimension = 0 : i64}}> : (tensor<1xi32>, {counts}) -> {ends}
+                 %ec = \"stablehlo.concatenate\"(%z, %c) <{{dimension = 0 : i64}}> : (tensor<1xi32>, {counts}) -> {ends}
+                 \"func.return\"(%ea, %eb, %ec) : ({ends}, {ends}, {ends}) -> ()
+               }}) : () -> ()
+               \"func.func\"() <{{sym_name = \"outer\", sym_visibility = \"private\", function_type = ({counts}) -> {counts}}}> ({{
+                 ^bb0(%arg: {counts}):
+                 %s = \"func.call\"(%arg) <{{callee = @inner}}> : ({counts}) -> {counts}
+                 \"func.return\"(%s) : ({counts}) -> ()
+               }}) : () -> ()
+               \"func.func\"() <{{sym_name = \"inner\", sym_visibility = \"private\", function_type = ({counts}) -> {counts}}}> ({{
+                 ^bb0(%arg: {counts}):
+                 %zero = \"stablehlo.constant\"() <{{value = dense<0> : tensor<i32>}}> : () -> tensor<i32>
+                 %w = \"stablehlo.reduce_window\"(%arg, %zero) <{{padding = dense<[[15, 0]]> : tensor<1x2xi64>,
+                   window_dimensions = array<i64: 16>}}> ({{
+                   ^bb0(%l: tensor<i32>, %r: tensor<i32>):
+                   %sum = \"stablehlo.add\"(%l, %r) : (tensor<i32>, tensor<i32>) -> tensor<i32>
+                   \"stablehlo.return\"(%sum) : (tensor<i32>) -> ()
+                 }}) : ({counts}, tensor<i32>) -> {counts}
+                 \"func.return\"(%w) : ({counts}) -> ()
+               }}) : () -> ()
+             }}) : () -> ()"
+        );
+        let program = Program::read(module.as_bytes()).expect("a program");
+        let mut program = crate::flat::flat(&program).expect("a flat program");
+        simplify(&mut program).expect("simplified");
+        let nodes = program.bodies.iter().flat_map(|body| &body.nodes);
+        let joined = nodes.filter(|node| matches!(node.op, Op::Concatenate { .. })).count();
+        assert_eq!(joined, 1, "{:?}", program.bodies[program.main().body].nodes);
     }
 }
