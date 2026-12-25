@@ -2982,6 +2982,41 @@ mod tests {
         })
         .is_err());
 
+        // A deterministic backward takes no zeros of `dQ` and aliases nothing: its pass of the queries' gradient writes
+        // `dQ` whole, then its walk of the queries `dK` and `dV`, one launch each, on Hopper and Blackwell.
+        for dev in [h100, target(10, 0, true, 232_448, 8)] {
+            let operands = |laid: bool| bwd_ops(laid)[..7].to_vec();
+            let mut attrs = bwd_req.attrs.clone();
+            attrs.push(("deterministic".into(), AttrValue::Bool(true)));
+            let req = RegionPlanRequest { target: dev, operands: operands(false), attrs, ..bwd_req.clone() };
+            let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap() else {
+                panic!("expected a deterministic attention bwd accepted on sm_{}.{}", dev.sm_major, dev.sm_minor);
+            };
+            assert!(plan.output_aliases.is_empty());
+            let compiled = compile_kernel(&CompileKernelRequest {
+                backend_config: plan.backend_config,
+                target: dev,
+                operands: operands(true),
+                results: bwd_rets(true),
+                output_aliases: Vec::new(),
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .unwrap();
+            let written: Vec<Vec<u32>> = compiled
+                .launches
+                .iter()
+                .map(|launch| {
+                    let results = launch.arg_bindings.iter().filter_map(|arg| match arg {
+                        KernelArgBinding::Result(index) => Some(*index),
+                        _ => None,
+                    });
+                    results.collect()
+                })
+                .collect();
+            assert_eq!(written, [vec![0], vec![1, 2]]);
+        }
+
         // Backward attention with cluster_ctas > 1 is declined consistently instead of dropping cluster.
         let mut clustered_bwd = bwd_req;
         clustered_bwd
