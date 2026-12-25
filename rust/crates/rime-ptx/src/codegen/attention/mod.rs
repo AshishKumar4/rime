@@ -91,6 +91,53 @@ pub enum AttentionMask {
     SlidingWindow { window_size: u32 },
 }
 
+/// Upper bound on key/query tiles walked by one CTA under `mask` for non-cache layouts, shared by
+/// `AttentionCodegenSpec::most_tiles` and CM02 prefill stage capping (`cost.rs`).
+pub fn max_walked_tiles_for_mask(
+    forward: bool,
+    mask: AttentionMask,
+    tile_tokens: u32,
+    block_kv: u32,
+    gqa_ratio: u32,
+) -> u32 {
+    let AttentionMask::SlidingWindow { window_size } = mask else {
+        return u32::MAX;
+    };
+    let (block, tile, heads) =
+        if forward { (tile_tokens, block_kv, 1) } else { (block_kv, tile_tokens, gqa_ratio) };
+    let (block, tile, window) = (u64::from(block), u64::from(tile), u64::from(window_size));
+    if block == 0 || tile == 0 || window == 0 {
+        return u32::MAX;
+    }
+    // Blocks far enough from the first token to see a whole window, at every place relative to the tiles.
+    let first = window.next_multiple_of(block * tile);
+    let tiles_of = |place: u64| {
+        let start = first + place * block;
+        let (from, to) =
+            if forward { (start + 1 - window, start + block) } else { (start, start + block + window - 1) };
+        to.div_ceil(tile) - from / tile
+    };
+    let tiles = (0..tile).map(tiles_of).max().unwrap_or(0) * u64::from(heads);
+    tiles.min(u32::MAX.into()) as u32
+}
+
+/// Normalizes prefill swizzle for `values_in_key` (values share the keys' single TMA map, so the
+/// swizzle fits one CTA's value part). Shared by `plan_attention_with_facts` and `cost.rs`.
+pub fn normalize_prefill_swizzle(
+    dtype: MmaDType,
+    is_bwd: bool,
+    value_cols: u32,
+    cta_div: u32,
+    values_in_key: bool,
+    swizzle: SwizzleMode,
+) -> SwizzleMode {
+    if values_in_key {
+        effective_local_swizzle(dtype, value_part(is_bwd, value_cols) / cta_div.max(1), swizzle)
+    } else {
+        swizzle
+    }
+}
+
 impl AttentionMask {
     /// Canonical string parser shared by `rime-py` and `rime-xla`.
     pub fn from_str_name(mask: &str, window_size: u32) -> Result<Self, String> {
@@ -380,26 +427,16 @@ impl AttentionCodegenSpec {
     /// the query tiles that attend to a block of keys, in all heads that share it. Only a window bounds them, where the
     /// queries' places among the keys are their own (a cache's lie past its earlier keys, at any place in a tile).
     pub(super) fn most_tiles(&self) -> u32 {
-        let AttentionMask::SlidingWindow { window_size } = self.walk_mask() else {
-            return u32::MAX;
-        };
         if self.surface.cache.is_some() {
             return u32::MAX;
         }
-        let forward = matches!(self.direction, AttentionDirection::Forward);
-        let (block, tile, heads) =
-            if forward { (self.tile_tokens(), self.block_kv, 1) } else { (self.block_kv, self.block_q, self.gqa_ratio) };
-        let (block, tile, window) = (u64::from(block), u64::from(tile), u64::from(window_size));
-        // Blocks far enough from the first token to see a whole window, at every place relative to the tiles.
-        let first = window.next_multiple_of(block * tile);
-        let tiles_of = |place: u64| {
-            let start = first + place * block;
-            let (from, to) =
-                if forward { (start + 1 - window, start + block) } else { (start, start + block + window - 1) };
-            to.div_ceil(tile) - from / tile
-        };
-        let tiles = (0..tile).map(tiles_of).max().unwrap_or(0) * u64::from(heads);
-        tiles.min(u32::MAX.into()) as u32
+        max_walked_tiles_for_mask(
+            matches!(self.direction, AttentionDirection::Forward),
+            self.walk_mask(),
+            self.tile_tokens(),
+            self.block_kv,
+            self.gqa_ratio,
+        )
     }
 
     /// The most tiles that one CTA's loop goes over: a call that rounds its probabilities walks its keys twice
@@ -664,11 +701,14 @@ pub fn plan_attention_with_facts(
     // The tiles' extents first: a window's count of tiles walks them.
     spec.tile_family().map_err(AttentionPlanError::Legalize)?;
     let cta_div = if spec.uses_cta_group_2 && forward { 2 } else { 1 };
-    let swizzle = if surface.values_in_key {
-        effective_local_swizzle(spec.dtype, spec.value_part() / cta_div, spec.swizzle)
-    } else {
-        spec.swizzle
-    };
+    let swizzle = normalize_prefill_swizzle(
+        spec.dtype,
+        !forward,
+        spec.value_cols(),
+        cta_div,
+        surface.values_in_key,
+        spec.swizzle,
+    );
     // Packed heads of none are one, as every emitter reads them.
     let normalized_spec = AttentionCodegenSpec {
         stages: spec.stages.min(spec.most_tiles()),
@@ -7323,6 +7363,128 @@ mod tests {
                 );
             }
 
+        }
+    }
+
+    /// Q-stationary backward of heads 256 wide (Qwen4's QSA, row 19720) on Hopper's and Ampere's tensor cores, where
+    /// `dQ` holds a whole row and `dK` and `dV` come in columns as many as a tile has keys: every gradient as the f64
+    /// reference has it, over a partial tile of queries and keys.
+    #[test]
+    fn qsa_backward_takes_heads_256_wide_on_hopper_and_ampere() {
+        use crate::codegen::reduction::ReductionIoDType;
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, read_f32s, run_ptx_grid_3d,
+        };
+
+        let rbf16 = |x: f32| bf16_to_f32(f32_to_bf16(x));
+        let log2e = std::f64::consts::LOG2_E;
+        let (sq, skv, d) = (70usize, 90usize, 256usize);
+        let scale = 1.0 / (d as f64).sqrt();
+        let filled = |len: usize, (step, period, by): (usize, usize, f32)| -> Vec<f32> {
+            (0..len).map(|i| rbf16((((i * step + 1) % period) as f32 - (period / 2) as f32) * by)).collect()
+        };
+        let (q, k, v, d_o) =
+            (filled(sq * d, (7, 11, 0.03)), filled(skv * d, (5, 13, 0.03)), filled(skv * d, (3, 9, 0.12)), filled(sq * d, (11, 7, 0.14)));
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum::<f64>();
+        let row = |of: &[f32], at: usize| -> Vec<f32> { of[at * d..][..d].to_vec() };
+        // The weights of the keys, the output in BF16 and the LSE in base 2 as the forward leaves them.
+        let mut weights = vec![0.0f64; sq * skv];
+        let (mut out, mut lse) = (vec![0.0f32; sq * d], vec![0.0f32; sq]);
+        for qi in 0..sq {
+            let logits: Vec<f64> = (0..skv).map(|ki| dot(&row(&q, qi), &row(&k, ki)) * scale).collect();
+            let peak = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let total: f64 = logits.iter().map(|l| (l - peak).exp()).sum();
+            lse[qi] = ((peak + total.ln()) * log2e) as f32;
+            for ki in 0..skv {
+                weights[qi * skv + ki] = (logits[ki] - peak).exp() / total;
+            }
+            for j in 0..d {
+                out[qi * d + j] = rbf16((0..skv).map(|ki| weights[qi * skv + ki] * f64::from(v[ki * d + j])).sum::<f64>() as f32);
+            }
+        }
+        let (mut dq, mut dk, mut dv) = (vec![0.0f64; sq * d], vec![0.0f64; skv * d], vec![0.0f64; skv * d]);
+        for qi in 0..sq {
+            let along = dot(&row(&out, qi), &row(&d_o, qi));
+            for ki in 0..skv {
+                let p = weights[qi * skv + ki];
+                let ds = p * (dot(&row(&d_o, qi), &row(&v, ki)) - along) * scale;
+                for j in 0..d {
+                    dq[qi * d + j] += ds * f64::from(k[ki * d + j]);
+                    dk[ki * d + j] += ds * f64::from(q[qi * d + j]);
+                    dv[ki * d + j] += p * f64::from(d_o[qi * d + j]);
+                }
+            }
+        }
+        for sm in [TargetSm::Sm90a, TargetSm::Sm80] {
+            let req = AttentionPlanRequest {
+                kind: AttentionScheduleKind::QsaBackward,
+                dtype: MmaDType::Bf16,
+                batch: 1,
+                seq_q: sq as u32,
+                seq_kv: skv as u32,
+                num_q_heads: 1,
+                num_kv_heads: 1,
+                head_dim: d as u32,
+                value_dim: d as u32,
+                page_size: 0,
+                mask: AttentionMask::Full,
+                softcap: false,
+                has_sinks: false,
+                has_doc_ids: false,
+                accurate: true,
+                uses_pdl: false,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: 0,
+                keeps_probabilities: false,
+                staged_key_bytes: 0,
+                values_in_key: false,
+                makes: GRADIENTS_MADE,
+            };
+            let plan = derive_attention_plan(req, NvidiaTargetFacts::for_sm(sm).unwrap()).unwrap();
+            assert!(plan.uses_tensor_core && plan.block_kv < d as u32, "{sm:?}: {plan:?}");
+            let kernel = emit_qsa_attention_bwd_ptx(QsaAttentionSpec { target_sm: sm, io_dtype: ReductionIoDType::Bf16, req })
+                .unwrap_or_else(|why| panic!("{sm:?}: {why}"));
+            let ran = run_ptx_grid_3d(
+                &kernel.ptx_text,
+                [sq.div_ceil(plan.block_q as usize) as u32, 1, 1],
+                kernel.threads_per_block,
+                kernel.smem_bytes,
+                &[
+                    ("p_q", ParamVal::Buf(0)),
+                    ("p_k", ParamVal::Buf(1)),
+                    ("p_v", ParamVal::Buf(2)),
+                    ("p_o", ParamVal::Buf(3)),
+                    ("p_do", ParamVal::Buf(4)),
+                    ("p_lse", ParamVal::Buf(5)),
+                    ("p_dq", ParamVal::Buf(6)),
+                    ("p_dk", ParamVal::Buf(7)),
+                    ("p_dv", ParamVal::Buf(8)),
+                    ("p_batch", ParamVal::U32(1)),
+                    ("p_seq_q", ParamVal::U32(sq as u32)),
+                    ("p_seq_kv", ParamVal::U32(skv as u32)),
+                    ("p_scale_log2e", ParamVal::F32((scale * log2e) as f32)),
+                    ("p_softcap", ParamVal::F32(0.0)),
+                ],
+                vec![
+                    bf16_bytes(&q),
+                    bf16_bytes(&k),
+                    bf16_bytes(&v),
+                    bf16_bytes(&out),
+                    bf16_bytes(&d_o),
+                    f32_bytes(&lse),
+                    vec![0u8; sq * d * 2],
+                    vec![0u8; skv * d * 4],
+                    vec![0u8; skv * d * 4],
+                ],
+            );
+            let got = [read_bf16s(&ran.buffers[6]), read_f32s(&ran.buffers[7]), read_f32s(&ran.buffers[8])];
+            for ((name, got), want) in ["dQ", "dK", "dV"].into_iter().zip(&got).zip([&dq, &dk, &dv]) {
+                for (i, (got, want)) in got.iter().zip(want.iter()).enumerate() {
+                    assert!((f64::from(*got) - want).abs() < 3e-2 * want.abs().max(1.0), "{sm:?} {name}[{i}] got={got} ref={want}");
+                }
+            }
         }
     }
 
