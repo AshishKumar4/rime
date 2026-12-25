@@ -11,10 +11,11 @@ use crate::compile::compile_kernel;
 use crate::cubin_cache::{self, CubinCacheError};
 use crate::fusion_wire::{GraphRewriteRequest, rewrite_computation};
 use crate::plan::{PlanOutcome, plan_region};
-use crate::wire::{CompileKernelRequest, MAX_WIRE_BYTES, RegionPlanRequest};
+use crate::wire::{CompileKernelRequest, RegionPlanRequest};
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
-const _: () = assert!(MAX_WIRE_BYTES <= isize::MAX as usize);
+/// Maximum slice length permitted by Rust's `std::slice::from_raw_parts` contract.
+const MAX_FFI_SLICE_BYTES: usize = isize::MAX as usize;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rime_xla_abi_version() -> u32 {
@@ -41,7 +42,7 @@ pub unsafe extern "C" fn rime_xla_plan_region(
         dispatch_c_api(
             req_ptr,
             req_len,
-            MAX_WIRE_BYTES,
+            MAX_FFI_SLICE_BYTES,
             out_plan,
             out_err,
             "out_plan is null",
@@ -92,7 +93,7 @@ pub unsafe extern "C" fn rime_xla_compile_kernel(
         dispatch_c_api(
             req_ptr,
             req_len,
-            MAX_WIRE_BYTES,
+            MAX_FFI_SLICE_BYTES,
             out_kernel,
             out_err,
             "out_kernel is null",
@@ -153,7 +154,7 @@ pub unsafe extern "C" fn rime_xla_cubin_cache_get(
         dispatch_c_api(
             req_ptr,
             req_len,
-            MAX_WIRE_BYTES,
+            MAX_FFI_SLICE_BYTES,
             out_cubin,
             out_err,
             "out_cubin is null",
@@ -187,7 +188,7 @@ pub unsafe extern "C" fn rime_xla_cubin_cache_put(
         dispatch_c_api(
             req_ptr,
             req_len,
-            MAX_WIRE_BYTES,
+            MAX_FFI_SLICE_BYTES,
             out_unused,
             out_err,
             "out_unused is null",
@@ -217,7 +218,7 @@ pub unsafe extern "C" fn rime_xla_rewrite_computation(
         dispatch_c_api(
             req_ptr,
             req_len,
-            MAX_WIRE_BYTES,
+            MAX_FFI_SLICE_BYTES,
             out_rewrites,
             out_err,
             "out_rewrites is null",
@@ -690,7 +691,7 @@ mod tests {
             dispatch_c_api(
                 ptr::null(),
                 0,
-                MAX_WIRE_BYTES,
+                MAX_FFI_SLICE_BYTES,
                 &mut panic_res,
                 &mut panic_err,
                 "out_res is null",
@@ -718,7 +719,7 @@ mod tests {
             dispatch_c_api(
                 ptr::null(),
                 0,
-                MAX_WIRE_BYTES,
+                MAX_FFI_SLICE_BYTES,
                 &mut bomb_res,
                 &mut bomb_err,
                 "out_res is null",

@@ -970,7 +970,7 @@ def guarantees : List Guarantee := [
     domain := "every DeviceTarget: no panic, never promotes Base to Accelerated, never emits TPU" },
   { entry := `rime_xla.wire.is_valid_minor_to_major,
     proof := `Rime.Xla.is_valid_minor_to_major_spec
-    domain := "every rank and slice: no panic; true iff rank <= 16 and slice is a permutation of 0..rank" },
+    domain := "every rank and slice: no panic; true iff slice is a permutation of 0..rank" },
   { entry := `rime_xla.plan.driver_ptx_supports_target,
     proof := `Rime.Xla.driver_ptx_supports_target_spec
     domain := "every TargetSm and driver (major, minor): accepts (0, 0) AOT or >= RimeFacts.TargetSm::min_ptx_isa"
