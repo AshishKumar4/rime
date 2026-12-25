@@ -23,13 +23,19 @@ use crate::codegen::recurrence::gates::{GATE_LAW_F32, LN_2_BITS, emit_sigmoid, e
 use crate::codegen::recurrence::lanes::emit_mask_ptr;
 
 /// A selective walk's values a token of its turn, a thread's registers at its walk back's peak: its step, its write
-/// `delta x`, its output's cotangent, the two sums its gradients gather, and a state's decay, entering state and
-/// halved B and C gradient.
-const TURN_VALUES: u32 = 8;
+/// `delta x`, its output's cotangent, the two sums its gradients gather, a state's decay, entering state and halved
+/// B and C gradient, and its three predicates (whether it lies in the row, in the call, and opens a document:
+/// `emit_tokens`), live across the walk, which past a thread's seven predicate registers ptxas holds in general
+/// ones.
+const TURN_VALUES: u32 = 11;
 
 /// A forked walk's further registers a token of its turn (`WalkSlots`): its table addresses, the slot it loads, its
-/// gradient's and the held slot it stores, a pair each.
-const FORKED_VALUES: u32 = 6;
+/// gradient's and the held slot it stores, a pair each, and its two predicates (whether it takes states up and
+/// whether it leaves them).
+const FORKED_VALUES: u32 = 8;
+
+/// The tokens of a turn whose B and C rows a walk back holds at once (`WalkBody::chunk`).
+const CHUNK: u32 = 4;
 
 /// A token's registers in a turn of a walk, forked or not.
 fn turn_values(forked: bool) -> u32 {
@@ -37,9 +43,9 @@ fn turn_values(forked: bool) -> u32 {
 }
 
 /// A thread's registers beside its turn's (`TURN_VALUES`): its rates, its states' carries and its rates' gradient a
-/// state each, its skip, its bias and their gradients, and the walk's scalars.
+/// state each, its skip, its bias and their gradients, a chunk's B and C rows (`CHUNK`), and the walk's scalars.
 fn held(states: u32) -> u32 {
-    3 * states + 4 + WALK_SCALARS
+    3 * states + 4 + 2 * CHUNK + WALK_SCALARS
 }
 
 /// The turn of a selective walk of `states` states, both directions': the most tokens, a power of two, whose values
@@ -433,7 +439,7 @@ impl WalkBody<'_> {
 
     /// The tokens of a chunk of staged values a transfer moves: four, or the turn where shorter.
     fn chunk(&self) -> u32 {
-        self.layout.turn.min(4)
+        self.layout.turn.min(CHUNK)
     }
 
     /// Each span's map to the scratch's maps: each state's decay `prod a_t` (rows `n`) and its last state from zero
