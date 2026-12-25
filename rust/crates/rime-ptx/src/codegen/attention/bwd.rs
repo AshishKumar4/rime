@@ -3872,7 +3872,8 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         ]);
     };
     let step = |body: &mut Vec<String>, pass: Pass| {
-        if reduces && pass.keys() {
+        // A tile staged by the step before, where a walk takes more than one.
+        if reduces && pass.keys() && spec.most_tiles() > 1 {
             send(body, pass.tag());
         }
         if !keys_walk {
