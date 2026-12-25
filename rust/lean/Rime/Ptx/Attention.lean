@@ -1197,6 +1197,87 @@ private theorem checked_aligned_tile_bytes_spec (dt : codegen.ir.MmaDType) (elem
       rw [← ho]
       exact alignUp1024_eq_of_bounds h1 h2 h3
 
+/-- Whether a family's products take an fp32 gradient's halves from tiles (`halves_tiled`), as `halvesTiled` has it. -/
+@[step]
+private theorem halves_tiled_spec (family : codegen.legalize.NvidiaIsaFamily) :
+    codegen.attention.plan.halves_tiled family ⦃ b => b = halvesTiled family ⦄ := by
+  unfold codegen.attention.plan.halves_tiled halvesTiled
+  cases family <;> simp
+
+/-- An fp32 gradient's halves' tiles (`halves_bytes`), as `halvesBytes` has them. -/
+@[step]
+private theorem halves_bytes_spec (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+    (split : Bool) (elems : Std.U32) :
+    codegen.attention.plan.halves_bytes family dtype split elems ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok b => b.val = halvesBytes family dtype split elems.val ⦄ := by
+  unfold codegen.attention.plan.halves_bytes
+  cases split
+  · simp [halvesBytes]
+  · simp only [↓reduceIte]
+    step as ⟨t, ht⟩
+    cases t
+    · simp [halvesBytes, ← ht]
+    · simp only [↓reduceIte]
+      step as ⟨r, hr⟩
+      cases r with
+      | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+      | Ok val =>
+        simp only [attn_try_branch_ok, bind_ok, lift]
+        cases hm : U32.checked_mul val 2#u32 with
+        | none => simp only [WP.spec_ok]
+        | some v =>
+          have hv := attn_u32_checked_mul_some hm
+          have h2 : (2#u32 : U32).val = 2 := by decide
+          have hc : (true = true ∧ halvesTiled family = true) := ⟨rfl, ht.symm⟩
+          simp only [WP.spec_ok, halvesBytes, hc, ↓reduceIte]
+          rw [hv, h2, hr]
+          omega
+
+/-- A delta call's tiles of its output gradient (`delta_grad_bytes`), as `deltaGradBytes` has them. -/
+@[step]
+private theorem delta_grad_bytes_spec (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+    (split : Bool) (elems : Std.U32) :
+    codegen.attention.plan.delta_grad_bytes family dtype split elems ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok b => b.val = deltaGradBytes family dtype split elems.val ⦄ := by
+  unfold codegen.attention.plan.delta_grad_bytes
+  -- Its words' tiles (`grad_dtype`), where the products take no halves' tiles.
+  have words : ∀ (md : codegen.ir.MmaDType), md = gradDt dtype split → ¬(split = true ∧ halvesTiled family = true) →
+      codegen.attention.plan.checked_aligned_tile_bytes md elems ⦃ r =>
+        match r with
+        | .Err _ => True
+        | .Ok b => b.val = deltaGradBytes family dtype split elems.val ⦄ := by
+    intro md hmd hc
+    apply WP.spec_mono (checked_aligned_tile_bytes_spec md elems)
+    intro r hr
+    cases r with
+    | Err _ => trivial
+    | Ok b =>
+      simp only [deltaGradBytes, hc, ↓reduceIte, ← hmd]
+      exact hr
+  cases split
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    step as ⟨md, hmd⟩
+    exact words md hmd (by simp)
+  · simp only [↓reduceIte]
+    step as ⟨t, ht⟩
+    cases t
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      step as ⟨md, hmd⟩
+      exact words md hmd (by rw [← ht]; decide)
+    · simp only [↓reduceIte]
+      apply WP.spec_mono (halves_bytes_spec family dtype true elems)
+      intro r hr
+      cases r with
+      | Err _ => trivial
+      | Ok b =>
+        have hc : (true = true ∧ halvesTiled family = true) := ⟨rfl, ht.symm⟩
+        simp only [deltaGradBytes, hc, ↓reduceIte]
+        exact hr
+
 @[step]
 private theorem prefill_pv_k_spec
     (is_blackwell_dc is_bwd : Bool) (dtype : codegen.ir.MmaDType) (block_kv : Std.U32) :
@@ -2318,27 +2399,39 @@ private theorem compute_prefill_smem_for_cfg_spec
                                       rw [hv4, hr1, hr2] at hv9
                                       rw [hr3] at hv8
                                       dsimp only
-                                      -- A third tile of probabilities, where the CTA holds one.
-                                      apply WP.spec_bind (owns_probability_tile_spec cfg.family cfg.block_kv cfg.head_dim
-                                        cfg.value_dim cfg.key_grads cfg.keeps_probabilities)
-                                      intro owns howns
-                                      rw [← howns]
-                                      cases owns
-                                      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-                                        unfold prefillSmemBytesMin
-                                        dsimp only
-                                        simp only [Bool.false_eq_true, ↓reduceIte]
-                                        split_ifs at hv8 ⊢ <;> omega
-                                      · simp only [↓reduceIte]
-                                        cases ha12 : U32.checked_add v11 val3 with
+                                      -- An fp32 output gradient's halves' tiles (`halves_bytes`).
+                                      step as ⟨rh, hrh⟩
+                                      cases rh with
+                                      | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+                                      | Ok hb =>
+                                        simp only [attn_try_branch_ok, bind_ok]
+                                        rw [hv5] at hrh
+                                        cases ha13 : U32.checked_add v11 hb with
                                         | none => simp only [WP.spec_ok]
-                                        | some v12 =>
-                                          have hv12 := attn_u32_checked_add_some ha12
-                                          simp only [WP.spec_ok]
-                                          unfold prefillSmemBytesMin
+                                        | some v13 =>
+                                          have hv13 := attn_u32_checked_add_some ha13
                                           dsimp only
-                                          simp only [↓reduceIte]
-                                          split_ifs at hv8 ⊢ <;> omega
+                                          -- A third tile of probabilities, where the CTA holds one.
+                                          apply WP.spec_bind (owns_probability_tile_spec cfg.family cfg.block_kv cfg.head_dim
+                                            cfg.value_dim cfg.key_grads cfg.keeps_probabilities)
+                                          intro owns howns
+                                          rw [← howns]
+                                          cases owns
+                                          · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+                                            unfold prefillSmemBytesMin
+                                            dsimp only
+                                            simp only [Bool.false_eq_true, ↓reduceIte]
+                                            split_ifs at hv8 ⊢ <;> omega
+                                          · simp only [↓reduceIte]
+                                            cases ha12 : U32.checked_add v13 val3 with
+                                            | none => simp only [WP.spec_ok]
+                                            | some v12 =>
+                                              have hv12 := attn_u32_checked_add_some ha12
+                                              simp only [WP.spec_ok]
+                                              unfold prefillSmemBytesMin
+                                              dsimp only
+                                              simp only [↓reduceIte]
+                                              split_ifs at hv8 ⊢ <;> omega
 
 @[step]
 private theorem derive_prefill_resources_spec
@@ -2562,7 +2655,6 @@ private theorem output_delta_resources_spec (family : codegen.legalize.NvidiaIsa
   | some v =>
     have hv := attn_u32_checked_mul_some hm
     dsimp only
-    step as ⟨md, hmd⟩
     step as ⟨r0, hr0⟩
     cases r0 with
     | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
@@ -2591,7 +2683,7 @@ private theorem output_delta_resources_spec (family : codegen.legalize.NvidiaIsa
               rw [h1024] at hv3
               have hsm : outputDeltaSmem family dtype split block_q.val block_kv.val value_dim.val ≤ v3.val := by
                 unfold outputDeltaSmem
-                rw [← hrows, hv3, hv2, hr0, hr1, hv, hv1, hmd]
+                rw [← hrows, hv3, hv2, hr0, hr1, hv, hv1]
                 omega
               dsimp only
               cases family
