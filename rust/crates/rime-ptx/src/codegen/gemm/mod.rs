@@ -6607,6 +6607,121 @@ mod tests {
     }
 
     #[test]
+    fn an_epilogue_reads_a_side_held_whole_entry_by_entry_behavioral_ptx_eval() {
+        use crate::codegen::hooks::{Axis, Binary, Builder, Dtype, Index, Program};
+        use crate::codegen::machine::launch::{ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_f32s, run_ptx_grid};
+        use crate::codegen::tma::BufferDType;
+
+        // acc + sum_e w[row, e] * t[e, col] (row 20045: a row's knot weights and the columns' tables, each side's
+        // six entries one buffer read entry by entry, `Node::Entry`), in FP32 in the epilogue, on Ampere's mma.sync
+        // stages, Hopper's consumer and Blackwell's tcgen05 ring.
+        let entries = 6u16;
+        let mut b = Builder::new(1);
+        let mut sum = b.lane(0).unwrap();
+        let weights = b.declare(Dtype::F32, Index { group: false, row: Axis::EACH, col: Axis::Slots(entries) }).unwrap();
+        let tables = b.declare(Dtype::F32, Index { group: false, row: Axis::Broadcast, col: Axis::Parts(entries) }).unwrap();
+        for at in 0..entries {
+            let (weight, table) = (b.entry(weights, at).unwrap(), b.entry(tables, at).unwrap());
+            let term = b.binary(Binary::Mul, weight, table).unwrap();
+            sum = b.binary(Binary::Add, sum, term).unwrap();
+        }
+        b.output(sum, Dtype::F32).unwrap();
+        let program = b.finish().unwrap();
+        assert_eq!(Program::parse(&program.canonical()).unwrap(), program);
+
+        let (m, n, k, e) = (24usize, 40usize, 64usize, usize::from(entries));
+        let a: Vec<f32> = (0..m * k).map(|i| bf16_to_f32(f32_to_bf16((((i * 3 + 1) % 7) as f32 - 3.0) * 0.125))).collect();
+        let w: Vec<f32> = (0..n * k).map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 2) % 9) as f32 - 4.0) * 0.125))).collect();
+        let knots: Vec<f32> = (0..m * e).map(|i| ((i * 7 + 3) % 11) as f32 * 0.0625).collect();
+        let table: Vec<f32> = (0..e * n).map(|i| ((i * 5 + 1) % 13) as f32 * 0.25 - 1.5).collect();
+        for target_sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a] {
+            let mut req = base_stage4_req();
+            req.m = m as u32;
+            req.n = n as u32;
+            req.k = k as u32;
+            req.output_dtype = GemmOutputDType::F32;
+            req.persistent = false;
+            req.uses_pdl = false;
+            let kernel = emit_stage4_gemm_ptx_hooked(
+                Stage4GemmSpec {
+                    target_sm,
+                    req,
+                    b_kn: false,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                NvidiaTargetFacts::for_sm(target_sm).unwrap(),
+                Hooks { epilogue: Some(&program), ..Hooks::default() },
+            )
+            .unwrap_or_else(|error| panic!("{target_sm:?}: {error:?}"));
+            let tma = kernel.module.kernels[0].params.iter().any(|param| param.name == "tmap_a");
+            assert!(!tma || target_sm != TargetSm::Sm80);
+            let params: Vec<(&str, ParamVal)> = kernel.module.kernels[0].params.iter().enumerate()
+                .map(|(index, param)| {
+                    let tma = |buf: usize, rows: usize, cols: usize| {
+                        let expected = kernel.formal_abi.tma_expectations.iter()
+                            .find(|expected| usize::from(expected.param_index) == index)
+                            .unwrap_or_else(|| panic!("{target_sm:?}: no map for {}", param.name));
+                        ParamVal::Tma2d {
+                            buf,
+                            rows: rows as u32,
+                            cols: cols as u32,
+                            box_rows: expected.box_dim[1],
+                            box_cols: expected.box_dim[0],
+                            elem_bytes: 2,
+                        }
+                    };
+                    let bound = match param.name.as_str() {
+                        "tmap_a" => tma(0, m, k),
+                        "tmap_b" => tma(1, n, k),
+                        "p_a" => ParamVal::Buf(0),
+                        "p_b" => ParamVal::Buf(1),
+                        "p_out" => ParamVal::Buf(2),
+                        "p_m" => ParamVal::U32(m as u32),
+                        "p_n" => ParamVal::U32(n as u32),
+                        "p_k" => ParamVal::U32(k as u32),
+                        "p_hook_s0" => ParamVal::Buf(3),
+                        "p_hook_s1" => ParamVal::Buf(4),
+                        other => panic!("{target_sm:?}: unexpected parameter {other}"),
+                    };
+                    (param.name.as_str(), bound)
+                })
+                .collect();
+            // The grid its ABI certifies at these buffers (`FormalKernelAbi::eval_launch`, whoever launches): the
+            // knots a row's six slots, the tables six parts of the columns.
+            let (mu, nu, ku, eu) = (m as u64, n as u64, k as u64, e as u64);
+            let args = [
+                buf2(BufferDType::Bf16, mu, ku),
+                buf2(BufferDType::Bf16, nu, ku),
+                buf2(BufferDType::F32, mu, eu),
+                buf1(BufferDType::F32, eu * nu),
+            ];
+            let grid = kernel.formal_abi.eval_launch(target_sm, &args, &[buf2(BufferDType::F32, mu, nu)], &[], None)
+                .unwrap_or_else(|error| panic!("{target_sm:?}: {error:?}"))
+                .grid();
+            let res = run_ptx_grid(
+                &kernel.ptx_text,
+                [grid[0], grid[1]],
+                kernel.threads_per_block,
+                kernel.smem_bytes,
+                &params,
+                vec![bf16_bytes(&a), bf16_bytes(&w), vec![0u8; m * n * 4], f32_bytes(&knots), f32_bytes(&table)],
+            );
+            let out = read_f32s(&res.buffers[2]);
+            for r in 0..m {
+                for c in 0..n {
+                    let dot: f64 = (0..k).map(|kk| f64::from(a[r * k + kk]) * f64::from(w[c * k + kk])).sum();
+                    let shift: f64 = (0..e).map(|at| f64::from(knots[r * e + at]) * f64::from(table[at * n + c])).sum();
+                    let (want, got) = (dot + shift, f64::from(out[r * n + c]));
+                    assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "{target_sm:?} ({r}, {c}): {got} != {want}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn behavioral_witness_dense_geglu_and_planner_regressions() {
         use crate::codegen::machine::launch::{ParamVal, read_f32s, run_ptx_grid};
 

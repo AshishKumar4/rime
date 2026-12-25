@@ -33,10 +33,12 @@ use rime_ptx::codegen::attention::{
     AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec, Rounds,
     derive_attention_plan, emit_attention_ptx, emit_flash_decode_direct_ptx,
     DecodeMergeSpec, emit_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
-    emit_qsa_attention_fwd_ptx,
+    emit_qsa_attention_fwd_ptx, plan_attention_with_facts,
 };
 use rime_ptx::codegen::certify::EmitError;
-use rime_ptx::codegen::cost::gemm_plan_seconds;
+use rime_ptx::codegen::cost::{
+    cheapest_attention_request_with_admit, gemm_plan_seconds,
+};
 use rime_ptx::codegen::gemm::{
     GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind, GemmOutputDType,
     GemmPlanRequest, GemmReads, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec,
@@ -2713,8 +2715,52 @@ fn codegen_plan_attention_launch<'py>(
         values_in_key,
         makes,
     };
-    let plan =
-        derive_attention_plan(req, facts).map_err(|err| val_err(format!("attention launch plan rejected: {err:?}")))?;
+    let is_prefill = matches!(
+        req.kind,
+        AttentionScheduleKind::PrefillForward | AttentionScheduleKind::PrefillBackward
+    );
+    let (_, plan) = cheapest_attention_request_with_admit(req, (1, 1), &facts, |candidate| {
+        if !is_prefill {
+            return Ok(());
+        }
+        let direction = if matches!(req.kind, AttentionScheduleKind::PrefillForward) {
+            AttentionDirection::Forward
+        } else {
+            AttentionDirection::BackwardDkvDq
+        };
+        let spec = AttentionCodegenSpec {
+            symbol: "rime_attn_py_plan".into(),
+            target_sm: sm,
+            direction,
+            dtype: req.dtype,
+            block_q: candidate.block_q,
+            block_kv: candidate.block_kv,
+            head_dim: req.head_dim,
+            value_dim: req.value_dim,
+            stages: candidate.stages,
+            cluster_ctas: candidate.cluster_ctas,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: candidate.uses_cta_group_2,
+            uses_pdl: req.uses_pdl,
+            mask: req.mask,
+            softcap: req.softcap,
+            gqa_ratio: candidate.gqa_ratio,
+            swizzle: candidate.swizzle,
+            surface: AttentionSurface {
+                heads: req.num_q_heads,
+                values_in_key: req.values_in_key,
+                dq_only,
+                delta: delta_form.is_some(),
+                delta_products: delta_form == Some("products"),
+                accurate: req.accurate,
+                ..AttentionSurface::default()
+            },
+            kv_splits: candidate.kv_splits,
+            packed_heads: candidate.gqa_group_tile,
+        };
+        plan_attention_with_facts(&spec, facts).map(|_| ())
+    })
+    .map_err(|err| emit_err("attention launch plan", err))?;
     let d = PyDict::new(py);
     d.set_item("family", format!("{:?}", plan.family))?;
     d.set_item("block_q", plan.block_q)?;
