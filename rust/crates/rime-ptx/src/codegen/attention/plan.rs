@@ -114,10 +114,14 @@ pub struct BackwardMakes {
     pub key_grads: bool,
     pub query_grads: bool,
     pub delta_of_output: bool,
+    /// Whether the walk of the queries adds its part of each query tile's gradient into it: a call of one pass, not a
+    /// delta call (`bwd::walk_adds_dq`).
+    pub adds_query_grads: bool,
 }
 
 /// What a backward of every gradient makes, and what a forward's request names.
-pub const GRADIENTS_MADE: BackwardMakes = BackwardMakes { key_grads: true, query_grads: true, delta_of_output: false };
+pub const GRADIENTS_MADE: BackwardMakes =
+    BackwardMakes { key_grads: true, query_grads: true, delta_of_output: false, adds_query_grads: true };
 
 /// Whether a call is a backward's delta of the output alone (`BackwardMakes::delta_of_output`), which runs a kernel of
 /// its own without a ring, on a forward's grid of its queries' tiles, heads and batch rows.
@@ -192,6 +196,9 @@ pub struct PrefillTileConfig {
     pub key_grads: bool,
     /// Backward: whether the CTA makes the queries' gradient. A delta call (`D` alone) makes no gradient.
     pub query_grads: bool,
+    /// Backward: whether the walk of the queries adds its part of each query tile's gradient into it, which Hopper's
+    /// does through a tile of fp32 words (`reduces_query_grads`).
+    pub adds_query_grads: bool,
     /// Backward: whether the bias's gradient reads probabilities other than those `dV` takes (`owns_probability_tile`):
     /// a call with the bias's gradient and a fill or a dropout.
     pub keeps_probabilities: bool,
@@ -214,6 +221,12 @@ pub const fn grad_dtype(dtype: MmaDType, split_grads: bool) -> MmaDType {
 /// them from its fp32 words in registers.
 pub const fn halves_tiled(family: NvidiaIsaFamily) -> bool {
     matches!(family, NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem)
+}
+
+/// Whether a walk of the queries that adds its part of each query tile's gradient (`adds`) stages it in a tile of fp32
+/// words that TMA adds into the gradient (`bwd::reduces_dq`): Hopper's, whose `wgmma` leaves it in registers.
+pub const fn reduces_query_grads(family: NvidiaIsaFamily, adds: bool) -> bool {
+    adds && matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
 }
 
 /// A delta call's tiles of its output gradient, `elems` of it (`output_delta_resources`): its halves' where the products
@@ -2075,6 +2088,17 @@ fn compute_prefill_smem_for_cfg(
         };
         let dq_floor = if cfg.walks_keys { dq_reach } else { 0 };
         let s3 = if dq_floor > s3 { dq_floor } else { s3 };
+        // Hopper's walk of the queries that adds into `dQ` stages each tile's part of it in its words, past the rest
+        // (`reduces_query_grads`, `bwd::dq_tile`).
+        let dq_words = match local_q.checked_mul(words) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let reduced = if reduces_query_grads(cfg.family, cfg.adds_query_grads) { dq_words } else { 0 };
+        let s3 = match s3.checked_add(reduced) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
         let owns = owns_probability_tile(
             cfg.family,
             cfg.block_kv,
@@ -2293,6 +2317,7 @@ pub fn derive_prefill_resources(
             walks_keys: false,
             key_grads: !is_bwd || makes.key_grads,
             query_grads: !is_bwd || makes.query_grads,
+            adds_query_grads: is_bwd && makes.adds_query_grads,
             keeps_probabilities: keeps,
             staged_key_bytes: staged,
             values_in_key,

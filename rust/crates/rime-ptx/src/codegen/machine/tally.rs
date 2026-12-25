@@ -206,7 +206,8 @@ impl Tally {
 
     /// A tensor copy through map `param` of the box at `coords`, innermost first, which brings `box_bytes` to shared
     /// memory: each of its rows within the map's dimensions is read.
-    pub(crate) fn tensor_copy(&mut self, param: usize, coords: &[i64], box_bytes: u64) -> Result<(), String> {
+    /// A TMA box of the map of parameter `param` at `coords`: loaded (`Global::Copy`), or added into (`Global::Atomic`).
+    pub(crate) fn tensor_copy(&mut self, param: usize, coords: &[i64], box_bytes: u64, how: Global) -> Result<(), String> {
         self.work.shared_bytes += box_bytes;
         let map = self.maps.get(&param).ok_or_else(|| format!("parameter {param} is no tensor map the launch knows"))?;
         let map = map.clone();
@@ -234,7 +235,7 @@ impl Tally {
             }
             if inside {
                 self.work.tma_bytes += row.end - row.start;
-                self.span(map.buffer, place + row.start..place + row.end, Global::Copy);
+                self.span(map.buffer, place + row.start..place + row.end, how);
             }
         }
         Ok(())

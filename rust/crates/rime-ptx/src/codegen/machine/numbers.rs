@@ -436,6 +436,15 @@ impl Numbers {
                     }
                 }
             }
+            PtxInst::TmaReduceAdd { map, coords, src } => {
+                for lane in lanes(mask) {
+                    let map = self.maps[&(((held(lane, *map)? ^ PARAM_BASE) >> PARAM_SHIFT) as usize)];
+                    let to: Vec<i64> =
+                        coords.iter().map(|at| known(lane, at).map(|at| i64::from(at as i32))).collect::<Step<_>>()?;
+                    let from = machine.shared_addr((c, w, lane), src)?;
+                    map.add_into(&mut self.buffers[map.buffer], &to, from, &|at| machine.shared_byte(c, at))?;
+                }
+            }
             PtxInst::LdMatrix { trans, dst, addr } => {
                 let word = |lane: usize, nth: u32| {
                     let at = machine.shared_addr((c, w, lane), addr)?;
@@ -702,6 +711,30 @@ impl TensorMap {
             out[first as usize..][..own.len()].copy_from_slice(own);
         }
         out
+    }
+
+    /// Adds the fp32 words of the box that lies in shared memory from byte `from` on, as a copy of it lands there
+    /// (`read`), into those of `buffer` at `to`, by element first. Those outside the tensor go nowhere.
+    fn add_into(&self, buffer: &mut [u8], to: &[i64], from: u32, byte: &dyn Fn(u32) -> Step<u8>) -> Step<()> {
+        if self.element_bytes != 4 {
+            return Err(format!("adds {}-byte elements, of which this keeps fp32 words alone", self.element_bytes));
+        }
+        let ([_, rows, columns], [box_rows, box_columns]) = (self.sizes, self.box_sizes);
+        let to = |side: usize| to.get(side).copied().unwrap_or(0);
+        let is_inside = |at: i64, of: u32| (0..of.into()).contains(&at);
+        for (row, column) in (0..box_rows).flat_map(|row| (0..box_columns).map(move |column| (row, column))) {
+            let at = [to(2), to(1) + i64::from(row), to(0) + i64::from(column)];
+            if !at.iter().zip(self.sizes).all(|(at, of)| is_inside(*at, of)) {
+                continue;
+            }
+            let element = (at[0] * i64::from(rows) + at[1]) * i64::from(columns) + at[2];
+            let first = semantics::box_address(self.swizzle, from, row, box_columns * 4, column * 4);
+            let add = (0..4).try_fold(0u32, |word, nth| Ok::<_, String>(word | u32::from(byte(first + nth)?) << (8 * nth)))?;
+            let own = &mut buffer[element as usize * 4..][..4];
+            let sum = f32::from_le_bytes([own[0], own[1], own[2], own[3]]) + f32::from_bits(add);
+            own.copy_from_slice(&sum.to_le_bytes());
+        }
+        Ok(())
     }
 }
 

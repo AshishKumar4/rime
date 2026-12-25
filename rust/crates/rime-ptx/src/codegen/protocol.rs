@@ -2247,66 +2247,73 @@ mod tests {
         (work, args, rets)
     }
 
+    /// An attention backward of every gradient on `target_sm`, of 2 heads of 256 tokens 64 wide, as the planner tiles it.
+    fn backward_of(target_sm: TargetSm) -> (crate::codegen::attention::AttentionLaunchPlan, GeneratedKernel) {
+        use crate::codegen::attention::derive_attention_plan;
+        let (heads, seq, dim) = (2u64, 256u64, 64u32);
+        let req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillBackward,
+            dtype: MmaDType::Bf16,
+            batch: 1,
+            seq_q: seq as u32,
+            seq_kv: seq as u32,
+            num_q_heads: heads as u32,
+            num_kv_heads: heads as u32,
+            head_dim: dim,
+            value_dim: dim,
+            page_size: 0,
+            mask: AttentionMask::Full,
+            softcap: false,
+            has_sinks: false,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: false,
+            requested_block_q: 0,
+            requested_block_kv: 0,
+            requested_stages: 0,
+            requested_splits: 0,
+            keeps_probabilities: false,
+            staged_key_bytes: 0,
+            values_in_key: false,
+            makes: GRADIENTS_MADE,
+            split_grads: false,
+        };
+        let plan = derive_attention_plan(req, facts(target_sm)).unwrap();
+        let spec = AttentionCodegenSpec {
+            symbol: "work".into(),
+            target_sm,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: plan.block_q,
+            block_kv: plan.block_kv,
+            head_dim: dim,
+            value_dim: dim,
+            stages: plan.stages,
+            cluster_ctas: plan.cluster_ctas,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: plan.uses_cta_group_2,
+            uses_pdl: false,
+            mask: AttentionMask::Full,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: plan.swizzle,
+            surface: AttentionSurface::default(),
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("{target_sm:?}: {e}"));
+        (plan, generated)
+    }
+
     /// An attention backward's work, counted as its clusters run, is that of its tiles: over every pair of a tile of
     /// queries and one of keys, `S = Q·Kᵀ`, `dP = dO·Vᵀ`, `dV += Pᵀ·dO`, `dK += dSᵀ·Q` and `dQ += dS·K`, three products over
     /// the heads' columns and two over the values', with no tile padded where the tiles divide the sequence; and no plain
     /// load's latency binds it, whether `mma.sync`, `wgmma` or `tcgen05` multiplies (`floor::work_binds`).
     #[test]
     fn an_attention_backward_does_the_work_of_its_tiles_bound_by_it() {
-        use crate::codegen::attention::derive_attention_plan;
         let (heads, seq, dim) = (2u64, 256u64, 64u32);
         for target_sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a] {
-            let req = AttentionPlanRequest {
-                kind: AttentionScheduleKind::PrefillBackward,
-                dtype: MmaDType::Bf16,
-                batch: 1,
-                seq_q: seq as u32,
-                seq_kv: seq as u32,
-                num_q_heads: heads as u32,
-                num_kv_heads: heads as u32,
-                head_dim: dim,
-                value_dim: dim,
-                page_size: 0,
-                mask: AttentionMask::Full,
-                softcap: false,
-                has_sinks: false,
-                has_doc_ids: false,
-                accurate: false,
-                uses_pdl: false,
-                requested_block_q: 0,
-                requested_block_kv: 0,
-                requested_stages: 0,
-                requested_splits: 0,
-                keeps_probabilities: false,
-                staged_key_bytes: 0,
-                values_in_key: false,
-                makes: GRADIENTS_MADE,
-                split_grads: false,
-            };
-            let plan = derive_attention_plan(req, facts(target_sm)).unwrap();
-            let spec = AttentionCodegenSpec {
-                symbol: "work".into(),
-                target_sm,
-                direction: AttentionDirection::BackwardDkvDq,
-                dtype: MmaDType::Bf16,
-                block_q: plan.block_q,
-                block_kv: plan.block_kv,
-                head_dim: dim,
-                value_dim: dim,
-                stages: plan.stages,
-                cluster_ctas: plan.cluster_ctas,
-                allow_nonportable_cluster: false,
-                uses_cta_group_2: plan.uses_cta_group_2,
-                uses_pdl: false,
-                mask: AttentionMask::Full,
-                softcap: false,
-                gqa_ratio: 1,
-                swizzle: plan.swizzle,
-                surface: AttentionSurface::default(),
-                kv_splits: 1,
-                packed_heads: 1,
-            };
-            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("{target_sm:?}: {e}"));
+            let (plan, generated) = backward_of(target_sm);
             // Heads (the leading extent of every operand) 2, the sequence 256.
             let (work, _, _) = work_of(&generated, target_sm, |at| if at.dim == 0 { heads } else { seq });
             let macs = heads * seq * seq * u64::from(5 * dim);
@@ -2316,6 +2323,19 @@ mod tests {
             let floor = crate::codegen::floor::emitted_floor(target_sm, &work, shape).unwrap();
             assert_eq!(crate::codegen::floor::work_binds(&floor), Ok(()), "{target_sm:?}");
         }
+    }
+
+    /// TMA reads Hopper's staged tile of `dQ` (`bwd::reduces_dq`) until the thread that sent it waits for the reads, which
+    /// the CTA hears of as it meets before it stages the next tile; and the CTA ends only once they are done.
+    #[test]
+    fn a_tile_of_dq_is_read_before_it_is_staged_again_or_the_cta_ends() {
+        const IS_READ: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::BulkWait { read: true, .. });
+        let (_, generated) = backward_of(TargetSm::Sm90a);
+        assert_eq!(audit(&generated, TargetSm::Sm90a, |_| {}).map(|_| ()), Ok(()));
+        let restaged = audit(&generated, TargetSm::Sm90a, |s| drop_first(s, IS_READ)).expect_err("staged over a read");
+        assert!(restaged.contains("a read"), "{restaged}");
+        let ended = audit(&generated, TargetSm::Sm90a, |s| drop_last(s, IS_READ)).expect_err("ended during a read");
+        assert!(ended.contains("bulk copies"), "{ended}");
     }
 
     /// A copy of `per` floats a thread through its registers over `ctas` CTAs of 128 threads, the loads of each thread

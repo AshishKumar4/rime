@@ -1654,8 +1654,11 @@ fn build_family_plan(
                             key_grads: !surface.dq_only,
                             query_grads: !surface.delta,
                             delta_of_output: surface.delta && !surface.delta_products,
+                            adds_query_grads: !surface.delta && !two_passes(&surface),
                         },
-                        AttentionDirection::BackwardDq => BackwardMakes { key_grads: false, query_grads: true, delta_of_output: false },
+                        AttentionDirection::BackwardDq => {
+                            BackwardMakes { key_grads: false, query_grads: true, delta_of_output: false, adds_query_grads: false }
+                        }
                     };
                     let plan_req = AttentionPlanRequest {
                         kind: match direction {
@@ -1843,6 +1846,9 @@ fn build_family_plan(
                                         walks_keys: false,
                                         key_grads: !surface.dq_only,
                                         query_grads: !surface.delta,
+                                        adds_query_grads: matches!(direction, AttentionDirection::BackwardDkvDq)
+                                            && !surface.delta
+                                            && !two_passes(&surface),
                                         keeps_probabilities: surface.keeps_probabilities(),
                                         staged_key_bytes: 0,
                                         values_in_key: surface.values_in_key,
@@ -2969,7 +2975,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(bwd_compiled.launches.len(), 1);
-        assert_eq!(bwd_compiled.launches[0].tma_descriptors.len(), 4);
+        // Q, K, V and dO come by TMA, and the walk adds its tiles of dQ into the result by TMA, a map of fp32 words.
+        let maps = &bwd_compiled.launches[0].tma_descriptors;
+        assert_eq!(maps.len(), 5);
+        assert!(maps[4].is_result && maps[4].buffer_index == 0 && maps[4].element_byte_width == 4, "{:?}", maps[4]);
         // Omitting the required dQ alias at compile time must be rejected.
         assert!(compile_kernel(&CompileKernelRequest {
             backend_config: bwd_plan.backend_config,

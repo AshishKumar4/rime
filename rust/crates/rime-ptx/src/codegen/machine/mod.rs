@@ -456,6 +456,11 @@ fn deciding(inst: &PtxInst<u32>, uses: &[u32]) -> Vec<u32> {
             decide.extend(src_bytes.iter().map(reg_of));
             decide
         }
+        PtxInst::TmaReduceAdd { map, src, .. } => {
+            let mut decide: Vec<u32> = bases(&[src]);
+            decide.push(*map);
+            decide
+        }
         _ => uses.to_vec(),
     }
 }
@@ -1661,6 +1666,11 @@ struct Warp {
     products: Option<Products>,
     wgmma_open: Option<u32>,
     wgmma: VecDeque<u32>,
+    /// The lane that issues the warp's bulk copies (`cp.reduce.async.bulk`), the ticket of its open bulk group, and those
+    /// of the groups it committed and has not waited for, the oldest first.
+    bulk_lane: Option<usize>,
+    bulk_open: Option<u32>,
+    bulk: VecDeque<u32>,
     tmem_reads: Option<u32>,
     tmem_writes: Option<u32>,
     tmem_time: u32,
@@ -1766,6 +1776,9 @@ impl Warp {
             tracked: None,
             wgmma_open: None,
             wgmma: VecDeque::new(),
+            bulk_lane: None,
+            bulk_open: None,
+            bulk: VecDeque::new(),
             tmem_reads: None,
             tmem_writes: None,
             tmem_time: 0,
@@ -4572,6 +4585,42 @@ impl<'a> Machine<'a> {
                 }
                 Ok(Next::Advance)
             }
+            PtxInst::TmaReduceAdd { map, coords, src } => {
+                for lane in lanes(mask) {
+                    self.tma_reduce((c, w, lane), (*map, coords, src))?;
+                }
+                Ok(Next::Advance)
+            }
+            PtxInst::BulkCommit => {
+                for lane in lanes(mask) {
+                    self.bulk_issuer((c, w, lane))?;
+                    // An empty group still counts towards `wait_group n`.
+                    let warp = &mut self.ctas[c].warps[w];
+                    let group = warp.bulk_open.take().unwrap_or(TICKET);
+                    warp.bulk.push_back(group);
+                }
+                Ok(Next::Advance)
+            }
+            PtxInst::BulkWait { pending, .. } => {
+                // A group done reading its sources has read them for whoever sees the lane after it waited. A whole
+                // group (no `.read`) is done reading them too; global memory orders no later access of this kernel.
+                let issuer = self.ctas[c].warps[w].bulk_lane.filter(|issuer| mask >> issuer & 1 == 1);
+                if let Some(lane) = issuer {
+                    let mut finished = Vec::new();
+                    let warp = &mut self.ctas[c].warps[w];
+                    while warp.bulk.len() > *pending as usize {
+                        finished.extend(warp.bulk.pop_front().filter(|group| *group != TICKET));
+                    }
+                    if !finished.is_empty() {
+                        let access = self.access(c, w, 1 << lane).by_lane(lane);
+                        let done = self.events.get(access);
+                        for group in finished {
+                            self.tickets[group as usize].done.push((1 << lane, done));
+                        }
+                    }
+                }
+                Ok(Next::Advance)
+            }
             PtxInst::CpAsync { dst, src, src_bytes } => {
                 self.copy_async((c, w), pc, mask, (dst, src, src_bytes.as_ref()))?;
                 Ok(Next::Advance)
@@ -4745,6 +4794,10 @@ impl<'a> Machine<'a> {
                 let warp = &mut self.ctas[c].warps[w];
                 if warp.turns & mask != 0 {
                     return Err("exits with a turn it did not hand on".into());
+                }
+                let issuer = warp.bulk_lane.filter(|issuer| mask >> issuer & 1 == 1);
+                if issuer.is_some() && (warp.bulk_open.is_some() || warp.bulk.iter().any(|group| *group != TICKET)) {
+                    return Err("exits before its bulk copies are done reading shared memory".into());
                 }
                 warp.live &= !mask;
                 Ok(Next::Moved(mask))
@@ -5787,7 +5840,7 @@ impl<'a> Machine<'a> {
         }
         let targets = self.cta_mask(place, peers)?;
         if let Some(tally) = self.tally.as_deref_mut() {
-            tally.tensor_copy(index as usize, &at_coords, shape.bytes().into())?;
+            tally.tensor_copy(index as usize, &at_coords, shape.bytes().into(), Global::Copy)?;
         }
         let at = self.shared_addr(place, dst)?;
         self.check_aligned(at, 128)?;
@@ -5805,6 +5858,53 @@ impl<'a> Machine<'a> {
                 self.shared_write(target, by, piece, access, None, Val::unknown(pc))?;
             }
             self.deliver(target, by, bar, shape.bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Makes the lane at `place` its warp's one lane of bulk copies and groups: the first that issues or commits one.
+    /// Each thread's bulk groups are its own, which no other lane's wait sees finish.
+    fn bulk_issuer(&mut self, (c, w, lane): (usize, usize, usize)) -> Step<()> {
+        let warp = &mut self.ctas[c].warps[w];
+        match warp.bulk_lane {
+            Some(issuer) if issuer != lane => Err(format!("lane {lane} copies in bulk beside lane {issuer}")),
+            _ => {
+                warp.bulk_lane = Some(lane);
+                Ok(())
+            }
+        }
+    }
+
+    /// `cp.reduce.async.bulk.tensor ... .add`: the box at `src`, read through the async proxy as a load of it lands, added
+    /// into the tensor of `map` at `coords`, in the open bulk group of the warp's one issuing lane, which finishes reading
+    /// once that lane waits for it (`cp.async.bulk.wait_group.read`). The tensor map drops what lies past the tensor.
+    fn tma_reduce(&mut self, place: (usize, usize, usize), (map, coords, src): (u32, &[Operand<u32>], &Addr<u32>)) -> Step<()> {
+        let (c, w, lane) = place;
+        self.bulk_issuer(place)?;
+        let map = self.known(self.ctas[c].warps[w].regs.get(map, lane), "a tensor map")?;
+        let index = (map ^ PARAM_BASE) >> PARAM_SHIFT;
+        let shape = match self.launch.params.get(index as usize) {
+            Some((_, ParamValue::TensorMap(shape))) => *shape,
+            _ => return Err("the tensor map is not a tensor-map parameter".into()),
+        };
+        let mut at_coords = Vec::with_capacity(coords.len());
+        for coord in coords {
+            at_coords.push(i64::from(self.known_operand(place, coord, "a tile coordinate")? as u32 as i32));
+        }
+        if let Some(tally) = self.tally.as_deref_mut() {
+            tally.tensor_copy(index as usize, &at_coords, shape.bytes().into(), Global::Atomic)?;
+        }
+        let at = self.shared_addr(place, src)?;
+        self.check_aligned(at, 128)?;
+        let ticket = match self.ctas[c].warps[w].bulk_open {
+            Some(ticket) => ticket,
+            None => self.open_ticket(None),
+        };
+        self.ctas[c].warps[w].bulk_open = Some(ticket);
+        let access = self.ticket_access(ticket, Proxy::Async);
+        let by = self.agent(c, w, lane, Proxy::Async);
+        for (at, bytes) in shape.pieces(at) {
+            self.shared_read(c, by, at, bytes, access)?;
         }
         Ok(())
     }
