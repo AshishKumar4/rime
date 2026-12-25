@@ -139,6 +139,17 @@ impl Meshes {
         Ok(sharding)
     }
 
+    /// The axis named `name` in the meshes that the program names, which all have it alike.
+    pub(crate) fn axis_named(&self, name: &str) -> Result<Axis, Error> {
+        let named = self.named.values().flat_map(|mesh| &mesh.axes).filter(|(own, _)| own == name);
+        let axes: BTreeSet<Axis> = named.map(|(_, axis)| *axis).collect();
+        match axes.into_iter().collect::<Vec<Axis>>()[..] {
+            [axis] => Ok(axis),
+            [] => Err(Error::invalid(format!("no mesh of the program has an axis named {name}"))),
+            _ => Err(Error::invalid(format!("the program's meshes have axes named {name} that are not alike"))),
+        }
+    }
+
     /// The shardings of an attribute that lists them.
     pub(crate) fn shardings(&self, module: &Module, attr: AttrId) -> Result<Vec<Sharding>, Error> {
         match &module.attrs[attr] {
