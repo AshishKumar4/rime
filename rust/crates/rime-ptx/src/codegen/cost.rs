@@ -274,11 +274,22 @@ fn rank_dense_gemm_tiles(
     b_layout: (bool, u8),
     reads: GemmReads,
 ) -> Result<RankedGemmTiles, GemmPlanError> {
-    let mut scored: Vec<(f64, Option<TileTriple>)> = Vec::new();
+    // A TMA family's stage holds whole rows of its widest swizzle (128 bytes) where K holds one: narrower rows lie in
+    // a narrower swizzle, or none, which TMA fills and the tensor cores read in more and narrower pieces a step than
+    // the price counts, so it prices every K tile alike and a tie kept the narrowest. A tile of part rows ranks after
+    // every tile of whole ones: an H100 ran 128 x 256 tiles at K tiles of 16 and 32 at 0.56 and 0.93 of its rate at 64,
+    // and 64-row products at 48 (96-byte rows) at 0.67 of their rate at 128 (row 19609).
+    let row_k = 1024 / req.dtype.element_bits();
+    let part_rows = |plan: &GemmLaunchPlan| {
+        matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem)
+            && req.k >= row_k
+            && !plan.tile_k.is_multiple_of(row_k)
+    };
+    let mut scored: Vec<(bool, f64, Option<TileTriple>)> = Vec::new();
     let (own_err, own_tma) = match derive_gemm_plan_for_layout(req, *facts, b_layout, reads) {
         Ok((plan, _)) => {
             if let Some(key) = gemm_plan_rank_key(&req, &plan, facts)? {
-                scored.push((key, None));
+                scored.push((part_rows(&plan), key, None));
                 (None, (plan.uses_tma, plan.b_uses_tma))
             } else {
                 return Ok(RankedGemmTiles { own_err: None, tiles: vec![None] });
@@ -288,15 +299,6 @@ fn rank_dense_gemm_tiles(
     };
 
     let dtype = req.dtype;
-    // A TMA family's stage holds whole rows of its widest swizzle (128 bytes) where K holds one: narrower rows lie in
-    // a narrower swizzle, or none, which TMA fills and the tensor cores read in more and narrower pieces a step than
-    // the price counts, so it prices every K tile alike and a tie kept the narrowest. An H100 ran 128 x 256 tiles at
-    // K tiles of 16 and 32 at 0.56 and 0.93 of its rate at 64, and 64-row products at 48 (96-byte rows) at 0.67 of
-    // their rate at 128 (row 19609).
-    let swizzle_rows_k = |mma_k: u32| {
-        let row = 1024 / dtype.element_bits();
-        if req.k >= row { row.max(mma_k) } else { mma_k }
-    };
     let (m_default, n_step, n_cap, area_cap, step_k, smem_scale): (
         Vec<u32>,
         u32,
@@ -306,9 +308,9 @@ fn rank_dense_gemm_tiles(
         u64,
     ) = match facts.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            (vec![64, 128, 256], 8, 256, 256 * 256, swizzle_rows_k(dtype.tcgen05_k()), 16)
+            (vec![64, 128, 256], 8, 256, 256 * 256, dtype.tcgen05_k(), 16)
         }
-        NvidiaIsaFamily::HopperWgmmaTma => (vec![64, 128], 8, 256, 128 * 256, swizzle_rows_k(dtype.wgmma_k()), 8),
+        NvidiaIsaFamily::HopperWgmmaTma => (vec![64, 128], 8, 256, 128 * 256, dtype.wgmma_k(), 8),
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
             // `derive_mma_sync_tile` bounds `(tile_m, tile_n)` solely by area and alignment
             // (`tile_m % 32 == 0`, `tile_n % n_align == 0`, `tile_m * tile_n <= max_area`).
@@ -373,14 +375,14 @@ fn rank_dense_gemm_tiles(
                     continue;
                 }
                 if let Some(key) = gemm_plan_rank_key(&asked, &plan, facts)? {
-                    scored.push((key, Some((tile_m, tile_n, tile_k))));
+                    scored.push((part_rows(&plan), key, Some((tile_m, tile_n, tile_k))));
                 }
             }
         }
     }
 
-    scored.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let tiles = scored.into_iter().map(|(_, tile)| tile).collect();
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let tiles = scored.into_iter().map(|(_, _, tile)| tile).collect();
     Ok(RankedGemmTiles { own_err, tiles })
 }
 
