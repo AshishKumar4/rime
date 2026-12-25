@@ -1263,14 +1263,16 @@ impl Audit<'_> {
                 let scale = if free.stated_tile().is_some() || self.steers(free.at) { 1 } else { 64 };
                 self.run_long(i, TILES_PER_CTA * ctas * scale)?;
             }
-            if more.phases < REPEATED_PHASES && (more.phases != few.phases || more.trip > few.trip) {
-                growing.push((i, more.phases));
+            let grows_phases = more.phases < REPEATED_PHASES && more.phases != few.phases;
+            let grows_ring = !self.coverage.pipelines.turned_over() && more.trip > few.trip;
+            if grows_phases || grows_ring {
+                growing.push((i, more.phases, more.trip));
             }
         }
         // A mask or the integer operands may leave a loop one step where the launches above ran it.
         'turn: for tiles in [SHORT_RUNS[1], LONG_RUNS[0], LONG_RUNS[1]] {
             for &i in &looped {
-                if self.coverage.pipelines.turned_over() {
+                if self.coverage.pipelines.turned_over() && self.missed().is_none() {
                     break 'turn;
                 }
                 // The longest run is for loops whose tile is a guess, as it may be many times that, and for rings too deep
@@ -1284,13 +1286,21 @@ impl Audit<'_> {
         }
         for tiles in LONG_RUNS {
             if self.missed().is_some() {
-                growing = looped.iter().map(|&i| (i, 0)).collect();
+                growing = looped.iter().map(|&i| (i, 0, 0)).collect();
             }
             let mut still = Vec::new();
-            for (i, phases) in growing {
-                let reached = self.run_long(i, tiles)?.phases;
-                if reached < REPEATED_PHASES && reached != phases {
-                    still.push((i, reached));
+            for (i, phases, trip) in growing {
+                if phases >= REPEATED_PHASES
+                    && self.coverage.pipelines.turned_over()
+                    && self.missed().is_none()
+                {
+                    continue;
+                }
+                let reached = self.run_long(i, tiles)?;
+                let need_phases = reached.phases < REPEATED_PHASES && reached.phases != phases;
+                let need_turns = !self.coverage.pipelines.turned_over() && reached.trip > trip;
+                if need_phases || need_turns {
+                    still.push((i, reached.phases, reached.trip));
                 }
             }
             growing = still;

@@ -147,14 +147,15 @@ def deltaGradBytes (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.
 
 /-- Exact layout-size SMEM lower bound for FlashAttention prefill of heads `hd` wide and values `dv` wide (covering
 aligned Q, KV tiles with exact aligned PV K extent for V (`keyTileSets` of them), the `codeAreas` areas of the `staged`
-bytes a key lands in, and the trailer of barriers (`ringBarrierBytes` a stage) for forward, whose `P` stays in registers or tensor memory; and control header + K + V + `stages` × (Q + dO) for backward, with
+bytes a key lands in, and a trailer of the barriers, the spans' reach and the skipped tiles' words for forward, whose `P`
+stays in registers or tensor memory; and a header of the same + K + V + `stages` × (Q + dO) for backward, with
 `P` and `dS` where it makes the queries' gradient (`queries`; a delta call keeps `P` itself) and a third P where the CTA
 holds one (`owns`, `ownsProbTile`)); `dO`'s tiles of its own words (`gradDt`). -/
 def prefillSmemBytesMin (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
     (dtype : codegen.ir.MmaDType) (split : Bool) (local_q local_kv hd dv block_kv stages staged : Nat) (queries owns : Bool) : Nat :=
   let pv_k := prefillPvK family is_bwd dtype block_kv
   if is_bwd = true then
-    1024 +
+    alignUp1024 (stages * 16 + 288) +
     (alignedTileBytesNat dtype (block_kv * hd) + alignedTileBytesNat dtype (block_kv * dv)) +
     stages * (alignedTileBytesNat dtype (local_q * hd) + alignedTileBytesNat (gradDt dtype split) (local_q * dv)) +
     halvesBytes family dtype split (local_q * dv) +
@@ -163,7 +164,7 @@ def prefillSmemBytesMin (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bo
     keyTileSets family stages staged * alignUp1024 (tileBytesNat dtype (local_kv * hd) + tileBytesNat dtype (pv_k * dv)) +
     codeAreas family stages * alignUp1024 (local_kv * staged) +
     alignedTileBytesNat dtype (local_q * hd) +
-    alignUp1024 (stages * ringBarrierBytes family dv staged stages + 128)
+    alignUp1024 (stages * (ringBarrierBytes family dv staged stages + 4) + 256)
 
 /-- The softmax warpgroups of a Blackwell prefill forward with `q` rows a CTA (`blackwell_prefill_consumers`). -/
 def blackwellConsumers (q : Nat) : Nat := if q > 128 then 2 else 1
@@ -2465,18 +2466,19 @@ private theorem compute_prefill_smem_for_cfg_spec
                                 have hv9 := attn_u32_checked_add_some ha9
                                 dsimp only
                                 step as ⟨bars, hbars⟩
-                                cases hm11 : U32.checked_mul cfg.stages bars with
+                                step as ⟨per, hper⟩
+                                cases hm11 : U32.checked_mul cfg.stages per with
                                 | none => simp only [WP.spec_ok]
                                 | some v11 =>
                                   have hv11 := attn_u32_checked_mul_some hm11
-                                  rw [hbars] at hv11
+                                  rw [hper, hbars] at hv11
                                   dsimp only
-                                  cases ha12 : U32.checked_add v11 128#u32 with
+                                  cases ha12 : U32.checked_add v11 256#u32 with
                                   | none => simp only [WP.spec_ok]
                                   | some v12 =>
                                     have hv12 := attn_u32_checked_add_some ha12
-                                    have h128 : (128#u32 : U32).val = 128 := by decide
-                                    rw [h128] at hv12
+                                    have h256 : (256#u32 : U32).val = 256 := by decide
+                                    rw [h256] at hv12
                                     dsimp only
                                     apply WP.spec_bind (checked_align_up_spec v12 1024#u32)
                                     intro o13 ho13
@@ -2486,8 +2488,8 @@ private theorem compute_prefill_smem_for_cfg_spec
                                       obtain ⟨_, _, h13a, h13b, h13c⟩ := ho13
                                       rw [h1024] at h13b h13c
                                       have hv13_eq : v13.val =
-                                          alignUp1024 (cfg.stages.val * ringBarrierBytes cfg.family local_dv.val
-                                            cfg.staged_key_bytes.val cfg.stages.val + 128) := by
+                                          alignUp1024 (cfg.stages.val * (ringBarrierBytes cfg.family local_dv.val
+                                            cfg.staged_key_bytes.val cfg.stages.val + 4) + 256) := by
                                         rw [← hv11, ← hv12]
                                         exact alignUp1024_eq_of_bounds h13a h13b h13c
                                       dsimp only
@@ -2582,11 +2584,37 @@ private theorem compute_prefill_smem_for_cfg_spec
                                 have hv8 := attn_u32_checked_mul_some hm8
                                 rw [hpn] at hv8
                                 dsimp only
-                                cases ha9 : U32.checked_add 1024#u32 v4 with
+                                -- The header: the barriers, 16 bytes a stage, the spans' reach and the skipped tiles' words.
+                                cases hmb : U32.checked_mul cfg.stages 16#u32 with
+                                | none => simp only [WP.spec_ok]
+                                | some vb =>
+                                have hvb := attn_u32_checked_mul_some hmb
+                                have h16 : (16#u32 : U32).val = 16 := by decide
+                                rw [h16] at hvb
+                                dsimp only
+                                cases hab : U32.checked_add vb 288#u32 with
+                                | none => simp only [WP.spec_ok]
+                                | some vh =>
+                                have hvh := attn_u32_checked_add_some hab
+                                have h288 : (288#u32 : U32).val = 288 := by decide
+                                rw [h288] at hvh
+                                dsimp only
+                                apply WP.spec_bind (checked_align_up_spec vh 1024#u32)
+                                intro oh hoh
+                                cases oh with
+                                | none => simp only [WP.spec_ok]
+                                | some hdr =>
+                                obtain ⟨_, _, hha, hhb, hhc⟩ := hoh
+                                rw [h1024] at hhb hhc
+                                have hhdr : hdr.val = alignUp1024 (cfg.stages.val * 16 + 288) := by
+                                  rw [← hvb, ← hvh]
+                                  exact alignUp1024_eq_of_bounds hha hhb hhc
+                                dsimp only
+                                cases ha9 : U32.checked_add hdr v4 with
                                 | none => simp only [WP.spec_ok]
                                 | some v9 =>
                                   have hv9 := attn_u32_checked_add_some ha9
-                                  rw [h1024] at hv9
+                                  rw [hhdr] at hv9
                                   dsimp only
                                   cases ha10 : U32.checked_add v9 v7 with
                                   | none => simp only [WP.spec_ok]
@@ -3104,6 +3132,15 @@ private theorem pick_prefill_kv_spec
           | Ok res => simp only [WP.spec_ok]; exact hr1
           | Err _ => simp only [WP.spec_ok]
 
+/-- `hopper_rows_hold_values` never panics. -/
+@[step]
+private theorem hopper_rows_hold_values_spec (block_q value_dim : Std.U32) :
+    codegen.attention.plan.hopper_rows_hold_values block_q value_dim ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.hopper_rows_hold_values
+  split
+  · simp only [WP.spec_ok]
+  · step as ⟨part, _⟩
+
 @[step]
 private theorem pick_prefill_rows_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
@@ -3178,9 +3215,11 @@ private theorem pick_prefill_for_stages_spec
         rw [WP.spec_ok]; exact hr
     cases hfc : facts.family
     · exact h64
-    · -- 64 rows where the CTA takes every part of the values (`hopper_takes_parts`), else 128.
+    · -- 64 rows where the CTA takes every part of the values (`hopper_takes_parts`) or two warpgroups' registers would
+      -- not hold its part of them (`hopper_rows_hold_values`), else 128.
       dsimp only
-      step as ⟨b⟩
+      step as ⟨takes⟩
+      step as ⟨holds⟩
       apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
       · split <;> simp only [WP.spec_ok]
       intro r64 _
@@ -4888,19 +4927,24 @@ private theorem pick_decode_key_tile_spec
 
 /-- A decode's tile has one warpgroup's rows or two (`decode_rows`). -/
 @[step]
-private theorem decode_rows_spec (family : codegen.legalize.NvidiaIsaFamily) (gqa_ratio seq_q : Std.U32) :
-    codegen.attention.plan.decode_rows family gqa_ratio seq_q ⦃ r => 64 ≤ r.val ∧ r.val ≤ 128 ⦄ := by
+private theorem decode_rows_spec (family : codegen.legalize.NvidiaIsaFamily) (gqa_ratio seq_q value_dim : Std.U32) :
+    codegen.attention.plan.decode_rows family gqa_ratio seq_q value_dim ⦃ r => 64 ≤ r.val ∧ r.val ≤ 128 ⦄ := by
   unfold codegen.attention.plan.decode_rows
   have hfit : (UScalar.cast .U64 gqa_ratio).val * (UScalar.cast .U64 seq_q).val ≤ U64.max := by
     have h1 : (UScalar.cast .U64 gqa_ratio).val ≤ U32.max := by scalar_tac
     have h2 : (UScalar.cast .U64 seq_q).val ≤ U32.max := by scalar_tac
     rw [U32.max_eq, U64.max_eq] at *
     have := Nat.mul_le_mul h1 h2; omega
-  cases family <;> simp only [Bool.false_eq_true, ↓reduceIte, lift, bind_ok, WP.spec_ok]
+  cases family <;> simp only [Bool.false_eq_true, ↓reduceIte, bind_ok, WP.spec_ok]
   all_goals first
     | scalar_tac
-    | (step as ⟨i2, _⟩
-       split <;> simp only [WP.spec_ok] <;> scalar_tac)
+    | (step as ⟨hold⟩
+       split
+       · simp only [lift, bind_ok]
+         step as ⟨i2, _⟩
+         split <;> simp only [WP.spec_ok] <;> scalar_tac
+       · simp only [WP.spec_ok]
+         scalar_tac)
 
 @[step]
 private theorem decode_tile_rows_spec (req : codegen.attention.plan.AttentionPlanRequest)
@@ -4909,7 +4953,7 @@ private theorem decode_tile_rows_spec (req : codegen.attention.plan.AttentionPla
   unfold codegen.attention.plan.decode_tile_rows
   split
   · rw [WP.spec_ok]; scalar_tac
-  · exact WP.spec_mono (decode_rows_spec family gqa_ratio req.seq_q) (fun r hr => by omega)
+  · exact WP.spec_mono (decode_rows_spec family gqa_ratio req.seq_q req.value_dim) (fun r hr => by omega)
 
 /-- A decode's tile request on the forward (`decode_tile_request`): the decode's own, of a walk over every key of its
 packed queries. -/

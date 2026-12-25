@@ -21,7 +21,7 @@ use crate::codegen::attention::{
 };
 use crate::codegen::attention::plan::{
     AttentionLaunchPlan, AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind,
-    blackwell_prefill_consumers, forward_part_ctas, prefill_pv_k, value_part, value_parts,
+    blackwell_prefill_consumers, forward_part_ctas, hopper_rows_hold_values, prefill_pv_k, value_part, value_parts,
     values_share_keys,
 };
 use crate::codegen::certify::EmitError;
@@ -720,6 +720,13 @@ fn rank_prefill_attention_tiles(
     // request asks. A depth searched here would follow the price's ring wherever shared memory allows: hundreds of stages
     // on a tile of 1 KiB, for a walk of one tile.
     for block_q in asked(req.requested_block_q, &[64, 128, 256]) {
+        // A Hopper tile whose consumers' registers would not hold its part of the values spills; one asked for stays.
+        if req.requested_block_q == 0
+            && matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma)
+            && !hopper_rows_hold_values(block_q, req.value_dim)
+        {
+            continue;
+        }
         for block_kv in asked(req.requested_block_kv, &block_kvs) {
             let tile = AttentionPlanRequest { requested_block_q: block_q, requested_block_kv: block_kv, ..req };
             let Ok(plan) = effective_attention_plan(tile, *facts) else { continue };
@@ -2185,6 +2192,19 @@ mod tests {
             let macs = 16 * tiles * bq * (scored * bkv * 576 + 2 * pv_k * 256);
             assert_eq!(work.flops, 2.0 * macs as f64, "{sm:?}");
         }
+    }
+
+    /// Heads of 256 on Hopper: the priced tile takes one warpgroup's 64 rows, whose registers hold an output of 256
+    /// columns, and never two warpgroups' 128 rows, which would spill it; heads of 128 may take 128 rows.
+    #[test]
+    fn a_hopper_tile_holds_its_output_in_its_registers() {
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let wide = AttentionPlanRequest { num_q_heads: 8, num_kv_heads: 8, ..prefill(4096, 256, AttentionMask::Causal) };
+        let (_, plan) = cheapest_attention_request_with_admit(wide, (1, 1), &h100, |_| Ok(())).unwrap();
+        assert_eq!(plan.block_q, 64);
+        assert_eq!(derive_attention_plan(wide, h100).unwrap().block_q, 64);
+        let narrow = AttentionPlanRequest { num_q_heads: 8, num_kv_heads: 8, ..prefill(4096, 128, AttentionMask::Causal) };
+        assert_eq!(derive_attention_plan(narrow, h100).unwrap().block_q, 128);
     }
 
     #[test]
