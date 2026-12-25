@@ -1282,6 +1282,37 @@ fn nothing_computes_with_what_is_in_the_hosts_memory() {
     assert_eq!(refused.code, crate::Code::Unimplemented, "{}", refused.message);
 }
 
+/// What nothing here computes is refused only where it would run: in the definition of a composite a kernel takes,
+/// which never runs, it is no matter; where that composite is written out, as with no device, it is refused by name.
+#[test]
+fn what_nothing_computes_is_refused_only_where_it_runs() {
+    let (a, b, c) = ("tensor<128x64xbf16>", "tensor<64x128xbf16>", "tensor<128x128xbf16>");
+    let module = format!(
+        "\"builtin.module\"() ({{
+           \"func.func\"() <{{sym_name = \"main\", function_type = ({a}, {b}) -> {c}}}> ({{
+             ^bb0(%x: {a}, %y: {b}):
+             %r = \"stablehlo.composite\"(%x, %y) <{{composite_attributes = {{b_layout = \"kn\"}},
+               decomposition = @product, name = \"rime.gemm\", version = 1 : i32}}> : ({a}, {b}) -> {c}
+             \"func.return\"(%r) : ({c}) -> ()
+           }}) : () -> ()
+           \"func.func\"() <{{sym_name = \"product\", function_type = ({a}, {b}) -> {c}, sym_visibility = \"private\"}}> ({{
+             ^bb0(%x: {a}, %y: {b}):
+             %n = \"stablehlo.custom_call\"(%x) <{{call_target_name = \"nobody_knows\"}}> : ({a}) -> {a}
+             %r = \"stablehlo.dot_general\"(%n, %y) <{{dot_dimension_numbers = #stablehlo.dot<
+               lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>}}> : ({a}, {b}) -> {c}
+             \"func.return\"(%r) : ({c}) -> ()
+           }}) : () -> ()
+         }}) {{mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32}} : () -> ()"
+    );
+    let program = Program::read(module.as_bytes()).expect("a program");
+    let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let compiled = compile(program.clone(), &Options::default(), &on).expect("a program whose composite a kernel takes");
+    assert!(compiled.steps.iter().any(|step| matches!(&step.action, Action::Launch(kernel) if kernel.name == "rime.gemm")));
+    let refused = compile(program, &Options::default(), &Target::default()).expect_err("a refusal");
+    assert_eq!(refused.code, crate::Code::Unimplemented, "{}", refused.message);
+    assert!(refused.message.contains("stablehlo.custom_call to nobody_knows"), "{}", refused.message);
+}
+
 /// A page pool's rows written as a server's batched step writes keys, in the pool it takes over: under vmap the write is a
 /// scatter over a batch of one, between transposes that only move that axis of size 1, which leave every element where
 /// it was and so copy nothing.
