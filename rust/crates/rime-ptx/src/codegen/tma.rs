@@ -1405,9 +1405,11 @@ pub(crate) const fn tma_atom_bytes(
         Some(b) => b,
         None => return 0,
     };
-    let max_box_bytes = match dtype.checked_tile_bytes(TMA_MAX_BOX_DIM) {
-        Some(b) => b,
-        None => return 0,
+    let max_box_bytes = match crate::codegen::abi::mma_dtype_to_tma_dtype(dtype)
+        .inner_box_bytes(TMA_MAX_BOX_DIM)
+    {
+        Ok(b) => b as u32,
+        Err(_) => return 0,
     };
     let mut cap = if matches!(swizzle, crate::codegen::ir::SwizzleMode::None) {
         max_box_bytes

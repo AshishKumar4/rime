@@ -655,7 +655,29 @@ pub fn derive_gemm_plan_for_layout(
         reads
     };
     let plan = super::plan::derive_gemm_plan_for_b(req, facts, b_kn, reads)?;
-    Ok((plan, if b_kn { gemm_kn_b_swizzle(req, plan) } else { None }))
+    let b_kn_swz = if b_kn { gemm_kn_b_swizzle(req, plan) } else { None };
+    let (tma_box_m, tma_box_n) = super::plan::derive_gemm_tma_box_mn(plan, req.epilogue);
+    if plan.uses_tma {
+        crate::codegen::abi::derive_expected_tma_spec(
+            0,
+            2,
+            tma_box_m,
+            plan.tile_k,
+            req.dtype,
+            plan.swizzle,
+        )
+        .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
+    }
+    if plan.b_uses_tma {
+        let (b_outer, b_inner, b_swz) = if let Some(b_swz) = b_kn_swz {
+            (plan.tile_k, tma_box_n, b_swz)
+        } else {
+            (tma_box_n, plan.tile_k, plan.swizzle)
+        };
+        crate::codegen::abi::derive_expected_tma_spec(1, 2, b_outer, b_inner, req.dtype, b_swz)
+            .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
+    }
+    Ok((plan, b_kn_swz))
 }
 
 /// Masks out-of-group token elements (`t < gstart || t >= gend`) to zero in SMEM for BOTH A and B

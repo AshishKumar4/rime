@@ -19,8 +19,7 @@ use crate::codegen::gemm::hooked::{
 };
 use crate::codegen::hooks::Extent;
 use crate::codegen::gemm::epilogue::{
-    GemmEpilogueScales, PlannedGemmKernel, TileRowSource, derive_gemm_plan_for_layout,
-    emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
+    GemmEpilogueScales, PlannedGemmKernel, TileRowSource, emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_load_block_scale_word, emit_load_epilogue_scales, emit_planar_snake_coords,
     emit_quadlane_block_quantize_store, emit_stage_kn_b_tile_to_smem,
     NMinorB, StageLayout, emit_stage_rowmajor_tile_to_smem, emit_step_scale_column, emit_step_scale_row,
@@ -2381,18 +2380,34 @@ pub fn plan_stage4_gemm_hooked(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    let (plan, b_kn_swz) = derive_gemm_plan_for_layout(spec.req, facts, (spec.b_kn, spec.b_parts), hooks.reads())?;
+    let admit_plan = |plan: &GemmLaunchPlan, swz: Option<SwizzleMode>| -> Result<(), GemmPlanError> {
+        let ef = plan.exec_family();
+        hooks.sums_on(ef, plan.tile_n, spec.req)?;
+        if matches!(
+            ef,
+            NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync
+        ) && spec.req.dtype.is_block_scaled_fp4()
+            && matches!(plan.family, NvidiaIsaFamily::AmpereAdaMmaSync)
+        {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
+        hooks.read_on(!spec.b_kn || swz.is_some())?;
+        legalize_gemm_isa_request(spec.target_sm, spec.req, *plan, ef, facts)?;
+        Ok(())
+    };
+    let (_, mut plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_request_for_layout(
+        spec.req,
+        &facts,
+        (spec.b_kn, spec.b_parts),
+        hooks.reads(),
+        admit_plan,
+    )?;
     let exec_family = plan.exec_family();
-    hooks.sums_on(exec_family, plan.tile_n, spec.req)?;
-    if matches!(
-        exec_family,
-        NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync
-    ) && spec.req.dtype.is_block_scaled_fp4()
-        && matches!(plan.family, NvidiaIsaFamily::AmpereAdaMmaSync)
-    {
-        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
+    if !plan.uses_tma && matches!(exec_family, NvidiaIsaFamily::AmpereAdaMmaSync) {
+        // Non-TMA `mma.sync` uses no mbarrier/TMEM/CLC trailer (`%r_bars` is never dereferenced),
+        // so allocating the 1024 B trailer wastes SMEM and trips `live-buffers` on small stages.
+        plan.smem_bytes = plan.stages * plan.stage_stride_bytes;
     }
-    hooks.read_on(!spec.b_kn || b_kn_swz.is_some())?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let sc_tag = if spec.epilogue_scales.any() {
         format!("_sc{:x}", spec.epilogue_scales.to_mask())
