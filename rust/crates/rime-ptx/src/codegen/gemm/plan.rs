@@ -2572,32 +2572,33 @@ fn plan_linear_ce_merge(
 /// Whether a Hopper tile shares its B with the next one down M in a cluster of two, each CTA loading half of B's box
 /// rows into both (`.multicast::cluster`), as cuBLAS's 2 x 1 clusters do: a dense product's tile both consumer
 /// warpgroups multiply (no ping-pong) that a persistent launch walks, more than one tile down M, its operands both
-/// loaded by TMA as they lie (nothing staged beside them), B's box rows (N's where B lies K-minor, K's where it lies
-/// N-minor) halving into whole swizzle periods of 8, no gated pair and no step scales. Each tile stages a third less
-/// from the L2, which an H100's 128 x 256 tiles waited on (row 19609).
+/// loaded by TMA as they lie (nothing staged beside them), its sides whole multiples of 16 (so B's box rows, N's where
+/// B lies K-minor and K's where it lies N-minor, halve into whole swizzle periods of 8), no gated pair and no step
+/// scales. Each tile stages a third less from the L2, which an H100's 128 x 256 tiles waited on (row 19609).
 fn hopper_shares_b(
     req: GemmPlanRequest,
     exec_family: NvidiaIsaFamily,
     facts: NvidiaTargetFacts,
     (tile_m, tile_n, tile_k): (u32, u32, u32),
     (warpgroups, pingpong, persistent): (u32, bool, bool),
-    (rows, loaded, raw_bytes): (GemmRows, GemmRows, u32),
+    (loaded, raw_bytes): (GemmRows, u32),
 ) -> bool {
-    let box_rows = if rows.b_n_minor { tile_k } else { tile_n };
+    if !persistent || pingpong {
+        return false;
+    }
     matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma)
         && matches!(req.kind, GemmKernelKind::Dense)
         && matches!(req.scale_mode, GemmScaleMode::None)
         && matches!(req.gather_mode, GemmGatherMode::None)
         && !req.epilogue.is_gated_packed()
-        && persistent
         && !req.uses_clc
         && warpgroups == 2
-        && !pingpong
         && loaded.a_tma
         && loaded.b_tma
         && raw_bytes == 0
         && req.m > tile_m
-        && box_rows.is_multiple_of(16)
+        && tile_n.is_multiple_of(16)
+        && tile_k.is_multiple_of(16)
         && facts.multiprocessors >= 2
 }
 
@@ -2633,7 +2634,7 @@ fn plan_gemm_rows(
         facts,
         (tile_m, tile_n, tile_k),
         (warpgroups, pingpong, persistent),
-        (rows, loaded, raw_bytes),
+        (loaded, raw_bytes),
     );
     let cluster_ctas = if shares_b { 2 } else { cluster_ctas };
     let (splits, active_ctas, grid_block_n) =

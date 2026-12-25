@@ -708,6 +708,14 @@ fn build_stage4_blackwell_tcgen05(
 
 /// Emits Hopper (`sm_90a`) persistent cooperative / ping-pong warp-specialized `wgmma.mma_async`
 /// GEMM with planar-snake L2 swizzle, `StepScales1x128`, fused epilogues, and arbitrary `(M, N, K)`.
+/// No CTA of a cluster whose CTAs load into one another's slots and free them leaves before all are done: each of
+/// its warps, together, meets the others at the cluster's barrier.
+fn emit_cluster_exit(body: &mut Vec<String>) {
+    body.push("bar.warp.sync 0xffffffff;".into());
+    body.push("barrier.cluster.arrive.release.aligned;".into());
+    body.push("barrier.cluster.wait.acquire.aligned;".into());
+}
+
 fn build_stage4_hopper_wgmma(
     spec: Stage4GemmSpec,
     plan: GemmLaunchPlan,
@@ -1019,10 +1027,9 @@ fn build_stage4_hopper_wgmma(
     }
     body.push("L_PROD_EXIT:".into());
     if share.is_some() {
-        body.push("bra L_CLUSTER_EXIT;".into());
-    } else {
-        body.push("ret;".into());
+        emit_cluster_exit(&mut body);
     }
+    body.push("ret;".into());
 
     // Consumer warpgroup(s): cooperative (both WGs share each tile) or ping-pong (WG 0 takes even
     // tile iterations, WG 1 takes odd tile iterations, reading disjoint `full_bars`/`full_bars1`
@@ -1372,11 +1379,7 @@ fn build_stage4_hopper_wgmma(
         body.push("griddepcontrol.launch_dependents;".into());
     }
     if share.is_some() {
-        // No CTA of the cluster leaves while another may load into its slots or free them: all leave together.
-        body.push("L_CLUSTER_EXIT:".into());
-        body.push("bar.warp.sync 0xffffffff;".into());
-        body.push("barrier.cluster.arrive.release.aligned;".into());
-        body.push("barrier.cluster.wait.acquire.aligned;".into());
+        emit_cluster_exit(&mut body);
     }
     body.push("ret;".into());
 
