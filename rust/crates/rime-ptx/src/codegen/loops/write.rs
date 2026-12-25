@@ -100,12 +100,11 @@ fn shares(part: &Part, loops: &Loops, (sums, device): (bool, u64)) -> Shares {
             alike && has && is_vector(&store.at, kept - 1, VECTOR / ty.bytes(), &needs)
         });
         // A vector's steps one after another in a thread, where the device has threads idle, are each a wait that
-        // another thread would have had at once: fewer steps a thread, until there are as many threads as it holds.
+        // another thread would have had at once: a step a thread, unless vectors still leave none idle. A vector is of
+        // all its lanes, which its loads and stores move at once.
         let all: u64 = part.dims.iter().product();
-        let mut vector = if whole { lanes(kept - 1, *extent, &needs) } else { 1 };
-        while vector > 1 && all / vector < device {
-            vector /= 2;
-        }
+        let vector = if whole { lanes(kept - 1, *extent, &needs) } else { 1 };
+        let vector = if all / vector < device { 1 } else { vector };
         (Some(kept - 1), vector, false)
     } else {
         (None, 1, false)
