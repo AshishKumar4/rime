@@ -61,6 +61,17 @@ pub struct Program {
     pub bodies: Vec<Body>,
     pub replicas: u32,
     pub partitions: u32,
+    /// Where values were made, of those the program says it of.
+    pub origins: BTreeMap<Value, Origin>,
+}
+
+/// Where a value was made, as its program says: the name of the place (JAX's name stack), the file and line of its
+/// source, and the names that `checkpoint_name` gave it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Origin {
+    pub name: Option<String>,
+    pub source: Option<(String, u64)>,
+    pub names: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -380,6 +391,8 @@ struct Builder {
     symbols: BTreeMap<String, usize>,
     /// The operation that defines each function, by its number.
     defined: Vec<OpId>,
+    /// Where the values made so far were made.
+    origins: BTreeMap<Value, Origin>,
     values: Vec<Shape>,
     bodies: Vec<Body>,
     open: VecDeque<(usize, BlockId)>,
@@ -399,8 +412,9 @@ impl Builder {
         let shapes = vec![None; module.values.len()];
         let (known, symbols, open) = (HashMap::new(), BTreeMap::new(), VecDeque::new());
         let (values, bodies, meshes) = (Vec::new(), Vec::new(), Meshes::default());
-        let (splats, defined) = (HashMap::new(), Vec::new());
-        Self { module, shapes, known, symbols, defined, values, bodies, open, splats, meshes, replicas: 1, partitions: 1 }
+        let (splats, defined, origins) = (HashMap::new(), Vec::new(), BTreeMap::new());
+        let (replicas, partitions) = (1, 1);
+        Self { module, shapes, known, symbols, defined, origins, values, bodies, open, splats, meshes, replicas, partitions }
     }
 
     fn build(mut self) -> Result<Program, Error> {
@@ -453,6 +467,7 @@ impl Builder {
             functions,
             main,
             bodies: self.bodies,
+            origins: self.origins,
         };
         own_constants(&mut program);
         program.checked()
@@ -703,7 +718,25 @@ impl Builder {
         let outs: Vec<Shape> = results.iter().map(|value| self.values[*value].clone()).collect();
         let name = self.module.ops[op].name.clone();
         let found = self.op(op, &name, &ins, &outs)?;
+        let origin = self.origin(op);
+        if origin != Origin::default() {
+            self.origins.extend(results.iter().map(|value| (*value, origin.clone())));
+        }
         Ok(Node { op: found, operands, results, captures: Vec::new() })
+    }
+
+    /// Where `op` was made, as its location says, and the names `checkpoint_name` gave it, which JAX writes among XLA's
+    /// annotations of it (`checkpoint_name.<n>.<name>` of `mhlo.frontend_attributes`).
+    fn origin(&self, op: OpId) -> Origin {
+        let at = self.module.ops[op].location;
+        let name = at.and_then(|at| self.module.location_name(at)).map(str::to_owned);
+        let source = at.and_then(|at| self.module.location_source(at)).map(|(file, line)| (file.to_owned(), line));
+        let annotations = match self.attr(op, "mhlo.frontend_attributes").map(|attr| &self.module.attrs[attr]) {
+            Some(Attr::Dict(items)) => items.iter().map(|(key, _)| key.as_str()).collect(),
+            _ => Vec::new(),
+        };
+        let checkpoint = |key: &str| key.strip_prefix("checkpoint_name.")?.split_once('.').map(|(_, name)| name.to_owned());
+        Origin { name, source, names: annotations.into_iter().filter_map(checkpoint).collect() }
     }
 
     /// `node`, which `op` was read as, or where that is others put together, those.
