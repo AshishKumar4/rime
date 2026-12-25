@@ -387,25 +387,6 @@ const fn output_steps(dtype: MmaDType, tile_m: u32, tile_n: u32, tile_k: u32) ->
     if steps < u32::MAX as u128 { steps as u32 } else { u32::MAX }
 }
 
-/// Computes exact per-stage byte stride and maximal (or requested) pipeline stage count fitting
-/// within `max_smem_bytes` (including optional `StepScales1x128` buffers, `extra_stage_bytes` for
-/// Blackwell `tcgen05.cp` block-scale panels, and mbarrier/TMEM/CLC trailer aligned to 1024 B).
-#[allow(clippy::too_many_arguments)]
-pub fn derive_gemm_stage_budget_with_extra(
-    dtype: MmaDType,
-    tile_m: u32,
-    tile_n: u32,
-    tile_k: u32,
-    cta_group: u32,
-    has_step_scales: bool,
-    extra_stage_bytes: u32,
-    max_smem_bytes: u32,
-    requested_stages: u32,
-) -> Result<(u32, u32, u32), GemmPlanError> {
-    let raw_stage = placed_stage_bytes(dtype, tile_m, tile_n, tile_k, cta_group, has_step_scales, extra_stage_bytes)?;
-    gemm_stage_budget_of(raw_stage, max_smem_bytes, requested_stages)
-}
-
 /// Bytes of a stage holding its operands' placed tiles of `dtype` (`[tile_m / cta_group, tile_k]` and
 /// `[tile_n / cta_group, tile_k]`), its `StepScales1x128` scales and `extra_stage_bytes` beside them; a tile of no
 /// rows or steps, or a CTA group other than one or two, is refused.
@@ -517,33 +498,6 @@ pub fn gemm_stage_budget_of(
     };
     let total = stage_stride * stages + trailer;
     Ok((stages, stage_stride, total))
-}
-
-/// Computes exact per-stage byte stride and maximal (or requested) pipeline stage count fitting
-/// within `max_smem_bytes` (including optional `StepScales1x128` scale buffers and mbarrier/TMEM/CLC
-/// trailer aligned to 1024 bytes).
-#[allow(clippy::too_many_arguments)]
-pub fn derive_gemm_stage_budget(
-    dtype: MmaDType,
-    tile_m: u32,
-    tile_n: u32,
-    tile_k: u32,
-    cta_group: u32,
-    has_step_scales: bool,
-    max_smem_bytes: u32,
-    requested_stages: u32,
-) -> Result<(u32, u32, u32), GemmPlanError> {
-    derive_gemm_stage_budget_with_extra(
-        dtype,
-        tile_m,
-        tile_n,
-        tile_k,
-        cta_group,
-        has_step_scales,
-        0,
-        max_smem_bytes,
-        requested_stages,
-    )
 }
 
 fn check_gemm_dims_groups(req: GemmPlanRequest) -> Result<(), GemmPlanError> {
@@ -1471,12 +1425,24 @@ fn derive_blackwell_dc_tile(
     Ok((tm, tn, cg, cg, 1, false))
 }
 
+/// The rows a Hopper tile holds at most: a kernel gradient's output rows (`N`), a grouped product's rows of one group,
+/// as many as the call's rows share out among its groups, any other product's rows.
+fn hopper_tile_rows(req: GemmPlanRequest) -> u32 {
+    match req.kind {
+        GemmKernelKind::GroupedTgmm => req.n,
+        GemmKernelKind::GroupedGmm => {
+            if req.groups > 1 {
+                req.m.div_ceil(req.groups)
+            } else {
+                req.m
+            }
+        }
+        _ => req.m,
+    }
+}
+
 fn hopper_select_raw_tile(req: GemmPlanRequest) -> (u32, u32) {
-    let eff_m = if matches!(req.kind, GemmKernelKind::GroupedTgmm) {
-        req.n
-    } else {
-        req.m
-    };
+    let eff_m = hopper_tile_rows(req);
     let eff_n = if matches!(req.kind, GemmKernelKind::GroupedTgmm) {
         req.k
     } else {
@@ -1484,8 +1450,6 @@ fn hopper_select_raw_tile(req: GemmPlanRequest) -> (u32, u32) {
     };
     let tm = if req.requested_tile_m > 0 {
         req.requested_tile_m
-    } else if matches!(req.kind, GemmKernelKind::GroupedTgmm) {
-        64
     } else if eff_m >= 128 {
         128
     } else {
@@ -1532,11 +1496,7 @@ fn derive_hopper_tile(
     facts: NvidiaTargetFacts,
 ) -> Result<(u32, u32, u32, u32, u32, bool), GemmPlanError> {
     let (tm, tn) = hopper_select_raw_tile(req);
-    if matches!(req.kind, GemmKernelKind::GroupedTgmm) {
-        if tm != 64 {
-            return Err(GemmPlanError::TileUnsupportedOnFamily);
-        }
-    } else if tm == 0 || tm > 128 || !tm.is_multiple_of(64) {
+    if tm == 0 || tm > 128 || !tm.is_multiple_of(64) {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     let n_align = if req.epilogue.is_gated_packed() {
@@ -2458,7 +2418,7 @@ fn gemm_threads(
     uses_tma: bool,
 ) -> Result<u32, GemmPlanError> {
     let threads = if matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma) {
-        if req.kind.is_tgmm() { 128 } else { (1 + warpgroups) * 128 }
+        (1 + warpgroups) * 128
     } else if uses_blackwell_warp_spec(req, exec_family, uses_tma) || copies_beside(req, exec_family) {
         256
     } else {
@@ -2561,9 +2521,9 @@ fn gemm_stages(
         None => return Err(GemmPlanError::SmemBudgetExceeded),
     };
     // A `tgmm` whose threads all multiply each step also wait for each step's loads, its issuer among them, so a second
-    // stage would sit idle; Blackwell's roles run its ring ahead.
+    // stage would sit idle; Blackwell's and Hopper's roles run its ring ahead.
     let requested_stages = if req.kind.is_tgmm()
-        && !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma)
         && req.requested_stages == 0
     {
         1
@@ -2740,10 +2700,10 @@ fn plan_gemm_rows(
 
 /// Derives a skinny `BLOCK_M=16` valid-route W8A16 MXFP8 `GroupedGmm` launch plan across all
 /// `sm_80..sm_120a` GPUs (`1×4` warp grid `mma.sync.aligned.m16n8k16`, zero 128-row padding waste).
-fn plan_weight_only_mxfp8_gmm(
-    req: GemmPlanRequest,
-    facts: NvidiaTargetFacts,
-) -> Result<GemmLaunchPlan, GemmPlanError> {
+/// A weight-only MXFP8 gmm's tile `(tile_m, tile_n, tile_k)`: 16 rows; 64 columns where gated pairs take them, 32 where
+/// the product has no more, else 64; 64 steps where K holds them, else 32; each the request's where it asks, and refused
+/// where that is another.
+fn weight_only_mxfp8_tile(req: GemmPlanRequest) -> Result<(u32, u32, u32), GemmPlanError> {
     let tile_m: u32 = if req.requested_tile_m > 0 {
         req.requested_tile_m
     } else {
@@ -2775,6 +2735,14 @@ fn plan_weight_only_mxfp8_gmm(
     if tile_k != 32 && tile_k != 64 {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
+    Ok((tile_m, tile_n, tile_k))
+}
+
+fn plan_weight_only_mxfp8_gmm(
+    req: GemmPlanRequest,
+    facts: NvidiaTargetFacts,
+) -> Result<GemmLaunchPlan, GemmPlanError> {
+    let (tile_m, tile_n, tile_k) = weight_only_mxfp8_tile(req)?;
     let threads_per_block: u32 = 128;
     if threads_per_block > facts.max_threads_per_block {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
@@ -2784,32 +2752,9 @@ fn plan_weight_only_mxfp8_gmm(
     let w_codes_bytes = if is_nvfp4 { tile_n * (tile_k / 2) } else { tile_n * tile_k };
     let w_scales_bytes = tile_n * (tile_k / if is_nvfp4 { 16 } else { 32 });
     let raw_stage = a_bytes + w_codes_bytes + w_scales_bytes;
-    let stage_stride_bytes = match checked_align_up(raw_stage, 1024) {
-        Some(v) => v,
-        None => return Err(GemmPlanError::SmemBudgetExceeded),
-    };
-    let trailer: u32 = 1024;
-    let stages = if req.requested_stages > 0 {
-        if req.requested_stages > GEMM_MAX_STAGES {
-            return Err(GemmPlanError::SmemBudgetExceeded);
-        }
-        let total = stage_stride_bytes * req.requested_stages + trailer;
-        if total > facts.max_smem_bytes {
-            return Err(GemmPlanError::SmemBudgetExceeded);
-        }
-        req.requested_stages
-    } else {
-        if facts.max_smem_bytes <= trailer {
-            return Err(GemmPlanError::SmemBudgetExceeded);
-        }
-        let max_fit = (facts.max_smem_bytes - trailer) / stage_stride_bytes;
-        if max_fit < 2 {
-            return Err(GemmPlanError::SmemBudgetExceeded);
-        }
-        if max_fit > GEMM_MAX_STAGES { GEMM_MAX_STAGES } else { max_fit }
-    };
-    let smem_bytes = stage_stride_bytes * stages + trailer;
     let active_ctas = if facts.multiprocessors == 0 { 1 } else { facts.multiprocessors };
+    let (stages, stage_stride_bytes, smem_bytes) =
+        gemm_stage_budget_of(raw_stage, facts.max_smem_bytes, req.requested_stages)?;
     Ok(GemmLaunchPlan {
         family: facts.family,
         tile_m,
