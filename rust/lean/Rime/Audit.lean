@@ -679,7 +679,7 @@ def guarantees : List Guarantee := [
     runs := [`rime_ptx.codegen.legalize.isa_family_for] },
   { entry := `rime_ptx.codegen.legalize.legalize_nvidia_request_with_facts,
     proof := `Rime.Ptx.legalize_nvidia_request_with_facts_sound
-    domain := "every IsaRequest and NvidiaTargetFacts: panic-free; every accepted LegalizedIsaPlan satisfies SM, thread, SMEM, TMEM, TMA, PDL, CLC, cluster, 2-CTA, dtype and MMA tile invariants"
+    domain := "every IsaRequest and NvidiaTargetFacts: panic-free; every accepted LegalizedIsaPlan is of the facts' family, one the target runs, and satisfies SM, thread, SMEM, TMEM, TMA, PDL, CLC, cluster, 2-CTA, dtype and MMA tile invariants"
     runs := [`rime_ptx.codegen.legalize.isa_family_for,
       `rime_ptx.codegen.legalize.dtype_supported_on] },
   { entry := `rime_ptx.codegen.reduction.validate_reduction_spec,

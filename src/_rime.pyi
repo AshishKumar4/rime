@@ -3166,6 +3166,8 @@ def codegen_emit_selective_scan_ptx(
     uses_pdl: bool = False,
     span_tokens: int = 0,
     sm_count: int = 0,
+    slots_given: int = 0,
+    slots_held: int = 0,
 ) -> ChannelWalkDict: ...
 def codegen_derive_tma_2d(
     rows: int,

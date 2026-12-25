@@ -6,6 +6,7 @@ mod audit_dump;
 pub mod attention;
 pub mod certify;
 pub mod cost;
+pub mod floor;
 pub mod gemm;
 pub mod hooks;
 pub mod inst;

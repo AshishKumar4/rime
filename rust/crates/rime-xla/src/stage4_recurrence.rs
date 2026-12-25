@@ -332,6 +332,8 @@ pub struct Stage4RecurrencePlan {
     /// The state a chunked plan's queries read (`readout`, `ranks`; `ChunkRecurrenceBwdSpec::readout`): the
     /// output's launch's and its two backward launches'; after the update elsewhere.
     pub readout: ChunkReadout,
+    /// The output launch's output in fp32 (`wide`, `ChunkRecurrenceBwdSpec::wide`); false elsewhere.
+    pub wide: bool,
     pub max_smem_bytes: u32,
     pub sm_count: u32,
     pub staged: Option<StagedStepExtra>,
@@ -490,7 +492,7 @@ impl Stage4RecurrencePlan {
                     || self.key_dim == 0
                     || (!states && !self.delta_rule)
                     || (self.gated && (!states || self.delta_rule))
-                    || (!matches!(self.readout, ChunkReadout::After)
+                    || ((self.wide || !matches!(self.readout, ChunkReadout::After))
                         && !matches!(self.kind, Stage4RecurrenceKind::ChunkFwdO))
                     || self.conv_width != 0
                     || self.has_skip
@@ -740,6 +742,7 @@ impl Stage4RecurrencePlan {
                     slots: self.slots,
                     gated: self.gated,
                     readout: self.readout,
+                    wide: self.wide,
                     req,
                 })
             }
@@ -753,6 +756,7 @@ impl Stage4RecurrencePlan {
                     slots: self.slots,
                     gated: self.gated,
                     readout: self.readout,
+                    wide: self.wide,
                     req,
                 })
             }
@@ -769,6 +773,7 @@ impl Stage4RecurrencePlan {
                     slots: self.slots,
                     gated: self.gated,
                     readout: self.readout,
+                    wide: self.wide,
                     req,
                 };
                 Stage4RecurrenceSpec::ChunkFwd(self.kind, chunked)
@@ -879,6 +884,7 @@ impl Stage4RecurrencePlan {
             };
             out.push(form);
             out.extend_from_slice(&ranks.to_le_bytes());
+            out.push(u8::from(self.wide));
         } else if matches!(self.kind, Stage4RecurrenceKind::RecurrentStepStaged) {
             let st = self.staged.ok_or_else(|| {
                 XlaError::Wire("RecurrentStepStaged missing staged metadata".into())
@@ -1068,6 +1074,7 @@ impl Stage4RecurrencePlan {
         } else {
             ChunkReadout::After
         };
+        let wide = kind.chunked() && cur.read_u8()? != 0;
         let conv = if matches!(kind, Stage4RecurrenceKind::DepthwiseConv1dFwd | Stage4RecurrenceKind::DepthwiseConv1dBwd)
             && cur.remaining() > 0
         {
@@ -1136,6 +1143,7 @@ impl Stage4RecurrencePlan {
             slots,
             gated,
             readout,
+            wide,
             max_smem_bytes,
             sm_count,
             staged,
@@ -1305,6 +1313,7 @@ fn build_recurrence_plan(
                 slots: ChunkSlots::NONE,
                 gated: false,
                 readout: ChunkReadout::After,
+                wide: false,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1532,6 +1541,7 @@ fn build_recurrence_plan(
                 slots: ChunkSlots::NONE,
                 gated: false,
                 readout: ChunkReadout::After,
+                wide: false,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: Some(StagedStepExtra {
@@ -1643,6 +1653,7 @@ fn build_recurrence_plan(
                 slots,
                 gated: false,
                 readout,
+                wide: false,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1689,6 +1700,8 @@ fn build_recurrence_plan(
             let slots = slots_of(&mut attrs)?;
             // The linear rule's states launch's write gate, its operand after `U`.
             let gated = attrs.declares("has_write_gate") && attrs.take_bool("has_write_gate", false)?;
+            // The output launch's output in fp32, its caller reading it wider than the tokens.
+            let wide = attrs.declares("wide") && attrs.take_bool("wide", false)?;
             let readout = match readout_of(&mut attrs)? {
                 Ok(readout) => readout,
                 Err(reason) => return Ok(Err(reason)),
@@ -1739,6 +1752,7 @@ fn build_recurrence_plan(
                 slots,
                 gated,
                 readout,
+                wide,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1842,6 +1856,7 @@ fn build_recurrence_plan(
                 slots: ChunkSlots::NONE,
                 gated: false,
                 readout: ChunkReadout::After,
+                wide: false,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1963,6 +1978,7 @@ fn build_recurrence_plan(
                 slots: ChunkSlots::NONE,
                 gated: false,
                 readout: ChunkReadout::After,
+                wide: false,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -3125,5 +3141,26 @@ mod tests {
             states.attrs.extend(readout);
             assert!(!matches!(plan_region(&states), Ok(PlanOutcome::Accepted(_))), "the states read {form}");
         }
+        // The output launch's output in fp32 where its caller reads it wide (`wide`): planned, round-tripped and
+        // compiled to its own kernel; an output in the tokens' dtype it declines, as the states' launch declines
+        // the flag.
+        let wide = ("wide".to_string(), AttrValue::Bool(true));
+        let mut output = request(COMPOSITE_RECURRENCE_CHUNK_O, vec![keys(), keys(), tokens(d), chunks(), gates()],
+                                 vec![tensor(Dtype::F32, &[b, t, hv, d])], false);
+        output.attrs.push(wide.clone());
+        let PlanOutcome::Accepted(plan) = plan_region(&output).unwrap() else {
+            panic!("the wide output launch must be accepted");
+        };
+        let decoded = Stage4RecurrencePlan::decode(&plan.backend_config).unwrap();
+        assert_eq!(decoded.encode().unwrap(), plan.backend_config);
+        assert!(decoded.wide);
+        let symbol = compile_planned(&output, &plan).entry_symbol;
+        assert!(symbol.starts_with("rime_rec_cfwd_o_") && symbol.contains("_wide"), "{symbol}");
+        let narrow = RegionPlanRequest { results: vec![tokens(d)], ..output };
+        assert!(!matches!(plan_region(&narrow), Ok(PlanOutcome::Accepted(_))), "a wide output is fp32");
+        let mut states = request(COMPOSITE_RECURRENCE_CHUNK_H, vec![keys(), tokens(d), tokens(d), gates(), state()],
+                                 vec![chunks(), tokens(d), state()], true);
+        states.attrs.push(wide);
+        assert!(!matches!(plan_region(&states), Ok(PlanOutcome::Accepted(_))), "the states' launch writes no output");
     }
 }

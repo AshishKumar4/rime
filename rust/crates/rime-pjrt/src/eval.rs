@@ -289,7 +289,7 @@ pub(crate) fn compute(
     ins: &[&[u8]],
     to: &[&Shape],
 ) -> Result<Vec<Vec<u8>>, Error> {
-    if matches!(op, Op::Same | Op::Constrain(_)) {
+    if matches!(op, Op::Same | Op::Constrain(_) | Op::Place(_)) {
         return Ok(ins.iter().map(|bytes| bytes.to_vec()).collect());
     }
     if let Op::Reduce { dims, body } = op {

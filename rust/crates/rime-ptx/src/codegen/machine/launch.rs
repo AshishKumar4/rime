@@ -208,7 +208,7 @@ pub fn run_ptx_grid_3d(
             ]
         })
         .unwrap_or([1; 3]);
-    let shape = Shape { grid, block: [threads, 1, 1], cluster, shared_bytes: smem_bytes };
+    let shape = Shape { grid, block: [threads, 1, 1], cluster, shared_bytes: smem_bytes, turns: 0 };
     let arguments: Vec<(&str, Argument)> = params.iter().map(|(name, val)| (*name, argument(val))).collect();
     let run = numbers::run(&body, shared, shape, &arguments, buffers).unwrap_or_else(|why| panic!("{why}"));
     EvalResult {
