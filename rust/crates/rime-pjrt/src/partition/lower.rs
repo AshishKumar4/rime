@@ -5,7 +5,7 @@
 //! the least, as [`plan_reshard`] finds and checks them. A tensor that is needed in some way more than once is exchanged
 //! once, as far out as it is known.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rime_algebra::sharding::{CollectiveOp, ShardingSpec, plan_reshard};
 
@@ -33,6 +33,7 @@ pub(super) fn lower(program: &Program, layout: &Layout, grid: &Grid) -> Result<(
         bodies: Vec::new(),
         replicas: program.replicas,
         partitions: program.partitions,
+        origins: BTreeMap::new(),
     };
     let mut writer =
         Writer { from: program, layout, grid, to, scopes: Vec::new(), numbers: HashMap::new(), alone: Vec::new(), shared: BTreeSet::new() };
@@ -127,9 +128,14 @@ impl Writer<'_> {
         own
     }
 
+    /// That what the device has of `value`, split as `held` says, is `own`, which was made where `value` was, unless it
+    /// is what was made before.
     fn know(&mut self, value: Value, held: Held, own: Value) {
         let innermost = self.innermost();
         self.scopes[innermost].known.insert((value, held), own);
+        if let Some(origin) = self.from.origins.get(&value) {
+            self.to.origins.entry(own).or_insert_with(|| origin.clone());
+        }
     }
 
     /// What `held` says that the device has of `value`.

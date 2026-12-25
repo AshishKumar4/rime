@@ -12,7 +12,7 @@ use rime_ptx::codegen::attention::{
     AttentionScheduleKind, AttentionSurface, Bias, CUDA_MAX_GRID_YZ, Carried, CodeKind, CodeScales, Codes, Dropout, Gate,
     GateAct, KeyCache, KeySpans, Pages, PrefillTileConfig, QueryPrologue, Rope, RopePullback,
     Rounds, Sinks, checked_tile_cols, decode_runs_on_forward, tensor_cores_take_decode, derive_attention_plan, derive_prefill_resources,
-    emit_attention_ptx_with_facts, output_delta_resources, output_over_scores, plan_attention_with_facts,
+    emit_attention_ptx_with_facts, output_delta_resources, output_over_scores, plan_attention_with_facts, products_facts,
     validate_prefill_tiles,
 };
 use rime_ptx::codegen::certify::EmitError;
@@ -1676,12 +1676,13 @@ fn build_family_plan(
                         "Attention backward does not support uses_cta_group_2".into(),
                     ));
                 }
+                // The device as the products in the call's type take it (`products_facts`).
                 let facts = match device_facts(
                     target_sm,
                     req.target.smem_per_block_optin,
                     req.target.sm_count,
                 ) {
-                    Ok(f) => f,
+                    Ok(f) => products_facts(f, dtype),
                     Err(reason) => return Ok(Err(reason)),
                 };
                 let is_blackwell_dc =
@@ -2945,6 +2946,50 @@ mod tests {
         ));
     }
 
+    /// Dew's decoder of heads 16 and 24 wide (eight rows, causal) on B300 compiles, its emission audited: CM02 ranks tiles
+    /// and not rings, so a tile of 1 KiB a stage no longer takes hundreds of stages for its walk of one tile, whose refills
+    /// no audited launch reaches (`rank_prefill_attention_tiles`).
+    #[test]
+    fn a_narrow_headed_causal_forward_compiles_on_b300() {
+        let b300 = target(10, 3, true, 232_448, 8);
+        for head in [16u64, 24] {
+            let ops = |laid: bool| vec![tensor(Dtype::Bf16, &[8, 8, head], laid); 3];
+            let rets = |laid: bool| {
+                vec![
+                    tensor(Dtype::F32, &[8, 8, head], laid),
+                    tensor(Dtype::F32, &[8, 8], laid),
+                    tensor(Dtype::F32, &[8, 8], laid),
+                ]
+            };
+            let req = RegionPlanRequest {
+                composite_name: COMPOSITE_ATTENTION.into(),
+                composite_version: 1,
+                target: b300,
+                operands: ops(false),
+                results: rets(false),
+                attrs: vec![
+                    ("direction".into(), AttrValue::Str("forward".into())),
+                    ("mask".into(), AttrValue::Str("causal".into())),
+                    ("scale".into(), AttrValue::F64(0.25)),
+                ],
+                has_inplace_accumulator: false,
+            };
+            let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap() else {
+                panic!("head {head}: expected the forward accepted");
+            };
+            compile_kernel(&CompileKernelRequest {
+                backend_config: plan.backend_config,
+                target: b300,
+                operands: ops(true),
+                results: rets(true),
+                output_aliases: Vec::new(),
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .unwrap_or_else(|e| panic!("head {head}: {e:?}"));
+        }
+    }
+
     #[test]
     fn stage4_attention_autoderives_tiles_gqa_swizzle_and_tight_smem() {
         let b300 = target(10, 3, true, 232_448, 8);
@@ -3173,6 +3218,31 @@ mod tests {
         })
         .unwrap();
         assert_eq!(highest_compiled.launches.len(), 1);
+        // fp32 on Hopper and Blackwell multiplies TF32 on `mma.sync`, its tiles loaded by TMA (`products_facts`), at either
+        // precision.
+        for (device, precision) in [(h100, "default"), (h100, "highest"), (b300, "default"), (b300, "highest")] {
+            let req = RegionPlanRequest {
+                target: device,
+                operands: f32_ops(false),
+                attrs: [a100_req.attrs.clone(), vec![("precision".into(), AttrValue::Str(precision.into()))]].concat(),
+                ..a100_req.clone()
+            };
+            let plan = match plan_region(&req).unwrap() {
+                PlanOutcome::Accepted(plan) => plan,
+                PlanOutcome::Declined(reason) => panic!("fp32 attention ({precision}) on sm_{}{} declined: {reason}", device.sm_major, device.sm_minor),
+            };
+            let compiled = compile_kernel(&CompileKernelRequest {
+                backend_config: plan.backend_config,
+                target: device,
+                operands: f32_ops(true),
+                results: gqa_rets(true),
+                output_aliases: Vec::new(),
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .unwrap();
+            assert_eq!(compiled.launches[0].tma_descriptors.len(), 3);
+        }
 
         // 3. Feasible tight SMEM budget on H100 D=128 automatically steps down stages/block_kv
         //    instead of failing on default 2-stage 64x64 SMEM.

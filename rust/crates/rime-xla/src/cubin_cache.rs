@@ -17,13 +17,10 @@ use std::path::{Path, PathBuf};
 use rime_canon::framing::{blake3_domain, to_hex};
 use rime_fs::{FsError, ensure_regular_durable_under, read_regular_under};
 
-use crate::wire::MAX_WIRE_BYTES;
-
 const CACHE_MAGIC: &[u8; 8] = b"RMCUBIN1";
 const KEY_DOMAIN: &[u8] = b"rime.xla.cubin.cache.key.v1";
 const PAYLOAD_DOMAIN: &[u8] = b"rime.xla.cubin.cache.payload.v1";
 const HEADER_LEN: usize = 8 + 32 + 32;
-const MAX_CACHE_ENTRY_BYTES: usize = HEADER_LEN + MAX_WIRE_BYTES;
 
 /// Typed errors from [`get_in`], [`put_in`], [`parse_put_request`], and envelope decoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,7 +166,7 @@ pub fn get_in(root: &Path, key: &[u8]) -> Result<Option<Vec<u8>>, CubinCacheErro
     validate_key(key)?;
     let key_digest = blake3_domain(KEY_DOMAIN, key);
     let rel = entry_rel_path(&key_digest);
-    match read_regular_under(root, &rel, Some(MAX_CACHE_ENTRY_BYTES)) {
+    match read_regular_under(root, &rel, None) {
         Ok(raw) => Ok(Some(decode_envelope(&raw, &key_digest)?.to_vec())),
         Err(FsError::NotFound(_)) => Ok(None),
         Err(FsError::Refused(msg)) => Err(CubinCacheError::Io(format!("refused: {msg}"))),
@@ -178,19 +175,13 @@ pub fn get_in(root: &Path, key: &[u8]) -> Result<Option<Vec<u8>>, CubinCacheErro
 }
 
 /// Atomically stores `cubin` under `key` inside `root` (skipping rewrites if identical bytes are
-/// already durable on disk), enforcing the same `MAX_WIRE_BYTES` payload ceiling as [`get_in`].
+/// already durable on disk).
 pub fn put_in(root: &Path, key: &[u8], cubin: &[u8]) -> Result<(), CubinCacheError> {
     validate_key(key)?;
     if cubin.is_empty() {
         return Err(CubinCacheError::InvalidInput(
             "cubin cache payload must be non-empty".into(),
         ));
-    }
-    if cubin.len() > MAX_WIRE_BYTES {
-        return Err(CubinCacheError::InvalidInput(format!(
-            "cubin cache payload size {} exceeds cap {MAX_WIRE_BYTES}",
-            cubin.len()
-        )));
     }
     let key_digest = blake3_domain(KEY_DOMAIN, key);
     let rel = entry_rel_path(&key_digest);
@@ -331,14 +322,13 @@ mod tests {
             Some(cubin.to_vec())
         );
 
-        // Oversized payload (> MAX_WIRE_BYTES) must be rejected before overwriting a valid entry.
-        let oversized = vec![0u8; MAX_WIRE_BYTES + 1];
+        // Empty payload must be rejected before overwriting a valid entry.
         assert!(matches!(
-            put_in(&root, key, &oversized),
+            put_in(&root, key, b""),
             Err(CubinCacheError::InvalidInput(_))
         ));
         assert_eq!(
-            get_in(&root, key).expect("existing valid entry preserved after oversized put"),
+            get_in(&root, key).expect("existing valid entry preserved after empty put"),
             Some(cubin.to_vec())
         );
 

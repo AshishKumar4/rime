@@ -679,7 +679,7 @@ def guarantees : List Guarantee := [
     runs := [`rime_ptx.codegen.legalize.isa_family_for] },
   { entry := `rime_ptx.codegen.legalize.legalize_nvidia_request_with_facts,
     proof := `Rime.Ptx.legalize_nvidia_request_with_facts_sound
-    domain := "every IsaRequest and NvidiaTargetFacts: panic-free; every accepted LegalizedIsaPlan satisfies SM, thread, SMEM, TMEM, TMA, PDL, CLC, cluster, 2-CTA, dtype and MMA tile invariants"
+    domain := "every IsaRequest and NvidiaTargetFacts: panic-free; every accepted LegalizedIsaPlan is of the facts' family, one the target runs, and satisfies SM, thread, SMEM, TMEM, TMA, PDL, CLC, cluster, 2-CTA, dtype and MMA tile invariants"
     runs := [`rime_ptx.codegen.legalize.isa_family_for,
       `rime_ptx.codegen.legalize.dtype_supported_on] },
   { entry := `rime_ptx.codegen.reduction.validate_reduction_spec,
@@ -970,7 +970,7 @@ def guarantees : List Guarantee := [
     domain := "every DeviceTarget: no panic, never promotes Base to Accelerated, never emits TPU" },
   { entry := `rime_xla.wire.is_valid_minor_to_major,
     proof := `Rime.Xla.is_valid_minor_to_major_spec
-    domain := "every rank and slice: no panic; true iff rank <= 16 and slice is a permutation of 0..rank" },
+    domain := "every rank and slice: no panic; true iff slice is a permutation of 0..rank" },
   { entry := `rime_xla.plan.driver_ptx_supports_target,
     proof := `Rime.Xla.driver_ptx_supports_target_spec
     domain := "every TargetSm and driver (major, minor): accepts (0, 0) AOT or >= RimeFacts.TargetSm::min_ptx_isa"

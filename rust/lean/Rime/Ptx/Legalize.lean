@@ -9,7 +9,7 @@ Unbounded Lean 4 proofs over the Aeneas-extracted certifying legalizer:
   (never silently promotes `sm_90` to `sm_90a`) and rejects SM75 / TPU targets as `NotCudaTarget`.
 - `dtype_supported_on`: never panics; exact hardware tensor-core dtype legality matrix.
 - `legalize_nvidia_request_with_facts`: never panics; every accepted `LegalizedIsaPlan` certifies
-  valid arch-accelerated SM family, positive stages, warp-aligned thread count within budget,
+  the facts' family, one the arch-accelerated target runs (`RunsOn`), positive stages, warp-aligned thread count within budget,
   SMEM/TMEM budgets and TMEM alignment, TMA/PDL/CLC/cluster/2-CTA legality, and MMA dtype/tile
   alignment.
 -/
@@ -614,6 +614,21 @@ private theorem min_ptx_isa_spec (sm : rime_ptx.rime_facts.TargetSm) :
     rime_ptx.rime_facts.TargetSm.min_ptx_isa sm ⦃ _ => True ⦄ := by
   cases sm <;> simp [rime_ptx.rime_facts.TargetSm.min_ptx_isa, WP.spec_ok]
 
+/-- The families whose products a target of the `native` family runs (`family_runs_on`): its own, `mma.sync` with
+`cp.async` everywhere, and with TMA from Hopper on. -/
+def RunsOn (family native : codegen.legalize.NvidiaIsaFamily) : Prop :=
+  family = native ∨ family = .AmpereAdaMmaSync ∨ (family = .BlackwellConsumerMmaTma ∧ native ≠ .AmpereAdaMmaSync)
+
+/-- `family_on` never panics and keeps its family where the target runs it. -/
+@[step]
+private theorem family_on_spec (family native : codegen.legalize.NvidiaIsaFamily) :
+    codegen.legalize.family_on family native ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok fam => fam = family ∧ RunsOn family native ⦄ := by
+  unfold codegen.legalize.family_on codegen.legalize.family_runs_on
+  cases family <;> cases native <;> simp [RunsOn, WP.spec_ok]
+
 /-- Top-level soundness theorem for `legalize_nvidia_request_with_facts`: panic-free on ALL
 inputs, and every returned `LegalizedIsaPlan` satisfies every hardware SM, memory, feature,
 cluster, 2-CTA, dtype, and MMA tile invariant. -/
@@ -624,7 +639,8 @@ theorem legalize_nvidia_request_with_facts_sound
       match r with
       | .Err _ => True
       | .Ok plan =>
-        codegen.legalize.isa_family_for req.target_sm = ok (.Ok plan.family) ∧
+        plan.family = facts.family ∧
+        (∃ native, codegen.legalize.isa_family_for req.target_sm = ok (.Ok native) ∧ RunsOn plan.family native) ∧
         req.stages.val > 0 ∧
         req.threads_per_block.val > 0 ∧
         req.threads_per_block.val ≤ facts.max_threads_per_block.val ∧
@@ -646,121 +662,132 @@ theorem legalize_nvidia_request_with_facts_sound
   | Err e =>
     simp [core.result.Result.Insts.CoreOpsTry.branch,
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
-  | Ok fam =>
+  | Ok native =>
     simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
-    have hfam : codegen.legalize.isa_family_for req.target_sm = ok (.Ok fam) := by
+    have hnative : codegen.legalize.isa_family_for req.target_sm = ok (.Ok native) := by
       cases hsm : req.target_sm <;> simp only [hsm, codegen.legalize.isa_family_for] at hr ⊢ <;>
         first | (cases hr; rfl) | cases hr
-    step as ⟨r1, hr1⟩
-    cases r1 with
+    step as ⟨rf, hrf⟩
+    cases rf with
     | Err e =>
       simp [core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
-    | Ok mm =>
-      rcases mm with ⟨max_smem, max_tmem⟩
+    | Ok fam =>
       simp only [bind_ok]
-      step as ⟨r2, hr2⟩
-      cases r2 with
+      have hrf' : fam = facts.family ∧ RunsOn facts.family native := hrf
+      obtain ⟨hfam_eq, hruns⟩ := hrf'
+      have hfam : fam = facts.family ∧ ∃ n, codegen.legalize.isa_family_for req.target_sm = ok (.Ok n) ∧ RunsOn fam n :=
+        ⟨hfam_eq, native, hnative, by rw [hfam_eq]; exact hruns⟩
+      step as ⟨r1, hr1⟩
+      cases r1 with
       | Err e =>
         simp [core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
-      | Ok u2 =>
+      | Ok mm =>
+        rcases mm with ⟨max_smem, max_tmem⟩
         simp only [bind_ok]
-        step as ⟨r3, hr3⟩
-        cases r3 with
+        step as ⟨r2, hr2⟩
+        cases r2 with
         | Err e =>
           simp [core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
-        | Ok u3 =>
+        | Ok u2 =>
           simp only [bind_ok]
-          step as ⟨o_isa⟩
-          simp only [lift, bind_ok]
-          set mff := core.option.Option.unwrap_or o_isa (7#u32, 8#u32)
-          -- Collapse the `feat_min` / `ptx_version` / `warp_group_threads` branches cleanly.
-          have htail : ∀ (a b : U32),
-              (let (i2, i3) := mff
-               do
-                let (i4, i5) ←
-                  if i2 > a then ok mff
-                  else if i2 = a then
-                    if i3 > b then ok mff else ok (a, b)
-                  else ok (a, b)
-                let warp_group_threads ←
-                  match fam with
+          step as ⟨r3, hr3⟩
+          cases r3 with
+          | Err e =>
+            simp [core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
+          | Ok u3 =>
+            simp only [bind_ok]
+            step as ⟨o_isa⟩
+            simp only [lift, bind_ok]
+            set mff := core.option.Option.unwrap_or o_isa (7#u32, 8#u32)
+            -- Collapse the `feat_min` / `ptx_version` / `warp_group_threads` branches cleanly.
+            have htail : ∀ (a b : U32),
+                (let (i2, i3) := mff
+                 do
+                  let (i4, i5) ←
+                    if i2 > a then ok mff
+                    else if i2 = a then
+                      if i3 > b then ok mff else ok (a, b)
+                    else ok (a, b)
+                  let warp_group_threads ←
+                    match fam with
+                    | .AmpereAdaMmaSync => ok 32#u32
+                    | .HopperWgmmaTma => ok 128#u32
+                    | .BlackwellTcgen05Tmem => ok 32#u32
+                    | .BlackwellConsumerMmaTma => ok 32#u32
+                  if req.uses_cta_group_2 = true then
+                    ok (core.result.Result.Ok (E := codegen.legalize.IsaLegalityError)
+                      (codegen.legalize.LegalizedIsaPlan.mk fam (i4, i5) max_smem max_tmem
+                        facts.resident_threads warp_group_threads 2#u32))
+                  else
+                    ok (core.result.Result.Ok (E := codegen.legalize.IsaLegalityError)
+                      (codegen.legalize.LegalizedIsaPlan.mk fam (i4, i5) max_smem max_tmem
+                        facts.resident_threads warp_group_threads 1#u32))) ⦃ r =>
+                match r with
+                | core.result.Result.Err _ => True
+                | core.result.Result.Ok plan =>
+                  plan.family = facts.family ∧
+                  (∃ native, codegen.legalize.isa_family_for req.target_sm = ok (.Ok native) ∧ RunsOn plan.family native) ∧
+                  req.stages.val > 0 ∧
+                  req.threads_per_block.val > 0 ∧
+                  req.threads_per_block.val ≤ facts.max_threads_per_block.val ∧
+                  req.threads_per_block.val % 32 = 0 ∧
+                  req.smem_bytes.val ≤ plan.max_smem_bytes.val ∧
+                  req.tmem_columns.val ≤ plan.max_tmem_columns.val ∧
+                  (req.uses_tma = true → facts.supports_tma = true ∧ plan.family ≠ .AmpereAdaMmaSync) ∧
+                  (req.uses_pdl = true → facts.supports_pdl = true ∧ plan.family ≠ .AmpereAdaMmaSync) ∧
+                  (req.uses_clc = true → facts.supports_clc = true ∧ plan.family = .BlackwellTcgen05Tmem) ∧
+                  (req.uses_cta_group_2 = true →
+                    plan.cta_group_size = 2#u32 ∧ plan.family = .BlackwellTcgen05Tmem ∧
+                    2 ≤ req.cluster_ctas.val ∧ req.cluster_ctas.val % 2 = 0) ∧
+                  (req.uses_mma = true →
+                    codegen.legalize.dtype_supported_on req.target_sm req.mma_dtype = ok true ∧
+                    req.tile_m.val > 0 ∧ req.tile_n.val > 0 ∧ req.tile_k.val > 0) ⦄ := by
+              intro a b
+              have hptx : (if mff.1 > a then ok mff
+                else if mff.1 = a then
+                  if mff.2 > b then ok mff else ok (a, b)
+                else ok (a, b)) ⦃ _ => True ⦄ := by
+                split_ifs <;> simp [WP.spec_ok]
+              apply WP.spec_bind hptx
+              rintro ⟨i4, i5⟩ _
+              have hwg : (match fam with
                   | .AmpereAdaMmaSync => ok 32#u32
                   | .HopperWgmmaTma => ok 128#u32
                   | .BlackwellTcgen05Tmem => ok 32#u32
-                  | .BlackwellConsumerMmaTma => ok 32#u32
-                if req.uses_cta_group_2 = true then
-                  ok (core.result.Result.Ok (E := codegen.legalize.IsaLegalityError)
-                    (codegen.legalize.LegalizedIsaPlan.mk fam (i4, i5) max_smem max_tmem
-                      facts.resident_threads warp_group_threads 2#u32))
-                else
-                  ok (core.result.Result.Ok (E := codegen.legalize.IsaLegalityError)
-                    (codegen.legalize.LegalizedIsaPlan.mk fam (i4, i5) max_smem max_tmem
-                      facts.resident_threads warp_group_threads 1#u32))) ⦃ r =>
-              match r with
-              | core.result.Result.Err _ => True
-              | core.result.Result.Ok plan =>
-                codegen.legalize.isa_family_for req.target_sm = ok (.Ok plan.family) ∧
-                req.stages.val > 0 ∧
-                req.threads_per_block.val > 0 ∧
-                req.threads_per_block.val ≤ facts.max_threads_per_block.val ∧
-                req.threads_per_block.val % 32 = 0 ∧
-                req.smem_bytes.val ≤ plan.max_smem_bytes.val ∧
-                req.tmem_columns.val ≤ plan.max_tmem_columns.val ∧
-                (req.uses_tma = true → facts.supports_tma = true ∧ plan.family ≠ .AmpereAdaMmaSync) ∧
-                (req.uses_pdl = true → facts.supports_pdl = true ∧ plan.family ≠ .AmpereAdaMmaSync) ∧
-                (req.uses_clc = true → facts.supports_clc = true ∧ plan.family = .BlackwellTcgen05Tmem) ∧
-                (req.uses_cta_group_2 = true →
-                  plan.cta_group_size = 2#u32 ∧ plan.family = .BlackwellTcgen05Tmem ∧
-                  2 ≤ req.cluster_ctas.val ∧ req.cluster_ctas.val % 2 = 0) ∧
-                (req.uses_mma = true →
-                  codegen.legalize.dtype_supported_on req.target_sm req.mma_dtype = ok true ∧
-                  req.tile_m.val > 0 ∧ req.tile_n.val > 0 ∧ req.tile_k.val > 0) ⦄ := by
-            intro a b
-            have hptx : (if mff.1 > a then ok mff
-              else if mff.1 = a then
-                if mff.2 > b then ok mff else ok (a, b)
-              else ok (a, b)) ⦃ _ => True ⦄ := by
-              split_ifs <;> simp [WP.spec_ok]
-            apply WP.spec_bind hptx
-            rintro ⟨i4, i5⟩ _
-            have hwg : (match fam with
-                | .AmpereAdaMmaSync => ok 32#u32
-                | .HopperWgmmaTma => ok 128#u32
-                | .BlackwellTcgen05Tmem => ok 32#u32
-                | .BlackwellConsumerMmaTma => ok 32#u32) ⦃ _ => True ⦄ := by
-              cases fam <;> simp [WP.spec_ok]
-            apply WP.spec_bind hwg
-            intro wg _
-            split
-            · rename_i hcta
-              simp only [WP.spec_ok]
-              obtain ⟨hbf, hc2, hcm⟩ := hr2.2.2.2.2 hcta
-              exact ⟨hfam, hr1.1, hr1.2.1, hr1.2.2.1, hr1.2.2.2.1, hr1.2.2.2.2.2.2.1,
-                hr1.2.2.2.2.2.2.2.2.1, hr2.1, hr2.2.1, hr2.2.2.1, fun _ => ⟨trivial, hbf, hc2, hcm⟩,
-                fun hm => ⟨hr1.2.2.2.2.1 hm, (hr3 hm).1, (hr3 hm).2.1, (hr3 hm).2.2.1⟩⟩
-            · rename_i hcta
-              simp only [WP.spec_ok]
-              exact ⟨hfam, hr1.1, hr1.2.1, hr1.2.2.1, hr1.2.2.2.1, hr1.2.2.2.2.2.2.1,
-                hr1.2.2.2.2.2.2.2.2.1, hr2.1, hr2.2.1, hr2.2.2.1, fun h => absurd h hcta,
-                fun hm => ⟨hr1.2.2.2.2.1 hm, (hr3 hm).1, (hr3 hm).2.1, (hr3 hm).2.2.1⟩⟩
-          have hfeat :
-              (match req.target_sm with
-               | .Sm75 => ok (7#u32, 8#u32) | .Sm80 => ok (7#u32, 8#u32)
-               | .Sm86 => ok (7#u32, 8#u32) | .Sm87 => ok (7#u32, 8#u32)
-               | .Sm89 => ok (8#u32, 1#u32) | .Sm90 => ok (7#u32, 8#u32)
-               | .Sm90a => ok (8#u32, 6#u32) | .Sm100 => ok (7#u32, 8#u32)
-               | .Sm100a => ok (8#u32, 7#u32) | .Sm103 => ok (7#u32, 8#u32)
-               | .Sm103a => ok (8#u32, 8#u32) | .Sm110 => ok (7#u32, 8#u32)
-               | .Sm110a => ok (7#u32, 8#u32) | .Sm120 => ok (7#u32, 8#u32)
-               | .Sm120a => ok (8#u32, 7#u32) | .Sm121 => ok (7#u32, 8#u32)
-               | .Sm121a => ok (8#u32, 8#u32) | .TpuV2 => ok (7#u32, 8#u32)
-               | .TpuV3 => ok (7#u32, 8#u32) | .TpuV4 => ok (7#u32, 8#u32)
-               | .TpuV5e => ok (7#u32, 8#u32) | .TpuV5p => ok (7#u32, 8#u32)
-               | .TpuV6e => ok (7#u32, 8#u32) | .Tpu7x => ok (7#u32, 8#u32)) ⦃ _ => True ⦄ := by
-            cases req.target_sm <;> simp [WP.spec_ok]
-          apply WP.spec_bind hfeat
-          rintro ⟨a, b⟩ _
-          exact htail a b
+                  | .BlackwellConsumerMmaTma => ok 32#u32) ⦃ _ => True ⦄ := by
+                cases fam <;> simp [WP.spec_ok]
+              apply WP.spec_bind hwg
+              intro wg _
+              split
+              · rename_i hcta
+                simp only [WP.spec_ok]
+                obtain ⟨hbf, hc2, hcm⟩ := hr2.2.2.2.2 hcta
+                exact ⟨hfam.1, hfam.2, hr1.1, hr1.2.1, hr1.2.2.1, hr1.2.2.2.1, hr1.2.2.2.2.2.2.1,
+                  hr1.2.2.2.2.2.2.2.2.1, hr2.1, hr2.2.1, hr2.2.2.1, fun _ => ⟨trivial, hbf, hc2, hcm⟩,
+                  fun hm => ⟨hr1.2.2.2.2.1 hm, (hr3 hm).1, (hr3 hm).2.1, (hr3 hm).2.2.1⟩⟩
+              · rename_i hcta
+                simp only [WP.spec_ok]
+                exact ⟨hfam.1, hfam.2, hr1.1, hr1.2.1, hr1.2.2.1, hr1.2.2.2.1, hr1.2.2.2.2.2.2.1,
+                  hr1.2.2.2.2.2.2.2.2.1, hr2.1, hr2.2.1, hr2.2.2.1, fun h => absurd h hcta,
+                  fun hm => ⟨hr1.2.2.2.2.1 hm, (hr3 hm).1, (hr3 hm).2.1, (hr3 hm).2.2.1⟩⟩
+            have hfeat :
+                (match req.target_sm with
+                 | .Sm75 => ok (7#u32, 8#u32) | .Sm80 => ok (7#u32, 8#u32)
+                 | .Sm86 => ok (7#u32, 8#u32) | .Sm87 => ok (7#u32, 8#u32)
+                 | .Sm89 => ok (8#u32, 1#u32) | .Sm90 => ok (7#u32, 8#u32)
+                 | .Sm90a => ok (8#u32, 6#u32) | .Sm100 => ok (7#u32, 8#u32)
+                 | .Sm100a => ok (8#u32, 7#u32) | .Sm103 => ok (7#u32, 8#u32)
+                 | .Sm103a => ok (8#u32, 8#u32) | .Sm110 => ok (7#u32, 8#u32)
+                 | .Sm110a => ok (7#u32, 8#u32) | .Sm120 => ok (7#u32, 8#u32)
+                 | .Sm120a => ok (8#u32, 7#u32) | .Sm121 => ok (7#u32, 8#u32)
+                 | .Sm121a => ok (8#u32, 8#u32) | .TpuV2 => ok (7#u32, 8#u32)
+                 | .TpuV3 => ok (7#u32, 8#u32) | .TpuV4 => ok (7#u32, 8#u32)
+                 | .TpuV5e => ok (7#u32, 8#u32) | .TpuV5p => ok (7#u32, 8#u32)
+                 | .TpuV6e => ok (7#u32, 8#u32) | .Tpu7x => ok (7#u32, 8#u32)) ⦃ _ => True ⦄ := by
+              cases req.target_sm <;> simp [WP.spec_ok]
+            apply WP.spec_bind hfeat
+            rintro ⟨a, b⟩ _
+            exact htail a b
 
 /-! ## A ring's stages (`ring_stages`)
 
