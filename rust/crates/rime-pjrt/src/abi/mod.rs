@@ -855,7 +855,7 @@ functions! {
     /// set or said not to be.
     fn device_memory_stats(args: PJRT_Device_MemoryStats_Args) {
         let device: &DeviceHandle = behind((*args).device)?;
-        let Some(Held { in_use, peak, limit, pool }) = device.client.backend().memory(device.id)? else {
+        let Some(Held { in_use, peak, limit, pool, reserved }) = device.client.backend().memory(device.id)? else {
             return Err(Error::unimplemented("statistics of the memory of this device"));
         };
         // Each field by itself, as the caller sets only the header and the device: no reference to the whole. What is
@@ -870,7 +870,8 @@ functions! {
         ((*args).pool_bytes, (*args).pool_bytes_is_set) = known(pool.map(|(now, _)| now))?;
         ((*args).peak_pool_bytes, (*args).peak_pool_bytes_is_set) = known(pool.map(|(_, most)| most))?;
         ((*args).num_allocs_is_set, (*args).largest_alloc_size_is_set) = (false, false);
-        ((*args).bytes_reserved_is_set, (*args).peak_bytes_reserved_is_set) = (false, false);
+        ((*args).bytes_reserved, (*args).bytes_reserved_is_set) = known(reserved)?;
+        (*args).peak_bytes_reserved_is_set = false;
         ((*args).bytes_reservable_limit_is_set, (*args).largest_free_block_bytes_is_set) = (false, false);
         (*args).peak_allocated_bytes_is_set = false;
     }

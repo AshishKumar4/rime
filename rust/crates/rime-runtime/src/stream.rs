@@ -97,9 +97,9 @@ impl Stream {
             (executable.clone(), turn),
             |raw| {
                 raw.context().bind_to_thread()?;
-                // SAFETY: the submission holds the graph and its buffers. CUDA wants one thread at a time on
-                // a graph, which `&mut` gives.
-                unsafe { sys::cuGraphLaunch(executable.launchable(), raw.cu_stream()) }.result()
+                // SAFETY: the submission holds the graphs and their buffers, and the context is current. CUDA wants
+                // one thread at a time on a graph, which `&mut` gives.
+                unsafe { executable.launch(raw.cu_stream()) }
             },
         )
     }

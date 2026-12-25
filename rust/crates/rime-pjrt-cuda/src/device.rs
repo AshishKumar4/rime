@@ -92,6 +92,8 @@ impl Ends {
 impl Device {
     fn open(ordinal: usize) -> Result<Self, RuntimeError> {
         let gpu = Gpu::open(ordinal)?;
+        // Its programs run one at a time, on `work`, so their workspaces may be one.
+        gpu.share_workspace()?;
         Ok(Self {
             kind: gpu.context().device_name()?,
             limit: gpu.free_memory()?,
@@ -196,7 +198,8 @@ impl Backend for Cuda {
         let held = device.gpu.pool_held().map_err(failed)?;
         let limit = self.target.memory.unwrap_or(device.limit);
         let pool = Some((held.reserved, held.reserved_most));
-        Ok(Some(Held { in_use: held.used, peak: Some(held.used_most), limit, pool }))
+        let reserved = device.gpu.workspace_bytes();
+        Ok(Some(Held { in_use: held.used, peak: Some(held.used_most), limit, pool, reserved }))
     }
 
     fn allocate(&self, device: i64, space: Space, bytes: usize) -> Result<Arc<dyn Memory>, Error> {
