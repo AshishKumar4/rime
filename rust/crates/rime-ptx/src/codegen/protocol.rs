@@ -2206,6 +2206,75 @@ mod tests {
         (work, args, rets)
     }
 
+    /// Row 20063's class at a launch: a kernel gradient keeps its plain loads in flight (`floor::work_binds`) while it
+    /// multiplies each group's rows, which TMA loads as they lie on Hopper and Blackwell, and each step's rows of `X`
+    /// gathered through its threads on Blackwell; over 4096 rows in four groups of a 256 by 256 gradient each.
+    #[test]
+    fn a_kernel_gradient_keeps_its_loads_in_flight() {
+        use crate::codegen::floor::{LaunchShape, emitted_floor, work_binds};
+        use crate::codegen::gemm::epilogue::GemmEpilogueScales;
+        use crate::codegen::gemm::plan::{
+            GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
+            derive_gemm_plan,
+        };
+        use crate::codegen::gemm::{GroupedGemmSpec, emit_grouped_tgmm_ptx};
+        let groups = 4u32;
+        for (target_sm, gather_mode) in [
+            (TargetSm::Sm90a, GemmGatherMode::None),
+            (TargetSm::Sm100a, GemmGatherMode::None),
+            (TargetSm::Sm100a, GemmGatherMode::GatheredSteps),
+        ] {
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedTgmm,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::F32,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                gather_mode,
+                m: 4096,
+                n: 256,
+                k: 256,
+                groups,
+                accumulate: false,
+                tiled_scales: false,
+                persistent: true,
+                uses_pdl: false,
+                uses_clc: false,
+                accurate: false,
+                requested_tile_m: 0,
+                requested_tile_n: 0,
+                requested_tile_k: 0,
+                requested_stages: 0,
+                requested_splits: 0,
+            };
+            let generated = emit_grouped_tgmm_ptx(GroupedGemmSpec {
+                target_sm,
+                req,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            })
+            .unwrap_or_else(|e| panic!("{target_sm:?} {gather_mode:?}: {e:?}"));
+            // Rows (of `dY`, `X` and a step table) 4096, its offsets one past its groups, its columns 256.
+            let (work, _, _) = work_of(&generated, target_sm, |at| match (at.side, at.buffer, at.dim) {
+                (Side::Arg, 2, _) => u64::from(groups) + 1,
+                (Side::Arg, 0 | 1 | 3, 0) => 4096,
+                _ => 256,
+            });
+            // A persistent kernel gradient launches the CTAs its plan keeps resident.
+            let plan = derive_gemm_plan(req, facts(target_sm)).unwrap();
+            let shape = LaunchShape {
+                ctas: u64::from(plan.active_ctas),
+                threads: generated.threads_per_block,
+                smem_bytes: generated.smem_bytes,
+            };
+            let floor = emitted_floor(target_sm, &work, shape).unwrap();
+            assert_eq!(work_binds(&floor), Ok(()), "{target_sm:?} {gather_mode:?}");
+        }
+    }
+
     /// An attention backward's work, counted as its clusters run, is that of its tiles: over every pair of a tile of
     /// queries and one of keys, `S = Q·Kᵀ`, `dP = dO·Vᵀ`, `dV += Pᵀ·dO`, `dK += dSᵀ·Q` and `dQ += dS·K`, three products over
     /// the heads' columns and two over the values', with no tile padded where the tiles divide the sequence; and no plain
