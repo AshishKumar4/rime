@@ -654,7 +654,7 @@ structure codegen.attention.plan.PrefillTileConfig where
   split_grads : Bool
 
 /-- [rime_ptx::codegen::attention::plan::PrefillResources]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 230:0-235:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 240:0-245:1
     Visibility: public -/
 structure codegen.attention.plan.PrefillResources where
   smem_bytes : Std.U32
