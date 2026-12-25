@@ -6401,6 +6401,7 @@ mod tests {
     fn an_epilogue_reads_a_side_held_whole_entry_by_entry_behavioral_ptx_eval() {
         use crate::codegen::hooks::{Axis, Binary, Builder, Dtype, Index, Program};
         use crate::codegen::machine::launch::{ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_f32s, run_ptx_grid};
+        use crate::codegen::tma::BufferDType;
 
         // acc + sum_e w[row, e] * t[e, col] (row 20045: a row's knot weights and the columns' tables, each side's
         // six entries one buffer read entry by entry, `Node::Entry`), in FP32 in the epilogue, on Ampere's mma.sync
@@ -6479,9 +6480,21 @@ mod tests {
                     (param.name.as_str(), bound)
                 })
                 .collect();
+            // The grid its ABI certifies at these buffers (`FormalKernelAbi::eval_launch`, whoever launches): the
+            // knots a row's six slots, the tables six parts of the columns.
+            let (mu, nu, ku, eu) = (m as u64, n as u64, k as u64, e as u64);
+            let args = [
+                buf2(BufferDType::Bf16, mu, ku),
+                buf2(BufferDType::Bf16, nu, ku),
+                buf2(BufferDType::F32, mu, eu),
+                buf1(BufferDType::F32, eu * nu),
+            ];
+            let grid = kernel.formal_abi.eval_launch(target_sm, &args, &[buf2(BufferDType::F32, mu, nu)], &[], None)
+                .unwrap_or_else(|error| panic!("{target_sm:?}: {error:?}"))
+                .grid();
             let res = run_ptx_grid(
                 &kernel.ptx_text,
-                [2, 1],
+                [grid[0], grid[1]],
                 kernel.threads_per_block,
                 kernel.smem_bytes,
                 &params,
