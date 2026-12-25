@@ -1576,6 +1576,20 @@ impl Audit<'_> {
         for (buffer, first) in plan.launch.buffers.iter_mut().zip(firsts) {
             buffer.first = u64::from(*first);
         }
+        // What a buffer's start decides, it decides alike in every cluster but the first few and the last, which may
+        // take part of a tile: those of a launch that ran every cluster along an axis, which showed its results whole.
+        // Clusters that share scratch all run, as some read what others write.
+        let (grid, cluster) = (plan.launch.grid, plan.launch.cluster);
+        let sampled = |origin: &[u32; 3]| {
+            (0..3).all(|axis| {
+                let (nth, count) = (origin[axis] / cluster[axis], grid[axis] / cluster[axis]);
+                nth + 1 < CLUSTERS_PER_AXIS || nth + 1 == count
+            })
+        };
+        if self.abi.scratch_specs.is_empty() && !plan.origins.iter().all(sampled) {
+            plan.origins.retain(sampled);
+            plan.owes.clear();
+        }
         plan.about = format!("{}, buffers {firsts:?} bytes past a multiple of 16", plan.about);
         plan
     }
