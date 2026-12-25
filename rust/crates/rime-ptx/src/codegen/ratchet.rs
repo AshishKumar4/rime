@@ -44,6 +44,7 @@ pub enum Emitter {
     MhcStreamMix,
     Sinkhorn,
     MixedSources,
+    GatedRead,
     BlockQuantize,
     Router,
     GatherRow,
