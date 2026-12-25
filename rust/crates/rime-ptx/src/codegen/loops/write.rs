@@ -244,10 +244,15 @@ pub(super) fn write(loops: &Loops, sums: bool) -> Result<Written, LoopsError> {
     body.out.put(format!("{end}: ret;"));
     let registers = body.out.registers();
     // A thread takes one step of one part, or a vector of them, each element at a time where they are not aligned: for
-    // each, it folds all the part's fold dimensions, and tries again to combine each element into a place that other
-    // steps change, at most once for each step of the launch that does so before it (`combine`).
+    // each, it folds all the part's fold dimensions and goes over those after the fold, and tries again to combine each
+    // element into a place that other steps change, at most once for each step of the launch that does so before it
+    // (`combine`).
+    let product = |dims: &[u64]| dims.iter().fold(1u64, |all, dim| all.saturating_mul(*dim));
     let turns = loops.parts.iter().zip(&shares).map(|(part, shares)| {
-        let folds = part.fold.as_ref().map_or(0, |fold| fold.dims.iter().fold(1u64, |all, dim| all.saturating_mul(*dim)));
+        let folds = part.fold.as_ref().map_or(0, |fold| {
+            let then = if fold.then.is_empty() { 0 } else { product(&fold.then) };
+            product(&fold.dims).saturating_add(then)
+        });
         let combined = part.stores.iter().filter(|store| store.by.is_some()).count() as u64;
         shares.lanes.saturating_mul(folds.saturating_add(combined.saturating_mul(steps)))
     });
