@@ -11,7 +11,7 @@ Unbounded Lean 4 proofs over the Aeneas-extracted planners and validators in
 - `next_tmem_pow2_spec`: exact Blackwell TMEM allocation column rounding in `{32, 64, 128, 256, 512}`.
 - `derive_blackwell_tmem_turns_spec`: double-buffered TMEM (`turns ∈ {1, 2}`) fitting `max_tmem_cols ≤ 512`.
 - `derive_planar_snake_band_spec`: L2 swizzle band within the output's tile columns (`1` on `GatheredSteps`).
-- `derive_gemm_stage_budget_spec`: 1024-byte-aligned stage stride and SMEM total `stride * stages + 1024 ≤ max_smem_bytes`.
+- `gemm_stage_budget_of_spec`: 1024-byte-aligned stage stride and SMEM total `stride * stages + 1024 ≤ max_smem_bytes`.
 - `validate_gemm_epilogue_and_scales_sound`: complete dimension, group, PDL, CLC, FP8/FP4, SwiGLU/GeGLU, LinearCe, SplitKGemv, accumulate, and scale alignment soundness.
 - `derive_gemm_swizzle_spec`: hardware-legal TMA swizzle (`None` on Ampere/Ada and SM120 FP4).
 - `derive_tcgen05_halves_swizzle_spec`: exact `Tcgen05Rings64` half-tile divisibility soundness.
@@ -622,61 +622,6 @@ theorem placed_stage_bytes_spec
                                   | some v8 =>
                                     dsimp only
                                     exact (WP.spec_ok _).mpr ⟨hcg_lo, hcg_hi⟩
-
-/-- `derive_gemm_stage_budget_with_extra` never panics and certifies `stages ∈ [1, 6]` (`≥ 2` when
-auto-derived), 1024-byte-aligned positive `stage_stride`, and exact `total = stride * stages + 1024 ≤ max_smem_bytes`. -/
-@[step]
-theorem derive_gemm_stage_budget_with_extra_spec
-    (dtype : codegen.ir.MmaDType) (tile_m tile_n tile_k cta_group : Std.U32)
-    (has_step_scales : Bool) (extra_stage_bytes max_smem_bytes requested_stages : Std.U32) :
-    codegen.gemm.plan.derive_gemm_stage_budget_with_extra dtype tile_m tile_n tile_k cta_group
-      has_step_scales extra_stage_bytes max_smem_bytes requested_stages ⦃ r =>
-      match r with
-      | .Err _ => True
-      | .Ok res =>
-        1 ≤ res.1.val ∧ res.1.val ≤ 6 ∧
-        1 ≤ cta_group.val ∧ cta_group.val ≤ 2 ∧
-        res.2.1.val > 0 ∧ res.2.1.val % 1024 = 0 ∧
-        res.2.2.val = res.2.1.val * res.1.val + 1024 ∧
-        res.2.2.val ≤ max_smem_bytes.val ∧
-        (requested_stages.val = 0 → 2 ≤ res.1.val) ∧
-        (requested_stages.val > 0 → res.1 = requested_stages) ⦄ := by
-  unfold codegen.gemm.plan.derive_gemm_stage_budget_with_extra
-  step as ⟨r, hr⟩
-  cases r with
-  | Err e => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
-  | Ok raw =>
-    simp only [try_branch_ok, bind_ok]
-    obtain ⟨hcg_lo, hcg_hi⟩ := hr
-    apply WP.spec_mono (gemm_stage_budget_of_spec raw max_smem_bytes requested_stages)
-    intro r hr
-    cases r with
-    | Err _ => trivial
-    | Ok res =>
-      exact ⟨hr.1, hr.2.1, hcg_lo, hcg_hi, hr.2.2.1, hr.2.2.2.1, hr.2.2.2.2.1, hr.2.2.2.2.2.1,
-        hr.2.2.2.2.2.2.1, hr.2.2.2.2.2.2.2⟩
-
-/-- `derive_gemm_stage_budget` never panics and certifies `stages ∈ [1, 6]` (`≥ 2` when
-auto-derived), 1024-byte-aligned positive `stage_stride`, and exact `total = stride * stages + 1024 ≤ max_smem_bytes`. -/
-@[step]
-theorem derive_gemm_stage_budget_spec
-    (dtype : codegen.ir.MmaDType) (tile_m tile_n tile_k cta_group : Std.U32)
-    (has_step_scales : Bool) (max_smem_bytes requested_stages : Std.U32) :
-    codegen.gemm.plan.derive_gemm_stage_budget dtype tile_m tile_n tile_k cta_group
-      has_step_scales max_smem_bytes requested_stages ⦃ r =>
-      match r with
-      | .Err _ => True
-      | .Ok res =>
-        1 ≤ res.1.val ∧ res.1.val ≤ 6 ∧
-        1 ≤ cta_group.val ∧ cta_group.val ≤ 2 ∧
-        res.2.1.val > 0 ∧ res.2.1.val % 1024 = 0 ∧
-        res.2.2.val = res.2.1.val * res.1.val + 1024 ∧
-        res.2.2.val ≤ max_smem_bytes.val ∧
-        (requested_stages.val = 0 → 2 ≤ res.1.val) ∧
-        (requested_stages.val > 0 → res.1 = requested_stages) ⦄ := by
-  unfold codegen.gemm.plan.derive_gemm_stage_budget
-  exact derive_gemm_stage_budget_with_extra_spec dtype tile_m tile_n tile_k cta_group
-    has_step_scales 0#u32 max_smem_bytes requested_stages
 
 @[step]
 private theorem check_gemm_dims_groups_spec (req : codegen.gemm.plan.GemmPlanRequest) :
