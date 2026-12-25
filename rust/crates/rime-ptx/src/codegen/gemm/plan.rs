@@ -2694,10 +2694,10 @@ fn plan_gemm_rows(
 
 /// Derives a skinny `BLOCK_M=16` valid-route W8A16 MXFP8 `GroupedGmm` launch plan across all
 /// `sm_80..sm_120a` GPUs (`1×4` warp grid `mma.sync.aligned.m16n8k16`, zero 128-row padding waste).
-fn plan_weight_only_mxfp8_gmm(
-    req: GemmPlanRequest,
-    facts: NvidiaTargetFacts,
-) -> Result<GemmLaunchPlan, GemmPlanError> {
+/// A weight-only MXFP8 gmm's tile `(tile_m, tile_n, tile_k)`: 16 rows; 64 columns where gated pairs take them, 32 where
+/// the product has no more, else 64; 64 steps where K holds them, else 32; each the request's where it asks, and refused
+/// where that is another.
+fn weight_only_mxfp8_tile(req: GemmPlanRequest) -> Result<(u32, u32, u32), GemmPlanError> {
     let tile_m: u32 = if req.requested_tile_m > 0 {
         req.requested_tile_m
     } else {
@@ -2729,6 +2729,14 @@ fn plan_weight_only_mxfp8_gmm(
     if tile_k != 32 && tile_k != 64 {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
+    Ok((tile_m, tile_n, tile_k))
+}
+
+fn plan_weight_only_mxfp8_gmm(
+    req: GemmPlanRequest,
+    facts: NvidiaTargetFacts,
+) -> Result<GemmLaunchPlan, GemmPlanError> {
+    let (tile_m, tile_n, tile_k) = weight_only_mxfp8_tile(req)?;
     let threads_per_block: u32 = 128;
     if threads_per_block > facts.max_threads_per_block {
         return Err(GemmPlanError::TileUnsupportedOnFamily);

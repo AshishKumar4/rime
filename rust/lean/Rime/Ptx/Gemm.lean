@@ -5804,19 +5804,14 @@ private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
     rw [← (hkminor (hminor h) (hboth (hminor h) (Or.inr h))).2 (hsync h)]
     exact hl
 
-set_option maxHeartbeats 800000 in
+/-- A weight-only MXFP8 gmm's tile: 16 rows, 32 or 64 columns and 32 or 64 steps, or refused. -/
 @[step]
-private theorem plan_weight_only_mxfp8_gmm_spec
-    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts)
-    (hgm : req.kind = .GroupedGmm)
-    (hwo : req.scale_mode = .WeightOnlyMxFp8) (hwhole : req.requested_splits.val ≤ 1)
-    (hpdl : req.uses_pdl = true → facts.supports_pdl = true)
-    (hclc : req.uses_clc = true → facts.supports_clc = true) :
-    codegen.gemm.plan.plan_weight_only_mxfp8_gmm req facts ⦃ r =>
+private theorem weight_only_mxfp8_tile_spec (req : codegen.gemm.plan.GemmPlanRequest) :
+    codegen.gemm.plan.weight_only_mxfp8_tile req ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok p => GemmPlanOk p req facts ⦄ := by
-  unfold codegen.gemm.plan.plan_weight_only_mxfp8_gmm
+      | .Ok t => t.1.val = 16 ∧ (t.2.1.val = 32 ∨ t.2.1.val = 64) ∧ (t.2.2.val = 32 ∨ t.2.2.val = 64) ⦄ := by
+  unfold codegen.gemm.plan.weight_only_mxfp8_tile
   have htm_s : (if req.requested_tile_m > 0#u32 then ok req.requested_tile_m else ok 16#u32) ⦃ _ => True ⦄ := by
     split_ifs <;> simp only [WP.spec_ok]
   apply WP.spec_bind htm_s
@@ -5834,206 +5829,6 @@ private theorem plan_weight_only_mxfp8_gmm_spec
       split_ifs <;> simp only [WP.spec_ok]
     apply WP.spec_bind htn_s
     intro tile_n _
-    have hcore : ∀ (tile_k : U32),
-        (tile_n.val = 32 ∨ tile_n.val = 64) → (tile_k.val = 32 ∨ tile_k.val = 64) →
-        (if 128#u32 > facts.max_threads_per_block then
-          ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-        else do
-          let i ← tile_m * tile_k
-          let a_bytes ← i * 2#u32
-          let w_codes_bytes ← tile_n * tile_k
-          let i1 ← tile_k / 32#u32
-          let w_scales_bytes ← tile_n * i1
-          let i2 ← a_bytes + w_codes_bytes
-          let raw_stage ← i2 + w_scales_bytes
-          let o ← codegen.ir.checked_align_up raw_stage 1024#u32
-          match o with
-          | none => ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-          | some v =>
-            if req.requested_stages > 0#u32 then
-              if req.requested_stages > codegen.gemm.plan.GEMM_MAX_STAGES then
-                ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-              else do
-                let i3 ← v * req.requested_stages
-                let total ← i3 + 1024#u32
-                if total > facts.max_smem_bytes then
-                  ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-                else do
-                  let smem_bytes ← i3 + 1024#u32
-                  if facts.multiprocessors = 0#u32 then
-                    ok (core.result.Result.Ok
-                      ({ family := facts.family, tile_m, tile_n, tile_k, stages := req.requested_stages,
-                         cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
-                         threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
-                         tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
-                         pingpong := false, persistent := true, uses_clc := false, uses_tma := false, b_uses_tma := false,
-                         splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := 1#u32 } : codegen.gemm.plan.GemmLaunchPlan))
-                  else
-                    ok (core.result.Result.Ok
-                      ({ family := facts.family, tile_m, tile_n, tile_k, stages := req.requested_stages,
-                         cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
-                         threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
-                         tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
-                         pingpong := false, persistent := true, uses_clc := false, uses_tma := false, b_uses_tma := false,
-                         splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := facts.multiprocessors } : codegen.gemm.plan.GemmLaunchPlan))
-            else if facts.max_smem_bytes ≤ 1024#u32 then
-              ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-            else do
-              let i3 ← facts.max_smem_bytes - 1024#u32
-              let max_fit ← i3 / v
-              if max_fit < 2#u32 then
-                ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-              else do
-                let stages ← if max_fit > codegen.gemm.plan.GEMM_MAX_STAGES then ok codegen.gemm.plan.GEMM_MAX_STAGES else ok max_fit
-                let i4 ← v * stages
-                let smem_bytes ← i4 + 1024#u32
-                if facts.multiprocessors = 0#u32 then
-                  ok (core.result.Result.Ok
-                    ({ family := facts.family, tile_m, tile_n, tile_k, stages,
-                       cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
-                       threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
-                       tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
-                       pingpong := false, persistent := true, uses_clc := false, uses_tma := false, b_uses_tma := false,
-                       splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := 1#u32 } : codegen.gemm.plan.GemmLaunchPlan))
-                else
-                  ok (core.result.Result.Ok
-                    ({ family := facts.family, tile_m, tile_n, tile_k, stages,
-                       cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
-                       threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
-                       tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
-                       pingpong := false, persistent := true, uses_clc := false, uses_tma := false, b_uses_tma := false,
-                       splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := facts.multiprocessors } : codegen.gemm.plan.GemmLaunchPlan))) ⦃ r =>
-          match r with | .Err _ => True | .Ok p => GemmPlanOk p req facts ⦄ := by
-      intro tile_k htn_v htk_v
-      by_cases hgt : 128#u32 > facts.max_threads_per_block
-      · simp only [hgt, ↓reduceIte, WP.spec_ok]
-      · simp only [hgt, ↓reduceIte]
-        have htpbhw : (128#u32).val ≤ facts.max_threads_per_block.val := by scalar_tac
-        have htm_tk_lo : 1 ≤ tile_m.val * tile_k.val := by
-          rw [htm_eq]; omega
-        have htm_tk_hi : tile_m.val * tile_k.val ≤ 16 * 64 := by
-          rw [htm_eq]; omega
-        have htn_tk_hi : tile_n.val * tile_k.val ≤ 64 * 64 :=
-          Nat.mul_le_mul (by omega) (by omega)
-        have h1 : tile_m.val * tile_k.val ≤ U32.max := by rw [U32.max_eq]; omega
-        step as ⟨i, hi⟩
-        have h2 : i.val * 2 ≤ U32.max := by rw [U32.max_eq]; omega
-        step as ⟨a_bytes, hab⟩
-        have h3 : tile_n.val * tile_k.val ≤ U32.max := by rw [U32.max_eq]; omega
-        step as ⟨w_codes_bytes, hwc⟩
-        step as ⟨i1, hi1⟩
-        have hi1_le : i1.val ≤ 2 := by
-          rw [hi1]; omega
-        have htn_i1_hi : tile_n.val * i1.val ≤ 64 * 2 := Nat.mul_le_mul (by omega) hi1_le
-        have h4 : tile_n.val * i1.val ≤ U32.max := by rw [U32.max_eq]; omega
-        step as ⟨w_scales_bytes, hws⟩
-        have h5 : a_bytes.val + w_codes_bytes.val ≤ U32.max := by rw [U32.max_eq]; omega
-        step as ⟨i2, hi2⟩
-        have h6 : i2.val + w_scales_bytes.val ≤ U32.max := by rw [U32.max_eq]; omega
-        step as ⟨raw_stage, hrs⟩
-        have hrs_pos : 1 ≤ raw_stage.val := by omega
-        have hrs_le : raw_stage.val ≤ 6272 := by omega
-        apply WP.spec_bind (checked_align_up_spec raw_stage 1024#u32)
-        intro o ho
-        cases o with
-        | none => simp only [WP.spec_ok]
-        | some v =>
-          have hv_ge : raw_stage.val ≤ v.val := ho.2.2.1
-          have hv_lt : v.val < raw_stage.val + 1024 := ho.2.2.2.1
-          have hv_mod : v.val % 1024 = 0 := ho.2.2.2.2
-          have hv_pos : v.val > 0 := by omega
-          have hv_le : v.val ≤ 7168 := by omega
-          have hmk_ok : ∀ (st sm act : U32),
-              1 ≤ st.val → st.val ≤ 6 →
-              sm.val = v.val * st.val + 1024 → sm.val ≤ facts.max_smem_bytes.val →
-              1 ≤ act.val →
-              GemmPlanOk {
-                family := facts.family, tile_m, tile_n, tile_k, stages := st,
-                cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
-                threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes := sm,
-                tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
-                pingpong := false, persistent := true, uses_clc := false, uses_tma := false, b_uses_tma := false,
-                splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := act } req facts := by
-            intro st sm act hst1 hst6 hsm_eq hsm_le hact1
-            have hnmt : ¬ MultipliesTiles req := by simp [MultipliesTiles, hgm, hwo]
-            unfold GemmPlanOk; dsimp only
-            exact ⟨rfl, by omega, (fun h => absurd hwo h.2.2), (fun _ => ⟨htm_eq, htn_v, htk_v⟩),
-              by omega, by omega, hst1, hst6,
-              (fun _ => ⟨hv_pos, hv_mod, by omega, (fun _ => hsm_eq), (fun h => by rw [hgm] at h; cases h), hsm_le⟩),
-              (fun h => by rw [hgm] at h; rcases h with h | h | h <;> cases h),
-              by decide, by decide, (fun _ => rfl), (fun _ => rfl), (fun _ => rfl), (fun _ => rfl),
-              by decide, by decide, htpbhw, by decide,
-              (fun h => by rw [hgm] at h; cases h), (fun _ => ⟨by decide, by decide⟩),
-              Nat.zero_le _, by decide, Or.inl rfl, by decide, by decide, hact1, hpdl, hclc,
-              (fun _ => ⟨rfl, rfl⟩), (fun h => absurd (hgm.symm.trans h.1) (by simp)), (fun _ _ => rfl),
-              (fun h => absurd h hnmt), (fun h => absurd h hnmt), (fun _ h => by simp at h), (fun h => by cases h),
-              (fun h => whole_as_asked h hwhole),
-              (fun h => by rw [hgm] at h; rcases h with h | h <;> cases h), by decide⟩
-          by_cases hrp : req.requested_stages > 0#u32
-          · simp only [hrp, ↓reduceIte]
-            by_cases hrmax : req.requested_stages > codegen.gemm.plan.GEMM_MAX_STAGES
-            · simp only [hrmax, ↓reduceIte, WP.spec_ok]
-            · simp only [hrmax, ↓reduceIte]
-              have hr1 : 1 ≤ req.requested_stages.val := by scalar_tac
-              have hr6 : req.requested_stages.val ≤ 6 := by
-                have hle : req.requested_stages.val ≤ codegen.gemm.plan.GEMM_MAX_STAGES.val := by scalar_tac
-                have h6 : codegen.gemm.plan.GEMM_MAX_STAGES.val = 6 := by simp [codegen.gemm.plan.GEMM_MAX_STAGES]
-                omega
-              have hprod_req : v.val * req.requested_stages.val ≤ 7168 * 6 := Nat.mul_le_mul hv_le hr6
-              have hm_fit : v.val * req.requested_stages.val ≤ U32.max := by rw [U32.max_eq]; omega
-              step as ⟨i3, hi3⟩
-              have ha_fit : i3.val + 1024 ≤ U32.max := by rw [U32.max_eq]; omega
-              step as ⟨total, htot⟩
-              by_cases hbig : total > facts.max_smem_bytes
-              · simp only [hbig, ↓reduceIte, WP.spec_ok]
-              · simp only [hbig, ↓reduceIte]
-                have htot_le : total.val ≤ facts.max_smem_bytes.val := by scalar_tac
-                step as ⟨smem_bytes, hsm_eq⟩
-                by_cases hmp0 : facts.multiprocessors = 0#u32
-                · simp only [hmp0, ↓reduceIte, WP.spec_ok]
-                  exact hmk_ok req.requested_stages smem_bytes 1#u32 hr1 hr6 (by omega) (by omega) (by decide)
-                · simp only [hmp0, ↓reduceIte, WP.spec_ok]
-                  have hmp1 : 1 ≤ facts.multiprocessors.val := by scalar_tac
-                  exact hmk_ok req.requested_stages smem_bytes facts.multiprocessors hr1 hr6 (by omega) (by omega) hmp1
-          · simp only [hrp, ↓reduceIte]
-            by_cases hsm_lo : facts.max_smem_bytes ≤ 1024#u32
-            · simp only [hsm_lo, ↓reduceIte, WP.spec_ok]
-            · simp only [hsm_lo, ↓reduceIte]
-              step as ⟨i3, hi3⟩
-              step as ⟨max_fit, hmf⟩
-              by_cases hmf2 : max_fit < 2#u32
-              · simp only [hmf2, ↓reduceIte, WP.spec_ok]
-              · simp only [hmf2, ↓reduceIte]
-                have hmf_ge2 : 2 ≤ max_fit.val := by scalar_tac
-                have h6 : codegen.gemm.plan.GEMM_MAX_STAGES.val = 6 := by simp [codegen.gemm.plan.GEMM_MAX_STAGES]
-                have hst_s :
-                    (if max_fit > codegen.gemm.plan.GEMM_MAX_STAGES
-                     then ok codegen.gemm.plan.GEMM_MAX_STAGES else ok max_fit) ⦃ st =>
-                      2 ≤ st.val ∧ st.val ≤ 6 ∧ st.val ≤ max_fit.val ⦄ := by
-                  by_cases hgt6 : max_fit > codegen.gemm.plan.GEMM_MAX_STAGES
-                  · simp only [hgt6, ↓reduceIte, WP.spec_ok]
-                    have : max_fit.val > codegen.gemm.plan.GEMM_MAX_STAGES.val := by scalar_tac
-                    omega
-                  · simp only [hgt6, ↓reduceIte, WP.spec_ok]
-                    have : max_fit.val ≤ codegen.gemm.plan.GEMM_MAX_STAGES.val := by scalar_tac
-                    omega
-                apply WP.spec_bind hst_s
-                intro stages ⟨hst2, hst6, hst_le⟩
-                have hprod_le : v.val * stages.val ≤ i3.val := by
-                  have ha : v.val * stages.val ≤ v.val * max_fit.val := Nat.mul_le_mul_left v.val hst_le
-                  have hb : v.val * (i3.val / v.val) ≤ i3.val := Nat.mul_div_le i3.val v.val
-                  rw [hmf] at ha; exact le_trans ha hb
-                have hsm_max : facts.max_smem_bytes.val ≤ U32.max := by scalar_tac
-                have hm_fit : v.val * stages.val ≤ U32.max := by omega
-                step as ⟨i4, hi4⟩
-                have ha_fit : i4.val + 1024 ≤ U32.max := by omega
-                step as ⟨smem_bytes, hsm_eq⟩
-                by_cases hmp0 : facts.multiprocessors = 0#u32
-                · simp only [hmp0, ↓reduceIte, WP.spec_ok]
-                  exact hmk_ok stages smem_bytes 1#u32 (by omega) hst6 (by omega) (by omega) (by decide)
-                · simp only [hmp0, ↓reduceIte, WP.spec_ok]
-                  have hmp1 : 1 ≤ facts.multiprocessors.val := by scalar_tac
-                  exact hmk_ok stages smem_bytes facts.multiprocessors (by omega) hst6 (by omega) (by omega) hmp1
     have htk_tail : (tile_n.val = 32 ∨ tile_n.val = 64) →
         (do
           let tile_k ← if req.requested_tile_k > 0#u32 then ok req.requested_tile_k
@@ -6041,143 +5836,11 @@ private theorem plan_weight_only_mxfp8_gmm_spec
           if tile_k != 32#u32 then
             if tile_k != 64#u32 then
               ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-            else
-              if 128#u32 > facts.max_threads_per_block then
-                ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-              else do
-                let i ← tile_m * tile_k
-                let a_bytes ← i * 2#u32
-                let w_codes_bytes ← tile_n * tile_k
-                let i1 ← tile_k / 32#u32
-                let w_scales_bytes ← tile_n * i1
-                let i2 ← a_bytes + w_codes_bytes
-                let raw_stage ← i2 + w_scales_bytes
-                let o ← codegen.ir.checked_align_up raw_stage 1024#u32
-                match o with
-                | none => ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-                | some v =>
-                  if req.requested_stages > 0#u32 then
-                    if req.requested_stages > codegen.gemm.plan.GEMM_MAX_STAGES then
-                      ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-                    else do
-                      let i3 ← v * req.requested_stages
-                      let total ← i3 + 1024#u32
-                      if total > facts.max_smem_bytes then
-                        ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-                      else do
-                        let smem_bytes ← i3 + 1024#u32
-                        if facts.multiprocessors = 0#u32 then
-                          ok (core.result.Result.Ok
-                            ({ family := facts.family, tile_m, tile_n, tile_k, stages := req.requested_stages,
-                               cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
-                               threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
-                               tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
-                               pingpong := false, persistent := true, uses_clc := false, uses_tma := false, b_uses_tma := false,
-                               splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := 1#u32 } : codegen.gemm.plan.GemmLaunchPlan))
-                        else
-                          ok (core.result.Result.Ok
-                            ({ family := facts.family, tile_m, tile_n, tile_k, stages := req.requested_stages,
-                               cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
-                               threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
-                               tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
-                               pingpong := false, persistent := true, uses_clc := false, uses_tma := false, b_uses_tma := false,
-                               splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := facts.multiprocessors } : codegen.gemm.plan.GemmLaunchPlan))
-                  else if facts.max_smem_bytes ≤ 1024#u32 then
-                    ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-                  else do
-                    let i3 ← facts.max_smem_bytes - 1024#u32
-                    let max_fit ← i3 / v
-                    if max_fit < 2#u32 then
-                      ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-                    else do
-                      let stages ← if max_fit > codegen.gemm.plan.GEMM_MAX_STAGES then ok codegen.gemm.plan.GEMM_MAX_STAGES else ok max_fit
-                      let i4 ← v * stages
-                      let smem_bytes ← i4 + 1024#u32
-                      if facts.multiprocessors = 0#u32 then
-                        ok (core.result.Result.Ok
-                          ({ family := facts.family, tile_m, tile_n, tile_k, stages,
-                             cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
-                             threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
-                             tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
-                             pingpong := false, persistent := true, uses_clc := false, uses_tma := false, b_uses_tma := false,
-                             splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := 1#u32 } : codegen.gemm.plan.GemmLaunchPlan))
-                      else
-                        ok (core.result.Result.Ok
-                          ({ family := facts.family, tile_m, tile_n, tile_k, stages,
-                             cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
-                             threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
-                             tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
-                             pingpong := false, persistent := true, uses_clc := false, uses_tma := false, b_uses_tma := false,
-                             splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := facts.multiprocessors } : codegen.gemm.plan.GemmLaunchPlan))
-          else
-            if 128#u32 > facts.max_threads_per_block then
-              ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-            else do
-              let i ← tile_m * tile_k
-              let a_bytes ← i * 2#u32
-              let w_codes_bytes ← tile_n * tile_k
-              let i1 ← tile_k / 32#u32
-              let w_scales_bytes ← tile_n * i1
-              let i2 ← a_bytes + w_codes_bytes
-              let raw_stage ← i2 + w_scales_bytes
-              let o ← codegen.ir.checked_align_up raw_stage 1024#u32
-              match o with
-              | none => ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-              | some v =>
-                if req.requested_stages > 0#u32 then
-                  if req.requested_stages > codegen.gemm.plan.GEMM_MAX_STAGES then
-                    ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-                  else do
-                    let i3 ← v * req.requested_stages
-                    let total ← i3 + 1024#u32
-                    if total > facts.max_smem_bytes then
-                      ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-                    else do
-                      let smem_bytes ← i3 + 1024#u32
-                      if facts.multiprocessors = 0#u32 then
-                        ok (core.result.Result.Ok
-                          ({ family := facts.family, tile_m, tile_n, tile_k, stages := req.requested_stages,
-                             cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
-                             threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
-                             tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
-                             pingpong := false, persistent := true, uses_clc := false, uses_tma := false, b_uses_tma := false,
-                             splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := 1#u32 } : codegen.gemm.plan.GemmLaunchPlan))
-                      else
-                        ok (core.result.Result.Ok
-                          ({ family := facts.family, tile_m, tile_n, tile_k, stages := req.requested_stages,
-                             cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
-                             threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
-                             tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
-                             pingpong := false, persistent := true, uses_clc := false, uses_tma := false, b_uses_tma := false,
-                             splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := facts.multiprocessors } : codegen.gemm.plan.GemmLaunchPlan))
-                else if facts.max_smem_bytes ≤ 1024#u32 then
-                  ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-                else do
-                  let i3 ← facts.max_smem_bytes - 1024#u32
-                  let max_fit ← i3 / v
-                  if max_fit < 2#u32 then
-                    ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.SmemBudgetExceeded)
-                  else do
-                    let stages ← if max_fit > codegen.gemm.plan.GEMM_MAX_STAGES then ok codegen.gemm.plan.GEMM_MAX_STAGES else ok max_fit
-                    let i4 ← v * stages
-                    let smem_bytes ← i4 + 1024#u32
-                    if facts.multiprocessors = 0#u32 then
-                      ok (core.result.Result.Ok
-                        ({ family := facts.family, tile_m, tile_n, tile_k, stages,
-                           cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
-                           threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
-                           tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
-                           pingpong := false, persistent := true, uses_clc := false, uses_tma := false, b_uses_tma := false,
-                           splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := 1#u32 } : codegen.gemm.plan.GemmLaunchPlan))
-                    else
-                      ok (core.result.Result.Ok
-                        ({ family := facts.family, tile_m, tile_n, tile_k, stages,
-                           cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
-                           threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes,
-                           tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
-                           pingpong := false, persistent := true, uses_clc := false, uses_tma := false, b_uses_tma := false,
-                           splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := facts.multiprocessors } : codegen.gemm.plan.GemmLaunchPlan))) ⦃ r =>
-          match r with | .Err _ => True | .Ok p => GemmPlanOk p req facts ⦄ := by
+            else ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
+          else ok (core.result.Result.Ok (tile_m, tile_n, tile_k))) ⦃ r =>
+          match r with
+          | .Err _ => True
+          | .Ok t => t.1.val = 16 ∧ (t.2.1.val = 32 ∨ t.2.1.val = 64) ∧ (t.2.2.val = 32 ∨ t.2.2.val = 64) ⦄ := by
       intro htn_v
       have htk_s :
           (if req.requested_tile_k > 0#u32 then ok req.requested_tile_k
@@ -6186,18 +5849,18 @@ private theorem plan_weight_only_mxfp8_gmm_spec
       apply WP.spec_bind htk_s
       intro tile_k _
       cases htk32 : (tile_k != 32#u32)
-      · simp only [Bool.false_eq_true, ↓reduceIte]
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
         have htk_eq : tile_k.val = 32 := by
           have : tile_k = 32#u32 := by simpa using htk32
           rw [this]; rfl
-        exact hcore tile_k htn_v (Or.inl htk_eq)
+        exact ⟨htm_eq, htn_v, Or.inl htk_eq⟩
       · simp only [↓reduceIte]
         cases htk64 : (tile_k != 64#u32)
-        · simp only [Bool.false_eq_true, ↓reduceIte]
+        · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
           have htk_eq : tile_k.val = 64 := by
             have : tile_k = 64#u32 := by simpa using htk64
             rw [this]; rfl
-          exact hcore tile_k htn_v (Or.inr htk_eq)
+          exact ⟨htm_eq, htn_v, Or.inr htk_eq⟩
         · simp only [↓reduceIte, WP.spec_ok]
     cases is_gated
     · simp only [Bool.false_eq_true, ↓reduceIte]
@@ -6227,6 +5890,94 @@ private theorem plan_weight_only_mxfp8_gmm_spec
       · simp only [↓reduceIte, WP.spec_ok]
   · simp only [↓reduceIte, WP.spec_ok]
 
+set_option maxHeartbeats 800000 in
+@[step]
+/-- A weight-only MXFP8 gmm's plan, where it plans one, is sound. -/
+private theorem plan_weight_only_mxfp8_gmm_spec
+    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts)
+    (hgm : req.kind = .GroupedGmm)
+    (hwo : req.scale_mode = .WeightOnlyMxFp8) (hwhole : req.requested_splits.val ≤ 1)
+    (hpdl : req.uses_pdl = true → facts.supports_pdl = true)
+    (hclc : req.uses_clc = true → facts.supports_clc = true) :
+    codegen.gemm.plan.plan_weight_only_mxfp8_gmm req facts ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok p => GemmPlanOk p req facts ⦄ := by
+  unfold codegen.gemm.plan.plan_weight_only_mxfp8_gmm
+  step as ⟨rt, hrt⟩
+  cases rt with
+  | Err e => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
+  | Ok t =>
+    simp only [try_branch_ok, bind_ok]
+    obtain ⟨tile_m, tile_n, tile_k⟩ := t
+    obtain ⟨htm_eq, htn_v, htk_v⟩ := hrt
+    simp only at htm_eq htn_v htk_v
+    try dsimp only
+    by_cases hgt : 128#u32 > facts.max_threads_per_block
+    · simp only [hgt, ↓reduceIte, WP.spec_ok]
+    · simp only [hgt, ↓reduceIte]
+      have htpbhw : (128#u32).val ≤ facts.max_threads_per_block.val := by scalar_tac
+      have htm_tk_hi : tile_m.val * tile_k.val ≤ 16 * 64 := by
+        rw [htm_eq]; omega
+      have htn_tk_hi : tile_n.val * tile_k.val ≤ 64 * 64 :=
+        Nat.mul_le_mul (by omega) (by omega)
+      have h1 : tile_m.val * tile_k.val ≤ U32.max := by rw [U32.max_eq]; omega
+      step as ⟨i, hi⟩
+      have h2 : i.val * 2 ≤ U32.max := by rw [U32.max_eq]; omega
+      step as ⟨a_bytes, hab⟩
+      have h3 : tile_n.val * tile_k.val ≤ U32.max := by rw [U32.max_eq]; omega
+      step as ⟨w_codes_bytes, hwc⟩
+      step as ⟨i1, hi1⟩
+      have hi1_le : i1.val ≤ 2 := by
+        rw [hi1]; omega
+      have htn_i1_hi : tile_n.val * i1.val ≤ 64 * 2 := Nat.mul_le_mul (by omega) hi1_le
+      have h4 : tile_n.val * i1.val ≤ U32.max := by rw [U32.max_eq]; omega
+      step as ⟨w_scales_bytes, hws⟩
+      have h5 : a_bytes.val + w_codes_bytes.val ≤ U32.max := by rw [U32.max_eq]; omega
+      step as ⟨i2, hi2⟩
+      have h6 : i2.val + w_scales_bytes.val ≤ U32.max := by rw [U32.max_eq]; omega
+      step as ⟨raw_stage, hrs⟩
+      step as ⟨rb, hrb⟩
+      cases rb with
+      | Err e => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
+      | Ok b =>
+        simp only [try_branch_ok, bind_ok]
+        obtain ⟨stages, v, smem_bytes⟩ := b
+        obtain ⟨hst1, hst6, hv_pos, hv_mod, hsm_eq, hsm_le, _, _⟩ := hrb
+        simp only at hst1 hst6 hv_pos hv_mod hsm_eq hsm_le
+        try dsimp only
+        have hmk_ok : ∀ (st sm act : U32),
+            1 ≤ st.val → st.val ≤ 6 →
+            sm.val = v.val * st.val + 1024 → sm.val ≤ facts.max_smem_bytes.val →
+            1 ≤ act.val →
+            GemmPlanOk {
+              family := facts.family, tile_m, tile_n, tile_k, stages := st,
+              cluster_ctas := 1#u32, uses_cta_group_2 := false, warpgroups := 1#u32,
+              threads_per_block := 128#u32, stage_stride_bytes := v, smem_bytes := sm,
+              tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
+              pingpong := false, persistent := true, uses_clc := false, uses_tma := false, b_uses_tma := false,
+              splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := act } req facts := by
+          intro st sm act hst1 hst6 hsm_eq hsm_le hact1
+          have hnmt : ¬ MultipliesTiles req := by simp [MultipliesTiles, hgm, hwo]
+          unfold GemmPlanOk; dsimp only
+          exact ⟨rfl, by omega, (fun h => absurd hwo h.2.2), (fun _ => ⟨htm_eq, htn_v, htk_v⟩),
+            by omega, by omega, hst1, hst6,
+            (fun _ => ⟨hv_pos, hv_mod, by omega, (fun _ => hsm_eq), (fun h => by rw [hgm] at h; cases h), hsm_le⟩),
+            (fun h => by rw [hgm] at h; rcases h with h | h | h <;> cases h),
+            by decide, by decide, (fun _ => rfl), (fun _ => rfl), (fun _ => rfl), (fun _ => rfl),
+            by decide, by decide, htpbhw, by decide,
+            (fun h => by rw [hgm] at h; cases h), (fun _ => ⟨by decide, by decide⟩),
+            Nat.zero_le _, by decide, Or.inl rfl, by decide, by decide, hact1, hpdl, hclc,
+            (fun _ => ⟨rfl, rfl⟩), (fun h => absurd (hgm.symm.trans h.1) (by simp)), (fun _ _ => rfl),
+            (fun h => absurd h hnmt), (fun h => absurd h hnmt), (fun _ h => by simp at h), (fun h => by cases h),
+            (fun h => whole_as_asked h hwhole),
+            (fun h => by rw [hgm] at h; rcases h with h | h <;> cases h), by decide⟩
+        by_cases hmp0 : facts.multiprocessors = 0#u32
+        · simp only [hmp0, ↓reduceIte, WP.spec_ok]
+          exact hmk_ok stages smem_bytes 1#u32 hst1 hst6 hsm_eq hsm_le (by decide)
+        · simp only [hmp0, ↓reduceIte, WP.spec_ok]
+          have hmp1 : 1 ≤ facts.multiprocessors.val := by scalar_tac
+          exact hmk_ok stages smem_bytes facts.multiprocessors hst1 hst6 hsm_eq hsm_le hmp1
 /-- TMA loads the `dY` of a kernel gradient whose operands lie MN-major only on a family of tensor cores. -/
 @[step]
 private theorem gemm_a_rows_tma_aligned_spec (req : codegen.gemm.plan.GemmPlanRequest)
