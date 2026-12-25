@@ -1663,6 +1663,22 @@ fn a_product_of_a_few_blocks_is_folded_in_loops() {
     assert!(!launched(512, 256, 64, 1).contains("loops"));
 }
 
+/// A small loops that updates in place what the program is given, at a place that the loops before it found, is a phase
+/// after them, as an expert router's places of its rows are written where their counts say: the update is of a copy.
+#[test]
+fn a_chain_of_small_loops_that_updates_in_place_is_one_launch() {
+    let mut maker = Maker::new(7);
+    let (x, into) = (maker.param(Element::S32, &[16]), maker.param(Element::S32, &[16]));
+    let sum = maker.reduce(0, x, &[0], Binary::Add, 0);
+    let row = maker.op(0, Op::Reshape, &[sum], (Element::S32, &[1]));
+    let updated = maker.op(0, Op::DynamicUpdateSlice, &[into, row, sum], (Element::S32, &[16]));
+    let program = maker.returns(&[sum, updated]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 1);
+    assert!(found == want);
+}
+
 /// A fold whose one asker takes each of its elements once is folded in the asker's own steps, so that it and what is
 /// made of it are one launch.
 #[test]

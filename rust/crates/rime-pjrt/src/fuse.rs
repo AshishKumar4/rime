@@ -738,9 +738,9 @@ fn beside(work: Vec<Work>, same: &HashMap<Value, Value>) -> Vec<Work> {
 /// `work` with each loops that waits for the loops or phases just before it, where both are of a block's steps or
 /// fewer on a device of `device` threads, as a phase after them: a chain of small loops is then one launch.
 fn after(work: Vec<Work>, device: u64) -> Vec<Work> {
-    // The steps of each phase of it are a block's or fewer, and nothing of it is updated in place.
+    // The steps of each phase of it are a block's or fewer.
     let small = |work: &Work| match &work.doing {
-        Doing::Loops(loops) => loops.in_place.is_empty() && loops.steps(device).is_ok_and(|steps| steps <= BLOCK),
+        Doing::Loops(loops) => loops.steps(device).is_ok_and(|steps| steps <= BLOCK),
         Doing::Phases(_) => true,
         _ => false,
     };
@@ -748,9 +748,11 @@ fn after(work: Vec<Work>, device: u64) -> Vec<Work> {
     for next in work {
         let joins = chained.last().is_some_and(|before| {
             let waits = next.reads.iter().any(|value| before.writes.contains(value));
-            let more = next.reads.iter().filter(|value| !before.reads.contains(value) && !before.writes.contains(value));
-            let fits = before.reads.len() + more.count() + before.writes.len() + next.writes.len() <= MOST_BUFFERS;
-            waits && fits && small(before) && small(&next) && matches!(next.doing, Doing::Loops(_))
+            // Each of its inputs that no phase before it stores is given to the kernel, as is all that it updates.
+            let given: Vec<usize> = (0..next.reads.len()).filter(|nth| !before.writes.contains(&next.reads[*nth])).collect();
+            let fits = before.reads.len() + given.len() + before.writes.len() + next.writes.len() <= MOST_BUFFERS;
+            let updates = next.updates().into_iter().all(|(_, input)| given.contains(&input));
+            waits && fits && updates && small(before) && small(&next) && matches!(next.doing, Doing::Loops(_))
         });
         match chained.pop() {
             Some(before) if joins => chained.push(phase_after(before, next)),

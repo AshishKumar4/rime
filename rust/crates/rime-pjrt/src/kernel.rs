@@ -278,7 +278,7 @@ impl Kernel {
     pub(crate) fn for_plain(plain: &Plain, target: &DeviceTarget) -> Result<Self, Error> {
         let (name, code, updates) = match plain {
             Plain::Loops(loops) => ("loops", compile_loops(loops, target), loops.in_place.clone()),
-            Plain::Phases(phases) => ("loops", compile_phases(phases, target), Vec::new()),
+            Plain::Phases(phases) => ("loops", compile_phases(phases, target), phases.in_place()),
             Plain::Sort(sort) => ("sort", compile_sort(sort, target), Vec::new()),
         };
         let code = code.map_err(|why| match why {

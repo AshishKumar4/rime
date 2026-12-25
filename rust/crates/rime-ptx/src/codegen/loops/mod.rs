@@ -638,19 +638,7 @@ impl Loops {
 
 /// The kernel for `loops` on `target`.
 pub fn emit(loops: &Loops, target: TargetSm) -> Result<GeneratedKernel, EmitError<LoopsError>> {
-    for part in &loops.parts {
-        part.check(loops)?;
-    }
-    if let Some((output, input)) = loops.in_place.iter().find(|(output, input)| !loops.can_update(*output, *input)) {
-        let why = format!("output {output} cannot be the memory of input {input}");
-        return Err(LoopsError::Malformed(why).into());
-    }
-    let shared = |nth: usize, (output, input): &(usize, usize)| {
-        loops.in_place[..nth].iter().any(|(other, from)| other == output || from == input)
-    };
-    if loops.in_place.iter().enumerate().any(|(nth, pair)| shared(nth, pair)) {
-        return Err(LoopsError::Malformed("two outputs are one input's memory, or one is two inputs'".into()).into());
-    }
+    check(loops)?;
     if loops.inputs.len() + loops.outputs.len() > MOST_BUFFERS {
         return Err(LoopsError::TooLarge.into());
     }
@@ -665,6 +653,24 @@ pub fn emit(loops: &Loops, target: TargetSm) -> Result<GeneratedKernel, EmitErro
     let threads = threads(written.steps);
     let buffers = Buffers { inputs: &loops.inputs, outputs: &loops.outputs, in_place: &loops.in_place };
     certified(Emitter::Loops, written, &buffers, (threads, 0), facts)
+}
+
+/// Whether each part of `loops` is as it says, and each output it updates in place can be the memory of its input, one
+/// of each.
+fn check(loops: &Loops) -> Result<(), LoopsError> {
+    for part in &loops.parts {
+        part.check(loops)?;
+    }
+    if let Some((output, input)) = loops.in_place.iter().find(|(output, input)| !loops.can_update(*output, *input)) {
+        return Err(LoopsError::Malformed(format!("output {output} cannot be the memory of input {input}")));
+    }
+    let shared = |nth: usize, (output, input): &(usize, usize)| {
+        loops.in_place[..nth].iter().any(|(other, from)| other == output || from == input)
+    };
+    if loops.in_place.iter().enumerate().any(|(nth, pair)| shared(nth, pair)) {
+        return Err(LoopsError::Malformed("two outputs are one input's memory, or one is two inputs'".into()));
+    }
+    Ok(())
 }
 
 /// Loops that run one after another in one block of threads, each phase once all before it is done: what an earlier
@@ -686,6 +692,35 @@ impl Phases {
         });
         [given.collect(), self.phases.iter().flat_map(|loops| loops.outputs.iter().copied()).collect()]
     }
+
+    /// Each output that a phase stores in the memory of an input it updates, by their places among the kernel's
+    /// [`buffers`](Self::buffers). What a phase updates is given to the kernel, and stored by no phase before it.
+    pub fn in_place(&self) -> Vec<(usize, usize)> {
+        let (mut stored, mut given, mut pairs) = (0, 0, Vec::new());
+        for (loops, bound) in self.phases.iter().zip(&self.bound) {
+            for (output, input) in &loops.in_place {
+                pairs.push((stored + output, given + bound[..*input].iter().filter(|bound| bound.is_none()).count()));
+            }
+            stored += loops.outputs.len();
+            given += bound.iter().filter(|bound| bound.is_none()).count();
+        }
+        pairs
+    }
+
+    /// The phase, and its own place, of the kernel's given input `given`.
+    pub fn given(&self, given: usize) -> Option<(usize, usize)> {
+        let mut places = self.bound.iter().enumerate().flat_map(|(phase, bound)| {
+            bound.iter().enumerate().filter(|(_, bound)| bound.is_none()).map(move |(input, _)| (phase, input))
+        });
+        places.nth(given)
+    }
+
+    /// The phase, and its own place, of the kernel's output `stored`.
+    pub fn stored(&self, stored: usize) -> Option<(usize, usize)> {
+        let mut places =
+            self.phases.iter().enumerate().flat_map(|(phase, loops)| (0..loops.outputs.len()).map(move |output| (phase, output)));
+        places.nth(stored)
+    }
 }
 
 impl Loops {
@@ -706,11 +741,14 @@ pub fn emit_phases(phases: &Phases, target: TargetSm) -> Result<GeneratedKernel,
     }
     let mut simple = phases.clone();
     for (nth, (loops, bound)) in simple.phases.iter_mut().zip(&phases.bound).enumerate() {
-        if !loops.in_place.is_empty() || loops.parts.is_empty() || loops.outputs.is_empty() {
-            return malformed("a phase updates nothing in place, and stores something");
+        if loops.parts.is_empty() || loops.outputs.is_empty() {
+            return malformed("a phase stores something");
         }
         if bound.len() != loops.inputs.len() {
             return malformed("each input of a phase is bound or not");
+        }
+        if loops.in_place.iter().any(|(_, input)| bound[*input].is_some()) {
+            return malformed("a phase updates in place only what the kernel is given");
         }
         for (input, bound) in loops.inputs.iter().zip(bound) {
             let Some((phase, output)) = *bound else { continue };
@@ -719,9 +757,7 @@ pub fn emit_phases(phases: &Phases, target: TargetSm) -> Result<GeneratedKernel,
                 return malformed("a bound input is an earlier phase's output of its type and size");
             }
         }
-        for part in &loops.parts {
-            part.check(loops)?;
-        }
+        check(loops)?;
         loops.parts.iter_mut().for_each(Part::simplify);
     }
     let [inputs, outputs] = simple.buffers();
@@ -736,7 +772,7 @@ pub fn emit_phases(phases: &Phases, target: TargetSm) -> Result<GeneratedKernel,
     if written.steps > threads {
         return Err(LoopsError::TooLarge.into());
     }
-    let buffers = Buffers { inputs: &inputs, outputs: &outputs, in_place: &[] };
+    let buffers = Buffers { inputs: &inputs, outputs: &outputs, in_place: &simple.in_place() };
     certified(Emitter::Loops, written, &buffers, (threads, 0), facts)
 }
 

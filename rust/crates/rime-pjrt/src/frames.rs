@@ -84,9 +84,9 @@ impl Work {
         match &self.doing {
             Doing::Kernel(kernel) => kernel.updates.clone(),
             Doing::Loops(loops) => loops.in_place.clone(),
+            Doing::Phases(phases) => phases.in_place(),
             Doing::Loop { .. } => (0..self.writes.len()).map(|nth| (nth, nth)).collect(),
             Doing::Node(_)
-            | Doing::Phases(_)
             | Doing::Sort(_)
             | Doing::Exchange(_)
             | Doing::Agreed { .. }

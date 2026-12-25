@@ -381,6 +381,39 @@ fn a_phase_reads_what_the_phases_before_it_stored() {
     assert!(emit_phases(&wide, TargetSm::Sm90a).is_err());
 }
 
+/// A phase updates in place what the kernel is given, after the phases before it stored what it adds; what an earlier
+/// phase stores, it may not.
+#[test]
+fn a_phase_updates_what_the_kernel_is_given_in_place() {
+    let count = 200u64;
+    let (vals, kept): (Vec<f32>, Vec<f32>) = (0..count).map(|val| (((val * 37) % 101) as f32, (val % 7) as f32)).unzip();
+    let doubled = Loops {
+        inputs: vec![buffer(Ty::F32, count)],
+        outputs: vec![buffer(Ty::F32, count)],
+        parts: vec![each(&[count], vec![load(0, Index::dim(0)), Node::Binary(Binary::Add, 0, 0)])],
+        in_place: Vec::new(),
+    };
+    let added = Loops {
+        inputs: vec![buffer(Ty::F32, count), buffer(Ty::F32, count)],
+        outputs: vec![buffer(Ty::F32, count)],
+        parts: vec![each(&[count], vec![load(0, Index::dim(0)), load(1, Index::dim(0)), Node::Binary(Binary::Add, 0, 1)])],
+        in_place: vec![(0, 1)],
+    };
+    let phases = Phases { phases: vec![doubled, added], bound: vec![vec![None], vec![Some((0, 0)), None]] };
+    assert_eq!(phases.in_place(), vec![(1, 1)]);
+    assert_eq!((phases.given(1), phases.stored(1)), (Some((1, 1)), Some((1, 0))));
+    let kernel = emit_phases(&phases, TargetSm::Sm90a).expect("a kernel");
+    let mut memory = vec![floats(&vals), floats(&kept), vec![0xa5; count as usize * 4]];
+    let places: HashMap<String, usize> =
+        [("in0", 0), ("in1", 1), ("out0", 2), ("out1", 1)].map(|(name, at)| (name.to_owned(), at)).into();
+    launch(&kernel, &places, &mut memory, 0);
+    let doubled: Vec<f32> = vals.iter().map(|val| val + val).collect();
+    let added: Vec<f32> = doubled.iter().zip(&kept).map(|(a, b)| a + b).collect();
+    assert_eq!((read(&memory[2]), read(&memory[1])), (doubled, added));
+    let over_stored = Phases { bound: vec![vec![None], vec![None, Some((0, 0))]], ..phases };
+    assert!(emit_phases(&over_stored, TargetSm::Sm90a).is_err());
+}
+
 /// A fold may not turn with a counter that only goes round after it.
 #[test]
 fn a_fold_turns_with_none_of_what_comes_after_it() {
