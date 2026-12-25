@@ -2601,15 +2601,25 @@ private theorem compute_prefill_smem_for_cfg_spec
                             have hv6 := attn_u32_checked_add_some ha6
                             dsimp only
                             -- The tiles the CTA holds and those each stage of its ring holds (`walks_keys`).
-                            apply WP.spec_bind (Pₘ := fun (n : U32) => n = if cfg.walks_keys = true then v6 else v4)
+                            apply WP.spec_bind (Pₘ := fun (n : U32) =>
+                              (cfg.walks_keys = true → n.val = v6.val) ∧ (cfg.walks_keys = false → n.val = v4.val))
                             · split
-                              · simp only [WP.spec_ok]
-                              · simp only [WP.spec_ok]
+                              · rename_i hw
+                                simp only [WP.spec_ok]
+                                exact ⟨fun _ => rfl, fun h' => by rw [hw] at h'; cases h'⟩
+                              · rename_i hw
+                                simp only [WP.spec_ok]
+                                exact ⟨fun h' => absurd h' hw, fun _ => rfl⟩
                             intro held hheld
-                            apply WP.spec_bind (Pₘ := fun (n : U32) => n = if cfg.walks_keys = true then v4 else v6)
+                            apply WP.spec_bind (Pₘ := fun (n : U32) =>
+                              (cfg.walks_keys = true → n.val = v4.val) ∧ (cfg.walks_keys = false → n.val = v6.val))
                             · split
-                              · simp only [WP.spec_ok]
-                              · simp only [WP.spec_ok]
+                              · rename_i hw
+                                simp only [WP.spec_ok]
+                                exact ⟨fun _ => rfl, fun h' => by rw [hw] at h'; cases h'⟩
+                              · rename_i hw
+                                simp only [WP.spec_ok]
+                                exact ⟨fun h' => absurd h' hw, fun _ => rfl⟩
                             intro staged hstaged
                             cases hm7 : U32.checked_mul staged cfg.stages with
                             | none => simp only [WP.spec_ok]
@@ -2618,18 +2628,25 @@ private theorem compute_prefill_smem_for_cfg_spec
                               dsimp only
                               -- `dS` alone where the CTA walks the keys; `P` and `dS` where it makes the queries' gradient.
                               apply WP.spec_bind (Pₘ := fun (n : U32) =>
-                                n.val = if cfg.walks_keys = true then 1 else if cfg.query_grads = true then 2 else 0)
+                                (cfg.walks_keys = true → n.val = 1) ∧
+                                  (cfg.walks_keys = false → n.val = if cfg.query_grads = true then 2 else 0))
                               · split
-                                · simp only [WP.spec_ok]; decide
-                                · split
-                                  · simp only [WP.spec_ok]; decide
-                                  · simp only [WP.spec_ok]; decide
+                                · rename_i hw
+                                  simp only [WP.spec_ok]
+                                  exact ⟨fun _ => by decide, fun h' => by rw [hw] at h'; cases h'⟩
+                                · rename_i hw
+                                  split
+                                  · rename_i hq
+                                    simp only [WP.spec_ok]
+                                    exact ⟨fun h' => absurd h' hw, fun _ => by rw [if_pos hq]; decide⟩
+                                  · rename_i hq
+                                    simp only [WP.spec_ok]
+                                    exact ⟨fun h' => absurd h' hw, fun _ => by rw [if_neg hq]; decide⟩
                               intro pn hpn
                               cases hm8 : U32.checked_mul val3 pn with
                               | none => simp only [WP.spec_ok]
                               | some v8 =>
                                 have hv8 := attn_u32_checked_mul_some hm8
-                                rw [hpn] at hv8
                                 dsimp only
                                 -- The header: the barriers, 16 bytes a stage, the spans' reach and the skipped tiles' words.
                                 cases hmb : U32.checked_mul cfg.stages 16#u32 with
@@ -2713,10 +2730,15 @@ private theorem compute_prefill_smem_for_cfg_spec
                                           have hvr := attn_u32_checked_add_some har
                                           rw [hhdr, hvt] at hvr
                                           dsimp only
-                                          apply WP.spec_bind (Pₘ := fun (n : U32) => n.val = if cfg.walks_keys = true then vr.val else 0)
+                                          apply WP.spec_bind (Pₘ := fun (n : U32) =>
+                                            (cfg.walks_keys = true → n.val = vr.val) ∧ (cfg.walks_keys = false → n.val = 0))
                                           · split
-                                            · simp only [WP.spec_ok]
-                                            · simp only [WP.spec_ok]; decide
+                                            · rename_i hw
+                                              simp only [WP.spec_ok]
+                                              exact ⟨fun _ => rfl, fun h' => by rw [hw] at h'; cases h'⟩
+                                            · rename_i hw
+                                              simp only [WP.spec_ok]
+                                              exact ⟨fun h' => absurd h' hw, fun _ => by decide⟩
                                           intro fl hfl
                                           apply WP.spec_bind (Pₘ := fun (n : U32) => v13.val ≤ n.val ∧ fl.val ≤ n.val)
                                           · split
@@ -2732,24 +2754,27 @@ private theorem compute_prefill_smem_for_cfg_spec
                                             cfg.value_dim cfg.key_grads cfg.keeps_probabilities)
                                           intro owns howns
                                           rw [← howns]
-                                          -- What the walk holds and stages, by which it walks.
-                                          have hheldv : held.val = if cfg.walks_keys = true then v6.val else v4.val := by
-                                            rw [hheld]; split <;> rfl
-                                          have hstagedv : staged.val = if cfg.walks_keys = true then v4.val else v6.val := by
-                                            rw [hstaged]; split <;> rfl
-                                          rw [hv6, hr, hr4] at hheldv hstagedv
-                                          rw [hv4, hr1, hr2] at hheldv hstagedv
                                           cases owns
                                           · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
                                             unfold prefillSmemBytesMin
                                             dsimp only
-                                            simp only [↓reduceIte]
                                             cases hwk : cfg.walks_keys
-                                            · simp only [hwk, Bool.false_eq_true, ↓reduceIte] at hheldv hstagedv hfl hv8 ⊢
-                                              rw [hstagedv, Nat.mul_comm _ cfg.stages.val] at hv7
+                                            · have hh := hheld.2 hwk
+                                              have hs := hstaged.2 hwk
+                                              have hp := hpn.2 hwk
+                                              rw [hv4, hr1, hr2] at hh
+                                              rw [hs, hv6, hr, hr4, Nat.mul_comm _ cfg.stages.val] at hv7
+                                              rw [hp] at hv8
+                                              simp only [Bool.false_eq_true, eq_self_iff_true, if_true, if_false]
                                               split_ifs at hv8 ⊢ <;> omega
-                                            · simp only [hwk, ↓reduceIte] at hheldv hstagedv hfl hv8 ⊢
-                                              rw [hstagedv, Nat.mul_comm _ cfg.stages.val] at hv7
+                                            · have hh := hheld.1 hwk
+                                              have hs := hstaged.1 hwk
+                                              have hp := hpn.1 hwk
+                                              have hf := hfl.1 hwk
+                                              rw [hv6, hr, hr4] at hh
+                                              rw [hs, hv4, hr1, hr2, Nat.mul_comm _ cfg.stages.val] at hv7
+                                              rw [hp] at hv8
+                                              simp only [Bool.false_eq_true, eq_self_iff_true, if_true, if_false]
                                               rw [Nat.max_le]
                                               constructor <;> omega
                                           · simp only [↓reduceIte]
@@ -2760,13 +2785,23 @@ private theorem compute_prefill_smem_for_cfg_spec
                                               simp only [WP.spec_ok]
                                               unfold prefillSmemBytesMin
                                               dsimp only
-                                              simp only [↓reduceIte]
                                               cases hwk : cfg.walks_keys
-                                              · simp only [hwk, Bool.false_eq_true, ↓reduceIte] at hheldv hstagedv hfl hv8 ⊢
-                                                rw [hstagedv, Nat.mul_comm _ cfg.stages.val] at hv7
+                                              · have hh := hheld.2 hwk
+                                                have hs := hstaged.2 hwk
+                                                have hp := hpn.2 hwk
+                                                rw [hv4, hr1, hr2] at hh
+                                                rw [hs, hv6, hr, hr4, Nat.mul_comm _ cfg.stages.val] at hv7
+                                                rw [hp] at hv8
+                                                simp only [Bool.false_eq_true, eq_self_iff_true, if_true, if_false]
                                                 split_ifs at hv8 ⊢ <;> omega
-                                              · simp only [hwk, ↓reduceIte] at hheldv hstagedv hfl hv8 ⊢
-                                                rw [hstagedv, Nat.mul_comm _ cfg.stages.val] at hv7
+                                              · have hh := hheld.1 hwk
+                                                have hs := hstaged.1 hwk
+                                                have hp := hpn.1 hwk
+                                                have hf := hfl.1 hwk
+                                                rw [hv6, hr, hr4] at hh
+                                                rw [hs, hv4, hr1, hr2, Nat.mul_comm _ cfg.stages.val] at hv7
+                                                rw [hp] at hv8
+                                                simp only [Bool.false_eq_true, eq_self_iff_true, if_true, if_false]
                                                 rw [Nat.max_le]
                                                 constructor <;> omega
 

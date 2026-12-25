@@ -5,7 +5,7 @@ use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, GRADIENTS_MADE, AttentionScheduleKind,
     AttentionSurface, Bias, Carried, DecodeMergeSpec, checked_tile_cols, Dropout, FlashDecodeSpec, CodeKind, CodeScales, Codes, Gate, GateAct, KeyCache, KeySpans, Pages,
     QsaAttentionSpec, QueryPrologue, Rope, RopePullback, Rounds, Sinks, derive_attention_plan, emit_attention_ptx, emit_decode_merge_ptx,
-    products_family,
+    products_family, two_passes,
     emit_flash_decode_direct_ptx,
     emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx, emit_qsa_attention_fwd_ptx,
 };
@@ -1314,8 +1314,9 @@ fn attention_takes_its_whole_surface() {
         // the queries alone on `[BH, S, D]`.
         let cotangent_host = filled(b * h * sq * call.value_width, 7);
         let (along, [dq, dk, dv], dlogit) = reference.backward([&q_wide, &k_wide], (&weights, &out), &wide(&cotangent_host));
-        // The call of a separable bias is deterministic: its CTAs take turns at `dQ` and its queries' terms, its warps
-        // add each key's term in their order, and every gradient is the same bits launch after launch.
+        // The call of a separable bias is deterministic, of two passes (`two_passes`): its pass of the queries' gradient
+        // writes `dQ` and its queries' terms whole, its walk of the queries adds each key's term in the order of its warps,
+        // and every gradient is the same bits launch after launch.
         let deterministic = bias.bias == Bias::Separable;
         let surface = AttentionSurface {
             layout,
@@ -1329,7 +1330,14 @@ fn attention_takes_its_whole_surface() {
             deterministic,
             ..AttentionSurface::default()
         };
-        let back = load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDkvDq, call, (surface, cap.is_some()), false));
+        // A call of two passes' pass of the queries' gradient, and unless it makes the queries' gradient alone, its walk of the
+        // queries; a call of one pass, its walk of the queries alone.
+        let two = two_passes(&surface);
+        let queries_pass = two.then(|| {
+            let queries = AttentionSurface { dq_only: false, ..surface };
+            load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDq, call, (queries, cap.is_some()), false))
+        });
+        let back = (!(two && surface.dq_only)).then(|| load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDkvDq, call, (surface, cap.is_some()), false)));
         let d_out = upload_at(&mut stream, h, sq, call.value_width, &cotangent_host);
         // `D` alone by the backward's own products (a delta call on the backward's layout: the other terms in `dQ`'s zeros',
         // which `D` adds into), against the reference's: from `O` in `D`'s place, and by the walk's products (`Σ P z dP`,
@@ -1427,14 +1435,11 @@ fn attention_takes_its_whole_surface() {
             if !values_in_key {
                 args.push(v.clone());
             }
-            args.extend([d_out.clone(), lse.clone(), lse_tail.clone(), along.clone(), dq_got.clone()]);
-            // Its turns, a word a head and tile of queries, and its ticket, counted up from zeros.
-            let counters: Vec<Tensor> = if deterministic {
-                [call.stats(), vec![1]].iter().map(|dims| gpu.zeros(&mut stream, BufferDType::S32, dims).unwrap()).collect()
-            } else {
-                Vec::new()
-            };
-            args.extend(counters.iter().cloned());
+            args.extend([d_out.clone(), lse.clone(), lse_tail.clone(), along.clone()]);
+            // `dQ` added up from zeros by a walk of the queries of one pass; a call of two passes writes it whole.
+            if !two {
+                args.push(dq_got.clone());
+            }
             args.extend(span_operands(&gpu, &mut stream, call, spans_form, &operands));
             args.extend(bias.operands(&gpu, &mut stream));
             args.extend(drop_operands(&mut stream));
@@ -1445,8 +1450,15 @@ fn attention_takes_its_whole_surface() {
                 gots.push(zeros(&mut stream, &call.dims(call.kv_heads, call.keys, call.width)));
                 gots.push(zeros(&mut stream, &call.dims(call.kv_heads, call.keys, call.value_width)));
             }
-            let rets: Vec<&Tensor> = gots.iter().chain(&counters).chain(&dbias).collect();
-            stream.run(back.launch(&arg_refs, &rets, &scalars).unwrap()).unwrap();
+            if let Some(queries) = &queries_pass {
+                let rets: Vec<&Tensor> = std::iter::once(&gots[0]).chain(&dbias).collect();
+                stream.run(queries.launch(&arg_refs, &rets, &scalars).unwrap()).unwrap();
+            }
+            if let Some(back) = &back {
+                let made = if two { &gots[1..] } else { &gots[..] };
+                let rets: Vec<&Tensor> = made.iter().chain(&dbias).collect();
+                stream.run(back.launch(&arg_refs, &rets, &scalars).unwrap()).unwrap();
+            }
             runs.push(gots.iter().chain(&dbias).map(|got| values(&mut stream, got)).collect());
         }
         let mut wants = vec![("dq".to_string(), dq)];
@@ -2153,7 +2165,6 @@ fn attention_takes_its_edges() {
     let call = Call { layout: AttentionLayout::Bshd, batch: 2, heads: 4, kv_heads: 2, queries: 96, keys: 96, width: 64, value_width: 64 };
     let (b, h, sq, d, dv) = (call.batch, call.heads, call.queries, call.width, call.value_width);
     let f32s = |stream: &mut Stream, dims: &[usize], values: &[f32]| gpu.from_host(stream, BufferDType::F32, &sizes(dims), values).unwrap();
-    let zeros_i32 = |stream: &mut Stream, dims: &[usize]| gpu.from_host(stream, BufferDType::S32, &sizes(dims), &vec![0i32; dims.iter().product()]).unwrap();
     let q_host = filled(b * sq * h * d, 1);
     let k_host = filled(b * call.keys * call.kv_heads * d, 2);
     let v_host = filled(b * call.keys * call.kv_heads * dv, 5);
@@ -2248,8 +2259,8 @@ fn attention_takes_its_edges() {
         assert_near(&format!("{what} LSE"), &values(&mut stream, &lse), &sums, 1e-3);
         assert_near(&format!("{what} queries"), &values(&mut stream, &q_kept), &q_prime, 0.01);
 
-        // The backward over `Q'` and `K'`: `dQ` and `dK` turned back by the rotations (the keys' tables the queries'),
-        // `dQ`'s partials in order, twice the same bits.
+        // The backward over `Q'` and `K'`, of two passes: `dQ` turned back by the queries' rotations in its pass, `dK` by
+        // the keys' (their tables the queries') in the walk of the queries, twice the same bits.
         let cotangent = filled(b * sq * h * dv, 9);
         let (along, [dq_turned, dk_turned, dv_ref], _) = reference.backward([&q_prime, &wide(&k_host)], (&weights_ref, &ungated), &wide(&cotangent));
         let turned_back = |grads: &[f64], heads: usize| {
@@ -2273,24 +2284,28 @@ fn attention_takes_its_edges() {
             ..AttentionSurface::default()
         };
         let back_spec = AttentionCodegenSpec { mask: AttentionMask::Causal, ..surface_spec(target_sm, AttentionDirection::BackwardDkvDq, call, (back_surface, false), false) };
-        let back = load(&gpu, &emit_attention_ptx(&back_spec).unwrap_or_else(|e| panic!("{what} backward: {e}")));
-        // A window wider than any sequence sees what the causal mask does, its turns from the same first tile of keys.
+        // A window wider than any sequence sees what the causal mask does.
         let wide_spec = AttentionCodegenSpec { mask: AttentionMask::SlidingWindow { window_size: u32::MAX }, ..back_spec.clone() };
-        let wide = load(&gpu, &emit_attention_ptx(&wide_spec).unwrap_or_else(|e| panic!("{what} widest window: {e}")));
+        let passes = |spec: &AttentionCodegenSpec| {
+            let queries = AttentionCodegenSpec { direction: AttentionDirection::BackwardDq, ..spec.clone() };
+            [&queries, spec].map(|spec| load(&gpu, &emit_attention_ptx(spec).unwrap_or_else(|e| panic!("{what} backward {:?}: {e}", spec.direction))))
+        };
+        let (back, wide) = (passes(&back_spec), passes(&wide_spec));
         let q_prime_t = upload(&gpu, &mut stream, &call.dims(h, sq, d), &q_prime.iter().map(|x| *x as f32).collect::<Vec<_>>());
         let d_out = upload(&gpu, &mut stream, &call.dims(h, sq, dv), &cotangent);
         let lse_t = f32s(&mut stream, &[b, h, sq], &sums.iter().map(|x| *x as f32).collect::<Vec<_>>());
         let tail_t = f32s(&mut stream, &[b, h, sq], &tail_of(&sums));
         let along_t = f32s(&mut stream, &[b, h, sq], &along.iter().map(|x| *x as f32).collect::<Vec<_>>());
         let mut runs = Vec::new();
-        for kernel in [&back, &back, &wide] {
-            let dq = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(h, sq, d)).unwrap();
+        for [queries, keys] in [&back, &back, &wide] {
+            // `dQ` written whole over garbage, which no zeros precede.
+            let dq = gpu.from_host(&mut stream, BufferDType::F32, &call.dims(h, sq, d), &vec![f32::NAN; b * h * sq * d]).unwrap();
             let dk = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(call.kv_heads, call.keys, d)).unwrap();
             let dvt = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(call.kv_heads, call.keys, dv)).unwrap();
-            let (turns, ticket) = (zeros_i32(&mut stream, &[b, h, sq]), zeros_i32(&mut stream, &[1]));
             let tables = [f32s(&mut stream, &[table_rows, sq, half], &cos), f32s(&mut stream, &[table_rows, sq, half], &sin)];
-            let back_args = [&q_prime_t, &k, &v, &d_out, &lse_t, &tail_t, &along_t, &dq, &turns, &ticket, &tables[0], &tables[1], &tables[0], &tables[1]];
-            stream.run(kernel.launch(&back_args, &[&dq, &dk, &dvt, &turns, &ticket], &[scale]).unwrap()).unwrap();
+            let back_args = [&q_prime_t, &k, &v, &d_out, &lse_t, &tail_t, &along_t, &tables[0], &tables[1], &tables[0], &tables[1]];
+            stream.run(queries.launch(&back_args, &[&dq], &[scale]).unwrap()).unwrap();
+            stream.run(keys.launch(&back_args, &[&dk, &dvt], &[scale]).unwrap()).unwrap();
             runs.push((values(&mut stream, &dq), values(&mut stream, &dk), values(&mut stream, &dvt)));
         }
         let (dq_got, dk_got, dv_got) = &runs[0];

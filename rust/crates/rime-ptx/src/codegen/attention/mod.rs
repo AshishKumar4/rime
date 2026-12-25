@@ -23,6 +23,7 @@ pub mod plan;
 pub mod qsa;
 mod surface;
 
+pub use bwd::two_passes;
 pub use decode::{
     DecodeMergeSpec, FlashDecodeSpec, emit_decode_merge_ptx, emit_decode_merge_ptx_with_facts,
     emit_flash_decode_direct_ptx, emit_flash_decode_direct_ptx_with_facts, plan_decode_merge_with_facts,
@@ -37,7 +38,7 @@ pub use plan::{
     decode_merge_smem_bytes, decode_packed_heads, decode_pages_line_up, decode_runs_on_forward, tensor_cores_take_decode,
     derive_decode_gqa_group_tile, derive_decode_kv_splits, derive_prefill_resources, derive_vector_decode_plan,
     validate_paged_kv_alignment,
-    validate_prefill_tiles, value_part, value_parts, values_share_keys, walks_one_key_tile, hopper_probability_words,
+    validate_prefill_tiles, value_part, value_parts, values_share_keys, walk_columns, walks_one_key_tile, hopper_probability_words,
     hopper_value_warpgroups, probability_slot_bytes, hopper_values_ring, ring_barrier_bytes,
 };
 pub use qsa::{
@@ -747,14 +748,12 @@ pub fn plan_attention_with_facts(
             forward || surface.delta || !(back.query || back.key) || back.key && surface.dq_only || !rope_fits(back.rope, spec.head_dim)
         })
         || surface.deterministic && forward
-        // The pass of the queries' gradient makes `dQ` (not a delta call's `D`), turns back the queries' rotations alone
-        // and of the bias's gradient the rows' sums alone (a separable bias's): a key's terms, each logit's and the keys'
-        // rotations are the pass of the keys' gradients'.
-        || spec.direction == AttentionDirection::BackwardDq
-            && (surface.dq_only
-                || surface.delta
-                || surface.rope_pullback.is_some_and(|back| back.key)
-                || surface.bias_grads && surface.bias != Some(Bias::Separable))
+        // A call of two passes makes the queries' gradient alone by its walk of the keys (`bwd::two_passes`).
+        || spec.direction == AttentionDirection::BackwardDkvDq && surface.dq_only && bwd::two_passes(&surface)
+        // The pass of the queries' gradient makes `dQ`, not a delta call's `D`. Of the call's surface it makes what the
+        // queries' rows take whole: `dQ` turned back by the queries' rotations, and of the bias's gradient a separable
+        // bias's rows' sums; the walk of the queries of the call's two passes makes the rest (`bwd::two_passes`).
+        || spec.direction == AttentionDirection::BackwardDq && (surface.dq_only || surface.delta)
         // A deterministic call orders the key tiles' adds into `dQ` (and a separable bias's query terms); a bias's
         // gradient that CTAs of several rows, heads or key tiles share has no order.
         // A deterministic call's adds into one word come in a fixed order: those of one CTA's warps in their order
@@ -1143,18 +1142,24 @@ fn build_attention_formal_abi(
         if !spec.delta_walks() {
             args.push(if surface.delta { out_rows(f32_mask, spec.value_dim) } else { stats });
         }
-        // A walk of the keys writes every element of `dQ`, which no other CTA adds into: it takes no zeros.
-        let dq_init = (!spec.walks_keys()).then(|| {
+        // `dQ` (a delta call's `D`), added up into an operand of zeros by a walk of the queries of one pass; a walk of the
+        // keys writes every element of it, which no other CTA adds into, and a walk of the queries of two passes leaves it
+        // to the walk of the keys (`bwd::two_passes`).
+        let writes_dq = bwd::writes_dq(spec);
+        let dq_init = (writes_dq && !spec.walks_keys()).then(|| {
             args.push(if surface.delta { stats } else { out_rows(f32_mask, spec.head_dim) });
             (args.len() - 1) as u8
         });
         let ptrs_end = dq_init.unwrap_or(args.len() as u8);
         roles.push(if uses_tma { Role::TmaInput(d_out) } else { Role::DeviceArg(d_out) });
         roles.extend((d_out + 1..ptrs_end).map(Role::DeviceArg));
-        roles.push(Role::DeviceRet(0));
-        let mut rets = vec![if surface.delta { stats } else { out_rows(f32_mask, spec.head_dim) }];
+        let mut rets = Vec::new();
+        if writes_dq {
+            roles.push(Role::DeviceRet(0));
+            rets.push(if surface.delta { stats } else { out_rows(f32_mask, spec.head_dim) });
+        }
         if spec.makes_key_grads() {
-            roles.extend([Role::DeviceRet(1), Role::DeviceRet(2)]);
+            roles.extend([Role::DeviceRet(rets.len() as u8), Role::DeviceRet(rets.len() as u8 + 1)]);
             rets.extend([
                 rows_like(f32_mask, k, Dim::Fixed(spec.head_dim.into()), None),
                 rows_like(f32_mask, k, Dim::Fixed(spec.value_dim.into()), None),
@@ -1162,7 +1167,7 @@ fn build_attention_formal_abi(
         }
         // A gated delta call's output gradient through the gate, of the type it came in (`grads`), and the gate's.
         if let Some(gate) = surface.gate {
-            roles.extend([Role::DeviceRet(1), Role::DeviceRet(2)]);
+            roles.extend([Role::DeviceRet(rets.len() as u8), Role::DeviceRet(rets.len() as u8 + 1)]);
             rets.extend([
                 rows_like(grads.0, q, Dim::Fixed(spec.value_dim.into()), grads.1),
                 rows_like(in_mask, q, Dim::Fixed(u64::from(if gate.per_head { 1 } else { spec.value_dim })), Some(q)),
@@ -1174,8 +1179,8 @@ fn build_attention_formal_abi(
             dq_init.map(|arg_index| AliasRule { arg_index, ret_index: 0, required: true }).into_iter().collect();
         let turns = buffer(i32_mask, &stats.dims[..stats.rank.unwrap_or(0) as usize], None);
         let ticket = buffer(i32_mask, &[Dim::Fixed(1)], None);
-        for (takes, counter) in [(bwd::takes_turns(spec), turns), (bwd::draws_tickets(spec), ticket)] {
-            if takes {
+        for counter in [turns, ticket] {
+            if bwd::takes_turns(spec) {
                 aliases.push(AliasRule { arg_index: args.len() as u8, ret_index: rets.len() as u8, required: true });
                 roles.push(Role::DeviceRet(rets.len() as u8));
                 rets.push(counter);
@@ -1539,7 +1544,9 @@ pub(super) fn attention_params(spec: &AttentionCodegenSpec, uses_tma: bool) -> V
             if !spec.delta_walks() {
                 params.push(PtxParam { name: "ptr_d_row".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             }
-            params.push(PtxParam { name: "ptr_dq".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            if bwd::writes_dq(spec) {
+                params.push(PtxParam { name: "ptr_dq".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            }
             if spec.makes_key_grads() {
                 params.push(PtxParam { name: "ptr_dk".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
                 params.push(PtxParam { name: "ptr_dv".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
@@ -1550,8 +1557,6 @@ pub(super) fn attention_params(spec: &AttentionCodegenSpec, uses_tma: bool) -> V
             }
             if bwd::takes_turns(spec) {
                 params.push(PtxParam { name: "ptr_turns".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            }
-            if bwd::draws_tickets(spec) {
                 params.push(PtxParam { name: "ptr_ticket".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             }
         }

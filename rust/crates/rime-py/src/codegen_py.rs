@@ -524,10 +524,13 @@ fn codegen_emit_attention_ptx<'py>(
             ..surface
         }
     };
-    // `delta`: the backward's `D` alone, of the backward these arguments state (`AttentionSurface::delta`).
+    // `delta`: the backward's `D` alone, of the backward these arguments state (`AttentionSurface::delta`); `queries`: its
+    // pass of the queries' gradient (`AttentionDirection::BackwardDq`), which a backward of two passes (`two_passes`, a
+    // deterministic one or one turning the queries' rotations back) runs before its walk of the queries, `backward`.
     let (dir, delta) = match direction {
         "forward" | "fwd" => (AttentionDirection::Forward, false),
         "backward" | "bwd" => (AttentionDirection::BackwardDkvDq, false),
+        "queries" => (AttentionDirection::BackwardDq, false),
         "delta" => (AttentionDirection::BackwardDkvDq, true),
         other => return Err(val_err(format!("unknown AttentionDirection {other:?}"))),
     };

@@ -13,7 +13,7 @@ use rime_ptx::codegen::attention::{
     GateAct, KeyCache, KeySpans, Pages, PrefillTileConfig, QueryPrologue, Rope, RopePullback,
     Rounds, Sinks, checked_tile_cols, decode_runs_on_forward, tensor_cores_take_decode, derive_attention_plan, derive_prefill_resources,
     emit_attention_ptx_with_facts, output_delta_resources, output_over_scores, passes_take, plan_attention_with_facts,
-    products_facts, products_family,
+    products_facts, products_family, two_passes,
     validate_prefill_tiles,
 };
 use rime_ptx::codegen::certify::EmitError;
@@ -21,6 +21,7 @@ use rime_ptx::codegen::cost::cheapest_attention_request_with_admit;
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts, isa_family_for};
+use rime_ptx::codegen::tma::KernelParamBinding;
 use rime_ptx::codegen::recurrence::{
     ChunkedRecurrenceConfig, DecayKind, RecurrenceCodegenSpec, RecurrenceKernelKind,
     RecurrencePlanRequest, RecurrenceStage, derive_chunked_recurrence_resources,
@@ -35,16 +36,16 @@ use rime_ptx::codegen::reduction::{
 use crate::plan::{PlanOutcome, PlanResult};
 use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
-    AttrMap, PlanCursor, attention_mask_from_wire, attention_mask_to_wire,
+    AttrMap, PlanCursor, Stage4LaunchInput, Stage4LaunchPlan, attention_mask_from_wire, attention_mask_to_wire,
     check_compile_target, check_plan_target, decay_kind_from_u8, decay_kind_to_u8,
-    device_facts, emission_failure, emit_reason, finalize_stage4_compile,
-    finalize_stage4_plan_abi, io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8,
+    device_facts, emission_failure, emit_reason, finalize_stage4_compile, finalize_stage4_compile_launches,
+    finalize_stage4_plan_abi, finalize_stage4_plan_launches, io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8,
     parse_attention_mask_attr, parse_attention_scale_softcap_attrs, parse_recurrence_decay_attr,
     parse_swizzle_str, positive_u32_dim, required_output_aliases, swizzle_from_u8, swizzle_to_u8,
     validate_attention_scale_softcap_bits, wire_dtype_to_io_dtype, wire_dtype_to_mma_dtype,
 };
 use crate::wire::{
-    AttrValue, CompileKernelRequest, DeviceTarget, Dtype, RegionPlanRequest, TensorDesc,
+    AttrValue, CompileKernelRequest, DeviceTarget, Dtype, OutputAlias, RegionPlanRequest, TensorDesc,
 };
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
@@ -365,22 +366,20 @@ fn attention_shape(
 
 /// Where a `rime.attention` call of `surface` in `direction` with a bias of `terms` operands of terms (and a `band`'s
 /// origins) takes its bias's first operand, and how many operands it takes: queries, keys, values (unless the keys hold
-/// them), a backward's output gradient, LSE and its `lse_tail`, `D` and `dQ`'s zeros, the spans', the bias's, the
-/// dropout's seed and places, a quantized call's scales, the initial state's, and a backward's zeros for the bias's
-/// gradients.
+/// them), a backward's output gradient, LSE and its `lse_tail`, `D` and `dQ`'s zeros (but a call of two passes',
+/// `two_passes`), the spans', the bias's, the dropout's seed and places, a quantized call's scales, the initial state's,
+/// and a backward's zeros for the bias's gradients.
 fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (terms, band): (usize, bool)) -> (usize, usize) {
     let mut count = 2 + usize::from(!surface.values_in_key);
     // The gate, after the values.
     count += usize::from(surface.gate.is_some());
     // A backward's output gradient, LSE and its tail (`AttentionCodegenSpec::keeps_tail`: a call of no cache's), `D` and
-    // `dQ`'s zeros, then the zeros of the turns of one that takes turns (deterministic, or pulling the queries' rotations
-    // back) and of a deterministic one's ticket, which it returns after `dQ`'s, the keys' and the values' gradients, as it
-    // does `dQ`.
+    // `dQ`'s zeros (none of a call of two passes, whose pass of the queries' gradient writes `dQ` whole), then a
+    // deterministic delta call's zeros of its turns and of its ticket, which it returns after `D`'s, as it does `D`.
     if direction == AttentionDirection::BackwardDkvDq {
         // A products-form delta call takes no `O` where `D` would lie.
-        count += 4 + usize::from(!(surface.delta && surface.delta_products));
-        count += usize::from(surface.deterministic || surface.rope_pullback.is_some_and(|back| back.query));
-        count += usize::from(surface.deterministic);
+        count += 3 + usize::from(!(surface.delta && surface.delta_products)) + usize::from(!two_passes(surface));
+        count += 2 * usize::from(surface.deterministic && surface.delta);
     }
     // A cache's lengths, before the spans, and its table or sources after them.
     if let Some(cache) = surface.cache {
@@ -1041,6 +1040,53 @@ impl Stage4FamilyPlan {
             kv_splits,
             packed_heads,
         })
+    }
+
+    /// Whether the plan is a backward of two passes (`two_passes`), whose kernels `attention_passes` makes.
+    fn takes_two_passes(&self) -> bool {
+        matches!(self, Self::Attention { direction: AttentionDirection::BackwardDkvDq, surface, .. } if two_passes(surface))
+    }
+
+    /// The kernels of a backward of two passes, each with the call's results it makes (its operands are every one of the
+    /// call's): its pass of the queries' gradient (`AttentionDirection::BackwardDq`), of `dQ` and the bias's gradients,
+    /// at the most of the planned stages that its own resources hold; and unless the call makes the queries' gradient
+    /// alone, its walk of the queries, of `dK`, `dV` and the bias's gradients.
+    fn attention_passes(
+        &self,
+        encoded_plan: &[u8],
+        facts: NvidiaTargetFacts,
+    ) -> Result<Vec<(AttentionCodegenSpec, Vec<u32>)>, EmitError<String>> {
+        let spec = self
+            .attention_spec(encoded_plan)
+            .ok_or_else(|| EmitError::Internal("Stage4FamilyPlan::Attention spec missing".into()))?;
+        let bias_terms: u32 = match spec.surface.bias.filter(|_| spec.surface.bias_grads) {
+            Some(Bias::Separable) => 2,
+            Some(_) => 1,
+            None => 0,
+        };
+        let keys = !spec.surface.dq_only;
+        let first_bias = if keys { 3 } else { 1 };
+        let bias = first_bias..first_bias + bias_terms;
+        let queries = (1..=spec.stages)
+            .rev()
+            .map(|stages| AttentionCodegenSpec {
+                symbol: format!("{}_dq", spec.symbol),
+                direction: AttentionDirection::BackwardDq,
+                stages,
+                ..spec.clone()
+            })
+            .find(|queries| plan_attention_with_facts(queries, facts).is_ok())
+            .ok_or_else(|| {
+                EmitError::Plan(format!(
+                    "the pass of the queries' gradient holds no stage of {} keys beside {} queries",
+                    spec.block_kv, spec.block_q
+                ))
+            })?;
+        let mut passes = vec![(queries, std::iter::once(0).chain(bias.clone()).collect())];
+        if keys {
+            passes.push((spec, [1, 2].into_iter().chain(bias).collect()));
+        }
+        Ok(passes)
     }
 
     fn reduction_spec(&self) -> Option<ReductionSpec> {
@@ -2394,6 +2440,61 @@ pub(crate) fn plan_stage4_family_composite_detailed(
     };
     let backend_config = plan.encode();
     let scalar_f32_bits = plan.scalar_f32_bits();
+    // A backward of two passes: its pass of the queries' gradient, then its walk of the queries, both of every operand.
+    if plan.takes_two_passes() {
+        let facts = match device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count) {
+            Ok(facts) => facts,
+            Err(reason) => return Ok(PlanResult::declined(reason)),
+        };
+        let planned = plan.attention_passes(&backend_config, facts).and_then(|passes| {
+            passes
+                .into_iter()
+                .map(|(spec, results)| plan_attention_with_facts(&spec, facts).map(|planned| (planned, results)).map_err(emit_reason))
+                .collect::<Result<Vec<_>, _>>()
+        });
+        let planned = match planned {
+            Ok(planned) => planned,
+            Err(EmitError::Plan(reason)) => {
+                return Ok(PlanResult::declined(format!("Stage 4 {} kernel rejected: {reason}", plan.composite_name())));
+            }
+            Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
+        };
+        let operands: Vec<u32> = (0..req.operands.len() as u32).collect();
+        let free_scalars: Vec<KernelParamBinding> = scalar_f32_bits.iter().map(|&bits| KernelParamBinding::ScalarF32Bits(bits)).collect();
+        // Each pass's required aliases (the bias's gradients' zeros), as the call's results take them, once.
+        let mut aliases: Vec<OutputAlias> = Vec::new();
+        for (kernel, results) in &planned {
+            for alias in required_output_aliases(&kernel.formal_abi) {
+                let alias = OutputAlias { result_index: results[alias.result_index as usize], ..alias };
+                if !aliases.contains(&alias) {
+                    aliases.push(alias);
+                }
+            }
+        }
+        let launch_plans: Vec<Stage4LaunchPlan<'_>> = planned
+            .iter()
+            .map(|(kernel, results)| Stage4LaunchPlan {
+                formal_abi: &kernel.formal_abi,
+                ptx_version: kernel.isa_plan.ptx_version,
+                operand_indices: &operands,
+                result_indices: results,
+                scratch_bindings: &[],
+                free_scalars: &free_scalars,
+                zeroed_scratch_regions: &[],
+            })
+            .collect();
+        return finalize_stage4_plan_launches(
+            req,
+            target_sm,
+            aliases,
+            Vec::new(),
+            &launch_plans,
+            backend_config,
+            b"rime.xla.plan.stage4_families.v1",
+            plan.composite_name(),
+            results_optional,
+        );
+    }
     let (formal_abi, ptx_version) = match plan.plan_abi(&backend_config, &req.target) {
         Ok(planned) => planned,
         Err(EmitError::Plan(reason)) => {
@@ -2425,10 +2526,35 @@ pub fn compile_stage4_family_kernel(
 ) -> Result<CompiledKernel, XlaError> {
     let plan = Stage4FamilyPlan::decode(&req.backend_config)?;
     let target_sm = check_compile_target(req, plan.target_sm(), plan.composite_name())?;
+    let scalar_f32_bits = plan.scalar_f32_bits();
+    // A backward of two passes: its pass of the queries' gradient, then its walk of the queries, both of every operand.
+    if plan.takes_two_passes() {
+        let facts = device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count)
+            .map_err(|reason| emission_failure(plan.composite_name(), EmitError::Plan(reason)))?;
+        let passes = plan
+            .attention_passes(&req.backend_config, facts)
+            .map_err(|err| emission_failure(plan.composite_name(), err))?;
+        let launches = passes
+            .into_iter()
+            .map(|(spec, results)| {
+                let emitted = emit_attention_ptx_with_facts(&spec, facts)
+                    .map_err(|err| emission_failure(plan.composite_name(), emit_reason(err)))?;
+                Ok(Stage4LaunchInput {
+                    emitted,
+                    operand_indices: (0..req.operands.len() as u32).collect(),
+                    result_indices: results,
+                    scratch_bindings: Vec::new(),
+                    free_scalars: scalar_f32_bits.iter().map(|&bits| KernelParamBinding::ScalarF32Bits(bits)).collect(),
+                    zeroed_scratch_regions: Vec::new(),
+                    use_pdl: plan.uses_pdl(),
+                })
+            })
+            .collect::<Result<Vec<_>, XlaError>>()?;
+        return finalize_stage4_compile_launches(req, target_sm, Vec::new(), launches, plan.composite_name());
+    }
     let emitted = plan
         .emit_kernel(&req.backend_config, &req.target)
         .map_err(|err| emission_failure(plan.composite_name(), err))?;
-    let scalar_f32_bits = plan.scalar_f32_bits();
     finalize_stage4_compile(
         req,
         target_sm,

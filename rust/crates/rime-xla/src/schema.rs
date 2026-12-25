@@ -1231,9 +1231,12 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("lse_tail", "(direction == backward || direction == bwd || direction == delta)"),
             // `D`, or a delta's `O` where it is of the output form (a dropout's is of the products form, unless stated).
             opt_slot("d_scratch", "(direction == backward || direction == bwd) || direction == delta && delta_form == output || direction == delta && delta_form == none && dropout == none"),
-            opt_slot("dq_init", "(direction == backward || direction == bwd || direction == delta)"),
-            opt_slot("turns_init", "(direction == backward || direction == bwd || direction == delta) && deterministic || (direction == backward || direction == bwd) && rope != none && query_rope != false"),
-            opt_slot("ticket_init", "(direction == backward || direction == bwd || direction == delta) && deterministic"),
+            // `dQ`'s zeros (a delta's `D`'s terms), but of a backward of two passes (deterministic, or turning the queries'
+            // rotations back), whose pass of the queries' gradient writes `dQ` whole (`two_passes`).
+            opt_slot("dq_init", "direction == delta || (direction == backward || direction == bwd) && !deterministic && (rope == none || query_rope == false)"),
+            // A deterministic delta's turns at its partials of `D`, and the ticket its CTAs draw their tiles by.
+            opt_slot("turns_init", "direction == delta && deterministic"),
+            opt_slot("ticket_init", "direction == delta && deterministic"),
             opt_slot("span_starts", "spans"),
             opt_slot("span_ends", "spans"),
             opt_slot("span_q_ids", "spans && ids"),
@@ -1269,8 +1272,8 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("q_prologued", "(direction == forward || direction == fwd) && keeps_prologued"),
             opt_slot("dout_ungated", "direction == delta && gate != none"),
             opt_slot("dgate", "direction == delta && gate != none"),
-            opt_slot("turns", "(direction == backward || direction == bwd || direction == delta) && deterministic || (direction == backward || direction == bwd) && rope != none && query_rope != false"),
-            opt_slot("ticket", "(direction == backward || direction == bwd || direction == delta) && deterministic"),
+            opt_slot("turns", "direction == delta && deterministic"),
+            opt_slot("ticket", "direction == delta && deterministic"),
             opt_slot("dbias", "(direction == backward || direction == bwd) && bias_grads"),
             opt_slot("dbias_k", "(direction == backward || direction == bwd) && bias_grads && bias == separable"),
         ],
