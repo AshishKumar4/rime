@@ -1900,6 +1900,31 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     if halves && !keys_too && ring.refills {
         load_tile(&mut body, "L_REFILLED");
     }
+    // `dV += P^T @ dO`, of an fp32 gradient's halves where it arrives in fp32, the second's first.
+    let values_bases: &[(&str, &str)] = if halves { &[("%r_p_addr", LO_HALF), ("%r_p_addr", "%r_dhi_addr")] } else { &[("%r_p_addr", "%r_do_addr")] };
+    let accumulate_values = |body: &mut Vec<String>| {
+        emit_tcgen05_gemm_issue(
+            body,
+            spec.dtype,
+            spec.block_kv,
+            value_cols,
+            spec.block_q,
+            true,
+            true,
+            p_swizzle,
+            v_swizzle,
+            values_bases,
+            "%r_tmem_dv",
+            "%p_acc_kv",
+            dv_bar_off,
+        );
+    };
+    // A walk that adds no `dQ` (`walk_adds_dq`) issues `dV` once `P` is stored, which `dP` it does not read.
+    let adds_dq = walk_adds_dq(spec);
+    let values_first = keys_too && !split && !adds_dq;
+    if values_first {
+        accumulate_values(&mut body);
+    }
     if split {
         body.push("@%p_values bra L_VALUES_STEP;".into());
     }
@@ -1919,7 +1944,6 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     // last chunk's once the barrier that hands tensor memory back has passed and the products that follow are issued.
     let bias_grads = spec.surface.bias_grads;
     // A separable bias's rows' sums, where this walk makes `dQ` (`walk_adds_dq`).
-    let adds_dq = walk_adds_dq(spec);
     let rows = surface::bias_sums_rows(spec) && adds_dq;
     if rows {
         body.push("mov.f32 %f_grow0, 0f00000000;".into());
@@ -2031,25 +2055,6 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         "tcgen05.fence::after_thread_sync;".into(),
     ]);
 
-    // `dV += P^T @ dO`, of an fp32 gradient's halves where it arrives in fp32, the second's first.
-    let values_bases: &[(&str, &str)] = if halves { &[("%r_p_addr", LO_HALF), ("%r_p_addr", "%r_dhi_addr")] } else { &[("%r_p_addr", "%r_do_addr")] };
-    let accumulate_values = |body: &mut Vec<String>| {
-        emit_tcgen05_gemm_issue(
-            body,
-            spec.dtype,
-            spec.block_kv,
-            value_cols,
-            spec.block_q,
-            true,
-            true,
-            p_swizzle,
-            v_swizzle,
-            values_bases,
-            "%r_tmem_dv",
-            "%p_acc_kv",
-            dv_bar_off,
-        );
-    };
     // A delta call adds the row's part of `D` into it (`ptr_dq`) and leaves the products of gradients out.
     if spec.surface.delta {
         emit_turn_wait(&mut body, spec, "BD");
@@ -2085,7 +2090,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             );
         }
         if keys_too {
-            if !split {
+            if !split && !values_first {
                 accumulate_values(&mut body);
             }
             emit_tcgen05_gemm_issue(
