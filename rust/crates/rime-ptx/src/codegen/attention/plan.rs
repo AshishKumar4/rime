@@ -2088,7 +2088,10 @@ fn compute_prefill_smem_for_cfg(
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
         // A stage's barriers (`ring_barrier_bytes`) and its keys' word where the walk skips tiles.
-        let per_stage = ring_barrier_bytes(cfg.family, local_dv, cfg.staged_key_bytes, cfg.stages) + 4;
+        let per_stage = match ring_barrier_bytes(cfg.family, local_dv, cfg.staged_key_bytes, cfg.stages).checked_add(4) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
         let trailer_bars = match cfg.stages.checked_mul(per_stage) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
@@ -2368,7 +2371,8 @@ fn pick_prefill_for_stages(
             // A tile of 64 rows where its CTA takes every part of the values (`hopper_value_warpgroups`), whose scores
             // no part's CTA then finds again, or where two warpgroups' registers would not hold its part of them
             // (`hopper_rows_hold_values`).
-            let (takes, holds) = (hopper_takes_parts(req), hopper_rows_hold_values(128, req.value_dim));
+            let takes = hopper_takes_parts(req);
+            let holds = hopper_rows_hold_values(128, req.value_dim);
             pick_prefill_rows(req, facts, if takes || !holds { 64 } else { 128 }, stages)
         }
         _ => {

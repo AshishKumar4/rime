@@ -2466,7 +2466,13 @@ private theorem compute_prefill_smem_for_cfg_spec
                                 have hv9 := attn_u32_checked_add_some ha9
                                 dsimp only
                                 step as ⟨bars, hbars⟩
-                                step as ⟨per, hper⟩
+                                cases hpa : U32.checked_add bars 4#u32 with
+                                | none => simp only [WP.spec_ok]
+                                | some per =>
+                                have hper := attn_u32_checked_add_some hpa
+                                have h4 : (4#u32 : U32).val = 4 := by decide
+                                rw [h4] at hper
+                                dsimp only
                                 cases hm11 : U32.checked_mul cfg.stages per with
                                 | none => simp only [WP.spec_ok]
                                 | some v11 =>
@@ -3221,7 +3227,7 @@ private theorem pick_prefill_for_stages_spec
       step as ⟨takes⟩
       step as ⟨holds⟩
       apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
-      · split <;> simp only [WP.spec_ok]
+      · split_ifs <;> simp only [WP.spec_ok]
       intro r64 _
       exact pick_prefill_rows_spec req facts r64 stages
     · -- Two warpgroups of 128 rows where they fit, else the rows the Hopper and older tiles have.
