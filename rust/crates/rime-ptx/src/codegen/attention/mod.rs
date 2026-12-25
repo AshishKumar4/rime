@@ -7851,7 +7851,11 @@ mod kani_proofs {
             softcap: kani::any(),
             gqa_ratio: kani::any(),
             swizzle,
-            surface: Default::default(),
+            // A backward's output gradient in fp32 beside 16-bit operands, or in the call's type.
+            surface: AttentionSurface {
+                split_grads: direction == AttentionDirection::BackwardDkvDq && passes_take(dtype) && kani::any(),
+                ..Default::default()
+            },
             kv_splits: 1,
             packed_heads: 1,
         };
@@ -7871,6 +7875,10 @@ mod kani_proofs {
                     assert!(spec.head_dim <= 256);
                     assert_eq!(spec.block_kv, spec.block_q);
                 }
+            }
+            // Its halves reach the products from registers: `mma.sync`'s alone (`products_family`).
+            if spec.surface.split_grads {
+                assert!(matches!(plan.family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma));
             }
             if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
                 assert!(!spec.dtype.is_block_scaled_fp4());
