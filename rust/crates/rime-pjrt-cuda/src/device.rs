@@ -956,10 +956,13 @@ mod tests {
 
         /// The gradient of a scan that offloads what its turns keep for the way back to the host's pinned memory, run on a
         /// device that maps the host's memory: as it is computed by definition, and its residuals are in the host's memory.
+        /// Its products are of every bit of their floats, as the definition's are, rather than of TF32's.
         #[test]
         #[ignore = "it needs a device that maps the host's memory and runs kernels, as nvgpu-lean's do"]
         fn what_a_program_offloads_to_the_host_comes_back_for_the_way_back() {
-            let program = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../rime-pjrt/tests/fixtures/offload.generic.mlir"));
+            let program = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../rime-pjrt/tests/fixtures/offload.generic.mlir"));
+            let program = program.replace("precision DEFAULT", "precision HIGHEST");
+            let program = program.as_bytes();
             let device = Client::new(Box::new(Cuda::open().expect("a device")));
             let defined = Client::new(Box::new(rime_pjrt::host::Host::new(1)));
             let (ws, x) = ([4, 16, 16], [8, 16]);

@@ -21,6 +21,8 @@ pub(super) struct Written {
     pub(super) params: Vec<String>,
     /// How many threads it takes. Each has a number below this.
     pub(super) steps: u64,
+    /// The most turns a thread takes around a fold, which walks no memory of its own (`certify_kernel_turning`).
+    pub(super) turns: u64,
 }
 
 /// How the steps of a part are shared out.
@@ -241,7 +243,16 @@ pub(super) fn write(loops: &Loops, sums: bool) -> Result<Written, LoopsError> {
     }
     body.out.put(format!("{end}: ret;"));
     let registers = body.out.registers();
-    Ok(Written { body: body.out.text, registers, params, steps })
+    // A thread takes one step of one part, or a vector of them, each element at a time where they are not aligned: for
+    // each, it folds all the part's fold dimensions, and tries again to combine each element into a place that other
+    // steps change, at most once for each step of the launch that does so before it (`combine`).
+    let turns = loops.parts.iter().zip(&shares).map(|(part, shares)| {
+        let folds = part.fold.as_ref().map_or(0, |fold| fold.dims.iter().fold(1u64, |all, dim| all.saturating_mul(*dim)));
+        let combined = part.stores.iter().filter(|store| store.by.is_some()).count() as u64;
+        shares.lanes.saturating_mul(folds.saturating_add(combined.saturating_mul(steps)))
+    });
+    let turns = turns.max().unwrap_or(0);
+    Ok(Written { body: body.out.text, registers, params, steps, turns })
 }
 
 /// The largest number that comes up in `part`'s indices.

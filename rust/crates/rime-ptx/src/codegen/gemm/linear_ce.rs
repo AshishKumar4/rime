@@ -29,7 +29,7 @@ use crate::codegen::gemm::ring::WsRing;
 use crate::codegen::sync_check::Ring;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
-    PlannedGemmKernel, TileRowSource, emit_stage_rowmajor_tile_to_smem, format_hopper_wgmma_ss_inst,
+    PlannedGemmKernel, TileRowSource, StageLayout, emit_stage_rowmajor_tile_to_smem, format_hopper_wgmma_ss_inst,
     legalize_gemm_aux_request, legalize_gemm_isa_request,
 };
 use crate::codegen::rows::primitives::emit_round_to_io_f32;
@@ -1301,7 +1301,7 @@ fn build_linear_ce_mma_sync(
                 "%r_kbytes",
                 "%r_koff",
                 TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_M" },
-                false,
+                StageLayout::Rows,
                 &format!("LCEA_{suffix}"),
             );
             emit_stage_rowmajor_tile_to_smem(
@@ -1316,7 +1316,7 @@ fn build_linear_ce_mma_sync(
                 "%r_kbytes",
                 "%r_koff",
                 TileRowSource::Direct { base_row: "%r_bcol", row_lim: "%r_V" },
-                false,
+                StageLayout::Rows,
                 &format!("LCEB_{suffix}"),
             );
         }
