@@ -46,7 +46,7 @@ use crate::codegen::hooks::{Dtype, Extent};
 use crate::codegen::gemm::plan::{
     GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
     GemmPlanRequest, GemmScaleMode, copy_bytes, derive_gemm_box_mn, derive_gemm_tma_box_mn,
-    gemm_n_minor_swizzle, gemm_row_stride_tma_aligned, gemm_tma_swizzle_legal,
+    gemm_n_minor_swizzle, gemm_tma_swizzle_legal, tgmm_rows_lie,
 };
 use crate::codegen::gemm::ring::{
     Arrival, Fetched, WsRing, build_ws_tcgen05_gmm_kernel, build_ws_tcgen05_tgmm_kernel,
@@ -3535,10 +3535,8 @@ impl TgmmLoads {
                 .filter(|&swizzle| gemm_tma_swizzle_legal(plan.family, req.dtype, columns, swizzle))
         };
         let rows_lie = matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma)
-            && matches!(req.gather_mode, GemmGatherMode::None)
-            && reads == GemmReads::NONE
-            && gemm_row_stride_tma_aligned(req.dtype, req.n)
-            && gemm_row_stride_tma_aligned(req.dtype, req.k);
+            && tgmm_rows_lie(req)
+            && reads == GemmReads::NONE;
         match (atoms(plan.tile_m / cta_group), atoms(plan.tile_n / cta_group)) {
             (Some(a), Some(b)) if rows_lie => Self::MnMajor { a, b },
             _ => Self::Transposed,

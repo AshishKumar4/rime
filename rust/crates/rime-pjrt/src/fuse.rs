@@ -516,6 +516,112 @@ impl Fuser<'_> {
         self.program.values.len() - 1
     }
 
+    /// `work` with each loops that waits for the loops or phases just before it, where both are of a block's steps or
+    /// fewer on a device of `device` threads, as a phase after them: a chain of small loops is then one launch. What a
+    /// phase updates in place of what a phase before it stored, and nothing after it reads, nor the frame's `results`,
+    /// it updates in that memory; and what one updates that is to stay as it was, a constant or what is read after it,
+    /// it copies in a phase first. What the frame is given (`args`), the caller may hand over to be updated.
+    fn after(&mut self, work: Vec<Work>, (args, results): (&[Value], &[Value]), device: u64) -> Vec<Work> {
+        let small = |work: &Work| match &work.doing {
+            Doing::Loops(loops) => loops.steps(device).is_ok_and(|steps| steps <= BLOCK),
+            Doing::Phases(_) => true,
+            _ => false,
+        };
+        let same = std::mem::take(&mut self.same);
+        let is = |value: Value| {
+            let mut value = value;
+            while let Some(other) = same.get(&value) {
+                value = *other;
+            }
+            value
+        };
+        // The last work that reads each value; what the frame hands on, all of them.
+        let mut last: HashMap<Value, usize> = HashMap::new();
+        for (nth, work) in work.iter().enumerate() {
+            last.extend(work.reads.iter().map(|value| (is(*value), nth)));
+        }
+        last.extend(results.iter().map(|value| (is(*value), usize::MAX)));
+        let constants: HashSet<Value> = (work.iter())
+            .filter_map(|work| match &work.doing {
+                Doing::Node(Node { op: Op::Constant(_), results, .. }) => Some(results[0]),
+                _ => None,
+            })
+            .collect();
+        let args: HashSet<Value> = args.iter().map(|value| is(*value)).collect();
+        let mut chained: Vec<Work> = Vec::with_capacity(work.len());
+        // Whether `next` reads, under another name, the bytes of what `before` stores: a phase is bound to what it reads
+        // by its name, and a kernel that read what it stores, as what it was given, would read it before it is there.
+        let renamed = |before: &Work, next: &Work| {
+            let other = |value: &Value| !before.writes.contains(value);
+            next.reads.iter().filter(|value| other(value)).any(|value| before.writes.iter().any(|write| is(*write) == is(*value)))
+        };
+        for (nth, mut next) in work.into_iter().enumerate() {
+            let over = |value: Value| last.get(&is(value)).is_none_or(|last| *last <= nth);
+            if small(&next) {
+                for (_, input) in next.updates() {
+                    let kept = next.reads[input];
+                    let stays = constants.contains(&kept) || (!over(kept) && !args.contains(&is(kept)));
+                    if !stays {
+                        continue;
+                    }
+                    let copy = self.copy_of(kept);
+                    next.reads[input] = copy.writes[0];
+                    // A phase after any small ones that fit it, which store what it copies or not.
+                    let fits = chained.last().is_some_and(|before| {
+                        let buffers = before.reads.len() + before.writes.len() + copy.reads.len() + copy.writes.len();
+                        small(before) && small(&copy) && buffers <= MOST_BUFFERS && !renamed(before, &copy)
+                    });
+                    match chained.pop() {
+                        Some(before) if fits => chained.push(phase_after(before, copy)),
+                        before => {
+                            chained.extend(before);
+                            chained.push(copy);
+                        }
+                    }
+                }
+            }
+            let joins = chained.last().is_some_and(|before| {
+                let waits = next.reads.iter().any(|value| before.writes.contains(value));
+                // Each of its inputs that no phase before it stores is given to the kernel, and each that it updates
+                // is given or no more after it.
+                let given = (0..next.reads.len()).filter(|at| !before.writes.contains(&next.reads[*at]));
+                let given: Vec<usize> = given.collect();
+                let fits = before.reads.len() + given.len() + before.writes.len() + next.writes.len() <= MOST_BUFFERS;
+                let updates = next.updates().into_iter().all(|(_, input)| {
+                    let value = next.reads[input];
+                    given.contains(&input) || (over(value) && next.reads.iter().filter(|read| **read == value).count() == 1)
+                });
+                let own = !renamed(before, &next);
+                waits && fits && updates && own && small(before) && small(&next) && matches!(next.doing, Doing::Loops(_))
+            });
+            match chained.pop() {
+                Some(before) if joins => chained.push(phase_after(before, next)),
+                before => {
+                    chained.extend(before);
+                    chained.push(next);
+                }
+            }
+        }
+        self.same = same;
+        chained
+    }
+
+    /// Loops that copy `value` to a value of its own, which may then be updated in place.
+    fn copy_of(&mut self, value: Value) -> Work {
+        let shape = self.shape(value).clone();
+        let copy = self.value(shape.element, shape.dims.clone());
+        let ty = stored(shape.element).expect("what loops update is of a type they store");
+        let buffer = Buffer { ty, count: shape.count() as u64 };
+        let part = Part {
+            dims: vec![buffer.count],
+            nodes: vec![loops::Node::Load { input: 0, at: Index::dim(0) }],
+            fold: None,
+            stores: vec![Store::new(0, Index::dim(0), 0)],
+        };
+        let loops = Loops { inputs: vec![buffer], outputs: vec![buffer], parts: vec![part], in_place: Vec::new() };
+        Work { reads: vec![value], writes: vec![copy], doing: Doing::Loops(Box::new(loops)) }
+    }
+
     /// Whether a loop can compute `node`.
     fn fits(&self, node: &Node) -> bool {
         let of = |nth: usize| node.operands.get(nth).and_then(|value| ty(self.shape(*value).element));
@@ -633,7 +739,8 @@ impl Fuser<'_> {
             }
         }
         let device = self.threads;
-        Frame { args, work: after(beside(work, &self.same), device), results }
+        let work = beside(work, &self.same);
+        Frame { work: self.after(work, (&args, &results), device), args, results }
     }
 
     fn shapes(&self, values: &[Value]) -> Vec<Shape> {
@@ -743,39 +850,9 @@ fn beside(work: Vec<Work>, same: &HashMap<Value, Value>) -> Vec<Work> {
     joined
 }
 
-/// `work` with each loops that waits for the loops or phases just before it, where both are of a block's steps or
-/// fewer on a device of `device` threads, as a phase after them: a chain of small loops is then one launch.
-fn after(work: Vec<Work>, device: u64) -> Vec<Work> {
-    // The steps of each phase of it are a block's or fewer.
-    let small = |work: &Work| match &work.doing {
-        Doing::Loops(loops) => loops.steps(device).is_ok_and(|steps| steps <= BLOCK),
-        Doing::Phases(_) => true,
-        _ => false,
-    };
-    let mut chained: Vec<Work> = Vec::with_capacity(work.len());
-    for next in work {
-        let joins = chained.last().is_some_and(|before| {
-            let waits = next.reads.iter().any(|value| before.writes.contains(value));
-            // Each of its inputs that no phase before it stores is given to the kernel, as is all that it updates.
-            let given = (0..next.reads.len()).filter(|nth| !before.writes.contains(&next.reads[*nth]));
-            let given: Vec<usize> = given.collect();
-            let fits = before.reads.len() + given.len() + before.writes.len() + next.writes.len() <= MOST_BUFFERS;
-            let updates = next.updates().into_iter().all(|(_, input)| given.contains(&input));
-            waits && fits && updates && small(before) && small(&next) && matches!(next.doing, Doing::Loops(_))
-        });
-        match chained.pop() {
-            Some(before) if joins => chained.push(phase_after(before, next)),
-            before => {
-                chained.extend(before);
-                chained.push(next);
-            }
-        }
-    }
-    chained
-}
-
 /// The phases of `before`, its loops or phases, then the loops of `next` as one more: each input of those that `before`
-/// writes is bound to the output that does.
+/// writes is bound to the phase and output that last stored it. What `next` updates in place of that, it stores in that
+/// memory, which then holds what `next` makes of it.
 fn phase_after(before: Work, next: Work) -> Work {
     let (mut phases, mut reads) = match before.doing {
         Doing::Loops(loops) => {
@@ -786,15 +863,29 @@ fn phase_after(before: Work, next: Work) -> Work {
         _ => unreachable!("only loops and phases have phases after them"),
     };
     let Doing::Loops(loops) = next.doing else { unreachable!("only loops are a phase") };
-    // Each of `before`'s outputs, by the phase and the place in it that stores it.
-    let stored: Vec<(usize, usize)> =
-        phases.phases.iter().enumerate().flat_map(|(phase, loops)| (0..loops.outputs.len()).map(move |nth| (phase, nth))).collect();
-    let bound = next.reads.iter().map(|value| before.writes.iter().position(|write| write == value).map(|at| stored[at]));
+    // The phase and output that last stored each of `before`'s writes.
+    let mut last: Vec<(usize, usize)> =
+        (0..before.writes.len()).map(|nth| phases.stored(nth).expect("a write of each output with memory of its own")).collect();
+    for (phase, (slots, (own, bound))) in phases.slots().iter().zip(phases.phases.iter().zip(&phases.bound)).enumerate() {
+        for (output, _) in own.in_place.iter().filter(|(_, input)| bound[*input].is_some()) {
+            last[slots[*output]] = (phase, *output);
+        }
+    }
+    let bound = next.reads.iter().map(|value| before.writes.iter().position(|write| write == value).map(|at| last[at]));
     let bound: Vec<Option<(usize, usize)>> = bound.collect();
     reads.extend(next.reads.iter().zip(&bound).filter(|(_, bound)| bound.is_none()).map(|(value, _)| *value));
+    let mut writes = before.writes;
+    let mut own = Vec::with_capacity(next.writes.len());
+    for (output, value) in next.writes.iter().enumerate() {
+        let over = loops.in_place.iter().find(|(own, _)| *own == output).and_then(|(_, input)| bound[*input]);
+        match over.and_then(|(phase, stored)| last.iter().position(|place| *place == (phase, stored))) {
+            Some(slot) => writes[slot] = *value,
+            None => own.push(*value),
+        }
+    }
+    writes.extend(own);
     phases.phases.push(*loops);
     phases.bound.push(bound);
-    let writes = [before.writes, next.writes].concat();
     Work { reads, writes, doing: Doing::Phases(Box::new(phases)) }
 }
 
