@@ -815,13 +815,12 @@ theorem div_ceil_u64_spec (a b : Std.U64) :
       have ha0 : 0 < a.val := Nat.pos_of_ne_zero (fun h => hr (by rw [h, Nat.zero_mod]))
       have hqa : q.val < a.val := by rw [hq]; exact Nat.div_lt_self ha0 hb1
       have hfit : q.val + 1 ≤ U64.max := by scalar_tac
-      simp only [Bool.false_eq_true, ↓reduceIte]
+      rw [ite_eq_right Bool.false_ne_true]
       step as ⟨r, hr'⟩
       rw [hr', hceil, hq]
       simp [hr]
     · have hr : a.val % b.val = 0 := hm.mp rfl
-      simp only [↓reduceIte, WP.spec_ok]
-      rw [hceil, hq]
+      rw [ite_eq_left rfl, WP.spec_ok, hceil, hq]
       simp [hr]
 
 /-- `cycles_u32` never panics. -/
