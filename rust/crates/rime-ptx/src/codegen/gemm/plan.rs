@@ -2745,9 +2745,9 @@ fn plan_weight_only_mxfp8_gmm(
     let w_codes_bytes = tile_n * tile_k;
     let w_scales_bytes = tile_n * (tile_k / 32);
     let raw_stage = a_bytes + w_codes_bytes + w_scales_bytes;
+    let active_ctas = if facts.multiprocessors == 0 { 1 } else { facts.multiprocessors };
     let (stages, stage_stride_bytes, smem_bytes) =
         gemm_stage_budget_of(raw_stage, facts.max_smem_bytes, req.requested_stages)?;
-    let active_ctas = if facts.multiprocessors == 0 { 1 } else { facts.multiprocessors };
     Ok(GemmLaunchPlan {
         family: facts.family,
         tile_m,

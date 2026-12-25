@@ -18377,22 +18377,22 @@ def codegen.gemm.plan.plan_weight_only_mxfp8_gmm
       let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let (stages, stage_stride_bytes, smem_bytes) := val1
         if facts.multiprocessors = 0#u32
         then
-          let (i3, i4, i5) := val1
           ok (core.result.Result.Ok
             {
               family := facts.family,
               tile_m,
               tile_n,
               tile_k,
-              stages := i3,
+              stages,
               cluster_ctas := 1#u32,
               uses_cta_group_2 := false,
               warpgroups := 1#u32,
               threads_per_block := 128#u32,
-              stage_stride_bytes := i4,
-              smem_bytes := i5,
+              stage_stride_bytes,
+              smem_bytes,
               tmem_columns := 0#u32,
               tmem_turns := 1#u32,
               grid_block_n := 1#u32,
@@ -18406,20 +18406,19 @@ def codegen.gemm.plan.plan_weight_only_mxfp8_gmm
               active_ctas := 1#u32
             })
         else
-          let (i3, i4, i5) := val1
           ok (core.result.Result.Ok
             {
               family := facts.family,
               tile_m,
               tile_n,
               tile_k,
-              stages := i3,
+              stages,
               cluster_ctas := 1#u32,
               uses_cta_group_2 := false,
               warpgroups := 1#u32,
               threads_per_block := 128#u32,
-              stage_stride_bytes := i4,
-              smem_bytes := i5,
+              stage_stride_bytes,
+              smem_bytes,
               tmem_columns := 0#u32,
               tmem_turns := 1#u32,
               grid_block_n := 1#u32,
