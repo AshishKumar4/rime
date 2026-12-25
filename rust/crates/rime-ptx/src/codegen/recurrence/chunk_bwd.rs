@@ -79,6 +79,10 @@ pub struct ChunkRecurrenceBwdSpec {
     /// The state each token's query reads (`ChunkReadout`): the output's launch and the two that pull it back,
     /// which read the queries; every other launch the state's own, after each update.
     pub readout: ChunkReadout,
+    /// Whether the output's launch writes its output in fp32 (`F32 [B, T, Hv, Dv]`), unrounded for a caller that
+    /// reads it wider than the tokens (an epilogue's sum, the earlier shards' states a sequence split adds) and
+    /// rounds it once; false, in the tokens' dtype. Every other launch reads the tokens alone.
+    pub wide: bool,
     pub req: RecurrencePlanRequest,
 }
 
