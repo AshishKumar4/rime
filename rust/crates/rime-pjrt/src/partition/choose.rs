@@ -200,9 +200,10 @@ impl Speeds {
         along.iter().map(own).fold(f64::INFINITY, f64::min)
     }
 
-    /// The bytes a second of the slowest link that an exchange may go over, where nothing says which.
+    /// The bytes a second of the slowest link that an exchange may go over, where nothing says which: of those the
+    /// program says, which its caller measured, or else the devices' own.
     pub(crate) fn slowest(&self) -> f64 {
-        self.links.iter().map(|(_, speed)| *speed).fold(self.link, f64::min)
+        self.links.iter().map(|(_, speed)| *speed).reduce(f64::min).unwrap_or(self.link)
     }
 }
 

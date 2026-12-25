@@ -288,6 +288,9 @@ fn an_exchange_goes_over_the_slowest_link_along_its_axes() {
     assert_eq!(speeds.link_along(&grid, &along(columns)), 900e9);
     assert_eq!(speeds.link_along(&grid, &[along(rows), along(columns)].concat()), 1e9);
     assert_eq!(speeds.slowest(), 1e9);
+    // What the caller measured is what the links are, faster than rime-facts has them or not.
+    assert_eq!(Speeds::of(Some(&B200), &[(rows, 2e12)]).slowest(), 2e12);
+    assert_eq!(Speeds::of(Some(&B200), &[]).slowest(), 900e9);
 }
 
 /// So it is where one of the meshes has the devices in their own order, which it names by none of them: of two devices,
