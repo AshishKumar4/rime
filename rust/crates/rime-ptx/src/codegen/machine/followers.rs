@@ -190,6 +190,32 @@ impl<'a> Followers<'a> {
         old.copy_from_slice(&self.new);
     }
 
+    /// The followers that are on, by their places among the runs.
+    pub(super) fn following(&self) -> Vec<usize> {
+        each(self.on).collect()
+    }
+
+    /// The launch of follower `run`.
+    pub(super) fn launch_of(&self, run: usize) -> &Launch {
+        self.runs[run].launch
+    }
+
+    /// How far follower `run`'s `reg` is from the leader's in the lanes of `mask`, where that is known.
+    pub(super) fn apart(&self, warp: usize, reg: u32, mask: u32, run: usize) -> Option<u64> {
+        (self.on == 0 || !self.lost(warp, reg, mask)).then(|| if self.on == 0 { 0 } else { self.difference(warp, reg, run) })
+    }
+
+    /// The lanes of `mask` wrote `reg`, in each follower as far from the leader's as `by` says of it.
+    pub(super) fn wrote_apart(&mut self, warp: usize, reg: u32, mask: u32, by: impl Fn(usize) -> u64) {
+        if self.on == 0 {
+            return;
+        }
+        for (run, new) in self.new.iter_mut().enumerate() {
+            *new = by(run);
+        }
+        self.write(warp, reg, mask);
+    }
+
     /// The lanes of `mask` wrote the leader's value to `reg` in every follower too.
     pub(super) fn same(&mut self, warp: usize, reg: u32, mask: u32) {
         if self.on != 0 && self.known[self.slot(warp, reg)] != 0 {
@@ -453,13 +479,26 @@ impl<'a> Followers<'a> {
     ) {
         for run in each(self.on) {
             let by = self.difference(warp, base, run);
-            let index = self.runs[run].index;
-            let at = if by == 0 { reach.at } else { reach.at.map(|at| at.wrapping_add(by)) };
-            if by != 0 || index != self.lead.index {
-                coverage.mark(index, reach.buffer, mask, &at, bytes);
-            }
-            coverage.note_store(index, &mut self.stores[run * self.warps + warp], mask, &at, scalar);
+            let at = reach.at.map(|at| at.wrapping_add(by));
+            self.stored(coverage, (run, warp, mask), (reach.buffer, bytes), (&at, &reach.at), scalar);
         }
+    }
+
+    /// The lanes of `mask` of warp `warp` of follower `run` stored `bytes` each at `at` in `buffer`, where the leader's
+    /// stored at `ours`.
+    pub(super) fn stored(
+        &mut self,
+        coverage: &mut Coverage,
+        (run, warp, mask): (usize, usize, u32),
+        (buffer, bytes): (usize, u32),
+        (at, ours): (&[u64; LANES], &[u64; LANES]),
+        scalar: Option<ScalarStore>,
+    ) {
+        let index = self.runs[run].index;
+        if at != ours || index != self.lead.index {
+            coverage.mark(index, buffer, mask, at, bytes);
+        }
+        coverage.note_store(index, &mut self.stores[run * self.warps + warp], mask, at, scalar);
     }
 
     /// The lanes of `mask` stored where the audit cannot tell.

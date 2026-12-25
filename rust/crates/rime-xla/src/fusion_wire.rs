@@ -49,7 +49,8 @@ fn fusion_dtype_to_wire(dt: FusionDtype) -> Option<WireDtype> {
         FusionDtype::U64 => Some(WireDtype::U64),
         FusionDtype::Pred => Some(WireDtype::Pred),
         FusionDtype::U8 => Some(WireDtype::U8),
-        FusionDtype::S8 | FusionDtype::F8E8M0Fnu => None,
+        FusionDtype::S8 => Some(WireDtype::S8),
+        FusionDtype::F8E8M0Fnu => Some(WireDtype::F8E8M0Fnu),
     }
 }
 

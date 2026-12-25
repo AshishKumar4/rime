@@ -124,6 +124,24 @@ impl Stream {
         Ok(Marker(event))
     }
 
+    /// Puts on the stream a wait for what is on `other`, a stream of the same context that another library made, so
+    /// far: what is put on this one after starts once that is done.
+    ///
+    /// # Safety
+    ///
+    /// `other` is a live stream of this stream's context, or one of CUDA's own (the legacy or per-thread default).
+    pub unsafe fn wait_for(&mut self, other: sys::CUstream) -> Result<(), RuntimeError> {
+        let context = self.raw.context();
+        let event = Owned::new(context.clone(), context.new_event_with_flags(Some(sys::CUevent_flags_enum_CU_EVENT_DISABLE_TIMING))?);
+        // SAFETY: the event and this stream are live, `other` is as the caller says, and making the event made their
+        // context current. The wait holds what the event was when it was asked for, so the event may go after.
+        unsafe {
+            sys::cuEventRecord(event.cu_event(), other).result()?;
+            sys::cuStreamWaitEvent(self.raw.cu_stream(), event.cu_event(), 0).result()?;
+        }
+        Ok(())
+    }
+
     /// Lets go of the buffers of what is finished, for other streams to use, without waiting for the rest.
     pub fn release_finished(&mut self) -> Result<(), RuntimeError> {
         while let Some(submission) = self.running.front() {

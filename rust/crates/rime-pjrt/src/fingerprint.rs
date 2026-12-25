@@ -53,6 +53,8 @@ pub(crate) fn fingerprint(program: &Program, options: &Options, target: &Target)
     }
     out.write_str(&format!("{:?}", main.results));
     main.spaces.iter().for_each(|space| out.write_str(space.name()));
+    // What exchanges are priced by.
+    out.write_str(&format!("{:?}", program.links));
     let nodes = program.bodies.iter().flat_map(|body| &body.nodes);
     let mut writer = Writer {
         program,

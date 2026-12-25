@@ -323,6 +323,7 @@ impl Maker {
             replicas: 1,
             partitions: 1,
             origins: BTreeMap::new(),
+            links: Vec::new(),
         };
         Self { program, random: Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1), scope: Vec::new() }
     }
