@@ -4120,6 +4120,8 @@ private theorem tensor_cores_take_decode_spec (family : codegen.legalize.NvidiaI
     cases r <;> simp only [WP.spec_ok]
   · step as ⟨r, _⟩
     cases r <;> simp only [WP.spec_ok]
+  · step as ⟨r, _⟩
+    cases r <;> simp only [WP.spec_ok]
   all_goals simp only [WP.spec_ok]
 
 /-- Whether pages line up with a tile of keys (`decode_pages_line_up`) is decided without failing. -/

@@ -1352,32 +1352,73 @@ mod tests {
         assert!(emit_flash_decode_split_kv_ptx_with_facts(bad_spec, b300_facts).is_err());
     }
 
-    /// An fp32 decode, which the vector kernels take: as given it is planned; with spans or with values in its keys,
-    /// operands the vector kernels do not read by place, it is declined with the reason, not refused as malformed.
+    /// A decode the vector kernels take, of fp32 heads 640 wide whose packed queries leave no tile of keys room in 99 KiB
+    /// (sm_86): as given it is planned there; with spans or with values in its keys, operands the vector kernels do not
+    /// read by place, it is declined with the reason, not refused as malformed.
     #[test]
     fn a_vector_decode_declines_spans_and_values_in_its_keys() {
-        for (major, minor) in [(9, 0), (10, 0)] {
-            let request = |operands: Vec<TensorDesc>, surface: Vec<(String, AttrValue)>| RegionPlanRequest {
+        let request = |operands: Vec<TensorDesc>, surface: Vec<(String, AttrValue)>| RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
+            composite_version: 1,
+            target: target(8, 6, false, 101_376, 72),
+            operands,
+            results: vec![tensor(Dtype::F32, &[1, 1, 8, 512], false), tensor(Dtype::F32, &[1, 8, 1], false)],
+            attrs: [vec![("mask".into(), AttrValue::Str("causal".into())), ("scale".into(), AttrValue::F64(0.0395))], surface].concat(),
+            has_inplace_accumulator: false,
+        };
+        let (q, k, v, lens) = (
+            tensor(Dtype::F32, &[1, 1, 8, 640], false),
+            tensor(Dtype::F32, &[1, 1024, 1, 640], false),
+            tensor(Dtype::F32, &[1, 1024, 1, 512], false),
+            tensor(Dtype::S32, &[1], false),
+        );
+        let given = request(vec![q.clone(), k.clone(), v.clone(), lens.clone()], Vec::new());
+        match plan_region(&given) {
+            Ok(PlanOutcome::Accepted(plan)) => assert!(Stage4AttentionPlan::decode(&plan.backend_config).is_ok(), "on the vector kernels"),
+            other => panic!("{other:?}"),
+        }
+        let span = tensor(Dtype::S32, &[1, 1], false);
+        let spans = request(vec![q.clone(), k.clone(), v, span.clone(), span, lens.clone()], vec![("spans".into(), AttrValue::Bool(true))]);
+        let in_key = request(vec![q, k, lens], vec![("values".into(), AttrValue::Str("key".into()))]);
+        for (what, call) in [("spans", spans), ("values in the keys", in_key)] {
+            match plan_region(&call) {
+                Ok(PlanOutcome::Declined(reason)) => assert!(!reason.is_empty(), "{what}"),
+                other => panic!("{what}: {other:?}"),
+            }
+        }
+    }
+
+    /// An fp32 decode with spans runs on the forward, its products TF32 on `mma.sync` (the family `products_family` gives
+    /// Hopper and Blackwell), on Ampere, Hopper and Blackwell.
+    #[test]
+    fn an_fp32_decode_runs_on_the_forward() {
+        for (major, minor, accelerated) in [(8, 0, false), (9, 0, true), (10, 0, true)] {
+            let span = tensor(Dtype::S32, &[2, 4], false);
+            let call = RegionPlanRequest {
                 composite_name: COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
                 composite_version: 1,
-                target: target(major, minor, true, 232_448, 132),
-                operands,
+                target: target(major, minor, accelerated, 232_448, 132),
+                operands: vec![
+                    tensor(Dtype::F32, &[2, 4, 2, 64], false),
+                    tensor(Dtype::F32, &[2, 64, 2, 64], false),
+                    tensor(Dtype::F32, &[2, 64, 2, 64], false),
+                    span.clone(),
+                    span,
+                    tensor(Dtype::S32, &[2], false),
+                ],
                 results: vec![tensor(Dtype::F32, &[2, 4, 2, 64], false), tensor(Dtype::F32, &[2, 2, 4], false)],
-                attrs: [vec![("mask".into(), AttrValue::Str("causal".into())), ("scale".into(), AttrValue::F64(0.125))], surface].concat(),
+                attrs: vec![
+                    ("mask".into(), AttrValue::Str("causal".into())),
+                    ("scale".into(), AttrValue::F64(0.125)),
+                    ("spans".into(), AttrValue::Bool(true)),
+                ],
                 has_inplace_accumulator: false,
             };
-            let (q, kv, lens) = (tensor(Dtype::F32, &[2, 4, 2, 64], false), tensor(Dtype::F32, &[2, 64, 2, 64], false), tensor(Dtype::S32, &[2], false));
-            let given = request(vec![q.clone(), kv.clone(), kv.clone(), lens.clone()], Vec::new());
-            let accepted = plan_region(&given);
-            assert!(matches!(accepted, Ok(PlanOutcome::Accepted(_))), "sm_{major}{minor}: {accepted:?}");
-            let span = tensor(Dtype::S32, &[2, 4], false);
-            let spans = request(vec![q.clone(), kv.clone(), kv.clone(), span.clone(), span, lens.clone()], vec![("spans".into(), AttrValue::Bool(true))]);
-            let in_key = request(vec![q.clone(), kv.clone(), lens.clone()], vec![("values".into(), AttrValue::Str("key".into()))]);
-            for (what, call) in [("spans", spans), ("values in the keys", in_key)] {
-                match plan_region(&call) {
-                    Ok(PlanOutcome::Declined(reason)) => assert!(!reason.is_empty(), "sm_{major}{minor} {what}"),
-                    other => panic!("sm_{major}{minor} {what}: {other:?}"),
+            match plan_region(&call) {
+                Ok(PlanOutcome::Accepted(plan)) => {
+                    assert!(Stage4AttentionPlan::decode(&plan.backend_config).is_err(), "sm_{major}{minor} on the forward");
                 }
+                other => panic!("sm_{major}{minor}: {other:?}"),
             }
         }
     }

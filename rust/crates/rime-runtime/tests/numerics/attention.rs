@@ -1489,6 +1489,7 @@ fn decoding_reads_every_cache_on_the_forward() {
         bias: Option<Bias>,
         cap: Option<f32>,
         width: usize,
+        dtype: MmaDType,
     }
     let base = Case {
         what: "",
@@ -1506,6 +1507,7 @@ fn decoding_reads_every_cache_on_the_forward() {
         bias: None,
         cap: None,
         width: HEAD_DIM,
+        dtype: MmaDType::Bf16,
     };
     let (s8_token, e4m3_blocks, e5m2_token) = (
         Codes { kind: CodeKind::S8, scales: CodeScales::Token },
@@ -1563,6 +1565,17 @@ fn decoding_reads_every_cache_on_the_forward() {
         // Heads 72 wide (DiT-XL's), whose tiles' 8 columns past each head the loads fill with zeros.
         Case { what: "heads 72 wide over pages of 16", pages: Some(Pages { size: 16, head_major: true }), sinks: Some(Sinks::Head), width: 72, ..base },
         Case { what: "heads 72 wide, split", queries: 3, causal: true, splits: 2, width: 72, ..base },
+        // fp32, its products TF32 on `mma.sync` wherever the forward runs.
+        Case {
+            what: "fp32 pages of 64 with spans",
+            pages: Some(Pages { size: 64, head_major: true }),
+            kv_lens: [190, 64],
+            spans: true,
+            sinks: Some(Sinks::Head),
+            dtype: MmaDType::Tf32,
+            ..base
+        },
+        Case { what: "fp32 values in the keys, split", queries: 2, causal: true, splits: 2, values_in_key: true, dtype: MmaDType::Tf32, ..base },
     ];
     let (gpu, mut stream, target_sm) = device();
     let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
@@ -1710,9 +1723,9 @@ fn decoding_reads_every_cache_on_the_forward() {
         }
         let spare_values = |len: usize| filled(len, 13);
         let (k_laid, k_dims, table) = laid_pool(case, &k, d, &spare_values, case.pages.is_some_and(|pages| pages.head_major));
-        let mut args = vec![upload(&gpu, &mut stream, &sizes(&[B, t, HQ, d]), &q)];
+        let mut args = vec![upload_as(&gpu, &mut stream, &sizes(&[B, t, HQ, d]), &q, case.dtype)];
         match &k_coded {
-            None => args.push(upload(&gpu, &mut stream, &sizes(&k_dims), &k_laid)),
+            None => args.push(upload_as(&gpu, &mut stream, &sizes(&k_dims), &k_laid, case.dtype)),
             Some(coded) => {
                 let code_dtype = match case.codes.map(|codes| codes.kind) {
                     Some(CodeKind::E4m3) => BufferDType::F8E4M3Fn,
@@ -1730,7 +1743,7 @@ fn decoding_reads_every_cache_on_the_forward() {
         }
         if !case.values_in_key && k_coded.is_none() {
             let (v_laid, v_dims, _) = laid_pool(case, &v, dv, &spare_values, case.pages.is_some_and(|pages| pages.head_major));
-            args.push(upload(&gpu, &mut stream, &sizes(&v_dims), &v_laid));
+            args.push(upload_as(&gpu, &mut stream, &sizes(&v_dims), &v_laid, case.dtype));
         }
         if case.spans {
             args.extend([i32s(&mut stream, &[B, t], &starts), i32s(&mut stream, &[B, t], &ends)]);
@@ -1812,6 +1825,7 @@ fn decoding_reads_every_cache_on_the_forward() {
         // The planner's tile, packing and splits for this call; the forward over the cache.
         let req = AttentionPlanRequest {
             kind: if split { AttentionScheduleKind::DecodeSplitKv } else { AttentionScheduleKind::DecodeDirect },
+            dtype: case.dtype,
             seq_q: t as u32,
             seq_kv: CAP as u32,
             num_q_heads: HQ as u32,
@@ -1849,6 +1863,9 @@ fn decoding_reads_every_cache_on_the_forward() {
         let kernel = emit_attention_ptx(&AttentionCodegenSpec::decoding("decode".into(), target_sm, &req, &plan, surface))
         .unwrap_or_else(|e| panic!("{}: {e}", case.what));
         let refs: Vec<&Tensor> = args.iter().collect();
+        // The output in the queries' type.
+        let fp32 = case.dtype == MmaDType::Tf32;
+        let out_dtype = if fp32 { BufferDType::F32 } else { BufferDType::Bf16 };
         let (output, lse) = if split {
             let splits = plan.kv_splits as usize;
             let parts = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[B * HQ, t, splits, dv])).unwrap();
@@ -1856,7 +1873,7 @@ fn decoding_reads_every_cache_on_the_forward() {
             stream.run(load(&gpu, &kernel).launch(&refs, &[&parts, &part_sums], &scalars).unwrap()).unwrap();
             let merge = emit_decode_merge_ptx(DecodeMergeSpec {
                 target_sm,
-                io_dtype: ReductionIoDType::Bf16,
+                io_dtype: if fp32 { ReductionIoDType::F32 } else { ReductionIoDType::Bf16 },
                 splits: plan.kv_splits,
                 value_dim: dv as u32,
                 heads: HQ as u32,
@@ -1867,14 +1884,14 @@ fn decoding_reads_every_cache_on_the_forward() {
                 uses_pdl: false,
             })
             .unwrap();
-            let output = gpu.zeros(&mut stream, BufferDType::Bf16, &sizes(&[B * HQ, t, dv])).unwrap();
+            let output = gpu.zeros(&mut stream, out_dtype, &sizes(&[B * HQ, t, dv])).unwrap();
             let lse = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[B * HQ, t])).unwrap();
             let mut merged = vec![&parts, &part_sums];
             merged.extend(starting.iter());
             stream.run(load(&gpu, &merge).launch(&merged, &[&output, &lse], &[]).unwrap()).unwrap();
             (values(&mut stream, &output), values(&mut stream, &lse))
         } else {
-            let output = gpu.zeros(&mut stream, BufferDType::Bf16, &sizes(&[B, t, HQ, dv])).unwrap();
+            let output = gpu.zeros(&mut stream, out_dtype, &sizes(&[B, t, HQ, dv])).unwrap();
             let lse = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[B, HQ, t])).unwrap();
             stream.run(load(&gpu, &kernel).launch(&refs, &[&output, &lse], &scalars).unwrap()).unwrap();
             (values(&mut stream, &output), values(&mut stream, &lse))
