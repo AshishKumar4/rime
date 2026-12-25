@@ -209,10 +209,10 @@ def qsaTcSmemBytes (family : codegen.legalize.NvidiaIsaFamily) (is_bwd has_doc_i
        | .BlackwellTcgen05Tmem => alignedTileBytesNat dtype (block_q * block_kv)
        | _ => 0)
 
-/-- The widest heads of `dtype` a backward's warps take whole (`wide_heads`): 128 columns, 64 of TF32. -/
+/-- The widest heads of `dtype` a backward's warps take whole (`wide_heads`): 128 columns, 32 of TF32. -/
 def wideLimit (dtype : codegen.ir.MmaDType) : Std.U32 :=
   match dtype with
-  | .Tf32 => 64#u32
+  | .Tf32 => 32#u32
   | _ => 128#u32
 
 /-- Exact family-specific tile legality enforced by `validate_prefill_tiles`, of heads `head_dim` wide (a backward's at
