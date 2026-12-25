@@ -39,6 +39,9 @@ pub use chunk_bwd::{
     emit_recurrence_chunk_bwd_wy_key_ptx_with_facts, plan_recurrence_chunk_bwd_dq_dh_with_facts,
     plan_recurrence_chunk_bwd_wy_key_with_facts,
 };
+/// The words of a chunk's entry in a packed row's chunk table (`S32 [B, NC, 4]`): its first token, its tokens and
+/// the 64-bit mask of the documents starting at its rows (`heads::TABLE_WORDS`).
+pub use heads::TABLE_WORDS as CHUNK_TABLE_WORDS;
 pub use conv1d::{
     ConvLayout, ConvPiece, DepthwiseConv1dSpec, derive_conv1d_layout, emit_depthwise_conv1d_bwd_ptx,
     emit_depthwise_conv1d_bwd_ptx_with_facts, emit_depthwise_conv1d_fwd_ptx,
@@ -4456,7 +4459,7 @@ mod tests {
         //    key heads, interleaved and each head's values its own, a nonzero entering state, and `T = 100`: a whole
         //    chunk and a tail, then a packed row's chunk table of documents starting at tokens 40 and 90 (each a chunk
         //    of its own, its state entering as zero, the state before it taking none of its gradient) and an entry
-        //    past the row's last chunk of no tokens at the row's end (`[T, 0, 0]`), its slice of the dH tape zero;
+        //    past the row's last chunk of no tokens at the row's end (`[T, 0, 0, 0]`), its slice of the dH tape zero;
         //    then those documents forked (`ChunkSlots`): each entering a slot of a table of memories, two given and
         //    two held, each slot's gradient the sum of its documents' and a held slot's its leaver's final's; then each
         //    also adding an entry write to the memory it enters (`ChunkSlots::entries`), its gradient the memory's.
@@ -4528,10 +4531,11 @@ mod tests {
                 .flat_map(i32::to_le_bytes)
                 .collect();
             let entry_at = |ch: usize, h: usize| (ch * hv_n + h) * dk_c * dv_c;
-            // The table, `[1, NC, 3]` words: each chunk's first token, tokens and document start, then none.
+            // The table, `[1, NC, 4]` words: each chunk's first token, tokens and the documents starting at its rows
+            // (its first row's alone, each document a chunk of its own), then none.
             let entry = |ch: usize| match spans.get(ch) {
-                Some(&(first, n)) => [first as i32, n as i32, i32::from(resets[ch])],
-                None => [t_sz as i32, 0, 0],
+                Some(&(first, n)) => [first as i32, n as i32, i32::from(resets[ch]), 0],
+                None => [t_sz as i32, 0, 0, 0],
             };
             let table: Vec<i32> = (0..table_chunks).flat_map(entry).collect();
             let table_bytes: Vec<u8> = table.iter().flat_map(|x| x.to_le_bytes()).collect();

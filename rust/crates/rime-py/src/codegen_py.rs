@@ -3947,7 +3947,7 @@ fn key_heads_of(key_heads: Option<u32>, num_heads: u32) -> PyResult<u32> {
 /// or `stage="wy_key"` parallel per-chunk `vq=128` held-sum + WY/key backward) over the layer's
 /// `[batch, seq_len, heads, dim]` operands, `num_heads` the values' and `key_heads` the keys' (each read by
 /// `num_heads / key_heads` value heads; None, the values'), every gradient a value head's; `chunks` a packed
-/// row's chunk table's chunks (its last operand, `int32 [batch, chunks, 3]`), zero its tokens in turn.
+/// row's chunk table's chunks (its last operand, `int32 [batch, chunks, 4]`), zero its tokens in turn.
 #[pyfunction]
 #[pyo3(signature = (
     target_sm,
@@ -4045,7 +4045,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
 /// `"wu_bwd"` the WY form's backward): its kernel, planned as `rime.recurrence_chunk_{stage}` plans it, its operands
 /// `[batch, seq_len, heads, dim]`, `num_heads` the values' and `key_heads` the keys' (each read by `num_heads /
 /// key_heads` value heads; None, the values'); `chunks` a packed row's chunk table's chunks (its last operand,
-/// `int32 [batch, chunks, 3]`), zero its tokens in turn.
+/// `int32 [batch, chunks, 4]`), zero its tokens in turn.
 #[pyfunction]
 #[pyo3(signature = (
     target_sm,

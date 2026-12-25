@@ -26,7 +26,7 @@ use rime_ptx::codegen::recurrence::conv1d::{
     plan_depthwise_conv1d_bwd_sums_with_facts,
 };
 use rime_ptx::codegen::recurrence::{
-    ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, PlannedRecurrenceKernel,
+    CHUNK_TABLE_WORDS, ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, PlannedRecurrenceKernel,
     RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStepSpec,
     emit_depthwise_conv1d_bwd_ptx_with_facts, emit_depthwise_conv1d_fwd_ptx_with_facts,
     emit_recurrence_bwd_ptx_with_facts, emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts,
@@ -317,7 +317,7 @@ pub struct Stage4RecurrencePlan {
     pub requested_value_block: u32,
     /// A chunked plan's keys' heads, each read by `num_heads / key_heads` value heads; zero, the value heads'.
     pub key_heads: u32,
-    /// A chunked plan's packed row table's chunks (its last operand, `S32 [B, NC, 3]`); zero, a row's tokens in
+    /// A chunked plan's packed row table's chunks (its last operand, `S32 [B, NC, 4]`); zero, a row's tokens in
     /// turn (`ChunkRecurrenceBwdSpec::requested_chunks`).
     pub chunks: u32,
     /// Whether a chunked plan's WY launch or its backward reads reads of its own, its operand after the decays
@@ -1154,8 +1154,8 @@ impl Stage4RecurrencePlan {
     }
 }
 
-/// A chunked composite's packed row table (`has_chunks`, its last operand `S32 [B, NC, 3]`): its chunks a row, `NC`;
-/// zero without one.
+/// A chunked composite's packed row table (`has_chunks`, its last operand `S32 [B, NC, 4]`, `CHUNK_TABLE_WORDS`): its
+/// chunks a row, `NC`; zero without one.
 fn chunk_table(req: &RegionPlanRequest, has_chunks: bool, slots: ChunkSlots, states: bool) -> Result<u32, String> {
     if !has_chunks {
         return Ok(0);
@@ -1163,11 +1163,14 @@ fn chunk_table(req: &RegionPlanRequest, has_chunks: bool, slots: ChunkSlots, sta
     // A forked call's forks table follows it (`ChunkSlots`), and the states' walk's documents' entry writes that.
     let after = usize::from(slots.forked()) + usize::from(states && slots.entries > 0);
     match req.operands.len().checked_sub(1 + after).map(|at| &req.operands[at]) {
-        Some(table) if table.dtype == Dtype::S32 && table.dims.len() == 3 && table.dims[2] == 3 => {
+        Some(table)
+            if table.dtype == Dtype::S32 && table.dims.len() == 3 && table.dims[2] == u64::from(CHUNK_TABLE_WORDS) =>
+        {
             positive_u32_dim(table.dims[1], "chunks")
         }
         _ => Err(format!(
-            "{}'s chunk table is its last operand, S32 [B, NC, 3], a forked call's forks table after it",
+            "{}'s chunk table is its last operand, S32 [B, NC, {CHUNK_TABLE_WORDS}], a forked call's forks table \
+             after it",
             req.composite_name
         )),
     }
@@ -3077,7 +3080,7 @@ mod tests {
         // compiled.
         let table = 3u64;
         let slots = |count: u64| tensor(Dtype::F32, &[b, count, hv, d, d]);
-        let words = || tensor(Dtype::S32, &[b, table, 3]);
+        let words = || tensor(Dtype::S32, &[b, table, u64::from(CHUNK_TABLE_WORDS)]);
         let forked_attrs = |states: bool| -> Vec<(String, AttrValue)> {
             // The states' walk takes its given memories in the entering state's place; its gradient's states its
             // rule.

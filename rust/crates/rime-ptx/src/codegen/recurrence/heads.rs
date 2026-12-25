@@ -1,7 +1,7 @@
 //! The chunked recurrence's token operands as a layer holds them, `[B, T, H, D]`: their ABI specs (a key head's
 //! keys and queries, a value head's values, gates, states and chunk states), a CTA's batch row, value head and
 //! key head (grouped queries read in place), a token row's address in 64 bits, and a row's chunks: its tokens in
-//! turn, or a packed row's table of them, each document starting a chunk of its own.
+//! turn, or a packed row's table of them, each marking the documents that start at its rows.
 
 use crate::codegen::abi::{DimConstraint, FormalBufferSpec, GridDimRule, dtype_bit};
 use crate::codegen::ir::{PtxParam, PtxParamKind, PtxType};
@@ -47,8 +47,12 @@ pub(super) const fn chunk_grid(spec: ChunkRecurrenceBwdSpec) -> GridDimRule {
 }
 
 /// The words of a chunk's entry in a packed row's table: its first token, its tokens (none past the row's last
-/// chunk) and whether it starts a document (one) or continues the one before it (zero).
-pub(super) const TABLE_WORDS: u32 = 3;
+/// chunk), and the documents starting at its rows, a 64-bit mask over its last two words (bit `r` row `r`, the
+/// lower word's bits first). Row zero's bit says the chunk starts a document, its entering state zero, else it
+/// continues the one before it; a later row's says a document starts there, its state entering as zero and every
+/// row before it within the chunk another document's, so a chunk holds any of a row's documents whole or in part
+/// and a row of any documents takes `ceil(T / C)` chunks.
+pub const TABLE_WORDS: u32 = 4;
 
 /// The words of a chunk's entry in a forked call's forks table (`ChunkSlots`): the table slot its document enters at
 /// its first chunk (one-based over the given memories, then the held; zero, a zero memory; -1 at every other chunk)
@@ -59,7 +63,7 @@ pub(super) const fn fork_words(slots: ChunkSlots) -> u32 {
     if slots.entries > 0 { 3 } else { 2 }
 }
 
-/// A packed row's chunk table where `spec` reads one (`requested_chunks`), `S32 [B, NC, 3]` (`TABLE_WORDS`), the
+/// A packed row's chunk table where `spec` reads one (`requested_chunks`), `S32 [B, NC, 4]` (`TABLE_WORDS`), the
 /// launch's last operand (`p_chunks`) after the parameters and operands it has without one; then a forked call's
 /// forks table (`ChunkSlots`), `S32 [B, NC, 2 or 3]` (`fork_words`, `p_forks`).
 pub(super) fn push_chunk_table(
@@ -249,18 +253,26 @@ pub(super) fn push_reads(spec: ChunkRecurrenceBwdSpec, params: &mut Vec<PtxParam
     args.push(token_operand(args[0].dtype_mask, spec.key_heads(), spec.req.key_dim));
 }
 
-/// The registers a launch's chunk spans hold (`emit_chunk_span`, `emit_chunk_reset`): the table's pointer and a
-/// chunk's entry, its first token, the tokens the row holds from it and its document's start; and a forked call's
+/// The registers a launch's chunk spans hold (`emit_chunk_span`, `emit_chunk_starts`): the table's pointer and a
+/// chunk's entry, its first token, the tokens the row holds from it, the documents starting past its first row, two
+/// words a row's document's masks are formed in, two rows' documents' first rows and one's end
+/// (`emit_document_first_row`, `emit_document_end_row`), and the predicate its caller reads a row's document into;
+/// and a forked call's
 /// (`emit_fork_entry`, `emit_slot_block`): its forks table's pointer and a chunk's entry, the slots it enters and
 /// leaves (`%r_fload`, `%r_fstore`, read once a chunk), a held slot's table slot, a slot's place and block, the held
 /// memories' pointer and a slot's element, whether a chunk leaves a held slot, and the document whose entry write a
 /// chunk adds, the entries' pointer and its block, and whether a chunk and an element take one
 /// (`emit_entry_block`).
-pub(super) const SPAN_U32: [&str; 9] =
-    ["%r_cfirst", "%r_croom", "%r_creset", "%r_fload", "%r_fstore", "%r_fheld", "%r_fslot", "%r_frows", "%r_fentry"];
-pub(super) const SPAN_U64: [&str; 8] =
-    ["%rd_chunks", "%rd_ct", "%rd_forks", "%rd_ft", "%rd_slot", "%rd_held", "%rd_entries", "%rd_entry"];
-pub(super) const SPAN_PRED: [&str; 6] = ["%p_reset", "%p_enter", "%p_given", "%p_left", "%p_entry", "%p_entered"];
+pub(super) const SPAN_U32: [&str; 11] = [
+    "%r_cfirst", "%r_croom", "%r_dfirst", "%r_dfirst1", "%r_dend", "%r_fload", "%r_fstore", "%r_fheld", "%r_fslot",
+    "%r_frows", "%r_fentry",
+];
+pub(super) const SPAN_U64: [&str; 11] = [
+    "%rd_chunks", "%rd_ct", "%rd_cstarts", "%rd_sd0", "%rd_sd1", "%rd_forks", "%rd_ft", "%rd_slot", "%rd_held",
+    "%rd_entries", "%rd_entry",
+];
+pub(super) const SPAN_PRED: [&str; 7] =
+    ["%p_reset", "%p_doc", "%p_enter", "%p_given", "%p_left", "%p_entry", "%p_entered"];
 pub(super) const SPAN_F32: [&str; 1] = ["%f_slot"];
 
 /// `%r_NC`, a launch's chunks a row (`chunk_dim`'s): `ceil(T / C)` of `%r_T`'s tokens in chunks of `c`, or its
@@ -333,23 +345,84 @@ pub(super) fn emit_chunk_span(
     body.push(format!("add.u64 {row}, {row}, %rd_tmp;"));
 }
 
-/// `%p_reset`, whether chunk `chunk` of row `%r_b` starts a document, whose state enters as zero: never without a
-/// table.
-pub(super) fn emit_chunk_reset(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, chunk: &str) {
-    if spec.requested_chunks == 0 {
+/// `%p_reset`, whether chunk `chunk` of row `%r_b` starts a document, whose state enters as zero, and
+/// `%rd_cstarts`, the documents starting at its later rows (its entry's mask past row zero's bit, `TABLE_WORDS`):
+/// never and none without a table.
+pub(super) fn emit_chunk_starts(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, chunk: &str) {
+    if !documents_within(spec) {
         body.push("setp.ne.u32 %p_reset, 0, 0;".into());
         return;
     }
     emit_table_entry(body, spec, chunk);
-    body.push("ld.global.u32 %r_creset, [%rd_ct+8];".into());
-    body.push("setp.ne.u32 %p_reset, %r_creset, 0;".into());
+    body.push("ld.global.u64 %rd_cstarts, [%rd_ct+8];".into());
+    body.push("and.b64 %rd_tmp, %rd_cstarts, 1;".into());
+    body.push("setp.ne.u64 %p_reset, %rd_tmp, 0;".into());
+    body.push("and.b64 %rd_cstarts, %rd_cstarts, 0xfffffffffffffffe;".into());
 }
 
-/// A parallel launch's chunk `%r_cidx` (`emit_chunk_span`): its tokens in `%r_valid`, its last in `%r_last` and
-/// its first's row in `%rd_row`; a CTA of a table's chunk past the row's last, of no tokens, exits (before any
-/// barrier or tensor memory its launch holds).
+/// Whether `spec`'s chunks may hold documents starting past their first rows (`emit_chunk_starts`): a packed row's
+/// table's. Without one every chunk is one document throughout, and no launch forms a row's document.
+pub(super) const fn documents_within(spec: ChunkRecurrenceBwdSpec) -> bool {
+    spec.requested_chunks > 0
+}
+
+/// `%rd_sd0`, the documents starting at rows `1..=row` of the chunk (`row` a register or an immediate; the shift
+/// of row 63's past the word's top bit zero, so its mask every row's).
+fn emit_starts_through(body: &mut Vec<String>, row: &str) {
+    body.push("mov.b64 %rd_sd0, 2;".into());
+    body.push(format!("shl.b64 %rd_sd0, %rd_sd0, {row};"));
+    body.push("sub.u64 %rd_sd0, %rd_sd0, 1;".into());
+    body.push("and.b64 %rd_sd0, %rd_sd0, %rd_cstarts;".into());
+}
+
+/// `pred`, whether row `row` lies in the chunk's first document, the one its entering state is: none starts at a
+/// row of `(0, row]`.
+pub(super) fn emit_first_document(body: &mut Vec<String>, pred: &str, row: &str) {
+    emit_starts_through(body, row);
+    body.push(format!("setp.eq.u64 {pred}, %rd_sd0, 0;"));
+}
+
+/// `pred`, whether row `row` lies in the chunk's last document, the one its leaving state is: none starts past it.
+pub(super) fn emit_last_document(body: &mut Vec<String>, pred: &str, row: &str) {
+    body.push(format!("shr.b64 %rd_sd0, %rd_cstarts, {row};"));
+    body.push("shr.b64 %rd_sd0, %rd_sd0, 1;".into());
+    body.push(format!("setp.eq.u64 {pred}, %rd_sd0, 0;"));
+}
+
+/// `pred`, whether the chunk is one document throughout, its entering state reaching its leaving one: none starts
+/// past its first row.
+pub(super) fn emit_one_document_throughout(body: &mut Vec<String>, pred: &str) {
+    body.push(format!("setp.eq.u64 {pred}, %rd_cstarts, 0;"));
+}
+
+/// `dst`, the first row of row `row`'s document within the chunk: the last start at a row of `(0, row]`, else zero
+/// (row zero's bit, which `%rd_cstarts` never holds, set so the search finds one). A row `j <= row` lies in its
+/// document where `j >= dst`.
+pub(super) fn emit_document_first_row(body: &mut Vec<String>, dst: &str, row: &str) {
+    emit_starts_through(body, row);
+    body.push("or.b64 %rd_sd0, %rd_sd0, 1;".into());
+    body.push(format!("bfind.u64 {dst}, %rd_sd0;"));
+}
+
+/// `dst`, the row past the last of row `row`'s document within the chunk: the first start past it, else `CHUNK`. A
+/// row `j >= row` lies in its document where `j < dst`.
+pub(super) fn emit_document_end_row(body: &mut Vec<String>, dst: &str, row: &str) {
+    emit_starts_through(body, row);
+    body.push("xor.b64 %rd_sd0, %rd_sd0, %rd_cstarts;".into());
+    // The lowest start left, `x & -x`, found; none's search is all ones, held to `CHUNK`.
+    body.push("neg.s64 %rd_sd1, %rd_sd0;".into());
+    body.push("and.b64 %rd_sd1, %rd_sd1, %rd_sd0;".into());
+    body.push(format!("bfind.u64 {dst}, %rd_sd1;"));
+    body.push(format!("min.u32 {dst}, {dst}, {CHUNK};"));
+}
+
+/// A parallel launch's chunk `%r_cidx` (`emit_chunk_span`): its tokens in `%r_valid`, its last in `%r_last`, its
+/// first's row in `%rd_row` and the documents starting past its first row in `%rd_cstarts` (`emit_chunk_starts`);
+/// a CTA of a table's chunk past the row's last, of no tokens, exits (before any barrier or tensor memory its
+/// launch holds).
 pub(super) fn emit_launch_chunk(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, c: u32, row: &str) {
     emit_chunk_span(body, spec, c, "%r_cidx", "%r_valid", row);
+    emit_chunk_starts(body, spec, "%r_cidx");
     if spec.requested_chunks > 0 {
         body.push("setp.eq.u32 %p_oob, %r_valid, 0;".into());
         body.push("@%p_oob bra L_EXIT;".into());
