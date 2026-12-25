@@ -13,8 +13,8 @@ use crate::eval::{self, Alone, Bytes};
 use crate::flat::rename;
 use crate::program::{Literal, Node, Op, Program, Shape, Value};
 
-/// What makes two nodes of one body alike: what they do, of what, and what they make. A constant is what it holds, which
-/// is not written out as text.
+/// What makes two nodes of one body alike: what they do, their bodies by what those compute, of what, and what they
+/// make. A constant is what it holds, which is not written out as text.
 type Key = (String, Option<Literal>, Vec<Value>, Vec<Value>, Vec<Shape>);
 
 /// Folds and joins what `program`, which is as `flat` has it, computes.
@@ -65,13 +65,58 @@ fn constant(value: Value, literal: Literal) -> Node {
 /// What makes `node` alike to others, where it computes nothing but its results of its operands. An exchange is met by
 /// other devices, and what goes on in a loop, a branch or a device's own part has values of its own.
 fn key(program: &Program, node: &Node) -> Option<Key> {
-    let own = matches!(node.op, Op::Exchange(_) | Op::While { .. } | Op::Case { .. } | Op::Manual { .. } | Op::Unknown(_));
+    if matches!(node.op, Op::Exchange(_) | Op::While { .. } | Op::Case { .. } | Op::Manual { .. } | Op::Unknown(_)) {
+        return None;
+    }
     let made = node.results.iter().map(|value| program.values[*value].clone()).collect();
     let (op, held) = match &node.op {
         Op::Constant(literal) => (String::new(), Some(literal.clone())),
-        op => (format!("{op:?}"), None),
+        op => (what(program, op), None),
     };
-    (!own).then(|| (op, held, node.operands.clone(), node.captures.clone(), made))
+    Some((op, held, node.operands.clone(), node.captures.clone(), made))
+}
+
+/// What `op` does, as text, its bodies and its composite's function by what they compute and not by their numbers:
+/// each call of a function has bodies of its own, which compute alike where the calls do.
+fn what(program: &Program, op: &Op) -> String {
+    let mut own = op.clone();
+    match &mut own {
+        Op::Composite(composite) => composite.function = usize::MAX,
+        Op::Reduce { body, .. } | Op::Sort { body, .. } | Op::Merge { body, .. } => *body = usize::MAX,
+        _ => {}
+    }
+    let bodies = match op {
+        Op::Composite(composite) => vec![program.functions[composite.function].body],
+        op => op.bodies(),
+    };
+    let bodies: Vec<String> = bodies.into_iter().map(|body| body_text(program, body)).collect();
+    if bodies.is_empty() { format!("{own:?}") } else { format!("{own:?} {bodies:?}") }
+}
+
+/// What `body` computes, as text: its values by where they are made in it, those around it by themselves.
+fn body_text(program: &Program, body: usize) -> String {
+    let body = &program.bodies[body];
+    let mut names: HashMap<Value, usize> = HashMap::new();
+    let mut text = String::new();
+    let name = |value: &Value, names: &HashMap<Value, usize>| match names.get(value) {
+        Some(nth) => format!("{nth}"),
+        None => format!("around {value}"),
+    };
+    for arg in &body.args {
+        names.insert(*arg, names.len());
+        text.push_str(&format!("{:?};", program.values[*arg]));
+    }
+    for node in &body.nodes {
+        let read: Vec<String> = node.operands.iter().chain(&node.captures).map(|value| name(value, &names)).collect();
+        text.push_str(&format!("{} {read:?};", what(program, &node.op)));
+        for result in &node.results {
+            names.insert(*result, names.len());
+            text.push_str(&format!("{:?};", program.values[*result]));
+        }
+    }
+    let results: Vec<String> = body.results.iter().map(|value| name(value, &names)).collect();
+    text.push_str(&format!("{results:?}"));
+    text
 }
 
 /// Whether each element that `op` makes is of an element of each operand at one place, by itself: so of operands that
