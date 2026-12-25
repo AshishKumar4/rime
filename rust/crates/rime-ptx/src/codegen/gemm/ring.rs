@@ -1777,8 +1777,9 @@ fn build_ws_tcgen05_kernel(
         body.push(format!("div.u32 %r_tm, %r_tm, {};", plan.tile_m));
         body.push("mul.lo.u32 %r_total_tiles, %r_tm, %r_tn;".into());
         if cfg.dense_split_k {
-            body.push(format!("add.u32 %r_kper, %r_kt, {};", splits - 1));
-            body.push(format!("div.u32 %r_kper, %r_kper, {splits};"));
+            // Each split takes `kt / splits` steps, the first `kt % splits` of them one more: none waits on a longer one.
+            body.push(format!("div.u32 %r_kper, %r_kt, {splits};"));
+            body.push(format!("rem.u32 %r_krem, %r_kt, {splits};"));
             if plan.persistent {
                 body.push(format!("mul.lo.u32 %r_total_work, %r_total_tiles, {splits};"));
             }
@@ -2087,10 +2088,12 @@ fn build_ws_tcgen05_kernel(
                 body.push(format!("@%p_tdone bra {done_lbl};"));
             }
             if cfg.dense_split_k {
-                body.push("mul.lo.u32 %r_kstart, %r_sp, %r_kper;".into());
-                body.push("add.u32 %r_kend, %r_kstart, %r_kper;".into());
-                body.push("min.u32 %r_kstart, %r_kstart, %r_kt;".into());
-                body.push("min.u32 %r_kend, %r_kend, %r_kt;".into());
+                body.push("min.u32 %r_kend, %r_sp, %r_krem;".into());
+                body.push("mad.lo.u32 %r_kstart, %r_sp, %r_kper, %r_kend;".into());
+                body.push("setp.lt.u32 %p_kempty, %r_sp, %r_krem;".into());
+                body.push("selp.u32 %r_kend, 1, 0, %p_kempty;".into());
+                body.push("add.u32 %r_kend, %r_kend, %r_kper;".into());
+                body.push("add.u32 %r_kend, %r_kend, %r_kstart;".into());
                 body.push("setp.ge.u32 %p_kempty, %r_kstart, %r_kend;".into());
                 body.push(format!("@%p_kempty bra L_{role}_NEXT;"));
             } else {
@@ -3013,7 +3016,7 @@ fn build_ws_tcgen05_kernel(
             &[
                 "%r_M", "%r_N", "%r_K", "%r_G", "%r_M_src", "%r_M_out", "%r_ldo", "%r_kbytes",
                 "%r_tm", "%r_tn", "%r_kt", "%r_total_tiles", "%r_total_work", "%r_work_idx",
-                "%r_sp", "%r_kper", "%r_kstart", "%r_kend", "%r_g", "%r_gtile_base",
+                "%r_sp", "%r_kper", "%r_krem", "%r_kstart", "%r_kend", "%r_g", "%r_gtile_base",
                 "%r_gtile_end", "%r_my_tile", "%r_gstart", "%r_gend", "%r_glen", "%r_gtm",
                 "%r_gtiles", "%r_ltile", "%r_tid", "%r_t16", "%r_warp", "%r_lane", "%r_cx",
                 "%r_cy", "%r_rank", "%r_peer", "%r_lrank", "%r_mask", "%r_smem", "%r_full_bars",
@@ -3785,6 +3788,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 true,
                 "%r_my_nbase",
                 "%r_my_kbase",
+                "%r_sbase",
             );
         }
 

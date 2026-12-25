@@ -3455,10 +3455,23 @@ private theorem derive_blackwell_dc_tile_spec
             rcases hna_v with h | h <;> (rw [h] at htn_mod; omega)
           exact ⟨htm_ge, htn_ge8, hcg_12, by omega, by omega, Or.inl rfl, hcg_gr, hcg_nd⟩
 
+/-- Total: a group's share of the rows divides by groups past one. -/
+@[step]
+private theorem hopper_tile_rows_spec (req : codegen.gemm.plan.GemmPlanRequest) :
+    codegen.gemm.plan.hopper_tile_rows req ⦃ _ => True ⦄ := by
+  unfold codegen.gemm.plan.hopper_tile_rows
+  cases req.kind <;> simp only [WP.spec_ok]
+  by_cases hg : req.groups > 1#u32
+  · simp only [hg, ↓reduceIte]
+    have hz : req.groups ≠ 0#u32 := by intro h; rw [h] at hg; exact absurd hg (by decide)
+    step as ⟨r⟩
+  · simp only [hg, ↓reduceIte, WP.spec_ok]
+
 @[step]
 private theorem hopper_select_raw_tile_spec (req : codegen.gemm.plan.GemmPlanRequest) :
     codegen.gemm.plan.hopper_select_raw_tile req ⦃ _ => True ⦄ := by
   unfold codegen.gemm.plan.hopper_select_raw_tile
+  step as ⟨eff_m⟩
   have hgk :
       (match req.kind with
        | .Dense => ok (codegen.gemm.plan.GemmKernelKind.Dense, false)
@@ -3471,38 +3484,16 @@ private theorem hopper_select_raw_tile_spec (req : codegen.gemm.plan.GemmPlanReq
     cases req.kind <;> simp only [WP.spec_ok]
   apply WP.spec_bind hgk
   rintro ⟨gkk, b⟩ _
-  have hem : (if b = true then ok req.n else ok req.m) ⦃ _ => True ⦄ := by
+  have hen : (if b = true then ok req.k else ok req.n) ⦃ _ => True ⦄ := by
     cases b <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-  apply WP.spec_bind hem
-  intro eff_m _
-  have hb1 :
-      (match gkk with
-       | .Dense => ok false | .GroupedGmm => ok false | .GroupedTgmm => ok true
-       | .SplitKGemv => ok false | .SplitKGemvMerge => ok false
-       | .LinearCe => ok false | .LinearCeMerge => ok false) ⦃ _ => True ⦄ := by
-    cases gkk <;> simp only [WP.spec_ok]
-  apply WP.spec_bind hb1
-  intro b1 _
-  have hen : (if b1 = true then ok req.k else ok req.n) ⦃ _ => True ⦄ := by
-    cases b1 <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
   apply WP.spec_bind hen
   intro eff_n _
   have htm :
-      (if req.requested_tile_m > 0#u32 then ok (gkk, req.requested_tile_m)
-       else do
-         let b2 ← match gkk with
-           | .Dense => ok false | .GroupedGmm => ok false | .GroupedTgmm => ok true
-           | .SplitKGemv => ok false | .SplitKGemvMerge => ok false
-           | .LinearCe => ok false | .LinearCeMerge => ok false
-         let i ← if b2 = true then ok 64#u32 else if eff_m ≥ 128#u32 then ok 128#u32 else ok 64#u32
-         ok (gkk, i)) ⦃ _ => True ⦄ := by
-    by_cases hrm : req.requested_tile_m > 0#u32
-    · simp only [hrm, ↓reduceIte, WP.spec_ok]
-    · simp only [hrm, ↓reduceIte]
-      cases gkk <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-      all_goals split_ifs <;> simp only [bind_ok, WP.spec_ok]
+      (if req.requested_tile_m > 0#u32 then ok req.requested_tile_m
+       else if eff_m ≥ 128#u32 then ok 128#u32 else ok 64#u32) ⦃ _ => True ⦄ := by
+    split_ifs <;> simp only [WP.spec_ok]
   apply WP.spec_bind htm
-  rintro ⟨gkk1, tm⟩ _
+  intro tm _
   show (if req.requested_tile_n > 0#u32 then _ else _) ⦃ _ ⦄
   by_cases hrn : req.requested_tile_n > 0#u32
   · simp only [hrn, ↓reduceIte, WP.spec_ok]
@@ -3512,7 +3503,7 @@ private theorem hopper_select_raw_tile_spec (req : codegen.gemm.plan.GemmPlanReq
       by_cases hm128 : eff_m ≥ 128#u32
       · simp only [hm128, ↓reduceIte, WP.spec_ok]
       · simp only [hm128, ↓reduceIte]
-        cases gkk1 <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+        cases gkk <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
     · simp only [hn128, ↓reduceIte, WP.spec_ok]
 
 @[step]
@@ -3564,7 +3555,7 @@ private theorem derive_hopper_tile_spec
         (¬ KindAllows2Cta req.kind → cg.val = 1) ⦄ := by
   unfold codegen.gemm.plan.derive_hopper_tile
   step as ⟨tm, tn⟩
-  have hcheck_n : ∀ (gkk : codegen.gemm.plan.GemmKernelKind),
+  have hcheck_n :
       (tm.val = 64 ∨ tm.val = 128) →
       (do
         let b1 ← codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
@@ -3577,9 +3568,9 @@ private theorem derive_hopper_tile_spec
           let b2 ← core.num.U32.is_multiple_of tn n_align
           if b2 = true then do
             let cwg ← tm / 64#u32
-            let pp ← codegen.gemm.plan.hopper_uses_pingpong { req with kind := gkk } facts cwg
+            let pp ← codegen.gemm.plan.hopper_uses_pingpong req facts cwg
             let eff_tm ← if pp = true then ok 64#u32 else ok tm
-            let cluster ← codegen.gemm.plan.hopper_cluster_ctas { req with kind := gkk } cwg pp
+            let cluster ← codegen.gemm.plan.hopper_cluster_ctas req cwg pp
             ok (core.result.Result.Ok (eff_tm, tn, 1#u32, cluster, cwg, pp))
           else
             ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)) ⦃ r =>
@@ -3591,7 +3582,7 @@ private theorem derive_hopper_tile_spec
           (wg.val = 1 ∨ wg.val = 2) ∧
           (req.gather_mode = .GatheredRows → cg.val = 1) ∧
           (¬ KindAllows2Cta req.kind → cg.val = 1) ⦄ := by
-    intro gkk htm_v
+    intro htm_v
     step as ⟨b1, _⟩
     have hna : (if b1 = true then ok 16#u32 else ok 8#u32) ⦃ na => na.val = 16 ∨ na.val = 8 ⦄ := by
       cases b1 <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok] <;> decide
@@ -3622,43 +3613,22 @@ private theorem derive_hopper_tile_spec
           intro eff_tm heff_ge
           step as ⟨cl, hcl1⟩
           exact ⟨heff_ge, htn_ge8, rfl, hcl1, hcwg_v, fun _ => rfl, fun _ => rfl⟩
-  have hgk :
-      (match req.kind with
-       | .Dense => ok (codegen.gemm.plan.GemmKernelKind.Dense, false)
-       | .GroupedGmm => ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, false)
-       | .GroupedTgmm => ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, true)
-       | .SplitKGemv => ok (codegen.gemm.plan.GemmKernelKind.SplitKGemv, false)
-       | .SplitKGemvMerge => ok (codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge, false)
-       | .LinearCe => ok (codegen.gemm.plan.GemmKernelKind.LinearCe, false)
-       | .LinearCeMerge => ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, false)) ⦃ _ => True ⦄ := by
-    cases req.kind <;> simp only [WP.spec_ok]
-  apply WP.spec_bind hgk
-  rintro ⟨gkk, b⟩ _
-  show (if b = true then _ else _) ⦃ _ ⦄
-  cases b
-  · simp only [Bool.false_eq_true, ↓reduceIte]
-    by_cases htm0 : tm = 0#u32
-    · simp only [htm0, ↓reduceIte, WP.spec_ok]
-    · simp only [htm0, ↓reduceIte]
-      by_cases htm128 : tm > 128#u32
-      · simp only [htm128, ↓reduceIte, WP.spec_ok]
-      · simp only [htm128, ↓reduceIte]
-        step as ⟨bm, hbm⟩
-        cases bm
-        · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-        · simp only [↓reduceIte]
-          have htm_mod : tm.val % 64 = 0 := by simpa [core.num.U32.is_multiple_of] using hbm
-          have htm_v : tm.val = 64 ∨ tm.val = 128 := by
-            have : tm.val > 0 := by scalar_tac
-            have : tm.val ≤ 128 := by scalar_tac
-            omega
-          exact hcheck_n gkk htm_v
-  · simp only [↓reduceIte]
-    cases hne64 : (tm != 64#u32)
-    · simp only [Bool.false_eq_true, ↓reduceIte]
-      have htm64 : tm = 64#u32 := by simpa using hne64
-      exact hcheck_n gkk (Or.inl (by rw [htm64]; rfl))
-    · simp only [↓reduceIte, WP.spec_ok]
+  by_cases htm0 : tm = 0#u32
+  · simp only [htm0, ↓reduceIte, WP.spec_ok]
+  · simp only [htm0, ↓reduceIte]
+    by_cases htm128 : tm > 128#u32
+    · simp only [htm128, ↓reduceIte, WP.spec_ok]
+    · simp only [htm128, ↓reduceIte]
+      step as ⟨bm, hbm⟩
+      cases bm
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+      · simp only [↓reduceIte]
+        have htm_mod : tm.val % 64 = 0 := by simpa [core.num.U32.is_multiple_of] using hbm
+        have htm_v : tm.val = 64 ∨ tm.val = 128 := by
+          have : tm.val > 0 := by scalar_tac
+          have : tm.val ≤ 128 := by scalar_tac
+          omega
+        exact hcheck_n htm_v
 
 @[step]
 private theorem derive_mma_sync_tile_spec
@@ -5220,16 +5190,11 @@ private theorem gemm_threads_spec (req : codegen.gemm.plan.GemmPlanRequest)
         cases w2 <;> simp [hf]
       · simp [hf]
     · simp only [↓reduceIte]
-      step as ⟨g, hg⟩
-      cases g
-      · simp only [Bool.false_eq_true, ↓reduceIte]
-        have h1 : 1 + warpgroups.val ≤ U32.max := by rw [U32.max_eq]; omega
-        step as ⟨i, hi⟩
-        have h2 : i.val * 128 ≤ U32.max := by rw [U32.max_eq]; omega
-        step as ⟨t, ht⟩
-        exact ⟨by omega, by omega, by omega, fun _ _ => by omega⟩
-      · simp only [↓reduceIte, WP.spec_ok]
-        exact ⟨by decide, by decide, by decide, fun _ h => absurd (hg.mp rfl) h⟩
+      have h1 : 1 + warpgroups.val ≤ U32.max := by rw [U32.max_eq]; omega
+      step as ⟨i, hi⟩
+      have h2 : i.val * 128 ≤ U32.max := by rw [U32.max_eq]; omega
+      step as ⟨t, ht⟩
+      exact ⟨by omega, by omega, by omega, fun _ _ => by omega⟩
   · obtain ⟨h1, h2, h3, h4⟩ := ht
     by_cases hm : t > facts.max_threads_per_block
     · simp only [hm, ↓reduceIte, WP.spec_ok]

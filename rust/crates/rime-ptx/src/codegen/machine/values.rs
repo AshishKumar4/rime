@@ -602,6 +602,16 @@ impl Source<'_> {
     }
 }
 
+/// An instruction's operands across a warp ([`Regs::operands`]): the value all lanes read of each, where they read one,
+/// else what each lane reads.
+pub(super) struct Operands {
+    rows: [Row; 3],
+    same: [Option<Val>; 3],
+    arity: usize,
+    /// What the moved operands make, kept to be written again.
+    made: Row,
+}
+
 /// The registers of one warp, and the constants its instructions name, which are never written.
 #[derive(Debug, Clone)]
 pub(super) struct Regs {
@@ -774,6 +784,68 @@ impl Regs {
             row.blend(&self.out, mask);
             self.regs[reg as usize] = Reg::Each(row);
         }
+    }
+
+    /// What the lanes of `mask` read of `srcs`, as a warp that runs apart from this one sees it moved
+    /// ([`Self::moved`]).
+    pub(super) fn operands(&self, srcs: &[u32], mask: u32) -> Operands {
+        let rows = std::array::from_fn(|_| Row::of(Val::known(0)));
+        let mut operands = Operands { rows, same: [Some(Val::known(0)); 3], arity: srcs.len(), made: Row::of(Val::NEVER_WRITTEN) };
+        for (nth, &src) in srcs.iter().enumerate() {
+            operands.same[nth] = self.same(src, mask);
+            if operands.same[nth].is_none() {
+                for lane in lanes(mask) {
+                    operands.rows[nth].put(lane, self.get(src, lane));
+                }
+            }
+        }
+        operands
+    }
+
+    /// How much more than `out`, which `op` made at `pc` in the lanes of `mask` of `operands`, it makes of them once
+    /// each known one is `apart` more: one number in all those lanes, where that is so, and where both are known or
+    /// neither is and they are the same. As the lanes compute it, so that a warp moved computes what this one would.
+    pub(super) fn moved(&self, op: ScalarOp, (operands, apart): (&mut Operands, [u64; 3]), (mask, pc): (u32, usize), out: Out) -> Option<u64> {
+        let Operands { rows, same, arity, made } = operands;
+        // The rows are moved where they are, and moved back once computed.
+        let shift = |rows: &mut [Row; 3], forth: bool| {
+            for ((row, same), by) in rows.iter_mut().zip(*same).zip(apart) {
+                let by = if forth { by } else { by.wrapping_neg() };
+                if same.is_some() || by == 0 {
+                    continue;
+                }
+                for (lane, bit) in BIT.iter().enumerate() {
+                    let moves = if row.known & bit != 0 { by } else { 0 };
+                    let whole = (u64::from(row.hi[lane]) << 32 | u64::from(row.lo[lane])).wrapping_add(moves);
+                    (row.lo[lane], row.hi[lane]) = (whole as u32, (whole >> 32) as u32);
+                }
+            }
+        };
+        shift(rows, true);
+        let moved = |nth: usize, val: Val| if val.is_known() { Val::known(val.bits.wrapping_add(apart[nth])) } else { val };
+        let sources: [Source<'_>; 3] = std::array::from_fn(|nth| same[nth].map_or(Source::Row(&rows[nth]), |val| Source::Same(moved(nth, val))));
+        let theirs = eval_sources(op, &sources, *arity, mask, pc, made);
+        // Where both are one value in every lane, one lane says it.
+        let lanes_of = if matches!((theirs, out), (Out::Same(_), Out::Same(_))) { mask.isolate_lowest_one() } else { mask };
+        let (mut found, mut one) = (None, true);
+        for lane in lanes(lanes_of) {
+            let (ours, theirs) = (self.computed(out, lane), match theirs {
+                Out::Same(val) => val,
+                Out::Bits(bits) => Val::known((bits >> lane & 1).into()),
+                Out::Row => made.get(lane),
+            });
+            one = if ours.is_known() && theirs.is_known() {
+                let by = theirs.bits.wrapping_sub(ours.bits);
+                *found.get_or_insert(by) == by
+            } else {
+                ours == theirs
+            };
+            if !one {
+                break;
+            }
+        }
+        shift(rows, false);
+        one.then(|| found.unwrap_or(0))
     }
 
     /// What `lane` computed.
