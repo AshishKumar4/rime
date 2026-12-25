@@ -117,9 +117,16 @@ theorem prefillLocalDv_bwd (family : codegen.legalize.NvidiaIsaFamily) (values_i
     (dtype : codegen.ir.MmaDType) (staged bkv dv : Nat) : prefillLocalDv family true values_in_key dtype staged bkv dv = dv := by
   simp [prefillLocalDv, valuesShareKeys, valuePart_bwd]
 
+/-- The bytes of a prefill forward's barriers a stage (`ring_barrier_bytes`): the keys' two, and where a Hopper forward's
+values have a ring of their own (`hopper_values_ring`: a tile of their own, `dv` columns, no cache of codes) theirs. -/
+def ringBarrierBytes (family : codegen.legalize.NvidiaIsaFamily) (dv staged : Nat) : Nat :=
+  match family with
+  | .HopperWgmmaTma => if 0 < dv ∧ staged = 0 then 32 else 16
+  | _ => 16
+
 /-- Exact layout-size SMEM lower bound for FlashAttention prefill of heads `hd` wide and values `dv` wide (covering
 aligned Q, KV tiles with exact aligned PV K extent for V (`keyTileSets` of them), the `codeAreas` areas of the `staged`
-bytes a key lands in, and trailer for forward, whose `P` stays in registers or tensor memory; and control header + K + V + `stages` × (Q + dO) for backward, with
+bytes a key lands in, and the trailer of barriers (`ringBarrierBytes` a stage) for forward, whose `P` stays in registers or tensor memory; and control header + K + V + `stages` × (Q + dO) for backward, with
 `P` and `dS` where it makes the queries' gradient (`queries`; a delta call keeps `P` itself) and a third P where the CTA
 holds one (`owns`, `ownsProbTile`)). -/
 def prefillSmemBytesMin (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
@@ -134,7 +141,7 @@ def prefillSmemBytesMin (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bo
     keyTileSets family stages staged * alignUp1024 (tileBytesNat dtype (local_kv * hd) + tileBytesNat dtype (pv_k * dv)) +
     codeAreas family stages * alignUp1024 (local_kv * staged) +
     alignedTileBytesNat dtype (local_q * hd) +
-    alignUp1024 (stages * 16 + 128)
+    alignUp1024 (stages * ringBarrierBytes family dv staged + 128)
 
 /-- The softmax warpgroups of a Blackwell prefill forward with `q` rows a CTA (`blackwell_prefill_consumers`). -/
 def blackwellConsumers (q : Nat) : Nat := if q > 128 then 2 else 1
@@ -2178,6 +2185,24 @@ private theorem code_areas_spec (family : codegen.legalize.NvidiaIsaFamily) (sta
   unfold codegen.attention.plan.code_areas
   cases family <;> simp [codeAreas]
 
+/-- A prefill forward's barriers a stage (`ring_barrier_bytes`): `ringBarrierBytes`. -/
+@[step]
+private theorem ring_barrier_bytes_spec (family : codegen.legalize.NvidiaIsaFamily) (local_dv staged : Std.U32) :
+    codegen.attention.plan.ring_barrier_bytes family local_dv staged ⦃ b =>
+      b.val = ringBarrierBytes family local_dv.val staged.val ⦄ := by
+  unfold codegen.attention.plan.ring_barrier_bytes codegen.attention.plan.hopper_values_ring ringBarrierBytes
+  cases family
+  case HopperWgmmaTma =>
+    by_cases h1 : local_dv > 0#u32
+    · have h1' : 0 < local_dv.val := by scalar_tac
+      by_cases h2 : staged = 0#u32
+      · simp [h1, h2, h1', WP.spec_ok]
+      · have h2' : ¬ staged.val = 0 := by scalar_tac
+        simp [h1, h2, h2', WP.spec_ok]
+    · have h1' : ¬ 0 < local_dv.val := by scalar_tac
+      simp [h1, h1', WP.spec_ok]
+  all_goals simp [WP.spec_ok]
+
 @[step]
 private theorem compute_prefill_smem_for_cfg_spec
     (cfg : codegen.attention.plan.PrefillTileConfig)
@@ -2293,12 +2318,12 @@ private theorem compute_prefill_smem_for_cfg_spec
                               | some v9 =>
                                 have hv9 := attn_u32_checked_add_some ha9
                                 dsimp only
-                                cases hm11 : U32.checked_mul cfg.stages 16#u32 with
+                                step as ⟨bars, hbars⟩
+                                cases hm11 : U32.checked_mul cfg.stages bars with
                                 | none => simp only [WP.spec_ok]
                                 | some v11 =>
                                   have hv11 := attn_u32_checked_mul_some hm11
-                                  have h16 : (16#u32 : U32).val = 16 := by decide
-                                  rw [h16] at hv11
+                                  rw [hbars] at hv11
                                   dsimp only
                                   cases ha12 : U32.checked_add v11 128#u32 with
                                   | none => simp only [WP.spec_ok]
@@ -2314,7 +2339,9 @@ private theorem compute_prefill_smem_for_cfg_spec
                                     | some v13 =>
                                       obtain ⟨_, _, h13a, h13b, h13c⟩ := ho13
                                       rw [h1024] at h13b h13c
-                                      have hv13_eq : v13.val = alignUp1024 (cfg.stages.val * 16 + 128) := by
+                                      have hv13_eq : v13.val =
+                                          alignUp1024 (cfg.stages.val * ringBarrierBytes cfg.family local_dv.val
+                                            cfg.staged_key_bytes.val + 128) := by
                                         rw [← hv11, ← hv12]
                                         exact alignUp1024_eq_of_bounds h13a h13b h13c
                                       dsimp only

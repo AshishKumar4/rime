@@ -37,7 +37,7 @@ pub use plan::{
     derive_decode_gqa_group_tile, derive_decode_kv_splits, derive_prefill_resources, derive_vector_decode_plan,
     validate_paged_kv_alignment,
     validate_prefill_tiles, value_part, value_parts, values_share_keys, walks_one_key_tile, hopper_probability_words,
-    hopper_value_warpgroups, probability_slot_bytes,
+    hopper_value_warpgroups, probability_slot_bytes, hopper_values_ring, ring_barrier_bytes,
 };
 pub use qsa::{
     QsaAttentionSpec, emit_qsa_attention_bwd_ptx, emit_qsa_attention_bwd_ptx_with_facts,
@@ -3962,9 +3962,27 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     let shares = spec.values_share_keys();
     let v_tile_bytes = if shares { 0 } else { spec.dtype.checked_tile_bytes(spec.block_kv * part).unwrap_or(0) };
     let kv_stage_stride = align_up(kv_tile_bytes + v_tile_bytes, 1024);
-    // Barriers, then 8 bytes a warp for the spans' reach.
-    let slots_off = 8 + spec.stages * 16;
-    let q_off = align_up(slots_off + 8 * threads_per_block / 32, 1024);
+    // Values with a tile of their own that no cache of codes converts take a ring of their own (`plan::hopper_values_ring`):
+    // each stage's values a full and an empty barrier beside its keys', `values_bars` past them, so that its keys are free
+    // once scored and its values once multiplied. Barriers (`plan::ring_barrier_bytes` a stage), then 8 bytes a warp for
+    // the spans' reach.
+    let (local_dv, staged) = (if shares { 0 } else { part }, spec.surface.staged_key_bytes(spec.head_dim, spec.value_dim));
+    let values_ring = hopper_values_ring(NvidiaIsaFamily::HopperWgmmaTma, local_dv, staged);
+    let values_bars = spec.stages * 16;
+    let slots_off = 8 + spec.stages * ring_barrier_bytes(NvidiaIsaFamily::HopperWgmmaTma, local_dv, staged);
+    // A tile's scores multiply while the tile before multiplies its values, and its softmax runs while those values
+    // multiply (FlashAttention 3's overlap within a warpgroup): a stage's values are free once multiplied, a tile later.
+    // On a ring of their own its keys are free once scored, so two stages keep the next keys on their way; a stage of
+    // keys and values together takes a third. With fewer stages each tile multiplies its values before the next scores.
+    let overlapped = spec.stages >= 3 || values_ring && spec.stages >= 2;
+    // Overlapped, two consumer warpgroups or more take turns at the tensor cores (FlashAttention 3's ping-pong): each
+    // issues a tile's products once the warpgroup before it issued its own, so that one's softmax runs under the other's
+    // products. Warpgroup `c` waits for its turn on barrier `c` of `turns`, past the spans' reach, and hands it on at the
+    // next's; the last starts the first.
+    let consumers = spec.block_q / 64;
+    let pingpong = overlapped && consumers > 1 && spec.value_warpgroups().is_none();
+    let turns = slots_off + 8 * threads_per_block / 32;
+    let q_off = align_up(turns + if pingpong { 8 * consumers } else { 0 }, 1024);
     let kv_base = q_off + q_bytes;
     // A cache of codes lands each stage's codes past the stages' tiles (`codes`), which the producer's first warp takes
     // into them.
@@ -3997,7 +4015,6 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         .map(|i| format!("%f_o{i}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let consumers = spec.block_q / 64;
     // Where the CTA takes every part of its values (`value_warpgroups`), the warpgroup that scores each 64 rows multiplies
     // by the first part and hands their probabilities to one for each other part through a slot past the ring
     // (`probability_slot_bytes`), whose two barriers end it: the probabilities are in it, and the other parts took them.
@@ -4047,11 +4064,17 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     for s in 0..spec.stages {
         let full_off = 8 + s * 8;
         let empty_off = empty_bar_base + s * 8;
-        body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {full_off}], {};", if gathers { 32 } else { 1 }));
-        body.push(format!(
-            "@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {empty_off}], {};",
-            128 * consumer_wgs
-        ));
+        let stage_bars = [full_off, empty_off].into_iter();
+        let bars = if values_ring { stage_bars.clone().chain(stage_bars.map(|at| at + values_bars)).collect() } else { stage_bars.collect::<Vec<_>>() };
+        for (k, at) in bars.into_iter().enumerate() {
+            let count = if k % 2 == 0 { if gathers { 32 } else { 1 } } else { 128 * consumer_wgs };
+            body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {at}], {count};"));
+        }
+    }
+    if pingpong {
+        for c in 0..consumers {
+            body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], 128;", turns + 8 * c));
+        }
     }
     if let Some(wgs) = value_wgs {
         for r in 0..consumers {
@@ -4121,6 +4144,12 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         format!("add.u32 %r_empty_bar, %r_kv_bar, {empty_bar_base};"),
         "add.u32 %r_kv_bar, %r_kv_bar, 8;".into(),
     ]);
+    if values_ring {
+        body.extend([
+            format!("add.u32 %r_vfull_bar, %r_kv_bar, {values_bars};"),
+            format!("add.u32 %r_vempty_bar, %r_empty_bar, {values_bars};"),
+        ]);
+    }
     // A stage of codes lands in its own area, and only its conversion into the tiles waits (`emit_code_stage_end`).
     let refills = spec.walked_tiles() > spec.stages;
     if refills && codes.is_none() {
@@ -4177,6 +4206,13 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             ("%r_lane", 32),
             "H_K",
         );
+        // The keys of a ring of their own land on their barrier apart from the values.
+        if values_ring {
+            body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_kv_bar];".into());
+        }
+    } else if values_ring {
+        body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_kv_bar], {kv_tile_bytes};"));
+        emit_key_tile(&mut body, spec, ("%r_k_addr", "%rd_tmap_k", "%r_kv_bar"), (spec.head_cols(), spec.swizzle), (spec.block_kv, spec.block_kv), "%r_kv", None);
     } else {
         if rounds {
             body.extend([
@@ -4191,10 +4227,41 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         }
         emit_key_tile(&mut body, spec, ("%r_k_addr", "%rd_tmap_k", "%r_kv_bar"), (spec.head_cols(), spec.swizzle), (spec.block_kv, spec.block_kv), "%r_kv", None);
     }
-    if rounds {
+    // The values of a ring of their own wait for their stage apart from the keys; a tile of the first walk has none, and
+    // its stage's values' barrier completes bare, so that both rings take every tile.
+    if values_ring {
+        if refills {
+            body.extend([
+                format!("setp.lt.u32 %p_prefill, %r_iter, {};", spec.stages),
+                "@%p_prefill bra L_H_PROD_V;".into(),
+                "L_H_SPIN_VEMPTY:".into(),
+                "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_arr, [%r_vempty_bar], %r_phase;".into(),
+                "@!%p_arr bra L_H_SPIN_VEMPTY;".into(),
+            ]);
+            if gathers {
+                body.push("fence.proxy.async.shared::cta;".into());
+            }
+            body.push("L_H_PROD_V:".into());
+        }
+        if rounds && !gathers {
+            body.extend([
+                "@%p_peak mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_vfull_bar];".into(),
+                "@%p_peak bra L_H_PROD_NEXT;".into(),
+            ]);
+        } else if rounds {
+            body.push("@%p_peak bra L_H_PROD_NEXT;".into());
+        }
+        if gathers {
+            let v_src = emit_values_source(&mut body, spec, v_src);
+            emit_key_gather(&mut body, spec, ("%r_v_addr", v_src, v_row_bytes), v_layout, ("%r_kv", spec.block_kv), ("%r_lane", 32), "H_V");
+        } else {
+            body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_vfull_bar], {v_tile_bytes};"));
+            emit_key_tile(&mut body, spec, ("%r_v_addr", "%rd_tmap_v", "%r_vfull_bar"), (part, v_swz), (spec.block_kv, spec.block_kv), "%r_kv", values_columns(spec));
+        }
+    } else if rounds {
         body.push("@%p_peak bra L_H_PROD_NEXT;".into());
     }
-    if codes.is_some() || shares {
+    if codes.is_some() || shares || values_ring {
     } else if gathers {
         let v_src = emit_values_source(&mut body, spec, v_src);
         emit_key_gather(
@@ -4211,7 +4278,8 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     }
     body.push("L_H_PROD_NEXT:".into());
     if gathers && codes.is_none() {
-        body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_kv_bar];".into());
+        let landed = if values_ring { "%r_vfull_bar" } else { "%r_kv_bar" };
+        body.push(format!("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [{landed}];"));
     }
     if spec.stages == 1 {
         body.extend([
@@ -4319,11 +4387,34 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         .chain([("st.shared.v2.f32".to_string(), "[%r_p_rows], {%f_alpha0, %f_alpha1}".to_string())])
         .collect::<Vec<_>>();
     let tile_words = tile_words.iter().map(|(op, operand)| (op.as_str(), operand.as_str())).collect::<Vec<_>>();
-    // With three stages or more, a tile's scores multiply while the tile before multiplies its values, and its softmax runs
-    // while those values multiply (FlashAttention 3's overlap within a warpgroup): a stage is free once the values of its
-    // tile are multiplied, a tile later, and the third keeps two loads on their way. With fewer, each tile multiplies its
-    // values before the next scores. The planner's two stages keep the latter until a Hopper measures the former faster.
-    let overlapped = spec.stages >= 3;
+    let hand_on = |body: &mut Vec<String>| {
+        if pingpong {
+            body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_pp_next];".into());
+        }
+    };
+    // The barrier that frees a stage's values: the values' own on their ring, else the stage's.
+    let values_empty = if values_ring { "%r_vempty_bar" } else { "%r_empty_bar" };
+    // The wait for a stage's values, at `bar` in phase `phase`, where they have a ring of their own: the keys' wait took
+    // the stage's otherwise.
+    let wait_values = |body: &mut Vec<String>, (bar, phase): (&str, &str), tag: &str| {
+        if values_ring {
+            body.extend([
+                format!("L_H_WAIT_V_{tag}:"),
+                format!("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_arr, [{bar}], {phase};"),
+                format!("@!%p_arr bra L_H_WAIT_V_{tag};"),
+            ]);
+            // Gathered rows came through the generic proxy; `wgmma` reads them through the async one.
+            if gathers {
+                body.push("fence.proxy.async.shared::cta;".into());
+            }
+        }
+    };
+    // A stage's keys are free once scored, on a ring of their own.
+    let free_keys = |body: &mut Vec<String>| {
+        if values_ring {
+            body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_bar];".into());
+        }
+    };
     emit_two_row_initial(&mut body, spec, o_groups, "L_H_INIT");
     surface::emit_span_row(&mut body, spec, "0", "%r_q_tok", "H0");
     surface::emit_span_row(&mut body, spec, "1", "%r_q_tok1", "H1");
@@ -4334,6 +4425,19 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         "mov.u32 %r_stage, 0;".into(),
         "setp.eq.u32 %p_first_kv, %r_tid, %r_tid;".into(),
     ]);
+    if pingpong {
+        body.extend([
+            format!("add.u32 %r_pp_turn, %r_smem32, {};", turns - 8),
+            "mad.lo.u32 %r_pp_turn, %r_wg, 8, %r_pp_turn;".into(),
+            format!("rem.u32 %r_pp_next, %r_wg, {consumers};"),
+            format!("add.u32 %r_pp_next, %r_pp_next, {};", turns / 8),
+            "shl.b32 %r_pp_next, %r_pp_next, 3;".into(),
+            "add.u32 %r_pp_next, %r_pp_next, %r_smem32;".into(),
+            "mov.u32 %r_pp_phase, 0;".into(),
+            format!("setp.eq.u32 %p_pp_last, %r_wg, {consumers};"),
+            format!("@%p_pp_last mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_smem32 + {turns}];"),
+        ]);
+    }
     walk_start(&mut body);
     body.extend([
         "L_H_KV_LOOP:".into(),
@@ -4348,6 +4452,14 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         "mad.lo.u32 %r_kv_bar, %r_stage, 8, %r_smem32;".into(),
         format!("add.u32 %r_empty_bar, %r_kv_bar, {empty_bar_base};"),
         "add.u32 %r_kv_bar, %r_kv_bar, 8;".into(),
+    ]);
+    if values_ring {
+        body.extend([
+            format!("add.u32 %r_vfull_bar, %r_kv_bar, {values_bars};"),
+            format!("add.u32 %r_vempty_bar, %r_empty_bar, {values_bars};"),
+        ]);
+    }
+    body.extend([
         "L_H_WAIT:".into(),
         "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_arr, [%r_kv_bar], %r_phase;".into(),
         "@!%p_arr bra L_H_WAIT;".into(),
@@ -4355,6 +4467,14 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     if gathers {
         // The gathered rows came through the generic proxy; `wgmma` reads them through the async one.
         body.push("fence.proxy.async.shared::cta;".into());
+    }
+    if pingpong {
+        body.extend([
+            "L_H_TURN:".into(),
+            "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_arr, [%r_pp_turn], %r_pp_phase;".into(),
+            "@!%p_arr bra L_H_TURN;".into(),
+            "xor.b32 %r_pp_phase, %r_pp_phase, 1;".into(),
+        ]);
     }
     body.extend([
         "wgmma.fence.sync.aligned;".into(),
@@ -4400,14 +4520,13 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     if overlapped {
         // The values of the tile before multiply behind these scores; the softmax needs only the scores.
         body.push("@%p_first_kv bra L_H_SCORES_ONLY;".into());
+        wait_values(&mut body, ("%r_vfull_prev", "%r_vphase_prev"), "PREV");
         multiply_values(&mut body, "%r_v_prev");
-        body.extend([
-            "wgmma.wait_group.sync.aligned 1;".into(),
-            "bra L_H_SCORED;".into(),
-            "L_H_SCORES_ONLY:".into(),
-            "wgmma.wait_group.sync.aligned 0;".into(),
-            "L_H_SCORED:".into(),
-        ]);
+        hand_on(&mut body);
+        body.extend(["wgmma.wait_group.sync.aligned 1;".into(), "bra L_H_SCORED;".into(), "L_H_SCORES_ONLY:".into()]);
+        hand_on(&mut body);
+        body.extend(["wgmma.wait_group.sync.aligned 0;".into(), "L_H_SCORED:".into()]);
+        free_keys(&mut body);
         emit_two_row_softmax(&mut body, spec, s_groups);
         // The output and `P` are free, and the stage before with them, once its values are multiplied.
         body.extend([
@@ -4420,22 +4539,24 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         if value_wgs.is_some() {
             hand_over(&mut body, &tile_words, "OV");
         }
-        body.extend([
-            "mov.u32 %r_v_prev, %r_v_addr;".into(),
-            "mov.u32 %r_empty_prev, %r_empty_bar;".into(),
-        ]);
+        body.extend(["mov.u32 %r_v_prev, %r_v_addr;".into(), format!("mov.u32 %r_empty_prev, {values_empty};")]);
+        if values_ring {
+            body.extend(["mov.u32 %r_vfull_prev, %r_vfull_bar;".into(), "mov.u32 %r_vphase_prev, %r_phase;".into()]);
+        }
     } else {
         body.push("wgmma.wait_group.sync.aligned 0;".into());
+        free_keys(&mut body);
         emit_two_row_softmax(&mut body, spec, s_groups);
         emit_two_row_rescale_and_pack_p(&mut body, spec, o_groups, pv_steps);
         if value_wgs.is_some() {
             hand_over(&mut body, &tile_words, "IN");
         }
+        wait_values(&mut body, ("%r_vfull_bar", "%r_phase"), "IN");
         body.push("wgmma.fence.sync.aligned;".into());
         multiply_values(&mut body, "%r_v_addr");
         body.extend([
             "wgmma.wait_group.sync.aligned 0;".into(),
-            "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_bar];".into(),
+            format!("mbarrier.arrive.release.cta.shared::cta.b64 _, [{values_empty}];"),
         ]);
     }
     body.extend([
@@ -4446,17 +4567,23 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     emit_ring_advance(&mut body, spec.stages, "H");
     body.push("bra L_H_KV_LOOP;".into());
     if rounds {
-        body.extend(["L_H_PEAKS:".into(), "wgmma.wait_group.sync.aligned 0;".into()]);
+        body.push("L_H_PEAKS:".into());
+        hand_on(&mut body);
+        body.push("wgmma.wait_group.sync.aligned 0;".into());
         emit_two_row_peaks(&mut body, spec, s_groups);
-        body.extend(["mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_bar];".into(), "bra L_H_ADVANCE;".into()]);
+        body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_bar];".into());
+        // A tile of the first walk has no values: its stage's values' barrier completed bare, and frees the stage.
+        if values_ring {
+            wait_values(&mut body, ("%r_vfull_bar", "%r_phase"), "PEAK");
+            body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_vempty_bar];".into());
+        }
+        body.push("bra L_H_ADVANCE;".into());
     }
     if overlapped {
         // The last tile's values.
-        body.extend([
-            "L_H_TAIL:".into(),
-            "@%p_first_kv bra L_H_EXIT;".into(),
-            "wgmma.fence.sync.aligned;".into(),
-        ]);
+        body.extend(["L_H_TAIL:".into(), "@%p_first_kv bra L_H_EXIT;".into()]);
+        wait_values(&mut body, ("%r_vfull_prev", "%r_vphase_prev"), "TAIL");
+        body.push("wgmma.fence.sync.aligned;".into());
         multiply_values(&mut body, "%r_v_prev");
         body.extend([
             "wgmma.wait_group.sync.aligned 0;".into(),
@@ -4474,6 +4601,16 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         body.push("griddepcontrol.launch_dependents;".into());
     }
     body.push("ret;".into());
+    let mut ring_registers = Vec::new();
+    if values_ring {
+        ring_registers.push(PtxRegDecl::named(PtxType::U32, &["%r_vfull_bar", "%r_vempty_bar", "%r_vfull_prev", "%r_vphase_prev"]));
+    }
+    if pingpong {
+        ring_registers.extend([
+            PtxRegDecl::named(PtxType::U32, &["%r_pp_turn", "%r_pp_next", "%r_pp_phase"]),
+            PtxRegDecl::named(PtxType::Pred, &["%p_pp_last"]),
+        ]);
+    }
     let handoff_registers = match value_wgs {
         Some(_) => vec![
             PtxRegDecl::named(PtxType::U32, &["%r_p_slot", "%r_p_mine", "%r_p_rows", "%r_p_phase", "%r_p_wait"]),
@@ -4570,7 +4707,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             reqnctapercluster: (spec.cluster_ctas > 1).then_some([spec.cluster_ctas, 1, 1]),
         },
         extern_shared_sym: Some("smem_buf".into()),
-        reg_decls: [surface::surface_registers(spec, &["0", "1"]), key_load_registers(spec, &["%rd_tmp", "%rd_ptr", "%p_done"]), value_part_registers(spec), handoff_registers, vec![
+        reg_decls: [surface::surface_registers(spec, &["0", "1"]), key_load_registers(spec, &["%rd_tmp", "%rd_ptr", "%p_done"]), value_part_registers(spec), handoff_registers, ring_registers, vec![
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[
