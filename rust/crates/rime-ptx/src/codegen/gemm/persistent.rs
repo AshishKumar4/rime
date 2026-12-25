@@ -449,6 +449,12 @@ fn build_stage4_gemm_abi_and_params(
             same_dtype_as_arg: b_same_as_a,
         },
     ];
+    if launch == Launch::Finish {
+        // A finish of the planned product's shape, its extents fixed, as the sums it reads were planned at
+        // (`Stage4GemmPlan`): its addresses of the sums, rows of N, affine in its blocks.
+        arg_specs[0].dims[0] = DimConstraint::Fixed(req.m.into());
+        arg_specs[1].dims[usize::from(b_n_dim)] = DimConstraint::Fixed(req.n.into());
+    }
     if parted {
         // Its second part lies as the first, row for row.
         let mut dims = b_dims;
@@ -639,15 +645,19 @@ fn build_stage4_gemm_abi_and_params(
         FormalParamRole::ScalarU32,
         FormalParamRole::ScalarU32,
     ]);
-    scalar_rules.extend([
-        ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
-        ScalarParamRule::EqArgDim { arg: 1, dim: b_n_dim },
-        if req.dtype.is_block_scaled_fp4() {
-            ScalarParamRule::EqArgLogicalDiv { arg: 0, dim: 1, div: 1 }
-        } else {
-            ScalarParamRule::EqArgDim { arg: 0, dim: 1 }
-        },
-    ]);
+    if launch == Launch::Finish {
+        scalar_rules.extend([req.m, req.n, req.k].map(ScalarParamRule::Fixed));
+    } else {
+        scalar_rules.extend([
+            ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
+            ScalarParamRule::EqArgDim { arg: 1, dim: b_n_dim },
+            if req.dtype.is_block_scaled_fp4() {
+                ScalarParamRule::EqArgLogicalDiv { arg: 0, dim: 1, div: 1 }
+            } else {
+                ScalarParamRule::EqArgDim { arg: 0, dim: 1 }
+            },
+        ]);
+    }
     if matches!(req.output_dtype, GemmOutputDType::NvFp4) && !scales.has_out_tensor_scale_buf {
         params.push(PtxParam {
             name: "p_out_tscale".into(),
@@ -685,11 +695,8 @@ fn build_stage4_gemm_abi_and_params(
     // static persistent wave schedules launch `active_ctas` CTAs linearly.
     let grid_rules = if launch == Launch::Finish {
         // A block at each row and each `FINISH_THREADS` of its output's columns.
-        [
-            GridDimRule::EqArgDim { arg: 0, dim: 0 },
-            GridDimRule::CeilDivArgDim { arg: 1, dim: b_n_dim, div: FINISH_THREADS * u32::from(halved), mul: 1 },
-            GridDimRule::Fixed(1),
-        ]
+        let out_cols = req.n / u32::from(halved);
+        [GridDimRule::Fixed(req.m), GridDimRule::Fixed(out_cols.div_ceil(FINISH_THREADS)), GridDimRule::Fixed(1)]
     } else if plan.persistent && !plan.uses_clc {
         [
             GridDimRule::Fixed(plan.active_ctas),

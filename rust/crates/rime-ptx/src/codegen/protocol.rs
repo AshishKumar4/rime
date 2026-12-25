@@ -855,10 +855,27 @@ fn scratch_size_bound(abi: &FormalKernelAbi, spec: &FormalScratchSpec) -> Scratc
     ScratchSizeBound { base_bytes, axes }
 }
 
-/// Whether scratch `target` is an accumulator of zeros: initialized before the launch, which only reduces into it
-/// (`only_reduces_into`).
+/// Whether scratch `target` is an accumulator of zeros laid over the operands as a result is: initialized before the
+/// launch, which only reduces into it (`only_reduces_into`), its bytes growing with the operands' extents
+/// (`grows_with_operands`), so that the sweep's shapes bound it as they bound a result.
 fn accumulates(program: &Program<'_>, launch: &Launch, abi: &FormalKernelAbi, target: ScratchTarget) -> bool {
-    abi.scratch_specs[target.scratch].needs_initialized && only_reduces_into(program, launch, target.buffer)
+    let spec = &abi.scratch_specs[target.scratch];
+    spec.needs_initialized && grows_with_operands(spec) && only_reduces_into(program, launch, target.buffer)
+}
+
+/// Whether a scratch's bytes grow with its launch's operands: each factor of its size an operand's extent (`ArgDim`) but
+/// for at most one fixed element width (a lane's widest access, 16 bytes), so that no launch outgrows a fixed size.
+fn grows_with_operands(spec: &FormalScratchSpec) -> bool {
+    let (mut extents, mut widths) = (0, 0);
+    for factor in spec.size_factors {
+        match factor {
+            ScratchFactor::One => {}
+            ScratchFactor::ArgDim { .. } => extents += 1,
+            ScratchFactor::Fixed(bytes) if bytes <= 16 => widths += 1,
+            _ => return false,
+        }
+    }
+    extents > 0 && widths <= 1
 }
 
 fn scratch_targets(abi: &FormalKernelAbi, scratch_base: usize, abi_wide: bool) -> Vec<ScratchTarget> {
@@ -2936,8 +2953,15 @@ mod tests {
     /// adds to does.
     #[test]
     fn clusters_adding_to_a_zeroed_scratch_do_not_race_and_one_reading_it_does() {
+        use crate::codegen::abi::ScratchFactor;
         let mut abi = row_of_floats(2);
-        abi.scratch_specs = vec![FormalScratchSpec::fixed(16, 16, true, true)];
+        // A float for each of the operand's (`grows_with_operands`).
+        abi.scratch_specs = vec![FormalScratchSpec {
+            min_align: 16,
+            size_factors: [ScratchFactor::ArgDim { arg: 0, dim: 0 }, ScratchFactor::Fixed(4), ScratchFactor::One, ScratchFactor::One],
+            needs_initialized: true,
+            writes_output: true,
+        }];
         abi.param_roles = vec![FormalParamRole::DeviceArg(0), FormalParamRole::Scratch(0), FormalParamRole::DeviceRet(0)];
         abi.scalar_rules = vec![ScalarParamRule::Any; 3];
         let mut open = abi.clone();
@@ -3612,6 +3636,13 @@ mod tests {
             audit_of(TargetSm::Sm90a, &params, &fixed_clamped256_abi, write_body_u64.into())
                 .is_err(),
             "fixed 65536 B scratch under clamped grid max=256 overruns at batch=129 and must fail"
+        );
+        // Reductions into it overrun the same: a fixed size bounds no accumulator past the sweep.
+        let reduce_body_u64 = write_body_u64
+            .replace("st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};", "red.global.add.f32 [%rd1], %f0;");
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &fixed_clamped256_abi, reduce_body_u64).is_err(),
+            "reductions into a fixed 65536 B scratch under clamped grid max=256 overrun at batch=129 and must fail"
         );
         let mut ceil256_clamped256_abi = fixed_clamped256_abi.clone();
         ceil256_clamped256_abi.scratch_specs[0] = FormalScratchSpec {
