@@ -168,6 +168,7 @@ impl Stage4AttentionPlan {
             staged_key_bytes: 0,
             values_in_key: false,
             makes: GRADIENTS_MADE,
+            split_grads: false,
         }
     }
 
@@ -1041,6 +1042,7 @@ mod tests {
             staged_key_bytes: 0,
             values_in_key: false,
             makes: GRADIENTS_MADE,
+            split_grads: false,
         };
         rime_ptx::codegen::attention::derive_attention_plan(req, facts).unwrap().kv_splits
     }
