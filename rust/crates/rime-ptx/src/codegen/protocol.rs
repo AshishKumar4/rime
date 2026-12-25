@@ -88,6 +88,8 @@ pub struct Audited {
     pub starts: BufferStarts,
     /// The clusters it ran, what its time goes by: none where an earlier audit of the same kernel stands for it.
     pub clusters: usize,
+    /// The turns of loops its warps took at once, which it ran no statement of (`machine::alike`).
+    pub alike_turns: u64,
 }
 
 /// Runs `kernel` on launches of `abi`. The error is the first undefined or unsynchronized step.
@@ -123,7 +125,8 @@ pub fn audit_protocol(
     audit.looks = audit.looked_at();
     let audited = audit.sweep().and_then(|defects| {
         let starts = audit.starts()?;
-        Ok(Audited { defects, starts, clusters: audit.clusters + audit.moved_clusters.get() })
+        let (clusters, alike_turns) = (audit.clusters + audit.moved_clusters.get(), audit.coverage.alike_turns);
+        Ok(Audited { defects, starts, clusters, alike_turns })
     });
     audited.map_err(|why| format!("kernel {}: {why}", kernel.name))
 }
@@ -1257,7 +1260,8 @@ impl Audit<'_> {
             let free = self.free[i];
             let tiles = free.size(Extent::Tiles(SHORT_RUNS[1])).div_ceil(free.stated_tile().unwrap_or(1));
             if ctas > 1 && more.trip <= few.trip && (!waits_more || ctas < tiles) {
-                let scale = if free.stated_tile().is_some() || self.steers(free.at) { 1 } else { 64 };
+                // A tile only a multiple states may be many of it, as a guessed one may be many elements.
+                let scale = if free.tile.is_some() || self.steers(free.at) { 1 } else { 64 };
                 self.run_long(i, TILES_PER_CTA * ctas * scale)?;
             }
             if more.phases < REPEATED_PHASES && (more.phases != few.phases || more.trip > few.trip) {
@@ -1280,7 +1284,10 @@ impl Audit<'_> {
             }
         }
         for tiles in LONG_RUNS {
-            if self.missed().is_some() {
+            // A synchronizing instruction no launch ran yet, or a ring none turned over, takes these runs along every
+            // looped dimension: the windows above give a grouped kernel's uniform offsets no rows, and a guessed tile
+            // may give its tiles a step or two in the runs before.
+            if self.missed().is_some() || !self.coverage.pipelines.turned_over() {
                 growing = looped.iter().map(|&i| (i, 0)).collect();
             }
             let mut still = Vec::new();
@@ -1500,14 +1507,20 @@ impl Audit<'_> {
     fn looked_at(&self) -> Vec<bool> {
         let scratch_base = self.abi.arg_specs.len() + self.abi.ret_specs.len();
         let mut looks = vec![false; scratch_base + self.abi.scratch_specs.len()];
-        for (param, role) in self.kernel.params.iter().zip(&self.abi.param_roles) {
-            let buffer = match *role {
-                FormalParamRole::DeviceArg(arg) => usize::from(arg),
-                FormalParamRole::DeviceRet(ret) => self.storage(ret.into()),
-                FormalParamRole::Scratch(s) => scratch_base + usize::from(s),
-                _ => continue,
-            };
-            looks[buffer] |= self.program.looks_at(&param.name);
+        let buffers: Vec<(&str, usize)> = (self.kernel.params.iter().zip(&self.abi.param_roles))
+            .filter_map(|(param, role)| {
+                let buffer = match *role {
+                    FormalParamRole::DeviceArg(arg) => usize::from(arg),
+                    FormalParamRole::DeviceRet(ret) => self.storage(ret.into()),
+                    FormalParamRole::Scratch(s) => scratch_base + usize::from(s),
+                    _ => return None,
+                };
+                Some((param.name.as_str(), buffer))
+            })
+            .collect();
+        let names: Vec<&str> = buffers.iter().map(|(name, _)| *name).collect();
+        for ((_, buffer), looked) in buffers.iter().zip(self.program.looks_at(&names)) {
+            looks[*buffer] |= looked;
         }
         looks
     }
@@ -1586,7 +1599,8 @@ impl Audit<'_> {
         }
         // What a buffer's start decides, it decides alike in every cluster but the first few and the last, which may
         // take part of a tile: those of a launch that ran every cluster along an axis, which showed its results whole.
-        // Clusters that share scratch all run, as some read what others write.
+        // Clusters that may share scratch all run, as some may read what others write; where the audit tracked their
+        // scratch, it showed that none reads or writes what another wrote, and so the few run alone.
         let (grid, cluster) = (plan.launch.grid, plan.launch.cluster);
         let sampled = |origin: &[u32; 3]| {
             (0..3).all(|axis| {
@@ -1594,7 +1608,8 @@ impl Audit<'_> {
                 nth + 1 < CLUSTERS_PER_AXIS || nth + 1 == count
             })
         };
-        if self.abi.scratch_specs.is_empty() && !plan.origins.iter().all(sampled) {
+        let apart = self.abi.scratch_specs.is_empty() || plan.launch.track_scratch_races;
+        if apart && !plan.origins.iter().all(sampled) {
             plan.origins.retain(sampled);
             plan.owes.clear();
         }
@@ -2802,6 +2817,115 @@ mod tests {
         assert_eq!(staged(128, "@!%p0 cvt.u32.u16 %r4, %h0; @!%p0 add.u32 %r4, %r4, 1; @!%p0 cvt.u16.u32 %h0, %r4;"), 0);
     }
 
+    /// The turns of a loop that do what the turn before did, at places moved by as much, are taken at once, whether it
+    /// tests for its end at its last statement or leaves from before it, and whether it stores, by the CTAs of a grid
+    /// that follow one another's turns too; a load or store past its buffer's end in the last of them is refused all the
+    /// same.
+    #[test]
+    fn the_alike_turns_of_a_loop_are_taken_at_once_and_its_last_turn_still_checked() {
+        let turns = 512u64;
+        // Each thread sums its column of `turns` rows, in a loop that tests for its end last.
+        let last = format!(
+            "mov.u32 %r1, 0;
+             L_TURN:
+             mad.lo.u32 %r2, %r1, 128, %r0;
+             mul.wide.u32 %rd2, %r2, 4;
+             add.u64 %rd3, %rd0, %rd2;
+             ld.global.f32 %f1, [%rd3];
+             add.f32 %f0, %f0, %f1;
+             add.u32 %r1, %r1, 1;
+             setp.lt.u32 %p0, %r1, {turns};
+             @%p0 bra L_TURN;
+             mul.wide.u32 %rd4, %r0, 4;
+             add.u64 %rd5, %rd1, %rd4;
+             st.global.f32 [%rd5], %f0;"
+        );
+        // Or in one that tests first and branches back unguarded, and then adds the sum of the other half-warp.
+        let first = format!(
+            "mov.u32 %r1, 0;
+             L_TURN:
+             setp.eq.u32 %p0, %r1, {turns};
+             @%p0 bra L_DONE;
+             mad.lo.u32 %r2, %r1, 128, %r0;
+             mul.wide.u32 %rd2, %r2, 4;
+             add.u64 %rd3, %rd0, %rd2;
+             ld.global.f32 %f1, [%rd3];
+             add.f32 %f0, %f0, %f1;
+             add.u32 %r1, %r1, 1;
+             bra L_TURN;
+             L_DONE:
+             mov.b32 %r5, %f0;
+             shfl.sync.bfly.b32 %r6, %r5, 16, 31, 0xffffffff;
+             mov.b32 %f2, %r6;
+             add.f32 %f0, %f0, %f2;
+             mul.wide.u32 %rd4, %r0, 4;
+             add.u64 %rd5, %rd1, %rd4;
+             st.global.f32 [%rd5], %f0;"
+        );
+        // Each thread copies its column, a row each turn: the result is written whole only if every turn's store is.
+        let copy = format!(
+            "mov.u32 %r1, 0;
+             L_TURN:
+             mad.lo.u32 %r2, %r1, 128, %r0;
+             mul.wide.u32 %rd2, %r2, 4;
+             add.u64 %rd3, %rd0, %rd2;
+             add.u64 %rd4, %rd1, %rd2;
+             ld.global.f32 %f1, [%rd3];
+             st.global.f32 [%rd4], %f1;
+             add.u32 %r1, %r1, 1;
+             setp.lt.u32 %p0, %r1, {turns};
+             @%p0 bra L_TURN;"
+        );
+        // Each CTA of a grid copies its block of columns: the result is written whole only if what each follower stores
+        // in the turns taken at once is marked where it stores it.
+        let ctas = 16u32;
+        let grid = format!(
+            "mov.u32 %r1, 0;
+             mov.u32 %r7, %ctaid.x;
+             mad.lo.u32 %r8, %r7, 128, %r0;
+             L_TURN:
+             mad.lo.u32 %r2, %r1, {width}, %r8;
+             mul.wide.u32 %rd2, %r2, 4;
+             add.u64 %rd3, %rd0, %rd2;
+             add.u64 %rd4, %rd1, %rd2;
+             ld.global.f32 %f1, [%rd3];
+             st.global.f32 [%rd4], %f1;
+             add.u32 %r1, %r1, 1;
+             setp.lt.u32 %p0, %r1, {turns};
+             @%p0 bra L_TURN;",
+            width = 128 * ctas
+        );
+        let audit = |(rows, written, ctas): (u64, u64, u32), body: &str| {
+            let floats = |count: u64| FormalBufferSpec {
+                dtype_mask: dtype_bit(BufferDType::F32),
+                rank: Some(1),
+                dims: [DimConstraint::Fixed(count), DimConstraint::AnyPos, DimConstraint::AnyPos, DimConstraint::AnyPos, DimConstraint::AnyPos],
+                same_dtype_as_arg: None,
+            };
+            let mut abi = row_of_floats(ctas);
+            let columns = 128 * u64::from(ctas);
+            (abi.arg_specs, abi.ret_specs) = (vec![floats(columns * rows)], vec![floats(columns * written)]);
+            let body = format!(
+                "ld.param.u64 %rd0, [in];
+                 ld.param.u64 %rd1, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.f32 %f0, 0f00000000;
+                 {body}
+                 ret;"
+            );
+            audit_of(TargetSm::Sm90a, &[("in", PtxType::U64), ("out", PtxType::U64)], &abi, body)
+        };
+        // Two rows short puts the first place past the end inside the turns taken at once, whichever turn ends them.
+        for (body, written, ctas) in [(&last, 1, 1), (&first, 1, 1), (&copy, turns, 1), (&grid, turns, ctas)] {
+            let audited = audit((turns, written, ctas), body).expect("a kernel that reads its rows and writes its result");
+            assert!(audited.alike_turns >= 4 * (turns - 8), "{} turns taken at once", audited.alike_turns);
+            assert!(audit((turns - 2, written, ctas), body).is_err());
+        }
+        for (body, ctas) in [(&copy, 1), (&grid, ctas)] {
+            assert!(audit((turns, turns - 2, ctas), body).is_err());
+        }
+    }
+
     /// A buffer has to start at a multiple of what a kernel moves at once, unless the kernel looks at its address first
     /// and asks for as much.
     #[test]
@@ -2844,6 +2968,46 @@ mod tests {
         // Where it only looks at one, an odd place of that one hides what the other needs.
         assert_eq!(starts(&reads, 15), (4, 16));
         assert_eq!(starts(&writes, 15), (16, 4));
+        // What it looks at holds the address on one path to there, though it holds no address on another, never taken.
+        let either = format!(
+            "setp.eq.u32 %p3, %r0, 1000;
+             @%p3 bra L_NUMBER;
+             mov.u64 %rd5, %rd0;
+             bra L_EITHER;
+             L_NUMBER: cvt.u64.u32 %rd5, %r0;
+             L_EITHER: {}",
+            look("%rd5")
+        );
+        assert_eq!(starts(&either, 15), (4, 16));
+    }
+
+    /// A kernel that reaches its elements by a product added to a buffer's address goes some way from that address, as
+    /// by a sum, and needs no launch run again with its buffers started elsewhere; so does one that looks at a register
+    /// only once it holds an address no longer.
+    #[test]
+    fn a_kernel_that_only_goes_some_way_from_addresses_does_not_look_at_them() {
+        let audit = |reach: &str, after: &str| {
+            let body = format!(
+                "ld.param.u64 %rd0, [in];
+                 ld.param.u64 %rd1, [out];
+                 mov.u32 %r0, %tid.x;
+                 setp.ge.u32 %p1, %r0, 32;
+                 @%p1 bra L_END;
+                 cvt.u64.u32 %rd2, %r0;
+                 {reach}
+                 ld.global.v4.f32 {{%f0, %f1, %f2, %f3}}, [%rd3];
+                 st.global.v4.f32 [%rd4], {{%f0, %f1, %f2, %f3}};
+                 {after}
+                 L_END: ret;"
+            );
+            let audited = audited(TargetSm::Sm90a, 1, body).expect("a kernel without defects");
+            (audited.starts.args[0], audited.starts.rets[0], audited.clusters)
+        };
+        let sums = "mul.lo.u64 %rd2, %rd2, 16; add.u64 %rd3, %rd0, %rd2; add.u64 %rd4, %rd1, %rd2;";
+        let summed = audit(sums, "");
+        assert_eq!((summed.0, summed.1), (16, 16));
+        assert_eq!(audit("mad.lo.u64 %rd3, %rd2, 16, %rd0; mad.lo.u64 %rd4, %rd2, 16, %rd1;", ""), summed);
+        assert_eq!(audit(sums, "cvt.u64.u32 %rd3, %r0; cvt.u32.u64 %r2, %rd3;"), summed);
     }
 
     /// What TMA reads starts where its tensor map needs it to.
@@ -2913,6 +3077,54 @@ mod tests {
         assert_eq!(starts("setp.eq.u32 %p1, %r1, 0;"), needs(4));
         assert_eq!(starts("setp.le.u32 %p1, %r1, 512;"), needs(16));
         assert_eq!(starts("setp.gt.u32 %p1, %r1, 512;"), needs(16));
+    }
+
+    /// The CTAs of a grid that each write scratch of their own, which the audit showed none reads or writes another's
+    /// of, run again at a moved start of what they look at only where they may differ: the first few and the last.
+    #[test]
+    fn ctas_shown_apart_in_scratch_run_again_at_moved_starts_only_where_they_differ() {
+        use crate::codegen::abi::ScratchFactor;
+        let ctas = 32u32;
+        let mut abi = row_of_floats(ctas);
+        abi.scratch_specs = vec![FormalScratchSpec {
+            min_align: 16,
+            size_factors: [ScratchFactor::GridDim(0), ScratchFactor::Fixed(512), ScratchFactor::One, ScratchFactor::One],
+            needs_initialized: false,
+            writes_output: true,
+        }];
+        abi.param_roles =
+            vec![FormalParamRole::DeviceArg(0), FormalParamRole::Scratch(0), FormalParamRole::DeviceRet(0)];
+        abi.scalar_rules = vec![ScalarParamRule::Any; 3];
+        // Each thread moves four floats, as a vector where its input starts at a multiple of 16 bytes.
+        let body = "
+            ld.param.u64 %rd0, [in];
+            ld.param.u64 %rd1, [scratch];
+            ld.param.u64 %rd2, [out];
+            mov.u32 %r0, %tid.x;
+            setp.ge.u32 %p0, %r0, 32;
+            @%p0 bra L_DONE;
+            mov.u32 %r1, %ctaid.x;
+            mul.lo.u32 %r1, %r1, 32;
+            add.u32 %r1, %r1, %r0;
+            mul.wide.u32 %rd3, %r1, 16;
+            add.u64 %rd0, %rd0, %rd3;
+            add.u64 %rd1, %rd1, %rd3;
+            add.u64 %rd2, %rd2, %rd3;
+            cvt.u32.u64 %r3, %rd0;
+            and.b32 %r3, %r3, 15;
+            setp.eq.u32 %p1, %r3, 0;
+            @%p1 ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
+            @!%p1 ld.global.f32 %f0, [%rd0];
+            @!%p1 ld.global.f32 %f1, [%rd0+4];
+            @!%p1 ld.global.f32 %f2, [%rd0+8];
+            @!%p1 ld.global.f32 %f3, [%rd0+12];
+            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
+            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
+            L_DONE: ret;";
+        let params = [("in", PtxType::U64), ("scratch", PtxType::U64), ("out", PtxType::U64)];
+        let audited = audit_of(TargetSm::Sm90a, &params, &abi, body.into()).expect("scratch of each CTA's own");
+        assert_eq!(audited.starts, BufferStarts { args: vec![4], rets: vec![16], scratches: vec![16] });
+        assert!(audited.clusters < 2 * ctas as usize, "{} clusters run, of a grid of {ctas}", audited.clusters);
     }
 
     #[test]

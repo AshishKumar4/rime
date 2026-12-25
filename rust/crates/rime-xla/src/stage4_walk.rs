@@ -3,11 +3,12 @@
 //! (`rime.selective_scan`, `rime.selective_scan_bwd`), each its launches through its scratch
 //! (`rime_ptx::codegen::recurrence::walk`), `#![forbid(unsafe_code)]`.
 //!
-//! `rime.diagonal_scan` takes `x [B, T, C]`, `g [B, T, C]`, `state [B, C]` fp32 and, where a call packs
-//! documents, `starts [B, T]` S32, and returns `y [B, T, C]` in `x`'s dtype and `final [B, C]` fp32.
-//! `rime.diagonal_scan_bwd` takes those operands, `dy [B, T, C]` in `x`'s dtype and `dfinal [B, C]` fp32, and
-//! returns `dx [B, T, C]` in `x`'s dtype, `dg [B, T, C]` in `g`'s and `dstate [B, C]` fp32. Whether the call
-//! packs documents is its operands' count; its one attribute, `uses_pdl`, is optional.
+//! `rime.diagonal_scan` takes `x [B, T, C]`, `g [B, T, C / G]` (a log decay a group of `G` adjacent channels),
+//! `state [B, C]` fp32 and, where a call packs documents, `starts [B, T]` S32, and returns `y [B, T, C]` in `x`'s
+//! dtype and `final [B, C]` fp32. `rime.diagonal_scan_bwd` takes those operands, `dy [B, T, C]` in `x`'s dtype and
+//! `dfinal [B, C]` fp32, and returns `dx [B, T, C]` in `x`'s dtype, `dg [B, T, C / G]` in `g`'s (each decay's
+//! gradient, its group's channels' shares summed) and `dstate [B, C]` fp32. Whether the call packs documents is
+//! its operands' count; its one attribute, `uses_pdl`, is optional.
 //!
 //! `rime.selective_scan` takes `x [B, T, C]`, `dt [B, T, C]`, `A [C, N]` fp32, `B` and `C [B, T, N]` (one dtype),
 //! `D [C]` fp32, `state [B, C, N]` fp32, `bias [C]` fp32 where its `biased` attribute states one (its step
@@ -393,7 +394,7 @@ mod tests {
                     tokens(Dtype::Bf16, channels),
                     row.clone(),
                 ],
-                results: vec![tokens(Dtype::Bf16, channels), tokens(Dtype::Bf16, channels), row],
+                results: vec![tokens(Dtype::Bf16, channels), tokens(Dtype::Bf16, channels / group), row],
                 ..forward.clone()
             };
             planned_and_compiled(&forward, &backward, rows, [3, 3]);

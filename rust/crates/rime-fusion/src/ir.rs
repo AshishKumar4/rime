@@ -57,6 +57,7 @@ impl Dtype {
             Self::F16 => Some(HookDtype::F16),
             Self::F8E4M3Fn => Some(HookDtype::F8E4M3),
             Self::F8E5M2 => Some(HookDtype::F8E5M2),
+            Self::F8E8M0Fnu => Some(HookDtype::F8E8M0),
             Self::Pred => Some(HookDtype::Pred),
             Self::U8 => Some(HookDtype::U8),
             Self::U32 => Some(HookDtype::U32),

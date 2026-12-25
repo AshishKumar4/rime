@@ -34,6 +34,12 @@ pub trait Backend: Send + Sync {
     }
     /// Makes `compiled` ready to run on as many devices as it is for.
     fn load(&self, compiled: Arc<Compiled>, devices: &[i64]) -> Result<Arc<dyn Loaded>, Error>;
+    /// The bytes of a device's memory (`place`: the device and which of its memories) from an address on (`span`: it and
+    /// how many), which another owns and lets go of by `release` once nothing here holds them; what is on the device's
+    /// `stream` of the other's, where there is one, writes them first. Their memory here, and the event over once it
+    /// holds them.
+    fn view(&self, place: (i64, Space), span: (u64, usize), release: Release, stream: Option<u64>)
+    -> Result<(Arc<dyn Memory>, Event), Error>;
 }
 
 /// `memory`'s bytes in memory of `device`'s `space`, read to the host once `after` is over and written again: how a
@@ -93,9 +99,16 @@ pub trait Memory: Send + Sync {
         Ok(Event::over(Ok(())))
     }
 
+    /// Where its bytes start in the addresses of its device's memory (the host's, for memory of the host), for a caller
+    /// that reaches them there itself, as a collective library or another framework does.
+    fn address(&self) -> u64;
+
     /// Itself, for the backend that made it.
     fn as_any(&self) -> &dyn std::any::Any;
 }
+
+/// What lets go of memory another owns, once nothing here holds it ([`Backend::view`]).
+pub type Release = Box<dyn FnOnce() + Send>;
 
 /// What takes the bytes a read gives it ([`Memory::read_then`]).
 pub type Then = Box<dyn FnOnce(&[u8]) + Send>;
@@ -293,6 +306,19 @@ impl Client {
     pub fn buffer(&self, device: i64, space: Space, shape: Shape, bytes: &[u8]) -> Result<Buffer, Error> {
         Buffer::holding(&self.backend, (device, space), shape, bytes)
     }
+
+    /// A tensor of `shape` in `device`'s memory `space` from `address` on, by rows, which another owns: see
+    /// [`Backend::view`].
+    pub fn view(
+        &self,
+        (device, space): (i64, Space),
+        shape: Shape,
+        address: u64,
+        (release, stream): (Release, Option<u64>),
+    ) -> Result<Buffer, Error> {
+        let (memory, ready) = self.backend.view((device, space), (address, shape.bytes()), release, stream)?;
+        Ok(Buffer::new(&self.backend, shape, (device, space), memory, ready))
+    }
 }
 
 /// A tensor on a device.
@@ -305,6 +331,9 @@ pub struct Buffer {
     /// `None` once it was deleted, or a program took it over, neither of which happens while someone reads this.
     memory: RwLock<Option<Arc<dyn Memory>>>,
     ready: Event,
+    /// Its memory, once for each reference to it that something outside holds: it lives as long as they do, whatever
+    /// becomes of the buffer, and no program takes it over meanwhile.
+    external: Mutex<Vec<Arc<dyn Memory>>>,
 }
 
 fn deleted() -> Error {
@@ -319,7 +348,8 @@ impl Buffer {
         memory: Arc<dyn Memory>,
         ready: Event,
     ) -> Self {
-        Self { backend: Arc::clone(backend), shape, device, space, memory: RwLock::new(Some(memory)), ready }
+        let (memory, external) = (RwLock::new(Some(memory)), Mutex::new(Vec::new()));
+        Self { backend: Arc::clone(backend), shape, device, space, memory, ready, external }
     }
 
     fn holding(backend: &Arc<dyn Backend>, (device, space): (i64, Space), shape: Shape, bytes: &[u8]) -> Result<Self, Error> {
@@ -352,6 +382,32 @@ impl Buffer {
     /// Over when it holds its elements, and an error at once if it no longer does.
     pub fn ready(&self) -> Event {
         if self.is_deleted() { Event::over(Err(deleted())) } else { self.ready.clone() }
+    }
+
+    /// Where its elements start in its device's memory, for a caller that reaches them there itself.
+    pub fn address(&self) -> Result<u64, Error> {
+        let memory = self.memory.read().unwrap_or_else(PoisonError::into_inner);
+        Ok(memory.as_ref().ok_or_else(deleted)?.address())
+    }
+
+    /// Something outside holds a reference to its memory, which lives until it lets go of it
+    /// ([`Self::let_go`]).
+    pub fn hold(&self) -> Result<(), Error> {
+        let memory = self.memory.read().unwrap_or_else(PoisonError::into_inner);
+        let memory = Arc::clone(memory.as_ref().ok_or_else(deleted)?);
+        lock(&self.external).push(memory);
+        Ok(())
+    }
+
+    /// Something outside lets go of a reference it held ([`Self::hold`]).
+    pub fn let_go(&self) -> Result<(), Error> {
+        let held = lock(&self.external).pop();
+        held.map(drop).ok_or_else(|| Error::precondition("nothing outside holds a reference to the buffer"))
+    }
+
+    /// Whether something outside holds a reference to its memory.
+    fn is_held(&self) -> bool {
+        !lock(&self.external).is_empty()
     }
 
     /// Lets go of its elements, once nothing reads them.
@@ -509,6 +565,10 @@ impl Executable {
                 if same.len() > 1 {
                     let own = of(*nth).0;
                     return Err(Error::invalid(format!("argument {own} is taken over by a result and given twice")));
+                }
+                if args[*nth].is_held() {
+                    let own = of(*nth).0;
+                    return Err(Error::invalid(format!("argument {own} is taken over by a result while something outside holds its memory")));
                 }
                 let memory = args[*nth].memory.write().unwrap_or_else(PoisonError::into_inner);
                 let of = memory.clone();

@@ -2702,6 +2702,7 @@ class XlaCompositePlanDict(TypedDict):
     result_layouts: list[list[int]]
     output_aliases: list[tuple[int, int]]
     output_dims: list[list[list[list[int]] | None] | None] | None
+    splits: int | None
 
 def codegen_plan_xla_composite(
     target_sm: str,
