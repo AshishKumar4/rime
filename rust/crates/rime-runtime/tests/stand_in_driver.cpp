@@ -10,6 +10,7 @@
 // last one added. Only a collective ever waits for something else: the other ranks. Whatever puts work on a
 // stream, or waits for one, runs what it can of all streams.
 #include <cuda.h>
+#include <sys/mman.h>
 
 #include <algorithm>
 #include <chrono>
@@ -505,6 +506,42 @@ CUresult CUDAAPI cuDeviceTotalMem(size_t* bytes, CUdevice) {
     *bytes = size_t{180} << 30;
     return CUDA_SUCCESS;
 }
+// Virtual memory as the host's own: a reservation is addresses no page backs, and a mapping backs some with zeros.
+CUresult CUDAAPI cuMemGetAllocationGranularity(size_t* granularity, const CUmemAllocationProp*,
+                                               CUmemAllocationGranularity_flags) {
+    *granularity = size_t{2} << 20;
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuMemAddressReserve(CUdeviceptr* base, size_t bytes, size_t, CUdeviceptr, unsigned long long) {
+    void* at = mmap(nullptr, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (at == MAP_FAILED) return CUDA_ERROR_OUT_OF_MEMORY;
+    *base = reinterpret_cast<CUdeviceptr>(at);
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuMemAddressFree(CUdeviceptr base, size_t bytes) {
+    return munmap(reinterpret_cast<void*>(base), bytes) == 0 ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
+}
+CUresult CUDAAPI cuMemCreate(CUmemGenericAllocationHandle* handle, size_t bytes, const CUmemAllocationProp*,
+                             unsigned long long) {
+    if (!current) return CUDA_ERROR_INVALID_CONTEXT;
+    *handle = reinterpret_cast<uintptr_t>(new size_t(bytes));
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuMemRelease(CUmemGenericAllocationHandle handle) {
+    delete reinterpret_cast<size_t*>(handle);
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuMemMap(CUdeviceptr at, size_t bytes, size_t, CUmemGenericAllocationHandle, unsigned long long) {
+    void* mapped = mmap(reinterpret_cast<void*>(at), bytes, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS,
+                        -1, 0);
+    return mapped == MAP_FAILED ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuMemUnmap(CUdeviceptr at, size_t bytes) {
+    void* reserved = mmap(reinterpret_cast<void*>(at), bytes, PROT_NONE,
+                          MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    return reserved == MAP_FAILED ? CUDA_ERROR_INVALID_VALUE : CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuMemSetAccess(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t) { return CUDA_SUCCESS; }
 CUresult CUDAAPI cuMemGetInfo(size_t* available, size_t* total) {
     if (!current) return CUDA_ERROR_INVALID_CONTEXT;
     // All of it, which a device opened has free.
@@ -596,6 +633,8 @@ CUresult CUDAAPI cuMemPoolDestroy(CUmemoryPool pool) {
     return CUDA_SUCCESS;
 }
 CUresult CUDAAPI cuMemPoolSetAttribute(CUmemoryPool, CUmemPool_attribute, void*) { return CUDA_SUCCESS; }
+// What a pool keeps of what was let go of goes back to the host's allocator at once here.
+CUresult CUDAAPI cuMemPoolTrimTo(CUmemoryPool, size_t) { return CUDA_SUCCESS; }
 CUresult CUDAAPI cuMemAllocFromPoolAsync(CUdeviceptr* out, size_t bytes, CUmemoryPool, CUstream stream) {
     Guard guard(lock);
     CUresult allocated = allocate(out, bytes);
