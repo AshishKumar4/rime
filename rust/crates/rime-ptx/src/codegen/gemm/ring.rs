@@ -25,7 +25,8 @@ use crate::codegen::gemm::epilogue::{
     emit_apply_gated_input_scales_f32, emit_epilogue_load_f32,
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill,
     emit_load_epilogue_scales, emit_planar_snake_coords, emit_slot_release,
-    emit_stage_block_scales_to_smem, StageLayout, emit_stage_rowmajor_tile_to_smem, emit_step_scale_column,
+    emit_cache_gathered_rows, emit_stage_block_scales_to_smem, emit_stage_cached_gathered_rows,
+    emit_step_scale_column,
     emit_step_scale_row, emit_tgmm_smem_mask_k_bounds, emit_thread_block_quantize_store, emit_tma_kn_b_atoms,
     emit_tmem_barrier, epilogue_side_elem_bytes, step_scale_registers, step_scale_row, tcgen05_sfb_panel_chunks,
 };
@@ -43,7 +44,9 @@ use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmLaunchPlan, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
     block_scale_sf_slots, block_scale_smem_bytes_per_stage, tgmm_gathers,
 };
-use crate::codegen::gemm::staging::{Coords, SETTLE_THREADS, Staging, stage_atom_bytes, stage_lbo_sbo, staged_reads};
+use crate::codegen::gemm::staging::{
+    Coords, SETTLE_THREADS, Staging, at, stage_atom_bytes, stage_lbo_sbo, staged_reads,
+};
 use crate::codegen::ir::{
     KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType, SwizzleMode,
     core_matrix_lbo_sbo, emit_tcgen05_local_row_map, encode_tcgen05_idesc, encode_tcgen05_idesc_major,
@@ -52,7 +55,7 @@ use crate::codegen::ir::{
 };
 use crate::codegen::legalize::NvidiaIsaFamily;
 use crate::codegen::sync_check::{
-    CONSUMERS, Consumed, OwnedArrival, OwnedShared, OwnedTurns, Ring, RingSkeleton, WsRole, WsSide,
+    AUX_STAGERS, CONSUMERS, Consumed, OwnedArrival, OwnedShared, OwnedTurns, Ring, RingSkeleton, WsRole, WsSide,
 };
 use crate::codegen::tma::{target_reduces_vectors, tma_atom_bytes, tma_atom_subtile_offset};
 
@@ -1585,6 +1588,14 @@ fn build_ws_tcgen05_kernel(
         }
     }
     let staging = staging;
+    // A copied A's tile rows, read from the gather table once a tile, lie past the staging's barriers: 4 bytes a row
+    // (`emit_cache_gathered_rows`), within the planned trailer, as at most 128 rows of a tcgen05 tile are.
+    let gathered_rows_off = (raw_bars_off + staging.bar_bytes()).next_multiple_of(16);
+    assert!(
+        !a_copied || gathered_rows_off + 4 * local_m <= plan.smem_bytes,
+        "a gathered A's {local_m} rows past {gathered_rows_off} bytes of shared memory, of {}",
+        plan.smem_bytes
+    );
     let has_loader = has_tma_producer || !staging.is_empty();
     let has_aux_stager = a_copied || !staging.is_empty() || is_block_scaled_in;
 
@@ -1885,6 +1896,23 @@ fn build_ws_tcgen05_kernel(
         }
     }
     body.push("L_AFTER_MBAR:".into());
+    if a_copied {
+        // Each stage's A tile zeroed once: a tile copies only its whole groups of eight rows, and the products read
+        // the groups past them, rows no output keeps, which then hold an earlier tile's rows or these zeros.
+        body.push("mov.b32 %r_pk0, 0;".into());
+        body.push("shl.b32 %r_off, %r_tid, 4;".into());
+        body.push("L_ZERO_A:".into());
+        body.push(format!("setp.ge.u32 %p_v, %r_off, {a_bytes};"));
+        body.push("@%p_v bra L_ZEROED_A;".into());
+        body.push("add.u32 %r_dst, %r_smem, %r_off;".into());
+        for s in 0..stages {
+            let at_stage = at("%r_dst", s * stage_stride);
+            body.push(format!("st.shared.v4.b32 {at_stage}, {{%r_pk0, %r_pk0, %r_pk0, %r_pk0}};"));
+        }
+        body.push(format!("add.u32 %r_off, %r_off, {};", 16 * plan.threads_per_block));
+        body.push("bra L_ZERO_A;".into());
+        body.push("L_ZEROED_A:".into());
+    }
     body.push("fence.proxy.async.shared::cta;".into());
     if cta_group == 2 {
         body.push("fence.mbarrier_init.release.cluster;".into());
@@ -2355,11 +2383,29 @@ fn build_ws_tcgen05_kernel(
         body.push("setp.eq.u32 %p_l0, %r_lane, 0;".into());
         body.push("sub.u32 %r_tid, %r_tid, 192;".into());
         body.push("shl.b32 %r_t16, %r_tid, 4;".into());
+        if a_copied {
+            // Its pieces copied whole where the operand and its rows start 16 bytes apart.
+            body.push(format!("add.u32 %r_gathered, %r_smem, {gathered_rows_off};"));
+            body.push("cvt.u32.u64 %r_tmp, %rd_a;".into());
+            body.push("or.b32 %r_tmp, %r_tmp, %r_kbytes;".into());
+            body.push("and.b32 %r_tmp, %r_tmp, 15;".into());
+            body.push("setp.eq.u32 %p_a_whole, %r_tmp, 0;".into());
+        }
         body.push("mov.u32 %r_gstep, 0;".into());
         body.push("mov.u32 %r_stage, 0;".into());
         body.push("mov.u32 %r_par, 0;".into());
         emit_role_init(&mut body);
         emit_role_begin(&mut body, "AUX", "L_REJOIN", true, false, true);
+        if a_copied {
+            emit_cache_gathered_rows(
+                &mut body,
+                (local_m, row_bytes),
+                AUX_STAGERS,
+                ("%r_arow", "%r_gend"),
+                ("%rd_gath", "%r_M_src"),
+                ("%r_gathered", "%r_a_bytes"),
+            );
+        }
 
         body.push("mov.u32 %r_kidx, %r_kstart;".into());
         body.push("L_AUX_K:".into());
@@ -2384,24 +2430,16 @@ fn build_ws_tcgen05_kernel(
         body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
         if a_copied {
             body.push(format!("mul.lo.u32 %r_koff, %r_kidx, {row_bytes};"));
-            emit_stage_rowmajor_tile_to_smem(
+            emit_stage_cached_gathered_rows(
                 &mut body,
                 req.dtype,
-                local_m,
-                plan.tile_k,
+                (local_m, plan.tile_k),
                 SETTLE_THREADS,
                 "%r_sbase",
-                0,
                 "%rd_a",
-                "%r_kbytes",
-                "%r_koff",
-                TileRowSource::Gathered {
-                    base_row: "%r_arow",
-                    row_lim: "%r_gend",
-                    gather_ptr: "%rd_gath",
-                    m_src: "%r_M_src",
-                },
-                StageLayout::CoreMatrix,
+                ("%r_kbytes", "%r_koff"),
+                ("%r_gathered", "%r_a_bytes"),
+                "%p_a_whole",
                 "WSA",
             );
         }
@@ -2998,6 +3036,7 @@ fn build_ws_tcgen05_kernel(
                 "%p_acc", "%p_last_k", "%p_wrap", "%p_row_base", "%p_row_ok", "%p_m_ok",
                 "%p_col_ok", "%p_store", "%p_ps0", "%p_sig_zero", "%p_qpos", "%p_qfin", "%p_qgt8",
                 "%p_qinv", "%p_sfb_ok", "%p_kb_ok", "%p_v", "%p_r_in", "%p_k_in", "%p_clc_ok",
+                "%p_a_whole",
             ],
         ),
         PtxRegDecl::named(PtxType::U16, &["%uh0", "%rh0"]),
@@ -3033,7 +3072,7 @@ fn build_ws_tcgen05_kernel(
                 "%r_sf_ch", "%r_ch", "%r_ch_off", "%r_ps0", "%r_ps1",
                 "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5", "%r_ps6", "%r_qpeak", "%r_qabs", "%r_qbi",
                 "%r_qtmp", "%r_qib", "%r_qst", "%r_qblk", "%r_qnblks", "%r_st0", "%r_st1",
-                "%r_st2",
+                "%r_st2", "%r_gathered", "%r_a_bytes",
             ],
         ),
         PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
