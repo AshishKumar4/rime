@@ -1,6 +1,6 @@
 """Static type stubs for Rime (`_rime`), Dew's native Rust PyO3 compiler core."""
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, Literal, NotRequired, Protocol, TypedDict
 
 CANON_VERSION: int
@@ -903,6 +903,42 @@ class RegionBuilder:
     ) -> str: ...
     def region_count(self) -> int: ...
     def boundary_count(self) -> int: ...
+
+class StatedLeaf:
+    """A leaf its caller states a value as (`StatedWalk`'s `ask`): a node kind's tag and its payload."""
+
+    def __init__(self, kind: int, payload: bytes) -> None: ...
+
+class StatedNode:
+    """A node its caller states a value as: a node kind's tag, its payload and the values under it, each
+    `(value, at, entry)`; `interned`, the object's node in its context, made once a walk."""
+
+    def __init__(
+        self,
+        kind: int,
+        payload: bytes,
+        children: Sequence[tuple[object, str, object]],
+        *,
+        interned: bool = False,
+    ) -> None: ...
+
+class StatedWalk:
+    """The walk of a Python value into its canonical graph: Python's own scalars, containers and records
+    (`record_fields`), NumPy's arrays and dtypes; every other value `ask(value, at, entry)` states
+    (`StatedLeaf`, `StatedNode`, or None for a container of a subclass). `known` states the objects its keys
+    are the identities of; `refused` is the error a value with no form raises."""
+
+    def __init__(
+        self,
+        ask: Callable[[object, str, object], StatedLeaf | StatedNode | None],
+        record_fields: Callable[[type], Sequence[str] | None],
+        known: Mapping[int, object],
+        refused: type[BaseException],
+        *,
+        unordered: bool = False,
+    ) -> None: ...
+    def digest(self, value: object, at: str, entry: object) -> tuple[str, dict[str, int]]: ...
+    def config_key(self, domain: str, value: object, at: str, entry: object) -> str: ...
 
 def canonical_key(domain: str, value: object) -> str: ...
 def blake3_array_fingerprint(dtype: str, shape: Sequence[int], raw_bytes: bytes) -> str: ...
@@ -2440,6 +2476,13 @@ def codegen_emit_row_norm_ptx(
     uses_pdl: bool = False,
     threads_per_block: int = 0,
     row_width_hint: int = 2560,
+    out_dtype: str | None = None,
+    weight_dtype: str | None = None,
+    gate_dtype: str | None = None,
+    branch_dtype: str | None = None,
+    has_total: bool = False,
+    epilogue_hook: str | None = None,
+    hook: str | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_swiglu_ptx(
     target_sm: str,
@@ -2500,6 +2543,25 @@ def codegen_emit_mixed_sources_ptx(
     uses_pdl: bool = False,
     threads_per_block: int = 0,
     row_width_hint: int = 2560,
+    backward: bool = False,
+    last_partial: bool = False,
+    emit_stream: bool = False,
+) -> GeneratedKernelDict: ...
+def codegen_emit_gated_read_ptx(
+    target_sm: str,
+    io_dtype: str = "bf16",
+    ways: int = 4,
+    backward: bool = False,
+    run_cols: int = 0,
+    has_other: bool = False,
+    up_dtype: str | None = None,
+    out_dtype: str | None = None,
+    accurate: bool = False,
+    uses_pdl: bool = False,
+    threads_per_block: int = 0,
+    row_width_hint: int = 2048,
+    hook: str | None = None,
+    hook_outs: str | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_block_quantize_ptx(
     target_sm: str,

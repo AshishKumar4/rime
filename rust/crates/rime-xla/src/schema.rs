@@ -20,6 +20,7 @@ pub const COMPOSITE_MHC_COLLAPSED_NORM: &str = "rime.mhc_collapsed_norm";
 pub const COMPOSITE_MHC_STREAM_MIX: &str = "rime.mhc_stream_mix";
 pub const COMPOSITE_SINKHORN: &str = "rime.sinkhorn";
 pub const COMPOSITE_MIXED_SOURCES: &str = "rime.mixed_sources";
+pub const COMPOSITE_GATED_READ: &str = "rime.gated_read";
 pub const COMPOSITE_BLOCK_QUANTIZE: &str = "rime.block_quantize";
 pub const COMPOSITE_ROUTER: &str = "rime.router";
 pub const COMPOSITE_GATHER_ROW: &str = "rime.gather_row";
@@ -259,6 +260,8 @@ const ROW_NORM_ATTRS: &[AttrSpec] = &[
     opt_u32("weight_period", 1),
     opt_u32("inject_group_size", 1),
     opt_bool("has_stream_cotangent", false),
+    opt_bool("has_total", false),
+    opt_str_none("hook", &[]),
     opt_f64("eps", 1e-6),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
@@ -281,6 +284,7 @@ const ROW_NORM_BWD_ATTRS: &[AttrSpec] = &[
     opt_u32("weight_period", 1),
     opt_u32("inject_group_size", 1),
     opt_bool("has_stream_cotangent", false),
+    opt_str_none("epilogue_hook", &[]),
     opt_str_none("hook", &[]),
     opt_f64("eps", 1e-6),
     opt_bool("accurate", false),
@@ -339,10 +343,26 @@ const MIXED_SOURCES_ATTRS: &[AttrSpec] = &[
     req_str("kind", &["anchored", "mixture"]),
     req_u32("sources"),
     req_bool("scaled"),
+    opt_bool("backward", false),
+    opt_bool("last_partial", false),
+    opt_bool("emit_stream", false),
     opt_bool("has_known", false),
     opt_bool("has_valid", false),
     opt_bool("shifted", false),
     opt_f64("eps", 1e-6),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+    opt_u32("threads_per_block", 0),
+    opt_u32("row_width_hint", 0),
+];
+
+const GATED_READ_ATTRS: &[AttrSpec] = &[
+    req_u32("ways"),
+    req_bool("backward"),
+    opt_u32("run_cols", 0),
+    opt_bool("has_other", false),
+    opt_str_none("hook", &[]),
+    opt_str_none("hook_outs", &[]),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
     opt_u32("threads_per_block", 0),
@@ -899,6 +919,8 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("branch", "residual != none"),
             opt_slot("inject", "residual == injected"),
             opt_slot("gate", "gate_form != none"),
+            opt_slot("total", "has_total"),
+            opt_slot("hook_sides", "hook != none"),
         ],
         results: &[
             opt_slot("out", "epilogue != stats_only"),
@@ -919,9 +941,11 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             req_slot("stat0"),
             opt_slot("stat1", "kind == layernorm"),
             opt_slot("weight", "has_weight"),
+            opt_slot("bias", "has_bias && epilogue_hook != none"),
             opt_slot("gate", "gate_form != none"),
             opt_slot("d_stream", "has_stream_cotangent"),
             opt_slot("branch", "residual == injected"),
+            opt_slot("epilogue_hook_sides", "epilogue_hook != none"),
             opt_slot("hook_sides", "hook != none"),
         ],
         results: &[
@@ -1000,15 +1024,46 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         version: COMPOSITE_VERSION,
         attrs: MIXED_SOURCES_ATTRS,
         operands: &[
-            req_slot("sources"),
+            opt_slot("sources", "!last_partial || sources > 1"),
             req_slot("query"),
             req_slot("starts"),
             opt_slot("bias", "kind == anchored"),
             opt_slot("known", "has_known"),
             opt_slot("valid", "has_valid"),
-            opt_slot("state", "shifted"),
+            opt_slot("state", "shifted || last_partial"),
+            opt_slot("anchor", "last_partial"),
+            opt_slot("d_out", "backward"),
+            opt_slot("d_stream", "backward && emit_stream"),
         ],
-        results: &[req_slot("out")],
+        results: &[
+            opt_slot("out", "!backward"),
+            opt_slot("stream_out", "!backward && emit_stream"),
+            opt_slot("d_sources", "backward && (!last_partial || sources > 1)"),
+            opt_slot("d_query", "backward"),
+            opt_slot("d_starts", "backward"),
+            opt_slot("d_bias", "backward && kind == anchored"),
+            opt_slot("d_known", "backward && has_known"),
+            opt_slot("d_state", "backward && (shifted || last_partial)"),
+            opt_slot("d_anchor", "backward && last_partial"),
+        ],
+    },
+    CompositeSchema {
+        name: COMPOSITE_GATED_READ,
+        family: CompositeFamily::Rows,
+        version: COMPOSITE_VERSION,
+        attrs: GATED_READ_ATTRS,
+        operands: &[
+            req_slot("up"),
+            req_slot("streams"),
+            opt_slot("d_read", "backward"),
+            opt_slot("other", "backward && has_other"),
+            opt_slot("hook_sides", "backward && hook != none"),
+        ],
+        results: &[
+            req_slot("out_or_d_up"),
+            opt_slot("d_streams", "backward && hook == none"),
+            opt_slot("hook_outs", "backward && hook != none"),
+        ],
     },
     CompositeSchema {
         name: COMPOSITE_BLOCK_QUANTIZE,
