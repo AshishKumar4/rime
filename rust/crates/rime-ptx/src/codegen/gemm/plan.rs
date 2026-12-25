@@ -11,7 +11,7 @@ use crate::codegen::ir::{MmaDType, SwizzleMode, checked_align_up};
 use crate::codegen::legalize::{
     IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts, dtype_supported_on,
 };
-use rime_facts::work::split_parts;
+use rime_facts::work::{finished_parts, split_parts};
 use rime_schedule::plan::snake_band;
 
 /// Maximum ring stages auto-derived by the GEMM planner.
@@ -2025,6 +2025,16 @@ fn derive_plan_splits_and_ctas(
         tiles_n,
     );
     Ok((splits, active_ctas))
+}
+
+/// Whether the splits of `plan`, the dense product `req`'s FP32 sums without an epilogue, are faster than its depth
+/// whole where a launch of their own then finishes the sums (`finished_parts`), priced as `derive_plan_splits_and_ctas`
+/// prices them.
+pub(crate) fn finished_splits(req: GemmPlanRequest, plan: GemmLaunchPlan, facts: NvidiaTargetFacts) -> bool {
+    let outputs = u64::from(req.m.div_ceil(plan.tile_m)) * u64::from(req.n.div_ceil(plan.tile_n));
+    let steps = req.k.div_ceil(plan.tile_k);
+    let output_steps = output_steps(req.dtype, plan.tile_m, plan.tile_n, plan.tile_k);
+    finished_parts(outputs, steps, output_steps, facts.multiprocessors / plan.cluster_ctas) > 1
 }
 
 /// Whether a grouped `mma.sync` GEMM's copies run in a warpgroup of their own beside the one that multiplies: its

@@ -38,7 +38,7 @@ use crate::codegen::ir::PtxKernel;
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::machine::{
     AffineScope, AxisSizeBound, BoxShape, Buffer, Coverage, Launch, Machine, MapGeometry, ParamValue, Program,
-    Rounds, Run, ScratchSizeBound, ScratchTarget, Tally, Watch, Words, verify_affine_scratch_coverage,
+    Rounds, Run, ScratchSizeBound, ScratchTarget, Tally, Watch, Words, only_reduces_into, verify_affine_scratch_coverage,
 };
 pub use crate::codegen::machine::EmittedWork;
 use crate::codegen::semantics::Swizzle;
@@ -858,6 +858,29 @@ fn scratch_size_bound(abi: &FormalKernelAbi, spec: &FormalScratchSpec) -> Scratc
     ScratchSizeBound { base_bytes, axes }
 }
 
+/// Whether scratch `target` is an accumulator of zeros laid over the operands as a result is: initialized before the
+/// launch, which only reduces into it (`only_reduces_into`), its bytes growing with the operands' extents
+/// (`grows_with_operands`), so that the sweep's shapes bound it as they bound a result.
+fn accumulates(program: &Program<'_>, launch: &Launch, abi: &FormalKernelAbi, target: ScratchTarget) -> bool {
+    let spec = &abi.scratch_specs[target.scratch];
+    spec.needs_initialized && grows_with_operands(spec) && only_reduces_into(program, launch, target.buffer)
+}
+
+/// Whether a scratch's bytes grow with its launch's operands: each factor of its size an operand's extent (`ArgDim`) but
+/// for at most one fixed element width (a lane's widest access, 16 bytes), so that no launch outgrows a fixed size.
+fn grows_with_operands(spec: &FormalScratchSpec) -> bool {
+    let (mut extents, mut widths) = (0, 0);
+    for factor in spec.size_factors {
+        match factor {
+            ScratchFactor::One => {}
+            ScratchFactor::ArgDim { .. } => extents += 1,
+            ScratchFactor::Fixed(bytes) if bytes <= 16 => widths += 1,
+            _ => return false,
+        }
+    }
+    extents > 0 && widths <= 1
+}
+
 fn scratch_targets(abi: &FormalKernelAbi, scratch_base: usize, abi_wide: bool) -> Vec<ScratchTarget> {
     abi.scratch_specs
         .iter()
@@ -988,6 +1011,12 @@ pub fn verify_launch_scratch_coverage(
         }
         Ok(())
     } else {
+        // An accumulator of zeros takes no affine proof (`Audit::planned`).
+        let targets: Vec<ScratchTarget> =
+            targets.into_iter().filter(|target| !accumulates(&program, &launch, abi, *target)).collect();
+        if targets.is_empty() {
+            return Ok(());
+        }
         let aligns =
             verify_affine_scratch_coverage(&program, &launch, &targets, &AffineScope::Concrete)?;
         for target in &targets {
@@ -1835,17 +1864,21 @@ impl Audit<'_> {
                 if fixed_axes.contains(&false) || fixed_params.contains(&false)
         );
         // A sweep along an axis runs a sampled launch's clusters again: its scratch's affine proof is the sampled one's.
+        // An initialized scratch the launch only reduces into (`only_reduces_into`: a split product's sums) is an
+        // accumulator of zeros, checked as such a result is, its bounds and its races with other clusters (reductions
+        // commuting) on the clusters run.
         let run_affine = (!every || has_open_abi) && swept.is_none();
         for target in scratch_targets(abi, scratch_base, true) {
             if target.must_cover && every {
                 owes.push((OwedTarget::Scratch(target.scratch), target.buffer));
             }
-            if run_affine {
+            if run_affine && !accumulates(self.program, &launch, abi, target) {
                 affine_scratches.push(target);
             }
         }
+        let proved = |s: usize| affine_scratches.iter().any(|target: &ScratchTarget| target.scratch == s);
         launch.track_scratch_races =
-            !run_affine && abi.scratch_specs.iter().any(|s| s.writes_output);
+            abi.scratch_specs.iter().enumerate().any(|(s, spec)| spec.writes_output && !proved(s));
         let dims = |buffers: &[BufferContract]| -> Vec<Vec<u64>> {
             buffers.iter().map(|b| b.dims[..b.rank.into()].to_vec()).collect()
         };
@@ -3079,6 +3112,54 @@ mod tests {
         assert_eq!(starts("setp.gt.u32 %p1, %r1, 512;"), needs(16));
     }
 
+    /// A scratch of zeros a launch's clusters only add to (a split depth's sums) is an accumulator, checked as a result of
+    /// zeros is however open its launch: clusters adding to the same bytes do not race. One cluster reading bytes another
+    /// adds to does.
+    #[test]
+    fn clusters_adding_to_a_zeroed_scratch_do_not_race_and_one_reading_it_does() {
+        use crate::codegen::abi::ScratchFactor;
+        let mut abi = row_of_floats(2);
+        // A float for each of the operand's (`grows_with_operands`).
+        abi.scratch_specs = vec![FormalScratchSpec {
+            min_align: 16,
+            size_factors: [ScratchFactor::ArgDim { arg: 0, dim: 0 }, ScratchFactor::Fixed(4), ScratchFactor::One, ScratchFactor::One],
+            needs_initialized: true,
+            writes_output: true,
+        }];
+        abi.param_roles = vec![FormalParamRole::DeviceArg(0), FormalParamRole::Scratch(0), FormalParamRole::DeviceRet(0)];
+        abi.scalar_rules = vec![ScalarParamRule::Any; 3];
+        let mut open = abi.clone();
+        open.grid_rules[0] = GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: 128, mul: 1 };
+        let params = [("in", PtxType::U64), ("scratch", PtxType::U64), ("out", PtxType::U64)];
+        let body = |scratch: &str| {
+            format!(
+                "ld.param.u64 %rd0, [in];
+                 ld.param.u64 %rd1, [scratch];
+                 ld.param.u64 %rd2, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, %ctaid.x;
+                 mad.lo.u32 %r2, %r1, 128, %r0;
+                 mul.wide.u32 %rd3, %r2, 4;
+                 add.u64 %rd4, %rd0, %rd3;
+                 add.u64 %rd5, %rd2, %rd3;
+                 ld.global.f32 %f0, [%rd4];
+                 st.global.f32 [%rd5], %f0;
+                 setp.ne.u32 %p0, %r0, 0;
+                 @%p0 bra L_DONE;
+                 setp.eq.u32 %p1, %r1, 0;
+                 {scratch}
+                 L_DONE: ret;"
+            )
+        };
+        let added = body("red.global.add.f32 [%rd1], %f0;");
+        for abi in [&abi, &open] {
+            assert!(audit_of(TargetSm::Sm90a, &params, abi, added.clone()).is_ok());
+        }
+        let read = body("@%p1 red.global.add.f32 [%rd1], %f0;\n @!%p1 ld.global.f32 %f1, [%rd1];");
+        let raced = audit_of(TargetSm::Sm90a, &params, &abi, read).expect_err("a read of bytes another cluster adds to");
+        assert!(raced.contains("cross-cluster data race"), "{raced}");
+    }
+
     /// The CTAs of a grid that each write scratch of their own, which the audit showed none reads or writes another's
     /// of, run again at a moved start of what they look at only where they may differ: the first few and the last.
     #[test]
@@ -3767,6 +3848,13 @@ mod tests {
             audit_of(TargetSm::Sm90a, &params, &fixed_clamped256_abi, write_body_u64.into())
                 .is_err(),
             "fixed 65536 B scratch under clamped grid max=256 overruns at batch=129 and must fail"
+        );
+        // Reductions into it overrun the same: a fixed size bounds no accumulator past the sweep.
+        let reduce_body_u64 = write_body_u64
+            .replace("st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};", "red.global.add.f32 [%rd1], %f0;");
+        assert!(
+            audit_of(TargetSm::Sm90a, &params, &fixed_clamped256_abi, reduce_body_u64).is_err(),
+            "reductions into a fixed 65536 B scratch under clamped grid max=256 overrun at batch=129 and must fail"
         );
         let mut ceil256_clamped256_abi = fixed_clamped256_abi.clone();
         ceil256_clamped256_abi.scratch_specs[0] = FormalScratchSpec {
