@@ -483,7 +483,7 @@ inductive codegen.attention.plan.AttentionScheduleKind where
 | QsaBackward : codegen.attention.plan.AttentionScheduleKind
 
 /-- [rime_ptx::codegen::legalize::IsaLegalityError]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 141:0-163:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 247:0-269:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.legalize.IsaLegalityError where
@@ -588,7 +588,7 @@ structure codegen.attention.plan.AttentionPlanRequest where
   requested_splits : Std.U32
 
 /-- [rime_ptx::codegen::legalize::NvidiaIsaFamily]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 95:0-104:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 201:0-210:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.legalize.NvidiaIsaFamily where
@@ -659,8 +659,16 @@ structure codegen.attention.plan.PrefillResources where
   threads_per_block : Std.U32
   pv_k : Std.U32
 
+/-- [rime_ptx::codegen::legalize::RingTiming]
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 58:0-67:1
+    Visibility: public -/
+structure codegen.legalize.RingTiming where
+  copy_latency_cycles : Std.U32
+  copy_bytes_per_kcycle : Std.U32
+  macs_per_cycle_16 : Std.U32
+
 /-- [rime_ptx::codegen::legalize::NvidiaTargetFacts]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 22:0-48:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 24:0-53:1
     Visibility: public -/
 structure codegen.legalize.NvidiaTargetFacts where
   target_sm : rime_facts.TargetSm
@@ -681,6 +689,16 @@ structure codegen.legalize.NvidiaTargetFacts where
   supports_fp8 : Bool
   supports_fp4 : Bool
   supports_pingpong : Bool
+  ring : Option codegen.legalize.RingTiming
+
+/-- [rime_ptx::codegen::legalize::RingStep]
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 72:0-77:1
+    Visibility: public -/
+structure codegen.legalize.RingStep where
+  load_busy : Std.U32
+  load_done : Std.U32
+  mma_busy : Std.U32
+  mma_done : Std.U32
 
 /-- [rime_ptx::codegen::gemm::plan::GemmKernelKind]
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 24:0-32:1
@@ -865,7 +883,7 @@ structure codegen.ir.Tcgen05Shape where
   b_mn_major : Bool
 
 /-- [rime_ptx::codegen::legalize::IsaRequest]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 108:0-125:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 214:0-231:1
     Visibility: public -/
 structure codegen.legalize.IsaRequest where
   target_sm : rime_facts.TargetSm
@@ -886,7 +904,7 @@ structure codegen.legalize.IsaRequest where
   uses_pdl : Bool
 
 /-- [rime_ptx::codegen::legalize::LegalizedIsaPlan]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 129:0-137:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 235:0-243:1
     Visibility: public -/
 structure codegen.legalize.LegalizedIsaPlan where
   family : codegen.legalize.NvidiaIsaFamily

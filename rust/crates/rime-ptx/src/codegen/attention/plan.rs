@@ -2108,7 +2108,7 @@ fn pick_prefill_staged(
 
 /// The stages a prefill ring of tiles of `block_q` queries and `block_kv` keys takes on `facts`' part
 /// (`legalize::ring_stages`), found with `stages` (which only a Blackwell forward's lookahead reads); 0, which deepens
-/// nothing, where the part has no timing (`NvidiaTargetFacts::ring`) or a count outgrows its integers.
+/// nothing, where the part has no timing (`NvidiaTargetFacts::ring`) or a step outgrows its counts.
 fn prefill_ring_stages(
     req: AttentionPlanRequest,
     facts: NvidiaTargetFacts,
@@ -2120,9 +2120,7 @@ fn prefill_ring_stages(
     let Some(ring) = facts.ring else {
         return 0;
     };
-    let Some((bytes, macs, held_steps)) = prefill_step_work(req, facts.family, is_bwd, block_q, block_kv, stages) else {
-        return 0;
-    };
+    let (bytes, macs, held_steps) = prefill_step_work(req, facts.family, is_bwd, block_q, block_kv, stages);
     match ring.step(bytes, macs, req.dtype.element_bits(), held_steps) {
         Some(step) => ring_stages(step),
         None => 0,
@@ -2132,7 +2130,8 @@ fn prefill_ring_stages(
 /// What a step of a prefill ring does, as `(bytes loaded, multiply-adds, steps whose products hold its slot)`: a
 /// forward's loads a tile of keys (or of their codes) and of values (none where they lie in the keys) and multiplies
 /// both, its slot held through the products of `blackwell_prefill_lookahead` steps; a backward's loads a tile of queries
-/// and of their output's gradient and makes the products its gradients take. `None` where a count outgrows `u64`.
+/// and of their output's gradient and makes the products its gradients take. A count past `u64` stays at its largest,
+/// which no step of a ring takes (`RingTiming::step`).
 const fn prefill_step_work(
     req: AttentionPlanRequest,
     family: NvidiaIsaFamily,
@@ -2140,34 +2139,27 @@ const fn prefill_step_work(
     block_q: u32,
     block_kv: u32,
     stages: u32,
-) -> Option<(u64, u64, u32)> {
+) -> (u64, u64, u32) {
     let (hd, dv) = (req.head_dim as u64, req.value_dim as u64);
     let bits = req.dtype.element_bits() as u64;
-    let Some(pairs) = (block_q as u64).checked_mul(block_kv as u64) else {
-        return None;
-    };
-    // Each width is at most five `u32`s, and each row's bits 40 `u32`s' worth: `u64` holds them.
+    let pairs = (block_q as u64).saturating_mul(block_kv as u64);
     let (rows, row_bits, widths, held_steps) = if is_bwd {
-        let key_widths = if req.makes.key_grads { hd + dv } else { 0 };
+        let key_widths = if req.makes.key_grads { hd.saturating_add(dv) } else { 0 };
         let query_widths = if req.makes.query_grads { hd } else { 0 };
-        (block_q, (hd + dv) * bits, hd + dv + key_widths + query_widths, 1)
+        let widths = hd.saturating_add(dv).saturating_add(key_widths).saturating_add(query_widths);
+        (block_q, hd.saturating_add(dv).saturating_mul(bits), widths, 1)
     } else {
-        let key_bits = if req.staged_key_bytes > 0 { (req.staged_key_bytes as u64) * 8 } else { hd * bits };
-        let value_bits = if req.values_in_key { 0 } else { dv * bits };
+        let key_bits = if req.staged_key_bytes > 0 { (req.staged_key_bytes as u64).saturating_mul(8) } else { hd.saturating_mul(bits) };
+        let value_bits = if req.values_in_key { 0 } else { dv.saturating_mul(bits) };
         let held = if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
             blackwell_prefill_lookahead(blackwell_prefill_consumers(block_q), block_kv, req.value_dim, stages, 512)
         } else {
             1
         };
-        (block_kv, key_bits + value_bits, hd + dv, held)
+        (block_kv, key_bits.saturating_add(value_bits), hd.saturating_add(dv), held)
     };
-    let Some(bits_loaded) = (rows as u64).checked_mul(row_bits) else {
-        return None;
-    };
-    let Some(macs) = pairs.checked_mul(widths) else {
-        return None;
-    };
-    Some((div_ceil_u64(bits_loaded, 8), macs, held_steps))
+    let bits_loaded = (rows as u64).saturating_mul(row_bits);
+    (div_ceil_u64(bits_loaded, 8), pairs.saturating_mul(widths), held_steps)
 }
 
 /// The tile `(block_q, block_kv)` found with `stages` stages, with one more at a time while its ring takes more
