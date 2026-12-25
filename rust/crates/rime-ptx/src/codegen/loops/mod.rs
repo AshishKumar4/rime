@@ -45,8 +45,11 @@ use crate::codegen::tma::{BufferContract, BufferDType, target_reduces_vectors};
 
 /// Threads of a block for a loop of `steps`: whole warps, and eight at most. What is past the last step does nothing.
 const fn threads(steps: u64) -> u64 {
-    if steps > 224 { 256 } else { steps.next_multiple_of(32) }
+    if steps > BLOCK - 32 { BLOCK } else { steps.next_multiple_of(32) }
 }
+
+/// The most threads a block of a loops kernel has, and so a phase of [`Phases`].
+pub const BLOCK: u64 = 256;
 
 /// Inputs and outputs that a kernel can have together: its ABI counts its parameters in a byte.
 pub const MOST_BUFFERS: usize = u8::MAX as usize;
@@ -206,12 +209,15 @@ pub struct Fold {
     /// What each is of what two threads have folded of it, of [`Node::Held`] and [`Node::Beside`], or nothing. Where
     /// there is this, the threads of a warp share each step's fold.
     pub joined: Vec<usize>,
+    /// Dimensions each step goes over once its fold is over, whose counters follow the fold's: a store that names them
+    /// stores at each of their steps, as the threads that share the fold share those. None of the fold's turns does.
+    pub then: Vec<u64>,
 }
 
 impl Fold {
     /// One that a thread folds all of by itself.
     pub const fn alone(dims: Vec<u64>, inits: Vec<usize>, next: Vec<usize>) -> Self {
-        Self { dims, inits, next, joined: Vec::new() }
+        Self { dims, inits, next, joined: Vec::new(), then: Vec::new() }
     }
 }
 
@@ -330,11 +336,31 @@ pub const fn has_reduction(op: Binary, ty: Ty) -> bool {
     reduction(op, ty).is_some() || matches!(op, Binary::Multiply) && ty.bytes() >= 4
 }
 
+/// What counts a counter of a part: see [`Part::zone`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Zone {
+    Own,
+    Fold,
+    Then,
+}
+
 impl Part {
     /// The extent of each counter: those of its own dimensions, then those of its fold.
     fn extents(&self) -> Vec<u64> {
-        let fold = self.fold.iter().flat_map(|fold| &fold.dims);
+        let fold = self.fold.iter().flat_map(|fold| fold.dims.iter().chain(&fold.then));
         self.dims.iter().chain(fold).copied().collect()
+    }
+
+    /// Which of its kinds of counter counter `dim` is: its own steps', its fold's, or those after its fold.
+    fn zone(&self, dim: usize) -> Zone {
+        let folded = self.fold.as_ref().map_or(0, |fold| fold.dims.len());
+        if dim < self.dims.len() {
+            Zone::Own
+        } else if dim < self.dims.len() + folded {
+            Zone::Fold
+        } else {
+            Zone::Then
+        }
     }
 
     fn indices(&mut self) -> impl Iterator<Item = &mut Index> {
@@ -442,13 +468,16 @@ impl Part {
             if inits.iter().any(|init| needs[*init].fold) {
                 return malformed("a fold starts from what it works out itself");
             }
+            if inits.iter().chain(next).chain(joined).any(|node| needs[*node].then) {
+                return malformed("a fold turns with what comes after it");
+            }
         }
         let reached = self.reached(&used);
         if (0..self.nodes.len()).any(|nth| reached[nth] && matches!(self.nodes[nth], Node::Beside(_))) {
             return malformed("only the joining of two threads' shares of a fold takes another's");
         }
         // The fold is over when results are stored.
-        let inside_fold = self.turned_by(&|dim| dim >= self.dims.len());
+        let inside_fold = self.turned_by(&|dim| self.zone(dim) == Zone::Fold);
         if self.stores.iter().flat_map(ends).any(|node| inside_fold.get(node).is_none_or(|inside| *inside)) {
             return malformed("a part stores what is only known inside its fold");
         }
@@ -459,7 +488,8 @@ impl Part {
             if is_start(of) || types.get(*of) != Some(&buffer.ty) {
                 return malformed(format!("a part stores {of} as another type than output {output} has"));
             }
-            if !inside(at, &self.dims, buffer.count, self.nodes.len()) {
+            // What a store names of the fold's counters is refused above, and those after it go round as its own do.
+            if !inside(at, &extents, buffer.count, self.nodes.len()) {
                 return malformed(format!("a part stores {of} outside output {output}"));
             }
             if when.is_some_and(|when| types.get(when) != Some(&Ty::Pred)) {
@@ -503,13 +533,15 @@ impl Part {
         reached
     }
 
-    /// Whether `at` is another place in every step.
+    /// Whether `at` is another place in every step, and at each turn after its fold.
     fn is_apart(&self, at: &Index) -> bool {
-        let turned = self.turned_by(&|dim| dim < self.dims.len());
+        let stepping = |dim: usize| self.zone(dim) != Zone::Fold;
+        let turned = self.turned_by(&stepping);
+        let extents = self.extents();
         let mut moves = Vec::with_capacity(at.terms.len());
         for (atom, by) in &at.terms {
             match atom {
-                index::Atom::Dim(dim) if *dim < self.dims.len() => moves.push((by.unsigned_abs(), self.dims[*dim])),
+                index::Atom::Dim(dim) if stepping(*dim) => moves.push((by.unsigned_abs(), extents[*dim])),
                 index::Atom::Start(node, _) if turned.get(*node) == Some(&false) => {}
                 _ => return false,
             }
@@ -518,7 +550,8 @@ impl Part {
         moves.retain(|(_, extent)| *extent > 1);
         moves.sort_unstable();
         let mut reach = 0u128;
-        moves.len() == self.dims.iter().filter(|extent| **extent > 1).count()
+        let steps = (0..extents.len()).filter(|dim| stepping(*dim) && extents[*dim] > 1).count();
+        moves.len() == steps
             && moves.into_iter().all(|(by, extent)| {
                 let before = reach;
                 reach += u128::from(by) * u128::from(extent - 1);
@@ -528,14 +561,13 @@ impl Part {
 
     /// Takes away dimensions of one step, and makes one of neighbours that every index counts through as one.
     fn simplify(&mut self) {
-        let kept = self.dims.len();
         let old = self.extents();
         // Each of the old counters, by the new one it is, or a part of.
         let mut groups: Vec<Vec<usize>> = Vec::new();
         for (dim, extent) in old.iter().enumerate().filter(|(_, extent)| **extent > 1) {
             let own = groups.last().and_then(|group| group.last()).copied();
             let joins = own.is_some_and(|outer| {
-                (outer < kept) == (dim < kept) && self.indices().all(|at| at.is_one(outer, dim, *extent))
+                self.zone(outer) == self.zone(dim) && self.indices().all(|at| at.is_one(outer, dim, *extent))
             });
             match groups.last_mut() {
                 Some(group) if joins => group.push(dim),
@@ -548,11 +580,12 @@ impl Part {
             Some(new) => Index::dim(new),
             None => Index::default(),
         };
+        let zones: Vec<Zone> = groups.iter().map(|group| self.zone(group[0])).collect();
         self.indices().for_each(|at| *at = at.with_dims(&to, &extents));
-        let own = groups.iter().filter(|group| group[0] < kept).count();
-        self.dims = extents[..own].to_vec();
+        let of = |zone: Zone| -> Vec<u64> { zones.iter().zip(&extents).filter(|(at, _)| **at == zone).map(|(_, e)| *e).collect() };
+        self.dims = of(Zone::Own);
         if let Some(fold) = &mut self.fold {
-            fold.dims = extents[own..].to_vec();
+            (fold.dims, fold.then) = (of(Zone::Fold), of(Zone::Then));
         }
     }
 }
@@ -605,19 +638,7 @@ impl Loops {
 
 /// The kernel for `loops` on `target`.
 pub fn emit(loops: &Loops, target: TargetSm) -> Result<GeneratedKernel, EmitError<LoopsError>> {
-    for part in &loops.parts {
-        part.check(loops)?;
-    }
-    if let Some((output, input)) = loops.in_place.iter().find(|(output, input)| !loops.can_update(*output, *input)) {
-        let why = format!("output {output} cannot be the memory of input {input}");
-        return Err(LoopsError::Malformed(why).into());
-    }
-    let shared = |nth: usize, (output, input): &(usize, usize)| {
-        loops.in_place[..nth].iter().any(|(other, from)| other == output || from == input)
-    };
-    if loops.in_place.iter().enumerate().any(|(nth, pair)| shared(nth, pair)) {
-        return Err(LoopsError::Malformed("two outputs are one input's memory, or one is two inputs'".into()).into());
-    }
+    check(loops)?;
     if loops.inputs.len() + loops.outputs.len() > MOST_BUFFERS {
         return Err(LoopsError::TooLarge.into());
     }
@@ -627,9 +648,131 @@ pub fn emit(loops: &Loops, target: TargetSm) -> Result<GeneratedKernel, EmitErro
     let mut loops = loops.clone();
     loops.parts.iter_mut().for_each(Part::simplify);
     let facts = NvidiaTargetFacts::for_sm(target).map_err(LoopsError::Target)?;
-    let written = write::write(&loops, target_reduces_vectors(target))?;
+    let device = u64::from(facts.multiprocessors) * u64::from(facts.resident_threads);
+    let written = write::write(&loops, (target_reduces_vectors(target), device))?;
     let threads = threads(written.steps);
     let buffers = Buffers { inputs: &loops.inputs, outputs: &loops.outputs, in_place: &loops.in_place };
+    certified(Emitter::Loops, written, &buffers, (threads, 0), facts)
+}
+
+/// Whether each part of `loops` is as it says, and each output it updates in place can be the memory of its input, one
+/// of each.
+fn check(loops: &Loops) -> Result<(), LoopsError> {
+    for part in &loops.parts {
+        part.check(loops)?;
+    }
+    if let Some((output, input)) = loops.in_place.iter().find(|(output, input)| !loops.can_update(*output, *input)) {
+        return Err(LoopsError::Malformed(format!("output {output} cannot be the memory of input {input}")));
+    }
+    let shared = |nth: usize, (output, input): &(usize, usize)| {
+        loops.in_place[..nth].iter().any(|(other, from)| other == output || from == input)
+    };
+    if loops.in_place.iter().enumerate().any(|(nth, pair)| shared(nth, pair)) {
+        return Err(LoopsError::Malformed("two outputs are one input's memory, or one is two inputs'".into()));
+    }
+    Ok(())
+}
+
+/// Loops that run one after another in one block of threads, each phase once all before it is done: what an earlier
+/// phase stores, a later one may load (`bound`). A chain of small loops, each of which needs all of the one before it,
+/// as an expert router's counts and their sums are, is then one launch where it would be one each.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Phases {
+    pub phases: Vec<Loops>,
+    /// For each phase, each of its inputs that is the memory of an earlier phase's output: that phase and output. The
+    /// others are the kernel's inputs, in the order of the phases and theirs.
+    pub bound: Vec<Vec<Option<(usize, usize)>>>,
+}
+
+impl Phases {
+    /// What the kernel is given, and what it stores, each in the order of the phases and theirs.
+    pub fn buffers(&self) -> [Vec<Buffer>; 2] {
+        let given = self.phases.iter().zip(&self.bound).flat_map(|(loops, bound)| {
+            loops.inputs.iter().zip(bound).filter(|(_, bound)| bound.is_none()).map(|(input, _)| *input)
+        });
+        [given.collect(), self.phases.iter().flat_map(|loops| loops.outputs.iter().copied()).collect()]
+    }
+
+    /// Each output that a phase stores in the memory of an input it updates, by their places among the kernel's
+    /// [`buffers`](Self::buffers). What a phase updates is given to the kernel, and stored by no phase before it.
+    pub fn in_place(&self) -> Vec<(usize, usize)> {
+        let (mut stored, mut given, mut pairs) = (0, 0, Vec::new());
+        for (loops, bound) in self.phases.iter().zip(&self.bound) {
+            for (output, input) in &loops.in_place {
+                pairs.push((stored + output, given + bound[..*input].iter().filter(|bound| bound.is_none()).count()));
+            }
+            stored += loops.outputs.len();
+            given += bound.iter().filter(|bound| bound.is_none()).count();
+        }
+        pairs
+    }
+
+    /// The phase, and its own place, of the kernel's given input `given`.
+    pub fn given(&self, given: usize) -> Option<(usize, usize)> {
+        let mut places = self.bound.iter().enumerate().flat_map(|(phase, bound)| {
+            bound.iter().enumerate().filter(|(_, bound)| bound.is_none()).map(move |(input, _)| (phase, input))
+        });
+        places.nth(given)
+    }
+
+    /// The phase, and its own place, of the kernel's output `stored`.
+    pub fn stored(&self, stored: usize) -> Option<(usize, usize)> {
+        let mut places =
+            self.phases.iter().enumerate().flat_map(|(phase, loops)| (0..loops.outputs.len()).map(move |output| (phase, output)));
+        places.nth(stored)
+    }
+}
+
+impl Loops {
+    /// The steps that a launch of it takes, on a device that holds `device` threads at once: one each a block of
+    /// [`Phases`] has where there are no more than [`BLOCK`].
+    pub fn steps(&self, device: u64) -> Result<u64, LoopsError> {
+        let mut loops = self.clone();
+        loops.parts.iter_mut().for_each(Part::simplify);
+        write::steps(&loops, device)
+    }
+}
+
+/// The kernel for `phases` on `target`, of one block, whose threads take each phase's steps in turn.
+pub fn emit_phases(phases: &Phases, target: TargetSm) -> Result<GeneratedKernel, EmitError<LoopsError>> {
+    let malformed = |why: &str| Err(LoopsError::Malformed(why.into()).into());
+    if phases.phases.len() < 2 || phases.bound.len() != phases.phases.len() {
+        return malformed("phases are of more than one loops, each with what of its inputs is bound");
+    }
+    let mut simple = phases.clone();
+    for (nth, (loops, bound)) in simple.phases.iter_mut().zip(&phases.bound).enumerate() {
+        if loops.parts.is_empty() || loops.outputs.is_empty() {
+            return malformed("a phase stores something");
+        }
+        if bound.len() != loops.inputs.len() {
+            return malformed("each input of a phase is bound or not");
+        }
+        if loops.in_place.iter().any(|(_, input)| bound[*input].is_some()) {
+            return malformed("a phase updates in place only what the kernel is given");
+        }
+        for (input, bound) in loops.inputs.iter().zip(bound) {
+            let Some((phase, output)) = *bound else { continue };
+            let earlier = phases.phases[..nth].get(phase).and_then(|loops| loops.outputs.get(output));
+            if earlier != Some(input) {
+                return malformed("a bound input is an earlier phase's output of its type and size");
+            }
+        }
+        check(loops)?;
+        loops.parts.iter_mut().for_each(Part::simplify);
+    }
+    let [inputs, outputs] = simple.buffers();
+    if inputs.len() + outputs.len() > MOST_BUFFERS {
+        return Err(LoopsError::TooLarge.into());
+    }
+    let facts = NvidiaTargetFacts::for_sm(target).map_err(LoopsError::Target)?;
+    let device = u64::from(facts.multiprocessors) * u64::from(facts.resident_threads);
+    let written = write::write_phases(&simple, (target_reduces_vectors(target), device))?;
+    // One block, so that a barrier is all a phase waits at.
+    let threads = threads(written.steps);
+    if written.steps > threads {
+        return Err(LoopsError::TooLarge.into());
+    }
+    let buffers = Buffers { inputs: &inputs, outputs: &outputs, in_place: &simple.in_place() };
     certified(Emitter::Loops, written, &buffers, (threads, 0), facts)
 }
 

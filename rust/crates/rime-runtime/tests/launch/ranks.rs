@@ -55,7 +55,7 @@ fn ranks_reduce_other_arguments_each_time() {
             let given = rank.words(&[turn, 10 * own]);
             let sum = rank.words(&[0; 2]);
             rank.stream
-                .replay_with(&mut graph, &[&given, &sum])
+                .replay_with(&mut graph, &[&given, &sum], None)
                 .unwrap();
             assert_eq!(rank.read(&sum), [2 * turn, 10]);
         }

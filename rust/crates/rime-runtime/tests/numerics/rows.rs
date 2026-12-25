@@ -9,10 +9,13 @@ use rime_ptx::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index,
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::rows::{
-    CollapsedHookOut, GateActivation, GateForm, GatedReadSpec, MixedSourcesKind,
-    MixedSourcesOptions, MixedSourcesSpec, ResidualMode, RowNormEpilogue, RowNormKind,
-    RowNormOperands, RowNormSpec, emit_gated_read_ptx_with_facts,
-    emit_mixed_sources_ptx_with_options, emit_row_norm_bwd_ptx_with_operands,
+    BlockQuantFormat, BlockQuantizeOptions, BlockQuantizeSpec, CollapsedHookOut, CollapsedHooks,
+    GateActivation, GateForm, GatedReadSpec, MhcCollapsedNormSpec, MhcCollapsedOptions,
+    MixedSourcesKind, MixedSourcesOptions, MixedSourcesSpec, ResidualMode, RowMapOut, RowMapSpec,
+    RowNormEpilogue, RowNormKind, RowNormOperands, RowNormSpec,
+    emit_block_quantize_ptx_with_options, emit_gated_read_ptx_with_facts,
+    emit_mhc_collapsed_norm_ptx_with_options, emit_mixed_sources_ptx_with_options,
+    emit_row_map_ptx_with_facts, emit_row_norm_bwd_ptx_with_operands,
     emit_row_norm_fwd_ptx_with_operands,
 };
 use rime_runtime::cuda_core::{Context, DeviceAllocation, RawDeviceBuffer, sys};
@@ -473,11 +476,13 @@ fn mixed_sources_partial_stream_and_backward_match_truth() {
         backward: false,
         last_partial: true,
         emit_stream: true,
+        ..Default::default()
     };
     let bwd_opts = MixedSourcesOptions {
         backward: true,
         last_partial: true,
         emit_stream: true,
+        ..Default::default()
     };
 
     let d_src = upload_f32(&gpu, &mut stream, &[rows as u64, (exp_n * cols) as u64], &src_host);
@@ -957,4 +962,348 @@ fn gated_read_interleaved_forward_and_reverse_match_truth() {
     let slope1 = sig1 * (1.0f32 / (1.0 + 1.0f32.exp()));
     let want_c_dup0 = bf16_round(bf16_round(9.0 * 1.0) * slope1);
     assert_eq!(got_c_dup[0], want_c_dup0, "contiguous gated_read bwd d_up must match Dew VJP");
+}
+
+#[test]
+fn extended_mhc_row_map_block_quant_and_table_mixed_sources_match_truth() {
+    let (gpu, mut stream, target) = device();
+    let facts = NvidiaTargetFacts::for_sm(target).unwrap();
+
+    // 1. MhcCollapsedNorm BF16 streams + F32 weight + F32 output + epilogue hook.
+    let rows = 4usize;
+    let cols = 64usize;
+    let streams = 4usize;
+    let eps = 1e-5_f32;
+    let st_host: Vec<f32> = synth(rows * streams * cols, 51, 1.1).into_iter().map(bf16_round).collect();
+    let pre_host = vec![0.25f32; rows * streams];
+    let w_host = synth(cols, 52, 0.5);
+    let side_host = synth(rows * cols, 53, 0.3);
+    let d_st = upload(&gpu, &mut stream, &[rows as u64, (streams * cols) as u64], &st_host);
+    let d_pre = upload_f32(&gpu, &mut stream, &[rows as u64, streams as u64], &pre_host);
+    let d_w = upload_f32(&gpu, &mut stream, &[cols as u64], &w_host);
+    let d_side = upload_f32(&gpu, &mut stream, &[rows as u64, cols as u64], &side_host);
+    let ep_fwd = {
+        let mut b = Builder::new(1);
+        let x = b.lane(0).unwrap();
+        let s = b.side(HookDtype::F32, Index::ELEMENT).unwrap();
+        let y = b.binary(Binary::Add, x, s).unwrap();
+        b.output(y, HookDtype::F32).unwrap();
+        b.finish().unwrap()
+    };
+    let k_mhc = load(
+        &gpu,
+        &emit_mhc_collapsed_norm_ptx_with_options(
+            MhcCollapsedNormSpec {
+                target_sm: target,
+                io_dtype: ReductionIoDType::Bf16,
+                streams: streams as u32,
+                has_weight: true,
+                weight_offset: false,
+                after_cast: false,
+                backward: false,
+                has_read_cotangent: false,
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: 64,
+                row_width_hint: cols as u32,
+            },
+            MhcCollapsedOptions {
+                out_dtype: Some(ReductionIoDType::F32),
+                weight_dtype: Some(ReductionIoDType::F32),
+                weight_first: false,
+                inverse_rounded: false,
+            },
+            CollapsedHooks { formed: None, epilogue: Some(&ep_fwd), cotangent: None },
+            facts,
+        )
+        .unwrap(),
+    );
+    let mhc_y = gpu.zeros(&mut stream, BufferDType::F32, &[rows as u64, cols as u64]).unwrap();
+    let mhc_rd = gpu.zeros(&mut stream, BufferDType::Bf16, &[rows as u64, cols as u64]).unwrap();
+    let mhc_msq = gpu.zeros(&mut stream, BufferDType::F32, &[rows as u64]).unwrap();
+    stream
+        .run(
+            k_mhc
+                .launch(&[&d_st, &d_pre, &d_w, &d_side], &[&mhc_y, &mhc_rd, &mhc_msq], &[Scalar::F32(eps)])
+                .unwrap(),
+        )
+        .unwrap();
+    let mut want_mhc_y = vec![0.0f64; rows * cols];
+    for r in 0..rows {
+        let mut rd = vec![0.0f64; cols];
+        for c in 0..cols {
+            let mut acc = 0.0f64;
+            for s in 0..streams {
+                acc += f64::from(pre_host[r * streams + s]) * f64::from(st_host[(r * streams + s) * cols + c]);
+            }
+            // `collapse_by` rounds the collapsed stream to `io_dtype` (BF16) before normalizing.
+            rd[c] = f64::from(bf16_round(acc as f32));
+        }
+        let inv = (rd.iter().map(|v| v * v).sum::<f64>() / cols as f64 + f64::from(eps)).sqrt().recip();
+        for c in 0..cols {
+            want_mhc_y[r * cols + c] = rd[c] * inv * f64::from(w_host[c]) + f64::from(side_host[r * cols + c]);
+        }
+    }
+    assert_near("mhc_collapsed mixed+epilogue", &values(&mut stream, &mhc_y), &want_mhc_y, 1e-4);
+
+    // 2. rime.row_map (Parted + RowSums).
+    let rm_prog = {
+        let mut b = Builder::new(0);
+        let a = b.side(HookDtype::Bf16, Index { group: false, row: Axis::EACH, col: Axis::Part { at: 0, count: 2 } }).unwrap();
+        let c = b.side(HookDtype::Bf16, Index { group: false, row: Axis::EACH, col: Axis::Part { at: 1, count: 2 } }).unwrap();
+        let sg = b.unary(Unary::Sigmoid, a).unwrap();
+        let p = b.binary(Binary::Mul, sg, c).unwrap();
+        b.output(p, HookDtype::F32).unwrap();
+        b.output(p, HookDtype::F32).unwrap();
+        b.finish().unwrap()
+    };
+    let rm_outs = RowMapOut::parse_list(Some("row,rowsums:1"), &rm_prog).unwrap();
+    let k_rm = load(
+        &gpu,
+        &emit_row_map_ptx_with_facts(
+            RowMapSpec { target_sm: target, accurate: true, uses_pdl: false, threads_per_block: 64, row_width_hint: cols as u32 },
+            &rm_prog,
+            &rm_outs,
+            facts,
+        )
+        .unwrap(),
+    );
+    let rm_x_host: Vec<f32> = synth(rows * 2 * cols, 54, 1.2).into_iter().map(bf16_round).collect();
+    let d_rm_x = upload(&gpu, &mut stream, &[rows as u64, (2 * cols) as u64], &rm_x_host);
+    let rm_out = gpu.zeros(&mut stream, BufferDType::F32, &[rows as u64, cols as u64]).unwrap();
+    let rm_sum = gpu.zeros(&mut stream, BufferDType::F32, &[rows as u64, 1]).unwrap();
+    stream
+        .run(k_rm.launch(&[&d_rm_x, &d_rm_x], &[&rm_out, &rm_sum], &[]).unwrap())
+        .unwrap();
+    let mut want_rm_out = vec![0.0f64; rows * cols];
+    let mut want_rm_sum = vec![0.0f64; rows];
+    for r in 0..rows {
+        for c in 0..cols {
+            let av = f64::from(rm_x_host[(r * 2) * cols + c]);
+            let cv = f64::from(rm_x_host[(r * 2 + 1) * cols + c]);
+            let v = (1.0 / (1.0 + (-av).exp())) * cv;
+            want_rm_out[r * cols + c] = v;
+            want_rm_sum[r] += v;
+        }
+    }
+    assert_near("row_map row out", &values(&mut stream, &rm_out), &want_rm_out, 1e-4);
+    assert_near("row_map rowsums", &values(&mut stream, &rm_sum), &want_rm_sum, 1e-3);
+
+    // 3. BlockQuantize FP8 prologue (2-part transpose + kept_dtype), decoded_dtype,
+    //    and scale_group_blocks=4 (FP8-capable targets only: sm_89+).
+    if facts.supports_fp8 {
+        let q_rows = 32usize;
+        let q_cols = 128usize;
+        let bq_base = BlockQuantizeSpec {
+            target_sm: target,
+            io_dtype: ReductionIoDType::Bf16,
+            format: BlockQuantFormat::MxFp8,
+            transpose: false,
+            tiled_scales: false,
+            dual_orientation: false,
+            tiled_scales_col: false,
+            batched: false,
+            has_live: false,
+            rounded_to: None,
+            dynamic_tensor_scale: false,
+            fused_gated_swiglu: false,
+            keep_activation: false,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 128,
+        };
+        // 3a. decoded_dtype=F32 on normal values + subnormal-scale (stored==0, 2^-127) row!
+        let mut dec_in: Vec<f32> = synth(q_rows * q_cols, 55, 1.5).into_iter().map(bf16_round).collect();
+        // Put subnormal-scale values (`1e-38` -> stored E8M0 == 0!) in block 0 of row 0.
+        dec_in[..32].fill(0.0);
+        dec_in[0] = f32::from_bits(0x0080_0000); // 2^-126 -> scale 2^-127 (stored==0)
+        let d_dec_in = upload(&gpu, &mut stream, &[q_rows as u64, q_cols as u64], &dec_in);
+        let k_dec = load(
+            &gpu,
+            &emit_block_quantize_ptx_with_options(
+                bq_base,
+                BlockQuantizeOptions { decoded_dtype: Some(ReductionIoDType::F32), ..Default::default() },
+                facts,
+            )
+            .unwrap(),
+        );
+        let dec_out = gpu.zeros(&mut stream, BufferDType::F32, &[q_rows as u64, q_cols as u64]).unwrap();
+        stream.run(k_dec.launch(&[&d_dec_in], &[&dec_out], &[]).unwrap()).unwrap();
+        let got_dec = values(&mut stream, &dec_out);
+        assert!(
+            (got_dec[0] - f32::from_bits(0x0080_0000)).abs() <= 1e-40,
+            "decoded_dtype must preserve stored==0 subnormal-scale value (no FTZ flush), got {:e}",
+            got_dec[0]
+        );
+        // Normal block (row 1): decoded must stay within MXFP8 quantization tolerance (~10%).
+        for c in 0..q_cols {
+            let orig = dec_in[q_cols + c];
+            let got = got_dec[q_cols + c];
+            assert!(
+                (got - orig).abs() <= 0.15 * orig.abs().max(0.25),
+                "decoded_dtype normal col {c}: got={got} orig={orig}"
+            );
+        }
+
+        // 3b. scale_group_blocks=4 (128-element DeepGEMM power-of-2 scale replicated 4x).
+        let mut g4_in = vec![0.0f32; 2 * 128];
+        g4_in[0] = 2.0;      // block 0 peak 2.0, block 3 peak 16.0 -> group peak 16.0!
+        g4_in[96] = 16.0;
+        g4_in[128 + 32] = 0.0; // zero row -> floor 1e-4 / 448 -> ceil_pow2!
+        let d_g4_in = upload(&gpu, &mut stream, &[2, 128], &g4_in);
+        let k_g4 = load(
+            &gpu,
+            &emit_block_quantize_ptx_with_options(
+                bq_base,
+                BlockQuantizeOptions { scale_group_blocks: 4, ..Default::default() },
+                facts,
+            )
+            .unwrap(),
+        );
+        let g4_codes = gpu.zeros(&mut stream, BufferDType::F8E4M3Fn, &[2, 128]).unwrap();
+        let g4_scales = gpu.zeros(&mut stream, BufferDType::U8, &[2, 4]).unwrap();
+        stream.run(k_g4.launch(&[&d_g4_in], &[&g4_codes, &g4_scales], &[]).unwrap()).unwrap();
+        let sc_host = g4_scales.to_host::<u8>(&mut stream).unwrap();
+        // Row 0 peak = 16.0: ceil_pow2(16.0 / 448.0) = ceil_pow2(0.035714...) = 2^-4 -> E8M0 = 123.
+        assert_eq!(&sc_host[0..4], &[123u8; 4], "group-4 scales must replicate 128-elem peak scale 4x");
+        // Row 1 peak = 0.0: floor 1e-4 / 448 = 2.2321e-7 -> ceil_pow2 = 2^-22 -> E8M0 = 105.
+        assert_eq!(&sc_host[4..8], &[105u8; 4], "group-4 zero row must use 1e-4/448 floor scale");
+    }
+
+    // 4. MixedSources table-folded (`table_rows=6, want_dweights=true`) on real/emulated GPU.
+    let ms_rows = 4usize;
+    let ms_wrows = 2usize;
+    let ms_r = 6usize;
+    let ms_n = 3usize;
+    let ms_exp_n = 2usize;
+    let ms_cols = 64usize;
+    let ms_g = 2usize;
+    let ms_src = synth(ms_rows * ms_exp_n * ms_cols, 61, 0.7);
+    let ms_w = vec![
+        0.0f32, 0.65, 0.0, 0.0, 0.35, 0.0,
+        0.45, 0.0, 0.0, 0.0, 0.0, 0.55,
+    ];
+    let ms_q = synth(ms_r * ms_cols, 62, 0.5);
+    let ms_st = vec![0.4f32, 0.35, 0.25];
+    let ms_bias = synth(ms_r * ms_n * ms_cols, 63, 0.4);
+    let ms_kn = synth(ms_r * ms_n, 64, 0.2);
+    let ms_val = vec![1.0f32, 1.0, 1.0];
+    let ms_state = synth(ms_rows * ms_cols, 65, 0.8);
+    let ms_anch = synth(ms_rows * ms_cols, 66, 0.6);
+    let ms_dout = synth(ms_rows * ms_cols, 67, 0.7);
+
+    let ms_spec = MixedSourcesSpec {
+        target_sm: target,
+        io_dtype: ReductionIoDType::F32,
+        kind: MixedSourcesKind::Anchored,
+        sources: ms_n as u32,
+        scaled: true,
+        has_known: true,
+        has_valid: true,
+        shifted: true,
+        accurate: true,
+        uses_pdl: false,
+        threads_per_block: 64,
+        row_width_hint: ms_cols as u32,
+    };
+    let k_ms_b = load(
+        &gpu,
+        &emit_mixed_sources_ptx_with_options(
+            ms_spec,
+            MixedSourcesOptions {
+                backward: true,
+                last_partial: true,
+                emit_stream: false,
+                table_rows: ms_r as u32,
+                want_dweights: true,
+            },
+            facts,
+        )
+        .unwrap(),
+    );
+    let d_ms_src = upload_f32(&gpu, &mut stream, &[ms_rows as u64, (ms_exp_n * ms_cols) as u64], &ms_src);
+    let d_ms_w = upload_f32(&gpu, &mut stream, &[ms_wrows as u64, ms_r as u64], &ms_w);
+    let d_ms_q = upload_f32(&gpu, &mut stream, &[ms_r as u64, ms_cols as u64], &ms_q);
+    let d_ms_st = upload_f32(&gpu, &mut stream, &[ms_n as u64], &ms_st);
+    let d_ms_b = upload_f32(&gpu, &mut stream, &[ms_r as u64, (ms_n * ms_cols) as u64], &ms_bias);
+    let d_ms_kn = upload_f32(&gpu, &mut stream, &[ms_r as u64, ms_n as u64], &ms_kn);
+    let d_ms_val = upload_f32(&gpu, &mut stream, &[ms_n as u64], &ms_val);
+    let d_ms_ste = upload_f32(&gpu, &mut stream, &[ms_rows as u64, ms_cols as u64], &ms_state);
+    let d_ms_anc = upload_f32(&gpu, &mut stream, &[ms_rows as u64, ms_cols as u64], &ms_anch);
+    let d_ms_do = upload_f32(&gpu, &mut stream, &[ms_rows as u64, ms_cols as u64], &ms_dout);
+
+    let r_dsrc = gpu.zeros(&mut stream, BufferDType::F32, &[ms_rows as u64, (ms_exp_n * ms_cols) as u64]).unwrap();
+    let r_dq = gpu.zeros(&mut stream, BufferDType::F32, &[ms_g as u64, ms_r as u64, ms_cols as u64]).unwrap();
+    let r_dst = gpu.zeros(&mut stream, BufferDType::F32, &[ms_rows as u64, ms_n as u64]).unwrap();
+    let r_db = gpu.zeros(&mut stream, BufferDType::F32, &[ms_g as u64, ms_r as u64, (ms_n * ms_cols) as u64]).unwrap();
+    let r_dkn = gpu.zeros(&mut stream, BufferDType::F32, &[ms_rows as u64, ms_n as u64]).unwrap();
+    let r_dste = gpu.zeros(&mut stream, BufferDType::F32, &[ms_rows as u64, ms_cols as u64]).unwrap();
+    let r_danc = gpu.zeros(&mut stream, BufferDType::F32, &[ms_rows as u64, ms_cols as u64]).unwrap();
+    let r_dw = gpu.zeros(&mut stream, BufferDType::F32, &[ms_rows as u64, ms_r as u64]).unwrap();
+    stream
+        .run(
+            k_ms_b
+                .launch(
+                    &[&d_ms_src, &d_ms_w, &d_ms_q, &d_ms_st, &d_ms_b, &d_ms_kn, &d_ms_val, &d_ms_ste, &d_ms_anc, &d_ms_do],
+                    &[&r_dsrc, &r_dq, &r_dst, &r_db, &r_dkn, &r_dste, &r_danc, &r_dw],
+                    &[Scalar::F32(eps)],
+                )
+                .unwrap(),
+        )
+        .unwrap();
+    let dw_rows = values(&mut stream, &r_dw);
+    let mut dw_k2 = 0.0f64;
+    for r in 0..2 {
+        dw_k2 += f64::from(dw_rows[r * ms_r + 2]);
+    }
+    let eval_loss_w2 = |delta: f64| -> f64 {
+        let mut w64: Vec<f64> = ms_w.iter().map(|&x| f64::from(x)).collect();
+        w64[2] += delta;
+        let fac = (ms_cols as f64).sqrt().recip();
+        let mut total = 0.0f64;
+        for row in 0..ms_rows {
+            let wr = row / 2;
+            let mut v = vec![vec![0.0f64; ms_cols]; ms_n];
+            for s in 0..ms_exp_n {
+                for c in 0..ms_cols {
+                    v[s][c] = f64::from(ms_src[(row * ms_exp_n + s) * ms_cols + c]);
+                }
+            }
+            for c in 0..ms_cols {
+                v[ms_n - 1][c] = f64::from(ms_state[row * ms_cols + c]) - f64::from(ms_anch[row * ms_cols + c]);
+            }
+            let mut q_row = vec![0.0f64; ms_cols];
+            for k in 0..ms_r {
+                for c in 0..ms_cols {
+                    q_row[c] += w64[wr * ms_r + k] * f64::from(ms_q[k * ms_cols + c]);
+                }
+            }
+            let mut scores = vec![0.0f64; ms_n];
+            for s in 0..ms_n {
+                let sq: f64 = v[s].iter().map(|x| x * x).sum();
+                let inv = (sq / ms_cols as f64 + f64::from(eps)).sqrt().recip();
+                let dot: f64 = (0..ms_cols).map(|c| v[s][c] * q_row[c]).sum();
+                let kn_eff: f64 = (0..ms_r).map(|k| w64[wr * ms_r + k] * f64::from(ms_kn[k * ms_n + s])).sum();
+                scores[s] = dot * inv * fac + kn_eff;
+            }
+            let mx = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let exps: Vec<f64> = scores.iter().map(|&sc| (sc - mx).exp()).collect();
+            let sum_e: f64 = exps.iter().sum();
+            let shares: Vec<f64> = exps.iter().map(|&e| e * (ms_n as f64) / sum_e).collect();
+            for c in 0..ms_cols {
+                let mut dep = 0.0f64;
+                for s in 0..ms_n {
+                    let b_eff: f64 = (0..ms_r).map(|k| w64[wr * ms_r + k] * f64::from(ms_bias[(k * ms_n + s) * ms_cols + c])).sum();
+                    dep += (shares[s] * (f64::from(ms_st[s]) + b_eff) - f64::from(ms_st[s])) * v[s][c];
+                }
+                total += (f64::from(ms_state[row * ms_cols + c]) + dep) * f64::from(ms_dout[row * ms_cols + c]);
+            }
+        }
+        total
+    };
+    let fd_w2 = (eval_loss_w2(1e-6) - eval_loss_w2(-1e-6)) / 2e-6;
+    assert!(
+        (dw_k2 - fd_w2).abs() < 5e-4,
+        "GPU table-folded mixed_sources zero-knot d_weights mismatch: got={dw_k2} fd={fd_w2}"
+    );
 }

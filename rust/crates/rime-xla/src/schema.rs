@@ -27,6 +27,7 @@ pub const COMPOSITE_GATHER_ROW: &str = "rime.gather_row";
 pub const COMPOSITE_TOP_K_MASK: &str = "rime.top_k_mask";
 pub const COMPOSITE_CHUNKED_PREFIX_SCAN: &str = "rime.chunked_prefix_scan";
 pub const COMPOSITE_ROW_CHAIN: &str = "rime.row_chain";
+pub const COMPOSITE_ROW_MAP: &str = "rime.row_map";
 
 // Stage 4 reduction / attention prefill / chunked recurrence families.
 pub const COMPOSITE_REDUCTION: &str = "rime.reduction";
@@ -243,7 +244,8 @@ const GEMM_EPILOGUES: &[&str] = &[
     "plain", "none", "bias", "residual", "residual_add", "bias_residual", "bias_residual_add",
     "silu", "gelu", "relu_sq", "relusq", "swiglu", "swiglu_packed", "geglu", "geglu_packed",
 ];
-const GEMM_GATHER_MODES: &[&str] = &["none", "gathered_rows", "rows", "gathered_steps", "steps"];
+const GEMM_GATHER_MODES: &[&str] =
+    &["none", "gathered_rows", "rows", "gathered_steps", "steps", "gathered_both", "both"];
 
 const ROW_NORM_ATTRS: &[AttrSpec] = &[
     req_str("kind", &["rmsnorm", "layernorm"]),
@@ -308,11 +310,16 @@ const MHC_COLLAPSED_ATTRS: &[AttrSpec] = &[
     opt_bool("has_weight", true),
     opt_bool("weight_offset", false),
     opt_bool("after_cast", false),
+    opt_bool("weight_first", false),
+    opt_bool("inverse_rounded", false),
     opt_bool("has_read_cotangent", false),
     opt_str_none("formed", &[]),
+    opt_str_none("epilogue_hook", &[]),
     opt_str_none("hook", &[]),
     opt_str_none("hook_outs", &[]),
     opt_str_none("io_dtype", IO_DTYPE_NAMES),
+    opt_str_none("out_dtype", IO_DTYPE_NAMES),
+    opt_str_none("weight_dtype", IO_DTYPE_NAMES),
     opt_f64("eps", 1e-6),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
@@ -324,6 +331,7 @@ const MHC_STREAM_MIX_ATTRS: &[AttrSpec] = &[
     req_str("kind", &["memory_blend", "mhc_residual_mix", "mhc"]),
     req_u32("streams"),
     req_bool("backward"),
+    opt_bool("emit_squares", false),
     opt_bool("uses_pdl", false),
     opt_u32("threads_per_block", 0),
     opt_u32("row_width_hint", 0),
@@ -346,6 +354,8 @@ const MIXED_SOURCES_ATTRS: &[AttrSpec] = &[
     opt_bool("backward", false),
     opt_bool("last_partial", false),
     opt_bool("emit_stream", false),
+    opt_u32("table_rows", 0),
+    opt_bool("want_dweights", false),
     opt_bool("has_known", false),
     opt_bool("has_valid", false),
     opt_bool("shifted", false),
@@ -382,6 +392,11 @@ const BLOCK_QUANTIZE_ATTRS: &[AttrSpec] = &[
     opt_f64_none("tensor_scale"),
     opt_bool("fused_gated_swiglu", false),
     opt_bool("keep_activation", false),
+    opt_str_none("prologue", &[]),
+    opt_u32("input_parts", 1),
+    opt_str_none("decoded_dtype", IO_DTYPE_NAMES),
+    opt_str_none("kept_dtype", IO_DTYPE_NAMES),
+    opt_u32("scale_group_blocks", 1),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
     opt_u32("threads_per_block", 0),
@@ -438,6 +453,15 @@ const ROW_CHAIN_ATTRS: &[AttrSpec] = &[
     opt_u32_inferred("num_aux_outs"),
     opt_str_none("pre_ops", &[]),
     opt_str_none("post_ops", &[]),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+    opt_u32("threads_per_block", 0),
+    opt_u32("row_width_hint", 0),
+];
+
+const ROW_MAP_ATTRS: &[AttrSpec] = &[
+    req_str("program", &[]),
+    opt_str_none("outputs", &[]),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
     opt_u32("threads_per_block", 0),
@@ -988,6 +1012,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("dread", "backward && has_read_cotangent"),
             opt_slot("formed_sides", "formed != none"),
             opt_slot("hook_sides", "hook != none"),
+            opt_slot("epilogue_sides", "epilogue_hook != none"),
         ],
         results: &[
             opt_slot("y_or_dstreams", "!backward || hook == none"),
@@ -1010,6 +1035,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         results: &[
             req_slot("out_or_dlanes"),
             opt_slot("dbranch", "backward"),
+            opt_slot("squares", "!backward && emit_squares"),
         ],
     },
     CompositeSchema {
@@ -1027,6 +1053,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         attrs: MIXED_SOURCES_ATTRS,
         operands: &[
             opt_slot("sources", "!last_partial || sources > 1"),
+            opt_slot("weights", "table_rows > 0"),
             req_slot("query"),
             req_slot("starts"),
             opt_slot("bias", "kind == anchored"),
@@ -1047,6 +1074,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("d_known", "backward && has_known"),
             opt_slot("d_state", "backward && (shifted || last_partial)"),
             opt_slot("d_anchor", "backward && last_partial"),
+            opt_slot("d_weights", "backward && table_rows > 0 && want_dweights"),
         ],
     },
     CompositeSchema {
@@ -1076,13 +1104,15 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             req_slot("x"),
             opt_slot("live", "has_live"),
             opt_slot("tensor_scale_buf", "dynamic_tensor_scale"),
+            opt_slot("prologue_sides", "prologue != none"),
         ],
         results: &[
-            req_slot("codes"),
-            req_slot("scales"),
+            opt_slot("codes", "decoded_dtype == none"),
+            opt_slot("scales", "decoded_dtype == none"),
+            opt_slot("decoded", "decoded_dtype != none"),
             opt_slot("codes_col", "dual_orientation"),
             opt_slot("scales_col", "dual_orientation"),
-            opt_slot("activation", "fused_gated_swiglu && keep_activation"),
+            opt_slot("activation", "keep_activation || kept_dtype != none"),
         ],
     },
     CompositeSchema {
@@ -1154,6 +1184,14 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("bias", "has_bias && reduce == layernorm"),
         ],
         results: &[req_slot("out"), opt_slot("aux_outs", "num_aux_outs > 0")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_ROW_MAP,
+        family: CompositeFamily::Rows,
+        version: COMPOSITE_VERSION,
+        attrs: ROW_MAP_ATTRS,
+        operands: &[req_slot("sides")],
+        results: &[req_slot("outputs")],
     },
     // --- Stage 4 reduction / prefill attention / chunked recurrence ---
     CompositeSchema {

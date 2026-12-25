@@ -62,7 +62,7 @@ pub use rime_graph::{Kind as Collective, Reduction};
 pub use communicator::Communicator;
 pub use error::RuntimeError;
 pub use gpu::{Gpu, PoolHeld, Staging};
-pub use graph::{Graph, StepPlan};
+pub use graph::{Graph, Host, StepPlan};
 pub use kernel::{Kernel, Launch, Scalar};
 pub use nccl::CommunicatorId;
 pub use step::{Index, Ragged, Step, Value};

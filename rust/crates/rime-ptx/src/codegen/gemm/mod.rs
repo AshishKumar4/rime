@@ -131,6 +131,7 @@ impl GemmGatherMode {
             "none" => Ok(Self::None),
             "rows" | "gathered_rows" => Ok(Self::GatheredRows),
             "steps" | "gathered_steps" => Ok(Self::GatheredSteps),
+            "both" | "gathered_both" => Ok(Self::GatheredBoth),
             other => Err(format!("unknown GemmGatherMode {other:?}")),
         }
     }
@@ -4333,8 +4334,9 @@ mod tests {
         let p_gmm3 = derive_gemm_plan(GemmPlanRequest { kind: GemmKernelKind::GroupedGmm, groups: 4, requested_stages: 3, uses_pdl: false, ..base }, b200).unwrap();
         assert_eq!(p_gmm3.stages, 3);
         assert!(p_gmm3.uses_tma && p_gmm3.tmem_columns > 0);
-        assert!(derive_gemm_plan(GemmPlanRequest { kind: GemmKernelKind::GroupedGmm, gather_mode: GemmGatherMode::GatheredSteps, groups: 4, uses_pdl: false, ..base }, b200).is_err());
-        assert!(derive_gemm_plan(GemmPlanRequest { kind: GemmKernelKind::GroupedTgmm, gather_mode: GemmGatherMode::GatheredRows, groups: 4, uses_pdl: false, ..base }, b200).is_err());
+        for gather_mode in [GemmGatherMode::GatheredSteps, GemmGatherMode::GatheredBoth] {
+            assert!(derive_gemm_plan(GemmPlanRequest { kind: GemmKernelKind::GroupedGmm, gather_mode, groups: 4, uses_pdl: false, ..base }, b200).is_err());
+        }
         assert!(emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm80, req: GemmPlanRequest { kind: GemmKernelKind::GroupedGmm, groups: 4, uses_pdl: false, ..base }, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).is_err());
 
         // 5. Planner/emitter parity: SM120 step128 512x256x256, SM100 MXFP8 M=64, H100 grouped, TGMM non-Plain.
@@ -8427,6 +8429,144 @@ mod tests {
                 ],
             );
             assert_eq!(read_bf16s(&res.buffers[3]), want, "{target_sm:?}");
+        }
+    }
+
+    #[test]
+    fn a_kernel_gradient_reads_its_tokens_through_a_table_and_a_program_behavioral_ptx_eval() {
+        use crate::codegen::abi::GridDimRule;
+        use crate::codegen::gemm::hooked::{Read, Stored};
+        use crate::codegen::hooks::{Binary, Builder, Dtype, Index};
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_f32s, run_ptx_grid, s32_bytes,
+        };
+
+        // Row 20075: each group's `dW[g] = A^T X` over its rows, A's rows its tokens' (`dY`'s rows a table names,
+        // `GatheredRows`; X's too, `GatheredBoth`), each element of A made by its program where it has one (its own
+        // row's scale times it plus its column's shift, rounded to bf16) as its threads stage it: a table's
+        // negative entry reads no row, the middle group none, on Ada's mma.sync, Hopper's wgmma and Blackwell's
+        // tcgen05 kernel gradients.
+        let mut b = Builder::new(1);
+        let lane = b.lane(0).unwrap();
+        let scale = b.side(Dtype::F32, Index::ROW).unwrap();
+        let shift = b.side(Dtype::F32, Index::COL).unwrap();
+        let scaled = b.binary(Binary::Mul, lane, scale).unwrap();
+        let made = b.binary(Binary::Add, scaled, shift).unwrap();
+        b.output(made, Dtype::Bf16).unwrap();
+        let program = b.finish().unwrap();
+
+        let base = base_stage4_req();
+        let (m_tok, n, k, groups) = (40usize, 32usize, 64usize, 3usize);
+        let (m_a, m_src) = (50usize, 45usize);
+        let offsets = [0i32, 24, 24, 40];
+        let draw = |count: usize, salt: usize| -> Vec<f32> {
+            (0..count).map(|i| bf16_to_f32(f32_to_bf16((((i * (2 * salt + 1) + salt) % 9) as f32 - 4.0) * 0.25))).collect()
+        };
+        let table = |rows: usize, step: usize, masked: usize| -> Vec<i32> {
+            (0..m_tok).map(|t| if t == masked { -1 } else { ((t * step + 3) % rows) as i32 }).collect()
+        };
+        let scales: Vec<f32> = (0..m_a).map(|i| 0.5 + (i % 4) as f32 * 0.25).collect();
+        let shifts: Vec<f32> = (0..n).map(|i| (i % 5) as f32 * 0.5 - 1.0).collect();
+        for (gather_mode, read) in [
+            (GemmGatherMode::GatheredRows, false),
+            (GemmGatherMode::GatheredBoth, true),
+            (GemmGatherMode::None, true),
+        ] {
+            let [gather_a, gather_b] = grouped::tgmm_gathers(gather_mode);
+            let a_rows = if gather_a { m_a } else { m_tok };
+            let x_rows = if gather_b { m_src } else { m_tok };
+            let (dy, x) = (draw(a_rows * n, 1), draw(x_rows * k, 2));
+            let (table_a, table_x) = (table(m_a, 7, 5), table(m_src, 11, 17));
+            let a_row = |t: usize| if gather_a { usize::try_from(table_a[t]).ok() } else { Some(t) };
+            let x_row = |t: usize| if gather_b { usize::try_from(table_x[t]).ok() } else { Some(t) };
+            let element = |row: usize, col: usize| {
+                let v = dy[row * n + col];
+                if read { bf16_to_f32(f32_to_bf16(v * scales[row] + shifts[col])) } else { v }
+            };
+            let want: Vec<f32> = (0..groups * n * k)
+                .map(|at| {
+                    let (g, row, col) = (at / (n * k), (at / k) % n, at % k);
+                    (offsets[g] as usize..offsets[g + 1] as usize)
+                        .filter_map(|t| Some(element(a_row(t)?, row) * x[x_row(t)? * k + col]))
+                        .sum()
+                })
+                .collect();
+            for target_sm in [TargetSm::Sm89, TargetSm::Sm90a, TargetSm::Sm100a] {
+                let mut facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+                facts.multiprocessors = 2;
+                let reads = Read { stored: Stored::Elements(MmaDType::Bf16), program: &program };
+                let kernel = emit_grouped_tgmm_ptx_called(
+                    GroupedGemmSpec {
+                        target_sm,
+                        req: GemmPlanRequest {
+                            kind: GemmKernelKind::GroupedTgmm,
+                            output_dtype: GemmOutputDType::F32,
+                            gather_mode,
+                            m: m_tok as u32,
+                            n: n as u32,
+                            k: k as u32,
+                            groups: groups as u32,
+                            uses_pdl: false,
+                            accurate: true,
+                            ..base
+                        },
+                        b_kn: false,
+                        b_parts: 1,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: false,
+                        round_pre_act: false,
+                    },
+                    facts,
+                    Hooks { a: read.then_some(reads), ..Hooks::default() },
+                )
+                .unwrap();
+                assert!(kernel.formal_abi.tma_expectations.is_empty(), "{target_sm:?}: its threads stage A");
+                let GridDimRule::Fixed(grid_x) = kernel.formal_abi.grid_rules[0] else { panic!("a fixed grid") };
+                let mut params = vec![
+                    ("p_dy", ParamVal::Buf(0)),
+                    ("p_x", ParamVal::Buf(1)),
+                    ("p_offsets", ParamVal::Buf(2)),
+                    ("p_dw", ParamVal::Buf(3)),
+                    ("p_groups", ParamVal::U32(groups as u32)),
+                    ("p_n", ParamVal::U32(n as u32)),
+                    ("p_k", ParamVal::U32(k as u32)),
+                    ("p_m_tok", ParamVal::U32(m_tok as u32)),
+                    ("p_m_src", ParamVal::U32(x_rows as u32)),
+                ];
+                if gather_a {
+                    params.extend([("p_gather_a", ParamVal::Buf(4)), ("p_m_a", ParamVal::U32(m_a as u32))]);
+                }
+                if gather_b {
+                    params.push(("p_gather", ParamVal::Buf(5)));
+                }
+                if read {
+                    params.extend([("p_hook_a0", ParamVal::Buf(6)), ("p_hook_a1", ParamVal::Buf(7))]);
+                }
+                let res = run_ptx_grid(
+                    &kernel.ptx_text,
+                    [grid_x, 1],
+                    kernel.threads_per_block,
+                    kernel.smem_bytes,
+                    &params,
+                    vec![
+                        bf16_bytes(&dy),
+                        bf16_bytes(&x),
+                        s32_bytes(&offsets),
+                        f32_bytes(&vec![0.0f32; groups * n * k]),
+                        s32_bytes(&table_a),
+                        s32_bytes(&table_x),
+                        f32_bytes(&scales),
+                        f32_bytes(&shifts),
+                    ],
+                );
+                let got = read_f32s(&res.buffers[3]);
+                for (at, (got, want)) in got.iter().zip(&want).enumerate() {
+                    assert!(
+                        (got - want).abs() <= 1e-4 * want.abs().max(1.0),
+                        "{target_sm:?} {gather_mode:?} read={read} at {at}: got {got}, want {want}"
+                    );
+                }
+            }
         }
     }
 
