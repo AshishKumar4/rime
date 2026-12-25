@@ -2165,33 +2165,114 @@ mod tests {
     fn a_gemm_does_the_work_of_its_product() {
         for (target, cluster) in [(TargetSm::Sm90a, 1), (TargetSm::Sm100a, 1), (TargetSm::Sm100a, 2)] {
             let generated = gemm_of(target, cluster, 64, SwizzleMode::B128);
-            let abi = &generated.formal_abi;
             // Every extent the caller chooses 512, whole tiles of every one.
-            let sizes: Vec<(DimRef, u64)> = free_dims(abi).iter().map(|dim| (dim.at, lcm(dim.step, 512))).collect();
-            let [args, rets] = solve(abi, &sizes).expect("extents");
-            let contracts = |specs: &[FormalBufferSpec], dims: Vec<[u64; 5]>| -> Vec<BufferContract> {
-                let contract = |(spec, dims)| BufferContract { dtype: dtype_of(abi, spec).unwrap(), rank: rank_of(spec) as u8, dims };
-                specs.iter().zip(dims).map(contract).collect()
-            };
-            let (args, rets) = (contracts(&abi.arg_specs, args), contracts(&abi.ret_specs, rets));
-            let any = abi.param_roles.iter().zip(&abi.scalar_rules).filter(|(_, rule)| matches!(rule, ScalarParamRule::Any));
-            let scalars: Vec<KernelParamBinding> = any
-                .filter_map(|(role, _)| match role {
-                    FormalParamRole::ScalarU32 => Some(KernelParamBinding::ScalarU32(1)),
-                    FormalParamRole::ScalarU64 => Some(KernelParamBinding::ScalarU64(1)),
-                    FormalParamRole::ScalarF32 => Some(KernelParamBinding::ScalarF32Bits(1f32.to_bits())),
-                    FormalParamRole::ScalarF64 => Some(KernelParamBinding::ScalarF64Bits(1f64.to_bits())),
-                    _ => None,
-                })
-                .collect();
-            let work = emitted_work((&generated.module.kernels[0], generated.turns), abi, target, (&args, &rets), &scalars)
-                .unwrap_or_else(|e| panic!("{target:?} x{cluster}: {e}"));
+            let (work, args, rets) = work_of(&generated, target, |_| 512);
             let bytes = |contract: &BufferContract| contract.checked_byte_len().unwrap();
             assert_eq!(work.read_bytes, args.iter().map(bytes).sum::<u64>(), "{target:?} x{cluster}");
             assert_eq!(work.write_bytes, rets.iter().map(bytes).sum::<u64>(), "{target:?} x{cluster}");
             let (rows, product) = (rets[0].dims[0], rets[0].checked_numel().unwrap());
             let depth = args[0].checked_numel().unwrap() / rows;
             assert_eq!(work.macs, BTreeMap::from([(16, product * depth)]), "{target:?} x{cluster}");
+        }
+    }
+
+    /// The work of a launch of `generated` on `target` whose every extent the caller chooses is a multiple of its step, the
+    /// least at least `extent` of where it lies (`DimRef`), its free scalars 1, with the operands and results it took.
+    fn work_of(
+        generated: &GeneratedKernel,
+        target: TargetSm,
+        extent: impl Fn(DimRef) -> u64,
+    ) -> (EmittedWork, Vec<BufferContract>, Vec<BufferContract>) {
+        let abi = &generated.formal_abi;
+        let sizes: Vec<(DimRef, u64)> = free_dims(abi).iter().map(|dim| (dim.at, lcm(dim.step, extent(dim.at)))).collect();
+        let [args, rets] = solve(abi, &sizes).expect("extents");
+        let contracts = |specs: &[FormalBufferSpec], dims: Vec<[u64; 5]>| -> Vec<BufferContract> {
+            let contract = |(spec, dims)| BufferContract { dtype: dtype_of(abi, spec).unwrap(), rank: rank_of(spec) as u8, dims };
+            specs.iter().zip(dims).map(contract).collect()
+        };
+        let (args, rets) = (contracts(&abi.arg_specs, args), contracts(&abi.ret_specs, rets));
+        let any = abi.param_roles.iter().zip(&abi.scalar_rules).filter(|(_, rule)| matches!(rule, ScalarParamRule::Any));
+        let scalars: Vec<KernelParamBinding> = any
+            .filter_map(|(role, _)| match role {
+                FormalParamRole::ScalarU32 => Some(KernelParamBinding::ScalarU32(1)),
+                FormalParamRole::ScalarU64 => Some(KernelParamBinding::ScalarU64(1)),
+                FormalParamRole::ScalarF32 => Some(KernelParamBinding::ScalarF32Bits(1f32.to_bits())),
+                FormalParamRole::ScalarF64 => Some(KernelParamBinding::ScalarF64Bits(1f64.to_bits())),
+                _ => None,
+            })
+            .collect();
+        let work = emitted_work((&generated.module.kernels[0], generated.turns), abi, target, (&args, &rets), &scalars)
+            .unwrap_or_else(|e| panic!("{target:?}: {e}"));
+        (work, args, rets)
+    }
+
+    /// An attention backward's work, counted as its clusters run, is that of its tiles: over every pair of a tile of
+    /// queries and one of keys, `S = Q·Kᵀ`, `dP = dO·Vᵀ`, `dV += Pᵀ·dO`, `dK += dSᵀ·Q` and `dQ += dS·K`, three products over
+    /// the heads' columns and two over the values', with no tile padded where the tiles divide the sequence; and no plain
+    /// load's latency binds it, whether `mma.sync`, `wgmma` or `tcgen05` multiplies (`floor::work_binds`).
+    #[test]
+    fn an_attention_backward_does_the_work_of_its_tiles_bound_by_it() {
+        use crate::codegen::attention::derive_attention_plan;
+        let (heads, seq, dim) = (2u64, 256u64, 64u32);
+        for target_sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a] {
+            let req = AttentionPlanRequest {
+                kind: AttentionScheduleKind::PrefillBackward,
+                dtype: MmaDType::Bf16,
+                batch: 1,
+                seq_q: seq as u32,
+                seq_kv: seq as u32,
+                num_q_heads: heads as u32,
+                num_kv_heads: heads as u32,
+                head_dim: dim,
+                value_dim: dim,
+                page_size: 0,
+                mask: AttentionMask::Full,
+                softcap: false,
+                has_sinks: false,
+                has_doc_ids: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: 0,
+                keeps_probabilities: false,
+                staged_key_bytes: 0,
+                values_in_key: false,
+                makes: GRADIENTS_MADE,
+            };
+            let plan = derive_attention_plan(req, facts(target_sm)).unwrap();
+            let spec = AttentionCodegenSpec {
+                symbol: "work".into(),
+                target_sm,
+                direction: AttentionDirection::BackwardDkvDq,
+                dtype: MmaDType::Bf16,
+                block_q: plan.block_q,
+                block_kv: plan.block_kv,
+                head_dim: dim,
+                value_dim: dim,
+                stages: plan.stages,
+                cluster_ctas: plan.cluster_ctas,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: plan.uses_cta_group_2,
+                uses_pdl: false,
+                mask: AttentionMask::Full,
+                softcap: false,
+                gqa_ratio: 1,
+                swizzle: plan.swizzle,
+                surface: AttentionSurface::default(),
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("{target_sm:?}: {e}"));
+            // Heads (the leading extent of every operand) 2, the sequence 256.
+            let (work, _, _) = work_of(&generated, target_sm, |at| if at.dim == 0 { heads } else { seq });
+            let macs = heads * seq * seq * u64::from(5 * dim);
+            assert_eq!(work.macs, BTreeMap::from([(16, macs)]), "{target_sm:?}");
+            let ctas = seq.div_ceil(u64::from(plan.block_kv)) * heads * u64::from(plan.cluster_ctas.max(1));
+            let shape = crate::codegen::floor::LaunchShape { ctas, threads: generated.threads_per_block, smem_bytes: generated.smem_bytes };
+            let floor = crate::codegen::floor::emitted_floor(target_sm, &work, shape).unwrap();
+            assert_eq!(crate::codegen::floor::work_binds(&floor), Ok(()), "{target_sm:?}");
         }
     }
 
