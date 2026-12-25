@@ -2285,8 +2285,9 @@ fn attention_takes_its_edges() {
             let at_ou = ((row * h + head) * sq + token) * dv;
             for col in 0..dv {
                 let at = call.at((row, head, h), (token, sq), (col, dv));
-                // The gate as its BF16 operand holds it.
-                want_eff32[at] = f64::from(cotangent[at]) * scale_out * act_of(act, bf16(gate_of(row, token, head, col))).0;
+                // The gate as its BF16 operand holds it: `upload` cuts each value's low 16 bits.
+                let held = f64::from(f32::from_bits((gate_of(row, token, head, col) as f32).to_bits() & 0xFFFF_0000));
+                want_eff32[at] = f64::from(cotangent[at]) * scale_out * act_of(act, held).0;
                 want_d32[(row * h + head) * sq + token] += want_eff32[at] * bf16(ungated[at_ou + col]);
             }
         }
