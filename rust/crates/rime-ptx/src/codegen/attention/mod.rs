@@ -3991,7 +3991,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     // once scored and its values once multiplied. Barriers (`plan::ring_barrier_bytes` a stage), then 8 bytes a warp for
     // the spans' reach.
     let (local_dv, staged) = (if shares { 0 } else { part }, spec.surface.staged_key_bytes(spec.head_dim, spec.value_dim));
-    let values_ring = hopper_values_ring(NvidiaIsaFamily::HopperWgmmaTma, local_dv, staged);
+    let values_ring = hopper_values_ring(NvidiaIsaFamily::HopperWgmmaTma, local_dv, staged) && spec.stages == 2;
     let values_bars = spec.stages * 16;
     let slots_off = 8 + spec.stages * ring_barrier_bytes(NvidiaIsaFamily::HopperWgmmaTma, local_dv, staged);
     // A tile's scores multiply while the tile before multiplies its values, and its softmax runs while those values
