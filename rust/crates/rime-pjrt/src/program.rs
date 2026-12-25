@@ -1905,19 +1905,6 @@ impl Op {
         if moved.is_sorted() { Self::Reshape } else { Self::Transpose { dims: order } }
     }
 
-    /// Whether it only moves the elements of its first operand: each of its result is one of those.
-    pub(crate) const fn is_move(&self) -> bool {
-        matches!(
-            self,
-            Self::Reshape
-                | Self::Transpose { .. }
-                | Self::Broadcast { .. }
-                | Self::Reverse { .. }
-                | Self::Slice { .. }
-                | Self::DynamicSlice
-        )
-    }
-
     /// The bodies it has, but for those of a function.
     pub(crate) fn bodies(&self) -> Vec<usize> {
         match self {
