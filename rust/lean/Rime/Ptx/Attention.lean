@@ -1486,6 +1486,10 @@ private theorem backward_columns_spec (block_kv head_dim value_dim : Std.U32) (k
       have hle : head_dim.val + value_dim.val + max block_kv.val head_dim.val ≤ 512 := by
         have := (decide_eq_false_iff_not.mp hb.symm)
         omega
+      have hhle : held.val ≤ max block_kv.val head_dim.val := by
+        cases hadd : adds_query_grads
+        · exact (hheld.2 hadd).trans_le (Nat.le_max_left _ _)
+        · exact Nat.le_of_eq ((hheld.1 hadd).trans htv)
       step as ⟨i, hi⟩
       step as ⟨i1, hi1⟩
       show i1.val = prefillBwdCols block_kv.val head_dim.val value_dim.val true query_grads adds_query_grads
