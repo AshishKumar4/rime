@@ -269,7 +269,7 @@ fn folds_go_over_every_element_once() {
             let to = (0..kept.len()).fold(Index::default(), |at, dim| at.times(extents[dim] as i64).plus(&Index::dim(dim)));
             let store = |output, of| Store::new(output, to.clone(), of);
             let over_dims = over.iter().map(|dim| dims[*dim]).collect();
-            let fold = Fold { dims: over_dims, inits: vec![0, 1, 2], next: vec![7, 9, 11], joined };
+            let fold = Fold { dims: over_dims, inits: vec![0, 1, 2], next: vec![7, 9, 11], joined, then: Vec::new() };
             let part = Part { dims: extents, nodes, fold: Some(fold), stores: vec![store(0, 3), store(1, 4), store(2, 12)] };
             let outputs = vec![buffer(Ty::F32, count); 3];
             let loops = Loops { inputs: vec![buffer(Ty::F32, 270)], outputs, parts: vec![part], in_place: Vec::new() };
@@ -288,6 +288,55 @@ fn folds_go_over_every_element_once() {
             }
         }
     }
+}
+
+/// Each step goes over its row again once its fold is over, storing each element of it times the row's sum, and the sum
+/// once: by a thread, and by the threads of a warp, a column each; over one dimension after the fold, and over two.
+#[test]
+fn what_comes_after_a_fold_goes_over_its_row_again() {
+    let (rows, columns) = (5u64, 70u64);
+    let vals: Vec<f32> = (0..rows * columns).map(|val| ((val * 61) % 97) as f32 - 40.0).collect();
+    let sums: Vec<f32> = vals.chunks(columns as usize).map(|row| row.iter().sum()).collect();
+    let want: Vec<f32> = vals.iter().enumerate().map(|(nth, val)| val * sums[nth / columns as usize]).collect();
+    for then in [vec![columns], vec![7, 10]] {
+        // The column after the fold, of its counters: one, or the tens and the ones.
+        let column = then.iter().enumerate().fold(Index::default(), |at, (nth, extent)| {
+            at.times(*extent as i64).plus(&Index::dim(2 + nth))
+        });
+        let place = |column: &Index| Index::dim(0).times(columns as i64).plus(column);
+        for joined in [Vec::new(), vec![5]] {
+            let nodes = vec![
+                Node::Const(Ty::F32, 0),
+                Node::Held(0),
+                load(0, place(&Index::dim(1))),
+                Node::Binary(Binary::Add, 1, 2),
+                Node::Beside(0),
+                Node::Binary(Binary::Add, 1, 4),
+                load(0, place(&column)),
+                Node::Binary(Binary::Multiply, 6, 1),
+            ];
+            let fold = Fold { dims: vec![columns], inits: vec![0], next: vec![3], joined, then: then.clone() };
+            let stores = vec![Store::new(0, place(&column), 7), Store::new(1, Index::dim(0), 1)];
+            let part = Part { dims: vec![rows], nodes, fold: Some(fold), stores };
+            let outputs = vec![buffer(Ty::F32, rows * columns), buffer(Ty::F32, rows)];
+            let loops = Loops { inputs: vec![buffer(Ty::F32, rows * columns)], outputs, parts: vec![part], in_place: Vec::new() };
+            loops.check().expect("well formed");
+            for shift in SHIFTS {
+                let found = run(&loops, &[floats(&vals)], shift);
+                assert_eq!((read(&found[0]), read(&found[1])), (want.clone(), sums.clone()), "{then:?} {shift}");
+            }
+        }
+    }
+}
+
+/// A fold may not turn with a counter that only goes round after it.
+#[test]
+fn a_fold_turns_with_none_of_what_comes_after_it() {
+    let nodes = vec![Node::Const(Ty::F32, 0), Node::Held(0), load(0, Index::dim(2)), Node::Binary(Binary::Add, 1, 2)];
+    let fold = Fold { then: vec![8], ..Fold::alone(vec![8], vec![0], vec![3]) };
+    let part = Part { dims: vec![1], nodes, fold: Some(fold), stores: vec![Store::new(0, Index::dim(0), 1)] };
+    let loops = Loops { inputs: vec![buffer(Ty::F32, 8)], outputs: vec![buffer(Ty::F32, 1)], parts: vec![part], in_place: Vec::new() };
+    assert!(loops.check().is_err());
 }
 
 /// A buffer of more elements than 32 bits count (row 20067): its kernel is audited and launched for exactly that many,

@@ -206,12 +206,15 @@ pub struct Fold {
     /// What each is of what two threads have folded of it, of [`Node::Held`] and [`Node::Beside`], or nothing. Where
     /// there is this, the threads of a warp share each step's fold.
     pub joined: Vec<usize>,
+    /// Dimensions each step goes over once its fold is over, whose counters follow the fold's: a store that names them
+    /// stores at each of their steps, as the threads that share the fold share those. None of the fold's turns does.
+    pub then: Vec<u64>,
 }
 
 impl Fold {
     /// One that a thread folds all of by itself.
     pub const fn alone(dims: Vec<u64>, inits: Vec<usize>, next: Vec<usize>) -> Self {
-        Self { dims, inits, next, joined: Vec::new() }
+        Self { dims, inits, next, joined: Vec::new(), then: Vec::new() }
     }
 }
 
@@ -330,11 +333,31 @@ pub const fn has_reduction(op: Binary, ty: Ty) -> bool {
     reduction(op, ty).is_some() || matches!(op, Binary::Multiply) && ty.bytes() >= 4
 }
 
+/// What counts a counter of a part: see [`Part::zone`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Zone {
+    Own,
+    Fold,
+    Then,
+}
+
 impl Part {
     /// The extent of each counter: those of its own dimensions, then those of its fold.
     fn extents(&self) -> Vec<u64> {
-        let fold = self.fold.iter().flat_map(|fold| &fold.dims);
+        let fold = self.fold.iter().flat_map(|fold| fold.dims.iter().chain(&fold.then));
         self.dims.iter().chain(fold).copied().collect()
+    }
+
+    /// Which of its kinds of counter counter `dim` is: its own steps', its fold's, or those after its fold.
+    fn zone(&self, dim: usize) -> Zone {
+        let folded = self.fold.as_ref().map_or(0, |fold| fold.dims.len());
+        if dim < self.dims.len() {
+            Zone::Own
+        } else if dim < self.dims.len() + folded {
+            Zone::Fold
+        } else {
+            Zone::Then
+        }
     }
 
     fn indices(&mut self) -> impl Iterator<Item = &mut Index> {
@@ -442,13 +465,16 @@ impl Part {
             if inits.iter().any(|init| needs[*init].fold) {
                 return malformed("a fold starts from what it works out itself");
             }
+            if inits.iter().chain(next).chain(joined).any(|node| needs[*node].then) {
+                return malformed("a fold turns with what comes after it");
+            }
         }
         let reached = self.reached(&used);
         if (0..self.nodes.len()).any(|nth| reached[nth] && matches!(self.nodes[nth], Node::Beside(_))) {
             return malformed("only the joining of two threads' shares of a fold takes another's");
         }
         // The fold is over when results are stored.
-        let inside_fold = self.turned_by(&|dim| dim >= self.dims.len());
+        let inside_fold = self.turned_by(&|dim| self.zone(dim) == Zone::Fold);
         if self.stores.iter().flat_map(ends).any(|node| inside_fold.get(node).is_none_or(|inside| *inside)) {
             return malformed("a part stores what is only known inside its fold");
         }
@@ -503,13 +529,15 @@ impl Part {
         reached
     }
 
-    /// Whether `at` is another place in every step.
+    /// Whether `at` is another place in every step, and at each turn after its fold.
     fn is_apart(&self, at: &Index) -> bool {
-        let turned = self.turned_by(&|dim| dim < self.dims.len());
+        let stepping = |dim: usize| self.zone(dim) != Zone::Fold;
+        let turned = self.turned_by(&stepping);
+        let extents = self.extents();
         let mut moves = Vec::with_capacity(at.terms.len());
         for (atom, by) in &at.terms {
             match atom {
-                index::Atom::Dim(dim) if *dim < self.dims.len() => moves.push((by.unsigned_abs(), self.dims[*dim])),
+                index::Atom::Dim(dim) if stepping(*dim) => moves.push((by.unsigned_abs(), extents[*dim])),
                 index::Atom::Start(node, _) if turned.get(*node) == Some(&false) => {}
                 _ => return false,
             }
@@ -518,7 +546,8 @@ impl Part {
         moves.retain(|(_, extent)| *extent > 1);
         moves.sort_unstable();
         let mut reach = 0u128;
-        moves.len() == self.dims.iter().filter(|extent| **extent > 1).count()
+        let steps = (0..extents.len()).filter(|dim| stepping(*dim) && extents[*dim] > 1).count();
+        moves.len() == steps
             && moves.into_iter().all(|(by, extent)| {
                 let before = reach;
                 reach += u128::from(by) * u128::from(extent - 1);
@@ -528,14 +557,13 @@ impl Part {
 
     /// Takes away dimensions of one step, and makes one of neighbours that every index counts through as one.
     fn simplify(&mut self) {
-        let kept = self.dims.len();
         let old = self.extents();
         // Each of the old counters, by the new one it is, or a part of.
         let mut groups: Vec<Vec<usize>> = Vec::new();
         for (dim, extent) in old.iter().enumerate().filter(|(_, extent)| **extent > 1) {
             let own = groups.last().and_then(|group| group.last()).copied();
             let joins = own.is_some_and(|outer| {
-                (outer < kept) == (dim < kept) && self.indices().all(|at| at.is_one(outer, dim, *extent))
+                self.zone(outer) == self.zone(dim) && self.indices().all(|at| at.is_one(outer, dim, *extent))
             });
             match groups.last_mut() {
                 Some(group) if joins => group.push(dim),
@@ -548,11 +576,12 @@ impl Part {
             Some(new) => Index::dim(new),
             None => Index::default(),
         };
+        let zones: Vec<Zone> = groups.iter().map(|group| self.zone(group[0])).collect();
         self.indices().for_each(|at| *at = at.with_dims(&to, &extents));
-        let own = groups.iter().filter(|group| group[0] < kept).count();
-        self.dims = extents[..own].to_vec();
+        let of = |zone: Zone| -> Vec<u64> { zones.iter().zip(&extents).filter(|(at, _)| **at == zone).map(|(_, e)| *e).collect() };
+        self.dims = of(Zone::Own);
         if let Some(fold) = &mut self.fold {
-            fold.dims = extents[own..].to_vec();
+            (fold.dims, fold.then) = (of(Zone::Fold), of(Zone::Then));
         }
     }
 }

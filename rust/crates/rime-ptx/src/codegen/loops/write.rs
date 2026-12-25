@@ -113,8 +113,6 @@ const WARP: u64 = 32;
 struct Warp {
     /// The register of the thread's number in its warp.
     lane: String,
-    /// Where all but the first go on once they have joined what they came to.
-    leave: String,
 }
 
 pub(super) const fn is_half(ty: Ty) -> bool {
@@ -159,6 +157,8 @@ pub(super) struct Needs {
     axis: bool,
     /// The fold's counters, or what it holds.
     pub(super) fold: bool,
+    /// The counters after its fold ([`Fold::then`]).
+    pub(super) then: bool,
 }
 
 pub(super) struct Body<'a> {
@@ -356,7 +356,7 @@ impl<'a> Body<'a> {
         if shares.warp {
             let lane = self.index_op("rem", &[step, &WARP.to_string()]);
             left = self.index_op("div", &[step, &WARP.to_string()]);
-            self.warp = Some(Warp { lane, leave: end.to_owned() });
+            self.warp = Some(Warp { lane });
         }
         for dim in (0..kept).rev() {
             let extent = if dim + 1 == kept { along } else { part.dims[dim] }.to_string();
@@ -487,15 +487,84 @@ impl<'a> Body<'a> {
     /// the first thread does.
     fn stores(&mut self, count: u64) {
         let part = self.part;
-        if let Some(Warp { lane, leave }) = &self.warp {
-            let (lane, leave) = (lane.clone(), leave.clone());
+        // Of those that store at each turn after the fold, the threads of a warp that shares it take every 32nd.
+        let turns: Vec<bool> = part.stores.iter().map(|store| self.turns(store)).collect();
+        let once = self.out.label();
+        let before = self.known.clone();
+        if let Some(Warp { lane }) = &self.warp {
+            let lane = lane.clone();
             let first = self.out.op(Bank::Pred, if self.wide { "setp.eq.u64" } else { "setp.eq.u32" }, &[&lane, "0"]);
-            self.out.put(format!("@!{first} bra {leave};"));
+            self.out.put(format!("@!{first} bra {once};"));
         }
+        self.stores_once(&turns, count);
+        self.out.put(format!("{once}:"));
+        if turns.contains(&true) {
+            // What only the first thread of the warp worked out, the others have not.
+            if self.warp.is_some() {
+                self.known = before;
+            }
+            self.after_fold(&turns, count);
+        }
+    }
+
+    /// Whether `store` stores at each turn after the fold.
+    fn turns(&self, store: &Store) -> bool {
+        let of = |node: usize| self.needs[node].then;
+        index_needs(&store.at, &self.needs, zones(self.part), None).then || of(store.of) || store.when.is_some_and(of)
+    }
+
+    /// The turns after the fold, over all of its dimensions as one, each with the stores of `turns` for `count` steps:
+    /// what those take that is the same at each turn, worked out once before them.
+    fn after_fold(&mut self, turns: &[bool], count: u64) {
+        let part = self.part;
+        let ends = |(_, store): (usize, &Store)| [Some(store.of), store.when].into_iter().flatten();
+        let roots: Vec<usize> = part.stores.iter().enumerate().filter(|(nth, _)| turns[*nth]).flat_map(ends).collect();
+        let reached = part.reached(&roots);
+        for nth in (0..part.nodes.len()).filter(|nth| reached[*nth] && !self.needs[*nth].then) {
+            let steps = if self.needs[nth].axis { count } else { 1 };
+            for step in 0..steps {
+                if is_half(self.types[nth]) { self.raw(nth, step) } else { self.node(nth, step) };
+            }
+        }
+        let then = part.fold.as_ref().map_or(&[][..], |fold| &fold.then[..]);
+        let (_, first) = zones(part);
+        let all: u64 = then.iter().product();
+        let (start, by) = match &self.warp {
+            Some(Warp { lane }) => (lane.clone(), WARP),
+            None => ("0".to_owned(), 1),
+        };
+        let at = self.copy(self.bank(), &start);
+        let (again, past) = (self.out.label(), self.out.label());
+        self.leave_unless_below(&at, all, &past);
+        self.out.put(format!("{again}:"));
+        let mut left = at.clone();
+        for (nth, extent) in then.iter().enumerate().rev() {
+            let extent = extent.to_string();
+            self.counters[first + nth] = if nth == 0 { left.clone() } else { self.index_op("rem", &[&left, &extent]) };
+            if nth > 0 {
+                left = self.index_op("div", &[&left, &extent]);
+            }
+        }
+        self.known.push(HashMap::new());
+        for (nth, store) in part.stores.iter().enumerate().filter(|(nth, _)| turns[*nth]) {
+            self.store(nth, store, count);
+        }
+        self.known.pop();
+        let bits = if self.wide { 64 } else { 32 };
+        self.out.put(format!("add.u{bits} {at}, {at}, {by};"));
+        let more = self.below(&at, all);
+        self.out.put(format!("@{more} bra {again};"));
+        self.out.put(format!("{past}:"));
+    }
+
+    /// The stores that are once for each of `count` steps, those that are not of `turns`.
+    fn stores_once(&mut self, turns: &[bool], count: u64) {
+        let part = self.part;
         // What it takes from memory that stores go to, before any of them.
         let in_place = |input: &usize| self.loops.in_place.iter().any(|(_, updated)| updated == input);
         let old = part.nodes.iter().enumerate().filter(|(nth, node)| {
-            matches!(node, Node::Load { input, .. } if in_place(input)) && !self.needs[*nth].fold
+            let at_turns = self.needs[*nth].fold || self.needs[*nth].then;
+            matches!(node, Node::Load { input, .. } if in_place(input)) && !at_turns
         });
         for (nth, _) in old.collect::<Vec<_>>() {
             let steps = if self.needs[nth].axis { count } else { 1 };
@@ -503,7 +572,7 @@ impl<'a> Body<'a> {
                 if is_half(self.types[nth]) { self.raw(nth, step) } else { self.node(nth, step) };
             }
         }
-        for (nth, store) in part.stores.iter().enumerate() {
+        for (nth, store) in part.stores.iter().enumerate().filter(|(nth, _)| !turns[*nth]) {
             self.store(nth, store, count);
         }
     }
@@ -1056,7 +1125,7 @@ impl<'a> Body<'a> {
     }
 
     fn atom(&mut self, atom: &Atom, step: u64) -> String {
-        let step = if atom_needs(atom, &self.needs, self.part.dims.len(), self.axis).axis { step } else { 0 };
+        let step = if atom_needs(atom, &self.needs, zones(self.part), self.axis).axis { step } else { 0 };
         let known = Known::Atom(atom.clone(), step);
         if let Some(register) = self.find(&known) {
             return register;
@@ -1104,37 +1173,42 @@ pub(super) fn operands(node: &Node) -> Vec<usize> {
     found
 }
 
+impl Needs {
+    const fn or(self, other: Self) -> Self {
+        Self { axis: self.axis || other.axis, fold: self.fold || other.fold, then: self.then || other.then }
+    }
+}
+
+/// Where the counters of `part`'s fold start, and those after it.
+fn zones(part: &Part) -> (usize, usize) {
+    let kept = part.dims.len();
+    (kept, kept + part.fold.as_ref().map_or(0, |fold| fold.dims.len()))
+}
+
 /// What each node of `part` depends on.
 pub(super) fn needs(part: &Part, axis: Option<usize>) -> Vec<Needs> {
     let mut all: Vec<Needs> = Vec::with_capacity(part.nodes.len());
     for node in &part.nodes {
-        let mut own = match node {
+        let own = match node {
             // Each step of the vector holds its own, or what the step before it left.
-            Node::Held(_) | Node::Beside(_) => Needs { axis: true, fold: true },
-            Node::Count(at) | Node::Load { at, .. } => index_needs(at, &all, part.dims.len(), axis),
+            Node::Held(_) | Node::Beside(_) => Needs { axis: true, fold: true, then: false },
+            Node::Count(at) | Node::Load { at, .. } => index_needs(at, &all, zones(part), axis),
             _ => Needs::default(),
         };
-        for operand in operands(node) {
-            own.axis |= all[operand].axis;
-            own.fold |= all[operand].fold;
-        }
-        all.push(own);
+        all.push(operands(node).into_iter().fold(own, |own, operand| own.or(all[operand])));
     }
     all
 }
 
-fn index_needs(at: &Index, nodes: &[Needs], kept: usize, axis: Option<usize>) -> Needs {
-    at.terms.iter().fold(Needs::default(), |all, (atom, _)| {
-        let own = atom_needs(atom, nodes, kept, axis);
-        Needs { axis: all.axis || own.axis, fold: all.fold || own.fold }
-    })
+fn index_needs(at: &Index, nodes: &[Needs], zones: (usize, usize), axis: Option<usize>) -> Needs {
+    at.terms.iter().fold(Needs::default(), |all, (atom, _)| all.or(atom_needs(atom, nodes, zones, axis)))
 }
 
-/// What `atom` depends on, in a part of `kept` dimensions of its own.
-fn atom_needs(atom: &Atom, nodes: &[Needs], kept: usize, axis: Option<usize>) -> Needs {
+/// What `atom` depends on, in a part whose fold's counters start at `kept` and those after it at `after`.
+fn atom_needs(atom: &Atom, nodes: &[Needs], (kept, after): (usize, usize), axis: Option<usize>) -> Needs {
     match atom {
-        Atom::Dim(dim) => Needs { axis: Some(*dim) == axis, fold: *dim >= kept },
+        Atom::Dim(dim) => Needs { axis: Some(*dim) == axis, fold: (kept..after).contains(dim), then: *dim >= after },
         Atom::Start(node, _) => nodes[*node],
-        Atom::Div(of, _) | Atom::Mod(of, _) => index_needs(of, nodes, kept, axis),
+        Atom::Div(of, _) | Atom::Mod(of, _) => index_needs(of, nodes, (kept, after), axis),
     }
 }

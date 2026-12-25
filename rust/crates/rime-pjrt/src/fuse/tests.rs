@@ -1482,6 +1482,53 @@ fn what_is_made_of_a_fold_is_made_where_it_is_folded() {
     near(&found, &want, &compiled);
 }
 
+/// A row's norm, which each of its elements is divided by, is folded in the loop that divides them, and that loop's
+/// threads go over the row again after it: the norm and the row it is of are one launch.
+#[test]
+fn a_rows_norm_and_what_is_divided_by_it_are_one_launch() {
+    let mut maker = Maker::new(5);
+    let (x, scale) = (maker.param(Element::F32, &[16, 300]), maker.param(Element::F32, &[300]));
+    let of = (Element::F32, &[16, 300][..]);
+    let squares = maker.op(0, Op::Binary(Binary::Multiply), &[x, x], of);
+    let sums = maker.reduce(0, squares, &[1], Binary::Add, 0);
+    let row = (Element::F32, &[16][..]);
+    let count = maker.splat(0, Element::F32, &[16], 300);
+    let mean = maker.op(0, Op::Binary(Binary::Divide), &[sums, count], row);
+    let tiny = maker.splat(0, Element::F32, &[16], 1);
+    let mean = maker.op(0, Op::Binary(Binary::Add), &[mean, tiny], row);
+    let norm = maker.op(0, Op::Unary(Unary::Rsqrt), &[mean], row);
+    let wide = maker.op(0, Op::Broadcast { dims: vec![0] }, &[norm], of);
+    let scale = maker.op(0, Op::Broadcast { dims: vec![1] }, &[scale], of);
+    let y = maker.op(0, Op::Binary(Binary::Multiply), &[x, wide], of);
+    let y = maker.op(0, Op::Binary(Binary::Multiply), &[y, scale], of);
+    let program = maker.returns(&[y]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 1);
+    near(&found, &want, &compiled);
+}
+
+/// A softmax over rows: what is divided by the sum of a row's exponentials, and those exponentials of each element less
+/// the row's largest, are each a launch that folds what it is divided by or less, and goes over the row after it.
+#[test]
+fn a_softmax_is_two_launches() {
+    let mut maker = Maker::new(5);
+    let x = maker.param(Element::F32, &[16, 300]);
+    let of = (Element::F32, &[16, 300][..]);
+    let largest = maker.reduce(0, x, &[1], Binary::Maximum, -1_000_000);
+    let largest = maker.op(0, Op::Broadcast { dims: vec![0] }, &[largest], of);
+    let less = maker.op(0, Op::Binary(Binary::Subtract), &[x, largest], of);
+    let exps = maker.op(0, Op::Unary(Unary::Exp), &[less], of);
+    let sums = maker.reduce(0, exps, &[1], Binary::Add, 0);
+    let sums = maker.op(0, Op::Broadcast { dims: vec![0] }, &[sums], of);
+    let y = maker.op(0, Op::Binary(Binary::Divide), &[exps, sums], of);
+    let program = maker.returns(&[y]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 2);
+    near(&found, &want, &compiled);
+}
+
 /// What a scan does: every turn reads a part of one array and stores a part of another, neither of which is copied.
 #[test]
 fn a_loop_updates_its_state_where_it_is() {
