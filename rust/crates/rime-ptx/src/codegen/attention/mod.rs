@@ -5960,6 +5960,7 @@ mod tests {
             staged_key_bytes: 0,
             values_in_key: true,
             makes: GRADIENTS_MADE,
+            split_grads: false,
         };
         let plan = derive_attention_plan(req, h100).unwrap();
         assert_eq!((plan.block_q, plan.threads_per_block), (64, 384));
