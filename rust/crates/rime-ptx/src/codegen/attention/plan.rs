@@ -2549,4 +2549,58 @@ mod tests {
         }
         assert!(deepened > 0, "some part's latencies take a ring deeper than its emission's");
     }
+
+    /// A QSA ring is as deep as its part's latencies take where that fits beside its tile (`qsa_ring_stages`), no deeper,
+    /// and one stage more leaves no room where it is short: forward and backward, heads 64 and 128, causal and over
+    /// documents.
+    #[test]
+    fn a_qsa_ring_hides_its_loads_where_they_fit() {
+        for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a, TargetSm::Sm120a] {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            for (kind, head, has_doc_ids) in [
+                (AttentionScheduleKind::QsaForward, 64, false),
+                (AttentionScheduleKind::QsaForward, 128, true),
+                (AttentionScheduleKind::QsaBackward, 64, false),
+                (AttentionScheduleKind::QsaBackward, 128, true),
+            ] {
+                let is_bwd = matches!(kind, AttentionScheduleKind::QsaBackward);
+                let req = AttentionPlanRequest {
+                    kind,
+                    dtype: MmaDType::Bf16,
+                    batch: 2,
+                    seq_q: 2048,
+                    seq_kv: 2048,
+                    num_q_heads: 8,
+                    num_kv_heads: 8,
+                    head_dim: head,
+                    value_dim: head,
+                    page_size: 0,
+                    mask: AttentionMask::Causal,
+                    softcap: false,
+                    has_sinks: false,
+                    has_doc_ids,
+                    accurate: false,
+                    uses_pdl: false,
+                    keeps_probabilities: false,
+                    staged_key_bytes: 0,
+                    values_in_key: false,
+                    makes: GRADIENTS_MADE,
+                    requested_block_q: 0,
+                    requested_block_kv: 0,
+                    requested_stages: 0,
+                    requested_splits: 0,
+                };
+                let Some((stages, bq, bkv, _, _)) = pick_qsa_tc(req, facts, is_bwd) else {
+                    panic!("{sm:?} {kind:?} {head}: no tensor-core tile");
+                };
+                let floor = overlapped_stages(facts.family, is_bwd);
+                let want = qsa_ring_stages(req, facts, is_bwd, bq, bkv);
+                let at = format!("{sm:?} {kind:?} {head} docs {has_doc_ids}: {stages} stages of {bq}x{bkv}, {want} wanted");
+                assert!(u64::from(stages) <= want.max(u64::from(floor)), "{at}");
+                if u64::from(stages) < want {
+                    assert!(try_qsa_tensor_core(req, facts, is_bwd, bq, bkv, stages + 1).is_none(), "{at}: one more fits");
+                }
+            }
+        }
+    }
 }
