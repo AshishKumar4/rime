@@ -68,6 +68,9 @@ pub struct Program {
     pub partitions: u32,
     /// Where values were made, of those the program says it of.
     pub origins: BTreeMap<Value, Origin>,
+    /// The bytes a second that each way of the links between devices along an axis carries, where the program says it
+    /// (`rime.links`, by its meshes' names of axes), as its caller measured them.
+    pub links: Vec<(Axis, f64)>,
 }
 
 /// Where a value was made, as its program says: the name of the place (JAX's name stack), the file and line of its
@@ -471,6 +474,7 @@ impl Builder {
         }
         let main = self.symbols.get("main").copied();
         let main = main.ok_or_else(|| Error::invalid("the program has no function named main"))?;
+        let links = self.links(root)?;
         let mut program = Program {
             name: self.attr(root, "sym_name").map_or(Ok("main".into()), |_| self.text(root, "sym_name"))?,
             replicas: self.replicas,
@@ -480,9 +484,32 @@ impl Builder {
             main,
             bodies: self.bodies,
             origins: self.origins,
+            links,
         };
         own_constants(&mut program);
         program.checked()
+    }
+
+    /// The speeds of links along axes that the module `root` says: `rime.links`, a dictionary of each axis's name and
+    /// the bytes a second that each way of its links carries.
+    fn links(&self, root: OpId) -> Result<Vec<(Axis, f64)>, Error> {
+        const NAME: &str = "rime.links";
+        let Some(attr) = self.attr(root, NAME) else {
+            return Ok(Vec::new());
+        };
+        let Attr::Dict(items) = &self.module.attrs[attr] else {
+            return invalid(format!("{NAME} is no dictionary of axes"));
+        };
+        let speed = |name: &str, attr: AttrId| -> Result<f64, Error> {
+            let speed = match &self.module.attrs[attr] {
+                Attr::Float { ty, bits } => self.float(*ty, *bits),
+                Attr::Integer { value, .. } => Some(*value as f64),
+                _ => None,
+            };
+            let speed = speed.filter(|speed| speed.is_finite() && *speed > 0.0);
+            speed.ok_or_else(|| Error::invalid(format!("{NAME} says no bytes a second for axis {name}")))
+        };
+        items.iter().map(|(name, attr)| Ok((self.meshes.axis_named(name)?, speed(name, *attr)?))).collect()
     }
 
     // --- the module --------------------------------------------------------------------------
@@ -2258,6 +2285,29 @@ mod tests {
             .filter_map(|node| match &node.op { Op::Composite(found) => Some(&found.attrs), _ => None })
             .collect();
         assert_eq!(composites, [&vec![("k".to_owned(), Setting::Integer(2))]]);
+    }
+
+    /// What a program says of its links along its meshes' axes, by their names, is each axis's speed; an axis that no
+    /// mesh names is no axis to say it of.
+    #[test]
+    fn the_links_a_program_says_are_along_its_axes() {
+        let read = |links: &str| {
+            let ty = "tensor<4xf32>";
+            let module = format!(
+                "\"builtin.module\"() ({{
+                   \"sdy.mesh\"() <{{mesh = #sdy.mesh<[\"data\"=2, \"model\"=2]>, sym_name = \"mesh\"}}> : () -> ()
+                   \"func.func\"() <{{sym_name = \"main\", function_type = ({ty}) -> {ty}}}> ({{
+                     ^bb0(%x: {ty}):
+                     \"func.return\"(%x) : ({ty}) -> ()
+                   }}) : () -> ()
+                 }}) {{mhlo.num_partitions = 4 : i32, rime.links = {{{links}}}}} : () -> ()"
+            );
+            Program::read(module.as_bytes()).map(|program| program.links)
+        };
+        let links = read("data = 1.0e+09 : f64, model = 4.5e+11 : f64").expect("links");
+        assert_eq!(links, [(Axis { stride: 2, size: 2 }, 1e9), (Axis { stride: 1, size: 2 }, 4.5e11)]);
+        assert!(read("rows = 1.0e+09 : f64").is_err());
+        assert!(read("data = 0.0 : f64").is_err());
     }
 
     /// JAX's `ragged_all_to_all` within `shard_map` is a custom call whose devices its configuration says; its updates

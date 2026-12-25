@@ -1059,7 +1059,9 @@ fn parse_buffer_dtype(s: &str) -> PyResult<BufferDType> {
         "f64" | "float64" => Ok(BufferDType::F64),
         "f8e4m3" | "f8e4m3fn" | "float8_e4m3fn" => Ok(BufferDType::F8E4M3Fn),
         "f8e5m2" | "float8_e5m2" => Ok(BufferDType::F8E5M2),
+        "f8e8m0" | "f8e8m0fnu" | "float8_e8m0fnu" => Ok(BufferDType::F8E8M0Fnu),
         "f4e2m1" | "f4e2m1fn" | "float4_e2m1fn" | "nvfp4" | "mxfp4" => Ok(BufferDType::F4E2M1Fn),
+        "s8" | "i8" | "int8" => Ok(BufferDType::S8),
         "u8" | "uint8" => Ok(BufferDType::U8),
         "u16" | "uint16" => Ok(BufferDType::U16),
         "s32" | "i32" | "int32" => Ok(BufferDType::S32),
@@ -3741,11 +3743,12 @@ fn codegen_emit_depthwise_conv1d_bwd_ptx<'py>(
 /// Emits a channel walk's launches through its scratch: the diagonal recurrence `h_t = exp(g_t) h_{t-1} + x_t`
 /// (HGRN's, RG-LRU's and MinGRU's carry), its forward (`x`, `g [B, T, C / gate_group]`, `state [B, C]` fp32 and
 /// the optional `starts [B, T]` S32 to `y`, `final` and each span's entering state) or its `backward` (with the
-/// forward's entering states in the state's place, `dy` and `dfinal`, to `dx`, `dg` and `dstate`); `launches`,
-/// each its stage (`summary`, `join` or `walk`), kernel and composite bindings; `scratch`, its buffers' bytes;
-/// `layout`, its programs (`tokens`, the span the composites' `span_tokens` names): at `span_tokens` where stated
-/// (whole turns, another part's layout), else those the device's `sm_count` multiprocessors derive (zero: the
-/// target's catalog part's), as XLA's planner derives them (`codegen_plan_xla_composite`'s `sm_count`).
+/// forward's entering states in the state's place, `dy` and `dfinal`, to `dx`, `dg [B, T, C / gate_group]` and
+/// `dstate`); `launches`, each its stage (`summary`, `join`, `walk` or, a group's parts summed, `reduce`), kernel and
+/// composite bindings; `scratch`, its buffers' bytes; `layout`, its programs (`tokens`, the span the composites'
+/// `span_tokens` names): at `span_tokens` where stated (whole turns, another part's layout), else those the
+/// device's `sm_count` multiprocessors derive (zero: the target's catalog part's), as XLA's planner derives them
+/// (`codegen_plan_xla_composite`'s `sm_count`).
 #[pyfunction]
 #[pyo3(signature = (
     target_sm,
@@ -4818,6 +4821,7 @@ fn codegen_plan_xla_composite<'py>(
                     Some(dims) => out.set_item("output_dims", output_dims_to_py(py, &dims)?)?,
                     None => out.set_item("output_dims", py.None())?,
                 }
+                out.set_item("splits", res.splits)?;
             }
             PlanOutcome::Declined(reason) => {
                 out.set_item("admitted", false)?;
@@ -4828,6 +4832,7 @@ fn codegen_plan_xla_composite<'py>(
                 out.set_item("result_layouts", Vec::<Vec<u32>>::new())?;
                 out.set_item("output_aliases", Vec::<(u32, u32)>::new())?;
                 out.set_item("output_dims", py.None())?;
+                out.set_item("splits", py.None())?;
             }
         },
         Err(err) => return Err(map_xla_plan_error(err)),

@@ -293,7 +293,8 @@ fn build_stage4_gemm_abi_and_params(
     let in_mask = mma_dtype_mask(req.dtype);
     let out_mask = output_buffer_dtype_mask(req.output_dtype);
     let f32_mask = dtype_bit(BufferDType::F32);
-    let u8_mask = dtype_bit(BufferDType::U8) | dtype_bit(BufferDType::F8E4M3Fn);
+    let e4m3_u8_mask = dtype_bit(BufferDType::U8) | dtype_bit(BufferDType::F8E4M3Fn);
+    let e8m0_u8_mask = dtype_bit(BufferDType::U8) | dtype_bit(BufferDType::F8E8M0Fnu);
     let d_any = DimConstraint::AnyPos;
     let eq_m = DimConstraint::EqArgDim { arg: 0, dim: 0 };
     // The product's columns: B's rows, or its two parts' (`b_parts == 2`, a gated pair's halves apart).
@@ -441,7 +442,9 @@ fn build_stage4_gemm_abi_and_params(
         }
         GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4 => {
             // Derive scale extent from logical K for both packed `U8 [M, K/2]` and native `F4E2M1Fn [M, K]`.
-            let logical_div = if matches!(req.dtype, MmaDType::NvFp4) { 16u16 } else { 32u16 };
+            let is_nvfp4 = matches!(req.dtype, MmaDType::NvFp4);
+            let logical_div = if is_nvfp4 { 16u16 } else { 32u16 };
+            let sf_mask = if is_nvfp4 { e4m3_u8_mask } else { e8m0_u8_mask };
             params.push(PtxParam { name: "p_sfa".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             params.push(PtxParam { name: "p_sfb".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             if spec.input_tiled_scales {
@@ -450,7 +453,7 @@ fn build_stage4_gemm_abi_and_params(
                     DimConstraint::LogicalCeilDivArgDim { arg: 0, dim: 1, div: tile_k_div };
                 param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
                 arg_specs.push(FormalBufferSpec {
-                    dtype_mask: u8_mask,
+                    dtype_mask: sf_mask,
                     rank: Some(4),
                     dims: [
                         DimConstraint::CeilDivArgDim { arg: 0, dim: 0, div: 128 },
@@ -463,7 +466,7 @@ fn build_stage4_gemm_abi_and_params(
                 });
                 param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
                 arg_specs.push(FormalBufferSpec {
-                    dtype_mask: u8_mask,
+                    dtype_mask: sf_mask,
                     rank: Some(4),
                     dims: [
                         DimConstraint::CeilDivArgDim { arg: 1, dim: b_n_dim, div: 128 },
@@ -478,14 +481,14 @@ fn build_stage4_gemm_abi_and_params(
                 let k_blocks = DimConstraint::LogicalDivArgDim { arg: 0, dim: 1, div: logical_div };
                 param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
                 arg_specs.push(FormalBufferSpec {
-                    dtype_mask: u8_mask,
+                    dtype_mask: sf_mask,
                     rank: Some(2),
                     dims: [eq_m, k_blocks, d_any, d_any, d_any],
                     same_dtype_as_arg: None,
                 });
                 param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
                 arg_specs.push(FormalBufferSpec {
-                    dtype_mask: u8_mask,
+                    dtype_mask: sf_mask,
                     rank: Some(2),
                     dims: [eq_n, k_blocks, d_any, d_any, d_any],
                     same_dtype_as_arg: None,
@@ -574,12 +577,14 @@ fn build_stage4_gemm_abi_and_params(
     scalar_rules.push(ScalarParamRule::Any);
 
     if req.output_dtype.is_block_quant() {
-        let blk = if matches!(req.output_dtype, GemmOutputDType::NvFp4) { 16u16 } else { 32u16 };
+        let is_nvfp4_out = matches!(req.output_dtype, GemmOutputDType::NvFp4);
+        let blk = if is_nvfp4_out { 16u16 } else { 32u16 };
+        let out_sf_mask = if is_nvfp4_out { e4m3_u8_mask } else { e8m0_u8_mask };
         let mul = halved;
         let scale_spec = if req.tiled_scales {
-            FormalBufferSpec { dtype_mask: u8_mask, rank: Some(4), dims: [DimConstraint::DivArgDim { arg: 0, dim: 0, div: 128 }, DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: 4 * blk * mul }, DimConstraint::Fixed(32), DimConstraint::Fixed(16), DimConstraint::AnyPos], same_dtype_as_arg: None }
+            FormalBufferSpec { dtype_mask: out_sf_mask, rank: Some(4), dims: [DimConstraint::DivArgDim { arg: 0, dim: 0, div: 128 }, DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: 4 * blk * mul }, DimConstraint::Fixed(32), DimConstraint::Fixed(16), DimConstraint::AnyPos], same_dtype_as_arg: None }
         } else {
-            FormalBufferSpec { dtype_mask: u8_mask, rank: Some(2), dims: [eq_m, DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: blk * mul }, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None }
+            FormalBufferSpec { dtype_mask: out_sf_mask, rank: Some(2), dims: [eq_m, DimConstraint::DivArgDim { arg: 1, dim: b_n_dim, div: blk * mul }, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None }
         };
         params.push(PtxParam { name: "p_out_scales".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceRet(1));
@@ -1177,8 +1182,15 @@ fn build_stage4_hopper_wgmma(
             }
         }
     };
-    // Ping-pong: each warpgroup takes every other tile, its turn `%r_citer`.
-    rings.push(side("%r_citer").consume_wgmma(&mut body, false, multiply, promote));
+    // Ping-pong: each warpgroup takes every other tile, its turn `%r_citer`. Step scales read each step's products as
+    // they land; plain sums leave them in flight.
+    let consumer = side("%r_citer");
+    let steps = hooks.packed_depth(req).map(|_| req.k.div_ceil(plan.tile_k));
+    rings.push(if has_step_scales {
+        consumer.consume_wgmma_read(&mut body, false, multiply, promote)
+    } else {
+        consumer.consume_wgmma(&mut body, false, steps, multiply)
+    });
     if has_step_scales {
         for fi in 0..n_acc_regs {
             body.push(format!("mov.f32 %f{fi}, %f_s{fi};"));
@@ -1387,7 +1399,8 @@ fn build_stage4_hopper_wgmma(
         PtxRegDecl::named(
             PtxType::Pred,
             &[
-                "%p_t0", "%p_prod", "%p_tdone", "%p_kdone", "%p_wait", "%p_wrap", "%p_owner", "%p_m_ok", "%p_r0_ok", "%p_r1_ok", "%p_col_ok",
+                "%p_t0", "%p_prod", "%p_tdone", "%p_kdone", "%p_wait", "%p_held", "%p_wrap", "%p_owner", "%p_m_ok",
+                "%p_r0_ok", "%p_r1_ok", "%p_col_ok",
                 "%p_store", "%p_ps0", "%p_sig_zero", "%p_qfin", "%p_qgt8", "%p_qpos",
             ],
         ),
@@ -1403,7 +1416,7 @@ fn build_stage4_hopper_wgmma(
                 "%r_par", "%r_epar", "%r_pbar", "%r_psbase", "%r_fpar_mask", "%r_bit", "%r_tkt",
                 "%r_piter",
                 "%r_citer", "%r_owner", "%r_tile_idx", "%r_mt", "%r_nt", "%r_arow", "%r_bcol",
-                "%r_bcol_u", "%r_kidx", "%r_boff", "%r_fbar", "%r_sbase", "%r_bbase",
+                "%r_bcol_u", "%r_kidx", "%r_boff", "%r_hoff", "%r_fbar", "%r_sbase", "%r_bbase",
                 "%r_kcoord", "%r_da", "%r_db", "%r_twg", "%r_w4", "%r_ln", "%r_grp", "%r_lquad",
                 "%r_pr", "%r_gr0", "%r_gr1", "%r_gc_tile", "%r_gc0", "%r_gcol", "%r_bcol_ep",
                 "%r_cvt", "%r_ps0", "%r_ps1", "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5",

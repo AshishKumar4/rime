@@ -267,7 +267,7 @@ impl Writer<'_> {
         let results = self.named(&results);
         let mut frame = Frame { args, work, results };
         frame.drop_unused();
-        frame.join(self.program, crate::partition::sent_at_start(self.device));
+        frame.join(self.program, crate::partition::sent_at_start(self.device, &self.program.links));
         Ok(frame)
     }
 

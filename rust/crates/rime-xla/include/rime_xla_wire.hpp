@@ -49,6 +49,9 @@ enum class Dtype : uint8_t {
   kU64 = 10,
   kPred = 11,
   kU8 = 12,
+  kS8 = 13,
+  kF8E8M0Fnu = 14,
+  kF4E2M1Fn = 15,
 };
 
 struct TensorDesc {

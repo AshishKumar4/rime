@@ -927,7 +927,10 @@ pub fn legalize_gemm_isa_request(
     };
     let mut isa_plan =
         legalize_nvidia_request_with_facts(legalize_req, facts).map_err(GemmPlanError::Legalize)?;
+    // A K-major box's rows lie in the stage's swizzle; a kernel gradient's MN-major ones each in its own columns',
+    // which its ABI's tensor maps state (`grouped::TgmmLoads::MnMajor`).
     if plan.uses_tma
+        && !super::plan::tgmm_mn_rows(req)
         && matches!(
             exec_family,
             NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem

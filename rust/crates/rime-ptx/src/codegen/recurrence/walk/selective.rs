@@ -22,14 +22,21 @@ use super::*;
 use crate::codegen::recurrence::gates::{GATE_LAW_F32, LN_2_BITS, emit_sigmoid, emit_softplus};
 use crate::codegen::recurrence::lanes::emit_mask_ptr;
 
-/// A selective walk's values a token of its turn, a thread's registers at its walk back's peak: its step, its write
-/// `delta x`, its output's cotangent, the two sums its gradients gather, and a state's decay, entering state and
-/// halved B and C gradient.
-const TURN_VALUES: u32 = 8;
+/// A selective walk's registers a token of its turn as ptxas allocates its walk back, the walk's peak: its step, its
+/// write `delta x`, its output's cotangent, the two sums its gradients gather, a state's decay, entering state and
+/// halved B and C gradient, and its three predicates (whether it lies in the row, in the call, and opens a
+/// document: `emit_tokens`), which past a thread's seven predicate registers ptxas holds in general ones; eleven
+/// values, which ptxas's unrolled walk of the states holds at 24 registers a token (measured on sm_90a and sm_103a
+/// at 16 states, `ptxas_xla_cert`'s selective cases: 453 registers at a turn of 16, 257 at 8).
+const TURN_VALUES: u32 = 24;
 
 /// A forked walk's further registers a token of its turn (`WalkSlots`): its table addresses, the slot it loads, its
-/// gradient's and the held slot it stores, a pair each.
-const FORKED_VALUES: u32 = 6;
+/// gradient's and the held slot it stores, a pair each, and its two predicates (whether it takes states up and
+/// whether it leaves them).
+const FORKED_VALUES: u32 = 8;
+
+/// The tokens of a turn whose B and C rows a walk back holds at once (`WalkBody::chunk`).
+const CHUNK: u32 = 4;
 
 /// A token's registers in a turn of a walk, forked or not.
 fn turn_values(forked: bool) -> u32 {
@@ -37,9 +44,9 @@ fn turn_values(forked: bool) -> u32 {
 }
 
 /// A thread's registers beside its turn's (`TURN_VALUES`): its rates, its states' carries and its rates' gradient a
-/// state each, its skip, its bias and their gradients, and the walk's scalars.
+/// state each, its skip, its bias and their gradients, a chunk's B and C rows (`CHUNK`), and the walk's scalars.
 fn held(states: u32) -> u32 {
-    3 * states + 4 + WALK_SCALARS
+    3 * states + 4 + 2 * CHUNK + WALK_SCALARS
 }
 
 /// The turn of a selective walk of `states` states, both directions': the most tokens, a power of two, whose values
@@ -79,17 +86,9 @@ pub(super) fn smem_bytes(layout: &WalkLayout, states: u32, backward: bool, stage
 /// A decay's and the step's exponential, the hardware's (mamba_ssm's `exp2f` of a scaled argument).
 const EX2: &str = "ex2.approx.ftz.f32";
 const ONE: &str = "0f3f800000";
-const ZERO: &str = "0f00000000";
 
 fn names(prefix: &str, count: u32) -> Vec<String> {
     (0..count).map(|i| format!("{prefix}{i}")).collect()
-}
-
-/// A shuffle of `src` to the lane `offset` across into `dst`, through the transfers' words.
-fn emit_exchange(body: &mut Vec<String>, src: &str, dst: &str, offset: u32) {
-    body.push(format!("mov.b32 %b_shfl_in, {src};"));
-    body.push(format!("shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {offset}, 31, 0xffffffff;"));
-    body.push(format!("mov.b32 {dst}, %b_shfl_out;"));
 }
 
 /// One halving of a pair of values across lanes `offset` apart: a lane whose bit `offset` is set keeps the upper
@@ -141,12 +140,6 @@ impl WalkBody<'_> {
     /// A selective walk's per-state registers under `prefix`, its channel's (`cells`).
     fn state_names(&self, prefix: &str) -> Vec<String> {
         self.cells(prefix).concat()
-    }
-
-    /// `%r_smem`: the launch's shared memory.
-    fn emit_smem(&self, body: &mut Vec<String>) {
-        body.push(format!("mov.u64 %rd_el, {SMEM_SYMBOL};"));
-        body.push("cvt.u32.u64 %r_smem, %rd_el;".into());
     }
 
     /// The thread's channel's rates into `%f_A`, times `log2(e)` (its decays' `ex2` reads them so); where `skip`,
@@ -433,7 +426,7 @@ impl WalkBody<'_> {
 
     /// The tokens of a chunk of staged values a transfer moves: four, or the turn where shorter.
     fn chunk(&self) -> u32 {
-        self.layout.turn.min(4)
+        self.layout.turn.min(CHUNK)
     }
 
     /// Each span's map to the scratch's maps: each state's decay `prod a_t` (rows `n`) and its last state from zero
@@ -1077,7 +1070,7 @@ mod tests {
         let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let mut spanned = 0;
         for (rows, length, channels, states, starts, biased) in
-            [(2usize, 40usize, 64usize, 4usize, true, true), (1, 7, 32, 16, false, false), (2, 33, 96, 5, true, false)]
+            [(2usize, 40usize, 64usize, 4usize, true, true), (1, 3, 32, 16, false, false), (2, 33, 96, 5, true, false)]
         {
             let walk = spec(rows as u32, length as u32, channels as u32, states as u32, starts, biased);
             let n = rows * length * channels;

@@ -121,7 +121,7 @@ structure codegen.abi.FormalTmaExpectation where
   oob_fill : codegen.tma.TmaOobFill
 
 /-- [rime_ptx::codegen::tma::BufferDType]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1126:0-1140:1
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1126:0-1142:1
     Visibility: public -/
 @[rime_discriminant u8]
 inductive codegen.tma.BufferDType where
@@ -138,6 +138,8 @@ inductive codegen.tma.BufferDType where
 | S64 : codegen.tma.BufferDType
 | U64 : codegen.tma.BufferDType
 | F4E2M1Fn : codegen.tma.BufferDType
+| S8 : codegen.tma.BufferDType
+| F8E8M0Fnu : codegen.tma.BufferDType
 
 /-- [rime_ptx::codegen::abi::FormalParamRole]
     Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 168:0-178:1
@@ -453,7 +455,7 @@ structure codegen.abi.CertifiedLaunch where
   bindings : alloc.vec.Vec codegen.tma.KernelParamBinding
 
 /-- [rime_ptx::codegen::tma::BufferContract]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1219:0-1223:1
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1231:0-1235:1
     Visibility: public -/
 structure codegen.tma.BufferContract where
   dtype : codegen.tma.BufferDType
@@ -844,7 +846,7 @@ structure codegen.gemm.plan.GemmLaunchPlan where
   active_ctas : Std.U32
 
 /-- [rime_ptx::codegen::gemm::plan::RawOperand]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2072:0-2075:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2112:0-2115:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.RawOperand where
@@ -852,14 +854,14 @@ inductive codegen.gemm.plan.RawOperand where
 | Packed : Std.U32 → Std.U32 → codegen.gemm.plan.RawOperand
 
 /-- [rime_ptx::codegen::gemm::plan::GemmReads]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2162:0-2165:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2202:0-2205:1
     Visibility: public -/
 structure codegen.gemm.plan.GemmReads where
   a : Option codegen.gemm.plan.RawOperand
   b : Option codegen.gemm.plan.RawOperand
 
 /-- [rime_ptx::codegen::gemm::plan::GemmRows]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2175:0-2181:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2215:0-2221:1 -/
 structure codegen.gemm.plan.GemmRows where
   a_tma : Bool
   b_tma : Bool

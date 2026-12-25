@@ -23,6 +23,7 @@
 //! once where words agree (`shadow`), and clusters that do the same run once (`followers`).
 
 mod affine;
+mod alike;
 mod followers;
 #[cfg(test)]
 pub(crate) mod launch;
@@ -391,6 +392,9 @@ pub(crate) struct Program<'a> {
     turn_waits: Vec<usize>,
     turn_ranks: Vec<u32>,
     n_regs: usize,
+    /// By its first statement, each loop whose alike turns a warp takes at once ([`alike`]): a word a statement, which
+    /// every step looks at.
+    alike: Vec<Option<Box<alike::Alike>>>,
 }
 
 /// Numbers for registers and constants.
@@ -594,12 +598,14 @@ impl<'a> Program<'a> {
             turn_waits: Vec::new(),
             turn_ranks: Vec::new(),
             n_regs,
+            alike: Vec::new(),
         };
         program.find_differences();
         program.find_turns()?;
         for Loop { first, last } in program.loops.clone() {
             program.ops[last].counts = program.counts(first..last + 1);
         }
+        program.alike = alike::find(&program);
         Ok(program)
     }
 
@@ -713,24 +719,80 @@ impl<'a> Program<'a> {
         }
     }
 
-    /// Whether the kernel does anything else with the address in parameter `name` than read and write global memory
-    /// some way from it.
-    pub(crate) fn looks_at(&self, name: &str) -> bool {
-        let named = |constant: &Constant| matches!(constant, Constant::Symbol(known) if known == name);
-        let Some((symbol, _)) = self.constants.iter().find(|(_, constant)| named(constant)) else {
-            return false;
-        };
+    /// Which of the parameters `names` hold an address that the kernel does anything else with than read and write
+    /// global memory some way from it.
+    pub(crate) fn looks_at(&self, names: &[&str]) -> Vec<bool> {
+        let each = names.chunks(u64::BITS as usize).map(|names| (names.len(), self.looks_at_each(names)));
+        each.flat_map(|(count, looks)| (0..count).map(move |nth| (looks >> nth) & 1 == 1)).collect()
+    }
+
+    /// Of no more parameters `names` than a word has bits, the word of those whose address the kernel looks at, as each
+    /// statement finds what its registers may hold where each path to it leaves them.
+    fn looks_at_each(&self, names: &[&str]) -> u64 {
+        let mut symbols = vec![0u64; self.n_regs];
+        for (reg, constant) in &self.constants {
+            if let Constant::Symbol(name) = constant {
+                let nths = names.iter().enumerate().filter(|(_, known)| **known == name.as_str());
+                symbols[*reg as usize] = nths.fold(0, |bits, (nth, _)| bits | (1 << nth));
+            }
+        }
+        // What goes some way from an address: a sum or difference with it, a copy, and a product added to it.
         let goes_on = |op: &Op| {
-            let further = [ScalarOp::AddU64, ScalarOp::SubU64, ScalarOp::MovU64, ScalarOp::CvtaGlobalU64];
-            matches!(op.inst, PtxInst::Scalar { op, .. } if further.contains(&op))
+            use ScalarOp::{AddU64, CvtaGlobalU64, MadLoU64, MovU64, SubU64};
+            matches!(op.inst, PtxInst::Scalar { op: AddU64 | SubU64 | MovU64 | CvtaGlobalU64 | MadLoU64, .. })
         };
-        let mut from = vec![false; self.n_regs];
-        self.spread(&mut from, |op, has| match &op.inst {
-            PtxInst::Load { space: Space::Param, addr, .. } => reg_of(&addr.base) == *symbol,
-            _ => has && goes_on(op),
-        });
-        let any = |regs: &[u32]| regs.iter().any(|reg| from[*reg as usize]);
-        self.ops.iter().any(|op| !goes_on(op) && (any(&op.srcs) || any(&op.decides)))
+        let named = |op: &Op| match &op.inst {
+            PtxInst::Load { space: Space::Param, addr, .. } => symbols[reg_of(&addr.base) as usize],
+            _ => 0,
+        };
+        // The registers that may hold some way from one on some path, and where each is among them.
+        let mut may = vec![false; self.n_regs];
+        self.spread(&mut may, |op, has| named(op) != 0 || has && goes_on(op));
+        let mut place = vec![usize::MAX; self.n_regs];
+        let mayhold: Vec<u32> = (0..self.n_regs as u32).filter(|reg| may[*reg as usize]).collect();
+        mayhold.iter().enumerate().for_each(|(at, reg)| place[*reg as usize] = at);
+        let of = |held: &[u64], regs: &[u32]| {
+            regs.iter().filter(|reg| place[**reg as usize] != usize::MAX).fold(0, |bits, reg| bits | held[place[*reg as usize]])
+        };
+        // What each may hold as each statement begins, on the paths to it so far, and which statements those reach.
+        let mut begins = vec![vec![0u64; mayhold.len()]; self.ops.len()];
+        let mut reached = vec![false; self.ops.len()];
+        let mut next = Vec::new();
+        if !self.ops.is_empty() {
+            reached[0] = true;
+            next.push(0);
+        }
+        while let Some(pc) = next.pop() {
+            let op = &self.ops[pc];
+            let mut held = begins[pc].clone();
+            let carried = named(op) | if goes_on(op) { of(&held, &op.srcs) } else { 0 };
+            for def in op.defs.iter().map(|def| place[*def as usize]).filter(|at| *at != usize::MAX) {
+                // A guarded statement may leave what was there.
+                held[def] = carried | if op.guard.is_some() { held[def] } else { 0 };
+            }
+            let to = matches!(op.inst, PtxInst::Bra { .. }).then_some(op.target);
+            let ends = matches!(op.inst, PtxInst::Ret | PtxInst::Bra { .. }) && op.guard.is_none();
+            for after in to.into_iter().chain((!ends).then_some(pc + 1)).filter(|after| *after < self.ops.len()) {
+                let mut grown = !std::mem::replace(&mut reached[after], true);
+                for (was, now) in begins[after].iter_mut().zip(&held) {
+                    grown |= now & !*was != 0;
+                    *was |= now;
+                }
+                if grown {
+                    next.push(after);
+                }
+            }
+        }
+        // A product added to an address goes on from it; a product of the address looks at it, as does anything else.
+        let mut looks = 0;
+        for ((op, held), _) in self.ops.iter().zip(&begins).zip(&reached).filter(|(_, reached)| **reached) {
+            looks |= match &op.inst {
+                PtxInst::Scalar { op: ScalarOp::MadLoU64, .. } => of(held, &op.srcs[..2]),
+                _ if goes_on(op) => 0,
+                _ => of(held, &op.srcs) | of(held, &op.decides),
+            };
+        }
+        looks
     }
 
     /// Every instruction the audit must witness: the synchronization itself, and the back edges of
@@ -1387,6 +1449,8 @@ pub(crate) struct Coverage {
     /// The launches being run, and how many there were before.
     launches: Vec<LaunchCoverage>,
     before: usize,
+    /// Turns of loops that warps took at once ([`alike`]).
+    pub(crate) alike_turns: u64,
 }
 
 /// How a statement moves some of a buffer.
@@ -1441,6 +1505,7 @@ impl Coverage {
             moved: vec![None; program.len()],
             launches: Vec::new(),
             before: 0,
+            alike_turns: 0,
         }
     }
 
@@ -1485,6 +1550,7 @@ impl Coverage {
             needs: BTreeMap::new(),
             moved: vec![None; self.moved.len()],
             before: self.before,
+            alike_turns: 0,
             launches: launches
                 .map(|l| LaunchCoverage {
                     written: written(l),
@@ -1497,6 +1563,7 @@ impl Coverage {
 
     /// Adds what `other` saw, which [`Self::apart`] made.
     pub(crate) fn add(&mut self, other: Self) {
+        self.alike_turns += other.alike_turns;
         self.executed.iter_mut().zip(other.executed).for_each(|(ran, other)| *ran |= other);
         other.moves.into_iter().for_each(|((buffer, pc), moves)| self.add_moves(buffer, pc, moves));
         other.needs.into_iter().for_each(|(buffer, bytes)| self.note_need(buffer, bytes));
@@ -1664,6 +1731,8 @@ struct Warp {
     past: Vec<Knowledge>,
     /// Laps taken of each of the program's loops.
     laps: Vec<u32>,
+    /// Of each of the program's loops, how the warp fared taking its turns at once ([`alike`]).
+    alike_tries: Vec<alike::Tries>,
     /// What its products so far had reason to wait for, what its loads had, and what it needed to know to
     /// read values out of shared memory that may steer it.
     product_needs: Knowledge,
@@ -1763,6 +1832,7 @@ impl Warp {
             polled: [(usize::MAX, 0); LANES],
             past: Vec::new(),
             laps: vec![0; program.loops.len()],
+            alike_tries: vec![alike::Tries::default(); program.loops.len()],
             product_needs: Vec::new(),
             load_needs: Vec::new(),
             informed: Vec::new(),
@@ -2347,6 +2417,9 @@ impl<'a> Machine<'a> {
         let program = self.program;
         let mut moved = false;
         loop {
+            if let Some(alike) = program.alike.get(pc).and_then(Option::as_ref) {
+                self.take_alike_turns((c, w), mask, alike);
+            }
             self.note_visit(w, mask, pc);
             if self.tally.is_some() {
                 self.note_flight((c, w), mask, pc);
