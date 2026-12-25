@@ -47,7 +47,7 @@ use crate::codegen::rows::plan::{
     validate_swiglu_spec, validate_top_k_mask_spec,
 };
 use crate::codegen::rows::pointwise::{
-    MhcCollapsedOptions, MhcStreamMixOptions, MixedSourcesOptions,
+    MhcCollapsedOptions, MhcStreamMixOptions, MixedSourcesOptions, mixed_sources_est_regs,
     validate_mixed_sources_plan_with_options,
 };
 use crate::codegen::rows::row_map::RowMapSpec;
@@ -1401,7 +1401,13 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, 0))
+            Ok((
+                work,
+                programs,
+                plan.threads_per_block,
+                plan.total_smem_bytes,
+                mixed_sources_est_regs(opts),
+            ))
         }
         RowPriceSpec::GatedRead(spec) => {
             let plan = validate_gated_read_spec(spec, None, *facts)?;

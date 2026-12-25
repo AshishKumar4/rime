@@ -2770,6 +2770,18 @@ struct MixedSourcesSmemLayout {
     q_stage_cols: u32,
 }
 
+/// Conservative per-thread register estimate for [`emit_mixed_sources_ptx_with_options`],
+/// shared by layout/occupancy validation and CM02 row thread selection.
+pub(crate) const fn mixed_sources_est_regs(opts: MixedSourcesOptions) -> u32 {
+    if opts.backward && opts.is_table_folded() {
+        112
+    } else if opts.backward {
+        80
+    } else {
+        56
+    }
+}
+
 fn validate_mixed_sources_layout(
     spec: MixedSourcesSpec,
     opts: MixedSourcesOptions,
@@ -2779,6 +2791,10 @@ fn validate_mixed_sources_layout(
         return Err(RowSpecError::InvalidChainConfig);
     }
     let mut plan = validate_mixed_sources_spec(spec, facts)?;
+    let est_regs = mixed_sources_est_regs(opts);
+    if facts.block_registers / plan.threads_per_block < est_regs {
+        return Err(RowSpecError::InvalidThreadsPerBlock);
+    }
     let shares_off = plan.reduce_scratch_bytes;
     let src_slots: u32 = if opts.backward { 8 } else { 2 };
     let src_bytes = spec
@@ -2802,7 +2818,8 @@ fn validate_mixed_sources_layout(
         plan.total_smem_bytes = total;
         let fits_two = total <= facts.max_smem_bytes / 2
             && plan.threads_per_block <= 512
-            && plan.threads_per_block * 2 <= facts.resident_threads;
+            && plan.threads_per_block * 2 <= facts.resident_threads
+            && est_regs <= facts.block_registers / (plan.threads_per_block * 2);
         plan.min_cta_per_sm = if fits_two { 2 } else { 1 };
         return Ok((
             plan,
@@ -2895,13 +2912,6 @@ fn validate_mixed_sources_layout(
     }
     plan.stage_smem_bytes = total - shares_off;
     plan.total_smem_bytes = total;
-    let est_regs: u32 = if opts.backward && opts.is_table_folded() {
-        112
-    } else if opts.backward {
-        80
-    } else {
-        56
-    };
     let fits_two = total <= half_cap
         && plan.threads_per_block <= 512
         && plan.threads_per_block * 2 <= facts.resident_threads
