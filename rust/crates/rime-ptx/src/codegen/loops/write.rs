@@ -307,25 +307,20 @@ pub(super) fn write_phases(phases: &Phases, target: (bool, u64)) -> Result<Writt
     let low = body.out.op(Bank::B32, "and.b32", &[&low, &(VECTOR - 1).to_string()]);
     body.out.put(format!("setp.ne.u32 {unaligned}, {low}, 0;"));
     let mut given_at = 0usize;
-    let mut stored_from = 0usize;
-    let mut stored_at = Vec::with_capacity(phases.phases.len());
-    for loops in &phases.phases {
-        stored_at.push(stored_from);
-        stored_from += loops.outputs.len();
-    }
+    let slots = phases.slots();
     for (nth, ((loops, bound), (shares, starts))) in phases.phases.iter().zip(&phases.bound).zip(shares.iter().zip(&starts)).enumerate() {
         body.loops = loops;
         body.inputs = bound
             .iter()
             .map(|bound| match bound {
-                Some((phase, output)) => kernel_outputs[stored_at[*phase] + output].clone(),
+                Some((phase, output)) => kernel_outputs[slots[*phase][*output]].clone(),
                 None => {
                     given_at += 1;
                     kernel_inputs[given_at - 1].clone()
                 }
             })
             .collect();
-        body.outputs = kernel_outputs[stored_at[nth]..stored_at[nth] + loops.outputs.len()].to_vec();
+        body.outputs = slots[nth].iter().map(|slot| kernel_outputs[*slot].clone()).collect();
         for ((part, shares), first) in loops.parts.iter().zip(shares).zip(starts) {
             // A thread takes the steps of at most one part of a phase, and goes on to the barrier after it.
             let next = body.out.label();

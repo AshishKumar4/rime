@@ -3177,7 +3177,11 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 tensor(Dtype::S32, &[5]),
             ],
             results: vec![tensor(Dtype::F32, &[4, 256, 128])],
-            attrs: vec![("uses_pdl".into(), AttrValue::Bool(true))],
+            // A pair asked for: rows that lie take one CTA's tiles unasked.
+            attrs: vec![
+                ("uses_pdl".into(), AttrValue::Bool(true)),
+                ("requested_tile_m".into(), AttrValue::I64(256)),
+            ],
             has_inplace_accumulator: false,
             // Both row-major operands load as MN-major TMA tiles (`tgmm_mn_tma_swizzles`).
             expect_tma: 2,
