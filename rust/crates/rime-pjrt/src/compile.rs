@@ -640,7 +640,7 @@ impl Placer<'_> {
         mut steps: Vec<Step>,
         most: Option<u64>,
     ) -> Result<(Vec<Step>, rime_graph::Program, Plan), Error> {
-        let speeds = Speeds::of(self.device);
+        let speeds = Speeds::of(self.device, &self.program.links);
         let first = steps.clone();
         ahead::share(&mut steps, None, &self.tensors, &self.memory, &speeds);
         let (graph, plan) = self.plan(&steps)?;

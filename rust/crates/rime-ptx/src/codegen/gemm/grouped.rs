@@ -1308,8 +1308,13 @@ fn build_gmm_hopper(
             }
         }
     };
-    let consumed = ring.consume_wgmma(&mut body, a_copied, multiply, promote);
-    rings.push(consumed);
+    // Step scales read each step's products as they land; plain sums leave them in flight.
+    let steps = hooks.packed_depth(req).map(|_| req.k.div_ceil(tile_k));
+    rings.push(if has_step_scales {
+        ring.consume_wgmma_read(&mut body, a_copied, multiply, promote)
+    } else {
+        ring.consume_wgmma(&mut body, a_copied, steps, multiply)
+    });
 
     // Hopper Table 139 epilogue with ragged `row < gend && col < ldo`.
     if has_step_scales {
@@ -1413,7 +1418,7 @@ fn build_gmm_hopper(
             PtxType::Pred,
             &[
                 "%p_t0", "%p_aux", "%p_a0", "%p_prod", "%p_gdone", "%p_empty", "%p_tdone",
-                "%p_kdone", "%p_wait", "%p_wrap", "%p_r0_ok",
+                "%p_kdone", "%p_wait", "%p_held", "%p_wrap", "%p_r0_ok",
                 "%p_r1_ok", "%p_col_ok", "%p_store", "%p_ps0", "%p_sig_zero", "%p_v", "%p_r_in",
                 "%p_k_in",
             ],
@@ -1430,7 +1435,7 @@ fn build_gmm_hopper(
                 "%r_my_tile", "%r_stage", "%r_astage", "%r_rem", "%r_par", "%r_epar", "%r_pbar",
                 "%r_psbase", "%r_gstart",
                 "%r_gend", "%r_glen", "%r_gtm", "%r_gtiles", "%r_ltile", "%r_mt", "%r_nt",
-                "%r_arow", "%r_bcol", "%r_bcol_u", "%r_kidx", "%r_boff", "%r_fbar",
+                "%r_arow", "%r_bcol", "%r_bcol_u", "%r_kidx", "%r_boff", "%r_hoff", "%r_fbar",
                 "%r_sbase", "%r_bbase", "%r_kcoord", "%r_koff", "%r_off", "%r_lr", "%r_lc",
                 "%r_src_row", "%r_dst", "%r_remk", "%r_da", "%r_db", "%r_twg", "%r_w4", "%r_ln",
                 "%r_grp", "%r_lquad", "%r_pr", "%r_gr0", "%r_gr1", "%r_gc0", "%r_gcol", "%r_cvt",
@@ -4270,7 +4275,12 @@ fn build_tgmm_hopper(
                 }
             }
         };
-        rings.push(ring.consume_wgmma(body, copies, multiply, promote));
+        // Step scales read each step's products as they land; plain sums leave them in flight.
+        rings.push(if has_step_scales {
+            ring.consume_wgmma_read(body, copies, multiply, promote)
+        } else {
+            ring.consume_wgmma(body, copies, None, multiply)
+        });
 
         if has_step_scales {
             for fi in 0..n_acc_regs {
@@ -4340,7 +4350,7 @@ fn build_tgmm_hopper(
             PtxType::Pred,
             &[
                 "%p_tdone", "%p_kdone", "%p_v", "%p_r_in", "%p_k_in", "%p_wrap", "%p_r0_ok", "%p_r1_ok", "%p_col_ok",
-                "%p_store", "%p_sp0", "%p_t0", "%p_mz", "%p_cons", "%p_wait",
+                "%p_store", "%p_sp0", "%p_t0", "%p_mz", "%p_cons", "%p_wait", "%p_held",
             ],
         ),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
@@ -4351,7 +4361,8 @@ fn build_tgmm_hopper(
             &[
                 "%r_G", "%r_N", "%r_K", "%r_M_tok", "%r_M_src", "%r_tm", "%r_tn", "%r_tiles_per_g",
                 "%r_tiles_per_sg", "%r_total_tiles", "%r_tid", "%r_cx", "%r_smem", "%r_tile_idx",
-                "%r_stage", "%r_par", "%r_epar", "%r_kt", "%r_kidx", "%r_boff", "%r_pbar", "%r_fbar", "%r_psbase",
+                "%r_stage", "%r_par", "%r_epar", "%r_kt", "%r_kidx", "%r_boff", "%r_hoff", "%r_pbar", "%r_fbar",
+                "%r_psbase",
                 "%r_full_bars", "%r_empty_bars", "%r_tmad_bars", "%r_g", "%r_rem0", "%r_sp", "%r_rem1", "%r_mt", "%r_nt", "%r_nbase",
                 "%r_kbase", "%r_gstart", "%r_gend", "%r_glen", "%r_sp_sz", "%r_sstart", "%r_send",
                 "%r_t", "%r_sbase", "%r_el", "%r_lr", "%r_lt", "%r_gc", "%r_gt", "%r_val",

@@ -832,7 +832,7 @@ pub fn tgmm_operand_lies(req: GemmPlanRequest, family: NvidiaIsaFamily, gathered
     if gathered {
         return false;
     }
-    tgmm_mn_rows(req) && matches!(gemm_n_minor_swizzle(family, req.dtype, columns, SwizzleMode::B128), Some(_))
+    tgmm_mn_rows(req) && gemm_n_minor_swizzle(family, req.dtype, columns, SwizzleMode::B128).is_some()
 }
 
 /// Whether a kernel gradient's rows load by TMA as they lie (`grouped::TgmmLoads::MnMajor`, on a family whose

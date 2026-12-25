@@ -34,6 +34,7 @@ pub(super) fn lower(program: &Program, layout: &Layout, grid: &Grid) -> Result<(
         replicas: program.replicas,
         partitions: program.partitions,
         origins: BTreeMap::new(),
+        links: program.links.clone(),
     };
     let mut writer =
         Writer { from: program, layout, grid, to, scopes: Vec::new(), numbers: HashMap::new(), alone: Vec::new(), shared: BTreeSet::new() };
