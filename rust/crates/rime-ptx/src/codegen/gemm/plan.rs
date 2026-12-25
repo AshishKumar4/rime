@@ -848,6 +848,16 @@ pub fn gemm_row_stride_tma_aligned(dtype: MmaDType, k: u32) -> bool {
     }
 }
 
+/// Whether a kernel gradient's rows load by TMA as they lie (`grouped::TgmmLoads::MnMajor`, on a family whose
+/// descriptors read them MN-major): no table gathers them and both operands' rows (`N` and `K` columns) lie whole
+/// 16-byte pieces apart.
+pub fn tgmm_rows_lie(req: GemmPlanRequest) -> bool {
+    matches!(req.kind, GemmKernelKind::GroupedTgmm)
+        && matches!(req.gather_mode, GemmGatherMode::None)
+        && gemm_row_stride_tma_aligned(req.dtype, req.n)
+        && gemm_row_stride_tma_aligned(req.dtype, req.k)
+}
+
 /// Minimum `tile_n` needed so each output block-quantization segment is a whole multiple of its
 /// hardware block width (`32` for MXFP8, `16` for NVFP4), accounting for 2-CTA splits, warp-grid
 /// splits, and SwiGLU halving (`0` when `output_dtype` is not block-quantized).
@@ -1352,9 +1362,14 @@ fn blackwell_select_raw_tile(
         req.n
     };
     let grp_plain = is_grouped_unscaled_plain(req, min_1cta_tn);
+    // A kernel gradient whose rows TMA loads as they lie multiplies one CTA's tiles of 128 by up to 256 columns: a
+    // B300 ran them at 3.2 to 3.5 times a pair's 256 by 128 (row 20063).
+    let rows_lie = matches!(req.scale_mode, GemmScaleMode::None) && tgmm_rows_lie(req);
     let eff_tn = if req.requested_tile_n > 0 {
         req.requested_tile_n
     } else if is_dense_2cta_256n(req, facts, eff_m, eff_n, min_1cta_tn) {
+        256
+    } else if rows_lie && eff_n >= 256 {
         256
     } else if is_dense_odd_half_n(req, eff_n, min_1cta_tn) {
         eff_n / 2
@@ -1369,7 +1384,7 @@ fn blackwell_select_raw_tile(
     } else {
         64
     };
-    if blackwell_can_pair(req, facts, eff_tn) {
+    if !rows_lie && blackwell_can_pair(req, facts, eff_tn) {
         (256, eff_tn, 2)
     } else if is_odd_64_dense_m(req) {
         (64, eff_tn, 1)
