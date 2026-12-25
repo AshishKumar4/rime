@@ -1130,8 +1130,11 @@ fn qsa_ring_stages(req: AttentionPlanRequest, facts: NvidiaTargetFacts, is_bwd: 
         return 0;
     };
     let (bytes, macs) = qsa_step_work(req, is_bwd, block_q, block_kv);
+    // Its copies are `cp.async`: no deeper than their groups wait (`deepen_prefill`'s bounds), nor than its walk refills.
+    let walk = walk_tiles(false, req.seq_q, req.seq_kv, block_q, block_kv);
+    let refilled = at_most(walk.saturating_sub(1), CP_ASYNC_PENDING as u64 + 1);
     match ring.step(bytes, macs, req.dtype.element_bits(), 1) {
-        Some(step) => ring_stages(step),
+        Some(step) => at_most(ring_stages(step), refilled),
         None => 0,
     }
 }

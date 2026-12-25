@@ -3536,6 +3536,22 @@ private theorem pick_qsa_tc_tile_spec
       · rw [ite_eq_left rfl]
         exact pick_qsa_tc_for_bq_spec req facts true 64#u32 stages
 
+@[step]
+private theorem element_bits_spec (dt : codegen.ir.MmaDType) :
+    codegen.ir.MmaDType.element_bits dt ⦃ b => b.val = mmaElemBits dt ⦄ := by
+  cases dt <;> simp [codegen.ir.MmaDType.element_bits, mmaElemBits]
+
+@[step]
+private theorem walk_tiles_spec (is_bwd : Bool) (seq_q seq_kv block_q block_kv : Std.U32) :
+    codegen.attention.plan.walk_tiles is_bwd seq_q seq_kv block_q block_kv ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.walk_tiles
+  split <;> step*
+
+@[step]
+private theorem at_most_spec (a b : Std.U64) : codegen.attention.plan.at_most a b ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.at_most
+  split <;> exact (WP.spec_ok _).mpr trivial
+
 /-- What a QSA tensor-core candidate of `stages` stages certifies (`try_qsa_tensor_core`). -/
 private def QsaTc (req : codegen.attention.plan.AttentionPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts)
     (is_bwd : Bool) (block_q block_kv stages sm tm : Std.U32) : Prop :=
@@ -4130,11 +4146,6 @@ private theorem plan_attention_qsa_spec
         · rw [ite_eq_right Bool.false_ne_true, hreq_eq]; exact hscalar_tail
         · rw [ite_eq_left rfl, WP.spec_ok]; trivial
 
-@[step]
-private theorem element_bits_spec (dt : codegen.ir.MmaDType) :
-    codegen.ir.MmaDType.element_bits dt ⦃ b => b.val = mmaElemBits dt ⦄ := by
-  cases dt <;> simp [codegen.ir.MmaDType.element_bits, mmaElemBits]
-
 /-- `gradient_widths` never panics: its sums saturate. -/
 @[step]
 private theorem gradient_widths_spec (makes : codegen.attention.plan.BackwardMakes) (hd dv : Std.U64) :
@@ -4182,17 +4193,6 @@ private theorem prefill_step_work_spec (req : codegen.attention.plan.AttentionPl
   simp only [core.num.U64.saturating_mul, lift, bind_ok]
   step as ⟨i, _⟩
   split <;> step*
-
-@[step]
-private theorem walk_tiles_spec (is_bwd : Bool) (seq_q seq_kv block_q block_kv : Std.U32) :
-    codegen.attention.plan.walk_tiles is_bwd seq_q seq_kv block_q block_kv ⦃ _ => True ⦄ := by
-  unfold codegen.attention.plan.walk_tiles
-  split <;> step*
-
-@[step]
-private theorem at_most_spec (a b : Std.U64) : codegen.attention.plan.at_most a b ⦃ _ => True ⦄ := by
-  unfold codegen.attention.plan.at_most
-  split <;> exact (WP.spec_ok _).mpr trivial
 
 /-- `prefill_ring_stages` never panics. -/
 @[step]
