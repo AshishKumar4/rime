@@ -574,8 +574,25 @@ impl Fuser<'_> {
             needed: results.iter().copied().collect(),
             asked: HashMap::new(),
             groups: Vec::new(),
+            makes: HashMap::new(),
             fuser: self,
         };
+        let nodes = work.iter().filter_map(|work| if let Doing::Node(node) = &work.doing { Some(node) } else { None });
+        let makes: Vec<(Value, Making)> = nodes
+            .flat_map(|node| node.results.iter().map(move |value| (node, *value)))
+            .map(|(node, value)| {
+                let light = is_free(&node.op) || pass.side_by_side(node) || is_cheap(&node.op, pass.shape(value).element);
+                let making = if light {
+                    Making::Light(node.operands.clone())
+                } else if is_root(&node.op) {
+                    Making::Stored
+                } else {
+                    Making::Heavy
+                };
+                (value, making)
+            })
+            .collect();
+        pass.makes.extend(makes);
         // In reverse: work as it is, or a group.
         let mut found: Vec<Result<Work, usize>> = Vec::with_capacity(work.len());
         for work in work.into_iter().rev() {
@@ -764,6 +781,18 @@ struct Pass<'f, 'p> {
     /// The elements of each value that loops ask for, each with the group and part that does.
     asked: HashMap<Value, Vec<(usize, usize, Vec<Index>)>>,
     groups: Vec<Group>,
+    /// How each value that a node of the frame computes is made: see [`Making`].
+    makes: HashMap<Value, Making>,
+}
+
+/// How a node of a frame makes its results, for what computing one again at several places costs.
+enum Making {
+    /// In a few instructions of these operands (`is_cheap`, `is_free`).
+    Light(Vec<Value>),
+    /// Into memory, where a loop reads it (`is_root`).
+    Stored,
+    /// In more, which a loop that asks for it at several places would have stored.
+    Heavy,
 }
 
 impl Pass<'_, '_> {
@@ -856,14 +885,33 @@ impl Pass<'_, '_> {
         // behind what those loops read and write, and a loop of its own is a launch.
         // Where a loop asks for it at several places, as each turn of a prefix sum asks for the turn before it twice, it
         // is computed for each, which costs less than a launch while all of that is fewer turns than one is worth.
+        // So all it is made of, down to what is in memory, costs as little: one that costs more would be asked for at
+        // several places, and stored, a launch of its own for each.
         if is_cheap(&node.op, of.element) {
             let all: u64 = asked.iter().map(|(group, part, _)| self.groups[*group].parts[*part].steps()).sum();
-            return few && (once_each || all <= FOLD);
+            let again = all <= FOLD && self.light(&node.operands);
+            return few && (once_each || again);
         }
         let (first, _, _) = asked[0];
         let alone = once_each && asked.iter().all(|(group, _, _)| *group == first);
         let steps = asked.iter().map(|(group, part, _)| self.groups[*group].parts[*part].steps());
         few && alone && steps.sum::<u64>() <= of.count() as u64
+    }
+
+    /// Whether what `values` are made of, down to what is in memory, is all made in a few instructions.
+    fn light(&self, values: &[Value]) -> bool {
+        let (mut left, mut seen) = (values.to_vec(), HashSet::new());
+        while let Some(value) = left.pop() {
+            if self.needed.contains(&value) || !seen.insert(value) {
+                continue;
+            }
+            match self.makes.get(&value) {
+                Some(Making::Light(operands)) => left.extend(operands),
+                Some(Making::Heavy) => return false,
+                Some(Making::Stored) | None => {}
+            }
+        }
+        true
     }
 
     fn compute(&mut self, of: (usize, usize), node: &Node, at: Vec<Index>) {
