@@ -766,11 +766,12 @@ fn two_streams_cannot_have_collectives_at_once() {
 }
 
 /// A graph keeps its communicator, which is destroyed after it. Destroying one waits for the other ranks, and
-/// nothing else of the device waits for that.
+/// nothing else of the device waits for that: what the graph had is another tensor's while the other rank still has
+/// its own.
 #[test]
 fn a_communicator_goes_after_its_graphs_and_holds_nothing_up() {
     let mut driver = Driver::take();
-    let freed = on_ranks(2, |mut rank| {
+    on_ranks(2, |mut rank| {
         let world = rank.world();
         let word = rank.words(&[3]);
         let mut step = Step::new();
@@ -781,9 +782,10 @@ fn a_communicator_goes_after_its_graphs_and_holds_nothing_up() {
         drop(world);
         rank.replay(&mut graph);
         assert_eq!(rank.read(&word), [6]);
-        let address = address(&word);
+        let (at, bytes) = (address(&word), word.storage().len_bytes());
         if rank.number == 0 {
             drop((graph, word));
+            had_again(&rank.gpu, &mut rank.stream, bytes, at);
             rank.meet();
             rank.meet();
         } else {
@@ -793,16 +795,9 @@ fn a_communicator_goes_after_its_graphs_and_holds_nothing_up() {
             rank.meet();
             drop((graph, word));
         }
-        address
     });
-    for address in &freed {
-        driver.wait_for(&format!("free {address}"));
-    }
-    let free = driver.position(&format!("free {}", freed[0]));
     for communicator in communicators(&mut driver) {
-        let destroyed = format!("destroy-communicator {communicator}");
-        driver.wait_for(&destroyed);
-        assert!(free < driver.position(&destroyed), "{:#?}", driver.seen);
+        driver.wait_for(&format!("destroy-communicator {communicator}"));
     }
     assert_sound(&mut driver);
 }

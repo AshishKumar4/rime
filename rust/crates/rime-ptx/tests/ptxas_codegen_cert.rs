@@ -1317,7 +1317,8 @@ ptxas: &Path, version: Version) -> Report {
     // Heads 72 wide (DiT-XL's 1152 over 16 heads) and 8 wide, forward and backward on every family as the planner tiles
     // them: tiles of whole steps of the products' 16 columns, those past the head zeros that the loads fill (a tensor
     // map's past its tensor, a copy's of no bytes) and no store writes back; and fp32 operands as `mma.sync`'s TF32
-    // (`m16n8k8`), at the highest precision too.
+    // (`m16n8k8`) on every family, Hopper's and Blackwell's tiles loaded by TMA (`products_family`), at the highest
+    // precision too.
     for (sm, width, dtype) in [
         (TargetSm::Sm80, 72, MmaDType::Bf16),
         (TargetSm::Sm90a, 72, MmaDType::Bf16),
@@ -1327,6 +1328,9 @@ ptxas: &Path, version: Version) -> Report {
         (TargetSm::Sm100a, 8, MmaDType::Bf16),
         (TargetSm::Sm80, 128, MmaDType::Tf32),
         (TargetSm::Sm120a, 72, MmaDType::Tf32),
+        (TargetSm::Sm90a, 128, MmaDType::Tf32),
+        (TargetSm::Sm100a, 64, MmaDType::Tf32),
+        (TargetSm::Sm103a, 72, MmaDType::Tf32),
     ] {
         if !ptxas_supports_target(version, sm) {
             continue;
