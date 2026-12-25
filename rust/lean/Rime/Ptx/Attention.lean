@@ -1675,7 +1675,7 @@ private theorem derive_prefill_tmem_spec
         obtain ⟨columns, _⟩ := p
         dsimp only at ho
         -- A walk of the keys holds `dQ` beside the scores and `dP` (`walk_columns`), at least the columns above.
-        step as ⟨ow, _⟩
+        step as ⟨ow⟩
         cases ow with
         | none => simp only [WP.spec_ok]
         | some walk =>
@@ -2622,20 +2622,20 @@ private theorem compute_prefill_smem_for_cfg_spec
                               (cfg.walks_keys = true → n.val = v6.val) ∧ (cfg.walks_keys = false → n.val = v4.val))
                             · split
                               · rename_i hw
-                                simp only [WP.spec_ok]
+                                rw [WP.spec_ok]
                                 exact ⟨fun _ => rfl, fun h' => by rw [hw] at h'; cases h'⟩
                               · rename_i hw
-                                simp only [WP.spec_ok]
+                                rw [WP.spec_ok]
                                 exact ⟨fun h' => absurd h' hw, fun _ => rfl⟩
                             intro held hheld
                             apply WP.spec_bind (Pₘ := fun (n : U32) =>
                               (cfg.walks_keys = true → n.val = v4.val) ∧ (cfg.walks_keys = false → n.val = v6.val))
                             · split
                               · rename_i hw
-                                simp only [WP.spec_ok]
+                                rw [WP.spec_ok]
                                 exact ⟨fun _ => rfl, fun h' => by rw [hw] at h'; cases h'⟩
                               · rename_i hw
-                                simp only [WP.spec_ok]
+                                rw [WP.spec_ok]
                                 exact ⟨fun h' => absurd h' hw, fun _ => rfl⟩
                             intro staged hstaged
                             cases hm7 : U32.checked_mul staged cfg.stages with
