@@ -335,7 +335,12 @@ fn attention_goes_back_from_an_fp32_output_gradient() {
         stream.run(kernel.launch(&args, &[&dq, &dk, &dv], &[scale_log2e()]).unwrap()).unwrap();
         [&dq, &dk, &dv].map(|got| values(&mut stream, got))
     };
-    for tile in [[64, 64], [32, 32]] {
+    // With `mma.sync`, a square of 32 rows too; `wgmma`'s rows come 64 at a time.
+    let tiles: &[[u32; 2]] = match family {
+        NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem => &[[64, 64]],
+        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => &[[64, 64], [32, 32]],
+    };
+    for &tile in tiles {
         let kernel = backward(tile);
         let got = run(&kernel, &grad);
         for ((name, got), want) in ["dq", "dk", "dv"].into_iter().zip(&got).zip(&expected) {
@@ -2280,7 +2285,8 @@ fn attention_takes_its_edges() {
             let at_ou = ((row * h + head) * sq + token) * dv;
             for col in 0..dv {
                 let at = call.at((row, head, h), (token, sq), (col, dv));
-                want_eff32[at] = f64::from(cotangent[at]) * scale_out * act_of(act, gate_of(row, token, head, col)).0;
+                // The gate as its BF16 operand holds it.
+                want_eff32[at] = f64::from(cotangent[at]) * scale_out * act_of(act, bf16(gate_of(row, token, head, col))).0;
                 want_d32[(row * h + head) * sq + token] += want_eff32[at] * bf16(ungated[at_ou + col]);
             }
         }
