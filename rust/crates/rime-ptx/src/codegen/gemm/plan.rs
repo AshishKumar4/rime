@@ -383,25 +383,6 @@ const fn output_steps(dtype: MmaDType, tile_m: u32, tile_n: u32, tile_k: u32) ->
     if steps < u32::MAX as u128 { steps as u32 } else { u32::MAX }
 }
 
-/// Computes exact per-stage byte stride and maximal (or requested) pipeline stage count fitting
-/// within `max_smem_bytes` (including optional `StepScales1x128` buffers, `extra_stage_bytes` for
-/// Blackwell `tcgen05.cp` block-scale panels, and mbarrier/TMEM/CLC trailer aligned to 1024 B).
-#[allow(clippy::too_many_arguments)]
-pub fn derive_gemm_stage_budget_with_extra(
-    dtype: MmaDType,
-    tile_m: u32,
-    tile_n: u32,
-    tile_k: u32,
-    cta_group: u32,
-    has_step_scales: bool,
-    extra_stage_bytes: u32,
-    max_smem_bytes: u32,
-    requested_stages: u32,
-) -> Result<(u32, u32, u32), GemmPlanError> {
-    let raw_stage = placed_stage_bytes(dtype, tile_m, tile_n, tile_k, cta_group, has_step_scales, extra_stage_bytes)?;
-    gemm_stage_budget_of(raw_stage, max_smem_bytes, requested_stages)
-}
-
 /// Bytes of a stage holding its operands' placed tiles of `dtype` (`[tile_m / cta_group, tile_k]` and
 /// `[tile_n / cta_group, tile_k]`), its `StepScales1x128` scales and `extra_stage_bytes` beside them; a tile of no
 /// rows or steps, or a CTA group other than one or two, is refused.
@@ -513,33 +494,6 @@ pub fn gemm_stage_budget_of(
     };
     let total = stage_stride * stages + trailer;
     Ok((stages, stage_stride, total))
-}
-
-/// Computes exact per-stage byte stride and maximal (or requested) pipeline stage count fitting
-/// within `max_smem_bytes` (including optional `StepScales1x128` scale buffers and mbarrier/TMEM/CLC
-/// trailer aligned to 1024 bytes).
-#[allow(clippy::too_many_arguments)]
-pub fn derive_gemm_stage_budget(
-    dtype: MmaDType,
-    tile_m: u32,
-    tile_n: u32,
-    tile_k: u32,
-    cta_group: u32,
-    has_step_scales: bool,
-    max_smem_bytes: u32,
-    requested_stages: u32,
-) -> Result<(u32, u32, u32), GemmPlanError> {
-    derive_gemm_stage_budget_with_extra(
-        dtype,
-        tile_m,
-        tile_n,
-        tile_k,
-        cta_group,
-        has_step_scales,
-        0,
-        max_smem_bytes,
-        requested_stages,
-    )
 }
 
 fn check_gemm_dims_groups(req: GemmPlanRequest) -> Result<(), GemmPlanError> {
@@ -2783,31 +2737,8 @@ fn plan_weight_only_mxfp8_gmm(
     let w_codes_bytes = tile_n * tile_k;
     let w_scales_bytes = tile_n * (tile_k / 32);
     let raw_stage = a_bytes + w_codes_bytes + w_scales_bytes;
-    let stage_stride_bytes = match checked_align_up(raw_stage, 1024) {
-        Some(v) => v,
-        None => return Err(GemmPlanError::SmemBudgetExceeded),
-    };
-    let trailer: u32 = 1024;
-    let stages = if req.requested_stages > 0 {
-        if req.requested_stages > GEMM_MAX_STAGES {
-            return Err(GemmPlanError::SmemBudgetExceeded);
-        }
-        let total = stage_stride_bytes * req.requested_stages + trailer;
-        if total > facts.max_smem_bytes {
-            return Err(GemmPlanError::SmemBudgetExceeded);
-        }
-        req.requested_stages
-    } else {
-        if facts.max_smem_bytes <= trailer {
-            return Err(GemmPlanError::SmemBudgetExceeded);
-        }
-        let max_fit = (facts.max_smem_bytes - trailer) / stage_stride_bytes;
-        if max_fit < 2 {
-            return Err(GemmPlanError::SmemBudgetExceeded);
-        }
-        if max_fit > GEMM_MAX_STAGES { GEMM_MAX_STAGES } else { max_fit }
-    };
-    let smem_bytes = stage_stride_bytes * stages + trailer;
+    let (stages, stage_stride_bytes, smem_bytes) =
+        gemm_stage_budget_of(raw_stage, facts.max_smem_bytes, req.requested_stages)?;
     let active_ctas = if facts.multiprocessors == 0 { 1 } else { facts.multiprocessors };
     Ok(GemmLaunchPlan {
         family: facts.family,

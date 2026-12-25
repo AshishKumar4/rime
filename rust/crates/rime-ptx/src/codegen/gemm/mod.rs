@@ -55,7 +55,7 @@ pub use plan::{
     GEMM_MAX_STAGES, GemmEpilogue, GemmGatherMode,
     GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
     GemmPlanRequest, GemmReads, GemmScaleMode, RawOperand, derive_blackwell_tmem_turns, derive_gemm_plan,
-    derive_gemm_stage_budget, derive_gemm_swizzle, derive_gemm_swizzle_for_tile,
+    derive_gemm_swizzle, derive_gemm_swizzle_for_tile,
     derive_gemm_tma_box_mn, derive_planar_snake_band,
     derive_tcgen05_halves_swizzle, next_tmem_pow2,
     validate_gemm_epilogue_and_scales,
