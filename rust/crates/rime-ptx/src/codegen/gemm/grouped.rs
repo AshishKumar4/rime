@@ -435,7 +435,7 @@ fn build_gmm_abi_and_params(
     // call's `req.groups + 1`, its matrices at least the groups, so the bank's room past them is never negative.
     let (bank, offsets_len) = if first {
         let offsets_len = req.groups.checked_add(1).ok_or(GemmPlanError::InvalidDimensions)?;
-        (DimConstraint::AtLeast(req.groups), DimConstraint::Fixed(offsets_len))
+        (DimConstraint::AtLeast(req.groups), DimConstraint::Fixed(offsets_len.into()))
     } else {
         (d_any, DimConstraint::AddArgDim { arg: 1, dim: 0, add: 1 })
     };

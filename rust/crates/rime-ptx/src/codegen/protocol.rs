@@ -38,7 +38,7 @@ use crate::codegen::ir::PtxKernel;
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::machine::{
     AffineScope, AxisSizeBound, BoxShape, Buffer, Coverage, Launch, Machine, ParamValue, Program,
-    Rounds, Run, ScratchSizeBound, ScratchTarget, Watch, verify_affine_scratch_coverage,
+    Rounds, Run, ScratchSizeBound, ScratchTarget, Watch, Words, verify_affine_scratch_coverage,
 };
 use crate::codegen::semantics::Swizzle;
 use crate::codegen::pipeline::Defect;
@@ -406,8 +406,8 @@ fn solve(abi: &FormalKernelAbi, free: &[(DimRef, u64)]) -> Option<[Vec<[u64; 5]>
                     later.push((at, rule));
                     continue;
                 }
-                (DimConstraint::Fixed(v), _) => v.into(),
-                (DimConstraint::LogicalFixed(v), _) => u64::from(v) / pack_of(abi, at),
+                (DimConstraint::Fixed(v), _) => v,
+                (DimConstraint::LogicalFixed(v), _) => v / pack_of(abi, at),
                 (_, None) => free.iter().find(|(f, _)| *f == at)?.1,
                 (DimConstraint::DivArgDim { div, .. }, Some(Some(v))) => v / u64::from(div),
                 (DimConstraint::CeilDivArgDim { div, .. }, Some(Some(v))) => {
@@ -474,7 +474,7 @@ impl Integers {
             Self::Index => i as u32,
             Self::Reversed => (n - 1 - i) as u32,
             Self::Alternating => (i & 1) as u32,
-            Self::Split { end } => (i * end / (n - 1).max(1)) as u32,
+            Self::Split { end } => (u128::from(i) * u128::from(end) / u128::from((n - 1).max(1))) as u32,
             Self::Raised => before.min(1) as u32 * i32::MAX as u32,
             Self::Negative => u32::MAX,
             Self::Largest => i32::MAX as u32,
@@ -580,7 +580,8 @@ fn build_launch(
         let words = integers.and_then(|ints| {
             (is_arg && is_integer(contract.dtype)).then(|| {
                 integers_before += 1;
-                (0..count).map(|e| ints.at(e, count, integers_before - 1)).collect()
+                let before = integers_before - 1;
+                Words::new(count, move |e| ints.at(e, count, before))
             })
         });
         buffers.push(Buffer {
@@ -662,9 +663,8 @@ fn build_launch(
 
 fn min_dim_lower_bound(constraint: Option<&DimConstraint>) -> i128 {
     match constraint {
-        Some(DimConstraint::Fixed(v))
-        | Some(DimConstraint::MultipleOf(v))
-        | Some(DimConstraint::AtLeast(v)) => i128::from((*v).max(1)),
+        Some(DimConstraint::Fixed(v)) => i128::from((*v).max(1)),
+        Some(DimConstraint::MultipleOf(v)) | Some(DimConstraint::AtLeast(v)) => i128::from((*v).max(1)),
         _ => 1,
     }
 }
@@ -2303,7 +2303,7 @@ mod tests {
             dtype_mask: dtype_bit(BufferDType::F32),
             rank: Some(1),
             dims: [
-                DimConstraint::Fixed(128 * ctas),
+                DimConstraint::Fixed(u64::from(128 * ctas)),
                 DimConstraint::AnyPos,
                 DimConstraint::AnyPos,
                 DimConstraint::AnyPos,
