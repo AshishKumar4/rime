@@ -189,6 +189,7 @@ impl Writer<'_> {
                         continue;
                     }
                     Found::Nothing(why) => self.without.extend(why),
+                    Found::Loops => {}
                 }
             }
             match node.op {

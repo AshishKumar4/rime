@@ -1636,4 +1636,163 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn row_hook_fusion_covers_gated_read_bwd_forward_epilogues_and_stream_mix_squares() {
+        let facts = sm103_facts();
+
+        // 1. `rime.gated_read(backward=true)` absorbs parted stream-cotangent sum into `hook=` + `hook_outs=`.
+        {
+            let mut g = Graph::default();
+            let (_, up) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [64, 4 * 256])]);
+            let (_, streams) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [64, 4 * 256])]);
+            let (_, d_read) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [64, 256])]);
+            let (_, d_res) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16, [64, 4, 256])]);
+            let (_, gr) = g.push_node(
+                Op::Composite {
+                    name: "rime.gated_read".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("ways".into(), AttrVal::I64(4)),
+                        ("backward".into(), AttrVal::Bool(true)),
+                        ("run_cols".into(), AttrVal::I64(16)),
+                    ],
+                },
+                vec![up[0], streams[0], d_read[0]],
+                vec![
+                    Shape::new(Dtype::Bf16, [64, 4 * 256]),
+                    Shape::new(Dtype::Bf16, [64, 4 * 256]),
+                ],
+            );
+            let (_, ds_3d) = g.push_node(Op::Reshape, vec![gr[1]], vec![Shape::new(Dtype::Bf16, [64, 4, 256])]);
+            let (_, sum) = g.push_node(Op::Binary(BinaryOp::Add), vec![ds_3d[0], d_res[0]], vec![Shape::new(Dtype::Bf16, [64, 4, 256])]);
+            g.outputs = vec![gr[0], sum[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.gated_read");
+            assert!(rep.attrs.iter().any(|(k, _)| k == "hook"));
+            assert!(rep.attrs.iter().any(|(k, v)| k == "hook_outs" && *v == AttrVal::Str("parted".into())));
+            assert_eq!(rep.results.len(), 2);
+            assert_eq!(rep.results[0].value, Some(gr[0]));
+            assert_eq!(rep.results[1].value, Some(sum[0]));
+        }
+
+        // 2. `rime.row_norm_fwd` and `rime.mhc_collapsed_norm(backward=false)` absorb elementwise epilogues
+        //    while preserving the BF16 rounding site of `y`.
+        {
+            let mut g = Graph::default();
+            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [64, 512])]);
+            let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::F32, [512])]);
+            let (_, bias) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [512])]);
+            let (_, rn) = g.push_node(
+                Op::Composite {
+                    name: "rime.row_norm_fwd".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                        ("has_weight".into(), AttrVal::Bool(true)),
+                    ],
+                },
+                vec![x[0], w[0]],
+                vec![Shape::new(Dtype::Bf16, [64, 512]), Shape::new(Dtype::F32, [64])],
+            );
+            let (_, y_f32) = g.push_node(Op::Convert, vec![rn[0]], vec![Shape::new(Dtype::F32, [64, 512])]);
+            let (_, b_bc) = g.push_node(Op::Broadcast { dims: vec![1] }, vec![bias[0]], vec![Shape::new(Dtype::F32, [64, 512])]);
+            let (_, out) = g.push_node(Op::Binary(BinaryOp::Add), vec![y_f32[0], b_bc[0]], vec![Shape::new(Dtype::F32, [64, 512])]);
+            g.outputs = vec![out[0], rn[1]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.row_norm_fwd");
+            let hook_str = rep.attrs.iter().find_map(|(k, v)| match (k.as_str(), v) {
+                ("hook", AttrVal::Str(s)) => Some(s.as_str()),
+                _ => None,
+            }).expect("row_norm_fwd should receive hook=");
+            assert!(hook_str.contains("bf16"), "hook must preserve BF16 seed rounding site: {hook_str}");
+            assert_eq!(rep.results[0].value, Some(out[0]));
+        }
+
+        {
+            let mut g = Graph::default();
+            let (_, st) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [64, 4 * 512])]);
+            let (_, pre) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::F32, [64, 4])]);
+            let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [512])]);
+            let (_, side) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [64, 512])]);
+            let (_, mhc) = g.push_node(
+                Op::Composite {
+                    name: "rime.mhc_collapsed_norm".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("streams".into(), AttrVal::I64(4)),
+                        ("backward".into(), AttrVal::Bool(false)),
+                        ("has_weight".into(), AttrVal::Bool(true)),
+                    ],
+                },
+                vec![st[0], pre[0], w[0]],
+                vec![
+                    Shape::new(Dtype::Bf16, [64, 512]),
+                    Shape::new(Dtype::Bf16, [64, 512]),
+                    Shape::new(Dtype::F32, [64]),
+                ],
+            );
+            let (_, y_f32) = g.push_node(Op::Convert, vec![mhc[0]], vec![Shape::new(Dtype::F32, [64, 512])]);
+            let (_, out) = g.push_node(Op::Binary(BinaryOp::Add), vec![y_f32[0], side[0]], vec![Shape::new(Dtype::F32, [64, 512])]);
+            g.outputs = vec![out[0], mhc[1], mhc[2]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.mhc_collapsed_norm");
+            assert!(rep.attrs.iter().any(|(k, _)| k == "epilogue_hook"));
+            assert_eq!(rep.results[0].value, Some(out[0]));
+        }
+
+        // 3. Hyper-connection write (`rime.mhc_stream_mix`) + next-site `stream_mixes` sum-of-squares,
+        //    with `flat = convert(reshape(out), f32)` SHARED by an external consumer (e.g. `dot(flat, fn.T)`).
+        {
+            let mut g = Graph::default();
+            let (_, lanes) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [64, 4 * 512])]);
+            let (_, mix) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::F32, [64, 16])]);
+            let (_, rate) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [64, 4])]);
+            let (_, branch) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16, [64, 512])]);
+            let (_, fn_w) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::F32, [4 * 512, 24])]);
+            let (_, sm) = g.push_node(
+                Op::Composite {
+                    name: "rime.mhc_stream_mix".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("kind".into(), AttrVal::Str("mhc_residual_mix".into())),
+                        ("streams".into(), AttrVal::I64(4)),
+                        ("backward".into(), AttrVal::Bool(false)),
+                    ],
+                },
+                vec![lanes[0], mix[0], rate[0], branch[0]],
+                vec![Shape::new(Dtype::Bf16, [64, 4 * 512])],
+            );
+            let (_, r3) = g.push_node(Op::Reshape, vec![sm[0]], vec![Shape::new(Dtype::Bf16, [8, 8, 4 * 512])]);
+            let (_, wide) = g.push_node(Op::Convert, vec![r3[0]], vec![Shape::new(Dtype::F32, [8, 8, 4 * 512])]);
+            let (_, sq) = g.push_node(Op::Binary(BinaryOp::Mul), vec![wide[0], wide[0]], vec![Shape::new(Dtype::F32, [8, 8, 4 * 512])]);
+            let (_, red) = g.push_node(
+                Op::Reduce { kind: ReduceKind::Sum, dims: vec![2] },
+                vec![sq[0]],
+                vec![Shape::new(Dtype::F32, [8, 8])],
+            );
+            // Shared consumer reading `wide` (`stream_mixes` dot) forces `r3` & `wide` to stay alive!
+            let (_, dots) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![2], rhs_contract: vec![0] }),
+                vec![wide[0], fn_w[0]],
+                vec![Shape::new(Dtype::F32, [8, 8, 24])],
+            );
+            g.outputs = vec![sm[0], red[0], dots[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.mhc_stream_mix");
+            assert!(rep.attrs.iter().any(|(k, v)| k == "emit_squares" && *v == AttrVal::Bool(true)));
+            assert_eq!(rep.results.len(), 2);
+            assert_eq!(rep.results[0].value, Some(sm[0]));
+            assert_eq!(rep.results[1].value, Some(red[0]));
+            assert_eq!(rep.replaced_nodes.len(), 3, "shared reshape+convert must stay alive for dot");
+        }
+    }
 }
