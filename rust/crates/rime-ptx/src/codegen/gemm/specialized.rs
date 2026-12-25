@@ -3408,6 +3408,7 @@ mod tests {
                 requested_splits: 0,
             };
             let gk = emit_splitk_gemv_ptx(SplitKGemvSpec {
+                b_kn: false,
                 target_sm,
                 io_dtype: ReductionIoDType::Bf16,
                 req: GemmPlanRequest { requested_splits: 1, ..req },
@@ -3503,6 +3504,7 @@ mod tests {
             requested_splits: 0,
         };
         let gk_fp4 = emit_splitk_gemv_ptx(SplitKGemvSpec {
+            b_kn: false,
             target_sm: TargetSm::Sm103a,
             io_dtype: ReductionIoDType::Bf16,
             req: GemmPlanRequest { requested_splits: 1, ..req_fp4 },

@@ -591,10 +591,9 @@ impl Stage4GemmPlan {
                     || self.emit_best
                     || self.store_logits
                     || self.keep_oob_logsumexp
-                    || self.b_kn
                     || self.epilogue_scales.any()
                 {
-                    return Err("SplitKGemv plan carries LinearCe/b_layout/epilogue-scale fields".into());
+                    return Err("SplitKGemv plan carries LinearCe/epilogue-scale fields".into());
                 }
                 if self.round_pre_act && !self.req.epilogue.is_gated_packed() {
                     return Err(
@@ -735,6 +734,7 @@ impl Stage4GemmPlan {
             ),
             GemmKernelKind::SplitKGemv => Stage4GemmKernelSpec::SplitKGemv(
                 SplitKGemvSpec {
+                    b_kn: self.b_kn,
                     target_sm: self.target_sm,
                     io_dtype: self.io_dtype,
                     req: self.req,
@@ -744,6 +744,7 @@ impl Stage4GemmPlan {
             ),
             GemmKernelKind::SplitKGemvMerge => {
                 Stage4GemmKernelSpec::SplitKGemvMerge(SplitKGemvSpec {
+                    b_kn: self.b_kn,
                     target_sm: self.target_sm,
                     io_dtype: self.io_dtype,
                     req: self.req,
@@ -1684,6 +1685,14 @@ fn build_gemm_plan(
             let round_pre_act = attrs.take_bool("round_pre_act", false)?;
             let req_splits_attr = attrs.take_u32("requested_splits", 0)?;
             let requested_tile_k = attrs.take_u32("requested_tile_k", 0)?;
+            // W N-minor (`W[K, N]`, `[G, K, N]` routed): a framework's dense kernel as it lies.
+            let b_kn = match attrs.take_str("b_layout")? {
+                None | Some("nk") => false,
+                Some("kn") => true,
+                Some(other) => {
+                    return Ok(Err(format!("unsupported GEMV b_layout {other:?} (expected \"nk\" or \"kn\")")));
+                }
+            };
             // W read through its program (`gemm::Read`), lying as its own type or packed as its packing says, its
             // elements made X's type.
             let packing = attrs.take_str("prologue_b_packing")?;
@@ -1719,14 +1728,15 @@ fn build_gemm_plan(
                 {
                     return Err(XlaError::InvalidContract {
                         composite: req.composite_name.clone(),
-                        detail: "routed rime.splitk_gemv requires X[M_src, K], W[G, N, K], routes[M_out]"
+                        detail: "routed rime.splitk_gemv requires X[M_src, K], W[G, N, K] (or [G, K, N] for \
+                                 b_layout=kn), routes[M_out]"
                             .into(),
                     });
                 }
                 let (Ok(m), Ok(g), Ok(n), Ok(k)) = (
                     positive_u32_dim(req.operands[2].dims[0], "M_out"),
                     positive_u32_dim(req.operands[1].dims[0], "G"),
-                    positive_u32_dim(req.operands[1].dims[1], "N"),
+                    positive_u32_dim(req.operands[1].dims[if b_kn { 2 } else { 1 }], "N"),
                     positive_u32_dim(req.operands[0].dims[1], "K"),
                 ) else {
                     return Ok(Err("rime.splitk_gemv dimensions exceed u32 or are zero".into()));
@@ -1736,12 +1746,13 @@ fn build_gemm_plan(
                 if req.operands[0].dims.len() != 2 || req.operands[1].dims.len() != 2 {
                     return Err(XlaError::InvalidContract {
                         composite: req.composite_name.clone(),
-                        detail: "dense rime.splitk_gemv requires X[M, K] and W[N, K]".into(),
+                        detail: "dense rime.splitk_gemv requires X[M, K] and W[N, K] (or [K, N] for b_layout=kn)"
+                            .into(),
                     });
                 }
                 let (Ok(m), Ok(n), Ok(k)) = (
                     positive_u32_dim(req.operands[0].dims[0], "M"),
-                    positive_u32_dim(req.operands[1].dims[0], "N"),
+                    positive_u32_dim(req.operands[1].dims[if b_kn { 1 } else { 0 }], "N"),
                     positive_u32_dim(req.operands[0].dims[1], "K"),
                 ) else {
                     return Ok(Err("rime.splitk_gemv dimensions exceed u32 or are zero".into()));
@@ -1842,7 +1853,7 @@ fn build_gemm_plan(
                 emit_best: false,
                 keep_oob_logsumexp: false,
                 store_logits: false,
-                b_kn: false,
+                b_kn,
                 b_parts: 1,
                 epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false,

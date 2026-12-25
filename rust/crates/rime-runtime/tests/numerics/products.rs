@@ -291,6 +291,7 @@ fn a_product_of_few_rows_is_exact_whole_and_in_parts() {
     let expected = product(&x, &w, k as usize);
     let operands = [(m, &x), (n, &w)].map(|(rows, values)| upload(&gpu, &mut stream, &[rows, k], values));
     let spec = |requested_splits| SplitKGemvSpec {
+        b_kn: false,
         target_sm,
         io_dtype: ReductionIoDType::Bf16,
         req: GemmPlanRequest {
@@ -333,6 +334,7 @@ fn decode_products_for_their_cycles() {
                 };
                 let splits = rime_ptx::codegen::gemm::derive_gemm_plan(req, facts).unwrap().splits;
                 let spec = |kind| SplitKGemvSpec {
+                    b_kn: false,
                     target_sm,
                     io_dtype: ReductionIoDType::Bf16,
                     req: GemmPlanRequest { kind, requested_splits: splits, ..req },

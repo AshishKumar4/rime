@@ -5539,6 +5539,7 @@ mod tests {
             let w: Vec<f32> = (0..n * k).map(|i| round_bf16((((i * 7 + 2) % 13) as f32 - 6.0) * 0.125)).collect();
             let bias: Vec<f32> = (0..n).map(|i| (i as f32 - 9.0) * 0.05).collect();
             let spec_sp = SplitKGemvSpec {
+                b_kn: false,
                 target_sm: TargetSm::Sm103a,
                 io_dtype: ReductionIoDType::Bf16,
                 req: GemmPlanRequest {
@@ -5625,6 +5626,7 @@ mod tests {
         let routes = [2i32, 0, 99, 1]; // row 2 is dropped -> must output exact 0.0!
         let routes_bytes: Vec<u8> = routes.iter().flat_map(|v| v.to_le_bytes()).collect();
         let k_rt = emit_splitk_gemv_ptx(SplitKGemvSpec {
+            b_kn: false,
             target_sm: TargetSm::Sm103a,
             io_dtype: ReductionIoDType::Bf16,
             req: GemmPlanRequest {
@@ -5707,6 +5709,7 @@ mod tests {
                 ..base
             };
             let tensor = emit_splitk_gemv_ptx(SplitKGemvSpec {
+                b_kn: false,
                 target_sm: TargetSm::Sm103a,
                 io_dtype: ReductionIoDType::Bf16,
                 req: req_192,
@@ -5715,6 +5718,7 @@ mod tests {
             .unwrap();
             assert_eq!((tensor.formal_abi.starts.args[0], tensor.formal_abi.starts.args[1]), (16, 16));
             let k_192_sp1 = emit_splitk_gemv_ptx(SplitKGemvSpec {
+                b_kn: false,
                 target_sm: TargetSm::Sm103a,
                 io_dtype: ReductionIoDType::Bf16,
                 req: GemmPlanRequest { requested_tile_m: 1, ..req_192 },
@@ -5757,6 +5761,7 @@ mod tests {
             };
             use crate::codegen::tma::{BufferDType as Bt, KernelParamBinding as Kpb};
             let k_r_bias_sp1 = emit_splitk_gemv_ptx(SplitKGemvSpec {
+                b_kn: false,
                 target_sm: TargetSm::Sm103a,
                 io_dtype: ReductionIoDType::Bf16,
                 req: GemmPlanRequest {
@@ -5895,6 +5900,7 @@ mod tests {
                 ..base
             };
             let k_r_sp2 = emit_splitk_gemv_ptx(SplitKGemvSpec {
+                b_kn: false,
                 target_sm: TargetSm::Sm103a,
                 io_dtype: ReductionIoDType::Bf16,
                 req: GemmPlanRequest { requested_splits: 2, ..r_bias_req },
@@ -5925,6 +5931,7 @@ mod tests {
                 ],
             );
             let k_r_mg = emit_splitk_gemv_merge_ptx(SplitKGemvSpec {
+                b_kn: false,
                 target_sm: TargetSm::Sm103a,
                 io_dtype: ReductionIoDType::Bf16,
                 req: GemmPlanRequest { kind: GemmKernelKind::SplitKGemvMerge, requested_splits: 2, ..r_bias_req },
@@ -6014,6 +6021,7 @@ mod tests {
             let scales: Vec<f32> = (0..g * n).map(|i| 0.5 + (i % 7) as f32 * 0.25).collect();
             let routes = [2i32, 0, 99, 1];
             let spec = SplitKGemvSpec {
+                b_kn: false,
                 target_sm: TargetSm::Sm103a,
                 io_dtype: ReductionIoDType::Bf16,
                 req: GemmPlanRequest {
@@ -6086,6 +6094,7 @@ mod tests {
             let x: Vec<f32> = (0..m * k).map(|i| round_bf16((((i * 11 + 5) % 17) as f32 - 8.0) * 0.125)).collect();
             let codes: Vec<u8> = (0..n * k).map(|i| f32_to_e4m3fn_satfinite(((i * 7 + 2) % 13) as f32 - 6.0)).collect();
             let spec = SplitKGemvSpec {
+                b_kn: false,
                 target_sm: TargetSm::Sm80,
                 io_dtype: ReductionIoDType::Bf16,
                 req: GemmPlanRequest { output_dtype: GemmOutputDType::F32, n: n as u32, k: k as u32, requested_splits: 1, ..base },
@@ -6223,7 +6232,7 @@ mod tests {
             };
             let plan = derive_gemm_plan(req, facts).unwrap();
             assert_eq!(plan.tile_m, rows, "{m} rows");
-            let spec = SplitKGemvSpec { target_sm: TargetSm::Sm103a, io_dtype: ReductionIoDType::Bf16, req, round_pre_act: false };
+            let spec = SplitKGemvSpec { b_kn: false, target_sm: TargetSm::Sm103a, io_dtype: ReductionIoDType::Bf16, req, round_pre_act: false };
             let kernel = emit_splitk_gemv_ptx(spec).unwrap();
             assert!(kernel.ptx_text.contains("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"));
             let x: Vec<f32> = (0..m * k).map(|i| round_bf16((((i * 11 + 5) % 17) as f32 - 8.0) * 0.125)).collect();
@@ -7853,6 +7862,7 @@ mod tests {
 
         for sm in [TargetSm::Sm80, TargetSm::Sm100a] {
             let k_gemv = emit_splitk_gemv_ptx(SplitKGemvSpec {
+                b_kn: false,
                 target_sm: sm,
                 io_dtype: ReductionIoDType::Bf16,
                 req: GemmPlanRequest {
@@ -7934,6 +7944,7 @@ mod tests {
             ..base
         };
         let k_sw1 = emit_splitk_gemv_ptx(SplitKGemvSpec {
+            b_kn: false,
             target_sm: TargetSm::Sm103a,
             io_dtype: ReductionIoDType::Bf16,
             req: GemmPlanRequest { requested_splits: 1, ..sw_req },
@@ -7961,6 +7972,7 @@ mod tests {
         assert_eq!(got_sw1[0], 0.46484375f32, "splitk_gemv splits=1 post-act BF16 round");
 
         let k_sw_mg = crate::codegen::gemm::gemv::emit_splitk_gemv_merge_ptx(SplitKGemvSpec {
+            b_kn: false,
             target_sm: TargetSm::Sm103a,
             io_dtype: ReductionIoDType::Bf16,
             req: GemmPlanRequest { kind: GemmKernelKind::SplitKGemvMerge, requested_splits: 2, ..sw_req },
@@ -10484,6 +10496,7 @@ mod tests {
         );
 
         let gemv_spec = SplitKGemvSpec {
+            b_kn: false,
             target_sm: sm,
             io_dtype: ReductionIoDType::Bf16,
             req: GemmPlanRequest {
@@ -10680,6 +10693,7 @@ mod tests {
         let mut sm89_no_fp8 = sm89_facts;
         sm89_no_fp8.supports_fp8 = false;
         let gemv_spec = SplitKGemvSpec {
+            b_kn: false,
             target_sm: TargetSm::Sm89,
             io_dtype: ReductionIoDType::Bf16,
             req: GemmPlanRequest {

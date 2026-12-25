@@ -2566,6 +2566,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
         // Theme #6: Split-K GEMV (unpaired 128x16, paired routed GeGLU 64x16 + narrow FP8/BF16,
         // and companion merge), LinearCe fwd + merge, and composable hooks fwd + derived VJP.
         let gemv_unp = emit_splitk_gemv_ptx(SplitKGemvSpec {
+            b_kn: false,
             target_sm: sm,
             io_dtype: ReductionIoDType::Bf16,
             req: GemmPlanRequest {
@@ -2591,6 +2592,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             &mut report,
         );
         let gemv_f32 = emit_splitk_gemv_ptx(SplitKGemvSpec {
+            b_kn: false,
             target_sm: sm,
             io_dtype: ReductionIoDType::Bf16,
             req: GemmPlanRequest {
@@ -2618,6 +2620,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
         );
 
         let gemv_routed = emit_splitk_gemv_ptx(SplitKGemvSpec {
+            b_kn: false,
             target_sm: sm,
             io_dtype: ReductionIoDType::Bf16,
             req: GemmPlanRequest {
@@ -2647,6 +2650,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
         );
 
         let gemv_merge = emit_splitk_gemv_merge_ptx(SplitKGemvSpec {
+            b_kn: false,
             target_sm: sm,
             io_dtype: ReductionIoDType::Bf16,
             req: GemmPlanRequest {
@@ -2674,6 +2678,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
         );
 
         let gemv_merge_rbias = emit_splitk_gemv_merge_ptx(SplitKGemvSpec {
+            b_kn: false,
             target_sm: sm,
             io_dtype: ReductionIoDType::Bf16,
             req: GemmPlanRequest {

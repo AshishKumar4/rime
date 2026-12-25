@@ -220,6 +220,100 @@ pub fn gemm_plan_seconds(
     quoted(facts, "gemm", work, launch).map(Some).map_err(GemmPlanError::Legalize)
 }
 
+/// What a vector product's launch of `plan` (`SplitKGemv`) makes the device do: each block a row's (or the tensor
+/// cores' rows') `tile_n` columns over its part of K, its products on the FMA lanes where it takes a row a block, its
+/// K-lanes' sums joined by warp shuffles, every row block reading its columns of W again, and its parts written in
+/// FP32 where it splits K. Each step of a block's loop waits on its own loads.
+fn gemv_work(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> Option<Work> {
+    let paired = req.epilogue.is_gated_packed();
+    let out_n = if paired { req.n / 2 } else { req.n };
+    let element = f64::from(req.dtype.element_bits()) / 8.0;
+    let (m, n, k) = (f64::from(req.m), f64::from(req.n), f64::from(req.k));
+    let row_blocks = f64::from(req.m.div_ceil(plan.tile_m));
+    let column_blocks = f64::from(out_n.div_ceil(plan.tile_n));
+    let splits = f64::from(plan.splits.max(1));
+    let flops = 2.0 * m * n * k;
+    let products = if plan.tile_m > 1 {
+        products_of(req.dtype, flops)?
+    } else {
+        multiplied(mode_work_field("fp32"), flops).ok()?
+    };
+    // A routed W's experts read are at most its rows'.
+    let matrices = f64::from(req.groups.min(req.m).max(1));
+    let w_bytes = matrices * n * k * element;
+    let x_bytes = m * k * element;
+    let out_bytes = if plan.splits > 1 {
+        m * splits * n * 4.0
+    } else {
+        m * f64::from(out_n) * f64::from(req.output_dtype.element_bytes())
+    };
+    let blocks = row_blocks * column_blocks * splits;
+    let threads = f64::from(plan.threads_per_block);
+    // Four sums a thread (four columns, or a gated pair's two gates and two ups), over log2 of its K-lanes.
+    let lanes: u32 = if paired { 8 } else { 16 };
+    let shuffles = blocks * threads * 4.0 * f64::from(lanes.trailing_zeros());
+    // A step: each thread's 16 bytes of X (`128 / bits` elements) and its four 16-byte runs of W.
+    let vec_elems = 128 / req.dtype.element_bits().max(1);
+    let steps = (k / splits / f64::from(lanes * vec_elems)).ceil();
+    Some(Work {
+        device_bytes: x_bytes + w_bytes + out_bytes,
+        l2_bytes: row_blocks * w_bytes + column_blocks * x_bytes + out_bytes,
+        shuffles,
+        kernels: 1.0,
+        chains: vec![Chain {
+            whole_copies: steps,
+            whole_copy_bytes: threads * 16.0 * 5.0,
+            ..Chain::default()
+        }],
+        ..products
+    })
+}
+
+/// What the merge of a vector product's `splits` FP32 parts makes the device do: each row's parts read and summed,
+/// its outputs written, a block for each 128 columns of a row.
+fn gemv_merge_work(req: &GemmPlanRequest, splits: u32) -> Work {
+    let paired = req.epilogue.is_gated_packed();
+    let out_n = f64::from(if paired { req.n / 2 } else { req.n });
+    let (m, n) = (f64::from(req.m), f64::from(req.n));
+    let parts = m * f64::from(splits) * n * 4.0;
+    let out = m * out_n * f64::from(req.output_dtype.element_bytes());
+    Work {
+        device_bytes: parts + out,
+        l2_bytes: parts + out,
+        operations: m * f64::from(splits) * n,
+        kernels: 1.0,
+        ..Work::default()
+    }
+}
+
+/// Predicted seconds of a vector product's launches of `plan` (`SplitKGemv`, which `facts`' planner derived for
+/// `req`): its own, and its merge's where it splits K. `None` for any other kind. Quoted as their own family, whose
+/// receipts calibrate it apart from the tiled GEMMs'.
+pub fn gemv_plan_seconds(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    facts: &NvidiaTargetFacts,
+) -> Result<Option<f64>, GemmPlanError> {
+    if req.kind != GemmKernelKind::SplitKGemv {
+        return Ok(None);
+    }
+    let Some(work) = gemv_work(req, plan) else {
+        return Ok(None);
+    };
+    let resident = i64::from((facts.resident_threads / plan.threads_per_block.max(1)).max(1));
+    let geometry = (i64::from(plan.active_ctas), resident, plan.threads_per_block, 0);
+    let product = quoted(facts, "gemv", work, geometry).map_err(GemmPlanError::Legalize)?;
+    if plan.splits <= 1 {
+        return Ok(Some(product));
+    }
+    let paired = req.epilogue.is_gated_packed();
+    let out_n = if paired { req.n / 2 } else { req.n };
+    let merges = i64::from(req.m) * i64::from(out_n.div_ceil(128));
+    let merge = quoted(facts, "gemv", gemv_merge_work(req, plan.splits), (merges, resident, 128, 0))
+        .map_err(GemmPlanError::Legalize)?;
+    Ok(Some(product + merge))
+}
+
 /// Within-group candidate rank key (lower is better) for a dense launch of `plan`.
 pub fn gemm_plan_rank_key(
     req: &GemmPlanRequest,

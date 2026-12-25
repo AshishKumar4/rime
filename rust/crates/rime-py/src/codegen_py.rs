@@ -2498,6 +2498,7 @@ fn codegen_emit_splitk_gemv_ptx<'py>(
         requested_splits,
     )?;
     let spec = SplitKGemvSpec {
+        b_kn: false,
         target_sm: parse_target_sm(target_sm)?,
         io_dtype: io,
         req,

@@ -52,6 +52,9 @@ pub struct SplitKGemvSpec {
     /// When true, rounds FP32 dot sums to `io_dtype` (BF16/F16) before gated activation
     /// (`SwigluPacked`/`GegluPacked`), preserving exact reference compute-dtype rounding points.
     pub round_pre_act: bool,
+    /// Whether W lies N-minor, `W[K, N]` (`[G, K, N]` routed), as a framework's dense kernel does: its rows are read
+    /// on the FMA lanes, a row a block, each thread's columns at a step of K one coalesced word.
+    pub b_kn: bool,
 }
 
 fn gemv_output_mask(out: GemmOutputDType) -> u16 {
@@ -104,6 +107,118 @@ fn emit_v4_dot_acc(body: &mut Vec<String>, io_dtype: ReductionIoDType, w: &[Stri
             }
         }
     }
+}
+
+/// Element `lane` of the 32-bit `word` of `io_dtype` elements (two BF16/F16, one F32) as the FP32 `dst`.
+fn emit_io_lane_to_f32(body: &mut Vec<String>, io_dtype: ReductionIoDType, word: &str, lane: u32, dst: &str) {
+    match io_dtype {
+        ReductionIoDType::Bf16 => {
+            body.push(if lane == 0 {
+                format!("shl.b32 %r_tmp, {word}, 16;")
+            } else {
+                format!("and.b32 %r_tmp, {word}, 0xFFFF0000;")
+            });
+            body.push(format!("mov.b32 {dst}, %r_tmp;"));
+        }
+        ReductionIoDType::F16 => {
+            body.push(format!("mov.b32 {{%h0, %h1}}, {word};"));
+            body.push(format!("cvt.f32.f16 {dst}, %h{lane};"));
+        }
+        ReductionIoDType::F32 => body.push(format!("mov.b32 {dst}, {word};")),
+    }
+}
+
+/// The FMA lanes' K-loop over an N-minor W (`SplitKGemvSpec::b_kn`, `W[K, N]`): at each of its K positions a thread's
+/// `cols` columns (a gated pair's gates, then its ups) are one run, one coalesced word of 16, 8 or 4 bytes, the
+/// threads at a position reading the block's columns there whole. 16 bytes of X at a time where X, W and both their
+/// rows start at a multiple of 16 bytes (every run then starts at a multiple of its own bytes, whole: N a multiple of
+/// it), the rest an element at a time. Each K-lane takes every `lanes`-th run of `vec_elems` of X's elements, as the
+/// K-minor loop does, so the one reduction after it sums the lanes alike.
+fn emit_kn_k_loop(
+    body: &mut Vec<String>,
+    io_dtype: ReductionIoDType,
+    paired: bool,
+    (lanes, cols, vec_elems): (u32, u32, u32),
+) {
+    let elem_bytes = io_dtype.element_bytes();
+    let per_word = 4 / elem_bytes;
+    let run_words = cols * elem_bytes / 4;
+    let mut runs = vec![("%rd_wg", "%f_g")];
+    if paired {
+        runs.push(("%rd_wu", "%f_u"));
+    }
+    body.push(format!("mul.lo.u32 %r_wnbytes, %r_N, {elem_bytes};"));
+    body.push("cvt.u32.u64 %r_tmp, %rd_x;".into());
+    body.push("cvt.u32.u64 %r_k, %rd_w;".into());
+    body.push("or.b32 %r_tmp, %r_tmp, %r_k;".into());
+    body.push("or.b32 %r_tmp, %r_tmp, %r_kbytes;".into());
+    body.push("or.b32 %r_tmp, %r_tmp, %r_wnbytes;".into());
+    body.push("and.b32 %r_tmp, %r_tmp, 15;".into());
+    body.push("setp.ne.u32 %p_unaligned, %r_tmp, 0;".into());
+    body.push("@%p_unaligned bra L_KN_SCAL_INIT;".into());
+    body.push("sub.u32 %r_tmp, %r_ke, %r_ks;".into());
+    body.push(format!("and.b32 %r_tmp, %r_tmp, 0x{:08X};", !(vec_elems - 1)));
+    body.push("add.u32 %r_k_vec_end, %r_ks, %r_tmp;".into());
+    body.push("mov.u32 %r_k, %r_ks;".into());
+    body.push(format!("mad.lo.u32 %r_k, %r_kl, {vec_elems}, %r_k;"));
+    body.push("L_KN_VEC_LOOP:".into());
+    body.push(".pragma \"nounroll\";".into());
+    body.push("setp.ge.u32 %p_kdone, %r_k, %r_k_vec_end;".into());
+    body.push("@%p_kdone bra L_KN_SCAL_TAIL;".into());
+    body.push(format!("mul.wide.u32 %rd_koff, %r_k, {elem_bytes};"));
+    body.push("add.u64 %rd_ptr, %rd_xrow, %rd_koff;".into());
+    body.push("ld.global.v4.b32 {%b_x0, %b_x1, %b_x2, %b_x3}, [%rd_ptr];".into());
+    // Every run's words at each of the step's K positions in flight at once (the `%b_wv` bank, 16 words), then the FMAs.
+    let word = |at: u32, run: usize, j: u32| {
+        format!("%b_wv{}", (at as usize * runs.len() + run) * run_words as usize + j as usize)
+    };
+    for at in 0..vec_elems {
+        body.push(format!("add.u32 %r_ki, %r_k, {at};"));
+        body.push("mul.wide.u32 %rd_woff, %r_ki, %r_wnbytes;".into());
+        for (run, (base, _)) in runs.iter().enumerate() {
+            body.push(format!("add.u64 %rd_ptr, {base}0, %rd_woff;"));
+            let words: Vec<String> = (0..run_words).map(|j| word(at, run, j)).collect();
+            body.push(if run_words == 1 {
+                format!("ld.global.b32 {}, [%rd_ptr];", words[0])
+            } else {
+                format!("ld.global.v{run_words}.b32 {{{}}}, [%rd_ptr];", words.join(", "))
+            });
+        }
+    }
+    for at in 0..vec_elems {
+        emit_io_lane_to_f32(body, io_dtype, &format!("%b_x{}", at / per_word), at % per_word, "%f_x0");
+        for (run, (_, acc)) in runs.iter().enumerate() {
+            for c in 0..cols {
+                emit_io_lane_to_f32(body, io_dtype, &word(at, run, c / per_word), c % per_word, "%f_w0");
+                body.push(format!("fma.rn.f32 {acc}{c}, %f_x0, %f_w0, {acc}{c};"));
+            }
+        }
+    }
+    body.push(format!("add.u32 %r_k, %r_k, {};", lanes * vec_elems));
+    body.push("bra L_KN_VEC_LOOP;".into());
+    // An element of X at a time over `[k_vec_end, k_end)`, or all of it where anything starts off 16 bytes.
+    body.push("L_KN_SCAL_TAIL:".into());
+    body.push("add.u32 %r_k, %r_k_vec_end, %r_kl;".into());
+    body.push("bra L_KN_SCAL_LOOP;".into());
+    body.push("L_KN_SCAL_INIT:".into());
+    body.push("add.u32 %r_k, %r_ks, %r_kl;".into());
+    body.push("L_KN_SCAL_LOOP:".into());
+    body.push(".pragma \"nounroll\";".into());
+    body.push("setp.ge.u32 %p_kdone, %r_k, %r_ke;".into());
+    body.push("@%p_kdone bra L_REDUCE;".into());
+    body.push(format!("mul.wide.u32 %rd_koff, %r_k, {elem_bytes};"));
+    body.push("add.u64 %rd_ptr, %rd_xrow, %rd_koff;".into());
+    emit_scalar_load_to_f32(body, "%f_x0", "%rd_ptr", io_dtype);
+    body.push("mul.wide.u32 %rd_woff, %r_k, %r_wnbytes;".into());
+    for c in 0..cols {
+        for (base, acc) in &runs {
+            body.push(format!("add.u64 %rd_ptr, {base}{c}, %rd_woff;"));
+            emit_scalar_load_to_f32(body, "%f_w0", "%rd_ptr", io_dtype);
+            body.push(format!("fma.rn.f32 {acc}{c}, %f_x0, %f_w0, {acc}{c};"));
+        }
+    }
+    body.push(format!("add.u32 %r_k, %r_k, {lanes};"));
+    body.push("bra L_KN_SCAL_LOOP;".into());
 }
 
 /// Decodes one unsigned/signed E4M3FN byte in `byte_u32` (`0..=255`) into exact FP32 `dst_f32`
@@ -278,6 +393,17 @@ fn gemv_uses_hw_e4m3_cvt(scale_mode: GemmScaleMode, facts: NvidiaTargetFacts) ->
 
 /// Plans Stage 4 skinny-M / decode Split-K GEMV under explicit [`NvidiaTargetFacts`] without
 /// emitting PTX or running `audit_protocol`.
+/// The request a vector product plans: `spec`'s, its rows on the FMA lanes, a row a block, where no tile is asked for
+/// and each element of W is made apart (`read`: through W's program) or W lies N-minor (`b_kn`), whose rows the tensor
+/// cores' fragments do not load. A merge plans its product's blocks by the same request.
+fn gemv_request(spec: SplitKGemvSpec, read: bool) -> GemmPlanRequest {
+    if (read || spec.b_kn) && spec.req.requested_tile_m == 0 {
+        GemmPlanRequest { requested_tile_m: 1, ..spec.req }
+    } else {
+        spec.req
+    }
+}
+
 pub fn plan_splitk_gemv_with_facts(
     spec: SplitKGemvSpec,
     facts: NvidiaTargetFacts,
@@ -303,15 +429,23 @@ pub fn plan_splitk_gemv_hooked(
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
         return Err(GemmPlanError::UnsupportedDTypeOnTarget);
     }
-    // W read through its program makes each element on the FMA lanes, a row a block, where no tile is asked for.
-    let req = match hooks.b {
-        Some(_) if spec.req.requested_tile_m == 0 => GemmPlanRequest { requested_tile_m: 1, ..spec.req },
-        _ => spec.req,
-    };
+    // A W lying N-minor is its rows as they lie: no program reads it (as a dense product's B prologue lies K-minor),
+    // and no block-scaled W, whose codes and scales run along K.
+    if spec.b_kn && hooks.b.is_some() {
+        return Err(GemmPlanError::ProgramUnfit);
+    }
+    if spec.b_kn && spec.req.scale_mode.is_block_scaled() {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
+    let req = gemv_request(spec, hooks.b.is_some());
     let plan: GemmLaunchPlan = derive_gemm_plan(req, facts)?;
     let rows = plan.tile_m;
     if rows > 1 && hooks.b.is_some() {
         return Err(GemmPlanError::ProgramUnfit);
+    }
+    // The tensor cores' fragments load W's runs along K, which an N-minor W does not hold.
+    if rows > 1 && spec.b_kn {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let paired = req.epilogue.is_gated_packed();
@@ -359,7 +493,7 @@ pub fn plan_splitk_gemv_hooked(
     )?;
 
     let kernel_name = format!(
-        "rime_gemv_{}{}_{}_{}_bk{}_sp{}{}{}{}{}{}{}_{}",
+        "rime_gemv_{}{}_{}_{}_bk{}_sp{}{}{}{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         if is_quant_w {
             format!("_{}", req.scale_mode.tag())
@@ -372,6 +506,7 @@ pub fn plan_splitk_gemv_hooked(
         splits,
         if rows > 1 { format!("_r{rows}") } else { String::new() },
         if has_routes { "_rout" } else { "_dense" },
+        if spec.b_kn { "_kn" } else { "" },
         if spec.round_pre_act { "_rpa" } else { "" },
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
@@ -400,6 +535,7 @@ pub fn plan_splitk_gemv_hooked(
         d_any
     };
     let eq_k = DimConstraint::EqArgDim { arg: 0, dim: 1 };
+    let b_kn = spec.b_kn;
     // W read through its program lies as it is stored: its own type's elements, or packed words along K.
     let w_k_rule = match hooks.b {
         Some(read) => read.stored.depth_rule(0, 1).ok_or(GemmPlanError::ProgramUnfit)?,
@@ -415,7 +551,8 @@ pub fn plan_splitk_gemv_hooked(
     } else {
         (in_mask, Some(0))
     };
-    let w_n_dim: u8 = if has_routes { 1 } else { 0 };
+    // W's N: `[G, N, K]` / `[N, K]`, or after its K where it lies N-minor.
+    let w_n_dim: u8 = u8::from(has_routes) + u8::from(b_kn);
     let eq_n = DimConstraint::EqArgDim { arg: 1, dim: w_n_dim };
     let out_n_dim = if paired {
         DimConstraint::DivArgDim { arg: 1, dim: w_n_dim, div: 2 }
@@ -429,10 +566,11 @@ pub fn plan_splitk_gemv_hooked(
     ];
     let mut arg_specs = vec![
         FormalBufferSpec { dtype_mask: in_mask, rank: Some(2), dims: [d_any, x_k_rule, d_any, d_any, d_any], same_dtype_as_arg: None },
-        if has_routes {
-            FormalBufferSpec { dtype_mask: w_mask, rank: Some(3), dims: [d_any, d_any, w_k_rule, d_any, d_any], same_dtype_as_arg: w_same_dtype }
-        } else {
-            FormalBufferSpec { dtype_mask: w_mask, rank: Some(2), dims: [d_any, w_k_rule, d_any, d_any, d_any], same_dtype_as_arg: w_same_dtype }
+        match (has_routes, b_kn) {
+            (true, false) => FormalBufferSpec { dtype_mask: w_mask, rank: Some(3), dims: [d_any, d_any, w_k_rule, d_any, d_any], same_dtype_as_arg: w_same_dtype },
+            (true, true) => FormalBufferSpec { dtype_mask: w_mask, rank: Some(3), dims: [d_any, w_k_rule, d_any, d_any, d_any], same_dtype_as_arg: w_same_dtype },
+            (false, false) => FormalBufferSpec { dtype_mask: w_mask, rank: Some(2), dims: [d_any, w_k_rule, d_any, d_any, d_any], same_dtype_as_arg: w_same_dtype },
+            (false, true) => FormalBufferSpec { dtype_mask: w_mask, rank: Some(2), dims: [w_k_rule, d_any, d_any, d_any, d_any], same_dtype_as_arg: w_same_dtype },
         },
     ];
     let mut param_roles = vec![FormalParamRole::DeviceArg(0), FormalParamRole::DeviceArg(1)];
@@ -759,7 +897,12 @@ pub fn emit_splitk_gemv_ptx_hooked(
         body.push(format!("add.u32 %r_col, %r_cbase, {c};"));
         body.push(format!("setp.lt.u32 %p_c{c}, %r_col, %r_ldo;"));
         body.push(format!("selp.u32 %r_tmp, %r_col, 0, %p_c{c};"));
-        body.push("mul.wide.u32 %rd_off, %r_tmp, %r_wkbytes;".into());
+        // A column's elements K's elements apart (`[N, K]`), or its first element its own place along a row (N-minor).
+        body.push(if spec.b_kn {
+            format!("mul.wide.u32 %rd_off, %r_tmp, {elem_bytes};")
+        } else {
+            "mul.wide.u32 %rd_off, %r_tmp, %r_wkbytes;".into()
+        });
         body.push(format!("add.u64 %rd_wg{c}, %rd_wg, %rd_off;"));
         if is_quant_w {
             body.push("mul.wide.u32 %rd_off, %r_tmp, %r_wsfbytes;".into());
@@ -767,7 +910,11 @@ pub fn emit_splitk_gemv_ptx_hooked(
         }
         if paired {
             body.push("add.u32 %r_tmp, %r_tmp, %r_ldo;".into());
-            body.push("mul.wide.u32 %rd_off, %r_tmp, %r_wkbytes;".into());
+            body.push(if spec.b_kn {
+                format!("mul.wide.u32 %rd_off, %r_tmp, {elem_bytes};")
+            } else {
+                "mul.wide.u32 %rd_off, %r_tmp, %r_wkbytes;".into()
+            });
             body.push(format!("add.u64 %rd_wu{c}, %rd_wg, %rd_off;"));
             if is_quant_w {
                 body.push("mul.wide.u32 %rd_off, %r_tmp, %r_wsfbytes;".into());
@@ -894,6 +1041,8 @@ pub fn emit_splitk_gemv_ptx_hooked(
         }
         body.push(format!("add.u32 %r_k, %r_k, {k_lanes};"));
         body.push("bra L_READ_LOOP;".into());
+    } else if spec.b_kn {
+        emit_kn_k_loop(&mut body, spec.io_dtype, paired, (k_lanes, cols_per_thread, vec_elems));
     } else {
         // 16 bytes at a time (`LDG.E.128`) where X, W and all their rows start at a multiple of 16 bytes: `[k_start,
         // k_vec_end)` so, and the rest one by one.
@@ -1162,7 +1311,8 @@ pub fn emit_splitk_gemv_ptx_hooked(
                 "%r_M_src", "%r_M_out", "%r_N", "%r_K", "%r_G", "%r_ldo", "%r_tid", "%r_m",
                 "%r_nt", "%r_sp", "%r_kl", "%r_nl", "%r_low", "%r_cbase", "%r_col", "%r_exp", "%r_exp_safe",
                 "%r_slots", "%r_src_row", "%r_ksteps", "%r_ks", "%r_ke", "%r_k_vec_end",
-                "%r_kbytes", "%r_wkbytes", "%r_wsfbytes", "%r_k", "%r_kb", "%r_kb_end", "%r_sub",
+                "%r_kbytes", "%r_wkbytes", "%r_wnbytes", "%r_ki", "%r_wsfbytes", "%r_k", "%r_kb", "%r_kb_end",
+                "%r_sub",
                 "%r_w4", "%r_sb", "%r_nmag", "%r_nsgn", "%r_nexp", "%r_nman", "%r_nbits", "%r_tmp",
                 "%r_cvt",
             ],
@@ -1544,9 +1694,10 @@ pub fn plan_splitk_gemv_merge_with_facts(
     if facts.target_sm != spec.target_sm {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
+    // Its product's blocks as that product plans them (`gemv_request`: an N-minor W's rows on the FMA lanes).
     let merge_req = GemmPlanRequest {
         kind: GemmKernelKind::SplitKGemvMerge,
-        ..spec.req
+        ..gemv_request(spec, false)
     };
     let plan = derive_gemm_plan(merge_req, facts)?;
     let req = merge_req;
