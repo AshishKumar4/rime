@@ -30,7 +30,7 @@ use crate::codegen::gemm::epilogue::{
     emit_tmem_barrier, epilogue_side_elem_bytes, step_scale_registers, step_scale_row, tcgen05_sfb_panel_chunks,
 };
 use crate::codegen::gemm::grouped::{
-    GroupedCall, GroupedGemmSpec, MnRows, TgmmLoads, bank_group, emit_bank_group, emit_gmm_tma_atoms, emit_load_first,
+    GroupedCall, GroupedGemmSpec, MnCopy, MnRows, TgmmLoads, bank_group, emit_bank_group, emit_gmm_tma_atoms, emit_load_first,
     emit_load_scatter, emit_load_tgmm_gathers, emit_load_tgmm_operands, emit_scattered_row, emit_tgmm_mn_rows_copy,
     emit_tgmm_rows_past_part, emit_tgmm_tile_header, emit_tgmm_transpose_stage, first_registers, scatter_registers,
     tgmm_copy_registers, tgmm_element, tgmm_mn_copies, tgmm_reads, tgmm_stage_registers,
@@ -3489,162 +3489,271 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     // ============================================================================================
     body.push("L_ROLE_AUX:".into());
     body.push("setp.eq.u32 %p_l0, %r_lane, 0;".into());
-    body.push("sub.u32 %r_tid, %r_tid, 192;".into());
-    body.push("mov.u32 %r_gstep, 0;".into());
-    body.push("mov.u32 %r_stage, 0;".into());
-    body.push("mov.u32 %r_par, 0;".into());
-    emit_tgmm_init(&mut body);
-
-    body.push("L_AUX_TILE:".into());
-    emit_tgmm_hdr(&mut body, "L_REJOIN", true);
-    body.push("mov.u32 %r_t, %r_sstart;".into());
-    body.push("L_AUX_K:".into());
-    body.push("setp.ge.u32 %p_kdone, %r_t, %r_send;".into());
-    body.push("@%p_kdone bra L_AUX_NEXT;".into());
-
-    // The threads that copy rows into a stage wait for its release themselves; else TMA's loads into it say so.
-    let copies = matches!(mn_major, Some((a, b)) if !a.tma || !b.tma);
-    let emit_aux_tma_wait = |body: &mut Vec<String>| {
-        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-        body.push("add.u32 %r_bar, %r_tmad_bars, %r_boff;".into());
-        body.push("L_AUX_SPIN_TMA:".into());
-        body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar], %r_par;".into());
-        body.push("@!%p_wait bra L_AUX_SPIN_TMA;".into());
+    let copied: Vec<(MnCopy<'_>, char)> = match mn_major {
+        Some((a, b)) => tgmm_mn_copies(req, (a, b), (local_m, local_n), a_bytes, gathers, ("%r_my_nbase", "%r_my_kbase"))
+            .into_iter()
+            .filter_map(|(rows, copy, tag)| (!rows.tma).then_some((copy, tag)))
+            .collect(),
+        None => Vec::new(),
     };
-    if uses_tma && !copies {
-        emit_aux_tma_wait(&mut body);
-    } else {
-        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-        body.push("add.u32 %r_bar, %r_empty_bars, %r_boff;".into());
-        body.push("xor.b32 %r_epar, %r_par, 1;".into());
-        body.push("L_AUX_SPIN_E:".into());
-        body.push(format!(
-            "mbarrier.try_wait.parity.acquire.{sync_scope}.shared::cta.b64 %p_wait, [%r_bar], %r_epar;"
-        ));
-        body.push("@!%p_wait bra L_AUX_SPIN_E;".into());
-    }
-    // Bridge prior async-tensor reads (`tcgen05.mma`/`tcgen05.cp`) before generic writes.
-    body.push("fence.proxy.async.shared::cta;".into());
-
-    body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
-    if is_block_scaled_in {
-        debug_assert!(uses_tma, "block-scaled TGMM requires TMA");
-        emit_tgmm_smem_mask_k_bounds(
-            &mut body,
-            req.dtype,
-            plan.swizzle,
-            tile_k,
-            local_m,
-            local_n,
-            a_bytes,
-            64,
-            cta_group,
-            false,
-            "%r_sbase",
-            "%r_t",
-            "%r_gstart",
-            "%r_gend",
-            "wstg",
-        );
-        let n_bytes = if per_subtile_nvfp4 {
-            4u32
-        } else {
-            (tile_k / blk_size).min(4)
+    let mut copied = copied.into_iter();
+    if let (Some((first, _)), Some((a, b)), Some((atom_a, atom_b))) = (copied.next(), mn_major, mn_atoms) {
+        // Each aux warp a role of its own, neither waiting for what the other's work completes: warp 6 copies an operand
+        // TMA does not load (and warp 7 the other, where TMA loads neither), keeping `stages - 1` steps' `cp.async`
+        // groups in flight and arriving on a stage's full barrier once its group lands; where TMA loads the other
+        // operand, warp 7 waits for its loads and zeroes its rows past the step's part.
+        let depth = stages.saturating_sub(1).max(1);
+        let emit_full_arrive = |body: &mut Vec<String>, stage: &str| {
+            body.push(format!("shl.b32 %r_boff, {stage}, 3;"));
+            body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
+            body.push("@%p_l0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into());
         };
-        let panels_per_slot = 1 + sfb_chunks;
-        body.push(format!("shr.u32 %r_kblk, %r_t, {blk_shift};"));
-        body.push(format!("add.u32 %r_sf_base, %r_sbase, {};", a_bytes + b_bytes));
-        if sf_slots > 1 {
-            body.push("mov.u32 %r_sf_slot, 0;".into());
-            body.push("L_WSTG_SF_SLOT:".into());
-        }
-        emit_stage_block_scales_to_smem(
-            &mut body,
-            req.dtype,
-            spec.input_tiled_scales,
-            tile_n,
-            local_n,
-            false,
-            "%r_sf_base",
-            "%rd_sfa",
-            "%rd_sfb",
-            "%r_my_nbase",
-            "%r_N",
-            None,
-            "%r_kbase",
-            "%r_K",
-            "%r_kblk",
-            "%r_kblks",
-            Some(("%r_kb_lo", "%r_kb_hi")),
-            n_bytes,
-            false,
-            "wstgs",
-        );
-        if sf_slots > 1 {
-            body.push("add.u32 %r_kblk, %r_kblk, 4;".into());
+        let emit_advance = |body: &mut Vec<String>, tag: &str| {
+            body.push("add.u32 %r_stage, %r_stage, 1;".into());
+            body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
+            body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
+            body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
+            body.push(format!("add.u32 %r_t, %r_t, {tile_k};"));
+            body.push(format!("bra L_{tag}_K;"));
+            body.push(format!("L_{tag}_NEXT:"));
+            body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {tile_stride};"));
+            body.push(format!("bra L_{tag}_TILE;"));
+        };
+        let emit_copier = |body: &mut Vec<String>, copy: MnCopy<'_>, tag: &str| {
+            let aligned = copy.aligned;
+            body.push("mov.u32 %r_stage, 0;".into());
+            body.push("mov.u32 %r_par, 0;".into());
+            body.push("mov.u32 %r_mc_arr, 0;".into());
+            body.push("mov.u32 %r_mc_pend, 0;".into());
+            emit_tgmm_init(body);
+            body.push(format!("L_{tag}_TILE:"));
+            emit_tgmm_hdr(body, &format!("L_{tag}_DRAIN"), true);
+            body.push("mov.u32 %r_t, %r_sstart;".into());
+            body.push(format!("L_{tag}_K:"));
+            body.push("setp.ge.u32 %p_kdone, %r_t, %r_send;".into());
+            body.push(format!("@%p_kdone bra L_{tag}_NEXT;"));
+            body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+            body.push("add.u32 %r_bar, %r_empty_bars, %r_boff;".into());
+            body.push("xor.b32 %r_epar, %r_par, 1;".into());
+            body.push(format!("L_{tag}_SPIN:"));
             body.push(format!(
-                "add.u32 %r_sf_base, %r_sf_base, {};",
-                panels_per_slot * 512
+                "mbarrier.try_wait.parity.acquire.{sync_scope}.shared::cta.b64 %p_wait, [%r_bar], %r_epar;"
             ));
-            body.push("add.u32 %r_sf_slot, %r_sf_slot, 1;".into());
-            body.push(format!("setp.lt.u32 %p_v, %r_sf_slot, {sf_slots};"));
-            body.push("@%p_v bra L_WSTG_SF_SLOT;".into());
-        }
-    } else if let (Some((a, b)), Some((atom_a, atom_b))) = (mn_major, mn_atoms) {
-        // Rows TMA does not load copied as they lie, then those it loads, once in, zeroed past the step's part.
-        let first = ("%r_my_nbase", "%r_my_kbase");
-        for (rows, copy, tag) in tgmm_mn_copies(req, (a, b), (local_m, local_n), a_bytes, gathers, first) {
-            if !rows.tma {
-                emit_tgmm_mn_rows_copy(&mut body, req.dtype, copy, tile_k, 64, &format!("W{tag}"));
+            body.push(format!("@!%p_wait bra L_{tag}_SPIN;"));
+            // Bridge prior async-tensor reads (`tcgen05.mma`) before generic writes.
+            body.push("fence.proxy.async.shared::cta;".into());
+            body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
+            emit_tgmm_mn_rows_copy(body, req.dtype, copy, (tile_k, 32), false, tag);
+            if aligned {
+                // The step `depth` back lands once at most `depth - 1` groups are younger.
+                body.push("add.u32 %r_mc_pend, %r_mc_pend, 1;".into());
+                body.push(format!("setp.lt.u32 %p_mc, %r_mc_pend, {depth};"));
+                body.push(format!("@%p_mc bra L_{tag}_ADV;"));
+                body.push(format!("cp.async.wait_group {};", depth - 1));
+                body.push("fence.proxy.async.shared::cta;".into());
+                body.push("bar.warp.sync 0xffffffff;".into());
+                emit_full_arrive(body, "%r_mc_arr");
+                body.push("add.u32 %r_mc_arr, %r_mc_arr, 1;".into());
+                body.push(format!("setp.eq.u32 %p_mc, %r_mc_arr, {stages};"));
+                body.push("@%p_mc mov.u32 %r_mc_arr, 0;".into());
+                body.push("sub.u32 %r_mc_pend, %r_mc_pend, 1;".into());
+            } else {
+                body.push("fence.proxy.async.shared::cta;".into());
+                body.push("bar.warp.sync 0xffffffff;".into());
+                emit_full_arrive(body, "%r_stage");
             }
-        }
-        if uses_tma {
-            if copies {
-                emit_aux_tma_wait(&mut body);
+            body.push(format!("L_{tag}_ADV:"));
+            emit_advance(body, tag);
+            // The steps still in flight land, each arriving on its stage's full barrier in turn.
+            body.push(format!("L_{tag}_DRAIN:"));
+            if aligned {
+                body.push("cp.async.wait_group 0;".into());
+                body.push("fence.proxy.async.shared::cta;".into());
+                body.push("bar.warp.sync 0xffffffff;".into());
+                body.push(format!("L_{tag}_LAND:"));
+                body.push("setp.eq.u32 %p_mc, %r_mc_pend, 0;".into());
+                body.push("@%p_mc bra L_REJOIN;".into());
+                emit_full_arrive(body, "%r_mc_arr");
+                body.push("add.u32 %r_mc_arr, %r_mc_arr, 1;".into());
+                body.push(format!("setp.eq.u32 %p_mc, %r_mc_arr, {stages};"));
+                body.push("@%p_mc mov.u32 %r_mc_arr, 0;".into());
+                body.push("sub.u32 %r_mc_pend, %r_mc_pend, 1;".into());
+                body.push(format!("bra L_{tag}_LAND;"));
+            } else {
+                body.push("bra L_REJOIN;".into());
             }
+        };
+        body.push("mov.u32 %r_tid, %r_lane;".into());
+        body.push("setp.eq.u32 %p_role, %r_warp, 7;".into());
+        body.push("@%p_role bra L_AUX_W7;".into());
+        emit_copier(&mut body, first, "W6");
+        body.push("L_AUX_W7:".into());
+        if let Some((second, _)) = copied.next() {
+            emit_copier(&mut body, second, "W7");
+        } else {
             let loaded: Vec<_> = [(a, (0, a_bytes, atom_a)), (b, (a_bytes, b_bytes, atom_b))]
                 .into_iter()
                 .filter_map(|(rows, operand)| rows.tma.then_some(operand))
                 .collect();
-            emit_tgmm_rows_past_part(&mut body, tile_k, &loaded, 64);
+            body.push("mov.u32 %r_stage, 0;".into());
+            body.push("mov.u32 %r_par, 0;".into());
+            emit_tgmm_init(&mut body);
+            body.push("L_TZ_TILE:".into());
+            emit_tgmm_hdr(&mut body, "L_REJOIN", true);
+            body.push("mov.u32 %r_t, %r_sstart;".into());
+            body.push("L_TZ_K:".into());
+            body.push("setp.ge.u32 %p_kdone, %r_t, %r_send;".into());
+            body.push("@%p_kdone bra L_TZ_NEXT;".into());
+            body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+            body.push("add.u32 %r_bar, %r_tmad_bars, %r_boff;".into());
+            body.push("L_TZ_SPIN:".into());
+            body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar], %r_par;".into());
+            body.push("@!%p_wait bra L_TZ_SPIN;".into());
+            body.push("fence.proxy.async.shared::cta;".into());
+            body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
+            emit_tgmm_rows_past_part(&mut body, tile_k, &loaded, 32);
+            body.push("fence.proxy.async.shared::cta;".into());
+            body.push("bar.warp.sync 0xffffffff;".into());
+            emit_full_arrive(&mut body, "%r_stage");
+            emit_advance(&mut body, "TZ");
         }
     } else {
-        emit_tgmm_transpose_stage(
-            &mut body,
-            elem_bytes,
-            local_m,
-            local_n,
-            tile_k,
-            a_bytes,
-            row_bytes,
-            64,
-            gathers,
-            tgmm_reads(hooks, gathers, req.accurate),
-            true,
-            "%r_my_nbase",
-            "%r_my_kbase",
-        );
+        body.push("sub.u32 %r_tid, %r_tid, 192;".into());
+        body.push("mov.u32 %r_gstep, 0;".into());
+        body.push("mov.u32 %r_stage, 0;".into());
+        body.push("mov.u32 %r_par, 0;".into());
+        emit_tgmm_init(&mut body);
+
+        body.push("L_AUX_TILE:".into());
+        emit_tgmm_hdr(&mut body, "L_REJOIN", true);
+        body.push("mov.u32 %r_t, %r_sstart;".into());
+        body.push("L_AUX_K:".into());
+        body.push("setp.ge.u32 %p_kdone, %r_t, %r_send;".into());
+        body.push("@%p_kdone bra L_AUX_NEXT;".into());
+
+        if uses_tma {
+            body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+            body.push("add.u32 %r_bar, %r_tmad_bars, %r_boff;".into());
+            body.push("L_AUX_SPIN_TMA:".into());
+            body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar], %r_par;".into());
+            body.push("@!%p_wait bra L_AUX_SPIN_TMA;".into());
+        } else {
+            body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+            body.push("add.u32 %r_bar, %r_empty_bars, %r_boff;".into());
+            body.push("xor.b32 %r_epar, %r_par, 1;".into());
+            body.push("L_AUX_SPIN_E:".into());
+            body.push(format!(
+                "mbarrier.try_wait.parity.acquire.{sync_scope}.shared::cta.b64 %p_wait, [%r_bar], %r_epar;"
+            ));
+            body.push("@!%p_wait bra L_AUX_SPIN_E;".into());
+        }
+        // Bridge prior async-tensor reads (`tcgen05.mma`/`tcgen05.cp`) before generic writes.
+        body.push("fence.proxy.async.shared::cta;".into());
+
+        body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
+        if is_block_scaled_in {
+            debug_assert!(uses_tma, "block-scaled TGMM requires TMA");
+            emit_tgmm_smem_mask_k_bounds(
+                &mut body,
+                req.dtype,
+                plan.swizzle,
+                tile_k,
+                local_m,
+                local_n,
+                a_bytes,
+                64,
+                cta_group,
+                false,
+                "%r_sbase",
+                "%r_t",
+                "%r_gstart",
+                "%r_gend",
+                "wstg",
+            );
+            let n_bytes = if per_subtile_nvfp4 {
+                4u32
+            } else {
+                (tile_k / blk_size).min(4)
+            };
+            let panels_per_slot = 1 + sfb_chunks;
+            body.push(format!("shr.u32 %r_kblk, %r_t, {blk_shift};"));
+            body.push(format!("add.u32 %r_sf_base, %r_sbase, {};", a_bytes + b_bytes));
+            if sf_slots > 1 {
+                body.push("mov.u32 %r_sf_slot, 0;".into());
+                body.push("L_WSTG_SF_SLOT:".into());
+            }
+            emit_stage_block_scales_to_smem(
+                &mut body,
+                req.dtype,
+                spec.input_tiled_scales,
+                tile_n,
+                local_n,
+                false,
+                "%r_sf_base",
+                "%rd_sfa",
+                "%rd_sfb",
+                "%r_my_nbase",
+                "%r_N",
+                None,
+                "%r_kbase",
+                "%r_K",
+                "%r_kblk",
+                "%r_kblks",
+                Some(("%r_kb_lo", "%r_kb_hi")),
+                n_bytes,
+                false,
+                "wstgs",
+            );
+            if sf_slots > 1 {
+                body.push("add.u32 %r_kblk, %r_kblk, 4;".into());
+                body.push(format!(
+                    "add.u32 %r_sf_base, %r_sf_base, {};",
+                    panels_per_slot * 512
+                ));
+                body.push("add.u32 %r_sf_slot, %r_sf_slot, 1;".into());
+                body.push(format!("setp.lt.u32 %p_v, %r_sf_slot, {sf_slots};"));
+                body.push("@%p_v bra L_WSTG_SF_SLOT;".into());
+            }
+        } else if let Some((atom_a, atom_b)) = mn_atoms {
+            emit_tgmm_rows_past_part(&mut body, tile_k, &[(0, a_bytes, atom_a), (a_bytes, b_bytes, atom_b)], 64);
+        } else {
+            emit_tgmm_transpose_stage(
+                &mut body,
+                elem_bytes,
+                local_m,
+                local_n,
+                tile_k,
+                a_bytes,
+                row_bytes,
+                64,
+                gathers,
+                tgmm_reads(hooks, gathers, req.accurate),
+                true,
+                "%r_my_nbase",
+                "%r_my_kbase",
+            );
+        }
+
+        body.push("fence.proxy.async.shared::cta;".into());
+        body.push("bar.warp.sync 0xffffffff;".into());
+        body.push("@!%p_l0 bra L_AUX_ARR_DONE;".into());
+        body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+        body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
+        body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into());
+        body.push("L_AUX_ARR_DONE:".into());
+
+        body.push("add.u32 %r_gstep, %r_gstep, 1;".into());
+        body.push("add.u32 %r_stage, %r_stage, 1;".into());
+        body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
+        body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
+        body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
+        body.push(format!("add.u32 %r_t, %r_t, {tile_k};"));
+        body.push("bra L_AUX_K;".into());
+
+        body.push("L_AUX_NEXT:".into());
+        body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {tile_stride};"));
+        body.push("bra L_AUX_TILE;".into());
     }
-
-    body.push("fence.proxy.async.shared::cta;".into());
-    body.push("bar.warp.sync 0xffffffff;".into());
-    body.push("@!%p_l0 bra L_AUX_ARR_DONE;".into());
-    body.push("shl.b32 %r_boff, %r_stage, 3;".into());
-    body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
-    body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into());
-    body.push("L_AUX_ARR_DONE:".into());
-
-    body.push("add.u32 %r_gstep, %r_gstep, 1;".into());
-    body.push("add.u32 %r_stage, %r_stage, 1;".into());
-    body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
-    body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
-    body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
-    body.push(format!("add.u32 %r_t, %r_t, {tile_k};"));
-    body.push("bra L_AUX_K;".into());
-
-    body.push("L_AUX_NEXT:".into());
-    body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {tile_stride};"));
-    body.push("bra L_AUX_TILE;".into());
 
     // ============================================================================================
     // ROLE 3: MMA + `tcgen05.cp` Issuer (warp 5, lane 0 only)

@@ -1466,12 +1466,8 @@ fn derive_blackwell_dc_tile(
 }
 
 fn hopper_select_raw_tile(req: GemmPlanRequest) -> (u32, u32) {
-    // A grouped product's tile holds one group's rows: as many as its groups hold on average (a served step's routed
-    // rows over its experts, a few each, which 64-row tiles hold).
     let eff_m = if matches!(req.kind, GemmKernelKind::GroupedTgmm) {
         req.n
-    } else if matches!(req.kind, GemmKernelKind::GroupedGmm) && req.groups > 1 {
-        req.m / req.groups
     } else {
         req.m
     };
@@ -2218,12 +2214,6 @@ struct GemmRows {
     b_raw: RawOperand,
 }
 
-impl GemmRows {
-    /// Whether TMA loads either operand.
-    const fn tma_loads(self) -> bool {
-        self.a_tma || self.b_tma
-    }
-}
 
 /// Bytes a stage keeps beside its operands for a B that TMA cannot load.
 #[allow(clippy::question_mark)]
@@ -2564,10 +2554,9 @@ fn gemm_stages(
         Some(v) => v,
         None => return Err(GemmPlanError::SmemBudgetExceeded),
     };
-    // A `tgmm` whose threads fill its stages alone waits for its loads, so a second stage would sit idle; where TMA
-    // loads an operand it runs stages ahead.
+    // A `tgmm` whose threads all multiply each step waits for its loads, so a second stage would sit idle; Blackwell's
+    // roles run its ring ahead.
     let requested_stages = if req.kind.is_tgmm()
-        && !loaded.tma_loads()
         && !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         && req.requested_stages == 0
     {

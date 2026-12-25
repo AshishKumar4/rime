@@ -3471,19 +3471,10 @@ private theorem hopper_select_raw_tile_spec (req : codegen.gemm.plan.GemmPlanReq
     cases req.kind <;> simp only [WP.spec_ok]
   apply WP.spec_bind hgk
   rintro ⟨gkk, b⟩ _
-  apply WP.spec_bind (Pₘ := fun (p : codegen.gemm.plan.GemmKernelKind × Std.U32) => p.1 = gkk)
-  · cases b
-    · simp only [Bool.false_eq_true, ↓reduceIte]
-      cases gkk
-      case GroupedGmm =>
-        simp only [bind_ok, ↓reduceIte]
-        split_ifs with hg
-        · step as ⟨i, _⟩
-        · simp
-      all_goals simp
-    · simp
-  rintro ⟨gkk1, eff_m⟩ hg1
-  obtain rfl : gkk = gkk1 := hg1.symm
+  have hem : (if b = true then ok req.n else ok req.m) ⦃ _ => True ⦄ := by
+    cases b <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  apply WP.spec_bind hem
+  intro eff_m _
   have hb1 :
       (match gkk with
        | .Dense => ok false | .GroupedGmm => ok false | .GroupedTgmm => ok true
@@ -5355,12 +5346,6 @@ private theorem ring_stage_bytes_spec (req : codegen.gemm.plan.GemmPlanRequest)
   · simp only [↓reduceIte]
     step*
 
-@[step]
-private theorem tma_loads_spec (rows : codegen.gemm.plan.GemmRows) :
-    codegen.gemm.plan.GemmRows.tma_loads rows ⦃ _ => True ⦄ := by
-  unfold codegen.gemm.plan.GemmRows.tma_loads
-  cases rows.a_tma <;> simp
-
 /-- `gemm_ring` never panics and certifies the stage budget's ring: `stages ∈ [1, 6]` (`≥ 2` when auto-derived), a
 1024-byte-aligned positive stride, and exact `total = stride * stages + 1024 ≤ max_smem_bytes`. -/
 @[step]
@@ -5405,12 +5390,8 @@ private theorem gemm_stages_spec (req : codegen.gemm.plan.GemmPlanRequest)
   · cases is_tgmm
     · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
     · simp only [↓reduceIte]
-      step as ⟨loads⟩
-      cases loads
-      · simp only [Bool.false_eq_true, ↓reduceIte]
-        cases f <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-        all_goals split_ifs <;> simp only [bind_ok, WP.spec_ok]
-      · simp only [↓reduceIte, WP.spec_ok]
+      cases f <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+      all_goals split_ifs <;> simp only [bind_ok, WP.spec_ok]
   rintro ⟨f1, requested⟩ hf1
   dsimp only [uncurry] at hf1 ⊢
   subst f1

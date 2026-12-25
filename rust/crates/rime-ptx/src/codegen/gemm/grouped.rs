@@ -3631,14 +3631,14 @@ pub(crate) struct MnCopy<'a> {
 /// bytes (`stage_atom_bytes`), each atom `tile_k` rows, the atoms side by side from `op.at`. A row past the step's part
 /// (from `%r_send`), a row its table names no row of the operand for, and a column past `op.extent` are zeros. Each of
 /// `threads` threads (`%r_tid` from 0) copies 16 bytes at a time: by `cp.async`, which fills what lies past the operand
-/// with zeros, where its rows lie whole 16-byte pieces apart, else an element at a time. Its copies are done when it
-/// returns.
+/// with zeros, where its rows lie whole 16-byte pieces apart (closing them in one group a lane, done when it returns
+/// where `settle`), else an element at a time, done when it returns.
 pub(crate) fn emit_tgmm_mn_rows_copy(
     body: &mut Vec<String>,
     dtype: MmaDType,
     op: MnCopy<'_>,
-    tile_k: u32,
-    threads: u32,
+    (tile_k, threads): (u32, u32),
+    settle: bool,
     tag: &str,
 ) {
     let elem_bytes = dtype.checked_tile_bytes(1).unwrap_or(1);
@@ -3739,7 +3739,9 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
     body.push(format!("L_MC_{tag}_DONE:"));
     if aligned {
         body.push("cp.async.commit_group;".into());
-        body.push("cp.async.wait_group 0;".into());
+        if settle {
+            body.push("cp.async.wait_group 0;".into());
+        }
     }
 }
 
@@ -3752,7 +3754,7 @@ pub(crate) fn tgmm_copy_registers() -> [PtxRegDecl; 4] {
             PtxType::U32,
             &[
                 "%r_mc_i", "%r_mc_row", "%r_mc_ck", "%r_mc_tok", "%r_mc_col", "%r_mc_dst", "%r_mc_at", "%r_mc_n",
-                "%r_mc_e", "%r_mc_w0", "%r_mc_w1", "%r_mc_w2", "%r_mc_w3",
+                "%r_mc_e", "%r_mc_w0", "%r_mc_w1", "%r_mc_w2", "%r_mc_w3", "%r_mc_pend", "%r_mc_arr",
             ],
         ),
         PtxRegDecl::named(PtxType::U64, &["%rd_mc_off", "%rd_mc_src"]),
@@ -4129,7 +4131,9 @@ fn build_tgmm_hopper(
         }
         for (rows, copy, tag) in tgmm_mn_copies(req, (a, b), (tile_m, tile_n), a_bytes, gathers, ("%r_nbase", "%r_kbase")) {
             if !rows.tma {
-                emit_tgmm_mn_rows_copy(&mut body, req.dtype, copy, tile_k, plan.threads_per_block, &format!("H{tag}"));
+                emit_tgmm_mn_rows_copy(
+                    &mut body, req.dtype, copy, (tile_k, plan.threads_per_block), true, &format!("H{tag}"),
+                );
             }
         }
         if loads.tma() {

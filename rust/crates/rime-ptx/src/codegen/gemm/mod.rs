@@ -2920,10 +2920,9 @@ mod tests {
     fn a_tgmm_loads_each_operand_as_it_can_behavioral_ptx_eval() {
         // Row 20208: a `tgmm`'s operand whose rows TMA cannot load as they lie (`X` 12 columns, 24 bytes a row; `dY`
         // 100, 200 bytes; rows a table gathers) is copied as it lies into its MN-major atoms by the staging threads
-        // (an element at a time, or a 16-byte `cp.async` a piece), beside the other that TMA loads, which then
-        // runs stages ahead on Hopper too: every group's `dY^T X` is exact past ragged bounds, an empty group, a
-        // table's entry naming no row, the operands' last columns and a split of a group's rows, on Blackwell (one
-        // CTA and a pair) and on Hopper.
+        // (an element at a time, or a 16-byte `cp.async` a piece), beside the other that TMA loads: every group's
+        // `dY^T X` is exact past ragged bounds, an empty group, a table's entry naming no row, the operands' last
+        // columns and a split of a group's rows, on Blackwell (one CTA and a pair) and on Hopper.
         use crate::codegen::abi::GridDimRule;
         use crate::codegen::machine::launch::{
             ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_f32s, run_ptx_grid, s32_bytes,
@@ -2983,9 +2982,6 @@ mod tests {
             let plan = derive_gemm_plan(req, facts).unwrap();
             assert_eq!(plan.uses_tma, !loads.contains('a'), "{case}: dY by TMA");
             assert_eq!(plan.b_uses_tma, !loads.contains('b'), "{case}: X by TMA");
-            if plan.uses_tma || plan.b_uses_tma {
-                assert!(plan.stages >= 2, "{case}: TMA runs stages ahead, {} stages", plan.stages);
-            }
             let [gather_a, gather_b] = plan::tgmm_gathers(gather_mode);
             let a_rows = if gather_a { m_a } else { m_tok };
             let x_rows = if gather_b { m_src } else { m_tok };
