@@ -663,6 +663,8 @@ impl<'a> Body<'a> {
                         let at = if by == 1 { lane.clone() } else { self.index_op("mul.lo", &[lane, &by.to_string()]) };
                         let at = self.copy(self.bank(), &at);
                         self.counters[axis].clone_from(&at);
+                        self.turns_ahead(fold, (banks, sums), (&at, axis), (WARP * by, whole * by), steps);
+                        self.counters[axis].clone_from(&at);
                         let (again, past) = (self.out.label(), self.out.label());
                         self.leave_unless_below(&at, whole * by, &past);
                         self.out.put(format!("{again}:"));
@@ -709,6 +711,62 @@ impl<'a> Body<'a> {
                 self.out.put(format!("{past}:"));
             }
         }
+    }
+
+    /// Turns of `fold` several at a time, while that many are left before `end`, from the counter `at` of dimension
+    /// `axis` on by `stride`, for `steps` steps each: the loads of all of them first, so that they are in flight
+    /// together, then each turn in order, so that what the fold comes to is as one at a time makes it. Its turns are
+    /// each a load's wait otherwise, which a thread of a fold shared by a warp, of few rows, has nothing to hide behind.
+    fn turns_ahead(
+        &mut self,
+        fold: &'a Fold,
+        (banks, sums): (&[Bank], &[Vec<String>]),
+        (at, axis): (&str, usize),
+        (stride, end): (u64, u64),
+        steps: u64,
+    ) {
+        const AHEAD: u64 = 4;
+        let Some(limit) = end.checked_sub(stride * (AHEAD - 1)).filter(|limit| *limit > 0) else {
+            return;
+        };
+        let (again, past) = (self.out.label(), self.out.label());
+        self.leave_unless_below(at, limit, &past);
+        self.out.put(format!("{again}:"));
+        let ats: Vec<String> = (0..AHEAD)
+            .map(|nth| if nth == 0 { at.to_owned() } else { self.index_op("add", &[at, &(nth * stride).to_string()]) })
+            .collect();
+        let mut loaded = Vec::with_capacity(ats.len());
+        for turn in &ats {
+            self.counters[axis].clone_from(turn);
+            loaded.push(self.fold_loads(fold, steps));
+        }
+        for (turn, loaded) in ats.iter().zip(loaded) {
+            self.counters[axis].clone_from(turn);
+            self.known.push(loaded);
+            self.fold_once(fold, banks, sums, steps);
+            self.known.pop();
+        }
+        let bits = if self.wide { 64 } else { 32 };
+        self.out.put(format!("add.u{bits} {at}, {at}, {};", AHEAD * stride));
+        let more = self.below(at, limit);
+        self.out.put(format!("@{more} bra {again};"));
+        self.out.put(format!("{past}:"));
+    }
+
+    /// What a turn of `fold` loads of memory for `count` steps, worked out ahead of the turn.
+    fn fold_loads(&mut self, fold: &'a Fold, count: u64) -> HashMap<Known, String> {
+        let part = self.part;
+        let reached = part.reached(&fold.next);
+        let loads: Vec<usize> = (0..part.nodes.len())
+            .filter(|nth| reached[*nth] && self.needs[*nth].fold && matches!(part.nodes[*nth], Node::Load { .. }))
+            .collect();
+        self.known.push(HashMap::new());
+        for nth in loads {
+            for step in 0..count {
+                self.node(nth, step);
+            }
+        }
+        self.known.pop().unwrap_or_default()
     }
 
     /// Joins what the threads of the warp have folded, each with the one `1 << k` from it for each `k` down from 4,
