@@ -5152,8 +5152,8 @@ private theorem gemm_loaded_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
   step as ⟨mn, hmn⟩
   cases mn
   swap
-  · simp only [↓reduceIte, WP.spec_ok]
-    exact ⟨fun h => h, fun _ _ h => absurd (hmn.mp rfl) h, fun _ h => ⟨h, fun _ => by simp⟩⟩
+  · simp only [↓reduceIte]
+    exact (WP.spec_ok _).mpr ⟨fun h => h, fun _ _ h => absurd (hmn.mp rfl) h, fun _ h => ⟨h, fun _ => rfl⟩⟩
   simp only [Bool.false_eq_true, ↓reduceIte]
   apply WP.spec_bind hbox
   rintro box_fits ⟨hlegal, hsync⟩
@@ -6402,18 +6402,18 @@ theorem derive_gemm_plan_for_b_sound (req : codegen.gemm.plan.GemmPlanRequest)
   apply WP.spec_bind (Pₘ := fun (minor : Bool) => minor = (b_n_minor && cores))
   · cases b_n_minor <;> simp
   intro minor hminor
-  apply WP.spec_bind (Pₘ := fun (b : Bool) =>
-      minor = false → (¬ MnTgmm req → b = a_tma) ∧ (MnTgmm req → b = true → TensorCores facts.family))
+  apply WP.spec_bind (Pₘ := fun (b : Bool) => (b_n_minor && cores) = false →
+      (¬ MnTgmm req → b = a_tma) ∧ (MnTgmm req → b = true → TensorCores facts.family))
   · cases minor
     · simp only [Bool.false_eq_true, ↓reduceIte]
       step as ⟨mn, hmn⟩
       cases mn
-      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-        exact fun _ => ⟨fun _ => rfl, fun h => absurd (hmn.mpr h) (by simp)⟩
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        exact (WP.spec_ok _).mpr (fun _ => ⟨fun _ => rfl, fun h => absurd (hmn.mpr h) (by simp)⟩)
       · simp only [↓reduceIte]
         cases facts.supports_tma
-        · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-          exact fun _ => ⟨fun h => absurd (hmn.mp rfl) h, fun _ h => absurd h (by simp)⟩
+        · simp only [Bool.false_eq_true, ↓reduceIte]
+          exact (WP.spec_ok _).mpr (fun _ => ⟨fun h => absurd (hmn.mp rfl) h, fun _ h => absurd h (by simp)⟩)
         · simp only [↓reduceIte]
           step as ⟨gathered⟩
           apply WP.spec_mono (tgmm_operand_lies_spec req facts.family gathered req.k)
@@ -6421,11 +6421,12 @@ theorem derive_gemm_plan_for_b_sound (req : codegen.gemm.plan.GemmPlanRequest)
           exact ⟨fun h => absurd (hmn.mp rfl) h, fun _ => hb⟩
     · simp only [↓reduceIte]
       cases facts.supports_tma
-      · simp
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        exact (WP.spec_ok _).mpr (fun h => absurd (hminor.trans h) (by simp))
       · simp only [↓reduceIte]
         apply WP.spec_mono (gemm_row_stride_tma_aligned_spec req.dtype req.n)
         intro _ _ h
-        cases h
+        exact absurd (hminor.trans h) (by simp)
   intro b_tma hb
   apply WP.spec_bind (read_rows_spec
     { a_tma, b_tma, b_n_minor := minor, a_raw := .Elements req.dtype, b_raw := .Elements req.dtype } reads)
@@ -6441,6 +6442,7 @@ theorem derive_gemm_plan_for_b_sound (req : codegen.gemm.plan.GemmPlanRequest)
       simp [hrows_minor, hminor, this])
     (fun hrm hcase => by
       have hm0 : minor = false := by simpa [hrows_minor] using hrm
+      have hm1 : (b_n_minor && cores) = false := by rw [← hminor]; exact hm0
       by_cases hmn : MnTgmm req
       · have hntc : ¬ TensorCores facts.family := hcase.resolve_left (not_not.mpr hmn)
         have ha : a_tma = false := by
@@ -6450,9 +6452,9 @@ theorem derive_gemm_plan_for_b_sound (req : codegen.gemm.plan.GemmPlanRequest)
         have hbf : b_tma = false := by
           cases h : b_tma
           · rfl
-          · exact absurd ((hb hm0).2 hmn h) hntc
+          · exact absurd ((hb hm1).2 hmn h) hntc
         rw [hrows_a ha, hrows_b hbf]
-      · exact hrows_both (fun _ => (hb hm0).1 hmn) hrm))
+      · exact hrows_both (fun _ => (hb hm1).1 hmn) hrm))
   intro r hr
   cases r with
   | Err _ => trivial
