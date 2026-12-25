@@ -118,10 +118,11 @@ theorem prefillLocalDv_bwd (family : codegen.legalize.NvidiaIsaFamily) (values_i
   simp [prefillLocalDv, valuesShareKeys, valuePart_bwd]
 
 /-- The bytes of a prefill forward's barriers a stage (`ring_barrier_bytes`): the keys' two, and where a Hopper forward's
-values have a ring of their own (`hopper_values_ring`: a tile of their own, `dv` columns, no cache of codes) theirs. -/
-def ringBarrierBytes (family : codegen.legalize.NvidiaIsaFamily) (dv staged : Nat) : Nat :=
+values have a ring of their own (`hopper_values_ring`: a tile of their own, `dv` columns, no cache of codes, two stages)
+theirs. -/
+def ringBarrierBytes (family : codegen.legalize.NvidiaIsaFamily) (dv staged stages : Nat) : Nat :=
   match family with
-  | .HopperWgmmaTma => if 0 < dv ∧ staged = 0 then 32 else 16
+  | .HopperWgmmaTma => if 0 < dv ∧ staged = 0 ∧ stages = 2 then 32 else 16
   | _ => 16
 
 /-- The type of the output gradient's tiles (`grad_dtype`): fp32 words, as TF32's, where it arrives in fp32 (`split`,
@@ -162,7 +163,7 @@ def prefillSmemBytesMin (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bo
     keyTileSets family stages staged * alignUp1024 (tileBytesNat dtype (local_kv * hd) + tileBytesNat dtype (pv_k * dv)) +
     codeAreas family stages * alignUp1024 (local_kv * staged) +
     alignedTileBytesNat dtype (local_q * hd) +
-    alignUp1024 (stages * ringBarrierBytes family dv staged + 128)
+    alignUp1024 (stages * ringBarrierBytes family dv staged stages + 128)
 
 /-- The softmax warpgroups of a Blackwell prefill forward with `q` rows a CTA (`blackwell_prefill_consumers`). -/
 def blackwellConsumers (q : Nat) : Nat := if q > 128 then 2 else 1
@@ -2329,16 +2330,19 @@ private theorem code_areas_spec (family : codegen.legalize.NvidiaIsaFamily) (sta
 
 /-- A prefill forward's barriers a stage (`ring_barrier_bytes`): `ringBarrierBytes`. -/
 @[step]
-private theorem ring_barrier_bytes_spec (family : codegen.legalize.NvidiaIsaFamily) (local_dv staged : Std.U32) :
-    codegen.attention.plan.ring_barrier_bytes family local_dv staged ⦃ b =>
-      b.val = ringBarrierBytes family local_dv.val staged.val ⦄ := by
+private theorem ring_barrier_bytes_spec (family : codegen.legalize.NvidiaIsaFamily) (local_dv staged stages : Std.U32) :
+    codegen.attention.plan.ring_barrier_bytes family local_dv staged stages ⦃ b =>
+      b.val = ringBarrierBytes family local_dv.val staged.val stages.val ⦄ := by
   unfold codegen.attention.plan.ring_barrier_bytes codegen.attention.plan.hopper_values_ring ringBarrierBytes
   cases family
   case HopperWgmmaTma =>
     by_cases h1 : local_dv > 0#u32
     · have h1' : 0 < local_dv.val := by scalar_tac
       by_cases h2 : staged = 0#u32
-      · simp [h1, h2, h1', WP.spec_ok]
+      · by_cases h3 : stages = 2#u32
+        · simp [h1, h2, h3, h1', WP.spec_ok]
+        · have h3' : ¬ stages.val = 2 := by scalar_tac
+          simp [h1, h2, h3, h3', WP.spec_ok]
       · have h2' : ¬ staged.val = 0 := by scalar_tac
         simp [h1, h2, h2', WP.spec_ok]
     · have h1' : ¬ 0 < local_dv.val := by scalar_tac
@@ -2483,7 +2487,7 @@ private theorem compute_prefill_smem_for_cfg_spec
                                       rw [h1024] at h13b h13c
                                       have hv13_eq : v13.val =
                                           alignUp1024 (cfg.stages.val * ringBarrierBytes cfg.family local_dv.val
-                                            cfg.staged_key_bytes.val + 128) := by
+                                            cfg.staged_key_bytes.val cfg.stages.val + 128) := by
                                         rw [← hv11, ← hv12]
                                         exact alignUp1024_eq_of_bounds h13a h13b h13c
                                       dsimp only

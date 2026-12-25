@@ -1459,22 +1459,24 @@ pub const fn values_share_keys(
         && value_bytes.is_multiple_of(128)
 }
 
-/// Whether a Hopper forward takes its values on a ring of their own beside its keys': where they have a tile of their own
-/// (`local_dv` columns, none where it reads them from the keys' tile) that no cache of codes converts with the keys
-/// (`staged_key_bytes` 0). A stage's keys are then free once scored and its values once multiplied, so that a tile's
-/// scores multiply while the tile before multiplies its values (FlashAttention 3's overlap within a warpgroup) with two
-/// stages.
-pub const fn hopper_values_ring(family: NvidiaIsaFamily, local_dv: u32, staged_key_bytes: u32) -> bool {
+/// Whether a Hopper forward of `stages` stages takes its values on a ring of their own beside its keys': where they have
+/// a tile of their own (`local_dv` columns, none where it reads them from the keys' tile) that no cache of codes converts
+/// with the keys (`staged_key_bytes` 0), and two stages. A stage's keys are then free once scored and its values once
+/// multiplied, so that a tile's scores multiply while the tile before multiplies its values (FlashAttention 3's overlap
+/// within a warpgroup) with two stages; from three on, a stage of keys and values together overlaps them already, and
+/// barriers of the values' own only add waits (emulated H100, heads of 128 in tiles of 128 by 64 at three stages:
+/// 52.9k cycles without them, 60.0k with).
+pub const fn hopper_values_ring(family: NvidiaIsaFamily, local_dv: u32, staged_key_bytes: u32, stages: u32) -> bool {
     match family {
-        NvidiaIsaFamily::HopperWgmmaTma => local_dv > 0 && staged_key_bytes == 0,
+        NvidiaIsaFamily::HopperWgmmaTma => local_dv > 0 && staged_key_bytes == 0 && stages == 2,
         _ => false,
     }
 }
 
-/// The bytes of a prefill forward's barriers for each stage of its ring: the keys' full and empty ones, and the values'
-/// where they have a ring of their own (`hopper_values_ring`).
-pub const fn ring_barrier_bytes(family: NvidiaIsaFamily, local_dv: u32, staged_key_bytes: u32) -> u32 {
-    if hopper_values_ring(family, local_dv, staged_key_bytes) { 32 } else { 16 }
+/// The bytes of a prefill forward's barriers for each of its `stages` stages: the keys' full and empty ones, and the
+/// values' where they have a ring of their own (`hopper_values_ring`).
+pub const fn ring_barrier_bytes(family: NvidiaIsaFamily, local_dv: u32, staged_key_bytes: u32, stages: u32) -> u32 {
+    if hopper_values_ring(family, local_dv, staged_key_bytes, stages) { 32 } else { 16 }
 }
 
 /// The words of each thread's fragment of a Hopper forward's probabilities, `P`: `wgmma`'s A operand, four for each step of
@@ -2058,7 +2060,7 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        let st16 = match cfg.stages.checked_mul(ring_barrier_bytes(cfg.family, local_dv, cfg.staged_key_bytes)) {
+        let st16 = match cfg.stages.checked_mul(ring_barrier_bytes(cfg.family, local_dv, cfg.staged_key_bytes, cfg.stages)) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
