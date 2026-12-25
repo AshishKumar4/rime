@@ -1465,12 +1465,24 @@ fn derive_blackwell_dc_tile(
     Ok((tm, tn, cg, cg, 1, false))
 }
 
+/// The rows a Hopper tile holds at most: a kernel gradient's output rows (`N`), a grouped product's rows of one group,
+/// as many as the call's rows share out among its groups, any other product's rows.
+fn hopper_tile_rows(req: GemmPlanRequest) -> u32 {
+    match req.kind {
+        GemmKernelKind::GroupedTgmm => req.n,
+        GemmKernelKind::GroupedGmm => {
+            if req.groups > 1 {
+                req.m.div_ceil(req.groups)
+            } else {
+                req.m
+            }
+        }
+        _ => req.m,
+    }
+}
+
 fn hopper_select_raw_tile(req: GemmPlanRequest) -> (u32, u32) {
-    let eff_m = if matches!(req.kind, GemmKernelKind::GroupedTgmm) {
-        req.n
-    } else {
-        req.m
-    };
+    let eff_m = hopper_tile_rows(req);
     let eff_n = if matches!(req.kind, GemmKernelKind::GroupedTgmm) {
         req.k
     } else {

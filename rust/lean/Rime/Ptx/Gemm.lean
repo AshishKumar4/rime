@@ -3455,10 +3455,23 @@ private theorem derive_blackwell_dc_tile_spec
             rcases hna_v with h | h <;> (rw [h] at htn_mod; omega)
           exact ⟨htm_ge, htn_ge8, hcg_12, by omega, by omega, Or.inl rfl, hcg_gr, hcg_nd⟩
 
+/-- Total: a group's share of the rows divides by groups past one. -/
+@[step]
+private theorem hopper_tile_rows_spec (req : codegen.gemm.plan.GemmPlanRequest) :
+    codegen.gemm.plan.hopper_tile_rows req ⦃ _ => True ⦄ := by
+  unfold codegen.gemm.plan.hopper_tile_rows
+  cases req.kind <;> simp only [WP.spec_ok]
+  by_cases hg : req.groups > 1#u32
+  · simp only [hg, ↓reduceIte]
+    have hz : req.groups ≠ 0#u32 := by intro h; rw [h] at hg; exact absurd hg (by decide)
+    step as ⟨r⟩
+  · simp only [hg, ↓reduceIte, WP.spec_ok]
+
 @[step]
 private theorem hopper_select_raw_tile_spec (req : codegen.gemm.plan.GemmPlanRequest) :
     codegen.gemm.plan.hopper_select_raw_tile req ⦃ _ => True ⦄ := by
   unfold codegen.gemm.plan.hopper_select_raw_tile
+  step as ⟨eff_m⟩
   have hgk :
       (match req.kind with
        | .Dense => ok (codegen.gemm.plan.GemmKernelKind.Dense, false)
@@ -3471,20 +3484,8 @@ private theorem hopper_select_raw_tile_spec (req : codegen.gemm.plan.GemmPlanReq
     cases req.kind <;> simp only [WP.spec_ok]
   apply WP.spec_bind hgk
   rintro ⟨gkk, b⟩ _
-  have hem : (if b = true then ok req.n else ok req.m) ⦃ _ => True ⦄ := by
+  have hen : (if b = true then ok req.k else ok req.n) ⦃ _ => True ⦄ := by
     cases b <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-  apply WP.spec_bind hem
-  intro eff_m _
-  have hb1 :
-      (match gkk with
-       | .Dense => ok false | .GroupedGmm => ok false | .GroupedTgmm => ok true
-       | .SplitKGemv => ok false | .SplitKGemvMerge => ok false
-       | .LinearCe => ok false | .LinearCeMerge => ok false) ⦃ _ => True ⦄ := by
-    cases gkk <;> simp only [WP.spec_ok]
-  apply WP.spec_bind hb1
-  intro b1 _
-  have hen : (if b1 = true then ok req.k else ok req.n) ⦃ _ => True ⦄ := by
-    cases b1 <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
   apply WP.spec_bind hen
   intro eff_n _
   have htm :
