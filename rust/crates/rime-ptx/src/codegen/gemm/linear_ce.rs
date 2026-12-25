@@ -971,7 +971,7 @@ fn build_linear_ce_hopper(
             body.push(wgmma_inst.clone());
         }
     };
-    rings.push(ws.consume_wgmma(&mut body, false, multiply, |_, _| {}));
+    rings.push(ws.consume_wgmma(&mut body, false, multiply));
 
     // Table 139 register mapping: each quad of 4 lanes (`lane & 3 == 0..3`) owns ALL `tile_n`
     // columns of two rows (`%r_gr0` and `%r_gr1`).
@@ -1074,7 +1074,7 @@ fn build_linear_ce_hopper(
         PtxRegDecl::named(
             PtxType::Pred,
             &[
-                "%p_t0", "%p_prod", "%p_kdone", "%p_pre", "%p_wait", "%p_wrap", "%p_not_pre",
+                "%p_t0", "%p_prod", "%p_kdone", "%p_pre", "%p_wait", "%p_held", "%p_wrap", "%p_not_pre",
                 "%p_flip", "%p_r0_ok", "%p_r1_ok", "%p_col_ok", "%p_valid", "%p_q0", "%p_vnan",
                 "%p_mnan", "%p_mok", "%p_gt", "%p_eq", "%p_clt", "%p_take", "%p_bnan", "%p_istgt",
                 "%p_ninf",
@@ -1088,7 +1088,7 @@ fn build_linear_ce_hopper(
             &[
                 "%r_M", "%r_V", "%r_K", "%r_kt", "%r_tid", "%r_wg", "%r_cwg", "%r_cwg_a",
                 "%r_nt", "%r_mt", "%r_arow", "%r_bcol", "%r_smem", "%r_full_bars", "%r_empty_bars",
-                "%r_stage", "%r_epar", "%r_par", "%r_pbar", "%r_psbase", "%r_kidx", "%r_boff", "%r_fbar", "%r_ebar",
+                "%r_stage", "%r_epar", "%r_par", "%r_pbar", "%r_psbase", "%r_kidx", "%r_boff", "%r_hoff", "%r_fbar", "%r_ebar",
                 "%r_sbase", "%r_bbase", "%r_kcoord", "%r_da", "%r_db", "%r_twg", "%r_w4", "%r_ln",
                 "%r_grp", "%r_lquad", "%r_pr", "%r_gr0", "%r_gr1", "%r_gc0", "%r_gcol",
                 "%r_tgt_col", "%r_best", "%r_shfl", "%r_cvt",

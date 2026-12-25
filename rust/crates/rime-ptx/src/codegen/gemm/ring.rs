@@ -378,13 +378,53 @@ impl WsRing<'_> {
         self.side(WsRole::Consumer(Consumed::Synchronously { async_writes }))
     }
 
-    /// The consumers' walk of the K steps as Hopper's tensor cores take them (`wgmma`, loop `L_WS_CK`): each step waits
-    /// for its slot's full barrier at its phase, fences the async proxy where producers wrote the slot through the
-    /// generic one (`copied`, `cp.async`'s gathered rows), issues `multiply`'s asynchronous products of the slot (given
-    /// `%r_kidx` and `%r_sbase`) between `wgmma.fence` and their commit, waits for them to have read it, and frees it:
-    /// every consumer thread arrives on its empty barrier. Then `after` (given `%r_kidx`) does what the step's products
-    /// leave to its registers alone, the slot already free.
-    pub(crate) fn consume_wgmma<M, A>(&self, body: &mut Vec<String>, copied: bool, multiply: M, after: A) -> Ring
+    /// The consumers' walk of the K steps as Hopper's tensor cores take them (`wgmma`, loop `L_WS_CK`), whose products
+    /// only add to their accumulators: each step waits for its slot's full barrier at its phase, fences the async proxy
+    /// where producers wrote the slot through the generic one (`copied`, `cp.async`'s gathered rows), and issues
+    /// `multiply`'s asynchronous products of the slot (given `%r_kidx` and `%r_sbase`) between `wgmma.fence` and their
+    /// commit. Where the ring has a slot to spare, they stay in flight while the next step's issue, so the tensor cores
+    /// never wait for a step's barrier: each step waits until only its own products are pending and frees the slot of
+    /// the step before (its barrier's offset kept in `%r_hoff`), every consumer thread arriving on its empty barrier,
+    /// and the walk's last slot is freed once all have landed, past its loop. A ring of one slot frees each as
+    /// [`Self::consume_wgmma_read`] does.
+    pub(crate) fn consume_wgmma<M>(&self, body: &mut Vec<String>, copied: bool, multiply: M) -> Ring
+    where
+        M: FnOnce(&mut Vec<String>, &str, &str),
+    {
+        if self.stages < 2 {
+            return self.consume_wgmma_read(body, copied, multiply, |_, _| {});
+        }
+        self.consume_head(body);
+        if copied {
+            body.push("fence.proxy.async.shared::cta;".into());
+        }
+        body.push("wgmma.fence.sync.aligned;".into());
+        multiply(body, "%r_kidx", "%r_sbase");
+        body.push("wgmma.commit_group.sync.aligned;".into());
+        body.push("wgmma.wait_group.sync.aligned 1;".into());
+        self.free_held(body, "%r_kidx");
+        body.push("mov.u32 %r_hoff, %r_boff;".into());
+        self.consume_tail(body);
+        body.push("wgmma.wait_group.sync.aligned 0;".into());
+        self.free_held(body, "%r_kt");
+        self.side(WsRole::Consumer(Consumed::Wgmma { copied, in_flight: true }))
+    }
+
+    /// Every consumer thread's arrival on the empty barrier of the slot a walk holds (`%r_hoff`), where `steps`, the
+    /// steps it has taken, is not 0.
+    fn free_held(&self, body: &mut Vec<String>, steps: &str) {
+        body.push(format!("setp.ne.u32 %p_held, {steps}, 0;"));
+        body.push(format!("@%p_held add.u32 %r_fbar, {}, %r_hoff;", self.empty));
+        body.push(format!("@%p_held {} [%r_fbar];", self.arrive));
+    }
+
+    /// The consumers' walk of the K steps as Hopper's tensor cores take them (`wgmma`, loop `L_WS_CK`), whose products
+    /// a stage reads as each step's land: each step waits for its slot's full barrier at its phase, fences the async
+    /// proxy where producers wrote the slot through the generic one (`copied`), issues `multiply`'s asynchronous
+    /// products of the slot (given `%r_kidx` and `%r_sbase`) between `wgmma.fence` and their commit, waits for them to
+    /// have read it, and frees it: every consumer thread arrives on its empty barrier. Then `after` (given `%r_kidx`)
+    /// does what the step's products leave to its registers alone, the slot already free.
+    pub(crate) fn consume_wgmma_read<M, A>(&self, body: &mut Vec<String>, copied: bool, multiply: M, after: A) -> Ring
     where
         M: FnOnce(&mut Vec<String>, &str, &str),
         A: FnOnce(&mut Vec<String>, &str),
@@ -401,7 +441,7 @@ impl WsRing<'_> {
         body.push(format!("{} [%r_fbar];", self.arrive));
         after(body, "%r_kidx");
         self.consume_tail(body);
-        self.side(WsRole::Consumer(Consumed::Wgmma { copied }))
+        self.side(WsRole::Consumer(Consumed::Wgmma { copied, in_flight: false }))
     }
 
     /// A staged ring's fetching lanes' walk of the K steps (loop `k_loop`, leaving to `done`; this ring the stages'):

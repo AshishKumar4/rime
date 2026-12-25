@@ -751,7 +751,7 @@ fn build_syrk_hopper(
             body.push(wgmma_inst.clone());
         }
     };
-    rings.push(ws.consume_wgmma(&mut body, false, multiply, |_, _| {}));
+    rings.push(ws.consume_wgmma(&mut body, false, multiply));
 
     body.push("mad.lo.u32 %r_gr0, %r_cwg, 64, %r_arow;".into());
     body.push("mad.lo.u32 %r_gr0, %r_w4, 16, %r_gr0;".into());
@@ -807,7 +807,7 @@ fn build_syrk_hopper(
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[
-                    "%p_lower", "%p_t0", "%p_prod", "%p_kdone", "%p_pre", "%p_wait", "%p_wrap",
+                    "%p_lower", "%p_t0", "%p_prod", "%p_kdone", "%p_pre", "%p_wait", "%p_held", "%p_wrap",
                     "%p_not_pre", "%p_flip", "%p_r0_ok", "%p_r1_ok", "%p_col_ok", "%p_up",
                     "%p_store", "%p_mir",
                 ],
@@ -820,7 +820,7 @@ fn build_syrk_hopper(
                 &[
                     "%r_nt", "%r_mt", "%r_M", "%r_K", "%r_kt", "%r_arow", "%r_bcol", "%r_tid",
                     "%r_wg", "%r_smem", "%r_full_bars", "%r_empty_bars", "%r_stage", "%r_epar",
-                    "%r_par", "%r_pbar", "%r_psbase", "%r_kidx", "%r_boff", "%r_fbar", "%r_ebar", "%r_sbase", "%r_kcoord",
+                    "%r_par", "%r_pbar", "%r_psbase", "%r_kidx", "%r_boff", "%r_hoff", "%r_fbar", "%r_ebar", "%r_sbase", "%r_kcoord",
                     "%r_kcur", "%r_cwg", "%r_cwg_a", "%r_twg", "%r_w4", "%r_ln", "%r_grp",
                     "%r_lquad", "%r_pr", "%r_da", "%r_db", "%r_gr0", "%r_gr1", "%r_gc0", "%r_gcol",
                     "%r_cvt",
@@ -1823,7 +1823,7 @@ fn build_chained_hopper(
             }
         }
     };
-    rings.push(ws.consume_wgmma(&mut body, false, multiply, |_, _| {}));
+    rings.push(ws.consume_wgmma(&mut body, false, multiply));
 
     body.push("mad.lo.u32 %r_gr0, %r_cwg, 64, %r_arow;".into());
     body.push("mad.lo.u32 %r_gr0, %r_w4, 16, %r_gr0;".into());
@@ -1874,7 +1874,8 @@ fn build_chained_hopper(
         "%r_M".into(), "%r_K".into(), "%r_kt".into(), "%r_nt".into(), "%r_mt".into(),
         "%r_arow".into(), "%r_bcol".into(), "%r_tid".into(), "%r_wg".into(), "%r_smem".into(),
         "%r_full_bars".into(), "%r_empty_bars".into(), "%r_stage".into(), "%r_epar".into(),
-        "%r_par".into(), "%r_pbar".into(), "%r_psbase".into(), "%r_kidx".into(), "%r_boff".into(), "%r_fbar".into(), "%r_ebar".into(),
+        "%r_par".into(), "%r_pbar".into(), "%r_psbase".into(), "%r_kidx".into(), "%r_boff".into(), "%r_hoff".into(),
+        "%r_fbar".into(), "%r_ebar".into(),
         "%r_sbase".into(), "%r_kcoord".into(), "%r_kcur".into(), "%r_cwg".into(), "%r_cwg_a".into(),
         "%r_twg".into(), "%r_w4".into(), "%r_ln".into(), "%r_grp".into(), "%r_lquad".into(),
         "%r_pr".into(), "%r_da".into(), "%r_db".into(), "%r_gr0".into(), "%r_gr1".into(),
@@ -1901,7 +1902,7 @@ fn build_chained_hopper(
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[
-                    "%p_t0", "%p_prod", "%p_kdone", "%p_pre", "%p_wait", "%p_wrap", "%p_not_pre",
+                    "%p_t0", "%p_prod", "%p_kdone", "%p_pre", "%p_wait", "%p_held", "%p_wrap", "%p_not_pre",
                     "%p_flip", "%p_r0_ok", "%p_r1_ok", "%p_col_ok", "%p_store",
                 ],
             ),
@@ -2932,7 +2933,7 @@ fn build_batched_hopper(
             body.push(wgmma_inst.clone());
         }
     };
-    rings.push(ws.consume_wgmma(&mut body, false, multiply, |_, _| {}));
+    rings.push(ws.consume_wgmma(&mut body, false, multiply));
 
     body.push("mad.lo.u32 %r_gr0, %r_cwg, 64, %r_arow;".into());
     body.push("mad.lo.u32 %r_gr0, %r_w4, 16, %r_gr0;".into());
@@ -2991,7 +2992,7 @@ fn build_batched_hopper(
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[
-                    "%p_oob", "%p_t0", "%p_prod", "%p_kdone", "%p_pre", "%p_wait", "%p_wrap",
+                    "%p_oob", "%p_t0", "%p_prod", "%p_kdone", "%p_pre", "%p_wait", "%p_held", "%p_wrap",
                     "%p_not_pre", "%p_flip", "%p_r0_ok", "%p_r1_ok", "%p_col_ok", "%p_store",
                     "%p_sig_zero",
                 ],
@@ -3004,7 +3005,7 @@ fn build_batched_hopper(
                 &[
                     "%r_B", "%r_M", "%r_N", "%r_K", "%r_nt", "%r_mt", "%r_b", "%r_kt", "%r_arow",
                     "%r_bcol", "%r_tid", "%r_wg", "%r_smem", "%r_full_bars", "%r_empty_bars",
-                    "%r_stage", "%r_epar", "%r_par", "%r_pbar", "%r_psbase", "%r_kidx", "%r_boff", "%r_fbar", "%r_ebar",
+                    "%r_stage", "%r_epar", "%r_par", "%r_pbar", "%r_psbase", "%r_kidx", "%r_boff", "%r_hoff", "%r_fbar", "%r_ebar",
                     "%r_sbase", "%r_kcoord", "%r_kcur", "%r_cwg", "%r_cwg_a", "%r_twg", "%r_w4",
                     "%r_ln", "%r_grp", "%r_lquad", "%r_pr", "%r_da", "%r_db", "%r_gr0", "%r_gr1",
                     "%r_gc0", "%r_gcol", "%r_cvt",
