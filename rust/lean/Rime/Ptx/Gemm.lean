@@ -3478,14 +3478,13 @@ private theorem hopper_select_raw_tile_spec (req : codegen.gemm.plan.GemmPlanReq
       case GroupedGmm =>
         simp only [bind_ok, ↓reduceIte]
         split_ifs with hg
-        · step as ⟨i, -⟩
+        · step as ⟨i, _⟩
           simp
         · simp
       all_goals simp
     · simp
   rintro ⟨gkk1, eff_m⟩ hg1
-  dsimp only at hg1
-  subst gkk1
+  obtain rfl : gkk = gkk1 := hg1.symm
   have hb1 :
       (match gkk with
        | .Dense => ok false | .GroupedGmm => ok false | .GroupedTgmm => ok true
@@ -4143,14 +4142,14 @@ def MultipliesTiles (req : codegen.gemm.plan.GemmPlanRequest) : Prop :=
   req.kind = .Dense ∨ req.kind = .GroupedTgmm ∨ req.kind = .LinearCe ∨
     (req.kind = .GroupedGmm ∧ req.scale_mode ≠ .WeightOnlyMxFp8)
 
-/-- Certified hardware-legality invariant satisfied by every accepted `GemmLaunchPlan` across all
-seven kernel kinds (`Dense`, native Blackwell/Hopper `GroupedGmm`/`GroupedTgmm`, `SplitKGemv`/
-`SplitKGemvMerge`, and `LinearCe`/`LinearCeMerge`). -/
 /-- A kernel gradient whose operands lie MN-major in its stages (`tgmm_mn_rows`): any but block-scaled codes, which lie
 transposed. -/
 def MnTgmm (req : codegen.gemm.plan.GemmPlanRequest) : Prop :=
   req.kind = .GroupedTgmm ∧ req.scale_mode ≠ .BlockScaledMxFp8 ∧ req.scale_mode ≠ .BlockScaledNvFp4
 
+/-- Certified hardware-legality invariant satisfied by every accepted `GemmLaunchPlan` across all
+seven kernel kinds (`Dense`, native Blackwell/Hopper `GroupedGmm`/`GroupedTgmm`, `SplitKGemv`/
+`SplitKGemvMerge`, and `LinearCe`/`LinearCeMerge`). -/
 def GemmPlanOk (p : codegen.gemm.plan.GemmLaunchPlan)
     (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts) : Prop :=
   p.family = facts.family ∧
@@ -5105,7 +5104,7 @@ private theorem tgmm_operand_lies_spec (req : codegen.gemm.plan.GemmPlanRequest)
   unfold codegen.gemm.plan.tgmm_operand_lies
   cases gathered
   · simp only [Bool.false_eq_true, ↓reduceIte]
-    step as ⟨mn, -⟩
+    step as ⟨mn, _⟩
     cases mn
     · simp
     · simp only [↓reduceIte]
@@ -5699,7 +5698,7 @@ private theorem plan_linear_ce_merge_spec (req : codegen.gemm.plan.GemmPlanReque
           (fun h => by rw [hkind] at h; cases h), fun _ => ⟨by decide, by decide⟩,
           Nat.zero_le _, by decide, Or.inl rfl, by decide, by decide, by omega, hpdl, hclc,
           (fun h => by rw [hkind] at h; rcases h with h | h <;> cases h),
-          (fun h => by have h1 := h.1; rw [hkind] at h1; cases h1), fun _ _ => trivial,
+          (fun h => absurd (hkind.symm.trans h.1) (by decide)), fun _ _ => trivial,
           fun h => absurd h hnmt, fun h => absurd h hnmt, fun _ => rfl, (fun h => by cases h),
           fun h => whole_as_asked h hwhole, (fun h => by rw [hkind] at h; rcases h with h | h <;> cases h), by decide⟩
 
@@ -5996,7 +5995,7 @@ private theorem plan_weight_only_mxfp8_gmm_spec
               by decide, by decide, htpbhw, by decide,
               (fun h => by rw [hgm] at h; cases h), (fun _ => ⟨by decide, by decide⟩),
               Nat.zero_le _, by decide, Or.inl rfl, by decide, by decide, hact1, hpdl, hclc,
-              (fun _ => ⟨rfl, rfl⟩), (fun h => by have h1 := h.1; rw [hgm] at h1; cases h1), (fun _ _ => rfl),
+              (fun _ => ⟨rfl, rfl⟩), (fun h => absurd (hgm.symm.trans h.1) (by decide)), (fun _ _ => rfl),
               (fun h => absurd h hnmt), (fun h => absurd h hnmt), (fun _ => rfl), (fun h => by cases h),
               (fun h => whole_as_asked h hwhole),
               (fun h => by rw [hgm] at h; rcases h with h | h <;> cases h), by decide⟩
