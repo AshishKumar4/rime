@@ -715,16 +715,17 @@ inductive codegen.gemm.plan.GemmKernelKind where
 | LinearCeMerge : codegen.gemm.plan.GemmKernelKind
 
 /-- [rime_ptx::codegen::gemm::plan::GemmGatherMode]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 41:0-45:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 42:0-47:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.GemmGatherMode where
 | None : codegen.gemm.plan.GemmGatherMode
 | GatheredRows : codegen.gemm.plan.GemmGatherMode
 | GatheredSteps : codegen.gemm.plan.GemmGatherMode
+| GatheredBoth : codegen.gemm.plan.GemmGatherMode
 
 /-- [rime_ptx::codegen::gemm::plan::GemmOutputDType]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 49:0-56:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 51:0-58:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.GemmOutputDType where
@@ -736,7 +737,7 @@ inductive codegen.gemm.plan.GemmOutputDType where
 | NvFp4 : codegen.gemm.plan.GemmOutputDType
 
 /-- [rime_ptx::codegen::gemm::plan::GemmEpilogue]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 116:0-128:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 118:0-130:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.GemmEpilogue where
@@ -751,7 +752,7 @@ inductive codegen.gemm.plan.GemmEpilogue where
 | GegluPacked : codegen.gemm.plan.GemmEpilogue
 
 /-- [rime_ptx::codegen::gemm::plan::GemmScaleMode]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 160:0-171:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 162:0-173:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.GemmScaleMode where
@@ -762,7 +763,7 @@ inductive codegen.gemm.plan.GemmScaleMode where
 | WeightOnlyMxFp8 : codegen.gemm.plan.GemmScaleMode
 
 /-- [rime_ptx::codegen::gemm::plan::GemmPlanError]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 201:0-223:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 203:0-225:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.GemmPlanError where
@@ -788,7 +789,7 @@ inductive codegen.gemm.plan.GemmPlanError where
   codegen.gemm.plan.GemmPlanError
 
 /-- [rime_ptx::codegen::gemm::plan::GemmPlanRequest]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 227:0-252:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 229:0-254:1
     Visibility: public -/
 structure codegen.gemm.plan.GemmPlanRequest where
   kind : codegen.gemm.plan.GemmKernelKind
@@ -814,7 +815,7 @@ structure codegen.gemm.plan.GemmPlanRequest where
   requested_splits : Std.U32
 
 /-- [rime_ptx::codegen::gemm::plan::GemmLaunchPlan]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 256:0-281:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 258:0-283:1
     Visibility: public -/
 structure codegen.gemm.plan.GemmLaunchPlan where
   family : codegen.legalize.NvidiaIsaFamily
@@ -841,7 +842,7 @@ structure codegen.gemm.plan.GemmLaunchPlan where
   active_ctas : Std.U32
 
 /-- [rime_ptx::codegen::gemm::plan::RawOperand]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2053:0-2056:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2052:0-2055:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.RawOperand where
@@ -849,14 +850,14 @@ inductive codegen.gemm.plan.RawOperand where
 | Packed : Std.U32 → Std.U32 → codegen.gemm.plan.RawOperand
 
 /-- [rime_ptx::codegen::gemm::plan::GemmReads]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2143:0-2146:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2142:0-2145:1
     Visibility: public -/
 structure codegen.gemm.plan.GemmReads where
   a : Option codegen.gemm.plan.RawOperand
   b : Option codegen.gemm.plan.RawOperand
 
 /-- [rime_ptx::codegen::gemm::plan::GemmRows]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2156:0-2162:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2155:0-2161:1 -/
 structure codegen.gemm.plan.GemmRows where
   a_tma : Bool
   b_tma : Bool

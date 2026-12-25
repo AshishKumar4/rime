@@ -155,6 +155,7 @@ fn gather_mode_to_u8(mode: GemmGatherMode) -> u8 {
         GemmGatherMode::None => 0,
         GemmGatherMode::GatheredRows => 1,
         GemmGatherMode::GatheredSteps => 2,
+        GemmGatherMode::GatheredBoth => 3,
     }
 }
 
@@ -163,6 +164,7 @@ fn gather_mode_from_u8(v: u8) -> Result<GemmGatherMode, XlaError> {
         0 => Ok(GemmGatherMode::None),
         1 => Ok(GemmGatherMode::GatheredRows),
         2 => Ok(GemmGatherMode::GatheredSteps),
+        3 => Ok(GemmGatherMode::GatheredBoth),
         other => Err(XlaError::Wire(format!("unknown GemmGatherMode tag {other}"))),
     }
 }
@@ -581,7 +583,7 @@ impl Stage4GemmPlan {
                         "SplitKGemv plan carries unsupported dense GEMM tiling/scale fields".into(),
                     );
                 }
-                if matches!(self.req.gather_mode, GemmGatherMode::GatheredSteps)
+                if matches!(self.req.gather_mode, GemmGatherMode::GatheredSteps | GemmGatherMode::GatheredBoth)
                     || (matches!(self.req.gather_mode, GemmGatherMode::None)
                         && self.req.groups != 1)
                 {
@@ -1098,9 +1100,9 @@ fn parse_gemv_gather_mode(
     };
     let explicit_routed = attrs.take_opt_bool("routed")?;
     match (explicit_routed, gather_mode_attr) {
-        (_, Some(GemmGatherMode::GatheredSteps)) => Ok(Err(
-            "SplitKGemv does not support gather_mode=gathered_steps".into(),
-        )),
+        (_, Some(mode @ (GemmGatherMode::GatheredSteps | GemmGatherMode::GatheredBoth))) => {
+            Ok(Err(format!("SplitKGemv gathers its rows, not {mode:?}")))
+        }
         (Some(false), Some(GemmGatherMode::GatheredRows)) => {
             Ok(Err("contradictory routed=false and gather_mode=gathered_rows".into()))
         }
@@ -1497,11 +1499,27 @@ fn build_gemm_plan(
                         };
                         (raw_m, req.operands[0].dims[0], req.operands[1].dims[0])
                     } else {
-                        (
-                            req.operands[0].dims[0],
-                            req.operands[0].dims[1],
-                            req.operands[1].dims[1],
-                        )
+                        // The call's rows are its token table's where a table gathers dY's (right after the
+                        // offsets: gathered rows read no scales), else dY's own.
+                        let rows = if matches!(gather_mode, GemmGatherMode::GatheredRows | GemmGatherMode::GatheredBoth)
+                        {
+                            match req.operands.get(past + 3) {
+                                Some(table) if table.dims.len() == 1 => table.dims[0],
+                                _ => {
+                                    return Err(XlaError::InvalidContract {
+                                        composite: req.composite_name.clone(),
+                                        detail: format!(
+                                            "rime.grouped_tgmm gather_mode={gather_mode:?} requires operand {} its \
+                                             token table, rank 1",
+                                            past + 3
+                                        ),
+                                    });
+                                }
+                            }
+                        } else {
+                            req.operands[0].dims[0]
+                        };
+                        (rows, req.operands[0].dims[1], req.operands[1].dims[1])
                     };
                     let (Ok(m), Ok(n), Ok(k), Ok(g)) = (
                         positive_u32_dim(m_raw, "M"),
@@ -2824,6 +2842,31 @@ mod tests {
                 .unwrap(),
             tgmm_det_plan.backend_config
         );
+
+        // Its tokens gathered too (`gathered_both`, row 20075): the call's rows its token table's 16384 entries
+        // into dY's own 6000 rows, X's steps by their own table into its 8192.
+        let both_ops = vec![
+            tensor(Dtype::Bf16, &[6_000, 128], false),  // dY's own rows [M_a, N]
+            tensor(Dtype::Bf16, &[8_192, 128], false),  // X [M_src, K]
+            tensor(Dtype::S32, &[5], false),            // offsets [G + 1]
+            tensor(Dtype::S32, &[16_384], false),       // token table [M_tok]
+            tensor(Dtype::S32, &[16_384], false),       // step table [M_tok]
+        ];
+        let (_, tgmm_both) = plan_and_compile(
+            COMPOSITE_GROUPED_TGMM,
+            b300,
+            both_ops,
+            vec![tensor(Dtype::F32, &[4, 128, 128], false)],
+            vec![
+                ("gather_mode".into(), AttrValue::Str("gathered_both".into())),
+                ("requested_splits".into(), AttrValue::I64(1)),
+            ],
+            false,
+        );
+        assert!(tgmm_both.entry_symbol.contains("rime_tgmm_bf16_f32_sp1_gboth"), "{}", tgmm_both.entry_symbol);
+        for rows in [16_384, 6_000, 8_192] {
+            assert!(tgmm_both.arg_bindings.contains(&KernelArgBinding::ScalarU32(rows)), "{rows}");
+        }
 
         let (_, tgmm_bf16) = plan_and_compile(
             COMPOSITE_GROUPED_TGMM,

@@ -133,6 +133,13 @@ pub(crate) enum Action {
         from: Vec<usize>,
         pairs: Vec<Pair>,
     },
+    /// Hands the bytes of `slot` to the host on `channel`, or takes them from there where it is not `to_host`: see
+    /// [`Step::transfer`]. A slot of none is `None`.
+    Transfer {
+        channel: i64,
+        slot: Option<usize>,
+        to_host: bool,
+    },
     /// Adds one to `counter`, and sets `condition` to whether it is still below `limit`.
     Count {
         condition: usize,
@@ -496,6 +503,19 @@ impl Step {
                 span: None,
             },
         );
+        Ok(())
+    }
+
+    /// Sends `value` to the host on `channel`, or receives it from there where it is not `to_host`, `None` for a value of
+    /// no bytes: the replay calls its host ([`Stream::replay_with`](crate::Stream::replay_with)) when all before is
+    /// done, and goes on with what comes after once the call has returned. A loop with one is turned by the host.
+    pub fn transfer(&mut self, channel: i64, value: Option<Value>, to_host: bool) -> Result<(), RuntimeError> {
+        let slot = match value {
+            Some(value) => Some(self.operands(&[value])?.1[0]),
+            None => None,
+        };
+        let accesses = slot.map(|slot| if to_host { read(slot) } else { write(slot) }).into_iter().collect();
+        self.push(accesses, Action::Transfer { channel, slot, to_host });
         Ok(())
     }
 

@@ -46,6 +46,11 @@ impl Shape {
     fn scalar(element: Element) -> Self {
         Self { element, dims: Vec::new() }
     }
+
+    /// A token's, which orders what takes it after what made it and holds nothing: as JAX's runtime tokens are.
+    pub fn token() -> Self {
+        Self { element: Element::Pred, dims: vec![0] }
+    }
 }
 
 /// The number of a value, in [`Program::values`].
@@ -208,6 +213,13 @@ pub enum Op {
     Exchange(Exchange),
     /// The number of the device that computes it, among those that run the program together.
     PartitionId,
+    /// A token after all its operands, which are tokens.
+    After,
+    /// Sends its first operand to the host on `channel`, after its second, a token; its result is a token after that.
+    Send { channel: i64 },
+    /// Its first result, received from the host on `channel` after its operand, a token; its second is a token after
+    /// that.
+    Recv { channel: i64 },
     /// Something this crate has no meaning for.
     Unknown(String),
 }
@@ -503,6 +515,11 @@ impl Builder {
         Element::from_name(element).map(|element| Number::read(element, &bits.to_le_bytes()).float())
     }
 
+    /// Whether `op`, a send or a receive, is to or from the host.
+    fn is_host_transfer(&self, op: OpId) -> bool {
+        matches!(self.attr(op, "is_host_transfer").map(|attr| &self.module.attrs[attr]), Some(Attr::Bool(true)))
+    }
+
     fn integer(&self, op: OpId, name: &str) -> Result<i64, Error> {
         match self.value(op, name)? {
             Attr::Integer { value, .. } => Ok(*value),
@@ -571,7 +588,7 @@ impl Builder {
             return Ok(Some(shape.clone()));
         }
         let Type::Tensor { dims, element, .. } = &self.module.types[ty] else {
-            return Ok(None);
+            return Ok(matches!(&self.module.types[ty], Type::Other(name) if name == "token").then(Shape::token));
         };
         let Type::Element(name) = &self.module.types[*element] else {
             return Ok(None);
@@ -1273,6 +1290,19 @@ impl Builder {
                 (*index == Shape::scalar(Element::S32) && count > 0).then_some(Op::Case { bodies })
             }
             ("optimization_barrier", _, _) => (ins == outs).then_some(Op::Same),
+            ("create_token" | "after_all", _, [out]) => {
+                (*out == Shape::token() && ins.iter().all(|shape| *shape == Shape::token())).then_some(Op::After)
+            }
+            // To or from the host, as JAX has its callbacks on a TPU: one tensor at a time, with a token.
+            ("send" | "recv", _, _) if !self.is_host_transfer(op) => {
+                return Ok(Op::Unknown(format!("{name} between devices")));
+            }
+            ("send", [_, token], [after]) if *token == Shape::token() && after == token => {
+                Some(Op::Send { channel: self.integer(op, "channel_id")? })
+            }
+            ("recv", [token], [_, after]) if *token == Shape::token() && after == token => {
+                Some(Op::Recv { channel: self.integer(op, "channel_id")? })
+            }
             // One program for all devices is one replica of it.
             ("replica_id", [], [out]) if self.replicas == 1 && *out == Shape::scalar(Element::U32) => {
                 Some(Op::Constant(Literal { bytes: vec![0; 4], splat: true }))

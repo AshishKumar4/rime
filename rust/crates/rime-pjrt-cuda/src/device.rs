@@ -10,14 +10,14 @@ use std::sync::mpsc::{Sender, channel};
 use std::thread::Builder;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use rime_pjrt::client::{Event, Held, Loaded, Memory, Run, Then, through_host};
+use rime_pjrt::client::{Event, Held, Loaded, Memory, Run, Then, Transfers, through_host};
 use rime_pjrt::compile::{Action, Compiled, Step as Operation, Target, Tensor as Shaped, Until};
 use rime_pjrt::exchange::{Exchange, Kind, Peer, Peers, Room};
 use rime_pjrt::kernel::{Kernel, Launch};
 use rime_pjrt::program::{Binary, Shape, Space};
 use rime_pjrt::{Backend, Element, Error};
 use rime_runtime::cuda_core::{Context, DriverError, sys};
-use rime_runtime::{BufferContract, BufferDType, Gpu, Graph, RuntimeError, Scalar, Staging, Step, Stream, Tensor};
+use rime_runtime::{BufferContract, BufferDType, Gpu, Graph, Host, RuntimeError, Scalar, Staging, Step, Stream, Tensor};
 use rime_runtime::{Collective, Communicator, CommunicatorId, Index, Kernel as LoadedKernel, Ragged, Reduction, Value};
 use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
@@ -340,6 +340,30 @@ struct Part {
     /// For each argument of the graph, the argument or result of the program that it is.
     given: Vec<Given>,
     code_bytes: usize,
+    /// Whether it sends to the host or receives from there, which its runs wait for.
+    transfers: bool,
+}
+
+/// Whether `steps` send to the host or receive from there, in loops too.
+fn transfers_in(steps: &[Operation]) -> bool {
+    steps.iter().any(|step| match &step.action {
+        Action::Transfer { .. } => true,
+        Action::Loop { steps, .. } => transfers_in(steps),
+        _ => false,
+    })
+}
+
+/// A run's transfers, as the runtime calls its host.
+struct Through<'t>(&'t dyn Transfers);
+
+impl Host for Through<'_> {
+    fn send(&self, channel: i64, bytes: &[u8]) -> Result<(), String> {
+        self.0.send(channel, bytes).map_err(|why| why.message)
+    }
+
+    fn receive(&self, channel: i64, into: &mut [u8]) -> Result<(), String> {
+        self.0.receive(channel, into).map_err(|why| why.message)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -408,14 +432,16 @@ impl Part {
             let all = peer.gather(&all, mine.to_vec()).map_err(std::io::Error::other)?;
             Ok(all.iter().map(|given| given.to_vec()).collect())
         };
-        let graph = if compiled.steps.iter().any(|step| step.writes.iter().any(|tensor| bytes(*tensor) > 0)) {
+        let transfers = transfers_in(&compiled.steps);
+        let writes = compiled.steps.iter().any(|step| step.writes.iter().any(|tensor| bytes(*tensor) > 0));
+        let graph = if writes || transfers {
             Some(Mutex::new(device.gpu.compile_among(&mut stream, step, exchange).map_err(failed)?))
         } else {
             None
         };
         // Its constants and workspace are then there for the other stream.
         stream.synchronize().map_err(failed)?;
-        Ok(Self { device, graph, joined: joined.into_values().collect(), given, code_bytes })
+        Ok(Self { device, graph, joined: joined.into_values().collect(), given, code_bytes, transfers })
     }
 }
 
@@ -551,6 +577,11 @@ impl Writer<'_> {
                         }
                         (Until::Zero(_), None) => {}
                     }
+                }
+                // What it sends or receives is the first tensor it reads or writes: the others are tokens, of no bytes.
+                Action::Transfer { channel, to_host } => {
+                    let data = if *to_host { operation.reads.first() } else { operation.writes.first() };
+                    step.transfer(*channel, data.and_then(|tensor| values[*tensor]), *to_host)?;
                 }
                 // A program for a device has none that is computed so.
                 Action::Define(_) => {}
@@ -720,7 +751,7 @@ fn launch(
 
 impl Part {
     /// What its graph is to run on, which is then ready for it.
-    fn ready<'r>(&self, Run { inputs, outputs, after }: &'r Run) -> Result<Vec<&'r Tensor>, Error> {
+    fn ready<'r>(&self, Run { inputs, outputs, after, .. }: &'r Run) -> Result<Vec<&'r Tensor>, Error> {
         if let Some(Err(why)) = after.iter().filter_map(Event::outcome).find(Result::is_err) {
             return Err(why);
         }
@@ -741,12 +772,15 @@ impl Part {
         Ok(arguments)
     }
 
-    /// Starts it on what it is ready for, after all that was started on its device before.
-    fn start(&self, arguments: &[&Tensor]) -> Result<(), Error> {
+    /// Starts it on what it is ready for, after all that was started on its device before. Its transfers go to
+    /// `transfers`, and it returns once the last of them has.
+    fn start(&self, arguments: &[&Tensor], transfers: Option<&dyn Transfers>) -> Result<(), Error> {
         let Some(graph) = &self.graph else {
             return Ok(());
         };
-        lock(&self.device.work).replay_with(&mut lock(graph), arguments).map_err(failed)
+        let through = transfers.map(Through);
+        let host = through.as_ref().map(|through| through as &dyn Host);
+        lock(&self.device.work).replay_with(&mut lock(graph), arguments, host).map_err(failed)
     }
 }
 
@@ -756,7 +790,20 @@ impl Loaded for CudaProgram {
         let all = || self.parts.iter().zip(&runs);
         // A device that starts waits for those that do not, so none does before all can.
         let ready: Vec<Vec<&Tensor>> = all().map(|(part, run)| part.ready(run)).collect::<Result<_, _>>()?;
-        let started = self.parts.iter().zip(&ready).try_for_each(|(part, arguments)| part.start(arguments));
+        let start = |(part, (arguments, run)): (&Part, (&Vec<&Tensor>, &Run))| part.start(arguments, run.transfers.as_deref());
+        let starts = || self.parts.iter().zip(ready.iter().zip(&runs));
+        // Devices that wait for the host in their runs start at once, as they may wait for each other too.
+        let started = if self.parts.len() > 1 && self.parts.iter().any(|part| part.transfers) {
+            std::thread::scope(|scope| {
+                let started: Vec<_> = starts().map(|part| scope.spawn(move || start(part))).collect();
+                let joined = started.into_iter().map(|started| started.join());
+                let joined: Vec<Result<(), Error>> =
+                    joined.map(|joined| joined.unwrap_or_else(|_| Err(Error::internal("a device's start panicked")))).collect();
+                joined.into_iter().collect::<Result<(), Error>>()
+            })
+        } else {
+            starts().try_for_each(start)
+        };
         if started.is_err() {
             // Those that did start wait for one that never will.
             self.parts.iter().flat_map(|part| &part.joined).for_each(Communicator::abort);
@@ -892,7 +939,7 @@ mod tests {
                 client.buffer(device.into(), Space::Device, Shape { element: Element::S32, dims: vec![2] }, &bytes).expect("a buffer")
             };
             let given: Vec<Buffer> = (0..4).map(given).collect();
-            let ended = program.execute(&given.iter().collect::<Vec<_>>(), &[]).expect("a run");
+            let ended = program.execute(&given.iter().collect::<Vec<_>>(), &[], &[]).expect("a run");
             for (device, (results, end)) in (0..4).zip(ended) {
                 end.wait().expect("results");
                 let read = |buffer: &Buffer| -> Vec<i32> {
@@ -947,7 +994,7 @@ mod tests {
             let words = |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|val| val.to_le_bytes()).collect() };
             let shape = Shape { element: Element::F32, dims: vec![3] };
             let given = client.buffer(0, Space::PinnedHost, shape, &words(&[1.0, 2.0, 3.0])).expect("a buffer");
-            let (results, end) = program.execute(&[&given], &[]).expect("a run").remove(0);
+            let (results, end) = program.execute(&[&given], &[], &[]).expect("a run").remove(0);
             end.wait().expect("results");
             let mut bytes = vec![0; 12];
             results[0].read(0, &mut bytes).expect("its bytes");
@@ -975,7 +1022,7 @@ mod tests {
                 let shape = |dims: &[u64]| Shape { element: Element::F32, dims: dims.to_vec() };
                 let ws = client.buffer(0, Space::Device, shape(&ws), &numbers(4 * 16 * 16, 0.05)).expect("weights");
                 let x = client.buffer(0, Space::Device, shape(&x), &numbers(8 * 16, 0.1)).expect("inputs");
-                let (results, end) = program.execute(&[&ws, &x], &[]).expect("a run").remove(0);
+                let (results, end) = program.execute(&[&ws, &x], &[], &[]).expect("a run").remove(0);
                 end.wait().expect("results");
                 let mut bytes = vec![0; 4 * 16 * 16 * 4];
                 results[0].read(0, &mut bytes).expect("its bytes");
@@ -1044,7 +1091,7 @@ mod tests {
                     given.push(indices(device, of));
                 }
             }
-            let ended = program.execute(&given.iter().collect::<Vec<_>>(), &[]).expect("a run");
+            let ended = program.execute(&given.iter().collect::<Vec<_>>(), &[], &[]).expect("a run");
             for (to, (results, end)) in ended.into_iter().enumerate() {
                 end.wait().expect("results");
                 let mut want = vec![-1; landing * 2];
@@ -1095,6 +1142,56 @@ mod tests {
         copy.write(&[9; 8]).expect("an event").wait().expect("a write");
         read.wait().expect("the read");
         assert_eq!(told.recv(), Ok(vec![3, 4, 5, 6]));
+    }
+
+    /// What a test's host was sent, and gives back.
+    struct Recorder {
+        sent: Mutex<Vec<(i64, Vec<u8>)>>,
+    }
+
+    impl Transfers for Recorder {
+        fn send(&self, channel: i64, bytes: &[u8]) -> Result<(), Error> {
+            lock(&self.sent).push((channel, bytes.to_vec()));
+            Ok(())
+        }
+
+        fn receive(&self, channel: i64, into: &mut [u8]) -> Result<(), Error> {
+            into.iter_mut().enumerate().for_each(|(nth, byte)| *byte = channel as u8 * 10 + nth as u8);
+            Ok(())
+        }
+    }
+
+    /// A program that hands a tensor to the host and takes one back runs to the first, calls the host, and goes on with
+    /// what it gave: as JAX's callbacks on a TPU do, on whichever device the process sees.
+    #[test]
+    #[ignore = "it needs a CUDA driver, as rime-runtime's stand-in for one is"]
+    fn a_program_sends_to_the_host_and_takes_back_what_it_gives() {
+        let (row, token) = ("tensor<4xui8>", "!stablehlo.token");
+        let handle = |id: u32, kind: u32| format!("channel_handle = #stablehlo.channel_handle<handle = {id}, type = {kind}>");
+        let module = format!(
+            "\"builtin.module\"() ({{
+               \"func.func\"() <{{sym_name = \"main\", function_type = ({row}) -> {row}}}> ({{
+                 ^bb0(%x: {row}):
+                 %t0 = \"stablehlo.create_token\"() : () -> {token}
+                 %t1 = \"stablehlo.send\"(%x, %t0) <{{{}, is_host_transfer = true}}> : ({row}, {token}) -> {token}
+                 %y:2 = \"stablehlo.recv\"(%t1) <{{{}, is_host_transfer = true}}> : ({token}) -> ({row}, {token})
+                 \"func.return\"(%y#0) : ({row}) -> ()
+               }}) : () -> ()
+             }}) : () -> ()",
+            handle(1, 2),
+            handle(2, 3),
+        );
+        let client = Client::new(Box::new(Cuda::open().expect("a device")));
+        let program = client.compile(module.as_bytes(), &[]).expect("a program");
+        let given = client.buffer(0, Space::Device, Shape { element: Element::U8, dims: vec![4] }, &[1, 2, 3, 4]);
+        let host = Arc::new(Recorder { sent: Mutex::new(Vec::new()) });
+        let transfers: [Arc<dyn Transfers>; 1] = [host.clone()];
+        let (results, end) = program.execute(&[&given.expect("a buffer")], &[], &transfers).expect("a run").remove(0);
+        end.wait().expect("results");
+        let mut got = [0; 4];
+        results[0].read(0, &mut got).expect("its bytes");
+        assert_eq!(got, [20, 21, 22, 23]);
+        assert_eq!(*lock(&host.sent), [(1, vec![1, 2, 3, 4])]);
     }
 
     /// Whoever is called when one program ends may wait for the next.
