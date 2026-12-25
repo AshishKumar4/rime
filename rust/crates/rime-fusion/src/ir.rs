@@ -575,12 +575,15 @@ impl GraphIndex {
         }
         Some(val)
     }
+}
+
+impl Graph {
     /// Multiply-add FLOPs of every `Op::Dot` in `nodes` (`2 * batch * lhs_non * rhs_non * contract`),
     /// matching Dew's `instrumentation._dot_flops`.
     pub fn replaced_dot_flops(&self, nodes: &[NodeId]) -> f64 {
         let mut total = 0.0f64;
         for &nid in nodes {
-            let Some(node) = self.node(nid) else {
+            let Some(node) = self.nodes.get(nid.0 as usize) else {
                 continue;
             };
             let Op::Dot(ref d) = node.op else {
