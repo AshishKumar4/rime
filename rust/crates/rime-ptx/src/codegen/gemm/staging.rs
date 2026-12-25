@@ -2244,35 +2244,42 @@ mod tests {
                         requested_stages: 0,
                         requested_splits: 0,
                     };
-                    let (plan, _) = derive_gemm_plan_for_layout(req, facts, (b_kn, 1), GemmReads::NONE).unwrap();
+                    let epilogue_scales = GemmEpilogueScales::default();
+                    let (plan, kernel) = if grouped {
+                        let (plan, _) = derive_gemm_plan_for_layout(req, facts, (b_kn, 1), GemmReads::NONE).unwrap();
+                        let kernel = emit_grouped_gmm_ptx(GroupedGemmSpec {
+                            target_sm,
+                            req,
+                            b_kn,
+                            b_parts: 1,
+                            epilogue_scales,
+                            input_tiled_scales: false,
+                            round_pre_act: false,
+                        })
+                        .unwrap();
+                        (plan, kernel)
+                    } else {
+                        let spec = Stage4GemmSpec {
+                            target_sm,
+                            req,
+                            b_kn,
+                            b_parts: 1,
+                            epilogue_scales,
+                            input_tiled_scales: false,
+                            round_pre_act: false,
+                        };
+                        let plan = crate::codegen::gemm::plan_stage4_gemm_with_facts(spec, facts)
+                            .unwrap()
+                            .launch_plan
+                            .unwrap();
+                        let kernel = emit_stage4_gemm_ptx(spec).unwrap();
+                        (plan, kernel)
+                    };
                     assert_eq!(plan.exec_family(), family, "{what}");
                     if tensor_cores {
                         let by_tma = (plan.uses_tma, plan.b_uses_tma);
                         assert_eq!(by_tma, (k == 64, k == 64 && !b_kn), "{what}");
                     }
-                    let epilogue_scales = GemmEpilogueScales::default();
-                    let kernel = if grouped {
-                        emit_grouped_gmm_ptx(GroupedGemmSpec {
-                            target_sm,
-                            req,
-                            b_kn,
-                            b_parts: 1,
-                            epilogue_scales,
-                            input_tiled_scales: false,
-                            round_pre_act: false,
-                        })
-                    } else {
-                        emit_stage4_gemm_ptx(Stage4GemmSpec {
-                            target_sm,
-                            req,
-                            b_kn,
-                            b_parts: 1,
-                            epilogue_scales,
-                            input_tiled_scales: false,
-                            round_pre_act: false,
-                        })
-                    }
-                    .unwrap();
                     let a_rows = if gathered { 40 } else { m };
                     let gather: Vec<i32> = (0..m).map(|row| (row * 11 % 40) as i32).collect();
                     let offsets = [0, 29, m];
@@ -2331,9 +2338,14 @@ mod tests {
                     // TMA needs 16 bytes; threads look at the address.
                     let needs = starts.map(|first| if first == 0 { 16 } else { 2 });
                     assert_eq!(kernel.formal_abi.starts.args[..2], needs, "{what}");
+                    let grid = if persistent {
+                        [plan.active_ctas, 1]
+                    } else {
+                        [(n as u32).div_ceil(plan.tile_n), (m as u32).div_ceil(plan.tile_m)]
+                    };
                     let result = run_ptx_grid(
                         &kernel.ptx_text,
-                        [plan.active_ctas, 1],
+                        grid,
                         kernel.threads_per_block,
                         kernel.smem_bytes,
                         &params,

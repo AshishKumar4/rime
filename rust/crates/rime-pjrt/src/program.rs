@@ -375,6 +375,8 @@ struct Builder {
     /// Shapes by type, so that each is worked out once.
     known: HashMap<TypeId, Shape>,
     symbols: BTreeMap<String, usize>,
+    /// The operation that defines each function, by its number.
+    defined: Vec<OpId>,
     values: Vec<Shape>,
     bodies: Vec<Body>,
     open: VecDeque<(usize, BlockId)>,
@@ -394,8 +396,8 @@ impl Builder {
         let shapes = vec![None; module.values.len()];
         let (known, symbols, open) = (HashMap::new(), BTreeMap::new(), VecDeque::new());
         let (values, bodies, meshes) = (Vec::new(), Vec::new(), Meshes::default());
-        let splats = HashMap::new();
-        Self { module, shapes, known, symbols, values, bodies, open, splats, meshes, replicas: 1, partitions: 1 }
+        let (splats, defined) = (HashMap::new(), Vec::new());
+        Self { module, shapes, known, symbols, defined, values, bodies, open, splats, meshes, replicas: 1, partitions: 1 }
     }
 
     fn build(mut self) -> Result<Program, Error> {
@@ -420,6 +422,7 @@ impl Builder {
                     if self.symbols.insert(name.clone(), functions.len()).is_some() {
                         return invalid(format!("two functions are named {name}"));
                     }
+                    self.defined.push(op);
                     functions.push((op, name));
                 }
                 "sdy.mesh" => {
@@ -1016,19 +1019,33 @@ impl Builder {
         }
     }
 
-    /// The first operation in the bodies of `op` that is not done element by element, so that they can be computed for many
-    /// elements at once.
+    /// The first operation in the bodies of `op`, or in the functions they call, that is not done element by element, so
+    /// that they can be computed for many elements at once.
     fn other_than_each(&self, op: OpId) -> Option<&str> {
-        const EACH: [&str; 7] = ["constant", "compare", "select", "clamp", "convert", "bitcast_convert", "return"];
+        self.other_than_each_within(op, &mut Vec::new())
+    }
+
+    /// [`Self::other_than_each`], within the calls of `calls`: one of those again is a call of itself, which is no element's.
+    fn other_than_each_within(&self, op: OpId, calls: &mut Vec<OpId>) -> Option<&str> {
+        const EACH: [&str; 8] =
+            ["constant", "compare", "select", "clamp", "convert", "bitcast_convert", "return", "func.return"];
         let blocks = self.module.ops[op].regions.concat();
         let mut inside = blocks.iter().flat_map(|block| &self.module.blocks[*block].ops);
-        let other = inside.find(|op| {
-            let name = &self.module.ops[**op].name;
+        inside.find_map(|op| {
+            let name = self.module.ops[*op].name.as_str();
+            // JAX's functions of its own, such as `jnp.where`, are calls; they are written out (`flat`).
+            if name == "func.call" {
+                let called = self.function_of(*op, "callee").ok().map(|nth| self.defined[nth]);
+                let Some(called) = called.filter(|called| !calls.contains(called)) else { return Some(name) };
+                calls.push(called);
+                let other = self.other_than_each_within(called, calls);
+                calls.pop();
+                return other;
+            }
             let short = name.strip_prefix("stablehlo.").unwrap_or(name);
             let known = EACH.contains(&short) || is_nothing(name);
-            !(known || unary(short).is_some() || binary(short).is_some())
-        });
-        other.map(|op| self.module.ops[*op].name.as_str())
+            (!(known || unary(short).is_some() || binary(short).is_some())).then_some(name)
+        })
     }
 
     fn op(&mut self, op: OpId, name: &str, ins: &[Shape], outs: &[Shape]) -> Result<Op, Error> {
@@ -1148,7 +1165,7 @@ impl Builder {
                 let dims = self.dims(op, "permutation", from.dims.len())?;
                 let permuted = dims.iter().map(|dim| from.dims[*dim]);
                 let fits = dims.len() == from.dims.len() && permuted.eq(to.dims.iter().copied());
-                (fits && from.element == to.element).then_some(Op::Transpose { dims })
+                (fits && from.element == to.element).then(|| Op::transpose(dims, &from.dims))
             }
             ("slice", [from], [to]) => self.slice(op, from, to)?,
             ("concatenate", [first, ..], [to]) => {
@@ -1855,6 +1872,13 @@ fn are_starts(starts: &[Shape], of: &Shape) -> bool {
 }
 
 impl Op {
+    /// What takes dimension `order[i]` of an operand of `dims` to place `i`: a reshape where every dimension it moves
+    /// past another is of size 1, as it then leaves each element where it was.
+    pub(crate) fn transpose(order: Vec<usize>, dims: &[u64]) -> Self {
+        let moved = order.iter().filter(|dim| dims[**dim] != 1);
+        if moved.is_sorted() { Self::Reshape } else { Self::Transpose { dims: order } }
+    }
+
     /// The bodies it has, but for those of a function.
     pub(crate) fn bodies(&self) -> Vec<usize> {
         match self {

@@ -511,7 +511,8 @@ impl Step {
     /// The collectives of a step run one at a time, in the order they are added, whichever ranks they are
     /// among: NCCL can hang otherwise. Other operations run beside them where nothing makes them wait.
     ///
-    /// In a loop whose turns its data decides, the ranks must be of one machine: see [`RuntimeError::Loop`].
+    /// In a loop, a collective that NCCL calls the host for, as it does where it reaches another machine, has the loop
+    /// written out where its turns are counted, and turned by the host where its data decides them.
     pub fn collective(
         &mut self,
         among: &Communicator,
