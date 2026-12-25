@@ -14,6 +14,7 @@ Usage:
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -120,13 +121,20 @@ def _resolve_sha(ref: str) -> str:
     raise SystemExit(f"Could not resolve ref {ref!r} on {REPO_URL}")
 
 
-def _setup_container_env(target_subdir: str = "fast-target") -> dict[str, str]:
-    """Wire persistent Cargo crate/git caches, ptxas, and zig into the container environment."""
+def _setup_container_env() -> dict[str, str]:
+    """Wire persistent Cargo crate/git caches, ptxas, and zig into the container environment.
+
+    Uses a container-private local `CARGO_TARGET_DIR` (`/var/tmp/rime-cargo-target`) seeded from an
+    immutable per-`(mode, Cargo.lock, toolchain)` third-party tarball on `/cache` so overlapping
+    runs across SHAs never clobber or race each other on the shared Volume.
+    """
     env = os.environ.copy()
     Path("/cache/cargo/registry").mkdir(parents=True, exist_ok=True)
     Path("/cache/cargo/git").mkdir(parents=True, exist_ok=True)
-    target_dir = f"/cache/{target_subdir}"
-    Path(target_dir).mkdir(parents=True, exist_ok=True)
+    Path("/cache/deps-seed").mkdir(parents=True, exist_ok=True)
+    target_dir = Path("/var/tmp/rime-cargo-target")
+    subprocess.run(["rm", "-rf", str(target_dir)], check=True)
+    target_dir.mkdir(parents=True, exist_ok=True)
 
     # Share crates.io / git checkouts on the Modal Volume while keeping rustup binaries in /opt/rust/cargo/bin.
     for sub in ("registry", "git"):
@@ -141,7 +149,7 @@ def _setup_container_env(target_subdir: str = "fast-target") -> dict[str, str]:
     env["DEW_RUST_HOME"] = "/opt/rust"
     env["RUSTUP_HOME"] = "/opt/rust/rustup"
     env["CARGO_HOME"] = "/opt/rust/cargo"
-    env["CARGO_TARGET_DIR"] = target_dir
+    env["CARGO_TARGET_DIR"] = str(target_dir)
     env["PYO3_PYTHON"] = "/opt/ci-venv/bin/python"
 
     # Locate ptxas + zig inside /opt/ci-venv matching ci.yml.
@@ -150,7 +158,8 @@ def _setup_container_env(target_subdir: str = "fast-target") -> dict[str, str]:
             "/opt/ci-venv/bin/python",
             "-c",
             (
-                "import importlib.util, json, os; from pathlib import Path; "
+                "import hashlib
+import importlib.util, json, os; from pathlib import Path; "
                 "import ziglang; "
                 "spec = importlib.util.find_spec('nvidia.cu13'); "
                 "ptxas = next(str(Path(os.path.abspath(loc)) / 'bin' / 'ptxas') "
@@ -227,9 +236,40 @@ def _purge_workspace_artifacts(target_dir: Path) -> None:
                     shutil.rmtree(p, ignore_errors=True)
 
 
-def _checkout_and_toolchain(sha: str, repo_url: str, env: dict[str, str]) -> Path:
-    # Fixed checkout path keeps rustc StableCrateId identical across SHAs sharing CARGO_TARGET_DIR.
-    _purge_workspace_artifacts(Path(env["CARGO_TARGET_DIR"]))
+def _seed_path_for(work: Path, mode: str) -> Path:
+    h = hashlib.sha256()
+    for rel in ("rust/Cargo.lock", "rust-toolchain.toml"):
+        p = work / rel
+        if p.is_file():
+            h.update(p.read_bytes())
+    return Path(f"/cache/deps-seed/{mode}-{h.hexdigest()[:16]}.tar")
+
+
+def _restore_deps_seed(target_dir: Path, seed_path: Path) -> bool:
+    if not seed_path.is_file():
+        return False
+    res = subprocess.run(["tar", "-xf", str(seed_path), "-C", str(target_dir)], capture_output=True)
+    if res.returncode != 0:
+        return False
+    _purge_workspace_artifacts(target_dir)
+    return True
+
+
+def _publish_deps_seed(target_dir: Path, seed_path: Path) -> None:
+    if seed_path.is_file() or not target_dir.exists():
+        return
+    _purge_workspace_artifacts(target_dir)
+    tmp_tar = seed_path.with_name(f"{seed_path.name}.tmp.{os.getpid()}")
+    try:
+        res = subprocess.run(["tar", "-cf", str(tmp_tar), "-C", str(target_dir), "."], capture_output=True)
+        if res.returncode == 0:
+            os.replace(tmp_tar, seed_path)
+            cache_vol.commit()
+    finally:
+        tmp_tar.unlink(missing_ok=True)
+
+
+def _checkout_and_toolchain(sha: str, repo_url: str, env: dict[str, str], mode: str) -> tuple[Path, Path]:
     work = Path("/tmp/rime-src")
     subprocess.run(["rm", "-rf", str(work)], check=True)
     work.mkdir(parents=True)
@@ -245,7 +285,9 @@ def _checkout_and_toolchain(sha: str, repo_url: str, env: dict[str, str]) -> Pat
             check=True,
         )
         subprocess.run(["rustup", "component", "add", "clippy"], cwd=work, env=env, check=True)
-    return work
+    seed_path = _seed_path_for(work, mode)
+    _restore_deps_seed(Path(env["CARGO_TARGET_DIR"]), seed_path)
+    return work, seed_path
 
 
 @app.function(
@@ -264,8 +306,8 @@ def run_fast_tests(
 ) -> dict:
     """Checkout `sha` and execute Rime's `linux-x86_64, tests` job on Modal CPU."""
     t_all = time.monotonic()
-    env = _setup_container_env("fast-target-v2")
-    work = _checkout_and_toolchain(sha, repo_url, env)
+    env = _setup_container_env()
+    work, seed_path = _checkout_and_toolchain(sha, repo_url, env, "tests")
 
     steps: list[dict] = []
     manifest = str(work / "rust/Cargo.toml")
@@ -288,7 +330,6 @@ def run_fast_tests(
         step = _run_step("clippy", clippy_cmd, work, env)
         steps.append(step)
         if step["rc"] != 0:
-            cache_vol.commit()
             return {"sha": sha, "ok": False, "seconds": round(time.monotonic() - t_all, 1), "steps": steps}
 
     test_cmd = [
@@ -304,7 +345,6 @@ def run_fast_tests(
     step = _run_step("cargo-test", test_cmd, work, env)
     steps.append(step)
     if step["rc"] != 0:
-        cache_vol.commit()
         return {"sha": sha, "ok": False, "seconds": round(time.monotonic() - t_all, 1), "steps": steps}
 
     if not focused:
@@ -316,7 +356,6 @@ def run_fast_tests(
         )
         steps.append(pjrt_build)
         if pjrt_build["rc"] != 0:
-            cache_vol.commit()
             return {"sha": sha, "ok": False, "seconds": round(time.monotonic() - t_all, 1), "steps": steps}
 
         lib_so = f"{env['CARGO_TARGET_DIR']}/release/librime_pjrt_host.so"
@@ -332,10 +371,9 @@ def run_fast_tests(
             step = _run_step(label, script_cmd, work, jax_env)
             steps.append(step)
             if step["rc"] != 0:
-                cache_vol.commit()
                 return {"sha": sha, "ok": False, "seconds": round(time.monotonic() - t_all, 1), "steps": steps}
 
-    cache_vol.commit()
+    _publish_deps_seed(Path(env["CARGO_TARGET_DIR"]), seed_path)
     return {"sha": sha, "ok": True, "seconds": round(time.monotonic() - t_all, 1), "steps": steps}
 
 
@@ -349,8 +387,8 @@ def run_fast_tests(
 def run_fast_packages(sha: str, repo_url: str, skip_packaging_tests: bool = False) -> dict:
     """Checkout `sha` and execute Rime's `linux-x86_64, packages` job on Modal CPU."""
     t_all = time.monotonic()
-    env = _setup_container_env("pkg-target-v2")
-    work = _checkout_and_toolchain(sha, repo_url, env)
+    env = _setup_container_env()
+    work, seed_path = _checkout_and_toolchain(sha, repo_url, env, "packages")
 
     steps: list[dict] = []
     if not skip_packaging_tests:
@@ -362,7 +400,6 @@ def run_fast_packages(sha: str, repo_url: str, skip_packaging_tests: bool = Fals
         )
         steps.append(step)
         if step["rc"] != 0:
-            cache_vol.commit()
             return {"sha": sha, "ok": False, "seconds": round(time.monotonic() - t_all, 1), "steps": steps}
 
     dist_dir = Path(f"/tmp/rime-dist-{sha[:12]}")
@@ -385,13 +422,11 @@ def run_fast_packages(sha: str, repo_url: str, skip_packaging_tests: bool = Fals
         step = _run_step(label, cmd, work, env)
         steps.append(step)
         if step["rc"] != 0:
-            cache_vol.commit()
             return {"sha": sha, "ok": False, "seconds": round(time.monotonic() - t_all, 1), "steps": steps}
 
     wheels = sorted(dist_dir.glob("*.whl"))
     if len(wheels) != 1:
         steps.append({"name": "find-wheel", "rc": 1, "seconds": 0.0, "stdout": "", "stderr": f"expected 1 wheel, got {wheels}"})
-        cache_vol.commit()
         return {"sha": sha, "ok": False, "seconds": round(time.monotonic() - t_all, 1), "steps": steps}
 
     smoke_venv = Path(f"/tmp/rime-smoke-{sha[:12]}")
@@ -441,10 +476,9 @@ def run_fast_packages(sha: str, repo_url: str, skip_packaging_tests: bool = Fals
         step = _run_step(label, cmd, work, env)
         steps.append(step)
         if step["rc"] != 0:
-            cache_vol.commit()
             return {"sha": sha, "ok": False, "seconds": round(time.monotonic() - t_all, 1), "steps": steps}
 
-    cache_vol.commit()
+    _publish_deps_seed(Path(env["CARGO_TARGET_DIR"]), seed_path)
     return {"sha": sha, "ok": True, "seconds": round(time.monotonic() - t_all, 1), "steps": steps}
 
 
