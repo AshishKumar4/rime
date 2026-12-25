@@ -71,6 +71,7 @@ pub(crate) struct Slot {
 }
 
 /// Operations that run in one graph: the step's, or one turn of a loop's.
+#[derive(Clone)]
 pub(crate) struct Frame {
     /// No other frame has it, of this step or another.
     pub(crate) id: u64,
@@ -87,12 +88,14 @@ impl Frame {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Node {
     /// What it does with each slot.
     pub(crate) accesses: Vec<Access>,
     pub(crate) action: Action,
 }
 
+#[derive(Clone)]
 pub(crate) enum Action {
     Launch {
         kernel: Kernel,
@@ -141,6 +144,47 @@ pub(crate) enum Action {
         condition: usize,
         flag: usize,
     },
+    /// Writes the rows of each update of `operand` into the received buffer of the rank it is for: see
+    /// [`Step::ragged_all_to_all`] and `ragged.ptx`, whose parameters these are but for the buffers' addresses.
+    Ragged {
+        operand: usize,
+        /// Its updates' offsets in it, their sizes, and their offsets in the buffers they are written into.
+        offsets: [usize; 3],
+        /// The kind of integer of each of those, three bits each: see `ragged.ptx`.
+        kinds: u32,
+        updates: u32,
+        per_peer: u32,
+        row_bytes: u64,
+        /// Those of the operand, and of a received buffer.
+        rows: [u64; 2],
+        /// This rank's result, which the others write into. Theirs are where `Graph::compile` finds them.
+        received: usize,
+        /// Where `None`, this rank alone, whose buffer is the only one.
+        among: Option<Communicator>,
+    },
+}
+
+/// The tensors of a ragged all-to-all: see [`Step::ragged_all_to_all`].
+#[derive(Clone, Copy, Debug)]
+pub struct Ragged {
+    /// The rows this rank sends.
+    pub operand: Value,
+    /// What its result is where no rows land.
+    pub output: Value,
+    /// For each update, where its rows start in the operand, how many there are, and where they start in the
+    /// result of the rank it is for: as many integers each, of the kinds `indices` says.
+    pub offsets: [Value; 3],
+    pub indices: [Index; 3],
+    pub result: Value,
+    /// The bytes of one row of the operand, the output and the result.
+    pub row_bytes: u64,
+}
+
+/// An integer of a ragged all-to-all's offsets or sizes: its bytes, 1, 2, 4 or 8, and whether it has a sign.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Index {
+    pub bytes: u8,
+    pub signed: bool,
 }
 
 /// How long a loop goes on.
@@ -467,18 +511,23 @@ impl Step {
     /// The collectives of a step run one at a time, in the order they are added, whichever ranks they are
     /// among: NCCL can hang otherwise. Other operations run beside them where nothing makes them wait.
     ///
-    /// In a loop, the ranks must be of one machine: see [`RuntimeError::Loop`].
+    /// In a loop, a collective that NCCL calls the host for, as it does where it reaches another machine, has the loop
+    /// written out where its turns are counted, and turned by the host where its data decides them.
     pub fn collective(
         &mut self,
         among: &Communicator,
         kind: Kind,
         pairs: &[(Value, Value)],
     ) -> Result<(), RuntimeError> {
-        if matches!(kind, Kind::Permute(_)) {
-            let what = "a permutation says who gets from whom: see `Step::permute`";
+        let what = match kind {
+            Kind::Permute(_) => "a permutation says who gets from whom: see `Step::permute`",
+            Kind::RaggedAllToAll => "a ragged all-to-all says where each row lands: see `Step::ragged_all_to_all`",
+            _ => "",
+        };
+        if !what.is_empty() {
             return Err(RuntimeError::Collective(what.into()));
         }
-        self.exchange(among, kind, Vec::new(), pairs)
+        self.exchange(among, kind, Vec::new(), pairs, Vec::new())
     }
 
     /// Has each rank of `among` get a tensor of another: the one at place `i` gets what the one at place `from[i]` has,
@@ -501,7 +550,7 @@ impl Step {
             return Err(RuntimeError::Collective(what));
         }
         let places = from.iter().map(|from| from.unwrap_or(ranks)).collect();
-        self.exchange(among, Kind::Permute(0), places, pairs)?;
+        self.exchange(among, Kind::Permute(0), places, pairs, Vec::new())?;
         if from[among.own()].is_none() {
             for &(_, to) in pairs {
                 self.zero(to)?;
@@ -510,12 +559,32 @@ impl Step {
         Ok(())
     }
 
+    /// Adds a collective, which also waits for the operations before it that have the accesses `after`.
+    /// What every collective writes, to keep them in order: devices that wait in each for the others must all come to
+    /// them in one order.
+    fn network(&mut self) -> usize {
+        match self.network {
+            Some(network) => network,
+            None => {
+                self.slots.push(Slot {
+                    bytes: 0,
+                    least: 0,
+                    tensor: None,
+                    argument: None,
+                    frame: self.id(),
+                });
+                *self.network.insert(self.slots.len() - 1)
+            }
+        }
+    }
+
     fn exchange(
         &mut self,
         among: &Communicator,
         kind: Kind,
         from: Vec<usize>,
         pairs: &[(Value, Value)],
+        after: Vec<Access>,
     ) -> Result<(), RuntimeError> {
         if pairs.is_empty() {
             return Ok(());
@@ -556,20 +625,8 @@ impl Step {
                 shape: contracts[0],
             });
         }
-        let network = match self.network {
-            Some(network) => network,
-            None => {
-                self.slots.push(Slot {
-                    bytes: 0,
-                    least: 0,
-                    tensor: None,
-                    argument: None,
-                    frame: self.id(),
-                });
-                *self.network.insert(self.slots.len() - 1)
-            }
-        };
-        accesses.push(write(network));
+        accesses.push(write(self.network()));
+        accesses.extend(after);
         let among = among.clone();
         self.push(
             accesses,
@@ -580,6 +637,73 @@ impl Step {
                 pairs: exchanged,
             },
         );
+        Ok(())
+    }
+
+    /// Has each rank of `among` (this one alone where `None`) send rows of its operand to the ranks they are for, as
+    /// StableHLO's `ragged_all_to_all` does. Of `p` ranks, each has `n` updates for each, `p * n` of each of the three
+    /// `offsets`; update `i` is for the rank at place `i / n` of `among`, whose result gets the update's `send_sizes[i]`
+    /// rows from `input_offsets[i]` of the operand at row `output_offsets[i]`. Its result is `output` where no rows land.
+    /// An update that would reach past the operand or the result, or that has a negative number, moves nothing.
+    ///
+    /// Each rank's device writes the rows into the memory of the others', which it must reach, as GPUs of one machine
+    /// on NVLink or PCI Express do: [`Gpu::compile_among`](crate::Gpu::compile_among) finds where each rank's is, and is
+    /// refused where a device cannot reach another's. The ranks' devices wait for each other before and after the
+    /// writes, through counts in each other's memory and with no host or NCCL, which keeps a rank's result from being
+    /// written before it is ready, and from being read before all have written it, in a loop too. All ranks must run
+    /// it, on tensors of the same sizes, none of which is an argument.
+    pub fn ragged_all_to_all(&mut self, among: Option<&Communicator>, ragged: Ragged) -> Result<(), RuntimeError> {
+        let Ragged { operand, output, offsets, indices, result, row_bytes } = ragged;
+        let (contracts, slots) = self.operands(&[operand, output, offsets[0], offsets[1], offsets[2], result])?;
+        if slots.iter().any(|slot| self.is_argument(*slot)) {
+            return Err(RuntimeError::ArgumentIn("a tensor of a ragged all-to-all"));
+        }
+        let ranks = among.map_or(1, |among| among.ranks().len() as u64);
+        let bytes = |nth: usize| contracts[nth].checked_byte_len().unwrap_or(0);
+        // Its bytes' logarithm, and whether it has no sign.
+        let kind = |index: &Index| {
+            let log = [1, 2, 4, 8].iter().position(|bytes| *bytes == index.bytes)?;
+            Some(log as u32 | u32::from(!index.signed) << 2)
+        };
+        let kinds: Option<Vec<u32>> = indices.iter().map(kind).collect();
+        let counts: Vec<u64> = (2..5).zip(&indices).map(|(nth, index)| bytes(nth) / u64::from(index.bytes.max(1))).collect();
+        let updates = counts.iter().all(|count| *count == counts[0]).then_some(counts[0]);
+        let updates = updates.filter(|n| *n > 0 && n.is_multiple_of(ranks));
+        let fits = row_bytes > 0 && bytes(0).is_multiple_of(row_bytes) && bytes(1) == bytes(5)
+            && bytes(1).is_multiple_of(row_bytes);
+        let (Some(kinds), Some(updates), true) = (kinds, updates, fits) else {
+            let what = format!(
+                "a ragged all-to-all among {ranks} ranks of these tensors, rows of {row_bytes} bytes, indices \
+                 {indices:?}: {contracts:?}"
+            );
+            return Err(RuntimeError::Collective(what));
+        };
+        // A block of threads each, as many as a grid has along its first dimension.
+        let Some(updates) = u32::try_from(updates).ok().filter(|n| i32::try_from(*n).is_ok()) else {
+            let what = format!("{updates} updates of a ragged all-to-all, a block of threads each");
+            return Err(RuntimeError::Collective(what));
+        };
+        // The result holds the output where no rows land, and the others write theirs into it.
+        let received = slots[5];
+        if slots[1] != received {
+            self.push(vec![read(slots[1]), write(received)], Action::Copy { from: slots[1], to: received });
+        }
+        let mut accesses = vec![read(slots[0]), read(slots[2]), read(slots[3]), read(slots[4]), update(received)];
+        // Its devices wait for each other, as in a collective, so it comes in their order.
+        if among.is_some() {
+            accesses.push(write(self.network()));
+        }
+        self.push(accesses, Action::Ragged {
+            operand: slots[0],
+            offsets: [slots[2], slots[3], slots[4]],
+            kinds: kinds[0] | kinds[1] << 3 | kinds[2] << 6,
+            updates,
+            per_peer: updates / ranks as u32,
+            row_bytes,
+            rows: [bytes(0) / row_bytes, bytes(5) / row_bytes],
+            received,
+            among: among.cloned(),
+        });
         Ok(())
     }
 
@@ -826,6 +950,7 @@ fn elements(
         Kind::AllGather => (had.checked_mul(ranks) == Some(got), had),
         Kind::ReduceScatter(_) => (got.checked_mul(ranks) == Some(had), got),
         Kind::AllToAll => (had == got && had.is_multiple_of(ranks), had / ranks),
+        Kind::RaggedAllToAll => (false, 0),
     };
     if dtype != to.dtype || !fits {
         let what = format!("{kind:?} among {ranks} ranks does not make {to:?} of {from:?}");

@@ -17,7 +17,7 @@ use crate::exchange::{Exchange, Kind, Peers, Room, together};
 use crate::kernel::{Code, Launch};
 use crate::number::Number;
 use crate::options::Options;
-use crate::program::{Along, Body, Function, Param};
+use crate::program::{Along, Body, Function, Param, Space};
 use crate::sharding::{Axis, Dim, Sharding};
 
 pub(crate) const B200: DeviceTarget = DeviceTarget {
@@ -146,6 +146,7 @@ fn exchange(what: &Exchange, element: Element, mine: &[u8], size: usize, peer: &
         Kind::ReduceScatter { by, .. } => part(&reduced(*by)),
         Kind::AllToAll { .. } => all.iter().flat_map(|bytes| part(bytes)).collect(),
         Kind::Permute(_) => what.givers(group)[place].map_or_else(|| vec![0; size], |giver| all[giver].to_vec()),
+        Kind::RaggedAllToAll => unreachable!("a ragged all-to-all is not of each operand by itself"),
     };
     assert_eq!(found.len(), size, "{what:?}");
     Ok(found)
@@ -165,11 +166,17 @@ fn steps(compiled: &Compiled, steps_: &[Step], memory: &mut [Vec<u8>], peer: &dy
                 memory[writes[0]].clone_from(&ins[0]);
             }
             Action::Zero => memory[writes[0]].fill(0),
-            Action::Exchange(what, elements) => {
+            Action::Exchange(what, shapes) => {
                 let given = |tensor: &usize| compiled.inputs.contains(tensor) || compiled.outputs.contains(tensor);
                 assert!(!reads.iter().chain(writes).any(given), "an exchange of what the caller gives");
-                for ((element, mine), to) in elements.iter().zip(&ins).zip(writes) {
-                    memory[*to] = exchange(what, *element, mine, memory[*to].len(), peer)?;
+                if what.kind == Kind::RaggedAllToAll {
+                    let of: Vec<&Shape> = shapes.iter().collect();
+                    let ins: Vec<&[u8]> = ins.iter().map(|bytes| &bytes[..]).collect();
+                    memory[writes[0]] = eval::ragged(what.group(peer.own()), peer, &of, &ins)?;
+                    continue;
+                }
+                for ((shape, mine), to) in shapes.iter().zip(&ins).zip(writes) {
+                    memory[*to] = exchange(what, shape.element, mine, memory[*to].len(), peer)?;
                 }
             }
             Action::Launch(kernel) => {
@@ -298,7 +305,7 @@ fn split_along(rank: usize, dim: usize, axes: &[Axis]) -> Sharding {
 
 impl Maker {
     pub(crate) fn new(seed: u64) -> Self {
-        let main = Function { name: "main".into(), body: 0, params: Vec::new(), results: Vec::new() };
+        let main = Function { name: "main".into(), body: 0, params: Vec::new(), results: Vec::new(), spaces: Vec::new() };
         let program = Program {
             name: "made".into(),
             values: Vec::new(),
@@ -358,6 +365,7 @@ impl Maker {
     pub(crate) fn returns(&mut self, results: &[Value]) -> Program {
         self.program.bodies[0].results = results.to_vec();
         self.program.functions[0].results = vec![None; results.len()];
+        self.program.functions[0].spaces = vec![Space::Device; results.len()];
         self.program.clone().checked().expect("a program that fits together")
     }
 
@@ -887,6 +895,58 @@ fn small_floats_have_their_places() {
     }
 }
 
+/// Small floats convert to and from others as the reference has them: each of a type to floats of 32 bits, to integers, to
+/// the other type and back, and floats of 32 and 64 bits and integers that round to one, are halfway between two, are too
+/// large or too small for any, or are no number. One of 64 bits that is a little past halfway is not rounded twice.
+/// (Floats of 16 bits are left out: a device makes every one of those that is no number alike, as the reference does
+/// not.)
+#[test]
+fn small_floats_convert_as_their_bits_say() {
+    let floats = [
+        0.0, -0.0, 1.0, -3.3, 0.1, 448.0, 463.9, 464.0, 480.0, 1e9, 57344.0, 61439.0, 61440.0, 2f64.powi(-9),
+        2f64.powi(-10), 1.5 * 2f64.powi(-10), 2f64.powi(-16), 2f64.powi(-17), 2f64.powi(-6), 1e-8, 1e-40,
+        1.0625, 1.0625 + 2f64.powi(-40), f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -f64::NAN,
+    ];
+    let integers = [0, 1, -7, 17, 448, 449, 100_000, i64::from(i32::MIN), i64::from(i32::MAX), i64::MAX];
+    for (small, other) in [(Element::F8E4M3FN, Element::F8E5M2), (Element::F8E5M2, Element::F8E4M3FN)] {
+        let mut maker = Maker::new(1);
+        let all = maker.op(0, Op::Iota { dim: 0 }, &[], (Element::U8, &[256]));
+        let all = maker.op(0, Op::Bitcast, &[all], (small, &[256]));
+        let mut found = [Element::F32, Element::S32, other]
+            .map(|element| maker.op(0, Op::Convert, &[all], (element, &[256])))
+            .to_vec();
+        found.push(maker.op(0, Op::Convert, &[found[0]], (small, &[256])));
+        for element in [Element::F32, Element::F64] {
+            let mut bytes = vec![0; element.bytes() * floats.len()];
+            for (val, bytes) in floats.iter().zip(bytes.chunks_exact_mut(element.bytes())) {
+                Number::Float(*val).write(element, bytes);
+            }
+            let count = floats.len() as u64;
+            let given = maker.op(0, Op::Constant(Literal { bytes, splat: false }), &[], (element, &[count]));
+            found.push(maker.op(0, Op::Convert, &[given], (small, &[count])));
+        }
+        for element in [Element::S32, Element::S64] {
+            let mut bytes = vec![0; element.bytes() * integers.len()];
+            for (val, bytes) in integers.iter().zip(bytes.chunks_exact_mut(element.bytes())) {
+                Number::Int(*val).write(element, bytes);
+            }
+            let count = integers.len() as u64;
+            let given = maker.op(0, Op::Constant(Literal { bytes, splat: false }), &[], (element, &[count]));
+            found.push(maker.op(0, Op::Convert, &[given], (small, &[count])));
+        }
+        let program = maker.returns(&found);
+        let (_, found, want) = both(&program, &mut maker.random);
+        for (nth, (found, want)) in found[0].iter().zip(&want[0]).enumerate() {
+            let size = program.values[program.bodies[0].results[nth]].element.bytes();
+            let apart: Vec<_> = (found.chunks(size).zip(want.chunks(size)).enumerate())
+                .filter(|(_, (found, want))| found != want)
+                .take(8)
+                .collect();
+            assert!(apart.is_empty(), "{small}, result {nth}: (element, (found, wanted)) {apart:x?}");
+        }
+    }
+}
+
 /// The bytes of floats below zero, taken for integers, are in the memory of the floats and in another order.
 #[test]
 fn what_devices_reduce_is_of_the_type_that_they_reduce_it_as() {
@@ -1103,6 +1163,109 @@ fn exported_programs_compute_the_same_on_a_device() {
         let (compiled, found, want) = both(&program, &mut Random(7));
         near(&found, &want, &compiled);
     }
+}
+
+/// A fold whose body calls functions, as JAX writes `jnp.where`, computes on a device as by its definition: the largest
+/// of each row, and of several at once its largest, its sum scaled to that, and the first column it is in.
+#[test]
+fn folds_whose_bodies_call_functions_compute_on_a_device() {
+    let (x, f, i) = ("tensor<32x16xf32>", "tensor<f32>", "tensor<i32>");
+    let (rows, row) = ("(tensor<32xf32>, tensor<32xf32>, tensor<32xi32>)", "tensor<32xf32>");
+    let module = format!(
+        "\"builtin.module\"() ({{
+           \"func.func\"() <{{sym_name = \"main\",
+             function_type = ({x}) -> ({row}, tensor<32xf32>, tensor<32xf32>, tensor<32xi32>)}}> ({{
+             ^bb0(%x: {x}):
+             %low = \"stablehlo.constant\"() <{{value = dense<0xFF800000> : {f}}}> : () -> {f}
+             %zero = \"stablehlo.constant\"() <{{value = dense<0.0> : {f}}}> : () -> {f}
+             %first = \"stablehlo.constant\"() <{{value = dense<0> : {i}}}> : () -> {i}
+             %ones = \"stablehlo.constant\"() <{{value = dense<1.0> : {x}}}> : () -> {x}
+             %columns = \"stablehlo.iota\"() <{{iota_dimension = 1 : i64}}> : () -> tensor<32x16xi32>
+             %most = \"stablehlo.reduce\"(%x, %low) <{{dimensions = array<i64: 1>}}> ({{
+               ^bb0(%a: {f}, %b: {f}):
+               %above = \"stablehlo.compare\"(%a, %b) <{{comparison_direction = #stablehlo<comparison_direction GT>}}>
+                 : ({f}, {f}) -> tensor<i1>
+               %kept = \"func.call\"(%above, %a, %b) <{{callee = @_where}}> : (tensor<i1>, {f}, {f}) -> {f}
+               \"stablehlo.return\"(%kept) : ({f}) -> ()
+             }}) : ({x}, {f}) -> {row}
+             %r:3 = \"stablehlo.reduce\"(%x, %ones, %columns, %low, %zero, %first) <{{dimensions = array<i64: 1>}}> ({{
+               ^bb0(%am: {f}, %as: {f}, %ai: {i}, %bm: {f}, %bs: {f}, %bi: {i}):
+               %m = \"stablehlo.maximum\"(%am, %bm) : ({f}, {f}) -> {f}
+               %da = \"stablehlo.subtract\"(%am, %m) : ({f}, {f}) -> {f}
+               %db = \"stablehlo.subtract\"(%bm, %m) : ({f}, {f}) -> {f}
+               %ea = \"stablehlo.exponential\"(%da) : ({f}) -> {f}
+               %eb = \"stablehlo.exponential\"(%db) : ({f}) -> {f}
+               %sa = \"stablehlo.multiply\"(%as, %ea) : ({f}, {f}) -> {f}
+               %sb = \"stablehlo.multiply\"(%bs, %eb) : ({f}, {f}) -> {f}
+               %s = \"stablehlo.add\"(%sa, %sb) : ({f}, {f}) -> {f}
+               %c = \"func.call\"(%am, %bm, %ai, %bi) <{{callee = @pick}}> : ({f}, {f}, {i}, {i}) -> {i}
+               \"stablehlo.return\"(%m, %s, %c) : ({f}, {f}, {i}) -> ()
+             }}) : ({x}, {x}, tensor<32x16xi32>, {f}, {f}, {i}) -> {rows}
+             \"func.return\"(%most, %r#0, %r#1, %r#2) : ({row}, tensor<32xf32>, tensor<32xf32>, tensor<32xi32>) -> ()
+           }}) : () -> ()
+           \"func.func\"() <{{sym_name = \"_where\", sym_visibility = \"private\",
+             function_type = (tensor<i1>, {f}, {f}) -> {f}}}> ({{
+             ^bb0(%p: tensor<i1>, %a: {f}, %b: {f}):
+             %s = \"stablehlo.select\"(%p, %a, %b) : (tensor<i1>, {f}, {f}) -> {f}
+             \"func.return\"(%s) : ({f}) -> ()
+           }}) : () -> ()
+           \"func.func\"() <{{sym_name = \"pick\", sym_visibility = \"private\",
+             function_type = ({f}, {f}, {i}, {i}) -> {i}}}> ({{
+             ^bb0(%am: {f}, %bm: {f}, %ai: {i}, %bi: {i}):
+             %above = \"stablehlo.compare\"(%am, %bm) <{{comparison_direction = #stablehlo<comparison_direction GT>}}>
+               : ({f}, {f}) -> tensor<i1>
+             %level = \"stablehlo.compare\"(%am, %bm) <{{comparison_direction = #stablehlo<comparison_direction EQ>}}>
+               : ({f}, {f}) -> tensor<i1>
+             %lower = \"stablehlo.minimum\"(%ai, %bi) : ({i}, {i}) -> {i}
+             %tied = \"func.call\"(%level, %lower, %bi) <{{callee = @_where_i}}> : (tensor<i1>, {i}, {i}) -> {i}
+             %c = \"stablehlo.select\"(%above, %ai, %tied) : (tensor<i1>, {i}, {i}) -> {i}
+             \"func.return\"(%c) : ({i}) -> ()
+           }}) : () -> ()
+           \"func.func\"() <{{sym_name = \"_where_i\", sym_visibility = \"private\",
+             function_type = (tensor<i1>, {i}, {i}) -> {i}}}> ({{
+             ^bb0(%p: tensor<i1>, %a: {i}, %b: {i}):
+             %s = \"stablehlo.select\"(%p, %a, %b) : (tensor<i1>, {i}, {i}) -> {i}
+             \"func.return\"(%s) : ({i}) -> ()
+           }}) : () -> ()
+         }}) : () -> ()"
+    );
+    let program = Program::read(module.as_bytes()).expect("a program");
+    let (compiled, found, want) = both(&program, &mut Random(3));
+    near(&found, &want, &compiled);
+}
+
+/// A page pool's rows written as a server's batched step writes keys, in the pool it takes over: under vmap the write is a
+/// scatter over a batch of one, between transposes that only move that axis of size 1, which leave every element where
+/// it was and so copy nothing.
+#[test]
+fn a_pool_written_between_transposes_of_an_axis_of_one_is_written_in_place() {
+    let (pool, wide, upright) = ("tensor<2x33x16x32xf32>", "tensor<2x1x33x16x32xf32>", "tensor<1x2x33x16x32xf32>");
+    let (places, rows) = ("tensor<1x3x1x2xi32>", "tensor<1x2x3x1x32xf32>");
+    let module = format!(
+        "\"builtin.module\"() ({{
+           \"func.func\"() <{{sym_name = \"main\", function_type = ({pool}, {places}, {rows}) -> {pool},
+                              arg_attrs = [{{tf.aliasing_output = 0 : i32}}, {{}}, {{}}]}}> ({{
+             ^bb0(%pool: {pool}, %at: {places}, %rows: {rows}):
+             %wide = \"stablehlo.reshape\"(%pool) : ({pool}) -> {wide}
+             %upright = \"stablehlo.transpose\"(%wide) <{{permutation = array<i64: 1, 0, 2, 3, 4>}}> : ({wide}) -> {upright}
+             %written = \"stablehlo.scatter\"(%upright, %at, %rows) <{{scatter_dimension_numbers = #stablehlo.scatter<
+               update_window_dims = [1, 4], inserted_window_dims = [2, 3], input_batching_dims = [0],
+               scatter_indices_batching_dims = [0], scatter_dims_to_operand_dims = [2, 3], index_vector_dim = 3>}}> ({{
+               ^bb0(%old: tensor<f32>, %new: tensor<f32>):
+               \"stablehlo.return\"(%new) : (tensor<f32>) -> ()
+             }}) : ({upright}, {places}, {rows}) -> {upright}
+             %back = \"stablehlo.transpose\"(%written) <{{permutation = array<i64: 1, 0, 2, 3, 4>}}> : ({upright}) -> {wide}
+             %result = \"stablehlo.reshape\"(%back) : ({wide}) -> {pool}
+             \"func.return\"(%result) : ({pool}) -> ()
+           }}) : () -> ()
+         }}) : () -> ()"
+    );
+    let program = Program::read(module.as_bytes()).expect("a program");
+    let (compiled, found, want) = both(&program, &mut Random(9));
+    assert!(found == want);
+    assert_eq!(compiled.aliases, [Some(0), None, None]);
+    // Of the pool's bytes, none more than the rows and their places.
+    assert!(compiled.plan.bytes < 2 * 33 * 16 * 32 * 4, "{}", compiled.plan.bytes);
 }
 
 /// How many steps `is` true of, in loops and out of them.

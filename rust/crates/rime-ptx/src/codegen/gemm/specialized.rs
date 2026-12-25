@@ -1279,7 +1279,7 @@ pub fn plan_chained_gemm_with_facts(
         arg_specs.push(FormalBufferSpec {
             dtype_mask: in_mask,
             rank: Some(2),
-            dims: [DimConstraint::Fixed(spec.n_dims[p]), eq_k, d_any, d_any, d_any],
+            dims: [DimConstraint::Fixed(spec.n_dims[p].into()), eq_k, d_any, d_any, d_any],
             same_dtype_as_arg: Some(0),
         });
         if plan.uses_tma {

@@ -1,133 +1,11 @@
 //! Steps that ranks run together. Each rank is a thread with a device of its own, and NCCL is the stand-in's
 //! (`stand_in_nccl.h`), which moves and reduces the bytes but only once every rank has come.
 
-use std::io;
-use std::sync::Condvar;
-
 use rime_graph::Disagreement::Stuck;
-use rime_runtime::{Collective, Communicator, CommunicatorId, Reduction};
+use rime_runtime::{Collective, Communicator, CommunicatorId, Index, Ragged, Reduction};
 
 use super::*;
-
-/// How ranks give each other bytes, as a launcher's own channel would. Whoever is missing makes it fail.
-#[derive(Default)]
-struct Channel {
-    /// What each rank gave, by round and rank.
-    rounds: Mutex<Vec<Vec<Option<Vec<u8>>>>>,
-    given: Condvar,
-}
-
-struct Rank<'a> {
-    number: usize,
-    ranks: usize,
-    gpu: Gpu,
-    stream: Stream,
-    round: usize,
-    channel: &'a Channel,
-}
-
-/// Runs `rank` for each of `ranks` ranks at once, and returns what each made.
-fn on_ranks<T: Send>(ranks: usize, rank: impl Fn(Rank) -> T + Sync) -> Vec<T> {
-    let channel = Channel::default();
-    let start = |number| {
-        let gpu = Gpu::open(number).unwrap();
-        let stream = gpu.stream().unwrap();
-        rank(Rank {
-            number,
-            ranks,
-            gpu,
-            stream,
-            round: 0,
-            channel: &channel,
-        })
-    };
-    std::thread::scope(|scope| {
-        let start = &start;
-        let threads: Vec<_> = (0..ranks)
-            .map(|number| scope.spawn(move || start(number)))
-            .collect();
-        threads
-            .into_iter()
-            .map(|thread| thread.join().unwrap())
-            .collect()
-    })
-}
-
-impl Rank<'_> {
-    fn exchange(&mut self, mine: &[u8]) -> io::Result<Vec<Vec<u8>>> {
-        let round = self.round;
-        self.round += 1;
-        let mut rounds = self.channel.rounds.lock().unwrap();
-        if rounds.len() <= round {
-            rounds.push(vec![None; self.ranks]);
-        }
-        rounds[round][self.number] = Some(mine.to_vec());
-        self.channel.given.notify_all();
-        let missing = |rounds: &mut Vec<Vec<Option<Vec<u8>>>>| rounds[round].contains(&None);
-        let patience = Duration::from_secs(15);
-        let (rounds, late) = self
-            .channel
-            .given
-            .wait_timeout_while(rounds, patience, missing)
-            .unwrap();
-        if late.timed_out() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        Ok(rounds[round].iter().flatten().cloned().collect())
-    }
-
-    /// Waits for every rank to come here.
-    fn meet(&mut self) {
-        self.exchange(b"here").unwrap();
-    }
-
-    /// The communicators among each of `groups`, where this rank is in it.
-    fn join(&mut self, groups: &[&[usize]]) -> Vec<Option<Communicator>> {
-        let mine: Vec<u8> = (groups.iter())
-            .flat_map(|ranks| match ranks[0] == self.number {
-                true => CommunicatorId::new().unwrap().to_bytes(),
-                false => [0; CommunicatorId::BYTES],
-            })
-            .collect();
-        let ids = self.exchange(&mine).unwrap();
-        let join = |(i, ranks): (usize, &&[usize])| {
-            let id = CommunicatorId::from_bytes(&ids[ranks[0]].as_chunks().0[i]);
-            let member = ranks.contains(&self.number);
-            member.then(|| self.gpu.join(&id, ranks, self.number).unwrap())
-        };
-        groups.iter().enumerate().map(join).collect()
-    }
-
-    fn world(&mut self) -> Communicator {
-        let ranks: Vec<usize> = (0..self.ranks).collect();
-        self.join(&[&ranks]).remove(0).unwrap()
-    }
-
-    fn compile(&mut self, step: Step) -> Result<Graph, RuntimeError> {
-        let (gpu, mut stream) = (self.gpu.clone(), self.gpu.stream().unwrap());
-        let graph = gpu.compile_among(&mut stream, step, |mine| self.exchange(mine));
-        // Its workspace is ready for work on any stream.
-        stream.synchronize().unwrap();
-        graph
-    }
-
-    fn replay(&mut self, graph: &mut Graph) {
-        self.stream.replay(graph).unwrap();
-        self.stream.synchronize().unwrap();
-    }
-
-    /// `U32` words.
-    fn words(&mut self, words: &[u32]) -> Tensor {
-        let dims = [words.len() as u64];
-        self.gpu
-            .from_host(&mut self.stream, BufferDType::U32, &dims, words)
-            .unwrap()
-    }
-
-    fn read(&mut self, tensor: &Tensor) -> Vec<u32> {
-        tensor.to_host(&mut self.stream).unwrap()
-    }
-}
+use crate::common::ranks::{Rank, on_ranks};
 
 const SUM: Collective = Collective::AllReduce(Reduction::Sum);
 const MAX: Collective = Collective::AllReduce(Reduction::Max);
@@ -709,8 +587,8 @@ fn ranks_loop_together() {
     assert_sound(&mut driver);
 }
 
-/// A loop goes on by a word all ranks have the same, or is refused. So is one whose collectives need the host,
-/// which only a graph outside any loop may call.
+/// A loop goes on by a word all ranks have the same, or is refused. One whose collectives need the host, which a graph
+/// calls in no loop, is written out where its turns are counted, and turned by the host where its data decides them.
 #[test]
 fn loops_that_ranks_could_leave_apart_are_refused() {
     let mut driver = Driver::take();
@@ -767,30 +645,89 @@ fn loops_that_ranks_could_leave_apart_are_refused() {
         rank.replay(&mut graph);
         assert_eq!([rank.read(&one), rank.read(&two)], [vec![2], vec![2, 4]]);
     });
-    // Only one does. It is the one that is told, and it leaves the other nowhere to wait.
+    // Only one does. It writes out the loop of a fixed number of turns, which the other runs as a loop of its graph:
+    // their collectives come in one order all the same.
     driver.set(b"stand_in_reach_out", 0b01);
-    let errors = on_ranks(2, |mut rank| {
+    let found = on_ranks(2, |mut rank| {
         let joined = rank.join(&[&[0, 1], &[0, 1]]);
         let word = rank.words(&[1]);
         let mut step = Step::new();
-        let word = step.tensor(&word);
+        let word_ = step.tensor(&word);
         let mut joined = joined.iter().flatten();
         let (looped, after) = (joined.next().unwrap(), joined.next().unwrap());
-        step.repeat(3, |step| step.collective(looped, SUM, &[(word, word)]))
+        step.repeat(3, |step| step.collective(looped, SUM, &[(word_, word_)]))
             .unwrap();
-        step.collective(after, SUM, &[(word, word)]).unwrap();
+        step.collective(after, SUM, &[(word_, word_)]).unwrap();
+        let mut graph = rank.compile(step).unwrap();
+        rank.replay(&mut graph);
+        rank.replay(&mut graph);
+        rank.read(&word)
+    });
+    assert_eq!(found, [vec![1 << 8], vec![1 << 8]]);
+    // One whose turns its data decides the told one turns from the host, and the other in its graph: their collectives
+    // come in one order all the same, as many turns of them.
+    let found = on_ranks(2, |mut rank| {
+        let world = rank.world();
+        // The turns each rank has work for: one, and three.
+        let left = [[1, 0, 0], [1, 1, 1]][rank.number];
+        let [a, b, c] = left.map(|word| rank.words(&[word]));
+        let [flag, zero, turns] = [7, 0, 1].map(|word| rank.words(&[word]));
+        let mut step = Step::new();
+        let tensors = [&a, &b, &c, &flag, &zero, &turns];
+        let [a, b, c, flag_, zero, turns_] = tensors.map(|tensor| step.tensor(tensor));
+        step.collective(&world, MAX, &[(a, flag_)]).unwrap();
+        step.repeat_while(flag_, |step| {
+            step.collective(&world, SUM, &[(turns_, turns_)])?;
+            step.copy(b, a)?;
+            step.copy(c, b)?;
+            step.copy(zero, c)?;
+            step.collective(&world, MAX, &[(a, flag_)])
+        })
+        .unwrap();
+        let mut graph = rank.compile(step).unwrap();
+        rank.replay(&mut graph);
+        [rank.read(&turns), rank.read(&flag)]
+    });
+    assert_eq!(found, [[vec![1 << 3], vec![0]], [vec![1 << 3], vec![0]]]);
+    assert_sound(&mut driver);
+}
+
+/// A ragged all-to-all among ranks is a collective of their schedule: a step with one needs the others to compile it
+/// with, and ranks that come to it and to an all-reduce in other orders are all refused, before any waits for another.
+#[test]
+fn a_ragged_all_to_all_comes_in_the_ranks_order() {
+    let mut driver = Driver::take();
+    let errors = on_ranks(2, |mut rank| {
+        let world = rank.world();
+        let [operand, output, result] = [(); 3].map(|()| rank.words(&[0; 4]));
+        let offsets = [(); 3].map(|()| rank.words(&[0; 2]));
+        let sum = rank.words(&[1]);
+        let ragged = |step: &mut Step| Ragged {
+            operand: step.tensor(&operand),
+            output: step.tensor(&output),
+            offsets: [0, 1, 2].map(|nth| step.tensor(&offsets[nth])),
+            indices: [Index { bytes: 4, signed: true }; 3],
+            result: step.tensor(&result),
+            row_bytes: 4,
+        };
+        let mut alone = Step::new();
+        let made = ragged(&mut alone);
+        alone.ragged_all_to_all(Some(&world), made).unwrap();
+        let (gpu, mut stream) = (rank.gpu.clone(), rank.gpu.stream().unwrap());
+        assert!(matches!(gpu.compile(&mut stream, alone), Err(RuntimeError::Alone)));
+        let mut step = Step::new();
+        let sum_ = step.tensor(&sum);
+        let made = ragged(&mut step);
+        if rank.number == 0 {
+            step.ragged_all_to_all(Some(&world), made).unwrap();
+            step.collective(&world, SUM, &[(sum_, sum_)]).unwrap();
+        } else {
+            step.collective(&world, SUM, &[(sum_, sum_)]).unwrap();
+            step.ragged_all_to_all(Some(&world), made).unwrap();
+        }
         rank.compile(step).map(drop).unwrap_err()
     });
-    assert!(
-        matches!(errors[0], RuntimeError::Loop("a call to the host")),
-        "{}",
-        errors[0]
-    );
-    assert!(
-        matches!(errors[1], RuntimeError::Peer { rank: 0 }),
-        "{}",
-        errors[1]
-    );
+    assert!(errors.iter().all(|error| matches!(error, RuntimeError::Disagreement(_))), "{errors:?}");
     assert_sound(&mut driver);
 }
 

@@ -92,7 +92,7 @@ impl Maker<'_> {
             return value;
         }
         let to: Vec<u64> = order.iter().map(|dim| dims[*dim]).collect();
-        self.op(Op::Transpose { dims: order }, &[value], element, &to)
+        self.op(Op::transpose(order, &dims), &[value], element, &to)
     }
 
     /// `value` with its dimension `dim` from `start` to `end`.
@@ -237,6 +237,162 @@ impl Maker<'_> {
         cut = self.select(is_none, size, cut);
         let cut = self.binary(Binary::Or, cut, sign);
         Some(self.bits(cut, element))
+    }
+}
+
+// --- floats of fewer than 16 bits -----------------------------------------------------------------
+
+/// Whether `element` is a float this crate calculates with whose type loops have none, those being of 16 bits and more:
+/// its values are what its bits are taken for.
+fn is_small_float(element: Element) -> bool {
+    element.class() == Class::Float && element.width() < 16 && element.is_number()
+}
+
+impl Maker<'_> {
+    /// Whether `node` converts to or from small floats (`is_small_float`), and is then of their bits, as
+    /// `number.rs` has them. They are decoded to floats of 32 bits, which hold every one of them, and encoded from floats
+    /// of 32 bits that are what floats of no more bits are, or from floats of 64 bits that are what others are, so
+    /// nothing is rounded twice before it is small: integers of more than 53 bits are, once, to a float far larger than
+    /// any small one.
+    fn small_floats(&mut self, node: &Node) -> bool {
+        let (Op::Convert, [value], [result]) = (&node.op, &node.operands[..], &node.results[..]) else {
+            return false;
+        };
+        let (from, into) = (self.values[*value].element, self.values[*result].element);
+        if from == into || !is_small_float(from) && !is_small_float(into) {
+            return false;
+        }
+        let wide = if is_small_float(from) { self.decoded(*value) } else { *value };
+        let made = if is_small_float(into) {
+            let exact = match self.values[wide].element {
+                element if element.class() == Class::Float && element.width() <= 32 => Element::F32,
+                _ => Element::F64,
+            };
+            let exact = self.convert(wide, exact);
+            self.encoded(exact, into)
+        } else {
+            self.convert(wide, into)
+        };
+        self.becomes(made, *result);
+        true
+    }
+
+    /// The floats of 32 bits that the small floats `value` are.
+    fn decoded(&mut self, value: Value) -> Value {
+        let Shape { element, dims } = self.shape(value);
+        let (exponent, mantissa) = element.fields().expect("a small float has fields");
+        let bias = (1i64 << (exponent - 1)) - 1;
+        let bits = self.bits(value, unsigned(element).expect("a small float is of whole bits"));
+        let bits = self.convert(bits, Element::U32);
+        let sign = self.by(Binary::ShiftRightLogical, bits, (exponent + mantissa).into());
+        let size = self.by(Binary::And, bits, (1 << (exponent + mantissa)) - 1);
+        let power = self.by(Binary::ShiftRightLogical, size, mantissa.into());
+        let fraction = self.by(Binary::And, size, (1 << mantissa) - 1);
+        // A normal one's significand has a leading bit, and a power of two one more than the least for each step of its
+        // exponent past its first.
+        let [none, one] = [0, 1].map(|val| self.all(Element::U32, &dims, val));
+        let is_normal = self.compare(Compare::Gt, power, none);
+        let leading = self.all(Element::U32, &dims, 1 << mantissa);
+        let leading = self.select(is_normal, leading, none);
+        let significand = self.binary(Binary::Or, fraction, leading);
+        let least = self.binary(Binary::Maximum, power, one);
+        let scale = self.by(Binary::Add, least, 127 - bias - i64::from(mantissa));
+        let scale = self.by(Binary::ShiftLeft, scale, 23);
+        let scale = self.bits(scale, Element::F32);
+        let found = self.convert(significand, Element::F32);
+        let found = self.binary(Binary::Multiply, found, scale);
+        let mut found = self.bits(found, Element::U32);
+        // The largest exponent is of infinities and no numbers where the type has them, and otherwise only all ones is no
+        // number.
+        let top = self.all(Element::U32, &dims, (1 << exponent) - 1);
+        let is_top = self.compare(Compare::Eq, power, top);
+        let not_a_number = self.all(Element::U32, &dims, 0x7fc0_0000);
+        if element.has_infinities() {
+            let [is_whole, is_part] = [Compare::Eq, Compare::Ne].map(|op| self.compare(op, fraction, none));
+            let is_infinite = self.binary(Binary::And, is_top, is_whole);
+            let is_none = self.binary(Binary::And, is_top, is_part);
+            let infinite = self.all(Element::U32, &dims, 0x7f80_0000);
+            found = self.select(is_infinite, infinite, found);
+            found = self.select(is_none, not_a_number, found);
+        } else {
+            let ones = self.all(Element::U32, &dims, (1 << (exponent + mantissa)) - 1);
+            let is_none = self.compare(Compare::Eq, size, ones);
+            found = self.select(is_none, not_a_number, found);
+        }
+        let sign = self.by(Binary::ShiftLeft, sign, 31);
+        let found = self.binary(Binary::Or, found, sign);
+        self.bits(found, Element::F32)
+    }
+
+    /// The small floats `into` nearest the floats `value`, of 32 or 64 bits, and the even one of two as near, as
+    /// `Layout::encode` in `number.rs` has them: what is too large is infinite, or no number where `into` has no
+    /// infinities.
+    fn encoded(&mut self, value: Value, into: Element) -> Value {
+        let Shape { element, dims } = self.shape(value);
+        let ((own_exponent, own_mantissa), (exponent, mantissa)) =
+            (element.fields().expect("a float has fields"), into.fields().expect("a small float has fields"));
+        let integer = unsigned(element).expect("a float of 32 or 64 bits");
+        let bits = self.bits(value, integer);
+        let width = i64::from(element.width());
+        let sign = self.by(Binary::ShiftRightLogical, bits, width - 1);
+        let size = self.by(Binary::And, bits, i64::MAX >> (64 - width));
+        let fraction = self.by(Binary::And, size, (1 << own_mantissa) - 1);
+        let power = self.by(Binary::ShiftRightLogical, size, own_mantissa.into());
+        let [none, one] = [0, 1].map(|val| self.all(integer, &dims, val));
+        let is_normal = self.compare(Compare::Gt, power, none);
+        let leading = self.all(integer, &dims, 1 << own_mantissa);
+        let leading = self.select(is_normal, leading, none);
+        let significand = self.binary(Binary::Or, fraction, leading);
+        // Its exponent as `into` has it, which may be below its least.
+        let [own_bias, bias] = [own_exponent, exponent].map(|exponent| (1i64 << (exponent - 1)) - 1);
+        let power = self.convert(power, Element::S32);
+        let power = self.by(Binary::Add, power, bias - own_bias);
+        // Each step below the least exponent drops one more bit of the significand. Dropping two more than it has
+        // leaves nothing, nor anything to round up.
+        let [zero, first] = [0, 1].map(|val| self.all(Element::S32, &dims, val));
+        let below = self.binary(Binary::Subtract, first, power);
+        let below = self.binary(Binary::Maximum, below, zero);
+        let drop = self.by(Binary::Add, below, i64::from(own_mantissa - mantissa));
+        let most = self.all(Element::S32, &dims, i64::from(own_mantissa) + 2);
+        let drop = self.binary(Binary::Minimum, drop, most);
+        let drop = self.convert(drop, integer);
+        let kept = self.binary(Binary::ShiftRightLogical, significand, drop);
+        let past = self.binary(Binary::ShiftLeft, one, drop);
+        let mask = self.binary(Binary::Subtract, past, one);
+        let rest = self.binary(Binary::And, significand, mask);
+        let shift = self.binary(Binary::Subtract, drop, one);
+        let half = self.binary(Binary::ShiftLeft, one, shift);
+        let odd = self.binary(Binary::And, kept, one);
+        let is_odd = self.compare(Compare::Eq, odd, one);
+        let is_over = self.compare(Compare::Gt, rest, half);
+        let is_half = self.compare(Compare::Eq, rest, half);
+        let is_tie = self.binary(Binary::And, is_half, is_odd);
+        let is_up = self.binary(Binary::Or, is_over, is_tie);
+        let up = self.select(is_up, one, none);
+        // The significand's leading bit adds one to the exponent below it, and so does a carry out of it.
+        let steps = self.binary(Binary::Maximum, power, first);
+        let steps = self.binary(Binary::Subtract, steps, first);
+        let steps = self.convert(steps, integer);
+        let magnitude = self.by(Binary::ShiftLeft, steps, mantissa.into());
+        let magnitude = self.binary(Binary::Add, magnitude, kept);
+        let magnitude = self.binary(Binary::Add, magnitude, up);
+        let ones = (1i64 << (exponent + mantissa)) - 1;
+        let infinity = ones >> mantissa << mantissa;
+        let (too_large, not_a_number) =
+            if into.has_infinities() { (infinity, infinity | 1 << (mantissa - 1)) } else { (ones, ones) };
+        let largest = self.all(integer, &dims, too_large - 1);
+        let is_large = self.compare(Compare::Gt, magnitude, largest);
+        let too_large = self.all(integer, &dims, too_large);
+        let mut found = self.select(is_large, too_large, magnitude);
+        let own_infinity = self.all(integer, &dims, ((1i64 << own_exponent) - 1) << own_mantissa);
+        let is_none = self.compare(Compare::Gt, size, own_infinity);
+        let not_a_number = self.all(integer, &dims, not_a_number);
+        found = self.select(is_none, not_a_number, found);
+        let sign = self.by(Binary::ShiftLeft, sign, (exponent + mantissa).into());
+        let found = self.binary(Binary::Or, found, sign);
+        let small = unsigned(into).expect("a small float is of whole bits");
+        let found = self.convert(found, small);
+        self.bits(found, into)
     }
 }
 
@@ -1403,6 +1559,12 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget) -> Resul
     });
     rewrite(program, &mut |maker, _, node| {
         if !maker.complex(&node) {
+            maker.nodes.push(node);
+        }
+    });
+    // Loops have no floats of fewer than 16 bits: what converts to or from them is of their bits.
+    rewrite(program, &mut |maker, _, node| {
+        if !maker.small_floats(&node) {
             maker.nodes.push(node);
         }
     });
