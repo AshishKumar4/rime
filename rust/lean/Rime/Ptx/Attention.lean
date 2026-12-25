@@ -117,18 +117,39 @@ theorem prefillLocalDv_bwd (family : codegen.legalize.NvidiaIsaFamily) (values_i
     (dtype : codegen.ir.MmaDType) (staged bkv dv : Nat) : prefillLocalDv family true values_in_key dtype staged bkv dv = dv := by
   simp [prefillLocalDv, valuesShareKeys, valuePart_bwd]
 
+/-- The type of the output gradient's tiles (`grad_dtype`): fp32 words, as TF32's, where it arrives in fp32 (`split`,
+`AttentionPlanRequest::split_grads`), else the call's own. -/
+def gradDt (dtype : codegen.ir.MmaDType) (split : Bool) : codegen.ir.MmaDType :=
+  if split = true then .Tf32 else dtype
+
+/-- Whether a family's products take an fp32 output gradient's halves from tiles of their own (`halves_tiled`):
+`wgmma`'s and `tcgen05`'s. -/
+def halvesTiled : codegen.legalize.NvidiaIsaFamily → Bool
+  | .HopperWgmmaTma | .BlackwellTcgen05Tmem => true
+  | _ => false
+
+/-- The shared memory of an fp32 output gradient's halves' tiles, `elems` of them in `dtype` (`halves_bytes`). -/
+def halvesBytes (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) (split : Bool) (elems : Nat) : Nat :=
+  if split = true ∧ halvesTiled family = true then 2 * alignedTileBytesNat dtype elems else 0
+
+/-- A delta call's tiles of its output gradient (`delta_grad_bytes`): its halves' or its words'. -/
+def deltaGradBytes (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) (split : Bool) (elems : Nat) : Nat :=
+  if split = true ∧ halvesTiled family = true then halvesBytes family dtype split elems
+  else alignedTileBytesNat (gradDt dtype split) elems
+
 /-- Exact layout-size SMEM lower bound for FlashAttention prefill of heads `hd` wide and values `dv` wide (covering
 aligned Q, KV tiles with exact aligned PV K extent for V (`keyTileSets` of them), the `codeAreas` areas of the `staged`
 bytes a key lands in, and trailer for forward, whose `P` stays in registers or tensor memory; and control header + K + V + `stages` × (Q + dO) for backward, with
 `P` and `dS` where it makes the queries' gradient (`queries`; a delta call keeps `P` itself) and a third P where the CTA
-holds one (`owns`, `ownsProbTile`)). -/
+holds one (`owns`, `ownsProbTile`)); `dO`'s tiles of its own words (`gradDt`). -/
 def prefillSmemBytesMin (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
-    (dtype : codegen.ir.MmaDType) (local_q local_kv hd dv block_kv stages staged : Nat) (queries owns : Bool) : Nat :=
+    (dtype : codegen.ir.MmaDType) (split : Bool) (local_q local_kv hd dv block_kv stages staged : Nat) (queries owns : Bool) : Nat :=
   let pv_k := prefillPvK family is_bwd dtype block_kv
   if is_bwd = true then
     1024 +
     (alignedTileBytesNat dtype (block_kv * hd) + alignedTileBytesNat dtype (block_kv * dv)) +
-    stages * (alignedTileBytesNat dtype (local_q * hd) + alignedTileBytesNat dtype (local_q * dv)) +
+    stages * (alignedTileBytesNat dtype (local_q * hd) + alignedTileBytesNat (gradDt dtype split) (local_q * dv)) +
+    halvesBytes family dtype split (local_q * dv) +
     ((if queries = true then 2 else 0) + (if owns = true then 1 else 0)) * alignedTileBytesNat dtype (local_q * block_kv)
   else
     keyTileSets family stages staged * alignUp1024 (tileBytesNat dtype (local_kv * hd) + tileBytesNat dtype (pv_k * dv)) +
@@ -591,9 +612,10 @@ theorem derive_decode_kv_splits_spec
             exact ⟨hs1, fun h => absurd h (by scalar_tac), hb_pos, hkv_pos, hskv_pos, hbk_pos⟩
 
 /-- The shared memory of a delta call from the output (`output_delta_resources`): the header and its tiles of `dO` and of
-`O`'s `min(bkv, bq)` rows, each aligned. -/
-def outputDeltaSmem (dtype : codegen.ir.MmaDType) (bq bkv dv : Nat) : Nat :=
-  1024 + alignedTileBytesNat dtype (bq * dv) + alignedTileBytesNat dtype (min bkv bq * dv)
+`O`'s `min(bkv, bq)` rows, each aligned, `dO`'s of its own words (`gradDt`). -/
+def outputDeltaSmem (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) (split : Bool)
+    (bq bkv dv : Nat) : Nat :=
+  1024 + deltaGradBytes family dtype split (bq * dv) + alignedTileBytesNat dtype (min bkv bq * dv)
 
 /-- Whether a backward makes a delta of the output alone (`BackwardMakes`), which runs a kernel of its own. -/
 def deltaOfOutput (is_bwd : Bool) (makes : codegen.attention.plan.BackwardMakes) : Bool :=
@@ -607,13 +629,13 @@ def walksKeys (is_bwd : Bool) (makes : codegen.attention.plan.BackwardMakes) : B
 private def PrefillCandOk
     (facts : codegen.legalize.NvidiaTargetFacts)
     (is_bwd : Bool) (dtype : codegen.ir.MmaDType) (mask : codegen.attention.AttentionMask) (keeps : Bool) (staged : Nat)
-    (values_in_key : Bool) (makes : codegen.attention.plan.BackwardMakes)
+    (values_in_key : Bool) (makes : codegen.attention.plan.BackwardMakes) (split : Bool)
     (block_q block_kv head_dim value_dim stages : Std.U32)
     (res : codegen.attention.plan.PrefillResources) : Prop :=
   PrefillFamilyTilesOk facts.family dtype is_bwd block_q.val block_kv.val head_dim.val value_dim.val ∧
-  (if deltaOfOutput is_bwd makes then outputDeltaSmem dtype block_q.val block_kv.val value_dim.val ≤ res.smem_bytes.val
+  (if deltaOfOutput is_bwd makes then outputDeltaSmem facts.family dtype split block_q.val block_kv.val value_dim.val ≤ res.smem_bytes.val
    else
-    prefillSmemBytesMin facts.family is_bwd dtype block_q.val block_kv.val head_dim.val
+    prefillSmemBytesMin facts.family is_bwd dtype split block_q.val block_kv.val head_dim.val
       (prefillLocalDv facts.family is_bwd values_in_key dtype staged block_kv.val value_dim.val) block_kv.val
       stages.val staged (!is_bwd || makes.query_grads)
       (ownsProbTile facts.family block_kv.val head_dim.val value_dim.val (!is_bwd || makes.key_grads) keeps) ≤ res.smem_bytes.val) ∧
@@ -641,7 +663,7 @@ def DecodeForwardOk (p : codegen.attention.plan.AttentionLaunchPlan)
     (facts : codegen.legalize.NvidiaTargetFacts) : Prop :=
   req.has_doc_ids = false ∧ 1 ≤ p.gqa_group_tile.val ∧ req.batch.val ≤ 65535 ∧
   (∃ res : codegen.attention.plan.PrefillResources,
-    PrefillCandOk facts false req.dtype .Full req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes p.block_q p.block_kv req.head_dim req.value_dim
+    PrefillCandOk facts false req.dtype .Full req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes req.split_grads p.block_q p.block_kv req.head_dim req.value_dim
       p.stages res ∧
     p.smem_bytes = res.smem_bytes ∧ p.tmem_columns = res.tmem_columns ∧ p.threads_per_block = res.threads_per_block) ∧
   (if 1 < p.gqa_group_tile.val then req.num_kv_heads.val else req.num_q_heads.val) * p.kv_splits.val *
@@ -722,7 +744,7 @@ def AttentionPlanOk (p : codegen.attention.plan.AttentionLaunchPlan)
     req.batch.val * req.num_q_heads.val ≤ 65535 ∧ req.num_q_heads.val * valueParts false req.value_dim.val ≤ 65535 ∧
     req.seq_q.val ≤ 2147483647 ∧
     PrefillFamilyTilesOk facts.family req.dtype false p.block_q.val p.block_kv.val p.head_dim.val p.value_dim.val ∧
-    prefillSmemBytesMin facts.family false req.dtype p.block_q.val p.block_kv.val p.head_dim.val
+    prefillSmemBytesMin facts.family false req.dtype req.split_grads p.block_q.val p.block_kv.val p.head_dim.val
       (prefillLocalDv facts.family false req.values_in_key req.dtype req.staged_key_bytes.val p.block_kv.val p.value_dim.val)
       p.block_kv.val p.stages.val
       req.staged_key_bytes.val true (ownsProbTile facts.family p.block_kv.val p.head_dim.val p.value_dim.val true req.keeps_probabilities)
@@ -738,9 +760,9 @@ def AttentionPlanOk (p : codegen.attention.plan.AttentionLaunchPlan)
      else req.batch.val * req.num_kv_heads.val ≤ 65535 ∧ req.seq_kv.val ≤ 2147483647) ∧
     (deltaOfOutput true req.makes → p.stages.val = 1) ∧
     PrefillFamilyTilesOk facts.family req.dtype true p.block_q.val p.block_kv.val p.head_dim.val p.value_dim.val ∧
-    (if deltaOfOutput true req.makes then outputDeltaSmem req.dtype p.block_q.val p.block_kv.val p.value_dim.val ≤ p.smem_bytes.val
+    (if deltaOfOutput true req.makes then outputDeltaSmem facts.family req.dtype req.split_grads p.block_q.val p.block_kv.val p.value_dim.val ≤ p.smem_bytes.val
      else
-      prefillSmemBytesMin facts.family true req.dtype p.block_q.val p.block_kv.val p.head_dim.val p.value_dim.val
+      prefillSmemBytesMin facts.family true req.dtype req.split_grads p.block_q.val p.block_kv.val p.head_dim.val p.value_dim.val
         p.block_kv.val p.stages.val req.staged_key_bytes.val req.makes.query_grads
         (ownsProbTile facts.family p.block_kv.val p.head_dim.val p.value_dim.val req.makes.key_grads req.keeps_probabilities)
         ≤ p.smem_bytes.val) ∧
@@ -759,6 +781,30 @@ private theorem values_fit_keys_spec (values_in_key : Bool) (head_dim value_dim 
   · simp only [↓reduceIte, WP.spec_ok, decide_eq_true_eq]
     intro h _
     scalar_tac
+
+/-- The type of the output gradient's tiles (`grad_dtype`), as `gradDt` has it. -/
+@[step]
+private theorem grad_dtype_spec (dtype : codegen.ir.MmaDType) (split : Bool) :
+    codegen.attention.plan.grad_dtype dtype split ⦃ d => d = gradDt dtype split ⦄ := by
+  unfold codegen.attention.plan.grad_dtype gradDt
+  cases split <;> simp
+
+/-- `takes_split_grads` never fails. -/
+@[step]
+private theorem takes_split_grads_spec (split : Bool) (kind : codegen.attention.plan.AttentionScheduleKind)
+    (dtype : codegen.ir.MmaDType) :
+    codegen.attention.plan.takes_split_grads split kind dtype ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.takes_split_grads codegen.attention.plan.passes_take
+  cases split
+  · simp
+  · cases kind <;> cases dtype <;> simp [codegen.ir.MmaDType.element_bits]
+
+/-- `halved_widths` never fails: its product saturates. -/
+@[step]
+private theorem halved_widths_spec (split key : Bool) (dv : Std.U64) :
+    codegen.attention.plan.halved_widths split key dv ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.halved_widths
+  cases split <;> cases key <;> simp [core.num.U64.saturating_mul]
 
 @[step]
 private theorem check_attention_request_spec
@@ -825,6 +871,11 @@ private theorem check_attention_request_spec
                     step as ⟨bfp4⟩
                     cases bfp4
                     · simp only [Bool.false_eq_true, ↓reduceIte]
+                      -- An output gradient in fp32 where the products take its halves (`takes_split_grads`).
+                      step as ⟨bsg⟩
+                      cases bsg
+                      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+                      simp only [↓reduceIte]
                       by_cases hfail : req.uses_pdl = true ∧ facts.supports_pdl = false
                       · simp only [hfail.1, hfail.2, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
                       rw [attn_pdl_ite_eq req.uses_pdl facts.supports_pdl _ _ hfail]
@@ -1145,6 +1196,87 @@ private theorem checked_aligned_tile_bytes_spec (dt : codegen.ir.MmaDType) (elem
       unfold alignedTileBytesNat
       rw [← ho]
       exact alignUp1024_eq_of_bounds h1 h2 h3
+
+/-- Whether a family's products take an fp32 gradient's halves from tiles (`halves_tiled`), as `halvesTiled` has it. -/
+@[step]
+private theorem halves_tiled_spec (family : codegen.legalize.NvidiaIsaFamily) :
+    codegen.attention.plan.halves_tiled family ⦃ b => b = halvesTiled family ⦄ := by
+  unfold codegen.attention.plan.halves_tiled halvesTiled
+  cases family <;> simp
+
+/-- An fp32 gradient's halves' tiles (`halves_bytes`), as `halvesBytes` has them. -/
+@[step]
+private theorem halves_bytes_spec (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+    (split : Bool) (elems : Std.U32) :
+    codegen.attention.plan.halves_bytes family dtype split elems ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok b => b.val = halvesBytes family dtype split elems.val ⦄ := by
+  unfold codegen.attention.plan.halves_bytes
+  cases split
+  · simp [halvesBytes]
+  · simp only [↓reduceIte]
+    step as ⟨t, ht⟩
+    cases t
+    · simp [halvesBytes, ← ht]
+    · simp only [↓reduceIte]
+      step as ⟨r, hr⟩
+      cases r with
+      | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+      | Ok val =>
+        simp only [attn_try_branch_ok, bind_ok, lift]
+        cases hm : U32.checked_mul val 2#u32 with
+        | none => simp only [WP.spec_ok]
+        | some v =>
+          have hv := attn_u32_checked_mul_some hm
+          have h2 : (2#u32 : U32).val = 2 := by decide
+          have hc : (true = true ∧ halvesTiled family = true) := ⟨rfl, ht.symm⟩
+          simp only [WP.spec_ok, halvesBytes, hc, and_self, ↓reduceIte]
+          rw [hv, h2, hr]
+          omega
+
+/-- A delta call's tiles of its output gradient (`delta_grad_bytes`), as `deltaGradBytes` has them. -/
+@[step]
+private theorem delta_grad_bytes_spec (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+    (split : Bool) (elems : Std.U32) :
+    codegen.attention.plan.delta_grad_bytes family dtype split elems ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok b => b.val = deltaGradBytes family dtype split elems.val ⦄ := by
+  unfold codegen.attention.plan.delta_grad_bytes
+  -- Its words' tiles (`grad_dtype`), where the products take no halves' tiles.
+  have words : ∀ (md : codegen.ir.MmaDType), md = gradDt dtype split → ¬(split = true ∧ halvesTiled family = true) →
+      codegen.attention.plan.checked_aligned_tile_bytes md elems ⦃ r =>
+        match r with
+        | .Err _ => True
+        | .Ok b => b.val = deltaGradBytes family dtype split elems.val ⦄ := by
+    intro md hmd hc
+    apply WP.spec_mono (checked_aligned_tile_bytes_spec md elems)
+    intro r hr
+    cases r with
+    | Err _ => trivial
+    | Ok b =>
+      simp only [deltaGradBytes, hc, ↓reduceIte, ← hmd]
+      exact hr
+  cases split
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    step as ⟨md, hmd⟩
+    exact words md hmd (by simp)
+  · simp only [↓reduceIte]
+    step as ⟨t, ht⟩
+    cases t
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      step as ⟨md, hmd⟩
+      exact words md hmd (by rw [← ht]; decide)
+    · simp only [↓reduceIte]
+      apply WP.spec_mono (halves_bytes_spec family dtype true elems)
+      intro r hr
+      cases r with
+      | Err _ => trivial
+      | Ok b =>
+        have hc : (true = true ∧ halvesTiled family = true) := ⟨rfl, ht.symm⟩
+        simp only [deltaGradBytes, hc, and_self, ↓reduceIte]
+        exact hr
 
 @[step]
 private theorem prefill_pv_k_spec
@@ -2028,7 +2160,7 @@ private theorem compute_prefill_smem_for_cfg_spec
       match r with
       | .Err _ => True
       | .Ok smem =>
-        prefillSmemBytesMin cfg.family cfg.is_bwd cfg.dtype
+        prefillSmemBytesMin cfg.family cfg.is_bwd cfg.dtype cfg.split_grads
           local_q.val local_kv.val cfg.head_dim.val local_dv.val cfg.block_kv.val cfg.stages.val
           cfg.staged_key_bytes.val cfg.query_grads (ownsProbTile cfg.family cfg.block_kv.val cfg.head_dim.val cfg.value_dim.val cfg.key_grads cfg.keeps_probabilities) ≤ smem.val ⦄ := by
   unfold codegen.attention.plan.compute_prefill_smem_for_cfg
@@ -2218,12 +2350,14 @@ private theorem compute_prefill_smem_for_cfg_spec
                       | some v5 =>
                         have hv5 := attn_u32_checked_mul_some hm5
                         dsimp only
+                        -- `dO`'s tile of its own words (`grad_dtype`).
+                        step as ⟨md, hmd⟩
                         step as ⟨r4, hr4⟩
                         cases r4 with
                         | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
                         | Ok val4 =>
                           simp only [attn_try_branch_ok, bind_ok]
-                          rw [hv5] at hr4
+                          rw [hv5, hmd] at hr4
                           cases ha6 : U32.checked_add val val4 with
                           | none => simp only [WP.spec_ok]
                           | some v6 =>
@@ -2265,27 +2399,39 @@ private theorem compute_prefill_smem_for_cfg_spec
                                       rw [hv4, hr1, hr2] at hv9
                                       rw [hr3] at hv8
                                       dsimp only
-                                      -- A third tile of probabilities, where the CTA holds one.
-                                      apply WP.spec_bind (owns_probability_tile_spec cfg.family cfg.block_kv cfg.head_dim
-                                        cfg.value_dim cfg.key_grads cfg.keeps_probabilities)
-                                      intro owns howns
-                                      rw [← howns]
-                                      cases owns
-                                      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-                                        unfold prefillSmemBytesMin
-                                        dsimp only
-                                        simp only [Bool.false_eq_true, ↓reduceIte]
-                                        split_ifs at hv8 ⊢ <;> omega
-                                      · simp only [↓reduceIte]
-                                        cases ha12 : U32.checked_add v11 val3 with
+                                      -- An fp32 output gradient's halves' tiles (`halves_bytes`).
+                                      step as ⟨rh, hrh⟩
+                                      cases rh with
+                                      | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+                                      | Ok hb =>
+                                        simp only [attn_try_branch_ok, bind_ok]
+                                        rw [hv5] at hrh
+                                        cases ha13 : U32.checked_add v11 hb with
                                         | none => simp only [WP.spec_ok]
-                                        | some v12 =>
-                                          have hv12 := attn_u32_checked_add_some ha12
-                                          simp only [WP.spec_ok]
-                                          unfold prefillSmemBytesMin
+                                        | some v13 =>
+                                          have hv13 := attn_u32_checked_add_some ha13
                                           dsimp only
-                                          simp only [↓reduceIte]
-                                          split_ifs at hv8 ⊢ <;> omega
+                                          -- A third tile of probabilities, where the CTA holds one.
+                                          apply WP.spec_bind (owns_probability_tile_spec cfg.family cfg.block_kv cfg.head_dim
+                                            cfg.value_dim cfg.key_grads cfg.keeps_probabilities)
+                                          intro owns howns
+                                          rw [← howns]
+                                          cases owns
+                                          · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+                                            unfold prefillSmemBytesMin
+                                            dsimp only
+                                            simp only [Bool.false_eq_true, ↓reduceIte]
+                                            split_ifs at hv8 ⊢ <;> omega
+                                          · simp only [↓reduceIte]
+                                            cases ha12 : U32.checked_add v13 val3 with
+                                            | none => simp only [WP.spec_ok]
+                                            | some v12 =>
+                                              have hv12 := attn_u32_checked_add_some ha12
+                                              simp only [WP.spec_ok]
+                                              unfold prefillSmemBytesMin
+                                              dsimp only
+                                              simp only [↓reduceIte]
+                                              split_ifs at hv8 ⊢ <;> omega
 
 @[step]
 private theorem derive_prefill_resources_spec
@@ -2295,7 +2441,7 @@ private theorem derive_prefill_resources_spec
       match r with
       | .Err _ => True
       | .Ok res =>
-        prefillSmemBytesMin cfg.family cfg.is_bwd cfg.dtype
+        prefillSmemBytesMin cfg.family cfg.is_bwd cfg.dtype cfg.split_grads
           cfg.block_q.val cfg.block_kv.val cfg.head_dim.val
           (prefillLocalDv cfg.family cfg.is_bwd cfg.values_in_key cfg.dtype cfg.staged_key_bytes.val cfg.block_kv.val
             cfg.value_dim.val) cfg.block_kv.val cfg.stages.val
@@ -2487,11 +2633,11 @@ private theorem walks_one_key_tile_spec (is_bwd : Bool) (mask : codegen.attentio
 tiles, 128 threads, and on Blackwell `dP`'s columns, a power of two from 32 that its rows fill. -/
 @[step]
 private theorem output_delta_resources_spec (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
-    (block_q block_kv value_dim : Std.U32) :
-    codegen.attention.plan.output_delta_resources family dtype block_q block_kv value_dim ⦃ r =>
+    (block_q block_kv value_dim : Std.U32) (split : Bool) :
+    codegen.attention.plan.output_delta_resources family dtype block_q block_kv value_dim split ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok res => outputDeltaSmem dtype block_q.val block_kv.val value_dim.val ≤ res.smem_bytes.val ∧
+      | .Ok res => outputDeltaSmem family dtype split block_q.val block_kv.val value_dim.val ≤ res.smem_bytes.val ∧
           res.threads_per_block.val = 128 ∧ res.tmem_columns.val ≤ 512 ∧
           (family = .BlackwellTcgen05Tmem →
             32 ≤ res.tmem_columns.val ∧ (min block_kv.val block_q.val ≤ 512 → min block_kv.val block_q.val ≤ res.tmem_columns.val)) ⦄ := by
@@ -2535,7 +2681,7 @@ private theorem output_delta_resources_spec (family : codegen.legalize.NvidiaIsa
               have hv3 := attn_u32_checked_add_some ha1
               have h1024 : (1024#u32 : U32).val = 1024 := by decide
               rw [h1024] at hv3
-              have hsm : outputDeltaSmem dtype block_q.val block_kv.val value_dim.val ≤ v3.val := by
+              have hsm : outputDeltaSmem family dtype split block_q.val block_kv.val value_dim.val ≤ v3.val := by
                 unfold outputDeltaSmem
                 rw [← hrows, hv3, hv2, hr0, hr1, hv, hv1]
                 omega
@@ -2566,13 +2712,13 @@ private theorem delta_of_output_spec (is_bwd : Bool) (makes : codegen.attention.
   rcases makes with ⟨_, q, d⟩
   cases is_bwd <;> cases q <;> cases d <;> simp
 
-/-- A delta call of either form takes the 16-bit passes, none of 8 bits (`makes_take`). -/
+/-- A delta call of either form takes 16-bit operands or fp32's, none of 8 bits (`makes_take`, `deltas_take`). -/
 @[step]
 private theorem makes_take_spec (is_bwd : Bool) (makes : codegen.attention.plan.BackwardMakes)
     (dtype : codegen.ir.MmaDType) :
     codegen.attention.plan.makes_take is_bwd makes dtype ⦃ b =>
       b = true → is_bwd = true → makes.query_grads = false → mmaElemBits dtype ≠ 8 ⦄ := by
-  unfold codegen.attention.plan.makes_take codegen.attention.plan.passes_take
+  unfold codegen.attention.plan.makes_take codegen.attention.plan.deltas_take
   rcases makes with ⟨_, q, _⟩
   cases is_bwd <;> cases q <;> cases dtype <;> simp [codegen.ir.MmaDType.element_bits, mmaElemBits]
 
@@ -2581,12 +2727,12 @@ private theorem try_prefill_candidate_spec
     (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool)
     (dtype : codegen.ir.MmaDType) (mask : codegen.attention.AttentionMask)
     (block_q block_kv head_dim value_dim stages : Std.U32) (keeps : Bool) (staged : Std.U32) (values_in_key : Bool)
-    (makes : codegen.attention.plan.BackwardMakes) :
+    (makes : codegen.attention.plan.BackwardMakes) (split : Bool) :
     codegen.attention.plan.try_prefill_candidate facts is_bwd dtype mask block_q block_kv head_dim value_dim stages
-      keeps staged values_in_key makes ⦃ r =>
+      keeps staged values_in_key makes split ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok res => PrefillCandOk facts is_bwd dtype mask keeps staged.val values_in_key makes block_q block_kv head_dim value_dim stages res ⦄ := by
+      | .Ok res => PrefillCandOk facts is_bwd dtype mask keeps staged.val values_in_key makes split block_q block_kv head_dim value_dim stages res ⦄ := by
   unfold codegen.attention.plan.try_prefill_candidate
   step as ⟨rv, hrv⟩
   cases rv with
@@ -2595,9 +2741,9 @@ private theorem try_prefill_candidate_spec
     simp only [attn_try_branch_ok, bind_ok]
     -- The checks every candidate's resources pass, then the contract of what they bound.
     have hchecks : ∀ (res : codegen.attention.plan.PrefillResources),
-        (if deltaOfOutput is_bwd makes then outputDeltaSmem dtype block_q.val block_kv.val value_dim.val ≤ res.smem_bytes.val
+        (if deltaOfOutput is_bwd makes then outputDeltaSmem facts.family dtype split block_q.val block_kv.val value_dim.val ≤ res.smem_bytes.val
          else
-          prefillSmemBytesMin facts.family is_bwd dtype block_q.val block_kv.val head_dim.val
+          prefillSmemBytesMin facts.family is_bwd dtype split block_q.val block_kv.val head_dim.val
             (prefillLocalDv facts.family is_bwd values_in_key dtype staged.val block_kv.val value_dim.val) block_kv.val
             stages.val staged.val (!is_bwd || makes.query_grads)
             (ownsProbTile facts.family block_kv.val head_dim.val value_dim.val (!is_bwd || makes.key_grads) keeps) ≤ res.smem_bytes.val) →
@@ -2619,7 +2765,7 @@ private theorem try_prefill_candidate_spec
           else ok (core.result.Result.Ok res)) ⦃ r =>
           match r with
           | .Err _ => True
-          | .Ok res => PrefillCandOk facts is_bwd dtype mask keeps staged.val values_in_key makes block_q block_kv head_dim value_dim stages res ⦄ := by
+          | .Ok res => PrefillCandOk facts is_bwd dtype mask keeps staged.val values_in_key makes split block_q block_kv head_dim value_dim stages res ⦄ := by
       intro res hsm h128 h384 h512 hbw
       by_cases hsmx : res.smem_bytes > facts.max_smem_bytes
       · simp only [hsmx, ↓reduceIte, WP.spec_ok]
@@ -2641,7 +2787,8 @@ private theorem try_prefill_candidate_spec
         apply WP.spec_bind
           (derive_prefill_resources_spec
             { family := facts.family, is_bwd := false, dtype, block_q, block_kv, head_dim, value_dim, stages, cta_div := 1#u32,
-              one_tile, key_grads := true, query_grads := true, keeps_probabilities := keeps, staged_key_bytes := staged, values_in_key } rfl)
+              one_tile, key_grads := true, query_grads := true, keeps_probabilities := keeps, staged_key_bytes := staged, values_in_key,
+              split_grads := split } rfl)
         intro rr hrr
         cases rr with
         | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
@@ -2657,7 +2804,7 @@ private theorem try_prefill_candidate_spec
           (derive_prefill_resources_spec
             { family := facts.family, is_bwd := true, dtype, block_q, block_kv, head_dim, value_dim, stages, cta_div := 1#u32,
               one_tile, key_grads := makes.key_grads, query_grads := makes.query_grads, keeps_probabilities := keeps,
-              staged_key_bytes := staged, values_in_key } rfl)
+              staged_key_bytes := staged, values_in_key, split_grads := split } rfl)
         intro rr hrr
         cases rr with
         | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
@@ -2674,7 +2821,7 @@ private theorem try_prefill_candidate_spec
         · rfl
       subst hbwd
       simp only [↓reduceIte]
-      apply WP.spec_bind (output_delta_resources_spec facts.family dtype block_q block_kv value_dim)
+      apply WP.spec_bind (output_delta_resources_spec facts.family dtype block_q block_kv value_dim split)
       intro rr hrr
       cases rr with
       | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
@@ -2694,7 +2841,7 @@ private theorem pick_prefill_kv_spec
     codegen.attention.plan.pick_prefill_kv req facts is_bwd block_q stages ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok p => PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes block_q p.1 req.head_dim req.value_dim stages p.2 ⦄ := by
+      | .Ok p => PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes req.split_grads block_q p.1 req.head_dim req.value_dim stages p.2 ⦄ := by
   unfold codegen.attention.plan.pick_prefill_kv
   by_cases hreq : req.requested_block_kv > 0#u32
   · simp only [hreq, ↓reduceIte]
@@ -2738,7 +2885,7 @@ private theorem pick_prefill_rows_spec
     codegen.attention.plan.pick_prefill_rows req facts rows stages ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok t => PrefillCandOk facts false req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes t.1 t.2.1 req.head_dim req.value_dim stages t.2.2 ⦄ := by
+      | .Ok t => PrefillCandOk facts false req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes req.split_grads t.1 t.2.1 req.head_dim req.value_dim stages t.2.2 ⦄ := by
   unfold codegen.attention.plan.pick_prefill_rows
   step as ⟨r, hr⟩
   cases r with
@@ -2763,7 +2910,7 @@ private theorem pick_prefill_for_stages_spec
     codegen.attention.plan.pick_prefill_for_stages req facts is_bwd rows stages ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok t => PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes t.1 t.2.1 req.head_dim req.value_dim stages t.2.2 ⦄ := by
+      | .Ok t => PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes req.split_grads t.1 t.2.1 req.head_dim req.value_dim stages t.2.2 ⦄ := by
   unfold codegen.attention.plan.pick_prefill_for_stages
   by_cases hrows : rows > 0#u32
   · simp only [hrows, ↓reduceIte]
@@ -2794,7 +2941,7 @@ private theorem pick_prefill_for_stages_spec
               (core.convert.FromSame codegen.attention.plan.AttentionPlanError) residual) ⦃ r =>
           match r with
           | .Err _ => True
-          | .Ok t => PrefillCandOk facts false req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes t.1 t.2.1 req.head_dim req.value_dim stages t.2.2 ⦄ := by
+          | .Ok t => PrefillCandOk facts false req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes req.split_grads t.1 t.2.1 req.head_dim req.value_dim stages t.2.2 ⦄ := by
       step as ⟨r, hr⟩
       cases r with
       | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
@@ -4213,22 +4360,22 @@ private theorem deepen_prefill_spec (req : codegen.attention.plan.AttentionPlanR
     (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool) (stages block_q block_kv : Std.U32)
     (res : codegen.attention.plan.PrefillResources) (h1 : 1 ≤ stages.val)
     (hok : PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val
-      req.values_in_key req.makes block_q block_kv req.head_dim req.value_dim stages res) :
+      req.values_in_key req.makes req.split_grads block_q block_kv req.head_dim req.value_dim stages res) :
     codegen.attention.plan.deepen_prefill req facts is_bwd stages block_q block_kv res ⦃ t =>
       1 ≤ t.1.val ∧ PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val
-        req.values_in_key req.makes t.2.1 t.2.2.1 req.head_dim req.value_dim t.1 t.2.2.2 ⦄ := by
+        req.values_in_key req.makes req.split_grads t.2.1 t.2.2.1 req.head_dim req.value_dim t.1 t.2.2.2 ⦄ := by
   unfold codegen.attention.plan.deepen_prefill
   step as ⟨want⟩
   apply WP.spec_bind (Pₘ := fun (p : Std.U32 × codegen.attention.plan.PrefillResources) =>
     1 ≤ p.1.val ∧ PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val
-      req.values_in_key req.makes block_q block_kv req.head_dim req.value_dim p.1 p.2)
+      req.values_in_key req.makes req.split_grads block_q block_kv req.head_dim req.value_dim p.1 p.2)
   · unfold codegen.attention.plan.deepen_prefill_loop
     have h1v : (1#u32 : Std.U32).val = 1 := by decide
     apply loop.spec_decr_nat
       (fun (x : Std.U32 × codegen.attention.plan.PrefillResources × Bool) =>
         want.val - x.1.val + (if x.2.2 then 1 else 0))
       (fun x => 1 ≤ x.1.val ∧ PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities
-        req.staged_key_bytes.val req.values_in_key req.makes block_q block_kv req.head_dim req.value_dim x.1 x.2.1)
+        req.staged_key_bytes.val req.values_in_key req.makes req.split_grads block_q block_kv req.head_dim req.value_dim x.1 x.2.1)
     · rintro ⟨s, r, f⟩ ⟨hs1, hsok⟩
       dsimp only at hs1 hsok ⊢
       unfold codegen.attention.plan.deepen_prefill_loop.body
@@ -4249,7 +4396,8 @@ private theorem deepen_prefill_spec (req : codegen.attention.plan.AttentionPlanR
             have hnext := attn_u32_checked_add_some ha
             rw [h1v] at hnext
             apply WP.spec_bind (try_prefill_candidate_spec facts is_bwd req.dtype req.mask block_q block_kv
-              req.head_dim req.value_dim next req.keeps_probabilities req.staged_key_bytes req.values_in_key req.makes)
+              req.head_dim req.value_dim next req.keeps_probabilities req.staged_key_bytes req.values_in_key req.makes
+              req.split_grads)
             intro rr hrr
             cases rr with
             | Ok deeper =>
@@ -4278,7 +4426,7 @@ private theorem pick_prefill_staged_spec
       match r with
       | .Err _ => True
       | .Ok t => 1 ≤ t.1.val ∧ (deltaOfOutput is_bwd req.makes = true → t.1.val = 1) ∧
-          PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes t.2.1 t.2.2.1 req.head_dim req.value_dim t.1 t.2.2.2 ⦄ := by
+          PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes req.split_grads t.2.1 t.2.2.1 req.head_dim req.value_dim t.1 t.2.2.2 ⦄ := by
   unfold codegen.attention.plan.pick_prefill_staged
   -- A delta of the output has no ring: one stage, which the loop never lowers.
   step as ⟨ringless, hring⟩
@@ -4344,7 +4492,7 @@ private theorem pick_prefill_spec
       match r with
       | .Err _ => True
       | .Ok t => 1 ≤ t.1.val ∧ (deltaOfOutput is_bwd req.makes = true → t.1.val = 1) ∧
-          PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes t.2.1 t.2.2.1 req.head_dim req.value_dim t.1 t.2.2.2 ⦄ := by
+          PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes req.split_grads t.2.1 t.2.2.1 req.head_dim req.value_dim t.1 t.2.2.2 ⦄ := by
   unfold codegen.attention.plan.pick_prefill
   by_cases hreq : req.requested_block_q > 0#u32
   · simp only [hreq, ↓reduceIte]
@@ -4426,7 +4574,7 @@ private theorem pick_decode_key_tile_spec
       match r with
       | .Err _ => True
       | .Ok t => 1 ≤ t.1.val ∧
-          PrefillCandOk facts false tile_req.dtype tile_req.mask tile_req.keeps_probabilities tile_req.staged_key_bytes.val tile_req.values_in_key tile_req.makes t.2.1 t.2.2.1
+          PrefillCandOk facts false tile_req.dtype tile_req.mask tile_req.keeps_probabilities tile_req.staged_key_bytes.val tile_req.values_in_key tile_req.makes tile_req.split_grads t.2.1 t.2.2.1
             tile_req.head_dim tile_req.value_dim t.1 t.2.2.2 ⦄ := by
   unfold codegen.attention.plan.pick_decode_key_tile
   split
@@ -4452,7 +4600,7 @@ private theorem pick_decode_key_tile_spec
       match found with
       | .Err _ => True
       | .Ok t => 1 ≤ t.1.val ∧
-          PrefillCandOk facts false tile_req.dtype tile_req.mask tile_req.keeps_probabilities tile_req.staged_key_bytes.val tile_req.values_in_key tile_req.makes t.2.1 t.2.2.1
+          PrefillCandOk facts false tile_req.dtype tile_req.mask tile_req.keeps_probabilities tile_req.staged_key_bytes.val tile_req.values_in_key tile_req.makes tile_req.split_grads t.2.1 t.2.2.1
             tile_req.head_dim tile_req.value_dim t.1 t.2.2.2)
     · unfold codegen.attention.plan.pick_decode_key_tile_loop
       apply loop.spec_decr_nat
@@ -4461,7 +4609,7 @@ private theorem pick_decode_key_tile_spec
         (fun s => match s.1 with
           | .Err _ => True
           | .Ok t => 1 ≤ t.1.val ∧
-              PrefillCandOk facts false tile_req.dtype tile_req.mask tile_req.keeps_probabilities tile_req.staged_key_bytes.val tile_req.values_in_key tile_req.makes t.2.1 t.2.2.1
+              PrefillCandOk facts false tile_req.dtype tile_req.mask tile_req.keeps_probabilities tile_req.staged_key_bytes.val tile_req.values_in_key tile_req.makes tile_req.split_grads t.2.1 t.2.2.1
                 tile_req.head_dim tile_req.value_dim t.1 t.2.2.2)
       · rintro ⟨found, bkv⟩ hinv
         unfold codegen.attention.plan.pick_decode_key_tile_loop.body
@@ -4474,7 +4622,7 @@ private theorem pick_decode_key_tile_spec
             match f with
             | .Err _ => True
             | .Ok t => 1 ≤ t.1.val ∧
-                PrefillCandOk facts false tile_req.dtype tile_req.mask tile_req.keeps_probabilities tile_req.staged_key_bytes.val tile_req.values_in_key tile_req.makes t.2.1 t.2.2.1
+                PrefillCandOk facts false tile_req.dtype tile_req.mask tile_req.keeps_probabilities tile_req.staged_key_bytes.val tile_req.values_in_key tile_req.makes tile_req.split_grads t.2.1 t.2.2.1
                   tile_req.head_dim tile_req.value_dim t.1 t.2.2.2)
           · split
             · apply WP.spec_mono (pick_prefill_spec _ facts false)
@@ -4870,7 +5018,7 @@ private theorem plan_attention_prefill_spec
     have hnot_qb : req.kind ≠ .QsaBackward := by rcases hkind with h | h <;> simp [h]
     have hmk : ∀ (st bq bkv : U32) (res : codegen.attention.plan.PrefillResources),
         1 ≤ st.val → (deltaOfOutput is_bwd req.makes = true → st.val = 1) →
-        PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes bq bkv req.head_dim req.value_dim st res →
+        PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes req.split_grads bq bkv req.head_dim req.value_dim st res →
         (do
           let swizzle ← codegen.gemm.plan.derive_gemm_swizzle facts.family req.dtype req.head_dim
           ok (core.result.Result.Ok (E := codegen.attention.plan.AttentionPlanError)

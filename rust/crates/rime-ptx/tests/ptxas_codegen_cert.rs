@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
-    AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, GRADIENTS_MADE,
+    AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, BackwardMakes, GRADIENTS_MADE,
     AttentionScheduleKind, AttentionSurface, Bias, Carried, CodeKind, CodeScales, Codes, DecodeMergeSpec, Dropout, FlashDecodeSpec, KeyCache, KeySpans, Pages,
     Gate, GateAct, QsaAttentionSpec, QueryPrologue, Rope, RopePullback, Sinks,
     Rounds, derive_attention_plan, emit_attention_ptx,
@@ -921,6 +921,7 @@ ptxas: &Path, version: Version) -> Report {
                 staged_key_bytes: 0,
                 values_in_key: true,
                 makes: GRADIENTS_MADE,
+                split_grads: false,
             };
             let mla = AttentionSurface { layout: AttentionLayout::Bshd, heads: 16, values_in_key: true, ..AttentionSurface::default() };
             let plan = derive_attention_plan(prefill, facts).unwrap_or_else(|e| panic!("plan {label}_mla: {e:?}"));
@@ -1370,6 +1371,7 @@ ptxas: &Path, version: Version) -> Report {
                 staged_key_bytes: 0,
                 values_in_key: false,
                 makes: GRADIENTS_MADE,
+                split_grads: false,
             };
             let plan = derive_attention_plan(request, NvidiaTargetFacts::for_sm(sm).unwrap()).unwrap_or_else(|e| panic!("plan {label}: {e:?}"));
             let spec = AttentionCodegenSpec {
@@ -1396,6 +1398,35 @@ ptxas: &Path, version: Version) -> Report {
             };
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
             check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+            // An output gradient in fp32 beside BF16 operands (`split_grads`): the backward's products and a delta call's
+            // `D` take its two halves, on `mma.sync` with every family (`products_family`); and fp32 delta calls of either
+            // form. Each as the planner tiles it.
+            let deltas: &[(&str, bool, bool, bool)] = match (dtype, direction) {
+                (MmaDType::Bf16, AttentionDirection::BackwardDkvDq) => &[("fp32_grad", true, false, false), ("fp32_grad_delta", true, true, false)],
+                (MmaDType::Tf32, AttentionDirection::BackwardDkvDq) => &[("delta", false, true, false), ("delta_products", false, true, true)],
+                _ => &[],
+            };
+            for &(suffix, split_grads, delta, delta_products) in deltas {
+                let label = format!("{label}_{suffix}");
+                let makes = if delta {
+                    BackwardMakes { key_grads: false, query_grads: false, delta_of_output: !delta_products }
+                } else {
+                    GRADIENTS_MADE
+                };
+                let plan = derive_attention_plan(AttentionPlanRequest { split_grads, makes, ..request }, NvidiaTargetFacts::for_sm(sm).unwrap())
+                    .unwrap_or_else(|e| panic!("plan {label}: {e:?}"));
+                let spec = AttentionCodegenSpec {
+                    symbol: format!("rime_{label}"),
+                    block_q: plan.block_q,
+                    block_kv: plan.block_kv,
+                    stages: plan.stages,
+                    swizzle: plan.swizzle,
+                    surface: AttentionSurface { split_grads, delta, delta_products, dq_only: delta, ..spec.surface },
+                    ..spec.clone()
+                };
+                let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+                check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+            }
             // At the highest precision, fp32 operands' products of three of their TF32 parts.
             if dtype == MmaDType::Tf32 {
                 let label = format!("{label}_highest");
@@ -1452,6 +1483,7 @@ ptxas: &Path, version: Version) -> Report {
             staged_key_bytes: 0,
             values_in_key: false,
             makes: GRADIENTS_MADE,
+            split_grads: false,
         };
         let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
         let stages = derive_attention_plan(request, facts).unwrap_or_else(|e| panic!("plan {label}: {e:?}")).stages;
@@ -3337,6 +3369,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             staged_key_bytes: 0,
             values_in_key: false,
             makes: GRADIENTS_MADE,
+            split_grads: false,
         };
         let sp = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
             target_sm: sm,
@@ -3515,6 +3548,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             staged_key_bytes: 0,
             values_in_key: false,
             makes: GRADIENTS_MADE,
+            split_grads: false,
         };
         let sp576 = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
             target_sm: TargetSm::Sm103a,
@@ -3584,6 +3618,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 staged_key_bytes: 0,
                 values_in_key: false,
                 makes: GRADIENTS_MADE,
+                split_grads: false,
             },
             l4_hw,
         )
@@ -3661,6 +3696,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             staged_key_bytes: 0,
             values_in_key: false,
             makes: GRADIENTS_MADE,
+            split_grads: false,
         };
         let qsa_f = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
             target_sm: sm,
@@ -3746,6 +3782,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 staged_key_bytes: 0,
                 values_in_key: false,
                 makes: GRADIENTS_MADE,
+                split_grads: false,
             },
             kv_head_major_pages: false,
         })
