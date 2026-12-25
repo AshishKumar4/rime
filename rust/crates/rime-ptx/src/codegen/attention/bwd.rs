@@ -3178,18 +3178,18 @@ fn emit_halves_tiles(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (src, 
     body.push("bar.sync 0;".into());
     for pass in 0..chunks.div_ceil(threads) {
         body.extend([
-            format!("add.u32 %r_gc, %r_tid, {};", pass * threads),
-            format!("setp.ge.u32 %p_gc, %r_gc, {chunks};"),
-            format!("@%p_gc bra L_HALVES_{tag}_{pass};"),
-            format!("div.u32 %r_gr, %r_gc, {};", cols / 8),
-            format!("rem.u32 %r_gc, %r_gc, {};", cols / 8),
+            format!("add.u32 %r_hf_c, %r_tid, {};", pass * threads),
+            format!("setp.ge.u32 %p_hf, %r_hf_c, {chunks};"),
+            format!("@%p_hf bra L_HALVES_{tag}_{pass};"),
+            format!("div.u32 %r_hf_r, %r_hf_c, {};", cols / 8),
+            format!("rem.u32 %r_hf_c, %r_hf_c, {};", cols / 8),
         ]);
         // The chunk's 32 bytes of words, 16 at a time.
         for half in 0..2u32 {
-            body.push(format!("mad.lo.u32 %r_gcol, %r_gc, 32, {};", 16 * half));
-            words.emit_place(body, ("%r_gaddr", src), ("%r_gr", "%r_gcol", "%r_gatom"));
+            body.push(format!("mad.lo.u32 %r_hf_col, %r_hf_c, 32, {};", 16 * half));
+            words.emit_place(body, ("%r_hf_addr", src), ("%r_hf_r", "%r_hf_col", "%r_hf_atom"));
             body.push(format!(
-                "ld.shared.v4.f32 {{%f_gw{}, %f_gw{}, %f_gw{}, %f_gw{}}}, [%r_gaddr];",
+                "ld.shared.v4.f32 {{%f_hf{}, %f_hf{}, %f_hf{}, %f_hf{}}}, [%r_hf_addr];",
                 4 * half,
                 4 * half + 1,
                 4 * half + 2,
@@ -3197,13 +3197,13 @@ fn emit_halves_tiles(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (src, 
             ));
         }
         for pair in 0..4u32 {
-            emit_halves(body, spec.dtype, (&format!("%f_gw{}", 2 * pair), &format!("%f_gw{}", 2 * pair + 1)), (&format!("%r_gh{pair}"), &format!("%r_gl{pair}")));
+            emit_halves(body, spec.dtype, (&format!("%f_hf{}", 2 * pair), &format!("%f_hf{}", 2 * pair + 1)), (&format!("%r_hf_hi{pair}"), &format!("%r_hf_lo{pair}")));
         }
         // The chunk's 16 bytes of each half.
-        for (at, regs) in [(hi, "%r_gh"), (lo, "%r_gl")] {
-            body.push("shl.b32 %r_gcol, %r_gc, 4;".into());
-            halves.emit_place(body, ("%r_gaddr", at), ("%r_gr", "%r_gcol", "%r_gatom"));
-            body.push(format!("st.shared.v4.b32 [%r_gaddr], {{{regs}0, {regs}1, {regs}2, {regs}3}};"));
+        for (at, regs) in [(hi, "%r_hf_hi"), (lo, "%r_hf_lo")] {
+            body.push("shl.b32 %r_hf_col, %r_hf_c, 4;".into());
+            halves.emit_place(body, ("%r_hf_addr", at), ("%r_hf_r", "%r_hf_col", "%r_hf_atom"));
+            body.push(format!("st.shared.v4.b32 [%r_hf_addr], {{{regs}0, {regs}1, {regs}2, {regs}3}};"));
         }
         body.push(format!("L_HALVES_{tag}_{pass}:"));
     }
@@ -3222,13 +3222,13 @@ fn halves_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
     }
     vec![
         PtxRegDecl::named(PtxType::B32, &[
-            "%r_ga0", "%r_ga1", "%r_ga2", "%r_ga3", "%r_gb0", "%r_gb1", "%r_gh0", "%r_gh1", "%r_gh2", "%r_gh3", "%r_gl0", "%r_gl1",
-            "%r_gl2", "%r_gl3",
+            "%r_ga0", "%r_ga1", "%r_ga2", "%r_ga3", "%r_gb0", "%r_gb1", "%r_hf_hi0", "%r_hf_hi1", "%r_hf_hi2", "%r_hf_hi3", "%r_hf_lo0",
+            "%r_hf_lo1", "%r_hf_lo2", "%r_hf_lo3",
         ]),
-        PtxRegDecl::named(PtxType::U32, &["%r_gk", "%r_gc", "%r_gr", "%r_gcol", "%r_gaddr", "%r_gatom", "%r_dhi_addr", "%r_dlo_addr"]),
-        PtxRegDecl::named(PtxType::Pred, &["%p_gc"]),
+        PtxRegDecl::named(PtxType::U32, &["%r_gk", "%r_hf_c", "%r_hf_r", "%r_hf_col", "%r_hf_addr", "%r_hf_atom", "%r_dhi_addr", "%r_dlo_addr"]),
+        PtxRegDecl::named(PtxType::Pred, &["%p_hf"]),
         PtxRegDecl::named(PtxType::F32, &["%f_gx0", "%f_gx1", "%f_gh0", "%f_gh1"]),
-        PtxRegDecl::bank(PtxType::F32, "%f_gw", 8),
+        PtxRegDecl::bank(PtxType::F32, "%f_hf", 8),
         PtxRegDecl::named(PtxType::B16, &["%h_gx0", "%h_gx1"]),
     ]
 }
