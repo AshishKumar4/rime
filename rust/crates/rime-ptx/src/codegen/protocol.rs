@@ -985,6 +985,11 @@ pub fn verify_launch_scratch_coverage(
         }
         Ok(())
     } else {
+        // Only what a scratch owes takes the affine proof (`Audit::planned`).
+        let targets: Vec<ScratchTarget> = targets.into_iter().filter(|target| target.must_cover).collect();
+        if targets.is_empty() {
+            return Ok(());
+        }
         let aligns =
             verify_affine_scratch_coverage(&program, &launch, &targets, &AffineScope::Concrete)?;
         for target in &targets {
@@ -1820,17 +1825,21 @@ impl Audit<'_> {
                 if fixed_axes.contains(&false) || fixed_params.contains(&false)
         );
         // A sweep along an axis runs a sampled launch's clusters again: its scratch's affine proof is the sampled one's.
+        // The proof shows what the sampled clusters cannot, that every byte a scratch owes (`must_cover`) is written;
+        // a scratch that starts initialized and owes none is checked as a result is, its bounds and its races with
+        // other clusters (adds commuting) on the clusters run.
         let run_affine = (!every || has_open_abi) && swept.is_none();
         for target in scratch_targets(abi, scratch_base, true) {
             if target.must_cover && every {
                 owes.push((OwedTarget::Scratch(target.scratch), target.buffer));
             }
-            if run_affine {
+            if run_affine && target.must_cover {
                 affine_scratches.push(target);
             }
         }
+        let proved = |s: usize| affine_scratches.iter().any(|target: &ScratchTarget| target.scratch == s);
         launch.track_scratch_races =
-            !run_affine && abi.scratch_specs.iter().any(|s| s.writes_output);
+            abi.scratch_specs.iter().enumerate().any(|(s, spec)| spec.writes_output && !proved(s));
         let dims = |buffers: &[BufferContract]| -> Vec<Vec<u64>> {
             buffers.iter().map(|b| b.dims[..b.rank.into()].to_vec()).collect()
         };
@@ -2913,6 +2922,44 @@ mod tests {
         assert_eq!(starts("setp.eq.u32 %p1, %r1, 0;"), needs(4));
         assert_eq!(starts("setp.le.u32 %p1, %r1, 512;"), needs(16));
         assert_eq!(starts("setp.gt.u32 %p1, %r1, 512;"), needs(16));
+    }
+
+    /// A scratch of zeros that a launch's clusters add to (a split depth's sums) is checked as a result of zeros is, on the
+    /// clusters run, however open its launch: clusters adding to the same bytes do not race, and one reading bytes another
+    /// adds to does.
+    #[test]
+    fn clusters_adding_to_a_zeroed_scratch_do_not_race_and_one_reading_it_does() {
+        let mut abi = row_of_floats(2);
+        abi.grid_rules[0] = GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: 128, mul: 1 };
+        abi.scratch_specs = vec![FormalScratchSpec::fixed(16, 16, true, true)];
+        abi.param_roles = vec![FormalParamRole::DeviceArg(0), FormalParamRole::Scratch(0), FormalParamRole::DeviceRet(0)];
+        abi.scalar_rules = vec![ScalarParamRule::Any; 3];
+        let params = [("in", PtxType::U64), ("scratch", PtxType::U64), ("out", PtxType::U64)];
+        let body = |scratch: &str| {
+            format!(
+                "ld.param.u64 %rd0, [in];
+                 ld.param.u64 %rd1, [scratch];
+                 ld.param.u64 %rd2, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, %ctaid.x;
+                 mad.lo.u32 %r2, %r1, 128, %r0;
+                 mul.wide.u32 %rd3, %r2, 4;
+                 add.u64 %rd4, %rd0, %rd3;
+                 add.u64 %rd5, %rd2, %rd3;
+                 ld.global.f32 %f0, [%rd4];
+                 st.global.f32 [%rd5], %f0;
+                 setp.ne.u32 %p0, %r0, 0;
+                 @%p0 bra L_DONE;
+                 setp.eq.u32 %p1, %r1, 0;
+                 {scratch}
+                 L_DONE: ret;"
+            )
+        };
+        let added = body("red.global.add.f32 [%rd1], %f0;");
+        assert!(audit_of(TargetSm::Sm90a, &params, &abi, added).is_ok());
+        let read = body("@%p1 red.global.add.f32 [%rd1], %f0;\n @!%p1 ld.global.f32 %f1, [%rd1];");
+        let raced = audit_of(TargetSm::Sm90a, &params, &abi, read).expect_err("a read of bytes another cluster adds to");
+        assert!(raced.contains("cross-cluster data race"), "{raced}");
     }
 
     #[test]
