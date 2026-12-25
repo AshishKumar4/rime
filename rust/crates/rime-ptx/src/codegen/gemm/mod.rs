@@ -3000,7 +3000,7 @@ mod tests {
     fn a_hopper_products_left_in_flight_free_each_slot_a_step_late_and_sum_exactly_behavioral_ptx_eval() {
         // A Hopper dense product's consumers leave each step's products in flight while the next step's issue, freeing
         // a slot once the products that read it have landed, a step late, and the walk's last after its loop. Over a
-        // ring of two slots and seven steps (the last part of one), across tiles a CTA takes in turn: ping-pong tiles
+        // ring of three slots and seven steps (the last part of one), across tiles a CTA takes in turn: ping-pong tiles
         // of 64 rows (persistent), and one tile of 128 both consumer warpgroups multiply (launched a tile a CTA), on B
         // N-minor. Every product is exact past the tails of M, N and K.
         use crate::codegen::machine::launch::{ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid};
@@ -3020,11 +3020,11 @@ mod tests {
                 requested_tile_m: 128,
                 requested_tile_n: 128,
                 requested_tile_k: 32,
-                requested_stages: 2,
+                requested_stages: 3,
                 ..base_stage4_req()
             };
             let (plan, _) = derive_gemm_plan_for_layout(req, facts, (true, 1), GemmReads::NONE).unwrap();
-            assert!(plan.pingpong == persistent && plan.stages == 2 && plan.warpgroups == 2, "{plan:?}");
+            assert!(plan.pingpong == persistent && plan.stages == 3 && plan.warpgroups == 2, "{plan:?}");
             let spec = Stage4GemmSpec {
                 target_sm: TargetSm::Sm90a,
                 req,

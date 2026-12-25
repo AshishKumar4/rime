@@ -382,16 +382,17 @@ impl WsRing<'_> {
     /// only add to their accumulators: each step waits for its slot's full barrier at its phase, fences the async proxy
     /// where producers wrote the slot through the generic one (`copied`, `cp.async`'s gathered rows), and issues
     /// `multiply`'s asynchronous products of the slot (given `%r_kidx` and `%r_sbase`) between `wgmma.fence` and their
-    /// commit. Where the ring has a slot to spare, they stay in flight while the next step's issue, so the tensor cores
-    /// never wait for a step's barrier: each step waits until only its own products are pending and frees the slot of
-    /// the step before (its barrier's offset kept in `%r_hoff`), every consumer thread arriving on its empty barrier,
-    /// and the walk's last slot is freed once all have landed, past its loop. A ring of one slot frees each as
-    /// [`Self::consume_wgmma_read`] does.
+    /// commit. Where the ring has a slot past the one a step reads and the one its producer loads, they stay in flight
+    /// while the next step's issue, so the tensor cores never wait for a step's barrier: each step waits until only its
+    /// own products are pending and frees the slot of the step before (its barrier's offset kept in `%r_hoff`), every
+    /// consumer thread arriving on its empty barrier, and the walk's last slot is freed once all have landed, past its
+    /// loop. A ring of two slots frees each as [`Self::consume_wgmma_read`] does: the slot it held would leave its
+    /// producer no slot to load ahead.
     pub(crate) fn consume_wgmma<M>(&self, body: &mut Vec<String>, copied: bool, multiply: M) -> Ring
     where
         M: FnOnce(&mut Vec<String>, &str, &str),
     {
-        if self.stages < 2 {
+        if self.stages < 3 {
             return self.consume_wgmma_read(body, copied, multiply, |_, _| {});
         }
         self.consume_head(body);

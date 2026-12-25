@@ -996,8 +996,8 @@ mod tests {
     }
 
     /// A warp-specialized Hopper ring whose consumers' products only add to their accumulators, each step's left in
-    /// flight while the next's issue (where `stages` spare a slot), beside its TMA producer, alone or taking turns,
-    /// each side's counters started before its tile loop.
+    /// flight while the next's issue (where `stages` spare one past those read and loaded), beside its TMA producer,
+    /// alone or taking turns, each side's counters started before its tile loop.
     fn hopper_in_flight(stages: u32, turns: bool) -> (Vec<PtxStmt>, Vec<Ring>) {
         let ring = WsRing::acquiring(stages, 8192, if turns { "%r_fb_sel" } else { "%r_bars" }, "%r_ebars");
         let bars = ["%r_bars", "%r_bars1"];
@@ -1160,7 +1160,7 @@ mod tests {
             let (stmts, rings) = staged(beside);
             check_rings(&stmts, &rings).unwrap_or_else(|why| panic!("staged, beside {beside}: {why}"));
         }
-        for (stages, turns) in [(1, false), (2, false), (3, false), (1, true), (2, true), (7, true)] {
+        for (stages, turns) in [(2, false), (3, false), (6, false), (2, true), (3, true), (7, true)] {
             let (stmts, rings) = hopper_in_flight(stages, turns);
             check_rings(&stmts, &rings).unwrap_or_else(|why| panic!("in flight, {stages} slots, turns {turns}: {why}"));
         }
