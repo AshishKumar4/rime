@@ -462,6 +462,7 @@ fn codegen_emit_attention_ptx<'py>(
             "highest" => true,
             other => return Err(val_err(format!("unknown attention precision {other:?}"))),
         },
+        split_grads: false,
     };
     // A forward's query prologue (its norm and rotation of the queries); a backward's pullback of the rotations.
     let rotation = match rope {

@@ -215,6 +215,8 @@ fn parse_attention_surface(
         rope_pullback,
         deterministic: attrs.take_bool("deterministic", false)?,
         highest,
+        // The output gradient's operand states it, read beside the call's shape.
+        split_grads: false,
     };
     Ok(Ok(ParsedSurface { surface, bias, fill }))
 }
