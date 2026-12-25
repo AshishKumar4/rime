@@ -3110,7 +3110,7 @@ mod tests {
             ..base_stage4_req()
         };
         let cluster = |req: GemmPlanRequest| {
-            derive_gemm_plan_for_layout(req, h100, (true, 1), GemmReads::NONE).map(|(plan, _)| plan.cluster_ctas).unwrap()
+            derive_gemm_plan_for_layout(req, h100, (false, 1), GemmReads::NONE).map(|(plan, _)| plan.cluster_ctas).unwrap()
         };
         assert_eq!(cluster(wide), 2);
         assert_eq!(cluster(GemmPlanRequest { m: 64, ..wide }), 1);
