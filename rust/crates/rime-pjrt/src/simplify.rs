@@ -13,8 +13,9 @@ use crate::eval::{self, Alone, Bytes};
 use crate::flat::rename;
 use crate::program::{Literal, Node, Op, Program, Shape, Value};
 
-/// What makes two nodes of one body alike: what they do, of what, and what they make.
-type Key = (String, Vec<Value>, Vec<Value>, Vec<Shape>);
+/// What makes two nodes of one body alike: what they do, of what, and what they make. A constant is what it holds, which
+/// is not written out as text.
+type Key = (String, Option<Literal>, Vec<Value>, Vec<Value>, Vec<Shape>);
 
 /// Folds and joins what `program`, which is as `flat` has it, computes.
 pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
@@ -66,7 +67,11 @@ fn constant(value: Value, literal: Literal) -> Node {
 fn key(program: &Program, node: &Node) -> Option<Key> {
     let own = matches!(node.op, Op::Exchange(_) | Op::While { .. } | Op::Case { .. } | Op::Manual { .. } | Op::Unknown(_));
     let made = node.results.iter().map(|value| program.values[*value].clone()).collect();
-    (!own).then(|| (format!("{:?}", node.op), node.operands.clone(), node.captures.clone(), made))
+    let (op, held) = match &node.op {
+        Op::Constant(literal) => (String::new(), Some(literal.clone())),
+        op => (format!("{op:?}"), None),
+    };
+    (!own).then(|| (op, held, node.operands.clone(), node.captures.clone(), made))
 }
 
 /// Whether each element that `op` makes is of an element of each operand at one place, by itself: so of operands that
