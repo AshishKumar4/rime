@@ -580,8 +580,7 @@ pub const fn products_facts(facts: NvidiaTargetFacts, dtype: MmaDType) -> Nvidia
 /// The family whose products attention issues in `dtype` on a target of the `native` family: TF32 on `mma.sync`, its tiles
 /// loaded by TMA, where the target's own are `wgmma` or `tcgen05`. `P · V` reads the values MN-major, which `wgmma` takes
 /// in TF32 not at all and `tcgen05` only swizzled 128 bytes in atoms of 32 (PTX ISA 9.7.18.10, CUTLASS's `MmaTF32Op`), a
-/// layout no tensor map XLA encodes gives. A backward of an fp32 output gradient (`AttentionSurface::split_grads`) keeps
-/// its family, whose products take the gradient's halves from registers or tiles of their own (`plan::halves_tiled`).
+/// layout no tensor map XLA encodes gives.
 pub const fn products_family(native: NvidiaIsaFamily, dtype: MmaDType) -> NvidiaIsaFamily {
     match (native, dtype) {
         (NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem, MmaDType::Tf32) => {

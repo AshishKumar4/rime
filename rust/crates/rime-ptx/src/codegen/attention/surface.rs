@@ -310,8 +310,8 @@ pub struct AttentionSurface {
     /// Backward and delta calls: the output's gradient arrives in fp32 beside 16-bit operands (a gate's pullback, which
     /// rounding to 16 bits would leave too coarse). Each product that reads it, `dP = dO · Vᵀ`, `dV += Pᵀ · dO` and a
     /// delta's `D` of `dO · Oᵀ`, takes it as two parts of the call's type, `hi` its nearest and `lo` the nearest of what
-    /// is left, `lo`'s product first and `hi`'s onto it (`emit_mma_sync_gemm`'s halves): `D` stays the diagonal of the
-    /// `dP` the backward forms. The calls run on `mma.sync` (`products_family`).
+    /// is left, `lo`'s product first and `hi`'s onto it: `mma.sync` from its fp32 words in registers, `wgmma` and `tcgen05`
+    /// from tiles of the halves (`plan::halves_tiled`). `D` stays the diagonal of the `dP` the backward forms.
     pub split_grads: bool,
 }
 

@@ -2884,8 +2884,8 @@ fn emit_dp_product(
 ) {
     let v_swizzle = effective_local_swizzle(spec.dtype, spec.value_cols(), spec.swizzle);
     let (m, n, k) = (spec.block_q, spec.block_kv, spec.value_cols());
-    // `dO` is the product's A, an fp32 tile of its own swizzle where the gradient arrives in fp32 (`grad_tile`), which only
-    // `mma.sync` takes (`products_family`).
+    // `dO` is the product's A: on `mma.sync` an fp32 tile of its own swizzle where the gradient arrives in fp32
+    // (`grad_tile`), whose halves it takes from registers.
     let (halved, grad_swizzle) = (if spec.surface.split_grads { Halved::A } else { Halved::Neither }, grad_tile(spec).1);
     match family {
         // An fp32 gradient's halves' tiles (`halves_tiled`): `a` the first's, `LO_HALF` the second's, whose product comes
