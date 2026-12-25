@@ -25,13 +25,13 @@ use std::mem::offset_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{self, null, null_mut};
 use std::slice;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use types::*;
 
 use rime_xla::wire::DeviceTarget;
 
-use crate::client::{Backend, Buffer, Client, Event, Executable, Held, strided};
+use crate::client::{Backend, Buffer, Client, Event, Executable, Held, Transfers, strided};
 use crate::program::{Shape, Space};
 use crate::sharding::Split;
 use crate::{Code, Element, Error};
@@ -543,6 +543,147 @@ impl BufferHandle {
         let dims: Vec<i64> = buffer.shape().dims.iter().map(|size| *size as i64).collect();
         let minor_to_major = (0..dims.len() as i64).rev().collect();
         Box::into_raw(Box::new(Self { buffer, device, memory, dims, minor_to_major })).cast()
+    }
+}
+
+type SendCallback =
+    Option<unsafe extern "C" fn(*mut PJRT_Chunk, *mut PJRT_CallbackError, usize, bool, *mut c_void) -> *mut PJRT_Error>;
+type RecvCallback = Option<unsafe extern "C" fn(*mut PJRT_CopyToDeviceStream, *mut c_void)>;
+
+/// What a program run through the C API sends to the host and receives from there: the caller's callbacks of one
+/// device, by channel, each with what it is called with. The caller keeps them until the execute it gave them to
+/// returns, and a run's transfers are over before that.
+struct Callbacks {
+    sends: Vec<(i64, *mut c_void, SendCallback)>,
+    recvs: Vec<(i64, *mut c_void, RecvCallback)>,
+}
+
+// SAFETY: the caller hands its callbacks over for the execute, which calls them from the thread that runs it.
+unsafe impl Send for Callbacks {}
+// SAFETY: as above; nothing here changes after it is made.
+unsafe impl Sync for Callbacks {}
+
+impl Transfers for Callbacks {
+    fn send(&self, channel: i64, bytes: &[u8]) -> Result<(), Error> {
+        let found = self.sends.iter().find(|(own, ..)| *own == channel);
+        let none = || Error::invalid(format!("no callback takes what is sent on channel {channel}"));
+        let (_, user, call) = found.ok_or_else(none)?;
+        let call = call.ok_or_else(|| Error::invalid(format!("the callback of channel {channel} is null")))?;
+        // The callback takes the chunk over, and lets go of its bytes through `drop_chunk`.
+        let data = Box::into_raw(Box::<[u8]>::from(bytes));
+        let mut chunk = PJRT_Chunk {
+            data: data.cast(),
+            size: bytes.len(),
+            deleter: Some(drop_chunk),
+            deleter_arg: ptr::without_provenance_mut(bytes.len()),
+        };
+        let mut error: PJRT_CallbackError = Some(callback_error);
+        // SAFETY: the caller's callback, which it keeps until the execute returns.
+        taken(unsafe { call(&raw mut chunk, &raw mut error, bytes.len(), true, *user) })
+    }
+
+    fn receive(&self, channel: i64, into: &mut [u8]) -> Result<(), Error> {
+        let found = self.recvs.iter().find(|(own, ..)| *own == channel);
+        let none = || Error::invalid(format!("no callback gives what is received on channel {channel}"));
+        let (_, user, call) = found.ok_or_else(none)?;
+        let call = call.ok_or_else(|| Error::invalid(format!("the callback of channel {channel} is null")))?;
+        let held = Mutex::new((Vec::new(), false));
+        let stream = Arc::new(Received { total: into.len(), held, changed: Condvar::new() });
+        // The callback takes the stream over, and lets go of it through `stream_destroy`.
+        let handle = Box::into_raw(Box::new(Arc::clone(&stream)));
+        // SAFETY: as above.
+        unsafe { call(handle.cast(), *user) };
+        stream.wait_into(into)
+    }
+}
+
+/// Each device's list of the callbacks `lists` has, of `each` each.
+///
+/// # Safety
+/// `lists` is null or holds `count` lists of `each`, where `each` is not zero.
+unsafe fn per_device<'a, T>(lists: Option<*mut *mut T>, (count, each): (usize, usize)) -> Result<Vec<&'a [T]>, Error> {
+    match (lists, each) {
+        (_, 0) => Ok(vec![&[][..]; count]),
+        (Some(lists), _) => {
+            // SAFETY: the caller's promise.
+            let lists = unsafe { elements(lists, count) }?;
+            // SAFETY: as above.
+            lists.iter().map(|list| unsafe { elements(*list, each) }).collect()
+        }
+        (None, _) => Err(Error::invalid("callbacks are counted that are not given")),
+    }
+}
+
+/// Lets go of the bytes of a chunk of `length` that a send gave its callback.
+unsafe extern "C" fn drop_chunk(data: *mut c_void, length: *mut c_void) {
+    // SAFETY: `Callbacks::send` made them so, of that length, and the callback lets go of them once.
+    drop(unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(data.cast::<u8>(), length.addr())) });
+}
+
+/// The error a callback says it met, as it makes one.
+unsafe extern "C" fn callback_error(code_of: PJRT_Error_Code, message: *const c_char, size: usize) -> *mut PJRT_Error {
+    // SAFETY: the callback gives a message of `size` bytes.
+    let message = unsafe { text(message, size) }.unwrap_or_default();
+    let code = code(code_of).unwrap_or(Code::Unknown);
+    give_error(Error { code, message })
+}
+
+/// What a callback returned: nothing, or an error it made through `callback_error`, taken back.
+fn taken(error: *mut PJRT_Error) -> Result<(), Error> {
+    if error.is_null() {
+        return Ok(());
+    }
+    // SAFETY: the callback made it through `callback_error`, and gives it up by returning it.
+    Err(unsafe { Box::from_raw(error.cast::<ErrorHandle>()) }.error)
+}
+
+/// What a receive takes from the host through a stream (`PJRT_CopyToDeviceStream`): the bytes so far, and whether the
+/// callback that had the stream let go of it.
+struct Received {
+    total: usize,
+    held: Mutex<(Vec<u8>, bool)>,
+    changed: Condvar,
+}
+
+impl Received {
+    fn held(&self) -> std::sync::MutexGuard<'_, (Vec<u8>, bool)> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn current(&self) -> usize {
+        self.held().0.len()
+    }
+
+    fn add(&self, bytes: &[u8]) -> Result<(), Error> {
+        let mut held = self.held();
+        if held.0.len() + bytes.len() > self.total {
+            let (had, total) = (held.0.len(), self.total);
+            let more = bytes.len();
+            return Err(Error::invalid(format!("{more} bytes more than the {total} a receive takes, after {had}")));
+        }
+        held.0.extend_from_slice(bytes);
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    fn let_go(&self) {
+        self.held().1 = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits for all of its bytes, which it puts in `into`, or for the callback to let go of it without them.
+    fn wait_into(&self, into: &mut [u8]) -> Result<(), Error> {
+        let mut held = self.held();
+        while held.0.len() < self.total && !held.1 {
+            held = self.changed.wait(held).unwrap_or_else(PoisonError::into_inner);
+        }
+        if held.0.len() < self.total {
+            let (had, total) = (held.0.len(), self.total);
+            let message = format!("the host let go of a receive of {total} bytes after {had}");
+            return Err(Error { code: Code::Aborted, message });
+        }
+        into.copy_from_slice(&held.0);
+        Ok(())
     }
 }
 
@@ -1059,10 +1200,18 @@ functions! {
                 field(options, offset_of!(PJRT_ExecuteOptions, $name), |options| &options.$name)
             };
         }
-        if option!(num_send_ops).unwrap_or(0) != 0 || option!(num_recv_ops).unwrap_or(0) != 0 {
-            return Err(Error::unimplemented("programs that send to or receive from the host"));
-        }
         let count = loaded.devices.len();
+        let (sends, recvs) = (option!(num_send_ops).unwrap_or(0), option!(num_recv_ops).unwrap_or(0));
+        let mut transfers: Vec<Arc<dyn Transfers>> = Vec::new();
+        if sends > 0 || recvs > 0 {
+            let own_sends = per_device(option!(send_callbacks), (count, sends))?;
+            let own_recvs = per_device(option!(recv_callbacks), (count, recvs))?;
+            for (sends, recvs) in own_sends.into_iter().zip(own_recvs) {
+                let sends = sends.iter().map(|info| (info.channel_id, info.user_arg, info.send_callback)).collect();
+                let recvs = recvs.iter().map(|info| (info.channel_id, info.user_arg, info.recv_callback)).collect();
+                transfers.push(Arc::new(Callbacks { sends, recvs }));
+            }
+        }
         if (*args).num_devices != count {
             return Err(Error::invalid(format!("a program for {count} devices is run on {}", (*args).num_devices)));
         }
@@ -1085,7 +1234,7 @@ functions! {
             lists.iter().try_for_each(|list| present(*list))?;
         }
         let places = loaded.devices.iter().copied().zip(loaded.memories.iter().copied());
-        for (nth, ((results, done), place)) in loaded.executable.execute(&buffers, keep)?.into_iter().zip(places).enumerate() {
+        for (nth, ((results, done), place)) in loaded.executable.execute(&buffers, keep, &transfers)?.into_iter().zip(places).enumerate() {
             for (result, buffer) in results.into_iter().enumerate() {
                 lists[nth].add(result).write(BufferHandle::give(buffer, place));
             }
@@ -1093,6 +1242,44 @@ functions! {
                 (*args).device_complete_events.add(nth).write(give_event(done));
             }
         }
+    }
+
+    // --- streams to a device ---------------------------------------------------------------------
+
+    fn stream_destroy(args: PJRT_CopyToDeviceStream_Destroy_Args) {
+        let stream = (*args).stream.cast::<Arc<Received>>();
+        if !stream.is_null() {
+            let stream = Box::from_raw(stream);
+            stream.let_go();
+        }
+    }
+
+    fn stream_add_chunk(args: PJRT_CopyToDeviceStream_AddChunk_Args) {
+        let stream: &Arc<Received> = behind((*args).stream)?;
+        present((*args).chunk)?;
+        let PJRT_Chunk { data, size, deleter, deleter_arg } = (*args).chunk.read();
+        let bytes = if size == 0 { &[][..] } else { slice::from_raw_parts(data.cast::<u8>(), size) };
+        let added = stream.add(bytes);
+        // The chunk is the stream's now, whatever comes of it.
+        if let Some(deleter) = deleter {
+            deleter(data, deleter_arg);
+        }
+        added?;
+        (*args).transfer_complete = give_event(Event::over(Ok(())));
+    }
+
+    fn stream_total_bytes(args: PJRT_CopyToDeviceStream_Bytes_Args) {
+        (*args).bytes = behind::<_, Arc<Received>>((*args).stream)?.total as i64;
+    }
+
+    fn stream_granule_size(args: PJRT_CopyToDeviceStream_Bytes_Args) {
+        // A chunk may be of any number of bytes.
+        behind::<_, Arc<Received>>((*args).stream)?;
+        (*args).bytes = 1;
+    }
+
+    fn stream_current_bytes(args: PJRT_CopyToDeviceStream_Bytes_Args) {
+        (*args).bytes = behind::<_, Arc<Received>>((*args).stream)?.current() as i64;
     }
 
     fn executable_destroy(args: PJRT_Executable_Destroy_Args) {
@@ -1643,11 +1830,11 @@ pub const fn api<P: Plugin>() -> Api {
         Buffer_IncreaseExternalReferenceCount: Some(unsupported),
         Buffer_DecreaseExternalReferenceCount: Some(unsupported),
         Buffer_OpaqueDeviceMemoryDataPointer: Some(unsupported),
-        CopyToDeviceStream_Destroy: Some(unsupported),
-        CopyToDeviceStream_AddChunk: Some(unsupported),
-        CopyToDeviceStream_TotalBytes: Some(unsupported),
-        CopyToDeviceStream_GranuleSize: Some(unsupported),
-        CopyToDeviceStream_CurrentBytes: Some(unsupported),
+        CopyToDeviceStream_Destroy: Some(stream_destroy),
+        CopyToDeviceStream_AddChunk: Some(stream_add_chunk),
+        CopyToDeviceStream_TotalBytes: Some(stream_total_bytes),
+        CopyToDeviceStream_GranuleSize: Some(stream_granule_size),
+        CopyToDeviceStream_CurrentBytes: Some(stream_current_bytes),
         TopologyDescription_Create: Some(unsupported),
         TopologyDescription_Destroy: Some(unsupported),
         TopologyDescription_PlatformName: Some(topology_name),

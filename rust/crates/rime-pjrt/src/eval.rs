@@ -292,6 +292,14 @@ pub(crate) fn compute(
     if matches!(op, Op::Same | Op::Constrain(_)) {
         return Ok(ins.iter().map(|bytes| bytes.to_vec()).collect());
     }
+    // A token holds nothing.
+    if matches!(op, Op::After) {
+        return Ok(vec![Vec::new(); to.len()]);
+    }
+    if let Op::Send { channel } | Op::Recv { channel } = op {
+        let why = format!("a transfer on channel {channel} inside a loop, branch or call that the host computes as it is");
+        return Err(Error::unimplemented(why));
+    }
     if let Op::Reduce { dims, body } = op {
         return reduce(program, (dims, *body), of, ins, to);
     }

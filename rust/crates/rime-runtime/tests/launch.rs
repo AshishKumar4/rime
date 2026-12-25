@@ -20,7 +20,7 @@ use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::tma::{decode_buffer_contracts, encode_buffer_contracts};
 use rime_runtime::{
-    BufferDType, Gpu, Graph, Kernel, Launch, RuntimeError, Scalar, Step, Stream, Tensor, Value,
+    BufferDType, Gpu, Graph, Host, Kernel, Launch, RuntimeError, Scalar, Step, Stream, Tensor, Value,
 };
 
 const TARGET: TargetSm = TargetSm::Sm103a;
@@ -416,6 +416,53 @@ fn copies_to_the_host_go_on_the_stream_and_wait_for_nothing() {
     let want: Vec<u8> = values[2..6].iter().flat_map(|value| value.to_le_bytes()).collect();
     assert_eq!(bytes, want);
     assert!(staging.copy_from(&mut stream, &copy, 60, 8).is_err());
+    driver.assert_no_misuse();
+}
+
+/// What a test's host was sent, by channel, and what it gives back.
+struct Recorder {
+    sent: Mutex<Vec<(i64, Vec<u8>)>>,
+    gives: Vec<u8>,
+}
+
+impl Host for Recorder {
+    fn send(&self, channel: i64, bytes: &[u8]) -> Result<(), String> {
+        self.sent.lock().unwrap_or_else(PoisonError::into_inner).push((channel, bytes.to_vec()));
+        Ok(())
+    }
+
+    fn receive(&self, _: i64, into: &mut [u8]) -> Result<(), String> {
+        into.copy_from_slice(&self.gives[..into.len()]);
+        Ok(())
+    }
+}
+
+/// A step sends to the host and receives from it where it says, each once all before it is done, and in a loop at every
+/// turn; one that has no host for that says so.
+#[test]
+fn transfers_call_the_host_where_the_step_has_them() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut stream = gpu.stream().unwrap();
+    let mut step = Step::new();
+    let given = step.argument(BufferDType::F32, &[4]).unwrap();
+    let got = step.argument(BufferDType::F32, &[4]).unwrap();
+    step.transfer(1, Some(given), true).unwrap();
+    step.repeat(2, |step| step.transfer(2, Some(given), true)).unwrap();
+    step.transfer(3, Some(got), false).unwrap();
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    let (values, back) = ([1f32, 2.0, 3.0, 4.0], [5f32, 6.0, 7.0, 8.0]);
+    let a = gpu.from_host(&mut stream, BufferDType::F32, &[4], &values).unwrap();
+    let b = gpu.uninitialized(&mut stream, BufferDType::F32, &[4]).unwrap();
+    let bytes = |of: &[f32]| -> Vec<u8> { of.iter().flat_map(|value| value.to_le_bytes()).collect() };
+    let host = Recorder { sent: Mutex::new(Vec::new()), gives: bytes(&back) };
+    stream.synchronize().unwrap();
+    stream.replay_with(&mut graph, &[&a, &b], Some(&host)).unwrap();
+    let sent = host.sent.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert_eq!(sent, [(1, bytes(&values)), (2, bytes(&values)), (2, bytes(&values))]);
+    assert_eq!(b.to_host::<f32>(&mut stream).unwrap(), back);
+    let refused = stream.replay_with(&mut graph, &[&a, &b], None);
+    assert!(matches!(refused, Err(RuntimeError::Transfer { channel: 1, .. })), "{refused:?}");
     driver.assert_no_misuse();
 }
 
@@ -977,9 +1024,9 @@ fn a_step_runs_on_other_arguments_each_time() {
     // The second replay changes the graph while the first has yet to run.
     driver.hold(handle);
     let [y, kept] = &first;
-    held.replay_with(&mut graph, &[&a, &b, y, kept]).unwrap();
+    held.replay_with(&mut graph, &[&a, &b, y, kept], None).unwrap();
     let [y, kept] = &second;
-    held.replay_with(&mut graph, &[&b, &a, y, kept]).unwrap();
+    held.replay_with(&mut graph, &[&b, &a, y, kept], None).unwrap();
     assert_eq!(driver.position("launch "), None);
     driver.finish(handle);
     held.synchronize().unwrap();
@@ -1012,12 +1059,12 @@ fn a_step_runs_on_other_arguments_each_time() {
         lines.filter(|line| line.starts_with("set-node ")).count()
     };
     assert_eq!(changed(&mut driver), 3);
-    held.replay_with(&mut graph, &[&b, &a, y, kept]).unwrap();
+    held.replay_with(&mut graph, &[&b, &a, y, kept], None).unwrap();
     assert_eq!(changed(&mut driver), 3);
     // Only those that use what moved: the copy into another tensor kept.
     let moved = gpu.from_host(&mut stream, BufferDType::F32, &[128, 128], &ones).unwrap();
     stream.synchronize().unwrap();
-    held.replay_with(&mut graph, &[&b, &a, y, &moved]).unwrap();
+    held.replay_with(&mut graph, &[&b, &a, y, &moved], None).unwrap();
     assert_eq!(changed(&mut driver), 4);
     held.synchronize().unwrap();
     driver.assert_no_misuse();
@@ -1054,7 +1101,7 @@ fn loops_run_on_other_arguments_each_time() {
     let mut runs = Vec::new();
     for value in [1.0, 2.0, 3.0] {
         let (from, to) = (floats(&mut stream, value), floats(&mut stream, 0.0));
-        stream.replay_with(&mut graph, &[&from, &to]).unwrap();
+        stream.replay_with(&mut graph, &[&from, &to], None).unwrap();
         runs.push((value, from, to));
     }
     for (value, from, to) in &runs {
@@ -1072,7 +1119,7 @@ fn loops_run_on_other_arguments_each_time() {
 
     // What a loop in a loop writes is written by the step.
     let (_, from, _) = &runs[0];
-    let refused = stream.replay_with(&mut graph, &[from, from]);
+    let refused = stream.replay_with(&mut graph, &[from, from], None);
     assert!(matches!(refused, Err(RuntimeError::Buffers(_))));
     driver.assert_no_misuse();
 }
@@ -1102,28 +1149,28 @@ fn a_replay_refuses_arguments_that_do_not_fit() {
             })
         ));
         assert!(matches!(
-            stream.replay_with(&mut graph, &[&a, &y, &y, &kept]),
+            stream.replay_with(&mut graph, &[&a, &y, &y, &kept], None),
             Err(RuntimeError::Argument { index: 1, .. })
         ));
         assert!(matches!(
-            stream.replay_with(&mut graph, &[&a, &b, &y, &y]),
+            stream.replay_with(&mut graph, &[&a, &b, &y, &y], None),
             Err(RuntimeError::Buffers(_))
         ));
         // Two that are only read may be one.
         stream
-            .replay_with(&mut graph, &[&a, &a, &y, &kept])
+            .replay_with(&mut graph, &[&a, &a, &y, &kept], None)
             .unwrap();
         stream.synchronize().unwrap();
     }
 
     // Where CUDA refuses to change a node, the next replay changes them all.
     driver.refuse_launches(true);
-    let refused = stream.replay_with(&mut graph, &[&a, &b, &y, &other]);
+    let refused = stream.replay_with(&mut graph, &[&a, &b, &y, &other], None);
     assert_driver_error(refused, sys::cudaError_enum_CUDA_ERROR_LAUNCH_FAILED);
     driver.refuse_launches(false);
     other.write(&mut stream, &[1.0f32; 128 * 128]).unwrap();
     stream
-        .replay_with(&mut graph, &[&a, &b, &y, &other])
+        .replay_with(&mut graph, &[&a, &b, &y, &other], None)
         .unwrap();
     assert_eq!(
         other.to_host::<f32>(&mut stream).unwrap(),
@@ -1149,7 +1196,7 @@ fn a_replay_holds_its_arguments() {
     stream.synchronize().unwrap();
 
     driver.hold(handle);
-    held.replay_with(&mut graph, &[&from, &to]).unwrap();
+    held.replay_with(&mut graph, &[&from, &to], None).unwrap();
     // Another stream may read what it reads, but neither write that nor touch what it writes.
     assert_eq!(from.to_host::<f32>(&mut stream).unwrap(), [1.0; 4]);
     let not_ready = sys::cudaError_enum_CUDA_ERROR_NOT_READY;
@@ -1179,7 +1226,7 @@ fn arguments_and_views_are_refused_where_they_cannot_be() {
     let one = gpu
         .from_host(&mut stream, BufferDType::U32, &[1], &[1u32])
         .unwrap();
-    stream.replay_with(&mut graph, &[&one]).unwrap();
+    stream.replay_with(&mut graph, &[&one], None).unwrap();
     assert_eq!(one.to_host::<u32>(&mut stream).unwrap(), [0]);
 
     // A view is the same memory in another shape, for a copy of that shape or a kernel.

@@ -108,6 +108,18 @@ pub struct Run {
     pub outputs: Vec<Arc<dyn Memory>>,
     /// Arguments may still be computed: they are there when all of these are over.
     pub after: Vec<Event>,
+    /// What the program's transfers go to, where it has any.
+    pub transfers: Option<Arc<dyn Transfers>>,
+}
+
+/// What a program on one device sends to the host and receives from there, by channel
+/// ([`Action::Transfer`](crate::compile::Action::Transfer)): each call when all before it is done, and what comes after
+/// once it has returned.
+pub trait Transfers: Send + Sync {
+    /// Takes what the program sends on `channel`.
+    fn send(&self, channel: i64, bytes: &[u8]) -> Result<(), Error>;
+    /// Fills `into` with what the program receives on `channel`.
+    fn receive(&self, channel: i64, into: &mut [u8]) -> Result<(), Error>;
 }
 
 /// A program on its devices.
@@ -439,10 +451,19 @@ impl Executable {
 
     /// Runs it on `args`, those of each device one after the other. An argument whose memory a result takes over is gone
     /// after that, unless its place is in `keep`. Each device's results, and when they are there.
-    pub fn execute(&self, args: &[&Buffer], keep: &[i64]) -> Result<Vec<(Vec<Buffer>, Event)>, Error> {
+    pub fn execute(
+        &self,
+        args: &[&Buffer],
+        keep: &[i64],
+        transfers: &[Arc<dyn Transfers>],
+    ) -> Result<Vec<(Vec<Buffer>, Event)>, Error> {
         let loaded = lock(&self.loaded).clone();
         let loaded = loaded.ok_or_else(|| Error::precondition("the program was deleted"))?;
         let Compiled { tensors, inputs, aliases, results: shapes, .. } = &*self.compiled;
+        if !transfers.is_empty() && transfers.len() != self.devices.len() {
+            let (given, devices) = (transfers.len(), self.devices.len());
+            return Err(Error::invalid(format!("transfers of {given} devices are given to a program on {devices}")));
+        }
         if args.len() != inputs.len() * self.devices.len() {
             let (given, taken, devices) = (args.len(), inputs.len(), self.devices.len());
             let why = format!("{given} arguments are given to a program that takes {taken} on each of {devices} devices");
@@ -520,7 +541,8 @@ impl Executable {
                 outputs.push(over.map_or_else(|| self.backend.allocate(*device, *space, shape.bytes()), Ok)?);
             }
             let after = ready[own].iter().filter(|event| event.outcome().is_none_or(|over| over.is_err()));
-            runs.push(Run { inputs, outputs, after: after.cloned().collect() });
+            let transfers = transfers.get(nth).cloned();
+            runs.push(Run { inputs, outputs, after: after.cloned().collect(), transfers });
         }
         let outputs: Vec<Vec<Arc<dyn Memory>>> = runs.iter().map(|run| run.outputs.clone()).collect();
         // Whatever comes of the run, there is no telling what they hold after it.
@@ -598,7 +620,7 @@ mod tests {
 
     /// The results of a program for one device, once they are there.
     fn run(program: &Executable, args: &[&Buffer], keep: &[i64]) -> Result<Vec<Buffer>, Error> {
-        let (results, done) = program.execute(args, keep)?.remove(0);
+        let (results, done) = program.execute(args, keep, &[])?.remove(0);
         done.wait().map(|()| results)
     }
 
@@ -851,11 +873,63 @@ mod tests {
         let bytes: Vec<u8> = [1.0f32, 2.0, 3.0].iter().flat_map(|val| val.to_le_bytes()).collect();
         let shape = Shape { element: Element::F32, dims: vec![3] };
         let given = client.buffer(0, Space::PinnedHost, shape, &bytes).expect("a buffer");
-        let (results, end) = program.execute(&[&given], &[]).expect("a run").remove(0);
+        let (results, end) = program.execute(&[&given], &[], &[]).expect("a run").remove(0);
         end.wait().expect("results");
         assert_eq!((results[0].space(), numbers(&results[0])), (Space::PinnedHost, vec![2.0, 4.0, 6.0]));
         let back = results[0].copy_to(0, Space::Device).expect("a copy");
         assert_eq!((back.space(), numbers(&back)), (Space::Device, vec![2.0, 4.0, 6.0]));
+    }
+
+    /// What a test's host was sent, by channel, and gives back on each channel it is asked for.
+    #[derive(Default)]
+    struct Recorder {
+        sent: Mutex<Vec<(i64, Vec<f32>)>>,
+    }
+
+    impl Transfers for Recorder {
+        fn send(&self, channel: i64, bytes: &[u8]) -> Result<(), Error> {
+            let values = bytes.chunks_exact(4).map(|word| f32::from_le_bytes(word.try_into().expect("a word")));
+            lock(&self.sent).push((channel, values.collect()));
+            Ok(())
+        }
+
+        fn receive(&self, channel: i64, into: &mut [u8]) -> Result<(), Error> {
+            let given: Vec<u8> = (0..into.len() / 4).flat_map(|nth| (channel as f32 * 10.0 + nth as f32).to_le_bytes()).collect();
+            into.copy_from_slice(&given);
+            Ok(())
+        }
+    }
+
+    /// A program that hands a tensor to the host and takes one back, in order, as JAX does for a callback on a TPU,
+    /// calls what it runs with for each, and computes on with what the host gave; one run without that is refused.
+    #[test]
+    fn a_program_sends_to_the_host_and_receives_from_it_in_order() {
+        let client = client();
+        let (row, token) = ("tensor<2xf32>", "!stablehlo.token");
+        let handle = |id: u32, kind: u32| format!("channel_handle = #stablehlo.channel_handle<handle = {id}, type = {kind}>");
+        let module = format!(
+            "\"builtin.module\"() ({{
+               \"func.func\"() <{{sym_name = \"main\", function_type = ({row}) -> {row}}}> ({{
+                 ^bb0(%x: {row}):
+                 %t0 = \"stablehlo.create_token\"() : () -> {token}
+                 %t1 = \"stablehlo.send\"(%x, %t0) <{{{}, is_host_transfer = true}}> : ({row}, {token}) -> {token}
+                 %y:2 = \"stablehlo.recv\"(%t1) <{{{}, is_host_transfer = true}}> : ({token}) -> ({row}, {token})
+                 %z = \"stablehlo.add\"(%x, %y#0) : ({row}, {row}) -> {row}
+                 \"func.return\"(%z) : ({row}) -> ()
+               }}) : () -> ()
+             }}) : () -> ()",
+            handle(1, 2),
+            handle(2, 3),
+        );
+        let program = client.compile(module.as_bytes(), &[]).expect("a program");
+        let host = Arc::new(Recorder::default());
+        let given = floats(&client, &[2], &[1.0, 2.0]);
+        let transfers: [Arc<dyn Transfers>; 1] = [host.clone()];
+        let (results, end) = program.execute(&[&given], &[], &transfers).expect("a run").remove(0);
+        end.wait().expect("results");
+        assert_eq!(numbers(&results[0]), [21.0, 23.0]);
+        assert_eq!(*lock(&host.sent), [(1, vec![1.0, 2.0])]);
+        assert!(run(&program, &[&given], &[]).is_err());
     }
 
     #[test]
@@ -869,18 +943,18 @@ mod tests {
         assert_eq!(refused("sharded").code, crate::Code::InvalidArgument);
         let program = compiled(&client, "add_one");
         let good = floats(&client, &[3], &[0.0; 3]);
-        assert!(program.execute(&[], &[]).is_err());
-        assert!(program.execute(&[&floats(&client, &[4], &[0.0; 4])], &[]).is_err());
+        assert!(program.execute(&[], &[], &[]).is_err());
+        assert!(program.execute(&[&floats(&client, &[4], &[0.0; 4])], &[], &[]).is_err());
         let elsewhere = good.copy_to(client.devices()[1], Space::Device).expect("a copy");
-        assert!(program.execute(&[&elsewhere], &[]).is_err());
+        assert!(program.execute(&[&elsewhere], &[], &[]).is_err());
         let apart = good.copy_to(good.device(), good.space()).expect("a copy in its own memory");
         let other = self::client();
-        assert!(program.execute(&[&floats(&other, &[3], &[0.0; 3])], &[]).is_err());
+        assert!(program.execute(&[&floats(&other, &[3], &[0.0; 3])], &[], &[]).is_err());
         good.delete();
         assert_eq!(numbers(&apart), [0.0; 3]);
-        assert_eq!(program.execute(&[&good], &[]).err().expect("an error").code, crate::Code::FailedPrecondition);
+        assert_eq!(program.execute(&[&good], &[], &[]).err().expect("an error").code, crate::Code::FailedPrecondition);
         program.delete();
-        assert!(program.execute(&[&elsewhere], &[]).is_err());
+        assert!(program.execute(&[&elsewhere], &[], &[]).is_err());
     }
 
     #[test]

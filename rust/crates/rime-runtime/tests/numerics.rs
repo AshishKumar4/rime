@@ -305,7 +305,7 @@ fn a_matrix_product_is_exact_launched_and_replayed() {
                 .from_host(&mut stream, BufferDType::Bf16, &[m, k], &bf16(left))
                 .unwrap();
             let y = gpu.zeros(&mut stream, BufferDType::F32, &[m, n]).unwrap();
-            stream.replay_with(&mut graph, &[&a, &b, &y]).unwrap();
+            stream.replay_with(&mut graph, &[&a, &b, &y], None).unwrap();
             made.push((left, y));
         }
         for (left, y) in made {
@@ -441,7 +441,7 @@ fn a_loop_in_a_graph_takes_the_right_number_of_turns() {
                 gpu.from_host(&mut stream, BufferDType::F32, &[2, 64], values)
                     .unwrap()
             });
-            stream.replay_with(&mut graph, &tensors.each_ref()).unwrap();
+            stream.replay_with(&mut graph, &tensors.each_ref(), None).unwrap();
             runs.push((from(5), tensors));
         }
         // No run touches what another was given.
@@ -547,7 +547,7 @@ fn a_run_keeps_its_arguments_while_the_next_is_given_others() {
     for tensor in &given {
         // The first builds the graph.
         let start = Instant::now();
-        stream.replay_with(&mut trial, &[tensor]).unwrap();
+        stream.replay_with(&mut trial, &[tensor], None).unwrap();
         stream.synchronize().unwrap();
         taken = start.elapsed();
     }
@@ -557,7 +557,7 @@ fn a_run_keeps_its_arguments_while_the_next_is_given_others() {
         let mut graph = compile(&mut stream, outer, turns / outer);
         let starts = [0.0, 1000.0, 2000.0];
         let given = counts(&mut stream, &starts);
-        let mut replay = |tensor: &Tensor| stream.replay_with(&mut graph, &[tensor]).unwrap();
+        let mut replay = |tensor: &Tensor| stream.replay_with(&mut graph, &[tensor], None).unwrap();
         replay(&given[0]);
         replay(&given[1]);
         // It is no test unless the first run was under way while the second changed the graph.

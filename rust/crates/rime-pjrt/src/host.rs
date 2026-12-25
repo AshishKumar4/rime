@@ -109,7 +109,7 @@ enum Place<'a> {
 
 impl HostProgram {
     /// Runs it to its end on the device that `peers` says.
-    fn run_one(&self, Run { inputs, outputs, after }: Run, peers: &dyn Peers) -> Result<(), Error> {
+    fn run_one(&self, Run { inputs, outputs, after, transfers }: Run, peers: &dyn Peers) -> Result<(), Error> {
         after.iter().try_for_each(Event::wait)?;
         let constants = &self.constants[peers.own() as usize];
         let Compiled { program, steps, graph, plan, tensors, .. } = &*self.compiled;
@@ -146,10 +146,24 @@ impl HostProgram {
                 }
                 ins.push(Rc::new(bytes));
             }
+            let made = |tensor: &usize| Rc::new(vec![0; tensors[*tensor].shape.bytes()]);
             let results: Vec<Bytes> = match &step.action {
                 Action::Define(node) => eval::node(program, node, ins, peers)?,
                 Action::Copy => ins,
-                Action::Launch(_) | Action::Zero | Action::Exchange(..) | Action::Loop { .. } => {
+                Action::Zero => step.writes.iter().map(made).collect(),
+                &Action::Transfer { channel, to_host } => {
+                    let transfers = transfers.as_ref().ok_or_else(|| {
+                        Error::invalid(format!("a program that transfers on channel {channel} is run with no transfers"))
+                    })?;
+                    let mut results: Vec<Bytes> = step.writes.iter().map(made).collect();
+                    match (to_host, ins.first(), results.first_mut()) {
+                        (true, Some(sent), _) => transfers.send(channel, sent)?,
+                        (false, _, Some(got)) => transfers.receive(channel, Rc::make_mut(got))?,
+                        _ => return Err(Error::internal("a transfer has nothing to send or receive")),
+                    }
+                    results
+                }
+                Action::Launch(_) | Action::Exchange(..) | Action::Loop { .. } => {
                     return Err(Error::internal("the host was given a program for a device"));
                 }
             };

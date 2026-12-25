@@ -484,6 +484,9 @@ impl Fuser<'_> {
                 | Op::Exchange(_)
                 | Op::Manual { .. }
                 | Op::PartitionId
+                | Op::After
+                | Op::Send { .. }
+                | Op::Recv { .. }
                 // Others stand for these here (`composed::for_kernels`).
                 | Op::Order(_)
                 | Op::Sort { .. }
