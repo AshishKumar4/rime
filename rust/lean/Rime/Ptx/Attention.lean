@@ -2603,13 +2603,13 @@ private theorem delta_of_output_spec (is_bwd : Bool) (makes : codegen.attention.
   rcases makes with ⟨_, q, d⟩
   cases is_bwd <;> cases q <;> cases d <;> simp
 
-/-- A delta call of either form takes the 16-bit passes, none of 8 bits (`makes_take`). -/
+/-- A delta call of either form takes 16-bit operands or fp32's, none of 8 bits (`makes_take`, `deltas_take`). -/
 @[step]
 private theorem makes_take_spec (is_bwd : Bool) (makes : codegen.attention.plan.BackwardMakes)
     (dtype : codegen.ir.MmaDType) :
     codegen.attention.plan.makes_take is_bwd makes dtype ⦃ b =>
       b = true → is_bwd = true → makes.query_grads = false → mmaElemBits dtype ≠ 8 ⦄ := by
-  unfold codegen.attention.plan.makes_take codegen.attention.plan.passes_take
+  unfold codegen.attention.plan.makes_take codegen.attention.plan.deltas_take
   rcases makes with ⟨_, q, _⟩
   cases is_bwd <;> cases q <;> cases dtype <;> simp [codegen.ir.MmaDType.element_bits, mmaElemBits]
 

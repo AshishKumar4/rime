@@ -29,7 +29,8 @@ pub use decode::{
     emit_flash_decode_split_kv_ptx, emit_flash_decode_split_kv_ptx_with_facts,
 };
 pub use plan::{
-    AttentionLaunchPlan, BackwardMakes, GRADIENTS_MADE, checked_tile_cols, grad_dtype, output_delta_resources, passes_take,
+    AttentionLaunchPlan, BackwardMakes, GRADIENTS_MADE, checked_tile_cols, deltas_take, grad_dtype, output_delta_resources,
+    passes_take,
     AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind, CUDA_MAX_GRID_X,
     CUDA_MAX_GRID_YZ, PrefillResources, PrefillTileConfig, backward_columns, blackwell_prefill_consumers, owns_probability_tile, splits_key_tile,
     blackwell_prefill_lookahead, derive_attention_gqa_ratio,
@@ -713,10 +714,10 @@ pub fn plan_attention_with_facts(
         || surface.deterministic && surface.bias_grads && surface.bias.is_some_and(Bias::grads_meet_across_ctas)
         // Rows the batch rows choose and a table of pages each say where a row's keys lie; a cache takes one.
         || surface.cache.is_some_and(|cache| cache.sources && cache.pages.is_some())
-        // The gate's, the query prologue's, the delta pass's and the pullback's loads and stores are of 16-bit elements, as
-        // a plan of a delta call has them (`plan::makes_take`).
-        || !passes_take(spec.dtype)
-            && (surface.gate.is_some() || surface.query_prologue.is_some() || surface.delta || surface.rope_pullback.is_some())
+        // The gate's, the query prologue's and the pullback's loads and stores are of 16-bit elements; a delta call's of
+        // 16-bit elements or fp32 words, as a plan of a delta call has them (`plan::makes_take`).
+        || !passes_take(spec.dtype) && (surface.gate.is_some() || surface.query_prologue.is_some() || surface.rope_pullback.is_some())
+        || surface.delta && !deltas_take(spec.dtype)
         // An output gradient in fp32 is a backward's beside 16-bit operands, whose products take its halves.
         || surface.split_grads && (forward || !passes_take(spec.dtype))
         // A cache of codes takes them into queries of 16 bits, block scales in whole blocks of 32 columns, and scales of no

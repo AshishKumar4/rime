@@ -1399,25 +1399,33 @@ ptxas: &Path, version: Version) -> Report {
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
             check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
             // An output gradient in fp32 beside BF16 operands (`split_grads`): the backward's products and a delta call's
-            // `D` take its two halves, on `mma.sync` with every family (`products_family`), as the planner tiles them.
-            if dtype == MmaDType::Bf16 && direction == AttentionDirection::BackwardDkvDq {
-                for (suffix, delta) in [("fp32_grad", false), ("fp32_grad_delta", true)] {
-                    let label = format!("{label}_{suffix}");
-                    let makes = if delta { BackwardMakes { key_grads: false, query_grads: false, delta_of_output: true } } else { GRADIENTS_MADE };
-                    let plan = derive_attention_plan(AttentionPlanRequest { split_grads: true, makes, ..request }, NvidiaTargetFacts::for_sm(sm).unwrap())
-                        .unwrap_or_else(|e| panic!("plan {label}: {e:?}"));
-                    let spec = AttentionCodegenSpec {
-                        symbol: format!("rime_{label}"),
-                        block_q: plan.block_q,
-                        block_kv: plan.block_kv,
-                        stages: plan.stages,
-                        swizzle: plan.swizzle,
-                        surface: AttentionSurface { split_grads: true, delta, dq_only: delta, ..spec.surface },
-                        ..spec.clone()
-                    };
-                    let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
-                    check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
-                }
+            // `D` take its two halves, on `mma.sync` with every family (`products_family`); and fp32 delta calls of either
+            // form. Each as the planner tiles it.
+            let deltas: &[(&str, bool, bool, bool)] = match (dtype, direction) {
+                (MmaDType::Bf16, AttentionDirection::BackwardDkvDq) => &[("fp32_grad", true, false, false), ("fp32_grad_delta", true, true, false)],
+                (MmaDType::Tf32, AttentionDirection::BackwardDkvDq) => &[("delta", false, true, false), ("delta_products", false, true, true)],
+                _ => &[],
+            };
+            for &(suffix, split_grads, delta, delta_products) in deltas {
+                let label = format!("{label}_{suffix}");
+                let makes = if delta {
+                    BackwardMakes { key_grads: false, query_grads: false, delta_of_output: !delta_products }
+                } else {
+                    GRADIENTS_MADE
+                };
+                let plan = derive_attention_plan(AttentionPlanRequest { split_grads, makes, ..request }, NvidiaTargetFacts::for_sm(sm).unwrap())
+                    .unwrap_or_else(|e| panic!("plan {label}: {e:?}"));
+                let spec = AttentionCodegenSpec {
+                    symbol: format!("rime_{label}"),
+                    block_q: plan.block_q,
+                    block_kv: plan.block_kv,
+                    stages: plan.stages,
+                    swizzle: plan.swizzle,
+                    surface: AttentionSurface { split_grads, delta, delta_products, dq_only: delta, ..spec.surface },
+                    ..spec.clone()
+                };
+                let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+                check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
             }
             // At the highest precision, fp32 operands' products of three of their TF32 parts.
             if dtype == MmaDType::Tf32 {

@@ -125,16 +125,22 @@ pub const fn delta_of_output(is_bwd: bool, makes: BackwardMakes) -> bool {
     is_bwd && !makes.query_grads && makes.delta_of_output
 }
 
-/// Whether a call's passes of 16-bit elements, the delta's, the gate's, the query prologue's and the rotations'
-/// pullback's loads and stores, take `dtype`: the 16-bit types.
+/// Whether a call's passes of 16-bit elements, the gate's, the query prologue's and the rotations' pullback's loads and
+/// stores, take `dtype`: the 16-bit types.
 pub const fn passes_take(dtype: MmaDType) -> bool {
     dtype.element_bits() == 16
 }
 
+/// Whether a delta call's loads and stores take `dtype`: the 16-bit types, and fp32 (as TF32), whose output gradient
+/// and output it reads as fp32 words.
+pub const fn deltas_take(dtype: MmaDType) -> bool {
+    dtype.element_bits() >= 16
+}
+
 /// Whether a backward of `dtype` makes what `makes` asks as its emission takes it: a delta call (no queries' gradient),
-/// of either form, only of the 16-bit passes (`passes_take`).
+/// of either form, of the types a delta takes (`deltas_take`).
 pub const fn makes_take(is_bwd: bool, makes: BackwardMakes, dtype: MmaDType) -> bool {
-    !is_bwd || makes.query_grads || passes_take(dtype)
+    !is_bwd || makes.query_grads || deltas_take(dtype)
 }
 
 /// Certified hardware launch plan for Stage 4 attention / decode / QSA kernels.

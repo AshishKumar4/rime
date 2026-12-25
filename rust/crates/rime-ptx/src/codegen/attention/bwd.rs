@@ -3731,7 +3731,7 @@ pub(super) fn build_attention_delta_kernel(
         // The tile of `dO` once, then this tile of `O` (each `wide` where it arrives in fp32): a row a thread, eight columns at
         // a time, zeros past the queries.
         for (what, rows, param, addr, first, wide, (words, swizzle)) in [
-            ("DO", bq, "ptr_do", "%r_do_addr", 0, spec.surface.split_grads, (grad, grad_swz)),
+            ("DO", bq, "ptr_do", "%r_do_addr", 0, grad == MmaDType::Tf32, (grad, grad_swz)),
             ("O", bkv, "ptr_d_row", "%r_o_addr", j * bkv, true, (spec.dtype, v_swz)),
         ] {
             if what == "DO" && j > 0 {
@@ -4141,7 +4141,7 @@ fn emit_delta_gate_chunk(body: &mut Vec<String>, spec: &AttentionCodegenSpec, ga
     if !gate.per_head {
         body.push(format!("@%p_in_q st.global.v4.b32 [%rd_dg_row + {}], {{%r_dg0, %r_dg1, %r_dg2, %r_dg3}};", c * 8 * elem));
     }
-    if spec.surface.split_grads {
+    if grad_tile(spec).0 == MmaDType::Tf32 {
         body.extend([
             format!("@%p_in_q st.global.v4.f32 [%rd_de_row + {}], {{%f_p0, %f_p1, %f_p2, %f_p3}};", c * 32),
             format!("@%p_in_q st.global.v4.f32 [%rd_de_row + {}], {{%f_p4, %f_p5, %f_p6, %f_p7}};", c * 32 + 16),
