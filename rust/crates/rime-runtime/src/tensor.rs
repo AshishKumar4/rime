@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use cuda_core::bytemuck::{AnyBitPattern, NoUninit, cast_slice};
-use cuda_core::{DeviceBuffer, DeviceCopy, RawDeviceBuffer, memcpy_htod_async, memset_d8_async};
+use cuda_core::{DeviceBuffer, DeviceCopy, IntoResult, RawDeviceBuffer, memcpy_htod_async, memset_d8_async, sys};
 use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 
 use crate::{RuntimeError, Stream};
@@ -80,6 +80,18 @@ impl Tensor {
         )
     }
 
+    /// Puts a copy of all of it into `into`, of exactly its size, on `stream` without waiting for it.
+    pub fn copy_into(&self, stream: &mut Stream, into: &Tensor) -> Result<(), RuntimeError> {
+        let bytes = self.storage.len_bytes();
+        check_bytes(into.contract, into.storage.len_bytes(), bytes)?;
+        let (from, to) = (self.storage.cu_deviceptr(), into.storage.cu_deviceptr());
+        let buffers = [(self.storage.clone(), false), (into.storage.clone(), true)];
+        stream.submit(self.storage.context(), &buffers, (), |raw| {
+            // SAFETY: both hold `bytes` bytes, and the submission holds them until the copy is done.
+            unsafe { sys::cuMemcpyDtoDAsync_v2(to, from, bytes, raw.cu_stream()) }.result()
+        })
+    }
+
     pub(crate) fn zero(&self, stream: &mut Stream) -> Result<(), RuntimeError> {
         let (address, bytes) = (self.storage.cu_deviceptr(), self.storage.len_bytes());
         stream.submit(
@@ -100,8 +112,8 @@ impl Tensor {
     ) -> Result<Vec<T>, RuntimeError> {
         check_host_type::<T>(self.contract.dtype)?;
         let elements = self.storage.len_bytes() / size_of::<T>();
-        // SAFETY: the storage holds `elements` of `T`. Its bytes are initialized: this crate writes
-        // memory before handing it out, and `from_storage` asks it of any other. Any are a valid `T`.
+        // SAFETY: the storage holds `elements` of `T`. Any bytes a device's memory holds are a valid `T`, written or
+        // not: the copy writes every one of the host's.
         let typed =
             unsafe { DeviceBuffer::<T>::from_storage_copy(self.storage.clone(), elements)? };
         stream.wait_with(|raw| typed.to_host_vec(raw))

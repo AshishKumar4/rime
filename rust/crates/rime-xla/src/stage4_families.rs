@@ -16,6 +16,7 @@ use rime_ptx::codegen::attention::{
     validate_prefill_tiles,
 };
 use rime_ptx::codegen::certify::EmitError;
+use rime_ptx::codegen::cost::cheapest_attention_request_with_admit;
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts, isa_family_for};
@@ -1574,9 +1575,9 @@ fn build_family_plan(
                     // `BH_q = BH_kv * gqa_ratio` as `batch = BH_kv`, `num_q_heads = gqa_ratio`, `num_kv_heads = 1`,
                     // so forward (`BH_q`) and backward (`BH_kv`) rows stay exact; `[B, S, H, D]` launches its batch
                     // rows on the grid's rows and its heads on the third axis, which takes them whole.
-                    let (plan_batch, plan_q_heads) = match surface.layout {
-                        AttentionLayout::Bhsd => (bh_kv, gqa_ratio),
-                        AttentionLayout::Bshd => (bh_q / heads, 1),
+                    let (plan_batch, plan_q_heads, grid_z) = match surface.layout {
+                        AttentionLayout::Bhsd => (bh_kv, gqa_ratio, (1, 1)),
+                        AttentionLayout::Bshd => (bh_q / heads, 1, (heads, heads / gqa_ratio)),
                     };
                     if surface.layout == AttentionLayout::Bshd && heads > CUDA_MAX_GRID_YZ {
                         return Ok(Err(format!("rime.attention {heads} heads exceed the grid's {CUDA_MAX_GRID_YZ}")));
@@ -1617,16 +1618,48 @@ fn build_family_plan(
                         requested_stages: req_stages,
                         requested_splits: 1,
                         keeps_probabilities: surface.keeps_probabilities(),
-                        staged_key_bytes: 0,
+                        staged_key_bytes: surface.staged_key_bytes(head_dim, value_dim),
                         values_in_key: surface.values_in_key,
                         makes,
                     };
-                    let derived = match derive_attention_plan(plan_req, facts) {
+                    let (_, derived) = match cheapest_attention_request_with_admit(
+                        plan_req,
+                        grid_z,
+                        &facts,
+                        |plan| {
+                            let spec = AttentionCodegenSpec {
+                                symbol: "rime_attn_admit".into(),
+                                target_sm,
+                                direction,
+                                dtype,
+                                block_q: plan.block_q,
+                                block_kv: plan.block_kv,
+                                head_dim,
+                                value_dim,
+                                stages: plan.stages,
+                                cluster_ctas,
+                                allow_nonportable_cluster,
+                                uses_cta_group_2,
+                                uses_pdl,
+                                mask,
+                                softcap,
+                                gqa_ratio,
+                                swizzle: req_swizzle.unwrap_or(plan.swizzle),
+                                surface,
+                                kv_splits: 1,
+                                packed_heads: 1,
+                            };
+                            plan_attention_with_facts(&spec, facts).map(|_| ())
+                        },
+                    ) {
                         Ok(p) => p,
-                        Err(err) => {
+                        Err(EmitError::Plan(err)) => {
                             return Ok(Err(format!(
                                 "Stage 4 prefill attention planner declined: {err:?}"
                             )));
+                        }
+                        Err(internal) => {
+                            return Err(emission_failure(COMPOSITE_ATTENTION, emit_reason(internal)));
                         }
                     };
                     (
@@ -2962,7 +2995,43 @@ mod tests {
         else {
             panic!("expected Attention plan");
         };
-        assert_eq!((block_q, block_kv, head_dim, stages, gqa_ratio, swizzle), (256, 64, 64, 3, 4, SwizzleMode::B128));
+        let b300_facts = device_facts(TargetSm::Sm103a, b300.smem_per_block_optin, b300.sm_count).unwrap();
+        let (_, expected_b300) = cheapest_attention_request_with_admit(
+            AttentionPlanRequest {
+                kind: AttentionScheduleKind::PrefillForward,
+                dtype: MmaDType::Bf16,
+                batch: 2,
+                seq_q: 256,
+                seq_kv: 256,
+                num_q_heads: 4,
+                num_kv_heads: 1,
+                head_dim: 64,
+                value_dim: 64,
+                page_size: 0,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                has_sinks: false,
+                has_doc_ids: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: 1,
+                keeps_probabilities: false,
+                staged_key_bytes: 0,
+                values_in_key: false,
+                makes: GRADIENTS_MADE,
+            },
+            (1, 1),
+            &b300_facts,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            (block_q, block_kv, head_dim, stages, gqa_ratio, swizzle),
+            (expected_b300.block_q, expected_b300.block_kv, 64, expected_b300.stages, 4, SwizzleMode::B128)
+        );
         let b300_compiled = compile_kernel(&CompileKernelRequest {
             backend_config: b300_plan.backend_config,
             target: b300,
@@ -2975,6 +3044,44 @@ mod tests {
         .unwrap();
         assert_eq!(b300_compiled.launches.len(), 1);
         assert_eq!(b300_compiled.launches[0].tma_descriptors.len(), 3);
+
+        // 1b. Bshd layout scales CM02 pricing by grid_z=(heads, heads/gqa_ratio) and picks the
+        //     exact same tile as the equivalent flattened Bhsd problem.
+        let bshd_req = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[1, 256, 8, 64], false),
+                tensor(Dtype::Bf16, &[1, 256, 2, 64], false),
+                tensor(Dtype::Bf16, &[1, 256, 2, 64], false),
+            ],
+            results: vec![
+                tensor(Dtype::F32, &[1, 256, 8, 64], false),
+                tensor(Dtype::F32, &[1, 8, 256], false),
+                tensor(Dtype::F32, &[1, 8, 256], false),
+            ],
+            attrs: vec![
+                ("direction".into(), AttrValue::Str("forward".into())),
+                ("layout".into(), AttrValue::Str("bshd".into())),
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(0.125)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(bshd_plan) = plan_region(&bshd_req).unwrap() else {
+            panic!("expected Bshd GQA-4x attention accepted");
+        };
+        let Stage4FamilyPlan::Attention {
+            block_q: bshd_bq,
+            block_kv: bshd_bkv,
+            stages: bshd_st,
+            ..
+        } = Stage4FamilyPlan::decode(&bshd_plan.backend_config).unwrap()
+        else {
+            panic!("expected Attention plan");
+        };
+        assert_eq!((bshd_bq, bshd_bkv, bshd_st), (block_q, block_kv, stages));
 
         // 2. Zero manual tile/swizzle attrs on A100 derives SwizzleMode::None (no TMA).
         let mut a100_req = b300_req.clone();
@@ -2992,7 +3099,40 @@ mod tests {
         else {
             panic!("expected Attention plan");
         };
-        assert_eq!((a_bq, a_bkv, a_gqa, a_sw), (64, 64, 4, SwizzleMode::None));
+        let a100_facts = device_facts(TargetSm::Sm80, a100.smem_per_block_optin, a100.sm_count).unwrap();
+        let (_, expected_a100) = cheapest_attention_request_with_admit(
+            AttentionPlanRequest {
+                kind: AttentionScheduleKind::PrefillForward,
+                dtype: MmaDType::Bf16,
+                batch: 2,
+                seq_q: 256,
+                seq_kv: 256,
+                num_q_heads: 4,
+                num_kv_heads: 1,
+                head_dim: 64,
+                value_dim: 64,
+                page_size: 0,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                has_sinks: false,
+                has_doc_ids: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: 1,
+                keeps_probabilities: false,
+                staged_key_bytes: 0,
+                values_in_key: false,
+                makes: GRADIENTS_MADE,
+            },
+            (1, 1),
+            &a100_facts,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!((a_bq, a_bkv, a_gqa, a_sw), (expected_a100.block_q, expected_a100.block_kv, 4, SwizzleMode::None));
         let a100_compiled = compile_kernel(&CompileKernelRequest {
             backend_config: a100_plan.backend_config,
             target: a100,

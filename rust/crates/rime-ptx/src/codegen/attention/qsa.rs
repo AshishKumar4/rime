@@ -145,19 +145,19 @@ pub fn plan_qsa_attention_fwd_with_facts(
         FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(4),
-            dims: [d_any, d_any, DimConstraint::Fixed(h_q), DimConstraint::Fixed(dqk), d_any],
+            dims: [d_any, d_any, DimConstraint::Fixed(h_q.into()), DimConstraint::Fixed(dqk.into()), d_any],
             same_dtype_as_arg: None,
         },
         FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(4),
-            dims: [eq_b, d_any, DimConstraint::Fixed(h_kv), eq_dqk, d_any],
+            dims: [eq_b, d_any, DimConstraint::Fixed(h_kv.into()), eq_dqk, d_any],
             same_dtype_as_arg: Some(0),
         },
         FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(4),
-            dims: [eq_b, eq_skv, DimConstraint::Fixed(h_kv), DimConstraint::Fixed(dv), d_any],
+            dims: [eq_b, eq_skv, DimConstraint::Fixed(h_kv.into()), DimConstraint::Fixed(dv.into()), d_any],
             same_dtype_as_arg: Some(0),
         },
     ];
@@ -367,7 +367,7 @@ pub fn plan_qsa_attention_bwd_with_facts(
     let eq_dqk = DimConstraint::EqArgDim { arg: 0, dim: 3 };
     let eq_skv = DimConstraint::EqArgDim { arg: 1, dim: 1 };
     let eq_dv = DimConstraint::EqArgDim { arg: 2, dim: 3 };
-    let hkv_dim = DimConstraint::Fixed(h_kv);
+    let hkv_dim = DimConstraint::Fixed(h_kv.into());
 
     let mut params = vec![
         PtxParam { name: "p_q".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
@@ -378,9 +378,9 @@ pub fn plan_qsa_attention_bwd_with_facts(
         PtxParam { name: "p_lse".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
     ];
     let mut arg_specs = vec![
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [d_any, d_any, DimConstraint::Fixed(h_q), DimConstraint::Fixed(dqk), d_any], same_dtype_as_arg: None },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [d_any, d_any, DimConstraint::Fixed(h_q.into()), DimConstraint::Fixed(dqk.into()), d_any], same_dtype_as_arg: None },
         FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, d_any, hkv_dim, eq_dqk, d_any], same_dtype_as_arg: Some(0) },
-        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, eq_skv, hkv_dim, DimConstraint::Fixed(dv), d_any], same_dtype_as_arg: Some(0) },
+        FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, eq_skv, hkv_dim, DimConstraint::Fixed(dv.into()), d_any], same_dtype_as_arg: Some(0) },
         FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, eq_sq, eq_hq, eq_dv, d_any], same_dtype_as_arg: Some(0) },
         FormalBufferSpec { dtype_mask: io_mask, rank: Some(4), dims: [eq_b, eq_sq, eq_hq, eq_dv, d_any], same_dtype_as_arg: Some(0) },
         FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [eq_b, eq_hq, eq_sq, d_any, d_any], same_dtype_as_arg: None },
@@ -1747,9 +1747,10 @@ fn build_tc_qsa_bwd_kernel(
 
     let s_groups = bkv / 8;
     let d_groups = d / 8;
-    let scr_groups = s_groups.max(d_groups);
     let dq_regs = if is_bw { 8 } else { d_groups * 4 };
-    let s_regs = if is_bw { 8 } else { scr_groups * 4 };
+    // Off Blackwell the scratch registers hold a tile of scores, and `dK` and `dV` in columns as many (`Gradient`).
+    let s_regs = if is_bw { 8 } else { s_groups * 4 };
+    let gradient = Gradient { family, dtype: req.dtype, block_kv: bkv, block_q: bq, d, h_kv, core_matrix };
 
     let mut body = Vec::with_capacity(920);
     body.push("// Stage 4 Q-Stationary Tensor-Core QSA Backward (0 dQ atomics, CTA doc-skip)".into());
@@ -2204,20 +2205,12 @@ fn build_tc_qsa_bwd_kernel(
         }
 
         // Step 3f: dV[bkv, D] = P^T[bkv, 64] × dO[64, D] -> atomic add into global F32 `dV`.
-        emit_qsa_tc_mma_ss(
-            body, family, req.dtype, bkv, d, bq, "%r_p_addr", p_row_bytes, true, "%r_do_addr",
-            row_bytes, true, "%r_tmem_scr", "%f_s", false, "BWD_DV",
-        );
-        emit_qsa_bwd_kv_atomic_scatter(body, is_bw, bkv, d, h_kv, "%rd_dv", "DV");
+        gradient.emit(body, ("%r_p_addr", "%r_do_addr"), "%rd_dv", "DV");
     };
     let finish = |body: &mut Vec<String>| {
         // Step 3g: dK[bkv, D] = dS^T[bkv, 64] × Q[64, D] -> atomic add into global F32 `dK`. It needs no key or
         // value, so their stage loads the next tile meanwhile.
-        emit_qsa_tc_mma_ss(
-            body, family, req.dtype, bkv, d, bq, "%r_ds_addr", p_row_bytes, true, "%r_q_addr",
-            row_bytes, true, "%r_tmem_scr", "%f_s", false, "BWD_DK",
-        );
-        emit_qsa_bwd_kv_atomic_scatter(body, is_bw, bkv, d, h_kv, "%rd_dk", "DK");
+        gradient.emit(body, ("%r_ds_addr", "%r_q_addr"), "%rd_dk", "DK");
     };
     keys.run(&mut body, ring, "L_BWD_KV_DONE", &turn, &finish);
 
@@ -2316,7 +2309,7 @@ fn build_tc_qsa_bwd_kernel(
                 "%r_seq", "%r_row", "%r_src_sz", "%r_dst_cp", "%r_dst_p", "%r_cm_t", "%r_klo",
                 "%r_khi", "%r_qhi", "%r_tmp", "%r_kbase", "%r_da", "%r_db", "%r_qtok", "%r_qtok0",
                 "%r_qtok1", "%r_kloc", "%r_ktok", "%r_pcolb", "%r_lse_idx", "%r_qrow", "%r_kv_row",
-                "%r_c2", "%r_col",
+                "%r_c2", "%r_col", "%r_b_cols",
             ],
         ),
         PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
@@ -2358,13 +2351,53 @@ fn build_tc_qsa_bwd_kernel(
     }
 }
 
-/// Atomically scatters `dV[bkv, D]` or `dK[bkv, D]` from TMEM scratch `[D, D + D)` (Blackwell) or
-/// Table-139 `%f_s` registers (Hopper / SM120 / Ampere / Ada) into global F32 `[B, Skv, Hkv, D]`.
+/// A Q-stationary backward's gradient of its keys or values, `[bkv, D] = Aᵀ[bkv, bq] × B[bq, D]` (`dV` of `P` and
+/// `dO`, `dK` of `dS` and `Q`), which it adds atomically into global F32 `[B, Skv, Hkv, D]`: whole in TMEM on
+/// Blackwell; elsewhere in the registers of a tile of scores, so columns of `D` as many as the tile has keys at a time,
+/// each its own product of the columns of `B` it takes.
+struct Gradient {
+    family: NvidiaIsaFamily,
+    dtype: MmaDType,
+    block_kv: u32,
+    block_q: u32,
+    d: u32,
+    h_kv: u32,
+    /// Whether the operands lie in core matrices (`tcgen05` and `wgmma`), and not in rows.
+    core_matrix: bool,
+}
+
+impl Gradient {
+    fn emit(&self, body: &mut Vec<String>, (a, b): (&str, &str), dst_ptr_reg: &str, tag: &str) {
+        let &Self { family, dtype, block_kv, block_q, d, h_kv, core_matrix } = self;
+        let is_bw = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+        let columns = if is_bw { d } else { d.min(block_kv) };
+        for (part, first) in (0..d).step_by(columns as usize).enumerate() {
+            let width = columns.min(d - first);
+            let (tag, b) = if first == 0 {
+                (tag.to_string(), b.to_string())
+            } else {
+                // Eight columns of a core-matrix operand lie in one 128-byte matrix of every eight rows.
+                let offset = if core_matrix { first * 16 } else { first * 2 };
+                body.push(format!("add.u32 %r_b_cols, {b}, {offset};"));
+                (format!("{tag}{part}"), "%r_b_cols".to_string())
+            };
+            emit_qsa_tc_mma_ss(
+                body, family, dtype, block_kv, width, block_q, a, block_kv * 2, true, &b, d * 2, true,
+                "%r_tmem_scr", "%f_s", false, &format!("BWD_{tag}"),
+            );
+            emit_qsa_bwd_kv_atomic_scatter(body, is_bw, block_kv, (first, width, d), h_kv, dst_ptr_reg, &tag);
+        }
+    }
+}
+
+/// Atomically scatters columns `[first, first + width)` of `dV[bkv, D]` or `dK[bkv, D]` from TMEM scratch `[D, D + D)`
+/// (Blackwell, all of them) or Table-139 `%f_s` registers (Hopper / SM120 / Ampere / Ada) into global F32
+/// `[B, Skv, Hkv, D]`.
 fn emit_qsa_bwd_kv_atomic_scatter(
     body: &mut Vec<String>,
     is_bw: bool,
     bkv: u32,
-    d: u32,
+    (first, width, d): (u32, u32, u32),
     h_kv: u32,
     dst_ptr_reg: &str,
     tag: &str,
@@ -2394,7 +2427,6 @@ fn emit_qsa_bwd_kv_atomic_scatter(
             body.push(format!("L_SC_{tag}_{c8}:"));
         }
     } else {
-        let d_groups = d / 8;
         for (ri, row_r) in [(0usize, "%r_row0"), (1usize, "%r_row1")] {
             body.push(format!("setp.lt.u32 %p_kact, {row_r}, {bkv};"));
             body.push(format!("add.u32 %r_ktok, %r_kbase, {row_r};"));
@@ -2405,10 +2437,10 @@ fn emit_qsa_bwd_kv_atomic_scatter(
             body.push(format!("mad.lo.u32 %r_kv_row, %r_kv_row, {h_kv}, %r_hkv;"));
             body.push(format!("mul.wide.u32 %rd_kvrow, %r_kv_row, {};", d * 4));
             body.push(format!("add.u64 %rd_kvrow, {dst_ptr_reg}, %rd_kvrow;"));
-            for g in 0..d_groups {
+            for g in 0..width / 8 {
                 let r_lo = g * 4 + (ri as u32) * 2;
                 let r_hi = r_lo + 1;
-                body.push(format!("add.u32 %r_col, %r_c2, {};", g * 8));
+                body.push(format!("add.u32 %r_col, %r_c2, {};", first + g * 8));
                 body.push("mul.wide.u32 %rd_off, %r_col, 4;".into());
                 body.push("add.u64 %rd_ptr, %rd_kvrow, %rd_off;".into());
                 body.push(format!("red.global.add.f32 [%rd_ptr], %f_s{r_lo};"));

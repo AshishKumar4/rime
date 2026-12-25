@@ -192,7 +192,23 @@ pub fn run_ptx_grid_3d(
     let body = lines().skip_while(|line| *line != "{").skip(1).take_while(|line| *line != "}");
     let body: Vec<&str> = body.filter(|line| !line.starts_with('.')).collect();
     let body = parse_ptx_body(&body).unwrap_or_else(|why| panic!("{why}"));
-    let shape = Shape { grid, block: [threads, 1, 1], cluster: [1; 3], shared_bytes: smem_bytes };
+    let cluster = lines()
+        .take_while(|line| *line != "{")
+        .find_map(|line| line.strip_prefix(".reqnctapercluster"))
+        .map(|rest| {
+            let nums: Vec<u32> = rest
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            [
+                nums.first().copied().unwrap_or(1),
+                nums.get(1).copied().unwrap_or(1),
+                nums.get(2).copied().unwrap_or(1),
+            ]
+        })
+        .unwrap_or([1; 3]);
+    let shape = Shape { grid, block: [threads, 1, 1], cluster, shared_bytes: smem_bytes };
     let arguments: Vec<(&str, Argument)> = params.iter().map(|(name, val)| (*name, argument(val))).collect();
     let run = numbers::run(&body, shared, shape, &arguments, buffers).unwrap_or_else(|why| panic!("{why}"));
     EvalResult {

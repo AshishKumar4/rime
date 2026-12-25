@@ -112,7 +112,9 @@ impl Dtype {
 /// `at`-th of the `count` values each run of `span` of them holds (`Member`: `[coordinate / span, at]`, two
 /// dimensions, a run's record of several words, as a packed operand's group's base and escapes), a fixed slot
 /// `at` of `count` independent of the coordinate (`Slot { at, count }`: extent `Fixed(count)`), or contiguous
-/// part `at` of `count` along the axis (`Part { at, count }`: `at * extent + coordinate`).
+/// part `at` of `count` along the axis (`Part { at, count }`: `at * extent + coordinate`); or every slot or part of
+/// `count` (`Slots(count)`, `Parts(count)`: a side held whole, its entries one buffer), which an entry's read names
+/// (`Node::Entry`), its place `Slot` or `Part`'s at that entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Axis {
     Broadcast,
@@ -121,6 +123,8 @@ pub enum Axis {
     Member { span: u16, at: u16, count: u16 },
     Slot { at: u16, count: u16 },
     Part { at: u16, count: u16 },
+    Slots(u16),
+    Parts(u16),
 }
 
 impl Axis {
@@ -135,6 +139,25 @@ impl Axis {
             Self::Member { span, at, count } => format!("@{span}.{at}.{count}"),
             Self::Slot { at, count } => format!("#{at}/{count}"),
             Self::Part { at, count } => format!("+{at}/{count}"),
+            Self::Slots(count) => format!("#*/{count}"),
+            Self::Parts(count) => format!("+*/{count}"),
+        }
+    }
+
+    /// The entries it holds where it is a side's whole axis (`Slots`, `Parts`), which an entry's read names.
+    pub const fn entries(self) -> Option<u16> {
+        match self {
+            Self::Slots(count) | Self::Parts(count) => Some(count),
+            _ => None,
+        }
+    }
+
+    /// Its place at entry `at` of a whole axis (`Slots`, `Parts`: the slot or part `at` names); itself elsewhere.
+    pub const fn at_entry(self, at: u16) -> Self {
+        match self {
+            Self::Slots(count) => Self::Slot { at, count },
+            Self::Parts(count) => Self::Part { at, count },
+            axis => axis,
         }
     }
 
@@ -148,6 +171,7 @@ impl Axis {
             Self::Periodic(period) => period > 1,
             Self::Member { span, at, count } => span > 0 && at < count,
             Self::Slot { at, count } | Self::Part { at, count } => count > 1 && at < count,
+            Self::Slots(count) | Self::Parts(count) => count > 1,
         }
     }
 
@@ -155,13 +179,19 @@ impl Axis {
     const fn rank(self) -> usize {
         match self {
             Self::Broadcast => 0,
-            Self::Block(_) | Self::Periodic(_) | Self::Slot { .. } | Self::Part { .. } => 1,
+            Self::Block(_)
+            | Self::Periodic(_)
+            | Self::Slot { .. }
+            | Self::Part { .. }
+            | Self::Slots(_)
+            | Self::Parts(_) => 1,
             Self::Member { .. } => 2,
         }
     }
 
     /// The span its canonical tag names: `-` broadcast, `*` each, `/span` a block's, `%period` a period's,
-    /// `@span.at.count` a run's member, `#at/count` a fixed slot's, `+at/count` a contiguous part's.
+    /// `@span.at.count` a run's member, `#at/count` a fixed slot's, `+at/count` a contiguous part's, `#*/count` and
+    /// `+*/count` every slot's and every part's.
     pub fn parse(tag: &str) -> Result<Self, HookError> {
         let number = |text: &str| text.parse::<u16>().ok().filter(|count| *count > 1);
         let member = |text: &str| {
@@ -184,6 +214,10 @@ impl Axis {
                     Ok(Self::Periodic(period))
                 } else if let Some(m) = tag.strip_prefix('@').and_then(member) {
                     Ok(m)
+                } else if let Some(count) = tag.strip_prefix("#*/").and_then(number) {
+                    Ok(Self::Slots(count))
+                } else if let Some(count) = tag.strip_prefix("+*/").and_then(number) {
+                    Ok(Self::Parts(count))
                 } else if let Some((at, count)) = tag.strip_prefix('#').and_then(pair) {
                     Ok(Self::Slot { at, count })
                 } else if let Some((at, count)) = tag.strip_prefix('+').and_then(pair) {
@@ -230,6 +264,16 @@ impl Index {
     /// Its dimensions, outermost first: the group's, the rows', the columns' (each where it spans it).
     pub fn rank(self) -> usize {
         usize::from(self.group) + self.row.rank() + self.col.rank()
+    }
+
+    /// The entries of a side it lays held whole (its one axis `Slots` or `Parts`), None where it lays one read at
+    /// the element; two whole axes name no entry.
+    pub const fn entries(self) -> Result<Option<u16>, HookError> {
+        match (self.row.entries(), self.col.entries()) {
+            (None, None) => Ok(None),
+            (Some(count), None) | (None, Some(count)) => Ok(Some(count)),
+            (Some(_), Some(_)) => Err(HookError::NoSuchEntry),
+        }
     }
 }
 
@@ -392,6 +436,9 @@ pub enum Node {
     Lane(u8),
     /// The side operand's value of this element.
     Side(u8),
+    /// Entry `at` of the side operand held whole (its `Slots` or `Parts` axis) at this element: the one buffer of
+    /// a side's entries read by each of them, never a side an entry.
+    Entry(u8, u16),
     Coordinate(Coordinate),
     /// The coordinate as an unsigned value.
     Index(Coordinate),
@@ -443,6 +490,8 @@ pub enum HookError {
     KindMismatch,
     #[error("a side operand no output reads")]
     UnreadSide,
+    #[error("an entry of a side held whole past its entries, or of a side not held whole, or such a side read whole")]
+    NoSuchEntry,
     #[error("a program with no output")]
     NoOutput,
     #[error("a program past 65535 nodes or 255 sides")]
@@ -637,7 +686,7 @@ impl Program {
     /// The digits and exponents of every finite value `value` takes, by how its node makes it (`bf16_headroom`).
     fn grid(&self, value: Value) -> Option<Grid> {
         match self.nodes[value.index()] {
-            Node::Side(side) => match self.sides[usize::from(side)].dtype {
+            Node::Side(side) | Node::Entry(side, _) => match self.sides[usize::from(side)].dtype {
                 Dtype::F8E4M3 => Some(Grid { digits: 4, least: -9, bound: 9 }),
                 Dtype::F8E5M2 => Some(Grid { digits: 3, least: -16, bound: 16 }),
                 Dtype::Bf16 => Some(Grid { digits: 8, least: -133, bound: 128 }),
@@ -729,6 +778,10 @@ impl Program {
                 }
                 ["lane", lane] => builder.lane(lane.parse().map_err(|_| HookError::Unreadable)?)?,
                 ["side", side] => builder.read(side.parse().map_err(|_| HookError::Unreadable)?)?,
+                ["entry", side, at] => builder.entry(
+                    side.parse().map_err(|_| HookError::Unreadable)?,
+                    at.parse().map_err(|_| HookError::Unreadable)?,
+                )?,
                 ["coord", "row"] => builder.coordinate(Coordinate::Row)?,
                 ["coord", "col"] => builder.coordinate(Coordinate::Col)?,
                 ["coord", "group"] => builder.coordinate(Coordinate::Group)?,
@@ -797,16 +850,16 @@ impl Program {
                         Axis::Broadcast => {}
                         Axis::Block(span) => spanned.push(extent.runs(span)?),
                         Axis::Periodic(period) => {
-                            spanned.push(DimConstraint::Fixed(u32::from(period)))
+                            spanned.push(DimConstraint::Fixed(u64::from(period)))
                         }
                         Axis::Member { span, count, .. } => {
                             spanned.push(extent.runs(span)?);
-                            spanned.push(DimConstraint::Fixed(u32::from(count)));
+                            spanned.push(DimConstraint::Fixed(u64::from(count)));
                         }
-                        Axis::Slot { count, .. } => {
-                            spanned.push(DimConstraint::Fixed(u32::from(count)))
+                        Axis::Slot { count, .. } | Axis::Slots(count) => {
+                            spanned.push(DimConstraint::Fixed(u64::from(count)))
                         }
-                        Axis::Part { count, .. } => spanned.push(extent.parts(count)?),
+                        Axis::Part { count, .. } | Axis::Parts(count) => spanned.push(extent.parts(count)?),
                     }
                 }
                 if spanned.is_empty() {
@@ -934,6 +987,7 @@ fn node_text(node: &Node) -> String {
     match *node {
         Node::Lane(lane) => format!("lane {lane}"),
         Node::Side(side) => format!("side {side}"),
+        Node::Entry(side, at) => format!("entry {side} {at}"),
         Node::Coordinate(Coordinate::Row) => "coord row".into(),
         Node::Coordinate(Coordinate::Col) => "coord col".into(),
         Node::Coordinate(Coordinate::Group) => "coord group".into(),
@@ -965,6 +1019,7 @@ pub fn operands(node: &Node) -> Vec<Value> {
     match *node {
         Node::Lane(_)
         | Node::Side(_)
+        | Node::Entry(..)
         | Node::Coordinate(_)
         | Node::Index(_)
         | Node::Constant(_)
@@ -1044,6 +1099,9 @@ impl Builder {
     /// The next side operand, of `dtype` and laid as `index`, read at the element: sides are the family's
     /// buffers in the order they are declared.
     pub fn side(&mut self, dtype: Dtype, index: Index) -> Result<Value, HookError> {
+        if index.entries()?.is_some() {
+            return Err(HookError::NoSuchEntry);
+        }
         let side = self.declare(dtype, index)?;
         self.read(side)
     }
@@ -1053,16 +1111,33 @@ impl Builder {
         if !(index.row.valid() && index.col.valid()) {
             return Err(HookError::Unreadable);
         }
+        index.entries()?;
         let side = u8::try_from(self.sides.len()).map_err(|_| HookError::TooLarge)?;
         self.sides.push(Side { dtype, index });
         Ok(side)
     }
 
-    /// The declared side operand `side`'s value of the element.
+    /// The declared side operand `side`'s value of the element; a side held whole is read entry by entry
+    /// (`entry`).
     pub fn read(&mut self, side: u8) -> Result<Value, HookError> {
         let laid = self.sides.get(usize::from(side)).ok_or(HookError::NoSuchSide)?;
+        if laid.index.entries()?.is_some() {
+            return Err(HookError::NoSuchEntry);
+        }
         let kind = laid.dtype.kind();
         self.add(Node::Side(side), kind)
+    }
+
+    /// Entry `at` of the declared side operand `side` held whole (one axis `Slots` or `Parts` of more entries than
+    /// `at`) at the element.
+    pub fn entry(&mut self, side: u8, at: u16) -> Result<Value, HookError> {
+        let laid = self.sides.get(usize::from(side)).ok_or(HookError::NoSuchSide)?;
+        let entries = laid.index.entries()?.ok_or(HookError::NoSuchEntry)?;
+        if at >= entries {
+            return Err(HookError::NoSuchEntry);
+        }
+        let kind = laid.dtype.kind();
+        self.add(Node::Entry(side, at), kind)
     }
 
     pub fn coordinate(&mut self, coordinate: Coordinate) -> Result<Value, HookError> {
@@ -1216,7 +1291,8 @@ impl Builder {
             kinds.push(self.kinds[at]);
         }
         for side in 0..self.sides.len() {
-            if !nodes.contains(&Node::Side(side as u8)) {
+            let side = side as u8;
+            if !nodes.iter().any(|node| matches!(*node, Node::Side(read) | Node::Entry(read, _) if read == side)) {
                 return Err(HookError::UnreadSide);
             }
         }
@@ -1242,6 +1318,46 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_side_held_whole_is_read_by_its_entries_alone() {
+        // One buffer of a side's entries (`Slots`, `Parts`), each entry a read of it: past its entries, of a side
+        // not held whole, or the side read whole, none.
+        let mut b = Builder::new(1);
+        let acc = b.lane(0).unwrap();
+        let slots = b.declare(Dtype::F32, Index { group: false, row: Axis::EACH, col: Axis::Slots(4) }).unwrap();
+        let plain = b.declare(Dtype::F32, Index::COL).unwrap();
+        assert_eq!(b.read(slots), Err(HookError::NoSuchEntry));
+        assert_eq!(b.entry(slots, 4), Err(HookError::NoSuchEntry));
+        assert_eq!(b.entry(plain, 0), Err(HookError::NoSuchEntry));
+        // `side` of a whole axis, and a side whole along both axes, declare nothing: the program finishes.
+        let whole = Index { group: false, row: Axis::EACH, col: Axis::Parts(2) };
+        assert_eq!(b.side(Dtype::F32, whole), Err(HookError::NoSuchEntry));
+        let both = Index { group: false, row: Axis::Slots(2), col: Axis::Parts(2) };
+        assert_eq!(b.declare(Dtype::F32, both), Err(HookError::NoSuchEntry));
+        let (first, last) = (b.entry(slots, 0).unwrap(), b.entry(slots, 3).unwrap());
+        let bias = b.read(plain).unwrap();
+        let sum = b.binary(Binary::Add, first, last).unwrap();
+        let sum = b.binary(Binary::Add, sum, bias).unwrap();
+        let out = b.binary(Binary::Add, acc, sum).unwrap();
+        b.output(out, Dtype::F32).unwrap();
+        let program = b.finish().unwrap();
+        assert_eq!(Program::parse(&program.canonical()).unwrap(), program);
+        assert_eq!(Axis::parse("#*/4"), Ok(Axis::Slots(4)));
+        assert_eq!(Axis::parse("+*/4"), Ok(Axis::Parts(4)));
+        assert_eq!(Axis::parse("#*/1"), Err(HookError::Unreadable));
+        // Its buffer `[rows, 4]` and a `Parts(4)` side's `4 * cols`.
+        let rows = Extent::of(0, 0);
+        let cols = Extent::of(1, 0);
+        let specs = program.side_specs(rows, cols, DimConstraint::AnyPos).unwrap();
+        assert_eq!(specs[0].dims[..2], [DimConstraint::EqArgDim { arg: 0, dim: 0 }, DimConstraint::Fixed(4)]);
+        // A side held whole that no entry reads is one no output reads.
+        let mut b = Builder::new(1);
+        let acc = b.lane(0).unwrap();
+        b.declare(Dtype::F32, Index { group: false, row: Axis::Broadcast, col: Axis::Parts(2) }).unwrap();
+        b.output(acc, Dtype::F32).unwrap();
+        assert_eq!(b.finish().map(|_| ()), Err(HookError::UnreadSide));
+    }
 
     fn biased_silu() -> Program {
         let mut b = Builder::new(1);

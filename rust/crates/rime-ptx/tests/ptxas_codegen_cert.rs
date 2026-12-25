@@ -3360,7 +3360,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             target_sm: sm,
             io_dtype: ReductionIoDType::Bf16,
             splits: match sp.formal_abi.ret_specs[0].dims[2] {
-                rime_ptx::codegen::abi::DimConstraint::Fixed(splits) => splits,
+                rime_ptx::codegen::abi::DimConstraint::Fixed(splits) => u32::try_from(splits).expect("a few splits"),
                 other => panic!("the split's partials have their splits fixed, not {other:?}"),
             },
             value_dim: 128,
@@ -3691,6 +3691,27 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             &qsa_b,
             sm,
             &qsa_b.module.kernels[0].name,
+            ptxas,
+            &scratch,
+            &mut report,
+        );
+        // Heads 256 wide (row 19720): a whole row of `dQ` beside a tile of scores, `dK` and `dV` in columns as many.
+        let qsa_b256 = emit_qsa_attention_bwd_ptx(QsaAttentionSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::QsaBackward,
+                head_dim: 256,
+                value_dim: 256,
+                ..tc_qsa_req
+            },
+        })
+        .unwrap();
+        check_clean_cubin(
+            "attn_t7_tc_qsa_bwd_d256",
+            &qsa_b256,
+            sm,
+            &qsa_b256.module.kernels[0].name,
             ptxas,
             &scratch,
             &mut report,
@@ -4341,7 +4362,7 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
             Node::Load { input: 0, at: Index::dim(0).times(columns).plus(&Index::dim(1)) },
             Node::Binary(Binary::Minimum, 1, 2),
         ];
-        let fold = Fold { dims: vec![columns as u64], inits: vec![0], next: vec![3] };
+        let fold = Fold::alone(vec![columns as u64], vec![0], vec![3]);
         kernels.push((
             format!("loops_fold_{ty:?}"),
             Loops {

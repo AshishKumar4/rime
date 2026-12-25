@@ -62,7 +62,7 @@ impl PackedBitsSpec {
 /// An S32 or U8 buffer of fixed `dims`.
 fn fixed_buffer(dtype: BufferDType, dims: &[u32]) -> FormalBufferSpec {
     let mut all = [DimConstraint::AnyPos; 5];
-    dims.iter().zip(&mut all).for_each(|(dim, at)| *at = DimConstraint::Fixed(*dim));
+    dims.iter().zip(&mut all).for_each(|(dim, at)| *at = DimConstraint::Fixed((*dim).into()));
     FormalBufferSpec { dtype_mask: dtype_bit(dtype), rank: Some(dims.len() as u8), dims: all, same_dtype_as_arg: None }
 }
 

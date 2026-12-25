@@ -497,14 +497,14 @@ pub fn plan_splitk_gemv_hooked(
         vec![FormalBufferSpec {
             dtype_mask: f32_mask,
             rank: Some(4),
-            dims: [eq_m_out, DimConstraint::Fixed(splits), DimConstraint::Fixed(2), out_n_dim, d_any],
+            dims: [eq_m_out, DimConstraint::Fixed(splits.into()), DimConstraint::Fixed(2), out_n_dim, d_any],
             same_dtype_as_arg: None,
         }]
     } else {
         vec![FormalBufferSpec {
             dtype_mask: f32_mask,
             rank: Some(3),
-            dims: [eq_m_out, DimConstraint::Fixed(splits), out_n_dim, d_any, d_any],
+            dims: [eq_m_out, DimConstraint::Fixed(splits.into()), out_n_dim, d_any, d_any],
             same_dtype_as_arg: None,
         }]
     };
@@ -1602,14 +1602,14 @@ pub fn plan_splitk_gemv_merge_with_facts(
         FormalBufferSpec {
             dtype_mask: f32_mask,
             rank: Some(4),
-            dims: [d_any, DimConstraint::Fixed(splits), DimConstraint::Fixed(2), d_any, d_any],
+            dims: [d_any, DimConstraint::Fixed(splits.into()), DimConstraint::Fixed(2), d_any, d_any],
             same_dtype_as_arg: None,
         }
     } else {
         FormalBufferSpec {
             dtype_mask: f32_mask,
             rank: Some(3),
-            dims: [d_any, DimConstraint::Fixed(splits), d_any, d_any, d_any],
+            dims: [d_any, DimConstraint::Fixed(splits.into()), d_any, d_any, d_any],
             same_dtype_as_arg: None,
         }
     }];

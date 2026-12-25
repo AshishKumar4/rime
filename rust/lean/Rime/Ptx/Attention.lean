@@ -712,7 +712,6 @@ def AttentionPlanOk (p : codegen.attention.plan.AttentionLaunchPlan)
     (p.uses_tensor_core = true →
       (req.dtype = .Bf16 ∨ req.dtype = .F16) ∧
       16 ≤ req.head_dim.val ∧ req.head_dim.val ≤ 256 ∧ req.head_dim.val % 16 = 0 ∧
-      (facts.family ≠ .BlackwellTcgen05Tmem → req.head_dim.val ≤ 128) ∧
       req.head_dim = req.value_dim ∧ p.block_q.val = 64 ∧
       (p.block_kv.val = 16 ∨ p.block_kv.val = 32 ∨ p.block_kv.val = 64) ∧
       ((facts.family = .BlackwellTcgen05Tmem ∨ facts.family = .HopperWgmmaTma) → p.block_kv.val = 64) ∧
@@ -3238,7 +3237,6 @@ private theorem try_qsa_tensor_core_spec
       | some p =>
         (req.dtype = .Bf16 ∨ req.dtype = .F16) ∧
         16 ≤ req.head_dim.val ∧ req.head_dim.val ≤ 256 ∧ req.head_dim.val % 16 = 0 ∧
-        (is_bwd = true → facts.family ≠ .BlackwellTcgen05Tmem → req.head_dim.val ≤ 128) ∧
         req.head_dim = req.value_dim ∧
         (block_q.val = 64 ∨ (facts.family = .BlackwellTcgen05Tmem ∧ is_bwd = false ∧ block_q.val = 128)) ∧
         (block_kv.val = 16 ∨ block_kv.val = 32 ∨ block_kv.val = 64) ∧
@@ -3294,30 +3292,10 @@ private theorem try_qsa_tensor_core_spec
         · rw [ite_eq_left rfl]
           have hd_mod16 : req.head_dim.val % 16 = 0 := by
             simpa [core.num.U32.is_multiple_of] using hb1
-          have hmaxd :
-              (if is_bwd = true then if is_blackwell_dc = true then ok 256#u32 else ok 128#u32
-               else ok 256#u32) ⦃ m =>
-                m.val ≤ 256 ∧ (is_bwd = true → is_blackwell_dc = false → m.val = 128) ⦄ := by
-            cases is_bwd <;> cases is_blackwell_dc <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-            · exact ⟨by decide, fun h _ => by cases h⟩
-            · exact ⟨by decide, fun h _ => by cases h⟩
-            · exact ⟨by decide, fun _ _ => by decide⟩
-            · exact ⟨by decide, fun _ h => by cases h⟩
-          apply WP.spec_bind hmaxd
-          intro max_d ⟨hmd_le, hmd_bwd128⟩
-          by_cases hdg : req.head_dim > max_d
+          by_cases hdg : req.head_dim > 256#u32
           · simp only [hdg, ↓reduceIte, WP.spec_ok]
           · simp only [hdg, ↓reduceIte]
-            have hd_le_maxd : req.head_dim.val ≤ max_d.val := by scalar_tac
-            have hd_le256 : req.head_dim.val ≤ 256 := by omega
-            have hd_bwd_le128 : is_bwd = true → facts.family ≠ .BlackwellTcgen05Tmem → req.head_dim.val ≤ 128 := by
-              intro hbt hnbw
-              have hbwf : is_blackwell_dc = false := by
-                cases h : is_blackwell_dc with
-                | false => rfl
-                | true => exact absurd (hbw_iff.mp h) hnbw
-              have hm128 := hmd_bwd128 hbt hbwf
-              omega
+            have hd_le256 : req.head_dim.val ≤ 256 := by scalar_tac
             step as ⟨b2, hb2⟩
             cases b2
             · rw [ite_eq_right Bool.false_ne_true, WP.spec_ok]; trivial
@@ -3350,7 +3328,7 @@ private theorem try_qsa_tensor_core_spec
                     · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
                       have hnbw : facts.family ≠ .BlackwellTcgen05Tmem := fun h => by
                         have := hbw_iff.mpr h; cases this
-                      exact ⟨hbf16, hd_ge16, hd_le256, hd_mod16, hd_bwd_le128, hdim_eq, hbq_ok, hbkv_ok, hbkv_fam,
+                      exact ⟨hbf16, hd_ge16, hd_le256, hd_mod16, hdim_eq, hbq_ok, hbkv_ok, hbkv_fam,
                         hos, hsm_le, Nat.zero_le _, by decide, fun h => absurd h hnbw⟩
                     · simp only [↓reduceIte]
                       have hneed :
@@ -3409,7 +3387,7 @@ private theorem try_qsa_tensor_core_spec
                         by_cases hct : cols > facts.max_tmem_columns
                         · simp only [hct, ↓reduceIte, WP.spec_ok]
                         · simp only [hct, ↓reduceIte, WP.spec_ok]
-                          exact ⟨hbf16, hd_ge16, hd_le256, hd_mod16, hd_bwd_le128, hdim_eq, hbq_ok, hbkv_ok, hbkv_fam,
+                          exact ⟨hbf16, hd_ge16, hd_le256, hd_mod16, hdim_eq, hbq_ok, hbkv_ok, hbkv_fam,
                             hos, hsm_le, by scalar_tac, hc512,
                             fun _ => ⟨fun hf => by rw [← hneed_f hf]; exact hnc, fun ht => by rw [← hneed_b ht]; exact hnc⟩⟩
 
@@ -3424,7 +3402,6 @@ private theorem pick_qsa_tc_for_bq_spec
       | some t =>
         (req.dtype = .Bf16 ∨ req.dtype = .F16) ∧
         16 ≤ req.head_dim.val ∧ req.head_dim.val ≤ 256 ∧ req.head_dim.val % 16 = 0 ∧
-        (is_bwd = true → facts.family ≠ .BlackwellTcgen05Tmem → req.head_dim.val ≤ 128) ∧
         req.head_dim = req.value_dim ∧
         (t.1.val = 64 ∨ (facts.family = .BlackwellTcgen05Tmem ∧ is_bwd = false ∧ t.1.val = 128)) ∧
         (t.2.1.val = 16 ∨ t.2.1.val = 32 ∨ t.2.1.val = 64) ∧
@@ -3475,7 +3452,6 @@ private theorem pick_qsa_tc_tile_spec
       | some t =>
         (req.dtype = .Bf16 ∨ req.dtype = .F16) ∧
         16 ≤ req.head_dim.val ∧ req.head_dim.val ≤ 256 ∧ req.head_dim.val % 16 = 0 ∧
-        (is_bwd = true → facts.family ≠ .BlackwellTcgen05Tmem → req.head_dim.val ≤ 128) ∧
         req.head_dim = req.value_dim ∧
         (t.1.val = 64 ∨ (facts.family = .BlackwellTcgen05Tmem ∧ is_bwd = false ∧ t.1.val = 128)) ∧
         (t.2.1.val = 16 ∨ t.2.1.val = 32 ∨ t.2.1.val = 64) ∧
@@ -3522,7 +3498,6 @@ private theorem pick_qsa_tc_tile_spec
                 | some t =>
                   (req.dtype = .Bf16 ∨ req.dtype = .F16) ∧
                   16 ≤ req.head_dim.val ∧ req.head_dim.val ≤ 256 ∧ req.head_dim.val % 16 = 0 ∧
-                  (false = true → facts.family ≠ .BlackwellTcgen05Tmem → req.head_dim.val ≤ 128) ∧
                   req.head_dim = req.value_dim ∧
                   (t.1.val = 64 ∨ (facts.family = .BlackwellTcgen05Tmem ∧ false = false ∧ t.1.val = 128)) ∧
                   (t.2.1.val = 16 ∨ t.2.1.val = 32 ∨ t.2.1.val = 64) ∧
@@ -3564,7 +3539,6 @@ private theorem pick_qsa_tc_spec
         1 ≤ t.1.val ∧ t.1.val ≤ 3 ∧
         (req.dtype = .Bf16 ∨ req.dtype = .F16) ∧
         16 ≤ req.head_dim.val ∧ req.head_dim.val ≤ 256 ∧ req.head_dim.val % 16 = 0 ∧
-        (is_bwd = true → facts.family ≠ .BlackwellTcgen05Tmem → req.head_dim.val ≤ 128) ∧
         req.head_dim = req.value_dim ∧
         (t.2.1.val = 64 ∨ (facts.family = .BlackwellTcgen05Tmem ∧ is_bwd = false ∧ t.2.1.val = 128)) ∧
         (t.2.2.1.val = 16 ∨ t.2.2.1.val = 32 ∨ t.2.2.1.val = 64) ∧
@@ -3918,7 +3892,6 @@ private theorem plan_attention_qsa_spec
           1 ≤ st.val → st.val ≤ 3 →
           (req.dtype = .Bf16 ∨ req.dtype = .F16) →
           16 ≤ req.head_dim.val → req.head_dim.val ≤ 256 → req.head_dim.val % 16 = 0 →
-          (is_bwd = true → facts.family ≠ .BlackwellTcgen05Tmem → req.head_dim.val ≤ 128) →
           req.head_dim = req.value_dim →
           (bq.val = 64 ∨ (facts.family = .BlackwellTcgen05Tmem ∧ is_bwd = false ∧ bq.val = 128)) →
           (bkv.val = 16 ∨ bkv.val = 32 ∨ bkv.val = 64) →
@@ -3938,7 +3911,7 @@ private theorem plan_attention_qsa_spec
                smem_bytes := sm, tmem_columns := tm, kv_splits := 1#u32,
                page_size := 0#u32, swizzle := .None } : codegen.attention.plan.AttentionLaunchPlan)
             req facts := by
-        intro st bq bkv sm tm hst1 hst3 hbf16 hd16 hd256 hdmod hdbwd128 hdeq hbq_ok hbkv_ok hbkv_fam hsm_eq hsm_hw htm_hw htm512 htm_bw
+        intro st bq bkv sm tm hst1 hst3 hbf16 hd16 hd256 hdmod hdeq hbq_ok hbkv_ok hbkv_fam hsm_eq hsm_hw htm_hw htm512 htm_bw
         have hbq_pos : bq.val > 0 := by rcases hbq_ok with h | ⟨_, _, h⟩ <;> omega
         have hbkv_pos : bkv.val > 0 := by rcases hbkv_ok with h | h | h <;> omega
         unfold AttentionPlanOk
@@ -3968,7 +3941,7 @@ private theorem plan_attention_qsa_spec
             · exact h
             · rw [ht] at hf; cases hf
           exact ⟨hpg0, by scalar_tac, hsq_le, hb_le, (fun h => by cases h),
-            fun _ => ⟨hbf16, hd16, hd256, hdmod, hdbwd128 ht, hdeq, hbq64,
+            fun _ => ⟨hbf16, hd16, hd256, hdmod, hdeq, hbq64,
               hbkv_ok, hbkv_fam ht, hsm_eq, fun hbw => (htm_bw hbw).2 ht⟩⟩
       have hscalar_tail :
           codegen.attention.plan.plan_attention_qsa_scalar req facts gqa is_bwd ⦃ r =>
@@ -4023,11 +3996,11 @@ private theorem plan_attention_qsa_spec
             | some t =>
               rcases t with ⟨st, bq, bkv, sm, tm⟩
               dsimp only at ho
-              obtain ⟨hst1, hst3, hbf16, hd16, hd256, hdmod, hdbwd128, hdeq, hbq_ok, hbkv_ok, hbkv_fam,
+              obtain ⟨hst1, hst3, hbf16, hd16, hd256, hdmod, hdeq, hbq_ok, hbkv_ok, hbkv_fam,
                 hsm_eq, hsm_hw, htm_hw, htm512, htm_bw⟩ := ho
               change ok (core.result.Result.Ok _) ⦃ _ ⦄
               rw [WP.spec_ok]
-              exact hmk_tc st bq bkv sm tm hst1 hst3 hbf16 hd16 hd256 hdmod hdbwd128 hdeq hbq_ok hbkv_ok hbkv_fam
+              exact hmk_tc st bq bkv sm tm hst1 hst3 hbf16 hd16 hd256 hdmod hdeq hbq_ok hbkv_ok hbkv_fam
                 hsm_eq hsm_hw htm_hw htm512 htm_bw
         · rw [ite_eq_left rfl, hreq_eq]
           step as ⟨o, ho⟩
@@ -4036,11 +4009,11 @@ private theorem plan_attention_qsa_spec
           | some t =>
             rcases t with ⟨st, bq, bkv, sm, tm⟩
             dsimp only at ho
-            obtain ⟨hst1, hst3, hbf16, hd16, hd256, hdmod, hdbwd128, hdeq, hbq_ok, hbkv_ok, hbkv_fam,
+            obtain ⟨hst1, hst3, hbf16, hd16, hd256, hdmod, hdeq, hbq_ok, hbkv_ok, hbkv_fam,
               hsm_eq, hsm_hw, htm_hw, htm512, htm_bw⟩ := ho
             change ok (core.result.Result.Ok _) ⦃ _ ⦄
             rw [WP.spec_ok]
-            exact hmk_tc st bq bkv sm tm hst1 hst3 hbf16 hd16 hd256 hdmod hdbwd128 hdeq hbq_ok hbkv_ok hbkv_fam
+            exact hmk_tc st bq bkv sm tm hst1 hst3 hbf16 hd16 hd256 hdmod hdeq hbq_ok hbkv_ok hbkv_fam
               hsm_eq hsm_hw htm_hw htm512 htm_bw
       · rw [ite_eq_left rfl]
         cases explicit_tc
