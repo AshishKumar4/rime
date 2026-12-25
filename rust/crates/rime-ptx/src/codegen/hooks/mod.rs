@@ -850,14 +850,14 @@ impl Program {
                         Axis::Broadcast => {}
                         Axis::Block(span) => spanned.push(extent.runs(span)?),
                         Axis::Periodic(period) => {
-                            spanned.push(DimConstraint::Fixed(u32::from(period)))
+                            spanned.push(DimConstraint::Fixed(u64::from(period)))
                         }
                         Axis::Member { span, count, .. } => {
                             spanned.push(extent.runs(span)?);
-                            spanned.push(DimConstraint::Fixed(u32::from(count)));
+                            spanned.push(DimConstraint::Fixed(u64::from(count)));
                         }
                         Axis::Slot { count, .. } | Axis::Slots(count) => {
-                            spanned.push(DimConstraint::Fixed(u32::from(count)))
+                            spanned.push(DimConstraint::Fixed(u64::from(count)))
                         }
                         Axis::Part { count, .. } | Axis::Parts(count) => spanned.push(extent.parts(count)?),
                     }

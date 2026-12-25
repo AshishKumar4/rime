@@ -379,7 +379,7 @@ fn build_recurrence_formal_abi(
         dim: 1,
         div: csize as u16,
     };
-    let k_spec = FormalBufferSpec { dtype_mask: in_mask, rank: Some(3), dims: [d_any, d_any, DimConstraint::LogicalFixed(spec.key_dim), d_any, DimConstraint::AnyPos], same_dtype_as_arg: None };
+    let k_spec = FormalBufferSpec { dtype_mask: in_mask, rank: Some(3), dims: [d_any, d_any, DimConstraint::LogicalFixed(spec.key_dim.into()), d_any, DimConstraint::AnyPos], same_dtype_as_arg: None };
     let v_seq_dim = match spec.stage {
         // Each chunk's state, `Dk` rows a chunk.
         RecurrenceStage::ChunkOutput => DimConstraint::CeilDivMulArgDim {
@@ -392,10 +392,10 @@ fn build_recurrence_formal_abi(
             DimConstraint::EqArgDim { arg: 0, dim: 1 }
         }
     };
-    let v_spec = FormalBufferSpec { dtype_mask: in_mask, rank: Some(3), dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, v_seq_dim, DimConstraint::LogicalFixed(spec.value_block), d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) };
+    let v_spec = FormalBufferSpec { dtype_mask: in_mask, rank: Some(3), dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, v_seq_dim, DimConstraint::LogicalFixed(spec.value_block.into()), d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) };
     let g_spec = match spec.decay {
-        DecayKind::PerHead => FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, num_chunks_dim, DimConstraint::Fixed(csize), d_any, DimConstraint::AnyPos], same_dtype_as_arg: None },
-        DecayKind::PerKeyDim => FormalBufferSpec { dtype_mask: f32_mask, rank: Some(4), dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, num_chunks_dim, DimConstraint::Fixed(csize), DimConstraint::Fixed(spec.key_dim), DimConstraint::AnyPos], same_dtype_as_arg: None },
+        DecayKind::PerHead => FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, num_chunks_dim, DimConstraint::Fixed(csize.into()), d_any, DimConstraint::AnyPos], same_dtype_as_arg: None },
+        DecayKind::PerKeyDim => FormalBufferSpec { dtype_mask: f32_mask, rank: Some(4), dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, num_chunks_dim, DimConstraint::Fixed(csize.into()), DimConstraint::Fixed(spec.key_dim.into()), DimConstraint::AnyPos], same_dtype_as_arg: None },
         DecayKind::None => FormalBufferSpec { dtype_mask: f32_mask, rank: None, dims: [d_any, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None },
     };
     let mut arg_specs = vec![k_spec, v_spec, g_spec];
@@ -419,7 +419,7 @@ fn build_recurrence_formal_abi(
     if spec.delta_rule {
         param_roles.push(FormalParamRole::DeviceArg(3));
         scalar_rules.push(ScalarParamRule::Any);
-        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, num_chunks_dim, DimConstraint::Fixed(csize), d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
+        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(3), dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, num_chunks_dim, DimConstraint::Fixed(csize.into()), d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
     }
     let (out_d2, out_d3) = match spec.stage {
         RecurrenceStage::IntraChunkSolve => (csize, csize),
@@ -432,8 +432,8 @@ fn build_recurrence_formal_abi(
         dims: [
             DimConstraint::EqArgDim { arg: 0, dim: 0 },
             num_chunks_dim,
-            DimConstraint::Fixed(out_d2),
-            DimConstraint::Fixed(out_d3),
+            DimConstraint::Fixed(out_d2.into()),
+            DimConstraint::Fixed(out_d3.into()),
             d_any,
         ],
         same_dtype_as_arg: None,

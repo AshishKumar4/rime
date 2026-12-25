@@ -1,9 +1,17 @@
 //! MLIR bytecode, as StableHLO's portable artifacts and JAX's modules use it: operations of the VHLO, builtin and
 //! Shardy dialects. After MLIR's `BytecodeFormat.md`, `BytecodeReader.cpp` and `BuiltinDialectBytecode.td`.
 
+
 use super::cursor::Cursor;
 use super::text::Parser;
 use super::{Attr, Block, BlockId, Malformed, Module, Op, Type, TypeId, ValueId, element_bits, vhlo};
+
+/// The floats of fewer bits than 16 that MLIR's builtin dialect writes as its types 21 to 32, in order
+/// (`BuiltinDialectTypes` in its `BuiltinDialectBytecode.td`), as Shardy's operations have them where VHLO's have its own.
+const SMALL_FLOATS: [&str; 12] = [
+    "tf32", "f8E5M2", "f8E4M3", "f8E4M3FN", "f8E5M2FNUZ", "f8E4M3FNUZ", "f8E4M3B11FNUZ", "f8E3M4", "f4E2M1FN", "f6E2M3FN",
+    "f6E3M2FN", "f8E8M0FNU",
+];
 
 pub(super) const MAGIC: &[u8] = b"ML\xefR";
 
@@ -296,6 +304,7 @@ impl<'a> Reader<'a> {
             ("builtin", 4) => Type::Element("f16".into()),
             ("builtin", 5) => Type::Element("f32".into()),
             ("builtin", 6) => Type::Element("f64".into()),
+            ("builtin", code @ 21..=32) => Type::Element(SMALL_FLOATS[code as usize - 21].into()),
             // Others say no more than that this module cannot be run, which naming them does better.
             (dialect, code) => return Ok((Type::Other(format!("{dialect} type {code}")), None)),
         };
