@@ -7,7 +7,7 @@
 
 use rime_facts::TargetSm;
 
-use crate::codegen::abi::FormalKernelAbi;
+use crate::codegen::abi::{DimConstraint, FormalKernelAbi};
 use crate::codegen::hooks::emit::{Site, defect, emit};
 use crate::codegen::hooks::{Binary, Builder, Dtype, HookError, Index, Program, Unary};
 use crate::codegen::gemm::plan::{
@@ -580,8 +580,9 @@ pub(crate) fn emit_stage_block_scales_to_smem(
 }
 
 /// Formats a Hopper `wgmma.mma_async.sync.aligned` SS-mode instruction with dtype-exact trailing
-/// operands: FP16/BF16 carry `(scale_d, scale_a, scale_b, trans_a, trans_b)` = `(1, 1, 1, 0, tb)`,
-/// whereas FP8 and TF32 take only `(1, 1, 1)` (K-major only in Hopper WGMMA hardware).
+/// operands: FP16/BF16 carry `(scale_d, scale_a, scale_b, trans_a, trans_b)` = `(1, 1, 1, ta, tb)`, an
+/// operand transposed where it lies MN-major, whereas FP8 and TF32 take only `(1, 1, 1)` (K-major only in Hopper
+/// WGMMA hardware).
 pub fn format_hopper_wgmma_ss_inst_major(
     dtype: MmaDType,
     n: u32,
@@ -589,13 +590,13 @@ pub fn format_hopper_wgmma_ss_inst_major(
     acc_list: &str,
     desc_a: &str,
     desc_b: &str,
-    trans_b: bool,
+    (trans_a, trans_b): (bool, bool),
 ) -> String {
     let dt = dtype.ptx_elem();
-    let tb = u8::from(trans_b);
+    let (ta, tb) = (u8::from(trans_a), u8::from(trans_b));
     match dtype {
         MmaDType::Bf16 | MmaDType::F16 => format!(
-            "wgmma.mma_async.sync.aligned.m64n{n}k{k}.f32.{dt}.{dt} {{{acc_list}}}, {desc_a}, {desc_b}, 1, 1, 1, 0, {tb};"
+            "wgmma.mma_async.sync.aligned.m64n{n}k{k}.f32.{dt}.{dt} {{{acc_list}}}, {desc_a}, {desc_b}, 1, 1, 1, {ta}, {tb};"
         ),
         _ => format!(
             "wgmma.mma_async.sync.aligned.m64n{n}k{k}.f32.{dt}.{dt} {{{acc_list}}}, {desc_a}, {desc_b}, 1, 1, 1;"
@@ -612,7 +613,7 @@ pub fn format_hopper_wgmma_ss_inst(
     desc_a: &str,
     desc_b: &str,
 ) -> String {
-    format_hopper_wgmma_ss_inst_major(dtype, n, k, acc_list, desc_a, desc_b, false)
+    format_hopper_wgmma_ss_inst_major(dtype, n, k, acc_list, desc_a, desc_b, (false, false))
 }
 
 /// How an N-minor B (`B[K, N]`, `W[G, K, N]`) lies in the stages of `plan`; `None` where it lies K-minor, transposed.
@@ -1116,7 +1117,6 @@ pub(crate) fn emit_resolve_tile_row(
     body: &mut Vec<String>,
     row_src: TileRowSource<'_>,
     lr_reg: &str,
-    pfx_lbl: &str,
     base: Option<&str>,
 ) -> Option<String> {
     match row_src {
@@ -1135,16 +1135,17 @@ pub(crate) fn emit_resolve_tile_row(
             body.push(format!("add.u32 {lr_reg}, {base_row}, {lr_reg};"));
             body.push(format!("setp.lt.u32 %p_r_in, {lr_reg}, {row_lim};"));
             body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
+            // The table's entry loaded under the row's predicate, no branch around it: a tile's rows' loads, each
+            // its own piece's, issue together rather than each after the last's (row 20047: a gathered decode's
+            // copies waited for sixteen loads in turn a step).
             body.push("mov.u32 %r_src_row, 0;".into());
-            body.push(format!("@!%p_r_in bra {pfx_lbl}_G;"));
             body.push(format!("mul.wide.u32 %rd_ep_off, {lr_reg}, 4;"));
             body.push(format!("add.u64 %rd_ep_ptr, {gather_ptr}, %rd_ep_off;"));
-            body.push("ld.global.u32 %r_src_row, [%rd_ep_ptr];".into());
+            body.push("@%p_r_in ld.global.u32 %r_src_row, [%rd_ep_ptr];".into());
             body.push("setp.lt.u32 %p_k_in, %r_src_row, 0x80000000;".into());
             body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
             body.push(format!("setp.lt.u32 %p_k_in, %r_src_row, {m_src};"));
             body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
-            body.push(format!("{pfx_lbl}_G:"));
             body.push(format!("selp.u32 {lr_reg}, %r_src_row, 0, %p_r_in;"));
         }
         TileRowSource::SwigluHalves {
@@ -1191,8 +1192,21 @@ pub(crate) fn emit_resolve_tile_row(
     base.map(str::to_string)
 }
 
+/// How a staged tile's rows lie in shared memory (`emit_stage_rowmajor_tile_to_smem`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageLayout {
+    /// Each row whole after the last.
+    Rows,
+    /// The tensor cores' core matrices: 8 rows of 16 bytes together (LBO 128, SBO eight rows).
+    CoreMatrix,
+    /// Each row whole after the last, its 16-byte pieces swizzled by its row (piece `p` of row `r` at piece
+    /// `p ^ (r & mask)`): the same piece of eight rows in eight distinct banks where a row holds eight pieces or
+    /// more, as `ldmatrix.trans` reads an N-minor B (`NMinorB`).
+    Swizzled { mask: u32 },
+}
+
 /// Copies the row-major tile `[tile_rows, tile_k]` from global memory to `[sbase + smem_off .. +total_bytes]` in shared
-/// memory, zeros where a row or its columns end.
+/// memory as `layout` lays its rows, zeros where a row or its columns end.
 ///
 /// The threads copy pieces of 16 bytes with `cp.async.cg` where every piece starts at a multiple of 16 bytes: the operand
 /// at `gptr` does, and its rows of `k_bytes` lie a multiple of 16 bytes apart. Otherwise they load and store one element
@@ -1211,7 +1225,37 @@ pub fn emit_stage_rowmajor_tile_to_smem(
     k_bytes: &str,
     k_off: &str,
     row_src: TileRowSource<'_>,
-    core_matrix_layout: bool,
+    layout: StageLayout,
+    tag: &str,
+) {
+    emit_stage_rows(
+        body, dtype, (tile_rows, tile_k), threads, (sbase, smem_off), gptr, (k_bytes, k_off), row_src, layout,
+        Copies::Either, tag,
+    );
+}
+
+/// How a staged tile's pieces are copied (`emit_stage_rows`): 16 bytes at a time by `cp.async` where every piece
+/// starts at a multiple of 16 bytes, which the launch tells (its operand's start and its rows' length, `Either`),
+/// or element by element (`Elements`: rows no ABI holds to whole pieces).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Copies {
+    Either,
+    Elements,
+}
+
+/// [`emit_stage_rowmajor_tile_to_smem`], its pieces copied as `copies` says.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_stage_rows(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    (tile_rows, tile_k): (u32, u32),
+    threads: u32,
+    (sbase, smem_off): (&str, u32),
+    gptr: &str,
+    (k_bytes, k_off): (&str, &str),
+    row_src: TileRowSource<'_>,
+    layout: StageLayout,
+    copies: Copies,
     tag: &str,
 ) {
     let (elem_bytes, ty, elem, zero) = match dtype {
@@ -1224,20 +1268,26 @@ pub fn emit_stage_rowmajor_tile_to_smem(
     let vec_stride = threads * 16;
     let n_vecs = total_bytes.div_ceil(vec_stride).max(1);
 
-    body.push(format!("cvt.u32.u64 %r_remk, {gptr};"));
-    body.push(format!("or.b32 %r_remk, %r_remk, {k_bytes};"));
-    // A gated pair's values in their own buffer are read 16 bytes at a time only where it too is aligned.
-    if let TileRowSource::SwigluHalves { up: Some(up), .. } = row_src {
-        body.push(format!("cvt.u32.u64 %r_lr, {up};"));
-        body.push("or.b32 %r_remk, %r_remk, %r_lr;".into());
+    let paths: &[bool] = match copies {
+        Copies::Either => &[true, false],
+        Copies::Elements => &[false],
+    };
+    if copies == Copies::Either {
+        body.push(format!("cvt.u32.u64 %r_remk, {gptr};"));
+        body.push(format!("or.b32 %r_remk, %r_remk, {k_bytes};"));
+        // A gated pair's values in their own buffer are read 16 bytes at a time only where it too is aligned.
+        if let TileRowSource::SwigluHalves { up: Some(up), .. } = row_src {
+            body.push(format!("cvt.u32.u64 %r_lr, {up};"));
+            body.push("or.b32 %r_remk, %r_remk, %r_lr;".into());
+        }
+        body.push("and.b32 %r_remk, %r_remk, 15;".into());
+        body.push("setp.ne.u32 %p_v, %r_remk, 0;".into());
+        body.push(format!("@%p_v bra L_SCAL_{tag};"));
     }
-    body.push("and.b32 %r_remk, %r_remk, 15;".into());
-    body.push("setp.ne.u32 %p_v, %r_remk, 0;".into());
-    body.push(format!("@%p_v bra L_SCAL_{tag};"));
 
-    for whole in [true, false] {
+    for &whole in paths {
         let path = if whole { "CP" } else { "EL" };
-        if !whole {
+        if !whole && copies == Copies::Either {
             body.push(format!("bra L_STG_DONE_{tag};"));
             body.push(format!("L_SCAL_{tag}:"));
         }
@@ -1248,11 +1298,26 @@ pub fn emit_stage_rowmajor_tile_to_smem(
             } else {
                 body.push(format!("add.u32 %r_off, %r_t16, {off_bytes};"));
             }
-            body.push(format!("setp.lt.u32 %p_v, %r_off, {total_bytes};"));
-            body.push(format!("@!%p_v bra L_{path}_{tag}_{v};"));
+            // Every thread's pieces within the tile where it is whole rounds of them: no branch between the pieces'
+            // copies, whose loads then issue together.
+            if !total_bytes.is_multiple_of(vec_stride) {
+                body.push(format!("setp.lt.u32 %p_v, %r_off, {total_bytes};"));
+                body.push(format!("@!%p_v bra L_{path}_{tag}_{v};"));
+            }
             body.push(format!("div.u32 %r_lr, %r_off, {row_bytes};"));
             body.push(format!("rem.u32 %r_lc, %r_off, {row_bytes};"));
-            if core_matrix_layout {
+            if let StageLayout::Swizzled { mask } = layout {
+                // A row's pieces swizzled by its row (`StageLayout::Swizzled`): `off` with its piece's low bits
+                // flipped by the row's, the row still whole after the last.
+                body.push(format!("and.b32 %r_dst, %r_lr, {mask};"));
+                body.push("shl.b32 %r_dst, %r_dst, 4;".into());
+                body.push("xor.b32 %r_dst, %r_dst, %r_off;".into());
+                body.push(format!("add.u32 %r_dst, {sbase}, %r_dst;"));
+                if smem_off > 0 {
+                    body.push(format!("add.u32 %r_dst, %r_dst, {smem_off};"));
+                }
+            }
+            if layout == StageLayout::CoreMatrix {
                 // Core matrix (8 rows x 16B = 128B, LBO = 128, SBO = 8 * row_bytes).
                 body.push("shr.u32 %r_dst, %r_lr, 3;".into());
                 body.push(format!("mul.lo.u32 %r_dst, %r_dst, {};", 8 * row_bytes));
@@ -1271,9 +1336,8 @@ pub fn emit_stage_rowmajor_tile_to_smem(
             }
             body.push(format!("add.u32 %r_lc, %r_lc, {k_off};"));
             body.push(format!("setp.lt.u32 %p_k_in, %r_lc, {k_bytes};"));
-            let row_base = emit_resolve_tile_row(body, row_src, "%r_lr", &format!("L_{path}R_{tag}_{v}"), Some(gptr))
-                .unwrap_or_default();
-            if !core_matrix_layout {
+            let row_base = emit_resolve_tile_row(body, row_src, "%r_lr", Some(gptr)).unwrap_or_default();
+            if layout == StageLayout::Rows {
                 if smem_off == 0 {
                     body.push(format!("add.u32 %r_dst, {sbase}, %r_off;"));
                 } else {
@@ -1302,6 +1366,123 @@ pub fn emit_stage_rowmajor_tile_to_smem(
         }
     }
     body.push(format!("L_STG_DONE_{tag}:"));
+}
+
+/// An N-minor B as an `mma.sync` stage holds it (`B[K, N]`, a 16-bit element's): the tile's `[tile_k, tile_n]` rows
+/// as they lie, each copied by `cp.async` (`emit_stage_rowmajor_tile_to_smem`, `StageLayout::Swizzled`), and
+/// each fragment read across its rows by `ldmatrix.trans`. Copied through a transpose element by element, a step
+/// waited for every load of its tile in turn and read each a row of N apart (an A100's 64-row decode products 50
+/// times slower than its tensor cores, row 20047).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NMinorB {
+    /// The tile's columns, a row of the stage.
+    pub(crate) tile_n: u32,
+    /// A warp's columns of the tile.
+    pub(crate) warp_n: u32,
+    /// Whether B's rows are whole 16-byte pieces (N a multiple of 8, as the kernel's ABI states, `n_rule`), copied
+    /// 16 bytes at a time where the operand starts on one (a view may start past one); else element by element.
+    pub(crate) aligned: bool,
+}
+
+impl NMinorB {
+    /// The stage of an `mma.sync` kernel planned as `plan` whose B lies N-minor (`b_kn`), neither a gated pair's nor
+    /// read through a program (`b_read`): one where `ldmatrix.trans` reads its 16-bit elements, every column a warp
+    /// reads in its own whole pieces. Its kernel and its ABI ask it alike.
+    pub(crate) fn planned(req: GemmPlanRequest, plan: GemmLaunchPlan, b_kn: bool, b_read: bool) -> Option<Self> {
+        let mma_sync =
+            matches!(plan.family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma);
+        let warp_n = (plan.tile_n / 2).max(8);
+        (b_kn
+            && mma_sync
+            && !plan.b_uses_tma
+            && !req.epilogue.is_gated_packed()
+            && !b_read
+            && matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16)
+            && warp_n.is_multiple_of(8))
+        .then_some(Self { tile_n: plan.tile_n, warp_n, aligned: req.n.is_multiple_of(8) })
+    }
+
+    /// The rule its kernel's ABI states of B's N: whole 16-byte pieces a row where it copies them so.
+    pub(crate) fn n_rule(self) -> Option<DimConstraint> {
+        self.aligned.then_some(DimConstraint::LogicalMultipleOf(8))
+    }
+
+    const fn row_bytes(self) -> u32 {
+        self.tile_n * 2
+    }
+
+    /// The row bits a piece is swizzled by: the largest of eight a row's pieces hold whole runs of.
+    const fn mask(self) -> u32 {
+        let run = (self.row_bytes() / 16).isolate_lowest_one();
+        (if run > 8 { 8 } else { run }) - 1
+    }
+
+    /// Registers the stage uses beside the kernel's.
+    pub(crate) fn registers() -> PtxRegDecl {
+        PtxRegDecl::named(PtxType::U32, &["%r_nb_row", "%r_nb_col", "%r_nb_lk", "%r_nb_lx", "%r_nb_wp", "%r_nb_p"])
+    }
+
+    /// Copies steps `[k_start, k_start + tile_k)` of the tile at column `col` of B at `gptr` (`n` columns a row,
+    /// `k` rows) to byte `smem_off` of the stage at `sbase`, zeros past either.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_copy(
+        self,
+        body: &mut Vec<String>,
+        dtype: MmaDType,
+        tile_k: u32,
+        threads: u32,
+        (sbase, smem_off): (&str, u32),
+        gptr: &str,
+        (n, col): (&str, &str),
+        (k, k_start): (&str, &str),
+        tag: &str,
+    ) {
+        body.push(format!("shl.b32 %r_nb_row, {n}, 1;"));
+        body.push(format!("shl.b32 %r_nb_col, {col}, 1;"));
+        emit_stage_rows(
+            body,
+            dtype,
+            (tile_k, self.tile_n),
+            threads,
+            (sbase, smem_off),
+            gptr,
+            ("%r_nb_row", "%r_nb_col"),
+            TileRowSource::Direct { base_row: k_start, row_lim: k },
+            StageLayout::Swizzled { mask: self.mask() },
+            if self.aligned { Copies::Either } else { Copies::Elements },
+            tag,
+        );
+    }
+
+    /// Each thread's place in the fragments it reads, once `warp_col` holds its warp's index along N: its row of the
+    /// sixteen an `ldmatrix.trans` reads, that row's swizzle and its warp's first piece.
+    pub(crate) fn emit_lanes(self, body: &mut Vec<String>, warp_col: &str) {
+        body.push("and.b32 %r_nb_lk, %r_tid, 15;".into());
+        body.push(format!("and.b32 %r_nb_lx, %r_nb_lk, {};", self.mask()));
+        body.push(format!("mul.lo.u32 %r_nb_lk, %r_nb_lk, {};", self.row_bytes()));
+        body.push(format!("mul.lo.u32 %r_nb_wp, {warp_col}, {};", self.warp_n / 8));
+    }
+
+    /// Loads the B fragment (`regs`, an `m16n8k16`'s two) of steps `[16 ks, 16 ks + 16)` and the warp's columns
+    /// `[8 ni, 8 ni + 8)` from the stage at byte `b_off` of `sbase`.
+    pub(crate) fn emit_fragment(
+        self,
+        body: &mut Vec<String>,
+        (sbase, b_off): (&str, u32),
+        (ks, ni): (u32, u32),
+        regs: [&str; 2],
+    ) {
+        body.push(format!("add.u32 %r_nb_p, %r_nb_wp, {ni};"));
+        body.push("xor.b32 %r_nb_p, %r_nb_p, %r_nb_lx;".into());
+        body.push("shl.b32 %r_nb_p, %r_nb_p, 4;".into());
+        body.push("add.u32 %r_nb_p, %r_nb_p, %r_nb_lk;".into());
+        let at = b_off + ks * 16 * self.row_bytes();
+        if at > 0 {
+            body.push(format!("add.u32 %r_nb_p, %r_nb_p, {at};"));
+        }
+        body.push(format!("add.u32 %r_nb_p, %r_nb_p, {sbase};"));
+        body.push(format!("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {{{},{}}}, [%r_nb_p];", regs[0], regs[1]));
+    }
 }
 
 /// Cooperatively transposes a `[tile_k, tile_n]` slice of N-minor global `B[K, N]` (`n_reg` its rows' length: a
@@ -1363,8 +1544,7 @@ pub fn emit_stage_kn_b_tile_to_smem(
     }
     body.push(format!("add.u32 %r_lc, %r_lc, {k_start_reg};"));
     body.push(format!("setp.lt.u32 %p_k_in, %r_lc, {k_reg};"));
-    let row_base =
-        emit_resolve_tile_row(body, row_src, "%r_lr", &format!("L_KNR_{tag}"), Some(gptr)).unwrap_or_default();
+    let row_base = emit_resolve_tile_row(body, row_src, "%r_lr", Some(gptr)).unwrap_or_default();
     body.push("mov.u32 %r_cvt, 0;".into());
     body.push("mov.u16 %uh0, 0;".into());
     body.push(format!("@!%p_r_in bra L_KNS_{tag};"));

@@ -919,7 +919,7 @@ mod tests {
             "%f0,%f1,%f2,%f3",
             "%rd_da",
             "%rd_db",
-            false,
+            (false, false),
         )
     }
 

@@ -20,6 +20,16 @@ fn dtype(tag: &str) -> PyResult<Dtype> {
     Dtype::parse(tag).map_err(|_| val_err(format!("unknown hook dtype {tag:?}")))
 }
 
+/// A side operand's dtype and layout as `side` and `declare` name them.
+fn laid(dtype_tag: &str, group: bool, row: &str, col: &str) -> PyResult<(Dtype, Index)> {
+    let index = Index {
+        group,
+        row: Axis::parse(row).map_err(hook_err)?,
+        col: Axis::parse(col).map_err(hook_err)?,
+    };
+    Ok((dtype(dtype_tag)?, index))
+}
+
 /// Builds one element program; each method returns the index of the value it makes.
 #[pyclass(name = "HookBuilder")]
 struct HookBuilder {
@@ -73,13 +83,21 @@ impl HookBuilder {
     /// say (`-` broadcast, `*` each, `/span` a block's, `%period` a period's, `@span.at.count` the `at`-th of
     /// each block's `count` values).
     fn side(&mut self, dtype_tag: &str, group: bool, row: &str, col: &str) -> PyResult<usize> {
-        let index = Index {
-            group,
-            row: Axis::parse(row).map_err(hook_err)?,
-            col: Axis::parse(col).map_err(hook_err)?,
-        };
-        let dtype = dtype(dtype_tag)?;
+        let (dtype, index) = laid(dtype_tag, group, row, col)?;
         let made = self.building()?.side(dtype, index);
+        self.made(made)
+    }
+
+    /// A side operand held whole declared as `side` lays it (one axis `#*/count` or `+*/count`, every slot or
+    /// part of its `count` entries), read entry by entry (`entry`): its place among the program's sides.
+    fn declare(&mut self, dtype_tag: &str, group: bool, row: &str, col: &str) -> PyResult<u8> {
+        let (dtype, index) = laid(dtype_tag, group, row, col)?;
+        self.building()?.declare(dtype, index).map_err(hook_err)
+    }
+
+    /// Entry `at` of the side held whole `declare` made `side`, at the element.
+    fn entry(&mut self, side: u8, at: u16) -> PyResult<usize> {
+        let made = self.building()?.entry(side, at);
         self.made(made)
     }
 

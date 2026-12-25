@@ -481,7 +481,11 @@ impl Graph {
             ranges.push((range, argument.written));
             addresses[argument.slot] = range.0;
         }
-        let moved = addresses != self.layout.addresses;
+        // Of the slots of arguments, those somewhere else than in the last replay.
+        let moved: Vec<usize> = (self.arguments.iter())
+            .map(|argument| argument.slot)
+            .filter(|slot| addresses[*slot] != self.layout.addresses[*slot])
+            .collect();
         self.layout.addresses = addresses;
         match &mut self.state {
             // Nothing is lost if the arguments do not fit.
@@ -494,11 +498,15 @@ impl Graph {
                 uses,
                 current,
             } => {
-                *current &= !moved;
-                if !*current {
-                    rebind(&self.gpu, &self.layout, executable, uses)?;
-                    *current = true;
+                // Only the nodes that use what moved change: a decode step's weights and caches stay where they are.
+                let changed = |action: &Action| !*current || action.slots().any(|slot| moved.contains(&slot));
+                let uses: Vec<&(usize, sys::CUgraphNode, Action)> =
+                    uses.iter().filter(|(_, _, action)| changed(action)).collect();
+                if !uses.is_empty() {
+                    *current = false;
+                    rebind(&self.gpu, &self.layout, executable, &uses)?;
                 }
+                *current = true;
             }
             State::Lost => {}
         }
@@ -681,7 +689,7 @@ fn rebind(
     gpu: &Gpu,
     layout: &Layout,
     run: &Run,
-    uses: &[(usize, sys::CUgraphNode, Action)],
+    uses: &[&(usize, sys::CUgraphNode, Action)],
 ) -> Result<(), RuntimeError> {
     // All that can be wrong with the arguments is found before any node changes.
     let mut works = Vec::new();
@@ -700,7 +708,7 @@ fn rebind(
     let mut works = works.into_iter();
     let context = gpu.context();
     context.bind_to_thread()?;
-    for &(nth, node, ref action) in uses {
+    for &&(nth, node, ref action) in uses {
         let launchable = run.executables[nth].launchable();
         let mut params = match *action {
             Action::Launch { .. } => {
