@@ -385,10 +385,14 @@ fn emit_tile_count(body: &mut Vec<String>, spec: &AttentionCodegenSpec, threads:
 
 /// Whether `bwd` skips empty query tiles by scanning `spans.bits` in 32-tile chunks.
 fn bwd_skips_bits(spec: &AttentionCodegenSpec) -> bool {
+    // A Hopper warpgroup's 255 registers hold a dropout's state or the skipped walk's bookkeeping, not both: wide heads
+    // with a dropout spilled 288 bytes a thread with both on sm_90a.
+    let wgmma = matches!(spec.tile_family(), Ok((NvidiaIsaFamily::HopperWgmmaTma, _)));
     spec.surface.spans.is_some_and(|s| s.bits)
         && !spec.surface.fill
         && !takes_turns(spec)
         && spec.block_kv.is_multiple_of(32)
+        && !(wgmma && spec.surface.dropout.is_some())
 }
 
 const BWD_Q_CHUNK: u32 = 32;
@@ -750,12 +754,15 @@ fn emit_query_ring(
         if !uses_tma {
             body.push("cp.async.commit_group;".into());
         }
-        body.extend([
-            "L_QR_PRE_CHK:".into(),
-            "setp.gt.u32 %p_loads, %r_pre_left, 1;".into(),
-            "@%p_loads sub.u32 %r_pre_left, %r_pre_left, 1;".into(),
-            "@%p_loads bra L_QR_MAIN;".into(),
-        ]);
+        // The ring's first loads, one a stage: a ring of one stage has no more to make before its first step.
+        body.push("L_QR_PRE_CHK:".into());
+        if spec.stages > 1 {
+            body.extend([
+                "setp.gt.u32 %p_loads, %r_pre_left, 1;".into(),
+                "@%p_loads sub.u32 %r_pre_left, %r_pre_left, 1;".into(),
+                "@%p_loads bra L_QR_MAIN;".into(),
+            ]);
+        }
         // Walk boundary / completion checks: each walk's `done` is emitted once.
         if n_walks == 1 {
             body.extend([
