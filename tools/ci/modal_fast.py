@@ -18,6 +18,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -182,8 +183,43 @@ def _run_step(name: str, cmd: list[str], cwd: Path, env: dict[str, str]) -> dict
     }
 
 
+def _purge_workspace_artifacts(target_dir: Path) -> None:
+    """Drop cached workspace `rime-*` artifacts while keeping third-party deps and CMake caches hot.
+
+    Prevents cross-SHA mtime-skew staleness and `StableCrateId` collisions when concurrent Modal
+    containers share one persistent `CARGO_TARGET_DIR` Volume.
+    """
+    if not target_dir.exists():
+        return
+    for profile_dir in (
+        target_dir / "release",
+        target_dir / "debug",
+        target_dir / "x86_64-unknown-linux-gnu" / "release",
+        target_dir / "x86_64-unknown-linux-gnu" / "debug",
+    ):
+        if not profile_dir.exists():
+            continue
+        for top_pat in ("librime_*", "lib_rime*"):
+            for p in profile_dir.glob(top_pat):
+                p.unlink(missing_ok=True)
+        deps = profile_dir / "deps"
+        if deps.exists():
+            for dep_pat in ("librime_*", "rime_*", "lib_rime*", "_rime*"):
+                for p in deps.glob(dep_pat):
+                    if p.is_dir():
+                        shutil.rmtree(p, ignore_errors=True)
+                    else:
+                        p.unlink(missing_ok=True)
+        fp = profile_dir / ".fingerprint"
+        if fp.exists():
+            for fp_pat in ("rime-*", "_rime-*"):
+                for p in fp.glob(fp_pat):
+                    shutil.rmtree(p, ignore_errors=True)
+
+
 def _checkout_and_toolchain(sha: str, repo_url: str, env: dict[str, str]) -> Path:
     # Fixed checkout path keeps rustc StableCrateId identical across SHAs sharing CARGO_TARGET_DIR.
+    _purge_workspace_artifacts(Path(env["CARGO_TARGET_DIR"]))
     work = Path("/tmp/rime-src")
     subprocess.run(["rm", "-rf", str(work)], check=True)
     work.mkdir(parents=True)
