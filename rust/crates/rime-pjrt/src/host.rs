@@ -158,7 +158,10 @@ impl HostProgram {
                     let mut results: Vec<Bytes> = step.writes.iter().map(made).collect();
                     match (to_host, ins.first(), results.first_mut()) {
                         (true, Some(sent), _) => transfers.send(channel, sent)?,
-                        (false, _, Some(got)) => transfers.receive(channel, Rc::make_mut(got))?,
+                        (false, _, Some(got)) => {
+                            let got: &mut Vec<u8> = Rc::make_mut(got);
+                            transfers.receive(channel, got)?;
+                        }
                         _ => return Err(Error::internal("a transfer has nothing to send or receive")),
                     }
                     results

@@ -1117,6 +1117,8 @@ impl Builder<'_> {
             let given = self.layout.uses_arguments(node);
             nodes.push(match node.action {
                 Action::Collective { .. } => self.collective(graph, &waits)?,
+                // The host's, between the graphs of a run (`pieces`).
+                Action::Transfer { .. } => self.empty(graph, &waits)?,
                 Action::Launch { .. } | Action::Fill { .. } | Action::Copy { .. } => {
                     let added = self.plain(graph, &waits, &node.action)?;
                     if given {
