@@ -59,7 +59,7 @@ use rime_ptx::codegen::recurrence::chunk_fwd::{
     emit_recurrence_chunk_fwd_h_ptx, emit_recurrence_chunk_fwd_o_ptx, emit_recurrence_chunk_fwd_wu_ptx,
     emit_recurrence_chunk_wu_bwd_ptx,
 };
-use rime_ptx::codegen::recurrence::walk::{ChannelWalkSpec, WalkKind, emit_channel_walk_with_facts};
+use rime_ptx::codegen::recurrence::walk::{ChannelWalkSpec, WalkKind, WalkSlots, emit_channel_walk_with_facts};
 use rime_ptx::codegen::recurrence::conv1d::{
     ConvPiece, conv1d_scratch, derive_conv1d_layout, emit_depthwise_conv1d_bwd_sums_ptx_with_facts,
 };
@@ -3807,7 +3807,11 @@ fn channel_walk_to_py<'py>(
 /// C, N]` fp32, the optional `bias [C]` fp32 and `starts [B, T]` S32, to `y`, `final` and each span's entering
 /// states) or its `backward` (with the forward's entering states in the state's place, `dy` and `dfinal`, to `dx`,
 /// `ddt`, each span's share of `dA`, `dB`, `dC`, each span's share of `dD`, `dstate` and each span's share of
-/// `dbias`): as `codegen_emit_diagonal_scan_ptx` returns them.
+/// `dbias`): as `codegen_emit_diagonal_scan_ptx` returns them. A forked scan (`slots_given` and `slots_held` past
+/// zero, `WalkSlots`) walks each row's documents in place in one span: its `state` the given states `[B, given, N,
+/// C]`, its forks table `[B, T, 2]` S32 after the starts, its held states the forward's result and the backward's
+/// operand after the given ones, the backward returning the given states' gradient in `dstate`'s place and the held
+/// ones' last.
 #[pyfunction]
 #[pyo3(signature = (
     target_sm,
@@ -3825,6 +3829,8 @@ fn channel_walk_to_py<'py>(
     uses_pdl=false,
     span_tokens=0,
     sm_count=0,
+    slots_given=0,
+    slots_held=0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_selective_scan_ptx<'py>(
@@ -3843,11 +3849,14 @@ fn codegen_emit_selective_scan_ptx<'py>(
     uses_pdl: bool,
     span_tokens: u32,
     sm_count: u32,
+    slots_given: u32,
+    slots_held: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
+    let slots = (slots_given > 0 || slots_held > 0).then_some(WalkSlots { given: slots_given, held: slots_held });
     let spec = ChannelWalkSpec {
         target_sm: parse_target_sm(target_sm)?,
-        kind: WalkKind::Selective { states, biased, rows_dtype: rows_dtype.map_or(Ok(io), parse_io_dtype)? },
+        kind: WalkKind::Selective { states, biased, rows_dtype: rows_dtype.map_or(Ok(io), parse_io_dtype)?, slots },
         io_dtype: io,
         gate_dtype: gate_dtype.map_or(Ok(io), parse_io_dtype)?,
         gate_group: 1,
@@ -3996,6 +4005,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
         slots: ChunkSlots::NONE,
         gated: false,
         readout: ChunkReadout::After,
+        wide: false,
         req: RecurrencePlanRequest {
             kind: if is_wy_key {
                 RecurrenceKernelKind::ChunkBwdWyKey
@@ -4096,6 +4106,7 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
         slots: ChunkSlots::NONE,
         gated: false,
         readout: ChunkReadout::After,
+        wide: false,
         req: RecurrencePlanRequest {
             kind,
             dtype: io.to_mma_dtype(),

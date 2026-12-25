@@ -249,7 +249,7 @@ fn row_norm_mixed_dtypes_total_and_epilogue_match_truth() {
     // 3. R1.1: inverse_rounded backward with F32 x and BF16 dy rounds both direct and correction
     //    terms to `out_dtype` (BF16) before joining (Dew norm_swiglu.py:821-824,868).
     let ir_cols = 64usize;
-    let ir_x: Vec<f32> = (0..ir_cols).map(|c| if c % 2 == 0 { 1.00390625 } else { 0.99609375 }).collect();
+    let ir_x: Vec<f32> = (0..ir_cols).map(|c| if c % 2 == 0 { 1.0 + 1.0 / 256.0 } else { 1.0 - 1.0 / 256.0 }).collect();
     let ir_dy: Vec<f32> = (0..ir_cols).map(|c| bf16_round(if c == 0 { 1.5 } else { 0.5 })).collect();
     let ir_sq: f32 = ir_x.iter().map(|&v| v * v).sum();
     let ir_msq = ir_sq / ir_cols as f32 + eps;

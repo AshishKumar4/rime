@@ -32,7 +32,7 @@ pub use plan::{
     AttentionLaunchPlan, BackwardMakes, GRADIENTS_MADE, checked_tile_cols, output_delta_resources, passes_take,
     AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind, CUDA_MAX_GRID_X,
     CUDA_MAX_GRID_YZ, PrefillResources, PrefillTileConfig, backward_columns, blackwell_prefill_consumers, owns_probability_tile, splits_key_tile,
-    blackwell_prefill_lookahead, derive_attention_gqa_ratio, derive_attention_plan,
+    blackwell_prefill_lookahead, derive_attention_gqa_ratio,
     decode_merge_smem_bytes, decode_packed_heads, decode_pages_line_up, decode_runs_on_forward, tensor_cores_take_decode,
     derive_decode_gqa_group_tile, derive_decode_kv_splits, derive_prefill_resources, derive_vector_decode_plan,
     validate_paged_kv_alignment,
@@ -450,7 +450,7 @@ impl AttentionCodegenSpec {
     /// The tile's family and the CTAs that share it, where its extents are ones the family takes
     /// (`plan::validate_prefill_tiles`): checked before anything walks the tiles.
     pub(super) fn tile_family(&self) -> Result<(NvidiaIsaFamily, u32), IsaLegalityError> {
-        let family = isa_family_for(self.target_sm)?;
+        let family = products_family(isa_family_for(self.target_sm)?, self.dtype);
         let is_blackwell_dc = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
         let is_bwd = matches!(self.direction, AttentionDirection::BackwardDkvDq);
         if is_bwd && self.uses_cta_group_2 {
@@ -570,6 +570,33 @@ fn rope_fits(rope: surface::Rope, head_dim: u32) -> bool {
     rope.rotary_dim >= 8 && rope.rotary_dim.is_multiple_of(8) && rope.rotary_dim <= head_dim
 }
 
+/// The facts of a device as attention's products in `dtype` take it (`NvidiaTargetFacts::family`, `products_family`).
+pub const fn products_facts(facts: NvidiaTargetFacts, dtype: MmaDType) -> NvidiaTargetFacts {
+    NvidiaTargetFacts { family: products_family(facts.family, dtype), ..facts }
+}
+
+/// The family whose products attention issues in `dtype` on a target of the `native` family: TF32 on `mma.sync`, its tiles
+/// loaded by TMA, where the target's own are `wgmma` or `tcgen05`. `P · V` reads the values MN-major, which `wgmma` takes
+/// in TF32 not at all and `tcgen05` only swizzled 128 bytes in atoms of 32 (PTX ISA 9.7.18.10, CUTLASS's `MmaTF32Op`), a
+/// layout no tensor map XLA encodes gives.
+pub const fn products_family(native: NvidiaIsaFamily, dtype: MmaDType) -> NvidiaIsaFamily {
+    match (native, dtype) {
+        (NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem, MmaDType::Tf32) => {
+            NvidiaIsaFamily::BlackwellConsumerMmaTma
+        }
+        (family, _) => family,
+    }
+}
+
+/// Derives the launch plan of `req` on the device `facts` describe, as attention's products in its type take it
+/// (`products_facts`).
+pub fn derive_attention_plan(
+    req: AttentionPlanRequest,
+    facts: NvidiaTargetFacts,
+) -> Result<AttentionLaunchPlan, AttentionPlanError> {
+    plan::derive_attention_plan(req, products_facts(facts, req.dtype))
+}
+
 /// Legalizes `spec` for its target's facts and emits native FlashAttention PTX.
 pub fn emit_attention_ptx(
     spec: &AttentionCodegenSpec,
@@ -597,6 +624,7 @@ pub fn plan_attention_with_facts(
     spec: &AttentionCodegenSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedAttentionKernel, EmitError<AttentionPlanError>> {
+    let facts = products_facts(facts, spec.dtype);
     if spec.gqa_ratio == 0 || spec.gqa_ratio > u16::MAX as u32 {
         return Err(AttentionPlanError::InvalidGqaRatio.into());
     }
@@ -838,6 +866,7 @@ pub fn emit_attention_ptx_with_facts(
     spec: &AttentionCodegenSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+    let facts = products_facts(facts, spec.dtype);
     let planned = plan_attention_with_facts(spec, facts)?;
     // A delta call of the output form makes `D` from `O`; of the products form, the backward's own walk does (`bwd`).
     if planned.normalized_spec.surface.delta && !planned.normalized_spec.delta_walks() {
@@ -7687,7 +7716,7 @@ mod kani_proofs {
         let legalized = spec
             .to_isa_request()
             .and_then(|(req, smem, tmem, threads, _)| {
-                legalize_nvidia_request_with_facts(req, facts)
+                legalize_nvidia_request_with_facts(req, products_facts(facts, spec.dtype))
                     .map(|plan| (plan, smem, tmem, threads))
             });
         if let Ok((plan, smem, tmem, threads)) = legalized {
@@ -7706,10 +7735,11 @@ mod kani_proofs {
                 assert!(tmem >= 32 && tmem.is_power_of_two());
             } else {
                 assert_eq!(tmem, 0);
-                // `wgmma` multiplies 16-bit types here, `mma.sync` TF32 too.
+                // `wgmma` multiplies 16-bit types here, `mma.sync` TF32 too, on every target (`products_family`).
                 assert!(
                     matches!(spec.dtype, MmaDType::Bf16 | MmaDType::F16)
-                        || spec.dtype == MmaDType::Tf32 && plan.family != NvidiaIsaFamily::HopperWgmmaTma
+                        || spec.dtype == MmaDType::Tf32
+                            && matches!(plan.family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma)
                 );
             }
         } else if target_sm == TargetSm::Sm100a

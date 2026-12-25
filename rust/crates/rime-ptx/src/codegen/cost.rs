@@ -17,11 +17,11 @@ use rime_facts::work::{
 };
 
 use crate::codegen::attention::{
-    AttentionMask, max_walked_tiles_for_mask, normalize_prefill_swizzle,
+    AttentionMask, derive_attention_plan, max_walked_tiles_for_mask, normalize_prefill_swizzle,
 };
 use crate::codegen::attention::plan::{
     AttentionLaunchPlan, AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind,
-    blackwell_prefill_consumers, derive_attention_plan, prefill_pv_k, value_part, value_parts,
+    blackwell_prefill_consumers, prefill_pv_k, value_part, value_parts,
     values_share_keys,
 };
 use crate::codegen::certify::EmitError;

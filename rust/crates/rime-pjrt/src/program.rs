@@ -186,6 +186,9 @@ pub enum Op {
     /// Each result is the operand at its place.
     #[default]
     Same,
+    /// The operand, kept in this memory: as `annotate_device_placement` asks, which JAX writes to offload what is kept
+    /// for the way back to the host and to bring it back (`spaces`).
+    Place(Space),
     /// The operand, where it is to be split over devices so.
     Constrain(Sharding),
     /// `body`, run by each device on its part, along the axes `manual`, of each operand, for its part of each result.
@@ -1254,9 +1257,9 @@ impl Builder {
                 }
                 (one == out).then_some(Op::Same)
             }
-            // Says which memory its value is to be in, which the function's results say of those it returns.
             ("custom_call", [one], [out]) if self.text(op, "call_target_name")? == "annotate_device_placement" => {
-                (one == out).then_some(Op::Same)
+                let space = self.placement(op)?;
+                (one == out).then_some(Op::Place(space))
             }
             ("custom_call", _, _) if self.text(op, "call_target_name")? == "ragged_all_to_all" => {
                 return self.ragged(op, ins, outs)?.map_or_else(misshapen, Ok);
@@ -1288,6 +1291,16 @@ impl Builder {
         };
         let known = self.symbols.get(&called).copied();
         known.ok_or_else(|| Error::invalid(format!("the program calls {called}, which it does not have")))
+    }
+
+    /// The memory that `annotate_device_placement` asks for, which XLA reads among its annotations
+    /// (`_xla_buffer_placement` of `mhlo.frontend_attributes`).
+    fn placement(&self, op: OpId) -> Result<Space, Error> {
+        const NAME: &str = "mhlo.frontend_attributes";
+        let Attr::Dict(items) = self.value(op, NAME)? else { return self.unfit(op, NAME) };
+        let placed = items.iter().find(|(name, _)| name == "_xla_buffer_placement").map(|(_, attr)| &self.module.attrs[*attr]);
+        let Some(Attr::String(name)) = placed else { return self.unfit(op, NAME) };
+        Space::named(name).ok_or_else(|| Error::unimplemented(format!("memory of kind {name}")))
     }
 
     fn settings(&self, op: OpId) -> Result<Vec<(String, Setting)>, Error> {
@@ -1872,13 +1885,6 @@ fn are_starts(starts: &[Shape], of: &Shape) -> bool {
 }
 
 impl Op {
-    /// What takes dimension `order[i]` of an operand of `dims` to place `i`: a reshape where every dimension it moves
-    /// past another is of size 1, as it then leaves each element where it was.
-    pub(crate) fn transpose(order: Vec<usize>, dims: &[u64]) -> Self {
-        let moved = order.iter().filter(|dim| dims[**dim] != 1);
-        if moved.is_sorted() { Self::Reshape } else { Self::Transpose { dims: order } }
-    }
-
     /// Whether it only moves the elements of its first operand: each of its result is one of those.
     pub(crate) const fn is_move(&self) -> bool {
         matches!(
@@ -1890,6 +1896,13 @@ impl Op {
                 | Self::Slice { .. }
                 | Self::DynamicSlice
         )
+    }
+
+    /// What takes dimension `order[i]` of an operand of `dims` to place `i`: a reshape where every dimension it moves
+    /// past another is of size 1, as it then leaves each element where it was.
+    pub(crate) fn transpose(order: Vec<usize>, dims: &[u64]) -> Self {
+        let moved = order.iter().filter(|dim| dims[**dim] != 1);
+        if moved.is_sorted() { Self::Reshape } else { Self::Transpose { dims: order } }
     }
 
     /// The bodies it has, but for those of a function.
@@ -2219,7 +2232,7 @@ mod tests {
                 let program = program.unwrap_or_else(|why| panic!("{name}.{form}: {why}"));
                 let unknown = program.unknown();
                 // Without Shardy's own operations, what each device does is hidden in calls that nothing here knows.
-                let split = matches!(*name, "manual" | "sharded");
+                let split = matches!(*name, "manual" | "quantized" | "sharded");
                 assert_eq!(unknown.is_empty(), !split || form != "1.9.0.plain.mlirbc", "{name}.{form}: {unknown:?}");
                 assert_eq!(program.partitions, if split { 8 } else { 1 }, "{name}.{form}");
             }
