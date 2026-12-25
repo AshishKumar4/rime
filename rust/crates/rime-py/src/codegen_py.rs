@@ -2912,7 +2912,7 @@ fn codegen_plan_attention_launch<'py>(
         req.kind,
         AttentionScheduleKind::PrefillForward | AttentionScheduleKind::PrefillBackward
     );
-    let (_, plan) = cheapest_attention_request_with_admit(req, (1, 1), &facts, |candidate| {
+    let planned = cheapest_attention_request_with_admit(req, (1, 1), &facts, |candidate| {
         if !is_prefill {
             return Ok(());
         }
@@ -2952,25 +2952,51 @@ fn codegen_plan_attention_launch<'py>(
             packed_heads: candidate.gqa_group_tile,
         };
         plan_attention_with_facts(&spec, facts).map(|_| ())
-    })
-    .map_err(|err| emit_err("attention launch plan", err))?;
+    });
     let d = PyDict::new(py);
-    d.set_item("family", format!("{:?}", plan.family))?;
-    d.set_item("block_q", plan.block_q)?;
-    d.set_item("block_kv", plan.block_kv)?;
-    d.set_item("head_dim", plan.head_dim)?;
-    d.set_item("value_dim", plan.value_dim)?;
-    d.set_item("gqa_ratio", plan.gqa_ratio)?;
-    d.set_item("gqa_packed_q", plan.gqa_packed_q)?;
-    d.set_item("gqa_group_tile", plan.gqa_group_tile)?;
-    d.set_item("uses_tensor_core", plan.uses_tensor_core)?;
-    d.set_item("stages", plan.stages)?;
-    d.set_item("threads_per_block", plan.threads_per_block)?;
-    d.set_item("smem_bytes", plan.smem_bytes)?;
-    d.set_item("tmem_columns", plan.tmem_columns)?;
-    d.set_item("kv_splits", plan.kv_splits)?;
-    d.set_item("page_size", plan.page_size)?;
-    d.set_item("swizzle", plan.swizzle.tag())?;
+    match planned {
+        Ok((_, plan)) => {
+            d.set_item("admitted", true)?;
+            d.set_item("reason", py.None())?;
+            d.set_item("family", format!("{:?}", plan.family))?;
+            d.set_item("block_q", plan.block_q)?;
+            d.set_item("block_kv", plan.block_kv)?;
+            d.set_item("head_dim", plan.head_dim)?;
+            d.set_item("value_dim", plan.value_dim)?;
+            d.set_item("gqa_ratio", plan.gqa_ratio)?;
+            d.set_item("gqa_packed_q", plan.gqa_packed_q)?;
+            d.set_item("gqa_group_tile", plan.gqa_group_tile)?;
+            d.set_item("uses_tensor_core", plan.uses_tensor_core)?;
+            d.set_item("stages", plan.stages)?;
+            d.set_item("threads_per_block", plan.threads_per_block)?;
+            d.set_item("smem_bytes", plan.smem_bytes)?;
+            d.set_item("tmem_columns", plan.tmem_columns)?;
+            d.set_item("kv_splits", plan.kv_splits)?;
+            d.set_item("page_size", plan.page_size)?;
+            d.set_item("swizzle", plan.swizzle.tag())?;
+        }
+        Err(EmitError::Plan(reason)) => {
+            d.set_item("admitted", false)?;
+            d.set_item("reason", format!("{reason:?}"))?;
+            d.set_item("family", py.None())?;
+            d.set_item("block_q", 0u32)?;
+            d.set_item("block_kv", 0u32)?;
+            d.set_item("head_dim", 0u32)?;
+            d.set_item("value_dim", 0u32)?;
+            d.set_item("gqa_ratio", 0u32)?;
+            d.set_item("gqa_packed_q", false)?;
+            d.set_item("gqa_group_tile", 0u32)?;
+            d.set_item("uses_tensor_core", false)?;
+            d.set_item("stages", 0u32)?;
+            d.set_item("threads_per_block", 0u32)?;
+            d.set_item("smem_bytes", 0u32)?;
+            d.set_item("tmem_columns", 0u32)?;
+            d.set_item("kv_splits", 0u32)?;
+            d.set_item("page_size", 0u32)?;
+            d.set_item("swizzle", py.None())?;
+        }
+        Err(err @ EmitError::Internal(_)) => return Err(emit_err("attention launch plan", err)),
+    }
     Ok(d)
 }
 
@@ -3327,22 +3353,43 @@ fn codegen_plan_recurrence_launch<'py>(
         requested_chunk_size,
         requested_value_block,
     };
-    let plan = derive_recurrence_plan(req, facts)
-        .map_err(|err| val_err(format!("recurrence launch plan rejected: {err:?}")))?;
     let d = PyDict::new(py);
-    d.set_item("family", format!("{:?}", plan.family))?;
-    d.set_item("chunk_size", plan.chunk_size)?;
-    d.set_item("key_dim", plan.key_dim)?;
-    d.set_item("value_block", plan.value_block)?;
-    d.set_item("conv_width", plan.conv_width)?;
-    d.set_item("stages", plan.stages)?;
-    d.set_item("threads_per_block", plan.threads_per_block)?;
-    d.set_item("smem_bytes", plan.smem_bytes)?;
-    d.set_item("tmem_columns", plan.tmem_columns)?;
-    d.set_item("swizzle", plan.swizzle.tag())?;
-    d.set_item("v_swizzle", plan.v_swizzle.tag())?;
-    d.set_item("k_outer_box", plan.k_outer_box)?;
-    d.set_item("v_outer_box", plan.v_outer_box)?;
+    match derive_recurrence_plan(req, facts) {
+        Ok(plan) => {
+            d.set_item("admitted", true)?;
+            d.set_item("reason", py.None())?;
+            d.set_item("family", format!("{:?}", plan.family))?;
+            d.set_item("chunk_size", plan.chunk_size)?;
+            d.set_item("key_dim", plan.key_dim)?;
+            d.set_item("value_block", plan.value_block)?;
+            d.set_item("conv_width", plan.conv_width)?;
+            d.set_item("stages", plan.stages)?;
+            d.set_item("threads_per_block", plan.threads_per_block)?;
+            d.set_item("smem_bytes", plan.smem_bytes)?;
+            d.set_item("tmem_columns", plan.tmem_columns)?;
+            d.set_item("swizzle", plan.swizzle.tag())?;
+            d.set_item("v_swizzle", plan.v_swizzle.tag())?;
+            d.set_item("k_outer_box", plan.k_outer_box)?;
+            d.set_item("v_outer_box", plan.v_outer_box)?;
+        }
+        Err(err) => {
+            d.set_item("admitted", false)?;
+            d.set_item("reason", format!("{err:?}"))?;
+            d.set_item("family", py.None())?;
+            d.set_item("chunk_size", 0u32)?;
+            d.set_item("key_dim", 0u32)?;
+            d.set_item("value_block", 0u32)?;
+            d.set_item("conv_width", 0u32)?;
+            d.set_item("stages", 0u32)?;
+            d.set_item("threads_per_block", 0u32)?;
+            d.set_item("smem_bytes", 0u32)?;
+            d.set_item("tmem_columns", 0u32)?;
+            d.set_item("swizzle", py.None())?;
+            d.set_item("v_swizzle", py.None())?;
+            d.set_item("k_outer_box", 0u32)?;
+            d.set_item("v_outer_box", 0u32)?;
+        }
+    }
     Ok(d)
 }
 

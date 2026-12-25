@@ -2869,7 +2869,9 @@ def codegen_emit_linear_ce_ptx(
     requested_tile_k: int = 0,
 ) -> GeneratedKernelDict: ...
 class AttentionLaunchPlanDict(TypedDict):
-    family: str
+    admitted: bool
+    reason: str | None
+    family: str | None
     block_q: int
     block_kv: int
     head_dim: int
@@ -2884,7 +2886,7 @@ class AttentionLaunchPlanDict(TypedDict):
     tmem_columns: int
     kv_splits: int
     page_size: int
-    swizzle: str
+    swizzle: str | None
 
 def codegen_plan_attention_launch(
     target_sm: str,
@@ -2961,6 +2963,23 @@ def codegen_emit_qsa_attention_ptx(
     requested_block_q: int = 0,
     requested_block_kv: int = 0,
 ) -> GeneratedKernelDict: ...
+class RecurrenceLaunchPlanDict(TypedDict):
+    admitted: bool
+    reason: str | None
+    family: str | None
+    chunk_size: int
+    key_dim: int
+    value_block: int
+    conv_width: int
+    stages: int
+    threads_per_block: int
+    smem_bytes: int
+    tmem_columns: int
+    swizzle: str | None
+    v_swizzle: str | None
+    k_outer_box: int
+    v_outer_box: int
+
 def codegen_plan_recurrence_launch(
     target_sm: str,
     batch: int,
@@ -2983,7 +3002,7 @@ def codegen_plan_recurrence_launch(
     uses_pdl: bool = False,
     requested_chunk_size: int = 0,
     requested_value_block: int = 0,
-) -> dict[str, object]: ...
+) -> RecurrenceLaunchPlanDict: ...
 def codegen_emit_recurrence_step_ptx(
     target_sm: str,
     batch: int,
