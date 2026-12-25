@@ -434,18 +434,18 @@ impl Part {
     fn buffer(self, spec: &ChannelWalkSpec, layout: &WalkLayout) -> FormalBufferSpec {
         let d_any = DimConstraint::AnyPos;
         let (rows, tokens, channels, spans) = (
-            DimConstraint::Fixed(spec.batch),
-            DimConstraint::Fixed(spec.seq_len),
-            DimConstraint::Fixed(spec.channels),
-            DimConstraint::Fixed(layout.spans),
+            DimConstraint::Fixed(spec.batch.into()),
+            DimConstraint::Fixed(spec.seq_len.into()),
+            DimConstraint::Fixed(spec.channels.into()),
+            DimConstraint::Fixed(layout.spans.into()),
         );
-        let (width, cells) = (spec.width(), DimConstraint::Fixed(spec.width()));
+        let (width, cells) = (spec.width(), DimConstraint::Fixed(spec.width().into()));
         let shaped = |dtype: BufferDType, dims: &[DimConstraint]| {
             let mut all = [d_any; 5];
             all[..dims.len()].copy_from_slice(dims);
             FormalBufferSpec { dtype_mask: dtype_bit(dtype), rank: Some(dims.len() as u8), dims: all, same_dtype_as_arg: None }
         };
-        let tokened = |dtype: ReductionIoDType, width: u32| shaped(io_to_buffer_dtype(dtype), &[rows, tokens, DimConstraint::Fixed(width)]);
+        let tokened = |dtype: ReductionIoDType, width: u32| shaped(io_to_buffer_dtype(dtype), &[rows, tokens, DimConstraint::Fixed(width.into())]);
         // A row's (and each span's) states: a channel's value, or a selective scan's `N`.
         let celled = |leading: &[DimConstraint]| {
             let mut dims = leading.to_vec();

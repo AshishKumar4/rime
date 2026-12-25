@@ -665,17 +665,14 @@ fn certified(
     let grid = grid.ok_or(LoopsError::TooLarge)?;
     let smem_bytes = u32::try_from(shared_bytes).map_err(|_| LoopsError::TooLarge)?;
 
-    let spec = |buffer: &Buffer| -> Result<FormalBufferSpec, LoopsError> {
-        let count = u32::try_from(buffer.count).map_err(|_| LoopsError::TooLarge)?;
-        Ok(FormalBufferSpec {
-            dtype_mask: dtype_bit(buffer.ty.storage()),
-            rank: Some(1),
-            dims: std::array::from_fn(|dim| if dim == 0 { DimConstraint::Fixed(count) } else { DimConstraint::AnyPos }),
-            same_dtype_as_arg: None,
-        })
+    let spec = |buffer: &Buffer| FormalBufferSpec {
+        dtype_mask: dtype_bit(buffer.ty.storage()),
+        rank: Some(1),
+        dims: std::array::from_fn(|dim| if dim == 0 { DimConstraint::Fixed(buffer.count) } else { DimConstraint::AnyPos }),
+        same_dtype_as_arg: None,
     };
-    let specs = |buffers: &[Buffer]| buffers.iter().map(spec).collect::<Result<Vec<_>, _>>();
-    let (arg_specs, ret_specs) = (specs(inputs)?, specs(outputs)?);
+    let specs = |buffers: &[Buffer]| buffers.iter().map(spec).collect::<Vec<_>>();
+    let (arg_specs, ret_specs) = (specs(inputs), specs(outputs));
     let place = |nth: usize| u8::try_from(nth).map_err(|_| LoopsError::TooLarge);
     let mut param_roles = Vec::with_capacity(inputs.len() + outputs.len());
     for nth in 0..inputs.len() {
