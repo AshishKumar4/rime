@@ -1062,7 +1062,7 @@ fn build_stage4_hopper_wgmma(
                 &acc_list,
                 "%rd_da",
                 "%rd_db",
-                b_kn_swz.is_some(),
+                (false, b_kn_swz.is_some()),
             ));
         }
     };

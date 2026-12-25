@@ -580,8 +580,9 @@ pub(crate) fn emit_stage_block_scales_to_smem(
 }
 
 /// Formats a Hopper `wgmma.mma_async.sync.aligned` SS-mode instruction with dtype-exact trailing
-/// operands: FP16/BF16 carry `(scale_d, scale_a, scale_b, trans_a, trans_b)` = `(1, 1, 1, 0, tb)`,
-/// whereas FP8 and TF32 take only `(1, 1, 1)` (K-major only in Hopper WGMMA hardware).
+/// operands: FP16/BF16 carry `(scale_d, scale_a, scale_b, trans_a, trans_b)` = `(1, 1, 1, ta, tb)`, an
+/// operand transposed where it lies MN-major, whereas FP8 and TF32 take only `(1, 1, 1)` (K-major only in Hopper
+/// WGMMA hardware).
 pub fn format_hopper_wgmma_ss_inst_major(
     dtype: MmaDType,
     n: u32,
@@ -589,13 +590,13 @@ pub fn format_hopper_wgmma_ss_inst_major(
     acc_list: &str,
     desc_a: &str,
     desc_b: &str,
-    trans_b: bool,
+    (trans_a, trans_b): (bool, bool),
 ) -> String {
     let dt = dtype.ptx_elem();
-    let tb = u8::from(trans_b);
+    let (ta, tb) = (u8::from(trans_a), u8::from(trans_b));
     match dtype {
         MmaDType::Bf16 | MmaDType::F16 => format!(
-            "wgmma.mma_async.sync.aligned.m64n{n}k{k}.f32.{dt}.{dt} {{{acc_list}}}, {desc_a}, {desc_b}, 1, 1, 1, 0, {tb};"
+            "wgmma.mma_async.sync.aligned.m64n{n}k{k}.f32.{dt}.{dt} {{{acc_list}}}, {desc_a}, {desc_b}, 1, 1, 1, {ta}, {tb};"
         ),
         _ => format!(
             "wgmma.mma_async.sync.aligned.m64n{n}k{k}.f32.{dt}.{dt} {{{acc_list}}}, {desc_a}, {desc_b}, 1, 1, 1;"
@@ -612,7 +613,7 @@ pub fn format_hopper_wgmma_ss_inst(
     desc_a: &str,
     desc_b: &str,
 ) -> String {
-    format_hopper_wgmma_ss_inst_major(dtype, n, k, acc_list, desc_a, desc_b, false)
+    format_hopper_wgmma_ss_inst_major(dtype, n, k, acc_list, desc_a, desc_b, (false, false))
 }
 
 /// How an N-minor B (`B[K, N]`, `W[G, K, N]`) lies in the stages of `plan`; `None` where it lies K-minor, transposed.
