@@ -2609,8 +2609,6 @@ fn build_rows_plan(
             };
             let out_dtype = if let Some(dt) = explicit_out {
                 (dt != io_dtype).then_some(dt)
-            } else if epilogue.is_some() {
-                None
             } else if backward {
                 let dy_idx = 1 + usize::from(formed.is_none());
                 opt_diff(req.operands.get(dy_idx))
