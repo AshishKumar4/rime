@@ -67,6 +67,10 @@ fn show(compiled: &Compiled, steps: &[Step], depth: usize, launches: &mut BTreeM
             Action::Copy => println!("{indent}copy: [{reads}] -> [{writes}]"),
             Action::Zero => println!("{indent}zero: [{writes}]"),
             Action::Exchange(exchange, _) => println!("{indent}exchange {:?}: [{reads}] -> [{writes}]", exchange.kind),
+            Action::Transfer { channel, to_host } => {
+                let way = if *to_host { "to" } else { "from" };
+                println!("{indent}transfer {way} the host on {channel}: [{reads}] -> [{writes}]");
+            }
         }
     }
 }
