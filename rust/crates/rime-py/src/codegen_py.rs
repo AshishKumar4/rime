@@ -72,16 +72,19 @@ use rime_ptx::codegen::recurrence::{
 use rime_ptx::codegen::reduction::{
     ReductionEpilogue, ReductionIoDType, ReductionKind, ReductionSpec, emit_reduction_kernel,
 };
+use rime_ptx::codegen::hooks::Program;
 use rime_ptx::codegen::rows::{
-    BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GateActivation, GateForm,
-    GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind,
-    MixedSourcesSpec, PrefixScanOp, ResidualMode, RouterSpec, RowCacheTier, RowChainOp,
-    RowChainReduce, RowChainSpec, RowNormEpilogue, RowNormKind, RowNormSpec,
-    SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec, derive_persistent_ctas,
-    derive_row_launch_plan, emit_block_quantize_ptx, emit_chunked_prefix_scan_ptx,
+    BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, CollapsedHookOut, GateActivation,
+    GateForm, GatedReadSpec, GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec,
+    MixedSourcesKind, MixedSourcesOptions, MixedSourcesSpec, PrefixScanOp, ResidualMode,
+    RouterSpec, RowCacheTier, RowChainOp, RowChainReduce, RowChainSpec, RowNormEpilogue,
+    RowNormKind, RowNormOperands, RowNormSpec, SinkhornSpec, StreamMixKind, SwigluLayout,
+    SwigluSpec, TopKMaskSpec, derive_persistent_ctas, derive_row_launch_plan,
+    emit_block_quantize_ptx, emit_chunked_prefix_scan_ptx, emit_gated_read_ptx_with_facts,
     emit_gather_row_ptx, emit_mhc_collapsed_norm_ptx, emit_mhc_stream_mix_ptx,
-    emit_mixed_sources_ptx, emit_router_ptx, emit_row_chain_ptx, emit_row_norm_bwd_ptx,
-    emit_row_norm_fwd_ptx, emit_sinkhorn_ptx, emit_swiglu_ptx, emit_top_k_mask_ptx,
+    emit_mixed_sources_ptx_with_options, emit_router_ptx, emit_row_chain_ptx,
+    emit_row_norm_bwd_ptx_with_operands, emit_row_norm_fwd_ptx_with_operands, emit_sinkhorn_ptx,
+    emit_swiglu_ptx, emit_top_k_mask_ptx,
 };
 use rime_ptx::codegen::tma::{
     BufferContract, BufferDType, KernelParamBinding, TmaDataType, TmaInterleave, TmaL2Promotion,
@@ -1245,6 +1248,13 @@ fn codegen_plan_row_launch<'py>(
     uses_pdl=false,
     threads_per_block=0,
     row_width_hint=2560,
+    out_dtype=None,
+    weight_dtype=None,
+    gate_dtype=None,
+    branch_dtype=None,
+    has_total=false,
+    epilogue_hook=None,
+    hook=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_row_norm_ptx<'py>(
@@ -1270,6 +1280,13 @@ fn codegen_emit_row_norm_ptx<'py>(
     uses_pdl: bool,
     threads_per_block: u32,
     row_width_hint: u32,
+    out_dtype: Option<&str>,
+    weight_dtype: Option<&str>,
+    gate_dtype: Option<&str>,
+    branch_dtype: Option<&str>,
+    has_total: bool,
+    epilogue_hook: Option<&str>,
+    hook: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let rk = match kind {
         "rmsnorm" => RowNormKind::RmsNorm,
@@ -1297,8 +1314,10 @@ fn codegen_emit_row_norm_ptx<'py>(
         "stats_only" => RowNormEpilogue::StatsOnly,
         other => return Err(val_err(format!("unknown RowNormEpilogue {other:?}"))),
     };
+    let sm = parse_target_sm(target_sm)?;
+    let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
     let spec = RowNormSpec {
-        target_sm: parse_target_sm(target_sm)?,
+        target_sm: sm,
         kind: rk,
         io_dtype: parse_io_dtype(io_dtype)?,
         residual: res,
@@ -1319,10 +1338,32 @@ fn codegen_emit_row_norm_ptx<'py>(
         threads_per_block,
         row_width_hint,
     };
+    let ep_prog = match epilogue_hook {
+        Some(text) => Some(Program::parse(text).map_err(|e| val_err(format!("invalid epilogue_hook: {e}")))?),
+        None => None,
+    };
+    let cot_prog = match hook {
+        Some(text) => Some(Program::parse(text).map_err(|e| val_err(format!("invalid hook: {e}")))?),
+        None => None,
+    };
+    if !backward && ep_prog.is_some() && cot_prog.is_some() {
+        return Err(val_err(
+            "forward row norm accepts at most one of epilogue_hook or hook",
+        ));
+    }
+    let ops = RowNormOperands {
+        out_dtype: out_dtype.map(parse_io_dtype).transpose()?,
+        weight_dtype: weight_dtype.map(parse_io_dtype).transpose()?,
+        gate_dtype: gate_dtype.map(parse_io_dtype).transpose()?,
+        branch_dtype: branch_dtype.map(parse_io_dtype).transpose()?,
+        has_total,
+        epilogue_hook: if backward { ep_prog.as_ref() } else { ep_prog.as_ref().or(cot_prog.as_ref()) },
+        cotangent_hook: if backward { cot_prog.as_ref() } else { None },
+    };
     let generated = if backward {
-        emit_row_norm_bwd_ptx(spec)
+        emit_row_norm_bwd_ptx_with_operands(spec, ops, facts)
     } else {
-        emit_row_norm_fwd_ptx(spec)
+        emit_row_norm_fwd_ptx_with_operands(spec, ops, facts)
     }
     .map_err(|err| emit_err("row norm", err))?;
     kernel_to_py(py, &generated)
@@ -1531,6 +1572,9 @@ fn codegen_emit_sinkhorn_ptx<'py>(
     uses_pdl=false,
     threads_per_block=0,
     row_width_hint=2560,
+    backward=false,
+    last_partial=false,
+    emit_stream=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_mixed_sources_ptx<'py>(
@@ -1547,14 +1591,19 @@ fn codegen_emit_mixed_sources_ptx<'py>(
     uses_pdl: bool,
     threads_per_block: u32,
     row_width_hint: u32,
+    backward: bool,
+    last_partial: bool,
+    emit_stream: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let mk = match kind {
         "anchored" => MixedSourcesKind::Anchored,
         "mixture" => MixedSourcesKind::Mixture,
         other => return Err(val_err(format!("unknown MixedSourcesKind {other:?}"))),
     };
+    let sm = parse_target_sm(target_sm)?;
+    let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
     let spec = MixedSourcesSpec {
-        target_sm: parse_target_sm(target_sm)?,
+        target_sm: sm,
         io_dtype: parse_io_dtype(io_dtype)?,
         kind: mk,
         sources,
@@ -1567,8 +1616,88 @@ fn codegen_emit_mixed_sources_ptx<'py>(
         threads_per_block,
         row_width_hint,
     };
-    let generated = emit_mixed_sources_ptx(spec)
+    let opts = MixedSourcesOptions {
+        backward,
+        last_partial,
+        emit_stream,
+    };
+    let generated = emit_mixed_sources_ptx_with_options(spec, opts, facts)
         .map_err(|err| emit_err("mixed sources", err))?;
+    kernel_to_py(py, &generated)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    io_dtype="bf16",
+    ways=4,
+    backward=false,
+    run_cols=0,
+    has_other=false,
+    up_dtype=None,
+    out_dtype=None,
+    accurate=false,
+    uses_pdl=false,
+    threads_per_block=0,
+    row_width_hint=2048,
+    hook=None,
+    hook_outs=None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_emit_gated_read_ptx<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    io_dtype: &str,
+    ways: u32,
+    backward: bool,
+    run_cols: u32,
+    has_other: bool,
+    up_dtype: Option<&str>,
+    out_dtype: Option<&str>,
+    accurate: bool,
+    uses_pdl: bool,
+    threads_per_block: u32,
+    row_width_hint: u32,
+    hook: Option<&str>,
+    hook_outs: Option<&str>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let sm = parse_target_sm(target_sm)?;
+    let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let io_dt = parse_io_dtype(io_dtype)?;
+    let cotangent = match (hook, hook_outs) {
+        (None, None) => None,
+        (None, Some(_)) => return Err(val_err("gated_read hook_outs requires hook")),
+        (Some(_), None) => return Err(val_err("gated_read hook requires hook_outs")),
+        (Some(_), Some(_)) if !backward => {
+            return Err(val_err("gated_read cotangent hook is valid on backward only"));
+        }
+        (Some(text), Some(outs_str)) => {
+            let prog = Program::parse(text)
+                .map_err(|e| val_err(format!("invalid gated_read hook: {e}")))?;
+            let outs = CollapsedHookOut::parse_list(outs_str, &prog, ways).map_err(val_err)?;
+            Some((prog, outs))
+        }
+    };
+    let spec = GatedReadSpec {
+        target_sm: sm,
+        io_dtype: io_dt,
+        up_dtype: up_dtype.map(parse_io_dtype).transpose()?.unwrap_or(io_dt),
+        out_dtype: out_dtype.map(parse_io_dtype).transpose()?.unwrap_or(io_dt),
+        ways,
+        run_cols,
+        backward,
+        has_other,
+        accurate,
+        uses_pdl,
+        threads_per_block,
+        row_width_hint,
+    };
+    let generated = emit_gated_read_ptx_with_facts(
+        spec,
+        cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
+        facts,
+    )
+    .map_err(|err| emit_err("gated read", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -4527,6 +4656,7 @@ pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(codegen_emit_mhc_stream_mix_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_sinkhorn_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_mixed_sources_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_emit_gated_read_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_block_quantize_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_router_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_gather_row_ptx, m)?)?;
