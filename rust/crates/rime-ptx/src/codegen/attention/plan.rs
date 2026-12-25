@@ -566,11 +566,12 @@ const fn decode_tile_request(req: AttentionPlanRequest, rows: u32, packed: u32) 
     }
 }
 
-/// Whether tensor cores take a decode's type and the forward's tiles its heads, MLA's 576 and 512 among them (a part of
-/// the values a CTA, `value_parts`).
+/// Whether tensor cores of `family` take a decode's type and the forward's tiles its heads, MLA's 576 and 512 among them (a
+/// part of the values a CTA, `value_parts`): 16-bit types, and fp32 as TF32 where `mma.sync` multiplies it (the family
+/// `attention::products_family` gives).
 pub fn tensor_cores_take_decode(family: NvidiaIsaFamily, dtype: MmaDType, head_dim: u32, value_dim: u32) -> bool {
     match dtype {
-        MmaDType::Bf16 | MmaDType::F16 => {
+        MmaDType::Bf16 | MmaDType::F16 | MmaDType::Tf32 => {
             match validate_prefill_tiles(family, false, dtype, 64, 16, head_dim, value_dim, false) {
                 Ok(()) => true,
                 Err(_) => false,
