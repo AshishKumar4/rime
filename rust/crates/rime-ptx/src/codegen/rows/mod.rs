@@ -23,6 +23,7 @@ pub mod plan;
 pub mod pointwise;
 pub mod primitives;
 pub mod quantize;
+pub mod row_map;
 pub mod scan;
 
 pub use chain::{
@@ -56,20 +57,27 @@ pub use plan::{
     validate_top_k_mask_spec,
 };
 pub use pointwise::{
-    MixedSourcesOptions, emit_mhc_collapsed_norm_ptx, emit_mhc_collapsed_norm_ptx_hooked,
-    emit_mhc_collapsed_norm_ptx_with_facts, emit_mhc_stream_mix_ptx,
-    emit_mhc_stream_mix_ptx_with_facts, emit_mixed_sources_ptx, emit_mixed_sources_ptx_with_facts,
+    MhcCollapsedOptions, MhcStreamMixOptions, MixedSourcesOptions, emit_mhc_collapsed_norm_ptx,
+    emit_mhc_collapsed_norm_ptx_hooked, emit_mhc_collapsed_norm_ptx_with_facts,
+    emit_mhc_collapsed_norm_ptx_with_options, emit_mhc_stream_mix_ptx,
+    emit_mhc_stream_mix_ptx_with_facts, emit_mhc_stream_mix_ptx_with_options,
+    emit_mixed_sources_ptx, emit_mixed_sources_ptx_with_facts,
     emit_mixed_sources_ptx_with_options, emit_sinkhorn_ptx, emit_sinkhorn_ptx_with_facts,
     emit_swiglu_ptx, emit_swiglu_ptx_with_facts, plan_mhc_collapsed_norm_hooked,
-    plan_mhc_collapsed_norm_with_facts, plan_mhc_stream_mix_with_facts,
+    plan_mhc_collapsed_norm_with_facts, plan_mhc_collapsed_norm_with_options,
+    plan_mhc_stream_mix_with_facts, plan_mhc_stream_mix_with_options,
     plan_mixed_sources_with_facts, plan_mixed_sources_with_options, plan_sinkhorn_with_facts,
     plan_swiglu_with_facts,
 };
 pub use primitives::PlannedRowKernel;
 pub use quantize::{
-    emit_block_quantize_ptx, emit_block_quantize_ptx_with_facts, emit_gather_row_ptx,
-    emit_gather_row_ptx_with_facts, emit_router_ptx, emit_router_ptx_with_facts,
-    plan_block_quantize_with_facts, plan_gather_row_with_facts, plan_router_with_facts,
+    BlockQuantizeOptions, emit_block_quantize_ptx, emit_block_quantize_ptx_with_facts,
+    emit_block_quantize_ptx_with_options, emit_gather_row_ptx, emit_gather_row_ptx_with_facts,
+    emit_router_ptx, emit_router_ptx_with_facts, plan_block_quantize_with_facts,
+    plan_block_quantize_with_options, plan_gather_row_with_facts, plan_router_with_facts,
+};
+pub use row_map::{
+    RowMapOut, RowMapSpec, emit_row_map_ptx_with_facts, plan_row_map_with_facts,
 };
 pub use scan::{
     emit_chunked_prefix_scan_ptx, emit_chunked_prefix_scan_ptx_with_facts, emit_top_k_mask_ptx,
@@ -3756,6 +3764,677 @@ mod tests {
                     "router score[{e}] mismatch (E={experts}, K={top_k}, rn={renormalize}, t={threads}): got {gs} exp {es}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn extended_rows_mhc_row_map_block_quant_and_table_mixed_sources_emulator_witnesses() {
+        use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index, Unary};
+
+        let sm = TargetSm::Sm100a;
+        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+
+        // 1. MhcCollapsedNorm BF16 streams + F32 weight + F32 output + epilogue_hook +
+        //    exact forward/backward emulator parity.
+        let rows = 2usize;
+        let cols = 32usize;
+        let streams = 3usize;
+        let eps = 1e-5_f32;
+        let st_vals: Vec<f32> = (0..rows * streams * cols)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 19 + 7) % 41) as f32 - 20.0) * 0.08)))
+            .collect();
+        let pre_vals = vec![0.4f32, 0.35, 0.25, 0.2, 0.5, 0.3];
+        let w_vals: Vec<f32> = (0..cols).map(|c| 0.7 + 0.03 * (c as f32)).collect();
+        let side_vals: Vec<f32> = (0..rows * cols).map(|i| ((i % 11) as f32 - 5.0) * 0.05).collect();
+        let dy_vals: Vec<f32> = (0..rows * cols).map(|i| ((i * 7 % 13) as f32 - 6.0) * 0.1).collect();
+
+        let fwd_ep = {
+            let mut b = Builder::new(1);
+            let x = b.lane(0).unwrap();
+            let sq = b.binary(Binary::Mul, x, x).unwrap();
+            let s = b.side(HookDtype::F32, Index::ELEMENT).unwrap();
+            let y = b.binary(Binary::Add, sq, s).unwrap();
+            b.output(y, HookDtype::F32).unwrap();
+            b.finish().unwrap()
+        };
+        let bwd_ep = {
+            let mut b = Builder::new(1);
+            let x = b.lane(0).unwrap();
+            let slope = b.binary(Binary::Add, x, x).unwrap();
+            b.output(slope, HookDtype::F32).unwrap();
+            b.finish().unwrap()
+        };
+        let mhc_opts = MhcCollapsedOptions {
+            out_dtype: Some(ReductionIoDType::F32),
+            weight_dtype: Some(ReductionIoDType::F32),
+            weight_first: false,
+            inverse_rounded: false,
+        };
+        let mhc_fwd_spec = MhcCollapsedNormSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            streams: streams as u32,
+            has_weight: true,
+            weight_offset: false,
+            after_cast: false,
+            backward: false,
+            has_read_cotangent: false,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 32,
+            row_width_hint: cols as u32,
+        };
+        let k_mhc_f = emit_mhc_collapsed_norm_ptx_with_options(
+            mhc_fwd_spec,
+            mhc_opts,
+            CollapsedHooks { formed: None, epilogue: Some(&fwd_ep), cotangent: None },
+            facts,
+        )
+        .unwrap();
+        let k_mhc_b = emit_mhc_collapsed_norm_ptx_with_options(
+            MhcCollapsedNormSpec { backward: true, ..mhc_fwd_spec },
+            mhc_opts,
+            CollapsedHooks { formed: None, epilogue: Some(&bwd_ep), cotangent: None },
+            facts,
+        )
+        .unwrap();
+        let mhc_f_res = run_ptx_grid(
+            &k_mhc_f.ptx_text,
+            [rows as u32, 1],
+            k_mhc_f.threads_per_block,
+            k_mhc_f.smem_bytes,
+            &[
+                ("p_streams", ParamVal::Buf(0)),
+                ("p_pre", ParamVal::Buf(1)),
+                ("p_w", ParamVal::Buf(2)),
+                ("p_hook_b0", ParamVal::Buf(3)),
+                ("p_y", ParamVal::Buf(4)),
+                ("p_read", ParamVal::Buf(5)),
+                ("p_msq", ParamVal::Buf(6)),
+                ("p_rows", ParamVal::U32(rows as u32)),
+                ("p_cols", ParamVal::U32(cols as u32)),
+                ("p_eps", ParamVal::F32(eps)),
+            ],
+            vec![
+                bf16_bytes(&st_vals),
+                f32_bytes(&pre_vals),
+                f32_bytes(&w_vals),
+                f32_bytes(&side_vals),
+                vec![0u8; rows * cols * 4],
+                vec![0u8; rows * cols * 2],
+                vec![0u8; rows * 4],
+            ],
+        );
+        let got_y = read_f32s(&mhc_f_res.buffers[4]);
+        let got_msq = read_f32s(&mhc_f_res.buffers[6]);
+        let mhc_b_res = run_ptx_grid(
+            &k_mhc_b.ptx_text,
+            [1, 1],
+            k_mhc_b.threads_per_block,
+            k_mhc_b.smem_bytes,
+            &[
+                ("p_streams", ParamVal::Buf(0)),
+                ("p_pre", ParamVal::Buf(1)),
+                ("p_dy", ParamVal::Buf(2)),
+                ("p_msq", ParamVal::Buf(3)),
+                ("p_w", ParamVal::Buf(4)),
+                ("p_dstreams", ParamVal::Buf(5)),
+                ("p_dpre", ParamVal::Buf(6)),
+                ("p_dw", ParamVal::Buf(7)),
+                ("p_rows", ParamVal::U32(rows as u32)),
+                ("p_cols", ParamVal::U32(cols as u32)),
+            ],
+            vec![
+                bf16_bytes(&st_vals),
+                f32_bytes(&pre_vals),
+                f32_bytes(&dy_vals),
+                mhc_f_res.buffers[6].clone(),
+                f32_bytes(&w_vals),
+                vec![0u8; rows * streams * cols * 2],
+                vec![0u8; rows * streams * 4],
+                vec![0u8; cols * 4],
+            ],
+        );
+        let got_dst = read_bf16s(&mhc_b_res.buffers[5]);
+        let got_dpre = read_f32s(&mhc_b_res.buffers[6]);
+        let got_dw = read_f32s(&mhc_b_res.buffers[7]);
+        for r in 0..rows {
+            let mut read = vec![0.0f64; cols];
+            for c in 0..cols {
+                let mut acc = 0.0f64;
+                for s in 0..streams {
+                    acc += f64::from(pre_vals[r * streams + s]) * f64::from(st_vals[(r * streams + s) * cols + c]);
+                }
+                read[c] = f64::from(bf16_to_f32(f32_to_bf16(acc as f32)));
+            }
+            let msq = read.iter().map(|v| v * v).sum::<f64>() / (cols as f64) + f64::from(eps);
+            assert!((f64::from(got_msq[r]) - msq).abs() < 1e-4);
+            let inv = msq.sqrt().recip();
+            for c in 0..cols {
+                let y_pre = read[c] * inv * f64::from(w_vals[c]);
+                let want = y_pre * y_pre + f64::from(side_vals[r * cols + c]);
+                assert!((f64::from(got_y[r * cols + c]) - want).abs() < 1e-4);
+            }
+        }
+        // Check backward `dw`, `dpre`, and `dstreams` against exact analytical f64 VJP.
+        let mut exp_dw = vec![0.0f64; cols];
+        for r in 0..rows {
+            let mut read = vec![0.0f64; cols];
+            for c in 0..cols {
+                let mut acc = 0.0f64;
+                for s in 0..streams {
+                    acc += f64::from(pre_vals[r * streams + s]) * f64::from(st_vals[(r * streams + s) * cols + c]);
+                }
+                read[c] = f64::from(bf16_to_f32(f32_to_bf16(acc as f32)));
+            }
+            let inv = (read.iter().map(|v| v * v).sum::<f64>() / (cols as f64) + f64::from(eps)).sqrt().recip();
+            let dy_pre: Vec<f64> = (0..cols)
+                .map(|c| {
+                    let y_pre = read[c] * inv * f64::from(w_vals[c]);
+                    f64::from(dy_vals[r * cols + c]) * (2.0 * y_pre)
+                })
+                .collect();
+            let dot: f64 = (0..cols).map(|c| dy_pre[c] * f64::from(w_vals[c]) * read[c] * inv).sum();
+            let mut dpre_exp = vec![0.0f64; streams];
+            for c in 0..cols {
+                let dx = inv * (dy_pre[c] * f64::from(w_vals[c]) - (dot / cols as f64) * read[c] * inv);
+                exp_dw[c] += dy_pre[c] * read[c] * inv;
+                for s in 0..streams {
+                    let idx = (r * streams + s) * cols + c;
+                    let want_ds = dx * f64::from(pre_vals[r * streams + s]);
+                    assert!((f64::from(got_dst[idx]) - want_ds).abs() < 1e-2);
+                    dpre_exp[s] += dx * f64::from(st_vals[idx]);
+                }
+            }
+            for s in 0..streams {
+                assert!((f64::from(got_dpre[r * streams + s]) - dpre_exp[s]).abs() < 1e-3);
+            }
+        }
+        for c in 0..cols {
+            assert!((f64::from(got_dw[c]) - exp_dw[c]).abs() < 1e-3);
+        }
+
+        // 2. rime.row_map with Parted input + per-row scalar + Parted & RowSums outputs.
+        let rm_prog = {
+            let mut b = Builder::new(0);
+            let a = b.side(HookDtype::F32, Index { group: false, row: Axis::EACH, col: Axis::Part { at: 0, count: 2 } }).unwrap();
+            let c = b.side(HookDtype::F32, Index { group: false, row: Axis::EACH, col: Axis::Part { at: 1, count: 2 } }).unwrap();
+            let sc = b.side(HookDtype::F32, Index::ROW).unwrap();
+            let sa = b.unary(Unary::Sigmoid, a).unwrap();
+            let o0 = b.binary(Binary::Mul, sa, c).unwrap();
+            let o1 = b.binary(Binary::Mul, a, sc).unwrap();
+            b.output(o0, HookDtype::F32).unwrap();
+            b.output(o1, HookDtype::F32).unwrap();
+            b.output(o0, HookDtype::F32).unwrap();
+            b.finish().unwrap()
+        };
+        let rm_outs = RowMapOut::parse_list(Some("parted:2,rowsums:1"), &rm_prog).unwrap();
+        let k_rm = emit_row_map_ptx_with_facts(
+            RowMapSpec { target_sm: sm, accurate: true, uses_pdl: false, threads_per_block: 32, row_width_hint: 32 },
+            &rm_prog,
+            &rm_outs,
+            facts,
+        )
+        .unwrap();
+        assert!(!k_rm.formal_abi.allowed_aliases.is_empty(), "row_map should advertise safe parted alias");
+        let rm_in: Vec<f32> = (0..2 * 2 * 32).map(|i| ((i * 11 % 23) as f32 - 11.0) * 0.1).collect();
+        let rm_sc = vec![2.5f32, -1.5f32];
+        let rm_res = run_ptx_grid(
+            &k_rm.ptx_text,
+            [2, 1],
+            k_rm.threads_per_block,
+            k_rm.smem_bytes,
+            &[
+                ("p_hook_s0", ParamVal::Buf(0)),
+                ("p_hook_s1", ParamVal::Buf(0)),
+                ("p_hook_s2", ParamVal::Buf(1)),
+                ("p_hook_o0", ParamVal::Buf(2)),
+                ("p_hook_o1", ParamVal::Buf(3)),
+                ("p_rows", ParamVal::U32(2)),
+                ("p_cols", ParamVal::U32(32)),
+            ],
+            vec![f32_bytes(&rm_in), f32_bytes(&rm_sc), vec![0u8; 2 * 2 * 32 * 4], vec![0u8; 2 * 4]],
+        );
+        let rm_out0 = read_f32s(&rm_res.buffers[2]);
+        let rm_sums = read_f32s(&rm_res.buffers[3]);
+        for r in 0..2 {
+            let mut sum = 0.0f64;
+            for col in 0..32 {
+                let av = f64::from(rm_in[(r * 2) * 32 + col]);
+                let cv = f64::from(rm_in[(r * 2 + 1) * 32 + col]);
+                let e0 = (1.0 / (1.0 + (-av).exp())) * cv;
+                let e1 = av * f64::from(rm_sc[r]);
+                sum += e0;
+                assert!((f64::from(rm_out0[(r * 2) * 32 + col]) - e0).abs() < 1e-5);
+                assert!((f64::from(rm_out0[(r * 2 + 1) * 32 + col]) - e1).abs() < 1e-5);
+            }
+            assert!((f64::from(rm_sums[r]) - sum).abs() < 1e-4);
+        }
+
+        // 3. BlockQuantize ABI + IR certification across FP8-capable SMs for prologue,
+        //    decoded_dtype, and scale_group_blocks=4.
+        let bq_pro = {
+            let mut b = Builder::new(2);
+            let l0 = b.lane(0).unwrap();
+            let l1 = b.lane(1).unwrap();
+            let y = b.binary(Binary::Mul, l0, l1).unwrap();
+            b.output(y, HookDtype::F32).unwrap();
+            b.finish().unwrap()
+        };
+        for bq_sm in [TargetSm::Sm89, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a, TargetSm::Sm120a] {
+            let f = NvidiaTargetFacts::for_sm(bq_sm).unwrap();
+            let base_bq = BlockQuantizeSpec {
+                target_sm: bq_sm,
+                io_dtype: ReductionIoDType::Bf16,
+                format: BlockQuantFormat::MxFp8,
+                transpose: false,
+                tiled_scales: false,
+                dual_orientation: false,
+                tiled_scales_col: false,
+                batched: false,
+                has_live: false,
+                rounded_to: None,
+                dynamic_tensor_scale: false,
+                fused_gated_swiglu: false,
+                keep_activation: false,
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: 128,
+            };
+            let k_pro = emit_block_quantize_ptx_with_options(
+                BlockQuantizeSpec { transpose: true, ..base_bq },
+                BlockQuantizeOptions {
+                    prologue: Some(&bq_pro),
+                    input_parts: 2,
+                    decoded_dtype: None,
+                    kept_dtype: Some(ReductionIoDType::F32),
+                    scale_group_blocks: 1,
+                },
+                f,
+            )
+            .unwrap();
+            audit_kernel_ir(&k_pro.module.kernels[0]).unwrap();
+            let k_dec = emit_block_quantize_ptx_with_options(
+                base_bq,
+                BlockQuantizeOptions { decoded_dtype: Some(ReductionIoDType::Bf16), ..Default::default() },
+                f,
+            )
+            .unwrap();
+            audit_kernel_ir(&k_dec.module.kernels[0]).unwrap();
+            let k_g4 = emit_block_quantize_ptx_with_options(
+                base_bq,
+                BlockQuantizeOptions { scale_group_blocks: 4, ..Default::default() },
+                f,
+            )
+            .unwrap();
+            audit_kernel_ir(&k_g4.module.kernels[0]).unwrap();
+        }
+
+        // 4. MixedSources table-folded (`table_rows=6, R_w=2 -> R=4, persistent G=2,
+        //    sparse weights with 4 zero knots per row, want_dweights=true`) exact forward + VJP.
+        let ms_rows = 4usize;
+        let ms_wrows = 2usize;
+        let ms_r = 6usize;
+        let ms_n = 3usize;
+        let ms_exp_n = 2usize;
+        let ms_cols = 32usize;
+        let ms_g = 2usize;
+        let ms_src: Vec<f32> = (0..ms_rows * ms_exp_n * ms_cols).map(|i| ((i * 17 % 31) as f32 - 15.0) * 0.07).collect();
+        // Sparse weights: row-group 0 activates knots (1, 4); row-group 1 activates knots (0, 5).
+        // Knots 2 and 3 are zero everywhere — their `d_weights` MUST still match finite differences!
+        let ms_w = vec![
+            0.0f32, 0.7, 0.0, 0.0, 0.3, 0.0,
+            0.4, 0.0, 0.0, 0.0, 0.0, 0.6,
+        ];
+        let ms_q: Vec<f32> = (0..ms_r * ms_cols).map(|i| ((i * 23 % 29) as f32 - 14.0) * 0.05).collect();
+        let ms_st = vec![0.5f32, 0.3, 0.2];
+        let ms_bias: Vec<f32> = (0..ms_r * ms_n * ms_cols).map(|i| ((i * 13 % 19) as f32 - 9.0) * 0.04).collect();
+        let ms_kn: Vec<f32> = (0..ms_r * ms_n).map(|i| ((i * 7 % 17) as f32 - 8.0) * 0.03).collect();
+        let ms_val = vec![1.0f32, 0.0, 1.0];
+        let ms_state: Vec<f32> = (0..ms_rows * ms_cols).map(|i| ((i * 29 % 37) as f32 - 18.0) * 0.06).collect();
+        let ms_anch: Vec<f32> = (0..ms_rows * ms_cols).map(|i| ((i * 11 % 23) as f32 - 11.0) * 0.05).collect();
+        let ms_dout: Vec<f32> = (0..ms_rows * ms_cols).map(|i| ((i * 31 % 29) as f32 - 14.0) * 0.08).collect();
+        let ms_dstr: Vec<f32> = (0..ms_rows * ms_cols).map(|i| ((i * 5 % 17) as f32 - 8.0) * 0.06).collect();
+
+        let ms_spec = MixedSourcesSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::F32,
+            kind: MixedSourcesKind::Anchored,
+            sources: ms_n as u32,
+            scaled: true,
+            has_known: true,
+            has_valid: true,
+            shifted: true,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 32,
+            row_width_hint: ms_cols as u32,
+        };
+        let k_ms_f = emit_mixed_sources_ptx_with_options(
+            ms_spec,
+            MixedSourcesOptions {
+                backward: false,
+                last_partial: true,
+                emit_stream: true,
+                table_rows: ms_r as u32,
+                want_dweights: false,
+            },
+            facts,
+        )
+        .unwrap();
+        let k_ms_b = emit_mixed_sources_ptx_with_options(
+            ms_spec,
+            MixedSourcesOptions {
+                backward: true,
+                last_partial: true,
+                emit_stream: true,
+                table_rows: ms_r as u32,
+                want_dweights: true,
+            },
+            facts,
+        )
+        .unwrap();
+        let f_res = run_ptx_grid(
+            &k_ms_f.ptx_text,
+            [ms_rows as u32, 1],
+            k_ms_f.threads_per_block,
+            k_ms_f.smem_bytes,
+            &[
+                ("p_sources", ParamVal::Buf(0)),
+                ("p_weights", ParamVal::Buf(1)),
+                ("p_query", ParamVal::Buf(2)),
+                ("p_starts", ParamVal::Buf(3)),
+                ("p_bias", ParamVal::Buf(4)),
+                ("p_known", ParamVal::Buf(5)),
+                ("p_valid", ParamVal::Buf(6)),
+                ("p_state", ParamVal::Buf(7)),
+                ("p_anchor", ParamVal::Buf(8)),
+                ("p_out", ParamVal::Buf(9)),
+                ("p_stream_out", ParamVal::Buf(10)),
+                ("p_rows", ParamVal::U32(ms_rows as u32)),
+                ("p_cols", ParamVal::U32(ms_cols as u32)),
+                ("p_weight_rows", ParamVal::U32(ms_wrows as u32)),
+                ("p_eps", ParamVal::F32(eps)),
+            ],
+            vec![
+                f32_bytes(&ms_src),
+                f32_bytes(&ms_w),
+                f32_bytes(&ms_q),
+                f32_bytes(&ms_st),
+                f32_bytes(&ms_bias),
+                f32_bytes(&ms_kn),
+                f32_bytes(&ms_val),
+                f32_bytes(&ms_state),
+                f32_bytes(&ms_anch),
+                vec![0u8; ms_rows * ms_cols * 4],
+                vec![0u8; ms_rows * ms_cols * 4],
+            ],
+        );
+        let b_res = run_ptx_grid(
+            &k_ms_b.ptx_text,
+            [ms_g as u32, 1],
+            k_ms_b.threads_per_block,
+            k_ms_b.smem_bytes,
+            &[
+                ("p_sources", ParamVal::Buf(0)),
+                ("p_weights", ParamVal::Buf(1)),
+                ("p_query", ParamVal::Buf(2)),
+                ("p_starts", ParamVal::Buf(3)),
+                ("p_bias", ParamVal::Buf(4)),
+                ("p_known", ParamVal::Buf(5)),
+                ("p_valid", ParamVal::Buf(6)),
+                ("p_state", ParamVal::Buf(7)),
+                ("p_anchor", ParamVal::Buf(8)),
+                ("p_dout", ParamVal::Buf(9)),
+                ("p_dstream", ParamVal::Buf(10)),
+                ("p_dsources", ParamVal::Buf(11)),
+                ("p_dquery", ParamVal::Buf(12)),
+                ("p_dstarts", ParamVal::Buf(13)),
+                ("p_dbias", ParamVal::Buf(14)),
+                ("p_dknown", ParamVal::Buf(15)),
+                ("p_dstate", ParamVal::Buf(16)),
+                ("p_danchor", ParamVal::Buf(17)),
+                ("p_dweights", ParamVal::Buf(18)),
+                ("p_rows", ParamVal::U32(ms_rows as u32)),
+                ("p_cols", ParamVal::U32(ms_cols as u32)),
+                ("p_weight_rows", ParamVal::U32(ms_wrows as u32)),
+                ("p_eps", ParamVal::F32(eps)),
+            ],
+            vec![
+                f32_bytes(&ms_src),
+                f32_bytes(&ms_w),
+                f32_bytes(&ms_q),
+                f32_bytes(&ms_st),
+                f32_bytes(&ms_bias),
+                f32_bytes(&ms_kn),
+                f32_bytes(&ms_val),
+                f32_bytes(&ms_state),
+                f32_bytes(&ms_anch),
+                f32_bytes(&ms_dout),
+                f32_bytes(&ms_dstr),
+                vec![0u8; ms_rows * ms_exp_n * ms_cols * 4],
+                vec![0u8; ms_g * ms_r * ms_cols * 4],
+                vec![0u8; ms_rows * ms_n * 4],
+                vec![0u8; ms_g * ms_r * ms_n * ms_cols * 4],
+                vec![0u8; ms_rows * ms_n * 4],
+                vec![0u8; ms_rows * ms_cols * 4],
+                vec![0u8; ms_rows * ms_cols * 4],
+                vec![0u8; ms_rows * ms_r * 4],
+            ],
+        );
+
+        let eval_tbl = |src: &[f64], w: &[f64], q: &[f64], st: &[f64], bias: &[f64], kn: &[f64], state: &[f64], anch: &[f64]| -> (Vec<f64>, Vec<f64>) {
+            let mut out = vec![0.0f64; ms_rows * ms_cols];
+            let mut sout = vec![0.0f64; ms_rows * ms_cols];
+            let per = ms_rows / ms_wrows;
+            let fac = (ms_cols as f64).sqrt().recip();
+            for row in 0..ms_rows {
+                let wr = row / per;
+                let mut v = vec![vec![0.0f64; ms_cols]; ms_n];
+                for s in 0..ms_exp_n {
+                    for c in 0..ms_cols {
+                        v[s][c] = src[(row * ms_exp_n + s) * ms_cols + c];
+                    }
+                }
+                for c in 0..ms_cols {
+                    v[ms_n - 1][c] = state[row * ms_cols + c] - anch[row * ms_cols + c];
+                }
+                let mut q_row = vec![0.0f64; ms_cols];
+                for k in 0..ms_r {
+                    let wk = w[wr * ms_r + k];
+                    for c in 0..ms_cols {
+                        q_row[c] += wk * q[k * ms_cols + c];
+                    }
+                }
+                let mut scores = vec![f64::NEG_INFINITY; ms_n];
+                let mut vcnt = 0.0f64;
+                for s in 0..ms_n {
+                    if ms_val[s] > 0.0 {
+                        vcnt += 1.0;
+                        let sq: f64 = v[s].iter().map(|x| x * x).sum();
+                        let inv = (sq / ms_cols as f64 + f64::from(eps)).sqrt().recip();
+                        let dot: f64 = (0..ms_cols).map(|c| v[s][c] * q_row[c]).sum();
+                        let kn_eff: f64 = (0..ms_r).map(|k| w[wr * ms_r + k] * kn[k * ms_n + s]).sum();
+                        scores[s] = dot * inv * fac + kn_eff;
+                    }
+                }
+                let mx = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let exps: Vec<f64> = scores.iter().map(|&sc| (sc - mx).exp()).collect();
+                let sum_e: f64 = exps.iter().sum();
+                let shares: Vec<f64> = exps.iter().map(|&e| e * vcnt / sum_e).collect();
+                for c in 0..ms_cols {
+                    let mut dep = 0.0f64;
+                    let mut sv = 0.0f64;
+                    for s in 0..ms_n {
+                        let b_eff: f64 = (0..ms_r).map(|k| w[wr * ms_r + k] * bias[(k * ms_n + s) * ms_cols + c]).sum();
+                        dep += (shares[s] * (st[s] + b_eff) - st[s]) * v[s][c];
+                        sv += st[s] * v[s][c];
+                    }
+                    out[row * ms_cols + c] = state[row * ms_cols + c] + dep;
+                    sout[row * ms_cols + c] = sv;
+                }
+            }
+            (out, sout)
+        };
+        let to64 = |v: &[f32]| -> Vec<f64> { v.iter().map(|&x| f64::from(x)).collect() };
+        let (s64, w64, q64, st64, b64, k64, ste64, a64) = (
+            to64(&ms_src), to64(&ms_w), to64(&ms_q), to64(&ms_st),
+            to64(&ms_bias), to64(&ms_kn), to64(&ms_state), to64(&ms_anch),
+        );
+        let (want_o, want_s) = eval_tbl(&s64, &w64, &q64, &st64, &b64, &k64, &ste64, &a64);
+        let got_o = read_f32s(&f_res.buffers[9]);
+        let got_s = read_f32s(&f_res.buffers[10]);
+        for i in 0..ms_rows * ms_cols {
+            assert!((f64::from(got_o[i]) - want_o[i]).abs() < 1e-4, "tbl fwd out[{i}]");
+            assert!((f64::from(got_s[i]) - want_s[i]).abs() < 1e-4, "tbl fwd str[{i}]");
+        }
+        // Check backward VJP across ALL 8 inputs, including ZERO-WEIGHT knots in `w`!
+        let g_dsrc = read_f32s(&b_res.buffers[11]);
+        let g_dq_parts = read_f32s(&b_res.buffers[12]);
+        let g_dst_rows = read_f32s(&b_res.buffers[13]);
+        let g_db_parts = read_f32s(&b_res.buffers[14]);
+        let g_dscore = read_f32s(&b_res.buffers[15]);
+        let g_dstate = read_f32s(&b_res.buffers[16]);
+        let g_danch = read_f32s(&b_res.buffers[17]);
+        let g_dw_rows = read_f32s(&b_res.buffers[18]);
+        let mut g_dq = vec![0.0f64; ms_r * ms_cols];
+        let mut g_db = vec![0.0f64; ms_r * ms_n * ms_cols];
+        for g in 0..ms_g {
+            for i in 0..ms_r * ms_cols {
+                g_dq[i] += f64::from(g_dq_parts[g * ms_r * ms_cols + i]);
+            }
+            for i in 0..ms_r * ms_n * ms_cols {
+                g_db[i] += f64::from(g_db_parts[g * ms_r * ms_n * ms_cols + i]);
+            }
+        }
+        let mut g_st = vec![0.0f64; ms_n];
+        let mut g_kn = vec![0.0f64; ms_r * ms_n];
+        let mut g_w = vec![0.0f64; ms_wrows * ms_r];
+        let per = ms_rows / ms_wrows;
+        for row in 0..ms_rows {
+            let wr = row / per;
+            for s in 0..ms_n {
+                g_st[s] += f64::from(g_dst_rows[row * ms_n + s]);
+                let dsc = f64::from(g_dscore[row * ms_n + s]);
+                for k in 0..ms_r {
+                    g_kn[k * ms_n + s] += w64[wr * ms_r + k] * dsc;
+                }
+            }
+            for k in 0..ms_r {
+                g_w[wr * ms_r + k] += f64::from(g_dw_rows[row * ms_r + k]);
+            }
+        }
+        let pert = |n: usize, seed: usize| -> Vec<f64> {
+            (0..n).map(|i| (((i * 37 + seed * 19) % 23) as f64 - 11.0) * 0.1).collect()
+        };
+        let (ps, pw, pq, pst, pb, pk, pste, pa) = (
+            pert(s64.len(), 1), pert(w64.len(), 2), pert(q64.len(), 3), pert(st64.len(), 4),
+            pert(b64.len(), 5), pert(k64.len(), 6), pert(ste64.len(), 7), pert(a64.len(), 8),
+        );
+        let loss_at = |h: f64| -> f64 {
+            let add = |a: &[f64], d: &[f64]| -> Vec<f64> { a.iter().zip(d).map(|(&x, &dx)| x + h * dx).collect() };
+            let (o, s) = eval_tbl(
+                &add(&s64, &ps), &add(&w64, &pw), &add(&q64, &pq), &add(&st64, &pst),
+                &add(&b64, &pb), &add(&k64, &pk), &add(&ste64, &pste), &add(&a64, &pa),
+            );
+            o.iter().zip(&ms_dout).map(|(&x, &g)| x * f64::from(g)).sum::<f64>()
+                + s.iter().zip(&ms_dstr).map(|(&x, &g)| x * f64::from(g)).sum::<f64>()
+        };
+        let fd_all = (loss_at(1e-6) - loss_at(-1e-6)) / 2e-6;
+        let dot32 = |g: &[f32], p: &[f64]| -> f64 { g.iter().zip(p).map(|(&x, &y)| f64::from(x) * y).sum() };
+        let dot64 = |g: &[f64], p: &[f64]| -> f64 { g.iter().zip(p).map(|(&x, &y)| x * y).sum() };
+        let got_all = dot32(&g_dsrc, &ps)
+            + dot64(&g_w, &pw)
+            + dot64(&g_dq, &pq)
+            + dot64(&g_st, &pst)
+            + dot64(&g_db, &pb)
+            + dot64(&g_kn, &pk)
+            + dot32(&g_dstate, &pste)
+            + dot32(&g_danch, &pa);
+        let rel = (got_all - fd_all).abs() / fd_all.abs().max(1.0);
+        assert!(rel < 2e-4, "table-folded mixed_sources VJP mismatch: got={got_all} fd={fd_all} rel={rel}");
+        // Specifically prove a ZERO-weight knot (knot 2, w==0 everywhere) gets exact non-zero d_weights!
+        let loss_w2 = |h: f64| -> f64 {
+            let mut w_mod = w64.clone();
+            w_mod[2] += h;
+            let (o, s) = eval_tbl(&s64, &w_mod, &q64, &st64, &b64, &k64, &ste64, &a64);
+            o.iter().zip(&ms_dout).map(|(&x, &g)| x * f64::from(g)).sum::<f64>()
+                + s.iter().zip(&ms_dstr).map(|(&x, &g)| x * f64::from(g)).sum::<f64>()
+        };
+        let fd_w2 = (loss_w2(1e-6) - loss_w2(-1e-6)) / 2e-6;
+        assert!(fd_w2.abs() > 1e-4, "test setup must give non-zero gradient on zero knot 2");
+        assert!((g_w[2] - fd_w2).abs() < 2e-4, "zero-weight knot 2 d_weights mismatch: got={} fd={fd_w2}", g_w[2]);
+
+        // 5. MhcStreamMix forward with `emit_squares=true` computes exact rounded-before-square
+        //    sum of squares across all streams and columns in one pass.
+        let sm_rows = 2usize;
+        let sm_cols = 32usize;
+        let sm_s = 4usize;
+        let sm_in: Vec<f32> = (0..sm_rows * sm_s * sm_cols)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 13 + 3) % 29) as f32 - 14.0) * 0.1)))
+            .collect();
+        let sm_mix: Vec<f32> = (0..sm_rows * sm_s * sm_s)
+            .map(|i| if (i % (sm_s * sm_s)) / sm_s == (i % sm_s) { 0.75 } else { 0.08 })
+            .collect();
+        let sm_rate: Vec<f32> = vec![0.4, 0.3, 0.2, 0.1, 0.25, 0.25, 0.25, 0.25];
+        let sm_br: Vec<f32> = (0..sm_rows * sm_cols)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 7 + 5) % 19) as f32 - 9.0) * 0.15)))
+            .collect();
+        let k_sm = emit_mhc_stream_mix_ptx_with_options(
+            MhcStreamMixSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                branch_dtype: ReductionIoDType::Bf16,
+                kind: StreamMixKind::MhcResidualMix,
+                streams: sm_s as u32,
+                backward: false,
+                uses_pdl: false,
+                threads_per_block: 32,
+                row_width_hint: sm_cols as u32,
+            },
+            MhcStreamMixOptions { emit_squares: true },
+            facts,
+        )
+        .unwrap();
+        let sm_res = run_ptx_grid(
+            &k_sm.ptx_text,
+            [sm_rows as u32, 1],
+            k_sm.threads_per_block,
+            k_sm.smem_bytes,
+            &[
+                ("p_lanes", ParamVal::Buf(0)),
+                ("p_mix", ParamVal::Buf(1)),
+                ("p_rate", ParamVal::Buf(2)),
+                ("p_branch", ParamVal::Buf(3)),
+                ("p_out", ParamVal::Buf(4)),
+                ("p_squares", ParamVal::Buf(5)),
+                ("p_rows", ParamVal::U32(sm_rows as u32)),
+                ("p_cols", ParamVal::U32(sm_cols as u32)),
+            ],
+            vec![
+                bf16_bytes(&sm_in),
+                f32_bytes(&sm_mix),
+                f32_bytes(&sm_rate),
+                bf16_bytes(&sm_br),
+                vec![0u8; sm_rows * sm_s * sm_cols * 2],
+                vec![0u8; sm_rows * 4],
+            ],
+        );
+        let sm_out = read_bf16s(&sm_res.buffers[4]);
+        let sm_sq = read_f32s(&sm_res.buffers[5]);
+        for r in 0..sm_rows {
+            let mut exp_sq = 0.0f64;
+            for s in 0..sm_s {
+                for c in 0..sm_cols {
+                    let v = f64::from(sm_out[(r * sm_s + s) * sm_cols + c]);
+                    exp_sq += v * v;
+                }
+            }
+            assert!(
+                (f64::from(sm_sq[r]) - exp_sq).abs() < 1e-3,
+                "mhc_stream_mix emit_squares[{r}] mismatch: got={} exp={exp_sq}",
+                sm_sq[r]
+            );
         }
     }
 }
