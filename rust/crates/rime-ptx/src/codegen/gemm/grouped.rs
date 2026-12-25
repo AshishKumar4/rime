@@ -46,7 +46,7 @@ use crate::codegen::hooks::{Dtype, Extent};
 use crate::codegen::gemm::plan::{
     GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
     GemmPlanRequest, GemmScaleMode, copy_bytes, derive_gemm_box_mn, derive_gemm_tma_box_mn,
-    gemm_n_minor_swizzle, gemm_row_stride_tma_aligned, gemm_tma_swizzle_legal, tgmm_gathers,
+    gemm_n_minor_swizzle, gemm_row_stride_tma_aligned, gemm_tma_swizzle_legal, tgmm_gathers, weight_only_codes,
 };
 use crate::codegen::gemm::ring::{
     Arrival, Fetched, RawSlots, WsRing, build_ws_tcgen05_gmm_kernel, build_ws_tcgen05_tgmm_kernel,
@@ -2708,12 +2708,14 @@ fn build_gmm_weight_only(
     let n_atoms = warp_n / 8; // 1 or 2
     let n_acc_regs = n_atoms * 4;
     let k_subtiles = tile_k / 16; // 2 or 4
-    let k_grps = tile_k / if is_nvfp4 { 16 } else { 32 }; // 1, 2, or 4
+    // The weights' codes and the depths a scale covers (`weight_only_codes`), as the plan budgets their stages.
+    let (code_bits, block) = weight_only_codes(req.scale_mode);
+    let k_grps = tile_k / block; // 1, 2, or 4
     let kg_shift = k_grps.trailing_zeros();
     let kg_mask = k_grps - 1;
     let a_row_bytes = tile_k * 2;
     let a_bytes = tile_m * a_row_bytes;
-    let w_row_tile_bytes = if is_nvfp4 { tile_k / 2 } else { tile_k };
+    let w_row_tile_bytes = tile_k * code_bits / 8;
     let w_codes_bytes = tile_n * w_row_tile_bytes;
     let w_scales_bytes = tile_n * k_grps;
     let scale_iters = w_scales_bytes.div_ceil(threads_per_block);

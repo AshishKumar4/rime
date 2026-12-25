@@ -2703,7 +2703,16 @@ fn plan_gemm_rows(
 /// A weight-only MXFP8 gmm's tile `(tile_m, tile_n, tile_k)`: 16 rows; 64 columns where gated pairs take them, 32 where
 /// the product has no more, else 64; 64 steps where K holds them, else 32; each the request's where it asks, and refused
 /// where that is another.
-fn weight_only_mxfp8_tile(req: GemmPlanRequest) -> Result<(u32, u32, u32), GemmPlanError> {
+/// A weight-only product's weight codes: their bits, and the depths each block scale covers (`mxfp8_w`'s E4M3 codes, 32
+/// a scale; `nvfp4_w`'s E2M1, 16).
+pub const fn weight_only_codes(scale_mode: GemmScaleMode) -> (u32, u32) {
+    match scale_mode {
+        GemmScaleMode::WeightOnlyNvFp4 => (4, 16),
+        _ => (8, 32),
+    }
+}
+
+fn weight_only_tile(req: GemmPlanRequest) -> Result<(u32, u32, u32), GemmPlanError> {
     let tile_m: u32 = if req.requested_tile_m > 0 {
         req.requested_tile_m
     } else {
@@ -2738,19 +2747,19 @@ fn weight_only_mxfp8_tile(req: GemmPlanRequest) -> Result<(u32, u32, u32), GemmP
     Ok((tile_m, tile_n, tile_k))
 }
 
-fn plan_weight_only_mxfp8_gmm(
+fn plan_weight_only_gmm(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
 ) -> Result<GemmLaunchPlan, GemmPlanError> {
-    let (tile_m, tile_n, tile_k) = weight_only_mxfp8_tile(req)?;
+    let (tile_m, tile_n, tile_k) = weight_only_tile(req)?;
     let threads_per_block: u32 = 128;
     if threads_per_block > facts.max_threads_per_block {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    let is_nvfp4 = matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4);
+    let (code_bits, block) = weight_only_codes(req.scale_mode);
     let a_bytes = tile_m * tile_k * 2;
-    let w_codes_bytes = if is_nvfp4 { tile_n * (tile_k / 2) } else { tile_n * tile_k };
-    let w_scales_bytes = tile_n * (tile_k / if is_nvfp4 { 16 } else { 32 });
+    let w_codes_bytes = tile_n * tile_k * code_bits / 8;
+    let w_scales_bytes = tile_n * (tile_k / block);
     let raw_stage = a_bytes + w_codes_bytes + w_scales_bytes;
     let active_ctas = if facts.multiprocessors == 0 { 1 } else { facts.multiprocessors };
     let (stages, stage_stride_bytes, smem_bytes) =
@@ -2831,7 +2840,7 @@ pub fn derive_gemm_plan_for_b(
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     if req.scale_mode.is_weight_only() {
-        return plan_weight_only_mxfp8_gmm(req, facts);
+        return plan_weight_only_gmm(req, facts);
     }
     if req.kind.is_linear_ce_merge() {
         return plan_linear_ce_merge(req, facts);
