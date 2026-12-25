@@ -1881,6 +1881,19 @@ class NodeSiliconProfile:
         tensor16_flops_per_s: float | None = None,
         launch_gap_seconds: float | None = None,
     ) -> NodeSiliconProfile: ...
+    @staticmethod
+    def is_valid_sm_clock(sku: str, sm_clock_mhz: float) -> bool: ...
+    @staticmethod
+    def from_validated_probe(
+        sku: str,
+        *,
+        sm_clock_mhz: float | None = None,
+        base: NodeSiliconProfile | None = None,
+        dram_bytes_per_s: float | None = None,
+        l2_bytes_per_s: float | None = None,
+        tensor16_flops_per_s: float | None = None,
+        launch_gap_seconds: float | None = None,
+    ) -> tuple[NodeSiliconProfile, dict[str, str]]: ...
     def to_dict(self) -> dict[str, object]: ...
     @staticmethod
     def from_dict(data: Mapping[str, object]) -> NodeSiliconProfile: ...
