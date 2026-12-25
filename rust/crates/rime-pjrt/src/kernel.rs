@@ -253,6 +253,9 @@ pub(crate) enum Found {
     Kernel(Arc<Kernel>),
     /// No kernel, and why, where the operation is one Rime has kernels for.
     Nothing(Option<String>),
+    /// No kernel, as its definition in loops computes it faster: a product of one block's work, which they fold over
+    /// the device.
+    Loops,
 }
 
 impl Kernel {
@@ -312,7 +315,7 @@ impl Kernel {
         // device's processors idle: the loops that fold each of its results over the device take it.
         let blocks = || stage4_gemm_blocks(&plan.backend_config).map_err(|why| Error::internal(format!("{name}: {why}")));
         if name == COMPOSITE_STAGE4_GEMM && blocks()? == Some(1) {
-            return because("of one tile, which one block computes alone");
+            return Ok(Found::Loops);
         }
         // A product's every result sums the depth of its first operand's rows, `[.., M, K]` in kernel order.
         let is_product = name == COMPOSITE_STAGE4_GEMM || name == COMPOSITE_BATCHED_GEMM;
