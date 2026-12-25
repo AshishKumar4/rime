@@ -660,14 +660,20 @@ impl Writer {
         let far = self.p("and.pred", &[&far, &bounded]);
         let done = self.label();
         self.put(format!("@!{far} bra {done};"));
-        let [own, number] = self.far_quarters(&size);
+        let [far_rest, far_which] = self.signed_far_quarters(a, &size);
+        self.put(format!("mov.b64 {rest}, {far_rest};"));
+        self.put(format!("mov.b32 {which}, {far_which};"));
+        self.put(format!("{done}:"));
+        [rest, which]
+    }
+
+    /// [`far_quarters`](Self::far_quarters) of `a`, whose size is `size`, with its sign.
+    fn signed_far_quarters(&mut self, a: &str, size: &str) -> [String; 2] {
+        let [own, number] = self.far_quarters(size);
         let minus = self.w("neg.f64", &[&own]);
         let other = self.v("neg.s32", &[&number]);
         let less = self.p("setp.lt.f64", &[a, &f64_bits(0.0)]);
-        self.put(format!("selp.b64 {rest}, {minus}, {own}, {less};"));
-        self.put(format!("selp.b32 {which}, {other}, {number}, {less};"));
-        self.put(format!("{done}:"));
-        [rest, which]
+        [self.w("selp.b64", &[&minus, &own, &less]), self.v("selp.b32", &[&other, &number, &less])]
     }
 
     /// The same for one that is not less than 2^20, by the digits of `2 / pi` that say what is left of so many turns
@@ -749,15 +755,12 @@ impl Writer {
 
     /// The sine, cosine or tangent of the 32-bit float `a`. Up to 105615, a whole number of quarters of a turn and three
     /// parts of pi over 2 leave what it has beyond them as near as 32 bits hold it (Cody and Waite): the first part has
-    /// so few digits that the first product's difference is exact. Past that, 64-bit arithmetic finds the quarters.
+    /// so few digits that the first product's difference is exact. Past that, the digits of 2 / pi find the quarters,
+    /// in 64 bits, for the threads with such arguments only.
     fn waves_f32(&mut self, op: Unary, a: &str) -> String {
         use std::f64::consts::FRAC_PI_2;
         const NEAR: f32 = 105_615.0;
         let size = self.v("abs.f32", &[a]);
-        let near = self.p("setp.le.f32", &[&size, &f32_bits(NEAR)]);
-        let val = self.reg(Bank::B32);
-        let (far, done) = (self.label(), self.label());
-        self.put(format!("@!{near} bra {far};"));
         let count = self.v("mul.f32", &[a, &f32_bits(std::f32::consts::FRAC_2_PI)]);
         let count = self.v("cvt.rni.f32.f32", &[&count]);
         let first = FRAC_PI_2 as f32;
@@ -767,15 +770,18 @@ impl Writer {
             self.v("fma.rn.f32", &[&count, &f32_bits(-part), &rest])
         });
         let which = self.v("cvt.rzi.s32.f32", &[&count]);
-        let own = self.of_quarters(op, &[rest, which], false);
-        self.put(format!("mov.b32 {val}, {own};"));
-        self.put(format!("bra {done};"));
-        self.put(format!("{far}:"));
+        let val = self.of_quarters(op, &[rest, which], false);
+        // What is infinite is no number of quarters, as above.
+        let far = self.p("setp.gt.f32", &[&size, &f32_bits(NEAR)]);
+        let bounded = self.p("setp.lt.f32", &[&size, &f32_bits(f32::INFINITY)]);
+        let far = self.p("and.pred", &[&far, &bounded]);
+        let done = self.label();
+        self.put(format!("@!{far} bra {done};"));
         let wide = self.w("cvt.f64.f32", &[a]);
-        let quarters = self.quarters(&wide);
+        let wide_size = self.w("abs.f64", &[&wide]);
+        let quarters = self.signed_far_quarters(&wide, &wide_size);
         let wide = self.of_quarters(op, &quarters, true);
-        let own = self.v("cvt.rn.f32.f64", &[&wide]);
-        self.put(format!("mov.b32 {val}, {own};"));
+        self.put(format!("cvt.rn.f32.f64 {val}, {wide};"));
         self.put(format!("{done}:"));
         if op == Unary::Cosine {
             return val;
