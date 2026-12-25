@@ -3064,7 +3064,11 @@ fn emit_two_row_bwd_p_and_ds_stage(
         body.push("setp.lt.u32 %p_lead, %r_lane, 4;".into());
     }
     if rows && !keys_walk {
-        body.extend(["mov.f32 %f_grow0, 0f00000000;".into(), "mov.f32 %f_grow1, 0f00000000;".into()]);
+        body.extend([
+            "setp.eq.u32 %p_lead_row, %r_col_lane, 0;".into(),
+            "mov.f32 %f_grow0, 0f00000000;".into(),
+            "mov.f32 %f_grow1, 0f00000000;".into(),
+        ]);
     }
     for g in 0..s_groups {
         let base_col = g * 8;
@@ -3358,7 +3362,8 @@ fn emit_query_grads_out(
     (scratch, stage_off): (&str, u32),
     threads: u32,
 ) {
-    body.push("bar.sync 0;".into());
+    // A row's four lanes share a group, which its first leads (as a walk of the queries' steps set it).
+    body.extend(["bar.sync 0;".into(), "setp.eq.u32 %p_lead_row, %r_col_lane, 0;".into()]);
     emit_two_row_bias_rows(body, spec, grid, scratch, "QG");
     let pitch = query_grads_pitch(spec.head_cols());
     body.extend([
@@ -5688,8 +5693,6 @@ fn emit_two_row_bias_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec, g
     for slot in ["0", "1"] {
         surface::emit_lane_sum(body, &format!("%f_grow{slot}"), &[1, 2]);
     }
-    // A row's four lanes share a group, which its first leads.
-    body.push("setp.eq.u32 %p_lead_row, %r_col_lane, 0;".into());
     let lead = emit_ordered_rows(body, spec, grid, scratch, ["%f_grow0", "%f_grow1"], "%p_lead_row", tag);
     for (slot, q_tok) in [("0", "%r_q_tok"), ("1", "%r_q_tok1")] {
         surface::emit_bias_grad_row(body, slot, q_tok, &format!("%f_grow{slot}"), lead);
