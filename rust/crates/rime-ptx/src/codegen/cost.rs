@@ -288,6 +288,15 @@ fn rank_dense_gemm_tiles(
     };
 
     let dtype = req.dtype;
+    // A TMA family's stage holds whole rows of its widest swizzle (128 bytes) where K holds one: narrower rows lie in
+    // a narrower swizzle, or none, which TMA fills and the tensor cores read in more and narrower pieces a step than
+    // the price counts, so it prices every K tile alike and a tie kept the narrowest. An H100 ran 128 x 256 tiles at
+    // K tiles of 16 and 32 at 0.56 and 0.93 of its rate at 64, and 64-row products at 48 (96-byte rows) at 0.67 of
+    // their rate at 128 (row 19609).
+    let swizzle_rows_k = |mma_k: u32| {
+        let row = 1024 / dtype.element_bits();
+        if req.k >= row { row.max(mma_k) } else { mma_k }
+    };
     let (m_default, n_step, n_cap, area_cap, step_k, smem_scale): (
         Vec<u32>,
         u32,
@@ -297,9 +306,9 @@ fn rank_dense_gemm_tiles(
         u64,
     ) = match facts.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            (vec![64, 128, 256], 8, 256, 256 * 256, dtype.tcgen05_k(), 16)
+            (vec![64, 128, 256], 8, 256, 256 * 256, swizzle_rows_k(dtype.tcgen05_k()), 16)
         }
-        NvidiaIsaFamily::HopperWgmmaTma => (vec![64, 128], 8, 256, 128 * 256, dtype.wgmma_k(), 8),
+        NvidiaIsaFamily::HopperWgmmaTma => (vec![64, 128], 8, 256, 128 * 256, swizzle_rows_k(dtype.wgmma_k()), 8),
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
             // `derive_mma_sync_tile` bounds `(tile_m, tile_n)` solely by area and alignment
             // (`tile_m % 32 == 0`, `tile_n % n_align == 0`, `tile_m * tile_n <= max_area`).
@@ -1657,6 +1666,24 @@ mod tests {
             let asked = GemmPlanRequest { requested_tile_n: 64, ..request(1024, 1024, 256) };
             assert_eq!(cheapest_gemm_request(asked, &facts).unwrap().requested_tile_n, 64);
         }
+    }
+
+    /// An H100's dense products, laid as a framework's kernels lie (B `[K, N]`), take K tiles of whole 128-byte rows:
+    /// a prefill's 128 x 256 tiles at 64 or more, which ran at 1.8 times the rate of the 16 a tie of prices kept, and a
+    /// decode's 64-row tiles at 64 or more, not 48 (96-byte rows, two thirds of 128's rate). A K tile asked for stays.
+    #[test]
+    fn an_h100_product_takes_k_tiles_of_whole_swizzle_rows() {
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let tile_k = |req: GemmPlanRequest| {
+            let (_, plan, _) = cheapest_gemm_request_for_layout(req, &h100, (true, 1), GemmReads::NONE, |_, _| Ok(()))
+                .unwrap();
+            plan.tile_k
+        };
+        for (m, n, k) in [(4160, 24576, 4096), (2112, 4096, 12288), (64, 24576, 4096), (64, 4096, 4096)] {
+            let found = tile_k(GemmPlanRequest { persistent: true, ..request(m, n, k) });
+            assert!(found >= 64 && found.is_multiple_of(64), "{m}x{n}x{k}: K tile {found}");
+        }
+        assert_eq!(tile_k(GemmPlanRequest { persistent: true, requested_tile_k: 16, ..request(4160, 24576, 4096) }), 16);
     }
 
     /// Sides the planner would not pick itself, and asked sides its own choice of the others does not fit, are searched.
