@@ -1177,8 +1177,15 @@ fn build_stage4_hopper_wgmma(
             }
         }
     };
-    // Ping-pong: each warpgroup takes every other tile, its turn `%r_citer`.
-    rings.push(side("%r_citer").consume_wgmma(&mut body, false, multiply, promote));
+    // Ping-pong: each warpgroup takes every other tile, its turn `%r_citer`. Step scales read each step's products as
+    // they land; plain sums leave them in flight.
+    let consumer = side("%r_citer");
+    let steps = hooks.packed_depth(req).map(|_| req.k.div_ceil(plan.tile_k));
+    rings.push(if has_step_scales {
+        consumer.consume_wgmma_read(&mut body, false, multiply, promote)
+    } else {
+        consumer.consume_wgmma(&mut body, false, steps, multiply)
+    });
     if has_step_scales {
         for fi in 0..n_acc_regs {
             body.push(format!("mov.f32 %f{fi}, %f_s{fi};"));
@@ -1387,7 +1394,8 @@ fn build_stage4_hopper_wgmma(
         PtxRegDecl::named(
             PtxType::Pred,
             &[
-                "%p_t0", "%p_prod", "%p_tdone", "%p_kdone", "%p_wait", "%p_wrap", "%p_owner", "%p_m_ok", "%p_r0_ok", "%p_r1_ok", "%p_col_ok",
+                "%p_t0", "%p_prod", "%p_tdone", "%p_kdone", "%p_wait", "%p_held", "%p_wrap", "%p_owner", "%p_m_ok",
+                "%p_r0_ok", "%p_r1_ok", "%p_col_ok",
                 "%p_store", "%p_ps0", "%p_sig_zero", "%p_qfin", "%p_qgt8", "%p_qpos",
             ],
         ),
@@ -1403,7 +1411,7 @@ fn build_stage4_hopper_wgmma(
                 "%r_par", "%r_epar", "%r_pbar", "%r_psbase", "%r_fpar_mask", "%r_bit", "%r_tkt",
                 "%r_piter",
                 "%r_citer", "%r_owner", "%r_tile_idx", "%r_mt", "%r_nt", "%r_arow", "%r_bcol",
-                "%r_bcol_u", "%r_kidx", "%r_boff", "%r_fbar", "%r_sbase", "%r_bbase",
+                "%r_bcol_u", "%r_kidx", "%r_boff", "%r_hoff", "%r_fbar", "%r_sbase", "%r_bbase",
                 "%r_kcoord", "%r_da", "%r_db", "%r_twg", "%r_w4", "%r_ln", "%r_grp", "%r_lquad",
                 "%r_pr", "%r_gr0", "%r_gr1", "%r_gc_tile", "%r_gc0", "%r_gcol", "%r_bcol_ep",
                 "%r_cvt", "%r_ps0", "%r_ps1", "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5",

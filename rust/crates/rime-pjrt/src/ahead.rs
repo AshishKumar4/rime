@@ -264,7 +264,7 @@ fn seconds(step: &Step, tensors: &[Tensor], speeds: &Speeds) -> f64 {
     let bytes = |of: &[usize]| of.iter().map(|tensor| tensors[*tensor].shape.bytes() as f64).sum::<f64>();
     let all = bytes(&step.reads) + bytes(&step.writes);
     match &step.action {
-        Action::Exchange(..) => speeds.start + bytes(&step.reads).max(bytes(&step.writes)) / speeds.link,
+        Action::Exchange(..) => speeds.start + bytes(&step.reads).max(bytes(&step.writes)) / speeds.slowest(),
         Action::Loop { until, steps, .. } => {
             let turn: f64 = steps.iter().map(|step| seconds(step, tensors, speeds)).sum();
             turn * if let Until::Count(count) = until { f64::from(*count) } else { crate::partition::SOME }

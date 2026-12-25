@@ -735,6 +735,55 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ScalarF32Bits(attn_scale_log2e),
             ],
         },
+        // An output gradient in fp32 beside BF16 operands (a gate's pullback): its products on `mma.sync`, which take its
+        // halves, its tiles loaded by TMA.
+        CertCase {
+            label: "attention_bwd_fp32_grad_b300_tma",
+            composite: COMPOSITE_ATTENTION,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[4, 256, 64]),
+                tensor(Dtype::Bf16, &[4, 256, 64]),
+                tensor(Dtype::Bf16, &[4, 256, 64]),
+                tensor(Dtype::F32, &[4, 256, 64]),
+                tensor(Dtype::F32, &[4, 256]),
+                tensor(Dtype::F32, &[4, 256]),
+                tensor(Dtype::F32, &[4, 256]),
+                tensor(Dtype::F32, &[4, 256, 64]),
+            ],
+            results: vec![
+                tensor(Dtype::F32, &[4, 256, 64]),
+                tensor(Dtype::F32, &[4, 256, 64]),
+                tensor(Dtype::F32, &[4, 256, 64]),
+            ],
+            attrs: vec![
+                ("direction".into(), AttrValue::Str("backward".into())),
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(0.125)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 4,
+            expect_pdl: false,
+            expect_aliases: vec![OutputAlias {
+                result_index: 0,
+                operand_index: 7,
+            }],
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Operand(4),
+                Operand(5),
+                Operand(6),
+                Res(0),
+                Res(1),
+                Res(2),
+                ScalarU32(256),
+                ScalarU32(256),
+                ScalarF32Bits(attn_scale_log2e),
+            ],
+        },
         // 6. Stage 4 recurrence (B300 intra-chunk solve 2-TMA).
         CertCase {
             label: "recurrence_b300_tma",

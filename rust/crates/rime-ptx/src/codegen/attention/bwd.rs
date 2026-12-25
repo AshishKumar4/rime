@@ -23,9 +23,9 @@
 use crate::codegen::attention::surface::{self, Side};
 use crate::codegen::attention::plan::wide_heads;
 use crate::codegen::attention::{
-    AttentionCodegenSpec, AttentionLayout, AttentionMask, attention_params, effective_local_swizzle,
-    emit_score_mask_pred, emit_split_products, emit_tf32_nearest, emit_tf32_round_tile, emit_tf32_split, lanes_of_four, rounds_tiles,
-    splits_products, tf32_registers,
+    AttentionCodegenSpec, AttentionLayout, AttentionMask, TileLayout, attention_params, effective_local_swizzle,
+    emit_score_mask_pred, emit_split_products, emit_tf32_nearest, emit_tf32_round_tile, emit_tf32_split, grad_tile, halves_tiled,
+    lanes_of_four, rounds_tiles, splits_products, tf32_registers,
 };
 use crate::codegen::gemm::epilogue::emit_tmem_barrier;
 use crate::codegen::legalize::NvidiaIsaFamily;
@@ -407,10 +407,10 @@ fn emit_tile_origin(body: &mut Vec<String>, spec: &AttentionCodegenSpec, tile: &
 }
 
 /// Shared-memory bytes of a stage of the query ring: a query tile (`head_cols` wide) and its output gradient
-/// (`value_cols`).
+/// (`value_cols`, of its own words, `grad_tile`).
 fn query_slots(spec: &AttentionCodegenSpec) -> (u32, u32) {
-    let tile = |width: u32| align_up(spec.dtype.checked_tile_bytes(spec.block_q * width).unwrap_or(0), 1024);
-    (tile(spec.head_cols()), tile(spec.value_cols()))
+    let tile = |dtype: MmaDType, width: u32| align_up(dtype.checked_tile_bytes(spec.block_q * width).unwrap_or(0), 1024);
+    (tile(spec.dtype, spec.head_cols()), tile(grad_tile(spec).0, spec.value_cols()))
 }
 
 /// Loads query tile number `tile` and its output gradient into `slots` with TMA from thread 0, completing
@@ -422,18 +422,19 @@ fn emit_tile_tma(
     slots: [&str; 2],
     bar: &str,
 ) {
-    let bytes = |width: u32| spec.dtype.checked_tile_bytes(spec.block_q * width).unwrap_or(0);
+    let bytes = |dtype: MmaDType, width: u32| dtype.checked_tile_bytes(spec.block_q * width).unwrap_or(0);
+    let grad = grad_tile(spec).0;
     emit_tile_origin(body, spec, tile, ("%r_load_q", "%r_load_bh", "%r_load_head"));
     body.push(format!(
         "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [{bar}], {};",
-        bytes(spec.head_cols()) + bytes(spec.value_cols())
+        bytes(spec.dtype, spec.head_cols()) + bytes(grad, spec.value_cols())
     ));
     // A box spans the tile's columns, which past a narrower head the tensor fills with zeros.
-    for (slot, map, width) in [(slots[0], "%rd_tmap_q", spec.head_cols()), (slots[1], "%rd_tmap_do", spec.value_cols())] {
+    for (slot, map, dtype, width) in [(slots[0], "%rd_tmap_q", spec.dtype, spec.head_cols()), (slots[1], "%rd_tmap_do", grad, spec.value_cols())] {
         emit_tma_tile_atoms(
             body,
-            spec.dtype,
-            effective_local_swizzle(spec.dtype, width, spec.swizzle),
+            dtype,
+            effective_local_swizzle(dtype, width, spec.swizzle),
             width,
             spec.block_q,
             slot,
@@ -753,8 +754,7 @@ fn emit_tcgen05_gemm_issue(
     b_mn_major: bool,
     a_swizzle: SwizzleMode,
     b_swizzle: SwizzleMode,
-    a_base_reg: &str,
-    b_base_reg: &str,
+    bases: &[(&str, &str)],
     tmem_dst_reg: &str,
     acc_pred: &str,
     bar_off: u32,
@@ -781,6 +781,8 @@ fn emit_tcgen05_gemm_issue(
     let idesc = encode_tcgen05_idesc_major(dtype, m_rows, n_cols, a_mn_major, b_mn_major);
 
     body.push(format!("mov.u32 %r_idesc, {idesc:#010x};"));
+    // Each pair of operands' products in turn onto the first's (an fp32 gradient's halves, `halves_tiled`).
+    for (pair, (a_base_reg, b_base_reg)) in bases.iter().enumerate() {
     for s in 0..steps {
         let a_off = if a_mn_major {
             s * tk * a_atom_bytes
@@ -792,7 +794,7 @@ fn emit_tcgen05_gemm_issue(
         } else {
             tma_atom_subtile_offset(n_cols, b_atom_bytes, sub_k_bytes, s)
         };
-        let acc = if s == 0 { acc_pred } else { "%p_acc_one" };
+        let acc = if pair == 0 && s == 0 { acc_pred } else { "%p_acc_one" };
     body.extend([
         format!("add.u32 %r_step_a, {a_base_reg}, {a_off};"),
         format!("add.u32 %r_step_b, {b_base_reg}, {b_off};"),
@@ -802,6 +804,7 @@ fn emit_tcgen05_gemm_issue(
     body.push(format!(
         "@%p_mma tcgen05.mma.cta_group::1.{kind} [{tmem_dst_reg}], %rd_desc_a, %rd_desc_b, %r_idesc, {acc};"
     ));
+    }
     }
     body.push(format!(
         "@%p_mma tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r_smem32 + {bar_off}];"
@@ -886,6 +889,12 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     let p_off = q_off + ring.stage_stride * ring.stages;
     let ds_off = p_off + p_bytes;
     let own_off = ds_off + p_bytes;
+    // An fp32 output gradient's halves' tiles (`halves_tiled`), past the tiles of probabilities the call stages
+    // (`plan::compute_prefill_smem_for_cfg`).
+    let halves = spec.surface.split_grads;
+    let halves_off = p_off + if spec.surface.delta { 0 } else { 2 * p_bytes } + if own_p { p_bytes } else { 0 };
+    let half_tile = align_up(spec.dtype.checked_tile_bytes(spec.block_q * value_cols).unwrap_or(0), 1024);
+    let grad_addr = if halves { "%r_dhi_addr" } else { "%r_do_addr" };
 
     let kv_tx_bytes = raw_k_tile + raw_v_tile;
     let s_col_chunks = (spec.block_kv / 8).max(1);
@@ -932,6 +941,12 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     for stage in 0..spec.stages {
         let bar = q_bars_off + stage * 8;
         body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {bar}], 1;"));
+    }
+    if halves {
+        body.extend([
+            format!("add.u32 %r_dhi_addr, %r_smem32, {halves_off};"),
+            format!("add.u32 {LO_HALF}, %r_smem32, {};", halves_off + half_tile),
+        ]);
     }
     body.extend([
         "@!%p_alloc bra L_BWD_AFTER_ALLOC;".into(),
@@ -1076,6 +1091,31 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             format!("@!%p_done bra {label};"),
         ]);
     };
+    // An fp32 output gradient's halves (`halves_tiled`), by every thread from the stage at `%r_do_addr`, once it has
+    // landed (`%r_stage`'s barrier, of phase `%r_par`).
+    let convert_halves = |body: &mut Vec<String>, tag: &str, meets: (bool, bool)| {
+        body.extend([
+            "mad.lo.u32 %r_q_bar, %r_stage, 8, %r_smem32;".into(),
+            format!("add.u32 %r_q_bar, %r_q_bar, {q_bars_off};"),
+        ]);
+        emit_spin(body, "%r_q_bar", "%r_par", &format!("L_WAIT_HALVES_{tag}"));
+        emit_halves_tiles(body, spec, ("%r_do_addr", "%r_dhi_addr", LO_HALF), threads_per_block, tag, meets);
+    };
+    // A delta call's `dP` follows its scores at once (`multiply_scores`), on the halves of the tile about to be
+    // multiplied, which the tile before is done with (its `dP` waited for), and every thread meets after them.
+    let delta_halves = |body: &mut Vec<String>, tag: &str| {
+        if !(halves && spec.surface.delta) {
+            return;
+        }
+        body.extend([
+            "setp.lt.u32 %p_multiplies, %r_kidx, %r_tiles;".into(),
+            format!("@!%p_multiplies bra L_HALVES_SKIP_{tag};"),
+        ]);
+        ring.emit_stage_address(body);
+        body.push(format!("add.u32 %r_do_addr, %r_sbase, {q_slot};"));
+        convert_halves(body, tag, (false, true));
+        body.push(format!("L_HALVES_SKIP_{tag}:"));
+    };
     // Step 1: `S = Q @ K^T` of tile `%r_kidx`, if there is one -> TMEM scratch `[0..block_kv)`.
     let multiply_scores = |body: &mut Vec<String>, tag: &str| {
         body.extend([
@@ -1097,8 +1137,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             false,
             d_swizzle,
             d_swizzle,
-            "%r_sbase",
-            "%r_k_addr",
+            &[("%r_sbase", "%r_k_addr")],
             "%r_tmem_scr",
             "%p_acc_zero",
             s_bar_off,
@@ -1106,7 +1145,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         // A delta call's `dP` lands past its probabilities (`dp_tmem_off`), so it follows the scores at once.
         if spec.surface.delta {
             body.push(format!("add.u32 %r_do_addr, %r_sbase, {q_slot};"));
-            emit_dp_product(body, spec, DpFamily::Tcgen05 { bar_off: dp_bar_off }, ("%r_do_addr", "%r_v_addr"), "%r_tmem_dp", (0, spec.block_kv));
+            emit_dp_product(body, spec, DpFamily::Tcgen05 { bar_off: dp_bar_off }, (grad_addr, "%r_v_addr"), "%r_tmem_dp", (0, spec.block_kv));
         }
         body.push(format!("L_SCORES_{tag}:"));
     };
@@ -1126,6 +1165,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     ]);
     emit_spin(&mut body, &format!("%r_smem32 + {kv_bar_off}"), "0", "L_WAIT_KV");
     body.push("L_KEYS_HERE:".into());
+    delta_halves(&mut body, "FIRST");
     multiply_scores(&mut body, "FIRST");
     body.extend([
         "L_Q_LOOP:".into(),
@@ -1288,23 +1328,33 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     if spec.surface.delta {
         body.push("tcgen05.wait::st.sync.aligned;".into());
     }
+    // An fp32 output gradient's halves, which `dP` and `dV` read after the barrier below: their tiles were last read by
+    // the tile before's, which its `dP` wait and this tile's wait for the keys' gradients retired.
+    if halves && !spec.surface.delta {
+        convert_halves(&mut body, "BW", (false, false));
+    }
     body.extend([
         "fence.proxy.async.shared::cta;".into(),
         "tcgen05.fence::before_thread_sync;".into(),
         "bar.sync 0;".into(),
         "tcgen05.fence::after_thread_sync;".into(),
     ]);
+    // An fp32 gradient's products read its halves, so its stage's last readers were the scores and the halves' every
+    // thread: a call that makes no keys' gradient refills it here, `dP` in flight or not yet issued.
+    if halves && !keys_too && ring.refills {
+        load_tile(&mut body, "L_REFILLED");
+    }
     if split {
         body.push("@%p_values bra L_VALUES_STEP;".into());
     }
 
     // Step 3: dP = dO @ V^T -> TMEM scratch [0..block_kv); a delta call issued its own with its scores, past them.
     if !spec.surface.delta {
-        emit_dp_product(&mut body, spec, DpFamily::Tcgen05 { bar_off: dp_bar_off }, ("%r_do_addr", "%r_v_addr"), "%r_tmem_dp", (0, spec.block_kv));
+        emit_dp_product(&mut body, spec, DpFamily::Tcgen05 { bar_off: dp_bar_off }, (grad_addr, "%r_v_addr"), "%r_tmem_dp", (0, spec.block_kv));
     }
     emit_mbarrier_wait_phase(&mut body, dp_bar_off, "%r_iter_phase", false, "DP");
     body.push("tcgen05.fence::after_thread_sync;".into());
-    if !keys_too && ring.refills {
+    if !keys_too && ring.refills && !halves {
         // The scores and `dP` were the last to read this tile's queries and output gradient.
         load_tile(&mut body, "L_REFILLED");
     }
@@ -1422,7 +1472,8 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         "tcgen05.fence::after_thread_sync;".into(),
     ]);
 
-    // `dV += P^T @ dO`.
+    // `dV += P^T @ dO`, of an fp32 gradient's halves where it arrives in fp32, the second's first.
+    let values_bases: &[(&str, &str)] = if halves { &[("%r_p_addr", LO_HALF), ("%r_p_addr", "%r_dhi_addr")] } else { &[("%r_p_addr", "%r_do_addr")] };
     let accumulate_values = |body: &mut Vec<String>| {
         emit_tcgen05_gemm_issue(
             body,
@@ -1434,8 +1485,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             true,
             p_swizzle,
             v_swizzle,
-            "%r_p_addr",
-            "%r_do_addr",
+            values_bases,
             "%r_tmem_dv",
             "%p_acc_kv",
             dv_bar_off,
@@ -1466,8 +1516,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             true,
             p_swizzle,
             d_swizzle,
-            "%r_ds_addr",
-            "%r_k_addr",
+            &[("%r_ds_addr", "%r_k_addr")],
             "%r_tmem_scr",
             "%p_acc_zero",
             dq_bar_off,
@@ -1486,8 +1535,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 true,
                 p_swizzle,
                 d_swizzle,
-                "%r_ds_addr",
-                "%r_q_addr",
+                &[("%r_ds_addr", "%r_q_addr")],
                 "%r_tmem_dk",
                 "%p_acc_kv",
                 dk_bar_off,
@@ -1553,6 +1601,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     }
     ring.emit_next_step(&mut body);
     if repeats {
+        delta_halves(&mut body, "NEXT");
         multiply_scores(&mut body, "NEXT");
     }
     body.extend([
@@ -1696,7 +1745,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             reqnctapercluster: None,
         },
         extern_shared_sym: Some("smem_buf".into()),
-        reg_decls: with_query_ring([surface::surface_registers(spec, &["0"]), vec![
+        reg_decls: with_query_ring([surface::surface_registers(spec, &["0"]), halves_registers(spec), vec![
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[
@@ -2347,6 +2396,12 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
     let q_off = v_off + align_up(raw_v_tile, 1024);
     let p_off = q_off + spec.stages * (q_slot + do_slot);
     let ds_off = p_off + p_bytes;
+    // An fp32 output gradient's halves' tiles (`halves_tiled`), past `P` and `dS` where the call stages them
+    // (`plan::compute_prefill_smem_for_cfg`).
+    let split = spec.surface.split_grads;
+    let halves_off = p_off + if spec.surface.delta { 0 } else { 2 * p_bytes };
+    let half_tile = align_up(spec.dtype.checked_tile_bytes(spec.block_q * value_cols).unwrap_or(0), 1024);
+    let grad_addr = if split { "%r_dhi_addr" } else { "%r_do_addr" };
 
     let kv_tx_bytes = raw_k_tile + raw_v_tile;
     // Each warpgroup's part of the keys (the scores and `dP`, rows of `K` and `V` from a multiple of 8), of the keys'
@@ -2413,6 +2468,12 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         format!("add.u32 %r_ds_addr, %r_smem32, {ds_off};"),
         format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {kv_bar_off}], 1;"),
     ]);
+    if split {
+        body.extend([
+            format!("add.u32 %r_dhi_addr, %r_smem32, {halves_off};"),
+            format!("add.u32 {LO_HALF}, %r_smem32, {};", halves_off + half_tile),
+        ]);
+    }
     let passes = hopper_passes(spec);
     for stage in 0..spec.stages {
         body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], 1;", q_bars_off + stage * 8));
@@ -2453,6 +2514,10 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
             surface::emit_lse_tail_load(body, spec, slot);
             body.push(format!("{lbl}:"));
         }
+        // An fp32 output gradient's halves, whose tiles its products read (`halves_tiled`).
+        if split {
+            emit_halves_tiles(body, spec, ("%r_do_addr", "%r_dhi_addr", LO_HALF), threads, &format!("HP{}", pass.tag()), (true, true));
+        }
 
         // 1. S = Q @ K^T  and  2. dP = dO @ V^T (where the walk makes `dS`), each warpgroup its part of the keys.
         grid.emit_parts(body, &s_parts, &format!("HP_S{}", pass.tag()), |body, first, len| {
@@ -2467,7 +2532,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                 false,
             );
             if pass.keys() {
-                emit_dp_product(body, spec, DpFamily::Wgmma, ("%r_do_addr", "%r_v_addr"), &list("%f_dp", len), (first, len));
+                emit_dp_product(body, spec, DpFamily::Wgmma, (grad_addr, "%r_v_addr"), &list("%f_dp", len), (first, len));
             }
         });
         // 3. Softmax + softcap deriv + mask -> stage P & dS to SMEM
@@ -2475,17 +2540,21 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         // 4. dV += P^T @ dO  and  5. dK += dS^T @ Q (MN-major × MN-major into stationary regs), each warpgroup its part
         // of the gradients' columns.
         if !spec.surface.dq_only && pass.values() {
+            // An fp32 gradient's halves (`halves_tiled`), the second's product first.
+            let halves: &[&str] = if split { &[LO_HALF, "%r_dhi_addr"] } else { &["%r_do_addr"] };
             grid.emit_parts(body, &v_parts, "HP_DV", |body, first, len| {
-                emit_hopper_wgmma_ss(
-                    body,
-                    spec.dtype,
-                    (spec.block_kv, (first, len, spec.value_cols()), spec.block_q),
-                    (true, true),
-                    (p_swizzle, v_swizzle),
-                    ("%r_p_addr", "%r_do_addr"),
-                    &list("%f_dv", len),
-                    true,
-                );
+                for &half in halves {
+                    emit_hopper_wgmma_ss(
+                        body,
+                        spec.dtype,
+                        (spec.block_kv, (first, len, spec.value_cols()), spec.block_q),
+                        (true, true),
+                        (p_swizzle, v_swizzle),
+                        ("%r_p_addr", half),
+                        &list("%f_dv", len),
+                        true,
+                    );
+                }
             });
         }
         if !spec.surface.dq_only && pass.keys() {
@@ -2577,7 +2646,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
             reqnctapercluster: None,
         },
         extern_shared_sym: Some("smem_buf".into()),
-        reg_decls: with_query_ring([surface::surface_registers(spec, &["0", "1"]), vec![
+        reg_decls: with_query_ring([surface::surface_registers(spec, &["0", "1"]), halves_registers(spec), vec![
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[
@@ -2815,9 +2884,22 @@ fn emit_dp_product(
 ) {
     let v_swizzle = effective_local_swizzle(spec.dtype, spec.value_cols(), spec.swizzle);
     let (m, n, k) = (spec.block_q, spec.block_kv, spec.value_cols());
+    // `dO` is the product's A: on `mma.sync` an fp32 tile of its own swizzle where the gradient arrives in fp32
+    // (`grad_tile`), whose halves it takes from registers.
+    let (halved, grad_swizzle) = (if spec.surface.split_grads { Halved::A } else { Halved::Neither }, grad_tile(spec).1);
     match family {
+        // An fp32 gradient's halves' tiles (`halves_tiled`): `a` the first's, `LO_HALF` the second's, whose product comes
+        // first, one commit for both.
         DpFamily::Tcgen05 { bar_off } => {
-            emit_tcgen05_gemm_issue(body, spec.dtype, m, n, k, false, false, v_swizzle, v_swizzle, a, b, dst, "%p_acc_zero", bar_off);
+            let bases: &[(&str, &str)] = if spec.surface.split_grads { &[(LO_HALF, b), (a, b)] } else { &[(a, b)] };
+            emit_tcgen05_gemm_issue(body, spec.dtype, m, n, k, false, false, v_swizzle, v_swizzle, bases, dst, "%p_acc_zero", bar_off);
+        }
+        // An fp32 gradient's halves' tiles (`halves_tiled`): `a` the first's, `LO_HALF` the second's, whose product comes
+        // first.
+        DpFamily::Wgmma if spec.surface.split_grads => {
+            for (half, accumulate) in [(LO_HALF, false), (a, true)] {
+                emit_hopper_wgmma_ss(body, spec.dtype, (m, (first, len, n), k), (false, false), (v_swizzle, v_swizzle), (half, b), dst, accumulate);
+            }
         }
         DpFamily::Wgmma => emit_hopper_wgmma_ss(
             body,
@@ -2830,7 +2912,7 @@ fn emit_dp_product(
             false,
         ),
         DpFamily::MmaSync { uses_tma, staged } => {
-            emit_mma_sync_gemm(body, (spec.dtype, splits_products(spec)), uses_tma, (v_swizzle, v_swizzle), (m, (first, len, n), k), (false, false), (a, b), dst, true, (staged, staged));
+            emit_mma_sync_gemm(body, (spec.dtype, splits_products(spec), halved), uses_tma, (grad_swizzle, v_swizzle), (m, (first, len, n), k), (false, false), (a, b), dst, true, (staged, staged));
         }
     }
 }
@@ -2841,7 +2923,7 @@ fn emit_dp_product(
 #[allow(clippy::too_many_arguments)]
 fn emit_mma_sync_gemm(
     body: &mut Vec<String>,
-    (dtype, split): (MmaDType, bool),
+    (dtype, split, halved): (MmaDType, bool, Halved),
     uses_tma: bool,
     (a_swizzle, b_swizzle): (SwizzleMode, SwizzleMode),
     (m_rows, (first, n_cols, tile_n), k_dim): (u32, (u32, u32, u32), u32),
@@ -2862,10 +2944,16 @@ fn emit_mma_sync_gemm(
     }
     let (a_tile_rows, a_inner_elems) = if a_mn_major { (k_dim, m_rows) } else { (m_rows, k_dim) };
     let (b_tile_rows, b_inner_elems) = if b_mn_major { (k_dim, tile_n) } else { (tile_n, k_dim) };
-    let a_row_bytes = dtype.checked_tile_bytes(a_inner_elems).unwrap_or(0);
-    let b_row_bytes = dtype.checked_tile_bytes(b_inner_elems).unwrap_or(0);
-    let a_atom_bytes = tma_atom_bytes(dtype, a_swizzle, a_inner_elems);
-    let b_atom_bytes = tma_atom_bytes(dtype, b_swizzle, b_inner_elems);
+    // A halved operand's tile holds fp32 words (`Halved`).
+    let (a_words, b_words) = match halved {
+        Halved::A => (MmaDType::Tf32, dtype),
+        Halved::B => (dtype, MmaDType::Tf32),
+        Halved::Neither => (dtype, dtype),
+    };
+    let a_row_bytes = a_words.checked_tile_bytes(a_inner_elems).unwrap_or(0);
+    let b_row_bytes = b_words.checked_tile_bytes(b_inner_elems).unwrap_or(0);
+    let a_atom_bytes = tma_atom_bytes(a_words, a_swizzle, a_inner_elems);
+    let b_atom_bytes = tma_atom_bytes(b_words, b_swizzle, b_inner_elems);
     let ld_a = if a_mn_major {
         "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16"
     } else {
@@ -2883,12 +2971,29 @@ fn emit_mma_sync_gemm(
     // `(t + 4, g)`, `g` a lane's group of four and `t` its place in it.
     let tf32 = dtype == MmaDType::Tf32;
     let (elem, mk_bytes) = (dtype.checked_tile_bytes(1).unwrap_or(2), dtype.checked_tile_bytes(mk).unwrap_or(32));
-    let a_layout = super::TileLayout { row_bytes: a_row_bytes, swizzle: a_swizzle, atom_bytes: a_atom_bytes, pitch: a_tile_rows, atoms: uses_tma };
-    let b_layout = super::TileLayout { row_bytes: b_row_bytes, swizzle: b_swizzle, atom_bytes: b_atom_bytes, pitch: b_tile_rows, atoms: uses_tma };
+    let a_layout = TileLayout { row_bytes: a_row_bytes, swizzle: a_swizzle, atom_bytes: a_atom_bytes, pitch: a_tile_rows, atoms: uses_tma };
+    let b_layout = TileLayout { row_bytes: b_row_bytes, swizzle: b_swizzle, atom_bytes: b_atom_bytes, pitch: b_tile_rows, atoms: uses_tma };
     for ks in 0..k_steps {
         let k_elem_off = ks * mk;
         let k_byte_off = ks * mk_bytes;
-        if a_mn_major && tf32 {
+        if halved == Halved::A {
+            // `a0..a3` the pairs at `(m, k)` `(g, 2t)`, `(g + 8, 2t)`, `(g, 2t + 8)`, `(g + 8, 2t + 8)` and the next `k`.
+            for i in 0..4u32 {
+                body.extend([
+                    "mad.lo.u32 %r_row_ld, %r_wrow, 16, %r_group;".into(),
+                    format!("add.u32 %r_row_ld, %r_row_ld, {};", 8 * (i & 1)),
+                    "shl.b32 %r_col_ld, %r_col_lane, 1;".into(),
+                    format!("add.u32 %r_col_ld, %r_col_ld, {};", k_elem_off + 8 * (i >> 1)),
+                ]);
+                emit_halved_pair(
+                    body,
+                    dtype,
+                    (&a_layout, a_base_reg, "%r_ld_a"),
+                    ("%r_row_ld", "%r_col_ld", a_mn_major),
+                    (&format!("%r_a{i}"), &format!("%r_ga{i}")),
+                );
+            }
+        } else if a_mn_major && tf32 {
             for (reg, dk, dm) in [("%r_a0", 0, 0), ("%r_a1", 0, 8), ("%r_a2", 4, 0), ("%r_a3", 4, 8)] {
                 body.extend([
                     format!("add.u32 %r_row_ld, %r_col_lane, {};", k_elem_off + dk),
@@ -2925,7 +3030,7 @@ fn emit_mma_sync_gemm(
                 "%r_swz",
             );
         }
-        if !(a_mn_major && tf32) {
+        if !(a_mn_major && tf32) && halved != Halved::A {
             body.push(format!("{ld_a} {{%r_a0, %r_a1, %r_a2, %r_a3}}, [%r_ld_a];"));
         }
         if split {
@@ -2936,7 +3041,23 @@ fn emit_mma_sync_gemm(
         for ng in 0..n_groups {
             let n_elem_off = first + ng * 8;
             let n_byte_off = n_elem_off * elem;
-            if b_mn_major && tf32 {
+            if halved == Halved::B {
+                // `b0`, `b1` the pairs at `(k, n)` `(2t, g)`, `(2t + 8, g)` and the next `k`.
+                for j in 0..2u32 {
+                    body.extend([
+                        "shl.b32 %r_row_ld, %r_col_lane, 1;".into(),
+                        format!("add.u32 %r_row_ld, %r_row_ld, {};", k_elem_off + 8 * j),
+                        format!("add.u32 %r_col_ld, %r_group, {n_elem_off};"),
+                    ]);
+                    emit_halved_pair(
+                        body,
+                        dtype,
+                        (&b_layout, b_base_reg, "%r_ld_b"),
+                        ("%r_col_ld", "%r_row_ld", b_mn_major),
+                        (&format!("%r_b{j}"), &format!("%r_gb{j}")),
+                    );
+                }
+            } else if b_mn_major && tf32 {
                 for (reg, dk) in [("%r_b0", 0), ("%r_b1", 4)] {
                     body.extend([
                         format!("add.u32 %r_row_ld, %r_col_lane, {};", k_elem_off + dk),
@@ -2981,7 +3102,7 @@ fn emit_mma_sync_gemm(
                     "%r_swz",
                 );
             }
-            if !(b_mn_major && tf32) {
+            if !(b_mn_major && tf32) && halved != Halved::B {
                 body.push(format!("{ld_b} {{%r_b0, %r_b1}}, [%r_ld_b];"));
             }
             let r0 = ng * 4;
@@ -2994,6 +3115,16 @@ fn emit_mma_sync_gemm(
             if split {
                 emit_tf32_split(body, &["%r_b0", "%r_b1"], "%r_sb");
                 emit_split_products(body, dtype, (&acc_quad, &acc_quad));
+            } else if halved != Halved::Neither {
+                // The halved operand's `lo` first, then its `hi` onto it.
+                let (a_lo, b_lo) = match halved {
+                    Halved::A => ("{%r_ga0, %r_ga1, %r_ga2, %r_ga3}", "{%r_b0, %r_b1}"),
+                    _ => ("{%r_a0, %r_a1, %r_a2, %r_a3}", "{%r_gb0, %r_gb1}"),
+                };
+                body.extend([
+                    dtype.mma_sync_instruction(&acc_quad, a_lo, b_lo, &acc_quad, "%r_zero", "%r_zero"),
+                    dtype.mma_sync_instruction(&acc_quad, "{%r_a0, %r_a1, %r_a2, %r_a3}", "{%r_b0, %r_b1}", &acc_quad, "%r_zero", "%r_zero"),
+                ]);
             } else {
                 if tf32 && !staged.1 {
                     emit_tf32_nearest(body, &["%r_b0", "%r_b1"]);
@@ -3009,6 +3140,159 @@ fn emit_mma_sync_gemm(
             }
         }
     }
+}
+
+/// Which operand of a 16-bit product is an output gradient in fp32 (`AttentionSurface::split_grads`), its tile of fp32
+/// words: its products take its two halves of the call's type (`emit_halved_pair`), `lo`'s first and `hi`'s onto it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Halved {
+    Neither,
+    A,
+    B,
+}
+
+/// Emits the halves of a fragment register's pair of fp32 elements of a halved operand (`Halved`): row `m` of the
+/// product's M or N, at `k` and `k + 1`, whose tile `layout` lays out at `base` (`dst` the address) with `k` along its rows
+/// where `k_rows`, else along its columns, where the pair is one 8-byte load. `hi` packs the pair's nearest values of
+/// `dtype` and `lo` the nearest of what `hi` leaves of each, exact in fp32 (the leading 16 of fp32's 24 bits of a BF16
+/// pair, 22 of an F16's). `m` and `k` are registers it overwrites.
+fn emit_halved_pair(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    (layout, base, dst): (&TileLayout, &str, &str),
+    (m, k, k_rows): (&str, &str, bool),
+    (hi, lo): (&str, &str),
+) {
+    if k_rows {
+        // The pair lies in rows `k` and `k + 1` of column `m`.
+        body.push(format!("shl.b32 {m}, {m}, 2;"));
+        body.push(format!("mov.u32 %r_gk, {m};"));
+        layout.emit_place(body, (dst, base), (k, m, "%r_atom"));
+        body.extend([format!("ld.shared.f32 %f_gx0, [{dst}];"), format!("add.u32 {k}, {k}, 1;")]);
+        layout.emit_place(body, (dst, base), (k, "%r_gk", "%r_atom"));
+        body.push(format!("ld.shared.f32 %f_gx1, [{dst}];"));
+    } else {
+        body.push(format!("shl.b32 {k}, {k}, 2;"));
+        layout.emit_place(body, (dst, base), (m, k, "%r_atom"));
+        body.push(format!("ld.shared.v2.f32 {{%f_gx0, %f_gx1}}, [{dst}];"));
+    }
+    emit_halves(body, dtype, ("%f_gx0", "%f_gx1"), (hi, lo));
+}
+
+/// Emits the halves of the fp32 pair `(x0, x1)` (`emit_halved_pair`) into `hi` and `lo`, each two packed elements of
+/// `dtype` (`x0` the low): `hi` their nearest values, and `lo` the nearest of what `hi` leaves, which `x0` and `x1` are
+/// left holding (`emit_rest_of`).
+fn emit_halves(body: &mut Vec<String>, dtype: MmaDType, (x0, x1): (&str, &str), (hi, lo): (&str, &str)) {
+    let cvt = if dtype == MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" };
+    body.push(format!("{cvt} {hi}, {x1}, {x0};"));
+    emit_rest_of(body, dtype, hi, (x0, x1));
+    body.push(format!("{cvt} {lo}, {x1}, {x0};"));
+}
+
+/// Emits what the packed pair `hi` of `dtype` leaves of the fp32 pair `(x0, x1)` it is the nearest of, into `x0` and `x1`:
+/// exact in fp32.
+fn emit_rest_of(body: &mut Vec<String>, dtype: MmaDType, hi: &str, (x0, x1): (&str, &str)) {
+    match dtype {
+        MmaDType::F16 => body.extend([
+            format!("mov.b32 {{%h_gx0, %h_gx1}}, {hi};"),
+            "cvt.f32.f16 %f_gh0, %h_gx0;".into(),
+            "cvt.f32.f16 %f_gh1, %h_gx1;".into(),
+        ]),
+        _ => body.extend([
+            format!("shl.b32 %r_gk, {hi}, 16;"),
+            "mov.b32 %f_gh0, %r_gk;".into(),
+            format!("and.b32 %r_gk, {hi}, 0xFFFF0000;"),
+            "mov.b32 %f_gh1, %r_gk;".into(),
+        ]),
+    }
+    body.extend([format!("sub.f32 {x0}, {x0}, %f_gh0;"), format!("sub.f32 {x1}, {x1}, %f_gh1;")]);
+}
+
+/// Emits the conversion of a step's fp32 output gradient (`src`, `block_q` rows of `value_cols` fp32 words as TMA lands
+/// them, `grad_tile`) into its halves' tiles of the call's type at `hi` and `lo` (registers of their addresses), laid out
+/// as the call's own gradient's tile is (`halves_tiled`), 8 elements a thread at a time over `threads` threads (each
+/// pair's `emit_halves`). Where `meets` says, the CTA meets first, every warpgroup's products done with the halves before,
+/// and after the async proxy's fence, so that every product reads them whole; else the caller's own barriers order them.
+fn emit_halves_tiles(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    (src, hi, lo): (&str, &str, &str),
+    threads: u32,
+    tag: &str,
+    (meets_first, meets_after): (bool, bool),
+) {
+    let (rows, cols) = (spec.block_q, spec.value_cols());
+    let (grad, grad_swz) = grad_tile(spec);
+    let v_swz = effective_local_swizzle(spec.dtype, cols, spec.swizzle);
+    let tile = |dtype: MmaDType, swizzle: SwizzleMode| TileLayout {
+        row_bytes: dtype.checked_tile_bytes(cols).unwrap_or(0),
+        swizzle,
+        atom_bytes: tma_atom_bytes(dtype, swizzle, cols),
+        pitch: rows,
+        atoms: true,
+    };
+    let (words, halves) = (tile(grad, grad_swz), tile(spec.dtype, v_swz));
+    let chunks = rows * cols / 8;
+    if meets_first {
+        body.push("bar.sync 0;".into());
+    }
+    for pass in 0..chunks.div_ceil(threads) {
+        body.extend([
+            format!("add.u32 %r_hf_c, %r_tid, {};", pass * threads),
+            format!("setp.ge.u32 %p_hf, %r_hf_c, {chunks};"),
+            format!("@%p_hf bra L_HALVES_{tag}_{pass};"),
+            format!("div.u32 %r_hf_r, %r_hf_c, {};", cols / 8),
+            format!("rem.u32 %r_hf_c, %r_hf_c, {};", cols / 8),
+        ]);
+        // The chunk's 32 bytes of words, 16 at a time.
+        for half in 0..2u32 {
+            body.push(format!("mad.lo.u32 %r_hf_col, %r_hf_c, 32, {};", 16 * half));
+            words.emit_place(body, ("%r_hf_addr", src), ("%r_hf_r", "%r_hf_col", "%r_hf_atom"));
+            body.push(format!(
+                "ld.shared.v4.f32 {{%f_hf{}, %f_hf{}, %f_hf{}, %f_hf{}}}, [%r_hf_addr];",
+                4 * half,
+                4 * half + 1,
+                4 * half + 2,
+                4 * half + 3
+            ));
+        }
+        for pair in 0..4u32 {
+            emit_halves(body, spec.dtype, (&format!("%f_hf{}", 2 * pair), &format!("%f_hf{}", 2 * pair + 1)), (&format!("%r_hf_hi{pair}"), &format!("%r_hf_lo{pair}")));
+        }
+        // The chunk's 16 bytes of each half.
+        for (at, regs) in [(hi, "%r_hf_hi"), (lo, "%r_hf_lo")] {
+            body.push("shl.b32 %r_hf_col, %r_hf_c, 4;".into());
+            halves.emit_place(body, ("%r_hf_addr", at), ("%r_hf_r", "%r_hf_col", "%r_hf_atom"));
+            body.push(format!("st.shared.v4.b32 [%r_hf_addr], {{{regs}0, {regs}1, {regs}2, {regs}3}};"));
+        }
+        body.push(format!("L_HALVES_{tag}_{pass}:"));
+    }
+    if meets_after {
+        body.extend(["fence.proxy.async.shared::cta;".into(), "bar.sync 0;".into()]);
+    }
+}
+
+/// The second half's address of an fp32 output gradient whose products read its halves from tiles of their own
+/// (`halves_tiled`), the first's given: `%r_dlo_addr`.
+const LO_HALF: &str = "%r_dlo_addr";
+
+/// The registers of a call's halved output gradient (`Halved`, `emit_halved_pair`), none where it arrives in the call's
+/// type.
+fn halves_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
+    if !spec.surface.split_grads {
+        return Vec::new();
+    }
+    vec![
+        PtxRegDecl::named(PtxType::B32, &[
+            "%r_ga0", "%r_ga1", "%r_ga2", "%r_ga3", "%r_gb0", "%r_gb1", "%r_hf_hi0", "%r_hf_hi1", "%r_hf_hi2", "%r_hf_hi3", "%r_hf_lo0",
+            "%r_hf_lo1", "%r_hf_lo2", "%r_hf_lo3",
+        ]),
+        PtxRegDecl::named(PtxType::U32, &["%r_gk", "%r_hf_c", "%r_hf_r", "%r_hf_col", "%r_hf_addr", "%r_hf_atom", "%r_dhi_addr", "%r_dlo_addr"]),
+        PtxRegDecl::named(PtxType::Pred, &["%p_hf"]),
+        PtxRegDecl::named(PtxType::F32, &["%f_gx0", "%f_gx1", "%f_gh0", "%f_gh1"]),
+        PtxRegDecl::bank(PtxType::F32, "%f_hf", 8),
+        PtxRegDecl::named(PtxType::B16, &["%h_gx0", "%h_gx1"]),
+    ]
 }
 
 /// Emits 16-byte `cp.async.cg` load of `[rows, width]` BF16/F16 (`row_bytes` a row in shared memory) from global pointer
@@ -3077,13 +3361,17 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
     let raw_k_tile = spec.dtype.checked_tile_bytes(spec.block_kv * head_cols).unwrap_or(0);
     let raw_v_tile = spec.dtype.checked_tile_bytes(spec.block_kv * value_cols).unwrap_or(0);
     let raw_q_tile = spec.dtype.checked_tile_bytes(spec.block_q * head_cols).unwrap_or(0);
-    let raw_do_tile = spec.dtype.checked_tile_bytes(spec.block_q * value_cols).unwrap_or(0);
+    // The output gradient's tile, of its own words (`grad_tile`): fp32 where it arrives in fp32, which its products halve.
+    let (grad, grad_swizzle) = grad_tile(spec);
+    let halved = |operand: Halved| if spec.surface.split_grads { operand } else { Halved::Neither };
+    let raw_do_tile = grad.checked_tile_bytes(spec.block_q * value_cols).unwrap_or(0);
     let (q_slot, do_slot) = query_slots(spec);
     let p_bytes = products_tile_bytes(spec);
     // A row of the tiles, and of the heads in memory, which the tiles' columns pass where a head is narrower.
     let row_bytes = spec.dtype.checked_tile_bytes(head_cols).unwrap_or(0);
     let v_row_bytes = spec.dtype.checked_tile_bytes(value_cols).unwrap_or(0);
     let (head_bytes, value_bytes) = (spec.dtype.checked_tile_bytes(spec.head_dim).unwrap_or(0), spec.dtype.checked_tile_bytes(spec.value_dim).unwrap_or(0));
+    let grad_rows = (grad.checked_tile_bytes(value_cols).unwrap_or(0), grad.checked_tile_bytes(spec.value_dim).unwrap_or(0));
     // The values' rows in memory: the keys' where the values are their leading columns.
     let v_src_row_bytes = if spec.surface.values_in_key { head_bytes } else { value_bytes };
     let p_swizzle = effective_local_swizzle(spec.dtype, spec.block_kv, spec.swizzle);
@@ -3268,7 +3556,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         grid.emit_parts(body, &s_parts, "MS_S", |body, first, len| {
             emit_mma_sync_gemm(
                 body,
-                (spec.dtype, splits_products(spec)),
+                (spec.dtype, splits_products(spec), Halved::Neither),
                 uses_tma,
                 (d_swizzle, d_swizzle),
                 (spec.block_q, (first, len, spec.block_kv), spec.head_cols()),
@@ -3287,9 +3575,9 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             grid.emit_parts(body, &v_parts, "MS_DV", |body, first, len| {
                 emit_mma_sync_gemm(
                     body,
-                    (spec.dtype, splits_products(spec)),
+                    (spec.dtype, splits_products(spec), halved(Halved::B)),
                     uses_tma,
-                    (p_swizzle, v_swizzle),
+                    (p_swizzle, grad_swizzle),
                     (spec.block_kv, (first, len, spec.value_cols()), spec.block_q),
                     (true, true),
                     ("%r_p_addr", "%r_do_addr"),
@@ -3301,7 +3589,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             grid.emit_parts(body, &d_parts, "MS_DK", |body, first, len| {
                 emit_mma_sync_gemm(
                     body,
-                    (spec.dtype, splits_products(spec)),
+                    (spec.dtype, splits_products(spec), Halved::Neither),
                     uses_tma,
                     (p_swizzle, d_swizzle),
                     (spec.block_kv, (first, len, spec.head_cols()), spec.block_q),
@@ -3320,7 +3608,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         grid.emit_parts(body, &d_parts, "MS_DQ", |body, first, len| {
             emit_mma_sync_gemm(
                 body,
-                (spec.dtype, splits_products(spec)),
+                (spec.dtype, splits_products(spec), Halved::Neither),
                 uses_tma,
                 (p_swizzle, d_swizzle),
                 (spec.block_q, (first, len, spec.head_cols()), spec.block_kv),
@@ -3356,7 +3644,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
     let copy = |body: &mut Vec<String>, slots: [&str; 2], suffix: &str| {
         for (slot, source, what, rows) in [
             (slots[0], "%rd_q_base", "Q", (row_bytes, head_bytes, raw_q_tile)),
-            (slots[1], "%rd_do_base", "DO", (v_row_bytes, value_bytes, raw_do_tile)),
+            (slots[1], "%rd_do_base", "DO", (grad_rows.0, grad_rows.1, raw_do_tile)),
         ] {
             emit_cp_async_tile(
                 body,
@@ -3392,7 +3680,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             reqnctapercluster: None,
         },
         extern_shared_sym: Some("smem_buf".into()),
-        reg_decls: with_query_ring([surface::surface_registers(spec, &["0", "1"]), tf32_registers(spec), vec![
+        reg_decls: with_query_ring([surface::surface_registers(spec, &["0", "1"]), tf32_registers(spec), halves_registers(spec), vec![
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[
@@ -3549,8 +3837,13 @@ pub(super) fn build_attention_delta_kernel(
     // The tiles span the value head's columns (`value_cols`), zeros past a narrower head.
     let (bq, bkv, dv, cols) = (spec.block_q, spec.block_kv, spec.value_dim, spec.value_cols());
     let v_swz = effective_local_swizzle(spec.dtype, cols, spec.swizzle);
-    let tile = |rows: u32| align_up(spec.dtype.checked_tile_bytes(rows * cols).unwrap_or(0), 1024);
-    let (do_off, o_off) = (1024u32, 1024 + tile(bq));
+    // `dO`'s tile of its own words (`grad_tile`), or an fp32 gradient's halves' tiles where the products read them from
+    // tiles (`halves_tiled`); `O`'s of the call's type.
+    let (grad, grad_swz) = grad_tile(spec);
+    let tiled = spec.surface.split_grads && halves_tiled(family);
+    let half_tile = align_up(spec.dtype.checked_tile_bytes(bq * cols).unwrap_or(0), 1024);
+    let do_bytes = if tiled { 2 * half_tile } else { align_up(grad.checked_tile_bytes(bq * cols).unwrap_or(0), 1024) };
+    let (do_off, o_off) = (1024u32, 1024 + do_bytes);
     let blackwell = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
     let dp_family = match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => DpFamily::Tcgen05 { bar_off: 0 },
@@ -3560,7 +3853,7 @@ pub(super) fn build_attention_delta_kernel(
     };
     // `dO` and `O` as the backward's loaders land them, which its product reads: atoms where TMA lands them, plain rows where
     // copies do.
-    let layout = (!matches!(dp_family, DpFamily::MmaSync { uses_tma: false, .. }), v_swz);
+    let atoms = !matches!(dp_family, DpFamily::MmaSync { uses_tma: false, .. });
     // Where the product is in registers, each column group's part of its columns (`WarpGrid`): 32 rows of queries take
     // two column groups of the four warps.
     let s_parts = if blackwell { vec![(0, bkv)] } else { WarpGrid::of(bq, threads).parts(bkv, 8) };
@@ -3586,6 +3879,9 @@ pub(super) fn build_attention_delta_kernel(
         format!("add.u32 %r_o_addr, %r_smem32, {o_off};"),
         "setp.eq.u32 %p_w0, %r_tid, 0;".into(),
     ]);
+    if tiled {
+        body.push(format!("add.u32 {LO_HALF}, %r_smem32, {};", do_off + half_tile));
+    }
     surface::emit_forward_heads(&mut body, spec);
     if blackwell {
         body.extend([
@@ -3599,10 +3895,12 @@ pub(super) fn build_attention_delta_kernel(
     }
     // Rows `q0 + j * bkv` on of `O` take `V`'s place in tile `j`; every tile's queries are some tile of `O`'s rows.
     for j in 0..bq.div_ceil(bkv) {
-        // The tile of `dO` once, then this tile of `O`: a row a thread, eight columns at a time, zeros past the queries.
-        for (what, rows, param, addr, first, wide) in
-            [("DO", bq, "ptr_do", "%r_do_addr", 0, false), ("O", bkv, "ptr_d_row", "%r_o_addr", j * bkv, true)]
-        {
+        // The tile of `dO` once, then this tile of `O` (each `wide` where it arrives in fp32): a row a thread, eight columns at
+        // a time, zeros past the queries.
+        for (what, rows, param, addr, first, wide, (words, swizzle)) in [
+            ("DO", bq, "ptr_do", "%r_do_addr", 0, grad == MmaDType::Tf32, if tiled { (spec.dtype, v_swz) } else { (grad, grad_swz) }),
+            ("O", bkv, "ptr_d_row", "%r_o_addr", j * bkv, true, (spec.dtype, v_swz)),
+        ] {
             if what == "DO" && j > 0 {
                 continue;
             }
@@ -3652,7 +3950,14 @@ pub(super) fn build_attention_delta_kernel(
                 if let Some(gate) = gate.filter(|_| inside) {
                     emit_delta_gate_chunk(&mut body, spec, gate, c);
                 }
-                emit_store_8_elems_swizzled(&mut body, spec.dtype, layout, rows, cols, addr, "%r_tid", c * 8, "%f_p", Some("%p_stage"));
+                emit_store_8_elems_swizzled(&mut body, words, (atoms, swizzle), rows, cols, addr, "%r_tid", c * 8, "%f_p", Some("%p_stage"));
+                // An fp32 gradient's second half (`halves_tiled`): what each element's nearest, `%r_p0..3`, leaves of it.
+                if tiled && what == "DO" {
+                    for pair in 0..4u32 {
+                        emit_rest_of(&mut body, spec.dtype, &format!("%r_p{pair}"), (&format!("%f_p{}", 2 * pair), &format!("%f_p{}", 2 * pair + 1)));
+                    }
+                    emit_store_8_elems_swizzled(&mut body, words, (atoms, swizzle), rows, cols, LO_HALF, "%r_tid", c * 8, "%f_p", Some("%p_stage"));
+                }
             }
             if gate.is_some_and(|gate| gate.per_head) {
                 let cvt = if spec.dtype == MmaDType::F16 { "cvt.rn.f16.f32" } else { "cvt.rn.bf16.f32" };
@@ -3774,7 +4079,7 @@ pub(super) fn build_attention_delta_kernel(
         params,
         directives: KernelDirectives { reqntid: Some([threads, 1, 1]), maxntid: None, minnctapersm: Some(1), reqnctapercluster: None },
         extern_shared_sym: Some("smem_buf".into()),
-        reg_decls: [surface::surface_registers(spec, &["0"]), tf32_registers(spec), vec![
+        reg_decls: [surface::surface_registers(spec, &["0"]), tf32_registers(spec), halves_registers(spec), vec![
             PtxRegDecl::named(PtxType::Pred, &["%p_w0", "%p_alloc", "%p_stage", "%p_in_q", "%p_diag", "%p_mma", "%p_acc_zero", "%p_acc_one", "%p_done", "%p_active_q"]),
             PtxRegDecl::named(PtxType::U32, &[
                 "%r_tid", "%r_lane", "%r_warp", "%r_group", "%r_col_lane", "%r_bid_q", "%r_bid_bh", "%r_bid_kv", "%r_q_row_base",
@@ -3952,10 +4257,11 @@ fn emit_ordered_rows<'a>(
 /// place (`%rd_ou_row`); a gate of each head is read here once, its activation and derivative kept.
 fn emit_delta_gate_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec, gate: surface::Gate) {
     let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
+    let grad_elem = grad_tile(spec).0.checked_tile_bytes(1).unwrap_or(2);
     let (dv, width) = (spec.value_dim, if gate.per_head { 1 } else { spec.value_dim });
     let row = surface::QueryRow { tok: "%r_tok".into(), pos: "%r_tok".into(), head: "%r_q_head".into(), bh: "%r_bid_bh".into() };
     surface::emit_gate_rows(body, spec, &row, 0);
-    for (reg, param, bytes) in [("%rd_dg_row", "ptr_dgate", elem * width), ("%rd_de_row", "ptr_do_eff", elem * dv), ("%rd_ou_row", "ptr_d_row", 4 * dv)] {
+    for (reg, param, bytes) in [("%rd_dg_row", "ptr_dgate", elem * width), ("%rd_de_row", "ptr_do_eff", grad_elem * dv), ("%rd_ou_row", "ptr_d_row", 4 * dv)] {
         body.extend([format!("ld.param.u64 %rd_gate_at, [{param}];"), "cvta.to.global.u64 %rd_gate_at, %rd_gate_at;".into()]);
         surface::emit_row_address(body, spec, Side::Query, reg, "%rd_gate_at", ("%r_tok", "%r_seq_q"), ("%r_bid_bh", "%r_q_head"), bytes);
     }
@@ -3968,8 +4274,9 @@ fn emit_delta_gate_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec, gat
 }
 
 /// Emits a gated delta call's chunk `c` of eight columns of its row's output gradient `%f_p0..7` (`f32`): with the
-/// gate's scale `s`, its activation `a` and derivative `a'`, `dO a s` in their place, written out in `dO`'s type, and
-/// `dO s O_u a'`, the gate's gradient (summed over the row for a gate of each head).
+/// gate's scale `s`, its activation `a` and derivative `a'`, `dO a s` in their place, written out in `dO`'s type (fp32
+/// where it came in fp32, `AttentionSurface::split_grads`), and `dO s O_u a'`, the gate's gradient (summed over the row
+/// for a gate of each head).
 fn emit_delta_gate_chunk(body: &mut Vec<String>, spec: &AttentionCodegenSpec, gate: surface::Gate, c: u32) {
     let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
     let cvt = if spec.dtype == MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" };
@@ -4007,6 +4314,13 @@ fn emit_delta_gate_chunk(body: &mut Vec<String>, spec: &AttentionCodegenSpec, ga
     }
     if !gate.per_head {
         body.push(format!("@%p_in_q st.global.v4.b32 [%rd_dg_row + {}], {{%r_dg0, %r_dg1, %r_dg2, %r_dg3}};", c * 8 * elem));
+    }
+    if grad_tile(spec).0 == MmaDType::Tf32 {
+        body.extend([
+            format!("@%p_in_q st.global.v4.f32 [%rd_de_row + {}], {{%f_p0, %f_p1, %f_p2, %f_p3}};", c * 32),
+            format!("@%p_in_q st.global.v4.f32 [%rd_de_row + {}], {{%f_p4, %f_p5, %f_p6, %f_p7}};", c * 32 + 16),
+        ]);
+        return;
     }
     for k in 0..4u32 {
         body.push(format!("{cvt} %r_v{k}, %f_p{}, %f_p{};", 2 * k + 1, 2 * k));
