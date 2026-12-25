@@ -61,6 +61,17 @@ pub struct Program {
     pub bodies: Vec<Body>,
     pub replicas: u32,
     pub partitions: u32,
+    /// Where values were made, of those the program says it of.
+    pub origins: BTreeMap<Value, Origin>,
+}
+
+/// Where a value was made, as its program says: the name of the place (JAX's name stack), the file and line of its
+/// source, and the names that `checkpoint_name` gave it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Origin {
+    pub name: Option<String>,
+    pub source: Option<(String, u64)>,
+    pub names: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -186,6 +197,9 @@ pub enum Op {
     /// Each result is the operand at its place.
     #[default]
     Same,
+    /// The operand, kept in this memory: as `annotate_device_placement` asks, which JAX writes to offload what is kept
+    /// for the way back to the host and to bring it back (`spaces`).
+    Place(Space),
     /// The operand, where it is to be split over devices so.
     Constrain(Sharding),
     /// `body`, run by each device on its part, along the axes `manual`, of each operand, for its part of each result.
@@ -377,6 +391,8 @@ struct Builder {
     symbols: BTreeMap<String, usize>,
     /// The operation that defines each function, by its number.
     defined: Vec<OpId>,
+    /// Where the values made so far were made.
+    origins: BTreeMap<Value, Origin>,
     values: Vec<Shape>,
     bodies: Vec<Body>,
     open: VecDeque<(usize, BlockId)>,
@@ -396,8 +412,9 @@ impl Builder {
         let shapes = vec![None; module.values.len()];
         let (known, symbols, open) = (HashMap::new(), BTreeMap::new(), VecDeque::new());
         let (values, bodies, meshes) = (Vec::new(), Vec::new(), Meshes::default());
-        let (splats, defined) = (HashMap::new(), Vec::new());
-        Self { module, shapes, known, symbols, defined, values, bodies, open, splats, meshes, replicas: 1, partitions: 1 }
+        let (splats, defined, origins) = (HashMap::new(), Vec::new(), BTreeMap::new());
+        let (replicas, partitions) = (1, 1);
+        Self { module, shapes, known, symbols, defined, origins, values, bodies, open, splats, meshes, replicas, partitions }
     }
 
     fn build(mut self) -> Result<Program, Error> {
@@ -450,6 +467,7 @@ impl Builder {
             functions,
             main,
             bodies: self.bodies,
+            origins: self.origins,
         };
         own_constants(&mut program);
         program.checked()
@@ -700,7 +718,25 @@ impl Builder {
         let outs: Vec<Shape> = results.iter().map(|value| self.values[*value].clone()).collect();
         let name = self.module.ops[op].name.clone();
         let found = self.op(op, &name, &ins, &outs)?;
+        let origin = self.origin(op);
+        if origin != Origin::default() {
+            self.origins.extend(results.iter().map(|value| (*value, origin.clone())));
+        }
         Ok(Node { op: found, operands, results, captures: Vec::new() })
+    }
+
+    /// Where `op` was made, as its location says, and the names `checkpoint_name` gave it, which JAX writes among XLA's
+    /// annotations of it (`checkpoint_name.<n>.<name>` of `mhlo.frontend_attributes`).
+    fn origin(&self, op: OpId) -> Origin {
+        let at = self.module.ops[op].location;
+        let name = at.and_then(|at| self.module.location_name(at)).map(str::to_owned);
+        let source = at.and_then(|at| self.module.location_source(at)).map(|(file, line)| (file.to_owned(), line));
+        let annotations = match self.attr(op, "mhlo.frontend_attributes").map(|attr| &self.module.attrs[attr]) {
+            Some(Attr::Dict(items)) => items.iter().map(|(key, _)| key.as_str()).collect(),
+            _ => Vec::new(),
+        };
+        let checkpoint = |key: &str| key.strip_prefix("checkpoint_name.")?.split_once('.').map(|(_, name)| name.to_owned());
+        Origin { name, source, names: annotations.into_iter().filter_map(checkpoint).collect() }
     }
 
     /// `node`, which `op` was read as, or where that is others put together, those.
@@ -1254,9 +1290,9 @@ impl Builder {
                 }
                 (one == out).then_some(Op::Same)
             }
-            // Says which memory its value is to be in, which the function's results say of those it returns.
             ("custom_call", [one], [out]) if self.text(op, "call_target_name")? == "annotate_device_placement" => {
-                (one == out).then_some(Op::Same)
+                let space = self.placement(op)?;
+                (one == out).then_some(Op::Place(space))
             }
             ("custom_call", _, _) if self.text(op, "call_target_name")? == "ragged_all_to_all" => {
                 return self.ragged(op, ins, outs)?.map_or_else(misshapen, Ok);
@@ -1288,6 +1324,16 @@ impl Builder {
         };
         let known = self.symbols.get(&called).copied();
         known.ok_or_else(|| Error::invalid(format!("the program calls {called}, which it does not have")))
+    }
+
+    /// The memory that `annotate_device_placement` asks for, which XLA reads among its annotations
+    /// (`_xla_buffer_placement` of `mhlo.frontend_attributes`).
+    fn placement(&self, op: OpId) -> Result<Space, Error> {
+        const NAME: &str = "mhlo.frontend_attributes";
+        let Attr::Dict(items) = self.value(op, NAME)? else { return self.unfit(op, NAME) };
+        let placed = items.iter().find(|(name, _)| name == "_xla_buffer_placement").map(|(_, attr)| &self.module.attrs[*attr]);
+        let Some(Attr::String(name)) = placed else { return self.unfit(op, NAME) };
+        Space::named(name).ok_or_else(|| Error::unimplemented(format!("memory of kind {name}")))
     }
 
     fn settings(&self, op: OpId) -> Result<Vec<(String, Setting)>, Error> {
@@ -1872,13 +1918,6 @@ fn are_starts(starts: &[Shape], of: &Shape) -> bool {
 }
 
 impl Op {
-    /// What takes dimension `order[i]` of an operand of `dims` to place `i`: a reshape where every dimension it moves
-    /// past another is of size 1, as it then leaves each element where it was.
-    pub(crate) fn transpose(order: Vec<usize>, dims: &[u64]) -> Self {
-        let moved = order.iter().filter(|dim| dims[**dim] != 1);
-        if moved.is_sorted() { Self::Reshape } else { Self::Transpose { dims: order } }
-    }
-
     /// Whether it only moves the elements of its first operand: each of its result is one of those.
     pub(crate) const fn is_move(&self) -> bool {
         matches!(
@@ -1890,6 +1929,13 @@ impl Op {
                 | Self::Slice { .. }
                 | Self::DynamicSlice
         )
+    }
+
+    /// What takes dimension `order[i]` of an operand of `dims` to place `i`: a reshape where every dimension it moves
+    /// past another is of size 1, as it then leaves each element where it was.
+    pub(crate) fn transpose(order: Vec<usize>, dims: &[u64]) -> Self {
+        let moved = order.iter().filter(|dim| dims[**dim] != 1);
+        if moved.is_sorted() { Self::Reshape } else { Self::Transpose { dims: order } }
     }
 
     /// The bodies it has, but for those of a function.
@@ -2219,7 +2265,7 @@ mod tests {
                 let program = program.unwrap_or_else(|why| panic!("{name}.{form}: {why}"));
                 let unknown = program.unknown();
                 // Without Shardy's own operations, what each device does is hidden in calls that nothing here knows.
-                let split = matches!(*name, "manual" | "sharded");
+                let split = matches!(*name, "manual" | "quantized" | "sharded");
                 assert_eq!(unknown.is_empty(), !split || form != "1.9.0.plain.mlirbc", "{name}.{form}: {unknown:?}");
                 assert_eq!(program.partitions, if split { 8 } else { 1 }, "{name}.{form}");
             }

@@ -17,16 +17,6 @@
 
 namespace rime::xla_wire {
 
-constexpr size_t kMaxWireBytes = 64u * 1024u * 1024u;
-constexpr size_t kMaxTensors = 256u;
-constexpr size_t kMaxTensorRank = 16u;
-constexpr size_t kMaxAttrs = 256u;
-constexpr size_t kMaxAttrListLen = 256u;
-constexpr size_t kMaxStringBytes = 65536u;
-constexpr size_t kMaxBackendConfigBytes = 1024u * 1024u;
-constexpr size_t kMaxScratchBuffers = 64u;
-constexpr size_t kMaxLaunches = 64u;
-constexpr size_t kMaxZeroedRegions = 256u;
 constexpr uint32_t kMaxScratchAlignBytes = 256u;
 
 enum class ArchSuffix : uint8_t {
@@ -187,13 +177,13 @@ struct CompileKernelResponse {
 };
 
 inline bool IsValidMinorToMajor(const std::vector<uint32_t>& layout) {
-  if (layout.size() > kMaxTensorRank) return false;
-  uint32_t seen = 0;
-  for (uint32_t axis : layout) {
-    if (axis >= layout.size()) return false;
-    uint32_t bit = uint32_t{1} << axis;
-    if ((seen & bit) != 0) return false;
-    seen |= bit;
+  const size_t rank = layout.size();
+  for (size_t i = 0; i < rank; ++i) {
+    const uint32_t axis = layout[i];
+    if (static_cast<size_t>(axis) >= rank) return false;
+    for (size_t j = 0; j < i; ++j) {
+      if (layout[j] == axis) return false;
+    }
   }
   return true;
 }
@@ -202,10 +192,6 @@ inline bool ValidateLayout(const std::vector<uint32_t>& layout,
                            bool allow_empty,
                            std::optional<size_t> expected_rank,
                            std::string& err) {
-  if (layout.size() > kMaxTensorRank) {
-    err = "layout rank exceeds maximum";
-    return false;
-  }
   if (layout.empty()) {
     if (allow_empty || (expected_rank.has_value() && *expected_rank == 0)) {
       return true;
@@ -333,10 +319,9 @@ class Writer {
     WriteU64(bits);
   }
 
-  bool WriteBytes(const uint8_t* data, size_t len, size_t max_len,
-                  std::string& err) {
-    if (len > max_len || len > UINT32_MAX) {
-      err = "wire byte field exceeds maximum length";
+  bool WriteBytes(const uint8_t* data, size_t len, std::string& err) {
+    if (len > UINT32_MAX) {
+      err = "wire byte field exceeds u32 length";
       return false;
     }
     WriteU32(static_cast<uint32_t>(len));
@@ -347,8 +332,7 @@ class Writer {
   }
 
   bool WriteStr(const std::string& s, std::string& err) {
-    return WriteBytes(reinterpret_cast<const uint8_t*>(s.data()), s.size(),
-                      kMaxStringBytes, err);
+    return WriteBytes(reinterpret_cast<const uint8_t*>(s.data()), s.size(), err);
   }
 
   bool WriteOptStr(const std::optional<std::string>& s, std::string& err) {
@@ -375,6 +359,10 @@ class Writer {
   bool WriteLayout(const std::vector<uint32_t>& layout, bool allow_empty,
                    std::optional<size_t> expected_rank, std::string& err) {
     if (!ValidateLayout(layout, allow_empty, expected_rank, err)) return false;
+    if (layout.size() > UINT32_MAX) {
+      err = "layout length exceeds u32";
+      return false;
+    }
     WriteU32(static_cast<uint32_t>(layout.size()));
     for (uint32_t axis : layout) {
       WriteU32(axis);
@@ -384,14 +372,14 @@ class Writer {
 
   bool WriteTensors(const std::vector<TensorDesc>& tensors, bool allow_empty,
                     std::string& err) {
-    if (tensors.size() > kMaxTensors) {
-      err = "tensor count exceeds cap";
+    if (tensors.size() > UINT32_MAX) {
+      err = "tensor count exceeds u32";
       return false;
     }
     WriteU32(static_cast<uint32_t>(tensors.size()));
     for (const TensorDesc& t : tensors) {
-      if (t.dims.size() > kMaxTensorRank) {
-        err = "tensor rank exceeds cap";
+      if (t.dims.size() > UINT32_MAX) {
+        err = "tensor rank exceeds u32";
         return false;
       }
       WriteU8(static_cast<uint8_t>(t.dtype));
@@ -407,8 +395,8 @@ class Writer {
   }
 
   bool WriteAliases(const std::vector<OutputAlias>& aliases, std::string& err) {
-    if (aliases.size() > kMaxTensors) {
-      err = "output alias count exceeds cap";
+    if (aliases.size() > UINT32_MAX) {
+      err = "output alias count exceeds u32";
       return false;
     }
     WriteU32(static_cast<uint32_t>(aliases.size()));
@@ -419,13 +407,7 @@ class Writer {
     return true;
   }
 
-  bool Finish(std::string& err) const {
-    if (out_.size() > kMaxWireBytes) {
-      err = "encoded wire buffer exceeds maximum size";
-      return false;
-    }
-    return true;
-  }
+  bool Finish(std::string& /*err*/) const { return true; }
 
  private:
   std::vector<uint8_t>& out_;
@@ -436,7 +418,7 @@ class Reader {
   Reader(const uint8_t* data, size_t len) : data_(data), len_(len), pos_(0) {}
 
   bool Init(const char expected_magic[4], std::string& err) {
-    if (len_ > kMaxWireBytes || (len_ > 0 && data_ == nullptr)) {
+    if (len_ > 0 && data_ == nullptr) {
       err = "invalid wire buffer";
       return false;
     }
@@ -525,15 +507,11 @@ class Reader {
     return true;
   }
 
-  bool ReadBoundedCount(size_t max_count, size_t min_item_bytes, size_t& out,
-                        std::string& err) {
+  bool ReadRemainingBoundedCount(size_t min_item_bytes, size_t& out,
+                                 std::string& err) {
     uint32_t raw = 0;
     if (!ReadU32(raw, err)) return false;
     size_t count = static_cast<size_t>(raw);
-    if (count > max_count) {
-      err = "wire count exceeds cap";
-      return false;
-    }
     if (min_item_bytes > 0 && count > Remaining() / min_item_bytes) {
       err = "wire count exceeds remaining bytes";
       return false;
@@ -542,9 +520,9 @@ class Reader {
     return true;
   }
 
-  bool ReadBytes(size_t max_len, std::vector<uint8_t>& out, std::string& err) {
+  bool ReadBytes(std::vector<uint8_t>& out, std::string& err) {
     size_t n = 0;
-    if (!ReadBoundedCount(max_len, 1, n, err)) return false;
+    if (!ReadRemainingBoundedCount(1, n, err)) return false;
     out.assign(data_ + pos_, data_ + pos_ + n);
     pos_ += n;
     return true;
@@ -552,7 +530,7 @@ class Reader {
 
   bool ReadStr(std::string& out, std::string& err) {
     size_t n = 0;
-    if (!ReadBoundedCount(kMaxStringBytes, 1, n, err)) return false;
+    if (!ReadRemainingBoundedCount(1, n, err)) return false;
     out.assign(reinterpret_cast<const char*>(data_ + pos_), n);
     pos_ += n;
     return true;
@@ -561,7 +539,7 @@ class Reader {
   bool ReadLayout(std::vector<uint32_t>& out, bool allow_empty,
                   std::string& err) {
     size_t n = 0;
-    if (!ReadBoundedCount(kMaxTensorRank, 4, n, err)) return false;
+    if (!ReadRemainingBoundedCount(4, n, err)) return false;
     out.clear();
     out.reserve(n);
     for (size_t i = 0; i < n; ++i) {
@@ -574,7 +552,7 @@ class Reader {
 
   bool ReadAliases(std::vector<OutputAlias>& out, std::string& err) {
     size_t alias_count = 0;
-    if (!ReadBoundedCount(kMaxTensors, 8, alias_count, err)) return false;
+    if (!ReadRemainingBoundedCount(8, alias_count, err)) return false;
     out.clear();
     out.reserve(alias_count);
     for (size_t i = 0; i < alias_count; ++i) {
@@ -606,8 +584,8 @@ inline bool EncodeRegionPlanRequest(const RegionPlanRequest& req,
   if (!w.WriteTensors(req.operands, true, err)) return false;
   if (!w.WriteTensors(req.results, true, err)) return false;
 
-  if (req.attrs.size() > kMaxAttrs) {
-    err = "attribute count exceeds cap";
+  if (req.attrs.size() > UINT32_MAX) {
+    err = "attribute count exceeds u32";
     return false;
   }
   w.WriteU32(static_cast<uint32_t>(req.attrs.size()));
@@ -626,8 +604,8 @@ inline bool EncodeRegionPlanRequest(const RegionPlanRequest& req,
       w.WriteU8(3);
       if (!w.WriteStr(*s, err)) return false;
     } else if (const auto* xs = std::get_if<std::vector<int64_t>>(&attr.value)) {
-      if (xs->size() > kMaxAttrListLen) {
-        err = "i64 attribute list exceeds cap";
+      if (xs->size() > UINT32_MAX) {
+        err = "i64 attribute list exceeds u32";
         return false;
       }
       w.WriteU8(4);
@@ -664,7 +642,7 @@ inline bool DecodeRegionPlanResponse(const uint8_t* ptr, size_t len,
 
   auto read_layouts = [&](std::vector<std::vector<uint32_t>>& layouts) -> bool {
     size_t count = 0;
-    if (!r.ReadBoundedCount(kMaxTensors, 4, count, err)) return false;
+    if (!r.ReadRemainingBoundedCount(4, count, err)) return false;
     layouts.clear();
     layouts.reserve(count);
     for (size_t i = 0; i < count; ++i) {
@@ -678,7 +656,7 @@ inline bool DecodeRegionPlanResponse(const uint8_t* ptr, size_t len,
   if (!read_layouts(out.result_layouts)) return false;
   if (!r.ReadAliases(out.output_aliases, err)) return false;
   size_t scratch_count = 0;
-  if (!r.ReadBoundedCount(kMaxScratchBuffers, 12, scratch_count, err)) {
+  if (!r.ReadRemainingBoundedCount(12, scratch_count, err)) {
     return false;
   }
   out.scratch_buffers.clear();
@@ -690,7 +668,7 @@ inline bool DecodeRegionPlanResponse(const uint8_t* ptr, size_t len,
     if (!ValidateScratchSpec(spec, err)) return false;
     out.scratch_buffers.push_back(spec);
   }
-  if (!r.ReadBytes(kMaxBackendConfigBytes, out.backend_config, err)) {
+  if (!r.ReadBytes(out.backend_config, err)) {
     return false;
   }
   return r.Finish(err);
@@ -700,8 +678,7 @@ inline bool EncodeCompileKernelRequest(const CompileKernelRequest& req,
                                        std::vector<uint8_t>& out,
                                        std::string& err) {
   detail::Writer w("RXCK", out);
-  if (!w.WriteBytes(req.backend_config.data(), req.backend_config.size(),
-                    kMaxBackendConfigBytes, err)) {
+  if (!w.WriteBytes(req.backend_config.data(), req.backend_config.size(), err)) {
     return false;
   }
   w.WriteDeviceTarget(req.target);
@@ -721,7 +698,7 @@ inline bool DecodeCompileKernelResponse(const uint8_t* ptr, size_t len,
   if (!r.ReadFixed32(out.kernel_digest, err)) return false;
 
   size_t scratch_count = 0;
-  if (!r.ReadBoundedCount(kMaxScratchBuffers, 12, scratch_count, err)) {
+  if (!r.ReadRemainingBoundedCount(12, scratch_count, err)) {
     return false;
   }
   out.scratch_buffers.clear();
@@ -735,7 +712,7 @@ inline bool DecodeCompileKernelResponse(const uint8_t* ptr, size_t len,
   }
 
   size_t launch_count = 0;
-  if (!r.ReadBoundedCount(kMaxLaunches, 64, launch_count, err)) return false;
+  if (!r.ReadRemainingBoundedCount(67, launch_count, err)) return false;
   if (launch_count == 0) {
     err = "CompileKernelResponse launches must be non-empty";
     return false;
@@ -755,7 +732,7 @@ inline bool DecodeCompileKernelResponse(const uint8_t* ptr, size_t len,
       err = "unknown compiled kernel payload tag";
       return false;
     }
-    if (!r.ReadBytes(kMaxWireBytes, launch.payload_bytes, err)) return false;
+    if (!r.ReadBytes(launch.payload_bytes, err)) return false;
     for (uint32_t& d : launch.grid_dims) {
       if (!r.ReadU32(d, err)) return false;
     }
@@ -768,7 +745,7 @@ inline bool DecodeCompileKernelResponse(const uint8_t* ptr, size_t len,
     if (!r.ReadU32(launch.shared_memory_bytes, err)) return false;
 
     size_t bind_count = 0;
-    if (!r.ReadBoundedCount(kMaxTensors, 5, bind_count, err)) return false;
+    if (!r.ReadRemainingBoundedCount(5, bind_count, err)) return false;
     launch.arg_bindings.reserve(bind_count);
     for (size_t i = 0; i < bind_count; ++i) {
       uint8_t kind = 0;
@@ -802,7 +779,7 @@ inline bool DecodeCompileKernelResponse(const uint8_t* ptr, size_t len,
     }
 
     size_t tma_count = 0;
-    if (!r.ReadBoundedCount(kMaxTensors, 27, tma_count, err)) return false;
+    if (!r.ReadRemainingBoundedCount(27, tma_count, err)) return false;
     launch.tma_descriptors.reserve(tma_count);
     for (size_t i = 0; i < tma_count; ++i) {
       TmaDescriptorBinding desc;
@@ -925,7 +902,7 @@ inline bool DecodeCompileKernelResponse(const uint8_t* ptr, size_t len,
     }
 
     size_t zero_count = 0;
-    if (!r.ReadBoundedCount(kMaxTensors, 4, zero_count, err)) return false;
+    if (!r.ReadRemainingBoundedCount(4, zero_count, err)) return false;
     launch.zeroed_output_indices.reserve(zero_count);
     for (size_t i = 0; i < zero_count; ++i) {
       uint32_t idx = 0;
@@ -940,7 +917,7 @@ inline bool DecodeCompileKernelResponse(const uint8_t* ptr, size_t len,
     }
 
     size_t zero_scratch_count = 0;
-    if (!r.ReadBoundedCount(kMaxZeroedRegions, 20, zero_scratch_count, err)) {
+    if (!r.ReadRemainingBoundedCount(20, zero_scratch_count, err)) {
       return false;
     }
     launch.zeroed_scratch_regions.reserve(zero_scratch_count);
@@ -1031,9 +1008,6 @@ inline RimeXlaStatus CompileKernel(const RimeXlaApi& api,
 }
 
 // --- Stage 5 computation-rewrite wire codec ("RXGW" / "RXGR") ---
-
-constexpr size_t kMaxGraphValues = 1u << 20;
-constexpr size_t kMaxGraphNodes = 1u << 20;
 
 enum class GraphUnaryOp : uint8_t {
   kNeg = 0, kAbs = 1, kExp = 2, kExp2 = 3, kLog = 4, kLog2 = 5,
@@ -1141,8 +1115,8 @@ namespace detail {
 
 inline bool WriteNamedAttrs(Writer& w, const std::vector<NamedAttr>& attrs,
                             std::string& err) {
-  if (attrs.size() > kMaxAttrs) {
-    err = "attribute count exceeds cap";
+  if (attrs.size() > UINT32_MAX) {
+    err = "attribute count exceeds u32";
     return false;
   }
   w.WriteU32(static_cast<uint32_t>(attrs.size()));
@@ -1161,8 +1135,8 @@ inline bool WriteNamedAttrs(Writer& w, const std::vector<NamedAttr>& attrs,
       w.WriteU8(3);
       if (!w.WriteStr(*s, err)) return false;
     } else if (const auto* xs = std::get_if<std::vector<int64_t>>(&attr.value)) {
-      if (xs->size() > kMaxAttrListLen) {
-        err = "i64 attribute list exceeds cap";
+      if (xs->size() > UINT32_MAX) {
+        err = "i64 attribute list exceeds u32";
         return false;
       }
       w.WriteU8(4);
@@ -1176,7 +1150,7 @@ inline bool WriteNamedAttrs(Writer& w, const std::vector<NamedAttr>& attrs,
 inline bool ReadNamedAttrs(Reader& r, std::vector<NamedAttr>& out,
                            std::string& err) {
   size_t n = 0;
-  if (!r.ReadBoundedCount(kMaxAttrs, 6, n, err)) return false;
+  if (!r.ReadRemainingBoundedCount(6, n, err)) return false;
   out.clear();
   out.reserve(n);
   for (size_t i = 0; i < n; ++i) {
@@ -1206,7 +1180,7 @@ inline bool ReadNamedAttrs(Reader& r, std::vector<NamedAttr>& out,
       a.value = std::move(v);
     } else if (tag == 4) {
       size_t len = 0;
-      if (!r.ReadBoundedCount(kMaxAttrListLen, 8, len, err)) return false;
+      if (!r.ReadRemainingBoundedCount(8, len, err)) return false;
       std::vector<int64_t> xs(len);
       for (size_t j = 0; j < len; ++j) {
         uint64_t raw = 0;
@@ -1231,7 +1205,7 @@ inline void WriteU32Vec(Writer& w, const std::vector<uint32_t>& xs) {
 inline bool ReadGraphSlots(Reader& r, std::vector<GraphSlotShape>& out,
                            std::string& err) {
   size_t n = 0;
-  if (!r.ReadBoundedCount(kMaxGraphValues, 6, n, err)) return false;
+  if (!r.ReadRemainingBoundedCount(6, n, err)) return false;
   out.clear();
   out.reserve(n);
   for (size_t i = 0; i < n; ++i) {
@@ -1245,7 +1219,7 @@ inline bool ReadGraphSlots(Reader& r, std::vector<GraphSlotShape>& out,
     }
     if (!r.ReadU8(s.dtype, err)) return false;
     size_t rank = 0;
-    if (!r.ReadBoundedCount(kMaxTensorRank, 8, rank, err)) return false;
+    if (!r.ReadRemainingBoundedCount(8, rank, err)) return false;
     s.composite_dims.resize(rank);
     for (size_t j = 0; j < rank; ++j) {
       if (!r.ReadU64(s.composite_dims[j], err)) return false;
@@ -1358,14 +1332,14 @@ inline bool DecodeGraphRewriteResponse(const uint8_t* ptr, size_t len,
   detail::Reader r(ptr, len);
   if (!r.Init("RXGR", err)) return false;
   size_t count = 0;
-  if (!r.ReadBoundedCount(kMaxGraphNodes, 24, count, err)) return false;
+  if (!r.ReadRemainingBoundedCount(24, count, err)) return false;
   out.replacements.clear();
   out.replacements.reserve(count);
   for (size_t i = 0; i < count; ++i) {
     GraphReplacement rep;
     if (!r.ReadU32(rep.anchor, err)) return false;
     size_t rep_n = 0;
-    if (!r.ReadBoundedCount(kMaxGraphNodes, 4, rep_n, err)) return false;
+    if (!r.ReadRemainingBoundedCount(4, rep_n, err)) return false;
     rep.replaced_nodes.resize(rep_n);
     for (size_t j = 0; j < rep_n; ++j) {
       if (!r.ReadU32(rep.replaced_nodes[j], err)) return false;

@@ -22,6 +22,7 @@ rime-canon = { path = "../rime-canon" }
 rime-facts = { path = "../rime-facts" }
 rime-ffi = { path = "../rime-ffi" }
 rime-highs = { path = "../rime-highs" }
+rime-pjrt = { path = "../rime-pjrt" }
 rime-ptx = { path = "../rime-ptx" }
 rime-schedule = { path = "../rime-schedule" }
 rime-xla = { path = "../rime-xla", default-features = false }
