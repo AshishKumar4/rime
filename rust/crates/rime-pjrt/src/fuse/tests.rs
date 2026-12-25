@@ -1503,6 +1503,29 @@ fn long_reductions_and_products_are_folded_in_pieces() {
     assert_eq!(found[0][2].len(), 4);
 }
 
+/// A product that its kernel's plan has one block compute, as a router's of a few rows into a few experts, is folded in
+/// loops over the device instead; one of many tiles is the kernel's.
+#[test]
+fn a_product_of_one_tile_is_folded_in_loops() {
+    let launched = |rows: u64, columns: u64, depth: u64| {
+        let mut maker = Maker::new(3);
+        let (x, w) = (maker.param(Element::Bf16, &[rows, depth]), maker.param(Element::Bf16, &[depth, columns]));
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
+        let y = maker.op(0, Op::Dot(dot), &[x, w], (Element::Bf16, &[rows, columns]));
+        let program = maker.returns(&[y]);
+        let (compiled, found, want) = both(&program, &mut maker.random);
+        near(&found, &want, &compiled);
+        let names = compiled.steps.iter().filter_map(|step| match &step.action {
+            Action::Launch(kernel) => Some(kernel.name.clone()),
+            _ => None,
+        });
+        names.collect::<BTreeSet<String>>()
+    };
+    assert_eq!(launched(32, 16, 1024), BTreeSet::from(["loops".to_owned()]));
+    // No tile is of more than 256 rows.
+    assert!(!launched(512, 256, 64).contains("loops"));
+}
+
 /// A fold whose one asker takes each of its elements once is folded in the asker's own steps, so that it and what is
 /// made of it are one launch.
 #[test]

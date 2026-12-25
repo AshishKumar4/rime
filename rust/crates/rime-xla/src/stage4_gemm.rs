@@ -2252,6 +2252,21 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
     )
 }
 
+/// The blocks of work of their own that the dense product `backend_config` plans takes, as its kernel's launch plan
+/// has them: its output's tiles times the splits of its depth. A persistent launch has more blocks than that, which
+/// then wait. `None` for a kernel of another kind.
+pub fn stage4_gemm_blocks(backend_config: &[u8]) -> Result<Option<u64>, XlaError> {
+    let plan = Stage4GemmPlan::decode(backend_config)?;
+    if plan.req.kind != GemmKernelKind::Dense {
+        return Ok(None);
+    }
+    let planned = plan.plan_kernel().map_err(|err| emission_failure(plan.composite_name(), err))?;
+    let tiles = |size: u32, tile: u32| u64::from(size.div_ceil(tile.max(1)));
+    Ok(planned.launch_plan.map(|launch| {
+        tiles(plan.req.m, launch.tile_m) * tiles(plan.req.n, launch.tile_n) * u64::from(launch.splits.max(1))
+    }))
+}
+
 /// Compiles a planned Stage 4 GEMM / MoE grouped-GEMM `"__rime$kernel"` custom call after XLA
 /// `LayoutAssignment` and `BufferAssignment`.
 pub fn compile_stage4_gemm_kernel(
@@ -2375,6 +2390,31 @@ mod tests {
         .expect("compile_kernel");
         assert_eq!(compiled.launches.len(), 1);
         (plan, compiled.launches.remove(0))
+    }
+
+    /// A router's product, of 32 tokens' f32 rows into 16 experts with its weight `[K, N]`, is one tile of its plan
+    /// and no split of its depth on an H100: one block's work, of which a persistent launch hands its other blocks none.
+    /// A product of many rows and columns is many blocks'.
+    #[test]
+    fn a_routers_product_plans_one_blocks_work() {
+        let h100 = target(9, 0, true, 232_448, 132, 6);
+        let blocks = |rows: u64, columns: u64| {
+            let request = RegionPlanRequest {
+                composite_name: COMPOSITE_STAGE4_GEMM.into(),
+                composite_version: 1,
+                target: h100,
+                operands: vec![tensor(Dtype::F32, &[rows, 1024], false), tensor(Dtype::F32, &[1024, columns], false)],
+                results: vec![tensor(Dtype::F32, &[rows, columns], false)],
+                attrs: vec![("b_layout".into(), AttrValue::Str("kn".into()))],
+                has_inplace_accumulator: false,
+            };
+            let PlanOutcome::Accepted(plan) = plan_region(&request).expect("plan_region") else {
+                panic!("a router's product is planned")
+            };
+            stage4_gemm_blocks(&plan.backend_config).expect("a launch plan")
+        };
+        assert_eq!(blocks(32, 16), Some(1));
+        assert!(blocks(4096, 4096).is_some_and(|blocks| blocks > 132));
     }
 
     #[test]

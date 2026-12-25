@@ -11,7 +11,7 @@ use rime_xla::XlaError;
 use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
 use rime_xla::loops::{Loops, Sort, compile_loops, compile_sort};
 use rime_xla::plan::{PlanOutcome, plan_region};
-use rime_xla::stage4_gemm::COMPOSITE_STAGE4_GEMM;
+use rime_xla::stage4_gemm::{COMPOSITE_STAGE4_GEMM, stage4_gemm_blocks};
 use rime_xla::stage4_gemm_ext::COMPOSITE_BATCHED_GEMM;
 use rime_xla::wire::{
     AttrValue, CompileKernelRequest, DeviceTarget, Dtype, RegionPlanRequest, RegionPlanResponse, ScratchZeroRegion,
@@ -307,6 +307,12 @@ impl Kernel {
         let RegionPlanRequest { operands, results, target, .. } = request;
         if !stored_by_rows(&plan) {
             return because("not stored by rows");
+        }
+        // A product its plan has one block compute, of one tile and no split of its depth, keeps all but one of the
+        // device's processors idle: the loops that fold each of its results over the device take it.
+        let blocks = || stage4_gemm_blocks(&plan.backend_config).map_err(|why| Error::internal(format!("{name}: {why}")));
+        if name == COMPOSITE_STAGE4_GEMM && blocks()? == Some(1) {
+            return because("of one tile, which one block computes alone");
         }
         // A product's every result sums the depth of its first operand's rows, `[.., M, K]` in kernel order.
         let is_product = name == COMPOSITE_STAGE4_GEMM || name == COMPOSITE_BATCHED_GEMM;
