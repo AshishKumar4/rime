@@ -1804,7 +1804,8 @@ private theorem tgmm_rows_lie_spec (req : codegen.gemm.plan.GemmPlanRequest) :
   · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
   · simp only [↓reduceIte]
     have hg : (match req.gather_mode with
-        | .None => ok true | .GatheredRows => ok false | .GatheredSteps => ok false) ⦃ _ => True ⦄ := by
+        | .None => ok true | .GatheredRows => ok false | .GatheredSteps => ok false
+        | .GatheredBoth => ok false) ⦃ _ => True ⦄ := by
       cases req.gather_mode <;> simp only [WP.spec_ok]
     apply WP.spec_bind hg
     intro b1 _
