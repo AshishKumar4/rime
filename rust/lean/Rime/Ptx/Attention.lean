@@ -4032,10 +4032,10 @@ private theorem gradient_widths_spec (makes : codegen.attention.plan.BackwardMak
   unfold codegen.attention.plan.gradient_widths
   obtain ⟨kg, qg, _⟩ := makes
   cases kg <;> cases qg
-  · simp only [Bool.false_eq_true, ↓reduceIte, lift, bind_ok, WP.spec_ok]
-  · simp only [Bool.false_eq_true, ↓reduceIte, lift, bind_ok, WP.spec_ok]
-  · simp only [Bool.false_eq_true, ↓reduceIte, lift, bind_ok, WP.spec_ok]
-  · simp only [↓reduceIte, lift, bind_ok, WP.spec_ok]
+  · simp only [Bool.false_eq_true, ↓reduceIte, bind_ok, WP.spec_ok]
+  · simp only [Bool.false_eq_true, ↓reduceIte, bind_ok, WP.spec_ok]
+  · simp only [Bool.false_eq_true, ↓reduceIte, bind_ok, WP.spec_ok]
+  · simp only [↓reduceIte, bind_ok, WP.spec_ok]
 
 /-- `forward_row_bits` never panics: its counts saturate. -/
 @[step]
@@ -4044,10 +4044,10 @@ private theorem forward_row_bits_spec (keys_staged : Bool) (staged_bits : Std.U6
     codegen.attention.plan.forward_row_bits keys_staged staged_bits values_in_key hd dv bits ⦃ _ => True ⦄ := by
   unfold codegen.attention.plan.forward_row_bits
   cases keys_staged <;> cases values_in_key
-  · simp only [Bool.false_eq_true, ↓reduceIte, core.num.U64.saturating_mul, lift, bind_ok, WP.spec_ok]
-  · simp only [Bool.false_eq_true, ↓reduceIte, core.num.U64.saturating_mul, lift, bind_ok, WP.spec_ok]
-  · simp only [Bool.false_eq_true, ↓reduceIte, core.num.U64.saturating_mul, lift, bind_ok, WP.spec_ok]
-  · simp only [↓reduceIte, lift, bind_ok, WP.spec_ok]
+  · simp only [Bool.false_eq_true, ↓reduceIte, core.num.U64.saturating_mul, bind_ok, WP.spec_ok]
+  · simp only [Bool.false_eq_true, ↓reduceIte, core.num.U64.saturating_mul, bind_ok, WP.spec_ok]
+  · simp only [Bool.false_eq_true, ↓reduceIte, core.num.U64.saturating_mul, bind_ok, WP.spec_ok]
+  · simp only [↓reduceIte, bind_ok, WP.spec_ok]
 
 /-- `forward_held_steps` never panics. -/
 @[step]
@@ -4390,7 +4390,7 @@ private theorem decode_rows_spec (family : codegen.legalize.NvidiaIsaFamily) (gq
     have h2 : (UScalar.cast .U64 seq_q).val ≤ U32.max := by scalar_tac
     rw [U32.max_eq, U64.max_eq] at *
     have := Nat.mul_le_mul h1 h2; omega
-  cases family <;> simp only [Bool.false_eq_true, ↓reduceIte, lift, bind_ok, WP.spec_ok]
+  cases family <;> simp only [Bool.false_eq_true, ↓reduceIte, bind_ok, WP.spec_ok]
   all_goals first
     | scalar_tac
     | (step as ⟨i2, _⟩
