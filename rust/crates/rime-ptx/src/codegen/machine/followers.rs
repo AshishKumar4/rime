@@ -13,7 +13,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::values::{ALL_LANES, LANES, Out, Regs, Val, eval_val, lanes};
+use super::values::{ALL_LANES, LANES, Out, Regs, lanes};
 use super::{Coverage, Launch, ParamValue};
 use crate::codegen::inst::ScalarOp;
 use crate::codegen::pipeline::{LaneRuns, ScalarStore};
@@ -280,6 +280,10 @@ impl<'a> Followers<'a> {
             return;
         }
         let linear = self.linear(warp, regs, op, srcs, mask);
+        // What a follower's result is apart by depends only on how far apart its operands are: followers as far apart
+        // in all of them are computed once, and those as far as none, not at all.
+        let mut computed: Vec<([u64; 3], Option<u64>)> = Vec::new();
+        let mut operands = None;
         for run in each(self.on) {
             let moved = linear.as_ref().and_then(|linear| {
                 let terms = srcs.iter().zip(linear.factors);
@@ -297,7 +301,20 @@ impl<'a> Followers<'a> {
                 };
                 holds.then_some(by)
             });
-            match moved.or_else(|| self.evaluated((warp, regs), (op, srcs), (mask, pc), out, run)) {
+            let by = moved.or_else(|| {
+                let apart: [u64; 3] = std::array::from_fn(|nth| srcs.get(nth).map_or(0, |src| self.difference(warp, *src, run)));
+                if apart == [0; 3] {
+                    return Some(0);
+                }
+                if let Some((_, by)) = computed.iter().find(|(seen, _)| *seen == apart) {
+                    return *by;
+                }
+                let operands = operands.get_or_insert_with(|| regs.operands(srcs, mask));
+                let by = regs.moved(op, (operands, apart), (mask, pc), out);
+                computed.push((apart, by));
+                by
+            });
+            match by {
                 Some(by) => self.new[run] = by,
                 None => self.leave(run),
             }
@@ -323,7 +340,7 @@ impl<'a> Followers<'a> {
         let (factors, range) = match op {
             ScalarOp::AddU64 => ([1, 1, 0], Range::Any),
             ScalarOp::SubU64 => ([1, u64::MAX, 0], Range::Any),
-            ScalarOp::MovU64 | ScalarOp::CvtaParamU64 | ScalarOp::CvtaGlobalU64 => ([1, 0, 0], Range::Any),
+            ScalarOp::MovU64 | ScalarOp::MovB64 | ScalarOp::CvtaParamU64 | ScalarOp::CvtaGlobalU64 => ([1, 0, 0], Range::Any),
             ScalarOp::ShlB64 => {
                 let by = fixed(1).filter(|by| (*by as u32) < u64::BITS)?;
                 ([1 << (by as u32), 0, 0], Range::Any)
@@ -346,6 +363,10 @@ impl<'a> Followers<'a> {
                 let (_, [a, b]) = product(false)?;
                 ([a, b, 0], Range::Known)
             }
+            ScalarOp::MadLoU64 => {
+                let (_, [a, b]) = product(false)?;
+                ([a, b, 1], Range::Known)
+            }
             ScalarOp::MulLoU32 => {
                 let (_, [a, b]) = product(true)?;
                 ([a, b, 0], Range::Narrow)
@@ -361,40 +382,6 @@ impl<'a> Followers<'a> {
             _ => return None,
         };
         Some(Linear { factors, range })
-    }
-
-    /// The difference of follower `run`'s result, found by computing it; `None` where it is not one number, or
-    /// where only one of the two results is known.
-    fn evaluated(
-        &self,
-        (warp, regs): (usize, &Regs),
-        (op, srcs): (ScalarOp, &[u32]),
-        (mask, pc): (u32, usize),
-        out: Out,
-        run: usize,
-    ) -> Option<u64> {
-        let alike = matches!(out, Out::Same(_)) && srcs.iter().all(|src| regs.same(*src, mask).is_some());
-        let mask = if alike { mask.isolate_lowest_one() } else { mask };
-        let mut found = None;
-        for lane in lanes(mask) {
-            let mut vals = [Val::known(0); 3];
-            for (val, src) in vals.iter_mut().zip(srcs) {
-                *val = regs.get(*src, lane);
-                if val.is_known() {
-                    val.bits = val.bits.wrapping_add(self.difference(warp, *src, run));
-                }
-            }
-            let (ours, theirs) = (regs.computed(out, lane), eval_val(op, vals, srcs.len(), pc));
-            if ours.is_known() && theirs.is_known() {
-                let by = theirs.bits.wrapping_sub(ours.bits);
-                if *found.get_or_insert(by) != by {
-                    return None;
-                }
-            } else if ours != theirs {
-                return None;
-            }
-        }
-        Some(found.unwrap_or(0))
     }
 
     /// The lanes of `mask` access `bytes` each, aligned to `align`, where `reach` says the leader does, from

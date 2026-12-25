@@ -1260,7 +1260,8 @@ impl Audit<'_> {
             let free = self.free[i];
             let tiles = free.size(Extent::Tiles(SHORT_RUNS[1])).div_ceil(free.stated_tile().unwrap_or(1));
             if ctas > 1 && more.trip <= few.trip && (!waits_more || ctas < tiles) {
-                let scale = if free.stated_tile().is_some() || self.steers(free.at) { 1 } else { 64 };
+                // A tile only a multiple states may be many of it, as a guessed one may be many elements.
+                let scale = if free.tile.is_some() || self.steers(free.at) { 1 } else { 64 };
                 self.run_long(i, TILES_PER_CTA * ctas * scale)?;
             }
             let grows_phases = more.phases < REPEATED_PHASES && more.phases != few.phases;
@@ -1285,7 +1286,10 @@ impl Audit<'_> {
             }
         }
         for tiles in LONG_RUNS {
-            if self.missed().is_some() {
+            // A synchronizing instruction no launch ran yet, or a ring none turned over, takes these runs along every
+            // looped dimension: the windows above give a grouped kernel's uniform offsets no rows, and a guessed tile
+            // may give its tiles a step or two in the runs before.
+            if self.missed().is_some() || !self.coverage.pipelines.turned_over() {
                 growing = looped.iter().map(|&i| (i, 0, 0)).collect();
             }
             let mut still = Vec::new();
@@ -1513,14 +1517,20 @@ impl Audit<'_> {
     fn looked_at(&self) -> Vec<bool> {
         let scratch_base = self.abi.arg_specs.len() + self.abi.ret_specs.len();
         let mut looks = vec![false; scratch_base + self.abi.scratch_specs.len()];
-        for (param, role) in self.kernel.params.iter().zip(&self.abi.param_roles) {
-            let buffer = match *role {
-                FormalParamRole::DeviceArg(arg) => usize::from(arg),
-                FormalParamRole::DeviceRet(ret) => self.storage(ret.into()),
-                FormalParamRole::Scratch(s) => scratch_base + usize::from(s),
-                _ => continue,
-            };
-            looks[buffer] |= self.program.looks_at(&param.name);
+        let buffers: Vec<(&str, usize)> = (self.kernel.params.iter().zip(&self.abi.param_roles))
+            .filter_map(|(param, role)| {
+                let buffer = match *role {
+                    FormalParamRole::DeviceArg(arg) => usize::from(arg),
+                    FormalParamRole::DeviceRet(ret) => self.storage(ret.into()),
+                    FormalParamRole::Scratch(s) => scratch_base + usize::from(s),
+                    _ => return None,
+                };
+                Some((param.name.as_str(), buffer))
+            })
+            .collect();
+        let names: Vec<&str> = buffers.iter().map(|(name, _)| *name).collect();
+        for ((_, buffer), looked) in buffers.iter().zip(self.program.looks_at(&names)) {
+            looks[*buffer] |= looked;
         }
         looks
     }
@@ -2989,6 +2999,46 @@ mod tests {
         // Where it only looks at one, an odd place of that one hides what the other needs.
         assert_eq!(starts(&reads, 15), (4, 16));
         assert_eq!(starts(&writes, 15), (16, 4));
+        // What it looks at holds the address on one path to there, though it holds no address on another, never taken.
+        let either = format!(
+            "setp.eq.u32 %p3, %r0, 1000;
+             @%p3 bra L_NUMBER;
+             mov.u64 %rd5, %rd0;
+             bra L_EITHER;
+             L_NUMBER: cvt.u64.u32 %rd5, %r0;
+             L_EITHER: {}",
+            look("%rd5")
+        );
+        assert_eq!(starts(&either, 15), (4, 16));
+    }
+
+    /// A kernel that reaches its elements by a product added to a buffer's address goes some way from that address, as
+    /// by a sum, and needs no launch run again with its buffers started elsewhere; so does one that looks at a register
+    /// only once it holds an address no longer.
+    #[test]
+    fn a_kernel_that_only_goes_some_way_from_addresses_does_not_look_at_them() {
+        let audit = |reach: &str, after: &str| {
+            let body = format!(
+                "ld.param.u64 %rd0, [in];
+                 ld.param.u64 %rd1, [out];
+                 mov.u32 %r0, %tid.x;
+                 setp.ge.u32 %p1, %r0, 32;
+                 @%p1 bra L_END;
+                 cvt.u64.u32 %rd2, %r0;
+                 {reach}
+                 ld.global.v4.f32 {{%f0, %f1, %f2, %f3}}, [%rd3];
+                 st.global.v4.f32 [%rd4], {{%f0, %f1, %f2, %f3}};
+                 {after}
+                 L_END: ret;"
+            );
+            let audited = audited(TargetSm::Sm90a, 1, body).expect("a kernel without defects");
+            (audited.starts.args[0], audited.starts.rets[0], audited.clusters)
+        };
+        let sums = "mul.lo.u64 %rd2, %rd2, 16; add.u64 %rd3, %rd0, %rd2; add.u64 %rd4, %rd1, %rd2;";
+        let summed = audit(sums, "");
+        assert_eq!((summed.0, summed.1), (16, 16));
+        assert_eq!(audit("mad.lo.u64 %rd3, %rd2, 16, %rd0; mad.lo.u64 %rd4, %rd2, 16, %rd1;", ""), summed);
+        assert_eq!(audit(sums, "cvt.u64.u32 %rd3, %r0; cvt.u32.u64 %r2, %rd3;"), summed);
     }
 
     /// What TMA reads starts where its tensor map needs it to.

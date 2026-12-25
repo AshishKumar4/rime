@@ -38,7 +38,8 @@ use crate::codegen::prefetch::{
     Copies, Emit, StepRing, Walk, emit_shared_ring, emit_shared_ring_walks, insert_tmem_free, with_ring_registers,
 };
 use crate::codegen::tma::{
-    TmaCopy, emit_smem_ld_addr, emit_tma_tile_atoms, emit_tma_tile_atoms_offset, tma_atom_bytes, tma_atom_subtile_offset,
+    TmaCopy, emit_smem_ld_addr, emit_tma_tile_atoms, emit_tma_tile_atoms_offset, target_reduces_vectors, tma_atom_bytes,
+    tma_atom_subtile_offset,
 };
 
 const LN2_F32_HEX: &str = "0f3F317218";
@@ -3254,6 +3255,10 @@ fn emit_two_row_matrix_write(
     } else {
         "st.global.f32"
     };
+    // A thread's two columns side by side go as one vector of fp32 where the target takes it (`target_reduces_vectors`
+    // for an atomic add, every target for a store): an even column of a row of even width, 8-byte aligned.
+    let pair = !is_atomic || target_reduces_vectors(spec.target_sm);
+    let pair_op = if is_atomic { "red.global.add.v2.f32" } else { "st.global.v2.f32" };
     body.push("shl.b32 %r_col_base, %r_col_lane, 1;".into());
     for (dr, first) in [(0u32, 0u32), (8, 2)] {
         let lbl = format!("{lbl_prefix}_{dr}");
@@ -3268,9 +3273,13 @@ fn emit_two_row_matrix_write(
                 format!("add.u32 %r_col_cur, %r_col_base, {};", col0 + g * 8),
                 "mul.wide.u32 %rd_off, %r_col_cur, 4;".into(),
                 "add.u64 %rd_ptr, %rd_out, %rd_off;".into(),
-                format!("{op} [%rd_ptr], {reg_prefix}{};", g * 4 + first),
-                format!("{op} [%rd_ptr + 4], {reg_prefix}{};", g * 4 + first + 1),
             ]);
+            let (even, odd) = (g * 4 + first, g * 4 + first + 1);
+            if pair {
+                body.push(format!("{pair_op} [%rd_ptr], {{{reg_prefix}{even}, {reg_prefix}{odd}}};"));
+            } else {
+                body.extend([format!("{op} [%rd_ptr], {reg_prefix}{even};"), format!("{op} [%rd_ptr + 4], {reg_prefix}{odd};")]);
+            }
         }
         body.push(format!("{lbl}:"));
     }

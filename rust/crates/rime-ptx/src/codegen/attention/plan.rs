@@ -196,8 +196,9 @@ pub struct PrefillTileConfig {
     pub key_grads: bool,
     /// Backward: whether the CTA makes the queries' gradient. A delta call (`D` alone) makes no gradient.
     pub query_grads: bool,
-    /// Backward: whether the walk of the queries adds its part of each query tile's gradient into it, which Hopper's
-    /// does through a tile of fp32 words (`reduces_query_grads`).
+    /// Backward: whether the walk of the queries adds its part of each query tile's gradient into it, which a Blackwell
+    /// walk holds in tensor memory (`backward_columns`) and Hopper's stages in a tile of fp32 words
+    /// (`reduces_query_grads`).
     pub adds_query_grads: bool,
     /// Backward: whether the bias's gradient reads probabilities other than those `dV` takes (`owns_probability_tile`):
     /// a call with the bias's gradient and a fill or a dropout.
@@ -1699,6 +1700,7 @@ pub const fn backward_columns(
     value_dim: u32,
     key_grads: bool,
     query_grads: bool,
+    adds_query_grads: bool,
 ) -> Option<(u32, bool)> {
     let tail = if block_kv >= head_dim { block_kv } else { head_dim };
     if !key_grads {
@@ -1710,12 +1712,14 @@ pub const fn backward_columns(
             None => None,
         };
     }
+    // The scores and `dP` take the tail in turn with `dQ` where the walk adds into it (`adds_query_grads`), else alone.
+    let held = if adds_query_grads { tail } else { block_kv };
     if !splits_key_tile(block_kv, head_dim, value_dim, key_grads) {
         // At most 512 columns, so no sum overflows.
-        return Some((head_dim + value_dim + tail, false));
+        return Some((head_dim + value_dim + held, false));
     }
     let wider = if head_dim >= value_dim { head_dim } else { value_dim };
-    match wider.checked_add(tail) {
+    match wider.checked_add(held) {
         Some(v) => Some((v, true)),
         None => None,
     }
@@ -1745,6 +1749,7 @@ pub const fn walk_columns(block_kv: u32, head_dim: u32) -> Option<u32> {
     value_dim: u32,
     key_grads: bool,
     query_grads: bool,
+    adds_query_grads: bool,
     p_cols: u32,
     stages: u32,
     max_tmem_columns: u32,
@@ -1753,7 +1758,7 @@ pub const fn walk_columns(block_kv: u32, head_dim: u32) -> Option<u32> {
         return Ok(0);
     }
     let needed = if is_bwd {
-        let columns = match backward_columns(block_kv, head_dim, value_dim, key_grads, query_grads) {
+        let columns = match backward_columns(block_kv, head_dim, value_dim, key_grads, query_grads, adds_query_grads) {
             Some((columns, _)) => columns,
             None => return Err(AttentionPlanError::TmemBudgetExceeded),
         };
@@ -2247,6 +2252,7 @@ pub fn derive_prefill_resources(
         part,
         cfg.key_grads,
         cfg.query_grads,
+        cfg.adds_query_grads,
         p_cols,
         cfg.stages,
         512,
