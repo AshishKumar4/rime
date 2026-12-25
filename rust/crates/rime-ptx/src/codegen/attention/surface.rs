@@ -307,6 +307,12 @@ pub struct AttentionSurface {
     /// `hi·hi` keep an fp32 product but its `lo·lo` term (`emit_split_products`). Of 16- and 8-bit operands every
     /// product is exact already.
     pub highest: bool,
+    /// Backward and delta calls: the output's gradient arrives in fp32 beside 16-bit operands (a gate's pullback, which
+    /// rounding to 16 bits would leave too coarse). Each product that reads it, `dP = dO · Vᵀ`, `dV += Pᵀ · dO` and a
+    /// delta's `D` of `dO · Oᵀ`, takes it as two parts of the call's type, `hi` its nearest and `lo` the nearest of what
+    /// is left, `lo`'s product first and `hi`'s onto it (`emit_mma_sync_gemm`'s halves): `D` stays the diagonal of the
+    /// `dP` the backward forms. The calls run on `mma.sync` (`products_family`).
+    pub split_grads: bool,
 }
 
 impl Default for AttentionSurface {
@@ -335,6 +341,7 @@ impl Default for AttentionSurface {
             rope_pullback: None,
             deterministic: false,
             highest: false,
+            split_grads: false,
         }
     }
 }

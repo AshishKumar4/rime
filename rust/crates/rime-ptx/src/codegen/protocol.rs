@@ -2054,6 +2054,7 @@ mod tests {
                 staged_key_bytes: 0,
                 values_in_key: false,
                 makes: GRADIENTS_MADE,
+                split_grads: false,
             };
             let plan = derive_attention_plan(req, facts(target_sm)).unwrap();
             let surface = AttentionSurface {
@@ -2102,6 +2103,7 @@ mod tests {
                 staged_key_bytes: 0,
                 values_in_key: false,
                 makes: GRADIENTS_MADE,
+                split_grads: false,
             };
             let plan = derive_attention_plan(req, facts(target_sm)).unwrap();
             let spec = AttentionCodegenSpec {
@@ -2242,6 +2244,7 @@ mod tests {
                 staged_key_bytes: 0,
                 values_in_key: false,
                 makes: GRADIENTS_MADE,
+                split_grads: false,
             };
             let plan = derive_attention_plan(req, facts(target_sm)).unwrap();
             let spec = AttentionCodegenSpec {
@@ -4885,6 +4888,7 @@ mod tests {
             staged_key_bytes: 0,
             values_in_key: false,
             makes: GRADIENTS_MADE,
+            split_grads: false,
         };
         let spec = QsaAttentionSpec { target_sm, io_dtype: ReductionIoDType::Bf16, req };
         emit_qsa_attention_fwd_ptx(spec).expect("a legal kernel")

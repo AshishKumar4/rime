@@ -2834,6 +2834,7 @@ fn codegen_plan_attention_launch<'py>(
         staged_key_bytes: 0,
         values_in_key,
         makes,
+        split_grads: false,
     };
     let is_prefill = matches!(
         req.kind,
@@ -2990,6 +2991,7 @@ fn codegen_emit_flash_decode_ptx<'py>(
             staged_key_bytes: 0,
             values_in_key: false,
             makes: GRADIENTS_MADE,
+            split_grads: false,
         },
         kv_head_major_pages,
     };
@@ -3127,6 +3129,7 @@ fn codegen_emit_qsa_attention_ptx<'py>(
             staged_key_bytes: 0,
             values_in_key: false,
             makes: GRADIENTS_MADE,
+            split_grads: false,
         },
     };
     let generated = if backward {

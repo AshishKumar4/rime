@@ -95,6 +95,9 @@ pub struct AttentionPlanRequest {
     /// Backward: what the call makes, which its tiles and tensor memory hold (`BackwardMakes`); a forward's
     /// `GRADIENTS_MADE`, unread.
     pub makes: BackwardMakes,
+    /// Backward and delta calls: the output's gradient arrives in fp32 beside 16-bit operands
+    /// (`AttentionSurface::split_grads`), its tiles fp32 words (`grad_dtype`); any other call's `false`.
+    pub split_grads: bool,
     /// Optional explicit overrides (`0` = hardware-derived).
     pub requested_block_q: u32,
     pub requested_block_kv: u32,
@@ -186,6 +189,14 @@ pub struct PrefillTileConfig {
     pub staged_key_bytes: u32,
     /// The values are the leading columns of the keys (`AttentionPlanRequest::values_in_key`).
     pub values_in_key: bool,
+    /// Backward: the output gradient's tiles are fp32 words (`AttentionPlanRequest::split_grads`, `grad_dtype`).
+    pub split_grads: bool,
+}
+
+/// The type of the output gradient's tiles in a call of `dtype`: fp32 words, as TF32's, where it arrives in fp32
+/// (`AttentionPlanRequest::split_grads`), else the call's own.
+pub const fn grad_dtype(dtype: MmaDType, split_grads: bool) -> MmaDType {
+    if split_grads { MmaDType::Tf32 } else { dtype }
 }
 
 /// Exact prefill hardware resources shared by both `plan.rs` and `attention/mod.rs`.
@@ -257,6 +268,16 @@ const fn values_fit_keys(values_in_key: bool, head_dim: u32, value_dim: u32) -> 
     !values_in_key || value_dim <= head_dim
 }
 
+/// Whether `req`'s output gradient arrives as `family`'s products take it: in the call's type, or in fp32 beside 16-bit
+/// operands (`AttentionPlanRequest::split_grads`) where a prefill backward's products are `mma.sync`'s, which take its
+/// halves from registers (`attention::products_family`).
+const fn takes_split_grads(req: AttentionPlanRequest, family: NvidiaIsaFamily) -> bool {
+    !req.split_grads
+        || (matches!(req.kind, AttentionScheduleKind::PrefillBackward)
+            && passes_take(req.dtype)
+            && !matches!(family, NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem))
+}
+
 fn check_attention_request(
     req: AttentionPlanRequest,
     facts: NvidiaTargetFacts,
@@ -277,6 +298,9 @@ fn check_attention_request(
     }
     let gqa_ratio = derive_attention_gqa_ratio(req.num_q_heads, req.num_kv_heads)?;
     if !dtype_supported_on(facts.target_sm, req.dtype) || req.dtype.is_block_scaled_fp4() {
+        return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
+    }
+    if !takes_split_grads(req, facts.family) {
         return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
     }
     if req.uses_pdl && !facts.supports_pdl {
@@ -1189,13 +1213,14 @@ pub fn output_delta_resources(
     block_q: u32,
     block_kv: u32,
     value_dim: u32,
+    split_grads: bool,
 ) -> Result<PrefillResources, AttentionPlanError> {
     let rows = if block_kv < block_q { block_kv } else { block_q };
     let do_elems = match block_q.checked_mul(value_dim) {
         Some(v) => v,
         None => return Err(AttentionPlanError::SmemBudgetExceeded),
     };
-    let do_bytes = checked_aligned_tile_bytes(dtype, do_elems)?;
+    let do_bytes = checked_aligned_tile_bytes(grad_dtype(dtype, split_grads), do_elems)?;
     let o_elems = match rows.checked_mul(value_dim) {
         Some(v) => v,
         None => return Err(AttentionPlanError::SmemBudgetExceeded),
@@ -1673,7 +1698,7 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        let do_bytes = checked_aligned_tile_bytes(cfg.dtype, do_elems)?;
+        let do_bytes = checked_aligned_tile_bytes(grad_dtype(cfg.dtype, cfg.split_grads), do_elems)?;
         let q_stage = match q_bytes.checked_add(do_bytes) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
@@ -1877,12 +1902,13 @@ pub fn derive_prefill_resources(
     staged: u32,
     values_in_key: bool,
     makes: BackwardMakes,
+    split_grads: bool,
 ) -> Result<PrefillResources, AttentionPlanError> {
     validate_prefill_tiles(facts.family, is_bwd, dtype, block_q, block_kv, head_dim, value_dim, false)?;
     // A backward makes what the request says (`AttentionPlanRequest::makes`); a delta of the output runs a kernel of its
     // own.
     let res = if delta_of_output(is_bwd, makes) {
-        output_delta_resources(facts.family, dtype, block_q, block_kv, value_dim)?
+        output_delta_resources(facts.family, dtype, block_q, block_kv, value_dim, split_grads)?
     } else {
         derive_prefill_resources(PrefillTileConfig {
             family: facts.family,
@@ -1900,6 +1926,7 @@ pub fn derive_prefill_resources(
             keeps_probabilities: keeps,
             staged_key_bytes: staged,
             values_in_key,
+            split_grads,
         })?
     };
     if res.smem_bytes > facts.max_smem_bytes {
@@ -1931,7 +1958,7 @@ fn pick_prefill_kv(
             req.requested_block_kv,
             req.head_dim, req.value_dim,
             stages,
-            req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes,
+            req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes, req.split_grads,
         )?;
         return Ok((req.requested_block_kv, res));
     }
@@ -1952,6 +1979,7 @@ fn pick_prefill_kv(
             req.staged_key_bytes,
             req.values_in_key,
             req.makes,
+            req.split_grads,
         ) {
             Ok(res) => Ok((block_q, res)),
             Err(why) => {
@@ -1972,6 +2000,7 @@ fn pick_prefill_kv(
                     req.staged_key_bytes,
                     req.values_in_key,
                     req.makes,
+                    req.split_grads,
                 ) {
                     Ok(res) => Ok((64, res)),
                     Err(_) => Err(why),
@@ -1979,10 +2008,10 @@ fn pick_prefill_kv(
             }
         };
     }
-    match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes) {
+    match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes, req.split_grads) {
         Ok(res) => Ok((64, res)),
         Err(first_err) => {
-            match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 32, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes)
+            match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 32, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes, req.split_grads)
             {
                 Ok(res) => Ok((32, res)),
                 Err(_) => match try_prefill_candidate(
@@ -1994,7 +2023,7 @@ fn pick_prefill_kv(
                     16,
                     req.head_dim, req.value_dim,
                     stages,
-                    req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes,
+                    req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes, req.split_grads,
                 ) {
                     Ok(res) => Ok((16, res)),
                     Err(_) => Err(first_err),
@@ -2153,8 +2182,9 @@ const fn at_most(a: u64, b: u64) -> u64 {
 /// What a step of a prefill ring does, as `(bytes loaded, multiply-adds, steps whose products hold its slot)`: a
 /// forward's loads a tile of keys (or of their codes) and of values (none where they lie in the keys) and multiplies
 /// both, its slot held through the products of `forward_held_steps`; a backward's loads a tile of queries and of their
-/// output's gradient and makes `S`'s and `dP`'s products and those its gradients take (`gradient_widths`). A count past
-/// `u64` stays at its largest, which no step of a ring takes (`RingTiming::step`).
+/// output's gradient (of its own words, `grad_dtype`) and makes `S`'s and `dP`'s products and those its gradients take
+/// (`gradient_widths`), those that read an fp32 gradient once for each of its halves (`AttentionPlanRequest::split_grads`).
+/// A count past `u64` stays at its largest, which no step of a ring takes (`RingTiming::step`).
 const fn prefill_step_work(
     req: AttentionPlanRequest,
     family: NvidiaIsaFamily,
@@ -2167,8 +2197,16 @@ const fn prefill_step_work(
     let bits = req.dtype.element_bits() as u64;
     let pairs = (block_q as u64).saturating_mul(block_kv as u64);
     let (rows, row_bits, widths, held_steps) = if is_bwd {
-        let widths = hd.saturating_add(dv).saturating_add(gradient_widths(req.makes, hd, dv));
-        (block_q, hd.saturating_add(dv).saturating_mul(bits), widths, 1)
+        let grad_bits = grad_dtype(req.dtype, req.split_grads).element_bits() as u64;
+        let halves = if !req.split_grads {
+            0
+        } else if req.makes.key_grads {
+            dv.saturating_mul(2)
+        } else {
+            dv
+        };
+        let widths = hd.saturating_add(dv).saturating_add(gradient_widths(req.makes, hd, dv)).saturating_add(halves);
+        (block_q, hd.saturating_mul(bits).saturating_add(dv.saturating_mul(grad_bits)), widths, 1)
     } else {
         let keys_staged = req.staged_key_bytes > 0;
         let staged_bits = (req.staged_key_bytes as u64).saturating_mul(8);
@@ -2239,6 +2277,7 @@ fn deepen_prefill(
                 req.staged_key_bytes,
                 req.values_in_key,
                 req.makes,
+                req.split_grads,
             ) {
                 Ok(deeper) => {
                     stages = next;
@@ -2434,6 +2473,7 @@ mod tests {
                     staged_key_bytes: 0,
                     values_in_key: false,
                     makes: GRADIENTS_MADE,
+                    split_grads: false,
                     requested_block_q: 0,
                     requested_block_kv: 0,
                     requested_stages: 0,
@@ -2453,7 +2493,7 @@ mod tests {
                 if u64::from(plan.stages) < want {
                     let deeper = try_prefill_candidate(
                         facts, is_bwd, dtype, req.mask, plan.block_q, plan.block_kv, head, head, plan.stages + 1,
-                        false, 0, false, GRADIENTS_MADE,
+                        false, 0, false, GRADIENTS_MADE, false,
                     );
                     assert!(deeper.is_err(), "{at}: short of the {want} its latencies take, though one more fits");
                 }

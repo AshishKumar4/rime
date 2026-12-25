@@ -1550,6 +1550,7 @@ fn try_recognize_attention(
         staged_key_bytes: 0,
         values_in_key: false,
         makes: GRADIENTS_MADE,
+        split_grads: false,
         requested_block_q: 0,
         requested_block_kv: 0,
         requested_stages: 0,
