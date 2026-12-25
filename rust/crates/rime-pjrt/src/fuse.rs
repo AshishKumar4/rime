@@ -549,6 +549,12 @@ impl Fuser<'_> {
             .collect();
         let args: HashSet<Value> = args.iter().map(|value| is(*value)).collect();
         let mut chained: Vec<Work> = Vec::with_capacity(work.len());
+        // Whether `next` reads, under another name, the bytes of what `before` stores: a phase is bound to what it reads
+        // by its name, and a kernel that read what it stores, as what it was given, would read it before it is there.
+        let renamed = |before: &Work, next: &Work| {
+            let other = |value: &Value| !before.writes.contains(value);
+            next.reads.iter().filter(|value| other(value)).any(|value| before.writes.iter().any(|write| is(*write) == is(*value)))
+        };
         for (nth, mut next) in work.into_iter().enumerate() {
             let over = |value: Value| last.get(&is(value)).is_none_or(|last| *last <= nth);
             if small(&next) {
@@ -563,7 +569,7 @@ impl Fuser<'_> {
                     // A phase after any small ones that fit it, which store what it copies or not.
                     let fits = chained.last().is_some_and(|before| {
                         let buffers = before.reads.len() + before.writes.len() + copy.reads.len() + copy.writes.len();
-                        small(before) && small(&copy) && buffers <= MOST_BUFFERS
+                        small(before) && small(&copy) && buffers <= MOST_BUFFERS && !renamed(before, &copy)
                     });
                     match chained.pop() {
                         Some(before) if fits => chained.push(phase_after(before, copy)),
@@ -585,7 +591,8 @@ impl Fuser<'_> {
                     let value = next.reads[input];
                     given.contains(&input) || (over(value) && next.reads.iter().filter(|read| **read == value).count() == 1)
                 });
-                waits && fits && updates && small(before) && small(&next) && matches!(next.doing, Doing::Loops(_))
+                let own = !renamed(before, &next);
+                waits && fits && updates && own && small(before) && small(&next) && matches!(next.doing, Doing::Loops(_))
             });
             match chained.pop() {
                 Some(before) if joins => chained.push(phase_after(before, next)),
