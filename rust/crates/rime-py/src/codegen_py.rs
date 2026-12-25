@@ -734,6 +734,28 @@ fn tma_plan_to_py<'py>(
     Ok(d)
 }
 
+/// The tiled layout of block scales Blackwell's tensor cores read (`rime_ptx::codegen::block_scales`), which kernels
+/// that write and read scales share: the tile's sides (`rows`, `blocks`, `lines`, `line_bytes`) and, where `rows` and
+/// `blocks` of a scale operand are given, its tiled `shape` (tiles down, tiles across, lines, bytes a line).
+#[pyfunction]
+#[pyo3(signature = (rows=None, blocks=None))]
+fn codegen_block_scale_tiles<'py>(
+    py: Python<'py>,
+    rows: Option<u64>,
+    blocks: Option<u64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    use rime_ptx::codegen::block_scales::{BLOCKS, LINE_BYTES, LINES, ROWS, shape};
+    let out = PyDict::new(py);
+    out.set_item("rows", ROWS)?;
+    out.set_item("blocks", BLOCKS)?;
+    out.set_item("lines", LINES)?;
+    out.set_item("line_bytes", LINE_BYTES)?;
+    if let (Some(rows), Some(blocks)) = (rows, blocks) {
+        out.set_item("shape", shape(rows, blocks).to_vec())?;
+    }
+    Ok(out)
+}
+
 #[pyfunction]
 #[pyo3(signature = (rows, cols, row_major, tile_rows, tile_cols, dtype, target_sm, swizzle=None))]
 #[allow(clippy::too_many_arguments)]
@@ -4818,6 +4840,7 @@ pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(xla_composite_output_dims, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_xla_composite, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_gemm_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_block_scale_tiles, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_gemm_launch, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_stage4_gemm_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_grouped_gmm_ptx, m)?)?;

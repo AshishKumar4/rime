@@ -44,6 +44,8 @@ enum State {
         /// The operations that use arguments, in loops and out of them, and their nodes, each of the graph of its
         /// number among the run's.
         uses: Vec<(usize, sys::CUgraphNode, Action)>,
+        /// Of each slot, the places among `uses` of those that use it.
+        users: Vec<Vec<usize>>,
         /// Whether the nodes have the addresses of the layout, all of them.
         current: bool,
     },
@@ -155,6 +157,46 @@ fn apart((a, a_bytes): (u64, u64), (b, b_bytes): (u64, u64)) -> Result<(), Runti
         return Err(RuntimeError::Buffers(format!(
             "of {a_bytes} bytes at {a:#x} and {b_bytes} bytes at {b:#x}, which overlap, one is written"
         )));
+    }
+    Ok(())
+}
+
+/// Memory that a replay uses: its place and length, whether the step writes it, and whether it is an argument's.
+#[derive(Clone, Copy)]
+struct Span {
+    at: u64,
+    bytes: u64,
+    written: bool,
+    argument: bool,
+}
+
+/// Checks that no argument of `spans` shares memory with another span where either is written. Spans that are no
+/// argument's are the step's own, which were checked when it was planned.
+///
+/// In the order they start, a span overlaps one before it exactly when the furthest reaching of those reaches past its
+/// start: so that one is all there is to look at, of all spans and of arguments', and of those written.
+fn arguments_apart(spans: &mut [Span]) -> Result<(), RuntimeError> {
+    spans.sort_unstable_by_key(|span| span.at);
+    let end = |span: &Span| span.at + span.bytes;
+    // Of the spans so far, the furthest reaching, and the furthest reaching of those written.
+    let further = |kept: &mut [Option<Span>; 2], span: &Span| {
+        for kept in &mut kept[..1 + usize::from(span.written)] {
+            if kept.is_none_or(|kept| end(&kept) < end(span)) {
+                *kept = Some(*span);
+            }
+        }
+    };
+    let (mut arguments, mut all) = ([None; 2], [None; 2]);
+    // What is of no bytes shares no memory.
+    for span in spans.iter().filter(|span| span.bytes > 0) {
+        let before = if span.argument { &all } else { &arguments };
+        if let Some(other) = before[usize::from(!span.written)].filter(|other| end(other) > span.at) {
+            apart((other.at, other.bytes), (span.at, span.bytes))?;
+        }
+        further(&mut all, span);
+        if span.argument {
+            further(&mut arguments, span);
+        }
     }
     Ok(())
 }
@@ -501,12 +543,12 @@ impl Graph {
         if expected != got {
             return Err(RuntimeError::Arguments { expected, got });
         }
-        let mut ranges: Vec<((u64, u64), bool)> = (self.buffers.iter())
-            .map(|(storage, written)| {
-                (
-                    (storage.cu_deviceptr(), storage.len_bytes() as u64),
-                    *written,
-                )
+        let mut spans: Vec<Span> = (self.buffers.iter())
+            .map(|(storage, written)| Span {
+                at: storage.cu_deviceptr(),
+                bytes: storage.len_bytes() as u64,
+                written: *written,
+                argument: false,
             })
             .collect();
         let mut addresses = self.layout.addresses.clone();
@@ -523,15 +565,16 @@ impl Graph {
             if storage.context() != self.gpu.context() {
                 return Err(INVALID_CONTEXT.into());
             }
-            let range = (storage.cu_deviceptr(), storage.len_bytes() as u64);
-            for (other, written) in &ranges {
-                if argument.written || *written {
-                    apart(*other, range)?;
-                }
-            }
-            ranges.push((range, argument.written));
-            addresses[argument.slot] = range.0;
+            let at = storage.cu_deviceptr();
+            spans.push(Span {
+                at,
+                bytes: storage.len_bytes() as u64,
+                written: argument.written,
+                argument: true,
+            });
+            addresses[argument.slot] = at;
         }
+        arguments_apart(&mut spans)?;
         // Of the slots of arguments, those somewhere else than in the last replay.
         let moved: Vec<usize> = (self.arguments.iter())
             .map(|argument| argument.slot)
@@ -547,12 +590,17 @@ impl Graph {
             State::Built {
                 executable,
                 uses,
+                users,
                 current,
             } => {
                 // Only the nodes that use what moved change: a decode step's weights and caches stay where they are.
-                let changed = |action: &Action| !*current || action.slots().any(|slot| moved.contains(&slot));
-                let uses: Vec<&(usize, sys::CUgraphNode, Action)> =
-                    uses.iter().filter(|(_, _, action)| changed(action)).collect();
+                let mut changed = vec![!*current; uses.len()];
+                for slot in moved {
+                    users[slot].iter().for_each(|nth| changed[*nth] = true);
+                }
+                let uses: Vec<&(usize, sys::CUgraphNode, Action)> = (uses.iter().zip(changed))
+                    .filter_map(|(used, changed)| changed.then_some(used))
+                    .collect();
                 if !uses.is_empty() {
                     *current = false;
                     rebind(&self.gpu, &self.layout, executable, &uses)?;
@@ -882,9 +930,19 @@ impl Prepared {
             // SAFETY: the graph is complete, and no other thread has it.
             unsafe { sys::cuGraphInstantiateWithFlags(&mut executable.launchable, executable.graph, 0) }.result()?;
         }
+        let mut users = vec![Vec::new(); layout.slots.len()];
+        for (nth, (_, _, action)) in uses.iter().enumerate() {
+            for slot in action.slots() {
+                let of: &mut Vec<usize> = &mut users[slot];
+                if of.last() != Some(&nth) {
+                    of.push(nth);
+                }
+            }
+        }
         Ok(State::Built {
             executable: Arc::new(Run { executables, pieces, captured }),
             uses,
+            users,
             current: true,
         })
     }

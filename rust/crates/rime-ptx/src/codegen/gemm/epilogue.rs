@@ -23,10 +23,10 @@ use crate::codegen::legalize::{
 };
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::GateActivation;
+use crate::codegen::block_scales::emit_place;
 use crate::codegen::rows::primitives::{
     emit_gate_act_f32, emit_mxfp8_scale_from_peak, emit_nvfp4_scale_from_peak,
     emit_round_to_io_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
-    emit_scale_tile_byte_offset,
 };
 use crate::codegen::tma::{check_tma_swizzle_row, emit_tma_swizzle, tma_atom_bytes};
 
@@ -313,20 +313,8 @@ pub(crate) fn emit_load_block_scale_word(
         if allow_fast_u32 {
             body.push(format!("setp.lt.u32 %p_kb_ok, {kblk_reg}, {kblks_reg};"));
             body.push(format!("@!%p_kb_ok bra L_BS_{tag}_END;"));
-            body.push(format!("add.u32 %r_sb_k, {kblks_reg}, 3;"));
-            body.push("shr.u32 %r_sb_k, %r_sb_k, 2;".into());
-            body.push(format!("shr.u32 %r_sb_acc, {row_reg}, 7;"));
-            body.push(format!("shr.u32 %r_sb_u, {kblk_reg}, 2;"));
-            body.push("mad.lo.u32 %r_sb_acc, %r_sb_acc, %r_sb_k, %r_sb_u;".into());
-            body.push("shl.b32 %r_sb_acc, %r_sb_acc, 5;".into());
-            body.push(format!("and.b32 %r_sb_u, {row_reg}, 31;"));
-            body.push("add.u32 %r_sb_acc, %r_sb_acc, %r_sb_u;".into());
-            body.push("mul.wide.u32 %rd_ep_off, %r_sb_acc, 16;".into());
-            body.push(format!("shr.u32 %r_sb_u, {row_reg}, 5;"));
-            body.push("and.b32 %r_sb_u, %r_sb_u, 3;".into());
-            body.push("shl.b32 %r_sb_u, %r_sb_u, 2;".into());
-            body.push("cvt.u64.u32 %rd_ep_ptr, %r_sb_u;".into());
-            body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+            // The word of the four blocks from `kblk` on, which lie side by side in a tile's line.
+            emit_place(body, "%rd_ep_off", (row_reg, kblk_reg, kblks_reg), ["%r_sb_acc", "%r_sb_u"], "%rd_ep_ptr");
             body.push(format!("add.u64 %rd_ep_ptr, {ptr_reg}, %rd_ep_off;"));
             body.push("cvt.u32.u64 %r_sb_u, %rd_ep_ptr;".into());
             body.push("and.b32 %r_sb_u, %r_sb_u, 3;".into());
@@ -349,23 +337,7 @@ pub(crate) fn emit_load_block_scale_word(
                 }
                 body.push(format!("mov.u32 %r_sb_u, {ub};"));
                 body.push(format!("@!%p_kb_ok bra L_BS_{tag}_{j};"));
-                body.push(format!("add.u32 %r_tmp, {kblks_reg}, 3;"));
-                body.push("shr.u32 %r_tmp, %r_tmp, 2;".into());
-                body.push(format!("shr.u32 %r_sb_u, {row_reg}, 7;"));
-                body.push("mul.lo.u32 %r_tmp, %r_sb_u, %r_tmp;".into());
-                body.push("shr.u32 %r_sb_u, %r_sb_k, 2;".into());
-                body.push("add.u32 %r_tmp, %r_tmp, %r_sb_u;".into());
-                body.push("shl.b32 %r_tmp, %r_tmp, 5;".into());
-                body.push(format!("and.b32 %r_sb_u, {row_reg}, 31;"));
-                body.push("add.u32 %r_tmp, %r_tmp, %r_sb_u;".into());
-                body.push("mul.wide.u32 %rd_ep_off, %r_tmp, 16;".into());
-                body.push(format!("shr.u32 %r_tmp, {row_reg}, 5;"));
-                body.push("and.b32 %r_tmp, %r_tmp, 3;".into());
-                body.push("shl.b32 %r_tmp, %r_tmp, 2;".into());
-                body.push("and.b32 %r_sb_u, %r_sb_k, 3;".into());
-                body.push("add.u32 %r_tmp, %r_tmp, %r_sb_u;".into());
-                body.push("cvt.u64.u32 %rd_ep_ptr, %r_tmp;".into());
-                body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+                emit_place(body, "%rd_ep_off", (row_reg, "%r_sb_k", kblks_reg), ["%r_tmp", "%r_sb_u"], "%rd_ep_ptr");
                 body.push(format!("add.u64 %rd_ep_ptr, {ptr_reg}, %rd_ep_off;"));
                 body.push("ld.global.u8 %r_sb_u, [%rd_ep_ptr];".into());
                 body.push(format!("L_BS_{tag}_{j}:"));
@@ -792,6 +764,25 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
     body.push(format!("L_KMASK_DONE_{tag}:"));
 }
 
+/// The part of each of B's loads one CTA of a cluster takes where its CTAs load B together, each part into all of them
+/// at the same offsets (`.multicast::cluster`): `ctas` of them, this one's rank in `rank`, their mask in the 16-bit
+/// `mask`; a load's rows, N's where B lies K-minor and K's where it lies N-minor, cut into `ctas` parts of whole rows.
+#[derive(Clone, Copy, Debug)]
+pub struct BShare<'a> {
+    pub ctas: u32,
+    pub rank: &'a str,
+    pub mask: &'a str,
+}
+
+/// A TMA load's state space of its destination, its modifier, and the operand after its barrier: its own CTA's, or
+/// every CTA's of the cluster where they take its parts together (`share`).
+pub(crate) fn tma_spelling(share: Option<BShare<'_>>) -> (&'static str, &'static str, String) {
+    match share {
+        None => ("cta", "", String::new()),
+        Some(share) => ("cluster", ".multicast::cluster", format!(", {}", share.mask)),
+    }
+}
+
 /// Emits MN-major 2D (`g_reg = None`) or 3D (`g_reg = Some(g)`) TMA loads for N-minor `B[K, N]` /
 /// `W[G, K, N]` into SMEM `[b_base_reg ..]` as contiguous N-swizzle atoms (gate atoms followed by
 /// up atoms when `is_gated`, sharing uniform stride `LBO = tile_k * b_atom_bytes`).
@@ -815,6 +806,7 @@ pub fn emit_tma_kn_b_atoms(
     (up_map, up_cols): (&str, &str),
     bar_reg: &str,
     is_gated: bool,
+    share: Option<BShare<'_>>,
 ) {
     let elem_bytes = match dtype {
         MmaDType::Tf32 => 4u32,
@@ -827,6 +819,16 @@ pub fn emit_tma_kn_b_atoms(
     let b_atom_elems = b_atom_bytes / elem_bytes;
     let b_atom_smem_bytes = tile_k * b_atom_bytes;
     let segments = if is_gated { 2u32 } else { 1u32 };
+    // Where the cluster's CTAs load B together, this one takes its part of each atom's K rows into all of them.
+    let (k_row, base, (space, multicast, peers)) = match share {
+        None => (k_reg, b_base_reg, tma_spelling(None)),
+        Some(share) => {
+            let part = tile_k / share.ctas;
+            body.push(format!("mad.lo.u32 %r_bshare_row, {}, {part}, {k_reg};", share.rank));
+            body.push(format!("mad.lo.u32 %r_bshare_dst, {}, {}, {b_base_reg};", share.rank, part * b_atom_bytes));
+            ("%r_bshare_row", "%r_bshare_dst", tma_spelling(Some(share)))
+        }
+    };
 
     for seg in 0..segments {
         let map = if seg == 0 { tmap_reg } else { up_map };
@@ -840,18 +842,14 @@ pub fn emit_tma_kn_b_atoms(
                 body.push(format!("add.u32 %r_bcol_u, %r_bcol_u, {b_atom_elems};"));
             }
             let off = (seg * b_seg_atoms + atom) * b_atom_smem_bytes;
-            let dst = if off == 0 {
-                format!("[{b_base_reg}]")
-            } else {
-                format!("[{b_base_reg} + {off}]")
-            };
+            let dst = if off == 0 { format!("[{base}]") } else { format!("[{base} + {off}]") };
             if let Some(g) = g_reg {
                 body.push(format!(
-                    "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{map}, {{%r_bcol_u, {k_reg}, {g}}}], [{bar_reg}];"
+                    "cp.async.bulk.tensor.3d.shared::{space}.global.tile.mbarrier::complete_tx::bytes{multicast} {dst}, [{map}, {{%r_bcol_u, {k_row}, {g}}}], [{bar_reg}]{peers};"
                 ));
             } else {
                 body.push(format!(
-                    "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{map}, {{%r_bcol_u, {k_reg}}}], [{bar_reg}];"
+                    "cp.async.bulk.tensor.2d.shared::{space}.global.tile.mbarrier::complete_tx::bytes{multicast} {dst}, [{map}, {{%r_bcol_u, {k_row}}}], [{bar_reg}]{peers};"
                 ));
             }
         }
@@ -1816,7 +1814,7 @@ pub fn emit_thread_block_quantize_store(
     }
 
     if tiled_scales {
-        emit_scale_tile_byte_offset(body, "%rd_ep_off", row_u32, "%r_qblk", "%r_qnblks");
+        emit_place(body, "%rd_ep_off", (row_u32, "%r_qblk", "%r_qnblks"), ["%r_st0", "%r_st1"], "%rd_st_tmp");
     } else {
         body.push(format!("mul.wide.u32 %rd_ep_off, {row_u32}, %r_qnblks;"));
         body.push("cvt.u64.u32 %rd_ep_ptr, %r_qblk;".into());
@@ -1939,7 +1937,7 @@ pub fn emit_quadlane_block_quantize_store(
     body.push(format!("setp.eq.u32 %p_qpos, {pair_in_group_u32}, 0;"));
     body.push(format!("@!%p_qpos bra L_QQ_{tag};"));
     if tiled_scales {
-        emit_scale_tile_byte_offset(body, "%rd_ep_off", row_u32, "%r_qblk", "%r_qnblks");
+        emit_place(body, "%rd_ep_off", (row_u32, "%r_qblk", "%r_qnblks"), ["%r_st0", "%r_st1"], "%rd_st_tmp");
     } else {
         body.push(format!("mul.wide.u32 %rd_ep_off, {row_u32}, %r_qnblks;"));
         body.push("cvt.u64.u32 %rd_ep_ptr, %r_qblk;".into());

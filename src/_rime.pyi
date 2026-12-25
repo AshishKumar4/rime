@@ -2332,6 +2332,11 @@ class LegalizedIsaDict(TypedDict):
     max_smem_bytes: int
     max_tmem_columns: int
 
+def codegen_block_scale_tiles(rows: int | None = None, blocks: int | None = None) -> dict[str, Any]:
+    """The tiled layout of block scales Blackwell's tensor cores read: the tile's sides (`rows`, `blocks`, `lines`,
+    `line_bytes`) and, given an operand's `rows` and `blocks`, its tiled `shape`."""
+    ...
+
 def codegen_emit_gemm_ptx(
     symbol: str,
     target_sm: str,

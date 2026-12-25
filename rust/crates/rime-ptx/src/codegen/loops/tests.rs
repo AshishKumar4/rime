@@ -68,6 +68,50 @@ fn one(inputs: Vec<Buffer>, output: Buffer, part: Part) -> Loops {
 /// Aligned to a vector, and not.
 const SHIFTS: [u64; 2] = [0, 8];
 
+/// Loops whose many clusters the audit runs every one of, as a step's merged updates of a layer's weights are, to reach a
+/// part in the middle that a warp's threads fold, run again at moved starts on their first few clusters and their last
+/// only: those are where what a buffer's start decides can differ, and the launch showed its results whole already. Each
+/// buffer, which the kernel looks at the start of before it moves vectors of it, needs only its element's start.
+#[test]
+fn many_clusters_run_once_and_again_at_moved_starts_only_where_they_differ() {
+    let target = TargetSm::Sm90a;
+    let facts = NvidiaTargetFacts::for_sm(target).expect("a catalogued target");
+    // Enough that each thread moves a vector of four.
+    let count = 4 * u64::from(facts.multiprocessors) * u64::from(facts.resident_threads);
+    let doubled = |input: usize| Part {
+        dims: vec![count],
+        nodes: vec![load(input, Index::dim(0)), Node::Binary(Binary::Add, 0, 0)],
+        fold: None,
+        stores: vec![Store::new(input, Index::dim(0), 1)],
+    };
+    let (rows, columns) = (64u64, 64u64);
+    let summed = Part {
+        dims: vec![rows],
+        nodes: vec![
+            Node::Const(Ty::F32, 0),
+            Node::Held(0),
+            load(2, Index::dim(0).times(columns as i64).plus(&Index::dim(1))),
+            Node::Binary(Binary::Add, 1, 2),
+            Node::Beside(0),
+            Node::Binary(Binary::Add, 1, 4),
+        ],
+        fold: Some(Fold { dims: vec![columns], inits: vec![0], next: vec![3], joined: vec![5], then: Vec::new() }),
+        stores: vec![Store::new(2, Index::dim(0), 1)],
+    };
+    let loops = Loops {
+        inputs: vec![buffer(Ty::F32, count), buffer(Ty::F32, count), buffer(Ty::F32, rows * columns)],
+        outputs: vec![buffer(Ty::F32, count), buffer(Ty::F32, count), buffer(Ty::F32, rows)],
+        parts: vec![doubled(0), summed, doubled(1)],
+        in_place: Vec::new(),
+    };
+    let kernel = emit(&loops, target).expect("a kernel");
+    let GridDimRule::Fixed(grid) = kernel.formal_abi.grid_rules[0] else { unreachable!("loops have a grid of their own") };
+    let audited = crate::codegen::protocol::audit_protocol(&kernel.module.kernels[0], &kernel.formal_abi, facts, kernel.turns)
+        .expect("a synchronized kernel");
+    assert!(audited.clusters < 2 * grid as usize, "{} clusters run, of a grid of {grid}", audited.clusters);
+    assert_eq!((&audited.starts.args[..], &audited.starts.rets[..]), (&[4; 3][..], &[4; 3][..]));
+}
+
 #[test]
 fn elements_are_computed_wherever_they_come_from() {
     // y[i, j] = a[j, i] * b[j] + 1, whose rows do and do not fill vectors.
