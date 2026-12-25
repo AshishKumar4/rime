@@ -2659,9 +2659,7 @@ impl MixedSourcesOptions {
 #[derive(Debug, Clone, Copy)]
 struct MixedSourcesSmemLayout {
     shares_off: u32,
-    nz_cnt_off: u32,
-    nz_idx_off: u32,
-    nz_w_off: u32,
+    w_off: u32,
     dw_off: u32,
     dw_k_tile: u32,
     q_stage_off: u32,
@@ -2706,9 +2704,7 @@ fn validate_mixed_sources_layout(
             plan,
             MixedSourcesSmemLayout {
                 shares_off,
-                nz_cnt_off: 0,
-                nz_idx_off: 0,
-                nz_w_off: 0,
+                w_off: 0,
                 dw_off: 0,
                 dw_k_tile: 0,
                 q_stage_off: 0,
@@ -2718,22 +2714,18 @@ fn validate_mixed_sources_layout(
     }
 
     let r = opts.table_rows;
-    let nz_cnt_off = after_src;
-    let nz_idx_off = nz_cnt_off
-        .checked_add(4)
-        .ok_or(RowSpecError::SmemBudgetInsufficient)?;
-    let nz_arr_bytes = r
+    let w_off = after_src;
+    let w_bytes = r
         .checked_mul(4)
         .ok_or(RowSpecError::SmemBudgetInsufficient)?;
-    let nz_w_off = nz_idx_off
-        .checked_add(nz_arr_bytes)
-        .ok_or(RowSpecError::SmemBudgetInsufficient)?;
-    let after_nz_raw = nz_w_off
-        .checked_add(nz_arr_bytes)
-        .ok_or(RowSpecError::SmemBudgetInsufficient)?;
-    let after_nz = crate::codegen::ir::checked_align_up(after_nz_raw, 128)
-        .ok_or(RowSpecError::SmemBudgetInsufficient)?;
-    if after_nz > facts.max_smem_bytes {
+    let after_w = crate::codegen::ir::checked_align_up(
+        w_off
+            .checked_add(w_bytes)
+            .ok_or(RowSpecError::SmemBudgetInsufficient)?,
+        128,
+    )
+    .ok_or(RowSpecError::SmemBudgetInsufficient)?;
+    if after_w > facts.max_smem_bytes {
         return Err(RowSpecError::SmemBudgetInsufficient);
     }
 
@@ -2743,8 +2735,8 @@ fn validate_mixed_sources_layout(
             .threads_per_block
             .checked_mul(4)
             .ok_or(RowSpecError::SmemBudgetInsufficient)?;
-        let half_k = half_cap.saturating_sub(after_nz) / per_k_bytes;
-        let full_k = facts.max_smem_bytes.saturating_sub(after_nz) / per_k_bytes;
+        let half_k = half_cap.saturating_sub(after_w) / per_k_bytes;
+        let full_k = facts.max_smem_bytes.saturating_sub(after_w) / per_k_bytes;
         let k_tile = if half_k >= r {
             r
         } else if half_k >= 8 {
@@ -2759,7 +2751,7 @@ fn validate_mixed_sources_layout(
             .checked_mul(per_k_bytes)
             .ok_or(RowSpecError::SmemBudgetInsufficient)?;
         let end = crate::codegen::ir::checked_align_up(
-            after_nz
+            after_w
                 .checked_add(dw_bytes)
                 .ok_or(RowSpecError::SmemBudgetInsufficient)?,
             128,
@@ -2768,9 +2760,9 @@ fn validate_mixed_sources_layout(
         if end > facts.max_smem_bytes {
             return Err(RowSpecError::SmemBudgetInsufficient);
         }
-        (after_nz, k_tile, end)
+        (after_w, k_tile, end)
     } else {
-        (after_nz, 0, after_nz)
+        (after_w, 0, after_w)
     };
 
     let (q_stage_off, q_stage_cols, total) = if spec.row_width_hint > 0 {
@@ -2807,9 +2799,7 @@ fn validate_mixed_sources_layout(
         plan,
         MixedSourcesSmemLayout {
             shares_off,
-            nz_cnt_off,
-            nz_idx_off,
-            nz_w_off,
+            w_off,
             dw_off,
             dw_k_tile,
             q_stage_off,
@@ -3383,9 +3373,7 @@ pub fn emit_mixed_sources_ptx_with_options(
         body.push(format!("add.u32 %r_bt_base, %r_sc_base, {};", 7 * n_src * 4));
     }
     if table_folded {
-        body.push(format!("add.u32 %r_nzc_addr, %r_smem_base, {};", layout.nz_cnt_off));
-        body.push(format!("add.u32 %r_nzi_base, %r_smem_base, {};", layout.nz_idx_off));
-        body.push(format!("add.u32 %r_nzw_base, %r_smem_base, {};", layout.nz_w_off));
+        body.push(format!("add.u32 %r_w_base, %r_smem_base, {};", layout.w_off));
         if opts.want_dweights {
             body.push(format!("add.u32 %r_dw_base, %r_smem_base, {};", layout.dw_off));
         }
@@ -3492,30 +3480,27 @@ pub fn emit_mixed_sources_ptx_with_options(
         }
     }
 
-    // Table-folded setup: compact this row's non-zero `(knot, weight)` entries into SMEM,
-    // and optionally stage the folded row query `q[0..cols]` in SMEM once for Pass 1 & Pass 2.
+    // Table-folded setup: collaboratively load `p_weights[w_row, 0..r]` into affine SMEM
+    // `%r_w_base[k]` (so every SMEM access is data-independent affine while zero knots are skipped
+    // uniformly across the CTA before any global table access), and optionally stage `q[0..cols]`.
     let emit_inline_fold_q = |body: &mut Vec<String>, tag: &str| {
-        body.push("mov.f32 %f_q, 0f00000000; mov.u32 %r_j, 0;".into());
-        body.push(format!("L_{tag}_ql: setp.ge.u32 %p_jd, %r_j, %r_nz_cnt; @%p_jd bra L_{tag}_qdn;"));
-        body.push("shl.b32 %r_off, %r_j, 2; add.u32 %r_saddr, %r_nzi_base, %r_off; ld.shared.u32 %r_k, [%r_saddr];".into());
-        body.push("add.u32 %r_saddr, %r_nzw_base, %r_off; ld.shared.f32 %f_kw, [%r_saddr];".into());
+        body.push("mov.f32 %f_q, 0f00000000; mov.u32 %r_k, 0;".into());
+        body.push(format!("L_{tag}_ql: setp.ge.u32 %p_jd, %r_k, {r}; @%p_jd bra L_{tag}_qdn;"));
+        body.push("shl.b32 %r_off, %r_k, 2; add.u32 %r_saddr, %r_w_base, %r_off; ld.shared.f32 %f_kw, [%r_saddr];".into());
+        body.push(format!("setp.eq.f32 %p_nz, %f_kw, 0f00000000; @%p_nz bra L_{tag}_qsk;"));
         body.push("cvt.u64.u32 %rd_tmp, %r_k; mul.lo.u64 %rd_tmp, %rd_tmp, %rd_df_bytes; add.u64 %rd_ptr, %rd_q, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_fcoff;".into());
         body.push("ld.global.f32 %f_tmp, [%rd_ptr]; fma.rn.f32 %f_q, %f_kw, %f_tmp, %f_q;".into());
-        body.push(format!("add.u32 %r_j, %r_j, 1; bra L_{tag}_ql; L_{tag}_qdn:"));
+        body.push(format!("L_{tag}_qsk: add.u32 %r_k, %r_k, 1; bra L_{tag}_ql; L_{tag}_qdn:"));
     };
     if table_folded {
         body.push("div.u32 %r_wrow, %r_row, %r_per;".into());
         body.push(format!("mul.wide.u32 %rd_tmp, %r_wrow, {}; add.u64 %rd_w_row, %rd_w, %rd_tmp;", r * 4));
-        body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_nz_sync;".into());
-        body.push("mov.u32 %r_nz_cnt, 0; mov.u32 %r_k, 0;".into());
-        body.push(format!("L_nz_scan: setp.ge.u32 %p_jd, %r_k, {r}; @%p_jd bra L_nz_scane;"));
+        body.push("mov.u32 %r_k, %r_tid;".into());
+        body.push(format!("L_w_load: setp.ge.u32 %p_jd, %r_k, {r}; @%p_jd bra L_w_sync;"));
         body.push("mul.wide.u32 %rd_ptr, %r_k, 4; add.u64 %rd_ptr, %rd_w_row, %rd_ptr; ld.global.f32 %f_kw, [%rd_ptr];".into());
-        body.push("setp.neu.f32 %p_nz, %f_kw, 0f00000000; @!%p_nz bra L_nz_skip;".into());
-        body.push("shl.b32 %r_off, %r_nz_cnt, 2; add.u32 %r_saddr, %r_nzi_base, %r_off; st.shared.u32 [%r_saddr], %r_k;".into());
-        body.push("add.u32 %r_saddr, %r_nzw_base, %r_off; st.shared.f32 [%r_saddr], %f_kw; add.u32 %r_nz_cnt, %r_nz_cnt, 1;".into());
-        body.push("L_nz_skip: add.u32 %r_k, %r_k, 1; bra L_nz_scan;".into());
-        body.push("L_nz_scane: st.shared.u32 [%r_nzc_addr], %r_nz_cnt;".into());
-        body.push("L_nz_sync: bar.sync 0; ld.shared.u32 %r_nz_cnt, [%r_nzc_addr];".into());
+        body.push("shl.b32 %r_off, %r_k, 2; add.u32 %r_saddr, %r_w_base, %r_off; st.shared.f32 [%r_saddr], %f_kw;".into());
+        body.push(format!("add.u32 %r_k, %r_k, {stride}; bra L_w_load;"));
+        body.push("L_w_sync: bar.sync 0;".into());
         if layout.q_stage_cols > 0 {
             body.push(format!("setp.le.u32 %p_stq, %r_cols, {}; @!%p_stq bra L_qst_sync;", layout.q_stage_cols));
             body.push("mov.u32 %r_col, %r_tid;".into());
@@ -3547,14 +3532,14 @@ pub fn emit_mixed_sources_ptx_with_options(
             body.push("cvt.u64.u32 %rd_tmp, %r_s; mul.lo.u64 %rd_tmp, %rd_tmp, %rd_df_bytes;".into());
             body.push("add.u64 %rd_ptr, %rd_bias_row, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_fcoff; ld.global.f32 %f_bs, [%rd_ptr];".into());
         } else {
-            body.push("mov.f32 %f_bs, 0f00000000; mov.u32 %r_j, 0;".into());
-            body.push(format!("L_{tag}_bl: setp.ge.u32 %p_jd, %r_j, %r_nz_cnt; @%p_jd bra L_{tag}_bdn;"));
-            body.push("shl.b32 %r_off, %r_j, 2; add.u32 %r_saddr, %r_nzi_base, %r_off; ld.shared.u32 %r_k, [%r_saddr];".into());
-            body.push("add.u32 %r_saddr, %r_nzw_base, %r_off; ld.shared.f32 %f_kw, [%r_saddr];".into());
+            body.push("mov.f32 %f_bs, 0f00000000; mov.u32 %r_k, 0;".into());
+            body.push(format!("L_{tag}_bl: setp.ge.u32 %p_jd, %r_k, {r}; @%p_jd bra L_{tag}_bdn;"));
+            body.push("shl.b32 %r_off, %r_k, 2; add.u32 %r_saddr, %r_w_base, %r_off; ld.shared.f32 %f_kw, [%r_saddr];".into());
+            body.push(format!("setp.eq.f32 %p_nz, %f_kw, 0f00000000; @%p_nz bra L_{tag}_bsk;"));
             body.push(format!("mad.lo.u32 %r_ks, %r_k, {n_src}, %r_s; cvt.u64.u32 %rd_tmp, %r_ks; mul.lo.u64 %rd_tmp, %rd_tmp, %rd_df_bytes;"));
             body.push("add.u64 %rd_ptr, %rd_bias, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_fcoff; ld.global.f32 %f_tmp, [%rd_ptr];".into());
             body.push("fma.rn.f32 %f_bs, %f_kw, %f_tmp, %f_bs;".into());
-            body.push(format!("add.u32 %r_j, %r_j, 1; bra L_{tag}_bl; L_{tag}_bdn:"));
+            body.push(format!("L_{tag}_bsk: add.u32 %r_k, %r_k, 1; bra L_{tag}_bl; L_{tag}_bdn:"));
         }
     };
 
@@ -3654,12 +3639,12 @@ pub fn emit_mixed_sources_ptx_with_options(
             body.push("mul.wide.u32 %rd_ptr, %r_s, 4; add.u64 %rd_ptr, %rd_tmp, %rd_ptr;".into());
             body.push("ld.global.f32 %f_tmp, [%rd_ptr]; add.f32 %f_sc, %f_sc, %f_tmp;".into());
         } else {
-            body.push("mov.u32 %r_j, 0;".into());
-            body.push("L_kn_l: setp.ge.u32 %p_jd, %r_j, %r_nz_cnt; @%p_jd bra L_kn_e;".into());
-            body.push("shl.b32 %r_off, %r_j, 2; add.u32 %r_saddr, %r_nzi_base, %r_off; ld.shared.u32 %r_k, [%r_saddr];".into());
-            body.push("add.u32 %r_saddr, %r_nzw_base, %r_off; ld.shared.f32 %f_kw, [%r_saddr];".into());
+            body.push("mov.u32 %r_k, 0;".into());
+            body.push(format!("L_kn_l: setp.ge.u32 %p_jd, %r_k, {r}; @%p_jd bra L_kn_e;"));
+            body.push("shl.b32 %r_off, %r_k, 2; add.u32 %r_saddr, %r_w_base, %r_off; ld.shared.f32 %f_kw, [%r_saddr];".into());
+            body.push("setp.eq.f32 %p_nz, %f_kw, 0f00000000; @%p_nz bra L_kn_sk;".into());
             body.push(format!("mad.lo.u32 %r_ks, %r_k, {n_src}, %r_s; mul.wide.u32 %rd_ptr, %r_ks, 4; add.u64 %rd_ptr, %rd_kn, %rd_ptr;"));
-            body.push("ld.global.f32 %f_tmp, [%rd_ptr]; fma.rn.f32 %f_sc, %f_kw, %f_tmp, %f_sc; add.u32 %r_j, %r_j, 1; bra L_kn_l; L_kn_e:".into());
+            body.push("ld.global.f32 %f_tmp, [%rd_ptr]; fma.rn.f32 %f_sc, %f_kw, %f_tmp, %f_sc; L_kn_sk: add.u32 %r_k, %r_k, 1; bra L_kn_l; L_kn_e:".into());
         }
     }
     if spec.has_valid {
@@ -3862,15 +3847,15 @@ pub fn emit_mixed_sources_ptx_with_options(
                 body.push("cvt.u64.u32 %rd_tmp, %r_s; mul.lo.u64 %rd_tmp, %rd_tmp, %rd_df_bytes;".into());
                 body.push("add.u64 %rd_ptr, %rd_dbias_row, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_fcoff; st.global.f32 [%rd_ptr], %f_db;".into());
             } else {
-                // Sparse accumulate `nz_w[j] * d_bias_row` into CTA-private `p_dbias[cta, nz_idx[j], s, c]`.
-                body.push("mov.u32 %r_j, 0;".into());
-                body.push("L_db_sp: setp.ge.u32 %p_jd, %r_j, %r_nz_cnt; @%p_jd bra L_db_spe;".into());
-                body.push("shl.b32 %r_off, %r_j, 2; add.u32 %r_saddr, %r_nzi_base, %r_off; ld.shared.u32 %r_k, [%r_saddr];".into());
-                body.push("add.u32 %r_saddr, %r_nzw_base, %r_off; ld.shared.f32 %f_kw, [%r_saddr];".into());
+                // Sparse accumulate `w[k] * d_bias_row` into CTA-private `p_dbias[cta, k, s, c]`.
+                body.push("mov.u32 %r_k, 0;".into());
+                body.push(format!("L_db_sp: setp.ge.u32 %p_jd, %r_k, {r}; @%p_jd bra L_db_spe;"));
+                body.push("shl.b32 %r_off, %r_k, 2; add.u32 %r_saddr, %r_w_base, %r_off; ld.shared.f32 %f_kw, [%r_saddr];".into());
+                body.push("setp.eq.f32 %p_nz, %f_kw, 0f00000000; @%p_nz bra L_db_sk;".into());
                 body.push(format!("mad.lo.u32 %r_ks, %r_k, {n_src}, %r_s; cvt.u64.u32 %rd_tmp, %r_ks; mul.lo.u64 %rd_tmp, %rd_tmp, %rd_df_bytes;"));
                 body.push("add.u64 %rd_ptr, %rd_db_cta, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_fcoff;".into());
                 body.push("ld.global.f32 %f_tmp, [%rd_ptr]; fma.rn.f32 %f_tmp, %f_kw, %f_db, %f_tmp; st.global.f32 [%rd_ptr], %f_tmp;".into());
-                body.push("add.u32 %r_j, %r_j, 1; bra L_db_sp; L_db_spe:".into());
+                body.push("L_db_sk: add.u32 %r_k, %r_k, 1; bra L_db_sp; L_db_spe:".into());
                 if opts.want_dweights {
                     let k_tile = layout.dw_k_tile;
                     body.push("mov.u32 %r_k, 0;".into());
@@ -3933,15 +3918,15 @@ pub fn emit_mixed_sources_ptx_with_options(
         if !table_folded {
             body.push("add.u64 %rd_ptr, %rd_dq_row, %rd_fcoff; st.global.f32 [%rd_ptr], %f_dq;".into());
         } else {
-            // Sparse accumulate `nz_w[j] * d_query_row` into CTA-private `p_dquery[cta, nz_idx[j], c]`.
-            body.push("mov.u32 %r_j, 0;".into());
-            body.push("L_dq_sp: setp.ge.u32 %p_jd, %r_j, %r_nz_cnt; @%p_jd bra L_dq_spe;".into());
-            body.push("shl.b32 %r_off, %r_j, 2; add.u32 %r_saddr, %r_nzi_base, %r_off; ld.shared.u32 %r_k, [%r_saddr];".into());
-            body.push("add.u32 %r_saddr, %r_nzw_base, %r_off; ld.shared.f32 %f_kw, [%r_saddr];".into());
+            // Sparse accumulate `w[k] * d_query_row` into CTA-private `p_dquery[cta, k, c]`.
+            body.push("mov.u32 %r_k, 0;".into());
+            body.push(format!("L_dq_sp: setp.ge.u32 %p_jd, %r_k, {r}; @%p_jd bra L_dq_spe;"));
+            body.push("shl.b32 %r_off, %r_k, 2; add.u32 %r_saddr, %r_w_base, %r_off; ld.shared.f32 %f_kw, [%r_saddr];".into());
+            body.push("setp.eq.f32 %p_nz, %f_kw, 0f00000000; @%p_nz bra L_dq_sk;".into());
             body.push("cvt.u64.u32 %rd_tmp, %r_k; mul.lo.u64 %rd_tmp, %rd_tmp, %rd_df_bytes;".into());
             body.push("add.u64 %rd_ptr, %rd_dq_cta, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_fcoff;".into());
             body.push("ld.global.f32 %f_tmp, [%rd_ptr]; fma.rn.f32 %f_tmp, %f_kw, %f_dq, %f_tmp; st.global.f32 [%rd_ptr], %f_tmp;".into());
-            body.push("add.u32 %r_j, %r_j, 1; bra L_dq_sp; L_dq_spe:".into());
+            body.push("L_dq_sk: add.u32 %r_k, %r_k, 1; bra L_dq_sp; L_dq_spe:".into());
             if opts.want_dweights {
                 let k_tile = layout.dw_k_tile;
                 body.push("mov.u32 %r_k, 0;".into());
@@ -4062,8 +4047,8 @@ pub fn emit_mixed_sources_ptx_with_options(
                 "%r_rows", "%r_cols", "%r_wrows", "%r_per", "%r_wrow", "%r_cta", "%r_nctas",
                 "%r_row", "%r_tid", "%r_lane", "%r_warp", "%r_smem_base",
                 "%r_sc_base", "%r_sh_base", "%r_inv_base", "%r_dot_base", "%r_dsh_base",
-                "%r_dv_base", "%r_al_base", "%r_bt_base", "%r_nzc_addr", "%r_nzi_base", "%r_nzw_base",
-                "%r_nz_cnt", "%r_q_base", "%r_dw_base", "%r_dw_tbase",
+                "%r_dv_base", "%r_al_base", "%r_bt_base", "%r_w_base",
+                "%r_q_base", "%r_dw_base", "%r_dw_tbase",
                 "%r_s", "%r_col", "%r_j", "%r_k", "%r_k0", "%r_klen", "%r_ks", "%r_t",
                 "%r_off", "%r_soff", "%r_saddr", "%r_cvt",
             ],
