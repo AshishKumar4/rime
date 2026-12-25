@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use rime_canon::framing::to_hex;
 use rime_graph::{Access, AccessKind, Memory, Plan};
+use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_xla::wire::DeviceTarget;
 
 use crate::Error;
@@ -242,7 +243,8 @@ pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> 
     if let Some(device) = &target.device {
         let refused = BTreeSet::new();
         let hosted = &hosted;
-        let mut fuser = Fuser { program: &mut local.program, processors: device.sm_count, same, refused, hosted };
+        let threads = resident_threads(device)?;
+        let mut fuser = Fuser { program: &mut local.program, threads, same, refused, hosted };
         main = fuser.frame(main);
         if !fuser.refused.is_empty() {
             let refused: Vec<String> = without.into_iter().chain(fuser.refused).collect();
@@ -254,6 +256,14 @@ pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> 
     rime_graph::check(&compiled.graph, &compiled.plan)
         .map_err(|why| Error::internal(format!("the plan of the program is wrong: {why}")))?;
     Ok(compiled)
+}
+
+/// The threads that all of `device`'s processors hold at once, by what rime-facts says one of its kind holds.
+fn resident_threads(device: &DeviceTarget) -> Result<u64, Error> {
+    let named = || format!("sm_{}{}", device.sm_major, device.sm_minor);
+    let sm = device.to_target_sm().ok_or_else(|| Error::unimplemented(format!("no kernels for {}", named())))?;
+    let facts = NvidiaTargetFacts::for_sm(sm).map_err(|why| Error::unimplemented(format!("{}: {why:?}", named())))?;
+    Ok(u64::from(device.sm_count) * u64::from(facts.resident_threads))
 }
 
 /// Gives every value that is used a tensor, and says what each step does with them.
