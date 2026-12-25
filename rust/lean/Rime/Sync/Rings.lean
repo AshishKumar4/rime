@@ -135,7 +135,7 @@ theorem arrive_before_the_last (b : NV.PTX.MBarrier) (hobs : b.observed = true) 
     have h1 := h.1
     dsimp only at h1
     omega
-  rw [if_neg hc]
+  rw [ite_eq_right hc]
   exact ⟨rfl, rfl⟩
 
 /-- **And completes at the last of them**, no transaction pending: the barrier moves to its next phase, which no wait
@@ -146,7 +146,7 @@ theorem arrive_the_last (b : NV.PTX.MBarrier) (hobs : b.observed = true) (htx : 
   unfold NV.PTX.MBarrier.settle
   have hc : ({ b with pending := b.pending - b.pending } : NV.PTX.MBarrier).pending = 0 ∧
       ({ b with pending := b.pending - b.pending } : NV.PTX.MBarrier).tx = 0 := ⟨Nat.sub_self _, htx⟩
-  rw [if_pos hc]
+  rw [ite_eq_left hc]
   exact ⟨rfl, rfl⟩
 
 end Rime.Sync.Rings
