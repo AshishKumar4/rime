@@ -4356,7 +4356,7 @@ mod tests {
         assert!(fd_w2.abs() > 1e-4, "test setup must give non-zero gradient on zero knot 2");
         assert!((g_w[2] - fd_w2).abs() < 2e-4, "zero-weight knot 2 d_weights mismatch: got={} fd={fd_w2}", g_w[2]);
 
-        // 5. Row 20026: MhcStreamMix forward with `emit_squares=true` computes exact rounded-before-square
+        // 5. MhcStreamMix forward with `emit_squares=true` computes exact rounded-before-square
         //    sum of squares across all streams and columns in one pass.
         let sm_rows = 2usize;
         let sm_cols = 32usize;

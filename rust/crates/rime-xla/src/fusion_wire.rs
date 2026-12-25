@@ -1162,7 +1162,7 @@ mod tests {
         assert_eq!(hresp.plan.replacements.len(), 1);
         assert_eq!(hresp.plan.replacements[0].composite_name, "rime.gemm");
 
-        // Row 20026 Part 2: end-to-end `rewrite_graph_admitted` -> `plan_replacement` -> `compile_kernel`
+        // End-to-end `rewrite_graph_admitted` -> `plan_replacement` -> `compile_kernel`
         // for gated_read bwd hook, row_norm_fwd epilogue hook, mhc_collapsed_norm fwd epilogue hook,
         // and mhc_stream_mix + sum-of-squares (`emit_squares=true`).
         let assert_plans_and_compiles = |g: &Graph, want_name: &str| {
