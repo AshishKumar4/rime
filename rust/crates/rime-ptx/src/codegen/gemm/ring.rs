@@ -3909,9 +3909,11 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     body.push("bra L_MMA_NEXT;".into());
 
     if cta_group == 2 {
+        // The peer's copying lanes arrive as their copies land, through the generic proxy, which the leader's products
+        // read through the async one.
         emit_mma_peer_k_loop(
             &mut body,
-            false,
+            copies_land_async,
             stages,
             "mov.u32 %r_t, %r_sstart;",
             "setp.ge.u32 %p_kdone, %r_t, %r_send;",

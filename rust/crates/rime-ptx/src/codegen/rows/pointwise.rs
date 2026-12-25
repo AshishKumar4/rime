@@ -29,7 +29,8 @@ use crate::codegen::rows::primitives::{
     emit_results_store, emit_round_to_io_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
     emit_smem_scalar_load_to_f32, emit_smem_scalar_store_from_f32, emit_v2_global_load_to_f32,
     emit_v2_global_store_from_f32, emit_v4_global_load_to_f32, emit_v4_global_store_from_f32,
-    finalize_planned_row_kernel, io_to_buffer_dtype, plan_row_kernel, results_per_store,
+    finalize_planned_row_kernel, finalize_planned_row_kernel_turning, io_to_buffer_dtype,
+    plan_row_kernel, results_per_store,
 };
 use crate::codegen::tma::BufferDType;
 
@@ -2716,7 +2717,29 @@ pub fn emit_sinkhorn_ptx_with_facts(
         }
     }
 
-    finalize_planned_row_kernel(
+    // Sinkhorn iterates `spec.iters` times in registers or shared memory without walking
+    // new global memory words; state its loop-turn bound so small-matrix launches (e.g.
+    // `dim = 1, iters = 20`) pass the protocol auditor's runaway-step budget.
+    let sinkhorn_turns = {
+        let iters = u64::from(spec.iters);
+        let dim = u64::from(h);
+        let dim2 = dim * dim;
+        let per_step = if plan.working_in_regs { 1 } else { 6 * dim2 + 2 * dim };
+        let steps = if !spec.backward {
+            iters
+        } else if kept > 0 {
+            let k = u64::from(kept);
+            let e = u64::from(every).max(1);
+            k * e + iters * (e + 2)
+        } else {
+            iters * (iters + 2)
+        };
+        steps
+            .saturating_mul(per_step)
+            .saturating_add(if plan.working_in_regs { 0 } else { 8 * dim2 })
+    };
+
+    finalize_planned_row_kernel_turning(
         Emitter::Sinkhorn,
         facts,
         planned,
@@ -2724,6 +2747,7 @@ pub fn emit_sinkhorn_ptx_with_facts(
         uses_smem.then(|| "smem_sk".into()),
         reg_decls,
         body,
+        sinkhorn_turns,
     )
 }
 

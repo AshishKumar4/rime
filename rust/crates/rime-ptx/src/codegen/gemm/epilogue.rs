@@ -23,10 +23,10 @@ use crate::codegen::legalize::{
 };
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::GateActivation;
+use crate::codegen::block_scales::emit_place;
 use crate::codegen::rows::primitives::{
     emit_gate_act_f32, emit_mxfp8_scale_from_peak, emit_nvfp4_scale_from_peak,
     emit_round_to_io_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
-    emit_scale_tile_byte_offset,
 };
 use crate::codegen::tma::{check_tma_swizzle_row, emit_tma_swizzle, tma_atom_bytes};
 
@@ -313,20 +313,8 @@ pub(crate) fn emit_load_block_scale_word(
         if allow_fast_u32 {
             body.push(format!("setp.lt.u32 %p_kb_ok, {kblk_reg}, {kblks_reg};"));
             body.push(format!("@!%p_kb_ok bra L_BS_{tag}_END;"));
-            body.push(format!("add.u32 %r_sb_k, {kblks_reg}, 3;"));
-            body.push("shr.u32 %r_sb_k, %r_sb_k, 2;".into());
-            body.push(format!("shr.u32 %r_sb_acc, {row_reg}, 7;"));
-            body.push(format!("shr.u32 %r_sb_u, {kblk_reg}, 2;"));
-            body.push("mad.lo.u32 %r_sb_acc, %r_sb_acc, %r_sb_k, %r_sb_u;".into());
-            body.push("shl.b32 %r_sb_acc, %r_sb_acc, 5;".into());
-            body.push(format!("and.b32 %r_sb_u, {row_reg}, 31;"));
-            body.push("add.u32 %r_sb_acc, %r_sb_acc, %r_sb_u;".into());
-            body.push("mul.wide.u32 %rd_ep_off, %r_sb_acc, 16;".into());
-            body.push(format!("shr.u32 %r_sb_u, {row_reg}, 5;"));
-            body.push("and.b32 %r_sb_u, %r_sb_u, 3;".into());
-            body.push("shl.b32 %r_sb_u, %r_sb_u, 2;".into());
-            body.push("cvt.u64.u32 %rd_ep_ptr, %r_sb_u;".into());
-            body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+            // The word of the four blocks from `kblk` on, which lie side by side in a tile's line.
+            emit_place(body, "%rd_ep_off", (row_reg, kblk_reg, kblks_reg), ["%r_sb_acc", "%r_sb_u"], "%rd_ep_ptr");
             body.push(format!("add.u64 %rd_ep_ptr, {ptr_reg}, %rd_ep_off;"));
             body.push("cvt.u32.u64 %r_sb_u, %rd_ep_ptr;".into());
             body.push("and.b32 %r_sb_u, %r_sb_u, 3;".into());
@@ -349,23 +337,7 @@ pub(crate) fn emit_load_block_scale_word(
                 }
                 body.push(format!("mov.u32 %r_sb_u, {ub};"));
                 body.push(format!("@!%p_kb_ok bra L_BS_{tag}_{j};"));
-                body.push(format!("add.u32 %r_tmp, {kblks_reg}, 3;"));
-                body.push("shr.u32 %r_tmp, %r_tmp, 2;".into());
-                body.push(format!("shr.u32 %r_sb_u, {row_reg}, 7;"));
-                body.push("mul.lo.u32 %r_tmp, %r_sb_u, %r_tmp;".into());
-                body.push("shr.u32 %r_sb_u, %r_sb_k, 2;".into());
-                body.push("add.u32 %r_tmp, %r_tmp, %r_sb_u;".into());
-                body.push("shl.b32 %r_tmp, %r_tmp, 5;".into());
-                body.push(format!("and.b32 %r_sb_u, {row_reg}, 31;"));
-                body.push("add.u32 %r_tmp, %r_tmp, %r_sb_u;".into());
-                body.push("mul.wide.u32 %rd_ep_off, %r_tmp, 16;".into());
-                body.push(format!("shr.u32 %r_tmp, {row_reg}, 5;"));
-                body.push("and.b32 %r_tmp, %r_tmp, 3;".into());
-                body.push("shl.b32 %r_tmp, %r_tmp, 2;".into());
-                body.push("and.b32 %r_sb_u, %r_sb_k, 3;".into());
-                body.push("add.u32 %r_tmp, %r_tmp, %r_sb_u;".into());
-                body.push("cvt.u64.u32 %rd_ep_ptr, %r_tmp;".into());
-                body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+                emit_place(body, "%rd_ep_off", (row_reg, "%r_sb_k", kblks_reg), ["%r_tmp", "%r_sb_u"], "%rd_ep_ptr");
                 body.push(format!("add.u64 %rd_ep_ptr, {ptr_reg}, %rd_ep_off;"));
                 body.push("ld.global.u8 %r_sb_u, [%rd_ep_ptr];".into());
                 body.push(format!("L_BS_{tag}_{j}:"));
@@ -1819,7 +1791,7 @@ pub fn emit_thread_block_quantize_store(
     }
 
     if tiled_scales {
-        emit_scale_tile_byte_offset(body, "%rd_ep_off", row_u32, "%r_qblk", "%r_qnblks");
+        emit_place(body, "%rd_ep_off", (row_u32, "%r_qblk", "%r_qnblks"), ["%r_st0", "%r_st1"], "%rd_st_tmp");
     } else {
         body.push(format!("mul.wide.u32 %rd_ep_off, {row_u32}, %r_qnblks;"));
         body.push("cvt.u64.u32 %rd_ep_ptr, %r_qblk;".into());
@@ -1942,7 +1914,7 @@ pub fn emit_quadlane_block_quantize_store(
     body.push(format!("setp.eq.u32 %p_qpos, {pair_in_group_u32}, 0;"));
     body.push(format!("@!%p_qpos bra L_QQ_{tag};"));
     if tiled_scales {
-        emit_scale_tile_byte_offset(body, "%rd_ep_off", row_u32, "%r_qblk", "%r_qnblks");
+        emit_place(body, "%rd_ep_off", (row_u32, "%r_qblk", "%r_qnblks"), ["%r_st0", "%r_st1"], "%rd_st_tmp");
     } else {
         body.push(format!("mul.wide.u32 %rd_ep_off, {row_u32}, %r_qnblks;"));
         body.push("cvt.u64.u32 %rd_ep_ptr, %r_qblk;".into());
