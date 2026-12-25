@@ -1363,7 +1363,7 @@ mod tests {
                 target: target(major, minor, true, 232_448, 132),
                 operands,
                 results: vec![tensor(Dtype::F32, &[2, 4, 2, 64], false), tensor(Dtype::F32, &[2, 2, 4], false)],
-                attrs: [vec![("scale".into(), AttrValue::F64(0.125))], surface].concat(),
+                attrs: [vec![("mask".into(), AttrValue::Str("causal".into())), ("scale".into(), AttrValue::F64(0.125))], surface].concat(),
                 has_inplace_accumulator: false,
             };
             let (q, kv, lens) = (tensor(Dtype::F32, &[2, 4, 2, 64], false), tensor(Dtype::F32, &[2, 64, 2, 64], false), tensor(Dtype::S32, &[2], false));
