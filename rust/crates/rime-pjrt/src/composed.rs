@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use rime_xla::loops::sort_passes;
+use rime_xla::loops::{BLOCK, sort_passes};
 use rime_xla::wire::DeviceTarget;
 
 use crate::Error;
@@ -1711,6 +1711,12 @@ impl Maker<'_> {
             node.operands.iter().zip(&node.results).for_each(|(value, result)| self.becomes(*value, *result));
             return Ok(true);
         }
+        // Lines that a block's threads hold, an element each, are sorted in loops of that few steps, which are phases
+        // of a launch with those before and after them, where a sort is a launch of its own.
+        let lines: u64 = dims.iter().product::<u64>() / length;
+        if lines.saturating_mul(length) <= BLOCK && self.ranked(dim, less, node, read) {
+            return Ok(true);
+        }
         let ends = node.results.iter().filter_map(|value| read.get(value));
         let wanted = ends.map(|ends| ends[dim]).max().unwrap_or(0);
 
@@ -1783,6 +1789,83 @@ impl Maker<'_> {
         });
         let gather = Gather { from: from.collect(), starts: (0..to.len()).map(Some).collect() };
         self.op(Op::Gather(gather), &[value, places], element, &to)
+    }
+
+    /// Has `node`, a sort along `dim` by `less`, be where each element goes: as many as `less` puts before it, and those
+    /// alike to it that come before it in its line, which keeps their order, as a stable sort does and any other may.
+    /// Each result that something reads is then its operand at the place of what goes there. Where `less` does more
+    /// than compare elements one by one, nothing.
+    fn ranked(&mut self, dim: usize, less: usize, node: &Node, read: &Ends) -> bool {
+        let Body { args, nodes, .. } = &self.bodies[less];
+        let each = |node: &Node| {
+            let op = &node.op;
+            let ops = matches!(op, Op::Unary(_) | Op::Binary(_) | Op::Compare(_) | Op::Select | Op::Convert | Op::Bitcast);
+            node.results.len() == 1 && node.captures.is_empty() && (ops || matches!(node.op, Op::Constant(_)))
+        };
+        if args.len() != 2 * node.operands.len() || !nodes.iter().all(each) {
+            return false;
+        }
+        let dims = self.shape(node.operands[0]).dims;
+        let length = dims[dim];
+        // Pairs of an element `i`, along `dim`, and another `j`, along the one after it.
+        let mut pairs = dims.clone();
+        pairs.insert(dim + 1, length);
+        let at = |from: usize| -> Vec<usize> { (0..dims.len()).map(|own| if own < from { own } else { own + 1 }).collect() };
+        let (as_i, as_j) = (at(dim + 1), at(dim));
+        let mut lhs_rhs = |of: &[usize], other: &[usize]| -> Vec<Value> {
+            let values = node.operands.iter().flat_map(|value| [(*value, of), (*value, other)]);
+            let values: Vec<(Value, &[usize])> = values.collect();
+            values.into_iter().map(|(value, to)| {
+                let element = self.shape(value).element;
+                self.op(Op::Broadcast { dims: to.to_vec() }, &[value], element, &pairs)
+            }).collect()
+        };
+        let (before, after) = (lhs_rhs(&as_j, &as_i), lhs_rhs(&as_i, &as_j));
+        let [before, after] = [before, after].map(|operands| self.elementwise(less, &operands));
+        let [i, j] = [dim, dim + 1].map(|along| self.iota(Element::S32, &pairs, along));
+        let earlier = self.compare(Compare::Lt, j, i);
+        let alike = self.binary(Binary::Or, before, after);
+        let alike = self.unary(Unary::Not, alike);
+        let alike_earlier = self.binary(Binary::And, alike, earlier);
+        let goes = self.binary(Binary::Or, before, alike_earlier);
+        let goes = self.convert(goes, Element::S32);
+        let adds = self.adds(Element::S32);
+        let zero = self.all(Element::S32, &[], 0);
+        let place = self.op(Op::Reduce { dims: vec![dim + 1], body: adds }, &[goes, zero], Element::S32, &dims);
+        // What goes to each place `p`, along `dim`, is the `i`, along the one after it, whose place it is.
+        let placed = self.op(Op::Broadcast { dims: as_j }, &[place], Element::S32, &pairs);
+        let [p, i] = [dim, dim + 1].map(|along| self.iota(Element::S32, &pairs, along));
+        let there = self.compare(Compare::Eq, placed, p);
+        let none = self.all(Element::S32, &pairs, 0);
+        let from = self.select(there, i, none);
+        let adds = self.adds(Element::S32);
+        let from = self.op(Op::Reduce { dims: vec![dim + 1], body: adds }, &[from, zero], Element::S32, &dims);
+        for (value, result) in node.operands.iter().zip(&node.results).filter(|(_, result)| read.contains_key(result)) {
+            let sorted = self.along(*value, dim, from);
+            self.becomes(sorted, *result);
+        }
+        true
+    }
+
+    /// What the scalar body `body` makes of each element of `operands`, which are of one shape: each of its operations
+    /// on all of them at once.
+    fn elementwise(&mut self, body: usize, operands: &[Value]) -> Value {
+        let Body { args, nodes, results } = self.bodies[body].clone();
+        let dims = self.shape(operands[0]).dims;
+        let mut named: HashMap<Value, Value> = args.into_iter().zip(operands.iter().copied()).collect();
+        for node in nodes {
+            let element = self.values[node.results[0]].element;
+            let made = if let Op::Constant(_) = node.op {
+                let scalar = self.value(element, &[]);
+                self.nodes.push(Node { op: node.op.clone(), operands: Vec::new(), results: vec![scalar], captures: Vec::new() });
+                self.op(Op::Broadcast { dims: Vec::new() }, &[scalar], element, &dims)
+            } else {
+                let operands: Vec<Value> = node.operands.iter().map(|value| named[value]).collect();
+                self.op(node.op.clone(), &operands, element, &dims)
+            };
+            named.insert(node.results[0], made);
+        }
+        named[&results[0]]
     }
 
     /// A scatter by operations that a device does on memory that others change at the same time. Nothing where it is one

@@ -84,6 +84,5 @@ jobs:
           PJRT_NAMES_AND_LIBRARY_PATHS="rime_cuda:$target/release/librime_pjrt_cuda.so" \
             "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-cuda/tests/jax_client.py
 
-  # Emulated full-kernel numerics (`b200`, `h100`, `a100-80`) run off GHA on Modal CPU via
-  # `tools/ci/modal_numerics.py --ref <branch-or-sha>` so 30-45 min emulation runs do not
-  # consume GitHub Actions' shared concurrency budget.
+  # The numerics of whole kernels on the emulated GPUs (`b200`, `h100`, `a100-80`; tests/numerics.rs) take a runner 30
+  # to 45 minutes a GPU, so they run apart from GitHub's shared jobs, with the wheels and the bundle pinned above.
