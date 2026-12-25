@@ -664,6 +664,69 @@ pub fn emit(loops: &Loops, target: TargetSm) -> Result<GeneratedKernel, EmitErro
     certified(Emitter::Loops, written, &buffers, (threads, 0), facts)
 }
 
+/// Loops that run one after another in one block of threads, each phase once all before it is done: what an earlier
+/// phase stores, a later one may load (`bound`). A chain of small loops, each of which needs all of the one before it,
+/// as an expert router's counts and their sums are, is then one launch where it would be one each.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Phases {
+    pub phases: Vec<Loops>,
+    /// For each phase, each of its inputs that is the memory of an earlier phase's output: that phase and output. The
+    /// others are the kernel's inputs, in the order of the phases and theirs.
+    pub bound: Vec<Vec<Option<(usize, usize)>>>,
+}
+
+impl Phases {
+    /// What the kernel is given, and what it stores, each in the order of the phases and theirs.
+    pub fn buffers(&self) -> [Vec<Buffer>; 2] {
+        let given = self.phases.iter().zip(&self.bound).flat_map(|(loops, bound)| {
+            loops.inputs.iter().zip(bound).filter(|(_, bound)| bound.is_none()).map(|(input, _)| *input)
+        });
+        [given.collect(), self.phases.iter().flat_map(|loops| loops.outputs.iter().copied()).collect()]
+    }
+}
+
+/// The kernel for `phases` on `target`, of one block, whose threads take each phase's steps in turn.
+pub fn emit_phases(phases: &Phases, target: TargetSm) -> Result<GeneratedKernel, EmitError<LoopsError>> {
+    let malformed = |why: &str| Err(LoopsError::Malformed(why.into()).into());
+    if phases.phases.len() < 2 || phases.bound.len() != phases.phases.len() {
+        return malformed("phases are of more than one loops, each with what of its inputs is bound");
+    }
+    let mut simple = phases.clone();
+    for (nth, (loops, bound)) in simple.phases.iter_mut().zip(&phases.bound).enumerate() {
+        if !loops.in_place.is_empty() || loops.parts.is_empty() || loops.outputs.is_empty() {
+            return malformed("a phase updates nothing in place, and stores something");
+        }
+        if bound.len() != loops.inputs.len() {
+            return malformed("each input of a phase is bound or not");
+        }
+        for (input, bound) in loops.inputs.iter().zip(bound) {
+            let Some((phase, output)) = *bound else { continue };
+            let earlier = phases.phases[..nth].get(phase).and_then(|loops| loops.outputs.get(output));
+            if earlier != Some(input) {
+                return malformed("a bound input is an earlier phase's output of its type and size");
+            }
+        }
+        for part in &loops.parts {
+            part.check(loops)?;
+        }
+        loops.parts.iter_mut().for_each(Part::simplify);
+    }
+    let [inputs, outputs] = simple.buffers();
+    if inputs.len() + outputs.len() > MOST_BUFFERS {
+        return Err(LoopsError::TooLarge.into());
+    }
+    let facts = NvidiaTargetFacts::for_sm(target).map_err(LoopsError::Target)?;
+    let device = u64::from(facts.multiprocessors) * u64::from(facts.resident_threads);
+    let written = write::write_phases(&simple, (target_reduces_vectors(target), device))?;
+    // One block, so that a barrier is all a phase waits at.
+    let threads = threads(written.steps);
+    if written.steps > threads {
+        return Err(LoopsError::TooLarge.into());
+    }
+    let buffers = Buffers { inputs: &inputs, outputs: &outputs, in_place: &[] };
+    certified(Emitter::Loops, written, &buffers, (threads, 0), facts)
+}
+
 /// The kernel for `sort` on a device of `facts`. One of [`passes`] for the same has one, if a kernel can have that many
 /// elements.
 pub fn emit_sort(sort: &Sort, facts: &NvidiaTargetFacts) -> Result<GeneratedKernel, EmitError<LoopsError>> {

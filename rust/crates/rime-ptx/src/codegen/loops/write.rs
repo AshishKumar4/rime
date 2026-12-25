@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use super::index::Atom;
 use super::math::{Bank, Writer};
-use super::{Binary, Fold, Index, Loops, LoopsError, Node, Part, Store, Ty, reduction};
+use super::{Binary, Fold, Index, Loops, LoopsError, Node, Part, Phases, Store, Ty, reduction};
 use crate::codegen::ir::PtxRegDecl;
 
 /// Bytes of the widest load and store.
@@ -265,6 +265,95 @@ pub(super) fn write(loops: &Loops, target: (bool, u64)) -> Result<Written, Loops
         shares.lanes.saturating_mul(folds.saturating_add(combined.saturating_mul(steps)))
     });
     let turns = turns.max().unwrap_or(0);
+    Ok(Written { body: body.out.text, registers, params, steps, turns })
+}
+
+/// The body of a kernel of one block that takes each of `phases` in turn, a barrier between them: each phase's parts
+/// laid out from its first thread on, as `write` lays out those of one.
+pub(super) fn write_phases(phases: &Phases, target: (bool, u64)) -> Result<Written, LoopsError> {
+    let all = || phases.phases.iter().flat_map(|loops| loops.parts.iter().map(move |part| (loops, part)));
+    let shares: Vec<Vec<Shares>> =
+        phases.phases.iter().map(|loops| loops.parts.iter().map(|part| shares(part, loops, target)).collect()).collect();
+    // Where each part's threads start in its phase, and how many each phase takes.
+    let mut starts: Vec<Vec<u64>> = Vec::with_capacity(shares.len());
+    let mut steps = 0u64;
+    for phase in &shares {
+        let mut end = 0u64;
+        let mut own = Vec::with_capacity(phase.len());
+        for part in phase {
+            let start = if part.warp { end.next_multiple_of(WARP) } else { end };
+            own.push(start);
+            end = start.checked_add(part.threads).ok_or(LoopsError::TooLarge)?;
+        }
+        steps = steps.max(end);
+        starts.push(own);
+    }
+    let largest = all().map(|(_, part)| largest(part)).max().unwrap_or(0).max(i128::from(steps));
+    let [given, stored] = phases.buffers();
+    let first = &phases.phases[0];
+    let (mut body, params) = Body::new(first, (given.len(), stored.len()), largest > i128::from(i32::MAX));
+    let (kernel_inputs, kernel_outputs) = (body.inputs.clone(), body.outputs.clone());
+    let thread = body.out.reg(Bank::B32);
+    body.out.put(format!("mov.u32 {thread}, %tid.x;"));
+    let step = if body.wide { body.out.op(Bank::B64, "cvt.u64.u32", &[&thread]) } else { thread };
+    let unaligned = body.out.reg(Bank::Pred);
+    let bases = [&kernel_inputs[..], &kernel_outputs[..]].concat();
+    let any = bases[1..].iter().fold(bases[0].clone(), |any, base| body.out.op(Bank::B64, "or.b64", &[&any, base]));
+    let low = body.out.op(Bank::B32, "cvt.u32.u64", &[&any]);
+    let low = body.out.op(Bank::B32, "and.b32", &[&low, &(VECTOR - 1).to_string()]);
+    body.out.put(format!("setp.ne.u32 {unaligned}, {low}, 0;"));
+    let mut given_at = 0usize;
+    let mut stored_from = 0usize;
+    let mut stored_at = Vec::with_capacity(phases.phases.len());
+    for loops in &phases.phases {
+        stored_at.push(stored_from);
+        stored_from += loops.outputs.len();
+    }
+    for (nth, ((loops, bound), (shares, starts))) in phases.phases.iter().zip(&phases.bound).zip(shares.iter().zip(&starts)).enumerate() {
+        body.loops = loops;
+        body.inputs = bound
+            .iter()
+            .map(|bound| match bound {
+                Some((phase, output)) => kernel_outputs[stored_at[*phase] + output].clone(),
+                None => {
+                    given_at += 1;
+                    kernel_inputs[given_at - 1].clone()
+                }
+            })
+            .collect();
+        body.outputs = kernel_outputs[stored_at[nth]..stored_at[nth] + loops.outputs.len()].to_vec();
+        for ((part, shares), first) in loops.parts.iter().zip(shares).zip(starts) {
+            // A thread takes the steps of at most one part of a phase, and goes on to the barrier after it.
+            let next = body.out.label();
+            if *first > 0 {
+                let before = body.below(&step, *first);
+                body.out.put(format!("@{before} bra {next};"));
+            }
+            body.leave_unless_below(&step, first + shares.threads, &next);
+            let own = if *first == 0 { step.clone() } else { body.index_op("sub", &[&step, &first.to_string()]) };
+            body.part(part, shares, &own, &unaligned, &next)?;
+            body.out.put(format!("{next}:"));
+        }
+        if nth + 1 < phases.phases.len() {
+            body.out.put("bar.sync 0;".into());
+        }
+    }
+    body.out.put("ret;".into());
+    let registers = body.out.registers();
+    let product = |dims: &[u64]| dims.iter().fold(1u64, |all, dim| all.saturating_mul(*dim));
+    // A thread takes a part of each phase, the most turns of any of them.
+    let turns = phases.phases.iter().zip(&shares).map(|(loops, shares)| {
+        let each = loops.parts.iter().zip(shares).map(|(part, shares)| {
+            let folds = part.fold.as_ref().map_or(0, |fold| {
+                let then = if fold.then.is_empty() { 0 } else { product(&fold.then) };
+                product(&fold.dims).saturating_add(then)
+            });
+            let combined = part.stores.iter().filter(|store| store.by.is_some()).count() as u64;
+            shares.lanes.saturating_mul(folds.saturating_add(combined.saturating_mul(steps)))
+        });
+        each.max().unwrap_or(0)
+    });
+    let turns = turns.fold(0u64, u64::saturating_add);
     Ok(Written { body: body.out.text, registers, params, steps, turns })
 }
 
