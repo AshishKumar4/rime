@@ -28,7 +28,7 @@ use crate::kernel::{Kernel, Kernels, Plain};
 use crate::number::Element;
 use crate::options::Options;
 use crate::partition::{Local, Speeds, partition};
-use crate::program::{Node, Op, Program, Shape, Space, Value};
+use crate::program::{Node, Op, Origin, Program, Shape, Space, Value};
 use crate::sharding::Split;
 
 /// What programs are compiled for.
@@ -67,6 +67,8 @@ pub struct Compiled {
     pub aliases: Vec<Option<usize>>,
     /// The same for the same program, options and target, whatever its values are called.
     pub fingerprint: String,
+    /// The tensors of loops' states that each turn writes one row of, at its count: the stacks of a scan.
+    pub stacked: Vec<usize>,
 }
 
 /// Memory that steps work on.
@@ -78,6 +80,8 @@ pub struct Tensor {
     /// The memory it is in. One in the host's that the caller does not give is the executable's, apart from the plan's,
     /// as what the program offloads there is (`spaces`).
     pub space: Space,
+    /// Where what it holds was made, where the program says.
+    pub origin: Option<Origin>,
 }
 
 impl Tensor {
@@ -219,6 +223,7 @@ pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> 
     }
     let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let hosted = crate::spaces::hosted(&local.program)?;
+    let stacked = stacked(&local.program);
     let mut main = frames(&mut local, target, &mut without, &mut declined, &mut refused)?;
     if !declined.is_empty() {
         let declined: Vec<String> = declined.into_iter().collect();
@@ -240,7 +245,7 @@ pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> 
         }
         same = fuser.same;
     }
-    let compiled = place(local, main, (same, hosted), target, fingerprint)?;
+    let compiled = place(local, main, (same, hosted, stacked), target, fingerprint)?;
     rime_graph::check(&compiled.graph, &compiled.plan)
         .map_err(|why| Error::internal(format!("the plan of the program is wrong: {why}")))?;
     Ok(compiled)
@@ -274,7 +279,7 @@ struct Goal {
 
 impl Placer<'_> {
     fn add(&mut self, shape: &Shape, constant: Option<Constant>, memory: Memory, space: Space) -> usize {
-        self.tensors.push(Tensor { shape: shape.clone(), constant, space });
+        self.tensors.push(Tensor { shape: shape.clone(), constant, space, origin: None });
         self.memory.push(memory);
         self.tensors.len() - 1
     }
@@ -293,10 +298,12 @@ impl Placer<'_> {
     /// there.
     fn fresh(&mut self, value: Value) -> usize {
         let shape = self.program.values[value].clone();
-        match self.space(value) {
+        let tensor = match self.space(value) {
             Space::Device => self.workspace(&shape),
             Space::PinnedHost => self.add(&shape, None, Memory::Elsewhere, Space::PinnedHost),
-        }
+        };
+        self.tensors[tensor].origin = self.program.origins.get(&self.is(value)).cloned();
+        tensor
     }
 
     /// The value whose bytes `value` has.
@@ -403,6 +410,7 @@ impl Placer<'_> {
         for (value, constant) in frame.constants() {
             let shape = self.program.values[value].clone();
             let tensor = self.add(&shape, Some(constant), Memory::Elsewhere, Space::Device);
+            self.tensors[tensor].origin = self.program.origins.get(&value).cloned();
             self.of.insert(value, tensor);
         }
     }
@@ -639,11 +647,33 @@ impl Compiled {
     }
 }
 
+/// The states of `program`'s counted loops, which is as `flat` has it, that each turn writes one row of at its count,
+/// as a scan stacks what each of its turns makes: their values after the loop.
+fn stacked(program: &Program) -> HashSet<Value> {
+    let fixed = crate::flat::constants(program);
+    let mut stacked = HashSet::new();
+    for node in program.bodies.iter().flat_map(|body| &body.nodes) {
+        let Op::While { condition, body } = node.op else { continue };
+        let Some(counted) = crate::flat::counted(program, (condition, body), &node.operands, &fixed) else { continue };
+        let turn = &program.bodies[body];
+        let counter = turn.args[counted.nth];
+        for (nth, result) in turn.results.iter().enumerate() {
+            let made = turn.nodes.iter().find(|made| made.results.contains(result));
+            let Some(Node { op: Op::DynamicUpdateSlice, operands, .. }) = made else { continue };
+            let [into, _, at, rest @ ..] = &operands[..] else { continue };
+            if *into == turn.args[nth] && *at == counter && rest.iter().all(|start| fixed.get(start) == Some(&0)) {
+                stacked.insert(node.results[nth]);
+            }
+        }
+    }
+    stacked
+}
+
 /// Gives `main` its arguments and results, and all that it computes a place.
 fn place(
     local: Local,
     mut main: Frame,
-    (same, hosted): (HashMap<Value, Value>, HashSet<Value>),
+    (same, hosted, stacked): (HashMap<Value, Value>, HashSet<Value>, HashSet<Value>),
     target: &Target,
     fingerprint: String,
 ) -> Result<Compiled, Error> {
@@ -697,6 +727,7 @@ fn place(
             }
             None => {
                 let tensor = placer.add(&program.values[main.results[nth]], None, Memory::Elsewhere, space);
+                placer.tensors[tensor].origin = program.origins.get(&value).cloned();
                 placer.given.insert(tensor);
                 placer.settle(&mut main, value, Goal { tensor, old: None });
                 Goal { tensor, old: None }
@@ -712,7 +743,8 @@ fn place(
         let (graph, plan) = placer.plan(&steps)?;
         (steps, graph, plan)
     };
+    let stacked = stacked.iter().filter_map(|value| placer.of.get(&placer.is(*value)).copied()).collect();
     let tensors = placer.tensors;
     let splits = (input_splits, output_splits);
-    Ok(Compiled { program, steps, graph, plan, tensors, inputs, outputs, results, splits, aliases, fingerprint })
+    Ok(Compiled { program, steps, graph, plan, tensors, inputs, outputs, results, splits, aliases, fingerprint, stacked })
 }

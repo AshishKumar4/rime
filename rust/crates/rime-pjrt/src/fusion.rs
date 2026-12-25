@@ -147,6 +147,8 @@ impl Read {
         let mut removed = removed.ok_or_else(|| broken("it replaces a value from around the body"))?;
         removed.sort_unstable();
         let at = *removed.last().ok_or_else(|| broken("it replaces nothing"))?;
+        // What the composite makes anew was made where the region's own was, or else where the region's root was.
+        let root = program.bodies[self.body].nodes[at].results.iter().find_map(|value| program.origins.get(value)).cloned();
         let mut before = Vec::new();
         let mut operands = Vec::with_capacity(found.operands.len());
         for slot in &found.operands {
@@ -234,6 +236,9 @@ impl Read {
                 }
                 Some(value) => {
                     let (made, reshaped) = (fresh(program, shape.clone()), fresh(program, shape));
+                    if let Some(origin) = program.origins.get(&value).or(root.as_ref()).cloned() {
+                        program.origins.insert(made, origin);
+                    }
                     after.push(node(Op::Reshape, vec![made], vec![value]));
                     inside.push(node(Op::Reshape, vec![mine(value)?], vec![reshaped]));
                     results.push(made);
@@ -242,6 +247,9 @@ impl Read {
                 // A result nothing reads, which the kernel writes and its definition has as zeros.
                 None => {
                     let made = fresh(program, shape.clone());
+                    if let Some(origin) = root.clone() {
+                        program.origins.insert(made, origin);
+                    }
                     let zero = fresh(program, Shape { element, dims: Vec::new() });
                     let zeros = fresh(program, shape);
                     let literal = Literal { bytes: vec![0; element.bytes()], splat: true };

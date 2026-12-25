@@ -45,6 +45,7 @@ pub enum Emitter {
     Sinkhorn,
     MixedSources,
     GatedRead,
+    RowMap,
     BlockQuantize,
     Router,
     GatherRow,

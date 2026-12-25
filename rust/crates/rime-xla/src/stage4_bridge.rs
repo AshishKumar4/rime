@@ -1263,12 +1263,13 @@ pub(crate) fn encode_scratch_envelope(
     scratch_buffers: &[ScratchBufferSpec],
     inner_backend_config: &[u8],
 ) -> Result<Vec<u8>, XlaError> {
-    if scratch_buffers.is_empty() || scratch_buffers.len() > crate::wire::MAX_SCRATCH_BUFFERS {
-        return Err(XlaError::Wire(format!(
-            "scratch_envelope buffer count {} out of range",
-            scratch_buffers.len()
-        )));
+    if scratch_buffers.is_empty() {
+        return Err(XlaError::Wire(
+            "scratch_envelope requires at least one scratch buffer".into(),
+        ));
     }
+    let scratch_count = u32::try_from(scratch_buffers.len())
+        .map_err(|_| XlaError::Wire("scratch_envelope buffer count exceeds u32".into()))?;
     if inner_backend_config.starts_with(MAGIC_SCRATCH_ENVELOPE) {
         return Err(XlaError::Wire(
             "scratch_envelope cannot wrap a nested scratch_envelope".into(),
@@ -1282,7 +1283,7 @@ pub(crate) fn encode_scratch_envelope(
     let mut out = Vec::with_capacity(16 + scratch_buffers.len() * 12 + inner_backend_config.len());
     out.extend_from_slice(MAGIC_SCRATCH_ENVELOPE);
     out.extend_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
-    out.extend_from_slice(&(scratch_buffers.len() as u32).to_le_bytes());
+    out.extend_from_slice(&scratch_count.to_le_bytes());
     for s in scratch_buffers {
         out.extend_from_slice(&s.size_bytes.to_le_bytes());
         out.extend_from_slice(&s.align_bytes.to_le_bytes());
@@ -1308,9 +1309,14 @@ pub(crate) fn decode_scratch_envelope(
     }
     let mut cur = PlanCursor::new(backend_config, MAGIC_SCRATCH_ENVELOPE, "scratch_envelope")?;
     let count = cur.read_u32()? as usize;
-    if count == 0 || count > crate::wire::MAX_SCRATCH_BUFFERS {
+    let needed = count
+        .checked_mul(12)
+        .and_then(|n| n.checked_add(4))
+        .ok_or_else(|| XlaError::Wire("scratch_envelope buffer count overflow".into()))?;
+    if count == 0 || needed > cur.remaining() {
         return Err(XlaError::Wire(format!(
-            "scratch_envelope buffer count {count} out of range"
+            "scratch_envelope buffer count {count} out of range for {} remaining bytes",
+            cur.remaining()
         )));
     }
     let mut scratch = Vec::with_capacity(count);

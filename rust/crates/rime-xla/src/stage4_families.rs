@@ -13,6 +13,7 @@ use rime_ptx::codegen::attention::{
     GateAct, KeyCache, KeySpans, Pages, PrefillTileConfig, QueryPrologue, Rope, RopePullback,
     Rounds, Sinks, checked_tile_cols, decode_runs_on_forward, tensor_cores_take_decode, derive_attention_plan, derive_prefill_resources,
     emit_attention_ptx_with_facts, output_delta_resources, output_over_scores, plan_attention_with_facts, products_facts,
+    products_family,
     validate_prefill_tiles,
 };
 use rime_ptx::codegen::certify::EmitError;
@@ -2084,7 +2085,7 @@ pub(crate) fn decodes_on_forward(req: &RegionPlanRequest) -> bool {
     ) else {
         return false;
     };
-    tensor_cores_take_decode(family, dtype, head_dim, value_dim)
+    tensor_cores_take_decode(products_family(family, dtype), dtype, head_dim, value_dim)
 }
 
 /// A decode composite as the prefill forward over a cache (`AttentionSurface::cache`): the queries `[B, T, Hq, D]`, the
@@ -2296,8 +2297,9 @@ fn decode_forward_call(
         },
     };
     let surface = AttentionSurface { bias, ..surface };
+    // The device as the products in the call's type take it (`products_facts`): fp32 as TF32 on `mma.sync`.
     let facts = match device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count) {
-        Ok(f) => f,
+        Ok(f) => products_facts(f, dtype),
         Err(reason) => return Ok(Err(reason)),
     };
     let plan_req = AttentionPlanRequest {
@@ -2944,6 +2946,50 @@ mod tests {
             plan_region(&tight_req),
             Ok(PlanOutcome::Declined(_))
         ));
+    }
+
+    /// Dew's decoder of heads 16 and 24 wide (eight rows, causal) on B300 compiles, its emission audited: CM02 ranks tiles
+    /// and not rings, so a tile of 1 KiB a stage no longer takes hundreds of stages for its walk of one tile, whose refills
+    /// no audited launch reaches (`rank_prefill_attention_tiles`).
+    #[test]
+    fn a_narrow_headed_causal_forward_compiles_on_b300() {
+        let b300 = target(10, 3, true, 232_448, 8);
+        for head in [16u64, 24] {
+            let ops = |laid: bool| vec![tensor(Dtype::Bf16, &[8, 8, head], laid); 3];
+            let rets = |laid: bool| {
+                vec![
+                    tensor(Dtype::F32, &[8, 8, head], laid),
+                    tensor(Dtype::F32, &[8, 8], laid),
+                    tensor(Dtype::F32, &[8, 8], laid),
+                ]
+            };
+            let req = RegionPlanRequest {
+                composite_name: COMPOSITE_ATTENTION.into(),
+                composite_version: 1,
+                target: b300,
+                operands: ops(false),
+                results: rets(false),
+                attrs: vec![
+                    ("direction".into(), AttrValue::Str("forward".into())),
+                    ("mask".into(), AttrValue::Str("causal".into())),
+                    ("scale".into(), AttrValue::F64(0.25)),
+                ],
+                has_inplace_accumulator: false,
+            };
+            let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap() else {
+                panic!("head {head}: expected the forward accepted");
+            };
+            compile_kernel(&CompileKernelRequest {
+                backend_config: plan.backend_config,
+                target: b300,
+                operands: ops(true),
+                results: rets(true),
+                output_aliases: Vec::new(),
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .unwrap_or_else(|e| panic!("head {head}: {e:?}"));
+        }
     }
 
     #[test]

@@ -38,6 +38,7 @@ pub mod kernel;
 mod number;
 pub mod options;
 mod partition;
+pub mod plan;
 pub mod program;
 mod read;
 mod serial;
