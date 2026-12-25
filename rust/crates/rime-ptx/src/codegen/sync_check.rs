@@ -799,7 +799,7 @@ fn inert(span: &[PtxStmt], stage: &Item, inputs: &[String]) -> Result<(), String
             (Item::Issue { loads: true }, PtxInst::TmaLoad { bar, peers, .. }) => {
                 bar.offset == 0
                     && matches!(&bar.base, Operand::Reg(r) if r.as_str() == "%r_pbar")
-                    && peers.as_ref().is_none_or(|p| matches!(p, Operand::Reg(r) if inputs.contains(r)))
+                    && peers.as_ref().is_none_or(|p| matches!(p, Operand::Reg(r) if inputs.iter().any(|i| i == r.as_str())))
             }
             (_, inst) => !synchronizes(inst),
         };

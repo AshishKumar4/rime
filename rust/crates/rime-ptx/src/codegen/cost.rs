@@ -161,7 +161,7 @@ fn gemm_work(
     // Where a cluster's CTAs share B (`gemm_b_sharers`), it walks its tiles down M together, a whole cluster's apiece,
     // and stages each B once.
     let sharers = gemm_b_sharers(*plan);
-    let tiles_m = tiles(req.m, plan.tile_m).div_ceil(i64::from(sharers)) * i64::from(sharers);
+    let tiles_m = i64::from(req.m.div_ceil(plan.tile_m).div_ceil(sharers) * sharers);
     let tiles_n = tiles(req.n, plan.tile_n);
     let depth = tiles(req.k, plan.tile_k) * i64::from(plan.tile_k);
     let (rows, columns) =
