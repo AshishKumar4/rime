@@ -902,8 +902,8 @@ fn plan_router_inner(
         same_dtype_as_arg: None,
     }];
     let mut ret_specs = vec![
-        FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_t, DimConstraint::Fixed(top_k), d_any, d_any, d_any], same_dtype_as_arg: None },
-        FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_t, DimConstraint::Fixed(top_k), d_any, d_any, d_any], same_dtype_as_arg: None },
+        FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_t, DimConstraint::Fixed(top_k.into()), d_any, d_any, d_any], same_dtype_as_arg: None },
+        FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_t, DimConstraint::Fixed(top_k.into()), d_any, d_any, d_any], same_dtype_as_arg: None },
         FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_t, eq_e, d_any, d_any, d_any], same_dtype_as_arg: None },
     ];
     let mut param_roles = vec![
@@ -1388,7 +1388,7 @@ fn plan_gather_row_inner(
     ];
     let mut arg_specs = vec![
         FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [d_any, d_any, d_any, d_any, d_any], same_dtype_as_arg: None },
-        FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [d_any, DimConstraint::Fixed(routes), d_any, d_any, d_any], same_dtype_as_arg: None },
+        FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [d_any, DimConstraint::Fixed(routes.into()), d_any, d_any, d_any], same_dtype_as_arg: None },
     ];
     let mut param_roles = vec![FormalParamRole::DeviceArg(0), FormalParamRole::DeviceArg(1)];
     let mut scalar_rules = vec![ScalarParamRule::Any, ScalarParamRule::Any];
@@ -1398,13 +1398,13 @@ fn plan_gather_row_inner(
         param_roles.push(FormalParamRole::DeviceArg(2));
         scalar_rules.push(ScalarParamRule::Any);
         arg_specs.push(FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_t, eq_d, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
-        vec![FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_t, DimConstraint::Fixed(routes), d_any, d_any, d_any], same_dtype_as_arg: None }]
+        vec![FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_t, DimConstraint::Fixed(routes.into()), d_any, d_any, d_any], same_dtype_as_arg: None }]
     } else {
         if spec.has_weights {
             params.push(PtxParam { name: "p_weights".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
             scalar_rules.push(ScalarParamRule::Any);
-            arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_t, DimConstraint::Fixed(routes), d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
+            arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_t, DimConstraint::Fixed(routes.into()), d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         }
         if spec.has_initial {
             params.push(PtxParam { name: "p_init".into(), kind: PtxParamKind::Scalar(PtxType::U64) });

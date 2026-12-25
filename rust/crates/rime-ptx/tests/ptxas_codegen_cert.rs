@@ -3356,7 +3356,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             target_sm: sm,
             io_dtype: ReductionIoDType::Bf16,
             splits: match sp.formal_abi.ret_specs[0].dims[2] {
-                rime_ptx::codegen::abi::DimConstraint::Fixed(splits) => splits,
+                rime_ptx::codegen::abi::DimConstraint::Fixed(splits) => u32::try_from(splits).expect("a few splits"),
                 other => panic!("the split's partials have their splits fixed, not {other:?}"),
             },
             value_dim: 128,
