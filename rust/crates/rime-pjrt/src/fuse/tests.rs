@@ -1639,6 +1639,26 @@ fn a_chain_of_small_loops_is_one_launch() {
     assert!(found == want);
 }
 
+/// Folds of few turns that the threads of a warp would share, each row's sum of a few hundred and each sum's place among
+/// the others, are each folded by a thread alone where that makes them phases of one launch: the launch they save is
+/// worth more than the turns that a warp would.
+#[test]
+fn short_folds_are_folded_alone_as_phases_of_one_launch() {
+    let mut maker = Maker::new(13);
+    let x = maker.param(Element::S32, &[64, 512]);
+    let sums = maker.reduce(0, x, &[1], Binary::Add, 0);
+    let mine = maker.op(0, Op::Broadcast { dims: vec![0] }, &[sums], (Element::S32, &[64, 64]));
+    let other = maker.op(0, Op::Broadcast { dims: vec![1] }, &[sums], (Element::S32, &[64, 64]));
+    let below = maker.op(0, Op::Compare(Compare::Lt), &[other, mine], (Element::Pred, &[64, 64]));
+    let below = maker.op(0, Op::Convert, &[below], (Element::S32, &[64, 64]));
+    let places = maker.reduce(0, below, &[1], Binary::Add, 0);
+    let program = maker.returns(&[places]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 1);
+    assert!(found == want);
+}
+
 /// A product whose kernel's blocks leave most of a device's processors idle, as a router's of a few rows into a few
 /// experts, is folded in loops over the device, which read it again from L2; one of many tiles is the kernel's, and so
 /// is the router's on a device of one processor.
