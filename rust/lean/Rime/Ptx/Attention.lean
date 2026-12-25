@@ -2644,7 +2644,7 @@ private theorem derive_prefill_resources_spec
                     obtain ⟨hw1, hw7⟩ := hvw
                     step as ⟨i, hi⟩
                     step as ⟨t, ht⟩
-                    exact ⟨hr1, by scalar_tac, by scalar_tac, hr2.2.1, htm⟩
+                    exact ⟨hr1, by clear * - ht hi hw1; scalar_tac, by clear * - ht hi hw7; scalar_tac, hr2.2.1, htm⟩
 
 @[step]
 private theorem walks_one_key_tile_spec (is_bwd : Bool) (mask : codegen.attention.AttentionMask)
