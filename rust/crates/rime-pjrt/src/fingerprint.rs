@@ -162,6 +162,7 @@ impl Writer<'_> {
             Op::DynamicSlice => self.out.write_str("dynamic slice"),
             Op::DynamicUpdateSlice => self.out.write_str("dynamic update slice"),
             Op::Same => self.out.write_str("same"),
+            Op::Place(space) => self.out.write_str(&format!("place in {}", space.name())),
             Op::PartitionId => self.out.write_str("partition id"),
             // What these hold has no names of values or functions in it. Those of meshes are part of what they say.
             Op::Constrain(sharding) => self.out.write_str(&format!("constrain {sharding:?}")),

@@ -221,7 +221,8 @@ pub(super) fn write(sort: &Sort, facts: &NvidiaTargetFacts) -> Result<Sorting, L
     let threads = sorter.threads;
     let steps = blocks.checked_mul(threads).ok_or(LoopsError::TooLarge)?;
     let registers = sorter.body.out.registers();
-    let written = Written { body: sorter.body.out.text, registers, params, steps };
+    // Its loops walk the line in shared memory.
+    let written = Written { body: sorter.body.out.text, registers, params, steps, turns: 0 };
     Ok(Sorting { written, threads, shared_bytes: shared_bytes(tile, bytes) })
 }
 

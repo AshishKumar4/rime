@@ -62,7 +62,7 @@ pub(crate) struct Loop {
 }
 
 impl Loop {
-    const fn contains(self, pc: usize) -> bool {
+    pub(crate) const fn contains(self, pc: usize) -> bool {
         self.first <= pc && pc <= self.last
     }
 }

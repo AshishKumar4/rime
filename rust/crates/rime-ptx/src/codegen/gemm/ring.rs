@@ -25,7 +25,7 @@ use crate::codegen::gemm::epilogue::{
     emit_apply_gated_input_scales_f32, emit_epilogue_load_f32,
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill,
     emit_load_epilogue_scales, emit_planar_snake_coords, emit_slot_release,
-    emit_stage_block_scales_to_smem, emit_stage_rowmajor_tile_to_smem, emit_step_scale_column,
+    emit_stage_block_scales_to_smem, StageLayout, emit_stage_rowmajor_tile_to_smem, emit_step_scale_column,
     emit_step_scale_row, emit_tgmm_smem_mask_k_bounds, emit_thread_block_quantize_store, emit_tma_kn_b_atoms,
     emit_tmem_barrier, epilogue_side_elem_bytes, step_scale_registers, step_scale_row, tcgen05_sfb_panel_chunks,
 };
@@ -2317,7 +2317,7 @@ fn build_ws_tcgen05_kernel(
                     gather_ptr: "%rd_gath",
                     m_src: "%r_M_src",
                 },
-                true,
+                StageLayout::CoreMatrix,
                 "WSA",
             );
         }

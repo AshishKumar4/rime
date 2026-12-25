@@ -27,8 +27,8 @@ Proved here, for every `kt ≥ 1` steps a tile and `S` slots:
   consumer gives after its wait: one warpgroup's barrier of a slot never runs a phase ahead of its waiter, which its
   one-bit parity therefore reads without aliasing.
 
-The mask is a 32-bit register, so `S ≤ 32`, which `sync_check` requires of a consumer taking turns. Assumed, not
-proved: the printed statements' semantics as `nvgpu-lean` states them.
+The mask is a 32-bit register, so `S ≤ 32`, which `sync_check` requires of a consumer taking turns. On `nvgpu-lean`'s
+mbarrier, the bit a turn tests returns what a valid wait for that phase returns (`turn_test_is_the_wait`).
 -/
 
 namespace Rime.Sync.Turns
@@ -212,5 +212,17 @@ theorem fills_a_lap_apart (S g₁ g₂ : ℕ) (hlt : g₁ < g₂) (hs : g₁ % S
   have hd : S ∣ g₂ - g₁ := (Nat.modEq_iff_dvd' hlt.le).mp hs
   have := Nat.le_of_dvd (by omega) hd
   omega
+
+/-- **The turn's printed test is the wait for the stage it reads**: on `nvgpu-lean`'s mbarrier, the parity test a
+consumer's `n`-th turn makes with the bit its mask holds returns what a valid wait for the phase of the stage the producer's
+step completes on that barrier returns (`turn_waits_the_stage_it_reads`): true once it has. -/
+theorem turn_test_is_the_wait (kt S c n : ℕ) (hkt : 0 < kt) (hc : c < 2) (b : NV.PTX.MBarrier) {r : Bool}
+    (hwait : b.waitPhase ((filled kt S c (gstep kt c n + 1) (gstep kt c n % S) - 1 : ℕ) : ℤ) = .ok r) :
+    b.parityDone ((cmask kt S c n >>> (gstep kt c n % S)) &&& 1) = r := by
+  have h := NV.PTX.MBarrier.waitPhase_parity hwait
+  have hbit : ∀ q : ℕ, ((q : ℤ) % 2).toNat = q % 2 := fun q => by omega
+  rw [hbit] at h
+  rw [(turn_waits_the_stage_it_reads kt S c n hkt hc).2.2]
+  exact h
 
 end Rime.Sync.Turns
