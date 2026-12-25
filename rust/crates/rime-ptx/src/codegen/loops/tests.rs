@@ -225,51 +225,67 @@ fn numbers_of_many_digits_are_rounded_once() {
 
 #[test]
 fn folds_go_over_every_element_once() {
-    // The sum, and the first largest with its place, over the second and last of three dimensions, or the first.
-    let dims = [6u64, 5, 9];
+    // The sum, and the first largest with its place, over some of three dimensions: by a thread, and by the threads of
+    // a warp, which join what they found as the first largest of all.
     let vals: Vec<f32> = (0..270).map(|val| ((val * 61) % 97) as f32).collect();
-    for over in [vec![1, 2], vec![0], vec![2], vec![0, 1, 2]] {
-        let kept: Vec<usize> = (0..3).filter(|dim| !over.contains(dim)).collect();
-        let counter = |dim: usize| match kept.iter().position(|kept| *kept == dim) {
-            Some(nth) => Index::dim(nth),
-            None => Index::dim(kept.len() + over.iter().filter(|other| **other < dim).count()),
-        };
-        let at = (0..3).fold(Index::default(), |at, dim| at.times(dims[dim] as i64).plus(&counter(dim)));
-        let nodes = vec![
-            Node::Const(Ty::F32, 0),
-            Node::Const(Ty::F32, (-1f32).to_bits().into()),
-            Node::Const(Ty::S64, 0),
-            Node::Held(0),
-            Node::Held(1),
-            Node::Held(2),
-            load(0, at.clone()),
-            Node::Binary(Binary::Add, 3, 6),
-            Node::Compare(Compare::Gt, 6, 4),
-            Node::Select(8, 6, 4),
-            Node::Count(at),
-            Node::Select(8, 10, 5),
-            Node::Convert(Ty::F32, 5),
-        ];
-        let extents: Vec<u64> = kept.iter().map(|dim| dims[*dim]).collect();
-        let count: u64 = extents.iter().product();
-        let to = (0..kept.len()).fold(Index::default(), |at, dim| at.times(extents[dim] as i64).plus(&Index::dim(dim)));
-        let store = |output, of| Store::new(output, to.clone(), of);
-        let fold = Fold { dims: over.iter().map(|dim| dims[*dim]).collect(), inits: vec![0, 1, 2], next: vec![7, 9, 11] };
-        let part = Part { dims: extents, nodes, fold: Some(fold), stores: vec![store(0, 3), store(1, 4), store(2, 12)] };
-        let outputs = vec![buffer(Ty::F32, count); 3];
-        let loops = Loops { inputs: vec![buffer(Ty::F32, 270)], outputs, parts: vec![part], in_place: Vec::new() };
-        let mut want = vec![vec![0f32; count as usize], vec![-1.0; count as usize], vec![0.0; count as usize]];
-        for (nth, val) in vals.iter().enumerate() {
-            let index = [nth / 45, nth / 9 % 5, nth % 9];
-            let to = kept.iter().fold(0, |at, dim| at * dims[*dim] as usize + index[*dim]);
-            want[0][to] += val;
-            if *val > want[1][to] {
-                (want[1][to], want[2][to]) = (*val, nth as f32);
+    for dims in [[6u64, 5, 9], [9, 5, 6]] {
+        for (over, joined) in [vec![1, 2], vec![0], vec![2], vec![0, 1, 2], vec![0, 2]].into_iter().flat_map(|over| {
+            [(over.clone(), Vec::new()), (over, vec![16, 22, 23])]
+        }) {
+            let kept: Vec<usize> = (0..3).filter(|dim| !over.contains(dim)).collect();
+            let counter = |dim: usize| match kept.iter().position(|kept| *kept == dim) {
+                Some(nth) => Index::dim(nth),
+                None => Index::dim(kept.len() + over.iter().filter(|other| **other < dim).count()),
+            };
+            let at = (0..3).fold(Index::default(), |at, dim| at.times(dims[dim] as i64).plus(&counter(dim)));
+            let nodes = vec![
+                Node::Const(Ty::F32, 0),
+                Node::Const(Ty::F32, (-1f32).to_bits().into()),
+                Node::Const(Ty::S64, 0),
+                Node::Held(0),
+                Node::Held(1),
+                Node::Held(2),
+                load(0, at.clone()),
+                Node::Binary(Binary::Add, 3, 6),
+                Node::Compare(Compare::Gt, 6, 4),
+                Node::Select(8, 6, 4),
+                Node::Count(at),
+                Node::Select(8, 10, 5),
+                Node::Convert(Ty::F32, 5),
+                Node::Beside(0),
+                Node::Beside(1),
+                Node::Beside(2),
+                Node::Binary(Binary::Add, 3, 13),
+                Node::Compare(Compare::Gt, 14, 4),
+                Node::Compare(Compare::Eq, 14, 4),
+                Node::Compare(Compare::Lt, 15, 5),
+                Node::Binary(Binary::And, 18, 19),
+                Node::Binary(Binary::Or, 17, 20),
+                Node::Select(21, 14, 4),
+                Node::Select(21, 15, 5),
+            ];
+            let extents: Vec<u64> = kept.iter().map(|dim| dims[*dim]).collect();
+            let count: u64 = extents.iter().product();
+            let to = (0..kept.len()).fold(Index::default(), |at, dim| at.times(extents[dim] as i64).plus(&Index::dim(dim)));
+            let store = |output, of| Store::new(output, to.clone(), of);
+            let over_dims = over.iter().map(|dim| dims[*dim]).collect();
+            let fold = Fold { dims: over_dims, inits: vec![0, 1, 2], next: vec![7, 9, 11], joined };
+            let part = Part { dims: extents, nodes, fold: Some(fold), stores: vec![store(0, 3), store(1, 4), store(2, 12)] };
+            let outputs = vec![buffer(Ty::F32, count); 3];
+            let loops = Loops { inputs: vec![buffer(Ty::F32, 270)], outputs, parts: vec![part], in_place: Vec::new() };
+            let mut want = vec![vec![0f32; count as usize], vec![-1.0; count as usize], vec![0.0; count as usize]];
+            for (nth, val) in vals.iter().enumerate() {
+                let index = [nth as u64 / (dims[1] * dims[2]), nth as u64 / dims[2] % dims[1], nth as u64 % dims[2]];
+                let to = kept.iter().fold(0, |at, dim| at * dims[*dim] + index[*dim]) as usize;
+                want[0][to] += val;
+                if *val > want[1][to] {
+                    (want[1][to], want[2][to]) = (*val, nth as f32);
+                }
             }
-        }
-        for shift in SHIFTS {
-            let found: Vec<Vec<f32>> = run(&loops, &[floats(&vals)], shift).iter().map(|bytes| read(bytes)).collect();
-            assert_eq!(found, want, "{over:?}");
+            for shift in SHIFTS {
+                let found: Vec<Vec<f32>> = run(&loops, &[floats(&vals)], shift).iter().map(|bytes| read(bytes)).collect();
+                assert_eq!(found, want, "{dims:?} {over:?} {}", loops.parts[0].fold.as_ref().map_or(0, |fold| fold.joined.len()));
+            }
         }
     }
 }
@@ -800,14 +816,23 @@ fn loops_that_make_no_sense_are_refused() {
 
     // A fold starts from what is known before it, and is over when its results are stored.
     let zero = Node::Const(Ty::S32, 0);
-    let fold = |inits: Vec<usize>, next: Vec<usize>| Some(Fold { dims: vec![4], inits, next });
+    let fold = |inits: Vec<usize>, next: Vec<usize>| Some(Fold::alone(vec![4], inits, next));
     let sum = Node::Binary(Binary::Add, 1, 2);
     let each = load(0, Index::dim(1));
     assert!(!part(vec![zero.clone(), Node::Held(0), each.clone(), sum.clone()], fold(vec![0], vec![3]), 1));
     assert!(part(vec![each.clone(), Node::Held(0), each.clone(), sum.clone()], fold(vec![0], vec![3]), 1));
     assert!(part(vec![zero.clone(), Node::Held(0), each.clone(), sum.clone()], fold(vec![0, 1], vec![3, 3]), 1));
-    assert!(part(vec![zero.clone(), Node::Held(0), each.clone(), sum], fold(vec![0], vec![4]), 1));
-    assert!(part(vec![zero, Node::Held(0), each], fold(vec![0], vec![1]), 2));
+    assert!(part(vec![zero.clone(), Node::Held(0), each.clone(), sum.clone()], fold(vec![0], vec![4]), 1));
+    assert!(part(vec![zero.clone(), Node::Held(0), each.clone()], fold(vec![0], vec![1]), 2));
+
+    // Only the joining of two threads' shares takes another's, and it takes nothing that only one of them finds.
+    let joined = |joined: usize| Some(Fold { joined: vec![joined], ..Fold::alone(vec![4], vec![0], vec![3]) });
+    let shares = |join: Node| vec![zero.clone(), Node::Held(0), each.clone(), sum.clone(), Node::Beside(0), join];
+    assert!(!part(shares(Node::Binary(Binary::Add, 1, 4)), joined(5), 1));
+    assert!(part(shares(Node::Binary(Binary::Add, 2, 4)), joined(5), 1));
+    let beside_in_next = vec![zero.clone(), Node::Held(0), Node::Beside(0), Node::Binary(Binary::Add, 1, 2)];
+    assert!(part(beside_in_next, fold(vec![0], vec![3]), 1));
+    assert!(part(shares(Node::Convert(Ty::S64, 4)), joined(5), 1));
 }
 
 // --- sorting ------------------------------------------------------------------------------------
