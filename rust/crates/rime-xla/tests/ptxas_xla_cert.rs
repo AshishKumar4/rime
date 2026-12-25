@@ -40,8 +40,8 @@ use rime_xla::stage4_recurrence::{
 use rime_xla::stage4_rows::{
     COMPOSITE_BLOCK_QUANTIZE, COMPOSITE_CHUNKED_PREFIX_SCAN, COMPOSITE_GATHER_ROW,
     COMPOSITE_MHC_COLLAPSED_NORM, COMPOSITE_MHC_STREAM_MIX, COMPOSITE_MIXED_SOURCES,
-    COMPOSITE_ROUTER, COMPOSITE_ROW_CHAIN, COMPOSITE_ROW_NORM_BWD, COMPOSITE_ROW_NORM_FWD,
-    COMPOSITE_SINKHORN, COMPOSITE_SWIGLU, COMPOSITE_TOP_K_MASK,
+    COMPOSITE_ROUTER, COMPOSITE_ROW_CHAIN, COMPOSITE_ROW_MAP, COMPOSITE_ROW_NORM_BWD,
+    COMPOSITE_ROW_NORM_FWD, COMPOSITE_SINKHORN, COMPOSITE_SWIGLU, COMPOSITE_TOP_K_MASK,
 };
 use rime_xla::wire::{
     ArchSuffix, AttrValue, CompileKernelRequest, CompileKernelResponse, CompiledKernelPayload,
@@ -1204,6 +1204,206 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 Res(1),
                 ScalarU32(64),
                 ScalarU32(1024),
+            ],
+        },
+        CertCase {
+            label: "row_map_parted_rowsums_b300",
+            composite: COMPOSITE_ROW_MAP,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[64, 512]),
+                tensor(Dtype::Bf16, &[64, 512]),
+                tensor(Dtype::F32, &[64]),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[64, 512]),
+                tensor(Dtype::F32, &[64, 1]),
+            ],
+            attrs: vec![
+                (
+                    "program".into(),
+                    AttrValue::Str({
+                        use rime_ptx::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index, Unary};
+                        let mut b = Builder::new(0);
+                        let g = b.side(HookDtype::Bf16, Index { group: false, row: Axis::EACH, col: Axis::Part { at: 0, count: 2 } }).unwrap();
+                        let u = b.side(HookDtype::Bf16, Index { group: false, row: Axis::EACH, col: Axis::Part { at: 1, count: 2 } }).unwrap();
+                        let scale = b.side(HookDtype::F32, Index::ROW).unwrap();
+                        let sg = b.unary(Unary::Sigmoid, g).unwrap();
+                        let silu = b.binary(Binary::Mul, g, sg).unwrap();
+                        let prod = b.binary(Binary::Mul, silu, u).unwrap();
+                        let out0 = b.binary(Binary::Mul, prod, scale).unwrap();
+                        let out1 = b.binary(Binary::Add, g, u).unwrap();
+                        b.output(out0, HookDtype::Bf16).unwrap();
+                        b.output(out1, HookDtype::Bf16).unwrap();
+                        b.output(prod, HookDtype::F32).unwrap();
+                        b.finish().unwrap().canonical()
+                    }),
+                ),
+                ("outputs".into(), AttrValue::Str("parted:2,rowsums:1".into())),
+                ("uses_pdl".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_pdl: true,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Res(0),
+                Res(1),
+                ScalarU32(64),
+                ScalarU32(256),
+            ],
+        },
+        CertCase {
+            label: "mhc_collapsed_mixed_epilogue_b300",
+            composite: COMPOSITE_MHC_COLLAPSED_NORM,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[32, 4 * 512]),
+                tensor(Dtype::F32, &[32, 4]),
+                tensor(Dtype::F32, &[512]),
+                tensor(Dtype::F32, &[32, 512]),
+            ],
+            results: vec![
+                tensor(Dtype::F32, &[32, 512]),
+                tensor(Dtype::Bf16, &[32, 512]),
+                tensor(Dtype::F32, &[32]),
+            ],
+            attrs: vec![
+                ("streams".into(), AttrValue::I64(4)),
+                ("backward".into(), AttrValue::Bool(false)),
+                ("has_weight".into(), AttrValue::Bool(true)),
+                ("out_dtype".into(), AttrValue::Str("f32".into())),
+                (
+                    "epilogue_hook".into(),
+                    AttrValue::Str({
+                        use rime_ptx::codegen::hooks::{Binary, Builder, Dtype as HookDtype, Index};
+                        let mut b = Builder::new(1);
+                        let x = b.lane(0).unwrap();
+                        let s = b.side(HookDtype::F32, Index::ELEMENT).unwrap();
+                        let y = b.binary(Binary::Add, x, s).unwrap();
+                        b.output(y, HookDtype::F32).unwrap();
+                        b.finish().unwrap().canonical()
+                    }),
+                ),
+                ("eps".into(), AttrValue::F64(1e-6)),
+                ("uses_pdl".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_pdl: true,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Res(0),
+                Res(1),
+                Res(2),
+                ScalarU32(32),
+                ScalarU32(512),
+                ScalarF32Bits(1e-6_f32.to_bits()),
+            ],
+        },
+        CertCase {
+            label: "block_quant_decoded_group4_b300",
+            composite: COMPOSITE_BLOCK_QUANTIZE,
+            target: b300,
+            operands: vec![tensor(Dtype::Bf16, &[64, 512])],
+            results: vec![
+                tensor(Dtype::F8E4M3Fn, &[64, 512]),
+                tensor(Dtype::U8, &[64, 16]),
+            ],
+            attrs: vec![
+                ("format".into(), AttrValue::Str("mxfp8".into())),
+                ("scale_group_blocks".into(), AttrValue::I64(4)),
+                ("uses_pdl".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_pdl: true,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Res(0),
+                Res(1),
+                ScalarU32(64),
+                ScalarU32(512),
+            ],
+        },
+        CertCase {
+            label: "mixed_sources_table_folded_bwd_b300",
+            composite: COMPOSITE_MIXED_SOURCES,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[32, 3 * 512]),
+                tensor(Dtype::F32, &[4, 8]),
+                tensor(Dtype::F32, &[8, 512]),
+                tensor(Dtype::F32, &[4]),
+                tensor(Dtype::F32, &[8, 4 * 512]),
+                tensor(Dtype::F32, &[8, 4]),
+                tensor(Dtype::F32, &[4]),
+                tensor(Dtype::Bf16, &[32, 512]),
+                tensor(Dtype::Bf16, &[32, 512]),
+                tensor(Dtype::Bf16, &[32, 512]),
+                tensor(Dtype::Bf16, &[32, 512]),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[32, 3 * 512]),
+                tensor(Dtype::F32, &[4, 8, 512]),
+                tensor(Dtype::F32, &[32, 4]),
+                tensor(Dtype::F32, &[4, 8, 4 * 512]),
+                tensor(Dtype::F32, &[32, 4]),
+                tensor(Dtype::Bf16, &[32, 512]),
+                tensor(Dtype::Bf16, &[32, 512]),
+                tensor(Dtype::F32, &[32, 8]),
+            ],
+            attrs: vec![
+                ("kind".into(), AttrValue::Str("anchored".into())),
+                ("sources".into(), AttrValue::I64(4)),
+                ("scaled".into(), AttrValue::Bool(true)),
+                ("backward".into(), AttrValue::Bool(true)),
+                ("table_rows".into(), AttrValue::I64(8)),
+                ("want_dweights".into(), AttrValue::Bool(true)),
+                ("has_known".into(), AttrValue::Bool(true)),
+                ("has_valid".into(), AttrValue::Bool(true)),
+                ("shifted".into(), AttrValue::Bool(true)),
+                ("last_partial".into(), AttrValue::Bool(true)),
+                ("emit_stream".into(), AttrValue::Bool(true)),
+                ("eps".into(), AttrValue::F64(1e-6)),
+                ("uses_pdl".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+            expect_tma: 0,
+            expect_pdl: true,
+            expect_aliases: Vec::new(),
+            expect_bindings: vec![
+                Operand(0),
+                Operand(1),
+                Operand(2),
+                Operand(3),
+                Operand(4),
+                Operand(5),
+                Operand(6),
+                Operand(7),
+                Operand(8),
+                Operand(9),
+                Operand(10),
+                Res(0),
+                Res(1),
+                Res(2),
+                Res(3),
+                Res(4),
+                Res(5),
+                Res(6),
+                Res(7),
+                ScalarU32(32),
+                ScalarU32(512),
+                ScalarU32(4),
+                ScalarF32Bits(1e-6_f32.to_bits()),
             ],
         },
         // 18-21. Stage 4 FlashDecoding (contiguous MLA, paged+sinks+softcap, merge, direct TC +

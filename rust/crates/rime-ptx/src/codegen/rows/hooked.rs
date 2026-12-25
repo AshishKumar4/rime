@@ -23,6 +23,8 @@ pub(crate) enum RowHookRole {
     Cotangent,
     /// Pre-collapse formed-input prologue (`p_hook_a*`, `%hka*`).
     Formed,
+    /// Post-norm forward/backward epilogue (`p_hook_b*`, `%hkb*`).
+    Epilogue,
 }
 
 impl RowHookRole {
@@ -30,6 +32,7 @@ impl RowHookRole {
         match self {
             Self::Cotangent => ("p_hook_s", "%hks"),
             Self::Formed => ("p_hook_a", "%hka"),
+            Self::Epilogue => ("p_hook_b", "%hkb"),
         }
     }
 }
@@ -134,7 +137,8 @@ impl CollapsedHookOut {
     }
 }
 
-/// Optional `formed` stream prologue and `cotangent` consumer hook attached to `MhcCollapsedNormSpec`.
+/// Optional `formed` stream prologue, `cotangent` consumer hook, and post-norm `epilogue` hook
+/// attached to `MhcCollapsedNormSpec`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CollapsedHooks<'a> {
     /// Formed-input prologue at `(row, col)` over `[R, C]`: `lanes == 0`, `outputs.len() == streams`.
@@ -143,6 +147,9 @@ pub struct CollapsedHooks<'a> {
     /// Backward-only cotangent consumer hook at `(row, col)` over `[R, C]`: `lanes == streams`.
     /// Replaces `p_dstreams`; `outs` partitions `program.outputs()` 1-to-1.
     pub cotangent: Option<(&'a Program, &'a [CollapsedHookOut])>,
+    /// Forward activation epilogue (`1`-lane `y_pre -> y`) or backward epilogue derivative
+    /// (`1`-lane `y_pre -> f'(y_pre)` multiplied into `dy`).
+    pub epilogue: Option<&'a Program>,
 }
 
 /// Mutable kernel ABI tables extended by `declare_*` helpers.
@@ -208,6 +215,14 @@ pub(crate) fn validate_collapsed_hooks(
             offset += count;
         }
         if offset != cotangent.outputs().len() {
+            return Err(RowSpecError::InvalidChainConfig);
+        }
+    }
+    if let Some(ep) = hooks.epilogue {
+        validate_row_program(ep, 1, facts)?;
+        if ep.outputs().len() != 1
+            || ep.outputs()[0].dtype.kind() != crate::codegen::hooks::Kind::F32
+        {
             return Err(RowSpecError::InvalidChainConfig);
         }
     }
@@ -506,7 +521,17 @@ pub(crate) fn hooks_symbol_tag(
     cotangent: Option<&Program>,
     outs: &[CollapsedHookOut],
 ) -> String {
-    if formed.is_none() && cotangent.is_none() {
+    hooks_symbol_tag_with_epilogue(formed, cotangent, None, outs)
+}
+
+/// Canonical digest tag for kernel symbol uniqueness including an optional post-norm epilogue hook.
+pub(crate) fn hooks_symbol_tag_with_epilogue(
+    formed: Option<&Program>,
+    cotangent: Option<&Program>,
+    epilogue: Option<&Program>,
+    outs: &[CollapsedHookOut],
+) -> String {
+    if formed.is_none() && cotangent.is_none() && epilogue.is_none() {
         return String::new();
     }
     let mut text = String::new();
@@ -523,6 +548,10 @@ pub(crate) fn hooks_symbol_tag(
             text.push(':');
             text.push_str(o.dtype().tag());
         }
+    }
+    if let Some(e) = epilogue {
+        text.push_str("|e:");
+        text.push_str(&e.canonical());
     }
     format!("_hk{}", &blake3::hash(text.as_bytes()).to_hex()[..12])
 }
@@ -755,7 +784,7 @@ mod tests {
             };
             let fwd_k = emit_mhc_collapsed_norm_ptx_hooked(
                 fwd_spec,
-                CollapsedHooks { formed: Some(&formed), cotangent: None },
+                CollapsedHooks { formed: Some(&formed), cotangent: None, epilogue: None },
                 facts,
             )
             .unwrap();
@@ -806,7 +835,7 @@ mod tests {
         };
         let bwd_k = emit_mhc_collapsed_norm_ptx_hooked(
             bwd_spec,
-            CollapsedHooks { formed: Some(&formed), cotangent: Some((&cot, &outs)) },
+            CollapsedHooks { formed: Some(&formed), cotangent: Some((&cot, &outs)), epilogue: None },
             facts,
         )
         .unwrap();
@@ -1006,7 +1035,7 @@ mod tests {
         };
         let fwd_k = emit_mhc_collapsed_norm_ptx_hooked(
             spec,
-            CollapsedHooks { formed: Some(&formed), cotangent: None },
+            CollapsedHooks { formed: Some(&formed), cotangent: None, epilogue: None },
             facts,
         )
         .unwrap();
@@ -1154,7 +1183,7 @@ mod tests {
         };
         let fwd_k = emit_mhc_collapsed_norm_ptx_hooked(
             base_spec,
-            CollapsedHooks { formed: Some(&formed), cotangent: None },
+            CollapsedHooks { formed: Some(&formed), cotangent: None, epilogue: None },
             facts,
         )
         .unwrap();
@@ -1187,7 +1216,7 @@ mod tests {
         let bwd_spec = MhcCollapsedNormSpec { backward: true, ..base_spec };
         let bwd_k = emit_mhc_collapsed_norm_ptx_hooked(
             bwd_spec,
-            CollapsedHooks { formed: Some(&formed), cotangent: None },
+            CollapsedHooks { formed: Some(&formed), cotangent: None, epilogue: None },
             facts,
         )
         .unwrap();
@@ -1226,7 +1255,7 @@ mod tests {
         assert!(
             emit_mhc_collapsed_norm_ptx_hooked(
                 MhcCollapsedNormSpec { target_sm: TargetSm::Sm80, ..base_spec },
-                CollapsedHooks { formed: Some(&formed), cotangent: None },
+                CollapsedHooks { formed: Some(&formed), cotangent: None, epilogue: None },
                 sm80_facts,
             )
             .is_err()
