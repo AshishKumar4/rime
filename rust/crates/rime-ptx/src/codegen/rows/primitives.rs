@@ -7,7 +7,7 @@
 use rime_facts::TargetSm;
 
 use crate::codegen::abi::FormalKernelAbi;
-use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::certify::{EmitError, certify_kernel_turning};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxRegDecl};
 use crate::codegen::legalize::{
@@ -871,6 +871,29 @@ pub fn finalize_planned_row_kernel(
     reg_decls: Vec<PtxRegDecl>,
     body: Vec<String>,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    finalize_planned_row_kernel_turning(
+        emitter,
+        facts,
+        planned,
+        kernel_name,
+        extern_shared_sym,
+        reg_decls,
+        body,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_planned_row_kernel_turning(
+    emitter: Emitter,
+    facts: NvidiaTargetFacts,
+    planned: PlannedRowKernel,
+    kernel_name: String,
+    extern_shared_sym: Option<String>,
+    reg_decls: Vec<PtxRegDecl>,
+    body: Vec<String>,
+    turns: u64,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     if facts.target_sm != planned.target_sm {
         return Err(RowSpecError::Legalize(IsaLegalityError::CatalogFactUnavailable).into());
     }
@@ -887,5 +910,5 @@ pub fn finalize_planned_row_kernel(
         reg_decls,
         body: body.into(),
     };
-    certify_kernel(emitter, facts, planned.isa_plan, 0, kernel, planned.formal_abi)
+    certify_kernel_turning(emitter, facts, planned.isa_plan, 0, kernel, planned.formal_abi, turns)
 }

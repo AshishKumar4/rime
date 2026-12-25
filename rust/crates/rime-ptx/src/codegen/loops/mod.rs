@@ -674,8 +674,9 @@ fn check(loops: &Loops) -> Result<(), LoopsError> {
 }
 
 /// Loops that run one after another in one block of threads, each phase once all before it is done: what an earlier
-/// phase stores, a later one may load (`bound`). A chain of small loops, each of which needs all of the one before it,
-/// as an expert router's counts and their sums are, is then one launch where it would be one each.
+/// phase stores, a later one may load (`bound`), or update in place, which it then stores in that memory. A chain of
+/// small loops, each of which needs all of the one before it, as an expert router's counts and their sums are, is then
+/// one launch where it would be one each; and so is a copy and the update of it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Phases {
     pub phases: Vec<Loops>,
@@ -685,23 +686,53 @@ pub struct Phases {
 }
 
 impl Phases {
-    /// What the kernel is given, and what it stores, each in the order of the phases and theirs.
+    /// What the kernel is given, and what it stores, each in the order of the phases and theirs. An output that updates
+    /// in place what a phase before it stored is in that one's memory, and none of its own.
     pub fn buffers(&self) -> [Vec<Buffer>; 2] {
         let given = self.phases.iter().zip(&self.bound).flat_map(|(loops, bound)| {
             loops.inputs.iter().zip(bound).filter(|(_, bound)| bound.is_none()).map(|(input, _)| *input)
         });
-        [given.collect(), self.phases.iter().flat_map(|loops| loops.outputs.iter().copied()).collect()]
+        let stored = self.owned().into_iter().map(|(phase, output)| self.phases[phase].outputs[output]);
+        [given.collect(), stored.collect()]
     }
 
-    /// Each output that a phase stores in the memory of an input it updates, by their places among the kernel's
-    /// [`buffers`](Self::buffers). What a phase updates is given to the kernel, and stored by no phase before it.
+    /// The phase, and its own place, of each output that has memory of its own, in the order of the kernel's.
+    fn owned(&self) -> Vec<(usize, usize)> {
+        let over = |phase: usize, output: usize| {
+            let (loops, bound) = (&self.phases[phase], &self.bound[phase]);
+            loops.in_place.iter().any(|(own, input)| *own == output && bound.get(*input).is_some_and(Option::is_some))
+        };
+        let outputs = self.phases.iter().enumerate().flat_map(|(phase, loops)| (0..loops.outputs.len()).map(move |output| (phase, output)));
+        outputs.filter(|(phase, output)| !over(*phase, *output)).collect()
+    }
+
+    /// Where each phase stores each of its outputs, by the kernel's place of that memory: its own, or that of what it
+    /// updates in place.
+    pub fn slots(&self) -> Vec<Vec<usize>> {
+        let owned = self.owned();
+        let mut slots: Vec<Vec<usize>> = Vec::with_capacity(self.phases.len());
+        for (phase, (loops, bound)) in self.phases.iter().zip(&self.bound).enumerate() {
+            let own = (0..loops.outputs.len()).map(|output| {
+                let over = loops.in_place.iter().find(|(own, _)| *own == output).and_then(|(_, input)| bound[*input]);
+                match over {
+                    Some((earlier, stored)) => slots[earlier][stored],
+                    None => owned.iter().position(|place| *place == (phase, output)).expect("memory of its own"),
+                }
+            });
+            slots.push(own.collect());
+        }
+        slots
+    }
+
+    /// Each output that a phase stores in the memory of an input it updates and the kernel is given, by their places
+    /// among the kernel's [`buffers`](Self::buffers).
     pub fn in_place(&self) -> Vec<(usize, usize)> {
-        let (mut stored, mut given, mut pairs) = (0, 0, Vec::new());
-        for (loops, bound) in self.phases.iter().zip(&self.bound) {
-            for (output, input) in &loops.in_place {
-                pairs.push((stored + output, given + bound[..*input].iter().filter(|bound| bound.is_none()).count()));
+        let slots = self.slots();
+        let (mut given, mut pairs) = (0, Vec::new());
+        for (phase, (loops, bound)) in self.phases.iter().zip(&self.bound).enumerate() {
+            for (output, input) in loops.in_place.iter().filter(|(_, input)| bound[*input].is_none()) {
+                pairs.push((slots[phase][*output], given + bound[..*input].iter().filter(|bound| bound.is_none()).count()));
             }
-            stored += loops.outputs.len();
             given += bound.iter().filter(|bound| bound.is_none()).count();
         }
         pairs
@@ -715,11 +746,9 @@ impl Phases {
         places.nth(given)
     }
 
-    /// The phase, and its own place, of the kernel's output `stored`.
+    /// The phase, and its own place, of the kernel's output `stored`, of the phase whose memory it is.
     pub fn stored(&self, stored: usize) -> Option<(usize, usize)> {
-        let mut places =
-            self.phases.iter().enumerate().flat_map(|(phase, loops)| (0..loops.outputs.len()).map(move |output| (phase, output)));
-        places.nth(stored)
+        self.owned().get(stored).copied()
     }
 }
 
@@ -758,8 +787,10 @@ pub fn emit_phases(phases: &Phases, target: TargetSm) -> Result<GeneratedKernel,
         if bound.len() != loops.inputs.len() {
             return malformed("each input of a phase is bound or not");
         }
-        if loops.in_place.iter().any(|(_, input)| bound[*input].is_some()) {
-            return malformed("a phase updates in place only what the kernel is given");
+        // What a phase updates of what one before it stored, no phase after it reads as it was.
+        let mut updated = loops.in_place.iter().filter_map(|(_, input)| bound[*input]);
+        if updated.any(|stored| phases.bound[nth + 1..].iter().flatten().any(|later| *later == Some(stored))) {
+            return malformed("no phase reads what one before it updated, as it was");
         }
         for (input, bound) in loops.inputs.iter().zip(bound) {
             let Some((phase, output)) = *bound else { continue };
