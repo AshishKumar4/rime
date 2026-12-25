@@ -3808,7 +3808,6 @@ mod tests {
     fn a_chunks_output_matches_float64_on_every_family() {
         let (heads, t, dk, dv) = (ROWS, 100usize, 32usize, 48usize);
         let c = CHUNK as usize;
-        let nc = t.div_ceil(c);
         let mut state = 0x6a09_e667u32;
         let mut draw = || {
             state ^= state << 13;
