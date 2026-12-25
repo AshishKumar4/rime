@@ -121,6 +121,15 @@ impl Gpu {
         Ok(bytes as u64)
     }
 
+    /// The bytes of the device's second-level cache, as its driver says.
+    pub fn l2_bytes(&self) -> Result<u64, RuntimeError> {
+        let mut bytes = 0;
+        let attribute = sys::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE;
+        // SAFETY: the driver writes one integer, of the device the context is of.
+        unsafe { sys::cuDeviceGetAttribute(&mut bytes, attribute, self.context.cu_device()) }.result()?;
+        Ok(u64::from(bytes.unsigned_abs()))
+    }
+
     /// The pool behind [`zeros`](Self::zeros) and [`from_host`](Self::from_host). It keeps what is
     /// freed; lower its release threshold to share the device with another allocator.
     pub fn pool(&self) -> &MemPool {

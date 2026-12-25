@@ -51,7 +51,7 @@ use crate::codegen::tma::{
 const UNKNOWN_TILE: u64 = 4;
 /// A parity bit repeats after 2 phases, so the third phase starts the second lap.
 const REPEATED_PHASES: u32 = 3;
-/// Tiles along one looped dimension in every audit: a few, and more than any ring has stages.
+/// Tiles along one looped dimension in every audit: a few, and more than most rings have stages.
 const SHORT_RUNS: [u64; 2] = [4, 16];
 /// Tiles one CTA takes in turn, so that a buffer kept for the next tile is used twice.
 const TILES_PER_CTA: u64 = 3;
@@ -1262,8 +1262,10 @@ impl Audit<'_> {
                 if self.coverage.pipelines.turned_over() {
                     break 'turn;
                 }
-                // The longest run is for loops whose tile is a guess, as it may be many times that.
-                if tiles == LONG_RUNS[1] && self.free[i].stated_tile().is_some() {
+                // The longest run is for loops whose tile is a guess, as it may be many times that, and for rings too deep
+                // for the runs before it to turn over (a stage refilled past them runs in none of those).
+                let deep = self.coverage.pipelines.may_outrun(LONG_RUNS[0]);
+                if tiles == LONG_RUNS[1] && self.free[i].stated_tile().is_some() && !deep {
                     continue;
                 }
                 self.run_windowed(i, tiles)?;
