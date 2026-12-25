@@ -38,7 +38,7 @@ use crate::codegen::ir::PtxKernel;
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::machine::{
     AffineScope, AxisSizeBound, BoxShape, Buffer, Coverage, Launch, Machine, MapGeometry, ParamValue, Program,
-    Rounds, Run, ScratchSizeBound, ScratchTarget, Tally, Watch, Words, verify_affine_scratch_coverage,
+    Rounds, Run, ScratchSizeBound, ScratchTarget, Tally, Watch, Words, only_reduces_into, verify_affine_scratch_coverage,
 };
 pub use crate::codegen::machine::EmittedWork;
 use crate::codegen::semantics::Swizzle;
@@ -855,6 +855,12 @@ fn scratch_size_bound(abi: &FormalKernelAbi, spec: &FormalScratchSpec) -> Scratc
     ScratchSizeBound { base_bytes, axes }
 }
 
+/// Whether scratch `target` is an accumulator of zeros: initialized before the launch, which only reduces into it
+/// (`only_reduces_into`).
+fn accumulates(program: &Program<'_>, launch: &Launch, abi: &FormalKernelAbi, target: ScratchTarget) -> bool {
+    abi.scratch_specs[target.scratch].needs_initialized && only_reduces_into(program, launch, target.buffer)
+}
+
 fn scratch_targets(abi: &FormalKernelAbi, scratch_base: usize, abi_wide: bool) -> Vec<ScratchTarget> {
     abi.scratch_specs
         .iter()
@@ -985,8 +991,9 @@ pub fn verify_launch_scratch_coverage(
         }
         Ok(())
     } else {
-        // Only what a scratch owes takes the affine proof (`Audit::planned`).
-        let targets: Vec<ScratchTarget> = targets.into_iter().filter(|target| target.must_cover).collect();
+        // An accumulator of zeros takes no affine proof (`Audit::planned`).
+        let targets: Vec<ScratchTarget> =
+            targets.into_iter().filter(|target| !accumulates(&program, &launch, abi, *target)).collect();
         if targets.is_empty() {
             return Ok(());
         }
@@ -1825,15 +1832,15 @@ impl Audit<'_> {
                 if fixed_axes.contains(&false) || fixed_params.contains(&false)
         );
         // A sweep along an axis runs a sampled launch's clusters again: its scratch's affine proof is the sampled one's.
-        // The proof shows what the sampled clusters cannot, that every byte a scratch owes (`must_cover`) is written;
-        // a scratch that starts initialized and owes none is checked as a result is, its bounds and its races with
-        // other clusters (adds commuting) on the clusters run.
+        // An initialized scratch the launch only reduces into (`only_reduces_into`: a split product's sums) is an
+        // accumulator of zeros, checked as such a result is, its bounds and its races with other clusters (reductions
+        // commuting) on the clusters run.
         let run_affine = (!every || has_open_abi) && swept.is_none();
         for target in scratch_targets(abi, scratch_base, true) {
             if target.must_cover && every {
                 owes.push((OwedTarget::Scratch(target.scratch), target.buffer));
             }
-            if run_affine && target.must_cover {
+            if run_affine && !accumulates(self.program, &launch, abi, target) {
                 affine_scratches.push(target);
             }
         }
@@ -2924,16 +2931,17 @@ mod tests {
         assert_eq!(starts("setp.gt.u32 %p1, %r1, 512;"), needs(16));
     }
 
-    /// A scratch of zeros that a launch's clusters add to (a split depth's sums) is checked as a result of zeros is, on the
-    /// clusters run, however open its launch: clusters adding to the same bytes do not race, and one reading bytes another
+    /// A scratch of zeros a launch's clusters only add to (a split depth's sums) is an accumulator, checked as a result of
+    /// zeros is however open its launch: clusters adding to the same bytes do not race. One cluster reading bytes another
     /// adds to does.
     #[test]
     fn clusters_adding_to_a_zeroed_scratch_do_not_race_and_one_reading_it_does() {
         let mut abi = row_of_floats(2);
-        abi.grid_rules[0] = GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: 128, mul: 1 };
         abi.scratch_specs = vec![FormalScratchSpec::fixed(16, 16, true, true)];
         abi.param_roles = vec![FormalParamRole::DeviceArg(0), FormalParamRole::Scratch(0), FormalParamRole::DeviceRet(0)];
         abi.scalar_rules = vec![ScalarParamRule::Any; 3];
+        let mut open = abi.clone();
+        open.grid_rules[0] = GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: 128, mul: 1 };
         let params = [("in", PtxType::U64), ("scratch", PtxType::U64), ("out", PtxType::U64)];
         let body = |scratch: &str| {
             format!(
@@ -2956,7 +2964,9 @@ mod tests {
             )
         };
         let added = body("red.global.add.f32 [%rd1], %f0;");
-        assert!(audit_of(TargetSm::Sm90a, &params, &abi, added).is_ok());
+        for abi in [&abi, &open] {
+            assert!(audit_of(TargetSm::Sm90a, &params, abi, added.clone()).is_ok());
+        }
         let read = body("@%p1 red.global.add.f32 [%rd1], %f0;\n @!%p1 ld.global.f32 %f1, [%rd1];");
         let raced = audit_of(TargetSm::Sm90a, &params, &abi, read).expect_err("a read of bytes another cluster adds to");
         assert!(raced.contains("cross-cluster data race"), "{raced}");

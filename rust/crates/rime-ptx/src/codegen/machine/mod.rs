@@ -36,7 +36,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 pub(crate) use affine::{
-    AffineScope, AxisSizeBound, ScratchSizeBound, ScratchTarget, verify_affine_scratch_coverage,
+    AffineScope, AxisSizeBound, ScratchSizeBound, ScratchTarget, only_reduces_into, verify_affine_scratch_coverage,
 };
 pub(crate) use followers::{Run, Watch};
 use followers::{Followers, Reach};
