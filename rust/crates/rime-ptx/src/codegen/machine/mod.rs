@@ -5901,7 +5901,8 @@ impl<'a> Machine<'a> {
             None => self.open_ticket(None),
         };
         self.ctas[c].warps[w].bulk_open = Some(ticket);
-        let access = self.ticket_access(ticket, Proxy::Async);
+        // The reads are the issuing lane's: they finish for it where it waits, and for others as they hear of that.
+        let access = self.ticket_access(ticket, Proxy::Async).by_lane(lane);
         let by = self.agent(c, w, lane, Proxy::Async);
         for (at, bytes) in shape.pieces(at) {
             self.shared_read(c, by, at, bytes, access)?;

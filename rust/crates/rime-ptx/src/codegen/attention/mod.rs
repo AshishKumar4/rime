@@ -6325,6 +6325,8 @@ mod tests {
                     (TargetSm::Sm103a, AttentionDirection::BackwardDkvDq) => (64, 64),
                     (_, _) => (64, 64),
                 };
+                // A Hopper backward of heads 256 wide holds one stage beside its tile of `dQ`'s words (`bwd::dq_tile`).
+                let stages = if matches!((sm, dir), (TargetSm::Sm90a, AttentionDirection::BackwardDkvDq)) { 1 } else { 2 };
                 let spec = AttentionCodegenSpec {
                     symbol: format!("rime_attn_bits_any_{sm:?}_{dir:?}"),
                     target_sm: sm,
@@ -6334,7 +6336,7 @@ mod tests {
                     block_kv,
                     head_dim: 256,
                     value_dim: 256,
-                    stages: 2,
+                    stages,
                     cluster_ctas: 1,
                     allow_nonportable_cluster: false,
                     uses_cta_group_2: false,
