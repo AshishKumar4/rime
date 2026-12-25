@@ -4935,7 +4935,7 @@ pub fn plan_grouped_tgmm_called(
         ],
         TgmmLoads::Transposed => [None, None],
     };
-    for (arg, (box_dims, map, pointer)) in operands.into_iter().zip([("tmap_a", "p_dy"), ("tmap_b", "p_x")]).enumerate() {
+    for (arg, (box_dims, (map, pointer))) in operands.into_iter().zip([("tmap_a", "p_dy"), ("tmap_b", "p_x")]).enumerate() {
         let arg = arg as u8;
         if let Some((outer, inner, swizzle)) = box_dims {
             params.push(PtxParam { name: map.into(), kind: PtxParamKind::TensorMap });
