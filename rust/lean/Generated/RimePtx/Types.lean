@@ -483,13 +483,14 @@ inductive codegen.attention.plan.AttentionScheduleKind where
 | QsaBackward : codegen.attention.plan.AttentionScheduleKind
 
 /-- [rime_ptx::codegen::legalize::IsaLegalityError]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 247:0-269:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 249:0-273:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.legalize.IsaLegalityError where
 | NotCudaTarget : codegen.legalize.IsaLegalityError
 | CatalogFactUnavailable : codegen.legalize.IsaLegalityError
 | RequiresArchAcceleratedTarget : codegen.legalize.IsaLegalityError
+| FamilyUnsupportedOnTarget : codegen.legalize.IsaLegalityError
 | UnsupportedDTypeForTarget : codegen.legalize.IsaLegalityError
 | TmaUnsupportedOnTarget : codegen.legalize.IsaLegalityError
 | CtaGroup2UnsupportedOnTarget : codegen.legalize.IsaLegalityError
@@ -588,7 +589,7 @@ structure codegen.attention.plan.AttentionPlanRequest where
   requested_splits : Std.U32
 
 /-- [rime_ptx::codegen::legalize::NvidiaIsaFamily]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 201:0-210:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 203:0-212:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.legalize.NvidiaIsaFamily where
@@ -660,7 +661,7 @@ structure codegen.attention.plan.PrefillResources where
   pv_k : Std.U32
 
 /-- [rime_ptx::codegen::legalize::RingTiming]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 58:0-67:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 60:0-69:1
     Visibility: public -/
 structure codegen.legalize.RingTiming where
   copy_latency_cycles : Std.U32
@@ -668,7 +669,7 @@ structure codegen.legalize.RingTiming where
   macs_per_cycle_16 : Std.U32
 
 /-- [rime_ptx::codegen::legalize::NvidiaTargetFacts]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 24:0-53:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 24:0-55:1
     Visibility: public -/
 structure codegen.legalize.NvidiaTargetFacts where
   target_sm : rime_facts.TargetSm
@@ -692,7 +693,7 @@ structure codegen.legalize.NvidiaTargetFacts where
   ring : Option codegen.legalize.RingTiming
 
 /-- [rime_ptx::codegen::legalize::RingStep]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 72:0-77:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 74:0-79:1
     Visibility: public -/
 structure codegen.legalize.RingStep where
   load_busy : Std.U32
@@ -883,7 +884,7 @@ structure codegen.ir.Tcgen05Shape where
   b_mn_major : Bool
 
 /-- [rime_ptx::codegen::legalize::IsaRequest]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 214:0-231:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 216:0-233:1
     Visibility: public -/
 structure codegen.legalize.IsaRequest where
   target_sm : rime_facts.TargetSm
@@ -904,7 +905,7 @@ structure codegen.legalize.IsaRequest where
   uses_pdl : Bool
 
 /-- [rime_ptx::codegen::legalize::LegalizedIsaPlan]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 235:0-243:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 237:0-245:1
     Visibility: public -/
 structure codegen.legalize.LegalizedIsaPlan where
   family : codegen.legalize.NvidiaIsaFamily
