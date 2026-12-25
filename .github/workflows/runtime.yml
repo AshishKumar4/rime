@@ -76,7 +76,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/jax"
           # Dew's JAX, which donates buffers on rime_cuda as it does on CUDA.
           "$RUNNER_TEMP/jax/bin/pip" install --quiet --extra-index-url https://pypi.dewml.dev/simple \
-            jax==0.12.2.post42 jaxlib==0.12.2.post36
+            -r tools/jax_pin.txt
           target=$(sh tools/rust_toolchain.sh cargo metadata --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
           export NVGPU_LEAN_GPU=b200
           . "$RUNNER_TEMP/nvgpu-lean/env.sh"

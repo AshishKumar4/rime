@@ -48,6 +48,7 @@ _SINGLE_FILE_MAP: tuple[tuple[str, str], ...] = (
 _RIME_TOOLS: tuple[str, ...] = (
     "aeneas_lean.sh",
     "build_rust.sh",
+    "jax_pin.txt",
     "kani.sh",
     "miri.sh",
     "rust_inputs.py",

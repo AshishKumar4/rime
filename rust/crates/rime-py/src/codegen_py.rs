@@ -4838,6 +4838,8 @@ fn codegen_plan_xla_composite<'py>(
 }
 
 pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("RECURRENCE_CHUNK", rime_ptx::codegen::recurrence::RECURRENCE_CHUNK)?;
+    m.add("CHUNK_TABLE_WORDS", rime_ptx::codegen::recurrence::CHUNK_TABLE_WORDS)?;
     m.add_function(wrap_pyfunction!(xla_composite_schema, m)?)?;
     m.add_function(wrap_pyfunction!(xla_composite_output_dims, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_xla_composite, m)?)?;

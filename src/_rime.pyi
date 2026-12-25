@@ -15,6 +15,8 @@ CPU_ABI_TARGET_NAME: str
 CUDA_MAX_GRID_X: int
 CUDA_MAX_GRID_Y: int
 CUDA_MAX_GRID_Z: int
+RECURRENCE_CHUNK: int
+CHUNK_TABLE_WORDS: int
 CANON_NODE_KINDS: dict[str, int]
 
 class CanonNodeKinds:
@@ -836,6 +838,9 @@ class CanonSession:
         self, roots: Sequence[int]
     ) -> tuple[list[bytes], dict[str, int]]: ...
 
+class HookRefused(ValueError):
+    """Raised when `HookBuilder` rejects a hook outside Rime's element-program contract."""
+
 class HookBuilder:
     """One element program (`rime_ptx::codegen::hooks`): each method returns the index of the value it makes,
     `finish` the program's canonical text, which a GEMM composite's `hook`/`prologue_a`/`prologue_b` carries."""
@@ -1066,6 +1071,10 @@ def facts_family_for(generation: str) -> str | None: ...
 def facts_catalog_targets() -> dict[str, TargetHandle]: ...
 def facts_catalog_skus() -> dict[tuple[str, str], TargetHandle]: ...
 def facts_target_by_sku(sku_id: str, isa: str) -> TargetHandle: ...
+def facts_sku_of(
+    identifier: str, generation: str | None = None, pinned_only: bool = False
+) -> str | None: ...
+def facts_has_pinned_facts(sku: str) -> bool: ...
 def facts_sku_bounds_summary(sku: str) -> SkuBoundsSummaryDict: ...
 def facts_sku_roofline_bound(
     sku: str,
