@@ -3991,7 +3991,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     // once scored and its values once multiplied. Barriers (`plan::ring_barrier_bytes` a stage), then 8 bytes a warp for
     // the spans' reach.
     let (local_dv, staged) = (if shares { 0 } else { part }, spec.surface.staged_key_bytes(spec.head_dim, spec.value_dim));
-    let values_ring = hopper_values_ring(NvidiaIsaFamily::HopperWgmmaTma, local_dv, staged);
+    let values_ring = hopper_values_ring(NvidiaIsaFamily::HopperWgmmaTma, local_dv, staged) && spec.stages == 2;
     let values_bars = spec.stages * 16;
     let slots_off = 8 + spec.stages * ring_barrier_bytes(NvidiaIsaFamily::HopperWgmmaTma, local_dv, staged);
     // A tile's scores multiply while the tile before multiplies its values, and its softmax runs while those values
@@ -4004,7 +4004,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     // products. Warpgroup `c` waits for its turn on barrier `c` of `turns`, past the spans' reach, and hands it on at the
     // next's; the last starts the first.
     let consumers = spec.block_q / 64;
-    let pingpong = overlapped && consumers > 1 && spec.value_warpgroups().is_none();
+    let pingpong = false && overlapped && consumers > 1 && spec.value_warpgroups().is_none();
     let turns = slots_off + 8 * threads_per_block / 32;
     let q_off = align_up(turns + if pingpong { 8 * consumers } else { 0 }, 1024);
     let kv_base = q_off + q_bytes;
