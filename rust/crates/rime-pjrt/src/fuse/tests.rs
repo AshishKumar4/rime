@@ -1626,7 +1626,8 @@ fn a_long_fold_of_few_rows_is_shared_by_all_the_threads_of_the_device() {
 }
 
 /// A norm of each head that the queries' heads and the keys' each scale by is folded in each of the two loops that ask
-/// for its elements of their own: the norms and the heads scaled by them are one launch.
+/// for its elements of their own: the norms and the heads scaled by them are one launch, also where the keys are written
+/// into a cache that the launch updates where it is.
 #[test]
 fn a_norm_of_each_head_is_folded_in_each_loop_that_asks_for_its_heads() {
     let mut maker = Maker::new(5);
@@ -1647,11 +1648,22 @@ fn a_norm_of_each_head_is_folded_in_each_loop_that_asks_for_its_heads() {
         maker.op(0, Op::Binary(Binary::Multiply), &[x, norms], (Element::F32, &[16, count, 128]))
     };
     let (queries, keys) = (heads(&mut maker, 0, 32), heads(&mut maker, 32, 8));
-    let program = maker.returns(&[queries, keys]);
-    let (compiled, found, want) = both_on(&program, &mut maker.random, DeviceTarget { sm_count: 148, ..B200 });
-    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
-    assert_eq!(compiled.steps.iter().filter(launched).count(), 1);
-    near(&found, &want, &compiled);
+    // So they are where the keys are written into a cache at a place, as a decoder's step writes its keys: the loop that
+    // updates the cache where it is reads none of it.
+    let cache = maker.param(Element::F32, &[64, 8, 128]);
+    let at = maker.param(Element::S32, &[]);
+    let zero = maker.splat(0, Element::S32, &[], 0);
+    let cached = maker.op(0, Op::DynamicUpdateSlice, &[cache, keys, at, zero, zero], (Element::F32, &[64, 8, 128]));
+    for results in [vec![queries, keys], vec![queries, cached]] {
+        let program = maker.returns(&results);
+        let (compiled, found, want) = both_on(&program, &mut maker.random, DeviceTarget { sm_count: 148, ..B200 });
+        let launches: Vec<&Step> = compiled.steps.iter().filter(|step| matches!(step.action, Action::Launch(_))).collect();
+        assert_eq!(launches.len(), 1, "{:#?}", compiled.steps);
+        // No copy of the cache is read beside it for what the update stores over.
+        let reads: BTreeSet<usize> = launches[0].reads.iter().copied().collect();
+        assert_eq!(reads.len(), launches[0].reads.len(), "{:#?}", launches[0]);
+        near(&found, &want, &compiled);
+    }
 }
 
 /// Small loops that each need all of the one before them, as a sum, what is left of each element less it, and the sum of

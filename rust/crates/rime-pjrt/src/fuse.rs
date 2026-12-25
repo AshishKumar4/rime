@@ -1508,8 +1508,11 @@ impl Pass<'_, '_> {
             let few = asks.len() - 1 + more + results.len() <= MOST_BUFFERS;
             // A thread that goes over a row by itself reads and writes it a column at a time, apart from its
             // neighbours', and what is updated in place is read before any of it is stored, which turns after a fold
-            // are not.
-            let later = then.is_empty() || (shared && updates.is_none() && after <= piece);
+            // are not: where the group reads none of it, as a cache that new rows are written into, it only stores it.
+            let reads_update = updates.is_some_and(|into| {
+                self.asked.get(&into).is_some_and(|asks| asks.iter().any(|(of, _, _)| *of == group))
+            });
+            let later = then.is_empty() || (shared && !reads_update && after <= piece);
             if count == 0 || count > piece || !few || !later {
                 return false;
             }
