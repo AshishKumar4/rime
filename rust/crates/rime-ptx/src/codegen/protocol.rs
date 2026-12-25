@@ -86,6 +86,8 @@ pub struct Audited {
     pub defects: Vec<Defect>,
     /// Where its buffers have to start.
     pub starts: BufferStarts,
+    /// The clusters it ran, what its time goes by: none where an earlier audit of the same kernel stands for it.
+    pub clusters: usize,
 }
 
 /// Runs `kernel` on launches of `abi`. The error is the first undefined or unsynchronized step.
@@ -111,6 +113,7 @@ pub fn audit_protocol(
         coverage: Coverage::new(&program, abi.smem_bytes),
         launches: 0,
         clusters: 0,
+        moved_clusters: Cell::new(0),
         seen: HashSet::new(),
         looks: Vec::new(),
         audited: Vec::new(),
@@ -118,7 +121,10 @@ pub fn audit_protocol(
         program: &program,
     };
     audit.looks = audit.looked_at();
-    let audited = audit.sweep().and_then(|defects| Ok(Audited { defects, starts: audit.starts()? }));
+    let audited = audit.sweep().and_then(|defects| {
+        let starts = audit.starts()?;
+        Ok(Audited { defects, starts, clusters: audit.clusters + audit.moved_clusters.get() })
+    });
     audited.map_err(|why| format!("kernel {}: {why}", kernel.name))
 }
 
@@ -1194,6 +1200,8 @@ struct Audit<'a> {
     launches: usize,
     /// Clusters in them that were to be run.
     clusters: usize,
+    /// Those run again at moved starts (`starts`).
+    moved_clusters: Cell<usize>,
     /// Launches tried so far.
     seen: HashSet<Tried>,
     /// For each buffer, whether the kernel does anything with its address but read and write there.
@@ -1600,7 +1608,7 @@ impl Audit<'_> {
         audit_dump::batch("alignment")?;
         let ran = Self::run((self.program, self.steals_tiles), moved, 0, &mut coverage);
         audit_dump::verdict(&ran)?;
-        ran?;
+        self.moved_clusters.set(self.moved_clusters.get() + ran?);
         let moves = coverage.moves.iter().map(|((buffer, _), moves)| (*buffer, moves.bytes));
         let needs = moves.filter(|(buffer, _)| !self.looks[*buffer]).chain(coverage.needs);
         let mut raised = false;
