@@ -78,9 +78,9 @@ structure wire.DeviceTarget where
   driver_ptx_minor : Std.U16
 
 /-- [rime_xla::wire::Dtype]
-    Source: 'crates/rime-xla/src/wire.rs', lines 89:0-102:1
+    Source: 'crates/rime-xla/src/wire.rs', lines 89:0-105:1
     Visibility: public -/
-@[rime_discriminant u8 [1,2,3,4,5,6,7,8,9,10,11,12]]
+@[rime_discriminant u8 [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]]
 inductive wire.Dtype where
 | Bf16 : wire.Dtype
 | F16 : wire.Dtype
@@ -94,5 +94,8 @@ inductive wire.Dtype where
 | U64 : wire.Dtype
 | Pred : wire.Dtype
 | U8 : wire.Dtype
+| S8 : wire.Dtype
+| F8E8M0Fnu : wire.Dtype
+| F4E2M1Fn : wire.Dtype
 
 end rime_xla

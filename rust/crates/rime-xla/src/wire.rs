@@ -99,6 +99,9 @@ pub enum Dtype {
     U64 = 10,
     Pred = 11,
     U8 = 12,
+    S8 = 13,
+    F8E8M0Fnu = 14,
+    F4E2M1Fn = 15,
 }
 
 impl Dtype {
@@ -116,6 +119,9 @@ impl Dtype {
             10 => Some(Self::U64),
             11 => Some(Self::Pred),
             12 => Some(Self::U8),
+            13 => Some(Self::S8),
+            14 => Some(Self::F8E8M0Fnu),
+            15 => Some(Self::F4E2M1Fn),
             _ => None,
         }
     }
@@ -126,7 +132,13 @@ impl Dtype {
 
     pub const fn byte_width(self) -> usize {
         match self {
-            Self::F8E4M3Fn | Self::F8E5M2 | Self::Pred | Self::U8 => 1,
+            Self::F8E4M3Fn
+            | Self::F8E5M2
+            | Self::Pred
+            | Self::U8
+            | Self::S8
+            | Self::F8E8M0Fnu
+            | Self::F4E2M1Fn => 1,
             Self::Bf16 | Self::F16 => 2,
             Self::F32 | Self::S32 | Self::U32 => 4,
             Self::F64 | Self::S64 | Self::U64 => 8,
@@ -148,6 +160,9 @@ impl Dtype {
             Self::U64 => "u64",
             Self::Pred => "pred",
             Self::U8 => "u8",
+            Self::S8 => "s8",
+            Self::F8E8M0Fnu => "f8e8m0fnu",
+            Self::F4E2M1Fn => "f4e2m1fn",
         }
     }
 
@@ -165,7 +180,10 @@ impl Dtype {
             "s64" | "i64" | "int64" => Some(Self::S64),
             "u64" | "uint64" => Some(Self::U64),
             "pred" | "bool" => Some(Self::Pred),
-            "u8" | "uint8" | "f8e8m0fnu" | "f8_e8m0fnu" | "float8_e8m0fnu" => Some(Self::U8),
+            "u8" | "uint8" => Some(Self::U8),
+            "s8" | "i8" | "int8" => Some(Self::S8),
+            "f8e8m0" | "f8e8m0fnu" | "f8_e8m0fnu" | "float8_e8m0fnu" => Some(Self::F8E8M0Fnu),
+            "f4e2m1" | "f4e2m1fn" | "f4_e2m1fn" | "float4_e2m1fn" => Some(Self::F4E2M1Fn),
             _ => None,
         }
     }
@@ -1756,6 +1774,44 @@ mod tests {
         let mut orphan_tma = resp;
         orphan_tma.launches[0].tma_descriptors[0].buffer_index = 7;
         assert!(orphan_tma.encode().is_err());
+
+        // Native S8, F8E8M0Fnu, and F4E2M1Fn tags roundtrip distinctly (never aliased to U8).
+        for (tag, expected, alias) in [
+            (13u8, Dtype::S8, "int8"),
+            (14u8, Dtype::F8E8M0Fnu, "float8_e8m0fnu"),
+            (15u8, Dtype::F4E2M1Fn, "float4_e2m1fn"),
+        ] {
+            assert_eq!(Dtype::from_u8_opt(tag), Some(expected));
+            assert_eq!(Dtype::from_tag(expected.wire_tag()), Some(expected));
+            assert_eq!(Dtype::from_tag(alias), Some(expected));
+            assert_eq!(expected.byte_width(), 1);
+        }
+        assert_eq!(Dtype::from_u8_opt(16), None);
+        let native_req = RegionPlanRequest {
+            composite_name: "rime.gemm".into(),
+            composite_version: 1,
+            target: DeviceTarget {
+                sm_major: 10,
+                sm_minor: 3,
+                arch_suffix: ArchSuffix::Accelerated,
+                sm_count: 160,
+                clock_mhz: 2032,
+                smem_per_block_optin: 232_448,
+                l2_bytes: 132_120_576,
+                driver_ptx_major: 8,
+                driver_ptx_minor: 8,
+            },
+            operands: vec![
+                TensorDesc { dtype: Dtype::F4E2M1Fn, dims: vec![128, 256], minor_to_major: vec![1, 0] },
+                TensorDesc { dtype: Dtype::F8E8M0Fnu, dims: vec![128, 8], minor_to_major: vec![1, 0] },
+                TensorDesc { dtype: Dtype::S8, dims: vec![1, 64, 4, 128], minor_to_major: vec![3, 2, 1, 0] },
+            ],
+            results: vec![TensorDesc { dtype: Dtype::Bf16, dims: vec![128, 128], minor_to_major: vec![1, 0] }],
+            attrs: Vec::new(),
+            has_inplace_accumulator: false,
+        };
+        let enc_native = native_req.encode().expect("native dtypes encode");
+        assert_eq!(RegionPlanRequest::decode(&enc_native).expect("native dtypes decode"), native_req);
     }
 }
 

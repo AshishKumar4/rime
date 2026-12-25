@@ -308,7 +308,8 @@ fn plan_block_quantize_single_inner(
             },
             same_dtype_as_arg: None,
         };
-        let scale_mask = if is_fp4 { f8_mask | u8_mask } else { u8_mask };
+        let e8m0_u8_mask = dtype_bit(BufferDType::F8E8M0Fnu) | u8_mask;
+        let scale_mask = if is_fp4 { f8_mask | u8_mask } else { e8m0_u8_mask };
         let scale_spec = if spec.tiled_scales {
             let (sa_dim, sa_div, sb_dim, sb_div) = if spec.transpose {
                 (col_dim, (parts * 128) as u16, row_dim, (4 * block_sz) as u16)
@@ -456,6 +457,7 @@ fn plan_block_quantize_dual_inner(
 ) -> Result<PlannedRowKernel, RowSpecError> {
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let u8_mask = dtype_bit(BufferDType::U8);
+    let e8m0_u8_mask = dtype_bit(BufferDType::F8E8M0Fnu) | u8_mask;
     let f8_mask = dtype_bit(BufferDType::F8E4M3Fn);
     let s32_mask = dtype_bit(BufferDType::S32);
     let d_any = DimConstraint::AnyPos;
@@ -473,13 +475,13 @@ fn plan_block_quantize_dual_inner(
         let eq_a = DimConstraint::EqArgDim { arg: 0, dim: across_dim };
         if tiled {
             if spec.batched {
-                FormalBufferSpec { dtype_mask: u8_mask, rank: Some(4), dims: [eq_b, DimConstraint::DivArgDim { arg: 0, dim: across_dim, div: 128 }, DimConstraint::DivArgDim { arg: 0, dim: along_dim, div: 128 }, DimConstraint::Fixed(512), DimConstraint::AnyPos], same_dtype_as_arg: None }
+                FormalBufferSpec { dtype_mask: e8m0_u8_mask, rank: Some(4), dims: [eq_b, DimConstraint::DivArgDim { arg: 0, dim: across_dim, div: 128 }, DimConstraint::DivArgDim { arg: 0, dim: along_dim, div: 128 }, DimConstraint::Fixed(512), DimConstraint::AnyPos], same_dtype_as_arg: None }
             } else {
-                FormalBufferSpec { dtype_mask: u8_mask, rank: Some(4), dims: [DimConstraint::DivArgDim { arg: 0, dim: across_dim, div: 128 }, DimConstraint::DivArgDim { arg: 0, dim: along_dim, div: 128 }, DimConstraint::Fixed(32), DimConstraint::Fixed(16), DimConstraint::AnyPos], same_dtype_as_arg: None }
+                FormalBufferSpec { dtype_mask: e8m0_u8_mask, rank: Some(4), dims: [DimConstraint::DivArgDim { arg: 0, dim: across_dim, div: 128 }, DimConstraint::DivArgDim { arg: 0, dim: along_dim, div: 128 }, DimConstraint::Fixed(32), DimConstraint::Fixed(16), DimConstraint::AnyPos], same_dtype_as_arg: None }
             }
         } else {
             FormalBufferSpec {
-                dtype_mask: u8_mask,
+                dtype_mask: e8m0_u8_mask,
                 rank: Some(if spec.batched { 3 } else { 2 }),
                 dims: if spec.batched {
                     [eq_b, eq_a, DimConstraint::DivArgDim { arg: 0, dim: along_dim, div: 32 }, d_any, d_any]
