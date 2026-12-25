@@ -188,19 +188,20 @@ fn open() -> bool {
 }
 
 impl Open {
-    /// Records the audit's result: its defects, or why it failed; whether the records before it are a replayable
+    /// Records the audit's result: its defects and the loop turns it took at once (`alike_turns`), or why it failed; whether the records before it are a replayable
     /// audit (`replayed`: it ran launches) or `audit_once` found it audited already; and its time, `elapsed` less
     /// what this dump's records took.
-    pub(crate) fn result(&self, audited: Result<&[Defect], &str>, elapsed: Duration) -> Result<(), String> {
+    pub(crate) fn result(&self, audited: Result<(&[Defect], u64), &str>, elapsed: Duration) -> Result<(), String> {
         let replayed = TARGET.with(|t| t.borrow().as_ref().is_some_and(|(_, ran)| *ran));
         let us = elapsed.saturating_sub(OVERHEAD.with(Cell::get)).as_micros();
         let line = match audited {
-            Ok(defects) => {
+            Ok((defects, alike_turns)) => {
                 let ds: Vec<String> = defects
                     .iter()
                     .map(|d| format!("{{\"rule\":{},\"what\":{}}}", string(&format!("{:?}", d.rule)), string(&d.what)))
                     .collect();
-                format!("{{\"result\":{{\"defects\":[{}]}},\"replayed\":{replayed},\"micros\":{us}}}\n", ds.join(","))
+                let defects = ds.join(",");
+                format!("{{\"result\":{{\"defects\":[{defects}]}},\"alike_turns\":{alike_turns},\"replayed\":{replayed},\"micros\":{us}}}\n")
             }
             Err(why) => format!("{{\"result\":{{\"error\":{}}},\"replayed\":{replayed},\"micros\":{us}}}\n", string(why)),
         };

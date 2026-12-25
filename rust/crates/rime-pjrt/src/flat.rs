@@ -21,6 +21,7 @@ pub(crate) fn flat(program: &Program) -> Result<Program, Error> {
         replicas: program.replicas,
         partitions: program.partitions,
         origins: BTreeMap::new(),
+        links: program.links.clone(),
     };
     let mut writer = Writer { from: program, to: &mut to, names: HashMap::new(), within: false, bodies: Vec::new() };
     // The function comes first, and its body once it is written.

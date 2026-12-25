@@ -419,6 +419,10 @@ pub(crate) fn emit_load_in(body: &mut Vec<String>, space: &str, dtype: Dtype, ad
             body.push(format!("ld.{space}.u8 {INDEX}3, [{address}];"));
             emit_e5m2_byte(body, &format!("{INDEX}3"), dst);
         }
+        Dtype::F8E8M0 => {
+            body.push(format!("ld.{space}.u8 {INDEX}3, [{address}];"));
+            emit_e8m0_byte(body, &format!("{INDEX}3"), dst);
+        }
         Dtype::Pred => {
             body.push(format!("ld.{space}.u8 {INDEX}3, [{address}];"));
             body.push(format!("setp.ne.u32 {dst}, {INDEX}3, 0;"));
@@ -474,7 +478,9 @@ pub(crate) fn emit_store(body: &mut Vec<String>, value: &str, dtype: Dtype, addr
             body.push(format!("and.b32 {INDEX}3, {PAIR}0, 255;"));
             body.push(format!("st.global.u8 [{address}], {INDEX}3;"));
         }
-        Dtype::U8 | Dtype::U32 => defect(body, "an unsigned hook output cannot be stored"),
+        Dtype::F8E8M0 | Dtype::U8 | Dtype::U32 => {
+            defect(body, "an unsigned or e8m0 hook output cannot be stored");
+        }
     }
 }
 
@@ -509,11 +515,23 @@ fn emit_e5m2_byte(body: &mut Vec<String>, byte: &str, dst: &str) {
     body.push(format!("cvt.f32.f16 {dst}, {HALF}0;"));
 }
 
+/// Decodes one OCP UE8M0 scale byte in `byte` (`0..=255`) to exact FP32 in `dst`:
+/// `0x00 -> 2^-127` (`0x00400000`), `1..=254 -> 2^(e-127)`, `0xFF -> quiet NaN` (`0x7FC00000`).
+fn emit_e8m0_byte(body: &mut Vec<String>, byte: &str, dst: &str) {
+    let bits = format!("{INDEX}4");
+    body.push(format!("setp.eq.u32 {SCRATCH_PREDICATE}1, {byte}, 0;"));
+    body.push(format!("shl.b32 {bits}, {byte}, 23;"));
+    body.push(format!("selp.u32 {bits}, 0x00400000, {bits}, {SCRATCH_PREDICATE}1;"));
+    body.push(format!("setp.eq.u32 {SCRATCH_PREDICATE}1, {byte}, 255;"));
+    body.push(format!("selp.u32 {bits}, 0x7FC00000, {bits}, {SCRATCH_PREDICATE}1;"));
+    body.push(format!("mov.b32 {dst}, {bits};"));
+}
+
 /// `dst`, `a` rounded to nearest even in `dtype` (an FP8 type's largest where it is past it), read back.
 pub(crate) fn emit_round(body: &mut Vec<String>, dtype: Dtype, a: &str, dst: &str) {
     match dtype {
-        // A mask's or an unsigned type, which no rounding takes (`Builder::round`).
-        Dtype::F32 | Dtype::Pred | Dtype::U8 | Dtype::U32 => {
+        // A mask's, e8m0, or unsigned type, which no rounding takes (`Builder::round`).
+        Dtype::F32 | Dtype::F8E8M0 | Dtype::Pred | Dtype::U8 | Dtype::U32 => {
             body.push(format!("mov.f32 {dst}, {a};"));
         }
         Dtype::Bf16 => {
@@ -1005,5 +1023,26 @@ mod tests {
         let program = b.finish().unwrap();
         let got = run(&program, 1, 4, &[5.0e9, 3.7, -1.5, f32::NAN], Vec::new(), false);
         assert_eq!(got, [4_294_967_296.0, 4.0, 2.0, 3.0]);
+
+        // Native F8E8M0 side decode: 0x00 -> 2^-127, 0x7F -> 1.0, 0x81 -> 4.0, 0xFE -> 2^127, 0xFF -> NaN.
+        let mut b = Builder::new(1);
+        let code = b.lane(0).unwrap();
+        let scale = b.side(Dtype::F8E8M0, Index::COL).unwrap();
+        let prod = b.binary(Binary::Mul, code, scale).unwrap();
+        b.output(prod, Dtype::F32).unwrap();
+        let e8_prog = b.finish().unwrap();
+        let got = run(
+            &e8_prog,
+            1,
+            5,
+            &[1.0, 1.5, -2.0, 1.0, 1.0],
+            vec![vec![0x00, 0x7F, 0x81, 0xFE, 0xFF]],
+            false,
+        );
+        assert_eq!(got[0].to_bits(), 0x0040_0000);
+        assert_eq!(got[1], 1.5);
+        assert_eq!(got[2], -8.0);
+        assert_eq!(got[3].to_bits(), 0x7F00_0000);
+        assert!(got[4].is_nan());
     }
 }

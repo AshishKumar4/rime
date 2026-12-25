@@ -442,6 +442,8 @@ const fn buffer_dtype_matches_xla(contract: BufferDType, xla_dtype: i32) -> bool
             | (BufferDType::F64, XLA_FFI_DTYPE_F64)
             | (BufferDType::F8E4M3Fn, XLA_FFI_DTYPE_F8E4M3FN)
             | (BufferDType::F8E5M2, XLA_FFI_DTYPE_F8E5M2)
+            | (BufferDType::F8E8M0Fnu, XLA_FFI_DTYPE_F8E8M0FNU)
+            | (BufferDType::S8, XLA_FFI_DTYPE_S8)
             | (BufferDType::U8, XLA_FFI_DTYPE_U8)
             | (BufferDType::U16, XLA_FFI_DTYPE_U16)
             | (BufferDType::S32, XLA_FFI_DTYPE_S32)

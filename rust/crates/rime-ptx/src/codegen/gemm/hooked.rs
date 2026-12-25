@@ -94,7 +94,7 @@ const fn row_stored(dtype: Dtype) -> Option<GemmOutputDType> {
         Dtype::Bf16 => Some(GemmOutputDType::Bf16),
         Dtype::F16 => Some(GemmOutputDType::F16),
         Dtype::F8E4M3 => Some(GemmOutputDType::F8E4M3),
-        Dtype::F8E5M2 | Dtype::Pred | Dtype::U8 | Dtype::U32 => None,
+        Dtype::F8E5M2 | Dtype::F8E8M0 | Dtype::Pred | Dtype::U8 | Dtype::U32 => None,
     }
 }
 

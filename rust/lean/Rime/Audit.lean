@@ -961,7 +961,7 @@ def guarantees : List Guarantee := [
     domain := "every u8 tag: exact ArchSuffix discriminant decoding, no panic" },
   { entry := `rime_xla.wire.Dtype.from_u8_opt,
     proof := `Rime.Xla.dtype_from_u8_opt_spec
-    domain := "every u8 tag: exact Dtype discriminant bijection for 1..=11, no panic" },
+    domain := "every u8 tag: exact Dtype discriminant bijection for 1..=15, no panic" },
   { entry := `rime_xla.wire.Dtype.byte_width,
     proof := `Rime.Xla.dtype_byte_width_spec
     domain := "every Dtype: exact dtype-specific positive byte width, no panic" },

@@ -23,6 +23,7 @@
 //! once where words agree (`shadow`), and clusters that do the same run once (`followers`).
 
 mod affine;
+mod alike;
 mod followers;
 #[cfg(test)]
 pub(crate) mod launch;
@@ -391,6 +392,8 @@ pub(crate) struct Program<'a> {
     turn_waits: Vec<usize>,
     turn_ranks: Vec<u32>,
     n_regs: usize,
+    /// By its first statement, each loop whose alike turns a warp takes at once ([`alike`]).
+    alike: Vec<Option<alike::Alike>>,
 }
 
 /// Numbers for registers and constants.
@@ -594,12 +597,14 @@ impl<'a> Program<'a> {
             turn_waits: Vec::new(),
             turn_ranks: Vec::new(),
             n_regs,
+            alike: Vec::new(),
         };
         program.find_differences();
         program.find_turns()?;
         for Loop { first, last } in program.loops.clone() {
             program.ops[last].counts = program.counts(first..last + 1);
         }
+        program.alike = alike::find(&program);
         Ok(program)
     }
 
@@ -1387,6 +1392,8 @@ pub(crate) struct Coverage {
     /// The launches being run, and how many there were before.
     launches: Vec<LaunchCoverage>,
     before: usize,
+    /// Turns of loops that warps took at once ([`alike`]).
+    pub(crate) alike_turns: u64,
 }
 
 /// How a statement moves some of a buffer.
@@ -1454,6 +1461,7 @@ impl Coverage {
             moved: vec![None; program.len()],
             launches: Vec::new(),
             before: 0,
+            alike_turns: 0,
         }
     }
 
@@ -1498,6 +1506,7 @@ impl Coverage {
             needs: BTreeMap::new(),
             moved: vec![None; self.moved.len()],
             before: self.before,
+            alike_turns: 0,
             launches: launches
                 .map(|l| LaunchCoverage {
                     written: written(l),
@@ -1510,6 +1519,7 @@ impl Coverage {
 
     /// Adds what `other` saw, which [`Self::apart`] made.
     pub(crate) fn add(&mut self, other: Self) {
+        self.alike_turns += other.alike_turns;
         self.executed.iter_mut().zip(other.executed).for_each(|(ran, other)| *ran |= other);
         other.moves.into_iter().for_each(|((buffer, pc), moves)| self.add_moves(buffer, pc, moves));
         other.needs.into_iter().for_each(|(buffer, bytes)| self.note_need(buffer, bytes));
@@ -1677,6 +1687,8 @@ struct Warp {
     past: Vec<Knowledge>,
     /// Laps taken of each of the program's loops.
     laps: Vec<u32>,
+    /// Of each of the program's loops, how the warp fared taking its turns at once ([`alike`]).
+    alike_tries: Vec<alike::Tries>,
     /// What its products so far had reason to wait for, what its loads had, and what it needed to know to
     /// read values out of shared memory that may steer it.
     product_needs: Knowledge,
@@ -1776,6 +1788,7 @@ impl Warp {
             polled: [(usize::MAX, 0); LANES],
             past: Vec::new(),
             laps: vec![0; program.loops.len()],
+            alike_tries: vec![alike::Tries::default(); program.loops.len()],
             product_needs: Vec::new(),
             load_needs: Vec::new(),
             informed: Vec::new(),
@@ -2362,6 +2375,9 @@ impl<'a> Machine<'a> {
         let program = self.program;
         let mut moved = false;
         loop {
+            if let Some(alike) = program.alike.get(pc).and_then(Option::as_ref) {
+                self.take_alike_turns((c, w), mask, alike);
+            }
             self.note_visit(w, mask, pc);
             if self.tally.is_some() {
                 self.note_flight((c, w), mask, pc);
