@@ -2195,6 +2195,9 @@ pub(crate) fn layout() -> Vec<(&'static str, usize)> {
         PJRT_LoadedExecutable_IsDeleted_Args { struct_size extension_start executable is_deleted }
         PJRT_CopyToDeviceStream_Destroy_Args { struct_size extension_start stream }
         PJRT_CopyToDeviceStream_AddChunk_Args { struct_size extension_start stream chunk transfer_complete }
+        PJRT_CopyToDeviceStream_TotalBytes_Args { struct_size extension_start stream total_bytes }
+        PJRT_CopyToDeviceStream_GranuleSize_Args { struct_size extension_start stream granule_size_in_bytes }
+        PJRT_CopyToDeviceStream_CurrentBytes_Args { struct_size extension_start stream current_bytes }
         PJRT_Chunk { data size deleter deleter_arg }
         PJRT_SendCallbackInfo { channel_id user_arg send_callback }
         PJRT_RecvCallbackInfo { channel_id user_arg recv_callback }
