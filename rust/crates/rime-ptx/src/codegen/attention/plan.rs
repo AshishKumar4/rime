@@ -286,7 +286,7 @@ fn check_attention_request(
 
 /// The fewest stages a kernel's emission overlaps its loads with: a second, so that a load runs beside the products of
 /// the stage before, and on a `tcgen05` forward a third, since the first product of the next tile runs beside the
-/// second of this one and holds its stage too. A prefill ring takes more where its part's latencies do (`deepen_prefill`).
+/// second of this one and holds its stage too. A ring takes more where its part's latencies do (`deepen_prefill`, `deepen_qsa`).
 const fn overlapped_stages(family: NvidiaIsaFamily, is_bwd: bool) -> u32 {
     match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
@@ -832,10 +832,20 @@ fn qsa_tc_valid_block_kv(family: NvidiaIsaFamily, is_bwd: bool, block_kv: u32) -
 }
 
 fn qsa_tc_doc_bytes(has_doc_ids: bool, block_q: u32, block_kv: u32, stages: u32) -> Option<u32> {
-    if has_doc_ids {
-        checked_align_up((block_q + block_kv * stages) * 4, 1024)
-    } else {
-        Some(0)
+    if !has_doc_ids {
+        return Some(0);
+    }
+    // A ring of any depth: its stages' ids are counted in checked arithmetic.
+    let ids = match block_kv.checked_mul(stages) {
+        Some(keys) => block_q.checked_add(keys),
+        None => None,
+    };
+    match ids {
+        Some(ids) => match ids.checked_mul(4) {
+            Some(bytes) => checked_align_up(bytes, 1024),
+            None => None,
+        },
+        None => None,
     }
 }
 
@@ -856,7 +866,11 @@ fn qsa_tc_smem_bytes(
         Ok(v) => v,
         Err(_) => return None,
     };
-    let kv_bytes = match checked_aligned_tile_bytes(req.dtype, block_kv * req.head_dim * 2 * stages) {
+    let kv_elems = match (block_kv * req.head_dim * 2).checked_mul(stages) {
+        Some(v) => v,
+        None => return None,
+    };
+    let kv_bytes = match checked_aligned_tile_bytes(req.dtype, kv_elems) {
         Ok(v) => v,
         Err(_) => return None,
     };
@@ -1089,7 +1103,7 @@ fn pick_qsa_tc_tile(
 }
 
 /// The tensor-core tile of a QSA kernel, as `(stages, block_q, block_kv, smem, tmem)`: with one stage only
-/// where no tile leaves room for the ring.
+/// where no tile leaves room for the ring, and else as deep as its part's latencies take where that fits (`deepen_qsa`).
 fn pick_qsa_tc(
     req: AttentionPlanRequest,
     facts: NvidiaTargetFacts,
@@ -1097,12 +1111,71 @@ fn pick_qsa_tc(
 ) -> Option<(u32, u32, u32, u32, u32)> {
     let full = overlapped_stages(facts.family, is_bwd);
     if let Some((bq, bkv, smem, tmem)) = pick_qsa_tc_tile(req, facts, is_bwd, full) {
-        return Some((full, bq, bkv, smem, tmem));
+        return Some(deepen_qsa(req, facts, is_bwd, full, bq, bkv, smem, tmem));
     }
     if let Some((bq, bkv, smem, tmem)) = pick_qsa_tc_tile(req, facts, is_bwd, 1) {
         return Some((1, bq, bkv, smem, tmem));
     }
     None
+}
+
+/// The stages a QSA ring of tiles of `block_q` queries and `block_kv` keys takes on `facts`' part
+/// (`legalize::ring_stages`): its step loads a tile of keys and of values, a head wide each, with their documents' ids, and
+/// makes the forward's two products of them or the backward's five. 0, which deepens nothing, where the part has no timing
+/// or a step outgrows its counts.
+fn qsa_ring_stages(req: AttentionPlanRequest, facts: NvidiaTargetFacts, is_bwd: bool, block_q: u32, block_kv: u32) -> u64 {
+    let Some(ring) = facts.ring else {
+        return 0;
+    };
+    let (bytes, macs) = qsa_step_work(req, is_bwd, block_q, block_kv);
+    match ring.step(bytes, macs, req.dtype.element_bits(), 1) {
+        Some(step) => ring_stages(step),
+        None => 0,
+    }
+}
+
+/// What a step of a QSA ring does, as `(bytes loaded, multiply-adds)` (`qsa_ring_stages`); a count past `u64` stays at its
+/// largest, which no step of a ring takes (`RingTiming::step`).
+const fn qsa_step_work(req: AttentionPlanRequest, is_bwd: bool, block_q: u32, block_kv: u32) -> (u64, u64) {
+    let tile = (block_kv as u64).saturating_mul(req.head_dim as u64);
+    let ids = if req.has_doc_ids { (block_kv as u64).saturating_mul(32) } else { 0 };
+    let bits = tile.saturating_mul(2).saturating_mul(req.dtype.element_bits() as u64).saturating_add(ids);
+    let products: u64 = if is_bwd { 5 } else { 2 };
+    (div_ceil_u64(bits, 8), (block_q as u64).saturating_mul(tile).saturating_mul(products))
+}
+
+/// The QSA tile found with `stages` stages, with one more at a time while its ring takes more (`qsa_ring_stages`) and they
+/// fit: `deepen_prefill`'s, of a QSA kernel.
+#[allow(clippy::too_many_arguments)]
+fn deepen_qsa(
+    req: AttentionPlanRequest,
+    facts: NvidiaTargetFacts,
+    is_bwd: bool,
+    stages: u32,
+    block_q: u32,
+    block_kv: u32,
+    smem: u32,
+    tmem: u32,
+) -> (u32, u32, u32, u32, u32) {
+    let want = qsa_ring_stages(req, facts, is_bwd, block_q, block_kv);
+    let mut stages = stages;
+    let mut smem = smem;
+    let mut tmem = tmem;
+    let mut fits = true;
+    while fits && (stages as u64) < want {
+        match stages.checked_add(1) {
+            None => fits = false,
+            Some(next) => match try_qsa_tensor_core(req, facts, is_bwd, block_q, block_kv, next) {
+                Some((deeper_smem, deeper_tmem)) => {
+                    stages = next;
+                    smem = deeper_smem;
+                    tmem = deeper_tmem;
+                }
+                None => fits = false,
+            },
+        }
+    }
+    (stages, block_q, block_kv, smem, tmem)
 }
 
 fn plan_attention_qsa(
