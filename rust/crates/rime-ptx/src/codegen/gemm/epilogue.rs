@@ -796,7 +796,7 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
 /// at the same offsets (`.multicast::cluster`): `ctas` of them, this one's rank in `rank`, their mask in the 16-bit
 /// `mask`; a load's rows, N's where B lies K-minor and K's where it lies N-minor, cut into `ctas` parts of whole rows.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct BShare<'a> {
+pub struct BShare<'a> {
     pub ctas: u32,
     pub rank: &'a str,
     pub mask: &'a str,
