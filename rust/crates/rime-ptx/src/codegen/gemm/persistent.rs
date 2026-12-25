@@ -65,23 +65,31 @@ const fn uses_dense_split_k(
 /// Which of a dense product's launches a kernel is: the whole product, or one of the two a split depth takes where the
 /// product's own kernel cannot add its parts (`split_sums`): the parts' FP32 sums added into a scratch buffer of zeros,
 /// `[M, N]` (`Sums`), then their finish, the epilogue taken from them (`Finish`, `build_dense_finish`).
+/// A finish's block (`build_dense_finish`) has `threads` threads, which walk a row's columns side by side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Launch {
     Whole,
     Sums,
-    Finish,
+    Finish { threads: u32 },
 }
 
 impl Launch {
     /// Whether it multiplies, reading the operands A and B, their input scales and their programs' sides: a finish
     /// takes A's and B's extents alone, from its first two arguments.
     fn multiplies(self) -> bool {
-        self != Self::Finish
+        !self.finishes()
+    }
+
+    fn finishes(self) -> bool {
+        matches!(self, Self::Finish { .. })
     }
 }
 
-/// The threads of a finish's block (`build_dense_finish`), each at one of a row's columns.
-const FINISH_THREADS: u32 = 128;
+/// The threads of a finish's block (`Launch::Finish`): one for each of a row's `columns`, in whole warps, as many as a
+/// block of the target of `facts` holds.
+fn finish_threads(columns: u32, facts: NvidiaTargetFacts) -> u32 {
+    columns.next_multiple_of(32).min(facts.max_threads_per_block)
+}
 
 /// The bytes of a dense product's FP32 sums, `[M, N]`, which a split depth's parts add into (`Launch::Sums`).
 fn sums_bytes(req: GemmPlanRequest) -> Result<u64, GemmPlanError> {
@@ -449,7 +457,7 @@ fn build_stage4_gemm_abi_and_params(
             same_dtype_as_arg: b_same_as_a,
         },
     ];
-    if launch == Launch::Finish {
+    if launch.finishes() {
         // A finish of the planned product's shape, its extents fixed, as the sums it reads were planned at
         // (`Stage4GemmPlan`): its addresses of the sums, rows of N, affine in its blocks.
         arg_specs[0].dims[0] = DimConstraint::Fixed(req.m.into());
@@ -600,7 +608,7 @@ fn build_stage4_gemm_abi_and_params(
         writes_output: launch == Launch::Sums,
     };
     let mut scratch_specs = Vec::new();
-    if launch == Launch::Finish {
+    if launch.finishes() {
         params.push(PtxParam { name: "p_sums".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::Scratch(0));
         scalar_rules.push(ScalarParamRule::Any);
@@ -645,7 +653,7 @@ fn build_stage4_gemm_abi_and_params(
         FormalParamRole::ScalarU32,
         FormalParamRole::ScalarU32,
     ]);
-    if launch == Launch::Finish {
+    if launch.finishes() {
         scalar_rules.extend([req.m, req.n, req.k].map(ScalarParamRule::Fixed));
     } else {
         scalar_rules.extend([
@@ -693,10 +701,9 @@ fn build_stage4_gemm_abi_and_params(
 
     // CLC dynamic work-stealing requires the full 2D tile grid so `try_cancel` steals pending tiles;
     // static persistent wave schedules launch `active_ctas` CTAs linearly.
-    let grid_rules = if launch == Launch::Finish {
-        // A block at each row and each `FINISH_THREADS` of its output's columns.
-        let out_cols = req.n / u32::from(halved);
-        [GridDimRule::Fixed(req.m), GridDimRule::Fixed(out_cols.div_ceil(FINISH_THREADS)), GridDimRule::Fixed(1)]
+    let grid_rules = if launch.finishes() {
+        // A block at each row (`build_dense_finish`).
+        [GridDimRule::Fixed(req.m), GridDimRule::Fixed(1), GridDimRule::Fixed(1)]
     } else if plan.persistent && !plan.uses_clc {
         [
             GridDimRule::Fixed(plan.active_ctas),
@@ -728,7 +735,7 @@ fn build_stage4_gemm_abi_and_params(
         Vec::new()
     };
     let (block, cluster, smem_bytes) = match launch {
-        Launch::Finish => (FINISH_THREADS, 1, 0),
+        Launch::Finish { threads } => (threads, 1, 0),
         Launch::Whole | Launch::Sums => (plan.threads_per_block, plan.cluster_ctas, plan.smem_bytes),
     };
     let abi = FormalKernelAbi {
@@ -2713,6 +2720,7 @@ fn plan_pair<'a>(
         return Ok(None);
     };
     let req = spec.req;
+    let threads = finish_threads(req.n / (1 + u32::from(req.epilogue.is_gated_packed())), facts);
     let isa_plan = legalize_gemm_aux_request(
         IsaRequest {
             target_sm: spec.target_sm,
@@ -2723,7 +2731,7 @@ fn plan_pair<'a>(
             stages: 1,
             smem_bytes: 0,
             tmem_columns: 0,
-            threads_per_block: FINISH_THREADS,
+            threads_per_block: threads,
             cluster_ctas: 1,
             allow_nonportable_cluster: false,
             uses_tma: false,
@@ -2738,7 +2746,7 @@ fn plan_pair<'a>(
     )?;
     // Its arguments' extents those of the sums' operands (`plan`).
     let (params, formal_abi) =
-        build_stage4_gemm_abi_and_params(spec, plan, sums.exec_family, sums.b_kn_swz, hooks, Launch::Finish)?;
+        build_stage4_gemm_abi_and_params(spec, plan, sums.exec_family, sums.b_kn_swz, hooks, Launch::Finish { threads })?;
     let sc_tag = if spec.epilogue_scales.any() {
         format!("_sc{:x}", spec.epilogue_scales.to_mask())
     } else {
@@ -2768,7 +2776,7 @@ fn plan_pair<'a>(
         exec_family: facts.family,
         b_kn_swz: None,
         tmem_columns: 0,
-        threads_per_block: FINISH_THREADS,
+        threads_per_block: threads,
         formal_abi,
         kernel_name,
         params,
@@ -2805,18 +2813,24 @@ pub fn emit_stage4_gemm_pair(
     };
     let SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes } = pair;
     let sums = emit_dense(sums_spec, facts, sums_hooks, sums)?;
-    let PlannedGemmKernel { isa_plan, formal_abi, kernel_name, params, .. } = finish;
-    let kernel = build_dense_finish(spec, hooks, kernel_name, params);
+    let PlannedGemmKernel { isa_plan, formal_abi, kernel_name, params, threads_per_block, .. } = finish;
+    let kernel = build_dense_finish(spec, hooks, threads_per_block, kernel_name, params);
     let finish = certify_kernel(Emitter::PersistentGemm, facts, isa_plan, 0, kernel, formal_abi)?;
     Ok(Some(SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes }))
 }
 
-/// The finish of a dense product's split sums (`SplitPair`): a thread at each element of the output, a block at
-/// `FINISH_THREADS` of a row's columns, reading the element's FP32 sum (and a gated pair's value's, the output's
-/// columns on) from the scratch buffer, scaling it as the request's input scales say, taking its epilogue
+/// The finish of a dense product's split sums (`SplitPair`): a block at each row of the output, its `threads` threads
+/// (`finish_threads`) walking the row's columns side by side, each element's FP32 sum (and a gated pair's value's, the output's
+/// columns on) read from the scratch buffer, scaled as the request's input scales say, taken through its epilogue
 /// (`epilogue_element`: the program, the gated pair or the fused epilogue, then the output it accumulates into), and
-/// storing it as the output's type.
-fn build_dense_finish(spec: Stage4GemmSpec, hooks: Hooks<'_>, kernel_name: String, params: Vec<PtxParam>) -> PtxKernel {
+/// stored as the output's type.
+fn build_dense_finish(
+    spec: Stage4GemmSpec,
+    hooks: Hooks<'_>,
+    threads: u32,
+    kernel_name: String,
+    params: Vec<PtxParam>,
+) -> PtxKernel {
     let req = spec.req;
     let scales = spec.epilogue_scales;
     let gated = req.epilogue.is_gated_packed();
@@ -2846,9 +2860,8 @@ fn build_dense_finish(spec: Stage4GemmSpec, hooks: Hooks<'_>, kernel_name: Strin
     body.push("ld.param.u32 %r_N, [p_n];".into());
     emit_gated_rows(&mut body, gated, spec.b_parts);
     body.push("mov.u32 %r_row, %ctaid.x;".into());
-    body.push("mov.u32 %r_col, %ctaid.y;".into());
-    body.push("mov.u32 %r_tid, %tid.x;".into());
-    body.push(format!("mad.lo.u32 %r_col, %r_col, {FINISH_THREADS}, %r_tid;"));
+    body.push("mov.u32 %r_col, %tid.x;".into());
+    body.push("L_COLUMN:".into());
     body.push("setp.ge.u32 %p_oob, %r_col, %r_ldo;".into());
     body.push("@%p_oob bra L_EXIT;".into());
     // The element's sum, `[row, col]` of the `[M, N]` sums, and a gated pair's value's `ldo` columns on.
@@ -2883,6 +2896,8 @@ fn build_dense_finish(spec: Stage4GemmSpec, hooks: Hooks<'_>, kernel_name: Strin
         acc_in_ptr,
     );
     emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", "%r_row", "%r_col", "%r_ldo");
+    body.push(format!("add.u32 %r_col, %r_col, {threads};"));
+    body.push("bra L_COLUMN;".into());
     body.push("L_EXIT:".into());
     body.push("ret;".into());
 
@@ -2891,7 +2906,7 @@ fn build_dense_finish(spec: Stage4GemmSpec, hooks: Hooks<'_>, kernel_name: Strin
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
         PtxRegDecl::named(PtxType::B32, &["%b_qf16x2"]),
-        PtxRegDecl::named(PtxType::U32, &["%r_M", "%r_N", "%r_ldo", "%r_row", "%r_col", "%r_tid", "%r_cvt"]),
+        PtxRegDecl::named(PtxType::U32, &["%r_M", "%r_N", "%r_ldo", "%r_row", "%r_col", "%r_cvt"]),
         PtxRegDecl::named(
             PtxType::U64,
             &[
@@ -2911,7 +2926,7 @@ fn build_dense_finish(spec: Stage4GemmSpec, hooks: Hooks<'_>, kernel_name: Strin
         name: kernel_name,
         params,
         directives: KernelDirectives {
-            reqntid: Some([FINISH_THREADS, 1, 1]),
+            reqntid: Some([threads, 1, 1]),
             maxntid: None,
             minnctapersm: None,
             reqnctapercluster: None,
