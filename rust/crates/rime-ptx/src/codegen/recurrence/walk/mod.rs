@@ -174,11 +174,15 @@ fn resident_share(facts: NvidiaTargetFacts) -> u32 {
     facts.block_registers / (facts.resident_threads * 3 / 8).max(1)
 }
 
+/// The registers a thread holds in whole units: a warp's 256, eight a thread.
+const REGISTER_UNIT: u32 = 8;
+
 /// A walk's turn on `facts` at `threads` a program and `vec` channels a thread, each token loading `loads` values a
 /// channel: the most tokens, a power of two, whose loads a thread's share of the register file holds beside its
-/// `scalars`, that share the resident one (`resident_share`), at most its program's.
+/// `scalars`, that share the resident one (`resident_share`), at most its program's in whole units
+/// (`REGISTER_UNIT`), as ptxas allocates them.
 fn walk_turn(facts: NvidiaTargetFacts, threads: u32, vec: u32, loads: u32, scalars: u32) -> u32 {
-    let budget = resident_share(facts).min(facts.block_registers / threads);
+    let budget = resident_share(facts).min(facts.block_registers / threads / REGISTER_UNIT * REGISTER_UNIT);
     let room = budget.saturating_sub(scalars) / (loads * vec);
     if room >= 2 { 1 << room.ilog2() } else { 1 }
 }
