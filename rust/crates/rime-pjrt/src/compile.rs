@@ -140,10 +140,6 @@ pub enum Until {
 /// Compiles `program` for `target`.
 pub fn compile(program: Program, options: &Options, target: &Target) -> Result<Compiled, Error> {
     fit(&program, options)?;
-    let unknown = program.unknown();
-    if !unknown.is_empty() {
-        return Err(Error::unimplemented(format!("these operations: {}", unknown.join(", "))));
-    }
     let fits = |compiled: &Compiled| target.memory.is_none_or(|most| compiled.bytes() <= most);
     let mut least: Option<u64> = None;
     let found = each_way(&program, options, target, &mut |compiled| {
@@ -231,6 +227,12 @@ pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> 
     let hosted = crate::spaces::hosted(&local.program)?;
     let stacked = stacked(&local.program);
     let mut main = frames(&mut local, target, &mut without, &mut declined, &mut refused)?;
+    // Of what nothing here computes, only what runs is refused: a composite a kernel takes never runs its definition.
+    let unknown = crate::frames::unknown(&local.program, &main);
+    if !unknown.is_empty() {
+        let unknown: Vec<String> = unknown.into_iter().collect();
+        return Err(Error::unimplemented(format!("these operations: {}", unknown.join(", "))));
+    }
     if !declined.is_empty() {
         let declined: Vec<String> = declined.into_iter().collect();
         return Err(Error::unimplemented(format!("these composites, which no kernel takes: {}", declined.join("; "))));
