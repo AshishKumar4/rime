@@ -21,7 +21,7 @@ use crate::codegen::hooks::Extent;
 use crate::codegen::gemm::epilogue::{
     GemmEpilogueScales, PlannedGemmKernel, TileRowSource, emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_load_block_scale_word, emit_load_epilogue_scales, emit_planar_snake_coords,
-    emit_quadlane_block_quantize_store, emit_stage_kn_b_tile_to_smem,
+    emit_quadlane_block_quantize_store, emit_stage_kn_b_tile_to_smem, emit_warp_block_quantize_store,
     NMinorB, StageLayout, emit_stage_rowmajor_tile_to_smem, emit_step_scale_column, emit_step_scale_row,
     emit_tma_kn_b_atoms, format_hopper_wgmma_ss_inst_major, legalize_gemm_aux_request, legalize_gemm_isa_request,
     step_scale_registers, step_scale_row, tma_spelling, validate_gemm_round_pre_act, BShare,
@@ -2686,8 +2686,7 @@ fn split_sums<'a>(spec: Stage4GemmSpec, hooks: Hooks<'a>) -> Option<(Stage4GemmS
         && req.epilogue == GemmEpilogue::Plain
         && !req.accumulate
         && hooks.epilogue.is_none();
-    let finished = !req.output_dtype.is_block_quant()
-        && spec.b_parts == 1
+    let finished = spec.b_parts == 1
         && !hooks.epilogue.is_some_and(|program| program.sums_rows())
         && !(spec.b_kn && req.dtype.is_block_scaled_fp4());
     if splits_itself || !finished || req.requested_splits == 1 {
@@ -2697,6 +2696,7 @@ fn split_sums<'a>(spec: Stage4GemmSpec, hooks: Hooks<'a>) -> Option<(Stage4GemmS
         output_dtype: GemmOutputDType::F32,
         epilogue: GemmEpilogue::Plain,
         accumulate: false,
+        tiled_scales: false,
         ..req
     };
     Some((
@@ -2864,11 +2864,30 @@ fn build_dense_finish(
     body.push("ld.param.u32 %r_M, [p_m];".into());
     body.push("ld.param.u32 %r_N, [p_n];".into());
     emit_gated_rows(&mut body, gated, spec.b_parts);
+    let quantized = req.output_dtype.is_block_quant();
+    let out_tscale = matches!(req.output_dtype, GemmOutputDType::NvFp4).then_some("%f_otscale");
+    if quantized {
+        body.push("ld.param.u64 %rd_os, [p_out_scales];".into());
+        body.push("cvta.to.global.u64 %rd_os, %rd_os;".into());
+        if out_tscale.is_some() && !scales.has_out_tensor_scale_buf {
+            body.push("ld.param.f32 %f_otscale, [p_out_tscale];".into());
+        }
+    }
     body.push("mov.u32 %r_row, %ctaid.x;".into());
     body.push("mov.u32 %r_col, %tid.x;".into());
     body.push("L_COLUMN:".into());
-    body.push("setp.ge.u32 %p_oob, %r_col, %r_ldo;".into());
-    body.push("@%p_oob bra L_EXIT;".into());
+    if quantized {
+        // A warp's 32 columns quantized together (`emit_warp_block_quantize_store`): it goes on while its first
+        // column is the row's, each lane past the row's columns a zero that stores nothing.
+        body.push("and.b32 %r_wcol, %r_col, 0xFFFFFFE0;".into());
+        body.push("setp.ge.u32 %p_oob, %r_wcol, %r_ldo;".into());
+        body.push("@%p_oob bra L_EXIT;".into());
+        body.push("setp.lt.u32 %p_in, %r_col, %r_ldo;".into());
+        body.push("@!%p_in bra L_NO_VALUE;".into());
+    } else {
+        body.push("setp.ge.u32 %p_oob, %r_col, %r_ldo;".into());
+        body.push("@%p_oob bra L_EXIT;".into());
+    }
     // The element's sum, `[row, col]` of the `[M, N]` sums, and a gated pair's value's `ldo` columns on.
     body.push("mul.wide.u32 %rd_off, %r_row, %r_N;".into());
     body.push("cvt.u64.u32 %rd_ptr, %r_col;".into());
@@ -2900,30 +2919,59 @@ fn build_dense_finish(
         res_ptr,
         acc_in_ptr,
     );
-    emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", "%r_row", "%r_col", "%r_ldo");
+    if quantized {
+        body.push(format!("mov.f32 %f_qv, {out};"));
+        body.push("bra L_VALUED;".into());
+        body.push("L_NO_VALUE:".into());
+        body.push("mov.f32 %f_qv, 0f00000000;".into());
+        body.push("L_VALUED:".into());
+        emit_warp_block_quantize_store(
+            &mut body,
+            "%f_qv",
+            req.output_dtype,
+            req.tiled_scales,
+            ("%rd_out", "%rd_os"),
+            out_tscale,
+            ("%r_row", "%r_col", "%r_ldo"),
+            "%p_in",
+        );
+    } else {
+        emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", "%r_row", "%r_col", "%r_ldo");
+    }
     body.push(format!("add.u32 %r_col, %r_col, {threads};"));
     body.push("bra L_COLUMN;".into());
     body.push("L_EXIT:".into());
     body.push("ret;".into());
 
     let reg_decls = vec![
-        PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_sig_zero"]),
+        PtxRegDecl::named(
+            PtxType::Pred,
+            &["%p_oob", "%p_sig_zero", "%p_in", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos"],
+        ),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
-        PtxRegDecl::named(PtxType::B32, &["%b_qf16x2"]),
-        PtxRegDecl::named(PtxType::U32, &["%r_M", "%r_N", "%r_ldo", "%r_row", "%r_col", "%r_cvt"]),
+        PtxRegDecl::named(PtxType::B8, &["%b8_qp"]),
+        PtxRegDecl::named(PtxType::B32, &["%b_qf16x2", "%b_qpair"]),
+        PtxRegDecl::named(
+            PtxType::U32,
+            &[
+                "%r_M", "%r_N", "%r_ldo", "%r_row", "%r_col", "%r_wcol", "%r_cvt", "%r_qpeak", "%r_qbi", "%r_qtmp",
+                "%r_qst", "%r_qib", "%r_qblk", "%r_qnblks", "%r_st0", "%r_st1",
+            ],
+        ),
         PtxRegDecl::named(
             PtxType::U64,
             &[
-                "%rd_sums", "%rd_bias", "%rd_res", "%rd_acc_in", "%rd_out", "%rd_b_col_s", "%rd_off", "%rd_ptr",
-                "%rd_ep_off", "%rd_ep_ptr",
+                "%rd_sums", "%rd_bias", "%rd_res", "%rd_acc_in", "%rd_out", "%rd_os", "%rd_b_col_s", "%rd_off",
+                "%rd_ptr", "%rd_ep_off", "%rd_ep_ptr", "%rd_st_tmp",
             ],
         ),
         PtxRegDecl::named(
             PtxType::F32,
             &[
-                "%f_g", "%f_u", "%f_ab_ts", "%f_ep_tmp", "%f_ep_tmp2", "%f_sig_tmp", "%f_one_m_sig", "%f_hk_x2",
-                "%f_hk_t0", "%f_hk_t1", "%f_hk_sig",
+                "%f_g", "%f_u", "%f_ab_ts", "%f_otscale", "%f_ep_tmp", "%f_ep_tmp2", "%f_sig_tmp", "%f_one_m_sig",
+                "%f_hk_x2", "%f_hk_t0", "%f_hk_t1", "%f_hk_sig", "%f_qv", "%f_qinv", "%f_qsc", "%f_qenc",
+                "%f_qheld", "%f_qheld6", "%f_qdec", "%f_qden", "%f_qodd",
             ],
         ),
     ];
