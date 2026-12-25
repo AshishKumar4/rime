@@ -7,14 +7,17 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use cuda_core::{Context, DeviceAllocation, DriverError, IntoResult, MemPool, sys};
 
 use crate::RuntimeError;
+use crate::gpu::Kept;
 use crate::owned::Owned;
 
 /// See the module. A graph's lease of it is the memory of its workspace ([`Gpu::share_workspace`](crate::Gpu)).
 #[derive(Debug)]
 pub(crate) struct Workspace {
     context: Arc<Context>,
-    /// The pool the device's tensors are of, which keeps what they let go of until it is trimmed.
+    /// The pool the device's tensors are of, which keeps what they let go of until it is trimmed, and what of it they
+    /// let go of is kept for others.
     pool: Arc<Owned<Arc<MemPool>>>,
+    kept: Arc<Kept>,
     base: sys::CUdeviceptr,
     /// The addresses from `base` on that are its, as many as the device has bytes.
     reserved: usize,
@@ -54,7 +57,7 @@ impl Workspace {
     pub(crate) fn new(
         context: &Arc<Context>,
         device_bytes: u64,
-        pool: Arc<Owned<Arc<MemPool>>>,
+        (pool, kept): (Arc<Owned<Arc<MemPool>>>, Arc<Kept>),
     ) -> Result<Self, RuntimeError> {
         context.bind_to_thread()?;
         let prop = on_device(context.cu_device());
@@ -66,7 +69,7 @@ impl Workspace {
         let mut base = 0;
         // SAFETY: as above; the driver writes one address.
         unsafe { sys::cuMemAddressReserve(&mut base, reserved, 0, 0, 0) }.result()?;
-        Ok(Self { context: context.clone(), pool, base, reserved, granularity, held: Mutex::default() })
+        Ok(Self { context: context.clone(), pool, kept, base, reserved, granularity, held: Mutex::default() })
     }
 
     /// `bytes` of it from its first address, until the lease is dropped.
@@ -85,8 +88,9 @@ impl Workspace {
         if at + bytes > self.reserved {
             return Err(RuntimeError::from(DriverError(sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY)));
         }
-        self.context.bind_to_thread()?;
         // What the pool keeps of what tensors let go of is no tensor's, and memory that the device has room for.
+        self.kept.free_now()?;
+        self.context.bind_to_thread()?;
         // SAFETY: the pool is live, and of its context, which is current.
         unsafe { sys::cuMemPoolTrimTo(self.pool.cu_pool(), 0) }.result()?;
         let mut handle = 0;

@@ -1,7 +1,7 @@
 //! Bounded canonical little-endian binary wire codec for `librime_xla.a`.
 //!
-//! Every length and count is validated against both an explicit protocol ceiling and the
-//! remaining slice byte count before any allocation occurs.
+//! Every length and count is validated against the remaining encoded byte count before any
+//! allocation occurs; kernel-specific rank and parameter limits stay local to each family ABI.
 
 #![forbid(unsafe_code)]
 
@@ -14,16 +14,7 @@ pub const MAGIC_PLAN_RESP: &[u8; 4] = b"RXPR";
 pub const MAGIC_COMPILE_REQ: &[u8; 4] = b"RXCK";
 pub const MAGIC_COMPILE_RESP: &[u8; 4] = b"RXKR";
 
-pub const MAX_WIRE_BYTES: usize = 64 * 1024 * 1024;
-pub const MAX_TENSORS: usize = 256;
-pub const MAX_TENSOR_RANK: usize = 16;
-pub const MAX_ATTRS: usize = 256;
-pub const MAX_ATTR_LIST_LEN: usize = 256;
-pub const MAX_STRING_BYTES: usize = 65_536;
-pub const MAX_BACKEND_CONFIG_BYTES: usize = 1024 * 1024;
-pub const MAX_SCRATCH_BUFFERS: usize = 64;
-pub const MAX_LAUNCHES: usize = 64;
-pub const MAX_ZEROED_REGIONS: usize = 256;
+/// Maximum scratch buffer alignment permitted by the runtime allocator (`rime_graph::ALIGN`).
 pub const MAX_SCRATCH_ALIGN_BYTES: u32 = 256;
 
 /// Distinguishes architecture-accelerated CUDA targets (`sm_90a`, `sm_100a`, `sm_103a`, `sm_120a`)
@@ -180,24 +171,29 @@ impl Dtype {
     }
 }
 
+fn slice_contains_prefix(minor_to_major: &[u32], end: usize, axis: u32) -> bool {
+    let mut j = 0usize;
+    while j < end {
+        if minor_to_major[j] == axis {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
 /// Validates that `minor_to_major` is a permutation of `0..rank`.
 pub fn is_valid_minor_to_major(rank: usize, minor_to_major: &[u32]) -> bool {
-    if rank > MAX_TENSOR_RANK || minor_to_major.len() != rank {
+    if minor_to_major.len() != rank {
         return false;
     }
-    let mut seen: u32 = 0;
     let mut i = 0usize;
     while i < minor_to_major.len() {
         let axis = minor_to_major[i];
         let idx = axis as usize;
-        if idx >= rank {
+        if idx >= rank || slice_contains_prefix(minor_to_major, i, axis) {
             return false;
         }
-        let bit = 1u32 << axis;
-        if (seen & bit) != 0 {
-            return false;
-        }
-        seen |= bit;
         i += 1;
     }
     true
@@ -379,12 +375,7 @@ pub struct CompileKernelResponse {
     pub launches: Vec<KernelLaunchSpec>,
 }
 
-fn check_count(len: usize, max_len: usize, label: &'static str) -> Result<u32, XlaError> {
-    if len > max_len {
-        return Err(XlaError::Wire(format!(
-            "{label} count {len} exceeds cap {max_len}"
-        )));
-    }
+fn encode_u32_len(len: usize, label: &'static str) -> Result<u32, XlaError> {
     u32::try_from(len).map_err(|_| XlaError::Wire(format!("{label} count exceeds u32")))
 }
 
@@ -394,12 +385,6 @@ fn validate_layout_field(
     expected_rank: Option<usize>,
     label: &'static str,
 ) -> Result<(), XlaError> {
-    if layout.len() > MAX_TENSOR_RANK {
-        return Err(XlaError::Wire(format!(
-            "{label} rank {} exceeds cap {MAX_TENSOR_RANK}",
-            layout.len()
-        )));
-    }
     if layout.is_empty() {
         if allow_empty || expected_rank == Some(0) {
             return Ok(());
@@ -464,20 +449,15 @@ impl WireWriter {
         self.buf.extend_from_slice(&v.to_bits().to_le_bytes());
     }
 
-    fn write_bytes_bounded(
-        &mut self,
-        bytes: &[u8],
-        max_len: usize,
-        label: &'static str,
-    ) -> Result<(), XlaError> {
-        let len = check_count(bytes.len(), max_len, label)?;
+    fn write_bytes(&mut self, bytes: &[u8], label: &'static str) -> Result<(), XlaError> {
+        let len = encode_u32_len(bytes.len(), label)?;
         self.write_u32(len);
         self.buf.extend_from_slice(bytes);
         Ok(())
     }
 
     pub(crate) fn write_str(&mut self, s: &str) -> Result<(), XlaError> {
-        self.write_bytes_bounded(s.as_bytes(), MAX_STRING_BYTES, "string")
+        self.write_bytes(s.as_bytes(), "string")
     }
 
     fn write_opt_str(&mut self, s: Option<&str>) -> Result<(), XlaError> {
@@ -512,7 +492,7 @@ impl WireWriter {
         expected_rank: Option<usize>,
     ) -> Result<(), XlaError> {
         validate_layout_field(layout, allow_empty, expected_rank, "layout")?;
-        let len = check_count(layout.len(), MAX_TENSOR_RANK, "layout")?;
+        let len = encode_u32_len(layout.len(), "layout")?;
         self.write_u32(len);
         for &axis in layout {
             self.write_u32(axis);
@@ -526,10 +506,10 @@ impl WireWriter {
         allow_empty_layout: bool,
         label: &'static str,
     ) -> Result<(), XlaError> {
-        let count = check_count(tensors.len(), MAX_TENSORS, label)?;
+        let count = encode_u32_len(tensors.len(), label)?;
         self.write_u32(count);
         for t in tensors {
-            let rank = check_count(t.dims.len(), MAX_TENSOR_RANK, "tensor rank")?;
+            let rank = encode_u32_len(t.dims.len(), "tensor rank")?;
             self.write_u8(t.dtype as u8);
             self.write_u32(rank);
             for &d in &t.dims {
@@ -541,7 +521,7 @@ impl WireWriter {
     }
 
     fn write_aliases(&mut self, aliases: &[OutputAlias]) -> Result<(), XlaError> {
-        let count = check_count(aliases.len(), MAX_TENSORS, "output_aliases")?;
+        let count = encode_u32_len(aliases.len(), "output_aliases")?;
         self.write_u32(count);
         for alias in aliases {
             self.write_u32(alias.result_index);
@@ -551,12 +531,6 @@ impl WireWriter {
     }
 
     pub(crate) fn finish(self) -> Result<Vec<u8>, XlaError> {
-        if self.buf.len() > MAX_WIRE_BYTES {
-            return Err(XlaError::Wire(format!(
-                "encoded message size {} exceeds cap {MAX_WIRE_BYTES}",
-                self.buf.len()
-            )));
-        }
         Ok(self.buf)
     }
 }
@@ -568,12 +542,6 @@ pub(crate) struct WireReader<'a> {
 
 impl<'a> WireReader<'a> {
     pub(crate) fn new(bytes: &'a [u8], expected_magic: &[u8; 4]) -> Result<Self, XlaError> {
-        if bytes.len() > MAX_WIRE_BYTES {
-            return Err(XlaError::Wire(format!(
-                "message size {} exceeds cap {MAX_WIRE_BYTES}",
-                bytes.len()
-            )));
-        }
         let mut reader = Self { bytes, pos: 0 };
         let magic = reader.read_exact::<4>()?;
         if &magic != expected_magic {
@@ -659,21 +627,6 @@ impl<'a> WireReader<'a> {
         Ok(f64::from_bits(self.read_u64()?))
     }
 
-    pub(crate) fn read_bounded_count(
-        &mut self,
-        max_count: usize,
-        min_item_bytes: usize,
-        label: &'static str,
-    ) -> Result<usize, XlaError> {
-        let count = self.read_remaining_bounded_count(min_item_bytes, label)?;
-        if count > max_count {
-            return Err(XlaError::Wire(format!(
-                "{label} count {count} exceeds cap {max_count}"
-            )));
-        }
-        Ok(count)
-    }
-
     /// Reads a `u32` count bounded strictly by remaining frame bytes (`count * min_item_bytes <=
     /// self.remaining()`), with no static ceiling that could reject valid high-rank or large
     /// computations; kernel-specific rank/arity constraints stay local to each planner.
@@ -695,13 +648,13 @@ impl<'a> WireReader<'a> {
         Ok(count)
     }
 
-    fn read_bytes(&mut self, max_len: usize, label: &'static str) -> Result<Vec<u8>, XlaError> {
-        let len = self.read_bounded_count(max_len, 1, label)?;
+    fn read_bytes(&mut self, label: &'static str) -> Result<Vec<u8>, XlaError> {
+        let len = self.read_remaining_bounded_count(1, label)?;
         Ok(self.read_slice(len)?.to_vec())
     }
 
     pub(crate) fn read_str(&mut self, label: &'static str) -> Result<String, XlaError> {
-        let len = self.read_bounded_count(MAX_STRING_BYTES, 1, label)?;
+        let len = self.read_remaining_bounded_count(1, label)?;
         let raw = self.read_slice(len)?;
         std::str::from_utf8(raw)
             .map(str::to_owned)
@@ -735,7 +688,7 @@ impl<'a> WireReader<'a> {
         allow_empty: bool,
         expected_rank: Option<usize>,
     ) -> Result<Vec<u32>, XlaError> {
-        let len = self.read_bounded_count(MAX_TENSOR_RANK, 4, "layout")?;
+        let len = self.read_remaining_bounded_count(4, "layout")?;
         let mut out = Vec::with_capacity(len);
         for _ in 0..len {
             out.push(self.read_u32()?);
@@ -746,7 +699,7 @@ impl<'a> WireReader<'a> {
 
     fn read_tensor_desc(&mut self, allow_empty_layout: bool) -> Result<TensorDesc, XlaError> {
         let dtype = Dtype::from_u8(self.read_u8()?)?;
-        let rank = self.read_bounded_count(MAX_TENSOR_RANK, 8, "tensor rank")?;
+        let rank = self.read_remaining_bounded_count(8, "tensor rank")?;
         let mut dims = Vec::with_capacity(rank);
         for _ in 0..rank {
             dims.push(self.read_u64()?);
@@ -766,7 +719,7 @@ impl<'a> WireReader<'a> {
     ) -> Result<Vec<TensorDesc>, XlaError> {
         // Minimum wire footprint of a TensorDesc is 9 bytes (1 dtype + 4 rank + 4 layout len,
         // for a rank-0 scalar tensor).
-        let count = self.read_bounded_count(MAX_TENSORS, 9, label)?;
+        let count = self.read_remaining_bounded_count(9, label)?;
         let mut tensors = Vec::with_capacity(count);
         for _ in 0..count {
             tensors.push(self.read_tensor_desc(allow_empty_layout)?);
@@ -775,7 +728,7 @@ impl<'a> WireReader<'a> {
     }
 
     fn read_aliases(&mut self) -> Result<Vec<OutputAlias>, XlaError> {
-        let alias_count = self.read_bounded_count(MAX_TENSORS, 8, "output_aliases")?;
+        let alias_count = self.read_remaining_bounded_count(8, "output_aliases")?;
         let mut output_aliases = Vec::with_capacity(alias_count);
         for _ in 0..alias_count {
             output_aliases.push(OutputAlias {
@@ -798,7 +751,7 @@ impl RegionPlanRequest {
         w.write_tensors(&self.operands, true, "operands")?;
         w.write_tensors(&self.results, true, "results")?;
 
-        let attr_count = check_count(self.attrs.len(), MAX_ATTRS, "attrs")?;
+        let attr_count = encode_u32_len(self.attrs.len(), "attrs")?;
         w.write_u32(attr_count);
         for (k, v) in &self.attrs {
             w.write_str(k)?;
@@ -820,7 +773,7 @@ impl RegionPlanRequest {
                     w.write_str(s)?;
                 }
                 AttrValue::I64List(xs) => {
-                    let len = check_count(xs.len(), MAX_ATTR_LIST_LEN, "attr i64 list")?;
+                    let len = encode_u32_len(xs.len(), "attr i64 list")?;
                     w.write_u8(4);
                     w.write_u32(len);
                     for &x in xs {
@@ -842,7 +795,7 @@ impl RegionPlanRequest {
         let operands = r.read_tensors(true, "operands")?;
         let results = r.read_tensors(true, "results")?;
 
-        let attr_count = r.read_bounded_count(MAX_ATTRS, 6, "attrs")?;
+        let attr_count = r.read_remaining_bounded_count(6, "attrs")?;
         let mut attrs = Vec::with_capacity(attr_count);
         for _ in 0..attr_count {
             let key = r.read_str("attr key")?;
@@ -852,7 +805,7 @@ impl RegionPlanRequest {
                 2 => AttrValue::F64(r.read_f64()?),
                 3 => AttrValue::Str(r.read_str("attr string")?),
                 4 => {
-                    let len = r.read_bounded_count(MAX_ATTR_LIST_LEN, 8, "attr i64 list")?;
+                    let len = r.read_remaining_bounded_count(8, "attr i64 list")?;
                     let mut xs = Vec::with_capacity(len);
                     for _ in 0..len {
                         xs.push(r.read_i64()?);
@@ -884,7 +837,7 @@ impl RegionPlanResponse {
         w.write_str(&self.custom_call_target)?;
 
         let write_layouts = |w: &mut WireWriter, layouts: &[Vec<u32>]| -> Result<(), XlaError> {
-            let count = check_count(layouts.len(), MAX_TENSORS, "layout list")?;
+            let count = encode_u32_len(layouts.len(), "layout list")?;
             w.write_u32(count);
             for layout in layouts {
                 w.write_layout(layout, true, None)?;
@@ -894,18 +847,14 @@ impl RegionPlanResponse {
         write_layouts(&mut w, &self.operand_layouts)?;
         write_layouts(&mut w, &self.result_layouts)?;
         w.write_aliases(&self.output_aliases)?;
-        let scratch_count = check_count(
-            self.scratch_buffers.len(),
-            MAX_SCRATCH_BUFFERS,
-            "scratch_buffers",
-        )?;
+        let scratch_count = encode_u32_len(self.scratch_buffers.len(), "scratch_buffers")?;
         w.write_u32(scratch_count);
         for spec in &self.scratch_buffers {
             spec.validate()?;
             w.write_u64(spec.size_bytes);
             w.write_u32(spec.align_bytes);
         }
-        w.write_bytes_bounded(&self.backend_config, MAX_BACKEND_CONFIG_BYTES, "backend_config")?;
+        w.write_bytes(&self.backend_config, "backend_config")?;
         w.finish()
     }
 
@@ -914,20 +863,20 @@ impl RegionPlanResponse {
         let plan_digest = r.read_exact::<32>()?;
         let custom_call_target = r.read_str("custom_call_target")?;
 
-        let op_count = r.read_bounded_count(MAX_TENSORS, 4, "operand_layouts")?;
+        let op_count = r.read_remaining_bounded_count(4, "operand_layouts")?;
         let mut operand_layouts = Vec::with_capacity(op_count);
         for _ in 0..op_count {
             operand_layouts.push(r.read_layout(true, None)?);
         }
 
-        let res_count = r.read_bounded_count(MAX_TENSORS, 4, "result_layouts")?;
+        let res_count = r.read_remaining_bounded_count(4, "result_layouts")?;
         let mut result_layouts = Vec::with_capacity(res_count);
         for _ in 0..res_count {
             result_layouts.push(r.read_layout(true, None)?);
         }
 
         let output_aliases = r.read_aliases()?;
-        let scratch_count = r.read_bounded_count(MAX_SCRATCH_BUFFERS, 12, "scratch_buffers")?;
+        let scratch_count = r.read_remaining_bounded_count(12, "scratch_buffers")?;
         let mut scratch_buffers = Vec::with_capacity(scratch_count);
         for _ in 0..scratch_count {
             let spec = ScratchBufferSpec {
@@ -937,7 +886,7 @@ impl RegionPlanResponse {
             spec.validate()?;
             scratch_buffers.push(spec);
         }
-        let backend_config = r.read_bytes(MAX_BACKEND_CONFIG_BYTES, "backend_config")?;
+        let backend_config = r.read_bytes("backend_config")?;
         r.finish()?;
         Ok(Self {
             plan_digest,
@@ -1114,7 +1063,7 @@ impl TmaDescriptorBinding {
 impl CompileKernelRequest {
     pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
         let mut w = WireWriter::new(MAGIC_COMPILE_REQ);
-        w.write_bytes_bounded(&self.backend_config, MAX_BACKEND_CONFIG_BYTES, "backend_config")?;
+        w.write_bytes(&self.backend_config, "backend_config")?;
         w.write_device_target(self.target);
         w.write_tensors(&self.operands, false, "operands")?;
         w.write_tensors(&self.results, false, "results")?;
@@ -1126,7 +1075,7 @@ impl CompileKernelRequest {
 
     pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
         let mut r = WireReader::new(bytes, MAGIC_COMPILE_REQ)?;
-        let backend_config = r.read_bytes(MAX_BACKEND_CONFIG_BYTES, "backend_config")?;
+        let backend_config = r.read_bytes("backend_config")?;
         let target = r.read_device_target()?;
 
         let operands = r.read_tensors(false, "operands")?;
@@ -1202,11 +1151,7 @@ impl CompileKernelResponse {
     pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
         let mut w = WireWriter::new(MAGIC_COMPILE_RESP);
         w.buf.extend_from_slice(&self.kernel_digest);
-        let scratch_count = check_count(
-            self.scratch_buffers.len(),
-            MAX_SCRATCH_BUFFERS,
-            "scratch_buffers",
-        )?;
+        let scratch_count = encode_u32_len(self.scratch_buffers.len(), "scratch_buffers")?;
         w.write_u32(scratch_count);
         for spec in &self.scratch_buffers {
             spec.validate()?;
@@ -1218,7 +1163,7 @@ impl CompileKernelResponse {
                 "CompileKernelResponse launches must be non-empty".into(),
             ));
         }
-        let launch_count = check_count(self.launches.len(), MAX_LAUNCHES, "launches")?;
+        let launch_count = encode_u32_len(self.launches.len(), "launches")?;
         w.write_u32(launch_count);
 
         for launch in &self.launches {
@@ -1226,11 +1171,11 @@ impl CompileKernelResponse {
             match &launch.payload {
                 CompiledKernelPayload::Ptx(ptx) => {
                     w.write_u8(0);
-                    w.write_bytes_bounded(ptx.as_bytes(), MAX_WIRE_BYTES, "ptx payload")?;
+                    w.write_bytes(ptx.as_bytes(), "ptx payload")?;
                 }
                 CompiledKernelPayload::Cubin(cubin) => {
                     w.write_u8(1);
-                    w.write_bytes_bounded(cubin, MAX_WIRE_BYTES, "cubin payload")?;
+                    w.write_bytes(cubin, "cubin payload")?;
                 }
             }
             for d in launch.grid_dims {
@@ -1244,11 +1189,7 @@ impl CompileKernelResponse {
             }
             w.write_u32(launch.shared_memory_bytes);
 
-            let bind_count = check_count(
-                launch.arg_bindings.len(),
-                MAX_TENSORS,
-                "arg_bindings",
-            )?;
+            let bind_count = encode_u32_len(launch.arg_bindings.len(), "arg_bindings")?;
             w.write_u32(bind_count);
             for &binding in &launch.arg_bindings {
                 validate_launch_binding_scratch(binding, &self.scratch_buffers)?;
@@ -1285,11 +1226,7 @@ impl CompileKernelResponse {
                 }
             }
 
-            let tma_count = check_count(
-                launch.tma_descriptors.len(),
-                MAX_TENSORS,
-                "tma_descriptors",
-            )?;
+            let tma_count = encode_u32_len(launch.tma_descriptors.len(), "tma_descriptors")?;
             w.write_u32(tma_count);
             for (i, desc) in launch.tma_descriptors.iter().enumerate() {
                 validate_tma_against_launch(
@@ -1320,11 +1257,8 @@ impl CompileKernelResponse {
                 w.write_u8(desc.float_oob_fill);
             }
 
-            let zero_count = check_count(
-                launch.zeroed_output_indices.len(),
-                MAX_TENSORS,
-                "zeroed_output_indices",
-            )?;
+            let zero_count =
+                encode_u32_len(launch.zeroed_output_indices.len(), "zeroed_output_indices")?;
             w.write_u32(zero_count);
             for (i, &idx) in launch.zeroed_output_indices.iter().enumerate() {
                 if launch.zeroed_output_indices[..i].contains(&idx) {
@@ -1335,11 +1269,8 @@ impl CompileKernelResponse {
                 w.write_u32(idx);
             }
 
-            let zero_scratch_count = check_count(
-                launch.zeroed_scratch_regions.len(),
-                MAX_ZEROED_REGIONS,
-                "zeroed_scratch_regions",
-            )?;
+            let zero_scratch_count =
+                encode_u32_len(launch.zeroed_scratch_regions.len(), "zeroed_scratch_regions")?;
             w.write_u32(zero_scratch_count);
             for region in &launch.zeroed_scratch_regions {
                 region.validate(&self.scratch_buffers)?;
@@ -1364,7 +1295,7 @@ impl CompileKernelResponse {
     pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
         let mut r = WireReader::new(bytes, MAGIC_COMPILE_RESP)?;
         let kernel_digest = r.read_exact::<32>()?;
-        let scratch_count = r.read_bounded_count(MAX_SCRATCH_BUFFERS, 12, "scratch_buffers")?;
+        let scratch_count = r.read_remaining_bounded_count(12, "scratch_buffers")?;
         let mut scratch_buffers = Vec::with_capacity(scratch_count);
         for _ in 0..scratch_count {
             let spec = ScratchBufferSpec {
@@ -1374,7 +1305,7 @@ impl CompileKernelResponse {
             spec.validate()?;
             scratch_buffers.push(spec);
         }
-        let launch_count = r.read_bounded_count(MAX_LAUNCHES, 64, "launches")?;
+        let launch_count = r.read_remaining_bounded_count(67, "launches")?;
         if launch_count == 0 {
             return Err(XlaError::Wire(
                 "CompileKernelResponse launches must be non-empty".into(),
@@ -1385,12 +1316,12 @@ impl CompileKernelResponse {
             let entry_symbol = r.read_str("entry_symbol")?;
             let payload = match r.read_u8()? {
                 0 => {
-                    let raw = r.read_bytes(MAX_WIRE_BYTES, "ptx payload")?;
+                    let raw = r.read_bytes("ptx payload")?;
                     let text = String::from_utf8(raw)
                         .map_err(|_| XlaError::Wire("ptx payload is not valid UTF-8".into()))?;
                     CompiledKernelPayload::Ptx(text)
                 }
-                1 => CompiledKernelPayload::Cubin(r.read_bytes(MAX_WIRE_BYTES, "cubin payload")?),
+                1 => CompiledKernelPayload::Cubin(r.read_bytes("cubin payload")?),
                 other => return Err(XlaError::Wire(format!("unknown payload tag {other}"))),
             };
             let grid_dims = [r.read_u32()?, r.read_u32()?, r.read_u32()?];
@@ -1398,7 +1329,7 @@ impl CompileKernelResponse {
             let cluster_dims = [r.read_u32()?, r.read_u32()?, r.read_u32()?];
             let shared_memory_bytes = r.read_u32()?;
 
-            let bind_count = r.read_bounded_count(MAX_TENSORS, 5, "arg_bindings")?;
+            let bind_count = r.read_remaining_bounded_count(5, "arg_bindings")?;
             let mut arg_bindings = Vec::with_capacity(bind_count);
             for _ in 0..bind_count {
                 let binding = match r.read_u8()? {
@@ -1422,7 +1353,7 @@ impl CompileKernelResponse {
                 arg_bindings.push(binding);
             }
 
-            let tma_count = r.read_bounded_count(MAX_TENSORS, 27, "tma_descriptors")?;
+            let tma_count = r.read_remaining_bounded_count(27, "tma_descriptors")?;
             let mut tma_descriptors: Vec<TmaDescriptorBinding> = Vec::with_capacity(tma_count);
             for _ in 0..tma_count {
                 let is_result = r.read_bool()?;
@@ -1473,7 +1404,7 @@ impl CompileKernelResponse {
                 tma_descriptors.push(desc);
             }
 
-            let zero_count = r.read_bounded_count(MAX_TENSORS, 4, "zeroed_output_indices")?;
+            let zero_count = r.read_remaining_bounded_count(4, "zeroed_output_indices")?;
             let mut zeroed_output_indices = Vec::with_capacity(zero_count);
             for _ in 0..zero_count {
                 let idx = r.read_u32()?;
@@ -1486,7 +1417,7 @@ impl CompileKernelResponse {
             }
 
             let zero_scratch_count =
-                r.read_bounded_count(MAX_ZEROED_REGIONS, 20, "zeroed_scratch_regions")?;
+                r.read_remaining_bounded_count(20, "zeroed_scratch_regions")?;
             let mut zeroed_scratch_regions = Vec::with_capacity(zero_scratch_count);
             for _ in 0..zero_scratch_count {
                 let region = ScratchZeroRegion {
@@ -1536,7 +1467,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encode_rejects_oversized_attr_list_empty_finalized_layout_and_bad_perm() {
+    fn wire_derives_bounds_from_remaining_bytes_and_validates_layouts() {
         let target = DeviceTarget {
             sm_major: 10,
             sm_minor: 3,
@@ -1548,16 +1479,44 @@ mod tests {
             driver_ptx_major: 8,
             driver_ptx_minor: 8,
         };
-        let bad_attr_req = RegionPlanRequest {
+        // High-rank tensors (> 16), long strings (> 64 KiB), large attr lists (> 256), and
+        // > 256 attributes must all roundtrip without arbitrary static ceilings.
+        let rank20_layout: Vec<u32> = (0..20).rev().collect();
+        let big_req = RegionPlanRequest {
             composite_name: "rime.gemm".into(),
             composite_version: 1,
             target,
-            operands: Vec::new(),
+            operands: vec![TensorDesc {
+                dtype: Dtype::Bf16,
+                dims: vec![1; 20],
+                minor_to_major: rank20_layout,
+            }],
             results: Vec::new(),
-            attrs: vec![("xs".into(), AttrValue::I64List(vec![0; MAX_ATTR_LIST_LEN + 1]))],
+            attrs: {
+                let mut attrs = vec![
+                    ("xs".into(), AttrValue::I64List((0..300).collect())),
+                    ("long".into(), AttrValue::Str("a".repeat(70_000))),
+                ];
+                for i in 0..270 {
+                    attrs.push((format!("k{i}"), AttrValue::I64(i)));
+                }
+                attrs
+            },
             has_inplace_accumulator: false,
         };
-        assert!(bad_attr_req.encode().is_err());
+        let encoded_big = big_req.encode().expect("large wire frame encodes");
+        let decoded_big = RegionPlanRequest::decode(&encoded_big).expect("large wire frame decodes");
+        assert_eq!(decoded_big, big_req);
+
+        // A truncated/forged count exceeding remaining bytes must fail cleanly before allocation.
+        let mut forged = encoded_big[..12].to_vec();
+        forged.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(RegionPlanRequest::decode(&forged).is_err());
+
+        // Duplicate axis in a high-rank permutation is still rejected cleanly.
+        let mut dup_rank20: Vec<u32> = (0..20).collect();
+        dup_rank20[19] = 3;
+        assert!(!is_valid_minor_to_major(20, &dup_rank20));
 
         let empty_finalized = CompileKernelRequest {
             backend_config: b"RXG4test".to_vec(),
