@@ -1268,18 +1268,18 @@ functions! {
         (*args).transfer_complete = give_event(Event::over(Ok(())));
     }
 
-    fn stream_total_bytes(args: PJRT_CopyToDeviceStream_Bytes_Args) {
-        (*args).bytes = behind::<_, Arc<Received>>((*args).stream)?.total as i64;
+    fn stream_total_bytes(args: PJRT_CopyToDeviceStream_TotalBytes_Args) {
+        (*args).total_bytes = behind::<_, Arc<Received>>((*args).stream)?.total as i64;
     }
 
-    fn stream_granule_size(args: PJRT_CopyToDeviceStream_Bytes_Args) {
+    fn stream_granule_size(args: PJRT_CopyToDeviceStream_GranuleSize_Args) {
         // A chunk may be of any number of bytes.
         behind::<_, Arc<Received>>((*args).stream)?;
-        (*args).bytes = 1;
+        (*args).granule_size_in_bytes = 1;
     }
 
-    fn stream_current_bytes(args: PJRT_CopyToDeviceStream_Bytes_Args) {
-        (*args).bytes = behind::<_, Arc<Received>>((*args).stream)?.current() as i64;
+    fn stream_current_bytes(args: PJRT_CopyToDeviceStream_CurrentBytes_Args) {
+        (*args).current_bytes = behind::<_, Arc<Received>>((*args).stream)?.current() as i64;
     }
 
     fn executable_destroy(args: PJRT_Executable_Destroy_Args) {

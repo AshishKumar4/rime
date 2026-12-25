@@ -1022,7 +1022,7 @@ mod tests {
                 let shape = |dims: &[u64]| Shape { element: Element::F32, dims: dims.to_vec() };
                 let ws = client.buffer(0, Space::Device, shape(&ws), &numbers(4 * 16 * 16, 0.05)).expect("weights");
                 let x = client.buffer(0, Space::Device, shape(&x), &numbers(8 * 16, 0.1)).expect("inputs");
-                let (results, end) = program.execute(&[&ws, &x], &[]).expect("a run").remove(0);
+                let (results, end) = program.execute(&[&ws, &x], &[], &[]).expect("a run").remove(0);
                 end.wait().expect("results");
                 let mut bytes = vec![0; 4 * 16 * 16 * 4];
                 results[0].read(0, &mut bytes).expect("its bytes");

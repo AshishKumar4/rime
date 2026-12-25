@@ -1107,18 +1107,40 @@ impl Args for PJRT_CopyToDeviceStream_AddChunk_Args {
     const SIZE: usize = std::mem::offset_of!(Self, transfer_complete) + size_of::<*mut PJRT_Event>();
 }
 
-/// The arguments of `PJRT_CopyToDeviceStream_TotalBytes`, `_GranuleSize` and `_CurrentBytes`, which are alike but for
-/// the name of the number they give.
 #[repr(C)]
-pub(crate) struct PJRT_CopyToDeviceStream_Bytes_Args {
+pub(crate) struct PJRT_CopyToDeviceStream_TotalBytes_Args {
     pub(crate) struct_size: usize,
     pub(crate) extension_start: *mut PJRT_Extension_Base,
     pub(crate) stream: *mut PJRT_CopyToDeviceStream,
-    pub(crate) bytes: i64,
+    pub(crate) total_bytes: i64,
 }
 
-impl Args for PJRT_CopyToDeviceStream_Bytes_Args {
-    const SIZE: usize = std::mem::offset_of!(Self, bytes) + size_of::<i64>();
+impl Args for PJRT_CopyToDeviceStream_TotalBytes_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, total_bytes) + size_of::<i64>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_CopyToDeviceStream_GranuleSize_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) stream: *mut PJRT_CopyToDeviceStream,
+    pub(crate) granule_size_in_bytes: i64,
+}
+
+impl Args for PJRT_CopyToDeviceStream_GranuleSize_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, granule_size_in_bytes) + size_of::<i64>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_CopyToDeviceStream_CurrentBytes_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) stream: *mut PJRT_CopyToDeviceStream,
+    pub(crate) current_bytes: i64,
+}
+
+impl Args for PJRT_CopyToDeviceStream_CurrentBytes_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, current_bytes) + size_of::<i64>();
 }
 
 #[repr(C)]
@@ -1734,11 +1756,11 @@ pub(crate) struct PJRT_Api {
     pub(crate) CopyToDeviceStream_AddChunk:
         Option<unsafe extern "C" fn(*mut PJRT_CopyToDeviceStream_AddChunk_Args) -> *mut PJRT_Error>,
     pub(crate) CopyToDeviceStream_TotalBytes:
-        Option<unsafe extern "C" fn(*mut PJRT_CopyToDeviceStream_Bytes_Args) -> *mut PJRT_Error>,
+        Option<unsafe extern "C" fn(*mut PJRT_CopyToDeviceStream_TotalBytes_Args) -> *mut PJRT_Error>,
     pub(crate) CopyToDeviceStream_GranuleSize:
-        Option<unsafe extern "C" fn(*mut PJRT_CopyToDeviceStream_Bytes_Args) -> *mut PJRT_Error>,
+        Option<unsafe extern "C" fn(*mut PJRT_CopyToDeviceStream_GranuleSize_Args) -> *mut PJRT_Error>,
     pub(crate) CopyToDeviceStream_CurrentBytes:
-        Option<unsafe extern "C" fn(*mut PJRT_CopyToDeviceStream_Bytes_Args) -> *mut PJRT_Error>,
+        Option<unsafe extern "C" fn(*mut PJRT_CopyToDeviceStream_CurrentBytes_Args) -> *mut PJRT_Error>,
     pub(crate) TopologyDescription_Create: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
     pub(crate) TopologyDescription_Destroy: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
     pub(crate) TopologyDescription_PlatformName: Option<unsafe extern "C" fn(*mut PJRT_TopologyDescription_PlatformName_Args) -> *mut PJRT_Error>,
