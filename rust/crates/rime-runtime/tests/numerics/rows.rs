@@ -965,11 +965,11 @@ fn gated_read_interleaved_forward_and_reverse_match_truth() {
 }
 
 #[test]
-fn rs2b_mhc_row_map_block_quant_and_table_mixed_sources_match_truth() {
+fn extended_mhc_row_map_block_quant_and_table_mixed_sources_match_truth() {
     let (gpu, mut stream, target) = device();
     let facts = NvidiaTargetFacts::for_sm(target).unwrap();
 
-    // 1. Row 20144 (R1b): MhcCollapsedNorm BF16 streams + F32 weight + F32 output + epilogue hook.
+    // 1. MhcCollapsedNorm BF16 streams + F32 weight + F32 output + epilogue hook.
     let rows = 4usize;
     let cols = 64usize;
     let streams = 4usize;
@@ -1044,9 +1044,9 @@ fn rs2b_mhc_row_map_block_quant_and_table_mixed_sources_match_truth() {
             want_mhc_y[r * cols + c] = rd[c] * inv * f64::from(w_host[c]) + f64::from(side_host[r * cols + c]);
         }
     }
-    assert_near("rs2b mhc_collapsed mixed+epilogue", &values(&mut stream, &mhc_y), &want_mhc_y, 1e-4);
+    assert_near("mhc_collapsed mixed+epilogue", &values(&mut stream, &mhc_y), &want_mhc_y, 1e-4);
 
-    // 2. Row 20142a: rime.row_map (Parted + RowSums).
+    // 2. rime.row_map (Parted + RowSums).
     let rm_prog = {
         let mut b = Builder::new(0);
         let a = b.side(HookDtype::Bf16, Index { group: false, row: Axis::EACH, col: Axis::Part { at: 0, count: 2 } }).unwrap();
@@ -1086,10 +1086,10 @@ fn rs2b_mhc_row_map_block_quant_and_table_mixed_sources_match_truth() {
             want_rm_sum[r] += v;
         }
     }
-    assert_near("rs2b row_map row out", &values(&mut stream, &rm_out), &want_rm_out, 1e-4);
-    assert_near("rs2b row_map rowsums", &values(&mut stream, &rm_sum), &want_rm_sum, 1e-3);
+    assert_near("row_map row out", &values(&mut stream, &rm_out), &want_rm_out, 1e-4);
+    assert_near("row_map rowsums", &values(&mut stream, &rm_sum), &want_rm_sum, 1e-3);
 
-    // 3. Row 20142b: BlockQuantize FP8 prologue (2-part transpose + kept_dtype), decoded_dtype,
+    // 3. BlockQuantize FP8 prologue (2-part transpose + kept_dtype), decoded_dtype,
     //    and scale_group_blocks=4 (FP8-capable targets only: sm_89+).
     if facts.supports_fp8 {
         let q_rows = 32usize;
@@ -1171,7 +1171,7 @@ fn rs2b_mhc_row_map_block_quant_and_table_mixed_sources_match_truth() {
         assert_eq!(&sc_host[4..8], &[105u8; 4], "group-4 zero row must use 1e-4/448 floor scale");
     }
 
-    // 4. Row 20143: MixedSources table-folded (`table_rows=6, want_dweights=true`) on real/emulated GPU.
+    // 4. MixedSources table-folded (`table_rows=6, want_dweights=true`) on real/emulated GPU.
     let ms_rows = 4usize;
     let ms_wrows = 2usize;
     let ms_r = 6usize;

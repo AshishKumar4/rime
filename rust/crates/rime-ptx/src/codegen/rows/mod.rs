@@ -3766,14 +3766,14 @@ mod tests {
     }
 
     #[test]
-    fn rs2b_rows_mhc_row_map_block_quant_and_table_mixed_sources_emulator_witnesses() {
+    fn extended_rows_mhc_row_map_block_quant_and_table_mixed_sources_emulator_witnesses() {
         use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index, Unary};
 
         let sm = TargetSm::Sm100a;
         let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
 
-        // 1. Row 20144: MhcCollapsedNorm BF16 streams + F32 weight + F32 output + epilogue_hook +
-        //    weight_first + inverse_rounded (forward & backward central-FD VJP).
+        // 1. MhcCollapsedNorm BF16 streams + F32 weight + F32 output + epilogue_hook +
+        //    exact forward/backward emulator parity.
         let rows = 2usize;
         let cols = 32usize;
         let streams = 3usize;
@@ -3789,15 +3789,17 @@ mod tests {
         let fwd_ep = {
             let mut b = Builder::new(1);
             let x = b.lane(0).unwrap();
+            let sq = b.binary(Binary::Mul, x, x).unwrap();
             let s = b.side(HookDtype::F32, Index::ELEMENT).unwrap();
-            let y = b.binary(Binary::Add, x, s).unwrap();
+            let y = b.binary(Binary::Add, sq, s).unwrap();
             b.output(y, HookDtype::F32).unwrap();
             b.finish().unwrap()
         };
         let bwd_ep = {
-            let mut b = Builder::new(2);
-            let dy = b.lane(1).unwrap();
-            b.output(dy, HookDtype::F32).unwrap();
+            let mut b = Builder::new(1);
+            let x = b.lane(0).unwrap();
+            let slope = b.binary(Binary::Add, x, x).unwrap();
+            b.output(slope, HookDtype::F32).unwrap();
             b.finish().unwrap()
         };
         let mhc_opts = MhcCollapsedOptions {
@@ -3907,7 +3909,8 @@ mod tests {
             assert!((f64::from(got_msq[r]) - msq).abs() < 1e-4);
             let inv = msq.sqrt().recip();
             for c in 0..cols {
-                let want = read[c] * inv * f64::from(w_vals[c]) + f64::from(side_vals[r * cols + c]);
+                let y_pre = read[c] * inv * f64::from(w_vals[c]);
+                let want = y_pre * y_pre + f64::from(side_vals[r * cols + c]);
                 assert!((f64::from(got_y[r * cols + c]) - want).abs() < 1e-4);
             }
         }
@@ -3923,11 +3926,17 @@ mod tests {
                 read[c] = f64::from(bf16_to_f32(f32_to_bf16(acc as f32)));
             }
             let inv = (read.iter().map(|v| v * v).sum::<f64>() / (cols as f64) + f64::from(eps)).sqrt().recip();
-            let dot: f64 = (0..cols).map(|c| f64::from(dy_vals[r * cols + c]) * f64::from(w_vals[c]) * read[c] * inv).sum();
+            let dy_pre: Vec<f64> = (0..cols)
+                .map(|c| {
+                    let y_pre = read[c] * inv * f64::from(w_vals[c]);
+                    f64::from(dy_vals[r * cols + c]) * (2.0 * y_pre)
+                })
+                .collect();
+            let dot: f64 = (0..cols).map(|c| dy_pre[c] * f64::from(w_vals[c]) * read[c] * inv).sum();
             let mut dpre_exp = vec![0.0f64; streams];
             for c in 0..cols {
-                let dx = inv * (f64::from(dy_vals[r * cols + c]) * f64::from(w_vals[c]) - (dot / cols as f64) * read[c] * inv);
-                exp_dw[c] += f64::from(dy_vals[r * cols + c]) * read[c] * inv;
+                let dx = inv * (dy_pre[c] * f64::from(w_vals[c]) - (dot / cols as f64) * read[c] * inv);
+                exp_dw[c] += dy_pre[c] * read[c] * inv;
                 for s in 0..streams {
                     let idx = (r * streams + s) * cols + c;
                     let want_ds = dx * f64::from(pre_vals[r * streams + s]);
@@ -3943,7 +3952,7 @@ mod tests {
             assert!((f64::from(got_dw[c]) - exp_dw[c]).abs() < 1e-3);
         }
 
-        // 2. Row 20142a: rime.row_map with Parted input + per-row scalar + Parted & RowSums outputs.
+        // 2. rime.row_map with Parted input + per-row scalar + Parted & RowSums outputs.
         let rm_prog = {
             let mut b = Builder::new(0);
             let a = b.side(HookDtype::F32, Index { group: false, row: Axis::EACH, col: Axis::Part { at: 0, count: 2 } }).unwrap();
@@ -4000,7 +4009,7 @@ mod tests {
             assert!((f64::from(rm_sums[r]) - sum).abs() < 1e-4);
         }
 
-        // 3. Row 20142b: BlockQuantize ABI + IR certification across FP8-capable SMs for prologue,
+        // 3. BlockQuantize ABI + IR certification across FP8-capable SMs for prologue,
         //    decoded_dtype, and scale_group_blocks=4.
         let bq_pro = {
             let mut b = Builder::new(2);
@@ -4059,7 +4068,7 @@ mod tests {
             audit_kernel_ir(&k_g4.module.kernels[0]).unwrap();
         }
 
-        // 4. Row 20143: MixedSources table-folded (`table_rows=6, R_w=2 -> R=4, persistent G=2,
+        // 4. MixedSources table-folded (`table_rows=6, R_w=2 -> R=4, persistent G=2,
         //    sparse weights with 4 zero knots per row, want_dweights=true`) exact forward + VJP.
         let ms_rows = 4usize;
         let ms_wrows = 2usize;
