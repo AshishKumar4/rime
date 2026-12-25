@@ -2129,9 +2129,9 @@ fn prefill_ring_stages(
 
 /// What a step of a prefill ring does, as `(bytes loaded, multiply-adds, steps whose products hold its slot)`: a
 /// forward's loads a tile of keys (or of their codes) and of values (none where they lie in the keys) and multiplies
-/// both, its slot held through the products of `blackwell_prefill_lookahead` steps; a backward's loads a tile of queries
-/// and of their output's gradient and makes the products its gradients take. A count past `u64` stays at its largest,
-/// which no step of a ring takes (`RingTiming::step`).
+/// both, its slot held through the products of `forward_held_steps`; a backward's loads a tile of queries and of their
+/// output's gradient and makes `S`'s and `dP`'s products and those its gradients take (`gradient_widths`). A count past
+/// `u64` stays at its largest, which no step of a ring takes (`RingTiming::step`).
 const fn prefill_step_work(
     req: AttentionPlanRequest,
     family: NvidiaIsaFamily,
@@ -2144,22 +2144,42 @@ const fn prefill_step_work(
     let bits = req.dtype.element_bits() as u64;
     let pairs = (block_q as u64).saturating_mul(block_kv as u64);
     let (rows, row_bits, widths, held_steps) = if is_bwd {
-        let key_widths = if req.makes.key_grads { hd.saturating_add(dv) } else { 0 };
-        let query_widths = if req.makes.query_grads { hd } else { 0 };
-        let widths = hd.saturating_add(dv).saturating_add(key_widths).saturating_add(query_widths);
+        let widths = hd.saturating_add(dv).saturating_add(gradient_widths(req.makes, hd, dv));
         (block_q, hd.saturating_add(dv).saturating_mul(bits), widths, 1)
     } else {
-        let key_bits = if req.staged_key_bytes > 0 { (req.staged_key_bytes as u64).saturating_mul(8) } else { hd.saturating_mul(bits) };
-        let value_bits = if req.values_in_key { 0 } else { dv.saturating_mul(bits) };
-        let held = if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
-            blackwell_prefill_lookahead(blackwell_prefill_consumers(block_q), block_kv, req.value_dim, stages, 512)
-        } else {
-            1
-        };
-        (block_kv, key_bits.saturating_add(value_bits), hd.saturating_add(dv), held)
+        let keys_staged = req.staged_key_bytes > 0;
+        let staged_bits = (req.staged_key_bytes as u64).saturating_mul(8);
+        let row_bits = forward_row_bits(keys_staged, staged_bits, req.values_in_key, hd, dv, bits);
+        (block_kv, row_bits, hd.saturating_add(dv), forward_held_steps(family, block_q, block_kv, req.value_dim, stages))
     };
     let bits_loaded = (rows as u64).saturating_mul(row_bits);
     (div_ceil_u64(bits_loaded, 8), pairs.saturating_mul(widths), held_steps)
+}
+
+/// The widths of the products a backward's gradients take beside `S`'s and `dP`'s: `dK`'s and `dV`'s, and `dQ`'s.
+const fn gradient_widths(makes: BackwardMakes, hd: u64, dv: u64) -> u64 {
+    let keys = if makes.key_grads { hd.saturating_add(dv) } else { 0 };
+    let queries = if makes.query_grads { hd } else { 0 };
+    keys.saturating_add(queries)
+}
+
+/// The bits of a forward's row of keys (`staged_bits` of codes where they are staged) and of values (none where they lie
+/// in the keys).
+const fn forward_row_bits(keys_staged: bool, staged_bits: u64, values_in_key: bool, hd: u64, dv: u64, bits: u64) -> u64 {
+    let keys = if keys_staged { staged_bits } else { hd.saturating_mul(bits) };
+    let values = if values_in_key { 0 } else { dv.saturating_mul(bits) };
+    keys.saturating_add(values)
+}
+
+/// The steps whose products hold a forward's stage: on Blackwell the tiles of scores its warpgroups hold at once
+/// (`blackwell_prefill_lookahead`), the next one's multiplied before this one's values; one elsewhere.
+const fn forward_held_steps(family: NvidiaIsaFamily, block_q: u32, block_kv: u32, value_dim: u32, stages: u32) -> u32 {
+    match family {
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+            blackwell_prefill_lookahead(blackwell_prefill_consumers(block_q), block_kv, value_dim, stages, 512)
+        }
+        _ => 1,
+    }
 }
 
 /// The tile `(block_q, block_kv)` found with `stages` stages, with one more at a time while its ring takes more

@@ -4025,6 +4025,36 @@ private theorem element_bits_spec (dt : codegen.ir.MmaDType) :
     codegen.ir.MmaDType.element_bits dt ⦃ b => b.val = mmaElemBits dt ⦄ := by
   cases dt <;> simp [codegen.ir.MmaDType.element_bits, mmaElemBits]
 
+/-- `gradient_widths` never panics: its sums saturate. -/
+@[step]
+private theorem gradient_widths_spec (makes : codegen.attention.plan.BackwardMakes) (hd dv : Std.U64) :
+    codegen.attention.plan.gradient_widths makes hd dv ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.gradient_widths
+  obtain ⟨kg, qg, _⟩ := makes
+  cases kg <;> cases qg <;> exact (WP.spec_ok _).mpr trivial
+
+/-- `forward_row_bits` never panics: its counts saturate. -/
+@[step]
+private theorem forward_row_bits_spec (keys_staged : Bool) (staged_bits : Std.U64) (values_in_key : Bool)
+    (hd dv bits : Std.U64) :
+    codegen.attention.plan.forward_row_bits keys_staged staged_bits values_in_key hd dv bits ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.forward_row_bits
+  cases keys_staged <;> cases values_in_key <;> exact (WP.spec_ok _).mpr trivial
+
+/-- `forward_held_steps` never panics. -/
+@[step]
+private theorem forward_held_steps_spec (family : codegen.legalize.NvidiaIsaFamily)
+    (block_q block_kv value_dim stages : Std.U32) :
+    codegen.attention.plan.forward_held_steps family block_q block_kv value_dim stages ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.forward_held_steps
+  cases family
+  · exact (WP.spec_ok _).mpr trivial
+  · exact (WP.spec_ok _).mpr trivial
+  · apply WP.spec_bind (blackwell_prefill_consumers_spec block_q)
+    rintro c ⟨hc1, -, -⟩
+    exact WP.spec_mono (blackwell_prefill_lookahead_spec c block_kv value_dim stages 512#u32 hc1) (fun _ _ => trivial)
+  · exact (WP.spec_ok _).mpr trivial
+
 /-- `prefill_step_work` never panics: its counts saturate. -/
 @[step]
 private theorem prefill_step_work_spec (req : codegen.attention.plan.AttentionPlanRequest)
@@ -4032,7 +4062,8 @@ private theorem prefill_step_work_spec (req : codegen.attention.plan.AttentionPl
     codegen.attention.plan.prefill_step_work req family is_bwd block_q block_kv stages ⦃ _ => True ⦄ := by
   unfold codegen.attention.plan.prefill_step_work
   simp only [core.num.U64.saturating_mul, lift, bind_ok]
-  step*
+  step as ⟨i, _⟩
+  split <;> step*
 
 /-- `prefill_ring_stages` never panics. -/
 @[step]
@@ -4090,9 +4121,9 @@ private theorem deepen_prefill_spec (req : codegen.attention.plan.AttentionPlanR
             intro rr hrr
             cases rr with
             | Ok deeper =>
-              refine (WP.spec_ok _).mpr ⟨⟨by omega, hrr⟩, ?_⟩
-              show want.val - next.val + 1 < want.val - s.val + 1
-              omega
+              have hn1 : 1 ≤ next.val := by omega
+              have hdec : want.val - next.val + 1 < want.val - s.val + 1 := by omega
+              exact (WP.spec_ok _).mpr ⟨⟨hn1, hrr⟩, hdec⟩
             | Err _ =>
               refine (WP.spec_ok _).mpr ⟨⟨hs1, hsok⟩, ?_⟩
               show want.val - s.val + 0 < want.val - s.val + 1
@@ -4148,13 +4179,13 @@ private theorem pick_prefill_staged_spec
       obtain ⟨bq, bkv, res⟩ := t
       dsimp only
       cases ringless
-      · rw [ite_eq_right Bool.false_ne_true]
+      · simp only [Bool.false_eq_true, ↓reduceIte]
         split
         · exact (WP.spec_ok _).mpr ⟨hs1, hsone, hr⟩
         · apply WP.spec_bind (deepen_prefill_spec req facts1 is_bwd s bq bkv res hs1 hr)
           rintro ⟨s', bq', bkv', res'⟩ ⟨hs1', hok'⟩
           exact (WP.spec_ok _).mpr ⟨hs1', fun hd => absurd (hring.trans hd) (by decide), hok'⟩
-      · rw [ite_eq_left rfl]
+      · simp only [↓reduceIte]
         exact (WP.spec_ok _).mpr ⟨hs1, hsone, hr⟩
     | Err e =>
       dsimp only
