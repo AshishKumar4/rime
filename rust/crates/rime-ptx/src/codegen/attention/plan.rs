@@ -268,13 +268,13 @@ const fn values_fit_keys(values_in_key: bool, head_dim: u32, value_dim: u32) -> 
     !values_in_key || value_dim <= head_dim
 }
 
-/// Whether `req`'s output gradient arrives as `family`'s products take it: in the call's type, or in fp32 beside 16-bit
-/// operands (`AttentionPlanRequest::split_grads`) where a prefill backward's products are `mma.sync`'s, which take its
-/// halves from registers (`attention::products_family`).
-const fn takes_split_grads(req: AttentionPlanRequest, family: NvidiaIsaFamily) -> bool {
-    !req.split_grads
-        || (matches!(req.kind, AttentionScheduleKind::PrefillBackward)
-            && passes_take(req.dtype)
+/// Whether a request of `kind` in `dtype` takes its output gradient as `family`'s products do: in the call's type, or in
+/// fp32 beside 16-bit operands (`split_grads`, `AttentionPlanRequest::split_grads`) where a prefill backward's products
+/// are `mma.sync`'s, which take its halves from registers (`attention::products_family`).
+const fn takes_split_grads(split_grads: bool, kind: AttentionScheduleKind, dtype: MmaDType, family: NvidiaIsaFamily) -> bool {
+    !split_grads
+        || (matches!(kind, AttentionScheduleKind::PrefillBackward)
+            && passes_take(dtype)
             && !matches!(family, NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem))
 }
 
@@ -300,7 +300,7 @@ fn check_attention_request(
     if !dtype_supported_on(facts.target_sm, req.dtype) || req.dtype.is_block_scaled_fp4() {
         return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
     }
-    if !takes_split_grads(req, facts.family) {
+    if !takes_split_grads(req.split_grads, req.kind, req.dtype, facts.family) {
         return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
     }
     if req.uses_pdl && !facts.supports_pdl {
@@ -2198,13 +2198,7 @@ const fn prefill_step_work(
     let pairs = (block_q as u64).saturating_mul(block_kv as u64);
     let (rows, row_bits, widths, held_steps) = if is_bwd {
         let grad_bits = grad_dtype(req.dtype, req.split_grads).element_bits() as u64;
-        let halves = if !req.split_grads {
-            0
-        } else if req.makes.key_grads {
-            dv.saturating_mul(2)
-        } else {
-            dv
-        };
+        let halves = halved_widths(req.split_grads, req.makes.key_grads, dv);
         let widths = hd.saturating_add(dv).saturating_add(gradient_widths(req.makes, hd, dv)).saturating_add(halves);
         (block_q, hd.saturating_mul(bits).saturating_add(dv.saturating_mul(grad_bits)), widths, 1)
     } else {
@@ -2215,6 +2209,18 @@ const fn prefill_step_work(
     };
     let bits_loaded = (rows as u64).saturating_mul(row_bits);
     (div_ceil_u64(bits_loaded, 8), pairs.saturating_mul(widths), held_steps)
+}
+
+/// The widths of the products a backward of an fp32 output gradient takes once more for its second half (`split_grads`):
+/// `dP`'s, and `dV`'s where it makes the keys' gradients (`key_grads`).
+const fn halved_widths(split_grads: bool, key_grads: bool, dv: u64) -> u64 {
+    if !split_grads {
+        0
+    } else if key_grads {
+        dv.saturating_mul(2)
+    } else {
+        dv
+    }
 }
 
 /// The widths of the products a backward's gradients take beside `S`'s and `dP`'s: `dK`'s and `dV`'s, and `dQ`'s.
