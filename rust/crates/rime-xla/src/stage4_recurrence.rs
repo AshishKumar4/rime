@@ -3080,7 +3080,10 @@ mod tests {
         // compiled.
         let table = 3u64;
         let slots = |count: u64| tensor(Dtype::F32, &[b, count, hv, d, d]);
+        // The chunk table's words, and the forks table's (each chunk's slot entered, held slot left and the
+        // document whose entry write it adds).
         let words = || tensor(Dtype::S32, &[b, table, u64::from(CHUNK_TABLE_WORDS)]);
+        let forks = || tensor(Dtype::S32, &[b, table, 3]);
         let forked_attrs = |states: bool| -> Vec<(String, AttrValue)> {
             // The states' walk takes its given memories in the entering state's place; its gradient's states its
             // rule.
@@ -3100,7 +3103,7 @@ mod tests {
                 composite_name: COMPOSITE_RECURRENCE_CHUNK_H.into(),
                 composite_version: 1,
                 target: b300,
-                operands: vec![keys(), tokens(d), tokens(d), gates(), slots(2), words(), words(), slots(2)],
+                operands: vec![keys(), tokens(d), tokens(d), gates(), slots(2), words(), forks(), slots(2)],
                 results: vec![tensor(Dtype::F32, &[b, hv, table, d, d]), tokens(d), state(), slots(1)],
                 attrs: forked_attrs(true),
                 has_inplace_accumulator: false,
@@ -3109,7 +3112,7 @@ mod tests {
                 composite_name: COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH.into(),
                 composite_version: 1,
                 target: b300,
-                operands: vec![keys(), keys(), tokens(d), tokens(d), gates(), state(), words(), words()],
+                operands: vec![keys(), keys(), tokens(d), tokens(d), gates(), state(), words(), forks()],
                 results: vec![tensor(Dtype::F32, &[b, hv, table, d, d]), slots(2), tokens(d), slots(1), slots(2)],
                 attrs: forked_attrs(false),
                 has_inplace_accumulator: false,
