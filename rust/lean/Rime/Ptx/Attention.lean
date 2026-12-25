@@ -618,7 +618,7 @@ private def PrefillCandOk
       stages.val staged (!is_bwd || makes.query_grads)
       (ownsProbTile facts.family block_kv.val head_dim.val value_dim.val (!is_bwd || makes.key_grads) keeps) ≤ res.smem_bytes.val) ∧
   res.smem_bytes.val ≤ facts.max_smem_bytes.val ∧
-  128 ≤ res.threads_per_block.val ∧ res.threads_per_block.val ≤ 384 ∧
+  128 ≤ res.threads_per_block.val ∧ res.threads_per_block.val ≤ 1024 ∧
   res.threads_per_block.val ≤ facts.max_threads_per_block.val ∧
   res.tmem_columns.val ≤ facts.max_tmem_columns.val ∧ res.tmem_columns.val ≤ 512 ∧
   (facts.family = .BlackwellTcgen05Tmem →
@@ -663,7 +663,7 @@ def AttentionPlanOk (p : codegen.attention.plan.AttentionLaunchPlan)
   p.gqa_ratio.val ≥ 1 ∧ req.num_q_heads.val % req.num_kv_heads.val = 0 ∧
   1 ≤ p.gqa_group_tile.val ∧
   1 ≤ p.stages.val ∧
-  128 ≤ p.threads_per_block.val ∧ p.threads_per_block.val ≤ 384 ∧
+  128 ≤ p.threads_per_block.val ∧ p.threads_per_block.val ≤ 1024 ∧
   p.threads_per_block.val ≤ facts.max_threads_per_block.val ∧
   p.smem_bytes.val ≤ facts.max_smem_bytes.val ∧
   p.tmem_columns.val ≤ facts.max_tmem_columns.val ∧ p.tmem_columns.val ≤ 512 ∧
@@ -1711,6 +1711,166 @@ private theorem values_share_keys_spec (is_bwd values_in_key : Bool)
         simp [valuesShareKeys, hs']
   · simp [valuesShareKeys]
 
+/-- A thread's words of a Hopper forward's probabilities (`hopper_probability_words`): four a step of at least 8 keys,
+and one step at least, at most `2^31`. -/
+@[step]
+private theorem hopper_probability_words_spec (dtype : codegen.ir.MmaDType) (block_kv : Std.U32) :
+    codegen.attention.plan.hopper_probability_words dtype block_kv ⦃ w => 4 ≤ w.val ∧ w.val ≤ 2147483648 ⦄ := by
+  unfold codegen.attention.plan.hopper_probability_words
+  have hk : codegen.ir.MmaDType.wgmma_k dtype ⦃ k => 8 ≤ k.val ⦄ := by
+    cases dtype <;> simp [codegen.ir.MmaDType.wgmma_k]
+  apply WP.spec_bind hk
+  intro k hk8
+  step as ⟨steps, hsteps⟩
+  split
+  · simp only [WP.spec_ok]
+    decide
+  · rename_i hne
+    have hne' : steps.val ≠ 0 := fun h => hne (by scalar_tac)
+    have hs : steps.val ≤ 536870911 := by
+      have hb : block_kv.val ≤ 4294967295 := by scalar_tac
+      rw [hsteps]
+      calc block_kv.val / k.val ≤ block_kv.val / 8 := Nat.div_le_div_left hk8 (by decide)
+        _ ≤ 4294967295 / 8 := Nat.div_le_div_right hb
+        _ = 536870911 := by decide
+    step as ⟨w, hw⟩
+    exact ⟨by omega, by omega⟩
+
+/-- `probability_slot_bytes` never panics. -/
+@[step]
+private theorem probability_slot_bytes_spec (dtype : codegen.ir.MmaDType) (block_kv : Std.U32) :
+    codegen.attention.plan.probability_slot_bytes dtype block_kv ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.probability_slot_bytes
+  step as ⟨w, _⟩
+  simp only [lift, bind_ok]
+  split
+  · simp only [WP.spec_ok]
+  · step as ⟨c, _⟩
+
+/-- The consumer warpgroups of a Hopper forward that takes every part of its values (`hopper_value_warpgroups`): at least
+one, and at most seven, which with the loader's are a CTA's 1024 threads. -/
+@[step]
+private theorem hopper_value_warpgroups_spec (hopper_forward shares : Bool) (dtype : codegen.ir.MmaDType)
+    (block_q block_kv value_dim : Std.U32) :
+    codegen.attention.plan.hopper_value_warpgroups hopper_forward shares dtype block_q block_kv value_dim ⦃ r =>
+      match r with
+      | some w => 1 ≤ w.val ∧ w.val ≤ 7
+      | none => True ⦄ := by
+  unfold codegen.attention.plan.hopper_value_warpgroups
+  step as ⟨parts, hparts⟩
+  step as ⟨rows, hrows⟩
+  have hpos : 0 < parts.val := by rw [hparts]; exact valueParts_pos false value_dim.val
+  split
+  · split
+    · split
+      · simp only [WP.spec_ok]
+      · split
+        · simp only [WP.spec_ok]
+        · rename_i hr0
+          have hr0' : 0 < rows.val := by scalar_tac
+          step as ⟨b, _⟩
+          split
+          · split
+            · simp only [WP.spec_ok]
+            · step as ⟨q, hq⟩
+              split
+              · simp only [WP.spec_ok]
+              · have hrq : rows.val ≤ 7 / parts.val := by scalar_tac
+                have hw7 : rows.val * parts.val ≤ 7 := (Nat.le_div_iff_mul_le hpos).mp hrq
+                have hw1 : 1 ≤ rows.val * parts.val := Nat.mul_pos hr0' hpos
+                step as ⟨warpgroups, hwg⟩
+                rw [← hwg] at hw7 hw1
+                step as ⟨total, _⟩
+                apply WP.spec_bind (hopper_setmaxnreg_budgets_spec total 1#u32)
+                rintro ⟨_, registers⟩ _
+                step as ⟨vpart, _⟩
+                step as ⟨half_part, _⟩
+                apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
+                · split <;> simp only [WP.spec_ok]
+                intro outputs _
+                step as ⟨tile_groups, _⟩
+                apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
+                · split <;> simp only [WP.spec_ok]
+                intro score_groups _
+                step as ⟨words, _⟩
+                split
+                · simp only [WP.spec_ok]
+                · step as ⟨free, _⟩
+                  step as ⟨quarter, _⟩
+                  split
+                  · simp only [WP.spec_ok]
+                  · step as ⟨held, _⟩
+                    step as ⟨left, _⟩
+                    split
+                    · simp only [WP.spec_ok]
+                    · simp only [WP.spec_ok]
+                      exact ⟨hw1, hw7⟩
+          · simp only [WP.spec_ok]
+    · simp only [WP.spec_ok]
+  · simp only [WP.spec_ok]
+
+/-- The shared memory with a Hopper forward's slots of probabilities (`with_probability_slots`): no less than its ring's. -/
+@[step]
+private theorem with_probability_slots_spec (ring : Std.U32) (vw : Option Std.U32) (dtype : codegen.ir.MmaDType)
+    (local_q block_kv : Std.U32) :
+    codegen.attention.plan.with_probability_slots ring vw dtype local_q block_kv ⦃ r =>
+      match r with
+      | .Ok v => ring.val ≤ v.val
+      | .Err _ => True ⦄ := by
+  unfold codegen.attention.plan.with_probability_slots
+  cases vw with
+  | none => simp [WP.spec_ok]
+  | some w =>
+    simp only []
+    step as ⟨o⟩
+    apply WP.spec_bind (Pₘ := fun (_ : Option Std.U32) => True)
+    · split
+      · simp only [WP.spec_ok]
+      · step as ⟨i, _⟩
+    intro slots _
+    split
+    · simp only [WP.spec_ok]
+    · rename_i slots1
+      simp only [lift, bind_ok]
+      cases hadd : U32.checked_add ring slots1
+      · simp only [WP.spec_ok]
+      · rename_i bytes
+        have hb := attn_u32_checked_add_some hadd
+        simp only [WP.spec_ok]
+        omega
+
+/-- `forward_part_ctas` never panics. -/
+@[step]
+private theorem forward_part_ctas_spec (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
+    (values_in_key : Bool) (staged block_q block_kv value_dim : Std.U32) :
+    codegen.attention.plan.forward_part_ctas family dtype values_in_key staged block_q block_kv value_dim
+      ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.forward_part_ctas
+  step as ⟨parts, _⟩
+  apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
+  · cases family <;> simp only [WP.spec_ok]
+  intro hopper _
+  step as ⟨part, _⟩
+  step as ⟨o, _⟩
+  step as ⟨o1, _⟩
+  apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
+  · split
+    · simp only [WP.spec_ok]
+    · split
+      · simp only [WP.spec_ok]
+      · exact WP.spec_mono (values_share_keys_spec _ _ _ _ _ _ _ _) (fun _ _ => trivial)
+  intro shares _
+  step as ⟨o2, _⟩
+  split <;> simp only [WP.spec_ok]
+
+/-- `hopper_takes_parts` never panics. -/
+@[step]
+private theorem hopper_takes_parts_spec (req : codegen.attention.plan.AttentionPlanRequest) :
+    codegen.attention.plan.hopper_takes_parts req ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.hopper_takes_parts
+  step as ⟨part_ctas⟩
+  step as ⟨parts, _⟩
+
 /-- The types of a warp MMA other than Blackwell's (`warp_mma_takes`): 16-bit, and TF32 off Hopper. -/
 private theorem warp_mma_takes_spec (is_hopper : Bool) (dtype : codegen.ir.MmaDType) :
     codegen.attention.plan.warp_mma_takes is_hopper dtype ⦃ b =>
@@ -2300,7 +2460,7 @@ private theorem derive_prefill_resources_spec
           (prefillLocalDv cfg.family cfg.is_bwd cfg.values_in_key cfg.dtype cfg.staged_key_bytes.val cfg.block_kv.val
             cfg.value_dim.val) cfg.block_kv.val cfg.stages.val
           cfg.staged_key_bytes.val cfg.query_grads (ownsProbTile cfg.family cfg.block_kv.val cfg.head_dim.val cfg.value_dim.val cfg.key_grads cfg.keeps_probabilities) ≤ res.smem_bytes.val ∧
-        128 ≤ res.threads_per_block.val ∧ res.threads_per_block.val ≤ 384 ∧
+        128 ≤ res.threads_per_block.val ∧ res.threads_per_block.val ≤ 1024 ∧
         res.tmem_columns.val ≤ 512 ∧
         (cfg.family = .BlackwellTcgen05Tmem →
           32 ≤ res.tmem_columns.val ∧
@@ -2400,10 +2560,22 @@ private theorem derive_prefill_resources_spec
           intro r1 hr1
           cases r1 with
           | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
-          | Ok smem =>
+          | Ok ring =>
             simp only [attn_try_branch_ok, bind_ok]
             dsimp only at hr1
             rw [hnif, hlq_eq, hlkv_eq, hld] at hr1
+            -- A Hopper forward that takes every part of its values has its slots of probabilities past the ring.
+            apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
+            · split <;> simp only [WP.spec_ok]
+            intro b4 _
+            step as ⟨vw, hvw⟩
+            step as ⟨r3, hr3⟩
+            cases r3
+            case Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+            rename_i smem
+            simp only [attn_try_branch_ok, bind_ok]
+            dsimp only at hr3
+            replace hr1 := le_trans hr1 hr3
             have hbits : codegen.ir.MmaDType.element_bits cfg.dtype ⦃ b => b.val = mmaElemBits cfg.dtype ⦄ := by
               generalize cfg.dtype = dt
               cases dt <;> simp [codegen.ir.MmaDType.element_bits, mmaElemBits]
@@ -2442,7 +2614,8 @@ private theorem derive_prefill_resources_spec
                 · rw [← hpc hbw hfw]
                   have hneed := hf hfw
                   rwa [hfw] at hneed
-              -- Every family's thread count lies in `128..=384`: a backward's 128, or 256 with two or four column groups.
+              -- Every family's thread count lies in `128..=1024`: a backward's 128, or 256 with two or four column groups, and a
+              -- Hopper forward's warpgroups beside its loader, at most seven.
               step as ⟨wide, _⟩
               split
               · split_ifs <;> simp only [WP.spec_ok] <;> exact ⟨hr1, by decide, by decide, hr2.2.1, htm⟩
@@ -2459,11 +2632,19 @@ private theorem derive_prefill_resources_spec
                     · simp only [WP.spec_ok]
                       exact ⟨hr1, by decide, by decide, hr2.2.1, htm⟩
                 · simp only [↓reduceIte]
-                  split
-                  · simp only [WP.spec_ok]
-                    exact ⟨hr1, by decide, by decide, hr2.2.1, htm⟩
-                  · simp only [WP.spec_ok]
-                    exact ⟨hr1, by decide, by decide, hr2.2.1, htm⟩
+                  cases vw with
+                  | none =>
+                    simp only
+                    split
+                    · simp only [WP.spec_ok]
+                      exact ⟨hr1, by decide, by decide, hr2.2.1, htm⟩
+                    · simp only [WP.spec_ok]
+                      exact ⟨hr1, by decide, by decide, hr2.2.1, htm⟩
+                  | some w =>
+                    obtain ⟨hw1, hw7⟩ := hvw
+                    step as ⟨i, hi⟩
+                    step as ⟨t, ht⟩
+                    exact ⟨hr1, by scalar_tac, by scalar_tac, hr2.2.1, htm⟩
 
 @[step]
 private theorem walks_one_key_tile_spec (is_bwd : Bool) (mask : codegen.attention.AttentionMask)
@@ -2601,7 +2782,7 @@ private theorem try_prefill_candidate_spec
             (prefillLocalDv facts.family is_bwd values_in_key dtype staged.val block_kv.val value_dim.val) block_kv.val
             stages.val staged.val (!is_bwd || makes.query_grads)
             (ownsProbTile facts.family block_kv.val head_dim.val value_dim.val (!is_bwd || makes.key_grads) keeps) ≤ res.smem_bytes.val) →
-        128 ≤ res.threads_per_block.val → res.threads_per_block.val ≤ 384 → res.tmem_columns.val ≤ 512 →
+        128 ≤ res.threads_per_block.val → res.threads_per_block.val ≤ 1024 → res.tmem_columns.val ≤ 512 →
         (facts.family = .BlackwellTcgen05Tmem →
           32 ≤ res.tmem_columns.val ∧
           (is_bwd = true →
@@ -2620,7 +2801,7 @@ private theorem try_prefill_candidate_spec
           match r with
           | .Err _ => True
           | .Ok res => PrefillCandOk facts is_bwd dtype mask keeps staged.val values_in_key makes block_q block_kv head_dim value_dim stages res ⦄ := by
-      intro res hsm h128 h384 h512 hbw
+      intro res hsm h128 h1024 h512 hbw
       by_cases hsmx : res.smem_bytes > facts.max_smem_bytes
       · simp only [hsmx, ↓reduceIte, WP.spec_ok]
       · simp only [hsmx, ↓reduceIte]
@@ -2630,7 +2811,7 @@ private theorem try_prefill_candidate_spec
           by_cases htpx : res.threads_per_block > facts.max_threads_per_block
           · simp only [htpx, ↓reduceIte, WP.spec_ok]
           · simp only [htpx, ↓reduceIte, WP.spec_ok, PrefillCandOk]
-            exact ⟨hrv, hsm, by scalar_tac, h128, h384, by scalar_tac, by scalar_tac, h512, hbw⟩
+            exact ⟨hrv, hsm, by scalar_tac, h128, h1024, by scalar_tac, by scalar_tac, h512, hbw⟩
     have hbkv : block_kv.val ≤ 256 := hrv.2.1
     step as ⟨b, hb⟩
     cases b
@@ -2805,7 +2986,13 @@ private theorem pick_prefill_for_stages_spec
         rw [WP.spec_ok]; exact hr
     cases hfc : facts.family
     · exact h64
-    · exact pick_prefill_rows_spec req facts 128#u32 stages
+    · -- 64 rows where the CTA takes every part of the values (`hopper_takes_parts`), else 128.
+      dsimp only
+      step as ⟨b⟩
+      apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
+      · split <;> simp only [WP.spec_ok]
+      intro r64 _
+      exact pick_prefill_rows_spec req facts r64 stages
     · -- Two warpgroups of 128 rows where they fit, else the rows the Hopper and older tiles have.
       dsimp only
       step as ⟨r, hr⟩
@@ -4708,7 +4895,7 @@ private theorem plan_decode_forward_spec
     dsimp only at hr ⊢
     obtain ⟨hst1, hcand⟩ := hr
     have hcand' := hcand
-    obtain ⟨htiles, _, hsm_max, htp128, htp384, htp_hw, htm_hw, htm512, _⟩ := hcand'
+    obtain ⟨htiles, _, hsm_max, htp128, htp1024, htp_hw, htm_hw, htm512, _⟩ := hcand'
     have hbq_pos : block_q.val > 0 := by
       cases hfam_c : facts.family with
       | BlackwellTcgen05Tmem =>
@@ -4776,6 +4963,7 @@ private theorem plan_decode_forward_spec
         · rename_i hreq
           refine (WP.spec_ok _).mpr ⟨by scalar_tac, fun hd => absurd (hdirect.mpr hd) hnd, fun _ _ => rfl⟩
         · rename_i hreq
+          step as ⟨part_ctas⟩
           step as ⟨c1, _⟩
           step as ⟨c2, _⟩
           step as ⟨ctas, _⟩
@@ -4826,7 +5014,7 @@ private theorem plan_decode_forward_spec
     unfold AttentionPlanOk
     dsimp only
     refine ⟨rfl, rfl, rfl, hhd_pos, hvd_pos, hbq_pos, hbkv_pos,
-      hq_lo, hq_hi, hgqa_eq, hgqa_ge1, hgqa_mod, hp1, hst1, htp128, htp384, htp_hw,
+      hq_lo, hq_hi, hgqa_eq, hgqa_ge1, hgqa_mod, hp1, hst1, htp128, htp1024, htp_hw,
       hsm_max, htm_hw, htm512, hk1, hk_le,
       fun hk hpos => hk_req (hk.resolve_right hnot_dm) hpos,
       fun _ => ⟨rfl, fun h => (by cases h)⟩, hpdl_ok,

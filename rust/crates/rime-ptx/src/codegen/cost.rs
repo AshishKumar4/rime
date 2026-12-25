@@ -21,7 +21,7 @@ use crate::codegen::attention::{
 };
 use crate::codegen::attention::plan::{
     AttentionLaunchPlan, AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind,
-    blackwell_prefill_consumers, prefill_pv_k, value_part, value_parts,
+    blackwell_prefill_consumers, forward_part_ctas, prefill_pv_k, value_part, value_parts,
     values_share_keys,
 };
 use crate::codegen::certify::EmitError;
@@ -487,7 +487,8 @@ fn prefill_key_tiles(req: &AttentionPlanRequest, block_q: u32, block_kv: u32) ->
         .collect()
 }
 
-/// What a prefill forward of `plan` makes the device do. Each part of the value head (`value_parts`, a CTA's) walks the
+/// What a prefill forward of `plan` makes the device do. Each part of the value head (`value_parts`, a CTA's, or a
+/// warpgroup's of one CTA that takes them all, `forward_part_ctas`, whose scores the first part's finds once) walks the
 /// tiles of keys: both products of every softmax warpgroup over the heads' tile columns, the scores' by the query and key
 /// heads and `P · V`'s by its part of the values (Lean `forwardMacs`), a probability for each score (masked ones on the
 /// tiles a mask cuts), its stage of keys and of its values unless it reads them from the keys' (`values_share_keys`), and
@@ -519,20 +520,26 @@ fn attention_work_with_grid(
     let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
     let shares =
         values_share_keys(false, req.values_in_key, req.staged_key_bytes, cta_div, plan.block_kv, pv_k, part_bytes, value_bytes);
+    // The CTAs of each tile of queries: each scores its queries and stages its keys, and one that takes every part of the
+    // values (`forward_part_ctas`) hands its probabilities to the other parts' warpgroups through shared memory.
+    let part_ctas = forward_part_ctas(plan.family, req.dtype, req.values_in_key, req.staged_key_bytes, plan.block_q, plan.block_kv, value_cols);
+    let handed = f64::from(u32::from(part_ctas < parts)) * (f64::from(parts) - 1.0);
     let (head_cols, part, pv_k, parts) = (f64::from(head_cols), f64::from(part), f64::from(pv_k), f64::from(parts));
+    let part_ctas = f64::from(part_ctas);
     let element = f64::from(req.dtype.element_bits()) / 8.0;
     let rows = f64::from(req.seq_q) * heads;
-    let scores = parts * walked * block_q * block_kv * heads;
+    let scores = part_ctas * walked * block_q * block_kv * heads;
     // A mask cuts the tiles that hold the diagonal or the end of the keys, which take a compare and a select a score.
     let cut = match req.mask {
         AttentionMask::Full => f64::from(u32::from(!req.seq_kv.is_multiple_of(plan.block_kv))) * tiles.len() as f64,
         _ => (block_q / block_kv).ceil().max(1.0) * tiles.len() as f64,
     }
     .min(walked)
-        * parts;
-    let mut work = products_of(req.dtype, 2.0 * parts * walked * block_q * (block_kv * head_cols + pv_k * part) * heads)?;
+        * part_ctas;
+    let mut work =
+        products_of(req.dtype, 2.0 * walked * block_q * (part_ctas * block_kv * head_cols + parts * pv_k * part) * heads)?;
     let stage_bytes = (block_kv * head_cols + if shares { 0.0 } else { pv_k * part }) * element;
-    let staged = parts * (walked * stage_bytes * heads + rows * head_cols * element);
+    let staged = part_ctas * (walked * stage_bytes * heads + rows * head_cols * element);
     let consumers = f64::from(match plan.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
             blackwell_prefill_consumers(plan.block_q / if plan.uses_cta_group_2 { 2 } else { 1 })
@@ -542,7 +549,7 @@ fn attention_work_with_grid(
     });
     let outputs = rows * f64::from(req.value_dim) * 4.0;
     let values = if req.values_in_key { 0.0 } else { f64::from(req.value_dim) };
-    work.exponentials = scores + parts * walked * block_q * heads;
+    work.exponentials = scores + part_ctas * walked * block_q * heads;
     work.operations = 4.0 * scores + 3.0 * cut * block_q * block_kv * heads;
     work.conversions = scores / 2.0;
     work.device_bytes = rows * f64::from(req.head_dim) * element
@@ -550,9 +557,13 @@ fn attention_work_with_grid(
         + outputs
         + 2.0 * rows * 4.0;
     work.l2_bytes = staged + outputs;
-    // Each warpgroup's products read its queries, the keys and the values of a tile.
-    work.shared_bytes =
-        staged + parts * walked * (block_q * head_cols + consumers * (block_kv * head_cols + pv_k * part)) * element * heads;
+    // Each warpgroup's products read its queries, the keys and the values of a tile, and the probabilities each tile
+    // hands over are written once and read by each other part.
+    work.shared_bytes = staged
+        + walked * (part_ctas * (block_q * head_cols + consumers * block_kv * head_cols) + parts * consumers * pv_k * part)
+            * element
+            * heads
+        + if handed > 0.0 { (1.0 + handed) * walked * block_q * block_kv * element * heads } else { 0.0 };
     work.kernels = 1.0;
     let steps = longest * consumers;
     let waited = Chain { products: 2.0 * steps, columns: steps * (block_kv + part), barriers: steps, ..Chain::default() };
@@ -582,7 +593,7 @@ fn attention_launch_geometry_with_grid(
         * i64::from(req.num_q_heads)
         * i64::from(grid_z.0.max(1))
         * i64::from(plan.cluster_ctas.max(1))
-        * i64::from(value_parts(false, plan.value_dim));
+        * i64::from(forward_part_ctas(plan.family, req.dtype, req.values_in_key, req.staged_key_bytes, plan.block_q, plan.block_kv, plan.value_dim));
     let by_threads = facts.resident_threads / plan.threads_per_block.max(1);
     let by_memory = facts.max_smem_bytes / plan.smem_bytes.max(1);
     let by_tmem = facts.max_tmem_columns.checked_div(plan.tmem_columns).unwrap_or(u32::MAX);
@@ -2139,6 +2150,31 @@ mod tests {
             assert_eq!(work.flops, 2.0 * macs as f64, "{sm:?}");
             let apart = attention_work(&AttentionPlanRequest { values_in_key: false, ..req }, &plan).unwrap();
             assert_eq!(apart.device_bytes - work.device_bytes, 1024.0 * 400.0 * 2.0, "{sm:?}");
+        }
+    }
+
+    /// Absorbed MLA, values the keys' leading 512 columns: on Hopper one CTA scores each tile once for both parts of 256,
+    /// so the call multiplies the scores once and `P · V` over every part; elsewhere each part's CTA scores them again.
+    #[test]
+    fn a_hopper_cta_of_every_value_part_scores_once() {
+        let req = AttentionPlanRequest {
+            num_q_heads: 16,
+            num_kv_heads: 1,
+            head_dim: 576,
+            value_dim: 512,
+            values_in_key: true,
+            ..prefill(1024, 576, AttentionMask::Full)
+        };
+        for (sm, scored) in [(TargetSm::Sm90a, 1), (TargetSm::Sm103a, 2)] {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            let plan = derive_attention_plan(req, facts).unwrap_or_else(|e| panic!("{sm:?}: {e:?}"));
+            let work = attention_work(&req, &plan).unwrap();
+            let blackwell = plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem;
+            let pv_k = u64::from(prefill_pv_k(blackwell, false, req.dtype, plan.block_kv).unwrap());
+            let (bq, bkv) = (u64::from(plan.block_q), u64::from(plan.block_kv));
+            let tiles = 1024u64.div_ceil(bq) * 1024u64.div_ceil(bkv);
+            let macs = 16 * tiles * bq * (scored * bkv * 576 + 2 * pv_k * 256);
+            assert_eq!(work.flops, 2.0 * macs as f64, "{sm:?}");
         }
     }
 

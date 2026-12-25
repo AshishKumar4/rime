@@ -36,7 +36,8 @@ pub use plan::{
     decode_merge_smem_bytes, decode_packed_heads, decode_pages_line_up, decode_runs_on_forward, tensor_cores_take_decode,
     derive_decode_gqa_group_tile, derive_decode_kv_splits, derive_prefill_resources, derive_vector_decode_plan,
     validate_paged_kv_alignment,
-    validate_prefill_tiles, value_part, value_parts, values_share_keys, walks_one_key_tile,
+    validate_prefill_tiles, value_part, value_parts, values_share_keys, walks_one_key_tile, hopper_probability_words,
+    hopper_value_warpgroups, probability_slot_bytes,
 };
 pub use qsa::{
     QsaAttentionSpec, emit_qsa_attention_bwd_ptx, emit_qsa_attention_bwd_ptx_with_facts,
@@ -371,6 +372,20 @@ impl AttentionCodegenSpec {
         value_parts(self.direction == AttentionDirection::BackwardDkvDq, self.value_cols())
     }
 
+    /// The consumer warpgroups of a Hopper forward whose CTA takes every part of its values
+    /// (`plan::hopper_value_warpgroups`): for each 64 rows, the first part's, which scores them, and one for each other part.
+    pub(super) fn value_warpgroups(&self) -> Option<u32> {
+        let hopper = matches!(self.tile_family(), Ok((NvidiaIsaFamily::HopperWgmmaTma, _)));
+        let forward = self.direction == AttentionDirection::Forward;
+        hopper_value_warpgroups(hopper && forward, self.values_share_keys(), self.dtype, self.block_q, self.block_kv, self.value_cols())
+    }
+
+    /// The CTAs of the grid for each tile of a head's queries: one for each part of the values, or one where the CTA takes
+    /// them all (`value_warpgroups`).
+    pub(super) fn part_ctas(&self) -> u32 {
+        if self.value_warpgroups().is_some() { 1 } else { self.value_parts() }
+    }
+
     /// The columns of the value head's tile that a CTA multiplies by: its part's (`plan::value_part`).
     pub(super) fn value_part(&self) -> u32 {
         value_part(self.direction == AttentionDirection::BackwardDkvDq, self.value_cols())
@@ -643,7 +658,7 @@ pub fn plan_attention_with_facts(
     }
     // A forward's grid holds the heads (key heads where a tile packs a group's) times the splits of the keys and the parts
     // of the values in its third axis, within CUDA's.
-    let grid_z = u64::from(spec.grid_heads()) * u64::from(spec.kv_splits) * u64::from(spec.value_parts());
+    let grid_z = u64::from(spec.grid_heads()) * u64::from(spec.kv_splits) * u64::from(spec.part_ctas());
     if forward && grid_z > u64::from(CUDA_MAX_GRID_YZ) {
         return Err(AttentionPlanError::InvalidSplitCount.into());
     }
@@ -1373,7 +1388,7 @@ fn build_attention_formal_abi(
             [
                 GridDimRule::CeilDivArgDim { arg: q, dim: 1, div: x_div, mul: x_mul },
                 GridDimRule::EqArgDim { arg: q, dim: 0 },
-                GridDimRule::Fixed(z_heads * spec.kv_splits.max(1) * spec.value_parts()),
+                GridDimRule::Fixed(z_heads * spec.kv_splits.max(1) * spec.part_ctas()),
             ],
             [spec.cluster_ctas.max(1), 1, 1],
         )
@@ -1816,12 +1831,8 @@ fn emit_two_row_softmax(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s_g
     }
 }
 
-/// The second part: the output takes the rows' new maxima, and the probabilities are packed into register-resident `P`.
-fn emit_two_row_rescale_and_pack_p(body: &mut Vec<String>, spec: &AttentionCodegenSpec, o_groups: u32, pv_steps: u32) {
-    let pack_op = match spec.dtype {
-        MmaDType::F16 => "cvt.rn.f16x2.f32",
-        _ => "cvt.rn.bf16x2.f32",
-    };
+/// The output takes its rows' new maxima: each of a thread's two rows its rescale (`%f_alpha0`, `%f_alpha1`).
+fn emit_two_row_rescale(body: &mut Vec<String>, o_groups: u32) {
     for g in 0..o_groups {
         let r0 = g * 4;
         body.push(format!("mul.f32 %f_o{r0}, %f_o{r0}, %f_alpha0;"));
@@ -1829,6 +1840,32 @@ fn emit_two_row_rescale_and_pack_p(body: &mut Vec<String>, spec: &AttentionCodeg
         body.push(format!("mul.f32 %f_o{}, %f_o{}, %f_alpha1;", r0 + 2, r0 + 2));
         body.push(format!("mul.f32 %f_o{}, %f_o{}, %f_alpha1;", r0 + 3, r0 + 3));
     }
+}
+
+/// Emits a Hopper consumer's way to its 64 rows' slot of probabilities (`probability_slot_bytes`, of a CTA's `slots` at
+/// `at` past the shared memory, each `bytes`): the slot (`%r_p_slot`), its thread's place among the fragments
+/// (`%r_p_mine`, 16 bytes each, a warpgroup's 128 of each four words side by side) and its rows' two words
+/// (`%r_p_rows`), and the phase of the slot's barriers (`%r_p_phase`).
+fn emit_probability_slot(body: &mut Vec<String>, (at, bytes): (u32, u32), slots: u32) {
+    body.push(format!("add.u32 %r_p_slot, %r_smem32, {at};"));
+    if slots > 1 {
+        body.push(format!("mad.lo.u32 %r_p_slot, %r_local_q, {bytes}, %r_p_slot;"));
+    }
+    body.extend([
+        "mad.lo.u32 %r_p_mine, %r_cons_tid, 16, %r_p_slot;".into(),
+        "mad.lo.u32 %r_p_rows, %r_cons_tid, 8, %r_p_slot;".into(),
+        format!("add.u32 %r_p_rows, %r_p_rows, {};", bytes - 1024 - 16),
+        "mov.u32 %r_p_phase, 0;".into(),
+    ]);
+}
+
+/// The second part: the output takes the rows' new maxima, and the probabilities are packed into register-resident `P`.
+fn emit_two_row_rescale_and_pack_p(body: &mut Vec<String>, spec: &AttentionCodegenSpec, o_groups: u32, pv_steps: u32) {
+    let pack_op = match spec.dtype {
+        MmaDType::F16 => "cvt.rn.f16x2.f32",
+        _ => "cvt.rn.bf16x2.f32",
+    };
+    emit_two_row_rescale(body, o_groups);
     if spec.dtype == MmaDType::Tf32 {
         emit_two_row_tf32_p(body, spec, pv_steps);
         return;
@@ -3949,7 +3986,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     let s_regs = s_groups * 4;
     let o_regs = (o_n / 2).max(4);
     let o_groups = o_regs / 4;
-    let p_regs = pv_steps * 4;
+    let p_regs = hopper_probability_words(spec.dtype, spec.block_kv);
     let wgmma_tail_zero = "0, 1, 1, 0, 0;";
     let wgmma_tail_acc = "1, 1, 1, 0, 0;";
     let s_reg_list = (0..s_regs)
@@ -3961,6 +3998,15 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         .collect::<Vec<_>>()
         .join(", ");
     let consumers = spec.block_q / 64;
+    // Where the CTA takes every part of its values (`value_warpgroups`), the warpgroup that scores each 64 rows multiplies
+    // by the first part and hands their probabilities to one for each other part through a slot past the ring
+    // (`probability_slot_bytes`), whose two barriers end it: the probabilities are in it, and the other parts took them.
+    let value_wgs = spec.value_warpgroups();
+    let consumer_wgs = value_wgs.unwrap_or(consumers);
+    let slot_bytes = probability_slot_bytes(spec.dtype, spec.block_kv).unwrap_or(0);
+    let slots_at = kv_base + spec.stages * kv_stage_stride;
+    let slot_rows_at = p_regs * 512;
+    let slot_full_at = slot_rows_at + 1024;
     let d_atom_bytes = tma_atom_bytes(spec.dtype, spec.swizzle, spec.head_cols());
 
     let mut body: Vec<String> = Vec::new();
@@ -4004,10 +4050,19 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {full_off}], {};", if gathers { 32 } else { 1 }));
         body.push(format!(
             "@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {empty_off}], {};",
-            128 * consumers
+            128 * consumer_wgs
         ));
     }
-    let (prod_dec_regs, cons_inc_regs) = hopper_setmaxnreg_budgets(1 + consumers, 1);
+    if let Some(wgs) = value_wgs {
+        for r in 0..consumers {
+            let full = slots_at + r * slot_bytes + slot_full_at;
+            body.extend([
+                format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {full}], 128;"),
+                format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], {};", full + 8, 128 * (wgs / consumers - 1)),
+            ]);
+        }
+    }
+    let (prod_dec_regs, cons_inc_regs) = hopper_setmaxnreg_budgets(1 + consumer_wgs, 1);
     body.extend([
         "fence.proxy.async.shared::cta;".into(),
         "bar.sync 0;".into(),
@@ -4190,6 +4245,11 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         // wait on Q TMA once, then pipeline WGMMA `QK^T` -> online softmax -> RS `PV` across stages.
         "L_H_CONSUMER:".into(),
         format!("setmaxnreg.inc.sync.aligned.u32 {cons_inc_regs};"),
+    ]);
+    if value_wgs.is_some() {
+        body.extend([format!("setp.gt.u32 %p_vwg, %r_wg, {consumers};"), "@%p_vwg bra L_HV;".into()]);
+    }
+    body.extend([
         "L_H_WAIT_Q:".into(),
         "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_arr, [%r_smem32 + 0], 0;".into(),
         "@!%p_arr bra L_H_WAIT_Q;".into(),
@@ -4227,6 +4287,38 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     surface::emit_query_row(&mut body, spec, "0", "%r_q_r0");
     body.push("add.u32 %r_q_r1, %r_q_r0, 8;".into());
     surface::emit_query_row(&mut body, spec, "1", "%r_q_r1");
+    if value_wgs.is_some() {
+        emit_probability_slot(&mut body, (slots_at, slot_bytes), consumers);
+    }
+    // The warpgroup that scores 64 rows hands what the other parts take of a tile (or at the end, the rows' totals) once
+    // they took the last: each thread its words, from its place among the 128.
+    let hand_over = |body: &mut Vec<String>, words: &[(&str, &str)], tag: &str| {
+        body.extend([
+            "xor.b32 %r_p_wait, %r_p_phase, 1;".into(),
+            format!("L_H_SLOT_FREE_{tag}:"),
+            format!("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_arr, [%r_p_slot + {}], %r_p_wait;", slot_full_at + 8),
+            format!("@!%p_arr bra L_H_SLOT_FREE_{tag};"),
+        ]);
+        for (op, operand) in words {
+            body.push(format!("{op} {operand};"));
+        }
+        body.extend([
+            format!("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_p_slot + {slot_full_at}];"),
+            "xor.b32 %r_p_phase, %r_p_phase, 1;".into(),
+        ]);
+    };
+    let probability_words = (0..pv_steps)
+        .map(|j| {
+            let regs = (0..4).map(|w| format!("%r_p{}", 4 * j + w)).collect::<Vec<_>>().join(", ");
+            (j, regs)
+        })
+        .collect::<Vec<_>>();
+    let tile_words = probability_words
+        .iter()
+        .map(|(j, regs)| ("st.shared.v4.b32".to_string(), format!("[%r_p_mine + {}], {{{regs}}}", j * 2048)))
+        .chain([("st.shared.v2.f32".to_string(), "[%r_p_rows], {%f_alpha0, %f_alpha1}".to_string())])
+        .collect::<Vec<_>>();
+    let tile_words = tile_words.iter().map(|(op, operand)| (op.as_str(), operand.as_str())).collect::<Vec<_>>();
     // With three stages or more, a tile's scores multiply while the tile before multiplies its values, and its softmax runs
     // while those values multiply (FlashAttention 3's overlap within a warpgroup): a stage is free once the values of its
     // tile are multiplied, a tile later, and the third keeps two loads on their way. With fewer, each tile multiplies its
@@ -4325,6 +4417,9 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             "L_H_PACK:".into(),
         ]);
         emit_two_row_rescale_and_pack_p(&mut body, spec, o_groups, pv_steps);
+        if value_wgs.is_some() {
+            hand_over(&mut body, &tile_words, "OV");
+        }
         body.extend([
             "mov.u32 %r_v_prev, %r_v_addr;".into(),
             "mov.u32 %r_empty_prev, %r_empty_bar;".into(),
@@ -4333,6 +4428,9 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         body.push("wgmma.wait_group.sync.aligned 0;".into());
         emit_two_row_softmax(&mut body, spec, s_groups);
         emit_two_row_rescale_and_pack_p(&mut body, spec, o_groups, pv_steps);
+        if value_wgs.is_some() {
+            hand_over(&mut body, &tile_words, "IN");
+        }
         body.push("wgmma.fence.sync.aligned;".into());
         multiply_values(&mut body, "%r_v_addr");
         body.extend([
@@ -4366,13 +4464,101 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         ]);
     }
     body.push("L_H_EXIT:".into());
+    if value_wgs.is_some() {
+        hand_over(&mut body, &[("st.shared.v2.f32", "[%r_p_rows], {%f_l0, %f_l1}")], "END");
+    }
     emit_two_row_o_epilogue(&mut body, spec, o_groups, "L_H");
     body.push("L_H_DONE:".into());
     if spec.uses_pdl {
-        body.push(format!("bar.sync 1, {};", 128 * consumers));
+        body.push(format!("bar.sync 1, {};", 128 * consumer_wgs));
         body.push("griddepcontrol.launch_dependents;".into());
     }
     body.push("ret;".into());
+    let handoff_registers = match value_wgs {
+        Some(_) => vec![
+            PtxRegDecl::named(PtxType::U32, &["%r_p_slot", "%r_p_mine", "%r_p_rows", "%r_p_phase", "%r_p_wait"]),
+            PtxRegDecl::named(PtxType::Pred, &["%p_vwg"]),
+        ],
+        None => Vec::new(),
+    };
+    // A warpgroup of another part of the values: each tile it takes its rows' rescale and probabilities from the slot,
+    // frees it, and multiplies by its part (read from the keys' tile, `values_at`); at the end, it takes their totals.
+    if value_wgs.is_some() {
+        body.extend([
+            "L_HV:".into(),
+            "and.b32 %r_cons_tid, %r_tid, 127;".into(),
+            "shr.u32 %r_cons_warp, %r_cons_tid, 5;".into(),
+            "shr.u32 %r_group, %r_lane, 2;".into(),
+            "and.b32 %r_col_lane, %r_lane, 3;".into(),
+            "mad.lo.u32 %r_q_r0, %r_cons_warp, 16, %r_group;".into(),
+        ]);
+        if consumers > 1 {
+            body.extend([
+                "sub.u32 %r_local_q, %r_wg, 1;".into(),
+                format!("rem.u32 %r_local_q, %r_local_q, {consumers};"),
+                "mad.lo.u32 %r_q_r0, %r_local_q, 64, %r_q_r0;".into(),
+            ]);
+        }
+        surface::emit_query_row(&mut body, spec, "0", "%r_q_r0");
+        body.push("add.u32 %r_q_r1, %r_q_r0, 8;".into());
+        surface::emit_query_row(&mut body, spec, "1", "%r_q_r1");
+        emit_two_row_initial(&mut body, spec, o_groups, "L_HV_INIT");
+        emit_probability_slot(&mut body, (slots_at, slot_bytes), consumers);
+        let take = |body: &mut Vec<String>, words: &[String], tag: &str| {
+            body.extend([
+                format!("L_HV_SLOT_FULL_{tag}:"),
+                format!("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_arr, [%r_p_slot + {slot_full_at}], %r_p_phase;"),
+                format!("@!%p_arr bra L_HV_SLOT_FULL_{tag};"),
+            ]);
+            body.extend(words.iter().cloned());
+        };
+        body.extend(["mov.u32 %r_phase, 0;".into(), "mov.u32 %r_stage, 0;".into()]);
+        walk_start(&mut body);
+        body.extend([
+            "L_HV_LOOP:".into(),
+            format!("setp.ge.u32 %p_done, {walk}, %r_kv_end;"),
+            "@%p_done bra L_HV_EXIT;".into(),
+        ]);
+        walk_position(&mut body);
+        body.extend([
+            format!("mad.lo.u32 %r_k_addr, %r_stage, {kv_stage_stride}, %r_smem32;"),
+            format!("add.u32 %r_k_addr, %r_k_addr, {kv_base};"),
+            values_at(spec, "%r_v_addr", "%r_k_addr", kv_tile_bytes),
+            "mad.lo.u32 %r_kv_bar, %r_stage, 8, %r_smem32;".into(),
+            format!("add.u32 %r_empty_bar, %r_kv_bar, {empty_bar_base};"),
+            "add.u32 %r_kv_bar, %r_kv_bar, 8;".into(),
+            "L_HV_WAIT:".into(),
+            "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_arr, [%r_kv_bar], %r_phase;".into(),
+            "@!%p_arr bra L_HV_WAIT;".into(),
+        ]);
+        // The first walk's tiles have no probabilities: the stage is free once it landed.
+        if rounds {
+            body.push("@%p_peak bra L_HV_FREE;".into());
+        }
+        let tile_loads = probability_words
+            .iter()
+            .map(|(j, regs)| format!("ld.shared.v4.b32 {{{regs}}}, [%r_p_mine + {}];", j * 2048))
+            .chain(["ld.shared.v2.f32 {%f_alpha0, %f_alpha1}, [%r_p_rows];".to_string()])
+            .chain([
+                format!("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_p_slot + {}];", slot_full_at + 8),
+                "xor.b32 %r_p_phase, %r_p_phase, 1;".into(),
+            ])
+            .collect::<Vec<_>>();
+        take(&mut body, &tile_loads, "TILE");
+        emit_two_row_rescale(&mut body, o_groups);
+        body.push("wgmma.fence.sync.aligned;".into());
+        multiply_values(&mut body, "%r_v_addr");
+        body.extend(["wgmma.wait_group.sync.aligned 0;".into(), "L_HV_FREE:".into()]);
+        body.extend([
+            "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_bar];".into(),
+            format!("add.u32 {walk}, {walk}, {};", spec.block_kv),
+        ]);
+        emit_ring_advance(&mut body, spec.stages, "HV");
+        body.extend(["bra L_HV_LOOP;".into(), "L_HV_EXIT:".into()]);
+        take(&mut body, &["ld.shared.v2.f32 {%f_l0, %f_l1}, [%r_p_rows];".to_string()], "END");
+        emit_two_row_o_epilogue(&mut body, spec, o_groups, "L_HV");
+        body.push("bra L_H_DONE;".into());
+    }
 
     PtxKernel {
         name: spec.symbol.clone(),
@@ -4384,7 +4570,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             reqnctapercluster: (spec.cluster_ctas > 1).then_some([spec.cluster_ctas, 1, 1]),
         },
         extern_shared_sym: Some("smem_buf".into()),
-        reg_decls: [surface::surface_registers(spec, &["0", "1"]), key_load_registers(spec, &["%rd_tmp", "%rd_ptr", "%p_done"]), value_part_registers(spec), vec![
+        reg_decls: [surface::surface_registers(spec, &["0", "1"]), key_load_registers(spec, &["%rd_tmp", "%rd_ptr", "%p_done"]), value_part_registers(spec), handoff_registers, vec![
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[
@@ -5722,6 +5908,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Absorbed MLA on Hopper: a CTA scores each 64 queries once and takes both parts of the values, a warpgroup each beside
+    /// the loader, the first part's also scoring (384 threads), on a grid of the heads alone; a tile of 128 rows, whose five
+    /// warpgroups' registers would not hold a part's output, keeps a CTA for each part.
+    #[test]
+    fn hopper_mla_scores_once_for_every_part_of_its_values() {
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillForward,
+            dtype: MmaDType::Bf16,
+            batch: 1,
+            seq_q: 1024,
+            seq_kv: 1024,
+            num_q_heads: 16,
+            num_kv_heads: 1,
+            head_dim: 576,
+            value_dim: 512,
+            page_size: 0,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            has_sinks: false,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: false,
+            requested_block_q: 0,
+            requested_block_kv: 0,
+            requested_stages: 0,
+            requested_splits: 0,
+            keeps_probabilities: false,
+            staged_key_bytes: 0,
+            values_in_key: true,
+            makes: GRADIENTS_MADE,
+        };
+        let plan = derive_attention_plan(req, h100).unwrap();
+        assert_eq!((plan.block_q, plan.threads_per_block), (64, 384));
+        let spec = |block_q: u32, block_kv: u32, stages: u32| AttentionCodegenSpec {
+            symbol: "hopper_mla".into(),
+            target_sm: TargetSm::Sm90a,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16,
+            block_q,
+            block_kv,
+            head_dim: 576,
+            value_dim: 512,
+            stages,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: 16,
+            swizzle: plan.swizzle,
+            surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: 16, values_in_key: true, ..AttentionSurface::default() },
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let one = emit_attention_ptx(&spec(plan.block_q, plan.block_kv, plan.stages)).unwrap();
+        assert_eq!(one.threads_per_block, 384);
+        assert_eq!(one.formal_abi.grid_rules[2], crate::codegen::abi::GridDimRule::Fixed(16));
+        let rows = derive_attention_plan(AttentionPlanRequest { requested_block_q: 128, ..req }, h100).unwrap();
+        let parted = emit_attention_ptx(&spec(rows.block_q, rows.block_kv, rows.stages)).unwrap();
+        assert_eq!(parted.formal_abi.grid_rules[2], crate::codegen::abi::GridDimRule::Fixed(32));
     }
 
     #[test]
