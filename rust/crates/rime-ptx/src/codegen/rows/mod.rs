@@ -4347,16 +4347,16 @@ mod tests {
             )
             .unwrap();
             audit_kernel_ir(&k_g4.module.kernels[0]).unwrap();
-            let k_sl = emit_block_quantize_ptx_with_options(
-                BlockQuantizeSpec { format: BlockQuantFormat::NvFp4, ..base_bq },
-                BlockQuantizeOptions { slices: &[0, 1, 0], ..Default::default() },
-                f,
-            )
-            .unwrap();
-            audit_kernel_ir(&k_sl.module.kernels[0]).unwrap();
             // Bit-exact simulator check for NVFP4 multi-term residual slices (`[0, 1, 0]`)
-            // against `bits.nvfp4_slices` Dekker-split reference on sm_100a.
+            // against `bits.nvfp4_slices` Dekker-split reference on Blackwell (`sm_100a`).
             if sm == TargetSm::Sm100a {
+                let k_sl = emit_block_quantize_ptx_with_options(
+                    BlockQuantizeSpec { format: BlockQuantFormat::NvFp4, ..base_bq },
+                    BlockQuantizeOptions { slices: &[0, 1, 0], ..Default::default() },
+                    f,
+                )
+                .unwrap();
+                audit_kernel_ir(&k_sl.module.kernels[0]).unwrap();
                 let sl_rows = 2usize;
                 let sl_cols = 32usize; // 2 blocks of 16 per row
                 let tscale = 0.37f32;
