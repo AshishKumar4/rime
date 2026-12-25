@@ -5,13 +5,14 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use rime_facts::TargetSm;
+use rime_facts::catalog::target_for_sm;
 use rime_ptx::codegen::abi::FormalKernelAbi;
 use rime_ptx::codegen::tma::BufferContract;
 use rime_xla::XlaError;
 use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
 use rime_xla::loops::{Loops, Sort, compile_loops, compile_sort};
 use rime_xla::plan::{PlanOutcome, plan_region};
-use rime_xla::stage4_gemm::{COMPOSITE_STAGE4_GEMM, stage4_gemm_blocks};
+use rime_xla::stage4_gemm::{COMPOSITE_STAGE4_GEMM, GemmWork, stage4_gemm_work};
 use rime_xla::stage4_gemm_ext::COMPOSITE_BATCHED_GEMM;
 use rime_xla::wire::{
     AttrValue, CompileKernelRequest, DeviceTarget, Dtype, RegionPlanRequest, RegionPlanResponse, ScratchZeroRegion,
@@ -247,6 +248,19 @@ pub(crate) fn stored_by_rows(plan: &RegionPlanResponse) -> bool {
     plan.operand_layouts.iter().chain(&plan.result_layouts).all(|layout| *layout == row_major(layout.len()))
 }
 
+/// Whether loops that fold each result of a product over the device compute it faster than its kernel, which does
+/// `work`: where the kernel's blocks leave processors of the device idle, and what the loops read again, each operand's
+/// element once for each result of its row or column, stays in the device's L2, so that no more of it comes from the
+/// device's memory than the kernel reads.
+fn folded(work: &GemmWork) -> Result<bool, Error> {
+    if work.blocks >= u64::from(work.processors) {
+        return Ok(false);
+    }
+    let spec = target_for_sm(work.target_sm).map_err(|why| Error::internal(format!("{}: {why}", work.target_sm)))?;
+    let l2 = spec.l2_bytes.ok_or_else(|| Error::internal(format!("rime-facts has no L2 size for {}", work.target_sm)))?;
+    Ok(i64::try_from(work.rereads).is_ok_and(|rereads| rereads <= l2))
+}
+
 /// What Rime has for an operation.
 #[derive(Clone, Debug)]
 pub(crate) enum Found {
@@ -311,10 +325,8 @@ impl Kernel {
         if !stored_by_rows(&plan) {
             return because("not stored by rows");
         }
-        // A product its plan has one block compute, of one tile and no split of its depth, keeps all but one of the
-        // device's processors idle: the loops that fold each of its results over the device take it.
-        let blocks = || stage4_gemm_blocks(&plan.backend_config).map_err(|why| Error::internal(format!("{name}: {why}")));
-        if name == COMPOSITE_STAGE4_GEMM && blocks()? == Some(1) {
+        let work = || stage4_gemm_work(&plan.backend_config).map_err(|why| Error::internal(format!("{name}: {why}")));
+        if name == COMPOSITE_STAGE4_GEMM && work()?.map(|work| folded(&work)).transpose()? == Some(true) {
             return Ok(Found::Loops);
         }
         // A product's every result sums the depth of its first operand's rows, `[.., M, K]` in kernel order.

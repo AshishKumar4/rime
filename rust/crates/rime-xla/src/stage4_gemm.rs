@@ -2252,18 +2252,35 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
     )
 }
 
-/// The blocks of work of their own that the dense product `backend_config` plans takes, as its kernel's launch plan
-/// has them: its output's tiles times the splits of its depth. A persistent launch has more blocks than that, which
-/// then wait. `None` for a kernel of another kind.
-pub fn stage4_gemm_blocks(backend_config: &[u8]) -> Result<Option<u64>, XlaError> {
+/// What the kernel of a dense product does, as its launch plan has it ([`stage4_gemm_work`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GemmWork {
+    /// Blocks of work of their own: its output's tiles times the splits of its depth. A persistent launch has more
+    /// blocks than that, which then wait.
+    pub blocks: u64,
+    /// The processors of the device it is planned for.
+    pub processors: u32,
+    /// The bytes that loops folding each of its results read, each operand's element once for each result of its row
+    /// or column: `2·m·n·k` elements.
+    pub rereads: u64,
+    pub target_sm: TargetSm,
+}
+
+/// What the kernel of the dense product that `backend_config` plans does, or `None` for a kernel of another kind.
+pub fn stage4_gemm_work(backend_config: &[u8]) -> Result<Option<GemmWork>, XlaError> {
     let plan = Stage4GemmPlan::decode(backend_config)?;
     if plan.req.kind != GemmKernelKind::Dense {
         return Ok(None);
     }
     let planned = plan.plan_kernel().map_err(|err| emission_failure(plan.composite_name(), err))?;
-    let tiles = |size: u32, tile: u32| u64::from(size.div_ceil(tile.max(1)));
-    Ok(planned.launch_plan.map(|launch| {
-        tiles(plan.req.m, launch.tile_m) * tiles(plan.req.n, launch.tile_n) * u64::from(launch.splits.max(1))
+    let (m, n, k) = (u64::from(plan.req.m), u64::from(plan.req.n), u64::from(plan.req.k));
+    let tiles = |size: u64, tile: u32| size.div_ceil(u64::from(tile.max(1)));
+    let rereads = (2 * m * n * k).saturating_mul(u64::from(plan.req.dtype.element_bits())) / 8;
+    Ok(planned.launch_plan.map(|launch| GemmWork {
+        blocks: tiles(m, launch.tile_m) * tiles(n, launch.tile_n) * u64::from(launch.splits.max(1)),
+        processors: plan.sm_count,
+        rereads,
+        target_sm: plan.target_sm,
     }))
 }
 
@@ -2392,9 +2409,9 @@ mod tests {
         (plan, compiled.launches.remove(0))
     }
 
-    /// A router's product, of 32 tokens' f32 rows into 16 experts with its weight `[K, N]`, is one tile of its plan
-    /// and no split of its depth on an H100: one block's work, of which a persistent launch hands its other blocks none.
-    /// A product of many rows and columns is many blocks'.
+    /// A router's product, of 32 tokens' f32 rows into 16 experts with its weight `[K, N]`, is a few blocks' work on an
+    /// H100, of which a persistent launch hands its other blocks none; loops folding its results read 4 MiB. A product of
+    /// many rows and columns is many blocks'.
     #[test]
     fn a_routers_product_plans_one_blocks_work() {
         let h100 = target(9, 0, true, 232_448, 132, 6);
@@ -2411,10 +2428,11 @@ mod tests {
             let PlanOutcome::Accepted(plan) = plan_region(&request).expect("plan_region") else {
                 panic!("a router's product is planned")
             };
-            stage4_gemm_blocks(&plan.backend_config).expect("a launch plan")
+            stage4_gemm_work(&plan.backend_config).expect("a launch plan").expect("a dense product's work")
         };
-        assert_eq!(blocks(32, 16), Some(1));
-        assert!(blocks(4096, 4096).is_some_and(|blocks| blocks > 132));
+        let router = blocks(32, 16);
+        assert!(router.blocks < 132 && router.rereads == 2 * 32 * 16 * 1024 * 4, "{router:?}");
+        assert!(blocks(4096, 4096).blocks > 132);
     }
 
     #[test]
