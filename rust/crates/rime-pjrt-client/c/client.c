@@ -128,7 +128,8 @@ static int check_devices(const PJRT_Api* api, PJRT_Client* client, PJRT_Device**
   CALL(PJRT_Client_AddressableMemories, memories);
   CALL(PJRT_Client_PlatformName, name);
   CHECK(devices.num_devices == 2 && addressable.num_addressable_devices == 2);
-  CHECK(memories.num_addressable_memories == 2 && name.platform_name_size > 0);
+  /* Each device's own memory, and the host's pinned memory beside it. */
+  CHECK(memories.num_addressable_memories == 2 * devices.num_devices && name.platform_name_size > 0);
   CALL(PJRT_Client_TopologyDescription, topology);
   topology_name.topology = descriptions.topology = topology.topology;
   CALL(PJRT_TopologyDescription_PlatformName, topology_name);
@@ -155,7 +156,8 @@ static int check_devices(const PJRT_Api* api, PJRT_Client* client, PJRT_Device**
     CALL(PJRT_Client_LookupDevice, lookup);
     CHECK(lookup.device == devices.devices[i]);
     CALL(PJRT_Device_DefaultMemory, own);
-    CHECK(own.memory == memories.addressable_memories[i]);
+    /* Its own memory comes first of its two. */
+    CHECK(own.memory == memories.addressable_memories[2 * i]);
     by.memory = memory_kind.memory = own.memory;
     CALL(PJRT_Memory_AddressableByDevices, by);
     CHECK(by.num_devices == 1 && by.devices[0] == devices.devices[i]);
@@ -171,6 +173,7 @@ static int check_devices(const PJRT_Api* api, PJRT_Client* client, PJRT_Device**
     CHECK(failed(api, api->PJRT_Client_LookupDevice(&lookup), PJRT_Error_Code_NOT_FOUND));
   }
   *device = devices.devices[0];
+  /* The host's pinned memory beside the first device's. */
   *memory = memories.addressable_memories[1];
   return 0;
 }

@@ -10,19 +10,22 @@ use std::sync::mpsc::{Sender, channel};
 use std::thread::Builder;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use rime_pjrt::client::{Event, Held, Loaded, Memory, Run};
+use rime_pjrt::client::{Event, Held, Loaded, Memory, Run, Then, through_host};
 use rime_pjrt::compile::{Action, Compiled, Step as Operation, Target, Tensor as Shaped, Until};
 use rime_pjrt::exchange::{Exchange, Kind, Peer, Peers, Room};
 use rime_pjrt::kernel::{Kernel, Launch};
 use rime_pjrt::program::{Binary, Shape, Space};
 use rime_pjrt::{Backend, Element, Error};
 use rime_runtime::cuda_core::{Context, DriverError, sys};
-use rime_runtime::{BufferContract, BufferDType, Gpu, Graph, RuntimeError, Scalar, Step, Stream, Tensor};
+use rime_runtime::{BufferContract, BufferDType, Gpu, Graph, RuntimeError, Scalar, Staging, Step, Stream, Tensor};
 use rime_runtime::{Collective, Communicator, CommunicatorId, Index, Kernel as LoadedKernel, Ragged, Reduction, Value};
 use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
 /// The PTX that every driver takes which `rime-runtime` runs on, those of CUDA 13.
 const DRIVER_PTX: (u16, u16) = (9, 0);
+
+/// Bytes of a page of the host's memory, which the driver pins at least.
+const PAGE: usize = 4096;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // Nothing here panics halfway through a change, so what a panicking thread leaves is whole.
@@ -55,6 +58,8 @@ struct Device {
     work: Arc<Mutex<Stream>>,
     reads: Mutex<Stream>,
     ends: Ends,
+    /// The host's pinned memory that copies to the host went through and have let go of, for the next to take.
+    staging: Mutex<Vec<Staging>>,
 }
 
 /// Waits for work that ends in the order it is added, and says when each does.
@@ -100,6 +105,7 @@ impl Device {
             work: Arc::new(Mutex::new(gpu.stream()?)),
             reads: Mutex::new(gpu.stream()?),
             ends: Ends::new(ordinal)?,
+            staging: Mutex::new(Vec::new()),
             gpu,
         })
     }
@@ -114,6 +120,17 @@ impl Device {
             // All of them are over by now.
             after.iter().try_for_each(Event::wait).and(ended)
         })
+    }
+
+    /// Pinned memory of the host for a copy of `len` bytes from the device: one that a copy before let go of, or new,
+    /// of as many bytes as a page at least, and a power of two, so that copies of other sizes take it again.
+    fn staging(&self, len: usize) -> Result<Staging, Error> {
+        let mut free = lock(&self.staging);
+        if let Some(at) = free.iter().position(|staging| staging.len() >= len) {
+            return Ok(free.swap_remove(at));
+        }
+        drop(free);
+        self.gpu.staging(len.max(PAGE).next_power_of_two()).map_err(failed)
     }
 
     /// What to compile for it.
@@ -206,12 +223,35 @@ impl Backend for Cuda {
         let device = Arc::clone(self.device(device)?);
         let dims = [bytes as u64];
         // CUDA has no memory of no bytes.
+        // Whoever asks for memory writes all of it before anything reads it.
         let tensor = (bytes > 0).then(|| match space {
-            Space::Device => device.gpu.zeros(&mut lock(&device.work), BufferDType::U8, &dims),
+            Space::Device => device.gpu.uninitialized(&mut lock(&device.work), BufferDType::U8, &dims),
             Space::PinnedHost => device.gpu.pinned(BufferDType::U8, &dims),
         });
         let tensor = tensor.transpose().map_err(failed)?;
         Ok(Arc::new(CudaMemory { tensor, device }))
+    }
+
+    fn duplicate(
+        &self,
+        memory: &Arc<dyn Memory>,
+        (device, space): (i64, Space),
+        after: &Event,
+    ) -> Result<(Arc<dyn Memory>, Event), Error> {
+        let target = self.device(device)?;
+        let from = memory.as_any().downcast_ref::<CudaMemory>();
+        // Another device's is copied through the host; its own, by the device.
+        let Some(tensor) = from.filter(|from| Arc::ptr_eq(&from.device, target)).and_then(|from| from.tensor.as_ref())
+        else {
+            return through_host(self, memory, (device, space), after);
+        };
+        let copy = self.allocate(device, space, memory.len())?;
+        let into = copy.as_any().downcast_ref::<CudaMemory>().and_then(|copy| copy.tensor.as_ref());
+        let into = into.ok_or_else(|| Error::internal("a copy of a device's memory has none"))?;
+        let mut work = lock(&target.work);
+        tensor.copy_into(&mut work, into).map_err(failed)?;
+        let ready = target.end_of(&mut work, std::slice::from_ref(after))?;
+        Ok((copy, ready))
     }
 
     fn load(&self, compiled: Arc<Compiled>, devices: &[i64]) -> Result<Arc<dyn Loaded>, Error> {
@@ -250,6 +290,33 @@ impl Memory for CudaMemory {
         let part = bytes.get(at..).and_then(|rest| rest.get(..into.len()));
         into.copy_from_slice(part.ok_or_else(|| Error::internal("a read past the end of a buffer"))?);
         Ok(())
+    }
+
+    /// The copy goes on the device's work, after what makes the bytes and before what comes later, into pinned memory
+    /// of the host, and the device's thread that says when work ends gives them to `then` once it has.
+    fn read_then(&self, at: usize, len: usize, after: &Event, then: Then) -> Result<Event, Error> {
+        let Some(tensor) = &self.tensor else {
+            then(&[]);
+            return Ok(Event::over(Ok(())));
+        };
+        let staging = self.device.staging(len)?;
+        let mut work = lock(&self.device.work);
+        staging.copy_from(&mut work, tensor, at, len).map_err(failed)?;
+        let marker = work.mark().map_err(failed)?;
+        drop(work);
+        let (device, after) = (Arc::clone(&self.device), after.clone());
+        self.device.ends.add(move || {
+            // What made them ended before, as it was put on the work before.
+            let copied = marker.wait().map_err(failed).and_then(|()| after.wait());
+            if copied.is_ok() {
+                #[allow(unsafe_code)]
+                // SAFETY: the copy into it is done: the work is past the marker after it.
+                let bytes = unsafe { staging.bytes(len) };
+                then(bytes);
+            }
+            lock(&device.staging).push(staging);
+            copied.and_then(|()| lock(&device.work).release_finished().map_err(failed))
+        })
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1007,6 +1074,24 @@ mod tests {
         let mut bytes = [0; 4];
         memory.read(0, &mut bytes).expect("its bytes");
         assert_eq!(bytes, [2; 4]);
+    }
+
+    /// A read waits for nothing where it is asked for: its bytes are copied after what was put on the device before it and
+    /// before what comes after, and given once they are there. A copy of memory on its own device is the device's.
+    #[test]
+    #[ignore = "it needs a CUDA driver, as rime-runtime's stand-in for one is"]
+    fn reads_and_copies_wait_for_nothing_and_come_in_the_device_order() {
+        let cuda = Cuda::open().expect("a device");
+        let memory = cuda.allocate(0, Space::Device, 8).expect("memory");
+        let written = memory.write(&[1, 2, 3, 4, 5, 6, 7, 8]).expect("an event");
+        let (copy, copied) = cuda.duplicate(&memory, (0, Space::Device), &written).expect("a copy");
+        let (tell, told) = channel();
+        let read = copy.read_then(2, 4, &copied, Box::new(move |bytes| drop(tell.send(bytes.to_vec())))).expect("a read");
+        // What comes after the read does not change what it reads.
+        memory.write(&[0; 8]).expect("an event");
+        copy.write(&[9; 8]).expect("an event").wait().expect("a write");
+        read.wait().expect("the read");
+        assert_eq!(told.recv(), Ok(vec![3, 4, 5, 6]));
     }
 
     /// Whoever is called when one program ends may wait for the next.

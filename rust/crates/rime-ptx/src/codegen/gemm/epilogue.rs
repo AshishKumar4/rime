@@ -580,8 +580,9 @@ pub(crate) fn emit_stage_block_scales_to_smem(
 }
 
 /// Formats a Hopper `wgmma.mma_async.sync.aligned` SS-mode instruction with dtype-exact trailing
-/// operands: FP16/BF16 carry `(scale_d, scale_a, scale_b, trans_a, trans_b)` = `(1, 1, 1, 0, tb)`,
-/// whereas FP8 and TF32 take only `(1, 1, 1)` (K-major only in Hopper WGMMA hardware).
+/// operands: FP16/BF16 carry `(scale_d, scale_a, scale_b, trans_a, trans_b)` = `(1, 1, 1, ta, tb)`, an
+/// operand transposed where it lies MN-major, whereas FP8 and TF32 take only `(1, 1, 1)` (K-major only in Hopper
+/// WGMMA hardware).
 pub fn format_hopper_wgmma_ss_inst_major(
     dtype: MmaDType,
     n: u32,
@@ -589,13 +590,13 @@ pub fn format_hopper_wgmma_ss_inst_major(
     acc_list: &str,
     desc_a: &str,
     desc_b: &str,
-    trans_b: bool,
+    (trans_a, trans_b): (bool, bool),
 ) -> String {
     let dt = dtype.ptx_elem();
-    let tb = u8::from(trans_b);
+    let (ta, tb) = (u8::from(trans_a), u8::from(trans_b));
     match dtype {
         MmaDType::Bf16 | MmaDType::F16 => format!(
-            "wgmma.mma_async.sync.aligned.m64n{n}k{k}.f32.{dt}.{dt} {{{acc_list}}}, {desc_a}, {desc_b}, 1, 1, 1, 0, {tb};"
+            "wgmma.mma_async.sync.aligned.m64n{n}k{k}.f32.{dt}.{dt} {{{acc_list}}}, {desc_a}, {desc_b}, 1, 1, 1, {ta}, {tb};"
         ),
         _ => format!(
             "wgmma.mma_async.sync.aligned.m64n{n}k{k}.f32.{dt}.{dt} {{{acc_list}}}, {desc_a}, {desc_b}, 1, 1, 1;"
@@ -612,7 +613,7 @@ pub fn format_hopper_wgmma_ss_inst(
     desc_a: &str,
     desc_b: &str,
 ) -> String {
-    format_hopper_wgmma_ss_inst_major(dtype, n, k, acc_list, desc_a, desc_b, false)
+    format_hopper_wgmma_ss_inst_major(dtype, n, k, acc_list, desc_a, desc_b, (false, false))
 }
 
 /// How an N-minor B (`B[K, N]`, `W[G, K, N]`) lies in the stages of `plan`; `None` where it lies K-minor, transposed.
@@ -655,7 +656,29 @@ pub fn derive_gemm_plan_for_layout(
         reads
     };
     let plan = super::plan::derive_gemm_plan_for_b(req, facts, b_kn, reads)?;
-    Ok((plan, if b_kn { gemm_kn_b_swizzle(req, plan) } else { None }))
+    let b_kn_swz = if b_kn { gemm_kn_b_swizzle(req, plan) } else { None };
+    let (tma_box_m, tma_box_n) = super::plan::derive_gemm_tma_box_mn(plan, req.epilogue);
+    if plan.uses_tma {
+        crate::codegen::abi::derive_expected_tma_spec(
+            0,
+            2,
+            tma_box_m,
+            plan.tile_k,
+            req.dtype,
+            plan.swizzle,
+        )
+        .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
+    }
+    if plan.b_uses_tma {
+        let (b_outer, b_inner, b_swz) = if let Some(b_swz) = b_kn_swz {
+            (plan.tile_k, tma_box_n, b_swz)
+        } else {
+            (tma_box_n, plan.tile_k, plan.swizzle)
+        };
+        crate::codegen::abi::derive_expected_tma_spec(1, 2, b_outer, b_inner, req.dtype, b_swz)
+            .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?;
+    }
+    Ok((plan, b_kn_swz))
 }
 
 /// Masks out-of-group token elements (`t < gstart || t >= gend`) to zero in SMEM for BOTH A and B

@@ -21,7 +21,7 @@ pub const CUDA_MAX_GRID_X: u32 = 2_147_483_647;
 
 /// Attention schedule family covering training prefill, serving decode (split-KV, merge, and
 /// fused single-launch direct decode), and QSA/sink/packed-doc variants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AttentionScheduleKind {
     PrefillForward,
     PrefillBackward,
@@ -63,7 +63,7 @@ pub enum AttentionPlanError {
 }
 
 /// Complete Stage 4 attention / decode / QSA planning request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AttentionPlanRequest {
     pub kind: AttentionScheduleKind,
     pub dtype: MmaDType,
@@ -105,7 +105,7 @@ pub struct AttentionPlanRequest {
 /// `AttentionSurface::dq_only` false), the queries' (`query_grads`, `AttentionSurface::delta` false), or a delta call's
 /// `D` alone, by the walk's products or from the output (`delta_of_output`, `AttentionSurface::delta_products` false),
 /// whose kernel is the output's own (`output_delta_resources`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BackwardMakes {
     pub key_grads: bool,
     pub query_grads: bool,
@@ -987,8 +987,9 @@ fn try_qsa_tensor_core(
     {
         return None;
     }
-    let max_d = if is_bwd && !is_blackwell_dc { 128 } else { 256 };
-    if req.head_dim > max_d {
+    // A whole row of the output's or `dQ`'s accumulators is at most `wgmma`'s widest product, beside a tile of scores
+    // (whose registers the backward's `dK` and `dV` take in columns as many); `tcgen05` holds them in its columns.
+    if req.head_dim > 256 {
         return None;
     }
     if !qsa_tc_valid_block_q(is_blackwell_dc, is_bwd, block_q) {
@@ -1233,7 +1234,7 @@ fn checked_aligned_tile_bytes(dtype: MmaDType, elems: u32) -> Result<u32, Attent
     }
 }
 
-fn prefill_pv_k(
+pub(crate) fn prefill_pv_k(
     is_blackwell_dc: bool,
     is_bwd: bool,
     dtype: MmaDType,

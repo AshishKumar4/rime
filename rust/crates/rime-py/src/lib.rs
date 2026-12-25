@@ -14,6 +14,7 @@ mod online_cal_py;
 mod remat_py;
 mod schedule_py;
 mod sharding_py;
+mod stated_py;
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -686,6 +687,7 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("CUDA_MAX_GRID_Z", CUDA_MAX_GRID_Z)?;
 
     canon_py::register_canon(m)?;
+    stated_py::register_stated(m)?;
     m.add_class::<RegionBuilder>()?;
 
     m.add_function(wrap_pyfunction!(probe_ptxas_binary, m)?)?;

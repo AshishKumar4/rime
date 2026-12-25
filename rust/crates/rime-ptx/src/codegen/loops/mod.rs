@@ -13,8 +13,10 @@
 //! bytes, and loads and stores them whole. What is left over at the end, and all of it where a buffer is not aligned
 //! to 16 bytes, is done an element at a time.
 //!
-//! A fold runs in one thread from start to end, so whoever makes a [`Loops`] of a long one splits it: into one that
-//! folds pieces, and one that folds what those come to.
+//! A fold runs in one thread from start to end, or, where it says how two of what it comes to are one
+//! ([`Fold::joined`]), in the 32 threads of a warp, each folding every 32nd turn along one of its dimensions; they
+//! then join what they came to through each other's registers, and the first stores it. Whoever makes a [`Loops`] of
+//! a fold longer than that splits it: into one that folds pieces, and one that folds what those come to.
 //!
 //! To put elements in order is no such loop, but what says which of two comes first is a step of one ([`Sort`]).
 
@@ -170,6 +172,8 @@ pub enum Node {
     Load { input: usize, at: Index },
     /// What a fold has come to: in [`Fold::next`] so far, and in a [`Store`] in the end.
     Held(usize),
+    /// What another thread's share of a fold has come to, in [`Fold::joined`].
+    Beside(usize),
     Unary(Unary, usize),
     Binary(Binary, usize, usize),
     Compare(Compare, usize, usize),
@@ -199,6 +203,16 @@ pub struct Fold {
     pub inits: Vec<usize>,
     /// What each is after one more.
     pub next: Vec<usize>,
+    /// What each is of what two threads have folded of it, of [`Node::Held`] and [`Node::Beside`], or nothing. Where
+    /// there is this, the threads of a warp share each step's fold.
+    pub joined: Vec<usize>,
+}
+
+impl Fold {
+    /// One that a thread folds all of by itself.
+    pub const fn alone(dims: Vec<u64>, inits: Vec<usize>, next: Vec<usize>) -> Self {
+        Self { dims, inits, next, joined: Vec::new() }
+    }
 }
 
 /// An element that a step puts into an output.
@@ -349,7 +363,7 @@ impl Part {
                     Some(buffer) => buffer.ty,
                     None => return malformed("a node loads from no input"),
                 },
-                Node::Held(held) => match self.fold.as_ref().and_then(|fold| fold.inits.get(held)) {
+                Node::Held(held) | Node::Beside(held) => match self.fold.as_ref().and_then(|fold| fold.inits.get(held)) {
                     Some(init) if *init < nth => of(*init)?,
                     _ => return malformed("a node uses what no fold holds"),
                 },
@@ -405,7 +419,10 @@ impl Part {
             }
         }
         let is_start = |node: &usize| matches!(self.nodes.get(*node), Some(Node::Start { .. }));
-        if let Some(Fold { inits, next, .. }) = &self.fold {
+        let ends = |store: &Store| store.at.starts().into_iter().chain([store.of]).chain(store.when).collect::<Vec<_>>();
+        let mut used: Vec<usize> = self.stores.iter().flat_map(ends).collect();
+        if let Some(Fold { inits, next, joined, .. }) = &self.fold {
+            used.extend(inits.iter().chain(next));
             if inits.iter().chain(next).any(is_start) {
                 return malformed("a fold takes a start for a number");
             }
@@ -413,14 +430,25 @@ impl Part {
             if inits.is_empty() || of(inits).is_none() || of(inits) != of(next) {
                 return malformed("a fold comes to other types than it starts from");
             }
+            if !joined.is_empty() && of(joined) != of(inits) {
+                return malformed("two threads' shares of a fold join to other types than it starts from");
+            }
+            let joining = self.reached(joined);
+            let alone = |nth: usize| matches!(self.nodes[nth], Node::Load { .. } | Node::Count(_) | Node::Start { .. });
+            if (0..self.nodes.len()).any(|nth| joining[nth] && alone(nth)) {
+                return malformed("two threads' shares of a fold join through what only one of them can find");
+            }
             let needs = write::needs(self, None);
             if inits.iter().any(|init| needs[*init].fold) {
                 return malformed("a fold starts from what it works out itself");
             }
         }
+        let reached = self.reached(&used);
+        if (0..self.nodes.len()).any(|nth| reached[nth] && matches!(self.nodes[nth], Node::Beside(_))) {
+            return malformed("only the joining of two threads' shares of a fold takes another's");
+        }
         // The fold is over when results are stored.
         let inside_fold = self.turned_by(&|dim| dim >= self.dims.len());
-        let ends = |store: &Store| store.at.starts().into_iter().chain([store.of]).chain(store.when).collect::<Vec<_>>();
         if self.stores.iter().flat_map(ends).any(|node| inside_fold.get(node).is_none_or(|inside| *inside)) {
             return malformed("a part stores what is only known inside its fold");
         }
@@ -455,12 +483,24 @@ impl Part {
             let own = match node {
                 Node::Count(at) | Node::Load { at, .. } => counts(at),
                 // What a fold comes to is another for each step of the part.
-                Node::Held(_) => (0..self.dims.len()).any(is),
+                Node::Held(_) | Node::Beside(_) => (0..self.dims.len()).any(is),
                 _ => false,
             };
             turned.push(own || write::operands(node).iter().any(|operand| turned[*operand]));
         }
         turned
+    }
+
+    /// Whether each node is one of `roots` or is worked out for one.
+    fn reached(&self, roots: &[usize]) -> Vec<bool> {
+        let mut reached = vec![false; self.nodes.len()];
+        let mut left = roots.to_vec();
+        while let Some(node) = left.pop() {
+            if node < reached.len() && !std::mem::replace(&mut reached[node], true) {
+                left.extend(write::operands(&self.nodes[node]));
+            }
+        }
+        reached
     }
 
     /// Whether `at` is another place in every step.
@@ -625,17 +665,14 @@ fn certified(
     let grid = grid.ok_or(LoopsError::TooLarge)?;
     let smem_bytes = u32::try_from(shared_bytes).map_err(|_| LoopsError::TooLarge)?;
 
-    let spec = |buffer: &Buffer| -> Result<FormalBufferSpec, LoopsError> {
-        let count = u32::try_from(buffer.count).map_err(|_| LoopsError::TooLarge)?;
-        Ok(FormalBufferSpec {
-            dtype_mask: dtype_bit(buffer.ty.storage()),
-            rank: Some(1),
-            dims: std::array::from_fn(|dim| if dim == 0 { DimConstraint::Fixed(count) } else { DimConstraint::AnyPos }),
-            same_dtype_as_arg: None,
-        })
+    let spec = |buffer: &Buffer| FormalBufferSpec {
+        dtype_mask: dtype_bit(buffer.ty.storage()),
+        rank: Some(1),
+        dims: std::array::from_fn(|dim| if dim == 0 { DimConstraint::Fixed(buffer.count) } else { DimConstraint::AnyPos }),
+        same_dtype_as_arg: None,
     };
-    let specs = |buffers: &[Buffer]| buffers.iter().map(spec).collect::<Result<Vec<_>, _>>();
-    let (arg_specs, ret_specs) = (specs(inputs)?, specs(outputs)?);
+    let specs = |buffers: &[Buffer]| buffers.iter().map(spec).collect::<Vec<_>>();
+    let (arg_specs, ret_specs) = (specs(inputs), specs(outputs));
     let place = |nth: usize| u8::try_from(nth).map_err(|_| LoopsError::TooLarge);
     let mut param_roles = Vec::with_capacity(inputs.len() + outputs.len());
     for nth in 0..inputs.len() {
