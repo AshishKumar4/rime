@@ -2636,12 +2636,10 @@ private theorem compute_prefill_smem_for_cfg_spec
                                   exact ⟨fun _ => by decide, fun h' => by rw [hw] at h'; cases h'⟩
                                 · rename_i hw
                                   split
-                                  · rename_i hq
-                                    simp only [WP.spec_ok]
-                                    exact ⟨fun h' => absurd h' hw, fun _ => by rw [if_pos hq]; decide⟩
-                                  · rename_i hq
-                                    simp only [WP.spec_ok]
-                                    exact ⟨fun h' => absurd h' hw, fun _ => by rewrite [if_neg hq]; rfl⟩
+                                  · simp only [WP.spec_ok]
+                                    exact ⟨fun h' => absurd h' hw, fun _ => by decide⟩
+                                  · simp only [WP.spec_ok]
+                                    exact ⟨fun h' => absurd h' hw, fun _ => by decide⟩
                               intro pn hpn
                               cases hm8 : U32.checked_mul val3 pn with
                               | none => simp only [WP.spec_ok]

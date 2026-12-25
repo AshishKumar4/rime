@@ -2993,9 +2993,9 @@ impl Pass {
 
 /// The walks of a Hopper backward's query tiles: two where its heads are wider than 128, whose two warpgroups' columns of
 /// both gradients' accumulators beside a step's products pass a thread's 255 registers (64 rows of `dK` and `dV`, half
-/// their columns, take 128); every gradient in one walk otherwise, and in any call that makes no keys' gradient.
+/// their columns, take 128); every gradient in one walk otherwise, and in any kernel that makes no keys' gradient.
 pub(super) fn hopper_passes(spec: &AttentionCodegenSpec) -> &'static [Pass] {
-    if !spec.surface.dq_only && !spec.surface.delta && wide_heads(spec.dtype, spec.head_cols(), spec.value_cols()) {
+    if spec.makes_key_grads() && !spec.surface.delta && wide_heads(spec.dtype, spec.head_cols(), spec.value_cols()) {
         &[Pass::Values, Pass::Keys]
     } else {
         &[Pass::Whole]
@@ -3252,9 +3252,9 @@ fn emit_two_row_matrix_write(
     }
 }
 
-/// Loads the pointers of the keys' and values' gradients, which a backward of the queries alone has none of.
+/// Loads the pointers of the keys' and values' gradients, which a kernel of the queries' gradient alone has none of.
 fn emit_gradient_bases(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
-    if spec.surface.dq_only {
+    if !spec.makes_key_grads() {
         return;
     }
     body.extend([
@@ -3531,7 +3531,7 @@ fn emit_two_row_gradient_writes(
     (dk, dv): (&ColumnParts, &ColumnParts),
     tag: &str,
 ) {
-    if spec.surface.dq_only {
+    if !spec.makes_key_grads() {
         return;
     }
     for (width, parts, base, regs, what) in
