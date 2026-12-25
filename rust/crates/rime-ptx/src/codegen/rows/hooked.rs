@@ -1186,7 +1186,7 @@ mod tests {
         };
         let fwd_k = emit_mhc_collapsed_norm_ptx_hooked(
             spec,
-            CollapsedHooks { formed: Some(&formed), cotangent: None },
+            CollapsedHooks { formed: Some(&formed), cotangent: None, epilogue: None },
             facts,
         )
         .unwrap();

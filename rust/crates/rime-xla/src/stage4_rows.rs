@@ -586,7 +586,9 @@ impl Stage4RowsPlan {
                         if rows_opt.is_none() {
                             rows_opt = match side.index.row {
                                 Axis::Block(1) => dim_u32(Some(op), 0),
-                                Axis::Part { count, .. } => div_u32(Some(op), 0, u32::from(count)),
+                                Axis::Part { count, .. } | Axis::Parts(count) => {
+                                    div_u32(Some(op), 0, u32::from(count))
+                                }
                                 _ => None,
                             };
                         }
@@ -595,7 +597,9 @@ impl Stage4RowsPlan {
                         {
                             cols_opt = match side.index.col {
                                 Axis::Block(1) => dim_u32(Some(op), col_ax),
-                                Axis::Part { count, .. } => div_u32(Some(op), col_ax, u32::from(count)),
+                                Axis::Part { count, .. } | Axis::Parts(count) => {
+                                    div_u32(Some(op), col_ax, u32::from(count))
+                                }
                                 _ => None,
                             };
                         }
@@ -3219,7 +3223,7 @@ fn build_rows_plan(
                         let raw = *op.dims.get(col_ax)?;
                         let parts = match side.index.col {
                             Axis::Block(1) => 1u64,
-                            Axis::Part { count, .. } => u64::from(count),
+                            Axis::Part { count, .. } | Axis::Parts(count) => u64::from(count),
                             _ => return None,
                         };
                         Some((raw / parts).min(u32::MAX as u64) as u32)
