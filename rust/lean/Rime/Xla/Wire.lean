@@ -10,8 +10,8 @@ Unbounded Lean 4 proofs over every Aeneas-extracted wire function in `rime-xla`:
 - `DeviceTarget::to_target_sm`: panic-free, never silently promotes `Base` to `Accelerated`
   (`sm_*a`) or maps unrecognized SM tuples.
 - `is_valid_minor_to_major`: panic-free on arbitrary rank and slice; returns `true` iff
-  `rank ≤ 16`, `minor_to_major.length = rank`, every axis is `< rank`, and all axes are pairwise
-  distinct (a permutation of `0..rank`).
+  `minor_to_major.length = rank`, every axis is `< rank`, and all axes are pairwise distinct
+  (a permutation of `0..rank`).
 -/
 
 open Aeneas Aeneas.Std Result rime_xla Rime.Canon
@@ -85,187 +85,140 @@ theorem device_target_to_target_sm_spec (t : wire.DeviceTarget) :
 
 /-- Predicate characterizing a legal XLA `minor_to_major` layout permutation of `0..rank`. -/
 def IsValidMinorToMajor (rank : ℕ) (m2m : Slice Std.U32) : Prop :=
-  rank ≤ 16 ∧
   m2m.length = rank ∧
   (∀ j < rank, (get! m2m j).val < rank) ∧
   (∀ j₁ < rank, ∀ j₂ < rank, j₁ ≠ j₂ → (get! m2m j₁).val ≠ (get! m2m j₂).val)
 
-private def SeenInv (rank : ℕ) (m2m : Slice Std.U32) (st : Std.U32 × Std.Usize) : Prop :=
-  let (seen, i) := st
+private def PrefixScanInv (m2m : Slice Std.U32) (hi : ℕ) (axis : Std.U32) (j : Std.Usize) : Prop :=
+  j.val ≤ hi ∧ ∀ k < j.val, get! m2m k ≠ axis
+
+private theorem slice_contains_prefix_spec
+    (m2m : Slice Std.U32) (hi : Std.Usize) (axis : Std.U32) (hhi : hi.val ≤ m2m.length) :
+    wire.slice_contains_prefix m2m hi axis ⦃ found =>
+      found = true ↔ ∃ j < hi.val, get! m2m j = axis ⦄ := by
+  unfold wire.slice_contains_prefix wire.slice_contains_prefix_loop
+  apply loop.spec_decr_nat
+    (fun (j : Std.Usize) => hi.val - j.val)
+    (PrefixScanInv m2m hi.val axis)
+  · intro j ⟨hj, hno⟩
+    unfold wire.slice_contains_prefix_loop.body
+    split
+    · rename_i hjlt
+      have hjval : j.val < hi.val := by scalar_tac
+      step as ⟨elem, helem_eq⟩
+      have helem_get : elem = get! m2m j.val := by
+        rw [helem_eq]; exact get!_eq m2m j.val (by omega)
+      split
+      · rename_i heq
+        simp only [WP.spec_ok, true_iff]
+        exact ⟨j.val, hjval, by rw [← helem_get]; exact heq⟩
+      · rename_i hne
+        step as ⟨j', hj'⟩
+        refine ⟨⟨by omega, ?_⟩, by omega⟩
+        intro k hk
+        by_cases hkj : k < j.val
+        · exact hno k hkj
+        · have hkeq : k = j.val := by omega
+          subst hkeq; rw [← helem_get]; exact hne
+    · rename_i hjge
+      have hjeq : j.val = hi.val := by scalar_tac
+      simp only [WP.spec_ok, Bool.false_eq_true, false_iff, not_exists, not_and]
+      intro k hk
+      exact hno k (by omega)
+  · refine ⟨by scalar_tac, ?_⟩
+    intro k hk; scalar_tac
+
+private def PermInv (rank : ℕ) (m2m : Slice Std.U32) (i : Std.Usize) : Prop :=
   i.val ≤ rank ∧
-  (∀ k < 32, seen.bv.getLsbD k = true ↔ ∃ j < i.val, (get! m2m j).val = k) ∧
   (∀ j < i.val, (get! m2m j).val < rank) ∧
   (∀ j₁ < i.val, ∀ j₂ < i.val, j₁ ≠ j₂ → (get! m2m j₁).val ≠ (get! m2m j₂).val)
 
-private theorem testBit_one_of_pos {d : ℕ} (hd : 0 < d) : Nat.testBit 1 d = false := by
-  cases d with
-  | zero => omega
-  | succ m =>
-    rw [Nat.testBit_succ]
-    simp
-
-private theorem shl1_getLsbD (axis : Std.U32) (k : ℕ) (hk : k < 32) :
-    (1#32 <<< axis.val).getLsbD k = decide (k = axis.val) := by
-  rw [BitVec.getLsbD_shiftLeft]
-  by_cases hke : k = axis.val
-  · subst hke; simp [hk]
-  · by_cases hlt : k < axis.val
-    · simp [hlt, hke]
-    · have hgt : 0 < k - axis.val := by omega
-      simp [hk, hlt, hke, BitVec.getLsbD_ofNat, testBit_one_of_pos hgt]
-
-private theorem u32_and_shl1_eq_zero_iff (seen : Std.U32) (axis : Std.U32) (hax : axis.val < 32) :
-    ((seen &&& (UScalar.mk (1#32 <<< axis.val) : Std.U32)) = 0#u32) ↔
-      seen.bv.getLsbD axis.val = false := by
-  constructor
-  · intro heq
-    have hbv : (seen.bv &&& (1#32 <<< axis.val)).getLsbD axis.val = (0#32).getLsbD axis.val := by
-      have h0 : (seen &&& (UScalar.mk (1#32 <<< axis.val) : Std.U32)).bv = (0#u32).bv :=
-        congrArg UScalar.bv heq
-      exact congrArg (fun x => x.getLsbD axis.val) h0
-    simp only [BitVec.getLsbD_and, shl1_getLsbD axis axis.val hax, decide_true, Bool.and_true,
-      BitVec.getLsbD_zero] at hbv
-    exact hbv
-  · intro hfalse
-    rw [UScalar.eq_equiv_bv_eq]
-    apply BitVec.eq_of_getLsbD_eq
-    intro k hk
-    show (seen.bv &&& (1#32 <<< axis.val)).getLsbD k = (0#32).getLsbD k
-    simp only [BitVec.getLsbD_and, shl1_getLsbD axis k hk, BitVec.getLsbD_zero]
-    by_cases hke : k = axis.val
-    · subst hke; simp [hfalse]
-    · simp [hke]
-
 /-- `is_valid_minor_to_major` never panics and returns `true` iff `minor_to_major` is a
-permutation of `0..rank` with `rank ≤ 16`. -/
+permutation of `0..rank` for arbitrary `rank`. -/
 theorem is_valid_minor_to_major_spec (rank : Std.Usize) (minor_to_major : Slice Std.U32) :
     wire.is_valid_minor_to_major rank minor_to_major ⦃ ok_perm =>
       ok_perm = true ↔ IsValidMinorToMajor rank.val minor_to_major ⦄ := by
   unfold wire.is_valid_minor_to_major
-  have hmax : wire.MAX_TENSOR_RANK.val = 16 := by simp [wire.MAX_TENSOR_RANK]
+  dsimp only
   split
-  · rename_i hgt
+  · rename_i hne
     simp only [WP.spec_ok, Bool.false_eq_true, false_iff, IsValidMinorToMajor]
     intro hvalid
-    have : rank.val > 16 := by scalar_tac
-    omega
-  · rename_i hle
-    have hr16 : rank.val ≤ 16 := by scalar_tac
-    dsimp only
-    split
-    · rename_i hne
-      simp only [WP.spec_ok, Bool.false_eq_true, false_iff, IsValidMinorToMajor]
-      intro hvalid
-      have : minor_to_major.length ≠ rank.val := by
-        intro hl
-        have h1 : Slice.len minor_to_major = rank := scalar_eq_of_val (by simpa [Slice.len] using hl)
-        simp [h1] at hne
-      exact this hvalid.2.1
-    · rename_i heq
-      have hlen : minor_to_major.length = rank.val := by
-        simpa [Slice.len] using heq
-      unfold wire.is_valid_minor_to_major_loop
-      apply loop.spec_decr_nat
-        (fun (st : Std.U32 × Std.Usize) => rank.val - st.2.val)
-        (SeenInv rank.val minor_to_major)
-      · rintro ⟨seen, i⟩ ⟨hi, hseen, hlt, huniq⟩
-        dsimp only at hi hseen hlt huniq ⊢
-        unfold wire.is_valid_minor_to_major_loop.body
-        dsimp only
+    have : minor_to_major.length ≠ rank.val := by
+      intro hl
+      have h1 : Slice.len minor_to_major = rank := scalar_eq_of_val (by simpa [Slice.len] using hl)
+      simp [h1] at hne
+    exact this hvalid.1
+  · rename_i heq
+    have hlen : minor_to_major.length = rank.val := by
+      simpa [Slice.len] using heq
+    unfold wire.is_valid_minor_to_major_loop
+    apply loop.spec_decr_nat
+      (fun (i : Std.Usize) => rank.val - i.val)
+      (PermInv rank.val minor_to_major)
+    · intro i ⟨hi, hlt, huniq⟩
+      unfold wire.is_valid_minor_to_major_loop.body
+      dsimp only
+      split
+      · rename_i hilt
+        have hival : i.val < rank.val := by
+          have : i.val < minor_to_major.length := by simpa [Slice.len] using hilt
+          omega
+        step as ⟨axis, hax_eq⟩
+        have hax_get : axis = get! minor_to_major i.val := by
+          rw [hax_eq]; exact get!_eq minor_to_major i.val (by omega)
+        simp only [lift, bind_ok]
+        have hidx_val : (UScalar.cast .Usize axis).val = axis.val := cast_u32_usize axis
         split
-        · rename_i hilt
-          have hival : i.val < rank.val := by
-            have : i.val < minor_to_major.length := by simpa [Slice.len] using hilt
-            omega
-          step as ⟨axis, hax_eq⟩
-          have hax_get : axis = get! minor_to_major i.val := by
-            rw [hax_eq]; exact get!_eq minor_to_major i.val (by omega)
-          simp only [lift, bind_ok]
-          have hidx_val : (UScalar.cast .Usize axis).val = axis.val := cast_u32_usize axis
+        · rename_i hge
+          simp only [WP.spec_ok, Bool.false_eq_true, false_iff, IsValidMinorToMajor]
+          intro hvalid
+          have hax_ge : axis.val ≥ rank.val := by scalar_tac
+          have := hvalid.2.1 i.val hival
+          rw [← hax_get] at this
+          omega
+        · rename_i hax_lt_r
+          have hax_lt : axis.val < rank.val := by scalar_tac
+          step with slice_contains_prefix_spec minor_to_major i axis (by omega) as ⟨found, hfound⟩
           split
-          · rename_i hge
+          · rename_i hdup
             simp only [WP.spec_ok, Bool.false_eq_true, false_iff, IsValidMinorToMajor]
             intro hvalid
-            have hax_ge : axis.val ≥ rank.val := by scalar_tac
-            have := hvalid.2.2.1 i.val hival
-            rw [← hax_get] at this
-            omega
-          · rename_i hax_lt_r
-            have hax_lt : axis.val < rank.val := by scalar_tac
-            have hax32 : axis.val < 32 := by omega
-            step as ⟨bit, _, hbit_bv⟩
-            have hbit_eq : bit = (UScalar.mk (1#32 <<< axis.val) : Std.U32) := by
-              rw [UScalar.eq_equiv_bv_eq]; exact hbit_bv
-            split
-            · rename_i hdup
-              simp only [WP.spec_ok, Bool.false_eq_true, false_iff, IsValidMinorToMajor]
-              intro hvalid
-              have hne0 : (seen &&& (UScalar.mk (1#32 <<< axis.val) : Std.U32)) ≠ 0#u32 := by
-                rw [← hbit_eq]; simpa using hdup
-              have hbit_true : seen.bv.getLsbD axis.val = true := by
-                cases hgb : seen.bv.getLsbD axis.val
-                · exfalso
-                  exact hne0 ((u32_and_shl1_eq_zero_iff seen axis hax32).2 hgb)
-                · rfl
-              obtain ⟨j, hjlt, hjeq⟩ := (hseen axis.val hax32).1 hbit_true
-              have hdistinct := hvalid.2.2.2 j (by omega) i.val hival (by omega)
-              rw [← hax_get] at hdistinct
-              exact hdistinct hjeq
-            · rename_i hnodup
-              have heq0 : (seen &&& (UScalar.mk (1#32 <<< axis.val) : Std.U32)) = 0#u32 := by
-                rw [← hbit_eq]
-                apply scalar_eq_of_val
-                simpa [UScalar.val_and] using hnodup
-              have hbit_false : seen.bv.getLsbD axis.val = false :=
-                (u32_and_shl1_eq_zero_iff seen axis hax32).1 heq0
-              have hfresh : ∀ j < i.val, (get! minor_to_major j).val ≠ axis.val := by
-                intro j hj hjeq
-                have ht : seen.bv.getLsbD axis.val = true := (hseen axis.val hax32).2 ⟨j, hj, hjeq⟩
-                rw [hbit_false] at ht; contradiction
-              step as ⟨i', hi'⟩
-              refine ⟨⟨by omega, ?_, ?_, ?_⟩, by omega⟩
-              · intro k hk
-                show (seen.bv ||| bit.bv).getLsbD k = true ↔
-                  ∃ j < i'.val, (get! minor_to_major j).val = k
-                rw [BitVec.getLsbD_or, hbit_eq]
-                simp only [shl1_getLsbD axis k hk, Bool.or_eq_true, decide_eq_true_eq, hseen k hk]
-                constructor
-                · rintro (⟨j, hj, hjeq⟩ | hke)
-                  · exact ⟨j, by omega, hjeq⟩
-                  · exact ⟨i.val, by omega, by rw [← hax_get, hke]⟩
-                · rintro ⟨j, hj, hjeq⟩
-                  by_cases hji : j < i.val
-                  · left; exact ⟨j, hji, hjeq⟩
-                  · right
-                    have hjei : j = i.val := by omega
-                    subst hjei; rw [← hax_get] at hjeq; exact hjeq.symm
-              · intro j hj
-                by_cases hji : j < i.val
-                · exact hlt j hji
-                · have hjei : j = i.val := by omega
-                  subst hjei; rw [← hax_get]; exact hax_lt
-              · intro j₁ hj₁ j₂ hj₂ hne
-                by_cases h1 : j₁ < i.val <;> by_cases h2 : j₂ < i.val
-                · exact huniq j₁ h1 j₂ h2 hne
-                · have : j₂ = i.val := by omega
-                  subst this; rw [← hax_get]; exact hfresh j₁ h1
-                · have : j₁ = i.val := by omega
-                  subst this; rw [← hax_get]; exact Ne.symm (hfresh j₂ h2)
-                · omega
-        · rename_i hge
-          have hieq : i.val = rank.val := by
-            have : ¬ (i.val < minor_to_major.length) := by simpa [Slice.len] using hge
-            omega
-          simp only [WP.spec_ok, true_iff, IsValidMinorToMajor]
-          refine ⟨hr16, hlen, ?_, ?_⟩
-          · intro j hj; exact hlt j (by omega)
-          · intro j₁ hj₁ j₂ hj₂ hne; exact huniq j₁ (by omega) j₂ (by omega) hne
-      · refine ⟨by scalar_tac, ?_, ?_, ?_⟩
-        · intro k _
-          have h0bv : U32.bv 0#u32 = 0#32 := rfl
-          rw [h0bv]
-          simp only [BitVec.getLsbD_zero, Bool.false_eq_true, false_iff, not_exists, not_and]
-          intro j hj; scalar_tac
-        · intro j hj; scalar_tac
-        · intro j₁ hj₁; scalar_tac
+            obtain ⟨j, hjlt, hjeq⟩ := hfound.1 hdup
+            have hdistinct := hvalid.2.2 j (by omega) i.val hival (by omega)
+            rw [← hax_get] at hdistinct
+            exact hdistinct (congrArg UScalar.val hjeq)
+          · rename_i hnodup
+            have hnotfound : ¬ ∃ j < i.val, get! minor_to_major j = axis := by
+              intro hex
+              exact hnodup (hfound.2 hex)
+            have hfresh : ∀ j < i.val, (get! minor_to_major j).val ≠ axis.val := by
+              intro j hj hjeq
+              exact hnotfound ⟨j, hj, scalar_eq_of_val hjeq⟩
+            step as ⟨i', hi'⟩
+            refine ⟨⟨by omega, ?_, ?_⟩, by omega⟩
+            · intro j hj
+              by_cases hji : j < i.val
+              · exact hlt j hji
+              · have hjei : j = i.val := by omega
+                subst hjei; rw [← hax_get]; exact hax_lt
+            · intro j₁ hj₁ j₂ hj₂ hne
+              by_cases h1 : j₁ < i.val <;> by_cases h2 : j₂ < i.val
+              · exact huniq j₁ h1 j₂ h2 hne
+              · have : j₂ = i.val := by omega
+                subst this; rw [← hax_get]; exact hfresh j₁ h1
+              · have : j₁ = i.val := by omega
+                subst this; rw [← hax_get]; exact Ne.symm (hfresh j₂ h2)
+              · omega
+      · rename_i hge
+        have hieq : i.val = rank.val := by
+          have : ¬ (i.val < minor_to_major.length) := by simpa [Slice.len] using hge
+          omega
+        simp only [WP.spec_ok, true_iff, IsValidMinorToMajor]
+        refine ⟨hlen, ?_, ?_⟩
+        · intro j hj; exact hlt j (by omega)
+        · intro j₁ hj₁ j₂ hj₂ hne; exact huniq j₁ (by omega) j₂ (by omega) hne
+    · refine ⟨by scalar_tac, ?_, ?_⟩
+      · intro j hj; scalar_tac
+      · intro j₁ hj₁; scalar_tac
 end Rime.Xla

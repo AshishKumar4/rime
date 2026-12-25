@@ -67,13 +67,8 @@ def plan.driver_ptx_supports_target
            then ok (dmin >= min_min)
            else ok false
 
-/-- [rime_xla::wire::MAX_TENSOR_RANK]
-    Source: 'crates/rime-xla/src/wire.rs', lines 19:0-19:38
-    Visibility: public -/
-@[global_simps, irreducible] def wire.MAX_TENSOR_RANK : Std.Usize := 16#usize
-
 /-- [rime_xla::wire::{rime_xla::wire::ArchSuffix}::from_u8_opt]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 39:4-45:5
+    Source: 'crates/rime-xla/src/wire.rs', lines 30:4-36:5
     Visibility: public -/
 def wire.ArchSuffix.from_u8_opt
   (tag : Std.U8) : Result (Option wire.ArchSuffix) := do
@@ -83,7 +78,7 @@ def wire.ArchSuffix.from_u8_opt
   | _ => ok none
 
 /-- [rime_xla::wire::{rime_xla::wire::DeviceTarget}::to_target_sm]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 71:4-92:5
+    Source: 'crates/rime-xla/src/wire.rs', lines 62:4-83:5
     Visibility: public -/
 def wire.DeviceTarget.to_target_sm
   (self : wire.DeviceTarget) : Result (Option rime_facts.TargetSm) := do
@@ -153,7 +148,7 @@ def wire.DeviceTarget.to_target_sm
   | _ => ok none
 
 /-- [rime_xla::wire::{rime_xla::wire::Dtype}::from_u8_opt]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 114:4-130:5
+    Source: 'crates/rime-xla/src/wire.rs', lines 105:4-121:5
     Visibility: public -/
 def wire.Dtype.from_u8_opt (tag : Std.U8) : Result (Option wire.Dtype) := do
   match tag with
@@ -172,7 +167,7 @@ def wire.Dtype.from_u8_opt (tag : Std.U8) : Result (Option wire.Dtype) := do
   | _ => ok none
 
 /-- [rime_xla::wire::{rime_xla::wire::Dtype}::byte_width]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 136:4-143:5
+    Source: 'crates/rime-xla/src/wire.rs', lines 127:4-134:5
     Visibility: public -/
 def wire.Dtype.byte_width (self : wire.Dtype) : Result Std.Usize := do
   match self with
@@ -189,14 +184,52 @@ def wire.Dtype.byte_width (self : wire.Dtype) : Result Std.Usize := do
   | wire.Dtype.Pred => ok 1#usize
   | wire.Dtype.U8 => ok 1#usize
 
+/-- [rime_xla::wire::slice_contains_prefix]: loop body 0:
+    Source: 'crates/rime-xla/src/wire.rs', lines 176:4-183:1 -/
+@[rust_loop_body]
+def wire.slice_contains_prefix_loop.body
+  (minor_to_major : Slice Std.U32) («end» : Std.Usize) (axis : Std.U32)
+  (j : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  if j < «end»
+  then
+    let i ← Slice.index_usize minor_to_major j
+    if i = axis
+    then ok (done true)
+    else let j1 ← j + 1#usize
+         ok (cont j1)
+  else ok (done false)
+
+/-- [rime_xla::wire::slice_contains_prefix]: loop 0:
+    Source: 'crates/rime-xla/src/wire.rs', lines 176:4-183:1 -/
+@[rust_loop]
+def wire.slice_contains_prefix_loop
+  (minor_to_major : Slice Std.U32) («end» : Std.Usize) (axis : Std.U32)
+  (j : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun j1 => wire.slice_contains_prefix_loop.body minor_to_major «end» axis
+      j1)
+    j
+
+/-- [rime_xla::wire::slice_contains_prefix]:
+    Source: 'crates/rime-xla/src/wire.rs', lines 174:0-183:1 -/
+@[reducible]
+def wire.slice_contains_prefix
+  (minor_to_major : Slice Std.U32) («end» : Std.Usize) (axis : Std.U32) :
+  Result Bool
+  := do
+  wire.slice_contains_prefix_loop minor_to_major «end» axis 0#usize
+
 /-- [rime_xla::wire::is_valid_minor_to_major]: loop body 0:
-    Source: 'crates/rime-xla/src/wire.rs', lines 190:4-204:1
+    Source: 'crates/rime-xla/src/wire.rs', lines 191:4-200:1
     Visibility: public -/
 @[rust_loop_body]
 def wire.is_valid_minor_to_major_loop.body
-  (rank : Std.Usize) (minor_to_major : Slice Std.U32) (seen : Std.U32)
-  (i : Std.Usize) :
-  Result (ControlFlow (Std.U32 × Std.Usize) Bool)
+  (rank : Std.Usize) (minor_to_major : Slice Std.U32) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
   := do
   let i1 := Slice.len minor_to_major
   if i < i1
@@ -206,41 +239,33 @@ def wire.is_valid_minor_to_major_loop.body
     if idx >= rank
     then ok (done false)
     else
-      let bit ← 1#u32 <<< axis
-      let i2 ← lift (seen &&& bit)
-      if i2 != 0#u32
+      let b ← wire.slice_contains_prefix minor_to_major i axis
+      if b
       then ok (done false)
-      else
-        let seen1 ← lift (seen ||| bit)
-        let i3 ← i + 1#usize
-        ok (cont (seen1, i3))
+      else let i2 ← i + 1#usize
+           ok (cont i2)
   else ok (done true)
 
 /-- [rime_xla::wire::is_valid_minor_to_major]: loop 0:
-    Source: 'crates/rime-xla/src/wire.rs', lines 190:4-204:1
+    Source: 'crates/rime-xla/src/wire.rs', lines 191:4-200:1
     Visibility: public -/
 @[rust_loop]
 def wire.is_valid_minor_to_major_loop
-  (rank : Std.Usize) (minor_to_major : Slice Std.U32) (seen : Std.U32)
-  (i : Std.Usize) :
+  (rank : Std.Usize) (minor_to_major : Slice Std.U32) (i : Std.Usize) :
   Result Bool
   := do
   loop
-    (fun (seen1, i1) => wire.is_valid_minor_to_major_loop.body rank
-      minor_to_major seen1 i1)
-    (seen, i)
+    (fun i1 => wire.is_valid_minor_to_major_loop.body rank minor_to_major i1)
+    i
 
 /-- [rime_xla::wire::is_valid_minor_to_major]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 184:0-204:1
+    Source: 'crates/rime-xla/src/wire.rs', lines 186:0-200:1
     Visibility: public -/
 def wire.is_valid_minor_to_major
   (rank : Std.Usize) (minor_to_major : Slice Std.U32) : Result Bool := do
-  if rank > wire.MAX_TENSOR_RANK
+  let i := Slice.len minor_to_major
+  if i != rank
   then ok false
-  else
-    let i := Slice.len minor_to_major
-    if i != rank
-    then ok false
-    else wire.is_valid_minor_to_major_loop rank minor_to_major 0#u32 0#usize
+  else wire.is_valid_minor_to_major_loop rank minor_to_major 0#usize
 
 end rime_xla
