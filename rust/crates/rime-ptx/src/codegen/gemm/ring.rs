@@ -30,10 +30,10 @@ use crate::codegen::gemm::epilogue::{
     emit_tmem_barrier, epilogue_side_elem_bytes, step_scale_registers, step_scale_row, tcgen05_sfb_panel_chunks,
 };
 use crate::codegen::gemm::grouped::{
-    GroupedCall, GroupedGemmSpec, TgmmLoads, bank_group, emit_bank_group, emit_gmm_tma_atoms, emit_load_first,
-    emit_load_scatter, emit_load_tgmm_gathers, emit_scattered_row, emit_tgmm_rows_past_part, emit_tgmm_tile_header,
-    emit_tgmm_transpose_stage, first_registers, scatter_registers, tgmm_element, tgmm_gathers, tgmm_reads,
-    tgmm_stage_registers,
+    GroupedCall, GroupedGemmSpec, MnRows, TgmmLoads, bank_group, emit_bank_group, emit_gmm_tma_atoms, emit_load_first,
+    emit_load_scatter, emit_load_tgmm_gathers, emit_load_tgmm_operands, emit_scattered_row, emit_tgmm_mn_rows_copy,
+    emit_tgmm_rows_past_part, emit_tgmm_tile_header, emit_tgmm_transpose_stage, first_registers, scatter_registers,
+    tgmm_copy_registers, tgmm_element, tgmm_mn_copies, tgmm_reads, tgmm_stage_registers,
 };
 use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, Kept, epilogue_element};
 use crate::codegen::gemm::persistent::{
@@ -41,7 +41,7 @@ use crate::codegen::gemm::persistent::{
 };
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmLaunchPlan, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
-    block_scale_sf_slots, block_scale_smem_bytes_per_stage,
+    block_scale_sf_slots, block_scale_smem_bytes_per_stage, tgmm_gathers,
 };
 use crate::codegen::gemm::staging::{Coords, SETTLE_THREADS, Staging, stage_atom_bytes, stage_lbo_sbo, staged_reads};
 use crate::codegen::ir::{
@@ -3108,7 +3108,11 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     let a_bytes = req.dtype.checked_tile_bytes(local_m * tile_k).unwrap_or(0);
     let b_bytes = req.dtype.checked_tile_bytes(local_n * tile_k).unwrap_or(0);
     let row_bytes = req.dtype.checked_tile_bytes(tile_k).unwrap_or(0);
-    let tx_bytes = a_bytes + b_bytes;
+    // The bytes TMA brings a stage: both operands', or of MN-major rows those it loads.
+    let tx_bytes = match mn_major {
+        Some((a, b)) => u32::from(a.tma) * a_bytes + u32::from(b.tma) * b_bytes,
+        None => a_bytes + b_bytes,
+    };
     let stage_stride = plan.stage_stride_bytes;
     let stages = plan.stages;
     let turns = plan.tmem_turns.max(1);
@@ -3146,13 +3150,14 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     };
     // Each operand's descriptor, and the bytes of a row of each one's MN-major atoms: `tile_k` rows of an atom's
     // columns each, its atoms `tile_k` rows apart (LBO) and its 8-row groups 8 rows (SBO).
-    let mn_desc = |swizzle: SwizzleMode| {
-        let (lbo, sbo) = swizzle_mn_major_lbo_sbo(swizzle, tile_k);
-        encode_tcgen05_smem_desc(0, lbo, sbo, 0, swizzle)
+    let mn_desc = |rows: MnRows| {
+        let (lbo, sbo) = swizzle_mn_major_lbo_sbo(rows.swizzle, tile_k);
+        encode_tcgen05_smem_desc(0, lbo, sbo, 0, rows.swizzle)
     };
     let (desc_a, desc_b) = mn_major.map_or((desc_tile, desc_tile), |(a, b)| (mn_desc(a), mn_desc(b)));
-    let mn_atoms = mn_major
-        .map(|(a, b)| (stage_atom_bytes(req.dtype, a, local_m), stage_atom_bytes(req.dtype, b, local_n)));
+    let mn_atoms = mn_major.map(|(a, b)| {
+        (stage_atom_bytes(req.dtype, a.swizzle, local_m), stage_atom_bytes(req.dtype, b.swizzle, local_n))
+    });
     let desc_sf_template = encode_tcgen05_smem_desc(0, 128, 128, 0, SwizzleMode::None);
     let k_unit = req.dtype.tcgen05_k();
     let k_subtiles = (tile_k / k_unit).max(1);
@@ -3182,17 +3187,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     if req.uses_pdl {
         body.push("griddepcontrol.wait;".into());
     }
-    if uses_tma {
-        body.push("mov.u64 %rd_tmap_a, tmap_a;".into());
-        body.push("cvta.param.u64 %rd_tmap_a, %rd_tmap_a;".into());
-        body.push("mov.u64 %rd_tmap_b, tmap_b;".into());
-        body.push("cvta.param.u64 %rd_tmap_b, %rd_tmap_b;".into());
-    } else {
-        body.push("ld.param.u64 %rd_dy, [p_dy];".into());
-        body.push("cvta.to.global.u64 %rd_dy, %rd_dy;".into());
-        body.push("ld.param.u64 %rd_x, [p_x];".into());
-        body.push("cvta.to.global.u64 %rd_x, %rd_x;".into());
-    }
+    emit_load_tgmm_operands(&mut body, loads);
     body.push("ld.param.u64 %rd_off, [p_offsets];".into());
     body.push("cvta.to.global.u64 %rd_off, %rd_off;".into());
     if is_block_scaled_in || has_step_scales {
@@ -3432,17 +3427,20 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         body.push(format!(
             "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], {tx_bytes};"
         ));
-        if let Some((a_swizzle, b_swizzle)) = mn_major {
-            // Each operand's `[tile_k, columns]` rows from `%r_t` on as they lie, its CTA's columns of the tile.
+        if let Some((a, b)) = mn_major {
+            // Each operand TMA loads, its `[tile_k, columns]` rows from `%r_t` on as they lie, its CTA's columns of
+            // the tile.
             body.push(format!("add.u32 %r_bbase, %r_sbase, {a_bytes};"));
-            for (swizzle, columns, map, base, first) in [
-                (a_swizzle, local_m, "%rd_tmap_a", "%r_sbase", "%r_my_nbase"),
-                (b_swizzle, local_n, "%rd_tmap_b", "%r_bbase", "%r_my_kbase"),
+            for (rows, columns, map, base, first) in [
+                (a, local_m, "%rd_tmap_a", "%r_sbase", "%r_my_nbase"),
+                (b, local_n, "%rd_tmap_b", "%r_bbase", "%r_my_kbase"),
             ] {
-                emit_tma_kn_b_atoms(
-                    &mut body, req.dtype, swizzle, tile_k, columns, map, base, first, "%r_t", None, (map, first),
-                    "%r_bar", false,
-                );
+                if rows.tma {
+                    emit_tma_kn_b_atoms(
+                        &mut body, req.dtype, rows.swizzle, tile_k, columns, map, base, first, "%r_t", None,
+                        (map, first), "%r_bar", false,
+                    );
+                }
             }
         } else if req.dtype.is_block_scaled_fp4() {
             body.push("shr.u32 %r_kcoord, %r_t, 1;".into());
@@ -3504,15 +3502,17 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     body.push("setp.ge.u32 %p_kdone, %r_t, %r_send;".into());
     body.push("@%p_kdone bra L_AUX_NEXT;".into());
 
-    if uses_tma {
+    // The threads that copy rows into a stage wait for its release themselves; else TMA's loads into it say so.
+    let copies = matches!(mn_major, Some((a, b)) if !a.tma || !b.tma);
+    let emit_aux_tma_wait = |body: &mut Vec<String>| {
         body.push("shl.b32 %r_boff, %r_stage, 3;".into());
         body.push("add.u32 %r_bar, %r_tmad_bars, %r_boff;".into());
         body.push("L_AUX_SPIN_TMA:".into());
-        body.push(
-            "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar], %r_par;"
-                .into(),
-        );
+        body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar], %r_par;".into());
         body.push("@!%p_wait bra L_AUX_SPIN_TMA;".into());
+    };
+    if uses_tma && !copies {
+        emit_aux_tma_wait(&mut body);
     } else {
         body.push("shl.b32 %r_boff, %r_stage, 3;".into());
         body.push("add.u32 %r_bar, %r_empty_bars, %r_boff;".into());
@@ -3590,8 +3590,24 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             body.push(format!("setp.lt.u32 %p_v, %r_sf_slot, {sf_slots};"));
             body.push("@%p_v bra L_WSTG_SF_SLOT;".into());
         }
-    } else if let Some((atom_a, atom_b)) = mn_atoms {
-        emit_tgmm_rows_past_part(&mut body, tile_k, [(0, a_bytes, atom_a), (a_bytes, b_bytes, atom_b)], 64);
+    } else if let (Some((a, b)), Some((atom_a, atom_b))) = (mn_major, mn_atoms) {
+        // Rows TMA does not load copied as they lie, then those it loads, once in, zeroed past the step's part.
+        let first = ("%r_my_nbase", "%r_my_kbase");
+        for (rows, copy, tag) in tgmm_mn_copies(req, (a, b), (local_m, local_n), a_bytes, gathers, first) {
+            if !rows.tma {
+                emit_tgmm_mn_rows_copy(&mut body, req.dtype, copy, tile_k, 64, &format!("W{tag}"));
+            }
+        }
+        if uses_tma {
+            if copies {
+                emit_aux_tma_wait(&mut body);
+            }
+            let loaded: Vec<_> = [(a, (0, a_bytes, atom_a)), (b, (a_bytes, b_bytes, atom_b))]
+                .into_iter()
+                .filter_map(|(rows, operand)| rows.tma.then_some(operand))
+                .collect();
+            emit_tgmm_rows_past_part(&mut body, tile_k, &loaded, 64);
+        }
     } else {
         emit_tgmm_transpose_stage(
             &mut body,
@@ -4238,6 +4254,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         PtxRegDecl::named(PtxType::F32, &["%f_ab_ts", "%f_ep_tmp"]),
     ];
     reg_decls.extend(tgmm_stage_registers());
+    reg_decls.extend(tgmm_copy_registers());
     if has_step_scales {
         reg_decls.extend([
             PtxRegDecl::named(PtxType::U32, &["%r_step"]),
