@@ -1367,9 +1367,7 @@ fn blackwell_select_raw_tile(
     let rows_lie = matches!(req.scale_mode, GemmScaleMode::None) && tgmm_rows_lie(req);
     let eff_tn = if req.requested_tile_n > 0 {
         req.requested_tile_n
-    } else if is_dense_2cta_256n(req, facts, eff_m, eff_n, min_1cta_tn) {
-        256
-    } else if rows_lie && eff_n >= 256 {
+    } else if is_dense_2cta_256n(req, facts, eff_m, eff_n, min_1cta_tn) || (rows_lie && eff_n >= 256) {
         256
     } else if is_dense_odd_half_n(req, eff_n, min_1cta_tn) {
         eff_n / 2
