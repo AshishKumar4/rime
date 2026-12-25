@@ -1082,7 +1082,9 @@ impl Pass<'_, '_> {
     }
 
     /// Whether `node`'s result, of shape `of`, which none but the frame's results need in memory, is asked for at each of
-    /// its elements once, where each is, by one loop that folds nothing: that loop can make it and store it too.
+    /// its elements once, where each is, by one loop that folds nothing: that loop can make it and store it too. Only
+    /// what is more than a block's steps, which would be a launch of its own: loops of fewer are a phase of their
+    /// neighbours' launch (`Fuser::after`), which a loop that grew by them may no longer be.
     fn stores_where_asked(&self, node: &Node, asked: &[(usize, usize, Vec<Index>)], of: &Shape) -> bool {
         let ([(group, part, at)], [result]) = (asked, &node.results[..]) else {
             return false;
@@ -1092,7 +1094,8 @@ impl Pass<'_, '_> {
         let more = node.operands.iter().filter(|value| !asks.contains(value)).count();
         let few = asks.len() + more + results.len() <= MOST_BUFFERS;
         let whole = open.fold.is_none() && open.dims == of.dims && *at == counters(of.dims.len());
-        few && whole && updates.is_none() && !self.read_elsewhere.contains(result) && stored(of.element).is_some()
+        let large = of.count() as u64 > BLOCK;
+        large && few && whole && updates.is_none() && !self.read_elsewhere.contains(result) && stored(of.element).is_some()
     }
 
     /// Whether the loops that ask for elements of `node`'s result, of shape `of`, are to compute them.
