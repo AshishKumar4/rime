@@ -392,8 +392,9 @@ pub(crate) struct Program<'a> {
     turn_waits: Vec<usize>,
     turn_ranks: Vec<u32>,
     n_regs: usize,
-    /// By its first statement, each loop whose alike turns a warp takes at once ([`alike`]).
-    alike: Vec<Option<alike::Alike>>,
+    /// By its first statement, each loop whose alike turns a warp takes at once ([`alike`]): a word a statement, which
+    /// every step looks at.
+    alike: Vec<Option<Box<alike::Alike>>>,
 }
 
 /// Numbers for registers and constants.
