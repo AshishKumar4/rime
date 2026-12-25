@@ -1,4 +1,5 @@
 import RimePtx.Funs
+import Rime.Schedule.Pipeline
 
 /-!
 # All-NVIDIA ISA legality (`rime_ptx::codegen::legalize`)
@@ -787,5 +788,117 @@ theorem legalize_nvidia_request_with_facts_sound
             apply WP.spec_bind hfeat
             rintro ⟨a, b⟩ _
             exact htail a b
+
+/-! ## A ring's stages (`ring_stages`)
+
+`legalize::ring_stages` counts in whole numbers what `Rime.Schedule.Pipeline.Step.stages` counts in `ℚ`: the fewest slots
+with which a ring's interval is its slower engine's own (`stages_least`). -/
+
+/-- Rounding up a quotient of naturals in `ℚ` is rounding it up in `ℕ`. -/
+theorem ceil_div_eq (a b : ℕ) (hb : 0 < b) :
+    ⌈(a : ℚ) / b⌉₊ = a / b + (if a % b = 0 then 0 else 1) := by
+  have hb' : (0 : ℚ) < b := by exact_mod_cast hb
+  have hdm : ((a / b : ℕ) : ℚ) * b + ((a % b : ℕ) : ℚ) = a := by exact_mod_cast Nat.div_add_mod' a b
+  have hlt : ((a % b : ℕ) : ℚ) < b := by exact_mod_cast Nat.mod_lt a hb
+  by_cases hr : a % b = 0
+  · simp only [hr, ↓reduceIte, Nat.add_zero]
+    have he : (a : ℚ) / b = ((a / b : ℕ) : ℚ) := by
+      rw [div_eq_iff hb'.ne']
+      rw [hr] at hdm
+      push_cast at hdm
+      linarith
+    rw [he, Nat.ceil_natCast]
+  · simp only [hr, ↓reduceIte]
+    have hpos : (0 : ℚ) < ((a % b : ℕ) : ℚ) := by exact_mod_cast Nat.pos_of_ne_zero hr
+    rw [Nat.ceil_eq_iff (Nat.add_one_ne_zero (a / b)), Nat.add_sub_cancel]
+    constructor
+    · rw [lt_div_iff₀ hb']
+      linarith
+    · rw [div_le_iff₀ hb']
+      push_cast
+      rw [add_mul, one_mul]
+      linarith
+
+/-- `div_ceil_u64` is `a / b` rounded up, as `ℚ` rounds it: 0 over 0. -/
+@[step]
+theorem div_ceil_u64_spec (a b : Std.U64) :
+    codegen.legalize.div_ceil_u64 a b ⦃ r => r.val = ⌈(a.val : ℚ) / b.val⌉₊ ⦄ := by
+  unfold codegen.legalize.div_ceil_u64
+  by_cases hb : b = 0#u64
+  · rw [ite_eq_left hb]
+    exact (WP.spec_ok _).mpr (by simp [hb])
+  · rw [ite_eq_right hb]
+    have hb0 : 0 < b.val := by scalar_tac
+    have hceil := ceil_div_eq a.val b.val hb0
+    step as ⟨q, hq⟩
+    apply WP.spec_bind (core.num.U64.is_multiple_of.spec a b)
+    intro m hm
+    cases m
+    · have hr : a.val % b.val ≠ 0 := fun h => absurd (hm.mpr h) (by decide)
+      have hb1 : 1 < b.val := by
+        rcases Nat.lt_or_ge 1 b.val with h | h
+        · exact h
+        · exact absurd (show a.val % b.val = 0 by rw [show b.val = 1 by omega, Nat.mod_one]) hr
+      have ha0 : 0 < a.val := Nat.pos_of_ne_zero (fun h => hr (by rw [h, Nat.zero_mod]))
+      have hqa : q.val < a.val := by rw [hq]; exact Nat.div_lt_self ha0 hb1
+      have hfit : q.val + 1 ≤ U64.max := by scalar_tac
+      rw [ite_eq_right Bool.false_ne_true]
+      step as ⟨r, hr'⟩
+      rw [hr', hceil, hq]
+      simp [hr]
+    · have hr : a.val % b.val = 0 := hm.mp rfl
+      rw [ite_eq_left rfl, WP.spec_ok, hceil, hq]
+      simp [hr]
+
+/-- `cycles_u32` never panics. -/
+@[step]
+theorem cycles_u32_spec (c : Std.U64) : codegen.legalize.cycles_u32 c ⦃ _ => True ⦄ := by
+  unfold codegen.legalize.cycles_u32
+  simp only [lift, bind_ok]
+  split <;> exact (WP.spec_ok _).mpr trivial
+
+/-- `RingTiming::step` never panics: a step past its counts is none. -/
+@[step]
+theorem ring_timing_step_spec (t : codegen.legalize.RingTiming) (bytes macs : Std.U64) (bits held : Std.U32) :
+    codegen.legalize.RingTiming.step t bytes macs bits held ⦃ _ => True ⦄ := by
+  unfold codegen.legalize.RingTiming.step
+  step*
+
+/-- **`ring_stages` is `Step.stages`**: the cycles a slot is held over its slower engine's a step, rounded up. -/
+@[step]
+theorem ring_stages_spec (s : codegen.legalize.RingStep) :
+    codegen.legalize.ring_stages s ⦃ n =>
+      n.val = Rime.Schedule.Pipeline.Step.stages
+        ⟨s.load_busy.val, s.load_done.val, s.mma_busy.val, s.mma_done.val⟩ ⦄ := by
+  unfold codegen.legalize.ring_stages
+  have hbusy : (if s.load_busy >= s.mma_busy then ok s.load_busy else ok s.mma_busy) ⦃ b =>
+      b.val = max s.load_busy.val s.mma_busy.val ⦄ := by
+    by_cases h : s.load_busy >= s.mma_busy
+    · rw [ite_eq_left h]
+      exact (WP.spec_ok _).mpr (Nat.max_eq_left (by scalar_tac)).symm
+    · rw [ite_eq_right h]
+      exact (WP.spec_ok _).mpr (Nat.max_eq_right (by scalar_tac)).symm
+  apply WP.spec_bind hbusy
+  intro busy hb
+  simp only [lift, bind_ok]
+  have hd : (UScalar.cast .U64 s.load_done).val = s.load_done.val := by scalar_tac
+  have hm : (UScalar.cast .U64 s.mma_done).val = s.mma_done.val := by scalar_tac
+  have hc : (UScalar.cast .U64 busy).val = busy.val := by scalar_tac
+  have hfit : (UScalar.cast .U64 s.load_done).val + (UScalar.cast .U64 s.mma_done).val ≤ U64.max := by
+    scalar_tac
+  step as ⟨held, hheld⟩
+  step as ⟨n, hn⟩
+  rw [hn, hheld, hd, hm, hc, hb]
+  rfl
+
+/-- **A ring `ring_stages` deep runs at its slower engine's pace, and no shallower one does** (`stages_least`). -/
+theorem ring_stages_least (s : codegen.legalize.RingStep) (n : Std.U64)
+    (hn : n.val = Rime.Schedule.Pipeline.Step.stages
+      ⟨s.load_busy.val, s.load_done.val, s.mma_busy.val, s.mma_done.val⟩)
+    (hb : 0 < max s.load_busy.val s.mma_busy.val) {S : ℕ} (hS : 0 < S) :
+    Rime.Schedule.Pipeline.Step.interval ⟨s.load_busy.val, s.load_done.val, s.mma_busy.val, s.mma_done.val⟩ S =
+        (max s.load_busy.val s.mma_busy.val : ℕ) ↔ n.val ≤ S := by
+  rw [hn]
+  exact Rime.Schedule.Pipeline.stages_least ⟨s.load_busy.val, s.load_done.val, s.mma_busy.val, s.mma_done.val⟩ hb hS
 
 end Rime.Ptx

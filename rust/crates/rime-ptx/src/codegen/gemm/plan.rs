@@ -33,15 +33,17 @@ pub enum GemmKernelKind {
 
 /// Token-gather routing mode controlling cluster multicast and L2 band policies.
 ///
-/// - `GatheredRows`: each CTA's rows are gathered via an index table -> disables 2-CTA cluster
-///   multicast (avoiding wasted lockstep when A blocks cannot be shared).
-/// - `GatheredSteps`: `tgmm` contraction rows are gathered -> keeps cluster multicast (cotangent
+/// - `GatheredRows`: A's rows are gathered via an index table (a product's rows; a `tgmm`'s `dY`, its tokens) ->
+///   disables 2-CTA cluster multicast (avoiding wasted lockstep when A blocks cannot be shared).
+/// - `GatheredSteps`: `tgmm` contraction rows of `X` are gathered -> keeps cluster multicast (cotangent
 ///   shared across peers) and sets `grid_block_n = 1` (walk each column tile down all rows).
+/// - `GatheredBoth`: a `tgmm`'s `dY` and `X` each gathered by a table of their own, as both above.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GemmGatherMode {
     None,
     GatheredRows,
     GatheredSteps,
+    GatheredBoth,
 }
 
 /// GEMM output storage format (including fused post-GEMM quantizing epilogues).
@@ -363,7 +365,7 @@ pub fn derive_planar_snake_band(
     gather_mode: GemmGatherMode,
 ) -> u32 {
     let ((tile_m, tile_n), (tiles_m, tiles_n)) = (tile, tiles);
-    if matches!(gather_mode, GemmGatherMode::GatheredSteps) {
+    if matches!(gather_mode, GemmGatherMode::GatheredSteps | GemmGatherMode::GatheredBoth) {
         1
     } else {
         snake_band(programs, tile_m, tile_n, tiles_n, tiles_m, false, 1)
@@ -576,11 +578,8 @@ fn check_gemm_dims_groups(req: GemmPlanRequest) -> Result<(), GemmPlanError> {
     } else if matches!(
         req.kind,
         GemmKernelKind::GroupedGmm | GemmKernelKind::SplitKGemv | GemmKernelKind::SplitKGemvMerge
-    ) {
-        if matches!(req.gather_mode, GemmGatherMode::GatheredSteps) {
-            return Err(GemmPlanError::TileUnsupportedOnFamily);
-        }
-    } else if matches!(req.gather_mode, GemmGatherMode::GatheredRows) {
+    ) && matches!(req.gather_mode, GemmGatherMode::GatheredSteps | GemmGatherMode::GatheredBoth)
+    {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     Ok(())
@@ -1255,7 +1254,7 @@ fn blackwell_can_pair(req: GemmPlanRequest, facts: NvidiaTargetFacts, tile_n: u3
     if !facts.supports_cta_group_2 {
         return false;
     }
-    if matches!(req.gather_mode, GemmGatherMode::GatheredRows) {
+    if matches!(req.gather_mode, GemmGatherMode::GatheredRows | GemmGatherMode::GatheredBoth) {
         return false;
     }
     let clc_blocked = req.uses_clc && !matches!(req.kind, GemmKernelKind::Dense);
@@ -1298,7 +1297,7 @@ fn blackwell_select_raw_tile(
         || matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8);
     let bs_pairable = is_block_scaled_dense_pairable(req);
     let is_step_scaled = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
-    let gathered_rows = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
+    let gathered_rows = matches!(req.gather_mode, GemmGatherMode::GatheredRows | GemmGatherMode::GatheredBoth);
     let min_1cta_tn = bq_min_tile_n(req.epilogue, req.output_dtype, false, false);
     let min_2cta_tn = bq_min_tile_n(req.epilogue, req.output_dtype, false, true);
     let min_def_tn = if req.requested_tile_m == 256 {
@@ -1449,6 +1448,10 @@ fn hopper_select_raw_tile(req: GemmPlanRequest) -> (u32, u32) {
     (tm, tn)
 }
 
+/// Whether a CTA's two consumer warpgroups take turns on tiles of their own, 64 rows each (ping-pong), rather than
+/// split one tile's 128 rows between them: a persistent dense product's own plan on a family that ping-pongs. A tile
+/// whose 128 rows are asked for (`requested_tile_m`, as CM02 asks for each candidate it prices) is that tile, both
+/// warpgroups multiplying it at once and reading its columns of B once for both, not two tiles of half its rows.
 fn hopper_uses_pingpong(req: GemmPlanRequest, facts: NvidiaTargetFacts, cwg: u32) -> bool {
     if !facts.supports_pingpong {
         return false;
@@ -1457,6 +1460,9 @@ fn hopper_uses_pingpong(req: GemmPlanRequest, facts: NvidiaTargetFacts, cwg: u32
         return false;
     }
     if cwg != 2 {
+        return false;
+    }
+    if req.requested_tile_m == 128 {
         return false;
     }
     matches!(req.kind, GemmKernelKind::Dense)
