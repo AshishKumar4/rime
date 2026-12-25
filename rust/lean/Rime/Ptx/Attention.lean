@@ -132,6 +132,11 @@ def halvesTiled : codegen.legalize.NvidiaIsaFamily → Bool
 def halvesBytes (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) (split : Bool) (elems : Nat) : Nat :=
   if split = true ∧ halvesTiled family = true then 2 * alignedTileBytesNat dtype elems else 0
 
+/-- A delta call's tiles of its output gradient (`delta_grad_bytes`): its halves' or its words'. -/
+def deltaGradBytes (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) (split : Bool) (elems : Nat) : Nat :=
+  if split = true ∧ halvesTiled family = true then halvesBytes family dtype split elems
+  else alignedTileBytesNat (gradDt dtype split) elems
+
 /-- Exact layout-size SMEM lower bound for FlashAttention prefill of heads `hd` wide and values `dv` wide (covering
 aligned Q, KV tiles with exact aligned PV K extent for V (`keyTileSets` of them), the `codeAreas` areas of the `staged`
 bytes a key lands in, and trailer for forward, whose `P` stays in registers or tensor memory; and control header + K + V + `stages` × (Q + dO) for backward, with
@@ -610,10 +615,7 @@ theorem derive_decode_kv_splits_spec
 `O`'s `min(bkv, bq)` rows, each aligned, `dO`'s of its own words (`gradDt`). -/
 def outputDeltaSmem (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) (split : Bool)
     (bq bkv dv : Nat) : Nat :=
-  1024 +
-    (if split = true ∧ halvesTiled family = true then halvesBytes family dtype split (bq * dv)
-     else alignedTileBytesNat (gradDt dtype split) (bq * dv)) +
-    alignedTileBytesNat dtype (min bkv bq * dv)
+  1024 + deltaGradBytes family dtype split (bq * dv) + alignedTileBytesNat dtype (min bkv bq * dv)
 
 /-- Whether a backward makes a delta of the output alone (`BackwardMakes`), which runs a kernel of its own. -/
 def deltaOfOutput (is_bwd : Bool) (makes : codegen.attention.plan.BackwardMakes) : Bool :=

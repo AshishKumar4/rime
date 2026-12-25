@@ -212,6 +212,16 @@ pub const fn halves_tiled(family: NvidiaIsaFamily) -> bool {
     matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
 }
 
+/// A delta call's tiles of its output gradient, `elems` of it (`output_delta_resources`): its halves' where the products
+/// read an fp32 gradient's from tiles of their own (`halves_tiled`), else its words' (`grad_dtype`).
+fn delta_grad_bytes(family: NvidiaIsaFamily, dtype: MmaDType, split_grads: bool, elems: u32) -> Result<u32, AttentionPlanError> {
+    if split_grads && halves_tiled(family) {
+        halves_bytes(family, dtype, split_grads, elems)
+    } else {
+        checked_aligned_tile_bytes(grad_dtype(dtype, split_grads), elems)
+    }
+}
+
 /// The shared memory of an fp32 output gradient's halves (`halves_tiled`), `elems` of them in `dtype`'s tiles: none
 /// where the call's gradient is of its own type or its family's products take them from registers.
 fn halves_bytes(family: NvidiaIsaFamily, dtype: MmaDType, split_grads: bool, elems: u32) -> Result<u32, AttentionPlanError> {
@@ -1332,12 +1342,7 @@ pub fn output_delta_resources(
         Some(v) => v,
         None => return Err(AttentionPlanError::SmemBudgetExceeded),
     };
-    // `dO`'s tile of its own words, or its halves' tiles where the products read them from tiles (`halves_tiled`).
-    let do_bytes = if split_grads && halves_tiled(family) {
-        halves_bytes(family, dtype, split_grads, do_elems)?
-    } else {
-        checked_aligned_tile_bytes(grad_dtype(dtype, split_grads), do_elems)?
-    };
+    let do_bytes = delta_grad_bytes(family, dtype, split_grads, do_elems)?;
     let o_elems = match rows.checked_mul(value_dim) {
         Some(v) => v,
         None => return Err(AttentionPlanError::SmemBudgetExceeded),
