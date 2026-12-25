@@ -73,6 +73,8 @@ pub(crate) struct Op {
     pub(crate) operands: Vec<ValueId>,
     pub(crate) results: Vec<ValueId>,
     pub(crate) regions: Vec<Vec<BlockId>>,
+    /// Where it came from, a [`Attr::Location`], where the module says.
+    pub(crate) location: Option<AttrId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -116,8 +118,9 @@ pub(crate) enum Attr {
     Axis { name: String, sub: Option<AttrId> },
     Dimension { axes: Vec<AttrId>, closed: bool, priority: Option<u64> },
     Sharding { mesh: AttrId, dims: Vec<AttrId>, replicated: Vec<AttrId>, unreduced: Vec<AttrId> },
-    /// An attribute that says where something came from.
-    Location,
+    /// Where something came from: the name it was given, the file and line of its source, the places it is of (a
+    /// call's callee, then its caller; the parts of a fused one), or, in text, the alias of one.
+    Location { name: Option<AttrId>, source: Option<(AttrId, u64)>, of: Vec<AttrId>, alias: Option<String> },
     /// Anything else, by its name.
     Other(String),
 }
@@ -153,6 +156,49 @@ pub(crate) fn element_bits(name: &str) -> Option<u32> {
 }
 
 impl Module {
+    /// The name that the location `at` gives where it was made, as JAX writes its name stack: its own, or the first that
+    /// a place it is of gives, a call's callee before its caller.
+    pub(crate) fn location_name(&self, at: AttrId) -> Option<&str> {
+        self.located(at, |attr| match attr {
+            Attr::Location { name: Some(name), .. } => match &self.attrs[*name] {
+                Attr::String(name) => Some(name.as_str()),
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+
+    /// The file and line of the source that the location `at` names, the first that a place it is of names.
+    pub(crate) fn location_source(&self, at: AttrId) -> Option<(&str, u64)> {
+        self.located(at, |attr| match attr {
+            Attr::Location { source: Some((file, line)), .. } => match &self.attrs[*file] {
+                Attr::String(file) => Some((file.as_str(), *line)),
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+
+    /// What `found` finds of the location `at`, or of the first place it is of where it finds anything.
+    fn located<'m, T>(&'m self, at: AttrId, found: impl Fn(&'m Attr) -> Option<T>) -> Option<T> {
+        let mut open = vec![at];
+        // A location is of others, never of itself: but for a malformed module, each is looked at once.
+        let mut seen = vec![false; self.attrs.len()];
+        while let Some(at) = open.pop() {
+            if std::mem::replace(seen.get_mut(at)?, true) {
+                continue;
+            }
+            let attr = &self.attrs[at];
+            if let Some(found) = found(attr) {
+                return Some(found);
+            }
+            if let Attr::Location { of, .. } = attr {
+                open.extend(of.iter().rev());
+            }
+        }
+        None
+    }
+
     /// Unpacks what a dense attribute stores of elements of type `ty`: one bit each for `i1`, in either of the
     /// two ways that was ever written, and bytes for everything else.
     fn dense(&self, ty: TypeId, stored: &[u8]) -> Result<Dense, Malformed> {

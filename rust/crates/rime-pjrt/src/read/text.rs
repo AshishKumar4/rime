@@ -506,10 +506,7 @@ impl<'t, 'm> Parser<'t, 'm> {
                 self.advance()?;
                 Attr::Dense(self.dense()?)
             }
-            Token::Word("loc") => {
-                self.location()?;
-                Attr::Location
-            }
+            Token::Word("loc") => self.location()?,
             Token::Word(name @ ("dense_resource" | "affine_map" | "affine_set" | "sparse" | "distinct" | "strided")) => {
                 self.advance()?;
                 if self.take("[")? {
@@ -641,11 +638,42 @@ impl<'t, 'm> Parser<'t, 'm> {
         Ok(Dense { ty, bytes, splat })
     }
 
-    /// `loc(...)`.
-    fn location(&mut self) -> Result<(), Malformed> {
+    /// `loc(...)`, as [`Attr::Location`] has it: a quoted text followed by a line is a file's, and the first other one in
+    /// it is the name of the place, as a call's callee comes before its caller; else the alias of another.
+    fn location(&mut self) -> Result<Attr, Malformed> {
         self.advance()?;
         self.expect("(")?;
-        self.skip_brackets()
+        let (mut name, mut source, mut alias) = (None, None, None);
+        let mut depth = 1usize;
+        loop {
+            match self.token {
+                Token::Mark("<" | "(" | "[" | "{") => depth += 1,
+                Token::Mark(">" | ")" | "]" | "}") => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Token::Text(text) => {
+                    self.advance()?;
+                    if !self.take(":")? {
+                        if name.is_none() {
+                            name = Some(self.attr_id(Attr::String(unescaped(text)?)));
+                        }
+                    } else if let (None, Token::Number(line)) = (source, self.token) {
+                        let line = line.parse().map_err(|_| Malformed::new(format!("line {line} is no number")))?;
+                        source = Some((self.attr_id(Attr::String(unescaped(text)?)), line));
+                    }
+                    continue;
+                }
+                Token::Alias(text) if alias.is_none() => alias = Some(text.to_owned()),
+                Token::End => return self.error("a closing bracket"),
+                _ => {}
+            }
+            self.advance()?;
+        }
+        self.advance()?;
+        Ok(Attr::Location { name, source, of: Vec::new(), alias })
     }
 
     /// An attribute of a dialect: what is after the `#`, whose name has been passed.
@@ -869,7 +897,7 @@ impl<'t, 'm> Parser<'t, 'm> {
                 attrs = self.dict()?;
                 self.expect(">")?;
             }
-            let op = Op { name, attrs, operands: Vec::new(), results: Vec::new(), regions: Vec::new() };
+            let op = Op { name, attrs, operands: Vec::new(), results: Vec::new(), regions: Vec::new(), location: None };
             self.module.ops.push(op);
             let op = self.module.ops.len() - 1;
             self.module.blocks[block].ops.push(op);
@@ -882,6 +910,15 @@ impl<'t, 'm> Parser<'t, 'm> {
             }
         }
         self.module.top = std::mem::take(&mut self.module.blocks[0].ops);
+        // MLIR writes the aliases of locations after what uses them.
+        for at in 0..self.module.attrs.len() {
+            let Attr::Location { alias: Some(alias), .. } = &self.module.attrs[at] else { continue };
+            if let Some(Alias::Attr(aliased)) = self.aliases.get(alias.as_str()).copied()
+                && let Attr::Location { of, .. } = &mut self.module.attrs[at]
+            {
+                of.push(aliased);
+            }
+        }
         Ok(())
     }
 
@@ -966,7 +1003,8 @@ impl<'t, 'm> Parser<'t, 'm> {
         self.expect("->")?;
         let types = self.types()?;
         if self.token == Token::Word("loc") {
-            self.location()?;
+            let location = self.location()?;
+            self.module.ops[op].location = Some(self.attr_id(location));
         }
         let (name, count) = results.unwrap_or(("", 0));
         if inputs.len() != operands.len() || types.len() != count && results.is_some() {
