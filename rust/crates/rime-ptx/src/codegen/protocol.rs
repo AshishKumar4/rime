@@ -1260,7 +1260,8 @@ impl Audit<'_> {
             let free = self.free[i];
             let tiles = free.size(Extent::Tiles(SHORT_RUNS[1])).div_ceil(free.stated_tile().unwrap_or(1));
             if ctas > 1 && more.trip <= few.trip && (!waits_more || ctas < tiles) {
-                let scale = if free.stated_tile().is_some() || self.steers(free.at) { 1 } else { 64 };
+                // A tile only a multiple states may be many of it, as a guessed one may be many elements.
+                let scale = if free.tile.is_some() || self.steers(free.at) { 1 } else { 64 };
                 self.run_long(i, TILES_PER_CTA * ctas * scale)?;
             }
             let grows_phases = more.phases < REPEATED_PHASES && more.phases != few.phases;
@@ -1285,7 +1286,10 @@ impl Audit<'_> {
             }
         }
         for tiles in LONG_RUNS {
-            if self.missed().is_some() {
+            // A synchronizing instruction no launch ran yet, or a ring none turned over, takes these runs along every
+            // looped dimension: the windows above give a grouped kernel's uniform offsets no rows, and a guessed tile
+            // may give its tiles a step or two in the runs before.
+            if self.missed().is_some() || !self.coverage.pipelines.turned_over() {
                 growing = looped.iter().map(|&i| (i, 0, 0)).collect();
             }
             let mut still = Vec::new();

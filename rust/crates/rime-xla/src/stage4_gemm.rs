@@ -2260,7 +2260,7 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
         None => &[],
     };
     let backend_config = plan.encode()?;
-    finalize_stage4_plan_abi(
+    let finalized = finalize_stage4_plan_abi(
         req,
         target_sm,
         &planned.formal_abi,
@@ -2271,7 +2271,8 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
         b"rime.xla.plan.stage4_gemm.v1",
         plan.composite_name(),
         results_optional,
-    )
+    )?;
+    Ok(PlanResult { splits: planned.launch_plan.map(|launch| launch.splits), ..finalized })
 }
 
 /// What the kernel of a dense product does, as its launch plan has it ([`stage4_gemm_work`]).
@@ -2455,6 +2456,38 @@ mod tests {
         let router = blocks(32, 16);
         assert!(router.blocks < 132 && router.rereads == 2 * 32 * 16 * 1024 * 4, "{router:?}");
         assert!(blocks(4096, 4096).blocks > 132);
+    }
+
+    /// A kernel gradient's plan states the parts its launch splits its sums' rows into as the launch it compiles to
+    /// splits them, on the device's own multiprocessors: an H100 SXM's 132 and a PCIe one's 114.
+    #[test]
+    fn a_kernel_gradients_plan_states_the_splits_its_launch_runs() {
+        use crate::plan::plan_region_with_output_dims;
+
+        for sm_count in [132u32, 114] {
+            let h100 = target(9, 0, true, 232_448, sm_count, 6);
+            let operands = vec![
+                tensor(Dtype::Bf16, &[16_384, 128], false),
+                tensor(Dtype::Bf16, &[16_384, 128], false),
+                tensor(Dtype::S32, &[5], false),
+            ];
+            let results = vec![tensor(Dtype::F32, &[4, 128, 128], false)];
+            let request = RegionPlanRequest {
+                composite_name: COMPOSITE_GROUPED_TGMM.into(),
+                composite_version: 1,
+                target: h100,
+                operands: operands.clone(),
+                results: results.clone(),
+                attrs: Vec::new(),
+                has_inplace_accumulator: false,
+            };
+            let splits = plan_region_with_output_dims(&request).expect("plan_region").splits;
+            let (_, launch) = plan_and_compile(COMPOSITE_GROUPED_TGMM, h100, operands, results, Vec::new(), false);
+            let ran: u32 = launch.entry_symbol.split("_sp").nth(1).and_then(|rest| rest.split('_').next())
+                .and_then(|parts| parts.parse().ok())
+                .unwrap_or_else(|| panic!("{}: no splits in its name", launch.entry_symbol));
+            assert_eq!(splits, Some(ran), "{sm_count} SMs: {}", launch.entry_symbol);
+        }
     }
 
     #[test]

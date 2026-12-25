@@ -2880,8 +2880,8 @@ mod tests {
     }
 
     /// A `tgmm` kernel's operand parameters: `dY` `[rows[0], n]` (buffer 0) and `X` `[rows[1], k]` (buffer 1),
-    /// each element `elem_bytes`, each its TMA map where the kernel loads it by TMA as it lies
-    /// (`TgmmLoads::MnMajor`, its expectations' boxes), else its address.
+    /// each element `elem_bytes`, each its TMA map where the kernel loads it by TMA (its expectation's box), else its
+    /// address.
     fn tgmm_operands(
         kernel: &GeneratedKernel,
         rows: [usize; 2],
@@ -2890,19 +2890,149 @@ mod tests {
     ) -> Vec<(&'static str, crate::codegen::machine::launch::ParamVal)> {
         use crate::codegen::machine::launch::ParamVal;
 
-        match kernel.formal_abi.tma_expectations.as_slice() {
-            [a, b] => {
-                let map = |buf: usize, rows: usize, cols: usize, dims: [u32; 5]| ParamVal::Tma2d {
-                    buf,
-                    rows: rows as u32,
-                    cols: cols as u32,
-                    box_rows: dims[1],
-                    box_cols: dims[0],
-                    elem_bytes,
-                };
-                vec![("tmap_a", map(0, rows[0], n, a.box_dim)), ("tmap_b", map(1, rows[1], k, b.box_dim))]
+        let params = &kernel.module.kernels[0].params;
+        let map = |name: &str, buf: usize, rows: usize, cols: usize| {
+            let index = params.iter().position(|param| param.name == name).unwrap();
+            let expected = kernel.formal_abi.tma_expectations.iter()
+                .find(|expected| usize::from(expected.param_index) == index)
+                .unwrap_or_else(|| panic!("no map for {name}"));
+            ParamVal::Tma2d {
+                buf,
+                rows: rows as u32,
+                cols: cols as u32,
+                box_rows: expected.box_dim[1],
+                box_cols: expected.box_dim[0],
+                elem_bytes,
             }
-            _ => vec![("p_dy", ParamVal::Buf(0)), ("p_x", ParamVal::Buf(1))],
+        };
+        params.iter()
+            .filter_map(|param| match param.name.as_str() {
+                "tmap_a" => Some(("tmap_a", map("tmap_a", 0, rows[0], n))),
+                "tmap_b" => Some(("tmap_b", map("tmap_b", 1, rows[1], k))),
+                "p_dy" => Some(("p_dy", ParamVal::Buf(0))),
+                "p_x" => Some(("p_x", ParamVal::Buf(1))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_tgmm_loads_each_operand_as_it_can_behavioral_ptx_eval() {
+        // Row 20208: a `tgmm`'s operand whose rows TMA cannot load as they lie (`X` 12 columns, 24 bytes a row; `dY`
+        // 100, 200 bytes; rows a table gathers) is copied as it lies into its MN-major atoms by the staging threads
+        // (an element at a time, or a 16-byte `cp.async` a piece), beside the other that TMA loads: every group's
+        // `dY^T X` is exact past ragged bounds, an empty group, a table's entry naming no row, the operands' last
+        // columns and a split of a group's rows, on Blackwell (one CTA and a pair) and on Hopper.
+        use crate::codegen::abi::GridDimRule;
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_f32s, run_ptx_grid, s32_bytes,
+        };
+
+        let base = base_stage4_req();
+        let m_tok = 200usize;
+        let (m_a, m_src) = (220usize, 230usize);
+        let offsets = [0i32, 37, 37, 130, 200];
+        let groups = offsets.len() - 1;
+        let draw = |count: usize, salt: usize| -> Vec<f32> {
+            (0..count)
+                .map(|i| bf16_to_f32(f32_to_bf16((((i * (2 * salt + 1) + salt) % 13) as f32 - 6.0) * 0.125)))
+                .collect()
+        };
+        let table = |rows: usize, step: usize, absent: usize| -> Vec<i32> {
+            (0..m_tok).map(|t| if t == absent { -1 } else { ((t * step + 3) % rows) as i32 }).collect()
+        };
+        let (table_a, table_x) = (table(m_a, 7, 5), table(m_src, 11, 17));
+        for (target_sm, n, k, gather_mode, splits, loads) in [
+            (TargetSm::Sm100a, 128usize, 12usize, GemmGatherMode::None, 1u32, "_mnb"),
+            (TargetSm::Sm100a, 100, 64, GemmGatherMode::None, 2, "_mna"),
+            (TargetSm::Sm100a, 128, 64, GemmGatherMode::GatheredSteps, 1, "_mnb"),
+            (TargetSm::Sm100a, 256, 128, GemmGatherMode::GatheredSteps, 2, "_mnb"),
+            (TargetSm::Sm100a, 128, 64, GemmGatherMode::GatheredBoth, 1, "_mnab"),
+            (TargetSm::Sm90a, 128, 12, GemmGatherMode::None, 1, "_mnb"),
+            (TargetSm::Sm90a, 128, 64, GemmGatherMode::GatheredSteps, 2, "_mnb"),
+            (TargetSm::Sm90a, 100, 64, GemmGatherMode::GatheredRows, 1, "_mna"),
+        ] {
+            let mut facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+            facts.multiprocessors = 2;
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedTgmm,
+                output_dtype: GemmOutputDType::F32,
+                gather_mode,
+                m: m_tok as u32,
+                n: n as u32,
+                k: k as u32,
+                groups: groups as u32,
+                uses_pdl: false,
+                requested_splits: splits,
+                ..base
+            };
+            let spec = GroupedGemmSpec {
+                target_sm,
+                req,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let case = format!("{target_sm:?} {n}x{k} {gather_mode:?} sp={splits}");
+            let kern = emit_grouped_tgmm_ptx_with_facts(spec, facts).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            let name = &kern.module.kernels[0].name;
+            assert!(name.contains(&format!("{loads}_")), "{case}: {name}");
+            let plan = derive_gemm_plan(req, facts).unwrap();
+            assert_eq!(plan.uses_tma, !loads.contains('a'), "{case}: dY by TMA");
+            assert_eq!(plan.b_uses_tma, !loads.contains('b'), "{case}: X by TMA");
+            let [gather_a, gather_b] = plan::tgmm_gathers(gather_mode);
+            let a_rows = if gather_a { m_a } else { m_tok };
+            let x_rows = if gather_b { m_src } else { m_tok };
+            let (dy, x) = (draw(a_rows * n, 1), draw(x_rows * k, 2));
+            let a_row = |t: usize| if gather_a { usize::try_from(table_a[t]).ok() } else { Some(t) };
+            let x_row = |t: usize| if gather_b { usize::try_from(table_x[t]).ok() } else { Some(t) };
+            let GridDimRule::Fixed(grid_x) = kern.formal_abi.grid_rules[0] else { panic!("{case}: a fixed grid") };
+            let mut params = tgmm_operands(&kern, [a_rows, x_rows], [n, k], 2);
+            params.extend([
+                ("p_offsets", ParamVal::Buf(2)),
+                ("p_dw", ParamVal::Buf(3)),
+                ("p_groups", ParamVal::U32(groups as u32)),
+                ("p_n", ParamVal::U32(n as u32)),
+                ("p_k", ParamVal::U32(k as u32)),
+                ("p_m_tok", ParamVal::U32(m_tok as u32)),
+                ("p_m_src", ParamVal::U32(x_rows as u32)),
+            ]);
+            if gather_a {
+                params.extend([("p_gather_a", ParamVal::Buf(4)), ("p_m_a", ParamVal::U32(m_a as u32))]);
+            }
+            if gather_b {
+                params.push(("p_gather", ParamVal::Buf(5)));
+            }
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [grid_x, 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &params,
+                vec![
+                    bf16_bytes(&dy),
+                    bf16_bytes(&x),
+                    s32_bytes(&offsets),
+                    f32_bytes(&vec![0.0f32; groups * n * k]),
+                    s32_bytes(&table_a),
+                    s32_bytes(&table_x),
+                ],
+            );
+            let out = read_f32s(&res.buffers[3]);
+            for g in 0..groups {
+                let (t0, t1) = (offsets[g] as usize, offsets[g + 1] as usize);
+                for r in (0..n).step_by(3) {
+                    for c in 0..k {
+                        let want: f64 = (t0..t1)
+                            .filter_map(|t| Some(f64::from(dy[a_row(t)? * n + r]) * f64::from(x[x_row(t)? * k + c])))
+                            .sum();
+                        let got = f64::from(out[(g * n + r) * k + c]);
+                        assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "{case} g={g} ({r},{c}): {got} != {want}");
+                    }
+                }
+            }
         }
     }
 
@@ -8569,7 +8699,7 @@ mod tests {
             (GemmGatherMode::GatheredBoth, true),
             (GemmGatherMode::None, true),
         ] {
-            let [gather_a, gather_b] = grouped::tgmm_gathers(gather_mode);
+            let [gather_a, gather_b] = plan::tgmm_gathers(gather_mode);
             let a_rows = if gather_a { m_a } else { m_tok };
             let x_rows = if gather_b { m_src } else { m_tok };
             let (dy, x) = (draw(a_rows * n, 1), draw(x_rows * k, 2));
@@ -8617,11 +8747,13 @@ mod tests {
                     Hooks { a: read.then_some(reads), ..Hooks::default() },
                 )
                 .unwrap();
-                assert!(kernel.formal_abi.tma_expectations.is_empty(), "{target_sm:?}: its threads stage A");
+                // An operand read through a program is staged through it, and so is the other beside it; else TMA loads
+                // the operand no table gathers, its rows whole 16-byte pieces, on Hopper and Blackwell.
+                let tma_loads = usize::from(!read && target_sm != TargetSm::Sm89);
+                assert_eq!(kernel.formal_abi.tma_expectations.len(), tma_loads, "{target_sm:?} {gather_mode:?}");
                 let GridDimRule::Fixed(grid_x) = kernel.formal_abi.grid_rules[0] else { panic!("a fixed grid") };
-                let mut params = vec![
-                    ("p_dy", ParamVal::Buf(0)),
-                    ("p_x", ParamVal::Buf(1)),
+                let mut params = tgmm_operands(&kernel, [a_rows, x_rows], [n, k], 2);
+                params.extend([
                     ("p_offsets", ParamVal::Buf(2)),
                     ("p_dw", ParamVal::Buf(3)),
                     ("p_groups", ParamVal::U32(groups as u32)),
@@ -8629,7 +8761,7 @@ mod tests {
                     ("p_k", ParamVal::U32(k as u32)),
                     ("p_m_tok", ParamVal::U32(m_tok as u32)),
                     ("p_m_src", ParamVal::U32(x_rows as u32)),
-                ];
+                ]);
                 if gather_a {
                     params.extend([("p_gather_a", ParamVal::Buf(4)), ("p_m_a", ParamVal::U32(m_a as u32))]);
                 }
