@@ -21,7 +21,7 @@ pub const CUDA_MAX_GRID_X: u32 = 2_147_483_647;
 
 /// Attention schedule family covering training prefill, serving decode (split-KV, merge, and
 /// fused single-launch direct decode), and QSA/sink/packed-doc variants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AttentionScheduleKind {
     PrefillForward,
     PrefillBackward,
@@ -63,7 +63,7 @@ pub enum AttentionPlanError {
 }
 
 /// Complete Stage 4 attention / decode / QSA planning request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AttentionPlanRequest {
     pub kind: AttentionScheduleKind,
     pub dtype: MmaDType,
@@ -105,7 +105,7 @@ pub struct AttentionPlanRequest {
 /// `AttentionSurface::dq_only` false), the queries' (`query_grads`, `AttentionSurface::delta` false), or a delta call's
 /// `D` alone, by the walk's products or from the output (`delta_of_output`, `AttentionSurface::delta_products` false),
 /// whose kernel is the output's own (`output_delta_resources`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BackwardMakes {
     pub key_grads: bool,
     pub query_grads: bool,
