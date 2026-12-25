@@ -387,12 +387,18 @@ impl WsRing<'_> {
     /// own products are pending and frees the slot of the step before (its barrier's offset kept in `%r_hoff`), every
     /// consumer thread arriving on its empty barrier, and the walk's last slot is freed once all have landed, past its
     /// loop. A ring of two slots frees each as [`Self::consume_wgmma_read`] does: the slot it held would leave its
-    /// producer no slot to load ahead.
-    pub(crate) fn consume_wgmma<M>(&self, body: &mut Vec<String>, copied: bool, multiply: M) -> Ring
+    /// producer no slot to load ahead; and so does a walk of one step where its ABI pins its steps (`steps`).
+    pub(crate) fn consume_wgmma<M>(
+        &self,
+        body: &mut Vec<String>,
+        copied: bool,
+        steps: Option<u32>,
+        multiply: M,
+    ) -> Ring
     where
         M: FnOnce(&mut Vec<String>, &str, &str),
     {
-        if self.stages < 3 {
+        if self.stages < 3 || steps.is_some_and(|kt| kt < 2) {
             return self.consume_wgmma_read(body, copied, multiply, |_, _| {});
         }
         self.consume_head(body);

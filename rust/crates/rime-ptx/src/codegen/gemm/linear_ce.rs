@@ -971,7 +971,7 @@ fn build_linear_ce_hopper(
             body.push(wgmma_inst.clone());
         }
     };
-    rings.push(ws.consume_wgmma(&mut body, false, multiply));
+    rings.push(ws.consume_wgmma(&mut body, false, None, multiply));
 
     // Table 139 register mapping: each quad of 4 lanes (`lane & 3 == 0..3`) owns ALL `tile_n`
     // columns of two rows (`%r_gr0` and `%r_gr1`).

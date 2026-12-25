@@ -1138,10 +1138,11 @@ fn build_stage4_hopper_wgmma(
     // Ping-pong: each warpgroup takes every other tile, its turn `%r_citer`. Step scales read each step's products as
     // they land; plain sums leave them in flight.
     let consumer = side("%r_citer");
+    let steps = hooks.packed_depth(req).map(|_| req.k.div_ceil(plan.tile_k));
     rings.push(if has_step_scales {
         consumer.consume_wgmma_read(&mut body, false, multiply, promote)
     } else {
-        consumer.consume_wgmma(&mut body, false, multiply)
+        consumer.consume_wgmma(&mut body, false, steps, multiply)
     });
     if has_step_scales {
         for fi in 0..n_acc_regs {

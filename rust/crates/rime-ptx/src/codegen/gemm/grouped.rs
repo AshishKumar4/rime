@@ -1305,10 +1305,11 @@ fn build_gmm_hopper(
         }
     };
     // Step scales read each step's products as they land; plain sums leave them in flight.
+    let steps = hooks.packed_depth(req).map(|_| req.k.div_ceil(tile_k));
     rings.push(if has_step_scales {
         ring.consume_wgmma_read(&mut body, a_copied, multiply, promote)
     } else {
-        ring.consume_wgmma(&mut body, a_copied, multiply)
+        ring.consume_wgmma(&mut body, a_copied, steps, multiply)
     });
 
     // Hopper Table 139 epilogue with ragged `row < gend && col < ldo`.

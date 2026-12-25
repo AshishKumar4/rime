@@ -1015,9 +1015,9 @@ mod tests {
             body.push(product.clone());
         };
         let consumer = if turns {
-            ring.taking_turns(Turns { counter: "%r_citer", full: bars }).consume_wgmma(&mut body, false, multiply)
+            ring.taking_turns(Turns { counter: "%r_citer", full: bars }).consume_wgmma(&mut body, false, None, multiply)
         } else {
-            ring.consume_wgmma(&mut body, false, multiply)
+            ring.consume_wgmma(&mut body, false, None, multiply)
         };
         body.extend([
             "add.u32 %r_citer, %r_citer, 2;".to_owned(),

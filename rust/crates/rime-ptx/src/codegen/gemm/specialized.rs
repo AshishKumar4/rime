@@ -751,7 +751,7 @@ fn build_syrk_hopper(
             body.push(wgmma_inst.clone());
         }
     };
-    rings.push(ws.consume_wgmma(&mut body, false, multiply));
+    rings.push(ws.consume_wgmma(&mut body, false, None, multiply));
 
     body.push("mad.lo.u32 %r_gr0, %r_cwg, 64, %r_arow;".into());
     body.push("mad.lo.u32 %r_gr0, %r_w4, 16, %r_gr0;".into());
@@ -1823,7 +1823,7 @@ fn build_chained_hopper(
             }
         }
     };
-    rings.push(ws.consume_wgmma(&mut body, false, multiply));
+    rings.push(ws.consume_wgmma(&mut body, false, None, multiply));
 
     body.push("mad.lo.u32 %r_gr0, %r_cwg, 64, %r_arow;".into());
     body.push("mad.lo.u32 %r_gr0, %r_w4, 16, %r_gr0;".into());
@@ -2933,7 +2933,7 @@ fn build_batched_hopper(
             body.push(wgmma_inst.clone());
         }
     };
-    rings.push(ws.consume_wgmma(&mut body, false, multiply));
+    rings.push(ws.consume_wgmma(&mut body, false, None, multiply));
 
     body.push("mad.lo.u32 %r_gr0, %r_cwg, 64, %r_arow;".into());
     body.push("mad.lo.u32 %r_gr0, %r_w4, 16, %r_gr0;".into());
