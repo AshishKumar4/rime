@@ -519,8 +519,9 @@ impl Fuser<'_> {
     /// `work` with each loops that waits for the loops or phases just before it, where both are of a block's steps or
     /// fewer on a device of `device` threads, as a phase after them: a chain of small loops is then one launch. What a
     /// phase updates in place of what a phase before it stored, and nothing after it reads, nor the frame's `results`,
-    /// it updates in that memory; and a constant that one updates, which is not to change, it copies in a phase first.
-    fn after(&mut self, work: Vec<Work>, results: &[Value], device: u64) -> Vec<Work> {
+    /// it updates in that memory; and what one updates that is to stay as it was, a constant or what is read after it,
+    /// it copies in a phase first. What the frame is given (`args`), the caller may hand over to be updated.
+    fn after(&mut self, work: Vec<Work>, (args, results): (&[Value], &[Value]), device: u64) -> Vec<Work> {
         let small = |work: &Work| match &work.doing {
             Doing::Loops(loops) => loops.steps(device).is_ok_and(|steps| steps <= BLOCK),
             Doing::Phases(_) => true,
@@ -546,17 +547,20 @@ impl Fuser<'_> {
                 _ => None,
             })
             .collect();
+        let args: HashSet<Value> = args.iter().map(|value| is(*value)).collect();
         let mut chained: Vec<Work> = Vec::with_capacity(work.len());
         for (nth, mut next) in work.into_iter().enumerate() {
+            let over = |value: Value| last.get(&is(value)).is_none_or(|last| *last <= nth);
             if small(&next) {
                 for (_, input) in next.updates() {
-                    let constant = next.reads[input];
-                    if !constants.contains(&constant) {
+                    let kept = next.reads[input];
+                    let stays = constants.contains(&kept) || (!over(kept) && !args.contains(&is(kept)));
+                    if !stays {
                         continue;
                     }
-                    let copy = self.copy_of(constant);
+                    let copy = self.copy_of(kept);
                     next.reads[input] = copy.writes[0];
-                    // It waits for nothing, so it is a phase after any small ones that fit it.
+                    // A phase after any small ones that fit it, which store what it copies or not.
                     let fits = chained.last().is_some_and(|before| {
                         let buffers = before.reads.len() + before.writes.len() + copy.reads.len() + copy.writes.len();
                         small(before) && small(&copy) && buffers <= MOST_BUFFERS
@@ -570,7 +574,6 @@ impl Fuser<'_> {
                     }
                 }
             }
-            let over = |value: Value| last.get(&is(value)).is_none_or(|last| *last <= nth);
             let joins = chained.last().is_some_and(|before| {
                 let waits = next.reads.iter().any(|value| before.writes.contains(value));
                 // Each of its inputs that no phase before it stores is given to the kernel, and each that it updates
@@ -596,11 +599,11 @@ impl Fuser<'_> {
         chained
     }
 
-    /// Loops that copy the constant `value` to a value of its own, which may then be updated in place.
+    /// Loops that copy `value` to a value of its own, which may then be updated in place.
     fn copy_of(&mut self, value: Value) -> Work {
         let shape = self.shape(value).clone();
         let copy = self.value(shape.element, shape.dims.clone());
-        let ty = stored(shape.element).expect("a constant that loops update is of a type they store");
+        let ty = stored(shape.element).expect("what loops update is of a type they store");
         let buffer = Buffer { ty, count: shape.count() as u64 };
         let part = Part {
             dims: vec![buffer.count],
@@ -730,7 +733,7 @@ impl Fuser<'_> {
         }
         let device = self.threads;
         let work = beside(work, &self.same);
-        Frame { args, work: self.after(work, &results, device), results }
+        Frame { work: self.after(work, (&args, &results), device), args, results }
     }
 
     fn shapes(&self, values: &[Value]) -> Vec<Shape> {
