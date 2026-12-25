@@ -16,8 +16,6 @@ pub(crate) struct Uncaptured {
     /// Whom each rank gets from, for a permutation.
     pub(crate) from: Vec<usize>,
     pub(crate) parts: Vec<Part>,
-    /// Whether the graph is to be part of a loop's.
-    pub(crate) in_loop: bool,
 }
 
 /// A thread that will have NCCL make a graph of each of some collectives.
@@ -80,10 +78,6 @@ unsafe fn capture(
     for collective in collectives {
         // SAFETY: the caller's promise, and nothing else uses the stream.
         let graph = unsafe { Captured::new(context, collective, stream.raw().cu_stream()) };
-        let graph = graph.and_then(|graph| match collective.in_loop {
-            true => graph.check_for_loop().map(|()| graph),
-            false => Ok(graph),
-        });
         match graph {
             Ok(graph) => captured.push(graph),
             Err(error) if outcome.is_ok() => outcome = Err(error),
@@ -101,6 +95,9 @@ pub(crate) struct Captured {
     /// Null once it is part of a step's.
     pub(crate) graph: sys::CUgraph,
     pub(crate) among: Communicator,
+    /// Whether it calls the host or uses events, which CUDA runs in no loop of a graph: NCCL's graph does where it
+    /// reaches another machine.
+    pub(crate) calls_host: bool,
     context: Arc<Context>,
 }
 
@@ -132,9 +129,10 @@ impl Captured {
         let mut graph = null_mut();
         // SAFETY: this ends what began above, whatever became of it.
         let ended = unsafe { sys::cuStreamEndCapture(stream, &mut graph) }.result();
-        let captured = Self {
+        let mut captured = Self {
             graph,
             among: among.clone(),
+            calls_host: false,
             context: context.clone(),
         };
         started?;
@@ -144,6 +142,7 @@ impl Captured {
             let invalidated = sys::cudaError_enum_CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
             return Err(DriverError(invalidated).into());
         }
+        captured.calls_host = captured.calls_host()?;
         Ok(captured)
     }
 
@@ -159,25 +158,22 @@ impl Captured {
         Ok(nodes)
     }
 
-    /// CUDA runs no graph in a loop that calls the host or uses events, and says no more than that it is
-    /// invalid.
-    fn check_for_loop(&self) -> Result<(), RuntimeError> {
+    /// Whether it calls the host or uses events.
+    fn calls_host(&self) -> Result<bool, DriverError> {
         for node in self.nodes()? {
             let mut kind = 0;
             // SAFETY: the node is of a live graph.
             unsafe { sys::cuGraphNodeGetType(node, &mut kind) }.result()?;
-            match kind {
-                sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_HOST => {
-                    return Err(RuntimeError::Loop("a call to the host"));
-                }
-                sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_EVENT_RECORD
-                | sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_WAIT_EVENT => {
-                    return Err(RuntimeError::Loop("an event"));
-                }
-                _ => {}
+            if matches!(
+                kind,
+                sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_HOST
+                    | sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_EVENT_RECORD
+                    | sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_WAIT_EVENT
+            ) {
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(false)
     }
 }
 

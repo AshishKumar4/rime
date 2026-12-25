@@ -635,8 +635,8 @@ fn conv1d_fwd_planned(
     let d_any = DimConstraint::AnyPos;
     let eq_b = DimConstraint::EqArgDim { arg: 0, dim: 0 };
     let eq_t = DimConstraint::EqArgDim { arg: 0, dim: 1 };
-    let fixed_c = DimConstraint::Fixed(channels);
-    let held = DimConstraint::Fixed(hist);
+    let fixed_c = DimConstraint::Fixed(channels.into());
+    let held = DimConstraint::Fixed(hist.into());
     let mut params = Vec::new();
     let mut param_roles = Vec::new();
     let mut scalar_rules = Vec::new();
@@ -649,7 +649,7 @@ fn conv1d_fwd_planned(
         arg_specs.push(spec_);
     };
     arg("p_x", FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [d_any, d_any, fixed_c, d_any, d_any], same_dtype_as_arg: None });
-    arg("p_w", FormalBufferSpec { dtype_mask: dtype_bit(io_to_buffer_dtype(spec.taps_dtype)), rank: Some(2), dims: [fixed_c, DimConstraint::Fixed(count), d_any, d_any, d_any], same_dtype_as_arg: None });
+    arg("p_w", FormalBufferSpec { dtype_mask: dtype_bit(io_to_buffer_dtype(spec.taps_dtype)), rank: Some(2), dims: [fixed_c, DimConstraint::Fixed(count.into()), d_any, d_any, d_any], same_dtype_as_arg: None });
     if req.has_bias {
         arg("p_bias", FormalBufferSpec { dtype_mask: dtype_bit(io_to_buffer_dtype(spec.bias_dtype)), rank: Some(1), dims: [fixed_c, d_any, d_any, d_any, d_any], same_dtype_as_arg: None });
     }
@@ -671,7 +671,7 @@ fn conv1d_fwd_planned(
         ret(format!("p_out{index}"), FormalBufferSpec {
             dtype_mask: dtype_bit(io_to_buffer_dtype(piece.out_dtype)),
             rank: Some(3),
-            dims: [eq_b, eq_t, DimConstraint::Fixed(piece.width), d_any, d_any],
+            dims: [eq_b, eq_t, DimConstraint::Fixed(piece.width.into()), d_any, d_any],
             same_dtype_as_arg: None,
         });
     }
@@ -1489,8 +1489,8 @@ fn conv1d_bwd_planned(
     let d_any = DimConstraint::AnyPos;
     let eq_b = DimConstraint::EqArgDim { arg: 0, dim: 0 };
     let eq_t = DimConstraint::EqArgDim { arg: 0, dim: 1 };
-    let fixed_c = DimConstraint::Fixed(channels);
-    let held = DimConstraint::Fixed(hist);
+    let fixed_c = DimConstraint::Fixed(channels.into());
+    let held = DimConstraint::Fixed(hist.into());
     let mut params = Vec::new();
     let mut param_roles = Vec::new();
     let mut scalar_rules = Vec::new();
@@ -1502,14 +1502,14 @@ fn conv1d_bwd_planned(
         scalar_rules.push(ScalarParamRule::Any);
         arg_specs.push(spec_);
     };
-    let (rows, tokens) = (DimConstraint::Fixed(req.batch), DimConstraint::Fixed(req.seq_len));
+    let (rows, tokens) = (DimConstraint::Fixed(req.batch.into()), DimConstraint::Fixed(req.seq_len.into()));
     arg("p_x".into(), FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [rows, tokens, fixed_c, d_any, d_any], same_dtype_as_arg: None });
-    arg("p_w".into(), FormalBufferSpec { dtype_mask: dtype_bit(io_to_buffer_dtype(spec.taps_dtype)), rank: Some(2), dims: [fixed_c, DimConstraint::Fixed(count), d_any, d_any, d_any], same_dtype_as_arg: None });
+    arg("p_w".into(), FormalBufferSpec { dtype_mask: dtype_bit(io_to_buffer_dtype(spec.taps_dtype)), rank: Some(2), dims: [fixed_c, DimConstraint::Fixed(count.into()), d_any, d_any, d_any], same_dtype_as_arg: None });
     for (index, piece) in spec.pieces.iter().enumerate() {
         arg(format!("p_dy{index}"), FormalBufferSpec {
             dtype_mask: dtype_bit(io_to_buffer_dtype(piece.out_dtype)),
             rank: Some(3),
-            dims: [eq_b, eq_t, DimConstraint::Fixed(piece.width), d_any, d_any],
+            dims: [eq_b, eq_t, DimConstraint::Fixed(piece.width.into()), d_any, d_any],
             same_dtype_as_arg: None,
         });
     }
@@ -1911,13 +1911,13 @@ fn conv1d_bwd_sums_planned(
     let taps_mask = dtype_bit(io_to_buffer_dtype(spec.taps_dtype));
     let bias_mask = dtype_bit(io_to_buffer_dtype(spec.bias_dtype));
     let d_any = DimConstraint::AnyPos;
-    let fixed_c = DimConstraint::Fixed(channels);
+    let fixed_c = DimConstraint::Fixed(channels.into());
     let mut params = vec![PtxParam { name: "p_scratch".into(), kind: PtxParamKind::Scalar(PtxType::U64) }];
     let mut param_roles = vec![FormalParamRole::Scratch(0)];
     let mut ret_specs = vec![FormalBufferSpec {
         dtype_mask: taps_mask,
         rank: Some(2),
-        dims: [fixed_c, DimConstraint::Fixed(count), d_any, d_any, d_any],
+        dims: [fixed_c, DimConstraint::Fixed(count.into()), d_any, d_any, d_any],
         same_dtype_as_arg: None,
     }];
     params.push(PtxParam { name: "p_dw".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
