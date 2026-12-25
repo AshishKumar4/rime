@@ -148,3 +148,45 @@ fn literal(bytes: &[u8], shape: &Shape) -> Literal {
         _ => Literal { bytes: bytes.to_vec(), splat: false },
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two calls of one function on the same operand, as a decode's layers each ask for the places of their rows by a
+    /// sum over a window, compute the same: once, and so does what is made of either.
+    #[test]
+    fn what_two_calls_compute_of_the_same_is_computed_once() {
+        let (rows, floats) = ("tensor<64x1xi32>", "tensor<64x1xf32>");
+        let module = format!(
+            "\"builtin.module\"() ({{
+               \"func.func\"() <{{sym_name = \"main\", function_type = ({rows}) -> ({floats}, {floats})}}> ({{
+                 ^bb0(%x: {rows}):
+                 %a = \"func.call\"(%x) <{{callee = @cumsum}}> : ({rows}) -> {rows}
+                 %b = \"func.call\"(%x) <{{callee = @cumsum}}> : ({rows}) -> {rows}
+                 %fa = \"stablehlo.convert\"(%a) : ({rows}) -> {floats}
+                 %fb = \"stablehlo.convert\"(%b) : ({rows}) -> {floats}
+                 %ca = \"stablehlo.cosine\"(%fa) : ({floats}) -> {floats}
+                 %cb = \"stablehlo.cosine\"(%fb) : ({floats}) -> {floats}
+                 \"func.return\"(%ca, %cb) : ({floats}, {floats}) -> ()
+               }}) : () -> ()
+               \"func.func\"() <{{sym_name = \"cumsum\", sym_visibility = \"private\", function_type = ({rows}) -> {rows}}}> ({{
+                 ^bb0(%arg: {rows}):
+                 %z = \"stablehlo.constant\"() <{{value = dense<0> : tensor<i32>}}> : () -> tensor<i32>
+                 %w = \"stablehlo.reduce_window\"(%arg, %z) <{{window_dimensions = array<i64: 1, 1>}}> ({{
+                   ^bb0(%l: tensor<i32>, %r: tensor<i32>):
+                   %s = \"stablehlo.add\"(%l, %r) : (tensor<i32>, tensor<i32>) -> tensor<i32>
+                   \"stablehlo.return\"(%s) : (tensor<i32>) -> ()
+                 }}) : ({rows}, tensor<i32>) -> {rows}
+                 \"func.return\"(%w) : ({rows}) -> ()
+               }}) : () -> ()
+             }}) : () -> ()"
+        );
+        let program = Program::read(module.as_bytes()).expect("a program");
+        let mut program = crate::flat::flat(&program).expect("a flat program");
+        simplify(&mut program).expect("simplified");
+        let cosines = program.bodies.iter().flat_map(|body| &body.nodes);
+        let cosines = cosines.filter(|node| matches!(node.op, Op::Unary(crate::program::Unary::Cosine))).count();
+        assert_eq!(cosines, 1);
+    }
+}
