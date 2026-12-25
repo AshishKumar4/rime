@@ -472,6 +472,7 @@ const ROW_CHAIN_ATTRS: &[AttrSpec] = &[
 const ROW_MAP_ATTRS: &[AttrSpec] = &[
     req_str("program", &[]),
     opt_str_none("outputs", &[]),
+    opt_str_none("aliases", &[]),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
     opt_u32("threads_per_block", 0),

@@ -1721,6 +1721,7 @@ pub(crate) fn finalize_stage4_plan_launches(
                 scratch_buffers: Vec::new(),
                 backend_config: Vec::new(),
             }),
+            splits: None,
             output_dims: Some(output_dims),
         });
     }
@@ -1801,6 +1802,7 @@ pub(crate) fn finalize_stage4_plan_launches(
             backend_config,
         }),
         output_dims: Some(output_dims),
+        splits: None,
     })
 }
 

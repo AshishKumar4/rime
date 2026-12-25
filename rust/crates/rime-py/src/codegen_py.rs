@@ -4914,6 +4914,7 @@ fn codegen_plan_xla_composite<'py>(
                     Some(dims) => out.set_item("output_dims", output_dims_to_py(py, &dims)?)?,
                     None => out.set_item("output_dims", py.None())?,
                 }
+                out.set_item("splits", res.splits)?;
             }
             PlanOutcome::Declined(reason) => {
                 out.set_item("admitted", false)?;
@@ -4924,6 +4925,7 @@ fn codegen_plan_xla_composite<'py>(
                 out.set_item("result_layouts", Vec::<Vec<u32>>::new())?;
                 out.set_item("output_aliases", Vec::<(u32, u32)>::new())?;
                 out.set_item("output_dims", py.None())?;
+                out.set_item("splits", py.None())?;
             }
         },
         Err(err) => return Err(map_xla_plan_error(err)),
