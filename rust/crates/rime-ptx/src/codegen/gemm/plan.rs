@@ -1478,8 +1478,6 @@ fn hopper_select_raw_tile(req: GemmPlanRequest) -> (u32, u32) {
     };
     let tm = if req.requested_tile_m > 0 {
         req.requested_tile_m
-    } else if matches!(req.kind, GemmKernelKind::GroupedTgmm) {
-        64
     } else if eff_m >= 128 {
         128
     } else {
@@ -1526,11 +1524,7 @@ fn derive_hopper_tile(
     facts: NvidiaTargetFacts,
 ) -> Result<(u32, u32, u32, u32, u32, bool), GemmPlanError> {
     let (tm, tn) = hopper_select_raw_tile(req);
-    if matches!(req.kind, GemmKernelKind::GroupedTgmm) {
-        if tm != 64 {
-            return Err(GemmPlanError::TileUnsupportedOnFamily);
-        }
-    } else if tm == 0 || tm > 128 || !tm.is_multiple_of(64) {
+    if tm == 0 || tm > 128 || !tm.is_multiple_of(64) {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     let n_align = if req.epilogue.is_gated_packed() {
@@ -2452,7 +2446,7 @@ fn gemm_threads(
     uses_tma: bool,
 ) -> Result<u32, GemmPlanError> {
     let threads = if matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma) {
-        if req.kind.is_tgmm() { 128 } else { (1 + warpgroups) * 128 }
+        (1 + warpgroups) * 128
     } else if uses_blackwell_warp_spec(req, exec_family, uses_tma) || copies_beside(req, exec_family) {
         256
     } else {
@@ -2555,9 +2549,9 @@ fn gemm_stages(
         None => return Err(GemmPlanError::SmemBudgetExceeded),
     };
     // A `tgmm` whose threads all multiply each step also wait for each step's loads, its issuer among them, so a second
-    // stage would sit idle; Blackwell's roles run its ring ahead.
+    // stage would sit idle; Blackwell's and Hopper's roles run its ring ahead.
     let requested_stages = if req.kind.is_tgmm()
-        && !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma)
         && req.requested_stages == 0
     {
         1
