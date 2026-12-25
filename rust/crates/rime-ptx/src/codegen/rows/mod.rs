@@ -98,8 +98,9 @@ mod tests {
     use crate::codegen::ir::audit_kernel_ir;
     use crate::codegen::reduction::ReductionIoDType;
     use crate::codegen::machine::launch::{
-        ParamVal, bf16_bytes, bf16_to_f32, f16_to_f32, f32_bytes, f32_to_bf16, f32_to_f16,
-        read_bf16s, read_f32s, read_u32s, run_ptx_grid, s32_bytes,
+        ParamVal, bf16_bytes, bf16_to_f32, e4m3fn_to_f32, f16_to_f32, f32_bytes, f32_to_bf16,
+        f32_to_e4m3fn_satfinite, f32_to_f16, read_bf16s, read_f32s, read_u32s, run_ptx_grid,
+        s32_bytes,
     };
     use crate::codegen::tma::{BufferContract, BufferDType, KernelParamBinding};
 
