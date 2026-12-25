@@ -236,8 +236,13 @@ pub(crate) fn run(compiled: &Compiled, inputs: &Held) -> Held {
 
 /// `program` for a device, and the results of each there and by definition, for arguments that `random` makes.
 fn both(program: &Program, random: &mut Random) -> (Compiled, Held, Held) {
+    both_on(program, random, B200)
+}
+
+/// As [`both`], for `device`.
+fn both_on(program: &Program, random: &mut Random, device: DeviceTarget) -> (Compiled, Held, Held) {
     let options = Options { partitions: program.partitions, ..Options::default() };
-    let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let on = Target { device: Some(device), devices: vec![0], ..Target::default() };
     let device = compile(program.clone(), &options, &on).unwrap_or_else(|why| panic!("{why}\n{program:#?}"));
     let defined = compile(program.clone(), &options, &Target::default()).expect("a program");
     let given = |_| device.inputs.iter().map(|tensor| random.tensor(&device.tensors[*tensor].shape)).collect();
@@ -1567,6 +1572,31 @@ fn long_reductions_and_products_are_folded_in_pieces() {
     assert_eq!(found[0][..2], want[0][..2]);
     // The definition rounds every sum to 16 bits, so it is no measure of this.
     assert_eq!(found[0][2].len(), 4);
+}
+
+/// A product whose kernel's blocks leave most of a device's processors idle, as a router's of a few rows into a few
+/// experts, is folded in loops over the device, which read it again from L2; one of many tiles is the kernel's, and so
+/// is the router's on a device of one processor.
+#[test]
+fn a_product_of_a_few_blocks_is_folded_in_loops() {
+    let launched = |rows: u64, columns: u64, depth: u64, processors: u32| {
+        let mut maker = Maker::new(3);
+        let (x, w) = (maker.param(Element::Bf16, &[rows, depth]), maker.param(Element::Bf16, &[depth, columns]));
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
+        let y = maker.op(0, Op::Dot(dot), &[x, w], (Element::Bf16, &[rows, columns]));
+        let program = maker.returns(&[y]);
+        let (compiled, found, want) = both_on(&program, &mut maker.random, DeviceTarget { sm_count: processors, ..B200 });
+        near(&found, &want, &compiled);
+        let names = compiled.steps.iter().filter_map(|step| match &step.action {
+            Action::Launch(kernel) => Some(kernel.name.clone()),
+            _ => None,
+        });
+        names.collect::<BTreeSet<String>>()
+    };
+    assert_eq!(launched(32, 16, 1024, 148), BTreeSet::from(["loops".to_owned()]));
+    assert!(!launched(32, 16, 1024, 1).contains("loops"));
+    // No tile is of more than 256 rows, nor fits the re-reads of this many in L2.
+    assert!(!launched(512, 256, 64, 1).contains("loops"));
 }
 
 /// A fold whose one asker takes each of its elements once is folded in the asker's own steps, so that it and what is

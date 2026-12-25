@@ -13,6 +13,7 @@ use rime_ptx::codegen::attention::{
     GateAct, KeyCache, KeySpans, Pages, PrefillTileConfig, QueryPrologue, Rope, RopePullback,
     Rounds, Sinks, checked_tile_cols, decode_runs_on_forward, tensor_cores_take_decode, derive_attention_plan, derive_prefill_resources,
     emit_attention_ptx_with_facts, output_delta_resources, output_over_scores, plan_attention_with_facts, products_facts,
+    products_family,
     validate_prefill_tiles,
 };
 use rime_ptx::codegen::certify::EmitError;
@@ -2084,7 +2085,7 @@ pub(crate) fn decodes_on_forward(req: &RegionPlanRequest) -> bool {
     ) else {
         return false;
     };
-    tensor_cores_take_decode(family, dtype, head_dim, value_dim)
+    tensor_cores_take_decode(products_family(family, dtype), dtype, head_dim, value_dim)
 }
 
 /// A decode composite as the prefill forward over a cache (`AttentionSurface::cache`): the queries `[B, T, Hq, D]`, the
@@ -2296,8 +2297,9 @@ fn decode_forward_call(
         },
     };
     let surface = AttentionSurface { bias, ..surface };
+    // The device as the products in the call's type take it (`products_facts`): fp32 as TF32 on `mma.sync`.
     let facts = match device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count) {
-        Ok(f) => f,
+        Ok(f) => products_facts(f, dtype),
         Err(reason) => return Ok(Err(reason)),
     };
     let plan_req = AttentionPlanRequest {

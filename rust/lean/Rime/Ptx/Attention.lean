@@ -4183,6 +4183,17 @@ private theorem prefill_step_work_spec (req : codegen.attention.plan.AttentionPl
   step as ⟨i, _⟩
   split <;> step*
 
+@[step]
+private theorem walk_tiles_spec (is_bwd : Bool) (seq_q seq_kv block_q block_kv : Std.U32) :
+    codegen.attention.plan.walk_tiles is_bwd seq_q seq_kv block_q block_kv ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.walk_tiles
+  split <;> step*
+
+@[step]
+private theorem at_most_spec (a b : Std.U64) : codegen.attention.plan.at_most a b ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.at_most
+  split <;> exact (WP.spec_ok _).mpr trivial
+
 /-- `prefill_ring_stages` never panics. -/
 @[step]
 private theorem prefill_ring_stages_spec (req : codegen.attention.plan.AttentionPlanRequest)
@@ -4191,7 +4202,8 @@ private theorem prefill_ring_stages_spec (req : codegen.attention.plan.Attention
   unfold codegen.attention.plan.prefill_ring_stages
   split
   · exact (WP.spec_ok _).mpr trivial
-  · step*
+  · simp only [lift, bind_ok]
+    step*
 
 /-- A tile found with `stages` stages keeps its rows and keys deepened (`deepen_prefill`): at least one stage, and a legal
 candidate with those it has. -/
@@ -4362,6 +4374,8 @@ private theorem tensor_cores_take_decode_spec (family : codegen.legalize.NvidiaI
     cases r <;> simp only [WP.spec_ok]
   · step as ⟨r, _⟩
     cases r <;> simp only [WP.spec_ok]
+  · step as ⟨r, _⟩
+    cases r <;> simp only [WP.spec_ok]
   all_goals simp only [WP.spec_ok]
 
 /-- Whether pages line up with a tile of keys (`decode_pages_line_up`) is decided without failing. -/
@@ -4500,7 +4514,7 @@ private theorem decode_rows_spec (family : codegen.legalize.NvidiaIsaFamily) (gq
     have h2 : (UScalar.cast .U64 seq_q).val ≤ U32.max := by scalar_tac
     rw [U32.max_eq, U64.max_eq] at *
     have := Nat.mul_le_mul h1 h2; omega
-  cases family <;> simp only [Bool.false_eq_true, ↓reduceIte, bind_ok, WP.spec_ok]
+  cases family <;> simp only [Bool.false_eq_true, ↓reduceIte, lift, bind_ok, WP.spec_ok]
   all_goals first
     | scalar_tac
     | (step as ⟨i2, _⟩

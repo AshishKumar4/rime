@@ -89,7 +89,7 @@ pub(crate) fn validate_gated_read_spec(
     }
     if let Some((prog, outs)) = cotangent {
         validate_collapsed_hooks(
-            CollapsedHooks { formed: None, cotangent: Some((prog, outs)) },
+            CollapsedHooks { formed: None, cotangent: Some((prog, outs)), epilogue: None },
             spec.ways,
             spec.backward,
             facts,
