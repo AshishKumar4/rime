@@ -1601,8 +1601,7 @@ mod tests {
         use crate::codegen::gemm::plan::{GemmEpilogue, GemmGatherMode, GemmOutputDType};
         let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         let mut report = String::new();
-        for (m, n, k) in [(2112u32, 24576u32, 4096u32), (4160, 24576, 4096), (16448, 24576, 4096), (4160, 6144, 4096),
-                          (2112, 4096, 4096), (8256, 4096, 4096), (2112, 4096, 12288), (8256, 4096, 12288), (64, 4096, 4096)] {
+        for (m, n, k) in [(4160u32, 24576u32, 4096u32), (64, 4096, 4096), (64, 24576, 4096), (64, 4096, 12288), (64, 6144, 4096), (56, 24576, 4096)] {
             let req = GemmPlanRequest {
                 kind: GemmKernelKind::Dense, dtype: MmaDType::Bf16, output_dtype: GemmOutputDType::Bf16,
                 epilogue: GemmEpilogue::Plain, scale_mode: GemmScaleMode::None, gather_mode: GemmGatherMode::None,
@@ -1630,12 +1629,13 @@ mod tests {
                     Err(e) => report.push_str(&format!("DIAG {label} {tile:?}: {e:?}\n")),
                 }
             };
-            for (rank, &tile) in ranked.tiles.iter().take(6).enumerate() {
+            for (rank, &tile) in ranked.tiles.iter().take(4).enumerate() {
                 show(&format!("#{rank}"), tile);
             }
             show("own", None);
-            show("128x256x64", Some((128, 256, 64)));
-            show("128x128x64", Some((128, 128, 64)));
+            show("64x64x128", Some((64, 64, 128)));
+            show("64x128x64", Some((64, 128, 64)));
+            show("64x256x64", Some((64, 256, 64)));
         }
         panic!("{report}");
     }
