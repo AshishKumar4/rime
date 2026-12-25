@@ -842,7 +842,7 @@ structure codegen.gemm.plan.GemmLaunchPlan where
   active_ctas : Std.U32
 
 /-- [rime_ptx::codegen::gemm::plan::RawOperand]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2059:0-2062:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2072:0-2075:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.RawOperand where
@@ -850,14 +850,14 @@ inductive codegen.gemm.plan.RawOperand where
 | Packed : Std.U32 → Std.U32 → codegen.gemm.plan.RawOperand
 
 /-- [rime_ptx::codegen::gemm::plan::GemmReads]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2149:0-2152:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2162:0-2165:1
     Visibility: public -/
 structure codegen.gemm.plan.GemmReads where
   a : Option codegen.gemm.plan.RawOperand
   b : Option codegen.gemm.plan.RawOperand
 
 /-- [rime_ptx::codegen::gemm::plan::GemmRows]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2162:0-2168:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2175:0-2181:1 -/
 structure codegen.gemm.plan.GemmRows where
   a_tma : Bool
   b_tma : Bool
@@ -918,7 +918,7 @@ structure codegen.legalize.LegalizedIsaPlan where
   cta_group_size : Std.U32
 
 /-- [rime_ptx::codegen::recurrence::RecurrenceStage]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 88:0-95:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 91:0-98:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.recurrence.RecurrenceStage where
@@ -927,7 +927,7 @@ inductive codegen.recurrence.RecurrenceStage where
 | ChunkOutput : codegen.recurrence.RecurrenceStage
 
 /-- [rime_ptx::codegen::recurrence::DecayKind]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 99:0-103:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 102:0-106:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.recurrence.DecayKind where

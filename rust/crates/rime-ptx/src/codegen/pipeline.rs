@@ -191,6 +191,12 @@ impl Pipelines {
         stages.is_none_or(|stages| trips.max().is_some_and(|trip| *trip > 2 * stages))
     }
 
+    /// Whether a ring may have more stages than a run of `tiles` tiles turns over (`turned_over`): one seen with half as
+    /// many or more, as a run shows no more stages than it has tiles.
+    pub(crate) fn may_outrun(&self, tiles: u64) -> bool {
+        self.rings.iter().any(|ring| 2 * ring.stages as u64 >= tiles)
+    }
+
     pub(crate) fn use_word(&mut self, word: usize) {
         if let Some(used) = self.used_words.get_mut(word) {
             *used = true;
