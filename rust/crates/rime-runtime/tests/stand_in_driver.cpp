@@ -672,6 +672,30 @@ CUresult CUDAAPI cuMemcpyDtoHAsync(void* to, CUdeviceptr from, size_t bytes, CUs
         std::memcpy(to, reinterpret_cast<const void*>(from), bytes);
     });
 }
+CUresult CUDAAPI cuMemcpyDtoDAsync(CUdeviceptr to, CUdeviceptr from, size_t bytes, CUstream stream) {
+    Guard guard(lock);
+    name("copy", from);
+    name("copy", to);
+    return submit(stream, [=] {
+        touch("copy", from);
+        touch("copy", to);
+        std::memcpy(reinterpret_cast<void*>(to), reinterpret_cast<const void*>(from), bytes);
+    });
+}
+// The host's pinned memory is the host's here, at the same address for the device.
+CUresult CUDAAPI cuMemHostAlloc(void** host, size_t bytes, unsigned int) {
+    if (!current) return CUDA_ERROR_INVALID_CONTEXT;
+    *host = std::malloc(bytes == 0 ? 1 : bytes);
+    return *host ? CUDA_SUCCESS : CUDA_ERROR_OUT_OF_MEMORY;
+}
+CUresult CUDAAPI cuMemHostGetDevicePointer(CUdeviceptr* address, void* host, unsigned int) {
+    *address = reinterpret_cast<CUdeviceptr>(host);
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuMemFreeHost(void* host) {
+    std::free(host);
+    return CUDA_SUCCESS;
+}
 
 CUresult CUDAAPI cuModuleLoadData(CUmodule* module, const void* image) {
     if (!current) return CUDA_ERROR_INVALID_CONTEXT;

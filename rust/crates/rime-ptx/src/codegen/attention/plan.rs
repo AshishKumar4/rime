@@ -987,8 +987,9 @@ fn try_qsa_tensor_core(
     {
         return None;
     }
-    let max_d = if is_bwd && !is_blackwell_dc { 128 } else { 256 };
-    if req.head_dim > max_d {
+    // A whole row of the output's or `dQ`'s accumulators is at most `wgmma`'s widest product, beside a tile of scores
+    // (whose registers the backward's `dK` and `dV` take in columns as many); `tcgen05` holds them in its columns.
+    if req.head_dim > 256 {
         return None;
     }
     if !qsa_tc_valid_block_q(is_blackwell_dc, is_bwd, block_q) {
