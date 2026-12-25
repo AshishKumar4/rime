@@ -241,15 +241,15 @@ fn holds(op: ScalarOp) -> fn(i128) -> bool {
 }
 
 /// The loops of `program` whose alike turns can be taken at once, by their first statement.
-pub(super) fn find(program: &Program<'_>) -> Vec<Option<Alike>> {
-    let mut found: Vec<Option<Alike>> = (0..program.ops.len()).map(|_| None).collect();
+pub(super) fn find(program: &Program<'_>) -> Vec<Option<Box<Alike>>> {
+    let mut found: Vec<Option<Box<Alike>>> = (0..program.ops.len()).map(|_| None).collect();
     if program.loops.is_empty() {
         return found;
     }
     let decides = deciding(program);
     for (nth, &Loop { first, last }) in program.loops.iter().enumerate() {
         if let Some(alike) = of_loop(program, &decides, nth, Loop { first, last }) {
-            found[first] = Some(alike);
+            found[first] = Some(Box::new(alike));
         }
     }
     found
