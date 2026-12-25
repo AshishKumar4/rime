@@ -75,6 +75,8 @@ pub enum RuntimeError {
     },
     #[error("launch buffers: {0}")]
     Buffers(String),
+    #[error("{len} bytes from byte {at} are not all inside {bytes}")]
+    Outside { at: usize, len: usize, bytes: usize },
     #[error("a {target} kernel cannot run on a device of compute capability {}.{}", .device.0, .device.1)]
     Target {
         target: TargetSm,

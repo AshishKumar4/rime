@@ -44,6 +44,7 @@ pub enum Emitter {
     MhcStreamMix,
     Sinkhorn,
     MixedSources,
+    GatedRead,
     BlockQuantize,
     Router,
     GatherRow,
@@ -51,4 +52,5 @@ pub enum Emitter {
     PrefixScan,
     Loops,
     Sort,
+    PackedBits,
 }

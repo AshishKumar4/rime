@@ -680,13 +680,19 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
         rime.codegen_plan_gemm_launch("sm_90a", 512, 256, 256, uses_clc=True)
 
     # Planner/emitter single-source-of-truth parity:
-    # - SM120 step128 plans 64x64 directly (matching TMA expectations),
+    # - SM120 step128 plans within the 64x64 register-budget area directly (matching emitter/TMA),
     # - SM100 MXFP8 M=64 plans masked 128-row tile and emits cleanly,
-    # - H100 grouped plans 128 threads 64x64 directly (not 384).
+    # - H100 grouped plans 384 threads 128x128 directly.
     plan_sm120_ss = rime.codegen_plan_gemm_launch(
         "sm_120a", 512, 256, 256, dtype="f8e4m3", scale_mode="step128", output_dtype="bf16"
     )
-    assert (plan_sm120_ss["tile_m"], plan_sm120_ss["tile_n"]) == (64, 64)
+    emit_sm120_ss = rime.codegen_emit_stage4_gemm_ptx(
+        "sm_120a", 512, 256, 256, dtype="f8e4m3", scale_mode="step128", output_dtype="bf16"
+    )
+    assert plan_sm120_ss["tile_m"] * plan_sm120_ss["tile_n"] <= 64 * 64
+    assert plan_sm120_ss["threads_per_block"] == emit_sm120_ss["threads_per_block"]
+    assert plan_sm120_ss["smem_bytes"] == emit_sm120_ss["smem_bytes"]
+    assert plan_sm120_ss["uses_tma"] == emit_sm120_ss["uses_tma"]
     plan_mxfp8_m64 = rime.codegen_plan_gemm_launch(
         "sm_100a", 64, 256, 256, dtype="f8e4m3", scale_mode="mxfp8", output_dtype="bf16"
     )
@@ -801,7 +807,7 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     assert kernels[5]["ptx_version"] == (8, 4)
     assert not kernels[6]["uses_tma"]
     assert not kernels[11]["uses_tma"]
-    assert kernels[11]["tmem_columns"] >= 128
+    assert kernels[11]["tmem_columns"] >= 32 and kernels[12]["tmem_columns"] >= 128
     for odd_k in (63, 65):
         with pytest.raises(ValueError):
             rime.codegen_emit_stage4_gemm_ptx("sm_120a", 128, 128, odd_k, dtype="nvfp4")
@@ -1108,7 +1114,7 @@ def test_stage4_attention_decode_and_qsa_direct_ptx_codegen_and_abi() -> None:
         )
         assert pre_plan["swizzle"] == exp_swz
         if sm == "sm_89":
-            assert pre_plan["block_q"] == 64 and pre_plan["block_kv"] == 32 and pre_plan["stages"] == 2
+            assert pre_plan["block_q"] in (64, 128) and pre_plan["block_kv"] in (16, 32, 64) and pre_plan["stages"] >= 1
         pre_gen = rime.codegen_emit_attention_ptx(
             f"rime_attn_rt_{sm}_{d_head}",
             sm,

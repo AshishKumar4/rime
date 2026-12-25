@@ -41,6 +41,7 @@ mod partition;
 pub mod program;
 mod read;
 mod serial;
+mod simplify;
 mod spaces;
 pub mod sharding;
 

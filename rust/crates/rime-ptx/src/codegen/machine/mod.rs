@@ -992,6 +992,33 @@ impl<'a> Program<'a> {
 // Launch
 // ------------------------------------------------------------------------------------------------
 
+/// The integers of a buffer, each made from its place when read: a launch of a long buffer takes no memory for them.
+#[derive(Clone)]
+pub(crate) struct Words {
+    count: u64,
+    at: Arc<dyn Fn(u64) -> u32 + Send + Sync>,
+}
+
+impl Words {
+    pub(crate) fn new(count: u64, at: impl Fn(u64) -> u32 + Send + Sync + 'static) -> Self {
+        Self { count, at: Arc::new(at) }
+    }
+
+    fn get(&self, element: u64) -> Option<u32> {
+        (element < self.count).then(|| (self.at)(element))
+    }
+
+    pub(crate) fn all(&self) -> impl Iterator<Item = u32> + '_ {
+        (0..self.count).map(|element| (self.at)(element))
+    }
+}
+
+impl std::fmt::Debug for Words {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Words({})", self.count)
+    }
+}
+
 /// What the kernel finds in one global buffer.
 #[derive(Debug, Clone)]
 pub(crate) struct Buffer {
@@ -999,7 +1026,7 @@ pub(crate) struct Buffer {
     /// How far past a multiple of 16 bytes it starts.
     pub(crate) first: u64,
     /// Integer contents that steer the kernel (offsets, lengths, ids); `None` is tensor data.
-    pub(crate) words: Option<Arc<[u32]>>,
+    pub(crate) words: Option<Words>,
     /// Bytes per element of `words`.
     pub(crate) word_bytes: u32,
     pub(crate) writable: bool,
@@ -1106,20 +1133,25 @@ impl Launch {
         let (buffer, offset) = self.place(at, 0)?;
         let buffer = &self.buffers[buffer];
         let element = (offset - buffer.first as usize + i * bytes as usize) / buffer.word_bytes as usize;
-        buffer.words.as_ref()?.get(element).copied()
+        buffer.words.as_ref()?.get(element as u64)
     }
 }
 
-/// A set of a buffer's bytes.
+/// Bits of one page of [`Bytes`], a byte each.
+const PAGE_WORDS: usize = 64;
+const PAGE_BYTES: usize = PAGE_WORDS * 64;
+
+/// A set of a buffer's bytes, in pages that exist once a byte of theirs is in it: the clusters a launch runs touch
+/// little of a long buffer, and the set takes the memory of what they touched, not of the buffer.
 #[derive(Debug, Clone, Default)]
 struct Bytes {
-    words: Vec<u64>,
+    pages: BTreeMap<usize, Box<[u64; PAGE_WORDS]>>,
     len: usize,
 }
 
 impl Bytes {
     fn none_of(len: usize) -> Self {
-        Self { words: vec![0; len.div_ceil(64)], len }
+        Self { pages: BTreeMap::new(), len }
     }
 
     /// None of `buffer`'s, counted as [`Launch::place`] does. What comes before it nobody has to write.
@@ -1132,10 +1164,21 @@ impl Bytes {
     fn insert(&mut self, span: Range<usize>) {
         let mut at = span.start;
         while at < span.end {
-            let bit = at % 64;
-            let count = (64 - bit).min(span.end - at);
-            self.words[at / 64] |= (u64::MAX >> (64 - count)) << bit;
-            at += count;
+            let page = self.pages.entry(at / PAGE_BYTES).or_insert_with(|| Box::new([0; PAGE_WORDS]));
+            let end = span.end.min((at / PAGE_BYTES + 1) * PAGE_BYTES);
+            while at < end {
+                let bit = at % 64;
+                let count = (64 - bit).min(end - at);
+                page[at / 64 % PAGE_WORDS] |= (u64::MAX >> (64 - count)) << bit;
+                at += count;
+            }
+        }
+    }
+
+    fn union(&mut self, other: Self) {
+        for (index, theirs) in other.pages {
+            let ours = self.pages.entry(index).or_insert_with(|| Box::new([0; PAGE_WORDS]));
+            ours.iter_mut().zip(theirs.iter()).for_each(|(word, other)| *word |= other);
         }
     }
 
@@ -1153,12 +1196,24 @@ impl Bytes {
     }
 
     fn has(&self, mut span: Range<usize>) -> bool {
-        span.all(|at| self.words[at / 64] >> (at % 64) & 1 == 1)
+        span.all(|at| {
+            let page = self.pages.get(&(at / PAGE_BYTES));
+            page.is_some_and(|page| page[at / 64 % PAGE_WORDS] >> (at % 64) & 1 == 1)
+        })
     }
 
     fn first_missing(&self) -> Option<usize> {
-        let word = self.words.iter().position(|word| *word != u64::MAX)?;
-        let at = word * 64 + self.words[word].trailing_ones() as usize;
+        let mut at = 0;
+        for (&index, page) in &self.pages {
+            if index * PAGE_BYTES != at {
+                break;
+            }
+            if let Some(word) = page.iter().position(|word| *word != u64::MAX) {
+                at += word * 64 + page[word].trailing_ones() as usize;
+                break;
+            }
+            at += PAGE_BYTES;
+        }
         (at < self.len).then_some(at)
     }
 }
@@ -1400,7 +1455,7 @@ impl Coverage {
             launch.rounds = launch.rounds.most(other.rounds);
             launch.conditional_store |= other.conditional_store;
             for (written, other) in launch.written.iter_mut().flatten().zip(other.written.into_iter().flatten()) {
-                written.words.iter_mut().zip(other.words).for_each(|(words, other)| *words |= other);
+                written.union(other);
             }
             for (slot, other_slot) in launch.scratch_access.iter_mut().zip(other.scratch_access) {
                 if let (Some(acc), Some(other_acc)) = (slot, other_slot) {

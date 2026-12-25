@@ -218,6 +218,12 @@ impl CanonArena {
         Ok((id, true))
     }
 
+    /// The node `intern_or_alloc` made for `(obj_key, policy_ctx)`, if any: what a walk asks before it
+    /// reads an object it may have met, so it reads none twice.
+    pub fn interned(&self, obj_key: u64, policy_ctx: u64) -> Option<NodeId> {
+        self.interned.get(&(obj_key, policy_ctx)).copied()
+    }
+
     /// Allocates an uninterned node (for immutable value leaves or synthetic structural wrappers):
     /// `TooLarge` past `u32::MAX` nodes, whose ids `u32::MAX` (canonicalization's "unvisited") and
     /// beyond cannot name.
