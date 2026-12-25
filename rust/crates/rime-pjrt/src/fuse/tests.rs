@@ -1465,6 +1465,23 @@ fn long_reductions_and_products_are_folded_in_pieces() {
     assert_eq!(found[0][2].len(), 4);
 }
 
+/// A long fold of a few rows, as a sampler's over a vocabulary, is folded first in a piece for each warp the device holds,
+/// so that all of its threads read at once: pieces of a thousand turns a thread had most of the device wait.
+#[test]
+fn a_long_fold_of_few_rows_is_shared_by_all_the_threads_of_the_device() {
+    let mut maker = Maker::new(2);
+    let x = maker.param(Element::F32, &[4, 40000]);
+    let sums = maker.reduce(0, x, &[1], Binary::Add, 0);
+    let program = maker.returns(&[sums]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    let first = compiled.steps.iter().find(launched).expect("a launch");
+    let pieces: usize = first.writes.iter().map(|tensor| compiled.tensors[*tensor].shape.count()).sum();
+    let warps = B200.sm_count as usize * 2048 / 32;
+    assert!(pieces >= warps, "{pieces} pieces, for {warps} warps");
+    near(&found, &want, &compiled);
+}
+
 /// A fold whose one asker takes each of its elements once is folded in the asker's own steps, so that it and what is
 /// made of it are one launch.
 #[test]

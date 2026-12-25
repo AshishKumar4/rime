@@ -1078,14 +1078,14 @@ impl Pass<'_, '_> {
             asks.into_iter().for_each(|ask| self.ask((group, 0), ask));
             return;
         }
-        // Enough pieces for every thread there is, as long as that saves more than it costs. Where there are few to
-        // fold for, the threads of a warp share each fold, so that each takes a 32nd of its turns.
+        // A fold of no more turns than a launch is worth is one launch. Where there are few to fold for, the threads of
+        // a warp share each fold, so that each takes a 32nd of its turns.
         let threads = u64::from(self.fuser.processors) * THREADS;
         let steps: u64 = dims.iter().product();
         let shared = count > WARP && steps.saturating_mul(WARP) <= threads;
+        let lanes = if shared { WARP } else { 1 };
         let alone = count.saturating_mul(steps).div_ceil(threads);
-        let piece = (alone.max(FOLD) * if shared { WARP } else { 1 }).next_multiple_of(16);
-        if count <= piece {
+        if count <= alone.max(FOLD) * lanes {
             let turn: Vec<Index> = (dims.len()..dims.len() + over.len()).map(Index::dim).collect();
             let to = Index::ravel(&own, dims);
             let part = self.folded(folding, inits, (dims, over), (&folding.out, &to), shared);
@@ -1093,6 +1093,9 @@ impl Pass<'_, '_> {
             self.ask_all((group, 0), (inputs, inits), folding, place(&own, &turn));
             return;
         }
+        // Longer ones are folded in pieces first, as many as there are threads, each its share of all there is: what
+        // the device reads at once is what all of its threads ask for, and the pieces' second fold is of few.
+        let piece = (alone * lanes).next_multiple_of(16);
         let (whole, rest) = (count / piece, count % piece);
         let pieces = whole + u64::from(rest > 0);
         let between: Vec<Value> = folding
