@@ -665,7 +665,7 @@ impl Stage4RowsPlan {
             Self::MixedSources { spec, .. } => spec.threads_per_block = threads,
             Self::GatedRead { spec, .. } => spec.threads_per_block = threads,
             Self::BlockQuantize { spec, .. } => spec.threads_per_block = threads,
-            Self::Router { spec } => spec.threads_per_block = threads,
+            Self::Router { spec, .. } => spec.threads_per_block = threads,
             Self::GatherRow { spec } => spec.threads_per_block = threads,
             Self::TopKMask { spec } => spec.threads_per_block = threads,
             Self::ChunkedPrefixScan { spec } => spec.threads_per_block = threads,
@@ -3154,7 +3154,7 @@ fn build_rows_plan(
                 "max" => RouterGroupScore::Max,
                 other => return Ok(Err(format!("unsupported router group_score {other:?}"))),
             };
-            let excluded_group_score_bits = match attrs.take_f64("excluded_group_score")? {
+            let excluded_group_score_bits = match attrs.take_opt_f64("excluded_group_score")? {
                 Some(v) => {
                     let f = v as f32;
                     if f.is_nan() {
@@ -3164,8 +3164,8 @@ fn build_rows_plan(
                 }
                 None => None,
             };
-            let weps = attrs.take_f64("weight_sum_epsilon")?.unwrap_or(0.0) as f32;
-            let wmin = attrs.take_f64("weight_sum_min")?.unwrap_or(0.0) as f32;
+            let weps = attrs.take_opt_f64("weight_sum_epsilon")?.unwrap_or(0.0) as f32;
+            let wmin = attrs.take_opt_f64("weight_sum_min")?.unwrap_or(0.0) as f32;
             if !weps.is_finite() || weps < 0.0 || !wmin.is_finite() || wmin < 0.0 {
                 return Ok(Err(
                     "router weight_sum_epsilon and weight_sum_min must be finite non-negative".into(),
