@@ -888,7 +888,7 @@ mod tests {
 
     impl Transfers for Recorder {
         fn send(&self, channel: i64, bytes: &[u8]) -> Result<(), Error> {
-            let values = bytes.chunks_exact(4).map(|word| f32::from_le_bytes(word.try_into().expect("a word")));
+            let values = bytes.as_chunks::<4>().0.iter().map(|word| f32::from_le_bytes(*word));
             lock(&self.sent).push((channel, values.collect()));
             Ok(())
         }

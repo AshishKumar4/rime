@@ -747,7 +747,7 @@ fn launch(
 
 impl Part {
     /// What its graph is to run on, which is then ready for it.
-    fn ready<'r>(&self, Run { inputs, outputs, after }: &'r Run) -> Result<Vec<&'r Tensor>, Error> {
+    fn ready<'r>(&self, Run { inputs, outputs, after, .. }: &'r Run) -> Result<Vec<&'r Tensor>, Error> {
         if let Some(Err(why)) = after.iter().filter_map(Event::outcome).find(Result::is_err) {
             return Err(why);
         }
