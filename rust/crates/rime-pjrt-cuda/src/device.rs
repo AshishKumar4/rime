@@ -1044,6 +1044,7 @@ mod tests {
     /// A read waits for nothing where it is asked for: its bytes are copied after what was put on the device before it and
     /// before what comes after, and given once they are there. A copy of memory on its own device is the device's.
     #[test]
+    #[ignore = "it needs a CUDA driver, as rime-runtime's stand-in for one is"]
     fn reads_and_copies_wait_for_nothing_and_come_in_the_device_order() {
         let cuda = Cuda::open().expect("a device");
         let memory = cuda.allocate(0, Space::Device, 8).expect("memory");
