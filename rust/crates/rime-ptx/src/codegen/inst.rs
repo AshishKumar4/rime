@@ -805,8 +805,10 @@ pub enum PtxInst<R = Reg> {
     ClusterArrive,
     ClusterWait,
     // --- asynchronous copies ------------------------------------------------------------------
-    /// Tiled TMA load of the copy box at `coords` (innermost first).
-    TmaLoad { dst: Addr<R>, map: R, coords: Vec<Operand<R>>, bar: Addr<R> },
+    /// Tiled TMA load of the copy box at `coords` (innermost first) into the shared memory at `dst` and onto the
+    /// barrier at `bar` of its own CTA, or of every CTA of its cluster that `peers` names (`.multicast::cluster`, a mask
+    /// of ranks), each at those offsets.
+    TmaLoad { dst: Addr<R>, map: R, coords: Vec<Operand<R>>, bar: Addr<R>, peers: Option<Operand<R>> },
     /// 16-byte `cp.async`, zero-filled past `src_bytes`.
     CpAsync { dst: Addr<R>, src: Addr<R>, src_bytes: Option<Operand<R>> },
     CpAsyncCommit,
@@ -1015,11 +1017,12 @@ impl<R> PtxInst<R> {
             }
             Self::ClusterArrive => PtxInst::ClusterArrive,
             Self::ClusterWait => PtxInst::ClusterWait,
-            Self::TmaLoad { dst, map, coords, bar } => PtxInst::TmaLoad {
+            Self::TmaLoad { dst, map, coords, bar, peers } => PtxInst::TmaLoad {
                 dst: dst.map(f),
                 map: f(Use, map),
                 coords: map_operands(coords, f),
                 bar: bar.map(f),
+                peers: peers.as_ref().map(|p| p.map(f)),
             },
             Self::CpAsync { dst, src, src_bytes } => PtxInst::CpAsync {
                 dst: dst.map(f),
@@ -1145,8 +1148,8 @@ impl<R> PtxInst<R> {
             Self::MbarArrive { addr, expect_tx, .. } => once(&mut addr.base).chain(expect_tx).collect(),
             Self::MbarTryWait { addr, parity, .. } => vec![&mut addr.base, parity],
             Self::MapaCluster { addr, cta, .. } => vec![addr, cta],
-            Self::TmaLoad { dst, coords, bar, .. } => {
-                once(&mut dst.base).chain(coords).chain(once(&mut bar.base)).collect()
+            Self::TmaLoad { dst, coords, bar, peers, .. } => {
+                once(&mut dst.base).chain(coords).chain(once(&mut bar.base)).chain(peers).collect()
             }
             Self::CpAsync { dst, src, src_bytes } => {
                 [&mut dst.base, &mut src.base].into_iter().chain(src_bytes).collect()
@@ -1329,8 +1332,12 @@ impl<R> PtxInst<R> {
             Self::MapaCluster { .. } => "mapa.shared::cluster.u64".into(),
             Self::ClusterArrive => "barrier.cluster.arrive.release.aligned".into(),
             Self::ClusterWait => "barrier.cluster.wait.acquire.aligned".into(),
-            Self::TmaLoad { coords, .. } => format!(
+            Self::TmaLoad { coords, peers: None, .. } => format!(
                 "cp.async.bulk.tensor.{}d.shared::cta.global.tile.mbarrier::complete_tx::bytes",
+                coords.len()
+            ),
+            Self::TmaLoad { coords, peers: Some(_), .. } => format!(
+                "cp.async.bulk.tensor.{}d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster",
                 coords.len()
             ),
             Self::CpAsync { .. } => "cp.async.cg.shared.global".into(),
@@ -1457,8 +1464,11 @@ impl<R: Display> Display for PtxInst<R> {
                 write!(f, " {pred}, {addr}, {parity}")
             }
             Self::MapaCluster { dst, addr, cta } => write!(f, " {dst}, {addr}, {cta}"),
-            Self::TmaLoad { dst, map, coords, bar } => {
+            Self::TmaLoad { dst, map, coords, bar, peers: None } => {
                 write!(f, " {dst}, [{map}, {}], {bar}", Tuple(coords))
+            }
+            Self::TmaLoad { dst, map, coords, bar, peers: Some(peers) } => {
+                write!(f, " {dst}, [{map}, {}], {bar}, {peers}", Tuple(coords))
             }
             Self::CpAsync { dst, src, src_bytes: None } => write!(f, " {dst}, {src}, 16"),
             Self::CpAsync { dst, src, src_bytes: Some(bytes) } => {
@@ -2023,7 +2033,9 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
             let Arg::Tile(map, coords) = args.left.next()? else {
                 return None;
             };
-            Some(PtxInst::TmaLoad { dst, map, coords, bar: args.addr()? })
+            let bar = args.addr()?;
+            let peers = if opcode.contains(".multicast::cluster") { Some(args.operand()?) } else { None };
+            Some(PtxInst::TmaLoad { dst, map, coords, bar, peers })
         }
         (_, "griddepcontrol.wait") => Some(PtxInst::DependencyWait),
         (_, "griddepcontrol.launch_dependents") => Some(PtxInst::LaunchDependents),

@@ -2997,6 +2997,129 @@ mod tests {
     }
 
     #[test]
+    fn a_hopper_cluster_shares_b_down_m_behavioral_ptx_eval() {
+        // Row 19609: a persistent Hopper tile both consumer warpgroups multiply shares its B with the next tile down M
+        // in a cluster of two, each CTA loading half of B's box rows into both (`.multicast::cluster`) and freeing
+        // each slot on both CTAs' empty barriers. Three tiles down M (the cluster's second turn half past M), three
+        // across N, seven steps of K over two slots, B N-minor and K-minor: every product exact past every tail.
+        use crate::codegen::machine::launch::{ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid};
+        use crate::codegen::tma::BufferDType;
+
+        let mut facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        facts.multiprocessors = 2;
+        let (m, n, k) = (300usize, 320usize, 200usize);
+        for b_kn in [true, false] {
+            let req = GemmPlanRequest {
+                output_dtype: GemmOutputDType::F32,
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+                persistent: true,
+                uses_pdl: false,
+                requested_tile_m: 128,
+                requested_tile_n: 128,
+                requested_tile_k: 32,
+                requested_stages: 2,
+                ..base_stage4_req()
+            };
+            let (plan, _) = derive_gemm_plan_for_layout(req, facts, (b_kn, 1), GemmReads::NONE).unwrap();
+            assert!(plan.cluster_ctas == 2 && !plan.uses_cta_group_2 && !plan.pingpong, "{b_kn}: {plan:?}");
+            let spec = Stage4GemmSpec {
+                target_sm: TargetSm::Sm90a,
+                req,
+                b_kn,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let kernel = emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
+            assert_eq!(kernel.formal_abi.required_cluster, [2, 1, 1]);
+            let draw = |count: usize, salt: usize| -> Vec<f32> {
+                (0..count)
+                    .map(|i| bf16_to_f32(f32_to_bf16((((i * (2 * salt + 1) + salt) % 13) as f32 - 6.0) * 0.125)))
+                    .collect()
+            };
+            let (a, b) = (draw(m * k, 1), draw(k * n, 2));
+            let (mu, nu, ku) = (m as u64, n as u64, k as u64);
+            let (b_rows, b_cols) = if b_kn { (k, n) } else { (n, k) };
+            let args = [buf2(BufferDType::Bf16, mu, ku), buf2(BufferDType::Bf16, b_rows as u64, b_cols as u64)];
+            let grid = kernel.formal_abi.eval_launch(TargetSm::Sm90a, &args, &[buf2(BufferDType::F32, mu, nu)], &[], None)
+                .unwrap_or_else(|error| panic!("{error:?}"))
+                .grid();
+            let params: Vec<(&str, ParamVal)> = kernel.module.kernels[0].params.iter().enumerate()
+                .map(|(index, param)| {
+                    let tma = |buf: usize, rows: usize, cols: usize| {
+                        let expected = kernel.formal_abi.tma_expectations.iter()
+                            .find(|expected| usize::from(expected.param_index) == index)
+                            .unwrap_or_else(|| panic!("no map for {}", param.name));
+                        ParamVal::Tma2d {
+                            buf,
+                            rows: rows as u32,
+                            cols: cols as u32,
+                            box_rows: expected.box_dim[1],
+                            box_cols: expected.box_dim[0],
+                            elem_bytes: 2,
+                        }
+                    };
+                    let bound = match param.name.as_str() {
+                        "tmap_a" => tma(0, m, k),
+                        "tmap_b" => tma(1, b_rows, b_cols),
+                        "p_out" => ParamVal::Buf(2),
+                        "p_m" => ParamVal::U32(m as u32),
+                        "p_n" => ParamVal::U32(n as u32),
+                        "p_k" => ParamVal::U32(k as u32),
+                        other => panic!("unexpected parameter {other}"),
+                    };
+                    (param.name.as_str(), bound)
+                })
+                .collect();
+            let b_stored = if b_kn { b.clone() } else { (0..n * k).map(|i| b[(i % k) * n + i / k]).collect() };
+            let res = run_ptx_grid(
+                &kernel.ptx_text,
+                [grid[0], grid[1]],
+                kernel.threads_per_block,
+                kernel.smem_bytes,
+                &params,
+                vec![bf16_bytes(&a), bf16_bytes(&b_stored), vec![0u8; m * n * 4]],
+            );
+            let out = read_f32s(&res.buffers[2]);
+            for r in 0..m {
+                for c in 0..n {
+                    let want: f64 = (0..k).map(|i| f64::from(a[r * k + i]) * f64::from(b[i * n + c])).sum();
+                    let got = f64::from(out[r * n + c]);
+                    assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "{b_kn} ({r}, {c}): {got} != {want}");
+                }
+            }
+        }
+    }
+
+    /// An H100's persistent tiles both consumer warpgroups multiply share B down M in clusters of two where more than one
+    /// tile lies down M; a tile alone down M, a ping-pong one, a gated pair's and a launch a tile a CTA load their own.
+    #[test]
+    fn a_persistent_hopper_tile_shares_b_down_m_in_a_cluster() {
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let wide = GemmPlanRequest {
+            m: 4160,
+            n: 24576,
+            k: 4096,
+            persistent: true,
+            requested_tile_m: 128,
+            requested_tile_n: 256,
+            requested_tile_k: 64,
+            ..base_stage4_req()
+        };
+        let cluster = |req: GemmPlanRequest| {
+            derive_gemm_plan_for_layout(req, h100, (true, 1), GemmReads::NONE).map(|(plan, _)| plan.cluster_ctas).unwrap()
+        };
+        assert_eq!(cluster(wide), 2);
+        assert_eq!(cluster(GemmPlanRequest { m: 64, ..wide }), 1);
+        assert_eq!(cluster(GemmPlanRequest { requested_tile_m: 0, ..wide }), 1);
+        assert_eq!(cluster(GemmPlanRequest { epilogue: GemmEpilogue::SwigluPacked, ..wide }), 1);
+        assert_eq!(cluster(GemmPlanRequest { persistent: false, ..wide }), 1);
+    }
+
+    #[test]
     fn a_hopper_tile_of_128_rows_asked_for_is_one_tile_both_warpgroups_multiply_behavioral_ptx_eval() {
         // Row 19609: a persistent dense product on Hopper asked for 128-row tiles (as CM02 asks for each candidate)
         // multiplies each with both consumer warpgroups at once, its columns of B read once for both, not as two
