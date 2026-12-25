@@ -550,8 +550,8 @@ impl Part {
             Part::Entering | Part::RatesBar => celled(&[rows, spans]),
             Part::SkipBar | Part::BiasBar => shaped(BufferDType::F32, &[rows, spans, channels]),
             Part::Starts => shaped(BufferDType::S32, &[rows, tokens]),
-            Part::Given | Part::GivenBar => celled(&[rows, DimConstraint::Fixed(given)]),
-            Part::Held | Part::HeldBar => celled(&[rows, DimConstraint::Fixed(spec.held())]),
+            Part::Given | Part::GivenBar => celled(&[rows, DimConstraint::Fixed(given.into())]),
+            Part::Held | Part::HeldBar => celled(&[rows, DimConstraint::Fixed(spec.held().into())]),
             Part::Forks => shaped(BufferDType::S32, &[rows, tokens, DimConstraint::Fixed(2)]),
         }
     }
