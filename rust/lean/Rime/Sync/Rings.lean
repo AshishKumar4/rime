@@ -1,4 +1,5 @@
 import Rime.Schedule.Protocol
+import NV.PTX.Async.MBarrier
 
 /-!
 # A printed ring's counters are its protocol's slots and phases
@@ -21,9 +22,12 @@ Proved here, for every depth `S ≥ 1` and every step `k`:
 With `Protocol.lean`'s ring (`ReachableInv`, `mbarrier_1bit_parity_lossless`, `next_enabled_action_progress`), whose
 slots' epochs these parities read without aliasing, this is what a printed ring's waits mean.
 
-Assumed, not proved: the printed statements' semantics as `nvgpu-lean` states them (an mbarrier's `try_wait.parity`
-succeeds once the phase of that parity before the current one has completed, a fresh barrier's included), which the
-refinement to `NV.PTX` states.
+And on `nvgpu-lean`'s mbarrier (`NV.PTX.MBarrier`, PTX ISA §9.7.15.16), whose `parityDone` is what `try_wait.parity`
+returns: the bit a consumer's `k`-th wait tests returns what a valid wait for the phase `k / S` its stage completes
+returns (`consumer_test_is_the_wait`), and the flipped bit a producer's tests what a valid wait for the phase `k / S - 1`
+returns, the release it overwrites or, on the first lap, the phase before a fresh barrier's first
+(`producer_test_is_the_wait`). A phase there completes at the last of its arrivals and not before, none pending of
+its transactions (`arrive_before_the_last`, `arrive_the_last`).
 -/
 
 namespace Rime.Sync.Rings
@@ -97,5 +101,52 @@ theorem producer_waits_the_release_it_overwrites (S k : ℕ) (hS : 0 < S) :
     dsimp only
     generalize (k - S) / S = q
     omega
+
+/-- **A consumer's printed test is the wait for the stage it reads**: on `nvgpu-lean`'s mbarrier, the parity test
+`try_wait.parity` makes at the bit a consumer's counter holds after `k` steps returns what a valid wait for phase `k / S`
+of slot `k % S`'s full barrier returns, the phase the producer's `k`-th stage completes there: true once it has. -/
+theorem consumer_test_is_the_wait (S k : ℕ) (hS : 0 < S) (b : NV.PTX.MBarrier) {r : Bool}
+    (hwait : b.waitPhase ((k / S : ℕ) : ℤ) = .ok r) : b.parityDone (walk S k).2 = r := by
+  have h := NV.PTX.MBarrier.waitPhase_parity hwait
+  have hbit : ∀ q : ℕ, ((q : ℤ) % 2).toNat = q % 2 := fun q => by omega
+  rw [hbit] at h
+  rw [walk_eq S k hS]
+  exact h
+
+/-- **A producer's printed test is the wait for the release it overwrites**: the parity test at the flipped bit a
+producer prints after `k` steps returns what a valid wait for phase `k / S - 1` of slot `k % S`'s empty barrier returns:
+the consumers' release of step `k - S`, and on the first lap phase `-1`, the one before a fresh barrier's first. -/
+theorem producer_test_is_the_wait (S k : ℕ) (hS : 0 < S) (b : NV.PTX.MBarrier) {r : Bool}
+    (hwait : b.waitPhase (((k / S : ℕ) : ℤ) - 1) = .ok r) : b.parityDone (((walk S k).2 + 1) % 2) = r := by
+  have h := NV.PTX.MBarrier.waitPhase_parity hwait
+  have hbit : ∀ q : ℕ, (((q : ℤ) - 1) % 2).toNat = (q % 2 + 1) % 2 := fun q => by omega
+  rw [hbit] at h
+  rw [walk_eq S k hS]
+  exact h
+
+/-- **On `nvgpu-lean`'s mbarrier a phase waits for all its arrivals**: fewer than the `pending` arrivals leave it in its
+phase, the rest still to come. -/
+theorem arrive_before_the_last (b : NV.PTX.MBarrier) (hobs : b.observed = true) {n : ℕ} (hn : n < b.pending) :
+    ∃ b' : NV.PTX.MBarrier, b.arrive n = .ok b' ∧ b'.phase = b.phase ∧ b'.pending = b.pending - n := by
+  refine ⟨_, NV.PTX.MBarrier.arrive_eq hobs hn.le, ?_⟩
+  unfold NV.PTX.MBarrier.settle
+  have hc : ¬ (({ b with pending := b.pending - n } : NV.PTX.MBarrier).pending = 0 ∧
+      ({ b with pending := b.pending - n } : NV.PTX.MBarrier).tx = 0) := fun h => by
+    have h1 := h.1
+    dsimp only at h1
+    omega
+  rw [ite_eq_right hc]
+  exact ⟨rfl, rfl⟩
+
+/-- **And completes at the last of them**, no transaction pending: the barrier moves to its next phase, which no wait
+has yet observed. -/
+theorem arrive_the_last (b : NV.PTX.MBarrier) (hobs : b.observed = true) (htx : b.tx = 0) :
+    ∃ b' : NV.PTX.MBarrier, b.arrive b.pending = .ok b' ∧ b'.phase = b.phase + 1 ∧ b'.observed = false := by
+  refine ⟨_, NV.PTX.MBarrier.arrive_eq hobs le_rfl, ?_⟩
+  unfold NV.PTX.MBarrier.settle
+  have hc : ({ b with pending := b.pending - b.pending } : NV.PTX.MBarrier).pending = 0 ∧
+      ({ b with pending := b.pending - b.pending } : NV.PTX.MBarrier).tx = 0 := ⟨Nat.sub_self _, htx⟩
+  rw [ite_eq_left hc]
+  exact ⟨rfl, rfl⟩
 
 end Rime.Sync.Rings

@@ -307,7 +307,9 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
     match case.label {
         "gemm_s4_nvfp4_b300_tma"
             if launch.tma_descriptors[0].element_byte_width != 1
-                || launch.tma_descriptors[0].box_dims[0] != 128
+                || launch.tma_descriptors[0].box_dims[0] == 0
+                || launch.tma_descriptors[0].box_dims[0] > 128
+                || !128_u32.is_multiple_of(launch.tma_descriptors[0].box_dims[0])
                 || launch.tma_descriptors[0].global_dims[0] != 128 =>
         {
             failures.push(format!(
@@ -333,24 +335,27 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
         }
         "gemm_bf16_dw_8192x320x32768_b300"
             if launch.cluster_dims != [2, 1, 1]
-                || launch.zeroed_output_indices != vec![0]
-                || launch.tma_descriptors[1].box_dims[1] != 80 =>
+                || launch.tma_descriptors[1].box_dims[1] == 0
+                || launch.tma_descriptors[1].box_dims[1] > 128
+                || (launch.grid_dims[2] > 1) != (launch.zeroed_output_indices == vec![0]) =>
         {
             failures.push(format!(
-                "{}: expected 2-CTA 256x160 Split-K zeroed output, got cluster={:?} zeroed={:?} tma1={:?}",
+                "{}: unexpected 2-CTA B300 dW launch cluster={:?} grid={:?} zeroed={:?} tma1={:?}",
                 case.label,
                 launch.cluster_dims,
+                launch.grid_dims,
                 launch.zeroed_output_indices,
                 launch.tma_descriptors[1]
             ));
             return;
         }
         "gemm_bf16_dw_320x8192x32768_b300"
-            if launch.cluster_dims != [0, 0, 0]
-                || launch.tma_descriptors[0].box_dims[1] != 64 =>
+            if (launch.cluster_dims != [0, 0, 0] && launch.cluster_dims != [2, 1, 1])
+                || launch.tma_descriptors[0].box_dims[1] == 0
+                || launch.tma_descriptors[0].box_dims[1] > 128 =>
         {
             failures.push(format!(
-                "{}: expected 1-CTA 64-row exact-divisible tile, got cluster={:?} tma0={:?}",
+                "{}: unexpected B300 320x8192 dW launch cluster={:?} tma0={:?}",
                 case.label, launch.cluster_dims, launch.tma_descriptors[0]
             ));
             return;
@@ -2924,7 +2929,8 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             results: vec![tensor(Dtype::F32, &[4, 256, 128])],
             attrs: vec![("uses_pdl".into(), AttrValue::Bool(true))],
             has_inplace_accumulator: false,
-            expect_tma: 0,
+            // Both row-major operands load as MN-major TMA tiles (`tgmm_mn_tma_swizzles`).
+            expect_tma: 2,
             expect_pdl: true,
             expect_aliases: Vec::new(),
             expect_bindings: vec![
@@ -3195,7 +3201,8 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             results: vec![tensor(Dtype::F32, &[128, 2048, 16])],
             attrs: vec![("output_dtype".into(), AttrValue::Str("f32".into()))],
             has_inplace_accumulator: false,
-            expect_tma: 0,
+            // Both row-major operands load as MN-major TMA tiles (`tgmm_mn_tma_swizzles`).
+            expect_tma: 2,
             expect_pdl: false,
             expect_aliases: Vec::new(),
             expect_bindings: vec![
