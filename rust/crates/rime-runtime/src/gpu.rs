@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use cuda_core::bytemuck::NoUninit;
 use cuda_core::{
-    Context, DeviceAllocation, ForeignOwner, IntoResult, MemPool, RawDeviceBuffer,
+    Context, DeviceAllocation, DriverError, ForeignOwner, IntoResult, MemPool, RawDeviceBuffer,
     malloc_from_pool_async, sys,
 };
 use rime_ptx::codegen::tma::BufferDType;
@@ -25,6 +26,7 @@ use crate::{Communicator, CommunicatorId, Graph, RuntimeError, Step, Stream, Ten
 pub struct Gpu {
     context: Arc<Context>,
     pool: Arc<Owned<Arc<MemPool>>>,
+    kept: Arc<Kept>,
     retirement: Retirement,
     network: Arc<Network>,
     /// The workspace its graphs share, where whoever runs them runs them one at a time: see
@@ -59,9 +61,11 @@ impl Gpu {
         pool.set_release_threshold(u64::MAX)?;
         let retirement = Retirement::start().map_err(RuntimeError::Thread)?;
         let network = Arc::default();
+        let kept = Arc::new(Kept::new(RawStream::new(context.new_stream()?, retirement.clone())));
         Ok(Self {
             context,
             pool,
+            kept,
             retirement,
             network,
             workspace: Arc::default(),
@@ -74,7 +78,8 @@ impl Gpu {
     pub fn share_workspace(&self) -> Result<(), RuntimeError> {
         let mut shared = self.workspace.lock().unwrap_or_else(PoisonError::into_inner);
         if shared.is_none() {
-            *shared = Some(Arc::new(Workspace::new(&self.context, self.total_memory()?, Arc::clone(&self.pool))?));
+            let pool = (Arc::clone(&self.pool), Arc::clone(&self.kept));
+            *shared = Some(Arc::new(Workspace::new(&self.context, self.total_memory()?, pool)?));
         }
         Ok(())
     }
@@ -134,7 +139,7 @@ impl Gpu {
     ///   stream on every thread, so not `CU_STREAM_PER_THREAD`.
     /// - While a call here uses it, nothing else may put work on it.
     /// - It must not record a graph until `owner` is released. Memory allocated on the stream is
-    ///   freed on it, from another thread, some time after its last use.
+    ///   kept for any stream's tensors after its last use, and freed on a stream of the device's own.
     pub unsafe fn borrow_stream(
         &self,
         stream: *mut c_void,
@@ -261,7 +266,8 @@ impl Gpu {
         Ok(tensor)
     }
 
-    /// What the pool of [`zeros`](Self::zeros) holds of the device's memory.
+    /// What the pool of [`zeros`](Self::zeros) holds of the device's memory: what tensors let go of and are kept for
+    /// the next of their size to have is not theirs.
     pub fn pool_held(&self) -> Result<PoolHeld, RuntimeError> {
         self.context.bind_to_thread()?;
         let attribute = |attribute| -> Result<u64, RuntimeError> {
@@ -270,8 +276,9 @@ impl Gpu {
             unsafe { sys::cuMemPoolGetAttribute(self.pool.cu_pool(), attribute, (&raw mut value).cast()) }.result()?;
             Ok(value)
         };
+        let used = attribute(sys::CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_USED_MEM_CURRENT)?;
         Ok(PoolHeld {
-            used: attribute(sys::CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_USED_MEM_CURRENT)?,
+            used: used.saturating_sub(self.kept.bytes() as u64),
             used_most: attribute(sys::CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_USED_MEM_HIGH)?,
             reserved: attribute(sys::CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT)?,
             reserved_most: attribute(sys::CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH)?,
@@ -322,22 +329,117 @@ impl Gpu {
         if stream.context() != &self.context {
             return Err(INVALID_CONTEXT.into());
         }
-        // SAFETY: `stream` and the pool are live and belong to the same context.
-        let address = unsafe { malloc_from_pool_async(bytes, &self.pool, stream) }?;
+        let address = match self.kept.take(bytes) {
+            Some(address) => address,
+            None => {
+                // SAFETY: `stream` and the pool are live and belong to the same context.
+                let asked = || unsafe { malloc_from_pool_async(bytes, &self.pool, stream) };
+                match asked() {
+                    // What is kept is the pool's to give: where it has no more, it has that back first.
+                    Err(DriverError(sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY)) if self.kept.free()? => asked(),
+                    asked => asked,
+                }?
+            }
+        };
         let memory = Arc::new(PoolMemory {
             address,
             bytes,
-            stream: stream.clone(),
+            context: self.context.clone(),
+            kept: Arc::clone(&self.kept),
         });
         Tensor::new(contract, RawDeviceBuffer::foreign(memory, bytes))
     }
 }
 
-/// Memory allocated on `stream`, and freed on it.
+/// Memory of the pool. Let go of, it is kept for the next tensor of its size, which a step's outputs are of as the step
+/// before's were, without the pool: CUDA's calls to allocate and free cost more than a launch.
 struct PoolMemory {
     address: sys::CUdeviceptr,
     bytes: usize,
+    context: Arc<Context>,
+    kept: Arc<Kept>,
+}
+
+/// The pool's memory that tensors let go of, by its size, for others to have. A tensor lets go of its memory once all
+/// the device's work with it is done, so any stream's work may have it next; and what it keeps goes back to the pool on
+/// a stream of its own, where it waits for nothing.
+pub(crate) struct Kept {
+    held: Mutex<Held>,
     stream: Arc<RawStream>,
+}
+
+#[derive(Default)]
+struct Held {
+    by_size: HashMap<usize, Vec<sys::CUdeviceptr>>,
+    bytes: usize,
+}
+
+impl std::fmt::Debug for Kept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Kept").field("bytes", &self.bytes()).finish_non_exhaustive()
+    }
+}
+
+impl Kept {
+    fn new(stream: Arc<RawStream>) -> Self {
+        Self { held: Mutex::default(), stream }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The bytes it keeps.
+    fn bytes(&self) -> usize {
+        self.lock().bytes
+    }
+
+    fn put(&self, bytes: usize, address: sys::CUdeviceptr) {
+        let mut held = self.lock();
+        held.by_size.entry(bytes).or_default().push(address);
+        held.bytes += bytes;
+    }
+
+    fn take(&self, bytes: usize) -> Option<sys::CUdeviceptr> {
+        let mut held = self.lock();
+        let address = held.by_size.get_mut(&bytes)?.pop()?;
+        held.bytes -= bytes;
+        Some(address)
+    }
+
+    /// Gives all it keeps back to the pool, after which the pool may give it to any stream, and says whether there was
+    /// any.
+    pub(crate) fn free(&self) -> Result<bool, DriverError> {
+        let all = std::mem::take(&mut *self.lock());
+        if all.bytes == 0 {
+            return Ok(false);
+        }
+        self.stream.context().bind_to_thread()?;
+        for address in all.by_size.into_values().flatten() {
+            // SAFETY: the stream is live, and the device is done with the memory.
+            unsafe { sys::cuMemFreeAsync(address, self.stream.cu_stream()) }.result()?;
+        }
+        Ok(true)
+    }
+
+    /// As [`free`](Self::free), and waits until the pool has it, for what the pool keeps to go back to the device.
+    pub(crate) fn free_now(&self) -> Result<(), DriverError> {
+        if self.free()? {
+            // SAFETY: the stream is live; it has nothing but the frees to wait for.
+            unsafe { sys::cuStreamSynchronize(self.stream.cu_stream()) }.result()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Kept {
+    /// Once no tensor has its memory: the device's thread that lets go of what was dropped frees it.
+    fn drop(&mut self) {
+        let all = std::mem::take(&mut self.lock().by_size);
+        for address in all.into_values().flatten() {
+            self.stream.retirement().take(Retired::Memory(address, self.stream.clone()));
+        }
+    }
 }
 
 // SAFETY: it owns `bytes` bytes at `address`, of the stream's context, until it is dropped.
@@ -349,7 +451,7 @@ unsafe impl DeviceAllocation for PoolMemory {
         self.bytes
     }
     fn context(&self) -> Arc<Context> {
-        self.stream.context().clone()
+        self.context.clone()
     }
 }
 
@@ -448,8 +550,6 @@ impl Drop for PinnedMemory {
 
 impl Drop for PoolMemory {
     fn drop(&mut self) {
-        self.stream
-            .retirement()
-            .take(Retired::Memory(self.address, self.stream.clone()));
+        self.kept.put(self.bytes, self.address);
     }
 }

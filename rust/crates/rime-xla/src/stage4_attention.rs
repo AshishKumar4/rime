@@ -521,6 +521,40 @@ fn build_attention_plan(
     let plan = match req.composite_name.as_str() {
         COMPOSITE_ATTENTION_DECODE_SPLIT_KV | COMPOSITE_ATTENTION_DECODE_DIRECT => {
             let is_direct = req.composite_name == COMPOSITE_ATTENTION_DECODE_DIRECT;
+            let mask = match parse_attention_mask_attr(&mut attrs, &req.composite_name)? {
+                Ok(m) => m,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            let (softcap, scale_log2e_bits, softcap_val_bits) =
+                parse_attention_scale_softcap_attrs(&mut attrs, &req.composite_name)?;
+            let page_size = attrs.take_u32("page_size", 0)?;
+            let kv_head_major_pages = attrs.take_bool("kv_head_major_pages", false)?;
+            if kv_head_major_pages && page_size == 0 {
+                return Ok(Err("kv_head_major_pages requires page_size > 0".into()));
+            }
+            let has_sinks = attrs.take_bool("has_sinks", false)?;
+            let requested_block_kv = attrs.take_u32("requested_block_kv", 0)?;
+            let requested_splits = if is_direct {
+                1
+            } else {
+                attrs.take_u32("requested_splits", 0)?
+            };
+            let explicit_seq_kv = if is_direct {
+                0
+            } else {
+                attrs.take_u32("seq_kv", 0)?
+            };
+            // The vector kernels read Q, K, V and kv_lens by place, and the forward the rest (`decodes_on_forward`): a call
+            // whose values are its keys' or that states spans, or any other surface, is declined before its operands are read.
+            if attrs.take_bool("spans", false)? {
+                return Ok(Err(format!("{}: the vector decode kernels take no spans", req.composite_name)));
+            }
+            if let Some(values) = attrs.take_str("values")?.filter(|values| *values != "value") {
+                return Ok(Err(format!("{}: the vector decode kernels read values of their own, not {values:?}", req.composite_name)));
+            }
+            if let Err(reason) = attrs.ensure_empty() {
+                return Ok(Err(reason));
+            }
             if req.operands.len() < 4 || (!results_optional && req.results.len() != 2) {
                 return Err(XlaError::InvalidContract {
                     composite: req.composite_name.clone(),
@@ -549,32 +583,6 @@ fn build_attention_plan(
                     req.operands[0].dtype
                 )));
             };
-            let mask = match parse_attention_mask_attr(&mut attrs, &req.composite_name)? {
-                Ok(m) => m,
-                Err(reason) => return Ok(Err(reason)),
-            };
-            let (softcap, scale_log2e_bits, softcap_val_bits) =
-                parse_attention_scale_softcap_attrs(&mut attrs, &req.composite_name)?;
-            let page_size = attrs.take_u32("page_size", 0)?;
-            let kv_head_major_pages = attrs.take_bool("kv_head_major_pages", false)?;
-            if kv_head_major_pages && page_size == 0 {
-                return Ok(Err("kv_head_major_pages requires page_size > 0".into()));
-            }
-            let has_sinks = attrs.take_bool("has_sinks", false)?;
-            let requested_block_kv = attrs.take_u32("requested_block_kv", 0)?;
-            let requested_splits = if is_direct {
-                1
-            } else {
-                attrs.take_u32("requested_splits", 0)?
-            };
-            let explicit_seq_kv = if is_direct {
-                0
-            } else {
-                attrs.take_u32("seq_kv", 0)?
-            };
-            if let Err(reason) = attrs.ensure_empty() {
-                return Ok(Err(reason));
-            }
 
             let seq_kv_raw = if explicit_seq_kv > 0 {
                 u64::from(explicit_seq_kv)
@@ -1344,6 +1352,77 @@ mod tests {
         assert!(emit_flash_decode_split_kv_ptx_with_facts(bad_spec, b300_facts).is_err());
     }
 
+    /// A decode the vector kernels take, of fp32 heads 640 wide whose packed queries leave no tile of keys room in 99 KiB
+    /// (sm_86): as given it is planned there; with spans or with values in its keys, operands the vector kernels do not
+    /// read by place, it is declined with the reason, not refused as malformed.
+    #[test]
+    fn a_vector_decode_declines_spans_and_values_in_its_keys() {
+        let request = |operands: Vec<TensorDesc>, surface: Vec<(String, AttrValue)>| RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
+            composite_version: 1,
+            target: target(8, 6, false, 101_376, 72),
+            operands,
+            results: vec![tensor(Dtype::F32, &[1, 1, 8, 512], false), tensor(Dtype::F32, &[1, 8, 1], false)],
+            attrs: [vec![("mask".into(), AttrValue::Str("causal".into())), ("scale".into(), AttrValue::F64(0.0395))], surface].concat(),
+            has_inplace_accumulator: false,
+        };
+        let (q, k, v, lens) = (
+            tensor(Dtype::F32, &[1, 1, 8, 640], false),
+            tensor(Dtype::F32, &[1, 1024, 1, 640], false),
+            tensor(Dtype::F32, &[1, 1024, 1, 512], false),
+            tensor(Dtype::S32, &[1], false),
+        );
+        let given = request(vec![q.clone(), k.clone(), v.clone(), lens.clone()], Vec::new());
+        match plan_region(&given) {
+            Ok(PlanOutcome::Accepted(plan)) => assert!(Stage4AttentionPlan::decode(&plan.backend_config).is_ok(), "on the vector kernels"),
+            other => panic!("{other:?}"),
+        }
+        let span = tensor(Dtype::S32, &[1, 1], false);
+        let spans = request(vec![q.clone(), k.clone(), v, span.clone(), span, lens.clone()], vec![("spans".into(), AttrValue::Bool(true))]);
+        let in_key = request(vec![q, k, lens], vec![("values".into(), AttrValue::Str("key".into()))]);
+        for (what, call) in [("spans", spans), ("values in the keys", in_key)] {
+            match plan_region(&call) {
+                Ok(PlanOutcome::Declined(reason)) => assert!(!reason.is_empty(), "{what}"),
+                other => panic!("{what}: {other:?}"),
+            }
+        }
+    }
+
+    /// An fp32 decode with spans runs on the forward, its products TF32 on `mma.sync` (the family `products_family` gives
+    /// Hopper and Blackwell), on Ampere, Hopper and Blackwell.
+    #[test]
+    fn an_fp32_decode_runs_on_the_forward() {
+        for (major, minor, accelerated) in [(8, 0, false), (9, 0, true), (10, 0, true)] {
+            let span = tensor(Dtype::S32, &[2, 4], false);
+            let call = RegionPlanRequest {
+                composite_name: COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
+                composite_version: 1,
+                target: target(major, minor, accelerated, 232_448, 132),
+                operands: vec![
+                    tensor(Dtype::F32, &[2, 4, 2, 64], false),
+                    tensor(Dtype::F32, &[2, 64, 2, 64], false),
+                    tensor(Dtype::F32, &[2, 64, 2, 64], false),
+                    span.clone(),
+                    span,
+                    tensor(Dtype::S32, &[2], false),
+                ],
+                results: vec![tensor(Dtype::F32, &[2, 4, 2, 64], false), tensor(Dtype::F32, &[2, 2, 4], false)],
+                attrs: vec![
+                    ("mask".into(), AttrValue::Str("causal".into())),
+                    ("scale".into(), AttrValue::F64(0.125)),
+                    ("spans".into(), AttrValue::Bool(true)),
+                ],
+                has_inplace_accumulator: false,
+            };
+            match plan_region(&call) {
+                Ok(PlanOutcome::Accepted(plan)) => {
+                    assert!(Stage4AttentionPlan::decode(&plan.backend_config).is_err(), "sm_{major}{minor} on the forward");
+                }
+                other => panic!("sm_{major}{minor}: {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn stage4_decode_direct_tensor_core_paged_and_wire_field_validation() {
         let b300 = target(10, 3, true, 232_448, 148);
@@ -1450,14 +1529,19 @@ mod tests {
             bad.attrs.push((attr.into(), AttrValue::I64(value)));
             assert!(matches!(plan_region(&bad).unwrap(), PlanOutcome::Declined(_)), "{attr} on a direct decode");
         }
+        // fp32 decodes run on the forward where a tile fits (TF32 on `mma.sync`): heads 640 wide in 99 KiB (sm_86) leave
+        // the vector kernels theirs.
         let f32_req = RegionPlanRequest {
+            target: target(8, 6, false, 101_376, 72),
             operands: vec![
-                tensor(Dtype::F32, &[2, 1, 16, 128], false),
-                tensor(Dtype::F32, &[2, 1024, 2, 128], false),
-                tensor(Dtype::F32, &[2, 1024, 2, 128], false),
+                tensor(Dtype::F32, &[2, 1, 16, 640], false),
+                tensor(Dtype::F32, &[2, 1024, 2, 640], false),
+                tensor(Dtype::F32, &[2, 1024, 2, 512], false),
                 tensor(Dtype::S32, &[2], false),
             ],
-            results: vec![tensor(Dtype::F32, &[2, 1, 16, 128], false), tensor(Dtype::F32, &[2, 16, 1], false)],
+            results: vec![tensor(Dtype::F32, &[2, 1, 16, 512], false), tensor(Dtype::F32, &[2, 16, 1], false)],
+            // sm_86 has no programmatic dependent launch.
+            attrs: direct_req.attrs.iter().filter(|(key, _)| key != "uses_pdl").cloned().collect(),
             ..direct_req
         };
         let PlanOutcome::Accepted(vec_plan) = plan_region(&f32_req).unwrap() else {
@@ -1577,20 +1661,20 @@ mod tests {
         }
 
         // 5. Head-major paged decode `[Hkv, num_pages, page_size, D]` round-trip & contiguous rejection, on the vector
-        // kernel an f32 decode keeps.
+        // kernel an f32 decode keeps where no forward tile fits (heads 640 wide in sm_86's 99 KiB).
         let hm_req = RegionPlanRequest {
             composite_name: COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
             composite_version: 1,
-            target: b300,
+            target: target(8, 6, false, 101_376, 72),
             operands: vec![
-                tensor(Dtype::F32, &[2, 1, 16, 128], false),
-                tensor(Dtype::F32, &[2, 32, 16, 128], false),
-                tensor(Dtype::F32, &[2, 32, 16, 128], false),
+                tensor(Dtype::F32, &[2, 1, 16, 640], false),
+                tensor(Dtype::F32, &[2, 32, 16, 640], false),
+                tensor(Dtype::F32, &[2, 32, 16, 512], false),
                 tensor(Dtype::S32, &[2], false),
                 tensor(Dtype::S32, &[2, 16], false),
             ],
             results: vec![
-                tensor(Dtype::F32, &[2, 1, 16, 128], false),
+                tensor(Dtype::F32, &[2, 1, 16, 512], false),
                 tensor(Dtype::F32, &[2, 16, 1], false),
             ],
             attrs: vec![

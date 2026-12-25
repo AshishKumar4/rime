@@ -38,10 +38,12 @@ pub mod kernel;
 mod number;
 pub mod options;
 mod partition;
+pub mod plan;
 pub mod program;
 mod read;
 mod serial;
 mod simplify;
+mod spaces;
 pub mod sharding;
 
 pub use abi::{Api, Plugin, Value, api, layout};

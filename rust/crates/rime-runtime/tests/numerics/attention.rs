@@ -5,6 +5,7 @@ use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, GRADIENTS_MADE, AttentionScheduleKind,
     AttentionSurface, Bias, Carried, DecodeMergeSpec, checked_tile_cols, Dropout, FlashDecodeSpec, CodeKind, CodeScales, Codes, Gate, GateAct, KeyCache, KeySpans, Pages,
     QsaAttentionSpec, QueryPrologue, Rope, RopePullback, Rounds, Sinks, derive_attention_plan, emit_attention_ptx, emit_decode_merge_ptx,
+    products_family,
     emit_flash_decode_direct_ptx,
     emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx, emit_qsa_attention_fwd_ptx,
 };
@@ -103,13 +104,13 @@ fn gradients(weights: &[f64], [q, k, v, cotangent]: [&[f64]; 4]) -> (Vec<f64>, [
     (along, gradients)
 }
 
-/// The operand types a target's attention takes: BF16 everywhere, and fp32 as TF32 with `mma.sync`; `wgmma` transposes
-/// only 16-bit operands, and `tcgen05` TF32 only swizzled 128 bytes in pieces of 32.
-fn dtypes(target_sm: TargetSm) -> &'static [MmaDType] {
-    match NvidiaTargetFacts::for_sm(target_sm).unwrap().family {
-        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => &[MmaDType::Bf16, MmaDType::Tf32],
-        NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem => &[MmaDType::Bf16],
-    }
+/// The operand types attention takes: BF16, and fp32 as TF32, which every target multiplies with `mma.sync`
+/// (`products_family`).
+const DTYPES: [MmaDType; 2] = [MmaDType::Bf16, MmaDType::Tf32];
+
+/// The family whose products attention in `dtype` issues on `target_sm`.
+fn family(target_sm: TargetSm, dtype: MmaDType) -> NvidiaIsaFamily {
+    products_family(NvidiaTargetFacts::for_sm(target_sm).unwrap().family, dtype)
 }
 
 /// `values` as operands of `dtype`: BF16 (`upload`), or the fp32 a `tf32` call reads, the same values, which TF32 holds
@@ -127,7 +128,6 @@ fn attention(
     mask: AttentionMask,
     [block_q, block_kv, cluster_ctas, stages]: [u32; 4],
 ) -> GeneratedKernel {
-    let family = NvidiaTargetFacts::for_sm(target_sm).unwrap().family;
     emit_attention_ptx(&AttentionCodegenSpec {
         symbol: "attention".into(),
         target_sm,
@@ -145,7 +145,7 @@ fn attention(
         mask,
         softcap: false,
         gqa_ratio: 1,
-        swizzle: derive_gemm_swizzle(family, dtype, HEAD_DIM as u32),
+        swizzle: derive_gemm_swizzle(family(target_sm, dtype), dtype, HEAD_DIM as u32),
         surface: AttentionSurface { highest, ..AttentionSurface::default() },
         kv_splits: 1,
         packed_heads: 1,
@@ -161,11 +161,11 @@ fn attention(
 fn attention_does_not_depend_on_its_tiles() {
     let (gpu, mut stream, target) = device();
     let (q, k, v) = (rows(QUERIES, 1), rows(KEYS, 2), rows(KEYS, 5));
-    for &dtype in dtypes(target) {
+    for dtype in DTYPES {
         let operands = [(QUERIES, &q), (KEYS, &k), (KEYS, &v)]
             .map(|(rows, values)| upload_as(&gpu, &mut stream, &sizes(&[HEADS, rows, HEAD_DIM]), values, dtype));
-        let tiles: &[[u32; 4]] = match target {
-            TargetSm::Sm100a | TargetSm::Sm103a => &[
+        let tiles: &[[u32; 4]] = match family(target, dtype) {
+            NvidiaIsaFamily::BlackwellTcgen05Tmem => &[
                 [128, 128, 1, 2],
                 [256, 128, 2, 2],
                 [128, 256, 1, 2],
@@ -177,8 +177,8 @@ fn attention_does_not_depend_on_its_tiles() {
                 [256, 64, 1, 3],
                 [256, 64, 1, 4],
             ],
-            TargetSm::Sm90a => &[[64, 128, 1, 2], [128, 128, 1, 2], [128, 64, 1, 2], [128, 64, 1, 3]],
-            _ => &[[64, 128, 1, 2]],
+            NvidiaIsaFamily::HopperWgmmaTma => &[[64, 128, 1, 2], [128, 128, 1, 2], [128, 64, 1, 2], [128, 64, 1, 3]],
+            NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => &[[64, 128, 1, 2]],
         };
         let dims = sizes(&[HEADS, QUERIES, HEAD_DIM]);
         let windows = [40, 1].map(|window_size| AttentionMask::SlidingWindow { window_size });
@@ -208,14 +208,16 @@ fn attention_does_not_depend_on_its_tiles() {
 fn attention_goes_back_to_the_gradients_of_its_operands() {
     let (gpu, mut stream, target) = device();
     let all = [(QUERIES, 1), (KEYS, 2), (KEYS, 5), (QUERIES, 7)].map(|(count, seed)| (count, rows(count, seed)));
-    for &dtype in dtypes(target) {
+    for dtype in DTYPES {
         let operands = (all.each_ref())
             .map(|(count, values)| upload_as(&gpu, &mut stream, &sizes(&[HEADS, *count, HEAD_DIM]), values, dtype));
         let [q, k, v, cotangent] = all.each_ref().map(|(_, values)| wide(values));
-        // With `mma.sync`, a square of 32 rows too, its four warps in two column groups.
-        let tiles: &[[u32; 4]] = match target {
-            TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm90a => &[[64, 64, 1, 2]],
-            _ => &[[64, 64, 1, 2], [32, 32, 1, 2]],
+        // With `mma.sync`, a square of 32 rows too, its four warps in two column groups; TF32's heads of 64 columns are
+        // wide (`wide_heads`), which only 32 rows take, in four.
+        let tiles: &[[u32; 4]] = match (family(target, dtype), dtype) {
+            (NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma, _) => &[[64, 64, 1, 2]],
+            (_, MmaDType::Tf32) => &[[32, 32, 1, 2]],
+            (NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma, _) => &[[64, 64, 1, 2], [32, 32, 1, 2]],
         };
         for (mask, tile) in [AttentionMask::Full, AttentionMask::Causal].into_iter().flat_map(|mask| tiles.iter().map(move |tile| (mask, *tile))) {
             let sees = |query: usize, key: usize| mask == AttentionMask::Full || key <= query;
@@ -242,7 +244,7 @@ fn attention_goes_back_to_the_gradients_of_its_operands() {
 
 /// fp32 queries, keys and values off TF32's grid at the highest precision (`AttentionSurface::highest`): three TF32
 /// products of each operand's parts keep fp32's accuracy, where one TF32 product keeps its operands' 10 bits. Forward and
-/// backward, on the targets whose `mma.sync` multiplies TF32.
+/// backward, on every target, whose `mma.sync` multiplies TF32.
 #[test]
 fn attention_multiplies_fp32_at_the_highest_precision() {
     let (gpu, mut stream, target) = device();
@@ -251,34 +253,64 @@ fn attention_multiplies_fp32_at_the_highest_precision() {
         rows(count, seed).iter().enumerate().map(|(i, x)| x + ((i * 7919 + seed) % 1013) as f32 * 9.765_625e-5).collect()
     };
     let all = [(QUERIES, 1), (KEYS, 2), (KEYS, 5), (QUERIES, 7)].map(|(count, seed)| (count, fine(count, seed)));
-    for &dtype in dtypes(target).iter().filter(|&&dtype| dtype == MmaDType::Tf32) {
-        let operands = (all.each_ref())
-            .map(|(count, values)| upload_as(&gpu, &mut stream, &sizes(&[HEADS, *count, HEAD_DIM]), values, dtype));
-        let [q, k, v, cotangent] = all.each_ref().map(|(_, values)| wide(values));
-        let (weights, sums) = weights(&q, &k, |_, _| true);
-        let dims = sizes(&[HEADS, QUERIES, HEAD_DIM]);
-        let forward = load(&gpu, &attention(target, (AttentionDirection::Forward, dtype, true), AttentionMask::Full, [64, 128, 1, 2]));
-        let output = gpu.zeros(&mut stream, BufferDType::F32, &dims).unwrap();
-        let [lse, tail] = [(); 2].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &dims[..2]).unwrap());
-        let launch = forward.launch(&[&operands[0], &operands[1], &operands[2]], &[&output, &lse, &tail], &[scale_log2e()]);
-        stream.run(launch.unwrap()).unwrap();
-        assert_near("highest output", &values(&mut stream, &output), &product(&weights, &v, KEYS, HEAD_DIM), 2e-5);
+    let dtype = MmaDType::Tf32;
+    let operands = (all.each_ref())
+        .map(|(count, values)| upload_as(&gpu, &mut stream, &sizes(&[HEADS, *count, HEAD_DIM]), values, dtype));
+    let [q, k, v, cotangent] = all.each_ref().map(|(_, values)| wide(values));
+    let (weights, sums) = weights(&q, &k, |_, _| true);
+    let dims = sizes(&[HEADS, QUERIES, HEAD_DIM]);
+    let forward = load(&gpu, &attention(target, (AttentionDirection::Forward, dtype, true), AttentionMask::Full, [64, 128, 1, 2]));
+    let output = gpu.zeros(&mut stream, BufferDType::F32, &dims).unwrap();
+    let [lse, tail] = [(); 2].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &dims[..2]).unwrap());
+    let launch = forward.launch(&[&operands[0], &operands[1], &operands[2]], &[&output, &lse, &tail], &[scale_log2e()]);
+    stream.run(launch.unwrap()).unwrap();
+    assert_near("highest output", &values(&mut stream, &output), &product(&weights, &v, KEYS, HEAD_DIM), 2e-5);
 
-        let (along, expected) = gradients(&weights, [&q, &k, &v, &cotangent]);
-        let backward = load(&gpu, &attention(target, (AttentionDirection::BackwardDkvDq, dtype, true), AttentionMask::Full, [64, 64, 1, 2]));
-        let tail = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[HEADS, QUERIES]), &tail_of(&sums)).unwrap();
-        let [sums, along] = [sums, along].map(|values| {
-            let values: Vec<f32> = values.iter().map(|x| *x as f32).collect();
-            gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[HEADS, QUERIES]), &values).unwrap()
-        });
-        let [dq, dk, dv] = [QUERIES, KEYS, KEYS]
-            .map(|rows| gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[HEADS, rows, HEAD_DIM])).unwrap());
-        let [q, k, v, cotangent] = &operands;
-        let args = [q, k, v, cotangent, &sums, &tail, &along, &dq];
-        stream.run(backward.launch(&args, &[&dq, &dk, &dv], &[scale_log2e()]).unwrap()).unwrap();
-        for ((name, got), want) in [("dq", &dq), ("dk", &dk), ("dv", &dv)].into_iter().zip(&expected) {
-            assert_near(&format!("highest {name}"), &values(&mut stream, got), want, 1e-4);
-        }
+    let (along, expected) = gradients(&weights, [&q, &k, &v, &cotangent]);
+    let backward = load(&gpu, &attention(target, (AttentionDirection::BackwardDkvDq, dtype, true), AttentionMask::Full, [32, 32, 1, 2]));
+    let tail = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[HEADS, QUERIES]), &tail_of(&sums)).unwrap();
+    let [sums, along] = [sums, along].map(|values| {
+        let values: Vec<f32> = values.iter().map(|x| *x as f32).collect();
+        gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[HEADS, QUERIES]), &values).unwrap()
+    });
+    let [dq, dk, dv] = [QUERIES, KEYS, KEYS]
+        .map(|rows| gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[HEADS, rows, HEAD_DIM])).unwrap());
+    let [q, k, v, cotangent] = &operands;
+    let args = [q, k, v, cotangent, &sums, &tail, &along, &dq];
+    stream.run(backward.launch(&args, &[&dq, &dk, &dv], &[scale_log2e()]).unwrap()).unwrap();
+    for ((name, got), want) in [("dq", &dq), ("dk", &dk), ("dv", &dv)].into_iter().zip(&expected) {
+        assert_near(&format!("highest {name}"), &values(&mut stream, got), want, 1e-4);
+    }
+}
+
+/// fp32 values off TF32's grid over one key, whose weight is exactly 1: each output is its value rounded to the nearest
+/// TF32 (ties away from zero), as XLA's TF32 products round their operands, where the tensor cores alone would cut it;
+/// NVIDIA's canonical NaN stays a NaN.
+#[test]
+fn attention_rounds_fp32_operands_to_the_nearest_tf32() {
+    let (gpu, mut stream, target) = device();
+    let dtype = MmaDType::Tf32;
+    let mut fine: Vec<f32> =
+        rows(1, 3).iter().enumerate().map(|(i, x)| x + ((i * 7919 + 3) % 1013) as f32 * 9.765_625e-5).collect();
+    fine[5] = f32::from_bits(0x7FFF_FFFF);
+    let q = upload_as(&gpu, &mut stream, &sizes(&[HEADS, QUERIES, HEAD_DIM]), &rows(QUERIES, 1), dtype);
+    let [k, v] = [rows(1, 2), fine.clone()].map(|values| upload_as(&gpu, &mut stream, &sizes(&[HEADS, 1, HEAD_DIM]), &values, dtype));
+    let dims = sizes(&[HEADS, QUERIES, HEAD_DIM]);
+    let forward = load(&gpu, &attention(target, (AttentionDirection::Forward, dtype, false), AttentionMask::Full, [64, 128, 1, 2]));
+    let output = gpu.zeros(&mut stream, BufferDType::F32, &dims).unwrap();
+    let [lse, tail] = [(); 2].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &dims[..2]).unwrap());
+    stream.run(forward.launch(&[&q, &k, &v], &[&output, &lse, &tail], &[scale_log2e()]).unwrap()).unwrap();
+    // The two TF32s around a value, the nearer of them; ties away from zero. A NaN is no number to round.
+    let cut = |x: f32| f32::from_bits(x.to_bits() & 0xFFFF_E000);
+    let nearest = |x: f32| {
+        let (low, high) = (cut(x), f32::from_bits(cut(x).to_bits() + 0x2000));
+        if x.is_nan() || (x - low).abs() < (high - x).abs() { low } else { high }
+    };
+    let got = values(&mut stream, &output);
+    let want: Vec<f32> = (0..HEADS * QUERIES * HEAD_DIM).map(|at| nearest(fine[at / (QUERIES * HEAD_DIM) * HEAD_DIM + at % HEAD_DIM])).collect();
+    assert!(fine.iter().any(|x| nearest(*x) != cut(*x)), "some value rounds up");
+    for (at, (got, want)) in got.iter().zip(&want).enumerate() {
+        assert!(if want.is_nan() { got.is_nan() } else { got == want }, "{at}: {got} for {want}");
     }
 }
 
@@ -1457,6 +1489,7 @@ fn decoding_reads_every_cache_on_the_forward() {
         bias: Option<Bias>,
         cap: Option<f32>,
         width: usize,
+        dtype: MmaDType,
     }
     let base = Case {
         what: "",
@@ -1474,6 +1507,7 @@ fn decoding_reads_every_cache_on_the_forward() {
         bias: None,
         cap: None,
         width: HEAD_DIM,
+        dtype: MmaDType::Bf16,
     };
     let (s8_token, e4m3_blocks, e5m2_token) = (
         Codes { kind: CodeKind::S8, scales: CodeScales::Token },
@@ -1531,6 +1565,17 @@ fn decoding_reads_every_cache_on_the_forward() {
         // Heads 72 wide (DiT-XL's), whose tiles' 8 columns past each head the loads fill with zeros.
         Case { what: "heads 72 wide over pages of 16", pages: Some(Pages { size: 16, head_major: true }), sinks: Some(Sinks::Head), width: 72, ..base },
         Case { what: "heads 72 wide, split", queries: 3, causal: true, splits: 2, width: 72, ..base },
+        // fp32, its products TF32 on `mma.sync` wherever the forward runs.
+        Case {
+            what: "fp32 pages of 64 with spans",
+            pages: Some(Pages { size: 64, head_major: true }),
+            kv_lens: [190, 64],
+            spans: true,
+            sinks: Some(Sinks::Head),
+            dtype: MmaDType::Tf32,
+            ..base
+        },
+        Case { what: "fp32 values in the keys, split", queries: 2, causal: true, splits: 2, values_in_key: true, dtype: MmaDType::Tf32, ..base },
     ];
     let (gpu, mut stream, target_sm) = device();
     let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
@@ -1678,9 +1723,9 @@ fn decoding_reads_every_cache_on_the_forward() {
         }
         let spare_values = |len: usize| filled(len, 13);
         let (k_laid, k_dims, table) = laid_pool(case, &k, d, &spare_values, case.pages.is_some_and(|pages| pages.head_major));
-        let mut args = vec![upload(&gpu, &mut stream, &sizes(&[B, t, HQ, d]), &q)];
+        let mut args = vec![upload_as(&gpu, &mut stream, &sizes(&[B, t, HQ, d]), &q, case.dtype)];
         match &k_coded {
-            None => args.push(upload(&gpu, &mut stream, &sizes(&k_dims), &k_laid)),
+            None => args.push(upload_as(&gpu, &mut stream, &sizes(&k_dims), &k_laid, case.dtype)),
             Some(coded) => {
                 let code_dtype = match case.codes.map(|codes| codes.kind) {
                     Some(CodeKind::E4m3) => BufferDType::F8E4M3Fn,
@@ -1698,7 +1743,7 @@ fn decoding_reads_every_cache_on_the_forward() {
         }
         if !case.values_in_key && k_coded.is_none() {
             let (v_laid, v_dims, _) = laid_pool(case, &v, dv, &spare_values, case.pages.is_some_and(|pages| pages.head_major));
-            args.push(upload(&gpu, &mut stream, &sizes(&v_dims), &v_laid));
+            args.push(upload_as(&gpu, &mut stream, &sizes(&v_dims), &v_laid, case.dtype));
         }
         if case.spans {
             args.extend([i32s(&mut stream, &[B, t], &starts), i32s(&mut stream, &[B, t], &ends)]);
@@ -1780,6 +1825,7 @@ fn decoding_reads_every_cache_on_the_forward() {
         // The planner's tile, packing and splits for this call; the forward over the cache.
         let req = AttentionPlanRequest {
             kind: if split { AttentionScheduleKind::DecodeSplitKv } else { AttentionScheduleKind::DecodeDirect },
+            dtype: case.dtype,
             seq_q: t as u32,
             seq_kv: CAP as u32,
             num_q_heads: HQ as u32,
@@ -1817,6 +1863,9 @@ fn decoding_reads_every_cache_on_the_forward() {
         let kernel = emit_attention_ptx(&AttentionCodegenSpec::decoding("decode".into(), target_sm, &req, &plan, surface))
         .unwrap_or_else(|e| panic!("{}: {e}", case.what));
         let refs: Vec<&Tensor> = args.iter().collect();
+        // The output in the queries' type.
+        let fp32 = case.dtype == MmaDType::Tf32;
+        let out_dtype = if fp32 { BufferDType::F32 } else { BufferDType::Bf16 };
         let (output, lse) = if split {
             let splits = plan.kv_splits as usize;
             let parts = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[B * HQ, t, splits, dv])).unwrap();
@@ -1824,7 +1873,7 @@ fn decoding_reads_every_cache_on_the_forward() {
             stream.run(load(&gpu, &kernel).launch(&refs, &[&parts, &part_sums], &scalars).unwrap()).unwrap();
             let merge = emit_decode_merge_ptx(DecodeMergeSpec {
                 target_sm,
-                io_dtype: ReductionIoDType::Bf16,
+                io_dtype: if fp32 { ReductionIoDType::F32 } else { ReductionIoDType::Bf16 },
                 splits: plan.kv_splits,
                 value_dim: dv as u32,
                 heads: HQ as u32,
@@ -1835,14 +1884,14 @@ fn decoding_reads_every_cache_on_the_forward() {
                 uses_pdl: false,
             })
             .unwrap();
-            let output = gpu.zeros(&mut stream, BufferDType::Bf16, &sizes(&[B * HQ, t, dv])).unwrap();
+            let output = gpu.zeros(&mut stream, out_dtype, &sizes(&[B * HQ, t, dv])).unwrap();
             let lse = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[B * HQ, t])).unwrap();
             let mut merged = vec![&parts, &part_sums];
             merged.extend(starting.iter());
             stream.run(load(&gpu, &merge).launch(&merged, &[&output, &lse], &[]).unwrap()).unwrap();
             (values(&mut stream, &output), values(&mut stream, &lse))
         } else {
-            let output = gpu.zeros(&mut stream, BufferDType::Bf16, &sizes(&[B, t, HQ, dv])).unwrap();
+            let output = gpu.zeros(&mut stream, out_dtype, &sizes(&[B, t, HQ, dv])).unwrap();
             let lse = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[B, HQ, t])).unwrap();
             stream.run(load(&gpu, &kernel).launch(&refs, &[&output, &lse], &scalars).unwrap()).unwrap();
             (values(&mut stream, &output), values(&mut stream, &lse))

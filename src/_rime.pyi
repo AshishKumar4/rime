@@ -1,7 +1,7 @@
 """Static type stubs for Rime (`_rime`), Dew's native Rust PyO3 compiler core."""
 
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from typing import Any, Literal, NotRequired, Protocol, TypedDict
+from typing import Any, Generic, Literal, NotRequired, Protocol, TypedDict, TypeVar
 
 CANON_VERSION: int
 REGION_IR_VERSION: int
@@ -906,6 +906,8 @@ class RegionBuilder:
     def region_count(self) -> int: ...
     def boundary_count(self) -> int: ...
 
+_Entry = TypeVar("_Entry")
+
 class StatedLeaf:
     """A leaf its caller states a value as (`StatedWalk`'s `ask`): a node kind's tag and its payload."""
 
@@ -924,23 +926,25 @@ class StatedNode:
         interned: bool = False,
     ) -> None: ...
 
-class StatedWalk:
+class StatedWalk(Generic[_Entry]):
     """The walk of a Python value into its canonical graph: Python's own scalars, containers and records
     (`record_fields`), NumPy's arrays and dtypes; every other value `ask(value, at, entry)` states
     (`StatedLeaf`, `StatedNode`, or None for a container of a subclass). `known` states the objects its keys
-    are the identities of; `refused` is the error a value with no form raises."""
+    are the identities of; `refused` is the error a value with no form raises. `_Entry` is the caller's
+    context of a value: the walk hands `ask` each entry its caller gave, at the root or beside a child, and
+    reads none of it."""
 
     def __init__(
         self,
-        ask: Callable[[object, str, object], StatedLeaf | StatedNode | None],
+        ask: Callable[[object, str, _Entry], StatedLeaf | StatedNode | None],
         record_fields: Callable[[type], Sequence[str] | None],
         known: Mapping[int, object],
         refused: type[BaseException],
         *,
         unordered: bool = False,
     ) -> None: ...
-    def digest(self, value: object, at: str, entry: object) -> tuple[str, dict[str, int]]: ...
-    def config_key(self, domain: str, value: object, at: str, entry: object) -> str: ...
+    def digest(self, value: object, at: str, entry: _Entry) -> tuple[str, dict[str, int]]: ...
+    def config_key(self, domain: str, value: object, at: str, entry: _Entry) -> str: ...
 
 def canonical_key(domain: str, value: object) -> str: ...
 def blake3_array_fingerprint(dtype: str, shape: Sequence[int], raw_bytes: bytes) -> str: ...
@@ -1012,6 +1016,7 @@ def assemble_and_inspect(
     nvdisasm_path: str | None = None,
 ) -> AssembledCubinDict: ...
 def inspect_cubin_bytes(cubin: bytes) -> CubinInspectDict: ...
+def plan(serialized: bytes) -> str: ...
 def install_verified_image(
     cubin: bytes,
     recipe_key_hex: str,
@@ -3165,6 +3170,8 @@ def codegen_emit_selective_scan_ptx(
     uses_pdl: bool = False,
     span_tokens: int = 0,
     sm_count: int = 0,
+    slots_given: int = 0,
+    slots_held: int = 0,
 ) -> ChannelWalkDict: ...
 def codegen_derive_tma_2d(
     rows: int,

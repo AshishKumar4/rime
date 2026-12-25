@@ -47,6 +47,8 @@ pub struct Code {
     pub target: TargetSm,
     pub ptx: String,
     pub abi: FormalKernelAbi,
+    /// The most turns a thread takes around loops that walk none of its launch's memory (`GeneratedKernel::turns`).
+    pub turns: u64,
 }
 
 /// One launch of a kernel's code, on tensors of the operation that launches it.
@@ -70,7 +72,13 @@ pub struct Launch {
 impl From<EmittedKernel> for Launch {
     fn from(emitted: EmittedKernel) -> Self {
         let EmittedKernel { kernel, args, rets, scalars, operands, results, scratch, zeroed_scratch } = emitted;
-        let code = Code { target: kernel.module.target_sm, symbol: kernel.symbol, ptx: kernel.ptx_text, abi: kernel.formal_abi };
+        let code = Code {
+            target: kernel.module.target_sm,
+            symbol: kernel.symbol,
+            ptx: kernel.ptx_text,
+            abi: kernel.formal_abi,
+            turns: kernel.turns,
+        };
         Self { code, args, rets, scalars, operands, results, scratch, zeroed_scratch }
     }
 }

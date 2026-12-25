@@ -483,13 +483,14 @@ inductive codegen.attention.plan.AttentionScheduleKind where
 | QsaBackward : codegen.attention.plan.AttentionScheduleKind
 
 /-- [rime_ptx::codegen::legalize::IsaLegalityError]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 141:0-163:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 143:0-167:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.legalize.IsaLegalityError where
 | NotCudaTarget : codegen.legalize.IsaLegalityError
 | CatalogFactUnavailable : codegen.legalize.IsaLegalityError
 | RequiresArchAcceleratedTarget : codegen.legalize.IsaLegalityError
+| FamilyUnsupportedOnTarget : codegen.legalize.IsaLegalityError
 | UnsupportedDTypeForTarget : codegen.legalize.IsaLegalityError
 | TmaUnsupportedOnTarget : codegen.legalize.IsaLegalityError
 | CtaGroup2UnsupportedOnTarget : codegen.legalize.IsaLegalityError
@@ -588,7 +589,7 @@ structure codegen.attention.plan.AttentionPlanRequest where
   requested_splits : Std.U32
 
 /-- [rime_ptx::codegen::legalize::NvidiaIsaFamily]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 95:0-104:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 97:0-106:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.legalize.NvidiaIsaFamily where
@@ -660,7 +661,7 @@ structure codegen.attention.plan.PrefillResources where
   pv_k : Std.U32
 
 /-- [rime_ptx::codegen::legalize::NvidiaTargetFacts]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 22:0-48:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 22:0-50:1
     Visibility: public -/
 structure codegen.legalize.NvidiaTargetFacts where
   target_sm : rime_facts.TargetSm
@@ -865,7 +866,7 @@ structure codegen.ir.Tcgen05Shape where
   b_mn_major : Bool
 
 /-- [rime_ptx::codegen::legalize::IsaRequest]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 108:0-125:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 110:0-127:1
     Visibility: public -/
 structure codegen.legalize.IsaRequest where
   target_sm : rime_facts.TargetSm
@@ -886,7 +887,7 @@ structure codegen.legalize.IsaRequest where
   uses_pdl : Bool
 
 /-- [rime_ptx::codegen::legalize::LegalizedIsaPlan]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 129:0-137:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 131:0-139:1
     Visibility: public -/
 structure codegen.legalize.LegalizedIsaPlan where
   family : codegen.legalize.NvidiaIsaFamily

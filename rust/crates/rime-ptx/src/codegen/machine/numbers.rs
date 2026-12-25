@@ -54,6 +54,8 @@ pub struct Shape {
     /// In blocks.
     pub cluster: [u32; 3],
     pub shared_bytes: u32,
+    /// The most turns a thread takes around loops that walk none of the launch's memory (`GeneratedKernel::turns`).
+    pub turns: u64,
 }
 
 /// What a launch did.
@@ -119,11 +121,13 @@ pub fn run(
             writable: true,
             initialized: true,
             is_scratch: false,
+            async_rows: true,
         }).collect(),
         vector_reductions: true,
         in_bounds: true,
         track_scratch_races: false,
         pending_tiles: Vec::new(),
+        turns: shape.turns,
     };
     let mut numbers = Numbers {
         buffers,
@@ -141,7 +145,7 @@ pub fn run(
         numbers.tensor_memory.clear();
         let watch = Watch { left: &|_| (), needless: &needless };
         let lead = Run { launch: &launch, index: 0, origin };
-        Machine::run(&program, lead, (&[], watch), &mut coverage, Some(&mut numbers))?;
+        Machine::run(&program, lead, (&[], watch), &mut coverage, (Some(&mut numbers), None))?;
     }
     let mut label_hits = BTreeMap::new();
     let mut pc = 0;
@@ -172,7 +176,13 @@ pub fn launch(
         *blocks = *count;
     }
     let abi = &kernel.formal_abi;
-    let shape = Shape { grid, block: abi.required_block, cluster: abi.required_cluster, shared_bytes: kernel.smem_bytes };
+    let shape = Shape {
+        grid,
+        block: abi.required_block,
+        cluster: abi.required_cluster,
+        shared_bytes: kernel.smem_bytes,
+        turns: kernel.turns,
+    };
     run(own.body.stmts()?, own.extern_shared_sym.as_deref(), shape, arguments, buffers)
 }
 

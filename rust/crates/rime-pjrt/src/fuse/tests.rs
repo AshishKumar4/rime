@@ -1,5 +1,6 @@
 //! Programs compiled for a device compute what their operations are defined as, by the code that a device would run.
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use rime_ptx::codegen::inst::{PtxStmt, parse_ptx_body};
@@ -105,7 +106,7 @@ fn launch(kernel: &Launch, reads: &[usize], writes: &[usize], scratch: &[(usize,
         (*param, argument)
     }).collect();
     let (grid, block, cluster) = (certified.grid(), abi.required_block, abi.required_cluster);
-    let shape = numbers::Shape { grid, block, cluster, shared_bytes: abi.smem_bytes };
+    let shape = numbers::Shape { grid, block, cluster, shared_bytes: abi.smem_bytes, turns: code.turns };
     let buffers = tensors.iter().map(|tensor| memory[*tensor].clone()).collect();
     let after = numbers::run(&body, shared, shape, &arguments, buffers);
     let after = after.unwrap_or_else(|why| refused(&code.symbol, why));
@@ -314,6 +315,7 @@ impl Maker {
             bodies: vec![Body::default()],
             replicas: 1,
             partitions: 1,
+            origins: BTreeMap::new(),
         };
         Self { program, random: Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1), scope: Vec::new() }
     }
@@ -1234,6 +1236,44 @@ fn folds_whose_bodies_call_functions_compute_on_a_device() {
     near(&found, &want, &compiled);
 }
 
+/// What a scan offloads for the way back is in the host's memory, which the device's leaves out: the program computes on a
+/// device what it computes there where it is kept on the device, with fewer of the device's bytes.
+#[test]
+fn what_a_program_offloads_is_in_the_hosts_memory() {
+    let mut program = Program::read(&crate::fixtures::read("offload.1.27.3.mixed.mlirbc")).expect("offload");
+    // Products of floats of 32 bits as the definition computes them, which TF32 is not near enough to.
+    for node in program.bodies.iter_mut().flat_map(|body| &mut body.nodes) {
+        if let Op::Dot(dot) = &mut node.op {
+            dot.tf32 = false;
+        }
+    }
+    let (offloaded, found, _) = both(&program, &mut Random(5));
+    // What each of 4 turns keeps, 8×16 floats.
+    let hosted = offloaded.tensors.iter().filter(|tensor| tensor.space == Space::PinnedHost);
+    assert_eq!(hosted.map(|tensor| tensor.shape.dims.clone()).collect::<Vec<_>>(), [vec![4, 8, 16]]);
+    for node in program.bodies.iter_mut().flat_map(|body| &mut body.nodes) {
+        if let Op::Place(_) = node.op {
+            node.op = Op::Same;
+        }
+    }
+    let (kept, on_device, _) = both(&program, &mut Random(5));
+    near(&found, &on_device, &kept);
+    assert!(offloaded.bytes() < kept.bytes(), "{} {}", offloaded.bytes(), kept.bytes());
+}
+
+/// What is offloaded to the host is placed on the device again before anything computes with it.
+#[test]
+fn nothing_computes_with_what_is_in_the_hosts_memory() {
+    let mut maker = Maker::new(1);
+    let x = maker.param(Element::F32, &[8, 16]);
+    let away = maker.op(0, Op::Place(Space::PinnedHost), &[x], (Element::F32, &[8, 16]));
+    let found = maker.op(0, Op::Unary(Unary::Tanh), &[away], (Element::F32, &[8, 16]));
+    let program = maker.returns(&[found]);
+    let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let refused = compile(program, &Options::default(), &on).expect_err("a refusal");
+    assert_eq!(refused.code, crate::Code::Unimplemented, "{}", refused.message);
+}
+
 /// A page pool's rows written as a server's batched step writes keys, in the pool it takes over: under vmap the write is a
 /// scatter over a batch of one, between transposes that only move that axis of size 1, which leave every element where
 /// it was and so copy nothing.
@@ -1346,6 +1386,70 @@ fn loops_that_wait_for_nothing_of_each_other_are_launched_together() {
         count(&compiled.steps, &|step| matches!(step.action, Action::Launch(_)))
     };
     assert_eq!(launches(true), launches(false));
+}
+
+/// What a program holds of memory is said step by step: the stack that a scan's turns write a row each of is its loop's,
+/// what a tensor holds was made where the program's locations say, with the names `checkpoint_name` gave it, and each
+/// tensor is used between its first and last step. The bytes an executable is serialized as say the same.
+#[test]
+fn a_plan_says_where_each_tensor_was_made_and_which_a_scan_stacks() {
+    let (rows, row, int) = ("tensor<4x8xf32>", "tensor<1x8xf32>", "tensor<i32>");
+    let module = format!(
+        "\"builtin.module\"() ({{
+           \"func.func\"() <{{sym_name = \"main\", function_type = ({rows}) -> {rows}}}> ({{
+             ^bb0(%xs: {rows}):
+             %kept = \"stablehlo.tanh\"(%xs) {{mhlo.frontend_attributes = {{checkpoint_name.0.kept = \"\"}}}}
+               : ({rows}) -> {rows} loc(#loc1)
+             %zero = \"stablehlo.constant\"() <{{value = dense<0.0> : {rows}}}> : () -> {rows}
+             %first = \"stablehlo.constant\"() <{{value = dense<0> : {int}}}> : () -> {int}
+             %r:2 = \"stablehlo.while\"(%first, %zero) ({{
+               ^bb0(%i: {int}, %ys: {rows}):
+               %four = \"stablehlo.constant\"() <{{value = dense<4> : {int}}}> : () -> {int}
+               %go = \"stablehlo.compare\"(%i, %four) <{{comparison_direction = #stablehlo<comparison_direction LT>}}>
+                 : ({int}, {int}) -> tensor<i1>
+               \"stablehlo.return\"(%go) : (tensor<i1>) -> ()
+             }}, {{
+               ^bb0(%i: {int}, %ys: {rows}):
+               %c0 = \"stablehlo.constant\"() <{{value = dense<0> : {int}}}> : () -> {int}
+               %one = \"stablehlo.dynamic_slice\"(%kept, %i, %c0) <{{slice_sizes = array<i64: 1, 8>}}>
+                 : ({rows}, {int}, {int}) -> {row}
+               %sine = \"stablehlo.sine\"(%one) : ({row}) -> {row}
+               %next = \"stablehlo.dynamic_update_slice\"(%ys, %sine, %i, %c0) : ({rows}, {row}, {int}, {int}) -> {rows}
+               %step = \"stablehlo.constant\"() <{{value = dense<1> : {int}}}> : () -> {int}
+               %j = \"stablehlo.add\"(%i, %step) : ({int}, {int}) -> {int}
+               \"stablehlo.return\"(%j, %next) : ({int}, {rows}) -> ()
+             }}) : ({int}, {rows}) -> ({int}, {rows})
+             %out = \"stablehlo.negate\"(%r#1) : ({rows}) -> {rows} loc(#loc2)
+             \"func.return\"(%out) : ({rows}) -> ()
+           }}) : () -> ()
+         }}) : () -> ()
+         #loc1 = loc(\"jit(scan)/tanh\"(\"scan.py\":12:3))
+         #loc2 = loc(callsite(\"jit(scan)/negate\" at \"scan.py\":20:1))"
+    );
+    let program = Program::read(module.as_bytes()).expect("a program");
+    let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let compiled = compile(program, &Options::default(), &on).expect("a program");
+    let plan = crate::plan::of(&compiled);
+    let named = |name: &str| {
+        let found = plan.tensors.iter().find(|held| held.origin.name.as_deref() == Some(name));
+        found.unwrap_or_else(|| panic!("{name} in {}", crate::plan::json(&plan)))
+    };
+    let kept = named("jit(scan)/tanh");
+    let kept_where = (kept.origin.names.clone(), kept.origin.source.clone());
+    assert_eq!(kept_where, (vec!["kept".to_owned()], Some(("scan.py".into(), 12))));
+    let out = named("jit(scan)/negate");
+    assert_eq!((out.kind, out.number), ("output", Some(0)));
+    let [looped] = &plan.loops[..] else { panic!("one loop: {:?}", plan.loops) };
+    assert_eq!((plan.steps[looped.start].kind, plan.steps[looped.end].kind), ("loop_start", "loop_end"));
+    let [stack] = looped.stacked[..] else { panic!("one stack: {looped:?}") };
+    assert!(plan.steps[looped.start + 1..looped.end].iter().any(|step| step.writes.contains(&stack)));
+    for (nth, held) in plan.tensors.iter().enumerate() {
+        let Some((first, last)) = held.used else { continue };
+        let uses = |step: &crate::plan::Said| step.reads.contains(&nth) || step.writes.contains(&nth);
+        assert!(uses(&plan.steps[first]) && uses(&plan.steps[last]) && first <= last, "{nth}: {held:?}");
+    }
+    let bytes = crate::serial::write(&compiled, (&[], &[]), &[0], Some(&B200)).expect("its bytes");
+    assert_eq!(crate::plan::plan(&bytes).expect("a plan"), crate::plan::json(&plan));
 }
 
 /// Updates in place of tensors that neither of them reads are one kernel: a program that writes a row of two pools it
@@ -1547,10 +1651,20 @@ fn what_rime_recognizes_runs_as_its_kernel() {
     let weights = maker.op(0, Op::Broadcast { dims: vec![1] }, &[w32], wide);
     let scaled = maker.op(0, Op::Binary(Binary::Multiply), &[normed, weights], wide);
     let out = maker.op(0, Op::Convert, &[scaled], (Element::Bf16, &[rows, cols]));
-    let program = maker.returns(&[out]);
+    let mut program = maker.returns(&[out]);
+    let made: Vec<Value> = program.bodies[program.main().body].nodes.iter().flat_map(|node| node.results.clone()).collect();
+    for value in made {
+        let origin = crate::program::Origin { name: Some(format!("made {value}")), ..Default::default() };
+        program.origins.insert(value, origin);
+    }
     let (compiled, found, want) = both(&program, &mut maker.random);
     let is_norm = |step: &Step| matches!(&step.action, Action::Launch(kernel) if kernel.name == "rime.row_norm_fwd");
     assert_eq!(count(&compiled.steps, &is_norm), 1);
+    // What recognition makes anew was made where what it stands for was.
+    let plan = crate::plan::of(&compiled);
+    for held in plan.tensors.iter().filter(|held| matches!(held.kind, "temporary" | "output")) {
+        assert!(held.origin.name.is_some(), "{held:?} in {}", crate::plan::json(&plan));
+    }
     // Its definition is a function of its own, which reads nothing but its arguments.
     compiled.program.clone().checked().expect("a program whose functions read only their own");
     let numbers = |bytes: &[u8]| -> Vec<f64> { bytes.as_chunks::<2>().0.iter().map(|two| Number::read(Element::Bf16, two).float()).collect() };

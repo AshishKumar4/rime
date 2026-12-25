@@ -566,11 +566,12 @@ const fn decode_tile_request(req: AttentionPlanRequest, rows: u32, packed: u32) 
     }
 }
 
-/// Whether tensor cores take a decode's type and the forward's tiles its heads, MLA's 576 and 512 among them (a part of
-/// the values a CTA, `value_parts`).
+/// Whether tensor cores of `family` take a decode's type and the forward's tiles its heads, MLA's 576 and 512 among them (a
+/// part of the values a CTA, `value_parts`): 16-bit types, and fp32 as TF32 where `mma.sync` multiplies it (the family
+/// `attention::products_family` gives).
 pub fn tensor_cores_take_decode(family: NvidiaIsaFamily, dtype: MmaDType, head_dim: u32, value_dim: u32) -> bool {
     match dtype {
-        MmaDType::Bf16 | MmaDType::F16 => {
+        MmaDType::Bf16 | MmaDType::F16 | MmaDType::Tf32 => {
             match validate_prefill_tiles(family, false, dtype, 64, 16, head_dim, value_dim, false) {
                 Ok(()) => true,
                 Err(_) => false,
@@ -1489,11 +1490,12 @@ const fn blackwell_rows_hold(rows: u32, is_bwd: bool, uses_cta_group_2: bool) ->
 }
 
 /// Whether a backward's heads in `dtype` are wider than its warps' gradients take whole, which column groups then take
-/// (`derive_prefill_resources`, `warpgroups_hold`): past 128 columns, or 64 of TF32, whose products take twice the steps
-/// of `K` (8 columns a step) and so twice the operand loads beside the same accumulators (heads 128 wide spill).
+/// (`derive_prefill_resources`, `warpgroups_hold`): past 128 columns, or 32 of TF32, whose products take twice the steps
+/// of `K` (8 columns a step) and so twice the operand loads beside the same accumulators (heads 128 wide spill, and TF32
+/// heads 64 wide in 64 rows: 255 registers and a stack under ptxas for sm_100a).
 pub const fn wide_heads(dtype: MmaDType, head_dim: u32, value_dim: u32) -> bool {
     let widest = match dtype {
-        MmaDType::Tf32 => 64,
+        MmaDType::Tf32 => 32,
         _ => 128,
     };
     head_dim > widest || value_dim > widest
@@ -1541,8 +1543,8 @@ const fn warp_mma_takes(is_hopper: bool, dtype: MmaDType) -> bool {
     let is_blackwell_dc = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
     let is_hopper = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
     if is_blackwell_dc {
-        // `kind::tf32` reads its operands MN-major only swizzled 128 bytes in pieces of 32 (PTX ISA 9.7.18.10, CUTLASS's
-        // `MmaTF32Op`), which no stage here takes, and `P · V` reads the values MN-major.
+        // `kind::tf32` reads MN-major operands, as `P · V` the values, only swizzled 128 bytes in atoms of 32, which no stage
+        // here takes: TF32 multiplies on `mma.sync` (`attention::products_family`).
         if dtype.is_block_scaled_fp4() || matches!(dtype, MmaDType::Tf32) {
             return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
         }
