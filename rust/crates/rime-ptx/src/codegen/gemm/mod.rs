@@ -7186,6 +7186,7 @@ mod tests {
         use crate::codegen::machine::launch::{
             ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid,
         };
+        use crate::codegen::tma::BufferDType;
 
         let base = base_stage4_req();
         let draw = |count: usize, salt: usize| -> Vec<f32> {
@@ -7209,9 +7210,17 @@ mod tests {
             b_kn: true, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
             let (a, b) = (draw(m * k, 1), draw(k * n, 2));
+            // The grid its ABI certifies at these buffers (`FormalKernelAbi::eval_launch`): the persistent walk
+            // strides its tiles by the blocks its plan launches.
+            let (mu, nu, ku) = (m as u64, n as u64, k as u64);
+            let args = [buf2(BufferDType::Bf16, mu, ku), buf2(BufferDType::Bf16, ku, nu)];
+            let rets = [buf2(BufferDType::F32, mu, nu)];
+            let grid = kern.formal_abi.eval_launch(TargetSm::Sm80, &args, &rets, &[], None)
+                .unwrap_or_else(|error| panic!("dense {m}x{n}x{k}: {error:?}"))
+                .grid();
             let res = run_ptx_grid(
                 &kern.ptx_text,
-                [2, 1],
+                [grid[0], grid[1]],
                 kern.threads_per_block,
                 kern.smem_bytes,
                 &[
