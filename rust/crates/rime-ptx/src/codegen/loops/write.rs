@@ -60,8 +60,9 @@ fn is_vector(at: &Index, axis: usize, per: u64, needs: &[Needs]) -> bool {
         && at.terms.iter().all(|(atom, by)| *atom == Atom::Dim(axis) || by % per as i64 == 0)
 }
 
-/// How the steps of `part` are shared out, on a target that adds vectors of floats to memory if `sums`.
-fn shares(part: &Part, loops: &Loops, sums: bool) -> Shares {
+/// How the steps of `part` are shared out, on a target that adds vectors of floats to memory if `sums`, of `device`
+/// threads at once.
+fn shares(part: &Part, loops: &Loops, (sums, device): (bool, u64)) -> Shares {
     let kept = part.dims.len();
     let loads = || {
         part.nodes.iter().filter_map(|node| match node {
@@ -98,7 +99,14 @@ fn shares(part: &Part, loops: &Loops, sums: bool) -> Shares {
             let has = store.by.is_none_or(|by| sums && (by, ty) == (Binary::Add, Ty::F32));
             alike && has && is_vector(&store.at, kept - 1, VECTOR / ty.bytes(), &needs)
         });
-        (Some(kept - 1), if whole { lanes(kept - 1, *extent, &needs) } else { 1 }, false)
+        // A vector's steps one after another in a thread, where the device has threads idle, are each a wait that
+        // another thread would have had at once: fewer steps a thread, until there are as many threads as it holds.
+        let all: u64 = part.dims.iter().product();
+        let mut vector = if whole { lanes(kept - 1, *extent, &needs) } else { 1 };
+        while vector > 1 && all / vector < device {
+            vector /= 2;
+        }
+        (Some(kept - 1), vector, false)
     } else {
         (None, 1, false)
     };
@@ -190,8 +198,8 @@ pub(super) struct Body<'a> {
 }
 
 /// `loops` for a target that adds vectors of floats to memory if `sums`.
-pub(super) fn write(loops: &Loops, sums: bool) -> Result<Written, LoopsError> {
-    let shares: Vec<Shares> = loops.parts.iter().map(|part| shares(part, loops, sums)).collect();
+pub(super) fn write(loops: &Loops, target: (bool, u64)) -> Result<Written, LoopsError> {
+    let shares: Vec<Shares> = loops.parts.iter().map(|part| shares(part, loops, target)).collect();
     // The step each part starts at: the first of a warp where its threads share folds.
     let mut starts = Vec::with_capacity(shares.len());
     let mut steps = Some(0u64);

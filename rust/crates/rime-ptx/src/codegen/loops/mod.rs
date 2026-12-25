@@ -657,7 +657,8 @@ pub fn emit(loops: &Loops, target: TargetSm) -> Result<GeneratedKernel, EmitErro
     let mut loops = loops.clone();
     loops.parts.iter_mut().for_each(Part::simplify);
     let facts = NvidiaTargetFacts::for_sm(target).map_err(LoopsError::Target)?;
-    let written = write::write(&loops, target_reduces_vectors(target))?;
+    let device = u64::from(facts.multiprocessors) * u64::from(facts.resident_threads);
+    let written = write::write(&loops, (target_reduces_vectors(target), device))?;
     let threads = threads(written.steps);
     let buffers = Buffers { inputs: &loops.inputs, outputs: &loops.outputs, in_place: &loops.in_place };
     certified(Emitter::Loops, written, &buffers, (threads, 0), facts)
