@@ -11,7 +11,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rime_xla::loops::{
-    self, Buffer, Fold, Index, Loops, MOST_BUFFERS, Part, Sort, Store, Ty, has_binary, has_reduction, has_unary,
+    self, BLOCK, Buffer, Fold, Index, Loops, MOST_BUFFERS, Part, Phases, Sort, Store, Ty, has_binary, has_reduction,
+    has_unary,
 };
 
 use crate::frames::{Doing, Frame, Turns, Work};
@@ -68,13 +69,15 @@ struct Open {
 }
 
 /// What a part folds: over dimensions of these extents, from what it starts from, to what each is after one more, and
-/// what two threads' shares of it make, where a warp's threads share it ([`loops::Fold::joined`]).
+/// what two threads' shares of it make, where a warp's threads share it ([`loops::Fold::joined`]); and the dimensions
+/// each step goes over after it ([`loops::Fold::then`]).
 #[derive(Clone)]
 struct OpenFold {
     dims: Vec<u64>,
     inits: Vec<At>,
     next: Vec<At>,
     joined: Vec<At>,
+    then: Vec<u64>,
 }
 
 /// An element that goes into a result.
@@ -265,11 +268,16 @@ const fn is_free(op: &Op) -> bool {
     )
 }
 
-/// Whether `op` computes an element of elements at one place in a few instructions: what XLA too computes again in each
-/// loop that asks for it (`InstructionFusion::IsExpensive` in its `instruction_fusion.cc` names the others).
-const fn is_cheap(op: &Op) -> bool {
+/// Whether `op`, making elements of `element`, computes an element of elements at one place in a few instructions: what
+/// XLA too computes again in each loop that asks for it (`InstructionFusion::IsExpensive` in its `instruction_fusion.cc`
+/// names the others, and on a GPU `GpuInstructionFusion::IsExpensive` takes out a divide, a root, a reciprocal root and
+/// an exponential of floats of 32 or 16 bits, which its special function units compute).
+const fn is_cheap(op: &Op, element: Element) -> bool {
+    let fast = matches!(element, Element::F32 | Element::F16);
     match op {
-        Op::Binary(op) => !matches!(op, Binary::Divide | Binary::Remainder | Binary::Power | Binary::Atan2),
+        Op::Binary(Binary::Divide) => fast,
+        Op::Unary(Unary::Sqrt | Unary::Rsqrt | Unary::Exp) => fast,
+        Op::Binary(op) => !matches!(op, Binary::Remainder | Binary::Power | Binary::Atan2),
         Op::Unary(op) => matches!(
             op,
             Unary::Abs
@@ -310,12 +318,60 @@ impl Open {
     }
 
     fn extents(&self) -> Vec<u64> {
-        let fold = self.fold.iter().flat_map(|fold| &fold.dims);
+        let fold = self.fold.iter().flat_map(|fold| fold.dims.iter().chain(&fold.then));
         self.dims.iter().chain(fold).copied().collect()
     }
 
+    /// The turns of all of its threads: of each step's fold, and of what it goes over after it.
     fn steps(&self) -> u64 {
-        self.extents().iter().product()
+        let own: u64 = self.dims.iter().product();
+        let turns = self.fold.as_ref().map_or(1, |fold| {
+            let after: u64 = if fold.then.is_empty() { 0 } else { fold.then.iter().product() };
+            fold.dims.iter().product::<u64>().saturating_add(after)
+        });
+        own.saturating_mul(turns)
+    }
+
+    /// The counters that `at` moves with, through the starts it names too.
+    fn moved_by(&self, at: &[Index]) -> BTreeSet<usize> {
+        let (mut dims, mut seen) = (BTreeSet::new(), BTreeSet::new());
+        let mut left = at.to_vec();
+        while let Some(index) = left.pop() {
+            dims.extend(index.counters());
+            for start in index.starts().into_iter().filter(|start| seen.insert(*start)) {
+                match &self.starts[start].0 {
+                    Start::Element((_, at)) => left.extend(at.iter().cloned()),
+                    Start::Padded(inside) => left.push(inside.at.clone()),
+                }
+            }
+        }
+        dims
+    }
+
+    /// Itself with each counter the one `to` says, all it has of no fold yet.
+    fn renumber(&mut self, to: &impl Fn(usize) -> usize) {
+        let index = |at: &Index| at.with_counters(to);
+        let place = |(value, at): &At| (*value, at.iter().map(index).collect::<Vec<_>>());
+        let inside = |Inside { at, low, by, size }: &Inside| Inside { at: index(at), low: *low, by: *by, size: *size };
+        let made = |made: Made| match made {
+            Made::Same(at) => Made::Same(place(&at)),
+            Made::Op(op, of) => Made::Op(op, of.iter().map(place).collect()),
+            Made::Count(at) => Made::Count(index(&at)),
+            Made::Inside(insides, then, otherwise) => {
+                Made::Inside(insides.iter().map(inside).collect(), place(&then), place(&otherwise))
+            }
+            held @ (Made::Held(_) | Made::Beside(_)) => held,
+        };
+        self.known = std::mem::take(&mut self.known).into_iter().map(|(at, how)| (place(&at), made(how))).collect();
+        for (start, _) in &mut self.starts {
+            *start = match start {
+                Start::Element(at) => Start::Element(place(at)),
+                Start::Padded(padded) => Start::Padded(inside(padded)),
+            };
+        }
+        for put in &mut self.stores {
+            (put.at, put.of) = (index(&put.at), place(&put.of));
+        }
     }
 
     /// Where a slice of `size` starts in a dimension of `whole`.
@@ -526,8 +582,25 @@ impl Fuser<'_> {
             needed: results.iter().copied().collect(),
             asked: HashMap::new(),
             groups: Vec::new(),
+            makes: HashMap::new(),
             fuser: self,
         };
+        let nodes = work.iter().filter_map(|work| if let Doing::Node(node) = &work.doing { Some(node) } else { None });
+        let makes: Vec<(Value, Making)> = nodes
+            .flat_map(|node| node.results.iter().map(move |value| (node, *value)))
+            .map(|(node, value)| {
+                let light = is_free(&node.op) || pass.side_by_side(node) || is_cheap(&node.op, pass.shape(value).element);
+                let making = if light {
+                    Making::Light(node.operands.clone())
+                } else if is_root(&node.op) {
+                    Making::Stored
+                } else {
+                    Making::Heavy
+                };
+                (value, making)
+            })
+            .collect();
+        pass.makes.extend(makes);
         // In reverse: work as it is, or a group.
         let mut found: Vec<Result<Work, usize>> = Vec::with_capacity(work.len());
         for work in work.into_iter().rev() {
@@ -551,7 +624,8 @@ impl Fuser<'_> {
                 Err(group) => work.extend(groups[group].take().and_then(|group| self.finish(group))),
             }
         }
-        Frame { args, work: beside(work, &self.same), results }
+        let device = u64::from(self.processors) * THREADS;
+        Frame { args, work: after(beside(work, &self.same), device), results }
     }
 
     fn shapes(&self, values: &[Value]) -> Vec<Shape> {
@@ -661,6 +735,60 @@ fn beside(work: Vec<Work>, same: &HashMap<Value, Value>) -> Vec<Work> {
     joined
 }
 
+/// `work` with each loops that waits for the loops or phases just before it, where both are of a block's steps or
+/// fewer on a device of `device` threads, as a phase after them: a chain of small loops is then one launch.
+fn after(work: Vec<Work>, device: u64) -> Vec<Work> {
+    // The steps of each phase of it are a block's or fewer.
+    let small = |work: &Work| match &work.doing {
+        Doing::Loops(loops) => loops.steps(device).is_ok_and(|steps| steps <= BLOCK),
+        Doing::Phases(_) => true,
+        _ => false,
+    };
+    let mut chained: Vec<Work> = Vec::with_capacity(work.len());
+    for next in work {
+        let joins = chained.last().is_some_and(|before| {
+            let waits = next.reads.iter().any(|value| before.writes.contains(value));
+            // Each of its inputs that no phase before it stores is given to the kernel, as is all that it updates.
+            let given: Vec<usize> = (0..next.reads.len()).filter(|nth| !before.writes.contains(&next.reads[*nth])).collect();
+            let fits = before.reads.len() + given.len() + before.writes.len() + next.writes.len() <= MOST_BUFFERS;
+            let updates = next.updates().into_iter().all(|(_, input)| given.contains(&input));
+            waits && fits && updates && small(before) && small(&next) && matches!(next.doing, Doing::Loops(_))
+        });
+        match chained.pop() {
+            Some(before) if joins => chained.push(phase_after(before, next)),
+            before => {
+                chained.extend(before);
+                chained.push(next);
+            }
+        }
+    }
+    chained
+}
+
+/// The phases of `before`, its loops or phases, then the loops of `next` as one more: each input of those that `before`
+/// writes is bound to the output that does.
+fn phase_after(before: Work, next: Work) -> Work {
+    let (mut phases, mut reads) = match before.doing {
+        Doing::Loops(loops) => {
+            let bound = vec![None; loops.inputs.len()];
+            (Phases { phases: vec![*loops], bound: vec![bound] }, before.reads)
+        }
+        Doing::Phases(phases) => (*phases, before.reads),
+        _ => unreachable!("only loops and phases have phases after them"),
+    };
+    let Doing::Loops(loops) = next.doing else { unreachable!("only loops are a phase") };
+    // Each of `before`'s outputs, by the phase and the place in it that stores it.
+    let stored: Vec<(usize, usize)> =
+        phases.phases.iter().enumerate().flat_map(|(phase, loops)| (0..loops.outputs.len()).map(move |nth| (phase, nth))).collect();
+    let bound = next.reads.iter().map(|value| before.writes.iter().position(|write| write == value).map(|at| stored[at]));
+    let bound: Vec<Option<(usize, usize)>> = bound.collect();
+    reads.extend(next.reads.iter().zip(&bound).filter(|(_, bound)| bound.is_none()).map(|(value, _)| *value));
+    phases.phases.push(*loops);
+    phases.bound.push(bound);
+    let writes = [before.writes, next.writes].concat();
+    Work { reads, writes, doing: Doing::Phases(Box::new(phases)) }
+}
+
 /// Whether loops of `before` and `next` together have no more buffers than one kernel may.
 fn fit_beside(before: &Work, next: &Work) -> bool {
     let more = next.reads.iter().filter(|value| !before.reads.contains(value)).count();
@@ -717,6 +845,18 @@ struct Pass<'f, 'p> {
     /// The elements of each value that loops ask for, each with the group and part that does.
     asked: HashMap<Value, Vec<(usize, usize, Vec<Index>)>>,
     groups: Vec<Group>,
+    /// How each value that a node of the frame computes is made: see [`Making`].
+    makes: HashMap<Value, Making>,
+}
+
+/// How a node of a frame makes its results, for what computing one again at several places costs.
+enum Making {
+    /// In a few instructions of these operands (`is_cheap`, `is_free`).
+    Light(Vec<Value>),
+    /// Into memory, where a loop reads it (`is_root`).
+    Stored,
+    /// In more, which a loop that asks for it at several places would have stored.
+    Heavy,
 }
 
 impl Pass<'_, '_> {
@@ -813,14 +953,33 @@ impl Pass<'_, '_> {
         // behind what those loops read and write, and a loop of its own is a launch.
         // Where a loop asks for it at several places, as each turn of a prefix sum asks for the turn before it twice, it
         // is computed for each, which costs less than a launch while all of that is fewer turns than one is worth.
-        if is_cheap(&node.op) {
+        // So all it is made of, down to what is in memory, costs as little: one that costs more would be asked for at
+        // several places, and stored, a launch of its own for each.
+        if is_cheap(&node.op, of.element) {
             let all: u64 = asked.iter().map(|(group, part, _)| self.groups[*group].parts[*part].steps()).sum();
-            return few && (once_each || all <= FOLD);
+            let again = all <= FOLD && self.light(&node.operands);
+            return few && (once_each || again);
         }
         let (first, _, _) = asked[0];
         let alone = once_each && asked.iter().all(|(group, _, _)| *group == first);
         let steps = asked.iter().map(|(group, part, _)| self.groups[*group].parts[*part].steps());
         few && alone && steps.sum::<u64>() <= of.count() as u64
+    }
+
+    /// Whether what `values` are made of, down to what is in memory, is all made in a few instructions.
+    fn light(&self, values: &[Value]) -> bool {
+        let (mut left, mut seen) = (values.to_vec(), HashSet::new());
+        while let Some(value) = left.pop() {
+            if self.needed.contains(&value) || !seen.insert(value) {
+                continue;
+            }
+            match self.makes.get(&value) {
+                Some(Making::Light(operands)) => left.extend(operands),
+                Some(Making::Heavy) => return false,
+                Some(Making::Stored) | None => {}
+            }
+        }
+        true
     }
 
     fn compute(&mut self, of: (usize, usize), node: &Node, at: Vec<Index>) {
@@ -1035,14 +1194,14 @@ impl Pass<'_, '_> {
             asks.into_iter().for_each(|ask| self.ask((group, 0), ask));
             return;
         }
-        // Enough pieces for every thread there is, as long as that saves more than it costs. Where there are few to
-        // fold for, the threads of a warp share each fold, so that each takes a 32nd of its turns.
+        // A fold of no more turns than a launch is worth is one launch. Where there are few to fold for, the threads of
+        // a warp share each fold, so that each takes a 32nd of its turns.
         let threads = u64::from(self.fuser.processors) * THREADS;
         let steps: u64 = dims.iter().product();
         let shared = count > WARP && steps.saturating_mul(WARP) <= threads;
+        let lanes = if shared { WARP } else { 1 };
         let alone = count.saturating_mul(steps).div_ceil(threads);
-        let piece = (alone.max(FOLD) * if shared { WARP } else { 1 }).next_multiple_of(16);
-        if count <= piece {
+        if count <= alone.max(FOLD) * lanes {
             let turn: Vec<Index> = (dims.len()..dims.len() + over.len()).map(Index::dim).collect();
             let to = Index::ravel(&own, dims);
             let part = self.folded(folding, inits, (dims, over), (&folding.out, &to), shared);
@@ -1050,6 +1209,9 @@ impl Pass<'_, '_> {
             self.ask_all((group, 0), (inputs, inits), folding, place(&own, &turn));
             return;
         }
+        // Longer ones are folded in pieces first, as many as there are threads, each its share of all there is: what
+        // the device reads at once is what all of its threads ask for, and the pieces' second fold is of few.
+        let piece = (alone * lanes).next_multiple_of(16);
         let (whole, rest) = (count / piece, count % piece);
         let pieces = whole + u64::from(rest > 0);
         let between: Vec<Value> = folding
@@ -1111,44 +1273,86 @@ impl Pass<'_, '_> {
         Reduction { folding, kept, dims: dims.to_vec(), input, inputs: node.results.len() }
     }
 
-    /// Folds `node`, a reduction whose result one step of one part asks for, in that part's own steps, where it asks
-    /// for each element once at most and the fold is short enough not to be split: what the part makes of what the fold
-    /// comes to, it works out after the fold, so that the fold and what is made of it are one launch.
+    /// Folds `node`, a reduction whose result steps of parts ask for, in each of those parts' own steps, where all of
+    /// them ask for each element once at most and the fold is short enough not to be split: what a part makes of what
+    /// the fold comes to, it works out after the fold, so that the fold and what is made of it are one launch.
+    ///
+    /// Where the place it asks at moves with only the part's first counters, as a row's norm is asked for at each of
+    /// its columns, those go round the fold, and each of their steps goes over the others after it: the threads of a
+    /// warp share both, each column by one of them, as they would in a loop of their own.
     fn within(&mut self, node: &Node) -> bool {
         let (Op::Reduce { dims, body }, [result]) = (&node.op, &node.results[..]) else {
             return false;
         };
-        let Some([(group, part, at)]) = self.asked.get(result).map(Vec::as_slice) else {
+        let Some(asked) = self.asked.get(result).cloned() else {
             return false;
         };
-        let (group, part, at) = (*group, *part, at.clone());
+        // Parts that each ask for elements of their own, as the queries' heads and the keys' do of a norm of each head.
+        let parts: BTreeSet<(usize, usize)> = asked.iter().map(|(group, part, _)| (*group, *part)).collect();
+        if self.needed.contains(result) || parts.len() != asked.len() {
+            return false;
+        }
         let reduction = self.reduction(node, *body, dims);
-        let (count, steps) = (reduction.size(dims).iter().product::<u64>(), self.groups[group].parts[part].steps());
+        let count = reduction.size(dims).iter().product::<u64>();
         let threads = u64::from(self.fuser.processors) * THREADS;
-        let shared = count > WARP && steps.saturating_mul(WARP) <= threads;
-        let alone = count.saturating_mul(steps).div_ceil(threads);
-        let piece = alone.max(FOLD) * if shared { WARP } else { 1 };
-        let Group { asks, results, parts, .. } = &self.groups[group];
-        let more = node.operands.iter().filter(|value| !asks.contains(value)).count();
-        let few = asks.len() - 1 + more + results.len() <= MOST_BUFFERS;
-        let each_once = steps <= self.shape(*result).count() as u64;
-        let unfolded = parts[part].fold.is_none();
-        if self.needed.contains(result) || !unfolded || count == 0 || count > piece || !few || !each_once {
+        let mut within = Vec::with_capacity(asked.len());
+        for (group, part, at) in asked {
+            let open = &self.groups[group].parts[part];
+            if open.fold.is_some() {
+                return false;
+            }
+            let rows = open.moved_by(&at).last().map_or(0, |dim| dim + 1);
+            let (own, then) = (open.dims[..rows].to_vec(), open.dims[rows..].to_vec());
+            let (steps, after) = (own.iter().product::<u64>(), then.iter().product::<u64>());
+            let shared = count > WARP && steps.saturating_mul(WARP) <= threads;
+            let alone = count.saturating_mul(steps).div_ceil(threads);
+            let piece = alone.max(FOLD) * if shared { WARP } else { 1 };
+            let Group { asks, results, updates, .. } = &self.groups[group];
+            let more = node.operands.iter().filter(|value| !asks.contains(value)).count();
+            let few = asks.len() - 1 + more + results.len() <= MOST_BUFFERS;
+            // A thread that goes over a row by itself reads and writes it a column at a time, apart from its
+            // neighbours', and what is updated in place is read before any of it is stored, which turns after a fold
+            // are not.
+            let later = then.is_empty() || (shared && updates.is_none() && after <= piece);
+            if count == 0 || count > piece || !few || !later {
+                return false;
+            }
+            within.push(((group, part, at), (rows, own, then), (steps, shared)));
+        }
+        let steps: u64 = within.iter().map(|(_, _, (steps, _))| steps).sum();
+        if steps > self.shape(*result).count() as u64 {
             return false;
         }
         self.asked.remove(result);
-        self.groups[group].asks.remove(result);
-        let (inputs, inits) = node.operands.split_at(1);
-        let dims = self.groups[group].parts[part].dims.clone();
         let over = reduction.size(&reduction.dims);
-        let folded = self.folded(&reduction.folding, inits, (&dims, &over), (&[][..], &Index::default()), shared);
-        let open = &mut self.groups[group].parts[part];
-        open.fold = folded.fold;
-        open.known.extend(folded.known);
-        open.known.insert((*result, at.clone()), Made::Same((reduction.folding.out[0], Vec::new())));
-        let turn: Vec<Index> = (dims.len()..dims.len() + over.len()).map(Index::dim).collect();
-        self.ask_all((group, part), (inputs, inits), &reduction.folding, reduction.place(&at, &turn));
+        let (inputs, inits) = node.operands.split_at(1);
+        for ((group, part, at), (rows, own, then), (_, shared)) in within {
+            self.groups[group].asks.remove(result);
+            if !then.is_empty() {
+                self.later((group, part), rows, over.len());
+            }
+            let folded = self.folded(&reduction.folding, inits, (&own, &over), (&[][..], &Index::default()), shared);
+            let open = &mut self.groups[group].parts[part];
+            open.dims = own;
+            open.fold = folded.fold.map(|fold| OpenFold { then, ..fold });
+            open.known.extend(folded.known);
+            open.known.insert((*result, at.clone()), Made::Same((reduction.folding.out[0], Vec::new())));
+            let turn: Vec<Index> = (rows..rows + over.len()).map(Index::dim).collect();
+            self.ask_all((group, part), (inputs, inits), &reduction.folding, reduction.place(&at, &turn));
+        }
         true
+    }
+
+    /// Numbers the counters of part `part` of `group` from `from` on `by` later, in what it has and asks for, as the
+    /// counters of a fold come before them.
+    fn later(&mut self, (group, part): (usize, usize), from: usize, by: usize) {
+        let to = |dim: usize| if dim < from { dim } else { dim + by };
+        self.groups[group].parts[part].renumber(&to);
+        for asks in self.asked.values_mut() {
+            for (_, _, at) in asks.iter_mut().filter(|(of, nth, _)| (*of, *nth) == (group, part)) {
+                *at = at.iter().map(|index| index.with_counters(&to)).collect();
+            }
+        }
     }
 
     /// A fold like `folding`, of what pieces of it came to: two of what it holds become one as its body would make
@@ -1212,7 +1416,8 @@ impl Pass<'_, '_> {
             self.fuser.scalars(&mut part, &join.nodes);
             joined = scalars(&join.next);
         }
-        part.fold = Some(OpenFold { dims: over.to_vec(), inits: scalars(inits), next: scalars(&folding.next), joined });
+        let (inits, next) = (scalars(inits), scalars(&folding.next));
+        part.fold = Some(OpenFold { dims: over.to_vec(), inits, next, joined, then: Vec::new() });
         for (nth, held) in folding.held.iter().enumerate() {
             part.known.insert((*held, Vec::new()), Made::Held(nth));
         }
@@ -1335,7 +1540,7 @@ impl Writer<'_> {
         let Open { dims, fold, known, starts, stores } = part;
         let known: Known = (known, starts);
         let mut nodes = Nodes::default();
-        let fold = fold.map(|OpenFold { dims, inits, next, joined }| {
+        let fold = fold.map(|OpenFold { dims, inits, next, joined, then }| {
             let inits: Vec<usize> = inits.iter().map(|init| self.element(&mut nodes, &known, init)).collect();
             for (at, made) in &known.0 {
                 let node = match made {
@@ -1348,7 +1553,7 @@ impl Writer<'_> {
             }
             let next = next.iter().map(|next| self.element(&mut nodes, &known, next)).collect();
             let joined = joined.iter().map(|joined| self.element(&mut nodes, &known, joined)).collect();
-            Fold { dims, inits, next, joined }
+            Fold { dims, inits, next, joined, then }
         });
         let stores = stores.into_iter().map(|Put { result, at, of, inside, by }| {
             for value in values(&known, &at) {
