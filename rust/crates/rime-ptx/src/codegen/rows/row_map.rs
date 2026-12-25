@@ -164,7 +164,10 @@ fn validate_row_map_inputs(
     facts: NvidiaTargetFacts,
 ) -> Result<(RowLaunchPlan, usize), RowSpecError> {
     if spec.target_sm != facts.target_sm {
-        return Err(RowSpecError::InvalidTargetSm);
+        return Err(RowSpecError::InvalidChainConfig);
+    }
+    if spec.uses_pdl && !facts.supports_pdl {
+        return Err(RowSpecError::PdlUnsupportedOnTarget);
     }
     validate_row_program(program, 0, facts)?;
     if program.sides().is_empty() || outputs.is_empty() {
