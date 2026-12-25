@@ -62,10 +62,10 @@ pub struct ChunkRecurrenceBwdSpec {
     /// The keys' (and queries') heads, each read by `num_heads / key_heads` value heads (`Hk < Hv`, grouped
     /// queries); zero, the value heads' own.
     pub requested_key_heads: u32,
-    /// A packed row's chunks: the entries of the table each launch reads as its last operand (`S32 [B, NC, 3]`,
-    /// each chunk's first token, its tokens and whether it starts a document), so a document starts a chunk of its
-    /// own and its state enters as zero, the table's chunks past a row's last of no tokens; zero, a row's tokens in
-    /// turn, `ceil(T / C)` chunks.
+    /// A packed row's chunks: the entries of the table each launch reads as its last operand (`S32 [B, NC, 4]`,
+    /// `heads::TABLE_WORDS`: each chunk's first token, its tokens and the 64-bit mask of the rows starting a
+    /// document in it), so each document's state enters as zero at its first row, whole in a chunk or in part, the
+    /// table's chunks past a row's last of no tokens; zero, a row's tokens in turn, `ceil(T / C)` chunks.
     pub requested_chunks: u32,
     /// Whether the delta rule's correction reads along reads of its own, `R` (the keys' heads and width, the WY
     /// launch's and its backward's operand after the decays): an erase along a read, `S' = (I - beta k r^T) D S +
