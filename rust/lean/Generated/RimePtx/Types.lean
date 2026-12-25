@@ -463,7 +463,7 @@ structure codegen.tma.BufferContract where
   dims : Array Std.U64 5#usize
 
 /-- [rime_ptx::codegen::attention::AttentionMask]
-    Source: 'crates/rime-ptx/src/codegen/attention/mod.rs', lines 90:0-94:1
+    Source: 'crates/rime-ptx/src/codegen/attention/mod.rs', lines 96:0-100:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.attention.AttentionMask where
@@ -635,7 +635,7 @@ structure codegen.attention.plan.AttentionLaunchPlan where
   swizzle : codegen.ir.SwizzleMode
 
 /-- [rime_ptx::codegen::attention::plan::PrefillTileConfig]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 174:0-200:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 174:0-204:1
     Visibility: public -/
 structure codegen.attention.plan.PrefillTileConfig where
   family : codegen.legalize.NvidiaIsaFamily
@@ -648,6 +648,7 @@ structure codegen.attention.plan.PrefillTileConfig where
   stages : Std.U32
   cta_div : Std.U32
   one_tile : Bool
+  walks_keys : Bool
   key_grads : Bool
   query_grads : Bool
   keeps_probabilities : Bool
@@ -656,7 +657,7 @@ structure codegen.attention.plan.PrefillTileConfig where
   split_grads : Bool
 
 /-- [rime_ptx::codegen::attention::plan::PrefillResources]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 240:0-245:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 244:0-249:1
     Visibility: public -/
 structure codegen.attention.plan.PrefillResources where
   smem_bytes : Std.U32

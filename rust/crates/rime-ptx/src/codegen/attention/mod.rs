@@ -82,7 +82,13 @@ pub fn output_over_scores(is_bwd: bool, mask: AttentionMask, (block_q, block_kv)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AttentionDirection {
     Forward,
+    /// The backward that holds a tile of keys and walks the tiles of queries that reach it: every gradient, `dQ` added
+    /// up over the key tiles.
     BackwardDkvDq,
+    /// The backward's pass of the queries' gradient alone, which holds a tile of queries and their output gradient and
+    /// walks the tiles of keys they reach, as a forward does: `dQ` stays in the CTA until it is whole, which no other
+    /// CTA adds into, and its rows' rotations turn back there (`AttentionSurface::rope_pullback`).
+    BackwardDq,
 }
 
 /// Masking mode for attention score tiles.
@@ -349,10 +355,26 @@ impl AttentionCodegenSpec {
         checked_tile_cols(self.dtype, self.value_dim).unwrap_or(0)
     }
 
+    /// Whether the call is a backward, of any of its passes.
+    pub(super) const fn backward(&self) -> bool {
+        !matches!(self.direction, AttentionDirection::Forward)
+    }
+
+    /// Whether a CTA holds a tile of queries and walks tiles of keys: a forward, and the backward's pass of the queries'
+    /// gradient (`AttentionDirection::BackwardDq`); else it holds a tile of keys and walks tiles of queries.
+    pub(super) const fn walks_keys(&self) -> bool {
+        matches!(self.direction, AttentionDirection::Forward | AttentionDirection::BackwardDq)
+    }
+
+    /// Whether the backward holds the keys' and values' gradients (any but a backward of the queries alone).
+    pub(super) const fn makes_key_grads(&self) -> bool {
+        matches!(self.direction, AttentionDirection::BackwardDkvDq) && !self.surface.dq_only
+    }
+
     /// Whether each tile of keys of a Blackwell backward takes two CTAs (`backward_columns`): one accumulates `dV`, the
     /// other `dK` and `dQ`. A backward of the queries alone holds neither.
     pub(super) fn splits_key_gradients(&self) -> bool {
-        splits_key_tile(self.block_kv, self.head_cols(), self.value_cols(), !self.surface.dq_only)
+        splits_key_tile(self.block_kv, self.head_cols(), self.value_cols(), self.makes_key_grads())
     }
 
     /// Blackwell backward: whether those probabilities take a tile of their own (`owns_probability_tile`).
@@ -362,7 +384,7 @@ impl AttentionCodegenSpec {
             self.block_kv,
             self.head_cols(),
             self.value_cols(),
-            !self.surface.dq_only,
+            self.makes_key_grads(),
             self.surface.keeps_probabilities(),
         )
     }
@@ -370,7 +392,7 @@ impl AttentionCodegenSpec {
     /// The parts of the value head's columns that a forward's CTAs split (`plan::value_parts`), each multiplying the
     /// whole scores by its own: `%r_vpart`, from column `%r_vpart_col` on (`surface::emit_forward_heads`).
     pub(super) fn value_parts(&self) -> u32 {
-        value_parts(self.direction == AttentionDirection::BackwardDkvDq, self.value_cols())
+        value_parts(self.backward(), self.value_cols())
     }
 
     /// The consumer warpgroups of a Hopper forward whose CTA takes every part of its values
@@ -389,7 +411,7 @@ impl AttentionCodegenSpec {
 
     /// The columns of the value head's tile that a CTA multiplies by: its part's (`plan::value_part`).
     pub(super) fn value_part(&self) -> u32 {
-        value_part(self.direction == AttentionDirection::BackwardDkvDq, self.value_cols())
+        value_part(self.backward(), self.value_cols())
     }
 
     /// The `N` of `P · V` over the CTA's part of the values that `cta_div` CTAs share (`plan::pair_value_cols`), which
@@ -453,7 +475,7 @@ impl AttentionCodegenSpec {
             return u32::MAX;
         }
         max_walked_tiles_for_mask(
-            matches!(self.direction, AttentionDirection::Forward),
+            self.walks_keys(),
             self.walk_mask(),
             self.tile_tokens(),
             self.block_kv,
@@ -474,7 +496,7 @@ impl AttentionCodegenSpec {
     pub(super) fn tile_family(&self) -> Result<(NvidiaIsaFamily, u32), IsaLegalityError> {
         let family = products_family(isa_family_for(self.target_sm)?, self.dtype);
         let is_blackwell_dc = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-        let is_bwd = matches!(self.direction, AttentionDirection::BackwardDkvDq);
+        let is_bwd = self.backward();
         if is_bwd && self.uses_cta_group_2 {
             return Err(IsaLegalityError::CtaGroup2UnsupportedOnTarget);
         }
@@ -519,7 +541,7 @@ impl AttentionCodegenSpec {
     pub fn to_isa_request(&self) -> Result<(IsaRequest, u32, u32, u32, bool), IsaLegalityError> {
         let (family, cta_div) = self.tile_family()?;
         let is_blackwell_dc = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-        let is_bwd = matches!(self.direction, AttentionDirection::BackwardDkvDq);
+        let is_bwd = self.backward();
         let local_q = self.block_q / cta_div;
         let local_dv = self.pv_cols(cta_div) / cta_div;
         let res = derive_prefill_resources(PrefillTileConfig {
@@ -533,7 +555,8 @@ impl AttentionCodegenSpec {
             stages: self.stages,
             cta_div,
             one_tile: output_over_scores(is_bwd, self.walk_mask(), (self.block_q, self.block_kv), &self.surface),
-            key_grads: !self.surface.dq_only,
+            walks_keys: is_bwd && self.walks_keys(),
+            key_grads: self.makes_key_grads(),
             query_grads: !self.surface.delta,
             keeps_probabilities: self.surface.keeps_probabilities(),
             staged_key_bytes: self.surface.staged_key_bytes(self.head_dim, self.value_dim),
@@ -724,6 +747,14 @@ pub fn plan_attention_with_facts(
             forward || surface.delta || !(back.query || back.key) || back.key && surface.dq_only || !rope_fits(back.rope, spec.head_dim)
         })
         || surface.deterministic && forward
+        // The pass of the queries' gradient makes `dQ` (not a delta call's `D`), turns back the queries' rotations alone
+        // and of the bias's gradient the rows' sums alone (a separable bias's): a key's terms, each logit's and the keys'
+        // rotations are the pass of the keys' gradients'.
+        || spec.direction == AttentionDirection::BackwardDq
+            && (surface.dq_only
+                || surface.delta
+                || surface.rope_pullback.is_some_and(|back| back.key)
+                || surface.bias_grads && surface.bias != Some(Bias::Separable))
         // A deterministic call orders the key tiles' adds into `dQ` (and a separable bias's query terms); a bias's
         // gradient that CTAs of several rows, heads or key tiles share has no order.
         // A deterministic call's adds into one word come in a fixed order: those of one CTA's warps in their order
@@ -769,9 +800,7 @@ pub fn plan_attention_with_facts(
         packed_heads: packed,
         ..spec.clone()
     };
-    if matches!(normalized_spec.direction, AttentionDirection::BackwardDkvDq)
-        && normalized_spec.cluster_ctas > 1
-    {
+    if normalized_spec.backward() && normalized_spec.cluster_ctas > 1 {
         return Err(AttentionPlanError::Legalize(
             IsaLegalityError::ClusterExceedsHardwareLimit {
                 ctas: normalized_spec.cluster_ctas,
@@ -857,7 +886,7 @@ pub fn plan_attention_with_facts(
         ..req
     };
     legalize_nvidia_request_with_facts(pv_req, facts).map_err(AttentionPlanError::Legalize)?;
-    if matches!(normalized_spec.direction, AttentionDirection::BackwardDkvDq) {
+    if normalized_spec.makes_key_grads() {
         for width in [normalized_spec.head_cols(), normalized_spec.value_cols()] {
             let dk_dv_req = IsaRequest {
                 tile_m: normalized_spec.block_kv,
@@ -915,24 +944,25 @@ pub fn emit_attention_ptx_with_facts(
         (AttentionDirection::Forward, NvidiaIsaFamily::AmpereAdaMmaSync) => {
             build_mma_sync_attn_kernel(spec, threads_per_block, false)
         }
+        // Either pass of a backward: a walk of the queries, or of the keys (`AttentionCodegenSpec::walks_keys`).
         (AttentionDirection::BackwardDkvDq, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
             bwd::build_blackwell_tcgen05_attn_bwd_kernel(spec, tmem_columns, threads_per_block)
         }
-        (AttentionDirection::BackwardDkvDq, NvidiaIsaFamily::HopperWgmmaTma) => {
+        (AttentionDirection::BackwardDq, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
+            bwd::build_blackwell_tcgen05_attn_dq_kernel(spec, tmem_columns, threads_per_block)
+        }
+        (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, NvidiaIsaFamily::HopperWgmmaTma) => {
             bwd::build_hopper_wgmma_attn_bwd_kernel(spec, threads_per_block)
         }
-        (AttentionDirection::BackwardDkvDq, NvidiaIsaFamily::BlackwellConsumerMmaTma) => {
+        (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, NvidiaIsaFamily::BlackwellConsumerMmaTma) => {
             bwd::build_mma_sync_attn_bwd_kernel(spec, threads_per_block, true)
         }
-        (AttentionDirection::BackwardDkvDq, NvidiaIsaFamily::AmpereAdaMmaSync) => {
+        (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, NvidiaIsaFamily::AmpereAdaMmaSync) => {
             bwd::build_mma_sync_attn_bwd_kernel(spec, threads_per_block, false)
         }
     };
 
-    let emitter = match spec.direction {
-        AttentionDirection::Forward => Emitter::AttentionForward,
-        AttentionDirection::BackwardDkvDq => Emitter::AttentionBackward,
-    };
+    let emitter = if spec.backward() { Emitter::AttentionBackward } else { Emitter::AttentionForward };
     certify_kernel(emitter, facts, plan, tmem_columns, kernel, planned.formal_abi)
 }
 
@@ -1113,13 +1143,17 @@ fn build_attention_formal_abi(
         if !spec.delta_walks() {
             args.push(if surface.delta { out_rows(f32_mask, spec.value_dim) } else { stats });
         }
-        let dq_init = args.len() as u8;
-        args.push(if surface.delta { stats } else { out_rows(f32_mask, spec.head_dim) });
+        // A walk of the keys writes every element of `dQ`, which no other CTA adds into: it takes no zeros.
+        let dq_init = (!spec.walks_keys()).then(|| {
+            args.push(if surface.delta { stats } else { out_rows(f32_mask, spec.head_dim) });
+            (args.len() - 1) as u8
+        });
+        let ptrs_end = dq_init.unwrap_or(args.len() as u8);
         roles.push(if uses_tma { Role::TmaInput(d_out) } else { Role::DeviceArg(d_out) });
-        roles.extend((d_out + 1..dq_init).map(Role::DeviceArg));
+        roles.extend((d_out + 1..ptrs_end).map(Role::DeviceArg));
         roles.push(Role::DeviceRet(0));
         let mut rets = vec![if surface.delta { stats } else { out_rows(f32_mask, spec.head_dim) }];
-        if !surface.dq_only {
+        if spec.makes_key_grads() {
             roles.extend([Role::DeviceRet(1), Role::DeviceRet(2)]);
             rets.extend([
                 rows_like(f32_mask, k, Dim::Fixed(spec.head_dim.into()), None),
@@ -1136,10 +1170,11 @@ fn build_attention_formal_abi(
         }
         // A call that takes turns (`bwd::takes_turns`): its turns, a word a head and tile of queries, and a deterministic
         // one's ticket, each counted up from an operand of zeros that is its storage and returned, as `dQ` is.
-        let mut aliases = vec![AliasRule { arg_index: dq_init, ret_index: 0, required: true }];
+        let mut aliases: Vec<AliasRule> =
+            dq_init.map(|arg_index| AliasRule { arg_index, ret_index: 0, required: true }).into_iter().collect();
         let turns = buffer(i32_mask, &stats.dims[..stats.rank.unwrap_or(0) as usize], None);
         let ticket = buffer(i32_mask, &[Dim::Fixed(1)], None);
-        for (takes, counter) in [(bwd::takes_turns(spec), turns), (surface.deterministic, ticket)] {
+        for (takes, counter) in [(bwd::takes_turns(spec), turns), (bwd::draws_tickets(spec), ticket)] {
             if takes {
                 aliases.push(AliasRule { arg_index: args.len() as u8, ret_index: rets.len() as u8, required: true });
                 roles.push(Role::DeviceRet(rets.len() as u8));
@@ -1411,6 +1446,16 @@ fn build_attention_formal_abi(
             ],
             [spec.cluster_ctas.max(1), 1, 1],
         )
+    } else if spec.walks_keys() {
+        // A walk of the keys: a forward's grid of no split or part, a CTA a tile of one head's queries.
+        (
+            [
+                GridDimRule::CeilDivArgDim { arg: q, dim: 1, div: spec.block_q, mul: 1 },
+                GridDimRule::EqArgDim { arg: q, dim: 0 },
+                GridDimRule::Fixed(if tokens { heads } else { 1 }),
+            ],
+            [1, 1, 1],
+        )
     } else {
         let ctas = if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) && spec.splits_key_gradients() {
             2
@@ -1481,7 +1526,7 @@ pub(super) fn attention_params(spec: &AttentionCodegenSpec, uses_tma: bool) -> V
                 params.push(PtxParam { name: "ptr_q_prologued".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             }
         }
-        AttentionDirection::BackwardDkvDq => {
+        AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq => {
             if uses_tma {
                 params.push(PtxParam { name: "tmap_do".into(), kind: PtxParamKind::TensorMap });
             } else {
@@ -1495,7 +1540,7 @@ pub(super) fn attention_params(spec: &AttentionCodegenSpec, uses_tma: bool) -> V
                 params.push(PtxParam { name: "ptr_d_row".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             }
             params.push(PtxParam { name: "ptr_dq".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            if !spec.surface.dq_only {
+            if spec.makes_key_grads() {
                 params.push(PtxParam { name: "ptr_dk".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
                 params.push(PtxParam { name: "ptr_dv".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             }
@@ -1506,7 +1551,7 @@ pub(super) fn attention_params(spec: &AttentionCodegenSpec, uses_tma: bool) -> V
             if bwd::takes_turns(spec) {
                 params.push(PtxParam { name: "ptr_turns".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             }
-            if spec.surface.deterministic {
+            if bwd::draws_tickets(spec) {
                 params.push(PtxParam { name: "ptr_ticket".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             }
         }
@@ -1640,7 +1685,7 @@ fn emit_tile_cut_check(
 
 /// Emits KV loop start & end token bounds `%r_kv` / `%r_kv_end` (early-skipping fully masked tiles), narrowed to the keys
 /// the block's spans reach: every one of the CTA's `threads` runs it, with 8 bytes a warp of shared memory at `slots_off`.
-fn emit_kv_loop_bounds(body: &mut Vec<String>, spec: &AttentionCodegenSpec, threads: u32, slots_off: u32) {
+pub(super) fn emit_kv_loop_bounds(body: &mut Vec<String>, spec: &AttentionCodegenSpec, threads: u32, slots_off: u32) {
     body.push("mov.u32 %r_kv, 0;".into());
     body.push("mov.u32 %r_kv_end, %r_seq_kv;".into());
     let tokens = spec.tile_tokens();
@@ -6749,6 +6794,72 @@ mod tests {
                         let idx = (kv_h * skv + ki) * d + j;
                         assert_eq!(got_dk[idx], 0.0, "empty kv tile {sm:?} dK[{idx}]");
                         assert_eq!(got_dv[idx], 0.0, "empty kv tile {sm:?} dV[{idx}]");
+                    }
+                }
+            }
+
+            // The pass of the queries' gradient alone holds each tile of queries and walks the key tiles its bits reach:
+            // every element of `dQ` written over a buffer of garbage, and the rows that see no key exactly nothing.
+            let dq_spec = AttentionCodegenSpec {
+                symbol: format!("rime_attn_bits_skip_dq_{sm:?}"),
+                direction: AttentionDirection::BackwardDq,
+                ..bwd_spec.clone()
+            };
+            let dq_k = emit_attention_ptx(&dq_spec).unwrap();
+            let tma = |buf: usize, batches: usize, rows: usize| ParamVal::Tma3d {
+                buf,
+                batches: batches as u32,
+                rows: rows as u32,
+                cols: d as u32,
+                box_rows: 64,
+                box_cols: d as u32,
+                elem_bytes: 2,
+            };
+            let dq_res = run_ptx_grid_3d(
+                &dq_k.ptx_text,
+                [sq.div_ceil(64) as u32, hq as u32, 1],
+                dq_k.threads_per_block,
+                dq_k.smem_bytes,
+                &[
+                    ("tmap_q", tma(0, hq, sq)),
+                    ("tmap_k", tma(1, hkv, skv)),
+                    ("tmap_v", tma(2, hkv, skv)),
+                    ("tmap_do", tma(3, hq, sq)),
+                    ("ptr_lse", ParamVal::Buf(4)),
+                    ("ptr_lse_tail", ParamVal::Buf(5)),
+                    ("ptr_d_row", ParamVal::Buf(6)),
+                    ("ptr_dq", ParamVal::Buf(7)),
+                    ("ptr_span_start", ParamVal::Buf(8)),
+                    ("ptr_span_end", ParamVal::Buf(9)),
+                    ("ptr_key_bits", ParamVal::Buf(10)),
+                    ("seq_q", ParamVal::U32(sq as u32)),
+                    ("seq_kv", ParamVal::U32(skv as u32)),
+                    ("scale_log2e", ParamVal::F32(scale_log2e)),
+                    ("key_words", ParamVal::U32(key_words as u32)),
+                ],
+                vec![
+                    bf16_bytes(&q),
+                    bf16_bytes(&k),
+                    bf16_bytes(&v),
+                    bf16_bytes(&d_o),
+                    fwd_res.buffers[4].clone(),
+                    fwd_res.buffers[5].clone(),
+                    f32_bytes(&d_row),
+                    vec![0xAAu8; hq * sq * d * 4],
+                    s32_bytes(&span_start),
+                    s32_bytes(&span_end),
+                    s32_bytes(&key_bits),
+                ],
+            );
+            let walked_dq = read_f32s(&dq_res.buffers[7]);
+            for (i, want) in ref_dq.iter().enumerate() {
+                let got = f64::from(walked_dq[i]);
+                assert!((got - want).abs() < 3e-2 * want.abs().max(1.0), "queries' pass {sm:?} dQ[{i}] got={got} ref={want}");
+            }
+            for h in 0..hq {
+                for qi in 64..128 {
+                    for j in 0..d {
+                        assert_eq!(walked_dq[(h * sq + qi) * d + j], 0.0, "queries' pass {sm:?}: a row of no key {h}:{qi}:{j}");
                     }
                 }
             }

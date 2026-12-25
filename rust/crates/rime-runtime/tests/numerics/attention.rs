@@ -950,7 +950,7 @@ fn surface_spec(
     let planned = || {
         let kind = match direction {
             AttentionDirection::Forward => AttentionScheduleKind::PrefillForward,
-            AttentionDirection::BackwardDkvDq => AttentionScheduleKind::PrefillBackward,
+            AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq => AttentionScheduleKind::PrefillBackward,
         };
         let req = AttentionPlanRequest {
             batch: call.batch as u32,

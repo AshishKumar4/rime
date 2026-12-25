@@ -920,6 +920,10 @@ impl Stage4FamilyPlan {
                 direction: AttentionDirection::BackwardDkvDq,
                 ..
             } => "rime_s4_attn_bwd",
+            Self::Attention {
+                direction: AttentionDirection::BackwardDq,
+                ..
+            } => "rime_s4_attn_dq",
             Self::Recurrence { .. } => "rime_s4_rec",
         };
         format!("{prefix}_{}", &hex[..16])
@@ -1179,6 +1183,7 @@ impl Stage4FamilyPlan {
                     AttentionDirection::Forward => 0,
                     // A delta call's form after the backward's: 2 of `O`, 3 of the walk's products.
                     AttentionDirection::BackwardDkvDq => 1 + u8::from(surface.delta) + u8::from(surface.delta_products),
+                    AttentionDirection::BackwardDq => 4,
                 });
                 out.push(mma_dtype_to_u8(dtype));
                 let (mask_tag, win_size) = attention_mask_to_wire(mask);
@@ -1295,6 +1300,7 @@ impl Stage4FamilyPlan {
                     1 => (AttentionDirection::BackwardDkvDq, false, false),
                     2 => (AttentionDirection::BackwardDkvDq, true, false),
                     3 => (AttentionDirection::BackwardDkvDq, true, true),
+                    4 => (AttentionDirection::BackwardDq, false, false),
                     v => return Err(XlaError::Wire(format!("unknown AttentionDirection {v}"))),
                 };
                 let dtype = mma_dtype_from_u8(cur.read_u8()?)?;
@@ -1309,7 +1315,7 @@ impl Stage4FamilyPlan {
                 let head_dim = cur.read_u32()?;
                 let stages = cur.read_u32()?;
                 let cluster_ctas = cur.read_u32()?;
-                if matches!(direction, AttentionDirection::BackwardDkvDq) && cluster_ctas > 1 {
+                if direction != AttentionDirection::Forward && cluster_ctas > 1 {
                     return Err(XlaError::Wire(
                         "Attention backward does not support cluster_ctas > 1".into(),
                     ));
@@ -1516,7 +1522,7 @@ fn build_family_plan(
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
-            if matches!(direction, AttentionDirection::BackwardDkvDq) && cluster_ctas > 1 {
+            if direction != AttentionDirection::Forward && cluster_ctas > 1 {
                 return Ok(Err(
                     "Attention backward does not support cluster_ctas > 1".into(),
                 ));
@@ -1603,11 +1609,12 @@ fn build_family_plan(
                             query_grads: !surface.delta,
                             delta_of_output: surface.delta && !surface.delta_products,
                         },
+                        AttentionDirection::BackwardDq => BackwardMakes { key_grads: false, query_grads: true, delta_of_output: false },
                     };
                     let plan_req = AttentionPlanRequest {
                         kind: match direction {
                             AttentionDirection::Forward => AttentionScheduleKind::PrefillForward,
-                            AttentionDirection::BackwardDkvDq => {
+                            AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq => {
                                 AttentionScheduleKind::PrefillBackward
                             }
                         },
@@ -1684,7 +1691,7 @@ fn build_family_plan(
                     )
                 }
             } else {
-                let is_bwd = matches!(direction, AttentionDirection::BackwardDkvDq);
+                let is_bwd = direction != AttentionDirection::Forward;
                 if is_bwd && uses_cta_group_2 {
                     return Ok(Err(
                         "Attention backward does not support uses_cta_group_2".into(),
@@ -1787,6 +1794,7 @@ fn build_family_plan(
                                         stages: st,
                                         cta_div,
                                         one_tile: output_over_scores(is_bwd, walk_mask, (bq, bkv), &surface),
+                                        walks_keys: false,
                                         key_grads: !surface.dq_only,
                                         query_grads: !surface.delta,
                                         keeps_probabilities: surface.keeps_probabilities(),

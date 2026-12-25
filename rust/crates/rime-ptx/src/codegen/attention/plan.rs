@@ -184,6 +184,10 @@ pub struct PrefillTileConfig {
     pub cta_div: u32,
     /// Whether every CTA walks a single tile of keys (`walks_one_key_tile`).
     pub one_tile: bool,
+    /// Backward: whether the CTA holds a tile of queries and their output gradient and walks the tiles of keys and values
+    /// on its ring (the pass of the queries' gradient, `AttentionDirection::BackwardDq`), staging `dS` alone; else it
+    /// holds a tile of keys and values and walks the tiles of queries.
+    pub walks_keys: bool,
     /// Backward: whether the CTA makes the gradients of its keys and values, beside the queries'.
     pub key_grads: bool,
     /// Backward: whether the CTA makes the queries' gradient. A delta call (`D` alone) makes no gradient.
@@ -1704,12 +1708,23 @@ pub const fn backward_columns(
     }
 }
 
-/// Tensor-memory columns of a prefill CTA (`p_cols` those `P` packs into): backward, `backward_columns`; forward, each
+/// Tensor-memory columns of a Blackwell backward's walk of the keys (`AttentionDirection::BackwardDq`): `dQ`'s `head_dim`
+/// columns, which hold it across the walk, then the scores' `block_kv` and `dP`'s beside them.
+pub const fn walk_columns(block_kv: u32, head_dim: u32) -> Option<u32> {
+    match block_kv.checked_mul(2) {
+        Some(two) => head_dim.checked_add(two),
+        None => None,
+    }
+}
+
+/// Tensor-memory columns of a prefill CTA (`p_cols` those `P` packs into): backward, `backward_columns`, and a walk of the
+/// keys' `walk_columns` beside them (`walks_keys`); forward, each
 /// softmax warpgroup's scores and output (`value_dim` wide). Where a CTA walks one tile of keys, a warpgroup's output lies
 /// over its scores past `P`, which nothing reads once `P` is written.
 #[allow(clippy::too_many_arguments)] fn derive_prefill_tmem(
     family: NvidiaIsaFamily,
     is_bwd: bool,
+    walks_keys: bool,
     one_tile: bool,
     local_q: u32,
     block_kv: u32,
@@ -1725,10 +1740,17 @@ pub const fn backward_columns(
         return Ok(0);
     }
     let needed = if is_bwd {
-        match backward_columns(block_kv, head_dim, value_dim, key_grads, query_grads) {
+        let columns = match backward_columns(block_kv, head_dim, value_dim, key_grads, query_grads) {
             Some((columns, _)) => columns,
             None => return Err(AttentionPlanError::TmemBudgetExceeded),
-        }
+        };
+        // A walk of the keys holds `dQ` across it beside the scores and `dP` (`walk_columns`).
+        let walk = match walk_columns(block_kv, head_dim) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::TmemBudgetExceeded),
+        };
+        let floor = if walks_keys { walk } else { 0 };
+        if floor > columns { floor } else { columns }
     } else if one_tile {
         let consumers = blackwell_prefill_consumers(local_q);
         let past_p = match p_cols.checked_add(value_dim) {
@@ -1980,12 +2002,24 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        let q_total = match q_stage.checked_mul(cfg.stages) {
+        // The tiles the CTA holds, and those each stage of its ring holds: the keys and values, and a query tile and its
+        // output gradient, or the other way round where it walks the keys (`walks_keys`).
+        let held = if cfg.walks_keys { q_stage } else { kv2 };
+        let staged = if cfg.walks_keys { kv2 } else { q_stage };
+        let q_total = match staged.checked_mul(cfg.stages) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        // `P` and `dS`, which a delta call stages neither of (its threads keep `P`, `query_grads` false).
-        let p2 = match p_bytes.checked_mul(if cfg.query_grads { 2 } else { 0 }) {
+        // `P` and `dS`, which a delta call stages neither of (its threads keep `P`, `query_grads` false), and of which
+        // a walk of the keys stages `dS` alone (it makes no `dV`).
+        let p_tiles = if cfg.walks_keys {
+            1
+        } else if cfg.query_grads {
+            2
+        } else {
+            0
+        };
+        let p2 = match p_bytes.checked_mul(p_tiles) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
@@ -2002,7 +2036,7 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        let s1 = match bwd_hdr.checked_add(kv2) {
+        let s1 = match bwd_hdr.checked_add(held) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
@@ -2020,6 +2054,27 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
+        // A walk of the keys writes `dQ` through an fp32 tile over the tiles it held and its ring, past the header: its
+        // rows of `head_dim` words and 8 more (`bwd::query_grads_pitch`). Its CTA makes no `dV`, whose probabilities a
+        // third tile would hold (`owns_probability_tile` of no key gradients).
+        let words = match cfg.head_dim.checked_mul(4) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let pitch = match words.checked_add(32) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let dq_tile = match local_q.checked_mul(pitch) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let dq_reach = match bwd_hdr.checked_add(dq_tile) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let dq_floor = if cfg.walks_keys { dq_reach } else { 0 };
+        let s3 = if dq_floor > s3 { dq_floor } else { s3 };
         let owns = owns_probability_tile(
             cfg.family,
             cfg.block_kv,
@@ -2088,7 +2143,10 @@ fn compute_prefill_smem_for_cfg(
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
         // A stage's barriers (`ring_barrier_bytes`) and its keys' word where the walk skips tiles.
-        let per_stage = ring_barrier_bytes(cfg.family, local_dv, cfg.staged_key_bytes, cfg.stages) + 4;
+        let per_stage = match ring_barrier_bytes(cfg.family, local_dv, cfg.staged_key_bytes, cfg.stages).checked_add(4) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
         let trailer_bars = match cfg.stages.checked_mul(per_stage) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
@@ -2157,6 +2215,7 @@ pub fn derive_prefill_resources(
     let tmem_columns = derive_prefill_tmem(
         cfg.family,
         cfg.is_bwd,
+        cfg.walks_keys,
         cfg.one_tile,
         local_q,
         cfg.block_kv,
@@ -2231,6 +2290,7 @@ pub fn derive_prefill_resources(
             stages,
             cta_div: 1,
             one_tile: walks_one_key_tile(is_bwd, mask, block_q, block_kv),
+            walks_keys: false,
             key_grads: !is_bwd || makes.key_grads,
             query_grads: !is_bwd || makes.query_grads,
             keeps_probabilities: keeps,
@@ -2368,7 +2428,8 @@ fn pick_prefill_for_stages(
             // A tile of 64 rows where its CTA takes every part of the values (`hopper_value_warpgroups`), whose scores
             // no part's CTA then finds again, or where two warpgroups' registers would not hold its part of them
             // (`hopper_rows_hold_values`).
-            let (takes, holds) = (hopper_takes_parts(req), hopper_rows_hold_values(128, req.value_dim));
+            let takes = hopper_takes_parts(req);
+            let holds = hopper_rows_hold_values(128, req.value_dim);
             pick_prefill_rows(req, facts, if takes || !holds { 64 } else { 128 }, stages)
         }
         _ => {

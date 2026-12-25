@@ -698,7 +698,7 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
     if spec.keeps_tail() {
         f32s.extend(["%f_lse_tail", "%f_lse_ta"].map(String::from));
         preds.push("%p_lse_tf".into());
-        if spec.direction == AttentionDirection::BackwardDkvDq {
+        if spec.backward() {
             u64s.push("%rd_lse_tail".into());
             f32s.extend(slots.iter().map(|slot| format!("%f_lse_tail{slot}")));
         }
@@ -770,7 +770,7 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
     }
     decls.extend(gate_registers(spec));
     decls.extend(prologue_registers(spec));
-    if spec.direction == AttentionDirection::BackwardDkvDq {
+    if spec.backward() {
         decls.extend(super::bwd::turn_registers(spec));
     }
     decls
@@ -943,6 +943,42 @@ pub(super) fn emit_backward_heads(body: &mut Vec<String>, spec: &AttentionCodege
     }
 }
 
+/// Emits `%r_bid_bh`, `%r_bid_kv`, `%r_batch`, `%r_q_head` and `%r_kv_head` of a CTA of a backward's walk of the keys
+/// (`AttentionCodegenSpec::walks_keys`), which holds a tile of one head's queries: its grid is a forward's of no split or
+/// part, `(query tiles, BH, 1)` for `[BH, S, D]` and `(query tiles, B, Hq)` for `[B, S, H, D]`, and its key head that of
+/// its query head's group.
+pub(super) fn emit_query_heads(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+    let (heads, kv_heads) = (spec.surface.heads, spec.kv_heads());
+    match spec.surface.layout {
+        AttentionLayout::Bhsd => {
+            body.push("mov.u32 %r_bid_bh, %ctaid.y;".into());
+            emit_divide(body, "%r_bid_kv", "%r_bid_bh", spec.gqa_ratio);
+            if spec.reads_rows() {
+                emit_divide(body, "%r_batch", "%r_bid_bh", heads);
+                body.extend([format!("mul.lo.u32 %r_q_head, %r_batch, {heads};"), "sub.u32 %r_q_head, %r_bid_bh, %r_q_head;".into()]);
+                emit_divide(body, "%r_kv_head", "%r_q_head", spec.gqa_ratio);
+            }
+        }
+        AttentionLayout::Bshd => {
+            body.extend([
+                "mov.u32 %r_batch, %ctaid.y;".into(),
+                "mov.u32 %r_q_head, %ctaid.z;".into(),
+                format!("mad.lo.u32 %r_bid_bh, %r_batch, {heads}, %r_q_head;"),
+            ]);
+            emit_divide(body, "%r_kv_head", "%r_q_head", spec.gqa_ratio);
+            body.push(format!("mad.lo.u32 %r_bid_kv, %r_batch, {kv_heads}, %r_kv_head;"));
+        }
+    }
+}
+
+/// Zeroes the sums of a separable bias's gradient over a thread's two rows (`%f_grow0`, `%f_grow1`), which a walk of the
+/// keys adds every tile's part into (`bwd::emit_query_grads_out`).
+pub(super) fn emit_bias_rows_zero(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+    if bias_sums_rows(spec) {
+        body.extend(["mov.f32 %f_grow0, 0f00000000;".into(), "mov.f32 %f_grow1, 0f00000000;".into()]);
+    }
+}
+
 /// `dst = src / by` for a constant `by`.
 fn emit_divide(body: &mut Vec<String>, dst: &str, src: &str, by: u32) {
     if by == 1 {
@@ -1033,7 +1069,7 @@ pub(super) fn emit_surface_setup(body: &mut Vec<String>, spec: &AttentionCodegen
             "@%p_valid min.f32 %f_fill, %f_fill, 0f7F7FFFFF;".into(),
         ]);
     }
-    if spec.keeps_tail() && spec.direction == AttentionDirection::BackwardDkvDq {
+    if spec.keeps_tail() && spec.backward() {
         pointer(body, "%rd_lse_tail", "ptr_lse_tail");
     }
     if let Some(dropout) = spec.surface.dropout {
