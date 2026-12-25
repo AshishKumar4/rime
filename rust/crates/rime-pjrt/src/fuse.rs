@@ -11,7 +11,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rime_xla::loops::{
-    self, Buffer, Fold, Index, Loops, MOST_BUFFERS, Part, Sort, Store, Ty, has_binary, has_reduction, has_unary,
+    self, BLOCK, Buffer, Fold, Index, Loops, MOST_BUFFERS, Part, Phases, Sort, Store, Ty, has_binary, has_reduction,
+    has_unary,
 };
 
 use crate::frames::{Doing, Frame, Turns, Work};
@@ -616,7 +617,8 @@ impl Fuser<'_> {
                 Err(group) => work.extend(groups[group].take().and_then(|group| self.finish(group))),
             }
         }
-        Frame { args, work: beside(work, &self.same), results }
+        let device = u64::from(self.processors) * THREADS;
+        Frame { args, work: after(beside(work, &self.same), device), results }
     }
 
     fn shapes(&self, values: &[Value]) -> Vec<Shape> {
@@ -723,6 +725,58 @@ fn beside(work: Vec<Work>, same: &HashMap<Value, Value>) -> Vec<Work> {
         joined.push(next);
     }
     joined
+}
+
+/// `work` with each loops that waits for the loops or phases just before it, where both are of a block's steps or
+/// fewer on a device of `device` threads, as a phase after them: a chain of small loops is then one launch.
+fn after(work: Vec<Work>, device: u64) -> Vec<Work> {
+    // The steps of each phase of it are a block's or fewer, and nothing of it is updated in place.
+    let small = |work: &Work| match &work.doing {
+        Doing::Loops(loops) => loops.in_place.is_empty() && loops.steps(device).is_ok_and(|steps| steps <= BLOCK),
+        Doing::Phases(_) => true,
+        _ => false,
+    };
+    let mut chained: Vec<Work> = Vec::with_capacity(work.len());
+    for next in work {
+        let joins = chained.last().is_some_and(|before| {
+            let waits = next.reads.iter().any(|value| before.writes.contains(value));
+            let more = next.reads.iter().filter(|value| !before.reads.contains(value) && !before.writes.contains(value));
+            let fits = before.reads.len() + more.count() + before.writes.len() + next.writes.len() <= MOST_BUFFERS;
+            waits && fits && small(before) && small(&next) && matches!(next.doing, Doing::Loops(_))
+        });
+        match chained.pop() {
+            Some(before) if joins => chained.push(phase_after(before, next)),
+            before => {
+                chained.extend(before);
+                chained.push(next);
+            }
+        }
+    }
+    chained
+}
+
+/// The phases of `before`, its loops or phases, then the loops of `next` as one more: each input of those that `before`
+/// writes is bound to the output that does.
+fn phase_after(before: Work, next: Work) -> Work {
+    let (mut phases, mut reads) = match before.doing {
+        Doing::Loops(loops) => {
+            let bound = vec![None; loops.inputs.len()];
+            (Phases { phases: vec![*loops], bound: vec![bound] }, before.reads)
+        }
+        Doing::Phases(phases) => (*phases, before.reads),
+        _ => unreachable!("only loops and phases have phases after them"),
+    };
+    let Doing::Loops(loops) = next.doing else { unreachable!("only loops are a phase") };
+    // Each of `before`'s outputs, by the phase and the place in it that stores it.
+    let stored: Vec<(usize, usize)> =
+        phases.phases.iter().enumerate().flat_map(|(phase, loops)| (0..loops.outputs.len()).map(move |nth| (phase, nth))).collect();
+    let bound = next.reads.iter().map(|value| before.writes.iter().position(|write| write == value).map(|at| stored[at]));
+    let bound: Vec<Option<(usize, usize)>> = bound.collect();
+    reads.extend(next.reads.iter().zip(&bound).filter(|(_, bound)| bound.is_none()).map(|(value, _)| *value));
+    phases.phases.push(*loops);
+    phases.bound.push(bound);
+    let writes = [before.writes, next.writes].concat();
+    Work { reads, writes, doing: Doing::Phases(Box::new(phases)) }
 }
 
 /// Whether loops of `before` and `next` together have no more buffers than one kernel may.

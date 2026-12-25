@@ -9,7 +9,7 @@ use rime_ptx::codegen::abi::FormalKernelAbi;
 use rime_ptx::codegen::tma::BufferContract;
 use rime_xla::XlaError;
 use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
-use rime_xla::loops::{Loops, Sort, compile_loops, compile_sort};
+use rime_xla::loops::{Loops, Phases, Sort, compile_loops, compile_phases, compile_sort};
 use rime_xla::plan::{PlanOutcome, plan_region};
 use rime_xla::stage4_gemm::COMPOSITE_STAGE4_GEMM;
 use rime_xla::stage4_gemm_ext::COMPOSITE_BATCHED_GEMM;
@@ -87,6 +87,7 @@ impl From<EmittedKernel> for Launch {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Plain {
     Loops(Loops),
+    Phases(Phases),
     Sort(Sort),
 }
 
@@ -260,6 +261,7 @@ impl Kernel {
     pub(crate) fn for_plain(plain: &Plain, target: &DeviceTarget) -> Result<Self, Error> {
         let (name, code, updates) = match plain {
             Plain::Loops(loops) => ("loops", compile_loops(loops, target), loops.in_place.clone()),
+            Plain::Phases(phases) => ("loops", compile_phases(phases, target), Vec::new()),
             Plain::Sort(sort) => ("sort", compile_sort(sort, target), Vec::new()),
         };
         let code = code.map_err(|why| match why {

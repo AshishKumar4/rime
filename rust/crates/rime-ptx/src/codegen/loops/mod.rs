@@ -45,8 +45,11 @@ use crate::codegen::tma::{BufferContract, BufferDType, target_reduces_vectors};
 
 /// Threads of a block for a loop of `steps`: whole warps, and eight at most. What is past the last step does nothing.
 const fn threads(steps: u64) -> u64 {
-    if steps > 224 { 256 } else { steps.next_multiple_of(32) }
+    if steps > BLOCK - 32 { BLOCK } else { steps.next_multiple_of(32) }
 }
+
+/// The most threads a block of a loops kernel has, and so a phase of [`Phases`].
+pub const BLOCK: u64 = 256;
 
 /// Inputs and outputs that a kernel can have together: its ABI counts its parameters in a byte.
 pub const MOST_BUFFERS: usize = u8::MAX as usize;
@@ -682,6 +685,16 @@ impl Phases {
             loops.inputs.iter().zip(bound).filter(|(_, bound)| bound.is_none()).map(|(input, _)| *input)
         });
         [given.collect(), self.phases.iter().flat_map(|loops| loops.outputs.iter().copied()).collect()]
+    }
+}
+
+impl Loops {
+    /// The steps that a launch of it takes, on a device that holds `device` threads at once: one each a block of
+    /// [`Phases`] has where there are no more than [`BLOCK`].
+    pub fn steps(&self, device: u64) -> Result<u64, LoopsError> {
+        let mut loops = self.clone();
+        loops.parts.iter_mut().for_each(Part::simplify);
+        write::steps(&loops, device)
     }
 }
 

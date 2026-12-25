@@ -445,6 +445,7 @@ impl Placer<'_> {
                 Action::Launch(kernel)
             }
             Doing::Loops(loops) => Action::Launch(self.kernel(Plain::Loops(*loops))?),
+            Doing::Phases(phases) => Action::Launch(self.kernel(Plain::Phases(*phases))?),
             Doing::Sort(sort) => Action::Launch(self.kernel(Plain::Sort(*sort))?),
             Doing::Exchange(what) | Doing::Agreed { what, .. } => {
                 let shapes = reads.iter().map(|value| self.program.values[*value].clone()).collect();

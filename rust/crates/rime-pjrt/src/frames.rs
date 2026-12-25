@@ -7,7 +7,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use rime_xla::loops::{Loops, Sort};
+use rime_xla::loops::{Loops, Phases, Sort};
 
 use crate::Error;
 use crate::exchange::{Exchange, Kind, reduced_as, together};
@@ -40,6 +40,9 @@ pub(crate) enum Doing {
     Node(Node),
     Kernel(Arc<Kernel>),
     Loops(Box<Loops>),
+    /// Loops one after another in one block: what it writes is what its phases store, in their order, and what it
+    /// reads what they are given ([`Phases::buffers`]).
+    Phases(Box<Phases>),
     /// One pass of a sort.
     Sort(Box<Sort>),
     /// Each of what it writes is what this device gets of what it reads at that place. All of a tensor is one row of
@@ -76,7 +79,12 @@ impl Work {
             Doing::Kernel(kernel) => kernel.updates.clone(),
             Doing::Loops(loops) => loops.in_place.clone(),
             Doing::Loop { .. } => (0..self.writes.len()).map(|nth| (nth, nth)).collect(),
-            Doing::Node(_) | Doing::Sort(_) | Doing::Exchange(_) | Doing::Agreed { .. } | Doing::Choose { .. } => Vec::new(),
+            Doing::Node(_)
+            | Doing::Phases(_)
+            | Doing::Sort(_)
+            | Doing::Exchange(_)
+            | Doing::Agreed { .. }
+            | Doing::Choose { .. } => Vec::new(),
         }
     }
 

@@ -198,17 +198,28 @@ pub(super) struct Body<'a> {
 }
 
 /// `loops` for a target that adds vectors of floats to memory if `sums`.
-pub(super) fn write(loops: &Loops, target: (bool, u64)) -> Result<Written, LoopsError> {
-    let shares: Vec<Shares> = loops.parts.iter().map(|part| shares(part, loops, target)).collect();
-    // The step each part starts at: the first of a warp where its threads share folds.
+/// The step each part of `shares` starts at, the first of a warp where its threads share folds, and the steps of all.
+fn laid_out(shares: &[Shares]) -> Result<(Vec<u64>, u64), LoopsError> {
     let mut starts = Vec::with_capacity(shares.len());
     let mut steps = Some(0u64);
-    for part in &shares {
+    for part in shares {
         let start = steps.and_then(|end| if part.warp { end.checked_next_multiple_of(WARP) } else { Some(end) });
         starts.push(start.unwrap_or(0));
         steps = start.and_then(|start| start.checked_add(part.threads));
     }
     let steps = steps.filter(|steps| *steps < u64::MAX).ok_or(LoopsError::TooLarge)?;
+    Ok((starts, steps))
+}
+
+/// The steps that a launch of `loops` takes, on a device of `device` threads.
+pub(super) fn steps(loops: &Loops, device: u64) -> Result<u64, LoopsError> {
+    let shares: Vec<Shares> = loops.parts.iter().map(|part| shares(part, loops, (false, device))).collect();
+    Ok(laid_out(&shares)?.1)
+}
+
+pub(super) fn write(loops: &Loops, target: (bool, u64)) -> Result<Written, LoopsError> {
+    let shares: Vec<Shares> = loops.parts.iter().map(|part| shares(part, loops, target)).collect();
+    let (starts, steps) = laid_out(&shares)?;
     let largest = loops.parts.iter().map(largest).max().unwrap_or(0).max(i128::from(steps));
     let (mut body, params) = Body::new(loops, (loops.inputs.len(), loops.outputs.len()), largest > i128::from(i32::MAX));
     let threads = super::threads(steps);
@@ -274,17 +285,11 @@ pub(super) fn write_phases(phases: &Phases, target: (bool, u64)) -> Result<Writt
     let all = || phases.phases.iter().flat_map(|loops| loops.parts.iter().map(move |part| (loops, part)));
     let shares: Vec<Vec<Shares>> =
         phases.phases.iter().map(|loops| loops.parts.iter().map(|part| shares(part, loops, target)).collect()).collect();
-    // Where each part's threads start in its phase, and how many each phase takes.
+    // Where each part's threads start in its phase, and how many the most of any phase takes.
     let mut starts: Vec<Vec<u64>> = Vec::with_capacity(shares.len());
     let mut steps = 0u64;
     for phase in &shares {
-        let mut end = 0u64;
-        let mut own = Vec::with_capacity(phase.len());
-        for part in phase {
-            let start = if part.warp { end.next_multiple_of(WARP) } else { end };
-            own.push(start);
-            end = start.checked_add(part.threads).ok_or(LoopsError::TooLarge)?;
-        }
+        let (own, end) = laid_out(phase)?;
         steps = steps.max(end);
         starts.push(own);
     }
