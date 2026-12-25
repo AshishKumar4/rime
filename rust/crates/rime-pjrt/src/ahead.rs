@@ -258,7 +258,8 @@ impl Times {
     }
 }
 
-/// How long `step` takes, or somewhat less: a kernel for its memory, or for its products where it multiplies matrices.
+/// How long `step` takes, or somewhat less: a kernel for its memory, for its products where it multiplies matrices, or
+/// for the turns of its folds where loops take many.
 fn seconds(step: &Step, tensors: &[Tensor], speeds: &Speeds) -> f64 {
     let bytes = |of: &[usize]| of.iter().map(|tensor| tensors[*tensor].shape.bytes() as f64).sum::<f64>();
     let all = bytes(&step.reads) + bytes(&step.writes);
@@ -268,7 +269,9 @@ fn seconds(step: &Step, tensors: &[Tensor], speeds: &Speeds) -> f64 {
             let turn: f64 = steps.iter().map(|step| seconds(step, tensors, speeds)).sum();
             turn * if let Until::Count(count) = until { f64::from(*count) } else { crate::partition::SOME }
         }
-        Action::Launch(kernel) => (all / speeds.memory).max(kernel.products / speeds.products),
+        Action::Launch(kernel) => {
+            (all / speeds.memory).max(kernel.products / speeds.products).max(kernel.turns / speeds.cores)
+        }
         _ => all / speeds.memory,
     }
 }
