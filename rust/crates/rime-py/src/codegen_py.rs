@@ -1059,7 +1059,9 @@ fn parse_buffer_dtype(s: &str) -> PyResult<BufferDType> {
         "f64" | "float64" => Ok(BufferDType::F64),
         "f8e4m3" | "f8e4m3fn" | "float8_e4m3fn" => Ok(BufferDType::F8E4M3Fn),
         "f8e5m2" | "float8_e5m2" => Ok(BufferDType::F8E5M2),
+        "f8e8m0" | "f8e8m0fnu" | "float8_e8m0fnu" => Ok(BufferDType::F8E8M0Fnu),
         "f4e2m1" | "f4e2m1fn" | "float4_e2m1fn" | "nvfp4" | "mxfp4" => Ok(BufferDType::F4E2M1Fn),
+        "s8" | "i8" | "int8" => Ok(BufferDType::S8),
         "u8" | "uint8" => Ok(BufferDType::U8),
         "u16" | "uint16" => Ok(BufferDType::U16),
         "s32" | "i32" | "int32" => Ok(BufferDType::S32),
@@ -4818,6 +4820,7 @@ fn codegen_plan_xla_composite<'py>(
                     Some(dims) => out.set_item("output_dims", output_dims_to_py(py, &dims)?)?,
                     None => out.set_item("output_dims", py.None())?,
                 }
+                out.set_item("splits", res.splits)?;
             }
             PlanOutcome::Declined(reason) => {
                 out.set_item("admitted", false)?;
@@ -4828,6 +4831,7 @@ fn codegen_plan_xla_composite<'py>(
                 out.set_item("result_layouts", Vec::<Vec<u32>>::new())?;
                 out.set_item("output_aliases", Vec::<(u32, u32)>::new())?;
                 out.set_item("output_dims", py.None())?;
+                out.set_item("splits", py.None())?;
             }
         },
         Err(err) => return Err(map_xla_plan_error(err)),

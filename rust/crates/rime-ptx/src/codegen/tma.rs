@@ -1137,6 +1137,8 @@ pub enum BufferDType {
     S64 = 10,
     U64 = 11,
     F4E2M1Fn = 12,
+    S8 = 13,
+    F8E8M0Fnu = 14,
 }
 
 impl BufferDType {
@@ -1156,6 +1158,8 @@ impl BufferDType {
             10 => Some(Self::S64),
             11 => Some(Self::U64),
             12 => Some(Self::F4E2M1Fn),
+            13 => Some(Self::S8),
+            14 => Some(Self::F8E8M0Fnu),
             _ => None,
         }
     }
@@ -1163,7 +1167,12 @@ impl BufferDType {
     #[inline]
     pub const fn element_bytes(self) -> u64 {
         match self {
-            Self::U8 | Self::F8E4M3Fn | Self::F8E5M2 | Self::F4E2M1Fn => 1,
+            Self::U8
+            | Self::S8
+            | Self::F8E4M3Fn
+            | Self::F8E5M2
+            | Self::F8E8M0Fnu
+            | Self::F4E2M1Fn => 1,
             Self::Bf16 | Self::F16 | Self::U16 => 2,
             Self::F32 | Self::S32 | Self::U32 => 4,
             Self::F64 | Self::S64 | Self::U64 => 8,
@@ -1181,7 +1190,10 @@ impl BufferDType {
             | (Self::F16, TmaDataType::Float16)
             | (Self::F32, TmaDataType::Float32 | TmaDataType::TFloat32)
             | (Self::F64, TmaDataType::Float64)
-            | (Self::U8 | Self::F8E4M3Fn | Self::F8E5M2, TmaDataType::Uint8)
+            | (
+                Self::U8 | Self::S8 | Self::F8E4M3Fn | Self::F8E5M2 | Self::F8E8M0Fnu,
+                TmaDataType::Uint8,
+            )
             | (Self::U16, TmaDataType::Uint16)
             | (Self::U32, TmaDataType::Uint32)
             | (Self::S32, TmaDataType::Int32)

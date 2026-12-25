@@ -46,7 +46,7 @@ use crate::codegen::hooks::{Dtype, Extent};
 use crate::codegen::gemm::plan::{
     GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
     GemmPlanRequest, GemmScaleMode, copy_bytes, derive_gemm_box_mn, derive_gemm_tma_box_mn,
-    gemm_n_minor_swizzle, gemm_tma_swizzle_legal, tgmm_rows_lie,
+    gemm_n_minor_swizzle, gemm_row_stride_tma_aligned, gemm_tma_swizzle_legal, tgmm_gathers,
 };
 use crate::codegen::gemm::ring::{
     Arrival, Fetched, WsRing, build_ws_tcgen05_gmm_kernel, build_ws_tcgen05_tgmm_kernel,
@@ -343,7 +343,8 @@ fn build_gmm_abi_and_params(
     let out_mask = grouped_output_mask(req.output_dtype);
     let s32_mask = dtype_bit(BufferDType::S32);
     let f32_mask = dtype_bit(BufferDType::F32);
-    let u8_mask = dtype_bit(BufferDType::U8) | dtype_bit(BufferDType::F8E4M3Fn);
+    let e4m3_u8_mask = dtype_bit(BufferDType::U8) | dtype_bit(BufferDType::F8E4M3Fn);
+    let e8m0_u8_mask = dtype_bit(BufferDType::U8) | dtype_bit(BufferDType::F8E8M0Fnu);
     let is_block_scaled_in = matches!(
         req.scale_mode,
         GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
@@ -462,7 +463,7 @@ fn build_gmm_abi_and_params(
     // An operand read through a program lies as its own type (`hooked::Read`), each other as the product's.
     let a_mask = hooks.a.map_or(in_mask, |read| read.stored.buffer_mask());
     let (w_dtype_mask, w_same_as_arg) = match (is_weight_only_mxfp8, hooks.b, hooks.a) {
-        (true, _, _) => (u8_mask, None),
+        (true, _, _) => (e4m3_u8_mask, None),
         (false, Some(read), _) => (read.stored.buffer_mask(), None),
         (false, None, Some(_)) => (in_mask, None),
         (false, None, None) => (in_mask, Some(0)),
@@ -490,7 +491,7 @@ fn build_gmm_abi_and_params(
         params.push(PtxParam { name: "p_sfb".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         arg_specs.push(FormalBufferSpec {
-            dtype_mask: u8_mask,
+            dtype_mask: e8m0_u8_mask,
             rank: Some(3),
             dims: [
                 DimConstraint::EqArgDim { arg: 1, dim: 0 },
@@ -530,7 +531,9 @@ fn build_gmm_abi_and_params(
         });
         scalar_rules.extend([ScalarParamRule::Any, ScalarParamRule::Any]);
     } else if is_block_scaled_in {
-        let logical_div = if matches!(req.dtype, MmaDType::NvFp4) { 16u16 } else { 32u16 };
+        let is_nvfp4 = matches!(req.dtype, MmaDType::NvFp4);
+        let logical_div = if is_nvfp4 { 16u16 } else { 32u16 };
+        let sf_mask = if is_nvfp4 { e4m3_u8_mask } else { e8m0_u8_mask };
         params.push(PtxParam { name: "p_sfa".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         params.push(PtxParam { name: "p_sfb".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         if spec.input_tiled_scales {
@@ -538,7 +541,7 @@ fn build_gmm_abi_and_params(
                 DimConstraint::LogicalCeilDivArgDim { arg: 0, dim: 1, div: logical_div * 4 };
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
             arg_specs.push(FormalBufferSpec {
-                dtype_mask: u8_mask,
+                dtype_mask: sf_mask,
                 rank: Some(4),
                 dims: [
                     DimConstraint::CeilDivArgDim { arg: 0, dim: 0, div: 128 },
@@ -551,7 +554,7 @@ fn build_gmm_abi_and_params(
             });
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
             arg_specs.push(FormalBufferSpec {
-                dtype_mask: u8_mask,
+                dtype_mask: sf_mask,
                 rank: Some(5),
                 dims: [
                     DimConstraint::EqArgDim { arg: 1, dim: 0 },
@@ -566,14 +569,14 @@ fn build_gmm_abi_and_params(
             let k_blocks = DimConstraint::LogicalDivArgDim { arg: 0, dim: 1, div: logical_div };
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
             arg_specs.push(FormalBufferSpec {
-                dtype_mask: u8_mask,
+                dtype_mask: sf_mask,
                 rank: Some(2),
                 dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, k_blocks, d_any, d_any, d_any],
                 same_dtype_as_arg: None,
             });
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
             arg_specs.push(FormalBufferSpec {
-                dtype_mask: u8_mask,
+                dtype_mask: sf_mask,
                 rank: Some(3),
                 dims: [
                     DimConstraint::EqArgDim { arg: 1, dim: 0 },
@@ -1308,8 +1311,13 @@ fn build_gmm_hopper(
             }
         }
     };
-    let consumed = ring.consume_wgmma(&mut body, a_copied, multiply, promote);
-    rings.push(consumed);
+    // Step scales read each step's products as they land; plain sums leave them in flight.
+    let steps = hooks.packed_depth(req).map(|_| req.k.div_ceil(tile_k));
+    rings.push(if has_step_scales {
+        ring.consume_wgmma_read(&mut body, a_copied, multiply, promote)
+    } else {
+        ring.consume_wgmma(&mut body, a_copied, steps, multiply)
+    });
 
     // Hopper Table 139 epilogue with ragged `row < gend && col < ldo`.
     if has_step_scales {
@@ -1413,7 +1421,7 @@ fn build_gmm_hopper(
             PtxType::Pred,
             &[
                 "%p_t0", "%p_aux", "%p_a0", "%p_prod", "%p_gdone", "%p_empty", "%p_tdone",
-                "%p_kdone", "%p_wait", "%p_wrap", "%p_r0_ok",
+                "%p_kdone", "%p_wait", "%p_held", "%p_wrap", "%p_r0_ok",
                 "%p_r1_ok", "%p_col_ok", "%p_store", "%p_ps0", "%p_sig_zero", "%p_v", "%p_r_in",
                 "%p_k_in",
             ],
@@ -1430,7 +1438,7 @@ fn build_gmm_hopper(
                 "%r_my_tile", "%r_stage", "%r_astage", "%r_rem", "%r_par", "%r_epar", "%r_pbar",
                 "%r_psbase", "%r_gstart",
                 "%r_gend", "%r_glen", "%r_gtm", "%r_gtiles", "%r_ltile", "%r_mt", "%r_nt",
-                "%r_arow", "%r_bcol", "%r_bcol_u", "%r_kidx", "%r_boff", "%r_fbar",
+                "%r_arow", "%r_bcol", "%r_bcol_u", "%r_kidx", "%r_boff", "%r_hoff", "%r_fbar",
                 "%r_sbase", "%r_bbase", "%r_kcoord", "%r_koff", "%r_off", "%r_lr", "%r_lc",
                 "%r_src_row", "%r_dst", "%r_remk", "%r_da", "%r_db", "%r_twg", "%r_w4", "%r_ln",
                 "%r_grp", "%r_lquad", "%r_pr", "%r_gr0", "%r_gr1", "%r_gc0", "%r_gcol", "%r_cvt",
@@ -3306,16 +3314,59 @@ pub fn emit_grouped_gmm_ptx_called(
     )
 }
 
-/// The operands a `tgmm` reads the rows of through a table, `dY`'s then `X`'s: `GatheredRows` gathers `dY`'s (its
-/// tokens, as a product's rows are gathered), `GatheredSteps` `X`'s (its cotangent's steps), `GatheredBoth` both,
-/// each table holding a row of the operand for each of the call's `M_tok` rows.
-pub(crate) const fn tgmm_gathers(mode: GemmGatherMode) -> [bool; 2] {
-    match mode {
-        GemmGatherMode::None => [false, false],
-        GemmGatherMode::GatheredRows => [true, false],
-        GemmGatherMode::GatheredSteps => [false, true],
-        GemmGatherMode::GatheredBoth => [true, true],
+/// Loads a `tgmm`'s operands as `loads` reads them: the tensor map of each TMA loads (`tmap_a` of `dY` to
+/// `%rd_tmap_a`, `tmap_b` of `X` to `%rd_tmap_b`), the address of each other (`p_dy` to `%rd_dy`, `p_x` to `%rd_x`).
+pub(crate) fn emit_load_tgmm_operands(body: &mut Vec<String>, loads: TgmmLoads) {
+    let [a_tma, b_tma] = match loads {
+        TgmmLoads::KMajor => [true; 2],
+        TgmmLoads::MnMajor { a, b } => [a.tma, b.tma],
+        TgmmLoads::Transposed => [false; 2],
+    };
+    for (tma, map, pointer) in [(a_tma, "a", "dy"), (b_tma, "b", "x")] {
+        if tma {
+            body.push(format!("mov.u64 %rd_tmap_{map}, tmap_{map};"));
+            body.push(format!("cvta.param.u64 %rd_tmap_{map}, %rd_tmap_{map};"));
+        } else {
+            body.push(format!("ld.param.u64 %rd_{pointer}, [p_{pointer}];"));
+            body.push(format!("cvta.to.global.u64 %rd_{pointer}, %rd_{pointer};"));
+        }
     }
+}
+
+/// A `tgmm`'s MN-major operands `(a, b)` (`TgmmLoads::MnMajor`) as the staging threads copy them
+/// (`emit_tgmm_mn_rows_copy`), each with its rows and a mark of it: `dY`'s `columns.0` columns from `first.0` on at the
+/// stage's first byte, `X`'s `columns.1` from `first.1` on past `dY`'s `a_bytes`, each through its table where one
+/// gathers it (`gathers`).
+pub(crate) fn tgmm_mn_copies<'a>(
+    req: GemmPlanRequest,
+    (a, b): (MnRows, MnRows),
+    columns: (u32, u32),
+    a_bytes: u32,
+    [gather_a, gather_b]: [bool; 2],
+    first: (&'a str, &'a str),
+) -> [(MnRows, MnCopy<'a>, char); 2] {
+    [
+        (a, MnCopy {
+            src: "%rd_dy",
+            extent: "%r_N",
+            gathered: gather_a.then_some(("%rd_gath_a", "%r_M_a")),
+            first: first.0,
+            columns: columns.0,
+            swizzle: a.swizzle,
+            at: 0,
+            aligned: gemm_row_stride_tma_aligned(req.dtype, req.n),
+        }, 'A'),
+        (b, MnCopy {
+            src: "%rd_x",
+            extent: "%r_K",
+            gathered: gather_b.then_some(("%rd_gath", "%r_M_src")),
+            first: first.1,
+            columns: columns.1,
+            swizzle: b.swizzle,
+            at: a_bytes,
+            aligned: gemm_row_stride_tma_aligned(req.dtype, req.k),
+        }, 'B'),
+    ]
 }
 
 /// Loads a `tgmm`'s tables where it gathers (`tgmm_gathers`): `dY`'s (`p_gather_a` to `%rd_gath_a`, its own rows
@@ -3506,27 +3557,40 @@ pub(crate) fn emit_tgmm_transpose_stage(
 }
 
 /// How a `tgmm`'s operands reach its stages: loaded by TMA K-major, as block-scaled codes lie transposed (`KMajor`);
-/// loaded by TMA as they lie, each a `[tile_k, columns]` box of its rows MN-major (`MnMajor`, the swizzle of `a`'s
-/// atoms, `dY`'s, and of `b`'s, `X`'s), which both tensor cores' descriptors read untransposed; or copied through a
-/// transpose by the staging threads (`Transposed`): rows a table gathers or a program reads (`tgmm_reads`), rows
-/// not whole 16-byte pieces apart, or a type no MN-major descriptor of the family reads. Copied through a transpose, a B300's step of 64 rows waited
-/// on 64 threads' scalar loads in turn, 0.16% of its tensor cores' rate (row 20063).
+/// each a `[tile_k, columns]` box of its rows MN-major (`MnMajor`, `a`'s atoms `dY`'s and `b`'s `X`'s), which both
+/// tensor cores' descriptors read untransposed, loaded by TMA where its rows lie (`MnRows::tma`) and else copied as
+/// they lie by the staging threads (rows a table gathers, rows not whole 16-byte pieces apart:
+/// `emit_tgmm_mn_rows_copy`); or copied through a transpose by the staging threads (`Transposed`): rows a program
+/// reads (`tgmm_reads`), or a type no MN-major descriptor of the family reads. Copied through a transpose, a B300's
+/// step of 64 rows waited on 64 threads' scalar loads in turn, 0.16% of its tensor cores' rate (row 20063).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TgmmLoads {
     KMajor,
-    MnMajor { a: SwizzleMode, b: SwizzleMode },
+    MnMajor { a: MnRows, b: MnRows },
     Transposed,
 }
 
+/// A `tgmm` operand's MN-major atoms (`TgmmLoads::MnMajor`): their swizzle, and whether TMA loads them, which the plan
+/// says (`GemmLaunchPlan::uses_tma` of `dY`, `b_uses_tma` of `X`: `plan::tgmm_operand_lies`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MnRows {
+    pub(crate) swizzle: SwizzleMode,
+    pub(crate) tma: bool,
+}
+
 impl TgmmLoads {
-    /// Whether TMA loads the operands.
+    /// Whether TMA loads an operand.
     pub(crate) const fn tma(self) -> bool {
-        !matches!(self, Self::Transposed)
+        match self {
+            Self::KMajor => true,
+            Self::MnMajor { a, b } => a.tma || b.tma,
+            Self::Transposed => false,
+        }
     }
 
-    /// The loads of `req`'s operands as `plan` tiles them, read through `reads`' programs. Unscaled rows load
-    /// MN-major on Blackwell and Hopper where no table gathers them and no program reads them, both lie whole 16-byte pieces apart (`N` and `K` columns) and each CTA's columns of either
-    /// are an atom a swizzle lays, the ABI stating the columns' multiple (`plan_grouped_tgmm_called`).
+    /// The loads of `req`'s operands as `plan` tiles and loads them, read through `reads`' programs. Unscaled rows lie
+    /// MN-major on a family whose tensor cores read their type so, each CTA's columns of either an atom a swizzle lays,
+    /// where no program reads them; TMA loads those the plan loads.
     pub(crate) fn planned(req: GemmPlanRequest, plan: GemmLaunchPlan, reads: GemmReads) -> Self {
         if matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4) {
             return if plan.uses_tma { Self::KMajor } else { Self::Transposed };
@@ -3536,14 +3600,181 @@ impl TgmmLoads {
             gemm_n_minor_swizzle(plan.family, req.dtype, columns, SwizzleMode::B128)
                 .filter(|&swizzle| gemm_tma_swizzle_legal(plan.family, req.dtype, columns, swizzle))
         };
-        let rows_lie = matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma)
-            && tgmm_rows_lie(req)
-            && reads == GemmReads::NONE;
         match (atoms(plan.tile_m / cta_group), atoms(plan.tile_n / cta_group)) {
-            (Some(a), Some(b)) if rows_lie => Self::MnMajor { a, b },
+            (Some(a), Some(b)) if reads == GemmReads::NONE => Self::MnMajor {
+                a: MnRows { swizzle: a, tma: plan.uses_tma },
+                b: MnRows { swizzle: b, tma: plan.b_uses_tma },
+            },
             _ => Self::Transposed,
         }
     }
+
+    /// The kernel name's mark of the loads: `_mn` MN-major, then `a` and `b` for the operands the threads copy.
+    fn tag(self) -> String {
+        match self {
+            Self::MnMajor { a, b } => format!("_mn{}{}", if a.tma { "" } else { "a" }, if b.tma { "" } else { "b" }),
+            Self::KMajor | Self::Transposed => String::new(),
+        }
+    }
+}
+
+/// A `tgmm` operand the staging threads copy as it lies into its MN-major atoms (`TgmmLoads::MnMajor`'s that TMA does
+/// not load), `emit_tgmm_mn_rows_copy`'s.
+pub(crate) struct MnCopy<'a> {
+    /// Its rows' first byte (a `u64` register) and its columns a row (`%r_N`, `%r_K`).
+    pub(crate) src: &'a str,
+    pub(crate) extent: &'a str,
+    /// Its table and the rows it names, where a table gathers its rows (`tgmm_gathers`).
+    pub(crate) gathered: Option<(&'a str, &'a str)>,
+    /// The tile's first column of it (a register), the columns its stage holds, and its atoms' swizzle.
+    pub(crate) first: &'a str,
+    pub(crate) columns: u32,
+    pub(crate) swizzle: SwizzleMode,
+    /// Its first byte in the stage.
+    pub(crate) at: u32,
+    /// Whether its rows lie whole 16-byte pieces apart (`gemm_row_stride_tma_aligned` of its columns a row).
+    pub(crate) aligned: bool,
+}
+
+/// Copies a `tgmm` operand's rows of a step (`op`) into its stage at `stage` (a register) as TMA lays them MN-major: of
+/// its `tile_k` rows from `step` (a register) on, each row's `op.columns` columns from `op.first` on, in atoms of rows of
+/// the swizzle's bytes (`stage_atom_bytes`), each atom `tile_k` rows, the atoms side by side from `op.at`. A row past
+/// the step's part (from `%r_send`), a row its table names no row of the operand for, and a column past `op.extent` are
+/// zeros. Each of `threads` threads (`%r_tid` from 0) copies 16 bytes at a time. Where its rows lie whole 16-byte pieces
+/// apart: by `cp.async` where `asynchronous`, which fills what lies past the operand with zeros, for its caller to have
+/// land on a barrier (`cp.async.mbarrier.arrive`); else a piece whole in the operand by one 16-byte load. Any other
+/// piece an element at a time. What it copies but by `cp.async` is in place when it returns.
+pub(crate) fn emit_tgmm_mn_rows_copy(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    op: MnCopy<'_>,
+    (tile_k, threads): (u32, u32),
+    (stage, step): (&str, &str),
+    asynchronous: bool,
+    tag: &str,
+) {
+    let elem_bytes = dtype.checked_tile_bytes(1).unwrap_or(1);
+    let per_piece = 16 / elem_bytes;
+    let pieces = op.columns / per_piece;
+    let items = tile_k * pieces;
+    let atom = stage_atom_bytes(dtype, op.swizzle, op.columns);
+    let aligned = op.aligned && asynchronous;
+    // Where the threads wait for their own copies, a piece whole in the operand is one 16-byte load.
+    let whole_pieces = op.aligned && !asynchronous;
+    body.push("mov.u32 %r_mc_i, %r_tid;".into());
+    body.push(format!("L_MC_{tag}:"));
+    body.push(format!("setp.ge.u32 %p_mc, %r_mc_i, {items};"));
+    body.push(format!("@%p_mc bra L_MC_{tag}_DONE;"));
+    // Neighbouring threads copy neighbouring pieces of a row.
+    if pieces.is_power_of_two() {
+        body.push(format!("shr.u32 %r_mc_row, %r_mc_i, {};", pieces.trailing_zeros()));
+        body.push(format!("and.b32 %r_mc_ck, %r_mc_i, {};", pieces - 1));
+    } else {
+        body.push(format!("div.u32 %r_mc_row, %r_mc_i, {pieces};"));
+        body.push(format!("rem.u32 %r_mc_ck, %r_mc_i, {pieces};"));
+    }
+    body.push(format!("add.u32 %r_mc_tok, {step}, %r_mc_row;"));
+    body.push("setp.lt.u32 %p_mc_v, %r_mc_tok, %r_send;".into());
+    if let Some((table, rows)) = op.gathered {
+        body.push(format!("@!%p_mc_v bra L_MC_{tag}_ROW;"));
+        body.push("mul.wide.u32 %rd_mc_off, %r_mc_tok, 4;".into());
+        body.push(format!("add.u64 %rd_mc_off, {table}, %rd_mc_off;"));
+        body.push("ld.global.u32 %r_mc_tok, [%rd_mc_off];".into());
+        body.push("setp.lt.u32 %p_mc, %r_mc_tok, 0x80000000;".into());
+        body.push("and.pred %p_mc_v, %p_mc_v, %p_mc;".into());
+        body.push(format!("setp.lt.u32 %p_mc, %r_mc_tok, {rows};"));
+        body.push("and.pred %p_mc_v, %p_mc_v, %p_mc;".into());
+        body.push(format!("L_MC_{tag}_ROW:"));
+    }
+    body.push(format!("mad.lo.u32 %r_mc_col, %r_mc_ck, {per_piece}, {};", op.first));
+    // The piece's place: its atom's, then its row's and its 16 bytes' within the atom, swizzled as TMA swizzles them.
+    body.push("shl.b32 %r_mc_dst, %r_mc_ck, 4;".into());
+    body.push(format!("shr.u32 %r_mc_at, %r_mc_dst, {};", atom.trailing_zeros()));
+    body.push(format!("and.b32 %r_mc_dst, %r_mc_dst, {};", atom - 1));
+    body.push(format!("mad.lo.u32 %r_mc_dst, %r_mc_row, {atom}, %r_mc_dst;"));
+    emit_tma_swizzle(body, "%r_mc_dst", "%r_mc_n", op.swizzle);
+    body.push(format!("mad.lo.u32 %r_mc_dst, %r_mc_at, {}, %r_mc_dst;", tile_k * atom));
+    body.push(format!("add.u32 %r_mc_dst, %r_mc_dst, {stage};"));
+    if op.at > 0 {
+        body.push(format!("add.u32 %r_mc_dst, %r_mc_dst, {};", op.at));
+    }
+    // A row off the part reads the operand's first row, and copies nothing of it.
+    body.push("selp.u32 %r_mc_tok, %r_mc_tok, 0, %p_mc_v;".into());
+    body.push(format!("mul.wide.u32 %rd_mc_off, %r_mc_tok, {};", op.extent));
+    if aligned {
+        // The piece's bytes that lie in the operand: 16, fewer at its last columns, none past them or off the part.
+        body.push(format!("setp.lt.u32 %p_mc, %r_mc_col, {};", op.extent));
+        body.push("and.pred %p_mc_v, %p_mc_v, %p_mc;".into());
+        body.push(format!("sub.u32 %r_mc_n, {}, %r_mc_col;", op.extent));
+        body.push(format!("min.u32 %r_mc_n, %r_mc_n, {per_piece};"));
+        if elem_bytes > 1 {
+            body.push(format!("mul.lo.u32 %r_mc_n, %r_mc_n, {elem_bytes};"));
+        }
+        body.push("selp.u32 %r_mc_n, %r_mc_n, 0, %p_mc_v;".into());
+        body.push("selp.u32 %r_mc_col, %r_mc_col, 0, %p_mc_v;".into());
+    }
+    body.push("cvt.u64.u32 %rd_mc_src, %r_mc_col;".into());
+    body.push("add.u64 %rd_mc_off, %rd_mc_off, %rd_mc_src;".into());
+    if elem_bytes > 1 {
+        body.push(format!("mul.lo.u64 %rd_mc_off, %rd_mc_off, {elem_bytes};"));
+    }
+    body.push(format!("add.u64 %rd_mc_src, {}, %rd_mc_off;", op.src));
+    if aligned {
+        body.push("cp.async.cg.shared.global [%r_mc_dst], [%rd_mc_src], 16, %r_mc_n;".into());
+    } else {
+        // Each element of the piece where it lies in the operand, zero past its last column or off the part.
+        let per_word = 4 / elem_bytes;
+        for word in 0..4 {
+            body.push(format!("mov.u32 %r_mc_w{word}, 0;"));
+        }
+        if whole_pieces {
+            body.push(format!("add.u32 %r_mc_n, %r_mc_col, {per_piece};"));
+            body.push(format!("setp.le.u32 %p_mc, %r_mc_n, {};", op.extent));
+            body.push("and.pred %p_mc, %p_mc, %p_mc_v;".into());
+            body.push("@%p_mc ld.global.v4.u32 {%r_mc_w0, %r_mc_w1, %r_mc_w2, %r_mc_w3}, [%rd_mc_src];".into());
+            body.push(format!("@%p_mc bra L_MC_{tag}_PUT;"));
+        }
+        for e in 0..per_piece {
+            body.push(format!("add.u32 %r_mc_n, %r_mc_col, {e};"));
+            body.push(format!("setp.lt.u32 %p_mc, %r_mc_n, {};", op.extent));
+            body.push("and.pred %p_mc, %p_mc, %p_mc_v;".into());
+            body.push("mov.u32 %r_mc_e, 0;".into());
+            let at = e * elem_bytes;
+            if elem_bytes == 2 {
+                body.push("mov.u16 %uh_mc, 0;".into());
+                body.push(format!("@%p_mc ld.global.u16 %uh_mc, [%rd_mc_src+{at}];"));
+                body.push("cvt.u32.u16 %r_mc_e, %uh_mc;".into());
+            } else {
+                body.push(format!("@%p_mc ld.global.u8 %r_mc_e, [%rd_mc_src+{at}];"));
+            }
+            let shift = (e % per_word) * elem_bytes * 8;
+            if shift > 0 {
+                body.push(format!("shl.b32 %r_mc_e, %r_mc_e, {shift};"));
+            }
+            body.push(format!("or.b32 %r_mc_w{w}, %r_mc_w{w}, %r_mc_e;", w = e / per_word));
+        }
+        body.push(format!("L_MC_{tag}_PUT:"));
+        body.push("st.shared.v4.u32 [%r_mc_dst], {%r_mc_w0, %r_mc_w1, %r_mc_w2, %r_mc_w3};".into());
+    }
+    body.push(format!("add.u32 %r_mc_i, %r_mc_i, {threads};"));
+    body.push(format!("bra L_MC_{tag};"));
+    body.push(format!("L_MC_{tag}_DONE:"));
+}
+
+/// The registers `emit_tgmm_mn_rows_copy` copies through.
+pub(crate) fn tgmm_copy_registers() -> [PtxRegDecl; 4] {
+    [
+        PtxRegDecl::named(PtxType::Pred, &["%p_mc", "%p_mc_v"]),
+        PtxRegDecl::named(PtxType::U16, &["%uh_mc"]),
+        PtxRegDecl::named(
+            PtxType::U32,
+            &[
+                "%r_mc_i", "%r_mc_row", "%r_mc_ck", "%r_mc_tok", "%r_mc_col", "%r_mc_dst", "%r_mc_at", "%r_mc_n",
+                "%r_mc_e", "%r_mc_w0", "%r_mc_w1", "%r_mc_w2", "%r_mc_w3",
+            ],
+        ),
+        PtxRegDecl::named(PtxType::U64, &["%rd_mc_off", "%rd_mc_src"]),
+    ]
 }
 
 /// Zeroes the rows of a `tgmm` stage at `%r_sbase` that TMA loaded past the step's part of its group: of its
@@ -3551,12 +3782,12 @@ impl TgmmLoads {
 /// operand). Each operand (`at`, `bytes`, `atom`) lies from byte `at` of the stage in atoms of `tile_k` MN-major rows
 /// of `atom` bytes; a swizzle moves a row's pieces within the row, so a row past the part is its `atom` bytes in
 /// each of its atoms. `threads` threads (`%r_tid` from 0) zero them 16 bytes at a time.
-pub(crate) fn emit_tgmm_rows_past_part(body: &mut Vec<String>, tile_k: u32, operands: [(u32, u32, u32); 2], threads: u32) {
+pub(crate) fn emit_tgmm_rows_past_part(body: &mut Vec<String>, tile_k: u32, operands: &[(u32, u32, u32)], threads: u32) {
     body.push("sub.u32 %r_mvalid, %r_send, %r_t;".into());
     body.push(format!("setp.lt.u32 %p_mz, %r_mvalid, {tile_k};"));
     body.push("@!%p_mz bra L_AUX_ROWS_ZEROED;".into());
     body.push("mov.u32 %r_mzero, 0;".into());
-    for (i, (at, bytes, atom)) in operands.into_iter().enumerate() {
+    for (i, &(at, bytes, atom)) in operands.iter().enumerate() {
         let atom_rows = tile_k * atom;
         // Each thread's 16 bytes from the first row past the part on, in every atom at once.
         body.push(format!("mul.lo.u32 %r_mz, %r_mvalid, {atom};"));
@@ -3769,18 +4000,19 @@ fn build_tgmm_hopper(
     let k_sub_stride_bytes = req.dtype.checked_tile_bytes(wk).unwrap_or(16);
     let n_acc_regs = tile_n / 2;
     let n_groups = tile_n / 8;
-    // Rows TMA loads MN-major: each operand's descriptor of its atoms, and the bytes of a row of an atom.
+    // Rows that lie MN-major: each operand's descriptor of its atoms, and the bytes of a row of an atom.
     let mn_major = match loads {
         TgmmLoads::MnMajor { a, b } => Some((a, b)),
         TgmmLoads::KMajor | TgmmLoads::Transposed => None,
     };
-    let mn_desc = |swizzle: SwizzleMode| {
-        let (lbo, sbo) = swizzle_mn_major_lbo_sbo(swizzle, tile_k);
-        encode_smem_matrix_desc(0, lbo, sbo, 0, swizzle)
+    let mn_desc = |rows: MnRows| {
+        let (lbo, sbo) = swizzle_mn_major_lbo_sbo(rows.swizzle, tile_k);
+        encode_smem_matrix_desc(0, lbo, sbo, 0, rows.swizzle)
     };
     let (desc_a, desc_b) = mn_major.map_or((desc_core, desc_core), |(a, b)| (mn_desc(a), mn_desc(b)));
-    let mn_atoms = mn_major
-        .map(|(a, b)| (stage_atom_bytes(req.dtype, a, tile_m), stage_atom_bytes(req.dtype, b, tile_n)));
+    let mn_atoms = mn_major.map(|(a, b)| {
+        (stage_atom_bytes(req.dtype, a.swizzle, tile_m), stage_atom_bytes(req.dtype, b.swizzle, tile_n))
+    });
     let b_bytes = req.dtype.checked_tile_bytes(tile_n * tile_k).unwrap_or(0);
 
     let mut body = Vec::with_capacity(420);
@@ -3788,17 +4020,7 @@ fn build_tgmm_hopper(
     if req.uses_pdl {
         body.push("griddepcontrol.wait;".into());
     }
-    if mn_major.is_some() {
-        for name in ["a", "b"] {
-            body.push(format!("mov.u64 %rd_tmap_{name}, tmap_{name};"));
-            body.push(format!("cvta.param.u64 %rd_tmap_{name}, %rd_tmap_{name};"));
-        }
-    } else {
-        body.push("ld.param.u64 %rd_dy, [p_dy];".into());
-        body.push("cvta.to.global.u64 %rd_dy, %rd_dy;".into());
-        body.push("ld.param.u64 %rd_x, [p_x];".into());
-        body.push("cvta.to.global.u64 %rd_x, %rd_x;".into());
-    }
+    emit_load_tgmm_operands(&mut body, loads);
     body.push("ld.param.u64 %rd_off, [p_offsets];".into());
     body.push("cvta.to.global.u64 %rd_off, %rd_off;".into());
     emit_load_tgmm_gathers(&mut body, gathers);
@@ -3832,7 +4054,7 @@ fn build_tgmm_hopper(
     body.push("mov.u32 %r_cx, %ctaid.x;".into());
     body.push("mov.u64 %rd_smem, smem_pool;".into());
     body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
-    if mn_major.is_some() {
+    if loads.tma() {
         // A barrier each stage that its TMA loads complete, past the stages.
         body.push(format!("add.u32 %r_tbar, %r_smem, {};", plan.stages * stage_stride));
         body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
@@ -3876,7 +4098,7 @@ fn build_tgmm_hopper(
     }
     body.push("mov.u32 %r_did_k, 0;".into());
     body.push("mov.u32 %r_t, %r_sstart;".into());
-    if mn {
+    if loads.tma() {
         // Thread 0's next step to load and its stage: a tile's loads all consumed, its ring is where the last
         // tile's left it.
         body.push("mov.u32 %r_tld, %r_sstart;".into());
@@ -3887,49 +4109,63 @@ fn build_tgmm_hopper(
     body.push("@%p_kdone bra L_EPILOGUE;".into());
     body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
 
-    if let (Some((a_swizzle, b_swizzle)), Some((atom_a, atom_b))) = (mn_major, mn_atoms) {
-        // Thread 0 keeps every stage loading: each operand's `[tile_k, columns]` rows from `%r_tld` on, as they
-        // lie, into the stages past those the steps from `%r_t` on hold. Every thread waits for this step's, then
-        // zeroes its rows past its part.
-        body.push("@!%p_t0 bra L_HTMA_ISSUED;".into());
-        body.push(format!("add.u32 %r_hoff, %r_t, {};", plan.stages * tile_k));
-        body.push("min.u32 %r_hoff, %r_hoff, %r_send;".into());
-        body.push("L_HTMA_ISSUE:".into());
-        body.push("setp.lt.u32 %p_ld, %r_tld, %r_hoff;".into());
-        body.push("@!%p_ld bra L_HTMA_ISSUED;".into());
-        body.push(format!("mad.lo.u32 %r_bbase, %r_lstage, {stage_stride}, %r_smem;"));
-        body.push("shl.b32 %r_hbar, %r_lstage, 3;".into());
-        body.push("add.u32 %r_hbar, %r_tbar, %r_hbar;".into());
-        body.push(format!(
-            "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_hbar], {};",
-            a_bytes + b_bytes
-        ));
-        emit_tma_kn_b_atoms(
-            &mut body, req.dtype, a_swizzle, tile_k, tile_m, "%rd_tmap_a", "%r_bbase", "%r_nbase", "%r_tld", None,
-            ("%rd_tmap_a", "%r_nbase"), "%r_hbar", false, None,
-        );
-        body.push(format!("add.u32 %r_bbase, %r_bbase, {a_bytes};"));
-        emit_tma_kn_b_atoms(
-            &mut body, req.dtype, b_swizzle, tile_k, tile_n, "%rd_tmap_b", "%r_bbase", "%r_kbase", "%r_tld", None,
-            ("%rd_tmap_b", "%r_kbase"), "%r_hbar", false, None,
-        );
-        body.push(format!("add.u32 %r_tld, %r_tld, {tile_k};"));
-        body.push("add.u32 %r_lstage, %r_lstage, 1;".into());
-        body.push(format!("setp.eq.u32 %p_ld, %r_lstage, {};", plan.stages));
-        body.push("@%p_ld mov.u32 %r_lstage, 0;".into());
-        body.push("bra L_HTMA_ISSUE;".into());
-        body.push("L_HTMA_ISSUED:".into());
-        body.push("shl.b32 %r_hoff, %r_stage, 3;".into());
-        body.push("add.u32 %r_hbar, %r_tbar, %r_hoff;".into());
-        body.push("L_HTMA_WAIT:".into());
-        body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_hw, [%r_hbar], %r_hpar;".into());
-        body.push("@!%p_hw bra L_HTMA_WAIT;".into());
-        emit_tgmm_rows_past_part(
-            &mut body,
-            tile_k,
-            [(0, a_bytes, atom_a), (a_bytes, b_bytes, atom_b)],
-            plan.threads_per_block,
-        );
+    if let (Some((a, b)), Some((atom_a, atom_b))) = (mn_major, mn_atoms) {
+        // Thread 0 keeps every stage loading the operands TMA loads: each one's `[tile_k, columns]` rows from `%r_tld`
+        // on, as they lie, into the stages past those the steps from `%r_t` on hold. Every thread copies this step's
+        // rows of the others as they lie, then waits for TMA's and zeroes their rows past its part.
+        let tx_bytes = u32::from(a.tma) * a_bytes + u32::from(b.tma) * b_bytes;
+        if loads.tma() {
+            body.push("@!%p_t0 bra L_HTMA_ISSUED;".into());
+            body.push(format!("add.u32 %r_hoff, %r_t, {};", plan.stages * tile_k));
+            body.push("min.u32 %r_hoff, %r_hoff, %r_send;".into());
+            body.push("L_HTMA_ISSUE:".into());
+            body.push("setp.lt.u32 %p_ld, %r_tld, %r_hoff;".into());
+            body.push("@!%p_ld bra L_HTMA_ISSUED;".into());
+            body.push(format!("mad.lo.u32 %r_bbase, %r_lstage, {stage_stride}, %r_smem;"));
+            body.push("shl.b32 %r_hbar, %r_lstage, 3;".into());
+            body.push("add.u32 %r_hbar, %r_tbar, %r_hbar;".into());
+            body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_hbar], {tx_bytes};"));
+            if a.tma {
+                emit_tma_kn_b_atoms(
+                    &mut body, req.dtype, a.swizzle, tile_k, tile_m, "%rd_tmap_a", "%r_bbase", "%r_nbase", "%r_tld",
+                    None, ("%rd_tmap_a", "%r_nbase"), "%r_hbar", false, None,
+                );
+            }
+            if b.tma {
+                body.push(format!("add.u32 %r_bbase, %r_bbase, {a_bytes};"));
+                emit_tma_kn_b_atoms(
+                    &mut body, req.dtype, b.swizzle, tile_k, tile_n, "%rd_tmap_b", "%r_bbase", "%r_kbase", "%r_tld",
+                    None, ("%rd_tmap_b", "%r_kbase"), "%r_hbar", false, None,
+                );
+            }
+            body.push(format!("add.u32 %r_tld, %r_tld, {tile_k};"));
+            body.push("add.u32 %r_lstage, %r_lstage, 1;".into());
+            body.push(format!("setp.eq.u32 %p_ld, %r_lstage, {};", plan.stages));
+            body.push("@%p_ld mov.u32 %r_lstage, 0;".into());
+            body.push("bra L_HTMA_ISSUE;".into());
+            body.push("L_HTMA_ISSUED:".into());
+        }
+        // The threads copy each step's rows of an operand TMA does not load, 16 bytes at a time, beside TMA's.
+        for (rows, copy, tag) in tgmm_mn_copies(req, (a, b), (tile_m, tile_n), a_bytes, gathers, ("%r_nbase", "%r_kbase")) {
+            if !rows.tma {
+                emit_tgmm_mn_rows_copy(
+                    &mut body, req.dtype, copy, (tile_k, plan.threads_per_block), ("%r_sbase", "%r_t"), false,
+                    &format!("H{tag}"),
+                );
+            }
+        }
+        if loads.tma() {
+            body.push("shl.b32 %r_hoff, %r_stage, 3;".into());
+            body.push("add.u32 %r_hbar, %r_tbar, %r_hoff;".into());
+            body.push("L_HTMA_WAIT:".into());
+            body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_hw, [%r_hbar], %r_hpar;".into());
+            body.push("@!%p_hw bra L_HTMA_WAIT;".into());
+            let loaded: Vec<_> = [(a, (0, a_bytes, atom_a)), (b, (a_bytes, b_bytes, atom_b))]
+                .into_iter()
+                .filter_map(|(rows, operand)| rows.tma.then_some(operand))
+                .collect();
+            emit_tgmm_rows_past_part(&mut body, tile_k, &loaded, plan.threads_per_block);
+        }
     } else {
         emit_tgmm_transpose_stage(
             &mut body,
@@ -3990,7 +4226,7 @@ fn build_tgmm_hopper(
     body.push("add.u32 %r_stage, %r_stage, 1;".into());
     body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {};", plan.stages));
     body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
-    if mn {
+    if loads.tma() {
         body.push("@%p_wrap xor.b32 %r_hpar, %r_hpar, 1;".into());
     }
     body.push(format!("add.u32 %r_t, %r_t, {tile_k};"));
@@ -4104,6 +4340,7 @@ fn build_tgmm_hopper(
     ];
     let mut reg_decls = reg_decls;
     reg_decls.extend(tgmm_stage_registers());
+    reg_decls.extend(tgmm_copy_registers());
     let reg_decls = if has_step_scales {
         let mut decls = reg_decls;
         decls.extend([
@@ -4677,7 +4914,7 @@ pub fn plan_grouped_tgmm_called(
             [false, true] => "gath",
             [true, true] => "gboth",
         },
-        if matches!(loads, TgmmLoads::MnMajor { .. }) { "_mn" } else { "" },
+        loads.tag(),
         bs_tag,
         if spec.input_tiled_scales { "_its" } else { "" },
         if plan.uses_cta_group_2 { "_cg2" } else { "" },
@@ -4694,7 +4931,8 @@ pub fn plan_grouped_tgmm_called(
     let out_mask = grouped_output_mask(req.output_dtype);
     let s32_mask = dtype_bit(BufferDType::S32);
     let f32_mask = dtype_bit(BufferDType::F32);
-    let u8_mask = dtype_bit(BufferDType::U8) | dtype_bit(BufferDType::F8E4M3Fn);
+    let e4m3_u8_mask = dtype_bit(BufferDType::U8) | dtype_bit(BufferDType::F8E4M3Fn);
+    let e8m0_u8_mask = dtype_bit(BufferDType::U8) | dtype_bit(BufferDType::F8E8M0Fnu);
     let d_any = DimConstraint::AnyPos;
     // The output's rows are A's columns and its columns B's: dimension 0 of block-scaled codes laid transposed
     // (`[N, M]`, `[K, M]`), else dimension 1.
@@ -4708,29 +4946,31 @@ pub fn plan_grouped_tgmm_called(
     let mut tma_expectations = Vec::new();
     let mut allowed_aliases = Vec::new();
 
-    if loads.tma() {
-        params.push(PtxParam { name: "tmap_a".into(), kind: PtxParamKind::TensorMap });
-        params.push(PtxParam { name: "tmap_b".into(), kind: PtxParamKind::TensorMap });
-        param_roles.push(FormalParamRole::TmaInput(0));
-        param_roles.push(FormalParamRole::TmaInput(1));
-        // A box of each operand's rows: `[columns, tile_k]` K-major, or `[tile_k, columns]` MN-major (each CTA's
-        // columns of the pair's tile), a box an atom wide where the columns span several.
-        let (box_a, box_b) = derive_gemm_box_mn(plan, req.epilogue);
-        let ((a_outer, a_inner, a_swizzle), (b_outer, b_inner, b_swizzle)) = match loads {
-            TgmmLoads::MnMajor { a, b } => ((plan.tile_k, box_a, a), (plan.tile_k, box_b, b)),
-            _ => ((box_a, plan.tile_k, plan.swizzle), (box_b, plan.tile_k, plan.swizzle)),
-        };
-        for (arg, outer, inner, swizzle) in [(0, a_outer, a_inner, a_swizzle), (1, b_outer, b_inner, b_swizzle)] {
+    // Each operand's tensor map where TMA loads it, a box of its rows: `[columns, tile_k]` K-major, or `[tile_k, columns]`
+    // MN-major (each CTA's columns of the pair's tile), a box an atom wide where the columns span several; its address
+    // where the staging threads copy it.
+    let (box_a, box_b) = derive_gemm_box_mn(plan, req.epilogue);
+    let operands = match loads {
+        TgmmLoads::KMajor => [Some((box_a, plan.tile_k, plan.swizzle)), Some((box_b, plan.tile_k, plan.swizzle))],
+        TgmmLoads::MnMajor { a, b } => [
+            a.tma.then_some((plan.tile_k, box_a, a.swizzle)),
+            b.tma.then_some((plan.tile_k, box_b, b.swizzle)),
+        ],
+        TgmmLoads::Transposed => [None, None],
+    };
+    for (arg, (box_dims, (map, pointer))) in operands.into_iter().zip([("tmap_a", "p_dy"), ("tmap_b", "p_x")]).enumerate() {
+        let arg = arg as u8;
+        if let Some((outer, inner, swizzle)) = box_dims {
+            params.push(PtxParam { name: map.into(), kind: PtxParamKind::TensorMap });
+            param_roles.push(FormalParamRole::TmaInput(arg));
             tma_expectations.push(
                 derive_expected_tma_spec(arg, 2, outer, inner, req.dtype, swizzle)
                     .map_err(|_| GemmPlanError::TileUnsupportedOnFamily)?,
             );
+        } else {
+            params.push(PtxParam { name: pointer.into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            param_roles.push(FormalParamRole::DeviceArg(arg));
         }
-    } else {
-        params.push(PtxParam { name: "p_dy".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        params.push(PtxParam { name: "p_x".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(0));
-        param_roles.push(FormalParamRole::DeviceArg(1));
     }
     params.push(PtxParam { name: "p_offsets".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
     param_roles.push(FormalParamRole::DeviceArg(2));
@@ -4754,23 +4994,28 @@ pub fn plan_grouped_tgmm_called(
         } else {
             d_any
         };
-        // Rows TMA loads as they lie start whole 16-byte pieces apart (`TgmmLoads::MnMajor`).
-        let columns = match (loads, req.dtype.checked_tile_bytes(1)) {
-            (TgmmLoads::MnMajor { .. }, Some(bytes)) => DimConstraint::LogicalMultipleOf(16 / bytes),
+        // MN-major rows that start whole 16-byte pieces apart, as TMA loads them and the threads copy them a piece at a
+        // time, are stated so (`TgmmLoads::MnMajor`).
+        let columns = |width: u32| match (loads, req.dtype.checked_tile_bytes(1)) {
+            (TgmmLoads::MnMajor { .. }, Some(bytes)) if gemm_row_stride_tma_aligned(req.dtype, width) => {
+                DimConstraint::LogicalMultipleOf(16 / bytes)
+            }
             _ => d_any,
         };
         // An operand read through a program lies as its own type (`hooked::Read`), each other as the product's.
         let [a_mask, b_mask] = [hooks.a, hooks.b].map(|read| read.map_or(in_mask, |read| read.stored.buffer_mask()));
         let b_same = (hooks.a.is_none() && hooks.b.is_none()).then_some(0);
         vec![
-            FormalBufferSpec { dtype_mask: a_mask, rank: Some(2), dims: [d_any, columns, d_any, d_any, d_any], same_dtype_as_arg: None },
-            FormalBufferSpec { dtype_mask: b_mask, rank: Some(2), dims: [x_rows_dim, columns, d_any, d_any, d_any], same_dtype_as_arg: b_same },
+            FormalBufferSpec { dtype_mask: a_mask, rank: Some(2), dims: [d_any, columns(req.n), d_any, d_any, d_any], same_dtype_as_arg: None },
+            FormalBufferSpec { dtype_mask: b_mask, rank: Some(2), dims: [x_rows_dim, columns(req.k), d_any, d_any, d_any], same_dtype_as_arg: b_same },
             FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [DimConstraint::AtLeast(2), d_any, d_any, d_any, d_any], same_dtype_as_arg: None },
         ]
     };
 
     if is_block_scaled_in {
-        let logical_div = if matches!(req.dtype, MmaDType::NvFp4) { 16u16 } else { 32u16 };
+        let is_nvfp4 = matches!(req.dtype, MmaDType::NvFp4);
+        let logical_div = if is_nvfp4 { 16u16 } else { 32u16 };
+        let sf_mask = if is_nvfp4 { e4m3_u8_mask } else { e8m0_u8_mask };
         params.push(PtxParam { name: "p_sfa".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         params.push(PtxParam { name: "p_sfb".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         if spec.input_tiled_scales {
@@ -4778,7 +5023,7 @@ pub fn plan_grouped_tgmm_called(
                 DimConstraint::LogicalCeilDivArgDim { arg: 0, dim: 1, div: logical_div * 4 };
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
             arg_specs.push(FormalBufferSpec {
-                dtype_mask: u8_mask,
+                dtype_mask: sf_mask,
                 rank: Some(4),
                 dims: [
                     DimConstraint::CeilDivArgDim { arg: 0, dim: 0, div: 128 },
@@ -4791,7 +5036,7 @@ pub fn plan_grouped_tgmm_called(
             });
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
             arg_specs.push(FormalBufferSpec {
-                dtype_mask: u8_mask,
+                dtype_mask: sf_mask,
                 rank: Some(4),
                 dims: [
                     DimConstraint::CeilDivArgDim { arg: 1, dim: 0, div: 128 },
@@ -4806,14 +5051,14 @@ pub fn plan_grouped_tgmm_called(
             let m_blocks = DimConstraint::LogicalDivArgDim { arg: 0, dim: 1, div: logical_div };
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
             arg_specs.push(FormalBufferSpec {
-                dtype_mask: u8_mask,
+                dtype_mask: sf_mask,
                 rank: Some(2),
                 dims: [eq_dy_n, m_blocks, d_any, d_any, d_any],
                 same_dtype_as_arg: None,
             });
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
             arg_specs.push(FormalBufferSpec {
-                dtype_mask: u8_mask,
+                dtype_mask: sf_mask,
                 rank: Some(2),
                 dims: [eq_x_k, m_blocks, d_any, d_any, d_any],
                 same_dtype_as_arg: None,

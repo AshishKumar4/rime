@@ -847,6 +847,40 @@ pub fn gemm_row_stride_tma_aligned(dtype: MmaDType, k: u32) -> bool {
     }
 }
 
+/// Whether a table gathers a kernel gradient's operand, `X` where `x` and else `dY`: its tokens' rows of `dY`
+/// (`GatheredRows`), its steps' of `X` (`GatheredSteps`), or both (`GatheredBoth`).
+pub const fn tgmm_gathered(mode: GemmGatherMode, x: bool) -> bool {
+    match mode {
+        GemmGatherMode::None => false,
+        GemmGatherMode::GatheredRows => !x,
+        GemmGatherMode::GatheredSteps => x,
+        GemmGatherMode::GatheredBoth => true,
+    }
+}
+
+/// Which of a kernel gradient's operands a table gathers, `[dY, X]` (`tgmm_gathered`).
+pub const fn tgmm_gathers(mode: GemmGatherMode) -> [bool; 2] {
+    [tgmm_gathered(mode, false), tgmm_gathered(mode, true)]
+}
+
+/// Whether a kernel gradient's operands lie MN-major in its stages, each `[tile_k, columns]` rows in atoms of its own
+/// columns (`grouped::TgmmLoads::MnMajor`): any but block-scaled codes, which lie transposed (K-major).
+pub const fn tgmm_mn_rows(req: GemmPlanRequest) -> bool {
+    matches!(req.kind, GemmKernelKind::GroupedTgmm)
+        && !matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4)
+}
+
+/// Whether TMA loads a kernel gradient's operand of `columns` columns a row (`dY`'s `N`, `X`'s `K`) as it lies into
+/// its MN-major atoms (`tgmm_mn_rows`): no table gathers its rows (`gathered`, `tgmm_gathered`), the family's tensor
+/// cores read its type MN-major, and its rows lie whole 16-byte pieces apart (`gemm_n_minor_swizzle`). The staging
+/// threads copy any other operand as it lies into the same atoms.
+pub fn tgmm_operand_lies(req: GemmPlanRequest, family: NvidiaIsaFamily, gathered: bool, columns: u32) -> bool {
+    if gathered {
+        return false;
+    }
+    tgmm_mn_rows(req) && gemm_n_minor_swizzle(family, req.dtype, columns, SwizzleMode::B128).is_some()
+}
+
 /// Whether a kernel gradient's rows load by TMA as they lie (`grouped::TgmmLoads::MnMajor`, on a family whose
 /// descriptors read them MN-major): no table gathers them and both operands' rows (`N` and `K` columns) lie whole
 /// 16-byte pieces apart.
@@ -2180,6 +2214,7 @@ struct GemmRows {
     b_raw: RawOperand,
 }
 
+
 /// Bytes a stage keeps beside its operands for a B that TMA cannot load.
 #[allow(clippy::question_mark)]
 fn raw_b_bytes(
@@ -2291,6 +2326,10 @@ fn gemm_stage_swizzle(
     tile_n: u32,
     tile_k: u32,
 ) -> SwizzleMode {
+    // A kernel gradient's MN-major operands lie each in its own columns' swizzle (`tgmm_operand_lies`), no stage's.
+    if tgmm_mn_rows(req) {
+        return SwizzleMode::None;
+    }
     if rows.a_tma || stages_rows(req, exec_family) {
         derive_gemm_swizzle_for_tile(exec_family, req.dtype, local_m, tile_n, tile_k)
     } else {
@@ -2381,6 +2420,10 @@ fn gemm_loaded_rows(
     tile_k: u32,
     swizzle: SwizzleMode,
 ) -> GemmRows {
+    // A kernel gradient's MN-major boxes are its operands' own atoms, which `tgmm_operand_lies` admits.
+    if tgmm_mn_rows(req) {
+        return rows;
+    }
     let box_fits = gemm_tma_swizzle_legal(exec_family, req.dtype, tile_k, swizzle);
     let b_tma = if !rows.b_tma {
         false
@@ -2511,9 +2554,9 @@ fn gemm_stages(
         Some(v) => v,
         None => return Err(GemmPlanError::SmemBudgetExceeded),
     };
-    // A `tgmm` that transposes as it stages waits for its loads, so a second stage would sit idle.
+    // A `tgmm` whose threads all multiply each step also wait for each step's loads, its issuer among them, so a second
+    // stage would sit idle; Blackwell's roles run its ring ahead.
     let requested_stages = if req.kind.is_tgmm()
-        && !uses_tma
         && !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         && req.requested_stages == 0
     {
@@ -2805,15 +2848,16 @@ pub fn derive_gemm_plan(
     derive_gemm_plan_for_b(req, facts, false, GemmReads::NONE)
 }
 
-/// Whether A's rows start whole pieces of 16 bytes apart. They are of K, but a `tgmm` multiplies over M: with block
-/// scales it reads both operands transposed, and without it transposes them itself, which TMA cannot.
-fn gemm_a_rows_tma_aligned(req: GemmPlanRequest) -> bool {
+/// Whether TMA loads A's rows as they lie. They are of K, whole pieces of 16 bytes apart, but a `tgmm` multiplies over
+/// M: with block scales it reads both operands transposed, rows of M, and without them its `dY` MN-major, rows of N
+/// (`tgmm_operand_lies`).
+fn gemm_a_rows_tma_aligned(req: GemmPlanRequest, family: NvidiaIsaFamily) -> bool {
     if !req.kind.is_tgmm() {
         gemm_row_stride_tma_aligned(req.dtype, req.k)
     } else if req.scale_mode.is_block_scaled() {
         gemm_row_stride_tma_aligned(req.dtype, req.m)
     } else {
-        false
+        tgmm_operand_lies(req, family, tgmm_gathered(req.gather_mode, false), req.n)
     }
 }
 
@@ -2844,10 +2888,13 @@ pub fn derive_gemm_plan_for_b(
     let tensor_cores = is_tensor_core_family(facts.family);
     // The `mma.sync` kernel stages both operands itself where B lies N-minor.
     let a_tma =
-        facts.supports_tma && (tensor_cores || !b_n_minor) && gemm_a_rows_tma_aligned(req);
+        facts.supports_tma && (tensor_cores || !b_n_minor) && gemm_a_rows_tma_aligned(req, facts.family);
     let b_n_minor = b_n_minor && tensor_cores;
+    // A kernel gradient's `X` loads by TMA as `dY` does, as it lies, each where its own rows do.
     let b_tma = if b_n_minor {
         facts.supports_tma && gemm_row_stride_tma_aligned(req.dtype, req.n)
+    } else if tgmm_mn_rows(req) {
+        facts.supports_tma && tgmm_operand_lies(req, facts.family, tgmm_gathered(req.gather_mode, true), req.k)
     } else {
         a_tma
     };
