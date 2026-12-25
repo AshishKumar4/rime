@@ -3479,7 +3479,6 @@ private theorem hopper_select_raw_tile_spec (req : codegen.gemm.plan.GemmPlanReq
         simp only [bind_ok, ↓reduceIte]
         split_ifs with hg
         · step as ⟨i, _⟩
-          simp
         · simp
       all_goals simp
     · simp
@@ -5698,7 +5697,7 @@ private theorem plan_linear_ce_merge_spec (req : codegen.gemm.plan.GemmPlanReque
           (fun h => by rw [hkind] at h; cases h), fun _ => ⟨by decide, by decide⟩,
           Nat.zero_le _, by decide, Or.inl rfl, by decide, by decide, by omega, hpdl, hclc,
           (fun h => by rw [hkind] at h; rcases h with h | h <;> cases h),
-          (fun h => absurd (hkind.symm.trans h.1) (by decide)), fun _ _ => trivial,
+          (fun h => absurd (hkind.symm.trans h.1) (by simp)), fun _ _ => trivial,
           fun h => absurd h hnmt, fun h => absurd h hnmt, fun _ => rfl, (fun h => by cases h),
           fun h => whole_as_asked h hwhole, (fun h => by rw [hkind] at h; rcases h with h | h <;> cases h), by decide⟩
 
@@ -5995,7 +5994,7 @@ private theorem plan_weight_only_mxfp8_gmm_spec
               by decide, by decide, htpbhw, by decide,
               (fun h => by rw [hgm] at h; cases h), (fun _ => ⟨by decide, by decide⟩),
               Nat.zero_le _, by decide, Or.inl rfl, by decide, by decide, hact1, hpdl, hclc,
-              (fun _ => ⟨rfl, rfl⟩), (fun h => absurd (hgm.symm.trans h.1) (by decide)), (fun _ _ => rfl),
+              (fun _ => ⟨rfl, rfl⟩), (fun h => absurd (hgm.symm.trans h.1) (by simp)), (fun _ _ => rfl),
               (fun h => absurd h hnmt), (fun h => absurd h hnmt), (fun _ => rfl), (fun h => by cases h),
               (fun h => whole_as_asked h hwhole),
               (fun h => by rw [hgm] at h; rcases h with h | h <;> cases h), by decide⟩
