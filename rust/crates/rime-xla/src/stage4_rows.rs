@@ -5731,23 +5731,25 @@ mod tests {
     }
 
     #[test]
-    fn rs2b_rows_composites_plan_compile_and_wire_roundtrip() {
+    fn extended_rows_composites_plan_compile_and_wire_roundtrip() {
         use rime_ptx::codegen::hooks::{Axis, Binary, Builder, Index, Unary};
 
-        // 1. Row 20144 (R1b): mhc_collapsed_norm with mixed FP32 weight + F32 output +
+        // 1. mhc_collapsed_norm with mixed FP32 weight + F32 output +
         //    weight_first + inverse_rounded + fwd/bwd epilogue_hook.
         let fwd_ep = {
             let mut b = Builder::new(1);
             let x = b.lane(0).unwrap();
+            let sq = b.binary(Binary::Mul, x, x).unwrap();
             let s = b.side(HookDtype::F32, Index::ELEMENT).unwrap();
-            let y = b.binary(Binary::Add, x, s).unwrap();
+            let y = b.binary(Binary::Add, sq, s).unwrap();
             b.output(y, HookDtype::F32).unwrap();
             b.finish().unwrap().canonical()
         };
         let bwd_ep = {
-            let mut b = Builder::new(2);
-            let dy = b.lane(1).unwrap();
-            b.output(dy, HookDtype::F32).unwrap();
+            let mut b = Builder::new(1);
+            let x = b.lane(0).unwrap();
+            let slope = b.binary(Binary::Add, x, x).unwrap();
+            b.output(slope, HookDtype::F32).unwrap();
             b.finish().unwrap().canonical()
         };
         let mhc_fwd = plan_and_compile(
@@ -5800,7 +5802,7 @@ mod tests {
         );
         assert!(mhc_bwd.entry_symbol.contains("_ow_f32_ir1_wf1"));
 
-        // 2. Row 20142a: rime.row_map general element program with Parted + Row + RowSums outputs.
+        // 2. rime.row_map general element program with Parted + Row + RowSums outputs.
         let rm_prog = {
             let mut b = Builder::new(0);
             let g = b.side(HookDtype::Bf16, Index { group: false, row: Axis::EACH, col: Axis::Part { at: 0, count: 2 } }).unwrap();
@@ -5834,7 +5836,7 @@ mod tests {
         );
         assert!(rm.entry_symbol.starts_with("rime_rows_map_"));
 
-        // 3. Row 20142b: block_quantize prologue (2-part transpose + kept_dtype), decoded_dtype,
+        // 3. block_quantize prologue (2-part transpose + kept_dtype), decoded_dtype,
         //    and scale_group_blocks=4 (128-element DeepGEMM block scale).
         let bq_pro = {
             let mut b = Builder::new(2);
@@ -5884,7 +5886,7 @@ mod tests {
         );
         assert!(bq_g4.block_dims[0] >= 128 && bq_g4.block_dims[0].is_multiple_of(128));
 
-        // 4. Row 20143: mixed_sources table-folded forward + persistent backward with want_dweights
+        // 4. mixed_sources table-folded forward + persistent backward with want_dweights
         //    (plus single-partial sources=1 table_rows=4).
         let _ = plan_and_compile(
             COMPOSITE_MIXED_SOURCES,
