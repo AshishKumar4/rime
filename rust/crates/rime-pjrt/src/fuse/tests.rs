@@ -1687,6 +1687,25 @@ fn a_chain_of_small_loops_that_updates_in_place_is_one_launch() {
     assert!(found == want);
 }
 
+/// A product folded in loops, as a router's of a few rows into a few experts is, is folded in the steps of what is made of
+/// it, beside what else that launch makes: its scores and the rows the experts take are one launch.
+#[test]
+fn a_product_in_loops_is_folded_in_what_is_made_of_it() {
+    let mut maker = Maker::new(5);
+    let (x, w) = (maker.param(Element::F32, &[32, 1, 1024]), maker.param(Element::F32, &[1024, 16]));
+    let dot = Dot { batch: Vec::new(), contract: vec![(2, 0)], tf32: false };
+    let product = maker.op(0, Op::Dot(dot), &[x, w], (Element::F32, &[32, 1, 16]));
+    let half = maker.splat(0, Element::F32, &[32, 1, 16], 2);
+    let scores = maker.op(0, Op::Binary(Binary::Divide), &[product, half], (Element::F32, &[32, 1, 16]));
+    let scores = maker.op(0, Op::Reshape, &[scores], (Element::F32, &[32, 16]));
+    let rows = maker.op(0, Op::Convert, &[x], (Element::Bf16, &[32, 1, 1024]));
+    let program = maker.returns(&[scores, rows]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    near(&found, &want, &compiled);
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 1);
+}
+
 /// A fold whose one asker takes each of its elements once is folded in the asker's own steps, so that it and what is
 /// made of it are one launch.
 #[test]
