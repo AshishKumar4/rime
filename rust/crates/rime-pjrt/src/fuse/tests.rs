@@ -1620,6 +1620,23 @@ fn a_norm_of_each_head_is_folded_in_each_loop_that_asks_for_its_heads() {
     near(&found, &want, &compiled);
 }
 
+/// Small loops that each need all of the one before them, as a sum, what is left of each element less it, and the sum of
+/// those, are phases of one launch.
+#[test]
+fn a_chain_of_small_loops_is_one_launch() {
+    let mut maker = Maker::new(7);
+    let x = maker.param(Element::S32, &[16]);
+    let sum = maker.reduce(0, x, &[0], Binary::Add, 0);
+    let wide = maker.op(0, Op::Broadcast { dims: Vec::new() }, &[sum], (Element::S32, &[16]));
+    let left = maker.op(0, Op::Binary(Binary::Subtract), &[x, wide], (Element::S32, &[16]));
+    let again = maker.reduce(0, left, &[0], Binary::Maximum, i64::from(i32::MIN));
+    let program = maker.returns(&[left, again]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 1);
+    assert!(found == want);
+}
+
 /// A fold whose one asker takes each of its elements once is folded in the asker's own steps, so that it and what is
 /// made of it are one launch.
 #[test]
