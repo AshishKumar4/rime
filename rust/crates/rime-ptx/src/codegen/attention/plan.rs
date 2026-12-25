@@ -1138,10 +1138,19 @@ fn qsa_ring_stages(req: AttentionPlanRequest, facts: NvidiaTargetFacts, is_bwd: 
 /// largest, which no step of a ring takes (`RingTiming::step`).
 const fn qsa_step_work(req: AttentionPlanRequest, is_bwd: bool, block_q: u32, block_kv: u32) -> (u64, u64) {
     let tile = (block_kv as u64).saturating_mul(req.head_dim as u64);
-    let ids = if req.has_doc_ids { (block_kv as u64).saturating_mul(32) } else { 0 };
+    let ids = (block_kv as u64).saturating_mul(qsa_id_bits(req.has_doc_ids));
     let bits = tile.saturating_mul(2).saturating_mul(req.dtype.element_bits() as u64).saturating_add(ids);
-    let products: u64 = if is_bwd { 5 } else { 2 };
-    (div_ceil_u64(bits, 8), (block_q as u64).saturating_mul(tile).saturating_mul(products))
+    (div_ceil_u64(bits, 8), (block_q as u64).saturating_mul(tile).saturating_mul(qsa_products(is_bwd)))
+}
+
+/// The bits of a key's document id a QSA stage holds beside its keys.
+const fn qsa_id_bits(has_doc_ids: bool) -> u64 {
+    if has_doc_ids { 32 } else { 0 }
+}
+
+/// The products a QSA step makes of its tiles: the forward's scores and values, the backward's five.
+const fn qsa_products(is_bwd: bool) -> u64 {
+    if is_bwd { 5 } else { 2 }
 }
 
 /// The QSA tile found with `stages` stages, with one more at a time while its ring takes more (`qsa_ring_stages`) and they
