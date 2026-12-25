@@ -49,7 +49,7 @@ use crate::codegen::gemm::plan::{
     gemm_n_minor_swizzle, gemm_row_stride_tma_aligned, gemm_tma_swizzle_legal, tgmm_gathers,
 };
 use crate::codegen::gemm::ring::{
-    Arrival, Fetched, WsRing, build_ws_tcgen05_gmm_kernel, build_ws_tcgen05_tgmm_kernel,
+    Arrival, Fetched, RawSlots, WsRing, build_ws_tcgen05_gmm_kernel, build_ws_tcgen05_tgmm_kernel,
     emit_pipelined_mma_sync_k_loop,
 };
 use crate::codegen::sync_check::Ring;
@@ -3418,7 +3418,7 @@ fn emit_tgmm_made_element(body: &mut Vec<String>, made_as: Dtype, made: &str) {
 }
 
 /// Emits cooperative on-the-fly transpose staging of `dY^T[tile_m, tile_k]` and `X^T[tile_n, tile_k]`
-/// into either core-matrix SMEM (`core_matrix_layout = true`, for Blackwell `tcgen05` & Hopper
+/// into the stage at `stage` (a register), either core-matrix SMEM (`core_matrix_layout = true`, for Blackwell `tcgen05` & Hopper
 /// `wgmma`) or flat row-major SMEM (`core_matrix_layout = false`, for Ampere/Ada/SM120 `ldmatrix`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_tgmm_transpose_stage(
@@ -3435,6 +3435,7 @@ pub(crate) fn emit_tgmm_transpose_stage(
     core_matrix_layout: bool,
     dy_base_reg: &str,
     x_base_reg: &str,
+    stage: &str,
 ) {
     let a_elems = tile_m * tile_k;
     let b_elems = tile_n * tile_k;
@@ -3520,7 +3521,7 @@ pub(crate) fn emit_tgmm_transpose_stage(
             body.push("add.u32 %r_dst, %r_dst, %r_tmp;".into());
             body.push("and.b32 %r_tmp, %r_soff, 15;".into());
             body.push("add.u32 %r_dst, %r_dst, %r_tmp;".into());
-            body.push("add.u32 %r_dst, %r_sbase, %r_dst;".into());
+            body.push(format!("add.u32 %r_dst, {stage}, %r_dst;"));
             if s_off > 0 {
                 body.push(format!("add.u32 %r_dst, %r_dst, {s_off};"));
             }
@@ -3529,7 +3530,7 @@ pub(crate) fn emit_tgmm_transpose_stage(
             if elem_bytes > 1 {
                 body.push(format!("mul.lo.u32 %r_soff, %r_soff, {elem_bytes};"));
             }
-            body.push(format!("add.u32 %r_dst, %r_sbase, {s_off};"));
+            body.push(format!("add.u32 %r_dst, {stage}, {s_off};"));
             body.push("add.u32 %r_dst, %r_dst, %r_soff;".into());
         }
         match elem_bytes {
@@ -3959,10 +3960,10 @@ fn build_tgmm_blackwell(
 
 /// Hopper (`sm_90a`) split-K `tgmm`, warp-specialized over a ring of `plan.stages` stages: a producer warpgroup fills
 /// each stage of each tile's steps (lane 0 of its warp 0 has TMA load the operands whose rows TMA loads, `loads`'
-/// `TgmmLoads::MnMajor`; its other warps, or all four where TMA loads neither, copy the others MN-major, or through a
-/// cooperative core-matrix transpose, `cp.async`'s arriving as they land), while `plan.warpgroups` consumer warpgroups,
-/// 64 of the tile's rows each, multiply it with `wgmma.mma_async`, first zeroing the rows TMA loaded past the step's
-/// part, and store the tile. Every side walks the CTA's tiles alike, each tile's steps those of its part.
+/// `TgmmLoads::MnMajor`, and warp 1 zeroes their rows past the step's part; its other warps, or all four where TMA loads
+/// neither, copy the others MN-major, or through a cooperative core-matrix transpose, `cp.async`'s arriving as they
+/// land), while `plan.warpgroups` consumer warpgroups, 64 of the tile's rows each, multiply it with `wgmma.mma_async`
+/// and store the tile. Every side walks the CTA's tiles alike, each tile's steps those of its part.
 fn build_tgmm_hopper(
     spec: GroupedGemmSpec,
     plan: GemmLaunchPlan,
@@ -4028,11 +4029,14 @@ fn build_tgmm_hopper(
         None => Vec::new(),
     };
     let copies = !copied.is_empty() || mn_major.is_none();
-    // Warp 0 issues TMA's loads where it has any; the producer's other warps copy.
-    let copier_threads = if tma { 96 } else { 128 };
-    let full_arrivals = u32::from(tma) + if copies { 2 * copier_threads } else { 0 };
+    // Where TMA loads an operand, lane 0 of warp 0 issues its loads onto a barrier of their own and warp 1 waits for
+    // them, zeroes their rows past the step's part and arrives on the stage's full barrier, every lane; the producer's
+    // other warps copy, each thread arriving twice (`Arrival::Copies`).
+    let copier_threads = if tma { 64 } else { 128 };
+    let full_arrivals = if tma { 32 } else { 0 } + if copies { 2 * copier_threads } else { 0 };
     let full_bars = stage_stride * stages;
     let empty_bars = full_bars + stages * 8;
+    let loaded_bars = empty_bars + stages * 8;
 
     let mut body = Vec::with_capacity(640);
     body.push("// Stage 4 Hopper warp-specialized WGMMA split-K grouped weight gradient (tgmm)".into());
@@ -4083,12 +4087,16 @@ fn build_tgmm_hopper(
     body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
     body.push(format!("add.u32 %r_full_bars, %r_smem, {full_bars};"));
     body.push(format!("add.u32 %r_empty_bars, %r_smem, {empty_bars};"));
+    body.push(format!("add.u32 %r_tmad_bars, %r_smem, {loaded_bars};"));
     body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
     body.push("@!%p_t0 bra L_MBAR_DONE;".into());
     for s in 0..stages {
         let off = s * 8;
         body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars + {off}], {full_arrivals};"));
         body.push(format!("mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {consumer_threads};"));
+        if tma {
+            body.push(format!("mbarrier.init.shared::cta.b64 [%r_tmad_bars + {off}], 1;"));
+        }
     }
     body.push("L_MBAR_DONE:".into());
     body.push("fence.proxy.async.shared::cta;".into());
@@ -4118,13 +4126,15 @@ fn build_tgmm_hopper(
     body.push("setp.ge.u32 %p_cons, %r_tid, 128;".into());
     body.push("@%p_cons bra L_CONSUMER;".into());
     body.push(format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec_regs};"));
-    if tma && copies {
+    if let (true, Some((a, b)), Some((atom_a, atom_b))) = (tma, mn_major, mn_atoms) {
+        body.push("setp.ge.u32 %p_v, %r_tid, 64;".into());
+        body.push(format!("@%p_v bra {};", if copies { "L_PROD_COPY" } else { "L_PROD_EXIT" }));
         body.push("setp.ge.u32 %p_v, %r_tid, 32;".into());
-        body.push("@%p_v bra L_PROD_COPY;".into());
-    }
-    if let (true, Some((a, b))) = (tma, mn_major) {
-        // Lane 0 of warp 0 has TMA load each step's `[tile_k, columns]` rows of the operands it loads, as they lie.
+        body.push("@%p_v bra L_PROD_ZERO;".into());
+        // Lane 0 of warp 0 has TMA load each step's `[tile_k, columns]` rows of the operands it loads, as they lie,
+        // onto the stage's barrier of its loads.
         body.push("@!%p_t0 bra L_PROD_EXIT;".into());
+        let loads_ring = WsRing::acquiring(stages, stage_stride, "%r_tmad_bars", "%r_empty_bars");
         walk(&mut body, "P", "L_PROD_EXIT", &mut |body: &mut Vec<String>| {
             let load = |body: &mut Vec<String>, kidx: &str, sbase: &str, bar: &str| {
                 body.push(format!("mad.lo.u32 %r_tld, {kidx}, {tile_k}, %r_sstart;"));
@@ -4142,7 +4152,23 @@ fn build_tgmm_hopper(
                     );
                 }
             };
-            rings.push(ring.produce(body, ("P", "L_PK_LOOP", "L_PT_NEXT"), Arrival::Transactions(tx_bytes), load));
+            rings.push(loads_ring.produce(body, ("P", "L_PK_LOOP", "L_PT_NEXT"), Arrival::Transactions(tx_bytes), load));
+        });
+        // Warp 1 waits for each step's loads, zeroes their rows past the step's part (the next part's, the next
+        // group's), and arrives on the stage's full barrier.
+        body.push("L_PROD_ZERO:".into());
+        body.push("sub.u32 %r_tid, %r_tid, 32;".into());
+        let loaded = [(a, (0, a_bytes, atom_a)), (b, (a_bytes, b_bytes, atom_b))]
+            .into_iter()
+            .filter_map(|(rows, operand)| rows.tma.then_some(operand))
+            .collect::<Vec<_>>();
+        let raw = RawSlots { rows: "%r_tmad_bars", moved: None };
+        walk(&mut body, "Z", "L_PROD_EXIT", &mut |body: &mut Vec<String>| {
+            let zero = |body: &mut Vec<String>, kidx: &str, _sbase: &str| {
+                body.push(format!("mad.lo.u32 %r_t, {kidx}, {tile_k}, %r_sstart;"));
+                emit_tgmm_rows_past_part(body, tile_k, &loaded, 32);
+            };
+            rings.push(ring.settle_staged(body, ("Z", "L_ZK_LOOP", "L_ZT_NEXT"), raw, zero));
         });
     }
     if copies {
@@ -4150,17 +4176,16 @@ fn build_tgmm_hopper(
         // stage's full barrier as they land: MN-major as they lie, or both operands through the transpose.
         body.push("L_PROD_COPY:".into());
         if tma {
-            body.push("sub.u32 %r_tid, %r_tid, 32;".into());
+            body.push("sub.u32 %r_tid, %r_tid, 64;".into());
         }
         let arrival = Arrival::Copies { arrive: "cp.async.mbarrier.arrive.noinc.shared::cta.b64", proxied: true };
         walk(&mut body, "A", "L_PROD_EXIT", &mut |body: &mut Vec<String>| {
             let copy = |body: &mut Vec<String>, kidx: &str, sbase: &str, _bar: &str| {
                 body.push(format!("mad.lo.u32 %r_t, {kidx}, {tile_k}, %r_sstart;"));
-                body.push(format!("mov.u32 %r_sbase, {sbase};"));
                 if mn_major.is_some() {
                     for (copy, tag) in &copied {
                         emit_tgmm_mn_rows_copy(
-                            body, req.dtype, *copy, (tile_k, copier_threads), ("%r_sbase", "%r_t"), true,
+                            body, req.dtype, *copy, (tile_k, copier_threads), (sbase, "%r_t"), true,
                             &format!("H{tag}"),
                         );
                     }
@@ -4179,6 +4204,7 @@ fn build_tgmm_hopper(
                         true,
                         "%r_nbase",
                         "%r_kbase",
+                        sbase,
                     );
                 }
             };
@@ -4198,14 +4224,6 @@ fn build_tgmm_hopper(
     let mn = mn_major.is_some();
     let wgmma_inst =
         format_hopper_wgmma_ss_inst_major(req.dtype, tile_n, wk, &acc_tuple, "%rd_da", "%rd_db", (mn, mn));
-    // The operands TMA loads, whose rows past the step's part the consumers zero before multiplying.
-    let loaded: Vec<(u32, u32, u32)> = match (mn_major, mn_atoms) {
-        (Some((a, b)), Some((atom_a, atom_b))) => [(a, (0, a_bytes, atom_a)), (b, (a_bytes, b_bytes, atom_b))]
-            .into_iter()
-            .filter_map(|(rows, operand)| rows.tma.then_some(operand))
-            .collect(),
-        _ => Vec::new(),
-    };
     walk(&mut body, "C", "L_CONS_DONE", &mut |body: &mut Vec<String>| {
         for fi in 0..n_acc_regs {
             body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
@@ -4216,15 +4234,6 @@ fn build_tgmm_hopper(
         // Each step's products of its stage, its K sub-tiles one `wgmma` each from the descriptors of its A and B atoms.
         let multiply = |body: &mut Vec<String>, kidx: &str, sbase: &str| {
             body.push(format!("mad.lo.u32 %r_t, {kidx}, {tile_k}, %r_sstart;"));
-            if !loaded.is_empty() {
-                body.push("sub.u32 %r_mvalid, %r_send, %r_t;".into());
-                body.push(format!("setp.lt.u32 %p_mz, %r_mvalid, {tile_k};"));
-                body.push("@!%p_mz bra L_CZ_DONE;".into());
-                emit_tgmm_rows_past_part(body, tile_k, &loaded, consumer_threads);
-                body.push("fence.proxy.async.shared::cta;".into());
-                body.push(format!("bar.sync 1, {consumer_threads};"));
-                body.push("L_CZ_DONE:".into());
-            }
             for ks in 0..k_subtiles {
                 // A K step `wk` rows on in an MN-major operand's atoms.
                 let (a_off, b_off) = match mn_atoms {
@@ -4341,7 +4350,7 @@ fn build_tgmm_hopper(
                 "%r_G", "%r_N", "%r_K", "%r_M_tok", "%r_M_src", "%r_tm", "%r_tn", "%r_tiles_per_g",
                 "%r_tiles_per_sg", "%r_total_tiles", "%r_tid", "%r_cx", "%r_smem", "%r_tile_idx",
                 "%r_stage", "%r_par", "%r_epar", "%r_kt", "%r_kidx", "%r_boff", "%r_pbar", "%r_fbar", "%r_psbase",
-                "%r_full_bars", "%r_empty_bars", "%r_g", "%r_rem0", "%r_sp", "%r_rem1", "%r_mt", "%r_nt", "%r_nbase",
+                "%r_full_bars", "%r_empty_bars", "%r_tmad_bars", "%r_g", "%r_rem0", "%r_sp", "%r_rem1", "%r_mt", "%r_nt", "%r_nbase",
                 "%r_kbase", "%r_gstart", "%r_gend", "%r_glen", "%r_sp_sz", "%r_sstart", "%r_send",
                 "%r_t", "%r_sbase", "%r_el", "%r_lr", "%r_lt", "%r_gc", "%r_gt", "%r_val",
                 "%r_soff", "%r_dst", "%r_tmp", "%r_da", "%r_db", "%r_slot", "%r_w4", "%r_ln",
@@ -4628,6 +4637,7 @@ fn build_tgmm_mma_sync(
         false,
         "%r_nbase",
         "%r_kbase",
+        "%r_sbase",
     );
     body.push("bar.sync 0;".into());
     if has_step_scales {

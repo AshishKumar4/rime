@@ -3704,6 +3704,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 true,
                 "%r_my_nbase",
                 "%r_my_kbase",
+                "%r_sbase",
             );
         }
 
