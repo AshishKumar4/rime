@@ -1688,6 +1688,24 @@ fn a_chain_of_small_loops_that_updates_in_place_is_one_launch() {
     assert!(found == want);
 }
 
+/// Where small loops update in place a constant, as an expert router's places of its rows are written into zeros, the
+/// constant is copied in a phase before theirs, of one launch with the loops before them, and not by a copy of its own.
+#[test]
+fn a_constant_that_small_loops_update_is_copied_in_a_phase_of_theirs() {
+    let mut maker = Maker::new(7);
+    let x = maker.param(Element::S32, &[16]);
+    let zeros = maker.splat(0, Element::S32, &[16], 0);
+    let sum = maker.reduce(0, x, &[0], Binary::Add, 0);
+    let row = maker.op(0, Op::Reshape, &[sum], (Element::S32, &[1]));
+    let updated = maker.op(0, Op::DynamicUpdateSlice, &[zeros, row, sum], (Element::S32, &[16]));
+    let program = maker.returns(&[sum, updated]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    let copied = |step: &&Step| matches!(step.action, Action::Copy);
+    assert_eq!((compiled.steps.iter().filter(launched).count(), compiled.steps.iter().filter(copied).count()), (1, 0));
+    assert!(found == want);
+}
+
 /// A product folded in loops, as a router's of a few rows into a few experts is, is folded in the steps of what is made of
 /// it, beside what else that launch makes: its scores and the rows the experts take are one launch.
 #[test]
