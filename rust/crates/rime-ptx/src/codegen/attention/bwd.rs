@@ -3636,7 +3636,6 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
     let (head_cols, value_cols) = (spec.head_cols(), spec.value_cols());
     let raw_k_tile = spec.dtype.checked_tile_bytes(spec.block_kv * head_cols).unwrap_or(0);
     let raw_v_tile = spec.dtype.checked_tile_bytes(spec.block_kv * value_cols).unwrap_or(0);
-    let (q_slot, do_slot) = query_slots(spec);
     let p_bytes = products_tile_bytes(spec);
     let p_swizzle = effective_local_swizzle(spec.dtype, spec.block_kv, spec.swizzle);
     let d_swizzle = effective_local_swizzle(spec.dtype, head_cols, spec.swizzle);
@@ -3661,7 +3660,6 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
     let halves_off = p_off + if spec.surface.delta { 0 } else if keys_walk { p_bytes } else { 2 * p_bytes };
     let half_tile = align_up(spec.dtype.checked_tile_bytes(spec.block_q * value_cols).unwrap_or(0), 1024);
     let grad_addr = if split { "%r_dhi_addr" } else { "%r_do_addr" };
-    let _ = (q_slot, do_slot);
 
     let kv_tx_bytes = raw_k_tile + raw_v_tile;
     // Each warpgroup's part of the keys (the scores and `dP`, rows of `K` and `V` from a multiple of 8), of the keys'
@@ -4683,7 +4681,6 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
     let (grad, grad_swizzle) = grad_tile(spec);
     let halved = |operand: Halved| if spec.surface.split_grads { operand } else { Halved::Neither };
     let raw_do_tile = grad.checked_tile_bytes(spec.block_q * value_cols).unwrap_or(0);
-    let (q_slot, do_slot) = query_slots(spec);
     let p_bytes = products_tile_bytes(spec);
     // A row of the tiles, and of the heads in memory, which the tiles' columns pass where a head is narrower.
     let row_bytes = spec.dtype.checked_tile_bytes(head_cols).unwrap_or(0);
@@ -4709,7 +4706,6 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
     let q_off = held_off + held_a + held_b;
     let p_off = q_off + spec.stages * (ring_a + ring_b);
     let ds_off = if keys_walk { p_off } else { p_off + p_bytes };
-    let _ = (q_slot, do_slot);
 
     let kv_tx_bytes = raw_k_tile + raw_v_tile;
     // Each column group's part of the keys (the scores and `dP`), of the keys' gradient and `dQ`, and of the values'.
