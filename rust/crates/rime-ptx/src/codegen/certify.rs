@@ -46,11 +46,15 @@ impl<P: std::fmt::Debug> std::fmt::Display for EmitError<P> {
     }
 }
 
-/// What [`audit_protocol`] found in each kernel it accepted in this process, by the kernel's digest and the
-/// shared memory it was planned for. Emission is deterministic and a compiler emits one kernel for every
-/// plan, compile and repeated layer, so each is executed once.
+/// A kernel as [`audit_protocol`] executed it: the digest of its printed text, the shared memory it was planned for
+/// and the turns its emitter states.
 #[cfg(not(miri))]
-static AUDITED: Mutex<BTreeMap<([u8; 32], u32), Audited>> = Mutex::new(BTreeMap::new());
+type KernelOnDevice = ([u8; 32], u32, u64);
+
+/// What [`audit_protocol`] found in each kernel it accepted in this process ([`KernelOnDevice`]). Emission is
+/// deterministic and a compiler emits one kernel for every plan, compile and repeated layer, so each is executed once.
+#[cfg(not(miri))]
+static AUDITED: Mutex<BTreeMap<KernelOnDevice, Audited>> = Mutex::new(BTreeMap::new());
 
 /// Runs [`audit_protocol`] unless this exact kernel already passed it: `formal_abi` holds the digest of the
 /// printed text, which names the target.
@@ -59,14 +63,16 @@ fn audit_once(
     kernel: &PtxKernel,
     formal_abi: &FormalKernelAbi,
     facts: NvidiaTargetFacts,
+    turns: u64,
 ) -> Result<Audited, String> {
     let digest = *blake3::hash(&encode_formal_abi(formal_abi)?).as_bytes();
-    let kernel_on_device = (digest, facts.max_smem_bytes);
+    // A kernel's turns are its emitter's to state: the same text audited for more of them proves nothing for fewer.
+    let kernel_on_device: KernelOnDevice = (digest, facts.max_smem_bytes, turns);
     let audited = || AUDITED.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(found) = audited().get(&kernel_on_device) {
         return Ok(found.clone());
     }
-    let found = audit_protocol(kernel, formal_abi, facts)?;
+    let found = audit_protocol(kernel, formal_abi, facts, turns)?;
     audited().insert(kernel_on_device, found.clone());
     Ok(found)
 }
@@ -76,6 +82,7 @@ fn audit_once(
     _kernel: &PtxKernel,
     formal_abi: &FormalKernelAbi,
     _facts: NvidiaTargetFacts,
+    _turns: u64,
 ) -> Result<Audited, String> {
     // `rime-ptx` is `#![forbid(unsafe_code)]`; Miri checks unsafe FFI/C-ABI framing while
     // `audit_protocol` executes on every non-Miri build and test.
@@ -94,7 +101,22 @@ pub fn certify_kernel<P>(
     plan: LegalizedIsaPlan,
     tmem_columns: u32,
     kernel: PtxKernel,
+    formal_abi: FormalKernelAbi,
+) -> Result<GeneratedKernel, EmitError<P>> {
+    certify_kernel_turning(emitter, facts, plan, tmem_columns, kernel, formal_abi, 0)
+}
+
+/// [`certify_kernel`] of a kernel whose threads also go around loops that walk none of its launch's memory, `turns`
+/// times at most each (a loops kernel's folds): the audit takes a warp for one that never exits only past those turns
+/// and the memory its launch holds (`GeneratedKernel::turns`).
+pub fn certify_kernel_turning<P>(
+    emitter: Emitter,
+    facts: NvidiaTargetFacts,
+    plan: LegalizedIsaPlan,
+    tmem_columns: u32,
+    kernel: PtxKernel,
     mut formal_abi: FormalKernelAbi,
+    turns: u64,
 ) -> Result<GeneratedKernel, EmitError<P>> {
     // The registers its element programs write (`hooks::emit`), declared beside its own.
     let kernel = crate::codegen::hooks::emit::declared(kernel).map_err(EmitError::<P>::Internal)?;
@@ -120,7 +142,7 @@ pub fn certify_kernel<P>(
         .map_err(EmitError::<P>::Internal)?;
     verify_ptx_header_matches_abi(&ptx_text, &symbol, &formal_abi).map_err(EmitError::<P>::Internal)?;
     let began = dump.as_ref().map(|_| std::time::Instant::now());
-    let audited = audit_once(&module.kernels[0], &formal_abi, facts);
+    let audited = audit_once(&module.kernels[0], &formal_abi, facts, turns);
     if let (Some(dump), Some(began)) = (&dump, began) {
         let elapsed = began.elapsed();
         dump.result(audited.as_ref().map(|a| &a.defects[..]).map_err(String::as_str), elapsed)
@@ -143,5 +165,6 @@ pub fn certify_kernel<P>(
         module,
         ptx_text,
         known_defects,
+        turns,
     })
 }

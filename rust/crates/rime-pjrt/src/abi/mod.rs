@@ -19,7 +19,7 @@
 mod tests;
 mod types;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{c_char, c_int, c_void};
 use std::mem::offset_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -1156,11 +1156,11 @@ functions! {
     fn executable_memory(args: PJRT_Executable_GetCompiledMemoryStats_Args) {
         let executable: &ExecutableHandle = behind((*args).executable)?;
         let compiled = executable.executable.compiled();
-        let hosted = compiled.hosted();
         // Of the device's memory, and of the host's pinned memory.
         let size = |tensors: &[usize]| -> [i64; 2] {
             let bytes = |on_host: bool| {
-                let there = tensors.iter().filter(|tensor| hosted.contains(tensor) == on_host);
+                let hosted = |tensor: &&usize| compiled.tensors[**tensor].space == Space::PinnedHost;
+                let there = tensors.iter().filter(|tensor| hosted(tensor) == on_host);
                 there.map(|tensor| compiled.tensors[*tensor].shape.bytes() as i64).sum()
             };
             [bytes(false), bytes(true)]
@@ -1175,7 +1175,10 @@ functions! {
         ((*args).alias_size_in_bytes, (*args).temp_size_in_bytes) = (alias[0], workspace);
         ((*args).host_generated_code_size_in_bytes, (*args).host_argument_size_in_bytes) = (0, inputs[1]);
         ((*args).host_output_size_in_bytes, (*args).host_alias_size_in_bytes) = (outputs[1], alias[1]);
-        (*args).host_temp_size_in_bytes = 0;
+        // What the program offloads to the host, which the executable holds there.
+        let given: BTreeSet<usize> = compiled.inputs.iter().chain(&compiled.outputs).copied().collect();
+        let held = (0..compiled.tensors.len()).filter(|tensor| !given.contains(tensor));
+        (*args).host_temp_size_in_bytes = size(&held.collect::<Vec<usize>>())[1];
         ((*args).peak_memory_in_bytes, (*args).total_size_in_bytes, (*args).total_allocation_bytes) = (all, all, all);
         ((*args).indefinite_allocations, (*args).peak_unpadded_heap_bytes) = (inputs[0] + outputs[0] - alias[0], workspace);
     }
