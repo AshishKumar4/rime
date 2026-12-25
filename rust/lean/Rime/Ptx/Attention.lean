@@ -3032,8 +3032,9 @@ private theorem qsa_tc_doc_bytes_spec
       | some d => d.val = (if has_doc_ids = true then alignUp1024 ((block_q.val + block_kv.val * stages.val) * 4) else 0) ⦄ := by
   unfold codegen.attention.plan.qsa_tc_doc_bytes
   cases has_doc_ids
-  · simp only [Bool.not_false, ↓reduceIte, WP.spec_ok]; simp
-  · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, lift, bind_ok]
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    simp
+  · simp only [↓reduceIte, lift, bind_ok]
     cases hm : U32.checked_mul block_kv stages with
     | none => simp only [bind_ok, WP.spec_ok]
     | some m =>
@@ -3059,7 +3060,7 @@ private theorem qsa_tc_doc_bytes_spec
             have h4 : (4#u32 : U32).val = 4 := by decide
             rw [h1024] at h2 h3
             have hi1_eq : i1.val = (block_q.val + block_kv.val * stages.val) * 4 := by rw [hi1v, hiv, hmv, h4]
-            rw [ite_eq_left rfl, ← hi1_eq]
+            rw [← hi1_eq]
             exact alignUp1024_eq_of_bounds h1 h2 h3
 
 private theorem qsa_tc_smem_bytes_spec
@@ -3597,7 +3598,8 @@ private theorem qsa_ring_stages_spec (req : codegen.attention.plan.AttentionPlan
   unfold codegen.attention.plan.qsa_ring_stages
   split
   · exact (WP.spec_ok _).mpr trivial
-  · step*
+  · simp only [lift, bind_ok]
+    step*
 
 /-- A QSA tile found with `stages` stages keeps its rows and keys deepened (`deepen_qsa`): at least one stage, and a
 candidate with those it has. -/
