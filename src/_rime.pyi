@@ -2635,6 +2635,15 @@ def codegen_emit_router_ptx(
     accurate: bool = False,
     uses_pdl: bool = False,
     threads_per_block: int = 128,
+    score_function: str = "softmax",
+    has_bias: bool = False,
+    bias_in_weights: bool = False,
+    expert_groups: int = 1,
+    groups_per_token: int = 1,
+    group_score: str = "top2",
+    excluded_group_score: float | None = None,
+    weight_sum_epsilon: float = 0.0,
+    weight_sum_min: float = 0.0,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_gather_row_ptx(
     target_sm: str,

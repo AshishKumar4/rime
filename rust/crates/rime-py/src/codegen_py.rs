@@ -80,13 +80,14 @@ use rime_ptx::codegen::rows::{
     CollapsedHookOut, CollapsedHooks, GateActivation, GateForm, GatedReadSpec, GatherRowKind,
     GatherRowSpec, MhcCollapsedNormSpec, MhcCollapsedOptions, MhcStreamMixOptions,
     MhcStreamMixSpec, MixedSourcesKind, MixedSourcesOptions, MixedSourcesSpec, PrefixScanOp,
-    ResidualMode, RouterSpec, RowCacheTier, RowChainOp, RowChainReduce, RowChainSpec, RowMapOut,
+    ResidualMode, RouterGroupScore, RouterOptions, RouterScore, RouterSpec, RowCacheTier,
+    RowChainOp, RowChainReduce, RowChainSpec, RowMapOut,
     RowMapSpec, RowNormEpilogue, RowNormKind, RowNormOperands, RowNormSpec, SinkhornSpec,
     StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec, derive_persistent_ctas,
     derive_row_launch_plan, emit_block_quantize_ptx_with_options, emit_chunked_prefix_scan_ptx,
     emit_gated_read_ptx_with_facts, emit_gather_row_ptx,
     emit_mhc_collapsed_norm_ptx_with_options, emit_mhc_stream_mix_ptx_with_options,
-    emit_mixed_sources_ptx_with_options, emit_router_ptx, emit_row_chain_ptx,
+    emit_mixed_sources_ptx_with_options, emit_router_ptx_with_options, emit_row_chain_ptx,
     emit_row_map_ptx_with_facts, emit_row_norm_bwd_ptx_with_operands,
     emit_row_norm_fwd_ptx_with_operands, emit_sinkhorn_ptx, emit_swiglu_ptx, emit_top_k_mask_ptx,
 };
@@ -1928,6 +1929,15 @@ fn codegen_emit_row_map_ptx<'py>(
     accurate=false,
     uses_pdl=false,
     threads_per_block=128,
+    score_function="softmax",
+    has_bias=false,
+    bias_in_weights=false,
+    expert_groups=1,
+    groups_per_token=1,
+    group_score="top2",
+    excluded_group_score=None,
+    weight_sum_epsilon=0.0,
+    weight_sum_min=0.0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_router_ptx<'py>(
@@ -1939,9 +1949,31 @@ fn codegen_emit_router_ptx<'py>(
     accurate: bool,
     uses_pdl: bool,
     threads_per_block: u32,
+    score_function: &str,
+    has_bias: bool,
+    bias_in_weights: bool,
+    expert_groups: u32,
+    groups_per_token: u32,
+    group_score: &str,
+    excluded_group_score: Option<f64>,
+    weight_sum_epsilon: f64,
+    weight_sum_min: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let sm = parse_target_sm(target_sm)?;
+    let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let score_fn = match score_function {
+        "softmax" => RouterScore::Softmax,
+        "sigmoid" => RouterScore::Sigmoid,
+        "sqrtsoftplus" => RouterScore::SqrtSoftplus,
+        other => return Err(val_err(format!("unsupported router score_function {other:?}"))),
+    };
+    let gscore = match group_score {
+        "top2" => RouterGroupScore::Top2,
+        "max" => RouterGroupScore::Max,
+        other => return Err(val_err(format!("unsupported router group_score {other:?}"))),
+    };
     let spec = RouterSpec {
-        target_sm: parse_target_sm(target_sm)?,
+        target_sm: sm,
         top_k,
         renormalize,
         emit_counts,
@@ -1949,7 +1981,18 @@ fn codegen_emit_router_ptx<'py>(
         uses_pdl,
         threads_per_block,
     };
-    let generated = emit_router_ptx(spec)
+    let opts = RouterOptions {
+        score_function: score_fn,
+        has_bias,
+        bias_in_weights,
+        expert_groups,
+        groups_per_token,
+        group_score: gscore,
+        excluded_group_score_bits: excluded_group_score.map(|v| (v as f32).to_bits()),
+        weight_sum_epsilon_bits: (weight_sum_epsilon as f32).to_bits(),
+        weight_sum_min_bits: (weight_sum_min as f32).to_bits(),
+    };
+    let generated = emit_router_ptx_with_options(spec, opts, facts)
         .map_err(|err| emit_err("router", err))?;
     kernel_to_py(py, &generated)
 }

@@ -22,19 +22,21 @@ use rime_ptx::codegen::rows::{
     CollapsedHookOut, CollapsedHooks, GateActivation, GateForm, GatedReadSpec, GatherRowKind,
     GatherRowSpec, MhcCollapsedNormSpec, MhcCollapsedOptions, MhcStreamMixOptions,
     MhcStreamMixSpec, MixedSourcesKind, MixedSourcesOptions, MixedSourcesSpec, PlannedRowKernel,
-    PrefixScanOp, ResidualMode, RouterSpec, RowChainOp, RowChainReduce, RowChainSpec, RowMapOut,
+    PrefixScanOp, ResidualMode, RouterGroupScore, RouterOptions, RouterScore, RouterSpec,
+    RowChainOp, RowChainReduce, RowChainSpec, RowMapOut,
     RowMapSpec, RowNormEpilogue, RowNormKind, RowNormOperands, RowNormPriceOpts, RowNormSpec,
     RowSpecError, SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec,
     emit_block_quantize_ptx_with_options, emit_chunked_prefix_scan_ptx_with_facts,
     emit_gated_read_ptx_with_facts, emit_gather_row_ptx_with_facts,
     emit_mhc_collapsed_norm_ptx_with_options, emit_mhc_stream_mix_ptx_with_options,
-    emit_mixed_sources_ptx_with_options, emit_router_ptx_with_facts, emit_row_chain_ptx_with_facts,
+    emit_mixed_sources_ptx_with_options, emit_router_ptx_with_options,
+    emit_row_chain_ptx_with_facts,
     emit_row_map_ptx_with_facts, emit_row_norm_bwd_ptx_with_operands,
     emit_row_norm_fwd_ptx_with_operands, emit_sinkhorn_ptx_with_facts, emit_swiglu_ptx_with_facts,
     emit_top_k_mask_ptx_with_facts, plan_block_quantize_with_options,
     plan_chunked_prefix_scan_with_facts, plan_gated_read_with_facts, plan_gather_row_with_facts,
     plan_mhc_collapsed_norm_with_options, plan_mhc_stream_mix_with_options,
-    plan_mixed_sources_with_options, plan_router_with_facts, plan_row_chain_with_facts,
+    plan_mixed_sources_with_options, plan_router_with_options, plan_row_chain_with_facts,
     plan_row_map_with_facts, plan_row_norm_bwd_with_operands, plan_row_norm_fwd_with_operands,
     plan_sinkhorn_with_facts, plan_swiglu_with_facts, plan_top_k_mask_with_facts,
     validate_row_chain_ops, validate_row_chain_spec,
@@ -332,6 +334,7 @@ pub enum Stage4RowsPlan {
     },
     Router {
         spec: RouterSpec,
+        opts: RouterOptions,
     },
     GatherRow {
         spec: GatherRowSpec,
@@ -385,7 +388,7 @@ impl Stage4RowsPlan {
             Self::MixedSources { spec, .. } => spec.target_sm,
             Self::GatedRead { spec, .. } => spec.target_sm,
             Self::BlockQuantize { spec, .. } => spec.target_sm,
-            Self::Router { spec } => spec.target_sm,
+            Self::Router { spec, .. } => spec.target_sm,
             Self::GatherRow { spec } => spec.target_sm,
             Self::TopKMask { spec } => spec.target_sm,
             Self::ChunkedPrefixScan { spec } => spec.target_sm,
@@ -404,7 +407,7 @@ impl Stage4RowsPlan {
             Self::MixedSources { spec, .. } => spec.uses_pdl,
             Self::GatedRead { spec, .. } => spec.uses_pdl,
             Self::BlockQuantize { spec, .. } => spec.uses_pdl,
-            Self::Router { spec } => spec.uses_pdl,
+            Self::Router { spec, .. } => spec.uses_pdl,
             Self::GatherRow { spec } => spec.uses_pdl,
             Self::TopKMask { spec } => spec.uses_pdl,
             Self::ChunkedPrefixScan { spec } => spec.uses_pdl,
@@ -572,7 +575,7 @@ impl Stage4RowsPlan {
                         cols,
                     ))
                 }
-                Self::Router { spec } if spec.threads_per_block == 0 => {
+                Self::Router { spec, .. } if spec.threads_per_block == 0 => {
                     Some((RowPriceSpec::Router(*spec), dim_u32(op0, 0)?, dim_u32(op0, 1)?))
                 }
                 Self::GatherRow { spec } if spec.threads_per_block == 0 => {
@@ -770,7 +773,7 @@ impl Stage4RowsPlan {
                 },
                 facts,
             ),
-            Self::Router { spec } => plan_router_with_facts(*spec, facts),
+            Self::Router { spec, opts } => plan_router_with_options(*spec, *opts, facts),
             Self::GatherRow { spec } => plan_gather_row_with_facts(*spec, facts),
             Self::TopKMask { spec } => plan_top_k_mask_with_facts(*spec, facts),
             Self::ChunkedPrefixScan { spec } => plan_chunked_prefix_scan_with_facts(*spec, facts),
@@ -887,7 +890,7 @@ impl Stage4RowsPlan {
                 },
                 facts,
             ),
-            Self::Router { spec } => emit_router_ptx_with_facts(*spec, facts),
+            Self::Router { spec, opts } => emit_router_ptx_with_options(*spec, *opts, facts),
             Self::GatherRow { spec } => emit_gather_row_ptx_with_facts(*spec, facts),
             Self::TopKMask { spec } => emit_top_k_mask_ptx_with_facts(*spec, facts),
             Self::ChunkedPrefixScan { spec } => {
@@ -979,9 +982,30 @@ impl Stage4RowsPlan {
                     return Err("BlockQuantize scale_group_blocks must be 1 or 4".into());
                 }
             }
-            Self::Router { spec } => {
+            Self::Router { spec, opts } => {
                 if spec.top_k == 0 {
                     return Err("Router top_k must be positive".into());
+                }
+                if opts.bias_in_weights && !opts.has_bias {
+                    return Err("Router bias_in_weights requires has_bias".into());
+                }
+                if opts.expert_groups == 0 {
+                    return Err("Router expert_groups must be positive".into());
+                }
+                if opts.expert_groups > 1
+                    && (opts.groups_per_token == 0 || opts.groups_per_token > opts.expert_groups)
+                {
+                    return Err("Router groups_per_token out of range".into());
+                }
+                let weps = f32::from_bits(opts.weight_sum_epsilon_bits);
+                let wmin = f32::from_bits(opts.weight_sum_min_bits);
+                if !weps.is_finite() || weps < 0.0 || !wmin.is_finite() || wmin < 0.0 {
+                    return Err("Router weight_sum_epsilon/min must be finite non-negative".into());
+                }
+                if let Some(bits) = opts.excluded_group_score_bits
+                    && f32::from_bits(bits).is_nan()
+                {
+                    return Err("Router excluded_group_score must not be NaN".into());
                 }
             }
             Self::TopKMask { spec } => {
@@ -1299,15 +1323,36 @@ impl Stage4RowsPlan {
                     }
                 }
             }
-            Self::Router { spec } => {
+            Self::Router { spec, opts } => {
                 out.push(7);
+                let has_ext = !opts.is_default();
                 let flags: u8 = u8::from(spec.renormalize)
                     | (u8::from(spec.emit_counts) << 1)
                     | (u8::from(spec.accurate) << 2)
-                    | (u8::from(spec.uses_pdl) << 3);
+                    | (u8::from(spec.uses_pdl) << 3)
+                    | (u8::from(has_ext) << 4);
                 out.push(flags);
                 push_u32(&mut out, spec.top_k);
                 push_u32(&mut out, spec.threads_per_block);
+                if has_ext {
+                    out.push(match opts.score_function {
+                        RouterScore::Softmax => 0,
+                        RouterScore::Sigmoid => 1,
+                        RouterScore::SqrtSoftplus => 2,
+                    });
+                    let opt_flags: u8 = u8::from(opts.has_bias)
+                        | (u8::from(opts.bias_in_weights) << 1)
+                        | (u8::from(matches!(opts.group_score, RouterGroupScore::Max)) << 2)
+                        | (u8::from(opts.excluded_group_score_bits.is_some()) << 3);
+                    out.push(opt_flags);
+                    push_u32(&mut out, opts.expert_groups);
+                    push_u32(&mut out, opts.groups_per_token);
+                    if let Some(bits) = opts.excluded_group_score_bits {
+                        push_u32(&mut out, bits);
+                    }
+                    push_u32(&mut out, opts.weight_sum_epsilon_bits);
+                    push_u32(&mut out, opts.weight_sum_min_bits);
+                }
             }
             Self::GatherRow { spec } => {
                 out.push(8);
@@ -1867,11 +1912,57 @@ impl Stage4RowsPlan {
             }
             7 => {
                 let flags = cur.read_u8()?;
-                if (flags >> 4) != 0 {
+                if (flags >> 5) != 0 {
                     return Err(XlaError::Wire(format!("unknown Router flags {flags:#x}")));
                 }
                 let top_k = cur.read_u32()?;
                 let threads_per_block = cur.read_u32()?;
+                let opts = if (flags & (1 << 4)) != 0 {
+                    let score_function = match cur.read_u8()? {
+                        0 => RouterScore::Softmax,
+                        1 => RouterScore::Sigmoid,
+                        2 => RouterScore::SqrtSoftplus,
+                        v => return Err(XlaError::Wire(format!("unknown RouterScore tag {v}"))),
+                    };
+                    let opt_flags = cur.read_u8()?;
+                    if (opt_flags >> 4) != 0 {
+                        return Err(XlaError::Wire(format!(
+                            "unknown Router opt_flags {opt_flags:#x}"
+                        )));
+                    }
+                    let expert_groups = cur.read_u32()?;
+                    let groups_per_token = cur.read_u32()?;
+                    let excluded_group_score_bits = if (opt_flags & (1 << 3)) != 0 {
+                        Some(cur.read_u32()?)
+                    } else {
+                        None
+                    };
+                    let weight_sum_epsilon_bits = cur.read_u32()?;
+                    let weight_sum_min_bits = cur.read_u32()?;
+                    let decoded = RouterOptions {
+                        score_function,
+                        has_bias: (opt_flags & 1) != 0,
+                        bias_in_weights: (opt_flags & (1 << 1)) != 0,
+                        expert_groups,
+                        groups_per_token,
+                        group_score: if (opt_flags & (1 << 2)) != 0 {
+                            RouterGroupScore::Max
+                        } else {
+                            RouterGroupScore::Top2
+                        },
+                        excluded_group_score_bits,
+                        weight_sum_epsilon_bits,
+                        weight_sum_min_bits,
+                    };
+                    if decoded.is_default() {
+                        return Err(XlaError::Wire(
+                            "non-canonical Router extension block with default options".into(),
+                        ));
+                    }
+                    decoded
+                } else {
+                    RouterOptions::default()
+                };
                 Self::Router {
                     spec: RouterSpec {
                         target_sm,
@@ -1882,6 +1973,7 @@ impl Stage4RowsPlan {
                         uses_pdl: (flags & (1 << 3)) != 0,
                         threads_per_block,
                     },
+                    opts,
                 }
             }
             8 => {
@@ -2991,17 +3083,99 @@ fn build_rows_plan(
                 scale_group_blocks,
             }
         }
-        COMPOSITE_ROUTER => Stage4RowsPlan::Router {
-            spec: RouterSpec {
-                target_sm,
-                top_k: attrs.take_req_u32("top_k")?,
-                renormalize: attrs.take_req_bool("renormalize")?,
-                emit_counts: attrs.take_bool("emit_counts", false)?,
-                accurate: attrs.take_bool("accurate", false)?,
-                uses_pdl,
-                threads_per_block: threads,
-            },
-        },
+        COMPOSITE_ROUTER => {
+            let top_k = attrs.take_req_u32("top_k")?;
+            let renormalize = attrs.take_req_bool("renormalize")?;
+            let emit_counts = attrs.take_bool("emit_counts", false)?;
+            let accurate = attrs.take_bool("accurate", false)?;
+            let score_function = match attrs.take_str("score_function")?.unwrap_or("softmax") {
+                "softmax" => RouterScore::Softmax,
+                "sigmoid" => RouterScore::Sigmoid,
+                "sqrtsoftplus" => RouterScore::SqrtSoftplus,
+                other => return Ok(Err(format!("unsupported router score_function {other:?}"))),
+            };
+            let has_bias = attrs.take_bool("has_bias", false)?;
+            let bias_in_weights = attrs.take_bool("bias_in_weights", false)?;
+            let expert_groups = attrs.take_u32("expert_groups", 1)?;
+            let groups_per_token = attrs.take_u32("groups_per_token", 1)?;
+            let group_score = match attrs.take_str("group_score")?.unwrap_or("top2") {
+                "top2" => RouterGroupScore::Top2,
+                "max" => RouterGroupScore::Max,
+                other => return Ok(Err(format!("unsupported router group_score {other:?}"))),
+            };
+            let excluded_group_score_bits = match attrs.take_f64("excluded_group_score")? {
+                Some(v) => {
+                    let f = v as f32;
+                    if f.is_nan() {
+                        return Ok(Err("router excluded_group_score must not be NaN".into()));
+                    }
+                    Some(f.to_bits())
+                }
+                None => None,
+            };
+            let weps = attrs.take_f64("weight_sum_epsilon")?.unwrap_or(0.0) as f32;
+            let wmin = attrs.take_f64("weight_sum_min")?.unwrap_or(0.0) as f32;
+            if !weps.is_finite() || weps < 0.0 || !wmin.is_finite() || wmin < 0.0 {
+                return Ok(Err(
+                    "router weight_sum_epsilon and weight_sum_min must be finite non-negative".into(),
+                ));
+            }
+            if expert_groups > 1 {
+                if groups_per_token == 0 || groups_per_token > expert_groups {
+                    return Ok(Err(format!(
+                        "router groups_per_token ({groups_per_token}) must be in 1..={expert_groups}"
+                    )));
+                }
+                if let Some(op0) = req.operands.first()
+                    && op0.dims.len() == 2
+                {
+                    let experts = op0.dims[1];
+                    if experts < u64::from(top_k) {
+                        return Ok(Err(format!(
+                            "router experts ({experts}) must be >= top_k ({top_k})"
+                        )));
+                    }
+                    if experts % u64::from(expert_groups) != 0 {
+                        return Ok(Err(format!(
+                            "router experts ({experts}) must be divisible by expert_groups ({expert_groups})"
+                        )));
+                    }
+                    let per_group = experts / u64::from(expert_groups);
+                    if matches!(group_score, RouterGroupScore::Top2) && per_group < 2 {
+                        return Ok(Err(format!(
+                            "router top2 group_score needs >= 2 experts per group, got {per_group}"
+                        )));
+                    }
+                    if u64::from(groups_per_token) * per_group < u64::from(top_k) {
+                        return Ok(Err(format!(
+                            "router {groups_per_token} groups of {per_group} hold fewer than top_k ({top_k})"
+                        )));
+                    }
+                }
+            }
+            Stage4RowsPlan::Router {
+                spec: RouterSpec {
+                    target_sm,
+                    top_k,
+                    renormalize,
+                    emit_counts,
+                    accurate,
+                    uses_pdl,
+                    threads_per_block: threads,
+                },
+                opts: RouterOptions {
+                    score_function,
+                    has_bias,
+                    bias_in_weights,
+                    expert_groups,
+                    groups_per_token,
+                    group_score,
+                    excluded_group_score_bits,
+                    weight_sum_epsilon_bits: weps.to_bits(),
+                    weight_sum_min_bits: wmin.to_bits(),
+                },
+            }
+        }
         COMPOSITE_GATHER_ROW => {
             let Some(io_dtype) = first_io else {
                 return Ok(Err("unsupported operand 0 dtype for gather_row".into()));
@@ -3743,6 +3917,34 @@ mod tests {
         assert!(router.arg_bindings.contains(&KernelArgBinding::ScalarU32(128)));
         assert!(router.arg_bindings.contains(&KernelArgBinding::ScalarU32(64)));
 
+        // 4b. Extended MoE TopKRouter (DeepSeek-V3 sigmoid + selection bias + 8 groups top2 -> 4 groups)
+        let ds_router = plan_and_compile(
+            COMPOSITE_ROUTER,
+            vec![
+                tensor(Dtype::F32, &[32, 256], false),
+                tensor(Dtype::F32, &[256], false),
+            ],
+            vec![
+                tensor(Dtype::F32, &[32, 8], false),
+                tensor(Dtype::S32, &[32, 8], false),
+                tensor(Dtype::F32, &[32, 256], false),
+            ],
+            vec![
+                ("top_k", AttrValue::I64(8)),
+                ("renormalize", AttrValue::Bool(true)),
+                ("score_function", AttrValue::Str("sigmoid".into())),
+                ("has_bias", AttrValue::Bool(true)),
+                ("expert_groups", AttrValue::I64(8)),
+                ("groups_per_token", AttrValue::I64(4)),
+                ("group_score", AttrValue::Str("top2".into())),
+                ("weight_sum_epsilon", AttrValue::F64(1e-20)),
+            ],
+        );
+        assert!(ds_router.entry_symbol.contains("_sig_b_g8k4_t2"));
+        assert!(ds_router.arg_bindings.contains(&KernelArgBinding::Operand(1)));
+        assert!(ds_router.arg_bindings.contains(&KernelArgBinding::ScalarU32(32)));
+        assert!(ds_router.arg_bindings.contains(&KernelArgBinding::ScalarU32(256)));
+
         // 5. CompileKernelResponse wire roundtrip preserves mixed buffer + scalar bindings!
         let norm_resp = CompileKernelResponse {
             kernel_digest: [0x11; 32],
@@ -4390,6 +4592,7 @@ mod tests {
                 uses_pdl: false,
                 threads_per_block: 0,
             },
+            opts: RouterOptions::default(),
         };
         assert!(zero_router_wire.encode(232_448, 148).is_err());
 
@@ -4463,6 +4666,7 @@ mod tests {
                 uses_pdl: false,
                 threads_per_block: 0,
             },
+            opts: RouterOptions::default(),
         }
         .encode(232_448, 148)
         .unwrap();
@@ -5056,6 +5260,7 @@ mod tests {
                     uses_pdl: false,
                     threads_per_block: 0,
                 },
+                opts: RouterOptions::default(),
             },
             Stage4RowsPlan::GatherRow {
                 spec: GatherRowSpec {
