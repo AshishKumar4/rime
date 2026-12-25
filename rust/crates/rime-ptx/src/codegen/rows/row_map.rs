@@ -231,7 +231,7 @@ fn row_map_anchors(program: &Program) -> Result<(RowMapAnchor, RowMapAnchor), Ro
         .enumerate()
         .find_map(|(i, s)| match s.index.row {
             Axis::Block(1) => Some((i, 0u8, 1u16)),
-            Axis::Part { count, .. } => Some((i, 0u8, count)),
+            Axis::Part { count, .. } | Axis::Parts(count) => Some((i, 0u8, count)),
             _ => None,
         })
         .ok_or(RowSpecError::InvalidChainConfig)?;
@@ -243,7 +243,7 @@ fn row_map_anchors(program: &Program) -> Result<(RowMapAnchor, RowMapAnchor), Ro
             let col_dim = u8::try_from(s.index.rank().checked_sub(1)?).ok()?;
             match s.index.col {
                 Axis::Block(1) => Some((i, col_dim, 1u16)),
-                Axis::Part { count, .. } => Some((i, col_dim, count)),
+                Axis::Part { count, .. } | Axis::Parts(count) => Some((i, col_dim, count)),
                 _ => None,
             }
         })
@@ -332,7 +332,7 @@ fn plan_row_map_inner(
                 let same_geom = matches!(side.index.row, Axis::Block(1))
                     && match (expected_parts, side.index.col) {
                         (1, Axis::Block(1)) => true,
-                        (p, Axis::Part { count, .. }) if p > 1 && count == p => true,
+                        (p, Axis::Part { count, .. } | Axis::Parts(count)) if p > 1 && count == p => true,
                         _ => false,
                     };
                 if same_geom
