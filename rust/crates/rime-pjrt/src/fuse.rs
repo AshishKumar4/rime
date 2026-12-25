@@ -694,6 +694,7 @@ impl Fuser<'_> {
         let work: Vec<Work> = work.collect();
         let mut pass = Pass {
             needed: results.iter().copied().collect(),
+            read_elsewhere: HashSet::new(),
             asked: HashMap::new(),
             groups: Vec::new(),
             makes: HashMap::new(),
@@ -726,6 +727,7 @@ impl Fuser<'_> {
                 }
                 _ => {
                     pass.needed.extend(&work.reads);
+                    pass.read_elsewhere.extend(&work.reads);
                     found.push(Ok(work));
                 }
             }
@@ -942,6 +944,9 @@ struct Pass<'f, 'p> {
     fuser: &'f mut Fuser<'p>,
     /// Values that have to be in memory.
     needed: HashSet<Value>,
+    /// Of those, the ones that more than the frame's results need there: what work other than loops reads, what is
+    /// brought back to the device, and what a loop updates where it is.
+    read_elsewhere: HashSet<Value>,
     /// The elements of each value that loops ask for, each with the group and part that does.
     asked: HashMap<Value, Vec<(usize, usize, Vec<Index>)>>,
     groups: Vec<Group>,
@@ -1004,6 +1009,7 @@ impl Pass<'_, '_> {
         // What is brought back to the device is there, for what reads it to read it there and not from the host.
         if matches!(node.op, Op::Place(Space::Device)) {
             self.needed.extend(&node.results);
+            self.read_elsewhere.extend(&node.results);
         }
         let results = self.shapes(&node.results);
         if results.iter().all(|shape| shape.count() == 0) {
@@ -1020,6 +1026,18 @@ impl Pass<'_, '_> {
             [result] if !self.roots(node) => self.asked.remove(&result).unwrap_or_default(),
             _ => Vec::new(),
         };
+        // A result that one loop asks for every element of once, each where it is, that loop makes and stores beside
+        // what it stores already: one launch, which reads nothing that another stored.
+        if needed && self.stores_where_asked(node, &asked, &results[0]) {
+            let (group, part, at) = asked.into_iter().next().expect("the one loop that asks for it");
+            let result = node.results[0];
+            self.groups[group].asks.remove(&result);
+            self.compute((group, part), node, at.clone());
+            let Group { parts, results: stored, .. } = &mut self.groups[group];
+            stored.push(result);
+            parts[part].put(stored.len() - 1, Index::ravel(&at, &results[0].dims), (result, at));
+            return;
+        }
         let joins = !asked.is_empty() && self.can_join(node, &asked, &results[0], needed);
         if joins {
             for (group, part, at) in asked {
@@ -1030,6 +1048,20 @@ impl Pass<'_, '_> {
         if needed || !joins {
             self.root(node, &results);
         }
+    }
+
+    /// Whether `node`'s result, of shape `of`, which none but the frame's results need in memory, is asked for at each of
+    /// its elements once, where each is, by one loop that folds nothing: that loop can make it and store it too.
+    fn stores_where_asked(&self, node: &Node, asked: &[(usize, usize, Vec<Index>)], of: &Shape) -> bool {
+        let ([(group, part, at)], [result]) = (asked, &node.results[..]) else {
+            return false;
+        };
+        let Group { parts, results, updates, asks } = &self.groups[*group];
+        let open = &parts[*part];
+        let more = node.operands.iter().filter(|value| !asks.contains(value)).count();
+        let few = asks.len() + more + results.len() <= MOST_BUFFERS;
+        let whole = open.fold.is_none() && open.dims == of.dims && *at == counters(of.dims.len());
+        few && whole && updates.is_none() && !self.read_elsewhere.contains(result) && stored(of.element).is_some()
     }
 
     /// Whether the loops that ask for elements of `node`'s result, of shape `of`, are to compute them.
@@ -1059,6 +1091,11 @@ impl Pass<'_, '_> {
             let all: u64 = asked.iter().map(|(group, part, _)| self.groups[*group].parts[*part].steps()).sum();
             let again = all <= FOLD && self.light(&node.operands);
             return few && (once_each || again);
+        }
+        // A number of its own, made of numbers of their own or of memory, each step makes again in the few instructions
+        // that make it, which is less than a launch of its own and a load of it in each.
+        if of.count() == 1 {
+            return few && once_each;
         }
         let (first, _, _) = asked[0];
         let alone = once_each && asked.iter().all(|(group, _, _)| *group == first);
@@ -1220,6 +1257,7 @@ impl Pass<'_, '_> {
         self.groups[group].updates = Some(into);
         self.groups[group].asks.insert(into);
         self.needed.insert(into);
+        self.read_elsewhere.insert(into);
         asks.into_iter().for_each(|ask| self.ask((group, 0), ask));
     }
 

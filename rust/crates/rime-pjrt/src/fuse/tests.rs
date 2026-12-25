@@ -1824,6 +1824,74 @@ fn a_loop_updates_its_state_where_it_is() {
     assert_eq!(count(turns, &|step| matches!(step.action, Action::Copy) && large(step)), 0);
 }
 
+/// A result that loops make, and another made of each of its elements where it is, are one launch, which stores both.
+#[test]
+fn a_result_and_what_is_made_of_it_are_one_launch() {
+    let mut maker = Maker::new(17);
+    let dims = [512u64, 384];
+    let x = maker.param(Element::F32, &dims);
+    let doubled = maker.op(0, Op::Binary(Binary::Add), &[x, x], (Element::F32, &dims));
+    let one = float(&mut maker, 1.0, &dims);
+    let after = maker.op(0, Op::Binary(Binary::Add), &[doubled, one], (Element::F32, &dims));
+    let program = maker.returns(&[doubled, after]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 1);
+    assert!(found == want);
+}
+
+/// A step of AdamW, as JAX writes one, of each weight's moments, the weight and a copy of it in 16 bits, is one launch:
+/// the numbers of the step's count are made in each step again, and each result where it is made.
+#[test]
+fn a_step_of_adamw_is_one_launch() {
+    let mut maker = Maker::new(19);
+    let dims = [256u64, 512];
+    let [weight, gradient, first, second] = [(); 4].map(|()| maker.param(Element::F32, &dims));
+    let count = maker.param(Element::F32, &[]);
+    let (b1, b2, lr, eps, decay) = (0.9, 0.95, 3e-4, 1e-8, 0.1);
+    let wide = |maker: &mut Maker, value: Value| maker.op(0, Op::Broadcast { dims: Vec::new() }, &[value], (Element::F32, &dims));
+    let binary = |maker: &mut Maker, op: Binary, a: Value, b: Value| {
+        let of = maker.program.values[a].dims.clone();
+        maker.op(0, Op::Binary(op), &[a, b], (Element::F32, &of))
+    };
+    // 1 - b ** count, of the step's count alone.
+    let bias = |maker: &mut Maker, b: f64| {
+        let (b, one) = (float(maker, b, &[]), float(maker, 1.0, &[]));
+        let power = binary(maker, Binary::Power, b, count);
+        binary(maker, Binary::Subtract, one, power)
+    };
+    let moment = |maker: &mut Maker, b: f64, old: Value, new: Value| {
+        let (kept, taken) = (float(maker, b, &[]), float(maker, 1.0 - b, &[]));
+        let (kept, taken) = (wide(maker, kept), wide(maker, taken));
+        let old = binary(maker, Binary::Multiply, kept, old);
+        let new = binary(maker, Binary::Multiply, taken, new);
+        binary(maker, Binary::Add, old, new)
+    };
+    let squared = binary(&mut maker, Binary::Multiply, gradient, gradient);
+    let first = moment(&mut maker, b1, first, gradient);
+    let second = moment(&mut maker, b2, second, squared);
+    let (bias1, bias2) = (bias(&mut maker, b1), bias(&mut maker, b2));
+    let (bias1, bias2) = (wide(&mut maker, bias1), wide(&mut maker, bias2));
+    let mean = binary(&mut maker, Binary::Divide, first, bias1);
+    let deviation = binary(&mut maker, Binary::Divide, second, bias2);
+    let deviation = maker.op(0, Op::Unary(Unary::Sqrt), &[deviation], (Element::F32, &dims));
+    let eps = float(&mut maker, eps, &dims);
+    let deviation = binary(&mut maker, Binary::Add, deviation, eps);
+    let step = binary(&mut maker, Binary::Divide, mean, deviation);
+    let decay = float(&mut maker, decay, &dims);
+    let decayed = binary(&mut maker, Binary::Multiply, decay, weight);
+    let step = binary(&mut maker, Binary::Add, step, decayed);
+    let lr = float(&mut maker, lr, &dims);
+    let step = binary(&mut maker, Binary::Multiply, lr, step);
+    let weight = binary(&mut maker, Binary::Subtract, weight, step);
+    let half = maker.op(0, Op::Convert, &[weight], (Element::Bf16, &dims));
+    let program = maker.returns(&[weight, first, second, half]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 1);
+    near(&found, &want, &compiled);
+}
+
 /// A splat of floats of 32 bits.
 fn float(maker: &mut Maker, val: f64, dims: &[u64]) -> Value {
     let mut bytes = vec![0; Element::F32.bytes()];
