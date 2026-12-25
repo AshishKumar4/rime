@@ -5548,20 +5548,16 @@ private theorem plan_linear_ce_merge_spec (req : codegen.gemm.plan.GemmPlanReque
           fun h => absurd h hnmt, fun h => absurd h hnmt, fun _ h => by simp at h, (fun h => by cases h),
           fun h => whole_as_asked h hwhole, (fun h => by rw [hkind] at h; rcases h with h | h <;> cases h), by decide⟩
 
-/-- A Hopper tile shares its B down M only where a persistent launch walks tiles both consumer warpgroups multiply. -/
 set_option linter.unusedSimpArgs false in
+/-- A Hopper tile shares its B down M only where a persistent launch walks tiles both consumer warpgroups multiply. -/
 @[step]
 private theorem hopper_shares_b_spec (req : codegen.gemm.plan.GemmPlanRequest)
     (exec_family : codegen.legalize.NvidiaIsaFamily) (facts : codegen.legalize.NvidiaTargetFacts)
-    (t : Std.U32 × Std.U32 × Std.U32) (t1 : Std.U32 × Bool × Bool)
-    (t2 : codegen.gemm.plan.GemmRows × Std.U32) :
-    codegen.gemm.plan.hopper_shares_b req exec_family facts t t1 t2 ⦃ b =>
-      b = true → t1.2.2 = true ∧ t1.2.1 = false ⦄ := by
-  obtain ⟨tile_m, tile_n, tile_k⟩ := t
-  obtain ⟨warpgroups, pingpong, persistent⟩ := t1
-  obtain ⟨loaded, raw_bytes⟩ := t2
+    (tile_m tile_n tile_k warpgroups : Std.U32) (pingpong persistent : Bool)
+    (loaded : codegen.gemm.plan.GemmRows) (raw_bytes : Std.U32) :
+    codegen.gemm.plan.hopper_shares_b req exec_family facts tile_m tile_n tile_k warpgroups pingpong persistent
+        loaded raw_bytes ⦃ b => b = true → persistent = true ∧ pingpong = false ⦄ := by
   unfold codegen.gemm.plan.hopper_shares_b
-  dsimp only
   cases persistent
   · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]
   cases pingpong

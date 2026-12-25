@@ -2575,13 +2575,19 @@ fn plan_linear_ce_merge(
 /// loaded by TMA as they lie (nothing staged beside them), its sides whole multiples of 16 (so B's box rows, N's where
 /// B lies K-minor and K's where it lies N-minor, halve into whole swizzle periods of 8), no gated pair and no step
 /// scales. Each tile stages a third less from the L2, which an H100's 128 x 256 tiles waited on (row 19609).
+#[allow(clippy::too_many_arguments)]
 fn hopper_shares_b(
     req: GemmPlanRequest,
     exec_family: NvidiaIsaFamily,
     facts: NvidiaTargetFacts,
-    (tile_m, tile_n, tile_k): (u32, u32, u32),
-    (warpgroups, pingpong, persistent): (u32, bool, bool),
-    (loaded, raw_bytes): (GemmRows, u32),
+    tile_m: u32,
+    tile_n: u32,
+    tile_k: u32,
+    warpgroups: u32,
+    pingpong: bool,
+    persistent: bool,
+    loaded: GemmRows,
+    raw_bytes: u32,
 ) -> bool {
     if !persistent || pingpong {
         return false;
@@ -2632,9 +2638,14 @@ fn plan_gemm_rows(
         req,
         exec_family,
         facts,
-        (tile_m, tile_n, tile_k),
-        (warpgroups, pingpong, persistent),
-        (loaded, raw_bytes),
+        tile_m,
+        tile_n,
+        tile_k,
+        warpgroups,
+        pingpong,
+        persistent,
+        loaded,
+        raw_bytes,
     );
     let cluster_ctas = if shares_b { 2 } else { cluster_ctas };
     let (splits, active_ctas, grid_block_n) =
