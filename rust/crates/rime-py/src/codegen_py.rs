@@ -3997,9 +3997,25 @@ fn codegen_plan_channel_walk<'py>(
     };
     let spec = walk.spec(shape)?;
     let facts = rime_xla::device_facts(spec.target_sm, 0, sm_count).map_err(val_err)?;
-    let planned = plan_channel_walk_with_facts(spec, facts, backward)
-        .map_err(|reason| val_err(format!("channel walk plan rejected: {reason:?}")))?;
-    walk_to_py(py, &planned, |_, _| Ok(()))
+    // The planner's verdict, a refusal its reason, as the launch planners give theirs: no exception for a
+    // call it declines.
+    match plan_channel_walk_with_facts(spec, facts, backward) {
+        Ok(planned) => {
+            let d = walk_to_py(py, &planned, |_, _| Ok(()))?;
+            d.set_item("admitted", true)?;
+            d.set_item("reason", py.None())?;
+            Ok(d)
+        }
+        Err(reason) => {
+            let d = PyDict::new(py);
+            d.set_item("admitted", false)?;
+            d.set_item("reason", format!("channel walk plan rejected: {reason:?}"))?;
+            d.set_item("launches", PyList::empty(py))?;
+            d.set_item("scratch", PyList::empty(py))?;
+            d.set_item("layout", py.None())?;
+            Ok(d)
+        }
+    }
 }
 
 /// Emits forked/checkpointed state-pool single-step recurrent decode (`RecurrentStepPool`) with

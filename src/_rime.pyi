@@ -2318,9 +2318,11 @@ class ChannelWalkDict(TypedDict):
     layout: WalkLayoutDict
 
 class ChannelWalkPlanDict(TypedDict):
+    admitted: bool
+    reason: str | None
     launches: list[WalkLaunchPlanDict]
     scratch: list[int]
-    layout: WalkLayoutDict
+    layout: WalkLayoutDict | None
 
 class TmaPlanDict(TypedDict):
     rank: int
