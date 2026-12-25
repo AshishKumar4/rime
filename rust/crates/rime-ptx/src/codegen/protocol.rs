@@ -2631,10 +2631,11 @@ mod tests {
     }
 
     /// Bytes a loop moves from global to shared memory through registers could come by `cp.async` where each row of
-    /// them starts at a multiple of its smallest copy (row 20063); rows of an odd number of halves have only registers.
+    /// them starts at a multiple of its smallest copy (row 20063), which the launch's work counts; rows of an odd number
+    /// of halves have only registers. A value computed from loaded ones is no copy of them.
     #[test]
-    fn rows_cp_async_could_copy_do_not_come_through_registers() {
-        let staged = |width: u32| {
+    fn bytes_cp_async_could_copy_through_registers_are_counted() {
+        let staged = |width: u32, carried: &str| {
             let halves = FormalBufferSpec {
                 dtype_mask: dtype_bit(BufferDType::Bf16),
                 rank: Some(2),
@@ -2663,6 +2664,7 @@ mod tests {
                  add.u64 %rd3, %rd0, %rd2;
                  add.u64 %rd4, %rd1, %rd2;
                  @!%p0 ld.global.u16 %h0, [%rd3];
+                 {carried}
                  @!%p0 st.shared.u16 [%r3], %h0;
                  bar.sync 0;
                  @!%p0 ld.shared.u16 %h1, [%r3];
@@ -2673,12 +2675,23 @@ mod tests {
                  @%p1 bra L_TURN;
                  ret;"
             );
-            let params = [("in", PtxType::U64), ("out", PtxType::U64)];
-            let audited = audit_of(TargetSm::Sm90a, &params, &abi, body).expect("a synchronized kernel");
-            audited.defects.into_iter().map(|defect| defect.rule).collect::<Vec<_>>()
+            let param = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
+            let kernel = PtxKernel {
+                name: "staged".into(),
+                params: vec![param("in"), param("out")],
+                directives: KernelDirectives::default(),
+                extern_shared_sym: None,
+                reg_decls: Vec::new(),
+                body: vec![body].into(),
+            };
+            let halves = BufferContract { dtype: BufferDType::Bf16, rank: 2, dims: [2, u64::from(width), 0, 0, 0] };
+            let work = emitted_work((&kernel, 0), &abi, TargetSm::Sm90a, (&[halves], &[halves]), &[]).expect("a launch");
+            work.staged_bytes
         };
-        assert_eq!(staged(128), [OverlapRule::AsyncStaging]);
-        assert_eq!(staged(127), []);
+        // Two turns of a row of 128 halves.
+        assert_eq!(staged(128, ""), 2 * 128 * 2);
+        assert_eq!(staged(127, ""), 0);
+        assert_eq!(staged(128, "@!%p0 cvt.u32.u16 %r4, %h0; @!%p0 add.u32 %r4, %r4, 1; @!%p0 cvt.u16.u32 %h0, %r4;"), 0);
     }
 
     /// A buffer has to start at a multiple of what a kernel moves at once, unless the kernel looks at its address first

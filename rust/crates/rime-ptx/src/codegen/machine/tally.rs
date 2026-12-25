@@ -35,6 +35,10 @@ pub struct EmittedWork {
     /// The most sectors of plain global loads one CTA has in flight: over its warps, the most each issued that it had
     /// not read the results of.
     pub load_sectors_in_flight: u64,
+    /// The global bytes stores carry into shared memory through registers inside loops, each a load's value as it came
+    /// from rows `cp.async` can copy: bytes registers hold a lane's few of at a time, where an asynchronous copy (TMA
+    /// from Hopper on) keeps many in flight and leaves the registers to the products (row 20063).
+    pub staged_bytes: u64,
 }
 
 /// How a request touches global memory (`NV.Bounds.Count.add`): an atomic reads what it changes; a reduction, like a
@@ -190,6 +194,10 @@ impl Tally {
 
     pub(crate) fn shared(&mut self, bytes: u64) {
         self.work.shared_bytes += bytes;
+    }
+
+    pub(crate) fn staged(&mut self, bytes: u64) {
+        self.work.staged_bytes += bytes;
     }
 
     pub(crate) fn products(&mut self, bits: u32, macs: u64) {
