@@ -1449,6 +1449,10 @@ fn hopper_select_raw_tile(req: GemmPlanRequest) -> (u32, u32) {
     (tm, tn)
 }
 
+/// Whether a CTA's two consumer warpgroups take turns on tiles of their own, 64 rows each (ping-pong), rather than
+/// split one tile's 128 rows between them: a persistent dense product's own plan on a family that ping-pongs. A tile
+/// whose 128 rows are asked for (`requested_tile_m`, as CM02 asks for each candidate it prices) is that tile, both
+/// warpgroups multiplying it at once and reading its columns of B once for both, not two tiles of half its rows.
 fn hopper_uses_pingpong(req: GemmPlanRequest, facts: NvidiaTargetFacts, cwg: u32) -> bool {
     if !facts.supports_pingpong {
         return false;
@@ -1457,6 +1461,9 @@ fn hopper_uses_pingpong(req: GemmPlanRequest, facts: NvidiaTargetFacts, cwg: u32
         return false;
     }
     if cwg != 2 {
+        return false;
+    }
+    if req.requested_tile_m == 128 {
         return false;
     }
     matches!(req.kind, GemmKernelKind::Dense)
