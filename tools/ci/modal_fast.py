@@ -214,6 +214,16 @@ def _purge_workspace_artifacts(target_dir: Path) -> None:
         if fp.exists():
             for fp_pat in ("rime-*", "_rime-*"):
                 for p in fp.glob(fp_pat):
+                    if p.name.startswith("rime-highs-"):
+                        continue
+                    shutil.rmtree(p, ignore_errors=True)
+        # Cargo's new build-dir layout places per-crate fingerprints and rlibs under `<profile>/build/<crate>/`.
+        bdir = profile_dir / "build"
+        if bdir.exists():
+            for b_pat in ("rime-*", "_rime*"):
+                for p in bdir.glob(b_pat):
+                    if p.name == "rime-highs" or p.name.startswith("rime-highs-"):
+                        continue
                     shutil.rmtree(p, ignore_errors=True)
 
 
@@ -368,6 +378,10 @@ def run_fast_packages(sha: str, repo_url: str, skip_packaging_tests: bool = Fals
             ["/opt/ci-venv/bin/python", "rust/packaging/release.py", "xla-archive", "--smoke-link", "--out-dir", str(dist_dir)],
         ),
     ):
+        if label == "build-xla-archive":
+            # build-wheel runs build_rust.sh from $DEW_RUST_HOME/src; purge workspace rlibs before
+            # building rime-xla from /tmp/rime-src into the same CARGO_TARGET_DIR.
+            _purge_workspace_artifacts(Path(env["CARGO_TARGET_DIR"]))
         step = _run_step(label, cmd, work, env)
         steps.append(step)
         if step["rc"] != 0:
