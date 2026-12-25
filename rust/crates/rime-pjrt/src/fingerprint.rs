@@ -162,6 +162,7 @@ impl Writer<'_> {
             Op::DynamicSlice => self.out.write_str("dynamic slice"),
             Op::DynamicUpdateSlice => self.out.write_str("dynamic update slice"),
             Op::Same => self.out.write_str("same"),
+            Op::Place(space) => self.out.write_str(&format!("place in {}", space.name())),
             Op::PartitionId => self.out.write_str("partition id"),
             Op::After => self.out.write_str("after"),
             Op::Send { channel } | Op::Recv { channel } => {

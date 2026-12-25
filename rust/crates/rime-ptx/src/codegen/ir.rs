@@ -774,6 +774,8 @@ pub struct GeneratedKernel {
     pub ptx_text: String,
     /// Overlap rules this kernel breaks, all of them known (`ratchet`).
     pub known_defects: Vec<Defect>,
+    /// The most turns a thread takes around loops that walk none of its launch's memory (`certify_kernel_turning`).
+    pub turns: u64,
 }
 
 /// Validates a PTX entry symbol identifier per NVIDIA PTX ISA §4.4 ("Identifiers"):

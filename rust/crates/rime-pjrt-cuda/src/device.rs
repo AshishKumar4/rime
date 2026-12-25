@@ -400,6 +400,10 @@ impl Part {
             if let Some(content) = compiled.tensors[tensor].content(peer.own())? {
                 let constant = device.gpu.from_host(&mut stream, BufferDType::U8, &[bytes(tensor)], &content);
                 *value = Some(step.tensor(&constant.map_err(failed)?));
+            } else if value.is_none() && compiled.tensors[tensor].space == Space::PinnedHost {
+                // What the program offloads, which the executable holds in the host's memory, where kernels reach it.
+                let held = device.gpu.pinned(BufferDType::U8, &[bytes(tensor)]).map_err(failed)?;
+                *value = Some(step.tensor(&held));
             } else if value.is_none() && !inside.contains(&tensor) {
                 *value = Some(step.workspace(BufferDType::U8, &[bytes(tensor)]).map_err(failed)?);
             }
@@ -995,6 +999,40 @@ mod tests {
             let mut bytes = vec![0; 12];
             results[0].read(0, &mut bytes).expect("its bytes");
             assert_eq!((results[0].space(), bytes), (Space::PinnedHost, words(&[2.0, 4.0, 6.0])));
+        }
+
+        /// The gradient of a scan that offloads what its turns keep for the way back to the host's pinned memory, run on a
+        /// device that maps the host's memory: as it is computed by definition, and its residuals are in the host's memory.
+        /// Its products are of every bit of their floats, as the definition's are, rather than of TF32's.
+        #[test]
+        #[ignore = "it needs a device that maps the host's memory and runs kernels, as nvgpu-lean's do"]
+        fn what_a_program_offloads_to_the_host_comes_back_for_the_way_back() {
+            let program = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../rime-pjrt/tests/fixtures/offload.generic.mlir"));
+            let program = program.replace("precision DEFAULT", "precision HIGHEST");
+            let program = program.as_bytes();
+            let device = Client::new(Box::new(Cuda::open().expect("a device")));
+            let defined = Client::new(Box::new(rime_pjrt::host::Host::new(1)));
+            let (ws, x) = ([4, 16, 16], [8, 16]);
+            let numbers = |count: usize, scale: f32| -> Vec<u8> {
+                (0..count).flat_map(|nth| ((nth % 7) as f32 * scale - 0.3).to_le_bytes()).collect()
+            };
+            let run = |client: &Client| -> Vec<f32> {
+                let program = client.compile(program, &[]).expect("a program");
+                let hosted = program.compiled().tensors.iter().filter(|tensor| tensor.space == Space::PinnedHost).count();
+                let shape = |dims: &[u64]| Shape { element: Element::F32, dims: dims.to_vec() };
+                let ws = client.buffer(0, Space::Device, shape(&ws), &numbers(4 * 16 * 16, 0.05)).expect("weights");
+                let x = client.buffer(0, Space::Device, shape(&x), &numbers(8 * 16, 0.1)).expect("inputs");
+                let (results, end) = program.execute(&[&ws, &x], &[]).expect("a run").remove(0);
+                end.wait().expect("results");
+                let mut bytes = vec![0; 4 * 16 * 16 * 4];
+                results[0].read(0, &mut bytes).expect("its bytes");
+                assert_eq!(hosted, 1);
+                bytes.as_chunks::<4>().0.iter().map(|word| f32::from_le_bytes(*word)).collect()
+            };
+            let (found, want) = (run(&device), run(&defined));
+            for (found, want) in found.iter().zip(&want) {
+                assert!((found - want).abs() <= 1e-4 * want.abs().max(1.0), "{found} for {want}");
+            }
         }
 
         /// JAX's `ragged_all_to_all` within `shard_map`, compiled and run on four devices: each device's updates of its rows

@@ -8,7 +8,7 @@
 //! then finds which operations need their order and packs what only they see, and
 //! its checker accepts the plan before anything runs by it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use rime_canon::framing::to_hex;
@@ -75,6 +75,9 @@ pub struct Tensor {
     pub shape: Shape,
     /// What it holds before any step, unless that is up to the caller.
     pub constant: Option<Constant>,
+    /// The memory it is in. One in the host's that the caller does not give is the executable's, apart from the plan's,
+    /// as what the program offloads there is (`spaces`).
+    pub space: Space,
 }
 
 impl Tensor {
@@ -220,6 +223,7 @@ pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> 
         crate::simplify::simplify(&mut local.program)?;
     }
     let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let hosted = crate::spaces::hosted(&local.program)?;
     let mut main = frames(&mut local, target, &mut without, &mut declined, &mut refused)?;
     if !declined.is_empty() {
         let declined: Vec<String> = declined.into_iter().collect();
@@ -232,7 +236,8 @@ pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> 
     let mut same = HashMap::new();
     if let Some(device) = &target.device {
         let refused = BTreeSet::new();
-        let mut fuser = Fuser { program: &mut local.program, processors: device.sm_count, same, refused };
+        let hosted = &hosted;
+        let mut fuser = Fuser { program: &mut local.program, processors: device.sm_count, same, refused, hosted };
         main = fuser.frame(main);
         if !fuser.refused.is_empty() {
             let refused: Vec<String> = without.into_iter().chain(fuser.refused).collect();
@@ -240,7 +245,7 @@ pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> 
         }
         same = fuser.same;
     }
-    let compiled = place(local, main, same, target, fingerprint)?;
+    let compiled = place(local, main, (same, hosted), target, fingerprint)?;
     rime_graph::check(&compiled.graph, &compiled.plan)
         .map_err(|why| Error::internal(format!("the plan of the program is wrong: {why}")))?;
     Ok(compiled)
@@ -259,6 +264,9 @@ struct Placer<'p> {
     kernels: HashMap<Plain, Arc<Kernel>>,
     /// Tensors that loops have for the time of a turn.
     inside: BTreeSet<usize>,
+    /// Values in the host's memory (`spaces`), and the tensors that the caller gives.
+    hosted: HashSet<Value>,
+    given: BTreeSet<usize>,
 }
 
 /// Where a frame's result goes.
@@ -270,15 +278,30 @@ struct Goal {
 }
 
 impl Placer<'_> {
-    fn add(&mut self, shape: &Shape, constant: Option<Constant>, memory: Memory) -> usize {
-        self.tensors.push(Tensor { shape: shape.clone(), constant });
+    fn add(&mut self, shape: &Shape, constant: Option<Constant>, memory: Memory, space: Space) -> usize {
+        self.tensors.push(Tensor { shape: shape.clone(), constant, space });
         self.memory.push(memory);
         self.tensors.len() - 1
     }
 
     fn workspace(&mut self, shape: &Shape) -> usize {
         let bytes = shape.bytes() as u64;
-        self.add(shape, None, Memory::Workspace { bytes, least: bytes })
+        self.add(shape, None, Memory::Workspace { bytes, least: bytes }, Space::Device)
+    }
+
+    /// The memory that `value` is in.
+    fn space(&self, value: Value) -> Space {
+        if self.hosted.contains(&self.is(value)) { Space::PinnedHost } else { Space::Device }
+    }
+
+    /// A new tensor for `value`: workspace, or one of the host's memory apart from the plan where the program keeps it
+    /// there.
+    fn fresh(&mut self, value: Value) -> usize {
+        let shape = self.program.values[value].clone();
+        match self.space(value) {
+            Space::Device => self.workspace(&shape),
+            Space::PinnedHost => self.add(&shape, None, Memory::Elsewhere, Space::PinnedHost),
+        }
     }
 
     /// The value whose bytes `value` has.
@@ -293,8 +316,7 @@ impl Placer<'_> {
     fn tensor(&mut self, value: Value) -> usize {
         let value = self.is(value);
         self.of.get(&value).copied().unwrap_or_else(|| {
-            let shape = self.program.values[value].clone();
-            let tensor = self.workspace(&shape);
+            let tensor = self.fresh(value);
             self.of.insert(value, tensor);
             tensor
         })
@@ -306,7 +328,7 @@ impl Placer<'_> {
 
     /// Whether the caller gives `tensor`, each time another. No exchange can use one: NCCL is told where tensors are once.
     fn is_given(&self, tensor: usize) -> bool {
-        matches!(self.memory[tensor], Memory::Elsewhere) && self.tensors[tensor].constant.is_none()
+        self.given.contains(&tensor)
     }
 
     /// Has `value` computed in `tensor`, where `old` is until then, if that is right: `frame` computes it, and by then
@@ -315,7 +337,9 @@ impl Placer<'_> {
         let mut next = Some(value);
         while let Some(value) = next.take() {
             let made = frame.work.iter().position(|work| work.writes.contains(&value));
-            let Some(nth) = made.filter(|_| !self.of.contains_key(&value)) else {
+            // A tensor is in one memory, that of every value in it.
+            let there = self.space(value) == self.tensors[tensor].space;
+            let Some(nth) = made.filter(|_| there && !self.of.contains_key(&value)) else {
                 break;
             };
             let exchanged = matches!(frame.work[nth].doing, Doing::Exchange(_) | Doing::Agreed { .. });
@@ -383,7 +407,7 @@ impl Placer<'_> {
         }
         for (value, constant) in frame.constants() {
             let shape = self.program.values[value].clone();
-            let tensor = self.add(&shape, Some(constant), Memory::Elsewhere);
+            let tensor = self.add(&shape, Some(constant), Memory::Elsewhere, Space::Device);
             self.of.insert(value, tensor);
         }
     }
@@ -394,8 +418,7 @@ impl Placer<'_> {
         for nth in (0..frame.work.len()).rev() {
             for value in frame.work[nth].writes.clone() {
                 if !self.of.contains_key(&value) {
-                    let shape = self.program.values[value].clone();
-                    let tensor = self.workspace(&shape);
+                    let tensor = self.fresh(value);
                     self.settle(&mut frame, value, Goal { tensor, old: None });
                 }
             }
@@ -412,8 +435,7 @@ impl Placer<'_> {
                 continue;
             }
             if goals.iter().any(|other| other.old == Some(*value)) {
-                let shape = self.program.values[*value].clone();
-                let between = self.workspace(&shape);
+                let between = self.fresh(*value);
                 steps.push(Step { action: Action::Copy, reads: vec![from], writes: vec![between] });
                 late.push(Step { action: Action::Copy, reads: vec![between], writes: vec![goal.tensor] });
             } else {
@@ -587,13 +609,12 @@ impl Placer<'_> {
         &mut self,
         mut steps: Vec<Step>,
         most: Option<u64>,
-        hosted: &BTreeSet<usize>,
     ) -> Result<(Vec<Step>, rime_graph::Program, Plan), Error> {
         let speeds = Speeds::of(self.device);
         let first = steps.clone();
         ahead::share(&mut steps, None, &self.tensors, &self.memory, &speeds);
         let (graph, plan) = self.plan(&steps)?;
-        if most.is_none_or(|most| footprint(&self.tensors, &self.memory, &plan, hosted) <= most) {
+        if most.is_none_or(|most| footprint(&self.tensors, &self.memory, &plan) <= most) {
             return Ok((steps, graph, plan));
         }
         let mut again = first;
@@ -610,31 +631,19 @@ impl Placer<'_> {
     }
 }
 
-/// The bytes that a program of `tensors` in `memory` has of a device's memory by `plan`: its arguments and results but
-/// those `hosted` in the host's, and the plan's.
-fn footprint(tensors: &[Tensor], memory: &[Memory], plan: &Plan, hosted: &BTreeSet<usize>) -> u64 {
-    let outside = (tensors.iter().zip(memory).enumerate())
-        .filter(|(nth, (_, memory))| matches!(memory, Memory::Elsewhere) && !hosted.contains(nth));
-    outside.map(|(_, (tensor, _))| tensor.shape.bytes() as u64).sum::<u64>().saturating_add(plan.bytes)
-}
-
-/// The tensors of `program`'s arguments, `inputs`, and results, `outputs`, that are in the host's pinned memory.
-fn hosted(program: &Program, inputs: &[usize], outputs: &[usize]) -> BTreeSet<usize> {
-    let main = program.main();
-    let inputs = inputs.iter().zip(main.params.iter().map(|param| param.space));
-    let outputs = outputs.iter().zip(main.spaces.iter().copied());
-    inputs.chain(outputs).filter(|(_, space)| *space == Space::PinnedHost).map(|(tensor, _)| *tensor).collect()
+/// The bytes that a program of `tensors` in `memory` has of a device's memory by `plan`: those of its tensors apart from
+/// the plan that are in the device's memory, and the plan's.
+fn footprint(tensors: &[Tensor], memory: &[Memory], plan: &Plan) -> u64 {
+    let outside = tensors.iter().zip(memory).filter(|(tensor, memory)| {
+        matches!(memory, Memory::Elsewhere) && tensor.space == Space::Device
+    });
+    outside.map(|(tensor, _)| tensor.shape.bytes() as u64).sum::<u64>().saturating_add(plan.bytes)
 }
 
 impl Compiled {
     /// The bytes it has of a device's memory.
     pub(crate) fn bytes(&self) -> u64 {
-        footprint(&self.tensors, &self.graph.tensors, &self.plan, &self.hosted())
-    }
-
-    /// Its arguments' and results' tensors that are in the host's pinned memory, each once.
-    pub fn hosted(&self) -> BTreeSet<usize> {
-        hosted(&self.program, &self.inputs, &self.outputs)
+        footprint(&self.tensors, &self.graph.tensors, &self.plan)
     }
 }
 
@@ -642,7 +651,7 @@ impl Compiled {
 fn place(
     local: Local,
     mut main: Frame,
-    same: HashMap<Value, Value>,
+    (same, hosted): (HashMap<Value, Value>, HashSet<Value>),
     target: &Target,
     fingerprint: String,
 ) -> Result<Compiled, Error> {
@@ -656,10 +665,13 @@ fn place(
         of: HashMap::new(),
         kernels: HashMap::new(),
         inside: BTreeSet::new(),
+        hosted,
+        given: BTreeSet::new(),
     };
-    for param in &main.args {
-        let tensor = placer.add(&program.values[*param], None, Memory::Elsewhere);
+    for (param, own) in main.args.iter().zip(&program.main().params) {
+        let tensor = placer.add(&program.values[*param], None, Memory::Elsewhere, own.space);
         placer.of.insert(*param, tensor);
+        placer.given.insert(tensor);
     }
     let inputs: Vec<usize> = main.args.iter().map(|param| placer.of[param]).collect();
     let mut aliases = vec![None; inputs.len()];
@@ -692,7 +704,8 @@ fn place(
                 Goal { tensor: inputs[param], old: None }
             }
             None => {
-                let tensor = placer.add(&program.values[main.results[nth]], None, Memory::Elsewhere);
+                let tensor = placer.add(&program.values[main.results[nth]], None, Memory::Elsewhere, space);
+                placer.given.insert(tensor);
                 placer.settle(&mut main, value, Goal { tensor, old: None });
                 Goal { tensor, old: None }
             }
@@ -702,7 +715,7 @@ fn place(
     let results = main.results.iter().map(|value| program.values[*value].clone()).collect();
     let steps = placer.steps(main, &goals)?;
     let (steps, graph, plan) = if target.device.is_some() {
-        placer.held(steps, target.memory, &hosted(&program, &inputs, &outputs))?
+        placer.held(steps, target.memory)?
     } else {
         let (graph, plan) = placer.plan(&steps)?;
         (steps, graph, plan)

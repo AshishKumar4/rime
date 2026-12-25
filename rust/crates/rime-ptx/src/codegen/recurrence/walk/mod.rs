@@ -18,7 +18,11 @@
 //! Mamba's selective scan (`WalkKind::Selective`, `selective`) walks the same spans with each channel's `N` states
 //! in its thread's registers: `h_t = exp(delta_t A) h_{t-1} + delta_t x_t B_t`, `y_t = C_t . h_t + D x_t`, its
 //! states the walk's cells (a channel's `N`, `ChannelWalkSpec::width`), each a diagonal recurrence of its own, so
-//! the summary, the join and the scratch are the diagonal's a cell at a time.
+//! the summary, the join and the scratch are the diagonal's a cell at a time. A forked scan (`WalkSlots`) walks its
+//! documents in place, each row one span from zero states: a document's first token takes its states up from its
+//! table slot, a given state or one an earlier document left, and a storing document's last token leaves its states
+//! in its held slot; the backward adds each token's entering states' cotangent to the slot it took them from and
+//! carries none to the token before, and a storing document's last token takes up its held slot's.
 //!
 //! Every launch walks the same whole turns, a token past the row's (the last span's) its decay one and its write
 //! and its output's gradient zero; a launch's scratch rows are its program's, written by unguarded vector stores,
@@ -55,8 +59,29 @@ pub enum WalkKind {
     /// Mamba's selective scan (mamba_ssm's `selective_scan_fn`): a channel's `states` states `h_t = exp(delta_t
     /// A) h_{t-1} + delta_t x_t B_t`, its output `y_t = C_t . h_t + D x_t`, of `A [C, states]`, `B` and `C [B, T,
     /// states]` in `rows_dtype` and the skip `D [C]`, both fp32; its step `delta_t` the channel's `dt` (`g`'s
-    /// place) or, `biased`, `softplus(dt + bias)` of a fp32 `bias [C]`.
-    Selective { states: u32, biased: bool, rows_dtype: ReductionIoDType },
+    /// place) or, `biased`, `softplus(dt + bias)` of a fp32 `bias [C]`; forked (`slots`), its documents' states a
+    /// table's.
+    Selective { states: u32, biased: bool, rows_dtype: ReductionIoDType, slots: Option<WalkSlots> },
+}
+
+/// A forked selective scan's table of states (`WalkKind::Selective`'s `slots`), each row's documents walked in place
+/// in one span from zero states. A document's first token takes its states up from one-based table slot `load`,
+/// the `given` states (`F32 [B, given, N, C]`, the call's state's place) then the `held` ones (`F32 [B, held, N,
+/// C]`), and a storing document's last token leaves its states in held slot `store`: each token's pair of the forks
+/// table (`S32 [B, T, 2]`, the call's last operand before the backward's cotangents; -1 and zero at every other
+/// token). A load of zero takes zero states (its decay zero, as a packed document's first token), and a slot past
+/// the table loads zero states and stores nothing. The held states, zero but where a document stores, are the
+/// forward's result after the final states and the backward's operand after the given ones; the backward returns
+/// the given states' gradient in the entering state's place and the held ones' after its results. A held slot is
+/// stored by at most one document of a row, which later documents alone enter (`dew.layout.Forks`: a parent laid
+/// before its children), so the backward reads each held slot as the forward left it, and the held slot's gradient
+/// is whole when the walk back reaches the document storing it. A slot holds its states a row of channels each
+/// (`N` before `C`): a walk takes a document's states up and leaves them a state at a time, as it walks them, so a
+/// warp's channels read and write each state's side by side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalkSlots {
+    pub given: u32,
+    pub held: u32,
 }
 
 /// Complete specification of a channel walk, forward or backward.
@@ -95,6 +120,19 @@ impl ChannelWalkSpec {
     fn selective(&self) -> bool {
         matches!(self.kind, WalkKind::Selective { .. })
     }
+
+    /// A forked selective scan's table (`WalkSlots`), None elsewhere.
+    pub fn slots(&self) -> Option<WalkSlots> {
+        match self.kind {
+            WalkKind::Selective { slots, .. } => slots,
+            WalkKind::Diagonal => None,
+        }
+    }
+
+    /// The held slots a forked scan's documents store their states in, which its table holds past the given ones.
+    fn held(&self) -> u32 {
+        self.slots().map_or(0, |slots| slots.held)
+    }
 }
 
 /// A channel walk's program layout (`derive_walk_layout`): `threads` a program, `vec` adjacent channels a thread,
@@ -130,7 +168,8 @@ const WALK_SCALARS: u32 = 40;
 /// (another target's layout, whose turns are this one's: they read the family's register file, not its count).
 /// A selective scan's thread holds one channel, its states its registers' bulk, and one turn serves both
 /// directions: the most tokens, a power of two no longer than the call, whose values its walk back holds beside
-/// them (`selective::turn`).
+/// them (`selective::turn`). A forked scan's row is one span of its whole turns (`WalkSlots`): its documents' table
+/// read and written in token order.
 pub fn derive_walk_layout(
     spec: &ChannelWalkSpec,
     facts: NvidiaTargetFacts,
@@ -148,6 +187,7 @@ pub fn derive_walk_layout(
         || spec.gate_group == 0
         || !channels.is_multiple_of(spec.gate_group)
         || (selective && spec.gate_group != 1)
+        || spec.slots().is_some_and(|slots| slots.given == 0)
     {
         return Err(RecurrencePlanError::InvalidDimensions);
     }
@@ -161,8 +201,10 @@ pub fn derive_walk_layout(
     }
     let (forward_turn, turn, registers) = if selective {
         // No longer than the call's tokens, a power of two: a decode step's turn its one token.
-        let turn = selective::turn(spec.width(), facts).min(length.checked_next_power_of_two().unwrap_or(1 << 31));
-        (turn, turn, selective::registers(spec.width(), turn))
+        let forked = spec.slots().is_some();
+        let turn = selective::turn(spec.width(), forked, facts)
+            .min(length.checked_next_power_of_two().unwrap_or(1 << 31));
+        (turn, turn, selective::registers(spec.width(), forked, turn))
     } else {
         // A thread's share of the register file at three eighths of the multiprocessor's resident threads (the
         // residency a walk's loads want in flight); a turn's token a register a channel for each value it loads.
@@ -181,7 +223,13 @@ pub fn derive_walk_layout(
     // A selective scan's backward reduces each turn of each span in a program of its own, a span's turns along the
     // grid's third axis (`WalkStage::Reduce`): a span at most that many turns.
     let most = if selective { CUDA_MAX_GRID_YZ.saturating_mul(turn) } else { u32::MAX };
-    let tokens = if spec.span_tokens == 0 {
+    let tokens = if spec.slots().is_some() {
+        let whole = length.checked_next_multiple_of(forward_turn).ok_or(RecurrencePlanError::InvalidDimensions)?;
+        if spec.span_tokens != 0 && spec.span_tokens != whole {
+            return Err(RecurrencePlanError::InvalidDimensions);
+        }
+        whole
+    } else if spec.span_tokens == 0 {
         let wanted = facts.multiprocessors.max(1).saturating_mul(resident);
         let spans_wanted = wanted.div_ceil(blocks.saturating_mul(rows)).max(1);
         let fewest = length.div_ceil(CUDA_MAX_GRID_YZ);
@@ -303,6 +351,12 @@ enum Part {
     Bias,
     /// `state [B, C, width]` fp32 (the states entering).
     State,
+    /// `given [B, given, N, C]` fp32, a forked scan's given states (`WalkSlots`), in the state's place.
+    Given,
+    /// `held [B, held, N, C]` fp32, a forked scan's held states: the forward's result, the backward's operand.
+    Held,
+    /// `forks [B, T, 2]` S32, a forked scan's tokens' table slot loaded and held slot stored.
+    Forks,
     /// `entering [B, spans, C, width]` fp32, each span's entering states: the forward's result, written as its
     /// walk reads them, and the backward's operand in the state's place, its walk's states recomputed from it.
     Entering,
@@ -328,22 +382,34 @@ enum Part {
     SkipBar,
     /// `dbias [B, spans, C]` fp32, each span's share of the step's bias's gradient.
     BiasBar,
+    /// `dgiven [B, given, N, C]` fp32, a forked scan's given states' gradient, in `dstate`'s place.
+    GivenBar,
+    /// `dheld [B, held, N, C]` fp32, a forked scan's held states' gradient, its walk back's sums.
+    HeldBar,
 }
 
 /// The composite's operands in order: the diagonal's `[x, g, state, starts?]` forward and `[x, g, entering,
 /// starts?, dy, dfinal]` backward; the selective scan's `[x, dt, A, B, C, D, state, bias?, starts?]` forward and,
-/// backward, the entering states in the state's place and `dy` and `dfinal` after.
+/// backward, the entering states in the state's place and `dy` and `dfinal` after. A forked scan's (`WalkSlots`)
+/// given states take the state's place in both, the backward's held ones after them, and its forks table follows
+/// the starts.
 fn operand_parts(spec: &ChannelWalkSpec, backward: bool) -> Vec<Part> {
-    let entering = if backward { Part::Entering } else { Part::State };
+    let entering = match (spec.slots(), backward) {
+        (Some(_), _) => Part::Given,
+        (None, true) => Part::Entering,
+        (None, false) => Part::State,
+    };
     let mut parts = match spec.kind {
         WalkKind::Diagonal => vec![Part::Writes, Part::Gates, entering],
         WalkKind::Selective { biased, .. } => {
             let mut parts = vec![Part::Writes, Part::Gates, Part::Rates, Part::Inputs, Part::Reads, Part::Skip, entering];
+            parts.extend((backward && spec.held() > 0).then_some(Part::Held));
             parts.extend(biased.then_some(Part::Bias));
             parts
         }
     };
     parts.extend(spec.has_starts.then_some(Part::Starts));
+    parts.extend(spec.slots().map(|_| Part::Forks));
     if backward {
         parts.extend([Part::OutputsBar, Part::FinalBar]);
     }
@@ -351,12 +417,16 @@ fn operand_parts(spec: &ChannelWalkSpec, backward: bool) -> Vec<Part> {
 }
 
 /// The composite's results in order: the diagonal's `[y, final, entering]` forward and `[dx, dg, dstate]` backward;
-/// the selective scan's `[y, final, entering]` forward and `[dx, ddt, dA, dB, dC, dD, dstate, dbias?]` backward.
+/// the selective scan's `[y, final, entering]` forward and `[dx, ddt, dA, dB, dC, dD, dstate, dbias?]` backward. A
+/// forked scan's forward returns its held states in the entering states' place (where it holds any), and its
+/// backward its given states' gradient in `dstate`'s and its held ones' last.
 fn result_parts(spec: &ChannelWalkSpec, backward: bool) -> Vec<Part> {
+    let held = spec.held() > 0;
     match (spec.kind, backward) {
+        (_, false) if spec.slots().is_some() => [Part::Tokens, Part::Row].into_iter().chain(held.then_some(Part::Held)).collect(),
         (_, false) => vec![Part::Tokens, Part::Row, Part::Entering],
         (WalkKind::Diagonal, true) => vec![Part::Tokens, Part::GatesBar, Part::Row],
-        (WalkKind::Selective { biased, .. }, true) => {
+        (WalkKind::Selective { biased, slots, .. }, true) => {
             let mut parts = vec![
                 Part::Tokens,
                 Part::GatesBar,
@@ -364,9 +434,10 @@ fn result_parts(spec: &ChannelWalkSpec, backward: bool) -> Vec<Part> {
                 Part::InputsBar,
                 Part::ReadsBar,
                 Part::SkipBar,
-                Part::Row,
+                if slots.is_some() { Part::GivenBar } else { Part::Row },
             ];
             parts.extend(biased.then_some(Part::BiasBar));
+            parts.extend(held.then_some(Part::HeldBar));
             parts
         }
     }
@@ -383,6 +454,9 @@ impl Part {
             Part::Skip => "p_d",
             Part::Bias => "p_bias",
             Part::State => "p_state",
+            Part::Given => "p_given",
+            Part::Held => "p_held",
+            Part::Forks => "p_forks",
             Part::Entering => "p_entering",
             Part::Starts => "p_starts",
             Part::OutputsBar => "p_dy",
@@ -395,6 +469,8 @@ impl Part {
             Part::ReadsBar => "p_dc",
             Part::SkipBar => "p_dd",
             Part::BiasBar => "p_dbias",
+            Part::GivenBar => "p_dgiven",
+            Part::HeldBar => "p_dheld",
         }
     }
 
@@ -408,6 +484,9 @@ impl Part {
             Part::Skip => "%rd_d",
             Part::Bias => "%rd_bias",
             Part::State => "%rd_state",
+            Part::Given => "%rd_given",
+            Part::Held => "%rd_held",
+            Part::Forks => "%rd_forks",
             Part::Entering => "%rd_entering",
             Part::Starts => "%rd_starts",
             Part::OutputsBar => "%rd_dy",
@@ -420,6 +499,8 @@ impl Part {
             Part::ReadsBar => "%rd_dc",
             Part::SkipBar => "%rd_dd",
             Part::BiasBar => "%rd_dbias",
+            Part::GivenBar => "%rd_dgiven",
+            Part::HeldBar => "%rd_dheld",
         }
     }
 
@@ -459,6 +540,9 @@ impl Part {
             WalkKind::Selective { rows_dtype, .. } => rows_dtype,
             WalkKind::Diagonal => spec.io_dtype,
         };
+        // A forked scan's table of `count` slots a row, each its states a row of channels (`WalkSlots`).
+        let slotted = |count: u32| shaped(BufferDType::F32, &[rows, DimConstraint::Fixed(count.into()), cells, channels]);
+        let given = spec.slots().map_or(0, |slots| slots.given);
         match self {
             Part::Writes | Part::OutputsBar | Part::Tokens => tokened(spec.io_dtype, spec.channels),
             Part::Gates => tokened(spec.gate_dtype, spec.channels / spec.gate_group),
@@ -470,6 +554,9 @@ impl Part {
             Part::Entering | Part::RatesBar => celled(&[rows, spans]),
             Part::SkipBar | Part::BiasBar => shaped(BufferDType::F32, &[rows, spans, channels]),
             Part::Starts => shaped(BufferDType::S32, &[rows, tokens]),
+            Part::Given | Part::GivenBar => slotted(given),
+            Part::Held | Part::HeldBar => slotted(spec.held()),
+            Part::Forks => shaped(BufferDType::S32, &[rows, tokens, DimConstraint::Fixed(2)]),
         }
     }
 }
@@ -535,6 +622,10 @@ struct Buffers {
 fn stage_buffers(spec: &ChannelWalkSpec, layout: &WalkLayout, backward: bool, stage: WalkStage) -> Buffers {
     let joined = layout.spans > 1;
     let starts = spec.has_starts.then_some(Part::Starts);
+    // A forked scan's walks (one span a row) read its table and leave its held states or their gradient.
+    let forked = spec.slots().is_some();
+    let held = spec.held() > 0;
+    let forks = forked.then_some(Part::Forks);
     // The tokens' parts a launch walks: `x` where it walks the states (a backward's summary walks its carry
     // alone), the decays and, a selective scan's, the rates, the rows its states read (B where they are walked,
     // C where they are read: the forward's walk and the backward's) and the skip where the outputs are, and the
@@ -557,6 +648,7 @@ fn stage_buffers(spec: &ChannelWalkSpec, layout: &WalkLayout, backward: bool, st
             .into_iter()
             .chain(entering)
             .chain(starts)
+            .chain(forks)
             .chain(backward.then_some(Part::OutputsBar))
             .chain(extra.iter().copied())
             .collect()
@@ -602,6 +694,12 @@ fn stage_buffers(spec: &ChannelWalkSpec, layout: &WalkLayout, backward: bool, st
             scratch: vec![(Scratch::States, false)],
             grid: spread,
         },
+        (false, WalkStage::Walk) if forked => Buffers {
+            args: reads(true, true, Some(Part::Given), &[]),
+            rets: [Part::Tokens, Part::Row].into_iter().chain(held.then_some(Part::Held)).collect(),
+            scratch: Vec::new(),
+            grid: spread,
+        },
         (false, WalkStage::Walk) => Buffers {
             args: reads(true, true, Some(Part::State), &[]),
             rets: vec![Part::Tokens, Part::Row, Part::Entering],
@@ -612,6 +710,15 @@ fn stage_buffers(spec: &ChannelWalkSpec, layout: &WalkLayout, backward: bool, st
             args: reads(true, true, Some(Part::Entering), &[]),
             rets: pulled(false),
             scratch: [(Scratch::States, false), (Scratch::Checkpoints, true)].into_iter().chain(partials).collect(),
+            grid: spread,
+        },
+        (true, WalkStage::Walk) if forked => Buffers {
+            args: reads(true, true, Some(Part::Given), &[Part::FinalBar])
+                .into_iter()
+                .chain(held.then_some(Part::Held))
+                .collect(),
+            rets: pulled(false).into_iter().chain([Part::GivenBar]).chain(held.then_some(Part::HeldBar)).collect(),
+            scratch: [(Scratch::Checkpoints, true)].into_iter().chain(partials).collect(),
             grid: spread,
         },
         (true, WalkStage::Walk) => Buffers {
@@ -670,7 +777,7 @@ fn plan_stage(
     };
     let kind = match spec.kind {
         WalkKind::Diagonal => "diagonal".to_string(),
-        WalkKind::Selective { states, biased, rows_dtype } => {
+        WalkKind::Selective { states, biased, rows_dtype, .. } => {
             format!("selective{}_s{states}_{}", if biased { "_biased" } else { "" }, rows_dtype.tag())
         }
     };
@@ -694,6 +801,9 @@ fn plan_stage(
         if flag {
             kernel_name.push_str(tag);
         }
+    }
+    if let Some(WalkSlots { given, held }) = spec.slots() {
+        kernel_name.push_str(&format!("_slots{given}x{held}"));
     }
     kernel_name.push('_');
     kernel_name.push_str(arch);
@@ -1206,10 +1316,16 @@ impl WalkBody<'_> {
     }
 
     /// The span's entering cells into `cells`: the forward's states, the join's (`WalkScratch` states) or the
-    /// call's where the row is one span, and the backward's, the forward's entering states (`Part::Entering`); or
-    /// (`carry`) the backward's carries in, the join's or the final states' cotangent where the row is one span.
+    /// call's where the row is one span, and the backward's, the forward's entering states (`Part::Entering`), a
+    /// forked row's zero; or (`carry`) the backward's carries in, the join's or the final states' cotangent where
+    /// the row is one span.
     fn emit_entering(&self, body: &mut Vec<String>, cells: &[Vec<String>], carry: bool) {
-        if self.backward && !carry {
+        if self.spec.slots().is_some() && !carry {
+            // A forked row opens from zero states, its documents taking theirs up from the table (`WalkSlots`).
+            for cell in cells.concat() {
+                body.push(format!("mov.f32 {cell}, 0f00000000;"));
+            }
+        } else if self.backward && !carry {
             self.emit_entering_ptr(body, Part::Entering.register(), self.spec.width());
             self.emit_cells_run(body, false, cells, "%p_live");
         } else if self.layout.spans > 1 {
@@ -1341,7 +1457,7 @@ impl WalkBody<'_> {
                 .map(String::from)
                 .to_vec();
         if self.spec.selective() {
-            self.selective_registers(&mut pred_names, &mut u32_names, &mut f32_names);
+            self.selective_registers(&mut pred_names, &mut u32_names, &mut u64_names, &mut f32_names);
         } else {
             for names in [self.turn_names("%f_x"), self.turn_names("%f_a"), self.turn_names("%f_d")] {
                 f32_names.extend(names.concat());
