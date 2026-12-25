@@ -578,10 +578,9 @@ fn check_gemm_dims_groups(req: GemmPlanRequest) -> Result<(), GemmPlanError> {
     } else if matches!(
         req.kind,
         GemmKernelKind::GroupedGmm | GemmKernelKind::SplitKGemv | GemmKernelKind::SplitKGemvMerge
-    ) {
-        if matches!(req.gather_mode, GemmGatherMode::GatheredSteps | GemmGatherMode::GatheredBoth) {
-            return Err(GemmPlanError::TileUnsupportedOnFamily);
-        }
+    ) && matches!(req.gather_mode, GemmGatherMode::GatheredSteps | GemmGatherMode::GatheredBoth)
+    {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     Ok(())
 }
