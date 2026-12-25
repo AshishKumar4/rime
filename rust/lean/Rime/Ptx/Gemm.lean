@@ -3471,15 +3471,21 @@ private theorem hopper_select_raw_tile_spec (req : codegen.gemm.plan.GemmPlanReq
     cases req.kind <;> simp only [WP.spec_ok]
   apply WP.spec_bind hgk
   rintro ⟨gkk, b⟩ _
-  apply WP.spec_bind (Pₘ := fun _ => True)
+  apply WP.spec_bind (Pₘ := fun (p : codegen.gemm.plan.GemmKernelKind × Std.U32) => p.1 = gkk)
   · cases b
     · simp only [Bool.false_eq_true, ↓reduceIte]
-      cases gkk <;> simp only [WP.spec_ok, bind_ok, Bool.false_eq_true, ↓reduceIte]
-      split_ifs with hg
-      · step
-      · simp only [WP.spec_ok]
-    · simp only [↓reduceIte, WP.spec_ok]
-  intro eff_m _
+      cases gkk
+      case GroupedGmm =>
+        simp only [bind_ok, ↓reduceIte]
+        split_ifs with hg
+        · step as ⟨i, -⟩
+          simp
+        · simp
+      all_goals simp
+    · simp
+  rintro ⟨gkk1, eff_m⟩ hg1
+  dsimp only at hg1
+  subst gkk1
   have hb1 :
       (match gkk with
        | .Dense => ok false | .GroupedGmm => ok false | .GroupedTgmm => ok true
@@ -5147,7 +5153,7 @@ private theorem gemm_loaded_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
   cases mn
   swap
   · simp only [↓reduceIte, WP.spec_ok]
-    exact ⟨id, fun _ _ h => absurd (hmn.mp rfl) h, fun _ h => ⟨h, fun _ => rfl⟩⟩
+    exact ⟨fun h => h, fun _ _ h => absurd (hmn.mp rfl) h, fun _ h => ⟨h, fun _ => by simp⟩⟩
   simp only [Bool.false_eq_true, ↓reduceIte]
   apply WP.spec_bind hbox
   rintro box_fits ⟨hlegal, hsync⟩
@@ -5469,8 +5475,7 @@ private theorem gemm_stage_swizzle_spec (req : codegen.gemm.plan.GemmPlanRequest
   step as ⟨mn, hmn⟩
   cases mn
   swap
-  · simp only [↓reduceIte, WP.spec_ok]
-    exact ⟨fun _ => rfl, fun _ _ => rfl⟩
+  · simp
   simp only [Bool.false_eq_true, ↓reduceIte]
   have hnmn : ¬ MnTgmm req := fun h => by have := hmn.mpr h; simp at this
   refine WP.spec_mono (P₀ := fun sw => rows.a_tma = false → (¬ TensorCores f ∨ req.kind = .GroupedTgmm) →
@@ -6407,7 +6412,8 @@ theorem derive_gemm_plan_for_b_sound (req : codegen.gemm.plan.GemmPlanRequest)
         exact fun _ => ⟨fun _ => rfl, fun h => absurd (hmn.mpr h) (by simp)⟩
       · simp only [↓reduceIte]
         cases facts.supports_tma
-        · simp
+        · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+          exact fun _ => ⟨fun h => absurd (hmn.mp rfl) h, fun _ h => absurd h (by simp)⟩
         · simp only [↓reduceIte]
           step as ⟨gathered⟩
           apply WP.spec_mono (tgmm_operand_lies_spec req facts.family gathered req.k)
