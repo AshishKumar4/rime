@@ -4350,7 +4350,7 @@ fn build_tgmm_hopper(
             PtxType::Pred,
             &[
                 "%p_tdone", "%p_kdone", "%p_v", "%p_r_in", "%p_k_in", "%p_wrap", "%p_r0_ok", "%p_r1_ok", "%p_col_ok",
-                "%p_store", "%p_sp0", "%p_t0", "%p_mz", "%p_cons", "%p_wait",
+                "%p_store", "%p_sp0", "%p_t0", "%p_mz", "%p_cons", "%p_wait", "%p_held",
             ],
         ),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
@@ -4361,7 +4361,8 @@ fn build_tgmm_hopper(
             &[
                 "%r_G", "%r_N", "%r_K", "%r_M_tok", "%r_M_src", "%r_tm", "%r_tn", "%r_tiles_per_g",
                 "%r_tiles_per_sg", "%r_total_tiles", "%r_tid", "%r_cx", "%r_smem", "%r_tile_idx",
-                "%r_stage", "%r_par", "%r_epar", "%r_kt", "%r_kidx", "%r_boff", "%r_pbar", "%r_fbar", "%r_psbase",
+                "%r_stage", "%r_par", "%r_epar", "%r_kt", "%r_kidx", "%r_boff", "%r_hoff", "%r_pbar", "%r_fbar",
+                "%r_psbase",
                 "%r_full_bars", "%r_empty_bars", "%r_tmad_bars", "%r_g", "%r_rem0", "%r_sp", "%r_rem1", "%r_mt", "%r_nt", "%r_nbase",
                 "%r_kbase", "%r_gstart", "%r_gend", "%r_glen", "%r_sp_sz", "%r_sstart", "%r_send",
                 "%r_t", "%r_sbase", "%r_el", "%r_lr", "%r_lt", "%r_gc", "%r_gt", "%r_val",
