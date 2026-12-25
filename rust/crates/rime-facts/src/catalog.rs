@@ -937,6 +937,13 @@ impl TargetSpec {
         self.part_lookup(&self.host_links).copied()
     }
 
+    /// The bytes a second that each way of the link between two devices of its kind carries, as [`PEER_LINKS`] has
+    /// the longest beginning of its name.
+    pub fn peer_link_rate(&self) -> Option<f64> {
+        let known = PEER_LINKS.iter().filter(|(prefix, ..)| self.device_kind.starts_with(prefix));
+        known.max_by_key(|(prefix, ..)| prefix.len()).map(|(_, rate, _)| *rate)
+    }
+
     pub fn part(&self) -> Option<Measured> {
         self.part_lookup(&self.measured).copied()
     }
@@ -1392,6 +1399,27 @@ fn arch_tpu(generation: &str) -> Option<Architecture> {
         _ => None,
     }
 }
+
+/// The bytes a second that each way of the link between two devices of a kind carries, by the beginning of its name,
+/// as its maker documents it: half of what NVLink carries both ways together where the kind has it, else PCI Express's
+/// of its generation and 16 lanes. What two devices of a machine reach each other by, its caller says
+/// (`rime.links`); this is where it says nothing.
+pub const PEER_LINKS: &[(&str, f64, &str)] = &[
+    ("Tesla T4", 16e9, "NVIDIA T4 datasheet: PCI Express 3.0 x16"),
+    ("NVIDIA A10", 32e9, "NVIDIA A10 datasheet: PCI Express 4.0 x16"),
+    ("NVIDIA L4", 32e9, "NVIDIA L4 datasheet: PCI Express 4.0 x16"),
+    ("NVIDIA A100", 32e9, "NVIDIA A100 datasheet: PCI Express 4.0 x16 (PCIe form)"),
+    ("NVIDIA A100-SXM4", 300e9, "NVIDIA A100 datasheet: NVLink 3, 600 GB/s (SXM4 form)"),
+    ("NVIDIA H100", 450e9, "NVIDIA H100 datasheet: NVLink 4, 900 GB/s (SXM5 form)"),
+    ("NVIDIA H100 PCIe", 64e9, "NVIDIA H100 datasheet: PCI Express 5.0 x16 (PCIe form)"),
+    ("NVIDIA H100 NVL", 300e9, "NVIDIA H100 NVL datasheet: NVLink bridge, 600 GB/s"),
+    ("NVIDIA H200", 450e9, "NVIDIA H200 datasheet: NVLink 4, 900 GB/s (SXM form)"),
+    ("NVIDIA GH200", 450e9, "NVIDIA GH200 datasheet: NVLink 4, 900 GB/s"),
+    ("NVIDIA B200", 900e9, "NVIDIA B200 datasheet: NVLink 5, 1.8 TB/s"),
+    ("NVIDIA GB200", 900e9, "NVIDIA GB200 datasheet: NVLink 5, 1.8 TB/s"),
+    ("NVIDIA B300", 900e9, "NVIDIA B300 datasheet: NVLink 5, 1.8 TB/s"),
+    ("NVIDIA RTX PRO 6000", 64e9, "NVIDIA RTX PRO 6000 Blackwell datasheet: PCI Express 5.0 x16"),
+];
 
 /// Strict architecture lookup by generation name.
 ///

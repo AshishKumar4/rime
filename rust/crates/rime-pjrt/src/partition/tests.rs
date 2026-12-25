@@ -13,7 +13,7 @@ use crate::options::{Options, Which};
 use crate::program::{
     Along, Binary, Compare, Composite, Dot, Function, Gather, Literal, Op, Program, Scatter, Shape, Space, Unary, Value,
 };
-use crate::sharding::{Axis, Dim, Sharding, Split};
+use crate::sharding::{Axis, Dim, Grid, Sharding, Split};
 
 /// The axes of eight devices, two by two by two, as other meshes have them too: one of the first two together, and one of
 /// all.
@@ -274,6 +274,20 @@ fn meshes_may_have_the_devices_in_another_order() {
     let mut swapped = ORDER.to_vec();
     swapped.swap(0, 7);
     assert!(matches!(compiled(swapped, Axis { stride: 4, size: 2 })[..], [Kind::Permute(_)]));
+}
+
+/// An exchange along axes goes as fast as the slowest link along them that the program says, and along those it says
+/// nothing of, as rime-facts has the devices' links.
+#[test]
+fn an_exchange_goes_over_the_slowest_link_along_its_axes() {
+    let (rows, columns) = (Axis { stride: 2, size: 2 }, Axis { stride: 1, size: 2 });
+    let grid = Grid::new(4, std::iter::empty(), [rows, columns]).expect("a grid");
+    let speeds = Speeds::of(Some(&B200), &[(rows, 1e9)]);
+    let along = |axis: Axis| grid.along(axis).collect::<Vec<usize>>();
+    assert_eq!(speeds.link_along(&grid, &along(rows)), 1e9);
+    assert_eq!(speeds.link_along(&grid, &along(columns)), 900e9);
+    assert_eq!(speeds.link_along(&grid, &[along(rows), along(columns)].concat()), 1e9);
+    assert_eq!(speeds.slowest(), 1e9);
 }
 
 /// So it is where one of the meshes has the devices in their own order, which it names by none of them: of two devices,
@@ -676,7 +690,7 @@ fn layers_hold_only_the_weights_they_are_about_to_use() {
         let is_gather = |step: &&Step| matches!(&step.action, Action::Exchange(what, _) if matches!(what.kind, Kind::AllGather { .. }));
         let gathers: Vec<&Step> = compiled.steps.iter().filter(is_gather).collect();
         let tensors: BTreeSet<usize> = gathers.iter().flat_map(|step| &step.writes).copied().collect();
-        let (waits, one) = exposed(&compiled.steps, &compiled.tensors, &Speeds::of(Some(&B200)));
+        let (waits, one) = exposed(&compiled.steps, &compiled.tensors, &Speeds::of(Some(&B200), &[]));
         assert!(waits < 1.01 * one, "{waits} s of waiting, where an exchange takes {one}: {back} {memory:?}");
         (gathers.len(), tensors.len(), compiled.plan.bytes)
     };
@@ -772,7 +786,7 @@ fn a_loop_of_layers_gathers_the_next_layer_behind_its_work() {
             _ => None,
         });
         let turn = turn.expect("a loop of pairs of turns");
-        let (waits, one) = exposed(turn, &compiled.tensors, &Speeds::of(Some(&B200)));
+        let (waits, one) = exposed(turn, &compiled.tensors, &Speeds::of(Some(&B200), &[]));
         assert!(waits < 0.5 * one, "{layers}: {waits} s of waiting in a turn, where an exchange takes {one}");
         // One layer's weights less than the loop that gathers ahead has: it gathers in each turn, after nothing.
         let tight = compiled.bytes() - 1;
@@ -799,7 +813,7 @@ fn an_exchange_goes_behind_a_kernel_where_nothing_is_shared() {
     let compiled = compile(program, &anywhere(), &on).expect("a program");
     let found = exchanges(&compiled.steps);
     assert!(matches!(found[..], [Kind::AllGather { .. }]), "{found:?}");
-    let (waits, one) = exposed(&compiled.steps, &compiled.tensors, &Speeds::of(Some(&B200)));
+    let (waits, one) = exposed(&compiled.steps, &compiled.tensors, &Speeds::of(Some(&B200), &[]));
     assert!(waits < 0.01 * one, "{waits} s of waiting, where the exchange takes {one}: {:#?}", compiled.steps);
 }
 
