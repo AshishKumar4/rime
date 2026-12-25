@@ -1357,18 +1357,19 @@ mod tests {
     #[test]
     fn a_vector_decode_declines_spans_and_values_in_its_keys() {
         for (major, minor) in [(9, 0), (10, 0)] {
-            let request = |operands: Vec<TensorDesc>, attrs: Vec<(String, AttrValue)>| RegionPlanRequest {
+            let request = |operands: Vec<TensorDesc>, surface: Vec<(String, AttrValue)>| RegionPlanRequest {
                 composite_name: COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
                 composite_version: 1,
                 target: target(major, minor, true, 232_448, 132),
                 operands,
                 results: vec![tensor(Dtype::F32, &[2, 4, 2, 64], false), tensor(Dtype::F32, &[2, 2, 4], false)],
-                attrs,
+                attrs: [vec![("scale".into(), AttrValue::F64(0.125))], surface].concat(),
                 has_inplace_accumulator: false,
             };
             let (q, kv, lens) = (tensor(Dtype::F32, &[2, 4, 2, 64], false), tensor(Dtype::F32, &[2, 64, 2, 64], false), tensor(Dtype::S32, &[2], false));
             let given = request(vec![q.clone(), kv.clone(), kv.clone(), lens.clone()], Vec::new());
-            assert!(matches!(plan_region(&given), Ok(PlanOutcome::Accepted(_))), "sm_{major}{minor}");
+            let accepted = plan_region(&given);
+            assert!(matches!(accepted, Ok(PlanOutcome::Accepted(_))), "sm_{major}{minor}: {accepted:?}");
             let span = tensor(Dtype::S32, &[2, 4], false);
             let spans = request(vec![q.clone(), kv.clone(), kv.clone(), span.clone(), span, lens.clone()], vec![("spans".into(), AttrValue::Bool(true))]);
             let in_key = request(vec![q.clone(), kv.clone(), lens.clone()], vec![("values".into(), AttrValue::Str("key".into()))]);
