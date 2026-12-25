@@ -126,6 +126,50 @@ pub const fn ring_stages(step: RingStep) -> u64 {
     div_ceil_u64(step.load_done as u64 + step.mma_done as u64, busy as u64)
 }
 
+/// A catalog count as the `u32` the planners take; one outside `u32` is a catalog defect.
+fn catalog_u32(value: i64) -> Result<u32, IsaLegalityError> {
+    u32::try_from(value).map_err(|_| IsaLegalityError::CatalogFactUnavailable)
+}
+
+impl NvidiaTargetFacts {
+    /// Resolves `sm` from `rime-facts`' single catalog. A target the catalog does not describe
+    /// completely is an error: no fact is ever filled in with a guess.
+    pub fn for_sm(sm: TargetSm) -> Result<Self, IsaLegalityError> {
+        let family = isa_family_for(sm)?;
+        let spec = target_for_sm(sm).map_err(|_| IsaLegalityError::CatalogFactUnavailable)?;
+        let arch = spec.architecture();
+        let mp = arch
+            .multiprocessor
+            .ok_or(IsaLegalityError::CatalogFactUnavailable)?;
+        let multiprocessors = spec
+            .multiprocessors
+            .ok_or(IsaLegalityError::CatalogFactUnavailable)?
+            .get();
+        let is_blackwell_dc = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+        Ok(Self {
+            target_sm: sm,
+            family,
+            max_smem_bytes: catalog_u32(spec.shared_budget())?,
+            max_tmem_columns: catalog_u32(arch.legality.tmem_columns.unwrap_or(0))?,
+            max_threads_per_block: catalog_u32(mp.block_threads)?,
+            resident_threads: catalog_u32(mp.resident_threads)?,
+            thread_registers: catalog_u32(mp.thread_registers)?,
+            block_registers: catalog_u32(mp.block_registers)?,
+            multiprocessors,
+            portable_cluster_ctas: catalog_u32(arch.legality.portable_max_cluster_ctas)?,
+            hw_cluster_ctas: catalog_u32(arch.legality.nonportable_max_cluster_ctas)?,
+            supports_tma: arch.legality.tma,
+            supports_pdl: arch.legality.dependent_launch,
+            supports_clc: is_blackwell_dc,
+            supports_cta_group_2: is_blackwell_dc,
+            supports_fp8: dtype_supported_on(sm, MmaDType::F8E4M3),
+            supports_fp4: dtype_supported_on(sm, MmaDType::NvFp4),
+            supports_pingpong: matches!(family, NvidiaIsaFamily::HopperWgmmaTma),
+            ring: ring_timing(sm, arch.legality.tma)?,
+        })
+    }
+}
+
 /// `sm`'s catalog part's `RingTiming` from its nvgpu-lean facts (`rime_facts::bounds::SkuBounds`' capacities), `None`
 /// where nvgpu-lean pins none; a part pinned without one of them is a catalog defect.
 fn ring_timing(sm: TargetSm, tma: bool) -> Result<Option<RingTiming>, IsaLegalityError> {
