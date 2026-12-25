@@ -7,4 +7,5 @@ import Rime.Sync.Turns
 import Rime.Sync.Staged
 import Rime.Optimality
 import Rime.AttentionWork
+import Rime.Flight
 import Rime.Ptx.Semantics
