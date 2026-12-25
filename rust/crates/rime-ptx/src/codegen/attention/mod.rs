@@ -91,6 +91,53 @@ pub enum AttentionMask {
     SlidingWindow { window_size: u32 },
 }
 
+/// Upper bound on key/query tiles walked by one CTA under `mask` for non-cache layouts, shared by
+/// `AttentionCodegenSpec::most_tiles` and CM02 prefill stage capping (`cost.rs`).
+pub fn max_walked_tiles_for_mask(
+    forward: bool,
+    mask: AttentionMask,
+    tile_tokens: u32,
+    block_kv: u32,
+    gqa_ratio: u32,
+) -> u32 {
+    let AttentionMask::SlidingWindow { window_size } = mask else {
+        return u32::MAX;
+    };
+    let (block, tile, heads) =
+        if forward { (tile_tokens, block_kv, 1) } else { (block_kv, tile_tokens, gqa_ratio) };
+    let (block, tile, window) = (u64::from(block), u64::from(tile), u64::from(window_size));
+    if block == 0 || tile == 0 || window == 0 {
+        return u32::MAX;
+    }
+    // Blocks far enough from the first token to see a whole window, at every place relative to the tiles.
+    let first = window.next_multiple_of(block * tile);
+    let tiles_of = |place: u64| {
+        let start = first + place * block;
+        let (from, to) =
+            if forward { (start + 1 - window, start + block) } else { (start, start + block + window - 1) };
+        to.div_ceil(tile) - from / tile
+    };
+    let tiles = (0..tile).map(tiles_of).max().unwrap_or(0) * u64::from(heads);
+    tiles.min(u32::MAX.into()) as u32
+}
+
+/// Normalizes prefill swizzle for `values_in_key` (values share the keys' single TMA map, so the
+/// swizzle fits one CTA's value part). Shared by `plan_attention_with_facts` and `cost.rs`.
+pub fn normalize_prefill_swizzle(
+    dtype: MmaDType,
+    is_bwd: bool,
+    value_cols: u32,
+    cta_div: u32,
+    values_in_key: bool,
+    swizzle: SwizzleMode,
+) -> SwizzleMode {
+    if values_in_key {
+        effective_local_swizzle(dtype, value_part(is_bwd, value_cols) / cta_div.max(1), swizzle)
+    } else {
+        swizzle
+    }
+}
+
 impl AttentionMask {
     /// Canonical string parser shared by `rime-py` and `rime-xla`.
     pub fn from_str_name(mask: &str, window_size: u32) -> Result<Self, String> {
@@ -380,26 +427,16 @@ impl AttentionCodegenSpec {
     /// the query tiles that attend to a block of keys, in all heads that share it. Only a window bounds them, where the
     /// queries' places among the keys are their own (a cache's lie past its earlier keys, at any place in a tile).
     pub(super) fn most_tiles(&self) -> u32 {
-        let AttentionMask::SlidingWindow { window_size } = self.walk_mask() else {
-            return u32::MAX;
-        };
         if self.surface.cache.is_some() {
             return u32::MAX;
         }
-        let forward = matches!(self.direction, AttentionDirection::Forward);
-        let (block, tile, heads) =
-            if forward { (self.tile_tokens(), self.block_kv, 1) } else { (self.block_kv, self.block_q, self.gqa_ratio) };
-        let (block, tile, window) = (u64::from(block), u64::from(tile), u64::from(window_size));
-        // Blocks far enough from the first token to see a whole window, at every place relative to the tiles.
-        let first = window.next_multiple_of(block * tile);
-        let tiles_of = |place: u64| {
-            let start = first + place * block;
-            let (from, to) =
-                if forward { (start + 1 - window, start + block) } else { (start, start + block + window - 1) };
-            to.div_ceil(tile) - from / tile
-        };
-        let tiles = (0..tile).map(tiles_of).max().unwrap_or(0) * u64::from(heads);
-        tiles.min(u32::MAX.into()) as u32
+        max_walked_tiles_for_mask(
+            matches!(self.direction, AttentionDirection::Forward),
+            self.walk_mask(),
+            self.tile_tokens(),
+            self.block_kv,
+            self.gqa_ratio,
+        )
     }
 
     /// The most tiles that one CTA's loop goes over: a call that rounds its probabilities walks its keys twice
@@ -664,11 +701,14 @@ pub fn plan_attention_with_facts(
     // The tiles' extents first: a window's count of tiles walks them.
     spec.tile_family().map_err(AttentionPlanError::Legalize)?;
     let cta_div = if spec.uses_cta_group_2 && forward { 2 } else { 1 };
-    let swizzle = if surface.values_in_key {
-        effective_local_swizzle(spec.dtype, spec.value_part() / cta_div, spec.swizzle)
-    } else {
-        spec.swizzle
-    };
+    let swizzle = normalize_prefill_swizzle(
+        spec.dtype,
+        !forward,
+        spec.value_cols(),
+        cta_div,
+        surface.values_in_key,
+        spec.swizzle,
+    );
     // Packed heads of none are one, as every emitter reads them.
     let normalized_spec = AttentionCodegenSpec {
         stages: spec.stages.min(spec.most_tiles()),

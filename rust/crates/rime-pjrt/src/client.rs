@@ -22,8 +22,34 @@ pub trait Backend: Send + Sync {
     fn memory(&self, device: i64) -> Result<Option<Held>, Error>;
     /// `bytes` bytes of `device`'s memory `space`, holding anything.
     fn allocate(&self, device: i64, space: Space, bytes: usize) -> Result<Arc<dyn Memory>, Error>;
+    /// Memory of `device`'s `space` holding what `memory` holds once `after` is over, and the event that is over once it
+    /// does. Work started after this changes neither before the copy is made.
+    fn duplicate(
+        &self,
+        memory: &Arc<dyn Memory>,
+        (device, space): (i64, Space),
+        after: &Event,
+    ) -> Result<(Arc<dyn Memory>, Event), Error> {
+        through_host(self, memory, (device, space), after)
+    }
     /// Makes `compiled` ready to run on as many devices as it is for.
     fn load(&self, compiled: Arc<Compiled>, devices: &[i64]) -> Result<Arc<dyn Loaded>, Error>;
+}
+
+/// `memory`'s bytes in memory of `device`'s `space`, read to the host once `after` is over and written again: how a
+/// backend whose devices have no copies between them duplicates memory ([`Backend::duplicate`]).
+pub fn through_host<B: Backend + ?Sized>(
+    backend: &B,
+    memory: &Arc<dyn Memory>,
+    (device, space): (i64, Space),
+    after: &Event,
+) -> Result<(Arc<dyn Memory>, Event), Error> {
+    after.wait()?;
+    let mut bytes = crate::eval::zeroed(memory.len())?;
+    memory.read(0, &mut bytes)?;
+    let copy = backend.allocate(device, space, bytes.len())?;
+    let ready = copy.write(&bytes)?;
+    Ok((copy, ready))
 }
 
 /// How much of a device's memory this process's tensors hold, in bytes: now and the most they have, the most they can,
@@ -56,9 +82,23 @@ pub trait Memory: Send + Sync {
     /// Reads the bytes from `at` on. What writes them is done.
     fn read(&self, at: usize, into: &mut [u8]) -> Result<(), Error>;
 
+    /// Gives `then` the `len` bytes from `at` on once `after` is over, which says that what writes them is done, without
+    /// waiting for that here. The event returned is over once `then` has had them; work started after this does not
+    /// change them before. A backend whose reads wait here has none of that to do later.
+    fn read_then(&self, at: usize, len: usize, after: &Event, then: Then) -> Result<Event, Error> {
+        after.wait()?;
+        let mut bytes = crate::eval::zeroed(len)?;
+        self.read(at, &mut bytes)?;
+        then(&bytes);
+        Ok(Event::over(Ok(())))
+    }
+
     /// Itself, for the backend that made it.
     fn as_any(&self) -> &dyn std::any::Any;
 }
+
+/// What takes the bytes a read gives it ([`Memory::read_then`]).
+pub type Then = Box<dyn FnOnce(&[u8]) + Send>;
 
 /// What one device is given to run a program on.
 pub struct Run {
@@ -322,12 +362,24 @@ impl Buffer {
         memory.as_ref().ok_or_else(deleted)?.read(at, into)
     }
 
+    /// Gives `then` its `len` bytes from `at` on, in row-major order, once they are there, without waiting for that here:
+    /// the event returned is over once `then` has had them.
+    pub fn read_then(&self, at: usize, len: usize, then: Then) -> Result<Event, Error> {
+        let all = self.shape.bytes();
+        if at.checked_add(len).is_none_or(|end| end > all) {
+            return Err(Error::invalid(format!("{len} bytes from byte {at} of a buffer of {all}")));
+        }
+        let memory = self.memory.read().unwrap_or_else(PoisonError::into_inner);
+        memory.as_ref().ok_or_else(deleted)?.read_then(at, len, &self.ready(), then)
+    }
+
     /// Another tensor with the same elements, in any memory of its client: another device's, another of its device's,
     /// or its own, as a copy apart from it (JAX's `device_put(..., may_alias=False)`).
     pub fn copy_to(&self, device: i64, space: Space) -> Result<Self, Error> {
-        let mut bytes = crate::eval::zeroed(self.shape.bytes())?;
-        self.read(0, &mut bytes)?;
-        Self::holding(&self.backend, (device, space), self.shape.clone(), &bytes)
+        let memory = self.memory.read().unwrap_or_else(PoisonError::into_inner);
+        let memory = memory.as_ref().ok_or_else(deleted)?;
+        let (copy, ready) = self.backend.duplicate(memory, (device, space), &self.ready())?;
+        Ok(Self::new(&self.backend, self.shape.clone(), (device, space), copy, ready))
     }
 }
 
@@ -452,10 +504,7 @@ impl Executable {
         let mut memory: Vec<Arc<dyn Memory>> = (0..args.len()).map(|nth| Arc::clone(&held[&place(nth)])).collect();
         let mut ready: Vec<Event> = args.iter().map(|arg| arg.ready.clone()).collect();
         for nth in kept {
-            let mut bytes = crate::eval::zeroed(memory[nth].len())?;
-            memory[nth].read(0, &mut bytes)?;
-            memory[nth] = self.backend.allocate(of(nth).1, args[nth].space, bytes.len())?;
-            ready[nth] = memory[nth].write(&bytes)?;
+            (memory[nth], ready[nth]) = self.backend.duplicate(&memory[nth], (of(nth).1, args[nth].space), &ready[nth])?;
         }
         let spaces = &self.compiled.program.main().spaces;
         let mut runs = Vec::with_capacity(self.devices.len());

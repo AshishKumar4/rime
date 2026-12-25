@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::Error;
 use crate::exchange::{Exchange, Kind, Peers};
@@ -14,6 +15,19 @@ use crate::program::{Binary, Compare, Composite, Dot, Literal, Node, Op, Program
 
 /// A tensor's elements in row-major order.
 pub(crate) type Bytes = Rc<Vec<u8>>;
+
+/// A device by itself, which knows nothing that others give it.
+pub(crate) struct Alone(pub(crate) u32);
+
+impl Peers for Alone {
+    fn own(&self) -> u32 {
+        self.0
+    }
+
+    fn gather(&self, _: &[u32], _: Vec<u8>) -> Result<Vec<Arc<Vec<u8>>>, Error> {
+        Err(Error::internal("an exchange is not known before it is made"))
+    }
+}
 
 /// `count` zero bytes of the host's memory, if it has them: none of a device's, so not exhausted as that is.
 pub(crate) fn zeroed(count: usize) -> Result<Vec<u8>, Error> {
@@ -268,7 +282,7 @@ pub(crate) fn ragged(group: &[u32], peers: &dyn Peers, of: &[&Shape], ins: &[&[u
 }
 
 /// Computes an operation that has no bodies of its own but, perhaps, one to combine elements by.
-fn compute(
+pub(crate) fn compute(
     program: &Program,
     op: &Op,
     of: &[&Shape],
