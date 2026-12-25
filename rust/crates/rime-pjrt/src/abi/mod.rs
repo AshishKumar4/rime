@@ -948,6 +948,48 @@ functions! {
         (*args).done_with_host_buffer = give_event(Event::over(Ok(())));
     }
 
+    fn client_view(args: PJRT_Client_CreateViewOfDeviceBuffer_Args) {
+        let client: &ClientHandle = behind((*args).client)?;
+        let memory = field(args, offset_of!(PJRT_Client_CreateViewOfDeviceBuffer_Args, memory), |args| &args.memory);
+        let (of, device, space) = match memory.filter(|memory| !memory.is_null()) {
+            Some(memory) => {
+                let memory: &MemoryHandle = behind(memory)?;
+                (&memory.client, memory.device, memory.space)
+            }
+            None => {
+                let device: &DeviceHandle = behind((*args).device)?;
+                (&device.client, device.id, Space::Device)
+            }
+        };
+        if !Arc::ptr_eq(of, &client.client) {
+            return Err(Error::invalid("a view is to be made on a device of another client"));
+        }
+        let element = Element::from_code((*args).element_type)
+            .ok_or_else(|| Error::unimplemented(format!("buffers of the PJRT type {}", (*args).element_type)))?;
+        let dims = elements((*args).dims, (*args).num_dims)?.iter().map(|size| u64::try_from(*size));
+        let dims: Vec<u64> = dims.collect::<Result<_, _>>().map_err(|_| Error::invalid("an extent is negative"))?;
+        if !(*args).layout.is_null() {
+            let strides = layout_strides((*args).layout, element, &dims)?;
+            if strides != dense(element, &dims, &by_rows(dims.len())) {
+                return Err(Error::unimplemented("views of memory on a device that is not stored by rows"));
+            }
+        }
+        present((*args).device_buffer_ptr)?;
+        let at = (*args).device_buffer_ptr.expose_provenance();
+        // The caller's callback, with what it gave, once nothing here holds its memory.
+        let (callback, given) = ((*args).on_delete_callback, (*args).on_delete_callback_arg.expose_provenance());
+        let release: crate::client::Release = Box::new(move || {
+            if let Some(callback) = callback {
+                // The caller asked to be called so, with the memory it gave and its own argument.
+                callback(ptr::with_exposed_provenance_mut(at), ptr::with_exposed_provenance_mut(given));
+            }
+        });
+        let address = at as u64;
+        let stream = u64::try_from((*args).stream).ok().filter(|stream| *stream != 0);
+        let buffer = client.client.view((device, space), Shape { element, dims }, address, (release, stream))?;
+        (*args).buffer = BufferHandle::give(buffer, client.place(device)?);
+    }
+
     fn topology_name(args: PJRT_TopologyDescription_PlatformName_Args) {
         let client: &ClientHandle = behind((*args).topology)?;
         ((*args).platform_name, (*args).platform_name_size) = (client.name.as_ptr().cast(), client.name.len());
@@ -1517,12 +1559,31 @@ functions! {
     }
 
     fn buffer_on_host(args: PJRT_Buffer_IsOnCpu_Args) {
-        // Callers may reach into the memory of buffers that are. This plugin has none to share.
+        // Its buffers are in a device's memory, which the host does not read in place.
         (*args).is_on_cpu = false;
     }
 
     fn buffer_ready(args: PJRT_Buffer_ReadyEvent_Args) {
         (*args).event = give_event(behind::<_, BufferHandle>((*args).buffer)?.buffer.ready());
+    }
+
+    fn buffer_address(args: PJRT_Buffer_UnsafePointer_Args) {
+        let address = behind::<_, BufferHandle>((*args).buffer)?.buffer.address()?;
+        (*args).buffer_pointer = usize::try_from(address).map_err(|_| Error::internal("an address past the host's"))?;
+    }
+
+    fn buffer_memory_address(args: PJRT_Buffer_OpaqueDeviceMemoryDataPointer_Args) {
+        let address = behind::<_, BufferHandle>((*args).buffer)?.buffer.address()?;
+        let address = usize::try_from(address).map_err(|_| Error::internal("an address past the host's"))?;
+        (*args).device_memory_ptr = ptr::with_exposed_provenance_mut(address);
+    }
+
+    fn buffer_hold(args: PJRT_Buffer_IncreaseExternalReferenceCount_Args) {
+        behind::<_, BufferHandle>((*args).buffer)?.buffer.hold()?;
+    }
+
+    fn buffer_let_go(args: PJRT_Buffer_DecreaseExternalReferenceCount_Args) {
+        behind::<_, BufferHandle>((*args).buffer)?.buffer.let_go()?;
     }
 
     // --- layouts --------------------------------------------------------------------------------
@@ -1829,10 +1890,10 @@ pub const fn api<P: Plugin>() -> Api {
         Buffer_ToHostBuffer: Some(buffer_to_host),
         Buffer_IsOnCpu: Some(buffer_on_host),
         Buffer_ReadyEvent: Some(buffer_ready),
-        Buffer_UnsafePointer: Some(unsupported),
-        Buffer_IncreaseExternalReferenceCount: Some(unsupported),
-        Buffer_DecreaseExternalReferenceCount: Some(unsupported),
-        Buffer_OpaqueDeviceMemoryDataPointer: Some(unsupported),
+        Buffer_UnsafePointer: Some(buffer_address),
+        Buffer_IncreaseExternalReferenceCount: Some(buffer_hold),
+        Buffer_DecreaseExternalReferenceCount: Some(buffer_let_go),
+        Buffer_OpaqueDeviceMemoryDataPointer: Some(buffer_memory_address),
         CopyToDeviceStream_Destroy: Some(stream_destroy),
         CopyToDeviceStream_AddChunk: Some(stream_add_chunk),
         CopyToDeviceStream_TotalBytes: Some(stream_total_bytes),
@@ -1849,7 +1910,7 @@ pub const fn api<P: Plugin>() -> Api {
         Executable_OutputElementTypes: Some(executable_output_types),
         Executable_OutputDimensions: Some(executable_output_dims),
         Buffer_CopyToMemory: Some(buffer_copy_to_memory),
-        Client_CreateViewOfDeviceBuffer: Some(unsupported),
+        Client_CreateViewOfDeviceBuffer: Some(client_view),
         Executable_Fingerprint: Some(executable_fingerprint),
         Client_TopologyDescription: Some(client_topology),
         Executable_GetCompiledMemoryStats: Some(executable_memory),

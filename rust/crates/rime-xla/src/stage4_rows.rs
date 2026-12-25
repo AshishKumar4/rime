@@ -47,7 +47,7 @@ use crate::stage4_bridge::{
     device_facts, emission_failure, emit_reason, encode_hook_program, finalize_stage4_compile,
     finalize_stage4_plan_abi, io_dtype_from_u8, io_dtype_to_u8, wire_dtype_to_io_dtype,
 };
-use crate::wire::{CompileKernelRequest, RegionPlanRequest, TensorDesc};
+use crate::wire::{CompileKernelRequest, OutputAlias, RegionPlanRequest, TensorDesc};
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
 /// Binary magic header for encoded Stage 4 `rows` kernel plans in `HloCustomCallInstruction`.
@@ -261,7 +261,12 @@ fn hook_dtype_to_io_dtype(dt: HookDtype) -> Option<ReductionIoDType> {
         HookDtype::Bf16 => Some(ReductionIoDType::Bf16),
         HookDtype::F16 => Some(ReductionIoDType::F16),
         HookDtype::F32 => Some(ReductionIoDType::F32),
-        HookDtype::F8E4M3 | HookDtype::F8E5M2 | HookDtype::Pred | HookDtype::U8 | HookDtype::U32 => None,
+        HookDtype::F8E4M3
+        | HookDtype::F8E5M2
+        | HookDtype::F8E8M0
+        | HookDtype::Pred
+        | HookDtype::U8
+        | HookDtype::U32 => None,
     }
 }
 
@@ -2267,10 +2272,85 @@ fn width_hint_from(operands: &[TensorDesc], divisor: u64, explicit: u32) -> u32 
     logical.min(u32::MAX as u64) as u32
 }
 
+fn parse_row_map_aliases(raw: Option<&str>) -> Result<Vec<OutputAlias>, String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut aliases = Vec::new();
+    for entry in s.split(',') {
+        let entry = entry.trim();
+        let Some((ret_s, arg_s)) = entry.split_once(':') else {
+            return Err(format!("invalid row_map alias {entry:?} (expected 'ret_idx:arg_idx')"));
+        };
+        let result_index: u32 = ret_s
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid row_map alias result index in {entry:?}"))?;
+        let operand_index: u32 = arg_s
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid row_map alias operand index in {entry:?}"))?;
+        if aliases.iter().any(|a: &OutputAlias| {
+            a.result_index == result_index || a.operand_index == operand_index
+        }) {
+            return Err(format!(
+                "duplicate result or operand index in row_map aliases ({result_index}:{operand_index})"
+            ));
+        }
+        aliases.push(OutputAlias {
+            result_index,
+            operand_index,
+        });
+    }
+    Ok(aliases)
+}
+
+fn validate_row_map_aliases(
+    req: &RegionPlanRequest,
+    allowed: &[rime_ptx::codegen::abi::AliasRule],
+    aliases: &[OutputAlias],
+    results_optional: bool,
+) -> Result<(), String> {
+    for &OutputAlias {
+        result_index,
+        operand_index,
+    } in aliases
+    {
+        let permitted = allowed.iter().any(|rule| {
+            u32::from(rule.ret_index) == result_index && u32::from(rule.arg_index) == operand_index
+        });
+        if !permitted {
+            return Err(format!(
+                "row_map alias ({result_index} -> {operand_index}) is not allowed by kernel ABI"
+            ));
+        }
+        let Some(op) = req.operands.get(operand_index as usize) else {
+            return Err(format!(
+                "row_map alias operand {operand_index} out of range ({})",
+                req.operands.len()
+            ));
+        };
+        if !results_optional || !req.results.is_empty() {
+            let Some(res) = req.results.get(result_index as usize) else {
+                return Err(format!(
+                    "row_map alias result {result_index} out of range ({})",
+                    req.results.len()
+                ));
+            };
+            if op.dtype != res.dtype || op.dims != res.dims {
+                return Err(format!(
+                    "row_map alias ({result_index} -> {operand_index}) shape/dtype mismatch"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn build_rows_plan(
     req: &RegionPlanRequest,
     target_sm: TargetSm,
-) -> Result<Result<Stage4RowsPlan, String>, XlaError> {
+) -> Result<Result<(Stage4RowsPlan, Vec<OutputAlias>), String>, XlaError> {
     let mut attrs = AttrMap::build(&req.composite_name, &req.attrs)?;
     let first_io = req
         .operands
@@ -2943,7 +3023,12 @@ fn build_rows_plan(
             };
             let fused_gated_swiglu = attrs.take_bool("fused_gated_swiglu", false)?;
             let keep_activation = attrs.take_bool("keep_activation", false)?;
-            let input_parts = attrs.take_u32("input_parts", if fused_gated_swiglu { 2 } else { 1 })?;
+            let raw_input_parts = attrs.take_u32("input_parts", 1)?;
+            let input_parts = if fused_gated_swiglu && raw_input_parts == 1 {
+                2
+            } else {
+                raw_input_parts
+            };
             let decoded_dtype = match attrs.take_str("decoded_dtype")? {
                 None => None,
                 Some(s) => match parse_io_dtype_attr(s) {
@@ -3220,6 +3305,11 @@ fn build_rows_plan(
                 Ok(o) => o,
                 Err(reason) => return Ok(Err(reason)),
             };
+            let aliases_str = attrs.take_str("aliases")?;
+            let output_aliases = match parse_row_map_aliases(aliases_str) {
+                Ok(a) => a,
+                Err(reason) => return Ok(Err(reason)),
+            };
             let explicit_hint = attrs.take_u32("row_width_hint", 0)?;
             let hint = if explicit_hint > 0 {
                 explicit_hint
@@ -3241,7 +3331,7 @@ fn build_rows_plan(
                     })
                     .unwrap_or(0)
             };
-            Stage4RowsPlan::RowMap {
+            let plan = Stage4RowsPlan::RowMap {
                 spec: RowMapSpec {
                     target_sm,
                     accurate: attrs.take_bool("accurate", false)?,
@@ -3251,14 +3341,18 @@ fn build_rows_plan(
                 },
                 program,
                 outputs,
+            };
+            if let Err(reason) = attrs.ensure_empty() {
+                return Ok(Err(reason));
             }
+            return Ok(Ok((plan, output_aliases)));
         }
         other => return Ok(Err(format!("unsupported rows composite {other:?}"))),
     };
     if let Err(reason) = attrs.ensure_empty() {
         return Ok(Err(reason));
     }
-    Ok(Ok(plan))
+    Ok(Ok((plan, Vec::new())))
 }
 
 /// Plans one Stage 4 `rows` `stablehlo.composite` request inside XLA:GPU's HLO pass.
@@ -3288,7 +3382,7 @@ pub(crate) fn plan_rows_composite_detailed(
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
 
-    let mut plan = match build_rows_plan(req, target_sm)? {
+    let (mut plan, output_aliases) = match build_rows_plan(req, target_sm)? {
         Ok(p) => p,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
@@ -3302,6 +3396,14 @@ pub(crate) fn plan_rows_composite_detailed(
             )));
         }
     };
+    if let Err(reason) = validate_row_map_aliases(
+        req,
+        &planned.formal_abi.allowed_aliases,
+        &output_aliases,
+        results_optional,
+    ) {
+        return Ok(PlanResult::declined(reason));
+    }
     let f32_bits = plan.scalar_f32_bits();
     let f32_slice: &[u32] = match f32_bits {
         Some(ref bits) => std::slice::from_ref(bits),
@@ -3313,7 +3415,7 @@ pub(crate) fn plan_rows_composite_detailed(
         target_sm,
         &planned.formal_abi,
         planned.isa_plan.ptx_version,
-        Vec::new(),
+        output_aliases,
         f32_slice,
         backend_config,
         b"rime.xla.plan.stage4_rows.v1",
@@ -5976,5 +6078,184 @@ mod tests {
                 ("last_partial", AttrValue::Bool(true)),
             ],
         );
+    }
+
+    #[test]
+    fn stage4_row_map_supports_validated_inplace_output_aliases() {
+        use rime_ptx::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index, Unary};
+
+        let target = b300_target();
+        // 1. Packed SwiGLU prologue pullback shape: d_out [16, 256] bf16, packed gate||up [16, 512]
+        //    bf16 via Axis::Parts(2) (one operand), mask [16] f32 -> parted:2 [16, 512] bf16 aliased
+        //    in-place onto operand 1 (`aliases="0:1"`).
+        let packed_prog = {
+            let mut b = Builder::new(0);
+            let d_out = b
+                .side(
+                    HookDtype::Bf16,
+                    Index {
+                        group: false,
+                        row: Axis::EACH,
+                        col: Axis::EACH,
+                    },
+                )
+                .unwrap();
+            let packed = b
+                .declare(
+                    HookDtype::Bf16,
+                    Index {
+                        group: false,
+                        row: Axis::EACH,
+                        col: Axis::Parts(2),
+                    },
+                )
+                .unwrap();
+            let g = b.entry(packed, 0).unwrap();
+            let u = b.entry(packed, 1).unwrap();
+            let mask = b.side(HookDtype::F32, Index::ROW).unwrap();
+            let sg = b.unary(Unary::Sigmoid, g).unwrap();
+            let dg = b.binary(Binary::Mul, d_out, u).unwrap();
+            let dg = b.binary(Binary::Mul, dg, sg).unwrap();
+            let dg = b.binary(Binary::Mul, dg, mask).unwrap();
+            let du = b.binary(Binary::Mul, d_out, g).unwrap();
+            let du = b.binary(Binary::Mul, du, sg).unwrap();
+            let du = b.binary(Binary::Mul, du, mask).unwrap();
+            b.output(dg, HookDtype::Bf16).unwrap();
+            b.output(du, HookDtype::Bf16).unwrap();
+            b.finish().unwrap().canonical()
+        };
+        let req = RegionPlanRequest {
+            composite_name: COMPOSITE_ROW_MAP.into(),
+            composite_version: 1,
+            target,
+            operands: vec![
+                tensor(Dtype::Bf16, &[16, 256], false),
+                tensor(Dtype::Bf16, &[16, 512], false),
+                tensor(Dtype::F32, &[16], false),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[16, 512], false)],
+            attrs: vec![
+                ("program".into(), AttrValue::Str(packed_prog.clone())),
+                ("outputs".into(), AttrValue::Str("parted:2".into())),
+                ("aliases".into(), AttrValue::Str("0:1".into())),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap() else {
+            panic!("expected parted row_map with alias 0:1 accepted");
+        };
+        assert_eq!(
+            plan.output_aliases,
+            vec![OutputAlias {
+                result_index: 0,
+                operand_index: 1,
+            }]
+        );
+        let compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: plan.backend_config,
+            target,
+            operands: req
+                .operands
+                .iter()
+                .zip(&plan.operand_layouts)
+                .map(|(t, l)| TensorDesc {
+                    dtype: t.dtype,
+                    dims: t.dims.clone(),
+                    minor_to_major: l.clone(),
+                })
+                .collect(),
+            results: req
+                .results
+                .iter()
+                .zip(&plan.result_layouts)
+                .map(|(t, l)| TensorDesc {
+                    dtype: t.dtype,
+                    dims: t.dims.clone(),
+                    minor_to_major: l.clone(),
+                })
+                .collect(),
+            output_aliases: plan.output_aliases,
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert_eq!(compiled.launches.len(), 1);
+        assert!(compiled.launches[0].entry_symbol.starts_with("rime_rows_map_"));
+
+        // 2. Row-to-Row in-place alias (`aliases="0:0"`).
+        let row_prog = {
+            let mut b = Builder::new(0);
+            let x = b
+                .side(
+                    HookDtype::Bf16,
+                    Index {
+                        group: false,
+                        row: Axis::EACH,
+                        col: Axis::EACH,
+                    },
+                )
+                .unwrap();
+            let y = b.unary(Unary::Neg, x).unwrap();
+            b.output(y, HookDtype::Bf16).unwrap();
+            b.finish().unwrap().canonical()
+        };
+        let row_req = RegionPlanRequest {
+            composite_name: COMPOSITE_ROW_MAP.into(),
+            composite_version: 1,
+            target,
+            operands: vec![tensor(Dtype::Bf16, &[16, 256], false)],
+            results: vec![tensor(Dtype::Bf16, &[16, 256], false)],
+            attrs: vec![
+                ("program".into(), AttrValue::Str(row_prog)),
+                ("aliases".into(), AttrValue::Str("0:0".into())),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(row_plan) = plan_region(&row_req).unwrap() else {
+            panic!("expected row-to-row alias 0:0 accepted");
+        };
+        assert_eq!(
+            row_plan.output_aliases,
+            vec![OutputAlias {
+                result_index: 0,
+                operand_index: 0,
+            }]
+        );
+
+        // 3. Disallowed aliases (mismatched shape 0:0, scalar side 0:2, malformed) must decline.
+        for bad in ["0:0", "0:2", "0:1,0:1", "bogus"] {
+            let mut bad_req = req.clone();
+            bad_req.attrs = vec![
+                ("program".into(), AttrValue::Str(packed_prog.clone())),
+                ("outputs".into(), AttrValue::Str("parted:2".into())),
+                ("aliases".into(), AttrValue::Str(bad.into())),
+            ];
+            assert!(
+                matches!(plan_region(&bad_req).unwrap(), PlanOutcome::Declined(_)),
+                "expected bad row_map alias {bad:?} to be declined"
+            );
+        }
+
+        // 4. block_quantize with fused_gated_swiglu=true and omitted input_parts uses schema
+        //    default 1 at attr parse time and promotes effective input_parts to 2.
+        let fused_bq_req = RegionPlanRequest {
+            composite_name: COMPOSITE_BLOCK_QUANTIZE.into(),
+            composite_version: 1,
+            target,
+            operands: vec![tensor(Dtype::Bf16, &[64, 512], false)],
+            results: vec![
+                tensor(Dtype::F8E4M3Fn, &[64, 256], false),
+                tensor(Dtype::U8, &[64, 8], false),
+            ],
+            attrs: vec![
+                ("format".into(), AttrValue::Str("mxfp8".into())),
+                ("fused_gated_swiglu".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        assert!(matches!(
+            plan_region(&fused_bq_req).unwrap(),
+            PlanOutcome::Accepted(_)
+        ));
     }
 }

@@ -386,6 +386,7 @@ pub fn plan_splitk_gemv_hooked(
     let s32_mask = dtype_bit(BufferDType::S32);
     let u8_mask = dtype_bit(BufferDType::U8);
     let fp8_u8_mask = dtype_bit(BufferDType::F8E4M3Fn) | u8_mask;
+    let e8m0_u8_mask = dtype_bit(BufferDType::F8E8M0Fnu) | u8_mask;
     let d_any = DimConstraint::AnyPos;
     let x_k_rule = if let Some(planned) = hooks.packed_depth(req) {
         // A packed W's K is the planned one (`Hooks::packed_depth`).
@@ -448,7 +449,7 @@ pub fn plan_splitk_gemv_hooked(
     }
     if is_quant_w {
         let sf_div: u16 = if is_nvfp4_w { 16 } else { 32 };
-        let sf_mask = if is_nvfp4_w { fp8_u8_mask } else { u8_mask };
+        let sf_mask = if is_nvfp4_w { fp8_u8_mask } else { e8m0_u8_mask };
         let sf_k = DimConstraint::DivArgDim { arg: 0, dim: 1, div: sf_div };
         params.push(PtxParam { name: "p_wsf".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
