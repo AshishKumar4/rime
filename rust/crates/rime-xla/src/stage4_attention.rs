@@ -1540,6 +1540,8 @@ mod tests {
                 tensor(Dtype::S32, &[2], false),
             ],
             results: vec![tensor(Dtype::F32, &[2, 1, 16, 512], false), tensor(Dtype::F32, &[2, 16, 1], false)],
+            // sm_86 has no programmatic dependent launch.
+            attrs: direct_req.attrs.iter().filter(|(key, _)| key != "uses_pdl").cloned().collect(),
             ..direct_req
         };
         let PlanOutcome::Accepted(vec_plan) = plan_region(&f32_req).unwrap() else {
