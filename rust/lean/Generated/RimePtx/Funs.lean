@@ -9921,7 +9921,7 @@ def codegen.attention.plan.derive_attention_plan
 def codegen.gemm.plan.GEMM_MAX_STAGES : Std.U32 := 6#u32
 
 /-- [rime_ptx::codegen::gemm::plan::{rime_ptx::codegen::gemm::plan::GemmKernelKind}::is_dense]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 59:4-61:5
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 61:4-63:5
     Visibility: public -/
 def codegen.gemm.plan.GemmKernelKind.is_dense
   (self : codegen.gemm.plan.GemmKernelKind) : Result Bool := do
@@ -9935,7 +9935,7 @@ def codegen.gemm.plan.GemmKernelKind.is_dense
   | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
 
 /-- [rime_ptx::codegen::gemm::plan::{rime_ptx::codegen::gemm::plan::GemmKernelKind}::is_gemv]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 63:4-65:5
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 65:4-67:5
     Visibility: public -/
 def codegen.gemm.plan.GemmKernelKind.is_gemv
   (self : codegen.gemm.plan.GemmKernelKind) : Result Bool := do
@@ -9949,7 +9949,7 @@ def codegen.gemm.plan.GemmKernelKind.is_gemv
   | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
 
 /-- [rime_ptx::codegen::gemm::plan::{rime_ptx::codegen::gemm::plan::GemmKernelKind}::is_gemv_merge]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 67:4-69:5
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 69:4-71:5
     Visibility: public -/
 def codegen.gemm.plan.GemmKernelKind.is_gemv_merge
   (self : codegen.gemm.plan.GemmKernelKind) : Result Bool := do
@@ -9963,7 +9963,7 @@ def codegen.gemm.plan.GemmKernelKind.is_gemv_merge
   | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
 
 /-- [rime_ptx::codegen::gemm::plan::{rime_ptx::codegen::gemm::plan::GemmKernelKind}::is_tgmm]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 71:4-73:5
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 73:4-75:5
     Visibility: public -/
 def codegen.gemm.plan.GemmKernelKind.is_tgmm
   (self : codegen.gemm.plan.GemmKernelKind) : Result Bool := do
@@ -9977,7 +9977,7 @@ def codegen.gemm.plan.GemmKernelKind.is_tgmm
   | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
 
 /-- [rime_ptx::codegen::gemm::plan::{rime_ptx::codegen::gemm::plan::GemmKernelKind}::is_grouped]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 76:4-78:5
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 78:4-80:5
     Visibility: public -/
 def codegen.gemm.plan.GemmKernelKind.is_grouped
   (self : codegen.gemm.plan.GemmKernelKind) : Result Bool := do
@@ -9991,7 +9991,7 @@ def codegen.gemm.plan.GemmKernelKind.is_grouped
   | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
 
 /-- [rime_ptx::codegen::gemm::plan::{rime_ptx::codegen::gemm::plan::GemmKernelKind}::is_linear_ce]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 80:4-82:5
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 82:4-84:5
     Visibility: public -/
 def codegen.gemm.plan.GemmKernelKind.is_linear_ce
   (self : codegen.gemm.plan.GemmKernelKind) : Result Bool := do
@@ -10005,7 +10005,7 @@ def codegen.gemm.plan.GemmKernelKind.is_linear_ce
   | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
 
 /-- [rime_ptx::codegen::gemm::plan::{rime_ptx::codegen::gemm::plan::GemmKernelKind}::is_linear_ce_merge]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 84:4-86:5
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 86:4-88:5
     Visibility: public -/
 def codegen.gemm.plan.GemmKernelKind.is_linear_ce_merge
   (self : codegen.gemm.plan.GemmKernelKind) : Result Bool := do
@@ -10019,7 +10019,7 @@ def codegen.gemm.plan.GemmKernelKind.is_linear_ce_merge
   | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok true
 
 /-- [rime_ptx::codegen::gemm::plan::{rime_ptx::codegen::gemm::plan::GemmOutputDType}::is_block_quant]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 101:4-103:5
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 103:4-105:5
     Visibility: public -/
 def codegen.gemm.plan.GemmOutputDType.is_block_quant
   (self : codegen.gemm.plan.GemmOutputDType) : Result Bool := do
@@ -10032,7 +10032,7 @@ def codegen.gemm.plan.GemmOutputDType.is_block_quant
   | codegen.gemm.plan.GemmOutputDType.NvFp4 => ok true
 
 /-- [rime_ptx::codegen::gemm::plan::{rime_ptx::codegen::gemm::plan::GemmEpilogue}::is_gated_packed]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 145:4-147:5
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 147:4-149:5
     Visibility: public -/
 def codegen.gemm.plan.GemmEpilogue.is_gated_packed
   (self : codegen.gemm.plan.GemmEpilogue) : Result Bool := do
@@ -10048,7 +10048,7 @@ def codegen.gemm.plan.GemmEpilogue.is_gated_packed
   | codegen.gemm.plan.GemmEpilogue.GegluPacked => ok true
 
 /-- [rime_ptx::codegen::gemm::plan::{rime_ptx::codegen::gemm::plan::GemmScaleMode}::is_per_step]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 175:4-177:5
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 177:4-179:5
     Visibility: public -/
 def codegen.gemm.plan.GemmScaleMode.is_per_step
   (self : codegen.gemm.plan.GemmScaleMode) : Result Bool := do
@@ -10060,7 +10060,7 @@ def codegen.gemm.plan.GemmScaleMode.is_per_step
   | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
 
 /-- [rime_ptx::codegen::gemm::plan::{rime_ptx::codegen::gemm::plan::GemmScaleMode}::is_block_scaled]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 180:4-182:5
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 182:4-184:5
     Visibility: public -/
 def codegen.gemm.plan.GemmScaleMode.is_block_scaled
   (self : codegen.gemm.plan.GemmScaleMode) : Result Bool := do
@@ -10072,7 +10072,7 @@ def codegen.gemm.plan.GemmScaleMode.is_block_scaled
   | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
 
 /-- [rime_ptx::codegen::gemm::plan::{rime_ptx::codegen::gemm::plan::GemmScaleMode}::is_weight_only]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 184:4-186:5
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 186:4-188:5
     Visibility: public -/
 def codegen.gemm.plan.GemmScaleMode.is_weight_only
   (self : codegen.gemm.plan.GemmScaleMode) : Result Bool := do
@@ -10084,7 +10084,7 @@ def codegen.gemm.plan.GemmScaleMode.is_weight_only
   | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok true
 
 /-- [rime_ptx::codegen::gemm::plan::next_tmem_pow2]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 296:0-311:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 298:0-313:1
     Visibility: public -/
 def codegen.gemm.plan.next_tmem_pow2
   (cols : Std.U32) :
@@ -10114,7 +10114,7 @@ def codegen.gemm.plan.next_tmem_pow2
             else ok (core.result.Result.Ok 512#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::derive_blackwell_tmem_turns_with_scales]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 315:0-338:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 317:0-340:1
     Visibility: public -/
 def codegen.gemm.plan.derive_blackwell_tmem_turns_with_scales
   (tile_n : Std.U32) (scale_cols : Std.U32) (max_tmem_cols : Std.U32) :
@@ -10170,7 +10170,7 @@ def codegen.gemm.plan.derive_blackwell_tmem_turns_with_scales
           codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::derive_blackwell_tmem_turns]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 344:0-355:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 346:0-357:1
     Visibility: public -/
 def codegen.gemm.plan.derive_blackwell_tmem_turns
   (tile_n : Std.U32) (needs_tmem_scales : Bool) (max_tmem_cols : Std.U32) :
@@ -10187,7 +10187,7 @@ def codegen.gemm.plan.derive_blackwell_tmem_turns
     max_tmem_cols
 
 /-- [rime_ptx::codegen::gemm::plan::derive_planar_snake_band]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 359:0-371:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 361:0-373:1
     Visibility: public -/
 def codegen.gemm.plan.derive_planar_snake_band
   (tile : (Std.U32 × Std.U32)) (tiles : (Std.U32 × Std.U32))
@@ -10201,6 +10201,7 @@ def codegen.gemm.plan.derive_planar_snake_band
     | codegen.gemm.plan.GemmGatherMode.None => ok false
     | codegen.gemm.plan.GemmGatherMode.GatheredRows => ok false
     | codegen.gemm.plan.GemmGatherMode.GatheredSteps => ok true
+    | codegen.gemm.plan.GemmGatherMode.GatheredBoth => ok true
   if b
   then ok 1#u32
   else
@@ -10208,7 +10209,7 @@ def codegen.gemm.plan.derive_planar_snake_band
       1#u32
 
 /-- [rime_ptx::codegen::gemm::plan::output_steps]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 374:0-382:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 376:0-384:1 -/
 def codegen.gemm.plan.output_steps
   (dtype : codegen.ir.MmaDType) (tile_m : Std.U32) (tile_n : Std.U32)
   (tile_k : Std.U32) :
@@ -10241,7 +10242,7 @@ def codegen.gemm.plan.output_steps
       else ok core.num.U32.MAX
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_stage_budget_of]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 467:0-514:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 469:0-516:1
     Visibility: public -/
 def codegen.gemm.plan.gemm_stage_budget_of
   (raw_stage : Std.U32) (max_smem_bytes : Std.U32) (requested_stages : Std.U32)
@@ -10306,7 +10307,7 @@ def codegen.gemm.plan.gemm_stage_budget_of
             ok (core.result.Result.Ok (stages, v, total))
 
 /-- [rime_ptx::codegen::gemm::plan::placed_stage_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 406:0-463:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 408:0-465:1
     Visibility: public -/
 def codegen.gemm.plan.placed_stage_bytes
   (dtype : codegen.ir.MmaDType) (tile_m : Std.U32) (tile_n : Std.U32)
@@ -10433,7 +10434,7 @@ def codegen.gemm.plan.placed_stage_bytes
                 codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_stage_budget_with_extra]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 388:0-401:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 390:0-403:1
     Visibility: public -/
 def codegen.gemm.plan.derive_gemm_stage_budget_with_extra
   (dtype : codegen.ir.MmaDType) (tile_m : Std.U32) (tile_n : Std.U32)
@@ -10456,7 +10457,7 @@ def codegen.gemm.plan.derive_gemm_stage_budget_with_extra
       codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_stage_budget]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 520:0-541:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 522:0-543:1
     Visibility: public -/
 def codegen.gemm.plan.derive_gemm_stage_budget
   (dtype : codegen.ir.MmaDType) (tile_m : Std.U32) (tile_n : Std.U32)
@@ -10469,7 +10470,7 @@ def codegen.gemm.plan.derive_gemm_stage_budget
     tile_k cta_group has_step_scales 0#u32 max_smem_bytes requested_stages
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_dims_groups]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 543:0-587:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 545:0-587:1 -/
 def codegen.gemm.plan.check_gemm_dims_groups
   (req : codegen.gemm.plan.GemmPlanRequest) :
   Result (core.result.Result Unit codegen.gemm.plan.GemmPlanError)
@@ -10541,6 +10542,7 @@ def codegen.gemm.plan.check_gemm_dims_groups
                     | codegen.gemm.plan.GemmGatherMode.GatheredRows => ok false
                     | codegen.gemm.plan.GemmGatherMode.GatheredSteps =>
                       ok false
+                    | codegen.gemm.plan.GemmGatherMode.GatheredBoth => ok false
                   if b4
                   then ok (core.result.Result.Ok ())
                   else
@@ -10563,23 +10565,13 @@ def codegen.gemm.plan.check_gemm_dims_groups
                     | codegen.gemm.plan.GemmGatherMode.None => ok false
                     | codegen.gemm.plan.GemmGatherMode.GatheredRows => ok false
                     | codegen.gemm.plan.GemmGatherMode.GatheredSteps => ok true
+                    | codegen.gemm.plan.GemmGatherMode.GatheredBoth => ok true
                   if b5
                   then
                     ok (core.result.Result.Err
                       codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
                   else ok (core.result.Result.Ok ())
-                else
-                  let b5 ←
-                    match req.gather_mode with
-                    | codegen.gemm.plan.GemmGatherMode.None => ok false
-                    | codegen.gemm.plan.GemmGatherMode.GatheredRows => ok true
-                    | codegen.gemm.plan.GemmGatherMode.GatheredSteps =>
-                      ok false
-                  if b5
-                  then
-                    ok (core.result.Result.Err
-                      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-                  else ok (core.result.Result.Ok ())
+                else ok (core.result.Result.Ok ())
           else
             ok (core.result.Result.Err
               codegen.gemm.plan.GemmPlanError.InvalidDimensions)
@@ -10617,6 +10609,7 @@ def codegen.gemm.plan.check_gemm_dims_groups
                   | codegen.gemm.plan.GemmGatherMode.None => ok true
                   | codegen.gemm.plan.GemmGatherMode.GatheredRows => ok false
                   | codegen.gemm.plan.GemmGatherMode.GatheredSteps => ok false
+                  | codegen.gemm.plan.GemmGatherMode.GatheredBoth => ok false
                 if b2
                 then ok (core.result.Result.Ok ())
                 else
@@ -10639,22 +10632,13 @@ def codegen.gemm.plan.check_gemm_dims_groups
                   | codegen.gemm.plan.GemmGatherMode.None => ok false
                   | codegen.gemm.plan.GemmGatherMode.GatheredRows => ok false
                   | codegen.gemm.plan.GemmGatherMode.GatheredSteps => ok true
+                  | codegen.gemm.plan.GemmGatherMode.GatheredBoth => ok true
                 if b3
                 then
                   ok (core.result.Result.Err
                     codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
                 else ok (core.result.Result.Ok ())
-              else
-                let b3 ←
-                  match req.gather_mode with
-                  | codegen.gemm.plan.GemmGatherMode.None => ok false
-                  | codegen.gemm.plan.GemmGatherMode.GatheredRows => ok true
-                  | codegen.gemm.plan.GemmGatherMode.GatheredSteps => ok false
-                if b3
-                then
-                  ok (core.result.Result.Err
-                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-                else ok (core.result.Result.Ok ())
+              else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_pdl]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 589:0-594:1 -/
@@ -12916,6 +12900,7 @@ def codegen.gemm.plan.check_gemm_grouped_caps
                   | codegen.gemm.plan.GemmGatherMode.None => ok true
                   | codegen.gemm.plan.GemmGatherMode.GatheredRows => ok false
                   | codegen.gemm.plan.GemmGatherMode.GatheredSteps => ok false
+                  | codegen.gemm.plan.GemmGatherMode.GatheredBoth => ok false
                 if b5
                 then ok (core.result.Result.Ok ())
                 else
@@ -14205,6 +14190,8 @@ def codegen.gemm.plan.blackwell_can_pair
           ok (codegen.gemm.plan.GemmGatherMode.GatheredRows, true)
         | codegen.gemm.plan.GemmGatherMode.GatheredSteps =>
           ok (codegen.gemm.plan.GemmGatherMode.GatheredSteps, false)
+        | codegen.gemm.plan.GemmGatherMode.GatheredBoth =>
+          ok (codegen.gemm.plan.GemmGatherMode.GatheredBoth, true)
       if b1
       then ok false
       else
@@ -14839,6 +14826,8 @@ def codegen.gemm.plan.blackwell_select_raw_tile
       ok (codegen.gemm.plan.GemmGatherMode.GatheredRows, true)
     | codegen.gemm.plan.GemmGatherMode.GatheredSteps =>
       ok (codegen.gemm.plan.GemmGatherMode.GatheredSteps, false)
+    | codegen.gemm.plan.GemmGatherMode.GatheredBoth =>
+      ok (codegen.gemm.plan.GemmGatherMode.GatheredBoth, true)
   let min_1cta_tn ←
     codegen.gemm.plan.bq_min_tile_n req.epilogue req.output_dtype false false
   let min_2cta_tn ←
@@ -15985,6 +15974,7 @@ def codegen.gemm.plan.gemv_rows
     | codegen.gemm.plan.GemmGatherMode.None => ok false
     | codegen.gemm.plan.GemmGatherMode.GatheredRows => ok true
     | codegen.gemm.plan.GemmGatherMode.GatheredSteps => ok false
+    | codegen.gemm.plan.GemmGatherMode.GatheredBoth => ok false
   let own_type ←
     match req.dtype with
     | codegen.ir.MmaDType.Bf16 => ok true
@@ -16880,6 +16870,7 @@ def codegen.gemm.plan.gemm_loaded_rows
     | codegen.gemm.plan.GemmGatherMode.None => ok false
     | codegen.gemm.plan.GemmGatherMode.GatheredRows => ok true
     | codegen.gemm.plan.GemmGatherMode.GatheredSteps => ok false
+    | codegen.gemm.plan.GemmGatherMode.GatheredBoth => ok false
   if rows.a_tma
   then
     if box_fits

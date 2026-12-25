@@ -3076,7 +3076,8 @@ private theorem blackwell_select_raw_tile_spec
        | .GatheredRows => ok (codegen.gemm.plan.GemmGatherMode.GatheredRows, true)
        | .GatheredSteps => ok (codegen.gemm.plan.GemmGatherMode.GatheredSteps, false)
        | .GatheredBoth => ok (codegen.gemm.plan.GemmGatherMode.GatheredBoth, true)) ⦃ p =>
-        p.1 = req.gather_mode ∧ (p.2 = true ↔ req.gather_mode = .GatheredRows) ⦄ := by
+        p.1 = req.gather_mode ∧
+          (p.2 = true ↔ (req.gather_mode = .GatheredRows ∨ req.gather_mode = .GatheredBoth)) ⦄ := by
     cases req.gather_mode <;> simp
   apply WP.spec_bind hgm_spec
   rintro ⟨ggm, gathered_rows⟩ ⟨hggm, hgr⟩
@@ -3166,14 +3167,14 @@ private theorem blackwell_select_raw_tile_spec
               · simp only [↓reduceIte]
                 by_cases hm0 : min_2cta_tn = 0#u32
                 · simp only [hm0, ↓reduceIte, WP.spec_ok]
-                  exact ⟨Or.inr rfl, fun h => absurd (hgr.mpr h) (by simp), fun h => absurd hdense h⟩
+                  exact ⟨Or.inr rfl, fun h => absurd (hgr.mpr (Or.inl h)) (by simp), fun h => absurd hdense h⟩
                 · simp only [hm0, ↓reduceIte]
                   step as ⟨b4, _⟩
                   cases b4
                   · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
                     exact ⟨Or.inl rfl, fun _ => rfl, fun _ => rfl⟩
                   · simp only [↓reduceIte, WP.spec_ok]
-                    exact ⟨Or.inr rfl, fun h => absurd (hgr.mpr h) (by simp), fun h => absurd hdense h⟩
+                    exact ⟨Or.inr rfl, fun h => absurd (hgr.mpr (Or.inl h)) (by simp), fun h => absurd hdense h⟩
             · simp only [hge16, ↓reduceIte, WP.spec_ok]
               exact ⟨Or.inl rfl, fun _ => rfl, fun _ => rfl⟩
           cases clc_ok
