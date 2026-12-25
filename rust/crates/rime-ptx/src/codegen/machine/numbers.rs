@@ -208,8 +208,8 @@ type Lane = (usize, usize, usize);
 pub(super) struct Results {
     /// By warp and register, for the lanes of a mask.
     registers: Vec<(usize, u32, u32, Row)>,
-    /// Whole words, by the byte they start at.
-    shared: Vec<(u32, Vec<u8>)>,
+    /// Whole words, by the CTA of the cluster whose shared memory takes them and the byte they start at.
+    shared: Vec<(usize, u32, Vec<u8>)>,
 }
 
 impl Machine<'_> {
@@ -224,19 +224,18 @@ impl Machine<'_> {
 
     pub(super) fn put_results(&mut self, c: usize, results: Option<Results>) {
         let Some(Results { registers, shared }) = results else { return };
-        let cta = &mut self.ctas[c];
         for (warp, reg, mask, vals) in registers {
-            let regs = &mut cta.warps[warp].regs;
+            let regs = &mut self.ctas[c].warps[warp].regs;
             let written = lanes(mask).filter(|lane| regs.get(reg, *lane).by != NOTHING).fold(0, |all, l| all | 1 << l);
             if written != 0 {
                 lanes(written).for_each(|lane| regs.compute(lane, Val::known(vals[lane])));
                 regs.put(reg, written, Out::Row);
             }
         }
-        for (at, bytes) in shared {
+        for (target, at, bytes) in shared {
             for (word, val) in (at as usize / 4..).zip(bytes.as_chunks::<4>().0) {
                 // Rows of a box may be further apart than they are long, the last of them too.
-                if let Some(page) = cta.smem.pages.get_mut(word / PAGE) {
+                if let Some(page) = self.ctas[target].smem.pages.get_mut(word / PAGE) {
                     page.set_val(word % PAGE, Val::known(u32::from_le_bytes(*val).into()));
                 }
             }
@@ -418,19 +417,22 @@ impl Numbers {
                     {
                         moved[..bytes].copy_from_slice(from);
                     }
-                    results.shared.push((machine.shared_addr((c, w, lane), dst)?, moved));
+                    results.shared.push((c, machine.shared_addr((c, w, lane), dst)?, moved));
                 }
             }
-            PtxInst::TmaLoad { dst, map, coords, .. } => {
+            PtxInst::TmaLoad { dst, map, coords, peers, .. } => {
                 for lane in lanes(mask) {
                     let map = &self.maps[&(((held(lane, *map)? ^ PARAM_BASE) >> PARAM_SHIFT) as usize)];
                     let from: Vec<i64> =
                         coords.iter().map(|at| known(lane, at).map(|at| i64::from(at as i32))).collect::<Step<_>>()?;
                     let to = machine.shared_addr((c, w, lane), dst)?;
                     let copied = map.read(&self.buffers[map.buffer], &from, to);
+                    let targets = machine.cta_mask((c, w, lane), peers.as_ref())?;
                     // Only what the copy writes: rows may lie further apart than they are long.
-                    for (at, bytes) in map.shape().pieces(to) {
-                        results.shared.push((at, copied[(at - to) as usize..][..bytes as usize].to_vec()));
+                    for target in (0..machine.ctas.len()).filter(|t| targets >> t & 1 == 1) {
+                        for (at, bytes) in map.shape().pieces(to) {
+                            results.shared.push((target, at, copied[(at - to) as usize..][..bytes as usize].to_vec()));
+                        }
                     }
                 }
             }
