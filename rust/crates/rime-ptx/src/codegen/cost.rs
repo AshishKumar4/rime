@@ -1115,13 +1115,7 @@ fn row_launch_work(
                     kernels: 1.0,
                     ..Work::default()
                 };
-                Ok((
-                work,
-                programs,
-                plan.threads_per_block,
-                plan.total_smem_bytes,
-                mixed_sources_est_regs(opts),
-            ))
+                Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, 0))
             }
         }
         RowPriceSpec::Swiglu(spec) => {
@@ -1203,13 +1197,7 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((
-                work,
-                programs,
-                plan.threads_per_block,
-                plan.total_smem_bytes,
-                mixed_sources_est_regs(opts),
-            ))
+            Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, 0))
         }
         RowPriceSpec::MhcStreamMix(spec) => {
             let plan = validate_mhc_stream_mix_spec(spec, *facts)?;
@@ -1669,13 +1657,7 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((
-                work,
-                programs,
-                plan.threads_per_block,
-                plan.total_smem_bytes,
-                mixed_sources_est_regs(opts),
-            ))
+            Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, 0))
         }
     }
 }
