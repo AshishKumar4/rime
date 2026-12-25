@@ -4020,8 +4020,92 @@ private theorem plan_attention_qsa_spec
         · rw [ite_eq_right Bool.false_ne_true, hreq_eq]; exact hscalar_tail
         · rw [ite_eq_left rfl, WP.spec_ok]; trivial
 
-/-- A prefill tile of `rows` rows (a forward's as its family has it where 0) has the stages asked for, or one to three,
-at least one, and is a legal candidate with them. -/
+@[step]
+private theorem element_bits_spec (dt : codegen.ir.MmaDType) :
+    codegen.ir.MmaDType.element_bits dt ⦃ b => b.val = mmaElemBits dt ⦄ := by
+  cases dt <;> simp [codegen.ir.MmaDType.element_bits, mmaElemBits]
+
+/-- `prefill_step_work` never panics: its counts saturate. -/
+@[step]
+private theorem prefill_step_work_spec (req : codegen.attention.plan.AttentionPlanRequest)
+    (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool) (block_q block_kv stages : Std.U32) :
+    codegen.attention.plan.prefill_step_work req family is_bwd block_q block_kv stages ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.prefill_step_work
+  simp only [core.num.U64.saturating_mul, lift, bind_ok]
+  step*
+
+/-- `prefill_ring_stages` never panics. -/
+@[step]
+private theorem prefill_ring_stages_spec (req : codegen.attention.plan.AttentionPlanRequest)
+    (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool) (block_q block_kv stages : Std.U32) :
+    codegen.attention.plan.prefill_ring_stages req facts is_bwd block_q block_kv stages ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.prefill_ring_stages
+  split
+  · exact (WP.spec_ok _).mpr trivial
+  · step*
+
+/-- A tile found with `stages` stages keeps its rows and keys deepened (`deepen_prefill`): at least one stage, and a legal
+candidate with those it has. -/
+private theorem deepen_prefill_spec (req : codegen.attention.plan.AttentionPlanRequest)
+    (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool) (stages block_q block_kv : Std.U32)
+    (res : codegen.attention.plan.PrefillResources) (h1 : 1 ≤ stages.val)
+    (hok : PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val
+      req.values_in_key req.makes block_q block_kv req.head_dim req.value_dim stages res) :
+    codegen.attention.plan.deepen_prefill req facts is_bwd stages block_q block_kv res ⦃ t =>
+      1 ≤ t.1.val ∧ PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val
+        req.values_in_key req.makes t.2.1 t.2.2.1 req.head_dim req.value_dim t.1 t.2.2.2 ⦄ := by
+  unfold codegen.attention.plan.deepen_prefill
+  step as ⟨want⟩
+  apply WP.spec_bind (Pₘ := fun (p : Std.U32 × codegen.attention.plan.PrefillResources) =>
+    1 ≤ p.1.val ∧ PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val
+      req.values_in_key req.makes block_q block_kv req.head_dim req.value_dim p.1 p.2)
+  · unfold codegen.attention.plan.deepen_prefill_loop
+    have h1v : (1#u32 : Std.U32).val = 1 := by decide
+    apply loop.spec_decr_nat
+      (fun (x : Std.U32 × codegen.attention.plan.PrefillResources × Bool) =>
+        want.val - x.1.val + (if x.2.2 then 1 else 0))
+      (fun x => 1 ≤ x.1.val ∧ PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities
+        req.staged_key_bytes.val req.values_in_key req.makes block_q block_kv req.head_dim req.value_dim x.1 x.2.1)
+    · rintro ⟨s, r, f⟩ ⟨hs1, hsok⟩
+      dsimp only at hs1 hsok ⊢
+      unfold codegen.attention.plan.deepen_prefill_loop.body
+      cases f
+      · rw [ite_eq_right Bool.false_ne_true]
+        exact (WP.spec_ok _).mpr ⟨hs1, hsok⟩
+      · rw [ite_eq_left rfl]
+        simp only [lift, bind_ok]
+        by_cases hlt : UScalar.cast .U64 s < want
+        · rw [ite_eq_left hlt]
+          have hlt' : s.val < want.val := by scalar_tac
+          cases ha : U32.checked_add s 1#u32 with
+          | none =>
+            refine (WP.spec_ok _).mpr ⟨⟨hs1, hsok⟩, ?_⟩
+            show want.val - s.val + 0 < want.val - s.val + 1
+            omega
+          | some next =>
+            have hnext := attn_u32_checked_add_some ha
+            rw [h1v] at hnext
+            apply WP.spec_bind (try_prefill_candidate_spec facts is_bwd req.dtype req.mask block_q block_kv
+              req.head_dim req.value_dim next req.keeps_probabilities req.staged_key_bytes req.values_in_key req.makes)
+            intro rr hrr
+            cases rr with
+            | Ok deeper =>
+              refine (WP.spec_ok _).mpr ⟨⟨by omega, hrr⟩, ?_⟩
+              show want.val - next.val + 1 < want.val - s.val + 1
+              omega
+            | Err _ =>
+              refine (WP.spec_ok _).mpr ⟨⟨hs1, hsok⟩, ?_⟩
+              show want.val - s.val + 0 < want.val - s.val + 1
+              omega
+        · rw [ite_eq_right hlt]
+          exact (WP.spec_ok _).mpr ⟨hs1, hsok⟩
+    · exact ⟨h1, hok⟩
+  · rintro ⟨s, r⟩ ⟨hs1, hsok⟩
+    exact (WP.spec_ok _).mpr ⟨hs1, hsok⟩
+
+/-- A prefill tile of `rows` rows (a forward's as its family has it where 0) has the stages asked for, or else as many
+as its emission overlaps or as fit, deepened to those its part's latencies take where they fit: at least one, and a
+legal candidate with them. -/
 @[step]
 private theorem pick_prefill_staged_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
@@ -4062,7 +4146,16 @@ private theorem pick_prefill_staged_spec
     cases r with
     | Ok t =>
       obtain ⟨bq, bkv, res⟩ := t
-      exact (WP.spec_ok _).mpr ⟨hs1, hsone, hr⟩
+      dsimp only
+      cases ringless
+      · rw [ite_eq_right Bool.false_ne_true]
+        split
+        · exact (WP.spec_ok _).mpr ⟨hs1, hsone, hr⟩
+        · apply WP.spec_bind (deepen_prefill_spec req facts1 is_bwd s bq bkv res hs1 hr)
+          rintro ⟨s', bq', bkv', res'⟩ ⟨hs1', hok'⟩
+          exact (WP.spec_ok _).mpr ⟨hs1', fun hd => absurd (hring.trans hd) (by decide), hok'⟩
+      · rw [ite_eq_left rfl]
+        exact (WP.spec_ok _).mpr ⟨hs1, hsone, hr⟩
     | Err e =>
       dsimp only
       split
