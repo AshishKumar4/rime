@@ -1295,7 +1295,7 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         assert (planned.pop("admitted"), planned.pop("reason")) == (True, None) and planned == unemitted(walked)
         kernels.extend(launch["kernel"] for launch in walked["launches"])
     declined = rime.codegen_plan_channel_walk("sm_103a", 1, 64, 96, gate_group=5)
-    assert not declined["admitted"] and declined["reason"] and declined["layout"] is None
+    assert not declined["admitted"] and declined["reason"] and not declined["launches"]
     # Mamba's selective scan over one 4096-token row of 5120 channels and 16 states, its step biased: spans, and the
     # backward's B and C gradients summed over the blocks by a reduction of its own.
     for backward in (False, True):

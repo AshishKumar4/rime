@@ -4012,7 +4012,11 @@ fn codegen_plan_channel_walk<'py>(
             d.set_item("reason", format!("channel walk plan rejected: {reason:?}"))?;
             d.set_item("launches", PyList::empty(py))?;
             d.set_item("scratch", PyList::empty(py))?;
-            d.set_item("layout", py.None())?;
+            let layout = PyDict::new(py);
+            for name in ["threads", "vec", "blocks", "tokens", "spans", "turn"] {
+                layout.set_item(name, 0u32)?;
+            }
+            d.set_item("layout", layout)?;
             Ok(d)
         }
     }
