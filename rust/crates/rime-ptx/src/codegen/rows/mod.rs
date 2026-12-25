@@ -16,6 +16,7 @@
 //! - `plan`: pure-safe Aeneas-extractable hardware planners and spec validators proved in Lean 4
 
 pub mod chain;
+pub mod gated_read;
 pub mod hooked;
 pub mod norm;
 pub mod plan;
@@ -28,11 +29,16 @@ pub use chain::{
     RowChainOp, emit_row_chain_ptx, emit_row_chain_ptx_with_facts, plan_row_chain_with_facts,
     validate_row_chain_ops,
 };
+pub use gated_read::{
+    GatedReadSpec, emit_gated_read_ptx_with_facts, plan_gated_read_with_facts,
+};
 pub use hooked::{CollapsedHookOut, CollapsedHooks};
 pub use norm::{
-    emit_row_norm_bwd_ptx, emit_row_norm_bwd_ptx_hooked, emit_row_norm_bwd_ptx_with_facts,
-    emit_row_norm_fwd_ptx, emit_row_norm_fwd_ptx_with_facts, plan_row_norm_bwd_hooked,
-    plan_row_norm_bwd_with_facts, plan_row_norm_fwd_with_facts,
+    RowNormOperands, RowNormPriceOpts, emit_row_norm_bwd_ptx, emit_row_norm_bwd_ptx_hooked,
+    emit_row_norm_bwd_ptx_with_facts, emit_row_norm_bwd_ptx_with_operands, emit_row_norm_fwd_ptx,
+    emit_row_norm_fwd_ptx_with_facts, emit_row_norm_fwd_ptx_with_operands,
+    plan_row_norm_bwd_hooked, plan_row_norm_bwd_with_facts, plan_row_norm_bwd_with_operands,
+    plan_row_norm_fwd_with_facts, plan_row_norm_fwd_with_operands,
 };
 pub use plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec,
@@ -50,12 +56,13 @@ pub use plan::{
     validate_top_k_mask_spec,
 };
 pub use pointwise::{
-    emit_mhc_collapsed_norm_ptx, emit_mhc_collapsed_norm_ptx_hooked,
+    MixedSourcesOptions, emit_mhc_collapsed_norm_ptx, emit_mhc_collapsed_norm_ptx_hooked,
     emit_mhc_collapsed_norm_ptx_with_facts, emit_mhc_stream_mix_ptx,
     emit_mhc_stream_mix_ptx_with_facts, emit_mixed_sources_ptx, emit_mixed_sources_ptx_with_facts,
-    emit_sinkhorn_ptx, emit_sinkhorn_ptx_with_facts, emit_swiglu_ptx, emit_swiglu_ptx_with_facts,
-    plan_mhc_collapsed_norm_hooked, plan_mhc_collapsed_norm_with_facts,
-    plan_mhc_stream_mix_with_facts, plan_mixed_sources_with_facts, plan_sinkhorn_with_facts,
+    emit_mixed_sources_ptx_with_options, emit_sinkhorn_ptx, emit_sinkhorn_ptx_with_facts,
+    emit_swiglu_ptx, emit_swiglu_ptx_with_facts, plan_mhc_collapsed_norm_hooked,
+    plan_mhc_collapsed_norm_with_facts, plan_mhc_stream_mix_with_facts,
+    plan_mixed_sources_with_facts, plan_mixed_sources_with_options, plan_sinkhorn_with_facts,
     plan_swiglu_with_facts,
 };
 pub use primitives::PlannedRowKernel;

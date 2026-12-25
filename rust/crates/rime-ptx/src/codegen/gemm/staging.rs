@@ -1021,8 +1021,7 @@ fn emit_copy_rows(
             body.push("add.u32 %r_lc, %r_lc, %r_sg_rfirst;".into());
             body.push("setp.lt.u32 %p_k_in, %r_lc, %r_sg_rstride;".into());
             // The row's buffer: the operand's, or a gated pair's values' own (`%rd_ep_ptr`, read before it is written).
-            let row_base = emit_resolve_tile_row(body, row_src, "%r_lr", &format!("L_RC{piece}R_{tag}_{v}"), Some(base))
-                .unwrap_or_default();
+            let row_base = emit_resolve_tile_row(body, row_src, "%r_lr", Some(base)).unwrap_or_default();
             body.push("sub.u32 %r_remk, %r_sg_rstride, %r_lc;".into());
             body.push(format!("min.u32 %r_remk, %r_remk, {piece};"));
             body.push("selp.u32 %r_remk, %r_remk, 0, %p_r_in;".into());
@@ -1097,7 +1096,6 @@ pub(crate) fn emit_read_fragment(
     (k, k0): (&str, &str),
     row_src: TileRowSource<'_>,
     regs: &[&str],
-    tag: &str,
 ) {
     let per_reg = 4 / element_bytes(placed);
     let half = 4 * per_reg;
@@ -1159,7 +1157,7 @@ pub(crate) fn emit_read_fragment(
             body.push(format!("add.u32 %r_fr_raw{j}, %r_fr_raw{j}, {};", tile.raw));
         }
         body.push("setp.eq.u32 %p_k_in, %r_lr, %r_lr;".into());
-        emit_resolve_tile_row(body, row_src, "%r_lr", &format!("L_FR_{tag}_{j}"), None);
+        emit_resolve_tile_row(body, row_src, "%r_lr", None);
         body.push(format!("mov.u32 %r_fr_row{j}, %r_lr;"));
         body.push(format!("selp.u32 %r_fr_in{j}, 1, 0, %p_r_in;"));
     }
@@ -2244,35 +2242,42 @@ mod tests {
                         requested_stages: 0,
                         requested_splits: 0,
                     };
-                    let (plan, _) = derive_gemm_plan_for_layout(req, facts, (b_kn, 1), GemmReads::NONE).unwrap();
+                    let epilogue_scales = GemmEpilogueScales::default();
+                    let (plan, kernel) = if grouped {
+                        let (plan, _) = derive_gemm_plan_for_layout(req, facts, (b_kn, 1), GemmReads::NONE).unwrap();
+                        let kernel = emit_grouped_gmm_ptx(GroupedGemmSpec {
+                            target_sm,
+                            req,
+                            b_kn,
+                            b_parts: 1,
+                            epilogue_scales,
+                            input_tiled_scales: false,
+                            round_pre_act: false,
+                        })
+                        .unwrap();
+                        (plan, kernel)
+                    } else {
+                        let spec = Stage4GemmSpec {
+                            target_sm,
+                            req,
+                            b_kn,
+                            b_parts: 1,
+                            epilogue_scales,
+                            input_tiled_scales: false,
+                            round_pre_act: false,
+                        };
+                        let plan = crate::codegen::gemm::plan_stage4_gemm_with_facts(spec, facts)
+                            .unwrap()
+                            .launch_plan
+                            .unwrap();
+                        let kernel = emit_stage4_gemm_ptx(spec).unwrap();
+                        (plan, kernel)
+                    };
                     assert_eq!(plan.exec_family(), family, "{what}");
                     if tensor_cores {
                         let by_tma = (plan.uses_tma, plan.b_uses_tma);
                         assert_eq!(by_tma, (k == 64, k == 64 && !b_kn), "{what}");
                     }
-                    let epilogue_scales = GemmEpilogueScales::default();
-                    let kernel = if grouped {
-                        emit_grouped_gmm_ptx(GroupedGemmSpec {
-                            target_sm,
-                            req,
-                            b_kn,
-                            b_parts: 1,
-                            epilogue_scales,
-                            input_tiled_scales: false,
-                            round_pre_act: false,
-                        })
-                    } else {
-                        emit_stage4_gemm_ptx(Stage4GemmSpec {
-                            target_sm,
-                            req,
-                            b_kn,
-                            b_parts: 1,
-                            epilogue_scales,
-                            input_tiled_scales: false,
-                            round_pre_act: false,
-                        })
-                    }
-                    .unwrap();
                     let a_rows = if gathered { 40 } else { m };
                     let gather: Vec<i32> = (0..m).map(|row| (row * 11 % 40) as i32).collect();
                     let offsets = [0, 29, m];
@@ -2331,9 +2336,14 @@ mod tests {
                     // TMA needs 16 bytes; threads look at the address.
                     let needs = starts.map(|first| if first == 0 { 16 } else { 2 });
                     assert_eq!(kernel.formal_abi.starts.args[..2], needs, "{what}");
+                    let grid = if persistent {
+                        [plan.active_ctas, 1]
+                    } else {
+                        [(n as u32).div_ceil(plan.tile_n), (m as u32).div_ceil(plan.tile_m)]
+                    };
                     let result = run_ptx_grid(
                         &kernel.ptx_text,
-                        [plan.active_ctas, 1],
+                        grid,
                         kernel.threads_per_block,
                         kernel.smem_bytes,
                         &params,

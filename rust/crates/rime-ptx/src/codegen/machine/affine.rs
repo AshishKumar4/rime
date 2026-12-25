@@ -2814,6 +2814,7 @@ mod tests {
                     writable: false,
                     initialized: true,
                     is_scratch: false,
+                    async_rows: true,
                 },
                 Buffer {
                     bytes: scratch_bytes,
@@ -2823,12 +2824,14 @@ mod tests {
                     writable: true,
                     initialized,
                     is_scratch: true,
+                    async_rows: true,
                 },
             ],
             vector_reductions: false,
             in_bounds: true,
             track_scratch_races: false,
             pending_tiles: Vec::new(),
+            turns: 0,
         };
         let target = ScratchTarget {
             scratch: 0,

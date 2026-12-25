@@ -25,14 +25,14 @@ use crate::codegen::gemm::epilogue::{
     emit_apply_gated_input_scales_f32, emit_epilogue_load_f32,
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill,
     emit_load_epilogue_scales, emit_planar_snake_coords, emit_slot_release,
-    emit_stage_block_scales_to_smem, emit_stage_rowmajor_tile_to_smem, emit_step_scale_column,
-    emit_step_scale_row, emit_tgmm_smem_mask_k_bounds, emit_thread_block_quantize_store, emit_tmem_barrier,
-    epilogue_side_elem_bytes, step_scale_registers, step_scale_row, tcgen05_sfb_panel_chunks,
+    emit_stage_block_scales_to_smem, StageLayout, emit_stage_rowmajor_tile_to_smem, emit_step_scale_column,
+    emit_step_scale_row, emit_tgmm_smem_mask_k_bounds, emit_thread_block_quantize_store, emit_tma_kn_b_atoms,
+    emit_tmem_barrier, epilogue_side_elem_bytes, step_scale_registers, step_scale_row, tcgen05_sfb_panel_chunks,
 };
 use crate::codegen::gemm::grouped::{
-    GroupedCall, GroupedGemmSpec, bank_group, emit_bank_group, emit_gmm_tma_atoms, emit_load_first, emit_load_scatter,
-    emit_scattered_row, emit_tgmm_tile_header, emit_tgmm_transpose_stage, first_registers, scatter_registers,
-    tgmm_element,
+    GroupedCall, GroupedGemmSpec, TgmmLoads, bank_group, emit_bank_group, emit_gmm_tma_atoms, emit_load_first,
+    emit_load_scatter, emit_scattered_row, emit_tgmm_rows_past_part, emit_tgmm_tile_header, emit_tgmm_transpose_stage,
+    first_registers, scatter_registers, tgmm_element,
 };
 use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, Kept, epilogue_element};
 use crate::codegen::gemm::persistent::{
@@ -2317,7 +2317,7 @@ fn build_ws_tcgen05_kernel(
                     gather_ptr: "%rd_gath",
                     m_src: "%r_M_src",
                 },
-                true,
+                StageLayout::CoreMatrix,
                 "WSA",
             );
         }
@@ -3065,17 +3065,23 @@ pub(crate) fn build_ws_tcgen05_gmm_kernel(
 }
 
 /// Mode A (`WarpSpecializedTcgen05`) 256-thread 3-role Blackwell `tcgen05` `RingPipeline` for
-/// MoE weight-gradient `grouped_tgmm` (`dW[G, N, K]`, unscaled coalesced-transpose OR block-scaled
-/// MXFP8/NVFP4 TMA + `tcgen05.cp` + boundary-poison masking, 1-CTA & 2-CTA, Split-K & overwrite).
+/// MoE weight-gradient `grouped_tgmm` (`dW[G, N, K]`, its operands loaded as `loads` says: unscaled rows by TMA
+/// MN-major, each step's rows past its part of the group zeroed, or through a coalesced transpose; block-scaled
+/// MXFP8/NVFP4 by TMA K-major + `tcgen05.cp` + boundary-poison masking; 1-CTA & 2-CTA, Split-K & overwrite).
 pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     spec: GroupedGemmSpec,
     plan: GemmLaunchPlan,
-    uses_tma: bool,
+    loads: TgmmLoads,
     kernel_name: String,
     params: Vec<PtxParam>,
     hooks: Hooks<'_>,
 ) -> PtxKernel {
     let req = spec.req;
+    let uses_tma = loads.tma();
+    let mn_major = match loads {
+        TgmmLoads::MnMajor { a, b } => Some((a, b)),
+        TgmmLoads::KMajor | TgmmLoads::Transposed => None,
+    };
     let hooked = hooks.epilogue();
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredSteps);
     // Blockwise FP8 (`StepScales1x128`): each slice of rows summed into its own turn of TMEM, then added into the
@@ -3128,7 +3134,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     let idesc = if is_block_scaled_tc {
         encode_tcgen05_idesc_scaled(req.dtype, tile_m, tile_n, false, false)
     } else {
-        encode_tcgen05_idesc(req.dtype, tile_m, tile_n)
+        encode_tcgen05_idesc_major(req.dtype, tile_m, tile_n, mn_major.is_some(), mn_major.is_some())
     };
     let (lbo_tma, sbo_tma) = swizzle_lbo_sbo(plan.swizzle);
     let desc_tile = if uses_tma {
@@ -3137,6 +3143,15 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         let (lbo, sbo) = core_matrix_lbo_sbo(row_bytes, false);
         encode_tcgen05_smem_desc(0, lbo, sbo, 0, SwizzleMode::None)
     };
+    // Each operand's descriptor, and the bytes of a row of each one's MN-major atoms: `tile_k` rows of an atom's
+    // columns each, its atoms `tile_k` rows apart (LBO) and its 8-row groups 8 rows (SBO).
+    let mn_desc = |swizzle: SwizzleMode| {
+        let (lbo, sbo) = swizzle_mn_major_lbo_sbo(swizzle, tile_k);
+        encode_tcgen05_smem_desc(0, lbo, sbo, 0, swizzle)
+    };
+    let (desc_a, desc_b) = mn_major.map_or((desc_tile, desc_tile), |(a, b)| (mn_desc(a), mn_desc(b)));
+    let mn_atoms = mn_major
+        .map(|(a, b)| (stage_atom_bytes(req.dtype, a, local_m), stage_atom_bytes(req.dtype, b, local_n)));
     let desc_sf_template = encode_tcgen05_smem_desc(0, 128, 128, 0, SwizzleMode::None);
     let k_unit = req.dtype.tcgen05_k();
     let k_subtiles = (tile_k / k_unit).max(1);
@@ -3386,7 +3401,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     body.push("bra L_ROLE_AUX;".into());
 
     // ============================================================================================
-    // ROLE 1 (TMA block-scaled only): warp 4 lane 0 issues 2D TMA `lhs`/`rhs` -> `tma_done[stage]`
+    // ROLE 1 (TMA): warp 4 lane 0 issues 2D TMA `lhs`/`rhs` -> `tma_done[stage]`
     // ============================================================================================
     if uses_tma {
         body.push("L_ROLE_TMA:".into());
@@ -3419,30 +3434,44 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         body.push(format!(
             "mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], {tx_bytes};"
         ));
-        if req.dtype.is_block_scaled_fp4() {
+        if let Some((a_swizzle, b_swizzle)) = mn_major {
+            // Each operand's `[tile_k, columns]` rows from `%r_t` on as they lie, its CTA's columns of the tile.
+            body.push(format!("add.u32 %r_bbase, %r_sbase, {a_bytes};"));
+            for (swizzle, columns, map, base, first) in [
+                (a_swizzle, local_m, "%rd_tmap_a", "%r_sbase", "%r_my_nbase"),
+                (b_swizzle, local_n, "%rd_tmap_b", "%r_bbase", "%r_my_kbase"),
+            ] {
+                emit_tma_kn_b_atoms(
+                    &mut body, req.dtype, swizzle, tile_k, columns, map, base, first, "%r_t", None, (map, first),
+                    "%r_bar", false,
+                );
+            }
+        } else if req.dtype.is_block_scaled_fp4() {
             body.push("shr.u32 %r_kcoord, %r_t, 1;".into());
         } else {
             body.push("mov.u32 %r_kcoord, %r_t;".into());
         }
-        emit_tma_2d_atoms_stage4(
-            &mut body,
-            req.dtype,
-            plan.swizzle,
-            tile_k,
-            local_m,
-            local_n,
-            (true, true),
-            "%r_sbase",
-            "%r_bbase",
-            "%r_kcoord",
-            "%r_my_nbase",
-            "%r_my_kbase",
-            ("%rd_tmap_b", "%r_K"),
-            "%r_bar",
-            a_bytes,
-            0,
-            None,
-        );
+        if mn_major.is_none() {
+            emit_tma_2d_atoms_stage4(
+                &mut body,
+                req.dtype,
+                plan.swizzle,
+                tile_k,
+                local_m,
+                local_n,
+                (true, true),
+                "%r_sbase",
+                "%r_bbase",
+                "%r_kcoord",
+                "%r_my_nbase",
+                "%r_my_kbase",
+                ("%rd_tmap_b", "%r_K"),
+                "%r_bar",
+                a_bytes,
+                0,
+                None,
+            );
+        }
 
         body.push("add.u32 %r_gstep, %r_gstep, 1;".into());
         body.push("add.u32 %r_stage, %r_stage, 1;".into());
@@ -3458,8 +3487,9 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     }
 
     // ============================================================================================
-    // ROLE 2: Auxiliary Stager (warps 6..7, 64 threads) — coalesced transpose (unscaled) OR
-    // `tma_done` wait + boundary-poison masking + 512 B scale staging (block-scaled TMA).
+    // ROLE 2: Auxiliary Stager (warps 6..7, 64 threads) — coalesced transpose (unscaled, rows TMA cannot
+    // load) OR `tma_done` wait + rows past the part zeroed (unscaled MN-major TMA) OR boundary-poison
+    // masking + 512 B scale staging (block-scaled TMA).
     // ============================================================================================
     body.push("L_ROLE_AUX:".into());
     body.push("setp.eq.u32 %p_l0, %r_lane, 0;".into());
@@ -3562,6 +3592,8 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             body.push(format!("setp.lt.u32 %p_v, %r_sf_slot, {sf_slots};"));
             body.push("@%p_v bra L_WSTG_SF_SLOT;".into());
         }
+    } else if let Some((atom_a, atom_b)) = mn_atoms {
+        emit_tgmm_rows_past_part(&mut body, tile_k, [(0, a_bytes, atom_a), (a_bytes, b_bytes, atom_b)], 64);
     } else {
         emit_tgmm_transpose_stage(
             &mut body,
@@ -3671,17 +3703,18 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             idesc
         };
         body.push(format!("mov.u32 %r_idesc, {ks_idesc};"));
-        let a_off = if uses_tma {
-            tma_atom_subtile_offset(local_m, atom_bytes, k_sub_stride_bytes, ks)
+        // A K step `k_unit` rows on in an MN-major operand's atoms.
+        let (a_off, b_off) = if let Some((atom_a, atom_b)) = mn_atoms {
+            (ks * k_unit * atom_a, a_bytes + ks * k_unit * atom_b)
+        } else if uses_tma {
+            (
+                tma_atom_subtile_offset(local_m, atom_bytes, k_sub_stride_bytes, ks),
+                a_bytes + tma_atom_subtile_offset(local_n, atom_bytes, k_sub_stride_bytes, ks),
+            )
         } else {
-            ks * (k_sub_stride_bytes / 16) * 128
+            let sub = ks * (k_sub_stride_bytes / 16) * 128;
+            (sub, a_bytes + sub)
         };
-        let b_off = a_bytes
-            + if uses_tma {
-                tma_atom_subtile_offset(local_n, atom_bytes, k_sub_stride_bytes, ks)
-            } else {
-                ks * (k_sub_stride_bytes / 16) * 128
-            };
         if a_off == 0 {
             body.push("shr.u32 %r_da, %r_sbase, 4;".into());
         } else {
@@ -3693,9 +3726,9 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         body.push("shr.u32 %r_db, %r_db, 4;".into());
         body.push("and.b32 %r_db, %r_db, 0x3FFF;".into());
         body.push("cvt.u64.u32 %rd_da, %r_da;".into());
-        body.push(format!("or.b64 %rd_da, %rd_da, {desc_tile};"));
+        body.push(format!("or.b64 %rd_da, %rd_da, {desc_a};"));
         body.push("cvt.u64.u32 %rd_db, %r_db;".into());
-        body.push(format!("or.b64 %rd_db, %rd_db, {desc_tile};"));
+        body.push(format!("or.b64 %rd_db, %rd_db, {desc_b};"));
         if ks == 0 && has_step_scales {
             body.push("setp.ne.u32 %p_acc, %r_tid, %r_tid;".into());
         } else if ks == 0 {
@@ -4159,7 +4192,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 "%p_w0", "%p_t0", "%p_l0", "%p_leader", "%p_role", "%p_tdone", "%p_kdone",
                 "%p_kempty", "%p_wait_e", "%p_wait_t", "%p_wait", "%p_acc", "%p_last_k", "%p_wrap",
                 "%p_row_base", "%p_row_ok", "%p_m_ok", "%p_col_ok", "%p_store", "%p_sfb_ok",
-                "%p_kb_ok", "%p_v", "%p_r_in", "%p_k_in",
+                "%p_kb_ok", "%p_v", "%p_r_in", "%p_k_in", "%p_mz",
             ],
         ),
         PtxRegDecl::named(PtxType::U16, &["%uh0", "%rh0"]),
@@ -4190,7 +4223,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 "%r_c1", "%r_cvt", "%r_tmp", "%r_kblks", "%r_kblk", "%r_kb_lo", "%r_kb_hi",
                 "%r_sb_acc", "%r_sb_k", "%r_sb_u", "%r_sf_base", "%r_sf_wbit", "%r_sf_r16",
                 "%r_sf_q", "%r_sf_row", "%r_sf_col", "%r_sf_dst", "%r_sf_slot", "%r_sf_ch",
-                "%r_ch", "%r_ch_off",
+                "%r_ch", "%r_ch_off", "%r_bcol_u", "%r_mvalid", "%r_mz", "%r_mza", "%r_mzero",
             ],
         ),
         PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),

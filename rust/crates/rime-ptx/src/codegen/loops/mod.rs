@@ -34,7 +34,7 @@ use crate::codegen::abi::{
     AliasRule, CUDA_MAX_GRID_X, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule, ScalarParamRule,
     dtype_bit,
 };
-use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::certify::{EmitError, certify_kernel_turning};
 use crate::codegen::inst::RedOp;
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind, PtxType,
@@ -754,6 +754,7 @@ fn certified(
     // Programs have many of these, and in a profile each is told by its name.
     let digest = blake3::hash(written.body.join("\n").as_bytes()).to_hex();
     let kind = if emitter == Emitter::Sort { "sort" } else { "loops" };
+    let turns = written.turns;
     let pointer = |name: String| PtxParam { name, kind: PtxParamKind::Scalar(PtxType::U64) };
     let kernel = PtxKernel {
         name: format!("rime_{kind}_{}", &digest[..16]),
@@ -763,7 +764,7 @@ fn certified(
         reg_decls: written.registers,
         body: written.body.into(),
     };
-    certify_kernel(emitter, facts, plan, 0, kernel, abi)
+    certify_kernel_turning(emitter, facts, plan, 0, kernel, abi, turns)
 }
 
 impl Buffer {

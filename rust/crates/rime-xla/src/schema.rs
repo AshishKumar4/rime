@@ -20,6 +20,7 @@ pub const COMPOSITE_MHC_COLLAPSED_NORM: &str = "rime.mhc_collapsed_norm";
 pub const COMPOSITE_MHC_STREAM_MIX: &str = "rime.mhc_stream_mix";
 pub const COMPOSITE_SINKHORN: &str = "rime.sinkhorn";
 pub const COMPOSITE_MIXED_SOURCES: &str = "rime.mixed_sources";
+pub const COMPOSITE_GATED_READ: &str = "rime.gated_read";
 pub const COMPOSITE_BLOCK_QUANTIZE: &str = "rime.block_quantize";
 pub const COMPOSITE_ROUTER: &str = "rime.router";
 pub const COMPOSITE_GATHER_ROW: &str = "rime.gather_row";
@@ -259,6 +260,8 @@ const ROW_NORM_ATTRS: &[AttrSpec] = &[
     opt_u32("weight_period", 1),
     opt_u32("inject_group_size", 1),
     opt_bool("has_stream_cotangent", false),
+    opt_bool("has_total", false),
+    opt_str_none("hook", &[]),
     opt_f64("eps", 1e-6),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
@@ -281,6 +284,7 @@ const ROW_NORM_BWD_ATTRS: &[AttrSpec] = &[
     opt_u32("weight_period", 1),
     opt_u32("inject_group_size", 1),
     opt_bool("has_stream_cotangent", false),
+    opt_str_none("epilogue_hook", &[]),
     opt_str_none("hook", &[]),
     opt_f64("eps", 1e-6),
     opt_bool("accurate", false),
@@ -339,10 +343,26 @@ const MIXED_SOURCES_ATTRS: &[AttrSpec] = &[
     req_str("kind", &["anchored", "mixture"]),
     req_u32("sources"),
     req_bool("scaled"),
+    opt_bool("backward", false),
+    opt_bool("last_partial", false),
+    opt_bool("emit_stream", false),
     opt_bool("has_known", false),
     opt_bool("has_valid", false),
     opt_bool("shifted", false),
     opt_f64("eps", 1e-6),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+    opt_u32("threads_per_block", 0),
+    opt_u32("row_width_hint", 0),
+];
+
+const GATED_READ_ATTRS: &[AttrSpec] = &[
+    req_u32("ways"),
+    req_bool("backward"),
+    opt_u32("run_cols", 0),
+    opt_bool("has_other", false),
+    opt_str_none("hook", &[]),
+    opt_str_none("hook_outs", &[]),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
     opt_u32("threads_per_block", 0),
@@ -777,8 +797,9 @@ const RECURRENCE_CHUNK_BWD_DQ_DH_ATTRS: &[AttrSpec] = &[
 ];
 
 /// The output launch's attributes: the decay, the chunk size and value block a caller asks for, a packed row's chunk
-/// table (`has_chunks`, the launch's last operand) and the state its queries read (`readout`, apart from each group
-/// of `ranks` tokens' writes; `ChunkRecurrenceBwdSpec::readout`).
+/// table (`has_chunks`, the launch's last operand), the state its queries read (`readout`, apart from each group
+/// of `ranks` tokens' writes; `ChunkRecurrenceBwdSpec::readout`) and whether it writes its output in fp32 (`wide`,
+/// `ChunkRecurrenceBwdSpec::wide`), its caller reading it wider than the tokens.
 const RECURRENCE_CHUNK_O_ATTRS: &[AttrSpec] = &[
     req_str("decay", DECAY_NAMES),
     opt_bool("has_state_in", false),
@@ -788,6 +809,7 @@ const RECURRENCE_CHUNK_O_ATTRS: &[AttrSpec] = &[
     opt_bool("has_chunks", false),
     opt_str("readout", "after", READOUT_NAMES),
     opt_u32("ranks", 1),
+    opt_bool("wide", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
 ];
@@ -869,9 +891,17 @@ const DEPTHWISE_CONV1D_BWD_ATTRS: &[AttrSpec] = &[
 ];
 
 const CHANNEL_WALK_ATTRS: &[AttrSpec] = &[opt_u32("span_tokens", 0), opt_bool("uses_pdl", false)];
-/// A selective scan's: the channel walk's, and whether its step is `softplus(dt + bias)` of a `bias` operand.
-const SELECTIVE_SCAN_ATTRS: &[AttrSpec] =
-    &[opt_u32("span_tokens", 0), opt_bool("uses_pdl", false), opt_bool("biased", false)];
+/// A selective scan's: the channel walk's, whether its step is `softplus(dt + bias)` of a `bias` operand, and a
+/// forked call's table of states (`slots_given`, `slots_held`: its given states in the state's place, its forks
+/// table after the starts, its held states the forward's result and the backward's operand after the given ones,
+/// their gradient the backward's last result).
+const SELECTIVE_SCAN_ATTRS: &[AttrSpec] = &[
+    opt_u32("span_tokens", 0),
+    opt_bool("uses_pdl", false),
+    opt_bool("biased", false),
+    opt_u32("slots_given", 0),
+    opt_u32("slots_held", 0),
+];
 
 /// QSA's packing: whether it launches as its grid's dependent.
 const PACKED_BITS_ATTRS: &[AttrSpec] = &[opt_bool("uses_pdl", false)];
@@ -891,6 +921,8 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("branch", "residual != none"),
             opt_slot("inject", "residual == injected"),
             opt_slot("gate", "gate_form != none"),
+            opt_slot("total", "has_total"),
+            opt_slot("hook_sides", "hook != none"),
         ],
         results: &[
             opt_slot("out", "epilogue != stats_only"),
@@ -911,9 +943,11 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             req_slot("stat0"),
             opt_slot("stat1", "kind == layernorm"),
             opt_slot("weight", "has_weight"),
+            opt_slot("bias", "has_bias && epilogue_hook != none"),
             opt_slot("gate", "gate_form != none"),
             opt_slot("d_stream", "has_stream_cotangent"),
             opt_slot("branch", "residual == injected"),
+            opt_slot("epilogue_hook_sides", "epilogue_hook != none"),
             opt_slot("hook_sides", "hook != none"),
         ],
         results: &[
@@ -992,15 +1026,46 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         version: COMPOSITE_VERSION,
         attrs: MIXED_SOURCES_ATTRS,
         operands: &[
-            req_slot("sources"),
+            opt_slot("sources", "!last_partial || sources > 1"),
             req_slot("query"),
             req_slot("starts"),
             opt_slot("bias", "kind == anchored"),
             opt_slot("known", "has_known"),
             opt_slot("valid", "has_valid"),
-            opt_slot("state", "shifted"),
+            opt_slot("state", "shifted || last_partial"),
+            opt_slot("anchor", "last_partial"),
+            opt_slot("d_out", "backward"),
+            opt_slot("d_stream", "backward && emit_stream"),
         ],
-        results: &[req_slot("out")],
+        results: &[
+            opt_slot("out", "!backward"),
+            opt_slot("stream_out", "!backward && emit_stream"),
+            opt_slot("d_sources", "backward && (!last_partial || sources > 1)"),
+            opt_slot("d_query", "backward"),
+            opt_slot("d_starts", "backward"),
+            opt_slot("d_bias", "backward && kind == anchored"),
+            opt_slot("d_known", "backward && has_known"),
+            opt_slot("d_state", "backward && (shifted || last_partial)"),
+            opt_slot("d_anchor", "backward && last_partial"),
+        ],
+    },
+    CompositeSchema {
+        name: COMPOSITE_GATED_READ,
+        family: CompositeFamily::Rows,
+        version: COMPOSITE_VERSION,
+        attrs: GATED_READ_ATTRS,
+        operands: &[
+            req_slot("up"),
+            req_slot("streams"),
+            opt_slot("d_read", "backward"),
+            opt_slot("other", "backward && has_other"),
+            opt_slot("hook_sides", "backward && hook != none"),
+        ],
+        results: &[
+            req_slot("out_or_d_up"),
+            opt_slot("d_streams", "backward && hook == none"),
+            opt_slot("hook_outs", "backward && hook != none"),
+        ],
     },
     CompositeSchema {
         name: COMPOSITE_BLOCK_QUANTIZE,
@@ -1726,8 +1791,14 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             req_slot("state"),
             opt_slot("bias", "biased"),
             opt_slot("starts", "packed documents"),
+            opt_slot("forks", "slots_given > 0"),
         ],
-        results: &[req_slot("y"), req_slot("final"), req_slot("entering")],
+        results: &[
+            req_slot("y"),
+            req_slot("final"),
+            opt_slot("entering", "slots_given == 0"),
+            opt_slot("held", "slots_held > 0"),
+        ],
     },
     CompositeSchema {
         name: COMPOSITE_SELECTIVE_SCAN_BWD,
@@ -1742,8 +1813,10 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             req_slot("C"),
             req_slot("D"),
             req_slot("entering"),
+            opt_slot("held", "slots_held > 0"),
             opt_slot("bias", "biased"),
             opt_slot("starts", "packed documents"),
+            opt_slot("forks", "slots_given > 0"),
             req_slot("dy"),
             req_slot("dfinal"),
         ],
@@ -1756,6 +1829,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             req_slot("dD"),
             req_slot("dstate"),
             opt_slot("dbias", "biased"),
+            opt_slot("dheld", "slots_held > 0"),
         ],
     },
     // --- QSA's selection packed as bits: what a call states is its operands' count ---

@@ -158,8 +158,7 @@ def _setup_container_env() -> dict[str, str]:
             "/opt/ci-venv/bin/python",
             "-c",
             (
-                "import hashlib
-import importlib.util, json, os; from pathlib import Path; "
+                "import importlib.util, json, os; from pathlib import Path; "
                 "import ziglang; "
                 "spec = importlib.util.find_spec('nvidia.cu13'); "
                 "ptxas = next(str(Path(os.path.abspath(loc)) / 'bin' / 'ptxas') "

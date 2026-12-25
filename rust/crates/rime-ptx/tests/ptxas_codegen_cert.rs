@@ -3691,6 +3691,27 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
+        // Heads 256 wide (row 19720): a whole row of `dQ` beside a tile of scores, `dK` and `dV` in columns as many.
+        let qsa_b256 = emit_qsa_attention_bwd_ptx(QsaAttentionSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::QsaBackward,
+                head_dim: 256,
+                value_dim: 256,
+                ..tc_qsa_req
+            },
+        })
+        .unwrap();
+        check_clean_cubin(
+            "attn_t7_tc_qsa_bwd_d256",
+            &qsa_b256,
+            sm,
+            &qsa_b256.module.kernels[0].name,
+            ptxas,
+            &scratch,
+            &mut report,
+        );
     }
     if ptxas_supports_target(version, TargetSm::Sm103a) {
         let mla_dir = rime_ptx::codegen::attention::emit_flash_decode_direct_ptx(FlashDecodeSpec {
@@ -4047,6 +4068,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 slots: ChunkSlots::NONE,
                 gated: false,
                 readout: ChunkReadout::After,
+                wide: false,
                 req: RecurrencePlanRequest { decay, ..cbwd_base },
             })
             .unwrap();
@@ -4070,6 +4092,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             slots: ChunkSlots::NONE,
             gated: false,
             readout: ChunkReadout::After,
+            wide: false,
             req: RecurrencePlanRequest {
                 kind: RecurrenceKernelKind::ChunkBwdWyKey,
                 has_state_out: false,
@@ -4098,6 +4121,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             slots: ChunkSlots::NONE,
             gated: false,
             readout: ChunkReadout::After,
+            wide: false,
             req: RecurrencePlanRequest { kind, has_state_in: states, has_state_out: states, ..cbwd_base },
         };
         use RecurrenceKernelKind::{ChunkBwdDqDh, ChunkBwdWyKey, ChunkIntra, ChunkOutput, ChunkState};
