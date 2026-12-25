@@ -1529,14 +1529,17 @@ mod tests {
             bad.attrs.push((attr.into(), AttrValue::I64(value)));
             assert!(matches!(plan_region(&bad).unwrap(), PlanOutcome::Declined(_)), "{attr} on a direct decode");
         }
+        // fp32 decodes run on the forward where a tile fits (TF32 on `mma.sync`): heads 640 wide in 99 KiB (sm_86) leave
+        // the vector kernels theirs.
         let f32_req = RegionPlanRequest {
+            target: target(8, 6, false, 101_376, 72),
             operands: vec![
-                tensor(Dtype::F32, &[2, 1, 16, 128], false),
-                tensor(Dtype::F32, &[2, 1024, 2, 128], false),
-                tensor(Dtype::F32, &[2, 1024, 2, 128], false),
+                tensor(Dtype::F32, &[2, 1, 16, 640], false),
+                tensor(Dtype::F32, &[2, 1024, 2, 640], false),
+                tensor(Dtype::F32, &[2, 1024, 2, 512], false),
                 tensor(Dtype::S32, &[2], false),
             ],
-            results: vec![tensor(Dtype::F32, &[2, 1, 16, 128], false), tensor(Dtype::F32, &[2, 16, 1], false)],
+            results: vec![tensor(Dtype::F32, &[2, 1, 16, 512], false), tensor(Dtype::F32, &[2, 16, 1], false)],
             ..direct_req
         };
         let PlanOutcome::Accepted(vec_plan) = plan_region(&f32_req).unwrap() else {
