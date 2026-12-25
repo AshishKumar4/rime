@@ -10,13 +10,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use common::{CLUSTERED, SPLIT_K, gemm, image, load, rmsnorm};
+use common::{CLUSTERED, SPLIT_K, dense, gemm, gemm_of, image, load, rmsnorm};
 use cuda_core::{Context, DeviceAllocation, DriverError, RawDeviceBuffer, sys};
 use libloading::Library;
 use rime_facts::TargetSm;
 use rime_ffi::FfiError;
 use rime_graph::PlanError;
-use rime_ptx::codegen::ir::GeneratedKernel;
+use rime_ptx::codegen::gemm::GemmPlanRequest;
+use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::tma::{decode_buffer_contracts, encode_buffer_contracts};
 use rime_runtime::{
@@ -1625,7 +1626,9 @@ fn a_clustered_kernel_launches_in_its_clusters() {
     let mut driver = Driver::take();
     let gpu = Gpu::open(0).unwrap();
     let mut stream = gpu.stream().unwrap();
-    let emitted = gemm(TARGET, CLUSTERED);
+    // The paired tile, asked for: the planner may find another cheaper.
+    let paired = GemmPlanRequest { requested_tile_m: 256, requested_tile_n: 128, requested_tile_k: 64, ..dense(MmaDType::Bf16, CLUSTERED) };
+    let emitted = gemm_of(TARGET, paired);
     let [a, b] = gemm_inputs(&gpu, &mut stream, CLUSTERED);
     let y = gpu
         .zeros(&mut stream, BufferDType::F32, &CLUSTERED[..2])
