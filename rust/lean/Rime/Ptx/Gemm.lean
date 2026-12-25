@@ -3336,9 +3336,9 @@ private theorem blackwell_select_raw_tile_spec
           cases rows_lie
           · simp only [Bool.false_eq_true, ↓reduceIte]; exact hdef_tn
           · simp only [↓reduceIte]
-            split_ifs
-            · simp only [WP.spec_ok]
-            · exact hdef_tn
+            by_cases h256 : eff_n ≥ 256#u32
+            · simp only [h256, ↓reduceIte, WP.spec_ok]
+            · simp only [h256, ↓reduceIte]; exact hdef_tn
         · simp only [↓reduceIte, WP.spec_ok]
     apply WP.spec_bind hetn
     intro eff_tn _
