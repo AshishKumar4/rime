@@ -13706,9 +13706,7 @@ def codegen.gemm.plan.tgmm_operand_lies
       let o ←
         codegen.gemm.plan.gemm_n_minor_swizzle family req.dtype columns
           codegen.ir.SwizzleMode.B128
-      match o with
-      | none => ok false
-      | some _ => ok true
+      ok (core.option.Option.is_some o)
     else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::tgmm_rows_lie]:
