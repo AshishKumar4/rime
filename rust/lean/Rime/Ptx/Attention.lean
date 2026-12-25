@@ -4093,6 +4093,8 @@ private theorem prefill_ring_stages_spec (req : codegen.attention.plan.Attention
   split
   · exact (WP.spec_ok _).mpr trivial
   · step*
+    simp only [lift, bind_ok]
+    exact at_most_spec _ _
 
 /-- A tile found with `stages` stages keeps its rows and keys deepened (`deepen_prefill`): at least one stage, and a legal
 candidate with those it has. -/
