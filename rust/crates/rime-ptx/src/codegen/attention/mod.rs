@@ -7913,6 +7913,8 @@ mod kani_proofs {
             && !spec.uses_cta_group_2
             && !spec.uses_pdl
             && swizzle == SwizzleMode::B128
+            // Its output gradient in its own type: an fp32 one's words and halves pass the shared memory of this tile.
+            && !spec.surface.split_grads
         {
             panic!("valid Blackwell 1-CTA BF16 FlashAttention backward spec must legalize (non-vacuity witness)");
         }
