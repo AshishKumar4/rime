@@ -403,7 +403,7 @@ fn multiplied_as(program: &Program) -> Option<MmaDType> {
         Some(HookDtype::F32) => Some(MmaDType::Tf32),
         Some(HookDtype::F8E4M3) => Some(MmaDType::F8E4M3),
         Some(HookDtype::F8E5M2) => Some(MmaDType::F8E5M2),
-        Some(HookDtype::Pred | HookDtype::U8 | HookDtype::U32) | None => None,
+        Some(HookDtype::F8E8M0 | HookDtype::Pred | HookDtype::U8 | HookDtype::U32) | None => None,
     }
 }
 
@@ -1211,8 +1211,12 @@ fn build_gemm_plan(
                 None => None,
             };
             let dtype = match (req.operands[0].dtype, explicit_input_dtype, scale_mode) {
-                (Dtype::U8, Some(fp4), _) => fp4,
-                (Dtype::U8, None, GemmScaleMode::BlockScaledNvFp4) => MmaDType::NvFp4,
+                (Dtype::U8 | Dtype::F4E2M1Fn, Some(fp4), _) => fp4,
+                (Dtype::U8 | Dtype::F4E2M1Fn, None, GemmScaleMode::BlockScaledNvFp4) => {
+                    MmaDType::NvFp4
+                }
+                (Dtype::F4E2M1Fn, None, GemmScaleMode::BlockScaledMxFp8) => MmaDType::MxFp4,
+                (Dtype::F4E2M1Fn, None, _) => MmaDType::NvFp4,
                 (op_dt, None, _) => match wire_dtype_to_mma_dtype(op_dt) {
                     Some(dt) => dt,
                     None => {
@@ -1223,7 +1227,7 @@ fn build_gemm_plan(
                 },
                 (op_dt, Some(fp4), _) => {
                     return Ok(Err(format!(
-                        "GEMM input_dtype {fp4:?} requires U8 packed operand, got {op_dt:?}"
+                        "GEMM input_dtype {fp4:?} requires F4E2M1Fn or U8 packed operand, got {op_dt:?}"
                     )));
                 }
             };
@@ -3768,5 +3772,79 @@ mod tests {
         assert!(dec_tgmm_nv.input_tiled_scales && dec_tgmm_nv.req.m == 512);
         assert_eq!(dec_tgmm_nv.encode().unwrap(), tgmm_nv_plan.backend_config);
         assert!(tgmm_nv_comp.entry_symbol.contains("_its"));
+
+        // Native F4E2M1Fn inputs + F8E4M3Fn scales (dense NVFP4) and native F8E8M0Fnu scales (MXFP8 + hook).
+        let (nv_native_plan, nv_native_comp) = plan_and_compile(
+            COMPOSITE_STAGE4_GEMM,
+            b300,
+            vec![
+                tensor(Dtype::F4E2M1Fn, &[256, 512], false),
+                tensor(Dtype::F4E2M1Fn, &[256, 512], false),
+                tensor(Dtype::F8E4M3Fn, &[2, 8, 32, 16], false),
+                tensor(Dtype::F8E4M3Fn, &[2, 8, 32, 16], false),
+            ],
+            vec![tensor(Dtype::Bf16, &[256, 256], false)],
+            vec![
+                ("scale_mode".into(), AttrValue::Str("nvfp4".into())),
+                ("tiled_scales".into(), AttrValue::Bool(true)),
+            ],
+            false,
+        );
+        let dec_nv_native = Stage4GemmPlan::decode(&nv_native_plan.backend_config).unwrap();
+        assert_eq!(dec_nv_native.req.k, 512);
+        assert_eq!(nv_native_comp.tma_descriptors[0].element_byte_width, 1);
+        assert_eq!(nv_native_comp.tma_descriptors[0].global_dims[0], 256);
+
+        let (mx_native_plan, _) = plan_and_compile(
+            COMPOSITE_STAGE4_GEMM,
+            b300,
+            vec![
+                tensor(Dtype::F8E4M3Fn, &[256, 256], false),
+                tensor(Dtype::F8E4M3Fn, &[256, 256], false),
+                tensor(Dtype::F8E8M0Fnu, &[2, 2, 32, 16], false),
+                tensor(Dtype::F8E8M0Fnu, &[2, 2, 32, 16], false),
+            ],
+            vec![tensor(Dtype::Bf16, &[256, 256], false)],
+            vec![
+                ("scale_mode".into(), AttrValue::Str("mxfp8".into())),
+                ("tiled_scales".into(), AttrValue::Bool(true)),
+            ],
+            false,
+        );
+        assert_eq!(
+            Stage4GemmPlan::decode(&mx_native_plan.backend_config).unwrap().req.scale_mode,
+            GemmScaleMode::BlockScaledMxFp8
+        );
+
+        let mut e8_hook = rime_ptx::codegen::hooks::Builder::new(1);
+        let code = e8_hook.lane(0).unwrap();
+        let sc = e8_hook
+            .side(
+                HookDtype::F8E8M0,
+                rime_ptx::codegen::hooks::Index {
+                    group: true,
+                    row: rime_ptx::codegen::hooks::Axis::EACH,
+                    col: rime_ptx::codegen::hooks::Axis::Block(32),
+                },
+            )
+            .unwrap();
+        let prod = e8_hook
+            .binary(rime_ptx::codegen::hooks::Binary::Mul, code, sc)
+            .unwrap();
+        e8_hook.output(prod, HookDtype::Bf16).unwrap();
+        let e8_prog = e8_hook.finish().unwrap().canonical();
+        let (_, _) = plan_and_compile(
+            COMPOSITE_GROUPED_GMM,
+            b300,
+            vec![
+                tensor(Dtype::Bf16, &[128, 256], false),
+                tensor(Dtype::F8E4M3Fn, &[4, 256, 256], false),
+                tensor(Dtype::S32, &[5], false),
+                tensor(Dtype::F8E8M0Fnu, &[4, 256, 8], false),
+            ],
+            vec![tensor(Dtype::F32, &[128, 256], false)],
+            vec![("prologue_b".into(), AttrValue::Str(e8_prog))],
+            false,
+        );
     }
 }

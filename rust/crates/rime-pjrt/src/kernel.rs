@@ -132,6 +132,9 @@ const fn dtype(element: Element) -> Option<Dtype> {
         Element::U64 => Dtype::U64,
         Element::Pred => Dtype::Pred,
         Element::U8 => Dtype::U8,
+        Element::S8 => Dtype::S8,
+        Element::F8E8M0FNU => Dtype::F8E8M0Fnu,
+        Element::F4E2M1FN => Dtype::F4E2M1Fn,
         _ => return None,
     })
 }

@@ -243,6 +243,8 @@ def codegen.abi.logical_pack_factor
       | codegen.tma.BufferDType.S64 => ok false
       | codegen.tma.BufferDType.U64 => ok false
       | codegen.tma.BufferDType.F4E2M1Fn => ok false
+      | codegen.tma.BufferDType.S8 => ok false
+      | codegen.tma.BufferDType.F8E8M0Fnu => ok false
     if b
     then ok 2#u64
     else ok 1#u64
@@ -1051,7 +1053,7 @@ def codegen.abi.tensor_map_extents
   else ok none
 
 /-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::BufferDType}::logical_elems_per_storage]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1177:4-1193:5
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1186:4-1205:5
     Visibility: public -/
 def codegen.tma.BufferDType.logical_elems_per_storage
   (self : codegen.tma.BufferDType) (tma : codegen.tma.TmaDataType) :
@@ -1292,9 +1294,45 @@ def codegen.tma.BufferDType.logical_elems_per_storage
     | codegen.tma.TmaDataType.U4x16Align8B => ok (some 1#u64)
     | codegen.tma.TmaDataType.U4x16Align16B => ok (some 1#u64)
     | codegen.tma.TmaDataType.U6x16Align16B => ok none
+  | codegen.tma.BufferDType.S8 =>
+    match tma with
+    | codegen.tma.TmaDataType.Uint8 => ok (some 1#u64)
+    | codegen.tma.TmaDataType.Uint16 => ok none
+    | codegen.tma.TmaDataType.Uint32 => ok none
+    | codegen.tma.TmaDataType.Int32 => ok none
+    | codegen.tma.TmaDataType.Uint64 => ok none
+    | codegen.tma.TmaDataType.Int64 => ok none
+    | codegen.tma.TmaDataType.Float16 => ok none
+    | codegen.tma.TmaDataType.Float32 => ok none
+    | codegen.tma.TmaDataType.Float64 => ok none
+    | codegen.tma.TmaDataType.BFloat16 => ok none
+    | codegen.tma.TmaDataType.Float32Ftz => ok none
+    | codegen.tma.TmaDataType.TFloat32 => ok none
+    | codegen.tma.TmaDataType.TFloat32Ftz => ok none
+    | codegen.tma.TmaDataType.U4x16Align8B => ok none
+    | codegen.tma.TmaDataType.U4x16Align16B => ok none
+    | codegen.tma.TmaDataType.U6x16Align16B => ok none
+  | codegen.tma.BufferDType.F8E8M0Fnu =>
+    match tma with
+    | codegen.tma.TmaDataType.Uint8 => ok (some 1#u64)
+    | codegen.tma.TmaDataType.Uint16 => ok none
+    | codegen.tma.TmaDataType.Uint32 => ok none
+    | codegen.tma.TmaDataType.Int32 => ok none
+    | codegen.tma.TmaDataType.Uint64 => ok none
+    | codegen.tma.TmaDataType.Int64 => ok none
+    | codegen.tma.TmaDataType.Float16 => ok none
+    | codegen.tma.TmaDataType.Float32 => ok none
+    | codegen.tma.TmaDataType.Float64 => ok none
+    | codegen.tma.TmaDataType.BFloat16 => ok none
+    | codegen.tma.TmaDataType.Float32Ftz => ok none
+    | codegen.tma.TmaDataType.TFloat32 => ok none
+    | codegen.tma.TmaDataType.TFloat32Ftz => ok none
+    | codegen.tma.TmaDataType.U4x16Align8B => ok none
+    | codegen.tma.TmaDataType.U4x16Align16B => ok none
+    | codegen.tma.TmaDataType.U6x16Align16B => ok none
 
 /-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::BufferDType}::tma_inner_extent]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1199:4-1211:5
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1211:4-1223:5
     Visibility: public -/
 def codegen.tma.BufferDType.tma_inner_extent
   (self : codegen.tma.BufferDType) (storage_inner : Std.U64)
@@ -1333,6 +1371,8 @@ def codegen.tma.BufferDType.tma_inner_extent
       | codegen.tma.TmaDataType.U4x16Align8B => ok false
       | codegen.tma.TmaDataType.U4x16Align16B => ok false
       | codegen.tma.TmaDataType.U6x16Align16B => ok false
+    | codegen.tma.BufferDType.S8 => ok false
+    | codegen.tma.BufferDType.F8E8M0Fnu => ok false
   if b
   then
     let b1 ← core.num.U64.is_multiple_of storage_inner 2#u64
