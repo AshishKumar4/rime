@@ -395,6 +395,30 @@ fn a_synchronized_stream_has_let_go_of_its_buffers() {
     }
 }
 
+/// Copies to the host's pinned memory go on the stream in its order and wait for nothing: one put on a stream that is
+/// held is there once the stream goes on, as is a copy of one tensor into another of the device's.
+#[test]
+fn copies_to_the_host_go_on_the_stream_and_wait_for_nothing() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let (mut stream, handle) = driver.stream(&gpu);
+    let values: Vec<f32> = (0..16).map(|nth| nth as f32).collect();
+    let tensor = gpu.from_host(&mut stream, BufferDType::F32, &[16], &values).unwrap();
+    let copy = gpu.uninitialized(&mut stream, BufferDType::F32, &[16]).unwrap();
+    let staging = gpu.staging(16).unwrap();
+    driver.hold(handle);
+    tensor.copy_into(&mut stream, &copy).unwrap();
+    staging.copy_from(&mut stream, &copy, 8, 16).unwrap();
+    driver.finish(handle);
+    stream.synchronize().unwrap();
+    // SAFETY: the stream is past the copy.
+    let bytes = unsafe { staging.bytes(16) };
+    let want: Vec<u8> = values[2..6].iter().flat_map(|value| value.to_le_bytes()).collect();
+    assert_eq!(bytes, want);
+    assert!(staging.copy_from(&mut stream, &copy, 60, 8).is_err());
+    driver.assert_no_misuse();
+}
+
 /// `y = a @ b.T` as a step of its own.
 fn product(kernel: &Kernel, a: &Tensor, b: &Tensor, y: &Tensor) -> Step {
     let mut step = Step::new();

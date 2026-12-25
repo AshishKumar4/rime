@@ -237,6 +237,17 @@ impl Gpu {
         Ok(tensor)
     }
 
+    /// A tensor whose bytes are whatever the memory held, for work on `stream` that writes all of them before anything
+    /// reads them.
+    pub fn uninitialized(
+        &self,
+        stream: &mut Stream,
+        dtype: BufferDType,
+        dims: &[u64],
+    ) -> Result<Tensor, RuntimeError> {
+        self.allocate(stream, dtype, dims)
+    }
+
     /// A tensor holding a copy of `data`, which must be exactly its size.
     pub fn from_host<T: NoUninit>(
         &self,
@@ -271,6 +282,20 @@ impl Gpu {
     /// copies reach as they do its own (CUDA's unified addressing).
     pub fn pinned(&self, dtype: BufferDType, dims: &[u64]) -> Result<Tensor, RuntimeError> {
         let (contract, bytes) = contract(dtype, dims)?;
+        let memory = self.pinned_memory(bytes)?;
+        Tensor::new(contract, RawDeviceBuffer::foreign(memory, bytes))
+    }
+
+    /// `bytes` bytes of the host's memory that copies from the device's go to, and the host reads: see [`Staging`].
+    pub fn staging(&self, bytes: usize) -> Result<Staging, RuntimeError> {
+        let (contract, bytes) = contract(BufferDType::U8, &[bytes as u64])?;
+        let memory = self.pinned_memory(bytes)?;
+        let tensor = Tensor::new(contract, RawDeviceBuffer::foreign(memory.clone(), bytes))?;
+        Ok(Staging { tensor, memory })
+    }
+
+    /// `bytes` bytes of zeros of the host's memory, pinned and mapped into the device's addresses.
+    fn pinned_memory(&self, bytes: usize) -> Result<Arc<PinnedMemory>, RuntimeError> {
         self.context.bind_to_thread()?;
         let mut memory = PinnedMemory { host: std::ptr::null_mut(), address: 0, bytes, context: self.context.clone() };
         let flags = sys::CU_MEMHOSTALLOC_PORTABLE | sys::CU_MEMHOSTALLOC_DEVICEMAP;
@@ -281,7 +306,7 @@ impl Gpu {
             std::ptr::write_bytes(memory.host.cast::<u8>(), 0, bytes);
             sys::cuMemHostGetDevicePointer_v2(&mut memory.address, memory.host, 0).result()?;
         }
-        Tensor::new(contract, RawDeviceBuffer::foreign(Arc::new(memory), bytes))
+        Ok(Arc::new(memory))
     }
 
     /// Memory `stream` has yet to allocate. The caller writes it on `stream` before anyone sees it,
@@ -361,6 +386,50 @@ unsafe impl DeviceAllocation for PinnedMemory {
     }
     fn context(&self) -> Arc<Context> {
         self.context.clone()
+    }
+}
+
+/// Pinned memory of the host that a stream copies a device's bytes into ([`copy_from`](Self::copy_from)), for the host
+/// to read once the stream is past the copy ([`bytes`](Self::bytes)), while the stream goes on with other work.
+pub struct Staging {
+    tensor: Tensor,
+    memory: Arc<PinnedMemory>,
+}
+
+impl Staging {
+    pub fn len(&self) -> usize {
+        self.memory.bytes
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Puts a copy of `len` bytes of `from`, from its byte `at` on, into its first bytes on `stream`, without waiting
+    /// for it.
+    pub fn copy_from(&self, stream: &mut Stream, from: &Tensor, at: usize, len: usize) -> Result<(), RuntimeError> {
+        let storage = from.storage();
+        let inside = at.checked_add(len).is_some_and(|end| end <= storage.len_bytes()) && len <= self.len();
+        if !inside {
+            let held = (storage.len_bytes(), self.len());
+            return Err(RuntimeError::Malformed(format!("{len} bytes from byte {at} of {} into {}", held.0, held.1)));
+        }
+        let (host, address) = (self.memory.host, storage.cu_deviceptr() + at as u64);
+        let buffers = [(storage.clone(), false), (self.tensor.storage().clone(), true)];
+        stream.submit(storage.context(), &buffers, (), |raw| {
+            // SAFETY: both hold `len` bytes there, the host's is pinned, and the submission holds them until the
+            // copy is done.
+            unsafe { sys::cuMemcpyDtoHAsync_v2(host, address, len, raw.cu_stream()) }.result()
+        })
+    }
+
+    /// Its first `len` bytes.
+    ///
+    /// # Safety
+    /// No copy into them is still to finish: the stream it was put on is past it.
+    pub unsafe fn bytes(&self, len: usize) -> &[u8] {
+        // SAFETY: the driver gave `self.len()` bytes there, which the caller's promise leaves alone.
+        unsafe { std::slice::from_raw_parts(self.memory.host.cast::<u8>(), len.min(self.len())) }
     }
 }
 
