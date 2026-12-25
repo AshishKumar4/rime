@@ -235,8 +235,13 @@ pub(crate) fn run(compiled: &Compiled, inputs: &Held) -> Held {
 
 /// `program` for a device, and the results of each there and by definition, for arguments that `random` makes.
 fn both(program: &Program, random: &mut Random) -> (Compiled, Held, Held) {
+    both_on(program, random, B200)
+}
+
+/// As [`both`], for `device`.
+fn both_on(program: &Program, random: &mut Random, device: DeviceTarget) -> (Compiled, Held, Held) {
     let options = Options { partitions: program.partitions, ..Options::default() };
-    let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let on = Target { device: Some(device), devices: vec![0], ..Target::default() };
     let device = compile(program.clone(), &options, &on).unwrap_or_else(|why| panic!("{why}\n{program:#?}"));
     let defined = compile(program.clone(), &options, &Target::default()).expect("a program");
     let given = |_| device.inputs.iter().map(|tensor| random.tensor(&device.tensors[*tensor].shape)).collect();
@@ -1479,6 +1484,35 @@ fn a_long_fold_of_few_rows_is_shared_by_all_the_threads_of_the_device() {
     let pieces: usize = first.writes.iter().map(|tensor| compiled.tensors[*tensor].shape.count()).sum();
     let warps = B200.sm_count as usize * 2048 / 32;
     assert!(pieces >= warps, "{pieces} pieces, for {warps} warps");
+    near(&found, &want, &compiled);
+}
+
+/// A norm of each head that the queries' heads and the keys' each scale by is folded in each of the two loops that ask
+/// for its elements of their own: the norms and the heads scaled by them are one launch.
+#[test]
+fn a_norm_of_each_head_is_folded_in_each_loop_that_asks_for_its_heads() {
+    let mut maker = Maker::new(5);
+    let x = maker.param(Element::F32, &[16, 40, 128]);
+    let squares = maker.op(0, Op::Binary(Binary::Multiply), &[x, x], (Element::F32, &[16, 40, 128]));
+    let sums = maker.reduce(0, squares, &[2], Binary::Add, 0);
+    let one = maker.splat(0, Element::F32, &[16, 40], 1);
+    let norms = maker.op(0, Op::Binary(Binary::Add), &[sums, one], (Element::F32, &[16, 40]));
+    let norms = maker.op(0, Op::Unary(Unary::Rsqrt), &[norms], (Element::F32, &[16, 40]));
+    let heads = |maker: &mut Maker, first: u64, count: u64| {
+        let slice = |maker: &mut Maker, of: Value, dims: &[u64]| {
+            let start = [0, first, 0][..dims.len()].to_vec();
+            maker.op(0, Op::Slice { start, stride: vec![1; dims.len()] }, &[of], (Element::F32, dims))
+        };
+        let x = slice(maker, x, &[16, count, 128]);
+        let norms = slice(maker, norms, &[16, count]);
+        let norms = maker.op(0, Op::Broadcast { dims: vec![0, 1] }, &[norms], (Element::F32, &[16, count, 128]));
+        maker.op(0, Op::Binary(Binary::Multiply), &[x, norms], (Element::F32, &[16, count, 128]))
+    };
+    let (queries, keys) = (heads(&mut maker, 0, 32), heads(&mut maker, 32, 8));
+    let program = maker.returns(&[queries, keys]);
+    let (compiled, found, want) = both_on(&program, &mut maker.random, DeviceTarget { sm_count: 148, ..B200 });
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 1);
     near(&found, &want, &compiled);
 }
 

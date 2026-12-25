@@ -1199,9 +1199,9 @@ impl Pass<'_, '_> {
         Reduction { folding, kept, dims: dims.to_vec(), input, inputs: node.results.len() }
     }
 
-    /// Folds `node`, a reduction whose result one step of one part asks for, in that part's own steps, where it asks
-    /// for each element once at most and the fold is short enough not to be split: what the part makes of what the fold
-    /// comes to, it works out after the fold, so that the fold and what is made of it are one launch.
+    /// Folds `node`, a reduction whose result steps of parts ask for, in each of those parts' own steps, where all of
+    /// them ask for each element once at most and the fold is short enough not to be split: what a part makes of what
+    /// the fold comes to, it works out after the fold, so that the fold and what is made of it are one launch.
     ///
     /// Where the place it asks at moves with only the part's first counters, as a row's norm is asked for at each of
     /// its columns, those go round the fold, and each of their steps goes over the others after it: the threads of a
@@ -1210,48 +1210,62 @@ impl Pass<'_, '_> {
         let (Op::Reduce { dims, body }, [result]) = (&node.op, &node.results[..]) else {
             return false;
         };
-        let Some([(group, part, at)]) = self.asked.get(result).map(Vec::as_slice) else {
+        let Some(asked) = self.asked.get(result).cloned() else {
             return false;
         };
-        let (group, part, at) = (*group, *part, at.clone());
-        let open = &self.groups[group].parts[part];
-        if open.fold.is_some() {
+        // Parts that each ask for elements of their own, as the queries' heads and the keys' do of a norm of each head.
+        let parts: BTreeSet<(usize, usize)> = asked.iter().map(|(group, part, _)| (*group, *part)).collect();
+        if self.needed.contains(result) || parts.len() != asked.len() {
             return false;
         }
         let reduction = self.reduction(node, *body, dims);
-        let rows = open.moved_by(&at).last().map_or(0, |dim| dim + 1);
-        let (own, then) = (open.dims[..rows].to_vec(), open.dims[rows..].to_vec());
         let count = reduction.size(dims).iter().product::<u64>();
-        let (steps, after) = (own.iter().product::<u64>(), then.iter().product::<u64>());
         let threads = u64::from(self.fuser.processors) * THREADS;
-        let shared = count > WARP && steps.saturating_mul(WARP) <= threads;
-        let alone = count.saturating_mul(steps).div_ceil(threads);
-        let piece = alone.max(FOLD) * if shared { WARP } else { 1 };
-        let Group { asks, results, updates, .. } = &self.groups[group];
-        let more = node.operands.iter().filter(|value| !asks.contains(value)).count();
-        let few = asks.len() - 1 + more + results.len() <= MOST_BUFFERS;
-        let each_once = steps <= self.shape(*result).count() as u64;
-        // A thread that goes over a row by itself reads and writes it a column at a time, apart from its neighbours',
-        // and what is updated in place is read before any of it is stored, which turns after a fold are not.
-        let later = then.is_empty() || (shared && updates.is_none() && after <= piece);
-        if self.needed.contains(result) || count == 0 || count > piece || !few || !each_once || !later {
+        let mut within = Vec::with_capacity(asked.len());
+        for (group, part, at) in asked {
+            let open = &self.groups[group].parts[part];
+            if open.fold.is_some() {
+                return false;
+            }
+            let rows = open.moved_by(&at).last().map_or(0, |dim| dim + 1);
+            let (own, then) = (open.dims[..rows].to_vec(), open.dims[rows..].to_vec());
+            let (steps, after) = (own.iter().product::<u64>(), then.iter().product::<u64>());
+            let shared = count > WARP && steps.saturating_mul(WARP) <= threads;
+            let alone = count.saturating_mul(steps).div_ceil(threads);
+            let piece = alone.max(FOLD) * if shared { WARP } else { 1 };
+            let Group { asks, results, updates, .. } = &self.groups[group];
+            let more = node.operands.iter().filter(|value| !asks.contains(value)).count();
+            let few = asks.len() - 1 + more + results.len() <= MOST_BUFFERS;
+            // A thread that goes over a row by itself reads and writes it a column at a time, apart from its
+            // neighbours', and what is updated in place is read before any of it is stored, which turns after a fold
+            // are not.
+            let later = then.is_empty() || (shared && updates.is_none() && after <= piece);
+            if count == 0 || count > piece || !few || !later {
+                return false;
+            }
+            within.push(((group, part, at), (rows, own, then), (steps, shared)));
+        }
+        let steps: u64 = within.iter().map(|(_, _, (steps, _))| steps).sum();
+        if steps > self.shape(*result).count() as u64 {
             return false;
         }
         self.asked.remove(result);
-        self.groups[group].asks.remove(result);
         let over = reduction.size(&reduction.dims);
-        if !then.is_empty() {
-            self.later((group, part), rows, over.len());
-        }
         let (inputs, inits) = node.operands.split_at(1);
-        let folded = self.folded(&reduction.folding, inits, (&own, &over), (&[][..], &Index::default()), shared);
-        let open = &mut self.groups[group].parts[part];
-        open.dims = own;
-        open.fold = folded.fold.map(|fold| OpenFold { then, ..fold });
-        open.known.extend(folded.known);
-        open.known.insert((*result, at.clone()), Made::Same((reduction.folding.out[0], Vec::new())));
-        let turn: Vec<Index> = (rows..rows + over.len()).map(Index::dim).collect();
-        self.ask_all((group, part), (inputs, inits), &reduction.folding, reduction.place(&at, &turn));
+        for ((group, part, at), (rows, own, then), (_, shared)) in within {
+            self.groups[group].asks.remove(result);
+            if !then.is_empty() {
+                self.later((group, part), rows, over.len());
+            }
+            let folded = self.folded(&reduction.folding, inits, (&own, &over), (&[][..], &Index::default()), shared);
+            let open = &mut self.groups[group].parts[part];
+            open.dims = own;
+            open.fold = folded.fold.map(|fold| OpenFold { then, ..fold });
+            open.known.extend(folded.known);
+            open.known.insert((*result, at.clone()), Made::Same((reduction.folding.out[0], Vec::new())));
+            let turn: Vec<Index> = (rows..rows + over.len()).map(Index::dim).collect();
+            self.ask_all((group, part), (inputs, inits), &reduction.folding, reduction.place(&at, &turn));
+        }
         true
     }
 
