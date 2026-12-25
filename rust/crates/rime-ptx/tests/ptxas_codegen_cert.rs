@@ -4073,6 +4073,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 gated: false,
                 readout: ChunkReadout::After,
                 wide: false,
+                own: false,
                 req: RecurrencePlanRequest { decay, ..cbwd_base },
             })
             .unwrap();
@@ -4097,6 +4098,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             gated: false,
             readout: ChunkReadout::After,
             wide: false,
+            own: false,
             req: RecurrencePlanRequest {
                 kind: RecurrenceKernelKind::ChunkBwdWyKey,
                 has_state_out: false,
@@ -4126,6 +4128,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             gated: false,
             readout: ChunkReadout::After,
             wide: false,
+            own: false,
             req: RecurrencePlanRequest { kind, has_state_in: states, has_state_out: states, ..cbwd_base },
         };
         use RecurrenceKernelKind::{ChunkBwdDqDh, ChunkBwdWyKey, ChunkIntra, ChunkOutput, ChunkState};
@@ -4148,6 +4151,8 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         // tokens' writes.
         let reading_out = |readout: ChunkReadout, kind| ChunkRecurrenceBwdSpec { readout, ..tabled(kind, false) };
         let (before, apart) = (ChunkReadout::Before, ChunkReadout::Apart { ranks: 2 });
+        // Before the update, each token's own write weighed in the scores' diagonal (RWKV6's bonus).
+        let owned = ChunkRecurrenceBwdSpec { own: true, ..reading_out(before, ChunkOutput) };
         let table_kernels = [
             ("rec_s4_chunk_bwd_dq_dh_table", emit_recurrence_chunk_bwd_dq_dh_ptx(tabled(ChunkBwdDqDh, false))),
             ("rec_s4_chunk_bwd_wy_key_table", emit_recurrence_chunk_bwd_wy_key_ptx(tabled(ChunkBwdWyKey, false))),
@@ -4161,6 +4166,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             ("rec_s4_chunk_bwd_dq_dh_entries",
              emit_recurrence_chunk_bwd_dq_dh_ptx(entered(tabled(ChunkBwdDqDh, false)))),
             ("rec_s4_chunk_fwd_o_before", emit_recurrence_chunk_fwd_o_ptx(reading_out(before, ChunkOutput))),
+            ("rec_s4_chunk_fwd_o_own", emit_recurrence_chunk_fwd_o_ptx(owned)),
             ("rec_s4_chunk_bwd_dq_dh_apart", emit_recurrence_chunk_bwd_dq_dh_ptx(reading_out(apart, ChunkBwdDqDh))),
             ("rec_s4_chunk_bwd_wy_key_before",
              emit_recurrence_chunk_bwd_wy_key_ptx(reading_out(before, ChunkBwdWyKey))),
