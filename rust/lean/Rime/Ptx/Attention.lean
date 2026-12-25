@@ -4031,7 +4031,11 @@ private theorem gradient_widths_spec (makes : codegen.attention.plan.BackwardMak
     codegen.attention.plan.gradient_widths makes hd dv ⦃ _ => True ⦄ := by
   unfold codegen.attention.plan.gradient_widths
   obtain ⟨kg, qg, _⟩ := makes
-  cases kg <;> cases qg <;> exact (WP.spec_ok _).mpr trivial
+  cases kg <;> cases qg
+  · simp only [Bool.false_eq_true, ↓reduceIte, lift, bind_ok, WP.spec_ok]
+  · simp only [Bool.false_eq_true, ↓reduceIte, lift, bind_ok, WP.spec_ok]
+  · simp only [Bool.false_eq_true, ↓reduceIte, lift, bind_ok, WP.spec_ok]
+  · simp only [↓reduceIte, lift, bind_ok, WP.spec_ok]
 
 /-- `forward_row_bits` never panics: its counts saturate. -/
 @[step]
@@ -4039,7 +4043,11 @@ private theorem forward_row_bits_spec (keys_staged : Bool) (staged_bits : Std.U6
     (hd dv bits : Std.U64) :
     codegen.attention.plan.forward_row_bits keys_staged staged_bits values_in_key hd dv bits ⦃ _ => True ⦄ := by
   unfold codegen.attention.plan.forward_row_bits
-  cases keys_staged <;> cases values_in_key <;> exact (WP.spec_ok _).mpr trivial
+  cases keys_staged <;> cases values_in_key
+  · simp only [Bool.false_eq_true, ↓reduceIte, core.num.U64.saturating_mul, lift, bind_ok, WP.spec_ok]
+  · simp only [Bool.false_eq_true, ↓reduceIte, core.num.U64.saturating_mul, lift, bind_ok, WP.spec_ok]
+  · simp only [Bool.false_eq_true, ↓reduceIte, core.num.U64.saturating_mul, lift, bind_ok, WP.spec_ok]
+  · simp only [↓reduceIte, lift, bind_ok, WP.spec_ok]
 
 /-- `forward_held_steps` never panics. -/
 @[step]
