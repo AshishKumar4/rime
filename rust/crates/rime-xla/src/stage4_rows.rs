@@ -19,20 +19,22 @@ use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::rows::{
     BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, CollapsedHookOut, CollapsedHooks,
-    GateActivation, GateForm, GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec,
-    MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec, PlannedRowKernel, PrefixScanOp,
-    ResidualMode, RouterSpec, RowChainOp, RowChainReduce, RowChainSpec, RowNormEpilogue,
-    RowNormKind, RowNormSpec, RowSpecError, SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec,
-    TopKMaskSpec, emit_block_quantize_ptx_with_facts, emit_chunked_prefix_scan_ptx_with_facts,
+    GateActivation, GateForm, GatedReadSpec, GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec,
+    MhcStreamMixSpec, MixedSourcesKind, MixedSourcesOptions, MixedSourcesSpec, PlannedRowKernel,
+    PrefixScanOp, ResidualMode, RouterSpec, RowChainOp, RowChainReduce, RowChainSpec,
+    RowNormEpilogue, RowNormKind, RowNormOperands, RowNormPriceOpts, RowNormSpec, RowSpecError,
+    SinkhornSpec,
+    StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec, emit_block_quantize_ptx_with_facts,
+    emit_chunked_prefix_scan_ptx_with_facts, emit_gated_read_ptx_with_facts,
     emit_gather_row_ptx_with_facts, emit_mhc_collapsed_norm_ptx_hooked,
-    emit_mhc_stream_mix_ptx_with_facts, emit_mixed_sources_ptx_with_facts,
-    emit_router_ptx_with_facts, emit_row_chain_ptx_with_facts, emit_row_norm_bwd_ptx_hooked,
-    emit_row_norm_fwd_ptx_with_facts, emit_sinkhorn_ptx_with_facts, emit_swiglu_ptx_with_facts,
+    emit_mhc_stream_mix_ptx_with_facts, emit_mixed_sources_ptx_with_options,
+    emit_router_ptx_with_facts, emit_row_chain_ptx_with_facts, emit_row_norm_bwd_ptx_with_operands,
+    emit_row_norm_fwd_ptx_with_operands, emit_sinkhorn_ptx_with_facts, emit_swiglu_ptx_with_facts,
     emit_top_k_mask_ptx_with_facts, plan_block_quantize_with_facts,
-    plan_chunked_prefix_scan_with_facts, plan_gather_row_with_facts,
+    plan_chunked_prefix_scan_with_facts, plan_gated_read_with_facts, plan_gather_row_with_facts,
     plan_mhc_collapsed_norm_hooked, plan_mhc_stream_mix_with_facts,
-    plan_mixed_sources_with_facts, plan_router_with_facts, plan_row_chain_with_facts,
-    plan_row_norm_bwd_hooked, plan_row_norm_fwd_with_facts, plan_sinkhorn_with_facts,
+    plan_mixed_sources_with_options, plan_router_with_facts, plan_row_chain_with_facts,
+    plan_row_norm_bwd_with_operands, plan_row_norm_fwd_with_operands, plan_sinkhorn_with_facts,
     plan_swiglu_with_facts, plan_top_k_mask_with_facts, validate_row_chain_ops,
     validate_row_chain_spec,
 };
@@ -51,10 +53,10 @@ use crate::{RIME_XLA_ABI_VERSION, XlaError};
 pub const MAGIC_STAGE4_ROWS_PLAN: &[u8; 4] = b"RXS4";
 
 pub use crate::schema::{
-    COMPOSITE_BLOCK_QUANTIZE, COMPOSITE_CHUNKED_PREFIX_SCAN, COMPOSITE_GATHER_ROW,
-    COMPOSITE_MHC_COLLAPSED_NORM, COMPOSITE_MHC_STREAM_MIX, COMPOSITE_MIXED_SOURCES,
-    COMPOSITE_ROUTER, COMPOSITE_ROW_CHAIN, COMPOSITE_ROW_NORM_BWD, COMPOSITE_ROW_NORM_FWD,
-    COMPOSITE_SINKHORN, COMPOSITE_SWIGLU, COMPOSITE_TOP_K_MASK,
+    COMPOSITE_BLOCK_QUANTIZE, COMPOSITE_CHUNKED_PREFIX_SCAN, COMPOSITE_GATED_READ,
+    COMPOSITE_GATHER_ROW, COMPOSITE_MHC_COLLAPSED_NORM, COMPOSITE_MHC_STREAM_MIX,
+    COMPOSITE_MIXED_SOURCES, COMPOSITE_ROUTER, COMPOSITE_ROW_CHAIN, COMPOSITE_ROW_NORM_BWD,
+    COMPOSITE_ROW_NORM_FWD, COMPOSITE_SINKHORN, COMPOSITE_SWIGLU, COMPOSITE_TOP_K_MASK,
 };
 
 /// Returns whether `composite_name` belongs to the Stage 4 `rows` XLA composite family.
@@ -269,68 +271,6 @@ fn collapsed_hook_out_tag(out: CollapsedHookOut) -> u8 {
     }
 }
 
-fn build_collapsed_hook_outs(
-    tags: &[u8],
-    program: &Program,
-    streams: u32,
-) -> Result<Vec<CollapsedHookOut>, String> {
-    if tags.is_empty() || streams == 0 {
-        return Err("mhc_collapsed_norm hook_outs must be non-empty with streams > 0".into());
-    }
-    let mut outs = Vec::with_capacity(tags.len());
-    let mut offset = 0usize;
-    let s_usize = streams as usize;
-    for &tag in tags {
-        let count = match tag {
-            0 => 1,
-            1 | 2 => s_usize,
-            other => return Err(format!("unknown CollapsedHookOut tag {other}")),
-        };
-        let Some(slice) = program.outputs().get(offset..offset + count) else {
-            return Err("mhc_collapsed_norm hook_outs exceeds program outputs".into());
-        };
-        let dt = slice[0].dtype;
-        if slice.iter().any(|o| o.dtype != dt) {
-            return Err(
-                "mhc_collapsed_norm parted/rowsums hook outputs must share one dtype".into(),
-            );
-        }
-        outs.push(match tag {
-            0 => CollapsedHookOut::Row(dt),
-            1 => CollapsedHookOut::Parted(dt),
-            2 => CollapsedHookOut::RowSums(dt),
-            _ => unreachable!(),
-        });
-        offset += count;
-    }
-    if offset != program.outputs().len() {
-        return Err("mhc_collapsed_norm hook_outs does not cover all program outputs".into());
-    }
-    Ok(outs)
-}
-
-fn parse_collapsed_hook_outs_attr(
-    spec_str: &str,
-    program: &Program,
-    streams: u32,
-) -> Result<Vec<CollapsedHookOut>, String> {
-    let mut tags = Vec::new();
-    for raw in spec_str.split(',') {
-        let tok = raw.trim();
-        if tok.is_empty() {
-            return Err("empty entry in mhc_collapsed_norm hook_outs".into());
-        }
-        let tag = match tok {
-            "row" => 0,
-            "parted" => 1,
-            "rowsums" => 2,
-            other => return Err(format!("unsupported mhc_collapsed_norm hook_out {other:?}")),
-        };
-        tags.push(tag);
-    }
-    build_collapsed_hook_outs(&tags, program, streams)
-}
-
 /// Canonical serialized Stage 4 `rows` kernel plan carried inside `backend_config` (`"RXS4"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stage4RowsPlan {
@@ -338,6 +278,12 @@ pub enum Stage4RowsPlan {
         spec: RowNormSpec,
         backward: bool,
         eps_bits: u32,
+        out_dtype: Option<ReductionIoDType>,
+        weight_dtype: Option<ReductionIoDType>,
+        gate_dtype: Option<ReductionIoDType>,
+        branch_dtype: Option<ReductionIoDType>,
+        has_total: bool,
+        epilogue_hook: Option<Program>,
         cotangent: Option<Program>,
     },
     Swiglu {
@@ -358,7 +304,12 @@ pub enum Stage4RowsPlan {
     },
     MixedSources {
         spec: MixedSourcesSpec,
+        opts: MixedSourcesOptions,
         eps_bits: u32,
+    },
+    GatedRead {
+        spec: GatedReadSpec,
+        cotangent: Option<(Program, Vec<CollapsedHookOut>)>,
     },
     BlockQuantize {
         spec: BlockQuantizeSpec,
@@ -393,6 +344,7 @@ impl Stage4RowsPlan {
             Self::MhcStreamMix { .. } => COMPOSITE_MHC_STREAM_MIX,
             Self::Sinkhorn { .. } => COMPOSITE_SINKHORN,
             Self::MixedSources { .. } => COMPOSITE_MIXED_SOURCES,
+            Self::GatedRead { .. } => COMPOSITE_GATED_READ,
             Self::BlockQuantize { .. } => COMPOSITE_BLOCK_QUANTIZE,
             Self::Router { .. } => COMPOSITE_ROUTER,
             Self::GatherRow { .. } => COMPOSITE_GATHER_ROW,
@@ -410,6 +362,7 @@ impl Stage4RowsPlan {
             Self::MhcStreamMix { spec } => spec.target_sm,
             Self::Sinkhorn { spec, .. } => spec.target_sm,
             Self::MixedSources { spec, .. } => spec.target_sm,
+            Self::GatedRead { spec, .. } => spec.target_sm,
             Self::BlockQuantize { spec, .. } => spec.target_sm,
             Self::Router { spec } => spec.target_sm,
             Self::GatherRow { spec } => spec.target_sm,
@@ -427,6 +380,7 @@ impl Stage4RowsPlan {
             Self::MhcStreamMix { spec } => spec.uses_pdl,
             Self::Sinkhorn { spec, .. } => spec.uses_pdl,
             Self::MixedSources { spec, .. } => spec.uses_pdl,
+            Self::GatedRead { spec, .. } => spec.uses_pdl,
             Self::BlockQuantize { spec, .. } => spec.uses_pdl,
             Self::Router { spec } => spec.uses_pdl,
             Self::GatherRow { spec } => spec.uses_pdl,
@@ -478,7 +432,16 @@ impl Stage4RowsPlan {
         let op1 = operands.get(1);
         let Some((price_spec, rows, cols)) = (|| -> Option<(RowPriceSpec, u32, u32)> {
             match self {
-                Self::RowNorm { spec, backward, .. } if spec.threads_per_block == 0 => {
+                Self::RowNorm {
+                    spec,
+                    backward,
+                    out_dtype,
+                    weight_dtype,
+                    gate_dtype,
+                    branch_dtype,
+                    has_total,
+                    ..
+                } if spec.threads_per_block == 0 => {
                     let fixed_ctas = if *backward && (spec.has_weight || spec.has_bias) {
                         let partial_idx = 1
                             + usize::from(spec.gate_form.is_gated())
@@ -488,7 +451,18 @@ impl Stage4RowsPlan {
                         None
                     };
                     Some((
-                        RowPriceSpec::RowNorm { spec: *spec, backward: *backward, fixed_ctas },
+                        RowPriceSpec::RowNorm {
+                            spec: *spec,
+                            backward: *backward,
+                            fixed_ctas,
+                            opts: RowNormPriceOpts {
+                                out_dtype: *out_dtype,
+                                weight_dtype: *weight_dtype,
+                                gate_dtype: *gate_dtype,
+                                branch_dtype: *branch_dtype,
+                                has_total: *has_total,
+                            },
+                        },
                         dim_u32(op0, 0)?,
                         dim_u32(op0, 1)?,
                     ))
@@ -521,10 +495,18 @@ impl Stage4RowsPlan {
                     dim_u32(op0, 0)?,
                     spec.dim.saturating_mul(spec.dim),
                 )),
-                Self::MixedSources { spec, .. } if spec.threads_per_block == 0 => Some((
-                    RowPriceSpec::MixedSources(*spec),
+                Self::MixedSources { spec, opts, .. } if spec.threads_per_block == 0 => {
+                    let div = spec.sources.saturating_sub(u32::from(opts.last_partial)).max(1);
+                    Some((
+                        RowPriceSpec::MixedSources(*spec, *opts),
+                        dim_u32(op0, 0)?,
+                        div_u32(op0, 1, div)?,
+                    ))
+                }
+                Self::GatedRead { spec, .. } if spec.threads_per_block == 0 => Some((
+                    RowPriceSpec::GatedRead(*spec),
                     dim_u32(op0, 0)?,
-                    div_u32(op0, 1, spec.sources)?,
+                    div_u32(op0, 1, spec.ways)?,
                 )),
                 Self::BlockQuantize { spec, .. } if spec.threads_per_block == 0 => {
                     let (rows, raw_cols) = if spec.batched {
@@ -571,6 +553,7 @@ impl Stage4RowsPlan {
             Self::MhcStreamMix { spec } => spec.threads_per_block = threads,
             Self::Sinkhorn { spec, .. } => spec.threads_per_block = threads,
             Self::MixedSources { spec, .. } => spec.threads_per_block = threads,
+            Self::GatedRead { spec, .. } => spec.threads_per_block = threads,
             Self::BlockQuantize { spec, .. } => spec.threads_per_block = threads,
             Self::Router { spec } => spec.threads_per_block = threads,
             Self::GatherRow { spec } => spec.threads_per_block = threads,
@@ -588,14 +571,49 @@ impl Stage4RowsPlan {
             Self::RowNorm {
                 spec,
                 backward: false,
+                out_dtype,
+                weight_dtype,
+                gate_dtype,
+                branch_dtype,
+                has_total,
+                epilogue_hook,
                 ..
-            } => plan_row_norm_fwd_with_facts(*spec, facts),
+            } => plan_row_norm_fwd_with_operands(
+                *spec,
+                RowNormOperands {
+                    out_dtype: *out_dtype,
+                    weight_dtype: *weight_dtype,
+                    gate_dtype: *gate_dtype,
+                    branch_dtype: *branch_dtype,
+                    has_total: *has_total,
+                    epilogue_hook: epilogue_hook.as_ref(),
+                    cotangent_hook: None,
+                },
+                facts,
+            ),
             Self::RowNorm {
                 spec,
                 backward: true,
+                out_dtype,
+                weight_dtype,
+                gate_dtype,
+                branch_dtype,
+                epilogue_hook,
                 cotangent,
                 ..
-            } => plan_row_norm_bwd_hooked(*spec, cotangent.as_ref(), facts),
+            } => plan_row_norm_bwd_with_operands(
+                *spec,
+                RowNormOperands {
+                    out_dtype: *out_dtype,
+                    weight_dtype: *weight_dtype,
+                    gate_dtype: *gate_dtype,
+                    branch_dtype: *branch_dtype,
+                    has_total: false,
+                    epilogue_hook: epilogue_hook.as_ref(),
+                    cotangent_hook: cotangent.as_ref(),
+                },
+                facts,
+            ),
             Self::Swiglu { spec } => plan_swiglu_with_facts(*spec, facts),
             Self::MhcCollapsedNorm {
                 spec,
@@ -612,7 +630,14 @@ impl Stage4RowsPlan {
             ),
             Self::MhcStreamMix { spec } => plan_mhc_stream_mix_with_facts(*spec, facts),
             Self::Sinkhorn { spec, .. } => plan_sinkhorn_with_facts(*spec, facts),
-            Self::MixedSources { spec, .. } => plan_mixed_sources_with_facts(*spec, facts),
+            Self::MixedSources { spec, opts, .. } => {
+                plan_mixed_sources_with_options(*spec, *opts, facts)
+            }
+            Self::GatedRead { spec, cotangent } => plan_gated_read_with_facts(
+                *spec,
+                cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
+                facts,
+            ),
             Self::BlockQuantize { spec, .. } => plan_block_quantize_with_facts(*spec, facts),
             Self::Router { spec } => plan_router_with_facts(*spec, facts),
             Self::GatherRow { spec } => plan_gather_row_with_facts(*spec, facts),
@@ -634,14 +659,49 @@ impl Stage4RowsPlan {
             Self::RowNorm {
                 spec,
                 backward: false,
+                out_dtype,
+                weight_dtype,
+                gate_dtype,
+                branch_dtype,
+                has_total,
+                epilogue_hook,
                 ..
-            } => emit_row_norm_fwd_ptx_with_facts(*spec, facts),
+            } => emit_row_norm_fwd_ptx_with_operands(
+                *spec,
+                RowNormOperands {
+                    out_dtype: *out_dtype,
+                    weight_dtype: *weight_dtype,
+                    gate_dtype: *gate_dtype,
+                    branch_dtype: *branch_dtype,
+                    has_total: *has_total,
+                    epilogue_hook: epilogue_hook.as_ref(),
+                    cotangent_hook: None,
+                },
+                facts,
+            ),
             Self::RowNorm {
                 spec,
                 backward: true,
+                out_dtype,
+                weight_dtype,
+                gate_dtype,
+                branch_dtype,
+                epilogue_hook,
                 cotangent,
                 ..
-            } => emit_row_norm_bwd_ptx_hooked(*spec, cotangent.as_ref(), facts),
+            } => emit_row_norm_bwd_ptx_with_operands(
+                *spec,
+                RowNormOperands {
+                    out_dtype: *out_dtype,
+                    weight_dtype: *weight_dtype,
+                    gate_dtype: *gate_dtype,
+                    branch_dtype: *branch_dtype,
+                    has_total: false,
+                    epilogue_hook: epilogue_hook.as_ref(),
+                    cotangent_hook: cotangent.as_ref(),
+                },
+                facts,
+            ),
             Self::Swiglu { spec } => emit_swiglu_ptx_with_facts(*spec, facts),
             Self::MhcCollapsedNorm {
                 spec,
@@ -658,7 +718,14 @@ impl Stage4RowsPlan {
             ),
             Self::MhcStreamMix { spec } => emit_mhc_stream_mix_ptx_with_facts(*spec, facts),
             Self::Sinkhorn { spec, .. } => emit_sinkhorn_ptx_with_facts(*spec, facts),
-            Self::MixedSources { spec, .. } => emit_mixed_sources_ptx_with_facts(*spec, facts),
+            Self::MixedSources { spec, opts, .. } => {
+                emit_mixed_sources_ptx_with_options(*spec, *opts, facts)
+            }
+            Self::GatedRead { spec, cotangent } => emit_gated_read_ptx_with_facts(
+                *spec,
+                cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
+                facts,
+            ),
             Self::BlockQuantize { spec, .. } => emit_block_quantize_ptx_with_facts(*spec, facts),
             Self::Router { spec } => emit_router_ptx_with_facts(*spec, facts),
             Self::GatherRow { spec } => emit_gather_row_ptx_with_facts(*spec, facts),
@@ -679,14 +746,23 @@ impl Stage4RowsPlan {
             Self::RowNorm {
                 backward,
                 eps_bits,
+                has_total,
                 cotangent,
                 ..
             } => {
                 if !f32::from_bits(*eps_bits).is_finite() {
                     return Err("rows plan eps must be finite f32".into());
                 }
+                if *has_total && *backward {
+                    return Err("RowNorm has_total is valid on forward only".into());
+                }
                 if cotangent.is_some() && !*backward {
                     return Err("RowNorm cotangent hook is valid on backward only".into());
+                }
+            }
+            Self::GatedRead { spec, cotangent } => {
+                if cotangent.is_some() && !spec.backward {
+                    return Err("GatedRead cotangent hook is valid on backward only".into());
                 }
             }
             Self::MhcCollapsedNorm {
@@ -791,6 +867,12 @@ impl Stage4RowsPlan {
                 spec,
                 backward,
                 eps_bits,
+                out_dtype,
+                weight_dtype,
+                gate_dtype,
+                branch_dtype,
+                has_total,
+                epilogue_hook,
                 cotangent,
             } => {
                 out.push(1);
@@ -821,6 +903,10 @@ impl Stage4RowsPlan {
                     RowNormEpilogue::RowQuantizeFp8E4M3 => 1,
                     RowNormEpilogue::StatsOnly => 2,
                 });
+                let has_mixed = out_dtype.is_some()
+                    || weight_dtype.is_some()
+                    || gate_dtype.is_some()
+                    || branch_dtype.is_some();
                 let flags: u16 = (u16::from(spec.has_weight))
                     | (u16::from(spec.has_bias) << 1)
                     | (u16::from(spec.weight_offset) << 2)
@@ -830,7 +916,10 @@ impl Stage4RowsPlan {
                     | (u16::from(spec.has_stream_cotangent) << 6)
                     | (u16::from(spec.accurate) << 7)
                     | (u16::from(spec.uses_pdl) << 8)
-                    | (u16::from(cotangent.is_some()) << 9);
+                    | (u16::from(cotangent.is_some()) << 9)
+                    | (u16::from(*has_total) << 10)
+                    | (u16::from(epilogue_hook.is_some()) << 11)
+                    | (u16::from(has_mixed) << 12);
                 out.extend_from_slice(&flags.to_le_bytes());
                 push_u32(&mut out, spec.weight_period);
                 push_u32(&mut out, spec.inject_group_size);
@@ -839,6 +928,19 @@ impl Stage4RowsPlan {
                 push_u32(&mut out, *eps_bits);
                 if let Some(prog) = cotangent {
                     encode_hook_program(&mut out, prog)?;
+                }
+                if let Some(ep) = epilogue_hook {
+                    encode_hook_program(&mut out, ep)?;
+                }
+                if has_mixed {
+                    let opt_dt = |dt: Option<ReductionIoDType>| match dt {
+                        None => 0u8,
+                        Some(d) => io_dtype_to_u8(d) + 1,
+                    };
+                    out.push(opt_dt(*out_dtype));
+                    out.push(opt_dt(*weight_dtype));
+                    out.push(opt_dt(*gate_dtype));
+                    out.push(opt_dt(*branch_dtype));
                 }
             }
             Self::Swiglu { spec } => {
@@ -932,24 +1034,57 @@ impl Stage4RowsPlan {
                 push_u32(&mut out, spec.threads_per_block);
                 push_u32(&mut out, *eps_bits);
             }
-            Self::MixedSources { spec, eps_bits } => {
+            Self::MixedSources { spec, opts, eps_bits } => {
                 out.push(6);
                 out.push(io_dtype_to_u8(spec.io_dtype));
                 out.push(match spec.kind {
                     MixedSourcesKind::Anchored => 0,
                     MixedSourcesKind::Mixture => 1,
                 });
+                let opts_byte = u8::from(opts.backward)
+                    | (u8::from(opts.last_partial) << 1)
+                    | (u8::from(opts.emit_stream) << 2);
                 let flags: u8 = u8::from(spec.scaled)
                     | (u8::from(spec.has_known) << 1)
                     | (u8::from(spec.has_valid) << 2)
                     | (u8::from(spec.shifted) << 3)
                     | (u8::from(spec.accurate) << 4)
-                    | (u8::from(spec.uses_pdl) << 5);
+                    | (u8::from(spec.uses_pdl) << 5)
+                    | (u8::from(opts_byte != 0) << 6);
                 out.push(flags);
                 push_u32(&mut out, spec.sources);
                 push_u32(&mut out, spec.threads_per_block);
                 push_u32(&mut out, spec.row_width_hint);
                 push_u32(&mut out, *eps_bits);
+                if opts_byte != 0 {
+                    out.push(opts_byte);
+                }
+            }
+            Self::GatedRead { spec, cotangent } => {
+                out.push(13);
+                out.push(io_dtype_to_u8(spec.io_dtype));
+                out.push(io_dtype_to_u8(spec.up_dtype));
+                out.push(io_dtype_to_u8(spec.out_dtype));
+                let flags: u8 = u8::from(spec.backward)
+                    | (u8::from(spec.has_other) << 1)
+                    | (u8::from(spec.accurate) << 2)
+                    | (u8::from(spec.uses_pdl) << 3)
+                    | (u8::from(cotangent.is_some()) << 4);
+                out.push(flags);
+                push_u32(&mut out, spec.ways);
+                push_u32(&mut out, spec.run_cols);
+                push_u32(&mut out, spec.threads_per_block);
+                push_u32(&mut out, spec.row_width_hint);
+                if let Some((prog, outs)) = cotangent {
+                    encode_hook_program(&mut out, prog)?;
+                    let n_outs = u8::try_from(outs.len()).map_err(|_| {
+                        XlaError::Wire("gated_read hook_outs count exceeds u8".into())
+                    })?;
+                    out.push(n_outs);
+                    for o in outs {
+                        out.push(collapsed_hook_out_tag(*o));
+                    }
+                }
             }
             Self::Router { spec } => {
                 out.push(7);
@@ -1135,7 +1270,7 @@ impl Stage4RowsPlan {
                     v => return Err(XlaError::Wire(format!("unknown RowNormEpilogue {v}"))),
                 };
                 let flags = cur.read_u16()?;
-                if (flags >> 10) != 0 {
+                if (flags >> 13) != 0 {
                     return Err(XlaError::Wire(format!("unknown RowNorm flags {flags:#x}")));
                 }
                 let weight_period = cur.read_u32()?;
@@ -1153,6 +1288,29 @@ impl Stage4RowsPlan {
                 } else {
                     None
                 };
+                let has_total = (flags & (1 << 10)) != 0;
+                let epilogue_hook = if (flags & (1 << 11)) != 0 {
+                    Some(decode_hook_program(&mut cur)?)
+                } else {
+                    None
+                };
+                let (out_dtype, weight_dtype, gate_dtype, branch_dtype) =
+                    if (flags & (1 << 12)) != 0 {
+                        let read_opt = |c: &mut PlanCursor<'_>| -> Result<Option<ReductionIoDType>, XlaError> {
+                            match c.read_u8()? {
+                                0 => Ok(None),
+                                v => Ok(Some(io_dtype_from_u8(v - 1)?)),
+                            }
+                        };
+                        (
+                            read_opt(&mut cur)?,
+                            read_opt(&mut cur)?,
+                            read_opt(&mut cur)?,
+                            read_opt(&mut cur)?,
+                        )
+                    } else {
+                        (None, None, None, None)
+                    };
                 Self::RowNorm {
                     spec: RowNormSpec {
                         target_sm,
@@ -1178,6 +1336,12 @@ impl Stage4RowsPlan {
                     },
                     backward,
                     eps_bits,
+                    out_dtype,
+                    weight_dtype,
+                    gate_dtype,
+                    branch_dtype,
+                    has_total,
+                    epilogue_hook,
                     cotangent,
                 }
             }
@@ -1257,7 +1421,7 @@ impl Stage4RowsPlan {
                         for _ in 0..n_outs {
                             tags.push(cur.read_u8()?);
                         }
-                        let outs = build_collapsed_hook_outs(&tags, &prog, streams)
+                        let outs = CollapsedHookOut::from_tags(&tags, &prog, streams)
                             .map_err(XlaError::Wire)?;
                         Some((prog, outs))
                     } else {
@@ -1359,13 +1523,26 @@ impl Stage4RowsPlan {
                     v => return Err(XlaError::Wire(format!("unknown MixedSourcesKind {v}"))),
                 };
                 let flags = cur.read_u8()?;
-                if (flags >> 6) != 0 {
+                if (flags >> 7) != 0 {
                     return Err(XlaError::Wire(format!("unknown MixedSources flags {flags:#x}")));
                 }
                 let sources = cur.read_u32()?;
                 let threads_per_block = cur.read_u32()?;
                 let row_width_hint = cur.read_u32()?;
                 let eps_bits = cur.read_u32()?;
+                let opts = if (flags & (1 << 6)) != 0 {
+                    let ob = cur.read_u8()?;
+                    if ob == 0 || (ob >> 3) != 0 {
+                        return Err(XlaError::Wire(format!("invalid MixedSources opts {ob:#x}")));
+                    }
+                    MixedSourcesOptions {
+                        backward: (ob & 1) != 0,
+                        last_partial: (ob & (1 << 1)) != 0,
+                        emit_stream: (ob & (1 << 2)) != 0,
+                    }
+                } else {
+                    MixedSourcesOptions::default()
+                };
                 Self::MixedSources {
                     spec: MixedSourcesSpec {
                         target_sm,
@@ -1381,6 +1558,7 @@ impl Stage4RowsPlan {
                         threads_per_block,
                         row_width_hint,
                     },
+                    opts,
                     eps_bits,
                 }
             }
@@ -1668,6 +1846,55 @@ impl Stage4RowsPlan {
                     post_ops,
                 }
             }
+            13 => {
+                let io_dtype = io_dtype_from_u8(cur.read_u8()?)?;
+                let up_dtype = io_dtype_from_u8(cur.read_u8()?)?;
+                let out_dtype = io_dtype_from_u8(cur.read_u8()?)?;
+                let flags = cur.read_u8()?;
+                if (flags >> 5) != 0 {
+                    return Err(XlaError::Wire(format!("unknown GatedRead flags {flags:#x}")));
+                }
+                let ways = cur.read_u32()?;
+                let run_cols = cur.read_u32()?;
+                let threads_per_block = cur.read_u32()?;
+                let row_width_hint = cur.read_u32()?;
+                let backward = (flags & 1) != 0;
+                let cotangent = if (flags & (1 << 4)) != 0 {
+                    if !backward {
+                        return Err(XlaError::Wire(
+                            "GatedRead cotangent hook flag set on forward plan".into(),
+                        ));
+                    }
+                    let prog = decode_hook_program(&mut cur)?;
+                    let n_outs = cur.read_u8()? as usize;
+                    let mut tags = Vec::with_capacity(n_outs);
+                    for _ in 0..n_outs {
+                        tags.push(cur.read_u8()?);
+                    }
+                    let outs = CollapsedHookOut::from_tags(&tags, &prog, ways)
+                        .map_err(XlaError::Wire)?;
+                    Some((prog, outs))
+                } else {
+                    None
+                };
+                Self::GatedRead {
+                    spec: GatedReadSpec {
+                        target_sm,
+                        io_dtype,
+                        up_dtype,
+                        out_dtype,
+                        ways,
+                        run_cols,
+                        backward,
+                        has_other: (flags & (1 << 1)) != 0,
+                        accurate: (flags & (1 << 2)) != 0,
+                        uses_pdl: (flags & (1 << 3)) != 0,
+                        threads_per_block,
+                        row_width_hint,
+                    },
+                    cotangent,
+                }
+            }
             v => return Err(XlaError::Wire(format!("unknown Stage4RowsPlan tag {v}"))),
         };
         cur.finish()?;
@@ -1760,6 +1987,32 @@ fn build_rows_plan(
                 row_width_hint: hint,
             };
             let eps = attrs.take_f32("eps", 1e-6)?;
+            let has_total = if backward {
+                false
+            } else {
+                attrs.take_bool("has_total", false)?
+            };
+            let epilogue_hook = if backward {
+                match attrs.take_str("epilogue_hook")? {
+                    None => None,
+                    Some(text) => match Program::parse(text) {
+                        Ok(prog) => Some(prog),
+                        Err(err) => {
+                            return Ok(Err(format!("invalid row_norm_bwd epilogue_hook: {err}")));
+                        }
+                    },
+                }
+            } else {
+                match attrs.take_str("hook")? {
+                    None => None,
+                    Some(text) => match Program::parse(text) {
+                        Ok(prog) => Some(prog),
+                        Err(err) => {
+                            return Ok(Err(format!("invalid row_norm_fwd hook program: {err}")));
+                        }
+                    },
+                }
+            };
             let cotangent = if backward {
                 match attrs.take_str("hook")? {
                     None => None,
@@ -1771,10 +2024,96 @@ fn build_rows_plan(
             } else {
                 None
             };
+            // Infer per-operand storage dtypes from actual composite operands & results.
+            let opt_diff = |t: Option<&TensorDesc>| -> Option<ReductionIoDType> {
+                let dt = wire_dtype_to_io_dtype(t?.dtype)?;
+                (dt != io_dtype).then_some(dt)
+            };
+            let is_stats_only = matches!(spec.epilogue, RowNormEpilogue::StatsOnly);
+            let is_fp8 = matches!(spec.epilogue, RowNormEpilogue::RowQuantizeFp8E4M3);
+            let is_ln = matches!(spec.kind, RowNormKind::LayerNorm);
+            let is_gated = spec.gate_form.is_gated();
+            let has_stream = !matches!(spec.residual, ResidualMode::None);
+            let has_inject = matches!(spec.residual, ResidualMode::Injected);
+            let (out_dtype, weight_dtype, gate_dtype, branch_dtype) = if !backward {
+                let out_dt = if !is_stats_only && !is_fp8 {
+                    opt_diff(req.results.first())
+                } else {
+                    None
+                };
+                let mut idx = 1usize;
+                let mut w_dt = None;
+                if spec.has_weight {
+                    w_dt = opt_diff(req.operands.get(idx));
+                    idx += 1;
+                }
+                if spec.has_bias {
+                    if w_dt.is_none() {
+                        w_dt = opt_diff(req.operands.get(idx));
+                    }
+                    idx += 1;
+                }
+                let br_dt = if has_stream {
+                    let dt = opt_diff(req.operands.get(idx));
+                    idx += 1;
+                    dt
+                } else {
+                    None
+                };
+                if has_inject {
+                    idx += 1;
+                }
+                let g_dt = if is_gated {
+                    opt_diff(req.operands.get(idx))
+                } else {
+                    None
+                };
+                (out_dt, w_dt, g_dt, br_dt)
+            } else {
+                let out_dt = if !is_stats_only {
+                    opt_diff(req.operands.get(1))
+                } else {
+                    None
+                };
+                let mut idx = 3usize + usize::from(is_ln);
+                let mut w_dt = None;
+                if spec.has_weight {
+                    w_dt = opt_diff(req.operands.get(idx));
+                    idx += 1;
+                }
+                if spec.has_bias && epilogue_hook.is_some() {
+                    if w_dt.is_none() {
+                        w_dt = opt_diff(req.operands.get(idx));
+                    }
+                    idx += 1;
+                }
+                let g_dt = if is_gated {
+                    let dt = opt_diff(req.operands.get(idx));
+                    idx += 1;
+                    dt
+                } else {
+                    None
+                };
+                if spec.has_stream_cotangent {
+                    idx += 1;
+                }
+                let br_dt = if has_inject {
+                    opt_diff(req.operands.get(idx))
+                } else {
+                    None
+                };
+                (out_dt, w_dt, g_dt, br_dt)
+            };
             Stage4RowsPlan::RowNorm {
                 spec,
                 backward,
                 eps_bits: eps.to_bits(),
+                out_dtype,
+                weight_dtype,
+                gate_dtype,
+                branch_dtype,
+                has_total,
+                epilogue_hook,
                 cotangent,
             }
         }
@@ -1854,7 +2193,7 @@ fn build_rows_plan(
                             )));
                         }
                     };
-                    let outs = match parse_collapsed_hook_outs_attr(outs_str, &prog, streams) {
+                    let outs = match CollapsedHookOut::parse_list(outs_str, &prog, streams) {
                         Ok(o) => o,
                         Err(reason) => return Ok(Err(reason)),
                     };
@@ -2010,9 +2349,6 @@ fn build_rows_plan(
             }
         }
         COMPOSITE_MIXED_SOURCES => {
-            let Some(io_dtype) = first_io else {
-                return Ok(Err("unsupported operand 0 dtype for mixed_sources".into()));
-            };
             let kind = match attrs.take_req_str("kind")? {
                 "anchored" => MixedSourcesKind::Anchored,
                 "mixture" => MixedSourcesKind::Mixture,
@@ -2020,9 +2356,36 @@ fn build_rows_plan(
             };
             let sources = attrs.take_req_u32("sources")?;
             let scaled = attrs.take_req_bool("scaled")?;
+            let backward = attrs.take_bool("backward", false)?;
+            let last_partial = attrs.take_bool("last_partial", false)?;
+            let emit_stream = attrs.take_bool("emit_stream", false)?;
+            let has_known = attrs.take_bool("has_known", false)?;
+            let has_valid = attrs.take_bool("has_valid", false)?;
+            let shifted = attrs.take_bool("shifted", false)?;
+            let explicit_n = if last_partial { sources.saturating_sub(1) } else { sources };
+            let io_dtype = if explicit_n > 0 {
+                let Some(dt) = first_io else {
+                    return Ok(Err("unsupported operand 0 dtype for mixed_sources".into()));
+                };
+                dt
+            } else {
+                // `last_partial && sources == 1`: `p_sources` is omitted; infer IO dtype from `p_state`.
+                let state_idx = 2
+                    + usize::from(matches!(kind, MixedSourcesKind::Anchored))
+                    + usize::from(has_known)
+                    + usize::from(has_valid);
+                match req.operands.get(state_idx).and_then(|t| wire_dtype_to_io_dtype(t.dtype)) {
+                    Some(dt) => dt,
+                    None => {
+                        return Ok(Err(
+                            "unsupported state operand dtype for single-partial mixed_sources".into(),
+                        ));
+                    }
+                }
+            };
             let hint = width_hint_from(
                 &req.operands,
-                u64::from(sources.max(1)),
+                u64::from(explicit_n.max(1)),
                 attrs.take_u32("row_width_hint", 0)?,
             );
             let spec = MixedSourcesSpec {
@@ -2031,18 +2394,90 @@ fn build_rows_plan(
                 kind,
                 sources,
                 scaled,
-                has_known: attrs.take_bool("has_known", false)?,
-                has_valid: attrs.take_bool("has_valid", false)?,
-                shifted: attrs.take_bool("shifted", false)?,
+                has_known,
+                has_valid,
+                shifted,
                 accurate: attrs.take_bool("accurate", false)?,
                 uses_pdl,
                 threads_per_block: threads,
                 row_width_hint: hint,
             };
+            let opts = MixedSourcesOptions {
+                backward,
+                last_partial,
+                emit_stream,
+            };
             let eps = attrs.take_f32("eps", 1e-6)?;
             Stage4RowsPlan::MixedSources {
                 spec,
+                opts,
                 eps_bits: eps.to_bits(),
+            }
+        }
+        COMPOSITE_GATED_READ => {
+            let Some(up_dtype) = first_io else {
+                return Ok(Err("unsupported operand 0 (up) dtype for gated_read".into()));
+            };
+            let Some(io_dtype) = req.operands.get(1).and_then(|t| wire_dtype_to_io_dtype(t.dtype)) else {
+                return Ok(Err("unsupported operand 1 (streams) dtype for gated_read".into()));
+            };
+            let ways = attrs.take_req_u32("ways")?;
+            let backward = attrs.take_req_bool("backward")?;
+            let run_cols = attrs.take_u32("run_cols", 0)?;
+            let has_other = attrs.take_bool("has_other", false)?;
+            let out_dtype = if backward {
+                match req.operands.get(2).and_then(|t| wire_dtype_to_io_dtype(t.dtype)) {
+                    Some(dt) => dt,
+                    None => return Ok(Err("unsupported operand 2 (d_read) dtype for gated_read".into())),
+                }
+            } else {
+                req.results
+                    .first()
+                    .and_then(|t| wire_dtype_to_io_dtype(t.dtype))
+                    .unwrap_or(io_dtype)
+            };
+            let hook_attr = attrs.take_str("hook")?;
+            let hook_outs_attr = attrs.take_str("hook_outs")?;
+            let cotangent = match (hook_attr, hook_outs_attr) {
+                (None, None) => None,
+                (None, Some(_)) => return Ok(Err("gated_read hook_outs requires hook attribute".into())),
+                (Some(_), None) => return Ok(Err("gated_read hook requires hook_outs attribute".into())),
+                (Some(_), Some(_)) if !backward => {
+                    return Ok(Err("gated_read cotangent hook is valid on backward only".into()));
+                }
+                (Some(text), Some(outs_str)) => {
+                    let prog = match Program::parse(text) {
+                        Ok(p) => p,
+                        Err(err) => return Ok(Err(format!("invalid gated_read hook program: {err}"))),
+                    };
+                    let outs = match CollapsedHookOut::parse_list(outs_str, &prog, ways) {
+                        Ok(o) => o,
+                        Err(reason) => return Ok(Err(reason)),
+                    };
+                    Some((prog, outs))
+                }
+            };
+            let hint = width_hint_from(
+                &req.operands,
+                u64::from(ways.max(1)),
+                attrs.take_u32("row_width_hint", 0)?,
+            );
+            Stage4RowsPlan::GatedRead {
+                spec: GatedReadSpec {
+                    target_sm,
+                    io_dtype,
+                    up_dtype,
+                    out_dtype,
+                    ways,
+                    run_cols,
+                    backward,
+                    has_other,
+                    accurate: attrs.take_bool("accurate", false)?,
+                    uses_pdl,
+                    threads_per_block: threads,
+                    row_width_hint: hint,
+                },
+                cotangent,
             }
         }
         COMPOSITE_BLOCK_QUANTIZE => {
@@ -3852,6 +4287,12 @@ mod tests {
                 spec: norm_spec,
                 backward: false,
                 eps_bits: 1e-6_f32.to_bits(),
+                out_dtype: None,
+                weight_dtype: Some(ReductionIoDType::F32),
+                gate_dtype: None,
+                branch_dtype: None,
+                has_total: false,
+                epilogue_hook: None,
                 cotangent: None,
             },
             Stage4RowsPlan::RowNorm {
@@ -3861,6 +4302,12 @@ mod tests {
                 },
                 backward: true,
                 eps_bits: 1e-6_f32.to_bits(),
+                out_dtype: None,
+                weight_dtype: Some(ReductionIoDType::F32),
+                gate_dtype: None,
+                branch_dtype: None,
+                has_total: false,
+                epilogue_hook: None,
                 cotangent: None,
             },
             Stage4RowsPlan::Swiglu {
@@ -4007,7 +4454,29 @@ mod tests {
                     threads_per_block: 0,
                     row_width_hint: 1024,
                 },
+                opts: MixedSourcesOptions {
+                    backward: true,
+                    last_partial: true,
+                    emit_stream: true,
+                },
                 eps_bits: 1e-6_f32.to_bits(),
+            },
+            Stage4RowsPlan::GatedRead {
+                spec: GatedReadSpec {
+                    target_sm: TargetSm::Sm103a,
+                    io_dtype: ReductionIoDType::Bf16,
+                    up_dtype: ReductionIoDType::Bf16,
+                    out_dtype: ReductionIoDType::Bf16,
+                    ways: 4,
+                    run_cols: 16,
+                    backward: true,
+                    has_other: true,
+                    accurate: false,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                    row_width_hint: 2048,
+                },
+                cotangent: None,
             },
             Stage4RowsPlan::BlockQuantize {
                 spec: BlockQuantizeSpec {
@@ -4451,5 +4920,290 @@ mod tests {
         assert_eq!(bwd_dims.len(), 2);
         assert_eq!(bwd_dims[0], Some(vec![Some(vec![(0, 0)]), Some(vec![(0, 1)])]));
         assert_eq!(bwd_dims[1], Some(vec![Some(vec![(0, 0)])]));
+    }
+
+    #[test]
+    fn row_20094_mixed_norm_total_epilogue_mixed_sources_bwd_and_gated_read_compile_clean() {
+        // R1a: mixed IO dtypes (bf16 rows + f32 scale + bf16 output) fwd & bwd.
+        let _ = plan_and_compile(
+            COMPOSITE_ROW_NORM_FWD,
+            vec![
+                tensor(Dtype::Bf16, &[16, 1024], false),
+                tensor(Dtype::F32, &[1024], false),
+            ],
+            vec![
+                tensor(Dtype::Bf16, &[16, 1024], false),
+                tensor(Dtype::F32, &[16], false),
+            ],
+            vec![
+                ("kind", AttrValue::Str("rmsnorm".into())),
+                ("has_weight", AttrValue::Bool(true)),
+                ("weight_offset", AttrValue::Bool(true)),
+            ],
+        );
+        let _ = plan_and_compile(
+            COMPOSITE_ROW_NORM_BWD,
+            vec![
+                tensor(Dtype::Bf16, &[16, 1024], false),
+                tensor(Dtype::Bf16, &[16, 1024], false),
+                tensor(Dtype::F32, &[16], false),
+                tensor(Dtype::F32, &[1024], false),
+            ],
+            vec![
+                tensor(Dtype::Bf16, &[16, 1024], false),
+                tensor(Dtype::F32, &[16, 1024], false),
+            ],
+            vec![
+                ("kind", AttrValue::Str("rmsnorm".into())),
+                ("has_weight", AttrValue::Bool(true)),
+                ("weight_offset", AttrValue::Bool(true)),
+            ],
+        );
+
+        // R1b: supplied sum-of-squares total input (`has_total=true`) skipping Pass 1.
+        let _ = plan_and_compile(
+            COMPOSITE_ROW_NORM_FWD,
+            vec![
+                tensor(Dtype::Bf16, &[16, 1024], false),
+                tensor(Dtype::F32, &[1024], false),
+                tensor(Dtype::F32, &[16], false),
+            ],
+            vec![
+                tensor(Dtype::Bf16, &[16, 1024], false),
+                tensor(Dtype::F32, &[16], false),
+            ],
+            vec![
+                ("kind", AttrValue::Str("rmsnorm".into())),
+                ("has_weight", AttrValue::Bool(true)),
+                ("has_total", AttrValue::Bool(true)),
+            ],
+        );
+
+        // R1c: element-program epilogue on fwd (`hook=`) + epilogue derivative & cotangent hooks on bwd.
+        let (fwd_ep, bwd_ep, bwd_cot) = {
+            use rime_ptx::codegen::hooks::{Axis, Binary, Builder, Index, Unary};
+            let mut f = Builder::new(1);
+            let fy = f.lane(0).unwrap();
+            let fo = f.unary(Unary::Silu, fy).unwrap();
+            f.output(fo, HookDtype::F32).unwrap();
+            let mut bp = Builder::new(1);
+            let by = bp.lane(0).unwrap();
+            let bs = bp.unary(Unary::Sigmoid, by).unwrap();
+            bp.output(bs, HookDtype::F32).unwrap();
+            let mut bc = Builder::new(1);
+            let dx = bc.lane(0).unwrap();
+            let side = bc
+                .side(HookDtype::Bf16, Index { group: false, row: Axis::EACH, col: Axis::EACH })
+                .unwrap();
+            let sum = bc.binary(Binary::Add, dx, side).unwrap();
+            bc.output(sum, HookDtype::Bf16).unwrap();
+            (
+                f.finish().unwrap().canonical(),
+                bp.finish().unwrap().canonical(),
+                bc.finish().unwrap().canonical(),
+            )
+        };
+        let _ = plan_and_compile(
+            COMPOSITE_ROW_NORM_FWD,
+            vec![
+                tensor(Dtype::Bf16, &[16, 512], false),
+                tensor(Dtype::F32, &[512], false),
+            ],
+            vec![
+                tensor(Dtype::Bf16, &[16, 512], false),
+                tensor(Dtype::F32, &[16], false),
+            ],
+            vec![
+                ("kind", AttrValue::Str("rmsnorm".into())),
+                ("has_weight", AttrValue::Bool(true)),
+                ("hook", AttrValue::Str(fwd_ep)),
+            ],
+        );
+        let _ = plan_and_compile(
+            COMPOSITE_ROW_NORM_BWD,
+            vec![
+                tensor(Dtype::Bf16, &[16, 512], false),
+                tensor(Dtype::Bf16, &[16, 512], false),
+                tensor(Dtype::F32, &[16], false),
+                tensor(Dtype::F32, &[512], false),
+                tensor(Dtype::Bf16, &[16, 512], false),
+            ],
+            vec![
+                tensor(Dtype::Bf16, &[16, 512], false),
+                tensor(Dtype::F32, &[16, 512], false),
+                tensor(Dtype::Bf16, &[16, 512], false),
+            ],
+            vec![
+                ("kind", AttrValue::Str("rmsnorm".into())),
+                ("has_weight", AttrValue::Bool(true)),
+                ("epilogue_hook", AttrValue::Str(bwd_ep)),
+                ("hook", AttrValue::Str(bwd_cot)),
+            ],
+        );
+
+        // R2: mixed_sources forward + backward with last_partial, shifted, emit_stream, anchored.
+        let ms_attrs_fwd = vec![
+            ("kind", AttrValue::Str("anchored".into())),
+            ("sources", AttrValue::I64(4)),
+            ("scaled", AttrValue::Bool(true)),
+            ("has_known", AttrValue::Bool(true)),
+            ("has_valid", AttrValue::Bool(true)),
+            ("shifted", AttrValue::Bool(true)),
+            ("last_partial", AttrValue::Bool(true)),
+            ("emit_stream", AttrValue::Bool(true)),
+        ];
+        let _ = plan_and_compile(
+            COMPOSITE_MIXED_SOURCES,
+            vec![
+                tensor(Dtype::Bf16, &[8, 3 * 256], false),
+                tensor(Dtype::F32, &[8, 256], false),
+                tensor(Dtype::F32, &[4], false),
+                tensor(Dtype::F32, &[8, 4 * 256], false),
+                tensor(Dtype::F32, &[8, 4], false),
+                tensor(Dtype::F32, &[4], false),
+                tensor(Dtype::Bf16, &[8, 256], false),
+                tensor(Dtype::Bf16, &[8, 256], false),
+            ],
+            vec![
+                tensor(Dtype::Bf16, &[8, 256], false),
+                tensor(Dtype::Bf16, &[8, 256], false),
+            ],
+            ms_attrs_fwd,
+        );
+        let mut ms_attrs_bwd = vec![
+            ("kind", AttrValue::Str("anchored".into())),
+            ("sources", AttrValue::I64(4)),
+            ("scaled", AttrValue::Bool(true)),
+            ("backward", AttrValue::Bool(true)),
+            ("has_known", AttrValue::Bool(true)),
+            ("has_valid", AttrValue::Bool(true)),
+            ("shifted", AttrValue::Bool(true)),
+            ("last_partial", AttrValue::Bool(true)),
+            ("emit_stream", AttrValue::Bool(true)),
+        ];
+        let _ = plan_and_compile(
+            COMPOSITE_MIXED_SOURCES,
+            vec![
+                tensor(Dtype::Bf16, &[8, 3 * 256], false),
+                tensor(Dtype::F32, &[8, 256], false),
+                tensor(Dtype::F32, &[4], false),
+                tensor(Dtype::F32, &[8, 4 * 256], false),
+                tensor(Dtype::F32, &[8, 4], false),
+                tensor(Dtype::F32, &[4], false),
+                tensor(Dtype::Bf16, &[8, 256], false),
+                tensor(Dtype::Bf16, &[8, 256], false),
+                tensor(Dtype::Bf16, &[8, 256], false),
+                tensor(Dtype::Bf16, &[8, 256], false),
+            ],
+            vec![
+                tensor(Dtype::Bf16, &[8, 3 * 256], false),
+                tensor(Dtype::F32, &[8, 256], false),
+                tensor(Dtype::F32, &[8, 4], false),
+                tensor(Dtype::F32, &[8, 4 * 256], false),
+                tensor(Dtype::F32, &[8, 4], false),
+                tensor(Dtype::Bf16, &[8, 256], false),
+                tensor(Dtype::Bf16, &[8, 256], false),
+            ],
+            std::mem::take(&mut ms_attrs_bwd),
+        );
+        // Single-partial shifted BF16 (sources=1, last_partial=true, arg0 is query [R, D]) with
+        // CM02 auto-thread selection (`threads_per_block` omitted = 0).
+        let sp_compiled = plan_and_compile(
+            COMPOSITE_MIXED_SOURCES,
+            vec![
+                tensor(Dtype::F32, &[8, 256], false),
+                tensor(Dtype::F32, &[1], false),
+                tensor(Dtype::Bf16, &[8, 256], false),
+                tensor(Dtype::Bf16, &[8, 256], false),
+            ],
+            vec![
+                tensor(Dtype::Bf16, &[8, 256], false),
+                tensor(Dtype::Bf16, &[8, 256], false),
+            ],
+            vec![
+                ("kind", AttrValue::Str("mixture".into())),
+                ("sources", AttrValue::I64(1)),
+                ("scaled", AttrValue::Bool(true)),
+                ("shifted", AttrValue::Bool(true)),
+                ("last_partial", AttrValue::Bool(true)),
+                ("emit_stream", AttrValue::Bool(true)),
+            ],
+        );
+        assert!(sp_compiled.block_dims[0] >= 32);
+
+        // R3: gated_read forward + interleaved backward (with other + with parted cotangent hook)
+        // exercising CM02 thread ranking (`threads_per_block` omitted = 0).
+        let gr_fwd_compiled = plan_and_compile(
+            COMPOSITE_GATED_READ,
+            vec![
+                tensor(Dtype::Bf16, &[16, 4 * 256], false),
+                tensor(Dtype::Bf16, &[16, 4 * 256], false),
+            ],
+            vec![tensor(Dtype::Bf16, &[16, 256], false)],
+            vec![
+                ("ways", AttrValue::I64(4)),
+                ("backward", AttrValue::Bool(false)),
+                ("run_cols", AttrValue::I64(16)),
+            ],
+        );
+        assert!(gr_fwd_compiled.block_dims[0] >= 32);
+        let _ = plan_and_compile(
+            COMPOSITE_GATED_READ,
+            vec![
+                tensor(Dtype::Bf16, &[16, 4 * 256], false),
+                tensor(Dtype::Bf16, &[16, 4 * 256], false),
+                tensor(Dtype::Bf16, &[16, 256], false),
+                tensor(Dtype::Bf16, &[16, 4 * 256], false),
+            ],
+            vec![
+                tensor(Dtype::Bf16, &[16, 4 * 256], false),
+                tensor(Dtype::Bf16, &[16, 4 * 256], false),
+            ],
+            vec![
+                ("ways", AttrValue::I64(4)),
+                ("backward", AttrValue::Bool(true)),
+                ("run_cols", AttrValue::I64(16)),
+                ("has_other", AttrValue::Bool(true)),
+            ],
+        );
+        let gr_hook = {
+            use rime_ptx::codegen::hooks::{Axis, Binary, Builder, Index};
+            let mut b = Builder::new(4);
+            for s in 0..4u16 {
+                let lane = b.lane(s as u8).unwrap();
+                let side = b
+                    .side(
+                        HookDtype::Bf16,
+                        Index { group: false, row: Axis::EACH, col: Axis::Part { at: s, count: 4 } },
+                    )
+                    .unwrap();
+                let sum = b.binary(Binary::Add, lane, side).unwrap();
+                b.output(sum, HookDtype::Bf16).unwrap();
+            }
+            b.finish().unwrap().canonical()
+        };
+        let _ = plan_and_compile(
+            COMPOSITE_GATED_READ,
+            vec![
+                tensor(Dtype::Bf16, &[16, 4 * 256], false),
+                tensor(Dtype::Bf16, &[16, 4 * 256], false),
+                tensor(Dtype::Bf16, &[16, 256], false),
+                tensor(Dtype::Bf16, &[16, 4 * 256], false),
+                tensor(Dtype::Bf16, &[16, 4 * 256], false),
+                tensor(Dtype::Bf16, &[16, 4 * 256], false),
+                tensor(Dtype::Bf16, &[16, 4 * 256], false),
+            ],
+            vec![
+                tensor(Dtype::Bf16, &[16, 4 * 256], false),
+                tensor(Dtype::Bf16, &[16, 4 * 256], false),
+            ],
+            vec![
+                ("ways", AttrValue::I64(4)),
+                ("backward", AttrValue::Bool(true)),
+                ("run_cols", AttrValue::I64(16)),
+                ("hook", AttrValue::Str(gr_hook)),
+                ("hook_outs", AttrValue::Str("parted".into())),
+            ],
+        );
     }
 }
