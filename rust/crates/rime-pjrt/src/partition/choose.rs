@@ -157,6 +157,8 @@ pub(crate) const SOME: f64 = 16.0;
 pub(crate) struct Speeds {
     pub(crate) memory: f64,
     pub(crate) products: f64,
+    /// The operations each second of the device's own cores, a multiply and add as one.
+    pub(crate) cores: f64,
     pub(crate) link: f64,
     pub(crate) start: f64,
 }
@@ -186,7 +188,12 @@ impl Speeds {
         };
         // A peak counts a product and a sum as two. NCCL expects 7 to 14 microseconds before a ring or a tree sends
         // anything (`baseLatencies` in its `src/tuning/cost_model.cc`).
-        Self { memory: known(&|target| target.memory_bandwidth), products: known(&peak) / 2.0, link, start: 1e-5 }
+        let cores = |target: &TargetSpec| {
+            let per_clock = target.architecture().rates.vector_per_clock?;
+            Some(per_clock * f64::from(target.multiprocessors?.get()) * target.clock_hz? / 2.0)
+        };
+        let memory = known(&|target| target.memory_bandwidth);
+        Self { memory, products: known(&peak) / 2.0, cores: known(&cores), link, start: 1e-5 }
     }
 }
 

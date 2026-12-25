@@ -3,7 +3,8 @@
 //!
 //!     cargo run --release --example steps -p rime-pjrt -- PROGRAM [MAJOR MINOR MULTIPROCESSORS]
 //!
-//! PROGRAM is StableHLO as text or bytecode; the GPU is an H100 (9 0 132) unless another is named.
+//! PROGRAM is StableHLO as text or bytecode; the GPU is an H100 (9 0 132) unless another is named. Each tensor is shown
+//! by its number, as `#7 16xi32`, so that the steps that read what one writes can be found.
 
 use std::collections::BTreeMap;
 
@@ -28,6 +29,9 @@ fn main() {
         driver_ptx_major: 9,
         driver_ptx_minor: 0,
     };
+    // The second-level cache that rime-facts has of the GPU, as its driver would say.
+    let l2 = device.to_target_sm().and_then(|sm| rime_facts::catalog::target_for_sm(sm).ok()).and_then(|spec| spec.l2_bytes);
+    let device = DeviceTarget { l2_bytes: l2.map_or(0, i64::unsigned_abs), ..device };
     let program = Program::read(&code).expect("a program Rime reads");
     let options = Options { partitions: program.partitions, ..Options::default() };
     let target = Target { device: Some(device), devices: (0..program.partitions as i64).collect(), ..Target::default() };
@@ -46,7 +50,7 @@ fn show(compiled: &Compiled, steps: &[Step], depth: usize, launches: &mut BTreeM
         let shown = tensors.iter().map(|tensor| {
             let shape = &compiled.tensors[*tensor].shape;
             let dims: String = shape.dims.iter().map(|size| format!("{size}x")).collect();
-            format!("{dims}{}", shape.element)
+            format!("#{tensor} {dims}{}", shape.element)
         });
         shown.collect::<Vec<_>>().join(", ")
     };
@@ -58,6 +62,13 @@ fn show(compiled: &Compiled, steps: &[Step], depth: usize, launches: &mut BTreeM
                 *launches.entry(kernel.name.clone()).or_default() += kernel.launches.len();
                 let symbols: Vec<&str> = kernel.launches.iter().map(|launch| launch.code.symbol.as_str()).collect();
                 println!("{indent}{} {symbols:?}: [{reads}] -> [{writes}]", kernel.name);
+                // The code of the kernels whose names have what `RIME_STEPS_CODE` says, once each.
+                let wanted = std::env::var("RIME_STEPS_CODE").unwrap_or_default();
+                for launch in kernel.launches.iter().filter(|launch| !wanted.is_empty() && launch.code.symbol.contains(&wanted)) {
+                    if launches.insert(format!("code of {}", launch.code.symbol), 1).is_none() {
+                        println!("{}", launch.code.ptx);
+                    }
+                }
             }
             Action::Loop { until, steps, .. } => {
                 println!("{indent}loop {until:?}: [{reads}] -> [{writes}]");
@@ -67,6 +78,10 @@ fn show(compiled: &Compiled, steps: &[Step], depth: usize, launches: &mut BTreeM
             Action::Copy => println!("{indent}copy: [{reads}] -> [{writes}]"),
             Action::Zero => println!("{indent}zero: [{writes}]"),
             Action::Exchange(exchange, _) => println!("{indent}exchange {:?}: [{reads}] -> [{writes}]", exchange.kind),
+            Action::Transfer { channel, to_host } => {
+                let way = if *to_host { "to" } else { "from" };
+                println!("{indent}transfer {way} the host on {channel}: [{reads}] -> [{writes}]");
+            }
         }
     }
 }

@@ -17,11 +17,11 @@ use rime_facts::work::{
 };
 
 use crate::codegen::attention::{
-    AttentionMask, max_walked_tiles_for_mask, normalize_prefill_swizzle,
+    AttentionMask, derive_attention_plan, max_walked_tiles_for_mask, normalize_prefill_swizzle,
 };
 use crate::codegen::attention::plan::{
     AttentionLaunchPlan, AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind,
-    blackwell_prefill_consumers, derive_attention_plan, prefill_pv_k, value_part, value_parts,
+    blackwell_prefill_consumers, prefill_pv_k, value_part, value_parts,
     values_share_keys,
 };
 use crate::codegen::certify::EmitError;
@@ -47,8 +47,10 @@ use crate::codegen::rows::plan::{
     validate_swiglu_spec, validate_top_k_mask_spec,
 };
 use crate::codegen::rows::pointwise::{
-    MixedSourcesOptions, validate_mixed_sources_plan_with_options,
+    MhcCollapsedOptions, MhcStreamMixOptions, MixedSourcesOptions, mixed_sources_est_regs,
+    validate_mixed_sources_plan_with_options,
 };
+use crate::codegen::rows::row_map::RowMapSpec;
 
 /// The device `facts` describes, at its catalogued rates and its own multiprocessor count.
 fn priced_target(facts: &NvidiaTargetFacts) -> Result<PricedTarget, IsaLegalityError> {
@@ -274,11 +276,22 @@ fn rank_dense_gemm_tiles(
     b_layout: (bool, u8),
     reads: GemmReads,
 ) -> Result<RankedGemmTiles, GemmPlanError> {
-    let mut scored: Vec<(f64, Option<TileTriple>)> = Vec::new();
+    // A TMA family's stage holds whole rows of its widest swizzle (128 bytes) where K holds one: narrower rows lie in
+    // a narrower swizzle, or none, which TMA fills and the tensor cores read in more and narrower pieces a step than
+    // the price counts, so it prices every K tile alike and a tie kept the narrowest. A tile of part rows ranks after
+    // every tile of whole ones: an H100 ran 128 x 256 tiles at K tiles of 16 and 32 at 0.56 and 0.93 of its rate at 64,
+    // and 64-row products at 48 (96-byte rows) at 0.67 of their rate at 128 (row 19609).
+    let row_k = 1024 / req.dtype.element_bits();
+    let part_rows = |plan: &GemmLaunchPlan| {
+        matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem)
+            && req.k >= row_k
+            && !plan.tile_k.is_multiple_of(row_k)
+    };
+    let mut scored: Vec<(bool, f64, Option<TileTriple>)> = Vec::new();
     let (own_err, own_tma) = match derive_gemm_plan_for_layout(req, *facts, b_layout, reads) {
         Ok((plan, _)) => {
             if let Some(key) = gemm_plan_rank_key(&req, &plan, facts)? {
-                scored.push((key, None));
+                scored.push((part_rows(&plan), key, None));
                 (None, (plan.uses_tma, plan.b_uses_tma))
             } else {
                 return Ok(RankedGemmTiles { own_err: None, tiles: vec![None] });
@@ -364,14 +377,14 @@ fn rank_dense_gemm_tiles(
                     continue;
                 }
                 if let Some(key) = gemm_plan_rank_key(&asked, &plan, facts)? {
-                    scored.push((key, Some((tile_m, tile_n, tile_k))));
+                    scored.push((part_rows(&plan), key, Some((tile_m, tile_n, tile_k))));
                 }
             }
         }
     }
 
-    scored.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let tiles = scored.into_iter().map(|(_, tile)| tile).collect();
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let tiles = scored.into_iter().map(|(_, _, tile)| tile).collect();
     Ok(RankedGemmTiles { own_err, tiles })
 }
 
@@ -542,14 +555,14 @@ fn attention_work_with_grid(
         staged + parts * walked * (block_q * head_cols + consumers * (block_kv * head_cols + pv_k * part)) * element * heads;
     work.kernels = 1.0;
     let steps = longest * consumers;
-    work.chains = vec![Chain {
-        products: 2.0 * steps,
-        columns: steps * (block_kv + part),
-        barriers: steps,
-        copies: longest,
-        copy_bytes: longest * stage_bytes,
-        stages: NonZeroU32::new(plan.stages)?,
-        ..Chain::default()
+    let waited = Chain { products: 2.0 * steps, columns: steps * (block_kv + part), barriers: steps, ..Chain::default() };
+    // A ring has no more loads on their way than the walk makes, and with one stage waits for each in turn (`gemm_chain`).
+    let ring = tiles.iter().copied().max().unwrap_or(0).min(u64::from(plan.stages));
+    work.chains = vec![match u32::try_from(ring).ok().and_then(NonZeroU32::new) {
+        Some(stages) if stages.get() > 1 => {
+            Chain { copies: longest, copy_bytes: longest * stage_bytes, stages, ..waited }
+        }
+        _ => Chain { whole_copies: longest, whole_copy_bytes: longest * stage_bytes, ..waited },
     }];
     Some(work)
 }
@@ -684,30 +697,15 @@ fn rank_prefill_attention_tiles(
     };
     let asked = |asked: u32, all: &[u32]| if asked > 0 { vec![asked] } else { all.to_vec() };
     let block_kvs: Vec<u32> = (16..=256).step_by(16).collect();
+    // The ranking chooses tiles; each tile's ring is as deep as the planner makes it (`pick_prefill_staged`), or as the
+    // request asks. A depth searched here would follow the price's ring wherever shared memory allows: hundreds of stages
+    // on a tile of 1 KiB, for a walk of one tile.
     for block_q in asked(req.requested_block_q, &[64, 128, 256]) {
         for block_kv in asked(req.requested_block_kv, &block_kvs) {
-            let max_stages = max_walked_tiles_for_mask(true, req.mask, block_q, block_kv, 1);
-            // Rings as deep as shared memory and the window's walked tile count hold: never rank
-            // nonexistent 2+ stage schedules that emission caps down to `most_tiles()`.
-            let mut stages = req.requested_stages.max(1);
-            loop {
-                if req.requested_stages == 0 && stages > max_stages {
-                    break;
-                }
-                let tile = AttentionPlanRequest {
-                    requested_block_q: block_q,
-                    requested_block_kv: block_kv,
-                    requested_stages: stages,
-                    ..req
-                };
-                let Ok(plan) = effective_attention_plan(tile, *facts) else { break };
-                if let Some(key) = attention_plan_rank_key_with_grid(&tile, &plan, grid_z, facts)? {
-                    scored.push((key, Some((plan.block_q, plan.block_kv, plan.stages))));
-                }
-                if req.requested_stages > 0 {
-                    break;
-                }
-                stages += 1;
+            let tile = AttentionPlanRequest { requested_block_q: block_q, requested_block_kv: block_kv, ..req };
+            let Ok(plan) = effective_attention_plan(tile, *facts) else { continue };
+            if let Some(key) = attention_plan_rank_key_with_grid(&tile, &plan, grid_z, facts)? {
+                scored.push((key, Some((plan.block_q, plan.block_kv, plan.stages))));
             }
         }
     }
@@ -813,15 +811,27 @@ pub enum RowPriceSpec {
         opts: RowNormPriceOpts,
     },
     Swiglu(SwigluSpec),
-    MhcCollapsedNorm(MhcCollapsedNormSpec),
-    MhcStreamMix(MhcStreamMixSpec),
+    MhcCollapsedNorm(MhcCollapsedNormSpec, MhcCollapsedOptions),
+    MhcStreamMix(MhcStreamMixSpec, MhcStreamMixOptions),
     Sinkhorn(SinkhornSpec),
     MixedSources(MixedSourcesSpec, MixedSourcesOptions),
     GatedRead(GatedReadSpec),
-    BlockQuantize(BlockQuantizeSpec),
+    BlockQuantize {
+        spec: BlockQuantizeSpec,
+        input_parts: u32,
+        decoded_dtype: Option<ReductionIoDType>,
+        kept_dtype: Option<ReductionIoDType>,
+        scale_group_blocks: u32,
+    },
     Router(RouterSpec),
     GatherRow(GatherRowSpec),
     RowChain(RowChainSpec),
+    RowMap {
+        spec: RowMapSpec,
+        io_bytes: u32,
+        row_sums: u32,
+        ops: u32,
+    },
     TopKMask(TopKMaskSpec),
     ChunkedPrefixScan(ChunkedPrefixScanSpec),
 }
@@ -832,15 +842,16 @@ impl RowPriceSpec {
         match self {
             Self::RowNorm { spec, .. } => spec.threads_per_block,
             Self::Swiglu(spec) => spec.threads_per_block,
-            Self::MhcCollapsedNorm(spec) => spec.threads_per_block,
-            Self::MhcStreamMix(spec) => spec.threads_per_block,
+            Self::MhcCollapsedNorm(spec, _) => spec.threads_per_block,
+            Self::MhcStreamMix(spec, _) => spec.threads_per_block,
             Self::Sinkhorn(spec) => spec.threads_per_block,
             Self::MixedSources(spec, _) => spec.threads_per_block,
             Self::GatedRead(spec) => spec.threads_per_block,
-            Self::BlockQuantize(spec) => spec.threads_per_block,
+            Self::BlockQuantize { spec, .. } => spec.threads_per_block,
             Self::Router(spec) => spec.threads_per_block,
             Self::GatherRow(spec) => spec.threads_per_block,
             Self::RowChain(spec) => spec.threads_per_block,
+            Self::RowMap { spec, .. } => spec.threads_per_block,
             Self::TopKMask(spec) => spec.threads_per_block,
             Self::ChunkedPrefixScan(spec) => spec.threads_per_block,
         }
@@ -856,23 +867,39 @@ impl RowPriceSpec {
                 opts,
             },
             Self::Swiglu(spec) => Self::Swiglu(SwigluSpec { threads_per_block: threads, ..spec }),
-            Self::MhcCollapsedNorm(spec) => {
-                Self::MhcCollapsedNorm(MhcCollapsedNormSpec { threads_per_block: threads, ..spec })
+            Self::MhcCollapsedNorm(spec, opts) => {
+                Self::MhcCollapsedNorm(MhcCollapsedNormSpec { threads_per_block: threads, ..spec }, opts)
             }
-            Self::MhcStreamMix(spec) => {
-                Self::MhcStreamMix(MhcStreamMixSpec { threads_per_block: threads, ..spec })
+            Self::MhcStreamMix(spec, opts) => {
+                Self::MhcStreamMix(MhcStreamMixSpec { threads_per_block: threads, ..spec }, opts)
             }
             Self::Sinkhorn(spec) => Self::Sinkhorn(SinkhornSpec { threads_per_block: threads, ..spec }),
             Self::MixedSources(spec, opts) => {
                 Self::MixedSources(MixedSourcesSpec { threads_per_block: threads, ..spec }, opts)
             }
             Self::GatedRead(spec) => Self::GatedRead(GatedReadSpec { threads_per_block: threads, ..spec }),
-            Self::BlockQuantize(spec) => {
-                Self::BlockQuantize(BlockQuantizeSpec { threads_per_block: threads, ..spec })
-            }
+            Self::BlockQuantize {
+                spec,
+                input_parts,
+                decoded_dtype,
+                kept_dtype,
+                scale_group_blocks,
+            } => Self::BlockQuantize {
+                spec: BlockQuantizeSpec { threads_per_block: threads, ..spec },
+                input_parts,
+                decoded_dtype,
+                kept_dtype,
+                scale_group_blocks,
+            },
             Self::Router(spec) => Self::Router(RouterSpec { threads_per_block: threads, ..spec }),
             Self::GatherRow(spec) => Self::GatherRow(GatherRowSpec { threads_per_block: threads, ..spec }),
             Self::RowChain(spec) => Self::RowChain(RowChainSpec { threads_per_block: threads, ..spec }),
+            Self::RowMap { spec, io_bytes, row_sums, ops } => Self::RowMap {
+                spec: RowMapSpec { threads_per_block: threads, ..spec },
+                io_bytes,
+                row_sums,
+                ops,
+            },
             Self::TopKMask(spec) => Self::TopKMask(TopKMaskSpec { threads_per_block: threads, ..spec }),
             Self::ChunkedPrefixScan(spec) => {
                 Self::ChunkedPrefixScan(ChunkedPrefixScanSpec { threads_per_block: threads, ..spec })
@@ -1117,9 +1144,11 @@ fn row_launch_work(
             };
             Ok((work, i64::from(rows), plan.threads_per_block, 0, 0))
         }
-        RowPriceSpec::MhcCollapsedNorm(spec) => {
+        RowPriceSpec::MhcCollapsedNorm(spec, opts) => {
             let plan = validate_mhc_collapsed_spec(spec, *facts)?;
             let elem = f64::from(spec.io_dtype.element_bytes());
+            let y_elem = f64::from(opts.out_dtype(spec).element_bytes());
+            let w_elem = f64::from(opts.weight_dtype(spec).element_bytes());
             let s = f64::from(spec.streams);
             let programs = if spec.backward && spec.has_weight {
                 i64::from(derive_persistent_ctas(rows, plan.warps_per_block, 1, *facts)?)
@@ -1127,10 +1156,10 @@ fn row_launch_work(
                 i64::from(rows)
             };
             let (device_bytes, l2_bytes, shared_bytes, ops, passes) = if !spec.backward {
-                let db = elems * elem * (s + 2.0)
+                let db = elems * (elem * (s + 1.0) + y_elem)
                     + r * s * 4.0
                     + r * 4.0
-                    + if spec.has_weight { c * elem } else { 0.0 };
+                    + if spec.has_weight { c * w_elem } else { 0.0 };
                 let l2 = db + match plan.cache_tier {
                     RowCacheTier::Streaming => elems * elem,
                     RowCacheTier::SmemStaged { .. } => 0.0,
@@ -1143,20 +1172,22 @@ fn row_launch_work(
                     };
                 (db, l2, sm, elems * (2.0 * s + 4.0), 1.0)
             } else {
-                let db = elems * elem * (2.0 * s + 1.0 + f64::from(u8::from(spec.has_read_cotangent)))
+                let db = elems * (elem * (2.0 * s + f64::from(u8::from(spec.has_read_cotangent))) + y_elem)
                     + 2.0 * r * s * 4.0
                     + r * 4.0
-                    + if spec.has_weight { r * c * 8.0 } else { 0.0 };
+                    + if spec.has_weight { c * w_elem + (programs as f64) * c * 4.0 } else { 0.0 };
                 let l2 = db + elems * elem * (s * (s + 1.0));
                 let sm = warp_reduce_smem(r, plan.warps_per_block, 1.0 + s) + r * s * 4.0 * (s + 2.0);
                 (db, l2, sm, elems * (2.0 * s * (s + 1.0) + 6.0), 1.0 + s)
             };
+            let narrow = (if elem < 4.0 { elems * (s + 1.0) } else { 0.0 })
+                + (if y_elem < 4.0 { elems } else { 0.0 });
             let work = Work {
                 device_bytes,
                 l2_bytes,
                 shared_bytes,
                 operations: ops,
-                conversions: if elem < 4.0 { elems * (s + 2.0) } else { 0.0 },
+                conversions: narrow,
                 shuffles: warp_reduce_shuffles(r, plan.threads_per_block, passes),
                 whole_reductions: r * passes,
                 kernels: 1.0,
@@ -1164,7 +1195,10 @@ fn row_launch_work(
             };
             Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, 0))
         }
-        RowPriceSpec::MhcStreamMix(spec) => {
+        RowPriceSpec::MhcStreamMix(spec, opts) => {
+            if opts.emit_squares && spec.backward {
+                return Err(RowSpecError::InvalidChainConfig);
+            }
             let plan = validate_mhc_stream_mix_spec(spec, *facts)?;
             let elem = f64::from(spec.io_dtype.element_bytes());
             let br_elem = f64::from(spec.branch_dtype.element_bytes());
@@ -1172,23 +1206,42 @@ fn row_launch_work(
             let rates = r * s * 4.0;
             let mix = r * s * s * 4.0;
             let extra = if matches!(spec.kind, StreamMixKind::MemoryBlend) { 2.0 } else { 1.0 };
+            let sq_bytes = if opts.emit_squares { r * 4.0 } else { 0.0 };
             let device_bytes = if !spec.backward {
-                elems * (elem * 2.0 * s + br_elem) + rates + mix
+                elems * (elem * 2.0 * s + br_elem) + rates + mix + sq_bytes
             } else {
                 elems * (elem * 3.0 * s + br_elem * 2.0) + 2.0 * (rates + mix)
             };
-            let shared_bytes = r * f64::from(plan.stage_smem_bytes) + elems * s * (s + 1.0) * 4.0;
+            let smem = if opts.emit_squares {
+                let red_off = crate::codegen::ir::checked_align_up(plan.stage_smem_bytes, 16)
+                    .ok_or(RowSpecError::SmemBudgetInsufficient)?;
+                let total = red_off
+                    .checked_add(plan.reduce_scratch_bytes)
+                    .ok_or(RowSpecError::SmemBudgetInsufficient)?;
+                if total > facts.max_smem_bytes {
+                    return Err(RowSpecError::SmemBudgetInsufficient);
+                }
+                total
+            } else {
+                plan.stage_smem_bytes
+            };
+            let red_pass = if opts.emit_squares { 1.0 } else { 0.0 };
+            let shared_bytes = r * f64::from(plan.stage_smem_bytes)
+                + elems * s * (s + 1.0) * 4.0
+                + if opts.emit_squares { warp_reduce_smem(r, plan.warps_per_block, 1.0) } else { 0.0 };
             let work = Work {
                 device_bytes,
                 l2_bytes: device_bytes,
                 shared_bytes,
-                operations: elems * (2.0 * s * s + (extra + 2.0) * s),
+                operations: elems * (2.0 * s * s + (extra + 2.0) * s + if opts.emit_squares { 2.0 * s } else { 0.0 }),
                 conversions: (if elem < 4.0 { elems * 2.0 * s } else { 0.0 })
                     + (if br_elem < 4.0 { elems } else { 0.0 }),
+                shuffles: if opts.emit_squares { warp_reduce_shuffles(r, plan.threads_per_block, 1.0) } else { 0.0 },
+                whole_reductions: r * red_pass,
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, i64::from(rows), plan.threads_per_block, plan.stage_smem_bytes, 0))
+            Ok((work, i64::from(rows), plan.threads_per_block, smem, 0))
         }
         RowPriceSpec::Sinkhorn(spec) => {
             let plan = validate_sinkhorn_spec(spec, *facts)?;
@@ -1250,41 +1303,87 @@ fn row_launch_work(
             let out_elem = if spec.shifted { elem } else { 4.0 };
             let has_state = spec.shifted || opts.last_partial;
             let src_io_tensors = explicit_s + f64::from(u8::from(has_state)) + f64::from(u8::from(opts.last_partial));
-            let base_reads = elems * elem * src_io_tensors
-                + elems * 4.0 // p_query: f32[R, D]
-                + s * 4.0 // p_starts: f32[S]
-                + if is_anchored { elems * 4.0 * s } else { 0.0 } // p_bias: f32[R, S*D]
-                + if spec.has_known { r * s * 4.0 } else { 0.0 }
-                + if spec.has_valid { s * 4.0 } else { 0.0 };
+            let table_folded = opts.is_table_folded();
+            let tr = f64::from(opts.table_rows);
+            let active_knots = tr.clamp(1.0, 2.0);
+            let programs = if opts.backward && table_folded {
+                i64::from(derive_persistent_ctas(rows, plan.warps_per_block, 1, *facts)?)
+            } else {
+                i64::from(rows)
+            };
+            let base_reads = if !table_folded {
+                elems * elem * src_io_tensors
+                    + elems * 4.0 // p_query: f32[R, D]
+                    + s * 4.0 // p_starts: f32[S]
+                    + if is_anchored { elems * 4.0 * s } else { 0.0 } // p_bias: f32[R, S*D]
+                    + if spec.has_known { r * s * 4.0 } else { 0.0 }
+                    + if spec.has_valid { s * 4.0 } else { 0.0 }
+            } else {
+                elems * elem * src_io_tensors
+                    + r * tr * 4.0 // p_weights: f32[R_w, r]
+                    + tr * c * 4.0 // p_query: f32[r, D]
+                    + s * 4.0 // p_starts: f32[S]
+                    + if is_anchored { tr * c * 4.0 * s } else { 0.0 } // p_bias: f32[r, S*D]
+                    + if spec.has_known { tr * s * 4.0 } else { 0.0 }
+                    + if spec.has_valid { s * 4.0 } else { 0.0 }
+            };
             let (device_bytes, l2_reread, passes, ops, smem_tables, narrow_elems) = if !opts.backward {
                 let writes = elems * out_elem * if opts.emit_stream { 2.0 } else { 1.0 };
                 let db = base_reads + writes;
-                let reread = elems * elem * src_io_tensors + elems * 4.0 * (s - 1.0).max(0.0);
+                let table_l2 = if table_folded {
+                    elems * 4.0 * active_knots * (1.0 + if is_anchored { s } else { 0.0 })
+                } else {
+                    elems * 4.0 * (s - 1.0).max(0.0)
+                };
+                let reread = elems * elem * src_io_tensors + table_l2;
                 let conv = if elem < 4.0 {
                     elems * (src_io_tensors + if spec.shifted { if opts.emit_stream { 2.0 } else { 1.0 } } else { 0.0 })
                 } else {
                     0.0
                 };
-                (db, reread, 2.0 * s, elems * (4.0 * s + 2.0), r * s * 16.0, conv)
+                let extra_ops = if table_folded {
+                    elems * 2.0 * active_knots * (1.0 + if is_anchored { s } else { 0.0 })
+                } else {
+                    0.0
+                };
+                (db, reread, 2.0 * s, elems * (4.0 * s + 2.0) + extra_ops, r * (s * 16.0 + tr * 8.0), conv)
             } else {
                 let cot_reads = elems * out_elem * if opts.emit_stream { 2.0 } else { 1.0 };
-                let writes = elems * elem * src_io_tensors
-                    + elems * 4.0 // d_query
-                    + r * s * 4.0 // d_starts_row
-                    + if is_anchored { elems * 4.0 * s } else { 0.0 } // d_bias
-                    + if spec.has_known { r * s * 4.0 } else { 0.0 }; // d_known
+                let writes = if !table_folded {
+                    elems * elem * src_io_tensors
+                        + elems * 4.0 // d_query
+                        + r * s * 4.0 // d_starts_row
+                        + if is_anchored { elems * 4.0 * s } else { 0.0 } // d_bias
+                        + if spec.has_known { r * s * 4.0 } else { 0.0 } // d_known
+                } else {
+                    let p_f = programs as f64;
+                    elems * elem * src_io_tensors
+                        + p_f * tr * c * 4.0 // d_query partials
+                        + r * s * 4.0 // d_starts_row
+                        + if is_anchored { p_f * tr * c * 4.0 * s } else { 0.0 } // d_bias partials
+                        + if spec.has_known { r * s * 4.0 } else { 0.0 } // d_known (d_score)
+                        + if opts.want_dweights { r * tr * 4.0 } else { 0.0 }
+                };
                 let db = base_reads + cot_reads + writes;
-                let reread = elems * elem * src_io_tensors
-                    + elems * 4.0 * s
-                    + if is_anchored { elems * 4.0 * s } else { 0.0 }
-                    + cot_reads * s;
+                let table_l2 = if table_folded {
+                    elems * 4.0 * (active_knots * 2.0 * (1.0 + if is_anchored { s } else { 0.0 })
+                        + if opts.want_dweights { tr * (1.0 + if is_anchored { s } else { 0.0 }) } else { 0.0 })
+                } else {
+                    elems * 4.0 * s + if is_anchored { elems * 4.0 * s } else { 0.0 }
+                };
+                let reread = elems * elem * src_io_tensors + table_l2 + cot_reads * s;
                 let red_per_s = 3.0 + f64::from(u8::from(is_anchored)) + f64::from(u8::from(opts.emit_stream));
                 let conv = if elem < 4.0 {
                     elems * (2.0 * src_io_tensors + if spec.shifted { if opts.emit_stream { 2.0 } else { 1.0 } } else { 0.0 })
                 } else {
                     0.0
                 };
-                (db, reread, red_per_s * s, elems * (9.0 * s + 4.0), r * s * 64.0, conv)
+                let extra_ops = if table_folded && opts.want_dweights {
+                    elems * 2.0 * tr * (1.0 + if is_anchored { s } else { 0.0 })
+                } else {
+                    0.0
+                };
+                (db, reread, red_per_s * s, elems * (9.0 * s + 4.0) + extra_ops, r * (s * 64.0 + tr * 16.0), conv)
             };
             let work = Work {
                 device_bytes,
@@ -1298,7 +1397,13 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes, 0))
+            Ok((
+                work,
+                programs,
+                plan.threads_per_block,
+                plan.total_smem_bytes,
+                mixed_sources_est_regs(opts),
+            ))
         }
         RowPriceSpec::GatedRead(spec) => {
             let plan = validate_gated_read_spec(spec, None, *facts)?;
@@ -1340,33 +1445,64 @@ fn row_launch_work(
             };
             Ok((work, i64::from(rows), plan.threads_per_block, 0, 0))
         }
-        RowPriceSpec::BlockQuantize(spec) => {
-            let threads = validate_block_quant_spec(spec, *facts)?;
+        RowPriceSpec::BlockQuantize {
+            spec,
+            input_parts,
+            decoded_dtype,
+            kept_dtype,
+            scale_group_blocks,
+        } => {
+            let group_blocks = if scale_group_blocks == 0 { 1 } else { scale_group_blocks };
+            let base_spec = BlockQuantizeSpec {
+                keep_activation: false,
+                ..spec
+            };
+            let threads = validate_block_quant_spec(
+                if spec.fused_gated_swiglu { spec } else { base_spec },
+                *facts,
+            )?;
+            if group_blocks == 4 && (threads < 128 || !threads.is_multiple_of(128)) {
+                return Err(RowSpecError::InvalidThreadsPerBlock);
+            }
             let elem = f64::from(spec.io_dtype.element_bytes());
             let (code_bytes_per_elem, block_sz) = match spec.format {
                 BlockQuantFormat::MxFp8 => (1.0, 32.0),
                 BlockQuantFormat::NvFp4 => (0.5, 16.0),
             };
             let copies = if spec.dual_orientation { 2.0 } else { 1.0 };
-            let input_elems = if spec.fused_gated_swiglu { 2.0 * elems } else { elems };
-            let device_bytes = input_elems * elem
-                + copies * (elems * code_bytes_per_elem + elems / block_sz)
-                + if spec.keep_activation { elems * elem } else { 0.0 };
+            let parts = f64::from(if spec.fused_gated_swiglu {
+                2
+            } else {
+                input_parts.max(1)
+            });
+            let kept_bytes = if spec.keep_activation || kept_dtype.is_some() {
+                elems * f64::from(kept_dtype.unwrap_or(spec.io_dtype).element_bytes())
+            } else {
+                0.0
+            };
+            let out_bytes = if let Some(dec_dt) = decoded_dtype {
+                elems * f64::from(dec_dt.element_bytes())
+            } else {
+                copies * (elems * code_bytes_per_elem + elems / block_sz)
+            };
+            let device_bytes = parts * elems * elem + out_bytes + kept_bytes;
             let (programs, shared, shared_traffic) = if spec.dual_orientation {
                 let p = i64::from(rows.div_ceil(32)) * i64::from(cols.div_ceil(32));
                 (p, BLOCK_QUANT_DUAL_SMEM_BYTES, elems * 8.0)
             } else if spec.transpose {
-                (i64::from(cols) * i64::from(rows.div_ceil(threads)), 0, 0.0)
+                let sh = if group_blocks > 1 { (threads / 32) * 4 } else { 0 };
+                (i64::from(cols) * i64::from(rows.div_ceil(threads)), sh, if group_blocks > 1 { elems / 8.0 } else { 0.0 })
             } else {
-                (i64::from(rows) * i64::from(cols.div_ceil(threads)), 0, 0.0)
+                let sh = if group_blocks > 1 { (threads / 32) * 4 } else { 0 };
+                (i64::from(rows) * i64::from(cols.div_ceil(threads)), sh, if group_blocks > 1 { elems / 8.0 } else { 0.0 })
             };
             let work = Work {
                 device_bytes,
                 l2_bytes: device_bytes,
                 shared_bytes: shared_traffic,
-                operations: elems * (5.0 * copies + if spec.fused_gated_swiglu { 5.0 } else { 0.0 }),
+                operations: elems * (5.0 * copies + if spec.fused_gated_swiglu || parts > 1.0 { 5.0 } else { 0.0 }),
                 exponentials: if spec.fused_gated_swiglu { elems } else { 0.0 },
-                conversions: elems * (2.0 * copies + if elem < 4.0 { 1.0 } else { 0.0 }),
+                conversions: elems * (2.0 * copies + if elem < 4.0 { parts } else { 0.0 }),
                 shuffles: elems * 4.0 * copies,
                 kernels: 1.0,
                 ..Work::default()
@@ -1467,6 +1603,30 @@ fn row_launch_work(
                 ..Work::default()
             };
             Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes, 0))
+        }
+        RowPriceSpec::RowMap { spec, io_bytes, row_sums, ops } => {
+            let plan = derive_row_launch_plan(
+                ReductionIoDType::Bf16,
+                spec.row_width_hint,
+                0,
+                false,
+                spec.threads_per_block,
+                *facts,
+            )?;
+            let rs = f64::from(row_sums);
+            let device_bytes = elems * f64::from(io_bytes.max(4)) + r * rs * 4.0;
+            let smem = if row_sums > 0 { plan.reduce_scratch_bytes } else { 0 };
+            let work = Work {
+                device_bytes,
+                l2_bytes: device_bytes,
+                shared_bytes: if row_sums > 0 { warp_reduce_smem(r, plan.warps_per_block, rs) } else { 0.0 },
+                operations: elems * f64::from(ops.max(1)),
+                shuffles: if row_sums > 0 { warp_reduce_shuffles(r, plan.threads_per_block, rs) } else { 0.0 },
+                whole_reductions: r * rs,
+                kernels: 1.0,
+                ..Work::default()
+            };
+            Ok((work, i64::from(rows), plan.threads_per_block, smem, 0))
         }
         RowPriceSpec::TopKMask(spec) => {
             let plan = validate_top_k_mask_spec(spec, *facts)?;
@@ -1574,7 +1734,11 @@ pub fn cheapest_row_spec(
     let max_warps = facts.max_threads_per_block.min(1024) / 32;
     let candidates: Vec<u32> = match spec {
         RowPriceSpec::Sinkhorn(_) => (1..=max_warps).collect(),
-        RowPriceSpec::BlockQuantize(bq) if bq.dual_orientation => vec![4],
+        RowPriceSpec::BlockQuantize { spec: bq, .. } if bq.dual_orientation => vec![4],
+        RowPriceSpec::BlockQuantize { scale_group_blocks: 4, .. } => [4u32, 8, 16, 32]
+            .into_iter()
+            .filter(|w| *w <= max_warps)
+            .collect(),
         // `ChunkedPrefixScan` restarts its prefix every `4 * threads_per_block`, so changing
         // `threads_per_block` alters the mathematical chunk boundaries; keep its planned tile.
         RowPriceSpec::ChunkedPrefixScan(_) => Vec::new(),
@@ -1672,6 +1836,24 @@ mod tests {
             let asked = GemmPlanRequest { requested_tile_n: 64, ..request(1024, 1024, 256) };
             assert_eq!(cheapest_gemm_request(asked, &facts).unwrap().requested_tile_n, 64);
         }
+    }
+
+    /// An H100's dense products, laid as a framework's kernels lie (B `[K, N]`), take K tiles of whole 128-byte rows:
+    /// a prefill's 128 x 256 tiles at 64 or more, which ran at 1.8 times the rate of the 16 a tie of prices kept, and a
+    /// decode's 64-row tiles at 64 or more, not 48 (96-byte rows, two thirds of 128's rate). A K tile asked for stays.
+    #[test]
+    fn an_h100_product_takes_k_tiles_of_whole_swizzle_rows() {
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let tile_k = |req: GemmPlanRequest| {
+            let (_, plan, _) = cheapest_gemm_request_for_layout(req, &h100, (true, 1), GemmReads::NONE, |_, _| Ok(()))
+                .unwrap();
+            plan.tile_k
+        };
+        for (m, n, k) in [(4160, 24576, 4096), (2112, 4096, 12288), (64, 24576, 4096), (64, 4096, 4096)] {
+            let found = tile_k(GemmPlanRequest { persistent: true, ..request(m, n, k) });
+            assert!(found >= 64 && found.is_multiple_of(64), "{m}x{n}x{k}: K tile {found}");
+        }
+        assert_eq!(tile_k(GemmPlanRequest { persistent: true, requested_tile_k: 16, ..request(4160, 24576, 4096) }), 16);
     }
 
     /// Sides the planner would not pick itself, and asked sides its own choice of the others does not fit, are searched.
@@ -1919,6 +2101,9 @@ mod tests {
                 // What is asked for stays.
                 let asked = AttentionPlanRequest { requested_block_kv: 32, ..req };
                 assert_eq!(cheapest_attention_request(asked, &facts).unwrap().requested_block_kv, 32);
+                // fp32 operands are priced on the family their TF32 products run on, Hopper's and Blackwell's too.
+                let fp32 = AttentionPlanRequest { dtype: MmaDType::Tf32, ..req };
+                assert!(rank(cheapest_attention_request(fp32, &facts).unwrap()).is_some(), "{sm:?} tf32");
             }
         }
     }
@@ -2149,35 +2334,41 @@ mod tests {
                     16,
                 ),
                 (
-                    RowPriceSpec::MhcCollapsedNorm(MhcCollapsedNormSpec {
-                        target_sm: sm,
-                        io_dtype: ReductionIoDType::Bf16,
-                        streams: 4,
-                        has_weight: true,
-                        weight_offset: false,
-                        after_cast: false,
-                        backward: false,
-                        has_read_cotangent: false,
-                        accurate: false,
-                        uses_pdl: false,
-                        threads_per_block: 0,
-                        row_width_hint: 4096,
-                    }),
+                    RowPriceSpec::MhcCollapsedNorm(
+                        MhcCollapsedNormSpec {
+                            target_sm: sm,
+                            io_dtype: ReductionIoDType::Bf16,
+                            streams: 4,
+                            has_weight: true,
+                            weight_offset: false,
+                            after_cast: false,
+                            backward: false,
+                            has_read_cotangent: false,
+                            accurate: false,
+                            uses_pdl: false,
+                            threads_per_block: 0,
+                            row_width_hint: 4096,
+                        },
+                        MhcCollapsedOptions::default(),
+                    ),
                     1024,
                     4096,
                 ),
                 (
-                    RowPriceSpec::MhcStreamMix(MhcStreamMixSpec {
-                        target_sm: sm,
-                        io_dtype: ReductionIoDType::Bf16,
-                        branch_dtype: ReductionIoDType::Bf16,
-                        kind: StreamMixKind::MhcResidualMix,
-                        streams: 4,
-                        backward: false,
-                        uses_pdl: false,
-                        threads_per_block: 0,
-                        row_width_hint: 4096,
-                    }),
+                    RowPriceSpec::MhcStreamMix(
+                        MhcStreamMixSpec {
+                            target_sm: sm,
+                            io_dtype: ReductionIoDType::Bf16,
+                            branch_dtype: ReductionIoDType::Bf16,
+                            kind: StreamMixKind::MhcResidualMix,
+                            streams: 4,
+                            backward: false,
+                            uses_pdl: false,
+                            threads_per_block: 0,
+                            row_width_hint: 4096,
+                        },
+                        MhcStreamMixOptions::default(),
+                    ),
                     1024,
                     4096,
                 ),
@@ -2298,24 +2489,30 @@ mod tests {
             ];
             if facts.supports_fp8 {
                 cases.push((
-                    RowPriceSpec::BlockQuantize(BlockQuantizeSpec {
-                        target_sm: sm,
-                        io_dtype: ReductionIoDType::Bf16,
-                        format: BlockQuantFormat::MxFp8,
-                        transpose: false,
-                        tiled_scales: false,
-                        dual_orientation: false,
-                        tiled_scales_col: false,
-                        batched: false,
-                        has_live: false,
-                        rounded_to: None,
-                        dynamic_tensor_scale: false,
-                        fused_gated_swiglu: false,
-                        keep_activation: false,
-                        accurate: false,
-                        uses_pdl: false,
-                        threads_per_block: 0,
-                    }),
+                    RowPriceSpec::BlockQuantize {
+                        spec: BlockQuantizeSpec {
+                            target_sm: sm,
+                            io_dtype: ReductionIoDType::Bf16,
+                            format: BlockQuantFormat::MxFp8,
+                            transpose: false,
+                            tiled_scales: false,
+                            dual_orientation: false,
+                            tiled_scales_col: false,
+                            batched: false,
+                            has_live: false,
+                            rounded_to: None,
+                            dynamic_tensor_scale: false,
+                            fused_gated_swiglu: false,
+                            keep_activation: false,
+                            accurate: false,
+                            uses_pdl: false,
+                            threads_per_block: 0,
+                        },
+                        input_parts: 1,
+                        decoded_dtype: None,
+                        kept_dtype: None,
+                        scale_group_blocks: 1,
+                    },
                     1024,
                     4096,
                 ));
@@ -2361,7 +2558,13 @@ mod tests {
             row_width_hint: 64,
         };
         let mix_plan = validate_mhc_stream_mix_spec(mix_spec, sm103).unwrap();
-        let (_, _, _, mix_smem, _) = row_launch_work(RowPriceSpec::MhcStreamMix(mix_spec), 64, 64, &sm103).unwrap();
+        let (_, _, _, mix_smem, _) = row_launch_work(
+            RowPriceSpec::MhcStreamMix(mix_spec, MhcStreamMixOptions::default()),
+            64,
+            64,
+            &sm103,
+        )
+        .unwrap();
         assert_eq!(mix_smem, mix_plan.stage_smem_bytes);
         assert_eq!(mix_smem, 66_048);
 
@@ -2402,13 +2605,89 @@ mod tests {
         let (w_bwd, ..) = row_launch_work(
             RowPriceSpec::MixedSources(
                 ms_anch,
-                MixedSourcesOptions { backward: true, last_partial: true, emit_stream: true },
+                MixedSourcesOptions {
+                    backward: true,
+                    last_partial: true,
+                    emit_stream: true,
+                    ..Default::default()
+                },
             ),
             16,
             256,
             &sm103,
         )
         .unwrap();
+        let (w_tbl_fwd, ..) = row_launch_work(
+            RowPriceSpec::MixedSources(
+                ms_anch,
+                MixedSourcesOptions { table_rows: 8, ..Default::default() },
+            ),
+            1024,
+            2560,
+            &sm103,
+        )
+        .unwrap();
+        let (w_mat_fwd, ..) = row_launch_work(
+            RowPriceSpec::MixedSources(ms_anch, MixedSourcesOptions::default()),
+            1024,
+            2560,
+            &sm103,
+        )
+        .unwrap();
+        assert!(
+            w_tbl_fwd.device_bytes < w_mat_fwd.device_bytes,
+            "table-folded mixed_sources must cut device traffic vs materialized tables"
+        );
+        let bq_g4 = cheapest_row_spec(
+            RowPriceSpec::BlockQuantize {
+                spec: BlockQuantizeSpec {
+                    target_sm: TargetSm::Sm103a,
+                    io_dtype: ReductionIoDType::Bf16,
+                    format: BlockQuantFormat::MxFp8,
+                    transpose: false,
+                    tiled_scales: false,
+                    dual_orientation: false,
+                    tiled_scales_col: false,
+                    batched: false,
+                    has_live: false,
+                    rounded_to: None,
+                    dynamic_tensor_scale: false,
+                    fused_gated_swiglu: false,
+                    keep_activation: false,
+                    accurate: false,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                },
+                input_parts: 1,
+                decoded_dtype: None,
+                kept_dtype: None,
+                scale_group_blocks: 4,
+            },
+            1024,
+            2048,
+            &sm103,
+        )
+        .unwrap();
+        assert!(bq_g4.requested_threads() >= 128 && bq_g4.requested_threads().is_multiple_of(128));
+        let rm_best = cheapest_row_spec(
+            RowPriceSpec::RowMap {
+                spec: RowMapSpec {
+                    target_sm: TargetSm::Sm103a,
+                    accurate: false,
+                    uses_pdl: false,
+                    threads_per_block: 0,
+                    row_width_hint: 2560,
+                },
+                io_bytes: 8,
+                row_sums: 1,
+                ops: 6,
+            },
+            1024,
+            2560,
+            &sm103,
+        )
+        .unwrap();
+        assert!(rm_best.requested_threads() >= 32);
         assert_eq!(w_plain.whole_reductions, 16.0 * 8.0);
         assert_eq!(w_anch.whole_reductions, 16.0 * 8.0);
         assert!(w_anch.device_bytes > w_plain.device_bytes, "anchored+shifted must include bias and state bytes");

@@ -1,5 +1,6 @@
 //! Programs compiled for a device compute what their operations are defined as, by the code that a device would run.
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use rime_ptx::codegen::inst::{PtxStmt, parse_ptx_body};
@@ -28,7 +29,8 @@ pub(crate) const B200: DeviceTarget = DeviceTarget {
     sm_count: 1,
     clock_mhz: 0,
     smem_per_block_optin: 227 * 1024,
-    l2_bytes: 0,
+    // What its driver says.
+    l2_bytes: 132_644_864,
     driver_ptx_major: 9,
     driver_ptx_minor: 0,
 };
@@ -166,6 +168,7 @@ fn steps(compiled: &Compiled, steps_: &[Step], memory: &mut [Vec<u8>], peer: &dy
                 memory[writes[0]].clone_from(&ins[0]);
             }
             Action::Zero => memory[writes[0]].fill(0),
+            Action::Transfer { channel, .. } => panic!("a transfer on channel {channel}, which these programs have none of"),
             Action::Exchange(what, shapes) => {
                 let given = |tensor: &usize| compiled.inputs.contains(tensor) || compiled.outputs.contains(tensor);
                 assert!(!reads.iter().chain(writes).any(given), "an exchange of what the caller gives");
@@ -235,8 +238,13 @@ pub(crate) fn run(compiled: &Compiled, inputs: &Held) -> Held {
 
 /// `program` for a device, and the results of each there and by definition, for arguments that `random` makes.
 fn both(program: &Program, random: &mut Random) -> (Compiled, Held, Held) {
+    both_on(program, random, B200)
+}
+
+/// As [`both`], for `device`.
+fn both_on(program: &Program, random: &mut Random, device: DeviceTarget) -> (Compiled, Held, Held) {
     let options = Options { partitions: program.partitions, ..Options::default() };
-    let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let on = Target { device: Some(device), devices: vec![0], ..Target::default() };
     let device = compile(program.clone(), &options, &on).unwrap_or_else(|why| panic!("{why}\n{program:#?}"));
     let defined = compile(program.clone(), &options, &Target::default()).expect("a program");
     let given = |_| device.inputs.iter().map(|tensor| random.tensor(&device.tensors[*tensor].shape)).collect();
@@ -314,6 +322,7 @@ impl Maker {
             bodies: vec![Body::default()],
             replicas: 1,
             partitions: 1,
+            origins: BTreeMap::new(),
         };
         Self { program, random: Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1), scope: Vec::new() }
     }
@@ -1386,6 +1395,70 @@ fn loops_that_wait_for_nothing_of_each_other_are_launched_together() {
     assert_eq!(launches(true), launches(false));
 }
 
+/// What a program holds of memory is said step by step: the stack that a scan's turns write a row each of is its loop's,
+/// what a tensor holds was made where the program's locations say, with the names `checkpoint_name` gave it, and each
+/// tensor is used between its first and last step. The bytes an executable is serialized as say the same.
+#[test]
+fn a_plan_says_where_each_tensor_was_made_and_which_a_scan_stacks() {
+    let (rows, row, int) = ("tensor<4x8xf32>", "tensor<1x8xf32>", "tensor<i32>");
+    let module = format!(
+        "\"builtin.module\"() ({{
+           \"func.func\"() <{{sym_name = \"main\", function_type = ({rows}) -> {rows}}}> ({{
+             ^bb0(%xs: {rows}):
+             %kept = \"stablehlo.tanh\"(%xs) {{mhlo.frontend_attributes = {{checkpoint_name.0.kept = \"\"}}}}
+               : ({rows}) -> {rows} loc(#loc1)
+             %zero = \"stablehlo.constant\"() <{{value = dense<0.0> : {rows}}}> : () -> {rows}
+             %first = \"stablehlo.constant\"() <{{value = dense<0> : {int}}}> : () -> {int}
+             %r:2 = \"stablehlo.while\"(%first, %zero) ({{
+               ^bb0(%i: {int}, %ys: {rows}):
+               %four = \"stablehlo.constant\"() <{{value = dense<4> : {int}}}> : () -> {int}
+               %go = \"stablehlo.compare\"(%i, %four) <{{comparison_direction = #stablehlo<comparison_direction LT>}}>
+                 : ({int}, {int}) -> tensor<i1>
+               \"stablehlo.return\"(%go) : (tensor<i1>) -> ()
+             }}, {{
+               ^bb0(%i: {int}, %ys: {rows}):
+               %c0 = \"stablehlo.constant\"() <{{value = dense<0> : {int}}}> : () -> {int}
+               %one = \"stablehlo.dynamic_slice\"(%kept, %i, %c0) <{{slice_sizes = array<i64: 1, 8>}}>
+                 : ({rows}, {int}, {int}) -> {row}
+               %sine = \"stablehlo.sine\"(%one) : ({row}) -> {row}
+               %next = \"stablehlo.dynamic_update_slice\"(%ys, %sine, %i, %c0) : ({rows}, {row}, {int}, {int}) -> {rows}
+               %step = \"stablehlo.constant\"() <{{value = dense<1> : {int}}}> : () -> {int}
+               %j = \"stablehlo.add\"(%i, %step) : ({int}, {int}) -> {int}
+               \"stablehlo.return\"(%j, %next) : ({int}, {rows}) -> ()
+             }}) : ({int}, {rows}) -> ({int}, {rows})
+             %out = \"stablehlo.negate\"(%r#1) : ({rows}) -> {rows} loc(#loc2)
+             \"func.return\"(%out) : ({rows}) -> ()
+           }}) : () -> ()
+         }}) : () -> ()
+         #loc1 = loc(\"jit(scan)/tanh\"(\"scan.py\":12:3))
+         #loc2 = loc(callsite(\"jit(scan)/negate\" at \"scan.py\":20:1))"
+    );
+    let program = Program::read(module.as_bytes()).expect("a program");
+    let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let compiled = compile(program, &Options::default(), &on).expect("a program");
+    let plan = crate::plan::of(&compiled);
+    let named = |name: &str| {
+        let found = plan.tensors.iter().find(|held| held.origin.name.as_deref() == Some(name));
+        found.unwrap_or_else(|| panic!("{name} in {}", crate::plan::json(&plan)))
+    };
+    let kept = named("jit(scan)/tanh");
+    let kept_where = (kept.origin.names.clone(), kept.origin.source.clone());
+    assert_eq!(kept_where, (vec!["kept".to_owned()], Some(("scan.py".into(), 12))));
+    let out = named("jit(scan)/negate");
+    assert_eq!((out.kind, out.number), ("output", Some(0)));
+    let [looped] = &plan.loops[..] else { panic!("one loop: {:?}", plan.loops) };
+    assert_eq!((plan.steps[looped.start].kind, plan.steps[looped.end].kind), ("loop_start", "loop_end"));
+    let [stack] = looped.stacked[..] else { panic!("one stack: {looped:?}") };
+    assert!(plan.steps[looped.start + 1..looped.end].iter().any(|step| step.writes.contains(&stack)));
+    for (nth, held) in plan.tensors.iter().enumerate() {
+        let Some((first, last)) = held.used else { continue };
+        let uses = |step: &crate::plan::Said| step.reads.contains(&nth) || step.writes.contains(&nth);
+        assert!(uses(&plan.steps[first]) && uses(&plan.steps[last]) && first <= last, "{nth}: {held:?}");
+    }
+    let bytes = crate::serial::write(&compiled, (&[], &[]), &[0], Some(&B200)).expect("its bytes");
+    assert_eq!(crate::plan::plan(&bytes).expect("a plan"), crate::plan::json(&plan));
+}
+
 /// Updates in place of tensors that neither of them reads are one kernel: a program that writes a row of two pools it
 /// takes over launches as many kernels as one that writes a row of one.
 #[test]
@@ -1503,6 +1576,203 @@ fn long_reductions_and_products_are_folded_in_pieces() {
     assert_eq!(found[0][2].len(), 4);
 }
 
+/// A long fold of a few rows, as a sampler's over a vocabulary, is folded first in a piece for each warp the device holds,
+/// so that all of its threads read at once: pieces of a thousand turns a thread had most of the device wait.
+#[test]
+fn a_long_fold_of_few_rows_is_shared_by_all_the_threads_of_the_device() {
+    let mut maker = Maker::new(2);
+    let x = maker.param(Element::F32, &[4, 40000]);
+    let sums = maker.reduce(0, x, &[1], Binary::Add, 0);
+    let program = maker.returns(&[sums]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    let first = compiled.steps.iter().find(launched).expect("a launch");
+    let pieces: usize = first.writes.iter().map(|tensor| compiled.tensors[*tensor].shape.count()).sum();
+    let warps = B200.sm_count as usize * 2048 / 32;
+    assert!(pieces >= warps, "{pieces} pieces, for {warps} warps");
+    near(&found, &want, &compiled);
+}
+
+/// A norm of each head that the queries' heads and the keys' each scale by is folded in each of the two loops that ask
+/// for its elements of their own: the norms and the heads scaled by them are one launch.
+#[test]
+fn a_norm_of_each_head_is_folded_in_each_loop_that_asks_for_its_heads() {
+    let mut maker = Maker::new(5);
+    let x = maker.param(Element::F32, &[16, 40, 128]);
+    let squares = maker.op(0, Op::Binary(Binary::Multiply), &[x, x], (Element::F32, &[16, 40, 128]));
+    let sums = maker.reduce(0, squares, &[2], Binary::Add, 0);
+    let one = maker.splat(0, Element::F32, &[16, 40], 1);
+    let norms = maker.op(0, Op::Binary(Binary::Add), &[sums, one], (Element::F32, &[16, 40]));
+    let norms = maker.op(0, Op::Unary(Unary::Rsqrt), &[norms], (Element::F32, &[16, 40]));
+    let heads = |maker: &mut Maker, first: u64, count: u64| {
+        let slice = |maker: &mut Maker, of: Value, dims: &[u64]| {
+            let start = [0, first, 0][..dims.len()].to_vec();
+            maker.op(0, Op::Slice { start, stride: vec![1; dims.len()] }, &[of], (Element::F32, dims))
+        };
+        let x = slice(maker, x, &[16, count, 128]);
+        let norms = slice(maker, norms, &[16, count]);
+        let norms = maker.op(0, Op::Broadcast { dims: vec![0, 1] }, &[norms], (Element::F32, &[16, count, 128]));
+        maker.op(0, Op::Binary(Binary::Multiply), &[x, norms], (Element::F32, &[16, count, 128]))
+    };
+    let (queries, keys) = (heads(&mut maker, 0, 32), heads(&mut maker, 32, 8));
+    let program = maker.returns(&[queries, keys]);
+    let (compiled, found, want) = both_on(&program, &mut maker.random, DeviceTarget { sm_count: 148, ..B200 });
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 1);
+    near(&found, &want, &compiled);
+}
+
+/// Small loops that each need all of the one before them, as a sum, what is left of each element less it, and the sum of
+/// those, are phases of one launch.
+#[test]
+fn a_chain_of_small_loops_is_one_launch() {
+    let mut maker = Maker::new(7);
+    let x = maker.param(Element::S32, &[16]);
+    let sum = maker.reduce(0, x, &[0], Binary::Add, 0);
+    let wide = maker.op(0, Op::Broadcast { dims: Vec::new() }, &[sum], (Element::S32, &[16]));
+    let left = maker.op(0, Op::Binary(Binary::Subtract), &[x, wide], (Element::S32, &[16]));
+    let again = maker.reduce(0, left, &[0], Binary::Maximum, i64::from(i32::MIN));
+    let program = maker.returns(&[left, again]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 1);
+    assert!(found == want);
+}
+
+/// Folds of few turns that the threads of a warp would share, each row's sum of a few hundred and each sum's place among
+/// the others, are each folded by a thread alone where that makes them phases of one launch: the launch they save is
+/// worth more than the turns that a warp would.
+#[test]
+fn short_folds_are_folded_alone_as_phases_of_one_launch() {
+    let mut maker = Maker::new(13);
+    let x = maker.param(Element::S32, &[64, 512]);
+    let sums = maker.reduce(0, x, &[1], Binary::Add, 0);
+    let mine = maker.op(0, Op::Broadcast { dims: vec![0] }, &[sums], (Element::S32, &[64, 64]));
+    let other = maker.op(0, Op::Broadcast { dims: vec![1] }, &[sums], (Element::S32, &[64, 64]));
+    let below = maker.op(0, Op::Compare(Compare::Lt), &[other, mine], (Element::Pred, &[64, 64]));
+    let below = maker.op(0, Op::Convert, &[below], (Element::S32, &[64, 64]));
+    let places = maker.reduce(0, below, &[1], Binary::Add, 0);
+    let program = maker.returns(&[places]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 1);
+    assert!(found == want);
+}
+
+/// A product whose kernel's blocks leave most of a device's processors idle, as a router's of a few rows into a few
+/// experts, is folded in loops over the device, which read it again from L2; one of many tiles is the kernel's, and so
+/// is the router's on a device of one processor.
+#[test]
+fn a_product_of_a_few_blocks_is_folded_in_loops() {
+    let on = |device: DeviceTarget, rows: u64, columns: u64, depth: u64| {
+        let mut maker = Maker::new(3);
+        let (x, w) = (maker.param(Element::Bf16, &[rows, depth]), maker.param(Element::Bf16, &[depth, columns]));
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
+        let y = maker.op(0, Op::Dot(dot), &[x, w], (Element::Bf16, &[rows, columns]));
+        let program = maker.returns(&[y]);
+        let (compiled, found, want) = both_on(&program, &mut maker.random, device);
+        near(&found, &want, &compiled);
+        let names = compiled.steps.iter().filter_map(|step| match &step.action {
+            Action::Launch(kernel) => Some(kernel.name.clone()),
+            _ => None,
+        });
+        names.collect::<BTreeSet<String>>()
+    };
+    let launched = |rows, columns, depth, processors| on(DeviceTarget { sm_count: processors, ..B200 }, rows, columns, depth);
+    let loops = BTreeSet::from(["loops".to_owned()]);
+    assert_eq!(launched(32, 16, 1024, 148), loops);
+    assert!(!launched(32, 16, 1024, 1).contains("loops"));
+    // No tile is of more than 256 rows, nor fits the re-reads of this many in L2.
+    assert!(!launched(512, 256, 64, 1).contains("loops"));
+    // An A10's and an L4's, of the L2 their drivers say, which rime-facts had no size for.
+    for (sm_minor, processors, l2) in [(6, 72, 6 << 20), (9, 58, 48 << 20)] {
+        let device = DeviceTarget { sm_major: 8, sm_minor, arch_suffix: ArchSuffix::Base, sm_count: processors, ..B200 };
+        assert_eq!(on(DeviceTarget { smem_per_block_optin: 99 * 1024, l2_bytes: l2, ..device }, 32, 16, 1024), loops);
+    }
+}
+
+/// A small loops that updates in place what the program is given, at a place that the loops before it found, is a phase
+/// after them, as an expert router's places of its rows are written where their counts say: the update is of a copy.
+#[test]
+fn a_chain_of_small_loops_that_updates_in_place_is_one_launch() {
+    let mut maker = Maker::new(7);
+    let (x, into) = (maker.param(Element::S32, &[16]), maker.param(Element::S32, &[16]));
+    let sum = maker.reduce(0, x, &[0], Binary::Add, 0);
+    let row = maker.op(0, Op::Reshape, &[sum], (Element::S32, &[1]));
+    let updated = maker.op(0, Op::DynamicUpdateSlice, &[into, row, sum], (Element::S32, &[16]));
+    let program = maker.returns(&[sum, updated]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 1);
+    assert!(found == want);
+}
+
+/// Where small loops update in place a constant, as an expert router's places of its rows are written into zeros, the
+/// constant is copied in a phase before theirs, of one launch with the loops before them, and not by a copy of its own.
+#[test]
+fn a_constant_that_small_loops_update_is_copied_in_a_phase_of_theirs() {
+    let mut maker = Maker::new(7);
+    let x = maker.param(Element::S32, &[16]);
+    let zeros = maker.splat(0, Element::S32, &[16], 0);
+    let sum = maker.reduce(0, x, &[0], Binary::Add, 0);
+    let row = maker.op(0, Op::Reshape, &[sum], (Element::S32, &[1]));
+    let updated = maker.op(0, Op::DynamicUpdateSlice, &[zeros, row, sum], (Element::S32, &[16]));
+    let program = maker.returns(&[sum, updated]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    let copied = |step: &&Step| matches!(step.action, Action::Copy);
+    assert_eq!((compiled.steps.iter().filter(launched).count(), compiled.steps.iter().filter(copied).count()), (1, 0));
+    assert!(found == want);
+}
+
+/// A product folded in loops, as a router's of a few rows into a few experts is, is folded in the steps of what is made of
+/// it, beside what else that launch makes: its scores and the rows the experts take are one launch.
+#[test]
+fn a_product_in_loops_is_folded_in_what_is_made_of_it() {
+    let mut maker = Maker::new(5);
+    let (x, w) = (maker.param(Element::F32, &[32, 1, 1024]), maker.param(Element::F32, &[1024, 16]));
+    let dot = Dot { batch: Vec::new(), contract: vec![(2, 0)], tf32: false };
+    let product = maker.op(0, Op::Dot(dot), &[x, w], (Element::F32, &[32, 1, 16]));
+    let half = maker.splat(0, Element::F32, &[32, 1, 16], 2);
+    let scores = maker.op(0, Op::Binary(Binary::Divide), &[product, half], (Element::F32, &[32, 1, 16]));
+    let scores = maker.op(0, Op::Reshape, &[scores], (Element::F32, &[32, 16]));
+    let rows = maker.op(0, Op::Convert, &[x], (Element::Bf16, &[32, 1, 1024]));
+    let program = maker.returns(&[scores, rows]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    near(&found, &want, &compiled);
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 1);
+}
+
+/// A short line, as an expert router's 64 choices are, is sorted in loops of an element a thread, which are phases of a
+/// launch with the loops before and after them, and not a sort's launch of its own; alike elements keep their order.
+#[test]
+fn a_short_line_is_sorted_in_phases_beside_its_neighbors() {
+    let mut maker = Maker::new(11);
+    let chosen = maker.param(Element::S32, &[32, 2]);
+    let flat = maker.op(0, Op::Reshape, &[chosen], (Element::S32, &[64]));
+    let few = maker.splat(0, Element::S32, &[64], 15);
+    let few = maker.op(0, Op::Binary(Binary::And), &[flat, few], (Element::S32, &[64]));
+    let keys = maker.op(0, Op::Convert, &[few], (Element::U16, &[64]));
+    let places = maker.op(0, Op::Iota { dim: 0 }, &[], (Element::S32, &[64]));
+    let less = maker.body(&[]);
+    let args = [Element::U16, Element::U16, Element::S32, Element::S32].map(|element| maker.value(element, &[]));
+    let before = maker.op(less, Op::Compare(Compare::Lt), &args[..2], (Element::Pred, &[]));
+    (maker.program.bodies[less].args, maker.program.bodies[less].results) = (args.to_vec(), vec![before]);
+    let sorted = [keys, places].map(|value| maker.like(value));
+    maker.node(0, Op::Sort { dim: 0, body: less }, &[keys, places], sorted.to_vec());
+    let one = maker.splat(0, Element::S32, &[64], 1);
+    let after = maker.op(0, Op::Binary(Binary::Add), &[sorted[1], one], (Element::S32, &[64]));
+    let program = maker.returns(&[sorted[0], after]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    let launched = compiled.steps.iter().filter_map(|step| match &step.action {
+        Action::Launch(kernel) => Some(kernel.name.as_str()),
+        _ => None,
+    });
+    assert_eq!(launched.collect::<Vec<&str>>(), ["loops"]);
+    assert!(found == want);
+}
+
 /// A fold whose one asker takes each of its elements once is folded in the asker's own steps, so that it and what is
 /// made of it are one launch.
 #[test]
@@ -1513,6 +1783,53 @@ fn what_is_made_of_a_fold_is_made_where_it_is_folded() {
     let tanh = maker.op(0, Op::Unary(Unary::Tanh), &[sums], (Element::F32, &[16]));
     let wide = maker.op(0, Op::Broadcast { dims: vec![0] }, &[tanh], (Element::F32, &[16, 300]));
     let y = maker.op(0, Op::Binary(Binary::Multiply), &[x, wide], (Element::F32, &[16, 300]));
+    let program = maker.returns(&[y]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 2);
+    near(&found, &want, &compiled);
+}
+
+/// A row's norm, which each of its elements is divided by, is folded in the loop that divides them, and that loop's
+/// threads go over the row again after it: the norm and the row it is of are one launch.
+#[test]
+fn a_rows_norm_and_what_is_divided_by_it_are_one_launch() {
+    let mut maker = Maker::new(5);
+    let (x, scale) = (maker.param(Element::F32, &[16, 300]), maker.param(Element::F32, &[300]));
+    let of = (Element::F32, &[16, 300][..]);
+    let squares = maker.op(0, Op::Binary(Binary::Multiply), &[x, x], of);
+    let sums = maker.reduce(0, squares, &[1], Binary::Add, 0);
+    let row = (Element::F32, &[16][..]);
+    let count = maker.splat(0, Element::F32, &[16], 300);
+    let mean = maker.op(0, Op::Binary(Binary::Divide), &[sums, count], row);
+    let tiny = maker.splat(0, Element::F32, &[16], 1);
+    let mean = maker.op(0, Op::Binary(Binary::Add), &[mean, tiny], row);
+    let norm = maker.op(0, Op::Unary(Unary::Rsqrt), &[mean], row);
+    let wide = maker.op(0, Op::Broadcast { dims: vec![0] }, &[norm], of);
+    let scale = maker.op(0, Op::Broadcast { dims: vec![1] }, &[scale], of);
+    let y = maker.op(0, Op::Binary(Binary::Multiply), &[x, wide], of);
+    let y = maker.op(0, Op::Binary(Binary::Multiply), &[y, scale], of);
+    let program = maker.returns(&[y]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 1);
+    near(&found, &want, &compiled);
+}
+
+/// A softmax over rows: what is divided by the sum of a row's exponentials, and those exponentials of each element less
+/// the row's largest, are each a launch that folds what it is divided by or less, and goes over the row after it.
+#[test]
+fn a_softmax_is_two_launches() {
+    let mut maker = Maker::new(5);
+    let x = maker.param(Element::F32, &[16, 300]);
+    let of = (Element::F32, &[16, 300][..]);
+    let largest = maker.reduce(0, x, &[1], Binary::Maximum, -1_000_000);
+    let largest = maker.op(0, Op::Broadcast { dims: vec![0] }, &[largest], of);
+    let less = maker.op(0, Op::Binary(Binary::Subtract), &[x, largest], of);
+    let exps = maker.op(0, Op::Unary(Unary::Exp), &[less], of);
+    let sums = maker.reduce(0, exps, &[1], Binary::Add, 0);
+    let sums = maker.op(0, Op::Broadcast { dims: vec![0] }, &[sums], of);
+    let y = maker.op(0, Op::Binary(Binary::Divide), &[exps, sums], of);
     let program = maker.returns(&[y]);
     let (compiled, found, want) = both(&program, &mut maker.random);
     let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
@@ -1585,10 +1902,20 @@ fn what_rime_recognizes_runs_as_its_kernel() {
     let weights = maker.op(0, Op::Broadcast { dims: vec![1] }, &[w32], wide);
     let scaled = maker.op(0, Op::Binary(Binary::Multiply), &[normed, weights], wide);
     let out = maker.op(0, Op::Convert, &[scaled], (Element::Bf16, &[rows, cols]));
-    let program = maker.returns(&[out]);
+    let mut program = maker.returns(&[out]);
+    let made: Vec<Value> = program.bodies[program.main().body].nodes.iter().flat_map(|node| node.results.clone()).collect();
+    for value in made {
+        let origin = crate::program::Origin { name: Some(format!("made {value}")), ..Default::default() };
+        program.origins.insert(value, origin);
+    }
     let (compiled, found, want) = both(&program, &mut maker.random);
     let is_norm = |step: &Step| matches!(&step.action, Action::Launch(kernel) if kernel.name == "rime.row_norm_fwd");
     assert_eq!(count(&compiled.steps, &is_norm), 1);
+    // What recognition makes anew was made where what it stands for was.
+    let plan = crate::plan::of(&compiled);
+    for held in plan.tensors.iter().filter(|held| matches!(held.kind, "temporary" | "output")) {
+        assert!(held.origin.name.is_some(), "{held:?} in {}", crate::plan::json(&plan));
+    }
     // Its definition is a function of its own, which reads nothing but its arguments.
     compiled.program.clone().checked().expect("a program whose functions read only their own");
     let numbers = |bytes: &[u8]| -> Vec<f64> { bytes.as_chunks::<2>().0.iter().map(|two| Number::read(Element::Bf16, two).float()).collect() };

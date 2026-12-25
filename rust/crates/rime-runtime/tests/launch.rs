@@ -10,17 +10,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use common::{CLUSTERED, SPLIT_K, gemm, image, load, rmsnorm};
+use common::{CLUSTERED, SPLIT_K, dense, gemm, gemm_of, image, load, rmsnorm};
 use cuda_core::{Context, DeviceAllocation, DriverError, RawDeviceBuffer, sys};
 use libloading::Library;
 use rime_facts::TargetSm;
 use rime_ffi::FfiError;
 use rime_graph::PlanError;
-use rime_ptx::codegen::ir::GeneratedKernel;
+use rime_ptx::codegen::gemm::GemmPlanRequest;
+use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::tma::{decode_buffer_contracts, encode_buffer_contracts};
 use rime_runtime::{
-    BufferDType, Gpu, Graph, Kernel, Launch, RuntimeError, Scalar, Step, Stream, Tensor, Value,
+    BufferDType, Gpu, Graph, Host, Kernel, Launch, RuntimeError, Scalar, Step, Stream, Tensor, Value,
 };
 
 const TARGET: TargetSm = TargetSm::Sm103a;
@@ -419,6 +420,53 @@ fn copies_to_the_host_go_on_the_stream_and_wait_for_nothing() {
     driver.assert_no_misuse();
 }
 
+/// What a test's host was sent, by channel, and what it gives back.
+struct Recorder {
+    sent: Mutex<Vec<(i64, Vec<u8>)>>,
+    gives: Vec<u8>,
+}
+
+impl Host for Recorder {
+    fn send(&self, channel: i64, bytes: &[u8]) -> Result<(), String> {
+        self.sent.lock().unwrap_or_else(PoisonError::into_inner).push((channel, bytes.to_vec()));
+        Ok(())
+    }
+
+    fn receive(&self, _: i64, into: &mut [u8]) -> Result<(), String> {
+        into.copy_from_slice(&self.gives[..into.len()]);
+        Ok(())
+    }
+}
+
+/// A step sends to the host and receives from it where it says, each once all before it is done, and in a loop at every
+/// turn; one that has no host for that says so.
+#[test]
+fn transfers_call_the_host_where_the_step_has_them() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut stream = gpu.stream().unwrap();
+    let mut step = Step::new();
+    let given = step.argument(BufferDType::F32, &[4]).unwrap();
+    let got = step.argument(BufferDType::F32, &[4]).unwrap();
+    step.transfer(1, Some(given), true).unwrap();
+    step.repeat(2, |step| step.transfer(2, Some(given), true)).unwrap();
+    step.transfer(3, Some(got), false).unwrap();
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    let (values, back) = ([1f32, 2.0, 3.0, 4.0], [5f32, 6.0, 7.0, 8.0]);
+    let a = gpu.from_host(&mut stream, BufferDType::F32, &[4], &values).unwrap();
+    let b = gpu.uninitialized(&mut stream, BufferDType::F32, &[4]).unwrap();
+    let bytes = |of: &[f32]| -> Vec<u8> { of.iter().flat_map(|value| value.to_le_bytes()).collect() };
+    let host = Recorder { sent: Mutex::new(Vec::new()), gives: bytes(&back) };
+    stream.synchronize().unwrap();
+    stream.replay_with(&mut graph, &[&a, &b], Some(&host)).unwrap();
+    let sent = host.sent.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert_eq!(sent, [(1, bytes(&values)), (2, bytes(&values)), (2, bytes(&values))]);
+    assert_eq!(b.to_host::<f32>(&mut stream).unwrap(), back);
+    let refused = stream.replay_with(&mut graph, &[&a, &b], None);
+    assert!(matches!(refused, Err(RuntimeError::Transfer { channel: 1, .. })), "{refused:?}");
+    driver.assert_no_misuse();
+}
+
 /// `y = a @ b.T` as a step of its own.
 fn product(kernel: &Kernel, a: &Tensor, b: &Tensor, y: &Tensor) -> Step {
     let mut step = Step::new();
@@ -466,7 +514,8 @@ fn a_step_runs_in_one_graph_with_only_the_waits_it_needs() {
     step.launch(&gemm, &[left, right], &[to], &[]).unwrap();
     let mut graph = gpu.compile(&mut stream, step).unwrap();
     let handle = driver.last("create-graph ");
-    let size = format!(" {}", graph.plan().plan.bytes);
+    let bytes = graph.plan().plan.bytes;
+    let size = format!(" {bytes}");
     let allocated = |line: &&String| line.starts_with("allocate ") && line.ends_with(&size);
     let workspace = driver.journal().iter().rev().find(allocated).unwrap();
     let workspace = workspace.split(' ').nth(1).unwrap().to_owned();
@@ -507,7 +556,8 @@ fn a_step_runs_in_one_graph_with_only_the_waits_it_needs() {
     }
     drop((stream, graph));
     driver.wait_for(&format!("destroy-graph {handle}"));
-    driver.wait_for(&format!("free {workspace}"));
+    let mut stream = gpu.stream().unwrap();
+    had_again(&gpu, &mut stream, bytes as usize, workspace.parse().unwrap());
     driver.assert_no_misuse();
 }
 
@@ -524,7 +574,7 @@ fn a_replayed_graph_holds_its_buffers_until_it_is_done() {
     let mut graph = gpu
         .compile(&mut stream, product(&kernel, &a, &b, &y))
         .unwrap();
-    let freed = format!("free {}", address(&a));
+    let (at, bytes) = (address(&a), a.storage().len_bytes());
     let destroyed = format!("destroy-graph {}", driver.last("create-graph "));
     drop(kernel);
     driver.hold(handle);
@@ -537,13 +587,11 @@ fn a_replayed_graph_holds_its_buffers_until_it_is_done() {
     a.to_host::<u16>(&mut other).unwrap();
     drop((graph, a, b, y));
     std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(
-        (driver.position(&freed), driver.position(&destroyed)),
-        (None, None)
-    );
+    assert_eq!(driver.position(&destroyed), None);
+    assert!(other_than(&gpu, &mut other, bytes, at));
     driver.finish(handle);
     stream.synchronize().unwrap();
-    driver.wait_for(&freed);
+    had_again(&gpu, &mut other, bytes, at);
     driver.assert_no_misuse();
 }
 
@@ -794,7 +842,7 @@ fn a_dropped_graph_is_destroyed_and_hides_no_error() {
 /// Work that nothing could show to be done is not started, and its buffers are not held for it.
 #[test]
 fn work_is_not_started_without_an_event() {
-    let mut driver = Driver::take();
+    let driver = Driver::take();
     let gpu = Gpu::open(0).unwrap();
     let mut stream = gpu.stream().unwrap();
     let tensor = gpu.zeros(&mut stream, BufferDType::F32, &[4]).unwrap();
@@ -803,9 +851,41 @@ fn work_is_not_started_without_an_event() {
     driver.refuse_events(false);
     assert_driver_error(refused, sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY);
     assert_eq!(tensor.to_host::<f32>(&mut stream).unwrap(), [0.0; 4]);
-    let freed = format!("free {}", address(&tensor));
+    let (at, bytes) = (address(&tensor), tensor.storage().len_bytes());
     drop(tensor);
-    driver.wait_for(&freed);
+    had_again(&gpu, &mut stream, bytes, at);
+}
+
+/// Memory a tensor lets go of, once the device is done with it, is the next tensor's of its size, on any stream, and the
+/// driver neither frees nor allocates it again; a device that is let go of frees it.
+#[test]
+fn memory_let_go_of_is_another_tensors_without_the_driver() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let (mut stream, handle) = driver.stream(&gpu);
+    let mut other = gpu.stream().unwrap();
+    let first = gpu.zeros(&mut stream, BufferDType::F32, &[64]).unwrap();
+    stream.synchronize().unwrap();
+    let (at, bytes) = (address(&first), first.storage().len_bytes());
+    driver.hold(handle);
+    first.write(&mut stream, &[1.0f32; 64]).unwrap();
+    drop(first);
+    std::thread::sleep(Duration::from_millis(50));
+    stream.release_finished().unwrap();
+    assert!(other_than(&gpu, &mut other, bytes, at));
+    driver.finish(handle);
+    stream.synchronize().unwrap();
+    had_again(&gpu, &mut other, bytes, at);
+    let allocated = |driver: &mut Driver| driver.journal().iter().filter(|line| line.starts_with("allocate ")).count();
+    let before = allocated(&mut driver);
+    for _ in 0..8 {
+        let again = gpu.uninitialized(&mut stream, BufferDType::F32, &[64]).unwrap();
+        assert_eq!(address(&again), at);
+    }
+    assert_eq!((allocated(&mut driver), driver.position(&format!("free {at}"))), (before, None));
+    drop((stream, other, gpu));
+    driver.wait_for(&format!("free {at}"));
+    driver.assert_no_misuse();
 }
 
 /// Set once this is dropped, which may then panic.
@@ -835,6 +915,30 @@ impl Drop for Owner {
 }
 
 /// Waits for what a test expects of another thread. `what` is how it failed.
+/// Waits until a tensor of `bytes` on `stream` has the memory at `at`, which a tensor of as many let go of: of the
+/// next few tensors of that size, held together so that each has other memory than those before it, one has it. The
+/// one that has it is let go of last, for the next tensor of its size to have.
+fn had_again(gpu: &Gpu, stream: &mut Stream, bytes: usize, at: u64) {
+    const FEW: usize = 16;
+    wait_until("its memory is another tensor's", || {
+        let mut held = Vec::with_capacity(FEW);
+        for _ in 0..FEW {
+            let tensor = gpu.uninitialized(stream, BufferDType::U8, &[bytes as u64]).unwrap();
+            if address(&tensor) == at {
+                drop(held);
+                return true;
+            }
+            held.push(tensor);
+        }
+        false
+    });
+}
+
+/// Whether a tensor of `bytes` on `stream` now has other memory than that at `at`.
+fn other_than(gpu: &Gpu, stream: &mut Stream, bytes: usize, at: u64) -> bool {
+    address(&gpu.uninitialized(stream, BufferDType::U8, &[bytes as u64]).unwrap()) != at
+}
+
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
@@ -875,7 +979,7 @@ fn a_dropped_stream_leaks_nothing_and_hides_no_error() {
     });
     stream.synchronize().unwrap();
     other.synchronize().unwrap();
-    let freed = format!("free {}", address(&ours));
+    let (at, bytes) = (address(&ours), ours.storage().len_bytes());
 
     driver.hold(handle);
     ours.write(&mut stream, &[1.0f32; 4]).unwrap();
@@ -887,17 +991,16 @@ fn a_dropped_stream_leaks_nothing_and_hides_no_error() {
     std::thread::sleep(Duration::from_millis(50));
     assert!(!theirs_gone.load(Ordering::SeqCst));
     assert!(!stream_gone.load(Ordering::SeqCst));
-    assert_eq!(driver.position(&freed), None);
 
     driver.finish(handle);
     wait_until("another's buffer is leaked", || {
         theirs_gone.load(Ordering::SeqCst)
     });
-    driver.wait_for(&freed);
     wait_until("the stream is leaked", || {
         stream_gone.load(Ordering::SeqCst)
     });
     assert_reported(&mut other);
+    had_again(&gpu, &mut other, bytes, at);
     driver.assert_no_misuse();
 }
 
@@ -977,9 +1080,9 @@ fn a_step_runs_on_other_arguments_each_time() {
     // The second replay changes the graph while the first has yet to run.
     driver.hold(handle);
     let [y, kept] = &first;
-    held.replay_with(&mut graph, &[&a, &b, y, kept]).unwrap();
+    held.replay_with(&mut graph, &[&a, &b, y, kept], None).unwrap();
     let [y, kept] = &second;
-    held.replay_with(&mut graph, &[&b, &a, y, kept]).unwrap();
+    held.replay_with(&mut graph, &[&b, &a, y, kept], None).unwrap();
     assert_eq!(driver.position("launch "), None);
     driver.finish(handle);
     held.synchronize().unwrap();
@@ -1012,12 +1115,12 @@ fn a_step_runs_on_other_arguments_each_time() {
         lines.filter(|line| line.starts_with("set-node ")).count()
     };
     assert_eq!(changed(&mut driver), 3);
-    held.replay_with(&mut graph, &[&b, &a, y, kept]).unwrap();
+    held.replay_with(&mut graph, &[&b, &a, y, kept], None).unwrap();
     assert_eq!(changed(&mut driver), 3);
     // Only those that use what moved: the copy into another tensor kept.
     let moved = gpu.from_host(&mut stream, BufferDType::F32, &[128, 128], &ones).unwrap();
     stream.synchronize().unwrap();
-    held.replay_with(&mut graph, &[&b, &a, y, &moved]).unwrap();
+    held.replay_with(&mut graph, &[&b, &a, y, &moved], None).unwrap();
     assert_eq!(changed(&mut driver), 4);
     held.synchronize().unwrap();
     driver.assert_no_misuse();
@@ -1054,7 +1157,7 @@ fn loops_run_on_other_arguments_each_time() {
     let mut runs = Vec::new();
     for value in [1.0, 2.0, 3.0] {
         let (from, to) = (floats(&mut stream, value), floats(&mut stream, 0.0));
-        stream.replay_with(&mut graph, &[&from, &to]).unwrap();
+        stream.replay_with(&mut graph, &[&from, &to], None).unwrap();
         runs.push((value, from, to));
     }
     for (value, from, to) in &runs {
@@ -1072,7 +1175,7 @@ fn loops_run_on_other_arguments_each_time() {
 
     // What a loop in a loop writes is written by the step.
     let (_, from, _) = &runs[0];
-    let refused = stream.replay_with(&mut graph, &[from, from]);
+    let refused = stream.replay_with(&mut graph, &[from, from], None);
     assert!(matches!(refused, Err(RuntimeError::Buffers(_))));
     driver.assert_no_misuse();
 }
@@ -1102,28 +1205,28 @@ fn a_replay_refuses_arguments_that_do_not_fit() {
             })
         ));
         assert!(matches!(
-            stream.replay_with(&mut graph, &[&a, &y, &y, &kept]),
+            stream.replay_with(&mut graph, &[&a, &y, &y, &kept], None),
             Err(RuntimeError::Argument { index: 1, .. })
         ));
         assert!(matches!(
-            stream.replay_with(&mut graph, &[&a, &b, &y, &y]),
+            stream.replay_with(&mut graph, &[&a, &b, &y, &y], None),
             Err(RuntimeError::Buffers(_))
         ));
         // Two that are only read may be one.
         stream
-            .replay_with(&mut graph, &[&a, &a, &y, &kept])
+            .replay_with(&mut graph, &[&a, &a, &y, &kept], None)
             .unwrap();
         stream.synchronize().unwrap();
     }
 
     // Where CUDA refuses to change a node, the next replay changes them all.
     driver.refuse_launches(true);
-    let refused = stream.replay_with(&mut graph, &[&a, &b, &y, &other]);
+    let refused = stream.replay_with(&mut graph, &[&a, &b, &y, &other], None);
     assert_driver_error(refused, sys::cudaError_enum_CUDA_ERROR_LAUNCH_FAILED);
     driver.refuse_launches(false);
     other.write(&mut stream, &[1.0f32; 128 * 128]).unwrap();
     stream
-        .replay_with(&mut graph, &[&a, &b, &y, &other])
+        .replay_with(&mut graph, &[&a, &b, &y, &other], None)
         .unwrap();
     assert_eq!(
         other.to_host::<f32>(&mut stream).unwrap(),
@@ -1149,7 +1252,7 @@ fn a_replay_holds_its_arguments() {
     stream.synchronize().unwrap();
 
     driver.hold(handle);
-    held.replay_with(&mut graph, &[&from, &to]).unwrap();
+    held.replay_with(&mut graph, &[&from, &to], None).unwrap();
     // Another stream may read what it reads, but neither write that nor touch what it writes.
     assert_eq!(from.to_host::<f32>(&mut stream).unwrap(), [1.0; 4]);
     let not_ready = sys::cudaError_enum_CUDA_ERROR_NOT_READY;
@@ -1179,7 +1282,7 @@ fn arguments_and_views_are_refused_where_they_cannot_be() {
     let one = gpu
         .from_host(&mut stream, BufferDType::U32, &[1], &[1u32])
         .unwrap();
-    stream.replay_with(&mut graph, &[&one]).unwrap();
+    stream.replay_with(&mut graph, &[&one], None).unwrap();
     assert_eq!(one.to_host::<u32>(&mut stream).unwrap(), [0]);
 
     // A view is the same memory in another shape, for a copy of that shape or a kernel.
@@ -1387,12 +1490,12 @@ fn an_unfinished_launch_keeps_its_buffers_and_keeps_other_streams_off_them() {
     let fresh = gpu.zeros(&mut stream, BufferDType::F32, &[1]).unwrap();
     assert_driver_error(fresh.to_host::<f32>(&mut other), not_ready);
 
-    let freed = format!("free {}", address(&y));
+    let (at, bytes) = (address(&y), y.storage().len_bytes());
     drop((x, y, sum, stream));
     std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(driver.position(&freed), None);
+    assert!(other_than(&gpu, &mut other, bytes, at));
     driver.finish(handle);
-    driver.wait_for(&freed);
+    had_again(&gpu, &mut other, bytes, at);
     driver.assert_no_misuse();
 }
 
@@ -1578,7 +1681,9 @@ fn a_clustered_kernel_launches_in_its_clusters() {
     let mut driver = Driver::take();
     let gpu = Gpu::open(0).unwrap();
     let mut stream = gpu.stream().unwrap();
-    let emitted = gemm(TARGET, CLUSTERED);
+    // The paired tile, asked for: the planner may find another cheaper.
+    let paired = GemmPlanRequest { requested_tile_m: 256, requested_tile_n: 128, requested_tile_k: 64, ..dense(MmaDType::Bf16, CLUSTERED) };
+    let emitted = gemm_of(TARGET, paired);
     let [a, b] = gemm_inputs(&gpu, &mut stream, CLUSTERED);
     let y = gpu
         .zeros(&mut stream, BufferDType::F32, &CLUSTERED[..2])

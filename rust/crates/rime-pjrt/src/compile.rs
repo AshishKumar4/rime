@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use rime_canon::framing::to_hex;
 use rime_graph::{Access, AccessKind, Memory, Plan};
+use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_xla::wire::DeviceTarget;
 
 use crate::Error;
@@ -28,7 +29,7 @@ use crate::kernel::{Kernel, Kernels, Plain};
 use crate::number::Element;
 use crate::options::Options;
 use crate::partition::{Local, Speeds, partition};
-use crate::program::{Node, Op, Program, Shape, Space, Value};
+use crate::program::{Node, Op, Origin, Program, Shape, Space, Value};
 use crate::sharding::Split;
 
 /// What programs are compiled for.
@@ -67,6 +68,8 @@ pub struct Compiled {
     pub aliases: Vec<Option<usize>>,
     /// The same for the same program, options and target, whatever its values are called.
     pub fingerprint: String,
+    /// The tensors of loops' states that each turn writes one row of, at its count: the stacks of a scan.
+    pub stacked: Vec<usize>,
 }
 
 /// Memory that steps work on.
@@ -78,6 +81,8 @@ pub struct Tensor {
     /// The memory it is in. One in the host's that the caller does not give is the executable's, apart from the plan's,
     /// as what the program offloads there is (`spaces`).
     pub space: Space,
+    /// Where what it holds was made, where the program says.
+    pub origin: Option<Origin>,
 }
 
 impl Tensor {
@@ -117,6 +122,11 @@ pub enum Action {
     /// Steps taken in order, again and again. It reads and writes what they do, but for tensors of its `own`, which hold
     /// nothing from one turn to the next.
     Loop { until: Until, own: Vec<usize>, steps: Vec<Step> },
+    /// Sends the first tensor it reads to the host on `channel`, or receives from there the first it writes where it is
+    /// not `to_host`, with whatever the host does with that ([`client::Transfers`](crate::client::Transfers)). Of the
+    /// others, tokens, of no bytes, what it reads orders it after what wrote them, and what it writes, what reads them
+    /// after it.
+    Transfer { channel: i64, to_host: bool },
 }
 
 /// How long a loop goes on.
@@ -219,6 +229,7 @@ pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> 
     }
     let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let hosted = crate::spaces::hosted(&local.program)?;
+    let stacked = stacked(&local.program);
     let mut main = frames(&mut local, target, &mut without, &mut declined, &mut refused)?;
     if !declined.is_empty() {
         let declined: Vec<String> = declined.into_iter().collect();
@@ -232,7 +243,8 @@ pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> 
     if let Some(device) = &target.device {
         let refused = BTreeSet::new();
         let hosted = &hosted;
-        let mut fuser = Fuser { program: &mut local.program, processors: device.sm_count, same, refused, hosted };
+        let threads = resident_threads(device)?;
+        let mut fuser = Fuser { program: &mut local.program, threads, same, refused, hosted };
         main = fuser.frame(main);
         if !fuser.refused.is_empty() {
             let refused: Vec<String> = without.into_iter().chain(fuser.refused).collect();
@@ -240,10 +252,18 @@ pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> 
         }
         same = fuser.same;
     }
-    let compiled = place(local, main, (same, hosted), target, fingerprint)?;
+    let compiled = place(local, main, (same, hosted, stacked), target, fingerprint)?;
     rime_graph::check(&compiled.graph, &compiled.plan)
         .map_err(|why| Error::internal(format!("the plan of the program is wrong: {why}")))?;
     Ok(compiled)
+}
+
+/// The threads that all of `device`'s processors hold at once, by what rime-facts says one of its kind holds.
+fn resident_threads(device: &DeviceTarget) -> Result<u64, Error> {
+    let named = || format!("sm_{}{}", device.sm_major, device.sm_minor);
+    let sm = device.to_target_sm().ok_or_else(|| Error::unimplemented(format!("no kernels for {}", named())))?;
+    let facts = NvidiaTargetFacts::for_sm(sm).map_err(|why| Error::unimplemented(format!("{}: {why:?}", named())))?;
+    Ok(u64::from(device.sm_count) * u64::from(facts.resident_threads))
 }
 
 /// Gives every value that is used a tensor, and says what each step does with them.
@@ -274,7 +294,7 @@ struct Goal {
 
 impl Placer<'_> {
     fn add(&mut self, shape: &Shape, constant: Option<Constant>, memory: Memory, space: Space) -> usize {
-        self.tensors.push(Tensor { shape: shape.clone(), constant, space });
+        self.tensors.push(Tensor { shape: shape.clone(), constant, space, origin: None });
         self.memory.push(memory);
         self.tensors.len() - 1
     }
@@ -293,10 +313,12 @@ impl Placer<'_> {
     /// there.
     fn fresh(&mut self, value: Value) -> usize {
         let shape = self.program.values[value].clone();
-        match self.space(value) {
+        let tensor = match self.space(value) {
             Space::Device => self.workspace(&shape),
             Space::PinnedHost => self.add(&shape, None, Memory::Elsewhere, Space::PinnedHost),
-        }
+        };
+        self.tensors[tensor].origin = self.program.origins.get(&self.is(value)).cloned();
+        tensor
     }
 
     /// The value whose bytes `value` has.
@@ -378,6 +400,17 @@ impl Placer<'_> {
                     loops.in_place.push((to, from));
                     true
                 }
+                Doing::Phases(phases) => match (phases.stored(to), phases.given(from)) {
+                    (Some((phase, output)), Some((of, input))) if phase == of => {
+                        let loops = &mut phases.phases[phase];
+                        let fits = loops.in_place.is_empty() && loops.can_update(output, input);
+                        if fits {
+                            loops.in_place.push((output, input));
+                        }
+                        fits
+                    }
+                    _ => false,
+                },
                 _ => false,
             },
             _ => false,
@@ -403,6 +436,7 @@ impl Placer<'_> {
         for (value, constant) in frame.constants() {
             let shape = self.program.values[value].clone();
             let tensor = self.add(&shape, Some(constant), Memory::Elsewhere, Space::Device);
+            self.tensors[tensor].origin = self.program.origins.get(&value).cloned();
             self.of.insert(value, tensor);
         }
     }
@@ -467,6 +501,7 @@ impl Placer<'_> {
                 Action::Launch(kernel)
             }
             Doing::Loops(loops) => Action::Launch(self.kernel(Plain::Loops(*loops))?),
+            Doing::Phases(phases) => Action::Launch(self.kernel(Plain::Phases(*phases))?),
             Doing::Sort(sort) => Action::Launch(self.kernel(Plain::Sort(*sort))?),
             Doing::Exchange(what) | Doing::Agreed { what, .. } => {
                 let shapes = reads.iter().map(|value| self.program.values[*value].clone()).collect();
@@ -484,6 +519,9 @@ impl Placer<'_> {
             Doing::Loop { turns, body } => {
                 return self.turns(turns, body, &to, steps);
             }
+            Doing::Transfer { channel, to_host } => Action::Transfer { channel, to_host },
+            // Its token, of no bytes, is written after those it reads.
+            Doing::Token => Action::Zero,
             Doing::Choose { flags, frames } => {
                 steps.extend(to.iter().map(|tensor| Step { action: Action::Zero, reads: Vec::new(), writes: vec![*tensor] }));
                 for (flag, frame) in flags.iter().zip(frames) {
@@ -639,11 +677,33 @@ impl Compiled {
     }
 }
 
+/// The states of `program`'s counted loops, which is as `flat` has it, that each turn writes one row of at its count,
+/// as a scan stacks what each of its turns makes: their values after the loop.
+fn stacked(program: &Program) -> HashSet<Value> {
+    let fixed = crate::flat::constants(program);
+    let mut stacked = HashSet::new();
+    for node in program.bodies.iter().flat_map(|body| &body.nodes) {
+        let Op::While { condition, body } = node.op else { continue };
+        let Some(counted) = crate::flat::counted(program, (condition, body), &node.operands, &fixed) else { continue };
+        let turn = &program.bodies[body];
+        let counter = turn.args[counted.nth];
+        for (nth, result) in turn.results.iter().enumerate() {
+            let made = turn.nodes.iter().find(|made| made.results.contains(result));
+            let Some(Node { op: Op::DynamicUpdateSlice, operands, .. }) = made else { continue };
+            let [into, _, at, rest @ ..] = &operands[..] else { continue };
+            if *into == turn.args[nth] && *at == counter && rest.iter().all(|start| fixed.get(start) == Some(&0)) {
+                stacked.insert(node.results[nth]);
+            }
+        }
+    }
+    stacked
+}
+
 /// Gives `main` its arguments and results, and all that it computes a place.
 fn place(
     local: Local,
     mut main: Frame,
-    (same, hosted): (HashMap<Value, Value>, HashSet<Value>),
+    (same, hosted, stacked): (HashMap<Value, Value>, HashSet<Value>, HashSet<Value>),
     target: &Target,
     fingerprint: String,
 ) -> Result<Compiled, Error> {
@@ -697,6 +757,7 @@ fn place(
             }
             None => {
                 let tensor = placer.add(&program.values[main.results[nth]], None, Memory::Elsewhere, space);
+                placer.tensors[tensor].origin = program.origins.get(&value).cloned();
                 placer.given.insert(tensor);
                 placer.settle(&mut main, value, Goal { tensor, old: None });
                 Goal { tensor, old: None }
@@ -712,7 +773,8 @@ fn place(
         let (graph, plan) = placer.plan(&steps)?;
         (steps, graph, plan)
     };
+    let stacked = stacked.iter().filter_map(|value| placer.of.get(&placer.is(*value)).copied()).collect();
     let tensors = placer.tensors;
     let splits = (input_splits, output_splits);
-    Ok(Compiled { program, steps, graph, plan, tensors, inputs, outputs, results, splits, aliases, fingerprint })
+    Ok(Compiled { program, steps, graph, plan, tensors, inputs, outputs, results, splits, aliases, fingerprint, stacked })
 }

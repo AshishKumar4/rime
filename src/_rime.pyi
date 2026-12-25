@@ -1,7 +1,7 @@
 """Static type stubs for Rime (`_rime`), Dew's native Rust PyO3 compiler core."""
 
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from typing import Any, Literal, NotRequired, Protocol, TypedDict
+from typing import Any, Generic, Literal, NotRequired, Protocol, TypedDict, TypeVar
 
 CANON_VERSION: int
 REGION_IR_VERSION: int
@@ -906,6 +906,8 @@ class RegionBuilder:
     def region_count(self) -> int: ...
     def boundary_count(self) -> int: ...
 
+_Entry = TypeVar("_Entry")
+
 class StatedLeaf:
     """A leaf its caller states a value as (`StatedWalk`'s `ask`): a node kind's tag and its payload."""
 
@@ -924,23 +926,25 @@ class StatedNode:
         interned: bool = False,
     ) -> None: ...
 
-class StatedWalk:
+class StatedWalk(Generic[_Entry]):
     """The walk of a Python value into its canonical graph: Python's own scalars, containers and records
     (`record_fields`), NumPy's arrays and dtypes; every other value `ask(value, at, entry)` states
     (`StatedLeaf`, `StatedNode`, or None for a container of a subclass). `known` states the objects its keys
-    are the identities of; `refused` is the error a value with no form raises."""
+    are the identities of; `refused` is the error a value with no form raises. `_Entry` is the caller's
+    context of a value: the walk hands `ask` each entry its caller gave, at the root or beside a child, and
+    reads none of it."""
 
     def __init__(
         self,
-        ask: Callable[[object, str, object], StatedLeaf | StatedNode | None],
+        ask: Callable[[object, str, _Entry], StatedLeaf | StatedNode | None],
         record_fields: Callable[[type], Sequence[str] | None],
         known: Mapping[int, object],
         refused: type[BaseException],
         *,
         unordered: bool = False,
     ) -> None: ...
-    def digest(self, value: object, at: str, entry: object) -> tuple[str, dict[str, int]]: ...
-    def config_key(self, domain: str, value: object, at: str, entry: object) -> str: ...
+    def digest(self, value: object, at: str, entry: _Entry) -> tuple[str, dict[str, int]]: ...
+    def config_key(self, domain: str, value: object, at: str, entry: _Entry) -> str: ...
 
 def canonical_key(domain: str, value: object) -> str: ...
 def blake3_array_fingerprint(dtype: str, shape: Sequence[int], raw_bytes: bytes) -> str: ...
@@ -1012,6 +1016,7 @@ def assemble_and_inspect(
     nvdisasm_path: str | None = None,
 ) -> AssembledCubinDict: ...
 def inspect_cubin_bytes(cubin: bytes) -> CubinInspectDict: ...
+def plan(serialized: bytes) -> str: ...
 def install_verified_image(
     cubin: bytes,
     recipe_key_hex: str,
@@ -2327,6 +2332,11 @@ class LegalizedIsaDict(TypedDict):
     max_smem_bytes: int
     max_tmem_columns: int
 
+def codegen_block_scale_tiles(rows: int | None = None, blocks: int | None = None) -> dict[str, Any]:
+    """The tiled layout of block scales Blackwell's tensor cores read: the tile's sides (`rows`, `blocks`, `lines`,
+    `line_bytes`) and, given an operand's `rows` and `blocks`, its tiled `shape`."""
+    ...
+
 def codegen_emit_gemm_ptx(
     symbol: str,
     target_sm: str,
@@ -2510,6 +2520,14 @@ def codegen_emit_mhc_collapsed_norm_ptx(
     uses_pdl: bool = False,
     threads_per_block: int = 0,
     row_width_hint: int = 2560,
+    out_dtype: str | None = None,
+    weight_dtype: str | None = None,
+    weight_first: bool = False,
+    inverse_rounded: bool = False,
+    formed: str | None = None,
+    epilogue_hook: str | None = None,
+    hook: str | None = None,
+    hook_outs: str | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_mhc_stream_mix_ptx(
     target_sm: str,
@@ -2521,6 +2539,7 @@ def codegen_emit_mhc_stream_mix_ptx(
     threads_per_block: int = 0,
     row_width_hint: int = 2560,
     branch_dtype: str | None = None,
+    emit_squares: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_sinkhorn_ptx(
     target_sm: str,
@@ -2548,6 +2567,8 @@ def codegen_emit_mixed_sources_ptx(
     backward: bool = False,
     last_partial: bool = False,
     emit_stream: bool = False,
+    table_rows: int = 0,
+    want_dweights: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_gated_read_ptx(
     target_sm: str,
@@ -2582,6 +2603,20 @@ def codegen_emit_block_quantize_ptx(
     accurate: bool = False,
     uses_pdl: bool = False,
     threads_per_block: int = 128,
+    prologue: str | None = None,
+    input_parts: int = 1,
+    decoded_dtype: str | None = None,
+    kept_dtype: str | None = None,
+    scale_group_blocks: int = 1,
+) -> GeneratedKernelDict: ...
+def codegen_emit_row_map_ptx(
+    target_sm: str,
+    program: str,
+    outputs: str | None = None,
+    accurate: bool = False,
+    uses_pdl: bool = False,
+    threads_per_block: int = 0,
+    row_width_hint: int = 2560,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_router_ptx(
     target_sm: str,
@@ -2764,6 +2799,7 @@ def codegen_emit_grouped_tgmm_ptx(
     dtype: str = "bf16",
     output_dtype: str = "f32",
     scale_mode: str = "none",
+    gathered_rows: bool = False,
     gathered_steps: bool = False,
     accumulate: bool = False,
     uses_pdl: bool = False,

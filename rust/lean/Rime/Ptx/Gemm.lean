@@ -409,7 +409,8 @@ theorem derive_planar_snake_band_spec
     codegen.gemm.plan.derive_planar_snake_band (tile_m, tile_n) (tiles_m, tiles_n) programs gather_mode ⦃ b =>
       1 ≤ b.val ∧ b.val ≤ max 1 tiles_n.val ∧ (gather_mode = .GatheredSteps → b.val = 1) ⦄ := by
   unfold codegen.gemm.plan.derive_planar_snake_band
-  apply WP.spec_bind (Pₘ := fun (b : Bool) => b = true ↔ gather_mode = .GatheredSteps)
+  apply WP.spec_bind (Pₘ := fun (b : Bool) =>
+    b = true ↔ (gather_mode = .GatheredSteps ∨ gather_mode = .GatheredBoth))
   · cases gather_mode <;> simp
   intro b hb
   by_cases h : b = true
@@ -418,7 +419,7 @@ theorem derive_planar_snake_band_spec
   · rw [ite_eq_right h]
     apply WP.spec_mono (snake_band_spec programs tile_m tile_n tiles_n tiles_m 1#u32)
     rintro r ⟨h1, h2⟩
-    exact ⟨h1, h2, fun hg => absurd (hb.mpr hg) h⟩
+    exact ⟨h1, h2, fun hg => absurd (hb.mpr (Or.inl hg)) h⟩
 
 /-- `gemm_stage_budget_of` never panics and certifies `stages ∈ [1, 6]` (`≥ 2` when auto-derived), a 1024-byte-aligned
 positive `stage_stride`, and exact `total = stride * stages + 1024 ≤ max_smem_bytes`. -/
@@ -711,6 +712,7 @@ private theorem check_gemm_dims_groups_spec (req : codegen.gemm.plan.GemmPlanReq
                 else do
                   let b3 ← match req.gather_mode with
                     | .None => ok true | .GatheredRows => ok false | .GatheredSteps => ok false
+                    | .GatheredBoth => ok false
                   if b3 = true then ok (core.result.Result.Ok ())
                   else ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
               else do
@@ -721,15 +723,11 @@ private theorem check_gemm_dims_groups_spec (req : codegen.gemm.plan.GemmPlanReq
                 if b3 = true then do
                   let b4 ← match req.gather_mode with
                     | .None => ok false | .GatheredRows => ok false | .GatheredSteps => ok true
+                    | .GatheredBoth => ok true
                   if b4 = true then
                     ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
                   else ok (core.result.Result.Ok ())
-                else do
-                  let b4 ← match req.gather_mode with
-                    | .None => ok false | .GatheredRows => ok true | .GatheredSteps => ok false
-                  if b4 = true then
-                    ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-                  else ok (core.result.Result.Ok ())) ⦃ r =>
+                else ok (core.result.Result.Ok ())) ⦃ r =>
               match r with
               | .Err _ => True
               | .Ok _ =>
@@ -772,6 +770,7 @@ private theorem check_gemm_dims_groups_spec (req : codegen.gemm.plan.GemmPlanReq
                     fun _ => by rw [hge1]; rfl⟩
                 · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
                 · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+                · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
               · simp only [↓reduceIte, WP.spec_ok]
         have hrest :
             (if req.groups = 0#u32 then
@@ -792,6 +791,7 @@ private theorem check_gemm_dims_groups_spec (req : codegen.gemm.plan.GemmPlanReq
                 else do
                   let b3 ← match req.gather_mode with
                     | .None => ok true | .GatheredRows => ok false | .GatheredSteps => ok false
+                    | .GatheredBoth => ok false
                   if b3 = true then ok (core.result.Result.Ok ())
                   else ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
               else do
@@ -802,15 +802,11 @@ private theorem check_gemm_dims_groups_spec (req : codegen.gemm.plan.GemmPlanReq
                 if b3 = true then do
                   let b4 ← match req.gather_mode with
                     | .None => ok false | .GatheredRows => ok false | .GatheredSteps => ok true
+                    | .GatheredBoth => ok true
                   if b4 = true then
                     ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
                   else ok (core.result.Result.Ok ())
-                else do
-                  let b4 ← match req.gather_mode with
-                    | .None => ok false | .GatheredRows => ok true | .GatheredSteps => ok false
-                  if b4 = true then
-                    ok (core.result.Result.Err codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-                  else ok (core.result.Result.Ok ())) ⦃ r =>
+                else ok (core.result.Result.Ok ())) ⦃ r =>
               match r with
               | .Err _ => True
               | .Ok _ =>
@@ -857,6 +853,7 @@ private theorem check_gemm_dims_groups_spec (req : codegen.gemm.plan.GemmPlanReq
                 · simp only [bind_ok, ↓reduceIte, WP.spec_ok]
                   exact ⟨by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac,
                     fun _ => by rw [hge1]; rfl⟩
+                · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
                 · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
                 · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
               · simp only [↓reduceIte, WP.spec_ok]
@@ -1791,6 +1788,34 @@ private theorem gemm_row_stride_tma_aligned_spec
     · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
     · simp only [↓reduceIte]; exact htail
 
+
+@[step]
+private theorem tgmm_rows_lie_spec (req : codegen.gemm.plan.GemmPlanRequest) :
+    codegen.gemm.plan.tgmm_rows_lie req ⦃ _ => True ⦄ := by
+  unfold codegen.gemm.plan.tgmm_rows_lie
+  have hk : (match req.kind with
+      | .Dense => ok false | .GroupedGmm => ok false | .GroupedTgmm => ok true
+      | .SplitKGemv => ok false | .SplitKGemvMerge => ok false
+      | .LinearCe => ok false | .LinearCeMerge => ok false) ⦃ _ => True ⦄ := by
+    cases req.kind <;> simp only [WP.spec_ok]
+  apply WP.spec_bind hk
+  intro b _
+  cases b
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  · simp only [↓reduceIte]
+    have hg : (match req.gather_mode with
+        | .None => ok true | .GatheredRows => ok false | .GatheredSteps => ok false
+        | .GatheredBoth => ok false) ⦃ _ => True ⦄ := by
+      cases req.gather_mode <;> simp only [WP.spec_ok]
+    apply WP.spec_bind hg
+    intro b1 _
+    cases b1
+    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    · simp only [↓reduceIte]
+      step as ⟨b2⟩
+      cases b2
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+      · simp only [↓reduceIte]; step
 @[step]
 private theorem bq_min_tile_n_spec
     (epilogue : codegen.gemm.plan.GemmEpilogue)
@@ -2968,7 +2993,8 @@ private theorem blackwell_can_pair_spec
           (match req.gather_mode with
            | .None => ok (codegen.gemm.plan.GemmGatherMode.None, false)
            | .GatheredRows => ok (codegen.gemm.plan.GemmGatherMode.GatheredRows, true)
-           | .GatheredSteps => ok (codegen.gemm.plan.GemmGatherMode.GatheredSteps, false)) ⦃ p =>
+           | .GatheredSteps => ok (codegen.gemm.plan.GemmGatherMode.GatheredSteps, false)
+           | .GatheredBoth => ok (codegen.gemm.plan.GemmGatherMode.GatheredBoth, true)) ⦃ p =>
             p.2 = false → req.gather_mode ≠ .GatheredRows ⦄ := by
         cases req.gather_mode <;> simp
       apply WP.spec_bind hgm_m
@@ -3076,8 +3102,10 @@ private theorem blackwell_select_raw_tile_spec
       (match req.gather_mode with
        | .None => ok (codegen.gemm.plan.GemmGatherMode.None, false)
        | .GatheredRows => ok (codegen.gemm.plan.GemmGatherMode.GatheredRows, true)
-       | .GatheredSteps => ok (codegen.gemm.plan.GemmGatherMode.GatheredSteps, false)) ⦃ p =>
-        p.1 = req.gather_mode ∧ (p.2 = true ↔ req.gather_mode = .GatheredRows) ⦄ := by
+       | .GatheredSteps => ok (codegen.gemm.plan.GemmGatherMode.GatheredSteps, false)
+       | .GatheredBoth => ok (codegen.gemm.plan.GemmGatherMode.GatheredBoth, true)) ⦃ p =>
+        p.1 = req.gather_mode ∧
+          (p.2 = true ↔ (req.gather_mode = .GatheredRows ∨ req.gather_mode = .GatheredBoth)) ⦄ := by
     cases req.gather_mode <;> simp
   apply WP.spec_bind hgm_spec
   rintro ⟨ggm, gathered_rows⟩ ⟨hggm, hgr⟩
@@ -3167,14 +3195,14 @@ private theorem blackwell_select_raw_tile_spec
               · simp only [↓reduceIte]
                 by_cases hm0 : min_2cta_tn = 0#u32
                 · simp only [hm0, ↓reduceIte, WP.spec_ok]
-                  exact ⟨Or.inr rfl, fun h => absurd (hgr.mpr h) (by simp), fun h => absurd hdense h⟩
+                  exact ⟨Or.inr rfl, fun h => absurd (hgr.mpr (Or.inl h)) (by simp), fun h => absurd hdense h⟩
                 · simp only [hm0, ↓reduceIte]
                   step as ⟨b4, _⟩
                   cases b4
                   · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
                     exact ⟨Or.inl rfl, fun _ => rfl, fun _ => rfl⟩
                   · simp only [↓reduceIte, WP.spec_ok]
-                    exact ⟨Or.inr rfl, fun h => absurd (hgr.mpr h) (by simp), fun h => absurd hdense h⟩
+                    exact ⟨Or.inr rfl, fun h => absurd (hgr.mpr (Or.inl h)) (by simp), fun h => absurd hdense h⟩
             · simp only [hge16, ↓reduceIte, WP.spec_ok]
               exact ⟨Or.inl rfl, fun _ => rfl, fun _ => rfl⟩
           cases clc_ok
@@ -3224,6 +3252,23 @@ private theorem blackwell_select_raw_tile_spec
     apply WP.spec_bind hen
     intro eff_n _
     step as ⟨grp_plain⟩
+    have hsc :
+        (match gsm with
+         | .None => ok true | .StepScales1x128 => ok false
+         | .BlockScaledMxFp8 => ok false | .BlockScaledNvFp4 => ok false
+         | .WeightOnlyMxFp8 => ok false) ⦃ _ => True ⦄ := by
+      cases gsm <;> simp only [WP.spec_ok]
+    apply WP.spec_bind hsc
+    intro b_none _
+    have hlie :
+        (if b_none = true then
+           codegen.gemm.plan.tgmm_rows_lie { req with kind := gkk, scale_mode := gsm, gather_mode := ggm }
+         else ok false) ⦃ _ => True ⦄ := by
+      cases b_none
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+      · simp only [↓reduceIte]; step
+    apply WP.spec_bind hlie
+    intro rows_lie _
     have hdef_tn :
         (do
           let b3 ← codegen.gemm.plan.is_dense_odd_half_n
@@ -3251,6 +3296,23 @@ private theorem blackwell_select_raw_tile_spec
              { req with kind := gkk, scale_mode := gsm, gather_mode := ggm }
              facts eff_m eff_n min_1cta_tn
            if b3 = true then ok 256#u32
+           else if rows_lie = true then
+             if eff_n ≥ 256#u32 then ok 256#u32
+             else do
+               let b4 ← codegen.gemm.plan.is_dense_odd_half_n
+                 { req with kind := gkk, scale_mode := gsm, gather_mode := ggm } eff_n min_1cta_tn
+               if b4 = true then eff_n / 2#u32
+               else if eff_n ≥ 128#u32 then ok 128#u32
+               else if grp_plain = true then
+                 if eff_n ≤ 16#u32 then ok 16#u32
+                 else if grp_plain = true then
+                   if eff_n ≤ 32#u32 then ok 32#u32
+                   else if min_1cta_tn > 64#u32 then ok min_1cta_tn else ok 64#u32
+                 else if min_1cta_tn > 64#u32 then ok min_1cta_tn else ok 64#u32
+               else if grp_plain = true then
+                 if eff_n ≤ 32#u32 then ok 32#u32
+                 else if min_1cta_tn > 64#u32 then ok min_1cta_tn else ok 64#u32
+               else if min_1cta_tn > 64#u32 then ok min_1cta_tn else ok 64#u32
            else do
              let b4 ← codegen.gemm.plan.is_dense_odd_half_n
                { req with kind := gkk, scale_mode := gsm, gather_mode := ggm } eff_n min_1cta_tn
@@ -3271,10 +3333,27 @@ private theorem blackwell_select_raw_tile_spec
       · simp only [hrtn, ↓reduceIte]
         step as ⟨b_2cta⟩
         cases b_2cta
-        · simp only [Bool.false_eq_true, ↓reduceIte]; exact hdef_tn
+        · simp only [Bool.false_eq_true, ↓reduceIte]
+          cases rows_lie
+          · simp only [Bool.false_eq_true, ↓reduceIte]; exact hdef_tn
+          · simp only [↓reduceIte]
+            by_cases h256 : eff_n ≥ 256#u32
+            · simp only [h256, ↓reduceIte, WP.spec_ok]
+            · simp only [h256, ↓reduceIte]; exact hdef_tn
         · simp only [↓reduceIte, WP.spec_ok]
     apply WP.spec_bind hetn
     intro eff_tn _
+    -- A kernel gradient whose rows lie takes one CTA's tile, its CTA group 1.
+    cases rows_lie
+    swap
+    · simp only [↓reduceIte]
+      step as ⟨b5⟩
+      cases b5
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        split_ifs <;> simp only [WP.spec_ok] <;> exact ⟨Or.inl rfl, fun _ => rfl, fun _ => rfl⟩
+      · simp only [↓reduceIte, WP.spec_ok]
+        exact ⟨Or.inl rfl, fun _ => rfl, fun _ => rfl⟩
+    simp only [Bool.false_eq_true, ↓reduceIte]
     step as ⟨b4, hb4⟩
     cases b4
     · simp only [Bool.false_eq_true, ↓reduceIte]
@@ -3450,11 +3529,17 @@ private theorem hopper_uses_pingpong_spec
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
       · simp only [↓reduceIte]
         cases h2 : (cwg != 2#u32)
-        · simp only [Bool.false_eq_true, ↓reduceIte]; cases req.kind <;> simp only [WP.spec_ok]
+        · simp only [Bool.false_eq_true, ↓reduceIte]
+          split_ifs
+          · simp only [WP.spec_ok]
+          · cases req.kind <;> simp only [WP.spec_ok]
         · simp only [↓reduceIte, WP.spec_ok]
     · simp only [↓reduceIte]
       cases h2 : (cwg != 2#u32)
-      · simp only [Bool.false_eq_true, ↓reduceIte]; cases req.kind <;> simp only [WP.spec_ok]
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        split_ifs
+        · simp only [WP.spec_ok]
+        · cases req.kind <;> simp only [WP.spec_ok]
       · simp only [↓reduceIte, WP.spec_ok]
 
 @[step]

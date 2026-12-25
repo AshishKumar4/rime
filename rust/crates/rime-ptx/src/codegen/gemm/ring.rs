@@ -31,8 +31,9 @@ use crate::codegen::gemm::epilogue::{
 };
 use crate::codegen::gemm::grouped::{
     GroupedCall, GroupedGemmSpec, TgmmLoads, bank_group, emit_bank_group, emit_gmm_tma_atoms, emit_load_first,
-    emit_load_scatter, emit_scattered_row, emit_tgmm_rows_past_part, emit_tgmm_tile_header, emit_tgmm_transpose_stage,
-    first_registers, scatter_registers, tgmm_element,
+    emit_load_scatter, emit_load_tgmm_gathers, emit_scattered_row, emit_tgmm_rows_past_part, emit_tgmm_tile_header,
+    emit_tgmm_transpose_stage, first_registers, scatter_registers, tgmm_element, tgmm_gathers, tgmm_reads,
+    tgmm_stage_registers,
 };
 use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, Kept, epilogue_element};
 use crate::codegen::gemm::persistent::{
@@ -3130,7 +3131,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         TgmmLoads::KMajor | TgmmLoads::Transposed => None,
     };
     let hooked = hooks.epilogue();
-    let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredSteps);
+    let gathers = tgmm_gathers(req.gather_mode);
     // Blockwise FP8 (`StepScales1x128`): each slice of rows summed into its own turn of TMEM, then added into the
     // epilogue's sums (`%f_acc*`) times its step's scales of each output row and column (`sfa[step][n]`,
     // `sfb[step][k]`, a step 128 rows of the group), so every slice lies in one step.
@@ -3247,10 +3248,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         body.push("ld.param.u64 %rd_sfb, [p_sfb];".into());
         body.push("cvta.to.global.u64 %rd_sfb, %rd_sfb;".into());
     }
-    if has_gather {
-        body.push("ld.param.u64 %rd_gath, [p_gather];".into());
-        body.push("cvta.to.global.u64 %rd_gath, %rd_gath;".into());
-    }
+    emit_load_tgmm_gathers(&mut body, gathers);
     emit_load_epilogue_scales(&mut body, spec.epilogue_scales, true);
     if req.accumulate {
         body.push("ld.param.u64 %rd_acc_in, [p_acc_in];".into());
@@ -3651,7 +3649,8 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             a_bytes,
             row_bytes,
             64,
-            has_gather,
+            gathers,
+            tgmm_reads(hooks, gathers, req.accurate),
             true,
             "%r_my_nbase",
             "%r_my_kbase",
@@ -4285,6 +4284,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         PtxRegDecl::bank(PtxType::F32, "%f", drain_regs),
         PtxRegDecl::named(PtxType::F32, &["%f_ab_ts", "%f_ep_tmp"]),
     ];
+    reg_decls.extend(tgmm_stage_registers());
     if has_step_scales {
         reg_decls.extend([
             PtxRegDecl::named(PtxType::U32, &["%r_step"]),

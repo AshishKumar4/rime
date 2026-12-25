@@ -1317,7 +1317,8 @@ ptxas: &Path, version: Version) -> Report {
     // Heads 72 wide (DiT-XL's 1152 over 16 heads) and 8 wide, forward and backward on every family as the planner tiles
     // them: tiles of whole steps of the products' 16 columns, those past the head zeros that the loads fill (a tensor
     // map's past its tensor, a copy's of no bytes) and no store writes back; and fp32 operands as `mma.sync`'s TF32
-    // (`m16n8k8`), at the highest precision too.
+    // (`m16n8k8`) on every family, Hopper's and Blackwell's tiles loaded by TMA (`products_family`), at the highest
+    // precision too.
     for (sm, width, dtype) in [
         (TargetSm::Sm80, 72, MmaDType::Bf16),
         (TargetSm::Sm90a, 72, MmaDType::Bf16),
@@ -1327,6 +1328,9 @@ ptxas: &Path, version: Version) -> Report {
         (TargetSm::Sm100a, 8, MmaDType::Bf16),
         (TargetSm::Sm80, 128, MmaDType::Tf32),
         (TargetSm::Sm120a, 72, MmaDType::Tf32),
+        (TargetSm::Sm90a, 128, MmaDType::Tf32),
+        (TargetSm::Sm100a, 64, MmaDType::Tf32),
+        (TargetSm::Sm103a, 72, MmaDType::Tf32),
     ] {
         if !ptxas_supports_target(version, sm) {
             continue;
@@ -4069,6 +4073,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 gated: false,
                 readout: ChunkReadout::After,
                 wide: false,
+                own: false,
                 req: RecurrencePlanRequest { decay, ..cbwd_base },
             })
             .unwrap();
@@ -4093,6 +4098,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             gated: false,
             readout: ChunkReadout::After,
             wide: false,
+            own: false,
             req: RecurrencePlanRequest {
                 kind: RecurrenceKernelKind::ChunkBwdWyKey,
                 has_state_out: false,
@@ -4122,6 +4128,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             gated: false,
             readout: ChunkReadout::After,
             wide: false,
+            own: false,
             req: RecurrencePlanRequest { kind, has_state_in: states, has_state_out: states, ..cbwd_base },
         };
         use RecurrenceKernelKind::{ChunkBwdDqDh, ChunkBwdWyKey, ChunkIntra, ChunkOutput, ChunkState};
@@ -4144,6 +4151,8 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         // tokens' writes.
         let reading_out = |readout: ChunkReadout, kind| ChunkRecurrenceBwdSpec { readout, ..tabled(kind, false) };
         let (before, apart) = (ChunkReadout::Before, ChunkReadout::Apart { ranks: 2 });
+        // Before the update, each token's own write weighed in the scores' diagonal (RWKV6's bonus).
+        let owned = ChunkRecurrenceBwdSpec { own: true, ..reading_out(before, ChunkOutput) };
         let table_kernels = [
             ("rec_s4_chunk_bwd_dq_dh_table", emit_recurrence_chunk_bwd_dq_dh_ptx(tabled(ChunkBwdDqDh, false))),
             ("rec_s4_chunk_bwd_wy_key_table", emit_recurrence_chunk_bwd_wy_key_ptx(tabled(ChunkBwdWyKey, false))),
@@ -4157,6 +4166,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             ("rec_s4_chunk_bwd_dq_dh_entries",
              emit_recurrence_chunk_bwd_dq_dh_ptx(entered(tabled(ChunkBwdDqDh, false)))),
             ("rec_s4_chunk_fwd_o_before", emit_recurrence_chunk_fwd_o_ptx(reading_out(before, ChunkOutput))),
+            ("rec_s4_chunk_fwd_o_own", emit_recurrence_chunk_fwd_o_ptx(owned)),
             ("rec_s4_chunk_bwd_dq_dh_apart", emit_recurrence_chunk_bwd_dq_dh_ptx(reading_out(apart, ChunkBwdDqDh))),
             ("rec_s4_chunk_bwd_wy_key_before",
              emit_recurrence_chunk_bwd_wy_key_ptx(reading_out(before, ChunkBwdWyKey))),

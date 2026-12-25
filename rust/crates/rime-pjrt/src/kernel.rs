@@ -9,9 +9,9 @@ use rime_ptx::codegen::abi::FormalKernelAbi;
 use rime_ptx::codegen::tma::BufferContract;
 use rime_xla::XlaError;
 use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
-use rime_xla::loops::{Loops, Sort, compile_loops, compile_sort};
+use rime_xla::loops::{Loops, Phases, Sort, compile_loops, compile_phases, compile_sort};
 use rime_xla::plan::{PlanOutcome, plan_region};
-use rime_xla::stage4_gemm::COMPOSITE_STAGE4_GEMM;
+use rime_xla::stage4_gemm::{COMPOSITE_STAGE4_GEMM, GemmWork, stage4_gemm_work};
 use rime_xla::stage4_gemm_ext::COMPOSITE_BATCHED_GEMM;
 use rime_xla::wire::{
     AttrValue, CompileKernelRequest, DeviceTarget, Dtype, RegionPlanRequest, RegionPlanResponse, ScratchZeroRegion,
@@ -35,6 +35,9 @@ pub struct Kernel {
     /// The products it multiplies and adds, where it multiplies matrices; none for any other, which takes as long as its
     /// memory does.
     pub products: f64,
+    /// The operations that the device's own cores take, of loops: each turn of a fold one at least, as a product folded
+    /// in loops multiplies and adds.
+    pub turns: f64,
     /// Results that it adds into, each with the operand that holds what it adds to.
     pub updates: Vec<(usize, usize)>,
 }
@@ -87,6 +90,7 @@ impl From<EmittedKernel> for Launch {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Plain {
     Loops(Loops),
+    Phases(Phases),
     Sort(Sort),
 }
 
@@ -247,12 +251,23 @@ pub(crate) fn stored_by_rows(plan: &RegionPlanResponse) -> bool {
     plan.operand_layouts.iter().chain(&plan.result_layouts).all(|layout| *layout == row_major(layout.len()))
 }
 
+/// Whether loops that fold each result of a product over the device compute it faster than its kernel, which does
+/// `work`: where the kernel's blocks leave processors of the device idle, and what the loops read again, each operand's
+/// element once for each result of its row or column, stays in the device's L2, so that no more of it comes from the
+/// device's memory than the kernel reads.
+fn folded(work: &GemmWork, l2_bytes: u64) -> bool {
+    work.blocks < u64::from(work.processors) && work.rereads <= l2_bytes
+}
+
 /// What Rime has for an operation.
 #[derive(Clone, Debug)]
 pub(crate) enum Found {
     Kernel(Arc<Kernel>),
     /// No kernel, and why, where the operation is one Rime has kernels for.
     Nothing(Option<String>),
+    /// No kernel, as its definition in loops computes it faster: a product of one block's work, which they fold over
+    /// the device.
+    Loops,
 }
 
 impl Kernel {
@@ -260,13 +275,19 @@ impl Kernel {
     pub(crate) fn for_plain(plain: &Plain, target: &DeviceTarget) -> Result<Self, Error> {
         let (name, code, updates) = match plain {
             Plain::Loops(loops) => ("loops", compile_loops(loops, target), loops.in_place.clone()),
+            Plain::Phases(phases) => ("loops", compile_phases(phases, target), phases.in_place()),
             Plain::Sort(sort) => ("sort", compile_sort(sort, target), Vec::new()),
         };
         let code = code.map_err(|why| match why {
             XlaError::UnsupportedLoops(_) => Error::unimplemented(why.to_string()),
             _ => Error::internal(format!("{plain:?}: {why}")),
         })?;
-        Ok(Self { name: name.into(), launches: vec![code.into()], scratch: Vec::new(), products: 0.0, updates })
+        let turns = match plain {
+            Plain::Loops(loops) => loops.turns(),
+            Plain::Phases(phases) => phases.phases.iter().map(Loops::turns).sum(),
+            Plain::Sort(_) => 0.0,
+        };
+        Ok(Self { name: name.into(), launches: vec![code.into()], scratch: Vec::new(), products: 0.0, turns, updates })
     }
 
     /// The kernel for `node` on `target`, where Rime has one, as `kernels` found it for the same request before.
@@ -308,6 +329,10 @@ impl Kernel {
         if !stored_by_rows(&plan) {
             return because("not stored by rows");
         }
+        let work = || stage4_gemm_work(&plan.backend_config).map_err(|why| Error::internal(format!("{name}: {why}")));
+        if name == COMPOSITE_STAGE4_GEMM && work()?.is_some_and(|work| folded(&work, target.l2_bytes)) {
+            return Ok(Found::Loops);
+        }
         // A product's every result sums the depth of its first operand's rows, `[.., M, K]` in kernel order.
         let is_product = name == COMPOSITE_STAGE4_GEMM || name == COMPOSITE_BATCHED_GEMM;
         let depth = operands.first().and_then(|first| first.dims.last()).copied().unwrap_or(0);
@@ -328,6 +353,6 @@ impl Kernel {
         let compiled = compile_kernel_with_abi(&request).map_err(|why| Error::internal(format!("{name}: {why}")))?;
         let scratch = compiled.response.scratch_buffers.iter().map(|buffer| buffer.size_bytes).collect();
         let launches = compiled.emitted.into_iter().map(Launch::from).collect();
-        Ok(Found::Kernel(Arc::new(Self { name, launches, scratch, products, updates })))
+        Ok(Found::Kernel(Arc::new(Self { name, launches, scratch, products, turns: 0.0, updates })))
     }
 }

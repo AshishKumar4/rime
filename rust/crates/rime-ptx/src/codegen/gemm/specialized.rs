@@ -3869,6 +3869,7 @@ mod tests {
         assert!(gmm_k.ptx_text.contains("multicast::cluster"));
         assert!(gmm_k.ptx_text.contains(".reqnctapercluster 2, 1, 1"));
 
+        // A pair asked for: rows that lie take one CTA's tiles unasked.
         let tgmm_req = GemmPlanRequest {
             kind: GemmKernelKind::GroupedTgmm,
             epilogue: GemmEpilogue::Plain,
@@ -3877,6 +3878,7 @@ mod tests {
             n: 256,
             k: 128,
             groups: 4,
+            requested_tile_m: 256,
             ..gmm_req
         };
         let tgmm_plan = derive_gemm_plan(tgmm_req, b300).unwrap();
@@ -3891,5 +3893,43 @@ mod tests {
         assert!(tgmm_k.ptx_text.contains("tcgen05.mma.cta_group::2"));
         assert!(tgmm_k.ptx_text.contains("multicast::cluster"));
         assert!(tgmm_k.ptx_text.contains(".reqnctapercluster 2, 1, 1"));
+    }
+
+    /// A B300 kernel gradient whose rows TMA loads as they lie multiplies one CTA's 128 x 256 tiles, which ran 3.2 to
+    /// 3.5 times a pair's 256 x 128 there; one whose steps are gathered still pairs, and one narrower than 256
+    /// columns takes them all.
+    #[test]
+    fn a_kernel_gradient_whose_rows_lie_multiplies_one_ctas_wide_tiles() {
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedTgmm,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::F32,
+            epilogue: GemmEpilogue::Plain,
+            scale_mode: GemmScaleMode::None,
+            gather_mode: GemmGatherMode::None,
+            m: 8192,
+            n: 2048,
+            k: 512,
+            groups: 32,
+            accumulate: false,
+            tiled_scales: false,
+            persistent: true,
+            uses_pdl: false,
+            uses_clc: false,
+            accurate: false,
+            requested_tile_m: 0,
+            requested_tile_n: 0,
+            requested_tile_k: 0,
+            requested_stages: 0,
+            requested_splits: 0,
+        };
+        let plan = derive_gemm_plan(req, b300).unwrap();
+        assert_eq!((plan.tile_m, plan.tile_n, plan.cluster_ctas, plan.uses_cta_group_2), (128, 256, 1, false));
+        let narrow = derive_gemm_plan(GemmPlanRequest { k: 192, ..req }, b300).unwrap();
+        assert_eq!((narrow.tile_m, narrow.tile_n, narrow.uses_cta_group_2), (128, 128, false));
+        let gathered =
+            derive_gemm_plan(GemmPlanRequest { gather_mode: GemmGatherMode::GatheredSteps, ..req }, b300).unwrap();
+        assert!(gathered.uses_cta_group_2);
     }
 }

@@ -1,15 +1,21 @@
 //! Stage 4 Warp-Native Block-Scaled Quantization (`MxFp8` & `NvFp4`), MoE `TopKRouter`,
 //! and Zero-Atomic Routed Gather (`GatherSum` & `GatherDot`) PTX emitters.
 
+use crate::codegen::block_scales::emit_place;
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
     ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
+use crate::codegen::hooks::{Extent, Kind, Program};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType, align_up};
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::reduction::ReductionIoDType;
+use crate::codegen::rows::hooked::{
+    RowAbiTables, RowHookRole, check_param_budget, declare_sides, emit_load_side_ptrs,
+    emit_program_at, hooks_symbol_tag, validate_row_program,
+};
 use crate::codegen::rows::plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, GateActivation,
     GatherRowKind, GatherRowSpec, RowLaunchPlan, RowSpecError, RouterSpec,
@@ -19,7 +25,7 @@ use crate::codegen::rows::primitives::{
     PlannedRowKernel, RESULTS, ReduceOp, emit_block_reduce_f32, emit_block_reduce_f32_disjoint,
     emit_f32_order_key_u32, emit_gate_act_f32, emit_mxfp8_scale_from_peak,
     emit_nvfp4_scale_from_peak, emit_results_store, emit_round_to_io_f32,
-    emit_scalar_load_to_f32, emit_scalar_store_from_f32, emit_scale_tile_byte_offset,
+    emit_scalar_load_to_f32, emit_scalar_store_from_f32,
     emit_subwarp_max_u32, emit_warp_argmax_key_idx_val, emit_warp_reduce_f32,
     finalize_planned_row_kernel, io_to_buffer_dtype, plan_row_kernel, results_per_store,
 };
@@ -35,17 +41,150 @@ pub fn emit_block_quantize_ptx(spec: BlockQuantizeSpec) -> Result<GeneratedKerne
     emit_block_quantize_ptx_with_facts(spec, facts)
 }
 
+/// Extended options for [`emit_block_quantize_ptx_with_options`] without changing the
+/// Aeneas-extracted [`BlockQuantizeSpec`] struct:
+/// - `prologue`: arbitrary element program over `input_parts` packed input lanes (`1..=4`,
+///   supporting both `transpose=false` and `transpose=true`, plus optional `kept_dtype` output),
+/// - `decoded_dtype`: quantize-and-decode in registers (`mx_quantize.decoded_launch`), storing
+///   decoded values in `x`'s non-transposed `[..., R, W]` layout,
+/// - `scale_group_blocks`: `1` (OCP MXFP8 32-value block) or `4` (blockwise-128 FP8 power-of-2
+///   scale `ceil_pow2(max(amax, 1e-4) / 448)` replicated across 4 adjacent MXFP8 blocks).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BlockQuantizeOptions<'a> {
+    pub prologue: Option<&'a Program>,
+    pub input_parts: u32,
+    pub decoded_dtype: Option<ReductionIoDType>,
+    pub kept_dtype: Option<ReductionIoDType>,
+    pub scale_group_blocks: u32,
+}
+
+impl BlockQuantizeOptions<'_> {
+    pub const fn effective_parts(self, spec: BlockQuantizeSpec) -> u32 {
+        if spec.fused_gated_swiglu {
+            2
+        } else if self.input_parts > 0 {
+            self.input_parts
+        } else {
+            1
+        }
+    }
+
+    pub const fn effective_scale_group_blocks(self) -> u32 {
+        if self.scale_group_blocks == 0 {
+            1
+        } else {
+            self.scale_group_blocks
+        }
+    }
+
+    pub const fn keeps_activation(self, spec: BlockQuantizeSpec) -> bool {
+        spec.keep_activation || self.kept_dtype.is_some()
+    }
+
+    pub const fn effective_kept_dtype(self, spec: BlockQuantizeSpec) -> ReductionIoDType {
+        match self.kept_dtype {
+            Some(dt) => dt,
+            None => spec.io_dtype,
+        }
+    }
+
+    pub const fn is_default(self) -> bool {
+        self.prologue.is_none()
+            && self.input_parts <= 1
+            && self.decoded_dtype.is_none()
+            && self.kept_dtype.is_none()
+            && self.scale_group_blocks <= 1
+    }
+}
+
+fn validate_block_quant_with_options(
+    spec: BlockQuantizeSpec,
+    opts: BlockQuantizeOptions<'_>,
+    facts: NvidiaTargetFacts,
+) -> Result<(u32, u32), RowSpecError> {
+    let parts = opts.effective_parts(spec);
+    let group_blocks = opts.effective_scale_group_blocks();
+    let is_mx = matches!(spec.format, BlockQuantFormat::MxFp8);
+    if opts.prologue.is_some() && spec.fused_gated_swiglu {
+        return Err(RowSpecError::InvalidBlockQuantConfig);
+    }
+    if parts == 0 || parts > 4 {
+        return Err(RowSpecError::InvalidBlockQuantConfig);
+    }
+    if parts > 1 && !spec.fused_gated_swiglu && opts.prologue.is_none() {
+        return Err(RowSpecError::InvalidBlockQuantConfig);
+    }
+    if spec.dual_orientation && !opts.is_default() {
+        return Err(RowSpecError::InvalidBlockQuantConfig);
+    }
+    if group_blocks != 1 && group_blocks != 4 {
+        return Err(RowSpecError::InvalidBlockQuantConfig);
+    }
+    if group_blocks > 1 && (!is_mx || opts.decoded_dtype.is_some()) {
+        return Err(RowSpecError::InvalidBlockQuantConfig);
+    }
+    if let Some(dec_dt) = opts.decoded_dtype {
+        if !is_mx
+            || spec.tiled_scales
+            || opts.keeps_activation(spec)
+            || spec.dynamic_tensor_scale
+        {
+            return Err(RowSpecError::InvalidBlockQuantConfig);
+        }
+        let _ = dec_dt;
+    }
+    if opts.keeps_activation(spec) && !spec.fused_gated_swiglu && opts.prologue.is_none() {
+        return Err(RowSpecError::InvalidBlockQuantConfig);
+    }
+    if let Some(prog) = opts.prologue {
+        validate_row_program(prog, parts as u8, facts)?;
+        if prog.outputs().len() != 1 || prog.outputs()[0].dtype.kind() != Kind::F32 {
+            return Err(RowSpecError::InvalidBlockQuantConfig);
+        }
+        if spec.batched && !prog.sides().is_empty() {
+            return Err(RowSpecError::InvalidBlockQuantConfig);
+        }
+    }
+    let base_spec = if opts.prologue.is_some() {
+        BlockQuantizeSpec { keep_activation: false, ..spec }
+    } else {
+        spec
+    };
+    let threads = validate_block_quant_spec(base_spec, facts)?;
+    if group_blocks == 4 && (threads < 128 || !threads.is_multiple_of(128)) {
+        return Err(RowSpecError::InvalidThreadsPerBlock);
+    }
+    let smem_bytes = if group_blocks > 1 {
+        align_up((threads / 32) * 4, 16)
+    } else {
+        0
+    };
+    if smem_bytes > facts.max_smem_bytes {
+        return Err(RowSpecError::SmemBudgetInsufficient);
+    }
+    Ok((threads, smem_bytes))
+}
+
 fn plan_block_quantize_single_inner(
     spec: BlockQuantizeSpec,
+    opts: BlockQuantizeOptions<'_>,
     facts: NvidiaTargetFacts,
     threads: u32,
+    smem_bytes: u32,
 ) -> Result<PlannedRowKernel, RowSpecError> {
     let is_fp4 = matches!(spec.format, BlockQuantFormat::NvFp4);
     let block_sz: u32 = if is_fp4 { 16 } else { 32 };
     let pack: u32 = if is_fp4 { 2 } else { 1 };
+    let parts = opts.effective_parts(spec);
+    let parts_u16 = parts as u16;
+    let group_blocks = opts.effective_scale_group_blocks();
+    let along_unit = block_sz * group_blocks;
+    let keep_act = opts.keeps_activation(spec);
+    let kept_dt = opts.effective_kept_dtype(spec);
     let elems_per_cta = threads;
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
+    let kept_mask = dtype_bit(io_to_buffer_dtype(kept_dt));
     let u8_mask = dtype_bit(BufferDType::U8);
     let f8_mask = dtype_bit(BufferDType::F8E4M3Fn);
     let s32_mask = dtype_bit(BufferDType::S32);
@@ -55,84 +194,35 @@ fn plan_block_quantize_single_inner(
     let col_dim: u8 = if spec.batched { 2 } else { 1 };
     let eq_b = DimConstraint::EqArgDim { arg: 0, dim: 0 };
     let eq_r = DimConstraint::EqArgDim { arg: 0, dim: row_dim };
-    let eq_c = DimConstraint::EqArgDim { arg: 0, dim: col_dim };
+    let eq_c = if parts > 1 {
+        DimConstraint::DivArgDim { arg: 0, dim: col_dim, div: parts_u16 }
+    } else {
+        DimConstraint::EqArgDim { arg: 0, dim: col_dim }
+    };
 
     let (x_dim0, x_dim1) = if spec.transpose {
         let m0 = if spec.tiled_scales {
-            DimConstraint::MultipleOf(4 * block_sz)
+            DimConstraint::MultipleOf((4 * block_sz).max(along_unit))
         } else {
-            DimConstraint::MultipleOf(block_sz)
+            DimConstraint::MultipleOf(along_unit)
         };
-        let m1 = if spec.tiled_scales { DimConstraint::MultipleOf(128) } else { d_any };
-        (m0, m1)
-    } else if spec.fused_gated_swiglu {
-        let m0 = if spec.tiled_scales { DimConstraint::MultipleOf(128) } else { d_any };
         let m1 = if spec.tiled_scales {
-            DimConstraint::MultipleOf(2 * 4 * block_sz)
+            DimConstraint::MultipleOf(parts * 128)
+        } else if parts > 1 {
+            DimConstraint::MultipleOf(parts)
         } else {
-            DimConstraint::MultipleOf(2 * block_sz)
+            d_any
         };
         (m0, m1)
     } else {
         let m0 = if spec.tiled_scales { DimConstraint::MultipleOf(128) } else { d_any };
-        let m1 = if spec.tiled_scales {
-            DimConstraint::MultipleOf(4 * block_sz)
+        let col_mult = if spec.tiled_scales {
+            (4 * block_sz).max(along_unit)
         } else {
-            DimConstraint::MultipleOf(block_sz)
+            along_unit
         };
+        let m1 = DimConstraint::MultipleOf(parts * col_mult);
         (m0, m1)
-    };
-
-    let (code_across, code_along) = if spec.transpose {
-        (eq_c, DimConstraint::DivArgDim { arg: 0, dim: row_dim, div: pack as u16 })
-    } else if spec.fused_gated_swiglu {
-        (eq_r, DimConstraint::DivArgDim { arg: 0, dim: col_dim, div: 2 })
-    } else {
-        (eq_r, DimConstraint::DivArgDim { arg: 0, dim: col_dim, div: pack as u16 })
-    };
-    let code_spec = FormalBufferSpec {
-        dtype_mask: if is_fp4 { u8_mask } else { f8_mask },
-        rank: Some(if spec.batched { 3 } else { 2 }),
-        dims: if spec.batched {
-            [eq_b, code_across, code_along, d_any, d_any]
-        } else {
-            [code_across, code_along, d_any, d_any, d_any]
-        },
-        same_dtype_as_arg: None,
-    };
-
-    let scale_mask = if is_fp4 { f8_mask | u8_mask } else { u8_mask };
-    let scale_spec = if spec.tiled_scales {
-        let (sa_dim, sb_dim, sdiv) = if spec.transpose {
-            (col_dim, row_dim, (4 * block_sz) as u16)
-        } else if spec.fused_gated_swiglu {
-            (row_dim, col_dim, (2 * 4 * block_sz) as u16)
-        } else {
-            (row_dim, col_dim, (4 * block_sz) as u16)
-        };
-        if spec.batched {
-            FormalBufferSpec { dtype_mask: scale_mask, rank: Some(4), dims: [eq_b, DimConstraint::DivArgDim { arg: 0, dim: sa_dim, div: 128 }, DimConstraint::DivArgDim { arg: 0, dim: sb_dim, div: sdiv }, DimConstraint::Fixed(512), DimConstraint::AnyPos], same_dtype_as_arg: None }
-        } else {
-            FormalBufferSpec { dtype_mask: scale_mask, rank: Some(4), dims: [DimConstraint::DivArgDim { arg: 0, dim: sa_dim, div: 128 }, DimConstraint::DivArgDim { arg: 0, dim: sb_dim, div: sdiv }, DimConstraint::Fixed(32), DimConstraint::Fixed(16), DimConstraint::AnyPos], same_dtype_as_arg: None }
-        }
-    } else {
-        let (sa, sb_dim, sdiv) = if spec.transpose {
-            (eq_c, row_dim, block_sz as u16)
-        } else if spec.fused_gated_swiglu {
-            (eq_r, col_dim, (2 * block_sz) as u16)
-        } else {
-            (eq_r, col_dim, block_sz as u16)
-        };
-        FormalBufferSpec {
-            dtype_mask: scale_mask,
-            rank: Some(if spec.batched { 3 } else { 2 }),
-            dims: if spec.batched {
-                [eq_b, sa, DimConstraint::DivArgDim { arg: 0, dim: sb_dim, div: sdiv }, d_any, d_any]
-            } else {
-                [sa, DimConstraint::DivArgDim { arg: 0, dim: sb_dim, div: sdiv }, d_any, d_any, d_any]
-            },
-            same_dtype_as_arg: None,
-        }
     };
 
     let mut params = vec![PtxParam { name: "p_x".into(), kind: PtxParamKind::Scalar(PtxType::U64) }];
@@ -162,26 +252,115 @@ fn plan_block_quantize_single_inner(
         scalar_rules.push(ScalarParamRule::Any);
     }
 
-    params.push(PtxParam { name: "p_codes".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    params.push(PtxParam { name: "p_scales".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    param_roles.extend([FormalParamRole::DeviceRet(0), FormalParamRole::DeviceRet(1)]);
-    scalar_rules.extend([ScalarParamRule::Any, ScalarParamRule::Any]);
-    let mut ret_specs = vec![code_spec, scale_spec];
+    let mut ret_specs = Vec::new();
+    if let Some(prog) = opts.prologue
+        && !prog.sides().is_empty()
+    {
+        let mut tables = RowAbiTables {
+            params: &mut params,
+            param_roles: &mut param_roles,
+            scalar_rules: &mut scalar_rules,
+            arg_specs: &mut arg_specs,
+            ret_specs: &mut ret_specs,
+        };
+        let rows_ext = Extent::of(0, row_dim);
+        let cols_ext = Extent { arg: 0, dim: col_dim, div: parts_u16 };
+        declare_sides(&mut tables, prog, RowHookRole::Formed, rows_ext, cols_ext)?;
+    }
 
-    if spec.keep_activation {
-        params.push(PtxParam { name: "p_kept".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(2));
+    if let Some(dec_dt) = opts.decoded_dtype {
+        let dec_mask = dtype_bit(io_to_buffer_dtype(dec_dt));
+        let dec_same = (dec_dt == spec.io_dtype).then_some(0);
+        params.push(PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceRet(0));
         scalar_rules.push(ScalarParamRule::Any);
         ret_specs.push(FormalBufferSpec {
-            dtype_mask: io_mask,
+            dtype_mask: dec_mask,
             rank: Some(if spec.batched { 3 } else { 2 }),
             dims: if spec.batched {
-                [eq_b, eq_r, DimConstraint::DivArgDim { arg: 0, dim: col_dim, div: 2 }, d_any, d_any]
+                [eq_b, eq_r, eq_c, d_any, d_any]
             } else {
-                [eq_r, DimConstraint::DivArgDim { arg: 0, dim: col_dim, div: 2 }, d_any, d_any, d_any]
+                [eq_r, eq_c, d_any, d_any, d_any]
             },
-            same_dtype_as_arg: Some(0),
+            same_dtype_as_arg: dec_same,
         });
+    } else {
+        let (code_across, code_along) = if spec.transpose {
+            (eq_c, DimConstraint::DivArgDim { arg: 0, dim: row_dim, div: pack as u16 })
+        } else {
+            let div = (parts * pack) as u16;
+            (
+                eq_r,
+                if div == 1 {
+                    DimConstraint::EqArgDim { arg: 0, dim: col_dim }
+                } else {
+                    DimConstraint::DivArgDim { arg: 0, dim: col_dim, div }
+                },
+            )
+        };
+        let code_spec = FormalBufferSpec {
+            dtype_mask: if is_fp4 { u8_mask } else { f8_mask },
+            rank: Some(if spec.batched { 3 } else { 2 }),
+            dims: if spec.batched {
+                [eq_b, code_across, code_along, d_any, d_any]
+            } else {
+                [code_across, code_along, d_any, d_any, d_any]
+            },
+            same_dtype_as_arg: None,
+        };
+        let scale_mask = if is_fp4 { f8_mask | u8_mask } else { u8_mask };
+        let scale_spec = if spec.tiled_scales {
+            let (sa_dim, sa_div, sb_dim, sb_div) = if spec.transpose {
+                (col_dim, (parts * 128) as u16, row_dim, (4 * block_sz) as u16)
+            } else {
+                (row_dim, 128u16, col_dim, (parts * 4 * block_sz) as u16)
+            };
+            if spec.batched {
+                FormalBufferSpec { dtype_mask: scale_mask, rank: Some(4), dims: [eq_b, DimConstraint::DivArgDim { arg: 0, dim: sa_dim, div: sa_div }, DimConstraint::DivArgDim { arg: 0, dim: sb_dim, div: sb_div }, DimConstraint::Fixed(512), DimConstraint::AnyPos], same_dtype_as_arg: None }
+            } else {
+                FormalBufferSpec { dtype_mask: scale_mask, rank: Some(4), dims: [DimConstraint::DivArgDim { arg: 0, dim: sa_dim, div: sa_div }, DimConstraint::DivArgDim { arg: 0, dim: sb_dim, div: sb_div }, DimConstraint::Fixed(32), DimConstraint::Fixed(16), DimConstraint::AnyPos], same_dtype_as_arg: None }
+            }
+        } else {
+            let (sa, sb_dim, sdiv) = if spec.transpose {
+                (eq_c, row_dim, block_sz as u16)
+            } else {
+                (eq_r, col_dim, (parts * block_sz) as u16)
+            };
+            FormalBufferSpec {
+                dtype_mask: scale_mask,
+                rank: Some(if spec.batched { 3 } else { 2 }),
+                dims: if spec.batched {
+                    [eq_b, sa, DimConstraint::DivArgDim { arg: 0, dim: sb_dim, div: sdiv }, d_any, d_any]
+                } else {
+                    [sa, DimConstraint::DivArgDim { arg: 0, dim: sb_dim, div: sdiv }, d_any, d_any, d_any]
+                },
+                same_dtype_as_arg: None,
+            }
+        };
+
+        params.push(PtxParam { name: "p_codes".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        params.push(PtxParam { name: "p_scales".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.extend([FormalParamRole::DeviceRet(0), FormalParamRole::DeviceRet(1)]);
+        scalar_rules.extend([ScalarParamRule::Any, ScalarParamRule::Any]);
+        ret_specs.push(code_spec);
+        ret_specs.push(scale_spec);
+
+        if keep_act {
+            let kept_same = (kept_dt == spec.io_dtype).then_some(0);
+            params.push(PtxParam { name: "p_kept".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            param_roles.push(FormalParamRole::DeviceRet(2));
+            scalar_rules.push(ScalarParamRule::Any);
+            ret_specs.push(FormalBufferSpec {
+                dtype_mask: kept_mask,
+                rank: Some(if spec.batched { 3 } else { 2 }),
+                dims: if spec.batched {
+                    [eq_b, eq_r, eq_c, d_any, d_any]
+                } else {
+                    [eq_r, eq_c, d_any, d_any, d_any]
+                },
+                same_dtype_as_arg: kept_same,
+            });
+        }
     }
     if spec.batched {
         params.push(PtxParam { name: "p_batch".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
@@ -193,8 +372,8 @@ fn plan_block_quantize_single_inner(
     param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
     scalar_rules.extend([
         ScalarParamRule::EqArgDim { arg: 0, dim: row_dim },
-        if spec.fused_gated_swiglu {
-            ScalarParamRule::EqArgDiv { arg: 0, dim: col_dim, div: 2 }
+        if parts > 1 {
+            ScalarParamRule::EqArgDiv { arg: 0, dim: col_dim, div: parts }
         } else {
             ScalarParamRule::EqArgDim { arg: 0, dim: col_dim }
         },
@@ -204,21 +383,21 @@ fn plan_block_quantize_single_inner(
         param_roles.push(FormalParamRole::ScalarF32);
         scalar_rules.push(ScalarParamRule::Any);
     }
+    check_param_budget(params.len())?;
 
     let (grid0, grid1) = if spec.transpose {
         (
-            GridDimRule::EqArgDim { arg: 0, dim: col_dim },
+            if parts > 1 {
+                GridDimRule::CeilDivArgDim { arg: 0, dim: col_dim, div: parts, mul: 1 }
+            } else {
+                GridDimRule::EqArgDim { arg: 0, dim: col_dim }
+            },
             GridDimRule::CeilDivArgDim { arg: 0, dim: row_dim, div: elems_per_cta, mul: 1 },
-        )
-    } else if spec.fused_gated_swiglu {
-        (
-            GridDimRule::EqArgDim { arg: 0, dim: row_dim },
-            GridDimRule::CeilDivArgDim { arg: 0, dim: col_dim, div: 2 * elems_per_cta, mul: 1 },
         )
     } else {
         (
             GridDimRule::EqArgDim { arg: 0, dim: row_dim },
-            GridDimRule::CeilDivArgDim { arg: 0, dim: col_dim, div: elems_per_cta, mul: 1 },
+            GridDimRule::CeilDivArgDim { arg: 0, dim: col_dim, div: parts * elems_per_cta, mul: 1 },
         )
     };
     let grid2 = if spec.batched {
@@ -243,16 +422,24 @@ fn plan_block_quantize_single_inner(
         required_block: [threads, 1, 1],
         required_cluster: [1, 1, 1],
         grid_rules: [grid0, grid1, grid2],
-        smem_bytes: 0,
+        smem_bytes,
         subbyte_fp4: false,
         tma_expectations: Vec::new(),
         starts: Default::default(),
         ptx_blake3: [0u8; 32],
     };
     let min_cta = if threads <= 512 && threads * 2 <= facts.resident_threads { 2 } else { 1 };
+    let legalize_dt = if matches!(spec.io_dtype, ReductionIoDType::Bf16)
+        || matches!(opts.decoded_dtype, Some(ReductionIoDType::Bf16))
+        || (keep_act && matches!(kept_dt, ReductionIoDType::Bf16))
+    {
+        ReductionIoDType::Bf16
+    } else {
+        spec.io_dtype
+    };
     plan_row_kernel(
         spec.target_sm,
-        spec.io_dtype,
+        legalize_dt,
         threads,
         min_cta,
         spec.uses_pdl,
@@ -406,11 +593,21 @@ pub fn plan_block_quantize_with_facts(
     spec: BlockQuantizeSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedRowKernel, RowSpecError> {
-    let threads = validate_block_quant_spec(spec, facts)?;
+    plan_block_quantize_with_options(spec, BlockQuantizeOptions::default(), facts)
+}
+
+/// Plans a Stage 4 block-scaled quantization kernel with optional prologue program, decoded
+/// quantize-and-dequantize output, custom `kept_dtype`, or 128-element `scale_group_blocks`.
+pub fn plan_block_quantize_with_options(
+    spec: BlockQuantizeSpec,
+    opts: BlockQuantizeOptions<'_>,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    let (threads, smem_bytes) = validate_block_quant_with_options(spec, opts, facts)?;
     if spec.dual_orientation {
         plan_block_quantize_dual_inner(spec, facts, threads)
     } else {
-        plan_block_quantize_single_inner(spec, facts, threads)
+        plan_block_quantize_single_inner(spec, opts, facts, threads, smem_bytes)
     }
 }
 
@@ -419,24 +616,56 @@ pub fn emit_block_quantize_ptx_with_facts(
     spec: BlockQuantizeSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
-    let threads = validate_block_quant_spec(spec, facts)?;
+    emit_block_quantize_ptx_with_options(spec, BlockQuantizeOptions::default(), facts)
+}
+
+/// Emits a certified Stage 4 block-scaled quantization kernel with optional [`BlockQuantizeOptions`].
+pub fn emit_block_quantize_ptx_with_options(
+    spec: BlockQuantizeSpec,
+    opts: BlockQuantizeOptions<'_>,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let (threads, smem_bytes) = validate_block_quant_with_options(spec, opts, facts)?;
     if spec.dual_orientation {
         let planned = plan_block_quantize_dual_inner(spec, facts, threads)?;
         return emit_block_quantize_dual_ptx(spec, facts, planned);
     }
-    let planned = plan_block_quantize_single_inner(spec, facts, threads)?;
+    let planned = plan_block_quantize_single_inner(spec, opts, facts, threads, smem_bytes)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_89");
     let elem_bytes = spec.io_dtype.element_bytes();
     let is_fp4 = matches!(spec.format, BlockQuantFormat::NvFp4);
     let block_sz: u32 = if is_fp4 { 16 } else { 32 };
     let elems_per_cta = threads;
+    let parts = opts.effective_parts(spec);
+    let group_blocks = opts.effective_scale_group_blocks();
+    let keep_act = opts.keeps_activation(spec);
+    let kept_dt = opts.effective_kept_dtype(spec);
+    let kept_bytes = kept_dt.element_bytes();
     let round_tag = match spec.rounded_to {
         Some(rt) => format!("_r{}", rt.tag()),
         None => String::new(),
     };
+    let mut opt_tag = String::new();
+    if let Some(dec_dt) = opts.decoded_dtype {
+        opt_tag.push_str("_dec_");
+        opt_tag.push_str(dec_dt.tag());
+    }
+    if keep_act && kept_dt != spec.io_dtype {
+        opt_tag.push_str("_kd_");
+        opt_tag.push_str(kept_dt.tag());
+    }
+    if group_blocks > 1 {
+        opt_tag.push_str(&format!("_sg{group_blocks}"));
+    }
+    if parts > 1 && !spec.fused_gated_swiglu {
+        opt_tag.push_str(&format!("_p{parts}"));
+    }
+    if let Some(prog) = opts.prologue {
+        opt_tag.push_str(&hooks_symbol_tag(Some(prog), None, &[]));
+    }
 
     let kernel_name = format!(
-        "rime_rows_bquant_{}_{}_{}{}{}{}{}{}{}{}{}_{}",
+        "rime_rows_bquant_{}_{}_{}{}{}{}{}{}{}{}{}{}_{}",
         if is_fp4 { "nvfp4" } else { "mxfp8" },
         spec.io_dtype.tag(),
         if spec.transpose { "t" } else { "n" },
@@ -446,16 +675,17 @@ pub fn emit_block_quantize_ptx_with_facts(
         if spec.dynamic_tensor_scale { "_dts" } else { "" },
         if spec.tiled_scales { "_tiled" } else { "" },
         if spec.fused_gated_swiglu { "_gated" } else { "" },
-        if spec.keep_activation { "_kept" } else { "" },
+        if keep_act { "_kept" } else { "" },
         if spec.uses_pdl { "_pdl" } else { "" },
+        opt_tag,
         arch,
     );
 
     let blk_shift = if is_fp4 { 4 } else { 5 };
     let blk_mask = block_sz - 1;
 
-    let mut body = Vec::with_capacity(280);
-    body.push("// Stage 4 warp-native block-scaled quantization (0 SMEM, 0 barriers)".into());
+    let mut body = Vec::with_capacity(320);
+    body.push("// Stage 4 warp-native block-scaled quantization".into());
     if spec.uses_pdl {
         body.push("griddepcontrol.wait;".into());
     }
@@ -468,10 +698,19 @@ pub fn emit_block_quantize_ptx_with_facts(
         body.push("ld.param.u64 %rd_tsb, [p_tscale_buf]; cvta.to.global.u64 %rd_tsb, %rd_tsb;".into());
         body.push("ld.global.f32 %f_tscale, [%rd_tsb];".into());
     }
-    body.push("ld.param.u64 %rd_codes0, [p_codes]; cvta.to.global.u64 %rd_codes0, %rd_codes0;".into());
-    body.push("ld.param.u64 %rd_scales0, [p_scales]; cvta.to.global.u64 %rd_scales0, %rd_scales0;".into());
-    if spec.keep_activation {
-        body.push("ld.param.u64 %rd_kept0, [p_kept]; cvta.to.global.u64 %rd_kept0, %rd_kept0;".into());
+    if let Some(prog) = opts.prologue
+        && !prog.sides().is_empty()
+    {
+        emit_load_side_ptrs(&mut body, prog.sides().len(), RowHookRole::Formed);
+    }
+    if opts.decoded_dtype.is_some() {
+        body.push("ld.param.u64 %rd_codes0, [p_out]; cvta.to.global.u64 %rd_codes0, %rd_codes0;".into());
+    } else {
+        body.push("ld.param.u64 %rd_codes0, [p_codes]; cvta.to.global.u64 %rd_codes0, %rd_codes0;".into());
+        body.push("ld.param.u64 %rd_scales0, [p_scales]; cvta.to.global.u64 %rd_scales0, %rd_scales0;".into());
+        if keep_act {
+            body.push("ld.param.u64 %rd_kept0, [p_kept]; cvta.to.global.u64 %rd_kept0, %rd_kept0;".into());
+        }
     }
     if spec.batched {
         body.push("ld.param.u32 %r_batch, [p_batch];".into());
@@ -481,7 +720,7 @@ pub fn emit_block_quantize_ptx_with_facts(
         body.push("ld.param.f32 %f_tscale, [p_tensor_scale];".into());
     }
 
-    // Coordinates: `across_id` = output row (`%ctaid.x`), `along_idx` = `%ctaid.y * elems_per_cta + %tid.x`.
+    // Coordinates: `across_id` = `%ctaid.x`, `along_idx` = `%ctaid.y * elems_per_cta + %tid.x`.
     body.push("mov.u32 %r_across, %ctaid.x; mov.u32 %r_ctay, %ctaid.y; mov.u32 %r_tid, %tid.x;".into());
     body.push(format!("mad.lo.u32 %r_along, %r_ctay, {elems_per_cta}, %r_tid;"));
     if spec.transpose {
@@ -495,49 +734,103 @@ pub fn emit_block_quantize_ptx_with_facts(
     body.push(format!("shr.u32 %r_blk, %r_along, {blk_shift};"));
     body.push(format!("and.b32 %r_blane, %r_tid, {blk_mask};"));
     body.push(format!("shr.u32 %r_nblks, %r_along_len, {blk_shift};"));
+    if group_blocks > 1 {
+        body.push("shr.u32 %r_warp, %r_tid, 5;".into());
+        body.push("mov.u64 %rd_smem_tmp, smem_bq; cvt.u32.u64 %r_smem_base, %rd_smem_tmp;".into());
+    }
 
     if spec.batched {
         body.push("mov.u32 %r_b, %ctaid.z; mov.u32 %r_gz, %nctaid.z;".into());
         body.push("mul.wide.u32 %rd_plane_x, %r_rows, %r_cols;".into());
-        if spec.fused_gated_swiglu {
-            body.push("shl.b64 %rd_plane_x, %rd_plane_x, 1;".into());
+        if parts > 1 {
+            body.push(format!("mul.lo.u64 %rd_plane_x, %rd_plane_x, {parts};"));
         }
         body.push(format!("mul.lo.u64 %rd_plane_x, %rd_plane_x, {elem_bytes};"));
-        if is_fp4 {
-            body.push("shr.u32 %r_hlen, %r_along_len, 1; mul.wide.u32 %rd_plane_c, %r_across_len, %r_hlen;".into());
+        if let Some(dec_dt) = opts.decoded_dtype {
+            body.push(format!("mul.wide.u32 %rd_plane_c, %r_rows, %r_cols; mul.lo.u64 %rd_plane_c, %rd_plane_c, {};", dec_dt.element_bytes()));
         } else {
-            body.push("mul.wide.u32 %rd_plane_c, %r_across_len, %r_along_len;".into());
-        }
-        body.push("mul.wide.u32 %rd_plane_s, %r_across_len, %r_nblks;".into());
-        if spec.keep_activation {
-            body.push(format!("mul.wide.u32 %rd_plane_k, %r_rows, %r_cols; mul.lo.u64 %rd_plane_k, %rd_plane_k, {elem_bytes};"));
+            if is_fp4 {
+                body.push("shr.u32 %r_hlen, %r_along_len, 1; mul.wide.u32 %rd_plane_c, %r_across_len, %r_hlen;".into());
+            } else {
+                body.push("mul.wide.u32 %rd_plane_c, %r_across_len, %r_along_len;".into());
+            }
+            body.push("mul.wide.u32 %rd_plane_s, %r_across_len, %r_nblks;".into());
+            if keep_act {
+                body.push(format!("mul.wide.u32 %rd_plane_k, %r_rows, %r_cols; mul.lo.u64 %rd_plane_k, %rd_plane_k, {kept_bytes};"));
+            }
         }
         body.push("L_B_LOOP:".into());
         body.push("setp.ge.u32 %p_bdone, %r_b, %r_batch; @%p_bdone bra L_exit;".into());
         body.push("cvt.u64.u32 %rd_b, %r_b;".into());
         body.push("mul.lo.u64 %rd_tmp, %rd_b, %rd_plane_x; add.u64 %rd_x, %rd_x0, %rd_tmp;".into());
         body.push("mul.lo.u64 %rd_tmp, %rd_b, %rd_plane_c; add.u64 %rd_codes, %rd_codes0, %rd_tmp;".into());
-        body.push("mul.lo.u64 %rd_tmp, %rd_b, %rd_plane_s; add.u64 %rd_scales, %rd_scales0, %rd_tmp;".into());
-        if spec.keep_activation {
-            body.push("mul.lo.u64 %rd_tmp, %rd_b, %rd_plane_k; add.u64 %rd_kept, %rd_kept0, %rd_tmp;".into());
+        if opts.decoded_dtype.is_none() {
+            body.push("mul.lo.u64 %rd_tmp, %rd_b, %rd_plane_s; add.u64 %rd_scales, %rd_scales0, %rd_tmp;".into());
+            if keep_act {
+                body.push("mul.lo.u64 %rd_tmp, %rd_b, %rd_plane_k; add.u64 %rd_kept, %rd_kept0, %rd_tmp;".into());
+            }
         }
     } else {
-        body.push("mov.u64 %rd_x, %rd_x0; mov.u64 %rd_codes, %rd_codes0; mov.u64 %rd_scales, %rd_scales0;".into());
-        if spec.keep_activation {
-            body.push("mov.u64 %rd_kept, %rd_kept0;".into());
+        body.push("mov.u64 %rd_x, %rd_x0; mov.u64 %rd_codes, %rd_codes0;".into());
+        if opts.decoded_dtype.is_none() {
+            body.push("mov.u64 %rd_scales, %rd_scales0;".into());
+            if keep_act {
+                body.push("mov.u64 %rd_kept, %rd_kept0;".into());
+            }
         }
     }
 
+    let (row_coord, col_coord) = if spec.transpose {
+        ("%r_along", "%r_across")
+    } else {
+        ("%r_across", "%r_along")
+    };
     body.push("mov.f32 %f_val, 0f00000000;".into());
     if spec.has_live {
-        let row_coord = if spec.transpose { "%r_along" } else { "%r_across" };
         body.push(format!("setp.lt.u32 %p_live, {row_coord}, %r_live;"));
         body.push("and.pred %p_ld, %p_in, %p_live; @!%p_ld bra L_after_load;".into());
     } else {
         body.push("@!%p_in bra L_after_load;".into());
     }
 
-    if spec.transpose {
+    if let Some(prog) = opts.prologue {
+        if parts == 1 {
+            body.push(format!("mul.wide.u32 %rd_el, {row_coord}, %r_cols;"));
+        } else {
+            body.push(format!("mul.lo.u32 %r_stride2, %r_cols, {parts};"));
+            body.push(format!("mul.wide.u32 %rd_el, {row_coord}, %r_stride2;"));
+        }
+        body.push(format!("cvt.u64.u32 %rd_tmp, {col_coord}; add.u64 %rd_el, %rd_el, %rd_tmp;"));
+        body.push(format!("mul.lo.u64 %rd_off, %rd_el, {elem_bytes}; add.u64 %rd_ptr, %rd_x, %rd_off;"));
+        let lane_regs = ["%f_pl0", "%f_pl1", "%f_pl2", "%f_pl3"];
+        let part_stride_emitted = parts > 1;
+        if part_stride_emitted {
+            body.push(format!("mul.wide.u32 %rd_pstep, %r_cols, {elem_bytes};"));
+        }
+        for (p, &lreg) in lane_regs.iter().take(parts as usize).enumerate() {
+            if p > 0 {
+                body.push("add.u64 %rd_ptr, %rd_ptr, %rd_pstep;".into());
+            }
+            emit_scalar_load_to_f32(&mut body, lreg, "%rd_ptr", spec.io_dtype);
+            if let Some(rt) = spec.rounded_to {
+                emit_round_to_io_f32(&mut body, lreg, rt);
+            }
+        }
+        let outs = emit_program_at(
+            &mut body,
+            prog,
+            RowHookRole::Formed,
+            &lane_regs[..parts as usize],
+            row_coord,
+            col_coord,
+            "%r_rows",
+            "%r_cols",
+            spec.accurate,
+        );
+        if let Some(out_reg) = outs.first() {
+            crate::codegen::hooks::emit::emit_round(&mut body, prog.outputs()[0].dtype, out_reg, "%f_val");
+        }
+    } else if spec.transpose {
         body.push("mul.wide.u32 %rd_el, %r_along, %r_cols;".into());
         body.push("cvt.u64.u32 %rd_tmp, %r_across; add.u64 %rd_el, %rd_el, %rd_tmp;".into());
         body.push(format!("mul.lo.u64 %rd_off, %rd_el, {elem_bytes}; add.u64 %rd_ptr, %rd_x, %rd_off;"));
@@ -572,11 +865,11 @@ pub fn emit_block_quantize_ptx_with_facts(
     }
     body.push("L_after_load:".into());
 
-    if spec.keep_activation {
+    if keep_act {
         body.push("@!%p_in bra L_after_kept;".into());
-        body.push("mul.wide.u32 %rd_ke, %r_across, %r_cols; cvt.u64.u32 %rd_tmp, %r_along; add.u64 %rd_ke, %rd_ke, %rd_tmp;".into());
-        body.push(format!("mul.lo.u64 %rd_off, %rd_ke, {elem_bytes}; add.u64 %rd_ptr, %rd_kept, %rd_off;"));
-        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_val", spec.io_dtype);
+        body.push(format!("mul.wide.u32 %rd_ke, {row_coord}, %r_cols; cvt.u64.u32 %rd_tmp, {col_coord}; add.u64 %rd_ke, %rd_ke, %rd_tmp;"));
+        body.push(format!("mul.lo.u64 %rd_off, %rd_ke, {kept_bytes}; add.u64 %rd_ptr, %rd_kept, %rd_off;"));
+        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_val", kept_dt);
         body.push("L_after_kept:".into());
     }
 
@@ -586,7 +879,37 @@ pub fn emit_block_quantize_ptx_with_facts(
     body.push("mov.b32 %r_abs, %f_val; and.b32 %r_abs, %r_abs, 0x7fffffff;".into());
     emit_subwarp_max_u32(&mut body, "%r_abs", "%r_peak", is_fp4);
 
-    if !is_fp4 {
+    if group_blocks == 4 {
+        // Reduce 4 adjacent warps (128 values) in SMEM, then compute DeepGEMM `fp8_block_scale`:
+        // `ceil_pow2(max(amax, 1e-4) * (1/448))` replicated across all 4 MXFP8 blocks.
+        body.push("setp.eq.u32 %p_l0, %r_blane, 0; @!%p_l0 bra L_sg_sync;".into());
+        body.push("shl.b32 %r_st0, %r_warp, 2; add.u32 %r_st0, %r_smem_base, %r_st0;".into());
+        body.push("st.shared.u32 [%r_st0], %r_peak;".into());
+        body.push("L_sg_sync: bar.sync 0;".into());
+        body.push("and.b32 %r_st0, %r_warp, 0xfffffffc; shl.b32 %r_st0, %r_st0, 2; add.u32 %r_st0, %r_smem_base, %r_st0;".into());
+        body.push("ld.shared.u32 %r_peak, [%r_st0];".into());
+        for off in [4u32, 8, 12] {
+            body.push(format!("ld.shared.u32 %r_st1, [%r_st0 + {off}]; max.u32 %r_peak, %r_peak, %r_st1;"));
+        }
+        // Check finiteness before `max.f32` (PTX `max.f32` returns the non-NaN operand).
+        body.push("setp.lt.u32 %p_fin, %r_peak, 0x7f800000;".into());
+        body.push("mov.b32 %f_peak, %r_peak;".into());
+        // `0f38d1b717` = 1e-4_f32 (`AMAX_FLOOR`), `0f3b124925` = (1.0 / 448.0)_f32 (`1 / E4M3_MAX`).
+        body.push("max.f32 %f_peak, %f_peak, 0f38d1b717;".into());
+        body.push("mul.f32 %f_ratio, %f_peak, 0f3b124925;".into());
+        body.push("mov.b32 %r_biased, %f_ratio;".into());
+        body.push("add.u32 %r_tmp, %r_biased, 0x007fffff; and.b32 %r_tmp, %r_tmp, 0xff800000;".into());
+        body.push("shr.u32 %r_stored, %r_tmp, 23; min.u32 %r_stored, %r_stored, 254;".into());
+        body.push("sub.u32 %r_inv_b, 254, %r_stored; shl.b32 %r_inv_b, %r_inv_b, 23; mov.b32 %f_inv, %r_inv_b;".into());
+        body.push("selp.u32 %r_stored, %r_stored, 255, %p_fin;".into());
+        body.push("selp.f32 %f_inv, %f_inv, 0f3f800000, %p_fin;".into());
+        body.push("mul.f32 %f_sc, %f_val, %f_inv;".into());
+        body.push(format!("@!%p_in bra {next_lbl};"));
+        body.push("cvt.rn.satfinite.e4m3x2.f32 %h0, %f_sc, %f_sc;".into());
+        body.push("mov.b16 %uh0, %h0; cvt.u32.u16 %r_cvt, %uh0;".into());
+        body.push("mul.wide.u32 %rd_co, %r_across, %r_along_len; cvt.u64.u32 %rd_tmp, %r_along; add.u64 %rd_co, %rd_co, %rd_tmp;".into());
+        body.push("add.u64 %rd_ptr, %rd_codes, %rd_co; st.global.u8 [%rd_ptr], %r_cvt;".into());
+    } else if !is_fp4 {
         emit_mxfp8_scale_from_peak(
             &mut body,
             "%r_peak",
@@ -601,9 +924,32 @@ pub fn emit_block_quantize_ptx_with_facts(
         body.push("mul.f32 %f_sc, %f_val, %f_inv;".into());
         body.push(format!("@!%p_in bra {next_lbl};"));
         body.push("cvt.rn.satfinite.e4m3x2.f32 %h0, %f_sc, %f_sc;".into());
-        body.push("mov.b16 %uh0, %h0; cvt.u32.u16 %r_cvt, %uh0;".into());
-        body.push("mul.wide.u32 %rd_co, %r_across, %r_along_len; cvt.u64.u32 %rd_tmp, %r_along; add.u64 %rd_co, %rd_co, %rd_tmp;".into());
-        body.push("add.u64 %rd_ptr, %rd_codes, %rd_co; st.global.u8 [%rd_ptr], %r_cvt;".into());
+        if let Some(dec_dt) = opts.decoded_dtype {
+            // Exact `_mxfp8_decoded`: decode E4M3 code to F32, scale by `2^(stored - 127)` without
+            // subnormal flush at `stored == 0` (`(code * 0.5) * 2^-126`), preserve NaN code sign,
+            // and emit unsigned qNaN when `stored == 255` (`!p_fin`).
+            body.push("mov.b16 %uh0, %h0; cvt.u32.u16 %r_cvt, %uh0; and.b32 %r_cvt, %r_cvt, 0xff;".into());
+            body.push("cvt.rn.f16x2.e4m3x2 %b_f16x2, %h0;".into());
+            body.push("mov.b32 {%h0, %h1}, %b_f16x2;".into());
+            body.push("cvt.f32.f16 %f_dec, %h0;".into());
+            body.push("setp.eq.u32 %p_i0, %r_stored, 0;".into());
+            body.push("mul.f32 %f_ratio, %f_dec, 0f3f000000; selp.f32 %f_dec, %f_ratio, %f_dec, %p_i0;".into());
+            body.push("max.u32 %r_tmp, %r_stored, 1; shl.b32 %r_tmp, %r_tmp, 23; mov.b32 %f_den, %r_tmp;".into());
+            body.push("mul.f32 %f_dec, %f_dec, %f_den;".into());
+            // Check E4M3 NaN (`(code & 0x7f) == 0x7f`) and invalid scale (`!p_fin`).
+            body.push("and.b32 %r_st0, %r_cvt, 0x7f; setp.eq.u32 %p_i1, %r_st0, 0x7f;".into());
+            body.push("setp.eq.u32 %p_inv, %r_cvt, 0xff; and.pred %p_inv, %p_inv, %p_fin;".into());
+            body.push("selp.f32 %f_ratio, 0fffc00000, 0f7fc00000, %p_inv;".into());
+            body.push("not.pred %p_pos, %p_fin; or.pred %p_i1, %p_i1, %p_pos;".into());
+            body.push("selp.f32 %f_dec, %f_ratio, %f_dec, %p_i1;".into());
+            body.push(format!("mul.wide.u32 %rd_co, {row_coord}, %r_cols; cvt.u64.u32 %rd_tmp, {col_coord}; add.u64 %rd_co, %rd_co, %rd_tmp;"));
+            body.push(format!("mul.lo.u64 %rd_co, %rd_co, {}; add.u64 %rd_ptr, %rd_codes, %rd_co;", dec_dt.element_bytes()));
+            emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_dec", dec_dt);
+        } else {
+            body.push("mov.b16 %uh0, %h0; cvt.u32.u16 %r_cvt, %uh0;".into());
+            body.push("mul.wide.u32 %rd_co, %r_across, %r_along_len; cvt.u64.u32 %rd_tmp, %r_along; add.u64 %rd_co, %rd_co, %rd_tmp;".into());
+            body.push("add.u64 %rd_ptr, %rd_codes, %rd_co; st.global.u8 [%rd_ptr], %r_cvt;".into());
+        }
     } else {
         emit_nvfp4_scale_from_peak(
             &mut body,
@@ -638,17 +984,22 @@ pub fn emit_block_quantize_ptx_with_facts(
         body.push("L_after_code:".into());
     }
 
-    // Subwarp lane 0 stores block scale byte (linear or Blackwell 128×4 tiled).
-    body.push(format!("setp.eq.u32 %p_l0, %r_blane, 0; @!%p_l0 bra {next_lbl};"));
-    if spec.tiled_scales {
-        emit_scale_tile_byte_offset(&mut body, "%rd_soff", "%r_across", "%r_blk", "%r_nblks");
-    } else {
-        body.push("mul.wide.u32 %rd_soff, %r_across, %r_nblks; cvt.u64.u32 %rd_tmp, %r_blk; add.u64 %rd_soff, %rd_soff, %rd_tmp;".into());
+    if opts.decoded_dtype.is_none() {
+        // Subwarp lane 0 stores block scale byte (linear or Blackwell 128×4 tiled).
+        body.push(format!("setp.eq.u32 %p_l0, %r_blane, 0; @!%p_l0 bra {next_lbl};"));
+        if spec.tiled_scales {
+            emit_place(&mut body, "%rd_soff", ("%r_across", "%r_blk", "%r_nblks"), ["%r_st0", "%r_st1"], "%rd_st_tmp");
+        } else {
+            body.push("mul.wide.u32 %rd_soff, %r_across, %r_nblks; cvt.u64.u32 %rd_tmp, %r_blk; add.u64 %rd_soff, %rd_soff, %rd_tmp;".into());
+        }
+        body.push("add.u64 %rd_ptr, %rd_scales, %rd_soff; st.global.u8 [%rd_ptr], %r_stored;".into());
     }
-    body.push("add.u64 %rd_ptr, %rd_scales, %rd_soff; st.global.u8 [%rd_ptr], %r_stored;".into());
 
     if spec.batched {
         body.push("L_B_NEXT:".into());
+        if group_blocks > 1 {
+            body.push("bar.sync 0;".into());
+        }
         body.push("add.u32 %r_b, %r_b, %r_gz; bra L_B_LOOP;".into());
     }
 
@@ -660,9 +1011,9 @@ pub fn emit_block_quantize_ptx_with_facts(
     body.push("ret;".into());
 
     let reg_decls = vec![
-        PtxRegDecl::named(PtxType::F32, &["%f_val", "%f_g", "%f_u", "%f_act", "%f_sig_tmp", "%f_one_m_sig", "%f_tscale", "%f_enc", "%f_held", "%f_held6", "%f_peak", "%f_ratio", "%f_dec", "%f_den", "%f_inv", "%f_sc", "%f_odd"]),
-        PtxRegDecl::named(PtxType::U32, &["%r_batch", "%r_b", "%r_gz", "%r_live", "%r_rows", "%r_cols", "%r_across", "%r_across_len", "%r_ctay", "%r_tid", "%r_along", "%r_along_len", "%r_stride2", "%r_blk", "%r_blane", "%r_nblks", "%r_abs", "%r_peak", "%r_biased", "%r_tmp", "%r_stored", "%r_inv_b", "%r_st_bits", "%r_hlen", "%r_hidx", "%r_shfl_u", "%r_cvt", "%r_st0", "%r_st1", "%r_st2"]),
-        PtxRegDecl::named(PtxType::U64, &["%rd_x0", "%rd_x", "%rd_live", "%rd_tsb", "%rd_codes0", "%rd_codes", "%rd_scales0", "%rd_scales", "%rd_kept0", "%rd_kept", "%rd_b", "%rd_plane_x", "%rd_plane_c", "%rd_plane_s", "%rd_plane_k", "%rd_el", "%rd_ke", "%rd_off", "%rd_co", "%rd_soff", "%rd_tmp", "%rd_st_tmp", "%rd_ptr"]),
+        PtxRegDecl::named(PtxType::F32, &["%f_val", "%f_g", "%f_u", "%f_pl0", "%f_pl1", "%f_pl2", "%f_pl3", "%f_act", "%f_sig_tmp", "%f_one_m_sig", "%f_tscale", "%f_enc", "%f_held", "%f_held6", "%f_peak", "%f_ratio", "%f_dec", "%f_den", "%f_inv", "%f_sc", "%f_odd"]),
+        PtxRegDecl::named(PtxType::U32, &["%r_batch", "%r_b", "%r_gz", "%r_live", "%r_rows", "%r_cols", "%r_across", "%r_across_len", "%r_ctay", "%r_tid", "%r_warp", "%r_smem_base", "%r_along", "%r_along_len", "%r_stride2", "%r_blk", "%r_blane", "%r_nblks", "%r_abs", "%r_peak", "%r_biased", "%r_tmp", "%r_stored", "%r_inv_b", "%r_st_bits", "%r_hlen", "%r_hidx", "%r_shfl_u", "%r_cvt", "%r_st0", "%r_st1", "%r_st2"]),
+        PtxRegDecl::named(PtxType::U64, &["%rd_x0", "%rd_x", "%rd_live", "%rd_tsb", "%rd_codes0", "%rd_codes", "%rd_scales0", "%rd_scales", "%rd_kept0", "%rd_kept", "%rd_smem_tmp", "%rd_b", "%rd_plane_x", "%rd_plane_c", "%rd_plane_s", "%rd_plane_k", "%rd_pstep", "%rd_el", "%rd_ke", "%rd_off", "%rd_co", "%rd_soff", "%rd_tmp", "%rd_st_tmp", "%rd_ptr"]),
         PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out", "%b_f16x2", "%b_pair"]),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
@@ -675,7 +1026,7 @@ pub fn emit_block_quantize_ptx_with_facts(
         facts,
         planned,
         kernel_name,
-        None,
+        (group_blocks > 1).then(|| "smem_bq".into()),
         reg_decls,
         body,
     )
@@ -791,7 +1142,7 @@ fn emit_block_quantize_dual_ptx(
         body.push("add.u64 %rd_ptr, %rd_cr, %rd_co; st.global.u8 [%rd_ptr], %r_cvt;".into());
         body.push(format!("@!%p_l0 bra L_D1S_{i};"));
         if spec.tiled_scales {
-            emit_scale_tile_byte_offset(&mut body, "%rd_soff", "%r_r", "%r_tc", "%r_ntc");
+            emit_place(&mut body, "%rd_soff", ("%r_r", "%r_tc", "%r_ntc"), ["%r_st0", "%r_st1"], "%rd_st_tmp");
         } else {
             body.push("mul.wide.u32 %rd_soff, %r_r, %r_ntc; cvt.u64.u32 %rd_tmp, %r_tc; add.u64 %rd_soff, %rd_soff, %rd_tmp;".into());
         }
@@ -826,7 +1177,7 @@ fn emit_block_quantize_dual_ptx(
         body.push("add.u64 %rd_ptr, %rd_cc, %rd_co; st.global.u8 [%rd_ptr], %r_cvt;".into());
         body.push(format!("@!%p_l0 bra L_D2S_{i};"));
         if spec.tiled_scales_col {
-            emit_scale_tile_byte_offset(&mut body, "%rd_soff", "%r_c", "%r_tr", "%r_ntr");
+            emit_place(&mut body, "%rd_soff", ("%r_c", "%r_tr", "%r_ntr"), ["%r_st0", "%r_st1"], "%rd_st_tmp");
         } else {
             body.push("mul.wide.u32 %rd_soff, %r_c, %r_ntr; cvt.u64.u32 %rd_tmp, %r_tr; add.u64 %rd_soff, %rd_soff, %rd_tmp;".into());
         }
