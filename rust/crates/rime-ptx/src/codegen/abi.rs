@@ -2590,6 +2590,7 @@ mod tests {
                 staged_key_bytes: 0,
                 values_in_key: false,
                 makes: GRADIENTS_MADE,
+                split_grads: false,
             },
             kv_head_major_pages: false,
         };
