@@ -4033,7 +4033,7 @@ fn build_tgmm_hopper(
     // them, zeroes their rows past the step's part and arrives on the stage's full barrier, every lane; the producer's
     // other warps copy, each thread arriving twice (`Arrival::Copies`).
     let copier_threads = if tma { 64 } else { 128 };
-    let full_arrivals = if tma { 32 } else { 0 } + if copies { 2 * copier_threads } else { 0 };
+    let full_arrivals = 32 * u32::from(tma) + 2 * copier_threads * u32::from(copies);
     let full_bars = stage_stride * stages;
     let empty_bars = full_bars + stages * 8;
     let loaded_bars = empty_bars + stages * 8;
