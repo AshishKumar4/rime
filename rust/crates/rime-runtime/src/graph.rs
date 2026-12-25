@@ -1017,9 +1017,12 @@ impl Builder<'_> {
     fn pieces(&mut self, frame: &Frame, plan: &StepPlan) -> Result<Vec<Piece>, RuntimeError> {
         let mut pieces = Vec::new();
         let (mut start, mut loops) = (0, plan.loops.iter());
+        // Each graph is built in the order of the operations, as what it takes of the step's launches and collectives
+        // comes in that order (`Cursor`): what is before a piece, before what is in it.
         for (nth, node) in frame.nodes.iter().enumerate() {
             let piece = match node.action {
                 Action::Transfer { channel, slot, to_host } => {
+                    self.graph_before(&mut pieces, (frame, plan), start..nth)?;
                     let bytes = slot.map_or(0, |slot| self.layout.slots[slot].bytes as usize);
                     Piece::Transfer { channel, slot, bytes, to_host }
                 }
@@ -1028,6 +1031,7 @@ impl Builder<'_> {
                     if !self.hosted[condition] {
                         continue;
                     }
+                    self.graph_before(&mut pieces, (frame, plan), start..nth)?;
                     let until = match until {
                         Until::Turns(turns) => Turned::Turns(turns),
                         Until::Zero(flag) => Turned::Zero(self.layout.addresses[flag]),
@@ -1036,9 +1040,6 @@ impl Builder<'_> {
                 }
                 _ => continue,
             };
-            if start < nth {
-                pieces.push(self.graph_of(frame, plan, start..nth)?);
-            }
             pieces.push(piece);
             start = nth + 1;
         }
@@ -1046,6 +1047,19 @@ impl Builder<'_> {
             pieces.push(self.graph_of(frame, plan, start..frame.nodes.len())?);
         }
         Ok(pieces)
+    }
+
+    /// Adds to `pieces` a graph of the operations `range` of `frame`, where there are any.
+    fn graph_before(
+        &mut self,
+        pieces: &mut Vec<Piece>,
+        (frame, plan): (&Frame, &StepPlan),
+        range: Range<usize>,
+    ) -> Result<(), RuntimeError> {
+        if !range.is_empty() {
+            pieces.push(self.graph_of(frame, plan, range)?);
+        }
+        Ok(())
     }
 
     /// A graph of its own of the operations `range` of `frame`.
