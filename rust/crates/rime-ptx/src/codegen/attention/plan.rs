@@ -2109,8 +2109,9 @@ fn pick_prefill_staged(
 }
 
 /// The stages a prefill ring of tiles of `block_q` queries and `block_kv` keys takes on `facts`' part
-/// (`legalize::ring_stages`), found with `stages` (which only a Blackwell forward's lookahead reads); 0, which deepens
-/// nothing, where the part has no timing (`NvidiaTargetFacts::ring`) or a step outgrows its counts.
+/// (`legalize::ring_stages`), found with `stages` (which only a Blackwell forward's lookahead reads), and no more than its
+/// walk refills; 0, which deepens nothing, where the part has no timing (`NvidiaTargetFacts::ring`) or a step outgrows its
+/// counts.
 fn prefill_ring_stages(
     req: AttentionPlanRequest,
     facts: NvidiaTargetFacts,
@@ -2123,10 +2124,26 @@ fn prefill_ring_stages(
         return 0;
     };
     let (bytes, macs, held_steps) = prefill_step_work(req, facts.family, is_bwd, block_q, block_kv, stages);
+    // A stage is refilled only by a walk longer than the ring: one deeper than a stage short of its tiles holds nothing.
+    let walk = walk_tiles(is_bwd, req.seq_q, req.seq_kv, block_q, block_kv);
     match ring.step(bytes, macs, req.dtype.element_bits(), held_steps) {
-        Some(step) => ring_stages(step),
+        Some(step) => at_most(ring_stages(step), walk.saturating_sub(1)),
         None => 0,
     }
+}
+
+/// The tiles a prefill CTA's ring walks: a backward's of queries, a forward's of keys.
+const fn walk_tiles(is_bwd: bool, seq_q: u32, seq_kv: u32, block_q: u32, block_kv: u32) -> u64 {
+    if is_bwd {
+        div_ceil_u64(seq_q as u64, block_q as u64)
+    } else {
+        div_ceil_u64(seq_kv as u64, block_kv as u64)
+    }
+}
+
+/// The lesser of `a` and `b`.
+const fn at_most(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
 }
 
 /// What a step of a prefill ring does, as `(bytes loaded, multiply-adds, steps whose products hold its slot)`: a

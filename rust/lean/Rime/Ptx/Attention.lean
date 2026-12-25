@@ -4073,6 +4073,17 @@ private theorem prefill_step_work_spec (req : codegen.attention.plan.AttentionPl
   step as ⟨i, _⟩
   split <;> step*
 
+@[step]
+private theorem walk_tiles_spec (is_bwd : Bool) (seq_q seq_kv block_q block_kv : Std.U32) :
+    codegen.attention.plan.walk_tiles is_bwd seq_q seq_kv block_q block_kv ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.walk_tiles
+  split <;> step*
+
+@[step]
+private theorem at_most_spec (a b : Std.U64) : codegen.attention.plan.at_most a b ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.at_most
+  split <;> exact (WP.spec_ok _).mpr trivial
+
 /-- `prefill_ring_stages` never panics. -/
 @[step]
 private theorem prefill_ring_stages_spec (req : codegen.attention.plan.AttentionPlanRequest)
