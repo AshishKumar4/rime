@@ -2554,13 +2554,17 @@ fn gemm_stages(
         Some(v) => v,
         None => return Err(GemmPlanError::SmemBudgetExceeded),
     };
-    // A `tgmm` whose threads all multiply each step waits for its loads, so a second stage would sit idle; Blackwell's
-    // roles run its ring ahead.
+    // A `tgmm` whose threads all multiply each step: where TMA loads an operand its issuer runs a step ahead of them,
+    // and they copy any other a step ahead too (two stages); else they stage each step's rows themselves, and a second
+    // stage would sit idle. Blackwell's roles run its ring ahead.
     let requested_stages = if req.kind.is_tgmm()
         && !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         && req.requested_stages == 0
     {
-        1
+        match (loaded.a_tma, loaded.b_tma) {
+            (false, false) => 1,
+            _ => 2,
+        }
     } else {
         req.requested_stages
     };

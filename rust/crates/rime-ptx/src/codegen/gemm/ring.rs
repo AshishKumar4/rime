@@ -3543,7 +3543,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             // Bridge prior async-tensor reads (`tcgen05.mma`) before generic writes.
             body.push("fence.proxy.async.shared::cta;".into());
             body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
-            emit_tgmm_mn_rows_copy(body, req.dtype, copy, (tile_k, 32), false, tag);
+            emit_tgmm_mn_rows_copy(body, req.dtype, copy, (tile_k, 32), ("%r_sbase", "%r_t"), true, tag);
             if aligned {
                 // The step `depth` back lands once at most `depth - 1` groups are younger.
                 body.push("add.u32 %r_mc_pend, %r_mc_pend, 1;".into());
