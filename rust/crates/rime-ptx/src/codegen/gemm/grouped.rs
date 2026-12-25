@@ -3630,9 +3630,10 @@ pub(crate) struct MnCopy<'a> {
 /// its `tile_k` rows from `step` (a register) on, each row's `op.columns` columns from `op.first` on, in atoms of rows of
 /// the swizzle's bytes (`stage_atom_bytes`), each atom `tile_k` rows, the atoms side by side from `op.at`. A row past
 /// the step's part (from `%r_send`), a row its table names no row of the operand for, and a column past `op.extent` are
-/// zeros. Each of `threads` threads (`%r_tid` from 0) copies 16 bytes at a time: where `asynchronous` and its rows lie
-/// whole 16-byte pieces apart, by `cp.async`, which fills what lies past the operand with zeros, closing each lane's in
-/// one group its caller waits for; else an element at a time, done when it returns.
+/// zeros. Each of `threads` threads (`%r_tid` from 0) copies 16 bytes at a time. Where its rows lie whole 16-byte pieces
+/// apart: by `cp.async` where `asynchronous`, which fills what lies past the operand with zeros, closing each lane's in
+/// one group its caller waits for; else a piece whole in the operand by one 16-byte load. Any other piece an element at
+/// a time. What it copies but by `cp.async` is in place when it returns.
 pub(crate) fn emit_tgmm_mn_rows_copy(
     body: &mut Vec<String>,
     dtype: MmaDType,
@@ -3648,6 +3649,8 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
     let items = tile_k * pieces;
     let atom = stage_atom_bytes(dtype, op.swizzle, op.columns);
     let aligned = op.aligned && asynchronous;
+    // Where the threads wait for their own copies, a piece whole in the operand is one 16-byte load.
+    let whole_pieces = op.aligned && !asynchronous;
     body.push("mov.u32 %r_mc_i, %r_tid;".into());
     body.push(format!("L_MC_{tag}:"));
     body.push(format!("setp.ge.u32 %p_mc, %r_mc_i, {items};"));
@@ -3714,6 +3717,13 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
         for word in 0..4 {
             body.push(format!("mov.u32 %r_mc_w{word}, 0;"));
         }
+        if whole_pieces {
+            body.push(format!("add.u32 %r_mc_n, %r_mc_col, {per_piece};"));
+            body.push(format!("setp.le.u32 %p_mc, %r_mc_n, {};", op.extent));
+            body.push("and.pred %p_mc, %p_mc, %p_mc_v;".into());
+            body.push("@%p_mc ld.global.v4.u32 {%r_mc_w0, %r_mc_w1, %r_mc_w2, %r_mc_w3}, [%rd_mc_src];".into());
+            body.push(format!("@%p_mc bra L_MC_{tag}_PUT;"));
+        }
         for e in 0..per_piece {
             body.push(format!("add.u32 %r_mc_n, %r_mc_col, {e};"));
             body.push(format!("setp.lt.u32 %p_mc, %r_mc_n, {};", op.extent));
@@ -3733,6 +3743,7 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
             }
             body.push(format!("or.b32 %r_mc_w{w}, %r_mc_w{w}, %r_mc_e;", w = e / per_word));
         }
+        body.push(format!("L_MC_{tag}_PUT:"));
         body.push("st.shared.v4.u32 [%r_mc_dst], {%r_mc_w0, %r_mc_w1, %r_mc_w2, %r_mc_w3};".into());
     }
     body.push(format!("add.u32 %r_mc_i, %r_mc_i, {threads};"));
@@ -4127,40 +4138,13 @@ fn build_tgmm_hopper(
             body.push("bra L_HTMA_ISSUE;".into());
             body.push("L_HTMA_ISSUED:".into());
         }
-        let threads = plan.threads_per_block;
-        let copies = || {
-            tgmm_mn_copies(req, (a, b), (tile_m, tile_n), a_bytes, gathers, ("%r_nbase", "%r_kbase"))
-                .into_iter()
-                .filter_map(|(rows, copy, tag)| (!rows.tma).then_some((copy, tag)))
-        };
-        if plan.stages > 1 {
-            // Beside TMA's issuer, which runs a step ahead, the threads copy each next step's rows into the next stage,
-            // a group in flight: a tile's first step's first, then each step the next one's, waiting for this one's.
-            body.push("setp.eq.u32 %p_hfirst, %r_t, %r_sstart;".into());
-            body.push("@!%p_hfirst bra L_HCP_FIRST;".into());
-            for (copy, tag) in copies() {
-                emit_tgmm_mn_rows_copy(&mut body, req.dtype, copy, (tile_k, threads), ("%r_sbase", "%r_t"), true, &format!("H{tag}F"));
-            }
-            body.push("L_HCP_FIRST:".into());
-            body.push(format!("add.u32 %r_hnext, %r_t, {tile_k};"));
-            body.push("setp.lt.u32 %p_hnext, %r_hnext, %r_send;".into());
-            body.push("@!%p_hnext bra L_HCP_LAST;".into());
-            body.push("add.u32 %r_hnstage, %r_stage, 1;".into());
-            body.push(format!("setp.eq.u32 %p_ld, %r_hnstage, {};", plan.stages));
-            body.push("@%p_ld mov.u32 %r_hnstage, 0;".into());
-            body.push(format!("mad.lo.u32 %r_hnbase, %r_hnstage, {stage_stride}, %r_smem;"));
-            for (copy, tag) in copies() {
-                emit_tgmm_mn_rows_copy(&mut body, req.dtype, copy, (tile_k, threads), ("%r_hnbase", "%r_hnext"), true, &format!("H{tag}N"));
-            }
-            body.push("cp.async.wait_group 1;".into());
-            body.push("bra L_HCP_DONE;".into());
-            body.push("L_HCP_LAST:".into());
-            body.push("cp.async.wait_group 0;".into());
-            body.push("L_HCP_DONE:".into());
-        } else {
-            // One stage, which the threads fill themselves: each step's rows an element at a time.
-            for (copy, tag) in copies() {
-                emit_tgmm_mn_rows_copy(&mut body, req.dtype, copy, (tile_k, threads), ("%r_sbase", "%r_t"), false, &format!("H{tag}"));
+        // The threads copy each step's rows of an operand TMA does not load, 16 bytes at a time, beside TMA's.
+        for (rows, copy, tag) in tgmm_mn_copies(req, (a, b), (tile_m, tile_n), a_bytes, gathers, ("%r_nbase", "%r_kbase")) {
+            if !rows.tma {
+                emit_tgmm_mn_rows_copy(
+                    &mut body, req.dtype, copy, (tile_k, plan.threads_per_block), ("%r_sbase", "%r_t"), false,
+                    &format!("H{tag}"),
+                );
             }
         }
         if loads.tma() {
@@ -4316,8 +4300,7 @@ fn build_tgmm_hopper(
             PtxType::Pred,
             &[
                 "%p_tdone", "%p_kdone", "%p_v", "%p_r_in", "%p_k_in", "%p_wrap", "%p_r0_ok",
-                "%p_r1_ok", "%p_col_ok", "%p_store", "%p_sp0", "%p_t0", "%p_hw", "%p_mz", "%p_ld", "%p_hfirst",
-                "%p_hnext",
+                "%p_r1_ok", "%p_col_ok", "%p_store", "%p_sp0", "%p_t0", "%p_hw", "%p_mz", "%p_ld",
             ],
         ),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
@@ -4334,7 +4317,7 @@ fn build_tgmm_hopper(
                 "%r_soff", "%r_dst", "%r_tmp", "%r_da", "%r_db", "%r_slot", "%r_w4", "%r_ln",
                 "%r_grp", "%r_pr", "%r_gr0", "%r_gr1", "%r_cbase", "%r_gcol", "%r_cvt", "%r_tbar",
                 "%r_hoff", "%r_hbar", "%r_hpar", "%r_bbase", "%r_bcol_u", "%r_mvalid", "%r_mz", "%r_mza",
-                "%r_mzero", "%r_tld", "%r_lstage", "%r_hnext", "%r_hnstage", "%r_hnbase",
+                "%r_mzero", "%r_tld", "%r_lstage",
             ],
         ),
         PtxRegDecl::named(

@@ -5390,8 +5390,7 @@ private theorem gemm_stages_spec (req : codegen.gemm.plan.GemmPlanRequest)
   · cases is_tgmm
     · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
     · simp only [↓reduceIte]
-      cases loaded.a_tma <;> cases loaded.b_tma <;> cases f <;>
-        simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+      cases f <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
       all_goals split_ifs <;> simp only [bind_ok, WP.spec_ok]
   rintro ⟨f1, requested⟩ hf1
   dsimp only [uncurry] at hf1 ⊢
