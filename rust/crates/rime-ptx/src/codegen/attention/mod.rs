@@ -76,6 +76,21 @@ pub fn output_over_scores(is_bwd: bool, mask: AttentionMask, (block_q, block_kv)
     walks_one_key_tile(is_bwd, mask, block_q, block_kv) && !surface.starts_with_values() && surface.cache.is_none()
 }
 
+/// Forward vs backward attention lowering pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AttentionDirection {
+    Forward,
+    BackwardDkvDq,
+}
+
+/// Masking mode for attention score tiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AttentionMask {
+    Full,
+    Causal,
+    SlidingWindow { window_size: u32 },
+}
+
 /// Upper bound on key/query tiles walked by one CTA under `mask` for non-cache layouts, shared by
 /// `AttentionCodegenSpec::most_tiles` and CM02 prefill stage capping (`cost.rs`).
 pub fn max_walked_tiles_for_mask(
@@ -121,21 +136,6 @@ pub fn normalize_prefill_swizzle(
     } else {
         swizzle
     }
-}
-
-/// Forward vs backward attention lowering pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AttentionDirection {
-    Forward,
-    BackwardDkvDq,
-}
-
-/// Masking mode for attention score tiles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AttentionMask {
-    Full,
-    Causal,
-    SlidingWindow { window_size: u32 },
 }
 
 impl AttentionMask {
