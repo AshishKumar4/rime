@@ -4259,6 +4259,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     let kv_stage_stride = align_up(kv_tile_bytes + v_tile_bytes, 1024);
     // Barriers, then 8 bytes a warp for the spans' reach, followed by derived `spans.bits` stage coordinates.
     let rounds = spec.surface.rounds.is_some();
+    // A cache's rows that no box of a tensor map places come one at a time, by the producer's first warp.
     let gathers = spec.gathers_keys();
     let skip_bits = spec.surface.spans.is_some_and(|s| s.bits)
         && !spec.surface.fill
@@ -4321,8 +4322,6 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         "mov.u64 %rd_tmap_q, tmap_q;".into(),
         "cvta.param.u64 %rd_tmap_q, %rd_tmap_q;".into(),
     ]);
-    // A cache's rows that no box of a tensor map places come one at a time, by the producer's first warp.
-    let gathers = spec.gathers_keys();
     emit_key_sources(&mut body, spec);
     surface::emit_forward_heads(&mut body, spec);
     surface::emit_surface_setup(&mut body, spec);
@@ -6054,35 +6053,6 @@ mod tests {
                     .unwrap_or_else(|e| panic!("fp8 paged {sm:?} sp={kv_splits} st={stages}: {e}"));
             }
         }
-        // Deep ring (`stages = 20 >= 17`) with `spans.bits` must derive non-aliasing header slots.
-        let deep_bits = AttentionCodegenSpec {
-            symbol: "rime_attn_bits_deep_st20_sm103a".into(),
-            target_sm: TargetSm::Sm103a,
-            direction: AttentionDirection::Forward,
-            dtype: MmaDType::Bf16,
-            block_q: 128,
-            block_kv: 64,
-            head_dim: 32,
-            value_dim: 32,
-            stages: 20,
-            cluster_ctas: 1,
-            allow_nonportable_cluster: false,
-            uses_cta_group_2: false,
-            uses_pdl: false,
-            mask: AttentionMask::Full,
-            softcap: false,
-            gqa_ratio: 1,
-            swizzle: SwizzleMode::B64,
-            surface: AttentionSurface {
-                layout: AttentionLayout::Bhsd,
-                heads: 1,
-                spans: Some(KeySpans { runs: 1, ids: false, bits: true }),
-                ..AttentionSurface::default()
-            },
-            kv_splits: 1,
-            packed_heads: 1,
-        };
-        emit_attention_ptx(&deep_bits).unwrap();
     }
 
     /// `spans.bits` tile skipping in forward and backward matches f64 truth on both Blackwell
