@@ -590,14 +590,14 @@ impl Stage4RowsPlan {
                                 _ => None,
                             };
                         }
-                        if cols_opt.is_none() {
-                            if let Some(col_ax) = side.index.rank().checked_sub(1) {
-                                cols_opt = match side.index.col {
-                                    Axis::Block(1) => dim_u32(Some(op), col_ax),
-                                    Axis::Part { count, .. } => div_u32(Some(op), col_ax, u32::from(count)),
-                                    _ => None,
-                                };
-                            }
+                        if cols_opt.is_none()
+                            && let Some(col_ax) = side.index.rank().checked_sub(1)
+                        {
+                            cols_opt = match side.index.col {
+                                Axis::Block(1) => dim_u32(Some(op), col_ax),
+                                Axis::Part { count, .. } => div_u32(Some(op), col_ax, u32::from(count)),
+                                _ => None,
+                            };
                         }
                     }
                     let io_bytes: u32 = program
