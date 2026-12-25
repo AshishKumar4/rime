@@ -4275,7 +4275,12 @@ fn build_tgmm_hopper(
                 }
             }
         };
-        rings.push(ring.consume_wgmma(body, copies, multiply, promote));
+        // Step scales read each step's products as they land; plain sums leave them in flight.
+        rings.push(if has_step_scales {
+            ring.consume_wgmma_read(body, copies, multiply, promote)
+        } else {
+            ring.consume_wgmma(body, copies, None, multiply)
+        });
 
         if has_step_scales {
             for fi in 0..n_acc_regs {
