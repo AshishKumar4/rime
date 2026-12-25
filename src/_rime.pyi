@@ -2617,6 +2617,7 @@ def codegen_emit_block_quantize_ptx(
     decoded_dtype: str | None = None,
     kept_dtype: str | None = None,
     scale_group_blocks: int = 1,
+    slices: Sequence[int] | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_row_map_ptx(
     target_sm: str,

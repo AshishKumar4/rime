@@ -4326,6 +4326,7 @@ mod tests {
                     decoded_dtype: None,
                     kept_dtype: Some(ReductionIoDType::F32),
                     scale_group_blocks: 1,
+                    slices: &[],
                 },
                 f,
             )
@@ -4345,6 +4346,101 @@ mod tests {
             )
             .unwrap();
             audit_kernel_ir(&k_g4.module.kernels[0]).unwrap();
+            let k_sl = emit_block_quantize_ptx_with_options(
+                BlockQuantizeSpec { format: BlockQuantFormat::NvFp4, ..base_bq },
+                BlockQuantizeOptions { slices: &[0, 1, 0], ..Default::default() },
+                f,
+            )
+            .unwrap();
+            audit_kernel_ir(&k_sl.module.kernels[0]).unwrap();
+            // Bit-exact simulator check for NVFP4 multi-term residual slices (`[0, 1, 0]`)
+            // against `bits.nvfp4_slices` Dekker-split reference on sm_100a.
+            if sm == TargetSm::Sm100a {
+                let sl_rows = 2usize;
+                let sl_cols = 32usize; // 2 blocks of 16 per row
+                let tscale = 0.37f32;
+                let x_vals: Vec<f32> = (0..sl_rows * sl_cols)
+                    .map(|i| bf16_to_f32(f32_to_bf16((((i * 29 + 5) % 61) as f32 - 30.0) * 0.13)))
+                    .collect();
+                let res = run_ptx_grid(
+                    &k_sl.ptx_text,
+                    [sl_rows as u32, 1],
+                    k_sl.threads_per_block,
+                    k_sl.smem_bytes,
+                    &[
+                        ("p_x", ParamVal::Buf(0)),
+                        ("p_codes", ParamVal::Buf(1)),
+                        ("p_scales", ParamVal::Buf(2)),
+                        ("p_rows", ParamVal::U32(sl_rows as u32)),
+                        ("p_cols", ParamVal::U32(sl_cols as u32)),
+                        ("p_tensor_scale", ParamVal::F32(tscale)),
+                    ],
+                    vec![
+                        bf16_bytes(&x_vals),
+                        vec![0u8; sl_rows * (sl_cols / 2) * 3],
+                        vec![0u8; sl_rows * (sl_cols / 16) * 3],
+                    ],
+                );
+                let got_codes = &res.buffers[1];
+                let got_scales = &res.buffers[2];
+                // Reference matching `emit_nvfp4_scale_from_peak` + Dekker split `bits.nvfp4_slices`:
+                let e2m1_lut = [0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+                let quant_e2m1 = |v: f32| -> (u8, f32) {
+                    let sign = if v.is_sign_negative() { 8u8 } else { 0u8 };
+                    let a = v.abs().min(6.0);
+                    let mut best = 0usize;
+                    let mut best_d = f32::INFINITY;
+                    for (idx, &cand) in e2m1_lut.iter().enumerate() {
+                        let d = (a - cand).abs();
+                        if d < best_d || (d == best_d && idx % 2 == 0) {
+                            best = idx;
+                            best_d = d;
+                        }
+                    }
+                    let q = if sign != 0 { -e2m1_lut[best] } else { e2m1_lut[best] };
+                    (sign | (best as u8), q)
+                };
+                let ts_hi = f32::from_bits(tscale.to_bits() & 0xffff_f000);
+                let ts_lo = tscale - ts_hi;
+                let enc = 1.0f32 / tscale;
+                let held = enc.min(f32::MAX);
+                let held6 = held * f32::from_bits(0x3e2aaaab);
+                for r in 0..sl_rows {
+                    for b in 0..(sl_cols / 16) {
+                        let mut cur = [0.0f32; 16];
+                        cur.copy_from_slice(&x_vals[r * sl_cols + b * 16..r * sl_cols + (b + 1) * 16]);
+                        let mut term_codes = [[0u8; 8]; 2];
+                        let mut term_scales = [0u8; 2];
+                        for term in 0..2 {
+                            let peak = cur.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                            let sb = f32_to_e4m3fn_satfinite(peak * held6);
+                            let sdec = e4m3fn_to_f32(sb);
+                            let inv = if sdec > 0.0 { held / sdec } else { 0.0 };
+                            term_scales[term] = sb;
+                            for p in 0..8 {
+                                let e_sc = if sdec > 0.0 { cur[2 * p] * inv } else { 0.0 };
+                                let o_sc = if sdec > 0.0 { cur[2 * p + 1] * inv } else { 0.0 };
+                                let (ec, eq) = quant_e2m1(e_sc);
+                                let (oc, oq) = quant_e2m1(o_sc);
+                                term_codes[term][p] = ec | (oc << 4);
+                                if term == 0 {
+                                    let ev = eq * sdec;
+                                    cur[2 * p] = (cur[2 * p] - ev * ts_hi) - ev * ts_lo;
+                                    let ov = oq * sdec;
+                                    cur[2 * p + 1] = (cur[2 * p + 1] - ov * ts_hi) - ov * ts_lo;
+                                }
+                            }
+                        }
+                        for (copy, &t_idx) in [0usize, 1, 0].iter().enumerate() {
+                            let blk_out = b * 3 + copy;
+                            let sc_off = r * ((sl_cols / 16) * 3) + blk_out;
+                            assert_eq!(got_scales[sc_off], term_scales[t_idx], "scale mismatch r={r} b={b} copy={copy}");
+                            let c_off = r * ((sl_cols / 2) * 3) + blk_out * 8;
+                            assert_eq!(&got_codes[c_off..c_off + 8], &term_codes[t_idx], "codes mismatch r={r} b={b} copy={copy}");
+                        }
+                    }
+                }
+            }
         }
 
         // 4. MixedSources table-folded (`table_rows=6, R_w=2 -> R=4, persistent G=2,

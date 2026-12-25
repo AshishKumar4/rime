@@ -331,6 +331,7 @@ pub enum Stage4RowsPlan {
         decoded_dtype: Option<ReductionIoDType>,
         kept_dtype: Option<ReductionIoDType>,
         scale_group_blocks: u32,
+        slices: Vec<u8>,
     },
     Router {
         spec: RouterSpec,
@@ -761,6 +762,7 @@ impl Stage4RowsPlan {
                 decoded_dtype,
                 kept_dtype,
                 scale_group_blocks,
+                slices,
                 ..
             } => plan_block_quantize_with_options(
                 *spec,
@@ -770,6 +772,7 @@ impl Stage4RowsPlan {
                     decoded_dtype: *decoded_dtype,
                     kept_dtype: *kept_dtype,
                     scale_group_blocks: *scale_group_blocks,
+                    slices: slices.as_slice(),
                 },
                 facts,
             ),
@@ -878,6 +881,7 @@ impl Stage4RowsPlan {
                 decoded_dtype,
                 kept_dtype,
                 scale_group_blocks,
+                slices,
                 ..
             } => emit_block_quantize_ptx_with_options(
                 *spec,
@@ -887,6 +891,7 @@ impl Stage4RowsPlan {
                     decoded_dtype: *decoded_dtype,
                     kept_dtype: *kept_dtype,
                     scale_group_blocks: *scale_group_blocks,
+                    slices: slices.as_slice(),
                 },
                 facts,
             ),
@@ -1386,6 +1391,7 @@ impl Stage4RowsPlan {
                 decoded_dtype,
                 kept_dtype,
                 scale_group_blocks,
+                slices,
             } => {
                 out.push(9);
                 out.push(io_dtype_to_u8(spec.io_dtype));
@@ -1398,12 +1404,14 @@ impl Stage4RowsPlan {
                     || decoded_dtype.is_some()
                     || kept_dtype.is_some()
                     || *scale_group_blocks > 1;
+                let has_slices = !(slices.is_empty() || slices.as_slice() == [0]);
                 let ext_flags: u8 = u8::from(spec.dual_orientation)
                     | (u8::from(spec.tiled_scales_col) << 1)
                     | (u8::from(spec.batched) << 2)
                     | (u8::from(spec.has_live) << 3)
                     | (u8::from(spec.dynamic_tensor_scale) << 4)
-                    | (u8::from(has_bq_opts) << 5);
+                    | (u8::from(has_bq_opts) << 5)
+                    | (u8::from(has_slices) << 6);
                 let has_ext = ext_flags != 0 || spec.rounded_to.is_some();
                 let flags: u8 = u8::from(spec.transpose)
                     | (u8::from(spec.tiled_scales) << 1)
@@ -1440,6 +1448,12 @@ impl Stage4RowsPlan {
                         if let Some(prog) = prologue {
                             encode_hook_program(&mut out, prog)?;
                         }
+                    }
+                    if has_slices {
+                        let n = u16::try_from(slices.len())
+                            .map_err(|_| XlaError::Wire("BlockQuantize slices length overflow".into()))?;
+                        out.extend_from_slice(&n.to_le_bytes());
+                        out.extend_from_slice(slices);
                     }
                 }
             }
@@ -2044,10 +2058,10 @@ impl Stage4RowsPlan {
                 } else {
                     None
                 };
-                let (ext_flags, rounded_to, prologue, input_parts, decoded_dtype, kept_dtype, scale_group_blocks) =
+                let (ext_flags, rounded_to, prologue, input_parts, decoded_dtype, kept_dtype, scale_group_blocks, slices) =
                     if (flags & (1 << 6)) != 0 {
                         let ef = cur.read_u8()?;
-                        if (ef >> 6) != 0 {
+                        if (ef >> 7) != 0 {
                             return Err(XlaError::Wire(format!(
                                 "unknown BlockQuantize ext_flags {ef:#x}"
                             )));
@@ -2061,7 +2075,7 @@ impl Stage4RowsPlan {
                                 "non-canonical empty BlockQuantize extension".into(),
                             ));
                         }
-                        if (ef & (1 << 5)) != 0 {
+                        let (prog, ip, dec_dt, kept_dt, sgb) = if (ef & (1 << 5)) != 0 {
                             let has_prog = cur.read_bool()?;
                             let ip = u32::from(cur.read_u8()?);
                             let dec_dt = match cur.read_u8()? {
@@ -2078,12 +2092,33 @@ impl Stage4RowsPlan {
                             } else {
                                 None
                             };
-                            (ef, rt, prog, ip, dec_dt, kept_dt, sgb)
+                            (prog, ip, dec_dt, kept_dt, sgb)
                         } else {
-                            (ef, rt, None, 1u32, None, None, 1u32)
-                        }
+                            (None, 1u32, None, None, 1u32)
+                        };
+                        let slices = if (ef & (1 << 6)) != 0 {
+                            let n = usize::from(cur.read_u16()?);
+                            if n == 0 {
+                                return Err(XlaError::Wire(
+                                    "non-canonical empty BlockQuantize slices".into(),
+                                ));
+                            }
+                            let mut sl = Vec::with_capacity(n);
+                            for _ in 0..n {
+                                sl.push(cur.read_u8()?);
+                            }
+                            if sl.as_slice() == [0] {
+                                return Err(XlaError::Wire(
+                                    "non-canonical default BlockQuantize slices [0]".into(),
+                                ));
+                            }
+                            sl
+                        } else {
+                            Vec::new()
+                        };
+                        (ef, rt, prog, ip, dec_dt, kept_dt, sgb, slices)
                     } else {
-                        (0u8, None, None, 1u32, None, None, 1u32)
+                        (0u8, None, None, 1u32, None, None, 1u32, Vec::new())
                     };
                 let dynamic_tensor_scale = (ext_flags & (1 << 4)) != 0;
                 let needs_scalar = matches!(format, BlockQuantFormat::NvFp4) && !dynamic_tensor_scale;
@@ -2117,6 +2152,7 @@ impl Stage4RowsPlan {
                     decoded_dtype,
                     kept_dtype,
                     scale_group_blocks,
+                    slices,
                 }
             }
             10 => {
@@ -3056,6 +3092,20 @@ fn build_rows_plan(
                 },
             };
             let scale_group_blocks = attrs.take_u32("scale_group_blocks", 1)?;
+            let slices = match attrs.take_u32_list("slices")? {
+                None => Vec::new(),
+                Some(raw) if raw.is_empty() || raw.as_slice() == [0] => Vec::new(),
+                Some(raw) => {
+                    let mut out = Vec::with_capacity(raw.len());
+                    for v in raw {
+                        let Ok(b) = u8::try_from(v) else {
+                            return Ok(Err(format!("block_quantize slice term {v} exceeds u8")));
+                        };
+                        out.push(b);
+                    }
+                    out
+                }
+            };
             Stage4RowsPlan::BlockQuantize {
                 spec: BlockQuantizeSpec {
                     target_sm,
@@ -3081,6 +3131,7 @@ fn build_rows_plan(
                 decoded_dtype,
                 kept_dtype,
                 scale_group_blocks,
+                slices,
             }
         }
         COMPOSITE_ROUTER => {
@@ -4955,6 +5006,7 @@ mod tests {
             decoded_dtype: None,
             kept_dtype: None,
             scale_group_blocks: 1,
+            slices: Vec::new(),
         }
         .encode(232_448, 148)
         .unwrap();
@@ -4963,6 +5015,22 @@ mod tests {
         assert_eq!(bq_v4_bytes[21] & (1 << 6), 0);
         let (dec_bq_v4, _, _) = Stage4RowsPlan::decode(&bq_v4_bytes).unwrap();
         assert_eq!(dec_bq_v4.encode(232_448, 148).unwrap(), bq_v4_bytes);
+
+        // NVFP4 multi-term residual slices wire roundtrip + plan & compile
+        let bq_slices = plan_and_compile(
+            COMPOSITE_BLOCK_QUANTIZE,
+            vec![tensor(Dtype::Bf16, &[16, 64], false)],
+            vec![
+                tensor(Dtype::U8, &[16, 64], false),
+                tensor(Dtype::F8E4M3Fn, &[16, 8], false),
+            ],
+            vec![
+                ("format", AttrValue::Str("nvfp4".into())),
+                ("tensor_scale", AttrValue::F64(0.25)),
+                ("slices", AttrValue::I64List(vec![0, 1])),
+            ],
+        );
+        assert!(bq_slices.entry_symbol.contains("_sl_0_1"));
         // Non-canonical empty BlockQuantize extension trailer (bit 6 set with ext_flags=0, rounded=0) rejected.
         let mut bad_bq_ext = bq_v4_bytes;
         bad_bq_ext[21] |= 1 << 6;
@@ -5223,6 +5291,7 @@ mod tests {
                 decoded_dtype: None,
                 kept_dtype: None,
                 scale_group_blocks: 1,
+                slices: Vec::new(),
             },
             Stage4RowsPlan::BlockQuantize {
                 spec: BlockQuantizeSpec {
@@ -5249,6 +5318,7 @@ mod tests {
                 decoded_dtype: None,
                 kept_dtype: None,
                 scale_group_blocks: 1,
+                slices: Vec::new(),
             },
             Stage4RowsPlan::Router {
                 spec: RouterSpec {

@@ -397,6 +397,7 @@ const BLOCK_QUANTIZE_ATTRS: &[AttrSpec] = &[
     opt_str_none("decoded_dtype", IO_DTYPE_NAMES),
     opt_str_none("kept_dtype", IO_DTYPE_NAMES),
     opt_u32("scale_group_blocks", 1),
+    opt_i64_list("slices"),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
     opt_u32("threads_per_block", 0),

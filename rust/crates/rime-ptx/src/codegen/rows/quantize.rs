@@ -49,7 +49,10 @@ pub fn emit_block_quantize_ptx(spec: BlockQuantizeSpec) -> Result<GeneratedKerne
 /// - `decoded_dtype`: quantize-and-decode in registers (`mx_quantize.decoded_launch`), storing
 ///   decoded values in `x`'s non-transposed `[..., R, W]` layout,
 /// - `scale_group_blocks`: `1` (OCP MXFP8 32-value block) or `4` (blockwise-128 FP8 power-of-2
-///   scale `ceil_pow2(max(amax, 1e-4) / 448)` replicated across 4 adjacent MXFP8 blocks).
+///   scale `ceil_pow2(max(amax, 1e-4) / 448)` replicated across 4 adjacent MXFP8 blocks),
+/// - `slices`: optional ordered residual NVFP4 term indices (e.g. `&[0, 1]` or `&[0, 1, 0]`):
+///   reads each tile once, iteratively encodes + decodes + Dekker-subtracts up to `max(slices)`,
+///   and interleaves all `slices.len()` requested copies per 16-element block in `(codes, scales)`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BlockQuantizeOptions<'a> {
     pub prologue: Option<&'a Program>,
@@ -57,9 +60,10 @@ pub struct BlockQuantizeOptions<'a> {
     pub decoded_dtype: Option<ReductionIoDType>,
     pub kept_dtype: Option<ReductionIoDType>,
     pub scale_group_blocks: u32,
+    pub slices: &'a [u8],
 }
 
-impl BlockQuantizeOptions<'_> {
+impl<'a> BlockQuantizeOptions<'a> {
     pub const fn effective_parts(self, spec: BlockQuantizeSpec) -> u32 {
         if spec.fused_gated_swiglu {
             2
@@ -76,6 +80,30 @@ impl BlockQuantizeOptions<'_> {
         } else {
             self.scale_group_blocks
         }
+    }
+
+    pub const fn effective_slices(self) -> &'a [u8] {
+        if self.slices.is_empty() {
+            &[0]
+        } else {
+            self.slices
+        }
+    }
+
+    pub const fn slice_copies(self) -> u32 {
+        if self.slices.is_empty() {
+            1
+        } else {
+            self.slices.len() as u32
+        }
+    }
+
+    pub fn max_slice_term(self) -> u8 {
+        self.slices.iter().copied().max().unwrap_or(0)
+    }
+
+    pub const fn has_slices(self) -> bool {
+        !(self.slices.is_empty() || (self.slices.len() == 1 && self.slices[0] == 0))
     }
 
     pub const fn keeps_activation(self, spec: BlockQuantizeSpec) -> bool {
@@ -95,6 +123,7 @@ impl BlockQuantizeOptions<'_> {
             && self.decoded_dtype.is_none()
             && self.kept_dtype.is_none()
             && self.scale_group_blocks <= 1
+            && !self.has_slices()
     }
 }
 
@@ -106,6 +135,17 @@ fn validate_block_quant_with_options(
     let parts = opts.effective_parts(spec);
     let group_blocks = opts.effective_scale_group_blocks();
     let is_mx = matches!(spec.format, BlockQuantFormat::MxFp8);
+    if opts.has_slices() {
+        if is_mx
+            || spec.dual_orientation
+            || spec.fused_gated_swiglu
+            || opts.decoded_dtype.is_some()
+            || opts.slice_copies() == 0
+            || opts.slice_copies() > u32::from(u16::MAX)
+        {
+            return Err(RowSpecError::InvalidBlockQuantConfig);
+        }
+    }
     if opts.prologue.is_some() && spec.fused_gated_swiglu {
         return Err(RowSpecError::InvalidBlockQuantConfig);
     }
@@ -178,8 +218,12 @@ fn plan_block_quantize_single_inner(
     let pack: u32 = if is_fp4 { 2 } else { 1 };
     let parts = opts.effective_parts(spec);
     let parts_u16 = parts as u16;
+    let copies = opts.slice_copies();
+    let copies_u16 = copies as u16;
     let group_blocks = opts.effective_scale_group_blocks();
     let along_unit = block_sz * group_blocks;
+    let tiled_blks_mult = 4 / match copies % 4 { 0 => 4, 2 => 2, _ => 1 };
+    let tiled_along_unit = (tiled_blks_mult * block_sz).max(along_unit);
     let keep_act = opts.keeps_activation(spec);
     let kept_dt = opts.effective_kept_dtype(spec);
     let elems_per_cta = threads;
@@ -203,7 +247,7 @@ fn plan_block_quantize_single_inner(
 
     let (x_dim0, x_dim1) = if spec.transpose {
         let m0 = if spec.tiled_scales {
-            DimConstraint::MultipleOf((4 * block_sz).max(along_unit))
+            DimConstraint::MultipleOf(tiled_along_unit)
         } else {
             DimConstraint::MultipleOf(along_unit)
         };
@@ -217,11 +261,7 @@ fn plan_block_quantize_single_inner(
         (m0, m1)
     } else {
         let m0 = if spec.tiled_scales { DimConstraint::MultipleOf(128) } else { d_any };
-        let col_mult = if spec.tiled_scales {
-            (4 * block_sz).max(along_unit)
-        } else {
-            along_unit
-        };
+        let col_mult = if spec.tiled_scales { tiled_along_unit } else { along_unit };
         let m1 = DimConstraint::MultipleOf(parts * col_mult);
         (m0, m1)
     };
@@ -286,18 +326,19 @@ fn plan_block_quantize_single_inner(
             same_dtype_as_arg: dec_same,
         });
     } else {
+        let scaled_dim = |dim: u8, div: u16| -> DimConstraint {
+            if copies > 1 {
+                DimConstraint::MulDivArgDim { arg: 0, dim, mul: copies_u16, div }
+            } else if div == 1 {
+                DimConstraint::EqArgDim { arg: 0, dim }
+            } else {
+                DimConstraint::DivArgDim { arg: 0, dim, div }
+            }
+        };
         let (code_across, code_along) = if spec.transpose {
-            (eq_c, DimConstraint::DivArgDim { arg: 0, dim: row_dim, div: pack as u16 })
+            (eq_c, scaled_dim(row_dim, pack as u16))
         } else {
-            let div = (parts * pack) as u16;
-            (
-                eq_r,
-                if div == 1 {
-                    DimConstraint::EqArgDim { arg: 0, dim: col_dim }
-                } else {
-                    DimConstraint::DivArgDim { arg: 0, dim: col_dim, div }
-                },
-            )
+            (eq_r, scaled_dim(col_dim, (parts * pack) as u16))
         };
         let code_spec = FormalBufferSpec {
             dtype_mask: if is_fp4 { u8_mask } else { f8_mask },
@@ -317,10 +358,11 @@ fn plan_block_quantize_single_inner(
             } else {
                 (row_dim, 128u16, col_dim, (parts * 4 * block_sz) as u16)
             };
+            let sb = scaled_dim(sb_dim, sb_div);
             if spec.batched {
-                FormalBufferSpec { dtype_mask: scale_mask, rank: Some(4), dims: [eq_b, DimConstraint::DivArgDim { arg: 0, dim: sa_dim, div: sa_div }, DimConstraint::DivArgDim { arg: 0, dim: sb_dim, div: sb_div }, DimConstraint::Fixed(512), DimConstraint::AnyPos], same_dtype_as_arg: None }
+                FormalBufferSpec { dtype_mask: scale_mask, rank: Some(4), dims: [eq_b, DimConstraint::DivArgDim { arg: 0, dim: sa_dim, div: sa_div }, sb, DimConstraint::Fixed(512), DimConstraint::AnyPos], same_dtype_as_arg: None }
             } else {
-                FormalBufferSpec { dtype_mask: scale_mask, rank: Some(4), dims: [DimConstraint::DivArgDim { arg: 0, dim: sa_dim, div: sa_div }, DimConstraint::DivArgDim { arg: 0, dim: sb_dim, div: sb_div }, DimConstraint::Fixed(32), DimConstraint::Fixed(16), DimConstraint::AnyPos], same_dtype_as_arg: None }
+                FormalBufferSpec { dtype_mask: scale_mask, rank: Some(4), dims: [DimConstraint::DivArgDim { arg: 0, dim: sa_dim, div: sa_div }, sb, DimConstraint::Fixed(32), DimConstraint::Fixed(16), DimConstraint::AnyPos], same_dtype_as_arg: None }
             }
         } else {
             let (sa, sb_dim, sdiv) = if spec.transpose {
@@ -328,13 +370,14 @@ fn plan_block_quantize_single_inner(
             } else {
                 (eq_r, col_dim, (parts * block_sz) as u16)
             };
+            let sb = scaled_dim(sb_dim, sdiv);
             FormalBufferSpec {
                 dtype_mask: scale_mask,
                 rank: Some(if spec.batched { 3 } else { 2 }),
                 dims: if spec.batched {
-                    [eq_b, sa, DimConstraint::DivArgDim { arg: 0, dim: sb_dim, div: sdiv }, d_any, d_any]
+                    [eq_b, sa, sb, d_any, d_any]
                 } else {
-                    [sa, DimConstraint::DivArgDim { arg: 0, dim: sb_dim, div: sdiv }, d_any, d_any, d_any]
+                    [sa, sb, d_any, d_any, d_any]
                 },
                 same_dtype_as_arg: None,
             }
@@ -640,6 +683,10 @@ pub fn emit_block_quantize_ptx_with_options(
     let block_sz: u32 = if is_fp4 { 16 } else { 32 };
     let elems_per_cta = threads;
     let parts = opts.effective_parts(spec);
+    let copies = opts.slice_copies();
+    let slices = opts.effective_slices();
+    let max_term = opts.max_slice_term();
+    let multi_slice = is_fp4 && opts.has_slices();
     let group_blocks = opts.effective_scale_group_blocks();
     let keep_act = opts.keeps_activation(spec);
     let kept_dt = opts.effective_kept_dtype(spec);
@@ -662,6 +709,12 @@ pub fn emit_block_quantize_ptx_with_options(
     }
     if parts > 1 && !spec.fused_gated_swiglu {
         opt_tag.push_str(&format!("_p{parts}"));
+    }
+    if multi_slice {
+        opt_tag.push_str("_sl");
+        for &s in slices {
+            opt_tag.push_str(&format!("_{s}"));
+        }
     }
     if let Some(prog) = opts.prologue {
         opt_tag.push_str(&hooks_symbol_tag(Some(prog), None, &[]));
@@ -722,6 +775,11 @@ pub fn emit_block_quantize_ptx_with_options(
     if is_fp4 && !spec.dynamic_tensor_scale {
         body.push("ld.param.f32 %f_tscale, [p_tensor_scale];".into());
     }
+    if multi_slice {
+        // Dekker split of `tensor_scale` (`bits.nvfp4_slices`: `(word >> 12) << 12`) so each
+        // decoded 6-bit value multiplies `high` and `tensor - high` exactly without rounding.
+        body.push("mov.b32 %r_tmp, %f_tscale; and.b32 %r_tmp, %r_tmp, 0xfffff000; mov.b32 %f_ts_hi, %r_tmp; sub.f32 %f_ts_lo, %f_tscale, %f_ts_hi;".into());
+    }
 
     // Coordinates: `across_id` = `%ctaid.x`, `along_idx` = `%ctaid.y * elems_per_cta + %tid.x`.
     body.push("mov.u32 %r_across, %ctaid.x; mov.u32 %r_ctay, %ctaid.y; mov.u32 %r_tid, %tid.x;".into());
@@ -754,10 +812,16 @@ pub fn emit_block_quantize_ptx_with_options(
         } else {
             if is_fp4 {
                 body.push("shr.u32 %r_hlen, %r_along_len, 1; mul.wide.u32 %rd_plane_c, %r_across_len, %r_hlen;".into());
+                if copies > 1 {
+                    body.push(format!("mul.lo.u64 %rd_plane_c, %rd_plane_c, {copies};"));
+                }
             } else {
                 body.push("mul.wide.u32 %rd_plane_c, %r_across_len, %r_along_len;".into());
             }
             body.push("mul.wide.u32 %rd_plane_s, %r_across_len, %r_nblks;".into());
+            if copies > 1 {
+                body.push(format!("mul.lo.u64 %rd_plane_s, %rd_plane_s, {copies};"));
+            }
             if keep_act {
                 body.push(format!("mul.wide.u32 %rd_plane_k, %r_rows, %r_cols; mul.lo.u64 %rd_plane_k, %rd_plane_k, {kept_bytes};"));
             }
@@ -878,6 +942,77 @@ pub fn emit_block_quantize_ptx_with_options(
 
     let next_lbl = if spec.batched { "L_B_NEXT" } else { "L_exit" };
 
+    if multi_slice {
+        // Single-pass multi-term residual NVFP4 (`bits.nvfp4_slices`): reads `x` once, iterates
+        // terms `0..=max_term` with Dekker-split residual subtraction in registers, and writes all
+        // requested slice copies interleaved per 16-element block (`blk_out = blk * copies + copy`).
+        body.push(format!("shr.u32 %r_hlen, %r_along_len, 1; mul.lo.u32 %r_hlen, %r_hlen, {copies};"));
+        body.push(format!("mul.lo.u32 %r_nblks_out, %r_nblks, {copies};"));
+        body.push("and.b32 %r_tmp, %r_blane, 1; setp.eq.u32 %p_even, %r_tmp, 0;".into());
+        body.push("setp.eq.u32 %p_l0, %r_blane, 0;".into());
+        body.push("and.pred %p_even, %p_even, %p_in; and.pred %p_l0, %p_l0, %p_in;".into());
+        body.push("shr.u32 %r_hidx, %r_blane, 1;".into());
+        for term in 0..=max_term {
+            body.push("mov.b32 %r_abs, %f_val; and.b32 %r_abs, %r_abs, 0x7fffffff;".into());
+            emit_subwarp_max_u32(&mut body, "%r_abs", "%r_peak", true);
+            emit_nvfp4_scale_from_peak(
+                &mut body,
+                "%r_peak",
+                "%f_tscale",
+                "%r_stored",
+                "%f_inv",
+                "%p_pos",
+                "%f_enc",
+                "%f_held",
+                "%f_held6",
+                "%f_ratio",
+                "%f_dec",
+                "%f_den",
+                "%r_st_bits",
+                "%b_f16x2",
+                "%p_i0",
+                "%p_i1",
+                "%p_inv",
+            );
+            body.push("mul.f32 %f_sc, %f_val, %f_inv; selp.f32 %f_sc, %f_sc, 0f00000000, %p_pos;".into());
+            body.push("mov.b32 %b_shfl_in, %f_sc;".into());
+            body.push("shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, 1, 31, 0xffffffff;".into());
+            body.push("mov.b32 %f_odd, %b_shfl_out;".into());
+            let mut wrote_any = false;
+            for (copy, &slice_term) in slices.iter().enumerate() {
+                if slice_term != term {
+                    continue;
+                }
+                if !wrote_any {
+                    body.push("cvt.rn.satfinite.e2m1x2.f32 %b8_p, %f_odd, %f_sc;".into());
+                    body.push("mov.b32 %b_pair, {%b8_p, %b8_p, %b8_p, %b8_p}; mov.b32 %r_cvt, %b_pair;".into());
+                    wrote_any = true;
+                }
+                body.push(format!("mad.lo.u32 %r_st2, %r_blk, {copies}, {copy};"));
+                body.push(format!("@!%p_even bra L_sl_c_{term}_{copy};"));
+                body.push("shl.b32 %r_tmp, %r_st2, 3; add.u32 %r_tmp, %r_tmp, %r_hidx;".into());
+                body.push("mul.wide.u32 %rd_co, %r_across, %r_hlen; cvt.u64.u32 %rd_tmp, %r_tmp; add.u64 %rd_co, %rd_co, %rd_tmp;".into());
+                body.push("add.u64 %rd_ptr, %rd_codes, %rd_co; st.global.u8 [%rd_ptr], %r_cvt;".into());
+                body.push(format!("L_sl_c_{term}_{copy}:"));
+                body.push(format!("@!%p_l0 bra L_sl_s_{term}_{copy};"));
+                if spec.tiled_scales {
+                    emit_place(&mut body, "%rd_soff", ("%r_across", "%r_st2", "%r_nblks_out"), ["%r_st0", "%r_st1"], "%rd_st_tmp");
+                } else {
+                    body.push("mul.wide.u32 %rd_soff, %r_across, %r_nblks_out; cvt.u64.u32 %rd_tmp, %r_st2; add.u64 %rd_soff, %rd_soff, %rd_tmp;".into());
+                }
+                body.push("add.u64 %rd_ptr, %rd_scales, %rd_soff; st.global.u8 [%rd_ptr], %r_stored;".into());
+                body.push(format!("L_sl_s_{term}_{copy}:"));
+            }
+            if term < max_term {
+                body.push("cvt.rn.satfinite.e2m1x2.f32 %b8_p, %f_sc, %f_sc;".into());
+                body.push("cvt.rn.f16x2.e2m1x2 %b_f16x2, %b8_p;".into());
+                body.push("mov.b32 {%h0, %h1}, %b_f16x2; cvt.f32.f16 %f_q, %h0;".into());
+                body.push("mul.f32 %f_q, %f_q, %f_dec;".into());
+                body.push("mul.f32 %f_d0, %f_q, %f_ts_hi; sub.f32 %f_val, %f_val, %f_d0;".into());
+                body.push("mul.f32 %f_d1, %f_q, %f_ts_lo; sub.f32 %f_val, %f_val, %f_d1;".into());
+            }
+        }
+    } else {
     // Unsigned bit-magnitude max across 32 lanes (MXFP8) or 16 lanes (NVFP4).
     body.push("mov.b32 %r_abs, %f_val; and.b32 %r_abs, %r_abs, 0x7fffffff;".into());
     emit_subwarp_max_u32(&mut body, "%r_abs", "%r_peak", is_fp4);
@@ -997,6 +1132,7 @@ pub fn emit_block_quantize_ptx_with_options(
         }
         body.push("add.u64 %rd_ptr, %rd_scales, %rd_soff; st.global.u8 [%rd_ptr], %r_stored;".into());
     }
+    }
 
     if spec.batched {
         body.push("L_B_NEXT:".into());
@@ -1013,9 +1149,27 @@ pub fn emit_block_quantize_ptx_with_options(
     }
     body.push("ret;".into());
 
+    let mut bq_f32_regs = vec![
+        "%f_val", "%f_g", "%f_u", "%f_pl0", "%f_pl1", "%f_pl2", "%f_pl3", "%f_act", "%f_sig_tmp",
+        "%f_one_m_sig", "%f_tscale", "%f_enc", "%f_held", "%f_held6", "%f_peak", "%f_ratio",
+        "%f_dec", "%f_den", "%f_inv", "%f_sc", "%f_odd",
+    ];
+    if multi_slice {
+        bq_f32_regs.extend(["%f_ts_hi", "%f_ts_lo", "%f_q", "%f_d0", "%f_d1"]);
+    }
+    let mut bq_u32_regs = vec![
+        "%r_batch", "%r_b", "%r_gz", "%r_live", "%r_rows", "%r_cols", "%r_across", "%r_across_len",
+        "%r_ctay", "%r_tid", "%r_warp", "%r_smem_base", "%r_along", "%r_along_len", "%r_stride2",
+        "%r_blk", "%r_blane", "%r_nblks", "%r_abs", "%r_peak", "%r_biased", "%r_tmp", "%r_stored",
+        "%r_inv_b", "%r_st_bits", "%r_hlen", "%r_hidx", "%r_shfl_u", "%r_cvt", "%r_st0", "%r_st1",
+        "%r_st2",
+    ];
+    if multi_slice {
+        bq_u32_regs.push("%r_nblks_out");
+    }
     let reg_decls = vec![
-        PtxRegDecl::named(PtxType::F32, &["%f_val", "%f_g", "%f_u", "%f_pl0", "%f_pl1", "%f_pl2", "%f_pl3", "%f_act", "%f_sig_tmp", "%f_one_m_sig", "%f_tscale", "%f_enc", "%f_held", "%f_held6", "%f_peak", "%f_ratio", "%f_dec", "%f_den", "%f_inv", "%f_sc", "%f_odd"]),
-        PtxRegDecl::named(PtxType::U32, &["%r_batch", "%r_b", "%r_gz", "%r_live", "%r_rows", "%r_cols", "%r_across", "%r_across_len", "%r_ctay", "%r_tid", "%r_warp", "%r_smem_base", "%r_along", "%r_along_len", "%r_stride2", "%r_blk", "%r_blane", "%r_nblks", "%r_abs", "%r_peak", "%r_biased", "%r_tmp", "%r_stored", "%r_inv_b", "%r_st_bits", "%r_hlen", "%r_hidx", "%r_shfl_u", "%r_cvt", "%r_st0", "%r_st1", "%r_st2"]),
+        PtxRegDecl::named(PtxType::F32, &bq_f32_regs),
+        PtxRegDecl::named(PtxType::U32, &bq_u32_regs),
         PtxRegDecl::named(PtxType::U64, &["%rd_x0", "%rd_x", "%rd_live", "%rd_tsb", "%rd_codes0", "%rd_codes", "%rd_scales0", "%rd_scales", "%rd_kept0", "%rd_kept", "%rd_smem_tmp", "%rd_b", "%rd_plane_x", "%rd_plane_c", "%rd_plane_s", "%rd_plane_k", "%rd_pstep", "%rd_el", "%rd_ke", "%rd_off", "%rd_co", "%rd_soff", "%rd_tmp", "%rd_st_tmp", "%rd_ptr"]),
         PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out", "%b_f16x2", "%b_pair"]),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
@@ -1811,21 +1965,25 @@ pub fn emit_router_ptx_with_options(
         ));
         body.push("bar.sync 0;".into());
 
-        // Step G2: thread 0 selects top `groups_per_token` groups (lowest group index on ties).
+        // Step G2: thread 0 selects top `groups_per_token` groups (lowest group index on ties)
+        // using strictly data-independent shared-memory addresses and branchless updates.
         body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_gt_done;".into());
         body.push("mov.u32 %r_k, 0;".into());
         body.push(format!("L_gt: setp.ge.u32 %p_d, %r_k, {}; @%p_d bra L_gt_done;", opts.groups_per_token));
         body.push("mov.u32 %r_bk, 0; mov.u32 %r_bi, 0xffffffff; mov.u32 %r_g, 0;".into());
         body.push(format!("L_gti: setp.ge.u32 %p_d, %r_g, {}; @%p_d bra L_gtie;", opts.expert_groups));
         body.push("shl.b32 %r_soff, %r_g, 2; add.u32 %r_saddr, %r_gk_base, %r_soff; ld.shared.u32 %r_oi, [%r_saddr];".into());
-        body.push("setp.ne.u32 %p_eq, %r_oi, 0; @%p_eq bra L_gtin;".into());
         body.push("add.u32 %r_saddr, %r_gs_base, %r_soff; ld.shared.u32 %r_key, [%r_saddr];".into());
+        body.push("setp.eq.u32 %p_eq, %r_oi, 0; selp.u32 %r_key, %r_key, 0, %p_eq;".into());
         body.push("setp.gt.u32 %p_gt, %r_key, %r_bk; setp.eq.u32 %p_eq, %r_key, %r_bk; setp.lt.u32 %p_lti, %r_g, %r_bi;".into());
         body.push("and.pred %p_eq, %p_eq, %p_lti; or.pred %p_gt, %p_gt, %p_eq;".into());
         body.push("selp.u32 %r_bk, %r_key, %r_bk, %p_gt; selp.u32 %r_bi, %r_g, %r_bi, %p_gt;".into());
-        body.push("L_gtin: add.u32 %r_g, %r_g, 1; bra L_gti; L_gtie:".into());
-        body.push(format!("setp.lt.u32 %p_lti, %r_bi, {}; @!%p_lti bra L_gtn;", opts.expert_groups));
-        body.push("shl.b32 %r_soff, %r_bi, 2; add.u32 %r_saddr, %r_gk_base, %r_soff; mov.u32 %r_oi, 1; st.shared.u32 [%r_saddr], %r_oi;".into());
+        body.push("add.u32 %r_g, %r_g, 1; bra L_gti; L_gtie:".into());
+        body.push("mov.u32 %r_g, 0;".into());
+        body.push(format!("L_gtw: setp.ge.u32 %p_d, %r_g, {}; @%p_d bra L_gtn;", opts.expert_groups));
+        body.push("shl.b32 %r_soff, %r_g, 2; add.u32 %r_saddr, %r_gk_base, %r_soff; ld.shared.u32 %r_oi, [%r_saddr];".into());
+        body.push("setp.eq.u32 %p_eq, %r_g, %r_bi; selp.u32 %r_oi, 1, %r_oi, %p_eq; st.shared.u32 [%r_saddr], %r_oi;".into());
+        body.push("add.u32 %r_g, %r_g, 1; bra L_gtw;".into());
         body.push("L_gtn: add.u32 %r_k, %r_k, 1; bra L_gt; L_gt_done: bar.sync 0;".into());
 
         // Step G3: mask excluded experts in cached `%r_ck0..7` to `fill_key`.
@@ -2158,7 +2316,8 @@ pub fn emit_router_ptx_with_options(
     ];
 
     let group_turns = if has_groups {
-        u64::from(opts.groups_per_token).saturating_mul(u64::from(opts.expert_groups))
+        2u64.saturating_mul(u64::from(opts.groups_per_token))
+            .saturating_mul(u64::from(opts.expert_groups))
     } else {
         0
     };

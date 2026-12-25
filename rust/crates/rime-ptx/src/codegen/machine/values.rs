@@ -259,6 +259,14 @@ pub(super) const fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
         ScalarOp::CvtE4m3x2F32 => pair(E4M3, true, x, y),
         ScalarOp::CvtE5m2x2F32 => pair(E5M2, true, x, y),
         ScalarOp::CvtE2m1x2F32 => pair(E2M1, true, x, y),
+        ScalarOp::CvtF16x2E2m1x2 => {
+            let (high, low) = (sem::low(4, a / 16), sem::low(4, a));
+            let [high, low] = [
+                sem::convert(E2M1, F16, Nearest, false, high),
+                sem::convert(E2M1, F16, Nearest, false, low),
+            ];
+            sem::joined(16, high, low)
+        }
         ScalarOp::CvtF16x2E4m3x2 => {
             let (high, low) = (sem::low(8, a / 256), sem::low(8, a));
             let [high, low] = [
