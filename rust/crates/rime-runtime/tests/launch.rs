@@ -524,7 +524,7 @@ fn a_replayed_graph_holds_its_buffers_until_it_is_done() {
     let mut graph = gpu
         .compile(&mut stream, product(&kernel, &a, &b, &y))
         .unwrap();
-    let freed = format!("free {}", address(&a));
+    let (at, bytes) = (address(&a), a.storage().len_bytes());
     let destroyed = format!("destroy-graph {}", driver.last("create-graph "));
     drop(kernel);
     driver.hold(handle);
@@ -537,13 +537,11 @@ fn a_replayed_graph_holds_its_buffers_until_it_is_done() {
     a.to_host::<u16>(&mut other).unwrap();
     drop((graph, a, b, y));
     std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(
-        (driver.position(&freed), driver.position(&destroyed)),
-        (None, None)
-    );
+    assert_eq!(driver.position(&destroyed), None);
+    assert!(other_than(&gpu, &mut other, bytes, at));
     driver.finish(handle);
     stream.synchronize().unwrap();
-    driver.wait_for(&freed);
+    had_again(&gpu, &mut other, bytes, at);
     driver.assert_no_misuse();
 }
 
@@ -803,9 +801,39 @@ fn work_is_not_started_without_an_event() {
     driver.refuse_events(false);
     assert_driver_error(refused, sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY);
     assert_eq!(tensor.to_host::<f32>(&mut stream).unwrap(), [0.0; 4]);
-    let freed = format!("free {}", address(&tensor));
+    let (at, bytes) = (address(&tensor), tensor.storage().len_bytes());
     drop(tensor);
-    driver.wait_for(&freed);
+    had_again(&gpu, &mut stream, bytes, at);
+}
+
+/// Memory a tensor lets go of, once the device is done with it, is the next tensor's of its size, on any stream, and the
+/// driver neither frees nor allocates it again; a device that is let go of frees it.
+#[test]
+fn memory_let_go_of_is_another_tensors_without_the_driver() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let (mut stream, handle) = driver.stream(&gpu);
+    let mut other = gpu.stream().unwrap();
+    let first = gpu.zeros(&mut stream, BufferDType::F32, &[64]).unwrap();
+    stream.synchronize().unwrap();
+    let (at, bytes) = (address(&first), first.storage().len_bytes());
+    driver.hold(handle);
+    first.write(&mut stream, &[1.0f32; 64]).unwrap();
+    drop(first);
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(other_than(&gpu, &mut other, bytes, at));
+    driver.finish(handle);
+    had_again(&gpu, &mut other, bytes, at);
+    let allocated = |driver: &mut Driver| driver.journal().iter().filter(|line| line.starts_with("allocate ")).count();
+    let before = allocated(&mut driver);
+    for _ in 0..8 {
+        let again = gpu.uninitialized(&mut stream, BufferDType::F32, &[64]).unwrap();
+        assert_eq!(address(&again), at);
+    }
+    assert_eq!((allocated(&mut driver), driver.position(&format!("free {at}"))), (before, None));
+    drop((stream, other, gpu));
+    driver.wait_for(&format!("free {at}"));
+    driver.assert_no_misuse();
 }
 
 /// Set once this is dropped, which may then panic.
@@ -835,6 +863,18 @@ impl Drop for Owner {
 }
 
 /// Waits for what a test expects of another thread. `what` is how it failed.
+/// Waits until a tensor of `bytes` on `stream` has the memory at `at`, which a tensor of as many let go of.
+fn had_again(gpu: &Gpu, stream: &mut Stream, bytes: usize, at: u64) {
+    wait_until("its memory is another tensor's", || {
+        address(&gpu.uninitialized(stream, BufferDType::U8, &[bytes as u64]).unwrap()) == at
+    });
+}
+
+/// Whether a tensor of `bytes` on `stream` now has other memory than that at `at`.
+fn other_than(gpu: &Gpu, stream: &mut Stream, bytes: usize, at: u64) -> bool {
+    address(&gpu.uninitialized(stream, BufferDType::U8, &[bytes as u64]).unwrap()) != at
+}
+
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
@@ -875,7 +915,7 @@ fn a_dropped_stream_leaks_nothing_and_hides_no_error() {
     });
     stream.synchronize().unwrap();
     other.synchronize().unwrap();
-    let freed = format!("free {}", address(&ours));
+    let (at, bytes) = (address(&ours), ours.storage().len_bytes());
 
     driver.hold(handle);
     ours.write(&mut stream, &[1.0f32; 4]).unwrap();
@@ -887,17 +927,16 @@ fn a_dropped_stream_leaks_nothing_and_hides_no_error() {
     std::thread::sleep(Duration::from_millis(50));
     assert!(!theirs_gone.load(Ordering::SeqCst));
     assert!(!stream_gone.load(Ordering::SeqCst));
-    assert_eq!(driver.position(&freed), None);
 
     driver.finish(handle);
     wait_until("another's buffer is leaked", || {
         theirs_gone.load(Ordering::SeqCst)
     });
-    driver.wait_for(&freed);
     wait_until("the stream is leaked", || {
         stream_gone.load(Ordering::SeqCst)
     });
     assert_reported(&mut other);
+    had_again(&gpu, &mut other, bytes, at);
     driver.assert_no_misuse();
 }
 
@@ -1387,12 +1426,12 @@ fn an_unfinished_launch_keeps_its_buffers_and_keeps_other_streams_off_them() {
     let fresh = gpu.zeros(&mut stream, BufferDType::F32, &[1]).unwrap();
     assert_driver_error(fresh.to_host::<f32>(&mut other), not_ready);
 
-    let freed = format!("free {}", address(&y));
+    let (at, bytes) = (address(&y), y.storage().len_bytes());
     drop((x, y, sum, stream));
     std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(driver.position(&freed), None);
+    assert!(other_than(&gpu, &mut other, bytes, at));
     driver.finish(handle);
-    driver.wait_for(&freed);
+    had_again(&gpu, &mut other, bytes, at);
     driver.assert_no_misuse();
 }
 
