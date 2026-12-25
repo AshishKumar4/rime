@@ -103,7 +103,7 @@ fn launch(l: &Launch) -> String {
         .enumerate()
         .map(|(i, b)| {
             let words = match &b.words {
-                Some(ws) => format!("[{}]", ws.iter().map(u32::to_string).collect::<Vec<_>>().join(",")),
+                Some(ws) => format!("[{}]", ws.all().map(|w| w.to_string()).collect::<Vec<_>>().join(",")),
                 None => "null".into(),
             };
             format!(
