@@ -664,10 +664,16 @@ fn join(before: Work, next: Work) -> Work {
     let (Doing::Loops(mine), Doing::Loops(theirs)) = (before.doing, next.doing) else {
         unreachable!("only loops are joined")
     };
+    // An input that loops update is theirs alone: one that also reads the value as it was before has it as another.
+    let updated = |loops: &Loops| -> Vec<usize> { loops.in_place.iter().map(|(_, input)| *input).collect() };
+    let (theirs_updated, mine_updated) = (updated(&theirs), updated(&mine));
     let mut reads = before.reads;
     let mut inputs = Vec::with_capacity(next.reads.len());
-    for value in &next.reads {
-        let at = reads.iter().position(|read| read == value).unwrap_or_else(|| {
+    for (nth, value) in next.reads.iter().enumerate() {
+        let shared = (!theirs_updated.contains(&nth))
+            .then(|| (0..reads.len()).find(|at| reads[*at] == *value && !mine_updated.contains(at)))
+            .flatten();
+        let at = shared.unwrap_or_else(|| {
             reads.push(*value);
             reads.len() - 1
         });
