@@ -2515,6 +2515,14 @@ def codegen_emit_mhc_collapsed_norm_ptx(
     uses_pdl: bool = False,
     threads_per_block: int = 0,
     row_width_hint: int = 2560,
+    out_dtype: str | None = None,
+    weight_dtype: str | None = None,
+    weight_first: bool = False,
+    inverse_rounded: bool = False,
+    formed: str | None = None,
+    epilogue_hook: str | None = None,
+    hook: str | None = None,
+    hook_outs: str | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_mhc_stream_mix_ptx(
     target_sm: str,
@@ -2526,6 +2534,7 @@ def codegen_emit_mhc_stream_mix_ptx(
     threads_per_block: int = 0,
     row_width_hint: int = 2560,
     branch_dtype: str | None = None,
+    emit_squares: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_sinkhorn_ptx(
     target_sm: str,
@@ -2553,6 +2562,8 @@ def codegen_emit_mixed_sources_ptx(
     backward: bool = False,
     last_partial: bool = False,
     emit_stream: bool = False,
+    table_rows: int = 0,
+    want_dweights: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_gated_read_ptx(
     target_sm: str,
@@ -2587,6 +2598,20 @@ def codegen_emit_block_quantize_ptx(
     accurate: bool = False,
     uses_pdl: bool = False,
     threads_per_block: int = 128,
+    prologue: str | None = None,
+    input_parts: int = 1,
+    decoded_dtype: str | None = None,
+    kept_dtype: str | None = None,
+    scale_group_blocks: int = 1,
+) -> GeneratedKernelDict: ...
+def codegen_emit_row_map_ptx(
+    target_sm: str,
+    program: str,
+    outputs: str | None = None,
+    accurate: bool = False,
+    uses_pdl: bool = False,
+    threads_per_block: int = 0,
+    row_width_hint: int = 2560,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_router_ptx(
     target_sm: str,
@@ -2769,6 +2794,7 @@ def codegen_emit_grouped_tgmm_ptx(
     dtype: str = "bf16",
     output_dtype: str = "f32",
     scale_mode: str = "none",
+    gathered_rows: bool = False,
     gathered_steps: bool = False,
     accumulate: bool = False,
     uses_pdl: bool = False,
