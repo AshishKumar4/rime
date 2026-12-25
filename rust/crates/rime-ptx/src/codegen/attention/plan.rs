@@ -9,6 +9,7 @@
 use crate::codegen::attention::AttentionMask;
 use crate::codegen::gemm::plan::{PARTS_MERGED_AT_ONCE, derive_gemm_swizzle};
 use crate::codegen::ir::{MmaDType, SwizzleMode, checked_align_up};
+use crate::codegen::prefetch::CP_ASYNC_PENDING;
 use crate::codegen::legalize::{
     IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts, dtype_supported_on, div_ceil_u64, ring_stages,
 };
@@ -2125,9 +2126,12 @@ fn prefill_ring_stages(
     };
     let (bytes, macs, held_steps) = prefill_step_work(req, facts.family, is_bwd, block_q, block_kv, stages);
     // A stage is refilled only by a walk longer than the ring: one deeper than a stage short of its tiles holds nothing.
+    // Nor deeper than `cp.async.wait_group` leaves loads on their way, where its copies are `cp.async` (an `mma.sync`
+    // family's without TMA, or keys gathered on any): a deeper ring would wait on stages its products do not read.
     let walk = walk_tiles(is_bwd, req.seq_q, req.seq_kv, block_q, block_kv);
+    let refilled = at_most(walk.saturating_sub(1), CP_ASYNC_PENDING as u64 + 1);
     match ring.step(bytes, macs, req.dtype.element_bits(), held_steps) {
-        Some(step) => at_most(ring_stages(step), walk.saturating_sub(1)),
+        Some(step) => at_most(ring_stages(step), refilled),
         None => 0,
     }
 }
