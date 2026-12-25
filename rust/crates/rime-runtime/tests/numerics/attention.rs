@@ -444,6 +444,82 @@ fn attention_rounds_fp32_operands_to_the_nearest_tf32() {
     }
 }
 
+/// Prefill attention for its cycles (`NVGPU_LEAN_TIMED=rime_attn NVGPU_LEAN_VERBOSE=1` prints each launch's), at the
+/// planner's tiles: heads of 128 (8 query heads over 2 of keys), causal and full, forward and backward, and absorbed
+/// MLA's forward (576 wide, its values the keys' leading 512, 16 query heads over one), over 1024 queries and keys. The
+/// timing job runs it (`--ignored`).
+#[test]
+#[ignore]
+fn attention_for_its_cycles() {
+    const SEQ: usize = 1024;
+    let (gpu, mut stream, target) = device();
+    let facts = NvidiaTargetFacts::for_sm(target).unwrap();
+    for (d, dv, hq, hkv) in [(128usize, 128usize, 8usize, 2usize), (576, 512, 16, 1)] {
+        let in_key = dv != d;
+        let directions: &[AttentionDirection] =
+            if in_key { &[AttentionDirection::Forward] } else { &[AttentionDirection::Forward, AttentionDirection::BackwardDkvDq] };
+        for mask in [AttentionMask::Causal, AttentionMask::Full] {
+            for &direction in directions {
+                let forward = direction == AttentionDirection::Forward;
+                let kind = if forward { AttentionScheduleKind::PrefillForward } else { AttentionScheduleKind::PrefillBackward };
+                let req = AttentionPlanRequest {
+                    seq_kv: SEQ as u32,
+                    num_kv_heads: hkv as u32,
+                    head_dim: d as u32,
+                    value_dim: dv as u32,
+                    mask,
+                    values_in_key: in_key,
+                    ..request(kind, SEQ, hq)
+                };
+                let plan = derive_attention_plan(req, facts).unwrap();
+                let symbol = format!("rime_attn_{d}_{mask:?}_{}", if forward { "fwd" } else { "bwd" }).to_lowercase();
+                eprintln!("attention {symbol}: {}x{} keys, {} stages, {} threads", plan.block_q, plan.block_kv, plan.stages, plan.threads_per_block);
+                let kernel = load(
+                    &gpu,
+                    &emit_attention_ptx(&AttentionCodegenSpec {
+                        symbol,
+                        target_sm: target,
+                        direction,
+                        dtype: MmaDType::Bf16,
+                        block_q: plan.block_q,
+                        block_kv: plan.block_kv,
+                        head_dim: d as u32,
+                        value_dim: dv as u32,
+                        stages: plan.stages,
+                        cluster_ctas: plan.cluster_ctas,
+                        allow_nonportable_cluster: false,
+                        uses_cta_group_2: plan.uses_cta_group_2,
+                        uses_pdl: false,
+                        mask,
+                        softcap: false,
+                        gqa_ratio: (hq / hkv) as u32,
+                        swizzle: plan.swizzle,
+                        surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: hq as u32, values_in_key: in_key, ..AttentionSurface::default() },
+                        kv_splits: 1,
+                        packed_heads: 1,
+                    })
+                    .unwrap(),
+                );
+                let tensor = |stream: &mut Stream, dims: &[usize]| upload(&gpu, stream, &sizes(dims), &vec![0.0; dims.iter().product()]);
+                let fp32 = |stream: &mut Stream, dims: &[usize]| gpu.zeros(stream, BufferDType::F32, &sizes(dims)).unwrap();
+                let (q, k, v) = (tensor(&mut stream, &[1, SEQ, hq, d]), tensor(&mut stream, &[1, SEQ, hkv, d]), tensor(&mut stream, &[1, SEQ, hkv, dv]));
+                let [sums, tail] = [(); 2].map(|()| fp32(&mut stream, &[1, hq, SEQ]));
+                let scale = Scalar::F32((scale_of(d) * std::f64::consts::LOG2_E) as f32);
+                if forward {
+                    let output = fp32(&mut stream, &[1, SEQ, hq, dv]);
+                    let inputs: Vec<&Tensor> = if in_key { vec![&q, &k] } else { vec![&q, &k, &v] };
+                    stream.run(kernel.launch(&inputs, &[&output, &sums, &tail], &[scale]).unwrap()).unwrap();
+                } else {
+                    let (cotangent, along) = (tensor(&mut stream, &[1, SEQ, hq, dv]), fp32(&mut stream, &[1, hq, SEQ]));
+                    let [dq, dk, dval] = [(hq, d), (hkv, d), (hkv, dv)].map(|(heads, width)| fp32(&mut stream, &[1, SEQ, heads, width]));
+                    let args = [&q, &k, &v, &cotangent, &sums, &tail, &along, &dq];
+                    stream.run(kernel.launch(&args, &[&dq, &dk, &dval], &[scale]).unwrap()).unwrap();
+                }
+            }
+        }
+    }
+}
+
 /// Attention over `keys` keys of a batch of one, with everything about its kernel left to the planner.
 fn request(kind: AttentionScheduleKind, queries: usize, heads: usize) -> AttentionPlanRequest {
     AttentionPlanRequest {
