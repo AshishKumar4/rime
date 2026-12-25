@@ -731,6 +731,17 @@ impl Loops {
         loops.parts.iter_mut().for_each(Part::simplify);
         write::steps(&loops, device)
     }
+
+    /// The operations its threads take one after another, at least: a step of each element of each part, and a turn of
+    /// each of its folds, as a product's multiply and add is.
+    pub fn turns(&self) -> f64 {
+        let product = |dims: &[u64]| dims.iter().map(|dim| *dim as f64).product::<f64>();
+        let each = self.parts.iter().map(|part| {
+            let fold = part.fold.as_ref().map_or(1.0, |fold| product(&fold.dims) + product(&fold.then));
+            product(&part.dims) * fold
+        });
+        each.sum()
+    }
 }
 
 /// The kernel for `phases` on `target`, of one block, whose threads take each phase's steps in turn.

@@ -822,8 +822,9 @@ const RECURRENCE_CHUNK_BWD_DQ_DH_ATTRS: &[AttrSpec] = &[
 
 /// The output launch's attributes: the decay, the chunk size and value block a caller asks for, a packed row's chunk
 /// table (`has_chunks`, the launch's last operand), the state its queries read (`readout`, apart from each group
-/// of `ranks` tokens' writes; `ChunkRecurrenceBwdSpec::readout`) and whether it writes its output in fp32 (`wide`,
-/// `ChunkRecurrenceBwdSpec::wide`), its caller reading it wider than the tokens.
+/// of `ranks` tokens' writes; `ChunkRecurrenceBwdSpec::readout`), whether it writes its output in fp32 (`wide`,
+/// `ChunkRecurrenceBwdSpec::wide`), its caller reading it wider than the tokens, and whether it weighs each token's
+/// own write (`has_own`, `F32 [Hv, Dk]` after the decays; `ChunkRecurrenceBwdSpec::own`).
 const RECURRENCE_CHUNK_O_ATTRS: &[AttrSpec] = &[
     req_str("decay", DECAY_NAMES),
     opt_bool("has_state_in", false),
@@ -834,6 +835,7 @@ const RECURRENCE_CHUNK_O_ATTRS: &[AttrSpec] = &[
     opt_str("readout", "after", READOUT_NAMES),
     opt_u32("ranks", 1),
     opt_bool("wide", false),
+    opt_bool("has_own", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
 ];
@@ -1724,6 +1726,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             req_slot("v_new"),
             req_slot("h_chunks"),
             opt_slot("decay", "decay != none"),
+            opt_slot("own", "has_own"),
             opt_slot("chunks", "has_chunks"),
         ],
         results: &[req_slot("out")],

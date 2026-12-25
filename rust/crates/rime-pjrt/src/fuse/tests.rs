@@ -29,7 +29,8 @@ pub(crate) const B200: DeviceTarget = DeviceTarget {
     sm_count: 1,
     clock_mhz: 0,
     smem_per_block_optin: 227 * 1024,
-    l2_bytes: 0,
+    // What its driver says.
+    l2_bytes: 132_644_864,
     driver_ptx_major: 9,
     driver_ptx_minor: 0,
 };
@@ -1643,13 +1644,13 @@ fn a_chain_of_small_loops_is_one_launch() {
 /// is the router's on a device of one processor.
 #[test]
 fn a_product_of_a_few_blocks_is_folded_in_loops() {
-    let launched = |rows: u64, columns: u64, depth: u64, processors: u32| {
+    let on = |device: DeviceTarget, rows: u64, columns: u64, depth: u64| {
         let mut maker = Maker::new(3);
         let (x, w) = (maker.param(Element::Bf16, &[rows, depth]), maker.param(Element::Bf16, &[depth, columns]));
         let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
         let y = maker.op(0, Op::Dot(dot), &[x, w], (Element::Bf16, &[rows, columns]));
         let program = maker.returns(&[y]);
-        let (compiled, found, want) = both_on(&program, &mut maker.random, DeviceTarget { sm_count: processors, ..B200 });
+        let (compiled, found, want) = both_on(&program, &mut maker.random, device);
         near(&found, &want, &compiled);
         let names = compiled.steps.iter().filter_map(|step| match &step.action {
             Action::Launch(kernel) => Some(kernel.name.clone()),
@@ -1657,10 +1658,17 @@ fn a_product_of_a_few_blocks_is_folded_in_loops() {
         });
         names.collect::<BTreeSet<String>>()
     };
-    assert_eq!(launched(32, 16, 1024, 148), BTreeSet::from(["loops".to_owned()]));
+    let launched = |rows, columns, depth, processors| on(DeviceTarget { sm_count: processors, ..B200 }, rows, columns, depth);
+    let loops = BTreeSet::from(["loops".to_owned()]);
+    assert_eq!(launched(32, 16, 1024, 148), loops);
     assert!(!launched(32, 16, 1024, 1).contains("loops"));
     // No tile is of more than 256 rows, nor fits the re-reads of this many in L2.
     assert!(!launched(512, 256, 64, 1).contains("loops"));
+    // An A10's and an L4's, of the L2 their drivers say, which rime-facts had no size for.
+    for (sm_minor, processors, l2) in [(6, 72, 6 << 20), (9, 58, 48 << 20)] {
+        let device = DeviceTarget { sm_major: 8, sm_minor, arch_suffix: ArchSuffix::Base, sm_count: processors, ..B200 };
+        assert_eq!(on(DeviceTarget { smem_per_block_optin: 99 * 1024, l2_bytes: l2, ..device }, 32, 16, 1024), loops);
+    }
 }
 
 /// A small loops that updates in place what the program is given, at a place that the loops before it found, is a phase
@@ -1677,6 +1685,25 @@ fn a_chain_of_small_loops_that_updates_in_place_is_one_launch() {
     let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
     assert_eq!(compiled.steps.iter().filter(launched).count(), 1);
     assert!(found == want);
+}
+
+/// A product folded in loops, as a router's of a few rows into a few experts is, is folded in the steps of what is made of
+/// it, beside what else that launch makes: its scores and the rows the experts take are one launch.
+#[test]
+fn a_product_in_loops_is_folded_in_what_is_made_of_it() {
+    let mut maker = Maker::new(5);
+    let (x, w) = (maker.param(Element::F32, &[32, 1, 1024]), maker.param(Element::F32, &[1024, 16]));
+    let dot = Dot { batch: Vec::new(), contract: vec![(2, 0)], tf32: false };
+    let product = maker.op(0, Op::Dot(dot), &[x, w], (Element::F32, &[32, 1, 16]));
+    let half = maker.splat(0, Element::F32, &[32, 1, 16], 2);
+    let scores = maker.op(0, Op::Binary(Binary::Divide), &[product, half], (Element::F32, &[32, 1, 16]));
+    let scores = maker.op(0, Op::Reshape, &[scores], (Element::F32, &[32, 16]));
+    let rows = maker.op(0, Op::Convert, &[x], (Element::Bf16, &[32, 1, 1024]));
+    let program = maker.returns(&[scores, rows]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    near(&found, &want, &compiled);
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 1);
 }
 
 /// A fold whose one asker takes each of its elements once is folded in the asker's own steps, so that it and what is
