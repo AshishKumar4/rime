@@ -51,7 +51,9 @@ use crate::codegen::ir::{
     swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::NvidiaIsaFamily;
-use crate::codegen::sync_check::{CONSUMERS, Consumed, OwnedArrival, OwnedTurns, Ring, RingSkeleton, WsRole, WsSide};
+use crate::codegen::sync_check::{
+    CONSUMERS, Consumed, OwnedArrival, OwnedShared, OwnedTurns, Ring, RingSkeleton, WsRole, WsSide,
+};
 use crate::codegen::tma::{target_reduces_vectors, tma_atom_bytes, tma_atom_subtile_offset};
 
 /// Execution pipeline topology derived from `(req, exec_family, uses_tma)`.
@@ -213,6 +215,16 @@ pub(crate) struct WsRing<'a> {
     pub wait: &'a str,
     pub arrive: &'a str,
     pub turns: Option<Turns<'a>>,
+    pub shared: Option<Shared<'a>>,
+}
+
+/// The CTAs of a cluster whose loads fill a ring's slots together (`.multicast::cluster`): `ctas` of them, each loading
+/// its part of every stage into all of them at the same offsets, their ranks' mask in the 16-bit register `mask`. A slot
+/// is free once every CTA's consumers have read it, so each consumer frees it on every CTA's empty barrier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Shared<'a> {
+    pub ctas: u32,
+    pub mask: &'a str,
 }
 
 /// Two consumer warpgroups taking a ring's tiles in turns (ping-pong): turn `t`, the tile count in `counter` (the
@@ -284,6 +296,7 @@ impl<'a> WsRing<'a> {
             wait: "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64",
             arrive: "mbarrier.arrive.release.cta.shared::cta.b64 _,",
             turns: None,
+            shared: None,
         }
     }
 
@@ -291,6 +304,11 @@ impl<'a> WsRing<'a> {
     /// selected into `self.full`.
     pub(crate) const fn taking_turns(self, turns: Turns<'a>) -> Self {
         Self { turns: Some(turns), ..self }
+    }
+
+    /// The ring whose slots the loads of the cluster's CTAs that `shared` names fill together.
+    pub(crate) const fn sharing(self, shared: Shared<'a>) -> Self {
+        Self { shared: Some(shared), ..self }
     }
 }
 
@@ -354,6 +372,22 @@ impl WsRing<'_> {
         body.push("L_WS_CK_DONE:".into());
     }
 
+    /// The consumers' arrival that frees the slot whose barrier lies `at` (a register) past the empty ones, where
+    /// `guard` holds (`""` always, else a predicate's guard and a space): on their CTA's empty barrier, or where the
+    /// cluster's CTAs fill the slots together (`shared`), on each one's, through the cluster's window onto it (`mapa`).
+    fn free_slot(&self, body: &mut Vec<String>, at: &str, guard: &str) {
+        body.push(format!("{guard}add.u32 %r_fbar, {}, {at};", self.empty));
+        let Some(shared) = self.shared else {
+            body.push(format!("{guard}{} [%r_fbar];", self.arrive));
+            return;
+        };
+        body.push(format!("{guard}cvt.u64.u32 %rd_fbar, %r_fbar;"));
+        for rank in 0..shared.ctas {
+            body.push(format!("{guard}mapa.shared::cluster.u64 %rd_cbar, %rd_fbar, {rank};"));
+            body.push(format!("{guard}mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_cbar];"));
+        }
+    }
+
     /// The consumers' walk of the K steps (loop `L_WS_CK`): each step waits for its slot's full barrier at its phase,
     /// `compute`s its stage (given the step's index and the slot's base, `%r_kidx` and `%r_sbase`), then frees the slot:
     /// a proxy fence first where the slot's next stage is written by TMA (`async_writes`), the consumers' barrier, and
@@ -372,8 +406,7 @@ impl WsRing<'_> {
         }
         body.push(format!("bar.sync {id}, {threads};"));
         body.push("@!%p_t0 bra L_WS_SKIP_E;".into());
-        body.push(format!("add.u32 %r_fbar, {}, %r_boff;", self.empty));
-        body.push(format!("{} [%r_fbar];", self.arrive));
+        self.free_slot(body, "%r_boff", "");
         body.push("L_WS_SKIP_E:".into());
         self.consume_tail(body);
         self.side(WsRole::Consumer(Consumed::Synchronously { async_writes }))
@@ -422,8 +455,7 @@ impl WsRing<'_> {
     /// steps it has taken, is not 0.
     fn free_held(&self, body: &mut Vec<String>, steps: &str) {
         body.push(format!("setp.ne.u32 %p_held, {steps}, 0;"));
-        body.push(format!("@%p_held add.u32 %r_fbar, {}, %r_hoff;", self.empty));
-        body.push(format!("@%p_held {} [%r_fbar];", self.arrive));
+        self.free_slot(body, "%r_hoff", "@%p_held ");
     }
 
     /// The consumers' walk of the K steps as Hopper's tensor cores take them (`wgmma`, loop `L_WS_CK`), whose products
@@ -445,8 +477,7 @@ impl WsRing<'_> {
         multiply(body, "%r_kidx", "%r_sbase");
         body.push("wgmma.commit_group.sync.aligned;".into());
         body.push("wgmma.wait_group.sync.aligned 0;".into());
-        body.push(format!("add.u32 %r_fbar, {}, %r_boff;", self.empty));
-        body.push(format!("{} [%r_fbar];", self.arrive));
+        self.free_slot(body, "%r_boff", "");
         after(body, "%r_kidx");
         self.consume_tail(body);
         self.side(WsRole::Consumer(Consumed::Wgmma { copied, in_flight: false }))
@@ -585,6 +616,7 @@ impl WsRing<'_> {
             turns: self
                 .turns
                 .map(|turns| Box::new(OwnedTurns { counter: turns.counter.into(), full: turns.full.map(Into::into) })),
+            shared: self.shared.map(|shared| Box::new(OwnedShared { ctas: shared.ctas, mask: shared.mask.into() })),
             role,
         })
     }
@@ -2291,6 +2323,7 @@ fn build_ws_tcgen05_kernel(
                 a_bytes,
                 if is_swiglu { 2 } else { 0 },
                 cfg.b_kn_swz,
+                None,
             );
         }
         if !staging.is_empty() {
@@ -3488,7 +3521,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             ] {
                 emit_tma_kn_b_atoms(
                     &mut body, req.dtype, swizzle, tile_k, columns, map, base, first, "%r_t", None, (map, first),
-                    "%r_bar", false,
+                    "%r_bar", false, None,
                 );
             }
         } else if req.dtype.is_block_scaled_fp4() {
@@ -3514,6 +3547,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 "%r_bar",
                 a_bytes,
                 0,
+                None,
                 None,
             );
         }
