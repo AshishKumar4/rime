@@ -139,7 +139,7 @@ impl ChannelWalkSpec {
 
 /// A channel walk's program layout (`derive_walk_layout`): `threads` a program, `vec` adjacent channels a thread,
 /// the channels in `blocks` blocks of `threads vec`, every row's tokens in `spans` spans of `tokens`, each `turns`
-/// turns of `turn` tokens. A grouped backward's (`grouped::grouped_layout`) block holds `groups` whole decay groups
+/// turns of `turn` tokens. A grouped backward's (`grouped::grouping`) block holds `groups` whole decay groups
 /// (its threads past them idle), or, `parts` past one, a part of one group; elsewhere `groups` is zero and `parts`
 /// one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,7 +165,7 @@ impl WalkLayout {
 /// A walk's scalar registers at its peak: addresses, counters and the transfers' temporaries.
 const WALK_SCALARS: u32 = 40;
 
-/// The warps of a walk's widest program, which a grouped backward's whole groups fill (`grouped::grouped_layout`).
+/// The warps of a walk's widest program, which a grouped backward's whole groups fill (`grouped::grouping`).
 const WALK_WARPS: u32 = 4;
 
 /// A walk's turn on `facts` at `threads` a program and `vec` channels a thread, each token loading `loads` values a
@@ -190,7 +190,7 @@ fn walk_turn(facts: NvidiaTargetFacts, threads: u32, vec: u32, loads: u32) -> u3
 /// directions: the most tokens, a power of two no longer than the call, whose values its walk back holds beside
 /// them (`selective::turn`). A forked scan's row is one span of its whole turns (`WalkSlots`): its documents' table
 /// read and written in token order. A grouped backward lays its programs on its decay groups
-/// (`grouped::grouped_layout`), the forward's spans and tokens its own.
+/// (`grouped::grouping`), the forward's spans and tokens its own.
 pub fn derive_walk_layout(
     spec: &ChannelWalkSpec,
     facts: NvidiaTargetFacts,
@@ -235,9 +235,16 @@ pub fn derive_walk_layout(
         (forward_turn, turn, 2 * vec * forward_turn + WALK_SCALARS)
     };
     let resident = (facts.block_registers / (threads * registers)).clamp(1, (facts.resident_threads / threads).max(1));
+    // A grouped backward's programs (`grouped::grouping`), each direction's spans laid as its reduction takes them.
+    let grouping = (!selective && spec.gate_group > 1).then(|| grouped::grouping(spec, facts, vec, forward_turn));
     // A selective scan's backward reduces each turn of each span in a program of its own, a span's turns along the
-    // grid's third axis (`WalkStage::Reduce`): a span at most that many turns.
-    let most = if selective { CUDA_MAX_GRID_YZ.saturating_mul(turn) } else { u32::MAX };
+    // grid's third axis (`WalkStage::Reduce`), as does a grouped one's whose groups span blocks, at its turn: a span
+    // at most that many turns.
+    let most = match &grouping {
+        _ if selective => CUDA_MAX_GRID_YZ.saturating_mul(turn),
+        Some(Ok(parted)) if parted.parts > 1 => CUDA_MAX_GRID_YZ.saturating_mul(parted.turn),
+        _ => u32::MAX,
+    };
     let tokens = if spec.slots().is_some() {
         let whole = length.checked_next_multiple_of(forward_turn).ok_or(RecurrencePlanError::InvalidDimensions)?;
         if spec.span_tokens != 0 && spec.span_tokens != whole {
@@ -262,10 +269,10 @@ pub fn derive_walk_layout(
         return Err(RecurrencePlanError::InvalidDimensions);
     }
     let layout = WalkLayout { threads, vec, blocks, tokens, spans, turn, turns: tokens / turn, groups: 0, parts: 1 };
-    if backward && !selective && spec.gate_group > 1 {
-        return grouped::grouped_layout(spec, facts, layout, forward_turn);
+    match grouping {
+        Some(grouping) if backward => Ok(grouping?.laid(layout)),
+        _ => Ok(layout),
     }
-    Ok(layout)
 }
 
 /// A channel walk's scratch buffers' bytes (`walk_scratch`), each a row a program's of its block's `threads vec`

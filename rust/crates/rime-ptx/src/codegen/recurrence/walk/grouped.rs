@@ -1,6 +1,6 @@
 //! The diagonal recurrence's backward where a log decay serves a group of channels (`ChannelWalkSpec::gate_group`
 //! past one): each decay's gradient the sum of its group's channels' shares, `dg [B, T, C / G]`, summed in the walk
-//! back. Its layout (`grouped_layout`) lays a thread's channels in one group (`vec` divides `G`) and a block's
+//! back. Its layout (`grouping`) lays a thread's channels in one group (`vec` divides `G`) and a block's
 //! threads on whole groups, `WalkLayout::groups` of them, those past them idle; or, a group wider than the target's
 //! widest block, on a part of one, `WalkLayout::parts` blocks a group.
 //!
@@ -14,19 +14,38 @@
 
 use super::*;
 
-/// The layout of a grouped backward from its forward's (`layout`, whose spans and tokens it walks) on `facts`: `vec`
-/// the forward's halved until it divides the group; a block whole groups, as many as the forward's widest program's
-/// threads hold, its threads whole warps (those past the groups idle), or, a group wider, a part of one, in as few
-/// parts as the target's widest block takes; its turn the backward's at its threads, at most the forward's, so it
-/// divides the spans' tokens.
-pub(super) fn grouped_layout(
+/// A grouped backward's programs (`grouping`), which lay its walk (`laid`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Grouping {
+    vec: u32,
+    groups: u32,
+    pub(super) parts: u32,
+    threads: u32,
+    blocks: u32,
+    pub(super) turn: u32,
+}
+
+impl Grouping {
+    /// The backward's layout of the forward's (`layout`), whose spans and tokens it walks.
+    pub(super) fn laid(self, layout: WalkLayout) -> WalkLayout {
+        let Grouping { vec, groups, parts, threads, blocks, turn } = self;
+        WalkLayout { threads, vec, blocks, turn, turns: layout.tokens / turn, groups, parts, ..layout }
+    }
+}
+
+/// The programs of a grouped backward of `spec` on `facts` from its forward's `vec` and turn: `vec` the forward's
+/// halved until it divides the group; a block whole groups, as many as the forward's widest program's threads hold,
+/// its threads whole warps (those past the groups idle), or, a group wider, a part of one, in as few parts as the
+/// target's widest block takes; its turn the backward's at its threads, at most the forward's, so it divides the
+/// spans' tokens.
+pub(super) fn grouping(
     spec: &ChannelWalkSpec,
     facts: NvidiaTargetFacts,
-    layout: WalkLayout,
+    vec: u32,
     forward_turn: u32,
-) -> Result<WalkLayout, RecurrencePlanError> {
+) -> Result<Grouping, RecurrencePlanError> {
     let group = spec.gate_group;
-    let mut vec = layout.vec;
+    let mut vec = vec;
     while !group.is_multiple_of(vec) {
         vec /= 2;
     }
@@ -45,7 +64,7 @@ pub(super) fn grouped_layout(
         .filter(|blocks| *blocks <= CUDA_MAX_GRID_YZ)
         .ok_or(RecurrencePlanError::InvalidDimensions)?;
     let turn = walk_turn(facts, threads, vec, 3).min(forward_turn);
-    Ok(WalkLayout { threads, vec, blocks, turn, turns: layout.tokens / turn, groups, parts, ..layout })
+    Ok(Grouping { vec, groups, parts, threads, blocks, turn })
 }
 
 /// The partial rows a part's program writes a turn: its tokens' sums, `turn` values, a lane's each.
