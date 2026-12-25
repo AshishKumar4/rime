@@ -466,7 +466,8 @@ fn a_step_runs_in_one_graph_with_only_the_waits_it_needs() {
     step.launch(&gemm, &[left, right], &[to], &[]).unwrap();
     let mut graph = gpu.compile(&mut stream, step).unwrap();
     let handle = driver.last("create-graph ");
-    let size = format!(" {}", graph.plan().plan.bytes);
+    let bytes = graph.plan().plan.bytes;
+    let size = format!(" {bytes}");
     let allocated = |line: &&String| line.starts_with("allocate ") && line.ends_with(&size);
     let workspace = driver.journal().iter().rev().find(allocated).unwrap();
     let workspace = workspace.split(' ').nth(1).unwrap().to_owned();
@@ -507,7 +508,8 @@ fn a_step_runs_in_one_graph_with_only_the_waits_it_needs() {
     }
     drop((stream, graph));
     driver.wait_for(&format!("destroy-graph {handle}"));
-    driver.wait_for(&format!("free {workspace}"));
+    let mut stream = gpu.stream().unwrap();
+    had_again(&gpu, &mut stream, bytes as usize, workspace.parse().unwrap());
     driver.assert_no_misuse();
 }
 
@@ -792,7 +794,7 @@ fn a_dropped_graph_is_destroyed_and_hides_no_error() {
 /// Work that nothing could show to be done is not started, and its buffers are not held for it.
 #[test]
 fn work_is_not_started_without_an_event() {
-    let mut driver = Driver::take();
+    let driver = Driver::take();
     let gpu = Gpu::open(0).unwrap();
     let mut stream = gpu.stream().unwrap();
     let tensor = gpu.zeros(&mut stream, BufferDType::F32, &[4]).unwrap();
@@ -821,8 +823,10 @@ fn memory_let_go_of_is_another_tensors_without_the_driver() {
     first.write(&mut stream, &[1.0f32; 64]).unwrap();
     drop(first);
     std::thread::sleep(Duration::from_millis(50));
+    stream.release_finished().unwrap();
     assert!(other_than(&gpu, &mut other, bytes, at));
     driver.finish(handle);
+    stream.synchronize().unwrap();
     had_again(&gpu, &mut other, bytes, at);
     let allocated = |driver: &mut Driver| driver.journal().iter().filter(|line| line.starts_with("allocate ")).count();
     let before = allocated(&mut driver);
@@ -863,10 +867,22 @@ impl Drop for Owner {
 }
 
 /// Waits for what a test expects of another thread. `what` is how it failed.
-/// Waits until a tensor of `bytes` on `stream` has the memory at `at`, which a tensor of as many let go of.
+/// Waits until a tensor of `bytes` on `stream` has the memory at `at`, which a tensor of as many let go of: of the
+/// next few tensors of that size, held together so that each has other memory than those before it, one has it. The
+/// one that has it is let go of last, for the next tensor of its size to have.
 fn had_again(gpu: &Gpu, stream: &mut Stream, bytes: usize, at: u64) {
+    const FEW: usize = 16;
     wait_until("its memory is another tensor's", || {
-        address(&gpu.uninitialized(stream, BufferDType::U8, &[bytes as u64]).unwrap()) == at
+        let mut held = Vec::with_capacity(FEW);
+        for _ in 0..FEW {
+            let tensor = gpu.uninitialized(stream, BufferDType::U8, &[bytes as u64]).unwrap();
+            if address(&tensor) == at {
+                drop(held);
+                return true;
+            }
+            held.push(tensor);
+        }
+        false
     });
 }
 
