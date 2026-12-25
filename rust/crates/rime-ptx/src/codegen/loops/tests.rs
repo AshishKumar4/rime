@@ -381,8 +381,7 @@ fn a_phase_reads_what_the_phases_before_it_stored() {
     assert!(emit_phases(&wide, TargetSm::Sm90a).is_err());
 }
 
-/// A phase updates in place what the kernel is given, after the phases before it stored what it adds; what an earlier
-/// phase stores, it may not.
+/// A phase updates in place what the kernel is given, after the phases before it stored what it adds.
 #[test]
 fn a_phase_updates_what_the_kernel_is_given_in_place() {
     let count = 200u64;
@@ -410,8 +409,6 @@ fn a_phase_updates_what_the_kernel_is_given_in_place() {
     let doubled: Vec<f32> = vals.iter().map(|val| val + val).collect();
     let added: Vec<f32> = doubled.iter().zip(&kept).map(|(a, b)| a + b).collect();
     assert_eq!((read(&memory[2]), read(&memory[1])), (doubled, added));
-    let over_stored = Phases { bound: vec![vec![None], vec![None, Some((0, 0))]], ..phases };
-    assert!(emit_phases(&over_stored, TargetSm::Sm90a).is_err());
 }
 
 /// A phase updates in place what a phase before it stored, in that memory, and one after it reads what it made there.
