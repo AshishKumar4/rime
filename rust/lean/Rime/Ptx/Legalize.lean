@@ -1,4 +1,5 @@
 import RimePtx.Funs
+import Rime.Schedule.Pipeline
 
 /-!
 # All-NVIDIA ISA legality (`rime_ptx::codegen::legalize`)
@@ -760,5 +761,35 @@ theorem legalize_nvidia_request_with_facts_sound
           apply WP.spec_bind hfeat
           rintro ⟨a, b⟩ _
           exact htail a b
+
+/-! ## A ring's stages (`ring_stages`)
+
+`legalize::ring_stages` counts in whole numbers what `Rime.Schedule.Pipeline.Step.stages` counts in `ℚ`: the fewest slots
+with which a ring's interval is its slower engine's own (`stages_least`). -/
+
+/-- Rounding up a quotient of naturals in `ℚ` is rounding it up in `ℕ`. -/
+theorem ceil_div_eq (a b : ℕ) (hb : 0 < b) :
+    ⌈(a : ℚ) / b⌉₊ = a / b + (if a % b = 0 then 0 else 1) := by
+  have hb' : (0 : ℚ) < b := by exact_mod_cast hb
+  have hdm : ((a / b : ℕ) : ℚ) * b + ((a % b : ℕ) : ℚ) = a := by exact_mod_cast Nat.div_add_mod' a b
+  have hlt : ((a % b : ℕ) : ℚ) < b := by exact_mod_cast Nat.mod_lt a hb
+  by_cases hr : a % b = 0
+  · simp only [hr, ↓reduceIte, Nat.add_zero]
+    have he : (a : ℚ) / b = ((a / b : ℕ) : ℚ) := by
+      rw [div_eq_iff hb'.ne']
+      rw [hr] at hdm
+      push_cast at hdm
+      linarith
+    rw [he, Nat.ceil_natCast]
+  · simp only [hr, ↓reduceIte]
+    have hpos : (0 : ℚ) < ((a % b : ℕ) : ℚ) := by exact_mod_cast Nat.pos_of_ne_zero hr
+    rw [Nat.ceil_eq_iff (Nat.succ_ne_zero _), Nat.add_sub_cancel]
+    constructor
+    · rw [lt_div_iff₀ hb']
+      linarith
+    · rw [div_le_iff₀ hb']
+      push_cast
+      rw [add_mul, one_mul]
+      linarith
 
 end Rime.Ptx

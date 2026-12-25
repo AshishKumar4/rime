@@ -115,7 +115,7 @@ pub const fn div_ceil_u64(a: u64, b: u64) -> u64 {
         return 0;
     }
     let q = a / b;
-    if a % b == 0 { q } else { q + 1 }
+    if a.is_multiple_of(b) { q } else { q + 1 }
 }
 
 /// The fewest stages with which nothing but an engine holds a ring of `step`s up: `Pipeline.lean`'s `Step.stages`,
