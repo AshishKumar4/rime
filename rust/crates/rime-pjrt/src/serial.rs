@@ -471,7 +471,7 @@ variants!(AccessKind { 0 => Read, 1 => Write { reads, all } });
 fields!(Plan { waits, offsets, bytes, bound });
 fields!(Bound { tensors, bytes });
 
-fields!(Program { name, values, functions, main, bodies, replicas, partitions, origins });
+fields!(Program { name, values, functions, main, bodies, replicas, partitions, origins, links });
 fields!(Shape { element, dims });
 fields!(Function { name, body, params, results, spaces });
 fields!(Param { alias, donor, sharding, space });

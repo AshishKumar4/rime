@@ -64,7 +64,7 @@ pub(crate) fn partition(
     }
     let moved = one_order(&mut program);
     let mut grid = grid(&program)?;
-    let speeds = Speeds::of(device);
+    let speeds = Speeds::of(device, &program.links);
     let open = Open { inputs: &|nth| options.inputs.has(nth), outputs: &|nth| options.outputs.has(nth) };
     let layout = loop {
         let mut layout = Layout::new(&program, &grid, &open)?;

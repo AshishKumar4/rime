@@ -153,20 +153,23 @@ pub(super) enum Again {
 pub(crate) const SOME: f64 = 16.0;
 
 /// The devices' speeds, in bytes and in products per second, and the seconds it takes to start an exchange.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Speeds {
     pub(crate) memory: f64,
     pub(crate) products: f64,
     /// The operations each second of the device's own cores, a multiply and add as one.
     pub(crate) cores: f64,
+    /// The bytes a second that each way of a link between two devices carries, as rime-facts has it of their kind.
     pub(crate) link: f64,
+    /// That of the links along each axis that the program says it of, as its caller measured them.
+    pub(crate) links: Vec<(Axis, f64)>,
     pub(crate) start: f64,
 }
 
 impl Speeds {
     /// Those of `device`, or where a program is only run by its definition, those of a B200, so that it is split the same.
-    /// So are speeds of `device` that are not known.
-    pub(crate) fn of(device: Option<&DeviceTarget>) -> Self {
+    /// So are speeds of `device` that are not known. Its links along axes are as `links` say, where they say.
+    pub(crate) fn of(device: Option<&DeviceTarget>, links: &[(Axis, f64)]) -> Self {
         let sm = device.and_then(|device| device.to_target_sm()).unwrap_or(TargetSm::Sm100a);
         let facts = [sm, TargetSm::Sm100a].map(|sm| target_for_sm(sm).ok());
         // What is known of neither costs nothing.
@@ -177,30 +180,37 @@ impl Speeds {
             let peaks = target.dense_peaks.values().filter_map(|peaks| peaks.get("bf16").copied());
             peaks.reduce(f64::max)
         };
-        // One way, which is half of what NVIDIA says of both together: 600 GB/s of NVLink for an A100, 900 for an H100 and
-        // 1.8 TB/s for a B200 or B300, and PCI Express for those that have none, of generation 5 or 4 with 16 lanes.
-        let link = match sm {
-            TargetSm::Sm80 => 300e9,
-            TargetSm::Sm90 | TargetSm::Sm90a => 450e9,
-            TargetSm::Sm100 | TargetSm::Sm100a | TargetSm::Sm103 | TargetSm::Sm103a => 900e9,
-            TargetSm::Sm120 | TargetSm::Sm120a | TargetSm::Sm121 | TargetSm::Sm121a => 64e9,
-            _ => 32e9,
-        };
         // A peak counts a product and a sum as two. NCCL expects 7 to 14 microseconds before a ring or a tree sends
         // anything (`baseLatencies` in its `src/tuning/cost_model.cc`).
         let cores = |target: &TargetSpec| {
             let per_clock = target.architecture().rates.vector_per_clock?;
             Some(per_clock * f64::from(target.multiprocessors?.get()) * target.clock_hz? / 2.0)
         };
-        let memory = known(&|target| target.memory_bandwidth);
-        Self { memory, products: known(&peak) / 2.0, cores: known(&cores), link, start: 1e-5 }
+        let (memory, link) = (known(&|target| target.memory_bandwidth), known(&TargetSpec::peer_link_rate));
+        Self { memory, products: known(&peak) / 2.0, cores: known(&cores), link, links: links.to_vec(), start: 1e-5 }
+    }
+
+    /// The bytes a second that each way of an exchange among devices along the axes `along` of `grid` carries: the
+    /// slowest of the links along any of them.
+    pub(crate) fn link_along(&self, grid: &Grid, along: &[usize]) -> f64 {
+        let own = |axis: &usize| {
+            let said = self.links.iter().filter(|(over, _)| grid.axes[*axis].is_in(*over)).map(|(_, speed)| *speed);
+            said.reduce(f64::min).unwrap_or(self.link)
+        };
+        along.iter().map(own).fold(f64::INFINITY, f64::min)
+    }
+
+    /// The bytes a second of the slowest link that an exchange may go over, where nothing says which: of those the
+    /// program says, which its caller measured, or else the devices' own.
+    pub(crate) fn slowest(&self) -> f64 {
+        self.links.iter().map(|(_, speed)| *speed).reduce(f64::min).unwrap_or(self.link)
     }
 }
 
-/// The bytes that `device` sends in the time it takes to start an exchange.
-pub(crate) fn sent_at_start(device: Option<&DeviceTarget>) -> u64 {
-    let speeds = Speeds::of(device);
-    (speeds.link * speeds.start) as u64
+/// The bytes that `device` sends in the time it takes to start an exchange, over the slowest of `links`.
+pub(crate) fn sent_at_start(device: Option<&DeviceTarget>, links: &[(Axis, f64)]) -> u64 {
+    let speeds = Speeds::of(device, links);
+    (speeds.slowest() * speeds.start) as u64
 }
 
 /// What is said of a program's arguments and results: whether those of which nothing is may be split.
@@ -825,7 +835,7 @@ impl Costs<'_> {
         let among = |some: &[usize], others: &[usize], both: bool| -> Vec<usize> {
             some.iter().copied().filter(|axis| others.contains(axis) == both).collect()
         };
-        let Speeds { link, start, memory, .. } = *self.speeds;
+        let Speeds { start, memory, .. } = *self.speeds;
         // Taking a part of what is there costs nothing, and first.
         let known = [&gone[..], folded].concat();
         let mut held = bytes / count(from.dims.concat()) / count(among(&new, &known, false));
@@ -833,7 +843,7 @@ impl Costs<'_> {
         let mut send = |axes: Vec<usize>, share: fn(f64) -> f64, held: f64| {
             let devices = self.grid.count(&axes) as f64;
             if devices > 1.0 {
-                seconds += start + held * share(devices) / link;
+                seconds += start + held * share(devices) / self.speeds.link_along(self.grid, &axes);
             }
             devices
         };
