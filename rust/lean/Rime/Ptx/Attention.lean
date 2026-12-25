@@ -3039,12 +3039,12 @@ private theorem qsa_tc_doc_bytes_spec
     | none => simp only [bind_ok, WP.spec_ok]
     | some m =>
       have hmv := attn_u32_checked_mul_some hm
-      simp only [lift, bind_ok]
+      simp only [bind_ok]
       cases ha : U32.checked_add block_q m with
       | none => simp only [WP.spec_ok]
       | some i =>
         have hiv := attn_u32_checked_add_some ha
-        simp only [lift, bind_ok]
+        simp only []
         cases hb : U32.checked_mul i 4#u32 with
         | none => simp only [WP.spec_ok]
         | some i1 =>
@@ -3100,117 +3100,117 @@ private theorem qsa_tc_smem_bytes_spec
       | some i2s =>
         have hi2s := attn_u32_checked_mul_some hok2s.symm
         dsimp only
-          step as ⟨r1, hr1⟩
-          cases r1 with
-          | Err _ => simp only [WP.spec_ok]
-          | Ok v2 =>
-            dsimp only
-            have hv_kv : v2.val = alignedTileBytesNat req.dtype (block_kv.val * req.head_dim.val * 2 * stages.val) := by
-              rw [hr1, hi2s, hi2, hi1]
-            cases is_bwd
+        step as ⟨r1, hr1⟩
+        cases r1 with
+        | Err _ => simp only [WP.spec_ok]
+        | Ok v2 =>
+          dsimp only
+          have hv_kv : v2.val = alignedTileBytesNat req.dtype (block_kv.val * req.head_dim.val * 2 * stages.val) := by
+            rw [hr1, hi2s, hi2, hi1]
+          cases is_bwd
+          · rw [ite_eq_right Bool.false_ne_true]
+            cases is_blackwell_dc
             · rw [ite_eq_right Bool.false_ne_true]
-              cases is_blackwell_dc
-              · rw [ite_eq_right Bool.false_ne_true]
-                have hnbw : family ≠ .BlackwellTcgen05Tmem := fun h => by
-                  have := hbw_iff.mpr h; cases this
-                simp only [lift, bind_ok]
-                cases ha1 : U32.checked_add 1024#u32 v with
+              have hnbw : family ≠ .BlackwellTcgen05Tmem := fun h => by
+                have := hbw_iff.mpr h; cases this
+              simp only [lift, bind_ok]
+              cases ha1 : U32.checked_add 1024#u32 v with
+              | none => simp only [WP.spec_ok]
+              | some v3 =>
+                have hv3 := attn_u32_checked_add_some ha1; rw [h1024] at hv3; dsimp only
+                cases ha2 : U32.checked_add v3 v1 with
                 | none => simp only [WP.spec_ok]
-                | some v3 =>
-                  have hv3 := attn_u32_checked_add_some ha1; rw [h1024] at hv3; dsimp only
-                  cases ha2 : U32.checked_add v3 v1 with
+                | some v4 =>
+                  have hv4 := attn_u32_checked_add_some ha2; dsimp only
+                  cases ha3 : U32.checked_add v4 v2 with
                   | none => simp only [WP.spec_ok]
-                  | some v4 =>
-                    have hv4 := attn_u32_checked_add_some ha2; dsimp only
-                    cases ha3 : U32.checked_add v4 v2 with
-                    | none => simp only [WP.spec_ok]
-                    | some v5 =>
-                      have hv5 := attn_u32_checked_add_some ha3; dsimp only
-                      simp only [WP.spec_ok]
-                      cases ha4 : U32.checked_add v5 0#u32 with
-                      | none => trivial
-                      | some v6 =>
-                        have hv6 := attn_u32_checked_add_some ha4
-                        have h0 : (0#u32 : U32).val = 0 := rfl
-                        unfold qsaTcSmemBytes; simp only [Bool.false_eq_true, ↓reduceIte]; omega
-              · rw [ite_eq_left rfl]
-                have hbw : family = .BlackwellTcgen05Tmem := hbw_iff.mp rfl
-                have hp_fit : block_q.val * block_kv.val ≤ U32.max := by rw [U32.max_eq]; nlinarith
-                step as ⟨i3, hi3⟩
-                step as ⟨r2, hr2⟩
-                cases r2 with
-                | Err _ => simp only [WP.spec_ok]
-                | Ok v3 =>
-                  have hv_p : v3.val = alignedTileBytesNat req.dtype (block_q.val * block_kv.val) := by
-                    rw [hr2, hi3]
-                  simp only [lift, bind_ok]
-                  cases ha1 : U32.checked_add 1024#u32 v with
-                  | none => simp only [WP.spec_ok]
-                  | some v4 =>
-                    have hv4 := attn_u32_checked_add_some ha1; rw [h1024] at hv4; dsimp only
-                    cases ha2 : U32.checked_add v4 v1 with
-                    | none => simp only [WP.spec_ok]
-                    | some v5 =>
-                      have hv5 := attn_u32_checked_add_some ha2; dsimp only
-                      cases ha3 : U32.checked_add v5 v2 with
-                      | none => simp only [WP.spec_ok]
-                      | some v6 =>
-                        have hv6 := attn_u32_checked_add_some ha3; dsimp only
-                        simp only [WP.spec_ok]
-                        cases ha4 : U32.checked_add v6 v3 with
-                        | none => trivial
-                        | some v7 =>
-                          have hv7 := attn_u32_checked_add_some ha4
-                          unfold qsaTcSmemBytes; simp only [Bool.false_eq_true, ↓reduceIte, hbw]; omega
+                  | some v5 =>
+                    have hv5 := attn_u32_checked_add_some ha3; dsimp only
+                    simp only [WP.spec_ok]
+                    cases ha4 : U32.checked_add v5 0#u32 with
+                    | none => trivial
+                    | some v6 =>
+                      have hv6 := attn_u32_checked_add_some ha4
+                      have h0 : (0#u32 : U32).val = 0 := rfl
+                      unfold qsaTcSmemBytes; simp only [Bool.false_eq_true, ↓reduceIte]; omega
             · rw [ite_eq_left rfl]
+              have hbw : family = .BlackwellTcgen05Tmem := hbw_iff.mp rfl
               have hp_fit : block_q.val * block_kv.val ≤ U32.max := by rw [U32.max_eq]; nlinarith
               step as ⟨i3, hi3⟩
-              have hp2_fit : i3.val * 2 ≤ U32.max := by rw [hi3, U32.max_eq]; nlinarith
-              step as ⟨i4, hi4⟩
               step as ⟨r2, hr2⟩
               cases r2 with
               | Err _ => simp only [WP.spec_ok]
               | Ok v3 =>
-                have hv_pds : v3.val = alignedTileBytesNat req.dtype (block_q.val * block_kv.val * 2) := by
-                  rw [hr2, hi4, hi3]
-                have hm_fit : block_q.val * 8 ≤ U32.max := by rw [U32.max_eq]; omega
-                step as ⟨i5, hi5⟩
-                apply WP.spec_bind (checked_align_up_spec i5 1024#u32)
-                intro o1 ho1
-                cases o1 with
+                have hv_p : v3.val = alignedTileBytesNat req.dtype (block_q.val * block_kv.val) := by
+                  rw [hr2, hi3]
+                simp only [lift, bind_ok]
+                cases ha1 : U32.checked_add 1024#u32 v with
                 | none => simp only [WP.spec_ok]
                 | some v4 =>
-                  obtain ⟨_, _, hm1, hm2, hm3⟩ := ho1
-                  rw [h1024] at hm2 hm3
-                  have hv_meta : v4.val = alignUp1024 (block_q.val * 8) := by
-                    rw [← hi5]; exact alignUp1024_eq_of_bounds hm1 hm2 hm3
-                  simp only [lift, bind_ok]
-                  cases ha2 : U32.checked_add 1024#u32 v with
+                  have hv4 := attn_u32_checked_add_some ha1; rw [h1024] at hv4; dsimp only
+                  cases ha2 : U32.checked_add v4 v1 with
                   | none => simp only [WP.spec_ok]
                   | some v5 =>
-                    have hv5 := attn_u32_checked_add_some ha2; rw [h1024] at hv5; dsimp only
-                    cases ha3 : U32.checked_add v5 v1 with
+                    have hv5 := attn_u32_checked_add_some ha2; dsimp only
+                    cases ha3 : U32.checked_add v5 v2 with
                     | none => simp only [WP.spec_ok]
                     | some v6 =>
                       have hv6 := attn_u32_checked_add_some ha3; dsimp only
-                      cases ha4 : U32.checked_add v6 v1 with
-                      | none => simp only [WP.spec_ok]
+                      simp only [WP.spec_ok]
+                      cases ha4 : U32.checked_add v6 v3 with
+                      | none => trivial
                       | some v7 =>
-                        have hv7 := attn_u32_checked_add_some ha4; dsimp only
-                        cases ha5 : U32.checked_add v7 v2 with
+                        have hv7 := attn_u32_checked_add_some ha4
+                        unfold qsaTcSmemBytes; simp only [Bool.false_eq_true, ↓reduceIte, hbw]; omega
+          · rw [ite_eq_left rfl]
+            have hp_fit : block_q.val * block_kv.val ≤ U32.max := by rw [U32.max_eq]; nlinarith
+            step as ⟨i3, hi3⟩
+            have hp2_fit : i3.val * 2 ≤ U32.max := by rw [hi3, U32.max_eq]; nlinarith
+            step as ⟨i4, hi4⟩
+            step as ⟨r2, hr2⟩
+            cases r2 with
+            | Err _ => simp only [WP.spec_ok]
+            | Ok v3 =>
+              have hv_pds : v3.val = alignedTileBytesNat req.dtype (block_q.val * block_kv.val * 2) := by
+                rw [hr2, hi4, hi3]
+              have hm_fit : block_q.val * 8 ≤ U32.max := by rw [U32.max_eq]; omega
+              step as ⟨i5, hi5⟩
+              apply WP.spec_bind (checked_align_up_spec i5 1024#u32)
+              intro o1 ho1
+              cases o1 with
+              | none => simp only [WP.spec_ok]
+              | some v4 =>
+                obtain ⟨_, _, hm1, hm2, hm3⟩ := ho1
+                rw [h1024] at hm2 hm3
+                have hv_meta : v4.val = alignUp1024 (block_q.val * 8) := by
+                  rw [← hi5]; exact alignUp1024_eq_of_bounds hm1 hm2 hm3
+                simp only [lift, bind_ok]
+                cases ha2 : U32.checked_add 1024#u32 v with
+                | none => simp only [WP.spec_ok]
+                | some v5 =>
+                  have hv5 := attn_u32_checked_add_some ha2; rw [h1024] at hv5; dsimp only
+                  cases ha3 : U32.checked_add v5 v1 with
+                  | none => simp only [WP.spec_ok]
+                  | some v6 =>
+                    have hv6 := attn_u32_checked_add_some ha3; dsimp only
+                    cases ha4 : U32.checked_add v6 v1 with
+                    | none => simp only [WP.spec_ok]
+                    | some v7 =>
+                      have hv7 := attn_u32_checked_add_some ha4; dsimp only
+                      cases ha5 : U32.checked_add v7 v2 with
+                      | none => simp only [WP.spec_ok]
+                      | some v8 =>
+                        have hv8 := attn_u32_checked_add_some ha5; dsimp only
+                        cases ha6 : U32.checked_add v8 v3 with
                         | none => simp only [WP.spec_ok]
-                        | some v8 =>
-                          have hv8 := attn_u32_checked_add_some ha5; dsimp only
-                          cases ha6 : U32.checked_add v8 v3 with
-                          | none => simp only [WP.spec_ok]
-                          | some v9 =>
-                            have hv9 := attn_u32_checked_add_some ha6; dsimp only
-                            simp only [WP.spec_ok]
-                            cases ha7 : U32.checked_add v9 v4 with
-                            | none => trivial
-                            | some v10 =>
-                              have hv10 := attn_u32_checked_add_some ha7
-                              unfold qsaTcSmemBytes; simp only [↓reduceIte]; omega
+                        | some v9 =>
+                          have hv9 := attn_u32_checked_add_some ha6; dsimp only
+                          simp only [WP.spec_ok]
+                          cases ha7 : U32.checked_add v9 v4 with
+                          | none => trivial
+                          | some v10 =>
+                            have hv10 := attn_u32_checked_add_some ha7
+                            unfold qsaTcSmemBytes; simp only [↓reduceIte]; omega
 
 @[step]
 private theorem qsa_requests_scalar_spec (req : codegen.attention.plan.AttentionPlanRequest) :
