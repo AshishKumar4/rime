@@ -820,10 +820,13 @@ impl Fuser<'_> {
 /// Of `loops`, of more than a block's steps on a device of `device` threads, the same with each fold that the threads of
 /// a warp share taken by a thread alone, where those are a block's steps or fewer and no fold is of more turns than a
 /// launch is worth: the launch that they save as a phase of their neighbours' is worth more than the turns that the
-/// warp saves each step (`FOLD`).
+/// warp saves each step (`FOLD`). A fold that goes over steps after it stays shared: the warp's threads store those side
+/// by side, and a thread alone would one after another.
 fn alone(loops: &Loops, device: u64) -> Option<Loops> {
     let shared = |part: &Part| part.fold.as_ref().is_some_and(|fold| !fold.joined.is_empty());
-    let short = |part: &Part| part.fold.as_ref().is_none_or(|fold| fold.dims.iter().product::<u64>() <= FOLD);
+    let short = |part: &Part| {
+        part.fold.as_ref().is_none_or(|fold| fold.then.is_empty() && fold.dims.iter().product::<u64>() <= FOLD)
+    };
     if !loops.parts.iter().any(shared) || !loops.parts.iter().all(short) {
         return None;
     }
