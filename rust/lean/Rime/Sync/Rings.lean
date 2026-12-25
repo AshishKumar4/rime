@@ -26,7 +26,8 @@ And on `nvgpu-lean`'s mbarrier (`NV.PTX.MBarrier`, PTX ISA §9.7.15.16), whose `
 returns: the bit a consumer's `k`-th wait tests returns what a valid wait for the phase `k / S` its stage completes
 returns (`consumer_test_is_the_wait`), and the flipped bit a producer's tests what a valid wait for the phase `k / S - 1`
 returns, the release it overwrites or, on the first lap, the phase before a fresh barrier's first
-(`producer_test_is_the_wait`).
+(`producer_test_is_the_wait`). A phase there completes at the last of its arrivals and not before, none pending of
+its transactions (`arrive_before_the_last`, `arrive_the_last`).
 -/
 
 namespace Rime.Sync.Rings
@@ -122,5 +123,30 @@ theorem producer_test_is_the_wait (S k : ℕ) (hS : 0 < S) (b : NV.PTX.MBarrier)
   rw [hbit] at h
   rw [walk_eq S k hS]
   exact h
+
+/-- **On `nvgpu-lean`'s mbarrier a phase waits for all its arrivals**: fewer than the `pending` arrivals leave it in its
+phase, the rest still to come. -/
+theorem arrive_before_the_last (b : NV.PTX.MBarrier) (hobs : b.observed = true) {n : ℕ} (hn : n < b.pending) :
+    ∃ b' : NV.PTX.MBarrier, b.arrive n = .ok b' ∧ b'.phase = b.phase ∧ b'.pending = b.pending - n := by
+  refine ⟨_, NV.PTX.MBarrier.arrive_eq hobs hn.le, ?_⟩
+  unfold NV.PTX.MBarrier.settle
+  have hc : ¬ (({ b with pending := b.pending - n } : NV.PTX.MBarrier).pending = 0 ∧
+      ({ b with pending := b.pending - n } : NV.PTX.MBarrier).tx = 0) := fun h => by
+    have h1 := h.1
+    dsimp only at h1
+    omega
+  rw [if_neg hc]
+  exact ⟨rfl, rfl⟩
+
+/-- **And completes at the last of them**, no transaction pending: the barrier moves to its next phase, which no wait
+has yet observed. -/
+theorem arrive_the_last (b : NV.PTX.MBarrier) (hobs : b.observed = true) (htx : b.tx = 0) :
+    ∃ b' : NV.PTX.MBarrier, b.arrive b.pending = .ok b' ∧ b'.phase = b.phase + 1 ∧ b'.observed = false := by
+  refine ⟨_, NV.PTX.MBarrier.arrive_eq hobs le_rfl, ?_⟩
+  unfold NV.PTX.MBarrier.settle
+  have hc : ({ b with pending := b.pending - b.pending } : NV.PTX.MBarrier).pending = 0 ∧
+      ({ b with pending := b.pending - b.pending } : NV.PTX.MBarrier).tx = 0 := ⟨Nat.sub_self _, htx⟩
+  rw [if_pos hc]
+  exact ⟨rfl, rfl⟩
 
 end Rime.Sync.Rings
