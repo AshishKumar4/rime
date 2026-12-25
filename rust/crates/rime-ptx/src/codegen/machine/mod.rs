@@ -3776,9 +3776,12 @@ impl<'a> Machine<'a> {
     }
 
     /// What the loads of a warp may wait for, once they overwrite `spans`, each an address and a size.
-    fn load_needs(&mut self, (c, w): (usize, usize), spans: &[(u32, u32)]) -> Step<Knowledge> {
+    fn load_needs(&mut self, (c, w): (usize, usize), spans: &[(u32, u32)], targets: u64) -> Step<Knowledge> {
         let mut causes = Vec::new();
-        self.shared_causes(&mut causes, c, spans, true)?;
+        // A load the cluster's CTAs take together overwrites what each of them read there.
+        for target in (0..self.ctas.len()).filter(|t| targets >> t & 1 == 1) {
+            self.shared_causes(&mut causes, target, spans, true)?;
+        }
         let mut needed = std::mem::take(&mut self.ctas[c].warps[w].load_needs);
         self.learn((c, w), &mut needed, &causes);
         let warp = &mut self.ctas[c].warps[w];
@@ -3801,10 +3804,10 @@ impl<'a> Machine<'a> {
         pc: usize,
         index: usize,
         pieces: &[(u32, u32)],
-        bytes: u32,
+        (bytes, targets): (u32, u64),
     ) -> Step<()> {
         let (c, w, _) = place;
-        let needed = self.load_needs((c, w), pieces)?;
+        let needed = self.load_needs((c, w), pieces, targets)?;
         let at = pieces.iter().map(|(at, _)| *at).min().unwrap_or_default();
         let end = pieces.iter().map(|(at, bytes)| at + bytes).max().unwrap_or(at);
         let barrier = &self.barriers[index];
@@ -5698,7 +5701,7 @@ impl<'a> Machine<'a> {
             spans.push((at, 16));
         }
         // The lanes wait together, so each may wait for what any of them needs.
-        let needed = self.load_needs((c, w), &spans)?;
+        let needed = self.load_needs((c, w), &spans, 1 << c)?;
         if let Some(batch) = &mut self.ctas[c].warps[w].copy_batch {
             join(&mut batch.needed, &needed);
         }
@@ -5779,7 +5782,7 @@ impl<'a> Machine<'a> {
         for target in (0..self.ctas.len()).filter(|t| targets >> t & 1 == 1) {
             let index = self.visible_barrier(target, by, bar)?;
             if target == c {
-                self.note_load(place, pc, index, &pieces, shape.bytes())?;
+                self.note_load(place, pc, index, &pieces, (shape.bytes(), targets))?;
             }
             let access = self.phase_access(index);
             for &piece in &pieces {
