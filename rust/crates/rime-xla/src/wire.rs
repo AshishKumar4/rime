@@ -171,6 +171,17 @@ impl Dtype {
     }
 }
 
+fn slice_contains_prefix(minor_to_major: &[u32], end: usize, axis: u32) -> bool {
+    let mut j = 0usize;
+    while j < end {
+        if minor_to_major[j] == axis {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
 /// Validates that `minor_to_major` is a permutation of `0..rank`.
 pub fn is_valid_minor_to_major(rank: usize, minor_to_major: &[u32]) -> bool {
     if minor_to_major.len() != rank {
@@ -180,15 +191,8 @@ pub fn is_valid_minor_to_major(rank: usize, minor_to_major: &[u32]) -> bool {
     while i < minor_to_major.len() {
         let axis = minor_to_major[i];
         let idx = axis as usize;
-        if idx >= rank {
+        if idx >= rank || slice_contains_prefix(minor_to_major, i, axis) {
             return false;
-        }
-        let mut j = 0usize;
-        while j < i {
-            if minor_to_major[j] == axis {
-                return false;
-            }
-            j += 1;
         }
         i += 1;
     }
