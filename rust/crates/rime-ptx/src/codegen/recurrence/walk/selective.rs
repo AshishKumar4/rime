@@ -79,17 +79,9 @@ pub(super) fn smem_bytes(layout: &WalkLayout, states: u32, backward: bool, stage
 /// A decay's and the step's exponential, the hardware's (mamba_ssm's `exp2f` of a scaled argument).
 const EX2: &str = "ex2.approx.ftz.f32";
 const ONE: &str = "0f3f800000";
-const ZERO: &str = "0f00000000";
 
 fn names(prefix: &str, count: u32) -> Vec<String> {
     (0..count).map(|i| format!("{prefix}{i}")).collect()
-}
-
-/// A shuffle of `src` to the lane `offset` across into `dst`, through the transfers' words.
-fn emit_exchange(body: &mut Vec<String>, src: &str, dst: &str, offset: u32) {
-    body.push(format!("mov.b32 %b_shfl_in, {src};"));
-    body.push(format!("shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {offset}, 31, 0xffffffff;"));
-    body.push(format!("mov.b32 {dst}, %b_shfl_out;"));
 }
 
 /// One halving of a pair of values across lanes `offset` apart: a lane whose bit `offset` is set keeps the upper
@@ -141,12 +133,6 @@ impl WalkBody<'_> {
     /// A selective walk's per-state registers under `prefix`, its channel's (`cells`).
     fn state_names(&self, prefix: &str) -> Vec<String> {
         self.cells(prefix).concat()
-    }
-
-    /// `%r_smem`: the launch's shared memory.
-    fn emit_smem(&self, body: &mut Vec<String>) {
-        body.push(format!("mov.u64 %rd_el, {SMEM_SYMBOL};"));
-        body.push("cvt.u32.u64 %r_smem, %rd_el;".into());
     }
 
     /// The thread's channel's rates into `%f_A`, times `log2(e)` (its decays' `ex2` reads them so); where `skip`,
