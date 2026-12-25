@@ -164,6 +164,21 @@ pub(crate) enum Action {
     },
 }
 
+impl Action {
+    /// The slots it reads or writes the memory of, where it is an operation that arguments' addresses are given to.
+    pub(crate) fn slots(&self) -> Box<dyn Iterator<Item = usize> + '_> {
+        match self {
+            Self::Launch { args, rets, scratch, .. } => {
+                let operands = args.iter().chain(rets).map(|operand| operand.slot);
+                Box::new(operands.chain(scratch.iter().map(|view| view.slot)))
+            }
+            Self::Fill { slot, .. } => Box::new(std::iter::once(*slot)),
+            Self::Copy { from, to } => Box::new([*from, *to].into_iter()),
+            _ => Box::new(std::iter::empty()),
+        }
+    }
+}
+
 /// The tensors of a ragged all-to-all: see [`Step::ragged_all_to_all`].
 #[derive(Clone, Copy, Debug)]
 pub struct Ragged {
@@ -511,7 +526,8 @@ impl Step {
     /// The collectives of a step run one at a time, in the order they are added, whichever ranks they are
     /// among: NCCL can hang otherwise. Other operations run beside them where nothing makes them wait.
     ///
-    /// In a loop whose turns its data decides, the ranks must be of one machine: see [`RuntimeError::Loop`].
+    /// In a loop, a collective that NCCL calls the host for, as it does where it reaches another machine, has the loop
+    /// written out where its turns are counted, and turned by the host where its data decides them.
     pub fn collective(
         &mut self,
         among: &Communicator,

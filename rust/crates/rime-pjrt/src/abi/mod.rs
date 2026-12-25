@@ -318,6 +318,23 @@ struct Attached(*mut c_void, Destructor);
 // SAFETY: the caller that attaches it hands it over to whichever thread destroys the client.
 unsafe impl Send for Attached {}
 
+/// The caller's memory that a copy to the host writes once its event is over, which the caller keeps until then.
+struct Destination(*mut u8);
+
+// SAFETY: the caller hands the memory over until the copy's event is over, and nothing else writes it meanwhile.
+unsafe impl Send for Destination {}
+
+impl Destination {
+    /// Where its byte `offset` is.
+    ///
+    /// # Safety
+    /// The byte is inside the caller's memory.
+    unsafe fn at(&self, offset: isize) -> *mut u8 {
+        // SAFETY: the caller's promise.
+        unsafe { self.0.offset(offset) }
+    }
+}
+
 #[repr(C)]
 struct MemoryHandle {
     base: PJRT_Memory,
@@ -855,7 +872,7 @@ functions! {
     /// set or said not to be.
     fn device_memory_stats(args: PJRT_Device_MemoryStats_Args) {
         let device: &DeviceHandle = behind((*args).device)?;
-        let Some(Held { in_use, peak, limit, pool }) = device.client.backend().memory(device.id)? else {
+        let Some(Held { in_use, peak, limit, pool, reserved }) = device.client.backend().memory(device.id)? else {
             return Err(Error::unimplemented("statistics of the memory of this device"));
         };
         // Each field by itself, as the caller sets only the header and the device: no reference to the whole. What is
@@ -870,7 +887,8 @@ functions! {
         ((*args).pool_bytes, (*args).pool_bytes_is_set) = known(pool.map(|(now, _)| now))?;
         ((*args).peak_pool_bytes, (*args).peak_pool_bytes_is_set) = known(pool.map(|(_, most)| most))?;
         ((*args).num_allocs_is_set, (*args).largest_alloc_size_is_set) = (false, false);
-        ((*args).bytes_reserved_is_set, (*args).peak_bytes_reserved_is_set) = (false, false);
+        ((*args).bytes_reserved, (*args).bytes_reserved_is_set) = known(reserved)?;
+        (*args).peak_bytes_reserved_is_set = false;
         ((*args).bytes_reservable_limit_is_set, (*args).largest_free_block_bytes_is_set) = (false, false);
         (*args).peak_allocated_bytes_is_set = false;
     }
@@ -1277,14 +1295,16 @@ functions! {
         if (*args).dst_size < size {
             return Err(Error::invalid(format!("{} bytes do not hold a buffer of {size}", (*args).dst_size)));
         }
-        let mut bytes = crate::eval::zeroed(buffer.shape().bytes())?;
-        buffer.read(0, &mut bytes)?;
-        let into = (*args).dst.cast::<u8>();
-        strided((*element, dims), &strides, |at, there, count| {
-            // `extent` checked that all of it is inside the caller's memory.
-            ptr::copy_nonoverlapping(bytes[at..at + count].as_ptr(), into.offset(there), count);
-        })?;
-        (*args).event = give_event(Event::over(Ok(())));
+        let mut runs = Vec::new();
+        strided((*element, dims), &strides, |at, there, count| runs.push((at, there, count)))?;
+        let into = Destination((*args).dst.cast::<u8>());
+        let copied = buffer.read_then(0, buffer.shape().bytes(), Box::new(move |bytes: &[u8]| {
+            for (at, there, count) in runs {
+                // `extent` checked that all of it is inside the caller's memory, which it keeps until the event is over.
+                ptr::copy_nonoverlapping(bytes[at..at + count].as_ptr(), into.at(there), count);
+            }
+        }))?;
+        (*args).event = give_event(copied);
     }
 
     fn buffer_copy_raw(args: PJRT_Buffer_CopyRawToHost_Args) {
@@ -1295,13 +1315,15 @@ functions! {
         if buffer.shape().bytes() < size {
             return Err(Error::invalid(format!("{size} bytes of a buffer of {}", buffer.shape().bytes())));
         }
-        let mut bytes = crate::eval::zeroed(size)?;
-        buffer.read(offset, &mut bytes)?;
         if size > 0 {
             present((*args).dst)?;
-            ptr::copy_nonoverlapping(bytes.as_ptr(), (*args).dst.cast(), size);
         }
-        (*args).event = give_event(Event::over(Ok(())));
+        let into = Destination((*args).dst.cast::<u8>());
+        let copied = buffer.read_then(offset, size, Box::new(move |bytes: &[u8]| {
+            // The caller's memory holds `size` bytes, which it keeps until the event is over.
+            ptr::copy_nonoverlapping(bytes.as_ptr(), into.at(0), bytes.len());
+        }))?;
+        (*args).event = give_event(copied);
     }
 
     fn buffer_on_host(args: PJRT_Buffer_IsOnCpu_Args) {

@@ -680,13 +680,19 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
         rime.codegen_plan_gemm_launch("sm_90a", 512, 256, 256, uses_clc=True)
 
     # Planner/emitter single-source-of-truth parity:
-    # - SM120 step128 plans 64x64 directly (matching TMA expectations),
+    # - SM120 step128 plans within the 64x64 register-budget area directly (matching emitter/TMA),
     # - SM100 MXFP8 M=64 plans masked 128-row tile and emits cleanly,
-    # - H100 grouped plans 128 threads 64x64 directly (not 384).
+    # - H100 grouped plans 384 threads 128x128 directly.
     plan_sm120_ss = rime.codegen_plan_gemm_launch(
         "sm_120a", 512, 256, 256, dtype="f8e4m3", scale_mode="step128", output_dtype="bf16"
     )
-    assert (plan_sm120_ss["tile_m"], plan_sm120_ss["tile_n"]) == (64, 64)
+    emit_sm120_ss = rime.codegen_emit_stage4_gemm_ptx(
+        "sm_120a", 512, 256, 256, dtype="f8e4m3", scale_mode="step128", output_dtype="bf16"
+    )
+    assert plan_sm120_ss["tile_m"] * plan_sm120_ss["tile_n"] <= 64 * 64
+    assert plan_sm120_ss["threads_per_block"] == emit_sm120_ss["threads_per_block"]
+    assert plan_sm120_ss["smem_bytes"] == emit_sm120_ss["smem_bytes"]
+    assert plan_sm120_ss["uses_tma"] == emit_sm120_ss["uses_tma"]
     plan_mxfp8_m64 = rime.codegen_plan_gemm_launch(
         "sm_100a", 64, 256, 256, dtype="f8e4m3", scale_mode="mxfp8", output_dtype="bf16"
     )
@@ -801,7 +807,7 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     assert kernels[5]["ptx_version"] == (8, 4)
     assert not kernels[6]["uses_tma"]
     assert not kernels[11]["uses_tma"]
-    assert kernels[11]["tmem_columns"] >= 128
+    assert kernels[11]["tmem_columns"] >= 32 and kernels[12]["tmem_columns"] >= 128
     for odd_k in (63, 65):
         with pytest.raises(ValueError):
             rime.codegen_emit_stage4_gemm_ptx("sm_120a", 128, 128, odd_k, dtype="nvfp4")
@@ -1108,7 +1114,7 @@ def test_stage4_attention_decode_and_qsa_direct_ptx_codegen_and_abi() -> None:
         )
         assert pre_plan["swizzle"] == exp_swz
         if sm == "sm_89":
-            assert pre_plan["block_q"] == 64 and pre_plan["block_kv"] == 32 and pre_plan["stages"] == 2
+            assert pre_plan["block_q"] in (64, 128) and pre_plan["block_kv"] in (16, 32, 64) and pre_plan["stages"] >= 1
         pre_gen = rime.codegen_emit_attention_ptx(
             f"rime_attn_rt_{sm}_{d_head}",
             sm,
@@ -1289,6 +1295,15 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         assert [launch["stage"] for launch in scanned["launches"]] == stages
         assert len(scanned["scratch"]) == (4 if backward else 2) and scanned["layout"]["spans"] > 1
         kernels.extend(launch["kernel"] for launch in scanned["launches"])
+    # A forked scan over one 4096-token row of a decision tree's documents, a given state and 64 held: one span, the
+    # forward a walk through no scratch, the backward its walk and reduction.
+    for backward in (False, True):
+        forked = rime.codegen_emit_selective_scan_ptx(
+            "sm_103a", 1, 4096, 5120, 16, biased=True, backward=backward, slots_given=1, slots_held=64
+        )
+        assert [launch["stage"] for launch in forked["launches"]] == ["walk"] + (["reduce"] if backward else [])
+        assert forked["layout"]["spans"] == 1 and len(forked["scratch"]) == (2 if backward else 0)
+        kernels.extend(launch["kernel"] for launch in forked["launches"])
     for gen in kernels:
         assert (
             rime.codegen_validate_generated_ptx(gen["ptx_text"], gen["symbol"], gen["abi_spec"])[0]

@@ -69,6 +69,69 @@ impl CollapsedHookOut {
             Self::RowSums(_) => "rowsums",
         }
     }
+
+    /// Reconstructs `CollapsedHookOut` descriptors from wire tags (`0=Row, 1=Parted, 2=RowSums`),
+    /// validating 1-to-1 coverage and uniform dtype across each parted/rowsums group.
+    pub fn from_tags(
+        tags: &[u8],
+        program: &Program,
+        streams: u32,
+    ) -> Result<Vec<Self>, String> {
+        if tags.is_empty() || streams == 0 {
+            return Err("hook_outs must be non-empty with streams > 0".into());
+        }
+        let mut outs = Vec::with_capacity(tags.len());
+        let mut offset = 0usize;
+        let s_usize = streams as usize;
+        for &tag in tags {
+            let count = match tag {
+                0 => 1,
+                1 | 2 => s_usize,
+                other => return Err(format!("unknown CollapsedHookOut tag {other}")),
+            };
+            let Some(slice) = program.outputs().get(offset..offset + count) else {
+                return Err("hook_outs exceeds program outputs".into());
+            };
+            let dt = slice[0].dtype;
+            if slice.iter().any(|o| o.dtype != dt) {
+                return Err("parted/rowsums hook outputs must share one dtype".into());
+            }
+            outs.push(match tag {
+                0 => Self::Row(dt),
+                1 => Self::Parted(dt),
+                2 => Self::RowSums(dt),
+                _ => unreachable!(),
+            });
+            offset += count;
+        }
+        if offset != program.outputs().len() {
+            return Err("hook_outs does not cover all program outputs".into());
+        }
+        Ok(outs)
+    }
+
+    /// Parses a comma-separated `"row,parted,rowsums"` list against `program` and `streams`.
+    pub fn parse_list(
+        spec_str: &str,
+        program: &Program,
+        streams: u32,
+    ) -> Result<Vec<Self>, String> {
+        let mut tags = Vec::new();
+        for raw in spec_str.split(',') {
+            let tok = raw.trim();
+            if tok.is_empty() {
+                return Err("empty entry in hook_outs".into());
+            }
+            let tag = match tok {
+                "row" => 0,
+                "parted" => 1,
+                "rowsums" => 2,
+                other => return Err(format!("unsupported hook_out {other:?}")),
+            };
+            tags.push(tag);
+        }
+        Self::from_tags(&tags, program, streams)
+    }
 }
 
 /// Optional `formed` stream prologue and `cotangent` consumer hook attached to `MhcCollapsedNormSpec`.
@@ -187,7 +250,7 @@ pub(crate) fn declare_sides(
 }
 
 /// Declares a `formed` prologue's side operands when no prior argument pins `cols` (`collapsed_fwd`
-/// without weight): locates the first side spanning columns (`EACH` or `Part`) as the column anchor,
+/// without weight): locates the first side spanning columns (`EACH`, `Part` or a whole `Parts`) as the column anchor,
 /// derives `cols` from it, and declares every side cleanly without self-referential constraints.
 pub(crate) fn declare_formed_sides_anchoring_cols(
     tables: &mut RowAbiTables<'_>,
@@ -201,11 +264,11 @@ pub(crate) fn declare_formed_sides_anchoring_cols(
         .enumerate()
         .find_map(|(i, s)| {
             // `Axis::Member` spans two dimensions along `row`, so for rank-1 column axes
-            // (`Block(1)` / `Part`) the column dimension sits at `s.index.rank() - 1`.
+            // (`Block(1)` / `Part` / `Parts`) the column dimension sits at `s.index.rank() - 1`.
             let col_dim = u8::try_from(s.index.rank().checked_sub(1)?).ok()?;
             match s.index.col {
                 Axis::Block(1) => Some((i, 1u16, col_dim)),
-                Axis::Part { count, .. } => Some((i, count, col_dim)),
+                Axis::Part { count, .. } | Axis::Parts(count) => Some((i, count, col_dim)),
                 _ => None,
             }
         })
@@ -1058,6 +1121,116 @@ mod tests {
                 assert!(
                     (got_read[r * cols + c] - exp).abs() <= 2e-2,
                     "member-anchored read[{r},{c}]: got {} exp {exp}",
+                    got_read[r * cols + c]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn formed_no_weight_parts_anchor_reads_each_entry_of_one_side_held_whole() {
+        // Weightless `formed` prologue reading entries 0 and 1 of one `[R, 2 * C]` side held whole (`Parts(2)`):
+        // the side anchors `cols` as its columns over 2, and each stream reads its own part of each row.
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let (rows, cols, streams) = (3usize, 16usize, 2usize);
+        let mut b = Builder::new(0);
+        let whole =
+            b.declare(Dtype::Bf16, Index { group: false, row: Axis::EACH, col: Axis::Parts(2) }).unwrap();
+        let (e0, e1) = (b.entry(whole, 0).unwrap(), b.entry(whole, 1).unwrap());
+        b.output(e1, Dtype::Bf16).unwrap();
+        b.output(e0, Dtype::Bf16).unwrap();
+        let formed = b.finish().unwrap();
+
+        let spec = MhcCollapsedNormSpec {
+            target_sm: TargetSm::Sm90a,
+            io_dtype: ReductionIoDType::Bf16,
+            streams: streams as u32,
+            has_weight: false,
+            weight_offset: false,
+            after_cast: false,
+            backward: false,
+            has_read_cotangent: false,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 32,
+            row_width_hint: cols as u32,
+        };
+        let fwd_k = emit_mhc_collapsed_norm_ptx_hooked(
+            spec,
+            CollapsedHooks { formed: Some(&formed), cotangent: None },
+            facts,
+        )
+        .unwrap();
+
+        let launch = |side_cols: u64| {
+            validate_stage4_launch_against_abi(
+                &fwd_k.formal_abi,
+                &[
+                    KernelParamBinding::DeviceArg(0),
+                    KernelParamBinding::DeviceArg(1),
+                    KernelParamBinding::DeviceRet(0),
+                    KernelParamBinding::DeviceRet(1),
+                    KernelParamBinding::DeviceRet(2),
+                    KernelParamBinding::ScalarU32(rows as u32),
+                    KernelParamBinding::ScalarU32(cols as u32),
+                    KernelParamBinding::ScalarF32Bits(1e-6f32.to_bits()),
+                ],
+                TargetSm::Sm90a,
+                &[
+                    buf2(BufferDType::F32, rows as u64, streams as u64),
+                    buf2(BufferDType::Bf16, rows as u64, side_cols),
+                ],
+                &[
+                    buf2(BufferDType::Bf16, rows as u64, cols as u64),
+                    buf2(BufferDType::Bf16, rows as u64, cols as u64),
+                    buf1(BufferDType::F32, rows as u64),
+                ],
+                [rows as u32, 1, 1],
+                fwd_k.formal_abi.required_block,
+                fwd_k.formal_abi.required_cluster,
+                fwd_k.smem_bytes,
+                Some(&[]),
+            )
+        };
+        // An odd side holds no two parts of its rows.
+        assert!(launch(2 * cols as u64 + 1).is_err());
+        launch(2 * cols as u64).unwrap();
+
+        let pre: Vec<f32> = (0..rows * streams).map(|i| 0.3 + 0.1 * (i as f32)).collect();
+        let side: Vec<f32> = (0..rows * 2 * cols)
+            .map(|i| round_bf16((((i * 13 + 3) % 31) as f32 - 15.0) * 0.0625))
+            .collect();
+        let res = run_ptx_grid(
+            &fwd_k.ptx_text,
+            [rows as u32, 1],
+            fwd_k.threads_per_block,
+            fwd_k.smem_bytes,
+            &[
+                ("p_pre", ParamVal::Buf(0)),
+                ("p_hook_a0", ParamVal::Buf(1)),
+                ("p_y", ParamVal::Buf(2)),
+                ("p_read", ParamVal::Buf(3)),
+                ("p_msq", ParamVal::Buf(4)),
+                ("p_rows", ParamVal::U32(rows as u32)),
+                ("p_cols", ParamVal::U32(cols as u32)),
+                ("p_eps", ParamVal::U32(1e-6f32.to_bits())),
+            ],
+            vec![
+                f32_bytes(&pre),
+                bf16_bytes(&side),
+                vec![0u8; rows * cols * 2],
+                vec![0u8; rows * cols * 2],
+                vec![0u8; rows * 4],
+            ],
+        );
+        let got_read = read_bf16s(&res.buffers[3]);
+        for r in 0..rows {
+            for c in 0..cols {
+                let (part0, part1) = (side[r * 2 * cols + c], side[r * 2 * cols + cols + c]);
+                let exp = round_bf16(pre[r * 2] * part1 + pre[r * 2 + 1] * part0);
+                assert!(
+                    (got_read[r * cols + c] - exp).abs() <= 2e-2,
+                    "parts-anchored read[{r},{c}]: got {} exp {exp}",
                     got_read[r * cols + c]
                 );
             }

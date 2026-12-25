@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use rime_canon::framing::{DigestWriter, to_hex};
-use rime_canon::graph::{CANON_VERSION, CanonArena, NodeId, NodeKind};
+use rime_canon::graph::{CANON_VERSION, CanonArena, CanonStats, NodeId, NodeKind};
 use rime_canon::keys::{
     AheadArtifactKey, AheadArtifactRecipe, ArtifactRecipe, ConfigKey, LocalExecKey,
     ProgramBindingKey, ProgramBindingRecipe, RungProgramKey, RungProgramRecipe, RungRecordKey,
@@ -94,21 +94,8 @@ impl CanonSession {
 
     /// Finalizes the canonical `O(V + E + B)` versioned digest rooted at `root`.
     /// Returns `(versioned_digest_str, stats_dict)`.
-    fn finalize<'py>(&self, py: Python<'py>, root: u32) -> PyResult<(String, Bound<'py, PyDict>)> {
-        let res = self.arena.finalize(NodeId(root)).map_err(val_err)?;
-        let stats = PyDict::new(py);
-        stats.set_item("version", res.version)?;
-        stats.set_item("nodes_visited", res.stats.nodes_visited)?;
-        stats.set_item("edges_visited", res.stats.edges_visited)?;
-        stats.set_item("acyclic_nodes", res.stats.acyclic_nodes)?;
-        stats.set_item("cyclic_nodes", res.stats.cyclic_nodes)?;
-        stats.set_item("encoded_bytes", res.stats.encoded_bytes)?;
-        stats.set_item("sort_comparisons", res.stats.sort_comparisons)?;
-        stats.set_item(
-            "unordered_cyclic_tie",
-            usize::from(res.stats.unordered_cyclic_tie),
-        )?;
-        Ok((res.to_versioned_string(), stats))
+fn finalize<'py>(&self, py: Python<'py>, root: u32) -> PyResult<(String, Bound<'py, PyDict>)> {
+        finalized(py, &self.arena, NodeId(root))
     }
 
     /// Finalizes the canonical `O(V + E + B)` digest rooted at `root` and binds it under `domain`,
@@ -142,20 +129,54 @@ impl CanonSession {
         for d in &batch.digests {
             out.push(PyBytes::new(py, d).unbind());
         }
-        let stats = PyDict::new(py);
-        stats.set_item("version", CANON_VERSION)?;
-        stats.set_item("nodes_visited", batch.stats.nodes_visited)?;
-        stats.set_item("edges_visited", batch.stats.edges_visited)?;
-        stats.set_item("acyclic_nodes", batch.stats.acyclic_nodes)?;
-        stats.set_item("cyclic_nodes", batch.stats.cyclic_nodes)?;
-        stats.set_item("encoded_bytes", batch.stats.encoded_bytes)?;
-        stats.set_item("sort_comparisons", batch.stats.sort_comparisons)?;
-        stats.set_item(
-            "unordered_cyclic_tie",
-            usize::from(batch.stats.unordered_cyclic_tie),
-        )?;
+        let stats = stats_dict(py, CANON_VERSION, &batch.stats)?;
         Ok((out, stats))
     }
+}
+
+/// The statistics of one canonicalization, as Python reads them.
+fn stats_dict<'py>(py: Python<'py>, version: u32, stats: &CanonStats) -> PyResult<Bound<'py, PyDict>> {
+    let held = PyDict::new(py);
+    held.set_item("version", version)?;
+    held.set_item("nodes_visited", stats.nodes_visited)?;
+    held.set_item("edges_visited", stats.edges_visited)?;
+    held.set_item("acyclic_nodes", stats.acyclic_nodes)?;
+    held.set_item("cyclic_nodes", stats.cyclic_nodes)?;
+    held.set_item("encoded_bytes", stats.encoded_bytes)?;
+    held.set_item("sort_comparisons", stats.sort_comparisons)?;
+    held.set_item("unordered_cyclic_tie", usize::from(stats.unordered_cyclic_tie))?;
+    Ok(held)
+}
+
+/// The versioned digest of the graph `arena` holds rooted at `root`, with its statistics.
+pub(crate) fn finalized<'py>(
+    py: Python<'py>,
+    arena: &CanonArena,
+    root: NodeId,
+) -> PyResult<(String, Bound<'py, PyDict>)> {
+    let res = arena.finalize(root).map_err(val_err)?;
+    Ok((res.to_versioned_string(), stats_dict(py, res.version, &res.stats)?))
+}
+
+/// The digest of an array by its `dtype`'s name, its shape and its C-order bytes.
+pub(crate) fn array_fingerprint(dtype_name: &str, shape: &[i64], raw_bytes: &[u8]) -> String {
+    let mut w = DigestWriter::new(b"dew.array.v1");
+    w.write_str(dtype_name);
+    w.write_u64(shape.len() as u64);
+    for &dim in shape {
+        w.write_i64(dim);
+    }
+    w.write_bytes(raw_bytes);
+    let (digest, _) = w.finalize();
+    to_hex(&digest)
+}
+
+/// The digest of `data` under `domain`.
+pub(crate) fn domain_bytes(domain: &str, data: &[u8]) -> String {
+    let mut w = DigestWriter::new(domain.as_bytes());
+    w.write_bytes(data);
+    let (digest, _) = w.finalize();
+    to_hex(&digest)
 }
 
 /// A plain Python value's canonical graph: one node a distinct object, so what is shared or cyclic
@@ -263,24 +284,13 @@ fn canonical_key(domain: &str, value: Bound<'_, PyAny>) -> PyResult<String> {
 /// Computes a length-delimited BLAKE3 digest over an array header (`dtype`, `shape`) + raw C-order bytes.
 #[pyfunction]
 fn blake3_array_fingerprint(dtype_name: &str, shape: Vec<i64>, raw_bytes: &[u8]) -> String {
-    let mut w = DigestWriter::new(b"dew.array.v1");
-    w.write_str(dtype_name);
-    w.write_u64(shape.len() as u64);
-    for dim in shape {
-        w.write_i64(dim);
-    }
-    w.write_bytes(raw_bytes);
-    let (digest, _) = w.finalize();
-    to_hex(&digest)
+    array_fingerprint(dtype_name, &shape, raw_bytes)
 }
 
 /// Computes a length-delimited BLAKE3 digest over raw bytes with an explicit domain tag.
 #[pyfunction]
 fn blake3_domain_bytes(domain: &str, data: &[u8]) -> String {
-    let mut w = DigestWriter::new(domain.as_bytes());
-    w.write_bytes(data);
-    let (digest, _) = w.finalize();
-    to_hex(&digest)
+    domain_bytes(domain, data)
 }
 
 /// Computes the raw BLAKE3 digest of a file on disk without spawning any subprocess.

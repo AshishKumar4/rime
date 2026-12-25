@@ -38,11 +38,6 @@ pub enum RuntimeError {
          same word: an all-reduce must be the last to write it, before the loop and in each turn"
     )]
     OwnWord,
-    #[error(
-        "NCCL runs a collective of a loop whose turns its data decides with {0}, which CUDA allows in no loop of a \
-         graph: NCCL makes one where it reaches another machine. A loop of a fixed number of turns is written out"
-    )]
-    Loop(&'static str),
     #[error(transparent)]
     Image(#[from] FfiError),
     #[error("kernel ABI: {0}")]
@@ -80,6 +75,8 @@ pub enum RuntimeError {
     },
     #[error("launch buffers: {0}")]
     Buffers(String),
+    #[error("{len} bytes from byte {at} are not all inside {bytes}")]
+    Outside { at: usize, len: usize, bytes: usize },
     #[error("a {target} kernel cannot run on a device of compute capability {}.{}", .device.0, .device.1)]
     Target {
         target: TargetSm,

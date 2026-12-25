@@ -16,13 +16,20 @@
 //! `dy` and `dfinal [B, C, N]`, and returns `dx`, `ddt` in `dt`'s dtype, each span's share of `dA [B, spans, C,
 //! N]`, `dB` and `dC` in their dtype, each span's share of `dD [B, spans, C]`, `dstate` and, biased, each span's
 //! share of `dbias [B, spans, C]`, all fp32 but the tokens' and the rows'.
+//!
+//! A forked selective scan (`slots_given` past zero, `slots_held`: `WalkSlots`) walks each row's documents in place
+//! in one span: its `state` the given states `[B, given, N, C]`, its forks table `[B, T, 2]` S32 after the starts,
+//! each token's table slot loaded and held slot stored; its forward returns its held states `[B, held, N, C]` in
+//! the entering states' place (where it holds any), which its backward reads after the given ones, and its
+//! backward the given states' gradient in `dstate`'s place and the held ones' last.
 
 #![forbid(unsafe_code)]
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::recurrence::walk::{
-    ChannelWalkSpec, WalkKind, derive_walk_layout, emit_channel_walk_with_facts, plan_channel_walk_with_facts,
+    ChannelWalkSpec, WalkKind, WalkSlots, derive_walk_layout, emit_channel_walk_with_facts,
+    plan_channel_walk_with_facts,
 };
 
 use crate::compile::CompiledKernel;
@@ -80,13 +87,14 @@ impl WalkPlan {
         out.push(io_dtype_to_u8(spec.gate_dtype));
         out.push(u8::from(spec.has_starts));
         out.push(u8::from(spec.uses_pdl));
-        // The kind: the diagonal's, or the selective scan's states, bias and rows' dtype.
+        // The kind: the diagonal's, or the selective scan's states, bias, rows' dtype and table (none, zero slots).
         let (selective, states, biased, rows_dtype) = match spec.kind {
             WalkKind::Diagonal => (false, 1, false, spec.io_dtype),
-            WalkKind::Selective { states, biased, rows_dtype } => (true, states, biased, rows_dtype),
+            WalkKind::Selective { states, biased, rows_dtype, .. } => (true, states, biased, rows_dtype),
         };
         out.extend([u8::from(selective), u8::from(biased), io_dtype_to_u8(rows_dtype)]);
-        let sizes = [spec.batch, spec.seq_len, spec.channels, spec.gate_group, spec.span_tokens, states];
+        let WalkSlots { given, held } = spec.slots().unwrap_or(WalkSlots { given: 0, held: 0 });
+        let sizes = [spec.batch, spec.seq_len, spec.channels, spec.gate_group, spec.span_tokens, states, given, held];
         for value in sizes.into_iter().chain([self.max_smem_bytes, self.sm_count]) {
             out.extend_from_slice(&value.to_le_bytes());
         }
@@ -106,11 +114,14 @@ impl WalkPlan {
         let (selective, biased, rows_dtype) = (cur.read_bool()?, cur.read_bool()?, io_dtype_from_u8(cur.read_u8()?)?);
         let (batch, seq_len, channels, gate_group) = (cur.read_u32()?, cur.read_u32()?, cur.read_u32()?, cur.read_u32()?);
         let (span_tokens, states) = (cur.read_u32()?, cur.read_u32()?);
+        let (given, held) = (cur.read_u32()?, cur.read_u32()?);
         let (max_smem_bytes, sm_count) = (cur.read_u32()?, cur.read_u32()?);
         if cur.remaining() != 0 {
             return Err(XlaError::Wire("trailing bytes after Stage4WalkPlan".into()));
         }
-        let kind = if selective { WalkKind::Selective { states, biased, rows_dtype } } else { WalkKind::Diagonal };
+        let slots = (given > 0 || held > 0).then_some(WalkSlots { given, held });
+        let kind =
+            if selective { WalkKind::Selective { states, biased, rows_dtype, slots } } else { WalkKind::Diagonal };
         let spec = ChannelWalkSpec {
             target_sm,
             kind,
@@ -134,7 +145,9 @@ impl WalkPlan {
 /// result's shape the launches' ABIs check (`finalize_stage4_plan_launches`).
 ///
 /// The diagonal recurrence's `g`'s width names the channels a log decay serves (`ChannelWalkSpec::gate_group`).
-/// A selective scan's `A [C, N]` names its states, its B its rows' dtype, its `biased` attribute its bias operand.
+/// A selective scan's `A [C, N]` names its states, its B its rows' dtype, its `biased` attribute its bias operand
+/// and its `slots_given` and `slots_held` its table (`WalkSlots`: forked where either is past zero), whose forks
+/// table follows the starts and whose backward reads the held states after the given ones.
 fn build_walk_plan(req: &RegionPlanRequest, target_sm: TargetSm) -> Result<Result<WalkPlan, String>, XlaError> {
     let name = req.composite_name.as_str();
     let selective = matches!(name, COMPOSITE_SELECTIVE_SCAN | COMPOSITE_SELECTIVE_SCAN_BWD);
@@ -143,12 +156,17 @@ fn build_walk_plan(req: &RegionPlanRequest, target_sm: TargetSm) -> Result<Resul
     let uses_pdl = attrs.take_bool("uses_pdl", false)?;
     let span_tokens = attrs.take_u32("span_tokens", 0)?;
     let biased = selective && attrs.take_bool("biased", false)?;
+    let (given, held) =
+        if selective { (attrs.take_u32("slots_given", 0)?, attrs.take_u32("slots_held", 0)?) } else { (0, 0) };
     if let Err(reason) = attrs.ensure_empty() {
         return Ok(Err(reason));
     }
-    // The operands before the starts: `x`, `g` and the entering state, a selective scan's rates, rows, skip and
-    // bias among them, and the backward's two cotangents after.
-    let fixed = if selective { 7 + usize::from(biased) } else { 3 } + if backward { 2 } else { 0 };
+    let slots = (given > 0 || held > 0).then_some(WalkSlots { given, held });
+    // The operands but the starts: `x`, `g` and the entering state, a selective scan's rates, rows, skip and
+    // bias among them, a forked one's forks table and its backward's held states, and the backward's two
+    // cotangents.
+    let forked = slots.map_or(0, |slots| 1 + usize::from(backward && slots.held > 0));
+    let fixed = if selective { 7 + usize::from(biased) + forked } else { 3 } + if backward { 2 } else { 0 };
     let has_starts = match req.operands.len() {
         n if n == fixed => false,
         n if n == fixed + 1 => true,
@@ -180,7 +198,7 @@ fn build_walk_plan(req: &RegionPlanRequest, target_sm: TargetSm) -> Result<Resul
         let Some(Ok(states)) = (rates.dims.len() == 2).then(|| positive_u32_dim(rates.dims[1], "states")) else {
             return Ok(Err(format!("{name}: A must be [C, N]")));
         };
-        WalkKind::Selective { states, biased, rows_dtype }
+        WalkKind::Selective { states, biased, rows_dtype, slots }
     } else {
         WalkKind::Diagonal
     };
@@ -378,7 +396,7 @@ mod tests {
                 results: vec![tokens(Dtype::Bf16, channels), tokens(Dtype::Bf16, channels), row],
                 ..forward.clone()
             };
-            planned_and_compiled(&forward, &backward, rows, 0);
+            planned_and_compiled(&forward, &backward, rows, [3, 3]);
             // Stating no span plans the one the layout derives, the same plan.
             let derived = RegionPlanRequest { attrs: Vec::new(), ..forward.clone() };
             assert_eq!(accepted(&derived), accepted(&forward));
@@ -391,7 +409,7 @@ mod tests {
             stated.results[2] = spread.clone();
             let mut stated_backward = RegionPlanRequest { attrs: at, ..backward.clone() };
             stated_backward.operands[2] = spread;
-            planned_and_compiled(&stated, &stated_backward, rows, 0);
+            planned_and_compiled(&stated, &stated_backward, rows, [3, 3]);
             let misread = RegionPlanRequest { operands: backward.operands.clone(), ..stated_backward };
             let unturned = vec![("span_tokens".into(), AttrValue::I64(i64::from(layout.tokens) + 1))];
             for declined in [misread, RegionPlanRequest { attrs: unturned, ..backward.clone() }] {
@@ -414,7 +432,12 @@ mod tests {
         let facts = device_facts(TargetSm::Sm103a, b300().smem_per_block_optin, b300().sm_count).unwrap();
         let spec = ChannelWalkSpec {
             target_sm: TargetSm::Sm103a,
-            kind: WalkKind::Selective { states: states as u32, biased: true, rows_dtype: ReductionIoDType::Bf16 },
+            kind: WalkKind::Selective {
+                states: states as u32,
+                biased: true,
+                rows_dtype: ReductionIoDType::Bf16,
+                slots: None,
+            },
             io_dtype: ReductionIoDType::Bf16,
             gate_dtype: ReductionIoDType::Bf16,
             gate_group: 1,
@@ -459,9 +482,74 @@ mod tests {
             results: vec![tokens.clone(), tokens, spanned, laid.clone(), laid, shares.clone(), cells, shares],
             ..forward.clone()
         };
-        planned_and_compiled(&forward, &backward, rows, 1);
+        planned_and_compiled(&forward, &backward, rows, [3, 4]);
         let unbiased = RegionPlanRequest { attrs: forward.attrs[..1].to_vec(), ..forward };
         assert!(matches!(plan_region(&unbiased).unwrap(), PlanOutcome::Declined(_)));
+    }
+
+    #[test]
+    fn a_forked_selective_scan_and_its_backward_plan_and_compile_in_one_span() {
+        // Mamba-1 2.8B's scan over two 2048-token rows of a decision tree's documents: a given state each and
+        // eight held (`slots_given`, `slots_held`), its forks table after the bias. Planned in one span a row, its
+        // plans round-tripped and compiled: the forward a walk leaving the held states, the backward reading them
+        // after the given ones and returning their gradient last, then its reduction. A call naming no table, or
+        // stating held slots its operands do not carry, is declined.
+        let (rows, length, channels, states, held) = (2u64, 2048u64, 5120u64, 16u64, 8u64);
+        let tokens = tensor(Dtype::Bf16, &[rows, length, channels]);
+        let laid = tensor(Dtype::Bf16, &[rows, length, states]);
+        let cells = tensor(Dtype::F32, &[rows, channels, states]);
+        let (given, kept) = (tensor(Dtype::F32, &[rows, 1, states, channels]), tensor(Dtype::F32, &[rows, held, states, channels]));
+        let (channel, shares) = (tensor(Dtype::F32, &[channels]), tensor(Dtype::F32, &[rows, 1, channels]));
+        let forks = tensor(Dtype::S32, &[rows, length, 2]);
+        let head = [
+            tokens.clone(),
+            tokens.clone(),
+            tensor(Dtype::F32, &[channels, states]),
+            laid.clone(),
+            laid.clone(),
+            channel.clone(),
+            given.clone(),
+        ];
+        let attrs = vec![
+            ("biased".into(), AttrValue::Bool(true)),
+            ("slots_given".into(), AttrValue::I64(1)),
+            ("slots_held".into(), AttrValue::I64(held as i64)),
+        ];
+        let forward = RegionPlanRequest {
+            composite_name: COMPOSITE_SELECTIVE_SCAN.into(),
+            composite_version: 1,
+            target: b300(),
+            operands: head.iter().cloned().chain([channel.clone(), forks.clone()]).collect(),
+            results: vec![tokens.clone(), cells.clone(), kept.clone()],
+            attrs,
+            has_inplace_accumulator: false,
+        };
+        let backward = RegionPlanRequest {
+            composite_name: COMPOSITE_SELECTIVE_SCAN_BWD.into(),
+            operands: head
+                .iter()
+                .cloned()
+                .chain([kept.clone(), channel, forks, tokens.clone(), cells])
+                .collect(),
+            results: vec![
+                tokens.clone(),
+                tokens,
+                tensor(Dtype::F32, &[rows, 1, channels, states]),
+                laid.clone(),
+                laid,
+                shares.clone(),
+                given,
+                shares,
+                kept,
+            ],
+            ..forward.clone()
+        };
+        planned_and_compiled(&forward, &backward, rows, [1, 2]);
+        let unforked = RegionPlanRequest { attrs: forward.attrs[..1].to_vec(), ..forward.clone() };
+        let unheld = RegionPlanRequest { attrs: backward.attrs[..2].to_vec(), ..backward.clone() };
+        for declined in [unforked, unheld] {
+            assert!(matches!(plan_region(&declined).unwrap(), PlanOutcome::Declined(_)), "{}", declined.composite_name);
+        }
     }
 
     fn accepted(req: &RegionPlanRequest) -> Vec<u8> {
@@ -471,10 +559,10 @@ mod tests {
         plan.backend_config
     }
 
-    /// Each of `forward` and `backward` planned, its plan round-tripped, and compiled to its launches through the
-    /// plan's scratch: the forward's a summary, a join and a walk; the backward's those and `reduced` reductions.
-    fn planned_and_compiled(forward: &RegionPlanRequest, backward: &RegionPlanRequest, rows: u64, reduced: usize) {
-        for (req, launches) in [(forward, 3), (backward, 3 + reduced)] {
+    /// Each of `forward` and `backward` planned, its plan round-tripped, and compiled to its `launches` through the
+    /// plan's scratch, which its first launch reads where it takes any.
+    fn planned_and_compiled(forward: &RegionPlanRequest, backward: &RegionPlanRequest, rows: u64, launches: [usize; 2]) {
+        for (req, launches) in [(forward, launches[0]), (backward, launches[1])] {
             let PlanOutcome::Accepted(plan) = plan_region(req).unwrap() else {
                 panic!("{} must be accepted", req.composite_name);
             };
@@ -495,9 +583,11 @@ mod tests {
             .unwrap();
             assert_eq!(compiled.scratch_buffers, plan.scratch_buffers);
             assert_eq!(compiled.launches.len(), launches, "{}", req.composite_name);
-            let summary = &compiled.launches[0];
-            assert_eq!(summary.grid_dims[0], rows as u32, "the rows lie along x");
-            assert!(summary.arg_bindings.contains(&KernelArgBinding::Scratch { index: 0, byte_offset: 0 }));
+            let first = &compiled.launches[0];
+            assert_eq!(first.grid_dims[0], rows as u32, "the rows lie along x");
+            if !plan.scratch_buffers.is_empty() {
+                assert!(first.arg_bindings.contains(&KernelArgBinding::Scratch { index: 0, byte_offset: 0 }));
+            }
         }
     }
 }

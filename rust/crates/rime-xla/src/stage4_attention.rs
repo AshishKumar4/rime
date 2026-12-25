@@ -521,6 +521,40 @@ fn build_attention_plan(
     let plan = match req.composite_name.as_str() {
         COMPOSITE_ATTENTION_DECODE_SPLIT_KV | COMPOSITE_ATTENTION_DECODE_DIRECT => {
             let is_direct = req.composite_name == COMPOSITE_ATTENTION_DECODE_DIRECT;
+            let mask = match parse_attention_mask_attr(&mut attrs, &req.composite_name)? {
+                Ok(m) => m,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            let (softcap, scale_log2e_bits, softcap_val_bits) =
+                parse_attention_scale_softcap_attrs(&mut attrs, &req.composite_name)?;
+            let page_size = attrs.take_u32("page_size", 0)?;
+            let kv_head_major_pages = attrs.take_bool("kv_head_major_pages", false)?;
+            if kv_head_major_pages && page_size == 0 {
+                return Ok(Err("kv_head_major_pages requires page_size > 0".into()));
+            }
+            let has_sinks = attrs.take_bool("has_sinks", false)?;
+            let requested_block_kv = attrs.take_u32("requested_block_kv", 0)?;
+            let requested_splits = if is_direct {
+                1
+            } else {
+                attrs.take_u32("requested_splits", 0)?
+            };
+            let explicit_seq_kv = if is_direct {
+                0
+            } else {
+                attrs.take_u32("seq_kv", 0)?
+            };
+            // The vector kernels read Q, K, V and kv_lens by place, and the forward the rest (`decodes_on_forward`): a call
+            // whose values are its keys' or that states spans, or any other surface, is declined before its operands are read.
+            if attrs.take_bool("spans", false)? {
+                return Ok(Err(format!("{}: the vector decode kernels take no spans", req.composite_name)));
+            }
+            if let Some(values) = attrs.take_str("values")?.filter(|values| *values != "value") {
+                return Ok(Err(format!("{}: the vector decode kernels read values of their own, not {values:?}", req.composite_name)));
+            }
+            if let Err(reason) = attrs.ensure_empty() {
+                return Ok(Err(reason));
+            }
             if req.operands.len() < 4 || (!results_optional && req.results.len() != 2) {
                 return Err(XlaError::InvalidContract {
                     composite: req.composite_name.clone(),
@@ -549,32 +583,6 @@ fn build_attention_plan(
                     req.operands[0].dtype
                 )));
             };
-            let mask = match parse_attention_mask_attr(&mut attrs, &req.composite_name)? {
-                Ok(m) => m,
-                Err(reason) => return Ok(Err(reason)),
-            };
-            let (softcap, scale_log2e_bits, softcap_val_bits) =
-                parse_attention_scale_softcap_attrs(&mut attrs, &req.composite_name)?;
-            let page_size = attrs.take_u32("page_size", 0)?;
-            let kv_head_major_pages = attrs.take_bool("kv_head_major_pages", false)?;
-            if kv_head_major_pages && page_size == 0 {
-                return Ok(Err("kv_head_major_pages requires page_size > 0".into()));
-            }
-            let has_sinks = attrs.take_bool("has_sinks", false)?;
-            let requested_block_kv = attrs.take_u32("requested_block_kv", 0)?;
-            let requested_splits = if is_direct {
-                1
-            } else {
-                attrs.take_u32("requested_splits", 0)?
-            };
-            let explicit_seq_kv = if is_direct {
-                0
-            } else {
-                attrs.take_u32("seq_kv", 0)?
-            };
-            if let Err(reason) = attrs.ensure_empty() {
-                return Ok(Err(reason));
-            }
 
             let seq_kv_raw = if explicit_seq_kv > 0 {
                 u64::from(explicit_seq_kv)
@@ -1342,6 +1350,36 @@ mod tests {
             kv_head_major_pages: false,
         };
         assert!(emit_flash_decode_split_kv_ptx_with_facts(bad_spec, b300_facts).is_err());
+    }
+
+    /// An fp32 decode, which the vector kernels take: as given it is planned; with spans or with values in its keys,
+    /// operands the vector kernels do not read by place, it is declined with the reason, not refused as malformed.
+    #[test]
+    fn a_vector_decode_declines_spans_and_values_in_its_keys() {
+        for (major, minor) in [(9, 0), (10, 0)] {
+            let request = |operands: Vec<TensorDesc>, surface: Vec<(String, AttrValue)>| RegionPlanRequest {
+                composite_name: COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
+                composite_version: 1,
+                target: target(major, minor, true, 232_448, 132),
+                operands,
+                results: vec![tensor(Dtype::F32, &[2, 4, 2, 64], false), tensor(Dtype::F32, &[2, 2, 4], false)],
+                attrs: [vec![("mask".into(), AttrValue::Str("causal".into())), ("scale".into(), AttrValue::F64(0.125))], surface].concat(),
+                has_inplace_accumulator: false,
+            };
+            let (q, kv, lens) = (tensor(Dtype::F32, &[2, 4, 2, 64], false), tensor(Dtype::F32, &[2, 64, 2, 64], false), tensor(Dtype::S32, &[2], false));
+            let given = request(vec![q.clone(), kv.clone(), kv.clone(), lens.clone()], Vec::new());
+            let accepted = plan_region(&given);
+            assert!(matches!(accepted, Ok(PlanOutcome::Accepted(_))), "sm_{major}{minor}: {accepted:?}");
+            let span = tensor(Dtype::S32, &[2, 4], false);
+            let spans = request(vec![q.clone(), kv.clone(), kv.clone(), span.clone(), span, lens.clone()], vec![("spans".into(), AttrValue::Bool(true))]);
+            let in_key = request(vec![q.clone(), kv.clone(), lens.clone()], vec![("values".into(), AttrValue::Str("key".into()))]);
+            for (what, call) in [("spans", spans), ("values in the keys", in_key)] {
+                match plan_region(&call) {
+                    Ok(PlanOutcome::Declined(reason)) => assert!(!reason.is_empty(), "sm_{major}{minor} {what}"),
+                    other => panic!("sm_{major}{minor} {what}: {other:?}"),
+                }
+            }
+        }
     }
 
     #[test]

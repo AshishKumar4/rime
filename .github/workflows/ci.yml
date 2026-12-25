@@ -340,7 +340,7 @@ jobs:
           print(wheels[0])
           PY
           )
-          uv pip install --python "$smoke_py" "$whl" pytest z3-solver
+          uv pip install --python "$smoke_py" "$whl" pytest z3-solver numpy
           "$smoke_py" -I - <<'PY'
           import ctypes
           import importlib.util
@@ -390,7 +390,7 @@ jobs:
           assert plan_no["admitted"] is False and plan_no["reason"], plan_no
           print("SMOKE_OK", rime.__version__, target.generation)
           PY
-          "$smoke_py" -m pytest -v tests/test_smt_audit.py tests/test_stage34_codegen.py tests/test_canonical_key.py tests/test_calibrator.py tests/test_algebra_boundary.py
+          "$smoke_py" -m pytest -v tests/test_smt_audit.py tests/test_stage34_codegen.py tests/test_canonical_key.py tests/test_stated_walk.py tests/test_calibrator.py tests/test_algebra_boundary.py
 
       - name: Upload release artifacts
         if: ${{ inputs.upload_artifacts && matrix.part != 'tests' }}
@@ -438,7 +438,7 @@ jobs:
     needs: passed
     if: ${{ !cancelled() && !contains(needs.passed.outputs.jobs, 'miri') && (!inputs.job || inputs.job == 'all' || inputs.job == 'miri') && ((github.ref == 'refs/heads/main' || inputs.upload_artifacts) || inputs.job == 'miri') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
