@@ -1440,6 +1440,38 @@ ptxas: &Path, version: Version) -> Report {
             }
         }
     }
+    // A pair of Blackwell CTAs over value heads whose halves no swizzle atom divides (72, 80 and 112 columns): each CTA's
+    // half of the values whole 32-byte atoms (`plan::pair_value_cols`).
+    for (sm, dv) in [(TargetSm::Sm100a, 72), (TargetSm::Sm100a, 80), (TargetSm::Sm103a, 112)] {
+        if !ptxas_supports_target(version, sm) {
+            continue;
+        }
+        let label = format!("attn_fwd_pair_dv{dv}_{}", sm.ptx_arch_name().unwrap_or("sm"));
+        let spec = AttentionCodegenSpec {
+            symbol: format!("rime_{label}"),
+            target_sm: sm,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16,
+            block_q: 256,
+            block_kv: 128,
+            head_dim: 64,
+            value_dim: dv,
+            stages: 2,
+            cluster_ctas: 2,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: true,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: SwizzleMode::B128,
+            surface: AttentionSurface::default(),
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+        check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+    }
     // Heads wider than 128 with `mma.sync` and on Hopper: column groups of warps (warpgroups) take each gradient's columns
     // in parts, four on `mma.sync`'s 32 rows, two on Hopper's 64, which walk the queries twice, `dV` and then `dK` with
     // `dQ`; heads 256 wide, and 192 over values of 128 (on Hopper in parts of 128 and 64 columns, whole atoms). Each also
