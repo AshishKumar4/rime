@@ -562,9 +562,14 @@ fn functions_are_as_near_as_their_numbers_allow() {
     let mut turns = points.clone();
     turns.extend((0..240).map(|nth| 1.37 * 2f32.powi(nth % 120 + 6) * if nth < 120 { 1.0 } else { -1.3 }));
     turns.extend([1e20, f32::MAX, f32::MIN]);
-    near_at(&turns, Unary::Sine, 1, f64::sin);
-    near_at(&turns, Unary::Cosine, 1, f64::cos);
-    near_at(&turns, Unary::Tan, 1, f64::tan);
+    // Either side of where 32 bits stop finding the quarters, and near whole numbers of them, where little is left.
+    turns.extend([105_615.0, -105_615.0, 105_616.0, 105_614.99, 8_388_607.5, 47_123.89]);
+    turns.extend([std::f32::consts::FRAC_PI_2, std::f32::consts::PI, 3.0 * std::f32::consts::FRAC_PI_2]);
+    turns.extend((1..300).map(|nth| (f64::from(nth * 223) * std::f64::consts::FRAC_PI_2) as f32));
+    // As near as CUDA's own sinf, cosf and tanf are.
+    near_at(&turns, Unary::Sine, 2, f64::sin);
+    near_at(&turns, Unary::Cosine, 2, f64::cos);
+    near_at(&turns, Unary::Tan, 4, f64::tan);
     let near = |op, by, want| near_at(&points, op, by, want);
     near(Unary::Exp, 3, f64::exp);
     near(Unary::Exp2, 3, f64::exp2);
