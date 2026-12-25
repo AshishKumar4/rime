@@ -168,14 +168,18 @@ const WALK_SCALARS: u32 = 40;
 /// The warps of a walk's widest program, which a grouped backward's whole groups fill (`grouped::grouping`).
 const WALK_WARPS: u32 = 4;
 
+/// A thread's share of the register file at three eighths of the multiprocessor's resident threads, the residency
+/// a walk's loads want in flight.
+fn resident_share(facts: NvidiaTargetFacts) -> u32 {
+    facts.block_registers / (facts.resident_threads * 3 / 8).max(1)
+}
+
 /// A walk's turn on `facts` at `threads` a program and `vec` channels a thread, each token loading `loads` values a
 /// channel: the most tokens, a power of two, whose loads a thread's share of the register file holds beside its
-/// scalars, that share the one at three eighths of the multiprocessor's resident threads (the residency a walk's
-/// loads want in flight), at most its program's.
-fn walk_turn(facts: NvidiaTargetFacts, threads: u32, vec: u32, loads: u32) -> u32 {
-    let resident = facts.block_registers / (facts.resident_threads * 3 / 8).max(1);
-    let budget = resident.min(facts.block_registers / threads);
-    let room = budget.saturating_sub(WALK_SCALARS) / (loads * vec);
+/// `scalars`, that share the resident one (`resident_share`), at most its program's.
+fn walk_turn(facts: NvidiaTargetFacts, threads: u32, vec: u32, loads: u32, scalars: u32) -> u32 {
+    let budget = resident_share(facts).min(facts.block_registers / threads);
+    let room = budget.saturating_sub(scalars) / (loads * vec);
     if room >= 2 { 1 << room.ilog2() } else { 1 }
 }
 
@@ -230,8 +234,8 @@ pub fn derive_walk_layout(
         // The forward's turn sets both directions' spans and their tokens: the backward's turn, a power of two
         // no wider (it loads the output gradients too), divides them, so its spans' entering states are the
         // forward's (`Part::Entering`).
-        let forward_turn = walk_turn(facts, threads, vec, 2);
-        let turn = if backward { walk_turn(facts, threads, vec, 3) } else { forward_turn };
+        let forward_turn = walk_turn(facts, threads, vec, 2, WALK_SCALARS);
+        let turn = if backward { walk_turn(facts, threads, vec, 3, WALK_SCALARS) } else { forward_turn };
         (forward_turn, turn, 2 * vec * forward_turn + WALK_SCALARS)
     };
     let resident = (facts.block_registers / (threads * registers)).clamp(1, (facts.resident_threads / threads).max(1));

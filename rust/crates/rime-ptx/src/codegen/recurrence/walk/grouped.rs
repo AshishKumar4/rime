@@ -33,11 +33,16 @@ impl Grouping {
     }
 }
 
+/// The registers a grouped backward's sums take beside the walk's scalars: its set and place among them, its
+/// shares' and crew's places, a pair's token, group and addresses, their predicates, and its sums.
+const GROUP_SCALARS: u32 = 20;
+
 /// The programs of a grouped backward of `spec` on `facts` from its forward's `vec` and turn: `vec` the forward's
 /// halved until it divides the group; a block whole groups, as many as the forward's widest program's threads hold,
 /// its threads whole warps (those past the groups idle), or, a group wider, a part of one, in as few parts as the
-/// target's widest block takes; its turn the backward's at its threads, at most the forward's, so it divides the
-/// spans' tokens.
+/// widest block takes whose threads' registers keep the resident share (`resident_share`); its turn the backward's
+/// at its threads beside its sums' registers (`GROUP_SCALARS`), at most the forward's, so it divides the spans'
+/// tokens.
 pub(super) fn grouping(
     spec: &ChannelWalkSpec,
     facts: NvidiaTargetFacts,
@@ -55,7 +60,8 @@ pub(super) fn grouping(
         let groups = (widest / width).min(decays);
         (groups, 1, (groups * width).next_multiple_of(32))
     } else {
-        let parts = width.div_ceil(facts.max_threads_per_block);
+        let block = (facts.block_registers / resident_share(facts)).min(facts.max_threads_per_block) / 32 * 32;
+        let parts = width.div_ceil(block);
         (1, parts, width.div_ceil(parts).next_multiple_of(32))
     };
     let blocks = decays
@@ -63,7 +69,7 @@ pub(super) fn grouping(
         .checked_mul(parts)
         .filter(|blocks| *blocks <= CUDA_MAX_GRID_YZ)
         .ok_or(RecurrencePlanError::InvalidDimensions)?;
-    let turn = walk_turn(facts, threads, vec, 3).min(forward_turn);
+    let turn = walk_turn(facts, threads, vec, 3, WALK_SCALARS + GROUP_SCALARS).min(forward_turn);
     Ok(Grouping { vec, groups, parts, threads, blocks, turn })
 }
 
