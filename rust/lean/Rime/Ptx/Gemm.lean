@@ -5616,6 +5616,7 @@ private theorem hopper_shares_b_spec (req : codegen.gemm.plan.GemmPlanRequest)
   cases k16
   · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]
   simp only [↓reduceIte, WP.spec_ok]
+  exact fun _ => trivial
 
 set_option maxHeartbeats 1600000 in
 private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
