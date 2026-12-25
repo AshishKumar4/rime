@@ -2239,7 +2239,7 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
         Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
     };
     if let Some(pair) = pair {
-        let output_aliases = match output_aliases(req, &pair.finish.formal_abi, plan.composite_name()) {
+        let output_aliases = match aliases_of(req, &pair.finish.formal_abi, plan.composite_name()) {
             Ok(aliases) => aliases,
             Err(declined) => return Ok(PlanResult::declined(declined)),
         };
@@ -2274,7 +2274,7 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
         Err(EmitError::Plan(reason)) => return rejected(reason),
         Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
     };
-    let output_aliases = match output_aliases(req, &planned.formal_abi, plan.composite_name()) {
+    let output_aliases = match aliases_of(req, &planned.formal_abi, plan.composite_name()) {
         Ok(aliases) => aliases,
         Err(declined) => return Ok(PlanResult::declined(declined)),
     };
@@ -2300,7 +2300,7 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
 /// The aliases of a product's results to its operands that `abi` states, the ABI of the launch writing its results,
 /// whose arguments are the product's first operands: each it requires, and the accumulator's where the call updates
 /// it in place. Why the call is declined where it asks for an accumulator the launch has none of.
-fn output_aliases(req: &RegionPlanRequest, abi: &FormalKernelAbi, name: &str) -> Result<Vec<OutputAlias>, String> {
+fn aliases_of(req: &RegionPlanRequest, abi: &FormalKernelAbi, name: &str) -> Result<Vec<OutputAlias>, String> {
     let alias = |rule: &AliasRule| OutputAlias {
         result_index: u32::from(rule.ret_index),
         operand_index: u32::from(rule.arg_index),

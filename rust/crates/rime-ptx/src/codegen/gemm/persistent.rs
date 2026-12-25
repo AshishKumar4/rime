@@ -2471,9 +2471,15 @@ pub fn plan_stage4_gemm_hooked(
     facts: NvidiaTargetFacts,
     hooks: Hooks<'_>,
 ) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
+    admit_dense(spec, facts, hooks)?;
+    plan_dense(hooked_spec(spec, hooks), facts, hooks, Launch::Whole)
+}
+
+/// Whether a target of `facts` takes the dense product `spec` running `hooks`: its programs at their sites
+/// (`Hooks::admitted`), its operands lying as the programs read them, its scales and its parts as its request names.
+fn admit_dense(spec: Stage4GemmSpec, facts: NvidiaTargetFacts, hooks: Hooks<'_>) -> Result<(), EmitError<GemmPlanError>> {
     hooks.admitted(spec.req, spec.round_pre_act, facts)?;
     hooks.lies(spec.b_kn)?;
-    let spec = hooked_spec(spec, hooks);
     if !matches!(spec.req.kind, GemmKernelKind::Dense) || facts.target_sm != spec.target_sm {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
@@ -2496,6 +2502,17 @@ pub fn plan_stage4_gemm_hooked(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
+    Ok(())
+}
+
+/// `launch` (the whole product or its sums, `Launch`) of the admitted dense product `spec` (`admit_dense`) planned on a
+/// target of `facts`: the kernel its request costs least on (`cheapest_gemm_request_for_layout`).
+fn plan_dense(
+    spec: Stage4GemmSpec,
+    facts: NvidiaTargetFacts,
+    hooks: Hooks<'_>,
+    launch: Launch,
+) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
     let admit_plan = |plan: &GemmLaunchPlan, swz: Option<SwizzleMode>| -> Result<(), GemmPlanError> {
         let ef = plan.exec_family();
         hooks.sums_on(ef, plan.tile_n, spec.req)?;
