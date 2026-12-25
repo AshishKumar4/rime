@@ -1309,7 +1309,7 @@ fn row_launch_work(
             let src_io_tensors = explicit_s + f64::from(u8::from(has_state)) + f64::from(u8::from(opts.last_partial));
             let table_folded = opts.is_table_folded();
             let tr = f64::from(opts.table_rows);
-            let active_knots = tr.min(2.0).max(1.0);
+            let active_knots = tr.clamp(1.0, 2.0);
             let programs = if opts.backward && table_folded {
                 i64::from(derive_persistent_ctas(rows, plan.warps_per_block, 1, *facts)?)
             } else {

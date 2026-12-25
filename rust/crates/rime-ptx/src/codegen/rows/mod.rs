@@ -3899,9 +3899,11 @@ mod tests {
         for r in 0..rows {
             let mut read = vec![0.0f64; cols];
             for c in 0..cols {
+                let mut acc = 0.0f64;
                 for s in 0..streams {
-                    read[c] += f64::from(pre_vals[r * streams + s]) * f64::from(st_vals[(r * streams + s) * cols + c]);
+                    acc += f64::from(pre_vals[r * streams + s]) * f64::from(st_vals[(r * streams + s) * cols + c]);
                 }
+                read[c] = f64::from(bf16_to_f32(f32_to_bf16(acc as f32)));
             }
             let msq = read.iter().map(|v| v * v).sum::<f64>() / (cols as f64) + f64::from(eps);
             assert!((f64::from(got_msq[r]) - msq).abs() < 1e-4);
@@ -3916,9 +3918,11 @@ mod tests {
         for r in 0..rows {
             let mut read = vec![0.0f64; cols];
             for c in 0..cols {
+                let mut acc = 0.0f64;
                 for s in 0..streams {
-                    read[c] += f64::from(pre_vals[r * streams + s]) * f64::from(st_vals[(r * streams + s) * cols + c]);
+                    acc += f64::from(pre_vals[r * streams + s]) * f64::from(st_vals[(r * streams + s) * cols + c]);
                 }
+                read[c] = f64::from(bf16_to_f32(f32_to_bf16(acc as f32)));
             }
             let inv = (read.iter().map(|v| v * v).sum::<f64>() / (cols as f64) + f64::from(eps)).sqrt().recip();
             let dot: f64 = (0..cols).map(|c| f64::from(dy_vals[r * cols + c]) * f64::from(w_vals[c]) * read[c] * inv).sum();

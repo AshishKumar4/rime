@@ -1032,9 +1032,12 @@ fn rs2b_mhc_row_map_block_quant_and_table_mixed_sources_match_truth() {
     for r in 0..rows {
         let mut rd = vec![0.0f64; cols];
         for c in 0..cols {
+            let mut acc = 0.0f64;
             for s in 0..streams {
-                rd[c] += f64::from(pre_host[r * streams + s]) * f64::from(st_host[(r * streams + s) * cols + c]);
+                acc += f64::from(pre_host[r * streams + s]) * f64::from(st_host[(r * streams + s) * cols + c]);
             }
+            // `collapse_by` rounds the collapsed stream to `io_dtype` (BF16) before normalizing.
+            rd[c] = f64::from(bf16_round(acc as f32));
         }
         let inv = (rd.iter().map(|v| v * v).sum::<f64>() / cols as f64 + f64::from(eps)).sqrt().recip();
         for c in 0..cols {

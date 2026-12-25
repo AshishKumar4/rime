@@ -222,7 +222,9 @@ fn row_map_legalize_dtype(program: &Program) -> ReductionIoDType {
     }
 }
 
-fn row_map_anchors(program: &Program) -> Result<((usize, u8, u16), (usize, u8, u16)), RowSpecError> {
+type RowMapAnchor = (usize, u8, u16);
+
+fn row_map_anchors(program: &Program) -> Result<(RowMapAnchor, RowMapAnchor), RowSpecError> {
     let row_anchor = program
         .sides()
         .iter()
@@ -333,14 +335,15 @@ fn plan_row_map_inner(
                         (p, Axis::Part { count, .. }) if p > 1 && count == p => true,
                         _ => false,
                     };
-                if same_geom && side.dtype == out.dtype() {
-                    if let Ok(arg_u8) = u8::try_from(arg_i) {
-                        allowed_aliases.push(AliasRule {
-                            arg_index: arg_u8,
-                            ret_index: ret_idx,
-                            required: false,
-                        });
-                    }
+                if same_geom
+                    && side.dtype == out.dtype()
+                    && let Ok(arg_u8) = u8::try_from(arg_i)
+                {
+                    allowed_aliases.push(AliasRule {
+                        arg_index: arg_u8,
+                        ret_index: ret_idx,
+                        required: false,
+                    });
                 }
             }
         }
