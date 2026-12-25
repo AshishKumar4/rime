@@ -1919,6 +1919,9 @@ mod tests {
                 // What is asked for stays.
                 let asked = AttentionPlanRequest { requested_block_kv: 32, ..req };
                 assert_eq!(cheapest_attention_request(asked, &facts).unwrap().requested_block_kv, 32);
+                // fp32 operands are priced on the family their TF32 products run on, Hopper's and Blackwell's too.
+                let fp32 = AttentionPlanRequest { dtype: MmaDType::Tf32, ..req };
+                assert!(rank(cheapest_attention_request(fp32, &facts).unwrap()).is_some(), "{sm:?} tf32");
             }
         }
     }

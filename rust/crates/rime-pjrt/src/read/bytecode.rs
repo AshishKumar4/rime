@@ -415,15 +415,7 @@ impl<'a> Reader<'a> {
     }
 
     fn builtin_attr(&mut self, at: usize, code: u64, data: &mut Cursor<'a>) -> Result<Option<Attr>, Malformed> {
-        let location = |data: &mut Cursor<'a>, ids: usize, numbers: usize| {
-            for _ in 0..ids {
-                self.attr_id(data)?;
-            }
-            for _ in 0..numbers {
-                data.varint()?;
-            }
-            Ok(Attr::Location)
-        };
+        let somewhere = || Attr::Location { name: None, source: None, of: Vec::new(), alias: None };
         Ok(Some(match code {
             0 => Attr::Array(self.attr_ids(data)?),
             1 => {
@@ -451,18 +443,28 @@ impl<'a> Reader<'a> {
                 let ty = self.type_id(data)?;
                 Attr::Float { ty, bits: self.number(ty, data)? as u64 }
             }
-            10 => location(data, 2, 0)?,
-            11 => location(data, 1, 2)?,
-            12 => {
-                self.attr_ids(data)?;
-                Attr::Location
+            // A call's place: the callee, then the caller.
+            10 => {
+                let of = vec![self.attr_id(data)?, self.attr_id(data)?];
+                Attr::Location { name: None, source: None, of, alias: None }
             }
+            // A file, a line and a column.
+            11 => {
+                let (file, line) = (self.attr_id(data)?, data.varint()?);
+                data.varint()?;
+                Attr::Location { name: None, source: Some((file, line)), of: Vec::new(), alias: None }
+            }
+            12 => Attr::Location { name: None, source: None, of: self.attr_ids(data)?, alias: None },
             13 => {
-                self.attr_ids(data)?;
-                location(data, 1, 0)?
+                let of = self.attr_ids(data)?;
+                self.attr_id(data)?;
+                Attr::Location { name: None, source: None, of, alias: None }
             }
-            14 => location(data, 2, 0)?,
-            15 => Attr::Location,
+            14 => {
+                let name = Some(self.attr_id(data)?);
+                Attr::Location { name, source: None, of: vec![self.attr_id(data)?], alias: None }
+            }
+            15 => somewhere(),
             17 => {
                 let element = self.type_id(data)?;
                 let count = data.varint()?;
@@ -478,7 +480,7 @@ impl<'a> Reader<'a> {
                 while !data.is_empty() {
                     data.varint()?;
                 }
-                Attr::Location
+                somewhere()
             }
             _ => return Ok(None),
         }))
@@ -569,7 +571,7 @@ impl<'a> Reader<'a> {
     ) -> Result<(Op, usize, bool), Malformed> {
         let (dialect, name, known) = entry(&self.op_names, input.varint()?, "operation name")?;
         let mask = input.byte()?;
-        self.attr_id(input)?;
+        let location = Some(self.attr_id(input)?);
         let mut attrs = Vec::new();
         if mask & has::ATTRS != 0 {
             attrs = self.dictionary(self.attr_id(input)?)?;
@@ -618,7 +620,7 @@ impl<'a> Reader<'a> {
             }
             _ => format!("{dialect}.{name}"),
         };
-        Ok((Op { name, attrs, operands, results, regions: Vec::new() }, regions, isolated))
+        Ok((Op { name, attrs, operands, results, regions: Vec::new(), location }, regions, isolated))
     }
 
     fn define(&mut self, ty: TypeId) -> ValueId {

@@ -110,6 +110,7 @@ fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Re
             | Op::Manual { .. }
             | Op::PartitionId
             | Op::Constrain(_)
+            | Op::Place(_)
             | Op::Unknown(_)
             | Op::After
             | Op::Send { .. }
