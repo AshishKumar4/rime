@@ -5483,6 +5483,36 @@ mod tests {
 
     /// A window shorter than the ring leaves the loop fewer tiles than stages. The kernel must then hold no
     /// stage and no code that such a loop never gets to.
+    /// A ring deeper than the audit's runs of a stated tile turn over is audited as long as it takes: every stage it
+    /// refills runs. Eighty stages of 1 KiB beside heads 16 wide on B300 (the depth CM02 once searched to): its refills
+    /// run only past 80 tiles, which no run of 64 reached ("ran in none of 22 audited launches").
+    #[test]
+    fn a_ring_deeper_than_the_short_audits_is_audited_whole() {
+        let spec = AttentionCodegenSpec {
+            symbol: "rime_attn_deep_ring".into(),
+            target_sm: TargetSm::Sm103a,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16,
+            block_q: 128,
+            block_kv: 16,
+            head_dim: 16,
+            value_dim: 16,
+            stages: 80,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: SwizzleMode::B32,
+            surface: Default::default(),
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        emit_attention_ptx(&spec).unwrap();
+    }
+
     /// A delta call's plan holds what it makes, so that what it emits is what it planned: a walk's tiles of queries and no
     /// `P` or `dS`, as many stages as those leave room for (two on an SM103 square of 128 keys at heads 128, and on SM120's
     /// 99 KiB at 64, where a full backward's tiles leave one), and the output's own kernel, smaller than any walk, of one

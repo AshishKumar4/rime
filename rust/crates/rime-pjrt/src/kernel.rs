@@ -5,7 +5,6 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use rime_facts::TargetSm;
-use rime_facts::catalog::target_for_sm;
 use rime_ptx::codegen::abi::FormalKernelAbi;
 use rime_ptx::codegen::tma::BufferContract;
 use rime_xla::XlaError;
@@ -256,13 +255,8 @@ pub(crate) fn stored_by_rows(plan: &RegionPlanResponse) -> bool {
 /// `work`: where the kernel's blocks leave processors of the device idle, and what the loops read again, each operand's
 /// element once for each result of its row or column, stays in the device's L2, so that no more of it comes from the
 /// device's memory than the kernel reads.
-fn folded(work: &GemmWork) -> Result<bool, Error> {
-    if work.blocks >= u64::from(work.processors) {
-        return Ok(false);
-    }
-    let spec = target_for_sm(work.target_sm).map_err(|why| Error::internal(format!("{}: {why}", work.target_sm)))?;
-    let l2 = spec.l2_bytes.ok_or_else(|| Error::internal(format!("rime-facts has no L2 size for {}", work.target_sm)))?;
-    Ok(i64::try_from(work.rereads).is_ok_and(|rereads| rereads <= l2))
+fn folded(work: &GemmWork, l2_bytes: u64) -> bool {
+    work.blocks < u64::from(work.processors) && work.rereads <= l2_bytes
 }
 
 /// What Rime has for an operation.
@@ -336,7 +330,7 @@ impl Kernel {
             return because("not stored by rows");
         }
         let work = || stage4_gemm_work(&plan.backend_config).map_err(|why| Error::internal(format!("{name}: {why}")));
-        if name == COMPOSITE_STAGE4_GEMM && work()?.map(|work| folded(&work)).transpose()? == Some(true) {
+        if name == COMPOSITE_STAGE4_GEMM && work()?.is_some_and(|work| folded(&work, target.l2_bytes)) {
             return Ok(Found::Loops);
         }
         // A product's every result sums the depth of its first operand's rows, `[.., M, K]` in kernel order.

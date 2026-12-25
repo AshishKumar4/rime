@@ -2451,7 +2451,8 @@ fn codegen_emit_grouped_gmm_ptx<'py>(
     kernel_to_py(py, &generated)
 }
 
-/// Emits Stage 4 MoE split-K weight-gradient grouped GEMM (`tgmm`) with optional gathered steps.
+/// Emits Stage 4 MoE split-K weight-gradient grouped GEMM (`tgmm`), its `dY` rows (`gathered_rows`, its tokens)
+/// and its `X` rows (`gathered_steps`) each optionally gathered by a table.
 #[pyfunction]
 #[pyo3(signature = (
     target_sm,
@@ -2463,6 +2464,7 @@ fn codegen_emit_grouped_gmm_ptx<'py>(
     dtype="bf16",
     output_dtype="f32",
     scale_mode="none",
+    gathered_rows=false,
     gathered_steps=false,
     accumulate=false,
     uses_pdl=false,
@@ -2485,6 +2487,7 @@ fn codegen_emit_grouped_tgmm_ptx<'py>(
     dtype: &str,
     output_dtype: &str,
     scale_mode: &str,
+    gathered_rows: bool,
     gathered_steps: bool,
     accumulate: bool,
     uses_pdl: bool,
@@ -2504,7 +2507,12 @@ fn codegen_emit_grouped_tgmm_ptx<'py>(
         output_dtype,
         "plain",
         scale_mode,
-        if gathered_steps { "steps" } else { "none" },
+        match (gathered_rows, gathered_steps) {
+            (false, false) => "none",
+            (true, false) => "rows",
+            (false, true) => "steps",
+            (true, true) => "both",
+        },
         m,
         n,
         k,
@@ -3947,7 +3955,7 @@ fn key_heads_of(key_heads: Option<u32>, num_heads: u32) -> PyResult<u32> {
 /// or `stage="wy_key"` parallel per-chunk `vq=128` held-sum + WY/key backward) over the layer's
 /// `[batch, seq_len, heads, dim]` operands, `num_heads` the values' and `key_heads` the keys' (each read by
 /// `num_heads / key_heads` value heads; None, the values'), every gradient a value head's; `chunks` a packed
-/// row's chunk table's chunks (its last operand, `int32 [batch, chunks, 3]`), zero its tokens in turn.
+/// row's chunk table's chunks (its last operand, `int32 [batch, chunks, 4]`), zero its tokens in turn.
 #[pyfunction]
 #[pyo3(signature = (
     target_sm,
@@ -4006,6 +4014,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
         gated: false,
         readout: ChunkReadout::After,
         wide: false,
+        own: false,
         req: RecurrencePlanRequest {
             kind: if is_wy_key {
                 RecurrenceKernelKind::ChunkBwdWyKey
@@ -4045,7 +4054,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
 /// `"wu_bwd"` the WY form's backward): its kernel, planned as `rime.recurrence_chunk_{stage}` plans it, its operands
 /// `[batch, seq_len, heads, dim]`, `num_heads` the values' and `key_heads` the keys' (each read by `num_heads /
 /// key_heads` value heads; None, the values'); `chunks` a packed row's chunk table's chunks (its last operand,
-/// `int32 [batch, chunks, 3]`), zero its tokens in turn.
+/// `int32 [batch, chunks, 4]`), zero its tokens in turn.
 #[pyfunction]
 #[pyo3(signature = (
     target_sm,
@@ -4107,6 +4116,7 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
         gated: false,
         readout: ChunkReadout::After,
         wide: false,
+        own: false,
         req: RecurrencePlanRequest {
             kind,
             dtype: io.to_mma_dtype(),

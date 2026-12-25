@@ -3025,48 +3025,56 @@ private theorem qsa_tc_valid_block_kv_spec
 
 @[step]
 private theorem qsa_tc_doc_bytes_spec
-    (has_doc_ids : Bool) (block_q block_kv stages : Std.U32)
-    (hbq : block_q.val ≤ 128) (hbkv : block_kv.val ≤ 64) (hst : stages.val ≤ 3) :
+    (has_doc_ids : Bool) (block_q block_kv stages : Std.U32) :
     codegen.attention.plan.qsa_tc_doc_bytes has_doc_ids block_q block_kv stages ⦃ o =>
       match o with
       | none => True
       | some d => d.val = (if has_doc_ids = true then alignUp1024 ((block_q.val + block_kv.val * stages.val) * 4) else 0) ⦄ := by
   unfold codegen.attention.plan.qsa_tc_doc_bytes
   cases has_doc_ids
-  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; simp
-  · simp only [↓reduceIte]
-    have hkeys : block_kv.val * stages.val ≤ 64 * 3 := Nat.mul_le_mul hbkv hst
-    have hm_fit : block_kv.val * stages.val ≤ U32.max := by rw [U32.max_eq]; omega
-    step as ⟨m, hm⟩
-    have hd_fit : block_q.val + m.val ≤ U32.max := by rw [hm, U32.max_eq]; omega
-    step as ⟨i, hi⟩
-    have hd4_fit : i.val * 4 ≤ U32.max := by rw [hi, hm, U32.max_eq]; omega
-    step as ⟨i1, hi1⟩
-    apply WP.spec_mono (checked_align_up_spec i1 1024#u32)
-    intro o ho
-    cases o with
-    | none => trivial
-    | some d =>
-      obtain ⟨_, _, h1, h2, h3⟩ := ho
-      have h1024 : (1024#u32 : U32).val = 1024 := by decide
-      rw [h1024] at h2 h3
-      have hi1_eq : i1.val = (block_q.val + block_kv.val * stages.val) * 4 := by rw [hi1, hi, hm]
-      rw [← hi1_eq]
-      exact alignUp1024_eq_of_bounds h1 h2 h3
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    simp
+  · simp only [↓reduceIte, lift, bind_ok]
+    cases hm : U32.checked_mul block_kv stages with
+    | none => simp only [bind_ok, WP.spec_ok]
+    | some m =>
+      have hmv := attn_u32_checked_mul_some hm
+      simp only [bind_ok]
+      cases ha : U32.checked_add block_q m with
+      | none => simp only [WP.spec_ok]
+      | some i =>
+        have hiv := attn_u32_checked_add_some ha
+        simp only []
+        cases hb : U32.checked_mul i 4#u32 with
+        | none => simp only [WP.spec_ok]
+        | some i1 =>
+          have hi1v := attn_u32_checked_mul_some hb
+          dsimp only
+          apply WP.spec_mono (checked_align_up_spec i1 1024#u32)
+          intro o ho
+          cases o with
+          | none => trivial
+          | some d =>
+            obtain ⟨_, _, h1, h2, h3⟩ := ho
+            have h1024 : (1024#u32 : U32).val = 1024 := by decide
+            have h4 : (4#u32 : U32).val = 4 := by decide
+            rw [h1024] at h2 h3
+            have hi1_eq : i1.val = (block_q.val + block_kv.val * stages.val) * 4 := by rw [hi1v, hiv, hmv, h4]
+            rw [← hi1_eq]
+            exact alignUp1024_eq_of_bounds h1 h2 h3
 
 private theorem qsa_tc_smem_bytes_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
     (family : codegen.legalize.NvidiaIsaFamily)
     (is_blackwell_dc is_bwd : Bool) (block_q block_kv stages : Std.U32)
     (hbw_iff : is_blackwell_dc = true ↔ family = .BlackwellTcgen05Tmem)
-    (hd_le : req.head_dim.val ≤ 256) (hbq : block_q.val ≤ 128) (hbkv : block_kv.val ≤ 64)
-    (hst : stages.val ≤ 3) :
+    (hd_le : req.head_dim.val ≤ 256) (hbq : block_q.val ≤ 128) (hbkv : block_kv.val ≤ 64) :
     codegen.attention.plan.qsa_tc_smem_bytes req is_blackwell_dc is_bwd block_q block_kv stages ⦃ o =>
       match o with
       | none => True
       | some sm => sm.val = qsaTcSmemBytes family is_bwd req.has_doc_ids req.dtype block_q.val block_kv.val req.head_dim.val stages.val ⦄ := by
   unfold codegen.attention.plan.qsa_tc_smem_bytes
-  apply WP.spec_bind (qsa_tc_doc_bytes_spec req.has_doc_ids block_q block_kv stages hbq hbkv hst)
+  apply WP.spec_bind (qsa_tc_doc_bytes_spec req.has_doc_ids block_q block_kv stages)
   intro od hod
   cases od with
   | none => simp only [WP.spec_ok]
@@ -3085,122 +3093,124 @@ private theorem qsa_tc_smem_bytes_spec
       step as ⟨i1, hi1⟩
       have hkv2_fit : i1.val * 2 ≤ U32.max := by rw [hi1, U32.max_eq]; nlinarith
       step as ⟨i2, hi2⟩
-      have hkv3_fit : i2.val * stages.val ≤ U32.max := by
-        rw [hi2, hi1, U32.max_eq]
-        exact le_trans (Nat.mul_le_mul (Nat.mul_le_mul_right 2 (Nat.mul_le_mul hbkv hd_le)) hst)
-          (by norm_num)
-      step as ⟨i2s, hi2s⟩
-      step as ⟨r1, hr1⟩
-      cases r1 with
-      | Err _ => simp only [WP.spec_ok]
-      | Ok v2 =>
+      apply WP.spec_bind (Pₘ := fun o => o = U32.checked_mul i2 stages) ((WP.spec_ok _).mpr rfl)
+      intro ok2s hok2s
+      cases ok2s with
+      | none => simp only [WP.spec_ok]
+      | some i2s =>
+        have hi2s := attn_u32_checked_mul_some hok2s.symm
         dsimp only
-        have hv_kv : v2.val = alignedTileBytesNat req.dtype (block_kv.val * req.head_dim.val * 2 * stages.val) := by
-          rw [hr1, hi2s, hi2, hi1]
-        cases is_bwd
-        · rw [ite_eq_right Bool.false_ne_true]
-          cases is_blackwell_dc
+        step as ⟨r1, hr1⟩
+        cases r1 with
+        | Err _ => simp only [WP.spec_ok]
+        | Ok v2 =>
+          dsimp only
+          have hv_kv : v2.val = alignedTileBytesNat req.dtype (block_kv.val * req.head_dim.val * 2 * stages.val) := by
+            rw [hr1, hi2s, hi2, hi1]
+          cases is_bwd
           · rw [ite_eq_right Bool.false_ne_true]
-            have hnbw : family ≠ .BlackwellTcgen05Tmem := fun h => by
-              have := hbw_iff.mpr h; cases this
-            simp only [lift, bind_ok]
-            cases ha1 : U32.checked_add 1024#u32 v with
-            | none => simp only [WP.spec_ok]
-            | some v3 =>
-              have hv3 := attn_u32_checked_add_some ha1; rw [h1024] at hv3; dsimp only
-              cases ha2 : U32.checked_add v3 v1 with
+            cases is_blackwell_dc
+            · rw [ite_eq_right Bool.false_ne_true]
+              have hnbw : family ≠ .BlackwellTcgen05Tmem := fun h => by
+                have := hbw_iff.mpr h; cases this
+              simp only [lift, bind_ok]
+              cases ha1 : U32.checked_add 1024#u32 v with
               | none => simp only [WP.spec_ok]
-              | some v4 =>
-                have hv4 := attn_u32_checked_add_some ha2; dsimp only
-                cases ha3 : U32.checked_add v4 v2 with
+              | some v3 =>
+                have hv3 := attn_u32_checked_add_some ha1; rw [h1024] at hv3; dsimp only
+                cases ha2 : U32.checked_add v3 v1 with
                 | none => simp only [WP.spec_ok]
-                | some v5 =>
-                  have hv5 := attn_u32_checked_add_some ha3; dsimp only
-                  simp only [WP.spec_ok]
-                  cases ha4 : U32.checked_add v5 0#u32 with
-                  | none => trivial
-                  | some v6 =>
-                    have hv6 := attn_u32_checked_add_some ha4
-                    have h0 : (0#u32 : U32).val = 0 := rfl
-                    unfold qsaTcSmemBytes; simp only [Bool.false_eq_true, ↓reduceIte]; omega
+                | some v4 =>
+                  have hv4 := attn_u32_checked_add_some ha2; dsimp only
+                  cases ha3 : U32.checked_add v4 v2 with
+                  | none => simp only [WP.spec_ok]
+                  | some v5 =>
+                    have hv5 := attn_u32_checked_add_some ha3; dsimp only
+                    simp only [WP.spec_ok]
+                    cases ha4 : U32.checked_add v5 0#u32 with
+                    | none => trivial
+                    | some v6 =>
+                      have hv6 := attn_u32_checked_add_some ha4
+                      have h0 : (0#u32 : U32).val = 0 := rfl
+                      unfold qsaTcSmemBytes; simp only [Bool.false_eq_true, ↓reduceIte]; omega
+            · rw [ite_eq_left rfl]
+              have hbw : family = .BlackwellTcgen05Tmem := hbw_iff.mp rfl
+              have hp_fit : block_q.val * block_kv.val ≤ U32.max := by rw [U32.max_eq]; nlinarith
+              step as ⟨i3, hi3⟩
+              step as ⟨r2, hr2⟩
+              cases r2 with
+              | Err _ => simp only [WP.spec_ok]
+              | Ok v3 =>
+                have hv_p : v3.val = alignedTileBytesNat req.dtype (block_q.val * block_kv.val) := by
+                  rw [hr2, hi3]
+                simp only [lift, bind_ok]
+                cases ha1 : U32.checked_add 1024#u32 v with
+                | none => simp only [WP.spec_ok]
+                | some v4 =>
+                  have hv4 := attn_u32_checked_add_some ha1; rw [h1024] at hv4; dsimp only
+                  cases ha2 : U32.checked_add v4 v1 with
+                  | none => simp only [WP.spec_ok]
+                  | some v5 =>
+                    have hv5 := attn_u32_checked_add_some ha2; dsimp only
+                    cases ha3 : U32.checked_add v5 v2 with
+                    | none => simp only [WP.spec_ok]
+                    | some v6 =>
+                      have hv6 := attn_u32_checked_add_some ha3; dsimp only
+                      simp only [WP.spec_ok]
+                      cases ha4 : U32.checked_add v6 v3 with
+                      | none => trivial
+                      | some v7 =>
+                        have hv7 := attn_u32_checked_add_some ha4
+                        unfold qsaTcSmemBytes; simp only [Bool.false_eq_true, ↓reduceIte, hbw]; omega
           · rw [ite_eq_left rfl]
-            have hbw : family = .BlackwellTcgen05Tmem := hbw_iff.mp rfl
             have hp_fit : block_q.val * block_kv.val ≤ U32.max := by rw [U32.max_eq]; nlinarith
             step as ⟨i3, hi3⟩
+            have hp2_fit : i3.val * 2 ≤ U32.max := by rw [hi3, U32.max_eq]; nlinarith
+            step as ⟨i4, hi4⟩
             step as ⟨r2, hr2⟩
             cases r2 with
             | Err _ => simp only [WP.spec_ok]
             | Ok v3 =>
-              have hv_p : v3.val = alignedTileBytesNat req.dtype (block_q.val * block_kv.val) := by
-                rw [hr2, hi3]
-              simp only [lift, bind_ok]
-              cases ha1 : U32.checked_add 1024#u32 v with
+              have hv_pds : v3.val = alignedTileBytesNat req.dtype (block_q.val * block_kv.val * 2) := by
+                rw [hr2, hi4, hi3]
+              have hm_fit : block_q.val * 8 ≤ U32.max := by rw [U32.max_eq]; omega
+              step as ⟨i5, hi5⟩
+              apply WP.spec_bind (checked_align_up_spec i5 1024#u32)
+              intro o1 ho1
+              cases o1 with
               | none => simp only [WP.spec_ok]
               | some v4 =>
-                have hv4 := attn_u32_checked_add_some ha1; rw [h1024] at hv4; dsimp only
-                cases ha2 : U32.checked_add v4 v1 with
+                obtain ⟨_, _, hm1, hm2, hm3⟩ := ho1
+                rw [h1024] at hm2 hm3
+                have hv_meta : v4.val = alignUp1024 (block_q.val * 8) := by
+                  rw [← hi5]; exact alignUp1024_eq_of_bounds hm1 hm2 hm3
+                simp only [lift, bind_ok]
+                cases ha2 : U32.checked_add 1024#u32 v with
                 | none => simp only [WP.spec_ok]
                 | some v5 =>
-                  have hv5 := attn_u32_checked_add_some ha2; dsimp only
-                  cases ha3 : U32.checked_add v5 v2 with
+                  have hv5 := attn_u32_checked_add_some ha2; rw [h1024] at hv5; dsimp only
+                  cases ha3 : U32.checked_add v5 v1 with
                   | none => simp only [WP.spec_ok]
                   | some v6 =>
                     have hv6 := attn_u32_checked_add_some ha3; dsimp only
-                    simp only [WP.spec_ok]
-                    cases ha4 : U32.checked_add v6 v3 with
-                    | none => trivial
-                    | some v7 =>
-                      have hv7 := attn_u32_checked_add_some ha4
-                      unfold qsaTcSmemBytes; simp only [Bool.false_eq_true, ↓reduceIte, hbw]; omega
-        · rw [ite_eq_left rfl]
-          have hp_fit : block_q.val * block_kv.val ≤ U32.max := by rw [U32.max_eq]; nlinarith
-          step as ⟨i3, hi3⟩
-          have hp2_fit : i3.val * 2 ≤ U32.max := by rw [hi3, U32.max_eq]; nlinarith
-          step as ⟨i4, hi4⟩
-          step as ⟨r2, hr2⟩
-          cases r2 with
-          | Err _ => simp only [WP.spec_ok]
-          | Ok v3 =>
-            have hv_pds : v3.val = alignedTileBytesNat req.dtype (block_q.val * block_kv.val * 2) := by
-              rw [hr2, hi4, hi3]
-            have hm_fit : block_q.val * 8 ≤ U32.max := by rw [U32.max_eq]; omega
-            step as ⟨i5, hi5⟩
-            apply WP.spec_bind (checked_align_up_spec i5 1024#u32)
-            intro o1 ho1
-            cases o1 with
-            | none => simp only [WP.spec_ok]
-            | some v4 =>
-              obtain ⟨_, _, hm1, hm2, hm3⟩ := ho1
-              rw [h1024] at hm2 hm3
-              have hv_meta : v4.val = alignUp1024 (block_q.val * 8) := by
-                rw [← hi5]; exact alignUp1024_eq_of_bounds hm1 hm2 hm3
-              simp only [lift, bind_ok]
-              cases ha2 : U32.checked_add 1024#u32 v with
-              | none => simp only [WP.spec_ok]
-              | some v5 =>
-                have hv5 := attn_u32_checked_add_some ha2; rw [h1024] at hv5; dsimp only
-                cases ha3 : U32.checked_add v5 v1 with
-                | none => simp only [WP.spec_ok]
-                | some v6 =>
-                  have hv6 := attn_u32_checked_add_some ha3; dsimp only
-                  cases ha4 : U32.checked_add v6 v1 with
-                  | none => simp only [WP.spec_ok]
-                  | some v7 =>
-                    have hv7 := attn_u32_checked_add_some ha4; dsimp only
-                    cases ha5 : U32.checked_add v7 v2 with
+                    cases ha4 : U32.checked_add v6 v1 with
                     | none => simp only [WP.spec_ok]
-                    | some v8 =>
-                      have hv8 := attn_u32_checked_add_some ha5; dsimp only
-                      cases ha6 : U32.checked_add v8 v3 with
+                    | some v7 =>
+                      have hv7 := attn_u32_checked_add_some ha4; dsimp only
+                      cases ha5 : U32.checked_add v7 v2 with
                       | none => simp only [WP.spec_ok]
-                      | some v9 =>
-                        have hv9 := attn_u32_checked_add_some ha6; dsimp only
-                        simp only [WP.spec_ok]
-                        cases ha7 : U32.checked_add v9 v4 with
-                        | none => trivial
-                        | some v10 =>
-                          have hv10 := attn_u32_checked_add_some ha7
-                          unfold qsaTcSmemBytes; simp only [↓reduceIte]; omega
+                      | some v8 =>
+                        have hv8 := attn_u32_checked_add_some ha5; dsimp only
+                        cases ha6 : U32.checked_add v8 v3 with
+                        | none => simp only [WP.spec_ok]
+                        | some v9 =>
+                          have hv9 := attn_u32_checked_add_some ha6; dsimp only
+                          simp only [WP.spec_ok]
+                          cases ha7 : U32.checked_add v9 v4 with
+                          | none => trivial
+                          | some v10 =>
+                            have hv10 := attn_u32_checked_add_some ha7
+                            unfold qsaTcSmemBytes; simp only [↓reduceIte]; omega
 
 @[step]
 private theorem qsa_requests_scalar_spec (req : codegen.attention.plan.AttentionPlanRequest) :
@@ -3230,7 +3240,7 @@ private theorem qsa_allows_auto_tc_spec (req : codegen.attention.plan.AttentionP
 private theorem try_qsa_tensor_core_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
     (facts : codegen.legalize.NvidiaTargetFacts)
-    (is_bwd : Bool) (block_q block_kv stages : Std.U32) (hst : stages.val ≤ 3) :
+    (is_bwd : Bool) (block_q block_kv stages : Std.U32) :
     codegen.attention.plan.try_qsa_tensor_core req facts is_bwd block_q block_kv stages ⦃ o =>
       match o with
       | none => True
@@ -3315,7 +3325,7 @@ private theorem try_qsa_tensor_core_spec
                 have hreq_dt : ({ req with dtype := md } : codegen.attention.plan.AttentionPlanRequest) = req := by
                   cases req; cases hmd; rfl
                 rw [hreq_dt]
-                apply WP.spec_bind (qsa_tc_smem_bytes_spec req facts.family is_blackwell_dc is_bwd block_q block_kv stages hbw_iff hd_le256 hbq_le128 hbkv_le64 hst)
+                apply WP.spec_bind (qsa_tc_smem_bytes_spec req facts.family is_blackwell_dc is_bwd block_q block_kv stages hbw_iff hd_le256 hbq_le128 hbkv_le64)
                 intro os hos
                 cases os with
                 | none => simp only [WP.spec_ok]
@@ -3395,7 +3405,7 @@ private theorem try_qsa_tensor_core_spec
 private theorem pick_qsa_tc_for_bq_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
     (facts : codegen.legalize.NvidiaTargetFacts)
-    (is_bwd : Bool) (bq stages : Std.U32) (hst : stages.val ≤ 3) :
+    (is_bwd : Bool) (bq stages : Std.U32) :
     codegen.attention.plan.pick_qsa_tc_for_bq req facts is_bwd bq stages ⦃ o =>
       match o with
       | none => True
@@ -3445,7 +3455,7 @@ private theorem pick_qsa_tc_for_bq_spec
 private theorem pick_qsa_tc_tile_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
     (facts : codegen.legalize.NvidiaTargetFacts)
-    (is_bwd : Bool) (stages : Std.U32) (hst : stages.val ≤ 3) :
+    (is_bwd : Bool) (stages : Std.U32) :
     codegen.attention.plan.pick_qsa_tc_tile req facts is_bwd stages ⦃ o =>
       match o with
       | none => True
@@ -3465,7 +3475,7 @@ private theorem pick_qsa_tc_tile_spec
   unfold codegen.attention.plan.pick_qsa_tc_tile
   by_cases hreq : req.requested_block_q > 0#u32
   · simp only [hreq, ↓reduceIte]
-    exact pick_qsa_tc_for_bq_spec req facts is_bwd req.requested_block_q stages hst
+    exact pick_qsa_tc_for_bq_spec req facts is_bwd req.requested_block_q stages
   · simp only [hreq, ↓reduceIte]
     have hfam :
         (match facts.family with
@@ -3483,7 +3493,7 @@ private theorem pick_qsa_tc_tile_spec
     rw [hfacts_eq]
     cases is_blackwell_dc
     · rw [ite_eq_right Bool.false_ne_true]
-      exact pick_qsa_tc_for_bq_spec req facts is_bwd 64#u32 stages hst
+      exact pick_qsa_tc_for_bq_spec req facts is_bwd 64#u32 stages
     · rw [ite_eq_left rfl]
       cases is_bwd
       · rw [ite_eq_right Bool.false_ne_true]
@@ -3513,7 +3523,7 @@ private theorem pick_qsa_tc_tile_spec
           | some _ => simp only [WP.spec_ok]; exact ho
           | none =>
             dsimp only
-            apply WP.spec_mono (pick_qsa_tc_for_bq_spec req facts false 64#u32 stages hst)
+            apply WP.spec_mono (pick_qsa_tc_for_bq_spec req facts false 64#u32 stages)
             intro o1 ho1
             cases o1 with
             | none => trivial
@@ -3521,11 +3531,127 @@ private theorem pick_qsa_tc_tile_spec
         by_cases hsq : req.seq_q < 128#u32
         · rw [ite_eq_left hsq]
           by_cases hbk0 : req.requested_block_kv = 0#u32
-          · rw [ite_eq_left hbk0]; exact pick_qsa_tc_for_bq_spec req facts false 64#u32 stages hst
+          · rw [ite_eq_left hbk0]; exact pick_qsa_tc_for_bq_spec req facts false 64#u32 stages
           · rw [ite_eq_right hbk0]; exact htry128
         · rw [ite_eq_right hsq]; exact htry128
       · rw [ite_eq_left rfl]
-        exact pick_qsa_tc_for_bq_spec req facts true 64#u32 stages hst
+        exact pick_qsa_tc_for_bq_spec req facts true 64#u32 stages
+
+@[step]
+private theorem element_bits_spec (dt : codegen.ir.MmaDType) :
+    codegen.ir.MmaDType.element_bits dt ⦃ b => b.val = mmaElemBits dt ⦄ := by
+  cases dt <;> simp [codegen.ir.MmaDType.element_bits, mmaElemBits]
+
+@[step]
+private theorem walk_tiles_spec (is_bwd : Bool) (seq_q seq_kv block_q block_kv : Std.U32) :
+    codegen.attention.plan.walk_tiles is_bwd seq_q seq_kv block_q block_kv ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.walk_tiles
+  split <;> step*
+
+@[step]
+private theorem at_most_spec (a b : Std.U64) : codegen.attention.plan.at_most a b ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.at_most
+  split <;> exact (WP.spec_ok _).mpr trivial
+
+/-- What a QSA tensor-core candidate of `stages` stages certifies (`try_qsa_tensor_core`). -/
+private def QsaTc (req : codegen.attention.plan.AttentionPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts)
+    (is_bwd : Bool) (block_q block_kv stages sm tm : Std.U32) : Prop :=
+  (req.dtype = .Bf16 ∨ req.dtype = .F16) ∧
+  16 ≤ req.head_dim.val ∧ req.head_dim.val ≤ 256 ∧ req.head_dim.val % 16 = 0 ∧
+  req.head_dim = req.value_dim ∧
+  (block_q.val = 64 ∨ (facts.family = .BlackwellTcgen05Tmem ∧ is_bwd = false ∧ block_q.val = 128)) ∧
+  (block_kv.val = 16 ∨ block_kv.val = 32 ∨ block_kv.val = 64) ∧
+  (is_bwd = true → (facts.family = .BlackwellTcgen05Tmem ∨ facts.family = .HopperWgmmaTma) → block_kv.val = 64) ∧
+  sm.val = qsaTcSmemBytes facts.family is_bwd req.has_doc_ids req.dtype block_q.val block_kv.val req.head_dim.val stages.val ∧
+  sm.val ≤ facts.max_smem_bytes.val ∧
+  tm.val ≤ facts.max_tmem_columns.val ∧ tm.val ≤ 512 ∧
+  (facts.family = .BlackwellTcgen05Tmem →
+    (is_bwd = false → block_kv.val + req.head_dim.val ≤ tm.val) ∧
+    (is_bwd = true → req.head_dim.val + max block_kv.val req.head_dim.val ≤ tm.val))
+
+@[step]
+private theorem qsa_id_bits_spec (has_doc_ids : Bool) :
+    codegen.attention.plan.qsa_id_bits has_doc_ids ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.qsa_id_bits
+  split <;> exact (WP.spec_ok _).mpr trivial
+
+@[step]
+private theorem qsa_products_spec (is_bwd : Bool) :
+    codegen.attention.plan.qsa_products is_bwd ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.qsa_products
+  split <;> exact (WP.spec_ok _).mpr trivial
+
+/-- `qsa_step_work` never panics: its counts saturate. -/
+@[step]
+private theorem qsa_step_work_spec (req : codegen.attention.plan.AttentionPlanRequest) (is_bwd : Bool)
+    (block_q block_kv : Std.U32) :
+    codegen.attention.plan.qsa_step_work req is_bwd block_q block_kv ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.qsa_step_work
+  simp only [core.num.U64.saturating_mul, lift, bind_ok]
+  step*
+
+/-- `qsa_ring_stages` never panics. -/
+@[step]
+private theorem qsa_ring_stages_spec (req : codegen.attention.plan.AttentionPlanRequest)
+    (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool) (block_q block_kv : Std.U32) :
+    codegen.attention.plan.qsa_ring_stages req facts is_bwd block_q block_kv ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.qsa_ring_stages
+  split
+  · exact (WP.spec_ok _).mpr trivial
+  · simp only [lift, bind_ok]
+    step*
+
+/-- A QSA tile found with `stages` stages keeps its rows and keys deepened (`deepen_qsa`): at least one stage, and a
+candidate with those it has. -/
+private theorem deepen_qsa_spec (req : codegen.attention.plan.AttentionPlanRequest)
+    (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool) (stages block_q block_kv smem tmem : Std.U32)
+    (h1 : 1 ≤ stages.val) (hok : QsaTc req facts is_bwd block_q block_kv stages smem tmem) :
+    codegen.attention.plan.deepen_qsa req facts is_bwd stages block_q block_kv smem tmem ⦃ t =>
+      1 ≤ t.1.val ∧ t.2.1 = block_q ∧ t.2.2.1 = block_kv ∧
+        QsaTc req facts is_bwd block_q block_kv t.1 t.2.2.2.1 t.2.2.2.2 ⦄ := by
+  unfold codegen.attention.plan.deepen_qsa
+  step as ⟨want⟩
+  apply WP.spec_bind (Pₘ := fun (p : Std.U32 × Std.U32 × Std.U32) =>
+    1 ≤ p.1.val ∧ QsaTc req facts is_bwd block_q block_kv p.1 p.2.1 p.2.2)
+  · unfold codegen.attention.plan.deepen_qsa_loop
+    have h1v : (1#u32 : Std.U32).val = 1 := by decide
+    apply loop.spec_decr_nat
+      (fun (x : Std.U32 × Std.U32 × Std.U32 × Bool) => want.val - x.1.val + (if x.2.2.2 then 1 else 0))
+      (fun x => 1 ≤ x.1.val ∧ QsaTc req facts is_bwd block_q block_kv x.1 x.2.1 x.2.2.1)
+    · rintro ⟨s, sm, tm, f⟩ ⟨hs1, hsok⟩
+      dsimp only at hs1 hsok ⊢
+      unfold codegen.attention.plan.deepen_qsa_loop.body
+      cases f
+      · rw [ite_eq_right Bool.false_ne_true]
+        exact (WP.spec_ok _).mpr ⟨hs1, hsok⟩
+      · rw [ite_eq_left rfl]
+        simp only [lift, bind_ok]
+        by_cases hlt : UScalar.cast .U64 s < want
+        · rw [ite_eq_left hlt]
+          have hlt' : s.val < want.val := by scalar_tac
+          cases ha : U32.checked_add s 1#u32 with
+          | none =>
+            have hdec : want.val - s.val + 0 < want.val - s.val + 1 := by omega
+            exact (WP.spec_ok _).mpr ⟨⟨hs1, hsok⟩, hdec⟩
+          | some next =>
+            have hnext := attn_u32_checked_add_some ha
+            rw [h1v] at hnext
+            apply WP.spec_bind (try_qsa_tensor_core_spec req facts is_bwd block_q block_kv next)
+            intro oo hoo
+            cases oo with
+            | some p =>
+              obtain ⟨psm, ptm⟩ := p
+              have hn1 : 1 ≤ next.val := by omega
+              have hdec : want.val - next.val + 1 < want.val - s.val + 1 := by omega
+              exact (WP.spec_ok _).mpr ⟨⟨hn1, hoo⟩, hdec⟩
+            | none =>
+              have hdec : want.val - s.val + 0 < want.val - s.val + 1 := by omega
+              exact (WP.spec_ok _).mpr ⟨⟨hs1, hsok⟩, hdec⟩
+        · rw [ite_eq_right hlt]
+          exact (WP.spec_ok _).mpr ⟨hs1, hsok⟩
+    · exact ⟨h1, hok⟩
+  · rintro ⟨s, sm, tm⟩ ⟨hs1, hsok⟩
+    exact (WP.spec_ok _).mpr ⟨hs1, rfl, rfl, hsok⟩
 
 @[step]
 private theorem pick_qsa_tc_spec
@@ -3536,7 +3662,7 @@ private theorem pick_qsa_tc_spec
       match o with
       | none => True
       | some t =>
-        1 ≤ t.1.val ∧ t.1.val ≤ 3 ∧
+        1 ≤ t.1.val ∧
         (req.dtype = .Bf16 ∨ req.dtype = .F16) ∧
         16 ≤ req.head_dim.val ∧ req.head_dim.val ≤ 256 ∧ req.head_dim.val % 16 = 0 ∧
         req.head_dim = req.value_dim ∧
@@ -3550,15 +3676,17 @@ private theorem pick_qsa_tc_spec
           (is_bwd = false → t.2.2.1.val + req.head_dim.val ≤ t.2.2.2.2.val) ∧
           (is_bwd = true → req.head_dim.val + max t.2.2.1.val req.head_dim.val ≤ t.2.2.2.2.val)) ⦄ := by
   unfold codegen.attention.plan.pick_qsa_tc
-  step as ⟨full, hf1, hf3⟩
+  step as ⟨full, hf1, _⟩
   step as ⟨o, ho⟩
   cases o with
   | some t =>
     rcases t with ⟨bq, bkv, sm, tm⟩
     dsimp only at ho
-    change ok (some (full, bq, bkv, sm, tm)) ⦃ _ ⦄
-    rw [WP.spec_ok]
-    exact ⟨hf1, hf3, ho⟩
+    apply WP.spec_bind (deepen_qsa_spec req facts is_bwd full bq bkv sm tm hf1 ho)
+    rintro ⟨s', bq', bkv', sm', tm'⟩ ⟨hs1, hbq, hbkv, hok⟩
+    dsimp only at hbq hbkv
+    subst hbq hbkv
+    exact (WP.spec_ok _).mpr ⟨hs1, hok⟩
   | none =>
     step as ⟨o1, ho1⟩
     cases o1 with
@@ -3567,7 +3695,7 @@ private theorem pick_qsa_tc_spec
       dsimp only at ho1
       change ok (some (1#u32, bq, bkv, sm, tm)) ⦃ _ ⦄
       rw [WP.spec_ok]
-      exact ⟨by dsimp only; decide, by dsimp only; decide, by simpa using ho1⟩
+      exact ⟨by dsimp only; decide, by simpa using ho1⟩
     | none => simp only [WP.spec_ok]
 
 set_option maxHeartbeats 800000 in
@@ -3889,7 +4017,7 @@ private theorem plan_attention_qsa_spec
       have hnot_pf : req.kind ≠ .PrefillForward := by rcases hkind with h | h <;> simp [h]
       have hnot_pb : req.kind ≠ .PrefillBackward := by rcases hkind with h | h <;> simp [h]
       have hmk_tc : ∀ (st bq bkv sm tm : U32),
-          1 ≤ st.val → st.val ≤ 3 →
+          1 ≤ st.val →
           (req.dtype = .Bf16 ∨ req.dtype = .F16) →
           16 ≤ req.head_dim.val → req.head_dim.val ≤ 256 → req.head_dim.val % 16 = 0 →
           req.head_dim = req.value_dim →
@@ -3911,7 +4039,7 @@ private theorem plan_attention_qsa_spec
                smem_bytes := sm, tmem_columns := tm, kv_splits := 1#u32,
                page_size := 0#u32, swizzle := .None } : codegen.attention.plan.AttentionLaunchPlan)
             req facts := by
-        intro st bq bkv sm tm hst1 hst3 hbf16 hd16 hd256 hdmod hdeq hbq_ok hbkv_ok hbkv_fam hsm_eq hsm_hw htm_hw htm512 htm_bw
+        intro st bq bkv sm tm hst1 hbf16 hd16 hd256 hdmod hdeq hbq_ok hbkv_ok hbkv_fam hsm_eq hsm_hw htm_hw htm512 htm_bw
         have hbq_pos : bq.val > 0 := by rcases hbq_ok with h | ⟨_, _, h⟩ <;> omega
         have hbkv_pos : bkv.val > 0 := by rcases hbkv_ok with h | h | h <;> omega
         unfold AttentionPlanOk
@@ -3996,11 +4124,11 @@ private theorem plan_attention_qsa_spec
             | some t =>
               rcases t with ⟨st, bq, bkv, sm, tm⟩
               dsimp only at ho
-              obtain ⟨hst1, hst3, hbf16, hd16, hd256, hdmod, hdeq, hbq_ok, hbkv_ok, hbkv_fam,
+              obtain ⟨hst1, hbf16, hd16, hd256, hdmod, hdeq, hbq_ok, hbkv_ok, hbkv_fam,
                 hsm_eq, hsm_hw, htm_hw, htm512, htm_bw⟩ := ho
               change ok (core.result.Result.Ok _) ⦃ _ ⦄
               rw [WP.spec_ok]
-              exact hmk_tc st bq bkv sm tm hst1 hst3 hbf16 hd16 hd256 hdmod hdeq hbq_ok hbkv_ok hbkv_fam
+              exact hmk_tc st bq bkv sm tm hst1 hbf16 hd16 hd256 hdmod hdeq hbq_ok hbkv_ok hbkv_fam
                 hsm_eq hsm_hw htm_hw htm512 htm_bw
         · rw [ite_eq_left rfl, hreq_eq]
           step as ⟨o, ho⟩
@@ -4009,19 +4137,138 @@ private theorem plan_attention_qsa_spec
           | some t =>
             rcases t with ⟨st, bq, bkv, sm, tm⟩
             dsimp only at ho
-            obtain ⟨hst1, hst3, hbf16, hd16, hd256, hdmod, hdeq, hbq_ok, hbkv_ok, hbkv_fam,
+            obtain ⟨hst1, hbf16, hd16, hd256, hdmod, hdeq, hbq_ok, hbkv_ok, hbkv_fam,
               hsm_eq, hsm_hw, htm_hw, htm512, htm_bw⟩ := ho
             change ok (core.result.Result.Ok _) ⦃ _ ⦄
             rw [WP.spec_ok]
-            exact hmk_tc st bq bkv sm tm hst1 hst3 hbf16 hd16 hd256 hdmod hdeq hbq_ok hbkv_ok hbkv_fam
+            exact hmk_tc st bq bkv sm tm hst1 hbf16 hd16 hd256 hdmod hdeq hbq_ok hbkv_ok hbkv_fam
               hsm_eq hsm_hw htm_hw htm512 htm_bw
       · rw [ite_eq_left rfl]
         cases explicit_tc
         · rw [ite_eq_right Bool.false_ne_true, hreq_eq]; exact hscalar_tail
         · rw [ite_eq_left rfl, WP.spec_ok]; trivial
 
-/-- A prefill tile of `rows` rows (a forward's as its family has it where 0) has the stages asked for, or one to three,
-at least one, and is a legal candidate with them. -/
+/-- `gradient_widths` never panics: its sums saturate. -/
+@[step]
+private theorem gradient_widths_spec (makes : codegen.attention.plan.BackwardMakes) (hd dv : Std.U64) :
+    codegen.attention.plan.gradient_widths makes hd dv ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.gradient_widths
+  obtain ⟨kg, qg, _⟩ := makes
+  cases kg <;> cases qg
+  · simp only [Bool.false_eq_true, ↓reduceIte, bind_ok, WP.spec_ok]
+  · simp only [Bool.false_eq_true, ↓reduceIte, bind_ok, WP.spec_ok]
+  · simp only [Bool.false_eq_true, ↓reduceIte, bind_ok, WP.spec_ok]
+  · simp only [↓reduceIte, bind_ok, WP.spec_ok]
+
+/-- `forward_row_bits` never panics: its counts saturate. -/
+@[step]
+private theorem forward_row_bits_spec (keys_staged : Bool) (staged_bits : Std.U64) (values_in_key : Bool)
+    (hd dv bits : Std.U64) :
+    codegen.attention.plan.forward_row_bits keys_staged staged_bits values_in_key hd dv bits ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.forward_row_bits
+  cases keys_staged <;> cases values_in_key
+  · simp only [Bool.false_eq_true, ↓reduceIte, core.num.U64.saturating_mul, bind_ok, WP.spec_ok]
+  · simp only [Bool.false_eq_true, ↓reduceIte, core.num.U64.saturating_mul, bind_ok, WP.spec_ok]
+  · simp only [Bool.false_eq_true, ↓reduceIte, core.num.U64.saturating_mul, bind_ok, WP.spec_ok]
+  · simp only [↓reduceIte, bind_ok, WP.spec_ok]
+
+/-- `forward_held_steps` never panics. -/
+@[step]
+private theorem forward_held_steps_spec (family : codegen.legalize.NvidiaIsaFamily)
+    (block_q block_kv value_dim stages : Std.U32) :
+    codegen.attention.plan.forward_held_steps family block_q block_kv value_dim stages ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.forward_held_steps
+  cases family
+  · exact (WP.spec_ok _).mpr trivial
+  · exact (WP.spec_ok _).mpr trivial
+  · apply WP.spec_bind (blackwell_prefill_consumers_spec block_q)
+    rintro c ⟨hc1, -, -⟩
+    exact WP.spec_mono (blackwell_prefill_lookahead_spec c block_kv value_dim stages 512#u32 hc1) (fun _ _ => trivial)
+  · exact (WP.spec_ok _).mpr trivial
+
+/-- `prefill_step_work` never panics: its counts saturate. -/
+@[step]
+private theorem prefill_step_work_spec (req : codegen.attention.plan.AttentionPlanRequest)
+    (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool) (block_q block_kv stages : Std.U32) :
+    codegen.attention.plan.prefill_step_work req family is_bwd block_q block_kv stages ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.prefill_step_work
+  simp only [core.num.U64.saturating_mul, lift, bind_ok]
+  step as ⟨i, _⟩
+  split <;> step*
+
+/-- `prefill_ring_stages` never panics. -/
+@[step]
+private theorem prefill_ring_stages_spec (req : codegen.attention.plan.AttentionPlanRequest)
+    (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool) (block_q block_kv stages : Std.U32) :
+    codegen.attention.plan.prefill_ring_stages req facts is_bwd block_q block_kv stages ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.prefill_ring_stages
+  split
+  · exact (WP.spec_ok _).mpr trivial
+  · simp only [lift, bind_ok]
+    step*
+
+/-- A tile found with `stages` stages keeps its rows and keys deepened (`deepen_prefill`): at least one stage, and a legal
+candidate with those it has. -/
+private theorem deepen_prefill_spec (req : codegen.attention.plan.AttentionPlanRequest)
+    (facts : codegen.legalize.NvidiaTargetFacts) (is_bwd : Bool) (stages block_q block_kv : Std.U32)
+    (res : codegen.attention.plan.PrefillResources) (h1 : 1 ≤ stages.val)
+    (hok : PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val
+      req.values_in_key req.makes block_q block_kv req.head_dim req.value_dim stages res) :
+    codegen.attention.plan.deepen_prefill req facts is_bwd stages block_q block_kv res ⦃ t =>
+      1 ≤ t.1.val ∧ PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val
+        req.values_in_key req.makes t.2.1 t.2.2.1 req.head_dim req.value_dim t.1 t.2.2.2 ⦄ := by
+  unfold codegen.attention.plan.deepen_prefill
+  step as ⟨want⟩
+  apply WP.spec_bind (Pₘ := fun (p : Std.U32 × codegen.attention.plan.PrefillResources) =>
+    1 ≤ p.1.val ∧ PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val
+      req.values_in_key req.makes block_q block_kv req.head_dim req.value_dim p.1 p.2)
+  · unfold codegen.attention.plan.deepen_prefill_loop
+    have h1v : (1#u32 : Std.U32).val = 1 := by decide
+    apply loop.spec_decr_nat
+      (fun (x : Std.U32 × codegen.attention.plan.PrefillResources × Bool) =>
+        want.val - x.1.val + (if x.2.2 then 1 else 0))
+      (fun x => 1 ≤ x.1.val ∧ PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities
+        req.staged_key_bytes.val req.values_in_key req.makes block_q block_kv req.head_dim req.value_dim x.1 x.2.1)
+    · rintro ⟨s, r, f⟩ ⟨hs1, hsok⟩
+      dsimp only at hs1 hsok ⊢
+      unfold codegen.attention.plan.deepen_prefill_loop.body
+      cases f
+      · rw [ite_eq_right Bool.false_ne_true]
+        exact (WP.spec_ok _).mpr ⟨hs1, hsok⟩
+      · rw [ite_eq_left rfl]
+        simp only [lift, bind_ok]
+        by_cases hlt : UScalar.cast .U64 s < want
+        · rw [ite_eq_left hlt]
+          have hlt' : s.val < want.val := by scalar_tac
+          cases ha : U32.checked_add s 1#u32 with
+          | none =>
+            refine (WP.spec_ok _).mpr ⟨⟨hs1, hsok⟩, ?_⟩
+            show want.val - s.val + 0 < want.val - s.val + 1
+            omega
+          | some next =>
+            have hnext := attn_u32_checked_add_some ha
+            rw [h1v] at hnext
+            apply WP.spec_bind (try_prefill_candidate_spec facts is_bwd req.dtype req.mask block_q block_kv
+              req.head_dim req.value_dim next req.keeps_probabilities req.staged_key_bytes req.values_in_key req.makes)
+            intro rr hrr
+            cases rr with
+            | Ok deeper =>
+              have hn1 : 1 ≤ next.val := by omega
+              have hdec : want.val - next.val + 1 < want.val - s.val + 1 := by omega
+              exact (WP.spec_ok _).mpr ⟨⟨hn1, hrr⟩, hdec⟩
+            | Err _ =>
+              refine (WP.spec_ok _).mpr ⟨⟨hs1, hsok⟩, ?_⟩
+              show want.val - s.val + 0 < want.val - s.val + 1
+              omega
+        · rw [ite_eq_right hlt]
+          exact (WP.spec_ok _).mpr ⟨hs1, hsok⟩
+    · exact ⟨h1, hok⟩
+  · rintro ⟨s, r⟩ ⟨hs1, hsok⟩
+    exact (WP.spec_ok _).mpr ⟨hs1, hsok⟩
+
+/-- A prefill tile of `rows` rows (a forward's as its family has it where 0) has the stages asked for, or else as many
+as its emission overlaps or as fit, deepened to those its part's latencies take where they fit: at least one, and a
+legal candidate with them. -/
 @[step]
 private theorem pick_prefill_staged_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
@@ -4062,7 +4309,16 @@ private theorem pick_prefill_staged_spec
     cases r with
     | Ok t =>
       obtain ⟨bq, bkv, res⟩ := t
-      exact (WP.spec_ok _).mpr ⟨hs1, hsone, hr⟩
+      dsimp only
+      cases ringless
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        split
+        · exact (WP.spec_ok _).mpr ⟨hs1, hsone, hr⟩
+        · apply WP.spec_bind (deepen_prefill_spec req facts1 is_bwd s bq bkv res hs1 hr)
+          rintro ⟨s', bq', bkv', res'⟩ ⟨hs1', hok'⟩
+          exact (WP.spec_ok _).mpr ⟨hs1', fun hd => absurd (hring.trans hd) (by decide), hok'⟩
+      · simp only [↓reduceIte]
+        exact (WP.spec_ok _).mpr ⟨hs1, hsone, hr⟩
     | Err e =>
       dsimp only
       split

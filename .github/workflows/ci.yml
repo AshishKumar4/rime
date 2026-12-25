@@ -51,7 +51,6 @@ jobs:
     if: ${{ !inputs.upload_artifacts && (github.event_name == 'push' || github.ref != 'refs/heads/main') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    continue-on-error: true
     permissions:
       actions: read
       contents: read
@@ -67,6 +66,8 @@ jobs:
         if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           release=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?head_sha=$GITHUB_SHA&event=push" \
@@ -78,27 +79,49 @@ jobs:
             exit
           fi
           shas="$GITHUB_SHA"
-          # For a clean merge commit with zero file overlap between parent 1 and parent 2, inherit jobs that
-          # already passed on parent 2 (the landed branch tip) so main does not repeat identical branch CI.
+          # For a clean 2-parent merge commit where one parent is the previous main tip (github.event.before) and
+          # the other is the landed branch tip with zero file overlap and no extra merge-commit edits, inherit jobs
+          # that already passed on the branch parent alone (never on the previous main tip).
           parents=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.parents | map(.sha) | join(" ")')
           read -r p1 p2 p3 <<< "$parents"
-          if [ -n "${p1:-}" ] && [ -n "${p2:-}" ] && [ -z "${p3:-}" ]; then
-            if f1_raw=$(gh api "repos/$GITHUB_REPOSITORY/compare/$p2...$p1" --jq '[.files[]?.filename] | .[]') \
-              && f2_raw=$(gh api "repos/$GITHUB_REPOSITORY/compare/$p1...$p2" --jq '[.files[]?.filename] | .[]'); then
-              f1=$(printf '%s\n' "$f1_raw" | sed '/^$/d' | LC_ALL=C sort -u)
-              f2=$(printf '%s\n' "$f2_raw" | sed '/^$/d' | LC_ALL=C sort -u)
-              n1=$([ -n "$f1" ] && printf '%s\n' "$f1" | wc -l || echo 0)
-              n2=$([ -n "$f2" ] && printf '%s\n' "$f2" | wc -l || echo 0)
-              if [ "$n2" -gt 0 ] && [ "$n1" -lt 300 ] && [ "$n2" -lt 300 ] && [ -z "$(LC_ALL=C comm -12 <(printf '%s\n' "$f1") <(printf '%s\n' "$f2"))" ]; then
-                shas="$shas $p2"
-                echo "disjoint merge: also checking passed jobs on branch parent $p2"
+          base=""
+          branch=""
+          if [ -n "${p1:-}" ] && [ -n "${p2:-}" ] && [ -z "${p3:-}" ] \
+            && [ -n "${BEFORE:-}" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            if [ "$p1" = "$BEFORE" ] && [ "$p2" != "$BEFORE" ]; then
+              base="$p1"
+              branch="$p2"
+            elif [ "$p2" = "$BEFORE" ] && [ "$p1" != "$BEFORE" ]; then
+              base="$p2"
+              branch="$p1"
+            fi
+          fi
+          if [ -n "$branch" ]; then
+            if f_base_raw=$(gh api "repos/$GITHUB_REPOSITORY/compare/$branch...$base" --jq '[.files[]?.filename] | .[]') \
+              && f_branch_raw=$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...$branch" --jq '[.files[]?.filename] | .[]') \
+              && f_head_raw=$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...$GITHUB_SHA" --jq '[.files[]?.filename] | .[]'); then
+              f_base=$(printf '%s\n' "$f_base_raw" | sed '/^$/d' | LC_ALL=C sort -u)
+              f_branch=$(printf '%s\n' "$f_branch_raw" | sed '/^$/d' | LC_ALL=C sort -u)
+              f_head=$(printf '%s\n' "$f_head_raw" | sed '/^$/d' | LC_ALL=C sort -u)
+              n_base=$([ -n "$f_base" ] && printf '%s\n' "$f_base" | wc -l || echo 0)
+              n_branch=$([ -n "$f_branch" ] && printf '%s\n' "$f_branch" | wc -l || echo 0)
+              n_head=$([ -n "$f_head" ] && printf '%s\n' "$f_head" | wc -l || echo 0)
+              if [ "$n_branch" -gt 0 ] && [ "$n_base" -lt 300 ] && [ "$n_branch" -lt 300 ] && [ "$n_head" -lt 300 ] \
+                && [ "$f_head" = "$f_branch" ] \
+                && [ -z "$(LC_ALL=C comm -12 <(printf '%s\n' "$f_base") <(printf '%s\n' "$f_branch"))" ]; then
+                shas="$shas $branch"
+                echo "disjoint merge over $base: also checking passed jobs on branch parent $branch"
               fi
             fi
           fi
           jobs=$(for sha in $shas; do
+            if [ "$sha" = "$GITHUB_SHA" ]; then
+              ev_filter='(.event == "workflow_dispatch" or .event == "push")'
+            else
+              ev_filter='(.event == "workflow_dispatch")'
+            fi
             runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$sha" \
-              --jq ".workflow_runs[] | select(.id != $GITHUB_RUN_ID
-                and (.event == \"workflow_dispatch\" or .event == \"push\")) | .id")
+              --jq ".workflow_runs[] | select(.id != $GITHUB_RUN_ID and $ev_filter) | .id")
             for run in $runs; do
               gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" --jq '.jobs[]
                 | select(.conclusion == "success") | {
@@ -117,13 +140,17 @@ jobs:
           done | sort -u | tr '\n' ' ')
           echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
           echo "passed already: ${jobs:-nothing}"
+          if [ "$EVENT_NAME" = "push" ] && [ -z "$(printf '%s' "$jobs" | tr -d '[:space:]')" ]; then
+            echo "::error::main push $GITHUB_SHA has no green branch CI run (before=${BEFORE:-none}, branch=${branch:-none}); run branch CI before pushing to main"
+            exit 1
+          fi
 
   # Branch runs and pushes to main build and test Linux x86-64 fast checks only.
   # Full 4-OS matrix and packaging run only when called by release.yml (inputs.upload_artifacts).
   rust-and-packaging:
     name: Build, test & package (${{ matrix.name }}, ${{ matrix.part }})
     needs: passed
-    if: ${{ !cancelled() && !(contains(needs.passed.outputs.jobs, 'tests') && inputs.job != 'packages' && !inputs.upload_artifacts) && !(contains(needs.passed.outputs.jobs, 'tests') && contains(needs.passed.outputs.jobs, 'packages')) && (!inputs.job || inputs.job == 'all' || inputs.job == 'rust' || inputs.job == 'packages') }}
+    if: ${{ !cancelled() && needs.passed.result != 'failure' && !(contains(needs.passed.outputs.jobs, 'tests') && inputs.job != 'packages' && !inputs.upload_artifacts) && !(contains(needs.passed.outputs.jobs, 'tests') && contains(needs.passed.outputs.jobs, 'packages')) && (!inputs.job || inputs.job == 'all' || inputs.job == 'rust' || inputs.job == 'packages') }}
     concurrency:
       group: ${{ matrix.name }}-${{ matrix.part }}-${{ needs.passed.outputs.lane || github.run_id }}
       queue: max
@@ -410,7 +437,7 @@ jobs:
   verus:
     name: Verus SMT verification
     needs: passed
-    if: ${{ !cancelled() && !contains(needs.passed.outputs.jobs, 'verus') && (!inputs.job || inputs.job == 'all' || inputs.job == 'verus') }}
+    if: ${{ !cancelled() && needs.passed.result != 'failure' && !contains(needs.passed.outputs.jobs, 'verus') && (!inputs.job || inputs.job == 'all' || inputs.job == 'verus') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -436,7 +463,7 @@ jobs:
   miri:
     name: Miri UB checks
     needs: passed
-    if: ${{ !cancelled() && !contains(needs.passed.outputs.jobs, 'miri') && (!inputs.job || inputs.job == 'all' || inputs.job == 'miri') && ((github.ref == 'refs/heads/main' || inputs.upload_artifacts) || inputs.job == 'miri') }}
+    if: ${{ !cancelled() && needs.passed.result != 'failure' && !contains(needs.passed.outputs.jobs, 'miri') && (!inputs.job || inputs.job == 'all' || inputs.job == 'miri') && ((github.ref == 'refs/heads/main' || inputs.upload_artifacts) || inputs.job == 'miri') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -465,7 +492,7 @@ jobs:
   kani:
     name: Kani harnesses
     needs: passed
-    if: ${{ !cancelled() && !contains(needs.passed.outputs.jobs, 'kani') && (!inputs.job || inputs.job == 'all' || inputs.job == 'kani') }}
+    if: ${{ !cancelled() && needs.passed.result != 'failure' && !contains(needs.passed.outputs.jobs, 'kani') && (!inputs.job || inputs.job == 'all' || inputs.job == 'kani') }}
     concurrency:
       group: kani-${{ needs.passed.outputs.lane || github.run_id }}
       queue: max
@@ -538,7 +565,7 @@ jobs:
   lean:
     name: Aeneas Lean 4 proofs & audit
     needs: passed
-    if: ${{ !cancelled() && !contains(needs.passed.outputs.jobs, 'lean') && (!inputs.job || inputs.job == 'all' || inputs.job == 'lean') }}
+    if: ${{ !cancelled() && needs.passed.result != 'failure' && !contains(needs.passed.outputs.jobs, 'lean') && (!inputs.job || inputs.job == 'all' || inputs.job == 'lean') }}
     concurrency:
       group: lean-${{ needs.passed.outputs.lane || github.run_id }}
       queue: max
@@ -599,5 +626,5 @@ jobs:
   runtime:
     name: Runtime
     needs: [passed, rust-and-packaging, verus, miri, kani, lean]
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && !contains(needs.passed.outputs.jobs, 'runtime') }}
+    if: ${{ !cancelled() && needs.passed.result != 'failure' && needs.rust-and-packaging.result != 'failure' && needs.verus.result != 'failure' && needs.miri.result != 'failure' && needs.kani.result != 'failure' && needs.lean.result != 'failure' && github.event_name == 'push' && github.ref == 'refs/heads/main' && !contains(needs.passed.outputs.jobs, 'runtime') }}
     uses: ./.github/workflows/runtime.yml

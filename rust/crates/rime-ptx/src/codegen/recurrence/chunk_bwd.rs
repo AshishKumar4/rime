@@ -14,7 +14,9 @@
 //! Both read the layer's operands as it holds them, `[B, T, H, D]` (`heads`): the queries and keys a key head's,
 //! read in place by its `Hv / Hk` value heads, the rest and every gradient a value head's (a key head's own the
 //! caller's sum of its value heads'); the chunks' states are the forward's entering ones (`ChunkFwdH`'s,
-//! `H_c` at chunk `c`, the first the initial state).
+//! `H_c` at chunk `c`, the first the initial state). A packed row's chunk holds its documents whole or in part
+//! (`heads::TABLE_WORDS`), each pullback the forward's: the scores' pairs one document's, the entering state's
+//! gradient its first document's rows', the leaving state's adjoint its last document's.
 
 use rime_facts::TargetSm;
 
@@ -37,10 +39,11 @@ use crate::codegen::recurrence::{
     legalize_recurrence_request,
 };
 use crate::codegen::recurrence::heads::{
-    CHUNK, Column, SPAN_F32, SPAN_PRED, SPAN_U32, SPAN_U64, chunk_grid, chunk_states, decay_operand, emit_batch_rows,
-    emit_chunk_count, emit_chunk_reset, emit_chunk_span, emit_each_element, emit_fork_entry, emit_heads,
-    emit_entry_block, emit_entry_element, emit_launch_chunk, emit_load_chunk, emit_row_address, emit_slot_block,
-    emit_slot_element, head_state,
+    CHUNK, Column, SPAN_F32, SPAN_PRED, SPAN_U32, SPAN_U64, chunk_grid, chunk_states, decay_operand,
+    documents_within, emit_batch_rows, emit_chunk_count, emit_chunk_span, emit_chunk_starts,
+    emit_document_end_row, emit_document_first_row, emit_each_element, emit_first_document, emit_fork_entry,
+    emit_heads, emit_entry_block, emit_entry_element, emit_last_document, emit_launch_chunk, emit_load_chunk,
+    emit_one_document_throughout, emit_row_address, emit_slot_block, emit_slot_element, head_state,
     leading_operand, pointer, push_chunk_table,
     scalar, slot_states, table_tag, token_operand, token_stride, value_head_rows,
 };
@@ -59,10 +62,10 @@ pub struct ChunkRecurrenceBwdSpec {
     /// The keys' (and queries') heads, each read by `num_heads / key_heads` value heads (`Hk < Hv`, grouped
     /// queries); zero, the value heads' own.
     pub requested_key_heads: u32,
-    /// A packed row's chunks: the entries of the table each launch reads as its last operand (`S32 [B, NC, 3]`,
-    /// each chunk's first token, its tokens and whether it starts a document), so a document starts a chunk of its
-    /// own and its state enters as zero, the table's chunks past a row's last of no tokens; zero, a row's tokens in
-    /// turn, `ceil(T / C)` chunks.
+    /// A packed row's chunks: the entries of the table each launch reads as its last operand (`S32 [B, NC, 4]`,
+    /// `heads::TABLE_WORDS`: each chunk's first token, its tokens and the 64-bit mask of the rows starting a
+    /// document in it), so each document's state enters as zero at its first row, whole in a chunk or in part, the
+    /// table's chunks past a row's last of no tokens; zero, a row's tokens in turn, `ceil(T / C)` chunks.
     pub requested_chunks: u32,
     /// Whether the delta rule's correction reads along reads of its own, `R` (the keys' heads and width, the WY
     /// launch's and its backward's operand after the decays): an erase along a read, `S' = (I - beta k r^T) D S +
@@ -83,6 +86,11 @@ pub struct ChunkRecurrenceBwdSpec {
     /// reads it wider than the tokens (an epilogue's sum, the earlier shards' states a sequence split adds) and
     /// rounds it once; false, in the tokens' dtype. Every other launch reads the tokens alone.
     pub wide: bool,
+    /// Whether the output's launch weighs each token's own write (`F32 [Hv, Dk]` after the decays, `p_own`;
+    /// RWKV6's bonus `u`): its scores' diagonal `S[i, i] = sum_d Q[i, d] own[d] K[i, d]`, undecayed, the place a
+    /// readout before the update leaves empty, so `o_i = q_i^T S_{i-1} + (q_i^T diag(own) k_i) v_i`; none
+    /// elsewhere (its gradient is the caller's, elementwise a token).
+    pub own: bool,
     pub req: RecurrencePlanRequest,
 }
 
@@ -250,6 +258,14 @@ impl ChunkRecurrenceBwdSpec {
                         | RecurrenceKernelKind::ChunkBwdDqDh
                         | RecurrenceKernelKind::ChunkBwdWyKey
                 ))
+    }
+
+    /// Whether the launch takes the own write's weight `spec` asks of it (`own`): the output's alone, under a readout
+    /// before the update.
+    pub const fn own_taken(&self) -> bool {
+        !self.own
+            || (matches!(self.req.kind, RecurrenceKernelKind::ChunkOutput)
+                && matches!(self.readout, ChunkReadout::Before))
     }
 
     /// Whether the launch takes the table of memories `spec` asks of it (`slots`): the states' walk (its given
@@ -879,7 +895,7 @@ fn plan_chunk_bwd_dq_dh_internal(
     if !matches!(spec.req.kind, RecurrenceKernelKind::ChunkBwdDqDh) {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
-    if !spec.reads_taken() || !spec.gated_taken() || !spec.slots_taken() || !spec.readout_taken() {
+    if !spec.reads_taken() || !spec.gated_taken() || !spec.slots_taken() || !spec.readout_taken() || !spec.own_taken() {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
@@ -1053,6 +1069,11 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
     let by_threads = matches!(req.decay, DecayKind::PerKeyDim);
     let readout = spec.readout;
     let gram = if by_threads { "%r_s_addr" } else { "%r_q_addr" };
+    let decays = !matches!(req.decay, DecayKind::None);
+    let documents = documents_within(spec);
+    // Whether steps 3-4 scale `K_c`, `Q_c` and the carried adjoint in place: under a decay, or where a packed
+    // chunk's documents cut them (`documents`).
+    let scaled = decays || documents;
     // The operands of a chunk lie together from `g_off` to `s_off`. The first stage is followed by the buffers of
     // the chunk being worked on, and the second comes after those.
     let ring = StepRing {
@@ -1309,6 +1330,8 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         // leaves the state's gradient as it is, its slice of the tape zero (step 1).
         emit_chunk_span(body, spec, c, "%r_cidx", "%r_valid", "%rd_cidx");
         if spec.requested_chunks > 0 {
+            // The documents starting at the chunk's rows (`%p_reset` its first row's, read at the chunk's end).
+            emit_chunk_starts(body, spec, "%r_cidx");
             body.push("setp.eq.u32 %p_oob, %r_valid, 0;".into());
         }
         body.push(format!("mul.lo.u64 %rd_dvn_c, %rd_cidx, {};", token_stride(hv, dv) * 2));
@@ -1396,6 +1419,11 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             body.push(format!("rem.u32 %r_lc, %r_i, {c};"));
             body.push("mov.f32 %f_sum, 0f00000000;".into());
             emit_readout_mask(body, readout, "%p_oob_s", "%r_lc", "%r_lr");
+            if documents {
+                emit_document_first_row(body, "%r_dfirst", "%r_lr");
+                body.push("setp.ge.u32 %p_doc, %r_lc, %r_dfirst;".into());
+                body.push("and.pred %p_oob_s, %p_oob_s, %p_doc;".into());
+            }
             body.push("@!%p_oob_s bra L_SPKD_ST;".into());
             body.push("mov.u32 %r_d, 0;".into());
             body.push("L_SPKD_D:".into());
@@ -1446,11 +1474,11 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             body.push("L_SPKD_END:".into());
         } else {
             // Tensor-core `S = Q_c @ K_c^T` (`[64, dk_pad] @ [64, dk_pad]^T`).
-            // Without decay, steps 3-4 are skipped and `DH_QDO_0_0` runs next on a disjoint TMEM
+            // Without decay or documents, steps 3-4 are skipped and `DH_QDO_0_0` runs next on a disjoint TMEM
             // column without modifying `Q_c` or `K_c`, so Blackwell overlaps both before waiting.
             emit_rec_bwd_tc_mma_ss(
                 body, family, GRAM, req.dtype, c, dk_pad, "%r_q_addr", 0, dk_pad * 2, false,
-                "%r_k_addr", 0, dk_pad * 2, false, false, matches!(req.decay, DecayKind::None), "S_QK",
+                "%r_k_addr", 0, dk_pad * 2, false, false, !scaled, "S_QK",
             );
         }
         if by_threads || !is_bw {
@@ -1461,8 +1489,9 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             body.push("bar.sync 0;".into());
         }
 
-        // 3. Scale `K_c` in-place to `K_dec[i, d] = K_c[i, d] * exp2(g_end[d] - g[i, d])`.
-        if !matches!(req.decay, DecayKind::None) {
+        // 3. Scale `K_c` in-place to `K_dec[i, d] = K_c[i, d] * exp2(g_end[d] - g[i, d])`, a packed chunk's rows
+        //    before its last document zero (the leaving state its last document's).
+        if scaled {
             body.push("mov.u32 %r_i, %r_tid;".into());
             body.push("L_KDEC:".into());
             body.push(format!("setp.ge.u32 %p_done, %r_i, {};", c * dk));
@@ -1483,7 +1512,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
                 body.push("shl.b32 %r_soff, %r_lr, 2;".into());
                 body.push("add.u32 %r_gptr, %r_g_addr, %r_soff;".into());
                 body.push("ld.shared.f32 %f_gi, [%r_gptr];".into());
-            } else {
+            } else if decays {
                 body.push(format!("mad.lo.u32 %r_idx, {}, {dk}, %r_lc;", c - 1));
                 body.push("shl.b32 %r_soff, %r_idx, 2;".into());
                 body.push("add.u32 %r_gptr, %r_g_addr, %r_soff;".into());
@@ -1493,9 +1522,15 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
                 body.push("add.u32 %r_gptr, %r_g_addr, %r_soff;".into());
                 body.push("ld.shared.f32 %f_gi, [%r_gptr];".into());
             }
-            body.push("sub.f32 %f_dg, %f_gend, %f_gi;".into());
-            body.push(format!("{ex2} %f_dg, %f_dg;"));
-            body.push("mul.f32 %f_kv, %f_kv, %f_dg;".into());
+            if decays {
+                body.push("sub.f32 %f_dg, %f_gend, %f_gi;".into());
+                body.push(format!("{ex2} %f_dg, %f_dg;"));
+                body.push("mul.f32 %f_kv, %f_kv, %f_dg;".into());
+            }
+            if documents {
+                emit_last_document(body, "%p_doc", "%r_lr");
+                body.push("selp.f32 %f_kv, %f_kv, 0f00000000, %p_doc;".into());
+            }
             emit_pack_f32_to_16(body, "%f_kv", req.dtype);
             body.push("st.shared.b16 [%r_saddr], %h0;".into());
             body.push("add.u32 %r_i, %r_i, 128;".into());
@@ -1508,22 +1543,33 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         }
 
         // 4. Decay `smem_dh_f32[d, v] *= exp2(g_end[d])` and scale `Q_c` in-place to `Q_dec = Q_c * exp2(gq)`, its
-        //    exponent the readout's.
-        if !matches!(req.decay, DecayKind::None) {
+        //    exponent the readout's: a packed chunk's carried adjoint none where a document starts past its first
+        //    row (its entering state reaching its last document none), its queries past its first document zero.
+        if scaled {
             body.push("mov.u32 %r_i, %r_tid;".into());
             body.push("L_DHDEC:".into());
             body.push(format!("setp.ge.u32 %p_done, %r_i, {};", dk * bv));
             body.push("@%p_done bra L_DHDECE;".into());
             body.push(format!("div.u32 %r_lr, %r_i, {bv};"));
-            if matches!(req.decay, DecayKind::PerHead) {
-                body.push(format!("ld.shared.f32 %f_gend, [%r_g_addr + {}];", (c - 1) * 4));
-            } else {
-                body.push(format!("mad.lo.u32 %r_idx, {}, {dk}, %r_lr;", c - 1));
-                body.push("shl.b32 %r_soff, %r_idx, 2;".into());
-                body.push("add.u32 %r_gptr, %r_g_addr, %r_soff;".into());
-                body.push("ld.shared.f32 %f_gend, [%r_gptr];".into());
+            match req.decay {
+                DecayKind::PerHead => body.push(format!("ld.shared.f32 %f_gend, [%r_g_addr + {}];", (c - 1) * 4)),
+                DecayKind::PerKeyDim => {
+                    body.push(format!("mad.lo.u32 %r_idx, {}, {dk}, %r_lr;", c - 1));
+                    body.push("shl.b32 %r_soff, %r_idx, 2;".into());
+                    body.push("add.u32 %r_gptr, %r_g_addr, %r_soff;".into());
+                    body.push("ld.shared.f32 %f_gend, [%r_gptr];".into());
+                }
+                DecayKind::None => {}
             }
-            body.push(format!("{ex2} %f_dg, %f_gend;"));
+            if decays {
+                body.push(format!("{ex2} %f_dg, %f_gend;"));
+            } else {
+                body.push("mov.f32 %f_dg, 0f3F800000;".into());
+            }
+            if documents {
+                emit_one_document_throughout(body, "%p_doc");
+                body.push("selp.f32 %f_dg, %f_dg, 0f00000000, %p_doc;".into());
+            }
             body.push("shl.b32 %r_soff, %r_i, 2;".into());
             body.push("add.u32 %r_saddr, %r_dhf_addr, %r_soff;".into());
             body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
@@ -1548,10 +1594,16 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             }
             body.push("ld.shared.b16 %h0, [%r_saddr];".into());
             emit_unpack_16_to_f32(body, "%f_qv", req.dtype);
-            let key = by_threads.then_some(("%r_lc", dk));
-            emit_query_exponent(body, readout, "%f_gi", "%r_g_addr", "%r_lr", key, ("%r_idx", "%r_gptr"));
-            body.push(format!("{ex2} %f_dg, %f_gi;"));
-            body.push("mul.f32 %f_qv, %f_qv, %f_dg;".into());
+            if decays {
+                let key = by_threads.then_some(("%r_lc", dk));
+                emit_query_exponent(body, readout, "%f_gi", "%r_g_addr", "%r_lr", key, ("%r_idx", "%r_gptr"));
+                body.push(format!("{ex2} %f_dg, %f_gi;"));
+                body.push("mul.f32 %f_qv, %f_qv, %f_dg;".into());
+            }
+            if documents {
+                emit_first_document(body, "%p_doc", "%r_lr");
+                body.push("selp.f32 %f_qv, %f_qv, 0f00000000, %p_doc;".into());
+            }
             emit_pack_f32_to_16(body, "%f_qv", req.dtype);
             body.push("st.shared.b16 [%r_saddr], %h0;".into());
             body.push("add.u32 %r_i, %r_i, 128;".into());
@@ -1592,6 +1644,9 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
                 if matches!(req.decay, DecayKind::PerHead) {
                     emit_query_exponent(body, readout, "%f_gi", "%r_g_addr", "%r_lrow", None, ("%r_soff", "%r_saddr"));
                 }
+                if documents {
+                    emit_document_first_row(body, "%r_dfirst", "%r_lrow");
+                }
                 for c8 in 0..(c / 8) {
                     let col0 = c8 * 8;
                     body.push(format!("add.u32 %r_tcol, %r_tmem_row, {};", GRAM_COLUMN + col0));
@@ -1604,6 +1659,10 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
                     for j in 0..8u32 {
                         let col = col0 + j;
                         emit_readout_mask(body, readout, "%p_in", &col.to_string(), "%r_lrow");
+                        if documents {
+                            body.push(format!("setp.ge.u32 %p_doc, {col}, %r_dfirst;"));
+                            body.push("and.pred %p_in, %p_in, %p_doc;".into());
+                        }
                         if matches!(req.decay, DecayKind::PerHead) {
                             body.push(format!("ld.shared.f32 %f_gj, [%r_g_addr + {}];", col * 4));
                             body.push("sub.f32 %f_dg, %f_gi, %f_gj;".into());
@@ -1626,9 +1685,13 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
                 }
                 body.push("tcgen05.fence::before_thread_sync;".into());
             } else {
+                if documents {
+                    emit_document_first_row(body, "%r_dfirst", "%r_row0");
+                    emit_document_first_row(body, "%r_dfirst1", "%r_row1");
+                }
                 for g in 0..(c / 8) {
                     let r0 = g * 4;
-                    for (ri, row_r) in [(0u32, "%r_row0"), (1u32, "%r_row1")] {
+                    for (ri, row_r, first) in [(0u32, "%r_row0", "%r_dfirst"), (1u32, "%r_row1", "%r_dfirst1")] {
                         if matches!(req.decay, DecayKind::PerHead) {
                             let scratch = ("%r_soff", "%r_saddr");
                             emit_query_exponent(body, readout, "%f_gi", "%r_g_addr", row_r, None, scratch);
@@ -1637,6 +1700,10 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
                             let f = r0 + ri * 2 + d;
                             body.push(format!("add.u32 %r_dc, %r_c2, {};", g * 8 + d));
                             emit_readout_mask(body, readout, "%p_in", "%r_dc", row_r);
+                            if documents {
+                                body.push(format!("setp.ge.u32 %p_doc, %r_dc, {first};"));
+                                body.push("and.pred %p_in, %p_in, %p_doc;".into());
+                            }
                             if matches!(req.decay, DecayKind::PerHead) {
                                 body.push("shl.b32 %r_soff, %r_dc, 2;".into());
                                 body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
@@ -1805,8 +1872,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             body.push("L_CHUNK_SKIP:".into());
         } else if spec.requested_chunks > 0 {
             // A chunk starting a document entered its state as zero: the state before it, another document's,
-            // takes none of its gradient.
-            emit_chunk_reset(body, spec, "%r_cidx");
+            // takes none of its gradient (`%p_reset`, read at the chunk's start).
             body.push("@!%p_reset bra L_CHUNK_SKIP;".into());
             body.push("mov.u32 %r_i, %r_tid;".into());
             body.push("L_RESET_DH:".into());
@@ -1968,7 +2034,7 @@ fn plan_chunk_bwd_wy_key_internal(
     if !matches!(spec.req.kind, RecurrenceKernelKind::ChunkBwdWyKey) {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
-    if !spec.reads_taken() || !spec.gated_taken() || !spec.slots_taken() || !spec.readout_taken() {
+    if !spec.reads_taken() || !spec.gated_taken() || !spec.slots_taken() || !spec.readout_taken() || !spec.own_taken() {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
@@ -2143,6 +2209,8 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     // in every other readout.
     let readout = spec.readout;
     let before = matches!(readout, ChunkReadout::Before);
+    let decays = !matches!(req.decay, DecayKind::None);
+    let documents = documents_within(spec);
     let g_off = layout.g_off;
     let ds_off = layout.ds_off;
     let dq_off = layout.dq_off;
@@ -2481,47 +2549,69 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     body.push("L_VLOOP_END:".into());
 
     // 2. Scale inter-chunk `dQ_inter[i, d] *= exp2(gq[i, d])` (the readout's query exponent), `dK_inter[i, d] *=
-    //    exp2(g_end[d] - g[i, d])`, and stage `Q_c[C, dk]` into `stage_a` and `K_c[C, dk]` into `stage_b`.
+    //    exp2(g_end[d] - g[i, d])`, and stage `Q_c[C, dk]` into `stage_a` and `K_c[C, dk]` into `stage_b`: a packed
+    //    chunk's `dQ_inter` past its first document zero (the entering state its first document's) and `dK_inter`
+    //    before its last document zero (the leaving state its last's).
     emit_stage_gmem_2d_16(&mut body, "%rd_q_c", "%r_sa_addr", c, dk, dk, hk * dk, core_matrix, "QC");
     emit_stage_gmem_2d_16(&mut body, "%rd_k_c", "%r_sb_addr", c, dk, dk, hk * dk, core_matrix, "KC");
-    if !matches!(req.decay, DecayKind::None) {
+    if decays || documents {
         body.push("mov.u32 %r_i, %r_tid;".into());
         body.push("L_SCALE_INTER:".into());
         body.push(format!("setp.ge.u32 %p_done, %r_i, {};", c * dk));
         body.push("@%p_done bra L_SCALE_INTER_E;".into());
         body.push(format!("div.u32 %r_lr, %r_i, {dk};"));
         body.push(format!("rem.u32 %r_lc, %r_i, {dk};"));
-        if matches!(req.decay, DecayKind::PerHead) {
-            body.push(format!("ld.shared.f32 %f_gend, [%r_g_addr + {}];", (c - 1) * 4));
-            body.push("shl.b32 %r_soff, %r_lr, 2;".into());
-            body.push("add.u32 %r_gptr, %r_g_addr, %r_soff;".into());
-            body.push("ld.shared.f32 %f_gi, [%r_gptr];".into());
-        } else {
-            body.push(format!("mad.lo.u32 %r_idx, {}, {dk}, %r_lc;", c - 1));
-            body.push("shl.b32 %r_soff, %r_idx, 2;".into());
-            body.push("add.u32 %r_gptr, %r_g_addr, %r_soff;".into());
-            body.push("ld.shared.f32 %f_gend, [%r_gptr];".into());
-            body.push(format!("mad.lo.u32 %r_idx, %r_lr, {dk}, %r_lc;"));
-            body.push("shl.b32 %r_soff, %r_idx, 2;".into());
-            body.push("add.u32 %r_gptr, %r_g_addr, %r_soff;".into());
-            body.push("ld.shared.f32 %f_gi, [%r_gptr];".into());
+        match req.decay {
+            DecayKind::PerHead => {
+                body.push(format!("ld.shared.f32 %f_gend, [%r_g_addr + {}];", (c - 1) * 4));
+                body.push("shl.b32 %r_soff, %r_lr, 2;".into());
+                body.push("add.u32 %r_gptr, %r_g_addr, %r_soff;".into());
+                body.push("ld.shared.f32 %f_gi, [%r_gptr];".into());
+            }
+            DecayKind::PerKeyDim => {
+                body.push(format!("mad.lo.u32 %r_idx, {}, {dk}, %r_lc;", c - 1));
+                body.push("shl.b32 %r_soff, %r_idx, 2;".into());
+                body.push("add.u32 %r_gptr, %r_g_addr, %r_soff;".into());
+                body.push("ld.shared.f32 %f_gend, [%r_gptr];".into());
+                body.push(format!("mad.lo.u32 %r_idx, %r_lr, {dk}, %r_lc;"));
+                body.push("shl.b32 %r_soff, %r_idx, 2;".into());
+                body.push("add.u32 %r_gptr, %r_g_addr, %r_soff;".into());
+                body.push("ld.shared.f32 %f_gi, [%r_gptr];".into());
+            }
+            DecayKind::None => {}
         }
-        let query = if before {
-            let key = matches!(req.decay, DecayKind::PerKeyDim).then_some(("%r_lc", dk));
-            emit_query_exponent(&mut body, readout, "%f_gq", "%r_g_addr", "%r_lr", key, ("%r_idx", "%r_gptr"));
-            "%f_gq"
+        if decays {
+            let query = if before {
+                let key = matches!(req.decay, DecayKind::PerKeyDim).then_some(("%r_lc", dk));
+                emit_query_exponent(&mut body, readout, "%f_gq", "%r_g_addr", "%r_lr", key, ("%r_idx", "%r_gptr"));
+                "%f_gq"
+            } else {
+                "%f_gi"
+            };
+            body.push(format!("{ex2} %f_dg, {query};"));
         } else {
-            "%f_gi"
-        };
-        body.push(format!("{ex2} %f_dg, {query};"));
+            body.push("mov.f32 %f_dg, 0f3F800000;".into());
+        }
+        if documents {
+            emit_first_document(&mut body, "%p_doc", "%r_lr");
+            body.push("selp.f32 %f_dg, %f_dg, 0f00000000, %p_doc;".into());
+        }
         body.push("shl.b32 %r_soff, %r_i, 2;".into());
         body.push("add.u32 %r_saddr, %r_dq_addr, %r_soff;".into());
         body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
         body.push("mul.f32 %f_tmp, %f_tmp, %f_dg;".into());
         body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
 
-        body.push("sub.f32 %f_dg, %f_gend, %f_gi;".into());
-        body.push(format!("{ex2} %f_dg, %f_dg;"));
+        if decays {
+            body.push("sub.f32 %f_dg, %f_gend, %f_gi;".into());
+            body.push(format!("{ex2} %f_dg, %f_dg;"));
+        } else {
+            body.push("mov.f32 %f_dg, 0f3F800000;".into());
+        }
+        if documents {
+            emit_last_document(&mut body, "%p_doc", "%r_lr");
+            body.push("selp.f32 %f_dg, %f_dg, 0f00000000, %p_doc;".into());
+        }
         body.push("add.u32 %r_saddr, %r_dk_addr, %r_soff;".into());
         body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
         body.push("mul.f32 %f_tmp, %f_tmp, %f_dg;".into());
@@ -2553,6 +2643,11 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
                 body.push("ld.shared.f32 %f_gend, [%r_gptr];".into());
             }
             body.push(format!("{ex2} %f_dg, %f_gend;"));
+            if documents {
+                // The entering state reaches the chunk's end only where it is one document throughout.
+                emit_one_document_throughout(&mut body, "%p_doc");
+                body.push("selp.f32 %f_dg, %f_dg, 0f00000000, %p_doc;".into());
+            }
             body.push(format!("mul.f32 %f_sum, %f_dgs{slot}, %f_dg;"));
             body.push("shl.b32 %r_dcb, %r_d, 1;".into());
             body.push("mov.u32 %r_lr, 0;".into());
@@ -2607,8 +2702,14 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         };
         body.push("mov.f32 %f_sum, 0f00000000;".into());
         body.push("mov.f32 %f_sum2, 0f00000000;".into());
-        // `dQ_intra[lr, lc] = sum_{mask(lr, j)} dS_raw[lr, j] * K[j, lc] * exp2(gq[lr, lc] - g[j, lc])`.
-        body.push("mov.u32 %r_j, 0;".into());
+        // `dQ_intra[lr, lc] = sum_{mask(lr, j)} dS_raw[lr, j] * K[j, lc] * exp2(gq[lr, lc] - g[j, lc])`, its rows
+        // from the first of `lr`'s document (a packed chunk's documents' pairs none).
+        if documents {
+            emit_document_first_row(&mut body, "%r_j", "%r_lr");
+            emit_document_end_row(&mut body, "%r_dend", "%r_lr");
+        } else {
+            body.push("mov.u32 %r_j, 0;".into());
+        }
         body.push("L_PKD_J1:".into());
         body.push(".pragma \"nounroll\";".into());
         emit_readout_mask(&mut body, readout, "%p_in", "%r_j", "%r_lr");
@@ -2638,11 +2739,12 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         body.push("L_PKD_J1E:".into());
 
         // `dK_intra[lr, lc] = sum_{mask(r, lr)} dS_raw[r, lr] * Q[r, lc] * exp2(gq[r, lc] - g[lr, lc])`, its rows from
-        // `lr` on, each past the readout's mask skipped.
+        // `lr` on to its document's end (`%r_dend`), each past the readout's mask skipped.
         body.push("mov.u32 %r_j, %r_lr;".into());
         body.push("L_PKD_J2:".into());
         body.push(".pragma \"nounroll\";".into());
-        body.push(format!("setp.ge.u32 %p_jdone, %r_j, {c};"));
+        let end = if documents { "%r_dend".to_string() } else { c.to_string() };
+        body.push(format!("setp.ge.u32 %p_jdone, %r_j, {end};"));
         body.push("@%p_jdone bra L_PKD_J2E;".into());
         if !matches!(readout, ChunkReadout::After) {
             emit_readout_mask(&mut body, readout, "%p_in", "%r_lr", "%r_j");
@@ -2702,11 +2804,19 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             if matches!(req.decay, DecayKind::PerHead) {
                 emit_query_exponent(&mut body, readout, "%f_gi", "%r_g_addr", "%r_lr", None, ("%r_soff", "%r_gptr"));
             }
+            if documents {
+                // A pair of two of a packed chunk's documents none (both of the pair's columns `lr`'s row's).
+                emit_document_first_row(&mut body, "%r_dfirst", "%r_lr");
+            }
             // Element 0 (`lr, lc`)
             body.push("shl.b32 %r_soff, %r_e0, 2;".into());
             body.push("add.u32 %r_saddr, %r_ds_addr, %r_soff;".into());
             body.push("ld.shared.f32 %f_v0, [%r_saddr];".into());
             emit_readout_mask(&mut body, readout, "%p_in", "%r_lc", "%r_lr");
+            if documents {
+                body.push("setp.ge.u32 %p_doc, %r_lc, %r_dfirst;".into());
+                body.push("and.pred %p_in, %p_in, %p_doc;".into());
+            }
             if matches!(req.decay, DecayKind::PerHead) {
                 body.push("shl.b32 %r_soff, %r_lc, 2;".into());
                 body.push("add.u32 %r_gptr, %r_g_addr, %r_soff;".into());
@@ -2720,6 +2830,10 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             body.push("add.u32 %r_lc1, %r_lc, 1;".into());
             body.push("ld.shared.f32 %f_v1, [%r_saddr + 4];".into());
             emit_readout_mask(&mut body, readout, "%p_in", "%r_lc1", "%r_lr");
+            if documents {
+                body.push("setp.ge.u32 %p_doc, %r_lc1, %r_dfirst;".into());
+                body.push("and.pred %p_in, %p_in, %p_doc;".into());
+            }
             if matches!(req.decay, DecayKind::PerHead) {
                 body.push("shl.b32 %r_soff, %r_lc1, 2;".into());
                 body.push("add.u32 %r_gptr, %r_g_addr, %r_soff;".into());

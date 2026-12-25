@@ -6,8 +6,10 @@
 //! bits have is rounded once too, by way of [`Writer::odd`].
 //!
 //! What the target has no exact instruction for comes from its approximations where they are as good as the numbers'
-//! own rounding, and otherwise from 64-bit arithmetic, which is slower but as good for every argument. Functions of
-//! 64-bit floats are within a few units in the last place.
+//! own rounding, and otherwise from 64-bit arithmetic, which is slower but as good for every argument. The sine, cosine
+//! and tangent of 32-bit floats are within the units in the last place that CUDA's own are, by 32-bit arithmetic but
+//! for arguments so large that only 64 bits find how many quarters of a turn they are. Functions of 64-bit floats are
+//! within a few units in the last place.
 
 use super::{Binary, Compare, Ty, Unary};
 use crate::codegen::ir::{PtxRegDecl, PtxType};
@@ -325,10 +327,10 @@ impl Writer {
                 let log = self.log(false, a);
                 self.v("mul.f32", &[&log, &f32_bits(std::f32::consts::LOG2_E)])
             }
+            Unary::Sine | Unary::Cosine | Unary::Tan => self.waves_f32(op, a),
             _ => {
                 let wide = self.w("cvt.f64.f32", &[a]);
                 let val = match op {
-                    Unary::Sine | Unary::Cosine | Unary::Tan => self.waves(op, &wide),
                     Unary::Cbrt => {
                         let size = self.w("abs.f64", &[&wide]);
                         let third = self.log(true, &size);
@@ -658,14 +660,20 @@ impl Writer {
         let far = self.p("and.pred", &[&far, &bounded]);
         let done = self.label();
         self.put(format!("@!{far} bra {done};"));
-        let [own, number] = self.far_quarters(&size);
+        let [far_rest, far_which] = self.signed_far_quarters(a, &size);
+        self.put(format!("mov.b64 {rest}, {far_rest};"));
+        self.put(format!("mov.b32 {which}, {far_which};"));
+        self.put(format!("{done}:"));
+        [rest, which]
+    }
+
+    /// [`far_quarters`](Self::far_quarters) of `a`, whose size is `size`, with its sign.
+    fn signed_far_quarters(&mut self, a: &str, size: &str) -> [String; 2] {
+        let [own, number] = self.far_quarters(size);
         let minus = self.w("neg.f64", &[&own]);
         let other = self.v("neg.s32", &[&number]);
         let less = self.p("setp.lt.f64", &[a, &f64_bits(0.0)]);
-        self.put(format!("selp.b64 {rest}, {minus}, {own}, {less};"));
-        self.put(format!("selp.b32 {which}, {other}, {number}, {less};"));
-        self.put(format!("{done}:"));
-        [rest, which]
+        [self.w("selp.b64", &[&minus, &own, &less]), self.v("selp.b32", &[&other, &number, &less])]
     }
 
     /// The same for one that is not less than 2^20, by the digits of `2 / pi` that say what is left of so many turns
@@ -736,42 +744,94 @@ impl Writer {
 
     /// The sine, the cosine or the tangent of a 64-bit float.
     fn waves(&mut self, op: Unary, a: &str) -> String {
-        let [rest, which] = &self.quarters(a);
-        let square = self.w("mul.f64", &[rest, rest]);
-        // The series of the sine over its argument, and of the cosine: alternating, over factorials, without the first.
+        let quarters = self.quarters(a);
+        let val = self.of_quarters(op, &quarters, true);
+        if op == Unary::Cosine {
+            return val;
+        }
+        // Both are what they are of, where that is small, and sums have lost which zero that was.
+        self.unless_tiny(a, &val)
+    }
+
+    /// The sine, cosine or tangent of the 32-bit float `a`. Up to 105615, a whole number of quarters of a turn and three
+    /// parts of pi over 2 leave what it has beyond them as near as 32 bits hold it (Cody and Waite): the first part has
+    /// so few digits that the first product's difference is exact. Past that, the digits of 2 / pi find the quarters,
+    /// in 64 bits, for the threads with such arguments only.
+    fn waves_f32(&mut self, op: Unary, a: &str) -> String {
+        use std::f64::consts::FRAC_PI_2;
+        const NEAR: f32 = 105_615.0;
+        let size = self.v("abs.f32", &[a]);
+        let count = self.v("mul.f32", &[a, &f32_bits(std::f32::consts::FRAC_2_PI)]);
+        let count = self.v("cvt.rni.f32.f32", &[&count]);
+        let first = FRAC_PI_2 as f32;
+        let second = (FRAC_PI_2 - f64::from(first)) as f32;
+        let third = (FRAC_PI_2 - f64::from(first) - f64::from(second) + FRAC_PI_2_REST) as f32;
+        let rest = [first, second, third].iter().fold(a.to_owned(), |rest, part| {
+            self.v("fma.rn.f32", &[&count, &f32_bits(-part), &rest])
+        });
+        let which = self.v("cvt.rzi.s32.f32", &[&count]);
+        let val = self.of_quarters(op, &[rest, which], false);
+        // What is infinite is no number of quarters, as above.
+        let far = self.p("setp.gt.f32", &[&size, &f32_bits(NEAR)]);
+        let bounded = self.p("setp.lt.f32", &[&size, &f32_bits(f32::INFINITY)]);
+        let far = self.p("and.pred", &[&far, &bounded]);
+        let done = self.label();
+        self.put(format!("@!{far} bra {done};"));
+        let wide = self.w("cvt.f64.f32", &[a]);
+        let wide_size = self.w("abs.f64", &[&wide]);
+        let quarters = self.signed_far_quarters(&wide, &wide_size);
+        let wide = self.of_quarters(op, &quarters, true);
+        self.put(format!("cvt.rn.f32.f64 {val}, {wide};"));
+        self.put(format!("{done}:"));
+        if op == Unary::Cosine {
+            return val;
+        }
+        // Below 2^-12, the sine and the tangent round to what they are of, which keeps which zero that was.
+        let tiny = self.p("setp.lt.f32", &[&size, &f32_bits(2f32.powi(-12))]);
+        self.v("selp.b32", &[a, &val, &tiny])
+    }
+
+    /// The sine, cosine or tangent of `rest` and `which` quarters of a turn, of 64 bits where `wide` and of 32 bits
+    /// otherwise: by their series, alternating, over factorials, which on a quarter's width are past the digits either
+    /// holds after so many terms.
+    fn of_quarters(&mut self, op: Unary, [rest, which]: &[String; 2], wide: bool) -> String {
+        let (bank, kind) = if wide { (Bank::B64, "f64") } else { (Bank::B32, "f32") };
+        let bits = |val: f64| if wide { f64_bits(val) } else { f32_bits(val as f32) };
+        let terms = if wide { 9 } else { 6 };
+        let square = self.op(bank, &format!("mul.{kind}"), &[rest, rest]);
+        // The series of the sine over its argument, and of the cosine, without their first terms.
         let series = |first: u32| -> Vec<f64> {
             let term = |nth: u32| {
                 let factorial: f64 = (1..=2 * nth + first).map(f64::from).product();
                 if nth.is_multiple_of(2) { 1.0 / factorial } else { -1.0 / factorial }
             };
-            (1..9).rev().map(term).collect()
+            (1..terms).rev().map(term).collect()
         };
-        let sine = self.polynomial(true, &square, &series(1));
-        let sine = self.w("mul.f64", &[&sine, &square]);
-        let sine = self.w("fma.rn.f64", &[&sine, rest, rest]);
-        let cosine = self.polynomial(true, &square, &series(0));
-        let cosine = self.w("fma.rn.f64", &[&cosine, &square, &f64_bits(1.0)]);
+        let sine = self.polynomial(wide, &square, &series(1));
+        let sine = self.op(bank, &format!("mul.{kind}"), &[&sine, &square]);
+        let sine = self.op(bank, &format!("fma.rn.{kind}"), &[&sine, rest, rest]);
+        let cosine = self.polynomial(wide, &square, &series(0));
+        let cosine = self.op(bank, &format!("fma.rn.{kind}"), &[&cosine, &square, &bits(1.0)]);
+        let selp = if wide { "selp.b64" } else { "selp.b32" };
         // Each quarter further on, the sine becomes the cosine, and that the sine the other way.
         let mut turned = |turn: u32| {
             let which = self.v("add.u32", &[which, &turn.to_string()]);
             let odd = self.v("and.b32", &[&which, "1"]);
             let odd = self.p("setp.ne.u32", &[&odd, "0"]);
-            let val = self.w("selp.b64", &[&cosine, &sine, &odd]);
+            let val = self.op(bank, selp, &[&cosine, &sine, &odd]);
             let back = self.v("and.b32", &[&which, "2"]);
             let back = self.p("setp.ne.u32", &[&back, "0"]);
-            let minus = self.w("neg.f64", &[&val]);
-            self.w("selp.b64", &[&minus, &val, &back])
+            let minus = self.op(bank, &format!("neg.{kind}"), &[&val]);
+            self.op(bank, selp, &[&minus, &val, &back])
         };
-        let val = match op {
-            Unary::Cosine => return turned(1),
+        match op {
+            Unary::Cosine => turned(1),
             Unary::Sine => turned(0),
             _ => {
                 let (sine, cosine) = (turned(0), turned(1));
-                self.w("div.rn.f64", &[&sine, &cosine])
+                self.op(bank, &format!("div.rn.{kind}"), &[&sine, &cosine])
             }
-        };
-        // Both are what they are of, where that is small, and sums have lost which zero that was.
-        self.unless_tiny(a, &val)
+        }
     }
 
     fn unary_f64(&mut self, op: Unary, a: &str) -> String {
