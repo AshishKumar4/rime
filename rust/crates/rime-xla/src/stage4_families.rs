@@ -1654,8 +1654,11 @@ fn build_family_plan(
                             key_grads: !surface.dq_only,
                             query_grads: !surface.delta,
                             delta_of_output: surface.delta && !surface.delta_products,
+                            adds_query_grads: !surface.delta && !two_passes(&surface),
                         },
-                        AttentionDirection::BackwardDq => BackwardMakes { key_grads: false, query_grads: true, delta_of_output: false },
+                        AttentionDirection::BackwardDq => {
+                            BackwardMakes { key_grads: false, query_grads: true, delta_of_output: false, adds_query_grads: false }
+                        }
                     };
                     let plan_req = AttentionPlanRequest {
                         kind: match direction {
@@ -1843,6 +1846,9 @@ fn build_family_plan(
                                         walks_keys: false,
                                         key_grads: !surface.dq_only,
                                         query_grads: !surface.delta,
+                                        adds_query_grads: matches!(direction, AttentionDirection::BackwardDkvDq)
+                                            && !surface.delta
+                                            && !two_passes(&surface),
                                         keeps_probabilities: surface.keeps_probabilities(),
                                         staged_key_bytes: 0,
                                         values_in_key: surface.values_in_key,

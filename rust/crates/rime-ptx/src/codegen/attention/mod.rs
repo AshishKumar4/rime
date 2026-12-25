@@ -559,6 +559,7 @@ impl AttentionCodegenSpec {
             walks_keys: is_bwd && self.walks_keys(),
             key_grads: self.makes_key_grads(),
             query_grads: !self.surface.delta,
+            adds_query_grads: is_bwd && bwd::walk_adds_dq(self),
             keeps_probabilities: self.surface.keeps_probabilities(),
             staged_key_bytes: self.surface.staged_key_bytes(self.head_dim, self.value_dim),
             values_in_key: self.surface.values_in_key,
@@ -7122,7 +7123,7 @@ mod tests {
             makes,
             split_grads: false,
         };
-        let walk = BackwardMakes { key_grads: false, query_grads: false, delta_of_output: false };
+        let walk = BackwardMakes { key_grads: false, query_grads: false, delta_of_output: false, adds_query_grads: false };
         let of_output = BackwardMakes { delta_of_output: true, ..walk };
         // Deterministic walks over column groups of warps (`mma.sync`'s two of 32 rows and four of heads wider than 128,
         // Hopper's two warpgroups of such heads) add the groups' sums in order through shared memory the plan holds
