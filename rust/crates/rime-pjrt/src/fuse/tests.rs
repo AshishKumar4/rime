@@ -1706,6 +1706,35 @@ fn a_product_in_loops_is_folded_in_what_is_made_of_it() {
     assert_eq!(compiled.steps.iter().filter(launched).count(), 1);
 }
 
+/// A short line, as an expert router's 64 choices are, is sorted in loops of an element a thread, which are phases of a
+/// launch with the loops before and after them, and not a sort's launch of its own; alike elements keep their order.
+#[test]
+fn a_short_line_is_sorted_in_phases_beside_its_neighbors() {
+    let mut maker = Maker::new(11);
+    let chosen = maker.param(Element::S32, &[32, 2]);
+    let flat = maker.op(0, Op::Reshape, &[chosen], (Element::S32, &[64]));
+    let few = maker.splat(0, Element::S32, &[64], 15);
+    let few = maker.op(0, Op::Binary(Binary::And), &[flat, few], (Element::S32, &[64]));
+    let keys = maker.op(0, Op::Convert, &[few], (Element::U16, &[64]));
+    let places = maker.op(0, Op::Iota { dim: 0 }, &[], (Element::S32, &[64]));
+    let less = maker.body(&[]);
+    let args = [Element::U16, Element::U16, Element::S32, Element::S32].map(|element| maker.value(element, &[]));
+    let before = maker.op(less, Op::Compare(Compare::Lt), &args[..2], (Element::Pred, &[]));
+    (maker.program.bodies[less].args, maker.program.bodies[less].results) = (args.to_vec(), vec![before]);
+    let sorted = [keys, places].map(|value| maker.like(value));
+    maker.node(0, Op::Sort { dim: 0, body: less }, &[keys, places], sorted.to_vec());
+    let one = maker.splat(0, Element::S32, &[64], 1);
+    let after = maker.op(0, Op::Binary(Binary::Add), &[sorted[1], one], (Element::S32, &[64]));
+    let program = maker.returns(&[sorted[0], after]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    let launched = compiled.steps.iter().filter_map(|step| match &step.action {
+        Action::Launch(kernel) => Some(kernel.name.as_str()),
+        _ => None,
+    });
+    assert_eq!(launched.collect::<Vec<&str>>(), ["loops"]);
+    assert!(found == want);
+}
+
 /// A fold whose one asker takes each of its elements once is folded in the asker's own steps, so that it and what is
 /// made of it are one launch.
 #[test]
