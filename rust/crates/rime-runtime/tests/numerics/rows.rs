@@ -1161,9 +1161,7 @@ fn rs2b_mhc_row_map_block_quant_and_table_mixed_sources_match_truth() {
         let g4_codes = gpu.zeros(&mut stream, BufferDType::F8E4M3Fn, &[2, 128]).unwrap();
         let g4_scales = gpu.zeros(&mut stream, BufferDType::U8, &[2, 4]).unwrap();
         stream.run(k_g4.launch(&[&d_g4_in], &[&g4_codes, &g4_scales], &[]).unwrap()).unwrap();
-        let mut sc_host = vec![0u8; 8];
-        stream.copy_to_host(&g4_scales, &mut sc_host).unwrap();
-        stream.sync().unwrap();
+        let sc_host = g4_scales.to_host::<u8>(&mut stream).unwrap();
         // Row 0 peak = 16.0: ceil_pow2(16.0 / 448.0) = ceil_pow2(0.035714...) = 2^-4 -> E8M0 = 123.
         assert_eq!(&sc_host[0..4], &[123u8; 4], "group-4 scales must replicate 128-elem peak scale 4x");
         // Row 1 peak = 0.0: floor 1e-4 / 448 = 2.2321e-7 -> ceil_pow2 = 2^-22 -> E8M0 = 105.
