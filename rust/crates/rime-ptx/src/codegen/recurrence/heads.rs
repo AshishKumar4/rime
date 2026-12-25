@@ -346,11 +346,10 @@ pub(super) fn emit_chunk_span(
 }
 
 /// `%p_reset`, whether chunk `chunk` of row `%r_b` starts a document, whose state enters as zero, and
-/// `%rd_cstarts`, the documents starting at its later rows (its entry's mask past row zero's bit, `TABLE_WORDS`):
-/// never and none without a table.
+/// `%rd_cstarts`, the documents starting at its later rows (its entry's mask past row zero's bit, `TABLE_WORDS`);
+/// nothing without a table, whose launches read neither (`documents_within`).
 pub(super) fn emit_chunk_starts(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, chunk: &str) {
     if !documents_within(spec) {
-        body.push("setp.ne.u32 %p_reset, 0, 0;".into());
         return;
     }
     emit_table_entry(body, spec, chunk);
