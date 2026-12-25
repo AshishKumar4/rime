@@ -51,6 +51,7 @@ mod step;
 mod stream;
 mod tensor;
 mod work;
+mod workspace;
 
 pub use cuda_core;
 pub use rime_graph;
