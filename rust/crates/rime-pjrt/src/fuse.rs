@@ -1121,9 +1121,15 @@ impl Pass<'_, '_> {
         // is computed for each, which costs less than a launch while all of that is fewer turns than one is worth.
         // So all it is made of, down to what is in memory, costs as little: one that costs more would be asked for at
         // several places, and stored, a launch of its own for each.
+        // So is one that each step asks for at its own place and at its partner's, as a rotation of a head's halves asks
+        // for each element and the one half a head away: both halves are computed where they are put side by side, so
+        // that is four places of a part, and what it is made of is asked for at as many or stored. Storing it would be a
+        // launch, and its bytes written once and read at each place.
         if is_cheap(&node.op, of.element) {
             let all: u64 = asked.iter().map(|(group, part, _)| self.groups[*group].parts[*part].steps()).sum();
-            let again = all <= FOLD && self.light(&node.operands);
+            let places = |each: &(usize, usize)| asked.iter().filter(|(group, part, _)| (*group, *part) == *each).count();
+            let partnered = parts.iter().all(|each| places(each) <= 4);
+            let again = (all <= FOLD || partnered) && self.light(&node.operands);
             return few && (once_each || again);
         }
         // A number of its own, made of numbers of their own or of memory, each step makes again in the few instructions

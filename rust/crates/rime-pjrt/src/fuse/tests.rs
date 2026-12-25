@@ -1666,6 +1666,36 @@ fn a_norm_of_each_head_is_folded_in_each_loop_that_asks_for_its_heads() {
     }
 }
 
+/// Heads scaled by their norms that a rotation reads at two columns each, as a rotary embedding does each element and its
+/// partner half a head away, are scaled again at both where they are asked for: the norms, the scaled heads and their
+/// rotation are one launch.
+#[test]
+fn heads_scaled_by_their_norms_are_rotated_in_the_loop_that_folds_them() {
+    let mut maker = Maker::new(9);
+    let dims = [16u64, 8, 128];
+    let x = maker.param(Element::F32, &dims);
+    let squares = maker.op(0, Op::Binary(Binary::Multiply), &[x, x], (Element::F32, &dims));
+    let sums = maker.reduce(0, squares, &[2], Binary::Add, 0);
+    let one = maker.splat(0, Element::F32, &[16, 8], 1);
+    let norms = maker.op(0, Op::Binary(Binary::Add), &[sums, one], (Element::F32, &[16, 8]));
+    let norms = maker.op(0, Op::Unary(Unary::Rsqrt), &[norms], (Element::F32, &[16, 8]));
+    let norms = maker.op(0, Op::Broadcast { dims: vec![0, 1] }, &[norms], (Element::F32, &dims));
+    let scaled = maker.op(0, Op::Binary(Binary::Multiply), &[x, norms], (Element::F32, &dims));
+    let half = |maker: &mut Maker, first: u64| {
+        let slice = Op::Slice { start: vec![0, 0, first], stride: vec![1; 3] };
+        maker.op(0, slice, &[scaled], (Element::F32, &[16, 8, 64]))
+    };
+    let (low, high) = (half(&mut maker, 0), half(&mut maker, 64));
+    let high = maker.op(0, Op::Unary(Unary::Negate), &[high], (Element::F32, &[16, 8, 64]));
+    let turned = maker.op(0, Op::Concatenate { dim: 2 }, &[high, low], (Element::F32, &dims));
+    let rotated = maker.op(0, Op::Binary(Binary::Add), &[scaled, turned], (Element::F32, &dims));
+    let program = maker.returns(&[rotated]);
+    let (compiled, found, want) = both_on(&program, &mut maker.random, DeviceTarget { sm_count: 148, ..B200 });
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 1, "{:#?}", compiled.steps);
+    near(&found, &want, &compiled);
+}
+
 /// Small loops that each need all of the one before them, as a sum, what is left of each element less it, and the sum of
 /// those, are phases of one launch.
 #[test]
