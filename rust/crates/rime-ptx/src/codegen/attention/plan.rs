@@ -286,7 +286,7 @@ fn check_attention_request(
 
 /// The fewest stages a kernel's emission overlaps its loads with: a second, so that a load runs beside the products of
 /// the stage before, and on a `tcgen05` forward a third, since the first product of the next tile runs beside the
-/// second of this one and holds its stage too. How many more a part's latencies take is `prefill_ring_stages`'.
+/// second of this one and holds its stage too. A prefill ring takes more where its part's latencies do (`deepen_prefill`).
 const fn overlapped_stages(family: NvidiaIsaFamily, is_bwd: bool) -> u32 {
     match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
