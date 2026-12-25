@@ -409,10 +409,11 @@ impl Staging {
     /// for it.
     pub fn copy_from(&self, stream: &mut Stream, from: &Tensor, at: usize, len: usize) -> Result<(), RuntimeError> {
         let storage = from.storage();
-        let inside = at.checked_add(len).is_some_and(|end| end <= storage.len_bytes()) && len <= self.len();
-        if !inside {
-            let held = (storage.len_bytes(), self.len());
-            return Err(RuntimeError::Malformed(format!("{len} bytes from byte {at} of {} into {}", held.0, held.1)));
+        if at.checked_add(len).is_none_or(|end| end > storage.len_bytes()) {
+            return Err(RuntimeError::Outside { at, len, bytes: storage.len_bytes() });
+        }
+        if len > self.len() {
+            return Err(RuntimeError::Outside { at: 0, len, bytes: self.len() });
         }
         let (host, address) = (self.memory.host, storage.cu_deviceptr() + at as u64);
         let buffers = [(storage.clone(), false), (self.tensor.storage().clone(), true)];
