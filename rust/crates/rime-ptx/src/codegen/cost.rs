@@ -1596,6 +1596,50 @@ pub fn cheapest_row_spec(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scratch_cm02_dump_hopper_dense() {
+        use crate::codegen::gemm::plan::{GemmEpilogue, GemmGatherMode, GemmOutputDType};
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let mut report = String::new();
+        for (m, n, k) in [(2112u32, 24576u32, 4096u32), (4160, 24576, 4096), (16448, 24576, 4096), (4160, 6144, 4096),
+                          (2112, 4096, 4096), (8256, 4096, 4096), (2112, 4096, 12288), (8256, 4096, 12288), (64, 4096, 4096)] {
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::Dense, dtype: MmaDType::Bf16, output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain, scale_mode: GemmScaleMode::None, gather_mode: GemmGatherMode::None,
+                m, n, k, groups: 1, accumulate: false, tiled_scales: false, persistent: true, uses_pdl: false,
+                uses_clc: false, accurate: false, requested_tile_m: 0, requested_tile_n: 0, requested_tile_k: 0,
+                requested_stages: 0, requested_splits: 0,
+            };
+            let layout = (true, 1u8);
+            let ranked = rank_dense_gemm_tiles(req, &facts, layout, GemmReads::NONE).unwrap();
+            report.push_str(&format!("== {m}x{n}x{k} own_err={:?}\n", ranked.own_err));
+            let mut show = |label: &str, tile: Option<(u32, u32, u32)>| {
+                let asked = match tile {
+                    None => req,
+                    Some((tm, tn, tk)) => GemmPlanRequest { requested_tile_m: tm, requested_tile_n: tn, requested_tile_k: tk, ..req },
+                };
+                match derive_gemm_plan_for_layout(asked, facts, layout, GemmReads::NONE) {
+                    Ok((p, _)) => {
+                        let key = gemm_plan_rank_key(&asked, &p, &facts).ok().flatten();
+                        let secs = gemm_plan_seconds(&asked, &p, &facts).ok().flatten();
+                        report.push_str(&format!(
+                            "{label} {:?}: tile {}x{}x{} st{} pp{} wg{} sp{} smem{} ctas{} key {:?} us {:?}\n",
+                            tile, p.tile_m, p.tile_n, p.tile_k, p.stages, p.pingpong, p.warpgroups, p.splits,
+                            p.smem_bytes, p.active_ctas, key, secs.map(|s| s * 1e6)));
+                    }
+                    Err(e) => report.push_str(&format!("{label} {tile:?}: {e:?}\n")),
+                }
+            };
+            for (rank, &tile) in ranked.tiles.iter().take(6).enumerate() {
+                show(&format!("#{rank}"), tile);
+            }
+            show("own", None);
+            show("128x256x64", Some((128, 256, 64)));
+            show("128x128x64", Some((128, 128, 64)));
+        }
+        panic!("{report}");
+    }
+
     use super::*;
     use crate::codegen::gemm::plan::{
         GemmEpilogue, GemmGatherMode, GemmOutputDType, derive_gemm_plan,
