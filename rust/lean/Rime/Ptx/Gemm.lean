@@ -5560,12 +5560,14 @@ private theorem hopper_shares_b_spec (req : codegen.gemm.plan.GemmPlanRequest)
   obtain ⟨warpgroups, pingpong, persistent⟩ := t1
   obtain ⟨loaded, raw_bytes⟩ := t2
   unfold codegen.gemm.plan.hopper_shares_b
-  dsimp only
-  cases persistent <;> cases pingpong <;>
-    simp only [Bool.not_false, Bool.not_true, Bool.false_or, Bool.true_or, Bool.or_false, Bool.or_true,
-      Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]
+  cases persistent
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]
+  cases pingpong
+  swap
+  · simp only [↓reduceIte, WP.spec_ok, Bool.false_eq_true, false_implies]
+  simp only [↓reduceIte, Bool.false_eq_true]
   -- A persistent walk of cooperative tiles: whatever the rest decides, the claim holds.
-  refine WP.spec_mono (P₁ := fun _ => True) ?_ (fun _ _ _ => ⟨rfl, rfl⟩)
+  refine WP.spec_mono (P₁ := fun _ => True) ?_ (by intros; trivial)
   have hfam : (match exec_family with
       | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok true
       | .BlackwellTcgen05Tmem => ok false | .BlackwellConsumerMmaTma => ok false) ⦃ _ => True ⦄ := by
@@ -5581,13 +5583,39 @@ private theorem hopper_shares_b_spec (req : codegen.gemm.plan.GemmPlanRequest)
   have hgather : (match req.gather_mode with
       | .None => ok true | .GatheredRows => ok false | .GatheredSteps => ok false) ⦃ _ => True ⦄ := by
     cases req.gather_mode <;> simp only [WP.spec_ok]
-  apply WP.spec_bind hfam; intro b _; cases b <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-  all_goals (apply WP.spec_bind hkind; intro b _; cases b <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok])
-  all_goals (apply WP.spec_bind hscale; intro b _; cases b <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok])
-  all_goals (apply WP.spec_bind hgather; intro b _; cases b <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok])
-  all_goals (step as ⟨g⟩; cases g <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok])
-  all_goals (split_ifs <;> simp only [WP.spec_ok])
-  all_goals (step as ⟨m⟩; cases m <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok])
+  apply WP.spec_bind hfam
+  intro b _
+  cases b
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  simp only [↓reduceIte]
+  apply WP.spec_bind hkind
+  intro b _
+  cases b
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  simp only [↓reduceIte]
+  apply WP.spec_bind hscale
+  intro b _
+  cases b
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  simp only [↓reduceIte]
+  apply WP.spec_bind hgather
+  intro b _
+  cases b
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  simp only [↓reduceIte]
+  step as ⟨gated⟩
+  cases gated
+  swap
+  · simp only [↓reduceIte, WP.spec_ok]
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  split_ifs
+  all_goals try simp only [WP.spec_ok]
+  step as ⟨n16⟩
+  cases n16
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  simp only [↓reduceIte]
+  step as ⟨k16⟩
+  cases k16 <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
 
 set_option maxHeartbeats 1600000 in
 private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
@@ -5688,7 +5716,6 @@ private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
   dsimp only at hs
   obtain ⟨⟨hst1, hst6, hsb, hsbmod, hfit, hexact, hsummary, hsmax⟩, htk⟩ := hs
   step as ⟨shares, hshares⟩
-  dsimp only at hshares
   have hshared : (if shares = true then ok 2#u32 else ok cluster_ctas) ⦃ cl =>
       1 ≤ cl.val ∧ cl.val ≤ 2 ∧ (f = .HopperWgmmaTma → cl.val = 2 → persistent = true ∧ pingpong = false) ⦄ := by
     cases shares
