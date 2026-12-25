@@ -65,7 +65,18 @@ fn constant(value: Value, literal: Literal) -> Node {
 /// What makes `node` alike to others, where it computes nothing but its results of its operands. An exchange is met by
 /// other devices, and what goes on in a loop, a branch or a device's own part has values of its own.
 fn key(program: &Program, node: &Node) -> Option<Key> {
-    if matches!(node.op, Op::Exchange(_) | Op::While { .. } | Op::Case { .. } | Op::Manual { .. } | Op::Unknown(_)) {
+    let own = matches!(
+        node.op,
+        Op::Exchange(_)
+            | Op::While { .. }
+            | Op::Case { .. }
+            | Op::Manual { .. }
+            | Op::Unknown(_)
+            | Op::After
+            | Op::Send { .. }
+            | Op::Recv { .. }
+    );
+    if own {
         return None;
     }
     let made = node.results.iter().map(|value| program.values[*value].clone()).collect();
@@ -152,6 +163,9 @@ fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Re
             | Op::Constrain(_)
             | Op::Place(_)
             | Op::Unknown(_)
+            | Op::After
+            | Op::Send { .. }
+            | Op::Recv { .. }
     );
     let read: Vec<Value> = node.operands.iter().chain(&node.captures).copied().collect();
     let numbers = read.iter().chain(&node.results).all(|value| program.values[*value].element.is_number());

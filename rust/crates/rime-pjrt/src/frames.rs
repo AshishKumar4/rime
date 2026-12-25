@@ -58,6 +58,12 @@ pub(crate) enum Doing {
     /// The frame of each flag that is not zero, which are among what it reads, as is what the frames use of the values
     /// around them. Each has the results, then what its flag is to be after it.
     Choose { flags: Vec<Value>, frames: Vec<Frame> },
+    /// Sends the first of what it reads to the host on `channel`, or receives from there the first of what it writes
+    /// where it is not `to_host`. The token it reads orders it after what made that, and the token it writes, what
+    /// takes that after it. It is done whether or not anything needs what it writes.
+    Transfer { channel: i64, to_host: bool },
+    /// A token after all it reads, which are tokens.
+    Token,
 }
 
 #[derive(Clone, Debug)]
@@ -84,7 +90,9 @@ impl Work {
             | Doing::Sort(_)
             | Doing::Exchange(_)
             | Doing::Agreed { .. }
-            | Doing::Choose { .. } => Vec::new(),
+            | Doing::Choose { .. }
+            | Doing::Transfer { .. }
+            | Doing::Token => Vec::new(),
         }
     }
 
@@ -245,6 +253,11 @@ impl Writer<'_> {
                     let reads = [flags.clone(), captured].concat();
                     work.push(Work { reads, writes: node.results, doing: Doing::Choose { flags, frames } });
                 }
+                Op::Send { channel } | Op::Recv { channel } => {
+                    let doing = Doing::Transfer { channel, to_host: matches!(node.op, Op::Send { .. }) };
+                    work.push(Work { reads: node.operands, writes: node.results, doing });
+                }
+                Op::After => work.push(Work { reads: node.operands, writes: node.results, doing: Doing::Token }),
                 _ => {
                     let reads = [&node.operands[..], &captured].concat();
                     work.push(Work { reads, writes: node.results.clone(), doing: Doing::Node(node) });
@@ -455,7 +468,7 @@ impl Frame {
         let mut needed: BTreeSet<Value> = self.results.iter().copied().collect();
         let mut kept: Vec<Work> = Vec::with_capacity(self.work.len());
         for work in std::mem::take(&mut self.work).into_iter().rev() {
-            if work.writes.iter().any(|value| needed.contains(value)) {
+            if matches!(work.doing, Doing::Transfer { .. }) || work.writes.iter().any(|value| needed.contains(value)) {
                 needed.extend(&work.reads);
                 kept.push(work);
             }

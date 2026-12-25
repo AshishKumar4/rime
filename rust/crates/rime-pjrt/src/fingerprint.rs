@@ -164,6 +164,11 @@ impl Writer<'_> {
             Op::Same => self.out.write_str("same"),
             Op::Place(space) => self.out.write_str(&format!("place in {}", space.name())),
             Op::PartitionId => self.out.write_str("partition id"),
+            Op::After => self.out.write_str("after"),
+            Op::Send { channel } | Op::Recv { channel } => {
+                self.out.write_str(if matches!(op, Op::Send { .. }) { "send" } else { "recv" });
+                self.out.write_u64(*channel as u64);
+            }
             // What these hold has no names of values or functions in it. Those of meshes are part of what they say.
             Op::Constrain(sharding) => self.out.write_str(&format!("constrain {sharding:?}")),
             Op::Exchange(exchange) => self.out.write_str(&format!("{exchange:?}")),
