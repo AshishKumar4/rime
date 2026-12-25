@@ -11,7 +11,9 @@
 //! directly to Lean 4 and verify soundness against `nvgpu-lean` ISA rules.
 
 use rime_facts::TargetSm;
-use rime_facts::catalog::target_for_sm;
+use rime_facts::bounds::SkuBounds;
+use rime_facts::catalog::{pinned_facts_for, target_for_sm};
+use rime_facts::quote::sku_of;
 
 use crate::codegen::ir::MmaDType;
 
@@ -45,49 +47,109 @@ pub struct NvidiaTargetFacts {
     pub supports_fp4: bool,
     /// Two consumer warpgroups alternating tiles behind one producer.
     pub supports_pingpong: bool,
+    /// How long one SM's copies and products take (`RingTiming`); `None` for a part nvgpu-lean pins no facts of
+    /// (`sm_86`'s A10, `sm_89`'s L4), whose rings take the stages their emission needs and no more.
+    pub ring: Option<RingTiming>,
 }
 
-/// A catalog count as the `u32` the planners take; one outside `u32` is a catalog defect.
-fn catalog_u32(value: i64) -> Result<u32, IsaLegalityError> {
-    u32::try_from(value).map_err(|_| IsaLegalityError::CatalogFactUnavailable)
+/// The cycles of one SM's ring of copies feeding its tensor cores, in whole numbers from nvgpu-lean's facts of the
+/// catalog part, as `Rime/Schedule/Pipeline.lean`'s `Step` takes them (`RingTiming::step`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RingTiming {
+    /// Cycles before a copy's first bytes land: the part's far L2 hit, since a ring's tiles lie in every slice.
+    pub copy_latency_cycles: u32,
+    /// Bytes one SM's copies bring in every 1000 cycles while every SM copies: its share of the L2 slices', and no
+    /// more than its TMA unit issues where it has one (rounded down, so that a step is never shorter than it is).
+    pub copy_bytes_per_kcycle: u32,
+    /// 16-bit multiply-adds the SM's tensor cores finish a cycle; a `b`-bit one takes `b / 16` of a slot (TF32 two,
+    /// 8-bit half), as nvgpu-lean's rates of every part have it.
+    pub macs_per_cycle_16: u32,
 }
 
-impl NvidiaTargetFacts {
-    /// Resolves `sm` from `rime-facts`' single catalog. A target the catalog does not describe
-    /// completely is an error: no fact is ever filled in with a guess.
-    pub fn for_sm(sm: TargetSm) -> Result<Self, IsaLegalityError> {
-        let family = isa_family_for(sm)?;
-        let spec = target_for_sm(sm).map_err(|_| IsaLegalityError::CatalogFactUnavailable)?;
-        let arch = spec.architecture();
-        let mp = arch
-            .multiprocessor
-            .ok_or(IsaLegalityError::CatalogFactUnavailable)?;
-        let multiprocessors = spec
-            .multiprocessors
-            .ok_or(IsaLegalityError::CatalogFactUnavailable)?
-            .get();
-        let is_blackwell_dc = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-        Ok(Self {
-            target_sm: sm,
-            family,
-            max_smem_bytes: catalog_u32(spec.shared_budget())?,
-            max_tmem_columns: catalog_u32(arch.legality.tmem_columns.unwrap_or(0))?,
-            max_threads_per_block: catalog_u32(mp.block_threads)?,
-            resident_threads: catalog_u32(mp.resident_threads)?,
-            thread_registers: catalog_u32(mp.thread_registers)?,
-            block_registers: catalog_u32(mp.block_registers)?,
-            multiprocessors,
-            portable_cluster_ctas: catalog_u32(arch.legality.portable_max_cluster_ctas)?,
-            hw_cluster_ctas: catalog_u32(arch.legality.nonportable_max_cluster_ctas)?,
-            supports_tma: arch.legality.tma,
-            supports_pdl: arch.legality.dependent_launch,
-            supports_clc: is_blackwell_dc,
-            supports_cta_group_2: is_blackwell_dc,
-            supports_fp8: dtype_supported_on(sm, MmaDType::F8E4M3),
-            supports_fp4: dtype_supported_on(sm, MmaDType::NvFp4),
-            supports_pingpong: matches!(family, NvidiaIsaFamily::HopperWgmmaTma),
-        })
+/// A step of a ring as `Pipeline.lean`'s `Step` has it: how long a load and a product hold their engines (`busy`), and
+/// until each is over (`done`), in cycles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RingStep {
+    pub load_busy: u32,
+    pub load_done: u32,
+    pub mma_busy: u32,
+    pub mma_done: u32,
+}
+
+impl RingTiming {
+    /// The step that loads `bytes` and multiplies `macs` of `bits` bits, whose slot its products hold for `held_steps`
+    /// steps' products (two where a Blackwell forward multiplies the next tile's scores before this one's values);
+    /// `None` where a step takes more cycles than `u32` counts.
+    pub const fn step(self, bytes: u64, macs: u64, bits: u32, held_steps: u32) -> Option<RingStep> {
+        let Some(load_scaled) = bytes.checked_mul(1000) else {
+            return None;
+        };
+        let Some(load_busy) = cycles_u32(div_ceil_u64(load_scaled, self.copy_bytes_per_kcycle as u64)) else {
+            return None;
+        };
+        let Some(load_done) = load_busy.checked_add(self.copy_latency_cycles) else {
+            return None;
+        };
+        let Some(slots) = macs.checked_mul(bits as u64) else {
+            return None;
+        };
+        let per_cycle = (self.macs_per_cycle_16 as u64) * 16;
+        let Some(mma_busy) = cycles_u32(div_ceil_u64(slots, per_cycle)) else {
+            return None;
+        };
+        let Some(mma_done) = mma_busy.checked_mul(held_steps) else {
+            return None;
+        };
+        Some(RingStep { load_busy, load_done, mma_busy, mma_done })
     }
+}
+
+/// A count of cycles as `u32`, `None` past it.
+const fn cycles_u32(cycles: u64) -> Option<u32> {
+    if cycles <= u32::MAX as u64 { Some(cycles as u32) } else { None }
+}
+
+/// `a / b` rounded up, and 0 over 0 (as Lean's division has it).
+pub const fn div_ceil_u64(a: u64, b: u64) -> u64 {
+    if b == 0 {
+        return 0;
+    }
+    let q = a / b;
+    if a % b == 0 { q } else { q + 1 }
+}
+
+/// The fewest stages with which nothing but an engine holds a ring of `step`s up: `Pipeline.lean`'s `Step.stages`,
+/// the cycles a slot is held over its slower engine's a step, rounded up. With them its interval is that engine's own
+/// (`stages_least`), and with any fewer it is longer.
+pub const fn ring_stages(step: RingStep) -> u64 {
+    let busy = if step.load_busy >= step.mma_busy { step.load_busy } else { step.mma_busy };
+    div_ceil_u64(step.load_done as u64 + step.mma_done as u64, busy as u64)
+}
+
+/// `sm`'s catalog part's `RingTiming` from its nvgpu-lean facts (`rime_facts::bounds::SkuBounds`' capacities), `None`
+/// where nvgpu-lean pins none; a part pinned without one of them is a catalog defect.
+fn ring_timing(sm: TargetSm, tma: bool) -> Result<Option<RingTiming>, IsaLegalityError> {
+    let Some(facts) = sku_of(sm).and_then(pinned_facts_for) else {
+        return Ok(None);
+    };
+    let defect = IsaLegalityError::CatalogFactUnavailable;
+    let bounds = SkuBounds::from_facts(facts).map_err(|_| defect)?;
+    let l2 = bounds.l2.ok_or(defect)?.capacity;
+    let per_kcycle = |units: u128, cycles: u128| -> Result<u32, IsaLegalityError> {
+        u32::try_from((units * 1000).checked_div(cycles).ok_or(defect)?).map_err(|_| defect)
+    };
+    let mut copy_bytes_per_kcycle =
+        per_kcycle(l2.instances * l2.rate.units, l2.rate.cycles * u128::from(bounds.sms))?;
+    if tma {
+        let issue = bounds.tma_issue.ok_or(defect)?.capacity.rate;
+        copy_bytes_per_kcycle = copy_bytes_per_kcycle.min(per_kcycle(issue.units, issue.cycles)?);
+    }
+    let macs = bounds.tensor_macs_16.ok_or(defect)?.capacity.rate;
+    Ok(Some(RingTiming {
+        copy_latency_cycles: facts.l2_far_hit_latency.ok_or(defect)?,
+        copy_bytes_per_kcycle,
+        macs_per_cycle_16: u32::try_from(macs.units.checked_div(macs.cycles).ok_or(defect)?).map_err(|_| defect)?,
+    }))
 }
 
 /// Hardware tensor-core / async-copy family selected strictly from `TargetSm`.
@@ -656,6 +718,7 @@ pub(crate) fn kani_any_nvidia_target_and_facts() -> (TargetSm, MmaDType, crate::
         supports_fp8: dtype_supported_on(target_sm, MmaDType::F8E4M3),
         supports_fp4: dtype_supported_on(target_sm, MmaDType::NvFp4),
         supports_pingpong: matches!(family, NvidiaIsaFamily::HopperWgmmaTma),
+        ring: None,
     };
     (target_sm, dtype, swizzle, facts)
 }
@@ -726,6 +789,7 @@ mod kani_proofs {
             supports_fp8: kani::any(),
             supports_fp4: kani::any(),
             supports_pingpong: kani::any(),
+            ring: None,
         };
         kani::assume(facts.portable_cluster_ctas >= 1 && facts.portable_cluster_ctas <= 8);
         kani::assume(facts.hw_cluster_ctas >= facts.portable_cluster_ctas && facts.hw_cluster_ctas <= 16);
