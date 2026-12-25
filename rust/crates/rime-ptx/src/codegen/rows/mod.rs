@@ -1026,6 +1026,25 @@ mod tests {
     /// gradient), and Gather `routes=64` stages all 64 routes under both 32 and 128 threads.
     #[test]
     fn behavioral_witness_sinkhorn_checkpoints_and_gather_64_routes() {
+        // 0. Small-matrix Sinkhorn (`dim = 1`, `iters = 20 / 64`, fwd & bwd) states its non-memory
+        // loop turns so the protocol auditor's memory-derived step budget admits it.
+        for target_sm in [TargetSm::Sm90a, TargetSm::Sm103a] {
+            for (iters, backward) in [(20, false), (20, true), (64, false), (64, true)] {
+                let sk1 = emit_sinkhorn_ptx(SinkhornSpec {
+                    target_sm,
+                    io_dtype: ReductionIoDType::F32,
+                    dim: 1,
+                    iters,
+                    backward,
+                    accurate: false,
+                    uses_pdl: false,
+                    threads_per_block: 128,
+                })
+                .unwrap_or_else(|e| panic!("sinkhorn dim=1 iters={iters} bwd={backward} {target_sm:?}: {e}"));
+                assert!(sk1.turns >= u64::from(iters), "expected turns >= {iters}, got {}", sk1.turns);
+            }
+        }
+
         // 1. Sinkhorn H=4, I=20 backward on B200 (128 threads): 0 replay rounds + exact f64 grad.
         let sk4 = emit_sinkhorn_ptx(SinkhornSpec {
             target_sm: TargetSm::Sm100a,
