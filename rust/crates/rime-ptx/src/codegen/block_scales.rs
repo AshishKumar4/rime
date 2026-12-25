@@ -5,7 +5,7 @@
 //!
 //! A tile holds the scales of 128 rows by 4 blocks of each, 512 bytes: 32 lines of 16 bytes, line `r % 32` holding
 //! rows `r % 32 + 32 q` (q = 0..4) at bytes `4 q + b % 4`. Tiles lie row-major, `ceil(blocks / 4)` of them to a band
-//! of 128 rows (`#![forbid(unsafe_code)]`).
+//! of 128 rows.
 
 /// Rows a tile holds.
 pub const ROWS: u32 = 128;
@@ -29,8 +29,14 @@ pub const fn place(row: u64, block: u64, blocks: u64) -> u64 {
 }
 
 /// Emits [`place`] of the `u32` registers `row`, `block` and `blocks` into the `u64` register `dst`, through the `u32`
-/// registers `scratch` and the `u64` register `wide`, none of them the inputs.
-pub fn emit_place(body: &mut Vec<String>, dst: &str, (row, block, blocks): (&str, &str, &str), [t, p]: [&str; 2], wide: &str) {
+/// registers `t` and `p` and the `u64` register `wide`, none of them the inputs.
+pub fn emit_place(
+    body: &mut Vec<String>,
+    dst: &str,
+    (row, block, blocks): (&str, &str, &str),
+    [t, p]: [&str; 2],
+    wide: &str,
+) {
     body.push(format!("add.u32 {t}, {blocks}, {};", BLOCKS - 1));
     body.push(format!("shr.u32 {t}, {t}, {};", BLOCKS.trailing_zeros()));
     body.push(format!("shr.u32 {p}, {row}, {};", ROWS.trailing_zeros()));
@@ -53,6 +59,7 @@ pub fn emit_place(body: &mut Vec<String>, dst: &str, (row, block, blocks): (&str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codegen::machine::launch::{ParamVal, run_ptx_grid};
 
     /// The scales of rows and blocks past a whole tile's lie each at its own byte of the tiled shape, every byte of
     /// which some scale or padding takes.
@@ -70,6 +77,33 @@ mod tests {
                 }
             }
             assert!(taken.iter().all(|t| *t), "{rows}x{blocks}");
+        }
+    }
+
+    /// What a kernel prints by `emit_place` is `place`: each thread of 260 rows of 7 blocks (two bands of tiles, the
+    /// last of a part of its blocks) stores the byte it found for its row and block.
+    #[test]
+    fn a_printed_place_is_the_place() {
+        let (rows, blocks, threads) = (260u32, 7u32, 8u32);
+        let mut body = Vec::new();
+        emit_place(&mut body, "%rd2", ("%r1", "%r2", "%r3"), ["%r4", "%r5"], "%rd3");
+        let ptx = format!(
+            ".visible .entry place(.param .u64 out, .param .u32 blocks)\n{{\n\
+             ld.param.u64 %rd1, [out];\nld.param.u32 %r3, [blocks];\nmov.u32 %r1, %ctaid.x;\nmov.u32 %r2, %tid.x;\n\
+             {}\nshl.b32 %r6, %r1, {};\nadd.u32 %r6, %r6, %r2;\nmul.wide.u32 %rd4, %r6, 8;\n\
+             add.u64 %rd4, %rd1, %rd4;\nst.global.u64 [%rd4], %rd2;\nret;\n}}\n",
+            body.join("\n"),
+            threads.trailing_zeros(),
+        );
+        let out = vec![0u8; (rows * threads * 8) as usize];
+        let params = [("out", ParamVal::Buf(0)), ("blocks", ParamVal::U32(blocks))];
+        let run = run_ptx_grid(&ptx, [rows, 1], threads, 0, &params, vec![out]);
+        for row in 0..rows {
+            for block in 0..threads {
+                let at = ((row * threads + block) * 8) as usize;
+                let got = u64::from_le_bytes(run.buffers[0][at..at + 8].try_into().unwrap());
+                assert_eq!(got, place(row.into(), block.into(), blocks.into()), "({row}, {block})");
+            }
         }
     }
 }
