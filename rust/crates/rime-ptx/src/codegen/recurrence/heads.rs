@@ -383,8 +383,8 @@ pub(super) fn emit_first_document(body: &mut Vec<String>, pred: &str, row: &str)
 
 /// `pred`, whether row `row` lies in the chunk's last document, the one its leaving state is: none starts past it.
 pub(super) fn emit_last_document(body: &mut Vec<String>, pred: &str, row: &str) {
-    body.push(format!("shr.b64 %rd_sd0, %rd_cstarts, {row};"));
-    body.push("shr.b64 %rd_sd0, %rd_sd0, 1;".into());
+    body.push(format!("shr.u64 %rd_sd0, %rd_cstarts, {row};"));
+    body.push("shr.u64 %rd_sd0, %rd_sd0, 1;".into());
     body.push(format!("setp.eq.u64 {pred}, %rd_sd0, 0;"));
 }
 
@@ -395,24 +395,25 @@ pub(super) fn emit_one_document_throughout(body: &mut Vec<String>, pred: &str) {
 }
 
 /// `dst`, the first row of row `row`'s document within the chunk: the last start at a row of `(0, row]`, else zero
-/// (row zero's bit, which `%rd_cstarts` never holds, set so the search finds one). A row `j <= row` lies in its
-/// document where `j >= dst`.
+/// (row zero's bit, which `%rd_cstarts` never holds, set so one is found): `63 - clz`, the top bit's row, as `63
+/// xor clz` of a count at most 63. A row `j <= row` lies in its document where `j >= dst`.
 pub(super) fn emit_document_first_row(body: &mut Vec<String>, dst: &str, row: &str) {
     emit_starts_through(body, row);
     body.push("or.b64 %rd_sd0, %rd_sd0, 1;".into());
-    body.push(format!("bfind.u64 {dst}, %rd_sd0;"));
+    body.push(format!("clz.b64 {dst}, %rd_sd0;"));
+    body.push(format!("xor.b32 {dst}, {dst}, 63;"));
 }
 
-/// `dst`, the row past the last of row `row`'s document within the chunk: the first start past it, else `CHUNK`. A
-/// row `j >= row` lies in its document where `j < dst`.
+/// `dst`, the row past the last of row `row`'s document within the chunk: the first start past it, else `CHUNK`.
+/// A row `j >= row` lies in its document where `j < dst`.
 pub(super) fn emit_document_end_row(body: &mut Vec<String>, dst: &str, row: &str) {
     emit_starts_through(body, row);
     body.push("xor.b64 %rd_sd0, %rd_sd0, %rd_cstarts;".into());
-    // The lowest start left, `x & -x`, found; none's search is all ones, held to `CHUNK`.
+    // The starts left's trailing zeros, the bits below their lowest, `popc((x & -x) - 1)`: none's all 64 (`CHUNK`).
     body.push("neg.s64 %rd_sd1, %rd_sd0;".into());
     body.push("and.b64 %rd_sd1, %rd_sd1, %rd_sd0;".into());
-    body.push(format!("bfind.u64 {dst}, %rd_sd1;"));
-    body.push(format!("min.u32 {dst}, {dst}, {CHUNK};"));
+    body.push("sub.u64 %rd_sd1, %rd_sd1, 1;".into());
+    body.push(format!("popc.b64 {dst}, %rd_sd1;"));
 }
 
 /// A parallel launch's chunk `%r_cidx` (`emit_chunk_span`): its tokens in `%r_valid`, its last in `%r_last`, its
