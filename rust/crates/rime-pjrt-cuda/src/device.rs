@@ -16,7 +16,7 @@ use rime_pjrt::exchange::{Exchange, Kind, Peer, Peers, Room};
 use rime_pjrt::kernel::{Kernel, Launch};
 use rime_pjrt::program::{Binary, Shape, Space};
 use rime_pjrt::{Backend, Element, Error};
-use rime_runtime::cuda_core::{Context, DriverError, sys};
+use rime_runtime::cuda_core::{Context, DriverError, IntoResult, sys};
 use rime_runtime::{BufferContract, BufferDType, Gpu, Graph, Host, RuntimeError, Scalar, Staging, Step, Stream, Tensor};
 use rime_runtime::{Collective, Communicator, CommunicatorId, Index, Kernel as LoadedKernel, Ragged, Reduction, Value};
 use rime_xla::wire::{ArchSuffix, DeviceTarget};
@@ -143,14 +143,23 @@ impl Device {
             // What came with and since Hopper, Rime uses.
             arch_suffix: if major >= 9 { ArchSuffix::Accelerated } else { ArchSuffix::Base },
             sm_count: context.multiprocessor_count()?,
-            // CUDA does not say how large the second-level cache is, and no plan of Rime's depends on it or on clocks.
+            // No plan of Rime's depends on clocks.
             clock_mhz: 0,
-            l2_bytes: 0,
+            l2_bytes: l2_bytes(context)?,
             smem_per_block_optin: context.max_opt_in_shared_memory_per_block()?,
             driver_ptx_major: DRIVER_PTX.0,
             driver_ptx_minor: DRIVER_PTX.1,
         })
     }
+}
+
+/// The bytes of the second-level cache of `context`'s device, as its driver says.
+fn l2_bytes(context: &Context) -> Result<u64, RuntimeError> {
+    let mut bytes = 0;
+    let attribute = sys::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE;
+    // SAFETY: the driver writes one integer, of a device that the context is of.
+    unsafe { sys::cuDeviceGetAttribute(&mut bytes, attribute, context.cu_device()) }.result()?;
+    Ok(u64::from(bytes.unsigned_abs()))
 }
 
 impl Cuda {

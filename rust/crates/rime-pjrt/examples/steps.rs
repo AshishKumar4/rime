@@ -29,6 +29,9 @@ fn main() {
         driver_ptx_major: 9,
         driver_ptx_minor: 0,
     };
+    // The second-level cache that rime-facts has of the GPU, as its driver would say.
+    let l2 = device.to_target_sm().and_then(|sm| rime_facts::catalog::target_for_sm(sm).ok()).and_then(|spec| spec.l2_bytes);
+    let device = DeviceTarget { l2_bytes: l2.map_or(0, i64::unsigned_abs), ..device };
     let program = Program::read(&code).expect("a program Rime reads");
     let options = Options { partitions: program.partitions, ..Options::default() };
     let target = Target { device: Some(device), devices: (0..program.partitions as i64).collect(), ..Target::default() };
