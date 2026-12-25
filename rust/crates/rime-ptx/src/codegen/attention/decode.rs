@@ -1743,6 +1743,7 @@ mod plan_only_tests {
             staged_key_bytes: 0,
             values_in_key: false,
             makes: crate::codegen::attention::GRADIENTS_MADE,
+            split_grads: false,
         };
         let split_spec = FlashDecodeSpec {
             target_sm: sm,

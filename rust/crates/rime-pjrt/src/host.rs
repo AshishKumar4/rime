@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::Error;
-use crate::client::{Backend, Event, Held, Loaded, Memory, Run};
+use crate::client::{Backend, Event, Held, Loaded, Memory, Release, Run};
 use crate::compile::{Action, Compiled, Target};
 use crate::eval::{self, Bytes};
 use crate::exchange::{Peers, Room};
@@ -49,8 +49,70 @@ impl Memory for HostMemory {
         Ok(())
     }
 
+    /// Its bytes never move: nothing resizes them.
+    fn address(&self) -> u64 {
+        self.0.read().unwrap_or_else(PoisonError::into_inner).as_ptr().expose_provenance() as u64
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+/// Bytes of the host's memory that another owns, let go of by `release` once nothing here holds them.
+struct HostView {
+    address: u64,
+    bytes: usize,
+    release: std::sync::Mutex<Option<Release>>,
+}
+
+impl HostView {
+    /// Its bytes from `at` on, `len` of them, or none past its end.
+    fn place(&self, at: usize, len: usize) -> Result<*mut u8, Error> {
+        if at.checked_add(len).is_none_or(|end| end > self.bytes) {
+            return Err(Error::internal("a read or write past the end of a buffer"));
+        }
+        Ok(std::ptr::with_exposed_provenance_mut::<u8>(self.address as usize).wrapping_add(at))
+    }
+}
+
+#[allow(unsafe_code)]
+impl Memory for HostView {
+    fn len(&self) -> usize {
+        self.bytes
+    }
+
+    fn write(&self, bytes: &[u8]) -> Result<Event, Error> {
+        if bytes.len() != self.bytes {
+            return Err(Error::internal(format!("{} bytes for a buffer of {}", bytes.len(), self.bytes)));
+        }
+        let to = self.place(0, bytes.len())?;
+        // SAFETY: its owner gave its `bytes` bytes from `address` on to be read and written until `release` runs.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to, bytes.len()) };
+        Ok(Event::over(Ok(())))
+    }
+
+    fn read(&self, at: usize, into: &mut [u8]) -> Result<(), Error> {
+        let from = self.place(at, into.len())?;
+        // SAFETY: as in `write`.
+        unsafe { std::ptr::copy_nonoverlapping(from, into.as_mut_ptr(), into.len()) };
+        Ok(())
+    }
+
+    fn address(&self) -> u64 {
+        self.address
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+impl Drop for HostView {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.get_mut().unwrap_or_else(PoisonError::into_inner).take() {
+            release();
+        }
     }
 }
 
@@ -81,6 +143,18 @@ impl Backend for Host {
         // Its devices' memory is the host's.
         let held = eval::zeroed(bytes).map_err(|_| Error::exhausted(format!("no memory for {bytes} bytes of a device's")))?;
         Ok(Arc::new(HostMemory(RwLock::new(held))))
+    }
+
+    /// The host's memory there, as its devices' memory is; the host has no streams to wait for.
+    fn view(
+        &self,
+        _: (i64, Space),
+        (address, bytes): (u64, usize),
+        release: Release,
+        _: Option<u64>,
+    ) -> Result<(Arc<dyn Memory>, Event), Error> {
+        let view = HostView { address, bytes, release: std::sync::Mutex::new(Some(release)) };
+        Ok((Arc::new(view), Event::over(Ok(()))))
     }
 
     fn load(&self, compiled: Arc<Compiled>, devices: &[i64]) -> Result<Arc<dyn Loaded>, Error> {

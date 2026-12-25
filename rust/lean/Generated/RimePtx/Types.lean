@@ -121,7 +121,7 @@ structure codegen.abi.FormalTmaExpectation where
   oob_fill : codegen.tma.TmaOobFill
 
 /-- [rime_ptx::codegen::tma::BufferDType]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1126:0-1140:1
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1126:0-1142:1
     Visibility: public -/
 @[rime_discriminant u8]
 inductive codegen.tma.BufferDType where
@@ -138,6 +138,8 @@ inductive codegen.tma.BufferDType where
 | S64 : codegen.tma.BufferDType
 | U64 : codegen.tma.BufferDType
 | F4E2M1Fn : codegen.tma.BufferDType
+| S8 : codegen.tma.BufferDType
+| F8E8M0Fnu : codegen.tma.BufferDType
 
 /-- [rime_ptx::codegen::abi::FormalParamRole]
     Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 168:0-178:1
@@ -453,7 +455,7 @@ structure codegen.abi.CertifiedLaunch where
   bindings : alloc.vec.Vec codegen.tma.KernelParamBinding
 
 /-- [rime_ptx::codegen::tma::BufferContract]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1219:0-1223:1
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1231:0-1235:1
     Visibility: public -/
 structure codegen.tma.BufferContract where
   dtype : codegen.tma.BufferDType
@@ -461,7 +463,7 @@ structure codegen.tma.BufferContract where
   dims : Array Std.U64 5#usize
 
 /-- [rime_ptx::codegen::attention::AttentionMask]
-    Source: 'crates/rime-ptx/src/codegen/attention/mod.rs', lines 88:0-92:1
+    Source: 'crates/rime-ptx/src/codegen/attention/mod.rs', lines 89:0-93:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.attention.AttentionMask where
@@ -552,7 +554,7 @@ inductive codegen.ir.MmaDType where
 | MxFp4 : codegen.ir.MmaDType
 
 /-- [rime_ptx::codegen::attention::plan::BackwardMakes]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 110:0-114:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 113:0-117:1
     Visibility: public -/
 structure codegen.attention.plan.BackwardMakes where
   key_grads : Bool
@@ -560,7 +562,7 @@ structure codegen.attention.plan.BackwardMakes where
   delta_of_output : Bool
 
 /-- [rime_ptx::codegen::attention::plan::AttentionPlanRequest]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 68:0-103:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 68:0-106:1
     Visibility: public -/
 structure codegen.attention.plan.AttentionPlanRequest where
   kind : codegen.attention.plan.AttentionScheduleKind
@@ -583,6 +585,7 @@ structure codegen.attention.plan.AttentionPlanRequest where
   staged_key_bytes : Std.U32
   values_in_key : Bool
   makes : codegen.attention.plan.BackwardMakes
+  split_grads : Bool
   requested_block_q : Std.U32
   requested_block_kv : Std.U32
   requested_stages : Std.U32
@@ -609,7 +612,7 @@ inductive codegen.ir.SwizzleMode where
 | B128 : codegen.ir.SwizzleMode
 
 /-- [rime_ptx::codegen::attention::plan::AttentionLaunchPlan]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 139:0-161:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 148:0-170:1
     Visibility: public -/
 structure codegen.attention.plan.AttentionLaunchPlan where
   family : codegen.legalize.NvidiaIsaFamily
@@ -632,7 +635,7 @@ structure codegen.attention.plan.AttentionLaunchPlan where
   swizzle : codegen.ir.SwizzleMode
 
 /-- [rime_ptx::codegen::attention::plan::PrefillTileConfig]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 165:0-189:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 174:0-200:1
     Visibility: public -/
 structure codegen.attention.plan.PrefillTileConfig where
   family : codegen.legalize.NvidiaIsaFamily
@@ -650,9 +653,10 @@ structure codegen.attention.plan.PrefillTileConfig where
   keeps_probabilities : Bool
   staged_key_bytes : Std.U32
   values_in_key : Bool
+  split_grads : Bool
 
 /-- [rime_ptx::codegen::attention::plan::PrefillResources]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 193:0-198:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 240:0-245:1
     Visibility: public -/
 structure codegen.attention.plan.PrefillResources where
   smem_bytes : Std.U32

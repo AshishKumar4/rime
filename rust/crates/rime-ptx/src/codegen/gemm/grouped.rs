@@ -343,7 +343,8 @@ fn build_gmm_abi_and_params(
     let out_mask = grouped_output_mask(req.output_dtype);
     let s32_mask = dtype_bit(BufferDType::S32);
     let f32_mask = dtype_bit(BufferDType::F32);
-    let u8_mask = dtype_bit(BufferDType::U8) | dtype_bit(BufferDType::F8E4M3Fn);
+    let e4m3_u8_mask = dtype_bit(BufferDType::U8) | dtype_bit(BufferDType::F8E4M3Fn);
+    let e8m0_u8_mask = dtype_bit(BufferDType::U8) | dtype_bit(BufferDType::F8E8M0Fnu);
     let is_block_scaled_in = matches!(
         req.scale_mode,
         GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
@@ -462,7 +463,7 @@ fn build_gmm_abi_and_params(
     // An operand read through a program lies as its own type (`hooked::Read`), each other as the product's.
     let a_mask = hooks.a.map_or(in_mask, |read| read.stored.buffer_mask());
     let (w_dtype_mask, w_same_as_arg) = match (is_weight_only_mxfp8, hooks.b, hooks.a) {
-        (true, _, _) => (u8_mask, None),
+        (true, _, _) => (e4m3_u8_mask, None),
         (false, Some(read), _) => (read.stored.buffer_mask(), None),
         (false, None, Some(_)) => (in_mask, None),
         (false, None, None) => (in_mask, Some(0)),
@@ -490,7 +491,7 @@ fn build_gmm_abi_and_params(
         params.push(PtxParam { name: "p_sfb".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         arg_specs.push(FormalBufferSpec {
-            dtype_mask: u8_mask,
+            dtype_mask: e8m0_u8_mask,
             rank: Some(3),
             dims: [
                 DimConstraint::EqArgDim { arg: 1, dim: 0 },
@@ -530,7 +531,9 @@ fn build_gmm_abi_and_params(
         });
         scalar_rules.extend([ScalarParamRule::Any, ScalarParamRule::Any]);
     } else if is_block_scaled_in {
-        let logical_div = if matches!(req.dtype, MmaDType::NvFp4) { 16u16 } else { 32u16 };
+        let is_nvfp4 = matches!(req.dtype, MmaDType::NvFp4);
+        let logical_div = if is_nvfp4 { 16u16 } else { 32u16 };
+        let sf_mask = if is_nvfp4 { e4m3_u8_mask } else { e8m0_u8_mask };
         params.push(PtxParam { name: "p_sfa".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         params.push(PtxParam { name: "p_sfb".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         if spec.input_tiled_scales {
@@ -538,7 +541,7 @@ fn build_gmm_abi_and_params(
                 DimConstraint::LogicalCeilDivArgDim { arg: 0, dim: 1, div: logical_div * 4 };
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
             arg_specs.push(FormalBufferSpec {
-                dtype_mask: u8_mask,
+                dtype_mask: sf_mask,
                 rank: Some(4),
                 dims: [
                     DimConstraint::CeilDivArgDim { arg: 0, dim: 0, div: 128 },
@@ -551,7 +554,7 @@ fn build_gmm_abi_and_params(
             });
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
             arg_specs.push(FormalBufferSpec {
-                dtype_mask: u8_mask,
+                dtype_mask: sf_mask,
                 rank: Some(5),
                 dims: [
                     DimConstraint::EqArgDim { arg: 1, dim: 0 },
@@ -566,14 +569,14 @@ fn build_gmm_abi_and_params(
             let k_blocks = DimConstraint::LogicalDivArgDim { arg: 0, dim: 1, div: logical_div };
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
             arg_specs.push(FormalBufferSpec {
-                dtype_mask: u8_mask,
+                dtype_mask: sf_mask,
                 rank: Some(2),
                 dims: [DimConstraint::EqArgDim { arg: 0, dim: 0 }, k_blocks, d_any, d_any, d_any],
                 same_dtype_as_arg: None,
             });
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
             arg_specs.push(FormalBufferSpec {
-                dtype_mask: u8_mask,
+                dtype_mask: sf_mask,
                 rank: Some(3),
                 dims: [
                     DimConstraint::EqArgDim { arg: 1, dim: 0 },
@@ -1308,8 +1311,13 @@ fn build_gmm_hopper(
             }
         }
     };
-    let consumed = ring.consume_wgmma(&mut body, a_copied, multiply, promote);
-    rings.push(consumed);
+    // Step scales read each step's products as they land; plain sums leave them in flight.
+    let steps = hooks.packed_depth(req).map(|_| req.k.div_ceil(tile_k));
+    rings.push(if has_step_scales {
+        ring.consume_wgmma_read(&mut body, a_copied, multiply, promote)
+    } else {
+        ring.consume_wgmma(&mut body, a_copied, steps, multiply)
+    });
 
     // Hopper Table 139 epilogue with ragged `row < gend && col < ldo`.
     if has_step_scales {
@@ -1413,7 +1421,7 @@ fn build_gmm_hopper(
             PtxType::Pred,
             &[
                 "%p_t0", "%p_aux", "%p_a0", "%p_prod", "%p_gdone", "%p_empty", "%p_tdone",
-                "%p_kdone", "%p_wait", "%p_wrap", "%p_r0_ok",
+                "%p_kdone", "%p_wait", "%p_held", "%p_wrap", "%p_r0_ok",
                 "%p_r1_ok", "%p_col_ok", "%p_store", "%p_ps0", "%p_sig_zero", "%p_v", "%p_r_in",
                 "%p_k_in",
             ],
@@ -1430,7 +1438,7 @@ fn build_gmm_hopper(
                 "%r_my_tile", "%r_stage", "%r_astage", "%r_rem", "%r_par", "%r_epar", "%r_pbar",
                 "%r_psbase", "%r_gstart",
                 "%r_gend", "%r_glen", "%r_gtm", "%r_gtiles", "%r_ltile", "%r_mt", "%r_nt",
-                "%r_arow", "%r_bcol", "%r_bcol_u", "%r_kidx", "%r_boff", "%r_fbar",
+                "%r_arow", "%r_bcol", "%r_bcol_u", "%r_kidx", "%r_boff", "%r_hoff", "%r_fbar",
                 "%r_sbase", "%r_bbase", "%r_kcoord", "%r_koff", "%r_off", "%r_lr", "%r_lc",
                 "%r_src_row", "%r_dst", "%r_remk", "%r_da", "%r_db", "%r_twg", "%r_w4", "%r_ln",
                 "%r_grp", "%r_lquad", "%r_pr", "%r_gr0", "%r_gr1", "%r_gc0", "%r_gcol", "%r_cvt",
@@ -4694,7 +4702,8 @@ pub fn plan_grouped_tgmm_called(
     let out_mask = grouped_output_mask(req.output_dtype);
     let s32_mask = dtype_bit(BufferDType::S32);
     let f32_mask = dtype_bit(BufferDType::F32);
-    let u8_mask = dtype_bit(BufferDType::U8) | dtype_bit(BufferDType::F8E4M3Fn);
+    let e4m3_u8_mask = dtype_bit(BufferDType::U8) | dtype_bit(BufferDType::F8E4M3Fn);
+    let e8m0_u8_mask = dtype_bit(BufferDType::U8) | dtype_bit(BufferDType::F8E8M0Fnu);
     let d_any = DimConstraint::AnyPos;
     // The output's rows are A's columns and its columns B's: dimension 0 of block-scaled codes laid transposed
     // (`[N, M]`, `[K, M]`), else dimension 1.
@@ -4770,7 +4779,9 @@ pub fn plan_grouped_tgmm_called(
     };
 
     if is_block_scaled_in {
-        let logical_div = if matches!(req.dtype, MmaDType::NvFp4) { 16u16 } else { 32u16 };
+        let is_nvfp4 = matches!(req.dtype, MmaDType::NvFp4);
+        let logical_div = if is_nvfp4 { 16u16 } else { 32u16 };
+        let sf_mask = if is_nvfp4 { e4m3_u8_mask } else { e8m0_u8_mask };
         params.push(PtxParam { name: "p_sfa".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         params.push(PtxParam { name: "p_sfb".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         if spec.input_tiled_scales {
@@ -4778,7 +4789,7 @@ pub fn plan_grouped_tgmm_called(
                 DimConstraint::LogicalCeilDivArgDim { arg: 0, dim: 1, div: logical_div * 4 };
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
             arg_specs.push(FormalBufferSpec {
-                dtype_mask: u8_mask,
+                dtype_mask: sf_mask,
                 rank: Some(4),
                 dims: [
                     DimConstraint::CeilDivArgDim { arg: 0, dim: 0, div: 128 },
@@ -4791,7 +4802,7 @@ pub fn plan_grouped_tgmm_called(
             });
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
             arg_specs.push(FormalBufferSpec {
-                dtype_mask: u8_mask,
+                dtype_mask: sf_mask,
                 rank: Some(4),
                 dims: [
                     DimConstraint::CeilDivArgDim { arg: 1, dim: 0, div: 128 },
@@ -4806,14 +4817,14 @@ pub fn plan_grouped_tgmm_called(
             let m_blocks = DimConstraint::LogicalDivArgDim { arg: 0, dim: 1, div: logical_div };
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
             arg_specs.push(FormalBufferSpec {
-                dtype_mask: u8_mask,
+                dtype_mask: sf_mask,
                 rank: Some(2),
                 dims: [eq_dy_n, m_blocks, d_any, d_any, d_any],
                 same_dtype_as_arg: None,
             });
             param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
             arg_specs.push(FormalBufferSpec {
-                dtype_mask: u8_mask,
+                dtype_mask: sf_mask,
                 rank: Some(2),
                 dims: [eq_x_k, m_blocks, d_any, d_any, d_any],
                 same_dtype_as_arg: None,

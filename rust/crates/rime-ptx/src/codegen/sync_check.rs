@@ -99,9 +99,11 @@ pub(crate) enum Consumed {
     /// barrier, after a proxy fence where TMA writes the slot next (`async_writes`).
     Synchronously { async_writes: bool },
     /// Hopper's asynchronous products (`wgmma`) between `wgmma.fence` and their commit, after a proxy fence where
-    /// `cp.async` wrote the slot (`copied`); once they have read it, every consumer thread arrives on the empty barrier,
-    /// and a stage of the products' registers alone follows.
-    Wgmma { copied: bool },
+    /// `cp.async` wrote the slot (`copied`). Once they have read it, every consumer thread arrives on the empty
+    /// barrier, and a stage of the products' registers alone follows; or, the products left in flight (`in_flight`),
+    /// once only the step's own are pending every consumer thread frees the slot of the step before (`%r_hoff`, kept
+    /// as the step ends), and once all have landed past the walk's loop, its last.
+    Wgmma { copied: bool, in_flight: bool },
 }
 
 /// [`Arrival`], owned by the side it describes.
@@ -120,10 +122,10 @@ pub(crate) enum Ring {
 
 /// The registers a ring's template owns: its counters and phase bits, its step, its slots' bases and barriers, its
 /// turn's owner, and the predicates of its branches. Nothing a caller's stage does may write one.
-const RING_REGISTERS: [&str; 23] = [
+const RING_REGISTERS: [&str; 25] = [
     "%r_stage", "%r_pstage", "%r_par", "%r_epar", "%r_fpar_mask", "%r_bit", "%r_tkt", "%r_kidx", "%r_pk", "%r_boff",
-    "%r_fbar", "%rd_fbar", "%rd_cbar", "%r_pbar", "%r_sbase", "%r_psbase", "%r_owner", "%p_kdone", "%p_wait",
-    "%p_wrap", "%p_pref", "%p_owner", "%p_t0",
+    "%r_hoff", "%r_fbar", "%rd_fbar", "%rd_cbar", "%r_pbar", "%r_sbase", "%r_psbase", "%r_owner", "%p_kdone",
+    "%p_wait", "%p_wrap", "%p_pref", "%p_owner", "%p_held", "%p_t0",
 ];
 
 /// A ring's counters: the slot each side is at and its phase, or each slot's (a consumer taking turns).
@@ -420,17 +422,27 @@ fn turn_select(turns: &OwnedTurns, full: &str) -> [String; 3] {
 fn ws_side(side: &WsSide) -> Template {
     let WsSide { stages, stride, full, empty, wait, arrive, turns, shared, role } = side;
     let mut lines: Vec<String> = Vec::new();
-    // The arrival that frees the slot at `%r_boff`: on its CTA's empty barrier, or on each of a sharing cluster's.
-    let free: Vec<String> = match shared.as_deref() {
-        None => vec![format!("add.u32 %r_fbar, {empty}, %r_boff;"), format!("{arrive} [%r_fbar];")],
-        Some(OwnedShared { ctas, .. }) => {
-            let mut free = vec![format!("add.u32 %r_fbar, {empty}, %r_boff;"), "cvt.u64.u32 %rd_fbar, %r_fbar;".into()];
-            for rank in 0..*ctas {
-                free.push(format!("mapa.shared::cluster.u64 %rd_cbar, %rd_fbar, {rank};"));
-                free.push("mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_cbar];".into());
+    // The arrival that frees the slot whose barrier lies `at` past the empty ones, where `guard` holds: on its CTA's
+    // empty barrier, or on each of a sharing cluster's.
+    let free = |at: &str, guard: &str| -> Vec<String> {
+        let mut free = vec![format!("{guard}add.u32 %r_fbar, {empty}, {at};")];
+        match shared.as_deref() {
+            None => free.push(format!("{guard}{arrive} [%r_fbar];")),
+            Some(OwnedShared { ctas, .. }) => {
+                free.push(format!("{guard}cvt.u64.u32 %rd_fbar, %r_fbar;"));
+                for rank in 0..*ctas {
+                    free.push(format!("{guard}mapa.shared::cluster.u64 %rd_cbar, %rd_fbar, {rank};"));
+                    free.push(format!("{guard}mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_cbar];"));
+                }
             }
-            free
         }
+        free
+    };
+    // Every consumer thread's arrival freeing the slot its walk holds (`%r_hoff`), where its `steps` are not 0.
+    let free_held = |steps: &str| -> Vec<String> {
+        let mut lines = vec![format!("setp.ne.u32 %p_held, {steps}, 0;")];
+        lines.extend(free("%r_hoff", "@%p_held "));
+        lines
     };
     let name = match role {
         WsRole::Consumer(consumed) => {
@@ -468,10 +480,10 @@ fn ws_side(side: &WsSide) -> Template {
                         lines.push("fence.proxy.async.shared::cta;".into());
                     }
                     lines.extend([format!("bar.sync {id}, {threads};"), "@!%p_t0 bra L_WS_SKIP_E;".into()]);
-                    lines.extend(free.iter().cloned());
+                    lines.extend(free("%r_boff", ""));
                     lines.push("L_WS_SKIP_E:".into());
                 }
-                Consumed::Wgmma { copied } => {
+                Consumed::Wgmma { copied, in_flight } => {
                     if copied {
                         lines.push("fence.proxy.async.shared::cta;".into());
                     }
@@ -479,10 +491,16 @@ fn ws_side(side: &WsSide) -> Template {
                         "wgmma.fence.sync.aligned;".into(),
                         "<multiply>".into(),
                         "wgmma.commit_group.sync.aligned;".into(),
-                        "wgmma.wait_group.sync.aligned 0;".into(),
                     ]);
-                    lines.extend(free.iter().cloned());
-                    lines.push("<after>".into());
+                    if in_flight {
+                        lines.push("wgmma.wait_group.sync.aligned 1;".into());
+                        lines.extend(free_held("%r_kidx"));
+                        lines.push("mov.u32 %r_hoff, %r_boff;".into());
+                    } else {
+                        lines.push("wgmma.wait_group.sync.aligned 0;".into());
+                        lines.extend(free("%r_boff", ""));
+                        lines.push("<after>".into());
+                    }
                 }
             }
             if turns.is_some() {
@@ -498,6 +516,10 @@ fn ws_side(side: &WsSide) -> Template {
                 lines.extend(ws_step(*stages));
             }
             lines.extend(["add.u32 %r_kidx, %r_kidx, 1;".into(), "bra L_WS_CK;".into(), "L_WS_CK_DONE:".into()]);
+            if let Consumed::Wgmma { in_flight: true, .. } = consumed {
+                lines.push("wgmma.wait_group.sync.aligned 0;".into());
+                lines.extend(free_held("%r_kt"));
+            }
             "ring side L_WS_CK".to_owned()
         }
         WsRole::Producer { role, k_loop, done, arrival } => {
@@ -989,7 +1011,7 @@ mod tests {
         let mut body = vec!["mov.u32 %r_tid, %tid.x;".to_owned(), "@%p_prod bra L_PROD;".to_owned()];
         WsRing::start(&mut body);
         body.push("L_C_TILE:".to_owned());
-        let consumer = ring.consume_wgmma(
+        let consumer = ring.consume_wgmma_read(
             &mut body,
             copied,
             |body, _kidx, sbase| {
@@ -1021,6 +1043,52 @@ mod tests {
         (parsed(&body), rings)
     }
 
+    /// A warp-specialized Hopper ring whose consumers' products only add to their accumulators, each step's left in
+    /// flight while the next's issue (where `stages` spare one past those read and loaded), beside its TMA producer,
+    /// alone or taking turns, each side's counters started before its tile loop.
+    fn hopper_in_flight(stages: u32, turns: bool) -> (Vec<PtxStmt>, Vec<Ring>) {
+        let ring = WsRing::acquiring(stages, 8192, if turns { "%r_fb_sel" } else { "%r_bars" }, "%r_ebars");
+        let bars = ["%r_bars", "%r_bars1"];
+        let product = hopper_product();
+        let mut body = vec!["mov.u32 %r_tid, %tid.x;".to_owned(), "@%p_prod bra L_PROD;".to_owned()];
+        if turns {
+            Turns::start(&mut body);
+        } else {
+            WsRing::start(&mut body);
+        }
+        body.extend(["mov.u32 %r_citer, %r_cwg;".to_owned(), "L_C_TILE:".to_owned()]);
+        let multiply = |body: &mut Vec<String>, _kidx: &str, sbase: &str| {
+            body.push(format!("shr.u32 %r_da, {sbase}, 4;"));
+            body.push("cvt.u64.u32 %rd_da, %r_da;".to_owned());
+            body.push(product.clone());
+        };
+        let consumer = if turns {
+            ring.taking_turns(Turns { counter: "%r_citer", full: bars }).consume_wgmma(&mut body, false, None, multiply)
+        } else {
+            ring.consume_wgmma(&mut body, false, None, multiply)
+        };
+        body.extend([
+            "add.u32 %r_citer, %r_citer, 2;".to_owned(),
+            "@%p_tile bra L_C_TILE;".to_owned(),
+            "bra L_EXIT;".to_owned(),
+            "L_PROD:".to_owned(),
+        ]);
+        WsRing::start(&mut body);
+        body.extend(["mov.u32 %r_piter, 0;".to_owned(), "L_P_TILE:".to_owned()]);
+        let side = if turns { ring.taking_turns(Turns { counter: "%r_piter", full: bars }) } else { ring };
+        let producer = side.produce(&mut body, ("P", "L_PK", "L_P_NEXT"), Arrival::Transactions(4096), |body, _, _, _| {
+            body.push(TMA_LOAD.to_owned());
+        });
+        body.extend([
+            "L_P_NEXT:".to_owned(),
+            "add.u32 %r_piter, %r_piter, 1;".to_owned(),
+            "@%p_tile bra L_P_TILE;".to_owned(),
+            "L_EXIT:".to_owned(),
+            "ret;".to_owned(),
+        ]);
+        (parsed(&body), vec![consumer, producer])
+    }
+
     /// Two consumer warpgroups taking a Hopper ring's tiles in turns beside its TMA producer, each turn's slots on its
     /// warpgroup's own full barriers: the consumers' phases started before their tiles, the producer's counters before
     /// its, each side's turn counted by its tile loop.
@@ -1031,7 +1099,7 @@ mod tests {
         let mut body = vec!["mov.u32 %r_tid, %tid.x;".to_owned(), "@%p_prod bra L_PROD;".to_owned()];
         Turns::start(&mut body);
         body.extend(["mov.u32 %r_citer, %r_cwg;".to_owned(), "L_C_TILE:".to_owned()]);
-        let consumer = ring.taking_turns(Turns { counter: "%r_citer", full: bars }).consume_wgmma(
+        let consumer = ring.taking_turns(Turns { counter: "%r_citer", full: bars }).consume_wgmma_read(
             &mut body,
             false,
             |body, _kidx, sbase| {
@@ -1086,7 +1154,7 @@ mod tests {
         ];
         WsRing::start(&mut body);
         body.push("L_C_TILE:".to_owned());
-        let consumer = ring.consume_wgmma(
+        let consumer = ring.consume_wgmma_read(
             &mut body,
             false,
             |body, _kidx, sbase| {
@@ -1139,6 +1207,10 @@ mod tests {
         for beside in [false, true] {
             let (stmts, rings) = staged(beside);
             check_rings(&stmts, &rings).unwrap_or_else(|why| panic!("staged, beside {beside}: {why}"));
+        }
+        for (stages, turns) in [(2, false), (3, false), (6, false), (2, true), (3, true), (7, true)] {
+            let (stmts, rings) = hopper_in_flight(stages, turns);
+            check_rings(&stmts, &rings).unwrap_or_else(|why| panic!("in flight, {stages} slots, turns {turns}: {why}"));
         }
     }
 
@@ -1247,6 +1319,38 @@ mod tests {
         ];
         for (what, stmts, rings) in &cases {
             refused(stmts, rings, what);
+        }
+    }
+
+    /// A Hopper side leaving its products in flight off its template is refused: one that frees the slot of the step
+    /// before while those products may still be pending, frees the step's own slot, frees one on its first step, never
+    /// keeps the slot it holds, or frees the walk's last slot before all its products have landed, or never.
+    #[test]
+    fn a_hopper_side_in_flight_off_its_template_is_refused() {
+        let (plain, rings) = hopper_in_flight(3, false);
+        let held = "@%p_held add.u32 %r_fbar, %r_ebars, %r_hoff;";
+        let release = "@%p_held mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_fbar];";
+        let wait = |pending: u32| format!("wgmma.wait_group.sync.aligned {pending};");
+        let drained = |stmts: &[PtxStmt], last: &str| {
+            let at = stmts.iter().rposition(|s| *s == stmt(&wait(0))).expect("the drain");
+            let mut out = stmts.to_vec();
+            out[at] = stmt(last);
+            out
+        };
+        let cases: [(&str, Vec<PtxStmt>); 7] = [
+            ("a free with two product groups pending", edited(&plain, &wait(1), &[&wait(2)], false)),
+            ("a free of the step's own slot", edited(&plain, held, &[&held.replace("%r_hoff", "%r_boff")], false)),
+            (
+                "a free on the first step",
+                edited(&plain, "setp.ne.u32 %p_held, %r_kidx, 0;", &["setp.ne.u32 %p_held, %r_kidx, 1;"], false),
+            ),
+            ("a held slot never kept", edited(&plain, "mov.u32 %r_hoff, %r_boff;", &[], false)),
+            ("a last free with products pending", drained(&plain, &wait(1))),
+            ("no last free", without_nth(&plain, release, 1)),
+            ("a free by thread 0 alone", edited(&plain, release, &[&release.replace("@%p_held", "@%p_t0")], false)),
+        ];
+        for (what, stmts) in &cases {
+            refused(stmts, &rings, what);
         }
     }
 
@@ -1380,7 +1484,7 @@ mod tests {
             body.push("@%p_prod bra L_PROD;".to_owned());
             WsRing::start(&mut body);
             body.push("L_C_TILE:".to_owned());
-            let consumer = ring.consume_wgmma(
+            let consumer = ring.consume_wgmma_read(
                 &mut body,
                 false,
                 |body, _kidx, sbase| {

@@ -37,18 +37,20 @@ pub enum Dtype {
     F16,
     F8E4M3,
     F8E5M2,
+    F8E8M0,
     Pred,
     U8,
     U32,
 }
 
 impl Dtype {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::F32,
         Self::Bf16,
         Self::F16,
         Self::F8E4M3,
         Self::F8E5M2,
+        Self::F8E8M0,
         Self::Pred,
         Self::U8,
         Self::U32,
@@ -61,6 +63,7 @@ impl Dtype {
             Self::F16 => "f16",
             Self::F8E4M3 => "f8e4m3",
             Self::F8E5M2 => "f8e5m2",
+            Self::F8E8M0 => "f8e8m0",
             Self::Pred => "pred",
             Self::U8 => "u8",
             Self::U32 => "u32",
@@ -71,7 +74,7 @@ impl Dtype {
         match self {
             Self::F32 | Self::U32 => 4,
             Self::Bf16 | Self::F16 => 2,
-            Self::F8E4M3 | Self::F8E5M2 | Self::Pred | Self::U8 => 1,
+            Self::F8E4M3 | Self::F8E5M2 | Self::F8E8M0 | Self::Pred | Self::U8 => 1,
         }
     }
 
@@ -92,6 +95,7 @@ impl Dtype {
             Self::F16 => BufferDType::F16,
             Self::F8E4M3 => BufferDType::F8E4M3Fn,
             Self::F8E5M2 => BufferDType::F8E5M2,
+            Self::F8E8M0 => BufferDType::F8E8M0Fnu,
             Self::Pred | Self::U8 => BufferDType::U8,
             Self::U32 => BufferDType::U32,
         }
@@ -1222,6 +1226,9 @@ impl Builder {
 
     pub fn round(&mut self, dtype: Dtype, a: Value) -> Result<Value, HookError> {
         let a = self.checked(a, Kind::F32)?;
+        if dtype == Dtype::F8E8M0 {
+            return Err(HookError::KindMismatch);
+        }
         match dtype.kind() {
             _ if dtype == Dtype::F32 => Ok(a),
             Kind::F32 => self.add(Node::Round(dtype, a), Kind::F32),
@@ -1232,7 +1239,7 @@ impl Builder {
     /// `value` stored as `dtype`, the next of the family's outputs.
     pub fn output(&mut self, value: Value, dtype: Dtype) -> Result<(), HookError> {
         let value = self.checked(value, Kind::F32)?;
-        if dtype.kind() != Kind::F32 {
+        if dtype == Dtype::F8E8M0 || dtype.kind() != Kind::F32 {
             return Err(HookError::KindMismatch);
         }
         self.outputs.push(Output { value, dtype, summed: None });
@@ -1561,5 +1568,21 @@ mod tests {
             )
             .unwrap();
         assert_eq!(specs_div[1].dims[1], DimConstraint::EqArgDim { arg: 0, dim: 1 });
+
+        let mut e8 = Builder::new(1);
+        let code = e8.lane(0).unwrap();
+        let scale = e8
+            .side(Dtype::F8E8M0, Index { group: false, row: Axis::EACH, col: Axis::Block(32) })
+            .unwrap();
+        assert_eq!(e8.round(Dtype::F8E8M0, code), Err(HookError::KindMismatch));
+        assert_eq!(e8.output(code, Dtype::F8E8M0), Err(HookError::KindMismatch));
+        let prod = e8.binary(Binary::Mul, code, scale).unwrap();
+        e8.output(prod, Dtype::Bf16).unwrap();
+        let e8_prog = e8.finish().unwrap();
+        assert_eq!(Program::parse(&e8_prog.canonical()).unwrap(), e8_prog);
+        let e8_specs = e8_prog
+            .side_specs(Extent::of(0, 0), Extent::of(0, 1), DimConstraint::AnyPos)
+            .unwrap();
+        assert_eq!(e8_specs[0].dtype_mask, dtype_bit(BufferDType::F8E8M0Fnu));
     }
 }

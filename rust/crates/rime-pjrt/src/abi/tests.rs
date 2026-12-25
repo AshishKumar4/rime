@@ -492,6 +492,106 @@ fn buffers_say_where_they_are_and_when_they_are_gone() {
     }
 }
 
+/// Another library reaches a buffer's memory where the buffer says it is, and holds it through a delete, while no
+/// program takes it over; memory another framework owns is a buffer there, whose owner is called back once nothing
+/// holds it.
+#[test]
+fn memory_is_reached_where_it_is_and_lives_while_others_hold_it() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static RELEASED: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn released(_: *mut c_void, given: *mut c_void) {
+        RELEASED.fetch_add(given.addr(), Ordering::SeqCst);
+    }
+    let client = open();
+    let code = |outcome: Result<(), (c_int, String)>| outcome.err().map(|(code, _)| code);
+    let device = list(get!(Client_Devices(PJRT_Client_Devices_Args { client })).devices, 1)[0];
+    let first = buffer(client, &[1.0, 2.0, 3.0], &[3], &[]);
+    let address = get!(Buffer_UnsafePointer(PJRT_Buffer_UnsafePointer_Args { buffer: first })).buffer_pointer;
+    let opaque = get!(Buffer_OpaqueDeviceMemoryDataPointer(PJRT_Buffer_OpaqueDeviceMemoryDataPointer_Args { buffer: first }));
+    assert_eq!(opaque.device_memory_ptr.addr(), address);
+
+    // Another framework's memory, as a buffer: read where it is, and its owner told once the buffer is gone.
+    let mut theirs = vec![4.0f32, 5.0, 6.0];
+    let dims = [3i64];
+    let view = get!(Client_CreateViewOfDeviceBuffer(PJRT_Client_CreateViewOfDeviceBuffer_Args {
+        client,
+        device_buffer_ptr: theirs.as_mut_ptr().cast(),
+        dims: dims.as_ptr(),
+        num_dims: dims.len(),
+        element_type: Element::F32.code(),
+        device,
+        on_delete_callback: Some(released),
+        on_delete_callback_arg: ptr::without_provenance_mut(7),
+    }))
+    .buffer;
+    assert_eq!(values(view), [4.0, 5.0, 6.0]);
+    assert_eq!(get!(Buffer_UnsafePointer(PJRT_Buffer_UnsafePointer_Args { buffer: view })).buffer_pointer, theirs.as_ptr().addr());
+    // SAFETY: options are numbers and pointers, all of which may be zero.
+    let mut options: PJRT_ExecuteOptions = unsafe { std::mem::zeroed() };
+    options.struct_size = size_of::<PJRT_ExecuteOptions>();
+    let (executable, loaded) = add_one(client);
+    let added = run(loaded, &raw mut options, view);
+    assert_eq!(values(added), [5.0, 6.0, 7.0]);
+    assert_eq!(RELEASED.load(Ordering::SeqCst), 0);
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: view }));
+    assert_eq!(RELEASED.load(Ordering::SeqCst), 7);
+
+    // Held outside, a buffer is taken over by no program, and its memory lives through its delete until let go of.
+    get!(Buffer_IncreaseExternalReferenceCount(PJRT_Buffer_IncreaseExternalReferenceCount_Args { buffer: first }));
+    let donor = donating(client);
+    let arguments = [first];
+    let mut results = [std::mem::MaybeUninit::<*mut PJRT_Buffer>::uninit()];
+    let (given, wanted) = (arguments.as_ptr(), results.as_mut_ptr().cast());
+    let (_, taken) = ask!(LoadedExecutable_Execute(PJRT_LoadedExecutable_Execute_Args {
+        executable: donor,
+        options: &raw mut options,
+        argument_lists: &raw const given,
+        num_devices: 1,
+        num_args: 1,
+        output_lists: &raw const wanted,
+    }));
+    assert_eq!(code(taken), Some(PJRT_Error_Code_INVALID_ARGUMENT));
+    get!(Buffer_Delete(PJRT_Buffer_Delete_Args { buffer: first }));
+    let (_, gone) = ask!(Buffer_UnsafePointer(PJRT_Buffer_UnsafePointer_Args { buffer: first }));
+    assert_eq!(code(gone), Some(PJRT_Error_Code_FAILED_PRECONDITION));
+    get!(Buffer_DecreaseExternalReferenceCount(PJRT_Buffer_DecreaseExternalReferenceCount_Args { buffer: first }));
+    let (_, none) = ask!(Buffer_DecreaseExternalReferenceCount(PJRT_Buffer_DecreaseExternalReferenceCount_Args { buffer: first }));
+    assert_eq!(code(none), Some(PJRT_Error_Code_FAILED_PRECONDITION));
+    for buffer in [first, added] {
+        get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer }));
+    }
+    for executable in [loaded, donor] {
+        get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable }));
+    }
+    get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable }));
+    get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
+}
+
+/// A program whose result takes over the memory of its argument, which it reads only before it writes the result.
+fn donating(client: *mut PJRT_Client) -> *mut PJRT_LoadedExecutable {
+    let ty = "tensor<3xf32>";
+    let negate = |from: &str, to: &str| format!("{to} = \"stablehlo.negate\"({from}) : ({ty}) -> {ty}\n");
+    let body = negate("%a", "%b") + &negate("%b", "%c") + &negate("%c", "%r");
+    let code = format!(
+        "\"builtin.module\"() ({{
+           \"func.func\"() <{{sym_name = \"main\", function_type = ({ty}) -> {ty}, arg_attrs = [{{tf.aliasing_output = 0 : i32}}]}}> ({{
+             ^bb0(%a: {ty}):
+             {body}
+             \"func.return\"(%r) : ({ty}) -> ()
+           }}) : () -> ()
+         }}) {{mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32}} : () -> ()"
+    );
+    let program = PJRT_Program {
+        struct_size: size_of::<PJRT_Program>(),
+        extension_start: null_mut(),
+        code: code.as_ptr().cast_mut().cast(),
+        code_size: code.len(),
+        format: c"mlir".as_ptr(),
+        format_size: 4,
+    };
+    get!(Client_Compile(PJRT_Client_Compile_Args { client, program: &raw const program })).executable
+}
+
 /// A caller writes only what it gives, and leaves the rest as its memory was.
 #[test]
 fn what_a_function_gives_is_not_read_before() {

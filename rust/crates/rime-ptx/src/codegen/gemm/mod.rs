@@ -3214,6 +3214,103 @@ mod tests {
     }
 
     #[test]
+    fn a_hopper_products_left_in_flight_free_each_slot_a_step_late_and_sum_exactly_behavioral_ptx_eval() {
+        // A Hopper dense product's consumers leave each step's products in flight while the next step's issue, freeing
+        // a slot once the products that read it have landed, a step late, and the walk's last after its loop. Over a
+        // ring of three slots and seven steps (the last part of one), across tiles a CTA takes in turn: ping-pong tiles
+        // of 64 rows (its own tile), and tiles of 128 both consumer warpgroups multiply (asked for), on B N-minor.
+        // Every product is exact past the tails of M, N and K.
+        use crate::codegen::machine::launch::{ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid};
+        use crate::codegen::tma::BufferDType;
+
+        let mut facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        facts.multiprocessors = 2;
+        let (m, n, k) = (200usize, 320usize, 200usize);
+        for asked in [0, 128] {
+            let req = GemmPlanRequest {
+                output_dtype: GemmOutputDType::F32,
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+                uses_pdl: false,
+                requested_tile_m: asked,
+                requested_tile_n: 128,
+                requested_tile_k: 32,
+                requested_stages: 3,
+                ..base_stage4_req()
+            };
+            let (plan, _) = derive_gemm_plan_for_layout(req, facts, (true, 1), GemmReads::NONE).unwrap();
+            assert!(plan.pingpong == (asked == 0) && plan.stages == 3 && plan.warpgroups == 2, "{plan:?}");
+            let spec = Stage4GemmSpec {
+                target_sm: TargetSm::Sm90a,
+                req,
+                b_kn: true,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let kernel = emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
+            let draw = |count: usize, salt: usize| -> Vec<f32> {
+                (0..count)
+                    .map(|i| bf16_to_f32(f32_to_bf16((((i * (2 * salt + 1) + salt) % 13) as f32 - 6.0) * 0.125)))
+                    .collect()
+            };
+            let (a, b) = (draw(m * k, 1), draw(k * n, 2));
+            let (mu, nu, ku) = (m as u64, n as u64, k as u64);
+            let args = [buf2(BufferDType::Bf16, mu, ku), buf2(BufferDType::Bf16, ku, nu)];
+            let grid = kernel.formal_abi.eval_launch(TargetSm::Sm90a, &args, &[buf2(BufferDType::F32, mu, nu)], &[], None)
+                .unwrap_or_else(|error| panic!("{error:?}"))
+                .grid();
+            let params: Vec<(&str, ParamVal)> = kernel.module.kernels[0].params.iter().enumerate()
+                .map(|(index, param)| {
+                    let tma = |buf: usize, rows: usize, cols: usize| {
+                        let expected = kernel.formal_abi.tma_expectations.iter()
+                            .find(|expected| usize::from(expected.param_index) == index)
+                            .unwrap_or_else(|| panic!("no map for {}", param.name));
+                        ParamVal::Tma2d {
+                            buf,
+                            rows: rows as u32,
+                            cols: cols as u32,
+                            box_rows: expected.box_dim[1],
+                            box_cols: expected.box_dim[0],
+                            elem_bytes: 2,
+                        }
+                    };
+                    let bound = match param.name.as_str() {
+                        "tmap_a" => tma(0, m, k),
+                        "tmap_b" => tma(1, k, n),
+                        "p_a" => ParamVal::Buf(0),
+                        "p_b" => ParamVal::Buf(1),
+                        "p_out" => ParamVal::Buf(2),
+                        "p_m" => ParamVal::U32(m as u32),
+                        "p_n" => ParamVal::U32(n as u32),
+                        "p_k" => ParamVal::U32(k as u32),
+                        other => panic!("unexpected parameter {other}"),
+                    };
+                    (param.name.as_str(), bound)
+                })
+                .collect();
+            let res = run_ptx_grid(
+                &kernel.ptx_text,
+                [grid[0], grid[1]],
+                kernel.threads_per_block,
+                kernel.smem_bytes,
+                &params,
+                vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; m * n * 4]],
+            );
+            let out = read_f32s(&res.buffers[2]);
+            for r in 0..m {
+                for c in 0..n {
+                    let want: f64 = (0..k).map(|i| f64::from(a[r * k + i]) * f64::from(b[i * n + c])).sum();
+                    let got = f64::from(out[r * n + c]);
+                    assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "{asked} ({r}, {c}): {got} != {want}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_hopper_tgmm_loads_its_rows_as_they_lie_and_zeroes_each_steps_rows_past_its_part_behavioral_ptx_eval() {
         // Row 20063 on Hopper: a `tgmm`'s rows loaded by TMA as they lie and read by `wgmma` transposed, each step's
         // rows past its part zeroed by its threads: every group's `dY^T X` exact past ragged bounds, an empty group,

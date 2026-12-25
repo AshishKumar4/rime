@@ -1917,6 +1917,9 @@ pub const WIRE_DTYPE_TAGS: &[(&str, Dtype)] = &[
     ("u64", Dtype::U64),
     ("pred", Dtype::Pred),
     ("u8", Dtype::U8),
+    ("s8", Dtype::S8),
+    ("f8e8m0fnu", Dtype::F8E8M0Fnu),
+    ("f4e2m1fn", Dtype::F4E2M1Fn),
 ];
 
 /// Canonical floating IO dtype tags supported by Stage 4 rows/attention/recurrence kernels.

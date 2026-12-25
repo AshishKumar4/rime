@@ -283,6 +283,136 @@ fn attention_multiplies_fp32_at_the_highest_precision() {
     }
 }
 
+/// An output gradient in fp32 beside BF16 operands (`AttentionSurface::split_grads`, as a gate's pullback leaves it): its
+/// products take its two BF16 halves, so `dV`, linear in it, is the sum of its halves' own, which of the gradient rounded
+/// to BF16 it is not; and each gradient is as 64-bit arithmetic has it, on every target.
+#[test]
+fn attention_goes_back_from_an_fp32_output_gradient() {
+    let (gpu, mut stream, target) = device();
+    let [q, k, v] = [(QUERIES, 1), (KEYS, 2), (KEYS, 5)].map(|(count, seed)| (count, rows(count, seed)));
+    let [q_t, k_t, v_t] = [&q, &k, &v].map(|(count, values)| upload(&gpu, &mut stream, &sizes(&[HEADS, *count, HEAD_DIM]), values));
+    // A gradient off BF16's grid: each element its nearest BF16 and the rest, a BF16 too.
+    let grad: Vec<f32> = rows(QUERIES, 7).iter().enumerate().map(|(i, x)| x + ((i * 13 % 29) as f32 - 14.0) / 4096.0).collect();
+    let hi: Vec<f32> = grad.iter().map(|x| bf16(f64::from(*x)) as f32).collect();
+    let lo: Vec<f32> = grad.iter().zip(&hi).map(|(x, hi)| x - hi).collect();
+    assert!(lo.iter().all(|x| f64::from(*x) == bf16(f64::from(*x))) && lo.iter().any(|x| *x != 0.0), "the rest is a BF16, not all 0");
+    let [q, k, v] = [q, k, v].map(|(_, values)| wide(&values));
+    let (weights, sums) = weights(&q, &k, |query, key| key <= query);
+    let (along, expected) = gradients(&weights, [&q, &k, &v, &wide(&grad)]);
+    let stats = |stream: &mut Stream, values: &[f32]| gpu.from_host(stream, BufferDType::F32, &sizes(&[HEADS, QUERIES]), values).unwrap();
+    let tail = stats(&mut stream, &tail_of(&sums));
+    let [sums, along] = [sums, along].map(|values| stats(&mut stream, &values.iter().map(|x| *x as f32).collect::<Vec<_>>()));
+    let family = products_family(NvidiaTargetFacts::for_sm(target).unwrap().family, MmaDType::Bf16);
+    let backward = |[block_q, block_kv]: [u32; 2]| {
+        load(&gpu, &emit_attention_ptx(&AttentionCodegenSpec {
+            symbol: "attention".into(),
+            target_sm: target,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q,
+            block_kv,
+            head_dim: HEAD_DIM as u32,
+            value_dim: HEAD_DIM as u32,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: derive_gemm_swizzle(family, MmaDType::Bf16, HEAD_DIM as u32),
+            surface: AttentionSurface { split_grads: true, ..AttentionSurface::default() },
+            kv_splits: 1,
+            packed_heads: 1,
+        }).unwrap())
+    };
+    // `[dQ, dK, dV]` of a gradient.
+    let mut run = |kernel: &rime_runtime::Kernel, gradient: &[f32]| {
+        let gradient = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[HEADS, QUERIES, HEAD_DIM]), gradient).unwrap();
+        let [dq, dk, dv] = [QUERIES, KEYS, KEYS].map(|rows| gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[HEADS, rows, HEAD_DIM])).unwrap());
+        let args = [&q_t, &k_t, &v_t, &gradient, &sums, &tail, &along, &dq];
+        stream.run(kernel.launch(&args, &[&dq, &dk, &dv], &[scale_log2e()]).unwrap()).unwrap();
+        [&dq, &dk, &dv].map(|got| values(&mut stream, got))
+    };
+    // With `mma.sync`, a square of 32 rows too; `wgmma`'s rows come 64 at a time.
+    let tiles: &[[u32; 2]] = match family {
+        NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem => &[[64, 64]],
+        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => &[[64, 64], [32, 32]],
+    };
+    for &tile in tiles {
+        let kernel = backward(tile);
+        let got = run(&kernel, &grad);
+        for ((name, got), want) in ["dq", "dk", "dv"].into_iter().zip(&got).zip(&expected) {
+            assert_near(&format!("fp32 output gradient {tile:?} {name}"), got, want, 0.01);
+        }
+        if tile == [64, 64] {
+            let [_, _, dv_hi] = run(&kernel, &hi);
+            let [_, _, dv_lo] = run(&kernel, &lo);
+            let halves: Vec<f64> = dv_hi.iter().zip(&dv_lo).map(|(hi, lo)| f64::from(*hi) + f64::from(*lo)).collect();
+            assert_near("dV of an fp32 output gradient, its halves' summed", &got[2], &halves, 1e-5);
+        }
+    }
+}
+
+/// `D`, each row's `rowsum(dO ∘ O)`, of a delta call of either form (`AttentionSurface::delta`), BF16's and fp32's, and
+/// BF16's of an fp32 output gradient (`split_grads`): of `O` as it reads it, or by the backward's own walk of the products.
+#[test]
+fn a_delta_call_is_each_rows_output_against_its_gradient() {
+    let (gpu, mut stream, target) = device();
+    let all = [(QUERIES, 1), (KEYS, 2), (KEYS, 5), (QUERIES, 7)].map(|(count, seed)| (count, rows(count, seed)));
+    for (dtype, split_grads) in [(MmaDType::Bf16, false), (MmaDType::Tf32, false), (MmaDType::Bf16, true)] {
+        let mut operands = (all.each_ref())
+            .map(|(count, values)| upload_as(&gpu, &mut stream, &sizes(&[HEADS, *count, HEAD_DIM]), values, dtype));
+        if split_grads {
+            operands[3] = upload_as(&gpu, &mut stream, &sizes(&[HEADS, QUERIES, HEAD_DIM]), &all[3].1, MmaDType::Tf32);
+        }
+        let [q, k, v, cotangent] = all.each_ref().map(|(_, values)| wide(values));
+        let (weights, sums) = weights(&q, &k, |query, key| key <= query);
+        let (along, _) = gradients(&weights, [&q, &k, &v, &cotangent]);
+        let output: Vec<f32> = product(&weights, &v, KEYS, HEAD_DIM).iter().map(|x| *x as f32).collect();
+        let stats = |stream: &mut Stream, values: &[f32]| gpu.from_host(stream, BufferDType::F32, &sizes(&[HEADS, QUERIES]), values).unwrap();
+        let tail = stats(&mut stream, &tail_of(&sums));
+        let sums = stats(&mut stream, &sums.iter().map(|x| *x as f32).collect::<Vec<_>>());
+        let output = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[HEADS, QUERIES, HEAD_DIM]), &output).unwrap();
+        // TF32's heads of 64 columns take 32 rows (`wide_heads`).
+        let [block_q, block_kv] = if dtype == MmaDType::Tf32 { [32, 32] } else { [64, 64] };
+        for products in [false, true] {
+            let kernel = load(&gpu, &emit_attention_ptx(&AttentionCodegenSpec {
+                symbol: "delta".into(),
+                target_sm: target,
+                direction: AttentionDirection::BackwardDkvDq,
+                dtype,
+                block_q,
+                block_kv,
+                head_dim: HEAD_DIM as u32,
+                value_dim: HEAD_DIM as u32,
+                stages: 2,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                gqa_ratio: 1,
+                swizzle: derive_gemm_swizzle(family(target, dtype), dtype, HEAD_DIM as u32),
+                surface: AttentionSurface { delta: true, delta_products: products, dq_only: true, split_grads, ..AttentionSurface::default() },
+                kv_splits: 1,
+                packed_heads: 1,
+            }).unwrap_or_else(|e| panic!("{dtype:?} delta, products {products}, fp32 gradient {split_grads}: {e}")));
+            let terms = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[HEADS, QUERIES])).unwrap();
+            let [q, k, v, cotangent] = &operands;
+            let mut args = vec![q, k, v, cotangent, &sums, &tail];
+            if !products {
+                args.push(&output);
+            }
+            args.push(&terms);
+            stream.run(kernel.launch(&args, &[&terms], &[scale_log2e()]).unwrap()).unwrap();
+            assert_near(&format!("{dtype:?} delta, products {products}, fp32 gradient {split_grads}"), &values(&mut stream, &terms), &along, 0.01);
+        }
+    }
+}
+
 /// fp32 values off TF32's grid over one key, whose weight is exactly 1: each output is its value rounded to the nearest
 /// TF32 (ties away from zero), as XLA's TF32 products round their operands, where the tensor cores alone would cut it;
 /// NVIDIA's canonical NaN stays a NaN.
@@ -341,6 +471,7 @@ fn request(kind: AttentionScheduleKind, queries: usize, heads: usize) -> Attenti
         staged_key_bytes: 0,
         values_in_key: false,
         makes: GRADIENTS_MADE,
+        split_grads: false,
     }
 }
 
@@ -2136,5 +2267,30 @@ fn attention_takes_its_edges() {
         assert_near(&format!("{what} delta D"), &values(&mut stream, &terms), &want_d, 0.02);
         assert_near(&format!("{what} delta dO through the gate"), &values(&mut stream, &d_eff), &want_eff, 0.01);
         assert_near(&format!("{what} delta gate's gradient"), &values(&mut stream, &d_gate), &want_gate, 0.02);
+
+        // The same call of an output gradient in fp32 (`split_grads`): that gradient through the gate in fp32, unrounded,
+        // and `D` of its two BF16 halves, as the backward's `dP` takes them.
+        let split_spec = AttentionCodegenSpec { surface: AttentionSurface { split_grads: true, ..delta_spec.surface }, ..delta_spec.clone() };
+        let split = load(&gpu, &emit_attention_ptx(&split_spec).unwrap_or_else(|e| panic!("{what} fp32 delta: {e}")));
+        let d_out32 = f32s(&mut stream, &[b, sq, h, dv], &cotangent);
+        let terms32 = gpu.zeros(&mut stream, BufferDType::F32, &call.stats()).unwrap();
+        let d_eff32 = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(h, sq, dv)).unwrap();
+        let d_gate32 = gpu.zeros(&mut stream, BufferDType::Bf16, &sizes(&[b, sq, h, gate_width])).unwrap();
+        let split_args = [&q_prime_t, &k, &v, &gate, &d_out32, &lse_t, &tail_t, &o_u_t, &terms32];
+        stream.run(split.launch(&split_args, &[&terms32, &d_eff32, &d_gate32], &[scale]).unwrap()).unwrap();
+        let (mut want_eff32, mut want_d32) = (vec![0.0; b * sq * h * dv], vec![0.0; b * h * sq]);
+        for (row, token, head) in iproduct(b, sq, h) {
+            let at_ou = ((row * h + head) * sq + token) * dv;
+            for col in 0..dv {
+                let at = call.at((row, head, h), (token, sq), (col, dv));
+                // The gate as its BF16 operand holds it: `upload` cuts each value's low 16 bits.
+                let held = f64::from(f32::from_bits((gate_of(row, token, head, col) as f32).to_bits() & 0xFFFF_0000));
+                want_eff32[at] = f64::from(cotangent[at]) * scale_out * act_of(act, held).0;
+                want_d32[(row * h + head) * sq + token] += want_eff32[at] * bf16(ungated[at_ou + col]);
+            }
+        }
+        assert_near(&format!("{what} fp32 delta dO through the gate"), &values(&mut stream, &d_eff32), &want_eff32, 1e-3);
+        assert_near(&format!("{what} fp32 delta D"), &values(&mut stream, &terms32), &want_d32, 1e-3);
+        assert_near(&format!("{what} fp32 delta gate's gradient"), &values(&mut stream, &d_gate32), &want_gate, 0.02);
     }
 }

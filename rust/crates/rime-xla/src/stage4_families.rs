@@ -12,8 +12,8 @@ use rime_ptx::codegen::attention::{
     AttentionScheduleKind, AttentionSurface, Bias, CUDA_MAX_GRID_YZ, Carried, CodeKind, CodeScales, Codes, Dropout, Gate,
     GateAct, KeyCache, KeySpans, Pages, PrefillTileConfig, QueryPrologue, Rope, RopePullback,
     Rounds, Sinks, checked_tile_cols, decode_runs_on_forward, tensor_cores_take_decode, derive_attention_plan, derive_prefill_resources,
-    emit_attention_ptx_with_facts, output_delta_resources, output_over_scores, plan_attention_with_facts, products_facts,
-    products_family,
+    emit_attention_ptx_with_facts, output_delta_resources, output_over_scores, passes_take, plan_attention_with_facts,
+    products_facts, products_family,
     validate_prefill_tiles,
 };
 use rime_ptx::codegen::certify::EmitError;
@@ -44,7 +44,7 @@ use crate::stage4_bridge::{
     validate_attention_scale_softcap_bits, wire_dtype_to_io_dtype, wire_dtype_to_mma_dtype,
 };
 use crate::wire::{
-    AttrValue, CompileKernelRequest, DeviceTarget, RegionPlanRequest, TensorDesc,
+    AttrValue, CompileKernelRequest, DeviceTarget, Dtype, RegionPlanRequest, TensorDesc,
 };
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
@@ -215,6 +215,8 @@ fn parse_attention_surface(
         rope_pullback,
         deterministic: attrs.take_bool("deterministic", false)?,
         highest,
+        // The output gradient's operand states it, read beside the call's shape.
+        split_grads: false,
     };
     Ok(Ok(ParsedSurface { surface, bias, fill }))
 }
@@ -535,7 +537,7 @@ fn encode_attention_surface(out: &mut Vec<u8>, surface: AttentionSurface, extend
 }
 
 /// Whether an attention plan carries extensions past a v4 plan's last field: a cache, splits or packed heads, a gate, a
-/// query prologue, a pullback of rotations, ordered adds or products at the highest precision.
+/// query prologue, a pullback of rotations, ordered adds, products at the highest precision or an fp32 output gradient.
 fn attention_extended(surface: &AttentionSurface, kv_splits: u32, packed_heads: u32) -> bool {
     surface.cache.is_some()
         || kv_splits != 1
@@ -545,11 +547,12 @@ fn attention_extended(surface: &AttentionSurface, kv_splits: u32, packed_heads: 
         || surface.rope_pullback.is_some()
         || surface.deterministic
         || surface.highest
+        || surface.split_grads
 }
 
 /// Encodes an attention plan's extensions (`attention_extended`), after its last v4 field: a byte of which follow (bit 0
 /// the cache, bit 1 the splits and packed heads, bit 2 the gate, bit 3 the query prologue, bit 4 the pullback of
-/// rotations, bit 5 ordered adds, bit 6 products at the highest precision), then each that does: the cache (whether the batch rows choose its rows, its pages'
+/// rotations, bit 5 ordered adds, bit 6 products at the highest precision, bit 7 an fp32 output gradient), then each that does: the cache (whether the batch rows choose its rows, its pages'
 /// size and order, whether it writes partials); the splits and packed heads; the gate (its activation, each head's and
 /// kept ungated, and its scale); the query prologue (whether it norms, rotates, rotates first and keeps, the norm's
 /// epsilon and the rotation); the pullback (of which sides, and the rotation).
@@ -562,7 +565,8 @@ fn encode_attention_extensions(out: &mut Vec<u8>, surface: &AttentionSurface, kv
             | (u8::from(surface.query_prologue.is_some()) << 3)
             | (u8::from(surface.rope_pullback.is_some()) << 4)
             | (u8::from(surface.deterministic) << 5)
-            | (u8::from(surface.highest) << 6),
+            | (u8::from(surface.highest) << 6)
+            | (u8::from(surface.split_grads) << 7),
     );
     if let Some(cache) = surface.cache {
         let pages = cache.pages;
@@ -622,10 +626,11 @@ fn encode_attention_extensions(out: &mut Vec<u8>, surface: &AttentionSurface, kv
 fn decode_attention_extensions(cur: &mut PlanCursor<'_>, surface: &mut AttentionSurface) -> Result<(u32, u32), XlaError> {
     let wire = |what: &str, v: u8| XlaError::Wire(format!("unknown attention {what} {v}"));
     let present = cur.read_u8()?;
-    if present == 0 || present >> 7 != 0 {
+    if present == 0 {
         return Err(wire("extensions", present));
     }
     surface.highest = present & 64 != 0;
+    surface.split_grads = present & 128 != 0;
     if present & 1 != 0 {
         let v = cur.read_u8()?;
         // Bits 0-3 the cache's rows, pages and partials; 4 its codes, 5 and 7 their kind (`e4m3`, `e5m2`, else `int8`)
@@ -779,6 +784,7 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<(AttentionSurfac
         rope_pullback: None,
         deterministic: false,
         highest: false,
+        split_grads: false,
     }, extended))
 }
 
@@ -1528,7 +1534,13 @@ fn build_family_plan(
                 Err(reason) => return Ok(Err(reason)),
             };
             let AttentionShape { bh_q, bh_kv, seq_q, seq_kv, head_dim: q_head_dim, value_dim, heads, bias, gate, query_prologue, rope_pullback } = shape;
-            let surface = AttentionSurface { heads, bias, gate, query_prologue, rope_pullback, ..surface };
+            // A backward's output gradient in fp32 beside 16-bit operands (`AttentionSurface::split_grads`): its operand
+            // after the queries, keys, values and gate (`operand_layout`).
+            let grads_at = 2 + usize::from(!surface.values_in_key) + usize::from(gate.is_some());
+            let split_grads = direction == AttentionDirection::BackwardDkvDq
+                && passes_take(dtype)
+                && req.operands.get(grads_at).is_some_and(|t| t.dtype == Dtype::F32);
+            let surface = AttentionSurface { heads, bias, gate, query_prologue, rope_pullback, split_grads, ..surface };
             // A fill walks every key, whatever the static mask hides.
             let walk_mask = if surface.fill { AttentionMask::Full } else { mask };
             let fill_bits = fill.map(f32::to_bits);
@@ -1622,6 +1634,7 @@ fn build_family_plan(
                         staged_key_bytes: surface.staged_key_bytes(head_dim, value_dim),
                         values_in_key: surface.values_in_key,
                         makes,
+                        split_grads: surface.split_grads,
                     };
                     let (_, derived) = match cheapest_attention_request_with_admit(
                         plan_req,
@@ -1761,7 +1774,7 @@ fn build_family_plan(
                                 }
                                 // A delta of the output runs a kernel of its own (`output_delta_resources`).
                                 let resources = if is_bwd && surface.delta && !surface.delta_products {
-                                    output_delta_resources(facts.family, dtype, bq, bkv, tile_value)
+                                    output_delta_resources(facts.family, dtype, bq, bkv, tile_value, surface.split_grads)
                                 } else {
                                     derive_prefill_resources(PrefillTileConfig {
                                         family: facts.family,
@@ -1779,6 +1792,7 @@ fn build_family_plan(
                                         keeps_probabilities: surface.keeps_probabilities(),
                                         staged_key_bytes: 0,
                                         values_in_key: surface.values_in_key,
+                                        split_grads: surface.split_grads,
                                     })
                                 };
                                 let Ok(res) = resources else {
@@ -2327,6 +2341,7 @@ fn decode_forward_call(
         staged_key_bytes: surface.staged_key_bytes(head_dim, value_dim),
         values_in_key: surface.values_in_key,
         makes: GRADIENTS_MADE,
+        split_grads: false,
     };
     if let Err(reason) = attrs.ensure_empty() {
         return Ok(Err(reason));
@@ -3068,6 +3083,7 @@ mod tests {
                 staged_key_bytes: 0,
                 values_in_key: false,
                 makes: GRADIENTS_MADE,
+                split_grads: false,
             },
             (1, 1),
             &b300_facts,
@@ -3172,6 +3188,7 @@ mod tests {
                 staged_key_bytes: 0,
                 values_in_key: false,
                 makes: GRADIENTS_MADE,
+                split_grads: false,
             },
             (1, 1),
             &a100_facts,
@@ -3844,5 +3861,60 @@ mod tests {
             None,
             "omitted-results plan must reject split cluster grid.x=3 for cluster_ctas=2"
         );
+
+        // 4. Quantized attention decode accepts native S8 keys/values and native F8E8M0Fnu block32 scales.
+        for (codes, kv_scales, kv_dt, sc_dt, sc_dims) in [
+            ("s8", "token", Dtype::S8, Dtype::F32, vec![4, 2, 16]),
+            ("e4m3", "block32", Dtype::F8E4M3Fn, Dtype::F8E8M0Fnu, vec![4, 2, 16, 4]),
+        ] {
+            let req = RegionPlanRequest {
+                composite_name: crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
+                composite_version: 1,
+                target: h100,
+                operands: vec![
+                    tensor(Dtype::Bf16, &[1, 1, 16, 128], false),
+                    tensor(kv_dt, &[4, 2, 16, 128], false),
+                    tensor(kv_dt, &[4, 2, 16, 128], false),
+                    tensor(Dtype::S32, &[1], false),
+                    tensor(Dtype::S32, &[1, 2], false),
+                    tensor(sc_dt, &sc_dims, false),
+                    tensor(sc_dt, &sc_dims, false),
+                ],
+                results: vec![
+                    tensor(Dtype::Bf16, &[1, 1, 16, 128], false),
+                    tensor(Dtype::F32, &[1, 16, 1], false),
+                ],
+                attrs: vec![
+                    ("scale".into(), AttrValue::F64(0.08838834764831845)),
+                    ("mask".into(), AttrValue::Str("full".into())),
+                    ("page_size".into(), AttrValue::I64(16)),
+                    ("kv_head_major_pages".into(), AttrValue::Bool(true)),
+                    ("codes".into(), AttrValue::Str(codes.into())),
+                    ("kv_scales".into(), AttrValue::Str(kv_scales.into())),
+                ],
+                has_inplace_accumulator: false,
+            };
+            let PlanOutcome::Accepted(plan) = plan_region(&req).expect("quantized decode plan") else {
+                panic!("quantized decode ({codes}, {kv_scales}) must accept native {kv_dt:?}/{sc_dt:?}");
+            };
+            let compile_req = CompileKernelRequest {
+                backend_config: plan.backend_config,
+                target: h100,
+                operands: req
+                    .operands
+                    .into_iter()
+                    .map(|t| tensor(t.dtype, &t.dims, true))
+                    .collect(),
+                results: req
+                    .results
+                    .into_iter()
+                    .map(|t| tensor(t.dtype, &t.dims, true))
+                    .collect(),
+                output_aliases: plan.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            };
+            compile_kernel(&compile_req).expect("quantized decode compile");
+        }
     }
 }
