@@ -248,4 +248,48 @@ mod tests {
         let cosines = cosines.filter(|node| matches!(node.op, Op::Unary(crate::program::Unary::Cosine))).count();
         assert_eq!(cosines, 1);
     }
+
+    /// Calls of a function that calls another for the sums of all before each element, on one operand, as each of an
+    /// expert layer's products asks for where its groups end, are one sum.
+    #[test]
+    fn calls_of_a_running_sum_on_one_operand_are_one() {
+        let (counts, ends) = ("tensor<16xi32>", "tensor<17xi32>");
+        let module = format!(
+            "\"builtin.module\"() ({{
+               \"func.func\"() <{{sym_name = \"main\", function_type = ({counts}) -> ({ends}, {ends}, {ends})}}> ({{
+                 ^bb0(%x: {counts}):
+                 %z = \"stablehlo.constant\"() <{{value = dense<0> : tensor<1xi32>}}> : () -> tensor<1xi32>
+                 %a = \"func.call\"(%x) <{{callee = @outer}}> : ({counts}) -> {counts}
+                 %b = \"func.call\"(%x) <{{callee = @outer}}> : ({counts}) -> {counts}
+                 %c = \"func.call\"(%x) <{{callee = @outer}}> : ({counts}) -> {counts}
+                 %ea = \"stablehlo.concatenate\"(%z, %a) <{{dimension = 0 : i64}}> : (tensor<1xi32>, {counts}) -> {ends}
+                 %eb = \"stablehlo.concatenate\"(%z, %b) <{{dimension = 0 : i64}}> : (tensor<1xi32>, {counts}) -> {ends}
+                 %ec = \"stablehlo.concatenate\"(%z, %c) <{{dimension = 0 : i64}}> : (tensor<1xi32>, {counts}) -> {ends}
+                 \"func.return\"(%ea, %eb, %ec) : ({ends}, {ends}, {ends}) -> ()
+               }}) : () -> ()
+               \"func.func\"() <{{sym_name = \"outer\", sym_visibility = \"private\", function_type = ({counts}) -> {counts}}}> ({{
+                 ^bb0(%arg: {counts}):
+                 %s = \"func.call\"(%arg) <{{callee = @inner}}> : ({counts}) -> {counts}
+                 \"func.return\"(%s) : ({counts}) -> ()
+               }}) : () -> ()
+               \"func.func\"() <{{sym_name = \"inner\", sym_visibility = \"private\", function_type = ({counts}) -> {counts}}}> ({{
+                 ^bb0(%arg: {counts}):
+                 %zero = \"stablehlo.constant\"() <{{value = dense<0> : tensor<i32>}}> : () -> tensor<i32>
+                 %w = \"stablehlo.reduce_window\"(%arg, %zero) <{{padding = dense<[[15, 0]]> : tensor<1x2xi64>,
+                   window_dimensions = array<i64: 16>}}> ({{
+                   ^bb0(%l: tensor<i32>, %r: tensor<i32>):
+                   %sum = \"stablehlo.add\"(%l, %r) : (tensor<i32>, tensor<i32>) -> tensor<i32>
+                   \"stablehlo.return\"(%sum) : (tensor<i32>) -> ()
+                 }}) : ({counts}, tensor<i32>) -> {counts}
+                 \"func.return\"(%w) : ({counts}) -> ()
+               }}) : () -> ()
+             }}) : () -> ()"
+        );
+        let program = Program::read(module.as_bytes()).expect("a program");
+        let mut program = crate::flat::flat(&program).expect("a flat program");
+        simplify(&mut program).expect("simplified");
+        let nodes = program.bodies.iter().flat_map(|body| &body.nodes);
+        let joined = nodes.filter(|node| matches!(node.op, Op::Concatenate { .. })).count();
+        assert_eq!(joined, 1, "{:?}", program.bodies[program.main().body].nodes);
+    }
 }
