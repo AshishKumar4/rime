@@ -47,7 +47,8 @@ use crate::codegen::rows::plan::{
     validate_swiglu_spec, validate_top_k_mask_spec,
 };
 use crate::codegen::rows::pointwise::{
-    MhcCollapsedOptions, MixedSourcesOptions, validate_mixed_sources_plan_with_options,
+    MhcCollapsedOptions, MhcStreamMixOptions, MixedSourcesOptions,
+    validate_mixed_sources_plan_with_options,
 };
 use crate::codegen::rows::row_map::RowMapSpec;
 
@@ -815,7 +816,7 @@ pub enum RowPriceSpec {
     },
     Swiglu(SwigluSpec),
     MhcCollapsedNorm(MhcCollapsedNormSpec, MhcCollapsedOptions),
-    MhcStreamMix(MhcStreamMixSpec),
+    MhcStreamMix(MhcStreamMixSpec, MhcStreamMixOptions),
     Sinkhorn(SinkhornSpec),
     MixedSources(MixedSourcesSpec, MixedSourcesOptions),
     GatedRead(GatedReadSpec),
@@ -846,7 +847,7 @@ impl RowPriceSpec {
             Self::RowNorm { spec, .. } => spec.threads_per_block,
             Self::Swiglu(spec) => spec.threads_per_block,
             Self::MhcCollapsedNorm(spec, _) => spec.threads_per_block,
-            Self::MhcStreamMix(spec) => spec.threads_per_block,
+            Self::MhcStreamMix(spec, _) => spec.threads_per_block,
             Self::Sinkhorn(spec) => spec.threads_per_block,
             Self::MixedSources(spec, _) => spec.threads_per_block,
             Self::GatedRead(spec) => spec.threads_per_block,
@@ -873,8 +874,8 @@ impl RowPriceSpec {
             Self::MhcCollapsedNorm(spec, opts) => {
                 Self::MhcCollapsedNorm(MhcCollapsedNormSpec { threads_per_block: threads, ..spec }, opts)
             }
-            Self::MhcStreamMix(spec) => {
-                Self::MhcStreamMix(MhcStreamMixSpec { threads_per_block: threads, ..spec })
+            Self::MhcStreamMix(spec, opts) => {
+                Self::MhcStreamMix(MhcStreamMixSpec { threads_per_block: threads, ..spec }, opts)
             }
             Self::Sinkhorn(spec) => Self::Sinkhorn(SinkhornSpec { threads_per_block: threads, ..spec }),
             Self::MixedSources(spec, opts) => {
@@ -1198,7 +1199,10 @@ fn row_launch_work(
             };
             Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, 0))
         }
-        RowPriceSpec::MhcStreamMix(spec) => {
+        RowPriceSpec::MhcStreamMix(spec, opts) => {
+            if opts.emit_squares && spec.backward {
+                return Err(RowSpecError::InvalidChainConfig);
+            }
             let plan = validate_mhc_stream_mix_spec(spec, *facts)?;
             let elem = f64::from(spec.io_dtype.element_bytes());
             let br_elem = f64::from(spec.branch_dtype.element_bytes());
@@ -1206,23 +1210,42 @@ fn row_launch_work(
             let rates = r * s * 4.0;
             let mix = r * s * s * 4.0;
             let extra = if matches!(spec.kind, StreamMixKind::MemoryBlend) { 2.0 } else { 1.0 };
+            let sq_bytes = if opts.emit_squares { r * 4.0 } else { 0.0 };
             let device_bytes = if !spec.backward {
-                elems * (elem * 2.0 * s + br_elem) + rates + mix
+                elems * (elem * 2.0 * s + br_elem) + rates + mix + sq_bytes
             } else {
                 elems * (elem * 3.0 * s + br_elem * 2.0) + 2.0 * (rates + mix)
             };
-            let shared_bytes = r * f64::from(plan.stage_smem_bytes) + elems * s * (s + 1.0) * 4.0;
+            let smem = if opts.emit_squares {
+                let red_off = crate::codegen::ir::checked_align_up(plan.stage_smem_bytes, 16)
+                    .ok_or(RowSpecError::SmemBudgetInsufficient)?;
+                let total = red_off
+                    .checked_add(plan.reduce_scratch_bytes)
+                    .ok_or(RowSpecError::SmemBudgetInsufficient)?;
+                if total > facts.max_smem_bytes {
+                    return Err(RowSpecError::SmemBudgetInsufficient);
+                }
+                total
+            } else {
+                plan.stage_smem_bytes
+            };
+            let red_pass = if opts.emit_squares { 1.0 } else { 0.0 };
+            let shared_bytes = r * f64::from(plan.stage_smem_bytes)
+                + elems * s * (s + 1.0) * 4.0
+                + if opts.emit_squares { warp_reduce_smem(r, plan.warps_per_block, 1.0) } else { 0.0 };
             let work = Work {
                 device_bytes,
                 l2_bytes: device_bytes,
                 shared_bytes,
-                operations: elems * (2.0 * s * s + (extra + 2.0) * s),
+                operations: elems * (2.0 * s * s + (extra + 2.0) * s + if opts.emit_squares { 2.0 * s } else { 0.0 }),
                 conversions: (if elem < 4.0 { elems * 2.0 * s } else { 0.0 })
                     + (if br_elem < 4.0 { elems } else { 0.0 }),
+                shuffles: if opts.emit_squares { warp_reduce_shuffles(r, plan.threads_per_block, 1.0) } else { 0.0 },
+                whole_reductions: r * red_pass,
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, i64::from(rows), plan.threads_per_block, plan.stage_smem_bytes, 0))
+            Ok((work, i64::from(rows), plan.threads_per_block, smem, 0))
         }
         RowPriceSpec::Sinkhorn(spec) => {
             let plan = validate_sinkhorn_spec(spec, *facts)?;
@@ -2309,17 +2332,20 @@ mod tests {
                     4096,
                 ),
                 (
-                    RowPriceSpec::MhcStreamMix(MhcStreamMixSpec {
-                        target_sm: sm,
-                        io_dtype: ReductionIoDType::Bf16,
-                        branch_dtype: ReductionIoDType::Bf16,
-                        kind: StreamMixKind::MhcResidualMix,
-                        streams: 4,
-                        backward: false,
-                        uses_pdl: false,
-                        threads_per_block: 0,
-                        row_width_hint: 4096,
-                    }),
+                    RowPriceSpec::MhcStreamMix(
+                        MhcStreamMixSpec {
+                            target_sm: sm,
+                            io_dtype: ReductionIoDType::Bf16,
+                            branch_dtype: ReductionIoDType::Bf16,
+                            kind: StreamMixKind::MhcResidualMix,
+                            streams: 4,
+                            backward: false,
+                            uses_pdl: false,
+                            threads_per_block: 0,
+                            row_width_hint: 4096,
+                        },
+                        MhcStreamMixOptions::default(),
+                    ),
                     1024,
                     4096,
                 ),
@@ -2509,7 +2535,13 @@ mod tests {
             row_width_hint: 64,
         };
         let mix_plan = validate_mhc_stream_mix_spec(mix_spec, sm103).unwrap();
-        let (_, _, _, mix_smem, _) = row_launch_work(RowPriceSpec::MhcStreamMix(mix_spec), 64, 64, &sm103).unwrap();
+        let (_, _, _, mix_smem, _) = row_launch_work(
+            RowPriceSpec::MhcStreamMix(mix_spec, MhcStreamMixOptions::default()),
+            64,
+            64,
+            &sm103,
+        )
+        .unwrap();
         assert_eq!(mix_smem, mix_plan.stage_smem_bytes);
         assert_eq!(mix_smem, 66_048);
 

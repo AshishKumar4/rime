@@ -20,20 +20,20 @@ use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::rows::{
     BlockQuantFormat, BlockQuantizeOptions, BlockQuantizeSpec, ChunkedPrefixScanSpec,
     CollapsedHookOut, CollapsedHooks, GateActivation, GateForm, GatedReadSpec, GatherRowKind,
-    GatherRowSpec, MhcCollapsedNormSpec, MhcCollapsedOptions, MhcStreamMixSpec, MixedSourcesKind,
-    MixedSourcesOptions, MixedSourcesSpec, PlannedRowKernel, PrefixScanOp, ResidualMode,
-    RouterSpec, RowChainOp, RowChainReduce, RowChainSpec, RowMapOut, RowMapSpec, RowNormEpilogue,
-    RowNormKind, RowNormOperands, RowNormPriceOpts, RowNormSpec, RowSpecError, SinkhornSpec,
-    StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec, emit_block_quantize_ptx_with_options,
-    emit_chunked_prefix_scan_ptx_with_facts, emit_gated_read_ptx_with_facts,
-    emit_gather_row_ptx_with_facts, emit_mhc_collapsed_norm_ptx_with_options,
-    emit_mhc_stream_mix_ptx_with_facts, emit_mixed_sources_ptx_with_options,
-    emit_router_ptx_with_facts, emit_row_chain_ptx_with_facts, emit_row_map_ptx_with_facts,
-    emit_row_norm_bwd_ptx_with_operands, emit_row_norm_fwd_ptx_with_operands,
-    emit_sinkhorn_ptx_with_facts, emit_swiglu_ptx_with_facts, emit_top_k_mask_ptx_with_facts,
-    plan_block_quantize_with_options, plan_chunked_prefix_scan_with_facts,
-    plan_gated_read_with_facts, plan_gather_row_with_facts,
-    plan_mhc_collapsed_norm_with_options, plan_mhc_stream_mix_with_facts,
+    GatherRowSpec, MhcCollapsedNormSpec, MhcCollapsedOptions, MhcStreamMixOptions,
+    MhcStreamMixSpec, MixedSourcesKind, MixedSourcesOptions, MixedSourcesSpec, PlannedRowKernel,
+    PrefixScanOp, ResidualMode, RouterSpec, RowChainOp, RowChainReduce, RowChainSpec, RowMapOut,
+    RowMapSpec, RowNormEpilogue, RowNormKind, RowNormOperands, RowNormPriceOpts, RowNormSpec,
+    RowSpecError, SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec,
+    emit_block_quantize_ptx_with_options, emit_chunked_prefix_scan_ptx_with_facts,
+    emit_gated_read_ptx_with_facts, emit_gather_row_ptx_with_facts,
+    emit_mhc_collapsed_norm_ptx_with_options, emit_mhc_stream_mix_ptx_with_options,
+    emit_mixed_sources_ptx_with_options, emit_router_ptx_with_facts, emit_row_chain_ptx_with_facts,
+    emit_row_map_ptx_with_facts, emit_row_norm_bwd_ptx_with_operands,
+    emit_row_norm_fwd_ptx_with_operands, emit_sinkhorn_ptx_with_facts, emit_swiglu_ptx_with_facts,
+    emit_top_k_mask_ptx_with_facts, plan_block_quantize_with_options,
+    plan_chunked_prefix_scan_with_facts, plan_gated_read_with_facts, plan_gather_row_with_facts,
+    plan_mhc_collapsed_norm_with_options, plan_mhc_stream_mix_with_options,
     plan_mixed_sources_with_options, plan_router_with_facts, plan_row_chain_with_facts,
     plan_row_map_with_facts, plan_row_norm_bwd_with_operands, plan_row_norm_fwd_with_operands,
     plan_sinkhorn_with_facts, plan_swiglu_with_facts, plan_top_k_mask_with_facts,
@@ -301,6 +301,7 @@ pub enum Stage4RowsPlan {
     },
     MhcStreamMix {
         spec: MhcStreamMixSpec,
+        emit_squares: bool,
     },
     Sinkhorn {
         spec: SinkhornSpec,
@@ -374,7 +375,7 @@ impl Stage4RowsPlan {
             Self::RowNorm { spec, .. } => spec.target_sm,
             Self::Swiglu { spec } => spec.target_sm,
             Self::MhcCollapsedNorm { spec, .. } => spec.target_sm,
-            Self::MhcStreamMix { spec } => spec.target_sm,
+            Self::MhcStreamMix { spec, .. } => spec.target_sm,
             Self::Sinkhorn { spec, .. } => spec.target_sm,
             Self::MixedSources { spec, .. } => spec.target_sm,
             Self::GatedRead { spec, .. } => spec.target_sm,
@@ -393,7 +394,7 @@ impl Stage4RowsPlan {
             Self::RowNorm { spec, .. } => spec.uses_pdl,
             Self::Swiglu { spec } => spec.uses_pdl,
             Self::MhcCollapsedNorm { spec, .. } => spec.uses_pdl,
-            Self::MhcStreamMix { spec } => spec.uses_pdl,
+            Self::MhcStreamMix { spec, .. } => spec.uses_pdl,
             Self::Sinkhorn { spec, .. } => spec.uses_pdl,
             Self::MixedSources { spec, .. } => spec.uses_pdl,
             Self::GatedRead { spec, .. } => spec.uses_pdl,
@@ -502,8 +503,8 @@ impl Stage4RowsPlan {
                     };
                     Some((RowPriceSpec::MhcCollapsedNorm(*spec, *opts), dim_u32(op0, 0)?, cols))
                 }
-                Self::MhcStreamMix { spec } if spec.threads_per_block == 0 => Some((
-                    RowPriceSpec::MhcStreamMix(*spec),
+                Self::MhcStreamMix { spec, emit_squares } if spec.threads_per_block == 0 => Some((
+                    RowPriceSpec::MhcStreamMix(*spec, MhcStreamMixOptions { emit_squares: *emit_squares }),
                     dim_u32(op0, 0)?,
                     div_u32(op0, 1, spec.streams)?,
                 )),
@@ -646,7 +647,7 @@ impl Stage4RowsPlan {
             Self::RowNorm { spec, .. } => spec.threads_per_block = threads,
             Self::Swiglu { spec } => spec.threads_per_block = threads,
             Self::MhcCollapsedNorm { spec, .. } => spec.threads_per_block = threads,
-            Self::MhcStreamMix { spec } => spec.threads_per_block = threads,
+            Self::MhcStreamMix { spec, .. } => spec.threads_per_block = threads,
             Self::Sinkhorn { spec, .. } => spec.threads_per_block = threads,
             Self::MixedSources { spec, .. } => spec.threads_per_block = threads,
             Self::GatedRead { spec, .. } => spec.threads_per_block = threads,
@@ -729,7 +730,9 @@ impl Stage4RowsPlan {
                 },
                 facts,
             ),
-            Self::MhcStreamMix { spec } => plan_mhc_stream_mix_with_facts(*spec, facts),
+            Self::MhcStreamMix { spec, emit_squares } => {
+                plan_mhc_stream_mix_with_options(*spec, MhcStreamMixOptions { emit_squares: *emit_squares }, facts)
+            }
             Self::Sinkhorn { spec, .. } => plan_sinkhorn_with_facts(*spec, facts),
             Self::MixedSources { spec, opts, .. } => {
                 plan_mixed_sources_with_options(*spec, *opts, facts)
@@ -844,7 +847,9 @@ impl Stage4RowsPlan {
                 },
                 facts,
             ),
-            Self::MhcStreamMix { spec } => emit_mhc_stream_mix_ptx_with_facts(*spec, facts),
+            Self::MhcStreamMix { spec, emit_squares } => {
+                emit_mhc_stream_mix_ptx_with_options(*spec, MhcStreamMixOptions { emit_squares: *emit_squares }, facts)
+            }
             Self::Sinkhorn { spec, .. } => emit_sinkhorn_ptx_with_facts(*spec, facts),
             Self::MixedSources { spec, opts, .. } => {
                 emit_mixed_sources_ptx_with_options(*spec, *opts, facts)
@@ -1015,8 +1020,12 @@ impl Stage4RowsPlan {
                     return Err("RowMap requires at least one output".into());
                 }
             }
+            Self::MhcStreamMix { spec, emit_squares } => {
+                if *emit_squares && spec.backward {
+                    return Err("MhcStreamMix emit_squares is valid on forward only".into());
+                }
+            }
             Self::Swiglu { .. }
-            | Self::MhcStreamMix { .. }
             | Self::ChunkedPrefixScan { .. } => {}
         }
         Ok(())
@@ -1192,7 +1201,7 @@ impl Stage4RowsPlan {
                     }
                 }
             }
-            Self::MhcStreamMix { spec } => {
+            Self::MhcStreamMix { spec, emit_squares } => {
                 out.push(4);
                 out.push(io_dtype_to_u8(spec.io_dtype));
                 out.push(match spec.kind {
@@ -1202,7 +1211,8 @@ impl Stage4RowsPlan {
                 let mixed_br = spec.branch_dtype != spec.io_dtype;
                 let flags: u8 = u8::from(spec.backward)
                     | (u8::from(spec.uses_pdl) << 1)
-                    | (u8::from(mixed_br) << 2);
+                    | (u8::from(mixed_br) << 2)
+                    | (u8::from(*emit_squares) << 3);
                 out.push(flags);
                 push_u32(&mut out, spec.streams);
                 push_u32(&mut out, spec.threads_per_block);
@@ -1731,7 +1741,7 @@ impl Stage4RowsPlan {
                     v => return Err(XlaError::Wire(format!("unknown StreamMixKind {v}"))),
                 };
                 let flags = cur.read_u8()?;
-                if (flags >> 3) != 0 {
+                if (flags >> 4) != 0 {
                     return Err(XlaError::Wire(format!("unknown MhcStreamMix flags {flags:#x}")));
                 }
                 let streams = cur.read_u32()?;
@@ -1761,6 +1771,7 @@ impl Stage4RowsPlan {
                         threads_per_block,
                         row_width_hint,
                     },
+                    emit_squares: (flags & (1 << 3)) != 0,
                 }
             }
             5 => {
@@ -2710,6 +2721,7 @@ fn build_rows_plan(
                 u64::from(streams.max(1)),
                 attrs.take_u32("row_width_hint", 0)?,
             );
+            let emit_squares = attrs.take_bool("emit_squares", false)?;
             Stage4RowsPlan::MhcStreamMix {
                 spec: MhcStreamMixSpec {
                     target_sm,
@@ -2722,6 +2734,7 @@ fn build_rows_plan(
                     threads_per_block: threads,
                     row_width_hint: hint,
                 },
+                emit_squares,
             }
         }
         COMPOSITE_SINKHORN => {
@@ -4892,6 +4905,7 @@ mod tests {
                     threads_per_block: 0,
                     row_width_hint: 1024,
                 },
+                emit_squares: true,
             },
             Stage4RowsPlan::MhcStreamMix {
                 spec: MhcStreamMixSpec {
@@ -4905,6 +4919,7 @@ mod tests {
                     threads_per_block: 0,
                     row_width_hint: 1024,
                 },
+                emit_squares: false,
             },
             Stage4RowsPlan::Sinkhorn {
                 spec: SinkhornSpec {

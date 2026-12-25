@@ -78,14 +78,14 @@ use rime_ptx::codegen::hooks::Program;
 use rime_ptx::codegen::rows::{
     BlockQuantFormat, BlockQuantizeOptions, BlockQuantizeSpec, ChunkedPrefixScanSpec,
     CollapsedHookOut, CollapsedHooks, GateActivation, GateForm, GatedReadSpec, GatherRowKind,
-    GatherRowSpec, MhcCollapsedNormSpec, MhcCollapsedOptions, MhcStreamMixSpec, MixedSourcesKind,
-    MixedSourcesOptions, MixedSourcesSpec, PrefixScanOp, ResidualMode, RouterSpec, RowCacheTier,
-    RowChainOp, RowChainReduce, RowChainSpec, RowMapOut, RowMapSpec, RowNormEpilogue, RowNormKind,
-    RowNormOperands, RowNormSpec, SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec,
-    TopKMaskSpec, derive_persistent_ctas, derive_row_launch_plan,
-    emit_block_quantize_ptx_with_options, emit_chunked_prefix_scan_ptx,
+    GatherRowSpec, MhcCollapsedNormSpec, MhcCollapsedOptions, MhcStreamMixOptions,
+    MhcStreamMixSpec, MixedSourcesKind, MixedSourcesOptions, MixedSourcesSpec, PrefixScanOp,
+    ResidualMode, RouterSpec, RowCacheTier, RowChainOp, RowChainReduce, RowChainSpec, RowMapOut,
+    RowMapSpec, RowNormEpilogue, RowNormKind, RowNormOperands, RowNormSpec, SinkhornSpec,
+    StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec, derive_persistent_ctas,
+    derive_row_launch_plan, emit_block_quantize_ptx_with_options, emit_chunked_prefix_scan_ptx,
     emit_gated_read_ptx_with_facts, emit_gather_row_ptx,
-    emit_mhc_collapsed_norm_ptx_with_options, emit_mhc_stream_mix_ptx,
+    emit_mhc_collapsed_norm_ptx_with_options, emit_mhc_stream_mix_ptx_with_options,
     emit_mixed_sources_ptx_with_options, emit_router_ptx, emit_row_chain_ptx,
     emit_row_map_ptx_with_facts, emit_row_norm_bwd_ptx_with_operands,
     emit_row_norm_fwd_ptx_with_operands, emit_sinkhorn_ptx, emit_swiglu_ptx, emit_top_k_mask_ptx,
@@ -1534,6 +1534,7 @@ fn codegen_emit_mhc_collapsed_norm_ptx<'py>(
     threads_per_block=0,
     row_width_hint=2560,
     branch_dtype=None,
+    emit_squares=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_mhc_stream_mix_ptx<'py>(
@@ -1547,19 +1548,22 @@ fn codegen_emit_mhc_stream_mix_ptx<'py>(
     threads_per_block: u32,
     row_width_hint: u32,
     branch_dtype: Option<&str>,
+    emit_squares: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let mk = match kind {
         "memory_blend" => StreamMixKind::MemoryBlend,
         "mhc_residual_mix" | "mhc" => StreamMixKind::MhcResidualMix,
         other => return Err(val_err(format!("unknown StreamMixKind {other:?}"))),
     };
+    let sm = parse_target_sm(target_sm)?;
+    let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
     let io_dt = parse_io_dtype(io_dtype)?;
     let branch_dt = match branch_dtype {
         Some(s) => parse_io_dtype(s)?,
         None => io_dt,
     };
     let spec = MhcStreamMixSpec {
-        target_sm: parse_target_sm(target_sm)?,
+        target_sm: sm,
         io_dtype: io_dt,
         branch_dtype: branch_dt,
         kind: mk,
@@ -1569,7 +1573,7 @@ fn codegen_emit_mhc_stream_mix_ptx<'py>(
         threads_per_block,
         row_width_hint,
     };
-    let generated = emit_mhc_stream_mix_ptx(spec)
+    let generated = emit_mhc_stream_mix_ptx_with_options(spec, MhcStreamMixOptions { emit_squares }, facts)
         .map_err(|err| emit_err("mhc stream mix", err))?;
     kernel_to_py(py, &generated)
 }

@@ -330,6 +330,7 @@ const MHC_STREAM_MIX_ATTRS: &[AttrSpec] = &[
     req_str("kind", &["memory_blend", "mhc_residual_mix", "mhc"]),
     req_u32("streams"),
     req_bool("backward"),
+    opt_bool("emit_squares", false),
     opt_bool("uses_pdl", false),
     opt_u32("threads_per_block", 0),
     opt_u32("row_width_hint", 0),
@@ -1023,6 +1024,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         results: &[
             req_slot("out_or_dlanes"),
             opt_slot("dbranch", "backward"),
+            opt_slot("squares", "!backward && emit_squares"),
         ],
     },
     CompositeSchema {

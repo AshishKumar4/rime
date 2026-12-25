@@ -57,15 +57,17 @@ pub use plan::{
     validate_top_k_mask_spec,
 };
 pub use pointwise::{
-    MhcCollapsedOptions, MixedSourcesOptions, emit_mhc_collapsed_norm_ptx,
+    MhcCollapsedOptions, MhcStreamMixOptions, MixedSourcesOptions, emit_mhc_collapsed_norm_ptx,
     emit_mhc_collapsed_norm_ptx_hooked, emit_mhc_collapsed_norm_ptx_with_facts,
     emit_mhc_collapsed_norm_ptx_with_options, emit_mhc_stream_mix_ptx,
-    emit_mhc_stream_mix_ptx_with_facts, emit_mixed_sources_ptx, emit_mixed_sources_ptx_with_facts,
+    emit_mhc_stream_mix_ptx_with_facts, emit_mhc_stream_mix_ptx_with_options,
+    emit_mixed_sources_ptx, emit_mixed_sources_ptx_with_facts,
     emit_mixed_sources_ptx_with_options, emit_sinkhorn_ptx, emit_sinkhorn_ptx_with_facts,
     emit_swiglu_ptx, emit_swiglu_ptx_with_facts, plan_mhc_collapsed_norm_hooked,
     plan_mhc_collapsed_norm_with_facts, plan_mhc_collapsed_norm_with_options,
-    plan_mhc_stream_mix_with_facts, plan_mixed_sources_with_facts,
-    plan_mixed_sources_with_options, plan_sinkhorn_with_facts, plan_swiglu_with_facts,
+    plan_mhc_stream_mix_with_facts, plan_mhc_stream_mix_with_options,
+    plan_mixed_sources_with_facts, plan_mixed_sources_with_options, plan_sinkhorn_with_facts,
+    plan_swiglu_with_facts,
 };
 pub use primitives::PlannedRowKernel;
 pub use quantize::{
@@ -4349,5 +4351,77 @@ mod tests {
         let fd_w2 = (loss_w2(1e-6) - loss_w2(-1e-6)) / 2e-6;
         assert!(fd_w2.abs() > 1e-4, "test setup must give non-zero gradient on zero knot 2");
         assert!((g_w[2] - fd_w2).abs() < 2e-4, "zero-weight knot 2 d_weights mismatch: got={} fd={fd_w2}", g_w[2]);
+
+        // 5. Row 20026: MhcStreamMix forward with `emit_squares=true` computes exact rounded-before-square
+        //    sum of squares across all streams and columns in one pass.
+        let sm_rows = 2usize;
+        let sm_cols = 32usize;
+        let sm_s = 4usize;
+        let sm_in: Vec<f32> = (0..sm_rows * sm_s * sm_cols)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 13 + 3) % 29) as f32 - 14.0) * 0.1)))
+            .collect();
+        let sm_mix: Vec<f32> = (0..sm_rows * sm_s * sm_s)
+            .map(|i| if (i % (sm_s * sm_s)) / sm_s == (i % sm_s) { 0.75 } else { 0.08 })
+            .collect();
+        let sm_rate: Vec<f32> = vec![0.4, 0.3, 0.2, 0.1, 0.25, 0.25, 0.25, 0.25];
+        let sm_br: Vec<f32> = (0..sm_rows * sm_cols)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 7 + 5) % 19) as f32 - 9.0) * 0.15)))
+            .collect();
+        let k_sm = emit_mhc_stream_mix_ptx_with_options(
+            MhcStreamMixSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::Bf16,
+                branch_dtype: ReductionIoDType::Bf16,
+                kind: StreamMixKind::MhcResidualMix,
+                streams: sm_s as u32,
+                backward: false,
+                uses_pdl: false,
+                threads_per_block: 32,
+                row_width_hint: sm_cols as u32,
+            },
+            MhcStreamMixOptions { emit_squares: true },
+            facts,
+        )
+        .unwrap();
+        let sm_res = run_ptx_grid(
+            &k_sm.ptx_text,
+            [sm_rows as u32, 1],
+            k_sm.threads_per_block,
+            k_sm.smem_bytes,
+            &[
+                ("p_lanes", ParamVal::Buf(0)),
+                ("p_mix", ParamVal::Buf(1)),
+                ("p_rate", ParamVal::Buf(2)),
+                ("p_branch", ParamVal::Buf(3)),
+                ("p_out", ParamVal::Buf(4)),
+                ("p_squares", ParamVal::Buf(5)),
+                ("p_rows", ParamVal::U32(sm_rows as u32)),
+                ("p_cols", ParamVal::U32(sm_cols as u32)),
+            ],
+            vec![
+                bf16_bytes(&sm_in),
+                f32_bytes(&sm_mix),
+                f32_bytes(&sm_rate),
+                bf16_bytes(&sm_br),
+                vec![0u8; sm_rows * sm_s * sm_cols * 2],
+                vec![0u8; sm_rows * 4],
+            ],
+        );
+        let sm_out = read_bf16s(&sm_res.buffers[4]);
+        let sm_sq = read_f32s(&sm_res.buffers[5]);
+        for r in 0..sm_rows {
+            let mut exp_sq = 0.0f64;
+            for s in 0..sm_s {
+                for c in 0..sm_cols {
+                    let v = f64::from(sm_out[(r * sm_s + s) * sm_cols + c]);
+                    exp_sq += v * v;
+                }
+            }
+            assert!(
+                (f64::from(sm_sq[r]) - exp_sq).abs() < 1e-3,
+                "mhc_stream_mix emit_squares[{r}] mismatch: got={} exp={exp_sq}",
+                sm_sq[r]
+            );
+        }
     }
 }

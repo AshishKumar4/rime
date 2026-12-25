@@ -1161,5 +1161,154 @@ mod tests {
         let hresp = rewrite_computation(&hdec).expect("rewrite rank-17 computation");
         assert_eq!(hresp.plan.replacements.len(), 1);
         assert_eq!(hresp.plan.replacements[0].composite_name, "rime.gemm");
+
+        // Row 20026 Part 2: end-to-end `rewrite_graph_admitted` -> `plan_replacement` -> `compile_kernel`
+        // for gated_read bwd hook, row_norm_fwd epilogue hook, mhc_collapsed_norm fwd epilogue hook,
+        // and mhc_stream_mix + sum-of-squares (`emit_squares=true`).
+        let assert_plans_and_compiles = |g: &Graph, want_name: &str| {
+            let plan = rewrite_graph_admitted(g, target, &RewriteOptions::default()).unwrap();
+            assert_eq!(plan.replacements.len(), 1, "expected 1 replacement for {want_name}: {plan:?}");
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, want_name);
+            let plan_resp = plan_replacement(target, rep).expect("admitted replacement must plan");
+            #[cfg(not(miri))]
+            {
+                let creq = CompileKernelRequest {
+                    target,
+                    backend_config: plan_resp.backend_config,
+                    operands: rep
+                        .operands
+                        .iter()
+                        .map(|s| TensorDesc {
+                            dtype: fusion_dtype_to_wire(s.dtype).unwrap(),
+                            dims: s.composite_dims.clone(),
+                            minor_to_major: row_major_layout(s.composite_dims.len()),
+                        })
+                        .collect(),
+                    results: rep
+                        .results
+                        .iter()
+                        .map(|s| TensorDesc {
+                            dtype: fusion_dtype_to_wire(s.dtype).unwrap(),
+                            dims: s.composite_dims.clone(),
+                            minor_to_major: row_major_layout(s.composite_dims.len()),
+                        })
+                        .collect(),
+                    output_aliases: Vec::new(),
+                    ptxas_path: None,
+                    scratch_dir: None,
+                };
+                let compiled = compile_kernel(&creq).expect("admitted replacement must compile PTX");
+                assert_eq!(compiled.launches.len(), 1);
+            }
+            let _ = plan_resp;
+        };
+
+        // 2a. gated_read(backward=true) parted stream-cotangent sum hook.
+        let mut grg = Graph::default();
+        let (_, gr_up) = grg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [32, 4 * 256])]);
+        let (_, gr_st) = grg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [32, 4 * 256])]);
+        let (_, gr_dr) = grg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [32, 256])]);
+        let (_, gr_res) = grg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [32, 4, 256])]);
+        let (_, gr_c) = grg.push_node(
+            Op::Composite {
+                name: "rime.gated_read".into(),
+                version: 1,
+                attrs: vec![
+                    ("ways".into(), AttrVal::I64(4)),
+                    ("backward".into(), AttrVal::Bool(true)),
+                    ("run_cols".into(), AttrVal::I64(16)),
+                ],
+            },
+            vec![gr_up[0], gr_st[0], gr_dr[0]],
+            vec![
+                Shape::new(FusionDtype::Bf16, [32, 4 * 256]),
+                Shape::new(FusionDtype::Bf16, [32, 4 * 256]),
+            ],
+        );
+        let (_, gr_ds3) = grg.push_node(Op::Reshape, vec![gr_c[1]], vec![Shape::new(FusionDtype::Bf16, [32, 4, 256])]);
+        let (_, gr_sum) = grg.push_node(Op::Binary(BinaryOp::Add), vec![gr_ds3[0], gr_res[0]], vec![Shape::new(FusionDtype::Bf16, [32, 4, 256])]);
+        grg.outputs = vec![gr_c[0], gr_sum[0]];
+        assert_plans_and_compiles(&grg, "rime.gated_read");
+
+        // 2b. row_norm_fwd epilogue hook.
+        let mut rng = Graph::default();
+        let (_, rn_x) = rng.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [32, 256])]);
+        let (_, rn_w) = rng.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [256])]);
+        let (_, rn_b) = rng.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::F32, [256])]);
+        let (_, rn_c) = rng.push_node(
+            Op::Composite {
+                name: "rime.row_norm_fwd".into(),
+                version: 1,
+                attrs: vec![
+                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                    ("has_weight".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![rn_x[0], rn_w[0]],
+            vec![Shape::new(FusionDtype::Bf16, [32, 256]), Shape::new(FusionDtype::F32, [32])],
+        );
+        let (_, rn_f) = rng.push_node(Op::Convert, vec![rn_c[0]], vec![Shape::new(FusionDtype::F32, [32, 256])]);
+        let (_, rn_bc) = rng.push_node(Op::Broadcast { dims: vec![1] }, vec![rn_b[0]], vec![Shape::new(FusionDtype::F32, [32, 256])]);
+        let (_, rn_o) = rng.push_node(Op::Binary(BinaryOp::Add), vec![rn_f[0], rn_bc[0]], vec![Shape::new(FusionDtype::F32, [32, 256])]);
+        rng.outputs = vec![rn_o[0], rn_c[1]];
+        assert_plans_and_compiles(&rng, "rime.row_norm_fwd");
+
+        // 2c. mhc_collapsed_norm(backward=false) epilogue hook.
+        let mut mfg = Graph::default();
+        let (_, mf_st) = mfg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [32, 4 * 256])]);
+        let (_, mf_pre) = mfg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [32, 4])]);
+        let (_, mf_w) = mfg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::F32, [256])]);
+        let (_, mf_side) = mfg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::F32, [32, 256])]);
+        let (_, mf_c) = mfg.push_node(
+            Op::Composite {
+                name: "rime.mhc_collapsed_norm".into(),
+                version: 1,
+                attrs: vec![
+                    ("streams".into(), AttrVal::I64(4)),
+                    ("backward".into(), AttrVal::Bool(false)),
+                    ("has_weight".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![mf_st[0], mf_pre[0], mf_w[0]],
+            vec![
+                Shape::new(FusionDtype::Bf16, [32, 256]),
+                Shape::new(FusionDtype::Bf16, [32, 256]),
+                Shape::new(FusionDtype::F32, [32]),
+            ],
+        );
+        let (_, mf_f) = mfg.push_node(Op::Convert, vec![mf_c[0]], vec![Shape::new(FusionDtype::F32, [32, 256])]);
+        let (_, mf_o) = mfg.push_node(Op::Binary(BinaryOp::Add), vec![mf_f[0], mf_side[0]], vec![Shape::new(FusionDtype::F32, [32, 256])]);
+        mfg.outputs = vec![mf_o[0], mf_c[1], mf_c[2]];
+        assert_plans_and_compiles(&mfg, "rime.mhc_collapsed_norm");
+
+        // 2d. mhc_stream_mix + next-site sum-of-squares (`emit_squares=true`).
+        let mut smg = Graph::default();
+        let (_, sm_l) = smg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [32, 4 * 256])]);
+        let (_, sm_m) = smg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [32, 16])]);
+        let (_, sm_r) = smg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::F32, [32, 4])]);
+        let (_, sm_b) = smg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [32, 256])]);
+        let (_, sm_c) = smg.push_node(
+            Op::Composite {
+                name: "rime.mhc_stream_mix".into(),
+                version: 1,
+                attrs: vec![
+                    ("kind".into(), AttrVal::Str("mhc_residual_mix".into())),
+                    ("streams".into(), AttrVal::I64(4)),
+                    ("backward".into(), AttrVal::Bool(false)),
+                ],
+            },
+            vec![sm_l[0], sm_m[0], sm_r[0], sm_b[0]],
+            vec![Shape::new(FusionDtype::Bf16, [32, 4 * 256])],
+        );
+        let (_, sm_w) = smg.push_node(Op::Convert, vec![sm_c[0]], vec![Shape::new(FusionDtype::F32, [32, 4 * 256])]);
+        let (_, sm_sq) = smg.push_node(Op::Binary(BinaryOp::Mul), vec![sm_w[0], sm_w[0]], vec![Shape::new(FusionDtype::F32, [32, 4 * 256])]);
+        let (_, sm_red) = smg.push_node(
+            Op::Reduce { kind: ReduceKind::Sum, dims: vec![1] },
+            vec![sm_sq[0]],
+            vec![Shape::new(FusionDtype::F32, [32])],
+        );
+        smg.outputs = vec![sm_c[0], sm_red[0]];
+        assert_plans_and_compiles(&smg, "rime.mhc_stream_mix");
     }
 }

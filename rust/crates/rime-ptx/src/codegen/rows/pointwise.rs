@@ -1637,21 +1637,49 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
 }
 
 /// Emits fused multi-stream mixing / cross-pass memory blend kernel (forward or backward):
+/// Extended options for Stage 4 `mhc_stream_mix` without altering Aeneas-extracted
+/// [`MhcStreamMixSpec`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct MhcStreamMixOptions {
+    /// On forward (`!spec.backward`), also emit per-row FP32 sum of squares
+    /// `p_squares [R] = sum_{s, c} f32(round_io(out[r, s, c]))^2` in the same pass
+    /// (fuses hyper-connection write + next-site `stream_mixes` RMS statistics).
+    pub emit_squares: bool,
+}
+
+/// Emits fused multi-stream mixing / memory blend kernel:
 /// caches `[S, S]` mixing matrix and `[S]` rate vector in SMEM once per row, then streams
 /// all `S` lanes in a single pass with zero intermediate stream materialization.
 pub fn emit_mhc_stream_mix_ptx(spec: MhcStreamMixSpec) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
-    emit_mhc_stream_mix_ptx_with_facts(spec, facts)
+    emit_mhc_stream_mix_ptx_with_options(spec, MhcStreamMixOptions::default(), facts)
 }
 
 fn plan_mhc_stream_mix_inner(
     spec: MhcStreamMixSpec,
+    opts: MhcStreamMixOptions,
     facts: NvidiaTargetFacts,
-) -> Result<(RowLaunchPlan, PlannedRowKernel), RowSpecError> {
-    let plan = validate_mhc_stream_mix_spec(spec, facts)?;
+) -> Result<(RowLaunchPlan, u32, PlannedRowKernel), RowSpecError> {
+    if opts.emit_squares && spec.backward {
+        return Err(RowSpecError::InvalidChainConfig);
+    }
+    let mut plan = validate_mhc_stream_mix_spec(spec, facts)?;
     let s_cnt = spec.streams;
     let ss = s_cnt * s_cnt;
-    let smem_bytes = plan.stage_smem_bytes;
+    let red_off = crate::codegen::ir::checked_align_up(plan.stage_smem_bytes, 16)
+        .ok_or(RowSpecError::SmemBudgetInsufficient)?;
+    let smem_bytes = if opts.emit_squares {
+        let total = red_off
+            .checked_add(plan.reduce_scratch_bytes)
+            .ok_or(RowSpecError::SmemBudgetInsufficient)?;
+        if total > facts.max_smem_bytes {
+            return Err(RowSpecError::SmemBudgetInsufficient);
+        }
+        plan.total_smem_bytes = total;
+        total
+    } else {
+        plan.stage_smem_bytes
+    };
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let branch_mask = dtype_bit(io_to_buffer_dtype(spec.branch_dtype));
     let branch_same = (spec.branch_dtype == spec.io_dtype).then_some(0);
@@ -1662,31 +1690,62 @@ fn plan_mhc_stream_mix_inner(
     let div_d = DimConstraint::DivArgDim { arg: 0, dim: 1, div: s_cnt as u16 };
 
     let (params, arg_specs, ret_specs, param_roles, scalar_rules) = if !spec.backward {
+        let mut params = vec![
+            PtxParam { name: "p_lanes".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+            PtxParam { name: "p_mix".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+            PtxParam { name: "p_rate".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+            PtxParam { name: "p_branch".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+            PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+        ];
+        let mut ret_specs = vec![FormalBufferSpec {
+            dtype_mask: io_mask,
+            rank: Some(2),
+            dims: [eq_r, eq_sd, d_any, d_any, d_any],
+            same_dtype_as_arg: Some(0),
+        }];
+        let mut param_roles = vec![
+            FormalParamRole::DeviceArg(0),
+            FormalParamRole::DeviceArg(1),
+            FormalParamRole::DeviceArg(2),
+            FormalParamRole::DeviceArg(3),
+            FormalParamRole::DeviceRet(0),
+        ];
+        let mut scalar_rules = vec![
+            ScalarParamRule::Any,
+            ScalarParamRule::Any,
+            ScalarParamRule::Any,
+            ScalarParamRule::Any,
+            ScalarParamRule::Any,
+        ];
+        if opts.emit_squares {
+            params.push(PtxParam { name: "p_squares".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            ret_specs.push(FormalBufferSpec {
+                dtype_mask: f32_mask,
+                rank: Some(1),
+                dims: [eq_r, d_any, d_any, d_any, d_any],
+                same_dtype_as_arg: None,
+            });
+            param_roles.push(FormalParamRole::DeviceRet(1));
+            scalar_rules.push(ScalarParamRule::Any);
+        }
+        params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+        params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+        param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
+        scalar_rules.extend([
+            ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
+            ScalarParamRule::EqArgDiv { arg: 0, dim: 1, div: s_cnt },
+        ]);
         (
-            vec![
-                PtxParam { name: "p_lanes".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                PtxParam { name: "p_mix".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                PtxParam { name: "p_rate".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                PtxParam { name: "p_branch".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-                PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-            ],
+            params,
             vec![
                 FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [d_any, DimConstraint::MultipleOf(s_cnt), d_any, d_any, d_any], same_dtype_as_arg: None },
                 FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_r, DimConstraint::Fixed(ss.into()), d_any, d_any, d_any], same_dtype_as_arg: None },
                 FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_r, DimConstraint::Fixed(s_cnt.into()), d_any, d_any, d_any], same_dtype_as_arg: None },
                 FormalBufferSpec { dtype_mask: branch_mask, rank: Some(2), dims: [eq_r, div_d, d_any, d_any, d_any], same_dtype_as_arg: branch_same },
             ],
-            vec![FormalBufferSpec { dtype_mask: io_mask, rank: Some(2), dims: [eq_r, eq_sd, d_any, d_any, d_any], same_dtype_as_arg: Some(0) }],
-            vec![
-                FormalParamRole::DeviceArg(0), FormalParamRole::DeviceArg(1), FormalParamRole::DeviceArg(2), FormalParamRole::DeviceArg(3),
-                FormalParamRole::DeviceRet(0), FormalParamRole::ScalarU32, FormalParamRole::ScalarU32,
-            ],
-            vec![
-                ScalarParamRule::Any, ScalarParamRule::Any, ScalarParamRule::Any, ScalarParamRule::Any,
-                ScalarParamRule::Any, ScalarParamRule::EqArgDim { arg: 0, dim: 0 }, ScalarParamRule::EqArgDiv { arg: 0, dim: 1, div: s_cnt },
-            ],
+            ret_specs,
+            param_roles,
+            scalar_rules,
         )
     } else {
         (
@@ -1755,7 +1814,7 @@ fn plan_mhc_stream_mix_inner(
         params,
         formal_abi,
     )?;
-    Ok((plan, planned))
+    Ok((plan, red_off, planned))
 }
 
 /// Plans a Stage 4 multi-stream mix / memory blend kernel without emitting PTX or auditing.
@@ -1763,14 +1822,31 @@ pub fn plan_mhc_stream_mix_with_facts(
     spec: MhcStreamMixSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedRowKernel, RowSpecError> {
-    plan_mhc_stream_mix_inner(spec, facts).map(|(_, planned)| planned)
+    plan_mhc_stream_mix_with_options(spec, MhcStreamMixOptions::default(), facts)
+}
+
+/// Plans a Stage 4 multi-stream mix / memory blend kernel with extended options (`emit_squares`).
+pub fn plan_mhc_stream_mix_with_options(
+    spec: MhcStreamMixSpec,
+    opts: MhcStreamMixOptions,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    plan_mhc_stream_mix_inner(spec, opts, facts).map(|(_, _, planned)| planned)
 }
 
 pub fn emit_mhc_stream_mix_ptx_with_facts(
     spec: MhcStreamMixSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
-    let (plan, planned) = plan_mhc_stream_mix_inner(spec, facts)?;
+    emit_mhc_stream_mix_ptx_with_options(spec, MhcStreamMixOptions::default(), facts)
+}
+
+pub fn emit_mhc_stream_mix_ptx_with_options(
+    spec: MhcStreamMixSpec,
+    opts: MhcStreamMixOptions,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let (plan, red_off, planned) = plan_mhc_stream_mix_inner(spec, opts, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let elem_bytes = spec.io_dtype.element_bytes();
     let br_elem_bytes = spec.branch_dtype.element_bytes();
@@ -1783,18 +1859,20 @@ pub fn emit_mhc_stream_mix_ptx_with_facts(
     } else {
         String::new()
     };
+    let sq_tag = if opts.emit_squares { "_sq" } else { "" };
     let kernel_name = format!(
-        "rime_rows_{}_{}_{}{}_s{}{}_{}",
+        "rime_rows_{}_{}_{}{}_s{}{}{}_{}",
         if is_blend { "memblend" } else { "mhcmix" },
         if spec.backward { "bwd" } else { "fwd" },
         spec.io_dtype.tag(),
         br_tag,
         s_cnt,
+        sq_tag,
         if spec.uses_pdl { "_pdl" } else { "" },
         arch,
     );
 
-    let mut body = Vec::with_capacity(256);
+    let mut body = Vec::with_capacity(288);
     body.push("// Stage 4 fused multi-stream mixing / memory blend".into());
     if spec.uses_pdl {
         body.push("griddepcontrol.wait;".into());
@@ -1805,6 +1883,9 @@ pub fn emit_mhc_stream_mix_ptx_with_facts(
         body.push("ld.param.u64 %rd_rate, [p_rate]; cvta.to.global.u64 %rd_rate, %rd_rate;".into());
         body.push("ld.param.u64 %rd_br, [p_branch]; cvta.to.global.u64 %rd_br, %rd_br;".into());
         body.push("ld.param.u64 %rd_out, [p_out]; cvta.to.global.u64 %rd_out, %rd_out;".into());
+        if opts.emit_squares {
+            body.push("ld.param.u64 %rd_sq, [p_squares]; cvta.to.global.u64 %rd_sq, %rd_sq;".into());
+        }
     } else {
         body.push("ld.param.u64 %rd_in, [p_dout]; cvta.to.global.u64 %rd_in, %rd_in;".into());
         body.push("ld.param.u64 %rd_mix, [p_mix]; cvta.to.global.u64 %rd_mix, %rd_mix;".into());
@@ -1816,6 +1897,10 @@ pub fn emit_mhc_stream_mix_ptx_with_facts(
     body.push("mov.u32 %r_row, %ctaid.x; setp.ge.u32 %p_oob, %r_row, %r_rows; @%p_oob bra L_exit;".into());
     body.push("setp.eq.u32 %p_oob, %r_cols, 0; @%p_oob bra L_exit;".into());
     body.push("mov.u32 %r_tid, %tid.x;".into());
+    if opts.emit_squares {
+        body.push("and.b32 %r_lane, %r_tid, 31; shr.u32 %r_warp, %r_tid, 5;".into());
+        body.push("mov.f32 %f_sq, 0f00000000;".into());
+    }
     body.push("mov.u64 %rd_smem_tmp, smem_mix; cvt.u32.u64 %r_smem_base, %rd_smem_tmp;".into());
     body.push(format!("add.u32 %r_rate_base, %r_smem_base, {};", ss * 4));
 
@@ -1845,7 +1930,8 @@ pub fn emit_mhc_stream_mix_ptx_with_facts(
     body.push("add.u64 %rd_br_row, %rd_br, %rd_br_row_off;".into());
 
     body.push("mov.u32 %r_col, %r_tid;".into());
-    body.push("L_col: setp.ge.u32 %p_done, %r_col, %r_cols; @%p_done bra L_exit;".into());
+    let col_done_lbl = if opts.emit_squares { "L_col_end" } else { "L_exit" };
+    body.push(format!("L_col: setp.ge.u32 %p_done, %r_col, %r_cols; @%p_done bra {col_done_lbl};"));
     body.push(format!("mul.wide.u32 %rd_coff, %r_col, {elem_bytes};"));
     body.push(format!("mul.wide.u32 %rd_br_coff, %r_col, {br_elem_bytes};"));
     if !spec.backward {
@@ -1867,6 +1953,11 @@ pub fn emit_mhc_stream_mix_ptx_with_facts(
             body.push("sub.f32 %f_omr, 0f3f800000, %f_r; mul.f32 %f_acc, %f_omr, %f_acc;".into());
         }
         body.push("fma.rn.f32 %f_acc, %f_r, %f_br, %f_acc;".into());
+        if opts.emit_squares {
+            // Round to `io_dtype` first so squares match reading back the written streams bit-for-bit.
+            emit_round_to_io_f32(&mut body, "%f_acc", spec.io_dtype);
+            body.push("fma.rn.f32 %f_sq, %f_acc, %f_acc, %f_sq;".into());
+        }
         body.push("cvt.u64.u32 %rd_tmp, %r_i; mul.lo.u64 %rd_tmp, %rd_tmp, %rd_d_bytes;".into());
         body.push("add.u64 %rd_ptr, %rd_out_row, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_coff;".into());
         emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_acc", spec.io_dtype);
@@ -1905,6 +1996,12 @@ pub fn emit_mhc_stream_mix_ptx_with_facts(
         body.push("add.u32 %r_j, %r_j, 1; bra L_bj;".into());
     }
     body.push(format!("L_col_n: add.u32 %r_col, %r_col, {stride}; bra L_col;"));
+    if opts.emit_squares {
+        body.push("L_col_end:".into());
+        emit_block_reduce_f32(&mut body, "%f_sq", "%f_sq_tot", ReduceOp::Sum, plan.warps_per_block, red_off, "mm_sq");
+        body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_exit;".into());
+        body.push("mul.wide.u32 %rd_ptr, %r_row, 4; add.u64 %rd_ptr, %rd_sq, %rd_ptr; st.global.f32 [%rd_ptr], %f_sq_tot;".into());
+    }
     body.push("L_exit:".into());
     if spec.uses_pdl {
         body.push("bar.sync 0;".into());
@@ -1912,7 +2009,7 @@ pub fn emit_mhc_stream_mix_ptx_with_facts(
     }
     body.push("ret;".into());
 
-    let reg_decls = vec![
+    let mut reg_decls = vec![
         PtxRegDecl::named(PtxType::F32, &["%f_m", "%f_r", "%f_omr", "%f_br", "%f_v", "%f_acc"]),
         PtxRegDecl::named(PtxType::U32, &["%r_rows", "%r_cols", "%r_row", "%r_tid", "%r_smem_base", "%r_rate_base", "%r_i", "%r_j", "%r_off", "%r_saddr", "%r_col", "%r_cvt"]),
         PtxRegDecl::named(PtxType::U64, &["%rd_in", "%rd_mix", "%rd_rate", "%rd_br", "%rd_out", "%rd_smem_tmp", "%rd_d_bytes", "%rd_row_el", "%rd_row_off", "%rd_br_row_off", "%rd_st_off", "%rd_in_row", "%rd_out_row", "%rd_br_row", "%rd_coff", "%rd_br_coff", "%rd_tmp", "%rd_ptr"]),
@@ -1920,6 +2017,13 @@ pub fn emit_mhc_stream_mix_ptx_with_facts(
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
         PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_done", "%p_id", "%p_jd"]),
     ];
+    if opts.emit_squares {
+        reg_decls.push(PtxRegDecl::named(PtxType::F32, &["%f_sq", "%f_sq_tot", "%f_shfl", "%f_wacc"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_lane", "%r_warp", "%r_soff"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_sq"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out", "%b_cvt"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_lane0", "%p_w0", "%p_inw", "%p_t0"]));
+    }
 
     finalize_planned_row_kernel(
         Emitter::MhcStreamMix,
