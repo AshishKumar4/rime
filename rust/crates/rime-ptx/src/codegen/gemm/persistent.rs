@@ -1019,13 +1019,10 @@ fn build_stage4_hopper_wgmma(
     }
     body.push("L_PROD_EXIT:".into());
     if share.is_some() {
-        // No CTA of the cluster leaves while another may load into its slots or free them: all leave together.
-        body.push("L_CLUSTER_EXIT:".into());
-        body.push("bar.warp.sync 0xffffffff;".into());
-        body.push("barrier.cluster.arrive.release.aligned;".into());
-        body.push("barrier.cluster.wait.acquire.aligned;".into());
+        body.push("bra L_CLUSTER_EXIT;".into());
+    } else {
+        body.push("ret;".into());
     }
-    body.push("ret;".into());
 
     // Consumer warpgroup(s): cooperative (both WGs share each tile) or ping-pong (WG 0 takes even
     // tile iterations, WG 1 takes odd tile iterations, reading disjoint `full_bars`/`full_bars1`
@@ -1375,10 +1372,13 @@ fn build_stage4_hopper_wgmma(
         body.push("griddepcontrol.launch_dependents;".into());
     }
     if share.is_some() {
-        body.push("bra L_CLUSTER_EXIT;".into());
-    } else {
-        body.push("ret;".into());
+        // No CTA of the cluster leaves while another may load into its slots or free them: all leave together.
+        body.push("L_CLUSTER_EXIT:".into());
+        body.push("bar.warp.sync 0xffffffff;".into());
+        body.push("barrier.cluster.arrive.release.aligned;".into());
+        body.push("barrier.cluster.wait.acquire.aligned;".into());
     }
+    body.push("ret;".into());
 
     let mut reg_decls = vec![
         PtxRegDecl::named(
