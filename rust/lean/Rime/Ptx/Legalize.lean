@@ -783,7 +783,7 @@ theorem ceil_div_eq (a b : ℕ) (hb : 0 < b) :
     rw [he, Nat.ceil_natCast]
   · simp only [hr, ↓reduceIte]
     have hpos : (0 : ℚ) < ((a % b : ℕ) : ℚ) := by exact_mod_cast Nat.pos_of_ne_zero hr
-    rw [Nat.ceil_eq_iff (show a / b + 1 ≠ 0 by omega), Nat.add_sub_cancel]
+    rw [Nat.ceil_eq_iff (Nat.add_one_ne_zero (a / b)), Nat.add_sub_cancel]
     constructor
     · rw [lt_div_iff₀ hb']
       linarith
