@@ -244,7 +244,8 @@ const GEMM_EPILOGUES: &[&str] = &[
     "plain", "none", "bias", "residual", "residual_add", "bias_residual", "bias_residual_add",
     "silu", "gelu", "relu_sq", "relusq", "swiglu", "swiglu_packed", "geglu", "geglu_packed",
 ];
-const GEMM_GATHER_MODES: &[&str] = &["none", "gathered_rows", "rows", "gathered_steps", "steps"];
+const GEMM_GATHER_MODES: &[&str] =
+    &["none", "gathered_rows", "rows", "gathered_steps", "steps", "gathered_both", "both"];
 
 const ROW_NORM_ATTRS: &[AttrSpec] = &[
     req_str("kind", &["rmsnorm", "layernorm"]),

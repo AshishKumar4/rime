@@ -269,7 +269,7 @@ fn folds_go_over_every_element_once() {
             let to = (0..kept.len()).fold(Index::default(), |at, dim| at.times(extents[dim] as i64).plus(&Index::dim(dim)));
             let store = |output, of| Store::new(output, to.clone(), of);
             let over_dims = over.iter().map(|dim| dims[*dim]).collect();
-            let fold = Fold { dims: over_dims, inits: vec![0, 1, 2], next: vec![7, 9, 11], joined };
+            let fold = Fold { dims: over_dims, inits: vec![0, 1, 2], next: vec![7, 9, 11], joined, then: Vec::new() };
             let part = Part { dims: extents, nodes, fold: Some(fold), stores: vec![store(0, 3), store(1, 4), store(2, 12)] };
             let outputs = vec![buffer(Ty::F32, count); 3];
             let loops = Loops { inputs: vec![buffer(Ty::F32, 270)], outputs, parts: vec![part], in_place: Vec::new() };
@@ -288,6 +288,140 @@ fn folds_go_over_every_element_once() {
             }
         }
     }
+}
+
+/// Each step goes over its row again once its fold is over, storing each element of it times the row's sum, and the sum
+/// once: by a thread, and by the threads of a warp, a column each; over one dimension after the fold, and over two.
+#[test]
+fn what_comes_after_a_fold_goes_over_its_row_again() {
+    let (rows, columns) = (5u64, 70u64);
+    let vals: Vec<f32> = (0..rows * columns).map(|val| ((val * 61) % 97) as f32 - 40.0).collect();
+    let sums: Vec<f32> = vals.chunks(columns as usize).map(|row| row.iter().sum()).collect();
+    let want: Vec<f32> = vals.iter().enumerate().map(|(nth, val)| val * sums[nth / columns as usize]).collect();
+    for then in [vec![columns], vec![7, 10]] {
+        // The column after the fold, of its counters: one, or the tens and the ones.
+        let column = then.iter().enumerate().fold(Index::default(), |at, (nth, extent)| {
+            at.times(*extent as i64).plus(&Index::dim(2 + nth))
+        });
+        let place = |column: &Index| Index::dim(0).times(columns as i64).plus(column);
+        for joined in [Vec::new(), vec![5]] {
+            let nodes = vec![
+                Node::Const(Ty::F32, 0),
+                Node::Held(0),
+                load(0, place(&Index::dim(1))),
+                Node::Binary(Binary::Add, 1, 2),
+                Node::Beside(0),
+                Node::Binary(Binary::Add, 1, 4),
+                load(0, place(&column)),
+                Node::Binary(Binary::Multiply, 6, 1),
+            ];
+            let fold = Fold { dims: vec![columns], inits: vec![0], next: vec![3], joined, then: then.clone() };
+            let stores = vec![Store::new(0, place(&column), 7), Store::new(1, Index::dim(0), 1)];
+            let part = Part { dims: vec![rows], nodes, fold: Some(fold), stores };
+            let outputs = vec![buffer(Ty::F32, rows * columns), buffer(Ty::F32, rows)];
+            let loops = Loops { inputs: vec![buffer(Ty::F32, rows * columns)], outputs, parts: vec![part], in_place: Vec::new() };
+            for shift in SHIFTS {
+                let found = run(&loops, &[floats(&vals)], shift);
+                assert_eq!((read(&found[0]), read(&found[1])), (want.clone(), sums.clone()), "{then:?} {shift}");
+            }
+        }
+    }
+}
+
+/// Phases run one after another in one block: the second reads, in another order, what the first stored, and the third
+/// what both did, and none of them finds memory that one before it has yet to store.
+#[test]
+fn a_phase_reads_what_the_phases_before_it_stored() {
+    let count = 200u64;
+    let vals: Vec<f32> = (0..count).map(|val| ((val * 37) % 101) as f32).collect();
+    let doubled = Loops {
+        inputs: vec![buffer(Ty::F32, count)],
+        outputs: vec![buffer(Ty::F32, count)],
+        parts: vec![each(&[count], vec![load(0, Index::dim(0)), Node::Binary(Binary::Add, 0, 0)])],
+        in_place: Vec::new(),
+    };
+    let last = Index::constant(count as i64 - 1).plus(&Index::dim(0).times(-1));
+    let turned = Loops {
+        inputs: vec![buffer(Ty::F32, count), buffer(Ty::F32, count)],
+        outputs: vec![buffer(Ty::F32, count)],
+        parts: vec![each(&[count], vec![load(0, last), load(1, Index::dim(0)), Node::Binary(Binary::Add, 0, 1)])],
+        in_place: Vec::new(),
+    };
+    let both = Loops {
+        inputs: vec![buffer(Ty::F32, count), buffer(Ty::F32, count)],
+        outputs: vec![buffer(Ty::F32, count)],
+        parts: vec![each(&[count], vec![load(0, Index::dim(0)), load(1, Index::dim(0)), Node::Binary(Binary::Multiply, 0, 1)])],
+        in_place: Vec::new(),
+    };
+    let phases = Phases {
+        phases: vec![doubled, turned, both],
+        bound: vec![vec![None], vec![Some((0, 0)), None], vec![Some((0, 0)), Some((1, 0))]],
+    };
+    let kernel = emit_phases(&phases, TargetSm::Sm103a).expect("a kernel");
+    for target in TARGETS {
+        emit_phases(&phases, target).expect("a kernel");
+    }
+    let mut memory = vec![floats(&vals), floats(&vals), vec![0xa5; count as usize * 4], vec![0xa5; count as usize * 4], vec![0xa5; count as usize * 4]];
+    let places: HashMap<String, usize> =
+        [("in0", 0), ("in1", 1), ("out0", 2), ("out1", 3), ("out2", 4)].map(|(name, at)| (name.to_owned(), at)).into();
+    launch(&kernel, &places, &mut memory, 0);
+    let doubled: Vec<f32> = vals.iter().map(|val| val + val).collect();
+    let turned: Vec<f32> = (0..count as usize).map(|nth| doubled[count as usize - 1 - nth] + vals[nth]).collect();
+    let both: Vec<f32> = doubled.iter().zip(&turned).map(|(a, b)| a * b).collect();
+    assert_eq!((read(&memory[2]), read(&memory[3]), read(&memory[4])), (doubled, turned, both));
+    // More steps than a block has threads are no phases.
+    let doubling = |count: u64| Loops {
+        inputs: vec![buffer(Ty::F32, count)],
+        outputs: vec![buffer(Ty::F32, count)],
+        parts: vec![each(&[count], vec![load(0, Index::dim(0)), Node::Binary(Binary::Add, 0, 0)])],
+        in_place: Vec::new(),
+    };
+    let wide = Phases { phases: vec![doubling(300), doubling(300)], bound: vec![vec![None], vec![Some((0, 0))]] };
+    assert!(emit_phases(&Phases { phases: vec![doubling(256), doubling(256)], ..wide.clone() }, TargetSm::Sm90a).is_ok());
+    assert!(emit_phases(&wide, TargetSm::Sm90a).is_err());
+}
+
+/// A phase updates in place what the kernel is given, after the phases before it stored what it adds; what an earlier
+/// phase stores, it may not.
+#[test]
+fn a_phase_updates_what_the_kernel_is_given_in_place() {
+    let count = 200u64;
+    let (vals, kept): (Vec<f32>, Vec<f32>) = (0..count).map(|val| (((val * 37) % 101) as f32, (val % 7) as f32)).unzip();
+    let doubled = Loops {
+        inputs: vec![buffer(Ty::F32, count)],
+        outputs: vec![buffer(Ty::F32, count)],
+        parts: vec![each(&[count], vec![load(0, Index::dim(0)), Node::Binary(Binary::Add, 0, 0)])],
+        in_place: Vec::new(),
+    };
+    let added = Loops {
+        inputs: vec![buffer(Ty::F32, count), buffer(Ty::F32, count)],
+        outputs: vec![buffer(Ty::F32, count)],
+        parts: vec![each(&[count], vec![load(0, Index::dim(0)), load(1, Index::dim(0)), Node::Binary(Binary::Add, 0, 1)])],
+        in_place: vec![(0, 1)],
+    };
+    let phases = Phases { phases: vec![doubled, added], bound: vec![vec![None], vec![Some((0, 0)), None]] };
+    assert_eq!(phases.in_place(), vec![(1, 1)]);
+    assert_eq!((phases.given(1), phases.stored(1)), (Some((1, 1)), Some((1, 0))));
+    let kernel = emit_phases(&phases, TargetSm::Sm90a).expect("a kernel");
+    let mut memory = vec![floats(&vals), floats(&kept), vec![0xa5; count as usize * 4]];
+    let places: HashMap<String, usize> =
+        [("in0", 0), ("in1", 1), ("out0", 2), ("out1", 1)].map(|(name, at)| (name.to_owned(), at)).into();
+    launch(&kernel, &places, &mut memory, 0);
+    let doubled: Vec<f32> = vals.iter().map(|val| val + val).collect();
+    let added: Vec<f32> = doubled.iter().zip(&kept).map(|(a, b)| a + b).collect();
+    assert_eq!((read(&memory[2]), read(&memory[1])), (doubled, added));
+    let over_stored = Phases { bound: vec![vec![None], vec![None, Some((0, 0))]], ..phases };
+    assert!(emit_phases(&over_stored, TargetSm::Sm90a).is_err());
+}
+
+/// A fold may not turn with a counter that only goes round after it.
+#[test]
+fn a_fold_turns_with_none_of_what_comes_after_it() {
+    let nodes = vec![Node::Const(Ty::F32, 0), Node::Held(0), load(0, Index::dim(2)), Node::Binary(Binary::Add, 1, 2)];
+    let fold = Fold { then: vec![8], ..Fold::alone(vec![8], vec![0], vec![3]) };
+    let part = Part { dims: vec![1], nodes, fold: Some(fold), stores: vec![Store::new(0, Index::dim(0), 1)] };
+    let loops = Loops { inputs: vec![buffer(Ty::F32, 8)], outputs: vec![buffer(Ty::F32, 1)], parts: vec![part], in_place: Vec::new() };
+    assert!(emit(&loops, TargetSm::Sm90a).is_err());
 }
 
 /// A buffer of more elements than 32 bits count (row 20067): its kernel is audited and launched for exactly that many,
