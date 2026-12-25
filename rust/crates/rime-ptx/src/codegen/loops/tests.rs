@@ -318,7 +318,7 @@ fn loops_that_walk_no_memory_run_whole() {
         Node::Convert(Ty::U32, 2),
         Node::Binary(Binary::Add, 1, 3),
     ];
-    let fold = Fold { dims: vec![turns], inits: vec![0], next: vec![4] };
+    let fold = Fold::alone(vec![turns], vec![0], vec![4]);
     let part = Part { dims: Vec::new(), nodes, fold: Some(fold), stores: vec![Store::new(0, Index::default(), 1)] };
     let counted = one(Vec::new(), buffer(Ty::U32, 1), part);
     let found = run(&counted, &[], 0);
@@ -336,7 +336,7 @@ fn loops_that_walk_no_memory_run_whole() {
 fn a_fold_walks_a_long_row_whole() {
     let len = 1u64 << 21;
     let nodes = vec![Node::Const(Ty::F32, 0), Node::Held(0), load(0, Index::dim(0)), Node::Binary(Binary::Add, 1, 2)];
-    let fold = Fold { dims: vec![len], inits: vec![0], next: vec![3] };
+    let fold = Fold::alone(vec![len], vec![0], vec![3]);
     let part = Part { dims: Vec::new(), nodes, fold: Some(fold), stores: vec![Store::new(0, Index::default(), 1)] };
     let loops = one(vec![buffer(Ty::F32, len)], buffer(Ty::F32, 1), part);
     let kernel = emit(&loops, TargetSm::Sm103a).expect("a kernel");
