@@ -1,0 +1,144 @@
+//! What a program would compute more than once, or of constants alone, computed once, or before it runs.
+//!
+//! In each body, an operation alike to one before it, of the same operands, is that one: JAX writes the same indices
+//! for a layer's keys and for its values, each its own. What constants alone make is a constant, where that holds no
+//! more than they do: the parts of `floor_divide` or of a count that JAX writes as operations. Either is otherwise a
+//! kernel of its own, launched every time the program runs.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use crate::Error;
+use crate::eval::{self, Alone, Bytes};
+use crate::flat::rename;
+use crate::program::{Literal, Node, Op, Program, Shape, Value};
+
+/// What makes two nodes of one body alike: what they do, of what, and what they make.
+type Key = (String, Vec<Value>, Vec<Value>, Vec<Shape>);
+
+/// Folds and joins what `program`, which is as `flat` has it, computes.
+pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
+    let mut same: HashMap<Value, Value> = HashMap::new();
+    let mut known: HashMap<Value, Literal> = HashMap::new();
+    for body in 0..program.bodies.len() {
+        let nodes = std::mem::take(&mut program.bodies[body].nodes);
+        let mut kept = Vec::with_capacity(nodes.len());
+        let mut seen: HashMap<Key, Vec<Value>> = HashMap::new();
+        for mut node in nodes {
+            for value in node.operands.iter_mut().chain(&mut node.captures) {
+                while let Some(other) = same.get(value) {
+                    *value = *other;
+                }
+            }
+            let made = match folded(program, &node, &known)? {
+                Some(literals) => node.results.iter().zip(literals).map(|(value, literal)| constant(*value, literal)).collect(),
+                None => vec![node],
+            };
+            for node in made {
+                if let Op::Constant(literal) = &node.op {
+                    known.insert(node.results[0], literal.clone());
+                }
+                if let Some(key) = key(program, &node) {
+                    if let Some(first) = seen.get(&key) {
+                        same.extend(node.results.iter().copied().zip(first.iter().copied()));
+                        continue;
+                    }
+                    seen.insert(key, node.results.clone());
+                }
+                kept.push(node);
+            }
+        }
+        program.bodies[body].nodes = kept;
+    }
+    if !same.is_empty() {
+        let bodies: Vec<usize> = (0..program.bodies.len()).collect();
+        rename(program, &bodies, &same);
+    }
+    Ok(())
+}
+
+fn constant(value: Value, literal: Literal) -> Node {
+    Node { op: Op::Constant(literal), operands: Vec::new(), results: vec![value], captures: Vec::new() }
+}
+
+/// What makes `node` alike to others, where it computes nothing but its results of its operands. An exchange is met by
+/// other devices, and what goes on in a loop, a branch or a device's own part has values of its own.
+fn key(program: &Program, node: &Node) -> Option<Key> {
+    let own = matches!(node.op, Op::Exchange(_) | Op::While { .. } | Op::Case { .. } | Op::Manual { .. } | Op::Unknown(_));
+    let made = node.results.iter().map(|value| program.values[*value].clone()).collect();
+    (!own).then(|| (format!("{:?}", node.op), node.operands.clone(), node.captures.clone(), made))
+}
+
+/// Whether each element that `op` makes is of an element of each operand at one place, by itself: so of operands that
+/// each hold one value everywhere, it makes one.
+const fn is_each(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Unary(_)
+            | Op::Binary(_)
+            | Op::Compare(_)
+            | Op::Order(_)
+            | Op::Select
+            | Op::Clamp
+            | Op::Fma
+            | Op::Convert
+            | Op::Bitcast
+    ) || op.is_move()
+}
+
+/// The constants that `node` makes, where constants alone make it, the reference computes it, and what they hold is no
+/// more than its operands hold: as many bytes, or one element where it makes one value everywhere.
+fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Result<Option<Vec<Literal>>, Error> {
+    let computes = !matches!(
+        node.op,
+        Op::Constant(_)
+            | Op::Exchange(_)
+            | Op::While { .. }
+            | Op::Case { .. }
+            | Op::Call { .. }
+            | Op::Composite(_)
+            | Op::Manual { .. }
+            | Op::PartitionId
+            | Op::Constrain(_)
+            | Op::Unknown(_)
+    );
+    let read: Vec<Value> = node.operands.iter().chain(&node.captures).copied().collect();
+    let numbers = read.iter().chain(&node.results).all(|value| program.values[*value].element.is_number());
+    let literals: Option<Vec<&Literal>> = read.iter().map(|value| known.get(value)).collect();
+    let (true, true, Some(literals)) = (computes, numbers, literals) else {
+        return Ok(None);
+    };
+    let shapes: Vec<&Shape> = read.iter().map(|value| &program.values[*value]).collect();
+    let made: Vec<&Shape> = node.results.iter().map(|value| &program.values[*value]).collect();
+    if literals.iter().all(|literal| literal.splat) && is_each(&node.op) {
+        let one = |shape: &Shape| Shape { element: shape.element, dims: Vec::new() };
+        let bytes = if node.op.is_move() {
+            literals[0].bytes.clone()
+        } else {
+            let (ones, made) = (shapes.iter().map(|shape| one(shape)).collect::<Vec<_>>(), one(made[0]));
+            let ins: Vec<&[u8]> = literals.iter().map(|literal| &literal.bytes[..]).collect();
+            let mut computed = eval::compute(program, &node.op, &ones.iter().collect::<Vec<_>>(), &ins, &[&made])?;
+            computed.swap_remove(0)
+        };
+        return Ok(Some(vec![Literal { bytes, splat: true }]));
+    }
+    let held = literals.iter().map(|literal| literal.bytes.len()).sum::<usize>();
+    if made.iter().map(|shape| shape.bytes()).sum::<usize>() > held {
+        return Ok(None);
+    }
+    let ins: Vec<Bytes> = (literals.iter().zip(&shapes))
+        .map(|(literal, shape)| eval::literal(literal, shape).map(Rc::new))
+        .collect::<Result<_, _>>()?;
+    let results = eval::node(program, node, ins, &Alone(0))?;
+    Ok(Some(results.iter().zip(&made).map(|(bytes, shape)| literal(bytes, shape)).collect()))
+}
+
+/// `bytes` of `shape` as a literal: one element where there are some, all the same.
+fn literal(bytes: &[u8], shape: &Shape) -> Literal {
+    let size = shape.element.bytes();
+    let mut elements = bytes.chunks_exact(size);
+    match elements.next() {
+        Some(first) if elements.all(|element| element == first) => Literal { bytes: first.to_vec(), splat: true },
+        _ => Literal { bytes: bytes.to_vec(), splat: false },
+    }
+}

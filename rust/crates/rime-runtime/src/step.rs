@@ -164,6 +164,21 @@ pub(crate) enum Action {
     },
 }
 
+impl Action {
+    /// The slots it reads or writes the memory of, where it is an operation that arguments' addresses are given to.
+    pub(crate) fn slots(&self) -> Box<dyn Iterator<Item = usize> + '_> {
+        match self {
+            Self::Launch { args, rets, scratch, .. } => {
+                let operands = args.iter().chain(rets).map(|operand| operand.slot);
+                Box::new(operands.chain(scratch.iter().map(|view| view.slot)))
+            }
+            Self::Fill { slot, .. } => Box::new(std::iter::once(*slot)),
+            Self::Copy { from, to } => Box::new([*from, *to].into_iter()),
+            _ => Box::new(std::iter::empty()),
+        }
+    }
+}
+
 /// The tensors of a ragged all-to-all: see [`Step::ragged_all_to_all`].
 #[derive(Clone, Copy, Debug)]
 pub struct Ragged {
