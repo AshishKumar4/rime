@@ -3776,9 +3776,12 @@ impl<'a> Machine<'a> {
     }
 
     /// What the loads of a warp may wait for, once they overwrite `spans`, each an address and a size.
-    fn load_needs(&mut self, (c, w): (usize, usize), spans: &[(u32, u32)]) -> Step<Knowledge> {
+    fn load_needs(&mut self, (c, w): (usize, usize), spans: &[(u32, u32)], targets: u64) -> Step<Knowledge> {
         let mut causes = Vec::new();
-        self.shared_causes(&mut causes, c, spans, true)?;
+        // A load the cluster's CTAs take together overwrites what each of them read there.
+        for target in (0..self.ctas.len()).filter(|t| targets >> t & 1 == 1) {
+            self.shared_causes(&mut causes, target, spans, true)?;
+        }
         let mut needed = std::mem::take(&mut self.ctas[c].warps[w].load_needs);
         self.learn((c, w), &mut needed, &causes);
         let warp = &mut self.ctas[c].warps[w];
@@ -3801,10 +3804,10 @@ impl<'a> Machine<'a> {
         pc: usize,
         index: usize,
         pieces: &[(u32, u32)],
-        bytes: u32,
+        (bytes, targets): (u32, u64),
     ) -> Step<()> {
         let (c, w, _) = place;
-        let needed = self.load_needs((c, w), pieces)?;
+        let needed = self.load_needs((c, w), pieces, targets)?;
         let at = pieces.iter().map(|(at, _)| *at).min().unwrap_or_default();
         let end = pieces.iter().map(|(at, bytes)| at + bytes).max().unwrap_or(at);
         let barrier = &self.barriers[index];
@@ -4547,9 +4550,9 @@ impl<'a> Machine<'a> {
                 }
                 Ok(Next::Advance)
             }
-            PtxInst::TmaLoad { dst, map, coords, bar } => {
+            PtxInst::TmaLoad { dst, map, coords, bar, peers } => {
                 for lane in lanes(mask) {
-                    self.tma_load((c, w, lane), pc, dst, *map, coords, bar)?;
+                    self.tma_load((c, w, lane), pc, (dst, *map, coords, bar), peers.as_ref())?;
                 }
                 Ok(Next::Advance)
             }
@@ -5698,7 +5701,7 @@ impl<'a> Machine<'a> {
             spans.push((at, 16));
         }
         // The lanes wait together, so each may wait for what any of them needs.
-        let needed = self.load_needs((c, w), &spans)?;
+        let needed = self.load_needs((c, w), &spans, 1 << c)?;
         if let Some(batch) = &mut self.ctas[c].warps[w].copy_batch {
             join(&mut batch.needed, &needed);
         }
@@ -5751,10 +5754,8 @@ impl<'a> Machine<'a> {
         &mut self,
         place: (usize, usize, usize),
         pc: usize,
-        dst: &Addr<u32>,
-        map: u32,
-        coords: &[Operand<u32>],
-        bar: &Addr<u32>,
+        (dst, map, coords, bar): (&Addr<u32>, u32, &[Operand<u32>], &Addr<u32>),
+        peers: Option<&Operand<u32>>,
     ) -> Step<()> {
         let (c, w, lane) = place;
         let map = self.known(self.ctas[c].warps[w].regs.get(map, lane), "a tensor map")?;
@@ -5768,6 +5769,7 @@ impl<'a> Machine<'a> {
             // Coordinates are signed: a box may start before a dimension's first element.
             at_coords.push(i64::from(self.known_operand(place, coord, "a tile coordinate")? as u32 as i32));
         }
+        let targets = self.cta_mask(place, peers)?;
         if let Some(tally) = self.tally.as_deref_mut() {
             tally.tensor_copy(index as usize, &at_coords, shape.bytes().into())?;
         }
@@ -5775,15 +5777,33 @@ impl<'a> Machine<'a> {
         self.check_aligned(at, 128)?;
         let bar = self.shared_addr(place, bar)?;
         let by = self.agent(c, w, lane, Proxy::Async);
-        let index = self.visible_barrier(c, by, bar)?;
         let pieces = shape.pieces(at);
-        self.note_load(place, pc, index, &pieces, shape.bytes())?;
-        let access = self.phase_access(index);
-        for piece in pieces {
-            self.shared_write(c, by, piece, access, None, Val::unknown(pc))?;
+        // Each CTA the load names takes the box at the same offsets of its shared memory, onto its own barrier there.
+        for target in (0..self.ctas.len()).filter(|t| targets >> t & 1 == 1) {
+            let index = self.visible_barrier(target, by, bar)?;
+            if target == c {
+                self.note_load(place, pc, index, &pieces, (shape.bytes(), targets))?;
+            }
+            let access = self.phase_access(index);
+            for &piece in &pieces {
+                self.shared_write(target, by, piece, access, None, Val::unknown(pc))?;
+            }
+            self.deliver(target, by, bar, shape.bytes())?;
         }
-        self.deliver(c, by, bar, shape.bytes())?;
         Ok(())
+    }
+
+    /// The CTAs of the cluster an asynchronous operation of the thread at `place` names: those of the mask `peers`,
+    /// else its own.
+    fn cta_mask(&self, place: (usize, usize, usize), peers: Option<&Operand<u32>>) -> Step<u64> {
+        let mask = match peers {
+            Some(mask) => self.known_operand(place, mask, "a CTA mask")?,
+            None => 1 << place.0,
+        };
+        if mask == 0 || mask >> self.ctas.len() != 0 {
+            return Err(format!("CTA mask {mask:#x} names CTAs outside the cluster of {}", self.ctas.len()));
+        }
+        Ok(mask)
     }
 
     /// `tcgen05.mma`: B out of the shared memory of every CTA in the group, A out of it too or out of their tensor
@@ -5906,16 +5926,7 @@ impl<'a> Machine<'a> {
     ) -> Step<()> {
         let (c, w, lane) = place;
         let at = self.shared_addr(place, bar)?;
-        let peers = match peers {
-            Some(mask) => self.known_operand(place, mask, "a CTA mask")?,
-            None => 1 << c,
-        };
-        if peers == 0 || peers >> self.ctas.len() != 0 {
-            return Err(format!(
-                "CTA mask {peers:#x} names CTAs outside the cluster of {}",
-                self.ctas.len()
-            ));
-        }
+        let peers = self.cta_mask(place, peers)?;
         let by = self.agent(c, w, lane, Proxy::Async);
         let mut shows = match &self.ctas[c].warps[w].tracked {
             Some((issuer, _)) if *issuer != lane => {
