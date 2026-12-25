@@ -11,7 +11,7 @@ use crate::fuse::tests::{B200, Held, Maker, run};
 use crate::number::{Element, Number};
 use crate::options::{Options, Which};
 use crate::program::{
-    Along, Binary, Compare, Composite, Dot, Function, Gather, Literal, Op, Program, Scatter, Shape, Unary, Value,
+    Along, Binary, Compare, Composite, Dot, Function, Gather, Literal, Op, Program, Scatter, Shape, Space, Unary, Value,
 };
 use crate::sharding::{Axis, Dim, Sharding, Split};
 
@@ -327,7 +327,7 @@ fn devices_by_themselves_over_a_mesh_in_another_order_play_its_devices() {
             let tensor = maker.program.bodies[inner].args[0];
             let found = maker.op(inner, op, &[tensor], (Element::S32, &[16]));
             maker.program.bodies[inner].results = vec![found];
-            let function = Function { name: "played".into(), body: inner, params: vec![Default::default()], results: vec![None] };
+            let function = Function { name: "played".into(), body: inner, params: vec![Default::default()], results: vec![None], spaces: vec![Space::Device] };
             maker.program.functions.push(function);
             let composite = Composite { name: "played".into(), version: 1, attrs: Vec::new(), function: 1 };
             maker.op(0, Op::Composite(composite), &[x], (Element::S32, &[16]))
@@ -356,6 +356,97 @@ fn devices_by_themselves_over_a_mesh_in_another_order_play_its_devices() {
             for (device, found) in found.iter().enumerate() {
                 assert_eq!(found[0], part(&bytes(&want), &made, made_split, device), "defined {defined}, device {device}");
             }
+        }
+    }
+}
+
+/// Each device's updates of its rows land in the output of the device each is for, where the update says, by its
+/// definition and as compiled for a device: StableHLO's `ragged_all_to_all` within `shard_map`, as JAX's docstring has
+/// its sending and receiving, each device with rows, offsets and sizes of its own.
+#[test]
+fn a_ragged_all_to_all_lands_each_devices_rows_where_they_say() {
+    const DEVICES: usize = 4;
+    const EACH: usize = 2;
+    let all = Axis { stride: 1, size: DEVICES as u64 };
+    let (rows, landing, updates) = (4, 16, DEVICES * EACH);
+    // Of device `d`, update `i` for the device at place `i / EACH`: where its rows start, how many, and where they land
+    // there, apart from those of every other update for that device.
+    let start = |d: usize, i: usize| ((d + 2 * i) % 3) as i32;
+    let size = |d: usize, i: usize| ((d + i) % 3) as i32;
+    let land = |d: usize, i: usize| ((d * EACH + i % EACH) * 2) as i32;
+    let row = |d: usize, r: usize| [(100 * d + 10 * r) as i32, (100 * d + 10 * r + 1) as i32];
+    let mut maker = Maker::new(3);
+    let s32 = |dims: &[u64]| (Element::S32, dims.to_vec());
+    let whole = [s32(&[(DEVICES * rows) as u64, 2]), s32(&[(DEVICES * landing) as u64, 2])];
+    let indices = s32(&[(DEVICES * updates) as u64]);
+    let given: Vec<Value> = [&whole[0], &whole[1], &indices, &indices, &indices, &indices]
+        .iter().map(|(element, dims)| maker.param(*element, dims)).collect();
+    let parts: Vec<Value> = [s32(&[rows as u64, 2]), s32(&[landing as u64, 2])].into_iter()
+        .chain((0..4).map(|_| s32(&[updates as u64])))
+        .map(|(element, dims)| maker.value(element, &dims)).collect();
+    let manual = maker.body(&parts);
+    let inside = maker.program.bodies[manual].args.clone();
+    let ragged = Exchange { kind: Kind::RaggedAllToAll, groups: vec![(0..DEVICES as u32).collect()] };
+    let landed = maker.op(manual, Op::Exchange(ragged), &inside, (Element::S32, &[landing as u64, 2]));
+    maker.program.bodies[manual].results = vec![landed];
+    let rows_split = [all];
+    let split = |rank: usize| Sharding {
+        devices: Vec::new(),
+        dims: (0..rank).map(|dim| along(if dim == 0 { &rows_split } else { &[] })).collect(),
+        replicated: Vec::new(),
+    };
+    let op = Op::Manual {
+        body: manual,
+        inputs: [2, 2, 1, 1, 1, 1].map(split).to_vec(),
+        outputs: vec![split(2)],
+        manual: vec![all],
+    };
+    let result = maker.op(0, op, &given, (Element::S32, &[(DEVICES * landing) as u64, 2]));
+    let mut program = maker.returns(&[result]);
+    program.partitions = DEVICES as u32;
+    for (param, rank) in program.functions[0].params.iter_mut().zip([2, 2, 1, 1, 1, 1]) {
+        param.sharding = Some(split(rank));
+    }
+    program.functions[0].results[0] = Some(split(2));
+
+    let words = |numbers: Vec<i32>| -> Vec<u8> { numbers.into_iter().flat_map(i32::to_le_bytes).collect() };
+    let each = |of: &dyn Fn(usize, usize) -> i32| words((0..DEVICES).flat_map(|d| (0..updates).map(move |i| of(d, i))).collect());
+    // What each device gets of each, as its receiving says: the sizes of its updates from each.
+    let received = |d: usize, i: usize| size(i / EACH, d * EACH + i % EACH);
+    let inputs = [
+        words((0..DEVICES).flat_map(|d| (0..rows).flat_map(move |r| row(d, r))).collect()),
+        words(vec![-1; DEVICES * landing * 2]),
+        each(&start),
+        each(&size),
+        each(&land),
+        each(&received),
+    ];
+    let mut want = vec![-1; DEVICES * landing * 2];
+    for to in 0..DEVICES {
+        for from in 0..DEVICES {
+            for i in to * EACH..(to + 1) * EACH {
+                for r in 0..size(from, i) as usize {
+                    let at = (to * landing + land(from, i) as usize + r) * 2;
+                    want[at..at + 2].copy_from_slice(&row(from, start(from, i) as usize + r));
+                }
+            }
+        }
+    }
+    let want = words(want);
+    let shapes: Vec<Shape> = given.iter().map(|value| program.values[*value].clone()).collect();
+    let made = program.values[result].clone();
+    let options = Options { partitions: DEVICES as u32, ..Options::default() };
+    let devices = (0..DEVICES as i64).collect();
+    for target in [Target::default(), Target { device: Some(B200), devices, ..Target::default() }] {
+        let compiled = compile(program.clone(), &options, &target).expect("a program");
+        let own = |device: usize| -> Vec<Vec<u8>> {
+            let args = inputs.iter().zip(&shapes).zip(&compiled.splits.0);
+            args.map(|((bytes, shape), split)| part(bytes, shape, split.as_ref(), device)).collect()
+        };
+        let found = run(&compiled, &(0..DEVICES).map(own).collect());
+        for (device, found) in found.iter().enumerate() {
+            let target = target.device.is_some();
+            assert_eq!(found[0], part(&want, &made, compiled.splits.1[0].as_ref(), device), "device {device}, compiled {target}");
         }
     }
 }
@@ -746,7 +837,7 @@ fn composites_stay_whole_where_devices_have_whole_rows() {
         let inside = maker.program.bodies[body].args[0];
         let sum = maker.reduce(body, inside, &[1], Binary::Add, 0);
         maker.program.bodies[body].results = vec![sum];
-        let function = Function { name: "sums".into(), body, params: vec![Default::default()], results: vec![None] };
+        let function = Function { name: "sums".into(), body, params: vec![Default::default()], results: vec![None], spaces: vec![Space::Device] };
         maker.program.functions.push(function);
         let composite = Composite { name: "sums".into(), version: 1, attrs: Vec::new(), function: 1 };
         let sums = maker.op(0, Op::Composite(composite), &[x], (Element::S32, &[8]));
@@ -840,7 +931,7 @@ fn a_composite_can_branch_on_what_is_around_it() {
         maker.program.bodies[ways[1]].results = vec![negated];
         let chosen = maker.op(body, Op::Case { bodies: ways.to_vec() }, &[which_way], of);
         maker.program.bodies[body].results = vec![chosen];
-        let function = Function { name: "ways".into(), body, params: vec![Default::default(); 2], results: vec![None] };
+        let function = Function { name: "ways".into(), body, params: vec![Default::default(); 2], results: vec![None], spaces: vec![Space::Device] };
         maker.program.functions.push(function);
         let composite = Composite { name: "ways".into(), version: 1, attrs: Vec::new(), function: 1 };
         let found = maker.op(0, Op::Composite(composite), &[which, x], of);
@@ -871,7 +962,7 @@ fn a_composite_in_another_is_split_with_it() {
     let square = maker.op(outer, Op::Binary(Binary::Multiply), &[sums, sums], (Element::S32, &[16]));
     maker.program.bodies[outer].results = vec![square];
     for (name, body) in [("inner", inner), ("outer", outer)] {
-        let function = Function { name: name.into(), body, params: vec![Default::default()], results: vec![None] };
+        let function = Function { name: name.into(), body, params: vec![Default::default()], results: vec![None], spaces: vec![Space::Device] };
         maker.program.functions.push(function);
     }
     let found = maker.op(0, composite(2), &[x], (Element::S32, &[16]));
@@ -908,7 +999,7 @@ fn a_composite_can_go_over_devices() {
     let ways = [0; 2].map(|_| maker.body(&[]));
     for (nth, body) in [(1, inner), (2, outer)] {
         let count = maker.program.bodies[body].args.len();
-        let function = Function { name: format!("of {nth}"), body, params: vec![Default::default(); count], results: vec![None] };
+        let function = Function { name: format!("of {nth}"), body, params: vec![Default::default(); count], results: vec![None], spaces: vec![Space::Device] };
         maker.program.functions.push(function);
     }
     let composite = |function| Op::Composite(Composite { name: "sums".into(), version: 1, attrs: Vec::new(), function });

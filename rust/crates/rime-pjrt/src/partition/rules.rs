@@ -108,7 +108,7 @@ impl Floats {
         let mut apart = live.iter().flat_map(|body| &program.bodies[*body].results).copied().collect();
         grow(&mut apart, |apart| {
             for node in nodes() {
-                let is_kept = is_move(&node.op) || found.scaled(node).next().is_some();
+                let is_kept = node.op.is_move() || found.scaled(node).next().is_some();
                 let adds = matches!(node.op, Op::Binary(Binary::Add))
                     && (node.operands.iter().all(|of| sums.contains(of)) || accumulated.contains(&node.results[0]));
                 if !adds && !(is_kept && !apart.contains(&node.results[0])) {
@@ -135,7 +135,7 @@ impl Floats {
             Op::Dot(dot) => !dot.contract.is_empty(),
             Op::Binary(Binary::Add) => of(0) && of(1),
             Op::Convert => of(0),
-            op => is_move(op) && of(0) || self.scaled(node).any(of),
+            op => op.is_move() && of(0) || self.scaled(node).any(of),
         }
     }
 
@@ -209,13 +209,6 @@ fn accumulations(program: &Program, sums: &HashSet<Value>) -> HashSet<Value> {
     found
 }
 
-/// Whether `op` only moves the elements of its first operand.
-const fn is_move(op: &Op) -> bool {
-    matches!(
-        op,
-        Op::Reshape | Op::Transpose { .. } | Op::Broadcast { .. } | Op::Reverse { .. } | Op::Slice { .. } | Op::DynamicSlice
-    )
-}
 
 /// The operands of `node` that may be shares together, so that what it makes of them is shares of what it makes of their
 /// sums. By integers that is so of all that is linear. Of floats it is only where no share can go where the sum does not:
@@ -239,7 +232,7 @@ pub(super) fn shares(program: &Program, node: &Node, by: &[Binary], floats: &Flo
     let all = 0..node.operands.len();
     let adds = node.results.iter().map(element).all(|to| to.is_integer() || is_wide(to));
     match &node.op {
-        op if is_move(op) => vec![vec![0]],
+        op if op.is_move() => vec![vec![0]],
         Op::Pad { .. } | Op::DynamicUpdateSlice => vec![vec![0, 1]],
         Op::Concatenate { .. } => vec![all.collect()],
         Op::Select => vec![vec![1, 2]],
@@ -395,6 +388,16 @@ pub(super) fn rule(program: &Program, node: &Node) -> Rule {
                 to += usize::from(!folded);
             }
         }
+        // Rows move whole, where each device says, each with its other dimensions: those its rows, its output and its
+        // result may have split alike over other axes. Where rows start and how many there are is all of it.
+        Op::Exchange(Exchange { kind: Kind::RaggedAllToAll, .. }) => {
+            for (dim, size) in ins[0].dims.iter().enumerate().skip(1).filter(|(_, size)| splits(**size)) {
+                let factor = rule.factor(*size, Role::Each);
+                rule.operands[0][dim].push(factor);
+                rule.operands[1][dim].push(factor);
+                rule.results[0][dim].push(factor);
+            }
+        }
         // Devices that do this among each other have the same part along any other axis.
         Op::Exchange(Exchange { kind, .. }) => {
             for (nth, shape) in ins.iter().enumerate() {
@@ -403,6 +406,7 @@ pub(super) fn rule(program: &Program, node: &Node) -> Rule {
                         Kind::AllReduce(_) | Kind::Permute(_) => false,
                         Kind::AllGather { dim: along } | Kind::ReduceScatter { dim: along, .. } => *along == dim,
                         Kind::AllToAll { split, concat } => [*split, *concat].contains(&dim),
+                        Kind::RaggedAllToAll => true,
                     };
                     if !changed {
                         let factor = rule.factor(*size, Role::Each);

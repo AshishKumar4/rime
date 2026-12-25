@@ -69,6 +69,69 @@ impl CollapsedHookOut {
             Self::RowSums(_) => "rowsums",
         }
     }
+
+    /// Reconstructs `CollapsedHookOut` descriptors from wire tags (`0=Row, 1=Parted, 2=RowSums`),
+    /// validating 1-to-1 coverage and uniform dtype across each parted/rowsums group.
+    pub fn from_tags(
+        tags: &[u8],
+        program: &Program,
+        streams: u32,
+    ) -> Result<Vec<Self>, String> {
+        if tags.is_empty() || streams == 0 {
+            return Err("hook_outs must be non-empty with streams > 0".into());
+        }
+        let mut outs = Vec::with_capacity(tags.len());
+        let mut offset = 0usize;
+        let s_usize = streams as usize;
+        for &tag in tags {
+            let count = match tag {
+                0 => 1,
+                1 | 2 => s_usize,
+                other => return Err(format!("unknown CollapsedHookOut tag {other}")),
+            };
+            let Some(slice) = program.outputs().get(offset..offset + count) else {
+                return Err("hook_outs exceeds program outputs".into());
+            };
+            let dt = slice[0].dtype;
+            if slice.iter().any(|o| o.dtype != dt) {
+                return Err("parted/rowsums hook outputs must share one dtype".into());
+            }
+            outs.push(match tag {
+                0 => Self::Row(dt),
+                1 => Self::Parted(dt),
+                2 => Self::RowSums(dt),
+                _ => unreachable!(),
+            });
+            offset += count;
+        }
+        if offset != program.outputs().len() {
+            return Err("hook_outs does not cover all program outputs".into());
+        }
+        Ok(outs)
+    }
+
+    /// Parses a comma-separated `"row,parted,rowsums"` list against `program` and `streams`.
+    pub fn parse_list(
+        spec_str: &str,
+        program: &Program,
+        streams: u32,
+    ) -> Result<Vec<Self>, String> {
+        let mut tags = Vec::new();
+        for raw in spec_str.split(',') {
+            let tok = raw.trim();
+            if tok.is_empty() {
+                return Err("empty entry in hook_outs".into());
+            }
+            let tag = match tok {
+                "row" => 0,
+                "parted" => 1,
+                "rowsums" => 2,
+                other => return Err(format!("unsupported hook_out {other:?}")),
+            };
+            tags.push(tag);
+        }
+        Self::from_tags(&tags, program, streams)
+    }
 }
 
 /// Optional `formed` stream prologue and `cotangent` consumer hook attached to `MhcCollapsedNormSpec`.
@@ -295,7 +358,7 @@ pub(crate) fn declare_collapsed_cotangent_outputs(
             CollapsedHookOut::Parted(_) => cols
                 .parts(streams_u16)
                 .ok_or(RowSpecError::InvalidStreamCount)?,
-            CollapsedHookOut::RowSums(_) => DimConstraint::Fixed(streams),
+            CollapsedHookOut::RowSums(_) => DimConstraint::Fixed(streams.into()),
         };
         tables.ret_specs.push(FormalBufferSpec {
             dtype_mask: dtype_bit(out.dtype().buffer()),

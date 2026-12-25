@@ -76,6 +76,8 @@ pub fn compile_kernel_with_abi(req: &CompileKernelRequest) -> Result<CompiledKer
         crate::stage4_recurrence::compile_stage4_recurrence_kernel(req)?
     } else if inner.starts_with(crate::stage4_walk::MAGIC_STAGE4_WALK_PLAN) {
         crate::stage4_walk::compile_stage4_walk_kernel(req)?
+    } else if inner.starts_with(crate::stage4_bits::MAGIC_STAGE4_BITS_PLAN) {
+        crate::stage4_bits::compile_stage4_bits_kernel(req)?
     } else {
         return Err(XlaError::Wire(
             "unknown Rime backend_config plan magic header".into(),

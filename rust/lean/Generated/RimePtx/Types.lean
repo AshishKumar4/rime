@@ -227,10 +227,10 @@ structure codegen.abi.FormalScratchSpec where
 @[rime_discriminant isize]
 inductive codegen.abi.DimConstraint where
 | AnyPos : codegen.abi.DimConstraint
-| Fixed : Std.U32 → codegen.abi.DimConstraint
+| Fixed : Std.U64 → codegen.abi.DimConstraint
 | MultipleOf : Std.U32 → codegen.abi.DimConstraint
 | LogicalMultipleOf : Std.U32 → codegen.abi.DimConstraint
-| LogicalFixed : Std.U32 → codegen.abi.DimConstraint
+| LogicalFixed : Std.U64 → codegen.abi.DimConstraint
 | EqArgDim : Std.U8 → Std.U8 → codegen.abi.DimConstraint
 | DivArgDim : Std.U8 → Std.U8 → Std.U16 → codegen.abi.DimConstraint
 | MulDivArgDim :
@@ -461,7 +461,7 @@ structure codegen.tma.BufferContract where
   dims : Array Std.U64 5#usize
 
 /-- [rime_ptx::codegen::attention::AttentionMask]
-    Source: 'crates/rime-ptx/src/codegen/attention/mod.rs', lines 87:0-91:1
+    Source: 'crates/rime-ptx/src/codegen/attention/mod.rs', lines 88:0-92:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.attention.AttentionMask where

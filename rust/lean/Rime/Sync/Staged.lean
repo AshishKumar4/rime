@@ -25,8 +25,9 @@ Proved here, for every depth `S ≥ 1` and step `k`, from `Rings`:
   arrives on the stage's full barrier, which completes only once all have, the consumers wait for it before they
   release the stage, and the fetching lanes wait for that release before they copy.
 
-Assumed, not proved: the printed statements' semantics as `nvgpu-lean` states them (an mbarrier's phase completes
-once its arrivals have, after every arrival, and a wait at a phase returns after it completed).
+On `nvgpu-lean`'s mbarrier (`Rings.arrive_before_the_last`, `Rings.arrive_the_last`, `NV.PTX.MBarrier.waitPhase_eq_true`)
+a phase completes at the last of its arrivals and a wait returns true only once it has; the walks' tested bits are those
+waits (`Rings.consumer_test_is_the_wait`, `Rings.producer_test_is_the_wait`).
 -/
 
 namespace Rime.Sync.Staged

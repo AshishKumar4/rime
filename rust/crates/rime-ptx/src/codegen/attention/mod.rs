@@ -15,6 +15,7 @@
 //! - Passes EVERY variant through `legalize_nvidia_request` with derived SMEM, TMEM, register,
 //!   and barrier budgets.
 
+pub mod bits;
 mod bwd;
 mod codes;
 pub mod decode;
@@ -88,6 +89,53 @@ pub enum AttentionMask {
     Full,
     Causal,
     SlidingWindow { window_size: u32 },
+}
+
+/// Upper bound on key/query tiles walked by one CTA under `mask` for non-cache layouts, shared by
+/// `AttentionCodegenSpec::most_tiles` and CM02 prefill stage capping (`cost.rs`).
+pub fn max_walked_tiles_for_mask(
+    forward: bool,
+    mask: AttentionMask,
+    tile_tokens: u32,
+    block_kv: u32,
+    gqa_ratio: u32,
+) -> u32 {
+    let AttentionMask::SlidingWindow { window_size } = mask else {
+        return u32::MAX;
+    };
+    let (block, tile, heads) =
+        if forward { (tile_tokens, block_kv, 1) } else { (block_kv, tile_tokens, gqa_ratio) };
+    let (block, tile, window) = (u64::from(block), u64::from(tile), u64::from(window_size));
+    if block == 0 || tile == 0 || window == 0 {
+        return u32::MAX;
+    }
+    // Blocks far enough from the first token to see a whole window, at every place relative to the tiles.
+    let first = window.next_multiple_of(block * tile);
+    let tiles_of = |place: u64| {
+        let start = first + place * block;
+        let (from, to) =
+            if forward { (start + 1 - window, start + block) } else { (start, start + block + window - 1) };
+        to.div_ceil(tile) - from / tile
+    };
+    let tiles = (0..tile).map(tiles_of).max().unwrap_or(0) * u64::from(heads);
+    tiles.min(u32::MAX.into()) as u32
+}
+
+/// Normalizes prefill swizzle for `values_in_key` (values share the keys' single TMA map, so the
+/// swizzle fits one CTA's value part). Shared by `plan_attention_with_facts` and `cost.rs`.
+pub fn normalize_prefill_swizzle(
+    dtype: MmaDType,
+    is_bwd: bool,
+    value_cols: u32,
+    cta_div: u32,
+    values_in_key: bool,
+    swizzle: SwizzleMode,
+) -> SwizzleMode {
+    if values_in_key {
+        effective_local_swizzle(dtype, value_part(is_bwd, value_cols) / cta_div.max(1), swizzle)
+    } else {
+        swizzle
+    }
 }
 
 impl AttentionMask {
@@ -379,26 +427,16 @@ impl AttentionCodegenSpec {
     /// the query tiles that attend to a block of keys, in all heads that share it. Only a window bounds them, where the
     /// queries' places among the keys are their own (a cache's lie past its earlier keys, at any place in a tile).
     pub(super) fn most_tiles(&self) -> u32 {
-        let AttentionMask::SlidingWindow { window_size } = self.walk_mask() else {
-            return u32::MAX;
-        };
         if self.surface.cache.is_some() {
             return u32::MAX;
         }
-        let forward = matches!(self.direction, AttentionDirection::Forward);
-        let (block, tile, heads) =
-            if forward { (self.tile_tokens(), self.block_kv, 1) } else { (self.block_kv, self.block_q, self.gqa_ratio) };
-        let (block, tile, window) = (u64::from(block), u64::from(tile), u64::from(window_size));
-        // Blocks far enough from the first token to see a whole window, at every place relative to the tiles.
-        let first = window.next_multiple_of(block * tile);
-        let tiles_of = |place: u64| {
-            let start = first + place * block;
-            let (from, to) =
-                if forward { (start + 1 - window, start + block) } else { (start, start + block + window - 1) };
-            to.div_ceil(tile) - from / tile
-        };
-        let tiles = (0..tile).map(tiles_of).max().unwrap_or(0) * u64::from(heads);
-        tiles.min(u32::MAX.into()) as u32
+        max_walked_tiles_for_mask(
+            matches!(self.direction, AttentionDirection::Forward),
+            self.walk_mask(),
+            self.tile_tokens(),
+            self.block_kv,
+            self.gqa_ratio,
+        )
     }
 
     /// The most tiles that one CTA's loop goes over: a call that rounds its probabilities walks its keys twice
@@ -691,11 +729,14 @@ pub fn plan_attention_with_facts(
     // The tiles' extents first: a window's count of tiles walks them.
     spec.tile_family().map_err(AttentionPlanError::Legalize)?;
     let cta_div = if spec.uses_cta_group_2 && forward { 2 } else { 1 };
-    let swizzle = if surface.values_in_key {
-        effective_local_swizzle(spec.dtype, spec.value_part() / cta_div, spec.swizzle)
-    } else {
-        spec.swizzle
-    };
+    let swizzle = normalize_prefill_swizzle(
+        spec.dtype,
+        !forward,
+        spec.value_cols(),
+        cta_div,
+        surface.values_in_key,
+        spec.swizzle,
+    );
     // Packed heads of none are one, as every emitter reads them.
     let normalized_spec = AttentionCodegenSpec {
         stages: spec.stages.min(spec.most_tiles()),
@@ -942,9 +983,9 @@ fn build_attention_formal_abi(
     };
     let (q, k) = (0u8, 1u8);
     let q_spec = if tokens {
-        buffer(in_mask, &[any, any, Dim::LogicalFixed(heads), Dim::LogicalFixed(spec.head_dim)], None)
+        buffer(in_mask, &[any, any, Dim::LogicalFixed(heads.into()), Dim::LogicalFixed(spec.head_dim.into())], None)
     } else {
-        buffer(in_mask, &[Dim::MultipleOf(heads.max(gqa)), any, Dim::LogicalFixed(spec.head_dim)], None)
+        buffer(in_mask, &[Dim::MultipleOf(heads.max(gqa)), any, Dim::LogicalFixed(spec.head_dim.into())], None)
     };
     // A cache's keys: a pool of pages, or rows of which the batch rows read their own or those `sources` names.
     let head_width = Dim::EqArgDim { arg: q, dim: if tokens { 3 } else { 2 } };
@@ -954,12 +995,12 @@ fn build_attention_formal_abi(
         let same = if codes.is_some() { like } else { Some(q) };
         match surface.cache {
             Some(KeyCache { pages: Some(Pages { size, head_major: true }), .. }) => {
-                buffer(kv_mask, &[Dim::LogicalFixed(kv_heads), at(1), Dim::Fixed(size), width], same)
+                buffer(kv_mask, &[Dim::LogicalFixed(kv_heads.into()), at(1), Dim::Fixed(size.into()), width], same)
             }
             Some(KeyCache { pages: Some(Pages { size, .. }), .. }) => {
-                buffer(kv_mask, &[at(0), Dim::Fixed(size), Dim::LogicalFixed(kv_heads), width], same)
+                buffer(kv_mask, &[at(0), Dim::Fixed(size.into()), Dim::LogicalFixed(kv_heads.into()), width], same)
             }
-            _ if tokens => buffer(kv_mask, &[at(0), at(1), Dim::LogicalFixed(kv_heads), width], same),
+            _ if tokens => buffer(kv_mask, &[at(0), at(1), Dim::LogicalFixed(kv_heads.into()), width], same),
             _ => buffer(kv_mask, &[at(0), at(1), width], same),
         }
     };
@@ -968,7 +1009,7 @@ fn build_attention_formal_abi(
     let k_spec = if !own_rows {
         cache_keys(head_width, None)
     } else if tokens {
-        buffer(kv_mask, &[Dim::EqArgDim { arg: q, dim: 0 }, any, Dim::LogicalFixed(kv_heads), head_width], k_same)
+        buffer(kv_mask, &[Dim::EqArgDim { arg: q, dim: 0 }, any, Dim::LogicalFixed(kv_heads.into()), head_width], k_same)
     } else {
         buffer(kv_mask, &[Dim::DivArgDim { arg: q, dim: 0, div: gqa16 }, any, head_width], k_same)
     };
@@ -977,24 +1018,24 @@ fn build_attention_formal_abi(
         k
     } else {
         args.push(if !own_rows {
-            cache_keys(Dim::LogicalFixed(spec.value_dim), Some(k))
+            cache_keys(Dim::LogicalFixed(spec.value_dim.into()), Some(k))
         } else {
-            rows_like(kv_mask, k, Dim::LogicalFixed(spec.value_dim), Some(if codes.is_some() { k } else { q }))
+            rows_like(kv_mask, k, Dim::LogicalFixed(spec.value_dim.into()), Some(if codes.is_some() { k } else { q }))
         });
         2
     };
     // The gate, after the values: of each output column, or one a head (`Gate::per_head`).
     let gate = surface.gate.map(|gate| {
-        args.push(rows_like(in_mask, q, Dim::Fixed(if gate.per_head { 1 } else { spec.value_dim }), Some(q)));
+        args.push(rows_like(in_mask, q, Dim::Fixed(u64::from(if gate.per_head { 1 } else { spec.value_dim })), Some(q)));
         (args.len() - 1) as u8
     });
     // Statistics of each query and head: `[BH, Sq]`, or `[B, Hq, Sq]`.
     let stats = if tokens {
-        buffer(f32_mask, &[Dim::EqArgDim { arg: q, dim: 0 }, Dim::Fixed(heads), Dim::EqArgDim { arg: q, dim: 1 }], None)
+        buffer(f32_mask, &[Dim::EqArgDim { arg: q, dim: 0 }, Dim::Fixed(heads.into()), Dim::EqArgDim { arg: q, dim: 1 }], None)
     } else {
         buffer(f32_mask, &[Dim::EqArgDim { arg: q, dim: 0 }, Dim::EqArgDim { arg: q, dim: 1 }], None)
     };
-    let out_rows = |dtype_mask: u16, width: u32| rows_like(dtype_mask, q, Dim::Fixed(width), None);
+    let out_rows = |dtype_mask: u16, width: u32| rows_like(dtype_mask, q, Dim::Fixed(width.into()), None);
     let keys_by_tma = uses_tma && !spec.gathers_keys();
     let mut roles = vec![if uses_tma { Role::TmaInput(q) } else { Role::DeviceArg(q) }];
     roles.extend([k, v].map(|arg| if keys_by_tma { Role::TmaInput(arg) } else { Role::DeviceArg(arg) }));
@@ -1006,11 +1047,11 @@ fn build_attention_formal_abi(
         // writes its output in the queries' type.
         let mut rets = if spec.writes_partials() {
             let bh = if tokens { Dim::MulDivArgDim { arg: q, dim: 0, mul: heads16, div: 1 } } else { Dim::EqArgDim { arg: q, dim: 0 } };
-            let parts = Dim::Fixed(spec.kv_splits);
+            let parts = Dim::Fixed(spec.kv_splits.into());
             // The partials' columns are the values' (their last axis, whatever their layout), or the keys' leading ones.
             let columns = match args[usize::from(v)].rank {
                 Some(rank) if !surface.values_in_key => Dim::EqArgDim { arg: v, dim: rank - 1 },
-                _ => Dim::Fixed(spec.value_dim),
+                _ => Dim::Fixed(spec.value_dim.into()),
             };
             vec![
                 buffer(f32_mask, &[bh, Dim::EqArgDim { arg: q, dim: 1 }, parts, columns], None),
@@ -1032,12 +1073,12 @@ fn build_attention_formal_abi(
         }
         if surface.query_prologue.is_some_and(|prologue| prologue.keeps) {
             roles.push(Role::DeviceRet(rets.len() as u8));
-            rets.push(rows_like(in_mask, q, Dim::Fixed(spec.head_dim), Some(q)));
+            rets.push(rows_like(in_mask, q, Dim::Fixed(spec.head_dim.into()), Some(q)));
         }
         (rets, Vec::new())
     } else {
         let d_out = args.len() as u8;
-        args.push(rows_like(in_mask, q, Dim::LogicalFixed(spec.value_dim), Some(q)));
+        args.push(rows_like(in_mask, q, Dim::LogicalFixed(spec.value_dim.into()), Some(q)));
         args.extend(std::iter::repeat_n(stats, 1 + tail));
         // `D`; an output-form delta call passes `O` there, and a products-form one nothing. A delta call passes the other
         // terms where `dQ`'s zeros lie, into which `D` adds up.
@@ -1053,16 +1094,16 @@ fn build_attention_formal_abi(
         if !surface.dq_only {
             roles.extend([Role::DeviceRet(1), Role::DeviceRet(2)]);
             rets.extend([
-                rows_like(f32_mask, k, Dim::Fixed(spec.head_dim), None),
-                rows_like(f32_mask, k, Dim::Fixed(spec.value_dim), None),
+                rows_like(f32_mask, k, Dim::Fixed(spec.head_dim.into()), None),
+                rows_like(f32_mask, k, Dim::Fixed(spec.value_dim.into()), None),
             ]);
         }
         // A gated delta call's output gradient through the gate, and the gate's.
         if let Some(gate) = surface.gate {
             roles.extend([Role::DeviceRet(1), Role::DeviceRet(2)]);
             rets.extend([
-                rows_like(in_mask, q, Dim::Fixed(spec.value_dim), Some(q)),
-                rows_like(in_mask, q, Dim::Fixed(if gate.per_head { 1 } else { spec.value_dim }), Some(q)),
+                rows_like(in_mask, q, Dim::Fixed(spec.value_dim.into()), Some(q)),
+                rows_like(in_mask, q, Dim::Fixed(u64::from(if gate.per_head { 1 } else { spec.value_dim })), Some(q)),
             ]);
         }
         // A call that takes turns (`bwd::takes_turns`): its turns, a word a head and tile of queries, and a deterministic
@@ -1105,7 +1146,7 @@ fn build_attention_formal_abi(
         let bound = if spans.runs == 1 {
             buffer(i32_mask, &[batch, seq_q], None)
         } else {
-            buffer(i32_mask, &[batch, seq_q, Dim::Fixed(spans.runs)], None)
+            buffer(i32_mask, &[batch, seq_q, Dim::Fixed(spans.runs.into())], None)
         };
         extra.extend([bound, bound]);
         // A pool's bits, bit `k % 32` of word `k / 32` of its row's keys, are as many words as the operand holds
@@ -1133,15 +1174,15 @@ fn build_attention_formal_abi(
         let rows = if tokens { Dim::EqArgDim { arg: k, dim: 0 } } else { Dim::DivArgDim { arg: k, dim: 0, div: heads16 / gqa16 } };
         let places = match cache.pages {
             Some(Pages { size, head_major }) => {
-                [Dim::Fixed(kv_heads), Dim::EqArgDim { arg: k, dim: if head_major { 1 } else { 0 } }, Dim::Fixed(size)]
+                [Dim::Fixed(kv_heads.into()), Dim::EqArgDim { arg: k, dim: if head_major { 1 } else { 0 } }, Dim::Fixed(size.into())]
             }
-            None => [rows, Dim::Fixed(kv_heads), Dim::EqArgDim { arg: k, dim: 1 }],
+            None => [rows, Dim::Fixed(kv_heads.into()), Dim::EqArgDim { arg: k, dim: 1 }],
         };
         // Values in the keys take their keys' scales, which both operands hold.
         for width in [spec.head_dim, if surface.values_in_key { spec.head_dim } else { spec.value_dim }] {
             extra.push(match codes.scales {
                 CodeScales::Token => buffer(f32_mask, &places, None),
-                CodeScales::Block32 => buffer(dtype_bit(BufferDType::U8), &[places[0], places[1], places[2], Dim::Fixed(width / 32)], None),
+                CodeScales::Block32 => buffer(dtype_bit(BufferDType::U8), &[places[0], places[1], places[2], Dim::Fixed(u64::from(width / 32))], None),
             });
         }
     }
@@ -1149,18 +1190,18 @@ fn build_attention_formal_abi(
     let own = |yes: bool, dim: Dim| if yes { dim } else { Dim::Fixed(1) };
     let bias_terms = match surface.bias {
         Some(Bias::Key { rows, heads: by_head }) => {
-            vec![buffer(f32_mask, &[own(rows, batch), own(by_head, Dim::Fixed(heads)), seq_kv], None)]
+            vec![buffer(f32_mask, &[own(rows, batch), own(by_head, Dim::Fixed(heads.into())), seq_kv], None)]
         }
         Some(Bias::Dense { rows, heads: by_head }) => {
-            vec![buffer(f32_mask, &[own(rows, batch), own(by_head, Dim::Fixed(heads)), seq_q, seq_kv], None)]
+            vec![buffer(f32_mask, &[own(rows, batch), own(by_head, Dim::Fixed(heads.into())), seq_q, seq_kv], None)]
         }
         Some(Bias::Separable) => vec![
-            buffer(f32_mask, &[batch, Dim::Fixed(heads), seq_q], None),
-            buffer(f32_mask, &[batch, Dim::Fixed(heads), seq_kv], None),
+            buffer(f32_mask, &[batch, Dim::Fixed(heads.into()), seq_q], None),
+            buffer(f32_mask, &[batch, Dim::Fixed(heads.into()), seq_kv], None),
         ],
         Some(Bias::Band { width, rows, heads: by_head, queries, .. }) => vec![buffer(
             f32_mask,
-            &[own(rows, batch), own(by_head, Dim::Fixed(heads)), own(queries, seq_q), Dim::Fixed(width)],
+            &[own(rows, batch), own(by_head, Dim::Fixed(heads.into())), own(queries, seq_q), Dim::Fixed(width.into())],
             None,
         )],
         None => Vec::new(),
@@ -1184,7 +1225,7 @@ fn build_attention_formal_abi(
     // The dropout's seed and the places of the batch rows, heads, and queries and keys where they are read.
     let mut places = Vec::new();
     if let Some(dropout) = surface.dropout {
-        places.extend([buffer(i32_mask, &[Dim::Fixed(2)], None), buffer(i32_mask, &[batch], None), buffer(i32_mask, &[Dim::Fixed(heads)], None)]);
+        places.extend([buffer(i32_mask, &[Dim::Fixed(2)], None), buffer(i32_mask, &[batch], None), buffer(i32_mask, &[Dim::Fixed(heads.into())], None)]);
         if dropout.queries {
             places.push(buffer(i32_mask, &[seq_q], None));
         }
@@ -1194,15 +1235,15 @@ fn build_attention_formal_abi(
     }
     // A quantized call's scales of its queries and keys, of each batch row and query head.
     if surface.query_scales {
-        places.push(buffer(f32_mask, &[batch, Dim::Fixed(heads), seq_q], None));
+        places.push(buffer(f32_mask, &[batch, Dim::Fixed(heads.into()), seq_q], None));
     }
     if surface.key_scales {
-        places.push(buffer(f32_mask, &[batch, Dim::Fixed(heads), seq_kv], None));
+        places.push(buffer(f32_mask, &[batch, Dim::Fixed(heads.into()), seq_kv], None));
     }
     let mut initial = Vec::new();
     match surface.sinks {
-        Some(Sinks::Head) => initial.push(buffer(f32_mask, &[Dim::Fixed(heads)], None)),
-        Some(Sinks::Query) => initial.push(buffer(f32_mask, &[batch, seq_q, Dim::Fixed(heads)], None)),
+        Some(Sinks::Head) => initial.push(buffer(f32_mask, &[Dim::Fixed(heads.into())], None)),
+        Some(Sinks::Query) => initial.push(buffer(f32_mask, &[batch, seq_q, Dim::Fixed(heads.into())], None)),
         None => {}
     }
     if let Some(carried) = surface.carried {
@@ -1216,17 +1257,17 @@ fn build_attention_formal_abi(
     let mut prologue = Vec::new();
     if let Some(query) = surface.query_prologue {
         if query.norm_eps.is_some() {
-            prologue.push(buffer(f32_mask, &[Dim::Fixed(spec.head_dim)], None));
+            prologue.push(buffer(f32_mask, &[Dim::Fixed(spec.head_dim.into())], None));
         }
         if let Some(rope) = query.rope {
-            let table = buffer(f32_mask, &[rows_of(rope), seq_q, Dim::Fixed(rope.rotary_dim / 2)], None);
+            let table = buffer(f32_mask, &[rows_of(rope), seq_q, Dim::Fixed(u64::from(rope.rotary_dim / 2))], None);
             prologue.extend([table, table]);
         }
     }
     if let Some(back) = surface.rope_pullback {
         for (side, seq) in [(back.query, seq_q), (back.key, seq_kv)] {
             if side {
-                let table = buffer(f32_mask, &[rows_of(back.rope), seq, Dim::Fixed(back.rope.rotary_dim / 2)], None);
+                let table = buffer(f32_mask, &[rows_of(back.rope), seq, Dim::Fixed(u64::from(back.rope.rotary_dim / 2))], None);
                 prologue.extend([table, table]);
             }
         }

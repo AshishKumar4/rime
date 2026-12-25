@@ -18,7 +18,7 @@ use crate::codegen::ir::MmaDType;
 /// Every hardware fact a Stage 4 planner, legalizer or audit reads about one NVIDIA target:
 /// plain `Copy` data taken once from the `rime-facts` catalog, so the certifying planners stay
 /// Aeneas-extractable (no heap lookups) and no planner keeps its own SM table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NvidiaTargetFacts {
     pub target_sm: TargetSm,
     /// The family whose products a kernel issues: the target's own (`for_sm`), or one it also runs

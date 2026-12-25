@@ -41,6 +41,7 @@ mod partition;
 pub mod program;
 mod read;
 mod serial;
+mod simplify;
 pub mod sharding;
 
 pub use abi::{Api, Plugin, Value, api, layout};

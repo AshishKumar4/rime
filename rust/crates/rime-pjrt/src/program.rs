@@ -70,6 +70,8 @@ pub struct Function {
     pub params: Vec<Param>,
     /// How each result is split over devices, where that is said.
     pub results: Vec<Option<Sharding>>,
+    /// The memory each result is in.
+    pub spaces: Vec<Space>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -80,6 +82,33 @@ pub struct Param {
     /// none (JAX's `jax.buffer_donor`).
     pub donor: bool,
     pub sharding: Option<Sharding>,
+    /// The memory it is in.
+    pub space: Space,
+}
+
+/// Which memory of its device a tensor is in, as a frontend names it (JAX's memory kinds, `mhlo.memory_kind`): the
+/// device's own, or the host's, pinned, which the device reaches as its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Space {
+    #[default]
+    Device,
+    PinnedHost,
+}
+
+impl Space {
+    pub const ALL: [Self; 2] = [Self::Device, Self::PinnedHost];
+
+    /// Its name, as PJRT and JAX know it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Device => "device",
+            Self::PinnedHost => "pinned_host",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|space| space.name() == name)
+    }
 }
 
 /// Operations in order, with the values they start from and those they are for.
@@ -346,6 +375,8 @@ struct Builder {
     /// Shapes by type, so that each is worked out once.
     known: HashMap<TypeId, Shape>,
     symbols: BTreeMap<String, usize>,
+    /// The operation that defines each function, by its number.
+    defined: Vec<OpId>,
     values: Vec<Shape>,
     bodies: Vec<Body>,
     open: VecDeque<(usize, BlockId)>,
@@ -365,8 +396,8 @@ impl Builder {
         let shapes = vec![None; module.values.len()];
         let (known, symbols, open) = (HashMap::new(), BTreeMap::new(), VecDeque::new());
         let (values, bodies, meshes) = (Vec::new(), Vec::new(), Meshes::default());
-        let splats = HashMap::new();
-        Self { module, shapes, known, symbols, values, bodies, open, splats, meshes, replicas: 1, partitions: 1 }
+        let (splats, defined) = (HashMap::new(), Vec::new());
+        Self { module, shapes, known, symbols, defined, values, bodies, open, splats, meshes, replicas: 1, partitions: 1 }
     }
 
     fn build(mut self) -> Result<Program, Error> {
@@ -391,6 +422,7 @@ impl Builder {
                     if self.symbols.insert(name.clone(), functions.len()).is_some() {
                         return invalid(format!("two functions are named {name}"));
                     }
+                    self.defined.push(op);
                     functions.push((op, name));
                 }
                 "sdy.mesh" => {
@@ -592,6 +624,15 @@ impl Builder {
             let found = attrs.iter().find(|(name, _)| name == "sdy.sharding");
             found.map(|(_, attr)| self.meshes.sharding(&self.module, *attr)).transpose()
         };
+        let space = |attrs: &[(String, AttrId)]| -> Result<Space, Error> {
+            let Some((_, attr)) = attrs.iter().find(|(name, _)| name == "mhlo.memory_kind") else {
+                return Ok(Space::Device);
+            };
+            match &self.module.attrs[*attr] {
+                Attr::String(name) => Space::named(name).ok_or_else(|| Error::unimplemented(format!("memory of kind {name}"))),
+                _ => invalid("a memory's kind is not a name"),
+            }
+        };
         let mut params = Vec::with_capacity(n_inputs);
         for attrs in attrs("arg_attrs", n_inputs)? {
             let alias = attrs.iter().find(|(name, _)| name == "tf.aliasing_output");
@@ -603,16 +644,18 @@ impl Builder {
             let donor = attrs.iter().any(|(name, attr)| {
                 name == "jax.buffer_donor" && matches!(self.module.attrs[*attr], Attr::Bool(true) | Attr::Unit)
             });
-            params.push(Param { alias, donor, sharding: sharding(&attrs)? });
+            params.push(Param { alias, donor, sharding: sharding(&attrs)?, space: space(&attrs)? });
         }
-        let results = attrs("res_attrs", n_results)?.iter().map(|attrs| sharding(attrs)).collect::<Result<_, _>>()?;
+        let result_attrs = attrs("res_attrs", n_results)?;
+        let results = result_attrs.iter().map(|attrs| sharding(attrs)).collect::<Result<_, _>>()?;
+        let spaces = result_attrs.iter().map(|attrs| space(attrs)).collect::<Result<_, _>>()?;
         let mut aliased: Vec<usize> = params.iter().filter_map(|param| param.alias).collect();
         aliased.sort_unstable();
         if aliased.windows(2).any(|pair| pair[0] == pair[1]) {
             return invalid("two arguments are to become one result");
         }
         let body = self.region(op, 0)?;
-        Ok(Function { name, body, params, results })
+        Ok(Function { name, body, params, results, spaces })
     }
 
     fn fill(&mut self, body: usize, block: BlockId) -> Result<(), Error> {
@@ -976,19 +1019,33 @@ impl Builder {
         }
     }
 
-    /// The first operation in the bodies of `op` that is not done element by element, so that they can be computed for many
-    /// elements at once.
+    /// The first operation in the bodies of `op`, or in the functions they call, that is not done element by element, so
+    /// that they can be computed for many elements at once.
     fn other_than_each(&self, op: OpId) -> Option<&str> {
-        const EACH: [&str; 7] = ["constant", "compare", "select", "clamp", "convert", "bitcast_convert", "return"];
+        self.other_than_each_within(op, &mut Vec::new())
+    }
+
+    /// [`Self::other_than_each`], within the calls of `calls`: one of those again is a call of itself, which is no element's.
+    fn other_than_each_within(&self, op: OpId, calls: &mut Vec<OpId>) -> Option<&str> {
+        const EACH: [&str; 8] =
+            ["constant", "compare", "select", "clamp", "convert", "bitcast_convert", "return", "func.return"];
         let blocks = self.module.ops[op].regions.concat();
         let mut inside = blocks.iter().flat_map(|block| &self.module.blocks[*block].ops);
-        let other = inside.find(|op| {
-            let name = &self.module.ops[**op].name;
+        inside.find_map(|op| {
+            let name = self.module.ops[*op].name.as_str();
+            // JAX's functions of its own, such as `jnp.where`, are calls; they are written out (`flat`).
+            if name == "func.call" {
+                let called = self.function_of(*op, "callee").ok().map(|nth| self.defined[nth]);
+                let Some(called) = called.filter(|called| !calls.contains(called)) else { return Some(name) };
+                calls.push(called);
+                let other = self.other_than_each_within(called, calls);
+                calls.pop();
+                return other;
+            }
             let short = name.strip_prefix("stablehlo.").unwrap_or(name);
             let known = EACH.contains(&short) || is_nothing(name);
-            !(known || unary(short).is_some() || binary(short).is_some())
-        });
-        other.map(|op| self.module.ops[*op].name.as_str())
+            (!(known || unary(short).is_some() || binary(short).is_some())).then_some(name)
+        })
     }
 
     fn op(&mut self, op: OpId, name: &str, ins: &[Shape], outs: &[Shape]) -> Result<Op, Error> {
@@ -1108,7 +1165,7 @@ impl Builder {
                 let dims = self.dims(op, "permutation", from.dims.len())?;
                 let permuted = dims.iter().map(|dim| from.dims[*dim]);
                 let fits = dims.len() == from.dims.len() && permuted.eq(to.dims.iter().copied());
-                (fits && from.element == to.element).then_some(Op::Transpose { dims })
+                (fits && from.element == to.element).then(|| Op::transpose(dims, &from.dims))
             }
             ("slice", [from], [to]) => self.slice(op, from, to)?,
             ("concatenate", [first, ..], [to]) => {
@@ -1196,6 +1253,13 @@ impl Builder {
                     return Ok(Op::Unknown(format!("{name} that asks for a sharding")));
                 }
                 (one == out).then_some(Op::Same)
+            }
+            // Says which memory its value is to be in, which the function's results say of those it returns.
+            ("custom_call", [one], [out]) if self.text(op, "call_target_name")? == "annotate_device_placement" => {
+                (one == out).then_some(Op::Same)
+            }
+            ("custom_call", _, _) if self.text(op, "call_target_name")? == "ragged_all_to_all" => {
+                return self.ragged(op, ins, outs)?.map_or_else(misshapen, Ok);
             }
             ("custom_call", _, _) => {
                 return Ok(Op::Unknown(format!("{name} to {}", self.text(op, "call_target_name")?)));
@@ -1577,7 +1641,12 @@ impl Builder {
 
     /// Which devices do `op` among each other, in as large groups.
     fn groups(&self, op: OpId, name: &str) -> Result<Vec<Vec<u32>>, Error> {
-        let is_set = |name: &str| match self.attr(op, name).map(|attr| &self.module.attrs[attr]) {
+        self.groups_of(op, name, &|field| self.attr(op, field))
+    }
+
+    /// [`Self::groups`], where `attr` finds the attributes that say: `op`'s own, or those of its configuration.
+    fn groups_of(&self, op: OpId, name: &str, attr: &dyn Fn(&str) -> Option<AttrId>) -> Result<Vec<Vec<u32>>, Error> {
+        let is_set = |name: &str| match attr(name).map(|attr| &self.module.attrs[attr]) {
             Some(Attr::Integer { value, .. }) => *value > 0,
             Some(Attr::Bool(set)) => *set,
             Some(Attr::Unit) => true,
@@ -1588,18 +1657,21 @@ impl Builder {
             // Among replicas, of which there is one.
             return Ok((0..self.partitions).map(|device| vec![device]).collect());
         }
-        if !is_set("use_global_device_ids") && !matches!(name, "all_to_all" | "collective_permute") {
+        if !is_set("use_global_device_ids") && !matches!(name, "all_to_all" | "collective_permute" | "ragged_all_to_all") {
             // Among all devices of these replicas.
             return Ok(all());
         }
-        let groups = match self.value(op, "replica_groups")? {
+        let Some(given) = attr("replica_groups") else {
+            return invalid(format!("stablehlo.{name} has no replica_groups"));
+        };
+        let groups = match &self.module.attrs[given] {
             Attr::Dict(fields) => self.meshes.groups(&self.module, fields)?,
             Attr::Dense(dense) => {
                 let rows = match &self.module.types[dense.ty] {
                     Type::Tensor { dims, .. } => dims.first().copied().flatten().unwrap_or(0) as usize,
                     _ => 0,
                 };
-                let ids = self.integers(op, "replica_groups")?;
+                let ids = self.listed(given).map_or_else(|| self.unfit(op, "replica_groups"), Ok)?;
                 if rows == 0 {
                     return Ok(all());
                 }
@@ -1697,6 +1769,34 @@ impl Builder {
         Ok(fits.then_some(Op::Exchange(Exchange { kind, groups })))
     }
 
+    /// JAX's `ragged_all_to_all`, a custom call whose operands are the rows that a device sends, the output they land in,
+    /// and the offset in the rows of each update, its rows and its offset in the output; and whose devices its
+    /// configuration says. Each device has as many updates for each of its group.
+    fn ragged(&self, op: OpId, ins: &[Shape], outs: &[Shape]) -> Result<Option<Op>, Error> {
+        let name = "ragged_all_to_all";
+        if self.replicas != 1 {
+            return Ok(Some(Op::Unknown(format!("{name} among replicas"))));
+        }
+        let ([operand, output, offsets @ ..], [result]) = (ins, outs) else {
+            return Ok(None);
+        };
+        let updates = offsets.first().and_then(|first| first.dims.first()).copied().unwrap_or(0);
+        // Integers of whole bytes, as many as the updates.
+        let index = |shape: &Shape| shape.dims == [updates] && shape.element.is_integer() && shape.element.width() >= 8;
+        let rows = |shape: &Shape| shape.element == operand.element && shape.dims.get(1..) == operand.dims.get(1..);
+        if offsets.len() != 4 || !offsets.iter().all(index) || operand.dims.is_empty() || !rows(output) || result != output {
+            return Ok(None);
+        }
+        let config = match self.attr(op, "backend_config").map(|attr| &self.module.attrs[attr]) {
+            Some(Attr::Dict(fields)) => fields.clone(),
+            _ => return self.unfit(op, "backend_config"),
+        };
+        let field = |wanted: &str| config.iter().find(|(name, _)| name == wanted).map(|(_, attr)| *attr);
+        let groups = self.groups_of(op, name, &field)?;
+        let count = groups.first().map_or(1, |group| group.len() as u64);
+        Ok((updates > 0 && updates.is_multiple_of(count)).then_some(Op::Exchange(Exchange { kind: Kind::RaggedAllToAll, groups })))
+    }
+
     /// Whether `op` is among replicas, and not among the devices of one.
     fn is_among_replicas(&self, op: OpId) -> bool {
         let channel = self.attr(op, "channel_id").map(|attr| &self.module.attrs[attr]);
@@ -1772,6 +1872,26 @@ fn are_starts(starts: &[Shape], of: &Shape) -> bool {
 }
 
 impl Op {
+    /// What takes dimension `order[i]` of an operand of `dims` to place `i`: a reshape where every dimension it moves
+    /// past another is of size 1, as it then leaves each element where it was.
+    pub(crate) fn transpose(order: Vec<usize>, dims: &[u64]) -> Self {
+        let moved = order.iter().filter(|dim| dims[**dim] != 1);
+        if moved.is_sorted() { Self::Reshape } else { Self::Transpose { dims: order } }
+    }
+
+    /// Whether it only moves the elements of its first operand: each of its result is one of those.
+    pub(crate) const fn is_move(&self) -> bool {
+        matches!(
+            self,
+            Self::Reshape
+                | Self::Transpose { .. }
+                | Self::Broadcast { .. }
+                | Self::Reverse { .. }
+                | Self::Slice { .. }
+                | Self::DynamicSlice
+        )
+    }
+
     /// The bodies it has, but for those of a function.
     pub(crate) fn bodies(&self) -> Vec<usize> {
         match self {
@@ -2062,6 +2182,33 @@ mod tests {
             .filter_map(|node| match &node.op { Op::Composite(found) => Some(&found.attrs), _ => None })
             .collect();
         assert_eq!(composites, [&vec![("k".to_owned(), Setting::Integer(2))]]);
+    }
+
+    /// JAX's `ragged_all_to_all` within `shard_map` is a custom call whose devices its configuration says; its updates
+    /// are as many for each device of a group, or it is no exchange.
+    #[test]
+    fn a_ragged_all_to_all_is_read_as_the_exchange_it_is() {
+        let read = |updates: u64| {
+            let (rows, landing, index) = ("tensor<8x3xf32>", "tensor<6x3xf32>", format!("tensor<{updates}xi32>"));
+            let module = format!(
+                "\"builtin.module\"() ({{
+                   \"func.func\"() <{{sym_name = \"main\", function_type = ({rows}, {landing}, {index}, {index}, {index}, {index}) -> {landing}}}> ({{
+                     ^bb0(%r: {rows}, %o: {landing}, %a: {index}, %b: {index}, %c: {index}, %d: {index}):
+                     %y = \"stablehlo.custom_call\"(%r, %o, %a, %b, %c, %d) <{{api_version = 4 : i32,
+                       backend_config = {{channel_id = 1 : i64, replica_groups = dense<[[0, 1, 2, 3]]> : tensor<1x4xi64>}},
+                       call_target_name = \"ragged_all_to_all\"}}> : ({rows}, {landing}, {index}, {index}, {index}, {index}) -> {landing}
+                     \"func.return\"(%y) : ({landing}) -> ()
+                   }}) : () -> ()
+                 }}) {{mhlo.num_partitions = 4 : i32, mhlo.num_replicas = 1 : i32}} : () -> ()"
+            );
+            Program::read(module.as_bytes())
+        };
+        let program = read(8).expect("a program");
+        let exchanges: Vec<&Exchange> = program.bodies.iter().flat_map(|body| &body.nodes)
+            .filter_map(|node| match &node.op { Op::Exchange(what) => Some(what), _ => None })
+            .collect();
+        assert_eq!(exchanges, [&Exchange { kind: Kind::RaggedAllToAll, groups: vec![vec![0, 1, 2, 3]] }]);
+        assert!(read(6).is_err(), "six updates among four devices");
     }
 
     #[test]

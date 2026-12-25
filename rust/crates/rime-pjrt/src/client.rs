@@ -5,7 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 
 use crate::compile::{Compiled, Target, compile, fit};
 use crate::options::Options;
-use crate::program::{Program, Shape};
+use crate::program::{Program, Shape, Space};
 use crate::{Element, Error, serial};
 
 /// What runs compiled programs.
@@ -20,21 +20,54 @@ pub trait Backend: Send + Sync {
     fn kind(&self, device: i64) -> &str;
     /// How much of `device`'s memory is held, where its backend can say.
     fn memory(&self, device: i64) -> Result<Option<Held>, Error>;
-    /// `bytes` bytes on `device`, holding anything.
-    fn allocate(&self, device: i64, bytes: usize) -> Result<Arc<dyn Memory>, Error>;
+    /// `bytes` bytes of `device`'s memory `space`, holding anything.
+    fn allocate(&self, device: i64, space: Space, bytes: usize) -> Result<Arc<dyn Memory>, Error>;
+    /// Memory of `device`'s `space` holding what `memory` holds once `after` is over, and the event that is over once it
+    /// does. Work started after this changes neither before the copy is made.
+    fn duplicate(
+        &self,
+        memory: &Arc<dyn Memory>,
+        (device, space): (i64, Space),
+        after: &Event,
+    ) -> Result<(Arc<dyn Memory>, Event), Error> {
+        through_host(self, memory, (device, space), after)
+    }
     /// Makes `compiled` ready to run on as many devices as it is for.
     fn load(&self, compiled: Arc<Compiled>, devices: &[i64]) -> Result<Arc<dyn Loaded>, Error>;
 }
 
-/// Bytes on a device. Whoever writes to them, or runs a program that does, sees to it that nobody else calls this
-/// meanwhile.
-/// How much of a device's memory is held, in bytes: by this process and others, and the most a program can have.
+/// `memory`'s bytes in memory of `device`'s `space`, read to the host once `after` is over and written again: how a
+/// backend whose devices have no copies between them duplicates memory ([`Backend::duplicate`]).
+pub fn through_host<B: Backend + ?Sized>(
+    backend: &B,
+    memory: &Arc<dyn Memory>,
+    (device, space): (i64, Space),
+    after: &Event,
+) -> Result<(Arc<dyn Memory>, Event), Error> {
+    after.wait()?;
+    let mut bytes = crate::eval::zeroed(memory.len())?;
+    memory.read(0, &mut bytes)?;
+    let copy = backend.allocate(device, space, bytes.len())?;
+    let ready = copy.write(&bytes)?;
+    Ok((copy, ready))
+}
+
+/// How much of a device's memory this process's tensors hold, in bytes: now and the most they have, the most they can,
+/// which is what they hold and what is theirs to take, and what its pool holds of the device, now and at most, which
+/// is theirs and what it keeps of what they let go, where a backend can say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Held {
     pub in_use: u64,
+    pub peak: Option<u64>,
     pub limit: u64,
+    pub pool: Option<(u64, u64)>,
+    /// What is held apart from `in_use` for programs' workspaces, where the device has that: as much as the largest
+    /// program loaded needs, whether one runs or not.
+    pub reserved: Option<u64>,
 }
 
+/// Bytes on a device. Whoever writes to them, or runs a program that does, sees to it that nobody else calls this
+/// meanwhile.
 pub trait Memory: Send + Sync {
     fn len(&self) -> usize;
 
@@ -49,9 +82,23 @@ pub trait Memory: Send + Sync {
     /// Reads the bytes from `at` on. What writes them is done.
     fn read(&self, at: usize, into: &mut [u8]) -> Result<(), Error>;
 
+    /// Gives `then` the `len` bytes from `at` on once `after` is over, which says that what writes them is done, without
+    /// waiting for that here. The event returned is over once `then` has had them; work started after this does not
+    /// change them before. A backend whose reads wait here has none of that to do later.
+    fn read_then(&self, at: usize, len: usize, after: &Event, then: Then) -> Result<Event, Error> {
+        after.wait()?;
+        let mut bytes = crate::eval::zeroed(len)?;
+        self.read(at, &mut bytes)?;
+        then(&bytes);
+        Ok(Event::over(Ok(())))
+    }
+
     /// Itself, for the backend that made it.
     fn as_any(&self) -> &dyn std::any::Any;
 }
+
+/// What takes the bytes a read gives it ([`Memory::read_then`]).
+pub type Then = Box<dyn FnOnce(&[u8]) + Send>;
 
 /// What one device is given to run a program on.
 pub struct Run {
@@ -179,10 +226,10 @@ impl Client {
 
     /// Compiles a module, in MLIR bytecode or generic text, with a serialized `CompileOptionsProto`.
     pub fn compile(&self, code: &[u8], options: &[u8]) -> Result<Executable, Error> {
-        let options = Options::read(options)?;
-        let compiled = compile(Program::read(code)?, &options, self.backend.target())?;
-        let devices = self.devices_for(options.partitions, &options.devices)?;
-        self.load(compiled, code.to_vec(), devices)
+        let read = Options::read(options)?;
+        let compiled = compile(Program::read(code)?, &read, self.backend.target())?;
+        let devices = self.devices_for(read.partitions, &read.devices)?;
+        self.load(compiled, (code.to_vec(), options.to_vec()), devices)
     }
 
     /// The executable that `bytes`, which [`Executable::serialize`] made, are, with nothing compiled: on the devices it
@@ -190,16 +237,23 @@ impl Client {
     /// this plugin made, or that are for another kind of device, are refused.
     pub fn deserialize(&self, bytes: &[u8], options: Option<&[u8]>) -> Result<Executable, Error> {
         let (compiled, made) = serial::read(bytes, self.backend.target().device.as_ref())?;
-        let options = options.map(Options::read).transpose()?;
-        if let Some(options) = &options {
-            fit(&compiled.program, options)?;
+        let given = options.map_or_else(|| made.options.clone(), <[u8]>::to_vec);
+        let (asked, own) = (Options::read(&given)?, Options::read(&made.options)?);
+        // On the devices asked for, else those it was compiled for, however it comes to be compiled.
+        let devices = if asked.devices.is_empty() { made.devices } else { asked.devices.clone() };
+        let devices = self.devices_for(asked.partitions, &devices)?;
+        // Compiled under other options, or where its devices had more memory than this process's have: compiled again
+        // as it would be here.
+        let alike = (asked.replicas, asked.partitions, &asked.inputs, &asked.outputs)
+            == (own.replicas, own.partitions, &own.inputs, &own.outputs);
+        let fits = self.backend.target().memory.is_none_or(|most| compiled.bytes() <= most);
+        if !fits || !alike {
+            let options = Options { devices: devices.clone(), ..asked };
+            let compiled = compile(Program::read(&made.code)?, &options, self.backend.target())?;
+            return self.load(compiled, (made.code, given), devices);
         }
-        let devices = match options {
-            Some(options) if !options.devices.is_empty() => options.devices,
-            _ => made.devices,
-        };
-        let devices = self.devices_for(compiled.program.partitions, &devices)?;
-        self.load(compiled, made.code, devices)
+        fit(&compiled.program, &asked)?;
+        self.load(compiled, (made.code, given), devices)
     }
 
     /// The devices that a program for `count` runs on: those `asked` for, or the first `count`.
@@ -215,17 +269,17 @@ impl Client {
         Ok(devices.to_vec())
     }
 
-    /// `compiled`, made of `code`, ready to run on `devices`.
-    fn load(&self, compiled: Compiled, code: Vec<u8>, devices: Vec<i64>) -> Result<Executable, Error> {
+    /// `compiled`, made of `code` under `options`, ready to run on `devices`.
+    fn load(&self, compiled: Compiled, (code, options): (Vec<u8>, Vec<u8>), devices: Vec<i64>) -> Result<Executable, Error> {
         let compiled = Arc::new(compiled);
         let loaded = self.backend.load(Arc::clone(&compiled), &devices)?;
         let backend = Arc::clone(&self.backend);
-        Ok(Executable { backend, compiled, devices, code, loaded: Mutex::new(Some(loaded)) })
+        Ok(Executable { backend, compiled, devices, code, options, loaded: Mutex::new(Some(loaded)) })
     }
 
-    /// A tensor on `device` with these elements, in row-major order.
-    pub fn buffer(&self, device: i64, shape: Shape, bytes: &[u8]) -> Result<Buffer, Error> {
-        Buffer::holding(&self.backend, device, shape, bytes)
+    /// A tensor in `device`'s memory `space` with these elements, in row-major order.
+    pub fn buffer(&self, device: i64, space: Space, shape: Shape, bytes: &[u8]) -> Result<Buffer, Error> {
+        Buffer::holding(&self.backend, (device, space), shape, bytes)
     }
 }
 
@@ -234,6 +288,8 @@ pub struct Buffer {
     backend: Arc<dyn Backend>,
     shape: Shape,
     device: i64,
+    /// Which of the device's memories it is in.
+    space: Space,
     /// `None` once it was deleted, or a program took it over, neither of which happens while someone reads this.
     memory: RwLock<Option<Arc<dyn Memory>>>,
     ready: Event,
@@ -244,18 +300,24 @@ fn deleted() -> Error {
 }
 
 impl Buffer {
-    fn new(backend: &Arc<dyn Backend>, shape: Shape, device: i64, memory: Arc<dyn Memory>, ready: Event) -> Self {
-        Self { backend: Arc::clone(backend), shape, device, memory: RwLock::new(Some(memory)), ready }
+    fn new(
+        backend: &Arc<dyn Backend>,
+        shape: Shape,
+        (device, space): (i64, Space),
+        memory: Arc<dyn Memory>,
+        ready: Event,
+    ) -> Self {
+        Self { backend: Arc::clone(backend), shape, device, space, memory: RwLock::new(Some(memory)), ready }
     }
 
-    fn holding(backend: &Arc<dyn Backend>, device: i64, shape: Shape, bytes: &[u8]) -> Result<Self, Error> {
+    fn holding(backend: &Arc<dyn Backend>, (device, space): (i64, Space), shape: Shape, bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() != shape.bytes() {
             let (given, wanted) = (bytes.len(), shape.bytes());
             return Err(Error::invalid(format!("{given} bytes are given for a tensor of {wanted}")));
         }
-        let memory = backend.allocate(device, bytes.len())?;
+        let memory = backend.allocate(device, space, bytes.len())?;
         let ready = memory.write(bytes)?;
-        Ok(Self::new(backend, shape, device, memory, ready))
+        Ok(Self::new(backend, shape, (device, space), memory, ready))
     }
 
     /// Whether `client` made it.
@@ -269,6 +331,10 @@ impl Buffer {
 
     pub const fn device(&self) -> i64 {
         self.device
+    }
+
+    pub const fn space(&self) -> Space {
+        self.space
     }
 
     /// Over when it holds its elements, and an error at once if it no longer does.
@@ -296,14 +362,24 @@ impl Buffer {
         memory.as_ref().ok_or_else(deleted)?.read(at, into)
     }
 
-    /// Another tensor with the same elements, on another device of its client.
-    pub fn copy_to(&self, device: i64) -> Result<Self, Error> {
-        if device == self.device {
-            return Err(Error::invalid(format!("the buffer is on device {device} already")));
+    /// Gives `then` its `len` bytes from `at` on, in row-major order, once they are there, without waiting for that here:
+    /// the event returned is over once `then` has had them.
+    pub fn read_then(&self, at: usize, len: usize, then: Then) -> Result<Event, Error> {
+        let all = self.shape.bytes();
+        if at.checked_add(len).is_none_or(|end| end > all) {
+            return Err(Error::invalid(format!("{len} bytes from byte {at} of a buffer of {all}")));
         }
-        let mut bytes = crate::eval::zeroed(self.shape.bytes())?;
-        self.read(0, &mut bytes)?;
-        Self::holding(&self.backend, device, self.shape.clone(), &bytes)
+        let memory = self.memory.read().unwrap_or_else(PoisonError::into_inner);
+        memory.as_ref().ok_or_else(deleted)?.read_then(at, len, &self.ready(), then)
+    }
+
+    /// Another tensor with the same elements, in any memory of its client: another device's, another of its device's,
+    /// or its own, as a copy apart from it (JAX's `device_put(..., may_alias=False)`).
+    pub fn copy_to(&self, device: i64, space: Space) -> Result<Self, Error> {
+        let memory = self.memory.read().unwrap_or_else(PoisonError::into_inner);
+        let memory = memory.as_ref().ok_or_else(deleted)?;
+        let (copy, ready) = self.backend.duplicate(memory, (device, space), &self.ready())?;
+        Ok(Self::new(&self.backend, self.shape.clone(), (device, space), copy, ready))
     }
 }
 
@@ -312,8 +388,9 @@ pub struct Executable {
     backend: Arc<dyn Backend>,
     compiled: Arc<Compiled>,
     devices: Vec<i64>,
-    /// What it was compiled from.
+    /// What it was compiled from, and under which options.
     code: Vec<u8>,
+    options: Vec<u8>,
     /// `None` once it was deleted.
     loaded: Mutex<Option<Arc<dyn Loaded>>>,
 }
@@ -334,7 +411,7 @@ impl Executable {
 
     /// Bytes that [`Client::deserialize`] makes it of again, in another process of this build of the plugin.
     pub fn serialize(&self) -> Result<Vec<u8>, Error> {
-        serial::write(&self.compiled, &self.code, &self.devices, self.backend.target().device.as_ref())
+        serial::write(&self.compiled, (&self.code, &self.options), &self.devices, self.backend.target().device.as_ref())
     }
 
     pub fn delete(&self) {
@@ -354,6 +431,12 @@ impl Executable {
         &self.compiled.results
     }
 
+    /// The memory each argument is to be in, and each result is in.
+    pub fn spaces(&self) -> (Vec<Space>, &[Space]) {
+        let main = self.compiled.program.main();
+        (main.params.iter().map(|param| param.space).collect(), &main.spaces)
+    }
+
     /// Runs it on `args`, those of each device one after the other. An argument whose memory a result takes over is gone
     /// after that, unless its place is in `keep`. Each device's results, and when they are there.
     pub fn execute(&self, args: &[&Buffer], keep: &[i64]) -> Result<Vec<(Vec<Buffer>, Event)>, Error> {
@@ -367,11 +450,16 @@ impl Executable {
         }
         // Which of the program's arguments each is, and for which device.
         let of = |nth: usize| (nth % inputs.len(), self.devices[nth / inputs.len()]);
+        let (taken_in, _) = self.spaces();
         for (nth, arg) in args.iter().enumerate() {
             let (own, device) = of(nth);
             let wanted = &tensors[inputs[own]].shape;
             if !same(&arg.backend, &self.backend) {
                 return Err(Error::invalid(format!("argument {own} is of another client than the program")));
+            }
+            if arg.space != taken_in[own] {
+                let (given, taken) = (arg.space.name(), taken_in[own].name());
+                return Err(Error::invalid(format!("argument {own} is in {given} memory, and the program takes it in {taken}")));
             }
             if arg.shape != *wanted || arg.device != device {
                 let Shape { element, dims } = &arg.shape;
@@ -416,11 +504,9 @@ impl Executable {
         let mut memory: Vec<Arc<dyn Memory>> = (0..args.len()).map(|nth| Arc::clone(&held[&place(nth)])).collect();
         let mut ready: Vec<Event> = args.iter().map(|arg| arg.ready.clone()).collect();
         for nth in kept {
-            let mut bytes = crate::eval::zeroed(memory[nth].len())?;
-            memory[nth].read(0, &mut bytes)?;
-            memory[nth] = self.backend.allocate(of(nth).1, bytes.len())?;
-            ready[nth] = memory[nth].write(&bytes)?;
+            (memory[nth], ready[nth]) = self.backend.duplicate(&memory[nth], (of(nth).1, args[nth].space), &ready[nth])?;
         }
+        let spaces = &self.compiled.program.main().spaces;
         let mut runs = Vec::with_capacity(self.devices.len());
         for (nth, device) in self.devices.iter().enumerate() {
             let own = nth * inputs.len()..(nth + 1) * inputs.len();
@@ -430,8 +516,8 @@ impl Executable {
                 alias.iter().for_each(|result| over[*result] = Some(Arc::clone(memory)));
             }
             let mut outputs = Vec::with_capacity(over.len());
-            for (over, shape) in over.into_iter().zip(shapes) {
-                outputs.push(over.map_or_else(|| self.backend.allocate(*device, shape.bytes()), Ok)?);
+            for ((over, shape), space) in over.into_iter().zip(shapes).zip(spaces) {
+                outputs.push(over.map_or_else(|| self.backend.allocate(*device, *space, shape.bytes()), Ok)?);
             }
             let after = ready[own].iter().filter(|event| event.outcome().is_none_or(|over| over.is_err()));
             runs.push(Run { inputs, outputs, after: after.cloned().collect() });
@@ -442,9 +528,10 @@ impl Executable {
         let ends = loaded.run(runs)?;
         drop((reading, taking));
         let results = outputs.into_iter().zip(ends).zip(&self.devices).map(|((outputs, end), device)| {
-            let results = outputs.into_iter().zip(shapes);
-            let results = results
-                .map(|(memory, shape)| Buffer::new(&self.backend, shape.clone(), *device, memory, end.clone()));
+            let results = outputs.into_iter().zip(shapes).zip(spaces);
+            let results = results.map(|((memory, shape), space)| {
+                Buffer::new(&self.backend, shape.clone(), (*device, *space), memory, end.clone())
+            });
             (results.collect(), end.clone())
         });
         Ok(results.collect())
@@ -499,7 +586,7 @@ mod tests {
     fn floats(client: &Client, dims: &[u64], values: &[f32]) -> Buffer {
         let bytes: Vec<u8> = values.iter().flat_map(|val| val.to_le_bytes()).collect();
         let shape = Shape { element: Element::F32, dims: dims.to_vec() };
-        client.buffer(client.devices()[0], shape, &bytes).expect("a buffer")
+        client.buffer(client.devices()[0], Space::Device, shape, &bytes).expect("a buffer")
     }
 
     fn numbers(buffer: &Buffer) -> Vec<f64> {
@@ -528,7 +615,7 @@ mod tests {
         assert_eq!(run("add_one", &[&floats(&client, &[3], &[1.0, 2.5, -1.0])]), [[2.0, 3.5, 0.0]]);
 
         let x: Vec<f32> = (0..20).map(|i| (i as f32 * 7.0) % 11.0 - 5.0).collect();
-        let start = client.buffer(0, Shape { element: Element::S32, dims: vec![] }, &1i32.to_le_bytes()).expect("one");
+        let start = client.buffer(0, Space::Device, Shape { element: Element::S32, dims: vec![] }, &1i32.to_le_bytes()).expect("one");
         let found = run("shapes", &[&floats(&client, &[4, 5], &x), &start]);
         // Rows 1 and 2, columns 0 to 2, twice, the second time upside down; padded, turned, and every third taken.
         let slice = [[x[5], x[6], x[7]], [x[10], x[11], x[12]]];
@@ -543,7 +630,7 @@ mod tests {
         let updated = |i: usize| if i / 5 < 2 && (1..4).contains(&(i % 5)) { slice[i / 5][i % 5 - 1] } else { x[i] };
         assert_eq!(found[3], (0..20).map(|i| updated(i).into()).collect::<Vec<f64>>());
 
-        let three = client.buffer(0, Shape { element: Element::S32, dims: vec![] }, &3i32.to_le_bytes()).expect("three");
+        let three = client.buffer(0, Space::Device, Shape { element: Element::S32, dims: vec![] }, &3i32.to_le_bytes()).expect("three");
         assert_eq!(run("loop", &[&three]), [[(0..5).fold(3, |c, i| c * 2 + i).into()]]);
         assert_eq!(
             run("consts", &[&floats(&client, &[2, 2], &[1.0; 4])]),
@@ -716,7 +803,7 @@ mod tests {
         let program = client.compile(module.as_bytes(), &[]).expect("a program");
         let (x, y) = (floats(&client, &[2], &[1.0, 2.0]), floats(&client, &[2], &[3.0, 4.0]));
         let run = |flag: u8| -> Vec<Vec<f64>> {
-            let flag = client.buffer(0, Shape { element: Element::Pred, dims: vec![] }, &[flag]).expect("a flag");
+            let flag = client.buffer(0, Space::Device, Shape { element: Element::Pred, dims: vec![] }, &[flag]).expect("a flag");
             self::run(&program, &[&flag, &x, &y], &[]).expect("results").iter().map(numbers).collect()
         };
         assert_eq!(run(1), [[1.0, 2.0], [3.0, 4.0], [-3.0, -4.0]]);
@@ -753,6 +840,24 @@ mod tests {
         assert_eq!(found, [[7.0, 7.0], [-1.0, -2.0], [1.0, 2.0], [-1.0, -2.0]]);
     }
 
+    /// JAX's memory kinds: a program whose argument and result are in the host's pinned memory, which it moves to the
+    /// device's and back as it says, takes a tensor there and gives one there, and either moves to the device's own.
+    #[test]
+    fn a_program_takes_and_gives_tensors_in_the_hosts_pinned_memory() {
+        let client = client();
+        let program = crate::fixtures::read("pinned.generic.mlir");
+        let program = client.compile(&program, &[]).expect("a program");
+        assert_eq!(program.spaces(), (vec![Space::PinnedHost], &[Space::PinnedHost][..]));
+        let bytes: Vec<u8> = [1.0f32, 2.0, 3.0].iter().flat_map(|val| val.to_le_bytes()).collect();
+        let shape = Shape { element: Element::F32, dims: vec![3] };
+        let given = client.buffer(0, Space::PinnedHost, shape, &bytes).expect("a buffer");
+        let (results, end) = program.execute(&[&given], &[]).expect("a run").remove(0);
+        end.wait().expect("results");
+        assert_eq!((results[0].space(), numbers(&results[0])), (Space::PinnedHost, vec![2.0, 4.0, 6.0]));
+        let back = results[0].copy_to(0, Space::Device).expect("a copy");
+        assert_eq!((back.space(), numbers(&back)), (Space::Device, vec![2.0, 4.0, 6.0]));
+    }
+
     #[test]
     fn what_cannot_run_says_why() {
         let client = client();
@@ -766,12 +871,13 @@ mod tests {
         let good = floats(&client, &[3], &[0.0; 3]);
         assert!(program.execute(&[], &[]).is_err());
         assert!(program.execute(&[&floats(&client, &[4], &[0.0; 4])], &[]).is_err());
-        let elsewhere = good.copy_to(client.devices()[1]).expect("a copy");
+        let elsewhere = good.copy_to(client.devices()[1], Space::Device).expect("a copy");
         assert!(program.execute(&[&elsewhere], &[]).is_err());
-        assert!(good.copy_to(good.device()).is_err());
+        let apart = good.copy_to(good.device(), good.space()).expect("a copy in its own memory");
         let other = self::client();
         assert!(program.execute(&[&floats(&other, &[3], &[0.0; 3])], &[]).is_err());
         good.delete();
+        assert_eq!(numbers(&apart), [0.0; 3]);
         assert_eq!(program.execute(&[&good], &[]).err().expect("an error").code, crate::Code::FailedPrecondition);
         program.delete();
         assert!(program.execute(&[&elsewhere], &[]).is_err());

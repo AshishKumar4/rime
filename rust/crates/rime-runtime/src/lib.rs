@@ -51,6 +51,7 @@ mod step;
 mod stream;
 mod tensor;
 mod work;
+mod workspace;
 
 pub use cuda_core;
 pub use rime_graph;
@@ -60,10 +61,10 @@ pub use rime_graph::{Kind as Collective, Reduction};
 
 pub use communicator::Communicator;
 pub use error::RuntimeError;
-pub use gpu::Gpu;
+pub use gpu::{Gpu, PoolHeld, Staging};
 pub use graph::{Graph, StepPlan};
 pub use kernel::{Kernel, Launch, Scalar};
 pub use nccl::CommunicatorId;
-pub use step::{Step, Value};
+pub use step::{Index, Ragged, Step, Value};
 pub use stream::{Marker, Stream};
 pub use tensor::Tensor;

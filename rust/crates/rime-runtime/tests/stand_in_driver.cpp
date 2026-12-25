@@ -10,6 +10,7 @@
 // last one added. Only a collective ever waits for something else: the other ranks. Whatever puts work on a
 // stream, or waits for one, runs what it can of all streams.
 #include <cuda.h>
+#include <sys/mman.h>
 
 #include <algorithm>
 #include <chrono>
@@ -417,6 +418,7 @@ CUresult become(Node* node, CUgraphNodeParams* params) {
 
 // Tells the communicators of a graph, and of its loops, that it is gone.
 void forget(Graph* graph);
+Graph* copied(const Graph* graph);
 
 }  // namespace
 
@@ -504,6 +506,48 @@ CUresult CUDAAPI cuDeviceTotalMem(size_t* bytes, CUdevice) {
     *bytes = size_t{180} << 30;
     return CUDA_SUCCESS;
 }
+// Virtual memory as the host's own: a reservation is addresses no page backs, and a mapping backs some with zeros.
+CUresult CUDAAPI cuMemGetAllocationGranularity(size_t* granularity, const CUmemAllocationProp*,
+                                               CUmemAllocationGranularity_flags) {
+    *granularity = size_t{2} << 20;
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuMemAddressReserve(CUdeviceptr* base, size_t bytes, size_t, CUdeviceptr, unsigned long long) {
+    void* at = mmap(nullptr, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (at == MAP_FAILED) return CUDA_ERROR_OUT_OF_MEMORY;
+    *base = reinterpret_cast<CUdeviceptr>(at);
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuMemAddressFree(CUdeviceptr base, size_t bytes) {
+    return munmap(reinterpret_cast<void*>(base), bytes) == 0 ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
+}
+CUresult CUDAAPI cuMemCreate(CUmemGenericAllocationHandle* handle, size_t bytes, const CUmemAllocationProp*,
+                             unsigned long long) {
+    if (!current) return CUDA_ERROR_INVALID_CONTEXT;
+    *handle = reinterpret_cast<uintptr_t>(new size_t(bytes));
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuMemRelease(CUmemGenericAllocationHandle handle) {
+    delete reinterpret_cast<size_t*>(handle);
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuMemMap(CUdeviceptr at, size_t bytes, size_t, CUmemGenericAllocationHandle, unsigned long long) {
+    void* mapped = mmap(reinterpret_cast<void*>(at), bytes, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS,
+                        -1, 0);
+    return mapped == MAP_FAILED ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuMemUnmap(CUdeviceptr at, size_t bytes) {
+    void* reserved = mmap(reinterpret_cast<void*>(at), bytes, PROT_NONE,
+                          MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    return reserved == MAP_FAILED ? CUDA_ERROR_INVALID_VALUE : CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuMemSetAccess(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t) { return CUDA_SUCCESS; }
+CUresult CUDAAPI cuMemGetInfo(size_t* available, size_t* total) {
+    if (!current) return CUDA_ERROR_INVALID_CONTEXT;
+    // All of it, which a device opened has free.
+    *available = *total = size_t{180} << 30;
+    return CUDA_SUCCESS;
+}
 CUresult CUDAAPI cuCtxGetDevice(CUdevice* device) {
     if (!current) return CUDA_ERROR_INVALID_CONTEXT;
     // Another runtime's context is on the first.
@@ -589,6 +633,8 @@ CUresult CUDAAPI cuMemPoolDestroy(CUmemoryPool pool) {
     return CUDA_SUCCESS;
 }
 CUresult CUDAAPI cuMemPoolSetAttribute(CUmemoryPool, CUmemPool_attribute, void*) { return CUDA_SUCCESS; }
+// What a pool keeps of what was let go of goes back to the host's allocator at once here.
+CUresult CUDAAPI cuMemPoolTrimTo(CUmemoryPool, size_t) { return CUDA_SUCCESS; }
 CUresult CUDAAPI cuMemAllocFromPoolAsync(CUdeviceptr* out, size_t bytes, CUmemoryPool, CUstream stream) {
     Guard guard(lock);
     CUresult allocated = allocate(out, bytes);
@@ -625,6 +671,30 @@ CUresult CUDAAPI cuMemcpyDtoHAsync(void* to, CUdeviceptr from, size_t bytes, CUs
         touch("download", from);
         std::memcpy(to, reinterpret_cast<const void*>(from), bytes);
     });
+}
+CUresult CUDAAPI cuMemcpyDtoDAsync(CUdeviceptr to, CUdeviceptr from, size_t bytes, CUstream stream) {
+    Guard guard(lock);
+    name("copy", from);
+    name("copy", to);
+    return submit(stream, [=] {
+        touch("copy", from);
+        touch("copy", to);
+        std::memcpy(reinterpret_cast<void*>(to), reinterpret_cast<const void*>(from), bytes);
+    });
+}
+// The host's pinned memory is the host's here, at the same address for the device.
+CUresult CUDAAPI cuMemHostAlloc(void** host, size_t bytes, unsigned int) {
+    if (!current) return CUDA_ERROR_INVALID_CONTEXT;
+    *host = std::malloc(bytes == 0 ? 1 : bytes);
+    return *host ? CUDA_SUCCESS : CUDA_ERROR_OUT_OF_MEMORY;
+}
+CUresult CUDAAPI cuMemHostGetDevicePointer(CUdeviceptr* address, void* host, unsigned int) {
+    *address = reinterpret_cast<CUdeviceptr>(host);
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuMemFreeHost(void* host) {
+    std::free(host);
+    return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuModuleLoadData(CUmodule* module, const void* image) {
@@ -755,8 +825,13 @@ CUresult CUDAAPI cuGraphAddNode(CUgraphNode* out, CUgraph graph, const CUgraphNo
         case CU_GRAPH_NODE_TYPE_EMPTY: break;
         case CU_GRAPH_NODE_TYPE_GRAPH: {
             auto* child = of(params->graph.graph);
-            // Cloned, it would be two graphs to destroy. CUDA does not say that it takes an empty one.
-            if (params->graph.ownership != CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE || child->moved || child->nodes.empty())
+            auto ownership = params->graph.ownership;
+            // CUDA does not say that it takes an empty one, or one that is part of another.
+            if ((ownership != CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE && ownership != CU_GRAPH_CHILD_GRAPH_OWNERSHIP_CLONE) ||
+                child->moved || child->nodes.empty())
+                return CUDA_ERROR_INVALID_VALUE;
+            // A copy is a graph of its own, and the one copied is still the caller's to destroy.
+            if (ownership == CU_GRAPH_CHILD_GRAPH_OWNERSHIP_CLONE && !(child = copied(child)))
                 return CUDA_ERROR_INVALID_VALUE;
             child->moved = true;
             node->child = child;

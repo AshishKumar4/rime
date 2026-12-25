@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::Error;
 use crate::exchange::{Exchange, Kind, Peers};
@@ -15,11 +16,24 @@ use crate::program::{Binary, Compare, Composite, Dot, Literal, Node, Op, Program
 /// A tensor's elements in row-major order.
 pub(crate) type Bytes = Rc<Vec<u8>>;
 
-/// `count` zero bytes, if there is memory for them.
+/// A device by itself, which knows nothing that others give it.
+pub(crate) struct Alone(pub(crate) u32);
+
+impl Peers for Alone {
+    fn own(&self) -> u32 {
+        self.0
+    }
+
+    fn gather(&self, _: &[u32], _: Vec<u8>) -> Result<Vec<Arc<Vec<u8>>>, Error> {
+        Err(Error::internal("an exchange is not known before it is made"))
+    }
+}
+
+/// `count` zero bytes of the host's memory, if it has them: none of a device's, so not exhausted as that is.
 pub(crate) fn zeroed(count: usize) -> Result<Vec<u8>, Error> {
     let mut bytes = Vec::new();
     let reserved = bytes.try_reserve_exact(count);
-    reserved.map_err(|_| Error::exhausted(format!("no memory for a tensor of {count} bytes")))?;
+    reserved.map_err(|_| Error::unavailable(format!("the host has no memory for a tensor of {count} bytes")))?;
     bytes.resize(count, 0);
     Ok(bytes)
 }
@@ -188,6 +202,9 @@ fn exchange(
     let group = groups.iter().find(|group| group.contains(&own));
     let group = group.ok_or_else(|| Error::internal("a device exchanges tensors in no group"))?;
     let place = group.iter().position(|device| *device == own).unwrap_or_default();
+    if *kind == Kind::RaggedAllToAll {
+        return Ok(vec![ragged(group, peers, of, ins)?]);
+    }
     let mut results = Vec::with_capacity(to.len());
     for ((of, mine), to) in of.iter().zip(ins).zip(to) {
         let all = peers.gather(group, mine.to_vec())?;
@@ -222,13 +239,50 @@ fn exchange(
                 let from = from.and_then(|from| group.iter().position(|device| device == from));
                 from.map_or_else(|| zeroed(to.bytes()), |from| Ok(all[from].to_vec()))?
             }
+            Kind::RaggedAllToAll => unreachable!("a ragged all-to-all has one result, returned above"),
         });
     }
     Ok(results)
 }
 
+/// What this device of `group` gets of a ragged all-to-all ([`Kind::RaggedAllToAll`]) of operands of the shapes `of`,
+/// its own `ins`: its output, where the updates of the devices of the group that are for it land. An update that would
+/// reach past the rows it is of or the output, or that has a negative number, moves nothing.
+pub(crate) fn ragged(group: &[u32], peers: &dyn Peers, of: &[&Shape], ins: &[&[u8]]) -> Result<Vec<u8>, Error> {
+    let ([operand, output, offsets @ ..], [_, mine, ..]) = (of, ins) else {
+        return Err(Error::internal("a ragged all-to-all of other operands"));
+    };
+    let row = operand.dims[1..].iter().product::<u64>() as usize * operand.element.bytes();
+    let rows = |shape: &Shape| i128::from(shape.dims[0]);
+    // What each device of the group gives: its rows, and where each of its updates starts in them, their rows, and where
+    // each lands.
+    let given = [0, 2, 3, 4].map(|nth| peers.gather(group, ins[nth].to_vec()));
+    let [sent, starts, sizes, lands] = given;
+    let (sent, starts, sizes, lands) = (sent?, starts?, sizes?, lands?);
+    let own = group.iter().position(|device| *device == peers.own()).unwrap_or_default();
+    let each = offsets[0].dims[0] as usize / group.len();
+    let integer = |shape: &Shape, bytes: &[u8], nth: usize| {
+        let size = shape.element.bytes();
+        Number::read(shape.element, &bytes[nth * size..][..size]).integer(shape.element)
+    };
+    let mut result = mine.to_vec();
+    for from in 0..group.len() {
+        for update in own * each..(own + 1) * each {
+            let start = integer(offsets[0], &starts[from], update);
+            let size = integer(offsets[1], &sizes[from], update);
+            let land = integer(offsets[2], &lands[from], update);
+            if start < 0 || size <= 0 || land < 0 || start + size > rows(operand) || land + size > rows(output) {
+                continue;
+            }
+            let (start, size, land) = (start as usize * row, size as usize * row, land as usize * row);
+            result[land..land + size].copy_from_slice(&sent[from][start..start + size]);
+        }
+    }
+    Ok(result)
+}
+
 /// Computes an operation that has no bodies of its own but, perhaps, one to combine elements by.
-fn compute(
+pub(crate) fn compute(
     program: &Program,
     op: &Op,
     of: &[&Shape],
