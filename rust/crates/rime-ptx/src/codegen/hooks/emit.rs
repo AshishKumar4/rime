@@ -161,14 +161,14 @@ pub fn held_over(program: &Program, run: Run) -> Vec<bool> {
     for node in program.nodes() {
         let own = match *node {
             Node::Lane(_) => false,
-            Node::Side(side) => {
+            Node::Side(side) | Node::Entry(side, _) => {
                 let index = program.sides()[usize::from(side)].index;
                 let along = if run.along == Coordinate::Col { index.col } else { index.row };
                 match along {
-                    Axis::Broadcast | Axis::Slot { .. } => true,
+                    Axis::Broadcast | Axis::Slot { .. } | Axis::Slots(_) => true,
                     Axis::Block(span) | Axis::Member { span, .. } => run.length > 0 && span.is_multiple_of(run.length),
                     Axis::Periodic(period) => period == 1,
-                    Axis::Part { .. } => false,
+                    Axis::Part { .. } | Axis::Parts(_) => false,
                 }
             }
             Node::Coordinate(coordinate) | Node::Index(coordinate) => coordinate != run.along,
@@ -217,7 +217,8 @@ pub fn emit_where(
                     Kind::F32 | Kind::Pred => format!("mov.f32 {dst}, {source};"),
                 });
             }
-            Node::Side(side) => emit_side(body, program, site, side, &dst),
+            Node::Side(side) => emit_side(body, program, site, (side, 0), &dst),
+            Node::Entry(side, at) => emit_side(body, program, site, (side, at), &dst),
             Node::Coordinate(coordinate) => {
                 let source = match coordinate {
                     Coordinate::Row => site.row,
@@ -327,8 +328,9 @@ fn emit_run(body: &mut Vec<String>, coordinate: &str, extent: &str, span: u16) {
 }
 
 /// `dst`, the side operand's value of the element: its place over the axes it spans, outermost first
-/// (`[group, row / span, col / span]`, a member's run then its place in the run), then its load as its type.
-fn emit_side(body: &mut Vec<String>, program: &Program, site: &Site<'_>, side: u8, dst: &str) {
+/// (`[group, row / span, col / span]`, a member's run then its place in the run; a whole axis's at the read's
+/// `entry`, `Axis::at_entry`), then its load as its type.
+fn emit_side(body: &mut Vec<String>, program: &Program, site: &Site<'_>, (side, entry): (u8, u16), dst: &str) {
     let laid = program.sides()[usize::from(side)];
     // Its place, laid row-major, in 64 bits: a side spans any extent. Each dimension's extent and the element's
     // place along it are `{INDEX}1` and `{INDEX}2`.
@@ -341,11 +343,12 @@ fn emit_side(body: &mut Vec<String>, program: &Program, site: &Site<'_>, side: u
         body.push(format!("mad.lo.u64 {at}, {at}, {ADDRESS}1, {ADDRESS}2;"));
     };
     for (axis, coordinate, extent) in [
-        (laid.index.row, site.row, site.rows),
-        (laid.index.col, site.col, site.cols),
+        (laid.index.row.at_entry(entry), site.row, site.rows),
+        (laid.index.col.at_entry(entry), site.col, site.cols),
     ] {
         match axis {
-            Axis::Broadcast => continue,
+            // A whole axis is read at its entry (`at_entry`), never itself.
+            Axis::Broadcast | Axis::Slots(_) | Axis::Parts(_) => continue,
             Axis::Block(span) | Axis::Member { span, .. } => {
                 emit_run(body, coordinate, extent, span);
                 inner(body);
