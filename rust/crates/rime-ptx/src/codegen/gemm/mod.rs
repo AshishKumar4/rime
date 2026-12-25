@@ -119,6 +119,7 @@ impl GemmScaleMode {
             "mxfp8" | "block_scaled_mxfp8" => Ok(Self::BlockScaledMxFp8),
             "nvfp4" | "block_scaled_nvfp4" => Ok(Self::BlockScaledNvFp4),
             "mxfp8_w" | "weight_only_mxfp8" => Ok(Self::WeightOnlyMxFp8),
+            "nvfp4_w" | "weight_only_nvfp4" => Ok(Self::WeightOnlyNvFp4),
             other => Err(format!("unknown GemmScaleMode {other:?}")),
         }
     }
@@ -11075,6 +11076,127 @@ mod tests {
                     assert!(
                         (got[row * n_plain + col] - want).abs() <= 1e-2,
                         "mxfp8_w {target_sm:?} mismatch at ({row},{col}): got {} want {want}",
+                        got[row * n_plain + col]
+                    );
+                }
+            }
+        }
+    }
+
+    /// Weight-only NVFP4 MoE rows (`nvfp4_w`): BF16 activations a table gathers by K-major E2M1 codes, each 16 depths
+    /// scaled by an E4M3 code, as each group's 16-row tiles take them, on a B300 and an A100: each output the reference
+    /// product of the gathered rows by the weights made in BF16, unrouted rows zero.
+    #[test]
+    fn weight_only_nvfp4_grouped_gmm_matches_its_reference_behavioral_ptx_eval() {
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, e4m3fn_to_f32, f32_to_bf16, run_ptx_grid, s32_bytes,
+        };
+        let m_src = 20usize;
+        let m_out = 28usize;
+        let g = 3usize;
+        let n_plain = 64usize;
+        let kk = 64usize;
+        let offsets = vec![0i32, 9, 9, 25];
+        let gather: Vec<i32> = (0..m_out).map(|r| ((r * 7 + 3) % m_src) as i32).collect();
+        let a: Vec<f32> = (0..m_src * kk)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 11 + 5) % 19) as f32 - 9.0) * 0.125)))
+            .collect();
+        let e2m1_nibbles: Vec<u8> = (0..g * n_plain * kk).map(|i| ((i * 5 + 3) % 16) as u8).collect();
+        let w_codes: Vec<u8> = e2m1_nibbles
+            .chunks_exact(2)
+            .map(|pair| (pair[0] & 0x0F) | ((pair[1] & 0x0F) << 4))
+            .collect();
+        let w_scales: Vec<u8> = (0..g * n_plain * (kk / 16))
+            .map(|i| [0x38u8, 0x3Cu8, 0x40u8, 0x34u8, 0x00u8][i % 5])
+            .collect();
+
+        for target_sm in [TargetSm::Sm103a, TargetSm::Sm80] {
+            let mut facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+            facts.multiprocessors = 2;
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::F32,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::WeightOnlyNvFp4,
+                gather_mode: GemmGatherMode::GatheredRows,
+                m: m_out as u32,
+                n: n_plain as u32,
+                k: kk as u32,
+                groups: g as u32,
+                persistent: true,
+                uses_pdl: false,
+                ..base_stage4_req()
+            };
+            let plan = derive_gemm_plan(req, facts).unwrap();
+            assert_eq!(plan.tile_m, 16);
+            assert_eq!(plan.tile_n, 64);
+            assert_eq!(plan.tile_k, 64);
+            let k = emit_grouped_gmm_ptx_with_facts(
+                GroupedGemmSpec {
+                    target_sm,
+                    req,
+                    b_kn: false,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                facts,
+            )
+            .unwrap();
+            assert!(k.symbol.contains("nvfp4_w_16x64x64"), "{}", k.symbol);
+            let res = run_ptx_grid(
+                &k.ptx_text,
+                [plan.active_ctas, 1],
+                k.threads_per_block,
+                k.smem_bytes,
+                &[
+                    ("p_a", ParamVal::Buf(0)),
+                    ("p_w", ParamVal::Buf(1)),
+                    ("p_offsets", ParamVal::Buf(2)),
+                    ("p_sfb", ParamVal::Buf(3)),
+                    ("p_gather", ParamVal::Buf(4)),
+                    ("p_out", ParamVal::Buf(5)),
+                    ("p_groups", ParamVal::U32(g as u32)),
+                    ("p_n", ParamVal::U32(n_plain as u32)),
+                    ("p_k", ParamVal::U32(kk as u32)),
+                    ("p_m_src", ParamVal::U32(m_src as u32)),
+                    ("p_m_out", ParamVal::U32(m_out as u32)),
+                ],
+                vec![
+                    bf16_bytes(&a),
+                    w_codes.clone(),
+                    s32_bytes(&offsets),
+                    w_scales.clone(),
+                    s32_bytes(&gather),
+                    vec![0xAAu8; m_out * n_plain * 4],
+                ],
+            );
+            let got: Vec<f32> = res.buffers[5]
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .collect();
+            for row in 0..m_out {
+                let grp = (0..g).find(|&eg| (row as i32) >= offsets[eg] && (row as i32) < offsets[eg + 1]);
+                for col in [0usize, 7, 15, 31, 48, 63] {
+                    let want = match grp {
+                        None => 0.0f32,
+                        Some(eg) => {
+                            let sr = gather[row] as usize;
+                            let mut acc = 0.0f32;
+                            for p in 0..kk {
+                                let wv = e2m1(e2m1_nibbles[(eg * n_plain + col) * kk + p])
+                                    * e4m3fn_to_f32(w_scales[(eg * n_plain + col) * (kk / 16) + p / 16]);
+                                let wq = bf16_to_f32(f32_to_bf16(wv));
+                                acc += a[sr * kk + p] * wq;
+                            }
+                            acc
+                        }
+                    };
+                    assert!(
+                        (got[row * n_plain + col] - want).abs() <= 1e-3,
+                        "nvfp4_w {target_sm:?} mismatch at ({row},{col}): got {} want {want}",
                         got[row * n_plain + col]
                     );
                 }

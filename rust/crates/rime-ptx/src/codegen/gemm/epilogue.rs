@@ -611,6 +611,7 @@ pub fn derive_gemm_plan_for_layout(
                 super::plan::GemmScaleMode::BlockScaledMxFp8
                     | super::plan::GemmScaleMode::BlockScaledNvFp4
                     | super::plan::GemmScaleMode::WeightOnlyMxFp8
+                    | super::plan::GemmScaleMode::WeightOnlyNvFp4
             ))
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily);

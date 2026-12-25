@@ -375,7 +375,12 @@ fn build_stage4_gemm_abi_and_params(
             }
         }
         (None, GemmScaleMode::StepScales1x128) => DimConstraint::LogicalMultipleOf(128),
-        (None, GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::WeightOnlyMxFp8) => {
+        (
+            None,
+            GemmScaleMode::BlockScaledMxFp8
+                | GemmScaleMode::WeightOnlyMxFp8
+                | GemmScaleMode::WeightOnlyNvFp4,
+        ) => {
             DimConstraint::LogicalMultipleOf(32)
         }
         (None, GemmScaleMode::BlockScaledNvFp4) => DimConstraint::LogicalMultipleOf(64),
@@ -422,7 +427,7 @@ fn build_stage4_gemm_abi_and_params(
 
     // Optional input scale tensors (`StepScales1x128`, `BlockScaledMxFp8`, `BlockScaledNvFp4`).
     match req.scale_mode {
-        GemmScaleMode::None | GemmScaleMode::WeightOnlyMxFp8 => {}
+        GemmScaleMode::None | GemmScaleMode::WeightOnlyMxFp8 | GemmScaleMode::WeightOnlyNvFp4 => {}
         GemmScaleMode::StepScales1x128 => {
             let k_blocks = DimConstraint::LogicalDivArgDim { arg: 0, dim: 1, div: 128 };
             // B's a scale each column, or each 128 (`input_tiled_scales`, `step_scale_row`).

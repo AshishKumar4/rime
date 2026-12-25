@@ -144,7 +144,7 @@ pub(crate) fn emit_ue8m0_byte_to_f32(body: &mut Vec<String>, byte_u32: &str, dst
 
 /// Decodes one 4-bit E2M1 nibble in `nib_u32` (`0..=15`) into exact FP32 `dst_f32` without
 /// branches or lookup tables (`{±0, ±0.5, ±1, ±1.5, ±2, ±3, ±4, ±6}`).
-fn emit_e2m1_nib_to_f32(body: &mut Vec<String>, nib_u32: &str, dst_f32: &str) {
+pub(crate) fn emit_e2m1_nib_to_f32(body: &mut Vec<String>, nib_u32: &str, dst_f32: &str) {
     body.push(format!("and.b32 %r_nmag, {nib_u32}, 7;"));
     body.push(format!("and.b32 %r_nsgn, {nib_u32}, 8;"));
     body.push("shl.b32 %r_nsgn, %r_nsgn, 28;".into());
@@ -344,7 +344,8 @@ pub fn plan_splitk_gemv_hooked(
     };
     let is_mxfp8_w =
         matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::WeightOnlyMxFp8);
-    let is_nvfp4_w = matches!(req.scale_mode, GemmScaleMode::BlockScaledNvFp4);
+    let is_nvfp4_w =
+        matches!(req.scale_mode, GemmScaleMode::BlockScaledNvFp4 | GemmScaleMode::WeightOnlyNvFp4);
     let is_quant_w = is_mxfp8_w || is_nvfp4_w;
     let use_hw_e4m3_cvt = gemv_uses_hw_e4m3_cvt(req.scale_mode, facts);
     let isa_plan = legalize_gemm_aux_request(
@@ -628,7 +629,8 @@ pub fn emit_splitk_gemv_ptx_hooked(
     let vec_step_k = k_lanes * vec_elems; // 128 unpaired BF16, 64 paired BF16
     let is_mxfp8_w =
         matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::WeightOnlyMxFp8);
-    let is_nvfp4_w = matches!(req.scale_mode, GemmScaleMode::BlockScaledNvFp4);
+    let is_nvfp4_w =
+        matches!(req.scale_mode, GemmScaleMode::BlockScaledNvFp4 | GemmScaleMode::WeightOnlyNvFp4);
     let is_quant_w = is_mxfp8_w || is_nvfp4_w;
     let use_hw_e4m3_cvt = gemv_uses_hw_e4m3_cvt(req.scale_mode, facts);
 

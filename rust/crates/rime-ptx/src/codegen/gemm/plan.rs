@@ -170,6 +170,9 @@ pub enum GemmScaleMode {
     /// Weight-only OCP MXFP8 (`Bf16`/`F16` activations × K-major `[G, N, K]` E4M3 codes +
     /// untiled `[G, N, K/32]` E8M0 scales) for skinny `BLOCK_M=16` valid-route MoE decode.
     WeightOnlyMxFp8,
+    /// Weight-only OCP NVFP4 (`Bf16`/`F16` activations × K-major `[G, N, K/2]` packed E2M1 codes +
+    /// untiled `[G, N, K/16]` E4M3FN scales) for skinny `BLOCK_M=16` valid-route MoE decode.
+    WeightOnlyNvFp4,
 }
 
 impl GemmScaleMode {
@@ -184,7 +187,7 @@ impl GemmScaleMode {
     }
 
     pub const fn is_weight_only(self) -> bool {
-        matches!(self, Self::WeightOnlyMxFp8)
+        matches!(self, Self::WeightOnlyMxFp8 | Self::WeightOnlyNvFp4)
     }
 
     pub const fn tag(self) -> &'static str {
@@ -194,6 +197,7 @@ impl GemmScaleMode {
             Self::BlockScaledMxFp8 => "mxfp8",
             Self::BlockScaledNvFp4 => "nvfp4",
             Self::WeightOnlyMxFp8 => "mxfp8_w",
+            Self::WeightOnlyNvFp4 => "nvfp4_w",
         }
     }
 }
@@ -736,7 +740,7 @@ fn check_gemm_scale_mode(
                 }
                 Ok(())
             }
-            GemmScaleMode::BlockScaledNvFp4 => {
+            GemmScaleMode::BlockScaledNvFp4 | GemmScaleMode::WeightOnlyNvFp4 => {
                 if !req.k.is_multiple_of(16) {
                     return Err(GemmPlanError::BlockScaledRequiresMatchingDTypeAndTarget);
                 }
@@ -798,7 +802,7 @@ fn check_gemm_scale_mode(
             }
             Ok(())
         }
-        GemmScaleMode::WeightOnlyMxFp8 => {
+        GemmScaleMode::WeightOnlyMxFp8 | GemmScaleMode::WeightOnlyNvFp4 => {
             if !matches!(req.kind, GemmKernelKind::GroupedGmm) {
                 return Err(GemmPlanError::TileUnsupportedOnFamily);
             }
@@ -879,16 +883,6 @@ pub fn tgmm_operand_lies(req: GemmPlanRequest, family: NvidiaIsaFamily, gathered
         return false;
     }
     tgmm_mn_rows(req) && gemm_n_minor_swizzle(family, req.dtype, columns, SwizzleMode::B128).is_some()
-}
-
-/// Whether a kernel gradient's rows load by TMA as they lie (`grouped::TgmmLoads::MnMajor`, on a family whose
-/// descriptors read them MN-major): no table gathers them and both operands' rows (`N` and `K` columns) lie whole
-/// 16-byte pieces apart.
-pub fn tgmm_rows_lie(req: GemmPlanRequest) -> bool {
-    matches!(req.kind, GemmKernelKind::GroupedTgmm)
-        && matches!(req.gather_mode, GemmGatherMode::None)
-        && gemm_row_stride_tma_aligned(req.dtype, req.n)
-        && gemm_row_stride_tma_aligned(req.dtype, req.k)
 }
 
 /// Minimum `tile_n` needed so each output block-quantization segment is a whole multiple of its
@@ -1042,24 +1036,29 @@ pub fn gemm_tma_swizzle_legal(
     }
 }
 
+/// Whether `family`'s tensor cores read `dtype` from a stage MN-major (N-minor for B): `wgmma` only BF16 and F16, and
+/// `tcgen05` nothing of 4 bits, and TF32 only swizzled in pieces of 32 bytes (PTX ISA 9.7.18.10.1), while all stages have
+/// pieces of 16.
+pub const fn mn_major_reads_dtype(family: NvidiaIsaFamily, dtype: MmaDType) -> bool {
+    match family {
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+            matches!(dtype, MmaDType::Bf16 | MmaDType::F16 | MmaDType::F8E4M3 | MmaDType::F8E5M2)
+        }
+        NvidiaIsaFamily::HopperWgmmaTma => matches!(dtype, MmaDType::Bf16 | MmaDType::F16),
+        NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => false,
+    }
+}
+
 /// How B lies in a stage where the tensor cores read it N-minor, `box_n` columns wide, beside an A of `swizzle`.
-/// `None` where they cannot, and it has to lie K-minor: `wgmma` reads only BF16 and F16 so, and `tcgen05` nothing of 4
-/// bits, and TF32 only swizzled in pieces of 32 bytes (PTX ISA 9.7.18.10.1), while all stages have pieces of 16. Neither
-/// reads rows that are not whole pieces of 16 bytes.
+/// `None` where they cannot, and it has to lie K-minor (`mn_major_reads_dtype`); neither reads rows that are not whole
+/// pieces of 16 bytes.
 pub fn gemm_n_minor_swizzle(
     family: NvidiaIsaFamily,
     dtype: MmaDType,
     box_n: u32,
     swizzle: SwizzleMode,
 ) -> Option<SwizzleMode> {
-    let reads = match family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            matches!(dtype, MmaDType::Bf16 | MmaDType::F16 | MmaDType::F8E4M3 | MmaDType::F8E5M2)
-        }
-        NvidiaIsaFamily::HopperWgmmaTma => matches!(dtype, MmaDType::Bf16 | MmaDType::F16),
-        NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => false,
-    };
-    if !reads || !gemm_row_stride_tma_aligned(dtype, box_n) {
+    if !mn_major_reads_dtype(family, dtype) || !gemm_row_stride_tma_aligned(dtype, box_n) {
         return None;
     }
     Some(min_swizzle_mode(swizzle, derive_gemm_swizzle(family, dtype, box_n)))
@@ -1395,9 +1394,12 @@ fn blackwell_select_raw_tile(
         req.n
     };
     let grp_plain = is_grouped_unscaled_plain(req, min_1cta_tn);
-    // A kernel gradient whose rows TMA loads as they lie multiplies one CTA's tiles of 128 by up to 256 columns: a
-    // B300 ran them at 3.2 to 3.5 times a pair's 256 by 128 (row 20063).
-    let rows_lie = matches!(req.scale_mode, GemmScaleMode::None) && tgmm_rows_lie(req);
+    // A kernel gradient whose unscaled rows lie MN-major in its stages (`tgmm_mn_rows`, of a type the tensor cores read
+    // so), by TMA or copied, whatever table gathers them, multiplies one CTA's tiles of 128 by up to 256 columns, which
+    // outrun a pair's 256 by 128.
+    let rows_lie = matches!(req.scale_mode, GemmScaleMode::None)
+        && tgmm_mn_rows(req)
+        && mn_major_reads_dtype(facts.family, req.dtype);
     let eff_tn = if req.requested_tile_n > 0 {
         req.requested_tile_n
     } else if is_dense_2cta_256n(req, facts, eff_m, eff_n, min_1cta_tn) || (rows_lie && eff_n >= 256) {
@@ -2026,7 +2028,7 @@ fn derive_plan_splits_and_ctas(
 pub const fn copies_beside(req: GemmPlanRequest, exec_family: NvidiaIsaFamily) -> bool {
     matches!(exec_family, NvidiaIsaFamily::AmpereAdaMmaSync)
         && matches!(req.kind, GemmKernelKind::GroupedGmm)
-        && !matches!(req.scale_mode, GemmScaleMode::WeightOnlyMxFp8)
+        && !req.scale_mode.is_weight_only()
 }
 
 /// Whether a Blackwell `tcgen05` kernel uses the 256-thread 3-role warp-specialized
@@ -2773,9 +2775,10 @@ fn plan_weight_only_mxfp8_gmm(
     if threads_per_block > facts.max_threads_per_block {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
+    let is_nvfp4 = matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4);
     let a_bytes = tile_m * tile_k * 2;
-    let w_codes_bytes = tile_n * tile_k;
-    let w_scales_bytes = tile_n * (tile_k / 32);
+    let w_codes_bytes = if is_nvfp4 { tile_n * (tile_k / 2) } else { tile_n * tile_k };
+    let w_scales_bytes = tile_n * (tile_k / if is_nvfp4 { 16 } else { 32 });
     let raw_stage = a_bytes + w_codes_bytes + w_scales_bytes;
     let stage_stride_bytes = match checked_align_up(raw_stage, 1024) {
         Some(v) => v,
