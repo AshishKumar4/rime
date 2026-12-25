@@ -534,7 +534,7 @@ mod tests {
             results: vec![
                 tokens.clone(),
                 tokens,
-                tensor(Dtype::F32, &[rows, 1, states, channels]),
+                tensor(Dtype::F32, &[rows, 1, channels, states]),
                 laid.clone(),
                 laid,
                 shares.clone(),
