@@ -2354,3 +2354,79 @@ fn tiled_request(req: AttentionPlanRequest) -> Result<AttentionPlanRequest, Atte
         _ => Err(AttentionPlanError::InvalidDimensions),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rime_facts::TargetSm;
+
+    /// A prefill ring is as deep as its part's latencies take (`prefill_ring_stages`, `Pipeline.stages_least`) where
+    /// that fits beside its tile, no deeper, and where it does not, one stage more leaves no room for the tile: forward
+    /// and backward, heads 64 to 256, on every part nvgpu-lean times. A part it does not time keeps the
+    /// stages its emission overlaps.
+    #[test]
+    fn a_prefill_ring_hides_its_loads_where_they_fit() {
+        let mut deepened = 0;
+        for sm in [TargetSm::Sm80, TargetSm::Sm86, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a, TargetSm::Sm120a] {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            assert_eq!(facts.ring.is_none(), sm == TargetSm::Sm86, "{sm:?}: nvgpu-lean times every part but the A10");
+            for (kind, dtype, head) in [
+                (AttentionScheduleKind::PrefillForward, MmaDType::Bf16, 64),
+                (AttentionScheduleKind::PrefillForward, MmaDType::Bf16, 128),
+                (AttentionScheduleKind::PrefillForward, MmaDType::Bf16, 256),
+                (AttentionScheduleKind::PrefillBackward, MmaDType::Bf16, 64),
+                (AttentionScheduleKind::PrefillBackward, MmaDType::Bf16, 128),
+            ] {
+                let is_bwd = matches!(kind, AttentionScheduleKind::PrefillBackward);
+                let req = AttentionPlanRequest {
+                    kind,
+                    dtype,
+                    batch: 2,
+                    seq_q: 4096,
+                    seq_kv: 4096,
+                    num_q_heads: 16,
+                    num_kv_heads: 16,
+                    head_dim: head,
+                    value_dim: head,
+                    page_size: 0,
+                    mask: AttentionMask::Causal,
+                    softcap: false,
+                    has_sinks: false,
+                    has_doc_ids: false,
+                    accurate: false,
+                    uses_pdl: false,
+                    keeps_probabilities: false,
+                    staged_key_bytes: 0,
+                    values_in_key: false,
+                    makes: GRADIENTS_MADE,
+                    requested_block_q: 0,
+                    requested_block_kv: 0,
+                    requested_stages: 0,
+                    requested_splits: 0,
+                };
+                let plan = derive_attention_plan(req, facts).unwrap_or_else(|e| panic!("{sm:?} {kind:?} {dtype:?} {head}: {e:?}"));
+                let floor = overlapped_stages(facts.family, is_bwd);
+                let want = prefill_ring_stages(req, facts, is_bwd, plan.block_q, plan.block_kv, plan.stages);
+                let at = format!("{sm:?} {kind:?} {dtype:?} {head}: {} stages of {}x{}", plan.stages, plan.block_q, plan.block_kv);
+                if facts.ring.is_none() {
+                    assert_eq!(want, 0, "{at}");
+                    assert!(plan.stages <= floor, "{at}: an untimed part's ring is its emission's");
+                    continue;
+                }
+                assert!(want > 0, "{at}: a timed part's ring takes stages");
+                assert!(u64::from(plan.stages) <= want.max(u64::from(floor)), "{at}: no deeper than its latencies take ({want})");
+                if u64::from(plan.stages) < want {
+                    let deeper = try_prefill_candidate(
+                        facts, is_bwd, dtype, req.mask, plan.block_q, plan.block_kv, head, head, plan.stages + 1,
+                        false, 0, false, GRADIENTS_MADE,
+                    );
+                    assert!(deeper.is_err(), "{at}: short of the {want} its latencies take, though one more fits");
+                }
+                if plan.stages > floor {
+                    deepened += 1;
+                }
+            }
+        }
+        assert!(deepened > 0, "some part's latencies take a ring deeper than its emission's");
+    }
+}
