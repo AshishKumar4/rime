@@ -1575,6 +1575,69 @@ fn long_reductions_and_products_are_folded_in_pieces() {
     assert_eq!(found[0][2].len(), 4);
 }
 
+/// A long fold of a few rows, as a sampler's over a vocabulary, is folded first in a piece for each warp the device holds,
+/// so that all of its threads read at once: pieces of a thousand turns a thread had most of the device wait.
+#[test]
+fn a_long_fold_of_few_rows_is_shared_by_all_the_threads_of_the_device() {
+    let mut maker = Maker::new(2);
+    let x = maker.param(Element::F32, &[4, 40000]);
+    let sums = maker.reduce(0, x, &[1], Binary::Add, 0);
+    let program = maker.returns(&[sums]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    let first = compiled.steps.iter().find(launched).expect("a launch");
+    let pieces: usize = first.writes.iter().map(|tensor| compiled.tensors[*tensor].shape.count()).sum();
+    let warps = B200.sm_count as usize * 2048 / 32;
+    assert!(pieces >= warps, "{pieces} pieces, for {warps} warps");
+    near(&found, &want, &compiled);
+}
+
+/// A norm of each head that the queries' heads and the keys' each scale by is folded in each of the two loops that ask
+/// for its elements of their own: the norms and the heads scaled by them are one launch.
+#[test]
+fn a_norm_of_each_head_is_folded_in_each_loop_that_asks_for_its_heads() {
+    let mut maker = Maker::new(5);
+    let x = maker.param(Element::F32, &[16, 40, 128]);
+    let squares = maker.op(0, Op::Binary(Binary::Multiply), &[x, x], (Element::F32, &[16, 40, 128]));
+    let sums = maker.reduce(0, squares, &[2], Binary::Add, 0);
+    let one = maker.splat(0, Element::F32, &[16, 40], 1);
+    let norms = maker.op(0, Op::Binary(Binary::Add), &[sums, one], (Element::F32, &[16, 40]));
+    let norms = maker.op(0, Op::Unary(Unary::Rsqrt), &[norms], (Element::F32, &[16, 40]));
+    let heads = |maker: &mut Maker, first: u64, count: u64| {
+        let slice = |maker: &mut Maker, of: Value, dims: &[u64]| {
+            let start = [0, first, 0][..dims.len()].to_vec();
+            maker.op(0, Op::Slice { start, stride: vec![1; dims.len()] }, &[of], (Element::F32, dims))
+        };
+        let x = slice(maker, x, &[16, count, 128]);
+        let norms = slice(maker, norms, &[16, count]);
+        let norms = maker.op(0, Op::Broadcast { dims: vec![0, 1] }, &[norms], (Element::F32, &[16, count, 128]));
+        maker.op(0, Op::Binary(Binary::Multiply), &[x, norms], (Element::F32, &[16, count, 128]))
+    };
+    let (queries, keys) = (heads(&mut maker, 0, 32), heads(&mut maker, 32, 8));
+    let program = maker.returns(&[queries, keys]);
+    let (compiled, found, want) = both_on(&program, &mut maker.random, DeviceTarget { sm_count: 148, ..B200 });
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 1);
+    near(&found, &want, &compiled);
+}
+
+/// Small loops that each need all of the one before them, as a sum, what is left of each element less it, and the sum of
+/// those, are phases of one launch.
+#[test]
+fn a_chain_of_small_loops_is_one_launch() {
+    let mut maker = Maker::new(7);
+    let x = maker.param(Element::S32, &[16]);
+    let sum = maker.reduce(0, x, &[0], Binary::Add, 0);
+    let wide = maker.op(0, Op::Broadcast { dims: Vec::new() }, &[sum], (Element::S32, &[16]));
+    let left = maker.op(0, Op::Binary(Binary::Subtract), &[x, wide], (Element::S32, &[16]));
+    let again = maker.reduce(0, left, &[0], Binary::Maximum, i64::from(i32::MIN));
+    let program = maker.returns(&[left, again]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 1);
+    assert!(found == want);
+}
+
 /// A product whose kernel's blocks leave most of a device's processors idle, as a router's of a few rows into a few
 /// experts, is folded in loops over the device, which read it again from L2; one of many tiles is the kernel's, and so
 /// is the router's on a device of one processor.
@@ -1600,6 +1663,22 @@ fn a_product_of_a_few_blocks_is_folded_in_loops() {
     assert!(!launched(512, 256, 64, 1).contains("loops"));
 }
 
+/// A small loops that updates in place what the program is given, at a place that the loops before it found, is a phase
+/// after them, as an expert router's places of its rows are written where their counts say: the update is of a copy.
+#[test]
+fn a_chain_of_small_loops_that_updates_in_place_is_one_launch() {
+    let mut maker = Maker::new(7);
+    let (x, into) = (maker.param(Element::S32, &[16]), maker.param(Element::S32, &[16]));
+    let sum = maker.reduce(0, x, &[0], Binary::Add, 0);
+    let row = maker.op(0, Op::Reshape, &[sum], (Element::S32, &[1]));
+    let updated = maker.op(0, Op::DynamicUpdateSlice, &[into, row, sum], (Element::S32, &[16]));
+    let program = maker.returns(&[sum, updated]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 1);
+    assert!(found == want);
+}
+
 /// A fold whose one asker takes each of its elements once is folded in the asker's own steps, so that it and what is
 /// made of it are one launch.
 #[test]
@@ -1610,6 +1689,53 @@ fn what_is_made_of_a_fold_is_made_where_it_is_folded() {
     let tanh = maker.op(0, Op::Unary(Unary::Tanh), &[sums], (Element::F32, &[16]));
     let wide = maker.op(0, Op::Broadcast { dims: vec![0] }, &[tanh], (Element::F32, &[16, 300]));
     let y = maker.op(0, Op::Binary(Binary::Multiply), &[x, wide], (Element::F32, &[16, 300]));
+    let program = maker.returns(&[y]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 2);
+    near(&found, &want, &compiled);
+}
+
+/// A row's norm, which each of its elements is divided by, is folded in the loop that divides them, and that loop's
+/// threads go over the row again after it: the norm and the row it is of are one launch.
+#[test]
+fn a_rows_norm_and_what_is_divided_by_it_are_one_launch() {
+    let mut maker = Maker::new(5);
+    let (x, scale) = (maker.param(Element::F32, &[16, 300]), maker.param(Element::F32, &[300]));
+    let of = (Element::F32, &[16, 300][..]);
+    let squares = maker.op(0, Op::Binary(Binary::Multiply), &[x, x], of);
+    let sums = maker.reduce(0, squares, &[1], Binary::Add, 0);
+    let row = (Element::F32, &[16][..]);
+    let count = maker.splat(0, Element::F32, &[16], 300);
+    let mean = maker.op(0, Op::Binary(Binary::Divide), &[sums, count], row);
+    let tiny = maker.splat(0, Element::F32, &[16], 1);
+    let mean = maker.op(0, Op::Binary(Binary::Add), &[mean, tiny], row);
+    let norm = maker.op(0, Op::Unary(Unary::Rsqrt), &[mean], row);
+    let wide = maker.op(0, Op::Broadcast { dims: vec![0] }, &[norm], of);
+    let scale = maker.op(0, Op::Broadcast { dims: vec![1] }, &[scale], of);
+    let y = maker.op(0, Op::Binary(Binary::Multiply), &[x, wide], of);
+    let y = maker.op(0, Op::Binary(Binary::Multiply), &[y, scale], of);
+    let program = maker.returns(&[y]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+    assert_eq!(compiled.steps.iter().filter(launched).count(), 1);
+    near(&found, &want, &compiled);
+}
+
+/// A softmax over rows: what is divided by the sum of a row's exponentials, and those exponentials of each element less
+/// the row's largest, are each a launch that folds what it is divided by or less, and goes over the row after it.
+#[test]
+fn a_softmax_is_two_launches() {
+    let mut maker = Maker::new(5);
+    let x = maker.param(Element::F32, &[16, 300]);
+    let of = (Element::F32, &[16, 300][..]);
+    let largest = maker.reduce(0, x, &[1], Binary::Maximum, -1_000_000);
+    let largest = maker.op(0, Op::Broadcast { dims: vec![0] }, &[largest], of);
+    let less = maker.op(0, Op::Binary(Binary::Subtract), &[x, largest], of);
+    let exps = maker.op(0, Op::Unary(Unary::Exp), &[less], of);
+    let sums = maker.reduce(0, exps, &[1], Binary::Add, 0);
+    let sums = maker.op(0, Op::Broadcast { dims: vec![0] }, &[sums], of);
+    let y = maker.op(0, Op::Binary(Binary::Divide), &[exps, sums], of);
     let program = maker.returns(&[y]);
     let (compiled, found, want) = both(&program, &mut maker.random);
     let launched = |step: &&Step| matches!(step.action, Action::Launch(_));

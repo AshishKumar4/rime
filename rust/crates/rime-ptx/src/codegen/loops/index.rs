@@ -253,19 +253,38 @@ impl Index {
         self.terms.iter().flat_map(of).collect()
     }
 
+    /// The counters it moves with but for those of the starts it has.
+    pub fn counters(&self) -> Vec<usize> {
+        let of = |(atom, _): &(Atom, i64)| match atom {
+            Atom::Dim(dim) => vec![*dim],
+            Atom::Start(..) => Vec::new(),
+            Atom::Div(of, _) | Atom::Mod(of, _) => of.counters(),
+        };
+        self.terms.iter().flat_map(of).collect()
+    }
+
     /// Itself with the start of each node as that of the node `to` says.
     pub fn with_starts(&self, to: &impl Fn(usize) -> usize) -> Self {
-        let inside = |of: &Self| Box::new(of.with_starts(to));
+        self.renamed(&|dim| dim, to)
+    }
+
+    /// Itself with each counter the one `to` says, in a loop whose counters are numbered anew.
+    pub fn with_counters(&self, to: &impl Fn(usize) -> usize) -> Self {
+        self.renamed(to, &|node| node)
+    }
+
+    fn renamed(&self, dims: &impl Fn(usize) -> usize, starts: &impl Fn(usize) -> usize) -> Self {
+        let inside = |of: &Self| Box::new(of.renamed(dims, starts));
         let of = |(atom, by): &(Atom, i64)| {
             let atom = match atom {
-                Atom::Dim(dim) => Atom::Dim(*dim),
-                Atom::Start(node, most) => Atom::Start(to(*node), *most),
+                Atom::Dim(dim) => Atom::Dim(dims(*dim)),
+                Atom::Start(node, most) => Atom::Start(starts(*node), *most),
                 Atom::Div(of, n) => Atom::Div(inside(of), *n),
                 Atom::Mod(of, n) => Atom::Mod(inside(of), *n),
             };
             (atom, *by)
         };
-        // Two starts may be one now.
+        // Two atoms may be one now.
         let terms = self.terms.iter().map(of);
         let mut found = Self::constant(self.constant);
         terms.for_each(|(atom, by)| found.add(&atom, by));

@@ -3,8 +3,8 @@
 
 use rime_ptx::codegen::certify::EmitError;
 pub use rime_ptx::codegen::loops::{
-    Binary, Buffer, Compare, Fold, Index, Loops, LoopsError, MOST_BUFFERS, Node, Part, Pass, Sort, Store, Ty, Unary,
-    has_binary, has_reduction, has_unary,
+    BLOCK, Binary, Buffer, Compare, Fold, Index, Loops, LoopsError, MOST_BUFFERS, Node, Part, Pass, Phases, Sort, Store, Ty,
+    Unary, has_binary, has_reduction, has_unary,
 };
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
@@ -20,6 +20,12 @@ use crate::wire::DeviceTarget;
 pub fn compile_loops(loops: &Loops, target: &DeviceTarget) -> Result<EmittedKernel, XlaError> {
     let facts = facts(target)?;
     emitted(rime_ptx::codegen::loops::emit(loops, facts.target_sm), &loops.inputs, &loops.outputs)
+}
+
+/// Compiles `phases` for `target`, as [`compile_loops`] does loops.
+pub fn compile_phases(phases: &Phases, target: &DeviceTarget) -> Result<EmittedKernel, XlaError> {
+    let [inputs, outputs] = phases.buffers();
+    emitted(rime_ptx::codegen::loops::emit_phases(phases, facts(target)?.target_sm), &inputs, &outputs)
 }
 
 /// Compiles `sort` for `target`, as [`compile_loops`] does loops.

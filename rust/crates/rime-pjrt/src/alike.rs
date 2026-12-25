@@ -92,7 +92,7 @@ impl Alike<'_> {
         for Work { reads, writes, doing } in &frame.work {
             let found = match doing {
                 Doing::Node(node) => self.node(node, reads),
-                Doing::Loops(_) | Doing::Sort(_) | Doing::Token => vec![self.of(reads); writes.len()],
+                Doing::Loops(_) | Doing::Phases(_) | Doing::Sort(_) | Doing::Token => vec![self.of(reads); writes.len()],
                 // The host may give each device something else.
                 Doing::Transfer { .. } => vec![(0..self.devices).collect(); writes.len()],
                 // Threads of a kernel may add up floats in any order.

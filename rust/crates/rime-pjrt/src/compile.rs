@@ -390,6 +390,17 @@ impl Placer<'_> {
                     loops.in_place.push((to, from));
                     true
                 }
+                Doing::Phases(phases) => match (phases.stored(to), phases.given(from)) {
+                    (Some((phase, output)), Some((of, input))) if phase == of => {
+                        let loops = &mut phases.phases[phase];
+                        let fits = loops.in_place.is_empty() && loops.can_update(output, input);
+                        if fits {
+                            loops.in_place.push((output, input));
+                        }
+                        fits
+                    }
+                    _ => false,
+                },
                 _ => false,
             },
             _ => false,
@@ -480,6 +491,7 @@ impl Placer<'_> {
                 Action::Launch(kernel)
             }
             Doing::Loops(loops) => Action::Launch(self.kernel(Plain::Loops(*loops))?),
+            Doing::Phases(phases) => Action::Launch(self.kernel(Plain::Phases(*phases))?),
             Doing::Sort(sort) => Action::Launch(self.kernel(Plain::Sort(*sort))?),
             Doing::Exchange(what) | Doing::Agreed { what, .. } => {
                 let shapes = reads.iter().map(|value| self.program.values[*value].clone()).collect();
