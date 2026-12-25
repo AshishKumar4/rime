@@ -1,0 +1,75 @@
+//! The tiled layout of block scales that Blackwell's tensor cores read (`tcgen05.cp`'s 32x128b scale tiles), owned
+//! here once: kernels that write scales (rows' quantizers, a product's quantizing epilogue) and kernels that read them
+//! (a block-scaled product) place each by [`place`], printed by [`emit_place`], and a framework lays its own scales out
+//! by [`shape`] and the tile's sides ([`ROWS`], [`BLOCKS`], [`LINES`]).
+//!
+//! A tile holds the scales of 128 rows by 4 blocks of each, 512 bytes: 32 lines of 16 bytes, line `r % 32` holding
+//! rows `r % 32 + 32 q` (q = 0..4) at bytes `4 q + b % 4`. Tiles lie row-major, `ceil(blocks / 4)` of them to a band
+//! of 128 rows (`#![forbid(unsafe_code)]`).
+
+/// Rows a tile holds.
+pub const ROWS: u32 = 128;
+/// Blocks of each row a tile holds.
+pub const BLOCKS: u32 = 4;
+/// Lines a tile's rows fold onto, `ROWS / LINES` rows to a line.
+pub const LINES: u32 = 32;
+/// Bytes a line holds: a scale byte for each block of each of its rows.
+pub const LINE_BYTES: u32 = ROWS / LINES * BLOCKS;
+
+/// The tiled shape of `rows` rows of `blocks` scales each: tiles down, tiles across, lines, bytes a line.
+pub const fn shape(rows: u64, blocks: u64) -> [u64; 4] {
+    [rows.div_ceil(ROWS as u64), blocks.div_ceil(BLOCKS as u64), LINES as u64, LINE_BYTES as u64]
+}
+
+/// The byte at which row `row`'s scale of block `block` lies, of rows of `blocks` blocks.
+pub const fn place(row: u64, block: u64, blocks: u64) -> u64 {
+    let tile = row / ROWS as u64 * blocks.div_ceil(BLOCKS as u64) + block / BLOCKS as u64;
+    let line = tile * LINES as u64 + row % LINES as u64;
+    line * LINE_BYTES as u64 + row / LINES as u64 % (ROWS / LINES) as u64 * BLOCKS as u64 + block % BLOCKS as u64
+}
+
+/// Emits [`place`] of the `u32` registers `row`, `block` and `blocks` into the `u64` register `dst`, through the `u32`
+/// registers `scratch` and the `u64` register `wide`, none of them the inputs.
+pub fn emit_place(body: &mut Vec<String>, dst: &str, (row, block, blocks): (&str, &str, &str), [t, p]: [&str; 2], wide: &str) {
+    body.push(format!("add.u32 {t}, {blocks}, {};", BLOCKS - 1));
+    body.push(format!("shr.u32 {t}, {t}, {};", BLOCKS.trailing_zeros()));
+    body.push(format!("shr.u32 {p}, {row}, {};", ROWS.trailing_zeros()));
+    body.push(format!("mul.lo.u32 {t}, {p}, {t};"));
+    body.push(format!("shr.u32 {p}, {block}, {};", BLOCKS.trailing_zeros()));
+    body.push(format!("add.u32 {t}, {t}, {p};"));
+    body.push(format!("shl.b32 {t}, {t}, {};", LINES.trailing_zeros()));
+    body.push(format!("and.b32 {p}, {row}, {};", LINES - 1));
+    body.push(format!("add.u32 {t}, {t}, {p};"));
+    body.push(format!("mul.wide.u32 {wide}, {t}, {LINE_BYTES};"));
+    body.push(format!("shr.u32 {p}, {row}, {};", LINES.trailing_zeros()));
+    body.push(format!("and.b32 {p}, {p}, {};", ROWS / LINES - 1));
+    body.push(format!("shl.b32 {p}, {p}, {};", BLOCKS.trailing_zeros()));
+    body.push(format!("and.b32 {t}, {block}, {};", BLOCKS - 1));
+    body.push(format!("add.u32 {p}, {p}, {t};"));
+    body.push(format!("cvt.u64.u32 {dst}, {p};"));
+    body.push(format!("add.u64 {dst}, {wide}, {dst};"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The scales of rows and blocks past a whole tile's lie each at its own byte of the tiled shape, every byte of
+    /// which some scale or padding takes.
+    #[test]
+    fn every_scale_takes_its_own_byte_of_the_tiles() {
+        for (rows, blocks) in [(128u64, 4u64), (300, 7), (1, 1), (257, 12)] {
+            let [down, across, lines, bytes] = shape(rows, blocks);
+            let total = down * across * lines * bytes;
+            let mut taken = vec![false; total as usize];
+            for row in 0..down * u64::from(ROWS) {
+                for block in 0..across * u64::from(BLOCKS) {
+                    let at = place(row, block, blocks) as usize;
+                    assert!(at < taken.len() && !taken[at], "{rows}x{blocks}: ({row}, {block}) at {at}");
+                    taken[at] = true;
+                }
+            }
+            assert!(taken.iter().all(|t| *t), "{rows}x{blocks}");
+        }
+    }
+}

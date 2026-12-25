@@ -583,36 +583,6 @@ pub fn emit_block_reduce_f32_disjoint(
     emit_block_reduce_f32_inner(body, (val_reg, out_reg), op, warps, slot_offset, tag, false);
 }
 
-/// Emits Blackwell 128×4 block-scale tile byte offset (`mosaic_sm100.scale_tile_place`):
-/// `tile = (row >> 7) * (scales >> 2) + (scale >> 2)`
-/// `dst_row = (tile << 5) + (row & 31)`
-/// `dst_col = (((row >> 5) & 3) << 2) + (scale & 3)`
-/// `dst_u64 = (dst_row << 4) + dst_col`
-/// Uses `%r_st0..%r_st3` as scratch registers.
-pub fn emit_scale_tile_byte_offset(
-    body: &mut Vec<String>,
-    dst_u64: &str,
-    row_u32: &str,
-    scale_u32: &str,
-    scales_u32: &str,
-) {
-    body.push(format!("shr.u32 %r_st0, {row_u32}, 7;"));
-    body.push(format!("shr.u32 %r_st1, {scales_u32}, 2;"));
-    body.push(format!("shr.u32 %r_st2, {scale_u32}, 2;"));
-    body.push("mad.lo.u32 %r_st0, %r_st0, %r_st1, %r_st2;".into()); // tile
-    body.push("shl.b32 %r_st0, %r_st0, 5;".into()); // tile * 32
-    body.push(format!("and.b32 %r_st1, {row_u32}, 31;")); // row % 32
-    body.push("add.u32 %r_st0, %r_st0, %r_st1;".into()); // dst_row
-    body.push(format!("shr.u32 %r_st1, {row_u32}, 5;"));
-    body.push("and.b32 %r_st1, %r_st1, 3;".into());
-    body.push("shl.b32 %r_st1, %r_st1, 2;".into()); // ((row / 32) % 4) * 4
-    body.push(format!("and.b32 %r_st2, {scale_u32}, 3;")); // scale % 4
-    body.push("add.u32 %r_st1, %r_st1, %r_st2;".into()); // dst_col
-    body.push("cvt.u64.u32 %rd_st_tmp, %r_st0;".into());
-    body.push("shl.b64 %rd_st_tmp, %rd_st_tmp, 4;".into());
-    body.push(format!("cvt.u64.u32 {dst_u64}, %r_st1;"));
-    body.push(format!("add.u64 {dst_u64}, %rd_st_tmp, {dst_u64};"));
-}
 
 /// Single-source-of-truth OCP MXFP8 E8M0 block scale & inverse multiplier from unsigned magnitude
 /// bit-peak `peak_u32` (shared by `rows::quantize` and `gemm::epilogue`).

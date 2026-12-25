@@ -1,6 +1,7 @@
 //! Stage 4 Warp-Native Block-Scaled Quantization (`MxFp8` & `NvFp4`), MoE `TopKRouter`,
 //! and Zero-Atomic Routed Gather (`GatherSum` & `GatherDot`) PTX emitters.
 
+use crate::codegen::block_scales::emit_place;
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
     ScalarParamRule, dtype_bit,
@@ -24,7 +25,7 @@ use crate::codegen::rows::primitives::{
     PlannedRowKernel, RESULTS, ReduceOp, emit_block_reduce_f32, emit_block_reduce_f32_disjoint,
     emit_f32_order_key_u32, emit_gate_act_f32, emit_mxfp8_scale_from_peak,
     emit_nvfp4_scale_from_peak, emit_results_store, emit_round_to_io_f32,
-    emit_scalar_load_to_f32, emit_scalar_store_from_f32, emit_scale_tile_byte_offset,
+    emit_scalar_load_to_f32, emit_scalar_store_from_f32,
     emit_subwarp_max_u32, emit_warp_argmax_key_idx_val, emit_warp_reduce_f32,
     finalize_planned_row_kernel, io_to_buffer_dtype, plan_row_kernel, results_per_store,
 };
@@ -987,7 +988,7 @@ pub fn emit_block_quantize_ptx_with_options(
         // Subwarp lane 0 stores block scale byte (linear or Blackwell 128×4 tiled).
         body.push(format!("setp.eq.u32 %p_l0, %r_blane, 0; @!%p_l0 bra {next_lbl};"));
         if spec.tiled_scales {
-            emit_scale_tile_byte_offset(&mut body, "%rd_soff", "%r_across", "%r_blk", "%r_nblks");
+            emit_place(&mut body, "%rd_soff", ("%r_across", "%r_blk", "%r_nblks"), ["%r_st0", "%r_st1"], "%rd_st_tmp");
         } else {
             body.push("mul.wide.u32 %rd_soff, %r_across, %r_nblks; cvt.u64.u32 %rd_tmp, %r_blk; add.u64 %rd_soff, %rd_soff, %rd_tmp;".into());
         }
@@ -1141,7 +1142,7 @@ fn emit_block_quantize_dual_ptx(
         body.push("add.u64 %rd_ptr, %rd_cr, %rd_co; st.global.u8 [%rd_ptr], %r_cvt;".into());
         body.push(format!("@!%p_l0 bra L_D1S_{i};"));
         if spec.tiled_scales {
-            emit_scale_tile_byte_offset(&mut body, "%rd_soff", "%r_r", "%r_tc", "%r_ntc");
+            emit_place(&mut body, "%rd_soff", ("%r_r", "%r_tc", "%r_ntc"), ["%r_st0", "%r_st1"], "%rd_st_tmp");
         } else {
             body.push("mul.wide.u32 %rd_soff, %r_r, %r_ntc; cvt.u64.u32 %rd_tmp, %r_tc; add.u64 %rd_soff, %rd_soff, %rd_tmp;".into());
         }
@@ -1176,7 +1177,7 @@ fn emit_block_quantize_dual_ptx(
         body.push("add.u64 %rd_ptr, %rd_cc, %rd_co; st.global.u8 [%rd_ptr], %r_cvt;".into());
         body.push(format!("@!%p_l0 bra L_D2S_{i};"));
         if spec.tiled_scales_col {
-            emit_scale_tile_byte_offset(&mut body, "%rd_soff", "%r_c", "%r_tr", "%r_ntr");
+            emit_place(&mut body, "%rd_soff", ("%r_c", "%r_tr", "%r_ntr"), ["%r_st0", "%r_st1"], "%rd_st_tmp");
         } else {
             body.push("mul.wide.u32 %rd_soff, %r_c, %r_ntr; cvt.u64.u32 %rd_tmp, %r_tr; add.u64 %rd_soff, %rd_soff, %rd_tmp;".into());
         }
