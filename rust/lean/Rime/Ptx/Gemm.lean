@@ -5908,13 +5908,12 @@ private theorem plan_weight_only_mxfp8_gmm_spec
   cases rt with
   | Err e => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
   | Ok t =>
-    simp only [try_branch_ok, bind_ok]
     obtain ⟨tile_m, tile_n, tile_k⟩ := t
+    simp only [try_branch_ok, bind_ok]
+    dsimp only at hrt
     obtain ⟨htm_eq, htn_v, htk_v⟩ := hrt
-    simp only at htm_eq htn_v htk_v
-    try dsimp only
     by_cases hgt : 128#u32 > facts.max_threads_per_block
-    · simp only [hgt, ↓reduceIte]
+    · simp only [hgt, ↓reduceIte, WP.spec_ok]
     · simp only [hgt, ↓reduceIte]
       have htpbhw : (128#u32).val ≤ facts.max_threads_per_block.val := by scalar_tac
       have htm_tk_hi : tile_m.val * tile_k.val ≤ 16 * 64 := by
@@ -5941,7 +5940,9 @@ private theorem plan_weight_only_mxfp8_gmm_spec
       cases rb with
       | Err e => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
       | Ok ring =>
+        obtain ⟨stages, v, smem_bytes⟩ := ring
         simp only [try_branch_ok, bind_ok]
+        dsimp only at hrb
         obtain ⟨hst1, hst6, hv_pos, hv_mod, hsm_eq, hsm_le, _, _⟩ := hrb
         have hmk_ok : ∀ (st v sm act : U32),
             1 ≤ st.val → st.val ≤ 6 → v.val > 0 → v.val % 1024 = 0 →
@@ -5970,11 +5971,11 @@ private theorem plan_weight_only_mxfp8_gmm_spec
             (fun h => whole_as_asked h hwhole),
             (fun h => by rw [hgm] at h; rcases h with h | h <;> cases h), by decide⟩
         by_cases hmp0 : facts.multiprocessors = 0#u32
-        · simp only [hmp0, ↓reduceIte]
-          exact hmk_ok ring.1 ring.2.1 ring.2.2 1#u32 hst1 hst6 hv_pos hv_mod hsm_eq hsm_le (by decide)
-        · simp only [hmp0, ↓reduceIte]
+        · simp only [hmp0, ↓reduceIte, WP.spec_ok]
+          exact hmk_ok stages v smem_bytes 1#u32 hst1 hst6 hv_pos hv_mod hsm_eq hsm_le (by decide)
+        · simp only [hmp0, ↓reduceIte, WP.spec_ok]
           have hmp1 : 1 ≤ facts.multiprocessors.val := by scalar_tac
-          exact hmk_ok ring.1 ring.2.1 ring.2.2 facts.multiprocessors hst1 hst6 hv_pos hv_mod hsm_eq hsm_le hmp1
+          exact hmk_ok stages v smem_bytes facts.multiprocessors hst1 hst6 hv_pos hv_mod hsm_eq hsm_le hmp1
 /-- TMA loads the `dY` of a kernel gradient whose operands lie MN-major only on a family of tensor cores. -/
 @[step]
 private theorem gemm_a_rows_tma_aligned_spec (req : codegen.gemm.plan.GemmPlanRequest)
