@@ -4863,6 +4863,22 @@ fn build_mma_sync_attn_kernel(
             );
             body.push("bar.sync 0;".into());
         }
+        // TF32 operands round to their nearest in their staged tiles once (`rounds_tiles`): the queries on the first
+        // step, after any prologue, the keys and values each; `P` rounds in its registers.
+        if rounds_tiles(spec) {
+            body.extend(["setp.ne.u32 %p_tf_first, %r_kidx, 0;".into(), "@%p_tf_first bra L_TF_Q_DONE;".into()]);
+            emit_tf32_round_tile(body, ("%r_q_addr", raw_q_bytes), ("%r_tid", threads_per_block), "Q");
+            body.push("L_TF_Q_DONE:".into());
+            emit_tf32_round_tile(body, ("%r_k_addr", kv_tile_bytes), ("%r_tid", threads_per_block), "K");
+            if !shares {
+                emit_tf32_round_tile(body, ("%r_v_addr", v_tile_bytes), ("%r_tid", threads_per_block), "V");
+            }
+            // Copies of later tiles into these slots write through the async proxy, after these stores.
+            if uses_tma {
+                body.push("fence.proxy.async.shared::cta;".into());
+            }
+            body.push("bar.sync 0;".into());
+        }
         for i in 0..s_regs {
             body.push(format!("mov.f32 %f_s{i}, 0f00000000;"));
         }
@@ -4891,8 +4907,6 @@ fn build_mma_sync_attn_kernel(
             body.push("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_a0, %r_a1, %r_a2, %r_a3}, [%r_ld_a];".into());
             if split {
                 emit_tf32_split(body, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"], "%r_sa");
-            } else if spec.dtype == MmaDType::Tf32 {
-                emit_tf32_nearest(body, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"]);
             }
             for g in 0..s_groups {
                 let k_row_off = g * 8;
@@ -4925,9 +4939,6 @@ fn build_mma_sync_attn_kernel(
                     let quad = format!("{{{s0}, {s1}, {s2}, {s3}}}");
                     emit_split_products(body, spec.dtype, (&quad, &quad));
                 } else {
-                    if spec.dtype == MmaDType::Tf32 {
-                        emit_tf32_nearest(body, &["%r_b0", "%r_b1"]);
-                    }
                     body.push(mma_op(
                         "{%r_a0, %r_a1, %r_a2, %r_a3}",
                         &s0,
@@ -5021,9 +5032,6 @@ fn build_mma_sync_attn_kernel(
                     let quad = format!("{{{d0}, {d1}, {d2}, {d3}}}");
                     emit_split_products(body, spec.dtype, (&quad, &quad));
                 } else {
-                    if spec.dtype == MmaDType::Tf32 {
-                        emit_tf32_nearest(body, &["%r_b0", "%r_b1"]);
-                    }
                     body.push(mma_op(&p_regs_arg, &d0, &d1, &d2, &d3, &d0, &d1, &d2, &d3));
                 }
             }
