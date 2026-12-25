@@ -1917,6 +1917,8 @@ fn a_step_of_adamw_is_one_launch() {
         binary(maker, Binary::Add, old, new)
     };
     let squared = binary(&mut maker, Binary::Multiply, gradient, gradient);
+    // A second moment is of squares, none below 0.
+    let second = binary(&mut maker, Binary::Multiply, second, second);
     let first = moment(&mut maker, b1, first, gradient);
     let second = moment(&mut maker, b2, second, squared);
     let (bias1, bias2) = (bias(&mut maker, b1), bias(&mut maker, b2));
