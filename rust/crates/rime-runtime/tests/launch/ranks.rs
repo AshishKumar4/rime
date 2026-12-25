@@ -587,8 +587,8 @@ fn ranks_loop_together() {
     assert_sound(&mut driver);
 }
 
-/// A loop goes on by a word all ranks have the same, or is refused. So is one whose collectives need the host, which
-/// a graph calls in no loop, but for one of a fixed number of turns, which is written out.
+/// A loop goes on by a word all ranks have the same, or is refused. One whose collectives need the host, which a graph
+/// calls in no loop, is written out where its turns are counted, and turned by the host where its data decides them.
 #[test]
 fn loops_that_ranks_could_leave_apart_are_refused() {
     let mut driver = Driver::take();
@@ -664,30 +664,31 @@ fn loops_that_ranks_could_leave_apart_are_refused() {
         rank.read(&word)
     });
     assert_eq!(found, [vec![1 << 8], vec![1 << 8]]);
-    // One whose turns its data decides is refused, by the one told and by the other, which it leaves nowhere to wait.
-    let errors = on_ranks(2, |mut rank| {
+    // One whose turns its data decides the told one turns from the host, and the other in its graph: their collectives
+    // come in one order all the same, as many turns of them.
+    let found = on_ranks(2, |mut rank| {
         let world = rank.world();
-        let [word, flag] = [1, 0].map(|word| rank.words(&[word]));
+        // The turns each rank has work for: one, and three.
+        let left = [[1, 0, 0], [1, 1, 1]][rank.number];
+        let [a, b, c] = left.map(|word| rank.words(&[word]));
+        let [flag, zero, turns] = [7, 0, 1].map(|word| rank.words(&[word]));
         let mut step = Step::new();
-        let [word, flag] = [&word, &flag].map(|tensor| step.tensor(tensor));
-        step.collective(&world, MAX, &[(flag, flag)]).unwrap();
-        step.repeat_while(flag, |step| {
-            step.collective(&world, SUM, &[(word, word)])?;
-            step.collective(&world, MAX, &[(flag, flag)])
+        let tensors = [&a, &b, &c, &flag, &zero, &turns];
+        let [a, b, c, flag_, zero, turns_] = tensors.map(|tensor| step.tensor(tensor));
+        step.collective(&world, MAX, &[(a, flag_)]).unwrap();
+        step.repeat_while(flag_, |step| {
+            step.collective(&world, SUM, &[(turns_, turns_)])?;
+            step.copy(b, a)?;
+            step.copy(c, b)?;
+            step.copy(zero, c)?;
+            step.collective(&world, MAX, &[(a, flag_)])
         })
         .unwrap();
-        rank.compile(step).map(drop).unwrap_err()
+        let mut graph = rank.compile(step).unwrap();
+        rank.replay(&mut graph);
+        [rank.read(&turns), rank.read(&flag)]
     });
-    assert!(
-        matches!(errors[0], RuntimeError::Loop("a call to the host")),
-        "{}",
-        errors[0]
-    );
-    assert!(
-        matches!(errors[1], RuntimeError::Peer { rank: 0 }),
-        "{}",
-        errors[1]
-    );
+    assert_eq!(found, [[vec![1 << 3], vec![0]], [vec![1 << 3], vec![0]]]);
     assert_sound(&mut driver);
 }
 
