@@ -123,9 +123,9 @@ def gradDt (dtype : codegen.ir.MmaDType) (split : Bool) : codegen.ir.MmaDType :=
   if split = true then .Tf32 else dtype
 
 /-- Whether a family's products take an fp32 output gradient's halves from tiles of their own (`halves_tiled`):
-`wgmma`'s. -/
+`wgmma`'s and `tcgen05`'s. -/
 def halvesTiled : codegen.legalize.NvidiaIsaFamily → Bool
-  | .HopperWgmmaTma => true
+  | .HopperWgmmaTma | .BlackwellTcgen05Tmem => true
   | _ => false
 
 /-- The shared memory of an fp32 output gradient's halves' tiles, `elems` of them in `dtype` (`halves_bytes`). -/
@@ -792,12 +792,12 @@ private theorem grad_dtype_spec (dtype : codegen.ir.MmaDType) (split : Bool) :
 /-- `takes_split_grads` never fails. -/
 @[step]
 private theorem takes_split_grads_spec (split : Bool) (kind : codegen.attention.plan.AttentionScheduleKind)
-    (dtype : codegen.ir.MmaDType) (family : codegen.legalize.NvidiaIsaFamily) :
-    codegen.attention.plan.takes_split_grads split kind dtype family ⦃ _ => True ⦄ := by
+    (dtype : codegen.ir.MmaDType) :
+    codegen.attention.plan.takes_split_grads split kind dtype ⦃ _ => True ⦄ := by
   unfold codegen.attention.plan.takes_split_grads codegen.attention.plan.passes_take
   cases split
   · simp
-  · cases kind <;> cases dtype <;> cases family <;> simp [codegen.ir.MmaDType.element_bits]
+  · cases kind <;> cases dtype <;> simp [codegen.ir.MmaDType.element_bits]
 
 /-- `halved_widths` never fails: its product saturates. -/
 @[step]

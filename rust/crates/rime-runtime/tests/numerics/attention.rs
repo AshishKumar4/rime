@@ -110,7 +110,7 @@ const DTYPES: [MmaDType; 2] = [MmaDType::Bf16, MmaDType::Tf32];
 
 /// The family whose products attention in `dtype` issues on `target_sm`.
 fn family(target_sm: TargetSm, dtype: MmaDType) -> NvidiaIsaFamily {
-    products_family(NvidiaTargetFacts::for_sm(target_sm).unwrap().family, dtype, false)
+    products_family(NvidiaTargetFacts::for_sm(target_sm).unwrap().family, dtype)
 }
 
 /// `values` as operands of `dtype`: BF16 (`upload`), or the fp32 a `tf32` call reads, the same values, which TF32 holds
@@ -285,7 +285,7 @@ fn attention_multiplies_fp32_at_the_highest_precision() {
 
 /// An output gradient in fp32 beside BF16 operands (`AttentionSurface::split_grads`, as a gate's pullback leaves it): its
 /// products take its two BF16 halves, so `dV`, linear in it, is the sum of its halves' own, which of the gradient rounded
-/// to BF16 it is not; and each gradient is as 64-bit arithmetic has it, on every target's `mma.sync`.
+/// to BF16 it is not; and each gradient is as 64-bit arithmetic has it, on every target.
 #[test]
 fn attention_goes_back_from_an_fp32_output_gradient() {
     let (gpu, mut stream, target) = device();
@@ -302,7 +302,7 @@ fn attention_goes_back_from_an_fp32_output_gradient() {
     let stats = |stream: &mut Stream, values: &[f32]| gpu.from_host(stream, BufferDType::F32, &sizes(&[HEADS, QUERIES]), values).unwrap();
     let tail = stats(&mut stream, &tail_of(&sums));
     let [sums, along] = [sums, along].map(|values| stats(&mut stream, &values.iter().map(|x| *x as f32).collect::<Vec<_>>()));
-    let family = products_family(NvidiaTargetFacts::for_sm(target).unwrap().family, MmaDType::Bf16, true);
+    let family = products_family(NvidiaTargetFacts::for_sm(target).unwrap().family, MmaDType::Bf16);
     let backward = |[block_q, block_kv]: [u32; 2]| {
         load(&gpu, &emit_attention_ptx(&AttentionCodegenSpec {
             symbol: "attention".into(),
@@ -2265,14 +2265,9 @@ fn attention_takes_its_edges() {
         assert_near(&format!("{what} delta dO through the gate"), &values(&mut stream, &d_eff), &want_eff, 0.01);
         assert_near(&format!("{what} delta gate's gradient"), &values(&mut stream, &d_gate), &want_gate, 0.02);
 
-        // The same call of an output gradient in fp32 (`split_grads`, on `mma.sync`): that gradient through the gate in
-        // fp32, unrounded, and `D` of its two BF16 halves, as the backward's `dP` takes them.
-        let split_family = products_family(NvidiaTargetFacts::for_sm(target_sm).unwrap().family, MmaDType::Bf16, true);
-        let split_spec = AttentionCodegenSpec {
-            swizzle: derive_gemm_swizzle(split_family, MmaDType::Bf16, d as u32),
-            surface: AttentionSurface { split_grads: true, ..delta_spec.surface },
-            ..delta_spec.clone()
-        };
+        // The same call of an output gradient in fp32 (`split_grads`): that gradient through the gate in fp32, unrounded,
+        // and `D` of its two BF16 halves, as the backward's `dP` takes them.
+        let split_spec = AttentionCodegenSpec { surface: AttentionSurface { split_grads: true, ..delta_spec.surface }, ..delta_spec.clone() };
         let split = load(&gpu, &emit_attention_ptx(&split_spec).unwrap_or_else(|e| panic!("{what} fp32 delta: {e}")));
         let d_out32 = f32s(&mut stream, &[b, sq, h, dv], &cotangent);
         let terms32 = gpu.zeros(&mut stream, BufferDType::F32, &call.stats()).unwrap();

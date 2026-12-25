@@ -206,10 +206,10 @@ pub const fn grad_dtype(dtype: MmaDType, split_grads: bool) -> MmaDType {
 }
 
 /// Whether `family`'s products take an fp32 output gradient's halves from tiles of their own, in the call's type and
-/// laid out as its 16-bit gradient's (`wgmma`'s, which read shared memory alone); `mma.sync`'s take them from its fp32
-/// words in registers.
+/// laid out as its 16-bit gradient's (`wgmma`'s and `tcgen05`'s, which read shared memory alone); `mma.sync`'s take
+/// them from its fp32 words in registers.
 pub const fn halves_tiled(family: NvidiaIsaFamily) -> bool {
-    matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+    matches!(family, NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem)
 }
 
 /// A delta call's tiles of its output gradient, `elems` of it (`output_delta_resources`): its halves' where the products
@@ -304,15 +304,11 @@ const fn values_fit_keys(values_in_key: bool, head_dim: u32, value_dim: u32) -> 
     !values_in_key || value_dim <= head_dim
 }
 
-/// Whether a request of `kind` in `dtype` takes its output gradient as `family`'s products do: in the call's type, or in
-/// fp32 beside 16-bit operands (`split_grads`, `AttentionPlanRequest::split_grads`) where a prefill backward's products
-/// are `mma.sync`'s, which take its halves from registers, or `wgmma`'s, from tiles of their own (`halves_tiled`,
-/// `attention::products_family`).
-const fn takes_split_grads(split_grads: bool, kind: AttentionScheduleKind, dtype: MmaDType, family: NvidiaIsaFamily) -> bool {
-    !split_grads
-        || (matches!(kind, AttentionScheduleKind::PrefillBackward)
-            && passes_take(dtype)
-            && !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem))
+/// Whether a request of `kind` in `dtype` takes its output gradient: in the call's type, or in fp32 beside 16-bit
+/// operands (`split_grads`, `AttentionPlanRequest::split_grads`) where it is a prefill backward's, whose products take
+/// its halves from registers (`mma.sync`'s) or tiles of their own (`halves_tiled`).
+const fn takes_split_grads(split_grads: bool, kind: AttentionScheduleKind, dtype: MmaDType) -> bool {
+    !split_grads || (matches!(kind, AttentionScheduleKind::PrefillBackward) && passes_take(dtype))
 }
 
 fn check_attention_request(
@@ -337,7 +333,7 @@ fn check_attention_request(
     if !dtype_supported_on(facts.target_sm, req.dtype) || req.dtype.is_block_scaled_fp4() {
         return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
     }
-    if !takes_split_grads(req.split_grads, req.kind, req.dtype, facts.family) {
+    if !takes_split_grads(req.split_grads, req.kind, req.dtype) {
         return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
     }
     if req.uses_pdl && !facts.supports_pdl {

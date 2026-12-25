@@ -1696,7 +1696,7 @@ fn build_family_plan(
                     req.target.smem_per_block_optin,
                     req.target.sm_count,
                 ) {
-                    Ok(f) => products_facts(f, dtype, surface.split_grads),
+                    Ok(f) => products_facts(f, dtype),
                     Err(reason) => return Ok(Err(reason)),
                 };
                 let is_blackwell_dc =
@@ -2099,7 +2099,7 @@ pub(crate) fn decodes_on_forward(req: &RegionPlanRequest) -> bool {
     ) else {
         return false;
     };
-    tensor_cores_take_decode(products_family(family, dtype, false), dtype, head_dim, value_dim)
+    tensor_cores_take_decode(products_family(family, dtype), dtype, head_dim, value_dim)
 }
 
 /// A decode composite as the prefill forward over a cache (`AttentionSurface::cache`): the queries `[B, T, Hq, D]`, the
@@ -2313,7 +2313,7 @@ fn decode_forward_call(
     let surface = AttentionSurface { bias, ..surface };
     // The device as the products in the call's type take it (`products_facts`): fp32 as TF32 on `mma.sync`.
     let facts = match device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count) {
-        Ok(f) => products_facts(f, dtype, false),
+        Ok(f) => products_facts(f, dtype),
         Err(reason) => return Ok(Err(reason)),
     };
     let plan_req = AttentionPlanRequest {

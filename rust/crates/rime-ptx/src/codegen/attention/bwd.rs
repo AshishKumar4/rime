@@ -754,8 +754,7 @@ fn emit_tcgen05_gemm_issue(
     b_mn_major: bool,
     a_swizzle: SwizzleMode,
     b_swizzle: SwizzleMode,
-    a_base_reg: &str,
-    b_base_reg: &str,
+    bases: &[(&str, &str)],
     tmem_dst_reg: &str,
     acc_pred: &str,
     bar_off: u32,
@@ -782,6 +781,8 @@ fn emit_tcgen05_gemm_issue(
     let idesc = encode_tcgen05_idesc_major(dtype, m_rows, n_cols, a_mn_major, b_mn_major);
 
     body.push(format!("mov.u32 %r_idesc, {idesc:#010x};"));
+    // Each pair of operands' products in turn onto the first's (an fp32 gradient's halves, `halves_tiled`).
+    for (pair, (a_base_reg, b_base_reg)) in bases.iter().enumerate() {
     for s in 0..steps {
         let a_off = if a_mn_major {
             s * tk * a_atom_bytes
@@ -793,7 +794,7 @@ fn emit_tcgen05_gemm_issue(
         } else {
             tma_atom_subtile_offset(n_cols, b_atom_bytes, sub_k_bytes, s)
         };
-        let acc = if s == 0 { acc_pred } else { "%p_acc_one" };
+        let acc = if pair == 0 && s == 0 { acc_pred } else { "%p_acc_one" };
     body.extend([
         format!("add.u32 %r_step_a, {a_base_reg}, {a_off};"),
         format!("add.u32 %r_step_b, {b_base_reg}, {b_off};"),
@@ -803,6 +804,7 @@ fn emit_tcgen05_gemm_issue(
     body.push(format!(
         "@%p_mma tcgen05.mma.cta_group::1.{kind} [{tmem_dst_reg}], %rd_desc_a, %rd_desc_b, %r_idesc, {acc};"
     ));
+    }
     }
     body.push(format!(
         "@%p_mma tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r_smem32 + {bar_off}];"
@@ -887,6 +889,12 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     let p_off = q_off + ring.stage_stride * ring.stages;
     let ds_off = p_off + p_bytes;
     let own_off = ds_off + p_bytes;
+    // An fp32 output gradient's halves' tiles (`halves_tiled`), past the tiles of probabilities the call stages
+    // (`plan::compute_prefill_smem_for_cfg`).
+    let halves = spec.surface.split_grads;
+    let halves_off = p_off + if spec.surface.delta { 0 } else { 2 * p_bytes } + if own_p { p_bytes } else { 0 };
+    let half_tile = align_up(spec.dtype.checked_tile_bytes(spec.block_q * value_cols).unwrap_or(0), 1024);
+    let grad_addr = if halves { "%r_dhi_addr" } else { "%r_do_addr" };
 
     let kv_tx_bytes = raw_k_tile + raw_v_tile;
     let s_col_chunks = (spec.block_kv / 8).max(1);
@@ -933,6 +941,12 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     for stage in 0..spec.stages {
         let bar = q_bars_off + stage * 8;
         body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {bar}], 1;"));
+    }
+    if halves {
+        body.extend([
+            format!("add.u32 %r_dhi_addr, %r_smem32, {halves_off};"),
+            format!("add.u32 {LO_HALF}, %r_smem32, {};", halves_off + half_tile),
+        ]);
     }
     body.extend([
         "@!%p_alloc bra L_BWD_AFTER_ALLOC;".into(),
@@ -1077,6 +1091,31 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             format!("@!%p_done bra {label};"),
         ]);
     };
+    // An fp32 output gradient's halves (`halves_tiled`), by every thread from the stage at `%r_do_addr`, once it has
+    // landed (`%r_stage`'s barrier, of phase `%r_par`).
+    let convert_halves = |body: &mut Vec<String>, tag: &str, meets: (bool, bool)| {
+        body.extend([
+            "mad.lo.u32 %r_q_bar, %r_stage, 8, %r_smem32;".into(),
+            format!("add.u32 %r_q_bar, %r_q_bar, {q_bars_off};"),
+        ]);
+        emit_spin(body, "%r_q_bar", "%r_par", &format!("L_WAIT_HALVES_{tag}"));
+        emit_halves_tiles(body, spec, ("%r_do_addr", "%r_dhi_addr", LO_HALF), threads_per_block, tag, meets);
+    };
+    // A delta call's `dP` follows its scores at once (`multiply_scores`), on the halves of the tile about to be
+    // multiplied, which the tile before is done with (its `dP` waited for), and every thread meets after them.
+    let delta_halves = |body: &mut Vec<String>, tag: &str| {
+        if !(halves && spec.surface.delta) {
+            return;
+        }
+        body.extend([
+            "setp.lt.u32 %p_multiplies, %r_kidx, %r_tiles;".into(),
+            format!("@!%p_multiplies bra L_HALVES_SKIP_{tag};"),
+        ]);
+        ring.emit_stage_address(body);
+        body.push(format!("add.u32 %r_do_addr, %r_sbase, {q_slot};"));
+        convert_halves(body, tag, (false, true));
+        body.push(format!("L_HALVES_SKIP_{tag}:"));
+    };
     // Step 1: `S = Q @ K^T` of tile `%r_kidx`, if there is one -> TMEM scratch `[0..block_kv)`.
     let multiply_scores = |body: &mut Vec<String>, tag: &str| {
         body.extend([
@@ -1098,8 +1137,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             false,
             d_swizzle,
             d_swizzle,
-            "%r_sbase",
-            "%r_k_addr",
+            &[("%r_sbase", "%r_k_addr")],
             "%r_tmem_scr",
             "%p_acc_zero",
             s_bar_off,
@@ -1107,7 +1145,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         // A delta call's `dP` lands past its probabilities (`dp_tmem_off`), so it follows the scores at once.
         if spec.surface.delta {
             body.push(format!("add.u32 %r_do_addr, %r_sbase, {q_slot};"));
-            emit_dp_product(body, spec, DpFamily::Tcgen05 { bar_off: dp_bar_off }, ("%r_do_addr", "%r_v_addr"), "%r_tmem_dp", (0, spec.block_kv));
+            emit_dp_product(body, spec, DpFamily::Tcgen05 { bar_off: dp_bar_off }, (grad_addr, "%r_v_addr"), "%r_tmem_dp", (0, spec.block_kv));
         }
         body.push(format!("L_SCORES_{tag}:"));
     };
@@ -1127,6 +1165,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     ]);
     emit_spin(&mut body, &format!("%r_smem32 + {kv_bar_off}"), "0", "L_WAIT_KV");
     body.push("L_KEYS_HERE:".into());
+    delta_halves(&mut body, "FIRST");
     multiply_scores(&mut body, "FIRST");
     body.extend([
         "L_Q_LOOP:".into(),
@@ -1289,6 +1328,11 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     if spec.surface.delta {
         body.push("tcgen05.wait::st.sync.aligned;".into());
     }
+    // An fp32 output gradient's halves, which `dP` and `dV` read after the barrier below: their tiles were last read by
+    // the tile before's, which its `dP` wait and this tile's wait for the keys' gradients retired.
+    if halves && !spec.surface.delta {
+        convert_halves(&mut body, "BW", (false, false));
+    }
     body.extend([
         "fence.proxy.async.shared::cta;".into(),
         "tcgen05.fence::before_thread_sync;".into(),
@@ -1301,7 +1345,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
 
     // Step 3: dP = dO @ V^T -> TMEM scratch [0..block_kv); a delta call issued its own with its scores, past them.
     if !spec.surface.delta {
-        emit_dp_product(&mut body, spec, DpFamily::Tcgen05 { bar_off: dp_bar_off }, ("%r_do_addr", "%r_v_addr"), "%r_tmem_dp", (0, spec.block_kv));
+        emit_dp_product(&mut body, spec, DpFamily::Tcgen05 { bar_off: dp_bar_off }, (grad_addr, "%r_v_addr"), "%r_tmem_dp", (0, spec.block_kv));
     }
     emit_mbarrier_wait_phase(&mut body, dp_bar_off, "%r_iter_phase", false, "DP");
     body.push("tcgen05.fence::after_thread_sync;".into());
@@ -1423,7 +1467,8 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         "tcgen05.fence::after_thread_sync;".into(),
     ]);
 
-    // `dV += P^T @ dO`.
+    // `dV += P^T @ dO`, of an fp32 gradient's halves where it arrives in fp32, the second's first.
+    let values_bases: &[(&str, &str)] = if halves { &[("%r_p_addr", LO_HALF), ("%r_p_addr", "%r_dhi_addr")] } else { &[("%r_p_addr", "%r_do_addr")] };
     let accumulate_values = |body: &mut Vec<String>| {
         emit_tcgen05_gemm_issue(
             body,
@@ -1435,8 +1480,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             true,
             p_swizzle,
             v_swizzle,
-            "%r_p_addr",
-            "%r_do_addr",
+            values_bases,
             "%r_tmem_dv",
             "%p_acc_kv",
             dv_bar_off,
@@ -1467,8 +1511,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             true,
             p_swizzle,
             d_swizzle,
-            "%r_ds_addr",
-            "%r_k_addr",
+            &[("%r_ds_addr", "%r_k_addr")],
             "%r_tmem_scr",
             "%p_acc_zero",
             dq_bar_off,
@@ -1487,8 +1530,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 true,
                 p_swizzle,
                 d_swizzle,
-                "%r_ds_addr",
-                "%r_q_addr",
+                &[("%r_ds_addr", "%r_q_addr")],
                 "%r_tmem_dk",
                 "%p_acc_kv",
                 dk_bar_off,
@@ -1554,6 +1596,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     }
     ring.emit_next_step(&mut body);
     if repeats {
+        delta_halves(&mut body, "NEXT");
         multiply_scores(&mut body, "NEXT");
     }
     body.extend([
@@ -1697,7 +1740,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             reqnctapercluster: None,
         },
         extern_shared_sym: Some("smem_buf".into()),
-        reg_decls: with_query_ring([surface::surface_registers(spec, &["0"]), vec![
+        reg_decls: with_query_ring([surface::surface_registers(spec, &["0"]), halves_registers(spec), vec![
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[
@@ -2468,7 +2511,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         }
         // An fp32 output gradient's halves, whose tiles its products read (`halves_tiled`).
         if split {
-            emit_halves_tiles(body, spec, ("%r_do_addr", "%r_dhi_addr", LO_HALF), threads, &format!("HP{}", pass.tag()));
+            emit_halves_tiles(body, spec, ("%r_do_addr", "%r_dhi_addr", LO_HALF), threads, &format!("HP{}", pass.tag()), (true, true));
         }
 
         // 1. S = Q @ K^T  and  2. dP = dO @ V^T (where the walk makes `dS`), each warpgroup its part of the keys.
@@ -2840,8 +2883,11 @@ fn emit_dp_product(
     // `mma.sync` takes (`products_family`).
     let (halved, grad_swizzle) = (if spec.surface.split_grads { Halved::A } else { Halved::Neither }, grad_tile(spec).1);
     match family {
+        // An fp32 gradient's halves' tiles (`halves_tiled`): `a` the first's, `LO_HALF` the second's, whose product comes
+        // first, one commit for both.
         DpFamily::Tcgen05 { bar_off } => {
-            emit_tcgen05_gemm_issue(body, spec.dtype, m, n, k, false, false, v_swizzle, v_swizzle, a, b, dst, "%p_acc_zero", bar_off);
+            let bases: &[(&str, &str)] = if spec.surface.split_grads { &[(LO_HALF, b), (a, b)] } else { &[(a, b)] };
+            emit_tcgen05_gemm_issue(body, spec.dtype, m, n, k, false, false, v_swizzle, v_swizzle, bases, dst, "%p_acc_zero", bar_off);
         }
         // An fp32 gradient's halves' tiles (`halves_tiled`): `a` the first's, `LO_HALF` the second's, whose product comes
         // first.
@@ -3160,9 +3206,16 @@ fn emit_rest_of(body: &mut Vec<String>, dtype: MmaDType, hi: &str, (x0, x1): (&s
 /// Emits the conversion of a step's fp32 output gradient (`src`, `block_q` rows of `value_cols` fp32 words as TMA lands
 /// them, `grad_tile`) into its halves' tiles of the call's type at `hi` and `lo` (registers of their addresses), laid out
 /// as the call's own gradient's tile is (`halves_tiled`), 8 elements a thread at a time over `threads` threads (each
-/// pair's `emit_halves`). The CTA meets first, every warpgroup's products done with the step before's halves, and after
-/// the async proxy's fence once more, so that every warpgroup's products read them whole.
-fn emit_halves_tiles(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (src, hi, lo): (&str, &str, &str), threads: u32, tag: &str) {
+/// pair's `emit_halves`). Where `meets` says, the CTA meets first, every warpgroup's products done with the halves before,
+/// and after the async proxy's fence, so that every product reads them whole; else the caller's own barriers order them.
+fn emit_halves_tiles(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    (src, hi, lo): (&str, &str, &str),
+    threads: u32,
+    tag: &str,
+    (meets_first, meets_after): (bool, bool),
+) {
     let (rows, cols) = (spec.block_q, spec.value_cols());
     let (grad, grad_swz) = grad_tile(spec);
     let v_swz = effective_local_swizzle(spec.dtype, cols, spec.swizzle);
@@ -3175,7 +3228,9 @@ fn emit_halves_tiles(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (src, 
     };
     let (words, halves) = (tile(grad, grad_swz), tile(spec.dtype, v_swz));
     let chunks = rows * cols / 8;
-    body.push("bar.sync 0;".into());
+    if meets_first {
+        body.push("bar.sync 0;".into());
+    }
     for pass in 0..chunks.div_ceil(threads) {
         body.extend([
             format!("add.u32 %r_hf_c, %r_tid, {};", pass * threads),
@@ -3207,7 +3262,9 @@ fn emit_halves_tiles(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (src, 
         }
         body.push(format!("L_HALVES_{tag}_{pass}:"));
     }
-    body.extend(["fence.proxy.async.shared::cta;".into(), "bar.sync 0;".into()]);
+    if meets_after {
+        body.extend(["fence.proxy.async.shared::cta;".into(), "bar.sync 0;".into()]);
+    }
 }
 
 /// The second half's address of an fp32 output gradient whose products read its halves from tiles of their own

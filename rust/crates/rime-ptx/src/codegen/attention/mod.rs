@@ -451,7 +451,7 @@ impl AttentionCodegenSpec {
     /// The tile's family and the CTAs that share it, where its extents are ones the family takes
     /// (`plan::validate_prefill_tiles`): checked before anything walks the tiles.
     pub(super) fn tile_family(&self) -> Result<(NvidiaIsaFamily, u32), IsaLegalityError> {
-        let family = products_family(isa_family_for(self.target_sm)?, self.dtype, self.surface.split_grads);
+        let family = products_family(isa_family_for(self.target_sm)?, self.dtype);
         let is_blackwell_dc = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
         let is_bwd = matches!(self.direction, AttentionDirection::BackwardDkvDq);
         if is_bwd && self.uses_cta_group_2 {
@@ -573,22 +573,20 @@ fn rope_fits(rope: surface::Rope, head_dim: u32) -> bool {
 }
 
 /// The facts of a device as attention's products in `dtype` take it (`NvidiaTargetFacts::family`, `products_family`).
-pub const fn products_facts(facts: NvidiaTargetFacts, dtype: MmaDType, split_grads: bool) -> NvidiaTargetFacts {
-    NvidiaTargetFacts { family: products_family(facts.family, dtype, split_grads), ..facts }
+pub const fn products_facts(facts: NvidiaTargetFacts, dtype: MmaDType) -> NvidiaTargetFacts {
+    NvidiaTargetFacts { family: products_family(facts.family, dtype), ..facts }
 }
 
 /// The family whose products attention issues in `dtype` on a target of the `native` family: TF32 on `mma.sync`, its tiles
 /// loaded by TMA, where the target's own are `wgmma` or `tcgen05`. `P · V` reads the values MN-major, which `wgmma` takes
 /// in TF32 not at all and `tcgen05` only swizzled 128 bytes in atoms of 32 (PTX ISA 9.7.18.10, CUTLASS's `MmaTF32Op`), a
-/// layout no tensor map XLA encodes gives. A backward of an fp32 output gradient (`AttentionSurface::split_grads`) on
-/// Blackwell too, whose products take the gradient's halves from registers; `wgmma`'s take them from tiles of their own
-/// (`plan::halves_tiled`).
-pub const fn products_family(native: NvidiaIsaFamily, dtype: MmaDType, split_grads: bool) -> NvidiaIsaFamily {
+/// layout no tensor map XLA encodes gives. A backward of an fp32 output gradient (`AttentionSurface::split_grads`) keeps
+/// its family, whose products take the gradient's halves from registers or tiles of their own (`plan::halves_tiled`).
+pub const fn products_family(native: NvidiaIsaFamily, dtype: MmaDType) -> NvidiaIsaFamily {
     match (native, dtype) {
         (NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem, MmaDType::Tf32) => {
             NvidiaIsaFamily::BlackwellConsumerMmaTma
         }
-        (NvidiaIsaFamily::BlackwellTcgen05Tmem, _) if split_grads => NvidiaIsaFamily::BlackwellConsumerMmaTma,
         (family, _) => family,
     }
 }
@@ -599,7 +597,7 @@ pub fn derive_attention_plan(
     req: AttentionPlanRequest,
     facts: NvidiaTargetFacts,
 ) -> Result<AttentionLaunchPlan, AttentionPlanError> {
-    plan::derive_attention_plan(req, products_facts(facts, req.dtype, req.split_grads))
+    plan::derive_attention_plan(req, products_facts(facts, req.dtype))
 }
 
 /// Legalizes `spec` for its target's facts and emits native FlashAttention PTX.
@@ -629,7 +627,7 @@ pub fn plan_attention_with_facts(
     spec: &AttentionCodegenSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedAttentionKernel, EmitError<AttentionPlanError>> {
-    let facts = products_facts(facts, spec.dtype, spec.surface.split_grads);
+    let facts = products_facts(facts, spec.dtype);
     if spec.gqa_ratio == 0 || spec.gqa_ratio > u16::MAX as u32 {
         return Err(AttentionPlanError::InvalidGqaRatio.into());
     }
@@ -874,7 +872,7 @@ pub fn emit_attention_ptx_with_facts(
     spec: &AttentionCodegenSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
-    let facts = products_facts(facts, spec.dtype, spec.surface.split_grads);
+    let facts = products_facts(facts, spec.dtype);
     let planned = plan_attention_with_facts(spec, facts)?;
     // A delta call of the output form makes `D` from `O`; of the products form, the backward's own walk does (`bwd`).
     if planned.normalized_spec.surface.delta && !planned.normalized_spec.delta_walks() {
@@ -7862,7 +7860,7 @@ mod kani_proofs {
         let legalized = spec
             .to_isa_request()
             .and_then(|(req, smem, tmem, threads, _)| {
-                legalize_nvidia_request_with_facts(req, products_facts(facts, spec.dtype, spec.surface.split_grads))
+                legalize_nvidia_request_with_facts(req, products_facts(facts, spec.dtype))
                     .map(|plan| (plan, smem, tmem, threads))
             });
         if let Ok((plan, smem, tmem, threads)) = legalized {
@@ -7875,11 +7873,6 @@ mod kani_proofs {
                     assert!(spec.head_dim <= 256);
                     assert_eq!(spec.block_kv, spec.block_q);
                 }
-            }
-            // Its halves reach the products from registers (`mma.sync`'s) or tiles of their own (`wgmma`'s,
-            // `halves_tiled`), never `tcgen05`'s (`products_family`).
-            if spec.surface.split_grads {
-                assert!(!matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem));
             }
             if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
                 assert!(!spec.dtype.is_block_scaled_fp4());
