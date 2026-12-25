@@ -102,7 +102,6 @@ private theorem slice_contains_prefix_spec
     (PrefixScanInv m2m hi.val axis)
   · intro j ⟨hj, hno⟩
     unfold wire.slice_contains_prefix_loop.body
-    dsimp only
     split
     · rename_i hjlt
       have hjval : j.val < hi.val := by scalar_tac
