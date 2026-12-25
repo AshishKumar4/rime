@@ -3631,9 +3631,9 @@ pub(crate) struct MnCopy<'a> {
 /// the swizzle's bytes (`stage_atom_bytes`), each atom `tile_k` rows, the atoms side by side from `op.at`. A row past
 /// the step's part (from `%r_send`), a row its table names no row of the operand for, and a column past `op.extent` are
 /// zeros. Each of `threads` threads (`%r_tid` from 0) copies 16 bytes at a time. Where its rows lie whole 16-byte pieces
-/// apart: by `cp.async` where `asynchronous`, which fills what lies past the operand with zeros, closing each lane's in
-/// one group its caller waits for; else a piece whole in the operand by one 16-byte load. Any other piece an element at
-/// a time. What it copies but by `cp.async` is in place when it returns.
+/// apart: by `cp.async` where `asynchronous`, which fills what lies past the operand with zeros, for its caller to have
+/// land on a barrier (`cp.async.mbarrier.arrive`); else a piece whole in the operand by one 16-byte load. Any other
+/// piece an element at a time. What it copies but by `cp.async` is in place when it returns.
 pub(crate) fn emit_tgmm_mn_rows_copy(
     body: &mut Vec<String>,
     dtype: MmaDType,
@@ -3749,9 +3749,6 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
     body.push(format!("add.u32 %r_mc_i, %r_mc_i, {threads};"));
     body.push(format!("bra L_MC_{tag};"));
     body.push(format!("L_MC_{tag}_DONE:"));
-    if aligned {
-        body.push("cp.async.commit_group;".into());
-    }
 }
 
 /// The registers `emit_tgmm_mn_rows_copy` copies through.
@@ -3763,7 +3760,7 @@ pub(crate) fn tgmm_copy_registers() -> [PtxRegDecl; 4] {
             PtxType::U32,
             &[
                 "%r_mc_i", "%r_mc_row", "%r_mc_ck", "%r_mc_tok", "%r_mc_col", "%r_mc_dst", "%r_mc_at", "%r_mc_n",
-                "%r_mc_e", "%r_mc_w0", "%r_mc_w1", "%r_mc_w2", "%r_mc_w3", "%r_mc_pend", "%r_mc_arr",
+                "%r_mc_e", "%r_mc_w0", "%r_mc_w1", "%r_mc_w2", "%r_mc_w3",
             ],
         ),
         PtxRegDecl::named(PtxType::U64, &["%rd_mc_off", "%rd_mc_src"]),

@@ -3155,6 +3155,17 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         encode_tcgen05_smem_desc(0, lbo, sbo, 0, rows.swizzle)
     };
     let (desc_a, desc_b) = mn_major.map_or((desc_tile, desc_tile), |(a, b)| (mn_desc(a), mn_desc(b)));
+    // The operands of MN-major rows TMA does not load, each one an aux warp's to copy, every lane of it arriving on a
+    // stage's full barrier; any other aux warp arrives once.
+    let copied: Vec<(MnCopy<'_>, char)> = match mn_major {
+        Some((a, b)) => tgmm_mn_copies(req, (a, b), (local_m, local_n), a_bytes, gathers, ("%r_my_nbase", "%r_my_kbase"))
+            .into_iter()
+            .filter_map(|(rows, copy, tag)| (!rows.tma).then_some((copy, tag)))
+            .collect(),
+        None => Vec::new(),
+    };
+    let full_arrivals = 2 + 31 * copied.len() as u32;
+    let copies_land_async = copied.iter().any(|(copy, _)| copy.aligned);
     let mn_atoms = mn_major.map(|(a, b)| {
         (stage_atom_bytes(req.dtype, a.swizzle, local_m), stage_atom_bytes(req.dtype, b.swizzle, local_n))
     });
@@ -3263,7 +3274,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         body.push("setp.eq.u32 %p_leader, %r_rank, 0;".into());
     }
 
-    // 1. Allocate TMEM & initialize mbarriers (`full_bars` always arrived by warps 6 & 7 -> count 2).
+    // 1. Allocate TMEM & initialize mbarriers (`full_bars` arrived by warps 6 & 7: `full_arrivals`).
     body.push("setp.eq.u32 %p_w0, %r_warp, 0;".into());
     body.push("@!%p_w0 bra L_AFTER_ALLOC;".into());
     body.push(format!(
@@ -3277,7 +3288,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     body.push("@!%p_t0 bra L_AFTER_MBAR;".into());
     for s in 0..stages {
         let off = s * 8;
-        body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars + {off}], 2;"));
+        body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars + {off}], {full_arrivals};"));
         body.push(format!("mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], 1;"));
         if cta_group == 2 {
             body.push(format!("mbarrier.init.shared::cta.b64 [%r_pfull_bars + {off}], 1;"));
@@ -3489,20 +3500,12 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     // ============================================================================================
     body.push("L_ROLE_AUX:".into());
     body.push("setp.eq.u32 %p_l0, %r_lane, 0;".into());
-    let copied: Vec<(MnCopy<'_>, char)> = match mn_major {
-        Some((a, b)) => tgmm_mn_copies(req, (a, b), (local_m, local_n), a_bytes, gathers, ("%r_my_nbase", "%r_my_kbase"))
-            .into_iter()
-            .filter_map(|(rows, copy, tag)| (!rows.tma).then_some((copy, tag)))
-            .collect(),
-        None => Vec::new(),
-    };
     let mut copied = copied.into_iter();
     if let (Some((first, _)), Some((a, b)), Some((atom_a, atom_b))) = (copied.next(), mn_major, mn_atoms) {
         // Each aux warp a role of its own, neither waiting for what the other's work completes: warp 6 copies an operand
-        // TMA does not load (and warp 7 the other, where TMA loads neither), keeping `stages - 1` steps' `cp.async`
-        // groups in flight and arriving on a stage's full barrier once its group lands; where TMA loads the other
-        // operand, warp 7 waits for its loads and zeroes its rows past the step's part.
-        let depth = stages.saturating_sub(1).max(1);
+        // TMA does not load (and warp 7 the other, where TMA loads neither), each lane arriving on a stage's full barrier
+        // as its copies land, while it copies on as stages free; where TMA loads the other operand, warp 7 waits for its
+        // loads and zeroes its rows past the step's part.
         let emit_full_arrive = |body: &mut Vec<String>, stage: &str| {
             body.push(format!("shl.b32 %r_boff, {stage}, 3;"));
             body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
@@ -3523,11 +3526,9 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             let aligned = copy.aligned;
             body.push("mov.u32 %r_stage, 0;".into());
             body.push("mov.u32 %r_par, 0;".into());
-            body.push("mov.u32 %r_mc_arr, 0;".into());
-            body.push("mov.u32 %r_mc_pend, 0;".into());
             emit_tgmm_init(body);
             body.push(format!("L_{tag}_TILE:"));
-            emit_tgmm_hdr(body, &format!("L_{tag}_DRAIN"), true);
+            emit_tgmm_hdr(body, "L_REJOIN", true);
             body.push("mov.u32 %r_t, %r_sstart;".into());
             body.push(format!("L_{tag}_K:"));
             body.push("setp.ge.u32 %p_kdone, %r_t, %r_send;".into());
@@ -3544,44 +3545,16 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             body.push("fence.proxy.async.shared::cta;".into());
             body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
             emit_tgmm_mn_rows_copy(body, req.dtype, copy, (tile_k, 32), ("%r_sbase", "%r_t"), true, tag);
+            body.push("shl.b32 %r_boff, %r_stage, 3;".into());
+            body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
             if aligned {
-                // The step `depth` back lands once at most `depth - 1` groups are younger.
-                body.push("add.u32 %r_mc_pend, %r_mc_pend, 1;".into());
-                body.push(format!("setp.lt.u32 %p_mc, %r_mc_pend, {depth};"));
-                body.push(format!("@%p_mc bra L_{tag}_ADV;"));
-                body.push(format!("cp.async.wait_group {};", depth - 1));
-                body.push("fence.proxy.async.shared::cta;".into());
-                body.push("bar.warp.sync 0xffffffff;".into());
-                emit_full_arrive(body, "%r_mc_arr");
-                body.push("add.u32 %r_mc_arr, %r_mc_arr, 1;".into());
-                body.push(format!("setp.eq.u32 %p_mc, %r_mc_arr, {stages};"));
-                body.push("@%p_mc mov.u32 %r_mc_arr, 0;".into());
-                body.push("sub.u32 %r_mc_pend, %r_mc_pend, 1;".into());
+                // Each lane arrives once its copies land, so that it copies on without waiting for them.
+                body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_bar];".into());
             } else {
                 body.push("fence.proxy.async.shared::cta;".into());
-                body.push("bar.warp.sync 0xffffffff;".into());
-                emit_full_arrive(body, "%r_stage");
+                body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into());
             }
-            body.push(format!("L_{tag}_ADV:"));
             emit_advance(body, tag);
-            // The steps still in flight land, each arriving on its stage's full barrier in turn.
-            body.push(format!("L_{tag}_DRAIN:"));
-            if aligned {
-                body.push("cp.async.wait_group 0;".into());
-                body.push("fence.proxy.async.shared::cta;".into());
-                body.push("bar.warp.sync 0xffffffff;".into());
-                body.push(format!("L_{tag}_LAND:"));
-                body.push("setp.eq.u32 %p_mc, %r_mc_pend, 0;".into());
-                body.push("@%p_mc bra L_REJOIN;".into());
-                emit_full_arrive(body, "%r_mc_arr");
-                body.push("add.u32 %r_mc_arr, %r_mc_arr, 1;".into());
-                body.push(format!("setp.eq.u32 %p_mc, %r_mc_arr, {stages};"));
-                body.push("@%p_mc mov.u32 %r_mc_arr, 0;".into());
-                body.push("sub.u32 %r_mc_pend, %r_mc_pend, 1;".into());
-                body.push(format!("bra L_{tag}_LAND;"));
-            } else {
-                body.push("bra L_REJOIN;".into());
-            }
         };
         body.push("mov.u32 %r_tid, %r_lane;".into());
         body.push("setp.eq.u32 %p_role, %r_warp, 7;".into());
@@ -3805,7 +3778,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         emit_turn_wait(&mut body);
     }
 
-    emit_mma_wait_full_stage(&mut body, cta_group, false);
+    emit_mma_wait_full_stage(&mut body, cta_group, copies_land_async);
 
     body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
     if is_block_scaled_in {
