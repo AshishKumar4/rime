@@ -376,6 +376,12 @@ impl AttentionCodegenSpec {
         value_part(self.direction == AttentionDirection::BackwardDkvDq, self.value_cols())
     }
 
+    /// The `N` of `P · V` over the CTA's part of the values that `cta_div` CTAs share (`plan::pair_value_cols`), which
+    /// the planner holds within `u32`.
+    pub(super) fn pv_cols(&self, cta_div: u32) -> u32 {
+        plan::pair_value_cols(self.dtype, self.value_part(), cta_div > 1).unwrap_or(0)
+    }
+
     /// Whether the last part of the value head starts before the others' end, so that it ends with the head: its first
     /// columns, which the part before writes, it multiplies but leaves (`%r_vpart_keep`, `surface::emit_forward_heads`).
     pub(super) fn value_parts_overlap(&self) -> bool {
@@ -499,7 +505,7 @@ impl AttentionCodegenSpec {
         let is_blackwell_dc = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
         let is_bwd = matches!(self.direction, AttentionDirection::BackwardDkvDq);
         let local_q = self.block_q / cta_div;
-        let local_dv = self.value_part() / cta_div;
+        let local_dv = self.pv_cols(cta_div) / cta_div;
         let res = derive_prefill_resources(PrefillTileConfig {
             family,
             is_bwd,
@@ -826,7 +832,7 @@ pub fn plan_attention_with_facts(
         normalized_spec.block_kv
     };
     let pv_req = IsaRequest {
-        tile_n: normalized_spec.value_part(),
+        tile_n: normalized_spec.pv_cols(plan.cta_group_size),
         tile_k: pv_k,
         ..req
     };
@@ -1344,7 +1350,7 @@ fn build_attention_formal_abi(
         let blackwell = matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
         // A forward's box of values is its part's (`value_parts`), a pair's half of it.
         let (local_q, local_kv, local_dv) = if forward && blackwell {
-            (spec.block_q / cta_div, spec.block_kv / cta_div, spec.value_part() / cta_div)
+            (spec.block_q / cta_div, spec.block_kv / cta_div, spec.pv_cols(cta_div) / cta_div)
         } else {
             (spec.block_q, spec.block_kv, spec.value_part())
         };
@@ -2621,14 +2627,15 @@ fn build_blackwell_tcgen05_attn_kernel(
     let cta_mod = if pair { "cta_group::2" } else { "cta_group::1" };
     let local_q = spec.block_q / cta_group;
     let local_kv = spec.block_kv / cta_group;
-    // The CTA's part of the values (`value_parts`), which a pair splits the columns of between its CTAs, and which a CTA
-    // may read from its keys' tile (`values_share_keys`).
+    // The CTA's part of the values (`value_parts`), which a pair splits the columns of between its CTAs, each its share's
+    // whole swizzle atoms (`n_pv`, `pv_cols`), and which a CTA may read from its keys' tile (`values_share_keys`).
     let part = spec.value_part();
+    let n_pv = spec.pv_cols(cta_group);
     let shares = spec.values_share_keys();
-    let local_dv = part / cta_group;
+    let local_dv = n_pv / cta_group;
     let consumers = blackwell_prefill_consumers(local_q);
     let rows = local_q / consumers;
-    let lookahead = blackwell_prefill_lookahead(consumers, spec.block_kv, part, spec.stages, 512);
+    let lookahead = blackwell_prefill_lookahead(consumers, spec.block_kv, n_pv, spec.stages, 512);
     let load_warp = 4 * consumers;
     // A window bounds the tiles one CTA walks: what serves a tile past them (a stage loaded again, scores issued ahead,
     // an output rescaled for a later tile) would never run, so it is not emitted.
@@ -2671,9 +2678,9 @@ fn build_blackwell_tcgen05_attn_kernel(
     // Tensor memory, as the planner counts it: warpgroup `g` has the scores of slot `b` at column `g * span + b * block_kv`,
     // then its output; where every CTA walks one tile of keys, its output lies over that tile's scores past `P`.
     let (o_col, span) = if output_over_scores(false, spec.walk_mask(), (spec.block_q, spec.block_kv), &spec.surface) {
-        (p_cols, spec.block_kv.max(p_cols + part))
+        (p_cols, spec.block_kv.max(p_cols + n_pv))
     } else {
-        (lookahead * spec.block_kv, lookahead * spec.block_kv + part)
+        (lookahead * spec.block_kv, lookahead * spec.block_kv + n_pv)
     };
     let m_mma = rows * cta_group;
     // A cache's rows that no box of a tensor map places come one at a time, by the load warp's lanes.
@@ -2681,8 +2688,8 @@ fn build_blackwell_tcgen05_attn_kernel(
 
     let v_swz = effective_local_swizzle(spec.dtype, local_dv, spec.swizzle);
     let idesc_qk = encode_tcgen05_idesc(spec.dtype, m_mma, spec.block_kv);
-    // `P` is K-major in tensor memory; `V` is MN-major (`N = part` contiguous, `K = pv_k` strided).
-    let idesc_pv = encode_tcgen05_idesc_major(spec.dtype, m_mma, part, false, true);
+    // `P` is K-major in tensor memory; `V` is MN-major (`N = n_pv` contiguous, `K = pv_k` strided).
+    let idesc_pv = encode_tcgen05_idesc_major(spec.dtype, m_mma, n_pv, false, true);
     let (lbo, sbo) = swizzle_lbo_sbo(spec.swizzle);
     let (v_lbo, v_sbo) = swizzle_mn_major_lbo_sbo(v_swz, pv_k);
     let qk_desc_hi = encode_tcgen05_smem_desc(0, lbo, sbo, 0, spec.swizzle);

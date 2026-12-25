@@ -1386,6 +1386,71 @@ fn attention_takes_mla_heads() {
     }
 }
 
+/// A forward of value heads whose half no swizzle atom divides (72, 80 and 112 columns, halves of 40, 40 and 56): on
+/// Blackwell a pair of CTAs sharing each tile of 256 queries, each CTA's half of the values whole 32-byte atoms
+/// (`plan::pair_value_cols`), the columns past the head no store writes; elsewhere one CTA a tile. Every output, and
+/// each row's LSE, as 64-bit arithmetic has them.
+#[test]
+fn a_pair_of_ctas_takes_value_heads_whose_halves_no_atom_divides() {
+    const SEQ: usize = 300;
+    const D: usize = 64;
+    let (gpu, mut stream, target) = device();
+    let pair = matches!(target, TargetSm::Sm100a | TargetSm::Sm103a);
+    let q: Vec<f32> = filled(SEQ * D, 3).iter().map(|x| x / 4.0).collect();
+    let k: Vec<f32> = filled(SEQ * D, 9).iter().map(|x| x / 4.0).collect();
+    let (qw, kw) = (wide(&q), wide(&k));
+    let scale = scale_of(D);
+    let (q_t, k_t) = (upload(&gpu, &mut stream, &sizes(&[1, SEQ, D]), &q), upload(&gpu, &mut stream, &sizes(&[1, SEQ, D]), &k));
+    for dv in [72usize, 80, 112] {
+        let v: Vec<f32> = filled(SEQ * dv, 5).iter().map(|x| x / 4.0).collect();
+        let vw = wide(&v);
+        let family = family(target, MmaDType::Bf16);
+        let [block_q, block_kv, cluster_ctas] = if pair { [256, 128, 2] } else { [64, 64, 1] };
+        let kernel = load(&gpu, &emit_attention_ptx(&AttentionCodegenSpec {
+            symbol: "pair".into(),
+            target_sm: target,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16,
+            block_q,
+            block_kv,
+            head_dim: D as u32,
+            value_dim: dv as u32,
+            stages: 2,
+            cluster_ctas,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: pair,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: derive_gemm_swizzle(family, MmaDType::Bf16, D as u32),
+            surface: AttentionSurface::default(),
+            kv_splits: 1,
+            packed_heads: 1,
+        }).unwrap_or_else(|e| panic!("values {dv} wide, pair {pair}: {e}")));
+        let (mut want_out, mut want_sums) = (vec![0.0; SEQ * dv], vec![0.0; SEQ]);
+        for t in 0..SEQ {
+            let row = &qw[t * D..][..D];
+            let logits: Vec<f64> = (0..=t).map(|j| row.iter().zip(&kw[j * D..][..D]).map(|(a, b)| a * b).sum::<f64>() * scale).collect();
+            let peak = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let weights: Vec<f64> = logits.iter().map(|logit| (logit - peak).exp()).collect();
+            let total: f64 = weights.iter().sum();
+            want_sums[t] = (peak + total.ln()) * std::f64::consts::LOG2_E;
+            let out = &mut want_out[t * dv..][..dv];
+            for (j, weight) in weights.iter().enumerate() {
+                out.iter_mut().zip(&vw[j * dv..][..dv]).for_each(|(o, v)| *o += weight / total * v);
+            }
+        }
+        let v_t = upload(&gpu, &mut stream, &sizes(&[1, SEQ, dv]), &v);
+        let output = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[1, SEQ, dv])).unwrap();
+        let [sums, tail] = [(); 2].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[1, SEQ])).unwrap());
+        let scale_log2e = Scalar::F32((scale * std::f64::consts::LOG2_E) as f32);
+        stream.run(kernel.launch(&[&q_t, &k_t, &v_t], &[&output, &sums, &tail], &[scale_log2e]).unwrap()).unwrap();
+        assert_near(&format!("values {dv} wide, pair {pair}: outputs"), &values(&mut stream, &output), &want_out, 0.01);
+        assert_near(&format!("values {dv} wide, pair {pair}: sums"), &values(&mut stream, &sums), &want_sums, 1e-4);
+    }
+}
+
 /// An MLA forward of heads `d` wide over the keys' leading `dv` columns as values.
 fn mla_heads(d: usize, dv: usize) {
     const SEQ: usize = 80;

@@ -1618,6 +1618,16 @@ private theorem value_parts_spec (is_bwd : Bool) (value_dim : Std.U32) :
         scalar_tac
   · simp [valueParts]
 
+/-- A pair's part of the values whole swizzle atoms a CTA (`pair_value_cols`); one CTA's as it is. -/
+@[step]
+private theorem pair_value_cols_spec (dtype : codegen.ir.MmaDType) (part : Std.U32) (pair : Bool) :
+    codegen.attention.plan.pair_value_cols dtype part pair ⦃ o => pair = false → o = some part ⦄ := by
+  unfold codegen.attention.plan.pair_value_cols
+  cases pair
+  · simp
+  · cases dtype <;> simp only [codegen.ir.MmaDType.element_bits, ↓reduceIte, bind_ok] <;> step as ⟨step_cols, _⟩ <;>
+      exact WP.spec_mono (checked_align_up_spec _ _) (fun _ _ h => absurd h (by decide))
+
 @[step]
 private theorem value_part_spec (is_bwd : Bool) (value_dim : Std.U32) :
     codegen.attention.plan.value_part is_bwd value_dim ⦃ p => p.val = valuePart is_bwd value_dim.val ⦄ := by
@@ -2332,6 +2342,10 @@ private theorem derive_prefill_resources_spec
         step as ⟨local_q, hlq⟩
         step as ⟨local_kv, hlkv⟩
         step as ⟨part, hpart⟩
+        -- One CTA a tile: its part of the values as it is (`pair_value_cols`).
+        step as ⟨opart, hopart⟩
+        rw [hopart (by simp [hdiv1])]
+        simp only
         have hlq_eq : local_q.val = cfg.block_q.val := by rw [hlq, hdiv_val, Nat.div_one]
         have hlkv_eq : local_kv.val = cfg.block_kv.val := by rw [hlkv, hdiv_val, Nat.div_one]
         have hfam :

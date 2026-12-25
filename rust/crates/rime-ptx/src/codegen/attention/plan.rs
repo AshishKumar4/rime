@@ -1362,6 +1362,18 @@ pub const fn value_part(is_bwd: bool, value_dim: u32) -> u32 {
     if share.is_multiple_of(16) { share } else { (share / 16 + 1) * 16 }
 }
 
+/// The `N` of a forward's `P · V` over a part of `part` value columns (`value_part`), of a `pair` of CTAs or of one: a
+/// pair's CTAs each hold half of `V`'s columns (`cta_group::2` splits `B` along `N` between them), each half whole
+/// 32-byte swizzle atoms, the narrowest MN-major rows `tcgen05` reads past 16 bytes, so 64 bytes of columns at a time;
+/// the columns past the part's load as zeros (past the tensor) or as the keys' (values in the keys), and go to no store.
+/// `None` past `u32`.
+pub const fn pair_value_cols(dtype: MmaDType, part: u32, pair: bool) -> Option<u32> {
+    if !pair {
+        return Some(part);
+    }
+    checked_align_up(part, 512 / dtype.element_bits())
+}
+
 /// Whether a forward reads its values from the tile of its keys, whose leading columns they are (`values_in_key`): the
 /// CTA's tile holds every key (`cta_div` 1) with no rows past them that the products read (`pv_k` the tile's keys), no
 /// cache of codes converts the values by scales of their own (`staged_key_bytes` 0), and each part of the values
@@ -1888,8 +1900,11 @@ pub fn derive_prefill_resources(
     let local_q = cfg.block_q / cfg.cta_div;
     let local_kv = cfg.block_kv / cfg.cta_div;
     // A forward's CTA multiplies by one part of the values (`value_parts`), whose tile it reads from the keys' where they
-    // hold it (`values_share_keys`).
-    let part = value_part(cfg.is_bwd, cfg.value_dim);
+    // hold it (`values_share_keys`); a pair's, each CTA's share whole swizzle atoms (`pair_value_cols`).
+    let part = match pair_value_cols(cfg.dtype, value_part(cfg.is_bwd, cfg.value_dim), cfg.cta_div > 1) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
     let is_blackwell_dc = matches!(cfg.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
     let is_hopper = matches!(cfg.family, NvidiaIsaFamily::HopperWgmmaTma);
     let pv_k = prefill_pv_k(is_blackwell_dc, cfg.is_bwd, cfg.dtype, cfg.block_kv)?;
