@@ -2895,7 +2895,7 @@ fn validate_mixed_sources_layout(
     }
     plan.stage_smem_bytes = total - shares_off;
     plan.total_smem_bytes = total;
-    let est_regs: u32 = if opts.backward && table_folded {
+    let est_regs: u32 = if opts.backward && opts.is_table_folded() {
         112
     } else if opts.backward {
         80
