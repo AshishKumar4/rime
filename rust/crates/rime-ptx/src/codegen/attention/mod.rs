@@ -29,8 +29,8 @@ pub use decode::{
     emit_flash_decode_split_kv_ptx, emit_flash_decode_split_kv_ptx_with_facts,
 };
 pub use plan::{
-    AttentionLaunchPlan, BackwardMakes, GRADIENTS_MADE, checked_tile_cols, deltas_take, grad_dtype, output_delta_resources,
-    passes_take,
+    AttentionLaunchPlan, BackwardMakes, GRADIENTS_MADE, checked_tile_cols, deltas_take, grad_dtype, halves_tiled,
+    output_delta_resources, passes_take,
     AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind, CUDA_MAX_GRID_X,
     CUDA_MAX_GRID_YZ, PrefillResources, PrefillTileConfig, backward_columns, blackwell_prefill_consumers, owns_probability_tile, splits_key_tile,
     blackwell_prefill_lookahead, derive_attention_gqa_ratio,
@@ -580,16 +580,15 @@ pub const fn products_facts(facts: NvidiaTargetFacts, dtype: MmaDType, split_gra
 /// The family whose products attention issues in `dtype` on a target of the `native` family: TF32 on `mma.sync`, its tiles
 /// loaded by TMA, where the target's own are `wgmma` or `tcgen05`. `P · V` reads the values MN-major, which `wgmma` takes
 /// in TF32 not at all and `tcgen05` only swizzled 128 bytes in atoms of 32 (PTX ISA 9.7.18.10, CUTLASS's `MmaTF32Op`), a
-/// layout no tensor map XLA encodes gives. A backward of an fp32 output gradient (`AttentionSurface::split_grads`) too:
-/// its products take the gradient's halves from registers, which `wgmma` and `tcgen05` read from shared memory alone.
+/// layout no tensor map XLA encodes gives. A backward of an fp32 output gradient (`AttentionSurface::split_grads`) on
+/// Blackwell too, whose products take the gradient's halves from registers; `wgmma`'s take them from tiles of their own
+/// (`plan::halves_tiled`).
 pub const fn products_family(native: NvidiaIsaFamily, dtype: MmaDType, split_grads: bool) -> NvidiaIsaFamily {
     match (native, dtype) {
         (NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem, MmaDType::Tf32) => {
             NvidiaIsaFamily::BlackwellConsumerMmaTma
         }
-        (NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem, _) if split_grads => {
-            NvidiaIsaFamily::BlackwellConsumerMmaTma
-        }
+        (NvidiaIsaFamily::BlackwellTcgen05Tmem, _) if split_grads => NvidiaIsaFamily::BlackwellConsumerMmaTma,
         (family, _) => family,
     }
 }
@@ -7877,9 +7876,10 @@ mod kani_proofs {
                     assert_eq!(spec.block_kv, spec.block_q);
                 }
             }
-            // Its halves reach the products from registers: `mma.sync`'s alone (`products_family`).
+            // Its halves reach the products from registers (`mma.sync`'s) or tiles of their own (`wgmma`'s,
+            // `halves_tiled`), never `tcgen05`'s (`products_family`).
             if spec.surface.split_grads {
-                assert!(matches!(plan.family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma));
+                assert!(!matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem));
             }
             if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
                 assert!(!spec.dtype.is_block_scaled_fp4());

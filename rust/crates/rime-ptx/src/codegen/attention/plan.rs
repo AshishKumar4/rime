@@ -205,6 +205,26 @@ pub const fn grad_dtype(dtype: MmaDType, split_grads: bool) -> MmaDType {
     if split_grads { MmaDType::Tf32 } else { dtype }
 }
 
+/// Whether `family`'s products take an fp32 output gradient's halves from tiles of their own, in the call's type and
+/// laid out as its 16-bit gradient's (`wgmma`'s, which read shared memory alone); `mma.sync`'s take them from its fp32
+/// words in registers.
+pub const fn halves_tiled(family: NvidiaIsaFamily) -> bool {
+    matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+}
+
+/// The shared memory of an fp32 output gradient's halves (`halves_tiled`), `elems` of them in `dtype`'s tiles: none
+/// where the call's gradient is of its own type or its family's products take them from registers.
+fn halves_bytes(family: NvidiaIsaFamily, dtype: MmaDType, split_grads: bool, elems: u32) -> Result<u32, AttentionPlanError> {
+    if !(split_grads && halves_tiled(family)) {
+        return Ok(0);
+    }
+    let tile = checked_aligned_tile_bytes(dtype, elems)?;
+    match tile.checked_mul(2) {
+        Some(v) => Ok(v),
+        None => Err(AttentionPlanError::SmemBudgetExceeded),
+    }
+}
+
 /// Exact prefill hardware resources shared by both `plan.rs` and `attention/mod.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefillResources {
@@ -276,12 +296,13 @@ const fn values_fit_keys(values_in_key: bool, head_dim: u32, value_dim: u32) -> 
 
 /// Whether a request of `kind` in `dtype` takes its output gradient as `family`'s products do: in the call's type, or in
 /// fp32 beside 16-bit operands (`split_grads`, `AttentionPlanRequest::split_grads`) where a prefill backward's products
-/// are `mma.sync`'s, which take its halves from registers (`attention::products_family`).
+/// are `mma.sync`'s, which take its halves from registers, or `wgmma`'s, from tiles of their own (`halves_tiled`,
+/// `attention::products_family`).
 const fn takes_split_grads(split_grads: bool, kind: AttentionScheduleKind, dtype: MmaDType, family: NvidiaIsaFamily) -> bool {
     !split_grads
         || (matches!(kind, AttentionScheduleKind::PrefillBackward)
             && passes_take(dtype)
-            && !matches!(family, NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem))
+            && !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem))
 }
 
 fn check_attention_request(
@@ -1311,7 +1332,12 @@ pub fn output_delta_resources(
         Some(v) => v,
         None => return Err(AttentionPlanError::SmemBudgetExceeded),
     };
-    let do_bytes = checked_aligned_tile_bytes(grad_dtype(dtype, split_grads), do_elems)?;
+    // `dO`'s tile of its own words, or its halves' tiles where the products read them from tiles (`halves_tiled`).
+    let do_bytes = if split_grads && halves_tiled(family) {
+        halves_bytes(family, dtype, split_grads, do_elems)?
+    } else {
+        checked_aligned_tile_bytes(grad_dtype(dtype, split_grads), do_elems)?
+    };
     let o_elems = match rows.checked_mul(value_dim) {
         Some(v) => v,
         None => return Err(AttentionPlanError::SmemBudgetExceeded),
@@ -1812,6 +1838,12 @@ fn compute_prefill_smem_for_cfg(
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
         let s3 = match s2.checked_add(p2) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        // An fp32 output gradient's halves, where the products read them from tiles of their own (`halves_tiled`).
+        let halves = halves_bytes(cfg.family, cfg.dtype, cfg.split_grads, do_elems)?;
+        let s3 = match s3.checked_add(halves) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
