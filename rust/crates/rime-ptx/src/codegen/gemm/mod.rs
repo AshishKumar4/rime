@@ -11090,7 +11090,7 @@ mod tests {
     #[test]
     fn weight_only_nvfp4_grouped_gmm_matches_its_reference_behavioral_ptx_eval() {
         use crate::codegen::machine::launch::{
-            ParamVal, bf16_bytes, bf16_to_f32, e4m3fn_to_f32, f32_to_bf16, run_ptx_grid, s32_bytes,
+            ParamVal, bf16_bytes, bf16_to_f32, e4m3fn_to_f32, f32_to_bf16, read_f32s, run_ptx_grid, s32_bytes,
         };
         let m_src = 20usize;
         let m_out = 28usize;
@@ -11103,10 +11103,8 @@ mod tests {
             .map(|i| bf16_to_f32(f32_to_bf16((((i * 11 + 5) % 19) as f32 - 9.0) * 0.125)))
             .collect();
         let e2m1_nibbles: Vec<u8> = (0..g * n_plain * kk).map(|i| ((i * 5 + 3) % 16) as u8).collect();
-        let w_codes: Vec<u8> = e2m1_nibbles
-            .chunks_exact(2)
-            .map(|pair| (pair[0] & 0x0F) | ((pair[1] & 0x0F) << 4))
-            .collect();
+        let w_codes: Vec<u8> =
+            e2m1_nibbles.as_chunks::<2>().0.iter().map(|&[lo, hi]| (lo & 0x0F) | ((hi & 0x0F) << 4)).collect();
         let w_scales: Vec<u8> = (0..g * n_plain * (kk / 16))
             .map(|i| [0x38u8, 0x3Cu8, 0x40u8, 0x34u8, 0x00u8][i % 5])
             .collect();
@@ -11174,10 +11172,7 @@ mod tests {
                     vec![0xAAu8; m_out * n_plain * 4],
                 ],
             );
-            let got: Vec<f32> = res.buffers[5]
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-                .collect();
+            let got = read_f32s(&res.buffers[5]);
             for row in 0..m_out {
                 let grp = (0..g).find(|&eg| (row as i32) >= offsets[eg] && (row as i32) < offsets[eg + 1]);
                 for col in [0usize, 7, 15, 31, 48, 63] {
