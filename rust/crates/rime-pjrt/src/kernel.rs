@@ -5,13 +5,14 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use rime_facts::TargetSm;
+use rime_facts::catalog::target_for_sm;
 use rime_ptx::codegen::abi::FormalKernelAbi;
 use rime_ptx::codegen::tma::BufferContract;
 use rime_xla::XlaError;
 use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
-use rime_xla::loops::{Loops, Sort, compile_loops, compile_sort};
+use rime_xla::loops::{Loops, Phases, Sort, compile_loops, compile_phases, compile_sort};
 use rime_xla::plan::{PlanOutcome, plan_region};
-use rime_xla::stage4_gemm::COMPOSITE_STAGE4_GEMM;
+use rime_xla::stage4_gemm::{COMPOSITE_STAGE4_GEMM, GemmWork, stage4_gemm_work};
 use rime_xla::stage4_gemm_ext::COMPOSITE_BATCHED_GEMM;
 use rime_xla::wire::{
     AttrValue, CompileKernelRequest, DeviceTarget, Dtype, RegionPlanRequest, RegionPlanResponse, ScratchZeroRegion,
@@ -87,6 +88,7 @@ impl From<EmittedKernel> for Launch {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Plain {
     Loops(Loops),
+    Phases(Phases),
     Sort(Sort),
 }
 
@@ -247,12 +249,28 @@ pub(crate) fn stored_by_rows(plan: &RegionPlanResponse) -> bool {
     plan.operand_layouts.iter().chain(&plan.result_layouts).all(|layout| *layout == row_major(layout.len()))
 }
 
+/// Whether loops that fold each result of a product over the device compute it faster than its kernel, which does
+/// `work`: where the kernel's blocks leave processors of the device idle, and what the loops read again, each operand's
+/// element once for each result of its row or column, stays in the device's L2, so that no more of it comes from the
+/// device's memory than the kernel reads.
+fn folded(work: &GemmWork) -> Result<bool, Error> {
+    if work.blocks >= u64::from(work.processors) {
+        return Ok(false);
+    }
+    let spec = target_for_sm(work.target_sm).map_err(|why| Error::internal(format!("{}: {why}", work.target_sm)))?;
+    let l2 = spec.l2_bytes.ok_or_else(|| Error::internal(format!("rime-facts has no L2 size for {}", work.target_sm)))?;
+    Ok(i64::try_from(work.rereads).is_ok_and(|rereads| rereads <= l2))
+}
+
 /// What Rime has for an operation.
 #[derive(Clone, Debug)]
 pub(crate) enum Found {
     Kernel(Arc<Kernel>),
     /// No kernel, and why, where the operation is one Rime has kernels for.
     Nothing(Option<String>),
+    /// No kernel, as its definition in loops computes it faster: a product of one block's work, which they fold over
+    /// the device.
+    Loops,
 }
 
 impl Kernel {
@@ -260,6 +278,7 @@ impl Kernel {
     pub(crate) fn for_plain(plain: &Plain, target: &DeviceTarget) -> Result<Self, Error> {
         let (name, code, updates) = match plain {
             Plain::Loops(loops) => ("loops", compile_loops(loops, target), loops.in_place.clone()),
+            Plain::Phases(phases) => ("loops", compile_phases(phases, target), phases.in_place()),
             Plain::Sort(sort) => ("sort", compile_sort(sort, target), Vec::new()),
         };
         let code = code.map_err(|why| match why {
@@ -307,6 +326,10 @@ impl Kernel {
         let RegionPlanRequest { operands, results, target, .. } = request;
         if !stored_by_rows(&plan) {
             return because("not stored by rows");
+        }
+        let work = || stage4_gemm_work(&plan.backend_config).map_err(|why| Error::internal(format!("{name}: {why}")));
+        if name == COMPOSITE_STAGE4_GEMM && work()?.map(|work| folded(&work)).transpose()? == Some(true) {
+            return Ok(Found::Loops);
         }
         // A product's every result sums the depth of its first operand's rows, `[.., M, K]` in kernel order.
         let is_product = name == COMPOSITE_STAGE4_GEMM || name == COMPOSITE_BATCHED_GEMM;

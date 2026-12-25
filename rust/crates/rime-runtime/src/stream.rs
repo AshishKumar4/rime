@@ -5,6 +5,7 @@ use std::sync::Arc;
 use cuda_core::{Context, DriverError, Event, IntoResult, RawDeviceBuffer, memset_d8_async, sys};
 
 use crate::error::INVALID_CONTEXT;
+use crate::graph::{Host, Hosted};
 use crate::owned::Owned;
 use crate::retire::{RawStream, Retired, Retirement};
 use crate::{Graph, Launch, RuntimeError, Tensor};
@@ -70,7 +71,7 @@ impl Stream {
     /// It also fails where a communicator of the graph is known to have failed: see
     /// [`Communicator::status`](crate::Communicator::status).
     pub fn replay(&mut self, graph: &mut Graph) -> Result<(), RuntimeError> {
-        self.replay_with(graph, &[])
+        self.replay_with(graph, &[], None)
     }
 
     /// Replays the graph of a step with [arguments](crate::Step::argument) on `arguments`, in the order the step has
@@ -79,14 +80,19 @@ impl Stream {
     /// Two of them may be the same memory only if the step writes neither. The first replay finishes building the
     /// graph. Where that fails, or `arguments` do not fit, ranks that compiled the step with this one are not told, and
     /// may wait for it in NCCL.
+    ///
+    /// The step's transfers ([`Step::transfer`](crate::Step::transfer)) call `host`, each when all before it is done:
+    /// a replay of a step that has them returns once the last has.
     pub fn replay_with(
         &mut self,
         graph: &mut Graph,
         arguments: &[&Tensor],
+        host: Option<&dyn Host>,
     ) -> Result<(), RuntimeError> {
         graph.check_communicators()?;
         let executable = graph.give(arguments)?;
         let buffers = graph.buffers(arguments);
+        let addresses = graph.addresses().to_vec();
         let network = graph.network.as_ref();
         let turn = network
             .map(|network| network.take(self.raw.cu_stream()))
@@ -97,9 +103,10 @@ impl Stream {
             (executable.clone(), turn),
             |raw| {
                 raw.context().bind_to_thread()?;
+                let hosted = Hosted { host, addresses: &addresses };
                 // SAFETY: the submission holds the graphs and their buffers, and the context is current. CUDA wants
                 // one thread at a time on a graph, which `&mut` gives.
-                unsafe { executable.launch(raw.cu_stream()) }
+                unsafe { executable.launch(raw.cu_stream(), hosted) }
             },
         )
     }
@@ -146,13 +153,16 @@ impl Stream {
     /// Takes a lease on each of `buffers`, to write it where the flag says so, then calls `enqueue`
     /// to put work of `context` on the stream. The leases and `kept` are held until that work is
     /// finished.
-    pub(crate) fn submit(
+    pub(crate) fn submit<E>(
         &mut self,
         context: &Arc<Context>,
         buffers: &[(RawDeviceBuffer, bool)],
         kept: impl Send + 'static,
-        enqueue: impl FnOnce(&Arc<cuda_core::Stream>) -> Result<(), DriverError>,
-    ) -> Result<(), RuntimeError> {
+        enqueue: impl FnOnce(&Arc<cuda_core::Stream>) -> Result<(), E>,
+    ) -> Result<(), RuntimeError>
+    where
+        RuntimeError: From<E>,
+    {
         if context != self.raw.context() {
             return Err(INVALID_CONTEXT.into());
         }

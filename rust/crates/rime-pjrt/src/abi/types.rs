@@ -1084,6 +1084,66 @@ impl Args for PJRT_LoadedExecutable_IsDeleted_Args {
 }
 
 #[repr(C)]
+pub(crate) struct PJRT_CopyToDeviceStream_Destroy_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) stream: *mut PJRT_CopyToDeviceStream,
+}
+
+impl Args for PJRT_CopyToDeviceStream_Destroy_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, stream) + size_of::<*mut PJRT_CopyToDeviceStream>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_CopyToDeviceStream_AddChunk_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) stream: *mut PJRT_CopyToDeviceStream,
+    pub(crate) chunk: *mut PJRT_Chunk,
+    pub(crate) transfer_complete: *mut PJRT_Event,
+}
+
+impl Args for PJRT_CopyToDeviceStream_AddChunk_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, transfer_complete) + size_of::<*mut PJRT_Event>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_CopyToDeviceStream_TotalBytes_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) stream: *mut PJRT_CopyToDeviceStream,
+    pub(crate) total_bytes: i64,
+}
+
+impl Args for PJRT_CopyToDeviceStream_TotalBytes_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, total_bytes) + size_of::<i64>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_CopyToDeviceStream_GranuleSize_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) stream: *mut PJRT_CopyToDeviceStream,
+    pub(crate) granule_size_in_bytes: i64,
+}
+
+impl Args for PJRT_CopyToDeviceStream_GranuleSize_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, granule_size_in_bytes) + size_of::<i64>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_CopyToDeviceStream_CurrentBytes_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) stream: *mut PJRT_CopyToDeviceStream,
+    pub(crate) current_bytes: i64,
+}
+
+impl Args for PJRT_CopyToDeviceStream_CurrentBytes_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, current_bytes) + size_of::<i64>();
+}
+
+#[repr(C)]
 pub(crate) struct PJRT_Chunk {
     pub(crate) data: *mut c_void,
     pub(crate) size: usize,
@@ -1691,11 +1751,16 @@ pub(crate) struct PJRT_Api {
     pub(crate) Buffer_IncreaseExternalReferenceCount: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
     pub(crate) Buffer_DecreaseExternalReferenceCount: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
     pub(crate) Buffer_OpaqueDeviceMemoryDataPointer: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) CopyToDeviceStream_Destroy: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) CopyToDeviceStream_AddChunk: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) CopyToDeviceStream_TotalBytes: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) CopyToDeviceStream_GranuleSize: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) CopyToDeviceStream_CurrentBytes: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
+    pub(crate) CopyToDeviceStream_Destroy:
+        Option<unsafe extern "C" fn(*mut PJRT_CopyToDeviceStream_Destroy_Args) -> *mut PJRT_Error>,
+    pub(crate) CopyToDeviceStream_AddChunk:
+        Option<unsafe extern "C" fn(*mut PJRT_CopyToDeviceStream_AddChunk_Args) -> *mut PJRT_Error>,
+    pub(crate) CopyToDeviceStream_TotalBytes:
+        Option<unsafe extern "C" fn(*mut PJRT_CopyToDeviceStream_TotalBytes_Args) -> *mut PJRT_Error>,
+    pub(crate) CopyToDeviceStream_GranuleSize:
+        Option<unsafe extern "C" fn(*mut PJRT_CopyToDeviceStream_GranuleSize_Args) -> *mut PJRT_Error>,
+    pub(crate) CopyToDeviceStream_CurrentBytes:
+        Option<unsafe extern "C" fn(*mut PJRT_CopyToDeviceStream_CurrentBytes_Args) -> *mut PJRT_Error>,
     pub(crate) TopologyDescription_Create: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
     pub(crate) TopologyDescription_Destroy: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
     pub(crate) TopologyDescription_PlatformName: Option<unsafe extern "C" fn(*mut PJRT_TopologyDescription_PlatformName_Args) -> *mut PJRT_Error>,
@@ -2128,6 +2193,11 @@ pub(crate) fn layout() -> Vec<(&'static str, usize)> {
         PJRT_Executable_OptimizedProgram_Args { struct_size extension_start executable program }
         PJRT_LoadedExecutable_Delete_Args { struct_size extension_start executable }
         PJRT_LoadedExecutable_IsDeleted_Args { struct_size extension_start executable is_deleted }
+        PJRT_CopyToDeviceStream_Destroy_Args { struct_size extension_start stream }
+        PJRT_CopyToDeviceStream_AddChunk_Args { struct_size extension_start stream chunk transfer_complete }
+        PJRT_CopyToDeviceStream_TotalBytes_Args { struct_size extension_start stream total_bytes }
+        PJRT_CopyToDeviceStream_GranuleSize_Args { struct_size extension_start stream granule_size_in_bytes }
+        PJRT_CopyToDeviceStream_CurrentBytes_Args { struct_size extension_start stream current_bytes }
         PJRT_Chunk { data size deleter deleter_arg }
         PJRT_SendCallbackInfo { channel_id user_arg send_callback }
         PJRT_RecvCallbackInfo { channel_id user_arg recv_callback }

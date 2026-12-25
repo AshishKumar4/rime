@@ -1115,9 +1115,8 @@ fn extended_mhc_row_map_block_quant_and_table_mixed_sources_match_truth() {
         // 3a. decoded_dtype=F32 on normal values + subnormal-scale (stored==0, 2^-127) row!
         let mut dec_in: Vec<f32> = synth(q_rows * q_cols, 55, 1.5).into_iter().map(bf16_round).collect();
         // Put subnormal-scale values (`1e-38` -> stored E8M0 == 0!) in block 0 of row 0.
-        for c in 0..32 {
-            dec_in[c] = if c == 0 { f32::from_bits(0x0080_0000) } else { 0.0 }; // 2^-126 -> scale 2^-127 (stored==0)
-        }
+        dec_in[..32].fill(0.0);
+        dec_in[0] = f32::from_bits(0x0080_0000); // 2^-126 -> scale 2^-127 (stored==0)
         let d_dec_in = upload(&gpu, &mut stream, &[q_rows as u64, q_cols as u64], &dec_in);
         let k_dec = load(
             &gpu,

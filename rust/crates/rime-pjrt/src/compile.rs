@@ -121,6 +121,11 @@ pub enum Action {
     /// Steps taken in order, again and again. It reads and writes what they do, but for tensors of its `own`, which hold
     /// nothing from one turn to the next.
     Loop { until: Until, own: Vec<usize>, steps: Vec<Step> },
+    /// Sends the first tensor it reads to the host on `channel`, or receives from there the first it writes where it is
+    /// not `to_host`, with whatever the host does with that ([`client::Transfers`](crate::client::Transfers)). Of the
+    /// others, tokens, of no bytes, what it reads orders it after what wrote them, and what it writes, what reads them
+    /// after it.
+    Transfer { channel: i64, to_host: bool },
 }
 
 /// How long a loop goes on.
@@ -385,6 +390,17 @@ impl Placer<'_> {
                     loops.in_place.push((to, from));
                     true
                 }
+                Doing::Phases(phases) => match (phases.stored(to), phases.given(from)) {
+                    (Some((phase, output)), Some((of, input))) if phase == of => {
+                        let loops = &mut phases.phases[phase];
+                        let fits = loops.in_place.is_empty() && loops.can_update(output, input);
+                        if fits {
+                            loops.in_place.push((output, input));
+                        }
+                        fits
+                    }
+                    _ => false,
+                },
                 _ => false,
             },
             _ => false,
@@ -475,6 +491,7 @@ impl Placer<'_> {
                 Action::Launch(kernel)
             }
             Doing::Loops(loops) => Action::Launch(self.kernel(Plain::Loops(*loops))?),
+            Doing::Phases(phases) => Action::Launch(self.kernel(Plain::Phases(*phases))?),
             Doing::Sort(sort) => Action::Launch(self.kernel(Plain::Sort(*sort))?),
             Doing::Exchange(what) | Doing::Agreed { what, .. } => {
                 let shapes = reads.iter().map(|value| self.program.values[*value].clone()).collect();
@@ -492,6 +509,9 @@ impl Placer<'_> {
             Doing::Loop { turns, body } => {
                 return self.turns(turns, body, &to, steps);
             }
+            Doing::Transfer { channel, to_host } => Action::Transfer { channel, to_host },
+            // Its token, of no bytes, is written after those it reads.
+            Doing::Token => Action::Zero,
             Doing::Choose { flags, frames } => {
                 steps.extend(to.iter().map(|tensor| Step { action: Action::Zero, reads: Vec::new(), writes: vec![*tensor] }));
                 for (flag, frame) in flags.iter().zip(frames) {

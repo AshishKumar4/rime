@@ -7,7 +7,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use rime_xla::loops::{Loops, Sort};
+use rime_xla::loops::{Loops, Phases, Sort};
 
 use crate::Error;
 use crate::exchange::{Exchange, Kind, reduced_as, together};
@@ -40,6 +40,9 @@ pub(crate) enum Doing {
     Node(Node),
     Kernel(Arc<Kernel>),
     Loops(Box<Loops>),
+    /// Loops one after another in one block: what it writes is what its phases store, in their order, and what it
+    /// reads what they are given ([`Phases::buffers`]).
+    Phases(Box<Phases>),
     /// One pass of a sort.
     Sort(Box<Sort>),
     /// Each of what it writes is what this device gets of what it reads at that place. All of a tensor is one row of
@@ -55,6 +58,12 @@ pub(crate) enum Doing {
     /// The frame of each flag that is not zero, which are among what it reads, as is what the frames use of the values
     /// around them. Each has the results, then what its flag is to be after it.
     Choose { flags: Vec<Value>, frames: Vec<Frame> },
+    /// Sends the first of what it reads to the host on `channel`, or receives from there the first of what it writes
+    /// where it is not `to_host`. The token it reads orders it after what made that, and the token it writes, what
+    /// takes that after it. It is done whether or not anything needs what it writes.
+    Transfer { channel: i64, to_host: bool },
+    /// A token after all it reads, which are tokens.
+    Token,
 }
 
 #[derive(Clone, Debug)]
@@ -75,8 +84,15 @@ impl Work {
         match &self.doing {
             Doing::Kernel(kernel) => kernel.updates.clone(),
             Doing::Loops(loops) => loops.in_place.clone(),
+            Doing::Phases(phases) => phases.in_place(),
             Doing::Loop { .. } => (0..self.writes.len()).map(|nth| (nth, nth)).collect(),
-            Doing::Node(_) | Doing::Sort(_) | Doing::Exchange(_) | Doing::Agreed { .. } | Doing::Choose { .. } => Vec::new(),
+            Doing::Node(_)
+            | Doing::Sort(_)
+            | Doing::Exchange(_)
+            | Doing::Agreed { .. }
+            | Doing::Choose { .. }
+            | Doing::Transfer { .. }
+            | Doing::Token => Vec::new(),
         }
     }
 
@@ -181,6 +197,7 @@ impl Writer<'_> {
                         continue;
                     }
                     Found::Nothing(why) => self.without.extend(why),
+                    Found::Loops => {}
                 }
             }
             match node.op {
@@ -236,6 +253,11 @@ impl Writer<'_> {
                     let reads = [flags.clone(), captured].concat();
                     work.push(Work { reads, writes: node.results, doing: Doing::Choose { flags, frames } });
                 }
+                Op::Send { channel } | Op::Recv { channel } => {
+                    let doing = Doing::Transfer { channel, to_host: matches!(node.op, Op::Send { .. }) };
+                    work.push(Work { reads: node.operands, writes: node.results, doing });
+                }
+                Op::After => work.push(Work { reads: node.operands, writes: node.results, doing: Doing::Token }),
                 _ => {
                     let reads = [&node.operands[..], &captured].concat();
                     work.push(Work { reads, writes: node.results.clone(), doing: Doing::Node(node) });
@@ -446,7 +468,7 @@ impl Frame {
         let mut needed: BTreeSet<Value> = self.results.iter().copied().collect();
         let mut kept: Vec<Work> = Vec::with_capacity(self.work.len());
         for work in std::mem::take(&mut self.work).into_iter().rev() {
-            if work.writes.iter().any(|value| needed.contains(value)) {
+            if matches!(work.doing, Doing::Transfer { .. }) || work.writes.iter().any(|value| needed.contains(value)) {
                 needed.extend(&work.reads);
                 kept.push(work);
             }
