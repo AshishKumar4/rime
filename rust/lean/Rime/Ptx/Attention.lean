@@ -2878,6 +2878,15 @@ private theorem pick_prefill_kv_spec
           | Ok res => simp only [WP.spec_ok]; exact hr1
           | Err _ => simp only [WP.spec_ok]
 
+/-- `hopper_rows_hold_values` never panics. -/
+@[step]
+private theorem hopper_rows_hold_values_spec (block_q value_dim : Std.U32) :
+    codegen.attention.plan.hopper_rows_hold_values block_q value_dim ⦃ _ => True ⦄ := by
+  unfold codegen.attention.plan.hopper_rows_hold_values
+  split
+  · simp only [WP.spec_ok]
+  · step as ⟨part, _⟩
+
 @[step]
 private theorem pick_prefill_rows_spec
     (req : codegen.attention.plan.AttentionPlanRequest)
@@ -2952,7 +2961,13 @@ private theorem pick_prefill_for_stages_spec
         rw [WP.spec_ok]; exact hr
     cases hfc : facts.family
     · exact h64
-    · exact pick_prefill_rows_spec req facts 128#u32 stages
+    · -- Two warpgroups' 128 rows where their registers hold the part of the values (`hopper_rows_hold_values`), else 64.
+      dsimp only
+      step as ⟨hold⟩
+      apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
+      · split <;> simp only [WP.spec_ok]
+      intro rows _
+      exact pick_prefill_rows_spec req facts rows stages
     · -- Two warpgroups of 128 rows where they fit, else the rows the Hopper and older tiles have.
       dsimp only
       step as ⟨r, hr⟩
@@ -4656,19 +4671,24 @@ private theorem pick_decode_key_tile_spec
 
 /-- A decode's tile has one warpgroup's rows or two (`decode_rows`). -/
 @[step]
-private theorem decode_rows_spec (family : codegen.legalize.NvidiaIsaFamily) (gqa_ratio seq_q : Std.U32) :
-    codegen.attention.plan.decode_rows family gqa_ratio seq_q ⦃ r => 64 ≤ r.val ∧ r.val ≤ 128 ⦄ := by
+private theorem decode_rows_spec (family : codegen.legalize.NvidiaIsaFamily) (gqa_ratio seq_q value_dim : Std.U32) :
+    codegen.attention.plan.decode_rows family gqa_ratio seq_q value_dim ⦃ r => 64 ≤ r.val ∧ r.val ≤ 128 ⦄ := by
   unfold codegen.attention.plan.decode_rows
   have hfit : (UScalar.cast .U64 gqa_ratio).val * (UScalar.cast .U64 seq_q).val ≤ U64.max := by
     have h1 : (UScalar.cast .U64 gqa_ratio).val ≤ U32.max := by scalar_tac
     have h2 : (UScalar.cast .U64 seq_q).val ≤ U32.max := by scalar_tac
     rw [U32.max_eq, U64.max_eq] at *
     have := Nat.mul_le_mul h1 h2; omega
-  cases family <;> simp only [Bool.false_eq_true, ↓reduceIte, lift, bind_ok, WP.spec_ok]
+  cases family <;> simp only [Bool.false_eq_true, ↓reduceIte, bind_ok, WP.spec_ok]
   all_goals first
     | scalar_tac
-    | (step as ⟨i2, _⟩
-       split <;> simp only [WP.spec_ok] <;> scalar_tac)
+    | (step as ⟨hold⟩
+       split
+       · simp only [lift, bind_ok]
+         step as ⟨i2, _⟩
+         split <;> simp only [WP.spec_ok] <;> scalar_tac
+       · simp only [WP.spec_ok]
+         scalar_tac)
 
 @[step]
 private theorem decode_tile_rows_spec (req : codegen.attention.plan.AttentionPlanRequest)
@@ -4677,7 +4697,7 @@ private theorem decode_tile_rows_spec (req : codegen.attention.plan.AttentionPla
   unfold codegen.attention.plan.decode_tile_rows
   split
   · rw [WP.spec_ok]; scalar_tac
-  · exact WP.spec_mono (decode_rows_spec family gqa_ratio req.seq_q) (fun r hr => by omega)
+  · exact WP.spec_mono (decode_rows_spec family gqa_ratio req.seq_q req.value_dim) (fun r hr => by omega)
 
 /-- A decode's tile request on the forward (`decode_tile_request`): the decode's own, of a walk over every key of its
 packed queries. -/

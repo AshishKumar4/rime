@@ -1276,13 +1276,9 @@ fn emit_span_pointers(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
         body.push("sub.u32 %r_sf_kv_last, %r_seq_kv, 1;".into());
     }
     if spans.bits {
-        // A row's words: `ceil(Skv / 32)`, or those a pool's operand holds (`key_words`). A batch row's, `words * Sq`,
+        // A row's words (`key_words`: `bits.shape[1]`). A batch row's, `words * Sq`,
         // pass 2^32 at long sequences: the offset is worked in 64 bits.
-        if spec.surface.cache.is_some_and(|cache| cache.pages.is_some()) {
-            body.push("ld.param.u32 %r_sf_words, [key_words];".into());
-        } else {
-            body.extend(["add.u32 %r_sf_words, %r_seq_kv, 31;".into(), "shr.u32 %r_sf_words, %r_sf_words, 5;".into()]);
-        }
+        body.push("ld.param.u32 %r_sf_words, [key_words];".into());
         body.extend([
             "ld.param.u64 %rd_sf_bits, [ptr_key_bits];".into(),
             "cvta.to.global.u64 %rd_sf_bits, %rd_sf_bits;".into(),

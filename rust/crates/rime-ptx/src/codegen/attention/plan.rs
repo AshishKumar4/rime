@@ -651,12 +651,22 @@ pub fn decode_merge_smem_bytes(splits: u32) -> Option<u32> {
     }
 }
 
+/// Whether a Hopper forward's tile of `block_q` rows holds its part of the values (`value_part`) in its consumer
+/// warpgroups' registers: one warpgroup's 64 rows any part, at 255 registers a thread beside the loader, and two
+/// warpgroups' a part of at most 128 columns, at 232 each (an output of 256 columns spilled 552 bytes a thread there,
+/// none at one warpgroup).
+pub const fn hopper_rows_hold_values(block_q: u32, value_dim: u32) -> bool {
+    block_q <= 64 || value_part(false, value_dim) <= 128
+}
+
 /// The rows of a forward tile that decodes `seq_q` queries of each of a group's `gqa_ratio` heads on `family`: one
 /// warpgroup's, Blackwell's product of 128 and 64 elsewhere, or two warpgroups of Hopper where the packed queries need
 /// them.
-const fn decode_rows(family: NvidiaIsaFamily, gqa_ratio: u32, seq_q: u32) -> u32 {
+const fn decode_rows(family: NvidiaIsaFamily, gqa_ratio: u32, seq_q: u32, value_dim: u32) -> u32 {
     if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        || matches!(family, NvidiaIsaFamily::HopperWgmmaTma) && gqa_ratio as u64 * seq_q as u64 > 64
+        || matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+            && hopper_rows_hold_values(128, value_dim)
+            && gqa_ratio as u64 * seq_q as u64 > 64
     {
         128
     } else {
@@ -667,7 +677,11 @@ const fn decode_rows(family: NvidiaIsaFamily, gqa_ratio: u32, seq_q: u32) -> u32
 /// The rows of a decode's forward tile: those asked for (`requested_block_q`, which the tile picker takes or refuses), else
 /// the family's for these heads (`decode_rows`).
 const fn decode_tile_rows(req: AttentionPlanRequest, family: NvidiaIsaFamily, gqa_ratio: u32) -> u32 {
-    if req.requested_block_q > 0 { req.requested_block_q } else { decode_rows(family, gqa_ratio, req.seq_q) }
+    if req.requested_block_q > 0 {
+        req.requested_block_q
+    } else {
+        decode_rows(family, gqa_ratio, req.seq_q, req.value_dim)
+    }
 }
 
 /// The query heads of a group (`gqa_ratio`) that a tile of `rows` rows, a power of two, packs: the most that divide both,
@@ -2178,7 +2192,9 @@ fn pick_prefill_for_stages(
                 Err(_) => Err(first_err),
             },
         },
-        NvidiaIsaFamily::HopperWgmmaTma => pick_prefill_rows(req, facts, 128, stages),
+        NvidiaIsaFamily::HopperWgmmaTma => {
+            pick_prefill_rows(req, facts, if hopper_rows_hold_values(128, req.value_dim) { 128 } else { 64 }, stages)
+        }
         _ => {
             let (bkv, res) = pick_prefill_kv(req, facts, false, 64, stages)?;
             Ok((64, bkv, res))
