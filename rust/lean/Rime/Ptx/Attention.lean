@@ -2734,20 +2734,23 @@ private theorem compute_prefill_smem_for_cfg_spec
                                             (cfg.walks_keys = true → n.val = vr.val) ∧ (cfg.walks_keys = false → n.val = 0))
                                           · split
                                             · rename_i hw
-                                              simp only [WP.spec_ok]
+                                              rw [WP.spec_ok]
                                               exact ⟨fun _ => rfl, fun h' => by rw [hw] at h'; cases h'⟩
                                             · rename_i hw
-                                              simp only [WP.spec_ok]
-                                              exact ⟨fun h' => absurd h' hw, fun _ => by decide⟩
+                                              rw [WP.spec_ok]
+                                              exact ⟨fun h' => absurd h' hw, fun _ => rfl⟩
                                           intro fl hfl
                                           apply WP.spec_bind (Pₘ := fun (n : U32) => v13.val ≤ n.val ∧ fl.val ≤ n.val)
                                           · split
                                             · rename_i hc
-                                              simp only [WP.spec_ok]
-                                              scalar_tac
+                                              have hlt := (UScalar.lt_equiv _ _).mp hc
+                                              rw [WP.spec_ok]
+                                              exact ⟨Nat.le_of_lt hlt, Nat.le_refl _⟩
                                             · rename_i hc
-                                              simp only [WP.spec_ok]
-                                              scalar_tac
+                                              have hge : fl.val ≤ v13.val :=
+                                                Nat.le_of_not_lt (fun h => hc ((UScalar.lt_equiv _ _).mpr h))
+                                              rw [WP.spec_ok]
+                                              exact ⟨Nat.le_refl _, hge⟩
                                           intro s3 hs3
                                           -- A third tile of probabilities, where the CTA holds one.
                                           apply WP.spec_bind (owns_probability_tile_spec cfg.family cfg.block_kv cfg.head_dim

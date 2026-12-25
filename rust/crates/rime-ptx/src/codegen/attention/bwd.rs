@@ -2572,7 +2572,6 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
         ]);
         emit_halves_tiles(&mut body, spec, ("%r_do_addr", "%r_dhi_addr", LO_HALF), threads, "DQH", (true, true));
     }
-    body.extend(["mov.u32 %r_iter_phase, 0;".into(), "setp.ne.u32 %p_scored, %r_tid, %r_tid;".into()]);
     // A tile's scores and `dP`, side by side, from thread 32, of the keys and values at `k` and `v`.
     let score = |body: &mut Vec<String>, (k, v): (&str, &str)| {
         emit_tcgen05_gemm_issue(
@@ -2592,18 +2591,115 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
         );
         emit_dp_product(body, spec, DpFamily::Tcgen05 { bar_off: dp_bar }, (grad_addr, v), "%r_tmem_dp", (0, spec.block_kv));
     };
-    // Whether the ring holds the next tile once this one is through: with two stages or more, every tile past the first
-    // has landed or is on its way by then (`emit_query_ring`).
-    let skips = bwd_skips_bits(spec);
-    let step = |body: &mut Vec<String>| {
-        surface::emit_span_bits(body, spec, "0", "%r_kv_base", None);
-        // The tile's scores and `dP`, where the tile before did not issue them.
-        body.push("@%p_scored bra L_DQ_SCORED;".into());
+    // The ring of tiles of keys and values: thread 0 loads, thread 32 multiplies, and no meeting of the CTA comes between
+    // a stage's refill and the next tile's scores, so that neither waits for what only the other needs (as the walk of
+    // the queries' ring, `build_blackwell_tcgen05_attn_bwd_kernel`). A tile's scores issue as the tile before's part of
+    // `dQ` multiplies; its stage refills once that part has read it, and `dS` is rewritten once it has.
+    let skip = bwd_skips_bits(spec);
+    let active = skip.then_some(BwdSkipSmem::of(spec, slots_off, threads).active_q_off);
+    let stride = ring_a + ring_b;
+    emit_tile_count(&mut body, spec, threads, slots_off);
+    body.extend([
+        format!("add.u32 %r_q_slots, %r_smem32, {q_off};"),
+        format!("add.u32 %r_q_bars, %r_smem32, {q_bars_off};"),
+        "mov.u32 %r_iter_phase, 0;".into(),
+        "mov.u32 %r_load_stage, 0;".into(),
+        "mov.u32 %r_stage, 0;".into(),
+        "mov.u32 %r_par, 0;".into(),
+        // Thread 32's products read the held query tile and output gradient.
+        "@!%p_mma bra L_DQ_HELD;".into(),
+        "L_DQ_HELD_WAIT:".into(),
+        format!("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_done, [%r_smem32 + {held_bar}], 0;"),
+        "@!%p_done bra L_DQ_HELD_WAIT;".into(),
+        "L_DQ_HELD:".into(),
+    ]);
+    // Thread 0 loads tile `%r_load_tile`, if there is one, into stage `%r_load_stage`.
+    let load_tile = |body: &mut Vec<String>, done: &str| {
+        body.extend([
+            "setp.lt.u32 %p_loads, %r_load_tile, %r_tiles;".into(),
+            "and.pred %p_loads, %p_loads, %p_w0;".into(),
+            format!("@!%p_loads bra {done};"),
+            format!("mad.lo.u32 %r_load_slot, %r_load_stage, {stride}, %r_q_slots;"),
+            format!("add.u32 %r_load_do, %r_load_slot, {ring_a};"),
+            "shl.b32 %r_load_bar, %r_load_stage, 3;".into(),
+            "add.u32 %r_load_bar, %r_load_bar, %r_q_bars;".into(),
+        ]);
+        emit_tile_tma(body, spec, "%r_load_tile", ["%r_load_slot", "%r_load_do"], "%r_load_bar", active, None);
+        body.extend([
+            "add.u32 %r_load_tile, %r_load_tile, 1;".into(),
+            "add.u32 %r_load_stage, %r_load_stage, 1;".into(),
+            format!("setp.eq.u32 %p_loads, %r_load_stage, {};", spec.stages),
+            "@%p_loads mov.u32 %r_load_stage, 0;".into(),
+            format!("{done}:"),
+        ]);
+    };
+    // Thread 32 issues tile `%r_kidx`'s scores and `dP`, if there is one, once its stage (`%r_stage`) lands.
+    let score_tile = |body: &mut Vec<String>, tag: &str| {
+        body.extend([
+            "setp.lt.u32 %p_dq_next, %r_kidx, %r_tiles;".into(),
+            "and.pred %p_dq_next, %p_dq_next, %p_mma;".into(),
+            format!("@!%p_dq_next bra L_DQ_SCORED_{tag};"),
+            format!("mad.lo.u32 %r_k_addr, %r_stage, {stride}, %r_q_slots;"),
+            format!("add.u32 %r_v_addr, %r_k_addr, {ring_a};"),
+            "shl.b32 %r_dq_nbar, %r_stage, 3;".into(),
+            "add.u32 %r_dq_nbar, %r_dq_nbar, %r_q_bars;".into(),
+            format!("L_DQ_LANDS_{tag}:"),
+            "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_done, [%r_dq_nbar], %r_par;".into(),
+            format!("@!%p_done bra L_DQ_LANDS_{tag};"),
+        ]);
         score(body, ("%r_k_addr", "%r_v_addr"));
-        body.extend(["L_DQ_SCORED:".into(), "setp.ne.u32 %p_scored, %r_tid, %r_tid;".into()]);
-        emit_mbarrier_wait_phase(body, s_bar, "%r_iter_phase", false, "DQ_S");
-        emit_mbarrier_wait_phase(body, dp_bar, "%r_iter_phase", false, "DQ_DP");
+        body.push(format!("L_DQ_SCORED_{tag}:"));
+    };
+    // The tile before's part of `dQ` has landed: its stage refills and `dS` is free.
+    let landed = |body: &mut Vec<String>, tag: &str| {
+        emit_mbarrier_wait_phase(body, dq_bar, "%r_iter_phase", true, tag);
         body.push("tcgen05.fence::after_thread_sync;".into());
+    };
+    if skip {
+        // Each chunk of `BWD_Q_CHUNK` tiles of keys, those its bits reach (`emit_scan_active_q_chunk`), the ring drained
+        // between chunks, whose list of tiles the next scan writes over.
+        body.extend([
+            "mov.u32 %r_q_tiles_tot, %r_q_tiles;".into(),
+            "mov.u32 %r_qchunk, 0;".into(),
+            "L_DQ_CHUNK:".into(),
+            "setp.ge.u32 %p_q_end, %r_qchunk, %r_q_tiles_tot;".into(),
+            "@%p_q_end bra L_DQ_WALKED;".into(),
+        ]);
+        emit_scan_active_q_chunk(&mut body, spec, BwdSkipSmem::of(spec, slots_off, threads), "DQ");
+        body.extend([
+            "setp.eq.u32 %p_q_end, %r_n_active, 0;".into(),
+            "@%p_q_end bra L_DQ_CHUNK_NEXT;".into(),
+            "mov.u32 %r_q_tiles, %r_n_active;".into(),
+            "mov.u32 %r_tiles, %r_n_active;".into(),
+        ]);
+    }
+    body.extend(["mov.u32 %r_load_tile, 0;".into(), "mov.u32 %r_kidx, 0;".into()]);
+    for stage in 0..spec.stages {
+        load_tile(&mut body, &format!("L_DQ_PREFILLED_{stage}"));
+    }
+    score_tile(&mut body, "FIRST");
+    body.extend([
+        "L_DQ_LOOP:".into(),
+        "setp.ge.u32 %p_q_end, %r_kidx, %r_tiles;".into(),
+        "@%p_q_end bra L_DQ_DRAIN;".into(),
+        "setp.eq.u32 %p_q_end, %r_kidx, 0;".into(),
+        "@%p_q_end bra L_DQ_FIRST;".into(),
+    ]);
+    landed(&mut body, "DQ_BEFORE");
+    if spec.most_tiles() > spec.stages {
+        load_tile(&mut body, "L_DQ_REFILLED");
+    }
+    body.extend([
+        "L_DQ_FIRST:".into(),
+        format!("mad.lo.u32 %r_k_addr, %r_stage, {stride}, %r_q_slots;"),
+    ]);
+    emit_tile_origin(&mut body, spec, "%r_kidx", ("%r_kv_base", "%r_load_bh", "%r_load_head"), active);
+    surface::emit_span_bits(&mut body, spec, "0", "%r_kv_base", None);
+    emit_mbarrier_wait_phase(&mut body, s_bar, "%r_iter_phase", false, "DQ_S");
+    emit_mbarrier_wait_phase(&mut body, dp_bar, "%r_iter_phase", false, "DQ_DP");
+    body.push("tcgen05.fence::after_thread_sync;".into());
+    {
+        let body = &mut body;
         // Each chunk of eight keys: the row's probabilities and `dS` of its scores and `dP` at once, into `dS`'s tile.
         for chunk in 0..s_col_chunks {
             let col_base = chunk * 8;
@@ -2660,63 +2756,56 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
                 Some("%p_active_q"),
             );
         }
+    }
+    body.extend([
+        "fence.proxy.async.shared::cta;".into(),
+        "tcgen05.fence::before_thread_sync;".into(),
+        "bar.sync 0;".into(),
+        "tcgen05.fence::after_thread_sync;".into(),
+    ]);
+    // The tile's part of `dQ`, onto the walk's so far, then the next tile's scores while it multiplies.
+    emit_tcgen05_gemm_issue(
+        &mut body,
+        spec.dtype,
+        spec.block_q,
+        head_cols,
+        spec.block_kv,
+        false,
+        true,
+        p_swizzle,
+        d_swizzle,
+        &[("%r_ds_addr", "%r_k_addr")],
+        "%r_tmem_dq",
+        "%p_acc_dq",
+        dq_bar,
+    );
+    body.extend([
+        "setp.eq.u32 %p_acc_dq, %r_tid, %r_tid;".into(),
+        "add.u32 %r_stage, %r_stage, 1;".into(),
+        format!("setp.eq.u32 %p_wrap, %r_stage, {};", spec.stages),
+        "@%p_wrap mov.u32 %r_stage, 0;".into(),
+        "@%p_wrap xor.b32 %r_par, %r_par, 1;".into(),
+        "add.u32 %r_kidx, %r_kidx, 1;".into(),
+    ]);
+    score_tile(&mut body, "NEXT");
+    body.extend(["bra L_DQ_LOOP;".into(), "L_DQ_DRAIN:".into(), "setp.eq.u32 %p_q_end, %r_kidx, 0;".into(), "@%p_q_end bra L_DQ_DRAINED;".into()]);
+    landed(&mut body, "DQ_LAST");
+    body.push("L_DQ_DRAINED:".into());
+    if skip {
         body.extend([
-            "fence.proxy.async.shared::cta;".into(),
-            "tcgen05.fence::before_thread_sync;".into(),
             "bar.sync 0;".into(),
-            "tcgen05.fence::after_thread_sync;".into(),
+            "L_DQ_CHUNK_NEXT:".into(),
+            format!("add.u32 %r_qchunk, %r_qchunk, {BWD_Q_CHUNK};"),
+            "bra L_DQ_CHUNK;".into(),
+            "L_DQ_WALKED:".into(),
         ]);
-        // The tile's part of `dQ`, onto the walk's so far; the stage and `dS` are free once it lands.
-        emit_tcgen05_gemm_issue(
-            body,
-            spec.dtype,
-            spec.block_q,
-            head_cols,
-            spec.block_kv,
-            false,
-            true,
-            p_swizzle,
-            d_swizzle,
-            &[("%r_ds_addr", "%r_k_addr")],
-            "%r_tmem_dq",
-            "%p_acc_dq",
-            dq_bar,
-        );
-        // The next tile's scores and `dP` while this tile's part of `dQ` multiplies, which they do not read: thread 32
-        // issues them once their stage lands, before any thread waits for `dQ`.
-        if spec.stages > 1 {
-            body.extend([
-                "add.u32 %r_dq_nstage, %r_stage, 1;".into(),
-                format!("setp.eq.u32 %p_dq_next, %r_dq_nstage, {};", spec.stages),
-                "@%p_dq_next mov.u32 %r_dq_nstage, 0;".into(),
-                "selp.u32 %r_dq_npar, 1, 0, %p_dq_next;".into(),
-                "xor.b32 %r_dq_npar, %r_dq_npar, %r_par;".into(),
-                format!("mad.lo.u32 %r_dq_nk, %r_dq_nstage, {}, %r_q_slots;", ring_a + ring_b),
-                format!("add.u32 %r_dq_nv, %r_dq_nk, {ring_a};"),
-                "shl.b32 %r_dq_nbar, %r_dq_nstage, 3;".into(),
-                "add.u32 %r_dq_nbar, %r_dq_nbar, %r_q_bars;".into(),
-            ]);
-            if skips {
-                body.push("setp.gt.u32 %p_dq_next, %r_rem0, 1;".into());
-            } else {
-                body.extend(["add.u32 %r_dq_nstage, %r_kidx, 1;".into(), "setp.lt.u32 %p_dq_next, %r_dq_nstage, %r_tiles;".into()]);
-            }
-            body.extend([
-                "@!%p_dq_next bra L_DQ_NO_NEXT;".into(),
-                "@!%p_mma bra L_DQ_NEXT_LANDED;".into(),
-                "L_DQ_NEXT_WAIT:".into(),
-                "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_done, [%r_dq_nbar], %r_dq_npar;".into(),
-                "@!%p_done bra L_DQ_NEXT_WAIT;".into(),
-                "L_DQ_NEXT_LANDED:".into(),
-            ]);
-            score(body, ("%r_dq_nk", "%r_dq_nv"));
-            body.extend(["setp.eq.u32 %p_scored, %r_tid, %r_tid;".into(), "L_DQ_NO_NEXT:".into()]);
-        }
-        // The stage and `dS` are free once this tile's part of `dQ` has landed.
-        emit_mbarrier_wait_phase(body, dq_bar, "%r_iter_phase", true, "DQ_DQ");
-        body.extend(["tcgen05.fence::after_thread_sync;".into(), "setp.eq.u32 %p_acc_dq, %r_tid, %r_tid;".into()]);
-    };
-    emit_query_ring(&mut body, spec, (q_off, q_bars_off), (threads, slots_off), None, &[(&step, &|_| {})]);
+    }
+    // The held tiles have landed before `dQ`'s stage writes over them, which a CTA that walked no tile has not seen.
+    body.extend([
+        "L_DQ_HELD_LAST:".into(),
+        format!("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_done, [%r_smem32 + {held_bar}], 0;"),
+        "@!%p_done bra L_DQ_HELD_LAST;".into(),
+    ]);
     // Once through: the row's sum of a separable bias's gradient, which no other CTA adds into, then `dQ` staged a row a
     // thread over the tiles the walk held and its ring, nothing where it walked no tile.
     if rows {
@@ -2767,10 +2856,10 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
                 PtxType::Pred,
                 &[
                     "%p_w0", "%p_alloc", "%p_done", "%p_active_q", "%p_acc_zero", "%p_acc_one", "%p_acc_dq", "%p_mma", "%p_in_q", "%p_load_q",
-                    "%p_mask", "%p_m2", "%p_scored", "%p_dq_next",
+                    "%p_mask", "%p_m2", "%p_dq_next", "%p_q_end",
                 ],
             ),
-            PtxRegDecl::named(PtxType::U32, &["%r_dq_nstage", "%r_dq_npar", "%r_dq_nk", "%r_dq_nv", "%r_dq_nbar"]),
+            PtxRegDecl::named(PtxType::U32, &["%r_dq_nbar"]),
             PtxRegDecl::bank(PtxType::B32, "%r_p", 4),
             PtxRegDecl::named(PtxType::B32, &["%r_tmem_dq", "%r_tmem_s", "%r_tmem_dp", "%r_idesc", "%r_cvt"]),
             PtxRegDecl::bank(PtxType::B16, "%h_p", 4),
