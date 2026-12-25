@@ -3352,8 +3352,11 @@ fn emit_query_grads_out(
     (scratch, stage_off): (&str, u32),
     threads: u32,
 ) {
+    body.push("bar.sync 0;".into());
     // A row's four lanes share a group, which its first leads (as a walk of the queries' steps set it).
-    body.extend(["bar.sync 0;".into(), "setp.eq.u32 %p_lead_row, %r_col_lane, 0;".into()]);
+    if surface::bias_sums_rows(spec) {
+        body.push("setp.eq.u32 %p_lead_row, %r_col_lane, 0;".into());
+    }
     emit_two_row_bias_rows(body, spec, grid, scratch, "QG");
     let pitch = query_grads_pitch(spec.head_cols());
     body.extend([
