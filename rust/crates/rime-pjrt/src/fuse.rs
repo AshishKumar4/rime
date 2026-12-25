@@ -666,17 +666,19 @@ fn join(before: Work, next: Work) -> Work {
     };
     // An input that loops update is theirs alone: one that also reads the value as it was before has it as another.
     let updated = |loops: &Loops| -> Vec<usize> { loops.in_place.iter().map(|(_, input)| *input).collect() };
-    let (theirs_updated, mine_updated) = (updated(&theirs), updated(&mine));
+    let (theirs_updated, mut kept_apart) = (updated(&theirs), updated(&mine));
     let mut reads = before.reads;
     let mut inputs = Vec::with_capacity(next.reads.len());
     for (nth, value) in next.reads.iter().enumerate() {
-        let shared = (!theirs_updated.contains(&nth))
-            .then(|| (0..reads.len()).find(|at| reads[*at] == *value && !mine_updated.contains(at)))
-            .flatten();
-        let at = shared.unwrap_or_else(|| {
+        let apart = theirs_updated.contains(&nth);
+        let shared = (!apart).then(|| (0..reads.len()).find(|at| reads[*at] == *value && !kept_apart.contains(at)));
+        let at = shared.flatten().unwrap_or_else(|| {
             reads.push(*value);
             reads.len() - 1
         });
+        if apart {
+            kept_apart.push(at);
+        }
         inputs.push(at);
     }
     let writes = [before.writes, next.writes].concat();
