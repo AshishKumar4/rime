@@ -2313,9 +2313,10 @@ fn emit_two_row_gradient_writes(
     }
 }
 
-/// Emits one complete Hopper SS `wgmma.mma_async` contraction across `k_dim` into `reg_list`. The warpgroup takes B's
-/// columns `first..first + n_cols` of its `tile_n` (its column group's part, `WarpGrid::parts`): K-major, rows from `first`
-/// on; MN-major, from the atom `first` starts (a part is of whole atoms).
+/// Emits one complete Hopper SS `wgmma.mma_async` contraction across `k_dim` into `reg_list`, as a group of its own that
+/// the caller waits for where it reads the product or frees its operands, so that products issue back to back. The
+/// warpgroup takes B's columns `first..first + n_cols` of its `tile_n` (its column group's part, `WarpGrid::parts`):
+/// K-major, rows from `first` on; MN-major, from the atom `first` starts (a part is of whole atoms).
 #[allow(clippy::too_many_arguments)]
 fn emit_hopper_wgmma_ss(
     body: &mut Vec<String>,
@@ -2371,7 +2372,6 @@ fn emit_hopper_wgmma_ss(
     ));
     }
     body.push("wgmma.commit_group.sync.aligned;".into());
-    body.push("wgmma.wait_group.sync.aligned 0;".into());
 }
 
 /// Hopper (`sm_90a`) KV-stationary FlashAttention-3 Backward (`dQ`, `dK`, `dV`) via TMA + SS WGMMA. Each of its
@@ -2535,6 +2535,8 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                 emit_dp_product(body, spec, DpFamily::Wgmma, (grad_addr, "%r_v_addr"), &list("%f_dp", len), (first, len));
             }
         });
+        // The scores' and `dP`'s products issue back to back, and the softmax waits for both.
+        body.push("wgmma.wait_group.sync.aligned 0;".into());
         // 3. Softmax + softcap deriv + mask -> stage P & dS to SMEM
         emit_two_row_bwd_p_and_ds_stage(body, spec, true, p_swizzle, grid, pass);
         // 4. dV += P^T @ dO  and  5. dK += dS^T @ Q (MN-major × MN-major into stationary regs), each warpgroup its part
@@ -2571,8 +2573,10 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                 );
             });
         }
-        // 6. dQ_tile = dS @ K (K-major × MN-major) -> atomic add into ptr_dq; a delta call made `D` instead.
+        // 6. dQ_tile = dS @ K (K-major × MN-major) -> atomic add into ptr_dq; a delta call made `D` instead. `dV`'s, `dK`'s
+        // and `dQ`'s products issue back to back, and the next tile's `P` and `dS` (or the gradients' writes) wait for them.
         if spec.surface.delta || !pass.keys() {
+            body.push("wgmma.wait_group.sync.aligned 0;".into());
             return;
         }
         grid.emit_parts(body, &d_parts, "HP_DQ", |body, first, len| {
@@ -2587,6 +2591,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                 false,
             );
         });
+        body.push("wgmma.wait_group.sync.aligned 0;".into());
         // The warpgroups' products are done with `dS` (each waits for its group), all of them once the CTA meets.
         emit_ordered_columns(body, spec, grid, "%r_ds_addr", grid.cols > 1, "HP");
         emit_turn_wait(body, spec, "HP");
@@ -4033,6 +4038,9 @@ pub(super) fn build_attention_delta_kernel(
                     };
                     emit_dp_product(body, spec, dp_family, ("%r_do_addr", "%r_o_addr"), &dst, (first, len));
                 });
+                if matches!(dp_family, DpFamily::Wgmma) {
+                    body.push("wgmma.wait_group.sync.aligned 0;".into());
+                }
                 // A thread's columns: its lane's pair in each group of 8 of its column group's part (parts alike).
                 body.extend(["mad.lo.u32 %r_local_q, %r_wrow, 16, %r_group;".into(), "shl.b32 %r_dcol, %r_col_lane, 1;".into()]);
                 if grid.cols > 1 {
