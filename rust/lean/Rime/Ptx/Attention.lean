@@ -1231,7 +1231,7 @@ private theorem halves_bytes_spec (family : codegen.legalize.NvidiaIsaFamily) (d
           have hv := attn_u32_checked_mul_some hm
           have h2 : (2#u32 : U32).val = 2 := by decide
           have hc : (true = true ∧ halvesTiled family = true) := ⟨rfl, ht.symm⟩
-          simp only [WP.spec_ok, halvesBytes, hc, ↓reduceIte]
+          simp only [WP.spec_ok, halvesBytes, hc, and_self, ↓reduceIte]
           rw [hv, h2, hr]
           omega
 
@@ -1275,7 +1275,7 @@ private theorem delta_grad_bytes_spec (family : codegen.legalize.NvidiaIsaFamily
       | Err _ => trivial
       | Ok b =>
         have hc : (true = true ∧ halvesTiled family = true) := ⟨rfl, ht.symm⟩
-        simp only [deltaGradBytes, hc, ↓reduceIte]
+        simp only [deltaGradBytes, hc, and_self, ↓reduceIte]
         exact hr
 
 @[step]
