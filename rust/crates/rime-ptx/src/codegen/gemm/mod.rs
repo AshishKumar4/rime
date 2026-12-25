@@ -7501,6 +7501,128 @@ mod tests {
     }
 
     #[test]
+    fn an_ampere_n_minor_b_copied_as_it_lies_and_read_across_its_rows_behavioral_ptx_eval() {
+        // Row 20047: an `mma.sync` stage of an N-minor bf16 B is its rows as they lie, copied 16 bytes at a time
+        // (or element by element where its rows lie unaligned) and read by `ldmatrix.trans`: each product is
+        // A times B, past every tail of K, of N and of a group.
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid,
+        };
+        use crate::codegen::tma::BufferDType;
+
+        let base = base_stage4_req();
+        let draw = |count: usize, salt: usize| -> Vec<f32> {
+            (0..count)
+                .map(|i| bf16_to_f32(f32_to_bf16((((i * (2 * salt + 1) + salt) % 13) as f32 - 6.0) * 0.125)))
+                .collect()
+        };
+        // Dense: K = 37 past a step, N = 40 (rows 16-byte aligned) and N = 26 (not) past a tile.
+        for (m, n, k) in [(19usize, 40usize, 37usize), (19, 26, 37)] {
+            let req = GemmPlanRequest {
+                output_dtype: GemmOutputDType::F32,
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+                persistent: true,
+                uses_pdl: false,
+                ..base
+            };
+            let kern = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm80,
+            req,
+            b_kn: true, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+            .unwrap();
+            let (a, b) = (draw(m * k, 1), draw(k * n, 2));
+            // The grid its ABI certifies at these buffers (`FormalKernelAbi::eval_launch`): the persistent walk
+            // strides its tiles by the blocks its plan launches.
+            let (mu, nu, ku) = (m as u64, n as u64, k as u64);
+            let args = [buf2(BufferDType::Bf16, mu, ku), buf2(BufferDType::Bf16, ku, nu)];
+            let rets = [buf2(BufferDType::F32, mu, nu)];
+            let grid = kern.formal_abi.eval_launch(TargetSm::Sm80, &args, &rets, &[], None)
+                .unwrap_or_else(|error| panic!("dense {m}x{n}x{k}: {error:?}"))
+                .grid();
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [grid[0], grid[1]],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &[
+                    ("p_a", ParamVal::Buf(0)),
+                    ("p_b", ParamVal::Buf(1)),
+                    ("p_out", ParamVal::Buf(2)),
+                    ("p_m", ParamVal::U32(m as u32)),
+                    ("p_n", ParamVal::U32(n as u32)),
+                    ("p_k", ParamVal::U32(k as u32)),
+                ],
+                vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; m * n * 4]],
+            );
+            let out = read_f32s(&res.buffers[2]);
+            for r in 0..m {
+                for c in 0..n {
+                    let want: f64 = (0..k).map(|i| a[r * k + i] as f64 * b[i * n + c] as f64).sum();
+                    let got = out[r * n + c] as f64;
+                    assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "dense {m}x{n}x{k} ({r},{c}): {got} vs {want}");
+                }
+            }
+        }
+        // Grouped: rows gathered over three matrices `W[3, 48, 72]`, the second group empty.
+        let (groups, n, k, m_src, m_out) = (3usize, 72usize, 48usize, 10usize, 12usize);
+        let req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm,
+            output_dtype: GemmOutputDType::F32,
+            gather_mode: GemmGatherMode::GatheredRows,
+            m: m_out as u32,
+            n: n as u32,
+            k: k as u32,
+            groups: groups as u32,
+            persistent: true,
+            uses_pdl: false,
+            ..base
+        };
+        let kern = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm80,
+        req,
+        b_kn: true, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+        .unwrap();
+        // The persistent walk strides its tiles by the blocks its plan launches: four tiles, two of each group.
+        let (plan, _) =
+            derive_gemm_plan_for_layout(req, NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap(), (true, 1), GemmReads::NONE)
+                .unwrap();
+        let ctas = plan.active_ctas;
+        let (a, w) = (draw(m_src * k, 3), draw(groups * k * n, 4));
+        let offsets: [i32; 4] = [0, 5, 5, 12];
+        let gather: [i32; 12] = [9, 0, 4, 2, 7, 1, 8, 3, 6, 5, 2, 0];
+        let words = |values: &[i32]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let res = run_ptx_grid(
+            &kern.ptx_text,
+            [ctas, 1],
+            kern.threads_per_block,
+            kern.smem_bytes,
+            &[
+                ("p_a", ParamVal::Buf(0)),
+                ("p_w", ParamVal::Buf(1)),
+                ("p_offsets", ParamVal::Buf(2)),
+                ("p_gather", ParamVal::Buf(3)),
+                ("p_out", ParamVal::Buf(4)),
+                ("p_groups", ParamVal::U32(groups as u32)),
+                ("p_n", ParamVal::U32(n as u32)),
+                ("p_k", ParamVal::U32(k as u32)),
+                ("p_m_src", ParamVal::U32(m_src as u32)),
+                ("p_m_out", ParamVal::U32(m_out as u32)),
+            ],
+            vec![bf16_bytes(&a), bf16_bytes(&w), words(&offsets), words(&gather), vec![0u8; m_out * n * 4]],
+        );
+        let out = read_f32s(&res.buffers[4]);
+        for t in 0..m_out {
+            let group = if t < 5 { 0 } else { 2 };
+            let row = gather[t] as usize;
+            for c in 0..n {
+                let want: f64 = (0..k).map(|i| a[row * k + i] as f64 * w[(group * k + i) * n + c] as f64).sum();
+                let got = out[t * n + c] as f64;
+                assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "grouped ({t},{c}): {got} vs {want}");
+            }
+        }
+    }
+
+    #[test]
     fn epilogue_tensor_and_column_scales_behavioral_ptx_eval_dense_and_grouped_swiglu() {
         use crate::codegen::machine::launch::{
             ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_f32s, run_ptx_grid,
