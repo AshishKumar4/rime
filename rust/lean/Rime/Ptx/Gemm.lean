@@ -5914,7 +5914,7 @@ private theorem plan_weight_only_mxfp8_gmm_spec
     simp only at htm_eq htn_v htk_v
     try dsimp only
     by_cases hgt : 128#u32 > facts.max_threads_per_block
-    · simp only [hgt, ↓reduceIte, WP.spec_ok]
+    · simp only [hgt, ↓reduceIte]
     · simp only [hgt, ↓reduceIte]
       have htpbhw : (128#u32).val ≤ facts.max_threads_per_block.val := by scalar_tac
       have htm_tk_hi : tile_m.val * tile_k.val ≤ 16 * 64 := by
@@ -5940,14 +5940,11 @@ private theorem plan_weight_only_mxfp8_gmm_spec
       step as ⟨rb, hrb⟩
       cases rb with
       | Err e => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
-      | Ok b =>
+      | Ok ring =>
         simp only [try_branch_ok, bind_ok]
-        obtain ⟨stages, v, smem_bytes⟩ := b
         obtain ⟨hst1, hst6, hv_pos, hv_mod, hsm_eq, hsm_le, _, _⟩ := hrb
-        simp only at hst1 hst6 hv_pos hv_mod hsm_eq hsm_le
-        try dsimp only
-        have hmk_ok : ∀ (st sm act : U32),
-            1 ≤ st.val → st.val ≤ 6 →
+        have hmk_ok : ∀ (st v sm act : U32),
+            1 ≤ st.val → st.val ≤ 6 → v.val > 0 → v.val % 1024 = 0 →
             sm.val = v.val * st.val + 1024 → sm.val ≤ facts.max_smem_bytes.val →
             1 ≤ act.val →
             GemmPlanOk {
@@ -5957,7 +5954,7 @@ private theorem plan_weight_only_mxfp8_gmm_spec
               tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
               pingpong := false, persistent := true, uses_clc := false, uses_tma := false, b_uses_tma := false,
               splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := act } req facts := by
-          intro st sm act hst1 hst6 hsm_eq hsm_le hact1
+          intro st v sm act hst1 hst6 hv_pos hv_mod hsm_eq hsm_le hact1
           have hnmt : ¬ MultipliesTiles req := by simp [MultipliesTiles, hgm, hwo]
           unfold GemmPlanOk; dsimp only
           exact ⟨rfl, by omega, (fun h => absurd hwo h.2.2), (fun _ => ⟨htm_eq, htn_v, htk_v⟩),
@@ -5973,11 +5970,11 @@ private theorem plan_weight_only_mxfp8_gmm_spec
             (fun h => whole_as_asked h hwhole),
             (fun h => by rw [hgm] at h; rcases h with h | h <;> cases h), by decide⟩
         by_cases hmp0 : facts.multiprocessors = 0#u32
-        · simp only [hmp0, ↓reduceIte, WP.spec_ok]
-          exact hmk_ok stages smem_bytes 1#u32 hst1 hst6 hsm_eq hsm_le (by decide)
-        · simp only [hmp0, ↓reduceIte, WP.spec_ok]
+        · simp only [hmp0, ↓reduceIte]
+          exact hmk_ok ring.1 ring.2.1 ring.2.2 1#u32 hst1 hst6 hv_pos hv_mod hsm_eq hsm_le (by decide)
+        · simp only [hmp0, ↓reduceIte]
           have hmp1 : 1 ≤ facts.multiprocessors.val := by scalar_tac
-          exact hmk_ok stages smem_bytes facts.multiprocessors hst1 hst6 hsm_eq hsm_le hmp1
+          exact hmk_ok ring.1 ring.2.1 ring.2.2 facts.multiprocessors hst1 hst6 hv_pos hv_mod hsm_eq hsm_le hmp1
 /-- TMA loads the `dY` of a kernel gradient whose operands lie MN-major only on a family of tensor cores. -/
 @[step]
 private theorem gemm_a_rows_tma_aligned_spec (req : codegen.gemm.plan.GemmPlanRequest)

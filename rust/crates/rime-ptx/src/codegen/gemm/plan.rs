@@ -2745,21 +2745,21 @@ fn plan_weight_only_mxfp8_gmm(
     let w_codes_bytes = tile_n * tile_k;
     let w_scales_bytes = tile_n * (tile_k / 32);
     let raw_stage = a_bytes + w_codes_bytes + w_scales_bytes;
-    let (stages, stage_stride_bytes, smem_bytes) =
-        gemm_stage_budget_of(raw_stage, facts.max_smem_bytes, req.requested_stages)?;
+    // Its ring: `(stages, stage_stride_bytes, smem_bytes)`.
+    let ring = gemm_stage_budget_of(raw_stage, facts.max_smem_bytes, req.requested_stages)?;
     let active_ctas = if facts.multiprocessors == 0 { 1 } else { facts.multiprocessors };
     Ok(GemmLaunchPlan {
         family: facts.family,
         tile_m,
         tile_n,
         tile_k,
-        stages,
+        stages: ring.0,
         cluster_ctas: 1,
         uses_cta_group_2: false,
         warpgroups: 1,
         threads_per_block,
-        stage_stride_bytes,
-        smem_bytes,
+        stage_stride_bytes: ring.1,
+        smem_bytes: ring.2,
         tmem_columns: 0,
         tmem_turns: 1,
         grid_block_n: 1,
