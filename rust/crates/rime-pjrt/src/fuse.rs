@@ -527,6 +527,13 @@ impl Fuser<'_> {
             Doing::Phases(_) => true,
             _ => false,
         };
+        // What a work is as a phase: itself where it is small, or loops with their folds taken alone (`alone`) where
+        // they update nothing in place, which is what is small only is copied for.
+        let phase = |work: &Work| match &work.doing {
+            _ if small(work) => Some(None),
+            Doing::Loops(loops) if loops.in_place.is_empty() => alone(loops, device).map(Some),
+            _ => None,
+        };
         let same = std::mem::take(&mut self.same);
         let is = |value: Value| {
             let mut value = value;
@@ -580,7 +587,7 @@ impl Fuser<'_> {
                     }
                 }
             }
-            let joins = chained.last().is_some_and(|before| {
+            let joins = chained.last().and_then(|before| {
                 let waits = next.reads.iter().any(|value| before.writes.contains(value));
                 // Each of its inputs that no phase before it stores is given to the kernel, and each that it updates
                 // is given or no more after it.
@@ -592,15 +599,21 @@ impl Fuser<'_> {
                     given.contains(&input) || (over(value) && next.reads.iter().filter(|read| **read == value).count() == 1)
                 });
                 let own = !renamed(before, &next);
-                waits && fits && updates && own && small(before) && small(&next) && matches!(next.doing, Doing::Loops(_))
-            });
-            match chained.pop() {
-                Some(before) if joins => chained.push(phase_after(before, next)),
-                before => {
-                    chained.extend(before);
-                    chained.push(next);
+                if !(waits && fits && updates && own && matches!(next.doing, Doing::Loops(_))) {
+                    return None;
                 }
-            }
+                Some((phase(before)?, phase(&next)?))
+            });
+            let Some((before_alone, next_alone)) = joins else {
+                chained.push(next);
+                continue;
+            };
+            let as_phase = |work: Work, alone: Option<Loops>| match alone {
+                Some(loops) => Work { doing: Doing::Loops(Box::new(loops)), ..work },
+                None => work,
+            };
+            let before = chained.pop().expect("the work that the next joins");
+            chained.push(phase_after(as_phase(before, before_alone), as_phase(next, next_alone)));
         }
         self.same = same;
         chained
@@ -802,6 +815,24 @@ impl Fuser<'_> {
         }
         Some(Work { reads, writes: group.results, doing: Doing::Loops(Box::new(loops)) })
     }
+}
+
+/// Of `loops`, of more than a block's steps on a device of `device` threads, the same with each fold that the threads of
+/// a warp share taken by a thread alone, where those are a block's steps or fewer and no fold is of more turns than a
+/// launch is worth: the launch that they save as a phase of their neighbours' is worth more than the turns that the
+/// warp saves each step (`FOLD`). A fold that goes over steps after it stays shared: the warp's threads store those side
+/// by side, and a thread alone would one after another.
+fn alone(loops: &Loops, device: u64) -> Option<Loops> {
+    let shared = |part: &Part| part.fold.as_ref().is_some_and(|fold| !fold.joined.is_empty());
+    let short = |part: &Part| {
+        part.fold.as_ref().is_none_or(|fold| fold.then.is_empty() && fold.dims.iter().product::<u64>() <= FOLD)
+    };
+    if !loops.parts.iter().any(shared) || !loops.parts.iter().all(short) {
+        return None;
+    }
+    let mut alone = loops.clone();
+    alone.parts.iter_mut().filter_map(|part| part.fold.as_mut()).for_each(|fold| fold.joined.clear());
+    alone.steps(device).is_ok_and(|steps| steps <= BLOCK).then_some(alone)
 }
 
 /// `work` with loops that wait for nothing of each other in one kernel, one launch: each joins the latest loops before it
