@@ -1234,6 +1234,44 @@ fn folds_whose_bodies_call_functions_compute_on_a_device() {
     near(&found, &want, &compiled);
 }
 
+/// What a scan offloads for the way back is in the host's memory, which the device's leaves out: the program computes on a
+/// device what it computes there where it is kept on the device, with fewer of the device's bytes.
+#[test]
+fn what_a_program_offloads_is_in_the_hosts_memory() {
+    let mut program = Program::read(&crate::fixtures::read("offload.1.27.3.mixed.mlirbc")).expect("offload");
+    // Products of floats of 32 bits as the definition computes them, which TF32 is not near enough to.
+    for node in program.bodies.iter_mut().flat_map(|body| &mut body.nodes) {
+        if let Op::Dot(dot) = &mut node.op {
+            dot.tf32 = false;
+        }
+    }
+    let (offloaded, found, _) = both(&program, &mut Random(5));
+    // What each of 4 turns keeps, 8×16 floats.
+    let hosted = offloaded.tensors.iter().filter(|tensor| tensor.space == Space::PinnedHost);
+    assert_eq!(hosted.map(|tensor| tensor.shape.dims.clone()).collect::<Vec<_>>(), [vec![4, 8, 16]]);
+    for node in program.bodies.iter_mut().flat_map(|body| &mut body.nodes) {
+        if let Op::Place(_) = node.op {
+            node.op = Op::Same;
+        }
+    }
+    let (kept, on_device, _) = both(&program, &mut Random(5));
+    near(&found, &on_device, &kept);
+    assert!(offloaded.bytes() < kept.bytes(), "{} {}", offloaded.bytes(), kept.bytes());
+}
+
+/// What is offloaded to the host is placed on the device again before anything computes with it.
+#[test]
+fn nothing_computes_with_what_is_in_the_hosts_memory() {
+    let mut maker = Maker::new(1);
+    let x = maker.param(Element::F32, &[8, 16]);
+    let away = maker.op(0, Op::Place(Space::PinnedHost), &[x], (Element::F32, &[8, 16]));
+    let found = maker.op(0, Op::Unary(Unary::Tanh), &[away], (Element::F32, &[8, 16]));
+    let program = maker.returns(&[found]);
+    let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let refused = compile(program, &Options::default(), &on).expect_err("a refusal");
+    assert_eq!(refused.code, crate::Code::Unimplemented, "{}", refused.message);
+}
+
 /// A page pool's rows written as a server's batched step writes keys, in the pool it takes over: under vmap the write is a
 /// scatter over a batch of one, between transposes that only move that axis of size 1, which leave every element where
 /// it was and so copy nothing.
