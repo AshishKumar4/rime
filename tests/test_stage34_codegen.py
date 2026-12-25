@@ -1295,6 +1295,15 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         assert [launch["stage"] for launch in scanned["launches"]] == stages
         assert len(scanned["scratch"]) == (4 if backward else 2) and scanned["layout"]["spans"] > 1
         kernels.extend(launch["kernel"] for launch in scanned["launches"])
+    # A forked scan over one 4096-token row of a decision tree's documents, a given state and 64 held: one span, the
+    # forward a walk through no scratch, the backward its walk and reduction.
+    for backward in (False, True):
+        forked = rime.codegen_emit_selective_scan_ptx(
+            "sm_103a", 1, 4096, 5120, 16, biased=True, backward=backward, slots_given=1, slots_held=64
+        )
+        assert [launch["stage"] for launch in forked["launches"]] == ["walk"] + (["reduce"] if backward else [])
+        assert forked["layout"]["spans"] == 1 and len(forked["scratch"]) == (2 if backward else 0)
+        kernels.extend(launch["kernel"] for launch in forked["launches"])
     for gen in kernels:
         assert (
             rime.codegen_validate_generated_ptx(gen["ptx_text"], gen["symbol"], gen["abi_spec"])[0]

@@ -1021,8 +1021,7 @@ fn emit_copy_rows(
             body.push("add.u32 %r_lc, %r_lc, %r_sg_rfirst;".into());
             body.push("setp.lt.u32 %p_k_in, %r_lc, %r_sg_rstride;".into());
             // The row's buffer: the operand's, or a gated pair's values' own (`%rd_ep_ptr`, read before it is written).
-            let row_base = emit_resolve_tile_row(body, row_src, "%r_lr", &format!("L_RC{piece}R_{tag}_{v}"), Some(base))
-                .unwrap_or_default();
+            let row_base = emit_resolve_tile_row(body, row_src, "%r_lr", Some(base)).unwrap_or_default();
             body.push("sub.u32 %r_remk, %r_sg_rstride, %r_lc;".into());
             body.push(format!("min.u32 %r_remk, %r_remk, {piece};"));
             body.push("selp.u32 %r_remk, %r_remk, 0, %p_r_in;".into());
@@ -1097,7 +1096,6 @@ pub(crate) fn emit_read_fragment(
     (k, k0): (&str, &str),
     row_src: TileRowSource<'_>,
     regs: &[&str],
-    tag: &str,
 ) {
     let per_reg = 4 / element_bytes(placed);
     let half = 4 * per_reg;
@@ -1159,7 +1157,7 @@ pub(crate) fn emit_read_fragment(
             body.push(format!("add.u32 %r_fr_raw{j}, %r_fr_raw{j}, {};", tile.raw));
         }
         body.push("setp.eq.u32 %p_k_in, %r_lr, %r_lr;".into());
-        emit_resolve_tile_row(body, row_src, "%r_lr", &format!("L_FR_{tag}_{j}"), None);
+        emit_resolve_tile_row(body, row_src, "%r_lr", None);
         body.push(format!("mov.u32 %r_fr_row{j}, %r_lr;"));
         body.push(format!("selp.u32 %r_fr_in{j}, 1, 0, %p_r_in;"));
     }

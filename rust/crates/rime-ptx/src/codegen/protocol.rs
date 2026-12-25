@@ -19,7 +19,7 @@
 //! elements.
 
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::NonZero;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
@@ -37,9 +37,10 @@ use crate::codegen::inst::{PtxInst, PtxStmt};
 use crate::codegen::ir::PtxKernel;
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::machine::{
-    AffineScope, AxisSizeBound, BoxShape, Buffer, Coverage, Launch, Machine, ParamValue, Program,
-    Rounds, Run, ScratchSizeBound, ScratchTarget, Watch, Words, verify_affine_scratch_coverage,
+    AffineScope, AxisSizeBound, BoxShape, Buffer, Coverage, Launch, Machine, MapGeometry, ParamValue, Program,
+    Rounds, Run, ScratchSizeBound, ScratchTarget, Tally, Watch, Words, verify_affine_scratch_coverage,
 };
+pub use crate::codegen::machine::EmittedWork;
 use crate::codegen::semantics::Swizzle;
 use crate::codegen::pipeline::Defect;
 use crate::codegen::tma::{
@@ -88,10 +89,13 @@ pub struct Audited {
 }
 
 /// Runs `kernel` on launches of `abi`. The error is the first undefined or unsynchronized step.
+/// The audit of `kernel` under `abi` on `facts`, whose threads take at most `turns` turns around loops that walk none of
+/// its launches' memory (`GeneratedKernel::turns`).
 pub fn audit_protocol(
     kernel: &PtxKernel,
     abi: &FormalKernelAbi,
     facts: NvidiaTargetFacts,
+    turns: u64,
 ) -> Result<Audited, String> {
     let stmts = kernel.body.stmts()?;
     let program = Program::lower(stmts)?;
@@ -99,6 +103,7 @@ pub fn audit_protocol(
         kernel,
         abi,
         facts,
+        turns,
         free: free_dims(abi),
         steals_tiles: stmts.iter().any(|stmt| {
             matches!(stmt, PtxStmt::Op { inst: PtxInst::ClcTryCancel { .. }, .. })
@@ -267,6 +272,31 @@ fn root_of(abi: &FormalKernelAbi, mut at: DimRef) -> Option<(DimRef, u64)> {
         (at, factor) = (next, factor * larger);
     }
     None
+}
+
+/// The fewest bytes one `cp.async` copies, and so what the place it copies from is a multiple of.
+const CP_ASYNC_LEAST_BYTES: u64 = 4;
+
+/// What every extent the ABI lets `at` have is a multiple of, `walked` dimensions after the one asked about.
+fn multiple_of(abi: &FormalKernelAbi, free: &[FreeDim], at: DimRef, walked: usize) -> u64 {
+    // Each step names another dimension, so a longer walk is a cycle.
+    let from = |at: DimRef| {
+        if walked < 5 * (abi.arg_specs.len() + abi.ret_specs.len()) { multiple_of(abi, free, at, walked + 1) } else { 1 }
+    };
+    let rule = spec_of(abi, at).dims[at.dim];
+    match rule {
+        _ if is_free(rule) => free.iter().find(|dim| dim.at == at).map_or(1, |dim| dim.step),
+        DimConstraint::Fixed(extent) => extent,
+        DimConstraint::LogicalFixed(extent) => extent / pack_of(abi, at),
+        DimConstraint::EqArgDim { arg, dim } | DimConstraint::MultipleOfArgDim { arg, dim } => from(arg_dim(arg, dim)),
+        DimConstraint::EqRetDim { ret, dim } => from(DimRef { side: Side::Ret, buffer: ret.into(), dim: dim.into() }),
+        DimConstraint::DivArgDim { arg, dim, div } => {
+            let multiple = from(arg_dim(arg, dim));
+            multiple / gcd(multiple, div.into())
+        }
+        DimConstraint::SubMulArgDim { mul, .. } | DimConstraint::CeilDivMulArgDim { mul, .. } => mul.into(),
+        _ => 1,
+    }
 }
 
 fn all_dims(abi: &FormalKernelAbi) -> impl Iterator<Item = (DimRef, DimConstraint)> + '_ {
@@ -568,14 +598,21 @@ fn build_launch(
     rets: &[BufferContract],
     certified: &CertifiedLaunch,
     integers: Option<Integers>,
+    turns: u64,
 ) -> Result<Launch, String> {
     let grid = certified.grid();
     let scratch_base = args.len() + rets.len();
     let steered = integers.is_some() && args.iter().any(|arg| is_integer(arg.dtype));
     let mut buffers = Vec::with_capacity(scratch_base + abi.scratch_specs.len());
     let mut integers_before = 0;
+    let free = free_dims(abi);
     for (i, contract) in args.iter().chain(rets).enumerate() {
         let is_arg = i < args.len();
+        let at = |dim| if is_arg { DimRef { side: Side::Arg, buffer: i, dim } } else { DimRef { side: Side::Ret, buffer: i - args.len(), dim } };
+        let rank = rank_of(spec_of(abi, at(0)));
+        // A row of a buffer of one dimension is all of it, and where it starts is the kernel's to ask.
+        let row_bytes = multiple_of(abi, &free, at(rank - 1), 0) * contract.dtype.element_bytes();
+        let async_rows = rank == 1 || row_bytes.is_multiple_of(CP_ASYNC_LEAST_BYTES);
         let count = contract.checked_numel().unwrap_or(0);
         let words = integers.and_then(|ints| {
             (is_arg && is_integer(contract.dtype)).then(|| {
@@ -592,6 +629,7 @@ fn build_launch(
             writable: !is_arg || (0..rets.len()).any(|ret| storage_slot(abi, ret) == i),
             initialized: is_arg || abi.zeroed_ret_indices.contains(&((i - args.len()) as u8)),
             is_scratch: false,
+            async_rows,
         });
     }
     for spec in &abi.scratch_specs {
@@ -604,6 +642,7 @@ fn build_launch(
             writable: spec.writes_output,
             initialized: spec.needs_initialized,
             is_scratch: true,
+            async_rows: true,
         });
     }
     let mut params = Vec::with_capacity(abi.param_roles.len());
@@ -658,6 +697,7 @@ fn build_launch(
         in_bounds: integers.is_none_or(|ints| !steered || ints == Integers::Zero),
         track_scratch_races: false,
         pending_tiles: Vec::new(),
+        turns,
     })
 }
 
@@ -822,6 +862,58 @@ fn scratch_targets(abi: &FormalKernelAbi, scratch_base: usize, abi_wide: bool) -
         .collect()
 }
 
+/// The work a launch of `kernel` (whose threads take at most `turns` turns around loops that walk no memory,
+/// `GeneratedKernel::turns`) on operands `args` and results `rets` does: nvgpu-lean's `NV.Bounds.Work` of it
+/// (`EmittedWork`), its clusters run one after another, its integer operands holding what the audit's ordinary
+/// launches hold (offsets that split the longest extent evenly), `free_scalars` what the ABI leaves to the caller.
+pub fn emitted_work(
+    (kernel, turns): (&PtxKernel, u64),
+    abi: &FormalKernelAbi,
+    target_sm: TargetSm,
+    (args, rets): (&[BufferContract], &[BufferContract]),
+    free_scalars: &[KernelParamBinding],
+) -> Result<EmittedWork, String> {
+    let program = Program::lower(kernel.body.stmts()?)?;
+    let certified =
+        abi.eval_launch(target_sm, args, rets, free_scalars, None).map_err(|e| format!("the launch: {e}"))?;
+    let most = args.iter().flat_map(|arg| arg.dims.into_iter().take(arg.rank.into())).max().unwrap_or(0);
+    let integers = Some(Integers::Split { end: most });
+    let launch = build_launch(kernel, abi, target_sm, args, rets, &certified, integers, turns)?;
+    let mut maps = BTreeMap::new();
+    for (param, binding) in certified.bindings().iter().enumerate() {
+        let (buffer, spec) = match *binding {
+            KernelParamBinding::TmaInput { arg_index, spec } => (usize::from(arg_index), spec),
+            KernelParamBinding::TmaOutput { ret_index, spec } => (storage_slot(abi, ret_index.into()), spec),
+            _ => continue,
+        };
+        let element_bytes = spec.data_type.element_bytes().ok_or_else(|| format!("tensor map {param} packs elements"))?;
+        let geometry = MapGeometry {
+            buffer,
+            rank: spec.rank as usize,
+            dims: spec.global_dim,
+            strides: spec.global_stride_bytes,
+            boxes: spec.box_dim,
+            element_bytes,
+        };
+        maps.insert(param, geometry);
+    }
+    let (grid, cluster) = (launch.grid, launch.cluster);
+    let along = |axis: usize| (0..grid[axis]).step_by(cluster[axis] as usize);
+    let origins: Vec<[u32; 3]> =
+        along(2).flat_map(|z| along(1).flat_map(move |y| along(0).map(move |x| [x, y, z]))).collect();
+    let mut coverage = Coverage::new(&program, launch.smem_bytes);
+    coverage.begin(std::iter::once((&launch, Vec::new())));
+    coverage.pipelines.start(0);
+    let mut tally = Tally::new(maps);
+    let needless = AtomicBool::new(false);
+    for origin in origins {
+        let watch = Watch { left: &|_| (), needless: &needless };
+        let run = Run { launch: &launch, index: 0, origin };
+        Machine::run(&program, run, (&[], watch), &mut coverage, (None, Some(&mut tally)))?;
+    }
+    Ok(tally.work())
+}
+
 /// Verifies scratch safety, natural alignment, cross-cluster race freedom (write-write and
 /// read-write), and (for uninitialized producer scratches) complete coverage for a concrete
 /// bound launch. Uses exhaustive simulation for `<= FULL_SCRATCH_CLUSTERS` clusters and exact
@@ -844,7 +936,7 @@ pub fn verify_launch_scratch_coverage(
     let certified = abi
         .eval_launch(target_sm, args, rets, free_scalars, None)
         .map_err(|e| format!("concrete scratch launch certification failed: {e}"))?;
-    let mut launch = build_launch(kernel, abi, target_sm, args, rets, &certified, None)?;
+    let mut launch = build_launch(kernel, abi, target_sm, args, rets, &certified, None, 0)?;
     let grid = launch.grid;
     let cluster = launch.cluster;
     let total_clusters = u64::from(grid[0] / cluster[0])
@@ -1071,7 +1163,7 @@ impl<'r, 'l> Queue<'r, 'l> {
             };
             coverage.pipelines.start(self.before + first);
             let watch = Watch { left: &let_go, needless: &self.done[first] };
-            match Machine::run(self.program, self.runs[first], (&followers, watch), coverage, None) {
+            match Machine::run(self.program, self.runs[first], (&followers, watch), coverage, (None, None)) {
                 Ok(Some(same)) => {
                     let same = led.runs.iter().enumerate().filter(|(bit, _)| same >> bit & 1 == 1);
                     same.for_each(|(_, run)| self.done[*run].store(true, Ordering::Relaxed));
@@ -1093,6 +1185,8 @@ struct Audit<'a> {
     kernel: &'a PtxKernel,
     abi: &'a FormalKernelAbi,
     facts: NvidiaTargetFacts,
+    /// `GeneratedKernel::turns` of the kernel.
+    turns: u64,
     program: &'a Program<'a>,
     free: Vec<FreeDim>,
     steals_tiles: bool,
@@ -1651,6 +1745,7 @@ impl Audit<'_> {
             rets,
             &certified,
             Some(integers),
+            self.turns,
         )?;
         let grid = launch.grid;
         let cluster = launch.cluster;
@@ -1837,7 +1932,7 @@ mod tests {
         let mut stmts = kernel.body.stmts().expect("typed body").to_vec();
         edit(&mut stmts);
         kernel.body = stmts.into();
-        audit_protocol(&kernel, &generated.formal_abi, facts(target)).map(|audited| audited.defects)
+        audit_protocol(&kernel, &generated.formal_abi, facts(target), generated.turns).map(|audited| audited.defects)
     }
 
     fn rejects(target: TargetSm, cluster_ctas: u32, mutants: &[(&str, Edit)]) {
@@ -1969,6 +2064,211 @@ mod tests {
             let spec = AttentionCodegenSpec::decoding("split_decode".into(), target_sm, &req, &plan, surface);
             emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("{target_sm:?} split {splits}: {e}"));
         }
+    }
+
+    /// The work an attention forward does, counted as its clusters run, is that of its plan (nvgpu-lean's
+    /// `NV.Bounds.Work` of the launch): the multiply-adds of every tile's scores and values (Lean `forwardMacs`), each
+    /// operand byte read once and each result byte written once, whether `mma.sync`, `wgmma` or `tcgen05` multiplies;
+    /// and no plain load's latency binds it.
+    #[test]
+    fn an_attention_forward_does_the_work_of_its_tiles() {
+        use crate::codegen::attention::derive_attention_plan;
+        let (heads, seq, dim) = (2u32, 256u32, 64u32);
+        for target_sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a] {
+            let req = AttentionPlanRequest {
+                kind: AttentionScheduleKind::PrefillForward,
+                dtype: MmaDType::Bf16,
+                batch: 1,
+                seq_q: seq,
+                seq_kv: seq,
+                num_q_heads: heads,
+                num_kv_heads: heads,
+                head_dim: dim,
+                value_dim: dim,
+                page_size: 0,
+                mask: AttentionMask::Full,
+                softcap: false,
+                has_sinks: false,
+                has_doc_ids: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: 0,
+                keeps_probabilities: false,
+                staged_key_bytes: 0,
+                values_in_key: false,
+                makes: GRADIENTS_MADE,
+            };
+            let plan = derive_attention_plan(req, facts(target_sm)).unwrap();
+            let spec = AttentionCodegenSpec {
+                symbol: "work".into(),
+                target_sm,
+                direction: AttentionDirection::Forward,
+                dtype: MmaDType::Bf16,
+                block_q: plan.block_q,
+                block_kv: plan.block_kv,
+                head_dim: dim,
+                value_dim: dim,
+                stages: plan.stages,
+                cluster_ctas: plan.cluster_ctas,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: plan.uses_cta_group_2,
+                uses_pdl: false,
+                mask: AttentionMask::Full,
+                softcap: false,
+                gqa_ratio: 1,
+                swizzle: plan.swizzle,
+                surface: AttentionSurface::default(),
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("{target_sm:?}: {e}"));
+            let contract = |dtype: BufferDType, dims: &[u64]| {
+                let mut all = [0; 5];
+                all[..dims.len()].copy_from_slice(dims);
+                BufferContract { dtype, rank: dims.len() as u8, dims: all }
+            };
+            let (heads, seq, dim) = (u64::from(heads), u64::from(seq), u64::from(dim));
+            let rows = contract(BufferDType::Bf16, &[heads, seq, dim]);
+            let stats = contract(BufferDType::F32, &[heads, seq]);
+            let args = [rows, rows, rows];
+            let rets = [contract(BufferDType::F32, &[heads, seq, dim]), stats, stats];
+            let scale = [KernelParamBinding::ScalarF32Bits(1f32.to_bits())];
+            let kernel = &generated.module.kernels[0];
+            let work = emitted_work((kernel, generated.turns), &generated.formal_abi, target_sm, (&args, &rets), &scale)
+                .unwrap_or_else(|e| panic!("{target_sm:?}: {e}"));
+            let (bq, bkv) = (u64::from(plan.block_q), u64::from(plan.block_kv));
+            // Blackwell multiplies `P` by `V` a whole `tcgen05` step of 16 keys at a time.
+            let pv_k = if target_sm == TargetSm::Sm100a { bkv.next_multiple_of(16) } else { bkv };
+            let macs = heads * seq.div_ceil(bq) * seq.div_ceil(bkv) * bq * (bkv * dim + pv_k * dim);
+            assert_eq!(work.macs, BTreeMap::from([(16, macs)]), "{target_sm:?}");
+            assert_eq!(work.read_bytes, 3 * heads * seq * dim * 2, "{target_sm:?}");
+            assert_eq!(work.dram_candidates, work.read_bytes, "{target_sm:?}");
+            assert_eq!(work.write_bytes, heads * seq * (dim + 2) * 4, "{target_sm:?}");
+            // Bound by its work, not by waiting on its plain loads (`floor::work_binds`).
+            let ctas = seq.div_ceil(bq) * heads * u64::from(plan.cluster_ctas.max(1));
+            let shape = crate::codegen::floor::LaunchShape {
+                ctas,
+                threads: generated.threads_per_block,
+                smem_bytes: generated.smem_bytes,
+            };
+            let floor = crate::codegen::floor::emitted_floor(target_sm, &work, shape).unwrap();
+            assert_eq!(crate::codegen::floor::work_binds(&floor), Ok(()), "{target_sm:?}");
+        }
+    }
+
+    /// A GEMM's work, counted as its clusters run, is its product's: `M · N · K` multiply-adds of its tiles, each operand
+    /// byte read once and each result byte written once, on Hopper and Blackwell, alone and as a pair of CTAs.
+    #[test]
+    fn a_gemm_does_the_work_of_its_product() {
+        for (target, cluster) in [(TargetSm::Sm90a, 1), (TargetSm::Sm100a, 1), (TargetSm::Sm100a, 2)] {
+            let generated = gemm_of(target, cluster, 64, SwizzleMode::B128);
+            let abi = &generated.formal_abi;
+            // Every extent the caller chooses 512, whole tiles of every one.
+            let sizes: Vec<(DimRef, u64)> = free_dims(abi).iter().map(|dim| (dim.at, lcm(dim.step, 512))).collect();
+            let [args, rets] = solve(abi, &sizes).expect("extents");
+            let contracts = |specs: &[FormalBufferSpec], dims: Vec<[u64; 5]>| -> Vec<BufferContract> {
+                let contract = |(spec, dims)| BufferContract { dtype: dtype_of(abi, spec).unwrap(), rank: rank_of(spec) as u8, dims };
+                specs.iter().zip(dims).map(contract).collect()
+            };
+            let (args, rets) = (contracts(&abi.arg_specs, args), contracts(&abi.ret_specs, rets));
+            let any = abi.param_roles.iter().zip(&abi.scalar_rules).filter(|(_, rule)| matches!(rule, ScalarParamRule::Any));
+            let scalars: Vec<KernelParamBinding> = any
+                .filter_map(|(role, _)| match role {
+                    FormalParamRole::ScalarU32 => Some(KernelParamBinding::ScalarU32(1)),
+                    FormalParamRole::ScalarU64 => Some(KernelParamBinding::ScalarU64(1)),
+                    FormalParamRole::ScalarF32 => Some(KernelParamBinding::ScalarF32Bits(1f32.to_bits())),
+                    FormalParamRole::ScalarF64 => Some(KernelParamBinding::ScalarF64Bits(1f64.to_bits())),
+                    _ => None,
+                })
+                .collect();
+            let work = emitted_work((&generated.module.kernels[0], generated.turns), abi, target, (&args, &rets), &scalars)
+                .unwrap_or_else(|e| panic!("{target:?} x{cluster}: {e}"));
+            let bytes = |contract: &BufferContract| contract.checked_byte_len().unwrap();
+            assert_eq!(work.read_bytes, args.iter().map(bytes).sum::<u64>(), "{target:?} x{cluster}");
+            assert_eq!(work.write_bytes, rets.iter().map(bytes).sum::<u64>(), "{target:?} x{cluster}");
+            let (rows, product) = (rets[0].dims[0], rets[0].checked_numel().unwrap());
+            let depth = args[0].checked_numel().unwrap() / rows;
+            assert_eq!(work.macs, BTreeMap::from([(16, product * depth)]), "{target:?} x{cluster}");
+        }
+    }
+
+    /// A copy of `per` floats a thread through its registers over `ctas` CTAs of 128 threads, the loads of each thread
+    /// all before its stores (`together`) or each just before the store of what it brings.
+    fn copied(ctas: u32, per: u32, together: bool) -> EmittedWork {
+        let floats = FormalBufferSpec {
+            dtype_mask: dtype_bit(BufferDType::F32),
+            rank: Some(1),
+            dims: [
+                DimConstraint::Fixed(u64::from(128 * per * ctas)),
+                DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
+            ],
+            same_dtype_as_arg: None,
+        };
+        let mut abi = row_of_floats(ctas);
+        (abi.arg_specs, abi.ret_specs) = (vec![floats], vec![floats]);
+        let load = |i: u32| format!("ld.global.f32 %f{i}, [%rd3+{}];", 512 * i);
+        let store = |i: u32| format!("st.global.f32 [%rd4+{}], %f{i};", 512 * i);
+        let moves: Vec<String> = if together {
+            (0..per).map(load).chain((0..per).map(store)).collect()
+        } else {
+            (0..per).flat_map(|i| [load(i), store(i)]).collect()
+        };
+        let body = format!(
+            "ld.param.u64 %rd0, [in];
+             ld.param.u64 %rd1, [out];
+             mov.u32 %r0, %tid.x;
+             mov.u32 %r1, %ctaid.x;
+             mad.lo.u32 %r2, %r1, {}, %r0;
+             mul.wide.u32 %rd2, %r2, 4;
+             add.u64 %rd3, %rd0, %rd2;
+             add.u64 %rd4, %rd1, %rd2;
+             {}
+             ret;",
+            128 * per,
+            moves.join("\n")
+        );
+        let param = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
+        let kernel = PtxKernel {
+            name: "copied".into(),
+            params: vec![param("in"), param("out")],
+            directives: KernelDirectives::default(),
+            extern_shared_sym: None,
+            reg_decls: Vec::new(),
+            body: vec![body].into(),
+        };
+        let floats = BufferContract { dtype: BufferDType::F32, rank: 1, dims: [u64::from(128 * per * ctas), 0, 0, 0, 0] };
+        emitted_work((&kernel, 0), &abi, TargetSm::Sm100a, (&[floats], &[floats]), &[]).expect("a launch")
+    }
+
+    /// A warp holds a plain load in flight until it reads what the load brings: loads issued before any of their
+    /// results is read are in flight together, a load read at once is alone (Little's law's concurrency).
+    #[test]
+    fn loads_are_in_flight_until_their_warp_reads_them() {
+        for together in [false, true] {
+            let work = copied(2, 4, together);
+            // Each warp's load of a float a lane is 4 sectors; 4 warps a CTA.
+            assert_eq!(work.load_sectors, 2 * 4 * 16, "{together}");
+            assert_eq!(work.load_sectors_in_flight, if together { 4 * 16 } else { 16 }, "{together}");
+            assert_eq!((work.read_bytes, work.write_bytes), (2 * 4 * 512, 2 * 4 * 512), "{together}");
+        }
+    }
+
+    /// The same copy, as many bytes over as many CTAs: bound by the L2 where each thread's loads go out together, by its
+    /// loads in flight where each waits for the last, as row 20063's stager did.
+    #[test]
+    fn a_launch_that_waits_on_each_load_is_refused() {
+        use crate::codegen::floor::{LaunchShape, emitted_floor, work_binds};
+        let shape = LaunchShape { ctas: 296, threads: 128, smem_bytes: 8192 };
+        let floor = |together: bool| emitted_floor(TargetSm::Sm100a, &copied(296, 8, together), shape).unwrap();
+        assert_eq!(work_binds(&floor(true)), Ok(()));
+        let refused = work_binds(&floor(false)).expect_err("its loads wait one at a time");
+        assert!(refused.contains("in flight"), "{refused}");
     }
 
     fn turning_backward(target_sm: TargetSm, mask: AttentionMask) -> GeneratedKernel {
@@ -2295,7 +2595,7 @@ mod tests {
             reg_decls: Vec::new(),
             body: vec![body].into(),
         };
-        audit_protocol(&kernel, abi, facts(target))
+        audit_protocol(&kernel, abi, facts(target), 0)
     }
 
     fn row_of_floats(ctas: u32) -> FormalKernelAbi {
@@ -2328,6 +2628,70 @@ mod tests {
             starts: Default::default(),
             ptx_blake3: [0; 32],
         }
+    }
+
+    /// Bytes a loop moves from global to shared memory through registers could come by `cp.async` where each row of
+    /// them starts at a multiple of its smallest copy (row 20063), which the launch's work counts; rows of an odd number
+    /// of halves have only registers. A value computed from loaded ones is no copy of them.
+    #[test]
+    fn bytes_cp_async_could_copy_through_registers_are_counted() {
+        let staged = |width: u32, carried: &str| {
+            let halves = FormalBufferSpec {
+                dtype_mask: dtype_bit(BufferDType::Bf16),
+                rank: Some(2),
+                dims: [
+                    DimConstraint::Fixed(2),
+                    DimConstraint::Fixed(width.into()),
+                    DimConstraint::AnyPos,
+                    DimConstraint::AnyPos,
+                    DimConstraint::AnyPos,
+                ],
+                same_dtype_as_arg: None,
+            };
+            let mut abi = row_of_floats(1);
+            (abi.arg_specs, abi.ret_specs) = (vec![halves], vec![halves]);
+            // Each turn, the threads move a row into shared memory and from there to the result.
+            let body = format!(
+                "ld.param.u64 %rd0, [in];
+                 ld.param.u64 %rd1, [out];
+                 mov.u32 %r0, %tid.x;
+                 shl.b32 %r3, %r0, 1;
+                 mov.u32 %r1, 0;
+                 setp.ge.u32 %p0, %r0, {width};
+                 L_TURN:
+                 mad.lo.u32 %r2, %r1, {width}, %r0;
+                 mul.wide.u32 %rd2, %r2, 2;
+                 add.u64 %rd3, %rd0, %rd2;
+                 add.u64 %rd4, %rd1, %rd2;
+                 @!%p0 ld.global.u16 %h0, [%rd3];
+                 {carried}
+                 @!%p0 st.shared.u16 [%r3], %h0;
+                 bar.sync 0;
+                 @!%p0 ld.shared.u16 %h1, [%r3];
+                 @!%p0 st.global.u16 [%rd4], %h1;
+                 bar.sync 0;
+                 add.u32 %r1, %r1, 1;
+                 setp.lt.u32 %p1, %r1, 2;
+                 @%p1 bra L_TURN;
+                 ret;"
+            );
+            let param = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
+            let kernel = PtxKernel {
+                name: "staged".into(),
+                params: vec![param("in"), param("out")],
+                directives: KernelDirectives::default(),
+                extern_shared_sym: None,
+                reg_decls: Vec::new(),
+                body: vec![body].into(),
+            };
+            let halves = BufferContract { dtype: BufferDType::Bf16, rank: 2, dims: [2, u64::from(width), 0, 0, 0] };
+            let work = emitted_work((&kernel, 0), &abi, TargetSm::Sm90a, (&[halves], &[halves]), &[]).expect("a launch");
+            work.staged_bytes
+        };
+        // Two turns of a row of 128 halves.
+        assert_eq!(staged(128, ""), 2 * 128 * 2);
+        assert_eq!(staged(127, ""), 0);
+        assert_eq!(staged(128, "@!%p0 cvt.u32.u16 %r4, %h0; @!%p0 add.u32 %r4, %r4, 1; @!%p0 cvt.u16.u32 %h0, %r4;"), 0);
     }
 
     /// A buffer has to start at a multiple of what a kernel moves at once, unless the kernel looks at its address first
@@ -2379,7 +2743,7 @@ mod tests {
     fn a_tensor_map_that_interleaves_32_bytes_needs_a_multiple_of_them() {
         let GeneratedKernel { module, mut formal_abi, .. } = gemm_of(TargetSm::Sm100a, 1, 16, SwizzleMode::B32);
         let starts = |abi: &FormalKernelAbi| {
-            audit_protocol(&module.kernels[0], abi, facts(TargetSm::Sm100a)).expect("a synchronized kernel").starts.args
+            audit_protocol(&module.kernels[0], abi, facts(TargetSm::Sm100a), 0).expect("a synchronized kernel").starts.args
         };
         assert_eq!(starts(&formal_abi), [16, 16]);
         formal_abi.tma_expectations.iter_mut().for_each(|map| map.interleave = TmaInterleave::B32);
@@ -4362,7 +4726,7 @@ mod tests {
                 change(&mut stmts, &mut abi);
             }
             kernel.body = stmts.into();
-            let audited = audit_protocol(&kernel, &abi, facts(target)).expect("a synchronized kernel");
+            let audited = audit_protocol(&kernel, &abi, facts(target), generated.turns).expect("a synchronized kernel");
             audited.defects.into_iter().map(|defect| defect.rule).collect()
         };
         let before = rules(false);
