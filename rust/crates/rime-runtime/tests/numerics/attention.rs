@@ -445,8 +445,8 @@ fn attention_rounds_fp32_operands_to_the_nearest_tf32() {
 }
 
 /// Prefill attention for its cycles (`NVGPU_LEAN_TIMED=rime_attn NVGPU_LEAN_VERBOSE=1` prints each launch's), at the
-/// planner's tiles (and a forward's of 128 keys): heads of 128 (8 query heads over 2 of keys), causal and full, forward
-/// and backward, and absorbed
+/// planner's tiles (and a forward's of 128 keys, and of two stages): heads of 128 (8 query heads over 2 of keys), causal
+/// and full, forward and backward, a forward of heads of 256, and absorbed
 /// MLA's forward (576 wide, its values the keys' leading 512, 16 query heads over one), over 1024 queries and keys. The
 /// timing job runs it (`--ignored`).
 #[test]
@@ -455,16 +455,21 @@ fn attention_for_its_cycles() {
     const SEQ: usize = 1024;
     let (gpu, mut stream, target) = device();
     let facts = NvidiaTargetFacts::for_sm(target).unwrap();
-    for (d, dv, hq, hkv) in [(128usize, 128usize, 8usize, 2usize), (576, 512, 16, 1)] {
+    for (d, dv, hq, hkv) in [(128usize, 128usize, 8usize, 2usize), (256, 256, 8, 2), (576, 512, 16, 1)] {
         let in_key = dv != d;
         for mask in [AttentionMask::Causal, AttentionMask::Full] {
-            // The planner's tile, and for a forward of heads of 128 a tile of 128 keys beside it.
-            let tiles: &[(AttentionDirection, u32)] = if in_key {
-                &[(AttentionDirection::Forward, 0)]
-            } else {
-                &[(AttentionDirection::Forward, 0), (AttentionDirection::Forward, 128), (AttentionDirection::BackwardDkvDq, 0)]
+            // The planner's tile, and for a forward of heads of 128 a tile of 128 keys and one of two stages beside it,
+            // as `(direction, keys, stages)`.
+            let tiles: &[(AttentionDirection, u32, u32)] = match d {
+                128 => &[
+                    (AttentionDirection::Forward, 0, 0),
+                    (AttentionDirection::Forward, 128, 0),
+                    (AttentionDirection::Forward, 0, 2),
+                    (AttentionDirection::BackwardDkvDq, 0, 0),
+                ],
+                _ => &[(AttentionDirection::Forward, 0, 0)],
             };
-            for &(direction, keys) in tiles {
+            for &(direction, keys, stages) in tiles {
                 let forward = direction == AttentionDirection::Forward;
                 let kind = if forward { AttentionScheduleKind::PrefillForward } else { AttentionScheduleKind::PrefillBackward };
                 let req = AttentionPlanRequest {
@@ -475,14 +480,15 @@ fn attention_for_its_cycles() {
                     mask,
                     values_in_key: in_key,
                     requested_block_kv: keys,
+                    requested_stages: stages,
                     ..request(kind, SEQ, hq)
                 };
                 let Ok(plan) = derive_attention_plan(req, facts) else {
                     eprintln!("attention rime_attn_{d}: no tile of {keys} keys");
                     continue;
                 };
-                let symbol =
-                    format!("rime_attn_{d}_{mask:?}_{}_{}", if forward { "fwd" } else { "bwd" }, plan.block_kv).to_lowercase();
+                let symbol = format!("rime_attn_{d}_{mask:?}_{}_{}_{}", if forward { "fwd" } else { "bwd" }, plan.block_kv, plan.stages)
+                    .to_lowercase();
                 eprintln!("attention {symbol}: {}x{} keys, {} stages, {} threads", plan.block_q, plan.block_kv, plan.stages, plan.threads_per_block);
                 let kernel = load(
                     &gpu,
