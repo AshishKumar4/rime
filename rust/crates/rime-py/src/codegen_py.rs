@@ -3495,8 +3495,8 @@ fn channel_walk_to_py<'py>(
 /// states) or its `backward` (with the forward's entering states in the state's place, `dy` and `dfinal`, to `dx`,
 /// `ddt`, each span's share of `dA`, `dB`, `dC`, each span's share of `dD`, `dstate` and each span's share of
 /// `dbias`): as `codegen_emit_diagonal_scan_ptx` returns them. A forked scan (`slots_given` and `slots_held` past
-/// zero, `WalkSlots`) walks each row's documents in place in one span: its `state` the given states `[B, given, C,
-/// N]`, its forks table `[B, T, 2]` S32 after the starts, its held states the forward's result and the backward's
+/// zero, `WalkSlots`) walks each row's documents in place in one span: its `state` the given states `[B, given, N,
+/// C]`, its forks table `[B, T, 2]` S32 after the starts, its held states the forward's result and the backward's
 /// operand after the given ones, the backward returning the given states' gradient in `dstate`'s place and the held
 /// ones' last.
 #[pyfunction]

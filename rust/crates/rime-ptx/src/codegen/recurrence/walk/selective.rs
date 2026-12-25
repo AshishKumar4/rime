@@ -267,22 +267,28 @@ impl WalkBody<'_> {
         }
     }
 
-    /// `%rd_el`: the bytes to the thread's channel's states in slot `slot` (a u32 register; None, the first) of
-    /// its row's `rows` slots (a u32 register or immediate) of a `[B, rows, C, N]` fp32 table.
+    /// `%rd_el`: the bytes to the thread's channel's first state in slot `slot` (a u32 register; None, the first)
+    /// of its row's `rows` slots (a u32 register or immediate) of a `[B, rows, N, C]` fp32 table, its later states
+    /// a row of channels apart each (`slot_state`).
     fn emit_slot_offset(&self, body: &mut Vec<String>, rows: &str, slot: Option<&str>) {
         body.push(format!("mul.wide.u32 %rd_el, %r_b, {rows};"));
         if let Some(slot) = slot {
             body.push(format!("cvt.u64.u32 %rd_k, {slot};"));
             body.push("add.u64 %rd_el, %rd_el, %rd_k;".into());
         }
-        body.push(format!("mul.lo.u64 %rd_el, %rd_el, {};", self.spec.channels));
+        body.push(format!("mul.lo.u64 %rd_el, %rd_el, {};", u64::from(self.spec.channels) * u64::from(self.states())));
         body.push("add.u64 %rd_el, %rd_el, %rd_c;".into());
-        body.push(format!("mul.lo.u64 %rd_el, %rd_el, {};", 4 * self.states()));
+        body.push("shl.b64 %rd_el, %rd_el, 2;".into());
     }
 
-    /// `part`'s `count` slots of the thread's channel zero (`[B, count, C, N]` fp32, `zeros` the channel's zero
-    /// states), a slot at a time: a forked walk's held states before a document stores one, or the backward's
-    /// sums of the given and held states' gradients.
+    /// The bytes from a channel's first state in a slot to its state `n`: `n` rows of the table's channels.
+    fn slot_state(&self, n: u32) -> u64 {
+        4 * u64::from(n) * u64::from(self.spec.channels)
+    }
+
+    /// `part`'s `count` slots of the thread's channel zero (`[B, count, N, C]` fp32, `zeros` the channel's zero
+    /// states, a state's each), a slot at a time: a forked walk's held states before a document stores one, or the
+    /// backward's sums of the given and held states' gradients.
     fn emit_slots_zeroed(&self, body: &mut Vec<String>, part: Part, count: u32, zeros: &[Vec<String>], tag: &str) {
         if count == 0 {
             return;
@@ -293,7 +299,9 @@ impl WalkBody<'_> {
         if count > 1 {
             body.push(format!("L_Z{tag}:"));
         }
-        self.emit_cells_run(body, true, zeros, "%p_live");
+        for (n, zero) in (0..self.states()).zip(zeros) {
+            body.push(format!("@%p_live st.global.f32 [%rd_ptr+{}], {};", self.slot_state(n), zero[0]));
+        }
         if count > 1 {
             body.push(format!("add.u64 %rd_ptr, %rd_ptr, {};", u64::from(self.spec.channels) * u64::from(4 * self.states())));
             body.push("add.u32 %r_s, %r_s, 1;".into());
@@ -306,7 +314,7 @@ impl WalkBody<'_> {
     /// token opens a document entering one (`emit_forks`).
     fn emit_taken(&self, body: &mut Vec<String>, h: &str, n: u32, i: u32) {
         if self.spec.slots().is_some() {
-            body.push(format!("@%p_lt{i} ld.global.f32 {h}, [%rd_fl{i}+{}];", 4 * n));
+            body.push(format!("@%p_lt{i} ld.global.f32 {h}, [%rd_fl{i}+{}];", self.slot_state(n)));
         }
     }
 
@@ -314,7 +322,7 @@ impl WalkBody<'_> {
     /// closes a storing document.
     fn emit_left(&self, body: &mut Vec<String>, h: &str, n: u32, i: u32) {
         if self.spec.held() > 0 {
-            body.push(format!("@%p_sv{i} st.global.f32 [%rd_fs{i}+{}], {h};", 4 * n));
+            body.push(format!("@%p_sv{i} st.global.f32 [%rd_fs{i}+{}], {h};", self.slot_state(n)));
         }
     }
 
@@ -322,7 +330,7 @@ impl WalkBody<'_> {
     /// takes up its held slot's gradient, every later document entering it walked back already.
     fn emit_left_bar(&self, body: &mut Vec<String>, q: &str, n: u32, i: u32) {
         if self.spec.held() > 0 {
-            body.push(format!("@%p_sv{i} ld.global.f32 %f_v, [%rd_fs{i}+{}];", 4 * n));
+            body.push(format!("@%p_sv{i} ld.global.f32 %f_v, [%rd_fs{i}+{}];", self.slot_state(n)));
             body.push(format!("@%p_sv{i} add.f32 {q}, {q}, %f_v;"));
         }
     }
@@ -332,7 +340,7 @@ impl WalkBody<'_> {
     /// before it, another document's.
     fn emit_taken_bar(&self, body: &mut Vec<String>, q: &str, n: u32, i: u32) {
         if self.spec.slots().is_some() {
-            let at = format!("[%rd_fg{i}+{}]", 4 * n);
+            let at = format!("[%rd_fg{i}+{}]", self.slot_state(n));
             body.push(format!("@%p_lt{i} ld.global.f32 %f_v, {at};"));
             body.push(format!("@%p_lt{i} add.f32 %f_v, %f_v, {q};"));
             body.push(format!("@%p_lt{i} st.global.f32 {at}, %f_v;"));
@@ -912,7 +920,7 @@ mod tests {
     }
 
     /// A selective scan's operands, `[B, T, C]`, `[C, N]`, `[B, T, N]`, `[C]` and `[B, C, N]` row-major (a forked
-    /// scan's `state` its given states, `[B, given, C, N]`).
+    /// scan's `state` its given states, `[B, given, N, C]`).
     struct Scan<'a> {
         shape: (usize, usize, usize, usize),
         x: &'a [f32],
@@ -931,7 +939,7 @@ mod tests {
 
     /// The scan in float64 a token at a time: `[y, final, dx, ddt, dA, dB, dC, dD, dbias, dstate, held, dheld]`,
     /// the parameters' gradients summed over every row and token; a forked scan's `dstate` its given states', and
-    /// its held states and their gradients `[B, held, C, N]` (none unforked).
+    /// its held states and their gradients `[B, held, N, C]` (none unforked).
     fn reference(scan: &Scan) -> [Vec<f64>; 12] {
         let (rows, length, channels, states) = scan.shape;
         let softplus = |z: f64| z.max(0.0) + (-z.abs()).exp().ln_1p();
@@ -946,7 +954,8 @@ mod tests {
             for ch in 0..channels {
                 let tok = |t: usize| (b * length + t) * channels + ch;
                 let row = |t: usize, n: usize| (b * length + t) * states + n;
-                let slot = |rows_of: usize, at: usize| ((b * rows_of + at) * channels + ch) * states;
+                // The channel's state `n` in slot `at` of a row's `rows_of` (`[B, rows_of, N, C]`).
+                let slot = |rows_of: usize, at: usize, n: usize| ((b * rows_of + at) * states + n) * channels + ch;
                 let pre = |t: usize| f64::from(scan.dt[tok(t)]) + scan.bias.map_or(0.0, |bias| f64::from(bias[ch]));
                 let delta = |t: usize| if scan.bias.is_some() { softplus(pre(t)) } else { pre(t) };
                 // A forked token's pair: the table slot its document loads (-1 none) and the held slot it stores.
@@ -973,7 +982,7 @@ mod tests {
                     if tabled(load) {
                         let at = load as usize - 1;
                         h = if at < given {
-                            scan.state[slot(given, at)..][..states].iter().map(|v| f64::from(*v)).collect()
+                            (0..states).map(|n| f64::from(scan.state[slot(given, at, n)])).collect()
                         } else {
                             table[at - given].clone()
                         };
@@ -994,7 +1003,9 @@ mod tests {
                 let at = (b * channels + ch) * states;
                 fin[at..at + states].copy_from_slice(&h);
                 for (s, states_of) in table.iter().enumerate() {
-                    held_out[slot(held, s)..][..states].copy_from_slice(states_of);
+                    for (n, value) in states_of.iter().enumerate() {
+                        held_out[slot(held, s, n)] = *value;
+                    }
                 }
                 let mut q: Vec<f64> = scan.dfinal[at..at + states].iter().map(|v| f64::from(*v)).collect();
                 let mut dtable = vec![vec![0.0f64; states]; held];
@@ -1026,8 +1037,8 @@ mod tests {
                     dd[ch] += dy * x;
                     if tabled(load) {
                         let at = load as usize - 1;
-                        let sums = if at < given { &mut dstate[slot(given, at)..][..states] } else { &mut dtable[at - given][..] };
-                        for (sum, q) in sums.iter_mut().zip(&mut q) {
+                        for (n, q) in q.iter_mut().enumerate() {
+                            let sum = if at < given { &mut dstate[slot(given, at, n)] } else { &mut dtable[at - given][n] };
                             *sum += *q;
                             *q = 0.0;
                         }
@@ -1037,7 +1048,9 @@ mod tests {
                     dstate[at..at + states].copy_from_slice(&q);
                 }
                 for (s, sums) in dtable.iter().enumerate() {
-                    dheld_out[slot(held, s)..][..states].copy_from_slice(sums);
+                    for (n, sum) in sums.iter().enumerate() {
+                        dheld_out[slot(held, s, n)] = *sum;
+                    }
                 }
             }
         }

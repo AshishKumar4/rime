@@ -18,8 +18,8 @@
 //! share of `dbias [B, spans, C]`, all fp32 but the tokens' and the rows'.
 //!
 //! A forked selective scan (`slots_given` past zero, `slots_held`: `WalkSlots`) walks each row's documents in place
-//! in one span: its `state` the given states `[B, given, C, N]`, its forks table `[B, T, 2]` S32 after the starts,
-//! each token's table slot loaded and held slot stored; its forward returns its held states `[B, held, C, N]` in
+//! in one span: its `state` the given states `[B, given, N, C]`, its forks table `[B, T, 2]` S32 after the starts,
+//! each token's table slot loaded and held slot stored; its forward returns its held states `[B, held, N, C]` in
 //! the entering states' place (where it holds any), which its backward reads after the given ones, and its
 //! backward the given states' gradient in `dstate`'s place and the held ones' last.
 
@@ -498,7 +498,7 @@ mod tests {
         let tokens = tensor(Dtype::Bf16, &[rows, length, channels]);
         let laid = tensor(Dtype::Bf16, &[rows, length, states]);
         let cells = tensor(Dtype::F32, &[rows, channels, states]);
-        let (given, kept) = (tensor(Dtype::F32, &[rows, 1, channels, states]), tensor(Dtype::F32, &[rows, held, channels, states]));
+        let (given, kept) = (tensor(Dtype::F32, &[rows, 1, states, channels]), tensor(Dtype::F32, &[rows, held, states, channels]));
         let (channel, shares) = (tensor(Dtype::F32, &[channels]), tensor(Dtype::F32, &[rows, 1, channels]));
         let forks = tensor(Dtype::S32, &[rows, length, 2]);
         let head = [
@@ -534,7 +534,7 @@ mod tests {
             results: vec![
                 tokens.clone(),
                 tokens,
-                tensor(Dtype::F32, &[rows, 1, channels, states]),
+                tensor(Dtype::F32, &[rows, 1, states, channels]),
                 laid.clone(),
                 laid,
                 shares.clone(),

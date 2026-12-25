@@ -66,8 +66,8 @@ pub enum WalkKind {
 
 /// A forked selective scan's table of states (`WalkKind::Selective`'s `slots`), each row's documents walked in place
 /// in one span from zero states. A document's first token takes its states up from one-based table slot `load`,
-/// the `given` states (`F32 [B, given, C, N]`, the call's state's place) then the `held` ones (`F32 [B, held, C,
-/// N]`), and a storing document's last token leaves its states in held slot `store`: each token's pair of the forks
+/// the `given` states (`F32 [B, given, N, C]`, the call's state's place) then the `held` ones (`F32 [B, held, N,
+/// C]`), and a storing document's last token leaves its states in held slot `store`: each token's pair of the forks
 /// table (`S32 [B, T, 2]`, the call's last operand before the backward's cotangents; -1 and zero at every other
 /// token). A load of zero takes zero states (its decay zero, as a packed document's first token), and a slot past
 /// the table loads zero states and stores nothing. The held states, zero but where a document stores, are the
@@ -75,7 +75,9 @@ pub enum WalkKind {
 /// the given states' gradient in the entering state's place and the held ones' after its results. A held slot is
 /// stored by at most one document of a row, which later documents alone enter (`dew.layout.Forks`: a parent laid
 /// before its children), so the backward reads each held slot as the forward left it, and the held slot's gradient
-/// is whole when the walk back reaches the document storing it.
+/// is whole when the walk back reaches the document storing it. A slot holds its states a row of channels each
+/// (`N` before `C`): a walk takes a document's states up and leaves them a state at a time, as it walks them, so a
+/// warp's channels read and write each state's side by side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalkSlots {
     pub given: u32,
@@ -349,9 +351,9 @@ enum Part {
     Bias,
     /// `state [B, C, width]` fp32 (the states entering).
     State,
-    /// `given [B, given, C, N]` fp32, a forked scan's given states (`WalkSlots`), in the state's place.
+    /// `given [B, given, N, C]` fp32, a forked scan's given states (`WalkSlots`), in the state's place.
     Given,
-    /// `held [B, held, C, N]` fp32, a forked scan's held states: the forward's result, the backward's operand.
+    /// `held [B, held, N, C]` fp32, a forked scan's held states: the forward's result, the backward's operand.
     Held,
     /// `forks [B, T, 2]` S32, a forked scan's tokens' table slot loaded and held slot stored.
     Forks,
@@ -380,9 +382,9 @@ enum Part {
     SkipBar,
     /// `dbias [B, spans, C]` fp32, each span's share of the step's bias's gradient.
     BiasBar,
-    /// `dgiven [B, given, C, N]` fp32, a forked scan's given states' gradient, in `dstate`'s place.
+    /// `dgiven [B, given, N, C]` fp32, a forked scan's given states' gradient, in `dstate`'s place.
     GivenBar,
-    /// `dheld [B, held, C, N]` fp32, a forked scan's held states' gradient, its walk back's sums.
+    /// `dheld [B, held, N, C]` fp32, a forked scan's held states' gradient, its walk back's sums.
     HeldBar,
 }
 
@@ -538,6 +540,8 @@ impl Part {
             WalkKind::Selective { rows_dtype, .. } => rows_dtype,
             WalkKind::Diagonal => spec.io_dtype,
         };
+        // A forked scan's table of `count` slots a row, each its states a row of channels (`WalkSlots`).
+        let slotted = |count: u32| shaped(BufferDType::F32, &[rows, DimConstraint::Fixed(count.into()), cells, channels]);
         let given = spec.slots().map_or(0, |slots| slots.given);
         match self {
             Part::Writes | Part::OutputsBar | Part::Tokens => tokened(spec.io_dtype, spec.channels),
@@ -550,8 +554,8 @@ impl Part {
             Part::Entering | Part::RatesBar => celled(&[rows, spans]),
             Part::SkipBar | Part::BiasBar => shaped(BufferDType::F32, &[rows, spans, channels]),
             Part::Starts => shaped(BufferDType::S32, &[rows, tokens]),
-            Part::Given | Part::GivenBar => celled(&[rows, DimConstraint::Fixed(given.into())]),
-            Part::Held | Part::HeldBar => celled(&[rows, DimConstraint::Fixed(spec.held().into())]),
+            Part::Given | Part::GivenBar => slotted(given),
+            Part::Held | Part::HeldBar => slotted(spec.held()),
             Part::Forks => shaped(BufferDType::S32, &[rows, tokens, DimConstraint::Fixed(2)]),
         }
     }
