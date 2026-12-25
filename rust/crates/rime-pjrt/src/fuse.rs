@@ -1057,6 +1057,12 @@ impl Pass<'_, '_> {
                 self.fuser.value(element, [dims, &[pieces]].concat())
             })
             .collect();
+        // What pieces of a fold come to was made where the fold was.
+        for (piece, result) in between.iter().zip(results) {
+            if let Some(origin) = self.fuser.program.origins.get(result).cloned() {
+                self.fuser.program.origins.insert(*piece, origin);
+            }
+        }
         // What the pieces come to is folded as they were, which the fold's own body does for a reduction.
         let last = self.combine(folding);
         let rank = dims.len();

@@ -321,6 +321,7 @@ dependencies = [
  "rime-facts",
  "rime-ffi",
  "rime-highs",
+ "rime-pjrt",
  "rime-ptx",
  "rime-schedule",
  "rime-xla",

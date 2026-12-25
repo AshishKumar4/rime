@@ -1886,9 +1886,11 @@ pub(super) fn splits_products(spec: &AttentionCodegenSpec) -> bool {
 }
 
 /// Emits the split of fp32 operand registers `regs` into their leading TF32 parts (`{prefix}h{i}`), each the nearest TF32
-/// (half a TF32 unit added to the bits, which a carry takes into the exponent, before the 13 bits past TF32's 10 are
-/// cleared: `cvt.rna.tf32.f32` by integer steps), and what is left of them (`{prefix}l{i}`), exact in fp32 and at most
-/// half a unit, whose own 13 low bits the tensor cores drop, as `emit_split_products` multiplies them.
+/// as an fp32 value (half a TF32 unit added to the bits, which a carry takes into the exponent, before the 13 bits past
+/// TF32's 10 are cleared: `cvt.rna.tf32.f32` by integer steps, as its result's layout is the implementation's), and what
+/// is left of them (`{prefix}l{i}`), exact in fp32 and at most half a unit, whose own 13 low bits the tensor cores drop,
+/// as `emit_split_products` multiplies them. A NaN, whose leading part the carry may take anywhere, leaves a NaN in what
+/// is left of it, and so in the products.
 pub(super) fn emit_tf32_split(body: &mut Vec<String>, regs: &[&str], prefix: &str) {
     for (i, reg) in regs.iter().enumerate() {
         body.extend([
@@ -1900,6 +1902,52 @@ pub(super) fn emit_tf32_split(body: &mut Vec<String>, regs: &[&str], prefix: &st
             format!("mov.b32 {prefix}l{i}, %f_split;"),
         ]);
     }
+}
+
+/// Emits the rounding of fp32 operand registers `regs`, which only the tensor cores read after it, to their nearest TF32
+/// in place, as XLA's TF32 products round their operands (`cvt.rna`: ties away from zero): half a TF32 unit onto the
+/// bits, which a carry takes into the exponent, before the tensor cores drop the 13 bits past TF32's 10, truncating
+/// toward zero. A NaN keeps its bits, where the carry could make an infinity of it, or of NVIDIA's canonical
+/// `0x7fffffff` a zero; an infinity's 13 bits are zero.
+pub(super) fn emit_tf32_nearest(body: &mut Vec<String>, regs: &[&str]) {
+    for reg in regs {
+        body.extend([format!("setp.nan.f32 %p_tf_nan, {reg}, {reg};"), format!("@!%p_tf_nan add.u32 {reg}, {reg}, 4096;")]);
+    }
+}
+
+/// Whether a call rounds its staged tiles of fp32 operands to TF32 in shared memory once (`emit_tf32_round_tile`), which
+/// every warp's products then read as they are: a TF32 call's whose products are whole (`splits_products` keeps them
+/// exact for its parts).
+pub(super) fn rounds_tiles(spec: &AttentionCodegenSpec) -> bool {
+    spec.dtype == MmaDType::Tf32 && !splits_products(spec)
+}
+
+/// Emits the rounding of the fp32 words of a staged tile, `bytes` (a multiple of 16) from `base`, to their nearest TF32 in
+/// place, 16 bytes a thread at a time over `threads` threads (`emit_tf32_nearest`'s rounding, with the 13 bits past
+/// TF32's 10 cleared so that a word stays the fp32 number it stands for, and so is rounded again as it is): once a tile,
+/// where every warp's products read it. The caller orders the stores before the products' loads.
+pub(super) fn emit_tf32_round_tile(body: &mut Vec<String>, (base, bytes): (&str, u32), (tid, threads): (&str, u32), tag: &str) {
+    body.extend([
+        format!("shl.b32 %r_tf_at, {tid}, 4;"),
+        format!("L_TF_{tag}:"),
+        format!("setp.ge.u32 %p_tf_end, %r_tf_at, {bytes};"),
+        format!("@%p_tf_end bra L_TF_{tag}_END;"),
+        format!("add.u32 %r_tf_addr, {base}, %r_tf_at;"),
+        "ld.shared.v4.b32 {%r_tf0, %r_tf1, %r_tf2, %r_tf3}, [%r_tf_addr];".into(),
+    ]);
+    for reg in ["%r_tf0", "%r_tf1", "%r_tf2", "%r_tf3"] {
+        body.extend([
+            format!("setp.nan.f32 %p_tf_nan, {reg}, {reg};"),
+            format!("@!%p_tf_nan add.u32 {reg}, {reg}, 4096;"),
+            format!("@!%p_tf_nan and.b32 {reg}, {reg}, 0xFFFFE000;"),
+        ]);
+    }
+    body.extend([
+        "st.shared.v4.b32 [%r_tf_addr], {%r_tf0, %r_tf1, %r_tf2, %r_tf3};".into(),
+        format!("add.u32 %r_tf_at, %r_tf_at, {};", threads * 16),
+        format!("bra L_TF_{tag};"),
+        format!("L_TF_{tag}_END:"),
+    ]);
 }
 
 /// Emits `D = A · B + C` of one `mma.sync` step whose operands split in two (`splits_products`), from the TF32 parts
@@ -1915,10 +1963,18 @@ pub(super) fn emit_split_products(body: &mut Vec<String>, dtype: MmaDType, (d, c
     ]);
 }
 
-/// The registers of split products (`emit_tf32_split`, `emit_split_products`), none where the call's are whole.
-pub(super) fn split_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
-    if !splits_products(spec) {
+/// The registers of a TF32 call's rounding (`emit_tf32_nearest`, `emit_tf32_round_tile`) or split products
+/// (`emit_tf32_split`, `emit_split_products`), none where the call is not TF32.
+pub(super) fn tf32_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
+    if spec.dtype != MmaDType::Tf32 {
         return Vec::new();
+    }
+    if !splits_products(spec) {
+        return vec![
+            PtxRegDecl::named(PtxType::Pred, &["%p_tf_nan", "%p_tf_end", "%p_tf_first"]),
+            PtxRegDecl::named(PtxType::B32, &["%r_tf0", "%r_tf1", "%r_tf2", "%r_tf3"]),
+            PtxRegDecl::named(PtxType::U32, &["%r_tf_at", "%r_tf_addr"]),
+        ];
     }
     vec![
         PtxRegDecl::named(
@@ -4807,6 +4863,22 @@ fn build_mma_sync_attn_kernel(
             );
             body.push("bar.sync 0;".into());
         }
+        // TF32 operands round to their nearest in their staged tiles once (`rounds_tiles`): the queries on the first
+        // step, after any prologue, the keys and values each; `P` rounds in its registers.
+        if rounds_tiles(spec) {
+            body.extend(["setp.ne.u32 %p_tf_first, %r_kidx, 0;".into(), "@%p_tf_first bra L_TF_Q_DONE;".into()]);
+            emit_tf32_round_tile(body, ("%r_q_addr", raw_q_bytes), ("%r_tid", threads_per_block), "Q");
+            body.push("L_TF_Q_DONE:".into());
+            emit_tf32_round_tile(body, ("%r_k_addr", kv_tile_bytes), ("%r_tid", threads_per_block), "K");
+            if !shares {
+                emit_tf32_round_tile(body, ("%r_v_addr", v_tile_bytes), ("%r_tid", threads_per_block), "V");
+            }
+            // Copies of later tiles into these slots write through the async proxy, after these stores.
+            if uses_tma {
+                body.push("fence.proxy.async.shared::cta;".into());
+            }
+            body.push("bar.sync 0;".into());
+        }
         for i in 0..s_regs {
             body.push(format!("mov.f32 %f_s{i}, 0f00000000;"));
         }
@@ -4898,9 +4970,12 @@ fn build_mma_sync_attn_kernel(
                 p_base + 3
             );
             let v_row_base = step * mk;
+            let p: Vec<String> = (p_base..p_base + 4).map(|i| format!("%r_p{i}")).collect();
+            let p: Vec<&str> = p.iter().map(String::as_str).collect();
             if split {
-                let p: Vec<String> = (p_base..p_base + 4).map(|i| format!("%r_p{i}")).collect();
-                emit_tf32_split(body, &p.iter().map(String::as_str).collect::<Vec<_>>(), "%r_sa");
+                emit_tf32_split(body, &p, "%r_sa");
+            } else if spec.dtype == MmaDType::Tf32 {
+                emit_tf32_nearest(body, &p);
             }
             // A `tf32` call's loads below place their own rows.
             if spec.dtype != MmaDType::Tf32 {
@@ -5009,7 +5084,7 @@ fn build_mma_sync_attn_kernel(
             [tf32_p_registers().as_slice(), &[PtxRegDecl::named(PtxType::U32, &["%r_v_lane"])]].concat()
         } else {
             Vec::new()
-        }, split_registers(spec), vec![
+        }, tf32_registers(spec), vec![
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[

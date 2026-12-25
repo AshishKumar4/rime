@@ -544,14 +544,14 @@ fn attention_work_with_grid(
         staged + parts * walked * (block_q * head_cols + consumers * (block_kv * head_cols + pv_k * part)) * element * heads;
     work.kernels = 1.0;
     let steps = longest * consumers;
-    work.chains = vec![Chain {
-        products: 2.0 * steps,
-        columns: steps * (block_kv + part),
-        barriers: steps,
-        copies: longest,
-        copy_bytes: longest * stage_bytes,
-        stages: NonZeroU32::new(plan.stages)?,
-        ..Chain::default()
+    let waited = Chain { products: 2.0 * steps, columns: steps * (block_kv + part), barriers: steps, ..Chain::default() };
+    // A ring has no more loads on their way than the walk makes, and with one stage waits for each in turn (`gemm_chain`).
+    let ring = tiles.iter().copied().max().unwrap_or(0).min(u64::from(plan.stages));
+    work.chains = vec![match u32::try_from(ring).ok().and_then(NonZeroU32::new) {
+        Some(stages) if stages.get() > 1 => {
+            Chain { copies: longest, copy_bytes: longest * stage_bytes, stages, ..waited }
+        }
+        _ => Chain { whole_copies: longest, whole_copy_bytes: longest * stage_bytes, ..waited },
     }];
     Some(work)
 }
@@ -686,30 +686,15 @@ fn rank_prefill_attention_tiles(
     };
     let asked = |asked: u32, all: &[u32]| if asked > 0 { vec![asked] } else { all.to_vec() };
     let block_kvs: Vec<u32> = (16..=256).step_by(16).collect();
+    // The ranking chooses tiles; each tile's ring is as deep as the planner makes it (`pick_prefill_staged`), or as the
+    // request asks. A depth searched here would follow the price's ring wherever shared memory allows: hundreds of stages
+    // on a tile of 1 KiB, for a walk of one tile.
     for block_q in asked(req.requested_block_q, &[64, 128, 256]) {
         for block_kv in asked(req.requested_block_kv, &block_kvs) {
-            let max_stages = max_walked_tiles_for_mask(true, req.mask, block_q, block_kv, 1);
-            // Rings as deep as shared memory and the window's walked tile count hold: never rank
-            // nonexistent 2+ stage schedules that emission caps down to `most_tiles()`.
-            let mut stages = req.requested_stages.max(1);
-            loop {
-                if req.requested_stages == 0 && stages > max_stages {
-                    break;
-                }
-                let tile = AttentionPlanRequest {
-                    requested_block_q: block_q,
-                    requested_block_kv: block_kv,
-                    requested_stages: stages,
-                    ..req
-                };
-                let Ok(plan) = effective_attention_plan(tile, *facts) else { break };
-                if let Some(key) = attention_plan_rank_key_with_grid(&tile, &plan, grid_z, facts)? {
-                    scored.push((key, Some((plan.block_q, plan.block_kv, plan.stages))));
-                }
-                if req.requested_stages > 0 {
-                    break;
-                }
-                stages += 1;
+            let tile = AttentionPlanRequest { requested_block_q: block_q, requested_block_kv: block_kv, ..req };
+            let Ok(plan) = effective_attention_plan(tile, *facts) else { continue };
+            if let Some(key) = attention_plan_rank_key_with_grid(&tile, &plan, grid_z, facts)? {
+                scored.push((key, Some((plan.block_q, plan.block_kv, plan.stages))));
             }
         }
     }
@@ -2087,6 +2072,9 @@ mod tests {
                 // What is asked for stays.
                 let asked = AttentionPlanRequest { requested_block_kv: 32, ..req };
                 assert_eq!(cheapest_attention_request(asked, &facts).unwrap().requested_block_kv, 32);
+                // fp32 operands are priced on the family their TF32 products run on, Hopper's and Blackwell's too.
+                let fp32 = AttentionPlanRequest { dtype: MmaDType::Tf32, ..req };
+                assert!(rank(cheapest_attention_request(fp32, &facts).unwrap()).is_some(), "{sm:?} tf32");
             }
         }
     }

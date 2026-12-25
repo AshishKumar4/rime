@@ -24,7 +24,8 @@ use crate::codegen::attention::surface::{self, Side};
 use crate::codegen::attention::plan::wide_heads;
 use crate::codegen::attention::{
     AttentionCodegenSpec, AttentionLayout, AttentionMask, attention_params, effective_local_swizzle,
-    emit_score_mask_pred, emit_split_products, emit_tf32_split, lanes_of_four, split_registers, splits_products,
+    emit_score_mask_pred, emit_split_products, emit_tf32_nearest, emit_tf32_round_tile, emit_tf32_split, lanes_of_four, rounds_tiles,
+    splits_products, tf32_registers,
 };
 use crate::codegen::gemm::epilogue::emit_tmem_barrier;
 use crate::codegen::legalize::NvidiaIsaFamily;
@@ -2792,7 +2793,8 @@ pub(super) enum DpFamily {
     /// `tcgen05.mma` into tensor memory, completing the barrier at `bar_off`.
     Tcgen05 { bar_off: u32 },
     Wgmma,
-    MmaSync { uses_tma: bool },
+    /// `mma.sync`, its operands from tiles already rounded to TF32 where `staged` (`emit_tf32_round_tile`).
+    MmaSync { uses_tma: bool, staged: bool },
 }
 
 /// The product that forms `dP = dO · Vᵀ` of a tile in every backward (`[block_q, block_kv]` over the values' columns),
@@ -2827,8 +2829,8 @@ fn emit_dp_product(
             dst,
             false,
         ),
-        DpFamily::MmaSync { uses_tma } => {
-            emit_mma_sync_gemm(body, (spec.dtype, splits_products(spec)), uses_tma, (v_swizzle, v_swizzle), (m, (first, len, n), k), (false, false), (a, b), dst, true);
+        DpFamily::MmaSync { uses_tma, staged } => {
+            emit_mma_sync_gemm(body, (spec.dtype, splits_products(spec)), uses_tma, (v_swizzle, v_swizzle), (m, (first, len, n), k), (false, false), (a, b), dst, true, (staged, staged));
         }
     }
 }
@@ -2847,6 +2849,7 @@ fn emit_mma_sync_gemm(
     (a_base_reg, b_base_reg): (&str, &str),
     acc_prefix: &str,
     zero_acc: bool,
+    staged: (bool, bool),
 ) {
     let mk = dtype.mma_sync_k(); // 16 for BF16/F16
     let k_steps = (k_dim / mk).max(1);
@@ -2927,6 +2930,8 @@ fn emit_mma_sync_gemm(
         }
         if split {
             emit_tf32_split(body, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"], "%r_sa");
+        } else if tf32 && !staged.0 {
+            emit_tf32_nearest(body, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"]);
         }
         for ng in 0..n_groups {
             let n_elem_off = first + ng * 8;
@@ -2990,6 +2995,9 @@ fn emit_mma_sync_gemm(
                 emit_tf32_split(body, &["%r_b0", "%r_b1"], "%r_sb");
                 emit_split_products(body, dtype, (&acc_quad, &acc_quad));
             } else {
+                if tf32 && !staged.1 {
+                    emit_tf32_nearest(body, &["%r_b0", "%r_b1"]);
+                }
                 body.push(dtype.mma_sync_instruction(
                     &acc_quad,
                     "{%r_a0, %r_a1, %r_a2, %r_a3}",
@@ -3215,7 +3223,23 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         body.push("cp.async.commit_group;".into());
     }
 
+    // TF32 operands round to their nearest in their staged tiles, once (`rounds_tiles`): the keys and values on the first
+    // step, the queries and their gradients on each; `P` and `dS`, which the products read beside, round as they load.
+    let staged = rounds_tiles(spec);
     let step = |body: &mut Vec<String>| {
+        if staged {
+            body.extend(["setp.ne.u32 %p_tf_first, %r_kidx, 0;".into(), "@%p_tf_first bra L_TF_KV_DONE;".into()]);
+            emit_tf32_round_tile(body, ("%r_k_addr", raw_k_tile), ("%r_tid", threads_per_block), "K");
+            emit_tf32_round_tile(body, ("%r_v_addr", raw_v_tile), ("%r_tid", threads_per_block), "V");
+            body.push("L_TF_KV_DONE:".into());
+            emit_tf32_round_tile(body, ("%r_q_addr", raw_q_tile), ("%r_tid", threads_per_block), "Q");
+            emit_tf32_round_tile(body, ("%r_do_addr", raw_do_tile), ("%r_tid", threads_per_block), "DO");
+            // Copies of later tiles into these slots write through the async proxy, after these stores.
+            if uses_tma {
+                body.push("fence.proxy.async.shared::cta;".into());
+            }
+            body.push("bar.sync 0;".into());
+        }
         body.extend([
             "add.u32 %r_q_tok, %r_q, %r_local_q;".into(),
             "add.u32 %r_q_tok1, %r_q_tok, 8;".into(),
@@ -3252,8 +3276,9 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                 ("%r_q_addr", "%r_k_addr"),
                 "%f_s",
                 true,
+                (staged, staged),
             );
-            emit_dp_product(body, spec, DpFamily::MmaSync { uses_tma }, ("%r_do_addr", "%r_v_addr"), "%f_dp", (first, len));
+            emit_dp_product(body, spec, DpFamily::MmaSync { uses_tma, staged }, ("%r_do_addr", "%r_v_addr"), "%f_dp", (first, len));
         });
         // 3. Softmax + softcap deriv + mask -> stage P & dS to SMEM
         emit_two_row_bwd_p_and_ds_stage(body, spec, uses_tma, p_swizzle, grid, Pass::Whole);
@@ -3270,6 +3295,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                     ("%r_p_addr", "%r_do_addr"),
                     "%f_dv",
                     false,
+                    (false, staged),
                 );
             });
             grid.emit_parts(body, &d_parts, "MS_DK", |body, first, len| {
@@ -3283,6 +3309,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                     ("%r_ds_addr", "%r_q_addr"),
                     "%f_dk",
                     false,
+                    (false, staged),
                 );
             });
         }
@@ -3301,6 +3328,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                 ("%r_ds_addr", "%r_k_addr"),
                 "%f_dq",
                 true,
+                (false, staged),
             );
         });
         // Each warp's products read `dS` until they end, apart from the others'.
@@ -3364,7 +3392,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             reqnctapercluster: None,
         },
         extern_shared_sym: Some("smem_buf".into()),
-        reg_decls: with_query_ring([surface::surface_registers(spec, &["0", "1"]), split_registers(spec), vec![
+        reg_decls: with_query_ring([surface::surface_registers(spec, &["0", "1"]), tf32_registers(spec), vec![
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[
@@ -3527,12 +3555,12 @@ pub(super) fn build_attention_delta_kernel(
     let dp_family = match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => DpFamily::Tcgen05 { bar_off: 0 },
         NvidiaIsaFamily::HopperWgmmaTma => DpFamily::Wgmma,
-        NvidiaIsaFamily::BlackwellConsumerMmaTma => DpFamily::MmaSync { uses_tma: true },
-        NvidiaIsaFamily::AmpereAdaMmaSync => DpFamily::MmaSync { uses_tma: false },
+        NvidiaIsaFamily::BlackwellConsumerMmaTma => DpFamily::MmaSync { uses_tma: true, staged: false },
+        NvidiaIsaFamily::AmpereAdaMmaSync => DpFamily::MmaSync { uses_tma: false, staged: false },
     };
     // `dO` and `O` as the backward's loaders land them, which its product reads: atoms where TMA lands them, plain rows where
     // copies do.
-    let layout = (!matches!(dp_family, DpFamily::MmaSync { uses_tma: false }), v_swz);
+    let layout = (!matches!(dp_family, DpFamily::MmaSync { uses_tma: false, .. }), v_swz);
     // Where the product is in registers, each column group's part of its columns (`WarpGrid`): 32 rows of queries take
     // two column groups of the four warps.
     let s_parts = if blackwell { vec![(0, bkv)] } else { WarpGrid::of(bq, threads).parts(bkv, 8) };
@@ -3746,7 +3774,7 @@ pub(super) fn build_attention_delta_kernel(
         params,
         directives: KernelDirectives { reqntid: Some([threads, 1, 1]), maxntid: None, minnctapersm: Some(1), reqnctapercluster: None },
         extern_shared_sym: Some("smem_buf".into()),
-        reg_decls: [surface::surface_registers(spec, &["0"]), split_registers(spec), vec![
+        reg_decls: [surface::surface_registers(spec, &["0"]), tf32_registers(spec), vec![
             PtxRegDecl::named(PtxType::Pred, &["%p_w0", "%p_alloc", "%p_stage", "%p_in_q", "%p_diag", "%p_mma", "%p_acc_zero", "%p_acc_one", "%p_done", "%p_active_q"]),
             PtxRegDecl::named(PtxType::U32, &[
                 "%r_tid", "%r_lane", "%r_warp", "%r_group", "%r_col_lane", "%r_bid_q", "%r_bid_bh", "%r_bid_kv", "%r_q_row_base",

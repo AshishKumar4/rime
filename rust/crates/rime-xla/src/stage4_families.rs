@@ -2946,6 +2946,50 @@ mod tests {
         ));
     }
 
+    /// Dew's decoder of heads 16 and 24 wide (eight rows, causal) on B300 compiles, its emission audited: CM02 ranks tiles
+    /// and not rings, so a tile of 1 KiB a stage no longer takes hundreds of stages for its walk of one tile, whose refills
+    /// no audited launch reaches (`rank_prefill_attention_tiles`).
+    #[test]
+    fn a_narrow_headed_causal_forward_compiles_on_b300() {
+        let b300 = target(10, 3, true, 232_448, 8);
+        for head in [16u64, 24] {
+            let ops = |laid: bool| vec![tensor(Dtype::Bf16, &[8, 8, head], laid); 3];
+            let rets = |laid: bool| {
+                vec![
+                    tensor(Dtype::F32, &[8, 8, head], laid),
+                    tensor(Dtype::F32, &[8, 8], laid),
+                    tensor(Dtype::F32, &[8, 8], laid),
+                ]
+            };
+            let req = RegionPlanRequest {
+                composite_name: COMPOSITE_ATTENTION.into(),
+                composite_version: 1,
+                target: b300,
+                operands: ops(false),
+                results: rets(false),
+                attrs: vec![
+                    ("direction".into(), AttrValue::Str("forward".into())),
+                    ("mask".into(), AttrValue::Str("causal".into())),
+                    ("scale".into(), AttrValue::F64(0.25)),
+                ],
+                has_inplace_accumulator: false,
+            };
+            let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap() else {
+                panic!("head {head}: expected the forward accepted");
+            };
+            compile_kernel(&CompileKernelRequest {
+                backend_config: plan.backend_config,
+                target: b300,
+                operands: ops(true),
+                results: rets(true),
+                output_aliases: Vec::new(),
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .unwrap_or_else(|e| panic!("head {head}: {e:?}"));
+        }
+    }
+
     #[test]
     fn stage4_attention_autoderives_tiles_gqa_swizzle_and_tight_smem() {
         let b300 = target(10, 3, true, 232_448, 8);
