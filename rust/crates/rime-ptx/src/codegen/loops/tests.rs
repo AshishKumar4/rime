@@ -320,7 +320,6 @@ fn what_comes_after_a_fold_goes_over_its_row_again() {
             let part = Part { dims: vec![rows], nodes, fold: Some(fold), stores };
             let outputs = vec![buffer(Ty::F32, rows * columns), buffer(Ty::F32, rows)];
             let loops = Loops { inputs: vec![buffer(Ty::F32, rows * columns)], outputs, parts: vec![part], in_place: Vec::new() };
-            loops.check().expect("well formed");
             for shift in SHIFTS {
                 let found = run(&loops, &[floats(&vals)], shift);
                 assert_eq!((read(&found[0]), read(&found[1])), (want.clone(), sums.clone()), "{then:?} {shift}");
@@ -336,7 +335,7 @@ fn a_fold_turns_with_none_of_what_comes_after_it() {
     let fold = Fold { then: vec![8], ..Fold::alone(vec![8], vec![0], vec![3]) };
     let part = Part { dims: vec![1], nodes, fold: Some(fold), stores: vec![Store::new(0, Index::dim(0), 1)] };
     let loops = Loops { inputs: vec![buffer(Ty::F32, 8)], outputs: vec![buffer(Ty::F32, 1)], parts: vec![part], in_place: Vec::new() };
-    assert!(loops.check().is_err());
+    assert!(emit(&loops, TargetSm::Sm90a).is_err());
 }
 
 /// A buffer of more elements than 32 bits count (row 20067): its kernel is audited and launched for exactly that many,

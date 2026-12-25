@@ -520,7 +520,8 @@ impl<'a> Body<'a> {
         let ends = |(_, store): (usize, &Store)| [Some(store.of), store.when].into_iter().flatten();
         let roots: Vec<usize> = part.stores.iter().enumerate().filter(|(nth, _)| turns[*nth]).flat_map(ends).collect();
         let reached = part.reached(&roots);
-        for nth in (0..part.nodes.len()).filter(|nth| reached[*nth] && !self.needs[*nth].then) {
+        let same: Vec<usize> = (0..part.nodes.len()).filter(|nth| reached[*nth] && !self.needs[*nth].then).collect();
+        for nth in same {
             let steps = if self.needs[nth].axis { count } else { 1 };
             for step in 0..steps {
                 if is_half(self.types[nth]) { self.raw(nth, step) } else { self.node(nth, step) };
