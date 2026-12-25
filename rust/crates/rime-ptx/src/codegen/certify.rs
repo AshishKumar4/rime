@@ -86,7 +86,7 @@ fn audit_once(
 ) -> Result<Audited, String> {
     // `rime-ptx` is `#![forbid(unsafe_code)]`; Miri checks unsafe FFI/C-ABI framing while
     // `audit_protocol` executes on every non-Miri build and test.
-    Ok(Audited { defects: Vec::new(), starts: formal_abi.starts.clone(), clusters: 0 })
+    Ok(Audited { defects: Vec::new(), starts: formal_abi.starts.clone(), clusters: 0, alike_turns: 0 })
 }
 
 /// Audits `kernel`, planned for the device `facts` describe, prints it, and binds the printed text to
@@ -145,7 +145,7 @@ pub fn certify_kernel_turning<P>(
     let audited = audit_once(&module.kernels[0], &formal_abi, facts, turns);
     if let (Some(dump), Some(began)) = (&dump, began) {
         let elapsed = began.elapsed();
-        dump.result(audited.as_ref().map(|a| &a.defects[..]).map_err(String::as_str), elapsed)
+        dump.result(audited.as_ref().map(|a| (&a.defects[..], a.alike_turns)).map_err(String::as_str), elapsed)
             .map_err(EmitError::<P>::Internal)?;
     }
     let Audited { defects: known_defects, starts, .. } = audited.map_err(EmitError::<P>::Internal)?;
