@@ -4390,7 +4390,7 @@ private theorem decode_rows_spec (family : codegen.legalize.NvidiaIsaFamily) (gq
     have h2 : (UScalar.cast .U64 seq_q).val ≤ U32.max := by scalar_tac
     rw [U32.max_eq, U64.max_eq] at *
     have := Nat.mul_le_mul h1 h2; omega
-  cases family <;> simp only [Bool.false_eq_true, ↓reduceIte, bind_ok, WP.spec_ok]
+  cases family <;> simp only [Bool.false_eq_true, ↓reduceIte, lift, bind_ok, WP.spec_ok]
   all_goals first
     | scalar_tac
     | (step as ⟨i2, _⟩
