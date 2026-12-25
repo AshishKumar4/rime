@@ -2924,7 +2924,8 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             results: vec![tensor(Dtype::F32, &[4, 256, 128])],
             attrs: vec![("uses_pdl".into(), AttrValue::Bool(true))],
             has_inplace_accumulator: false,
-            expect_tma: 0,
+            // Both row-major operands load as MN-major TMA tiles (`tgmm_mn_tma_swizzles`).
+            expect_tma: 2,
             expect_pdl: true,
             expect_aliases: Vec::new(),
             expect_bindings: vec![
@@ -3195,7 +3196,8 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             results: vec![tensor(Dtype::F32, &[128, 2048, 16])],
             attrs: vec![("output_dtype".into(), AttrValue::Str("f32".into()))],
             has_inplace_accumulator: false,
-            expect_tma: 0,
+            // Both row-major operands load as MN-major TMA tiles (`tgmm_mn_tma_swizzles`).
+            expect_tma: 2,
             expect_pdl: false,
             expect_aliases: Vec::new(),
             expect_bindings: vec![
