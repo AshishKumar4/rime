@@ -885,6 +885,12 @@ pub fn tgmm_operand_lies(req: GemmPlanRequest, family: NvidiaIsaFamily, gathered
     tgmm_mn_rows(req) && gemm_n_minor_swizzle(family, req.dtype, columns, SwizzleMode::B128).is_some()
 }
 
+/// Whether a kernel gradient's rows lie MN-major in its stages on Blackwell (`tgmm_mn_rows`, of a type `tcgen05` reads so,
+/// `mn_major_reads_dtype`), by TMA or copied, whatever table gathers them.
+pub fn blackwell_tgmm_rows_mn(req: GemmPlanRequest) -> bool {
+    tgmm_mn_rows(req) && mn_major_reads_dtype(NvidiaIsaFamily::BlackwellTcgen05Tmem, req.dtype)
+}
+
 /// Minimum `tile_n` needed so each output block-quantization segment is a whole multiple of its
 /// hardware block width (`32` for MXFP8, `16` for NVFP4), accounting for 2-CTA splits, warp-grid
 /// splits, and SwiGLU halving (`0` when `output_dtype` is not block-quantized).
@@ -1397,9 +1403,7 @@ fn blackwell_select_raw_tile(
     // A kernel gradient whose unscaled rows lie MN-major in its stages (`tgmm_mn_rows`, of a type the tensor cores read
     // so), by TMA or copied, whatever table gathers them, multiplies one CTA's tiles of 128 by up to 256 columns, which
     // outrun a pair's 256 by 128.
-    let rows_lie = matches!(req.scale_mode, GemmScaleMode::None)
-        && tgmm_mn_rows(req)
-        && mn_major_reads_dtype(facts.family, req.dtype);
+    let rows_lie = matches!(req.scale_mode, GemmScaleMode::None) && blackwell_tgmm_rows_mn(req);
     let eff_tn = if req.requested_tile_n > 0 {
         req.requested_tile_n
     } else if is_dense_2cta_256n(req, facts, eff_m, eff_n, min_1cta_tn) || (rows_lie && eff_n >= 256) {

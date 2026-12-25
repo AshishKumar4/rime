@@ -1790,32 +1790,11 @@ private theorem gemm_row_stride_tma_aligned_spec
 
 
 @[step]
-private theorem tgmm_rows_lie_spec (req : codegen.gemm.plan.GemmPlanRequest) :
-    codegen.gemm.plan.tgmm_rows_lie req ⦃ _ => True ⦄ := by
-  unfold codegen.gemm.plan.tgmm_rows_lie
-  have hk : (match req.kind with
-      | .Dense => ok false | .GroupedGmm => ok false | .GroupedTgmm => ok true
-      | .SplitKGemv => ok false | .SplitKGemvMerge => ok false
-      | .LinearCe => ok false | .LinearCeMerge => ok false) ⦃ _ => True ⦄ := by
-    cases req.kind <;> simp only [WP.spec_ok]
-  apply WP.spec_bind hk
-  intro b _
-  cases b
-  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-  · simp only [↓reduceIte]
-    have hg : (match req.gather_mode with
-        | .None => ok true | .GatheredRows => ok false | .GatheredSteps => ok false
-        | .GatheredBoth => ok false) ⦃ _ => True ⦄ := by
-      cases req.gather_mode <;> simp only [WP.spec_ok]
-    apply WP.spec_bind hg
-    intro b1 _
-    cases b1
-    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-    · simp only [↓reduceIte]
-      step as ⟨b2⟩
-      cases b2
-      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-      · simp only [↓reduceIte]; step
+private theorem blackwell_tgmm_rows_mn_spec (req : codegen.gemm.plan.GemmPlanRequest) :
+    codegen.gemm.plan.blackwell_tgmm_rows_mn req ⦃ _ => True ⦄ := by
+  unfold codegen.gemm.plan.blackwell_tgmm_rows_mn codegen.gemm.plan.tgmm_mn_rows codegen.gemm.plan.mn_major_reads_dtype
+  cases req.kind <;> cases req.scale_mode <;> cases req.dtype <;> simp
+
 @[step]
 private theorem bq_min_tile_n_spec
     (epilogue : codegen.gemm.plan.GemmEpilogue)
@@ -3256,13 +3235,13 @@ private theorem blackwell_select_raw_tile_spec
         (match gsm with
          | .None => ok true | .StepScales1x128 => ok false
          | .BlockScaledMxFp8 => ok false | .BlockScaledNvFp4 => ok false
-         | .WeightOnlyMxFp8 => ok false) ⦃ _ => True ⦄ := by
+         | .WeightOnlyMxFp8 => ok false | .WeightOnlyNvFp4 => ok false) ⦃ _ => True ⦄ := by
       cases gsm <;> simp only [WP.spec_ok]
     apply WP.spec_bind hsc
     intro b_none _
     have hlie :
         (if b_none = true then
-           codegen.gemm.plan.tgmm_rows_lie { req with kind := gkk, scale_mode := gsm, gather_mode := ggm }
+           codegen.gemm.plan.blackwell_tgmm_rows_mn { req with kind := gkk, scale_mode := gsm, gather_mode := ggm }
          else ok false) ⦃ _ => True ⦄ := by
       cases b_none
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
@@ -5050,18 +5029,20 @@ def ReadsNMinor (f : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDT
   (f = .HopperWgmmaTma ∧ (dtype = .Bf16 ∨ dtype = .F16)) ∨
   (f = .BlackwellTcgen05Tmem ∧ (dtype = .Bf16 ∨ dtype = .F16 ∨ dtype = .F8E4M3 ∨ dtype = .F8E5M2))
 
+/-- The tensor cores read MN-major exactly the types `ReadsNMinor` names. -/
+@[step]
+theorem mn_major_reads_dtype_spec (f : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) :
+    codegen.gemm.plan.mn_major_reads_dtype f dtype ⦃ b => (b = true ↔ ReadsNMinor f dtype) ⦄ := by
+  unfold codegen.gemm.plan.mn_major_reads_dtype
+  cases f <;> cases dtype <;> simp [ReadsNMinor]
+
 /-- `gemm_n_minor_swizzle` never panics, and lets a B lie N-minor only where the tensor cores read it so. -/
 @[step]
 theorem gemm_n_minor_swizzle_spec (f : codegen.legalize.NvidiaIsaFamily)
     (dtype : codegen.ir.MmaDType) (box_n : Std.U32) (swizzle : codegen.ir.SwizzleMode) :
     codegen.gemm.plan.gemm_n_minor_swizzle f dtype box_n swizzle ⦃ r => r.isSome = true → ReadsNMinor f dtype ⦄ := by
   unfold codegen.gemm.plan.gemm_n_minor_swizzle
-  apply WP.spec_bind (Pₘ := fun (p : codegen.ir.MmaDType × Bool) =>
-    p.1 = dtype ∧ (p.2 = true → ReadsNMinor f dtype))
-  · cases f <;> cases dtype <;> simp [ReadsNMinor]
-  rintro ⟨dtype1, reads⟩ ⟨h, hreads⟩
-  dsimp only [uncurry] at h hreads ⊢
-  subst h
+  step as ⟨reads, hreads⟩
   cases reads
   · simp
   · simp only [↓reduceIte]
@@ -5071,7 +5052,7 @@ theorem gemm_n_minor_swizzle_spec (f : codegen.legalize.NvidiaIsaFamily)
     · simp only [↓reduceIte]
       step as ⟨by_n, _⟩
       step as ⟨both, _⟩
-      exact fun _ => hreads rfl
+      exact fun _ => hreads.mp rfl
 
 @[step]
 private theorem tgmm_gathered_spec (mode : codegen.gemm.plan.GemmGatherMode) (x : Bool) :
