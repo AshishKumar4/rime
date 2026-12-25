@@ -212,6 +212,7 @@ pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> 
     if let Some(device) = &target.device {
         crate::fusion::recognize(&mut local.program, device)?;
         for_kernels(&mut local.program, device)?;
+        crate::simplify::simplify(&mut local.program)?;
     }
     let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let mut main = frames(&mut local, target, &mut without, &mut declined, &mut refused)?;
