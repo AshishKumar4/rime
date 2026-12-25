@@ -955,10 +955,10 @@ fn build_attention_formal_abi(
     let in_mask = mma_dtype_mask(spec.dtype);
     let f32_mask = dtype_bit(BufferDType::F32);
     let i32_mask = dtype_bit(BufferDType::S32) | dtype_bit(BufferDType::U32);
-    // A cache of codes holds its keys and values as bytes: an `int8`'s on the wire's `u8`, `e4m3`s or `e5m2`s.
+    // A cache of codes holds its keys and values as bytes: native `s8` (or `u8` bytes), `e4m3`s, or `e5m2`s.
     let codes = surface.codes();
     let kv_mask = match codes.map(|codes| codes.kind) {
-        Some(CodeKind::S8) => dtype_bit(BufferDType::U8),
+        Some(CodeKind::S8) => dtype_bit(BufferDType::S8) | dtype_bit(BufferDType::U8),
         Some(CodeKind::E4m3) => dtype_bit(BufferDType::F8E4M3Fn),
         Some(CodeKind::E5m2) => dtype_bit(BufferDType::F8E5M2),
         None => in_mask,
@@ -1189,7 +1189,11 @@ fn build_attention_formal_abi(
         for width in [spec.head_dim, if surface.values_in_key { spec.head_dim } else { spec.value_dim }] {
             extra.push(match codes.scales {
                 CodeScales::Token => buffer(f32_mask, &places, None),
-                CodeScales::Block32 => buffer(dtype_bit(BufferDType::U8), &[places[0], places[1], places[2], Dim::Fixed(u64::from(width / 32))], None),
+                CodeScales::Block32 => buffer(
+                    dtype_bit(BufferDType::F8E8M0Fnu) | dtype_bit(BufferDType::U8),
+                    &[places[0], places[1], places[2], Dim::Fixed(u64::from(width / 32))],
+                    None,
+                ),
             });
         }
     }

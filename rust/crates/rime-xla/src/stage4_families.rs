@@ -3861,5 +3861,60 @@ mod tests {
             None,
             "omitted-results plan must reject split cluster grid.x=3 for cluster_ctas=2"
         );
+
+        // 4. Quantized attention decode accepts native S8 keys/values and native F8E8M0Fnu block32 scales.
+        for (codes, kv_scales, kv_dt, sc_dt, sc_dims) in [
+            ("s8", "token", Dtype::S8, Dtype::F32, vec![4, 2, 16]),
+            ("e4m3", "block32", Dtype::F8E4M3Fn, Dtype::F8E8M0Fnu, vec![4, 2, 16, 4]),
+        ] {
+            let req = RegionPlanRequest {
+                composite_name: crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
+                composite_version: 1,
+                target: h100,
+                operands: vec![
+                    tensor(Dtype::Bf16, &[1, 1, 16, 128], false),
+                    tensor(kv_dt, &[4, 2, 16, 128], false),
+                    tensor(kv_dt, &[4, 2, 16, 128], false),
+                    tensor(Dtype::S32, &[1], false),
+                    tensor(Dtype::S32, &[1, 2], false),
+                    tensor(sc_dt, &sc_dims, false),
+                    tensor(sc_dt, &sc_dims, false),
+                ],
+                results: vec![
+                    tensor(Dtype::Bf16, &[1, 1, 16, 128], false),
+                    tensor(Dtype::F32, &[1, 16, 1], false),
+                ],
+                attrs: vec![
+                    ("scale".into(), AttrValue::F64(0.08838834764831845)),
+                    ("mask".into(), AttrValue::Str("full".into())),
+                    ("page_size".into(), AttrValue::I64(16)),
+                    ("kv_head_major_pages".into(), AttrValue::Bool(true)),
+                    ("codes".into(), AttrValue::Str(codes.into())),
+                    ("kv_scales".into(), AttrValue::Str(kv_scales.into())),
+                ],
+                has_inplace_accumulator: false,
+            };
+            let PlanOutcome::Accepted(plan) = plan_region(&req).expect("quantized decode plan") else {
+                panic!("quantized decode ({codes}, {kv_scales}) must accept native {kv_dt:?}/{sc_dt:?}");
+            };
+            let compile_req = CompileKernelRequest {
+                backend_config: plan.backend_config,
+                target: h100,
+                operands: req
+                    .operands
+                    .into_iter()
+                    .map(|t| tensor(t.dtype, &t.dims, true))
+                    .collect(),
+                results: req
+                    .results
+                    .into_iter()
+                    .map(|t| tensor(t.dtype, &t.dims, true))
+                    .collect(),
+                output_aliases: plan.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            };
+            compile_kernel(&compile_req).expect("quantized decode compile");
+        }
     }
 }

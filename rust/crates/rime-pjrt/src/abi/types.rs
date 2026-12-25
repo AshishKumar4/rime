@@ -1618,6 +1618,76 @@ impl Args for PJRT_Buffer_ReadyEvent_Args {
 }
 
 #[repr(C)]
+pub(crate) struct PJRT_Buffer_UnsafePointer_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) buffer: *mut PJRT_Buffer,
+    pub(crate) buffer_pointer: usize,
+}
+
+impl Args for PJRT_Buffer_UnsafePointer_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, buffer_pointer) + size_of::<usize>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_Buffer_IncreaseExternalReferenceCount_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) buffer: *mut PJRT_Buffer,
+}
+
+impl Args for PJRT_Buffer_IncreaseExternalReferenceCount_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, buffer) + size_of::<*mut PJRT_Buffer>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_Buffer_DecreaseExternalReferenceCount_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) buffer: *mut PJRT_Buffer,
+}
+
+impl Args for PJRT_Buffer_DecreaseExternalReferenceCount_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, buffer) + size_of::<*mut PJRT_Buffer>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_Buffer_OpaqueDeviceMemoryDataPointer_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) buffer: *mut PJRT_Buffer,
+    pub(crate) device_memory_ptr: *mut c_void,
+}
+
+impl Args for PJRT_Buffer_OpaqueDeviceMemoryDataPointer_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, device_memory_ptr) + size_of::<*mut c_void>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_Client_CreateViewOfDeviceBuffer_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) client: *mut PJRT_Client,
+    pub(crate) device_buffer_ptr: *mut c_void,
+    pub(crate) dims: *const i64,
+    pub(crate) num_dims: usize,
+    pub(crate) element_type: PJRT_Buffer_Type,
+    pub(crate) layout: *mut PJRT_Buffer_MemoryLayout,
+    pub(crate) device: *mut PJRT_Device,
+    pub(crate) on_delete_callback: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+    pub(crate) on_delete_callback_arg: *mut c_void,
+    pub(crate) stream: isize,
+    pub(crate) buffer: *mut PJRT_Buffer,
+    pub(crate) memory: *mut PJRT_Memory,
+    pub(crate) is_mutable: bool,
+}
+
+impl Args for PJRT_Client_CreateViewOfDeviceBuffer_Args {
+    // A caller of an older header stops at the buffer it is given; `memory` and `is_mutable` came later.
+    const SIZE: usize = std::mem::offset_of!(Self, buffer) + size_of::<*mut PJRT_Buffer>();
+}
+
+#[repr(C)]
 pub(crate) struct PJRT_TopologyDescription_PlatformVersion_Args {
     pub(crate) struct_size: usize,
     pub(crate) extension_start: *mut PJRT_Extension_Base,
@@ -1747,10 +1817,13 @@ pub(crate) struct PJRT_Api {
     pub(crate) Buffer_ToHostBuffer: Option<unsafe extern "C" fn(*mut PJRT_Buffer_ToHostBuffer_Args) -> *mut PJRT_Error>,
     pub(crate) Buffer_IsOnCpu: Option<unsafe extern "C" fn(*mut PJRT_Buffer_IsOnCpu_Args) -> *mut PJRT_Error>,
     pub(crate) Buffer_ReadyEvent: Option<unsafe extern "C" fn(*mut PJRT_Buffer_ReadyEvent_Args) -> *mut PJRT_Error>,
-    pub(crate) Buffer_UnsafePointer: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) Buffer_IncreaseExternalReferenceCount: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) Buffer_DecreaseExternalReferenceCount: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) Buffer_OpaqueDeviceMemoryDataPointer: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
+    pub(crate) Buffer_UnsafePointer: Option<unsafe extern "C" fn(*mut PJRT_Buffer_UnsafePointer_Args) -> *mut PJRT_Error>,
+    pub(crate) Buffer_IncreaseExternalReferenceCount:
+        Option<unsafe extern "C" fn(*mut PJRT_Buffer_IncreaseExternalReferenceCount_Args) -> *mut PJRT_Error>,
+    pub(crate) Buffer_DecreaseExternalReferenceCount:
+        Option<unsafe extern "C" fn(*mut PJRT_Buffer_DecreaseExternalReferenceCount_Args) -> *mut PJRT_Error>,
+    pub(crate) Buffer_OpaqueDeviceMemoryDataPointer:
+        Option<unsafe extern "C" fn(*mut PJRT_Buffer_OpaqueDeviceMemoryDataPointer_Args) -> *mut PJRT_Error>,
     pub(crate) CopyToDeviceStream_Destroy:
         Option<unsafe extern "C" fn(*mut PJRT_CopyToDeviceStream_Destroy_Args) -> *mut PJRT_Error>,
     pub(crate) CopyToDeviceStream_AddChunk:
@@ -1772,7 +1845,8 @@ pub(crate) struct PJRT_Api {
     pub(crate) Executable_OutputElementTypes: Option<unsafe extern "C" fn(*mut PJRT_Executable_OutputElementTypes_Args) -> *mut PJRT_Error>,
     pub(crate) Executable_OutputDimensions: Option<unsafe extern "C" fn(*mut PJRT_Executable_OutputDimensions_Args) -> *mut PJRT_Error>,
     pub(crate) Buffer_CopyToMemory: Option<unsafe extern "C" fn(*mut PJRT_Buffer_CopyToMemory_Args) -> *mut PJRT_Error>,
-    pub(crate) Client_CreateViewOfDeviceBuffer: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
+    pub(crate) Client_CreateViewOfDeviceBuffer:
+        Option<unsafe extern "C" fn(*mut PJRT_Client_CreateViewOfDeviceBuffer_Args) -> *mut PJRT_Error>,
     pub(crate) Executable_Fingerprint: Option<unsafe extern "C" fn(*mut PJRT_Executable_Fingerprint_Args) -> *mut PJRT_Error>,
     pub(crate) Client_TopologyDescription: Option<unsafe extern "C" fn(*mut PJRT_Client_TopologyDescription_Args) -> *mut PJRT_Error>,
     pub(crate) Executable_GetCompiledMemoryStats: Option<unsafe extern "C" fn(*mut PJRT_Executable_GetCompiledMemoryStats_Args) -> *mut PJRT_Error>,
@@ -2266,6 +2340,14 @@ pub(crate) fn layout() -> Vec<(&'static str, usize)> {
         PJRT_Buffer_Device_Args { struct_size extension_start buffer device }
         PJRT_Buffer_Memory_Args { struct_size extension_start buffer memory }
         PJRT_Buffer_ReadyEvent_Args { struct_size extension_start buffer event }
+        PJRT_Buffer_UnsafePointer_Args { struct_size extension_start buffer buffer_pointer }
+        PJRT_Buffer_IncreaseExternalReferenceCount_Args { struct_size extension_start buffer }
+        PJRT_Buffer_DecreaseExternalReferenceCount_Args { struct_size extension_start buffer }
+        PJRT_Buffer_OpaqueDeviceMemoryDataPointer_Args { struct_size extension_start buffer device_memory_ptr }
+        PJRT_Client_CreateViewOfDeviceBuffer_Args {
+            struct_size extension_start client device_buffer_ptr dims num_dims element_type layout device
+            on_delete_callback on_delete_callback_arg stream buffer memory is_mutable
+        }
         PJRT_TopologyDescription_PlatformVersion_Args {
             struct_size extension_start topology platform_version platform_version_size
         }

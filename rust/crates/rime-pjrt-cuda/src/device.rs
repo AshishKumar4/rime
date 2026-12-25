@@ -10,13 +10,13 @@ use std::sync::mpsc::{Sender, channel};
 use std::thread::Builder;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use rime_pjrt::client::{Event, Held, Loaded, Memory, Run, Then, Transfers, through_host};
+use rime_pjrt::client::{Event, Held, Loaded, Memory, Release, Run, Then, Transfers, through_host};
 use rime_pjrt::compile::{Action, Compiled, Step as Operation, Target, Tensor as Shaped, Until};
 use rime_pjrt::exchange::{Exchange, Kind, Peer, Peers, Room};
 use rime_pjrt::kernel::{Kernel, Launch};
 use rime_pjrt::program::{Binary, Shape, Space};
 use rime_pjrt::{Backend, Element, Error};
-use rime_runtime::cuda_core::{Context, DriverError, sys};
+use rime_runtime::cuda_core::{Context, DeviceAllocation, DriverError, RawDeviceBuffer, sys};
 use rime_runtime::{BufferContract, BufferDType, Gpu, Graph, Host, RuntimeError, Scalar, Staging, Step, Stream, Tensor};
 use rime_runtime::{Collective, Communicator, CommunicatorId, Index, Kernel as LoadedKernel, Ragged, Reduction, Value};
 use rime_xla::wire::{ArchSuffix, DeviceTarget};
@@ -232,6 +232,36 @@ impl Backend for Cuda {
         Ok(Arc::new(CudaMemory { tensor, device }))
     }
 
+    /// The device's memory there, which another owns: the device's work waits for what is on the other's `stream` so far.
+    #[allow(unsafe_code)]
+    fn view(
+        &self,
+        (device, _): (i64, Space),
+        (address, bytes): (u64, usize),
+        release: Release,
+        stream: Option<u64>,
+    ) -> Result<(Arc<dyn Memory>, Event), Error> {
+        let device = Arc::clone(self.device(device)?);
+        let context = Arc::clone(device.gpu.context());
+        let owner = Arc::new(Foreign { address, bytes, context, release: Mutex::new(Some(release)) });
+        // CUDA has no memory of no bytes: nothing holds the other's, which is let go of at once.
+        let tensor = (bytes > 0).then(move || {
+            let storage = RawDeviceBuffer::foreign(owner, bytes);
+            // SAFETY: the memory is its owner's to give, and here only this tensor reaches it.
+            unsafe { Tensor::from_storage(BufferDType::U8, &[bytes as u64], storage) }
+        });
+        let tensor = tensor.transpose().map_err(failed)?;
+        let mut work = lock(&device.work);
+        if let Some(stream) = stream {
+            let stream: sys::CUstream = std::ptr::with_exposed_provenance_mut(stream as usize);
+            // SAFETY: the caller gave a stream of the device's primary context, which its work is of.
+            unsafe { work.wait_for(stream) }.map_err(failed)?;
+        }
+        let ready = device.end_of(&mut work, &[])?;
+        drop(work);
+        Ok((Arc::new(CudaMemory { tensor, device }), ready))
+    }
+
     fn duplicate(
         &self,
         memory: &Arc<dyn Memory>,
@@ -266,6 +296,38 @@ struct CudaMemory {
     /// `None` where it is no bytes.
     tensor: Option<Tensor>,
     device: Arc<Device>,
+}
+
+/// Memory of a device that another owns, let go of by `release` once nothing here holds it.
+struct Foreign {
+    address: sys::CUdeviceptr,
+    bytes: usize,
+    context: Arc<Context>,
+    release: Mutex<Option<Release>>,
+}
+
+#[allow(unsafe_code)]
+// SAFETY: its owner gave its `bytes` bytes from `address` on, in `context`, until `release` runs.
+unsafe impl DeviceAllocation for Foreign {
+    fn device_ptr(&self) -> sys::CUdeviceptr {
+        self.address
+    }
+
+    fn len_bytes(&self) -> usize {
+        self.bytes
+    }
+
+    fn context(&self) -> Arc<Context> {
+        Arc::clone(&self.context)
+    }
+}
+
+impl Drop for Foreign {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.get_mut().unwrap_or_else(PoisonError::into_inner).take() {
+            release();
+        }
+    }
 }
 
 impl Memory for CudaMemory {
@@ -317,6 +379,10 @@ impl Memory for CudaMemory {
             lock(&device.staging).push(staging);
             copied.and_then(|()| lock(&device.work).release_finished().map_err(failed))
         })
+    }
+
+    fn address(&self) -> u64 {
+        self.tensor.as_ref().map_or(0, |tensor| tensor.storage().cu_deviceptr())
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1111,9 +1177,16 @@ mod tests {
     }
 
     /// On whichever device the process sees. Another stream is refused memory that this one still holds.
+    /// The process's one backend for its devices, as a framework's one client is, which the tests that run on every
+    /// device share: each that opened its own would reserve all of a device's memory again.
+    fn shared() -> &'static Cuda {
+        static CUDA: std::sync::OnceLock<Cuda> = std::sync::OnceLock::new();
+        CUDA.get_or_init(|| Cuda::open().expect("a device"))
+    }
+
     #[test]
     fn what_has_ended_holds_no_memory() {
-        let cuda = Cuda::open().expect("a device");
+        let cuda = shared();
         let device = &cuda.devices[0];
         let memory = cuda.allocate(0, Space::Device, 4).expect("memory");
         memory.write(&[1; 4]).expect("an event").wait().expect("a write");
@@ -1124,6 +1197,30 @@ mod tests {
         let mut bytes = [0; 4];
         memory.read(0, &mut bytes).expect("its bytes");
         assert_eq!(bytes, [2; 4]);
+    }
+
+    /// Memory another owns on the device is a buffer's where it is: what is there is read through the view and what is
+    /// written through it is there, after what the other's stream (here CUDA's legacy one) holds; and the other is told
+    /// once nothing here holds it.
+    #[test]
+    fn a_view_reaches_memory_another_owns_where_it_is() {
+        let cuda = shared();
+        let theirs = cuda.allocate(0, Space::Device, 8).expect("memory");
+        theirs.write(&[1, 2, 3, 4, 5, 6, 7, 8]).expect("an event").wait().expect("a write");
+        let (tell, told) = channel();
+        let release = Box::new(move || tell.send(()).expect("the test waits to be told"));
+        let (view, ready) = cuda.view((0, Space::Device), (theirs.address(), 8), release, Some(1)).expect("a view");
+        ready.wait().expect("the other's work");
+        assert_eq!(view.address(), theirs.address());
+        let mut bytes = [0; 8];
+        view.read(0, &mut bytes).expect("its bytes");
+        assert_eq!(bytes, [1, 2, 3, 4, 5, 6, 7, 8]);
+        view.write(&[9; 8]).expect("an event").wait().expect("a write");
+        theirs.read(0, &mut bytes).expect("its bytes");
+        assert_eq!(bytes, [9; 8]);
+        assert!(told.try_recv().is_err(), "let go of while a buffer holds it");
+        drop(view);
+        assert_eq!(told.recv_timeout(std::time::Duration::from_secs(60)), Ok(()));
     }
 
     /// A read waits for nothing where it is asked for: its bytes are copied after what was put on the device before it and

@@ -449,6 +449,7 @@ fn operator(reduction: Reduction) -> c_int {
 /// NCCL's `ncclDataType_t`, where it has the type.
 pub(crate) fn element(dtype: BufferDType) -> Option<c_int> {
     Some(match dtype {
+        BufferDType::S8 => 0,
         BufferDType::U8 => BYTE,
         BufferDType::S32 => 2,
         BufferDType::U32 => 3,
@@ -460,7 +461,7 @@ pub(crate) fn element(dtype: BufferDType) -> Option<c_int> {
         BufferDType::Bf16 => 9,
         BufferDType::F8E4M3Fn => 10,
         BufferDType::F8E5M2 => 11,
-        BufferDType::U16 | BufferDType::F4E2M1Fn => return None,
+        BufferDType::U16 | BufferDType::F4E2M1Fn | BufferDType::F8E8M0Fnu => return None,
     })
 }
 

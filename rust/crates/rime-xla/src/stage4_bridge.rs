@@ -218,6 +218,9 @@ pub(crate) fn wire_dtype_to_buffer_dtype(dt: Dtype) -> Result<BufferDType, XlaEr
         Dtype::S64 => Ok(BufferDType::S64),
         Dtype::U64 => Ok(BufferDType::U64),
         Dtype::U8 => Ok(BufferDType::U8),
+        Dtype::S8 => Ok(BufferDType::S8),
+        Dtype::F8E8M0Fnu => Ok(BufferDType::F8E8M0Fnu),
+        Dtype::F4E2M1Fn => Ok(BufferDType::F4E2M1Fn),
         Dtype::Pred => Err(XlaError::Verification(
             "PRED buffer dtype unsupported in Stage 4 FormalKernelAbi".into(),
         )),
@@ -296,20 +299,30 @@ pub(crate) fn driver_ptx_supports_version(
 }
 
 pub(crate) fn check_tensor_byte_span(desc: &TensorDesc, family_label: &str) -> Result<(), XlaError> {
-    let mut bytes = desc.dtype.byte_width() as u64;
+    let mut numel = 1u64;
     for &d in &desc.dims {
         if d == 0 {
             return Err(XlaError::Verification(format!(
                 "{family_label} requires strictly positive tensor extents"
             )));
         }
-        bytes = bytes.checked_mul(d).ok_or_else(|| {
+        numel = numel.checked_mul(d).ok_or_else(|| {
             XlaError::Verification(format!(
-                "{family_label} tensor byte size overflow for dims {:?}",
+                "{family_label} tensor element count overflow for dims {:?}",
                 desc.dims
             ))
         })?;
     }
+    let bytes = if matches!(desc.dtype, Dtype::F4E2M1Fn) {
+        numel.div_ceil(2)
+    } else {
+        numel.checked_mul(desc.dtype.byte_width() as u64).ok_or_else(|| {
+            XlaError::Verification(format!(
+                "{family_label} tensor byte size overflow for dims {:?}",
+                desc.dims
+            ))
+        })?
+    };
     if bytes > i64::MAX as u64 {
         return Err(XlaError::Verification(format!(
             "{family_label} tensor byte span {bytes} exceeds i64::MAX"
