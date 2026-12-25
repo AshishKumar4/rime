@@ -36,6 +36,9 @@ pub struct Kernel {
     /// The products it multiplies and adds, where it multiplies matrices; none for any other, which takes as long as its
     /// memory does.
     pub products: f64,
+    /// The operations that the device's own cores take, of loops: each turn of a fold one at least, as a product folded
+    /// in loops multiplies and adds.
+    pub turns: f64,
     /// Results that it adds into, each with the operand that holds what it adds to.
     pub updates: Vec<(usize, usize)>,
 }
@@ -285,7 +288,12 @@ impl Kernel {
             XlaError::UnsupportedLoops(_) => Error::unimplemented(why.to_string()),
             _ => Error::internal(format!("{plain:?}: {why}")),
         })?;
-        Ok(Self { name: name.into(), launches: vec![code.into()], scratch: Vec::new(), products: 0.0, updates })
+        let turns = match plain {
+            Plain::Loops(loops) => loops.turns(),
+            Plain::Phases(phases) => phases.phases.iter().map(Loops::turns).sum(),
+            Plain::Sort(_) => 0.0,
+        };
+        Ok(Self { name: name.into(), launches: vec![code.into()], scratch: Vec::new(), products: 0.0, turns, updates })
     }
 
     /// The kernel for `node` on `target`, where Rime has one, as `kernels` found it for the same request before.
@@ -351,6 +359,6 @@ impl Kernel {
         let compiled = compile_kernel_with_abi(&request).map_err(|why| Error::internal(format!("{name}: {why}")))?;
         let scratch = compiled.response.scratch_buffers.iter().map(|buffer| buffer.size_bytes).collect();
         let launches = compiled.emitted.into_iter().map(Launch::from).collect();
-        Ok(Found::Kernel(Arc::new(Self { name, launches, scratch, products, updates })))
+        Ok(Found::Kernel(Arc::new(Self { name, launches, scratch, products, turns: 0.0, updates })))
     }
 }
