@@ -5616,7 +5616,7 @@ private theorem hopper_shares_b_spec (req : codegen.gemm.plan.GemmPlanRequest)
   cases k16
   · first | (simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]; done) | (simp only [WP.spec_ok]; trivial)
   simp only [↓reduceIte, WP.spec_ok]
-  all_goals first | trivial | (intro _; exact ⟨rfl, rfl⟩)
+  all_goals first | trivial | (intro _; trivial)
 
 set_option maxHeartbeats 1600000 in
 private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
