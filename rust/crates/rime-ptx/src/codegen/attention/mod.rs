@@ -2615,9 +2615,6 @@ fn emit_code_stage_end(
     body.extend(["fence.proxy.async.shared::cta;".into(), "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_cc_pend_bar];".into()]);
 }
 
-const FWD_STAGE_KV_OFF: u32 = 512;
-const FWD_S_KV_OFF: u32 = 576;
-
 /// Emits warp-wide `spans.bits` check across `q_rows` query rows from `q_base_reg` on and `[kv_reg, kv_reg + block_kv)`
 /// keys (`block_kv` a multiple of 32), setting `out_pred` to whether any bit is set (uniform across all 32 warp lanes).
 fn emit_fwd_check_kv_tile_bits(
@@ -2749,22 +2746,23 @@ fn build_blackwell_tcgen05_attn_kernel(
     let q_ready_off = o_full_off + 8 * consumers;
     let q_landed_off = q_ready_off + 8;
     let tmem_slot_off = q_ready_off + if prologue { 8 * cta_group } else { 0 };
-    // 8 bytes a warp for the spans' reach.
+    // 8 bytes a warp for the spans' reach, followed by derived `spans.bits` stage/slot coordinates when active.
     let slots_off = align_up(tmem_slot_off + 4, 8);
-    let q_off = align_up(slots_off + 8 * threads_per_block / 32, 1024);
-    let kv_base = q_off + q_bytes;
-    // A cache of codes lands each stage's codes past the stages' tiles (`codes`), which the load warp takes into them.
-    let codes = codes::CodeStage::of(spec, kv_base + spec.stages * kv_stage_stride);
+    let slots_end = slots_off + 8 * threads_per_block / 32;
     let skip_bits = spec.surface.spans.is_some_and(|s| s.bits)
         && !spec.surface.fill
         && !rounds
         && !pair
-        && codes.is_none()
+        && spec.surface.codes().is_none()
         && !gathers
         && spec.block_kv.is_multiple_of(32);
-    if skip_bits {
-        debug_assert!(slots_off + 8 * threads_per_block / 32 <= FWD_STAGE_KV_OFF);
-    }
+    let stage_kv_off = align_up(slots_end, 4);
+    let s_kv_off = stage_kv_off + if skip_bits { 4 * spec.stages } else { 0 };
+    let header_end = s_kv_off + if skip_bits { 4 * slots } else { 0 };
+    let q_off = align_up(header_end, 1024);
+    let kv_base = q_off + q_bytes;
+    // A cache of codes lands each stage's codes past the stages' tiles (`codes`), which the load warp takes into them.
+    let codes = codes::CodeStage::of(spec, kv_base + spec.stages * kv_stage_stride);
     let refills = walked > spec.stages || (skip_bits && walked >= spec.stages);
     let scores_ahead = walked > lookahead || skip_bits;
     let several = tiles > 1;
@@ -3108,13 +3106,13 @@ fn build_blackwell_tcgen05_attn_kernel(
             body.extend([
                 "shl.b32 %r_bt_t, %r_qk_stage, 2;".into(),
                 "add.u32 %r_bt_t, %r_bt_t, %r_smem32;".into(),
-                format!("ld.shared.u32 %r_bt_kv, [%r_bt_t + {FWD_STAGE_KV_OFF}];"),
+                format!("ld.shared.u32 %r_bt_kv, [%r_bt_t + {stage_kv_off}];"),
                 "setp.eq.u32 %p_bt_end, %r_bt_kv, 0xFFFFFFFF;".into(),
             ]);
             for g in 0..consumers {
                 body.push(format!(
                     "st.shared.u32 [%r_smem32 + {}], %r_bt_kv;",
-                    FWD_S_KV_OFF + 4 * (g * lookahead + b)
+                    s_kv_off + 4 * (g * lookahead + b)
                 ));
             }
             body.push(format!("@!%p_bt_end bra L_MMA_FIRST_GO_{b};"));
@@ -3195,10 +3193,10 @@ fn build_blackwell_tcgen05_attn_kernel(
                 body.extend([
                     "shl.b32 %r_bt_t, %r_qk_stage, 2;".into(),
                     "add.u32 %r_bt_t, %r_bt_t, %r_smem32;".into(),
-                    format!("ld.shared.u32 %r_bt_kv, [%r_bt_t + {FWD_STAGE_KV_OFF}];"),
+                    format!("ld.shared.u32 %r_bt_kv, [%r_bt_t + {stage_kv_off}];"),
                     "shl.b32 %r_bt_t, %r_b, 2;".into(),
                     "add.u32 %r_bt_t, %r_bt_t, %r_smem32;".into(),
-                    format!("st.shared.u32 [%r_bt_t + {FWD_S_KV_OFF}], %r_bt_kv;"),
+                    format!("st.shared.u32 [%r_bt_t + {s_kv_off}], %r_bt_kv;"),
                     "setp.eq.u32 %p_bt_end, %r_bt_kv, 0xFFFFFFFF;".into(),
                     "@!%p_bt_end bra L_MMA_ISSUE_0;".into(),
                     "setp.ne.u32 %p_more, %r_tid, %r_tid;".into(),
@@ -3223,7 +3221,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                     "add.u32 %r_bt_t, %r_bt_t, %r_smem32;".into(),
                     format!(
                         "st.shared.u32 [%r_bt_t + {}], %r_bt_kv;",
-                        FWD_S_KV_OFF + 4 * g * lookahead
+                        s_kv_off + 4 * g * lookahead
                     ),
                     "mad.lo.u32 %r_bar, %r_b, 8, %r_smem32;".into(),
                     format!("add.u32 %r_bar, %r_bar, {};", s_full_off + 8 * g * lookahead),
@@ -3237,7 +3235,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                     "add.u32 %r_bt_t, %r_bt_t, %r_smem32;".into(),
                     format!(
                         "st.shared.u32 [%r_bt_t + {}], 0xFFFFFFFF;",
-                        FWD_S_KV_OFF + 4 * g * lookahead
+                        s_kv_off + 4 * g * lookahead
                     ),
                     "mad.lo.u32 %r_bar, %r_b, 8, %r_smem32;".into(),
                     format!("add.u32 %r_bar, %r_bar, {};", s_full_off + 8 * g * lookahead),
@@ -3491,7 +3489,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             body.extend([
                 "shl.b32 %r_bt_t, %r_stage, 2;".into(),
                 "add.u32 %r_bt_t, %r_bt_t, %r_smem32;".into(),
-                format!("st.shared.u32 [%r_bt_t + {FWD_STAGE_KV_OFF}], %r_load_kv;"),
+                format!("st.shared.u32 [%r_bt_t + {stage_kv_off}], %r_load_kv;"),
             ]);
         }
         if rounds {
@@ -3591,7 +3589,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         body.extend([
             "shl.b32 %r_bt_t, %r_stage, 2;".into(),
             "add.u32 %r_bt_t, %r_bt_t, %r_smem32;".into(),
-            format!("st.shared.u32 [%r_bt_t + {FWD_STAGE_KV_OFF}], 0xFFFFFFFF;"),
+            format!("st.shared.u32 [%r_bt_t + {stage_kv_off}], 0xFFFFFFFF;"),
             "mad.lo.u32 %r_load_bar, %r_stage, 8, %r_smem32;".into(),
             format!("add.u32 %r_load_bar, %r_load_bar, {kv_full_off};"),
             "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_load_bar];".into(),
@@ -3719,7 +3717,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             format!("mad.lo.u32 %r_bt_t, %r_g, {lookahead}, %r_b;"),
             "shl.b32 %r_bt_t, %r_bt_t, 2;".into(),
             "add.u32 %r_bt_t, %r_bt_t, %r_smem32;".into(),
-            format!("ld.shared.u32 %r_kv, [%r_bt_t + {FWD_S_KV_OFF}];"),
+            format!("ld.shared.u32 %r_kv, [%r_bt_t + {s_kv_off}];"),
             "setp.eq.u32 %p_kv_end, %r_kv, 0xFFFFFFFF;".into(),
             "@%p_kv_end bra L_SM_EPILOGUE;".into(),
         ]);
@@ -4259,9 +4257,19 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     let shares = spec.values_share_keys();
     let v_tile_bytes = if shares { 0 } else { spec.dtype.checked_tile_bytes(spec.block_kv * part).unwrap_or(0) };
     let kv_stage_stride = align_up(kv_tile_bytes + v_tile_bytes, 1024);
-    // Barriers, then 8 bytes a warp for the spans' reach.
+    // Barriers, then 8 bytes a warp for the spans' reach, followed by derived `spans.bits` stage coordinates.
+    let rounds = spec.surface.rounds.is_some();
+    let gathers = spec.gathers_keys();
+    let skip_bits = spec.surface.spans.is_some_and(|s| s.bits)
+        && !spec.surface.fill
+        && !rounds
+        && spec.surface.codes().is_none()
+        && !gathers
+        && spec.block_kv.is_multiple_of(32);
     let slots_off = 8 + spec.stages * 16;
-    let q_off = align_up(slots_off + 8 * threads_per_block / 32, 1024);
+    let stage_kv_off = align_up(slots_off + 8 * threads_per_block / 32, 4);
+    let header_end = stage_kv_off + if skip_bits { 4 * spec.stages } else { 0 };
+    let q_off = align_up(header_end, 1024);
     let kv_base = q_off + q_bytes;
     // A cache of codes lands each stage's codes past the stages' tiles (`codes`), which the producer's first warp takes
     // into them.
@@ -4350,16 +4358,6 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     emit_kv_loop_bounds(&mut body, spec, threads_per_block, slots_off);
     // A call that rounds its probabilities walks the keys twice (`surface::emit_double_walk`): both loops then run on the
     // walk's coordinate, from which each tile's keys' position and whether it is the first walk's (`%p_peak`) follow.
-    let rounds = spec.surface.rounds.is_some();
-    let skip_bits = spec.surface.spans.is_some_and(|s| s.bits)
-        && !spec.surface.fill
-        && !rounds
-        && codes.is_none()
-        && !gathers
-        && spec.block_kv.is_multiple_of(32);
-    if skip_bits {
-        debug_assert!(slots_off + 8 * threads_per_block / 32 <= FWD_STAGE_KV_OFF);
-    }
     surface::emit_double_walk(&mut body, spec);
     let walk = if rounds { "%r_walk" } else { "%r_kv" };
     let walk_start = |body: &mut Vec<String>| {
@@ -4494,7 +4492,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             body.extend([
                 "shl.b32 %r_bt_t, %r_stage, 2;".into(),
                 "add.u32 %r_bt_t, %r_bt_t, %r_smem32;".into(),
-                format!("st.shared.u32 [%r_bt_t + {FWD_STAGE_KV_OFF}], %r_kv;"),
+                format!("st.shared.u32 [%r_bt_t + {stage_kv_off}], %r_kv;"),
             ]);
         }
         if rounds {
@@ -4582,7 +4580,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         body.extend([
             "shl.b32 %r_bt_t, %r_stage, 2;".into(),
             "add.u32 %r_bt_t, %r_bt_t, %r_smem32;".into(),
-            format!("st.shared.u32 [%r_bt_t + {FWD_STAGE_KV_OFF}], 0xFFFFFFFF;"),
+            format!("st.shared.u32 [%r_bt_t + {stage_kv_off}], 0xFFFFFFFF;"),
             "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_kv_bar];".into(),
             "bra L_H_PROD_EXIT;".into(),
         ]);
@@ -4675,7 +4673,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         body.extend([
             "shl.b32 %r_bt_t, %r_stage, 2;".into(),
             "add.u32 %r_bt_t, %r_bt_t, %r_smem32;".into(),
-            format!("ld.shared.u32 %r_kv, [%r_bt_t + {FWD_STAGE_KV_OFF}];"),
+            format!("ld.shared.u32 %r_kv, [%r_bt_t + {stage_kv_off}];"),
             "setp.eq.u32 %p_done, %r_kv, 0xFFFFFFFF;".into(),
             format!("@%p_done bra {};", if overlapped { "L_H_TAIL" } else { "L_H_EXIT" }),
         ]);
@@ -6056,6 +6054,35 @@ mod tests {
                     .unwrap_or_else(|e| panic!("fp8 paged {sm:?} sp={kv_splits} st={stages}: {e}"));
             }
         }
+        // Deep ring (`stages = 20 >= 17`) with `spans.bits` must derive non-aliasing header slots.
+        let deep_bits = AttentionCodegenSpec {
+            symbol: "rime_attn_bits_deep_st20_sm103a".into(),
+            target_sm: TargetSm::Sm103a,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16,
+            block_q: 128,
+            block_kv: 64,
+            head_dim: 32,
+            value_dim: 32,
+            stages: 20,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Full,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: SwizzleMode::B64,
+            surface: AttentionSurface {
+                layout: AttentionLayout::Bhsd,
+                heads: 1,
+                spans: Some(KeySpans { runs: 1, ids: false, bits: true }),
+                ..AttentionSurface::default()
+            },
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        emit_attention_ptx(&deep_bits).unwrap();
     }
 
     /// `spans.bits` tile skipping in forward and backward matches f64 truth on both Blackwell

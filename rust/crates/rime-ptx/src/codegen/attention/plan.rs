@@ -1844,7 +1844,20 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        let s1 = match 1024u32.checked_add(kv2) {
+        // The header: the barriers, a ring's 16 bytes a stage, the spans' reach and the skipped tiles' words.
+        let bwd_bars = match cfg.stages.checked_mul(16) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let bwd_hdr_raw = match bwd_bars.checked_add(288) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let bwd_hdr = match checked_align_up(bwd_hdr_raw, 1024) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let s1 = match bwd_hdr.checked_add(kv2) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
@@ -1929,11 +1942,11 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        let st16 = match cfg.stages.checked_mul(16) {
+        let st20 = match cfg.stages.checked_mul(20) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        let trailer_raw = match st16.checked_add(128) {
+        let trailer_raw = match st20.checked_add(256) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };

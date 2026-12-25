@@ -139,14 +139,15 @@ def deltaGradBytes (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.
 
 /-- Exact layout-size SMEM lower bound for FlashAttention prefill of heads `hd` wide and values `dv` wide (covering
 aligned Q, KV tiles with exact aligned PV K extent for V (`keyTileSets` of them), the `codeAreas` areas of the `staged`
-bytes a key lands in, and trailer for forward, whose `P` stays in registers or tensor memory; and control header + K + V + `stages` × (Q + dO) for backward, with
+bytes a key lands in, and a trailer of the barriers, the spans' reach and the skipped tiles' words for forward, whose `P`
+stays in registers or tensor memory; and a header of the same + K + V + `stages` × (Q + dO) for backward, with
 `P` and `dS` where it makes the queries' gradient (`queries`; a delta call keeps `P` itself) and a third P where the CTA
 holds one (`owns`, `ownsProbTile`)); `dO`'s tiles of its own words (`gradDt`). -/
 def prefillSmemBytesMin (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
     (dtype : codegen.ir.MmaDType) (split : Bool) (local_q local_kv hd dv block_kv stages staged : Nat) (queries owns : Bool) : Nat :=
   let pv_k := prefillPvK family is_bwd dtype block_kv
   if is_bwd = true then
-    1024 +
+    alignUp1024 (stages * 16 + 288) +
     (alignedTileBytesNat dtype (block_kv * hd) + alignedTileBytesNat dtype (block_kv * dv)) +
     stages * (alignedTileBytesNat dtype (local_q * hd) + alignedTileBytesNat (gradDt dtype split) (local_q * dv)) +
     halvesBytes family dtype split (local_q * dv) +
@@ -155,7 +156,7 @@ def prefillSmemBytesMin (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bo
     keyTileSets family stages staged * alignUp1024 (tileBytesNat dtype (local_kv * hd) + tileBytesNat dtype (pv_k * dv)) +
     codeAreas family stages * alignUp1024 (local_kv * staged) +
     alignedTileBytesNat dtype (local_q * hd) +
-    alignUp1024 (stages * 16 + 128)
+    alignUp1024 (stages * 20 + 256)
 
 /-- The softmax warpgroups of a Blackwell prefill forward with `q` rows a CTA (`blackwell_prefill_consumers`). -/
 def blackwellConsumers (q : Nat) : Nat := if q > 128 then 2 else 1
@@ -2265,19 +2266,19 @@ private theorem compute_prefill_smem_for_cfg_spec
                               | some v9 =>
                                 have hv9 := attn_u32_checked_add_some ha9
                                 dsimp only
-                                cases hm11 : U32.checked_mul cfg.stages 16#u32 with
+                                cases hm11 : U32.checked_mul cfg.stages 20#u32 with
                                 | none => simp only [WP.spec_ok]
                                 | some v11 =>
                                   have hv11 := attn_u32_checked_mul_some hm11
-                                  have h16 : (16#u32 : U32).val = 16 := by decide
-                                  rw [h16] at hv11
+                                  have h20 : (20#u32 : U32).val = 20 := by decide
+                                  rw [h20] at hv11
                                   dsimp only
-                                  cases ha12 : U32.checked_add v11 128#u32 with
+                                  cases ha12 : U32.checked_add v11 256#u32 with
                                   | none => simp only [WP.spec_ok]
                                   | some v12 =>
                                     have hv12 := attn_u32_checked_add_some ha12
-                                    have h128 : (128#u32 : U32).val = 128 := by decide
-                                    rw [h128] at hv12
+                                    have h256 : (256#u32 : U32).val = 256 := by decide
+                                    rw [h256] at hv12
                                     dsimp only
                                     apply WP.spec_bind (checked_align_up_spec v12 1024#u32)
                                     intro o13 ho13
@@ -2286,7 +2287,7 @@ private theorem compute_prefill_smem_for_cfg_spec
                                     | some v13 =>
                                       obtain ⟨_, _, h13a, h13b, h13c⟩ := ho13
                                       rw [h1024] at h13b h13c
-                                      have hv13_eq : v13.val = alignUp1024 (cfg.stages.val * 16 + 128) := by
+                                      have hv13_eq : v13.val = alignUp1024 (cfg.stages.val * 20 + 256) := by
                                         rw [← hv11, ← hv12]
                                         exact alignUp1024_eq_of_bounds h13a h13b h13c
                                       dsimp only
@@ -2381,11 +2382,37 @@ private theorem compute_prefill_smem_for_cfg_spec
                                 have hv8 := attn_u32_checked_mul_some hm8
                                 rw [hpn] at hv8
                                 dsimp only
-                                cases ha9 : U32.checked_add 1024#u32 v4 with
+                                -- The header: the barriers, 16 bytes a stage, the spans' reach and the skipped tiles' words.
+                                cases hmb : U32.checked_mul cfg.stages 16#u32 with
+                                | none => simp only [WP.spec_ok]
+                                | some vb =>
+                                have hvb := attn_u32_checked_mul_some hmb
+                                have h16 : (16#u32 : U32).val = 16 := by decide
+                                rw [h16] at hvb
+                                dsimp only
+                                cases hab : U32.checked_add vb 288#u32 with
+                                | none => simp only [WP.spec_ok]
+                                | some vh =>
+                                have hvh := attn_u32_checked_add_some hab
+                                have h288 : (288#u32 : U32).val = 288 := by decide
+                                rw [h288] at hvh
+                                dsimp only
+                                apply WP.spec_bind (checked_align_up_spec vh 1024#u32)
+                                intro oh hoh
+                                cases oh with
+                                | none => simp only [WP.spec_ok]
+                                | some hdr =>
+                                obtain ⟨_, _, hha, hhb, hhc⟩ := hoh
+                                rw [h1024] at hhb hhc
+                                have hhdr : hdr.val = alignUp1024 (cfg.stages.val * 16 + 288) := by
+                                  rw [← hvb, ← hvh]
+                                  exact alignUp1024_eq_of_bounds hha hhb hhc
+                                dsimp only
+                                cases ha9 : U32.checked_add hdr v4 with
                                 | none => simp only [WP.spec_ok]
                                 | some v9 =>
                                   have hv9 := attn_u32_checked_add_some ha9
-                                  rw [h1024] at hv9
+                                  rw [hhdr] at hv9
                                   dsimp only
                                   cases ha10 : U32.checked_add v9 v7 with
                                   | none => simp only [WP.spec_ok]
