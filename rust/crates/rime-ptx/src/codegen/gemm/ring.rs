@@ -569,7 +569,7 @@ impl WsRing<'_> {
             turns: self
                 .turns
                 .map(|turns| Box::new(OwnedTurns { counter: turns.counter.into(), full: turns.full.map(Into::into) })),
-            shared: self.shared.map(|shared| OwnedShared { ctas: shared.ctas, mask: shared.mask.into() }),
+            shared: self.shared.map(|shared| Box::new(OwnedShared { ctas: shared.ctas, mask: shared.mask.into() })),
             role,
         })
     }

@@ -56,7 +56,7 @@ pub(crate) struct WsSide {
     pub wait: String,
     pub arrive: String,
     pub turns: Option<Box<OwnedTurns>>,
-    pub shared: Option<OwnedShared>,
+    pub shared: Option<Box<OwnedShared>>,
     pub role: WsRole,
 }
 
@@ -190,7 +190,7 @@ fn expected_bytes(
         };
         let template = ws_side(side);
         let span = matched(stmts, &template)?;
-        let moved = transaction_bytes(stmts, span, side.shared.as_ref(), box_bytes)
+        let moved = transaction_bytes(stmts, span, side.shared.as_deref(), box_bytes)
             .map_err(|why| format!("{}: {why}", template.name))?;
         if moved != u64::from(*expected) {
             return Err(format!("{}: its loads move {moved} bytes, its producer expects {expected}", template.name));
@@ -421,7 +421,7 @@ fn ws_side(side: &WsSide) -> Template {
     let WsSide { stages, stride, full, empty, wait, arrive, turns, shared, role } = side;
     let mut lines: Vec<String> = Vec::new();
     // The arrival that frees the slot at `%r_boff`: on its CTA's empty barrier, or on each of a sharing cluster's.
-    let free: Vec<String> = match shared {
+    let free: Vec<String> = match shared.as_deref() {
         None => vec![format!("add.u32 %r_fbar, {empty}, %r_boff;"), format!("{arrive} [%r_fbar];")],
         Some(OwnedShared { ctas, .. }) => {
             let mut free = vec![format!("add.u32 %r_fbar, {empty}, %r_boff;"), "cvt.u64.u32 %rd_fbar, %r_fbar;".into()];
