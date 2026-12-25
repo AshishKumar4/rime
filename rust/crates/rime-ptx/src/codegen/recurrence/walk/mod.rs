@@ -239,10 +239,12 @@ pub fn derive_walk_layout(
     let grouping = (!selective && spec.gate_group > 1).then(|| grouped::grouping(spec, facts, vec, forward_turn));
     // A selective scan's backward reduces each turn of each span in a program of its own, a span's turns along the
     // grid's third axis (`WalkStage::Reduce`), as does a grouped one's whose groups span blocks, at its turn: a span
-    // at most that many turns.
+    // at most that many turns, whole turns of the forward's (the grouped turn divides it).
     let most = match &grouping {
         _ if selective => CUDA_MAX_GRID_YZ.saturating_mul(turn),
-        Some(Ok(parted)) if parted.parts > 1 => CUDA_MAX_GRID_YZ.saturating_mul(parted.turn),
+        Some(Ok(parted)) if parted.parts > 1 => {
+            CUDA_MAX_GRID_YZ.saturating_mul(parted.turn) / forward_turn * forward_turn
+        }
         _ => u32::MAX,
     };
     let tokens = if spec.slots().is_some() {
