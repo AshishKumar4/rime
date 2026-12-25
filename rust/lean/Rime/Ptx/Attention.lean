@@ -122,6 +122,16 @@ theorem prefillLocalDv_bwd (family : codegen.legalize.NvidiaIsaFamily) (values_i
 def gradDt (dtype : codegen.ir.MmaDType) (split : Bool) : codegen.ir.MmaDType :=
   if split = true then .Tf32 else dtype
 
+/-- Whether a family's products take an fp32 output gradient's halves from tiles of their own (`halves_tiled`):
+`wgmma`'s. -/
+def halvesTiled : codegen.legalize.NvidiaIsaFamily → Bool
+  | .HopperWgmmaTma => true
+  | _ => false
+
+/-- The shared memory of an fp32 output gradient's halves' tiles, `elems` of them in `dtype` (`halves_bytes`). -/
+def halvesBytes (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) (split : Bool) (elems : Nat) : Nat :=
+  if split = true ∧ halvesTiled family = true then 2 * alignedTileBytesNat dtype elems else 0
+
 /-- Exact layout-size SMEM lower bound for FlashAttention prefill of heads `hd` wide and values `dv` wide (covering
 aligned Q, KV tiles with exact aligned PV K extent for V (`keyTileSets` of them), the `codeAreas` areas of the `staged`
 bytes a key lands in, and trailer for forward, whose `P` stays in registers or tensor memory; and control header + K + V + `stages` × (Q + dO) for backward, with
@@ -134,6 +144,7 @@ def prefillSmemBytesMin (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bo
     1024 +
     (alignedTileBytesNat dtype (block_kv * hd) + alignedTileBytesNat dtype (block_kv * dv)) +
     stages * (alignedTileBytesNat dtype (local_q * hd) + alignedTileBytesNat (gradDt dtype split) (local_q * dv)) +
+    halvesBytes family dtype split (local_q * dv) +
     ((if queries = true then 2 else 0) + (if owns = true then 1 else 0)) * alignedTileBytesNat dtype (local_q * block_kv)
   else
     keyTileSets family stages staged * alignUp1024 (tileBytesNat dtype (local_kv * hd) + tileBytesNat dtype (pv_k * dv)) +
@@ -597,8 +608,12 @@ theorem derive_decode_kv_splits_spec
 
 /-- The shared memory of a delta call from the output (`output_delta_resources`): the header and its tiles of `dO` and of
 `O`'s `min(bkv, bq)` rows, each aligned, `dO`'s of its own words (`gradDt`). -/
-def outputDeltaSmem (dtype : codegen.ir.MmaDType) (split : Bool) (bq bkv dv : Nat) : Nat :=
-  1024 + alignedTileBytesNat (gradDt dtype split) (bq * dv) + alignedTileBytesNat dtype (min bkv bq * dv)
+def outputDeltaSmem (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) (split : Bool)
+    (bq bkv dv : Nat) : Nat :=
+  1024 +
+    (if split = true ∧ halvesTiled family = true then halvesBytes family dtype split (bq * dv)
+     else alignedTileBytesNat (gradDt dtype split) (bq * dv)) +
+    alignedTileBytesNat dtype (min bkv bq * dv)
 
 /-- Whether a backward makes a delta of the output alone (`BackwardMakes`), which runs a kernel of its own. -/
 def deltaOfOutput (is_bwd : Bool) (makes : codegen.attention.plan.BackwardMakes) : Bool :=
@@ -616,7 +631,7 @@ private def PrefillCandOk
     (block_q block_kv head_dim value_dim stages : Std.U32)
     (res : codegen.attention.plan.PrefillResources) : Prop :=
   PrefillFamilyTilesOk facts.family dtype is_bwd block_q.val block_kv.val head_dim.val value_dim.val ∧
-  (if deltaOfOutput is_bwd makes then outputDeltaSmem dtype split block_q.val block_kv.val value_dim.val ≤ res.smem_bytes.val
+  (if deltaOfOutput is_bwd makes then outputDeltaSmem facts.family dtype split block_q.val block_kv.val value_dim.val ≤ res.smem_bytes.val
    else
     prefillSmemBytesMin facts.family is_bwd dtype split block_q.val block_kv.val head_dim.val
       (prefillLocalDv facts.family is_bwd values_in_key dtype staged block_kv.val value_dim.val) block_kv.val
@@ -743,7 +758,7 @@ def AttentionPlanOk (p : codegen.attention.plan.AttentionLaunchPlan)
      else req.batch.val * req.num_kv_heads.val ≤ 65535 ∧ req.seq_kv.val ≤ 2147483647) ∧
     (deltaOfOutput true req.makes → p.stages.val = 1) ∧
     PrefillFamilyTilesOk facts.family req.dtype true p.block_q.val p.block_kv.val p.head_dim.val p.value_dim.val ∧
-    (if deltaOfOutput true req.makes then outputDeltaSmem req.dtype req.split_grads p.block_q.val p.block_kv.val p.value_dim.val ≤ p.smem_bytes.val
+    (if deltaOfOutput true req.makes then outputDeltaSmem facts.family req.dtype req.split_grads p.block_q.val p.block_kv.val p.value_dim.val ≤ p.smem_bytes.val
      else
       prefillSmemBytesMin facts.family true req.dtype req.split_grads p.block_q.val p.block_kv.val p.head_dim.val p.value_dim.val
         p.block_kv.val p.stages.val req.staged_key_bytes.val req.makes.query_grads
@@ -2527,7 +2542,7 @@ private theorem output_delta_resources_spec (family : codegen.legalize.NvidiaIsa
     codegen.attention.plan.output_delta_resources family dtype block_q block_kv value_dim split ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok res => outputDeltaSmem dtype split block_q.val block_kv.val value_dim.val ≤ res.smem_bytes.val ∧
+      | .Ok res => outputDeltaSmem family dtype split block_q.val block_kv.val value_dim.val ≤ res.smem_bytes.val ∧
           res.threads_per_block.val = 128 ∧ res.tmem_columns.val ≤ 512 ∧
           (family = .BlackwellTcgen05Tmem →
             32 ≤ res.tmem_columns.val ∧ (min block_kv.val block_q.val ≤ 512 → min block_kv.val block_q.val ≤ res.tmem_columns.val)) ⦄ := by
@@ -2572,7 +2587,7 @@ private theorem output_delta_resources_spec (family : codegen.legalize.NvidiaIsa
               have hv3 := attn_u32_checked_add_some ha1
               have h1024 : (1024#u32 : U32).val = 1024 := by decide
               rw [h1024] at hv3
-              have hsm : outputDeltaSmem dtype split block_q.val block_kv.val value_dim.val ≤ v3.val := by
+              have hsm : outputDeltaSmem family dtype split block_q.val block_kv.val value_dim.val ≤ v3.val := by
                 unfold outputDeltaSmem
                 rw [← hrows, hv3, hv2, hr0, hr1, hv, hv1, hmd]
                 omega
@@ -2632,7 +2647,7 @@ private theorem try_prefill_candidate_spec
     simp only [attn_try_branch_ok, bind_ok]
     -- The checks every candidate's resources pass, then the contract of what they bound.
     have hchecks : ∀ (res : codegen.attention.plan.PrefillResources),
-        (if deltaOfOutput is_bwd makes then outputDeltaSmem dtype split block_q.val block_kv.val value_dim.val ≤ res.smem_bytes.val
+        (if deltaOfOutput is_bwd makes then outputDeltaSmem facts.family dtype split block_q.val block_kv.val value_dim.val ≤ res.smem_bytes.val
          else
           prefillSmemBytesMin facts.family is_bwd dtype split block_q.val block_kv.val head_dim.val
             (prefillLocalDv facts.family is_bwd values_in_key dtype staged.val block_kv.val value_dim.val) block_kv.val
