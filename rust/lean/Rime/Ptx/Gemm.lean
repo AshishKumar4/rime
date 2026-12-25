@@ -1791,6 +1791,33 @@ private theorem gemm_row_stride_tma_aligned_spec
     · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
     · simp only [↓reduceIte]; exact htail
 
+
+@[step]
+private theorem tgmm_rows_lie_spec (req : codegen.gemm.plan.GemmPlanRequest) :
+    codegen.gemm.plan.tgmm_rows_lie req ⦃ _ => True ⦄ := by
+  unfold codegen.gemm.plan.tgmm_rows_lie
+  have hk : (match req.kind with
+      | .Dense => ok false | .GroupedGmm => ok false | .GroupedTgmm => ok true
+      | .SplitKGemv => ok false | .SplitKGemvMerge => ok false
+      | .LinearCe => ok false | .LinearCeMerge => ok false) ⦃ _ => True ⦄ := by
+    cases req.kind <;> simp only [WP.spec_ok]
+  apply WP.spec_bind hk
+  intro b _
+  cases b
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  · simp only [↓reduceIte]
+    have hg : (match req.gather_mode with
+        | .None => ok true | .GatheredRows => ok false | .GatheredSteps => ok false) ⦃ _ => True ⦄ := by
+      cases req.gather_mode <;> simp only [WP.spec_ok]
+    apply WP.spec_bind hg
+    intro b1 _
+    cases b1
+    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    · simp only [↓reduceIte]
+      step as ⟨b2⟩
+      cases b2
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+      · simp only [↓reduceIte]; step
 @[step]
 private theorem bq_min_tile_n_spec
     (epilogue : codegen.gemm.plan.GemmEpilogue)
@@ -3224,6 +3251,23 @@ private theorem blackwell_select_raw_tile_spec
     apply WP.spec_bind hen
     intro eff_n _
     step as ⟨grp_plain⟩
+    have hsc :
+        (match gsm with
+         | .None => ok true | .StepScales1x128 => ok false
+         | .BlockScaledMxFp8 => ok false | .BlockScaledNvFp4 => ok false
+         | .WeightOnlyMxFp8 => ok false) ⦃ _ => True ⦄ := by
+      cases gsm <;> simp only [WP.spec_ok]
+    apply WP.spec_bind hsc
+    intro b_none _
+    have hlie :
+        (if b_none = true then
+           codegen.gemm.plan.tgmm_rows_lie { req with kind := gkk, scale_mode := gsm, gather_mode := ggm }
+         else ok false) ⦃ _ => True ⦄ := by
+      cases b_none
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+      · simp only [↓reduceIte]; step
+    apply WP.spec_bind hlie
+    intro rows_lie _
     have hdef_tn :
         (do
           let b3 ← codegen.gemm.plan.is_dense_odd_half_n
@@ -3251,6 +3295,23 @@ private theorem blackwell_select_raw_tile_spec
              { req with kind := gkk, scale_mode := gsm, gather_mode := ggm }
              facts eff_m eff_n min_1cta_tn
            if b3 = true then ok 256#u32
+           else if rows_lie = true then
+             if eff_n ≥ 256#u32 then ok 256#u32
+             else do
+               let b4 ← codegen.gemm.plan.is_dense_odd_half_n
+                 { req with kind := gkk, scale_mode := gsm, gather_mode := ggm } eff_n min_1cta_tn
+               if b4 = true then eff_n / 2#u32
+               else if eff_n ≥ 128#u32 then ok 128#u32
+               else if grp_plain = true then
+                 if eff_n ≤ 16#u32 then ok 16#u32
+                 else if grp_plain = true then
+                   if eff_n ≤ 32#u32 then ok 32#u32
+                   else if min_1cta_tn > 64#u32 then ok min_1cta_tn else ok 64#u32
+                 else if min_1cta_tn > 64#u32 then ok min_1cta_tn else ok 64#u32
+               else if grp_plain = true then
+                 if eff_n ≤ 32#u32 then ok 32#u32
+                 else if min_1cta_tn > 64#u32 then ok min_1cta_tn else ok 64#u32
+               else if min_1cta_tn > 64#u32 then ok min_1cta_tn else ok 64#u32
            else do
              let b4 ← codegen.gemm.plan.is_dense_odd_half_n
                { req with kind := gkk, scale_mode := gsm, gather_mode := ggm } eff_n min_1cta_tn
@@ -3271,10 +3332,27 @@ private theorem blackwell_select_raw_tile_spec
       · simp only [hrtn, ↓reduceIte]
         step as ⟨b_2cta⟩
         cases b_2cta
-        · simp only [Bool.false_eq_true, ↓reduceIte]; exact hdef_tn
+        · simp only [Bool.false_eq_true, ↓reduceIte]
+          cases rows_lie
+          · simp only [Bool.false_eq_true, ↓reduceIte]; exact hdef_tn
+          · simp only [↓reduceIte]
+            split_ifs
+            · simp only [WP.spec_ok]
+            · exact hdef_tn
         · simp only [↓reduceIte, WP.spec_ok]
     apply WP.spec_bind hetn
     intro eff_tn _
+    -- A kernel gradient whose rows lie takes one CTA's tile, its CTA group 1.
+    cases rows_lie
+    swap
+    · simp only [↓reduceIte]
+      step as ⟨b5⟩
+      cases b5
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        split_ifs <;> simp only [WP.spec_ok] <;> exact ⟨Or.inl rfl, fun _ => rfl, fun _ => rfl⟩
+      · simp only [↓reduceIte, WP.spec_ok]
+        exact ⟨Or.inl rfl, fun _ => rfl, fun _ => rfl⟩
+    simp only [Bool.false_eq_true, ↓reduceIte]
     step as ⟨b4, hb4⟩
     cases b4
     · simp only [Bool.false_eq_true, ↓reduceIte]
