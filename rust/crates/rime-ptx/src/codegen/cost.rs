@@ -1612,7 +1612,7 @@ mod tests {
             };
             let layout = (true, 1u8);
             let ranked = rank_dense_gemm_tiles(req, &facts, layout, GemmReads::NONE).unwrap();
-            report.push_str(&format!("== {m}x{n}x{k} own_err={:?}\n", ranked.own_err));
+            report.push_str(&format!("DIAG == {m}x{n}x{k} own_err={:?}\n", ranked.own_err));
             let mut show = |label: &str, tile: Option<(u32, u32, u32)>| {
                 let asked = match tile {
                     None => req,
@@ -1623,11 +1623,11 @@ mod tests {
                         let key = gemm_plan_rank_key(&asked, &p, &facts).ok().flatten();
                         let secs = gemm_plan_seconds(&asked, &p, &facts).ok().flatten();
                         report.push_str(&format!(
-                            "{label} {:?}: tile {}x{}x{} st{} pp{} wg{} sp{} smem{} ctas{} key {:?} us {:?}\n",
+                            "DIAG {label} {:?}: tile {}x{}x{} st{} pp{} wg{} sp{} smem{} ctas{} key {:?} us {:?}\n",
                             tile, p.tile_m, p.tile_n, p.tile_k, p.stages, p.pingpong, p.warpgroups, p.splits,
                             p.smem_bytes, p.active_ctas, key, secs.map(|s| s * 1e6)));
                     }
-                    Err(e) => report.push_str(&format!("{label} {tile:?}: {e:?}\n")),
+                    Err(e) => report.push_str(&format!("DIAG {label} {tile:?}: {e:?}\n")),
                 }
             };
             for (rank, &tile) in ranked.tiles.iter().take(6).enumerate() {
