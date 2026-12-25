@@ -3,7 +3,8 @@
 //!
 //!     cargo run --release --example steps -p rime-pjrt -- PROGRAM [MAJOR MINOR MULTIPROCESSORS]
 //!
-//! PROGRAM is StableHLO as text or bytecode; the GPU is an H100 (9 0 132) unless another is named.
+//! PROGRAM is StableHLO as text or bytecode; the GPU is an H100 (9 0 132) unless another is named. Each tensor is shown
+//! by its number, as `#7 16xi32`, so that the steps that read what one writes can be found.
 
 use std::collections::BTreeMap;
 
@@ -46,7 +47,7 @@ fn show(compiled: &Compiled, steps: &[Step], depth: usize, launches: &mut BTreeM
         let shown = tensors.iter().map(|tensor| {
             let shape = &compiled.tensors[*tensor].shape;
             let dims: String = shape.dims.iter().map(|size| format!("{size}x")).collect();
-            format!("{dims}{}", shape.element)
+            format!("#{tensor} {dims}{}", shape.element)
         });
         shown.collect::<Vec<_>>().join(", ")
     };
