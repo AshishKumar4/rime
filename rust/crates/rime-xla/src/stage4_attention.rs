@@ -1661,20 +1661,20 @@ mod tests {
         }
 
         // 5. Head-major paged decode `[Hkv, num_pages, page_size, D]` round-trip & contiguous rejection, on the vector
-        // kernel an f32 decode keeps.
+        // kernel an f32 decode keeps where no forward tile fits (heads 640 wide in sm_86's 99 KiB).
         let hm_req = RegionPlanRequest {
             composite_name: COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
             composite_version: 1,
-            target: b300,
+            target: target(8, 6, false, 101_376, 72),
             operands: vec![
-                tensor(Dtype::F32, &[2, 1, 16, 128], false),
-                tensor(Dtype::F32, &[2, 32, 16, 128], false),
-                tensor(Dtype::F32, &[2, 32, 16, 128], false),
+                tensor(Dtype::F32, &[2, 1, 16, 640], false),
+                tensor(Dtype::F32, &[2, 32, 16, 640], false),
+                tensor(Dtype::F32, &[2, 32, 16, 512], false),
                 tensor(Dtype::S32, &[2], false),
                 tensor(Dtype::S32, &[2, 16], false),
             ],
             results: vec![
-                tensor(Dtype::F32, &[2, 1, 16, 128], false),
+                tensor(Dtype::F32, &[2, 1, 16, 512], false),
                 tensor(Dtype::F32, &[2, 16, 1], false),
             ],
             attrs: vec![
