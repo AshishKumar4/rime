@@ -2765,7 +2765,7 @@ private theorem compute_prefill_smem_for_cfg_spec
                                               rw [hv4, hr1, hr2] at hh
                                               rw [hs, hv6, hr, hr4, Nat.mul_comm _ cfg.stages.val] at hv7
                                               rw [hp] at hv8
-                                              simp only [Bool.false_eq_true, eq_self_iff_true, if_true, if_false]
+                                              simp only [Bool.false_eq_true, ite_true, ite_false]
                                               split_ifs at hv8 ⊢ <;> omega
                                             · have hh := hheld.1 hwk
                                               have hs := hstaged.1 hwk
@@ -2774,7 +2774,7 @@ private theorem compute_prefill_smem_for_cfg_spec
                                               rw [hv6, hr, hr4] at hh
                                               rw [hs, hv4, hr1, hr2, Nat.mul_comm _ cfg.stages.val] at hv7
                                               rw [hp] at hv8
-                                              simp only [Bool.false_eq_true, eq_self_iff_true, if_true, if_false]
+                                              simp only [Bool.false_eq_true, ite_true, ite_false]
                                               rw [Nat.max_le]
                                               constructor <;> omega
                                           · simp only [↓reduceIte]
@@ -2792,7 +2792,7 @@ private theorem compute_prefill_smem_for_cfg_spec
                                                 rw [hv4, hr1, hr2] at hh
                                                 rw [hs, hv6, hr, hr4, Nat.mul_comm _ cfg.stages.val] at hv7
                                                 rw [hp] at hv8
-                                                simp only [Bool.false_eq_true, eq_self_iff_true, if_true, if_false]
+                                                simp only [Bool.false_eq_true, ite_true, ite_false]
                                                 split_ifs at hv8 ⊢ <;> omega
                                               · have hh := hheld.1 hwk
                                                 have hs := hstaged.1 hwk
@@ -2801,7 +2801,7 @@ private theorem compute_prefill_smem_for_cfg_spec
                                                 rw [hv6, hr, hr4] at hh
                                                 rw [hs, hv4, hr1, hr2, Nat.mul_comm _ cfg.stages.val] at hv7
                                                 rw [hp] at hv8
-                                                simp only [Bool.false_eq_true, eq_self_iff_true, if_true, if_false]
+                                                simp only [ite_true]
                                                 rw [Nat.max_le]
                                                 constructor <;> omega
 
