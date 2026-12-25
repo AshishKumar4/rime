@@ -338,10 +338,13 @@ pub(crate) fn emit_producer(
     vec![fetch, settle]
 }
 
+/// The most groups of `cp.async` copies `cp.async.wait_group` leaves on their way.
+pub(crate) const CP_ASYNC_PENDING: u32 = 7;
+
 /// The groups of `cp.async` copies a thread may leave on their way when it waits for all but its last `pending`:
-/// `cp.async.wait_group` takes at most 7, so a deeper ring waits for more of them, its stages all held.
+/// `cp.async.wait_group` takes at most `CP_ASYNC_PENDING`, so a deeper ring waits for more of them, its stages all held.
 const fn pending_groups(pending: u32) -> u32 {
-    if pending < 7 { pending } else { 7 }
+    if pending < CP_ASYNC_PENDING { pending } else { CP_ASYNC_PENDING }
 }
 
 /// Emits a step loop all threads run. `step` multiplies step `%r_kidx` from stage `%r_sbase` and must have

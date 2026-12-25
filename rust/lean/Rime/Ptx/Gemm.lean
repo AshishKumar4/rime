@@ -3529,11 +3529,17 @@ private theorem hopper_uses_pingpong_spec
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
       · simp only [↓reduceIte]
         cases h2 : (cwg != 2#u32)
-        · simp only [Bool.false_eq_true, ↓reduceIte]; cases req.kind <;> simp only [WP.spec_ok]
+        · simp only [Bool.false_eq_true, ↓reduceIte]
+          split_ifs
+          · simp only [WP.spec_ok]
+          · cases req.kind <;> simp only [WP.spec_ok]
         · simp only [↓reduceIte, WP.spec_ok]
     · simp only [↓reduceIte]
       cases h2 : (cwg != 2#u32)
-      · simp only [Bool.false_eq_true, ↓reduceIte]; cases req.kind <;> simp only [WP.spec_ok]
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        split_ifs
+        · simp only [WP.spec_ok]
+        · cases req.kind <;> simp only [WP.spec_ok]
       · simp only [↓reduceIte, WP.spec_ok]
 
 @[step]

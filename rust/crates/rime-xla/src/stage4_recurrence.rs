@@ -26,7 +26,7 @@ use rime_ptx::codegen::recurrence::conv1d::{
     plan_depthwise_conv1d_bwd_sums_with_facts,
 };
 use rime_ptx::codegen::recurrence::{
-    ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, PlannedRecurrenceKernel,
+    CHUNK_TABLE_WORDS, ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, PlannedRecurrenceKernel,
     RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStepSpec,
     emit_depthwise_conv1d_bwd_ptx_with_facts, emit_depthwise_conv1d_fwd_ptx_with_facts,
     emit_recurrence_bwd_ptx_with_facts, emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts,
@@ -317,7 +317,7 @@ pub struct Stage4RecurrencePlan {
     pub requested_value_block: u32,
     /// A chunked plan's keys' heads, each read by `num_heads / key_heads` value heads; zero, the value heads'.
     pub key_heads: u32,
-    /// A chunked plan's packed row table's chunks (its last operand, `S32 [B, NC, 3]`); zero, a row's tokens in
+    /// A chunked plan's packed row table's chunks (its last operand, `S32 [B, NC, 4]`); zero, a row's tokens in
     /// turn (`ChunkRecurrenceBwdSpec::requested_chunks`).
     pub chunks: u32,
     /// Whether a chunked plan's WY launch or its backward reads reads of its own, its operand after the decays
@@ -334,6 +334,9 @@ pub struct Stage4RecurrencePlan {
     pub readout: ChunkReadout,
     /// The output launch's output in fp32 (`wide`, `ChunkRecurrenceBwdSpec::wide`); false elsewhere.
     pub wide: bool,
+    /// The output launch's weight of each token's own write (`has_own`, its operand after the decays;
+    /// `ChunkRecurrenceBwdSpec::own`); false elsewhere.
+    pub own: bool,
     pub max_smem_bytes: u32,
     pub sm_count: u32,
     pub staged: Option<StagedStepExtra>,
@@ -475,6 +478,7 @@ impl Stage4RecurrencePlan {
                     || (!carries && self.has_state_out)
                     || self.has_silu
                     || self.has_bias
+                    || self.own
                 {
                     return Err(format!("invalid {:?} plan invariants", self.kind));
                 }
@@ -494,6 +498,9 @@ impl Stage4RecurrencePlan {
                     || (self.gated && (!states || self.delta_rule))
                     || ((self.wide || !matches!(self.readout, ChunkReadout::After))
                         && !matches!(self.kind, Stage4RecurrenceKind::ChunkFwdO))
+                    || (self.own
+                        && !(matches!(self.kind, Stage4RecurrenceKind::ChunkFwdO)
+                            && matches!(self.readout, ChunkReadout::Before)))
                     || self.conv_width != 0
                     || self.has_skip
                     || self.has_silu
@@ -743,6 +750,7 @@ impl Stage4RecurrencePlan {
                     gated: self.gated,
                     readout: self.readout,
                     wide: self.wide,
+                    own: self.own,
                     req,
                 })
             }
@@ -757,6 +765,7 @@ impl Stage4RecurrencePlan {
                     gated: self.gated,
                     readout: self.readout,
                     wide: self.wide,
+                    own: self.own,
                     req,
                 })
             }
@@ -774,6 +783,7 @@ impl Stage4RecurrencePlan {
                     gated: self.gated,
                     readout: self.readout,
                     wide: self.wide,
+                    own: self.own,
                     req,
                 };
                 Stage4RecurrenceSpec::ChunkFwd(self.kind, chunked)
@@ -885,6 +895,7 @@ impl Stage4RecurrencePlan {
             out.push(form);
             out.extend_from_slice(&ranks.to_le_bytes());
             out.push(u8::from(self.wide));
+            out.push(u8::from(self.own));
         } else if matches!(self.kind, Stage4RecurrenceKind::RecurrentStepStaged) {
             let st = self.staged.ok_or_else(|| {
                 XlaError::Wire("RecurrentStepStaged missing staged metadata".into())
@@ -1075,6 +1086,7 @@ impl Stage4RecurrencePlan {
             ChunkReadout::After
         };
         let wide = kind.chunked() && cur.read_u8()? != 0;
+        let own = kind.chunked() && cur.read_u8()? != 0;
         let conv = if matches!(kind, Stage4RecurrenceKind::DepthwiseConv1dFwd | Stage4RecurrenceKind::DepthwiseConv1dBwd)
             && cur.remaining() > 0
         {
@@ -1144,6 +1156,7 @@ impl Stage4RecurrencePlan {
             gated,
             readout,
             wide,
+            own,
             max_smem_bytes,
             sm_count,
             staged,
@@ -1154,8 +1167,8 @@ impl Stage4RecurrencePlan {
     }
 }
 
-/// A chunked composite's packed row table (`has_chunks`, its last operand `S32 [B, NC, 3]`): its chunks a row, `NC`;
-/// zero without one.
+/// A chunked composite's packed row table (`has_chunks`, its last operand `S32 [B, NC, 4]`, `CHUNK_TABLE_WORDS`): its
+/// chunks a row, `NC`; zero without one.
 fn chunk_table(req: &RegionPlanRequest, has_chunks: bool, slots: ChunkSlots, states: bool) -> Result<u32, String> {
     if !has_chunks {
         return Ok(0);
@@ -1163,11 +1176,14 @@ fn chunk_table(req: &RegionPlanRequest, has_chunks: bool, slots: ChunkSlots, sta
     // A forked call's forks table follows it (`ChunkSlots`), and the states' walk's documents' entry writes that.
     let after = usize::from(slots.forked()) + usize::from(states && slots.entries > 0);
     match req.operands.len().checked_sub(1 + after).map(|at| &req.operands[at]) {
-        Some(table) if table.dtype == Dtype::S32 && table.dims.len() == 3 && table.dims[2] == 3 => {
+        Some(table)
+            if table.dtype == Dtype::S32 && table.dims.len() == 3 && table.dims[2] == u64::from(CHUNK_TABLE_WORDS) =>
+        {
             positive_u32_dim(table.dims[1], "chunks")
         }
         _ => Err(format!(
-            "{}'s chunk table is its last operand, S32 [B, NC, 3], a forked call's forks table after it",
+            "{}'s chunk table is its last operand, S32 [B, NC, {CHUNK_TABLE_WORDS}], a forked call's forks table \
+             after it",
             req.composite_name
         )),
     }
@@ -1314,6 +1330,7 @@ fn build_recurrence_plan(
                 gated: false,
                 readout: ChunkReadout::After,
                 wide: false,
+                own: false,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1542,6 +1559,7 @@ fn build_recurrence_plan(
                 gated: false,
                 readout: ChunkReadout::After,
                 wide: false,
+                own: false,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: Some(StagedStepExtra {
@@ -1654,6 +1672,7 @@ fn build_recurrence_plan(
                 gated: false,
                 readout,
                 wide: false,
+                own: false,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1700,8 +1719,10 @@ fn build_recurrence_plan(
             let slots = slots_of(&mut attrs)?;
             // The linear rule's states launch's write gate, its operand after `U`.
             let gated = attrs.declares("has_write_gate") && attrs.take_bool("has_write_gate", false)?;
-            // The output launch's output in fp32, its caller reading it wider than the tokens.
+            // The output launch's output in fp32, its caller reading it wider than the tokens, and its weight of
+            // each token's own write, its operand after the decays.
             let wide = attrs.declares("wide") && attrs.take_bool("wide", false)?;
+            let own = attrs.declares("has_own") && attrs.take_bool("has_own", false)?;
             let readout = match readout_of(&mut attrs)? {
                 Ok(readout) => readout,
                 Err(reason) => return Ok(Err(reason)),
@@ -1753,6 +1774,7 @@ fn build_recurrence_plan(
                 gated,
                 readout,
                 wide,
+                own,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1857,6 +1879,7 @@ fn build_recurrence_plan(
                 gated: false,
                 readout: ChunkReadout::After,
                 wide: false,
+                own: false,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1979,6 +2002,7 @@ fn build_recurrence_plan(
                 gated: false,
                 readout: ChunkReadout::After,
                 wide: false,
+                own: false,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -3077,7 +3101,10 @@ mod tests {
         // compiled.
         let table = 3u64;
         let slots = |count: u64| tensor(Dtype::F32, &[b, count, hv, d, d]);
-        let words = || tensor(Dtype::S32, &[b, table, 3]);
+        // The chunk table's words, and the forks table's (each chunk's slot entered, held slot left and the
+        // document whose entry write it adds).
+        let words = || tensor(Dtype::S32, &[b, table, u64::from(CHUNK_TABLE_WORDS)]);
+        let forks = || tensor(Dtype::S32, &[b, table, 3]);
         let forked_attrs = |states: bool| -> Vec<(String, AttrValue)> {
             // The states' walk takes its given memories in the entering state's place; its gradient's states its
             // rule.
@@ -3097,7 +3124,7 @@ mod tests {
                 composite_name: COMPOSITE_RECURRENCE_CHUNK_H.into(),
                 composite_version: 1,
                 target: b300,
-                operands: vec![keys(), tokens(d), tokens(d), gates(), slots(2), words(), words(), slots(2)],
+                operands: vec![keys(), tokens(d), tokens(d), gates(), slots(2), words(), forks(), slots(2)],
                 results: vec![tensor(Dtype::F32, &[b, hv, table, d, d]), tokens(d), state(), slots(1)],
                 attrs: forked_attrs(true),
                 has_inplace_accumulator: false,
@@ -3106,7 +3133,7 @@ mod tests {
                 composite_name: COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH.into(),
                 composite_version: 1,
                 target: b300,
-                operands: vec![keys(), keys(), tokens(d), tokens(d), gates(), state(), words(), words()],
+                operands: vec![keys(), keys(), tokens(d), tokens(d), gates(), state(), words(), forks()],
                 results: vec![tensor(Dtype::F32, &[b, hv, table, d, d]), slots(2), tokens(d), slots(1), slots(2)],
                 attrs: forked_attrs(false),
                 has_inplace_accumulator: false,
@@ -3162,5 +3189,31 @@ mod tests {
                                  vec![chunks(), tokens(d), state()], true);
         states.attrs.push(wide);
         assert!(!matches!(plan_region(&states), Ok(PlanOutcome::Accepted(_))), "the states' launch writes no output");
+        // The output launch weighing each token's own write before its update (`has_own`, `F32 [Hv, Dk]` after the
+        // decays; RWKV6's bonus): planned, round-tripped and compiled to its own kernel; after the update, whose
+        // scores' diagonal is the token's write itself, it declines the weight.
+        let owned = |readout: &str| {
+            let mut output = request(
+                COMPOSITE_RECURRENCE_CHUNK_O,
+                vec![keys(), keys(), tokens(d), chunks(), gates(), tensor(Dtype::F32, &[hv, d])],
+                vec![tokens(d)],
+                false,
+            );
+            output.attrs.extend([
+                ("has_own".to_string(), AttrValue::Bool(true)),
+                ("readout".to_string(), AttrValue::Str(readout.into())),
+            ]);
+            output
+        };
+        let output = owned("before");
+        let PlanOutcome::Accepted(plan) = plan_region(&output).unwrap() else {
+            panic!("the output launch weighing its own writes must be accepted");
+        };
+        let decoded = Stage4RecurrencePlan::decode(&plan.backend_config).unwrap();
+        assert_eq!(decoded.encode().unwrap(), plan.backend_config);
+        assert!(decoded.own);
+        let symbol = compile_planned(&output, &plan).entry_symbol;
+        assert!(symbol.starts_with("rime_rec_cfwd_o_") && symbol.contains("_own"), "{symbol}");
+        assert!(!matches!(plan_region(&owned("after")), Ok(PlanOutcome::Accepted(_))), "after the update");
     }
 }

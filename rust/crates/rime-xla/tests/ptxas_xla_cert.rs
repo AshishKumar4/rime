@@ -333,11 +333,12 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
             ));
             return;
         }
+        // Splits along the grid's z sum into a zeroed output; a persistent launch walks its splits along x.
         "gemm_bf16_dw_8192x320x32768_b300"
             if launch.cluster_dims != [2, 1, 1]
                 || launch.tma_descriptors[1].box_dims[1] == 0
                 || launch.tma_descriptors[1].box_dims[1] > 128
-                || (launch.grid_dims[2] > 1) != (launch.zeroed_output_indices == vec![0]) =>
+                || (launch.grid_dims[2] > 1 && launch.zeroed_output_indices != vec![0]) =>
         {
             failures.push(format!(
                 "{}: unexpected 2-CTA B300 dW launch cluster={:?} grid={:?} zeroed={:?} tma1={:?}",
