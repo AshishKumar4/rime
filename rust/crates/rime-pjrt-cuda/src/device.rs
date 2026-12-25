@@ -143,9 +143,9 @@ impl Device {
             // What came with and since Hopper, Rime uses.
             arch_suffix: if major >= 9 { ArchSuffix::Accelerated } else { ArchSuffix::Base },
             sm_count: context.multiprocessor_count()?,
-            // CUDA does not say how large the second-level cache is, and no plan of Rime's depends on it or on clocks.
+            // No plan of Rime's depends on clocks.
             clock_mhz: 0,
-            l2_bytes: 0,
+            l2_bytes: self.gpu.l2_bytes()?,
             smem_per_block_optin: context.max_opt_in_shared_memory_per_block()?,
             driver_ptx_major: DRIVER_PTX.0,
             driver_ptx_minor: DRIVER_PTX.1,
