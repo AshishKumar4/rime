@@ -88,6 +88,7 @@ fn take_buf(buf: RimeXlaBuf) -> Vec<u8> {
     out
 }
 
+#[derive(Clone)]
 struct CertCase {
     label: &'static str,
     composite: &'static str,
@@ -102,6 +103,32 @@ struct CertCase {
     /// Every launch's bindings, in launch order.
     expect_bindings: Vec<KernelArgBinding>,
 }
+
+/// The recurrence's and the conv's cases, with no tensor copies, that Hopper certifies too, as Dew's sm90 training and
+/// decoding launch them: their bindings a Blackwell's (a tensor copy's plan is its target's own). The streamed
+/// convs stay Blackwell's alone, their audit a token at a time.
+const ON_HOPPER_TOO: [&str; 20] = [
+    "rec_step_b300_gdn_pkd_skip",
+    "rec_bwd_b300_gdn_dhf_skip",
+    "rec_step_pool_b300",
+    "rec_chunk_bwd_dq_dh_b300",
+    "rec_chunk_bwd_wy_key_b300",
+    "recurrence_step_staged_gdn_verify_b300",
+    "recurrence_step_staged_gdn_verify_last_b300",
+    "recurrence_step_staged_gdn_fold_b300",
+    "recurrence_step_staged_mamba2_b300",
+    "recurrence_step_staged_rwkv6_b300",
+    "recurrence_step_staged_kda_b300",
+    "conv1d_fwd_b300_w4_silu_state",
+    "conv1d_bwd_b300_w24_dsout",
+    "conv1d_fwd_b300_w10_c8192_packed",
+    "conv1d_bwd_b300_w10_c8192_packed",
+    "conv1d_fwd_b300_w4_c4096_packed_pieces",
+    "conv1d_bwd_b300_w4_c4096_packed_pieces",
+    "depthwise_conv1d_fwd_gdn_pieces_packed_b300",
+    "depthwise_conv1d_fwd_engram_10tap_packed_b300",
+    "depthwise_conv1d_fwd_decode_state_b300",
+];
 
 fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Vec<String>) {
     let plan_req = RegionPlanRequest {
@@ -4448,7 +4475,10 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
         },
     ];
 
-    // Each core takes the next case.
+    for label in ON_HOPPER_TOO {
+        assert!(cases.iter().any(|case| case.label == label), "{label} names no case");
+    }
+    // Each core takes the next case, and Hopper's copy of one it certifies too.
     let next = AtomicUsize::new(0);
     let certify = || {
         let mut failures = Vec::new();
@@ -4456,6 +4486,14 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             let sm = case.target.to_target_sm().expect("valid TargetSm");
             if ptxas_supports_target(fp.version, sm) {
                 certify_case(case, &ptxas, &scratch, &mut failures);
+            }
+            if ON_HOPPER_TOO.contains(&case.label) {
+                let hopper = CertCase { target: h100, ..case.clone() };
+                if ptxas_supports_target(fp.version, hopper.target.to_target_sm().expect("valid TargetSm")) {
+                    let mut found = Vec::new();
+                    certify_case(&hopper, &ptxas, &scratch, &mut found);
+                    failures.extend(found.into_iter().map(|why| format!("{why} (on sm_90a)")));
+                }
             }
         }
         failures
