@@ -101,7 +101,6 @@ private theorem slice_contains_prefix_spec
     (fun (j : Std.Usize) => hi.val - j.val)
     (PrefixScanInv m2m hi.val axis)
   · intro j ⟨hj, hno⟩
-    dsimp only at hj hno ⊢
     unfold wire.slice_contains_prefix_loop.body
     dsimp only
     split
@@ -159,7 +158,6 @@ theorem is_valid_minor_to_major_spec (rank : Std.Usize) (minor_to_major : Slice 
       (fun (i : Std.Usize) => rank.val - i.val)
       (PermInv rank.val minor_to_major)
     · intro i ⟨hi, hlt, huniq⟩
-      dsimp only at hi hlt huniq ⊢
       unfold wire.is_valid_minor_to_major_loop.body
       dsimp only
       split
