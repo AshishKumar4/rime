@@ -264,6 +264,7 @@ fn a_recurrence_by_chunks_goes_back_to_its_gradients() {
         slots: ChunkSlots::NONE,
         gated: false,
         readout: ChunkReadout::After,
+        wide: false,
         req: RecurrencePlanRequest {
             kind,
             dtype: MmaDType::Bf16,
