@@ -22,16 +22,13 @@ use crate::program::{Binary, Compare, Dot, Gather, Literal, Node, Op, Program, S
 /// Turns of a fold that cost about as much as launching one more kernel.
 const FOLD: u64 = 1024;
 
-/// Threads that a processor of a GPU holds at once.
-const THREADS: u64 = 2048;
-
 /// Threads of a warp, which can share a fold.
 const WARP: u64 = 32;
 
 pub(crate) struct Fuser<'p> {
     pub(crate) program: &'p mut Program,
-    /// Processors of the GPU.
-    pub(crate) processors: u32,
+    /// The threads that all the GPU's processors hold at once.
+    pub(crate) threads: u64,
     /// Values that have the same bytes as others, and are not computed.
     pub(crate) same: HashMap<Value, Value>,
     /// Operations that no loop computes.
@@ -731,7 +728,7 @@ impl Fuser<'_> {
                 Err(group) => work.extend(groups[group].take().and_then(|group| self.finish(group))),
             }
         }
-        let device = u64::from(self.processors) * THREADS;
+        let device = self.threads;
         let work = beside(work, &self.same);
         Frame { args, work: self.after(work, &results, device), results }
     }
@@ -1310,7 +1307,7 @@ impl Pass<'_, '_> {
         }
         // A fold of no more turns than a launch is worth is one launch. Where there are few to fold for, the threads of
         // a warp share each fold, so that each takes a 32nd of its turns.
-        let threads = u64::from(self.fuser.processors) * THREADS;
+        let threads = self.fuser.threads;
         let steps: u64 = dims.iter().product();
         let shared = count > WARP && steps.saturating_mul(WARP) <= threads;
         let lanes = if shared { WARP } else { 1 };
@@ -1411,7 +1408,7 @@ impl Pass<'_, '_> {
             return false;
         };
         let count = over.iter().product::<u64>();
-        let threads = u64::from(self.fuser.processors) * THREADS;
+        let threads = self.fuser.threads;
         let mut within = Vec::with_capacity(asked.len());
         for (group, part, at) in asked {
             let open = &self.groups[group].parts[part];
