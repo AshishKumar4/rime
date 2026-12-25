@@ -325,6 +325,8 @@ pub struct RegionPlanResponse {
     pub output_aliases: Vec<OutputAlias>,
     pub scratch_buffers: Vec<ScratchBufferSpec>,
     pub backend_config: Vec<u8>,
+    /// Compact JSON matching Dew's `dew_output_dims` frontend attribute (`plan::output_dims_to_json`).
+    pub output_dims_json: Option<String>,
 }
 
 /// Request from XLA's native `"__rime$kernel"` handler after `LayoutAssignment` and
@@ -873,6 +875,7 @@ impl RegionPlanResponse {
             w.write_u32(spec.align_bytes);
         }
         w.write_bytes(&self.backend_config, "backend_config")?;
+        w.write_opt_str(self.output_dims_json.as_deref())?;
         w.finish()
     }
 
@@ -905,6 +908,7 @@ impl RegionPlanResponse {
             scratch_buffers.push(spec);
         }
         let backend_config = r.read_bytes("backend_config")?;
+        let output_dims_json = r.read_opt_str("output_dims_json")?;
         r.finish()?;
         Ok(Self {
             plan_digest,
@@ -914,6 +918,7 @@ impl RegionPlanResponse {
             output_aliases,
             scratch_buffers,
             backend_config,
+            output_dims_json,
         })
     }
 }
@@ -1559,6 +1564,7 @@ mod tests {
             output_aliases: Vec::new(),
             scratch_buffers: Vec::new(),
             backend_config: Vec::new(),
+            output_dims_json: None,
         };
         assert!(bad_resp.encode().is_err());
 
@@ -1574,6 +1580,7 @@ mod tests {
                 align_bytes: 16,
             }],
             backend_config: b"RXR4test".to_vec(),
+            output_dims_json: Some("[[[[0,0]],[[0,1]]]]".into()),
         };
         let encoded_plan = plan_with_scratch.encode().expect("scratch plan encodes");
         assert_eq!(

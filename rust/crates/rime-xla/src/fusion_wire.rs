@@ -299,6 +299,8 @@ impl GraphRewriteResponse {
             encode_slots(&mut w, &rep.operands)?;
             encode_slots(&mut w, &rep.results)?;
             w.write_f64(rep.estimated_saved_seconds);
+            w.write_f64(rep.model_flops);
+            w.write_f64(rep.hardware_flops);
         }
         w.finish()
     }
@@ -319,6 +321,8 @@ impl GraphRewriteResponse {
             let operands = decode_slots(&mut r)?;
             let results = decode_slots(&mut r)?;
             let estimated_saved_seconds = r.read_f64()?;
+            let model_flops = r.read_f64()?;
+            let hardware_flops = r.read_f64()?;
             replacements.push(Replacement {
                 anchor,
                 replaced_nodes,
@@ -327,6 +331,8 @@ impl GraphRewriteResponse {
                 operands,
                 results,
                 estimated_saved_seconds,
+                model_flops,
+                hardware_flops,
             });
         }
         r.finish()?;
@@ -755,10 +761,47 @@ mod tests {
         assert_eq!(req_rt.graph.nodes.len(), 3);
         assert_eq!(req_rt.graph.outputs.len(), 2);
 
-        let resp = GraphRewriteResponse { plan: RewritePlan { replacements: Vec::new() } };
+        let resp = GraphRewriteResponse {
+            plan: RewritePlan {
+                replacements: vec![Replacement {
+                    anchor: NodeId(2),
+                    replaced_nodes: vec![NodeId(2)],
+                    composite_name: "rime.gemm".into(),
+                    attrs: Vec::new(),
+                    operands: vec![SlotShape::bound(a[0], FusionDtype::Bf16, vec![16, 32])],
+                    results: vec![SlotShape::bound(neg[0], FusionDtype::Bf16, vec![16, 32])],
+                    estimated_saved_seconds: 1.5e-5,
+                    model_flops: 65536.0,
+                    hardware_flops: 65536.0,
+                }],
+            },
+        };
         let resp_bytes = resp.encode().expect("encode RXGR");
         let resp_rt = GraphRewriteResponse::decode(&resp_bytes).expect("decode RXGR");
-        assert!(resp_rt.plan.replacements.is_empty());
+        assert_eq!(resp_rt.plan.replacements.len(), 1);
+        assert_eq!(resp_rt.plan.replacements[0].model_flops, 65536.0);
+        assert_eq!(resp_rt.plan.replacements[0].hardware_flops, 65536.0);
+
+        // Verify dot FLOP computation on a real Stage 5 GEMM graph.
+        let mut g_dot = Graph::default();
+        let (_, ga) = g_dot.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [128, 256])]);
+        let (_, gb) = g_dot.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 512])]);
+        let (dot_id, gd) = g_dot.push_node(
+            Op::Dot(DotDims {
+                lhs_batch: vec![],
+                rhs_batch: vec![],
+                lhs_contract: vec![1],
+                rhs_contract: vec![0],
+            }),
+            vec![ga[0], gb[0]],
+            vec![Shape::new(FusionDtype::Bf16, [128, 512])],
+        );
+        g_dot.outputs = vec![gd[0]];
+        assert_eq!(g_dot.replaced_dot_flops(&[dot_id]), 2.0 * 128.0 * 256.0 * 512.0);
+        let plan_dot = rewrite_graph_admitted(&g_dot, target, &RewriteOptions::default()).expect("rewrite dot");
+        assert_eq!(plan_dot.replacements.len(), 1);
+        assert_eq!(plan_dot.replacements[0].model_flops, 2.0 * 128.0 * 256.0 * 512.0);
+        assert_eq!(plan_dot.replacements[0].hardware_flops, 2.0 * 128.0 * 256.0 * 512.0);
 
         let mut bad_g = Graph::default();
         let (_, p) = bad_g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::F32, [4])]);

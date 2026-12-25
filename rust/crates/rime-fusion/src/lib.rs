@@ -138,6 +138,16 @@ where
         }
     }
 
+    // Populate model & hardware FLOPs from replaced `Op::Dot` nodes when not explicitly stated
+    // by a recognizer (e.g. causal/sliding-window attention computes visible-pair FLOPs).
+    for rep in &mut replacements {
+        if rep.model_flops == 0.0 && rep.hardware_flops == 0.0 {
+            let flops = graph.replaced_dot_flops(&rep.replaced_nodes);
+            rep.model_flops = flops;
+            rep.hardware_flops = flops;
+        }
+    }
+
     // Sort replacements deterministically by anchor node order in the original graph.
     replacements.sort_by_key(|r| r.anchor);
     RewritePlan { replacements }

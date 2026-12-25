@@ -1711,6 +1711,7 @@ pub(crate) fn finalize_stage4_plan_launches(
             .map_or(0, |m| m as usize + 1);
         let output_dims =
             derive_output_dims_from_launches(launch_plans, num_results, &req.operands);
+        let output_dims_json = Some(crate::plan::output_dims_to_json(&output_dims));
         return Ok(PlanResult {
             outcome: PlanOutcome::Accepted(RegionPlanResponse {
                 plan_digest: [0u8; 32],
@@ -1720,6 +1721,7 @@ pub(crate) fn finalize_stage4_plan_launches(
                 output_aliases: Vec::new(),
                 scratch_buffers: Vec::new(),
                 backend_config: Vec::new(),
+                output_dims_json,
             }),
             output_dims: Some(output_dims),
         });
@@ -1790,6 +1792,7 @@ pub(crate) fn finalize_stage4_plan_launches(
         dw.write_u32(s.align_bytes);
     }
 
+    let output_dims_json = Some(crate::plan::output_dims_to_json(&output_dims));
     Ok(PlanResult {
         outcome: PlanOutcome::Accepted(RegionPlanResponse {
             plan_digest: dw.finalize().0,
@@ -1799,6 +1802,7 @@ pub(crate) fn finalize_stage4_plan_launches(
             output_aliases,
             scratch_buffers,
             backend_config,
+            output_dims_json,
         }),
         output_dims: Some(output_dims),
     })

@@ -651,6 +651,8 @@ fn try_fuse_matmul(
             operands,
             results,
             estimated_saved_seconds: saved_seconds,
+            model_flops: 0.0,
+            hardware_flops: 0.0,
         };
         if admit(&candidate) {
             return Some(candidate);

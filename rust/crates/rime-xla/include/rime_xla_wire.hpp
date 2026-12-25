@@ -102,6 +102,7 @@ struct RegionPlanResponse {
   std::vector<OutputAlias> output_aliases;
   std::vector<ScratchBufferSpec> scratch_buffers;
   std::vector<uint8_t> backend_config;
+  std::optional<std::string> output_dims_json;
 };
 
 struct CompileKernelRequest {
@@ -539,6 +540,19 @@ class Reader {
     return true;
   }
 
+  bool ReadOptStr(std::optional<std::string>& out, std::string& err) {
+    bool present = false;
+    if (!ReadBool(present, err)) return false;
+    if (!present) {
+      out = std::nullopt;
+      return true;
+    }
+    std::string val;
+    if (!ReadStr(val, err)) return false;
+    out = std::move(val);
+    return true;
+  }
+
   bool ReadLayout(std::vector<uint32_t>& out, bool allow_empty,
                   std::string& err) {
     size_t n = 0;
@@ -672,6 +686,9 @@ inline bool DecodeRegionPlanResponse(const uint8_t* ptr, size_t len,
     out.scratch_buffers.push_back(spec);
   }
   if (!r.ReadBytes(out.backend_config, err)) {
+    return false;
+  }
+  if (!r.ReadOptStr(out.output_dims_json, err)) {
     return false;
   }
   return r.Finish(err);
@@ -1108,6 +1125,8 @@ struct GraphReplacement {
   std::vector<GraphSlotShape> operands;
   std::vector<GraphSlotShape> results;
   double estimated_saved_seconds = 0.0;
+  double model_flops = 0.0;
+  double hardware_flops = 0.0;
 };
 
 struct GraphRewriteResponse {
@@ -1354,6 +1373,12 @@ inline bool DecodeGraphRewriteResponse(const uint8_t* ptr, size_t len,
     uint64_t saved_bits = 0;
     if (!r.ReadU64(saved_bits, err)) return false;
     std::memcpy(&rep.estimated_saved_seconds, &saved_bits, sizeof(double));
+    uint64_t model_bits = 0;
+    if (!r.ReadU64(model_bits, err)) return false;
+    std::memcpy(&rep.model_flops, &model_bits, sizeof(double));
+    uint64_t hw_bits = 0;
+    if (!r.ReadU64(hw_bits, err)) return false;
+    std::memcpy(&rep.hardware_flops, &hw_bits, sizeof(double));
     out.replacements.push_back(std::move(rep));
   }
   return r.Finish(err);

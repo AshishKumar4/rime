@@ -23,6 +23,46 @@ use crate::XlaError;
 /// an unstated/unknown output).
 pub type OutputDims = Vec<Option<Vec<Option<Vec<(usize, usize)>>>>>;
 
+/// Serializes [`OutputDims`] to the exact compact JSON (`separators=(",", ":")`) expected by
+/// Dew's `dew_output_dims` frontend attribute (`instrumentation.py` / `live_buffers._custom`).
+pub fn output_dims_to_json(dims: &OutputDims) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(64);
+    out.push('[');
+    for (i, ret) in dims.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match ret {
+            None => out.push_str("null"),
+            Some(axes) => {
+                out.push('[');
+                for (j, axis) in axes.iter().enumerate() {
+                    if j > 0 {
+                        out.push(',');
+                    }
+                    match axis {
+                        None => out.push_str("null"),
+                        Some(refs) => {
+                            out.push('[');
+                            for (k, (op, dim)) in refs.iter().enumerate() {
+                                if k > 0 {
+                                    out.push(',');
+                                }
+                                let _ = write!(out, "[{op},{dim}]");
+                            }
+                            out.push(']');
+                        }
+                    }
+                }
+                out.push(']');
+            }
+        }
+    }
+    out.push(']');
+    out
+}
+
 /// Outcome of planning one `stablehlo.composite` call inside XLA:GPU.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanOutcome {
@@ -236,6 +276,7 @@ mod tests {
         .unwrap()
         .expect("swiglu apart admitted");
         assert_eq!(swiglu_apart, vec![Some(vec![Some(vec![(0, 0)]), Some(vec![(0, 1)])])]);
+        assert_eq!(output_dims_to_json(&swiglu_apart), "[[[[0,0]],[[0,1]]]]");
 
         let swiglu_packed = plan_composite_output_dims(&req_no_res(
             "rime.swiglu",

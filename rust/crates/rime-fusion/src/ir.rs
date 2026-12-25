@@ -575,6 +575,43 @@ impl GraphIndex {
         }
         Some(val)
     }
+    /// Multiply-add FLOPs of every `Op::Dot` in `nodes` (`2 * batch * lhs_non * rhs_non * contract`),
+    /// matching Dew's `instrumentation._dot_flops`.
+    pub fn replaced_dot_flops(&self, nodes: &[NodeId]) -> f64 {
+        let mut total = 0.0f64;
+        for &nid in nodes {
+            let Some(node) = self.node(nid) else {
+                continue;
+            };
+            let Op::Dot(ref d) = node.op else {
+                continue;
+            };
+            if node.operands.len() < 2 {
+                continue;
+            }
+            let lhs = &self.value_shape(node.operands[0]).dims;
+            let rhs = &self.value_shape(node.operands[1]).dims;
+            let prod = |dims: &[u64], idxs: &[usize]| -> f64 {
+                idxs.iter()
+                    .fold(1.0f64, |acc, &i| acc * (dims.get(i).copied().unwrap_or(0) as f64))
+            };
+            let non_prod = |dims: &[u64], a: &[usize], b: &[usize]| -> f64 {
+                dims.iter().enumerate().fold(1.0f64, |acc, (i, &dim)| {
+                    if a.contains(&i) || b.contains(&i) {
+                        acc
+                    } else {
+                        acc * (dim as f64)
+                    }
+                })
+            };
+            let batch = prod(lhs, &d.lhs_batch);
+            let contract = prod(lhs, &d.lhs_contract);
+            let lhs_non = non_prod(lhs, &d.lhs_batch, &d.lhs_contract);
+            let rhs_non = non_prod(rhs, &d.rhs_batch, &d.rhs_contract);
+            total += 2.0 * batch * lhs_non * rhs_non * contract;
+        }
+        total
+    }
 }
 
 /// Optional view adaptation between a graph value's shape and a composite slot's expected rank.
@@ -620,6 +657,10 @@ pub struct Replacement {
     pub results: Vec<SlotShape>,
     /// Positive when CM02 estimates the fused replacement saves runtime over unfused execution.
     pub estimated_saved_seconds: f64,
+    /// Model multiply-add FLOPs represented by this fused launch (0.0 for non-contraction ops).
+    pub model_flops: f64,
+    /// Hardware multiply-add FLOPs executed by this fused launch.
+    pub hardware_flops: f64,
 }
 
 /// Full output of [`crate::rewrite_graph`].
