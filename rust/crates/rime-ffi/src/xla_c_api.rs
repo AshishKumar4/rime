@@ -46,6 +46,7 @@ pub const XLA_FFI_ERR_INTERNAL: i32 = 13;
 pub const XLA_FFI_ERR_DATA_LOSS: i32 = 15;
 
 // Data types (`c_api.h:233-267`, exact `xla::PrimitiveType` discriminants).
+pub const XLA_FFI_DTYPE_S8: i32 = 2;
 pub const XLA_FFI_DTYPE_S32: i32 = 4;
 pub const XLA_FFI_DTYPE_S64: i32 = 5;
 pub const XLA_FFI_DTYPE_U8: i32 = 6;
@@ -59,6 +60,7 @@ pub const XLA_FFI_DTYPE_BF16: i32 = 16;
 pub const XLA_FFI_DTYPE_F8E5M2: i32 = 19;
 pub const XLA_FFI_DTYPE_F8E4M3FN: i32 = 20;
 pub const XLA_FFI_DTYPE_F4E2M1FN: i32 = 32;
+pub const XLA_FFI_DTYPE_F8E8M0FNU: i32 = 33;
 
 // Arg/Ret/Attr type tags (`c_api.h:286-307`).
 pub const XLA_FFI_ARG_BUFFER: i32 = 1;
