@@ -1339,6 +1339,11 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         "bar.sync 0;".into(),
         "tcgen05.fence::after_thread_sync;".into(),
     ]);
+    // An fp32 gradient's products read its halves, so its stage's last readers were the scores and the halves' every
+    // thread: a call that makes no keys' gradient refills it here, `dP` in flight or not yet issued.
+    if halves && !keys_too && ring.refills {
+        load_tile(&mut body, "L_REFILLED");
+    }
     if split {
         body.push("@%p_values bra L_VALUES_STEP;".into());
     }
@@ -1349,7 +1354,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     }
     emit_mbarrier_wait_phase(&mut body, dp_bar_off, "%r_iter_phase", false, "DP");
     body.push("tcgen05.fence::after_thread_sync;".into());
-    if !keys_too && ring.refills {
+    if !keys_too && ring.refills && !halves {
         // The scores and `dP` were the last to read this tile's queries and output gradient.
         load_tile(&mut body, "L_REFILLED");
     }

@@ -355,15 +355,18 @@ fn attention_goes_back_from_an_fp32_output_gradient() {
     }
 }
 
-/// `D`, each row's `rowsum(dO ∘ O)`, of a delta call of either form (`AttentionSurface::delta`), BF16's and fp32's: of
-/// `O` as it reads it, or by the backward's own walk of the products.
+/// `D`, each row's `rowsum(dO ∘ O)`, of a delta call of either form (`AttentionSurface::delta`), BF16's and fp32's, and
+/// BF16's of an fp32 output gradient (`split_grads`): of `O` as it reads it, or by the backward's own walk of the products.
 #[test]
 fn a_delta_call_is_each_rows_output_against_its_gradient() {
     let (gpu, mut stream, target) = device();
     let all = [(QUERIES, 1), (KEYS, 2), (KEYS, 5), (QUERIES, 7)].map(|(count, seed)| (count, rows(count, seed)));
-    for dtype in DTYPES {
-        let operands = (all.each_ref())
+    for (dtype, split_grads) in [(MmaDType::Bf16, false), (MmaDType::Tf32, false), (MmaDType::Bf16, true)] {
+        let mut operands = (all.each_ref())
             .map(|(count, values)| upload_as(&gpu, &mut stream, &sizes(&[HEADS, *count, HEAD_DIM]), values, dtype));
+        if split_grads {
+            operands[3] = upload_as(&gpu, &mut stream, &sizes(&[HEADS, QUERIES, HEAD_DIM]), &all[3].1, MmaDType::Tf32);
+        }
         let [q, k, v, cotangent] = all.each_ref().map(|(_, values)| wide(values));
         let (weights, sums) = weights(&q, &k, |query, key| key <= query);
         let (along, _) = gradients(&weights, [&q, &k, &v, &cotangent]);
@@ -393,10 +396,10 @@ fn a_delta_call_is_each_rows_output_against_its_gradient() {
                 softcap: false,
                 gqa_ratio: 1,
                 swizzle: derive_gemm_swizzle(family(target, dtype), dtype, HEAD_DIM as u32),
-                surface: AttentionSurface { delta: true, delta_products: products, dq_only: true, ..AttentionSurface::default() },
+                surface: AttentionSurface { delta: true, delta_products: products, dq_only: true, split_grads, ..AttentionSurface::default() },
                 kv_splits: 1,
                 packed_heads: 1,
-            }).unwrap_or_else(|e| panic!("{dtype:?} delta, products {products}: {e}")));
+            }).unwrap_or_else(|e| panic!("{dtype:?} delta, products {products}, fp32 gradient {split_grads}: {e}")));
             let terms = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[HEADS, QUERIES])).unwrap();
             let [q, k, v, cotangent] = &operands;
             let mut args = vec![q, k, v, cotangent, &sums, &tail];
@@ -405,7 +408,7 @@ fn a_delta_call_is_each_rows_output_against_its_gradient() {
             }
             args.push(&terms);
             stream.run(kernel.launch(&args, &[&terms], &[scale_log2e()]).unwrap()).unwrap();
-            assert_near(&format!("{dtype:?} delta, products {products}"), &values(&mut stream, &terms), &along, 0.01);
+            assert_near(&format!("{dtype:?} delta, products {products}, fp32 gradient {split_grads}"), &values(&mut stream, &terms), &along, 0.01);
         }
     }
 }
