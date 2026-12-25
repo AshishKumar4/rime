@@ -18371,6 +18371,10 @@ def codegen.gemm.plan.plan_weight_only_mxfp8_gmm
       let w_scales_bytes ← tile_n * i1
       let i2 ← a_bytes + w_codes_bytes
       let raw_stage ← i2 + w_scales_bytes
+      let active_ctas ←
+        if facts.multiprocessors = 0#u32
+        then ok 1#u32
+        else ok facts.multiprocessors
       let r1 ←
         codegen.gemm.plan.gemm_stage_budget_of raw_stage facts.max_smem_bytes
           req.requested_stages
@@ -18378,59 +18382,31 @@ def codegen.gemm.plan.plan_weight_only_mxfp8_gmm
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let (stages, stage_stride_bytes, smem_bytes) := val1
-        if facts.multiprocessors = 0#u32
-        then
-          ok (core.result.Result.Ok
-            {
-              family := facts.family,
-              tile_m,
-              tile_n,
-              tile_k,
-              stages,
-              cluster_ctas := 1#u32,
-              uses_cta_group_2 := false,
-              warpgroups := 1#u32,
-              threads_per_block := 128#u32,
-              stage_stride_bytes,
-              smem_bytes,
-              tmem_columns := 0#u32,
-              tmem_turns := 1#u32,
-              grid_block_n := 1#u32,
-              pingpong := false,
-              persistent := true,
-              uses_clc := false,
-              uses_tma := false,
-              b_uses_tma := false,
-              splits := 1#u32,
-              swizzle := codegen.ir.SwizzleMode.None,
-              active_ctas := 1#u32
-            })
-        else
-          ok (core.result.Result.Ok
-            {
-              family := facts.family,
-              tile_m,
-              tile_n,
-              tile_k,
-              stages,
-              cluster_ctas := 1#u32,
-              uses_cta_group_2 := false,
-              warpgroups := 1#u32,
-              threads_per_block := 128#u32,
-              stage_stride_bytes,
-              smem_bytes,
-              tmem_columns := 0#u32,
-              tmem_turns := 1#u32,
-              grid_block_n := 1#u32,
-              pingpong := false,
-              persistent := true,
-              uses_clc := false,
-              uses_tma := false,
-              b_uses_tma := false,
-              splits := 1#u32,
-              swizzle := codegen.ir.SwizzleMode.None,
-              active_ctas := facts.multiprocessors
-            })
+        ok (core.result.Result.Ok
+          {
+            family := facts.family,
+            tile_m,
+            tile_n,
+            tile_k,
+            stages,
+            cluster_ctas := 1#u32,
+            uses_cta_group_2 := false,
+            warpgroups := 1#u32,
+            threads_per_block := 128#u32,
+            stage_stride_bytes,
+            smem_bytes,
+            tmem_columns := 0#u32,
+            tmem_turns := 1#u32,
+            grid_block_n := 1#u32,
+            pingpong := false,
+            persistent := true,
+            uses_clc := false,
+            uses_tma := false,
+            b_uses_tma := false,
+            splits := 1#u32,
+            swizzle := codegen.ir.SwizzleMode.None,
+            active_ctas
+          })
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
           codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame

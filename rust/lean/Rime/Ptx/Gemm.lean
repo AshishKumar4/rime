@@ -5891,8 +5891,8 @@ private theorem weight_only_mxfp8_tile_spec (req : codegen.gemm.plan.GemmPlanReq
   · simp only [↓reduceIte, WP.spec_ok]
 
 set_option maxHeartbeats 800000 in
-@[step]
 /-- A weight-only MXFP8 gmm's plan, where it plans one, is sound. -/
+@[step]
 private theorem plan_weight_only_mxfp8_gmm_spec
     (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts)
     (hgm : req.kind = .GroupedGmm)
@@ -5910,10 +5910,10 @@ private theorem plan_weight_only_mxfp8_gmm_spec
   | Ok t =>
     obtain ⟨tile_m, tile_n, tile_k⟩ := t
     simp only [try_branch_ok, bind_ok]
-    dsimp only at hrt
+    dsimp only [uncurry] at hrt ⊢
     obtain ⟨htm_eq, htn_v, htk_v⟩ := hrt
     by_cases hgt : 128#u32 > facts.max_threads_per_block
-    · simp only [hgt, ↓reduceIte]
+    · simp only [hgt, ↓reduceIte, WP.spec_ok]
     · simp only [hgt, ↓reduceIte]
       have htpbhw : (128#u32).val ≤ facts.max_threads_per_block.val := by scalar_tac
       have htm_tk_hi : tile_m.val * tile_k.val ≤ 16 * 64 := by
@@ -5949,7 +5949,7 @@ private theorem plan_weight_only_mxfp8_gmm_spec
       | Ok ring =>
         obtain ⟨stages, v, smem_bytes⟩ := ring
         simp only [try_branch_ok, bind_ok]
-        dsimp only at hrb
+        dsimp only [uncurry] at hrb ⊢
         obtain ⟨hst1, hst6, hv_pos, hv_mod, hsm_eq, hsm_le, _, _⟩ := hrb
         have hmk_ok : ∀ (st v sm act : U32),
             1 ≤ st.val → st.val ≤ 6 → v.val > 0 → v.val % 1024 = 0 →
@@ -5977,6 +5977,7 @@ private theorem plan_weight_only_mxfp8_gmm_spec
             (fun h => absurd h hnmt), (fun h => absurd h hnmt), (fun _ h => by simp at h), (fun h => by cases h),
             (fun h => whole_as_asked h hwhole),
             (fun h => by rw [hgm] at h; rcases h with h | h <;> cases h), by decide⟩
+        simp only [WP.spec_ok]
         exact hmk_ok stages v smem_bytes act hst1 hst6 hv_pos hv_mod hsm_eq hsm_le hact1
 /-- TMA loads the `dY` of a kernel gradient whose operands lie MN-major only on a family of tensor cores. -/
 @[step]
