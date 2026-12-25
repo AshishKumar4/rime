@@ -2520,7 +2520,8 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
         "add.u32 %r_tmem_dq_row, %r_tmem_row, %r_tmem_dq;".into(),
         "add.u32 %r_tmem_s_row, %r_tmem_row, %r_tmem_s;".into(),
         "add.u32 %r_tmem_dp_row, %r_tmem_row, %r_tmem_dp;".into(),
-        format!("mul.lo.u32 %r_q, %ctaid.x, {};", spec.block_q),
+        "mov.u32 %r_q, %ctaid.x;".into(),
+        format!("mul.lo.u32 %r_q, %r_q, {};", spec.block_q),
         "ld.param.u32 %r_seq_q, [seq_q];".into(),
         "ld.param.u32 %r_seq_kv, [seq_kv];".into(),
         "ld.param.f32 %f_scale, [scale_log2e];".into(),
@@ -3040,11 +3041,7 @@ fn emit_two_row_bwd_p_and_ds_stage(
         body.push("setp.lt.u32 %p_lead, %r_lane, 4;".into());
     }
     if rows && !keys_walk {
-        body.extend([
-            "setp.eq.u32 %p_lead_row, %r_col_lane, 0;".into(),
-            "mov.f32 %f_grow0, 0f00000000;".into(),
-            "mov.f32 %f_grow1, 0f00000000;".into(),
-        ]);
+        body.extend(["mov.f32 %f_grow0, 0f00000000;".into(), "mov.f32 %f_grow1, 0f00000000;".into()]);
     }
     for g in 0..s_groups {
         let base_col = g * 8;
@@ -3683,7 +3680,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
     emit_ticket(&mut body, spec, 0);
     // The CTA's tile: of keys, or where it walks the keys, of queries (`surface::emit_query_heads`).
     if keys_walk {
-        body.push(format!("mul.lo.u32 %r_q, %ctaid.x, {};", spec.block_q));
+        body.extend(["mov.u32 %r_q, %ctaid.x;".into(), format!("mul.lo.u32 %r_q, %r_q, {};", spec.block_q)]);
     } else {
         body.extend([
             format!("mov.u32 %r_bid_kv_blk, {};", grid_axis(spec, 'x')),
@@ -4725,7 +4722,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
     emit_ticket(&mut body, spec, 0);
     // The CTA's tile: of keys, or where it walks the keys, of queries (`surface::emit_query_heads`).
     if keys_walk {
-        body.push(format!("mul.lo.u32 %r_q, %ctaid.x, {};", spec.block_q));
+        body.extend(["mov.u32 %r_q, %ctaid.x;".into(), format!("mul.lo.u32 %r_q, %r_q, {};", spec.block_q)]);
     } else {
         body.extend([
             format!("mov.u32 %r_bid_kv_blk, {};", grid_axis(spec, 'x')),
@@ -5592,6 +5589,8 @@ fn emit_two_row_bias_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec, g
     for slot in ["0", "1"] {
         surface::emit_lane_sum(body, &format!("%f_grow{slot}"), &[1, 2]);
     }
+    // A row's four lanes share a group, which its first leads.
+    body.push("setp.eq.u32 %p_lead_row, %r_col_lane, 0;".into());
     let lead = emit_ordered_rows(body, spec, grid, scratch, ["%f_grow0", "%f_grow1"], "%p_lead_row", tag);
     for (slot, q_tok) in [("0", "%r_q_tok"), ("1", "%r_q_tok1")] {
         surface::emit_bias_grad_row(body, slot, q_tok, &format!("%f_grow{slot}"), lead);
