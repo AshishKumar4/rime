@@ -5578,7 +5578,8 @@ private theorem hopper_shares_b_spec (req : codegen.gemm.plan.GemmPlanRequest)
       | .BlockScaledNvFp4 => ok false | .WeightOnlyMxFp8 => ok false) ⦃ _ => True ⦄ := by
     cases req.scale_mode <;> simp only [WP.spec_ok]
   have hgather : (match req.gather_mode with
-      | .None => ok true | .GatheredRows => ok false | .GatheredSteps => ok false) ⦃ _ => True ⦄ := by
+      | .None => ok true | .GatheredRows => ok false | .GatheredSteps => ok false
+      | .GatheredBoth => ok false) ⦃ _ => True ⦄ := by
     cases req.gather_mode <;> simp only [WP.spec_ok]
   apply WP.spec_bind hfam
   intro b _
