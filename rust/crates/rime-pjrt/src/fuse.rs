@@ -1163,8 +1163,11 @@ impl Pass<'_, '_> {
             return false;
         };
         let (group, part, at) = (*group, *part, at.clone());
-        let reduction = self.reduction(node, *body, dims);
         let open = &self.groups[group].parts[part];
+        if open.fold.is_some() {
+            return false;
+        }
+        let reduction = self.reduction(node, *body, dims);
         let rows = open.moved_by(&at).last().map_or(0, |dim| dim + 1);
         let (own, then) = (open.dims[..rows].to_vec(), open.dims[rows..].to_vec());
         let count = reduction.size(dims).iter().product::<u64>();
@@ -1173,15 +1176,14 @@ impl Pass<'_, '_> {
         let shared = count > WARP && steps.saturating_mul(WARP) <= threads;
         let alone = count.saturating_mul(steps).div_ceil(threads);
         let piece = alone.max(FOLD) * if shared { WARP } else { 1 };
-        let Group { asks, results, parts, updates } = &self.groups[group];
+        let Group { asks, results, updates, .. } = &self.groups[group];
         let more = node.operands.iter().filter(|value| !asks.contains(value)).count();
         let few = asks.len() - 1 + more + results.len() <= MOST_BUFFERS;
         let each_once = steps <= self.shape(*result).count() as u64;
-        let unfolded = parts[part].fold.is_none();
         // A thread that goes over a row by itself reads and writes it a column at a time, apart from its neighbours',
         // and what is updated in place is read before any of it is stored, which turns after a fold are not.
         let later = then.is_empty() || (shared && updates.is_none() && after <= piece);
-        if self.needed.contains(result) || !unfolded || count == 0 || count > piece || !few || !each_once || !later {
+        if self.needed.contains(result) || count == 0 || count > piece || !few || !each_once || !later {
             return false;
         }
         self.asked.remove(result);

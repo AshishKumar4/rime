@@ -485,7 +485,8 @@ impl Part {
             if is_start(of) || types.get(*of) != Some(&buffer.ty) {
                 return malformed(format!("a part stores {of} as another type than output {output} has"));
             }
-            if !inside(at, &self.dims, buffer.count, self.nodes.len()) {
+            // What a store names of the fold's counters is refused above, and those after it go round as its own do.
+            if !inside(at, &extents, buffer.count, self.nodes.len()) {
                 return malformed(format!("a part stores {of} outside output {output}"));
             }
             if when.is_some_and(|when| types.get(when) != Some(&Ty::Pred)) {
