@@ -5584,39 +5584,38 @@ private theorem hopper_shares_b_spec (req : codegen.gemm.plan.GemmPlanRequest)
   apply WP.spec_bind hfam
   intro b _
   cases b
-  · first | (simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]; done) | (simp only [WP.spec_ok]; trivial)
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]
   simp only [↓reduceIte]
   apply WP.spec_bind hkind
   intro b _
   cases b
-  · first | (simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]; done) | (simp only [WP.spec_ok]; trivial)
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]
   simp only [↓reduceIte]
   apply WP.spec_bind hscale
   intro b _
   cases b
-  · first | (simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]; done) | (simp only [WP.spec_ok]; trivial)
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]
   simp only [↓reduceIte]
   apply WP.spec_bind hgather
   intro b _
   cases b
-  · first | (simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]; done) | (simp only [WP.spec_ok]; trivial)
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]
   simp only [↓reduceIte]
   step as ⟨gated⟩
   cases gated
   swap
-  · first | (simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]; done) | (simp only [WP.spec_ok]; trivial)
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]
   simp only [Bool.false_eq_true, ↓reduceIte]
   split_ifs
-  all_goals try (first | (simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]; done) | (simp only [WP.spec_ok]; trivial))
+  all_goals try simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]
   step as ⟨n16⟩
   cases n16
-  · first | (simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]; done) | (simp only [WP.spec_ok]; trivial)
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]
   simp only [↓reduceIte]
   step as ⟨k16⟩
   cases k16
-  · first | (simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]; done) | (simp only [WP.spec_ok]; trivial)
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]
   simp only [↓reduceIte, WP.spec_ok]
-  all_goals first | trivial | (intro _; trivial)
 
 set_option maxHeartbeats 1600000 in
 private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
