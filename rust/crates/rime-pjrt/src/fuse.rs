@@ -146,6 +146,17 @@ impl Reduction {
     }
 }
 
+/// What a node that folds is: its body, what it folds and from what, the extents it folds over, and where the element
+/// of each input is, by the counters of its loop and of its fold. A product starts from a zero that `zero` makes.
+struct Folds {
+    folding: Folding,
+    inputs: Vec<Value>,
+    inits: Vec<Value>,
+    over: Vec<u64>,
+    place: Box<Place<'static>>,
+    zero: Option<Node>,
+}
+
 /// A fold's body, all of it on scalars.
 #[derive(Clone)]
 struct Folding {
@@ -749,7 +760,8 @@ fn after(work: Vec<Work>, device: u64) -> Vec<Work> {
         let joins = chained.last().is_some_and(|before| {
             let waits = next.reads.iter().any(|value| before.writes.contains(value));
             // Each of its inputs that no phase before it stores is given to the kernel, as is all that it updates.
-            let given: Vec<usize> = (0..next.reads.len()).filter(|nth| !before.writes.contains(&next.reads[*nth])).collect();
+            let given = (0..next.reads.len()).filter(|nth| !before.writes.contains(&next.reads[*nth]));
+            let given: Vec<usize> = given.collect();
             let fits = before.reads.len() + given.len() + before.writes.len() + next.writes.len() <= MOST_BUFFERS;
             let updates = next.updates().into_iter().all(|(_, input)| given.contains(&input));
             waits && fits && updates && small(before) && small(&next) && matches!(next.doing, Doing::Loops(_))
@@ -997,14 +1009,13 @@ impl Pass<'_, '_> {
     /// Starts a loop from `node`.
     fn root(&mut self, node: &Node, results: &[Shape]) {
         match &node.op {
-            Op::Reduce { dims, body } => {
-                let reduction = self.reduction(node, *body, dims);
-                let (inputs, inits) = node.operands.split_at(results.len());
-                let place = |at: &[Index], turn: &[Index]| reduction.place(at, turn);
-                let (kept, over) = (reduction.size(&reduction.kept), reduction.size(dims));
-                self.fold(&reduction.folding, (inputs, inits), (&kept, &over), &place, &node.results);
+            Op::Reduce { .. } | Op::Dot(_) => {
+                let Some(Folds { folding, inputs, inits, over, place, zero }) = self.folds(node) else {
+                    unreachable!("reductions and products fold")
+                };
+                self.fold(&folding, (&inputs, &inits), (&results[0].dims, &over), &*place, &node.results);
+                zero.iter().for_each(|zero| self.node(zero));
             }
-            Op::Dot(dot) => self.dot(dot, node, &results[0]),
             Op::Concatenate { dim } => self.concatenate(*dim, node, &results[0]),
             Op::DynamicUpdateSlice if self.shape(node.operands[1]).count() > 0 => self.update(node),
             Op::Scatter(scatter) if self.shape(node.operands[2]).count() > 0 => self.scatter(scatter, node),
@@ -1124,9 +1135,30 @@ impl Pass<'_, '_> {
         asks.into_iter().for_each(|ask| self.ask((group, 0), ask));
     }
 
-    fn dot(&mut self, dot: &Dot, node: &Node, result: &Shape) {
+    /// What `node` folds, where it is a reduction or a product.
+    fn folds(&mut self, node: &Node) -> Option<Folds> {
+        match &node.op {
+            Op::Reduce { dims, body } => {
+                let reduction = self.reduction(node, *body, dims);
+                let (inputs, inits) = node.operands.split_at(node.results.len());
+                let over = reduction.size(dims);
+                Some(Folds {
+                    folding: reduction.folding.clone(),
+                    inputs: inputs.to_vec(),
+                    inits: inits.to_vec(),
+                    over,
+                    place: Box::new(move |at: &[Index], turn: &[Index]| reduction.place(at, turn)),
+                    zero: None,
+                })
+            }
+            Op::Dot(dot) => Some(self.dot(dot, node)),
+            _ => None,
+        }
+    }
+
+    fn dot(&mut self, dot: &Dot, node: &Node) -> Folds {
         let (a, b) = (self.shape(node.operands[0]).clone(), self.shape(node.operands[1]).clone());
-        let of = result.element;
+        let of = self.shape(node.results[0]).element;
         // Sums of floats of 16 bits are taken in 32, and rounded at the end.
         let sum = if matches!(of, Element::F16 | Element::Bf16) { Element::F32 } else { of };
         let mut scalar = |element: Element| self.fuser.value(element, Vec::new());
@@ -1152,10 +1184,11 @@ impl Pass<'_, '_> {
         let folding = Folding { held: vec![held], each: vec![one, two], nodes, next: vec![next], out: vec![out] };
         let (a_free, b_free) = dot.free(a.dims.len(), b.dims.len());
         let over: Vec<u64> = dot.contract.iter().map(|(dim, _)| a.dims[*dim]).collect();
-        let place = |at: &[Index], turn: &[Index]| -> Vec<Vec<Index>> {
+        let (dot, ranks) = (dot.clone(), (a.dims.len(), b.dims.len()));
+        let place = move |at: &[Index], turn: &[Index]| -> Vec<Vec<Index>> {
             let (batch, rest) = at.split_at(dot.batch.len());
             let (rows, columns) = rest.split_at(a_free.len());
-            let mut own = [vec![Index::default(); a.dims.len()], vec![Index::default(); b.dims.len()]];
+            let mut own = [vec![Index::default(); ranks.0], vec![Index::default(); ranks.1]];
             for ((i, j), at) in dot.batch.iter().zip(batch).chain(dot.contract.iter().zip(turn)) {
                 own[0][*i].clone_from(at);
                 own[1][*j].clone_from(at);
@@ -1164,8 +1197,8 @@ impl Pass<'_, '_> {
             b_free.iter().zip(columns).for_each(|(dim, at)| own[1][*dim].clone_from(at));
             own.into()
         };
-        self.fold(&folding, (&node.operands, &[zero]), (&result.dims, &over), &place, &node.results);
-        self.node(&nothing);
+        let inputs = node.operands.clone();
+        Folds { folding, inputs, inits: vec![zero], over, place: Box::new(place), zero: Some(nothing) }
     }
 
     /// Folds the elements of `inputs` over dimensions of extents `over`, for each of `dims`. `place` says where the
@@ -1273,15 +1306,16 @@ impl Pass<'_, '_> {
         Reduction { folding, kept, dims: dims.to_vec(), input, inputs: node.results.len() }
     }
 
-    /// Folds `node`, a reduction whose result steps of parts ask for, in each of those parts' own steps, where all of
-    /// them ask for each element once at most and the fold is short enough not to be split: what a part makes of what
-    /// the fold comes to, it works out after the fold, so that the fold and what is made of it are one launch.
+    /// Folds `node`, a reduction or a product whose result steps of parts ask for, in each of those parts' own steps,
+    /// where all of them ask for each element once at most and the fold is short enough not to be split: what a part
+    /// makes of what the fold comes to, it works out after the fold, so that the fold and what is made of it are one
+    /// launch, as a router's product of a few rows is with what its scores are made of.
     ///
     /// Where the place it asks at moves with only the part's first counters, as a row's norm is asked for at each of
     /// its columns, those go round the fold, and each of their steps goes over the others after it: the threads of a
     /// warp share both, each column by one of them, as they would in a loop of their own.
     fn within(&mut self, node: &Node) -> bool {
-        let (Op::Reduce { dims, body }, [result]) = (&node.op, &node.results[..]) else {
+        let (Op::Reduce { .. } | Op::Dot(_), [result]) = (&node.op, &node.results[..]) else {
             return false;
         };
         let Some(asked) = self.asked.get(result).cloned() else {
@@ -1292,8 +1326,10 @@ impl Pass<'_, '_> {
         if self.needed.contains(result) || parts.len() != asked.len() {
             return false;
         }
-        let reduction = self.reduction(node, *body, dims);
-        let count = reduction.size(dims).iter().product::<u64>();
+        let Some(Folds { folding, inputs, inits, over, place, zero }) = self.folds(node) else {
+            return false;
+        };
+        let count = over.iter().product::<u64>();
         let threads = u64::from(self.fuser.processors) * THREADS;
         let mut within = Vec::with_capacity(asked.len());
         for (group, part, at) in asked {
@@ -1308,7 +1344,7 @@ impl Pass<'_, '_> {
             let alone = count.saturating_mul(steps).div_ceil(threads);
             let piece = alone.max(FOLD) * if shared { WARP } else { 1 };
             let Group { asks, results, updates, .. } = &self.groups[group];
-            let more = node.operands.iter().filter(|value| !asks.contains(value)).count();
+            let more = inputs.iter().chain(&inits).filter(|value| !asks.contains(value)).count();
             let few = asks.len() - 1 + more + results.len() <= MOST_BUFFERS;
             // A thread that goes over a row by itself reads and writes it a column at a time, apart from its
             // neighbours', and what is updated in place is read before any of it is stored, which turns after a fold
@@ -1324,22 +1360,21 @@ impl Pass<'_, '_> {
             return false;
         }
         self.asked.remove(result);
-        let over = reduction.size(&reduction.dims);
-        let (inputs, inits) = node.operands.split_at(1);
         for ((group, part, at), (rows, own, then), (_, shared)) in within {
             self.groups[group].asks.remove(result);
             if !then.is_empty() {
                 self.later((group, part), rows, over.len());
             }
-            let folded = self.folded(&reduction.folding, inits, (&own, &over), (&[][..], &Index::default()), shared);
+            let folded = self.folded(&folding, &inits, (&own, &over), (&[][..], &Index::default()), shared);
             let open = &mut self.groups[group].parts[part];
             open.dims = own;
             open.fold = folded.fold.map(|fold| OpenFold { then, ..fold });
             open.known.extend(folded.known);
-            open.known.insert((*result, at.clone()), Made::Same((reduction.folding.out[0], Vec::new())));
+            open.known.insert((*result, at.clone()), Made::Same((folding.out[0], Vec::new())));
             let turn: Vec<Index> = (rows..rows + over.len()).map(Index::dim).collect();
-            self.ask_all((group, part), (inputs, inits), &reduction.folding, reduction.place(&at, &turn));
+            self.ask_all((group, part), (&inputs, &inits), &folding, place(&at, &turn));
         }
+        zero.iter().for_each(|zero| self.node(zero));
         true
     }
 
