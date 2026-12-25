@@ -86,6 +86,11 @@ pub struct ChunkRecurrenceBwdSpec {
     /// reads it wider than the tokens (an epilogue's sum, the earlier shards' states a sequence split adds) and
     /// rounds it once; false, in the tokens' dtype. Every other launch reads the tokens alone.
     pub wide: bool,
+    /// Whether the output's launch weighs each token's own write (`F32 [Hv, Dk]` after the decays, `p_own`;
+    /// RWKV6's bonus `u`): its scores' diagonal `S[i, i] = sum_d Q[i, d] own[d] K[i, d]`, undecayed, the place a
+    /// readout before the update leaves empty, so `o_i = q_i^T S_{i-1} + (q_i^T diag(own) k_i) v_i`; none
+    /// elsewhere (its gradient is the caller's, elementwise a token).
+    pub own: bool,
     pub req: RecurrencePlanRequest,
 }
 
@@ -253,6 +258,14 @@ impl ChunkRecurrenceBwdSpec {
                         | RecurrenceKernelKind::ChunkBwdDqDh
                         | RecurrenceKernelKind::ChunkBwdWyKey
                 ))
+    }
+
+    /// Whether the launch takes the own write's weight `spec` asks of it (`own`): the output's alone, under a readout
+    /// before the update.
+    pub const fn own_taken(&self) -> bool {
+        !self.own
+            || (matches!(self.req.kind, RecurrenceKernelKind::ChunkOutput)
+                && matches!(self.readout, ChunkReadout::Before))
     }
 
     /// Whether the launch takes the table of memories `spec` asks of it (`slots`): the states' walk (its given
@@ -882,7 +895,7 @@ fn plan_chunk_bwd_dq_dh_internal(
     if !matches!(spec.req.kind, RecurrenceKernelKind::ChunkBwdDqDh) {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
-    if !spec.reads_taken() || !spec.gated_taken() || !spec.slots_taken() || !spec.readout_taken() {
+    if !spec.reads_taken() || !spec.gated_taken() || !spec.slots_taken() || !spec.readout_taken() || !spec.own_taken() {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
@@ -2021,7 +2034,7 @@ fn plan_chunk_bwd_wy_key_internal(
     if !matches!(spec.req.kind, RecurrenceKernelKind::ChunkBwdWyKey) {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
-    if !spec.reads_taken() || !spec.gated_taken() || !spec.slots_taken() || !spec.readout_taken() {
+    if !spec.reads_taken() || !spec.gated_taken() || !spec.slots_taken() || !spec.readout_taken() || !spec.own_taken() {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {

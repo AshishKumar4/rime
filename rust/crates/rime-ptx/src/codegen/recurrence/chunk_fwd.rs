@@ -40,7 +40,7 @@ use crate::codegen::recurrence::heads::{
     documents_within, emit_batch_rows, emit_chunk_count, emit_chunk_span, emit_chunk_starts,
     emit_document_first_row, emit_each_element, emit_first_document, emit_fork_entry, emit_heads, emit_entry_block,
     emit_entry_element, emit_last_document, emit_launch_chunk, emit_load_chunk, emit_one_document_throughout,
-    emit_row_address, emit_slot_block, emit_slot_element, head_state,
+    emit_row_address, emit_slot_block, emit_slot_element, head_keys, head_state,
     leading_operand, pointer, push_chunk_table,
     push_reads, scalar, slot_states, table_tag, token_operand, token_stride, token_vector, value_head_rows,
 };
@@ -233,6 +233,7 @@ fn check_chunk_request(
         || !spec.reads_taken()
         || !spec.gated_taken()
         || !spec.readout_taken()
+        || !spec.own_taken()
         || !spec.slots_taken()
         || req.accurate
     {
@@ -1749,10 +1750,14 @@ fn plan_chunk_fwd_o_internal(
         params.push(pointer("p_g"));
         arg_specs.push(g);
     }
+    if spec.own {
+        params.push(pointer("p_own"));
+        arg_specs.push(head_keys(hv, dk));
+    }
     push_chunk_table(spec, &mut params, &mut arg_specs);
     params.push(pointer("p_out"));
     let launch = ChunkLaunch {
-        shape: format!("_bv{bv}{}", if spec.wide { "_wide" } else { "" }),
+        shape: format!("_bv{bv}{}{}", if spec.wide { "_wide" } else { "" }, if spec.own { "_own" } else { "" }),
         params,
         arg_specs,
         ret_specs: vec![output],
@@ -1787,7 +1792,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx(
 /// chunk's entering state `F32 [B, Hv, NC, Dk, Dv]` (the state launch's) and, with a decay, each chunk's cumulative
 /// base-2 log decays; its result `O = (Q 2^g) H_c + (Q K^T 2^(g_i - g_j), causal) V_new`, `[B, T, Hv, Dv]` in the
 /// tokens' dtype: its query's exponent and its scores' mask the readout's (`ChunkReadout`), `g_{i-1}` and `j < i`
-/// before the update.
+/// before the update, where its own write's weight (`own`, `ChunkRecurrenceBwdSpec::own`) fills the diagonal.
 pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     spec: ChunkRecurrenceBwdSpec,
     facts: NvidiaTargetFacts,
@@ -1817,6 +1822,9 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     if decays {
         emit_load_global_ptr(&mut body, "%rd_g", "p_g");
     }
+    if spec.own {
+        emit_load_global_ptr(&mut body, "%rd_own", "p_own");
+    }
     emit_batch_rows(&mut body, hv);
     body.push("ld.param.u32 %r_T, [p_seq];".into());
     emit_chunk_count(&mut body, spec, c);
@@ -1841,6 +1849,10 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     columns.push(("%rd_out", "%r_h", dv * out_bytes));
     if decays {
         columns.push(("%rd_g", "%r_h", if by_key { dk * 4 } else { 4 }));
+    }
+    if spec.own {
+        // A value head's row of the own write's weights, `[Hv, Dk]` (no token's: the same at every one).
+        columns.push(("%rd_own", "%r_h", dk * 4));
     }
     emit_heads(&mut body, spec, &columns);
     emit_launch_chunk(&mut body, spec, c, "%rd_row");
@@ -2017,6 +2029,36 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
             }
         }
     }
+    // 2b. Each token's own write weighed (`ChunkRecurrenceBwdSpec::own`, RWKV6's bonus): the diagonal a readout
+    //     before the update leaves empty, `S[i, i] = sum_d Q[i, d] own[d] K[i, d]` undecayed, in the tokens'
+    //     dtype as every score, once every warp has written its scores (a tail's rows zero, as its queries).
+    if spec.own {
+        body.push("bar.sync 0;".into());
+        body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
+        body.push("@!%p_in bra L_OWN_DONE;".into());
+        body.push("mov.f32 %f_sum, 0f00000000;".into());
+        body.push("mov.u32 %r_d, 0;".into());
+        body.push("L_OWN_D:".into());
+        body.push("shl.b32 %r_dcb, %r_d, 1;".into());
+        for (base, value) in [("%r_q_addr", "%f_qv"), ("%r_k_addr", "%f_kv")] {
+            emit_tile_addr(&mut body, core_matrix, base, "%r_tid", "%r_dcb", dk_pad * 2);
+            body.push("ld.shared.b16 %h0, [%r_saddr];".into());
+            emit_unpack_16_to_f32(&mut body, value, dtype);
+        }
+        body.push("mul.wide.u32 %rd_off, %r_d, 4;".into());
+        body.push("add.u64 %rd_ptr, %rd_own, %rd_off;".into());
+        body.push("ld.global.f32 %f_own, [%rd_ptr];".into());
+        body.push("mul.f32 %f_tmp, %f_qv, %f_own;".into());
+        body.push("fma.rn.f32 %f_sum, %f_tmp, %f_kv, %f_sum;".into());
+        body.push("add.u32 %r_d, %r_d, 1;".into());
+        body.push(format!("setp.ge.u32 %p_ddone, %r_d, {dk};"));
+        body.push("@!%p_ddone bra L_OWN_D;".into());
+        emit_pack_f32_to_16(&mut body, "%f_sum", dtype);
+        body.push("shl.b32 %r_lcb, %r_tid, 1;".into());
+        emit_tile_addr(&mut body, core_matrix, "%r_s_addr", "%r_tid", "%r_lcb", c * 2);
+        body.push("st.shared.b16 [%r_saddr], %h0;".into());
+        body.push("L_OWN_DONE:".into());
+    }
     // 3. The queries in place to `Q[i] 2^g[i(, d)]` (the readout's exponent), which meet the entering state, once
     //    every warp has read them for the scores: a packed chunk's past its first document zero, the entering
     //    state its first document's.
@@ -2087,9 +2129,9 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     ];
     let u64s = [
         "%rd_q", "%rd_k", "%rd_vn", "%rd_hc", "%rd_out", "%rd_g", "%rd_smem", "%rd_row", "%rd_tmp", "%rd_off",
-        "%rd_ptr", "%rd_src", "%rd_dst", "%rd_vn_v", "%rd_out_v",
+        "%rd_ptr", "%rd_src", "%rd_dst", "%rd_vn_v", "%rd_out_v", "%rd_own",
     ];
-    let f32s = ["%f_tmp", "%f_old", "%f_sum", "%f_qv", "%f_kv", "%f_gi", "%f_gj", "%f_dg"];
+    let f32s = ["%f_tmp", "%f_old", "%f_sum", "%f_qv", "%f_kv", "%f_gi", "%f_gj", "%f_dg", "%f_own"];
     let reg_decls = chunk_registers(&preds, &u32s, &u64s, &f32s);
     finalize_planned_recurrence_kernel(
         Emitter::ChunkForwardOutput,
@@ -2983,6 +3025,7 @@ mod tests {
             gated: false,
             readout: ChunkReadout::After,
             wide: false,
+            own: false,
             req: RecurrencePlanRequest {
                 kind: RecurrenceKernelKind::ChunkIntra,
                 dtype: MmaDType::Bf16,
@@ -3799,8 +3842,9 @@ mod tests {
     /// A chunk's output launch on every family against float64 over the state launch's own entering states and
     /// `V_new` (the WY and state launches chained before it): two heads over 100 tokens, queries and keys of 32, values
     /// of 48, each chunk's cumulative decays a head's, a key dimension's or none, read after each token's update,
-    /// before it (`ChunkReadout::Before`: the scores before the diagonal, each query decayed to its token's before)
-    /// and apart from each group of two tokens' writes; within the bf16 rounding its tensor cores read (the entering
+    /// before it (`ChunkReadout::Before`: the scores before the diagonal, each query decayed to its token's before;
+    /// with each token's own write weighed in the diagonal, `ChunkRecurrenceBwdSpec::own`, RWKV6's bonus) and apart
+    /// from each group of two tokens' writes; within the bf16 rounding its tensor cores read (the entering
     /// state, the decayed queries, the scores). Each over its tokens in turn, then packed documents starting within
     /// its chunks (`DOCUMENTS`): a query reading its document's writes alone and the entering state only in its
     /// chunk's first document.
@@ -3821,6 +3865,9 @@ mod tests {
         let laid_k = bf16_bytes(&tokens(&keys, KEY_HEADS, t, dk));
         let v: Vec<f32> = (0..heads * t * dv).map(|_| bf16(draw() * 2.0 - 1.0) as f32).collect();
         let beta: Vec<f32> = (0..heads * t).map(|_| (0.1 + 0.8 * draw()) as f32).collect();
+        // Each value head's weight of its own write (`ChunkRecurrenceBwdSpec::own`, RWKV6's bonus), `[Hv, Dk]`.
+        let own: Vec<f32> = (0..HEADS * dk).map(|_| (0.5 + draw()) as f32).collect();
+        let laid_own = f32_bytes(&own);
         for (decay, per_token) in [(DecayKind::None, 0), (DecayKind::PerHead, 1), (DecayKind::PerKeyDim, dk)] {
             let mut g = vec![0.0f32; heads * t * per_token];
             for h in 0..heads {
@@ -3930,20 +3977,27 @@ mod tests {
                         }
                     }
                     for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm103a] {
-                        // The output in the tokens' dtype, or in fp32 (`wide`), the same accumulators unrounded.
-                        let run = |wide: bool| {
+                        // The output in the tokens' dtype, or in fp32 (`wide`), the same accumulators unrounded; each
+                        // token's own write weighed where `owned`.
+                        let run = |wide: bool, owned: bool| {
                             let mut output = spec(RecurrenceKernelKind::ChunkOutput);
                             output.target_sm = sm;
                             output.readout = readout;
                             output.wide = wide;
-                            let kernel = emit_recurrence_chunk_fwd_o_ptx(output)
-                                .unwrap_or_else(|e| panic!("{sm:?} {decay:?} {readout:?} wide {wide}: {e:?}"));
+                            output.own = owned;
+                            let kernel = emit_recurrence_chunk_fwd_o_ptx(output).unwrap_or_else(|e| {
+                                panic!("{sm:?} {decay:?} {readout:?} wide {wide} own {owned}: {e:?}")
+                            });
                             let GridDimRule::Fixed(blocks) = kernel.formal_abi.grid_rules[2] else {
                                 panic!("a head's value blocks")
                             };
                             let mut buffers = vec![laid_q.clone(), laid_k.clone(), vn_bytes.clone(), hc_bytes.clone()];
                             buffers.extend(gates.clone());
                             let mut names = named(&["p_q", "p_k", "p_v_new", "p_h_chunks"]);
+                            if owned {
+                                names.push("p_own");
+                                buffers.push(laid_own.clone());
+                            }
                             tabled(&mut names, &mut buffers);
                             buffers.push(vec![0u8; heads * t * dv * if wide { 4 } else { 2 }]);
                             names.push("p_out");
@@ -3951,7 +4005,7 @@ mod tests {
                             let out = &ran[ran.len() - 1];
                             head_rows(&if wide { read_f32s(out) } else { read_bf16s(out) }, HEADS, t, dv)
                         };
-                        let out = run(false);
+                        let out = run(false, false);
                         for (index, (&got, &want)) in out.iter().zip(want.iter()).enumerate() {
                             assert!(
                                 (f64::from(got) - want).abs() <= 2e-2 * want.abs().max(1.0),
@@ -3960,9 +4014,29 @@ mod tests {
                         }
                         // Its fp32 output, whose rounding to bf16 is the narrow one's every element.
                         if matches!(readout, ChunkReadout::After) {
-                            let wide = run(true);
+                            let wide = run(true, false);
                             for (index, (&got, &narrow)) in wide.iter().zip(out.iter()).enumerate() {
                                 assert_eq!(bf16(f64::from(got)) as f32, narrow, "{sm:?} {decay:?} wide O[{index}]");
+                            }
+                        }
+                        // Before the update, each token's own write weighed in the diagonal it leaves empty,
+                        // `(q_i^T diag(own) k_i) v_i`, undecayed, the score rounded to bf16 as every other.
+                        if matches!(readout, ChunkReadout::Before) {
+                            let owned = run(false, true);
+                            for (index, &got) in owned.iter().enumerate() {
+                                let (h, i) = (index / dv / t, index / dv % t);
+                                let diagonal = bf16((0..dk)
+                                    .map(|d| {
+                                        f64::from(q[(h * t + i) * dk + d])
+                                            * f64::from(own[h % HEADS * dk + d])
+                                            * f64::from(k[(h * t + i) * dk + d])
+                                    })
+                                    .sum());
+                                let expected = want[index] + diagonal * f64::from(vn[index]);
+                                assert!(
+                                    (f64::from(got) - expected).abs() <= 2e-2 * expected.abs().max(1.0),
+                                    "{sm:?} {decay:?} packed {packed} own O[{index}] = {got}, float64 {expected}"
+                                );
                             }
                         }
                     }

@@ -4790,6 +4790,7 @@ mod tests {
                     gated: false,
                     readout: ChunkReadout::After,
                     wide: false,
+                    own: false,
                     req: dqdh_req,
                 })
                 .unwrap();
@@ -4865,6 +4866,7 @@ mod tests {
                     gated: false,
                     readout: ChunkReadout::After,
                     wide: false,
+                    own: false,
                     req: RecurrencePlanRequest {
                         kind: RecurrenceKernelKind::ChunkBwdWyKey,
                         has_state_out: false,
@@ -5052,6 +5054,7 @@ mod tests {
                     gated: false,
                     readout: ChunkReadout::After,
                     wide: false,
+                    own: false,
                     req: bwd_req,
                 })
                 .unwrap();
@@ -5089,6 +5092,7 @@ mod tests {
                     gated: false,
                     readout: ChunkReadout::After,
                     wide: false,
+                    own: false,
                     req: RecurrencePlanRequest { kind: RecurrenceKernelKind::ChunkBwdWyKey, ..bwd_req },
                 })
                 .unwrap();
@@ -5212,6 +5216,7 @@ mod tests {
                 gated: false,
                 readout: ChunkReadout::After,
                 wide: false,
+                own: false,
                 req: bwd_ph_req,
             })
             .unwrap();
@@ -5297,6 +5302,7 @@ mod tests {
                     gated: false,
                     readout: ChunkReadout::After,
                     wide: false,
+                    own: false,
                     req: RecurrencePlanRequest {
                         kind: RecurrenceKernelKind::ChunkBwdDqDh,
                         decay: DecayKind::None,
@@ -5397,6 +5403,7 @@ mod tests {
                 gated: false,
                 readout: ChunkReadout::After,
                 wide: false,
+                own: false,
                 req: RecurrencePlanRequest {
                     kind: RecurrenceKernelKind::ChunkBwdDqDh,
                     decay: DecayKind::PerKeyDim,
@@ -5532,6 +5539,7 @@ mod tests {
                     gated: false,
                     readout: ChunkReadout::After,
                     wide: false,
+                    own: false,
                     req: RecurrencePlanRequest {
                         kind: RecurrenceKernelKind::ChunkBwdWyKey,
                         dtype: MmaDType::Bf16,
@@ -5728,6 +5736,7 @@ mod tests {
                     gated: false,
                     readout: ChunkReadout::After,
                     wide: false,
+                    own: false,
                     req: RecurrencePlanRequest { kind, has_state_out: kind == RecurrenceKernelKind::ChunkBwdDqDh, ..req },
                 };
                 let first = emit_recurrence_chunk_bwd_dq_dh_ptx(spec(RecurrenceKernelKind::ChunkBwdDqDh)).unwrap();
@@ -6168,6 +6177,7 @@ mod tests {
                 gated: false,
                 readout: ChunkReadout::After,
                 wide: false,
+                own: false,
                 req: RecurrencePlanRequest {
                     kind,
                     seq_len: 128,

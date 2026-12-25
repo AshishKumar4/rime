@@ -476,6 +476,18 @@ pub(super) fn decay_operand(decay: DecayKind, heads: u32, key_dim: u32) -> Optio
     }
 }
 
+/// A value head's weight of each key dimension, `F32 [Hv, Dk]` (the output's own write's,
+/// `ChunkRecurrenceBwdSpec::own`).
+pub(super) fn head_keys(heads: u32, key_dim: u32) -> FormalBufferSpec {
+    let fixed = |extent: u32| DimConstraint::Fixed(extent.into());
+    FormalBufferSpec {
+        dtype_mask: dtype_bit(BufferDType::F32),
+        rank: Some(2),
+        dims: [fixed(heads), fixed(key_dim), DimConstraint::AnyPos, DimConstraint::AnyPos, DimConstraint::AnyPos],
+        same_dtype_as_arg: None,
+    }
+}
+
 /// A value head's state, `F32 [B, Hv, Dk, Dv]`.
 pub(super) fn head_state(heads: u32, key_dim: u32, value_dim: u32) -> FormalBufferSpec {
     let fixed = |extent: u32| DimConstraint::Fixed(extent.into());
