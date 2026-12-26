@@ -2368,16 +2368,14 @@ mod tests {
         }
     }
 
-    /// TMA reads Hopper's staged tile of `dQ` (`bwd::reduces_dq`) until the thread that sent it waits for the reads, which
-    /// the CTA hears of as it meets before it stages the next tile; and the CTA ends only once they are done.
+    /// TMA reads Hopper's tile of `dQ` (`bwd::reduces_dq`) out of the stage the step has done with until thread 0, which
+    /// sent it, waits for the reads, before the ring loads the stage again or the CTA ends.
     #[test]
-    fn a_tile_of_dq_is_read_before_it_is_staged_again_or_the_cta_ends() {
+    fn a_tile_of_dq_is_read_before_its_stage_is_loaded_again_or_the_cta_ends() {
         const IS_READ: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::BulkWait { read: true, .. });
         let (_, generated) = backward_of(TargetSm::Sm90a);
         assert_eq!(audit(&generated, TargetSm::Sm90a, |_| {}).map(|_| ()), Ok(()));
-        let restaged = audit(&generated, TargetSm::Sm90a, |s| drop_first(s, IS_READ)).expect_err("staged over a read");
-        assert!(restaged.contains("a read"), "{restaged}");
-        let ended = audit(&generated, TargetSm::Sm90a, |s| drop_last(s, IS_READ)).expect_err("ended during a read");
+        let ended = audit(&generated, TargetSm::Sm90a, |s| drop_first(s, IS_READ)).expect_err("ended during a read");
         assert!(ended.contains("bulk copies"), "{ended}");
     }
 
