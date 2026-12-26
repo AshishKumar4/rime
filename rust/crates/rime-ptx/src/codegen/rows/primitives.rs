@@ -226,7 +226,7 @@ pub fn emit_v4_global_store_from_f32(
     }
 }
 
-/// 64-bit coalesced global load of `4` BF16/FP16 elements into `4` f32 registers.
+/// 64-bit coalesced global load into `2` (F32) or `4` (BF16/FP16) f32 registers.
 /// Caller must ensure `ptr_u64` is 8-byte aligned.
 pub fn emit_v2_global_load_to_f32(
     body: &mut Vec<String>,
@@ -234,12 +234,18 @@ pub fn emit_v2_global_load_to_f32(
     ptr_u64: &str,
     io_dtype: ReductionIoDType,
 ) {
-    debug_assert!(!matches!(io_dtype, ReductionIoDType::F32));
-    body.push(format!("ld.global.v2.b32 {{%b_vp0, %b_vp1}}, [{ptr_u64}];"));
-    emit_unpack_b32s_to_f32s(body, &["%b_vp0", "%b_vp1"], dsts, io_dtype);
+    match io_dtype {
+        ReductionIoDType::F32 => {
+            body.push(format!("ld.global.v2.f32 {{{}, {}}}, [{ptr_u64}];", dsts[0], dsts[1]));
+        }
+        ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
+            body.push(format!("ld.global.v2.b32 {{%b_vp0, %b_vp1}}, [{ptr_u64}];"));
+            emit_unpack_b32s_to_f32s(body, &["%b_vp0", "%b_vp1"], dsts, io_dtype);
+        }
+    }
 }
 
-/// 64-bit coalesced global store of `4` BF16/FP16 elements from `4` f32 registers.
+/// 64-bit coalesced global store from `2` (F32) or `4` (BF16/FP16) f32 registers.
 /// Caller must ensure `ptr_u64` is 8-byte aligned.
 pub fn emit_v2_global_store_from_f32(
     body: &mut Vec<String>,
@@ -247,9 +253,41 @@ pub fn emit_v2_global_store_from_f32(
     srcs: &[&str],
     io_dtype: ReductionIoDType,
 ) {
+    match io_dtype {
+        ReductionIoDType::F32 => {
+            body.push(format!("st.global.v2.f32 [{ptr_u64}], {{{}, {}}};", srcs[0], srcs[1]));
+        }
+        ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
+            emit_pack_f32s_to_b32s(body, &["%b_vp0", "%b_vp1"], srcs, io_dtype);
+            body.push(format!("st.global.v2.b32 [{ptr_u64}], {{%b_vp0, %b_vp1}};"));
+        }
+    }
+}
+
+/// 32-bit coalesced global load of `2` BF16/FP16 elements into `2` f32 registers.
+/// Caller must ensure `ptr_u64` is 4-byte aligned.
+pub fn emit_b32_global_load_to_f32(
+    body: &mut Vec<String>,
+    dsts: &[&str],
+    ptr_u64: &str,
+    io_dtype: ReductionIoDType,
+) {
     debug_assert!(!matches!(io_dtype, ReductionIoDType::F32));
-    emit_pack_f32s_to_b32s(body, &["%b_vp0", "%b_vp1"], srcs, io_dtype);
-    body.push(format!("st.global.v2.b32 [{ptr_u64}], {{%b_vp0, %b_vp1}};"));
+    body.push(format!("ld.global.b32 %b_vp0, [{ptr_u64}];"));
+    emit_unpack_b32s_to_f32s(body, &["%b_vp0"], dsts, io_dtype);
+}
+
+/// 32-bit coalesced global store of `2` BF16/FP16 elements from `2` f32 registers.
+/// Caller must ensure `ptr_u64` is 4-byte aligned.
+pub fn emit_b32_global_store_from_f32(
+    body: &mut Vec<String>,
+    ptr_u64: &str,
+    srcs: &[&str],
+    io_dtype: ReductionIoDType,
+) {
+    debug_assert!(!matches!(io_dtype, ReductionIoDType::F32));
+    emit_pack_f32s_to_b32s(body, &["%b_vp0"], srcs, io_dtype);
+    body.push(format!("st.global.b32 [{ptr_u64}], %b_vp0;"));
 }
 
 /// Registers of the results a store loop writes together.
