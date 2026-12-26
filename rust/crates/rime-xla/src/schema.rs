@@ -295,6 +295,7 @@ const ROW_NORM_BWD_ATTRS: &[AttrSpec] = &[
     opt_u32("weight_period", 1),
     opt_u32("inject_group_size", 1),
     opt_bool("has_stream_cotangent", false),
+    opt_bool("stat_is_inv", false),
     opt_str_none("epilogue_hook", &[]),
     opt_str_none("hook", &[]),
     opt_f64("eps", 1e-6),

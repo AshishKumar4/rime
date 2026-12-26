@@ -1289,6 +1289,7 @@ fn codegen_plan_row_launch<'py>(
     gate_dtype=None,
     branch_dtype=None,
     has_total=false,
+    stat_is_inv=false,
     epilogue_hook=None,
     hook=None,
 ))]
@@ -1321,6 +1322,7 @@ fn codegen_emit_row_norm_ptx<'py>(
     gate_dtype: Option<&str>,
     branch_dtype: Option<&str>,
     has_total: bool,
+    stat_is_inv: bool,
     epilogue_hook: Option<&str>,
     hook: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -1393,6 +1395,7 @@ fn codegen_emit_row_norm_ptx<'py>(
         gate_dtype: gate_dtype.map(parse_io_dtype).transpose()?,
         branch_dtype: branch_dtype.map(parse_io_dtype).transpose()?,
         has_total,
+        stat_is_inv,
         epilogue_hook: if backward { ep_prog.as_ref() } else { ep_prog.as_ref().or(cot_prog.as_ref()) },
         cotangent_hook: if backward { cot_prog.as_ref() } else { None },
     };
