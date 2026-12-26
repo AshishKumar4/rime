@@ -21,7 +21,7 @@ use crate::Error;
 use crate::ahead;
 use crate::composed::for_kernels;
 use crate::eval::literal;
-use crate::exchange::Exchange;
+use crate::exchange::{Exchange, Kind};
 use crate::fingerprint::fingerprint;
 pub use crate::frames::Constant;
 use crate::frames::{Doing, Frame, Turns, Work, frames};
@@ -41,10 +41,36 @@ pub struct Target {
     pub device: Option<DeviceTarget>,
     /// Devices that programs can run on.
     pub devices: Vec<i64>,
+    /// Directed physical device pairs that can address one another.
+    /// Absent links use the transport's registered buffers.
+    pub peers: BTreeSet<(i64, i64)>,
     /// Bytes of memory that a program can have on each, with its arguments and results. `None` where nobody has to care.
     pub memory: Option<u64>,
     /// What its compiles found of Rime's kernels, which the next compile for it takes again; not what it is.
     pub kernels: Kernels,
+}
+
+impl Target {
+    /// All ranks of a group must be able to write each other's devices.
+    /// Singleton groups only move their own data.
+    fn direct(&self, devices: &[i64], what: &Exchange) -> bool {
+        matches!(what.kind, Kind::AllGather { .. } | Kind::AllToAll { .. })
+            && what.groups.iter().all(|group| group.iter().all(|&src| group.iter().all(|&dst| {
+                src == dst || devices.get(src as usize).zip(devices.get(dst as usize))
+                    .is_some_and(|(&a, &b)| self.peers.contains(&(a, b)))
+            })))
+    }
+
+    /// Loading the same code onto a different topology can change which
+    /// tensors need registered storage. Replan when a used route changes.
+    pub(crate) fn same_routes(&self, steps: &[Step], devices: &[i64]) -> bool {
+        steps.iter().all(|step| match &step.action {
+            Action::Peer(what, _) => self.direct(devices, what),
+            Action::Exchange(what, _) => !self.direct(devices, what),
+            Action::Loop { steps, .. } => self.same_routes(steps, devices),
+            _ => true,
+        })
+    }
 }
 
 /// A program ready to run.
@@ -130,6 +156,9 @@ pub enum Action {
     /// the one it writes. Beside it, the shape of each tensor it reads as the program has it: a tensor may be in the
     /// memory of another, of which it has the bytes and not the type or the dimensions.
     Exchange(Exchange, Vec<Shape>),
+    /// A gather or transpose directly from the current binding into a
+    /// disjoint slice of each peer's receiving workspace.
+    Peer(Exchange, Vec<Shape>),
     /// Steps taken in order, again and again. It reads and writes what they do, but for tensors of its `own`, which hold
     /// nothing from one turn to the next.
     Loop { until: Until, own: Vec<usize>, steps: Vec<Step> },
@@ -207,6 +236,8 @@ fn each_way(
     take: &mut dyn FnMut(Compiled) -> Option<Compiled>,
 ) -> Result<Option<Compiled>, Error> {
     let fingerprint = to_hex(&fingerprint(program, options, target));
+    let ordered = (!options.devices.is_empty()).then(|| Target { devices: options.devices.clone(), ..target.clone() });
+    let target = ordered.as_ref().unwrap_or(target);
     for hoist in [true, false] {
         let local = partition(program, options, target.device.as_ref(), hoist)?;
         let hoists = local.hoists;
@@ -298,6 +329,7 @@ pub(crate) fn finish(
 struct Placer<'p> {
     program: &'p Program,
     device: Option<&'p DeviceTarget>,
+    target: &'p Target,
     views: Views,
     tensors: Vec<Tensor>,
     memory: Vec<Memory>,
@@ -373,9 +405,6 @@ impl Placer<'_> {
         let shape = self.program.values[value].clone();
         let tensor = self.add(&shape, None, Memory::Elsewhere, self.tensors[of].space);
         self.tensors[tensor].within = Some((of, from));
-        if self.is_given(of) {
-            self.given.insert(tensor);
-        }
         tensor
     }
 
@@ -383,9 +412,9 @@ impl Placer<'_> {
         values.iter().map(|value| self.tensor(*value)).collect()
     }
 
-    /// Whether the caller gives `tensor`, each time another. No exchange can use one: NCCL is told where tensors are once.
+    /// Whether the caller gives this storage, including the base of a view.
     fn is_given(&self, tensor: usize) -> bool {
-        self.given.contains(&tensor)
+        self.given.contains(&Tensor::root(&self.tensors, tensor))
     }
 
     /// Has `value` computed in `tensor`, where `old` is until then, if that is right: `frame` computes it, and by then
@@ -631,16 +660,22 @@ impl Placer<'_> {
             Doing::Sort(sort) => Action::Launch(self.kernel(Plain::Sort(*sort))?),
             Doing::Exchange(what) | Doing::Agreed { what, .. } => {
                 let shapes = reads.iter().map(|value| self.program.values[*value].clone()).collect();
-                // It takes no tensor twice, and none that the caller gives.
-                for nth in 0..from.len() {
-                    if self.is_given(from[nth]) || from[..nth].contains(&from[nth]) {
-                        let shape = self.tensors[from[nth]].shape.clone();
-                        let own = self.workspace(&shape);
-                        steps.push(Step { action: Action::Copy, reads: vec![from[nth]], writes: vec![own] });
-                        from[nth] = own;
+                if self.target.direct(&self.target.devices, &what) {
+                    Action::Peer(what, shapes)
+                } else {
+                    if what.kind != Kind::RaggedAllToAll {
+                        // NCCL captures addresses, including those of views.
+                        for nth in 0..from.len() {
+                            if self.is_given(from[nth]) || from[..nth].contains(&from[nth]) {
+                                let shape = self.tensors[from[nth]].shape.clone();
+                                let own = self.workspace(&shape);
+                                steps.push(Step { action: Action::Copy, reads: vec![from[nth]], writes: vec![own] });
+                                from[nth] = own;
+                            }
+                        }
                     }
+                    Action::Exchange(what, shapes)
                 }
-                Action::Exchange(what, shapes)
             }
             Doing::Loop { turns, body } => {
                 return self.turns(turns, body, &to, steps);
@@ -895,6 +930,7 @@ fn place(
     let mut placer = Placer {
         program: &program,
         device: target.device.as_ref(),
+        target,
         views,
         tensors: Vec::new(),
         memory: Vec::new(),

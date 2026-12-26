@@ -1394,4 +1394,37 @@ theorem accepted_views (p : Program) (plan : Plan) (hf : Fits p) :
   simp only [Share] at overlap ⊢
   omega
 
+/-- One direct gather or all-to-all into a checked workspace view.
+Sender `i` writes the whole interval starting at `i * width` on every
+receiver. Every destination byte is in that receiver's arena and belongs
+to exactly one sender. The receiving node includes both rendezvous, so
+all its stores are over before a subsequent local reader may start. -/
+theorem accepted_distribution (p : Program) (plan : Plan) (hf : Fits p) :
+    check.check p plan ⦃ r => r = .Ok () →
+      ∀ t s, Respects t (Waits plan) s → ∀ i j, i < j →
+      ∀ x ∈ touches p i, ∀ y ∈ touches p j,
+      writesAll x = true → reads y = true → x.tensor = y.tensor →
+      ∀ n l base off ranks width : ℕ, Held p x.tensor.val n l →
+      off + ranks * width ≤ n → 0 < width →
+      s i + t.done i ≤ s j ∧
+      ∀ k, k < ranks * width →
+        base + offset plan x.tensor.val + off + k < base + plan.bytes.val ∧
+        ∃! sender : ℕ, sender < ranks ∧ sender * width ≤ k ∧ k < sender * width + width ⦄ := by
+  refine WP.spec_mono (check_spec p plan hf) ?_
+  intro r hr hok t s hs i j before x hx y hy hw _ eq n l base off ranks width held inside pos
+  have valid := hr.mp hok
+  have need : Needs p i j :=
+    ⟨before, touches_lt hy, x, hx, y, hy, .inl (writes_of_all hw), .inl (by rw [eq])⟩
+  refine ⟨(((valid.order i j).mp (.single need)).over hs), ?_⟩
+  intro k hk
+  constructor
+  · have := (valid.placed _ _ _ held).2
+    omega
+  · have decomp := Nat.div_add_mod' k width
+    have rest := Nat.mod_lt k pos
+    refine ⟨k / width, ⟨(Nat.div_lt_iff_lt_mul pos).mpr hk, by omega, by omega⟩, ?_⟩
+    rintro a ⟨_, lo, hi⟩
+    symm
+    exact Nat.div_eq_of_lt_le lo (by rw [Nat.succ_mul]; exact hi)
+
 end Rime.Graph

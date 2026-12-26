@@ -54,7 +54,7 @@ pub(super) fn device(steps: &[Step], tensors: &[Tensor], memory: &[Memory], rank
         for step in steps {
             match &step.action {
                 Action::Loop { steps, .. } => groups(steps, roles),
-                Action::Exchange(what, _) => {
+                Action::Exchange(what, _) | Action::Peer(what, _) => {
                     for group in &what.groups {
                         let from = what.givers(group);
                         for (nth, &rank) in group.iter().enumerate() {
@@ -198,6 +198,18 @@ impl Recording<'_> {
     fn exchange(&mut self, frame: &mut Frame, step: &Step, what: &Exchange) {
         let group = what.group(self.rank);
         let joined = group.len() > 1;
+        if matches!(step.action, Action::Peer(..)) {
+            for (&from, &to) in step.reads.iter().zip(&step.writes) {
+                if self.bytes(from) == 0 { continue; }
+                if joined {
+                    let network = self.network();
+                    self.push(frame, placement::distribution(from, to, network));
+                } else {
+                    self.copy(frame, from, to);
+                }
+            }
+            return;
+        }
         if what.kind == Kind::RaggedAllToAll {
             let [rows, output, start, size, land, _] = step.reads[..] else { unreachable!() };
             let result = step.writes[0];
@@ -276,7 +288,7 @@ impl Recording<'_> {
         for step in steps {
             match &step.action {
                 Action::Launch(kernel) => self.launch(frame, step, kernel)?,
-                Action::Exchange(what, _) => self.exchange(frame, step, what),
+                Action::Exchange(what, _) | Action::Peer(what, _) => self.exchange(frame, step, what),
                 Action::Copy => {
                     for (&a, &b) in step.reads.iter().zip(&step.writes) { self.copy(frame, a, b); }
                 }

@@ -142,7 +142,7 @@ impl Gpu {
     }
 
     pub fn stream(&self) -> Result<Stream, RuntimeError> {
-        Ok(Stream::new(self.context.new_stream()?, &self.retirement))
+        Ok(Stream::new(self.context.new_stream()?, &self.retirement, &self.transfers))
     }
 
     /// Another runtime's stream, used in place: work put on it here runs in order with that
@@ -161,7 +161,7 @@ impl Gpu {
     ) -> Stream {
         // SAFETY: the caller's promise covers this function's.
         let raw = unsafe { cuda_core::Stream::borrow_with_owner(stream, &self.context, owner) };
-        Stream::new(raw, &self.retirement)
+        Stream::new(raw, &self.retirement, &self.transfers)
     }
 
     /// Joins the communicator `id` once every one of `ranks` has. `ranks` are its ranks in its own order, by
@@ -317,12 +317,19 @@ impl Gpu {
     /// Take a pinned DMA buffer. It returns to the pool when the last
     /// submission using it completes, even for a cross-context handoff.
     pub fn transfer_staging(&self, bytes: usize) -> Result<Staging, RuntimeError> {
-        // Growing requests with one live transfer hold less than twice
-        // the largest size class across all smaller classes together.
-        let capacity = bytes.checked_next_power_of_two().ok_or(RuntimeError::Shape {
-            dtype: BufferDType::U8, dims: vec![bytes as u64],
-        })?;
-        Staging::new(&self.context, capacity, Arc::downgrade(&self.transfers))
+        self.transfers.take(&self.context, bytes)
+    }
+
+    /// Whether this GPU can write the other GPU's mapped allocations.
+    pub fn can_write(&self, other: &Gpu) -> Result<bool, RuntimeError> {
+        Self::access(self.context.cu_device(), other.context.cu_device())
+    }
+
+    fn access(writer: sys::CUdevice, owner: sys::CUdevice) -> Result<bool, RuntimeError> {
+        let mut can = 0;
+        // SAFETY: both device IDs came from CUDA, which writes one integer.
+        unsafe { sys::cuDeviceCanAccessPeer(&mut can, writer, owner) }.result()?;
+        Ok(can != 0)
     }
 
     /// Enable a directional peer mapping once per device pair. The device
@@ -333,14 +340,12 @@ impl Gpu {
         if let Some(&enabled) = peers.get(&peer) {
             return Ok(enabled);
         }
-        let mut can = 0;
-        // SAFETY: both device IDs came from CUDA, which writes one integer.
-        unsafe { sys::cuDeviceCanAccessPeer(&mut can, peer, self.context.cu_device()) }.result()?;
-        if can != 0 {
+        let can = Self::access(peer, self.context.cu_device())?;
+        if can {
             self.map_pool(peer)?;
         }
-        peers.insert(peer, can != 0);
-        Ok(can != 0)
+        peers.insert(peer, can);
+        Ok(can)
     }
 
     /// Duplicate on this device without a host wait. Issue the peer copy
@@ -606,8 +611,19 @@ pub struct PoolHeld {
 }
 
 #[derive(Default, Debug)]
-struct Transfers {
+pub(crate) struct Transfers {
     free: Mutex<BTreeMap<usize, Vec<PinnedMemory>>>,
+}
+
+impl Transfers {
+    pub(crate) fn take(self: &Arc<Self>, context: &Arc<Context>, bytes: usize) -> Result<Staging, RuntimeError> {
+        // Growing requests with one live transfer hold less than twice
+        // the largest size class across all smaller classes together.
+        let capacity = bytes.checked_next_power_of_two().ok_or(RuntimeError::Shape {
+            dtype: BufferDType::U8, dims: vec![bytes as u64],
+        })?;
+        Staging::new(context, capacity, Arc::downgrade(self))
+    }
 }
 
 /// The host's memory, pinned and mapped into a device's addresses at `address`: see [`Gpu::pinned`].

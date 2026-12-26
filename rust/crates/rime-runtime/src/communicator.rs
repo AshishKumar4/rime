@@ -9,22 +9,26 @@ use crate::nccl::{self, Handle, Nccl, Part, Peers};
 use crate::retire::{Retired, Retirement};
 use crate::{CommunicatorId, RuntimeError};
 
-/// Ranks that can run collectives together, and this process's place among them: a communicator of NCCL's.
+/// Ranks that can exchange tensors, and this process's place among them.
+/// A group used only for peer stores needs no NCCL resources.
 ///
 /// Clones are one communicator. It is destroyed when the last is gone, and every graph that uses it.
 #[derive(Clone)]
 pub struct Communicator(Arc<Joined>);
 
 struct Joined {
+    group: Group,
+    own: usize,
+    network: Arc<Network>,
+    transport: Option<Transport>,
+}
+
+struct Transport {
     nccl: &'static Nccl,
     /// NCCL takes one call at a time. There is none once it was aborted.
     handle: Mutex<Option<Handle>>,
     /// The first call that failed, with NCCL's code for it. After one a communicator can only be aborted.
     failed: OnceLock<(&'static str, i32)>,
-    group: Group,
-    /// The place of this rank in `group`.
-    own: usize,
-    network: Arc<Network>,
     context: Arc<Context>,
     end: End,
 }
@@ -82,6 +86,14 @@ impl Drop for Destroying {
 }
 
 impl Communicator {
+    /// A group for direct device writes only. Ordered ranks identify it
+    /// consistently across participants without joining a transport.
+    pub fn direct(gpu: &crate::Gpu, ranks: &[usize], rank: usize) -> Result<Self, RuntimeError> {
+        let own = position(ranks, rank)?;
+        let group = Group { name: name(ranks.iter().flat_map(|r| r.to_le_bytes()), false), ranks: ranks.to_vec() };
+        Ok(Self(Arc::new(Joined { group, own, network: gpu.network().clone(), transport: None })))
+    }
+
     pub(crate) fn join(
         context: &Arc<Context>,
         network: &Arc<Network>,
@@ -89,9 +101,7 @@ impl Communicator {
         ranks: &[usize],
         rank: usize,
     ) -> Result<Self, RuntimeError> {
-        check_ranks(ranks)?;
-        let own = (ranks.iter().position(|&other| other == rank))
-            .ok_or_else(|| RuntimeError::Ranks(format!("{ranks:?} does not have {rank}")))?;
+        let own = position(ranks, rank)?;
         let nccl = Nccl::get()?;
         let retirement = Retirement::start().map_err(RuntimeError::Thread)?;
         let name = name(id.to_bytes(), true);
@@ -156,17 +166,14 @@ impl Communicator {
         network: &Arc<Network>,
         end: End,
     ) -> Self {
-        let (network, context) = (network.clone(), context.clone());
-        Self(Arc::new(Joined {
+        let transport = Transport {
             nccl,
             handle: Mutex::new(Some(handle)),
             failed: OnceLock::new(),
-            group,
-            own,
-            network,
-            context,
+            context: context.clone(),
             end,
-        }))
+        };
+        Self(Arc::new(Joined { group, own, network: network.clone(), transport: Some(transport) }))
     }
 
     /// The ranks it is among, in its own order.
@@ -177,18 +184,20 @@ impl Communicator {
     /// The error it has met, such as a rank that is gone. Its collectives may then never end, and it is of no
     /// more use: graphs with its collectives are no longer replayed. The owner of a borrowed one is to abort it.
     pub fn status(&self) -> Result<(), RuntimeError> {
+        let Some(transport) = &self.0.transport else { return Ok(()); };
         // SAFETY: the handle is live until `self` is dropped.
-        self.with(|handle| unsafe { self.0.nccl.status(handle) })
+        transport.with(|handle| unsafe { transport.nccl.status(handle) })
     }
 
     /// Ends the collectives that wait for a rank which will not come, whose results are then anything. It is of no
     /// more use after that, as after an error. A borrowed one is only marked so, for its owner to abort.
     pub fn abort(&self) {
-        let mut handle = self.0.handle.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(transport) = &self.0.transport else { return };
+        let mut handle = transport.handle.lock().unwrap_or_else(PoisonError::into_inner);
         // Where it has met an error already, that stays.
-        let _ = self.0.failed.set(("ncclCommAbort", nccl::REMOTE_ERROR));
-        if matches!(self.0.end, End::Destroy(_)) {
-            self.0.retire(handle.take());
+        let _ = transport.failed.set(("ncclCommAbort", nccl::REMOTE_ERROR));
+        if matches!(transport.end, End::Destroy(_)) {
+            transport.retire(handle.take());
         }
     }
 
@@ -215,19 +224,34 @@ impl Communicator {
         parts: &[Part],
         stream: sys::CUstream,
     ) -> Result<(), RuntimeError> {
+        let transport = self.transport()?;
         let peers = Peers {
             gives: from.iter().position(|&giver| giver == self.0.own),
             gets: (from.get(self.0.own).copied()).filter(|&giver| giver < from.len()),
         };
         // SAFETY: the handle is live until `self` is dropped, and no other thread uses it now.
-        self.with(|handle| unsafe { self.0.nccl.collective(handle, kind, peers, parts, stream) })
+        transport.with(|handle| unsafe { transport.nccl.collective(handle, kind, peers, parts, stream) })
+    }
+
+    pub(crate) fn require_nccl(&self) -> Result<(), RuntimeError> {
+        self.transport().map(drop)
+    }
+
+    fn transport(&self) -> Result<&Transport, RuntimeError> {
+        self.0.transport.as_ref().ok_or_else(|| RuntimeError::Collective("a peer-only group cannot call NCCL".into()))
     }
 
     /// The error it is known to have met. Unlike [`status`](Self::status) this never waits for a thread that is
     /// in NCCL with it.
     pub(crate) fn check(&self) -> Result<(), RuntimeError> {
-        match self.0.failed.get() {
-            Some(&(call, code)) => self.0.nccl.check(call, code),
+        self.transport()?.check()
+    }
+}
+
+impl Transport {
+    fn check(&self) -> Result<(), RuntimeError> {
+        match self.failed.get() {
+            Some(&(call, code)) => self.nccl.check(call, code),
             None => Ok(()),
         }
     }
@@ -236,18 +260,16 @@ impl Communicator {
         &self,
         call: impl FnOnce(Handle) -> Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
-        let handle = self.0.handle.lock().unwrap_or_else(PoisonError::into_inner);
+        let handle = self.handle.lock().unwrap_or_else(PoisonError::into_inner);
         self.check()?;
         let outcome = handle.map_or(Ok(()), call);
         if let Err(RuntimeError::Nccl { call, code, .. }) = outcome {
             // It is unset, as was just checked, and set only here, by one thread at a time.
-            let _ = self.0.failed.set((call, code));
+            let _ = self.failed.set((call, code));
         }
         outcome
     }
-}
 
-impl Joined {
     /// Has the communicator's own thread end it.
     fn retire(&self, handle: Option<Handle>) {
         if let (End::Destroy(retirement), Some(handle)) = (&self.end, handle) {
@@ -259,7 +281,7 @@ impl Joined {
     }
 }
 
-impl Drop for Joined {
+impl Drop for Transport {
     fn drop(&mut self) {
         let handle = self
             .handle
@@ -316,6 +338,12 @@ fn name(bytes: impl IntoIterator<Item = u8>, owned: bool) -> u64 {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     });
     hash >> 1 | u64::from(owned) << 63
+}
+
+fn position(ranks: &[usize], rank: usize) -> Result<usize, RuntimeError> {
+    check_ranks(ranks)?;
+    ranks.iter().position(|&other| other == rank)
+        .ok_or_else(|| RuntimeError::Ranks(format!("{ranks:?} does not have {rank}")))
 }
 
 /// Refuses a list of ranks that has one twice.

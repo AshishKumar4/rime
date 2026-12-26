@@ -1,7 +1,5 @@
-use std::sync::Arc;
-
 use cuda_core::bytemuck::{AnyBitPattern, NoUninit, cast_slice};
-use cuda_core::{DeviceBuffer, DeviceCopy, IntoResult, RawDeviceBuffer, memcpy_htod_async, memset_d8_async, sys};
+use cuda_core::{DeviceBuffer, DeviceCopy, IntoResult, RawDeviceBuffer, memset_d8_async, sys};
 use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 
 use crate::{RuntimeError, Stream};
@@ -61,19 +59,7 @@ impl Tensor {
     pub fn write<T: NoUninit>(&self, stream: &mut Stream, data: &[T]) -> Result<(), RuntimeError> {
         check_host_type::<T>(self.contract.dtype)?;
         check_bytes(self.contract, self.storage.len_bytes(), size_of_val(data))?;
-        // The device may read the source long after this returns, or after an error here, so it
-        // reads a copy the submission keeps.
-        let source: Arc<[u8]> = Arc::from(cast_slice::<T, u8>(data));
-        let address = self.storage.cu_deviceptr();
-        stream.submit(
-            self.storage.context(),
-            [(&self.storage, true)],
-            source.clone(),
-            |raw| {
-                // SAFETY: the storage is as long as `source`, and the submission holds both.
-                unsafe { memcpy_htod_async(address, source.as_ptr(), source.len(), raw) }
-            },
-        )
+        stream.upload(self, cast_slice(data))
     }
 
     /// Puts a copy of all of it into `into`, of exactly its size, on `stream` without waiting for it.

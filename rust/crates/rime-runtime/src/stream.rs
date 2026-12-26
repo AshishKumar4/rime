@@ -5,6 +5,7 @@ use std::sync::Arc;
 use cuda_core::{Context, DriverError, Event, IntoResult, RawDeviceBuffer, memset_d8_async, sys};
 
 use crate::error::INVALID_CONTEXT;
+use crate::gpu::Transfers;
 use crate::graph::{Host, Hosted};
 use crate::owned::Owned;
 use crate::retire::{RawStream, Retired, Retirement};
@@ -21,6 +22,7 @@ use crate::{Graph, Launch, RuntimeError, Tensor};
 pub struct Stream {
     raw: Arc<RawStream>,
     running: VecDeque<Submission>,
+    uploads: Arc<Transfers>,
 }
 
 pub(crate) struct Submission {
@@ -30,11 +32,19 @@ pub(crate) struct Submission {
 }
 
 impl Stream {
-    pub(crate) fn new(raw: Arc<cuda_core::Stream>, retirement: &Retirement) -> Self {
+    pub(crate) fn new(raw: Arc<cuda_core::Stream>, retirement: &Retirement, uploads: &Arc<Transfers>) -> Self {
         Self {
             raw: RawStream::new(raw, retirement.clone()),
             running: VecDeque::new(),
+            uploads: uploads.clone(),
         }
+    }
+
+    pub(crate) fn upload(&mut self, tensor: &Tensor, data: &[u8]) -> Result<(), RuntimeError> {
+        let mut staging = self.uploads.take(self.raw.context(), data.len())?;
+        // SAFETY: a buffer returns to the pool only when the last submission
+        // using it has retired. This call owns its exclusive lease.
+        unsafe { staging.upload(self, tensor, data) }
     }
 
     pub(crate) fn raw(&self) -> &Arc<RawStream> {

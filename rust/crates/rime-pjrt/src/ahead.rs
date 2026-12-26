@@ -239,7 +239,7 @@ impl<'a> Uses<'a> {
             let made = step.reads.iter().chain(&step.writes).filter_map(|id| writers.get(&root(id)));
             let needed = step.writes.iter().filter_map(|id| readers.get(&root(id)));
             let ranks = match &step.action {
-                Action::Exchange(what, _) => what.groups.iter().filter(|group| group.len() > 1)
+                Action::Exchange(what, _) | Action::Peer(what, _) => what.groups.iter().filter(|group| group.len() > 1)
                     .flatten().copied().collect::<Vec<_>>(),
                 _ => Vec::new(),
             };
@@ -351,7 +351,7 @@ fn seconds(step: &Step, tensors: &[Tensor], speeds: &Speeds) -> f64 {
     let all = bytes(&step.reads) + bytes(&step.writes);
     match &step.action {
         Action::Barrier => 0.0,
-        Action::Exchange(what, _) if what.groups.iter().any(|group| group.len() > 1) => {
+        Action::Exchange(what, _) | Action::Peer(what, _) if what.groups.iter().any(|group| group.len() > 1) => {
             speeds.start + bytes(&step.reads).max(bytes(&step.writes)) / speeds.slowest()
         }
         Action::Loop { until: Until::Choice, steps, .. } => {

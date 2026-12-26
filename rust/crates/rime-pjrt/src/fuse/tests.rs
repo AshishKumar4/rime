@@ -207,9 +207,12 @@ fn steps(
                 let results = eval::transfer(transfers, channel, to_host, &ins, sizes)?;
                 writes.iter().zip(results).for_each(|(to, bytes)| memory[*to].clone_from(&bytes));
             }
-            Action::Exchange(what, shapes) => {
+            Action::Exchange(what, shapes) | Action::Peer(what, shapes) => {
                 let given = |tensor: &usize| compiled.inputs.contains(tensor) || compiled.outputs.contains(tensor);
-                assert!(!reads.iter().chain(writes).any(given), "an exchange of what the caller gives");
+                assert!(!writes.iter().any(given), "a captured receive buffer must be fixed");
+                if matches!(action, Action::Exchange(..)) && what.kind != Kind::RaggedAllToAll {
+                    assert!(!reads.iter().any(given), "NCCL captured a variable binding");
+                }
                 if what.kind == Kind::RaggedAllToAll {
                     let of: Vec<&Shape> = shapes.iter().collect();
                     let ins: Vec<&[u8]> = ins.iter().map(|bytes| &bytes[..]).collect();

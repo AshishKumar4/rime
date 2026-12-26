@@ -6,7 +6,7 @@
 
 use std::any::Any;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::Builder;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -163,15 +163,16 @@ impl Cuda {
                 devices[other].kind, devices[0].kind
             )));
         }
-        // What programs are compiled to fit, and the most this process's tensors may have: of each device what was
-        // free when it was opened, up to fifteen sixteenths of it, as the driver and code take some once programs load.
-        let mut memory = None;
-        for device in &devices {
-            let whole = device.gpu.total_memory().map_err(failed)?;
-            let most = device.limit.min(whole - whole / 16);
-            memory = Some(memory.map_or(most, |least: u64| least.min(most)));
+        // The actual available memory after each primary context was opened.
+        let memory = devices.iter().map(|device| device.limit).min();
+        let mut target = Target { device: Some(first), devices: (0..count as i64).collect(), memory, ..Target::default() };
+        for (src, from) in devices.iter().enumerate() {
+            for (dst, to) in devices.iter().enumerate() {
+                if src != dst && from.gpu.can_write(&to.gpu).map_err(failed)? {
+                    target.peers.insert((src as i64, dst as i64));
+                }
+            }
         }
-        let target = Target { device: Some(first), devices: (0..count as i64).collect(), memory, ..Target::default() };
         Ok(Self { target, devices, order: Arc::default() })
     }
 
@@ -344,11 +345,8 @@ impl Memory for CudaMemory {
         let Some(tensor) = &self.tensor else {
             return Ok(Event::over(Ok(())));
         };
-        let mut staging = self.device.gpu.transfer_staging(bytes.len()).map_err(failed)?;
         let mut work = lock(&self.device.work);
-        #[allow(unsafe_code)]
-        // SAFETY: the pool releases storage only after every DMA submission lets it go.
-        unsafe { staging.upload(&mut work, tensor, bytes) }.map_err(failed)?;
+        tensor.write(&mut work, bytes).map_err(failed)?;
         self.device.end_of(&mut work, &[], None)
     }
 
@@ -487,10 +485,10 @@ impl Part {
                 given.push(which);
             }
         }
-        let mut inside = Vec::new();
+        let mut inside = vec![false; compiled.tensors.len()];
         for_each(&compiled.steps, &mut |step| {
             if let Action::Loop { own, .. } = &step.action {
-                inside.extend(own.iter().copied());
+                for &slot in own { inside[slot] = true; }
             }
         });
         for (tensor, value) in values.iter_mut().enumerate().filter(|(tensor, _)| bytes(*tensor) > 0) {
@@ -501,7 +499,7 @@ impl Part {
                 // What the program offloads, which the executable holds in the host's memory, where kernels reach it.
                 let held = device.gpu.pinned(BufferDType::U8, &[bytes(tensor)]).map_err(failed)?;
                 *value = Some(step.tensor(&held));
-            } else if value.is_none() && !inside.contains(&tensor) && compiled.tensors[tensor].within.is_none() {
+            } else if value.is_none() && !inside[tensor] && compiled.tensors[tensor].within.is_none() {
                 *value = Some(step.workspace(BufferDType::U8, &[bytes(tensor)]).map_err(failed)?);
             }
         }
@@ -555,34 +553,43 @@ fn for_each<'s>(steps: &'s [Operation], visit: &mut impl FnMut(&'s Operation)) {
 
 /// The communicators of the groups in which `peer`'s device, `gpu`, exchanges tensors with others.
 fn join(compiled: &Compiled, gpu: &Gpu, peer: &Peer<'_>) -> Result<HashMap<Vec<u32>, Communicator>, Error> {
-    // In one order on all devices, as the steps are.
-    let mut groups: Vec<&Vec<u32>> = Vec::new();
+    // A group needs a transport only when at least one of its operations
+    // is captured by NCCL. All ranks visit such groups in the same order.
+    let mut groups = BTreeMap::<&Vec<u32>, bool>::new();
     for_each(&compiled.steps, &mut |step| {
-        if let Action::Exchange(exchange, _) = &step.action {
-            for group in exchange.groups.iter().filter(|group| group.len() > 1) {
-                if !groups.contains(&group) {
-                    groups.push(group);
-                }
-            }
+        let (exchange, transport) = match &step.action {
+            Action::Peer(exchange, _) => (exchange, false),
+            Action::Exchange(exchange, _) => (exchange, exchange.kind != Kind::RaggedAllToAll),
+            _ => return,
+        };
+        for group in exchange.groups.iter().filter(|group| group.len() > 1) {
+            *groups.entry(group).or_default() |= transport;
         }
     });
-    if groups.is_empty() {
-        return Ok(HashMap::new());
-    }
-    // The first of each group makes its id. All get this far, or none joins and waits for the others.
-    let mut ids = Vec::with_capacity(groups.len());
-    for group in &groups {
-        let own = group[0] == peer.own();
-        ids.push(if own { CommunicatorId::new().map_err(failed)?.to_bytes() } else { [0; CommunicatorId::BYTES] });
-    }
-    let all: Vec<u32> = (0..compiled.program.partitions).collect();
-    let ids = peer.gather(&all, ids.concat())?;
     let mut joined = HashMap::new();
-    for (nth, group) in groups.into_iter().enumerate() {
-        if group.contains(&peer.own()) {
-            let id = CommunicatorId::from_bytes(&ids[group[0] as usize].as_chunks().0[nth]);
-            let ranks: Vec<usize> = group.iter().map(|device| *device as usize).collect();
-            joined.insert(group.clone(), gpu.join(&id, &ranks, peer.own() as usize).map_err(failed)?);
+    let mut nccl = Vec::new();
+    let mut ids = Vec::new();
+    let own = peer.own() as usize;
+    for (group, transport) in groups {
+        let ranks = move || group.iter().map(|&rank| rank as usize).collect::<Vec<_>>();
+        if transport {
+            let id = if group[0] == peer.own() {
+                CommunicatorId::new().map_err(failed)?.to_bytes()
+            } else { [0; CommunicatorId::BYTES] };
+            ids.extend(id);
+            nccl.push((group, ranks));
+        } else if group.contains(&peer.own()) {
+            joined.insert(group.clone(), Communicator::direct(gpu, &ranks(), own).map_err(failed)?);
+        }
+    }
+    if !nccl.is_empty() {
+        let all: Vec<u32> = (0..compiled.program.partitions).collect();
+        let ids = peer.gather(&all, ids)?;
+        for (nth, (group, ranks)) in nccl.into_iter().enumerate() {
+            if group.contains(&peer.own()) {
+                let id = CommunicatorId::from_bytes(&ids[group[0] as usize].as_chunks().0[nth]);
+                joined.insert(group.clone(), gpu.join(&id, &ranks(), own).map_err(failed)?);
+            }
         }
     }
     Ok(joined)
@@ -668,6 +675,19 @@ impl Writer<'_> {
                 }
                 Action::Zero => writes.iter().try_for_each(|to| step.zero(*to))?,
                 Action::Launch(kernel) => self.launch(step, kernel, operation, values)?,
+                Action::Peer(what, _) => {
+                    let kind = match what.kind {
+                        Kind::AllGather { .. } => Collective::AllGather,
+                        Kind::AllToAll { .. } => Collective::AllToAll,
+                        _ => return Err(RuntimeError::Collective("a direct distribution must gather or transpose".into())),
+                    };
+                    for (&from, &to) in reads.iter().zip(&writes) {
+                        match self.joined.get(what.group(self.own)) {
+                            Some(among) => step.distribute(among, kind, from, to)?,
+                            None => step.copy(from, to)?,
+                        }
+                    }
+                }
                 Action::Exchange(what, shapes) if what.kind == Kind::RaggedAllToAll => {
                     self.ragged(step, what, operation, shapes, values)?;
                 }
@@ -1565,6 +1585,73 @@ mod tests {
             let (found, want) = (run(&device), run(&defined));
             for (found, want) in found.iter().zip(&want) {
                 assert!((found - want).abs() <= 1e-4 * want.abs().max(1.0), "{found} for {want}");
+            }
+        }
+
+        /// Transpose shards and gather the same input in non-device order.
+        /// Keep both launches in flight, with different bindings and a
+        /// partial vector at the end of each transposed row.
+        #[test]
+        #[ignore = "needs four peer devices that execute kernels"]
+        fn direct_exchanges_follow_the_current_binding_and_group_order() {
+            let text = r#""builtin.module"() ({
+              "sdy.mesh"() <{mesh = #sdy.mesh<["d"=4]>, sym_name = "m"}> : () -> ()
+              "func.func"() <{sym_name = "main", function_type = (tensor<16x257xi32>) -> (tensor<16x257xi32>, tensor<16x257xi32>)}> ({
+              ^bb0(%x: tensor<16x257xi32>):
+                %y:2 = "sdy.manual_computation"(%x) <{
+                  in_shardings = #sdy.sharding_per_value<[<@m, [{"d"}, {}]>]>, manual_axes = #sdy<manual_axes{"d"}>,
+                  out_shardings = #sdy.sharding_per_value<[<@m, [{}, {}]>, <@m, [{"d"}, {}]>]>}> ({
+                ^bb0(%a: tensor<4x257xi32>):
+                  %g = "stablehlo.all_gather"(%a) <{all_gather_dim = 0 : i64, use_global_device_ids,
+                    channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+                    replica_groups = dense<[[2, 0, 3, 1]]> : tensor<1x4xi64>}> : (tensor<4x257xi32>) -> tensor<16x257xi32>
+                  %t = "stablehlo.all_to_all"(%a) <{split_dimension = 0 : i64, concat_dimension = 0 : i64, split_count = 4 : i64,
+                    channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>,
+                    replica_groups = dense<[[2, 0, 3, 1]]> : tensor<1x4xi64>}> : (tensor<4x257xi32>) -> tensor<4x257xi32>
+                  "sdy.return"(%g, %t) : (tensor<16x257xi32>, tensor<4x257xi32>) -> ()
+                }) : (tensor<16x257xi32>) -> (tensor<16x257xi32>, tensor<16x257xi32>)
+                "func.return"(%y#0, %y#1) : (tensor<16x257xi32>, tensor<16x257xi32>) -> ()
+              }) : () -> ()
+            }) {mhlo.num_partitions = 4 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+            let client = Client::new(Box::new(Cuda::open().unwrap()));
+            let options = [0x1a, 7, 0x28, 4, 0x60, 1, 0x90, 1, 1];
+            let serialized = client.compile(text.as_bytes(), &options).unwrap().serialize().unwrap();
+            let program = client.deserialize(&serialized, None).unwrap();
+            let target = client.backend().target();
+            let rank_order = [2usize, 0, 3, 1];
+            let mut disconnected = target.clone();
+            disconnected.peers.remove(&(0, 3));
+            let staged = rime_pjrt::compile::compile(
+                rime_pjrt::program::Program::read(text.as_bytes()).unwrap(),
+                &rime_pjrt::options::Options::read(&options).unwrap(), &disconnected,
+            ).unwrap();
+            assert!(program.compiled().workspace < staged.workspace);
+            let row = |batch: usize, rank: usize, piece: usize| {
+                (0..257).flat_map(move |i| (((batch * 4 + rank) * 4 + piece) as i32 * 257 + i).to_le_bytes())
+            };
+            let input = |batch, rank| (0..4).flat_map(move |piece| row(batch, rank, piece)).collect::<Vec<u8>>();
+            let submit = |batch| {
+                let buffers = (0..4).map(|rank| {
+                    let shape = Shape { element: Element::S32, dims: vec![4, 257] };
+                    client.buffer(rank as i64, Space::Device, shape, &input(batch, rank)).unwrap()
+                }).collect::<Vec<_>>();
+                let refs = buffers.iter().collect::<Vec<_>>();
+                (program.execute(&refs, &[], &[]).unwrap(), buffers)
+            };
+            for (batch, (results, inputs)) in [submit(0), submit(1)].into_iter().enumerate() {
+                assert_eq!(results.len(), inputs.len());
+                let all = rank_order.into_iter().flat_map(|rank| input(batch, rank)).collect::<Vec<_>>();
+                for (rank, (outputs, done)) in results.into_iter().enumerate() {
+                    done.wait().unwrap();
+                    let piece = rank_order.iter().position(|r| *r == rank).unwrap();
+                    let transposed = rank_order.into_iter().flat_map(|src| row(batch, src, piece)).collect::<Vec<_>>();
+                    assert_eq!(outputs.len(), 2);
+                    for (output, expected) in outputs.iter().zip([&all, &transposed]) {
+                        let mut got = vec![0; expected.len()];
+                        output.read(0, &mut got).unwrap();
+                        assert_eq!(&got, expected);
+                    }
+                }
             }
         }
 

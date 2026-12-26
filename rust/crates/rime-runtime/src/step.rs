@@ -176,10 +176,21 @@ pub(crate) enum Action {
         condition: usize,
         flag: usize,
     },
-    /// Writes the rows of each update of `operand` into the received buffer of the rank it is for: see
-    /// [`Step::ragged_all_to_all`] and `ragged.ptx`, whose parameters these are but for the buffers' addresses.
-    Ragged {
+    /// Sends each slice directly between two system-scope rendezvous.
+    Send {
         operand: usize,
+        route: Route,
+        received: usize,
+        among: Option<Communicator>,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Route {
+    /// Each rank writes one equally sized interval of every result.
+    Uniform { kind: Kind, bytes: u64 },
+    /// Each rank supplies table entries for the rows it sends.
+    Indexed {
         /// Its updates' offsets in it, their sizes, and their offsets in the buffers they are written into.
         offsets: [usize; 3],
         /// The kind of integer of each of those, three bits each: see `ragged.ptx`.
@@ -189,11 +200,19 @@ pub(crate) enum Action {
         row_bytes: u64,
         /// Those of the operand, and of a received buffer.
         rows: [u64; 2],
-        /// This rank's result, which the others write into. Theirs are where `Graph::compile` finds them.
-        received: usize,
-        /// Where `None`, this rank alone, whose buffer is the only one.
-        among: Option<Communicator>,
     },
+}
+
+impl Route {
+    /// The schedule compares these dimensions before exposing peer addresses.
+    pub(crate) fn description(self) -> (Kind, u64, u32) {
+        match self {
+            Self::Indexed { row_bytes, updates, .. } => (Kind::RaggedAllToAll, row_bytes, updates),
+            // Byte counts, distinguished from NCCL's typed element counts
+            // even when a group uses both mechanisms on the same stream.
+            Self::Uniform { kind, bytes } => (kind, bytes, u32::MAX),
+        }
+    }
 }
 
 
@@ -293,8 +312,8 @@ impl Step {
     /// A tensor that is named each time the step runs, in [`Stream::replay_with`](crate::Stream::replay_with), which
     /// takes them in the order of these calls.
     ///
-    /// Loops can use one, including as their flag, but none can be added in a loop. Collectives
-    /// capture fixed addresses and use workspace for values that move between replays.
+    /// Loops can use one, including as their flag, but none can be added in a loop.
+    /// Peer stores can read one. NCCL captures fixed addresses.
     pub fn argument(&mut self, dtype: BufferDType, dims: &[u64]) -> Result<Value, RuntimeError> {
         if self.frames.len() > 1 {
             return Err(RuntimeError::ArgumentOfLoop);
@@ -604,6 +623,7 @@ impl Step {
         if pairs.is_empty() {
             return Ok(());
         }
+        among.require_nccl()?;
         let ranks = among.ranks().len() as u64;
         let own = among.own();
         // A rank of a permutation may have nothing to give, or nothing to get.
@@ -655,6 +675,37 @@ impl Step {
         Ok(())
     }
 
+    /// Write a gather or an all-to-all from a replay's binding directly
+    /// into peer workspace. The receiver is fixed, but the source may
+    /// change on every replay. All ranks must have mutual peer access.
+    pub fn distribute(&mut self, among: &Communicator, kind: Kind, from: Value, to: Value) -> Result<(), RuntimeError> {
+        let (_, slots) = self.operands(&[from, to])?;
+        let (operand, received) = (slots[0], slots[1]);
+        self.check_receiver(received)?;
+        let ranks = among.ranks().len() as u64;
+        let input = self.slots[operand].bytes;
+        let bytes = match kind {
+            Kind::AllGather => input,
+            Kind::AllToAll if input.is_multiple_of(ranks) => input / ranks,
+            _ => return Err(RuntimeError::Collective(format!("{kind:?} cannot distribute {input} bytes evenly"))),
+        };
+        let output = self.slots[received].bytes;
+        if bytes.checked_mul(ranks) != Some(output) {
+            return Err(RuntimeError::Collective(format!("{ranks} pieces of {bytes} bytes do not fill {output} bytes")));
+        }
+        let accesses = rime_graph::placement::distribution(operand, received, self.network());
+        let route = Route::Uniform { kind, bytes };
+        self.push(accesses, Action::Send { operand, received, route, among: Some(among.clone()) });
+        Ok(())
+    }
+
+    fn check_receiver(&self, slot: usize) -> Result<(), RuntimeError> {
+        if self.is_argument(slot) {
+            return Err(RuntimeError::ArgumentIn("the destination of a peer write"));
+        }
+        Ok(())
+    }
+
     /// Has each rank of `among` (this one alone where `None`) send rows of its operand to the ranks they are for, as
     /// StableHLO's `ragged_all_to_all` does. Of `p` ranks, each has `n` updates for each, `p * n` of each of the three
     /// `offsets`; update `i` is for the rank at place `i / n` of `among`, whose result gets the update's `send_sizes[i]`
@@ -666,13 +717,11 @@ impl Step {
     /// refused where a device cannot reach another's. The ranks' devices wait for each other before and after the
     /// writes, through counts in each other's memory and with no host or NCCL, which keeps a rank's result from being
     /// written before it is ready, and from being read before all have written it, in a loop too. All ranks must run
-    /// it, on tensors of the same sizes, none of which is an argument.
+    /// it, on tensors of the same sizes, with the destination at a fixed address.
     pub fn ragged_all_to_all(&mut self, among: Option<&Communicator>, ragged: Ragged) -> Result<(), RuntimeError> {
         let Ragged { operand, output, offsets, indices, result, row_bytes } = ragged;
         let (contracts, slots) = self.operands(&[operand, output, offsets[0], offsets[1], offsets[2], result])?;
-        if slots.iter().any(|slot| self.is_argument(*slot)) {
-            return Err(RuntimeError::ArgumentIn("a tensor of a ragged all-to-all"));
-        }
+        self.check_receiver(slots[5])?;
         let ranks = among.map_or(1, |among| among.ranks().len() as u64);
         let bytes = |nth: usize| contracts[nth].checked_byte_len().unwrap_or(0);
         // Its bytes' logarithm, and whether it has no sign.
@@ -708,17 +757,15 @@ impl Step {
         if among.is_some() {
             accesses.push(write(self.network()));
         }
-        self.push(accesses, Action::Ragged {
-            operand: slots[0],
+        let route = Route::Indexed {
             offsets: [slots[2], slots[3], slots[4]],
             kinds: kinds[0] | kinds[1] << 3 | kinds[2] << 6,
             updates,
             per_peer: updates / ranks as u32,
             row_bytes,
             rows: [bytes(0) / row_bytes, bytes(5) / row_bytes],
-            received,
-            among: among.cloned(),
-        });
+        };
+        self.push(accesses, Action::Send { operand: slots[0], received, route, among: among.cloned() });
         Ok(())
     }
 

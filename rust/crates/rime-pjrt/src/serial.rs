@@ -34,7 +34,7 @@ use crate::sharding::{Axis, Dim, Sharding, Split};
 const DOMAIN: &str = "rime.pjrt.executable";
 
 /// The layout of what follows the domain, which changes whenever a type here does.
-const FORMAT: u32 = 6;
+const FORMAT: u32 = 7;
 
 /// What an executable was made from and for, beside its program.
 #[derive(Debug, PartialEq, Eq)]
@@ -384,6 +384,7 @@ variants!(Action {
     5 => Loop { until, own, steps },
     6 => Transfer { channel, to_host },
     7 => Barrier,
+    8 => Peer(exchange, shapes),
 });
 variants!(Until { 0 => Count(count), 1 => Zero(flag), 2 => Choice });
 

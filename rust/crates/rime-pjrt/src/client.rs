@@ -269,10 +269,10 @@ impl Client {
         let devices = self.devices_for(asked.partitions, &devices)?;
         // Compiled under other options, or where its devices had more memory than this process's have: compiled again
         // as it would be here.
-        let alike = (asked.replicas, asked.partitions, &asked.inputs, &asked.outputs)
-            == (own.replicas, own.partitions, &own.inputs, &own.outputs);
+        let alike = (asked.replicas, asked.partitions, &asked.inputs, &asked.outputs, asked.deterministic)
+            == (own.replicas, own.partitions, &own.inputs, &own.outputs, own.deterministic);
         let fits = self.backend.target().memory.is_none_or(|most| compiled.bytes() <= most);
-        if !fits || !alike {
+        if !fits || !alike || !self.backend.target().same_routes(&compiled.steps, &devices) {
             let options = Options { devices: devices.clone(), ..asked };
             let compiled = compile(Program::read(&made.code)?, &options, self.backend.target())?;
             return self.load(compiled, (made.code, given), devices);
@@ -446,7 +446,7 @@ impl Buffer {
     pub fn copy_to(&self, device: i64, space: Space) -> Result<Self, Error> {
         let memory = self.memory.read().unwrap_or_else(PoisonError::into_inner);
         let memory = memory.as_ref().ok_or_else(deleted)?;
-        let (copy, ready) = self.backend.duplicate(memory, (device, space), &self.ready())?;
+        let (copy, ready) = self.backend.duplicate(memory, (device, space), &self.ready)?;
         Ok(Self::new(&self.backend, self.shape.clone(), (device, space), copy, ready))
     }
 }
@@ -550,8 +550,6 @@ impl Executable {
         let is_taken = |nth: usize| aliases[of(nth).0].is_some() && !keep.contains(&(of(nth).0 as i64));
         let taken: Vec<bool> = (0..args.len()).map(is_taken).collect();
         let kept: Vec<usize> = (0..args.len()).filter(|nth| aliases[of(*nth).0].is_some() && !taken[*nth]).collect();
-        // Before any is held, since whoever ends the wait may want one.
-        kept.iter().try_for_each(|nth| args[*nth].ready().wait())?;
         // All are held until the program was started, so that no two programs take one over, and none does while
         // another reads it. Everyone takes hold in the same order, so nobody waits for someone who waits for them.
         let place = |nth: usize| std::ptr::from_ref(args[nth]).addr();
@@ -584,6 +582,7 @@ impl Executable {
         }
         let mut memory: Vec<Arc<dyn Memory>> = (0..args.len()).map(|nth| Arc::clone(&held[&place(nth)])).collect();
         let mut ready: Vec<Event> = args.iter().map(|arg| arg.ready.clone()).collect();
+        // The backend orders a kept argument's private copy after its producer.
         for nth in kept {
             (memory[nth], ready[nth]) = self.backend.duplicate(&memory[nth], (of(nth).1, args[nth].space), &ready[nth])?;
         }
