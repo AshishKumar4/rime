@@ -713,8 +713,8 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     body.push("bar.sync 0;".into());
 
     // 2. The Gram matrix `A[i, j] = beta_i sum_d R[i, d] K[j, d] 2^(g[i, d] - g[j, d])` (`R` the reads, else the keys)
-    //    below the diagonal: a head's decay (or none) a factor of the tensor cores' product, a key dimension's each
-    //    pair's own exponent inside the keys' sum, which no tensor core forms, by the threads.
+    //    below the diagonal. A head-wide gate scales the completed product. Per-key gates factor
+    //    at each 16-token boundary and use relative exponents inside the diagonal blocks.
     if by_key {
         gram::emit(&mut body, spec, dk_pad, core_matrix, THREADS, gram::Product::Solve);
     } else {
@@ -2224,10 +2224,9 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx(
 /// a key dimension's), each chunk's inverse `T` (`[B, T, Hv, C]`, the WY launch's) and the gradients of `W` and
 /// `U`; its results the keys' gradient of the WY form a value head's (`[B, T, Hv, Dk]`, a key head's the sum of its
 /// value heads'), the values', the write gates' and, with a decay, the cumulative exponents' (the decay's shape).
-/// A key dimension's decay sits inside the keys' sums, which no tensor core forms: `M`'s decayed Gram and the
-/// keys' gradient through `M` (`dS` against each pair's own `2^(g_i,d - g_j,d)`, a later token's exponent never
-/// above an earlier one's) run on the threads, as the WY launch's own Gram does, and `dK`'s part through `KB`
-/// meets each key dimension's `2^g` after the tensor cores' `(T diag(beta))^T dW`.
+/// A keywise gate factors across a 16-token boundary as in the forward solve. The gradients of both
+/// operands use relative exponents inside their documents. The contribution through `KB` meets each
+/// key dimension’s `2^g` after the tensor cores’ `(T diag(beta))^T dW`.
 /// With reads of the correction's own (`spec.reads`, `R`, else the keys), `RB = diag(beta) R 2^g`, `VB = diag(beta)
 /// V`, `T = (I + M)^-1`, `M[i, j] = beta_i R_i.K_j 2^(g_i - g_j)` (`j < i`): `dT = (dW (R 2^g)^T + dU V^T)
 /// diag(beta)`, the write gates' and exponents' gradients through `RB` and `VB` columns of `T .* dT'` summed, `dM =
@@ -3822,6 +3821,10 @@ mod tests {
 
     fn carry_slices(sm: TargetSm, dk: usize, decay: DecayKind, bv: u32) {
         let (t, dv) = (70usize, 128usize);
+        // A scale halfway between adjacent bf16 values. The state read
+        // preserves it, while the score applied to the write rounds to 1/2.
+        let scaled = decay == DecayKind::PerHead;
+        let scale = if scaled { 0.5 + 1.0 / 512.0 } else { 1.0 };
         let mut k = vec![0.0; BATCH * KEY_HEADS * t * dk];
         let mut q = vec![0.0; k.len()];
         let mut dout = vec![0.0; ROWS * t * dv];
@@ -3832,6 +3835,9 @@ mod tests {
             }
             for row in q.chunks_mut(t * dk) {
                 row[token * dk + 2] = 1.0;
+                if scaled && token == 0 {
+                    row[0] = 1.0;
+                }
             }
             for row in dout.chunks_mut(t * dv) {
                 row[token * dv..][..dv].fill(if token == 0 { 1.0 } else { 2.0 });
@@ -3851,9 +3857,13 @@ mod tests {
         let seed = f32_bytes(&exit);
         for head in exit.chunks_mut(dk * dv) {
             for j in 0..dv {
-                head[dv + j] = -2.0 * head[j];
-                head[2 * dv + j] = 3.0;
-                head[(dk - 1) * dv + j] = head[j];
+                let written = 2.0 * head[j] + if scaled { 0.5 } else { 0.0 };
+                head[dv + j] = -written;
+                head[2 * dv + j] = 3.0 * scale;
+                head[(dk - 1) * dv + j] = written * 0.5;
+                if scaled {
+                    head[j] += scale;
+                }
             }
         }
         let mut spec = wu_spec(sm, decay, t as u32, dk as u32, dv as u32);
@@ -3867,7 +3877,8 @@ mod tests {
             vec![0; ROWS * t * width * 4], seed,
             vec![0; exit.len() * 8], vec![0; exit.len() * 4], vec![0; ROWS * t * dv * 2],
         ];
-        let kernel = emit_recurrence_chunk_bwd_dq_dh_ptx(spec).unwrap();
+        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let kernel = crate::codegen::recurrence::chunk_bwd::emit_scaled_query_adjoint(spec, facts, scale).unwrap();
         let walked = launch(&kernel, [ROWS as u32, dv as u32 / bv, 1], &names, buffers, t);
         assert_eq!(read_f32s(&walked[7]), exit, "{sm:?} {decay:?}");
     }
@@ -3946,6 +3957,48 @@ mod tests {
         let mut params: Vec<(&str, ParamVal)> = names.iter().enumerate().map(|(index, &name)| (name, ParamVal::Buf(index))).collect();
         params.extend([("p_batch", ParamVal::U32(BATCH as u32)), ("p_seq", ParamVal::U32(t as u32))]);
         run_ptx_grid_3d(&kernel.ptx_text, grid, kernel.threads_per_block, kernel.smem_bytes, &params, buffers).buffers
+    }
+
+    /// The readout score dO.V is 65536, while its products with the
+    /// query and key fit in f16. A reset before the query removes both.
+    #[test]
+    fn keywise_readout_keeps_the_score_range_until_its_contractions() {
+        use crate::codegen::machine::launch::{f16_to_f32, f32_to_f16};
+        use crate::codegen::recurrence::RecurrenceKernelKind::ChunkBwdWyKey;
+
+        let (t, dk, dv) = (17, 16, 128);
+        let mut spec = wu_spec(TargetSm::Sm86, DecayKind::PerKeyDim, t as u32, dk as u32, dv as u32);
+        spec.req.kind = ChunkBwdWyKey;
+        spec.req.dtype = MmaDType::F16;
+        spec.io_dtype = ReductionIoDType::F16;
+        spec.requested_chunks = 1;
+        let kernel = emit_recurrence_chunk_bwd_wy_key_ptx(spec).unwrap();
+        let tokens = |heads: usize, width: usize, at: usize, n: usize, value: f32| {
+            (0..BATCH * t * heads * width).flat_map(|i| {
+                let take = i / width / heads % t == at && i % width < n;
+                f32_to_f16(if take { value } else { 0.0 }).to_le_bytes()
+            }).collect::<Vec<_>>()
+        };
+        let chunks = [documents_table(t, &[]).0, documents_table(t, &[16]).0]
+            .into_iter().flatten().flat_map(i32::to_le_bytes).collect();
+        let state = vec![0; ROWS * dk * dv * 4];
+        let words = ROWS * t * dk;
+        let buffers = vec![
+            tokens(KEY_HEADS, dk, 16, 1, 0.0625), tokens(KEY_HEADS, dk, 0, 1, 0.125),
+            tokens(HEADS, dv, 0, dv, 16.0), tokens(HEADS, dv, 16, dv, 32.0),
+            state.clone(), state, vec![0; ROWS * t * dv * 2], vec![0; words * 4], chunks,
+            vec![0xff; words * 2], vec![0xff; words * 2], vec![0xff; words * 2], vec![0xff; words * 4],
+        ];
+        let names = ["p_q", "p_k", "p_v_new", "p_do", "p_h_chunks", "p_dh_chunks", "p_dv_new", "p_g", "p_chunks",
+                     "p_dq", "p_dk", "p_dw", "p_dg"];
+        let grads = launch(&kernel, [1, ROWS as u32, 1], &names, buffers, t);
+        for (which, at, value) in [(9, 16, 8192.0), (10, 0, 4096.0)] {
+            for (i, &bits) in grads[which].as_chunks::<2>().0.iter().enumerate() {
+                let live = i / dk / HEADS == at && i % dk == 0;
+                let expected = if live { value } else { 0.0 };
+                assert_eq!(f16_to_f32(u16::from_le_bytes(bits)), expected, "{}[{i}]", names[which]);
+            }
+        }
     }
 
     /// A chunk's output launch on every family against float64 over the state launch's own entering states and
