@@ -4595,7 +4595,7 @@ private theorem plan_decode_forward_spec
           refine (WP.spec_ok _).mpr ⟨by scalar_tac, fun hd => absurd (hdirect.mpr hd) hnd, fun _ _ => rfl⟩
         · rename_i hreq
           step as ⟨part_ctas⟩
-          simp only [lift, bind_ok]
+          try simp only [lift, bind_ok]
           step as ⟨c1, _⟩
           step as ⟨c2, _⟩
           step as ⟨ctas, _⟩
