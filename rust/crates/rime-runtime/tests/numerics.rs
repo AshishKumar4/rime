@@ -12,6 +12,8 @@ mod recurrence;
 mod rows;
 #[path = "numerics/sorting.rs"]
 mod sorting;
+#[path = "numerics/hang.rs"]
+mod hang;
 
 use std::time::{Duration, Instant};
 
