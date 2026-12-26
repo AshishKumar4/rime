@@ -5635,20 +5635,42 @@ mod tests {
             varying_mask.is_err(),
             "elect.sync with lane-varying member mask must fail"
         );
-        let predicated_reduce = handwritten(
-            1,
-            "ld.param.u64 %rd0, [out];
-             mov.u32 %r0, %tid.x;
-             mov.u32 %r1, 0;
-             mov.f32 %f0, 0f00000000;
-             setp.eq.u32 %p0, %r0, 0;
-             @%p0 cp.reduce.async.bulk.tensor.3d.global.shared::cta.add.tile.bulk_group [%rd0, {0, 0, 0}], [%r1];
-             mul.wide.u32 %rd1, %r0, 4;
-             add.u64 %rd1, %rd0, %rd1;
-             st.global.f32 [%rd1], %f0;
-             ret;"
-                .into(),
+        // Control: Hopper backward (`backward_of(Sm90a)`) passes `audit_protocol` cleanly with unpredicated
+        // `TmaReduceAdd`, `BulkCommit`, and `BulkWait` inside the elected `%p_done` block.
+        // Adding the already-true elected predicate `@%p_done` to any of those three instructions alone leaves
+        // runtime semantics unchanged, so rejection isolates `Program::lower`'s predicate ban.
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let (_, bwd) = backward_of(TargetSm::Sm90a);
+        let control = &bwd.module.kernels[0];
+        assert!(
+            audit_protocol(control, &bwd.formal_abi, facts, bwd.turns).is_ok(),
+            "Hopper backward control must pass audit_protocol"
         );
-        assert!(predicated_reduce.is_err(), "per-instruction predicated TMA reduce must be refused");
+        let base_stmts = control.body.stmts().unwrap();
+        for (label, matches_op) in [
+            ("TmaReduceAdd", (|i: &PtxInst| matches!(i, PtxInst::TmaReduceAdd { .. })) as fn(&PtxInst) -> bool),
+            ("BulkCommit", |i| matches!(i, PtxInst::BulkCommit)),
+            ("BulkWait", |i| matches!(i, PtxInst::BulkWait { .. })),
+        ] {
+            let mut stmts = base_stmts.to_vec();
+            let pos = stmts
+                .iter()
+                .position(|s| matches!(s, PtxStmt::Op { guard: None, inst } if matches_op(inst)))
+                .unwrap_or_else(|| panic!("expected unpredicated {label} in Hopper backward"));
+            if let PtxStmt::Op { guard, .. } = &mut stmts[pos] {
+                *guard = Some(crate::codegen::inst::Guard {
+                    pred: crate::codegen::inst::Reg::from("%p_done"),
+                    negated: false,
+                });
+            }
+            let mut mutated = control.clone();
+            mutated.body = crate::codegen::inst::PtxBody::from(stmts);
+            let err = audit_protocol(&mutated, &bwd.formal_abi, facts, bwd.turns)
+                .unwrap_err();
+            assert!(
+                err.contains("per-instruction predicate"),
+                "per-instruction predicated {label} must be refused by Program::lower: {err}"
+            );
+        }
     }
 }
