@@ -128,18 +128,7 @@ impl Layout {
 
     /// Checks that what an operation writes is apart from what else it uses.
     fn check_apart(&self, accesses: &[Access]) -> Result<(), RuntimeError> {
-        for (i, second) in accesses.iter().enumerate() {
-            for first in &accesses[..i] {
-                if first.writes() || second.writes() {
-                    let range = |access: &Access| {
-                        let slot = access.tensor;
-                        (self.addresses[slot], self.slots[slot].bytes)
-                    };
-                    apart(range(first), range(second))?;
-                }
-            }
-        }
-        Ok(())
+        apart_writes(accesses, |slot| ((), (self.addresses[slot], self.slots[slot].bytes)))
     }
 
     fn uses_arguments(&self, node: &Node) -> bool {
@@ -165,6 +154,23 @@ impl Layout {
             _ => return None,
         })
     }
+}
+
+/// Compare concrete addresses or intervals in the same symbolic allocation.
+pub(crate) fn apart_writes<T: Eq>(
+    accesses: &[Access],
+    range: impl Fn(usize) -> (T, (u64, u64)),
+) -> Result<(), RuntimeError> {
+    for (i, second) in accesses.iter().enumerate() {
+        let (base, span) = range(second.tensor);
+        for first in &accesses[..i] {
+            if first.writes() || second.writes() {
+                let (other, before) = range(first.tensor);
+                if base == other { apart(before, span)?; }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Checks that two ranges of memory, one of which is written, share none of it.
@@ -827,7 +833,7 @@ impl Graph {
             let mut found = Vec::new();
             collectives(&layout, &prepared.frame, &mut found);
             for collective in &found {
-                collective.among.status()?;
+                collective.among.capture_status()?;
             }
             if !found.is_empty() {
                 prepared.capture = Some(Capture::ready(gpu, found)?);

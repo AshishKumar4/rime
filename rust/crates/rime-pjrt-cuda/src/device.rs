@@ -1852,14 +1852,17 @@ mod tests {
             other.write(&[7; 8]).unwrap().wait().unwrap();
             tell.send(()).expect("the test waits to be told");
         });
-        let (view, ready) = cuda.view((0, Space::Device), (theirs.address(), 8), release, Some(1)).expect("a view");
+        let stream = cuda.external_stream(0).unwrap() as u64;
+        let (view, ready) = cuda.view((0, Space::Device), (theirs.address(), 8), release, Some(stream)).expect("a view");
         ready.wait().expect("the other's work");
         assert_eq!(view.address(), theirs.address());
         let mut bytes = [0; 8];
         view.read(0, &mut bytes).expect("its bytes");
         assert_eq!(bytes, [1, 2, 3, 4, 5, 6, 7, 8]);
+        let (legacy, ready) = cuda.view((0, Space::Device), (theirs.address(), 8), Box::new(|| ()), Some(1)).unwrap();
+        ready.wait().unwrap();
         view.write(&[9; 8]).expect("an event").wait().expect("a write");
-        theirs.read(0, &mut bytes).expect("its bytes");
+        legacy.read(0, &mut bytes).expect("its bytes");
         assert_eq!(bytes, [9; 8]);
         assert!(told.try_recv().is_err(), "let go of while a buffer holds it");
         // A stream may release its final reference while retiring work.

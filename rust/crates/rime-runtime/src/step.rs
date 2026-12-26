@@ -626,7 +626,6 @@ impl Step {
         if pairs.is_empty() {
             return Ok(());
         }
-        among.check()?;
         let ranks = among.ranks().len() as u64;
         let own = among.own();
         // A rank of a permutation may have nothing to give, or nothing to get.
@@ -706,14 +705,31 @@ impl Step {
             pieces.push(Piece { operand, route: Route::Uniform { kind, bytes }, received });
         }
         if pieces.is_empty() { return Ok(()); }
+        // The physical staging buffers will be disjoint even if the caller
+        // asked for overlapping results. Check logical spans first. Distinct
+        // argument roots are checked against each other at every binding.
+        let pairs = pieces.iter().map(|piece| (piece.operand, piece.received));
+        let mut accesses = rime_graph::placement::distribution(pairs, self.network());
+        if pieces.iter().any(|piece| self.needs_staging(piece.received)) {
+            crate::graph::apart_writes(&accesses, |slot| {
+                let (root, offset) = self.slots[slot].within.unwrap_or((slot, 0));
+                let bytes = self.slots[slot].bytes;
+                match &self.slots[root].tensor {
+                    Some(tensor) => (None, (tensor.storage().cu_deviceptr() + offset, bytes)),
+                    None => (Some(root), (offset, bytes)),
+                }
+            })?;
+        }
         let mut copies = Vec::new();
         for piece in &mut pieces {
             let to = piece.received;
             piece.received = self.receiver(to);
             if piece.received != to { copies.push((piece.received, to)); }
         }
-        let pairs = pieces.iter().map(|piece| (piece.operand, piece.received));
-        let accesses = rime_graph::placement::distribution(pairs, self.network());
+        if !copies.is_empty() {
+            let pairs = pieces.iter().map(|piece| (piece.operand, piece.received));
+            accesses = rime_graph::placement::distribution(pairs, self.network());
+        }
         self.push(accesses, Action::Send { pieces, among: Some(among.clone()) });
         for (from, to) in copies { self.deliver(from, to); }
         Ok(())
@@ -721,9 +737,13 @@ impl Step {
 
     /// Peer addresses must remain fixed, with a known mapping. Caller
     /// allocations can move or belong to a pool the runtime cannot grant.
-    fn receiver(&mut self, slot: usize) -> usize {
+    fn needs_staging(&self, slot: usize) -> bool {
         let root = &self.slots[Slot::root(&self.slots, slot)];
-        if root.argument.is_some() || root.tensor.as_ref().is_some_and(|t| t.pool.is_none() && !t.portable) {
+        root.argument.is_some() || root.tensor.as_ref().is_some_and(|t| t.pool.is_none() && !t.portable)
+    }
+
+    fn receiver(&mut self, slot: usize) -> usize {
+        if self.needs_staging(slot) {
             self.place(self.slots[slot].bytes)
         } else {
             slot

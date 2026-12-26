@@ -184,9 +184,13 @@ impl Communicator {
     /// The error it has met, such as a rank that is gone. Its collectives may then never end, and it is of no
     /// more use: graphs with its collectives are no longer replayed. The owner of a borrowed one is to abort it.
     pub fn status(&self) -> Result<(), RuntimeError> {
-        let Some(transport) = &self.0.transport else { return Ok(()); };
-        // SAFETY: the handle is live until `self` is dropped.
-        transport.with(|handle| unsafe { transport.nccl.status(handle) })
+        self.0.transport.as_ref().map_or(Ok(()), Transport::status)
+    }
+
+    /// Only NCCL capture needs a transport, and all ranks must agree
+    /// whether it is usable before any rank enters capture.
+    pub(crate) fn capture_status(&self) -> Result<(), RuntimeError> {
+        self.transport()?.status()
     }
 
     /// Ends the collectives that wait for a rank which will not come, whose results are then anything. It is of no
@@ -245,6 +249,11 @@ impl Communicator {
 }
 
 impl Transport {
+    fn status(&self) -> Result<(), RuntimeError> {
+        // SAFETY: the handle is live until `self` is dropped.
+        self.with(|handle| unsafe { self.nccl.status(handle) })
+    }
+
     fn check(&self) -> Result<(), RuntimeError> {
         match self.failed.get() {
             Some(&(call, code)) => self.nccl.check(call, code),
