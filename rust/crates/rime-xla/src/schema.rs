@@ -979,7 +979,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("out", "epilogue != stats_only"),
             opt_slot("stream_out", "residual != none"),
             req_slot("stat0"),
-            opt_slot("stat1", "kind == layernorm"),
+            opt_slot("stat1", "kind == layernorm || emit_msq"),
             opt_slot("scale_out", "epilogue == fp8_e4m3 || epilogue == row_quantize_fp8_e4m3"),
         ],
     },

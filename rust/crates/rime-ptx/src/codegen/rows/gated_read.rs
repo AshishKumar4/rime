@@ -475,7 +475,12 @@ pub fn emit_gated_read_ptx_with_facts(
                 spec.accurate,
             );
             if let Some(res_reg) = outs.first() {
-                body.push(format!("mov.f32 %f_st, {res_reg};"));
+                crate::codegen::hooks::emit::emit_round(
+                    &mut body,
+                    prog.outputs()[0].dtype,
+                    res_reg,
+                    "%f_st",
+                );
             }
         }
         if contiguous {

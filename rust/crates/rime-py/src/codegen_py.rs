@@ -1289,10 +1289,10 @@ fn codegen_plan_row_launch<'py>(
     gate_dtype=None,
     branch_dtype=None,
     has_total=false,
-    emit_msq=false,
     stat_is_inv=false,
     epilogue_hook=None,
     hook=None,
+    emit_msq=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_row_norm_ptx<'py>(
@@ -1323,10 +1323,10 @@ fn codegen_emit_row_norm_ptx<'py>(
     gate_dtype: Option<&str>,
     branch_dtype: Option<&str>,
     has_total: bool,
-    emit_msq: bool,
     stat_is_inv: bool,
     epilogue_hook: Option<&str>,
     hook: Option<&str>,
+    emit_msq: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let rk = match kind {
         "rmsnorm" => RowNormKind::RmsNorm,
@@ -1742,9 +1742,9 @@ fn codegen_emit_mixed_sources_ptx<'py>(
     uses_pdl=false,
     threads_per_block=0,
     row_width_hint=2048,
-    streams_prologue=None,
     hook=None,
     hook_outs=None,
+    streams_prologue=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_gated_read_ptx<'py>(
@@ -1761,9 +1761,9 @@ fn codegen_emit_gated_read_ptx<'py>(
     uses_pdl: bool,
     threads_per_block: u32,
     row_width_hint: u32,
-    streams_prologue: Option<&str>,
     hook: Option<&str>,
     hook_outs: Option<&str>,
+    streams_prologue: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let sm = parse_target_sm(target_sm)?;
     let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;

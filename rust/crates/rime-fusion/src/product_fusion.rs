@@ -43,7 +43,7 @@ pub(crate) struct GemmControls {
     persistent: bool,
     uses_pdl: bool,
     uses_clc: bool,
-    accurate: bool,
+    pub(crate) accurate: bool,
     requested_tile_m: u32,
     requested_tile_n: u32,
     requested_tile_k: u32,
@@ -69,6 +69,7 @@ impl Default for GemmControls {
 
 /// Parsed 2D dense or ragged grouped matrix multiplication geometry extracted from `Op::Dot`,
 /// plain `rime.gemm`, or plain `rime.grouped_gmm`.
+#[derive(Clone)]
 pub(crate) struct DenseMatmul {
     pub(crate) a_val: ValueId,
     pub(crate) b_val: ValueId,
@@ -131,7 +132,7 @@ pub fn fuse_products(
             let Some(splits) = deterministic_splits(mm.controls.requested_splits) else { continue };
             mm.controls.requested_splits = splits;
         }
-        if let Some(rep) = try_fuse_matmul_inner(
+        if let Some(found) = try_fuse_matmul_inner(
             graph,
             index,
             target,
@@ -142,12 +143,11 @@ pub fn fuse_products(
             &mm,
             require_hook,
             None,
-            0.0,
         ) {
-            for &nid in &rep.replaced_nodes {
+            for &nid in &found.replacement.replaced_nodes {
                 claimed.insert(nid);
             }
-            out.push(rep);
+            out.push(found.replacement);
         }
     }
     out
@@ -368,6 +368,14 @@ struct EpilogueCapture {
     nodes: Vec<NodeId>,
 }
 
+/// Result of fusing one dense/grouped matmul with a caller-supplied synthetic `prologue_a`.
+pub(crate) struct SyntheticGemmCandidate {
+    pub(crate) replacement: Replacement,
+    /// Net time delta on this consumer alone (`> 0` slower, `< 0` faster), excluding the
+    /// upstream producer's savings so the caller prices the full split group once.
+    pub(crate) cost_delta_seconds: f64,
+}
+
 /// Fuses one dense/grouped matmul with a caller-supplied synthetic `prologue_a` (such as a split
 /// `rime.row_norm_fwd` producer) while still capturing any fusible `prologue_b` and epilogue
 /// through the single product-fusion pipeline.
@@ -382,21 +390,8 @@ pub(crate) fn try_fuse_matmul_with_synthetic_a(
     dot_id: NodeId,
     mm: &DenseMatmul,
     synthetic_a: PrologueCapture,
-    extra_saved_a_seconds: f64,
-) -> Option<Replacement> {
-    let mut mm_adj = DenseMatmul {
-        a_val: mm.a_val,
-        b_val: mm.b_val,
-        out_val: mm.out_val,
-        grouped: mm.grouped,
-        m: mm.m,
-        n: mm.n,
-        k: mm.k,
-        row_dims: mm.row_dims.clone(),
-        b_kn: mm.b_kn,
-        mma_dtype: mm.mma_dtype,
-        controls: mm.controls,
-    };
+) -> Option<SyntheticGemmCandidate> {
+    let mut mm_adj = mm.clone();
     if options.deterministic && mm_adj.grouped.is_none() {
         mm_adj.controls.requested_splits = deterministic_splits(mm_adj.controls.requested_splits)?;
     }
@@ -411,7 +406,6 @@ pub(crate) fn try_fuse_matmul_with_synthetic_a(
         &mm_adj,
         true,
         Some(synthetic_a),
-        extra_saved_a_seconds,
     )
 }
 
@@ -427,8 +421,7 @@ fn try_fuse_matmul_inner(
     mm: &DenseMatmul,
     require_hook: bool,
     synthetic_a: Option<PrologueCapture>,
-    extra_saved_a_seconds: f64,
-) -> Option<Replacement> {
+) -> Option<SyntheticGemmCandidate> {
     let a_grid = TileGrid { rows: mm.m, cols: mm.k, row_dims: mm.row_dims.clone() };
     let b_grid = match mm.grouped {
         Some((_, groups)) => {
@@ -473,6 +466,7 @@ fn try_fuse_matmul_inner(
         (false, false, false),
     ];
 
+    let mut best_synthetic: Option<SyntheticGemmCandidate> = None;
     for (use_a, use_b, use_e) in variants {
         if has_synthetic_a && !use_a {
             continue;
@@ -534,8 +528,8 @@ fn try_fuse_matmul_inner(
             input_tiled_scales: false,
             round_pre_act: false,
         };
-        let plan_dense_actual = |spec: Stage4GemmSpec, h: Hooks<'_>| {
-            if let Ok(Some(pair)) = plan_stage4_gemm_pair(spec, target, h) {
+        let plan_dense_actual = |spec: Stage4GemmSpec, h: Hooks<'_>| match plan_stage4_gemm_pair(spec, target, h) {
+            Ok(Some(pair)) => {
                 let sums_req = GemmPlanRequest {
                     output_dtype: GemmOutputDType::F32,
                     epilogue: GemmEpilogue::Plain,
@@ -543,9 +537,10 @@ fn try_fuse_matmul_inner(
                     tiled_scales: false,
                     ..spec.req
                 };
-                return Ok((pair.sums, sums_req, true));
+                Ok((pair.sums, sums_req, true))
             }
-            plan_stage4_gemm_hooked(spec, target, h).map(|p| (p, spec.req, false))
+            Ok(None) => plan_stage4_gemm_hooked(spec, target, h).map(|p| (p, spec.req, false)),
+            Err(e) => Err(e),
         };
         let (fused_planned, fused_price_req, fused_is_split) = if mm.grouped.is_some() {
             let gspec = GroupedGemmSpec {
@@ -679,7 +674,8 @@ fn try_fuse_matmul_inner(
             !matches!(op, Op::Reshape | Op::Bitcast | Op::Broadcast { .. } | Op::Constant(_))
         };
         let mut saved_seconds = 0.0;
-        if options.use_cost_gate && (ca.is_some() || cb.is_some() || ce.is_some()) {
+        let mut cost_delta_seconds = 0.0;
+        if (options.use_cost_gate || has_synthetic_a) && (ca.is_some() || cb.is_some() || ce.is_some()) {
             let ce_materialized = ce.is_some_and(|e| {
                 e.nodes.iter().any(|&nid| is_materialized_op(&graph.node(nid).op))
             });
@@ -693,7 +689,7 @@ fn try_fuse_matmul_inner(
                 && ce_materialized
             {
                 let out_bytes = graph.value_shape(mm.out_val).byte_size().unwrap_or(0);
-                // Both `bare_lp` and `fused_lp` are quoted on `bare_req` below so `bare_s - fused_s`
+                // Both `bare_lp` and `fused_lp` are quoted on `bare_price_req` below so `bare_s - fused_s`
                 // measures only tile/stage/split differences (zero spurious GBDT step-function
                 // drift from `output_dtype`). Eliminating the intermediate `mm.out_val` buffer
                 // saves `2 * bytes(mm.out_val)` when private (write + read) or `bytes(mm.out_val)`
@@ -724,12 +720,19 @@ fn try_fuse_matmul_inner(
             let mut credited_pro_nodes: HashSet<NodeId> = HashSet::new();
             let mut any_pro_materialized = false;
             let mut replayed_bytes = 0u64;
+            let mut synthetic_side_bytes = 0u64;
             for (is_a, pro, target_val) in [(true, ca, mm.a_val), (false, cb, mm.b_val)] {
                 let Some(pro) = pro else {
                     continue;
                 };
                 if is_a && has_synthetic_a {
                     any_pro_materialized = true;
+                    for side in &pro.hook.sides {
+                        if let Some(sv) = side.value {
+                            synthetic_side_bytes = synthetic_side_bytes
+                                .saturating_add(graph.value_shape(sv).byte_size().unwrap_or(0));
+                        }
+                    }
                     continue;
                 }
                 let mat_nodes: Vec<NodeId> = pro
@@ -783,44 +786,80 @@ fn try_fuse_matmul_inner(
             let bw_bytes_per_s = crate::dram_bytes_per_sec(target);
             let launch_s = crate::kernel_launch_seconds(target);
             let unfused_extra_s = net_eliminated_kernels * launch_s
-                + (if has_synthetic_a { extra_saved_a_seconds } else { 0.0 })
-                + (boundary_saved_bytes as f64 - replayed_bytes as f64 - severed_bytes as f64)
+                + (boundary_saved_bytes as f64
+                    - replayed_bytes as f64
+                    - severed_bytes as f64
+                    - synthetic_side_bytes as f64)
                     / bw_bytes_per_s;
 
-            let quoted = if mm.grouped.is_some() {
-                Some(unfused_extra_s)
+            let bare_out_dt = wire_to_gemm_out_dtype(graph.value_shape(mm.out_val).dtype)
+                .unwrap_or(GemmOutputDType::Bf16);
+            let bare_req = GemmPlanRequest { output_dtype: bare_out_dt, ..req };
+            let bare_planned_res = if mm.grouped.is_some() {
+                let bare_gspec = GroupedGemmSpec {
+                    target_sm: target.target_sm,
+                    req: bare_req,
+                    b_kn: mm.b_kn,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                };
+                plan_grouped_gmm_called(
+                    bare_gspec,
+                    target,
+                    GroupedCall { hooks: Hooks::default(), first: false, scatter: false },
+                )
+                .ok()
+                .map(|p| (p, bare_req, false))
             } else {
-                let bare_out_dt = wire_to_gemm_out_dtype(graph.value_shape(mm.out_val).dtype)
-                    .unwrap_or(GemmOutputDType::Bf16);
-                let bare_req = GemmPlanRequest { output_dtype: bare_out_dt, ..req };
                 let bare_spec = Stage4GemmSpec { req: bare_req, ..dense_spec };
-                plan_dense_actual(bare_spec, Hooks::default())
-                    .ok()
-                    .and_then(|(bare_planned, bare_price_req, bare_is_split)| {
-                        let fused_lp = fused_planned.launch_plan.as_ref()?;
-                        let bare_lp = bare_planned.launch_plan.as_ref()?;
-                        // When both bare and fused take the same launch shape (both split-K or both whole),
-                        // quote both on `bare_price_req` so `bare_s - fused_s` isolates tile/stage/read
-                        // differences without spurious output-dtype drift; account for finish launch when
-                        // only one side splits K.
-                        let (q_fused_req, finish_delta) = if fused_is_split == bare_is_split {
-                            (bare_price_req, 0.0)
-                        } else {
-                            let finish_s = launch_s
-                                + (mm.m as f64 * mm.n as f64 * 6.0) / bw_bytes_per_s;
-                            (fused_price_req, if fused_is_split { finish_s } else { -finish_s })
-                        };
-                        let fused_s = gemm_plan_seconds(&q_fused_req, fused_lp, &target, hooks.reads()).ok()??
-                            + finish_delta;
-                        let bare_s = gemm_plan_seconds(&bare_price_req, bare_lp, &target, GemmReads::NONE).ok()??;
-                        Some((bare_s + unfused_extra_s) - fused_s)
-                    })
+                plan_dense_actual(bare_spec, Hooks::default()).ok()
             };
-            let Some(quoted_saved) = quoted else {
-                continue;
-            };
-            saved_seconds = quoted_saved;
-            if saved_seconds <= 0.0 {
+            let quoted = bare_planned_res.and_then(|(bare_planned, bare_price_req, bare_is_split)| {
+                let fused_lp = fused_planned.launch_plan.as_ref()?;
+                let bare_lp = bare_planned.launch_plan.as_ref()?;
+                let (q_fused_req, finish_delta) = if fused_is_split == bare_is_split {
+                    (bare_price_req, 0.0)
+                } else {
+                    let sum_elem = if req.epilogue.is_gated_packed() { 8.0 } else { 4.0 };
+                    let (out_elem, ep_side_bytes) = if fused_is_split {
+                        let sb: u64 = ce.map_or(0, |e| {
+                            e.hook
+                                .sides
+                                .iter()
+                                .filter_map(|s| s.value)
+                                .map(|v| graph.value_shape(v).byte_size().unwrap_or(0))
+                                .sum()
+                        });
+                        (f64::from(req.output_dtype.element_bytes()), sb as f64)
+                    } else {
+                        (f64::from(bare_out_dt.element_bytes()), 0.0)
+                    };
+                    let finish_s = launch_s
+                        + (mm.m as f64 * mm.n as f64 * (sum_elem + out_elem) + ep_side_bytes)
+                            / bw_bytes_per_s;
+                    (fused_price_req, if fused_is_split { finish_s } else { -finish_s })
+                };
+                let fused_s = gemm_plan_seconds(&q_fused_req, fused_lp, &target, hooks.reads()).ok()??
+                    + finish_delta;
+                let bare_s = gemm_plan_seconds(&bare_price_req, bare_lp, &target, GemmReads::NONE).ok()??;
+                Some((fused_s - bare_s) - unfused_extra_s)
+            });
+            match quoted {
+                Some(delta_s) => {
+                    cost_delta_seconds = delta_s;
+                    saved_seconds = -delta_s;
+                }
+                None => {
+                    if options.use_cost_gate {
+                        continue;
+                    }
+                    cost_delta_seconds = -unfused_extra_s;
+                    saved_seconds = unfused_extra_s;
+                }
+            }
+            if !has_synthetic_a && options.use_cost_gate && saved_seconds <= 0.0 {
                 continue;
             }
         }
@@ -886,10 +925,24 @@ fn try_fuse_matmul_inner(
             hardware_flops: 0.0,
         };
         if admit(&candidate) {
-            return Some(candidate);
+            if !has_synthetic_a {
+                return Some(SyntheticGemmCandidate {
+                    replacement: candidate,
+                    cost_delta_seconds,
+                });
+            }
+            if best_synthetic
+                .as_ref()
+                .is_none_or(|b| cost_delta_seconds < b.cost_delta_seconds)
+            {
+                best_synthetic = Some(SyntheticGemmCandidate {
+                    replacement: candidate,
+                    cost_delta_seconds,
+                });
+            }
         }
     }
-    None
+    best_synthetic
 }
 
 /// Walks backward from a GEMM operand (`target_val`) along a linear chain of entrywise/cast/

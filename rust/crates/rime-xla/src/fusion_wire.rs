@@ -1504,7 +1504,8 @@ mod tests {
                     g.outputs = vec![out[0]];
                     let p = assert_all_plan_and_compile(&g, &["rime.row_norm_fwd", "rime.gemm"]);
                     assert!(p.replacements[0].attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("stats_only".into())));
-                    assert!(!p.replacements[0].attrs.iter().any(|(k, _)| k == "emit_msq"));
+                    assert!(p.replacements[0].attrs.iter().any(|(k, v)| k == "emit_msq" && *v == AttrVal::Bool(true)));
+                    assert_eq!(p.replacements[0].results.len(), 2);
                     assert_eq!(p.replacements[1].operands.len(), 4);
                 }
                 "master" => {
@@ -1573,9 +1574,12 @@ mod tests {
                     g.outputs = vec![out[0], bwd[0], bwd[1]];
                     let p = assert_all_plan_and_compile(
                         &g,
-                        &["rime.row_norm_fwd", "rime.gemm", "rime.row_norm_bwd"],
+                        &["rime.row_norm_fwd", "rime.gemm"],
                     );
-                    assert!(p.replacements[2].attrs.iter().any(|(k, v)| k == "stat_is_inv" && *v == AttrVal::Bool(true)));
+                    assert!(p.replacements[0].attrs.iter().any(|(k, v)| k == "emit_msq" && *v == AttrVal::Bool(true)));
+                    assert_eq!(p.replacements[0].results.len(), 2);
+                    assert!(p.replacements[0].results[0].value.is_none());
+                    assert_eq!(p.replacements[0].results[1].value, Some(msq_val));
                 }
                 "train_escaped" => {
                     let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1536])]);
@@ -1591,6 +1595,7 @@ mod tests {
                     g.outputs = vec![out[0], msq_val];
                     let p = assert_all_plan_and_compile(&g, &["rime.row_norm_fwd", "rime.gemm"]);
                     assert!(p.replacements[0].attrs.iter().any(|(k, v)| k == "emit_msq" && *v == AttrVal::Bool(true)));
+                    assert_eq!(p.replacements[0].results.len(), 2);
                 }
                 _ => unreachable!(),
             }
@@ -1654,8 +1659,149 @@ mod tests {
             &["rime.row_norm_fwd", "rime.gemm", "rime.gated_read"],
         );
         assert_eq!(hc_plan.replacements.len(), 3);
+        assert_eq!(hc_plan.replacements[0].results.len(), 3);
+        assert!(hc_plan.replacements[0].attrs.iter().any(|(k, v)| k == "emit_msq" && *v == AttrVal::Bool(true)));
         assert!(hc_plan.replacements[2].attrs.iter().any(|(k, _)| k == "streams_prologue"));
         assert!(hc_plan.replacements[1].operands.iter().any(|s| s.composite_dims == [512, 4]));
         assert!(hc_plan.replacements[2].operands.iter().any(|s| s.composite_dims == [512, 4]));
+
+        // (iii) Precision preservation: `accurate=true` RMSNorm must propagate `accurate=true` to
+        // consumers rematerializing `rsqrt(msq)`.
+        let mut ag = Graph::default();
+        let (_, ax) = ag.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
+        let (_, asc) = ag.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024])]);
+        let (_, aw) = ag.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1536])]);
+        let (_, anorm) = ag.push_node(
+            Op::Composite {
+                name: "rime.row_norm_fwd".into(),
+                version: 1,
+                attrs: vec![
+                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                    ("accurate".into(), AttrVal::Bool(true)),
+                    ("eps".into(), AttrVal::F64(1e-6)),
+                ],
+            },
+            vec![ax[0], asc[0]],
+            vec![
+                Shape::new(FusionDtype::Bf16, [512, 1024]),
+                Shape::new(FusionDtype::F32, [512]),
+            ],
+        );
+        let (_, aout) = ag.push_node(
+            Op::Composite {
+                name: "rime.gemm".into(),
+                version: 1,
+                attrs: vec![
+                    ("b_layout".into(), AttrVal::Str("kn".into())),
+                    ("accurate".into(), AttrVal::Bool(false)),
+                ],
+            },
+            vec![anorm[0], aw[0]],
+            vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
+        );
+        ag.outputs = vec![aout[0]];
+        let aplan = assert_all_plan_and_compile(&ag, &["rime.row_norm_fwd", "rime.gemm"]);
+        assert!(
+            aplan.replacements[1]
+                .attrs
+                .iter()
+                .any(|(k, v)| k == "accurate" && *v == AttrVal::Bool(true)),
+            "accurate=true RMSNorm must propagate accurate=true to consumer GEMM: {:?}",
+            aplan.replacements[1].attrs
+        );
+
+        // (iv) Dtype-changing `Op::Bitcast` (`bf16 -> f16`) is NOT a shape-only view and must NOT
+        // be traversed or deleted by `rms_split_fusion`.
+        let mut bg = Graph::default();
+        let (_, bx) = bg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
+        let (_, bsc) = bg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024])]);
+        let (_, bw) = bg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::F16, [1024, 1536])]);
+        let (_, bnorm) = bg.push_node(
+            Op::Composite {
+                name: "rime.row_norm_fwd".into(),
+                version: 1,
+                attrs: vec![
+                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                    ("eps".into(), AttrVal::F64(1e-6)),
+                ],
+            },
+            vec![bx[0], bsc[0]],
+            vec![
+                Shape::new(FusionDtype::Bf16, [512, 1024]),
+                Shape::new(FusionDtype::F32, [512]),
+            ],
+        );
+        let (_, bcast) = bg.push_node(Op::Bitcast, vec![bnorm[0]], vec![Shape::new(FusionDtype::F16, [512, 1024])]);
+        let (_, bout) = bg.push_node(
+            Op::Composite {
+                name: "rime.gemm".into(),
+                version: 1,
+                attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
+            },
+            vec![bcast[0], bw[0]],
+            vec![Shape::new(FusionDtype::F16, [512, 1536])],
+        );
+        bg.outputs = vec![bout[0]];
+        let bplan = rewrite_graph_admitted(&bg, target, &RewriteOptions::default()).unwrap();
+        assert!(
+            bplan.replacements.is_empty(),
+            "dtype-changing Bitcast must block rms_split, got {:?}",
+            bplan.replacements
+        );
+
+        // (v) Cost-gate losing case: 4-way wide GEMM fan-out (`[512, 1024] @ [1024, 4096]` x 4)
+        // sharing one `row_norm_fwd`. Pricing the full group ONCE sums all 4 consumers' non-TMA
+        // staging penalties against the single eliminated `y` write (`net_saved <= 0`, rejected
+        // under `use_cost_gate = true`, while `use_cost_gate = false` splits all 5 composites).
+        let mut lg = Graph::default();
+        let (_, lx) = lg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
+        let (_, lsc) = lg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024])]);
+        let (_, lnorm) = lg.push_node(
+            Op::Composite {
+                name: "rime.row_norm_fwd".into(),
+                version: 1,
+                attrs: vec![
+                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                    ("eps".into(), AttrVal::F64(1e-6)),
+                ],
+            },
+            vec![lx[0], lsc[0]],
+            vec![
+                Shape::new(FusionDtype::Bf16, [512, 1024]),
+                Shape::new(FusionDtype::F32, [512]),
+            ],
+        );
+        let mut louts = Vec::with_capacity(4);
+        for p_idx in 0..4u32 {
+            let (_, lw) = lg.push_node(
+                Op::Parameter(2 + p_idx),
+                vec![],
+                vec![Shape::new(FusionDtype::Bf16, [1024, 4096])],
+            );
+            let (_, lout) = lg.push_node(
+                Op::Composite {
+                    name: "rime.gemm".into(),
+                    version: 1,
+                    attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
+                },
+                vec![lnorm[0], lw[0]],
+                vec![Shape::new(FusionDtype::Bf16, [512, 4096])],
+            );
+            louts.push(lout[0]);
+        }
+        lg.outputs = louts;
+        let lplan_gated = rewrite_graph_admitted(&lg, target, &RewriteOptions::default()).unwrap();
+        assert!(
+            lplan_gated.replacements.is_empty(),
+            "unprofitable 4-way wide-GEMM fan-out split must be rejected by whole-group cost gate: {:?}",
+            lplan_gated.replacements
+        );
+        let lplan_ungated = rewrite_graph_admitted(
+            &lg,
+            target,
+            &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() },
+        )
+        .unwrap();
+        assert_eq!(lplan_ungated.replacements.len(), 5);
     }
 }
