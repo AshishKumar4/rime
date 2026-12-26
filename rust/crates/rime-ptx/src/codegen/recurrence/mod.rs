@@ -4456,6 +4456,7 @@ mod tests {
             let nc = if table_chunks == 0 { spans.len() } else { table_chunks };
             let forked = !forks.is_empty();
             let documents = if entries { forks.len() } else { 0 };
+            let frames = super::heads::SlotFrames::new(nc * hv_n, if entries { dk_c } else { 0 });
             // The forks table, `[1, NC, 2]` words: each chunk's slot entered and held slot left, then none; with
             // entries a third, the document whose entry write the chunk adds (each forked chunk a document's).
             let fork_bytes: Vec<u8> = (0..table_chunks)
@@ -4522,6 +4523,7 @@ mod tests {
                                 _ => stored[load - 1 - given].clone(),
                             };
                             if entries {
+                                frames.apply(ch * hv_n + h, &mut h_cur, dv_c, false);
                                 let at = entry_at(ch, h);
                                 h_cur.iter_mut().zip(&entry_writes[at..]).for_each(|(x, &e)| *x += f64::from(e));
                             }
@@ -4666,12 +4668,13 @@ mod tests {
                     match forks.get(ch) {
                         // A forked document's slot takes the gradient of the state it entered.
                         Some(&(load, _)) if load >= 0 => {
+                            if entries {
+                                ref_dentries[entry_at(ch, h)..][..dk_c * dv_c].copy_from_slice(&dh_exit);
+                                frames.apply(ch * hv_n + h, &mut dh_exit, dv_c, true);
+                            }
                             if load > 0 {
                                 let at = slot_at(load as usize - 1, h);
                                 ref_dslots[at..at + dk_c * dv_c].iter_mut().zip(&dh_exit).for_each(|(s, x)| *s += x);
-                            }
-                            if entries {
-                                ref_dentries[entry_at(ch, h)..][..dk_c * dv_c].copy_from_slice(&dh_exit);
                             }
                             dh_exit = vec![0.0; dk_c * dv_c];
                         }
@@ -4722,7 +4725,8 @@ mod tests {
                     requested_key_heads: hk_n as u32,
                     requested_chunks: table_chunks as u32,
                     reads: false,
-                    slots: ChunkSlots { entries: documents as u32, ..ChunkSlots::of(given as u32, held as u32) },
+                    slots: ChunkSlots { entries: documents as u32, turns: frames.pairs as u32,
+                                        ..ChunkSlots::of(given as u32, held as u32) },
                     gated: false,
                     readout: ChunkReadout::After,
                     wide: false,
@@ -4765,6 +4769,8 @@ mod tests {
                 if entries {
                     params.push(("p_dentries", ParamVal::Buf(12)));
                     buffers.push(f32_bytes(&vec![7.0; documents * hv_n * dk_c * dv_c]));
+                    params.push(("p_turns", ParamVal::Buf(13)));
+                    buffers.push(f32_bytes(&frames.data));
                 }
                 let r1 = run_ptx_grid(
                     &k1.ptx_text,

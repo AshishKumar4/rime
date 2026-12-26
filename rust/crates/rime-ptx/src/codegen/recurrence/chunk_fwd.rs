@@ -1069,7 +1069,7 @@ fn plan_chunk_fwd_h_internal(
         arg_specs.push(g);
     }
     let state = head_state(hv, dk, dv);
-    let ChunkSlots { given, held, entries, independent } = spec.slots;
+    let ChunkSlots { given, held, entries, independent, .. } = spec.slots;
     if req.has_state_in {
         // A forked call's given memories in the entering state's place (`ChunkSlots`).
         params.push(pointer("p_h0"));
@@ -1304,6 +1304,14 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                 }
                 emit_block_element(body, base, dv);
                 body.push(format!("@%p_in ld.global.v4.f32 {{{quad}}}, [%rd_ptr];"));
+                if spec.slots.turns > 0 {
+                    super::heads::emit_slot_turn(body, spec.slots.turns, &QUAD, false, |body, peer| {
+                        body.push("xor.b32 %r_lr, %r_lr, 1;".into());
+                        emit_slot_element(body, dv);
+                        body.push(format!("@%p_turn ld.global.v4.f32 {{{}}}, [%rd_ptr];", peer.join(", ")));
+                        body.push("xor.b32 %r_lr, %r_lr, 1;".into());
+                    });
+                }
             }
             if add_entry {
                 emit_entry_element(body, (dk, dv));
@@ -3696,6 +3704,7 @@ mod tests {
                 // An independent prompt may span chunks. Its terminal chunk stores the
                 // result, and every other slot (including padding) must be zero.
                 let held = if independent { table_chunks } else { 2 };
+                let frames = super::super::heads::SlotFrames::new(heads * table_chunks, if entered { dk } else { 0 });
                 let row_forks = if independent {
                     [
                         [(2, 1), (1, 0), (-1, 0), (-1, 4), (0, 5), (-1, 0)],
@@ -3735,6 +3744,7 @@ mod tests {
                                 _ => want_held[slot_at(b, load - 1 - given, held, head)..][..dk * dv].to_vec(),
                             };
                             if entered {
+                                frames.apply((b * table_chunks + chunk) * HEADS + head, &mut hs, dv, false);
                                 let at = slot_at(b, document_of(b, chunk) as usize, documents, head);
                                 hs.iter_mut().zip(&entries[at..at + dk * dv]).for_each(|(x, &e)| *x += f64::from(e));
                             }
@@ -3774,6 +3784,7 @@ mod tests {
                 let mut spec = tabled(h_spec(sm, decay, t as u32, dk as u32, dv as u32));
                 if forked {
                     spec.slots = ChunkSlots { entries: if entered { documents as u32 } else { 0 },
+                                              turns: frames.pairs as u32,
                                               independent,
                                               ..ChunkSlots::of(given as u32, held as u32) };
                 }
@@ -3805,6 +3816,8 @@ mod tests {
                     names.extend(["p_forks", "p_held"]);
                     buffers.extend([forks, f32_bytes(&vec![SENTINEL; BATCH * held * HEADS * dk * dv])]);
                     if entered {
+                        names.push("p_turns");
+                        buffers.push(f32_bytes(&frames.data));
                         names.push("p_entries");
                         buffers.push(f32_bytes(&entries));
                     }

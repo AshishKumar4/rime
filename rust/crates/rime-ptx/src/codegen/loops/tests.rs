@@ -68,12 +68,11 @@ fn one(inputs: Vec<Buffer>, output: Buffer, part: Part) -> Loops {
 /// Aligned to a vector, and not.
 const SHIFTS: [u64; 2] = [0, 8];
 
-/// Loops whose many clusters the audit runs every one of, as a step's merged updates of a layer's weights are, to reach a
-/// part in the middle that a warp's threads fold, run again at moved starts on their first few clusters and their last
-/// only: those are where what a buffer's start decides can differ, and the launch showed its results whole already. Each
-/// buffer, which the kernel looks at the start of before it moves vectors of it, needs only its element's start.
+/// A warp fold between two long runs of pointwise work, as in an optimizer
+/// update. The focused and exhaustive audits must agree on alignment and
+/// hazards. Moving each buffer's address must not cause another grid sweep.
 #[test]
-fn many_clusters_run_once_and_again_at_moved_starts_only_where_they_differ() {
+fn a_middle_warp_fold_is_audited_without_sweeping_the_grid() {
     let target = TargetSm::Sm90a;
     let facts = NvidiaTargetFacts::for_sm(target).expect("a catalogued target");
     // Enough that each thread moves a vector of four.
@@ -106,10 +105,26 @@ fn many_clusters_run_once_and_again_at_moved_starts_only_where_they_differ() {
     };
     let kernel = emit(&loops, target).expect("a kernel");
     let GridDimRule::Fixed(grid) = kernel.formal_abi.grid_rules[0] else { unreachable!("loops have a grid of their own") };
-    let audited = crate::codegen::protocol::audit_protocol(&kernel.module.kernels[0], &kernel.formal_abi, facts, kernel.turns)
+    let audit = |entry: &PtxKernel| crate::codegen::protocol::audit_protocol(entry, &kernel.formal_abi, facts, kernel.turns)
         .expect("a synchronized kernel");
-    assert!(audited.clusters < 2 * grid as usize, "{} clusters run, of a grid of {grid}", audited.clusters);
+    let mut entry = kernel.module.kernels[0].clone();
+    let audited = audit(&entry);
+    entry.body.fold_blocks.clear();
+    let swept = audit(&entry);
+    assert!(audited.clusters < grid as usize);
+    assert!((grid as usize..2 * grid as usize).contains(&swept.clusters));
+    assert_eq!(audited.defects, swept.defects);
+    assert_eq!(audited.starts, swept.starts);
     assert_eq!((&audited.starts.args[..], &audited.starts.rets[..]), (&[4; 3][..], &[4; 3][..]));
+
+    // A hole in the middle output must still fail, including where the
+    // last step repeats an earlier store so the write count looks right.
+    let mut short = loops;
+    short.outputs[2].count += 1;
+    assert!(emit(&short, target).is_err());
+    short.outputs[2].count = rows;
+    short.parts[1].stores[0].at = Index::dim(0).rem(rows - 1, &[rows]);
+    assert!(emit(&short, target).is_err());
 }
 
 #[test]

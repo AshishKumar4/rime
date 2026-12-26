@@ -194,6 +194,8 @@ pub enum Op {
     /// One pass of a sort along the last dimension, in kernels: runs that are sorted become longer ones.
     Merge { body: usize, pass: Pass },
     Dot(Dot),
+    /// A row-partitioned product with exclusive row offsets, or its weight gradient.
+    Grouped(Grouped),
     /// The inputs, then a start value for each; `body` combines what is so far with one more of each.
     Reduce { dims: Vec<usize>, body: usize },
     While { condition: usize, body: usize },
@@ -205,6 +207,8 @@ pub enum Op {
     /// Each result is the operand at its place.
     #[default]
     Same,
+    /// The same values, with their producers and consumers optimized separately.
+    Barrier,
     /// The operand, kept in this memory: as `annotate_device_placement` asks, which JAX writes to offload what is kept
     /// for the way back to the host and to bring it back (`spaces`).
     Place(Space),
@@ -225,6 +229,16 @@ pub enum Op {
     Recv { channel: i64 },
     /// Something this crate has no meaning for.
     Unknown(String),
+}
+
+/// Each group takes a consecutive range of rows. A forward product reads
+/// weights in KN order, an input gradient in NK order. A weight gradient
+/// reduces matching token rows of its two operands into one matrix per group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grouped {
+    Forward,
+    Input,
+    Weight,
 }
 
 /// Slices of a tensor, which start where another tensor has it.
@@ -793,6 +807,14 @@ impl Builder {
         let shape = |builder: &Self, value: Value| builder.values[value].clone();
         let known = self.values.len();
         let mut done = None;
+        if let Op::Grouped(kind) = node.op {
+            let attrs = self.composite_attrs(op).expect("a parsed ragged product");
+            let precision = attrs.iter().find(|(key, _)| key == "precision_config").map(|(_, id)| *id);
+            let tf32 = self.allows_tf32(precision);
+            let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
+            maker.grouped(kind, &node, tf32);
+            done = Some(maker.nodes);
+        }
         let name = match &node.op {
             Op::Unknown(name) => name.clone(),
             _ => String::new(),
@@ -1333,7 +1355,7 @@ impl Builder {
                 let bodies: Vec<usize> = (0..count).map(|nth| self.region(op, nth)).collect::<Result<_, _>>()?;
                 (*index == Shape::scalar(Element::S32) && count > 0).then_some(Op::Case { bodies })
             }
-            ("optimization_barrier", _, _) => (ins == outs).then_some(Op::Same),
+            ("optimization_barrier", _, _) => (ins == outs).then_some(Op::Barrier),
             ("create_token" | "after_all", _, [out]) => {
                 (*out == Shape::token() && ins.iter().all(|shape| *shape == Shape::token())).then_some(Op::After)
             }
@@ -1379,6 +1401,9 @@ impl Builder {
                 let name = self.text(op, "name")?;
                 let version = self.attr(op, "version").map_or(Ok(0), |_| self.integer(op, "version"))?;
                 let version = u32::try_from(version).or_else(|_| self.unfit(op, "version"))?;
+                if name == "chlo.ragged_dot" && version == 1 && let Some(kind) = self.grouped(op, ins, outs) {
+                    return Ok(Op::Grouped(kind));
+                }
                 match self.settings(op, &name)? {
                     Some(attrs) => Some(Op::Composite(Composite { name, version, attrs, function })),
                     None => Some(Op::Call { function }),
@@ -1410,8 +1435,58 @@ impl Builder {
         Space::named(name).ok_or_else(|| Error::unimplemented(format!("memory of kind {name}")))
     }
 
-    /// A foreign composite can have attributes outside the kernel ABI, e.g. the nested
-    /// dimension lists of chlo.ragged_dot. Its semantics are its decomposition, just as
+    fn composite_attrs(&self, op: OpId) -> Option<&[(String, AttrId)]> {
+        match &self.module.attrs[self.attr(op, "composite_attributes")?] {
+            Attr::Dict(fields) => Some(fields),
+            _ => None,
+        }
+    }
+
+    /// Portable StableHLO stores CHLO's six dimension lists as an array
+    /// of dense integer attributes. Recognize the normalized matrix cases
+    /// by their dimensions, never by a decomposition symbol or its spelling.
+    fn grouped(&self, op: OpId, ins: &[Shape], outs: &[Shape]) -> Option<Grouped> {
+        let ([a, b, sizes], [out]) = (ins, outs) else { return None };
+        if !matches!(a.element, Element::F32 | Element::F16 | Element::Bf16)
+            || a.element != b.element || !(out.element == a.element || out.element == Element::F32)
+            || !matches!(sizes.element, Element::S32 | Element::S64)
+        {
+            return None;
+        }
+        let fields = self.composite_attrs(op)?;
+        let (_, dims) = fields.iter().find(|(key, _)| key == "ragged_dot_dimension_numbers")?;
+        let Attr::Array(lists) = &self.module.attrs[*dims] else { return None };
+        let [la, lb, lc, rc, ragged, group] = lists[..] else { return None };
+        let (batch, groups) = sizes.dims.split_last().map(|(&n, batch)| (batch, n))?;
+        let rows = batch.len() as i64;
+        let expected: Vec<_> = (0..rows).collect();
+        if self.listed(la)? != expected || self.listed(lb)? != expected || self.listed(ragged)? != [rows] {
+            return None;
+        }
+        let [tokens, k] = a.dims.strip_prefix(batch)? else { return None };
+        i32::try_from(*tokens).ok()?;
+        let b = b.dims.strip_prefix(batch)?;
+        let (lc, rc, group) = (self.listed(lc)?, self.listed(rc)?, self.listed(group)?);
+        match b {
+            [g, x, y] if *g == groups && lc == [rows + 1] && group == [rows] => {
+                let (kind, n) = if rc == [rows + 1] && x == k {
+                    (Grouped::Forward, *y)
+                } else if rc == [rows + 2] && y == k {
+                    (Grouped::Input, *x)
+                } else {
+                    return None;
+                };
+                (out.dims.strip_prefix(batch)? == [*tokens, n]).then_some(kind)
+            }
+            [t, n] if t == tokens && lc == [rows] && rc == [rows] && group.is_empty() => {
+                (out.dims.strip_prefix(&[groups])?.strip_prefix(batch)? == [*k, *n]).then_some(Grouped::Weight)
+            }
+            _ => None,
+        }
+    }
+
+    /// A foreign composite can have attributes outside the kernel ABI.
+    /// Its semantics are its decomposition, just as
     /// when no kernel takes it. Never send a kernel a partial set of attributes.
     fn settings(&self, op: OpId, composite: &str) -> Result<Option<Vec<(String, Setting)>>, Error> {
         let Some(attr) = self.attr(op, "composite_attributes") else {
@@ -1652,10 +1727,16 @@ impl Builder {
     /// Whether `op`, a product or a convolution, lets floats of 32 bits be rounded to TF32 for their products: where it
     /// asks no more than `HIGH` precision of either operand.
     fn lets_tf32(&self, op: OpId) -> bool {
-        let Some(attr) = self.attr(op, "precision_config") else {
+        self.allows_tf32(self.attr(op, "precision_config"))
+    }
+
+    fn allows_tf32(&self, attr: Option<AttrId>) -> bool {
+        let Some(attr) = attr else {
             return true;
         };
-        let highest = |attr: &AttrId| matches!(&self.module.attrs[*attr], Attr::Case(case) if case == "HIGHEST");
+        let highest = |attr: &AttrId| {
+            matches!(&self.module.attrs[*attr], Attr::Case(case) | Attr::String(case) if case == "HIGHEST")
+        };
         match &self.module.attrs[attr] {
             Attr::Array(levels) => !levels.iter().any(highest),
             _ => true,

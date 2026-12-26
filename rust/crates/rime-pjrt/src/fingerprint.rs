@@ -165,6 +165,8 @@ impl Writer<'_> {
             Op::DynamicSlice => self.out.write_str("dynamic slice"),
             Op::DynamicUpdateSlice => self.out.write_str("dynamic update slice"),
             Op::Same => self.out.write_str("same"),
+            Op::Barrier => self.out.write_str("barrier"),
+            Op::Grouped(kind) => self.out.write_str(&format!("grouped {kind:?}")),
             Op::Place(space) => self.out.write_str(&format!("place in {}", space.name())),
             Op::PartitionId => self.out.write_str("partition id"),
             Op::After => self.out.write_str("after"),

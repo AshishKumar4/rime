@@ -4652,6 +4652,18 @@
         "number": 8192
       },
       {
+        "name": "tensor.fmaPerCycle4",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hgx-b200",
+          "loc": "HGX B200: FP4 tensor 144 PFLOPS sparse, 72 dense, for eight GPUs"
+        },
+        "note": "twice the FP8 rate, as the dense FP4 rate is twice FP8's 36 PFLOPS",
+        "number": 16384
+      },
+      {
         "name": "tensor.fmaPerCycleF64",
         "kind": "inferred",
         "measuredOn": null,
@@ -5267,6 +5279,18 @@
         },
         "note": "",
         "number": 8192
+      },
+      {
+        "name": "tensor.fmaPerCycle4",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hgx-b200",
+          "loc": "HGX B300: FP4 tensor 144 PFLOPS sparse, 108 dense, for eight GPUs"
+        },
+        "note": "a K=64 MMA at the B200's rate; the dense peak's 24576 is K=96's, which the engine does not model",
+        "number": 16384
       },
       {
         "name": "tensor.fmaPerCycleF64",

@@ -200,6 +200,7 @@ fn steps(
                 memory[writes[0]].clone_from(&ins[0]);
             }
             Action::Zero => memory[writes[0]].fill(0),
+            Action::Barrier => continue,
             &Action::Transfer { channel, to_host } => {
                 let sizes = writes.iter().map(|id| compiled.tensors[*id].shape.bytes());
                 let ins: Vec<_> = ins.into_iter().map(Rc::new).collect();
@@ -242,6 +243,7 @@ fn steps(
                     let goes_on = match until {
                         Until::Count(count) => taken < *count,
                         Until::Zero(flag) => memory[*flag].iter().any(|byte| *byte != 0),
+                        Until::Choice => taken == 0,
                     };
                     if !goes_on {
                         break;
@@ -1503,7 +1505,7 @@ fn a_pool_written_between_transposes_of_an_axis_of_one_is_written_in_place() {
     assert!(found == want);
     assert_eq!(compiled.aliases, [Some(0), None, None]);
     // Of the pool's bytes, none more than the rows and their places.
-    assert!(compiled.plan.bytes < 2 * 33 * 16 * 32 * 4, "{}", compiled.plan.bytes);
+    assert!(compiled.workspace < 2 * 33 * 16 * 32 * 4, "{}", compiled.workspace);
 }
 
 /// What constants alone make is made before the program runs, and an operation alike to one before it is that one: a
@@ -2904,6 +2906,88 @@ fn what_rime_recognizes_runs_as_its_kernel() {
     }
 }
 
+/// A skipped expert and an unassigned token must never contribute to a
+/// gradient. The three products share the same partition of the token rows.
+#[test]
+fn grouped_products_use_only_their_assigned_tokens() {
+    use crate::program::Grouped;
+    use rime_xla::schema::{COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM};
+
+    for (element, batches, k, n) in [(Element::Bf16, 1u64, 32u64, 64u64), (Element::F32, 2, 3, 5)] {
+        let mut maker = Maker::new(1);
+        let shape = |tail: &[u64]| if batches == 1 { tail.to_vec() } else { [&[batches][..], tail].concat() };
+        let x = maker.param(element, &shape(&[8, k]));
+        let y = maker.param(element, &shape(&[8, n]));
+        let weights = maker.param(element, &shape(&[3, k, n]));
+        let sizes = maker.param(Element::S32, &shape(&[3]));
+        let mut outputs = Vec::new();
+        for (kind, a, b, dims) in [
+            (Grouped::Forward, x, weights, shape(&[8, n])),
+            (Grouped::Input, y, weights, shape(&[8, k])),
+            (Grouped::Weight, x, y, [&[3][..], &shape(&[k, n])].concat()),
+        ] {
+            let result = maker.value(Element::F32, &dims);
+            let node = Node { op: Op::Grouped(kind), operands: vec![a, b, sizes], results: vec![result], captures: vec![] };
+            let mut writer = crate::composed::Maker {
+                values: &mut maker.program.values, bodies: &mut maker.program.bodies, nodes: Vec::new(),
+            };
+            writer.grouped(kind, &node, false);
+            let nodes = writer.nodes;
+            maker.program.bodies[0].nodes.extend(nodes);
+            outputs.push(result);
+        }
+        let program = maker.returns(&outputs);
+        let value = |i: usize, salt: usize| ((i * salt + i / 7) % 11) as f64 - 5.0;
+        let values = |n: u64, salt: usize| -> Vec<u8> {
+            let mut bytes = vec![0; element.bytes() * (batches * n) as usize];
+            for (nth, output) in bytes.chunks_mut(element.bytes()).enumerate() {
+                Number::Float(value(nth, salt)).write(element, output);
+            }
+            bytes
+        };
+        let lengths = [[2i32, 0, 5], [0, 4, 2]];
+        let sizes = lengths[..batches as usize].iter().flatten().flat_map(|x| x.to_le_bytes()).collect();
+        let input = vec![vec![values(8 * k, 3), values(8 * n, 5), values(3 * k * n, 7), sizes]];
+        // Unlike the fold-splitting tests, exercise the actual persistent
+        // grouped grid, whose work distribution depends on the SM count.
+        let on = Target { device: Some(DeviceTarget { sm_count: 148, ..B200 }), devices: vec![0], ..Target::default() };
+        let compiled = compile(program, &Options::default(), &on).unwrap();
+        if element == Element::Bf16 {
+            let work: f64 = compiled.steps.iter().filter_map(|step| match &step.action {
+                Action::Launch(k) if matches!(k.name.as_str(), COMPOSITE_GROUPED_GMM | COMPOSITE_GROUPED_TGMM) => Some(k.products),
+                _ => None,
+            }).sum();
+            assert_eq!(work, (3 * 8 * k * n) as f64);
+        }
+        let (k, n) = (k as usize, n as usize);
+        let result = run(&compiled, &input);
+        let [mut y, mut dx, mut dw] = [8 * n, 8 * k, 3 * k * n].map(|len| vec![0.0; batches as usize * len]);
+        for (batch, lengths) in lengths.iter().enumerate().take(batches as usize) {
+            let mut at = 0;
+            for (group, &len) in lengths.iter().enumerate() {
+                for _ in 0..len {
+                    let row = batch * 8 + at;
+                    for i in 0..k {
+                        for j in 0..n {
+                            let x = value(row * k + i, 3);
+                            let dy = value(row * n + j, 5);
+                            let w = value(((batch * 3 + group) * k + i) * n + j, 7);
+                            y[row * n + j] += x * w;
+                            dx[row * k + i] += dy * w;
+                            dw[((group * batches as usize + batch) * k + i) * n + j] += x * dy;
+                        }
+                    }
+                    at += 1;
+                }
+            }
+        }
+        for (got, expected) in result[0].iter().zip([y, dx, dw]) {
+            let actual = got.as_chunks::<4>().0.iter().map(|bytes| f64::from(f32::from_le_bytes(*bytes)));
+            assert_eq!(actual.collect::<Vec<_>>(), expected);
+        }
+    }
+}
+
 /// A branch may return what is around it, which nothing in it reads, as `lax.cond` of an identity does: recognition
 /// reads that as the branch's result too.
 #[test]
@@ -2916,9 +3000,45 @@ fn a_branch_may_return_what_is_around_it() {
     let sum = maker.op(more, Op::Binary(Binary::Add), &[x, one], (Element::F32, &[8]));
     maker.program.bodies[more].results = vec![sum];
     let chosen = maker.op(0, Op::Case { bodies: vec![alone, more] }, &[which], (Element::F32, &[8]));
-    let program = maker.returns(&[chosen]);
-    let (_, found, want) = both(&program, &mut maker.random);
-    assert_eq!(found, want);
+    let mut program = maker.returns(&[chosen]);
+    program.functions[0].params[1].alias = Some(0);
+    let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let compiled = compile(program, &Options::default(), &target).unwrap();
+    assert_eq!(compiled.aliases[1], Some(0));
+    let words = |extra: u32| (0..8).flat_map(|v| ((v + extra) as f32).to_le_bytes()).collect::<Vec<u8>>();
+    for index in [-1i32, 0, 1, 9] {
+        let given = vec![vec![index.to_le_bytes().to_vec(), words(0)]];
+        assert_eq!(run(&compiled, &given)[0][0], words(u32::from(index != 0)));
+    }
+}
+
+/// A stage hands a parameter and a saved activation to the following
+/// computation. The activation must actually be resident on the device
+/// across the cut, even when the parameter came in as a pinned argument.
+#[test]
+fn a_pinned_argument_is_staged_before_the_barrier() {
+    let mut maker = Maker::new(7);
+    let shape = (Element::F32, &[1024][..]);
+    let x = maker.param(shape.0, shape.1);
+    maker.program.functions[0].params[0].space = Space::PinnedHost;
+    let staged = maker.op(0, Op::Place(Space::Device), &[x], shape);
+    let y = maker.op(0, Op::Unary(Unary::Negate), &[staged], shape);
+    let (a, b) = (maker.like(staged), maker.like(y));
+    maker.node(0, Op::Barrier, &[staged, y], vec![a, b]);
+    let diff = maker.op(0, Op::Binary(Binary::Subtract), &[a, b], shape);
+    let program = maker.returns(&[diff]);
+    let (compiled, actual, want) = both(&program, &mut maker.random);
+    assert_eq!(actual, want);
+    // No input consumed by the arithmetic can be the host mapping. The
+    // only reader of it transfers the bytes to a device tensor.
+    let input = compiled.inputs[0];
+    let readers: Vec<_> = compiled.steps.iter().filter(|step| step.reads.contains(&input)).collect();
+    assert_eq!(readers.len(), 1);
+    let staged = readers[0].writes[0];
+    assert_eq!(compiled.tensors[staged].space, Space::Device);
+    let exchanged = compiled.steps.iter().find(|step| matches!(step.action, Action::Barrier)).unwrap();
+    assert!(exchanged.reads.contains(&staged));
+    assert_eq!(exchanged.reads, exchanged.writes);
 }
 
 /// Weighted training `rime.row_norm_fwd` -> `rime.gemm` + `rime.row_norm_bwd` must stay sound

@@ -47,14 +47,14 @@ structure order.Order where
   bits : alloc.vec.Vec Std.U64
 
 /-- [rime_graph::Bound]
-    Source: 'crates/rime-graph/src/lib.rs', lines 117:0-120:1
+    Source: 'crates/rime-graph/src/lib.rs', lines 118:0-121:1
     Visibility: public -/
 structure Bound where
   tensors : alloc.vec.Vec Std.Usize
   bytes : Std.U64
 
 /-- [rime_graph::Plan]
-    Source: 'crates/rime-graph/src/lib.rs', lines 104:0-112:1
+    Source: 'crates/rime-graph/src/lib.rs', lines 105:0-113:1
     Visibility: public -/
 structure Plan where
   waits : alloc.vec.Vec (alloc.vec.Vec Std.Usize)
@@ -63,7 +63,7 @@ structure Plan where
   bound : Bound
 
 /-- [rime_graph::AccessKind]
-    Source: 'crates/rime-graph/src/lib.rs', lines 69:0-77:1
+    Source: 'crates/rime-graph/src/lib.rs', lines 70:0-78:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive AccessKind where
@@ -71,14 +71,14 @@ inductive AccessKind where
 | Write : Bool → Bool → AccessKind
 
 /-- [rime_graph::Access]
-    Source: 'crates/rime-graph/src/lib.rs', lines 63:0-66:1
+    Source: 'crates/rime-graph/src/lib.rs', lines 64:0-67:1
     Visibility: public -/
 structure Access where
   tensor : Std.Usize
   kind : AccessKind
 
 /-- [rime_graph::Memory]
-    Source: 'crates/rime-graph/src/lib.rs', lines 50:0-59:1
+    Source: 'crates/rime-graph/src/lib.rs', lines 51:0-60:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive Memory where
@@ -87,7 +87,7 @@ inductive Memory where
 | Workspace : Std.U64 → Std.U64 → Memory
 
 /-- [rime_graph::Program]
-    Source: 'crates/rime-graph/src/lib.rs', lines 43:0-46:1
+    Source: 'crates/rime-graph/src/lib.rs', lines 44:0-47:1
     Visibility: public -/
 structure Program where
   tensors : alloc.vec.Vec Memory

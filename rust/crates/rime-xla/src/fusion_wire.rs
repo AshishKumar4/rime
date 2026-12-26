@@ -1507,6 +1507,54 @@ mod tests {
                     assert!(p.replacements[0].attrs.iter().any(|(k, v)| k == "emit_msq" && *v == AttrVal::Bool(true)));
                     assert_eq!(p.replacements[0].results.len(), 2);
                     assert_eq!(p.replacements[1].operands.len(), 4);
+
+                    // Pre-normed `checkpoint_name` path: `row_norm_fwd -> Reshape -> identity Convert(bf16->bf16) -> Reshape -> rime.gemm`
+                    // must still split/fuse while keeping `norm_rep.replaced_nodes` strictly to the norm node
+                    // (so `checkpoint_name` frontend attributes on the identity op never fail XLA region matching).
+                    let mut cg = Graph::default();
+                    let (_, cx) = cg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
+                    let (_, csc) = cg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [1024])]);
+                    let (_, cw) = cg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1536])]);
+                    let (cnorm_id, cnorm_res) = cg.push_node(
+                        Op::Composite {
+                            name: "rime.row_norm_fwd".into(),
+                            version: 1,
+                            attrs: vec![
+                                ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                                ("after_cast".into(), AttrVal::Bool(true)),
+                                ("eps".into(), AttrVal::F64(1e-5)),
+                            ],
+                        },
+                        vec![cx[0], csc[0]],
+                        vec![Shape::new(FusionDtype::Bf16, [512, 1024]), Shape::new(FusionDtype::F32, [512])],
+                    );
+                    let (_, r3d) = cg.push_node(Op::Reshape, vec![cnorm_res[0]], vec![Shape::new(FusionDtype::Bf16, [2, 256, 1024])]);
+                    let (_, ckpt) = cg.push_node(Op::Convert, vec![r3d[0]], vec![Shape::new(FusionDtype::Bf16, [2, 256, 1024])]);
+                    let (_, r2d) = cg.push_node(Op::Reshape, vec![ckpt[0]], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
+                    let (_, cout) = cg.push_node(
+                        Op::Composite {
+                            name: "rime.gemm".into(),
+                            version: 1,
+                            attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
+                        },
+                        vec![r2d[0], cw[0]],
+                        vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
+                    );
+                    cg.outputs = vec![cout[0]];
+                    let cp = assert_all_plan_and_compile(&cg, &["rime.row_norm_fwd", "rime.gemm"]);
+                    assert_eq!(cp.replacements[0].replaced_nodes, vec![cnorm_id]);
+                    assert_eq!(cp.replacements[1].operands.len(), 4);
+
+                    // When the checkpointed view itself escapes as a saved graph output, splitting MUST decline
+                    // so the checkpointed normalized activation is preserved intact.
+                    let mut saved_cg = cg.clone();
+                    saved_cg.outputs = vec![cout[0], ckpt[0]];
+                    let saved_plan = rewrite_graph_admitted(&saved_cg, target, &RewriteOptions::default())
+                        .expect("saved checkpoint rewrite");
+                    assert!(
+                        !saved_plan.replacements.iter().any(|r| r.anchor == cnorm_id),
+                        "escaping checkpoint_name view must prevent splitting row_norm_fwd"
+                    );
                 }
                 "master" => {
                     let (_, wf) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::F32, [1024, 1536])]);
