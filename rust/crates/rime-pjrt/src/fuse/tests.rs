@@ -250,7 +250,12 @@ fn both(program: &Program, random: &mut Random) -> (Compiled, Held, Held) {
 
 /// As [`both`], for `device`.
 fn both_on(program: &Program, random: &mut Random, device: DeviceTarget) -> (Compiled, Held, Held) {
-    let options = Options { partitions: program.partitions, ..Options::default() };
+    both_as(program, random, device, false)
+}
+
+/// As [`both_on`], where runs are to agree to the bit if `deterministic`.
+fn both_as(program: &Program, random: &mut Random, device: DeviceTarget, deterministic: bool) -> (Compiled, Held, Held) {
+    let options = Options { partitions: program.partitions, deterministic, ..Options::default() };
     let on = Target { device: Some(device), devices: vec![0], ..Target::default() };
     let device = compile(program.clone(), &options, &on).unwrap_or_else(|why| panic!("{why}\n{program:#?}"));
     let defined = compile(program.clone(), &options, &Target::default()).expect("a program");
@@ -2024,6 +2029,58 @@ fn a_long_product_sums_its_depth_in_one_part_where_runs_are_to_agree() {
     let unordered = refused("rime.qsa_attention_bwd", "");
     assert_eq!(unordered.code, crate::Code::Unimplemented, "{}", unordered.message);
     assert!(unordered.message.contains("rime.qsa_attention_bwd, whose sums have no order"), "{}", unordered.message);
+}
+
+/// Updates of a scatter that go to one place, as an embedding's gradient's rows do, are added as their threads come to
+/// them, each into memory; where runs are to agree to the bit, in the order they are given, each place written once: no
+/// kernel adds into memory. So too where windows that start apart overlap, and where the last update of a place takes
+/// it. What is outside is left out, as it is otherwise. Updates that no order of combining them first can be found for
+/// are refused there.
+#[test]
+fn a_scatters_updates_to_one_place_are_combined_in_one_order_where_runs_are_to_agree() {
+    let adds_into_memory = |compiled: &Compiled| {
+        let launched = compiled.steps.iter().filter_map(|step| match &step.action {
+            Action::Launch(kernel) => Some(kernel.launches.iter().map(|launch| launch.code.ptx.as_str())),
+            _ => None,
+        });
+        launched.flatten().any(|ptx| ptx.contains("red.global"))
+    };
+    // Rows of an [8, 4] table at six starts; windows of four of a [10] line at three; then the last of each taking it.
+    let rows = [Along { start: Some(0), at: None, size: 1 }, Along { start: None, at: Some(1), size: 4 }];
+    let line = [Along { start: Some(0), at: Some(1), size: 4 }];
+    // The operand's extents, where each update goes, the updates' extents, and what they are combined by.
+    type Case<'a> = (&'a [u64], &'a [Along], [u64; 2], Option<Binary>);
+    let cases: [Case<'_>; 3] =
+        [(&[8, 4], &rows, [6, 4], Some(Binary::Add)), (&[10], &line, [3, 4], Some(Binary::Add)), (&[10], &line, [3, 4], None)];
+    for (seed, (dims, to, given, by)) in cases.into_iter().enumerate() {
+        for deterministic in [false, true] {
+            let mut maker = Maker::new(11 + seed as u64);
+            let into = maker.param(Element::F32, dims);
+            let starts = maker.param(Element::S32, &[given[0], 1]);
+            let updates = maker.param(Element::F32, &given);
+            let scatter = Scatter { to: to.to_vec(), starts: vec![Some(0), None], by };
+            let found = maker.op(0, Op::Scatter(scatter), &[into, starts, updates], (Element::F32, dims));
+            let program = maker.returns(&[found]);
+            let (compiled, found, want) = both_as(&program, &mut maker.random, B200, deterministic);
+            assert_eq!(found, want, "{dims:?} {by:?}, deterministic {deterministic}");
+            if by.is_some() {
+                assert_eq!(adds_into_memory(&compiled), !deterministic, "{dims:?}, deterministic {deterministic}");
+            }
+        }
+    }
+    // What each update takes away from what is there comes to another float in another order, and has no one order
+    // that its updates could be combined in first.
+    let mut maker = Maker::new(14);
+    let (into, starts, updates) =
+        (maker.param(Element::F32, &[8, 4]), maker.param(Element::S32, &[6, 1]), maker.param(Element::F32, &[6, 4]));
+    let scatter = Scatter { to: rows.to_vec(), starts: vec![Some(0), None], by: Some(Binary::Subtract) };
+    let found = maker.op(0, Op::Scatter(scatter), &[into, starts, updates], (Element::F32, &[8, 4]));
+    let program = maker.returns(&[found]);
+    let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let options = Options { deterministic: true, ..Options::default() };
+    let refused = compile(program, &options, &on).expect_err("a refusal");
+    assert_eq!(refused.code, crate::Code::Unimplemented, "{}", refused.message);
+    assert!(refused.message.contains("in no one order"), "{}", refused.message);
 }
 
 /// A scan whose products take each turn's layer of a stack among the program's arguments is written out turn by turn,

@@ -239,7 +239,7 @@ pub(crate) fn finish(
     if let Some(device) = &target.device {
         crate::apart::write_out(&mut local, &viewable)?;
         crate::fusion::recognize(&mut local.program, device, deterministic)?;
-        for_kernels(&mut local.program, device)?;
+        for_kernels(&mut local.program, device, deterministic)?;
         crate::simplify::simplify(&mut local.program)?;
     }
     let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
