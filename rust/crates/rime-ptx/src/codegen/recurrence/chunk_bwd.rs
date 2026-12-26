@@ -1283,7 +1283,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
     let dv = req.value_dim;
     let bv = plan.value_block;
     let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
-    // Exponents per key make `S` a sum no tensor core computes. The threads write it to a buffer of its own.
+    // The blocked keywise contraction writes its scores to a tile of its own.
     let by_threads = matches!(req.decay, DecayKind::PerKeyDim);
     let readout = spec.readout;
     let gram = if by_threads { "%r_s_addr" } else { "%r_q_addr" };
@@ -3006,7 +3006,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     ];
     f32_names.extend(f_acc_names);
 
-    let reg_decls = vec![
+    let mut reg_decls = vec![
         PtxRegDecl::bank(PtxType::F32, "%f_state", pairs.groups()),
         PtxRegDecl::bank(PtxType::B32, "%b_adj", pairs.words()),
         PtxRegDecl::named(
@@ -3032,7 +3032,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             PtxType::B32,
             &[
                 "%r_idesc", "%r_tmem", "%r_a0", "%r_a1", "%r_a2", "%r_a3", "%r_b0", "%r_b1",
-                "%r_pk0", "%r_pk1", "%r_pk2", "%r_pk3", "%b_shfl_out", "%b_shfl_in",
+                "%r_pk0", "%r_pk1", "%r_pk2", "%r_pk3",
             ],
         ),
         PtxRegDecl::named(
@@ -3065,6 +3065,11 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         ),
         PtxRegDecl::Named { ty: PtxType::F32, names: f32_names },
     ];
+    if req.decay == DecayKind::PerKeyDim {
+        reg_decls.extend(gram::registers());
+    } else {
+        reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%b_shfl_out", "%b_shfl_in"]));
+    }
 
     finalize_planned_recurrence_kernel(
         Emitter::ChunkBackwardWyKey,
