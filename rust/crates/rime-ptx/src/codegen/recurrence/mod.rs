@@ -27,6 +27,7 @@ pub mod chunk_bwd;
 pub mod chunk_fwd;
 pub mod conv1d;
 pub mod gates;
+mod gram;
 mod heads;
 mod inverse;
 mod lanes;
@@ -68,7 +69,7 @@ pub use step::{
 
 use rime_facts::TargetSm;
 
-use chunk_bwd::{Tail, emit_copy_rows};
+use chunk_bwd::{CopyOrder, Tail, emit_copy_rows};
 use crate::codegen::abi::FormalKernelAbi;
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::prefetch::{Copies, StepRing, emit_shared_ring, with_ring_registers};
@@ -2514,7 +2515,7 @@ fn build_mma_sync_rec_kernel(
         body.push(format!("mul.wide.u32 %rd_off, {actual_chunk}, {k_tile_bytes};"));
         body.push("add.u64 %rd_ck, %rd_k, %rd_off;".into());
         emit_copy_rows(
-            body, "%rd_ck", "%r_sbase", spec.chunk_size, k_row_bytes, k_row_bytes, u64::from(k_row_bytes), false,
+            body, "%rd_ck", "%r_sbase", spec.chunk_size, k_row_bytes, k_row_bytes, u64::from(k_row_bytes), CopyOrder::Linear,
             Tail::Zeros, threads_per_block, &format!("RK_{suffix}"),
         );
         if loads_b {
@@ -2522,7 +2523,7 @@ fn build_mma_sync_rec_kernel(
             body.push("add.u64 %rd_cv, %rd_v, %rd_off;".into());
             let tail = if values_are_states { Tail::Whole } else { Tail::Zeros };
             emit_copy_rows(
-                body, "%rd_cv", "%r_load_v", b_rows, b_row_bytes, b_row_bytes, u64::from(b_row_bytes), false, tail,
+                body, "%rd_cv", "%r_load_v", b_rows, b_row_bytes, b_row_bytes, u64::from(b_row_bytes), CopyOrder::Linear, tail,
                 threads_per_block, &format!("RV_{suffix}"),
             );
         }

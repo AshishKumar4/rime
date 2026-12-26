@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      packages_only:
+        description: "Build Linux x86_64 and aarch64 release wheels only (auto-enabled on -rc.* tags)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -17,6 +22,7 @@ jobs:
     outputs:
       raw_version: ${{ steps.ver.outputs.raw_version }}
       wheel_version: ${{ steps.ver.outputs.wheel_version }}
+      is_rc: ${{ steps.ver.outputs.is_rc }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,6 +37,7 @@ jobs:
         env:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
+          PACKAGES_ONLY_INPUT: ${{ inputs.packages_only == true }}
         run: |
           set -euo pipefail
           ver_venv="$RUNNER_TEMP/ver-venv"
@@ -58,14 +65,19 @@ jobs:
                       f"git tag {tag!r} does not match rust/Cargo.toml version {expected_tag!r}"
                   )
 
+          is_rc = (
+              "-rc." in raw
+              or os.environ.get("PACKAGES_ONLY_INPUT", "").lower() == "true"
+          )
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out_f:
               out_f.write(f"raw_version={raw}\n")
               out_f.write(f"wheel_version={wheel_ver}\n")
-          print(f"verified version raw={raw} wheel={wheel_ver}")
+              out_f.write(f"is_rc={'true' if is_rc else 'false'}\n")
+          print(f"verified version raw={raw} wheel={wheel_ver} is_rc={is_rc}")
           PY
 
   ci:
-    name: Verify and build release artifacts
+    name: Verify and build Linux release wheels
     needs: verify-version
     # Those ci.yml's jobs ask for, skipped here or not.
     permissions:
@@ -74,6 +86,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       upload_artifacts: true
+      packages_only: ${{ needs.verify-version.outputs.is_rc == 'true' }}
       expected_version: ${{ needs.verify-version.outputs.wheel_version }}
 
   publish-release:
@@ -90,41 +103,28 @@ jobs:
           merge-multiple: true
           path: release-assets
 
-      - name: Verify release manifest, SHA-256 sidecars, and Bazel SRI hashes
+      - name: Verify Linux wheel manifest and SHA-256 sidecars
         env:
-          RAW_VERSION: ${{ needs.verify-version.outputs.raw_version }}
           WHEEL_VERSION: ${{ needs.verify-version.outputs.wheel_version }}
         run: |
           set -euo pipefail
           cd release-assets
           python3 - <<'PY'
-          import base64
           import hashlib
           import os
           import zipfile
           from pathlib import Path
 
-          raw_ver = os.environ["RAW_VERSION"]
           whl_ver = os.environ["WHEEL_VERSION"]
-
           expected_wheels = {
               f"rime-{whl_ver}-cp312-abi3-manylinux_2_28_x86_64.whl",
               f"rime-{whl_ver}-cp312-abi3-manylinux_2_28_aarch64.whl",
-              f"rime-{whl_ver}-cp312-abi3-macosx_14_0_arm64.whl",
-              f"rime-{whl_ver}-cp312-abi3-win_amd64.whl",
-          }
-          expected_archives = {
-              f"rime_xla-{raw_ver}-x86_64-unknown-linux-gnu.tar.gz",
-              f"rime_xla-{raw_ver}-aarch64-unknown-linux-gnu.tar.gz",
-              f"rime_xla-{raw_ver}-aarch64-apple-darwin.tar.gz",
           }
 
           files = {p.name for p in Path(".").iterdir() if p.is_file()}
           expected_all = set()
           for w in expected_wheels:
               expected_all.update({w, f"{w}.metadata", f"{w}.sha256"})
-          for a in expected_archives:
-              expected_all.update({a, f"{a}.sha256", f"{a}.sri"})
 
           if files != expected_all:
               missing = sorted(expected_all - files)
@@ -147,27 +147,20 @@ jobs:
                   raise SystemExit(f"{w}.metadata does not match {w} {expected_meta_member} byte-for-byte")
 
           summary_lines = []
-          for name in sorted(expected_wheels | expected_archives):
-              digest = hashlib.sha256(Path(name).read_bytes()).digest()
-              hex_digest = digest.hex()
+          for name in sorted(expected_wheels):
+              hex_digest = hashlib.sha256(Path(name).read_bytes()).hexdigest()
               sha_line = Path(f"{name}.sha256").read_text(encoding="utf-8").strip()
               expected_sha_line = f"{hex_digest}  {name}"
               if sha_line != expected_sha_line:
                   raise SystemExit(f"SHA-256 mismatch for {name}: {sha_line!r} != {expected_sha_line!r}")
-              if name in expected_archives:
-                  sri = Path(f"{name}.sri").read_text(encoding="utf-8").strip()
-                  expected_sri = "sha256-" + base64.b64encode(digest).decode("ascii")
-                  if sri != expected_sri:
-                      raise SystemExit(f"SRI mismatch for {name}: {sri!r} != {expected_sri!r}")
               summary_lines.append(expected_sha_line)
-              if name in expected_wheels:
-                  meta_name = f"{name}.metadata"
-                  meta_hex = hashlib.sha256(Path(meta_name).read_bytes()).hexdigest()
-                  summary_lines.append(f"{meta_hex}  {meta_name}")
+              meta_name = f"{name}.metadata"
+              meta_hex = hashlib.sha256(Path(meta_name).read_bytes()).hexdigest()
+              summary_lines.append(f"{meta_hex}  {meta_name}")
 
           summary_lines.sort(key=lambda line: line.split("  ", 1)[1])
           Path("SHA256SUMS.txt").write_text("\n".join(summary_lines) + "\n", encoding="utf-8")
-          print(f"Verified {len(expected_wheels)} wheels, metadata sidecars, and {len(expected_archives)} @rime_xla archives.")
+          print(f"Verified {len(expected_wheels)} Linux wheels and metadata sidecars.")
           PY
           sha256sum -c SHA256SUMS.txt
 
@@ -180,16 +173,22 @@ jobs:
           retention-days: 30
 
       - name: Publish GitHub Release assets on version tag
-        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+        if: ${{ github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') }}
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
+          IS_RC: ${{ needs.verify-version.outputs.is_rc }}
         run: |
           set -euo pipefail
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
           else
+            extra_flags=""
+            if [ "$IS_RC" = "true" ]; then
+              extra_flags="--prerelease"
+            fi
             gh release create "$RELEASE_TAG" release-assets/* \
+              $extra_flags \
               --repo "$GITHUB_REPOSITORY" \
               --title "Rime $RELEASE_TAG" \
               --generate-notes

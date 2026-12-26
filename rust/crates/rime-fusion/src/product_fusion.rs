@@ -471,7 +471,9 @@ fn try_fuse_matmul_inner(
         if has_synthetic_a && !use_a {
             continue;
         }
-        if require_hook && !(use_a || use_b || use_e) {
+        // Never hijack a bare 1..=16-row decode dot (no prologue/epilogue hooks) away from the
+        // per-site best-reference decode route (cuBLASLt / XLA).
+        if (require_hook || mm.m <= 16) && !(use_a || use_b || use_e) {
             continue;
         }
         let ca = if use_a { pro_a.as_ref() } else { None };

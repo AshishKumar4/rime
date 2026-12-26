@@ -89,7 +89,7 @@ extern "C" int rime_highs_abi_check(void) {
         .compile("rime_highs_abi_check");
 }
 
-fn prepare_cmake_prefix(pin: &archive::ResolvedPinArchive, target: &str, out_dir: &Path) -> PathBuf {
+fn toolchain_env_pairs(target: &str) -> Vec<(String, String)> {
     let target_us = target.replace('-', "_");
     let env_keys = [
         "CMAKE_TOOLCHAIN_FILE".to_owned(),
@@ -106,6 +106,15 @@ fn prepare_cmake_prefix(pin: &archive::ResolvedPinArchive, target: &str, out_dir
         let val = env::var(&key).unwrap_or_default();
         env_vals.push((key, val));
     }
+    env_vals
+}
+
+fn prepare_cmake_prefix(
+    pin: &archive::ResolvedPinArchive,
+    target: &str,
+    out_dir: &Path,
+    env_vals: &[(String, String)],
+) -> PathBuf {
     let pairs: Vec<(&str, &str)> = env_vals
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -114,6 +123,117 @@ fn prepare_cmake_prefix(pin: &archive::ResolvedPinArchive, target: &str, out_dir
         archive::prepare_cmake_prefix(out_dir, target, &pin.commit, &pin.sha256, &pairs)
             .unwrap_or_else(|err| panic!("{err}"));
     prefix
+}
+
+fn prebuilt_highs_dir(
+    home_dir: &Path,
+    pin: &archive::ResolvedPinArchive,
+    target: &str,
+    crt_static: bool,
+    env_vals: &[(String, String)],
+) -> PathBuf {
+    println!("cargo:rerun-if-env-changed=DEW_RUST_GLIBC");
+    let mut key_input = String::new();
+    key_input.push_str("HIGHS_PREBUILT_V1\n");
+    key_input.push_str("HIGHS_COMMIT=");
+    key_input.push_str(&pin.commit);
+    key_input.push('\n');
+    key_input.push_str("HIGHS_ARCHIVE_SHA256=");
+    key_input.push_str(&pin.sha256);
+    key_input.push('\n');
+    key_input.push_str("TARGET=");
+    key_input.push_str(target);
+    key_input.push('\n');
+    key_input.push_str("CRT_STATIC=");
+    key_input.push_str(if crt_static { "1" } else { "0" });
+    key_input.push('\n');
+    key_input.push_str("OPT_LEVEL=");
+    key_input.push_str(&env::var("OPT_LEVEL").unwrap_or_default());
+    key_input.push('\n');
+    key_input.push_str("DEW_RUST_GLIBC=");
+    key_input.push_str(&env::var("DEW_RUST_GLIBC").unwrap_or_default());
+    key_input.push('\n');
+    for (k, v) in env_vals {
+        key_input.push_str(k);
+        key_input.push('=');
+        key_input.push_str(v);
+        key_input.push('\n');
+        if !v.is_empty()
+            && let Ok(bytes) = fs::read(Path::new(v))
+        {
+            key_input.push_str(k);
+            key_input.push_str("_SHA256=");
+            key_input.push_str(&archive::sha256_hex(&bytes));
+            key_input.push('\n');
+        }
+    }
+    let key_hash = archive::sha256_hex(key_input.as_bytes());
+    home_dir
+        .join("highs")
+        .join("prebuilt")
+        .join(&key_hash[..24])
+}
+
+fn has_prebuilt_highs(dir: &Path) -> bool {
+    if !dir.join("READY").is_file() {
+        return false;
+    }
+    if !dir
+        .join("include")
+        .join("highs")
+        .join("interfaces")
+        .join("highs_c_api.h")
+        .is_file()
+    {
+        return false;
+    }
+    let has_lib = |name: &str| dir.join("lib").join(name).is_file() || dir.join("lib64").join(name).is_file();
+    has_lib("libhighs.a") && has_lib("libhighs_extras.a")
+}
+
+fn copy_tree_regular(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            copy_tree_regular(&src_path, &dst_path)?;
+        } else if ty.is_file() {
+            fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn publish_prebuilt_highs(dst: &Path, prebuilt_dir: &Path) {
+    let Some(parent) = prebuilt_dir.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let stage = parent.join(format!(".stage-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&stage);
+    let ok = (|| -> std::io::Result<()> {
+        fs::create_dir_all(&stage)?;
+        for sub in ["lib", "lib64", "include"] {
+            let src_sub = dst.join(sub);
+            if src_sub.is_dir() {
+                copy_tree_regular(&src_sub, &stage.join(sub))?;
+            }
+        }
+        fs::write(stage.join("READY"), b"ok\n")?;
+        Ok(())
+    })();
+    if ok.is_ok() && has_prebuilt_highs(&stage) {
+        if fs::rename(&stage, prebuilt_dir).is_err() {
+            let _ = fs::remove_dir_all(&stage);
+        }
+    } else {
+        let _ = fs::remove_dir_all(&stage);
+    }
 }
 
 fn verify_highs_license(manifest_dir: &Path, src_dir: &Path) {
@@ -188,39 +308,47 @@ fn main() {
     }
     println!("cargo:rerun-if-changed={}", extracted.pin.archive_path.display());
 
-    let cmake_prefix = prepare_cmake_prefix(&extracted.pin, &target, &out_dir);
+    let env_vals = toolchain_env_pairs(&target);
     let crt_static = env::var("CARGO_CFG_TARGET_FEATURE")
         .unwrap_or_default()
         .split(',')
         .any(|f| f == "crt-static");
 
     verify_highs_license(&manifest_dir, &extracted.src_dir);
-    let mut cfg = cmake::Config::new(&extracted.src_dir);
-    cfg.out_dir(&cmake_prefix)
-        .profile("Release")
-        .define("BUILD_SHARED_LIBS", "OFF")
-        .define("BUILD_SHARED_EXTRAS_LIB", "OFF")
-        .define("FAST_BUILD", "ON")
-        .define("CMAKE_POSITION_INDEPENDENT_CODE", "ON")
-        .define("CMAKE_INTERPROCEDURAL_OPTIMIZATION", "FALSE")
-        .define("ZLIB", "OFF")
-        .define("BUILD_TESTING", "OFF")
-        .define("ALL_TESTS", "OFF")
-        .define("BUILD_EXAMPLES", "OFF")
-        .define("BUILD_CXX_EXE", "OFF")
-        .define("HUGEPAGES", "OFF")
-        .define(
-            "CMAKE_MSVC_RUNTIME_LIBRARY",
-            if crt_static {
-                "MultiThreaded"
-            } else {
-                "MultiThreadedDLL"
-            },
-        );
-    let dst = cfg.build();
+    let prebuilt_dir = prebuilt_highs_dir(&home_dir, &extracted.pin, &target, crt_static, &env_vals);
+    let dst = if has_prebuilt_highs(&prebuilt_dir) {
+        verify_c_api_abi(&prebuilt_dir.join("include").join("highs"));
+        prebuilt_dir
+    } else {
+        let cmake_prefix = prepare_cmake_prefix(&extracted.pin, &target, &out_dir, &env_vals);
+        let mut cfg = cmake::Config::new(&extracted.src_dir);
+        cfg.out_dir(&cmake_prefix)
+            .profile("Release")
+            .define("BUILD_SHARED_LIBS", "OFF")
+            .define("BUILD_SHARED_EXTRAS_LIB", "OFF")
+            .define("FAST_BUILD", "ON")
+            .define("CMAKE_POSITION_INDEPENDENT_CODE", "ON")
+            .define("CMAKE_INTERPROCEDURAL_OPTIMIZATION", "FALSE")
+            .define("ZLIB", "OFF")
+            .define("BUILD_TESTING", "OFF")
+            .define("ALL_TESTS", "OFF")
+            .define("BUILD_EXAMPLES", "OFF")
+            .define("BUILD_CXX_EXE", "OFF")
+            .define("HUGEPAGES", "OFF")
+            .define(
+                "CMAKE_MSVC_RUNTIME_LIBRARY",
+                if crt_static {
+                    "MultiThreaded"
+                } else {
+                    "MultiThreadedDLL"
+                },
+            );
+        let built_dst = cfg.build();
+        verify_c_api_abi(&built_dst.join("include").join("highs"));
+        publish_prebuilt_highs(&built_dst, &prebuilt_dir);
+        built_dst
+    };
 
-    let include_dir = dst.join("include").join("highs");
-    verify_c_api_abi(&include_dir);
     if let Ok(exe) = env::current_exe() {
         println!("cargo:rustc-env=RIME_HIGHS_BUILD_SCRIPT={}", exe.display());
     }
