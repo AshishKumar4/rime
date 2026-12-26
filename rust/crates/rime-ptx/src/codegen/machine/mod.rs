@@ -55,6 +55,7 @@ use crate::codegen::inst::{
 };
 use crate::codegen::ir::{PtxType, SwizzleMode, decode_smem_matrix_desc, decode_tcgen05_idesc};
 use crate::codegen::semantics::{self, BARRIER_MOST, Matrix, Overrun, Shuffle, Swizzle};
+use crate::codegen::tma::TmaDataType;
 use crate::codegen::pipeline::{
     Around, Batch, Columns, Completion, Knowledge, LaneRuns, LaunchStores, Loop, OverlapRule, OwnWaits,
     Pipelines, Queues, ScalarStore,
@@ -461,6 +462,11 @@ fn deciding(inst: &PtxInst<u32>, uses: &[u32]) -> Vec<u32> {
             decide.extend(src_bytes.iter().map(reg_of));
             decide
         }
+        PtxInst::TmaReduceAdd { map, src, .. } => {
+            let mut decide: Vec<u32> = bases(&[src]);
+            decide.push(*map);
+            decide
+        }
         _ => uses.to_vec(),
     }
 }
@@ -520,7 +526,16 @@ impl<'a> Program<'a> {
                 uses.push(pred);
                 Guard { pred, negated: g.negated }
             });
-            if guard.is_some() && matches!(inst, PtxInst::TmaLoad { .. } | PtxInst::TmaStore { .. }) {
+            if guard.is_some()
+                && matches!(
+                    inst,
+                    PtxInst::TmaLoad { .. }
+                        | PtxInst::TmaStore { .. }
+                        | PtxInst::TmaReduceAdd { .. }
+                        | PtxInst::BulkCommit
+                        | PtxInst::BulkWait { .. }
+                )
+            {
                 return Err(format!(
                     "`{stmt}` carries a per-instruction predicate; wrap TMA copies in a single-lane block"
                 ));
@@ -1191,6 +1206,11 @@ pub(crate) struct BoxShape {
     pub(crate) rows: u32,
     pub(crate) row_bytes: u32,
     pub(crate) swizzle: Swizzle,
+    pub(crate) rank: u8,
+    pub(crate) data_type: TmaDataType,
+    pub(crate) is_output: bool,
+    pub(crate) writable: bool,
+    pub(crate) initialized: bool,
 }
 
 impl BoxShape {
@@ -1203,7 +1223,7 @@ impl BoxShape {
     /// line of the swizzle apart, each 16 bytes where the swizzle has them (`semantics::box_address`, as
     /// NV.Async.TensorMap.tileBytes). What lies between rows stays as it was.
     pub(crate) fn pieces(self, to: u32) -> Vec<(u32, u32)> {
-        let Self { rows, row_bytes, swizzle } = self;
+        let Self { rows, row_bytes, swizzle, .. } = self;
         // Rows of whole lines lie next to each other, and each swizzles its bytes within its own lines.
         if swizzle == Swizzle::None || row_bytes.is_multiple_of(swizzle.span()) {
             return vec![(to, rows * row_bytes)];
@@ -1780,9 +1800,6 @@ struct Warp {
     copies_open: [Option<u32>; LANES],
     /// Per lane, the groups it did not wait for yet, each with the number of the last group committed before it.
     copies: Vec<VecDeque<(u32, u32)>>,
-    /// Per lane, open bulk TMA store ticket and committed bulk async-groups awaiting `cp.async.bulk.wait_group`.
-    bulk_open: [Option<u32>; LANES],
-    bulk: Vec<VecDeque<u32>>,
     /// Per lane, where the kernel has copies arrive at barriers.
     arriving: Vec<LaneCopies>,
     /// The number of the last group that lane 0 committed.
@@ -1794,6 +1811,11 @@ struct Warp {
     products: Option<Products>,
     wgmma_open: Option<u32>,
     wgmma: VecDeque<u32>,
+    /// The lane that issues the warp's bulk copies (`cp.reduce.async.bulk`), the ticket of its open bulk group, and those
+    /// of the groups it committed and has not waited for, the oldest first.
+    bulk_lane: Option<usize>,
+    bulk_open: Option<u32>,
+    bulk: VecDeque<u32>,
     tmem_reads: Option<u32>,
     tmem_writes: Option<u32>,
     tmem_time: u32,
@@ -1892,8 +1914,6 @@ impl Warp {
             wgmma_fence: None,
             copies_open: [None; LANES],
             copies: vec![VecDeque::new(); LANES],
-            bulk_open: [None; LANES],
-            bulk: vec![VecDeque::new(); LANES],
             arriving: vec![LaneCopies::default(); if program.copies_arrive { LANES } else { 0 }],
             committed: 0,
             commits: 0,
@@ -1901,6 +1921,9 @@ impl Warp {
             tracked: None,
             wgmma_open: None,
             wgmma: VecDeque::new(),
+            bulk_lane: None,
+            bulk_open: None,
+            bulk: VecDeque::new(),
             tmem_reads: None,
             tmem_writes: None,
             tmem_time: 0,
@@ -4713,28 +4736,38 @@ impl<'a> Machine<'a> {
                 }
                 Ok(Next::Advance)
             }
-            PtxInst::BulkCommit => {
-                let warp = &mut self.ctas[c].warps[w];
+            PtxInst::TmaReduceAdd { map, coords, src } => {
                 for lane in lanes(mask) {
-                    let group = warp.bulk_open[lane].take().unwrap_or(TICKET);
-                    warp.bulk[lane].push_back(group);
+                    self.tma_reduce((c, w, lane), (*map, coords, src))?;
+                }
+                Ok(Next::Advance)
+            }
+            PtxInst::BulkCommit => {
+                for lane in lanes(mask) {
+                    self.bulk_issuer((c, w, lane))?;
+                    // An empty group still counts towards `wait_group n`.
+                    let warp = &mut self.ctas[c].warps[w];
+                    let group = warp.bulk_open.take().unwrap_or(TICKET);
+                    warp.bulk.push_back(group);
                 }
                 Ok(Next::Advance)
             }
             PtxInst::BulkWait { pending, .. } => {
-                let mut finished: Vec<(u32, u32)> = Vec::new();
-                for lane in lanes(mask) {
-                    let bulk = &mut self.ctas[c].warps[w].bulk[lane];
-                    while bulk.len() > *pending as usize {
-                        if let Some(group) = bulk.pop_front().filter(|group| *group != TICKET) {
-                            add_lane(&mut finished, lane, group);
-                        }
+                // A group done reading its sources has read them for whoever sees the lane after it waited. A whole
+                // group (no `.read`) is done reading them too; global memory orders no later access of this kernel.
+                let issuer = self.ctas[c].warps[w].bulk_lane.filter(|issuer| mask >> issuer & 1 == 1);
+                if let Some(lane) = issuer {
+                    let mut finished = Vec::new();
+                    let warp = &mut self.ctas[c].warps[w];
+                    while warp.bulk.len() > *pending as usize {
+                        finished.extend(warp.bulk.pop_front().filter(|group| *group != TICKET));
                     }
-                }
-                if !finished.is_empty() {
-                    let access = self.access(c, w, finished.iter().fold(0, |all, (lanes, _)| all | lanes));
-                    for (lanes, group) in finished {
-                        self.tickets[group as usize].done.push((lanes, self.events.get(access)));
+                    if !finished.is_empty() {
+                        let access = self.access(c, w, 1 << lane).by_lane(lane);
+                        let done = self.events.get(access);
+                        for group in finished {
+                            self.tickets[group as usize].done.push((1 << lane, done));
+                        }
                     }
                 }
                 Ok(Next::Advance)
@@ -4912,6 +4945,10 @@ impl<'a> Machine<'a> {
                 let warp = &mut self.ctas[c].warps[w];
                 if warp.turns & mask != 0 {
                     return Err("exits with a turn it did not hand on".into());
+                }
+                let issuer = warp.bulk_lane.filter(|issuer| mask >> issuer & 1 == 1);
+                if issuer.is_some() && (warp.bulk_open.is_some() || warp.bulk.iter().any(|group| *group != TICKET)) {
+                    return Err("exits before its bulk copies are done reading shared memory".into());
                 }
                 warp.live &= !mask;
                 Ok(Next::Moved(mask))
@@ -6008,6 +6045,16 @@ impl<'a> Machine<'a> {
             Some((_, ParamValue::TensorMap(shape, _))) => *shape,
             _ => return Err("the tensor map is not a tensor-map parameter".into()),
         };
+        if shape.is_output {
+            return Err("TMA load reads from an output tensor map".into());
+        }
+        if coords.len() != usize::from(shape.rank) {
+            return Err(format!(
+                "TMA load has {} coordinates for a rank-{} tensor map",
+                coords.len(),
+                shape.rank
+            ));
+        }
         let mut at_coords = Vec::with_capacity(coords.len());
         for coord in coords {
             // Coordinates are signed: a box may start before a dimension's first element.
@@ -6015,7 +6062,7 @@ impl<'a> Machine<'a> {
         }
         let targets = self.cta_mask(place, peers)?;
         if let Some(tally) = self.tally.as_deref_mut() {
-            tally.tensor_copy(index as usize, &at_coords, shape.bytes().into())?;
+            tally.tensor_copy(index as usize, &at_coords, shape.bytes().into(), Global::Copy)?;
         }
         let at = self.shared_addr(place, dst)?;
         self.check_aligned(at, 128)?;
@@ -6037,12 +6084,26 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
+    /// Makes the lane at `place` its warp's one lane of bulk copies and groups: the first that issues or commits one.
+    /// Each thread's bulk groups are its own, which no other lane's wait sees finish.
+    fn bulk_issuer(&mut self, (c, w, lane): (usize, usize, usize)) -> Step<()> {
+        let warp = &mut self.ctas[c].warps[w];
+        match warp.bulk_lane {
+            Some(issuer) if issuer != lane => Err(format!("lane {lane} copies in bulk beside lane {issuer}")),
+            _ => {
+                warp.bulk_lane = Some(lane);
+                Ok(())
+            }
+        }
+    }
+
     fn tma_store(
         &mut self,
         place: (usize, usize, usize),
         (map, coords, src): (u32, &[Operand<u32>], &Addr<u32>),
     ) -> Step<()> {
         let (c, w, lane) = place;
+        self.bulk_issuer(place)?;
         let map = self.known(self.ctas[c].warps[w].regs.get(map, lane), "a tensor map")?;
         let index = (map ^ PARAM_BASE) >> PARAM_SHIFT;
         let (shape, target) = match self.launch.params.get(index as usize) {
@@ -6058,10 +6119,10 @@ impl<'a> Machine<'a> {
                 return Err(format!("TMA store writes read-only input tensor map parameter {index}"));
             }
             TensorMapTarget::Output(geom) => {
-                if !self.launch.buffers[geom.buffer].writable {
+                if !shape.is_output || !shape.writable || !self.launch.buffers[geom.buffer].writable {
                     return Err(format!("TMA store writes read-only buffer {}", geom.buffer));
                 }
-                if at_coords.len() != geom.rank {
+                if at_coords.len() != geom.rank || at_coords.len() != usize::from(shape.rank) {
                     return Err(format!(
                         "TMA store coordinate rank {} != tensor map rank {}",
                         at_coords.len(),
@@ -6076,14 +6137,11 @@ impl<'a> Machine<'a> {
         }
         let at = self.shared_addr(place, src)?;
         self.check_aligned(at, 128)?;
-        let ticket = match self.ctas[c].warps[w].bulk_open[lane] {
+        let ticket = match self.ctas[c].warps[w].bulk_open {
             Some(ticket) => ticket,
-            None => {
-                let ticket = self.open_ticket(None);
-                self.ctas[c].warps[w].bulk_open[lane] = Some(ticket);
-                ticket
-            }
+            None => self.open_ticket(None),
         };
+        self.ctas[c].warps[w].bulk_open = Some(ticket);
         let by = self.agent(c, w, lane, Proxy::Async);
         let access = self.ticket_access(ticket, Proxy::Async).by_lane(lane);
         for &(off, bytes) in &shape.pieces(at) {
@@ -6106,7 +6164,61 @@ impl<'a> Machine<'a> {
             }
         }
         if let Some(tally) = self.tally.as_deref_mut() {
-            tally.tensor_store(index as usize, &at_coords, shape.bytes().into())?;
+            tally.tensor_copy(index as usize, &at_coords, shape.bytes().into(), Global::Store)?;
+        }
+        Ok(())
+    }
+
+    /// `cp.reduce.async.bulk.tensor ... .add`: the box at `src`, read through the async proxy as a load of it lands, added
+    /// into the tensor of `map` at `coords`, in the open bulk group of the warp's one issuing lane, which finishes reading
+    /// once that lane waits for it (`cp.async.bulk.wait_group.read`). The tensor map drops what lies past the tensor.
+    fn tma_reduce(&mut self, place: (usize, usize, usize), (map, coords, src): (u32, &[Operand<u32>], &Addr<u32>)) -> Step<()> {
+        let (c, w, lane) = place;
+        self.bulk_issuer(place)?;
+        let map = self.known(self.ctas[c].warps[w].regs.get(map, lane), "a tensor map")?;
+        let index = (map ^ PARAM_BASE) >> PARAM_SHIFT;
+        let shape = match self.launch.params.get(index as usize) {
+            Some((_, ParamValue::TensorMap(shape, _))) => *shape,
+            _ => return Err("the tensor map is not a tensor-map parameter".into()),
+        };
+        if !shape.is_output || !shape.writable {
+            return Err("TMA reduction requires a writable output tensor map".into());
+        }
+        if !shape.initialized {
+            return Err("TMA reduction requires an initialized output tensor map".into());
+        }
+        if shape.data_type != TmaDataType::Float32 {
+            return Err(format!(
+                "FP32 TMA reduction requires a Float32 tensor map, got {:?}",
+                shape.data_type
+            ));
+        }
+        if coords.len() != usize::from(shape.rank) {
+            return Err(format!(
+                "TMA reduction has {} coordinates for a rank-{} tensor map",
+                coords.len(),
+                shape.rank
+            ));
+        }
+        let mut at_coords = Vec::with_capacity(coords.len());
+        for coord in coords {
+            at_coords.push(i64::from(self.known_operand(place, coord, "a tile coordinate")? as u32 as i32));
+        }
+        if let Some(tally) = self.tally.as_deref_mut() {
+            tally.tensor_copy(index as usize, &at_coords, shape.bytes().into(), Global::Atomic)?;
+        }
+        let at = self.shared_addr(place, src)?;
+        self.check_aligned(at, 128)?;
+        let ticket = match self.ctas[c].warps[w].bulk_open {
+            Some(ticket) => ticket,
+            None => self.open_ticket(None),
+        };
+        self.ctas[c].warps[w].bulk_open = Some(ticket);
+        // The reads are the issuing lane's: they finish for it where it waits, and for others as they hear of that.
+        let access = self.ticket_access(ticket, Proxy::Async).by_lane(lane);
+        let by = self.agent(c, w, lane, Proxy::Async);
+        for (at, bytes) in shape.pieces(at) {
+            self.shared_read(c, by, at, bytes, access)?;
         }
         Ok(())
     }
@@ -6499,7 +6611,16 @@ mod tests {
         // of the line as it was, and still count as their own bytes.
         for swizzle in [Swizzle::None, Swizzle::B32, Swizzle::B64, Swizzle::B128] {
             for (rows, row_bytes) in [(2, 64), (8, 16), (3, 128), (5, 256)] {
-                let shape = BoxShape { rows, row_bytes, swizzle };
+                let shape = BoxShape {
+                    rows,
+                    row_bytes,
+                    swizzle,
+                    rank: 2,
+                    data_type: TmaDataType::BFloat16,
+                    is_output: false,
+                    writable: false,
+                    initialized: true,
+                };
                 let pieces = shape.pieces(1024);
                 let mut written: Vec<u32> = (0..rows)
                     .flat_map(|row| (0..row_bytes).map(move |byte| semantics::box_address(swizzle, 1024, row, row_bytes, byte)))
@@ -6509,7 +6630,16 @@ mod tests {
                 assert_eq!((marked, shape.bytes()), (written, rows * row_bytes), "{swizzle:?} {rows} x {row_bytes}");
             }
         }
-        let narrow = BoxShape { rows: 2, row_bytes: 64, swizzle: Swizzle::B128 };
+        let narrow = BoxShape {
+            rows: 2,
+            row_bytes: 64,
+            swizzle: Swizzle::B128,
+            rank: 2,
+            data_type: TmaDataType::BFloat16,
+            is_output: false,
+            writable: false,
+            initialized: true,
+        };
         assert_eq!(narrow.pieces(0), [(0, 64), (128, 64)]);
     }
 

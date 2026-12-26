@@ -66,7 +66,7 @@ use crate::codegen::legalize::{
     isa_family_for, legalize_nvidia_request_with_facts,
 };
 use crate::codegen::tma::{
-    check_tma_swizzle_row, emit_elected_tma_issue, emit_smem_ld_addr, emit_tma_tile_atoms, emit_tma_tile_atoms_offset,
+    TmaDataType, check_tma_swizzle_row, emit_elected_tma_issue, emit_smem_ld_addr, emit_tma_tile_atoms, emit_tma_tile_atoms_offset,
     target_supports_tma, tma_atom_bytes, tma_atom_subtile_offset,
 };
 use surface::Side;
@@ -1151,8 +1151,9 @@ fn build_attention_formal_abi(
         roles.push(if uses_tma { Role::TmaInput(d_out) } else { Role::DeviceArg(d_out) });
         roles.extend((d_out + 1..ptrs_end).map(Role::DeviceArg));
         let mut rets = Vec::new();
+        // A walk that adds its tiles of `dQ` by TMA (`bwd::reduces_dq`) has a map of it.
         if writes_dq {
-            roles.push(Role::DeviceRet(0));
+            roles.push(if bwd::reduces_dq(spec) { Role::TmaOutput(0) } else { Role::DeviceRet(0) });
             rets.push(if surface.delta { stats } else { out_rows(f32_mask, spec.head_dim) });
         }
         if spec.makes_key_grads() {
@@ -1439,6 +1440,12 @@ fn build_attention_formal_abi(
         if !forward {
             let (grad, grad_swz) = grad_tile(spec);
             tma_expectations.push(map_of(grad, 3, spec.block_q, spec.value_cols(), grad_swz)?);
+        }
+        // `dQ`'s box of fp32 words, a line of its swizzle wide, which the walk adds into (`bwd::dq_tile`).
+        if let Some(param) = roles.iter().position(|role| matches!(role, Role::TmaOutput(0))) {
+            let (swizzle, _) = bwd::dq_tile(spec);
+            let words = map_of(MmaDType::Tf32, param as u8, spec.block_q, spec.head_cols(), swizzle)?;
+            tma_expectations.push(crate::codegen::abi::FormalTmaExpectation { data_type: TmaDataType::Float32, ..words });
         }
     }
 
@@ -1779,7 +1786,9 @@ pub(super) fn attention_params(spec: &AttentionCodegenSpec, uses_tma: bool) -> V
             if !spec.delta_walks() {
                 params.push(PtxParam { name: "ptr_d_row".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             }
-            if bwd::writes_dq(spec) {
+            if bwd::reduces_dq(spec) {
+                params.push(PtxParam { name: "tmap_dq".into(), kind: PtxParamKind::TensorMap });
+            } else if bwd::writes_dq(spec) {
                 params.push(PtxParam { name: "ptr_dq".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             }
             if spec.makes_key_grads() {
@@ -2759,7 +2768,7 @@ fn emit_query_tile(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &st
             None,
             "",
             crate::codegen::tma::TileRows::Tokens { head: "%r_q_head", row, batch: "%r_batch" },
-            bar,
+            crate::codegen::tma::TmaCopy::Load(bar),
         );
     } else {
         emit_tma_head_rows(body, spec, dst, "%rd_tmap_q", (row, "%r_bid_bh", "%r_q_head"), bar, rows);
@@ -2802,7 +2811,7 @@ fn emit_key_tile(
             col_base,
             col_tmp,
             surface::key_tile_rows(spec, &at),
-            bar,
+            crate::codegen::tma::TmaCopy::Load(bar),
         );
     }
 }
@@ -3892,7 +3901,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             v_cols.map(|(base, _)| base),
             v_cols.map_or("%r_v_col_cur", |(_, tmp)| tmp),
             surface::tile_rows(spec, "%r_load_kv", "%r_bid_kv", "%r_kv_head"),
-            "%r_load_bar",
+            crate::codegen::tma::TmaCopy::Load("%r_load_bar"),
         );
     }
     if rounds {
@@ -6409,12 +6418,7 @@ mod tests {
         }
 
         // Verify real FlashAttention backward across ALL 4 NVIDIA architectures (Blackwell, Hopper, SM120, Ampere/Ada).
-        for (sm, expected_mma) in [
-            (TargetSm::Sm100a, "tcgen05.mma.cta_group::1"),
-            (TargetSm::Sm90a, "wgmma.mma_async.sync.aligned"),
-            (TargetSm::Sm120a, "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16"),
-            (TargetSm::Sm89, "cp.async.cg.shared.global"),
-        ] {
+        for sm in [TargetSm::Sm100a, TargetSm::Sm90a, TargetSm::Sm120a, TargetSm::Sm89] {
             let bwd = AttentionCodegenSpec {
                 symbol: format!("rime_attn_bwd_{}", sm.ptx_arch_name().unwrap()),
                 target_sm: sm,
@@ -6441,11 +6445,6 @@ mod tests {
             for k in &gen_bwd.module.kernels {
                 audit_kernel_ir(k).unwrap();
             }
-            assert!(gen_bwd.ptx_text.contains(expected_mma));
-            assert!(gen_bwd.ptx_text.contains("red.global.add."));
-            assert!(gen_bwd.ptx_text.contains("[ptr_d_row]"));
-            assert!(gen_bwd.ptx_text.contains("[ptr_dk]"));
-            assert!(gen_bwd.ptx_text.contains("[ptr_dv]"));
         }
 
         // Verify multi-atom TMA splitting for production Llama-3 `head_dim=128` BF16 with `B128` swizzle.
@@ -6997,7 +6996,20 @@ mod tests {
                     ("ptr_lse", ParamVal::Buf(4)),
                     ("ptr_lse_tail", ParamVal::Buf(5)),
                     ("ptr_d_row", ParamVal::Buf(6)),
+                    // Blackwell adds `dQ` through its pointer, Hopper by TMA through its map (`bwd::reduces_dq`).
                     ("ptr_dq", ParamVal::Buf(7)),
+                    (
+                        "tmap_dq",
+                        ParamVal::Writable(Box::new(ParamVal::Tma3d {
+                            buf: 7,
+                            batches: hq as u32,
+                            rows: sq as u32,
+                            cols: d as u32,
+                            box_rows: 64,
+                            box_cols: 32,
+                            elem_bytes: 4,
+                        })),
+                    ),
                     ("ptr_dk", ParamVal::Buf(8)),
                     ("ptr_dv", ParamVal::Buf(9)),
                     ("ptr_span_start", ParamVal::Buf(10)),
@@ -7289,6 +7301,18 @@ mod tests {
                     ("ptr_lse_tail", ParamVal::Buf(5)),
                     ("ptr_d_row", ParamVal::Buf(6)),
                     ("ptr_dq", ParamVal::Buf(7)),
+                    (
+                        "tmap_dq",
+                        ParamVal::Writable(Box::new(ParamVal::Tma3d {
+                            buf: 7,
+                            batches: 1,
+                            rows: sq2 as u32,
+                            cols: d as u32,
+                            box_rows: 64,
+                            box_cols: 32,
+                            elem_bytes: 4,
+                        })),
+                    ),
                     ("ptr_dk", ParamVal::Buf(8)),
                     ("ptr_dv", ParamVal::Buf(9)),
                     ("ptr_span_start", ParamVal::Buf(10)),

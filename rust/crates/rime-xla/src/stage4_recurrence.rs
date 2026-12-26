@@ -886,7 +886,7 @@ impl Stage4RecurrencePlan {
             out.extend_from_slice(&self.slots.given.to_le_bytes());
             out.extend_from_slice(&self.slots.held.to_le_bytes());
             out.extend_from_slice(&self.slots.entries.to_le_bytes());
-            out.push(u8::from(self.gated));
+            out.push(u8::from(self.gated) | (u8::from(self.slots.independent) << 1));
             let (form, ranks) = match self.readout {
                 ChunkReadout::After => (0u8, 1u32),
                 ChunkReadout::Before => (1, 1),
@@ -1068,12 +1068,16 @@ impl Stage4RecurrencePlan {
         let key_heads = if kind.chunked() { cur.read_u32()? } else { 0 };
         let chunks = if kind.chunked() { cur.read_u32()? } else { 0 };
         let reads = kind.chunked() && cur.read_u8()? != 0;
-        let slots = if kind.chunked() {
-            ChunkSlots { given: cur.read_u32()?, held: cur.read_u32()?, entries: cur.read_u32()? }
+        let (slots, gated) = if kind.chunked() {
+            let (given, held, entries) = (cur.read_u32()?, cur.read_u32()?, cur.read_u32()?);
+            let flags = cur.read_u8()?;
+            if flags & !3 != 0 {
+                return Err(XlaError::Wire(format!("unknown chunk state flags {flags}")));
+            }
+            (ChunkSlots { given, held, entries, independent: flags & 2 != 0 }, flags & 1 != 0)
         } else {
-            ChunkSlots::NONE
+            (ChunkSlots::NONE, false)
         };
-        let gated = kind.chunked() && cur.read_u8()? != 0;
         let readout = if kind.chunked() {
             let (form, ranks) = (cur.read_u8()?, cur.read_u32()?);
             match form {
@@ -1205,8 +1209,11 @@ fn readout_of(attrs: &mut AttrMap) -> Result<Result<ChunkReadout, String>, XlaEr
 /// A forked chunked composite's table of memories (`slots_given`, `slots_held`) and its documents' entry writes
 /// (`slots_entries`) where its schema declares them, else none.
 fn slots_of(attrs: &mut AttrMap) -> Result<ChunkSlots, XlaError> {
+    let independent = attrs.declares("independent") && attrs.take_bool("independent", false)?;
     let mut count = |key: &str| if attrs.declares(key) { attrs.take_u32(key, 0) } else { Ok(0) };
-    Ok(ChunkSlots { given: count("slots_given")?, held: count("slots_held")?, entries: count("slots_entries")? })
+    Ok(ChunkSlots {
+        given: count("slots_given")?, held: count("slots_held")?, entries: count("slots_entries")?, independent,
+    })
 }
 
 /// `req`'s plan and whether its caller lets it write a state over its own input (`inplace`, a caller's
@@ -3139,6 +3146,19 @@ mod tests {
                 has_inplace_accumulator: false,
             },
         ];
+        let mut independent = entered[0].clone();
+        independent.attrs.retain(|(attr, _)| attr != "slots_held");
+        independent.attrs.push(("slots_held".into(), AttrValue::I64(table as i64)));
+        independent.attrs.push(("independent".into(), AttrValue::Bool(true)));
+        independent.results[3] = slots(table);
+        let PlanOutcome::Accepted(plan) = plan_region(&independent).unwrap() else {
+            panic!("an independent document walk must be accepted");
+        };
+        let decoded = Stage4RecurrencePlan::decode(&plan.backend_config).unwrap();
+        assert_eq!(decoded.encode().unwrap(), plan.backend_config);
+        let grid = compile_planned(&independent, &plan).grid_dims;
+        assert_eq!(grid[..2], [table as u32, (b * hv) as u32]);
+
         for req in entered {
             let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap() else {
                 panic!("{} with entry writes must be accepted", req.composite_name);

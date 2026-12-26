@@ -3011,6 +3011,7 @@ class RecurrenceLaunchPlanDict(TypedDict):
     family: str | None
     chunk_size: int
     key_dim: int
+    key_block: int
     value_block: int
     conv_width: int
     stages: int
@@ -3216,6 +3217,10 @@ def codegen_emit_recurrence_chunk_fwd_ptx(
     key_heads: int | None = None,
     chunks: int = 0,
     reads: bool = False,
+    slots_given: int = 0,
+    slots_held: int = 0,
+    slots_entries: int = 0,
+    independent: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_row_chain_ptx(
     target_sm: str,

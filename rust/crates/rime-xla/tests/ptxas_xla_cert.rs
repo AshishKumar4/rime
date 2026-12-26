@@ -288,6 +288,17 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
         ));
         return;
     }
+    // Every 4-byte output TMA descriptor (e.g. Hopper backward dQ `cp.reduce.async.bulk.tensor.add`)
+    // must carry exact CUDA `Float32` (`7`), never untyped `Uint32` (`2`), across the ABI v6 wire.
+    for desc in &launch.tma_descriptors {
+        if desc.is_result && desc.element_byte_width == 4 && desc.data_type != 7 {
+            failures.push(format!(
+                "{}: 4-byte output TMA descriptor carries data_type {} != Float32 (7)",
+                case.label, desc.data_type
+            ));
+            return;
+        }
+    }
     if launch.use_pdl != case.expect_pdl {
         failures.push(format!(
             "{}: use_pdl {} != expected {}",
@@ -740,7 +751,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ("scale".into(), AttrValue::F64(0.125)),
             ],
             has_inplace_accumulator: false,
-            expect_tma: 4,
+            expect_tma: 5,
             expect_pdl: false,
             expect_aliases: vec![OutputAlias {
                 result_index: 0,
@@ -1957,7 +1968,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ("scale".into(), AttrValue::F64(0.125)),
             ],
             has_inplace_accumulator: false,
-            expect_tma: 4,
+            expect_tma: 5,
             expect_pdl: false,
             expect_aliases: vec![OutputAlias {
                 result_index: 0,
