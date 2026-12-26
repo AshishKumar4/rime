@@ -17,7 +17,7 @@
 //! alike.
 
 use super::values::{LANES, Out, Regs, Val, lanes};
-use super::{Launch, Machine, Program, loaded, reg_of};
+use super::{Launch, Machine, Program, ScratchUse, loaded, reg_of};
 use crate::codegen::inst::{PtxInst, ScalarOp, Space};
 use crate::codegen::pipeline::Loop;
 
@@ -469,7 +469,7 @@ impl Machine<'_> {
             self.note_move(buffer, bytes);
             if store.is_none() && self.launch.buffers[buffer].is_scratch {
                 for turn in 0..turns {
-                    self.note_scratch_reach(buffer, first.passes[nth], &at_turn(&from, &then, turn), bytes, false, true);
+                    self.note_scratch_reach(buffer, first.passes[nth], &at_turn(&from, &then, turn), bytes, ScratchUse::Read);
                 }
             }
         }
@@ -481,7 +481,7 @@ impl Machine<'_> {
                 let (pc, passes, at) = (alike.first + nth, first.passes[nth], at_turn(&from, &then, turn));
                 self.pc = pc as u32;
                 if self.launch.buffers[buffer].is_scratch {
-                    self.note_scratch_reach(buffer, passes, &at, bytes, true, false);
+                    self.note_scratch_reach(buffer, passes, &at, bytes, ScratchUse::Write);
                 }
                 self.mark(buffer, passes, &at, bytes);
                 let stored = self.note_global_stores((c, w), &program.ops[pc], passes, Some(&at), (bytes, store == Some(true)));

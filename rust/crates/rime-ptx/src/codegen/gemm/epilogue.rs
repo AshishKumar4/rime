@@ -611,6 +611,7 @@ pub fn derive_gemm_plan_for_layout(
                 super::plan::GemmScaleMode::BlockScaledMxFp8
                     | super::plan::GemmScaleMode::BlockScaledNvFp4
                     | super::plan::GemmScaleMode::WeightOnlyMxFp8
+                    | super::plan::GemmScaleMode::WeightOnlyNvFp4
             ))
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
@@ -1367,6 +1368,163 @@ pub(crate) fn emit_stage_rows(
         }
     }
     body.push(format!("L_STG_DONE_{tag}:"));
+}
+
+/// Copies a gathered `[tile_rows, tile_k]` tile to `sbase` as the tensor cores' core matrices lay it
+/// (`StageLayout::CoreMatrix`), each row the operand's at the tile's entry of `rows` in shared memory: a 32-bit row
+/// number each, `0xFFFFFFFF` where the tile has no row there ([`emit_cache_gathered_rows`] writes them once a tile,
+/// so no K step reads the gather table from global memory).
+///
+/// Each thread's 16-byte pieces are walked in the stage's own order, so a warp's 32 pieces fill 512 consecutive
+/// bytes, every bank once. The pieces are copied by `cp.async.cg` where `aligned` holds (the operand and its rows'
+/// `k_bytes` whole 16-byte pieces), else element by element. Only the first `valid_bytes` of the stage are written:
+/// whole groups of eight rows, the rest of the tile rows no output keeps, which the kernel zeroed once at its entry
+/// (each later tile's rows there those of an earlier one, read only into rows no output keeps).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_stage_cached_gathered_rows(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    (tile_rows, tile_k): (u32, u32),
+    threads: u32,
+    sbase: &str,
+    gptr: &str,
+    (k_bytes, k_off): (&str, &str),
+    (rows, valid_bytes): (&str, &str),
+    aligned: &str,
+    tag: &str,
+) {
+    let (elem_bytes, ty, elem, zero) = match dtype {
+        MmaDType::Tf32 => (4u32, "u32", "%r_cvt", "u32"),
+        MmaDType::Bf16 | MmaDType::F16 => (2, "u16", "%uh0", "u16"),
+        MmaDType::F8E4M3 | MmaDType::F8E5M2 | MmaDType::NvFp4 | MmaDType::MxFp4 => (1, "u8", "%r_cvt", "u32"),
+    };
+    let row_bytes = dtype.checked_tile_bytes(tile_k).unwrap_or(0);
+    // A tcgen05 tile's: its rows whole core matrices, eight of them 16 bytes each.
+    assert!(
+        row_bytes.is_multiple_of(16) && row_bytes > 0 && tile_rows.is_multiple_of(8),
+        "a core-matrix stage of {tile_rows} rows of {row_bytes} bytes"
+    );
+    let vec_stride = threads * 16;
+    let looped = tile_rows * row_bytes > vec_stride;
+    // Eight rows of the stage lie together: `row_bytes / 16` core matrices of 128 bytes.
+    let group_bytes = 8 * row_bytes;
+
+    body.push(format!("setp.ge.u32 %p_v, %r_t16, {valid_bytes};"));
+    body.push(format!("@%p_v bra L_STG_DONE_{tag};"));
+    body.push("mov.u32 %r_off, %r_t16;".into());
+    body.push(format!("@!{aligned} bra L_SCAL_{tag};"));
+    for whole in [true, false] {
+        let walk = if whole { format!("L_VEC_{tag}") } else { format!("L_SCAL_{tag}") };
+        if !whole {
+            body.push(format!("bra L_STG_DONE_{tag};"));
+        }
+        body.push(format!("{walk}:"));
+        // The piece at `off` of the stage: row `8 * (off / group) + (off % group / 16) % 8` of the tile, its byte
+        // `16 * (off % group / 128)` of the row.
+        if group_bytes.is_power_of_two() {
+            body.push(format!("shr.u32 %r_lr, %r_off, {};", group_bytes.trailing_zeros()));
+            body.push(format!("and.b32 %r_remk, %r_off, {};", group_bytes - 1));
+        } else {
+            body.push(format!("div.u32 %r_lr, %r_off, {group_bytes};"));
+            body.push(format!("rem.u32 %r_remk, %r_off, {group_bytes};"));
+        }
+        body.push("shl.b32 %r_lr, %r_lr, 3;".into());
+        body.push("shr.u32 %r_lc, %r_remk, 7;".into());
+        body.push("shl.b32 %r_lc, %r_lc, 4;".into());
+        body.push("shr.u32 %r_remk, %r_remk, 4;".into());
+        body.push("and.b32 %r_remk, %r_remk, 7;".into());
+        body.push("or.b32 %r_lr, %r_lr, %r_remk;".into());
+        body.push(format!("add.u32 %r_dst, {sbase}, %r_off;"));
+        body.push("shl.b32 %r_remk, %r_lr, 2;".into());
+        body.push(format!("add.u32 %r_remk, {rows}, %r_remk;"));
+        body.push("ld.shared.u32 %r_src_row, [%r_remk];".into());
+        body.push("setp.ne.u32 %p_r_in, %r_src_row, 0xFFFFFFFF;".into());
+        body.push(format!("add.u32 %r_lc, %r_lc, {k_off};"));
+        body.push(format!("setp.lt.u32 %p_k_in, %r_lc, {k_bytes};"));
+        body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
+        // Bytes of the piece the row holds, none past its end or of no row (whose address is row 0's).
+        body.push("selp.u32 %r_lr, %r_src_row, 0, %p_r_in;".into());
+        body.push(format!("sub.u32 %r_remk, {k_bytes}, %r_lc;"));
+        body.push("min.u32 %r_remk, %r_remk, 16;".into());
+        body.push("selp.u32 %r_remk, %r_remk, 0, %p_r_in;".into());
+        body.push(format!("mul.wide.u32 %rd_ep_off, %r_lr, {k_bytes};"));
+        body.push("cvt.u64.u32 %rd_ep_ptr, %r_lc;".into());
+        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+        body.push(format!("add.u64 %rd_ep_ptr, {gptr}, %rd_ep_off;"));
+        if whole {
+            body.push("cp.async.cg.shared.global [%r_dst], [%rd_ep_ptr], 16, %r_remk;".into());
+        } else {
+            for byte in (0..16).step_by(elem_bytes as usize) {
+                body.push(format!("setp.gt.u32 %p_v, %r_remk, {byte};"));
+                body.push(format!("mov.{zero} {elem}, 0;"));
+                body.push(format!("@%p_v ld.global.{ty} {elem}, {};", at("%rd_ep_ptr", byte)));
+                body.push(format!("st.shared.{ty} {}, {elem};", at("%r_dst", byte)));
+            }
+        }
+        if looped {
+            body.push(format!("add.u32 %r_off, %r_off, {vec_stride};"));
+            body.push(format!("setp.lt.u32 %p_v, %r_off, {valid_bytes};"));
+            body.push(format!("@%p_v bra {walk};"));
+        }
+    }
+    body.push(format!("L_STG_DONE_{tag}:"));
+}
+
+/// Writes the rows of a gathered operand's tile once (`emit_stage_cached_gathered_rows` reads them each K step) to
+/// `rows` in shared memory, `threads` threads each its share: entry `i` the row at `base_row + i` of the gather table
+/// (`gather_ptr`) where it is below `row_lim` and names a row below `m_src` (`TileRowSource::Gathered`'s), else
+/// `0xFFFFFFFF`. Puts the bytes of the stage those rows fill in `valid_bytes`: whole groups of eight rows of
+/// `row_bytes`, as the core matrices lie. The `threads` threads meet at named barrier `bar` before writing (each
+/// done reading the last tile's) and after.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_cache_gathered_rows(
+    body: &mut Vec<String>,
+    (tile_rows, row_bytes): (u32, u32),
+    (bar, threads): (u32, u32),
+    (base_row, row_lim): (&str, &str),
+    (gather_ptr, m_src): (&str, &str),
+    (rows, valid_bytes): (&str, &str),
+) {
+    body.push(format!("setp.lt.u32 %p_v, {base_row}, {row_lim};"));
+    body.push(format!("sub.u32 %r_tmp, {row_lim}, {base_row};"));
+    body.push("selp.u32 %r_tmp, %r_tmp, 0, %p_v;".into());
+    body.push(format!("min.u32 %r_tmp, %r_tmp, {tile_rows};"));
+    body.push("add.u32 %r_lr, %r_tmp, 7;".into());
+    body.push("and.b32 %r_lr, %r_lr, 0xFFFFFFF8;".into());
+    body.push(format!("mul.lo.u32 {valid_bytes}, %r_lr, {row_bytes};"));
+    body.push(format!("bar.sync {bar}, {threads};"));
+    for round in 0..tile_rows.div_ceil(threads) {
+        if round == 0 {
+            body.push("mov.u32 %r_lr, %r_tid;".into());
+        } else {
+            body.push(format!("add.u32 %r_lr, %r_tid, {};", round * threads));
+        }
+        let partial = (round + 1) * threads > tile_rows;
+        if partial {
+            body.push(format!("setp.lt.u32 %p_v, %r_lr, {tile_rows};"));
+            body.push(format!("@!%p_v bra L_GC_SKIP_{round};"));
+        }
+        // No row past the tile's, and none a negative or too large entry names (`TileRowSource::Gathered`).
+        body.push("setp.lt.u32 %p_v, %r_lr, %r_tmp;".into());
+        body.push("mov.u32 %r_src_row, 0xFFFFFFFF;".into());
+        body.push(format!("@!%p_v bra L_GC_ST_{round};"));
+        body.push(format!("add.u32 %r_lc, {base_row}, %r_lr;"));
+        body.push("mul.wide.u32 %rd_ep_off, %r_lc, 4;".into());
+        body.push(format!("add.u64 %rd_ep_ptr, {gather_ptr}, %rd_ep_off;"));
+        body.push("ld.global.u32 %r_src_row, [%rd_ep_ptr];".into());
+        body.push("setp.lt.u32 %p_r_in, %r_src_row, 0x80000000;".into());
+        body.push(format!("setp.lt.u32 %p_k_in, %r_src_row, {m_src};"));
+        body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
+        body.push("selp.u32 %r_src_row, %r_src_row, 0xFFFFFFFF, %p_r_in;".into());
+        body.push(format!("L_GC_ST_{round}:"));
+        body.push("shl.b32 %r_dst, %r_lr, 2;".into());
+        body.push(format!("add.u32 %r_dst, {rows}, %r_dst;"));
+        body.push("st.shared.u32 [%r_dst], %r_src_row;".into());
+        if partial {
+            body.push(format!("L_GC_SKIP_{round}:"));
+        }
+    }
+    body.push(format!("bar.sync {bar}, {threads};"));
 }
 
 /// An N-minor B as an `mma.sync` stage holds it (`B[K, N]`, a 16-bit element's): the tile's `[tile_k, tile_n]` rows

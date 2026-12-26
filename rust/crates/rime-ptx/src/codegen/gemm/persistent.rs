@@ -9,8 +9,8 @@
 use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
-    AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
-    ScalarParamRule, derive_expected_tma_spec, dtype_bit, mma_dtype_mask,
+    AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, FormalScratchSpec, GridDimRule,
+    ScalarParamRule, ScratchFactor, derive_expected_tma_spec, dtype_bit, mma_dtype_mask,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
@@ -23,12 +23,12 @@ use crate::codegen::gemm::epilogue::{
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_load_block_scale_word, emit_load_epilogue_scales, emit_planar_snake_coords,
     emit_quadlane_block_quantize_store, emit_stage_kn_b_tile_to_smem,
     NMinorB, StageLayout, emit_stage_rowmajor_tile_to_smem, emit_step_scale_column, emit_step_scale_row,
-    emit_tma_kn_b_atoms, format_hopper_wgmma_ss_inst_major, legalize_gemm_isa_request, step_scale_registers,
-    step_scale_row, tma_spelling, validate_gemm_round_pre_act, BShare,
+    emit_tma_kn_b_atoms, format_hopper_wgmma_ss_inst_major, legalize_gemm_aux_request, legalize_gemm_isa_request,
+    step_scale_registers, step_scale_row, tma_spelling, validate_gemm_round_pre_act, BShare,
 };
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmKernelKind, GemmLaunchPlan, GemmOutputDType,
-    GemmPlanError, GemmPlanRequest, GemmScaleMode, copy_bytes, derive_gemm_tma_box_mn, gemm_b_sharers,
+    GemmPlanError, GemmPlanRequest, GemmScaleMode, copy_bytes, derive_gemm_tma_box_mn, finished_splits, gemm_b_sharers,
 };
 use crate::codegen::gemm::ring::{
     Arrival, Fetched, Shared, Turns, WsRing, build_ws_tcgen05_dense_kernel, emit_pipelined_mma_sync_k_loop,
@@ -43,7 +43,7 @@ use crate::codegen::ir::{
     PtxRegDecl, PtxType, SwizzleMode, encode_smem_matrix_desc, hopper_setmaxnreg_budgets,
     swizzle_mn_major_lbo_sbo,
 };
-use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
+use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::tma::{
     BufferDType, emit_tma_swizzle, tma_atom_bytes, tma_atom_subtile_offset, tma_physical_inner_elems,
 };
@@ -60,6 +60,43 @@ const fn uses_dense_split_k(
         && matches!(req.output_dtype, GemmOutputDType::F32)
         && matches!(req.epilogue, GemmEpilogue::Plain)
         && !req.accumulate
+}
+
+/// Which of a dense product's launches a kernel is: the whole product, or one of the two a split depth takes where the
+/// product's own kernel cannot add its parts (`split_sums`): the parts' FP32 sums added into a scratch buffer of zeros,
+/// `[M, N]` (`Sums`), then their finish, the epilogue taken from them (`Finish`, `build_dense_finish`).
+/// A finish's block (`build_dense_finish`) has `threads` threads, which walk a row's columns side by side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Launch {
+    Whole,
+    Sums,
+    Finish { threads: u32 },
+}
+
+impl Launch {
+    /// Whether it multiplies, reading the operands A and B, their input scales and their programs' sides: a finish
+    /// takes A's and B's extents alone, from its first two arguments.
+    fn multiplies(self) -> bool {
+        !self.finishes()
+    }
+
+    fn finishes(self) -> bool {
+        matches!(self, Self::Finish { .. })
+    }
+}
+
+/// The threads of a finish's block (`Launch::Finish`): one for each of a row's `columns`, in whole warps, as many as a
+/// block of the target of `facts` holds.
+fn finish_threads(columns: u32, facts: NvidiaTargetFacts) -> u32 {
+    columns.next_multiple_of(32).min(facts.max_threads_per_block)
+}
+
+/// The bytes of a dense product's FP32 sums, `[M, N]`, which a split depth's parts add into (`Launch::Sums`).
+fn sums_bytes(req: GemmPlanRequest) -> Result<u64, GemmPlanError> {
+    u64::from(req.m)
+        .checked_mul(u64::from(req.n))
+        .and_then(|elements| elements.checked_mul(4))
+        .ok_or(GemmPlanError::InvalidDimensions)
 }
 
 /// Complete Stage 4 dense/persistent GEMM lowering request.
@@ -281,12 +318,16 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
 }
 
 /// Builds the common `.param` list and `FormalKernelAbi` for Stage 4 dense/persistent GEMM.
+/// The parameters and formal ABI of `launch` of the dense product `spec` planned as `plan` (a finish, as its sums'
+/// plan): its arguments the whole product's in order, which a finish takes up to its epilogue program's sides and
+/// its sums take but for the epilogue's (`SplitPair`).
 fn build_stage4_gemm_abi_and_params(
     spec: Stage4GemmSpec,
     plan: GemmLaunchPlan,
     exec_family: NvidiaIsaFamily,
     b_kn_swz: Option<SwizzleMode>,
     hooks: Hooks<'_>,
+    launch: Launch,
 ) -> Result<(Vec<PtxParam>, FormalKernelAbi), EmitError<GemmPlanError>> {
     let req = spec.req;
     let b_n_dim: u8 = if spec.b_kn { 1 } else { 0 };
@@ -313,48 +354,51 @@ fn build_stage4_gemm_abi_and_params(
     let mut tma_expectations = Vec::new();
     let mut allowed_aliases = Vec::new();
 
-    if plan.uses_tma {
-        params.push(PtxParam { name: "tmap_a".into(), kind: PtxParamKind::TensorMap });
-        param_roles.push(FormalParamRole::TmaInput(0));
-        tma_expectations.push(
-            derive_expected_tma_spec(0, 2, tma_box_m, plan.tile_k, req.dtype, plan.swizzle)
-                .map_err(EmitError::<GemmPlanError>::Internal)?,
-        );
-    } else {
-        params.push(PtxParam { name: "p_a".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(0));
-    }
-    if plan.b_uses_tma {
-        params.push(PtxParam { name: "tmap_b".into(), kind: PtxParamKind::TensorMap });
-        param_roles.push(FormalParamRole::TmaInput(1));
-        // Where the cluster's CTAs load B together, each loads its part of a box's rows.
-        let sharers = gemm_b_sharers(plan);
-        let tma_b_exp = if let Some(b_swz) = b_kn_swz {
-            derive_expected_tma_spec(1, 2, plan.tile_k / sharers, tma_box_n, req.dtype, b_swz)
+    // A finish reads none of A and B, whose extents alone it takes from its first two arguments.
+    if launch.multiplies() {
+        if plan.uses_tma {
+            params.push(PtxParam { name: "tmap_a".into(), kind: PtxParamKind::TensorMap });
+            param_roles.push(FormalParamRole::TmaInput(0));
+            tma_expectations.push(
+                derive_expected_tma_spec(0, 2, tma_box_m, plan.tile_k, req.dtype, plan.swizzle)
+                    .map_err(EmitError::<GemmPlanError>::Internal)?,
+            );
         } else {
-            derive_expected_tma_spec(1, 2, tma_box_n / sharers, plan.tile_k, req.dtype, plan.swizzle)
-        };
-        tma_expectations.push(tma_b_exp.map_err(EmitError::<GemmPlanError>::Internal)?);
-    } else {
-        params.push(PtxParam { name: "p_b".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(1));
-    }
-    scalar_rules.push(ScalarParamRule::Any);
-    scalar_rules.push(ScalarParamRule::Any);
-    // B's second part, the next argument, read as the first (`emit_load_b_part`).
-    if parted {
+            params.push(PtxParam { name: "p_a".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            param_roles.push(FormalParamRole::DeviceArg(0));
+        }
         if plan.b_uses_tma {
-            params.push(PtxParam { name: "tmap_b1".into(), kind: PtxParamKind::TensorMap });
-            param_roles.push(FormalParamRole::TmaInput(2));
-            // Its map is the first's, for the next parameter.
-            let mut second = tma_expectations[tma_expectations.len() - 1];
-            second.param_index = (params.len() - 1) as u8;
-            tma_expectations.push(second);
+            params.push(PtxParam { name: "tmap_b".into(), kind: PtxParamKind::TensorMap });
+            param_roles.push(FormalParamRole::TmaInput(1));
+            // Where the cluster's CTAs load B together, each loads its part of a box's rows.
+            let sharers = gemm_b_sharers(plan);
+            let tma_b_exp = if let Some(b_swz) = b_kn_swz {
+                derive_expected_tma_spec(1, 2, plan.tile_k / sharers, tma_box_n, req.dtype, b_swz)
+            } else {
+                derive_expected_tma_spec(1, 2, tma_box_n / sharers, plan.tile_k, req.dtype, plan.swizzle)
+            };
+            tma_expectations.push(tma_b_exp.map_err(EmitError::<GemmPlanError>::Internal)?);
         } else {
-            params.push(PtxParam { name: "p_b1".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceArg(2));
+            params.push(PtxParam { name: "p_b".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            param_roles.push(FormalParamRole::DeviceArg(1));
         }
         scalar_rules.push(ScalarParamRule::Any);
+        scalar_rules.push(ScalarParamRule::Any);
+        // B's second part, the next argument, read as the first (`emit_load_b_part`).
+        if parted {
+            if plan.b_uses_tma {
+                params.push(PtxParam { name: "tmap_b1".into(), kind: PtxParamKind::TensorMap });
+                param_roles.push(FormalParamRole::TmaInput(2));
+                // Its map is the first's, for the next parameter.
+                let mut second = tma_expectations[tma_expectations.len() - 1];
+                second.param_index = (params.len() - 1) as u8;
+                tma_expectations.push(second);
+            } else {
+                params.push(PtxParam { name: "p_b1".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+                param_roles.push(FormalParamRole::DeviceArg(2));
+            }
+            scalar_rules.push(ScalarParamRule::Any);
+        }
     }
 
     let tma_k_align: u32 = match req.dtype {
@@ -376,7 +420,12 @@ fn build_stage4_gemm_abi_and_params(
             }
         }
         (None, GemmScaleMode::StepScales1x128) => DimConstraint::LogicalMultipleOf(128),
-        (None, GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::WeightOnlyMxFp8) => {
+        (
+            None,
+            GemmScaleMode::BlockScaledMxFp8
+                | GemmScaleMode::WeightOnlyMxFp8
+                | GemmScaleMode::WeightOnlyNvFp4,
+        ) => {
             DimConstraint::LogicalMultipleOf(32)
         }
         (None, GemmScaleMode::BlockScaledNvFp4) => DimConstraint::LogicalMultipleOf(64),
@@ -414,6 +463,12 @@ fn build_stage4_gemm_abi_and_params(
             same_dtype_as_arg: b_same_as_a,
         },
     ];
+    if launch.finishes() {
+        // A finish of the planned product's shape, its extents fixed, as the sums it reads were planned at
+        // (`Stage4GemmPlan`): its addresses of the sums, rows of N, affine in its blocks.
+        arg_specs[0].dims[0] = DimConstraint::Fixed(req.m.into());
+        arg_specs[1].dims[usize::from(b_n_dim)] = DimConstraint::Fixed(req.n.into());
+    }
     if parted {
         // Its second part lies as the first, row for row.
         let mut dims = b_dims;
@@ -421,9 +476,9 @@ fn build_stage4_gemm_abi_and_params(
         arg_specs.push(FormalBufferSpec { dtype_mask: read_mask(hooks.b), rank: Some(2), dims, same_dtype_as_arg: Some(1) });
     }
 
-    // Optional input scale tensors (`StepScales1x128`, `BlockScaledMxFp8`, `BlockScaledNvFp4`).
-    match req.scale_mode {
-        GemmScaleMode::None | GemmScaleMode::WeightOnlyMxFp8 => {}
+    // Optional input scale tensors (`StepScales1x128`, `BlockScaledMxFp8`, `BlockScaledNvFp4`): A's, then B's.
+    let input_scales = match req.scale_mode {
+        GemmScaleMode::None | GemmScaleMode::WeightOnlyMxFp8 | GemmScaleMode::WeightOnlyNvFp4 => None,
         GemmScaleMode::StepScales1x128 => {
             let k_blocks = DimConstraint::LogicalDivArgDim { arg: 0, dim: 1, div: 128 };
             // B's a scale each column, or each 128 (`input_tiled_scales`, `step_scale_row`).
@@ -432,70 +487,51 @@ fn build_stage4_gemm_abi_and_params(
             } else {
                 eq_n
             };
-            params.push(PtxParam { name: "p_sfa".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            params.push(PtxParam { name: "p_sfb".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-            arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [k_blocks, eq_m, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-            arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [k_blocks, b_columns, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-            scalar_rules.extend([ScalarParamRule::Any, ScalarParamRule::Any]);
+            let steps = |columns| FormalBufferSpec {
+                dtype_mask: f32_mask,
+                rank: Some(2),
+                dims: [k_blocks, columns, d_any, d_any, DimConstraint::AnyPos],
+                same_dtype_as_arg: None,
+            };
+            Some([steps(eq_m), steps(b_columns)])
         }
         GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4 => {
             // Derive scale extent from logical K for both packed `U8 [M, K/2]` and native `F4E2M1Fn [M, K]`.
             let is_nvfp4 = matches!(req.dtype, MmaDType::NvFp4);
             let logical_div = if is_nvfp4 { 16u16 } else { 32u16 };
             let sf_mask = if is_nvfp4 { e4m3_u8_mask } else { e8m0_u8_mask };
-            params.push(PtxParam { name: "p_sfa".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            params.push(PtxParam { name: "p_sfb".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            if spec.input_tiled_scales {
-                let tile_k_div = logical_div * 4;
-                let k_scale_tiles =
-                    DimConstraint::LogicalCeilDivArgDim { arg: 0, dim: 1, div: tile_k_div };
-                param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-                arg_specs.push(FormalBufferSpec {
-                    dtype_mask: sf_mask,
-                    rank: Some(4),
-                    dims: [
-                        DimConstraint::CeilDivArgDim { arg: 0, dim: 0, div: 128 },
-                        k_scale_tiles,
-                        DimConstraint::Fixed(32),
-                        DimConstraint::Fixed(16),
-                        d_any,
-                    ],
-                    same_dtype_as_arg: None,
-                });
-                param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-                arg_specs.push(FormalBufferSpec {
-                    dtype_mask: sf_mask,
-                    rank: Some(4),
-                    dims: [
-                        DimConstraint::CeilDivArgDim { arg: 1, dim: b_n_dim, div: 128 },
-                        k_scale_tiles,
-                        DimConstraint::Fixed(32),
-                        DimConstraint::Fixed(16),
-                        d_any,
-                    ],
-                    same_dtype_as_arg: None,
-                });
-            } else {
-                let k_blocks = DimConstraint::LogicalDivArgDim { arg: 0, dim: 1, div: logical_div };
-                param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-                arg_specs.push(FormalBufferSpec {
-                    dtype_mask: sf_mask,
-                    rank: Some(2),
-                    dims: [eq_m, k_blocks, d_any, d_any, d_any],
-                    same_dtype_as_arg: None,
-                });
-                param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-                arg_specs.push(FormalBufferSpec {
-                    dtype_mask: sf_mask,
-                    rank: Some(2),
-                    dims: [eq_n, k_blocks, d_any, d_any, d_any],
-                    same_dtype_as_arg: None,
-                });
-            }
-            scalar_rules.extend([ScalarParamRule::Any, ScalarParamRule::Any]);
+            let blocks = |rows: DimConstraint, row_tiles: DimConstraint| {
+                if spec.input_tiled_scales {
+                    let k_scale_tiles = DimConstraint::LogicalCeilDivArgDim { arg: 0, dim: 1, div: logical_div * 4 };
+                    FormalBufferSpec {
+                        dtype_mask: sf_mask,
+                        rank: Some(4),
+                        dims: [row_tiles, k_scale_tiles, DimConstraint::Fixed(32), DimConstraint::Fixed(16), d_any],
+                        same_dtype_as_arg: None,
+                    }
+                } else {
+                    let k_blocks = DimConstraint::LogicalDivArgDim { arg: 0, dim: 1, div: logical_div };
+                    FormalBufferSpec {
+                        dtype_mask: sf_mask,
+                        rank: Some(2),
+                        dims: [rows, k_blocks, d_any, d_any, d_any],
+                        same_dtype_as_arg: None,
+                    }
+                }
+            };
+            Some([
+                blocks(eq_m, DimConstraint::CeilDivArgDim { arg: 0, dim: 0, div: 128 }),
+                blocks(eq_n, DimConstraint::CeilDivArgDim { arg: 1, dim: b_n_dim, div: 128 }),
+            ])
         }
+    };
+    for (name, scales) in ["p_sfa", "p_sfb"].into_iter().zip(input_scales.into_iter().flatten()) {
+        if launch.multiplies() {
+            params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+            scalar_rules.push(ScalarParamRule::Any);
+        }
+        arg_specs.push(scales);
     }
 
     // Optional traced device-buffer epilogue scales (`a_tensor_scale`, `b_tensor_scale`,
@@ -566,14 +602,40 @@ fn build_stage4_gemm_abi_and_params(
             required: false,
         });
     }
-    let mut ret_specs = vec![FormalBufferSpec {
-        dtype_mask: out_mask,
-        rank: Some(2),
-        dims: [eq_m, out_code_cols, d_any, d_any, d_any],
-        same_dtype_as_arg: None,
-    }];
+    // The product's FP32 sums, `[M, N]` (A's rows, B's), in scratch: a split depth's parts add into them
+    // (`Launch::Sums`, into zeros the call lays), its finish reads them.
+    let sums = || FormalScratchSpec {
+        min_align: 16,
+        size_factors: [
+            ScratchFactor::ArgDim { arg: 0, dim: 0 },
+            ScratchFactor::ArgDim { arg: 1, dim: b_n_dim },
+            ScratchFactor::Fixed(4),
+            ScratchFactor::One,
+        ],
+        needs_initialized: true,
+        writes_output: launch == Launch::Sums,
+    };
+    let mut scratch_specs = Vec::new();
+    if launch.finishes() {
+        params.push(PtxParam { name: "p_sums".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::Scratch(0));
+        scalar_rules.push(ScalarParamRule::Any);
+        scratch_specs.push(sums());
+    }
+    let mut ret_specs = Vec::new();
     params.push(PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    param_roles.push(FormalParamRole::DeviceRet(0));
+    if launch == Launch::Sums {
+        param_roles.push(FormalParamRole::Scratch(0));
+        scratch_specs.push(sums());
+    } else {
+        param_roles.push(FormalParamRole::DeviceRet(0));
+        ret_specs.push(FormalBufferSpec {
+            dtype_mask: out_mask,
+            rank: Some(2),
+            dims: [eq_m, out_code_cols, d_any, d_any, d_any],
+            same_dtype_as_arg: None,
+        });
+    }
     scalar_rules.push(ScalarParamRule::Any);
 
     if req.output_dtype.is_block_quant() {
@@ -601,15 +663,19 @@ fn build_stage4_gemm_abi_and_params(
         FormalParamRole::ScalarU32,
         FormalParamRole::ScalarU32,
     ]);
-    scalar_rules.extend([
-        ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
-        ScalarParamRule::EqArgDim { arg: 1, dim: b_n_dim },
-        if req.dtype.is_block_scaled_fp4() {
-            ScalarParamRule::EqArgLogicalDiv { arg: 0, dim: 1, div: 1 }
-        } else {
-            ScalarParamRule::EqArgDim { arg: 0, dim: 1 }
-        },
-    ]);
+    if launch.finishes() {
+        scalar_rules.extend([req.m, req.n, req.k].map(ScalarParamRule::Fixed));
+    } else {
+        scalar_rules.extend([
+            ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
+            ScalarParamRule::EqArgDim { arg: 1, dim: b_n_dim },
+            if req.dtype.is_block_scaled_fp4() {
+                ScalarParamRule::EqArgLogicalDiv { arg: 0, dim: 1, div: 1 }
+            } else {
+                ScalarParamRule::EqArgDim { arg: 0, dim: 1 }
+            },
+        ]);
+    }
     if matches!(req.output_dtype, GemmOutputDType::NvFp4) && !scales.has_out_tensor_scale_buf {
         params.push(PtxParam {
             name: "p_out_tscale".into(),
@@ -632,12 +698,12 @@ fn build_stage4_gemm_abi_and_params(
         hooked.declare(&mut declared, Extents { rows: Extent::of(0, 0), cols, groups })?;
     }
     // An operand's program's sides over its own `[rows, K]`: A's `[M, K]`, B's `[N, K]` (`hooked::Read`), K A's,
-    // however B lies (packed words, or as [K, N]).
-    if let Some(read) = hooks.a {
+    // however B lies (packed words, or as [K, N]). The last arguments, which a finish does not take.
+    if let Some(read) = hooks.a.filter(|_| launch.multiplies()) {
         let extents = Extents { rows: Extent::of(0, 0), cols: Extent::of(0, 1), groups };
         Hooked::of(read.program, Role::A).declare(&mut declared, extents)?;
     }
-    if let Some(read) = hooks.b {
+    if let Some(read) = hooks.b.filter(|_| launch.multiplies()) {
         let extents = Extents { rows: Extent::of(1, b_n_dim), cols: Extent::of(0, 1), groups };
         Hooked::of(read.program, Role::B).declare(&mut declared, extents)?;
     }
@@ -645,7 +711,10 @@ fn build_stage4_gemm_abi_and_params(
 
     // CLC dynamic work-stealing requires the full 2D tile grid so `try_cancel` steals pending tiles;
     // static persistent wave schedules launch `active_ctas` CTAs linearly.
-    let grid_rules = if plan.persistent && !plan.uses_clc {
+    let grid_rules = if launch.finishes() {
+        // A block at each row (`build_dense_finish`).
+        [GridDimRule::Fixed(req.m), GridDimRule::Fixed(1), GridDimRule::Fixed(1)]
+    } else if plan.persistent && !plan.uses_clc {
         [
             GridDimRule::Fixed(plan.active_ctas),
             GridDimRule::Fixed(1),
@@ -670,23 +739,27 @@ fn build_stage4_gemm_abi_and_params(
         ]
     };
 
-    let zeroed_ret_indices = if uses_dense_split_k(req, plan, exec_family) {
+    let zeroed_ret_indices = if launch == Launch::Whole && uses_dense_split_k(req, plan, exec_family) {
         vec![0]
     } else {
         Vec::new()
+    };
+    let (block, cluster, smem_bytes) = match launch {
+        Launch::Finish { threads } => (threads, 1, 0),
+        Launch::Whole | Launch::Sums => (plan.threads_per_block, plan.cluster_ctas, plan.smem_bytes),
     };
     let abi = FormalKernelAbi {
         param_roles,
         scalar_rules,
         arg_specs,
         ret_specs,
-        scratch_specs: Vec::new(),
+        scratch_specs,
         allowed_aliases,
         zeroed_ret_indices,
-        required_block: [plan.threads_per_block, 1, 1],
-        required_cluster: [plan.cluster_ctas, 1, 1],
+        required_block: [block, 1, 1],
+        required_cluster: [cluster, 1, 1],
         grid_rules,
-        smem_bytes: plan.smem_bytes,
+        smem_bytes,
         subbyte_fp4: req.dtype.is_block_scaled_fp4(),
         tma_expectations,
         starts: Default::default(),
@@ -2422,9 +2495,15 @@ pub fn plan_stage4_gemm_hooked(
     facts: NvidiaTargetFacts,
     hooks: Hooks<'_>,
 ) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
+    admit_dense(spec, facts, hooks)?;
+    plan_dense(hooked_spec(spec, hooks), facts, hooks, Launch::Whole)
+}
+
+/// Whether a target of `facts` takes the dense product `spec` running `hooks`: its programs at their sites
+/// (`Hooks::admitted`), its operands lying as the programs read them, its scales and its parts as its request names.
+fn admit_dense(spec: Stage4GemmSpec, facts: NvidiaTargetFacts, hooks: Hooks<'_>) -> Result<(), EmitError<GemmPlanError>> {
     hooks.admitted(spec.req, spec.round_pre_act, facts)?;
     hooks.lies(spec.b_kn)?;
-    let spec = hooked_spec(spec, hooks);
     if !matches!(spec.req.kind, GemmKernelKind::Dense) || facts.target_sm != spec.target_sm {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
@@ -2447,6 +2526,17 @@ pub fn plan_stage4_gemm_hooked(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
+    Ok(())
+}
+
+/// `launch` (the whole product or its sums, `Launch`) of the admitted dense product `spec` (`admit_dense`) planned on a
+/// target of `facts`: the kernel its request costs least on (`cheapest_gemm_request_for_layout`).
+fn plan_dense(
+    spec: Stage4GemmSpec,
+    facts: NvidiaTargetFacts,
+    hooks: Hooks<'_>,
+    launch: Launch,
+) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
     let admit_plan = |plan: &GemmLaunchPlan, swz: Option<SwizzleMode>| -> Result<(), GemmPlanError> {
         let ef = plan.exec_family();
         hooks.sums_on(ef, plan.tile_n, spec.req)?;
@@ -2483,11 +2573,12 @@ pub fn plan_stage4_gemm_hooked(
     };
     let hook_tag = hooks.tag();
     let kernel_name = format!(
-        "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}{}{}{}{}_{}",
+        "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}{}{}{}{}{}_{}",
         spec.req.dtype.ptx_elem(),
         spec.req.output_dtype.tag(),
         spec.req.epilogue.tag(),
         spec.req.scale_mode.tag(),
+        if launch == Launch::Sums { "sums_" } else { "" },
         if plan.uses_clc {
             "clc"
         } else if plan.pingpong {
@@ -2508,7 +2599,7 @@ pub fn plan_stage4_gemm_hooked(
     );
 
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, spec.req, plan, exec_family, facts)?;
-    let (params, formal_abi) = build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz, hooks)?;
+    let (params, formal_abi) = build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz, hooks, launch)?;
     Ok(PlannedGemmKernel {
         target_sm: spec.target_sm,
         isa_plan,
@@ -2539,7 +2630,16 @@ pub fn emit_stage4_gemm_ptx_hooked(
     hooks: Hooks<'_>,
 ) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
     let planned = plan_stage4_gemm_hooked(spec, facts, hooks)?;
-    let spec = hooked_spec(spec, hooks);
+    emit_dense(hooked_spec(spec, hooks), facts, hooks, planned)
+}
+
+/// The kernel `planned` plans for the dense product `spec` (`plan_dense`), built for its family and certified.
+fn emit_dense(
+    spec: Stage4GemmSpec,
+    facts: NvidiaTargetFacts,
+    hooks: Hooks<'_>,
+    planned: PlannedGemmKernel,
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
     let plan = planned
         .launch_plan
         .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
@@ -2563,4 +2663,286 @@ pub fn emit_stage4_gemm_ptx_hooked(
         kernel,
         planned.formal_abi,
     )
+}
+
+/// A dense product whose depth its blocks split where its own kernel cannot add the parts (`split_sums`): `sums`, each
+/// part's FP32 sums added into a scratch buffer of zeros, `[M, N]` (`scratch_bytes`), then `finish`, taking the
+/// epilogue, its scales, its program and the output's type from them (`build_dense_finish`). Each launch's operands
+/// are its arguments' places among the whole product's (`plan_stage4_gemm_hooked`'s), which a call passes: the
+/// finish's the first of them, up to its epilogue program's sides; the sums' all but the epilogue's.
+#[derive(Debug, Clone)]
+pub struct SplitPair<K> {
+    pub sums: K,
+    pub finish: K,
+    pub sums_operands: Vec<u32>,
+    pub finish_operands: Vec<u32>,
+    pub scratch_bytes: u64,
+}
+
+/// The FP32 sums, without an epilogue, of a dense product `spec` running `hooks` whose depth splits only through
+/// them: none where its own kernel adds its parts (an FP32 output with no epilogue, program or initial accumulator,
+/// `gemm_splits_k`), where its request takes the depth whole (`requested_splits == 1`), where its finish cannot
+/// take its output (`build_dense_finish`): quantized to blocks, a gated pair in two parts, or summed over runs of a
+/// row by its program; or where B's buffer states no extent of N its sums take (`Launch`): FP4 lying `[K, N]`, N's
+/// codes packed two a byte.
+fn split_sums<'a>(spec: Stage4GemmSpec, hooks: Hooks<'a>) -> Option<(Stage4GemmSpec, Hooks<'a>)> {
+    let req = spec.req;
+    let splits_itself = req.output_dtype == GemmOutputDType::F32
+        && req.epilogue == GemmEpilogue::Plain
+        && !req.accumulate
+        && hooks.epilogue.is_none();
+    let finished = !req.output_dtype.is_block_quant()
+        && spec.b_parts == 1
+        && !hooks.epilogue.is_some_and(|program| program.sums_rows())
+        && !(spec.b_kn && req.dtype.is_block_scaled_fp4());
+    if splits_itself || !finished || req.requested_splits == 1 {
+        return None;
+    }
+    let sums = GemmPlanRequest {
+        output_dtype: GemmOutputDType::F32,
+        epilogue: GemmEpilogue::Plain,
+        accumulate: false,
+        ..req
+    };
+    Some((
+        Stage4GemmSpec { req: sums, epilogue_scales: GemmEpilogueScales::default(), round_pre_act: false, ..spec },
+        Hooks { epilogue: None, ..hooks },
+    ))
+}
+
+/// The split pair (`SplitPair`) of a dense product `spec` running `hooks` on a target of `facts`, with its sums' spec
+/// and hooks: where its depth splits only through its FP32 sums (`split_sums`) and their kernel splits it. None where
+/// the product is planned whole.
+#[allow(clippy::type_complexity)]
+fn plan_pair<'a>(
+    spec: Stage4GemmSpec,
+    facts: NvidiaTargetFacts,
+    hooks: Hooks<'a>,
+) -> Result<Option<(SplitPair<PlannedGemmKernel>, Stage4GemmSpec, Hooks<'a>)>, EmitError<GemmPlanError>> {
+    admit_dense(spec, facts, hooks)?;
+    let Some((sums_spec, sums_hooks)) = split_sums(spec, hooks) else {
+        return Ok(None);
+    };
+    let sums = plan_dense(sums_spec, facts, sums_hooks, Launch::Sums)?;
+    // Splits the request leaves to its plan pay for their finish too.
+    let finished = |plan: &GemmLaunchPlan| spec.req.requested_splits > 1 || finished_splits(sums_spec.req, *plan, facts);
+    let Some(plan) = sums.launch_plan.filter(|plan| plan.splits > 1 && finished(plan)) else {
+        return Ok(None);
+    };
+    let req = spec.req;
+    let threads = finish_threads(req.n / (1 + u32::from(req.epilogue.is_gated_packed())), facts);
+    let isa_plan = legalize_gemm_aux_request(
+        IsaRequest {
+            target_sm: spec.target_sm,
+            mma_dtype: req.dtype,
+            tile_m: 16,
+            tile_n: 8,
+            tile_k: 16,
+            stages: 1,
+            smem_bytes: 0,
+            tmem_columns: 0,
+            threads_per_block: threads,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_tma: false,
+            uses_mma: false,
+            uses_cta_group_2: false,
+            uses_clc: false,
+            uses_pdl: false,
+        },
+        facts,
+        req.dtype,
+        req.output_dtype,
+    )?;
+    // Its arguments' extents those of the sums' operands (`plan`).
+    let (params, formal_abi) =
+        build_stage4_gemm_abi_and_params(spec, plan, sums.exec_family, sums.b_kn_swz, hooks, Launch::Finish { threads })?;
+    let sc_tag = if spec.epilogue_scales.any() {
+        format!("_sc{:x}", spec.epilogue_scales.to_mask())
+    } else {
+        String::new()
+    };
+    let kernel_name = format!(
+        "rime_gemm_s4_finish_{}_{}{}{}{}{}{}_{}",
+        req.output_dtype.tag(),
+        req.epilogue.tag(),
+        if spec.round_pre_act { "_rpa" } else { "" },
+        sc_tag,
+        if req.accumulate { "_accum" } else { "" },
+        if req.accurate { "_accurate" } else { "" },
+        Hooks { a: None, b: None, ..hooks }.tag(),
+        spec.target_sm.ptx_arch_name().unwrap_or("sm_100a"),
+    );
+    // The sums' arguments: A and B and their input scales, then their programs' sides, the whole product's last.
+    let finish_args = formal_abi.arg_specs.len() as u32;
+    let sides = |read: Option<Read<'_>>| read.map_or(0, |read| read.program.sides().len() as u32);
+    let read_sides = sides(hooks.a) + sides(hooks.b);
+    let lead = sums.formal_abi.arg_specs.len() as u32 - read_sides;
+    let sums_operands = (0..lead).chain(finish_args..finish_args + read_sides).collect();
+    let finish = PlannedGemmKernel {
+        target_sm: spec.target_sm,
+        isa_plan,
+        launch_plan: None,
+        exec_family: facts.family,
+        b_kn_swz: None,
+        tmem_columns: 0,
+        threads_per_block: threads,
+        formal_abi,
+        kernel_name,
+        params,
+    };
+    let pair = SplitPair {
+        sums,
+        finish,
+        sums_operands,
+        finish_operands: (0..finish_args).collect(),
+        scratch_bytes: sums_bytes(req)?,
+    };
+    Ok(Some((pair, sums_spec, sums_hooks)))
+}
+
+/// Plans the split pair (`SplitPair`) of a dense product running `hooks`, without emitting PTX: where its depth splits
+/// only through its FP32 sums (`split_sums`), which their kernel splits. None where it is planned whole
+/// (`plan_stage4_gemm_hooked`).
+pub fn plan_stage4_gemm_pair(
+    spec: Stage4GemmSpec,
+    facts: NvidiaTargetFacts,
+    hooks: Hooks<'_>,
+) -> Result<Option<SplitPair<PlannedGemmKernel>>, EmitError<GemmPlanError>> {
+    Ok(plan_pair(spec, facts, hooks)?.map(|(pair, _, _)| pair))
+}
+
+/// Emits the split pair `plan_stage4_gemm_pair` plans, each launch certified.
+pub fn emit_stage4_gemm_pair(
+    spec: Stage4GemmSpec,
+    facts: NvidiaTargetFacts,
+    hooks: Hooks<'_>,
+) -> Result<Option<SplitPair<GeneratedKernel>>, EmitError<GemmPlanError>> {
+    let Some((pair, sums_spec, sums_hooks)) = plan_pair(spec, facts, hooks)? else {
+        return Ok(None);
+    };
+    let SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes } = pair;
+    let sums = emit_dense(sums_spec, facts, sums_hooks, sums)?;
+    let PlannedGemmKernel { isa_plan, formal_abi, kernel_name, params, threads_per_block, .. } = finish;
+    let kernel = build_dense_finish(spec, hooks, threads_per_block, kernel_name, params);
+    let finish = certify_kernel(Emitter::PersistentGemm, facts, isa_plan, 0, kernel, formal_abi)?;
+    Ok(Some(SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes }))
+}
+
+/// The finish of a dense product's split sums (`SplitPair`): a block at each row of the output, its `threads` threads
+/// (`finish_threads`) walking the row's columns side by side, each element's FP32 sum (and a gated pair's value's, the output's
+/// columns on) read from the scratch buffer, scaled as the request's input scales say, taken through its epilogue
+/// (`epilogue_element`: the program, the gated pair or the fused epilogue, then the output it accumulates into), and
+/// stored as the output's type.
+fn build_dense_finish(
+    spec: Stage4GemmSpec,
+    hooks: Hooks<'_>,
+    threads: u32,
+    kernel_name: String,
+    params: Vec<PtxParam>,
+) -> PtxKernel {
+    let req = spec.req;
+    let scales = spec.epilogue_scales;
+    let gated = req.epilogue.is_gated_packed();
+    let hooked = hooks.epilogue();
+    let bias_ptr = req.epilogue.has_bias().then_some("%rd_bias");
+    let res_ptr = req.epilogue.has_residual().then_some("%rd_res");
+    let acc_in_ptr = req.accumulate.then_some("%rd_acc_in");
+    let mut body: Vec<String> = Vec::with_capacity(96);
+    emit_load_epilogue_scales(&mut body, scales, false);
+    let buffers = [
+        (Some("%rd_sums"), "p_sums"),
+        (bias_ptr, "p_bias"),
+        (res_ptr, "p_residual"),
+        (acc_in_ptr, "p_acc_in"),
+        (Some("%rd_out"), "p_out"),
+    ];
+    for (register, param) in buffers {
+        if let Some(register) = register {
+            body.push(format!("ld.param.u64 {register}, [{param}];"));
+            body.push(format!("cvta.to.global.u64 {register}, {register};"));
+        }
+    }
+    if let Some(hooked) = &hooked {
+        hooked.loads(&mut body);
+    }
+    body.push("ld.param.u32 %r_M, [p_m];".into());
+    body.push("ld.param.u32 %r_N, [p_n];".into());
+    emit_gated_rows(&mut body, gated, spec.b_parts);
+    body.push("mov.u32 %r_row, %ctaid.x;".into());
+    body.push("mov.u32 %r_col, %tid.x;".into());
+    body.push("L_COLUMN:".into());
+    body.push("setp.ge.u32 %p_oob, %r_col, %r_ldo;".into());
+    body.push("@%p_oob bra L_EXIT;".into());
+    // The element's sum, `[row, col]` of the `[M, N]` sums, and a gated pair's value's `ldo` columns on.
+    body.push("mul.wide.u32 %rd_off, %r_row, %r_N;".into());
+    body.push("cvt.u64.u32 %rd_ptr, %r_col;".into());
+    body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
+    body.push("shl.b64 %rd_off, %rd_off, 2;".into());
+    body.push("add.u64 %rd_ptr, %rd_sums, %rd_off;".into());
+    body.push("ld.global.f32 %f_g, [%rd_ptr];".into());
+    let b_col_ptr = scales.has_b_column_scales.then_some("%rd_b_col_s");
+    let lanes: &[&str] = if gated {
+        body.push("mul.wide.u32 %rd_off, %r_ldo, 4;".into());
+        body.push("add.u64 %rd_ptr, %rd_ptr, %rd_off;".into());
+        body.push("ld.global.f32 %f_u, [%rd_ptr];".into());
+        emit_apply_gated_input_scales_f32(&mut body, "%f_g", "%f_u", "%r_col", "%r_ldo", scales, b_col_ptr);
+        &["%f_g", "%f_u"]
+    } else {
+        emit_apply_epilogue_input_scales_f32(&mut body, "%f_g", "%r_col", scales, b_col_ptr);
+        &["%f_g"]
+    };
+    let element = Element { row: "%r_row", col: "%r_col", stored: "%r_row", group: None, rows: "%r_M", cols: "%r_ldo" };
+    let out = epilogue_element(
+        &mut body,
+        req,
+        spec.round_pre_act,
+        hooked.as_ref(),
+        lanes,
+        element,
+        None,
+        bias_ptr,
+        res_ptr,
+        acc_in_ptr,
+    );
+    emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", "%r_row", "%r_col", "%r_ldo");
+    body.push(format!("add.u32 %r_col, %r_col, {threads};"));
+    body.push("bra L_COLUMN;".into());
+    body.push("L_EXIT:".into());
+    body.push("ret;".into());
+
+    let reg_decls = vec![
+        PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_sig_zero"]),
+        PtxRegDecl::named(PtxType::U16, &["%uh0"]),
+        PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
+        PtxRegDecl::named(PtxType::B32, &["%b_qf16x2"]),
+        PtxRegDecl::named(PtxType::U32, &["%r_M", "%r_N", "%r_ldo", "%r_row", "%r_col", "%r_cvt"]),
+        PtxRegDecl::named(
+            PtxType::U64,
+            &[
+                "%rd_sums", "%rd_bias", "%rd_res", "%rd_acc_in", "%rd_out", "%rd_b_col_s", "%rd_off", "%rd_ptr",
+                "%rd_ep_off", "%rd_ep_ptr",
+            ],
+        ),
+        PtxRegDecl::named(
+            PtxType::F32,
+            &[
+                "%f_g", "%f_u", "%f_ab_ts", "%f_ep_tmp", "%f_ep_tmp2", "%f_sig_tmp", "%f_one_m_sig", "%f_hk_x2",
+                "%f_hk_t0", "%f_hk_t1", "%f_hk_sig",
+            ],
+        ),
+    ];
+    PtxKernel {
+        name: kernel_name,
+        params,
+        directives: KernelDirectives {
+            reqntid: Some([threads, 1, 1]),
+            maxntid: None,
+            minnctapersm: None,
+            reqnctapercluster: None,
+        },
+        extern_shared_sym: None,
+        reg_decls,
+        body: body.into(),
+    }
 }
