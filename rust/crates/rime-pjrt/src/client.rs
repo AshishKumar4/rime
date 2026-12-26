@@ -18,6 +18,10 @@ pub trait Backend: Send + Sync {
     fn target(&self) -> &Target;
     /// What kind of device `device` is.
     fn kind(&self, device: i64) -> &str;
+    /// A stream reserved for producers of externally owned memory.
+    fn external_stream(&self, _device: i64) -> Result<isize, Error> {
+        Err(Error::unimplemented("this backend has no device streams"))
+    }
     /// How much of `device`'s memory is held, where its backend can say.
     fn memory(&self, device: i64) -> Result<Option<Held>, Error>;
     /// `bytes` bytes of `device`'s memory `space`, holding anything.
@@ -88,15 +92,16 @@ pub trait Memory: Send + Sync {
     /// Reads the bytes from `at` on. What writes them is done.
     fn read(&self, at: usize, into: &mut [u8]) -> Result<(), Error>;
 
-    /// Gives `then` the `len` bytes from `at` on once `after` is over, which says that what writes them is done, without
-    /// waiting for that here. The event returned is over once `then` has had them; work started after this does not
-    /// change them before. A backend whose reads wait here has none of that to do later.
-    fn read_then(&self, at: usize, len: usize, after: &Event, then: Then) -> Result<Event, Error> {
+    /// Order a read after the producer and before later writes. The returned
+    /// delivery runs outside the buffer lock, even for synchronous reads.
+    fn start_read(&self, at: usize, len: usize, after: &Event) -> Result<Delivery, Error> {
         after.wait()?;
         let mut bytes = crate::eval::zeroed(len)?;
         self.read(at, &mut bytes)?;
-        then(&bytes);
-        Ok(Event::over(Ok(())))
+        Ok(Box::new(move |then| {
+            then(&bytes);
+            Event::over(Ok(()))
+        }))
     }
 
     /// Where its bytes start in the addresses of its device's memory (the host's, for memory of the host), for a caller
@@ -110,8 +115,12 @@ pub trait Memory: Send + Sync {
 /// What lets go of memory another owns, once nothing here holds it ([`Backend::view`]).
 pub type Release = Box<dyn FnOnce() + Send>;
 
-/// What takes the bytes a read gives it ([`Memory::read_then`]).
+/// What takes the bytes a read gives it ([`Buffer::read_then`]).
 pub type Then = Box<dyn FnOnce(&[u8]) + Send>;
+
+/// The snapshot is retained through delivery. Only a successful copy
+/// runs the consumer, and its completion includes the consumer's work.
+pub type Delivery = Box<dyn FnOnce(Then) -> Event + Send>;
 
 /// What one device is given to run a program on.
 pub struct Run {
@@ -159,6 +168,21 @@ pub struct Event(Arc<Pending>);
 
 type Callback = Box<dyn FnOnce(Result<(), Error>) + Send>;
 
+/// A live platform stream borrowed from the PJRT caller for one call.
+/// The consumer owns the stream and keeps it alive through the wait.
+pub struct ExternalStream<'a>(pub(crate) &'a isize);
+
+impl ExternalStream<'_> {
+    pub fn handle(self) -> isize {
+        *self.0
+    }
+}
+
+/// An ordered marker at the exact point where a buffer became ready.
+pub trait Producer: Send + Sync {
+    fn wait_on(&self, stream: ExternalStream<'_>) -> Result<(), Error>;
+}
+
 #[derive(Default)]
 struct Pending {
     state: Mutex<State>,
@@ -169,9 +193,25 @@ struct Pending {
 struct State {
     outcome: Option<Result<(), Error>>,
     callbacks: Vec<Callback>,
+    producer: Option<Arc<dyn Producer>>,
 }
 
 impl Event {
+    /// Until completion the producer can order a consumer stream directly,
+    /// without enqueueing another marker after unrelated work.
+    pub fn from_producer(producer: Arc<dyn Producer>) -> Self {
+        let state = State { producer: Some(producer), ..State::default() };
+        Self(Arc::new(Pending { state: Mutex::new(state), over: Condvar::new() }))
+    }
+
+    pub(crate) fn wait_on(&self, stream: ExternalStream<'_>) -> Result<(), Error> {
+        let state = lock(&self.0.state);
+        if let Some(outcome) = &state.outcome { return outcome.clone(); }
+        let producer = state.producer.clone().ok_or_else(|| Error::precondition("the buffer has no stream marker"))?;
+        drop(state);
+        producer.wait_on(stream)
+    }
+
     /// One that is over already.
     pub fn over(outcome: Result<(), Error>) -> Self {
         let event = Self::default();
@@ -181,21 +221,27 @@ impl Event {
 
     /// Ends it and calls everyone who asked to be. Whether it was not over before.
     pub fn set(&self, outcome: Result<(), Error>) -> bool {
-        self.end(outcome).map(|call| call()).is_some()
+        self.dispatch(outcome, |call| call())
     }
 
-    /// Ends it, and returns what calls everyone who asked to be. They may wait for other events, so whoever ends those
-    /// leaves the calls to someone else. `None` if it was over before.
-    pub fn end(&self, outcome: Result<(), Error>) -> Option<impl FnOnce() + Send + use<>> {
+    /// Notify waiters before dispatching each callback independently.
+    /// A callback may itself depend on other device work or callbacks.
+    pub fn dispatch(&self, outcome: Result<(), Error>, mut send: impl FnMut(Release)) -> bool {
         let mut state = lock(&self.0.state);
         if state.outcome.is_some() {
-            return None;
+            return false;
         }
         state.outcome = Some(outcome.clone());
+        let producer = state.producer.take();
         let callbacks = std::mem::take(&mut state.callbacks);
         drop(state);
         self.0.over.notify_all();
-        Some(move || callbacks.into_iter().for_each(|callback| callback(outcome.clone())))
+        drop(producer);
+        for callback in callbacks {
+            let result = outcome.clone();
+            send(Box::new(move || callback(result)));
+        }
+        true
     }
 
     /// How it ended, if it did.
@@ -269,10 +315,10 @@ impl Client {
         let devices = self.devices_for(asked.partitions, &devices)?;
         // Compiled under other options, or where its devices had more memory than this process's have: compiled again
         // as it would be here.
-        let alike = (asked.replicas, asked.partitions, &asked.inputs, &asked.outputs)
-            == (own.replicas, own.partitions, &own.inputs, &own.outputs);
+        let alike = (asked.replicas, asked.partitions, &asked.inputs, &asked.outputs, asked.deterministic)
+            == (own.replicas, own.partitions, &own.inputs, &own.outputs, own.deterministic);
         let fits = self.backend.target().memory.is_none_or(|most| compiled.bytes() <= most);
-        if !fits || !alike {
+        if !fits || !alike || !self.backend.target().same_routes(&compiled.steps, &devices) {
             let options = Options { devices: devices.clone(), ..asked };
             let compiled = compile(Program::read(&made.code)?, &options, self.backend.target())?;
             return self.load(compiled, (made.code, given), devices);
@@ -438,7 +484,9 @@ impl Buffer {
             return Err(Error::invalid(format!("{len} bytes from byte {at} of a buffer of {all}")));
         }
         let memory = self.memory.read().unwrap_or_else(PoisonError::into_inner);
-        memory.as_ref().ok_or_else(deleted)?.read_then(at, len, &self.ready(), then)
+        let pending = memory.as_ref().ok_or_else(deleted)?.start_read(at, len, &self.ready)?;
+        drop(memory);
+        Ok(pending(then))
     }
 
     /// Another tensor with the same elements, in any memory of its client: another device's, another of its device's,
@@ -446,7 +494,7 @@ impl Buffer {
     pub fn copy_to(&self, device: i64, space: Space) -> Result<Self, Error> {
         let memory = self.memory.read().unwrap_or_else(PoisonError::into_inner);
         let memory = memory.as_ref().ok_or_else(deleted)?;
-        let (copy, ready) = self.backend.duplicate(memory, (device, space), &self.ready())?;
+        let (copy, ready) = self.backend.duplicate(memory, (device, space), &self.ready)?;
         Ok(Self::new(&self.backend, self.shape.clone(), (device, space), copy, ready))
     }
 }
@@ -550,8 +598,6 @@ impl Executable {
         let is_taken = |nth: usize| aliases[of(nth).0].is_some() && !keep.contains(&(of(nth).0 as i64));
         let taken: Vec<bool> = (0..args.len()).map(is_taken).collect();
         let kept: Vec<usize> = (0..args.len()).filter(|nth| aliases[of(*nth).0].is_some() && !taken[*nth]).collect();
-        // Before any is held, since whoever ends the wait may want one.
-        kept.iter().try_for_each(|nth| args[*nth].ready().wait())?;
         // All are held until the program was started, so that no two programs take one over, and none does while
         // another reads it. Everyone takes hold in the same order, so nobody waits for someone who waits for them.
         let place = |nth: usize| std::ptr::from_ref(args[nth]).addr();
@@ -566,11 +612,11 @@ impl Executable {
                     let own = of(*nth).0;
                     return Err(Error::invalid(format!("argument {own} is taken over by a result and given twice")));
                 }
+                let memory = args[*nth].memory.write().unwrap_or_else(PoisonError::into_inner);
                 if args[*nth].is_held() {
                     let own = of(*nth).0;
                     return Err(Error::invalid(format!("argument {own} is taken over by a result while something outside holds its memory")));
                 }
-                let memory = args[*nth].memory.write().unwrap_or_else(PoisonError::into_inner);
                 let of = memory.clone();
                 taking.push(memory);
                 of
@@ -584,6 +630,7 @@ impl Executable {
         }
         let mut memory: Vec<Arc<dyn Memory>> = (0..args.len()).map(|nth| Arc::clone(&held[&place(nth)])).collect();
         let mut ready: Vec<Event> = args.iter().map(|arg| arg.ready.clone()).collect();
+        // The backend orders a kept argument's private copy after its producer.
         for nth in kept {
             (memory[nth], ready[nth]) = self.backend.duplicate(&memory[nth], (of(nth).1, args[nth].space), &ready[nth])?;
         }
@@ -938,6 +985,14 @@ mod tests {
         assert_eq!((results[0].space(), numbers(&results[0])), (Space::PinnedHost, vec![2.0, 4.0, 6.0]));
         let back = results[0].copy_to(0, Space::Device).expect("a copy");
         assert_eq!((back.space(), numbers(&back)), (Space::Device, vec![2.0, 4.0, 6.0]));
+        // A synchronous read may release its own source in the callback.
+        let back = Arc::new(back);
+        let source = back.clone();
+        back.read_then(4, 4, Box::new(move |bytes| {
+            source.delete();
+            assert_eq!(bytes, 4.0f32.to_le_bytes());
+        })).unwrap().wait().unwrap();
+        assert!(back.is_deleted());
     }
 
     /// What a test's host was sent, by channel, and gives back on each channel it is asked for.
@@ -1022,7 +1077,20 @@ mod tests {
 
     #[test]
     fn events_call_back_once_and_wake_whoever_waits() {
-        let event = Event::default();
+        struct Recording(Mutex<Vec<isize>>);
+        impl Producer for Recording {
+            fn wait_on(&self, stream: ExternalStream<'_>) -> Result<(), Error> {
+                lock(&self.0).push(stream.handle());
+                Ok(())
+            }
+        }
+        let recording = Arc::new(Recording(Mutex::default()));
+        let event = Event::from_producer(recording.clone());
+        event.wait_on(ExternalStream(&17)).unwrap();
+        event.wait_on(ExternalStream(&0)).unwrap();
+        assert_eq!(*lock(&recording.0), [17, 0]);
+        let lifetime = Arc::downgrade(&recording);
+        drop(recording);
         let calls = Arc::new(Mutex::new(Vec::new()));
         let note = |event: &Event| {
             let calls = Arc::clone(&calls);
@@ -1036,6 +1104,8 @@ mod tests {
         });
         assert!(event.set(Err(Error::invalid("no"))));
         assert!(!event.set(Ok(())));
+        assert!(lifetime.upgrade().is_none());
+        assert_eq!(event.wait_on(ExternalStream(&0)), Err(Error::invalid("no")));
         note(&event);
         assert!(waiting.join().expect("no panic").is_err());
         assert_eq!(*calls.lock().expect("no panic"), [false, false]);

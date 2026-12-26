@@ -124,7 +124,18 @@ void note(const T&... parts) {
     journal += line.str() + "\n";
 }
 
-Stream* of(CUstream handle) { return reinterpret_cast<Stream*>(handle); }
+Stream* of(CUstream handle) {
+    if (handle && handle != CU_STREAM_LEGACY && handle != CU_STREAM_PER_THREAD)
+        return reinterpret_cast<Stream*>(handle);
+    // CUDA's special handles are not Stream pointers. The legacy queue
+    // belongs to the context, the per-thread queue to this context/thread.
+    Guard guard(lock);
+    static std::map<std::pair<CUcontext, std::thread::id>, Stream> defaults;
+    auto thread = handle == CU_STREAM_PER_THREAD ? std::this_thread::get_id() : std::thread::id{};
+    auto [found, fresh] = defaults.try_emplace(std::make_pair(current, thread));
+    if (fresh) streams.push_back(&found->second);
+    return &found->second;
+}
 uint64_t id(const void* handle) { return reinterpret_cast<uint64_t>(handle); }
 
 bool step(Stream* stream) {
