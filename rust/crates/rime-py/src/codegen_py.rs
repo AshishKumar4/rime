@@ -3743,11 +3743,12 @@ fn codegen_emit_depthwise_conv1d_bwd_ptx<'py>(
 /// Emits a channel walk's launches through its scratch: the diagonal recurrence `h_t = exp(g_t) h_{t-1} + x_t`
 /// (HGRN's, RG-LRU's and MinGRU's carry), its forward (`x`, `g [B, T, C / gate_group]`, `state [B, C]` fp32 and
 /// the optional `starts [B, T]` S32 to `y`, `final` and each span's entering state) or its `backward` (with the
-/// forward's entering states in the state's place, `dy` and `dfinal`, to `dx`, `dg` and `dstate`); `launches`,
-/// each its stage (`summary`, `join` or `walk`), kernel and composite bindings; `scratch`, its buffers' bytes;
-/// `layout`, its programs (`tokens`, the span the composites' `span_tokens` names): at `span_tokens` where stated
-/// (whole turns, another part's layout), else those the device's `sm_count` multiprocessors derive (zero: the
-/// target's catalog part's), as XLA's planner derives them (`codegen_plan_xla_composite`'s `sm_count`).
+/// forward's entering states in the state's place, `dy` and `dfinal`, to `dx`, `dg [B, T, C / gate_group]` and
+/// `dstate`); `launches`, each its stage (`summary`, `join`, `walk` or, a group's parts summed, `reduce`), kernel and
+/// composite bindings; `scratch`, its buffers' bytes; `layout`, its programs (`tokens`, the span the composites'
+/// `span_tokens` names): at `span_tokens` where stated (whole turns, another part's layout), else those the
+/// device's `sm_count` multiprocessors derive (zero: the target's catalog part's), as XLA's planner derives them
+/// (`codegen_plan_xla_composite`'s `sm_count`).
 #[pyfunction]
 #[pyo3(signature = (
     target_sm,

@@ -35,7 +35,7 @@ use crate::codegen::gemm::epilogue::{
     emit_tma_kn_b_atoms, epilogue_side_elem_bytes, format_hopper_wgmma_ss_inst_major, legalize_gemm_isa_request,
     step_scale_registers, step_scale_row, validate_gemm_round_pre_act,
 };
-use crate::codegen::gemm::gemv::{emit_e4m3_byte_to_f32, emit_ue8m0_byte_to_f32};
+use crate::codegen::gemm::gemv::{emit_e2m1_nib_to_f32, emit_e4m3_byte_to_f32, emit_ue8m0_byte_to_f32};
 use crate::codegen::gemm::hooked::{
     Declared, Element, Extents, Hooked, Hooks, Role, Stored, element_type, epilogue_element,
 };
@@ -46,7 +46,7 @@ use crate::codegen::hooks::{Dtype, Extent};
 use crate::codegen::gemm::plan::{
     GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
     GemmPlanRequest, GemmScaleMode, copy_bytes, derive_gemm_box_mn, derive_gemm_tma_box_mn,
-    gemm_n_minor_swizzle, gemm_row_stride_tma_aligned, gemm_tma_swizzle_legal, tgmm_gathers,
+    gemm_n_minor_swizzle, gemm_row_stride_tma_aligned, gemm_tma_swizzle_legal, tgmm_gathers, weight_only_codes,
 };
 use crate::codegen::gemm::ring::{
     Arrival, Fetched, RawSlots, WsRing, build_ws_tcgen05_gmm_kernel, build_ws_tcgen05_tgmm_kernel,
@@ -349,7 +349,8 @@ fn build_gmm_abi_and_params(
         req.scale_mode,
         GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
     );
-    let is_weight_only_mxfp8 = matches!(req.scale_mode, GemmScaleMode::WeightOnlyMxFp8);
+    let is_weight_only = req.scale_mode.is_weight_only();
+    let is_weight_only_nvfp4 = matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4);
     let d_any = DimConstraint::AnyPos;
     // The product's columns: W's rows, or its two parts' (`parted`).
     let eq_n = if parted {
@@ -374,7 +375,12 @@ fn build_gmm_abi_and_params(
     // A packed operand's K is the planned one (`Hooks::packed_depth`).
     let k_rule = match (hooks.packed_depth(req), req.scale_mode) {
         (Some(planned), _) => planned,
-        (None, GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::WeightOnlyMxFp8) => {
+        (
+            None,
+            GemmScaleMode::BlockScaledMxFp8
+                | GemmScaleMode::WeightOnlyMxFp8
+                | GemmScaleMode::WeightOnlyNvFp4,
+        ) => {
             DimConstraint::LogicalMultipleOf(32)
         }
         (None, GemmScaleMode::BlockScaledNvFp4) => DimConstraint::LogicalMultipleOf(64),
@@ -454,16 +460,18 @@ fn build_gmm_abi_and_params(
         [bank, eq_k, n_rule, d_any, d_any]
     } else {
         // W read through a program spans K as it lies (`hooked::Stored::depth_rule`).
-        let w_k = match hooks.b {
-            Some(read) => read.stored.depth_rule(0, 1).ok_or(GemmPlanError::InvalidDimensions)?,
-            None => eq_k,
+        let w_k = match (is_weight_only_nvfp4, hooks.b) {
+            (true, _) => DimConstraint::DivArgDim { arg: 0, dim: 1, div: 2 },
+            (false, Some(read)) => read.stored.depth_rule(0, 1).ok_or(GemmPlanError::InvalidDimensions)?,
+            (false, None) => eq_k,
         };
         [bank, d_any, w_k, d_any, d_any]
     };
     // An operand read through a program lies as its own type (`hooked::Read`), each other as the product's.
     let a_mask = hooks.a.map_or(in_mask, |read| read.stored.buffer_mask());
-    let (w_dtype_mask, w_same_as_arg) = match (is_weight_only_mxfp8, hooks.b, hooks.a) {
-        (true, _, _) => (e4m3_u8_mask, None),
+    // A weight-only W's codes: E4M3 bytes (MXFP8's), or two E2M1 codes a byte (NVFP4's).
+    let (w_dtype_mask, w_same_as_arg) = match (is_weight_only, hooks.b, hooks.a) {
+        (true, _, _) => (if is_weight_only_nvfp4 { dtype_bit(BufferDType::U8) } else { e4m3_u8_mask }, None),
         (false, Some(read), _) => (read.stored.buffer_mask(), None),
         (false, None, Some(_)) => (in_mask, None),
         (false, None, None) => (in_mask, Some(0)),
@@ -486,12 +494,17 @@ fn build_gmm_abi_and_params(
         same_dtype_as_arg: None,
     });
 
-    if is_weight_only_mxfp8 {
-        let k_blocks = DimConstraint::DivArgDim { arg: 0, dim: 1, div: 32 };
+    if is_weight_only {
+        let k_blocks = DimConstraint::DivArgDim {
+            arg: 0,
+            dim: 1,
+            div: if is_weight_only_nvfp4 { 16 } else { 32 },
+        };
         params.push(PtxParam { name: "p_sfb".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
         arg_specs.push(FormalBufferSpec {
-            dtype_mask: e8m0_u8_mask,
+            // Its block scales: E8M0 (MXFP8's), or E4M3 (NVFP4's).
+            dtype_mask: if is_weight_only_nvfp4 { e4m3_u8_mask } else { e8m0_u8_mask },
             rank: Some(3),
             dims: [
                 DimConstraint::EqArgDim { arg: 1, dim: 0 },
@@ -2667,16 +2680,16 @@ fn emit_promote_mma_sync_step(
     }
 }
 
-/// Skinny `BLOCK_M=16` valid-route W8A16 OCP MXFP8 grouped GEMM (`scale_mode = "mxfp8_w"`) across
-/// ALL NVIDIA GPU families (`sm_80`..`sm_120a`): reads 1.03125 bytes/weight from K-major
-/// `W_codes[G, N, K]` + untiled `W_scales[G, N, K/32]` via 6-stage overlapped `cp.async.cg`,
-/// decodes E4M3 × E8M0 straight into `mma.sync.aligned.m16n8k16` B-fragment registers with zero
-/// 128-row padding waste, supports `gather`, `bias`, `residual`, `accumulate`, `SwigluPacked` /
-/// `GegluPacked` + `round_pre_act`, `epilogue_scales`, and unrouted tail zero-fill.
-fn build_gmm_weight_only_mxfp8(
+/// Skinny `BLOCK_M=16` valid-route weight-only OCP MXFP8 (`mxfp8_w`) / NVFP4 (`nvfp4_w`) grouped
+/// GEMM across ALL NVIDIA GPU families (`sm_80`..`sm_120a`): reads K-major packed weight codes +
+/// untiled block scales via multi-stage overlapped `cp.async.cg`, decodes straight into
+/// `mma.sync.aligned.m16n8k16` B-fragment registers with zero 128-row padding waste, supports
+/// `gather`, `first` bank offset, `scatter`, `bias`, `residual`, `accumulate`,
+/// `SwigluPacked` / `GegluPacked` + `round_pre_act`, `epilogue_scales`, and unrouted tail zero-fill.
+fn build_gmm_weight_only(
     spec: GroupedGemmSpec,
     plan: GemmLaunchPlan,
-    supports_fp8: bool,
+    facts: NvidiaTargetFacts,
     kernel_name: String,
     params: Vec<PtxParam>,
     call: GroupedCall<'_>,
@@ -2685,6 +2698,11 @@ fn build_gmm_weight_only_mxfp8(
     let hooked = hooks.epilogue();
     let gw = bank_group(first);
     let req = spec.req;
+    let is_nvfp4 = matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4);
+    let supports_fp8 = facts.supports_fp8;
+    // BF16 activations take each pair of weights made in BF16 at once (`fma.rn.bf16x2`, every family's): a code times
+    // its scale is exact in BF16, as in FP32.
+    let use_bf16x2_fma = is_nvfp4 && matches!(req.dtype, MmaDType::Bf16);
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let is_gated = req.epilogue.is_gated_packed();
     let tile_m = plan.tile_m; // 16
@@ -2695,11 +2713,18 @@ fn build_gmm_weight_only_mxfp8(
     let n_atoms = warp_n / 8; // 1 or 2
     let n_acc_regs = n_atoms * 4;
     let k_subtiles = tile_k / 16; // 2 or 4
-    let k_grps = tile_k / 32; // 1 or 2
+    // The weights' codes and the depths a scale covers (`weight_only_codes`), as the plan budgets their stages.
+    let (code_bits, block) = weight_only_codes(req.scale_mode);
+    let k_grps = tile_k / block; // 1, 2, or 4
+    let kg_shift = k_grps.trailing_zeros();
+    let kg_mask = k_grps - 1;
     let a_row_bytes = tile_k * 2;
     let a_bytes = tile_m * a_row_bytes;
-    let w_codes_bytes = tile_n * tile_k;
+    let w_row_tile_bytes = tile_k * code_bits / 8;
+    let w_codes_bytes = tile_n * w_row_tile_bytes;
     let w_scales_bytes = tile_n * k_grps;
+    let scale_iters = w_scales_bytes.div_ceil(threads_per_block);
+    let default_scale_byte: u32 = if is_nvfp4 { 0 } else { 127 };
     let stage_stride = plan.stage_stride_bytes;
     let stages = plan.stages;
     let dt_tag = req.dtype.ptx_elem(); // "bf16" or "f16"
@@ -2711,7 +2736,10 @@ fn build_gmm_weight_only_mxfp8(
 
     let mut body = Vec::with_capacity(512);
     let mut rings = Vec::new();
-    body.push("// Stage 4 Skinny BLOCK_M=16 W8A16 OCP MXFP8 grouped GEMM (mxfp8_w)".into());
+    body.push(format!(
+        "// Stage 4 Skinny BLOCK_M=16 weight-only grouped GEMM ({})",
+        req.scale_mode.tag()
+    ));
     if req.uses_pdl {
         body.push("griddepcontrol.wait;".into());
     }
@@ -2754,8 +2782,14 @@ fn build_gmm_weight_only_mxfp8(
     emit_gated_rows(&mut body, is_gated, spec.b_parts);
     emit_step_scale_row(&mut body, spec.input_tiled_scales && spec.req.scale_mode.is_per_step());
     body.push("shl.b32 %r_kbytes, %r_K, 1;".into());
-    body.push("shr.u32 %r_kblks, %r_K, 5;".into());
-    body.push("mul.wide.u32 %rd_w_stride, %r_N, %r_K;".into());
+    if is_nvfp4 {
+        body.push("shr.u32 %r_wkbytes, %r_K, 1;".into());
+        body.push("shr.u32 %r_kblks, %r_K, 4;".into());
+    } else {
+        body.push("mov.u32 %r_wkbytes, %r_K;".into());
+        body.push("shr.u32 %r_kblks, %r_K, 5;".into());
+    }
+    body.push("mul.wide.u32 %rd_w_stride, %r_N, %r_wkbytes;".into());
     body.push("mul.wide.u32 %rd_sf_stride, %r_N, %r_kblks;".into());
     body.push(format!("add.u32 %r_tn, %r_N, {};", tile_n - 1));
     body.push(format!("div.u32 %r_tn, %r_tn, {tile_n};"));
@@ -2772,12 +2806,18 @@ fn build_gmm_weight_only_mxfp8(
     body.push("shr.u32 %r_w, %r_tid, 5;".into());
     body.push("and.b32 %r_ln, %r_tid, 31;".into());
     body.push("shr.u32 %r_grp, %r_ln, 2;".into());
-    body.push("and.b32 %r_pr, %r_ln, 3;".into());
-    body.push("shl.b32 %r_pr, %r_pr, 1;".into());
+    body.push("and.b32 %r_pr_half, %r_ln, 3;".into());
+    body.push("shl.b32 %r_pr, %r_pr_half, 1;".into());
     body.push(format!("mul.lo.u32 %r_wn, %r_w, {warp_n};"));
     body.push("and.b32 %r_l0, %r_ln, 15;".into());
     body.push("and.b32 %r_l1, %r_ln, 16;".into());
     body.push(format!("mad.lo.u32 %r_la, %r_l0, {a_row_bytes}, %r_l1;"));
+    if use_bf16x2_fma {
+        // An E2M1 code's exponent and mantissa bits set under a BF16's exponent's lowest two bits read as that code times
+        // 2^-126 (its exponent bias 1, BF16's 127): times 2^126 (`%b_pk`), plus -0 (`%b_pz`), it is the code.
+        body.push("mov.b32 %b_pk, 0x7E807E80;".into());
+        body.push("mov.b32 %b_pz, 0x80008000;".into());
+    }
 
     body.push("mov.u32 %r_g, 0;".into());
     body.push("mov.u32 %r_gtile_base, 0;".into());
@@ -2872,8 +2912,8 @@ fn build_gmm_weight_only_mxfp8(
                 StageLayout::Rows,
                 &format!("WMA_{itag}"),
             );
-            // 2. Stage `W_codes[tile_n, tile_k]` (`F8E4M3`) via 16B `cp.async.cg`.
-            body.push(format!("mul.lo.u32 %r_koff, {pk}, {tile_k};"));
+            // 2. Stage `W_codes[tile_n, w_row_tile_bytes]` (`u8`) via 16B `cp.async.cg`.
+            body.push(format!("mul.lo.u32 %r_koff, {pk}, {w_row_tile_bytes};"));
             let b_src = if is_gated {
                 TileRowSource::SwigluHalves { base_out_col: "%r_bcol", ldo: "%r_ldo", up: None, warp_n }
             } else {
@@ -2883,43 +2923,56 @@ fn build_gmm_weight_only_mxfp8(
                 body,
                 MmaDType::F8E4M3,
                 tile_n,
-                tile_k,
+                w_row_tile_bytes,
                 threads_per_block,
                 psbase,
                 a_bytes,
                 "%rd_wg",
-                "%r_K",
+                "%r_wkbytes",
                 "%r_koff",
                 b_src,
                 StageLayout::Rows,
                 &format!("WMW_{itag}"),
             );
-            // 3. Stage `W_scales[tile_n, tile_k / 32]` (`<= 128 B`, 1 byte/thread!).
-            body.push(format!("setp.lt.u32 %p_v, %r_tid, {w_scales_bytes};"));
-            body.push(format!("@!%p_v bra L_WMS_{itag};"));
-            if k_grps == 2 {
-                body.push("shr.u32 %r_lr, %r_tid, 1;".into());
-                body.push("and.b32 %r_lc, %r_tid, 1;".into());
-                body.push(format!("shl.b32 %r_kblk, {pk}, 1;"));
-                body.push("add.u32 %r_kblk, %r_kblk, %r_lc;".into());
-            } else {
-                body.push("mov.u32 %r_lr, %r_tid;".into());
-                body.push(format!("mov.u32 %r_kblk, {pk};"));
+            // 3. Stage `W_scales[tile_n, k_grps]` (`<= 256 B`, 1–2 bytes/thread).
+            for si in 0..scale_iters {
+                let s_off = si * threads_per_block;
+                if s_off == 0 {
+                    body.push("mov.u32 %r_off, %r_tid;".into());
+                } else {
+                    body.push(format!("add.u32 %r_off, %r_tid, {s_off};"));
+                }
+                let need_guard = w_scales_bytes < (si + 1) * threads_per_block;
+                if need_guard {
+                    body.push(format!("setp.lt.u32 %p_v, %r_off, {w_scales_bytes};"));
+                    body.push(format!("@!%p_v bra L_WMS_{itag}_{si};"));
+                }
+                if k_grps > 1 {
+                    body.push(format!("shr.u32 %r_lr, %r_off, {kg_shift};"));
+                    body.push(format!("and.b32 %r_lc, %r_off, {kg_mask};"));
+                    body.push(format!("shl.b32 %r_kblk, {pk}, {kg_shift};"));
+                    body.push("add.u32 %r_kblk, %r_kblk, %r_lc;".into());
+                } else {
+                    body.push("mov.u32 %r_lr, %r_off;".into());
+                    body.push(format!("mov.u32 %r_kblk, {pk};"));
+                }
+                body.push("setp.lt.u32 %p_k_in, %r_kblk, %r_kblks;".into());
+                emit_resolve_tile_row(body, b_src, "%r_lr", None);
+                body.push(format!("mov.u32 %r_cvt, {default_scale_byte};"));
+                body.push(format!("@!%p_r_in bra L_WMST_{itag}_{si};"));
+                body.push("mul.wide.u32 %rd_ep_off, %r_lr, %r_kblks;".into());
+                body.push("cvt.u64.u32 %rd_ep_ptr, %r_kblk;".into());
+                body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+                body.push("add.u64 %rd_ep_ptr, %rd_sfb, %rd_ep_off;".into());
+                body.push("ld.global.u8 %r_cvt, [%rd_ep_ptr];".into());
+                body.push(format!("L_WMST_{itag}_{si}:"));
+                body.push(format!("add.u32 %r_dst, {psbase}, {};", a_bytes + w_codes_bytes));
+                body.push("add.u32 %r_dst, %r_dst, %r_off;".into());
+                body.push("st.shared.u8 [%r_dst], %r_cvt;".into());
+                if need_guard {
+                    body.push(format!("L_WMS_{itag}_{si}:"));
+                }
             }
-            body.push("setp.lt.u32 %p_k_in, %r_kblk, %r_kblks;".into());
-            emit_resolve_tile_row(body, b_src, "%r_lr", None);
-            body.push("mov.u32 %r_cvt, 127;".into());
-            body.push(format!("@!%p_r_in bra L_WMST_{itag};"));
-            body.push("mul.wide.u32 %rd_ep_off, %r_lr, %r_kblks;".into());
-            body.push("cvt.u64.u32 %rd_ep_ptr, %r_kblk;".into());
-            body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-            body.push("add.u64 %rd_ep_ptr, %rd_sfb, %rd_ep_off;".into());
-            body.push("ld.global.u8 %r_cvt, [%rd_ep_ptr];".into());
-            body.push(format!("L_WMST_{itag}:"));
-            body.push(format!("add.u32 %r_dst, {psbase}, {};", a_bytes + w_codes_bytes));
-            body.push("add.u32 %r_dst, %r_dst, %r_tid;".into());
-            body.push("st.shared.u8 [%r_dst], %r_cvt;".into());
-            body.push(format!("L_WMS_{itag}:"));
         },
         |body, _kidx, sbase| {
             for ks in 0..k_subtiles {
@@ -2932,15 +2985,15 @@ fn build_gmm_weight_only_mxfp8(
                     "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_fa0,%r_fa1,%r_fa2,%r_fa3}, [%r_aaddr];"
                         .into(),
                 );
-                let kg = ks / 2;
+                let kg = if is_nvfp4 { ks } else { ks / 2 };
                 for ni in 0..n_atoms {
                     body.push("add.u32 %r_brow, %r_wn, %r_grp;".into());
                     if ni > 0 {
                         body.push(format!("add.u32 %r_brow, %r_brow, {};", ni * 8));
                     }
-                    // Load single UE8M0 scale byte for `(row_in_tile, kg)` -> `%f_sc`.
-                    if k_grps == 2 {
-                        body.push("shl.b32 %r_baddr, %r_brow, 1;".into());
+                    // Load single block scale byte for `(row_in_tile, kg)` -> `%f_sc`.
+                    if k_grps > 1 {
+                        body.push(format!("shl.b32 %r_baddr, %r_brow, {kg_shift};"));
                         if kg > 0 {
                             body.push(format!("add.u32 %r_baddr, %r_baddr, {kg};"));
                         }
@@ -2950,37 +3003,85 @@ fn build_gmm_weight_only_mxfp8(
                     body.push(format!("add.u32 %r_baddr, %r_baddr, {};", a_bytes + w_codes_bytes));
                     body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
                     body.push("ld.shared.u8 %r_wb, [%r_baddr];".into());
-                    emit_ue8m0_byte_to_f32(body, "%r_wb", "%f_sc");
-
-                    // Decode 4 E4M3 weights (`k = ks*16 + pr..+1` and `+8..+9`) -> `(%r_fb0, %r_fb1)`.
-                    body.push(format!("mul.lo.u32 %r_baddr, %r_brow, {tile_k};"));
-                    body.push("add.u32 %r_baddr, %r_baddr, %r_pr;".into());
-                    body.push(format!("add.u32 %r_baddr, %r_baddr, {};", a_bytes + ks * 16));
-                    body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
-                    for (byte_off, fb_reg) in [(0u32, "%r_fb0"), (8u32, "%r_fb1")] {
+                    if is_nvfp4 {
                         if supports_fp8 {
-                            if byte_off == 0 {
-                                body.push("ld.shared.b16 %h0, [%r_baddr];".into());
-                            } else {
-                                body.push(format!("ld.shared.b16 %h0, [%r_baddr + {byte_off}];"));
-                            }
+                            body.push("cvt.u16.u32 %uh0, %r_wb;".into());
+                            body.push("mov.b16 %h0, %uh0;".into());
                             body.push("cvt.rn.f16x2.e4m3x2 %b_qf16x2, %h0;".into());
                             body.push("mov.b32 {%h0, %h1}, %b_qf16x2;".into());
-                            body.push("cvt.f32.f16 %f_w0, %h0;".into());
-                            body.push("cvt.f32.f16 %f_w1, %h1;".into());
+                            body.push("cvt.f32.f16 %f_sc, %h0;".into());
                         } else {
+                            emit_e4m3_byte_to_f32(body, "%r_wb", "%f_sc");
+                        }
+                        if use_bf16x2_fma {
+                            body.push("cvt.rn.bf16x2.f32 %b_ps, %f_sc, %f_sc;".into());
+                        }
+                        // Decode 4 E2M1 nibbles (`k = ks*16 + pr..+1` at `+0`, `+8..+9` at `+4`) -> `(%r_fb0, %r_fb1)`.
+                        body.push(format!("mul.lo.u32 %r_baddr, %r_brow, {w_row_tile_bytes};"));
+                        body.push("add.u32 %r_baddr, %r_baddr, %r_pr_half;".into());
+                        body.push(format!("add.u32 %r_baddr, %r_baddr, {};", a_bytes + ks * 8));
+                        body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
+                        for (byte_off, fb_reg) in [(0u32, "%r_fb0"), (4u32, "%r_fb1")] {
                             if byte_off == 0 {
                                 body.push("ld.shared.u8 %r_wb, [%r_baddr];".into());
                             } else {
                                 body.push(format!("ld.shared.u8 %r_wb, [%r_baddr + {byte_off}];"));
                             }
-                            emit_e4m3_byte_to_f32(body, "%r_wb", "%f_w0");
-                            body.push(format!("ld.shared.u8 %r_wb, [%r_baddr + {}];", byte_off + 1));
-                            emit_e4m3_byte_to_f32(body, "%r_wb", "%f_w1");
+                            if use_bf16x2_fma {
+                                body.push("mov.b32 %b_pa, %r_wb;".into());
+                                body.push("shr.u32 %b_pb, %b_pa, 4;".into());
+                                body.push("and.b32 %b_pa, %b_pa, 15;".into());
+                                body.push("shl.b32 %b_pb, %b_pb, 16;".into());
+                                body.push("or.b32 %b_pa, %b_pa, %b_pb;".into());
+                                body.push("and.b32 %b_pb, %b_pa, 0x00080008;".into());
+                                body.push("shl.b32 %b_pb, %b_pb, 12;".into());
+                                body.push("and.b32 %b_pa, %b_pa, 0x00070007;".into());
+                                body.push("shl.b32 %b_pa, %b_pa, 6;".into());
+                                body.push("or.b32 %b_pa, %b_pa, %b_pb;".into());
+                                body.push("fma.rn.bf16x2 %b_pa, %b_pa, %b_pk, %b_pz;".into());
+                                body.push(format!("fma.rn.bf16x2 {fb_reg}, %b_pa, %b_ps, %b_pz;"));
+                            } else {
+                                body.push("and.b32 %r_tmp, %r_wb, 15;".into());
+                                emit_e2m1_nib_to_f32(body, "%r_tmp", "%f_w0");
+                                body.push("shr.u32 %r_tmp, %r_wb, 4;".into());
+                                emit_e2m1_nib_to_f32(body, "%r_tmp", "%f_w1");
+                                body.push("mul.f32 %f_w0, %f_w0, %f_sc;".into());
+                                body.push("mul.f32 %f_w1, %f_w1, %f_sc;".into());
+                                body.push(format!("{pack_op} {fb_reg}, %f_w1, %f_w0;"));
+                            }
                         }
-                        body.push("mul.f32 %f_w0, %f_w0, %f_sc;".into());
-                        body.push("mul.f32 %f_w1, %f_w1, %f_sc;".into());
-                        body.push(format!("{pack_op} {fb_reg}, %f_w1, %f_w0;"));
+                    } else {
+                        emit_ue8m0_byte_to_f32(body, "%r_wb", "%f_sc");
+                        // Decode 4 E4M3 weights (`k = ks*16 + pr..+1` and `+8..+9`) -> `(%r_fb0, %r_fb1)`.
+                        body.push(format!("mul.lo.u32 %r_baddr, %r_brow, {tile_k};"));
+                        body.push("add.u32 %r_baddr, %r_baddr, %r_pr;".into());
+                        body.push(format!("add.u32 %r_baddr, %r_baddr, {};", a_bytes + ks * 16));
+                        body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
+                        for (byte_off, fb_reg) in [(0u32, "%r_fb0"), (8u32, "%r_fb1")] {
+                            if supports_fp8 {
+                                if byte_off == 0 {
+                                    body.push("ld.shared.b16 %h0, [%r_baddr];".into());
+                                } else {
+                                    body.push(format!("ld.shared.b16 %h0, [%r_baddr + {byte_off}];"));
+                                }
+                                body.push("cvt.rn.f16x2.e4m3x2 %b_qf16x2, %h0;".into());
+                                body.push("mov.b32 {%h0, %h1}, %b_qf16x2;".into());
+                                body.push("cvt.f32.f16 %f_w0, %h0;".into());
+                                body.push("cvt.f32.f16 %f_w1, %h1;".into());
+                            } else {
+                                if byte_off == 0 {
+                                    body.push("ld.shared.u8 %r_wb, [%r_baddr];".into());
+                                } else {
+                                    body.push(format!("ld.shared.u8 %r_wb, [%r_baddr + {byte_off}];"));
+                                }
+                                emit_e4m3_byte_to_f32(body, "%r_wb", "%f_w0");
+                                body.push(format!("ld.shared.u8 %r_wb, [%r_baddr + {}];", byte_off + 1));
+                                emit_e4m3_byte_to_f32(body, "%r_wb", "%f_w1");
+                            }
+                            body.push("mul.f32 %f_w0, %f_w0, %f_sc;".into());
+                            body.push("mul.f32 %f_w1, %f_w1, %f_sc;".into());
+                            body.push(format!("{pack_op} {fb_reg}, %f_w1, %f_w0;"));
+                        }
                     }
 
                     let fb = ni * 4;
@@ -3079,27 +3180,30 @@ fn build_gmm_weight_only_mxfp8(
             &[
                 "%p_gdone", "%p_empty", "%p_tdone", "%p_kdone", "%p_wrap", "%p_pref", "%p_v",
                 "%p_r_in", "%p_k_in", "%p_r0_ok", "%p_r1_ok", "%p_col_ok", "%p_store",
-                "%p_sig_zero", "%p_ps0", "%p_n0",
+                "%p_sig_zero", "%p_ps0", "%p_n0", "%p_n1",
             ],
         ),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
         PtxRegDecl::named(
             PtxType::B32,
-            &["%r_fa0", "%r_fa1", "%r_fa2", "%r_fa3", "%r_fb0", "%r_fb1", "%b_qf16x2"],
+            &[
+                "%r_fa0", "%r_fa1", "%r_fa2", "%r_fa3", "%r_fb0", "%r_fb1", "%b_qf16x2",
+                "%b_pa", "%b_pb", "%b_ps", "%b_pk", "%b_pz",
+            ],
         ),
         PtxRegDecl::named(
             PtxType::U32,
             &[
-                "%r_G", "%r_N", "%r_K", "%r_M_src", "%r_M_out", "%r_ldo", "%r_kbytes", "%r_kblks",
-                "%r_tn", "%r_kt", "%r_tid", "%r_cx", "%r_smem", "%r_t16", "%r_bars", "%r_w",
-                "%r_wn", "%r_ln", "%r_grp", "%r_pr", "%r_l0", "%r_l1", "%r_la", "%r_g",
-                "%r_gtile_base", "%r_gtile_end", "%r_my_tile", "%r_stage", "%r_par", "%r_pstage",
-                "%r_pk", "%r_plim", "%r_psbase", "%r_pbar", "%r_gstart", "%r_gend", "%r_glen",
-                "%r_gtm", "%r_gtiles", "%r_ltile", "%r_mt", "%r_nt", "%r_arow", "%r_bcol",
+                "%r_G", "%r_N", "%r_K", "%r_M_src", "%r_M_out", "%r_ldo", "%r_kbytes", "%r_wkbytes",
+                "%r_kblks", "%r_tn", "%r_kt", "%r_tid", "%r_cx", "%r_smem", "%r_t16", "%r_bars",
+                "%r_w", "%r_wn", "%r_ln", "%r_grp", "%r_pr", "%r_pr_half", "%r_l0", "%r_l1", "%r_la",
+                "%r_g", "%r_gtile_base", "%r_gtile_end", "%r_my_tile", "%r_stage", "%r_par",
+                "%r_pstage", "%r_pk", "%r_plim", "%r_psbase", "%r_pbar", "%r_gstart", "%r_gend",
+                "%r_glen", "%r_gtm", "%r_gtiles", "%r_ltile", "%r_mt", "%r_nt", "%r_arow", "%r_bcol",
                 "%r_kidx", "%r_sbase", "%r_boff", "%r_fbar", "%r_koff", "%r_kblk", "%r_off",
                 "%r_lr", "%r_lc", "%r_src_row", "%r_dst", "%r_remk", "%r_aaddr", "%r_baddr",
-                "%r_brow", "%r_wb", "%r_nsgn", "%r_nexp", "%r_nman", "%r_nbits", "%r_tmp",
+                "%r_brow", "%r_wb", "%r_nmag", "%r_nsgn", "%r_nexp", "%r_nman", "%r_nbits", "%r_tmp",
                 "%r_gr0", "%r_gr1", "%r_cbase", "%r_gcol", "%r_cvt", "%r_ps0", "%r_ps1",
                 "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5", "%r_ps6",
             ],
@@ -3186,8 +3290,8 @@ pub fn plan_grouped_gmm_called(
         spec.req.scale_mode,
         GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
     );
-    let is_weight_only_mxfp8 = matches!(spec.req.scale_mode, GemmScaleMode::WeightOnlyMxFp8);
-    if (spec.b_kn && (is_block_scaled_in || is_weight_only_mxfp8))
+    let is_weight_only = spec.req.scale_mode.is_weight_only();
+    if (spec.b_kn && (is_block_scaled_in || is_weight_only))
         // Input scales in tiles: block-scaled inputs', or each matrix's step scales one each 128 columns.
         || (spec.input_tiled_scales && !is_block_scaled_in && !spec.req.scale_mode.is_per_step())
         || !validate_gemm_round_pre_act(spec.req.epilogue, spec.req.output_dtype, spec.round_pre_act)
@@ -3199,7 +3303,7 @@ pub fn plan_grouped_gmm_called(
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
-    let exec_family = if is_weight_only_mxfp8 {
+    let exec_family = if is_weight_only {
         NvidiaIsaFamily::AmpereAdaMmaSync
     } else {
         plan.exec_family()
@@ -3220,7 +3324,7 @@ pub fn plan_grouped_gmm_called(
     }
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
 
-    let bs_tag = if is_block_scaled_in || is_weight_only_mxfp8 {
+    let bs_tag = if is_block_scaled_in || is_weight_only {
         format!("_{}", req.scale_mode.tag())
     } else {
         String::new()
@@ -3291,8 +3395,8 @@ pub fn emit_grouped_gmm_ptx_called(
         .launch_plan
         .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
     let (b_kn_swz, kernel_name, params) = (planned.b_kn_swz, planned.kernel_name, planned.params);
-    let kernel = if matches!(spec.req.scale_mode, GemmScaleMode::WeightOnlyMxFp8) {
-        build_gmm_weight_only_mxfp8(spec, plan, facts.supports_fp8, kernel_name, params, call)
+    let kernel = if spec.req.scale_mode.is_weight_only() {
+        build_gmm_weight_only(spec, plan, facts, kernel_name, params, call)
     } else {
         match planned.exec_family {
             NvidiaIsaFamily::BlackwellTcgen05Tmem => {

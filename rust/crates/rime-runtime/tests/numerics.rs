@@ -86,21 +86,23 @@ fn assert_near(what: &str, got: &[f32], want: &[f64], share: f64) {
 }
 
 /// Each rank's updates of its rows land in the result of the rank each is for, where the update says, written into the
-/// others' memory between two collectives: as many ranks as there are devices, up to four, one alone its own only peer.
+/// others' memory between two collectives, their devices waiting for each other: one rank alone, its own only peer,
+/// then as many as there are devices, from two up to four.
 /// Rows of sixteen bytes are moved sixteen at a time, of twelve four, and of five one; their offsets and sizes are
 /// integers of four bytes with a sign, two without, and eight.
 #[test]
 fn a_ragged_all_to_all_lands_each_ranks_rows_where_they_say() {
     const EACH: usize = 2;
     let devices = rime_runtime::cuda_core::Context::device_count().unwrap();
-    let ranks = usize::try_from(devices).unwrap().clamp(1, 4);
-    let (rows, landing, updates) = (4, 16, ranks * EACH);
     let start = |d: usize, i: usize| ((d + 2 * i) % 3) as i32;
     let size = |d: usize, i: usize| ((d + i) % 3) as i32;
     let land = |d: usize, i: usize| ((d * EACH + i % EACH) * 2) as i32;
     // Once, and in a loop of three turns run twice, where its devices meet each turn of each run.
     let kinds = [(16_usize, 4, true, None), (12, 2, false, None), (5, 8, true, Some(3))];
-    for (row_bytes, index_bytes, signed, turns) in kinds {
+    let all = usize::try_from(devices).unwrap().clamp(2, 4);
+    let runs = [1, all].into_iter().flat_map(|ranks| kinds.map(|kind| (ranks, kind)));
+    for (ranks, (row_bytes, index_bytes, signed, turns)) in runs {
+        let (rows, landing, updates) = (4, 16, ranks * EACH);
         let index = rime_runtime::Index { bytes: index_bytes, signed };
         let byte = |d: usize, at: usize| (d * 64 + at % 61) as u8;
         let mut want = vec![vec![0xee_u8; landing * row_bytes]; ranks];
