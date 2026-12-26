@@ -3944,7 +3944,7 @@ fn emit_two_row_matrix_write_regs(
 fn emit_normalize_lse(body: &mut Vec<String>, lse_reg: &str, pred: &str) {
     body.extend([
         format!("setp.eq.f32 {pred}, {lse_reg}, 0fFF800000;"),
-        format!("selp.f32 {lse_reg}, 0f7F800000, {lse_reg}, {pred};"),
+        format!("@{pred} neg.f32 {lse_reg}, {lse_reg};"),
     ]);
 }
 
@@ -4235,32 +4235,114 @@ fn emit_query_grads_out_bar(
             ]);
         }
     });
-    emit_staged_query_grads_bar(body, spec, threads, bar);
+    emit_staged_grads_bar(
+        body,
+        spec,
+        Side::Query,
+        ("%rd_dq_base", "%r_q", "%r_bid_bh", "%r_q_head"),
+        spec.block_q,
+        threads,
+        bar,
+    );
 }
 
 fn emit_staged_query_grads(body: &mut Vec<String>, spec: &AttentionCodegenSpec, threads: u32) {
-    emit_staged_query_grads_bar(body, spec, threads, "bar.sync 0;");
+    emit_staged_grads_bar(
+        body,
+        spec,
+        Side::Query,
+        ("%rd_dq_base", "%r_q", "%r_bid_bh", "%r_q_head"),
+        spec.block_q,
+        threads,
+        "bar.sync 0;",
+    );
 }
 
-fn emit_staged_query_grads_bar(body: &mut Vec<String>, spec: &AttentionCodegenSpec, threads: u32, bar: &str) {
+/// Stages Table-139 `[rows, head_cols]` `dK` registers (`%f_dk`) into free epilogue SMEM at `stage_off`, then
+/// rotates and writes `dK` once in coalesced 16-byte `st.global.v4.f32` transactions (zero HBM reload, zero
+/// `%f_dk` live registers during RoPE pullback, works even when `rotary_dim` spans `col_split` warpgroups).
+fn emit_staged_key_grads_out_bar(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    grid: WarpGrid,
+    d_parts: &ColumnParts,
+    stage_off: u32,
+    threads: u32,
+    bar: &str,
+) {
+    let pitch = query_grads_pitch(spec.head_cols());
+    body.extend([
+        bar.into(),
+        format!("add.u32 %r_go_stage, %r_smem32, {stage_off};"),
+        "shl.b32 %r_go_t, %r_col_lane, 3;".into(),
+        format!("mad.lo.u32 %r_go_row0, %r_local_q, {pitch}, %r_go_stage;"),
+        "add.u32 %r_go_row0, %r_go_row0, %r_go_t;".into(),
+        format!("add.u32 %r_go_row1, %r_go_row0, {};", 8 * pitch),
+    ]);
+    grid.emit_parts(body, d_parts, "KG_ST", |body, first, len| {
+        for g in 0..len / 8 {
+            let at = 4 * (first + 8 * g);
+            body.extend([
+                format!("st.shared.v2.f32 [%r_go_row0 + {at}], {{%f_dk{}, %f_dk{}}};", 4 * g, 4 * g + 1),
+                format!("st.shared.v2.f32 [%r_go_row1 + {at}], {{%f_dk{}, %f_dk{}}};", 4 * g + 2, 4 * g + 3),
+            ]);
+        }
+    });
+    body.extend([
+        "ld.param.u64 %rd_dk_base, [ptr_dk];".into(),
+        "cvta.to.global.u64 %rd_dk_base, %rd_dk_base;".into(),
+    ]);
+    emit_staged_grads_bar(
+        body,
+        spec,
+        Side::Key,
+        ("%rd_dk_base", "%r_kv_base", "%r_bid_kv", "%r_kv_head"),
+        spec.block_kv,
+        threads,
+        bar,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_staged_grads_bar(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    side: Side,
+    (base_ptr, tok_base, bh, head): (&str, &str, &str, &str),
+    rows: u32,
+    threads: u32,
+    bar: &str,
+) {
     let pitch = query_grads_pitch(spec.head_cols());
     body.push(bar.into());
     // A row's chunks of four columns: those before the rotated columns, the rotated ones (each chunk of the first half
     // with its partner in the second where pairs lie half the rotation apart, else two whole pairs), and those after.
     let d = spec.head_dim;
-    let rope = spec.surface.rope_pullback.filter(|back| back.query).map(|back| back.rope);
+    let (seq, cos_param, sin_param, rope) = match side {
+        Side::Query => (
+            "%r_seq_q",
+            "ptr_query_cos",
+            "ptr_query_sin",
+            spec.surface.rope_pullback.filter(|back| back.query).map(|back| back.rope),
+        ),
+        Side::Key => (
+            "%r_seq_kv",
+            "ptr_key_cos",
+            "ptr_key_sin",
+            spec.surface.rope_pullback.filter(|back| back.key).map(|back| back.rope),
+        ),
+    };
     let (start, rotary, interleaved) = rope.map_or((0, 0, false), |rope| (if rope.trailing { d - rope.rotary_dim } else { 0 }, rope.rotary_dim, rope.interleaved));
     let (lead_lo, lead_n) = (start / 4, if interleaved { rotary / 4 } else { rotary / 8 });
     let per_row = (d - rotary) / 4 + lead_n;
-    let total = spec.block_q * per_row;
-    if let Some(rope) = rope {
+    let total = rows * per_row;
+    if rope.is_some() {
         body.extend([
-            "ld.param.u64 %rd_go_cos, [ptr_query_cos];".into(),
+            format!("ld.param.u64 %rd_go_cos, [{cos_param}];"),
             "cvta.to.global.u64 %rd_go_cos, %rd_go_cos;".into(),
-            "ld.param.u64 %rd_go_sin, [ptr_query_sin];".into(),
+            format!("ld.param.u64 %rd_go_sin, [{sin_param}];"),
             "cvta.to.global.u64 %rd_go_sin, %rd_go_sin;".into(),
         ]);
-        let _ = rope;
     }
     body.extend([
         "mov.u32 %r_go_i, %r_tid;".into(),
@@ -4270,12 +4352,12 @@ fn emit_staged_query_grads_bar(body: &mut Vec<String>, spec: &AttentionCodegenSp
         format!("div.u32 %r_go_row, %r_go_i, {per_row};"),
         format!("mul.lo.u32 %r_go_j, %r_go_row, {per_row};"),
         "sub.u32 %r_go_j, %r_go_i, %r_go_j;".into(),
-        "add.u32 %r_go_tok, %r_q, %r_go_row;".into(),
-        "setp.ge.u32 %p_go, %r_go_tok, %r_seq_q;".into(),
+        format!("add.u32 %r_go_tok, {tok_base}, %r_go_row;"),
+        format!("setp.ge.u32 %p_go, %r_go_tok, {seq};"),
         "@%p_go bra L_QG_NEXT;".into(),
         format!("mad.lo.u32 %r_go_srow, %r_go_row, {pitch}, %r_go_stage;"),
     ]);
-    surface::emit_row_address(body, spec, Side::Query, "%rd_go_row", "%rd_dq_base", ("%r_go_tok", "%r_seq_q"), ("%r_bid_bh", "%r_q_head"), 4 * d);
+    surface::emit_row_address(body, spec, side, "%rd_go_row", base_ptr, ("%r_go_tok", seq), (bh, head), 4 * d);
     if let Some(rope) = rope {
         let half = rotary / 2;
         body.extend([
@@ -4287,7 +4369,18 @@ fn emit_staged_query_grads_bar(body: &mut Vec<String>, spec: &AttentionCodegenSp
             format!("sub.u32 %r_go_c, %r_go_j, {lead_lo};"),
         ]);
         if rope.rows {
-            body.push("mad.lo.u32 %r_go_t, %r_batch, %r_seq_q, %r_go_tok;".into());
+            let batch = match spec.surface.layout {
+                AttentionLayout::Bshd => "%r_batch".to_string(),
+                AttentionLayout::Bhsd => {
+                    let heads = match side {
+                        Side::Query => spec.surface.heads,
+                        Side::Key => spec.surface.heads / spec.gqa_ratio,
+                    };
+                    body.push(format!("div.u32 %r_rt_b, {bh}, {heads};"));
+                    "%r_rt_b".to_string()
+                }
+            };
+            body.push(format!("mad.lo.u32 %r_go_t, {batch}, {seq}, %r_go_tok;"));
         } else {
             body.push("mov.u32 %r_go_t, %r_go_tok;".into());
         }
@@ -4377,14 +4470,9 @@ fn emit_staged_query_grads_bar(body: &mut Vec<String>, spec: &AttentionCodegenSp
     ]);
 }
 
-/// The registers of a walk of the keys: its bounds (`super::emit_kv_loop_bounds`) and its writes of `dQ`
-/// (`emit_query_grads_out`); none of a walk of the queries.
-fn key_walk_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
-    if !spec.walks_keys() {
-        return Vec::new();
-    }
+/// Registers used by `emit_staged_grads_bar` (`%r_go_*`, `%rd_go_*`, `%f_go_*`, `%p_go`).
+fn staged_grad_registers() -> Vec<PtxRegDecl> {
     vec![
-        PtxRegDecl::named(PtxType::U32, &["%r_kv", "%r_kv_end", "%r_q_last", "%r_q_row_base"]),
         PtxRegDecl::named(
             PtxType::U32,
             &["%r_go_stage", "%r_go_row0", "%r_go_row1", "%r_go_i", "%r_go_row", "%r_go_j", "%r_go_tok", "%r_go_srow", "%r_go_c", "%r_go_t"],
@@ -4397,6 +4485,17 @@ fn key_walk_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
         PtxRegDecl::bank(PtxType::F32, "%f_go_s", 4),
         PtxRegDecl::named(PtxType::Pred, &["%p_go"]),
     ]
+}
+
+/// The registers of a walk of the keys: its bounds (`super::emit_kv_loop_bounds`) and its writes of `dQ`
+/// (`emit_query_grads_out`); none of a walk of the queries.
+fn key_walk_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
+    if !spec.walks_keys() {
+        return Vec::new();
+    }
+    let mut regs = vec![PtxRegDecl::named(PtxType::U32, &["%r_kv", "%r_kv_end", "%r_q_last", "%r_q_row_base"])];
+    regs.extend(staged_grad_registers());
+    regs
 }
 
 /// Stores the stationary gradients of the keys and values, unless the backward is of the queries alone: each column
@@ -6279,8 +6378,14 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
             emit_f16_ds_scale_bank(&mut body, "%f_dk", d_regs, "%f_ds_scale", "HP_OUT_DK");
         }
     }
+    let staged_dk_rope = !keys_walk
+        && two_walk_wide
+        && spec.surface.rope_pullback.is_some_and(|b| b.key)
+        && spec.block_kv * query_grads_pitch(head_cols) <= dq_buf_off - held_off;
     if keys_walk {
         emit_query_grads_out_bar(&mut body, spec, wg_grid, &d_parts, ("%r_ds_addr", held_off), consumer_threads, &consumer_bar);
+    } else if staged_dk_rope {
+        emit_staged_key_grads_out_bar(&mut body, spec, wg_grid, &d_parts, held_off, consumer_threads, &consumer_bar);
     } else if two_walk_wide {
         emit_two_row_dk_write_bar(&mut body, spec, wg_grid, &d_parts, "L_HP", &consumer_bar);
     } else {
@@ -6441,7 +6546,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                 ),
             ],
             grid_registers().to_vec(),
-            key_walk_registers(spec),
+            if staged_dk_rope { staged_grad_registers() } else { key_walk_registers(spec) },
         ]
         .concat()),
         body: body.into(),
