@@ -3860,7 +3860,8 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
-
+    }
+    if ptxas_supports_target(version, TargetSm::Sm86) {
         // A10 (sm_86) BF16 head-major paged direct decode with 1-run spans, softcap, and sinks (D=256).
         let paged_spans_dir = rime_ptx::codegen::attention::emit_flash_decode_direct_ptx(FlashDecodeSpec {
             target_sm: TargetSm::Sm86,

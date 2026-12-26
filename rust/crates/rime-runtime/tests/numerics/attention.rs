@@ -2664,7 +2664,8 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
     let page_table_host: [i32; 4] = [2, 0, 0, 3];
     let kv_lens_host: [i32; 2] = [21, 32];
     let span_start_host: [i32; 2] = [5, 17];
-    let span_end_host: [i32; 2] = [21, 32];
+    // Row 0 ends before kv_len (18 < 21); row 1 ends past kv_len (40 > 32), exercising both sides of min(kv_len, end).
+    let span_end_host: [i32; 2] = [18, 40];
     let sinks_host: [f32; 4] = [-0.75, 0.25, -0.125, 0.5];
     for (d, has_spans, cap_opt, has_sinks) in [
         (256usize, true, Some(0.5f32), true),
