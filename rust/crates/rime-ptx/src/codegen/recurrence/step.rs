@@ -220,7 +220,6 @@ fn plan_recurrence_step_core(
     }
     let plan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let threads = plan.threads_per_block;
     let dk = req.key_dim;
     let dv = req.value_dim;
@@ -241,7 +240,7 @@ fn plan_recurrence_step_core(
         if !is_pool && spec.has_active { "_act" } else { "" },
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
-        arch,
+        spec.target_sm,
     );
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
@@ -1179,7 +1178,6 @@ pub fn plan_recurrence_bwd_with_facts(
     }
     let plan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let threads = plan.threads_per_block;
     let dk = req.key_dim;
     let dv = req.value_dim;
@@ -1198,7 +1196,7 @@ pub fn plan_recurrence_bwd_with_facts(
         if req.has_skip { "_skip" } else { "" },
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
-        arch,
+        spec.target_sm,
     );
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
@@ -2386,7 +2384,6 @@ fn plan_recurrence_step_staged_internal(
     let (plan, layout) = derive_staged_step_plan(req, state_eb, hist_eb, facts)?;
     let threads = plan.threads_per_block; // 128
     let warps = threads / 32; // 4
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let q_scale_bits = spec.q_scale_bits;
     let apply_q_scale = q_scale_bits != 1.0f32.to_bits();
     let norm_eps_bits = spec.norm_eps_bits;
@@ -2501,7 +2498,7 @@ fn plan_recurrence_step_staged_internal(
         kernel_name.push_str(&tag);
     }
     kernel_name.push('_');
-    kernel_name.push_str(arch);
+    kernel_name.push_str(&spec.target_sm.to_string());
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let st_mask = dtype_bit(io_to_buffer_dtype(spec.state_dtype));

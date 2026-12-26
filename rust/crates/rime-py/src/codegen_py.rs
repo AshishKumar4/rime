@@ -69,7 +69,7 @@ use rime_ptx::codegen::recurrence::conv1d::{
 use rime_ptx::codegen::recurrence::{
     ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
     RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStage,
-    RecurrenceStepSpec, derive_recurrence_plan, emit_depthwise_conv1d_bwd_ptx_with_facts,
+    RecurrenceStepSpec, select_recurrence_tile, emit_depthwise_conv1d_bwd_ptx_with_facts,
     emit_depthwise_conv1d_fwd_ptx, emit_recurrence_bwd_ptx, emit_recurrence_chunk_bwd_dq_dh_ptx,
     emit_recurrence_chunk_bwd_wy_key_ptx, emit_recurrence_ptx, emit_recurrence_step_pool_ptx,
     emit_recurrence_step_ptx,
@@ -3365,13 +3365,14 @@ fn codegen_plan_recurrence_launch<'py>(
         requested_value_block,
     };
     let d = PyDict::new(py);
-    match derive_recurrence_plan(req, facts) {
+    match select_recurrence_tile(req, facts) {
         Ok(plan) => {
             d.set_item("admitted", true)?;
             d.set_item("reason", py.None())?;
             d.set_item("family", format!("{:?}", plan.family))?;
             d.set_item("chunk_size", plan.chunk_size)?;
-            d.set_item("key_dim", plan.key_dim)?;
+            d.set_item("key_dim", if is_conv { plan.key_dim } else { req.key_dim })?;
+            d.set_item("key_block", plan.key_dim)?;
             d.set_item("value_block", plan.value_block)?;
             d.set_item("conv_width", plan.conv_width)?;
             d.set_item("stages", plan.stages)?;
@@ -3389,6 +3390,7 @@ fn codegen_plan_recurrence_launch<'py>(
             d.set_item("family", py.None())?;
             d.set_item("chunk_size", 0u32)?;
             d.set_item("key_dim", 0u32)?;
+            d.set_item("key_block", 0u32)?;
             d.set_item("value_block", 0u32)?;
             d.set_item("conv_width", 0u32)?;
             d.set_item("stages", 0u32)?;
@@ -4556,7 +4558,8 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
 /// `"wu_bwd"` the WY form's backward): its kernel, planned as `rime.recurrence_chunk_{stage}` plans it, its operands
 /// `[batch, seq_len, heads, dim]`, `num_heads` the values' and `key_heads` the keys' (each read by `num_heads /
 /// key_heads` value heads; None, the values'); `chunks` a packed row's chunk table's chunks (its last operand,
-/// `int32 [batch, chunks, 4]`), zero its tokens in turn.
+/// `int32 [batch, chunks, 4]`), zero its tokens in turn. A state walk's independent documents
+/// enter given memories only, storing into the held slot of their final chunk.
 #[pyfunction]
 #[pyo3(signature = (
     target_sm,
@@ -4578,6 +4581,10 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
     key_heads=None,
     chunks=0,
     reads=false,
+    slots_given=0,
+    slots_held=0,
+    slots_entries=0,
+    independent=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
@@ -4600,6 +4607,10 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
     key_heads: Option<u32>,
     chunks: u32,
     reads: bool,
+    slots_given: u32,
+    slots_held: u32,
+    slots_entries: u32,
+    independent: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let kind = match stage {
@@ -4614,7 +4625,7 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
         requested_key_heads: key_heads_of(key_heads, num_heads)?,
         requested_chunks: chunks,
         reads,
-        slots: ChunkSlots::NONE,
+        slots: ChunkSlots { given: slots_given, held: slots_held, entries: slots_entries, independent },
         gated: false,
         readout: ChunkReadout::After,
         wide: false,
