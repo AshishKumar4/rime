@@ -3380,4 +3380,240 @@ fn backward_handles_all_neg_inf_bias_and_fp16_ds_overflow() {
         assert_near("P1-4 spans.bits compacted fwd out", &values(&mut stream, &out), &want_out, 0.02);
         assert_near("P1-4 spans.bits compacted fwd lse", &values(&mut stream, &lse), &want_lse, 1e-3);
     }
+
+    // 5. P1-5 & P1-6: Qwen 28/4 (GQA=7, packed_heads=7) decode forward with swapped grid (`grid.x = batch`,
+    //    `grid.y = q_tiles`, `grid.z = kv_heads`) and `seq_q = 10` crossing the `tile_tokens = 9` boundary
+    //    (exercising the `valid_q_rows = 63 < 64` tail padding zeroing and row clamping on all families).
+    {
+        let (b, sq, skv, hq, hkv, hd) = (2usize, 10usize, 70usize, 14usize, 2usize, 64usize);
+        let q_h = filled(b * sq * hq * hd, 71);
+        let k_h = filled(b * skv * hkv * hd, 73);
+        let v_h = filled(b * skv * hkv * hd, 79);
+        let lens_h = [55i32, 70i32];
+        let call = Call { layout: AttentionLayout::Bshd, batch: b, heads: hq, kv_heads: hkv, queries: sq, keys: skv, width: hd, value_width: hd };
+        let surf = AttentionSurface {
+            layout: AttentionLayout::Bshd,
+            heads: hq as u32,
+            cache: Some(KeyCache { pages: None, sources: false, partials: false, codes: None }),
+            ..AttentionSurface::default()
+        };
+        let dec_spec = AttentionCodegenSpec {
+            symbol: "rime_p16_gqa7_decode".into(),
+            target_sm,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16,
+            block_q: 64,
+            block_kv: 64,
+            head_dim: hd as u32,
+            value_dim: hd as u32,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Full,
+            softcap: false,
+            gqa_ratio: 7,
+            swizzle: if matches!(target_sm, TargetSm::Sm80 | TargetSm::Sm86 | TargetSm::Sm89) { SwizzleMode::None } else { SwizzleMode::B128 },
+            surface: surf,
+            kv_splits: 1,
+            packed_heads: 7,
+        };
+        let emitted = emit_attention_ptx(&dec_spec).unwrap();
+        let q_buf = upload(&gpu, &mut stream, &sizes(&[b, sq, hq, hd]), &q_h);
+        let k_buf = upload(&gpu, &mut stream, &sizes(&[b, skv, hkv, hd]), &k_h);
+        let v_buf = upload(&gpu, &mut stream, &sizes(&[b, skv, hkv, hd]), &v_h);
+        let lens_buf = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b]), &lens_h).unwrap();
+        let out_buf = gpu.zeros(&mut stream, BufferDType::Bf16, &sizes(&[b, sq, hq, hd])).unwrap();
+        let lse_buf = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[b, hq, sq])).unwrap();
+        let launch = load(&gpu, &emitted).launch(&[&q_buf, &k_buf, &v_buf, &lens_buf], &[&out_buf, &lse_buf], &[scale_s]).unwrap();
+        // Verify P1-5 swapped grid (`grid.x = batch = 2`, `grid.y = ceil(10 / 9) = 2`, `grid.z = hkv = 2`).
+        assert_eq!(launch.grid, [b as u32, 2, hkv as u32]);
+        stream.run(launch).unwrap();
+        let reference = Reference {
+            call,
+            sees: &|bi, _, ki| (ki as i32) < lens_h[bi],
+            initial: &|_, _, _| None,
+            values: &wide(&v_h),
+            value_heads_width: hd,
+            bias: &|_, _, _, _| 0.0,
+            fill: None,
+            cap: None,
+            drop: &|_, _, _, _| 1.0,
+            scales: &|_, _, _, _| 1.0,
+            rounds: None,
+        };
+        let (_, want_out_bhsd, want_lse) = reference.forward(&wide(&q_h), &wide(&k_h));
+        let mut want_out = vec![0.0f64; b * sq * hq * hd];
+        for bi in 0..b {
+            for hi in 0..hq {
+                for qi in 0..sq {
+                    for ci in 0..hd {
+                        want_out[call.at((bi, hi, hq), (qi, sq), (ci, hd))] =
+                            want_out_bhsd[((bi * hq + hi) * sq + qi) * hd + ci];
+                    }
+                }
+            }
+        }
+        assert_near("P1-6 GQA=7 decode out", &values(&mut stream, &out_buf), &want_out, 0.025);
+        assert_near("P1-6 GQA=7 decode lse", &values(&mut stream, &lse_buf), &want_lse, 2e-3);
+    }
+
+    // 6. P1-8: Single-pass (`deterministic = false`, `zeroed_ret_indices = [0]`) `BackwardDkvDq` with
+    //    `query_rope = true, key_rope = true` across: (a) split-half `rotary_dim = 8` (`half == 4` quad-shuffle),
+    //    (b) interleaved `rotary_dim = 32`, and (c) Qwen3.5-4B `D=256, split_grads=true, spans/ids, rotary_dim=64`.
+    {
+        let rotate_back_ref = |call: Call, rope: Rope, grads: &[f64], cos: &[f32], sin: &[f32], heads: usize, seq: usize| -> Vec<f64> {
+            let mut out = grads.to_vec();
+            let d = call.width;
+            let half = rope.rotary_dim as usize / 2;
+            let first = if rope.trailing { d - rope.rotary_dim as usize } else { 0 };
+            for row in 0..call.batch {
+                let trow = if rope.rows { row } else { 0 };
+                for head in 0..heads {
+                    for token in 0..seq {
+                        for p in 0..half {
+                            let (a, c) = if rope.interleaved {
+                                (first + 2 * p, first + 2 * p + 1)
+                            } else {
+                                (first + p, first + half + p)
+                            };
+                            let at = |col: usize| call.at((row, head, heads), (token, seq), (col, d));
+                            let (cs, sn) = (f64::from(cos[(trow * seq + token) * half + p]), f64::from(sin[(trow * seq + token) * half + p]));
+                            let (ga, gc) = (grads[at(a)], grads[at(c)]);
+                            out[at(a)] = cs * ga + sn * gc;
+                            out[at(c)] = cs * gc - sn * ga;
+                        }
+                    }
+                }
+            }
+            out
+        };
+        for (tag, hd, split_grads, with_spans, rope) in [
+            ("half4", 64usize, false, false, Rope { rotary_dim: 8, interleaved: false, trailing: false, rows: false }),
+            ("interleaved32", 64usize, false, false, Rope { rotary_dim: 32, interleaved: true, trailing: true, rows: true }),
+            ("d256_qwen35", 256usize, true, true, Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: true }),
+        ] {
+            let (b, sq, skv, hq, hkv) = (2usize, 64usize, 64usize, 4usize, 2usize);
+            let call = Call { layout: AttentionLayout::Bshd, batch: b, heads: hq, kv_heads: hkv, queries: sq, keys: skv, width: hd, value_width: hd };
+            let q_h = filled(b * sq * hq * hd, 83);
+            let k_h = filled(b * skv * hkv * hd, 89);
+            let v_h = filled(b * skv * hkv * hd, 97);
+            let do_h = filled(b * sq * hq * hd, 101);
+            let half = rope.rotary_dim as usize / 2;
+            let trows = if rope.rows { b } else { 1 };
+            let mut cos_h = vec![0.0f32; trows * sq * half];
+            let mut sin_h = vec![0.0f32; trows * sq * half];
+            for i in 0..cos_h.len() {
+                let ang = (i as f64) * 0.13 - 1.7;
+                cos_h[i] = ang.cos() as f32;
+                sin_h[i] = ang.sin() as f32;
+            }
+            let starts_h = vec![0i32; b * sq];
+            let ends_h = vec![skv as i32; b * sq];
+            let mut qids_h = vec![0i32; b * sq];
+            let mut kids_h = vec![0i32; b * skv];
+            for bi in 0..b {
+                for t in 0..sq {
+                    qids_h[bi * sq + t] = if t < 32 { 0 } else { 1 };
+                    kids_h[bi * skv + t] = if t < 32 { 0 } else { 1 };
+                }
+            }
+            let sc_log2e = (scale_of(hd) * std::f64::consts::LOG2_E) as f32;
+            let reference = Reference {
+                call,
+                sees: &|bi, qi, ki| !with_spans || qids_h[bi * sq + qi] == kids_h[bi * skv + ki],
+                initial: &|_, _, _| None,
+                values: &wide(&v_h),
+                value_heads_width: hd,
+                bias: &|_, _, _, _| 0.0,
+                fill: None,
+                cap: None,
+                drop: &|_, _, _, _| 1.0,
+                scales: &|_, _, _, _| 1.0,
+                rounds: None,
+            };
+            let q_w = wide(&q_h);
+            let k_w = wide(&k_h);
+            let (probs, want_out, want_lse) = reference.forward(&q_w, &k_w);
+            let do_w: Vec<f64> = if split_grads {
+                do_h.iter().map(|&x| f64::from(x)).collect()
+            } else {
+                wide(&do_h)
+            };
+            let (along, [want_dq_raw, want_dk_raw, want_dv], _) =
+                reference.backward([&q_w, &k_w], (&probs, &want_out), &do_w);
+            let want_dq = rotate_back_ref(call, rope, &want_dq_raw, &cos_h, &sin_h, hq, sq);
+            let want_dk = rotate_back_ref(call, rope, &want_dk_raw, &cos_h, &sin_h, hkv, skv);
+            let d_row_h: Vec<f32> = along.iter().map(|&x| x as f32).collect();
+            let surf = AttentionSurface {
+                layout: AttentionLayout::Bshd,
+                heads: hq as u32,
+                spans: with_spans.then_some(KeySpans { runs: 1, ids: true, bits: false }),
+                rope_pullback: Some(RopePullback { rope, query: true, key: true }),
+                deterministic: false,
+                split_grads,
+                ..AttentionSurface::default()
+            };
+            let block_q = if hd == 256 && matches!(target_sm, TargetSm::Sm80 | TargetSm::Sm86 | TargetSm::Sm89) {
+                32
+            } else {
+                64
+            };
+            let bwd_spec = AttentionCodegenSpec {
+                symbol: format!("rime_p18_{tag}"),
+                target_sm,
+                direction: AttentionDirection::BackwardDkvDq,
+                dtype: MmaDType::Bf16,
+                block_q,
+                block_kv: 64,
+                head_dim: hd as u32,
+                value_dim: hd as u32,
+                stages: 1,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask: AttentionMask::Full,
+                softcap: false,
+                gqa_ratio: (hq / hkv) as u32,
+                swizzle: if matches!(target_sm, TargetSm::Sm80 | TargetSm::Sm86 | TargetSm::Sm89) { SwizzleMode::None } else { SwizzleMode::B128 },
+                surface: surf,
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let emitted = emit_attention_ptx(&bwd_spec).unwrap_or_else(|e| panic!("P1-8 {tag}: {e}"));
+            assert_eq!(emitted.formal_abi.zeroed_ret_indices, vec![0], "P1-8 {tag} must request zeroed dQ ret");
+            let q_buf = upload(&gpu, &mut stream, &sizes(&[b, sq, hq, hd]), &q_h);
+            let k_buf = upload(&gpu, &mut stream, &sizes(&[b, skv, hkv, hd]), &k_h);
+            let v_buf = upload(&gpu, &mut stream, &sizes(&[b, skv, hkv, hd]), &v_h);
+            let do_buf = if split_grads {
+                f32s(&mut stream, &[b, sq, hq, hd], &do_h)
+            } else {
+                upload(&gpu, &mut stream, &sizes(&[b, sq, hq, hd]), &do_h)
+            };
+            let lse_buf = f32s(&mut stream, &[b, hq, sq], &want_lse.iter().map(|&x| x as f32).collect::<Vec<_>>());
+            let tail_buf = f32s(&mut stream, &[b, hq, sq], &tail_of(&want_lse));
+            let drow_buf = f32s(&mut stream, &[b, hq, sq], &d_row_h);
+            let starts_buf = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, sq]), &starts_h).unwrap();
+            let ends_buf = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, sq]), &ends_h).unwrap();
+            let qids_buf = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, sq]), &qids_h).unwrap();
+            let kids_buf = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, skv]), &kids_h).unwrap();
+            let cos_buf = f32s(&mut stream, &[trows, sq, half], &cos_h);
+            let sin_buf = f32s(&mut stream, &[trows, sq, half], &sin_h);
+            // Seed `dq` with NaN so the runtime's `zeroed_ret_indices = [0]` zeroing is proven end-to-end!
+            let dq_buf = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[b, sq, hq, hd]), &vec![f32::NAN; b * sq * hq * hd]).unwrap();
+            let dk_buf = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[b, skv, hkv, hd])).unwrap();
+            let dv_buf = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[b, skv, hkv, hd])).unwrap();
+            let mut args: Vec<&Tensor> = vec![&q_buf, &k_buf, &v_buf, &do_buf, &lse_buf, &tail_buf, &drow_buf];
+            if with_spans {
+                args.extend([&starts_buf, &ends_buf, &qids_buf, &kids_buf]);
+            }
+            args.extend([&cos_buf, &sin_buf, &cos_buf, &sin_buf]);
+            stream.run(load(&gpu, &emitted).launch(&args, &[&dq_buf, &dk_buf, &dv_buf], &[sc_log2e]).unwrap()).unwrap();
+            assert_near(&format!("P1-8 {tag} dQ"), &values(&mut stream, &dq_buf), &want_dq, 0.05);
+            assert_near(&format!("P1-8 {tag} dK"), &values(&mut stream, &dk_buf), &want_dk, 0.05);
+            assert_near(&format!("P1-8 {tag} dV"), &values(&mut stream, &dv_buf), &want_dv, 0.05);
+        }
+    }
 }

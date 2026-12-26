@@ -798,6 +798,9 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
     if spec.surface.accurate && spec.softcap {
         preds.push("%p_tmp".into());
     }
+    if spec.valid_q_rows() < spec.block_q {
+        preds.push("%p_q_pad".into());
+    }
     let named = |ty: PtxType, names: &[String]| {
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         PtxRegDecl::named(ty, &names)
@@ -867,9 +870,10 @@ pub(super) fn emit_forward_heads(body: &mut Vec<String>, spec: &AttentionCodegen
             body.push(format!("div.u32 %r_split, %r_zrest, {parts};"));
         }
     };
+    let (b_axis, q_axis) = if spec.swaps_decode_grid() { ("%ctaid.x", "%ctaid.y") } else { ("%ctaid.y", "%ctaid.x") };
     match spec.surface.layout {
         AttentionLayout::Bhsd => {
-            body.push("mov.u32 %r_bid_bh, %ctaid.y;".into());
+            body.push(format!("mov.u32 %r_bid_bh, {b_axis};"));
             if parts > 1 {
                 body.push("mov.u32 %r_zrest, %ctaid.z;".into());
                 split_and_part(body);
@@ -883,7 +887,7 @@ pub(super) fn emit_forward_heads(body: &mut Vec<String>, spec: &AttentionCodegen
             }
         }
         AttentionLayout::Bshd => {
-            body.push("mov.u32 %r_batch, %ctaid.y;".into());
+            body.push(format!("mov.u32 %r_batch, {b_axis};"));
             // The heads the grid's third axis counts (query heads, or key heads where they pack), then the split.
             let (axis, of) = if packed { ("%r_kv_head", heads / spec.gqa_ratio) } else { ("%r_q_head", heads) };
             body.push(format!("mov.u32 {axis}, %ctaid.z;"));
@@ -895,10 +899,10 @@ pub(super) fn emit_forward_heads(body: &mut Vec<String>, spec: &AttentionCodegen
                 }
             }
             if packed {
-                // `%ctaid.x` is the tile of queries times the groups of a key head's query heads, plus the group.
+                // `q_axis` is the tile of queries times the groups of a key head's query heads, plus the group.
                 let groups = spec.gqa_ratio / spec.packed_heads;
                 body.extend([
-                    "mov.u32 %r_q_row_base, %ctaid.x;".into(),
+                    format!("mov.u32 %r_q_row_base, {q_axis};"),
                     format!("rem.u32 %r_q_head, %r_q_row_base, {groups};"),
                     format!("div.u32 %r_q_row_base, %r_q_row_base, {groups};"),
                     format!("mul.lo.u32 %r_q_row_base, %r_q_row_base, {};", spec.tile_tokens()),
@@ -958,6 +962,14 @@ pub(super) fn emit_query_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec
             format!("add.u32 {}, %r_bid_bh, {};", row.bh, row.head),
             format!("add.u32 {}, %r_q_head, {};", row.head, row.head),
         ]);
+        // Partial head packs (`valid_q_rows < block_q`, e.g. GQA=7 in 64 rows -> 63 valid rows) mark trailing
+        // padding rows out of bounds (`tok = seq_q`) so output, LSE, prologue, bias, and span code ignore them.
+        if spec.valid_q_rows() < spec.block_q {
+            body.extend([
+                format!("setp.ge.u32 %p_q_pad, {local}, {};", spec.valid_q_rows()),
+                format!("@%p_q_pad mov.u32 {}, %r_seq_q;", row.tok),
+            ]);
+        }
     } else {
         body.push(format!("add.u32 {}, %r_q_row_base, {local};", row.tok));
     }

@@ -45,16 +45,114 @@ use crate::codegen::tma::{
 
 const LN2_F32_HEX: &str = "0f3F317218";
 
-/// Whether a backward call takes two passes: the queries' gradient by the pass that holds each tile of queries
-/// (`AttentionDirection::BackwardDq`), which writes every element of `dQ` once, from the CTA of its rows, and the keys' and
-/// values' gradients by a walk of the queries that adds into no `dQ`. A deterministic call takes them, whose adds into
-/// one place of `dQ` meet in no order, and one that turns `dQ` back by its rotations, which takes `dQ` whole; a delta call
-/// makes `D` alone.
-pub fn two_passes(surface: &AttentionSurface) -> bool {
+/// Whether the composite's caller ABI omits `dQ_zeros`: deterministic calls and calls with query-side rotary
+/// pullback pass no `dQ_zeros` operand (`stage4_families::operand_layout`).
+pub fn caller_two_passes(surface: &AttentionSurface) -> bool {
     !surface.delta
-        && (surface.deterministic
-            || surface.separate_dq
-            || surface.rope_pullback.is_some_and(|back| back.query))
+        && (surface.deterministic || surface.rope_pullback.is_some_and(|back| back.query))
+}
+
+/// Whether a backward call takes two passes (`BackwardDq` + `BackwardDkvDq`): deterministic calls (whose unordered
+/// adds into `dQ` are disallowed) and cost-selected stationary-`dQ` schedules (`separate_dq`). Non-deterministic
+/// calls with `query_rope` rotate each `dQ_j` tile before reduction (`R^T (sum dQ_j) = sum R^T dQ_j`) and zero `dQ`
+/// via `zeroed_ret_indices`, avoiding repeating `S` and `dP` across two launches (P1-8).
+pub fn two_passes(surface: &AttentionSurface) -> bool {
+    !surface.delta && (surface.deterministic || surface.separate_dq)
+}
+
+/// Whether Hopper wide-head (`col_split`, `D > 128`) backward splits into two walks (`dV` then `dK+dQ`)
+/// sharing one accumulator bank to stay spill-free within the 240-register consumer budget.
+/// `halves_regs` (`split_grads` FP32->BF16 conversion) and `2 * s_regs` (`S` + `dP`) have disjoint live ranges,
+/// so peak live registers use `(2 * s_regs).max(halves_regs)` rather than summing both (P1-8).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hopper_bwd_two_walk_wide(
+    dtype: MmaDType,
+    keys_walk: bool,
+    makes_keys: bool,
+    delta: bool,
+    block_q: u32,
+    block_kv: u32,
+    head_cols: u32,
+    value_cols: u32,
+    has_spans: bool,
+    has_dropout: bool,
+    bias_grads: bool,
+    softcap: bool,
+    split_grads: bool,
+) -> bool {
+    let wide = wide_heads(dtype, head_cols, value_cols);
+    if !wide || keys_walk || !makes_keys || delta {
+        return false;
+    }
+    let consumer_wgs = hopper_bwd_consumers(false, true, block_kv);
+    let consumer_threads = 128 * consumer_wgs;
+    let cons_inc_regs = if consumer_wgs == 2 {
+        240
+    } else {
+        hopper_setmaxnreg_budgets(1 + consumer_wgs, 1).1
+    };
+    let s_regs = (block_kv / 2) / 2;
+    let d_regs = (head_cols / 2) / 2;
+    let dv_regs = (value_cols / 2) / 2;
+    let halves_regs = if split_grads {
+        8 * (block_q * value_cols / 8).div_ceil(consumer_threads)
+    } else {
+        0
+    };
+    let surface_regs = u32::from(has_spans) * 16
+        + u32::from(has_dropout) * 24
+        + u32::from(bias_grads) * 24
+        + u32::from(softcap) * 4;
+    d_regs + dv_regs + (2 * s_regs).max(halves_regs) + surface_regs + 32 > cons_inc_regs
+}
+
+/// Whether single-pass `BackwardDkvDq` supports in-tile inverse RoPE on `dQ` for `spec` on `family`.
+/// Blackwell (TMEM) and Hopper TMA-reduce (`reduces_dq`) support every rotary layout; non-TMA-reduce
+/// Table-139 paths require the rotary slice to fit inside one register chunk (`rope_fits_in_regs`),
+/// letting CM02 (`R10`) fall back to two-pass `separate_dq` only for cross-part half-split cases.
+pub(super) fn single_pass_query_rope_supported(spec: &AttentionCodegenSpec, family: NvidiaIsaFamily) -> bool {
+    let Some(rope) = spec.surface.rope_pullback.filter(|back| back.query).map(|back| back.rope) else {
+        return true;
+    };
+    match family {
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => true,
+        NvidiaIsaFamily::HopperWgmmaTma => {
+            if reduces_dq(spec) {
+                return true;
+            }
+            let (head_cols, value_cols) = (spec.head_cols(), spec.value_cols());
+            let wide = wide_heads(spec.dtype, head_cols, value_cols);
+            let consumer_wgs = hopper_bwd_consumers(false, wide, spec.block_kv);
+            let kv_split = !wide && spec.block_kv == 128;
+            let wg_kv = if kv_split { 64 } else { spec.block_kv };
+            let wg_grid = if kv_split { WarpGrid { rows: 4, cols: 1 } } else { WarpGrid::of(spec.block_q, 128 * consumer_wgs) };
+            let d_swizzle = effective_local_swizzle(spec.dtype, head_cols, spec.swizzle);
+            let d_atom = tma_atom_bytes(spec.dtype, d_swizzle, head_cols) / spec.dtype.checked_tile_bytes(1).unwrap_or(2);
+            let s_parts = wg_grid.parts(wg_kv, 8);
+            let d_parts = wg_grid.parts(head_cols, d_atom);
+            let dq_cap = (4 * (s_parts[0].1 / 2)).max(16);
+            let mut chunks: Vec<(u32, u32)> = Vec::new();
+            for &(first, len) in &d_parts {
+                let mut off = 0u32;
+                while off < len {
+                    let c = dq_cap.min(len - off);
+                    chunks.push((first + off, c));
+                    off += c;
+                }
+            }
+            rope_fits_in_regs(spec, rope, &chunks)
+        }
+        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => {
+            let threads = if wide_heads(spec.dtype, spec.head_cols(), spec.value_cols()) {
+                256
+            } else {
+                spec.block_q / 16 * 32
+            };
+            let grid = WarpGrid::of(spec.block_q, threads);
+            let d_parts = grid.parts(spec.head_cols(), 8);
+            rope_fits_in_regs(spec, rope, &d_parts)
+        }
+    }
 }
 
 /// Whether a walk of the queries adds each tile's part into `dQ` (`ptr_dq`): a backward's of one pass (`two_passes`),
@@ -368,6 +466,7 @@ pub(super) fn turn_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
         PtxRegDecl::named(PtxType::U32, &[
             "%r_tk_x", "%r_tk_y", "%r_tk_z", "%r_tk_s", "%r_tk_next", "%r_tk_first", "%r_tk_last", "%r_tq", "%r_rank", "%r_turns",
             "%r_rt_tok", "%r_rt_b", "%r_rt_t", "%r_rt_p", "%r_rt_a", "%r_rt_bc",
+            "%r_rt_r", "%r_rt_j", "%r_rt_swz", "%r_rt_addr_a", "%r_rt_addr_b",
         ]),
         PtxRegDecl::named(PtxType::U64, &["%rd_tk", "%rd_ticket", "%rd_turn", "%rd_rt_row", "%rd_rt_cs", "%rd_rt_cos", "%rd_rt_ptr", "%rd_rt_a", "%rd_rt_b"]),
         PtxRegDecl::named(PtxType::F32, &["%f_rt_x", "%f_rt_y"]),
@@ -1405,6 +1504,225 @@ fn emit_load_8_elems_swizzled_at(
     }
 }
 
+/// Emits Blackwell TMEM gradient drain (`tcgen05.ld` + optional FP16 `dS` rescale + optional in-register
+/// inverse RoPE pullback + vectorized `st.global.v4.f32` or `red.global.add.v4.f32`), returning the body
+/// index immediately after the final `tcgen05.wait::ld.sync.aligned` so callers can insert `tcgen05.dealloc`
+/// (for `dK`/`dV`) or `emit_tmem_barrier` (for `dQ`) before the final global transaction.
+#[allow(clippy::too_many_arguments)]
+fn emit_blackwell_tmem_grad_out(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    side: Side,
+    (tmem_row, ptr, base): (&str, &str, &str),
+    (tok_reg, seq_reg): (&str, &str),
+    (bh_reg, head_reg): (&str, &str),
+    width: u32,
+    what: &str,
+    s_bank_len: u32,
+    acc_pred: Option<&str>,
+    in_pred: &str,
+    store_op: &str,
+    scale_f16_ds: bool,
+    rope: Option<surface::Rope>,
+) -> usize {
+    let mut drained = body.len();
+    surface::emit_row_address(
+        body,
+        spec,
+        side,
+        ptr,
+        base,
+        (tok_reg, seq_reg),
+        (bh_reg, head_reg),
+        4 * width,
+    );
+    let total_w = width.div_ceil(8).max(1) * 8;
+    if let Some(rope) = rope {
+        emit_rope_row_ptrs(body, spec, rope, side, (tok_reg, bh_reg));
+    }
+    let emit_plain_range = |body: &mut Vec<String>, from: u32, to: u32, chunk: &mut u32, drained: &mut usize| {
+        let mut col_base = from;
+        while col_base < to {
+            let rem = to - col_base;
+            let step = if rem >= 32 && s_bank_len >= 32 {
+                32
+            } else if rem >= 16 && s_bank_len >= 16 {
+                16
+            } else if rem >= 8 {
+                8
+            } else {
+                4
+            };
+            if let Some(acc) = acc_pred {
+                body.extend((0..step).map(|c| format!("mov.f32 %f_s{c}, 0f00000000;")));
+                body.push(format!("@!{acc} bra L_STORE_{what}_{chunk};"));
+            }
+            emit_tmem_ld_batch(body, tmem_row, col_base, step, "%f_s");
+            if acc_pred.is_some() {
+                body.push(format!("L_STORE_{what}_{chunk}:"));
+            }
+            *drained = body.len();
+            if scale_f16_ds {
+                emit_f16_ds_scale_bank(body, "%f_s", step, "%f_ds_scale", &format!("BW_{what}_{chunk}"));
+            }
+            if let Some(rope) = rope.filter(|r| r.interleaved) {
+                let first = if rope.trailing { width - rope.rotary_dim } else { 0 };
+                let last = first + rope.rotary_dim;
+                if col_base < last && col_base + step > first {
+                    body.push(format!("@!{in_pred} bra L_STORE_END_{what}_{chunk};"));
+                    for c in (0..step).step_by(8) {
+                        let col = col_base + c;
+                        if col >= first && col < last {
+                            let p_off = 2 * (col - first);
+                            body.extend([
+                                format!("ld.global.v4.f32 {{%f_rt_c0, %f_rt_c1, %f_rt_c2, %f_rt_c3}}, [%rd_rt_cos + {p_off}];"),
+                                format!("ld.global.v4.f32 {{%f_rt_s0, %f_rt_s1, %f_rt_s2, %f_rt_s3}}, [%rd_rt_cs + {p_off}];"),
+                            ]);
+                            for k in 0..4u32 {
+                                emit_rope_inv_pair(
+                                    body,
+                                    (&format!("%f_s{}", c + 2 * k), &format!("%f_s{}", c + 2 * k + 1)),
+                                    (&format!("%f_rt_c{k}"), &format!("%f_rt_s{k}")),
+                                );
+                            }
+                        }
+                    }
+                    for c in (0..step).step_by(4) {
+                        if col_base + c >= to.min(width) {
+                            break;
+                        }
+                        body.push(format!(
+                            "{store_op} [{ptr} + {}], {};",
+                            (col_base + c) * 4,
+                            lanes_of_four("%f_s", c)
+                        ));
+                    }
+                    body.push(format!("L_STORE_END_{what}_{chunk}:"));
+                    col_base += step;
+                    *chunk += 1;
+                    continue;
+                }
+            }
+            for c in (0..step).step_by(4) {
+                if col_base + c >= to.min(width) {
+                    break;
+                }
+                body.push(format!(
+                    "@{in_pred} {store_op} [{ptr} + {}], {};",
+                    (col_base + c) * 4,
+                    lanes_of_four("%f_s", c)
+                ));
+            }
+            col_base += step;
+            *chunk += 1;
+        }
+    };
+    let mut chunk = 0u32;
+    match rope {
+        Some(rope) if !rope.interleaved => {
+            let first = if rope.trailing { width - rope.rotary_dim } else { 0 };
+            let last = first + rope.rotary_dim;
+            let half = rope.rotary_dim / 2;
+            emit_plain_range(body, 0, first, &mut chunk, &mut drained);
+            if half == 4 {
+                if let Some(acc) = acc_pred {
+                    body.extend((0..8).map(|c| format!("mov.f32 %f_s{c}, 0f00000000;")));
+                    body.push(format!("@!{acc} bra L_STORE_{what}_{chunk};"));
+                }
+                emit_tmem_ld_batch(body, tmem_row, first, 8, "%f_s");
+                if acc_pred.is_some() {
+                    body.push(format!("L_STORE_{what}_{chunk}:"));
+                }
+                drained = body.len();
+                if scale_f16_ds {
+                    emit_f16_ds_scale_bank(body, "%f_s", 8, "%f_ds_scale", &format!("BW_{what}_{chunk}"));
+                }
+                body.extend([
+                    format!("@!{in_pred} bra L_STORE_END_{what}_{chunk};"),
+                    "ld.global.v4.f32 {%f_rt_c0, %f_rt_c1, %f_rt_c2, %f_rt_c3}, [%rd_rt_cos];".into(),
+                    "ld.global.v4.f32 {%f_rt_s0, %f_rt_s1, %f_rt_s2, %f_rt_s3}, [%rd_rt_cs];".into(),
+                ]);
+                for k in 0..4u32 {
+                    emit_rope_inv_pair(
+                        body,
+                        (&format!("%f_s{k}"), &format!("%f_s{}", 4 + k)),
+                        (&format!("%f_rt_c{k}"), &format!("%f_rt_s{k}")),
+                    );
+                }
+                for c in [0u32, 4] {
+                    body.push(format!(
+                        "{store_op} [{ptr} + {}], {};",
+                        (first + c) * 4,
+                        lanes_of_four("%f_s", c)
+                    ));
+                }
+                body.push(format!("L_STORE_END_{what}_{chunk}:"));
+                chunk += 1;
+            } else {
+                let mut off = 0u32;
+                while off < half {
+                    let w = if half - off >= 8 && (first + half + off).is_multiple_of(8) && s_bank_len >= 16 {
+                        8
+                    } else {
+                        4
+                    };
+                    if let Some(acc) = acc_pred {
+                        body.extend((0..2 * w).map(|c| format!("mov.f32 %f_s{c}, 0f00000000;")));
+                        body.push(format!("@!{acc} bra L_STORE_{what}_{chunk};"));
+                    }
+                    let regs_a = (0..w).map(|i| format!("%f_s{i}")).collect::<Vec<_>>().join(", ");
+                    let regs_b = (w..2 * w).map(|i| format!("%f_s{i}")).collect::<Vec<_>>().join(", ");
+                    body.extend([
+                        format!("add.u32 %r_tmem_col, {tmem_row}, {};", first + off),
+                        format!("tcgen05.ld.sync.aligned.32x32b.x{w}.b32 {{{regs_a}}}, [%r_tmem_col];"),
+                        format!("add.u32 %r_tmem_col, {tmem_row}, {};", first + half + off),
+                        format!("tcgen05.ld.sync.aligned.32x32b.x{w}.b32 {{{regs_b}}}, [%r_tmem_col];"),
+                        "tcgen05.wait::ld.sync.aligned;".into(),
+                    ]);
+                    if acc_pred.is_some() {
+                        body.push(format!("L_STORE_{what}_{chunk}:"));
+                    }
+                    drained = body.len();
+                    if scale_f16_ds {
+                        emit_f16_ds_scale_bank(body, "%f_s", 2 * w, "%f_ds_scale", &format!("BW_{what}_{chunk}"));
+                    }
+                    body.push(format!("@!{in_pred} bra L_STORE_END_{what}_{chunk};"));
+                    for c in (0..w).step_by(4) {
+                        let p_off = 4 * (off + c);
+                        body.extend([
+                            format!("ld.global.v4.f32 {{%f_rt_c0, %f_rt_c1, %f_rt_c2, %f_rt_c3}}, [%rd_rt_cos + {p_off}];"),
+                            format!("ld.global.v4.f32 {{%f_rt_s0, %f_rt_s1, %f_rt_s2, %f_rt_s3}}, [%rd_rt_cs + {p_off}];"),
+                        ]);
+                        for k in 0..4u32 {
+                            emit_rope_inv_pair(
+                                body,
+                                (&format!("%f_s{}", c + k), &format!("%f_s{}", w + c + k)),
+                                (&format!("%f_rt_c{k}"), &format!("%f_rt_s{k}")),
+                            );
+                        }
+                        body.push(format!(
+                            "{store_op} [{ptr} + {}], {};",
+                            (first + off + c) * 4,
+                            lanes_of_four("%f_s", c)
+                        ));
+                        body.push(format!(
+                            "{store_op} [{ptr} + {}], {};",
+                            (first + half + off + c) * 4,
+                            lanes_of_four("%f_s", w + c)
+                        ));
+                    }
+                    body.push(format!("L_STORE_END_{what}_{chunk}:"));
+                    off += w;
+                    chunk += 1;
+                }
+            }
+            emit_plain_range(body, last, total_w, &mut chunk, &mut drained);
+        }
+        _ => emit_plain_range(body, 0, total_w, &mut chunk, &mut drained),
+    }
+    drained
+}
+
 /// Issues back-to-back `tcgen05.ld.sync.aligned.32x32b.x{16,8,4}.b32` loads of `count` FP32 columns
 /// (multiple of 4) into `{bank}0..{bank}{count - 1}` followed by a single `tcgen05.wait::ld.sync.aligned`.
 fn emit_tmem_ld_batch(body: &mut Vec<String>, tmem_row: &str, col_base: u32, count: u32, bank: &str) {
@@ -1586,7 +1904,6 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
 
     let kv_tx_bytes = raw_k_tile + raw_v_tile;
     let s_col_chunks = (spec.block_kv / 8).max(1);
-    let d_col_chunks = (spec.head_dim / 8).max(1);
     // Tensor memory: `dK` (`head_cols` columns), `dV` (`value_cols`), then the scores, `dP` and `dQ` in turn; where each
     // tile of keys takes two CTAs, either's gradient at the start and the scratch past the wider; for the queries'
     // gradient alone, the scratch only; for a delta call, the scores that its probabilities overwrite, exact, then `dP`
@@ -2547,46 +2864,26 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             }
             emit_mbarrier_wait_phase(&mut body, dq_bar_off, "%r_iter_phase", false, "DQ");
             body.push("tcgen05.fence::after_thread_sync;".into());
-            surface::emit_row_address(
+            let query_rope = spec.surface.rope_pullback.filter(|back| back.query).map(|back| back.rope);
+            let dq_drained = emit_blackwell_tmem_grad_out(
                 &mut body,
                 spec,
                 Side::Query,
-                "%rd_ptr",
-                "%rd_dq_base",
+                ("%r_tmem_scr_row", "%rd_ptr", "%rd_dq_base"),
                 ("%r_q_tok", "%r_seq_q"),
                 ("%r_bid_bh", "%r_q_head"),
-                4 * spec.head_dim,
+                spec.head_dim,
+                "DQ",
+                s_bank_len,
+                None,
+                "%p_load_q",
+                "red.global.add.v4.f32",
+                f16_ds,
+                query_rope,
             );
-            let total_d = d_col_chunks * 8;
-            let mut col_base = 0u32;
-            while col_base < total_d {
-                let step = if total_d - col_base >= 32 && s_bank_len >= 32 {
-                    32
-                } else if total_d - col_base >= 16 && s_bank_len >= 16 {
-                    16
-                } else {
-                    8
-                };
-                emit_tmem_ld_batch(&mut body, "%r_tmem_scr_row", col_base, step, "%f_s");
-                if col_base + step == total_d {
-                    // The scratch columns are read, so the next tile's scores may start.
-                    emit_tmem_barrier(&mut body, 1);
-                }
-                if f16_ds {
-                    emit_f16_ds_scale_bank(&mut body, "%f_s", step, "%f_ds_scale", &format!("BW_DQ_{col_base}"));
-                }
-                for c in (0..step).step_by(4) {
-                    if col_base + c >= spec.head_dim {
-                        break;
-                    }
-                    let byte_off = (col_base + c) * 4;
-                    body.push(format!(
-                        "@%p_load_q red.global.add.v4.f32 [%rd_ptr + {byte_off}], {};",
-                        lanes_of_four("%f_s", c)
-                    ));
-                }
-                col_base += step;
-            }
+            let mut tmem_bar = Vec::new();
+            emit_tmem_barrier(&mut tmem_bar, 1);
+            body.splice(dq_drained..dq_drained, tmem_bar);
         }
         // The tile's columns, in the order of the warps, through the header's words past the spans' reach.
         debug_assert!(slots_off + 8 * (threads_per_block / 32) <= BLACKWELL_COLUMNS_OFF && BLACKWELL_COLUMNS_OFF + 4 * spec.block_kv <= k_off);
@@ -2647,192 +2944,22 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         // Stores one gradient of the keys; where its last read of tensor memory ends.
         // For `dK` with key RoPE pullback, rotates pairs in registers before the single global store (zero HBM reload).
         let store = |body: &mut Vec<String>, (tmem_row, ptr, base, width, what): (&str, &str, &str, u32, &str)| {
-            let mut drained = body.len();
-            surface::emit_row_address(
+            emit_blackwell_tmem_grad_out(
                 body,
                 spec,
                 Side::Key,
-                ptr,
-                base,
+                (tmem_row, ptr, base),
                 ("%r_kv_tok", "%r_seq_kv"),
                 ("%r_bid_kv", "%r_kv_head"),
-                4 * width,
-            );
-            let total_w = width.div_ceil(8).max(1) * 8;
-            let rope = (what == "DK").then_some(key_rope).flatten();
-            if let Some(rope) = rope {
-                emit_rope_row_ptrs(body, spec, rope, Side::Key, ("%r_kv_tok", "%r_bid_kv"));
-            }
-            let emit_plain_range = |body: &mut Vec<String>, from: u32, to: u32, chunk: &mut u32, drained: &mut usize| {
-                let mut col_base = from;
-                while col_base < to {
-                    let rem = to - col_base;
-                    let step = if rem >= 32 && s_bank_len >= 32 {
-                        32
-                    } else if rem >= 16 && s_bank_len >= 16 {
-                        16
-                    } else if rem >= 8 {
-                        8
-                    } else {
-                        4
-                    };
-                    body.extend((0..step).map(|c| format!("mov.f32 %f_s{c}, 0f00000000;")));
-                    body.push(format!("@!%p_acc_kv bra L_STORE_{what}_{chunk};"));
-                    emit_tmem_ld_batch(body, tmem_row, col_base, step, "%f_s");
-                    body.push(format!("L_STORE_{what}_{chunk}:"));
-                    *drained = body.len();
-                    if f16_ds && what == "DK" {
-                        emit_f16_ds_scale_bank(body, "%f_s", step, "%f_ds_scale", &format!("BW_DK_{chunk}"));
-                    }
-                    if let Some(rope) = rope.filter(|r| r.interleaved) {
-                        let first = if rope.trailing { width - rope.rotary_dim } else { 0 };
-                        let last = first + rope.rotary_dim;
-                        if col_base < last && col_base + step > first {
-                            body.push(format!("@!%p_in_kv bra L_STORE_END_{what}_{chunk};"));
-                            for c in (0..step).step_by(8) {
-                                let col = col_base + c;
-                                if col >= first && col < last {
-                                    let p_off = 2 * (col - first);
-                                    body.extend([
-                                        format!("ld.global.v4.f32 {{%f_rt_c0, %f_rt_c1, %f_rt_c2, %f_rt_c3}}, [%rd_rt_cos + {p_off}];"),
-                                        format!("ld.global.v4.f32 {{%f_rt_s0, %f_rt_s1, %f_rt_s2, %f_rt_s3}}, [%rd_rt_cs + {p_off}];"),
-                                    ]);
-                                    for k in 0..4u32 {
-                                        emit_rope_inv_pair(
-                                            body,
-                                            (&format!("%f_s{}", c + 2 * k), &format!("%f_s{}", c + 2 * k + 1)),
-                                            (&format!("%f_rt_c{k}"), &format!("%f_rt_s{k}")),
-                                        );
-                                    }
-                                }
-                            }
-                            for c in (0..step).step_by(4) {
-                                if col_base + c >= to.min(width) {
-                                    break;
-                                }
-                                body.push(format!(
-                                    "st.global.v4.f32 [{ptr} + {}], {};",
-                                    (col_base + c) * 4,
-                                    lanes_of_four("%f_s", c)
-                                ));
-                            }
-                            body.push(format!("L_STORE_END_{what}_{chunk}:"));
-                            col_base += step;
-                            *chunk += 1;
-                            continue;
-                        }
-                    }
-                    for c in (0..step).step_by(4) {
-                        if col_base + c >= to.min(width) {
-                            break;
-                        }
-                        body.push(format!(
-                            "@%p_in_kv st.global.v4.f32 [{ptr} + {}], {};",
-                            (col_base + c) * 4,
-                            lanes_of_four("%f_s", c)
-                        ));
-                    }
-                    col_base += step;
-                    *chunk += 1;
-                }
-            };
-            let mut chunk = 0u32;
-            match rope {
-                Some(rope) if !rope.interleaved => {
-                    let first = if rope.trailing { width - rope.rotary_dim } else { 0 };
-                    let last = first + rope.rotary_dim;
-                    let half = rope.rotary_dim / 2;
-                    emit_plain_range(body, 0, first, &mut chunk, &mut drained);
-                    if half == 4 {
-                        // Single `.x8` load holds both halves (`%f_s0..3` and `%f_s4..7`).
-                        body.extend((0..8).map(|c| format!("mov.f32 %f_s{c}, 0f00000000;")));
-                        body.push(format!("@!%p_acc_kv bra L_STORE_{what}_{chunk};"));
-                        emit_tmem_ld_batch(body, tmem_row, first, 8, "%f_s");
-                        body.push(format!("L_STORE_{what}_{chunk}:"));
-                        drained = body.len();
-                        if f16_ds {
-                            emit_f16_ds_scale_bank(body, "%f_s", 8, "%f_ds_scale", &format!("BW_DK_{chunk}"));
-                        }
-                        body.extend([
-                            format!("@!%p_in_kv bra L_STORE_END_{what}_{chunk};"),
-                            "ld.global.v4.f32 {%f_rt_c0, %f_rt_c1, %f_rt_c2, %f_rt_c3}, [%rd_rt_cos];".into(),
-                            "ld.global.v4.f32 {%f_rt_s0, %f_rt_s1, %f_rt_s2, %f_rt_s3}, [%rd_rt_cs];".into(),
-                        ]);
-                        for k in 0..4u32 {
-                            emit_rope_inv_pair(
-                                body,
-                                (&format!("%f_s{k}"), &format!("%f_s{}", 4 + k)),
-                                (&format!("%f_rt_c{k}"), &format!("%f_rt_s{k}")),
-                            );
-                        }
-                        for c in [0u32, 4] {
-                            body.push(format!(
-                                "st.global.v4.f32 [{ptr} + {}], {};",
-                                (first + c) * 4,
-                                lanes_of_four("%f_s", c)
-                            ));
-                        }
-                        body.push(format!("L_STORE_END_{what}_{chunk}:"));
-                        chunk += 1;
-                    } else {
-                        let mut off = 0u32;
-                        while off < half {
-                            let w = if half - off >= 8 && (first + half + off).is_multiple_of(8) && s_bank_len >= 16 {
-                                8
-                            } else {
-                                4
-                            };
-                            body.extend((0..2 * w).map(|c| format!("mov.f32 %f_s{c}, 0f00000000;")));
-                            body.push(format!("@!%p_acc_kv bra L_STORE_{what}_{chunk};"));
-                            let regs_a = (0..w).map(|i| format!("%f_s{i}")).collect::<Vec<_>>().join(", ");
-                            let regs_b = (w..2 * w).map(|i| format!("%f_s{i}")).collect::<Vec<_>>().join(", ");
-                            body.extend([
-                                format!("add.u32 %r_tmem_col, {tmem_row}, {};", first + off),
-                                format!("tcgen05.ld.sync.aligned.32x32b.x{w}.b32 {{{regs_a}}}, [%r_tmem_col];"),
-                                format!("add.u32 %r_tmem_col, {tmem_row}, {};", first + half + off),
-                                format!("tcgen05.ld.sync.aligned.32x32b.x{w}.b32 {{{regs_b}}}, [%r_tmem_col];"),
-                                "tcgen05.wait::ld.sync.aligned;".into(),
-                                format!("L_STORE_{what}_{chunk}:"),
-                            ]);
-                            drained = body.len();
-                            if f16_ds {
-                                emit_f16_ds_scale_bank(body, "%f_s", 2 * w, "%f_ds_scale", &format!("BW_DK_{chunk}"));
-                            }
-                            body.push(format!("@!%p_in_kv bra L_STORE_END_{what}_{chunk};"));
-                            for c in (0..w).step_by(4) {
-                                let p_off = 4 * (off + c);
-                                body.extend([
-                                    format!("ld.global.v4.f32 {{%f_rt_c0, %f_rt_c1, %f_rt_c2, %f_rt_c3}}, [%rd_rt_cos + {p_off}];"),
-                                    format!("ld.global.v4.f32 {{%f_rt_s0, %f_rt_s1, %f_rt_s2, %f_rt_s3}}, [%rd_rt_cs + {p_off}];"),
-                                ]);
-                                for k in 0..4u32 {
-                                    emit_rope_inv_pair(
-                                        body,
-                                        (&format!("%f_s{}", c + k), &format!("%f_s{}", w + c + k)),
-                                        (&format!("%f_rt_c{k}"), &format!("%f_rt_s{k}")),
-                                    );
-                                }
-                                body.push(format!(
-                                    "st.global.v4.f32 [{ptr} + {}], {};",
-                                    (first + off + c) * 4,
-                                    lanes_of_four("%f_s", c)
-                                ));
-                                body.push(format!(
-                                    "st.global.v4.f32 [{ptr} + {}], {};",
-                                    (first + half + off + c) * 4,
-                                    lanes_of_four("%f_s", w + c)
-                                ));
-                            }
-                            body.push(format!("L_STORE_END_{what}_{chunk}:"));
-                            off += w;
-                            chunk += 1;
-                        }
-                    }
-                    emit_plain_range(body, last, total_w, &mut chunk, &mut drained);
-                }
-                _ => emit_plain_range(body, 0, total_w, &mut chunk, &mut drained),
-            }
-            drained
+                width,
+                what,
+                s_bank_len,
+                Some("%p_acc_kv"),
+                "%p_in_kv",
+                "st.global.v4.f32",
+                f16_ds && what == "DK",
+                (what == "DK").then_some(key_rope).flatten(),
+            )
         };
         let keys = ("%r_tmem_dk_row", "%rd_dk_ptr", "%rd_dk_base", spec.head_dim, "DK");
         let values = ("%r_tmem_dv_row", "%rd_dv_ptr", "%rd_dv_base", spec.value_dim, "DV");
@@ -4524,27 +4651,37 @@ fn emit_two_row_gradient_writes(
     emit_two_row_gradient_writes_bar(body, spec, grid, (dk, dv), tag, "bar.sync 0;");
 }
 
-/// Whether a Table-139 `dK` part list can apply inverse RoPE purely in registers before its single global store:
-/// interleaved RoPE pairs `(2p, 2p+1)` live in the same lane, and half-split RoPE with `half % 8 == 0` whose full
-/// rotary slice lies inside one column part keeps `(col, col + half)` in the same thread (`g` and `g + half/8`).
-fn dk_rope_fits_in_regs(spec: &AttentionCodegenSpec, rope: surface::Rope, dk: &ColumnParts) -> bool {
+/// Whether a Table-139 column part list can apply inverse RoPE purely in registers before global store/reduce:
+/// interleaved RoPE pairs `(2p, 2p+1)` live in the same lane; half-split RoPE fits when `[start, end)` lies inside
+/// one column part with `start % 8 == 0` and either `half % 8 == 0` (same lane) or `half == 4` (warp quad shuffle).
+fn rope_fits_in_regs(spec: &AttentionCodegenSpec, rope: surface::Rope, parts: &ColumnParts) -> bool {
     if rope.interleaved {
         return true;
     }
     let half = rope.rotary_dim / 2;
     let start = if rope.trailing { spec.head_dim - rope.rotary_dim } else { 0 };
     let end = start + rope.rotary_dim;
-    half.is_multiple_of(8) && dk.iter().any(|&(first, len)| start >= first && end <= first + len)
+    start.is_multiple_of(8)
+        && (half.is_multiple_of(8) || half == 4)
+        && parts.iter().any(|&(first, len)| start >= first && end <= first + len)
 }
 
-/// Emits fused in-register inverse RoPE + `st.global.v2.f32` of `dK` for column slice `[first, first + len)`.
-/// Stores non-rotary columns first (immediately freeing their `%f_dk` registers) and then rotates and stores each
-/// rotary pair one group at a time, eliminating post-store HBM reloads with zero register-pressure growth on Hopper.
-fn emit_two_row_dk_fused_rope_write(
+/// Emits fused in-register inverse RoPE + `st.global.v2.f32` / `red.global.add.v2.f32` of `dK` or `dQ` for
+/// column slice `[first, first + len)`. Stores non-rotary columns first (immediately freeing their registers)
+/// and rotates each rotary group/pair before its global write, supporting interleaved, `half % 8 == 0`, and
+/// `half == 4` (via warp-uniform `shfl.sync.bfly.b32` across the 4-lane row quad).
+#[allow(clippy::too_many_arguments)]
+fn emit_two_row_fused_rope_write(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
+    side: Side,
     rope: surface::Rope,
     (first, len): (u32, u32),
+    base_ptr: &str,
+    (bh_reg, head_reg): (&str, &str),
+    (seq_reg, row0_reg): (&str, &str),
+    reg_at: impl Fn(u32) -> String,
+    is_atomic: bool,
     tag: &str,
 ) {
     let width = spec.head_dim;
@@ -4553,6 +4690,11 @@ fn emit_two_row_dk_fused_rope_write(
     let end = start + rope.rotary_dim;
     let half = rope.rotary_dim / 2;
     let overlaps = first < end && first + len > start;
+    let (cos_param, sin_param, bhsd_heads) = match side {
+        Side::Query => ("ptr_query_cos", "ptr_query_sin", spec.surface.heads),
+        Side::Key => ("ptr_key_cos", "ptr_key_sin", spec.surface.heads / spec.gqa_ratio),
+    };
+    let op = if is_atomic { "red.global.add.v2.f32" } else { "st.global.v2.f32" };
     body.push("shl.b32 %r_col_base, %r_col_lane, 1;".into());
     let emit_store_group = |body: &mut Vec<String>, g: u32, row_off: u32| {
         let col0 = first + g * 8;
@@ -4567,51 +4709,65 @@ fn emit_two_row_dk_fused_rope_write(
         } else {
             ""
         };
-        body.push(format!(
-            "{guard}st.global.v2.f32 [%rd_ptr], {{%f_dk{}, %f_dk{}}};",
-            g * 4 + row_off,
-            g * 4 + row_off + 1
-        ));
+        let r0 = reg_at(g * 4 + row_off);
+        let r1 = reg_at(g * 4 + row_off + 1);
+        body.push(format!("{guard}{op} [%rd_ptr], {{{r0}, {r1}}};"));
     };
     for (dr, row_off) in [(0u32, 0u32), (8, 2)] {
         let lbl = format!("{tag}_{dr}");
+        // For `half == 4` split-half RoPE, execute the warp-uniform `shfl.sync.bfly.b32` BEFORE any
+        // row-validity branch so all 32 lanes converge even on partial tail tiles (`seq % 16 != 0`).
+        let half4_g = if overlaps && !rope.interleaved && half == 4 {
+            let g = (start - first) / 8;
+            let r0 = reg_at(4 * g + row_off);
+            let r1 = reg_at(4 * g + row_off + 1);
+            body.extend([
+                format!("shfl.sync.bfly.b32 %f_rt_a0, {r0}, 2, 31, 0xffffffff;"),
+                format!("shfl.sync.bfly.b32 %f_rt_a1, {r1}, 2, 31, 0xffffffff;"),
+            ]);
+            Some(g)
+        } else {
+            None
+        };
         body.extend([
-            format!("add.u32 %r_row_cur, %r_kv_row0, {dr};"),
-            "setp.lt.u32 %p_in_row, %r_row_cur, %r_seq_kv;".into(),
+            format!("add.u32 %r_row_cur, {row0_reg}, {dr};"),
+            format!("setp.lt.u32 %p_in_row, %r_row_cur, {seq_reg};"),
             format!("@!%p_in_row bra {lbl};"),
-            "ld.param.u64 %rd_dk_base, [ptr_dk];".into(),
-            "cvta.to.global.u64 %rd_dk_base, %rd_dk_base;".into(),
         ]);
+        if side == Side::Key {
+            body.extend([
+                format!("ld.param.u64 {base_ptr}, [ptr_dk];"),
+                format!("cvta.to.global.u64 {base_ptr}, {base_ptr};"),
+            ]);
+        }
         surface::emit_row_address(
             body,
             spec,
-            Side::Key,
+            side,
             "%rd_out",
-            "%rd_dk_base",
-            ("%r_row_cur", "%r_seq_kv"),
-            ("%r_bid_kv", "%r_kv_head"),
+            base_ptr,
+            ("%r_row_cur", seq_reg),
+            (bh_reg, head_reg),
             4 * width,
         );
-        // 1. Store every non-rotary group first so its `%f_dk` registers are freed before loading cos/sin.
+        // 1. Store every non-rotary group first so its registers are freed before loading cos/sin.
         for g in (0..d_groups).take_while(|g| first + g * 8 < width) {
             let col0 = first + g * 8;
             if col0 < start || col0 >= end {
                 emit_store_group(body, g, row_off);
             }
         }
-        // 2. Rotate and immediately store each rotary group/pair using a single row byte offset `%rd_rt_cs`
-        //    (avoiding holding both 64-bit cos and sin row pointers live simultaneously).
+        // 2. Rotate and immediately write each rotary group/pair using a single row byte offset `%rd_rt_cs`.
         if overlaps {
             if rope.rows {
                 let batch = match spec.surface.layout {
                     AttentionLayout::Bshd => "%r_batch".to_string(),
                     AttentionLayout::Bhsd => {
-                        let heads = spec.surface.heads / spec.gqa_ratio;
-                        body.push(format!("div.u32 %r_rt_b, %r_bid_kv, {heads};"));
+                        body.push(format!("div.u32 %r_rt_b, {bh_reg}, {bhsd_heads};"));
                         "%r_rt_b".to_string()
                     }
                 };
-                body.push(format!("mad.lo.u32 %r_rt_t, {batch}, %r_seq_kv, %r_row_cur;"));
+                body.push(format!("mad.lo.u32 %r_rt_t, {batch}, {seq_reg}, %r_row_cur;"));
             } else {
                 body.push("mov.u32 %r_rt_t, %r_row_cur;".into());
             }
@@ -4626,23 +4782,48 @@ fn emit_two_row_dk_fused_rope_write(
                             format!("add.u32 %r_rt_p, %r_rt_a, {p_byte};"),
                             "cvt.u64.u32 %rd_rt_ptr, %r_rt_p;".into(),
                             "add.u64 %rd_rt_ptr, %rd_rt_cs, %rd_rt_ptr;".into(),
-                            "ld.param.u64 %rd_rt_a, [ptr_key_cos];".into(),
+                            format!("ld.param.u64 %rd_rt_a, [{cos_param}];"),
                             "cvta.to.global.u64 %rd_rt_a, %rd_rt_a;".into(),
                             "add.u64 %rd_rt_a, %rd_rt_a, %rd_rt_ptr;".into(),
                             "ld.global.f32 %f_rt_c0, [%rd_rt_a];".into(),
-                            "ld.param.u64 %rd_rt_a, [ptr_key_sin];".into(),
+                            format!("ld.param.u64 %rd_rt_a, [{sin_param}];"),
                             "cvta.to.global.u64 %rd_rt_a, %rd_rt_a;".into(),
                             "add.u64 %rd_rt_a, %rd_rt_a, %rd_rt_ptr;".into(),
                             "ld.global.f32 %f_rt_s0, [%rd_rt_a];".into(),
                         ]);
-                        emit_rope_inv_pair(
-                            body,
-                            (&format!("%f_dk{}", 4 * g + row_off), &format!("%f_dk{}", 4 * g + row_off + 1)),
-                            ("%f_rt_c0", "%f_rt_s0"),
-                        );
+                        let r0 = reg_at(4 * g + row_off);
+                        let r1 = reg_at(4 * g + row_off + 1);
+                        emit_rope_inv_pair(body, (&r0, &r1), ("%f_rt_c0", "%f_rt_s0"));
                         emit_store_group(body, g, row_off);
                     }
                 }
+            } else if let Some(g) = half4_g {
+                // `col_lane < 2` holds first half `a`, `col_lane >= 2` holds second half `b`;
+                // `%f_rt_a0..1` holds the partner from `col_lane ^ 2`.
+                let r0 = reg_at(4 * g + row_off);
+                let r1 = reg_at(4 * g + row_off + 1);
+                body.extend([
+                    "and.b32 %r_rt_p, %r_col_lane, 1;".into(),
+                    "shl.b32 %r_rt_p, %r_rt_p, 3;".into(),
+                    "cvt.u64.u32 %rd_rt_ptr, %r_rt_p;".into(),
+                    "add.u64 %rd_rt_ptr, %rd_rt_cs, %rd_rt_ptr;".into(),
+                    format!("ld.param.u64 %rd_rt_a, [{cos_param}];"),
+                    "cvta.to.global.u64 %rd_rt_a, %rd_rt_a;".into(),
+                    "add.u64 %rd_rt_a, %rd_rt_a, %rd_rt_ptr;".into(),
+                    "ld.global.v2.f32 {%f_rt_c0, %f_rt_c1}, [%rd_rt_a];".into(),
+                    format!("ld.param.u64 %rd_rt_a, [{sin_param}];"),
+                    "cvta.to.global.u64 %rd_rt_a, %rd_rt_a;".into(),
+                    "add.u64 %rd_rt_a, %rd_rt_a, %rd_rt_ptr;".into(),
+                    "ld.global.v2.f32 {%f_rt_s0, %f_rt_s1}, [%rd_rt_a];".into(),
+                    "setp.lt.u32 %p_rt, %r_col_lane, 2;".into(),
+                    "@!%p_rt neg.f32 %f_rt_s0, %f_rt_s0;".into(),
+                    "@!%p_rt neg.f32 %f_rt_s1, %f_rt_s1;".into(),
+                    "mul.f32 %f_rt_x, %f_rt_a0, %f_rt_s0;".into(),
+                    format!("fma.rn.f32 {r0}, {r0}, %f_rt_c0, %f_rt_x;"),
+                    "mul.f32 %f_rt_y, %f_rt_a1, %f_rt_s1;".into(),
+                    format!("fma.rn.f32 {r1}, {r1}, %f_rt_c1, %f_rt_y;"),
+                ]);
+                emit_store_group(body, g, row_off);
             } else {
                 body.push("shl.b32 %r_rt_a, %r_col_lane, 3;".into());
                 let gp_delta = half / 8;
@@ -4655,19 +4836,21 @@ fn emit_two_row_dk_fused_rope_write(
                             format!("add.u32 %r_rt_p, %r_rt_a, {p_byte};"),
                             "cvt.u64.u32 %rd_rt_ptr, %r_rt_p;".into(),
                             "add.u64 %rd_rt_ptr, %rd_rt_cs, %rd_rt_ptr;".into(),
-                            "ld.param.u64 %rd_rt_a, [ptr_key_cos];".into(),
+                            format!("ld.param.u64 %rd_rt_a, [{cos_param}];"),
                             "cvta.to.global.u64 %rd_rt_a, %rd_rt_a;".into(),
                             "add.u64 %rd_rt_a, %rd_rt_a, %rd_rt_ptr;".into(),
                             "ld.global.v2.f32 {%f_rt_c0, %f_rt_c1}, [%rd_rt_a];".into(),
-                            "ld.param.u64 %rd_rt_a, [ptr_key_sin];".into(),
+                            format!("ld.param.u64 %rd_rt_a, [{sin_param}];"),
                             "cvta.to.global.u64 %rd_rt_a, %rd_rt_a;".into(),
                             "add.u64 %rd_rt_a, %rd_rt_a, %rd_rt_ptr;".into(),
                             "ld.global.v2.f32 {%f_rt_s0, %f_rt_s1}, [%rd_rt_a];".into(),
                         ]);
                         for lane_el in 0..2u32 {
+                            let ra = reg_at(4 * g + row_off + lane_el);
+                            let rb = reg_at(4 * gp + row_off + lane_el);
                             emit_rope_inv_pair(
                                 body,
-                                (&format!("%f_dk{}", 4 * g + row_off + lane_el), &format!("%f_dk{}", 4 * gp + row_off + lane_el)),
+                                (&ra, &rb),
                                 (&format!("%f_rt_c{lane_el}"), &format!("%f_rt_s{lane_el}")),
                             );
                         }
@@ -4681,8 +4864,146 @@ fn emit_two_row_dk_fused_rope_write(
     }
 }
 
-/// Writes `dK` (rotating in registers before store whenever `dk_rope_fits_in_regs`, falling back to post-store
-/// pullback only for cross-part or `half % 8 != 0` half-split cases).
+/// Applies inverse query RoPE in place on Hopper's swizzled FP32 `dQ` SMEM staging buffer (`dq_stage_base`,
+/// `[block_q, head_cols]` in `dq_swizzle` TMA atom layout) across all `consumer_threads` before TMA `ReduceAdd`.
+/// Uses only `%r_rt_*`/`%rd_rt_*`/`%f_rt_*`/`%p_rt` registers so `%f_dk`/`%f_dv` suffer zero extra pressure.
+#[allow(clippy::too_many_arguments)]
+fn emit_smem_swizzled_dq_rope_in_place(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    rope: surface::Rope,
+    dq_stage_base: &str,
+    dq_swizzle: SwizzleMode,
+    head_cols: u32,
+    consumer_threads: u32,
+    consumer_bar: &str,
+    tag: &str,
+) {
+    let d = spec.head_dim;
+    let start = if rope.trailing { d - rope.rotary_dim } else { 0 };
+    let half = rope.rotary_dim / 2;
+    let per_row = if rope.interleaved { rope.rotary_dim / 4 } else { half / 4 };
+    let total = spec.block_q * per_row;
+    let span = tma_atom_bytes(MmaDType::Tf32, dq_swizzle, head_cols);
+    let xor_mask = dq_swizzle.tma_xor_mask();
+    let atom_stride = spec.block_q * span;
+    let emit_col_addr = |body: &mut Vec<String>, byte_col_reg: &str, dst: &str| {
+        if span.is_power_of_two() {
+            let shift = span.trailing_zeros();
+            body.extend([
+                format!("shr.u32 %r_rt_bc, {byte_col_reg}, {shift};"),
+                format!("and.b32 {dst}, {byte_col_reg}, {};", span - 1),
+            ]);
+        } else {
+            body.extend([
+                format!("div.u32 %r_rt_bc, {byte_col_reg}, {span};"),
+                format!("rem.u32 {dst}, {byte_col_reg}, {span};"),
+            ]);
+        }
+        if xor_mask != 0 {
+            body.push(format!("xor.b32 {dst}, {dst}, %r_rt_swz;"));
+        }
+        body.extend([
+            format!("add.u32 {dst}, {dst}, %r_rt_a;"),
+            format!("mad.lo.u32 {dst}, %r_rt_bc, {atom_stride}, {dst};"),
+        ]);
+    };
+    body.extend([
+        consumer_bar.into(),
+        "ld.param.u64 %rd_rt_cos, [ptr_query_cos];".into(),
+        "cvta.to.global.u64 %rd_rt_cos, %rd_rt_cos;".into(),
+        "ld.param.u64 %rd_rt_cs, [ptr_query_sin];".into(),
+        "cvta.to.global.u64 %rd_rt_cs, %rd_rt_cs;".into(),
+        "mov.u32 %r_rt_p, %r_tid;".into(),
+        format!("L_DQ_RT_LOOP_{tag}:"),
+        format!("setp.ge.u32 %p_rt, %r_rt_p, {total};"),
+        format!("@%p_rt bra L_DQ_RT_DONE_{tag};"),
+        format!("div.u32 %r_rt_r, %r_rt_p, {per_row};"),
+        format!("mul.lo.u32 %r_rt_j, %r_rt_r, {per_row};"),
+        "sub.u32 %r_rt_j, %r_rt_p, %r_rt_j;".into(),
+        "add.u32 %r_rt_tok, %r_q, %r_rt_r;".into(),
+        "setp.ge.u32 %p_rt, %r_rt_tok, %r_seq_q;".into(),
+        format!("@%p_rt bra L_DQ_RT_NEXT_{tag};"),
+    ]);
+    if rope.rows {
+        let batch = match spec.surface.layout {
+            AttentionLayout::Bshd => "%r_batch".to_string(),
+            AttentionLayout::Bhsd => {
+                body.push(format!("div.u32 %r_rt_b, %r_bid_bh, {};", spec.surface.heads));
+                "%r_rt_b".to_string()
+            }
+        };
+        body.push(format!("mad.lo.u32 %r_rt_t, {batch}, %r_seq_q, %r_rt_tok;"));
+    } else {
+        body.push("mov.u32 %r_rt_t, %r_rt_tok;".into());
+    }
+    body.extend([
+        format!("mul.lo.u32 %r_rt_t, %r_rt_t, {half};"),
+        format!("mul.lo.u32 %r_rt_a, %r_rt_r, {span};"),
+    ]);
+    if xor_mask != 0 {
+        body.extend([
+            "shr.u32 %r_rt_swz, %r_rt_a, 3;".into(),
+            format!("and.b32 %r_rt_swz, %r_rt_swz, {xor_mask};"),
+        ]);
+    }
+    body.push(format!("add.u32 %r_rt_a, %r_rt_a, {dq_stage_base};"));
+    if rope.interleaved {
+        body.extend([
+            "shl.b32 %r_rt_bc, %r_rt_j, 1;".into(),
+            "add.u32 %r_rt_t, %r_rt_t, %r_rt_bc;".into(),
+            "mul.wide.u32 %rd_rt_ptr, %r_rt_t, 4;".into(),
+            "add.u64 %rd_rt_a, %rd_rt_cos, %rd_rt_ptr;".into(),
+            "ld.global.v2.f32 {%f_rt_c0, %f_rt_c1}, [%rd_rt_a];".into(),
+            "add.u64 %rd_rt_a, %rd_rt_cs, %rd_rt_ptr;".into(),
+            "ld.global.v2.f32 {%f_rt_s0, %f_rt_s1}, [%rd_rt_a];".into(),
+            format!("mad.lo.u32 %r_rt_j, %r_rt_j, 16, {};", 4 * start),
+        ]);
+        emit_col_addr(body, "%r_rt_j", "%r_rt_addr_a");
+        body.push("ld.shared.v4.f32 {%f_rt_a0, %f_rt_a1, %f_rt_a2, %f_rt_a3}, [%r_rt_addr_a];".into());
+        emit_rope_inv_pair(body, ("%f_rt_a0", "%f_rt_a1"), ("%f_rt_c0", "%f_rt_s0"));
+        emit_rope_inv_pair(body, ("%f_rt_a2", "%f_rt_a3"), ("%f_rt_c1", "%f_rt_s1"));
+        body.push("st.shared.v4.f32 [%r_rt_addr_a], {%f_rt_a0, %f_rt_a1, %f_rt_a2, %f_rt_a3};".into());
+    } else {
+        body.extend([
+            "shl.b32 %r_rt_bc, %r_rt_j, 2;".into(),
+            "add.u32 %r_rt_t, %r_rt_t, %r_rt_bc;".into(),
+            "mul.wide.u32 %rd_rt_ptr, %r_rt_t, 4;".into(),
+            "add.u64 %rd_rt_a, %rd_rt_cos, %rd_rt_ptr;".into(),
+            "ld.global.v4.f32 {%f_rt_c0, %f_rt_c1, %f_rt_c2, %f_rt_c3}, [%rd_rt_a];".into(),
+            "add.u64 %rd_rt_a, %rd_rt_cs, %rd_rt_ptr;".into(),
+            "ld.global.v4.f32 {%f_rt_s0, %f_rt_s1, %f_rt_s2, %f_rt_s3}, [%rd_rt_a];".into(),
+            format!("mad.lo.u32 %r_rt_j, %r_rt_j, 16, {};", 4 * start),
+        ]);
+        emit_col_addr(body, "%r_rt_j", "%r_rt_addr_a");
+        body.push(format!("add.u32 %r_rt_j, %r_rt_j, {};", 4 * half));
+        emit_col_addr(body, "%r_rt_j", "%r_rt_addr_b");
+        body.extend([
+            "ld.shared.v4.f32 {%f_rt_a0, %f_rt_a1, %f_rt_a2, %f_rt_a3}, [%r_rt_addr_a];".into(),
+            "ld.shared.v4.f32 {%f_rt_b0, %f_rt_b1, %f_rt_b2, %f_rt_b3}, [%r_rt_addr_b];".into(),
+        ]);
+        for k in 0..4u32 {
+            emit_rope_inv_pair(
+                body,
+                (&format!("%f_rt_a{k}"), &format!("%f_rt_b{k}")),
+                (&format!("%f_rt_c{k}"), &format!("%f_rt_s{k}")),
+            );
+        }
+        body.extend([
+            "st.shared.v4.f32 [%r_rt_addr_a], {%f_rt_a0, %f_rt_a1, %f_rt_a2, %f_rt_a3};".into(),
+            "st.shared.v4.f32 [%r_rt_addr_b], {%f_rt_b0, %f_rt_b1, %f_rt_b2, %f_rt_b3};".into(),
+        ]);
+    }
+    body.extend([
+        format!("L_DQ_RT_NEXT_{tag}:"),
+        format!("add.u32 %r_rt_p, %r_rt_p, {consumer_threads};"),
+        format!("bra L_DQ_RT_LOOP_{tag};"),
+        format!("L_DQ_RT_DONE_{tag}:"),
+    ]);
+}
+
+/// Writes `dK` (rotating in registers before store whenever `rope_fits_in_regs`, falling back to post-store
+/// pullback only for cross-part half-split cases).
 fn emit_two_row_dk_write_bar(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
@@ -4692,7 +5013,7 @@ fn emit_two_row_dk_write_bar(
     bar: &str,
 ) {
     let key_rope = spec.surface.rope_pullback.filter(|back| back.key && !dk.is_empty()).map(|back| back.rope);
-    let in_reg_rope = key_rope.filter(|&rope| dk_rope_fits_in_regs(spec, rope, dk));
+    let in_reg_rope = key_rope.filter(|&rope| rope_fits_in_regs(spec, rope, dk));
     if in_reg_rope.is_some() {
         // Scheduling fence so `ptxas` does not hoist epilogue RoPE table base pointers into the mainloop.
         body.push(bar.into());
@@ -4700,7 +5021,19 @@ fn emit_two_row_dk_write_bar(
     let label = format!("{tag}_DK");
     grid.emit_parts(body, dk, &label, |body, first, len| {
         if let Some(rope) = in_reg_rope {
-            emit_two_row_dk_fused_rope_write(body, spec, rope, (first, len), &format!("{label}_{first}"));
+            emit_two_row_fused_rope_write(
+                body,
+                spec,
+                Side::Key,
+                rope,
+                (first, len),
+                "%rd_dk_base",
+                ("%r_bid_kv", "%r_kv_head"),
+                ("%r_seq_kv", "%r_kv_row0"),
+                |i| format!("%f_dk{i}"),
+                false,
+                &format!("{label}_{first}"),
+            );
         } else {
             body.extend([
                 "ld.param.u64 %rd_dk_base, [ptr_dk];".into(),
@@ -5122,15 +5455,21 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
     } else {
         hopper_setmaxnreg_budgets(1 + consumer_wgs, 1)
     };
-    let surface_regs = u32::from(spec.surface.spans.is_some()) * 32
-        + u32::from(spec.surface.dropout.is_some()) * 24
-        + u32::from(spec.surface.bias_grads) * 24
-        + u32::from(spec.softcap) * 4
-        + u32::from(split) * (8 * (spec.block_q * value_cols / 8).div_ceil(consumer_threads));
-    let two_walk_wide = col_split
-        && makes_keys
-        && !spec.surface.delta
-        && d_regs + dv_regs + 2 * s_regs + surface_regs + 36 > cons_inc_regs;
+    let two_walk_wide = hopper_bwd_two_walk_wide(
+        spec.dtype,
+        keys_walk,
+        makes_keys,
+        spec.surface.delta,
+        spec.block_q,
+        spec.block_kv,
+        head_cols,
+        value_cols,
+        spec.surface.spans.is_some(),
+        spec.surface.dropout.is_some(),
+        spec.surface.bias_grads,
+        spec.softcap,
+        split,
+    );
     let overlapped_next = spec.stages >= 3
         && !split
         && !keys_walk
@@ -5614,11 +5953,14 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                 "add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into(),
                 format!("ld.global.f32 {lse_r}, [%rd_ptr];"),
             ]);
-            emit_normalize_lse(body, lse_r, "%p_in_row");
             emit_d_row_load(body, spec, drow_r);
             surface::emit_lse_tail_load(body, spec, slot);
             body.push(format!("{lbl}:"));
         }
+        // Normalize absent LSE (`-inf` -> `+inf`) after both `lse` and `drow` loads finish so
+        // `%rd_lse_base`/`%rd_drow_base`/`%rd_off` die immediately and both loads issue back-to-back.
+        emit_normalize_lse(body, "%f_lse0", "%p_in_row");
+        emit_normalize_lse(body, "%f_lse1", "%p_in_row");
         if split {
             body.extend([
                 "mov.u32 %r_dhi_addr, %r_do_addr;".into(),
@@ -5904,7 +6246,50 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         } else {
             emit_stage_dq_slice(body, 0, head_cols, 0, false);
         }
+        if let Some(rope) = spec.surface.rope_pullback.filter(|back| back.query).map(|back| back.rope) {
+            emit_smem_swizzled_dq_rope_in_place(
+                body,
+                spec,
+                rope,
+                dq_stage_base,
+                dq_swizzle,
+                head_cols,
+                consumer_threads,
+                &consumer_bar,
+                tag,
+            );
+        }
         emit_tma_dq_commit(body, tag, wait_now);
+    };
+    let emit_hp_dq_chunk = |body: &mut Vec<String>, first_col: u32, chunk_len: u32, tag: &str| {
+        if let Some(rope) = spec.surface.rope_pullback.filter(|back| back.query).map(|back| back.rope) {
+            emit_two_row_fused_rope_write(
+                body,
+                spec,
+                Side::Query,
+                rope,
+                (first_col, chunk_len),
+                "%rd_dq_base",
+                ("%r_bid_bh", "%r_q_head"),
+                ("%r_seq_q", "%r_q_tok"),
+                &dq_reg_at,
+                true,
+                tag,
+            );
+        } else {
+            emit_two_row_matrix_write_regs(
+                body,
+                spec,
+                Side::Query,
+                (spec.head_dim, first_col, chunk_len / 8),
+                "%rd_dq_base",
+                ("%r_bid_bh", "%r_q_head"),
+                ("%r_seq_q", "%r_q_tok"),
+                &dq_reg_at,
+                true,
+                tag,
+            );
+        }
     };
     let emit_issue_dq_dv_dk = |body: &mut Vec<String>, tag: &str| {
         // When `!reduces`, issue `dQ` FIRST so `wgmma.wait_group 2` lets `dQ` global adds overlap with `dV` + `dK`.
@@ -5955,18 +6340,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                         if f16_ds {
                             emit_f16_ds_scale_regs(body, dq_cap / 2, &dq_reg_at, "%f_ds_scale", &format!("HP_DQP_{tag}_{first}_{off}"));
                         }
-                        emit_two_row_matrix_write_regs(
-                            body,
-                            spec,
-                            Side::Query,
-                            (spec.head_dim, first + off, dq_cap / 8),
-                            "%rd_dq_base",
-                            ("%r_bid_bh", "%r_q_head"),
-                            ("%r_seq_q", "%r_q_tok"),
-                            dq_reg_at,
-                            true,
-                            &format!("L_HP_DQP_{tag}_{}_{}", first, off),
-                        );
+                        emit_hp_dq_chunk(body, first + off, dq_cap, &format!("L_HP_DQP_{tag}_{}_{}", first, off));
                         off += dq_cap;
                     }
                     let last_len = len - off;
@@ -5987,18 +6361,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                         if f16_ds {
                             emit_f16_ds_scale_regs(body, last_len / 2, &dq_reg_at, "%f_ds_scale", &format!("HP_DQC_{tag}_{first}"));
                         }
-                        emit_two_row_matrix_write_regs(
-                            body,
-                            spec,
-                            Side::Query,
-                            (spec.head_dim, first + off, last_len / 8),
-                            "%rd_dq_base",
-                            ("%r_bid_bh", "%r_q_head"),
-                            ("%r_seq_q", "%r_q_tok"),
-                            dq_reg_at,
-                            true,
-                            &format!("L_HP_DQ_{tag}_{first}"),
-                        );
+                        emit_hp_dq_chunk(body, first + off, last_len, &format!("L_HP_DQ_{tag}_{first}"));
                     }
                 });
             }
@@ -6044,18 +6407,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                 if f16_ds {
                     emit_f16_ds_scale_regs(body, last_len / 2, &dq_reg_at, "%f_ds_scale", &format!("HP_DQW_{tag}_{first}"));
                 }
-                emit_two_row_matrix_write_regs(
-                    body,
-                    spec,
-                    Side::Query,
-                    (spec.head_dim, first + last_off, last_len / 8),
-                    "%rd_dq_base",
-                    ("%r_bid_bh", "%r_q_head"),
-                    ("%r_seq_q", "%r_q_tok"),
-                    dq_reg_at,
-                    true,
-                    &format!("L_HP_DQ_{tag}_{first}"),
-                );
+                emit_hp_dq_chunk(body, first + last_off, last_len, &format!("L_HP_DQ_{tag}_{first}"));
             });
         }
     };
@@ -7414,11 +7766,14 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                 "add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into(),
                 format!("ld.global.f32 {lse_r}, [%rd_ptr];"),
             ]);
-            emit_normalize_lse(body, lse_r, "%p_in_row");
             emit_d_row_load(body, spec, drow_r);
             surface::emit_lse_tail_load(body, spec, slot);
             body.push(format!("{lbl}:"));
         }
+        // Normalize absent LSE (`-inf` -> `+inf`) after both `lse` and `drow` loads finish so
+        // `%rd_lse_base`/`%rd_drow_base`/`%rd_off` die immediately and both loads issue back-to-back.
+        emit_normalize_lse(body, "%f_lse0", "%p_in_row");
+        emit_normalize_lse(body, "%f_lse1", "%p_in_row");
     };
     // The held tiles round on the first step, the ring's on each.
     let (held_tiles, ring_tiles) = if keys_walk {
@@ -7564,18 +7919,34 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             emit_f16_ds_scale_bank(body, "%f_dq", d_regs, "%f_ds_scale", "MS_DQ");
         }
         grid.emit_parts(body, &d_parts, "MS_DQW", |body, first, len| {
-            emit_two_row_matrix_write(
-                body,
-                spec,
-                Side::Query,
-                (spec.head_dim, first, len / 8),
-                "%rd_dq_base",
-                ("%r_bid_bh", "%r_q_head"),
-                ("%r_seq_q", "%r_q_tok"),
-                "%f_dq",
-                true,
-                &format!("L_MS_DQ_{first}"),
-            );
+            if let Some(rope) = spec.surface.rope_pullback.filter(|back| back.query).map(|back| back.rope) {
+                emit_two_row_fused_rope_write(
+                    body,
+                    spec,
+                    Side::Query,
+                    rope,
+                    (first, len),
+                    "%rd_dq_base",
+                    ("%r_bid_bh", "%r_q_head"),
+                    ("%r_seq_q", "%r_q_tok"),
+                    |i| format!("%f_dq{i}"),
+                    true,
+                    &format!("L_MS_DQ_{first}"),
+                );
+            } else {
+                emit_two_row_matrix_write(
+                    body,
+                    spec,
+                    Side::Query,
+                    (spec.head_dim, first, len / 8),
+                    "%rd_dq_base",
+                    ("%r_bid_bh", "%r_q_head"),
+                    ("%r_seq_q", "%r_q_tok"),
+                    "%f_dq",
+                    true,
+                    &format!("L_MS_DQ_{first}"),
+                );
+            }
         });
     };
     // A stage's copies: a query tile and its output gradient, or where the CTA walks the keys a key tile and its values.

@@ -13,7 +13,7 @@ use rime_ptx::codegen::attention::{
     GateAct, KeyCache, KeySpans, Pages, PrefillTileConfig, QueryPrologue, Rope, RopePullback,
     Rounds, Sinks, checked_tile_cols, decode_runs_on_forward, tensor_cores_take_decode, derive_attention_plan, derive_prefill_resources,
     emit_attention_ptx_with_facts, emit_gathered_bias_sum, output_delta_resources, output_over_scores, passes_take, plan_attention_with_facts,
-    products_facts, products_family, two_passes,
+    products_facts, products_family, caller_two_passes, two_passes,
     validate_prefill_tiles,
 };
 use rime_ptx::codegen::certify::EmitError;
@@ -380,7 +380,7 @@ fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (te
     // deterministic delta call's zeros of its turns and of its ticket, which it returns after `D`'s, as it does `D`.
     if direction == AttentionDirection::BackwardDkvDq {
         // A products-form delta call takes no `O` where `D` would lie.
-        count += 3 + usize::from(!(surface.delta && surface.delta_products)) + usize::from(!two_passes(surface));
+        count += 3 + usize::from(!(surface.delta && surface.delta_products)) + usize::from(!caller_two_passes(surface));
         count += 2 * usize::from(surface.deterministic && surface.delta);
     }
     // A cache's lengths, before the spans, and its table or sources after them.
@@ -454,9 +454,7 @@ impl GatheredBias {
         total_operands: usize,
         gathered: Option<&GatheredBias>,
     ) -> Vec<u32> {
-        let caller_two_passes = !spec.surface.delta
-            && (spec.surface.deterministic || spec.surface.rope_pullback.is_some_and(|back| back.query));
-        let unused_dq_zeros = (spec.surface.separate_dq && !caller_two_passes).then(|| {
+        let unused_dq_zeros = (spec.surface.separate_dq && !caller_two_passes(&spec.surface)).then(|| {
             (2 + usize::from(!spec.surface.values_in_key) + usize::from(spec.surface.gate.is_some()) + 4) as u32
         });
         let gathered_op = gathered.map(|g| g.operand);
@@ -2064,6 +2062,50 @@ fn build_family_plan(
                     } else {
                         match try_rank(rank_pass(direction, surface, makes, true))? {
                             Ok((_, plan)) => plan,
+                            Err(err)
+                                if direction == AttentionDirection::BackwardDkvDq
+                                    && !surface.delta
+                                    && surface.rope_pullback.is_some_and(|b| b.query) =>
+                            {
+                                // Pinned query-RoPE call whose one-pass tile crosses register chunks: fall back to
+                                // two-pass `separate_dq` with the caller's pins.
+                                let surface_two = AttentionSurface { separate_dq: true, ..surface };
+                                let surface_dq = AttentionSurface {
+                                    dq_only: false,
+                                    bias_grads: surface_two.bias_grads && !surface_two.gathers_bias_grads(),
+                                    ..surface_two
+                                };
+                                let (_, plan_dq) = match try_rank(rank_pass(
+                                    AttentionDirection::BackwardDq,
+                                    surface_dq,
+                                    stationary_dq_makes,
+                                    true,
+                                ))? {
+                                    Ok(p) => p,
+                                    Err(_) => {
+                                        return Ok(Err(format!("Stage 4 prefill attention planner declined: {err:?}")));
+                                    }
+                                };
+                                surface = surface_two;
+                                let needs_key_walk = !surface.dq_only || surface.bias_grads;
+                                if !needs_key_walk {
+                                    plan_dq
+                                } else {
+                                    let (_, plan_dkv) = match try_rank(rank_pass(
+                                        direction,
+                                        surface,
+                                        two_pass_key_makes(surface),
+                                        true,
+                                    ))? {
+                                        Ok(p) => p,
+                                        Err(e2) => {
+                                            return Ok(Err(format!("Stage 4 prefill attention planner declined: {e2:?}")));
+                                        }
+                                    };
+                                    dq_tile = Some((plan_dq.block_q, plan_dq.block_kv, plan_dq.stages));
+                                    plan_dkv
+                                }
+                            }
                             Err(err) => {
                                 return Ok(Err(format!("Stage 4 prefill attention planner declined: {err:?}")));
                             }
@@ -4710,7 +4752,137 @@ mod tests {
                 scratch_dir: None,
             })
             .expect("d256 split_grads compile");
-            assert_eq!(compiled.launches.len(), 2, "two-pass RoPE backward emits dKV + dQ launches");
+            // P1-8: non-deterministic query-RoPE backward rotates dQ in-tile and zeroes dQ via
+            // `zeroed_output_indices = [0]`, eliminating the extra pass over S and dP.
+            assert_eq!(compiled.launches.len(), 1, "P1-8 single-pass RoPE backward emits 1 launch");
+            assert_eq!(compiled.launches[0].zeroed_output_indices, vec![0]);
+
+            // Deterministic mode keeps two passes (`BackwardDq` + `BackwardDkvDq`) with zero atomics.
+            let mut det_req = req;
+            det_req.attrs.push(("deterministic".into(), AttrValue::Bool(true)));
+            let PlanOutcome::Accepted(det_plan) = plan_region(&det_req).expect("d256 det plan") else {
+                panic!("sm_{sm_major}{sm_minor} must admit deterministic D=256 BF16 split_grads packed RoPE backward");
+            };
+            let det_compiled = compile_kernel(&CompileKernelRequest {
+                backend_config: det_plan.backend_config,
+                target,
+                operands: make_ops(true),
+                results: make_rets(true),
+                output_aliases: det_plan.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .expect("d256 det compile");
+            assert_eq!(det_compiled.launches.len(), 2, "deterministic RoPE backward emits dQ + dKV launches");
+        }
+    }
+
+    /// P1-5 & P1-6: decode forward supports `batch = 65_536` flattened queries via `grid.x = batch`,
+    /// and packs non-power-of-2 GQA ratios (Qwen `28/4`, GQA=7) into one KV walk (`grid.z = 4`, `packed_heads = 7`).
+    #[test]
+    fn stage4_decode_supports_65536_batch_and_gqa7_partial_pack() {
+        let a100 = target(8, 0, false, 166_912, 108);
+        let h100 = target(9, 0, true, 232_448, 132);
+        let b200 = target(10, 0, true, 232_448, 148);
+
+        // P1-5: 65,536 flattened batch rows on decode direct (`grid.x = 65536`, `grid.y = 1`).
+        for dev in [a100, h100, b200] {
+            let make_ops = |laid: bool| {
+                vec![
+                    tensor(Dtype::Bf16, &[65_536, 1, 8, 128], laid),
+                    tensor(Dtype::Bf16, &[65_536, 64, 1, 128], laid),
+                    tensor(Dtype::Bf16, &[65_536, 64, 1, 128], laid),
+                    tensor(Dtype::S32, &[65_536], laid),
+                ]
+            };
+            let make_rets = |laid: bool| {
+                vec![
+                    tensor(Dtype::Bf16, &[65_536, 1, 8, 128], laid),
+                    tensor(Dtype::F32, &[65_536, 8, 1], laid),
+                ]
+            };
+            let req = RegionPlanRequest {
+                composite_name: crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
+                composite_version: 1,
+                target: dev,
+                operands: make_ops(false),
+                results: make_rets(false),
+                attrs: vec![
+                    ("scale".into(), AttrValue::F64(0.08838834764831845)),
+                    ("mask".into(), AttrValue::Str("full".into())),
+                    ("softcap".into(), AttrValue::Bool(false)),
+                    ("accurate".into(), AttrValue::Bool(false)),
+                    ("uses_pdl".into(), AttrValue::Bool(false)),
+                ],
+                has_inplace_accumulator: false,
+            };
+            let PlanOutcome::Accepted(plan) = plan_region(&req).expect("65536 batch decode plan") else {
+                panic!("P1-5: decode direct must admit batch=65536 on sm_{}{}", dev.sm_major, dev.sm_minor);
+            };
+            let compiled = compile_kernel(&CompileKernelRequest {
+                backend_config: plan.backend_config,
+                target: dev,
+                operands: make_ops(true),
+                results: make_rets(true),
+                output_aliases: plan.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .expect("65536 batch decode compile");
+            assert_eq!(compiled.launches[0].grid_dims, [65_536, 1, 1]);
+        }
+
+        // P1-6: Qwen 28/4 (GQA=7) packs all 7 query heads per KV head (`grid.z = 4`, single KV walk).
+        for dev in [a100, h100, b200] {
+            let make_ops = |laid: bool| {
+                vec![
+                    tensor(Dtype::Bf16, &[4, 10, 28, 128], laid),
+                    tensor(Dtype::Bf16, &[4, 128, 4, 128], laid),
+                    tensor(Dtype::Bf16, &[4, 128, 4, 128], laid),
+                    tensor(Dtype::S32, &[4], laid),
+                ]
+            };
+            let make_rets = |laid: bool| {
+                vec![
+                    tensor(Dtype::Bf16, &[4, 10, 28, 128], laid),
+                    tensor(Dtype::F32, &[4, 28, 10], laid),
+                ]
+            };
+            let req = RegionPlanRequest {
+                composite_name: crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
+                composite_version: 1,
+                target: dev,
+                operands: make_ops(false),
+                results: make_rets(false),
+                attrs: vec![
+                    ("scale".into(), AttrValue::F64(0.08838834764831845)),
+                    ("mask".into(), AttrValue::Str("full".into())),
+                    ("softcap".into(), AttrValue::Bool(false)),
+                    ("accurate".into(), AttrValue::Bool(false)),
+                    ("uses_pdl".into(), AttrValue::Bool(false)),
+                ],
+                has_inplace_accumulator: false,
+            };
+            let PlanOutcome::Accepted(plan) = plan_region(&req).expect("gqa7 decode plan") else {
+                panic!("P1-6: Qwen 28/4 GQA=7 decode must admit on sm_{}{}", dev.sm_major, dev.sm_minor);
+            };
+            let decoded = Stage4FamilyPlan::decode(&plan.backend_config).expect("decode plan");
+            let Stage4FamilyPlan::Attention { packed_heads, block_q, .. } = decoded else {
+                panic!("expected Stage4FamilyPlan::Attention");
+            };
+            assert_eq!(packed_heads, 7, "Qwen 28/4 must pack all 7 heads per KV head");
+            let expected_q_tiles = 10u32.div_ceil(block_q / 7);
+            let compiled = compile_kernel(&CompileKernelRequest {
+                backend_config: plan.backend_config,
+                target: dev,
+                operands: make_ops(true),
+                results: make_rets(true),
+                output_aliases: plan.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .expect("gqa7 decode compile");
+            assert_eq!(compiled.launches[0].grid_dims, [4, expected_q_tiles, 4]);
         }
     }
 

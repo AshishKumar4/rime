@@ -803,13 +803,29 @@ fn backward_attention_work_with_grid(
     let element = f64::from(req.dtype.element_bits()) / 8.0;
     let grad_elem = if req.split_grads { 4.0 } else { element };
     let split_ctas = if !walks_keys
-        && plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
-        && crate::codegen::attention::plan::splits_key_tile(
-            plan.block_kv,
-            plan.head_dim,
-            plan.value_dim,
-            makes.key_grads,
-        )
+        && ((plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
+            && crate::codegen::attention::plan::splits_key_tile(
+                plan.block_kv,
+                plan.head_dim,
+                plan.value_dim,
+                makes.key_grads,
+            ))
+            || (plan.family == NvidiaIsaFamily::HopperWgmmaTma
+                && crate::codegen::attention::hopper_bwd_two_walk_wide(
+                    req.dtype,
+                    false,
+                    makes.key_grads,
+                    makes.delta_of_output,
+                    plan.block_q,
+                    plan.block_kv,
+                    plan.head_dim,
+                    plan.value_dim,
+                    false,
+                    false,
+                    makes.bias_grads,
+                    req.softcap,
+                    req.split_grads,
+                )))
     {
         2.0
     } else {
