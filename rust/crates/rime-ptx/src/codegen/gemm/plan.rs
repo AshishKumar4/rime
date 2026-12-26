@@ -2600,51 +2600,6 @@ fn plan_linear_ce_merge(
     })
 }
 
-/// Whether a Hopper tile shares its B with the next one down M in a cluster of two, each CTA loading half of B's box
-/// rows into both (`.multicast::cluster`), as cuBLAS's 2 x 1 clusters do: a dense product's tile both consumer
-/// warpgroups multiply (no ping-pong) that a persistent launch walks, more than one tile down M, its operands both
-/// loaded by TMA as they lie (nothing staged beside them), its sides whole multiples of 16 (so B's box rows, N's where
-/// B lies K-minor and K's where it lies N-minor, halve into whole swizzle periods of 8), no gated pair and no step
-/// scales. Each tile stages a third less from the L2, which an H100's 128 x 256 tiles waited on (row 19609).
-#[allow(clippy::too_many_arguments)]
-fn hopper_shares_b(
-    req: GemmPlanRequest,
-    exec_family: NvidiaIsaFamily,
-    facts: NvidiaTargetFacts,
-    tile_m: u32,
-    tile_n: u32,
-    tile_k: u32,
-    warpgroups: u32,
-    pingpong: bool,
-    persistent: bool,
-    loaded: GemmRows,
-    raw_bytes: u32,
-) -> bool {
-    if !persistent || pingpong {
-        return false;
-    }
-    matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma)
-        && matches!(req.kind, GemmKernelKind::Dense)
-        && matches!(req.scale_mode, GemmScaleMode::None)
-        && matches!(req.gather_mode, GemmGatherMode::None)
-        && !req.epilogue.is_gated_packed()
-        && !req.uses_clc
-        && warpgroups == 2
-        && loaded.a_tma
-        && loaded.b_tma
-        && raw_bytes == 0
-        && req.m > tile_m
-        && tile_n.is_multiple_of(16)
-        && tile_k.is_multiple_of(16)
-        && facts.multiprocessors >= 2
-}
-
-/// The CTAs whose loads fill one B: a Hopper cluster's, each loading a part of the B its tiles down M share
-/// (`hopper_shares_b`); one elsewhere, a pair of CTAs (`cta_group::2`) each holding half of its tile's B.
-pub const fn gemm_b_sharers(plan: GemmLaunchPlan) -> u32 {
-    if plan.cluster_ctas > 1 && !plan.uses_cta_group_2 { plan.cluster_ctas } else { 1 }
-}
-
 /// Plans a GEMM whose operands lie as `rows` says.
 #[allow(clippy::question_mark)]
 fn plan_gemm_rows(
@@ -2665,20 +2620,6 @@ fn plan_gemm_rows(
         gemm_tmem(req, exec_family, facts, tile_n, tile_k, persistent)?;
     let (stages, stage_stride_bytes, smem_bytes) =
         gemm_stages(req, exec_family, facts, tile, loaded, raw_bytes)?;
-    let shares_b = hopper_shares_b(
-        req,
-        exec_family,
-        facts,
-        tile_m,
-        tile_n,
-        tile_k,
-        warpgroups,
-        pingpong,
-        persistent,
-        loaded,
-        raw_bytes,
-    );
-    let cluster_ctas = if shares_b { 2 } else { cluster_ctas };
     let (splits, active_ctas, grid_block_n) =
         gemm_grid(req, exec_family, facts, (tile_m, tile_n, tile_k), cluster_ctas, persistent)?;
 
