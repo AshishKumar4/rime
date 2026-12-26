@@ -5232,5 +5232,77 @@ mod tests {
         })
         .expect("two-pass deterministic FP8 backward compiles through both launches on sm_103a");
         assert_eq!(fp8_compiled.launches.len(), 2);
+
+        // 9. `S=4096, Hq=16, Hkv=4, D=128, BF16, Causal, rope=half` on `sm_103a`: `BackwardDkvDq` at
+        //    `128x128` fits only 1 stage (`P+dS = 64 KiB`), while `BackwardDq` (no `P`) fits 2 stages and
+        //    must NOT inherit `stages=1` (which trips `OverlapRule::LoadsInFlight` on 65536 B KV loads).
+        let rope_req = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[1, 4096, 16, 128], false),
+                tensor(Dtype::Bf16, &[1, 4096, 4, 128], false),
+                tensor(Dtype::Bf16, &[1, 4096, 4, 128], false),
+                tensor(Dtype::Bf16, &[1, 4096, 16, 128], false),
+                tensor(Dtype::F32, &[1, 16, 4096], false),
+                tensor(Dtype::F32, &[1, 16, 4096], false),
+                tensor(Dtype::F32, &[1, 16, 4096], false),
+                tensor(Dtype::F32, &[1, 4096, 64], false),
+                tensor(Dtype::F32, &[1, 4096, 64], false),
+                tensor(Dtype::F32, &[1, 4096, 64], false),
+                tensor(Dtype::F32, &[1, 4096, 64], false),
+            ],
+            results: vec![
+                tensor(Dtype::F32, &[1, 4096, 16, 128], false),
+                tensor(Dtype::F32, &[1, 4096, 4, 128], false),
+                tensor(Dtype::F32, &[1, 4096, 4, 128], false),
+            ],
+            attrs: vec![
+                ("direction".into(), AttrValue::Str("backward".into())),
+                ("layout".into(), AttrValue::Str("bshd".into())),
+                ("heads".into(), AttrValue::I64(16)),
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(0.08838834764831845)),
+                ("rope".into(), AttrValue::Str("half".into())),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(rope_plan) = plan_region(&rope_req).expect("sm103 d128 rope bwd plan") else {
+            panic!("sm_103a B=1 S=4096 H16/4 D=128 BF16 RoPE backward must be accepted");
+        };
+        let Stage4FamilyPlan::Attention { dq_tile: Some((_, _, dq_st)), .. } =
+            Stage4FamilyPlan::decode(&rope_plan.backend_config).unwrap()
+        else {
+            panic!("expected Attention plan with independent dq_tile");
+        };
+        assert!(dq_st >= 2, "BackwardDq must keep >=2 stages when 2 stages fit in SMEM (got {dq_st})");
+        let rope_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: rope_plan.backend_config,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[1, 4096, 16, 128], true),
+                tensor(Dtype::Bf16, &[1, 4096, 4, 128], true),
+                tensor(Dtype::Bf16, &[1, 4096, 4, 128], true),
+                tensor(Dtype::Bf16, &[1, 4096, 16, 128], true),
+                tensor(Dtype::F32, &[1, 16, 4096], true),
+                tensor(Dtype::F32, &[1, 16, 4096], true),
+                tensor(Dtype::F32, &[1, 16, 4096], true),
+                tensor(Dtype::F32, &[1, 4096, 64], true),
+                tensor(Dtype::F32, &[1, 4096, 64], true),
+                tensor(Dtype::F32, &[1, 4096, 64], true),
+                tensor(Dtype::F32, &[1, 4096, 64], true),
+            ],
+            results: vec![
+                tensor(Dtype::F32, &[1, 4096, 16, 128], true),
+                tensor(Dtype::F32, &[1, 4096, 4, 128], true),
+                tensor(Dtype::F32, &[1, 4096, 4, 128], true),
+            ],
+            output_aliases: rope_plan.output_aliases,
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .expect("sm_103a B=1 S=4096 H16/4 D=128 BF16 RoPE backward must compile cleanly through both launches");
+        assert_eq!(rope_compiled.launches.len(), 2);
     }
 }
