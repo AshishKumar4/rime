@@ -927,7 +927,7 @@ structure codegen.legalize.LegalizedIsaPlan where
   cta_group_size : Std.U32
 
 /-- [rime_ptx::codegen::recurrence::RecurrenceStage]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 92:0-99:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 116:0-123:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.recurrence.RecurrenceStage where
@@ -936,7 +936,7 @@ inductive codegen.recurrence.RecurrenceStage where
 | ChunkOutput : codegen.recurrence.RecurrenceStage
 
 /-- [rime_ptx::codegen::recurrence::DecayKind]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 103:0-107:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 127:0-131:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.recurrence.DecayKind where
