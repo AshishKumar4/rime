@@ -26,7 +26,9 @@ pub(crate) fn recognize(program: &mut Program, device: &DeviceTarget, determinis
     let options = RewriteOptions { deterministic, ..RewriteOptions::default() };
     for body in running(program) {
         let read = Read::of(program, body);
-        let admitted = |_: &Replacement, plan: &RegionPlanResponse| stored_by_rows(plan);
+        let admitted = |found: &Replacement, plan: &RegionPlanResponse| {
+            stored_by_rows(plan) && read.can_splice(program, found)
+        };
         let plan = rewrite_graph_admitted_with(&read.graph, *device, &options, admitted)
             .map_err(|why| Error::internal(format!("Rime's recognition: {why}")))?;
         if plan.replacements.is_empty() {
@@ -141,6 +143,92 @@ impl Read {
         self.nodes.push(None);
     }
 
+    /// Whether `found` can form a self-contained fallback definition in `program` without leaving
+    /// any surviving node reading a value removed by `found`. Used inside the recognition admission
+    /// callback so unspliceable replacements (including coupled multi-replacement groups) are
+    /// declined atomically before any node is claimed.
+    fn can_splice(&self, program: &Program, found: &Replacement) -> bool {
+        let Some(removed) = found.replaced_nodes.iter().map(|node| self.nodes[node.0 as usize]).collect::<Option<Vec<usize>>>() else {
+            return false;
+        };
+        if removed.is_empty() {
+            return false;
+        }
+        for slot in &found.operands {
+            let Some(id) = slot.value else {
+                return false;
+            };
+            let value = self.values[id.0 as usize];
+            if element(slot.dtype) != Some(program.values[value].element) {
+                return false;
+            }
+        }
+        let Some(order) = self.definition_nodes(program, found, &removed) else {
+            return false;
+        };
+        let body = &program.bodies[self.body];
+        let made_in_def: HashSet<Value> = order.iter().flat_map(|nth| body.nodes[*nth].results.iter().copied()).collect();
+        for slot in &found.results {
+            if element(slot.dtype).is_none() {
+                return false;
+            }
+            if let Some(id) = slot.value
+                && !made_in_def.contains(&self.values[id.0 as usize])
+            {
+                return false;
+            }
+        }
+        let removed_set: HashSet<usize> = removed.iter().copied().collect();
+        let kept_results: HashSet<Value> = found.results.iter().filter_map(|slot| slot.value).map(|id| self.values[id.0 as usize]).collect();
+        let erased: HashSet<Value> = removed
+            .iter()
+            .flat_map(|nth| body.nodes[*nth].results.iter().copied())
+            .filter(|v| !kept_results.contains(v))
+            .collect();
+        if !erased.is_empty() {
+            if body.results.iter().any(|v| erased.contains(v)) {
+                return false;
+            }
+            for (nth, node) in body.nodes.iter().enumerate() {
+                if removed_set.contains(&nth) {
+                    continue;
+                }
+                if node.operands.iter().chain(&node.captures).any(|v| erased.contains(v)) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Nodes of `self.body` forming a self-contained fallback definition for `found` from its
+    /// `bound` operands (`None` when a required input cannot be recomputed from `node_alone` ops).
+    fn definition_nodes(&self, program: &Program, found: &Replacement, removed: &[usize]) -> Option<Vec<usize>> {
+        let body = &program.bodies[self.body];
+        let maker: HashMap<Value, usize> = body.nodes.iter().enumerate()
+            .flat_map(|(nth, node)| node.results.iter().map(move |value| (*value, nth))).collect();
+        let bound: HashSet<Value> = found.operands.iter().filter_map(|slot| slot.value).map(|id| self.values[id.0 as usize]).collect();
+        let mut taken: HashSet<usize> = removed.iter().copied().collect();
+        let mut left: Vec<Value> = removed.iter().flat_map(|nth| body.nodes[*nth].operands.iter().chain(&body.nodes[*nth].captures)).copied().collect();
+        while let Some(value) = left.pop() {
+            if bound.contains(&value) {
+                continue;
+            }
+            let &nth = maker.get(&value)?;
+            if taken.contains(&nth) {
+                continue;
+            }
+            if !node_alone(&body.nodes[nth]) {
+                return None;
+            }
+            taken.insert(nth);
+            left.extend(body.nodes[nth].operands.iter().copied());
+        }
+        let mut order: Vec<usize> = taken.into_iter().collect();
+        order.sort_unstable();
+        Some(order)
+    }
+
     /// `found` as the body takes it: its composite in place of the nodes it removes, its operands and results reshaped
     /// where the composite has them otherwise, and its definition those nodes, each result it has of no value zeros.
     fn splice(&self, program: &mut Program, found: &Replacement) -> Result<Option<Splice>, Error> {
@@ -149,6 +237,9 @@ impl Read {
         let mut removed = removed.ok_or_else(|| broken("it replaces a value from around the body"))?;
         removed.sort_unstable();
         let at = *removed.last().ok_or_else(|| broken("it replaces nothing"))?;
+        let Some(order) = self.definition_nodes(program, found, &removed) else {
+            return Ok(None);
+        };
         // What the composite makes anew was made where the region's own was, or else where the region's root was.
         let root = program.bodies[self.body].nodes[at].results.iter().find_map(|value| program.origins.get(value)).cloned();
         let mut before = Vec::new();
@@ -167,33 +258,7 @@ impl Read {
                 operands.push(reshaped);
             }
         }
-        // Its definition reads its operands as its arguments, and makes again of them what else the nodes it removes
-        // read around them: constants, and what a prologue they share with others computes. Where something they read
-        // is made of nothing it has, it has no definition of its own, and the nodes stay as they are.
         let body = &program.bodies[self.body];
-        let maker: HashMap<Value, usize> = body.nodes.iter().enumerate()
-            .flat_map(|(nth, node)| node.results.iter().map(move |value| (*value, nth))).collect();
-        let bound: HashSet<Value> = found.operands.iter().filter_map(|slot| slot.value).map(|id| self.values[id.0 as usize]).collect();
-        let mut taken: HashSet<usize> = removed.iter().copied().collect();
-        let mut left: Vec<Value> = removed.iter().flat_map(|nth| body.nodes[*nth].operands.iter().chain(&body.nodes[*nth].captures)).copied().collect();
-        while let Some(value) = left.pop() {
-            if bound.contains(&value) {
-                continue;
-            }
-            let Some(&nth) = maker.get(&value) else {
-                return Ok(None);
-            };
-            if taken.contains(&nth) {
-                continue;
-            }
-            if !node_alone(&body.nodes[nth]) {
-                return Ok(None);
-            }
-            taken.insert(nth);
-            left.extend(body.nodes[nth].operands.iter().copied());
-        }
-        let mut order: Vec<usize> = taken.into_iter().collect();
-        order.sort_unstable();
         let mut inside: Vec<Node> = order.iter().map(|nth| body.nodes[*nth].clone()).collect();
         // Each operand read as its argument, reshaped back where the composite has it otherwise.
         let mut own: HashMap<Value, Value> = HashMap::new();

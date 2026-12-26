@@ -15,6 +15,7 @@ pub mod hook_build;
 pub mod ir;
 pub mod product_fusion;
 pub mod recognize;
+pub mod rms_split_fusion;
 pub mod row_hook_fusion;
 
 use std::cell::RefCell;
@@ -131,6 +132,24 @@ where
         state.commit_replacement(graph, rep, check);
         true
     };
+    let admit_group = |dependents: &[Replacement], producer: &Replacement| -> bool {
+        if !admit(producer) || dependents.iter().any(|r| !admit(r)) {
+            return false;
+        }
+        let mut staged = contracted.borrow().clone();
+        for rep in dependents {
+            let Some(check) = staged.check_replacement(graph, &index, rep) else {
+                return false;
+            };
+            staged.commit_replacement(graph, rep, check);
+        }
+        let Some(prod_check) = staged.check_replacement(graph, &index, producer) else {
+            return false;
+        };
+        staged.commit_replacement(graph, producer, prod_check);
+        *contracted.borrow_mut() = staged;
+        true
+    };
     let mut replacements: Vec<Replacement> = Vec::new();
 
     if options.recognize_patterns {
@@ -139,6 +158,17 @@ where
         }
     }
     if options.fuse_products {
+        for rep in rms_split_fusion::split_row_norms(
+            graph,
+            &index,
+            target,
+            options,
+            &admit,
+            &admit_group,
+            &mut claimed,
+        ) {
+            replacements.push(rep);
+        }
         for rep in product_fusion::fuse_products(graph, &index, target, options, &safe_admit, &mut claimed) {
             replacements.push(rep);
         }
@@ -182,6 +212,7 @@ struct ApprovedContraction {
 /// Every local/chain replacement whose operand producers all precede `min_rep_ord` checks and
 /// commits in `O(|replaced_nodes| + |operands|)` with zero graph traversal; overlapping multi-branch
 /// contractions bound BFS and topological repair strictly to `[min_rep_ord, max_prod_ord]`.
+#[derive(Clone)]
 struct ContractedDag {
     node_to_rep: Vec<Option<usize>>,
     single_ord: Vec<usize>,

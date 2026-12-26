@@ -2549,6 +2549,7 @@ def codegen_emit_row_norm_ptx(
     stat_is_inv: bool = False,
     epilogue_hook: str | None = None,
     hook: str | None = None,
+    emit_msq: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_swiglu_ptx(
     target_sm: str,
@@ -2639,6 +2640,7 @@ def codegen_emit_gated_read_ptx(
     row_width_hint: int = 2048,
     hook: str | None = None,
     hook_outs: str | None = None,
+    streams_prologue: str | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_block_quantize_ptx(
     target_sm: str,

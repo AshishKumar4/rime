@@ -101,6 +101,10 @@ pub struct RowNormOperands<'a> {
     pub branch_dtype: Option<ReductionIoDType>,
     /// Forward only: caller supplies pre-computed per-row `sum(x^2)` (`f32[R]`), skipping Pass 1.
     pub has_total: bool,
+    /// Forward stats-only RMSNorm only: also write `msq = mean(x^2) + eps` to `p_stat1`
+    /// alongside `inv_rms` in `p_stat0` so split consumers and escaped residuals preserve exact
+    /// `msq` semantics and tuple arity.
+    pub emit_msq: bool,
     /// Backward full RMSNorm only: `p_stat0` holds forward `inv_rms = rsqrt(msq)` (e.g. from
     /// `row_norm_fwd(epilogue="stats_only")`) instead of `msq`, skipping `rsqrt`/`rcp`.
     pub stat_is_inv: bool,
@@ -167,6 +171,13 @@ fn validate_row_norm_operands(
             || !matches!(spec.residual, ResidualMode::None)
             || spec.gate_form.is_gate_first()
             || !matches!(spec.epilogue, RowNormEpilogue::Plain))
+    {
+        return Err(RowSpecError::InvalidChainConfig);
+    }
+    if ops.emit_msq
+        && (backward
+            || !matches!(spec.kind, RowNormKind::RmsNorm)
+            || !matches!(spec.epilogue, RowNormEpilogue::StatsOnly))
     {
         return Err(RowSpecError::InvalidChainConfig);
     }
@@ -335,6 +346,9 @@ fn norm_kernel_name(
     }
     if ops.has_total {
         ext.push_str("_tot");
+    }
+    if ops.emit_msq {
+        ext.push_str("_msq");
     }
     if ops.stat_is_inv {
         ext.push_str("_sinv");
@@ -620,7 +634,8 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
         body.push("ld.param.u64 %rd_stream, [p_stream]; cvta.to.global.u64 %rd_stream, %rd_stream;".into());
     }
     body.push("ld.param.u64 %rd_stat0, [p_stat0]; cvta.to.global.u64 %rd_stat0, %rd_stat0;".into());
-    if is_ln {
+    let has_stat1 = is_ln || (is_stats_only && ops.emit_msq);
+    if has_stat1 {
         body.push("ld.param.u64 %rd_stat1, [p_stat1]; cvta.to.global.u64 %rd_stat1, %rd_stat1;".into());
     }
     if is_fp8 {
@@ -1245,6 +1260,10 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
         body.push("st.global.f32 [%rd_optr], %f_mean;".into());
         body.push("add.u64 %rd_optr, %rd_stat1, %rd_stat_off;".into());
         body.push("st.global.f32 [%rd_optr], %f_msq;".into());
+    } else if is_stats_only && ops.emit_msq {
+        body.push("st.global.f32 [%rd_optr], %f_inv;".into());
+        body.push("add.u64 %rd_optr, %rd_stat1, %rd_stat_off;".into());
+        body.push("st.global.f32 [%rd_optr], %f_msq;".into());
     } else if is_stats_only {
         body.push("st.global.f32 [%rd_optr], %f_inv;".into());
     } else {
@@ -1515,7 +1534,7 @@ fn build_norm_fwd_abi_and_params(
     param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
     scalar_rules.push(ScalarParamRule::Any);
     ret_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_r, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-    if is_ln {
+    if is_ln || (is_stats_only && ops.emit_msq) {
         params.push(PtxParam { name: "p_stat1".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
         scalar_rules.push(ScalarParamRule::Any);
