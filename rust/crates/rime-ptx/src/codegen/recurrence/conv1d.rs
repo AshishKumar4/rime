@@ -168,6 +168,26 @@ fn channel_registers(taps: u32, backward: bool, accurate: bool) -> u64 {
     }
 }
 
+/// A thread's share of the register file at the residency the conv loads need.
+fn register_budget(facts: NvidiaTargetFacts) -> u32 {
+    let active = (facts.resident_threads * 3 / 8).max(1);
+    facts.thread_registers.min(facts.block_registers / active)
+}
+
+/// Independent fp32 totals per lane for the second pass over tap and
+/// bias partials. Reserve a load beside each total, plus the index and
+/// address registers of the sums launch. Fold a power of two in pairs.
+/// The compensated form keeps its single serial recurrence.
+fn sum_streams(facts: NvidiaTargetFacts, vec: u32, accurate: bool) -> u32 {
+    if accurate {
+        return 1;
+    }
+    let budget = register_budget(facts);
+    let scalar = 2 * 9 + 10;
+    let streams = budget.saturating_sub(scalar) / (2 * vec);
+    1 << streams.max(1).ilog2()
+}
+
 /// The program layout of `spec` on `facts` (`ConvLayout`), the backward's where `backward`: `vec` the
 /// narrowest adjacent channels a thread whose warp's transfer fills an L1 line (two 16-bit channels, one fp32),
 /// wider where a normalized head of more than a warp's lines takes it, each piece's width and head a whole
@@ -199,9 +219,7 @@ pub fn derive_conv1d_layout(
         return Err(RecurrencePlanError::InvalidDimensions);
     }
     let base_threads = plan.threads_per_block;
-    // A thread's share of the register file at three eighths of the multiprocessor's resident threads (six
-    // programs of 128 threads on a 2048-thread multiprocessor: the residency the conv's loads want in flight).
-    let budget = facts.block_registers / (facts.resident_threads * 3 / 8).max(1);
+    let budget = register_budget(facts);
     // A walk whose taps and window one channel's registers cannot hold at all streams them from memory: its
     // registers then a channel's few values beside its scalars, whatever its taps.
     // A packed walk (`documents`) also holds each window input's document and, the backward, each later token's,
@@ -286,7 +304,16 @@ pub fn derive_conv1d_layout(
     }
     let length = req.seq_len;
     let fewest = length.div_ceil(if backward { CUDA_MAX_GRID_YZ } else { CUDA_MAX_GRID_YZ / blocks });
-    let tokens = length.div_ceil(spans_wanted).max(length.min(taps.saturating_mul(8))).max(fewest).max(1);
+    let mut target = length.div_ceil(spans_wanted);
+    if backward && !req.accurate {
+        // Balance the two serial depths: tokens in a span and partials
+        // per accumulator in the second pass. More spans also expose more
+        // independent channel blocks when the first pass is bandwidth bound.
+        let streams = sum_streams(facts, vec, false);
+        let terms = (u64::from(req.batch) * u64::from(length)).div_ceil(u64::from(streams));
+        target = target.min(terms.isqrt() as u32);
+    }
+    let tokens = target.max(length.min(taps.saturating_mul(8))).max(fewest).max(1);
     let spans = length.div_ceil(tokens);
     // A walk's positions are `u32` registers, one wrapped below zero naming the history before the call
     // (`emit_window_input`): the furthest, a backward's last span's past its tokens, and its history slot, held.
@@ -1950,7 +1977,9 @@ pub fn emit_depthwise_conv1d_bwd_sums_ptx_with_facts(
     let programs = req.batch * layout.spans;
     let row_bytes = block_row_bytes(&layout);
     let lane = |prefix: &str| -> Vec<String> { (0..vec).map(|v| format!("{prefix}{v}")).collect() };
-    let (terms, totals, comps) = (lane("%f_term"), lane("%f_sum"), lane("%f_comp"));
+    let streams = sum_streams(facts, vec, req.accurate).min(1 << programs.ilog2());
+    let totals: Vec<_> = (0..streams).map(|i| lane(&format!("%f_sum{i}_"))).collect();
+    let (terms, comps) = (lane("%f_term"), lane("%f_comp"));
     let mut body = Vec::with_capacity(64);
     body.push("// Stage 4 causal depthwise conv1d backward: a block's tap or bias sums, program by program".into());
     for (param, reg) in [("p_scratch", "%rd_scratch"), ("p_dw", "%rd_dw")]
@@ -1972,21 +2001,45 @@ pub fn emit_depthwise_conv1d_bwd_sums_ptx_with_facts(
     body.push(format!("mul.wide.u32 %rd_k, %r_tid, {};", vec * 4));
     body.push("add.u64 %rd_el, %rd_el, %rd_k;".into());
     body.push("add.u64 %rd_sp, %rd_scratch, %rd_el;".into());
-    for name in totals.iter().chain(&comps) {
+    for name in totals.iter().flatten().chain(&comps) {
         body.push(format!("mov.f32 {name}, 0f00000000;"));
     }
-    body.push("mov.u32 %r_p, 0;".into());
-    body.push("L_P:".into());
-    emit_scratch_lanes(&mut body, false, "%rd_sp", &terms);
-    for (v, term) in terms.iter().enumerate() {
-        emit_accumulate(&mut body, &totals[v], req.accurate.then_some(comps[v].as_str()), term);
+    let stride = u64::from(layout.blocks) * u64::from(slots) * row_bytes;
+    let add = |body: &mut Vec<String>, lane: &[String]| {
+        emit_scratch_lanes(body, false, "%rd_sp", &terms);
+        for (v, term) in terms.iter().enumerate() {
+            emit_accumulate(body, &lane[v], req.accurate.then_some(comps[v].as_str()), term);
+        }
+        body.push(format!("add.u64 %rd_sp, %rd_sp, {stride};"));
+    };
+    let trips = programs / streams;
+    if trips > 1 {
+        body.push("mov.u32 %r_p, 0;".into());
+        body.push("L_P:".into());
     }
-    body.push(format!("add.u64 %rd_sp, %rd_sp, {};", u64::from(layout.blocks) * u64::from(slots) * row_bytes));
-    body.push("add.u32 %r_p, %r_p, 1;".into());
-    body.push(format!("setp.lt.u32 %p_more, %r_p, {programs};"));
-    body.push("@%p_more bra L_P;".into());
+    for lane in &totals {
+        add(&mut body, lane);
+    }
+    if trips > 1 {
+        body.push("add.u32 %r_p, %r_p, 1;".into());
+        body.push(format!("setp.lt.u32 %p_more, %r_p, {trips};"));
+        body.push("@%p_more bra L_P;".into());
+    }
+    for lane in &totals[..(programs % streams) as usize] {
+        add(&mut body, lane);
+    }
+    let mut half = totals.len() / 2;
+    while half > 0 {
+        for i in 0..half {
+            for (left, right) in totals[i].iter().zip(&totals[i + half]) {
+                body.push(format!("add.f32 {left}, {left}, {right};"));
+            }
+        }
+        half /= 2;
+    }
+    let sums = &totals[0];
     if req.accurate {
-        for (sum, comp) in totals.iter().zip(&comps) {
+        for (sum, comp) in sums.iter().zip(&comps) {
             body.push(format!("sub.f32 {sum}, {sum}, {comp};"));
         }
     }
@@ -2000,7 +2053,7 @@ pub fn emit_depthwise_conv1d_bwd_sums_ptx_with_facts(
     body.push("cvt.u64.u32 %rd_k, %r_slot;".into());
     body.push("add.u64 %rd_el, %rd_el, %rd_k;".into());
     body.push(format!("mad.lo.u64 %rd_ptr, %rd_el, {}, %rd_dw;", spec.taps_dtype.element_bytes()));
-    for (v, total) in totals.iter().enumerate() {
+    for (v, total) in sums.iter().enumerate() {
         emit_element_store(&mut body, total, v as u32 * count, spec.taps_dtype);
     }
     if req.has_bias {
@@ -2008,16 +2061,16 @@ pub fn emit_depthwise_conv1d_bwd_sums_ptx_with_facts(
         body.push("L_BIAS:".into());
         body.push(format!("mul.wide.u32 %rd_el, %r_c, {};", spec.bias_dtype.element_bytes()));
         body.push("add.u64 %rd_ptr, %rd_db, %rd_el;".into());
-        for (v, total) in totals.iter().enumerate() {
+        for (v, total) in sums.iter().enumerate() {
             emit_element_store(&mut body, total, v as u32, spec.bias_dtype);
         }
     }
     body.push("L_EXIT:".into());
     body.push("ret;".into());
     let mut f32_names: Vec<String> = ["%f_ky", "%f_kt"].map(String::from).to_vec();
-    for names in [&terms, &totals, &comps] {
-        f32_names.extend(names.iter().cloned());
-    }
+    f32_names.extend(terms);
+    f32_names.extend(totals.into_iter().flatten());
+    f32_names.extend(comps);
     let reg_decls = lane_registers(
         ["%p_more", "%p_bias", "%p_sel", "%p_live"].map(String::from).to_vec(),
         ["%r_tid", "%r_blk", "%r_slot", "%r_p", "%r_fb", "%r_st", "%r_w", "%r_lb", "%r_cl", "%r_c"]
