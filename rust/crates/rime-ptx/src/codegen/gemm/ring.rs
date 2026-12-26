@@ -1451,24 +1451,84 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 body.push(format!("mul.f32 %f{i}, %f{i}, {sc_reg};"));
             }
         } else if needs_elem_ops {
-            for i in 0..chunk {
-                let reg = format!("%f{i}");
-                body.push(format!("add.u32 %r_c1, %r_gcol, {i};"));
-                body.push("setp.lt.u32 %p_col_ok, %r_c1, %r_ldo;".into());
-                body.push("and.pred %p_store, %p_row_ok, %p_col_ok;".into());
-                body.push(format!("@!%p_store bra L_EPM_{i};"));
-                emit_apply_epilogue_input_scales_f32(
-                    body, &reg, "%r_c1", epilogue_scales, b_col_ptr,
-                );
-                let kept = Some(Kept { column: i, width: chunk });
-                let out = epilogue_element(
-                    body, req, round_pre_act, hooked, &[reg.as_str()], element, kept, bias_ptr, res_ptr,
-                    acc_in_ptr,
-                );
-                if out != reg {
-                    body.push(format!("mov.f32 {reg}, {out};"));
+            if let Some(hooked) = hooked
+                && !epilogue_scales.has_input_scales()
+                && chunk.is_multiple_of(4)
+            {
+                let vlen = if chunk.is_multiple_of(8) { 8u32 } else { 4u32 };
+                let held = hooked.held(crate::codegen::hooks::emit::Run {
+                    along: crate::codegen::hooks::Coordinate::Col,
+                    length: vlen as u16,
+                });
+                let vec_sides = hooked.col_vector_sides(vlen);
+                for sub in (0..chunk).step_by(vlen as usize) {
+                    if sub == 0 {
+                        body.push("mov.u32 %r_c1, %r_gcol;".into());
+                    } else {
+                        body.push(format!("add.u32 %r_c1, %r_gcol, {sub};"));
+                    }
+                    body.push("setp.lt.u32 %p_col_ok, %r_c1, %r_ldo;".into());
+                    body.push("and.pred %p_store, %p_row_ok, %p_col_ok;".into());
+                    body.push(format!("@!%p_store bra L_EPSUB_{sub};"));
+                    hooked.hold(body, &["%f0"], element, req.accurate, &held);
+                    if !vec_sides.is_empty() {
+                        hooked.load_col_vector_sides(body, element, &vec_sides, vlen, &format!("EP{sub}"));
+                    }
+                    for e in 0..vlen {
+                        let i = sub + e;
+                        let reg = format!("%f{i}");
+                        body.push(format!("add.u32 %r_c1, %r_gcol, {i};"));
+                        body.push("setp.lt.u32 %p_col_ok, %r_c1, %r_ldo;".into());
+                        body.push(format!("@!%p_col_ok bra L_EPM_{i};"));
+                        let kept = Some(Kept { column: i, width: chunk });
+                        let out = hooked.element_held_preloaded(
+                            body,
+                            &[reg.as_str()],
+                            element,
+                            req.accurate,
+                            &held,
+                            &vec_sides,
+                            e,
+                            kept,
+                        );
+                        if out != reg {
+                            body.push(format!("mov.f32 {reg}, {out};"));
+                        }
+                        if let Some(acc_in) = acc_in_ptr {
+                            crate::codegen::gemm::epilogue::emit_accumulated(
+                                body,
+                                &reg,
+                                req.output_dtype,
+                                acc_in,
+                                element.stored,
+                                element.col,
+                                element.cols,
+                            );
+                        }
+                        body.push(format!("L_EPM_{i}:"));
+                    }
+                    body.push(format!("L_EPSUB_{sub}:"));
                 }
-                body.push(format!("L_EPM_{i}:"));
+            } else {
+                for i in 0..chunk {
+                    let reg = format!("%f{i}");
+                    body.push(format!("add.u32 %r_c1, %r_gcol, {i};"));
+                    body.push("setp.lt.u32 %p_col_ok, %r_c1, %r_ldo;".into());
+                    body.push("and.pred %p_store, %p_row_ok, %p_col_ok;".into());
+                    body.push(format!("@!%p_store bra L_EPM_{i};"));
+                    emit_apply_epilogue_input_scales_f32(
+                        body, &reg, "%r_c1", epilogue_scales, b_col_ptr,
+                    );
+                    let kept = Some(Kept { column: i, width: chunk });
+                    let out = epilogue_element(
+                        body, req, round_pre_act, hooked, &[reg.as_str()], element, kept, bias_ptr, res_ptr,
+                        acc_in_ptr,
+                    );
+                    if out != reg {
+                        body.push(format!("mov.f32 {reg}, {out};"));
+                    }
+                    body.push(format!("L_EPM_{i}:"));
+                }
             }
         }
         let regs: Vec<String> = (0..chunk).map(|i| format!("%f{i}")).collect();
@@ -2264,7 +2324,11 @@ fn build_ws_tcgen05_kernel(
             body.push(format!("@%p_empty bra L_{role}_GNEXT;"));
             body.push("sub.u32 %r_glen, %r_gend, %r_gstart;".into());
             body.push(format!("add.u32 %r_gtm, %r_glen, {};", plan.tile_m - 1));
-            body.push(format!("div.u32 %r_gtm, %r_gtm, {};", plan.tile_m));
+            if plan.tile_m.is_power_of_two() {
+                body.push(format!("shr.u32 %r_gtm, %r_gtm, {};", plan.tile_m.trailing_zeros()));
+            } else {
+                body.push(format!("div.u32 %r_gtm, %r_gtm, {};", plan.tile_m));
+            }
             body.push("mul.lo.u32 %r_gtiles, %r_gtm, %r_tn;".into());
             body.push("add.u32 %r_gtile_end, %r_gtile_base, %r_gtiles;".into());
             emit_bank_group(body, first);
@@ -3562,7 +3626,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         None => Vec::new(),
     };
     let full_arrivals = 2 + 31 * copied.len() as u32;
-    let copies_land_async = copied.iter().any(|(copy, _)| copy.aligned);
+    let copies_land_async = copied.iter().any(|(copy, _)| copy.cp_async_bytes().is_some());
     let mn_atoms = mn_major.map(|(a, b)| {
         (stage_atom_bytes(req.dtype, a.swizzle, local_m), stage_atom_bytes(req.dtype, b.swizzle, local_n))
     });
@@ -3909,7 +3973,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             body.push(format!("bra L_{tag}_TILE;"));
         };
         let emit_copier = |body: &mut Vec<String>, copy: MnCopy<'_>, tag: &str| {
-            let aligned = copy.aligned;
+            let async_copy = copy.cp_async_bytes().is_some();
             body.push("mov.u32 %r_stage, 0;".into());
             body.push("mov.u32 %r_par, 0;".into());
             emit_tgmm_init(body);
@@ -3933,7 +3997,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             emit_tgmm_mn_rows_copy(body, req.dtype, copy, (tile_k, 32), ("%r_sbase", "%r_t"), true, tag);
             body.push("shl.b32 %r_boff, %r_stage, 3;".into());
             body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
-            if aligned {
+            if async_copy {
                 // Each lane arrives once its copies land, so that it copies on without waiting for them.
                 body.push("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%r_bar];".into());
             } else {

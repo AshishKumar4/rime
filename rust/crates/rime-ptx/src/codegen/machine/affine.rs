@@ -803,20 +803,20 @@ fn classify_global_access(inst: &PtxInst<u32>, regs: &[Sym]) -> Option<GlobalAcc
                 reads_prior: !matches!(inst, PtxInst::StoreReleaseU32 { .. }),
             })
         }
-        PtxInst::CpAsync { src, src_bytes, .. } => {
+        PtxInst::CpAsync { src, bytes: cp_bytes, src_bytes, .. } => {
             let bytes = match src_bytes {
-                None => 16,
+                None => *cp_bytes,
                 Some(op) => match regs[reg_of(op) as usize].is_const_int() {
                     Some(0) => return None,
-                    Some(n) if n <= 16 => n as u32,
-                    _ => 16,
+                    Some(n) if n <= u64::from(*cp_bytes) => n as u32,
+                    _ => *cp_bytes,
                 },
             };
             Some(GlobalAccess {
                 base_reg: reg_of(&src.base),
                 offset: src.offset,
                 bytes,
-                align: 16,
+                align: *cp_bytes,
                 write: false,
                 reads_prior: true,
             })

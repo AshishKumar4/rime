@@ -1498,6 +1498,8 @@ impl Audit<'_> {
         let ctas: u64 = self.abi.grid_rules.iter().map(fixed).product();
         // Phases completed at the previous length, until that stops growing or parities repeated.
         let mut growing = Vec::new();
+        let mut tile_dims = Vec::new();
+        let mut step_dims = Vec::new();
         for &i in &looped {
             let few = self.run_long(i, SHORT_RUNS[0])?;
             let more = self.run_long(i, SHORT_RUNS[1])?;
@@ -1507,14 +1509,36 @@ impl Audit<'_> {
             let free = self.free[i];
             let tiles = free.size(Extent::Tiles(SHORT_RUNS[1])).div_ceil(free.stated_tile().unwrap_or(1));
             if ctas > 1 && more.trip <= few.trip && (!waits_more || ctas < tiles) {
+                tile_dims.push(i);
                 // A tile only a multiple states may be many of it, as a guessed one may be many elements.
                 let scale = if free.tile.is_some() || self.steers(free.at) { 1 } else { 64 };
                 self.run_long(i, TILES_PER_CTA * ctas * scale)?;
+            } else if more.trip > few.trip {
+                step_dims.push(i);
             }
             let grows_phases = more.phases < REPEATED_PHASES && more.phases != few.phases;
             let grows_ring = !self.coverage.pipelines.turned_over() && more.trip > few.trip;
             if grows_phases || grows_ring {
                 growing.push((i, more.phases, more.trip));
+            }
+        }
+        // A fixed-grid persistent kernel whose TMA box is narrower than its tile (e.g. single-row A or an N-minor
+        // swizzle atom) or whose split-K skips empty splits at 1 K-tile may not assign two non-empty tiles to any CTA
+        // in the single-axis sweeps above. Give each tile axis enough boxes for `TILES_PER_CTA` full tiles per CTA
+        // with non-trivial depth along the step axes whenever tensor memory has not yet turned over.
+        if ctas > 1 && self.coverage.pipelines.idle_tmem() {
+            for &i in &tile_dims {
+                if !self.coverage.pipelines.idle_tmem() {
+                    break;
+                }
+                let box_elems = self.free[i].stated_tile().unwrap_or(1).max(1);
+                let atom_mult = 256u64.div_ceil(box_elems);
+                let mut shape = vec![Extent::Whole(1); self.free.len()];
+                for &k in &step_dims {
+                    shape[k] = Extent::Whole(LONG_RUNS[0]);
+                }
+                shape[i] = Extent::Tiles(TILES_PER_CTA * ctas * atom_mult);
+                self.run_shapes(&[(shape, Values::Ordinary)])?;
             }
         }
         // A mask or the integer operands may leave a loop one step where the launches above ran it.
@@ -1580,11 +1604,16 @@ impl Audit<'_> {
     /// of offsets tells apart.
     fn steers(&self, at: DimRef) -> bool {
         let integers = |spec: &FormalBufferSpec| dtype_of(self.abi, spec).is_some_and(is_integer);
-        let offsets = |rule: &DimConstraint| {
-            matches!(rule, DimConstraint::AddArgDim { arg, dim, .. } if arg_dim(*arg, *dim) == at)
+        let offsets = |rule: DimConstraint| {
+            matches!(rule, DimConstraint::AddArgDim { arg, dim, .. } if arg_dim(arg, dim) == at)
         };
         integers(spec_of(self.abi, at))
-            || self.abi.arg_specs.iter().any(|spec| integers(spec) && spec.dims[..rank_of(spec)].iter().any(offsets))
+            || self.abi.arg_specs.iter().any(|spec| {
+                integers(spec)
+                    && (0..rank_of(spec))
+                        .filter_map(|dim| effective_dim_rule(spec, dim as u8))
+                        .any(offsets)
+            })
     }
 
     /// Launches with `tiles` tiles along the free dimension `i` and one along the others; how far they got.

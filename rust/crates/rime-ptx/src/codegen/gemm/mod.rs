@@ -1685,6 +1685,8 @@ mod tests {
         let (table_a, table_x) = (table(m_a, 7, 5), table(m_src, 11, 17));
         for (target_sm, n, k, gather_mode, splits, loads) in [
             (TargetSm::Sm100a, 128usize, 12usize, GemmGatherMode::None, 1u32, "_mnb"),
+            (TargetSm::Sm100a, 128, 10, GemmGatherMode::None, 1, "_mnb"),
+            (TargetSm::Sm100a, 128, 260, GemmGatherMode::None, 2, "_mnb"),
             (TargetSm::Sm100a, 100, 64, GemmGatherMode::None, 2, "_mna"),
             (TargetSm::Sm100a, 128, 64, GemmGatherMode::GatheredSteps, 1, "_mnb"),
             (TargetSm::Sm100a, 256, 128, GemmGatherMode::GatheredSteps, 2, "_mnb"),
@@ -1720,6 +1722,20 @@ mod tests {
             let kern = emit_grouped_tgmm_ptx_with_facts(spec, facts).unwrap_or_else(|e| panic!("{case}: {e:?}"));
             let name = &kern.module.kernels[0].name;
             assert!(name.contains(&format!("{loads}_")), "{case}: {name}");
+            if (loads.contains('a') && !(n * 2).is_multiple_of(16) && (n * 2).is_multiple_of(4))
+                || (loads.contains('b') && !(k * 2).is_multiple_of(16) && (k * 2).is_multiple_of(4))
+            {
+                let stmts = kern.module.kernels[0].body.stmts().unwrap();
+                assert!(
+                    stmts.iter().any(|s| matches!(
+                        s,
+                        crate::codegen::inst::PtxStmt::Inst(
+                            crate::codegen::inst::PtxInst::CpAsync { bytes: 4 | 8, .. }
+                        )
+                    )),
+                    "{case}: expected 4B/8B cp.async.ca instruction"
+                );
+            }
             let plan = derive_gemm_plan(req, facts).unwrap();
             assert_eq!(plan.uses_tma, !loads.contains('a'), "{case}: dY by TMA");
             assert_eq!(plan.b_uses_tma, !loads.contains('b'), "{case}: X by TMA");
@@ -2161,6 +2177,38 @@ mod tests {
                 assert_eq!(finished.buffers[scales_at], alone.buffers[scales_at], "{label}: scales");
                 assert!(alone.buffers[scales_at].iter().any(|scale| *scale != 0), "{label}: no scale was stored");
             }
+            // Wide N=512 on Sm103a reaches `grid.y = 2` exact-count quantized finish (`col_blocks > 1`).
+            let sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+            let wide_pair = emit_stage4_gemm_pair(
+                Stage4GemmSpec {
+                    target_sm: TargetSm::Sm103a,
+                    req: GemmPlanRequest {
+                        m: 128,
+                        n: 512,
+                        k: 256,
+                        output_dtype,
+                        tiled_scales: false,
+                        persistent: false,
+                        uses_pdl: false,
+                        requested_tile_m: 128,
+                        requested_tile_n: 64,
+                        requested_tile_k: 64,
+                        requested_stages: 2,
+                        requested_splits: 2,
+                        ..base_stage4_req()
+                    },
+                    b_kn: false,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                sm103,
+                Hooks::default(),
+            )
+            .unwrap()
+            .expect("wide quantized split pair");
+            assert_eq!(wide_pair.finish.formal_abi.grid_rules[1], GridDimRule::Fixed(2));
         }
     }
 

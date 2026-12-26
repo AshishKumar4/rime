@@ -5049,8 +5049,8 @@ impl<'a> Machine<'a> {
                 }
                 Ok(Next::Advance)
             }
-            PtxInst::CpAsync { dst, src, src_bytes } => {
-                self.copy_async((c, w), pc, mask, (dst, src, src_bytes.as_ref()))?;
+            PtxInst::CpAsync { dst, src, bytes, src_bytes } => {
+                self.copy_async((c, w), pc, mask, (dst, src, *bytes, src_bytes.as_ref()))?;
                 Ok(Next::Advance)
             }
             PtxInst::CpAsyncCommit => {
@@ -6223,31 +6223,31 @@ impl<'a> Machine<'a> {
 
     // --- asynchronous engines -----------------------------------------------------------------
 
-    /// `cp.async` of 16 bytes by each lane of `mask`.
+    /// `cp.async` of `cp_bytes` (4, 8, or 16) bytes by each lane of `mask`.
     fn copy_async(
         &mut self,
         (c, w): (usize, usize),
         pc: usize,
         mask: u32,
-        (dst, src, src_bytes): (&Addr<u32>, &Addr<u32>, Option<&Operand<u32>>),
+        (dst, src, cp_bytes, src_bytes): (&Addr<u32>, &Addr<u32>, u32, Option<&Operand<u32>>),
     ) -> Step<()> {
         let warp = self.warp_comp(c, w) as usize;
         let size = match src_bytes {
             Some(size) => self.ctas[c].warps[w].regs.same(reg_of(size), mask),
-            None => Some(Val::known(16)),
+            None => Some(Val::known(u64::from(cp_bytes))),
         };
-        let size = size.filter(|size| size.is_known() && size.bits > 0).map(|size| (16, size.bits as u32));
+        let size = size.filter(|size| size.is_known() && size.bits > 0).map(|size| (cp_bytes, size.bits as u32));
         let reach = size
             .and_then(|size| self.reach((c, w), mask, src, size))
             .filter(|reach| self.unzeroed[reach.buffer].is_none());
         if let Some(tally) = self.tally.as_deref_mut() {
-            tally.shared(16 * u64::from(mask.count_ones()));
+            tally.shared(u64::from(cp_bytes) * u64::from(mask.count_ones()));
         }
         if let (Some(reach), Some(size)) = (&reach, size) {
             if let Some(tally) = self.tally.as_deref_mut() {
                 tally.requests(mask, &reach.at, size.1.into(), Global::Copy);
             }
-            self.note_move(reach.buffer, 16);
+            self.note_move(reach.buffer, cp_bytes);
             if self.launch.buffers[reach.buffer].is_scratch {
                 self.note_scratch_reach(reach.buffer, mask, &reach.at, size.1, ScratchUse::Read);
             }
@@ -6261,30 +6261,30 @@ impl<'a> Machine<'a> {
             let place = (c, w, lane);
             if reach.is_none() {
                 let from = self.global_addr(place, src);
-                let bytes = src_bytes.map_or(Val::known(16), |bytes| self.operand(place, bytes));
+                let bytes = src_bytes.map_or(Val::known(u64::from(cp_bytes)), |bytes| self.operand(place, bytes));
                 if bytes.is_known() && bytes.bits > 0 {
-                    self.check_global_access(src_base_reg, from, 16, bytes.bits as u32, false, false)?;
+                    self.check_global_access(src_base_reg, from, cp_bytes, bytes.bits as u32, false, false)?;
                     if let Some(tally) = self.tally.as_deref_mut().filter(|_| from.is_known()) {
                         tally.global(from.bits, bytes.bits, Global::Copy);
                     }
                 } else if !bytes.is_known() {
                     if self.may_scratch.get(src_base_reg as usize) == Some(&true) {
-                        self.check_global_access(src_base_reg, from, 16, 16, false, false)?;
+                        self.check_global_access(src_base_reg, from, cp_bytes, cp_bytes, false, false)?;
                     } else {
-                        self.check_global_aligned(from, 16)?;
+                        self.check_global_aligned(from, cp_bytes)?;
                     }
                 }
             }
             let at = self.shared_addr(place, dst)?;
-            self.check_aligned(at, 16)?;
-            spans.push((at, 16));
+            self.check_aligned(at, cp_bytes)?;
+            spans.push((at, cp_bytes));
         }
         // The lanes wait together, so each may wait for what any of them needs.
         let needed = self.load_needs((c, w), &spans, 1 << c)?;
         if let Some(batch) = &mut self.ctas[c].warps[w].copy_batch {
             join(&mut batch.needed, &needed);
         }
-        self.ctas[c].warps[w].copy_bytes += 16 * mask.count_ones();
+        self.ctas[c].warps[w].copy_bytes += cp_bytes * mask.count_ones();
         let mut left = mask;
         while left != 0 {
             // Lanes whose open groups are one, or that have none yet, copy under one ticket.
@@ -6301,7 +6301,7 @@ impl<'a> Machine<'a> {
                 self.note_copy((c, w), pc, (spans[0].0, ticket), needed.clone());
             }
             let access = self.ticket_access(ticket, Proxy::Generic);
-            let footprint = self.shared_places((c, w), dst, group).and_then(|at| self.footprint(group, &at, 16));
+            let footprint = self.shared_places((c, w), dst, group).and_then(|at| self.footprint(group, &at, cp_bytes));
             if let Some(footprint) = footprint.filter(|footprint| self.may_write((c, w), footprint)) {
                 for part in &footprint.parts {
                     self.ctas[c].smem.overwrite(part, Val::unknown(pc), access.class);
@@ -6310,7 +6310,7 @@ impl<'a> Machine<'a> {
                 for lane in lanes(group) {
                     let at = self.shared_addr((c, w, lane), dst)?;
                     let by = self.agent(c, w, lane, Proxy::Generic);
-                    self.shared_write(c, by, (at, 16), access.by_lane(lane), None, Val::unknown(pc))?;
+                    self.shared_write(c, by, (at, cp_bytes), access.by_lane(lane), None, Val::unknown(pc))?;
                 }
             }
             left &= !group;

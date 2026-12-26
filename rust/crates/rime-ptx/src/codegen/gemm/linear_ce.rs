@@ -209,53 +209,65 @@ fn emit_store_logit(body: &mut Vec<String>, z_reg: &str, row_reg: &str, col_reg:
     }
 }
 
-/// Emits the store of a tcgen05 thread's chunk of eight logits (`%f0`..`%f7`, its row `%r_grow`'s columns
-/// `%r_bcol + %r_off` on, as pass 1 left them, `LinearCeSpec::store_logits`): one or two 16-byte vector stores
-/// where the whole chunk lies within `V` and every row starts on 16 bytes (`V` a multiple of eight), else
-/// each column within `V` alone.
-fn emit_store_logit_chunk(body: &mut Vec<String>, dtype: MmaDType) {
+/// Emits the store of a tcgen05 thread's chunk of `count` logits (`%f0`..`%f{count-1}`, `count` a multiple
+/// of 8, its row `%r_grow`'s columns `%r_bcol + %r_off` on, `LinearCeSpec::store_logits`): contiguous 16-byte
+/// vector stores where the whole chunk lies within `V` and every row starts on 16 bytes (`V` a multiple of 8),
+/// else each column within `V` alone.
+fn emit_store_logit_chunk(body: &mut Vec<String>, dtype: MmaDType, count: u32, known_full: bool, tag: &str) {
     body.push("add.u32 %r_zcol, %r_bcol, %r_off;".into());
-    body.push("add.u32 %r_zend, %r_zcol, 8;".into());
-    body.push("and.b32 %r_zal, %r_V, 7;".into());
-    body.push("setp.eq.u32 %p_zv, %r_zal, 0;".into());
-    body.push("setp.le.u32 %p_col_ok, %r_zend, %r_V;".into());
-    body.push("and.pred %p_zv, %p_zv, %p_col_ok;".into());
-    body.push("and.pred %p_zv, %p_zv, %p_row_ok;".into());
-    body.push("@!%p_zv bra L_Z_SCALAR;".into());
-    let narrow = match dtype {
-        MmaDType::Bf16 => Some("cvt.rn.bf16x2.f32"),
-        MmaDType::F16 => Some("cvt.rn.f16x2.f32"),
-        _ => None,
-    };
-    let bytes_log2 = if narrow.is_some() { 1 } else { 2 };
-    body.push("mul.wide.u32 %rd_ep_off, %r_grow, %r_V;".into());
-    body.push("cvt.u64.u32 %rd_ep_ptr, %r_zcol;".into());
-    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-    body.push(format!("shl.b64 %rd_ep_off, %rd_ep_off, {bytes_log2};"));
-    body.push("add.u64 %rd_ep_ptr, %rd_out_z, %rd_ep_off;".into());
-    match narrow {
-        Some(cvt) => {
-            for pair in 0..4u32 {
-                body.push(format!("{cvt} %r_zp{pair}, %f{}, %f{};", 2 * pair + 1, 2 * pair));
+    if known_full {
+        body.push("and.b32 %r_zal, %r_V, 7;".into());
+        body.push("setp.eq.u32 %p_zv, %r_zal, 0;".into());
+        body.push(format!("@!%p_zv bra L_Z_SCALAR_{tag};"));
+        let narrow = match dtype {
+            MmaDType::Bf16 => Some("cvt.rn.bf16x2.f32"),
+            MmaDType::F16 => Some("cvt.rn.f16x2.f32"),
+            _ => None,
+        };
+        let bytes_log2 = if narrow.is_some() { 1 } else { 2 };
+        body.push("mul.wide.u32 %rd_ep_off, %r_grow, %r_V;".into());
+        body.push("cvt.u64.u32 %rd_ep_ptr, %r_zcol;".into());
+        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+        body.push(format!("shl.b64 %rd_ep_off, %rd_ep_off, {bytes_log2};"));
+        body.push("add.u64 %rd_ep_ptr, %rd_out_z, %rd_ep_off;".into());
+        for g in 0..count / 8 {
+            let base = g * 8;
+            match narrow {
+                Some(cvt) => {
+                    for pair in 0..4u32 {
+                        body.push(format!("{cvt} %r_zp{pair}, %f{}, %f{};", base + 2 * pair + 1, base + 2 * pair));
+                    }
+                    let boff = g * 16;
+                    let addr = if boff == 0 { "[%rd_ep_ptr]".into() } else { format!("[%rd_ep_ptr + {boff}]") };
+                    body.push(format!("st.global.v4.b32 {addr}, {{%r_zp0, %r_zp1, %r_zp2, %r_zp3}};"));
+                }
+                None => {
+                    let boff = g * 32;
+                    let a0 = if boff == 0 { "[%rd_ep_ptr]".into() } else { format!("[%rd_ep_ptr + {boff}]") };
+                    let a1 = format!("[%rd_ep_ptr + {}]", boff + 16);
+                    body.push(format!("st.global.v4.f32 {a0}, {{%f{}, %f{}, %f{}, %f{}}};", base, base + 1, base + 2, base + 3));
+                    body.push(format!("st.global.v4.f32 {a1}, {{%f{}, %f{}, %f{}, %f{}}};", base + 4, base + 5, base + 6, base + 7));
+                }
             }
-            body.push("st.global.v4.b32 [%rd_ep_ptr], {%r_zp0, %r_zp1, %r_zp2, %r_zp3};".into());
         }
-        None => {
-            body.push("st.global.v4.f32 [%rd_ep_ptr], {%f0, %f1, %f2, %f3};".into());
-            body.push("st.global.v4.f32 [%rd_ep_ptr + 16], {%f4, %f5, %f6, %f7};".into());
-        }
+        body.push(format!("bra L_Z_DONE_{tag};"));
+        body.push(format!("L_Z_SCALAR_{tag}:"));
     }
-    body.push("bra L_Z_DONE;".into());
-    body.push("L_Z_SCALAR:".into());
-    for c in 0..8u32 {
+    for c in 0..count {
         body.push(format!("add.u32 %r_gcol, %r_zcol, {c};"));
-        body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_V;".into());
-        body.push("and.pred %p_valid, %p_row_ok, %p_col_ok;".into());
-        body.push(format!("@!%p_valid bra L_Z_C_{c};"));
+        if !known_full {
+            body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_V;".into());
+            body.push("and.pred %p_valid, %p_row_ok, %p_col_ok;".into());
+            body.push(format!("@!%p_valid bra L_Z_C_{tag}_{c};"));
+        }
         emit_store_logit(body, &format!("%f{c}"), "%r_grow", "%r_gcol", dtype);
-        body.push(format!("L_Z_C_{c}:"));
+        if !known_full {
+            body.push(format!("L_Z_C_{tag}_{c}:"));
+        }
     }
-    body.push("L_Z_DONE:".into());
+    if known_full {
+        body.push(format!("L_Z_DONE_{tag}:"));
+    }
 }
 
 /// Builds common `.param` list and `FormalKernelAbi` for `emit_linear_ce_fwd_ptx`.
@@ -659,70 +671,129 @@ fn build_linear_ce_blackwell(
     body.push("mov.f32 %f_r, 0f00000000;".into());
     body.push("mov.u32 %r_best, %r_bcol;".into());
 
-    // Pass 1: exact max + NaN-first/first-max best + target logit (nounroll x8 TMEM loop keeps
-    // register pressure well below 128 regs / 0B spill on `sm_100a`/`sm_103a`).
-    body.push("mov.u32 %r_off, 0;".into());
-    body.push("L_P1_LOOP:".into());
-    body.push(".pragma \"nounroll\";".into());
-    body.push(format!("setp.ge.u32 %p_lce_done, %r_off, {tile_n};"));
-    body.push("@%p_lce_done bra L_P1_DONE;".into());
-    body.push("add.u32 %r_tcol, %r_wbase, %r_off;".into());
-    body.push("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f0,%f1,%f2,%f3,%f4,%f5,%f6,%f7}, [%r_tcol];".into());
-    body.push("tcgen05.wait::ld.sync.aligned;".into());
-    body.push("add.u32 %r_gcol, %r_bcol, %r_off;".into());
-    for c in 0..8u32 {
-        let reg = format!("%f{c}");
-        let lbl = format!("L_P1_C_{c}");
-        if c > 0 {
-            body.push("add.u32 %r_gcol, %r_gcol, 1;".into());
-        }
+    // Single-pass x32 (or x16/x8) TMEM online softmax: drains each column ONCE (8x fewer TMEM stalls
+    // than 2-pass x8), applies rounding/bias once, stores logits in full-width v4 bursts, and rescales
+    // running sums once per chunk only when the row max advances.
+    // The final chunk (`tile_n - drain`) is peeled after the loop so `tcgen05.dealloc` runs right after
+    // the last `tcgen05.ld` and before the final global logit and summary stores (`ReleaseBeforeStore`).
+    let drain = if tile_n.is_multiple_of(32) {
+        32u32
+    } else if tile_n.is_multiple_of(16) {
+        16u32
+    } else {
+        8u32
+    };
+    let regs_tuple = (0..drain).map(|i| format!("%f{i}")).collect::<Vec<_>>().join(",");
+    let emit_chunk_body = |body: &mut Vec<String>, tag: &str, next_lbl: &str| {
+        body.push("add.u32 %r_gcol, %r_bcol, %r_off;".into());
         body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_V;".into());
-        body.push("and.pred %p_valid, %p_row_ok, %p_col_ok;".into());
-        body.push(format!("@!%p_valid bra {lbl};"));
-        emit_logit_post_f32(&mut body, &reg, "%r_gcol", round_io, has_bias);
-        emit_nan_first_max_update(&mut body, &reg, "%r_gcol", "%f_m", "%r_best", spec.emit_best);
-        body.push("setp.eq.u32 %p_istgt, %r_gcol, %r_tgt_col;".into());
-        body.push(format!("selp.f32 %f_t, {reg}, %f_t, %p_istgt;"));
-        body.push(format!("{lbl}:"));
-    }
-    if spec.store_logits {
-        emit_store_logit_chunk(&mut body, req.dtype);
-    }
-    body.push("add.u32 %r_off, %r_off, 8;".into());
-    body.push("bra L_P1_LOOP;".into());
-    body.push("L_P1_DONE:".into());
+        body.push("sub.u32 %r_zend, %r_V, %r_gcol;".into());
+        body.push(format!("setp.ge.u32 %p_valid, %r_zend, {drain};"));
+        body.push("and.pred %p_valid, %p_valid, %p_col_ok;".into());
+        body.push("and.pred %p_valid, %p_valid, %p_row_ok;".into());
+        body.push(format!("@!%p_valid bra L_P1_EDGE_{tag};"));
+        // Full in-bounds chunk fast path (zero per-element bounds checks).
+        body.push("mov.f32 %f_m0, %f_m;".into());
+        for c in 0..drain {
+            let reg = format!("%f{c}");
+            if c > 0 {
+                body.push("add.u32 %r_gcol, %r_gcol, 1;".into());
+            }
+            emit_logit_post_f32(body, &reg, "%r_gcol", round_io, has_bias);
+            emit_nan_first_max_update(body, &reg, "%r_gcol", "%f_m", "%r_best", spec.emit_best);
+            body.push("setp.eq.u32 %p_istgt, %r_gcol, %r_tgt_col;".into());
+            body.push(format!("selp.f32 %f_t, {reg}, %f_t, %p_istgt;"));
+        }
+        if spec.store_logits {
+            emit_store_logit_chunk(body, req.dtype, drain, true, &format!("F_{tag}"));
+        }
+        body.push("setp.eq.f32 %p_col_ok, %f_m0, %f_m;".into());
+        body.push(format!("@%p_col_ok bra L_P1_F_NORSC_{tag};"));
+        emit_safe_exp_diff_f32(body, "%f_e", "%f_m0", "%f_m", req.accurate);
+        body.push("mul.f32 %f_l, %f_l, %f_e;".into());
+        body.push("mul.f32 %f_r, %f_r, %f_e;".into());
+        body.push(format!("L_P1_F_NORSC_{tag}:"));
+        body.push("add.u32 %r_gcol, %r_bcol, %r_off;".into());
+        for c in 0..drain {
+            let reg = format!("%f{c}");
+            if c > 0 {
+                body.push("add.u32 %r_gcol, %r_gcol, 1;".into());
+            }
+            emit_safe_exp_diff_f32(body, "%f_e", &reg, "%f_m", req.accurate);
+            body.push("add.f32 %f_l, %f_l, %f_e;".into());
+            body.push("setp.ne.u32 %p_istgt, %r_gcol, %r_tgt_col;".into());
+            body.push("selp.f32 %f_e, %f_e, 0f00000000, %p_istgt;".into());
+            body.push("add.f32 %f_r, %f_r, %f_e;".into());
+        }
+        body.push(format!("bra {next_lbl};"));
 
-    // Pass 2: exact `l` and `rest` exp sums from TMEM.
-    body.push("mov.u32 %r_off, 0;".into());
-    body.push("L_P2_LOOP:".into());
-    body.push(".pragma \"nounroll\";".into());
-    body.push(format!("setp.ge.u32 %p_lce_done, %r_off, {tile_n};"));
-    body.push("@%p_lce_done bra L_P2_DONE;".into());
-    body.push("add.u32 %r_tcol, %r_wbase, %r_off;".into());
-    body.push("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f0,%f1,%f2,%f3,%f4,%f5,%f6,%f7}, [%r_tcol];".into());
-    body.push("tcgen05.wait::ld.sync.aligned;".into());
-    body.push("add.u32 %r_gcol, %r_bcol, %r_off;".into());
-    for c in 0..8u32 {
-        let reg = format!("%f{c}");
-        let lbl = format!("L_P2_C_{c}");
-        if c > 0 {
-            body.push("add.u32 %r_gcol, %r_gcol, 1;".into());
+        // Partial / OOB edge chunk path.
+        body.push(format!("L_P1_EDGE_{tag}:"));
+        body.push("mov.f32 %f_m0, %f_m;".into());
+        for c in 0..drain {
+            let reg = format!("%f{c}");
+            let lbl = format!("L_P1_EC_{tag}_{c}");
+            if c > 0 {
+                body.push("add.u32 %r_gcol, %r_gcol, 1;".into());
+            }
+            body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_V;".into());
+            body.push("and.pred %p_valid, %p_row_ok, %p_col_ok;".into());
+            body.push(format!("@!%p_valid bra {lbl};"));
+            emit_logit_post_f32(body, &reg, "%r_gcol", round_io, has_bias);
+            emit_nan_first_max_update(body, &reg, "%r_gcol", "%f_m", "%r_best", spec.emit_best);
+            body.push("setp.eq.u32 %p_istgt, %r_gcol, %r_tgt_col;".into());
+            body.push(format!("selp.f32 %f_t, {reg}, %f_t, %p_istgt;"));
+            body.push(format!("{lbl}:"));
         }
-        body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_V;".into());
-        body.push("and.pred %p_valid, %p_row_ok, %p_col_ok;".into());
-        body.push(format!("@!%p_valid bra {lbl};"));
-        emit_logit_post_f32(&mut body, &reg, "%r_gcol", round_io, has_bias);
-        emit_safe_exp_diff_f32(&mut body, "%f_e", &reg, "%f_m", req.accurate);
-        body.push("add.f32 %f_l, %f_l, %f_e;".into());
-        body.push("setp.ne.u32 %p_istgt, %r_gcol, %r_tgt_col;".into());
-        body.push("selp.f32 %f_e, %f_e, 0f00000000, %p_istgt;".into());
-        body.push("add.f32 %f_r, %f_r, %f_e;".into());
-        body.push(format!("{lbl}:"));
+        if spec.store_logits {
+            emit_store_logit_chunk(body, req.dtype, drain, false, &format!("E_{tag}"));
+        }
+        body.push("setp.eq.f32 %p_col_ok, %f_m0, %f_m;".into());
+        body.push(format!("@%p_col_ok bra L_P1_E_NORSC_{tag};"));
+        emit_safe_exp_diff_f32(body, "%f_e", "%f_m0", "%f_m", req.accurate);
+        body.push("mul.f32 %f_l, %f_l, %f_e;".into());
+        body.push("mul.f32 %f_r, %f_r, %f_e;".into());
+        body.push(format!("L_P1_E_NORSC_{tag}:"));
+        body.push("add.u32 %r_gcol, %r_bcol, %r_off;".into());
+        for c in 0..drain {
+            let reg = format!("%f{c}");
+            let lbl = format!("L_P2_EC_{tag}_{c}");
+            if c > 0 {
+                body.push("add.u32 %r_gcol, %r_gcol, 1;".into());
+            }
+            body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_V;".into());
+            body.push("and.pred %p_valid, %p_row_ok, %p_col_ok;".into());
+            body.push(format!("@!%p_valid bra {lbl};"));
+            emit_safe_exp_diff_f32(body, "%f_e", &reg, "%f_m", req.accurate);
+            body.push("add.f32 %f_l, %f_l, %f_e;".into());
+            body.push("setp.ne.u32 %p_istgt, %r_gcol, %r_tgt_col;".into());
+            body.push("selp.f32 %f_e, %f_e, 0f00000000, %p_istgt;".into());
+            body.push("add.f32 %f_r, %f_r, %f_e;".into());
+            body.push(format!("{lbl}:"));
+        }
+        body.push(format!("{next_lbl}:"));
+    };
+
+    let loop_limit = tile_n - drain;
+    body.push("mov.u32 %r_off, 0;".into());
+    if loop_limit > 0 {
+        body.push("L_P1_LOOP:".into());
+        body.push(".pragma \"nounroll\";".into());
+        body.push(format!("setp.ge.u32 %p_lce_done, %r_off, {loop_limit};"));
+        body.push("@%p_lce_done bra L_P1_DONE;".into());
+        body.push("add.u32 %r_tcol, %r_wbase, %r_off;".into());
+        body.push(format!("tcgen05.ld.sync.aligned.32x32b.x{drain}.b32 {{{regs_tuple}}}, [%r_tcol];"));
+        body.push("tcgen05.wait::ld.sync.aligned;".into());
+        emit_chunk_body(&mut body, "L", "L_P1_NEXT");
+        body.push(format!("add.u32 %r_off, %r_off, {drain};"));
+        body.push("bra L_P1_LOOP;".into());
+        body.push("L_P1_DONE:".into());
     }
-    body.push("add.u32 %r_off, %r_off, 8;".into());
-    body.push("bra L_P2_LOOP;".into());
-    body.push("L_P2_DONE:".into());
+    body.push("add.u32 %r_tcol, %r_wbase, %r_off;".into());
+    body.push(format!("tcgen05.ld.sync.aligned.32x32b.x{drain}.b32 {{{regs_tuple}}}, [%r_tcol];"));
+    body.push("tcgen05.wait::ld.sync.aligned;".into());
     let drained = body.len();
+    emit_chunk_body(&mut body, "T", "L_P1_TAIL_DONE");
 
     body.push("@!%p_row_ok bra L_STORE_DONE;".into());
     emit_store_summary(
@@ -780,10 +851,10 @@ fn build_linear_ce_blackwell(
                 "%rd_ep_ptr",
             ],
         ),
-        PtxRegDecl::bank(PtxType::F32, "%f", 8),
+        PtxRegDecl::bank(PtxType::F32, "%f", drain),
         PtxRegDecl::named(
             PtxType::F32,
-            &["%f_m", "%f_l", "%f_t", "%f_r", "%f_diff", "%f_e", "%f_ep_tmp"],
+            &["%f_m", "%f_m0", "%f_l", "%f_t", "%f_r", "%f_diff", "%f_e", "%f_ep_tmp"],
         ),
     ]);
 

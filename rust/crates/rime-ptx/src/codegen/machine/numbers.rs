@@ -430,10 +430,11 @@ impl Numbers {
                 })?;
                 results.registers.push((w, *dst, mask, vals));
             }
-            PtxInst::CpAsync { dst, src, src_bytes } => {
+            PtxInst::CpAsync { dst, src, bytes: cp_bytes, src_bytes } => {
+                let cp = *cp_bytes as usize;
                 for lane in lanes(mask) {
-                    let bytes = src_bytes.as_ref().map_or(Ok(16), |bytes| known(lane, bytes))? as usize;
-                    let mut moved = vec![0; 16];
+                    let bytes = src_bytes.as_ref().map_or(Ok(cp as u64), |bytes| known(lane, bytes))? as usize;
+                    let mut moved = vec![0; cp];
                     if bytes > 0
                         && let Some(from) = self.global(machine, (c, w, lane), src, bytes)?
                     {
