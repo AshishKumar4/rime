@@ -5212,9 +5212,27 @@ mod tests {
         }
     }
 
+    fn split_ring_gemm(target_sm: TargetSm) -> GeneratedKernel {
+        use crate::codegen::gemm::{BatchedGemmSpec, GemmEpilogue, GemmOutputDType, emit_batched_gemm_ptx};
+        emit_batched_gemm_ptx(BatchedGemmSpec {
+            target_sm,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::F32,
+            epilogue: GemmEpilogue::Plain,
+            batch: 1,
+            m: 128,
+            n: 64,
+            k: 128,
+            accumulate: false,
+            uses_pdl: false,
+            accurate: false,
+        })
+        .expect("legal split-ring Blackwell GEMM")
+    }
+
     #[test]
     fn a_product_may_not_wait_for_products_it_does_not_need() {
-        let broken = newly_broken(&gemm(TargetSm::Sm100a, 1), TargetSm::Sm100a, |stmts, _| {
+        let broken = newly_broken(&split_ring_gemm(TargetSm::Sm100a), TargetSm::Sm100a, |stmts, _| {
             // Wait for each product right after issuing it.
             let commit = all(stmts, |i| matches!(i, PtxInst::Tcgen05Commit { .. }))[0];
             insert(
@@ -5311,7 +5329,7 @@ mod tests {
 
     #[test]
     fn stores_that_hold_tensor_memory_are_reported() {
-        let broken = newly_broken(&gemm(TargetSm::Sm100a, 1), TargetSm::Sm100a, |stmts, _| {
+        let broken = newly_broken(&split_ring_gemm(TargetSm::Sm100a), TargetSm::Sm100a, |stmts, _| {
             // Free tensor memory at the very end instead of after the last load from it.
             let freed = label(stmts, "L_TMEM_FREED");
             let fence = |i: &usize| {

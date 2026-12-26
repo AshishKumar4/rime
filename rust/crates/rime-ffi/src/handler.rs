@@ -2037,7 +2037,7 @@ mod tests {
         ];
         assert!(validate_stage4_launch_against_abi(
             &fp4_gen.formal_abi, &buggy_bindings, TargetSm::Sm100a,
-            &[a_packed, b_packed], &[c_out], [1, 1, 1], [128, 1, 1], [1, 1, 1],
+            &[a_packed, b_packed], &[c_out], [1, 1, 1], fp4_gen.formal_abi.required_block, [1, 1, 1],
             fp4_gen.smem_bytes, Some(&[]),
         ).is_err());
         let tma_a_ok = derive_tma_2d_plan(128, 64, true, 128, 32, TmaDataType::Uint8, TargetSm::Sm100a).unwrap().spec;
@@ -2053,7 +2053,7 @@ mod tests {
         ];
         assert!(validate_stage4_launch_against_abi(
             &fp4_gen.formal_abi, &ok_bindings, TargetSm::Sm100a,
-            &[a_packed, b_packed], &[c_out], [1, 1, 1], [128, 1, 1], [1, 1, 1],
+            &[a_packed, b_packed], &[c_out], [1, 1, 1], fp4_gen.formal_abi.required_block, [1, 1, 1],
             fp4_gen.smem_bytes, Some(&[]),
         ).is_ok());
         // Native F4E2M1Fn[128, 128] (1 logical elem/entry) matches the same 64 B stride TMA;
@@ -2062,14 +2062,14 @@ mod tests {
         let b_native_ok = BufferContract { dtype: BufferDType::F4E2M1Fn, rank: 2, dims: [64, 128, 0, 0, 0] };
         assert!(validate_stage4_launch_against_abi(
             &fp4_gen.formal_abi, &ok_bindings, TargetSm::Sm100a,
-            &[a_native_ok, b_native_ok], &[c_out], [1, 1, 1], [128, 1, 1], [1, 1, 1],
+            &[a_native_ok, b_native_ok], &[c_out], [1, 1, 1], fp4_gen.formal_abi.required_block, [1, 1, 1],
             fp4_gen.smem_bytes, Some(&[]),
         ).is_ok());
         let a_native_short = BufferContract { dtype: BufferDType::F4E2M1Fn, rank: 2, dims: [128, 64, 0, 0, 0] };
         let b_native_short = BufferContract { dtype: BufferDType::F4E2M1Fn, rank: 2, dims: [64, 64, 0, 0, 0] };
         assert!(validate_stage4_launch_against_abi(
             &fp4_gen.formal_abi, &ok_bindings, TargetSm::Sm100a,
-            &[a_native_short, b_native_short], &[c_out], [1, 1, 1], [128, 1, 1], [1, 1, 1],
+            &[a_native_short, b_native_short], &[c_out], [1, 1, 1], fp4_gen.formal_abi.required_block, [1, 1, 1],
             fp4_gen.smem_bytes, Some(&[]),
         ).is_err());
     }

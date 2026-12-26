@@ -1457,6 +1457,7 @@ struct WsTcgen05Config {
     b_kn_swz: Option<SwizzleMode>,
     is_gmm: bool,
     dense_split_k: bool,
+    legacy_params: bool,
 }
 
 /// Emits the ONE unified 256-thread 3-role Blackwell `tcgen05` `RingPipeline` serving EVERY
@@ -1709,7 +1710,8 @@ fn build_ws_tcgen05_kernel(
         body.push("cvta.to.global.u64 %rd_acc_in, %rd_acc_in;".into());
     }
     emit_load_epilogue_scales(&mut body, cfg.epilogue_scales, is_gmm);
-    body.push("ld.param.u64 %rd_out, [p_out];".into());
+    let out_param = if cfg.legacy_params { "out_ptr" } else { "p_out" };
+    body.push(format!("ld.param.u64 %rd_out, [{out_param}];"));
     body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
     hooks.loads(&mut body);
     if req.output_dtype.is_block_quant() {
@@ -1723,9 +1725,12 @@ fn build_ws_tcgen05_kernel(
         body.push("ld.param.u32 %r_M_src, [p_m_src];".into());
         body.push("ld.param.u32 %r_M_out, [p_m_out];".into());
     } else {
-        body.push("ld.param.u32 %r_M, [p_m];".into());
-        body.push("ld.param.u32 %r_N, [p_n];".into());
-        body.push("ld.param.u32 %r_K, [p_k];".into());
+        crate::codegen::gemm::persistent::emit_dense_dim_loads(
+            &mut body,
+            cfg.legacy_params,
+            plan.tile_m,
+            plan.tile_k,
+        );
         if matches!(req.output_dtype, GemmOutputDType::NvFp4)
             && !cfg.epilogue_scales.has_out_tensor_scale_buf
         {
@@ -3119,6 +3124,7 @@ pub(crate) fn build_ws_tcgen05_dense_kernel(
     plan: GemmLaunchPlan,
     b_kn_swz: Option<SwizzleMode>,
     dense_split_k: bool,
+    legacy_params: bool,
     kernel_name: String,
     params: Vec<PtxParam>,
     hooks: Hooks<'_>,
@@ -3135,6 +3141,7 @@ pub(crate) fn build_ws_tcgen05_dense_kernel(
             b_kn_swz,
             is_gmm: false,
             dense_split_k,
+            legacy_params,
         },
         plan,
         kernel_name,
@@ -3164,6 +3171,7 @@ pub(crate) fn build_ws_tcgen05_gmm_kernel(
             b_kn_swz,
             is_gmm: true,
             dense_split_k: false,
+            legacy_params: false,
         },
         plan,
         kernel_name,
