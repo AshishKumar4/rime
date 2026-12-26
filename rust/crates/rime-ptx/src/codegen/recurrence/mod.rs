@@ -51,7 +51,7 @@ pub use conv1d::{
 };
 pub use plan::{
     CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ, ChunkBwdSmemLayout, ChunkedRecurrenceConfig,
-    ChunkedRecurrenceResources, MAX_RECURRENCE_CHUNK,
+    ChunkedRecurrenceResources,
     RecurrenceKernelKind, RecurrenceLaunchPlan, RecurrencePlanError, RecurrencePlanRequest,
     compute_step_smem, derive_chunk_bwd_smem_layout, derive_chunked_recurrence_resources,
     derive_chunked_swizzle, derive_chunked_v_swizzle, derive_recurrence_plan, tma_outer_box_dim,

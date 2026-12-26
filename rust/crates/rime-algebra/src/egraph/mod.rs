@@ -39,9 +39,8 @@ pub const FACT_WITNESS_TAG: u32 = 1u32 << 31;
 /// - `TermVec`: `u32` congruent `TermVec` class ID (`0` = empty `TermVec`).
 pub type Val = u64;
 
-/// Maximum arity of any constructor, function, or relation in `schema.rs`
-/// (`masked_weighted_central` / `masked_central_moment` have arity 10).
-pub const MAX_ARITY: usize = 10;
+/// Maximum arity of any constructor, function, or relation, derived from `schema.rs`.
+pub const MAX_ARITY: usize = crate::schema::MAX_SCHEMA_ARITY;
 
 /// Compact stack-stored tuple of up to `MAX_ARITY` typed values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

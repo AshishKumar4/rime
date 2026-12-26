@@ -20,8 +20,25 @@ const FREE: u8 = 0;
 const UNTAKEN: u8 = 1;
 const TAKEN: u8 = 2;
 
-/// Maximum cutting-plane cycle-separation rounds per LP tree node.
-const MAX_LP_CYCLE_ROUNDS: usize = 8;
+/// Outcome of attempting to emit a Lean-verified [`BranchCert`] optimality proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CertOutcome {
+    /// Emitted a `check_optimal`-verified certificate proving `c` is globally optimal.
+    Certified(BranchCert),
+    /// Found a feasible rooted acyclic choice strictly cheaper than `c`.
+    Suboptimal,
+    /// Search exhausted `node_budget` before closing all branches (proof incomplete, not suboptimal).
+    BudgetExhausted,
+    /// Inputs (`c`, `obj`, or certificate validation) were invalid.
+    Invalid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubtreeStatus {
+    Closed,
+    Suboptimal,
+    BudgetExhausted,
+}
 
 /// Target exact values for one level of the incumbent choice `c`.
 #[derive(Debug, Clone)]
@@ -1219,7 +1236,8 @@ impl<'a> CertBuilder<'a> {
             return LpOutcome::Fallback;
         };
         let nodes = self.p.node_owner.len();
-        for _round in 0..MAX_LP_CYCLE_ROUNDS {
+        let max_cycle_rounds = self.p.num_classes.saturating_mul(2).max(8);
+        for _round in 0..max_cycle_rounds {
             let (lp, row_kinds, u_l) = self.build_level_lp(l, fix);
             let Ok(Some(prop)) = oracle.solve_lp(&lp, &[]) else {
                 return LpOutcome::Fallback;
@@ -1277,15 +1295,15 @@ impl<'a> CertBuilder<'a> {
         needed: &mut Vec<(usize, Option<usize>)>,
         in_needed: &mut [bool],
         out: &mut Vec<CertNode>,
-    ) -> bool {
+    ) -> SubtreeStatus {
         if self.nodes_emitted >= self.node_budget {
-            return false;
+            return SubtreeStatus::BudgetExhausted;
         }
         // 1. Fixed-node pin excess or fixed-node lower bound.
         if let Some(leaf) = self.try_fixed_leaf(l, taken_nodes) {
             out.push(leaf);
             self.nodes_emitted += 1;
-            return true;
+            return SubtreeStatus::Closed;
         }
         // 2. Check whether any undecided needed class is already shut (`Root` / `Closure`).
         let mut pick_cls = UNCHOSEN;
@@ -1305,7 +1323,7 @@ impl<'a> CertBuilder<'a> {
                 };
                 out.push(CertNode::Infeasible(row));
                 self.nodes_emitted += 1;
-                return true;
+                return SubtreeStatus::Closed;
             }
             if free_cnt < pick_free {
                 pick_free = free_cnt;
@@ -1317,14 +1335,14 @@ impl<'a> CertBuilder<'a> {
             LpOutcome::Closed(bound) => {
                 out.push(CertNode::Bound(bound));
                 self.nodes_emitted += 1;
-                return true;
+                return SubtreeStatus::Closed;
             }
             LpOutcome::BranchOn(m) => m,
             LpOutcome::Fallback => {
                 if pick_cls == UNCHOSEN {
                     // Complete feasible DAG that was neither pin-exceeded nor >= V_l(c): incumbent
                     // is strictly dearer than this DAG, so no optimality certificate exists.
-                    return false;
+                    return SubtreeStatus::Suboptimal;
                 }
                 self.class_nodes[pick_cls]
                     .iter()
@@ -1340,9 +1358,11 @@ impl<'a> CertBuilder<'a> {
 
         // Untaken branch (`x_m = 0`).
         fix[branch_node] = UNTAKEN;
-        if !self.emit_subtree(l, fix, chosen_by_class, taken_nodes, needed, in_needed, out) {
+        let untaken_status =
+            self.emit_subtree(l, fix, chosen_by_class, taken_nodes, needed, in_needed, out);
+        if untaken_status != SubtreeStatus::Closed {
             fix[branch_node] = FREE;
-            return false;
+            return untaken_status;
         }
 
         // Taken branch (`x_m = 1`).
@@ -1351,20 +1371,20 @@ impl<'a> CertBuilder<'a> {
             out.push(CertNode::Infeasible(Row::AtMostOne(owner)));
             self.nodes_emitted += 1;
             fix[branch_node] = FREE;
-            return true;
+            return SubtreeStatus::Closed;
         }
         if let Some(q) = self.find_broken_cut(fix, branch_node) {
             out.push(CertNode::Infeasible(Row::Cut(q)));
             self.nodes_emitted += 1;
             fix[branch_node] = FREE;
-            return true;
+            return SubtreeStatus::Closed;
         }
         if let Some(cyc) = self.find_closed_cycle(chosen_by_class, branch_node) {
             let cid = self.register_cycle(cyc);
             out.push(CertNode::Infeasible(Row::Cycle(cid)));
             self.nodes_emitted += 1;
             fix[branch_node] = FREE;
-            return true;
+            return SubtreeStatus::Closed;
         }
 
         chosen_by_class[owner] = branch_node;
@@ -1378,7 +1398,7 @@ impl<'a> CertBuilder<'a> {
                 needed.push((ch, Some(branch_node)));
             }
         }
-        let ok = self.emit_subtree(l, fix, chosen_by_class, taken_nodes, needed, in_needed, out);
+        let status = self.emit_subtree(l, fix, chosen_by_class, taken_nodes, needed, in_needed, out);
         while needed.len() > prev_needed_len {
             let (ch, _) = needed.pop().unwrap();
             in_needed[ch] = false;
@@ -1386,10 +1406,10 @@ impl<'a> CertBuilder<'a> {
         taken_nodes.pop();
         chosen_by_class[owner] = UNCHOSEN;
         fix[branch_node] = FREE;
-        ok
+        status
     }
 
-    fn build(mut self) -> Option<BranchCert> {
+    fn build_outcome(mut self) -> CertOutcome {
         let mut levels = Vec::with_capacity(self.obj.levels.len());
         let num_nodes = self.p.node_owner.len();
         let mut fix = vec![FREE; num_nodes];
@@ -1417,7 +1437,7 @@ impl<'a> CertBuilder<'a> {
                 }
             }
             let mut tree = Vec::new();
-            if !self.emit_subtree(
+            match self.emit_subtree(
                 l,
                 &mut fix,
                 &mut chosen_by_class,
@@ -1426,9 +1446,10 @@ impl<'a> CertBuilder<'a> {
                 &mut in_needed,
                 &mut tree,
             ) {
-                return None;
+                SubtreeStatus::Closed => levels.push(tree),
+                SubtreeStatus::Suboptimal => return CertOutcome::Suboptimal,
+                SubtreeStatus::BudgetExhausted => return CertOutcome::BudgetExhausted,
             }
-            levels.push(tree);
         }
 
         let mut cycle_indptr = Vec::with_capacity(self.cycles.len() + 1);
@@ -1443,8 +1464,11 @@ impl<'a> CertBuilder<'a> {
             cycle_indptr,
             cycle_nodes,
         };
-        check_optimal(self.p, self.obj, self.c, &cert).ok()?;
-        Some(cert)
+        if check_optimal(self.p, self.obj, self.c, &cert).is_ok() {
+            CertOutcome::Certified(cert)
+        } else {
+            CertOutcome::Invalid
+        }
     }
 }
 
@@ -1457,11 +1481,22 @@ fn objective_indices_valid(p: &ChoiceProblem, obj: &Objective) -> bool {
 }
 
 /// Emits and Lean-verifies (`validate::optimal::check_optimal`) a [`BranchCert`] proving that no
-/// rooted feasible choice of `(p, obj)` prices strictly below `c`.
-///
-/// Uses pure-Rust branch-and-bound when `oracle` is `None`, and LP-dual Lagrangian bounds with
-/// cycle separation when `oracle` provides [`MilpOracle::solve_lp`]. Returns `None` if `c` is
-/// infeasible, `obj` has out-of-range columns, `c` is suboptimal, or search exceeds `node_budget`.
+/// rooted feasible choice of `(p, obj)` prices strictly below `c`, preserving the distinction
+/// between a proven suboptimal incumbent and an incomplete search hitting `node_budget`.
+pub fn certify_optimal_choice_outcome(
+    p: &ChoiceProblem,
+    obj: &Objective,
+    c: &Choice,
+    oracle: Option<&dyn MilpOracle>,
+    node_budget: usize,
+) -> CertOutcome {
+    if check_choice(p, c).is_err() || !objective_indices_valid(p, obj) {
+        return CertOutcome::Invalid;
+    }
+    CertBuilder::new(p, obj, c, oracle, node_budget).build_outcome()
+}
+
+/// Convenience wrapper returning `Some(cert)` on [`CertOutcome::Certified`], else `None`.
 pub fn certify_optimal_choice(
     p: &ChoiceProblem,
     obj: &Objective,
@@ -1469,11 +1504,10 @@ pub fn certify_optimal_choice(
     oracle: Option<&dyn MilpOracle>,
     node_budget: usize,
 ) -> Option<BranchCert> {
-    check_choice(p, c).ok()?;
-    if !objective_indices_valid(p, obj) {
-        return None;
+    match certify_optimal_choice_outcome(p, obj, c, oracle, node_budget) {
+        CertOutcome::Certified(cert) => Some(cert),
+        CertOutcome::Suboptimal | CertOutcome::BudgetExhausted | CertOutcome::Invalid => None,
     }
-    CertBuilder::new(p, obj, c, oracle, node_budget).build()
 }
 
 /// Convenience entry point certifying a chosen DAG directly on an [`ExtractGraph`] under its
@@ -1865,5 +1899,26 @@ mod tests {
         )
         .expect("short LP reply must fall back cleanly without panicking");
         assert!(check_optimal(&problem, &objective, &choice, &cert).is_ok());
+
+        // Outcome API distinguishes incomplete proof (`BudgetExhausted`), proven `Suboptimal`,
+        // `Invalid`, and `Certified`.
+        assert_eq!(
+            certify_optimal_choice_outcome(&problem, &bad_piece, &choice, None, 64),
+            CertOutcome::Invalid
+        );
+        assert_eq!(
+            certify_optimal_choice_outcome(&problem, &objective, &choice, None, 1),
+            CertOutcome::BudgetExhausted
+        );
+        let (_, worse_choice) =
+            prune_and_rank_acyclic(&g, 0, &BTreeMap::from([(0, _alt)])).unwrap();
+        assert_eq!(
+            certify_optimal_choice_outcome(&problem, &objective, &worse_choice, None, 64),
+            CertOutcome::Suboptimal
+        );
+        assert!(matches!(
+            certify_optimal_choice_outcome(&problem, &objective, &choice, None, 64),
+            CertOutcome::Certified(_)
+        ));
     }
 }

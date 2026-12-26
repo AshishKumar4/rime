@@ -5,9 +5,10 @@
 //! The planner decides in integers, and Lean proves it. Its default tiles and warp counts come from measured policies;
 //! a quote ranks the candidates a caller compares.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use rime_facts::catalog::target_for_sm;
 use rime_facts::gbdt::LaunchFeatureInput;
@@ -263,10 +264,123 @@ struct RankedGemmTiles {
     tiles: Vec<Option<TileTriple>>,
 }
 
-fn dense_gemm_rank_cache() -> &'static Mutex<HashMap<DenseGemmCacheKey, Arc<RankedGemmTiles>>> {
-    static CACHE: OnceLock<Mutex<HashMap<DenseGemmCacheKey, Arc<RankedGemmTiles>>>> =
-        OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+const RANK_CACHE_CAPACITY: usize = 4096;
+
+struct RankCacheInner<K, V> {
+    entries: HashMap<K, (usize, Arc<V>)>,
+    slots: Vec<(K, bool)>,
+    hand: usize,
+    in_flight: HashSet<K>,
+}
+
+/// Bounded clock-eviction cache that deduplicates concurrent misses for the same key.
+struct RankCache<K, V> {
+    capacity: usize,
+    state: Mutex<RankCacheInner<K, V>>,
+    ready: Condvar,
+}
+
+impl<K: Eq + Hash + Clone, V> RankCache<K, V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            state: Mutex::new(RankCacheInner {
+                entries: HashMap::new(),
+                slots: Vec::new(),
+                hand: 0,
+                in_flight: HashSet::new(),
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn get_or_try_insert_with<E>(
+        &self,
+        key: K,
+        compute: impl FnOnce() -> Result<V, E>,
+    ) -> Result<Arc<V>, E> {
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                if let Some(&(slot_idx, ref val)) = guard.entries.get(&key) {
+                    let out = Arc::clone(val);
+                    guard.slots[slot_idx].1 = true;
+                    return Ok(out);
+                }
+                if !guard.in_flight.contains(&key) {
+                    guard.in_flight.insert(key.clone());
+                    break;
+                }
+                guard = self
+                    .ready
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+
+        struct InFlightGuard<'a, K: Eq + Hash, V> {
+            cache: &'a RankCache<K, V>,
+            key: Option<K>,
+        }
+        impl<K: Eq + Hash, V> Drop for InFlightGuard<'_, K, V> {
+            fn drop(&mut self) {
+                if let Some(k) = self.key.take() {
+                    let mut guard = self
+                        .cache
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.in_flight.remove(&k);
+                    self.cache.ready.notify_all();
+                }
+            }
+        }
+
+        let mut in_flight_guard = InFlightGuard {
+            cache: self,
+            key: Some(key.clone()),
+        };
+
+        let computed = Arc::new(compute()?);
+
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.in_flight.remove(&key);
+            in_flight_guard.key = None;
+            if let Some(&(slot_idx, _)) = guard.entries.get(&key) {
+                guard.slots[slot_idx].1 = true;
+            } else if guard.slots.len() < self.capacity {
+                let idx = guard.slots.len();
+                guard.slots.push((key.clone(), false));
+                guard.entries.insert(key, (idx, Arc::clone(&computed)));
+            } else {
+                let len = guard.slots.len();
+                let mut idx = guard.hand % len;
+                while guard.slots[idx].1 {
+                    guard.slots[idx].1 = false;
+                    idx = (idx + 1) % len;
+                }
+                let victim = std::mem::replace(&mut guard.slots[idx].0, key.clone());
+                guard.slots[idx].1 = false;
+                guard.entries.remove(&victim);
+                guard.entries.insert(key, (idx, Arc::clone(&computed)));
+                guard.hand = (idx + 1) % len;
+            }
+            self.ready.notify_all();
+        }
+        Ok(computed)
+    }
+}
+
+fn dense_gemm_rank_cache() -> &'static RankCache<DenseGemmCacheKey, RankedGemmTiles> {
+    static CACHE: OnceLock<RankCache<DenseGemmCacheKey, RankedGemmTiles>> = OnceLock::new();
+    CACHE.get_or_init(|| RankCache::new(RANK_CACHE_CAPACITY))
 }
 
 /// Rational lower bound `(bits_numerator, elems_denominator)` on one staged operand element.
@@ -435,26 +549,8 @@ pub fn cheapest_gemm_request_for_layout(
     }
 
     let cache_key: DenseGemmCacheKey = (req, *facts, b_layout, reads);
-    let cached = {
-        let guard = dense_gemm_rank_cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.get(&cache_key).cloned()
-    };
-    let ranked = match cached {
-        Some(entry) => entry,
-        None => {
-            let computed = Arc::new(rank_dense_gemm_tiles(req, facts, b_layout, reads)?);
-            let mut guard = dense_gemm_rank_cache()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.len() >= 4096 {
-                guard.clear();
-            }
-            guard.insert(cache_key, Arc::clone(&computed));
-            computed
-        }
-    };
+    let ranked = dense_gemm_rank_cache()
+        .get_or_try_insert_with(cache_key, || rank_dense_gemm_tiles(req, facts, b_layout, reads))?;
 
     let mut own_admit_err: Option<GemmPlanError> = None;
     for &tile in &ranked.tiles {
@@ -670,11 +766,10 @@ struct RankedAttentionTiles {
     tiles: Vec<Option<TileTriple>>,
 }
 
-fn prefill_attention_rank_cache(
-) -> &'static Mutex<HashMap<PrefillAttentionCacheKey, Arc<RankedAttentionTiles>>> {
-    static CACHE: OnceLock<Mutex<HashMap<PrefillAttentionCacheKey, Arc<RankedAttentionTiles>>>> =
+fn prefill_attention_rank_cache() -> &'static RankCache<PrefillAttentionCacheKey, RankedAttentionTiles> {
+    static CACHE: OnceLock<RankCache<PrefillAttentionCacheKey, RankedAttentionTiles>> =
         OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    CACHE.get_or_init(|| RankCache::new(RANK_CACHE_CAPACITY))
 }
 
 /// Derives `req`'s launch plan and applies the same stage-cap (`stages.min(most_tiles)`) and
@@ -780,26 +875,8 @@ pub fn cheapest_attention_request_with_admit(
     }
 
     let cache_key: PrefillAttentionCacheKey = (req, *facts, norm_grid);
-    let cached = {
-        let guard = prefill_attention_rank_cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.get(&cache_key).cloned()
-    };
-    let ranked = match cached {
-        Some(entry) => entry,
-        None => {
-            let computed = Arc::new(rank_prefill_attention_tiles(req, norm_grid, facts)?);
-            let mut guard = prefill_attention_rank_cache()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.len() >= 4096 {
-                guard.clear();
-            }
-            guard.insert(cache_key, Arc::clone(&computed));
-            computed
-        }
-    };
+    let ranked = prefill_attention_rank_cache()
+        .get_or_try_insert_with(cache_key, || rank_prefill_attention_tiles(req, norm_grid, facts))?;
 
     let mut own_admit_err: Option<AttentionPlanError> = None;
     for &tile in &ranked.tiles {
@@ -2970,5 +3047,66 @@ mod tests {
         assert!(w_one_warp.operations < w_two_warps.operations);
         let best_sink = cheapest_row_spec(sink, 1024, 64, &tight).unwrap();
         assert!(row_plan_seconds(best_sink, 1024, 64, &tight).unwrap().is_finite());
+    }
+
+    #[test]
+    fn rank_cache_evicts_incrementally_and_deduplicates_concurrent_misses() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Incremental clock eviction retains hot keys instead of flushing the entire cache.
+        let cache: RankCache<u32, u32> = RankCache::new(3);
+        let calls = AtomicUsize::new(0);
+        for k in 0..3 {
+            let v = cache
+                .get_or_try_insert_with(k, || -> Result<u32, ()> {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(k * 10)
+                })
+                .unwrap();
+            assert_eq!(*v, k * 10);
+        }
+        // Touch key 0 so it stays hot across eviction; insert key 3 to evict only one cold slot.
+        assert_eq!(*cache.get_or_try_insert_with(0, || -> Result<u32, ()> { panic!("should hit") }).unwrap(), 0);
+        assert_eq!(
+            *cache
+                .get_or_try_insert_with(3, || -> Result<u32, ()> {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(30)
+                })
+                .unwrap(),
+            30
+        );
+        assert_eq!(*cache.get_or_try_insert_with(0, || -> Result<u32, ()> { panic!("hot key 0 evicted") }).unwrap(), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+        // 2. Concurrent misses for the same key run `compute` once and share the result.
+        let shared = Arc::new(RankCache::<u32, u32>::new(8));
+        let start = Arc::new(Barrier::new(4));
+        let compute_calls = Arc::new(AtomicUsize::new(0));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let c = Arc::clone(&shared);
+                let b = Arc::clone(&start);
+                let n = Arc::clone(&compute_calls);
+                std::thread::spawn(move || {
+                    b.wait();
+                    c.get_or_try_insert_with(7, || -> Result<u32, ()> {
+                        n.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        Ok(77)
+                    })
+                    .unwrap()
+                })
+            })
+            .collect();
+        for h in handles {
+            assert_eq!(*h.join().unwrap(), 77);
+        }
+        assert_eq!(compute_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Error releases `in_flight` cleanly so a subsequent caller succeeds.
+        assert!(shared.get_or_try_insert_with(9, || Err::<u32, &'static str>("transient")).is_err());
+        assert_eq!(*shared.get_or_try_insert_with(9, || Ok::<u32, ()>(99)).unwrap(), 99);
     }
 }

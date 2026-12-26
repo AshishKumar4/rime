@@ -635,6 +635,35 @@ define_prims! {
 }
 
 /// Closed lookup across constructors, `:merge old` functions, finite relations, and primitives.
+///
+/// Maximum argument arity across all declared constructors, functions, and relations, derived
+/// directly from `CTOR_SIGS`, `FUNC_SIGS`, and `REL_SIGS`.
+pub const MAX_SCHEMA_ARITY: usize = {
+    let mut max = 0usize;
+    let mut i = 0usize;
+    while i < CTOR_COUNT {
+        if CTOR_SIGS[i].args.len() > max {
+            max = CTOR_SIGS[i].args.len();
+        }
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < FUNC_COUNT {
+        if FUNC_SIGS[j].args.len() > max {
+            max = FUNC_SIGS[j].args.len();
+        }
+        j += 1;
+    }
+    let mut k = 0usize;
+    while k < REL_COUNT {
+        if REL_SIGS[k].args.len() > max {
+            max = REL_SIGS[k].args.len();
+        }
+        k += 1;
+    }
+    max
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Symbol {
     Ctor(CtorId),
@@ -669,8 +698,10 @@ mod tests {
         let mut seen = HashSet::new();
         assert_eq!(CTOR_COUNT, 67);
         assert_eq!(EXTRACTABLE_CTOR_COUNT, 66);
+        let mut max_arity = 0usize;
         for (idx, &ctor) in ALL_CTORS.iter().enumerate() {
             assert_eq!(ctor as usize, idx);
+            max_arity = max_arity.max(ctor.sig().args.len());
             let name = ctor.sig().name;
             assert!(seen.insert(name), "duplicate symbol name {name}");
             assert_eq!(CtorId::from_name(name), Some(ctor));
@@ -679,6 +710,7 @@ mod tests {
         assert_eq!(FUNC_COUNT, 51);
         for (idx, &func) in ALL_FUNCS.iter().enumerate() {
             assert_eq!(func as usize, idx);
+            max_arity = max_arity.max(func.sig().args.len());
             let name = func.sig().name;
             assert!(seen.insert(name), "duplicate symbol name {name}");
             assert_eq!(FuncId::from_name(name), Some(func));
@@ -687,10 +719,12 @@ mod tests {
         assert_eq!(REL_COUNT, 65);
         for (idx, &rel) in ALL_RELS.iter().enumerate() {
             assert_eq!(rel as usize, idx);
+            max_arity = max_arity.max(rel.sig().args.len());
             let name = rel.sig().name;
             assert!(seen.insert(name), "duplicate symbol name {name}");
             assert_eq!(RelId::from_name(name), Some(rel));
             assert_eq!(Symbol::from_name(name), Some(Symbol::Rel(rel)));
         }
+        assert_eq!(MAX_SCHEMA_ARITY, max_arity);
     }
 }

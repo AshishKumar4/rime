@@ -9,8 +9,9 @@ use rime_facts::work::{Work, step_latency};
 
 use crate::engine::AlgebraError;
 use crate::extract::{
-    ExactCost, ExactExtraction, ExtractGraph, ExtractionResult, FEASIBLE_SLACK, SparseMilpBase,
-    certify_optimal_choice, cmp_sums, exactly, extract_exact_dag_monotone_slice,
+    CertOutcome, ExactCost, ExactExtraction, ExtractGraph, ExtractionResult, FEASIBLE_SLACK,
+    SparseMilpBase, certify_optimal_choice_outcome, cmp_sums, exactly,
+    extract_exact_dag_monotone_slice,
 };
 use crate::milp::{MilpOracle, MilpProblem};
 use crate::pricing::{
@@ -811,8 +812,11 @@ impl MilpSession {
             return Ok(false);
         }
         // 2. Exact `O(1)` nonnegative floor, Lean-verified LP-dual `BranchCert`, or residual B&B.
-        const CERT_NODE_BUDGET: usize = 512;
-        const VERIFY_STEP_BUDGET: usize = 4_096;
+        // Scale verification budgets with graph size rather than imposing a fixed 512-node cap,
+        // and short-circuit immediately if a strictly cheaper feasible DAG is discovered.
+        let n_nodes = self.extract_graph.nodes().len();
+        let cert_node_budget = n_nodes.saturating_mul(32).max(512);
+        let verify_step_budget = n_nodes.saturating_mul(256).max(4_096);
         // Every level's value exactly zero (`cmp_sums`: an unpayable `+inf` level is not).
         let zero = ExactSum::new();
         let all_zero = returned_cost
@@ -824,21 +828,23 @@ impl MilpSession {
             if evaluator.can_prune() && all_zero {
                 return Ok(true);
             }
-            // Prefer Lean-verified `validate::optimal::check_optimal` via LP duals (no node cap!).
+            // Prefer Lean-verified `validate::optimal::check_optimal` via LP duals.
             if oracle.is_some()
                 && evaluator.can_prune()
                 && let Some((gadget_p, gadget_obj, inc_choice)) =
                     self.build_region_cert_gadget(spec, returned_choices, returned_cost)
-                && certify_optimal_choice(
+            {
+                match certify_optimal_choice_outcome(
                     &gadget_p,
                     &gadget_obj,
                     &inc_choice,
                     oracle,
-                    CERT_NODE_BUDGET,
-                )
-                .is_some()
-            {
-                return Ok(true);
+                    cert_node_budget,
+                ) {
+                    CertOutcome::Certified(_) => return Ok(true),
+                    CertOutcome::Suboptimal => return Ok(false),
+                    CertOutcome::BudgetExhausted | CertOutcome::Invalid => {}
+                }
             }
             let mut chosen_nodes: Vec<usize> = returned_choices.values().copied().collect();
             chosen_nodes.sort_unstable();
@@ -853,7 +859,7 @@ impl MilpSession {
             let solved = extract_exact_dag_monotone_slice(
                 &self.extract_graph,
                 self.root_class,
-                VERIFY_STEP_BUDGET,
+                verify_step_budget,
                 can_prune,
                 seed,
                 |_chosen, nodes, len, out| evaluator.eval_into(&nodes[..len], out),
@@ -889,7 +895,7 @@ impl MilpSession {
             let solved = extract_exact_dag_monotone_slice(
                 &self.extract_graph,
                 self.root_class,
-                VERIFY_STEP_BUDGET,
+                verify_step_budget,
                 can_prune,
                 seed,
                 |chosen_by_cls, nodes, len, out| {
