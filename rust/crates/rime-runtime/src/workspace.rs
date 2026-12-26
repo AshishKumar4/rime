@@ -258,6 +258,11 @@ pub(crate) struct OnePiece {
 }
 
 impl OnePiece {
+    /// A registered receive can also serve as a direct destination.
+    pub(crate) fn reach(&self, devices: &[sys::CUdevice]) -> Result<(), DriverError> {
+        grant(self.base, self.mapped, devices)
+    }
+
     /// `bytes` of `context`'s device's memory in one piece, which its device reaches.
     pub(crate) fn new(context: &Arc<Context>, bytes: usize) -> Result<Self, RuntimeError> {
         let mapped = bytes.next_multiple_of(granularity(context)?);

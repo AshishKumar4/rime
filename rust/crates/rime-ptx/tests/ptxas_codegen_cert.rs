@@ -4255,7 +4255,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         };
         // A forked call's documents each adding an entry write to the memory it enters (`ChunkSlots::entries`).
         let entered = |mut spec: ChunkRecurrenceBwdSpec| {
-            spec.slots = ChunkSlots { entries: 4, ..ChunkSlots::of(2, 3) };
+            spec.slots = ChunkSlots { entries: 4, turns: spec.req.key_dim / 2, ..ChunkSlots::of(2, 3) };
             spec
         };
         // The linear rule's states, its values as they come.

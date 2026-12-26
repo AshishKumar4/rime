@@ -44,7 +44,15 @@ impl std::error::Error for PlanError {}
 /// The plan of `program`. See the crate's documentation for what it guarantees.
 pub fn plan(program: &Program) -> Result<Plan, PlanError> {
     let users = users(program)?;
-    let (waits, order) = waits(program);
+    let waits = waits(program);
+    place_users(program, users, waits)
+}
+
+pub(super) fn with_waits(program: &Program, waits: Vec<Vec<usize>>) -> Result<Plan, PlanError> {
+    place_users(program, users(program)?, waits)
+}
+
+fn place_users(program: &Program, users: Vec<Vec<usize>>, waits: Vec<Vec<usize>>) -> Result<Plan, PlanError> {
     let mut tensors = Vec::new();
     for (tensor, memory) in program.tensors.iter().enumerate() {
         let Memory::Workspace { bytes, least } = *memory else {
@@ -62,11 +70,11 @@ pub fn plan(program: &Program) -> Result<Plan, PlanError> {
     }
     // As they come into use.
     tensors.sort_by_key(|&(tensor, _)| users[tensor][0]);
-    let over = |a: usize, b: usize| over_before(&order, &users[a], &users[b]);
     let least: Vec<(usize, u64)> = tensors.iter().map(|&(t, (_, least))| (t, least)).collect();
     let sizes: Vec<(usize, u64)> = tensors.iter().map(|&(t, (bytes, _))| (t, bytes)).collect();
-    let (offsets, bytes) = pack(program.tensors.len(), sizes, over)?;
-    let mut held = heaviest_together(&least, over);
+    let after = lifetimes(&waits, &users, &sizes);
+    let (offsets, bytes) = pack(program.tensors.len(), sizes, &after)?;
+    let mut held = heaviest_together(&least, &after);
     held.sort_unstable();
     let bound = Bound {
         bytes: held.iter().map(|&(_, bytes)| bytes).sum(),
@@ -130,7 +138,7 @@ fn overlapping(tensors: &[Memory]) -> Vec<Vec<usize>> {
 }
 
 /// The fewest waits that keep every needed order, and that order.
-fn waits(program: &Program) -> (Vec<Vec<usize>>, Order) {
+fn waits(program: &Program) -> Vec<Vec<usize>> {
     let overlapping = overlapping(&program.tensors);
     // Who last wrote each tensor, and who has read it since. An earlier writer or reader is before that
     // last writer already.
@@ -171,13 +179,62 @@ fn waits(program: &Program) -> (Vec<Vec<usize>>, Order) {
             }
         }
     }
-    (all_waits, order)
+    all_waits
 }
 
-/// Whether every use of the tensor used by `first` is over before the one used by `next` is written.
-fn over_before(order: &Order, first: &[usize], next: &[usize]) -> bool {
-    // All other uses of a workspace tensor come after its first.
-    first.iter().all(|&op| order.has(op, next[0]))
+/// Which tensor lifetimes end before each of the others starts.
+fn lifetimes(waits: &[Vec<usize>], users: &[Vec<usize>], tensors: &[(usize, u64)]) -> Vec<Vec<u64>> {
+    // The first use of workspace is a write, ordered before every later use.
+    // Going backwards over just the required waits, collect the tensors whose
+    // first use is strictly later than each operation. Intersecting those sets
+    // at a tensor's uses gives all its possible successors, one bit each.
+    let words = tensors.len().div_ceil(64);
+    if words == 0 {
+        return Vec::new();
+    }
+    let mut later = vec![vec![0u64; words]; waits.len()];
+    let mut first = tensors.len();
+    for (op, predecessors) in waits.iter().enumerate().rev() {
+        let end = first;
+        while first != 0 && users[tensors[first - 1].0][0] == op {
+            first -= 1;
+        }
+        let (earlier, rest) = later.split_at_mut(op);
+        for &prior in predecessors {
+            let row = &mut earlier[prior];
+            for nth in first..end {
+                row[nth / 64] |= 1 << (nth % 64);
+            }
+            for (into, &from) in row.iter_mut().zip(&rest[0]) {
+                *into |= from;
+            }
+        }
+    }
+    tensors.iter().map(|&(tensor, _)| {
+        let at = &users[tensor];
+        let mut all = later[at[0]].clone();
+        for &op in &at[1..] {
+            for (into, &from) in all.iter_mut().zip(&later[op]) {
+                *into &= from;
+            }
+        }
+        all
+    }).collect()
+}
+
+/// Next set bit in a row of the lifetime relation or its complement.
+pub(super) fn next_bit(row: &[u64], from: usize, invert: bool) -> Option<usize> {
+    let mut i = from / 64;
+    let mut keep = u64::MAX << (from % 64);
+    while i < row.len() {
+        let bits = keep & if invert { !row[i] } else { row[i] };
+        if bits != 0 {
+            return Some(i * 64 + bits.trailing_zeros() as usize);
+        }
+        i += 1;
+        keep = u64::MAX;
+    }
+    None
 }
 
 /// A place for each of `tensors`, listed with their sizes as they come into use, and the size of the
@@ -185,26 +242,30 @@ fn over_before(order: &Order, first: &[usize], next: &[usize]) -> bool {
 fn pack(
     count: usize,
     mut tensors: Vec<(usize, u64)>,
-    over: impl Fn(usize, usize) -> bool,
+    after: &[Vec<u64>],
 ) -> Result<(Vec<u64>, u64), PlanError> {
-    let mut together: Vec<Vec<usize>> = vec![Vec::new(); count];
-    for (i, &(a, _)) in tensors.iter().enumerate() {
-        for &(b, _) in &tensors[..i] {
-            if !over(a, b) && !over(b, a) {
-                together[a].push(b);
-                together[b].push(a);
-            }
-        }
-    }
+    let together = simultaneous(count, &tensors, after);
     // Neither order is always better: the largest first, or as they come into use.
     let in_order = place(count, &tensors, &together)?;
     tensors.sort_by_key(|&(_, bytes)| std::cmp::Reverse(bytes));
     let largest_first = place(count, &tensors, &together)?;
-    Ok(if in_order.1 < largest_first.1 {
-        in_order
-    } else {
-        largest_first
-    })
+    Ok(if in_order.1 < largest_first.1 { in_order } else { largest_first })
+}
+
+fn simultaneous(count: usize, tensors: &[(usize, u64)], after: &[Vec<u64>]) -> Vec<Vec<usize>> {
+    let mut together = vec![Vec::new(); count];
+    for (i, &(a, _)) in tensors.iter().enumerate() {
+        // A later birth cannot precede an earlier one. Only enumerate
+        // simultaneous lifetimes, not every ordered pair in a long scan.
+        let mut next = i + 1;
+        while let Some(j) = next_bit(&after[i], next, true).filter(|j| *j < tensors.len()) {
+            let b = tensors[j].0;
+            together[a].push(b);
+            together[b].push(a);
+            next = j + 1;
+        }
+    }
+    together
 }
 
 /// Places `tensors` one after another, each in the tightest gap left between those already placed that
@@ -218,26 +279,70 @@ fn place(
     let mut sizes: Vec<Option<u64>> = vec![None; count];
     let mut total = 0u64;
     for &(tensor, bytes) in tensors {
-        let mut taken: Vec<(u64, u64)> = together[tensor]
-            .iter()
-            .filter_map(|&other| sizes[other].map(|size| (offsets[other], offsets[other] + size)))
-            .collect();
-        taken.sort_unstable();
-        let mut free = 0u64;
-        let mut best: Option<(u64, u64)> = None;
-        for (start, end) in taken {
-            if start > free
-                && start - free >= bytes
-                && best.is_none_or(|(gap, _)| start - free < gap)
-            {
-                best = Some((start - free, free));
-            }
-            free = free.max(end);
-        }
-        let offset = best.map_or(free, |(_, offset)| offset);
+        let offset = gap(bytes, &together[tensor], &sizes, &offsets);
         total = total.max(offset.checked_add(bytes).ok_or(PlanError::TooLarge)?);
         offsets[tensor] = offset;
         sizes[tensor] = Some(bytes);
     }
     Ok((offsets, total))
+}
+
+fn gap(bytes: u64, together: &[usize], sizes: &[Option<u64>], offsets: &[u64]) -> u64 {
+    let mut taken: Vec<_> = together.iter()
+        .filter_map(|&other| sizes[other].map(|size| (offsets[other], offsets[other] + size)))
+        .collect();
+    taken.sort_unstable();
+    let mut free = 0;
+    let mut best = None;
+    for (start, end) in taken {
+        if start > free && start - free >= bytes && best.is_none_or(|(gap, _)| start - free < gap) {
+            best = Some((start - free, free));
+        }
+        free = free.max(end);
+    }
+    best.map_or(free, |(_, offset)| offset)
+}
+
+/// Registered NCCL storage has fixed offsets. Ordinary tensors whose
+/// lifetimes miss those intervals can use the holes at no additional
+/// registration cost. A child arena reserves a region on both sides
+/// and its local half must keep its own base.
+pub(super) fn lend(local: &Program, network: &Program, fixed: &mut Plan) -> Result<Vec<usize>, PlanError> {
+    if fixed.bytes == 0 { return Ok(Vec::new()); }
+    let mut sizes = vec![None; local.tensors.len()];
+    let users = users(local)?;
+    let mut tensors = Vec::new();
+    let mut movable = Vec::new();
+    for (id, (&ordinary, &registered)) in local.tensors.iter().zip(&network.tensors).enumerate() {
+        if users[id].is_empty() { continue; }
+        let size = match (ordinary, registered) {
+            (_, Memory::Workspace { bytes, .. }) if bytes > 0 => {
+                let size = aligned(bytes).ok_or(PlanError::TooLarge)?;
+                sizes[id] = Some(size);
+                size
+            }
+            (Memory::Workspace { bytes, .. }, Memory::Elsewhere) if bytes > 0 && bytes <= fixed.bytes => {
+                let size = aligned(bytes).ok_or(PlanError::TooLarge)?;
+                movable.push((id, size));
+                size
+            }
+            _ => continue,
+        };
+        tensors.push((id, size));
+    }
+    if movable.is_empty() { return Ok(Vec::new()); }
+    tensors.sort_by_key(|&(id, _)| users[id][0]);
+    let after = lifetimes(&fixed.waits, &users, &tensors);
+    let together = simultaneous(sizes.len(), &tensors, &after);
+    movable.sort_by_key(|&(_, bytes)| std::cmp::Reverse(bytes));
+    let mut moved = Vec::new();
+    for (id, bytes) in movable {
+        let at = gap(bytes, &together[id], &sizes, &fixed.offsets);
+        if at <= fixed.bytes - bytes {
+            fixed.offsets[id] = at;
+            sizes[id] = Some(bytes);
+            moved.push(id);
+        }
+    }
+    Ok(moved)
 }

@@ -26,6 +26,7 @@ mod certificate;
 mod check;
 mod order;
 mod plan;
+pub mod placement;
 mod ranks;
 
 pub use certificate::certificate;

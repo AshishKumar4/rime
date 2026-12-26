@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_int, c_void};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use cuda_core::bytemuck::NoUninit;
 use cuda_core::{
@@ -25,13 +25,22 @@ use crate::{Communicator, CommunicatorId, Graph, RuntimeError, Step, Stream, Ten
 #[derive(Clone, Debug)]
 pub struct Gpu {
     context: Arc<Context>,
-    pool: Arc<Owned<Arc<MemPool>>>,
+    pub(crate) pool: Arc<Pool>,
     kept: Arc<Kept>,
     retirement: Retirement,
     network: Arc<Network>,
     /// The workspace its graphs share, where whoever runs them runs them one at a time: see
     /// [`share_workspace`](Self::share_workspace).
     workspace: Arc<Mutex<Option<Arc<Workspace>>>>,
+    transfers: Arc<Transfers>,
+}
+
+/// Peer access belongs to a pool, even if another GPU handle in the
+/// same CUDA context builds the graph that receives into it.
+#[derive(Debug)]
+pub(crate) struct Pool {
+    raw: Arc<Owned<Arc<MemPool>>>,
+    peers: Mutex<HashMap<sys::CUdevice, bool>>,
 }
 
 impl Gpu {
@@ -64,11 +73,12 @@ impl Gpu {
         let kept = Arc::new(Kept::new(RawStream::new(context.new_stream()?, retirement.clone())));
         Ok(Self {
             context,
-            pool,
+            pool: Arc::new(Pool { raw: pool, peers: Mutex::default() }),
             kept,
             retirement,
             network,
             workspace: Arc::default(),
+            transfers: Arc::default(),
         })
     }
 
@@ -78,7 +88,7 @@ impl Gpu {
     pub fn share_workspace(&self) -> Result<(), RuntimeError> {
         let mut shared = self.workspace.lock().unwrap_or_else(PoisonError::into_inner);
         if shared.is_none() {
-            let pool = (Arc::clone(&self.pool), Arc::clone(&self.kept));
+            let pool = (Arc::clone(&self.pool.raw), Arc::clone(&self.kept));
             *shared = Some(Arc::new(Workspace::new(&self.context, self.total_memory()?, pool)?));
         }
         Ok(())
@@ -133,11 +143,11 @@ impl Gpu {
     /// The pool behind [`zeros`](Self::zeros) and [`from_host`](Self::from_host). It keeps what is
     /// freed; lower its release threshold to share the device with another allocator.
     pub fn pool(&self) -> &MemPool {
-        &self.pool
+        &self.pool.raw
     }
 
     pub fn stream(&self) -> Result<Stream, RuntimeError> {
-        Ok(Stream::new(self.context.new_stream()?, &self.retirement))
+        Ok(Stream::new(self.context.new_stream()?, &self.retirement, &self.transfers))
     }
 
     /// Another runtime's stream, used in place: work put on it here runs in order with that
@@ -156,7 +166,7 @@ impl Gpu {
     ) -> Stream {
         // SAFETY: the caller's promise covers this function's.
         let raw = unsafe { cuda_core::Stream::borrow_with_owner(stream, &self.context, owner) };
-        Stream::new(raw, &self.retirement)
+        Stream::new(raw, &self.retirement, &self.transfers)
     }
 
     /// Joins the communicator `id` once every one of `ranks` has. `ranks` are its ranks in its own order, by
@@ -227,7 +237,7 @@ impl Gpu {
     /// so what fails there is not told.
     ///
     /// `exchange` gives some bytes to every other rank and returns what each rank gave, by its number, its own
-    /// included. It is called up to twice.
+    /// included. The rounds cover schedule agreement, peer mapping and graph construction.
     ///
     /// Ranks that replay graphs they compiled together must replay them in the same order.
     pub fn compile_among(
@@ -282,7 +292,7 @@ impl Gpu {
         let attribute = |attribute| -> Result<u64, RuntimeError> {
             let mut value = 0u64;
             // SAFETY: the pool is live, and of these attributes the driver writes one 64-bit integer.
-            unsafe { sys::cuMemPoolGetAttribute(self.pool.cu_pool(), attribute, (&raw mut value).cast()) }.result()?;
+            unsafe { sys::cuMemPoolGetAttribute(self.pool().cu_pool(), attribute, (&raw mut value).cast()) }.result()?;
             Ok(value)
         };
         let used = attribute(sys::CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_USED_MEM_CURRENT)?;
@@ -298,30 +308,161 @@ impl Gpu {
     /// copies reach as they do its own (CUDA's unified addressing).
     pub fn pinned(&self, dtype: BufferDType, dims: &[u64]) -> Result<Tensor, RuntimeError> {
         let (contract, bytes) = contract(dtype, dims)?;
-        let memory = self.pinned_memory(bytes)?;
-        Tensor::new(contract, RawDeviceBuffer::foreign(memory, bytes))
+        let memory = Self::pinned_memory(&self.context, bytes, Weak::new())?;
+        let mut tensor = Tensor::new(contract, RawDeviceBuffer::foreign(memory, bytes))?;
+        tensor.portable = true;
+        Ok(tensor)
     }
 
     /// `bytes` bytes of the host's memory that copies from the device's go to, and the host reads: see [`Staging`].
     pub fn staging(&self, bytes: usize) -> Result<Staging, RuntimeError> {
-        let (contract, bytes) = contract(BufferDType::U8, &[bytes as u64])?;
-        let memory = self.pinned_memory(bytes)?;
-        let tensor = Tensor::new(contract, RawDeviceBuffer::foreign(memory.clone(), bytes))?;
-        Ok(Staging { tensor, memory })
+        Staging::new(&self.context, bytes, Weak::new())
     }
 
-    /// `bytes` bytes of zeros of the host's memory, pinned and mapped into the device's addresses.
-    fn pinned_memory(&self, bytes: usize) -> Result<Arc<PinnedMemory>, RuntimeError> {
+    /// Take a pinned DMA buffer. It returns to the pool when the last
+    /// submission using it completes, even for a cross-context handoff.
+    pub fn transfer_staging(&self, bytes: usize) -> Result<Staging, RuntimeError> {
+        self.transfers.take(&self.context, bytes)
+    }
+
+    /// Whether this GPU can write the other GPU's mapped allocations.
+    pub fn can_write(&self, other: &Gpu) -> Result<bool, RuntimeError> {
+        Self::access(self.context.cu_device(), other.context.cu_device())
+    }
+
+    fn access(writer: sys::CUdevice, owner: sys::CUdevice) -> Result<bool, RuntimeError> {
+        let mut can = 0;
+        // SAFETY: both device IDs came from CUDA, which writes one integer.
+        unsafe { sys::cuDeviceCanAccessPeer(&mut can, writer, owner) }.result()?;
+        Ok(can != 0)
+    }
+
+    /// Enable a directional peer mapping once per device pair. The device
+    /// issuing the stores, rather than the one owning the memory, must
+    /// reach the other device.
+    pub(crate) fn expose_to(&self, pool: &Pool, peer: sys::CUdevice) -> Result<bool, RuntimeError> {
+        let mut peers = pool.peers.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(&enabled) = peers.get(&peer) {
+            return Ok(enabled);
+        }
+        let can = Self::access(peer, self.context.cu_device())?;
+        if can {
+            self.map_pool(pool, peer)?;
+        }
+        peers.insert(peer, can);
+        Ok(can)
+    }
+
+    /// Duplicate on this device without a host wait. Issue the peer copy
+    /// on the source stream, after allocation and before later writes to
+    /// the source. The destination stream waits for the transfer. The
+    /// destination is private until both dependencies have been recorded.
+    /// `to_host` requests a portable pinned destination on this device.
+    pub fn from_peer(
+        &self,
+        target: &mut Stream,
+        source: &mut Stream,
+        value: &Tensor,
+        to_host: bool,
+    ) -> Result<Tensor, RuntimeError> {
+        let from = value.storage();
+        let origin = from.context();
+        let bytes = from.len_bytes();
+        let contract = value.contract();
+        let dims = &contract.dims[..contract.rank as usize];
+        let tensor = if to_host {
+            self.pinned(contract.dtype, dims)?
+        } else {
+            self.allocate(target, contract.dtype, dims)?
+        };
+        let to = tensor.storage();
+        if value.portable && !to_host {
+            // The source is already portable. The destination engine
+            // pulls it directly, including across a PCIe-only pair. Its
+            // submission holds both leases. Future writes on the source
+            // stream must wait until the DMA has consumed the old bytes.
+            let read = from.acquire(source.raw(), false, false)?;
+            target.after(&source.mark()?)?;
+            let sent = target.submit(&self.context, [(to, true)], read, |raw| {
+                // SAFETY: the mapped source and fresh destination cover
+                // the same span and are retained through completion.
+                unsafe { sys::cuMemcpyDtoDAsync_v2(to.cu_deviceptr(), from.cu_deviceptr(), bytes, raw.cu_stream()) }.result()
+            });
+            source.join_transfer(target, sent)?;
+        } else if to_host || self.expose_to(&self.pool, origin.cu_device())? {
+            source.after(&target.mark()?)?;
+            source.submit(origin, [(from, false)], to.clone(), |raw| {
+                // SAFETY: source owns the read and retains the fresh destination
+                // through completion. The allocation marker precedes the DMA.
+                // Pinned allocations are portable across all CUDA contexts.
+                unsafe {
+                    if to_host {
+                        sys::cuMemcpyDtoDAsync_v2(to.cu_deviceptr(), from.cu_deviceptr(), bytes, raw.cu_stream())
+                    } else {
+                        sys::cuMemcpyPeerAsync(
+                            to.cu_deviceptr(), self.context.cu_ctx(), from.cu_deviceptr(), origin.cu_ctx(),
+                            bytes, raw.cu_stream(),
+                        )
+                    }
+                }.result()
+            })?;
+            let copied = source.mark()?;
+            target.submit(&self.context, [(to, true)], (), |raw| {
+                copied.enqueue(raw)
+            })?;
+        } else {
+            // No peer fabric: the two DMA engines hand off a portable
+            // pinned allocation through a cross-context event.
+            let staging = self.transfer_staging(bytes)?;
+            // A mapped host allocation is portable. The receiving context
+            // owns its cache, while this DMA runs in the sending context.
+            source.submit(origin, [(from, false)], staging.memory.clone(), |raw| {
+                // SAFETY: both regions hold these bytes and the submission
+                // keeps the two allocations for the duration of the copy.
+                unsafe { sys::cuMemcpyDtoHAsync_v2(staging.host(), from.cu_deviceptr(), bytes, raw.cu_stream()) }.result()
+            })?;
+            target.after(&source.mark()?)?;
+            staging.copy_to(target, &tensor)?;
+        }
+        Ok(tensor)
+    }
+
+    fn map_pool(&self, pool: &Pool, device: sys::CUdevice) -> Result<(), RuntimeError> {
         self.context.bind_to_thread()?;
-        let mut memory = PinnedMemory { host: std::ptr::null_mut(), address: 0, bytes, context: self.context.clone() };
+        // SAFETY: all of a CUmemAccessDesc's bytes zero are one, then filled in.
+        let mut access: sys::CUmemAccessDesc = unsafe { std::mem::zeroed() };
+        access.location.type_ = sys::CUmemLocationType_enum_CU_MEM_LOCATION_TYPE_DEVICE;
+        sys::set_mem_location_id(&mut access.location, device);
+        access.flags = sys::CUmemAccess_flags_enum_CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        // SAFETY: the live pool is current and the description outlives the call.
+        unsafe { sys::cuMemPoolSetAccess(pool.raw.cu_pool(), &access, 1) }.result()?;
+        Ok(())
+    }
+
+    /// Ordinary pinned tensors and control words start at zero. Transfer
+    /// scratch is overwritten before being read.
+    fn pinned_memory(context: &Arc<Context>, bytes: usize, pool: Weak<Transfers>) -> Result<Arc<PinnedMemory>, RuntimeError> {
+        if let Some(cache) = pool.upgrade() {
+            let mut free = cache.free.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((_, buffers)) = free.range_mut(bytes..).find(|(_, buffers)| !buffers.is_empty()) {
+                let mut buffer = buffers.pop().expect("a nonempty size class");
+                buffer.pool = pool;
+                return Ok(Arc::new(buffer));
+            }
+        }
+        context.bind_to_thread()?;
+        let mut memory = PinnedMemory { host: std::ptr::null_mut(), address: 0, bytes, context: context.clone(), pool: Weak::new() };
         let flags = sys::CU_MEMHOSTALLOC_PORTABLE | sys::CU_MEMHOSTALLOC_DEVICEMAP;
         // SAFETY: the context is current, and the driver writes one pointer.
         unsafe { sys::cuMemHostAlloc(&mut memory.host, bytes, flags) }.result()?;
         // SAFETY: the driver gave `bytes` bytes there, mapped, which nothing else has yet.
         unsafe {
-            std::ptr::write_bytes(memory.host.cast::<u8>(), 0, bytes);
+            if pool.strong_count() == 0 {
+                std::ptr::write_bytes(memory.host.cast::<u8>(), 0, bytes);
+            }
             sys::cuMemHostGetDevicePointer_v2(&mut memory.address, memory.host, 0).result()?;
         }
+        memory.pool = pool;
         Ok(Arc::new(memory))
     }
 
@@ -342,7 +483,7 @@ impl Gpu {
             Some(address) => address,
             None => {
                 // SAFETY: `stream` and the pool are live and belong to the same context.
-                let asked = || unsafe { malloc_from_pool_async(bytes, &self.pool, stream) };
+                let asked = || unsafe { malloc_from_pool_async(bytes, &self.pool.raw, stream) };
                 match asked() {
                     // What is kept is the pool's to give: where it has no more, it has that back first.
                     Err(DriverError(sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY)) if self.kept.free()? => asked(),
@@ -356,7 +497,9 @@ impl Gpu {
             context: self.context.clone(),
             kept: Arc::clone(&self.kept),
         });
-        Tensor::new(contract, RawDeviceBuffer::foreign(memory, bytes))
+        let mut tensor = Tensor::new(contract, RawDeviceBuffer::foreign(memory, bytes))?;
+        tensor.pool = Some(self.pool.clone());
+        Ok(tensor)
     }
 }
 
@@ -474,12 +617,30 @@ pub struct PoolHeld {
     pub reserved_most: u64,
 }
 
+#[derive(Default, Debug)]
+pub(crate) struct Transfers {
+    free: Mutex<BTreeMap<usize, Vec<PinnedMemory>>>,
+}
+
+impl Transfers {
+    pub(crate) fn take(self: &Arc<Self>, context: &Arc<Context>, bytes: usize) -> Result<Staging, RuntimeError> {
+        // Growing requests with one live transfer hold less than twice
+        // the largest size class across all smaller classes together.
+        let capacity = bytes.checked_next_power_of_two().ok_or(RuntimeError::Shape {
+            dtype: BufferDType::U8, dims: vec![bytes as u64],
+        })?;
+        Staging::new(context, capacity, Arc::downgrade(self))
+    }
+}
+
 /// The host's memory, pinned and mapped into a device's addresses at `address`: see [`Gpu::pinned`].
+#[derive(Debug)]
 struct PinnedMemory {
     host: *mut c_void,
     address: sys::CUdeviceptr,
     bytes: usize,
     context: Arc<Context>,
+    pool: Weak<Transfers>,
 }
 
 // SAFETY: the driver lets any thread use and free host memory it allocated.
@@ -508,6 +669,39 @@ pub struct Staging {
 }
 
 impl Staging {
+    fn new(context: &Arc<Context>, bytes: usize, pool: Weak<Transfers>) -> Result<Self, RuntimeError> {
+        let memory = Gpu::pinned_memory(context, bytes, pool)?;
+        let (contract, bytes) = contract(BufferDType::U8, &[memory.bytes as u64])?;
+        let tensor = Tensor::new(contract, RawDeviceBuffer::foreign(memory.clone(), bytes))?;
+        Ok(Self { tensor, memory })
+    }
+
+    /// Fill this pinned buffer and enqueue a transfer into `to`.
+    ///
+    /// # Safety
+    /// The stream must have completed every previous use of this staging
+    /// buffer before the CPU writes it.
+    pub unsafe fn upload(&mut self, stream: &mut Stream, to: &Tensor, data: &[u8]) -> Result<(), RuntimeError> {
+        if data.len() != to.storage().len_bytes() || data.len() > self.len() {
+            return Err(RuntimeError::Outside { at: 0, len: data.len(), bytes: self.len().min(to.storage().len_bytes()) });
+        }
+        // SAFETY: only the caller owns this staging buffer and no transfer
+        // can still be using its pinned allocation.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.host().cast(), data.len()) };
+        self.copy_to(stream, to)
+    }
+
+    fn copy_to(&self, stream: &mut Stream, to: &Tensor) -> Result<(), RuntimeError> {
+        let storage = to.storage();
+        stream.submit(storage.context(), [(storage, true)], self.memory.clone(), |raw| {
+            // SAFETY: the caller filled these bytes. The submission retains
+            // the host allocation and the destination until the copy is over.
+            unsafe {
+                sys::cuMemcpyHtoDAsync_v2(storage.cu_deviceptr(), self.host(), storage.len_bytes(), raw.cu_stream())
+            }.result()
+        })
+    }
+
     pub(crate) fn host(&self) -> *mut c_void {
         self.memory.host
     }
@@ -542,7 +736,8 @@ impl Staging {
     /// Its first `len` bytes.
     ///
     /// # Safety
-    /// No copy into them is still to finish: the stream it was put on is past it.
+    /// The caller initialized these bytes, and the stream is past every
+    /// copy into them. A transfer allocation can contain old data.
     pub unsafe fn bytes(&self, len: usize) -> &[u8] {
         // SAFETY: the driver gave `self.len()` bytes there, which the caller's promise leaves alone.
         unsafe { std::slice::from_raw_parts(self.memory.host.cast::<u8>(), len.min(self.len())) }
@@ -553,6 +748,18 @@ impl Drop for PinnedMemory {
     /// Once nothing holds it, which a submission that uses it does until the device is done with it.
     fn drop(&mut self) {
         if self.host.is_null() {
+            return;
+        }
+        if let Some(cache) = self.pool.upgrade() {
+            let buffer = Self {
+                host: std::mem::replace(&mut self.host, std::ptr::null_mut()),
+                address: self.address,
+                bytes: self.bytes,
+                context: self.context.clone(),
+                pool: Weak::new(),
+            };
+            let mut free = cache.free.lock().unwrap_or_else(PoisonError::into_inner);
+            free.entry(self.bytes).or_default().push(buffer);
             return;
         }
         // SAFETY: the driver allocated it, and nothing else has it now.

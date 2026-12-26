@@ -56,12 +56,18 @@ pub fn compile_kernel(req: &CompileKernelRequest) -> Result<CompileKernelRespons
     compile_kernel_with_abi(req).map(|compiled| compiled.response)
 }
 
+/// The selected family plan and its temporary buffers. A single source
+/// composite can use distinct plan families on different targets.
+pub fn plan_config(config: &[u8]) -> Result<(&[u8], Vec<ScratchBufferSpec>), XlaError> {
+    Ok(match crate::stage4_bridge::decode_scratch_envelope(config)? {
+        Some(plan) => (plan.inner_config, plan.scratch_buffers),
+        None => (config, Vec::new()),
+    })
+}
+
 /// Compiles as [`compile_kernel`] does, for whoever launches the kernel by its own ABI.
 pub fn compile_kernel_with_abi(req: &CompileKernelRequest) -> Result<CompiledKernel, XlaError> {
-    let envelope = crate::stage4_bridge::decode_scratch_envelope(&req.backend_config)?;
-    let inner = envelope
-        .as_ref()
-        .map_or(req.backend_config.as_slice(), |e| e.inner_config);
+    let (inner, expected_scratch) = plan_config(&req.backend_config)?;
     let compiled = if inner.starts_with(MAGIC_STAGE4_ROWS_PLAN) {
         compile_rows_kernel(req)?
     } else if inner.starts_with(MAGIC_STAGE4_FAMILIES_PLAN) {
@@ -83,8 +89,6 @@ pub fn compile_kernel_with_abi(req: &CompileKernelRequest) -> Result<CompiledKer
             "unknown Rime backend_config plan magic header".into(),
         ));
     };
-    let expected_scratch: Vec<ScratchBufferSpec> =
-        envelope.map_or_else(Vec::new, |e| e.scratch_buffers);
     if compiled.response.scratch_buffers != expected_scratch {
         return Err(XlaError::Verification(format!(
             "compiled scratch_buffers {:?} != planned {:?}",

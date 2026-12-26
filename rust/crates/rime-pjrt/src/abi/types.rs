@@ -1,7 +1,7 @@
 //! The PJRT C API at version 0.120, as far as this plugin implements it, version 4 of its layouts extension and version 1
-//! of that for shardings.
+//! of that for shardings and version 0 of the stream extension.
 //!
-//! From `pjrt_c_api.h`, `pjrt_c_api_layouts_extension.h` and `pjrt_c_api_shardings_extension.h` of openxla/xla at 2c6e89b2879476c2f085e044fa1b80e5aca4ac77.
+//! From `pjrt_c_api.h` and the layouts, shardings and stream headers of openxla/xla at 2c6e89b2879476c2f085e044fa1b80e5aca4ac77.
 //! `rime-pjrt-client` compares every size and offset here with what a C compiler makes of those headers.
 
 // Everything has the name it has there, and structs have all their fields, used or not.
@@ -2034,6 +2034,35 @@ pub(crate) struct PJRT_Shardings_Extension {
     pub(crate) PJRT_Shardings_PJRT_Executable_OutputShardings: Option<unsafe extern "C" fn(*mut PJRT_Shardings_PJRT_Executable_OutputShardings_Args) -> *mut PJRT_Error>,
 }
 
+#[repr(C)]
+pub(crate) struct PJRT_Get_Stream_For_External_Ready_Events_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) device: *mut PJRT_Device,
+    pub(crate) stream: isize,
+}
+
+impl Args for PJRT_Get_Stream_For_External_Ready_Events_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, stream) + size_of::<isize>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_Wait_Until_Buffer_Ready_On_Stream_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) stream: isize,
+    pub(crate) buffer: *mut PJRT_Buffer,
+}
+
+impl Args for PJRT_Wait_Until_Buffer_Ready_On_Stream_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, buffer) + size_of::<*mut PJRT_Buffer>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_Stream_Extension {
+    pub(crate) base: PJRT_Extension_Base,
+    pub(crate) get_stream: Option<unsafe extern "C" fn(*mut PJRT_Get_Stream_For_External_Ready_Events_Args) -> *mut PJRT_Error>,
+    pub(crate) wait_stream: Option<unsafe extern "C" fn(*mut PJRT_Wait_Until_Buffer_Ready_On_Stream_Args) -> *mut PJRT_Error>,
+}
+
 pub(crate) type PJRT_CallbackError = Option<unsafe extern "C" fn(PJRT_Error_Code, *const c_char, usize) -> *mut PJRT_Error>;
 
 pub(crate) type PJRT_Error_PayloadVisitor = Option<unsafe extern "C" fn(*const c_char, usize, *const c_char, usize, *mut c_void)>;
@@ -2433,5 +2462,8 @@ pub(crate) fn layout() -> Vec<(&'static str, usize)> {
             base PJRT_Shardings_PJRT_Executable_ParameterShardings
             PJRT_Shardings_PJRT_Executable_OutputShardings
         }
+        PJRT_Get_Stream_For_External_Ready_Events_Args { struct_size device stream }
+        PJRT_Wait_Until_Buffer_Ready_On_Stream_Args { struct_size stream buffer }
+        PJRT_Stream_Extension { base get_stream wait_stream }
     }
 }

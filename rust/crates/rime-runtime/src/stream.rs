@@ -5,6 +5,7 @@ use std::sync::Arc;
 use cuda_core::{Context, DriverError, Event, IntoResult, RawDeviceBuffer, memset_d8_async, sys};
 
 use crate::error::INVALID_CONTEXT;
+use crate::gpu::Transfers;
 use crate::graph::{Host, Hosted};
 use crate::owned::Owned;
 use crate::retire::{RawStream, Retired, Retirement};
@@ -21,6 +22,7 @@ use crate::{Graph, Launch, RuntimeError, Tensor};
 pub struct Stream {
     raw: Arc<RawStream>,
     running: VecDeque<Submission>,
+    uploads: Arc<Transfers>,
 }
 
 pub(crate) struct Submission {
@@ -30,11 +32,19 @@ pub(crate) struct Submission {
 }
 
 impl Stream {
-    pub(crate) fn new(raw: Arc<cuda_core::Stream>, retirement: &Retirement) -> Self {
+    pub(crate) fn new(raw: Arc<cuda_core::Stream>, retirement: &Retirement, uploads: &Arc<Transfers>) -> Self {
         Self {
             raw: RawStream::new(raw, retirement.clone()),
             running: VecDeque::new(),
+            uploads: uploads.clone(),
         }
+    }
+
+    pub(crate) fn upload(&mut self, tensor: &Tensor, data: &[u8]) -> Result<(), RuntimeError> {
+        let mut staging = self.uploads.take(self.raw.context(), data.len())?;
+        // SAFETY: a buffer returns to the pool only when the last submission
+        // using it has retired. This call owns its exclusive lease.
+        unsafe { staging.upload(self, tensor, data) }
     }
 
     pub(crate) fn raw(&self) -> &Arc<RawStream> {
@@ -121,6 +131,31 @@ impl Stream {
         // SAFETY: the event and the stream are live, and making the event made their context current.
         unsafe { sys::cuEventRecord(event.cu_event(), self.raw.cu_stream()) }.result()?;
         Ok(Marker(event))
+    }
+
+    /// Order subsequent work after a marker, including one recorded in a
+    /// peer context. CUDA takes the marker's current recording by value.
+    pub fn after(&mut self, marker: &Marker) -> Result<(), RuntimeError> {
+        self.raw.context().bind_to_thread()?;
+        marker.enqueue(&self.raw)?;
+        Ok(())
+    }
+
+    /// Join the transfer just submitted on `peer`, reusing its completion
+    /// event. On failure the caller still owns the source and may write it
+    /// again, so no outstanding read may outlive the failed join.
+    pub(crate) fn join_transfer(&mut self, peer: &mut Stream, sent: Result<(), RuntimeError>) -> Result<(), RuntimeError> {
+        let joined = sent.and_then(|()| {
+            let copy = peer.running.back().expect("a submitted transfer has its completion event");
+            self.raw.context().bind_to_thread()?;
+            // SAFETY: both the event and stream live through this call.
+            unsafe { sys::cuStreamWaitEvent(self.raw.cu_stream(), copy.finished.cu_event(), 0) }.result()?;
+            Ok(())
+        });
+        if joined.is_err() {
+            peer.synchronize()?;
+        }
+        joined
     }
 
     /// Puts on the stream a wait for what is on `other`, a stream of the same context that another library made, so
@@ -216,6 +251,29 @@ impl Stream {
 pub struct Marker(Owned<Event>);
 
 impl Marker {
+    pub(crate) fn enqueue(&self, stream: &cuda_core::Stream) -> Result<(), DriverError> {
+        // SAFETY: the stream is live and the caller made its context current.
+        unsafe { self.enqueue_raw(stream.cu_stream()) }
+    }
+
+    /// Order an external consumer after this recording without waiting
+    /// on the host. CUDA takes the current recording by value.
+    ///
+    /// # Safety
+    /// `stream` must be a live CUDA stream of this device or a CUDA
+    /// default stream handle.
+    pub unsafe fn wait_on(&self, stream: sys::CUstream) -> Result<(), RuntimeError> {
+        self.0.context().bind_to_thread()?;
+        // SAFETY: the caller owns the stream through this call.
+        Ok(unsafe { self.enqueue_raw(stream) }?)
+    }
+
+    unsafe fn enqueue_raw(&self, stream: sys::CUstream) -> Result<(), DriverError> {
+        // SAFETY: the stream and recorded event are both live. CUDA
+        // permits cuStreamWaitEvent across device contexts.
+        unsafe { sys::cuStreamWaitEvent(stream, self.0.cu_event(), 0) }.result()
+    }
+
     /// Waits until the work before the mark is done. An error is the device's: that work may not have run.
     ///
     /// The mark's CUDA context is the calling thread's current one after this.

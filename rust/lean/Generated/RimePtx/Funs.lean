@@ -21269,7 +21269,7 @@ def codegen.legalize.legalize_nvidia_request_with_facts
 @[global_simps, irreducible] def codegen.loops.BLOCK : Std.U64 := 256#u64
 
 /-- [rime_ptx::codegen::loops::write::AHEAD]
-    Source: 'crates/rime-ptx/src/codegen/loops/write.rs', lines 147:0-147:32 -/
+    Source: 'crates/rime-ptx/src/codegen/loops/write.rs', lines 149:0-149:32 -/
 @[global_simps, irreducible] def codegen.loops.write.AHEAD : Std.U64 := 4#u64
 
 /-- [rime_ptx::codegen::loops::write::VECTOR]

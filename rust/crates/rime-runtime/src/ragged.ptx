@@ -1,6 +1,6 @@
-// A ragged all-to-all's sending, one block of threads for each of a rank's updates: the rows the update names of the
-// rank's operand are written into the received buffer of the rank it is for, where it says, through that rank's
-// pointer (`Step::ragged_all_to_all`), between two of `rime_ragged_barrier`.
+// Direct distribution between two rank rendezvous. Indexed updates have
+// one block each. Uniform gathers and all-to-alls use one grid row per
+// destination, with no per-update tables and no intermediate device copy.
 .version 8.0
 .target sm_80
 .address_size 64
@@ -21,13 +21,15 @@
     .param .u32 per_peer,
     .param .u64 row_bytes,
     .param .u64 operand_rows,
-    .param .u64 received_rows
+    .param .u64 received_rows,
+    .param .u32 sender
 )
 {
     .reg .pred %p, %signed, %w1, %w2, %w4, %w8;
     .reg .b32 %i, %kinds, %kind, %log, %u, %width, %bits, %per, %peer, %thread, %threads, %narrow, %x, %y, %z, %w;
     .reg .b64 %array, %at, %off, %size, %out, %rb, %rows, %end, %src, %dst, %base, %bytes, %k, %step, %align, %t;
     .reg .b16 %h, %c;
+    .reg .b32 %blocks;
 
     ld.param.u64 %at, [skip];
     setp.ne.u64 %p, %at, 0;
@@ -38,6 +40,27 @@
     mov.u32 %i, %ctaid.x;
     mov.u32 %thread, %tid.x;
     mov.u32 %threads, %ntid.x;
+    ld.param.u32 %per, [per_peer];
+    setp.ne.u32 %p, %per, 0;
+    @%p bra INDEXED;
+
+    // Uniform: sender s owns [s * row_bytes, (s + 1) * row_bytes)
+    // on every receiver. A gather reads its one row on every send,
+    // a transpose reads the destination's row.
+    mov.u32 %peer, %ctaid.y;
+    ld.param.u64 %rows, [operand_rows];
+    setp.eq.u64 %p, %rows, 1;
+    cvt.u64.u32 %off, %peer;
+    @%p mov.u64 %off, 0;
+    ld.param.u32 %u, [sender];
+    cvt.u64.u32 %out, %u;
+    mov.u64 %size, 1;
+    cvt.u64.u32 %k, %thread;
+    mad.wide.u32 %k, %i, %threads, %k;
+    mov.u32 %blocks, %nctaid.x;
+    mul.wide.u32 %step, %blocks, %threads;
+    bra ADDRESS;
+INDEXED:
     ld.param.u32 %kinds, [kinds];
 
     // The update's offset in the operand.
@@ -131,8 +154,10 @@
     @%p bra DONE;
 
     // From the operand's rows to the receiver's.
-    ld.param.u32 %per, [per_peer];
     div.u32 %peer, %i, %per;
+    cvt.u64.u32 %k, %thread;
+    cvt.u64.u32 %step, %threads;
+ADDRESS:
     ld.param.u64 %array, [table];
     cvta.to.global.u64 %array, %array;
     mul.wide.u32 %t, %peer, 8;
@@ -152,9 +177,7 @@
     and.b64 %t, %align, 15;
     setp.ne.u64 %p, %t, 0;
     @%p bra WORDS;
-    cvt.u64.u32 %k, %thread;
     shl.b64 %k, %k, 4;
-    cvt.u64.u32 %step, %threads;
     shl.b64 %step, %step, 4;
 VECTORS:
     setp.ge.u64 %p, %k, %bytes;
@@ -170,9 +193,7 @@ WORDS:
     and.b64 %t, %align, 3;
     setp.ne.u64 %p, %t, 0;
     @%p bra BYTES;
-    cvt.u64.u32 %k, %thread;
     shl.b64 %k, %k, 2;
-    cvt.u64.u32 %step, %threads;
     shl.b64 %step, %step, 2;
 WORD:
     setp.ge.u64 %p, %k, %bytes;
@@ -185,8 +206,6 @@ WORD:
     bra WORD;
 
 BYTES:
-    cvt.u64.u32 %k, %thread;
-    cvt.u64.u32 %step, %threads;
 BYTE:
     setp.ge.u64 %p, %k, %bytes;
     @%p bra DONE;

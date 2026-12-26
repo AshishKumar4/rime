@@ -26,6 +26,7 @@ fn main() {
     let mut table = String::from(
         "#include <stddef.h>\n#include \"xla/pjrt/c/pjrt_c_api_layouts_extension.h\"\n\
          #include \"xla/pjrt/c/pjrt_c_api_shardings_extension.h\"\n\
+         #include \"xla/pjrt/c/pjrt_c_api_stream_extension.h\"\n\
          struct entry { const char* name; size_t value; };\n\
          const struct entry rime_layout[] = {\n",
     );

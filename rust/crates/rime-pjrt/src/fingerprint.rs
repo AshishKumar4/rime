@@ -43,6 +43,13 @@ pub(crate) fn fingerprint(program: &Program, options: &Options, target: &Target)
         out.write_u64(device.l2_bytes);
         out.write_u16(device.driver_ptx_major);
         out.write_u16(device.driver_ptx_minor);
+        let ranks = if options.devices.is_empty() { &target.devices } else { &options.devices };
+        let selected = ranks.iter().take(options.partitions as usize);
+        for a in selected.clone() {
+            for b in selected.clone() {
+                out.write_bool(target.peers.contains(&(*a, *b)));
+            }
+        }
     }
     let main = program.main();
     out.write_u64(main.params.len() as u64);
@@ -165,6 +172,8 @@ impl Writer<'_> {
             Op::DynamicSlice => self.out.write_str("dynamic slice"),
             Op::DynamicUpdateSlice => self.out.write_str("dynamic update slice"),
             Op::Same => self.out.write_str("same"),
+            Op::Barrier => self.out.write_str("barrier"),
+            Op::Grouped(kind) => self.out.write_str(&format!("grouped {kind:?}")),
             Op::Place(space) => self.out.write_str(&format!("place in {}", space.name())),
             Op::PartitionId => self.out.write_str("partition id"),
             Op::After => self.out.write_str("after"),

@@ -38,7 +38,12 @@ fn executables_come_back_from_their_bytes_and_compute_the_same() {
         } else {
             Options::default()
         };
-        let on = Target { device: Some(B200), devices: (0..i64::from(partitions)).collect(), ..Target::default() };
+        let mut on = Target { device: Some(B200), devices: (0..i64::from(partitions)).collect(), ..Target::default() };
+        for &a in &on.devices {
+            for &b in &on.devices {
+                if a != b { on.peers.insert((a, b)); }
+            }
+        }
         // A composite of Rime's that no kernel takes (`composite`'s `rime.gemm_bf16_leaf`) is refused on a device.
         let targets = if *name == "composite" { vec![Target::default()] } else { vec![Target::default(), on] };
         for target in targets {
@@ -52,7 +57,7 @@ fn executables_come_back_from_their_bytes_and_compute_the_same() {
                 found
             };
             launches += count(|action| matches!(action, Action::Launch(_)));
-            exchanges += count(|action| matches!(action, Action::Exchange(..)));
+            exchanges += count(|action| matches!(action, Action::Exchange(..) | Action::Peer(..)));
         }
     }
     // They are no test if nothing they compile is of use.

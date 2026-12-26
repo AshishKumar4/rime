@@ -153,19 +153,8 @@ pub fn extract_residual_features_from_facts(
     let tensor16_flops_per_s = 2.0 * req_res_per_s(bounds.tensor_macs_16.as_ref(), "16-bit tensor")?;
     let tensor8_flops_per_s = opt_res_per_s(bounds.tensor_macs_8.as_ref()).map(|v| 2.0 * v);
     let tensor_tf32_flops_per_s = opt_res_per_s(bounds.tensor_macs_tf32.as_ref()).map(|v| 2.0 * v);
-    let arch = facts
-        .target_isa
-        .as_deref()
-        .and_then(crate::catalog::architecture_for);
-    let arch_tensor_flops_per_s = |mode: &str| -> Option<f64> {
-        let per_sm_clk = arch
-            .as_ref()
-            .and_then(|a| a.rates.tensor_rates.get(mode).copied())
-            .filter(|&v| v > 0)?;
-        Some((per_sm_clk as f64) * sms * clock_hz)
-    };
-    let nvfp4_flops_per_s = arch_tensor_flops_per_s("nvfp4");
-    let nvfp4_k96_flops_per_s = arch_tensor_flops_per_s("nvfp4_k96");
+    let nvfp4_flops_per_s = opt_res_per_s(bounds.tensor_macs_4.as_ref()).map(|v| 2.0 * v);
+    let nvfp4_k96_flops_per_s = opt_res_per_s(bounds.tensor_macs_4_k96.as_ref()).map(|v| 2.0 * v);
     // Canonical exponential throughput uses `MUFU.EX2` when present (e.g. B300 interval 4 -> 32/clk),
     // falling back to `MUFU` (interval 8 -> 16/clk) via `NvgpuLeanFacts::exponentials_per_clock`.
     let exp_per_s = facts
