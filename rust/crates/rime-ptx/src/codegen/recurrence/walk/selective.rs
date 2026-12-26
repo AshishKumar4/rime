@@ -38,32 +38,34 @@ const FORKED_VALUES: u32 = 8;
 /// The tokens of a turn whose B and C rows a walk back holds at once (`WalkBody::chunk`).
 const CHUNK: u32 = 4;
 
-/// A token's registers in a turn of a walk, forked or not.
-fn turn_values(forked: bool) -> u32 {
-    if forked { TURN_VALUES + FORKED_VALUES } else { TURN_VALUES }
-}
+/// Reverse token pressure includes the overlap of the next row's B and C
+/// loads with both gradient reductions. At 16 states the four-token
+/// reverse walk already exhausts the register file on Ampere. Estimate
+/// the marginal live set from that occupancy boundary.
+const REVERSE_VALUES: u32 = 35;
 
 /// A thread's rates, carries and rate gradients, skip and bias with their gradients,
-/// a chunk's B and C rows, and the walk's scalars. The forked reverse walk also
+/// a chunk's B and C rows, and the walk's scalars. In reverse the entering
+/// states stay live across staging as well. The forked reverse walk also
 /// pipelines slot loads across the unrolled states. Count each stream once a state:
 /// the replayed input (`emit_taken`), its accumulated gradient (`emit_taken_bar`)
 /// and a held output's incoming gradient (`emit_left_bar`).
 fn held(spec: &ChannelWalkSpec, backward: bool) -> u32 {
     let slot_loads = if backward && spec.slots().is_some() { 2 + u32::from(spec.held() > 0) } else { 0 };
-    (3 + slot_loads) * spec.width() + 4 + 2 * CHUNK + WALK_SCALARS
+    (3 + u32::from(backward) + slot_loads) * spec.width() + 4 + 2 * CHUNK + WALK_SCALARS
 }
 
 /// Both directions agree on the spans. A reverse turn can be shorter than the
 /// forward's, which it divides, so its checkpoints still lie inside the span.
 pub(super) fn turns(spec: &ChannelWalkSpec, facts: NvidiaTargetFacts, backward: bool) -> (u32, u32, u32) {
-    let values = turn_values(spec.slots().is_some());
-    let fits = |reverse| {
-        let room = facts.thread_registers.saturating_sub(held(spec, reverse)) / values;
+    let slots = if spec.slots().is_some() { FORKED_VALUES } else { 0 };
+    let fits = |reverse, token: u32| {
+        let room = facts.thread_registers.saturating_sub(held(spec, reverse)) / (token + slots);
         1 << room.max(1).ilog2()
     };
-    let forward = spec.seq_len.min(fits(false)).next_power_of_two();
-    let turn = if backward { fits(true).min(forward) } else { forward };
-    (forward, turn, held(spec, false) + values * forward)
+    let forward = spec.seq_len.min(fits(false, TURN_VALUES)).next_power_of_two();
+    let turn = if backward { fits(true, REVERSE_VALUES).min(forward) } else { forward };
+    (forward, turn, held(spec, false) + (TURN_VALUES + slots) * forward)
 }
 
 /// The partial rows a backward program writes a turn: its tokens' B and C gradients, `turn 2N` values, a thread's
