@@ -845,20 +845,26 @@ impl TensorMap {
         from_smem: u32,
         mut smem_byte: impl FnMut(u32) -> Step<u8>,
     ) -> Step<()> {
-        let ([_, rows, columns], [box_rows, box_columns]) = (self.sizes, self.box_sizes);
+        if !(1..=4).contains(&self.rank) || to_coords.len() != usize::from(self.rank) {
+            return Err(format!("TMA store with {} coords on rank-{} map", to_coords.len(), self.rank));
+        }
         let bytes = self.element_bytes;
-        let coord = |side: usize| to_coords.get(side).copied().unwrap_or(0);
-        let is_inside = |at: i64, of: u32| (0..of.into()).contains(&at);
-        for (row, column) in (0..box_rows).flat_map(|row| (0..box_columns).map(move |column| (row, column))) {
-            let at = [coord(2), coord(1) + i64::from(row), coord(0) + i64::from(column)];
-            if !at.iter().zip(self.sizes).all(|(at, of)| is_inside(*at, of)) {
-                continue;
-            }
-            let element = (at[0] * i64::from(rows) + at[1]) * i64::from(columns) + at[2];
-            let first = semantics::box_address(self.swizzle, from_smem, row, box_columns * bytes, column * bytes);
-            let dst = &mut buffer[element as usize * bytes as usize..][..bytes as usize];
-            for (i, byte) in dst.iter_mut().enumerate() {
-                *byte = smem_byte(first + i as u32)?;
+        let box_cols = self.box_dims[0];
+        for b3 in 0..self.box_dims[3] {
+            for b2 in 0..self.box_dims[2] {
+                for b1 in 0..self.box_dims[1] {
+                    let row = (b3 * self.box_dims[2] + b2) * self.box_dims[1] + b1;
+                    for b0 in 0..box_cols {
+                        let Some(byte_off) = self.box_coords(to_coords, [b0, b1, b2, b3]) else {
+                            continue;
+                        };
+                        let first = semantics::box_address(self.swizzle, from_smem, row, box_cols * bytes, b0 * bytes);
+                        let dst = &mut buffer[byte_off..][..bytes as usize];
+                        for (i, byte) in dst.iter_mut().enumerate() {
+                            *byte = smem_byte(first + i as u32)?;
+                        }
+                    }
+                }
             }
         }
         Ok(())

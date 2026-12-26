@@ -1539,7 +1539,6 @@ impl<R: Display> Display for PtxInst<R> {
             Self::TmaStore { map, coords, src } => {
                 write!(f, " [{map}, {}], {src}", Tuple(coords))
             }
-            Self::BulkWait { pending, .. } => write!(f, " {pending}"),
             Self::CpAsync { dst, src, src_bytes: None } => write!(f, " {dst}, {src}, 16"),
             Self::CpAsync { dst, src, src_bytes: Some(bytes) } => {
                 write!(f, " {dst}, {src}, 16, {bytes}")
