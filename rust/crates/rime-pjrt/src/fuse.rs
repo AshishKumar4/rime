@@ -25,15 +25,22 @@ const FOLD: u64 = 1024;
 /// Threads of a warp, which can share a fold.
 const WARP: u64 = 32;
 
+/// Byte identity is shared by fusion, placement and liveness. A view has a different shape
+/// and starts at a possibly different address, but waits for the same producer.
+#[derive(Default)]
+pub(crate) struct Views {
+    /// Values that have the same bytes as others, and are not computed.
+    same: HashMap<Value, Value>,
+    /// Values that are bytes of others from the byte after their value, and are not computed: of `viewable`, or of a
+    /// version of one that a run makes in place.
+    pub(crate) within: HashMap<Value, (Value, u64)>,
+}
+
 pub(crate) struct Fuser<'p> {
     pub(crate) program: &'p mut Program,
     /// The threads that all the GPU's processors hold at once.
     pub(crate) threads: u64,
-    /// Values that have the same bytes as others, and are not computed.
-    pub(crate) same: HashMap<Value, Value>,
-    /// Values that are bytes of others from the byte after their value, and are not computed: of `viewable`, or of a
-    /// version of one that a run makes in place.
-    pub(crate) within: HashMap<Value, (Value, u64)>,
+    pub(crate) views: Views,
     /// Values in the device's memory all a run long, so that what is side by side in them may be read there: the
     /// arguments in the device's memory.
     pub(crate) viewable: &'p HashSet<Value>,
@@ -544,14 +551,8 @@ impl Fuser<'_> {
             Doing::Loops(loops) if loops.in_place.is_empty() => alone(loops, device).map(Some),
             _ => None,
         };
-        let same = std::mem::take(&mut self.same);
-        let is = |value: Value| {
-            let mut value = value;
-            while let Some(other) = same.get(&value) {
-                value = *other;
-            }
-            value
-        };
+        let views = std::mem::take(&mut self.views);
+        let is = |value| views.is(value);
         // The last work that reads each value; what the frame hands on, all of them.
         let mut last: HashMap<Value, usize> = HashMap::new();
         for (nth, work) in work.iter().enumerate() {
@@ -559,7 +560,7 @@ impl Fuser<'_> {
         }
         last.extend(results.iter().map(|value| (is(*value), usize::MAX)));
         // What reads a view reads the bytes it is of, which are there until then.
-        for (view, (of, _)) in &self.within {
+        for (view, (of, _)) in &views.within {
             if let Some(&read) = last.get(&is(*view)) {
                 let of = last.entry(is(*of)).or_insert(read);
                 *of = read.max(*of);
@@ -577,7 +578,7 @@ impl Fuser<'_> {
         // by its name, and a kernel that read what it stores, as what it was given, would read it before it is there.
         let renamed = |before: &Work, next: &Work| {
             let other = |value: &Value| !before.writes.contains(value);
-            next.reads.iter().filter(|value| other(value)).any(|value| before.writes.iter().any(|write| is(*write) == is(*value)))
+            next.reads.iter().filter(|value| other(value)).any(|value| before.writes.contains(&views.viewed(*value).0))
         };
         for (nth, mut next) in work.into_iter().enumerate() {
             let over = |value: Value| last.get(&is(value)).is_none_or(|last| *last <= nth);
@@ -632,7 +633,7 @@ impl Fuser<'_> {
             let before = chained.pop().expect("the work that the next joins");
             chained.push(phase_after(as_phase(before, before_alone), as_phase(next, next_alone)));
         }
-        self.same = same;
+        self.views = views;
         chained
     }
 
@@ -771,7 +772,7 @@ impl Fuser<'_> {
             }
         }
         let device = self.threads;
-        let work = beside(work, &self.same);
+        let work = beside(work, &self.views, self.program);
         Frame { work: self.after(work, (&args, &results), device), args, results }
     }
 
@@ -836,12 +837,12 @@ impl Fuser<'_> {
             let (source, result) = (reads[0], group.results[0]);
             let (host, to_host) = (self.hosted.contains(&source), self.hosted.contains(&result));
             if host == to_host && loops.inputs[0].count == loops.outputs[0].count {
-                self.same.insert(result, source);
+                self.views.same.insert(result, source);
                 return None;
             }
-            let (from, at) = self.viewed(source);
+            let (from, at) = self.views.viewed(source);
             if !host && !to_host && self.may_view(from) {
-                self.within.insert(result, (from, at + offset));
+                self.views.within.insert(result, (from, at + offset));
                 return None;
             }
         }
@@ -871,26 +872,17 @@ fn alone(loops: &Loops, device: u64) -> Option<Loops> {
 /// that neither they nor anything after them makes what it reads or reads what it makes, where one kernel has buffers for
 /// both, and no exchange is between them, which what comes after it hides. Loops that update a tensor where it is make
 /// what they read: the memory they update is only theirs once whatever reads it before has.
-fn beside(work: Vec<Work>, same: &HashMap<Value, Value>) -> Vec<Work> {
-    // A value that has the bytes of another is made where that is.
-    let is = |mut value: Value| {
-        while let Some(other) = same.get(&value) {
-            value = *other;
-        }
-        value
-    };
+fn beside(work: Vec<Work>, views: &Views, program: &Program) -> Vec<Work> {
     // One that reads what the other writes, either way, waits for it: an update writes what it reads.
     let waits = |before: &Work, next: &Work| {
-        let made = |work: &Work| -> HashSet<Value> {
-            let updated: Vec<Value> = match &work.doing {
-                Doing::Loops(loops) => loops.in_place.iter().map(|(_, input)| work.reads[*input]).collect(),
-                _ => Vec::new(),
-            };
-            work.writes.iter().chain(&updated).map(|value| is(*value)).collect()
+        let reads = |reader: &Work, writer: &Work| {
+            let updates = writer.updates();
+            let updated = updates.iter().map(|(_, input)| &writer.reads[*input]);
+            writer.writes.iter().chain(updated).any(|&out| {
+                reader.reads.iter().any(|&input| views.overlaps(program, out, input))
+            })
         };
-        let (before_made, next_made) = (made(before), made(next));
-        next.reads.iter().any(|value| before_made.contains(&is(*value)))
-            || before.reads.iter().any(|value| next_made.contains(&is(*value)))
+        reads(next, before) || reads(before, next)
     };
     let mut joined: Vec<Work> = Vec::with_capacity(work.len());
     'next: for next in work {
@@ -995,22 +987,34 @@ impl Fuser<'_> {
             let Some(into) = self.updated.get(&value) else {
                 return false;
             };
-            value = self.viewed(*into).0;
+            value = self.views.viewed(*into).0;
         }
+    }
+}
+
+impl Views {
+    /// The name of the same value before any reshapes and bitcasts.
+    pub(crate) fn is(&self, mut value: Value) -> Value {
+        while let Some(same) = self.same.get(&value) {
+            value = *same;
+        }
+        value
     }
 
     /// The value whose bytes `value` is, and the byte of those it starts at.
-    fn viewed(&self, mut value: Value) -> (Value, u64) {
+    pub(crate) fn viewed(&self, value: Value) -> (Value, u64) {
+        let mut value = self.is(value);
         let mut at = 0;
-        loop {
-            if let Some(same) = self.same.get(&value) {
-                value = *same;
-            } else if let Some((within, from)) = self.within.get(&value) {
-                (value, at) = (*within, at + from);
-            } else {
-                return (value, at);
-            }
+        while let Some((within, from)) = self.within.get(&value) {
+            (value, at) = (self.is(*within), at + from);
         }
+        (value, at)
+    }
+
+    pub(crate) fn overlaps(&self, program: &Program, left: Value, right: Value) -> bool {
+        let ((a, start), (b, at)) = (self.viewed(left), self.viewed(right));
+        a == b && (start == at || (start < at + program.values[right].bytes() as u64
+            && at < start + program.values[left].bytes() as u64))
     }
 }
 

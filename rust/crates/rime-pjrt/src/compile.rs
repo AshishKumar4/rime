@@ -24,7 +24,7 @@ use crate::exchange::{Exchange, Kind};
 use crate::fingerprint::fingerprint;
 pub use crate::frames::Constant;
 use crate::frames::{Doing, Frame, Turns, Work, frames};
-use crate::fuse::Fuser;
+use crate::fuse::{Fuser, Views};
 use crate::kernel::{Kernel, Kernels, Plain};
 use crate::number::Element;
 use crate::options::Options;
@@ -267,7 +267,7 @@ pub(crate) fn finish(
         let refused: Vec<String> = refused.into_iter().collect();
         return Err(Error::unimplemented(format!("over several devices: {}", refused.join("; "))));
     }
-    let (mut same, mut within) = (HashMap::new(), HashMap::new());
+    let mut views = Views::default();
     if let Some(device) = &target.device {
         let refused = BTreeSet::new();
         let hosted = &hosted;
@@ -276,15 +276,15 @@ pub(crate) fn finish(
         let viewable = &viewable;
         let updated = HashMap::new();
         let program = &mut local.program;
-        let mut fuser = Fuser { program, threads, same, within, viewable, updated, refused, hosted };
+        let mut fuser = Fuser { program, threads, views, viewable, updated, refused, hosted };
         main = fuser.frame(main);
         if !fuser.refused.is_empty() {
             let refused: Vec<String> = without.into_iter().chain(fuser.refused).collect();
             return Err(Error::unimplemented(format!("these operations on this device: {}", refused.join(", "))));
         }
-        (same, within) = (fuser.same, fuser.within);
+        views = fuser.views;
     }
-    let compiled = place(local, main, (same, within), (hosted, stacked), target, fingerprint)?;
+    let compiled = place(local, main, views, (hosted, stacked), target, fingerprint)?;
     rime_graph::check(&compiled.graph, &compiled.plan)
         .map_err(|why| Error::internal(format!("the plan of the program is wrong: {why}")))?;
     Ok(compiled)
@@ -294,10 +294,7 @@ pub(crate) fn finish(
 struct Placer<'p> {
     program: &'p Program,
     device: Option<&'p DeviceTarget>,
-    /// Values that have the bytes of others.
-    same: HashMap<Value, Value>,
-    /// Values that are bytes of others from a byte of those, which nothing writes.
-    within: HashMap<Value, (Value, u64)>,
+    views: Views,
     tensors: Vec<Tensor>,
     memory: Vec<Memory>,
     of: HashMap<Value, usize>,
@@ -332,7 +329,7 @@ impl Placer<'_> {
 
     /// The memory that `value` is in.
     fn space(&self, value: Value) -> Space {
-        if self.hosted.contains(&self.is(value)) { Space::PinnedHost } else { Space::Device }
+        if self.hosted.contains(&self.views.is(value)) { Space::PinnedHost } else { Space::Device }
     }
 
     /// A new tensor for `value`: workspace, or one of the host's memory apart from the plan where the program keeps it
@@ -343,25 +340,17 @@ impl Placer<'_> {
             Space::Device => self.workspace(&shape),
             Space::PinnedHost => self.add(&shape, None, Memory::Elsewhere, Space::PinnedHost),
         };
-        self.tensors[tensor].origin = self.program.origins.get(&self.is(value)).cloned();
+        self.tensors[tensor].origin = self.program.origins.get(&self.views.is(value)).cloned();
         tensor
-    }
-
-    /// The value whose bytes `value` has.
-    fn is(&self, mut value: Value) -> Value {
-        while let Some(same) = self.same.get(&value) {
-            value = *same;
-        }
-        value
     }
 
     /// The tensor that `value` is in. One of no bytes is computed by nothing.
     fn tensor(&mut self, value: Value) -> usize {
-        let value = self.is(value);
+        let value = self.views.is(value);
         if let Some(tensor) = self.of.get(&value) {
             return *tensor;
         }
-        let tensor = match self.within.get(&value).copied() {
+        let tensor = match self.views.within.get(&value).copied() {
             Some((of, from)) => self.view(value, of, from),
             None => self.fresh(value),
         };
@@ -415,7 +404,7 @@ impl Placer<'_> {
             self.of.insert(value, tensor);
             let work = &frame.work[nth];
             let from = work.updates().into_iter().find(|(to, _)| work.writes[*to] == value);
-            next = from.map(|(_, from)| self.is(work.reads[from]));
+            next = from.map(|(_, from)| self.views.is(work.reads[from]));
             next = next.filter(|from| self.is_over(frame, *from, nth) && self.reads(work, *from).len() == 1);
         }
         self.of.get(&value) == Some(&tensor)
@@ -423,18 +412,13 @@ impl Placer<'_> {
 
     /// Whether nothing in `frame` needs `value` after its work number `nth`, itself or a view of it.
     fn is_over(&self, frame: &Frame, value: Value, nth: usize) -> bool {
-        let kept = frame.results.iter().any(|result| self.bytes_of(*result) == value);
+        let kept = frame.results.iter().any(|result| self.views.overlaps(self.program, *result, value));
         !kept && frame.work[nth + 1..].iter().all(|work| self.reads(work, value).is_empty())
-    }
-
-    /// The value whose bytes `value` has: what it is a view of, or what it is by another name.
-    fn bytes_of(&self, value: Value) -> Value {
-        self.within.get(&self.is(value)).map_or(self.is(value), |(of, _)| self.is(*of))
     }
 
     /// The places at which `work` reads `value`, itself or a view of it.
     fn reads(&self, work: &Work, value: Value) -> Vec<usize> {
-        (0..work.reads.len()).filter(|nth| self.bytes_of(work.reads[*nth]) == value).collect()
+        (0..work.reads.len()).filter(|nth| self.views.overlaps(self.program, work.reads[*nth], value)).collect()
     }
 
     /// Whether `work` can compute `value` where `old` is: it does not read that, or only what it is about to replace.
@@ -470,7 +454,7 @@ impl Placer<'_> {
     fn frame(&mut self, mut frame: Frame, goals: &[Goal]) -> Result<Vec<Step>, Error> {
         self.open(&frame);
         for (nth, goal) in goals.iter().enumerate() {
-            let value = self.is(frame.results[nth]);
+            let value = self.views.is(frame.results[nth]);
             self.settle(&mut frame, value, *goal);
         }
         self.steps(frame, goals)
@@ -495,7 +479,7 @@ impl Placer<'_> {
     /// back at its own byte offset. Reads through other views, including captures and carried
     /// state of a later loop, keep the old interval live. Unrelated slices can be read later.
     fn update_parts(&mut self, frame: &mut Frame) {
-        if self.within.is_empty() {
+        if self.views.within.is_empty() {
             return;
         }
         let mut producers = HashMap::new();
@@ -509,22 +493,17 @@ impl Placer<'_> {
                 let Some(&destination) = self.of.get(&result) else { continue };
                 let Some(parts) = crate::fuse::assembled(loops, output) else { continue };
                 let fits = |(input, offset): (usize, u64)| {
-                    let updated = self.is(work.reads[input]);
+                    let updated = self.views.is(work.reads[input]);
                     let &(writer, from) = producers.get(&updated)?;
-                    let old = self.is(frame.work[writer].reads[from]);
-                    let &(base, at) = self.within.get(&old)?;
-                    let base = self.is(base);
+                    let old = self.views.is(frame.work[writer].reads[from]);
+                    let &(base, at) = self.views.within.get(&old)?;
+                    let base = self.views.is(base);
                     if self.of.contains_key(&updated) || !frame.args.contains(&base)
                         || self.of.get(&base) != Some(&destination) || offset != at
                     {
                         return None;
                     }
-                    let end = at + self.program.values[old].bytes() as u64;
-                    let overlaps = |&value: &Value| {
-                        let value = self.is(value);
-                        let (source, start) = self.within.get(&value).copied().unwrap_or((value, 0));
-                        self.is(source) == base && start < end && at < start + self.program.values[value].bytes() as u64
-                    };
+                    let overlaps = |&value: &Value| self.views.overlaps(self.program, old, value);
                     let used = frame.work[writer..].iter().enumerate().any(|(later, node)| {
                         node.reads.iter().enumerate().any(|(index, read)| (later != 0 || index != from) && overlaps(read))
                     });
@@ -547,7 +526,7 @@ impl Placer<'_> {
     /// The steps that `frame` is once those of its results that can be computed in `goals` are settled there.
     fn steps(&mut self, mut frame: Frame, goals: &[Goal]) -> Result<Vec<Step>, Error> {
         self.update_parts(&mut frame);
-        let results: Vec<Value> = frame.results.iter().map(|value| self.is(*value)).collect();
+        let results: Vec<Value> = frame.results.iter().map(|value| self.views.is(*value)).collect();
         for nth in (0..frame.work.len()).rev() {
             for value in frame.work[nth].writes.clone() {
                 if !self.of.contains_key(&value) {
@@ -567,7 +546,7 @@ impl Placer<'_> {
             if from == goal.tensor || goal.old == Some(*value) {
                 continue;
             }
-            if goals.iter().any(|other| other.old == Some(self.bytes_of(*value))) {
+            if goals.iter().any(|other| other.old == Some(self.views.viewed(*value).0)) {
                 let between = self.fresh(*value);
                 steps.push(Step { action: Action::Copy, reads: vec![from], writes: vec![between] });
                 late.push(Step { action: Action::Copy, reads: vec![between], writes: vec![goal.tensor] });
@@ -903,7 +882,7 @@ fn stacked(program: &Program) -> HashSet<Value> {
 fn place(
     local: Local,
     mut main: Frame,
-    (same, within): (HashMap<Value, Value>, HashMap<Value, (Value, u64)>),
+    views: Views,
     (hosted, stacked): (HashSet<Value>, HashSet<Value>),
     target: &Target,
     fingerprint: String,
@@ -912,8 +891,7 @@ fn place(
     let mut placer = Placer {
         program: &program,
         device: target.device.as_ref(),
-        same,
-        within,
+        views,
         tensors: Vec::new(),
         memory: Vec::new(),
         of: HashMap::new(),
@@ -933,7 +911,7 @@ fn place(
     let mut goals = Vec::with_capacity(main.results.len());
     for nth in 0..main.results.len() {
         // A result takes an argument's memory over where the caller allows it and that is right.
-        let value = placer.is(main.results[nth]);
+        let value = placer.views.is(main.results[nth]);
         let alias = program.main().params.iter().position(|param| param.alias == Some(nth));
         // Of as many bytes, in the memory the result is to be in.
         let (bytes, space) = (program.values[main.results[nth]].bytes(), program.main().spaces[nth]);
@@ -975,7 +953,7 @@ fn place(
         let (graph, plan, workspace) = placer.plan(&steps)?;
         (steps, graph, plan, workspace)
     };
-    let stacked = stacked.iter().filter_map(|value| placer.of.get(&placer.is(*value)).copied()).collect();
+    let stacked = stacked.iter().filter_map(|value| placer.of.get(&placer.views.is(*value)).copied()).collect();
     let tensors = placer.tensors;
     let splits = (input_splits, output_splits);
     Ok(Compiled {
