@@ -118,6 +118,9 @@ fn shares(part: &Part, loops: &Loops, (sums, device): (bool, u64)) -> Shares {
 /// Threads of a warp.
 const WARP: u64 = 32;
 
+/// Turns of a loop whose loads a thread puts in flight together, each turn's before it uses any.
+const AHEAD: u64 = 4;
+
 /// A part whose threads of a warp share each step's fold.
 struct Warp {
     /// The register of the thread's number in its warp.
@@ -194,6 +197,8 @@ pub(super) struct Body<'a> {
     /// What another thread's share of it has come to, by what it holds.
     beside: Vec<String>,
     warp: Option<Warp>,
+    /// True where a buffer of the kernel starts off a vector's bytes.
+    unaligned: String,
 }
 
 /// `loops` for a target that adds vectors of floats to memory if `sums`.
@@ -393,6 +398,7 @@ impl<'a> Body<'a> {
             types: Vec::new(),
             needs: Vec::new(),
             axis: None,
+            unaligned: String::new(),
             folds: false,
             counters: Vec::new(),
             vectors: false,
@@ -457,6 +463,7 @@ impl<'a> Body<'a> {
     ) -> Result<(), LoopsError> {
         let kept = part.dims.len();
         self.part = part;
+        self.unaligned = unaligned.to_owned();
         self.types = part.types(&self.loops.inputs)?;
         (self.axis, self.folds) = (shares.axis, shares.folds);
         self.needs = needs(part, shares.axis);
@@ -646,18 +653,25 @@ impl<'a> Body<'a> {
             Some(Warp { lane }) => (lane.clone(), WARP),
             None => ("0".to_owned(), 1),
         };
+        let lanes = self.then_lanes((then, first), &roots, turns);
+        let done = self.out.label();
+        let vectors = self.warp.as_ref().map(|warp| warp.lane.clone()).filter(|_| lanes > 1 && count == 1);
+        if let Some(lane) = vectors {
+            let scalars = self.out.label();
+            self.out.put(format!("@{} bra {scalars};", self.unaligned));
+            self.then_vectors(turns, &roots, (then, first), (&lane, lanes));
+            self.out.put(format!("bra {done};"));
+            self.out.put(format!("{scalars}:"));
+        }
         let at = self.copy(self.bank(), &start);
+        // What a turn loads may be what an earlier one stores only where an output is the memory of an input.
+        if self.loops.in_place.is_empty() {
+            self.then_ahead(turns, (&roots, count), (then, first), (&at, by, all));
+        }
         let (again, past) = (self.out.label(), self.out.label());
         self.leave_unless_below(&at, all, &past);
         self.out.put(format!("{again}:"));
-        let mut left = at.clone();
-        for (nth, extent) in then.iter().enumerate().rev() {
-            let extent = extent.to_string();
-            self.counters[first + nth] = if nth == 0 { left.clone() } else { self.index_op("rem", &[&left, &extent]) };
-            if nth > 0 {
-                left = self.index_op("div", &[&left, &extent]);
-            }
-        }
+        self.then_counters((then, first), &at);
         self.known.push(HashMap::new());
         for (nth, store) in part.stores.iter().enumerate().filter(|(nth, _)| turns[*nth]) {
             self.store(nth, store, count);
@@ -668,6 +682,93 @@ impl<'a> Body<'a> {
         let more = self.below(&at, all);
         self.out.put(format!("@{more} bra {again};"));
         self.out.put(format!("{past}:"));
+        self.out.put(format!("{done}:"));
+    }
+
+    /// The steps of a vector along the last dimension after the fold, of those of extents `then` from `first` on: the
+    /// most of the smallest elements that what the stores of `turns` load, and those stores, move side by side, where
+    /// that many divide the dimension and each of those stores puts a whole vector of its own at once; 1 where not.
+    fn then_lanes(&self, (then, first): (&[u64], usize), roots: &[usize], turns: &[bool]) -> u64 {
+        let Some(&extent) = then.last() else {
+            return 1;
+        };
+        let part = self.part;
+        let axis = first + then.len() - 1;
+        let needs = needs_of(part, Some(axis), false);
+        let reached = part.reached(roots);
+        let loads = (part.nodes.iter().enumerate()).filter(|(nth, _)| reached[*nth]);
+        let loads = loads.filter_map(|(_, node)| match node {
+            Node::Load { input, at } => Some((at, self.loops.inputs[*input].ty.bytes())),
+            _ => None,
+        });
+        let stores: Vec<&Store> =
+            (part.stores.iter().enumerate()).filter(|(nth, _)| turns[*nth]).map(|(_, store)| store).collect();
+        let bytes = |store: &Store| self.loops.outputs[store.output].ty.bytes();
+        let whole = stores.iter().all(|store| {
+            let alike = store.when.is_none_or(|when| !needs[when].axis);
+            alike && store.by.is_none() && is_vector(&store.at, axis, VECTOR / bytes(store), &needs)
+        });
+        let stored = stores.iter().map(|store| (&store.at, bytes(store)));
+        let side_by_side = loads.chain(stored).filter(|(at, _)| factor(at, axis, &needs) == Some(1));
+        let lanes = side_by_side.map(|(_, bytes)| VECTOR / bytes).max().unwrap_or(1);
+        if whole && extent % lanes == 0 { lanes } else { 1 }
+    }
+
+    /// The turns after the fold of a warp that shares it, each thread, `lane` of it, a vector of `lanes` steps along the
+    /// last dimension after it in each turn, every 32nd of them, [`AHEAD`] at a time while as many are left, and the
+    /// first threads an element each of what is left. What the fold came to is one for all the vector's steps; what the
+    /// loads move side by side they move at once, and each store puts its vector at once. Its buffers start on a
+    /// vector's bytes.
+    fn then_vectors(
+        &mut self,
+        turns: &[bool],
+        roots: &[usize],
+        (then, first): (&[u64], usize),
+        (lane, lanes): (&str, u64),
+    ) {
+        let part = self.part;
+        let around = (self.axis, std::mem::take(&mut self.needs), self.folds, self.vectors, self.known.clone());
+        self.axis = Some(first + then.len() - 1);
+        self.needs = needs_of(part, self.axis, false);
+        // What the fold holds is one for all the steps (`needs_of`), and each store puts a vector at once.
+        (self.folds, self.vectors) = (false, true);
+        let all: u64 = then.iter().product();
+        let (whole, rest) = (all / lanes, all % lanes);
+        let start = self.index_op("mul.lo", &[lane, &lanes.to_string()]);
+        let at = self.copy(self.bank(), &start);
+        let stride = WARP * lanes;
+        if self.loops.in_place.is_empty() {
+            self.then_ahead(turns, (roots, lanes), (then, first), (&at, stride, whole * lanes));
+        }
+        let (again, past) = (self.out.label(), self.out.label());
+        self.leave_unless_below(&at, whole * lanes, &past);
+        self.out.put(format!("{again}:"));
+        self.then_counters((then, first), &at);
+        self.known.push(HashMap::new());
+        for (nth, store) in part.stores.iter().enumerate().filter(|(nth, _)| turns[*nth]) {
+            self.store(nth, store, lanes);
+        }
+        self.known.pop();
+        let bits = if self.wide { 64 } else { 32 };
+        self.out.put(format!("add.u{bits} {at}, {at}, {stride};"));
+        let more = self.below(&at, whole * lanes);
+        self.out.put(format!("@{more} bra {again};"));
+        self.out.put(format!("{past}:"));
+        if rest > 0 {
+            let past = self.out.label();
+            self.leave_unless_below(lane, rest, &past);
+            let at = self.index_op("add", &[lane, &(whole * lanes).to_string()]);
+            self.vectors = false;
+            self.then_counters((then, first), &at);
+            self.known.push(HashMap::new());
+            for (nth, store) in part.stores.iter().enumerate().filter(|(nth, _)| turns[*nth]) {
+                self.store(nth, store, 1);
+            }
+            self.known.pop();
+            self.out.put(format!("{past}:"));
+        }
+        let (axis, needs, folds, vectors, known) = around;
+        (self.axis, self.needs, self.folds, self.vectors, self.known) = (axis, needs, folds, vectors, known);
     }
 
     /// The stores that are once for each of `count` steps, those that are not of `turns`.
@@ -714,6 +815,71 @@ impl<'a> Body<'a> {
             self.join(fold, banks, &sums);
         }
         self.held = sums;
+    }
+
+    /// The counters of the dimensions after the fold, those from `first` on of extents `then`, where turn `at` of all
+    /// of them as one is.
+    fn then_counters(&mut self, (then, first): (&[u64], usize), at: &str) {
+        let mut left = at.to_owned();
+        for (nth, extent) in then.iter().enumerate().rev() {
+            let extent = extent.to_string();
+            self.counters[first + nth] = if nth == 0 { left.clone() } else { self.index_op("rem", &[&left, &extent]) };
+            if nth > 0 {
+                left = self.index_op("div", &[&left, &extent]);
+            }
+        }
+    }
+
+    /// Turns after the fold [`AHEAD`] at a time, while that many are left before `all`, from the counter `at` on by
+    /// `by`, for `count` steps each: the loads of all of them first, so that they are in flight together, then the
+    /// stores of `turns` of each in order. Its turns are each a load's wait otherwise, as a fold's are
+    /// ([`Self::turns_ahead`]): a warp that goes over a row of few rows after its fold has nothing else to hide them
+    /// behind.
+    fn then_ahead(
+        &mut self,
+        turns: &[bool],
+        (roots, count): (&[usize], u64),
+        (then, first): (&[u64], usize),
+        (at, by, all): (&str, u64, u64),
+    ) {
+        let Some(limit) = all.checked_sub(by * (AHEAD - 1)).filter(|limit| *limit > 0) else {
+            return;
+        };
+        let part = self.part;
+        let reached = part.reached(roots);
+        let loads: Vec<usize> = (0..part.nodes.len())
+            .filter(|nth| reached[*nth] && self.needs[*nth].then && matches!(part.nodes[*nth], Node::Load { .. }))
+            .collect();
+        let (again, past) = (self.out.label(), self.out.label());
+        self.leave_unless_below(at, limit, &past);
+        self.out.put(format!("{again}:"));
+        let ats: Vec<String> = (0..AHEAD)
+            .map(|nth| if nth == 0 { at.to_owned() } else { self.index_op("add", &[at, &(nth * by).to_string()]) })
+            .collect();
+        let mut loaded = Vec::with_capacity(ats.len());
+        for turn in &ats {
+            self.then_counters((then, first), turn);
+            self.known.push(HashMap::new());
+            for &nth in &loads {
+                for step in 0..count {
+                    self.node(nth, step);
+                }
+            }
+            loaded.push(self.known.pop().unwrap_or_default());
+        }
+        for (turn, loaded) in ats.iter().zip(loaded) {
+            self.then_counters((then, first), turn);
+            self.known.push(loaded);
+            for (nth, store) in part.stores.iter().enumerate().filter(|(nth, _)| turns[*nth]) {
+                self.store(nth, store, count);
+            }
+            self.known.pop();
+        }
+        let bits = if self.wide { 64 } else { 32 };
+        self.out.put(format!("add.u{bits} {at}, {at}, {};", AHEAD * by));
+        let more = self.below(at, limit);
+        self.out.put(format!("@{more} bra {again};"));
+        self.out.put(format!("{past}:"));
     }
 
     /// The turns of the fold, into `sums`, for `count` steps along the part's own dimensions, in vectors of `lanes`
@@ -783,12 +949,18 @@ impl<'a> Body<'a> {
                     _ => {
                         let at = self.copy(self.bank(), "0");
                         self.counters[axis].clone_from(&at);
-                        let again = self.out.label();
+                        // A thread that folds by itself, beside others that read beside it, waits for each turn's
+                        // loads as a warp's thread does.
+                        self.turns_ahead(fold, (banks, sums), (&at, axis), (by, whole * by), steps);
+                        self.counters[axis].clone_from(&at);
+                        let (again, past) = (self.out.label(), self.out.label());
+                        self.leave_unless_below(&at, whole * by, &past);
                         self.out.put(format!("{again}:"));
                         self.fold_once(fold, banks, sums, steps);
                         self.out.put(format!("add.u{bits} {at}, {at}, {by};"));
                         let more = self.below(&at, whole * by);
                         self.out.put(format!("@{more} bra {again};"));
+                        self.out.put(format!("{past}:"));
                         if rest > 0 {
                             // The counter is where the last vector ended.
                             self.vectors = false;
@@ -809,7 +981,7 @@ impl<'a> Body<'a> {
         }
     }
 
-    /// Turns of `fold` several at a time, while that many are left before `end`, from the counter `at` of dimension
+    /// Turns of `fold` [`AHEAD`] at a time, while that many are left before `end`, from the counter `at` of dimension
     /// `axis` on by `stride`, for `steps` steps each: the loads of all of them first, so that they are in flight
     /// together, then each turn in order, so that what the fold comes to is as one at a time makes it. Its turns are
     /// each a load's wait otherwise, which a thread of a fold shared by a warp, of few rows, has nothing to hide behind.
@@ -821,7 +993,6 @@ impl<'a> Body<'a> {
         (stride, end): (u64, u64),
         steps: u64,
     ) {
-        const AHEAD: u64 = 4;
         let Some(limit) = end.checked_sub(stride * (AHEAD - 1)).filter(|limit| *limit > 0) else {
             return;
         };
@@ -1358,11 +1529,17 @@ fn zones(part: &Part) -> (usize, usize) {
 
 /// What each node of `part` depends on.
 pub(super) fn needs(part: &Part, axis: Option<usize>) -> Vec<Needs> {
+    needs_of(part, axis, true)
+}
+
+/// As [`needs`], where what the fold holds moves along `axis` if `held_moves`: it does along the fold's, and is one
+/// for all steps along a dimension after it.
+fn needs_of(part: &Part, axis: Option<usize>, held_moves: bool) -> Vec<Needs> {
     let mut all: Vec<Needs> = Vec::with_capacity(part.nodes.len());
     for node in &part.nodes {
         let own = match node {
             // Each step of the vector holds its own, or what the step before it left.
-            Node::Held(_) | Node::Beside(_) => Needs { axis: true, fold: true, then: false },
+            Node::Held(_) | Node::Beside(_) => Needs { axis: held_moves, fold: true, then: false },
             Node::Count(at) | Node::Load { at, .. } => index_needs(at, &all, zones(part), axis),
             _ => Needs::default(),
         };

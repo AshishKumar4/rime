@@ -230,6 +230,13 @@ pub(crate) fn run(compiled: &Compiled, inputs: &Held) -> Held {
             memory.push(tensor.content(peer.own())?.unwrap_or_else(|| vec![0xa5; tensor.shape.bytes()]));
         }
         compiled.inputs.iter().zip(inputs).for_each(|(tensor, bytes)| memory[*tensor].clone_from(bytes));
+        // A view is of what nothing writes, so its bytes are those it starts with.
+        for (tensor, of) in compiled.tensors.iter().enumerate() {
+            if let Some((within, from)) = of.within {
+                let from = usize::try_from(from).expect("a byte of memory");
+                memory[tensor] = memory[within][from..from + of.shape.bytes()].to_vec();
+            }
+        }
         steps(compiled, &compiled.steps, &mut memory, &peer)?;
         Ok(compiled.outputs.iter().map(|tensor| memory[*tensor].clone()).collect())
     });
@@ -1691,6 +1698,42 @@ fn short_folds_are_folded_alone_as_phases_of_one_launch() {
     assert!(found == want);
 }
 
+/// Each row's sum, of a few rows, added to each of the row's elements: the warp that shares a row's fold goes over the
+/// row after it several columns at a time, their loads first, and each element comes out as one at a time makes it,
+/// rows of more columns than that and of fewer alike.
+#[test]
+fn a_rows_sum_is_added_to_each_of_its_elements_several_at_a_time() {
+    for columns in [300, 129, 64] {
+        let mut maker = Maker::new(19);
+        let x = maker.param(Element::S32, &[4, columns]);
+        let sums = maker.reduce(0, x, &[1], Binary::Add, 0);
+        let each = maker.op(0, Op::Broadcast { dims: vec![0] }, &[sums], (Element::S32, &[4, columns]));
+        let shifted = maker.op(0, Op::Binary(Binary::Add), &[x, each], (Element::S32, &[4, columns]));
+        let program = maker.returns(&[shifted]);
+        let (compiled, found, want) = both(&program, &mut maker.random);
+        let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+        assert_eq!(compiled.steps.iter().filter(launched).count(), 1, "{columns} columns");
+        assert!(found == want, "{columns} columns");
+    }
+}
+
+/// A row against a matrix whose columns lie side by side, as a decoder's one row against its weights, is folded a
+/// column a thread, threads side by side reading columns side by side, in pieces of the matrix's rows where those are
+/// many; its sums are as one at a time makes them, of a short matrix and of one folded in pieces.
+#[test]
+fn a_row_against_columns_side_by_side_is_folded_a_column_a_thread() {
+    for depth in [64, 4096] {
+        let mut maker = Maker::new(23);
+        let x = maker.param(Element::S32, &[1, depth]);
+        let w = maker.param(Element::S32, &[depth, 512]);
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
+        let y = maker.op(0, Op::Dot(dot), &[x, w], (Element::S32, &[1, 512]));
+        let program = maker.returns(&[y]);
+        let (_, found, want) = both(&program, &mut maker.random);
+        assert!(found == want, "{depth} rows");
+    }
+}
+
 /// A product whose kernel's blocks leave most of a device's processors idle, as a router's of a few rows into a few
 /// experts, is folded in loops over the device, which read it again from L2; one of many tiles is the kernel's, and so
 /// is the router's on a device of one processor.
@@ -1903,6 +1946,58 @@ fn a_loop_updates_its_state_where_it_is() {
     let turns = turns.expect("a loop of 30 turns");
     let large = |step: &Step| step.writes.iter().any(|tensor| compiled.tensors[*tensor].shape.count() > 64);
     assert_eq!(count(turns, &|step| matches!(step.action, Action::Copy) && large(step)), 0);
+}
+
+/// The rows of an argument that no result takes over, side by side and from a byte any tensor may start at, are read
+/// where they are, a view of the argument: no launch copies them. From another byte they are copied.
+#[test]
+fn rows_side_by_side_of_an_argument_are_read_where_they_are() {
+    let rows = |first: u64| {
+        let mut maker = Maker::new(5);
+        let all = maker.param(Element::F32, &[4096]);
+        let slice = Op::Slice { start: vec![first], stride: vec![1] };
+        let some = maker.op(0, slice, &[all], (Element::F32, &[1024]));
+        let program = maker.returns(&[some]);
+        let (compiled, found, want) = both(&program, &mut maker.random);
+        assert_eq!(found, want);
+        let launched = count(&compiled.steps, &|step| matches!(step.action, Action::Launch(_)));
+        let views: Vec<(usize, u64)> = compiled.tensors.iter().filter_map(|tensor| tensor.within).collect();
+        (launched, views, compiled.inputs[0])
+    };
+    let (launched, views, all) = rows(64);
+    assert_eq!((launched, views), (0, vec![(all, 256)]));
+    let (launched, views, _) = rows(10);
+    assert_eq!((launched, views.len()), (1, 0));
+}
+
+/// A loop of known turns whose product takes a layer of a stack of weights at its count, as a scan over a model's layers
+/// does, is written out turn by turn, each layer at a place known before the program runs; and computes as the loop.
+#[test]
+fn a_scan_whose_products_take_layers_is_written_out() {
+    let mut maker = Maker::new(9);
+    let (x, layers) = (maker.param(Element::S32, &[4, 16]), maker.param(Element::S32, &[3, 16, 16]));
+    let zero = maker.splat(0, Element::S32, &[], 0);
+    let state = [zero, x];
+    let (condition, turn) = (maker.body(&state), maker.body(&state));
+    let counter = maker.program.bodies[condition].args[0];
+    let limit = maker.splat(condition, Element::S32, &[], 3);
+    let pred = maker.op(condition, Op::Compare(Compare::Lt), &[counter, limit], (Element::Pred, &[]));
+    maker.program.bodies[condition].results = vec![pred];
+    let [counter, rows] = maker.program.bodies[turn].args[..] else { unreachable!("it has two") };
+    let start = maker.splat(turn, Element::S32, &[], 0);
+    let layer = maker.op(turn, Op::DynamicSlice, &[layers, counter, start, start], (Element::S32, &[1, 16, 16]));
+    let layer = maker.op(turn, Op::Reshape, &[layer], (Element::S32, &[16, 16]));
+    let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
+    let next = maker.op(turn, Op::Dot(dot), &[rows, layer], (Element::S32, &[4, 16]));
+    let one = maker.splat(turn, Element::S32, &[], 1);
+    let count_up = maker.op(turn, Op::Binary(Binary::Add), &[counter, one], (Element::S32, &[]));
+    maker.program.bodies[turn].results = vec![count_up, next];
+    let results: Vec<Value> = state.iter().map(|value| maker.like(*value)).collect();
+    maker.node(0, Op::While { condition, body: turn }, &state, results.clone());
+    let program = maker.returns(&results[1..]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    assert_eq!(found, want);
+    assert_eq!(count(&compiled.steps, &|step| matches!(step.action, Action::Loop { .. })), 0);
 }
 
 /// A result that loops make, and another made of each of its elements where it is, are one launch, which stores both.
