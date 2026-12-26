@@ -1209,7 +1209,9 @@ mod tests {
         // 11. CM02 launch/materialization accounting:
         //     - Shared prologue `h = silu(x); h @ h.T` (NK) removes ONE materialized prologue
         //       region, so its `estimated_saved_seconds` MUST NOT double-count a second launch
-        //       relative to single-prologue `h = silu(x); h @ W.T`.
+        //       relative to single-prologue `h = silu(x); h @ W.T`. Their fused products differ
+        //       (`h @ W.T` loads W by TMA beside A's program, `h @ h.T` stages both), so the two
+        //       savings stay within half a launch of each other, never a launch apart.
         //     - Pure-view (`Reshape`-only) epilogue or prologue MUST NOT receive fake launch or
         //       materialization credit to beat bare GEMM.
         {
@@ -1238,9 +1240,10 @@ mod tests {
             let plan_single = rewrite_graph(&g_single, sm103_facts(), &RewriteOptions::default());
             assert_eq!(plan_shared.replacements.len(), 1);
             assert_eq!(plan_single.replacements.len(), 1);
+            let launch = kernel_launch_seconds(sm103_facts());
             assert!(
                 plan_shared.replacements[0].estimated_saved_seconds
-                    <= plan_single.replacements[0].estimated_saved_seconds + 1e-12,
+                    <= plan_single.replacements[0].estimated_saved_seconds + launch / 2.0,
                 "shared prologue `h @ h.T` ({:.3e}s) must not credit a second launch over single-prologue `h @ W.T` ({:.3e}s)",
                 plan_shared.replacements[0].estimated_saved_seconds,
                 plan_single.replacements[0].estimated_saved_seconds,

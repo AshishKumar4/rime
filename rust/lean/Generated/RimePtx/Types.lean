@@ -463,7 +463,7 @@ structure codegen.tma.BufferContract where
   dims : Array Std.U64 5#usize
 
 /-- [rime_ptx::codegen::attention::AttentionMask]
-    Source: 'crates/rime-ptx/src/codegen/attention/mod.rs', lines 90:0-94:1
+    Source: 'crates/rime-ptx/src/codegen/attention/mod.rs', lines 97:0-101:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.attention.AttentionMask where
@@ -554,12 +554,13 @@ inductive codegen.ir.MmaDType where
 | MxFp4 : codegen.ir.MmaDType
 
 /-- [rime_ptx::codegen::attention::plan::BackwardMakes]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 113:0-117:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 113:0-120:1
     Visibility: public -/
 structure codegen.attention.plan.BackwardMakes where
   key_grads : Bool
   query_grads : Bool
   delta_of_output : Bool
+  adds_query_grads : Bool
 
 /-- [rime_ptx::codegen::attention::plan::AttentionPlanRequest]
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 68:0-106:1
@@ -612,7 +613,7 @@ inductive codegen.ir.SwizzleMode where
 | B128 : codegen.ir.SwizzleMode
 
 /-- [rime_ptx::codegen::attention::plan::AttentionLaunchPlan]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 148:0-170:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 152:0-174:1
     Visibility: public -/
 structure codegen.attention.plan.AttentionLaunchPlan where
   family : codegen.legalize.NvidiaIsaFamily
@@ -635,7 +636,7 @@ structure codegen.attention.plan.AttentionLaunchPlan where
   swizzle : codegen.ir.SwizzleMode
 
 /-- [rime_ptx::codegen::attention::plan::PrefillTileConfig]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 174:0-200:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 178:0-211:1
     Visibility: public -/
 structure codegen.attention.plan.PrefillTileConfig where
   family : codegen.legalize.NvidiaIsaFamily
@@ -648,15 +649,17 @@ structure codegen.attention.plan.PrefillTileConfig where
   stages : Std.U32
   cta_div : Std.U32
   one_tile : Bool
+  walks_keys : Bool
   key_grads : Bool
   query_grads : Bool
+  adds_query_grads : Bool
   keeps_probabilities : Bool
   staged_key_bytes : Std.U32
   values_in_key : Bool
   split_grads : Bool
 
 /-- [rime_ptx::codegen::attention::plan::PrefillResources]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 240:0-245:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 251:0-256:1
     Visibility: public -/
 structure codegen.attention.plan.PrefillResources where
   smem_bytes : Std.U32
@@ -820,7 +823,7 @@ structure codegen.gemm.plan.GemmPlanRequest where
   requested_splits : Std.U32
 
 /-- [rime_ptx::codegen::gemm::plan::GemmLaunchPlan]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 262:0-287:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 262:0-288:1
     Visibility: public -/
 structure codegen.gemm.plan.GemmLaunchPlan where
   family : codegen.legalize.NvidiaIsaFamily
@@ -847,7 +850,7 @@ structure codegen.gemm.plan.GemmLaunchPlan where
   active_ctas : Std.U32
 
 /-- [rime_ptx::codegen::gemm::plan::RawOperand]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2082:0-2085:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2089:0-2092:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.RawOperand where
@@ -855,14 +858,14 @@ inductive codegen.gemm.plan.RawOperand where
 | Packed : Std.U32 → Std.U32 → codegen.gemm.plan.RawOperand
 
 /-- [rime_ptx::codegen::gemm::plan::GemmReads]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2172:0-2175:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2179:0-2182:1
     Visibility: public -/
 structure codegen.gemm.plan.GemmReads where
   a : Option codegen.gemm.plan.RawOperand
   b : Option codegen.gemm.plan.RawOperand
 
 /-- [rime_ptx::codegen::gemm::plan::GemmRows]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2185:0-2191:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2192:0-2198:1 -/
 structure codegen.gemm.plan.GemmRows where
   a_tma : Bool
   b_tma : Bool

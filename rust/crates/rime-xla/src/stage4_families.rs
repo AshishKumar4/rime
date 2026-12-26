@@ -13,7 +13,7 @@ use rime_ptx::codegen::attention::{
     GateAct, KeyCache, KeySpans, Pages, PrefillTileConfig, QueryPrologue, Rope, RopePullback,
     Rounds, Sinks, checked_tile_cols, decode_runs_on_forward, tensor_cores_take_decode, derive_attention_plan, derive_prefill_resources,
     emit_attention_ptx_with_facts, output_delta_resources, output_over_scores, passes_take, plan_attention_with_facts,
-    products_facts, products_family,
+    products_facts, products_family, two_passes,
     validate_prefill_tiles,
 };
 use rime_ptx::codegen::certify::EmitError;
@@ -21,6 +21,7 @@ use rime_ptx::codegen::cost::cheapest_attention_request_with_admit;
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts, isa_family_for};
+use rime_ptx::codegen::tma::KernelParamBinding;
 use rime_ptx::codegen::recurrence::{
     ChunkedRecurrenceConfig, DecayKind, RecurrenceCodegenSpec, RecurrenceKernelKind,
     RecurrencePlanRequest, RecurrenceStage, derive_chunked_recurrence_resources,
@@ -35,16 +36,16 @@ use rime_ptx::codegen::reduction::{
 use crate::plan::{PlanOutcome, PlanResult};
 use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
-    AttrMap, PlanCursor, attention_mask_from_wire, attention_mask_to_wire,
+    AttrMap, PlanCursor, Stage4LaunchInput, Stage4LaunchPlan, attention_mask_from_wire, attention_mask_to_wire,
     check_compile_target, check_plan_target, decay_kind_from_u8, decay_kind_to_u8,
-    device_facts, emission_failure, emit_reason, finalize_stage4_compile,
-    finalize_stage4_plan_abi, io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8,
+    device_facts, emission_failure, emit_reason, finalize_stage4_compile, finalize_stage4_compile_launches,
+    finalize_stage4_plan_abi, finalize_stage4_plan_launches, io_dtype_from_u8, io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8,
     parse_attention_mask_attr, parse_attention_scale_softcap_attrs, parse_recurrence_decay_attr,
     parse_swizzle_str, positive_u32_dim, required_output_aliases, swizzle_from_u8, swizzle_to_u8,
     validate_attention_scale_softcap_bits, wire_dtype_to_io_dtype, wire_dtype_to_mma_dtype,
 };
 use crate::wire::{
-    AttrValue, CompileKernelRequest, DeviceTarget, Dtype, RegionPlanRequest, TensorDesc,
+    AttrValue, CompileKernelRequest, DeviceTarget, Dtype, OutputAlias, RegionPlanRequest, TensorDesc,
 };
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
@@ -365,22 +366,20 @@ fn attention_shape(
 
 /// Where a `rime.attention` call of `surface` in `direction` with a bias of `terms` operands of terms (and a `band`'s
 /// origins) takes its bias's first operand, and how many operands it takes: queries, keys, values (unless the keys hold
-/// them), a backward's output gradient, LSE and its `lse_tail`, `D` and `dQ`'s zeros, the spans', the bias's, the
-/// dropout's seed and places, a quantized call's scales, the initial state's, and a backward's zeros for the bias's
-/// gradients.
+/// them), a backward's output gradient, LSE and its `lse_tail`, `D` and `dQ`'s zeros (but a call of two passes',
+/// `two_passes`), the spans', the bias's, the dropout's seed and places, a quantized call's scales, the initial state's,
+/// and a backward's zeros for the bias's gradients.
 fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (terms, band): (usize, bool)) -> (usize, usize) {
     let mut count = 2 + usize::from(!surface.values_in_key);
     // The gate, after the values.
     count += usize::from(surface.gate.is_some());
     // A backward's output gradient, LSE and its tail (`AttentionCodegenSpec::keeps_tail`: a call of no cache's), `D` and
-    // `dQ`'s zeros, then the zeros of the turns of one that takes turns (deterministic, or pulling the queries' rotations
-    // back) and of a deterministic one's ticket, which it returns after `dQ`'s, the keys' and the values' gradients, as it
-    // does `dQ`.
+    // `dQ`'s zeros (none of a call of two passes, whose pass of the queries' gradient writes `dQ` whole), then a
+    // deterministic delta call's zeros of its turns and of its ticket, which it returns after `D`'s, as it does `D`.
     if direction == AttentionDirection::BackwardDkvDq {
         // A products-form delta call takes no `O` where `D` would lie.
-        count += 4 + usize::from(!(surface.delta && surface.delta_products));
-        count += usize::from(surface.deterministic || surface.rope_pullback.is_some_and(|back| back.query));
-        count += usize::from(surface.deterministic);
+        count += 3 + usize::from(!(surface.delta && surface.delta_products)) + usize::from(!two_passes(surface));
+        count += 2 * usize::from(surface.deterministic && surface.delta);
     }
     // A cache's lengths, before the spans, and its table or sources after them.
     if let Some(cache) = surface.cache {
@@ -920,6 +919,10 @@ impl Stage4FamilyPlan {
                 direction: AttentionDirection::BackwardDkvDq,
                 ..
             } => "rime_s4_attn_bwd",
+            Self::Attention {
+                direction: AttentionDirection::BackwardDq,
+                ..
+            } => "rime_s4_attn_dq",
             Self::Recurrence { .. } => "rime_s4_rec",
         };
         format!("{prefix}_{}", &hex[..16])
@@ -1037,6 +1040,53 @@ impl Stage4FamilyPlan {
             kv_splits,
             packed_heads,
         })
+    }
+
+    /// Whether the plan is a backward of two passes (`two_passes`), whose kernels `attention_passes` makes.
+    fn takes_two_passes(&self) -> bool {
+        matches!(self, Self::Attention { direction: AttentionDirection::BackwardDkvDq, surface, .. } if two_passes(surface))
+    }
+
+    /// The kernels of a backward of two passes, each with the call's results it makes (its operands are every one of the
+    /// call's): its pass of the queries' gradient (`AttentionDirection::BackwardDq`), of `dQ` and the bias's gradients,
+    /// at the most of the planned stages that its own resources hold; and unless the call makes the queries' gradient
+    /// alone, its walk of the queries, of `dK`, `dV` and the bias's gradients.
+    fn attention_passes(
+        &self,
+        encoded_plan: &[u8],
+        facts: NvidiaTargetFacts,
+    ) -> Result<Vec<(AttentionCodegenSpec, Vec<u32>)>, EmitError<String>> {
+        let spec = self
+            .attention_spec(encoded_plan)
+            .ok_or_else(|| EmitError::Internal("Stage4FamilyPlan::Attention spec missing".into()))?;
+        let bias_terms: u32 = match spec.surface.bias.filter(|_| spec.surface.bias_grads) {
+            Some(Bias::Separable) => 2,
+            Some(_) => 1,
+            None => 0,
+        };
+        let keys = !spec.surface.dq_only;
+        let first_bias = if keys { 3 } else { 1 };
+        let bias = first_bias..first_bias + bias_terms;
+        let queries = (1..=spec.stages)
+            .rev()
+            .map(|stages| AttentionCodegenSpec {
+                symbol: format!("{}_dq", spec.symbol),
+                direction: AttentionDirection::BackwardDq,
+                stages,
+                ..spec.clone()
+            })
+            .find(|queries| plan_attention_with_facts(queries, facts).is_ok())
+            .ok_or_else(|| {
+                EmitError::Plan(format!(
+                    "the pass of the queries' gradient holds no stage of {} keys beside {} queries",
+                    spec.block_kv, spec.block_q
+                ))
+            })?;
+        let mut passes = vec![(queries, std::iter::once(0).chain(bias.clone()).collect())];
+        if keys {
+            passes.push((spec, [1, 2].into_iter().chain(bias).collect()));
+        }
+        Ok(passes)
     }
 
     fn reduction_spec(&self) -> Option<ReductionSpec> {
@@ -1179,6 +1229,7 @@ impl Stage4FamilyPlan {
                     AttentionDirection::Forward => 0,
                     // A delta call's form after the backward's: 2 of `O`, 3 of the walk's products.
                     AttentionDirection::BackwardDkvDq => 1 + u8::from(surface.delta) + u8::from(surface.delta_products),
+                    AttentionDirection::BackwardDq => 4,
                 });
                 out.push(mma_dtype_to_u8(dtype));
                 let (mask_tag, win_size) = attention_mask_to_wire(mask);
@@ -1295,6 +1346,7 @@ impl Stage4FamilyPlan {
                     1 => (AttentionDirection::BackwardDkvDq, false, false),
                     2 => (AttentionDirection::BackwardDkvDq, true, false),
                     3 => (AttentionDirection::BackwardDkvDq, true, true),
+                    4 => (AttentionDirection::BackwardDq, false, false),
                     v => return Err(XlaError::Wire(format!("unknown AttentionDirection {v}"))),
                 };
                 let dtype = mma_dtype_from_u8(cur.read_u8()?)?;
@@ -1309,7 +1361,7 @@ impl Stage4FamilyPlan {
                 let head_dim = cur.read_u32()?;
                 let stages = cur.read_u32()?;
                 let cluster_ctas = cur.read_u32()?;
-                if matches!(direction, AttentionDirection::BackwardDkvDq) && cluster_ctas > 1 {
+                if direction != AttentionDirection::Forward && cluster_ctas > 1 {
                     return Err(XlaError::Wire(
                         "Attention backward does not support cluster_ctas > 1".into(),
                     ));
@@ -1516,7 +1568,7 @@ fn build_family_plan(
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
-            if matches!(direction, AttentionDirection::BackwardDkvDq) && cluster_ctas > 1 {
+            if direction != AttentionDirection::Forward && cluster_ctas > 1 {
                 return Ok(Err(
                     "Attention backward does not support cluster_ctas > 1".into(),
                 ));
@@ -1602,12 +1654,16 @@ fn build_family_plan(
                             key_grads: !surface.dq_only,
                             query_grads: !surface.delta,
                             delta_of_output: surface.delta && !surface.delta_products,
+                            adds_query_grads: !surface.delta && !two_passes(&surface),
                         },
+                        AttentionDirection::BackwardDq => {
+                            BackwardMakes { key_grads: false, query_grads: true, delta_of_output: false, adds_query_grads: false }
+                        }
                     };
                     let plan_req = AttentionPlanRequest {
                         kind: match direction {
                             AttentionDirection::Forward => AttentionScheduleKind::PrefillForward,
-                            AttentionDirection::BackwardDkvDq => {
+                            AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq => {
                                 AttentionScheduleKind::PrefillBackward
                             }
                         },
@@ -1684,7 +1740,7 @@ fn build_family_plan(
                     )
                 }
             } else {
-                let is_bwd = matches!(direction, AttentionDirection::BackwardDkvDq);
+                let is_bwd = direction != AttentionDirection::Forward;
                 if is_bwd && uses_cta_group_2 {
                     return Ok(Err(
                         "Attention backward does not support uses_cta_group_2".into(),
@@ -1787,8 +1843,12 @@ fn build_family_plan(
                                         stages: st,
                                         cta_div,
                                         one_tile: output_over_scores(is_bwd, walk_mask, (bq, bkv), &surface),
+                                        walks_keys: false,
                                         key_grads: !surface.dq_only,
                                         query_grads: !surface.delta,
+                                        adds_query_grads: matches!(direction, AttentionDirection::BackwardDkvDq)
+                                            && !surface.delta
+                                            && !two_passes(&surface),
                                         keeps_probabilities: surface.keeps_probabilities(),
                                         staged_key_bytes: 0,
                                         values_in_key: surface.values_in_key,
@@ -2386,6 +2446,61 @@ pub(crate) fn plan_stage4_family_composite_detailed(
     };
     let backend_config = plan.encode();
     let scalar_f32_bits = plan.scalar_f32_bits();
+    // A backward of two passes: its pass of the queries' gradient, then its walk of the queries, both of every operand.
+    if plan.takes_two_passes() {
+        let facts = match device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count) {
+            Ok(facts) => facts,
+            Err(reason) => return Ok(PlanResult::declined(reason)),
+        };
+        let planned = plan.attention_passes(&backend_config, facts).and_then(|passes| {
+            passes
+                .into_iter()
+                .map(|(spec, results)| plan_attention_with_facts(&spec, facts).map(|planned| (planned, results)).map_err(emit_reason))
+                .collect::<Result<Vec<_>, _>>()
+        });
+        let planned = match planned {
+            Ok(planned) => planned,
+            Err(EmitError::Plan(reason)) => {
+                return Ok(PlanResult::declined(format!("Stage 4 {} kernel rejected: {reason}", plan.composite_name())));
+            }
+            Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
+        };
+        let operands: Vec<u32> = (0..req.operands.len() as u32).collect();
+        let free_scalars: Vec<KernelParamBinding> = scalar_f32_bits.iter().map(|&bits| KernelParamBinding::ScalarF32Bits(bits)).collect();
+        // Each pass's required aliases (the bias's gradients' zeros), as the call's results take them, once.
+        let mut aliases: Vec<OutputAlias> = Vec::new();
+        for (kernel, results) in &planned {
+            for alias in required_output_aliases(&kernel.formal_abi) {
+                let alias = OutputAlias { result_index: results[alias.result_index as usize], ..alias };
+                if !aliases.contains(&alias) {
+                    aliases.push(alias);
+                }
+            }
+        }
+        let launch_plans: Vec<Stage4LaunchPlan<'_>> = planned
+            .iter()
+            .map(|(kernel, results)| Stage4LaunchPlan {
+                formal_abi: &kernel.formal_abi,
+                ptx_version: kernel.isa_plan.ptx_version,
+                operand_indices: &operands,
+                result_indices: results,
+                scratch_bindings: &[],
+                free_scalars: &free_scalars,
+                zeroed_scratch_regions: &[],
+            })
+            .collect();
+        return finalize_stage4_plan_launches(
+            req,
+            target_sm,
+            aliases,
+            Vec::new(),
+            &launch_plans,
+            backend_config,
+            b"rime.xla.plan.stage4_families.v1",
+            plan.composite_name(),
+            results_optional,
+        );
+    }
     let (formal_abi, ptx_version) = match plan.plan_abi(&backend_config, &req.target) {
         Ok(planned) => planned,
         Err(EmitError::Plan(reason)) => {
@@ -2417,10 +2532,35 @@ pub fn compile_stage4_family_kernel(
 ) -> Result<CompiledKernel, XlaError> {
     let plan = Stage4FamilyPlan::decode(&req.backend_config)?;
     let target_sm = check_compile_target(req, plan.target_sm(), plan.composite_name())?;
+    let scalar_f32_bits = plan.scalar_f32_bits();
+    // A backward of two passes: its pass of the queries' gradient, then its walk of the queries, both of every operand.
+    if plan.takes_two_passes() {
+        let facts = device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count)
+            .map_err(|reason| emission_failure(plan.composite_name(), EmitError::Plan(reason)))?;
+        let passes = plan
+            .attention_passes(&req.backend_config, facts)
+            .map_err(|err| emission_failure(plan.composite_name(), err))?;
+        let launches = passes
+            .into_iter()
+            .map(|(spec, results)| {
+                let emitted = emit_attention_ptx_with_facts(&spec, facts)
+                    .map_err(|err| emission_failure(plan.composite_name(), emit_reason(err)))?;
+                Ok(Stage4LaunchInput {
+                    emitted,
+                    operand_indices: (0..req.operands.len() as u32).collect(),
+                    result_indices: results,
+                    scratch_bindings: Vec::new(),
+                    free_scalars: scalar_f32_bits.iter().map(|&bits| KernelParamBinding::ScalarF32Bits(bits)).collect(),
+                    zeroed_scratch_regions: Vec::new(),
+                    use_pdl: plan.uses_pdl(),
+                })
+            })
+            .collect::<Result<Vec<_>, XlaError>>()?;
+        return finalize_stage4_compile_launches(req, target_sm, Vec::new(), launches, plan.composite_name());
+    }
     let emitted = plan
         .emit_kernel(&req.backend_config, &req.target)
         .map_err(|err| emission_failure(plan.composite_name(), err))?;
-    let scalar_f32_bits = plan.scalar_f32_bits();
     finalize_stage4_compile(
         req,
         target_sm,
@@ -2847,6 +2987,41 @@ mod tests {
             scratch_dir: None,
         })
         .is_err());
+
+        // A deterministic backward takes no zeros of `dQ` and aliases nothing: its pass of the queries' gradient writes
+        // `dQ` whole, then its walk of the queries `dK` and `dV`, one launch each, on Hopper and Blackwell.
+        for dev in [h100, target(10, 0, true, 232_448, 8)] {
+            let operands = |laid: bool| bwd_ops(laid)[..7].to_vec();
+            let mut attrs = bwd_req.attrs.clone();
+            attrs.push(("deterministic".into(), AttrValue::Bool(true)));
+            let req = RegionPlanRequest { target: dev, operands: operands(false), attrs, ..bwd_req.clone() };
+            let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap() else {
+                panic!("expected a deterministic attention bwd accepted on sm_{}.{}", dev.sm_major, dev.sm_minor);
+            };
+            assert!(plan.output_aliases.is_empty());
+            let compiled = compile_kernel(&CompileKernelRequest {
+                backend_config: plan.backend_config,
+                target: dev,
+                operands: operands(true),
+                results: bwd_rets(true),
+                output_aliases: Vec::new(),
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .unwrap();
+            let written: Vec<Vec<u32>> = compiled
+                .launches
+                .iter()
+                .map(|launch| {
+                    let results = launch.arg_bindings.iter().filter_map(|arg| match arg {
+                        KernelArgBinding::Result(index) => Some(*index),
+                        _ => None,
+                    });
+                    results.collect()
+                })
+                .collect();
+            assert_eq!(written, [vec![0], vec![1, 2]]);
+        }
 
         // Backward attention with cluster_ctas > 1 is declined consistently instead of dropping cluster.
         let mut clustered_bwd = bwd_req;

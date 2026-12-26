@@ -2456,7 +2456,8 @@ mod tests {
             softcap: false,
             gqa_ratio: 1,
             swizzle: if target_sm == TargetSm::Sm80 { SwizzleMode::None } else { SwizzleMode::B128 },
-            surface: AttentionSurface { deterministic: true, ..AttentionSurface::default() },
+            // A deterministic delta call's partials of `D` add in their turns (`bwd::takes_turns`).
+            surface: AttentionSurface { deterministic: true, delta: true, delta_products: true, dq_only: true, ..AttentionSurface::default() },
             kv_splits: 1,
             packed_heads: 1,
         })
