@@ -54,7 +54,7 @@ impl Target {
     /// All ranks of a group must be able to write each other's devices.
     /// Singleton groups only move their own data.
     fn direct(&self, devices: &[i64], what: &Exchange) -> bool {
-        matches!(what.kind, Kind::AllGather { .. } | Kind::AllToAll { .. })
+        self.device.is_some() && matches!(what.kind, Kind::AllGather { .. } | Kind::AllToAll { .. })
             && what.groups.iter().all(|group| group.iter().all(|&src| group.iter().all(|&dst| {
                 src == dst || devices.get(src as usize).zip(devices.get(dst as usize))
                     .is_some_and(|(&a, &b)| self.peers.contains(&(a, b)))

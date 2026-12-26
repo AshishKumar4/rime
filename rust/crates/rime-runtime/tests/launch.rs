@@ -404,9 +404,11 @@ fn copies_to_the_host_go_on_the_stream_and_wait_for_nothing() {
     let gpu = Gpu::open(0).unwrap();
     let (mut stream, handle) = driver.stream(&gpu);
     let values: Vec<f32> = (0..16).map(|nth| nth as f32).collect();
+    let staging = gpu.staging(16).unwrap();
+    driver.journal();
+    driver.seen.clear();
     let tensor = gpu.from_host(&mut stream, BufferDType::F32, &[16], &values).unwrap();
     let copy = gpu.uninitialized(&mut stream, BufferDType::F32, &[16]).unwrap();
-    let staging = gpu.staging(16).unwrap();
     driver.hold(handle);
     tensor.copy_into(&mut stream, &copy).unwrap();
     staging.copy_from(&mut stream, &copy, 8, 16).unwrap();
@@ -419,8 +421,6 @@ fn copies_to_the_host_go_on_the_stream_and_wait_for_nothing() {
     assert!(staging.copy_from(&mut stream, &copy, 60, 8).is_err());
     // Increasing payloads that fit the same pinned allocation must not
     // accumulate a new buffer for every slightly larger set of weights.
-    driver.journal();
-    driver.seen.clear();
     let expected: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     for bytes in 33..=64 {
         let staging = gpu.transfer_staging(bytes).unwrap();
@@ -444,11 +444,14 @@ fn copies_to_the_host_go_on_the_stream_and_wait_for_nothing() {
     driver.hold(handle);
     source.write(&mut stream, &values).unwrap();
     let pulled = remote.from_peer(&mut dest, &mut stream, &source, false).unwrap();
+    // The first upload reuses the download's lease. The direct peer
+    // handoff needs no further staging, even with that lease still busy.
+    assert!(!driver.journal().iter().any(|line| line.starts_with("pin ")));
     source.write(&mut stream, &[-1.0f32; 16]).unwrap();
     driver.finish(handle);
     stream.synchronize().unwrap();
     assert_eq!(pulled.to_host::<f32>(&mut dest).unwrap(), values);
-    assert!(!driver.journal().iter().any(|line| line.starts_with("pin ")));
+    assert_eq!(driver.journal().iter().filter(|line| line.starts_with("pin ")).count(), 1);
     driver.assert_no_misuse();
 }
 
@@ -1413,6 +1416,20 @@ fn arguments_and_views_are_refused_where_they_cannot_be() {
     assert!(matches!(flags.ready(&[&odd]), Err(RuntimeError::Misaligned { .. })));
     stream.replay_with(&mut flags, &[&aligned], None).unwrap();
     assert_eq!(aligned.to_host::<u8>(&mut stream).unwrap(), [0; 4]);
+    let mut send = Step::new();
+    let index = send.argument(BufferDType::U8, &[4]).unwrap();
+    let result = send.workspace(BufferDType::U8, &[4]).unwrap();
+    let rows = send.tensor(&bytes);
+    let ragged = rime_runtime::Ragged {
+        operand: rows, output: index, result, row_bytes: 1, offsets: [index; 3],
+        indices: [rime_runtime::Index { bytes: 4, signed: false }; 3],
+    };
+    send.ragged_all_to_all(None, ragged).unwrap();
+    let mut send = gpu.compile(&mut stream, send).unwrap();
+    assert!(matches!(send.ready(&[&odd]), Err(RuntimeError::Misaligned { .. })));
+    send.ready(&[&aligned]).unwrap();
+    assert!(matches!(send.ready(&[&odd]), Err(RuntimeError::Misaligned { .. })));
+    send.ready(&[&aligned]).unwrap();
     let odd = step.tensor(&odd);
     assert!(matches!(
         step.view(odd, BufferDType::U32, &[1]),

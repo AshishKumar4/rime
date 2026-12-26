@@ -1403,7 +1403,7 @@ theorem accepted_distribution (p : Program) (plan : Plan) (hf : Fits p) :
     check.check p plan ⦃ r => r = .Ok () →
       ∀ t s, Respects t (Waits plan) s → ∀ i j, i < j →
       ∀ x ∈ touches p i, ∀ y ∈ touches p j,
-      writesAll x = true → reads y = true → x.tensor = y.tensor →
+      writes x = true → reads y = true → x.tensor = y.tensor →
       ∀ n l base off ranks width : ℕ, Held p x.tensor.val n l →
       off + ranks * width ≤ n → 0 < width →
       s i + t.done i ≤ s j ∧
@@ -1414,7 +1414,7 @@ theorem accepted_distribution (p : Program) (plan : Plan) (hf : Fits p) :
   intro r hr hok t s hs i j before x hx y hy hw _ eq n l base off ranks width held inside pos
   have valid := hr.mp hok
   have need : Needs p i j :=
-    ⟨before, touches_lt hy, x, hx, y, hy, .inl (writes_of_all hw), .inl (by rw [eq])⟩
+    ⟨before, touches_lt hy, x, hx, y, hy, .inl hw, .inl (by rw [eq])⟩
   refine ⟨(((valid.order i j).mp (.single need)).over hs), ?_⟩
   intro k hk
   constructor
@@ -1424,7 +1424,9 @@ theorem accepted_distribution (p : Program) (plan : Plan) (hf : Fits p) :
     have rest := Nat.mod_lt k pos
     refine ⟨k / width, ⟨(Nat.div_lt_iff_lt_mul pos).mpr hk, by omega, by omega⟩, ?_⟩
     rintro a ⟨_, lo, hi⟩
-    symm
-    exact Nat.div_eq_of_lt_le lo (by rw [Nat.succ_mul]; exact hi)
+    apply Nat.le_antisymm
+    · by_contra! h
+      exact (Nat.not_lt_of_ge lo) ((Nat.div_lt_iff_lt_mul pos).mp h)
+    · exact Nat.le_of_lt_succ ((Nat.div_lt_iff_lt_mul pos).mpr (by rw [Nat.succ_mul]; exact hi))
 
 end Rime.Graph

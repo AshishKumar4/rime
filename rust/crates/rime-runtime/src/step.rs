@@ -68,7 +68,8 @@ pub(crate) struct Slot {
     /// The tensor it is, or none where the plan places it.
     pub(crate) tensor: Option<Tensor>,
     /// What each run has to give for it, if it is an argument. They are numbered in the order of the slots.
-    pub(crate) argument: Option<BufferContract>,
+    /// Its declared type and the strongest alignment needed by typed loads.
+    pub(crate) argument: Option<(BufferContract, BufferDType)>,
     /// The frame it lives in.
     pub(crate) frame: u64,
     /// The slot whose bytes it is from the byte that says on, where it is a view of that one ([`Step::within`]).
@@ -323,7 +324,7 @@ impl Step {
             bytes: bytes as u64,
             least: bytes as u64,
             tensor: None,
-            argument: Some(contract),
+            argument: Some((contract, dtype)),
             frame: self.id(),
             within: None,
         });
@@ -526,10 +527,7 @@ impl Step {
                 to: contracts[1],
             });
         }
-        let (from, to) = (slots[0], slots[1]);
-        if from != to {
-            self.push(vec![read(from), write(to)], Action::Copy { from, to });
-        }
+        self.deliver(slots[0], slots[1]);
         Ok(())
     }
 
@@ -623,7 +621,7 @@ impl Step {
         if pairs.is_empty() {
             return Ok(());
         }
-        among.require_nccl()?;
+        among.check()?;
         let ranks = among.ranks().len() as u64;
         let own = among.own();
         // A rank of a permutation may have nothing to give, or nothing to get.
@@ -676,12 +674,10 @@ impl Step {
     }
 
     /// Write a gather or an all-to-all from a replay's binding directly
-    /// into peer workspace. The receiver is fixed, but the source may
-    /// change on every replay. All ranks must have mutual peer access.
+    /// into peer workspace. All ranks must have mutual peer access.
     pub fn distribute(&mut self, among: &Communicator, kind: Kind, from: Value, to: Value) -> Result<(), RuntimeError> {
         let (_, slots) = self.operands(&[from, to])?;
         let (operand, received) = (slots[0], slots[1]);
-        self.check_receiver(received)?;
         let ranks = among.ranks().len() as u64;
         let input = self.slots[operand].bytes;
         let bytes = match kind {
@@ -693,17 +689,29 @@ impl Step {
         if bytes.checked_mul(ranks) != Some(output) {
             return Err(RuntimeError::Collective(format!("{ranks} pieces of {bytes} bytes do not fill {output} bytes")));
         }
+        let received = self.receiver(received);
         let accesses = rime_graph::placement::distribution(operand, received, self.network());
         let route = Route::Uniform { kind, bytes };
         self.push(accesses, Action::Send { operand, received, route, among: Some(among.clone()) });
+        self.deliver(received, slots[1]);
         Ok(())
     }
 
-    fn check_receiver(&self, slot: usize) -> Result<(), RuntimeError> {
-        if self.is_argument(slot) {
-            return Err(RuntimeError::ArgumentIn("the destination of a peer write"));
+    /// Peer addresses must remain fixed, with a known mapping. Caller
+    /// allocations can move or belong to a pool the runtime cannot grant.
+    fn receiver(&mut self, slot: usize) -> usize {
+        let root = &self.slots[Slot::root(&self.slots, slot)];
+        if root.argument.is_some() || root.tensor.as_ref().is_some_and(|t| t.pool.is_none() && !t.portable) {
+            self.place(self.slots[slot].bytes)
+        } else {
+            slot
         }
-        Ok(())
+    }
+
+    fn deliver(&mut self, from: usize, to: usize) {
+        if from != to {
+            self.push(vec![read(from), write(to)], Action::Copy { from, to });
+        }
     }
 
     /// Has each rank of `among` (this one alone where `None`) send rows of its operand to the ranks they are for, as
@@ -717,11 +725,10 @@ impl Step {
     /// refused where a device cannot reach another's. The ranks' devices wait for each other before and after the
     /// writes, through counts in each other's memory and with no host or NCCL, which keeps a rank's result from being
     /// written before it is ready, and from being read before all have written it, in a loop too. All ranks must run
-    /// it, on tensors of the same sizes, with the destination at a fixed address.
+    /// it, on tensors of the same sizes.
     pub fn ragged_all_to_all(&mut self, among: Option<&Communicator>, ragged: Ragged) -> Result<(), RuntimeError> {
         let Ragged { operand, output, offsets, indices, result, row_bytes } = ragged;
         let (contracts, slots) = self.operands(&[operand, output, offsets[0], offsets[1], offsets[2], result])?;
-        self.check_receiver(slots[5])?;
         let ranks = among.map_or(1, |among| among.ranks().len() as u64);
         let bytes = |nth: usize| contracts[nth].checked_byte_len().unwrap_or(0);
         // Its bytes' logarithm, and whether it has no sign.
@@ -730,9 +737,11 @@ impl Step {
             Some(log as u32 | u32::from(!index.signed) << 2)
         };
         let kinds: Option<Vec<u32>> = indices.iter().map(kind).collect();
-        let counts: Vec<u64> = (2..5).zip(&indices).map(|(nth, index)| bytes(nth) / u64::from(index.bytes.max(1))).collect();
-        let updates = counts.iter().all(|count| *count == counts[0]).then_some(counts[0]);
-        let updates = updates.filter(|n| *n > 0 && n.is_multiple_of(ranks));
+        let updates = bytes(2).checked_div(u64::from(indices[0].bytes)).filter(|n| {
+            *n > 0 && n.is_multiple_of(ranks) && (2..5).zip(&indices).all(|(nth, index)| {
+                n.checked_mul(u64::from(index.bytes)) == Some(bytes(nth))
+            })
+        });
         let fits = row_bytes > 0 && bytes(0).is_multiple_of(row_bytes) && bytes(1) == bytes(5)
             && bytes(1).is_multiple_of(row_bytes);
         let (Some(kinds), Some(updates), true) = (kinds, updates, fits) else {
@@ -747,11 +756,21 @@ impl Step {
             let what = format!("{updates} updates of a ragged all-to-all, a block of threads each");
             return Err(RuntimeError::Collective(what));
         };
-        // The result holds the output where no rows land, and the others write theirs into it.
-        let received = slots[5];
-        if slots[1] != received {
-            self.push(vec![read(slots[1]), write(received)], Action::Copy { from: slots[1], to: received });
+        // Offsets are often byte views at the plugin boundary. Their
+        // consumer loads typed integers, including after a relocation.
+        for (&slot, &kind) in slots[2..5].iter().zip(&kinds) {
+            let dtype = [BufferDType::U8, BufferDType::U16, BufferDType::U32, BufferDType::U64][(kind & 3) as usize];
+            let (root, at) = self.slots[slot].within.unwrap_or((slot, 0));
+            self.slots[root].check_view(at, dtype)?;
+            if let Some((_, need)) = &mut self.slots[root].argument
+                && need.element_bytes() < dtype.element_bytes()
+            {
+                *need = dtype;
+            }
         }
+        // The result holds the output where no rows land, and the others write theirs into it.
+        let received = self.receiver(slots[5]);
+        self.deliver(slots[1], received);
         let mut accesses = vec![read(slots[0]), read(slots[2]), read(slots[3]), read(slots[4]), update(received)];
         // Its devices wait for each other, as in a collective, so it comes in their order.
         if among.is_some() {
@@ -766,6 +785,7 @@ impl Step {
             rows: [bytes(0) / row_bytes, bytes(5) / row_bytes],
         };
         self.push(accesses, Action::Send { operand: slots[0], received, route, among: among.cloned() });
+        self.deliver(received, slots[5]);
         Ok(())
     }
 

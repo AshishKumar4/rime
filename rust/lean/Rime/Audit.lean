@@ -968,7 +968,7 @@ def guarantees : List Guarantee := [
       arenas touch a common byte and the sum of the bounds is a lower bound for both plans together" },
   { entry := `rime_graph.check.check,
     proof := `Rime.Graph.accepted_distribution
-    domain := "for an accepted plan and a direct gather or transpose described as one complete write, \
+    domain := "for an accepted plan and a direct gather or transpose recorded as a write to the view's root, \
       each byte of its in-bounds receive view belongs to just one equal-width sender interval in the arena, \
       and every subsequent reader waits for that node including its exit rendezvous" },
   { entry := `rime_graph.check.check,

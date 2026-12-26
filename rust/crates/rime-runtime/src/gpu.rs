@@ -25,16 +25,22 @@ use crate::{Communicator, CommunicatorId, Graph, RuntimeError, Step, Stream, Ten
 #[derive(Clone, Debug)]
 pub struct Gpu {
     context: Arc<Context>,
-    pool: Arc<Owned<Arc<MemPool>>>,
+    pub(crate) pool: Arc<Pool>,
     kept: Arc<Kept>,
     retirement: Retirement,
     network: Arc<Network>,
     /// The workspace its graphs share, where whoever runs them runs them one at a time: see
     /// [`share_workspace`](Self::share_workspace).
     workspace: Arc<Mutex<Option<Arc<Workspace>>>>,
-    /// Devices allowed to write this pool, shared across program loads.
-    peers: Arc<Mutex<HashMap<sys::CUdevice, bool>>>,
     transfers: Arc<Transfers>,
+}
+
+/// Peer access belongs to a pool, even if another GPU handle in the
+/// same CUDA context builds the graph that receives into it.
+#[derive(Debug)]
+pub(crate) struct Pool {
+    raw: Arc<Owned<Arc<MemPool>>>,
+    peers: Mutex<HashMap<sys::CUdevice, bool>>,
 }
 
 impl Gpu {
@@ -67,12 +73,11 @@ impl Gpu {
         let kept = Arc::new(Kept::new(RawStream::new(context.new_stream()?, retirement.clone())));
         Ok(Self {
             context,
-            pool,
+            pool: Arc::new(Pool { raw: pool, peers: Mutex::default() }),
             kept,
             retirement,
             network,
             workspace: Arc::default(),
-            peers: Arc::default(),
             transfers: Arc::default(),
         })
     }
@@ -83,7 +88,7 @@ impl Gpu {
     pub fn share_workspace(&self) -> Result<(), RuntimeError> {
         let mut shared = self.workspace.lock().unwrap_or_else(PoisonError::into_inner);
         if shared.is_none() {
-            let pool = (Arc::clone(&self.pool), Arc::clone(&self.kept));
+            let pool = (Arc::clone(&self.pool.raw), Arc::clone(&self.kept));
             *shared = Some(Arc::new(Workspace::new(&self.context, self.total_memory()?, pool)?));
         }
         Ok(())
@@ -138,7 +143,7 @@ impl Gpu {
     /// The pool behind [`zeros`](Self::zeros) and [`from_host`](Self::from_host). It keeps what is
     /// freed; lower its release threshold to share the device with another allocator.
     pub fn pool(&self) -> &MemPool {
-        &self.pool
+        &self.pool.raw
     }
 
     pub fn stream(&self) -> Result<Stream, RuntimeError> {
@@ -232,7 +237,7 @@ impl Gpu {
     /// so what fails there is not told.
     ///
     /// `exchange` gives some bytes to every other rank and returns what each rank gave, by its number, its own
-    /// included. It is called up to twice.
+    /// included. The rounds cover schedule agreement, peer mapping and graph construction.
     ///
     /// Ranks that replay graphs they compiled together must replay them in the same order.
     pub fn compile_among(
@@ -287,7 +292,7 @@ impl Gpu {
         let attribute = |attribute| -> Result<u64, RuntimeError> {
             let mut value = 0u64;
             // SAFETY: the pool is live, and of these attributes the driver writes one 64-bit integer.
-            unsafe { sys::cuMemPoolGetAttribute(self.pool.cu_pool(), attribute, (&raw mut value).cast()) }.result()?;
+            unsafe { sys::cuMemPoolGetAttribute(self.pool().cu_pool(), attribute, (&raw mut value).cast()) }.result()?;
             Ok(value)
         };
         let used = attribute(sys::CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_USED_MEM_CURRENT)?;
@@ -335,14 +340,14 @@ impl Gpu {
     /// Enable a directional peer mapping once per device pair. The device
     /// issuing the stores, rather than the one owning the memory, must
     /// reach the other device.
-    pub(crate) fn expose_to(&self, peer: sys::CUdevice) -> Result<bool, RuntimeError> {
-        let mut peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
+    pub(crate) fn expose_to(&self, pool: &Pool, peer: sys::CUdevice) -> Result<bool, RuntimeError> {
+        let mut peers = pool.peers.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(&enabled) = peers.get(&peer) {
             return Ok(enabled);
         }
         let can = Self::access(peer, self.context.cu_device())?;
         if can {
-            self.map_pool(peer)?;
+            self.map_pool(pool, peer)?;
         }
         peers.insert(peer, can);
         Ok(can)
@@ -384,7 +389,7 @@ impl Gpu {
                 unsafe { sys::cuMemcpyDtoDAsync_v2(to.cu_deviceptr(), from.cu_deviceptr(), bytes, raw.cu_stream()) }.result()
             });
             source.join_transfer(target, sent)?;
-        } else if to_host || self.expose_to(origin.cu_device())? {
+        } else if to_host || self.expose_to(&self.pool, origin.cu_device())? {
             source.after(&target.mark()?)?;
             source.submit(origin, [(from, false)], to.clone(), |raw| {
                 // SAFETY: source owns the read and retains the fresh destination
@@ -422,7 +427,7 @@ impl Gpu {
         Ok(tensor)
     }
 
-    fn map_pool(&self, device: sys::CUdevice) -> Result<(), RuntimeError> {
+    fn map_pool(&self, pool: &Pool, device: sys::CUdevice) -> Result<(), RuntimeError> {
         self.context.bind_to_thread()?;
         // SAFETY: all of a CUmemAccessDesc's bytes zero are one, then filled in.
         let mut access: sys::CUmemAccessDesc = unsafe { std::mem::zeroed() };
@@ -430,7 +435,7 @@ impl Gpu {
         sys::set_mem_location_id(&mut access.location, device);
         access.flags = sys::CUmemAccess_flags_enum_CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
         // SAFETY: the live pool is current and the description outlives the call.
-        unsafe { sys::cuMemPoolSetAccess(self.pool().cu_pool(), &access, 1) }.result()?;
+        unsafe { sys::cuMemPoolSetAccess(pool.raw.cu_pool(), &access, 1) }.result()?;
         Ok(())
     }
 
@@ -478,7 +483,7 @@ impl Gpu {
             Some(address) => address,
             None => {
                 // SAFETY: `stream` and the pool are live and belong to the same context.
-                let asked = || unsafe { malloc_from_pool_async(bytes, &self.pool, stream) };
+                let asked = || unsafe { malloc_from_pool_async(bytes, &self.pool.raw, stream) };
                 match asked() {
                     // What is kept is the pool's to give: where it has no more, it has that back first.
                     Err(DriverError(sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY)) if self.kept.free()? => asked(),
@@ -492,7 +497,9 @@ impl Gpu {
             context: self.context.clone(),
             kept: Arc::clone(&self.kept),
         });
-        Tensor::new(contract, RawDeviceBuffer::foreign(memory, bytes))
+        let mut tensor = Tensor::new(contract, RawDeviceBuffer::foreign(memory, bytes))?;
+        tensor.pool = Some(self.pool.clone());
+        Ok(tensor)
     }
 }
 

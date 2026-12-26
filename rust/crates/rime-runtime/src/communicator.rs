@@ -233,10 +233,6 @@ impl Communicator {
         transport.with(|handle| unsafe { transport.nccl.collective(handle, kind, peers, parts, stream) })
     }
 
-    pub(crate) fn require_nccl(&self) -> Result<(), RuntimeError> {
-        self.transport().map(drop)
-    }
-
     fn transport(&self) -> Result<&Transport, RuntimeError> {
         self.0.transport.as_ref().ok_or_else(|| RuntimeError::Collective("a peer-only group cannot call NCCL".into()))
     }

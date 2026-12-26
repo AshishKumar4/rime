@@ -14,6 +14,8 @@ pub struct Tensor {
     storage: RawDeviceBuffer,
     /// The allocation is mapped into every CUDA context.
     pub(crate) portable: bool,
+    /// The runtime can grant peers access only for pools it owns.
+    pub(crate) pool: Option<std::sync::Arc<crate::gpu::Pool>>,
 }
 
 impl Tensor {
@@ -44,7 +46,7 @@ impl Tensor {
         storage: RawDeviceBuffer,
     ) -> Result<Self, RuntimeError> {
         aligned(storage.cu_deviceptr(), contract.dtype)?;
-        Ok(Self { contract, storage, portable: false })
+        Ok(Self { contract, storage, portable: false, pool: None })
     }
 
     pub fn contract(&self) -> BufferContract {

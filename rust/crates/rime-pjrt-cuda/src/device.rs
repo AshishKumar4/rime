@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::Builder;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use rime_pjrt::client::{Event, Held, Loaded, Memory, Release, Run, Then, Transfers, through_host};
+use rime_pjrt::client::{Delivery, Event, Held, Loaded, Memory, Release, Run, Transfers, through_host};
 use rime_pjrt::compile::{Action, Compiled, Step as Operation, Target, Tensor as Shaped, Until};
 use rime_pjrt::exchange::{Exchange, Kind, Peer, Peers, Room};
 use rime_pjrt::kernel::{Kernel, Launch};
@@ -367,14 +367,9 @@ impl Memory for CudaMemory {
 
     /// The copy goes on the device's work, after what makes the bytes and before what comes later, into pinned memory
     /// of the host, and the device's thread that says when work ends gives them to `then` once it has.
-    fn read_then(&self, at: usize, len: usize, after: &Event, then: Then) -> Result<Event, Error> {
+    fn start_read(&self, at: usize, len: usize, after: &Event) -> Result<Delivery, Error> {
         if len == 0 {
-            let done = Event::default();
-            let ready = done.clone();
-            after.on_over(move |result| {
-                ready.set(result.map(|()| then(&[])));
-            });
-            return Ok(done);
+            return Ok(Delivery::new(after.clone(), |then| then(&[])));
         }
         let tensor = self.tensor.as_ref().ok_or_else(|| Error::invalid("a read past an empty buffer"))?;
         let staging = self.device.gpu.transfer_staging(len).map_err(failed)?;
@@ -383,18 +378,18 @@ impl Memory for CudaMemory {
         let marker = work.mark().map_err(failed)?;
         drop(work);
         let (device, after) = (Arc::clone(&self.device), after.clone());
-        self.device.ends.add(move || {
+        let copied = self.device.ends.add(move || {
             // What made them ended before, as it was put on the work before.
             let copied = marker.wait().map_err(failed).and_then(|()| after.wait());
             lock(&device.work).release_finished().map_err(failed)?;
-            if copied.is_ok() {
-                #[allow(unsafe_code)]
-                // SAFETY: the copy into it is done: the work is past the marker after it.
-                let bytes = unsafe { staging.bytes(len) };
-                then(bytes);
-            }
             copied
-        })
+        })?;
+        Ok(Delivery::new(copied, move |then| {
+            #[allow(unsafe_code)]
+            // SAFETY: the copy into it is done: the work is past the marker after it.
+            let bytes = unsafe { staging.bytes(len) };
+            then(bytes);
+        }))
     }
 
     fn address(&self) -> u64 {
@@ -1028,15 +1023,9 @@ impl Launcher {
 }
 
 impl CudaProgram {
-    fn new(mut parts: Vec<Part>, order: Arc<Mutex<Vec<Launcher>>>) -> Result<Self, Error> {
-        let multiple = parts.len() > 1;
-        let mut graphs: Vec<_> = parts.iter_mut().filter_map(|part| {
-            part.graph.as_mut().map(|graph| graph.get_mut().unwrap_or_else(PoisonError::into_inner))
-        }).collect();
-        if multiple {
-            Graph::retain_peers(&mut graphs);
-        }
-        let concurrent = multiple && graphs.iter().any(|graph| graph.waits_for_host());
+    fn new(parts: Vec<Part>, order: Arc<Mutex<Vec<Launcher>>>) -> Result<Self, Error> {
+        let concurrent = parts.len() > 1 && parts.iter().filter_map(|part| part.graph.as_ref())
+            .any(|graph| lock(graph).waits_for_host());
         if concurrent {
             let mut workers = lock(&order);
             for rank in workers.len()..parts.len() {
@@ -1810,7 +1799,7 @@ mod tests {
         let written = memory.write(&[1, 2, 3, 4, 5, 6, 7, 8]).expect("an event");
         let (copy, copied) = cuda.duplicate(&memory, (0, Space::Device), &written).expect("a copy");
         let (tell, told) = channel();
-        let read = copy.read_then(2, 4, &copied, Box::new(move |bytes| drop(tell.send(bytes.to_vec())))).expect("a read");
+        let read = copy.start_read(2, 4, &copied).unwrap().finish(Box::new(move |bytes| tell.send(bytes.to_vec()).unwrap()));
         // What comes after the read does not change what it reads.
         memory.write(&[0; 8]).expect("an event");
         copy.write(&[9; 8]).expect("an event").wait().expect("a write");

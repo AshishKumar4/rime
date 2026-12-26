@@ -88,15 +88,13 @@ pub trait Memory: Send + Sync {
     /// Reads the bytes from `at` on. What writes them is done.
     fn read(&self, at: usize, into: &mut [u8]) -> Result<(), Error>;
 
-    /// Gives `then` the `len` bytes from `at` on once `after` is over, which says that what writes them is done, without
-    /// waiting for that here. The event returned is over once `then` has had them; work started after this does not
-    /// change them before. A backend whose reads wait here has none of that to do later.
-    fn read_then(&self, at: usize, len: usize, after: &Event, then: Then) -> Result<Event, Error> {
+    /// Order a read after the producer and before later writes. The returned
+    /// delivery runs outside the buffer lock, even for synchronous reads.
+    fn start_read(&self, at: usize, len: usize, after: &Event) -> Result<Delivery, Error> {
         after.wait()?;
         let mut bytes = crate::eval::zeroed(len)?;
         self.read(at, &mut bytes)?;
-        then(&bytes);
-        Ok(Event::over(Ok(())))
+        Ok(Delivery::new(Event::over(Ok(())), move |then| then(&bytes)))
     }
 
     /// Where its bytes start in the addresses of its device's memory (the host's, for memory of the host), for a caller
@@ -110,8 +108,30 @@ pub trait Memory: Send + Sync {
 /// What lets go of memory another owns, once nothing here holds it ([`Backend::view`]).
 pub type Release = Box<dyn FnOnce() + Send>;
 
-/// What takes the bytes a read gives it ([`Memory::read_then`]).
+/// What takes the bytes a read gives it ([`Buffer::read_then`]).
 pub type Then = Box<dyn FnOnce(&[u8]) + Send>;
+
+/// The snapshot is retained through delivery. Only a successful copy
+/// runs the consumer, and its completion includes the consumer's work.
+pub struct Delivery {
+    ready: Event,
+    give: Box<dyn FnOnce(Then) + Send>,
+}
+
+impl Delivery {
+    pub fn new(ready: Event, give: impl FnOnce(Then) + Send + 'static) -> Self {
+        Self { ready, give: Box::new(give) }
+    }
+
+    pub fn finish(self, then: Then) -> Event {
+        let done = Event::default();
+        let end = done.clone();
+        self.ready.on_over(move |result| {
+            end.set(result.map(|()| (self.give)(then)));
+        });
+        done
+    }
+}
 
 /// What one device is given to run a program on.
 pub struct Run {
@@ -438,7 +458,9 @@ impl Buffer {
             return Err(Error::invalid(format!("{len} bytes from byte {at} of a buffer of {all}")));
         }
         let memory = self.memory.read().unwrap_or_else(PoisonError::into_inner);
-        memory.as_ref().ok_or_else(deleted)?.read_then(at, len, &self.ready(), then)
+        let pending = memory.as_ref().ok_or_else(deleted)?.start_read(at, len, &self.ready)?;
+        drop(memory);
+        Ok(pending.finish(then))
     }
 
     /// Another tensor with the same elements, in any memory of its client: another device's, another of its device's,
@@ -564,11 +586,11 @@ impl Executable {
                     let own = of(*nth).0;
                     return Err(Error::invalid(format!("argument {own} is taken over by a result and given twice")));
                 }
+                let memory = args[*nth].memory.write().unwrap_or_else(PoisonError::into_inner);
                 if args[*nth].is_held() {
                     let own = of(*nth).0;
                     return Err(Error::invalid(format!("argument {own} is taken over by a result while something outside holds its memory")));
                 }
-                let memory = args[*nth].memory.write().unwrap_or_else(PoisonError::into_inner);
                 let of = memory.clone();
                 taking.push(memory);
                 of
@@ -937,6 +959,14 @@ mod tests {
         assert_eq!((results[0].space(), numbers(&results[0])), (Space::PinnedHost, vec![2.0, 4.0, 6.0]));
         let back = results[0].copy_to(0, Space::Device).expect("a copy");
         assert_eq!((back.space(), numbers(&back)), (Space::Device, vec![2.0, 4.0, 6.0]));
+        // A synchronous read may release its own source in the callback.
+        let back = Arc::new(back);
+        let source = back.clone();
+        back.read_then(4, 4, Box::new(move |bytes| {
+            source.delete();
+            assert_eq!(bytes, 4.0f32.to_le_bytes());
+        })).unwrap().wait().unwrap();
+        assert!(back.is_deleted());
     }
 
     /// What a test's host was sent, by channel, and gives back on each channel it is asked for.
