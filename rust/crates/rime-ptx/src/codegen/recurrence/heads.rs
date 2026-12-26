@@ -30,9 +30,9 @@ impl SlotFrames {
 
     pub fn apply(&self, head: usize, row: &mut [f64], width: usize, transpose: bool) {
         let frame = &self.data[head * self.pairs * 2..][..self.pairs * 2];
-        for (pair, angle) in row.chunks_exact_mut(2 * width).zip(frame.chunks_exact(2)) {
-            let c = f64::from(angle[0]);
-            let s = f64::from(if transpose { -angle[1] } else { angle[1] });
+        for (pair, &[cos, sin]) in row.chunks_exact_mut(2 * width).zip(frame.as_chunks::<2>().0) {
+            let c = f64::from(cos);
+            let s = f64::from(if transpose { -sin } else { sin });
             let (x, y) = pair.split_at_mut(width);
             for (x, y) in x.iter_mut().zip(y) {
                 (*x, *y) = (c * *x - s * *y, s * *x + c * *y);
