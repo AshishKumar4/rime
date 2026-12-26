@@ -2126,6 +2126,103 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
     let fast_elems = (bwd_plan.warps_per_block == 1 || wpr_bwd_multi)
         .then_some(wpr_bwd_elems)
         .flatten();
+    let emit_reg_pass1 = |body: &mut Vec<String>, count: usize| {
+        for i in 0..count {
+            let xr = X_VEC_REGS[i];
+            let dyr = O_VEC_REGS[i];
+            if is_gated {
+                emit_gate_act_f32(body, G_VEC_REGS[i], "%f_gact", Some("%f_gslope"), spec.gate_activation, spec.accurate);
+                if spec.gate_form.is_gate_first() {
+                    body.push(format!("mov.f32 {}, {xr}; mul.f32 {xr}, {xr}, %f_gact;", B_VEC_REGS[i]));
+                }
+            }
+            if is_ln {
+                body.push(format!("sub.f32 {xr}, {xr}, %f_mean;"));
+            }
+            body.push(format!("mul.f32 %f_xhat_raw, {xr}, %f_inv;"));
+            if is_gated && !spec.gate_form.is_gate_first() {
+                if spec.inverse_rounded {
+                    body.push(format!("mul.f32 %f_xhat, {xr}, %f_mult;"));
+                } else {
+                    body.push("mov.f32 %f_xhat, %f_xhat_raw;".into());
+                }
+                if spec.after_cast || spec.gate_form.is_rounded() {
+                    emit_round_to_io_f32(body, "%f_xhat", out_dtype);
+                }
+                if spec.has_weight {
+                    body.push(format!("mul.f32 %f_m, %f_xhat, {};", W_VEC_REGS[i]));
+                } else {
+                    body.push("mov.f32 %f_m, %f_xhat;".into());
+                }
+                if spec.gate_form.is_rounded() {
+                    emit_round_to_io_f32(body, "%f_m", out_dtype);
+                }
+                body.push(format!("mul.f32 %f_dg, {dyr}, %f_m; mul.f32 {}, %f_dg, %f_gslope;", G_VEC_REGS[i]));
+                body.push(format!("mul.f32 {dyr}, {dyr}, %f_gact;"));
+            }
+            if spec.has_weight {
+                body.push(format!("mul.f32 %f_m, {dyr}, {};", W_VEC_REGS[i]));
+            } else {
+                body.push(format!("mov.f32 %f_m, {dyr};"));
+            }
+            if is_ln {
+                body.push("add.f32 %f_acc0, %f_acc0, %f_m; fma.rn.f32 %f_acc1, %f_m, %f_xhat_raw, %f_acc1;".into());
+            } else if spec.inverse_rounded {
+                body.push(format!("mul.f32 %f_corr, %f_m, {xr};"));
+                emit_round_to_io_f32(body, "%f_corr", out_dtype);
+                body.push("add.f32 %f_acc0, %f_acc0, %f_corr;".into());
+            } else {
+                body.push("fma.rn.f32 %f_acc0, %f_m, %f_xhat_raw, %f_acc0;".into());
+            }
+        }
+    };
+    let emit_reg_pass2 = |body: &mut Vec<String>, count: usize| {
+        for i in 0..count {
+            let xr = X_VEC_REGS[i];
+            let dyr = O_VEC_REGS[i];
+            if spec.has_weight {
+                body.push(format!("mul.f32 %f_m, {dyr}, {};", W_VEC_REGS[i]));
+            } else {
+                body.push(format!("mov.f32 %f_m, {dyr};"));
+            }
+            if is_ln || spec.has_weight {
+                body.push(format!("mul.f32 %f_xhat_raw, {xr}, %f_inv;"));
+            }
+            if spec.has_weight {
+                if spec.inverse_rounded {
+                    body.push(format!("mul.f32 %f_xhat, {xr}, %f_mult;"));
+                } else {
+                    body.push("mov.f32 %f_xhat, %f_xhat_raw;".into());
+                }
+                if spec.after_cast || spec.gate_form.is_rounded() {
+                    emit_round_to_io_f32(body, "%f_xhat", out_dtype);
+                }
+                body.push(format!("fma.rn.f32 {}, {dyr}, %f_xhat, {};", DW_VEC_REGS[i], DW_VEC_REGS[i]));
+            }
+            if spec.has_bias {
+                body.push(format!("add.f32 {}, {}, {dyr};", DB_VEC_REGS[i], DB_VEC_REGS[i]));
+            }
+            if is_ln {
+                body.push("sub.f32 %f_dx, %f_m, %f_sum0; mul.f32 %f_dx, %f_dx, %f_mult;".into());
+                body.push("mul.f32 %f_neg_m, %f_xhat_raw, %f_sum1; neg.f32 %f_neg_m, %f_neg_m;".into());
+                body.push("fma.rn.f32 %f_dx, %f_neg_m, %f_inv, %f_dx;".into());
+            } else if spec.inverse_rounded {
+                body.push("mul.f32 %f_dx, %f_m, %f_mult;".into());
+                emit_round_to_io_f32(body, "%f_dx", out_dtype);
+                body.push(format!("add.f32 %f_std, {xr}, {xr}; mul.f32 %f_std, %f_std, %f_corr;"));
+                emit_round_to_io_f32(body, "%f_std", out_dtype);
+                body.push("add.f32 %f_dx, %f_dx, %f_std;".into());
+            } else {
+                body.push(format!("mul.f32 %f_dx, %f_m, %f_mult; add.f32 %f_std, {xr}, {xr}; fma.rn.f32 %f_dx, %f_std, %f_corr, %f_dx;"));
+            }
+            if spec.gate_form.is_gate_first() {
+                emit_gate_act_f32(body, G_VEC_REGS[i], "%f_gact", Some("%f_gslope"), spec.gate_activation, spec.accurate);
+                body.push(format!("mul.f32 %f_dg, %f_dx, {}; mul.f32 {}, %f_dg, %f_gslope;", B_VEC_REGS[i], G_VEC_REGS[i]));
+                body.push("mul.f32 %f_dx, %f_dx, %f_gact;".into());
+            }
+            body.push(format!("mov.f32 {xr}, %f_dx;"));
+        }
+    };
 
     // Dedicated self-contained multi-warp warp-per-row persistent backward kernel:
     // `FormalKernelAbi` fixes `cols == fast_cols == 32 * elems`, so every warp independently walks
@@ -2357,103 +2454,6 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
         );
     }
     let use_shared_single_reg = can_single_reg;
-    let emit_reg_pass1 = |body: &mut Vec<String>, count: usize| {
-        for i in 0..count {
-            let xr = X_VEC_REGS[i];
-            let dyr = O_VEC_REGS[i];
-            if is_gated {
-                emit_gate_act_f32(body, G_VEC_REGS[i], "%f_gact", Some("%f_gslope"), spec.gate_activation, spec.accurate);
-                if spec.gate_form.is_gate_first() {
-                    body.push(format!("mov.f32 {}, {xr}; mul.f32 {xr}, {xr}, %f_gact;", B_VEC_REGS[i]));
-                }
-            }
-            if is_ln {
-                body.push(format!("sub.f32 {xr}, {xr}, %f_mean;"));
-            }
-            body.push(format!("mul.f32 %f_xhat_raw, {xr}, %f_inv;"));
-            if is_gated && !spec.gate_form.is_gate_first() {
-                if spec.inverse_rounded {
-                    body.push(format!("mul.f32 %f_xhat, {xr}, %f_mult;"));
-                } else {
-                    body.push("mov.f32 %f_xhat, %f_xhat_raw;".into());
-                }
-                if spec.after_cast || spec.gate_form.is_rounded() {
-                    emit_round_to_io_f32(body, "%f_xhat", out_dtype);
-                }
-                if spec.has_weight {
-                    body.push(format!("mul.f32 %f_m, %f_xhat, {};", W_VEC_REGS[i]));
-                } else {
-                    body.push("mov.f32 %f_m, %f_xhat;".into());
-                }
-                if spec.gate_form.is_rounded() {
-                    emit_round_to_io_f32(body, "%f_m", out_dtype);
-                }
-                body.push(format!("mul.f32 %f_dg, {dyr}, %f_m; mul.f32 {}, %f_dg, %f_gslope;", G_VEC_REGS[i]));
-                body.push(format!("mul.f32 {dyr}, {dyr}, %f_gact;"));
-            }
-            if spec.has_weight {
-                body.push(format!("mul.f32 %f_m, {dyr}, {};", W_VEC_REGS[i]));
-            } else {
-                body.push(format!("mov.f32 %f_m, {dyr};"));
-            }
-            if is_ln {
-                body.push("add.f32 %f_acc0, %f_acc0, %f_m; fma.rn.f32 %f_acc1, %f_m, %f_xhat_raw, %f_acc1;".into());
-            } else if spec.inverse_rounded {
-                body.push(format!("mul.f32 %f_corr, %f_m, {xr};"));
-                emit_round_to_io_f32(body, "%f_corr", out_dtype);
-                body.push("add.f32 %f_acc0, %f_acc0, %f_corr;".into());
-            } else {
-                body.push("fma.rn.f32 %f_acc0, %f_m, %f_xhat_raw, %f_acc0;".into());
-            }
-        }
-    };
-    let emit_reg_pass2 = |body: &mut Vec<String>, count: usize| {
-        for i in 0..count {
-            let xr = X_VEC_REGS[i];
-            let dyr = O_VEC_REGS[i];
-            if spec.has_weight {
-                body.push(format!("mul.f32 %f_m, {dyr}, {};", W_VEC_REGS[i]));
-            } else {
-                body.push(format!("mov.f32 %f_m, {dyr};"));
-            }
-            if is_ln || spec.has_weight {
-                body.push(format!("mul.f32 %f_xhat_raw, {xr}, %f_inv;"));
-            }
-            if spec.has_weight {
-                if spec.inverse_rounded {
-                    body.push(format!("mul.f32 %f_xhat, {xr}, %f_mult;"));
-                } else {
-                    body.push("mov.f32 %f_xhat, %f_xhat_raw;".into());
-                }
-                if spec.after_cast || spec.gate_form.is_rounded() {
-                    emit_round_to_io_f32(body, "%f_xhat", out_dtype);
-                }
-                body.push(format!("fma.rn.f32 {}, {dyr}, %f_xhat, {};", DW_VEC_REGS[i], DW_VEC_REGS[i]));
-            }
-            if spec.has_bias {
-                body.push(format!("add.f32 {}, {}, {dyr};", DB_VEC_REGS[i], DB_VEC_REGS[i]));
-            }
-            if is_ln {
-                body.push("sub.f32 %f_dx, %f_m, %f_sum0; mul.f32 %f_dx, %f_dx, %f_mult;".into());
-                body.push("mul.f32 %f_neg_m, %f_xhat_raw, %f_sum1; neg.f32 %f_neg_m, %f_neg_m;".into());
-                body.push("fma.rn.f32 %f_dx, %f_neg_m, %f_inv, %f_dx;".into());
-            } else if spec.inverse_rounded {
-                body.push("mul.f32 %f_dx, %f_m, %f_mult;".into());
-                emit_round_to_io_f32(body, "%f_dx", out_dtype);
-                body.push(format!("add.f32 %f_std, {xr}, {xr}; mul.f32 %f_std, %f_std, %f_corr;"));
-                emit_round_to_io_f32(body, "%f_std", out_dtype);
-                body.push("add.f32 %f_dx, %f_dx, %f_std;".into());
-            } else {
-                body.push(format!("mul.f32 %f_dx, %f_m, %f_mult; add.f32 %f_std, {xr}, {xr}; fma.rn.f32 %f_dx, %f_std, %f_corr, %f_dx;"));
-            }
-            if spec.gate_form.is_gate_first() {
-                emit_gate_act_f32(body, G_VEC_REGS[i], "%f_gact", Some("%f_gslope"), spec.gate_activation, spec.accurate);
-                body.push(format!("mul.f32 %f_dg, %f_dx, {}; mul.f32 {}, %f_dg, %f_gslope;", B_VEC_REGS[i], G_VEC_REGS[i]));
-                body.push("mul.f32 %f_dx, %f_dx, %f_gact;".into());
-            }
-            body.push(format!("mov.f32 {xr}, %f_dx;"));
-        }
-    };
 
     if can_single_reg {
         if let Some(elems) = fast_elems {
@@ -3385,7 +3385,7 @@ fn build_norm_bwd_abi_and_params(
         }
     };
     let col_dim = match wpr_exact_cols {
-        Some(cols) => DimConstraint::Exact(cols),
+        Some(cols) => DimConstraint::Fixed(u64::from(cols)),
         None => d_any,
     };
     let mut arg_specs = vec![
