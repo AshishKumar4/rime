@@ -59,7 +59,9 @@ use rime_ptx::codegen::recurrence::chunk_fwd::{
     emit_recurrence_chunk_fwd_h_ptx, emit_recurrence_chunk_fwd_o_ptx, emit_recurrence_chunk_fwd_wu_ptx,
     emit_recurrence_chunk_wu_bwd_ptx,
 };
-use rime_ptx::codegen::recurrence::walk::{ChannelWalkSpec, WalkKind, WalkSlots, emit_channel_walk_with_facts};
+use rime_ptx::codegen::recurrence::walk::{
+    ChannelWalk, ChannelWalkSpec, WalkKind, WalkSlots, emit_channel_walk_with_facts, plan_channel_walk_with_facts,
+};
 use rime_ptx::codegen::recurrence::conv1d::{
     ConvPiece, conv1d_scratch, derive_conv1d_layout, emit_depthwise_conv1d_bwd_sums_ptx_with_facts,
 };
@@ -3786,21 +3788,59 @@ fn codegen_emit_diagonal_scan_ptx<'py>(
     span_tokens: u32,
     sm_count: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let io = parse_io_dtype(io_dtype)?;
-    let spec = ChannelWalkSpec {
-        target_sm: parse_target_sm(target_sm)?,
-        kind: WalkKind::Diagonal,
-        io_dtype: io,
-        gate_dtype: gate_dtype.map_or(Ok(io), parse_io_dtype)?,
-        gate_group,
-        batch,
-        seq_len,
-        channels,
-        has_starts,
-        uses_pdl,
-        span_tokens,
-    };
-    channel_walk_to_py(py, spec, backward, sm_count, "diagonal scan")
+    let walk = WalkCall { target_sm, batch, seq_len, channels, io_dtype, gate_dtype, has_starts, uses_pdl, span_tokens };
+    channel_walk_to_py(py, walk.spec(WalkShape::Diagonal { gate_group })?, backward, sm_count, "diagonal scan")
+}
+
+/// A channel walk call's arguments as the walk's bindings take them (`codegen_emit_diagonal_scan_ptx`'s,
+/// `codegen_emit_selective_scan_ptx`'s, `codegen_plan_channel_walk`'s): its kind's own in `WalkShape`.
+struct WalkCall<'a> {
+    target_sm: &'a str,
+    batch: u32,
+    seq_len: u32,
+    channels: u32,
+    io_dtype: &'a str,
+    gate_dtype: Option<&'a str>,
+    has_starts: bool,
+    uses_pdl: bool,
+    span_tokens: u32,
+}
+
+/// A channel walk's kind as its bindings name it: the diagonal recurrence's decays a group of `gate_group` channels
+/// each, or Mamba's selective scan's `states` (`WalkKind::Selective`), forked where `slots_given` or `slots_held`
+/// is past zero (`WalkSlots`).
+enum WalkShape<'a> {
+    Diagonal { gate_group: u32 },
+    Selective { states: u32, rows_dtype: Option<&'a str>, biased: bool, slots_given: u32, slots_held: u32 },
+}
+
+impl WalkCall<'_> {
+    /// The walk's spec of `shape`, its dtypes parsed (`g`'s, B's and C's `x`'s where unnamed).
+    fn spec(&self, shape: WalkShape<'_>) -> PyResult<ChannelWalkSpec> {
+        let io = parse_io_dtype(self.io_dtype)?;
+        let (kind, gate_group) = match shape {
+            WalkShape::Diagonal { gate_group } => (WalkKind::Diagonal, gate_group),
+            WalkShape::Selective { states, rows_dtype, biased, slots_given, slots_held } => {
+                let slots = (slots_given > 0 || slots_held > 0)
+                    .then_some(WalkSlots { given: slots_given, held: slots_held });
+                let rows_dtype = rows_dtype.map_or(Ok(io), parse_io_dtype)?;
+                (WalkKind::Selective { states, biased, rows_dtype, slots }, 1)
+            }
+        };
+        Ok(ChannelWalkSpec {
+            target_sm: parse_target_sm(self.target_sm)?,
+            kind,
+            io_dtype: io,
+            gate_dtype: self.gate_dtype.map_or(Ok(io), parse_io_dtype)?,
+            gate_group,
+            batch: self.batch,
+            seq_len: self.seq_len,
+            channels: self.channels,
+            has_starts: self.has_starts,
+            uses_pdl: self.uses_pdl,
+            span_tokens: self.span_tokens,
+        })
+    }
 }
 
 /// A channel walk of `spec` on `target_sm`'s part of `sm_count` multiprocessors (zero: its catalog part's),
@@ -3815,11 +3855,22 @@ fn channel_walk_to_py<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let facts = rime_xla::device_facts(spec.target_sm, 0, sm_count).map_err(val_err)?;
     let walk = emit_channel_walk_with_facts(spec, facts, backward).map_err(|err| emit_err(what, err))?;
+    walk_to_py(py, &walk, |launch, kernel| launch.set_item("kernel", kernel_to_py(py, kernel)?))
+}
+
+/// A channel walk's launches as a dict: `launches`, each its stage, its composite bindings and what `kernel` adds
+/// of its kernel (an emitted walk's kernel, a planned one's nothing); `scratch`, its buffers' bytes; `layout`, its
+/// programs.
+fn walk_to_py<'py, K>(
+    py: Python<'py>,
+    walk: &ChannelWalk<K>,
+    kernel: impl Fn(&Bound<'py, PyDict>, &K) -> PyResult<()>,
+) -> PyResult<Bound<'py, PyDict>> {
     let launches = PyList::empty(py);
     for launch in &walk.launches {
         let d = PyDict::new(py);
         d.set_item("stage", format!("{:?}", launch.stage).to_lowercase())?;
-        d.set_item("kernel", kernel_to_py(py, &launch.kernel)?)?;
+        kernel(&d, &launch.kernel)?;
         d.set_item("operands", launch.operands.clone())?;
         d.set_item("results", launch.results.clone())?;
         d.set_item("scratch", launch.scratch.clone())?;
@@ -3894,22 +3945,89 @@ fn codegen_emit_selective_scan_ptx<'py>(
     slots_given: u32,
     slots_held: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let io = parse_io_dtype(io_dtype)?;
-    let slots = (slots_given > 0 || slots_held > 0).then_some(WalkSlots { given: slots_given, held: slots_held });
-    let spec = ChannelWalkSpec {
-        target_sm: parse_target_sm(target_sm)?,
-        kind: WalkKind::Selective { states, biased, rows_dtype: rows_dtype.map_or(Ok(io), parse_io_dtype)?, slots },
-        io_dtype: io,
-        gate_dtype: gate_dtype.map_or(Ok(io), parse_io_dtype)?,
-        gate_group: 1,
-        batch,
-        seq_len,
-        channels,
-        has_starts,
-        uses_pdl,
-        span_tokens,
+    let walk = WalkCall { target_sm, batch, seq_len, channels, io_dtype, gate_dtype, has_starts, uses_pdl, span_tokens };
+    let shape = WalkShape::Selective { states, rows_dtype, biased, slots_given, slots_held };
+    channel_walk_to_py(py, walk.spec(shape)?, backward, sm_count, "selective scan")
+}
+
+/// Plans a channel walk's launches without emitting them: its stages and composite bindings, its scratch and its
+/// layout as `codegen_emit_diagonal_scan_ptx` and `codegen_emit_selective_scan_ptx` return them, no kernel, the
+/// plan XLA's lowering makes of the composite (`codegen_plan_xla_composite`); a `ValueError` where it refuses the
+/// call. The diagonal recurrence's where `states` is zero (its decays a group of `gate_group` channels each),
+/// Mamba's selective scan's of `states` states a channel past it (forked where `slots_given` or `slots_held` is).
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    batch,
+    seq_len,
+    channels,
+    *,
+    states=0,
+    io_dtype="bf16",
+    gate_dtype=None,
+    rows_dtype=None,
+    gate_group=1,
+    biased=false,
+    has_starts=false,
+    backward=false,
+    uses_pdl=false,
+    span_tokens=0,
+    sm_count=0,
+    slots_given=0,
+    slots_held=0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_plan_channel_walk<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    batch: u32,
+    seq_len: u32,
+    channels: u32,
+    states: u32,
+    io_dtype: &str,
+    gate_dtype: Option<&str>,
+    rows_dtype: Option<&str>,
+    gate_group: u32,
+    biased: bool,
+    has_starts: bool,
+    backward: bool,
+    uses_pdl: bool,
+    span_tokens: u32,
+    sm_count: u32,
+    slots_given: u32,
+    slots_held: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let walk = WalkCall { target_sm, batch, seq_len, channels, io_dtype, gate_dtype, has_starts, uses_pdl, span_tokens };
+    let shape = if states == 0 {
+        WalkShape::Diagonal { gate_group }
+    } else {
+        WalkShape::Selective { states, rows_dtype, biased, slots_given, slots_held }
     };
-    channel_walk_to_py(py, spec, backward, sm_count, "selective scan")
+    let spec = walk.spec(shape)?;
+    let facts = rime_xla::device_facts(spec.target_sm, 0, sm_count).map_err(val_err)?;
+    // The planner's verdict, a refusal its reason, as the launch planners give theirs: no exception for a
+    // call it declines.
+    match plan_channel_walk_with_facts(spec, facts, backward) {
+        Ok(planned) => {
+            let d = walk_to_py(py, &planned, |_, _| Ok(()))?;
+            d.set_item("admitted", true)?;
+            d.set_item("reason", py.None())?;
+            Ok(d)
+        }
+        Err(reason) => {
+            let d = PyDict::new(py);
+            d.set_item("admitted", false)?;
+            d.set_item("reason", format!("channel walk plan rejected: {reason:?}"))?;
+            d.set_item("launches", PyList::empty(py))?;
+            d.set_item("scratch", PyList::empty(py))?;
+            let layout = PyDict::new(py);
+            for name in ["threads", "vec", "blocks", "tokens", "spans", "turn"] {
+                layout.set_item(name, 0u32)?;
+            }
+            d.set_item("layout", layout)?;
+            Ok(d)
+        }
+    }
 }
 
 /// Emits forked/checkpointed state-pool single-step recurrent decode (`RecurrentStepPool`) with
@@ -4872,6 +4990,7 @@ pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(codegen_emit_depthwise_conv1d_bwd_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_diagonal_scan_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_selective_scan_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_plan_channel_walk, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_reduction_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_row_launch, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_row_norm_ptx, m)?)?;
