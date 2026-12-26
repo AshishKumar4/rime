@@ -84,6 +84,8 @@ pub const COMPOSITE_PACKED_SLOT_BITS: &str = "rime.packed_slot_bits";
 pub const COMPOSITE_DIAGONAL_SCAN_BWD: &str = "rime.diagonal_scan_bwd";
 pub const COMPOSITE_SELECTIVE_SCAN: &str = "rime.selective_scan";
 pub const COMPOSITE_SELECTIVE_SCAN_BWD: &str = "rime.selective_scan_bwd";
+pub const COMPOSITE_WKV4: &str = "rime.wkv4";
+pub const COMPOSITE_WKV4_BWD: &str = "rime.wkv4_bwd";
 
 /// Dispatch family owning planning and compilation for a `stablehlo.composite`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1820,6 +1822,30 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         ],
     },
     // --- Stage 4 channel walks: whether a call packs documents is its operands' count ---
+    CompositeSchema {
+        name: COMPOSITE_WKV4,
+        family: CompositeFamily::ChannelWalk,
+        version: COMPOSITE_VERSION,
+        attrs: CHANNEL_WALK_ATTRS,
+        operands: &[
+            req_slot("key"), req_slot("value"), req_slot("decay"), req_slot("bonus"),
+            req_slot("state"), opt_slot("starts", "packed documents"),
+        ],
+        results: &[req_slot("y"), req_slot("final"), req_slot("entering")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_WKV4_BWD,
+        family: CompositeFamily::ChannelWalk,
+        version: COMPOSITE_VERSION,
+        attrs: CHANNEL_WALK_ATTRS,
+        operands: &[
+            req_slot("key"), req_slot("value"), req_slot("decay"), req_slot("bonus"),
+            req_slot("entering"), opt_slot("starts", "packed documents"), req_slot("dy"), req_slot("dfinal"),
+        ],
+        results: &[
+            req_slot("dkey"), req_slot("dvalue"), req_slot("ddecay"), req_slot("dbonus"), req_slot("dstate"),
+        ],
+    },
     CompositeSchema {
         name: COMPOSITE_DIAGONAL_SCAN,
         family: CompositeFamily::ChannelWalk,
