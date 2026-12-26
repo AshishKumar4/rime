@@ -13,11 +13,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use crate::Error;
 use crate::flat::{Copied, Counted, constant, constants, copy, counted, counted_on, rename};
 use crate::partition::Local;
-use crate::program::{Body, Node, Op, Program, Value};
+use crate::program::{Body, Node, Op, Program, Shape, Value};
 
 /// Has each loop of `local` that takes its products' operands from slices, at its count, of one of `viewable` (arguments
 /// that nothing writes) written out turn by turn.
 pub(crate) fn write_out(local: &mut Local, viewable: &HashSet<Value>) -> Result<(), Error> {
+    let viewable = &named(&local.program, viewable);
     let mut tried = BTreeSet::new();
     while let Some((at, nth)) = untried(&local.program, &tried) {
         let Op::While { body, .. } = local.program.bodies[at].nodes[nth].op else {
@@ -54,19 +55,46 @@ fn untried(program: &Program, tried: &BTreeSet<usize>) -> Option<(usize, usize)>
     None
 }
 
+/// The operand of `node` whose bytes its result is, as they are, where it only names them otherwise: a reshape, a bitcast,
+/// or a broadcast that only adds dimensions of one.
+fn renamed(node: &Node, values: &[Shape]) -> Option<Value> {
+    let count = |value: Value| values[value].dims.iter().product::<u64>();
+    match &node.op {
+        Op::Reshape | Op::Bitcast => Some(node.operands[0]),
+        Op::Broadcast { dims } if dims.is_sorted() && count(node.operands[0]) == count(node.results[0]) => Some(node.operands[0]),
+        _ => None,
+    }
+}
+
+/// `viewable` and what anywhere in `program` only names one of them otherwise ([`renamed`]), as the stack a scan takes
+/// is often its argument without the leading dimension of one that the argument has.
+fn named(program: &Program, viewable: &HashSet<Value>) -> HashSet<Value> {
+    let mut named = viewable.clone();
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for node in program.bodies.iter().flat_map(|body| &body.nodes) {
+            if renamed(node, &program.values).is_some_and(|of| named.contains(&of)) {
+                grew |= named.insert(node.results[0]);
+            }
+        }
+    }
+    named
+}
+
 /// Whether a product of `turn`, whose counter is its argument `counter`, takes an operand that is a slice, at a place
 /// that depends on the count, of one of `viewable`, where nothing of the turn exchanges what depends on the count alone.
-fn takes_layers(turn: &Body, counter: usize, viewable: &HashSet<Value>) -> bool {
+fn takes_layers(turn: &Body, counter: usize, (viewable, values): (&HashSet<Value>, &[Shape])) -> bool {
     let counted_on = counted_on(turn, counter);
     let gathers = |node: &Node| matches!(node.op, Op::Exchange(_)) && node.results.iter().all(|at| counted_on.contains(at));
     if turn.nodes.iter().any(gathers) {
         return false;
     }
     let made: HashMap<Value, &Node> = turn.nodes.iter().flat_map(|node| node.results.iter().map(move |at| (*at, node))).collect();
-    // What a value is the bytes of, through what only moves them.
+    // What a value is the bytes of, through what only names them otherwise.
     let source = |mut value: Value| {
-        while let Some(Node { op: Op::Reshape | Op::Bitcast, operands, .. }) = made.get(&value) {
-            value = operands[0];
+        while let Some(of) = made.get(&value).and_then(|node| renamed(node, values)) {
+            value = of;
         }
         value
     };
@@ -94,7 +122,7 @@ fn written(local: &mut Local, (at, nth): (usize, usize), viewable: &HashSet<Valu
         return false;
     };
     let turn = &program.bodies[body];
-    if !takes_layers(turn, slot, viewable) {
+    if !takes_layers(turn, slot, (viewable, &program.values)) {
         return false;
     }
     let (args, nodes, results) = (turn.args.clone(), turn.nodes.clone(), turn.results.clone());
