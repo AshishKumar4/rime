@@ -5378,7 +5378,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
     let v_parts = wg_grid.parts(value_cols, atom(v_swizzle, value_cols));
     let (s_regs, d_regs, dv_regs) = (s_parts[0].1 / 2, d_parts[0].1 / 2, v_parts[0].1 / 2);
     let makes_keys = spec.makes_key_grads();
-    let use_rs_dq = !col_split && !keys_walk && !spec.surface.delta && adds_dq;
+    let use_rs_dq = !col_split && !(kv_split && head_cols > 64) && !keys_walk && !spec.surface.delta && adds_dq;
     let rs_regs = if use_rs_dq { (wg_kv / spec.dtype.wgmma_k()).max(1) * 4 } else { 0 };
     let dq_cap = (4 * s_regs).max(16);
     let extra_dq_regs = if keys_walk { d_regs } else { 0 };

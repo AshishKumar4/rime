@@ -2403,8 +2403,9 @@ pub(super) fn emit_tf32_round_tile(body: &mut Vec<String>, (base, bytes): (&str,
 
 /// Emits `acc += A · B` of one `mma.sync` `k=8` step whose fp32 operands are split into 3 exact TF32 parts
 /// (`emit_tf32_split`: `x == xh + xm + xl`, zero bits dropped by Tensor Cores). Accumulates all 6 terms
-/// (`al·bh + ah·bl + am·bm + am·bh + ah·bm + ah·bh`, omitted terms `<= 2^-33`) from zero into `%f_split_lo0..3`
-/// before adding once into `acc`, avoiding running-sum swamping and matching IEEE FP32 `fma.rn` fidelity.
+/// (`al·bh + ah·bl + am·bm + am·bh + ah·bm + ah·bh`, omitted terms `<= 2^-33`) in-place onto `acc` so `ptxas`
+/// preserves the per-accumulator dependency chain (0 extra accumulator regs, 0 B spill across all `highest` tiles)
+/// while doing fewer FP32 roundings per dot product than scalar `fma.rn.f32` (`6` per 8 elements vs `8`).
 pub(super) fn emit_split_products(body: &mut Vec<String>, dtype: MmaDType, acc: [&str; 4]) {
     let (ah, am, al) = (
         "{%r_sah0, %r_sah1, %r_sah2, %r_sah3}",
@@ -2412,22 +2413,15 @@ pub(super) fn emit_split_products(body: &mut Vec<String>, dtype: MmaDType, acc: 
         "{%r_sal0, %r_sal1, %r_sal2, %r_sal3}",
     );
     let (bh, bm, bl) = ("{%r_sbh0, %r_sbh1}", "{%r_sbm0, %r_sbm1}", "{%r_sbl0, %r_sbl1}");
-    let lo = "{%f_split_lo0, %f_split_lo1, %f_split_lo2, %f_split_lo3}";
+    let d = format!("{{{}, {}, {}, {}}}", acc[0], acc[1], acc[2], acc[3]);
     body.extend([
-        "mov.f32 %f_split_lo0, 0f00000000;".into(),
-        "mov.f32 %f_split_lo1, 0f00000000;".into(),
-        "mov.f32 %f_split_lo2, 0f00000000;".into(),
-        "mov.f32 %f_split_lo3, 0f00000000;".into(),
-        dtype.mma_sync_instruction(lo, al, bh, lo, "%r_zero", "%r_zero"),
-        dtype.mma_sync_instruction(lo, ah, bl, lo, "%r_zero", "%r_zero"),
-        dtype.mma_sync_instruction(lo, am, bm, lo, "%r_zero", "%r_zero"),
-        dtype.mma_sync_instruction(lo, am, bh, lo, "%r_zero", "%r_zero"),
-        dtype.mma_sync_instruction(lo, ah, bm, lo, "%r_zero", "%r_zero"),
-        dtype.mma_sync_instruction(lo, ah, bh, lo, "%r_zero", "%r_zero"),
+        dtype.mma_sync_instruction(&d, al, bh, &d, "%r_zero", "%r_zero"),
+        dtype.mma_sync_instruction(&d, ah, bl, &d, "%r_zero", "%r_zero"),
+        dtype.mma_sync_instruction(&d, am, bm, &d, "%r_zero", "%r_zero"),
+        dtype.mma_sync_instruction(&d, am, bh, &d, "%r_zero", "%r_zero"),
+        dtype.mma_sync_instruction(&d, ah, bm, &d, "%r_zero", "%r_zero"),
+        dtype.mma_sync_instruction(&d, ah, bh, &d, "%r_zero", "%r_zero"),
     ]);
-    for (i, dst) in acc.iter().enumerate() {
-        body.push(format!("add.f32 {dst}, {dst}, %f_split_lo{i};"));
-    }
 }
 
 /// The registers of a TF32 call's rounding (`emit_tf32_nearest`, `emit_tf32_round_tile`) or split products
@@ -2453,10 +2447,7 @@ pub(super) fn tf32_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
                 "%r_sbh0", "%r_sbh1", "%r_sbm0", "%r_sbm1", "%r_sbl0", "%r_sbl1",
             ],
         ),
-        PtxRegDecl::named(
-            PtxType::F32,
-            &["%f_split", "%f_split_hi", "%f_split_lo0", "%f_split_lo1", "%f_split_lo2", "%f_split_lo3"],
-        ),
+        PtxRegDecl::named(PtxType::F32, &["%f_split", "%f_split_hi"]),
     ]
 }
 
