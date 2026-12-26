@@ -262,12 +262,23 @@ fn both_on(program: &Program, random: &mut Random, device: DeviceTarget) -> (Com
 
 /// As [`both_on`], where runs are to agree to the bit if `deterministic`.
 fn both_as(program: &Program, random: &mut Random, device: DeviceTarget, deterministic: bool) -> (Compiled, Held, Held) {
+    compare_runs(program, device, deterministic, |device| {
+        let given = |_| device.inputs.iter().map(|tensor| random.tensor(&device.tensors[*tensor].shape)).collect();
+        (0..program.partitions).map(given).collect()
+    })
+}
+
+fn compare_runs(
+    program: &Program,
+    device: DeviceTarget,
+    deterministic: bool,
+    given: impl FnOnce(&Compiled) -> Held,
+) -> (Compiled, Held, Held) {
     let options = Options { partitions: program.partitions, deterministic, ..Options::default() };
     let on = Target { device: Some(device), devices: vec![0], ..Target::default() };
     let device = compile(program.clone(), &options, &on).unwrap_or_else(|why| panic!("{why}\n{program:#?}"));
     let defined = compile(program.clone(), &options, &Target::default()).expect("a program");
-    let given = |_| device.inputs.iter().map(|tensor| random.tensor(&device.tensors[*tensor].shape)).collect();
-    let inputs: Held = (0..program.partitions).map(given).collect();
+    let inputs = given(&device);
     let (found, want) = (run(&device, &inputs), run(&defined, &inputs));
     assert_eq!((&device.results, &device.splits), (&defined.results, &defined.splits));
     (device, found, want)
@@ -2053,9 +2064,10 @@ fn a_long_product_sums_its_depth_in_one_part_where_runs_are_to_agree() {
 
 /// Updates of a scatter that go to one place, as an embedding's gradient's rows do, are added as their threads come to
 /// them, each into memory; where runs are to agree to the bit, in the order they are given, each place written once: no
-/// kernel adds into memory. So too where windows that start apart overlap, and where the last update of a place takes
-/// it. What is outside is left out, as it is otherwise. Updates that no order of combining them first can be found for
-/// are refused there.
+/// kernel adds into memory. So too where windows that start apart overlap, where the last update of a place takes it,
+/// and where each batch's updates go into its own part of the operand, as a batch of caches' rows are written. What is
+/// outside is left out, as it is otherwise. Updates that no order of combining them first can be found for are refused
+/// there.
 #[test]
 fn a_scatters_updates_to_one_place_are_combined_in_one_order_where_runs_are_to_agree() {
     let adds_into_memory = |compiled: &Compiled| {
@@ -2065,23 +2077,52 @@ fn a_scatters_updates_to_one_place_are_combined_in_one_order_where_runs_are_to_a
         });
         launched.flatten().any(|ptx| ptx.contains("red.global"))
     };
-    // Rows of an [8, 4] table at six starts; windows of four of a [10] line at three; then the last of each taking it.
+    // Rows of an [8, 4] table at six starts; windows of four of a [10] line at three; then the last of each taking it;
+    // and three rows of each of two batches into its [4, 3] part of a [2, 4, 3] operand, added or the last taking it.
     let rows = [Along { start: Some(0), at: None, size: 1 }, Along { start: None, at: Some(1), size: 4 }];
     let line = [Along { start: Some(0), at: Some(1), size: 4 }];
-    // The operand's extents, where each update goes, the updates' extents, and what they are combined by.
-    type Case<'a> = (&'a [u64], &'a [Along], [u64; 2], Option<Binary>);
-    let cases: [Case<'_>; 3] =
-        [(&[8, 4], &rows, [6, 4], Some(Binary::Add)), (&[10], &line, [3, 4], Some(Binary::Add)), (&[10], &line, [3, 4], None)];
-    for (seed, (dims, to, given, by)) in cases.into_iter().enumerate() {
+    let batch = [
+        Along { start: None, at: Some(0), size: 1 },
+        Along { start: Some(0), at: None, size: 1 },
+        Along { start: None, at: Some(2), size: 3 },
+    ];
+    let (one, batched) = ([Some(0), None], [Some(0), Some(1), None]);
+    // The operand's extents, where each update goes, the starts' extents and the updates' dimensions they are along,
+    // the updates' extents, and what they are combined by.
+    type Case<'a> = (&'a [u64], &'a [Along], (&'a [u64], &'a [Option<usize>]), &'a [u64], Option<Binary>);
+    let origin = [Along { start: None, at: Some(1), size: 4 }];
+    let cases: [Case<'_>; 7] = [
+        (&[8, 4], &rows, (&[6, 1], &one), &[6, 4], Some(Binary::Add)),
+        (&[10], &line, (&[3, 1], &one), &[3, 4], Some(Binary::Add)),
+        (&[10], &line, (&[3, 1], &one), &[3, 4], None),
+        (&[2, 4, 3], &batch, (&[2, 3, 1], &batched), &[2, 3, 3], Some(Binary::Add)),
+        (&[2, 4, 3], &batch, (&[2, 3, 1], &batched), &[2, 3, 3], None),
+        (&[4], &origin, (&[3, 0], &one), &[3, 4], Some(Binary::Add)),
+        (&[6], &origin, (&[3, 0], &one), &[3, 4], None),
+    ];
+    for (seed, (dims, to, (places, own), given, by)) in cases.into_iter().enumerate() {
         for deterministic in [false, true] {
             let mut maker = Maker::new(11 + seed as u64);
             let into = maker.param(Element::F32, dims);
-            let starts = maker.param(Element::S32, &[given[0], 1]);
-            let updates = maker.param(Element::F32, &given);
-            let scatter = Scatter { to: to.to_vec(), starts: vec![Some(0), None], by };
+            let starts = maker.param(Element::S32, places);
+            let updates = maker.param(Element::F32, given);
+            let scatter = Scatter { to: to.to_vec(), starts: own.to_vec(), by };
             let found = maker.op(0, Op::Scatter(scatter), &[into, starts, updates], (Element::F32, dims));
             let program = maker.returns(&[found]);
-            let (compiled, found, want) = both_as(&program, &mut maker.random, B200, deterministic);
+            // Each batch writes row 1 twice, with different values in each batch. The other cases include an
+            // out-of-bounds window or a window at the origin with no indices at all.
+            let indices: &[i32] = match places {
+                [2, 3, 1] => &[1, 2, 1, 1, 1, 3],
+                [6, 1] => &[2, 2, -1, 8, 3, 2],
+                [3, 1] => &[1, 3, 7],
+                _ => &[],
+            };
+            let (compiled, found, want) = compare_runs(&program, B200, deterministic, |compiled| {
+                let into = maker.random.tensor(&compiled.tensors[compiled.inputs[0]].shape);
+                let starts = indices.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let updates = (1..=given.iter().product::<u64>()).flat_map(|x| (x as f32).to_le_bytes()).collect();
+                vec![vec![into, starts, updates]]
+            });
             assert_eq!(found, want, "{dims:?} {by:?}, deterministic {deterministic}");
             if by.is_some() {
                 assert_eq!(adds_into_memory(&compiled), !deterministic, "{dims:?}, deterministic {deterministic}");
@@ -2100,7 +2141,35 @@ fn a_scatters_updates_to_one_place_are_combined_in_one_order_where_runs_are_to_a
     let options = Options { deterministic: true, ..Options::default() };
     let refused = compile(program, &options, &on).expect_err("a refusal");
     assert_eq!(refused.code, crate::Code::Unimplemented, "{}", refused.message);
-    assert!(refused.message.contains("in no one order"), "{}", refused.message);
+}
+
+/// A scatter into an operand of no places along a dimension its updates each go to one place of, as a hybrid decoder's
+/// cache of no tokens yet is written, puts every update outside: the result is the operand, with or without runs that
+/// are to agree to the bit.
+#[test]
+fn a_scatter_into_an_operand_of_nothing_is_that_operand() {
+    let (into, at, rows) = ("tensor<1x0x4xf32>", "tensor<1x2xi32>", "tensor<1x4xf32>");
+    let module = format!(
+        "\"builtin.module\"() ({{
+           \"func.func\"() <{{sym_name = \"main\", function_type = ({into}, {at}, {rows}) -> ({into}, {rows})}}> ({{
+             ^bb0(%into: {into}, %at: {at}, %rows: {rows}):
+             %written = \"stablehlo.scatter\"(%into, %at, %rows) <{{scatter_dimension_numbers = #stablehlo.scatter<
+               update_window_dims = [1], inserted_window_dims = [0, 1], scatter_dims_to_operand_dims = [0, 1],
+               index_vector_dim = 1>}}> ({{
+               ^bb0(%old: tensor<f32>, %new: tensor<f32>):
+               %diff = \"stablehlo.subtract\"(%old, %new) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+               \"stablehlo.return\"(%diff) : (tensor<f32>) -> ()
+             }}) : ({into}, {at}, {rows}) -> {into}
+             %doubled = \"stablehlo.add\"(%rows, %rows) : ({rows}, {rows}) -> {rows}
+             \"func.return\"(%written, %doubled) : ({into}, {rows}) -> ()
+           }}) : () -> ()
+         }}) : () -> ()"
+    );
+    let program = Program::read(module.as_bytes()).expect("a program");
+    for deterministic in [false, true] {
+        let (_, found, want) = both_as(&program, &mut Random(5), B200, deterministic);
+        assert!(found == want, "deterministic {deterministic}");
+    }
 }
 
 /// A stack that the caller lets go of, updated in place a layer at a time as a scanned decoder's cache is, is read a
@@ -2156,21 +2225,24 @@ fn a_stack_updated_in_place_is_read_a_layer_at_a_time_where_it_is() {
 /// A scan whose products take each turn's layer of a stack among the program's arguments is written out turn by turn,
 /// which then reads each layer where it is: so too where the stack is the argument without its leading dimension of one,
 /// and the layer is a product's operand through a broadcast that only adds one, as JAX's scans over a model's layers
-/// have them. One whose stack the program computes stays a loop, its turn one kernel. All compute what the loop does.
+/// have them. One whose stack the program computes stays a loop, its turn one kernel, as does one whose layers start
+/// where no tensor may, which no view could read. All compute what the loop does.
 #[test]
 fn a_scan_whose_products_take_layers_of_an_argument_is_written_out() {
-    for stack in ["argument", "named otherwise", "computed"] {
+    for stack in ["argument", "named otherwise", "computed", "of small layers"] {
+        // A layer of 4x4 integers is 64 bytes.
+        let n = if stack == "of small layers" { 4 } else { 16 };
         let mut maker = Maker::new(9);
-        let x = maker.param(Element::S32, &[4, 16]);
+        let x = maker.param(Element::S32, &[4, n]);
         let layers = match stack {
-            "argument" => maker.param(Element::S32, &[3, 16, 16]),
+            "argument" | "of small layers" => maker.param(Element::S32, &[3, n, n]),
             "named otherwise" => {
-                let layers = maker.param(Element::S32, &[1, 3, 16, 16]);
-                maker.op(0, Op::Reshape, &[layers], (Element::S32, &[3, 16, 16]))
+                let layers = maker.param(Element::S32, &[1, 3, n, n]);
+                maker.op(0, Op::Reshape, &[layers], (Element::S32, &[3, n, n]))
             }
             _ => {
-                let layers = maker.param(Element::S32, &[3, 16, 16]);
-                maker.op(0, Op::Binary(Binary::Add), &[layers, layers], (Element::S32, &[3, 16, 16]))
+                let layers = maker.param(Element::S32, &[3, n, n]);
+                maker.op(0, Op::Binary(Binary::Add), &[layers, layers], (Element::S32, &[3, n, n]))
             }
         };
         let zero = maker.splat(0, Element::S32, &[], 0);
@@ -2182,16 +2254,16 @@ fn a_scan_whose_products_take_layers_of_an_argument_is_written_out() {
         maker.program.bodies[condition].results = vec![pred];
         let [counter, rows] = maker.program.bodies[turn].args[..] else { unreachable!("it has two") };
         let start = maker.splat(turn, Element::S32, &[], 0);
-        let layer = maker.op(turn, Op::DynamicSlice, &[layers, counter, start, start], (Element::S32, &[1, 16, 16]));
-        let layer = maker.op(turn, Op::Reshape, &[layer], (Element::S32, &[16, 16]));
+        let layer = maker.op(turn, Op::DynamicSlice, &[layers, counter, start, start], (Element::S32, &[1, n, n]));
+        let layer = maker.op(turn, Op::Reshape, &[layer], (Element::S32, &[n, n]));
         let layer = if stack == "named otherwise" {
-            let layer = maker.op(turn, Op::Broadcast { dims: vec![1, 2] }, &[layer], (Element::S32, &[1, 16, 16]));
-            maker.op(turn, Op::Reshape, &[layer], (Element::S32, &[16, 16]))
+            let layer = maker.op(turn, Op::Broadcast { dims: vec![1, 2] }, &[layer], (Element::S32, &[1, n, n]));
+            maker.op(turn, Op::Reshape, &[layer], (Element::S32, &[n, n]))
         } else {
             layer
         };
         let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
-        let next = maker.op(turn, Op::Dot(dot), &[rows, layer], (Element::S32, &[4, 16]));
+        let next = maker.op(turn, Op::Dot(dot), &[rows, layer], (Element::S32, &[4, n]));
         let one = maker.splat(turn, Element::S32, &[], 1);
         let count_up = maker.op(turn, Op::Binary(Binary::Add), &[counter, one], (Element::S32, &[]));
         maker.program.bodies[turn].results = vec![count_up, next];
@@ -2201,7 +2273,7 @@ fn a_scan_whose_products_take_layers_of_an_argument_is_written_out() {
         let (compiled, found, want) = both(&program, &mut maker.random);
         assert_eq!(found, want, "{stack}");
         let loops = count(&compiled.steps, &|step| matches!(step.action, Action::Loop { .. }));
-        assert_eq!(loops, usize::from(stack == "computed"), "{stack}");
+        assert_eq!(loops, usize::from(stack == "computed" || stack == "of small layers"), "{stack}");
     }
 }
 

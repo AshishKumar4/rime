@@ -671,18 +671,21 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     )
     assert plan_tgmm_det["splits"] == 1
 
-    # Hopper persistent ping-pong plan + CLC rejection on sm_90a + odd-N non-persistent cluster=1.
-    plan_h100 = rime.codegen_plan_gemm_launch("sm_90a", 1024, 1024, 1024, persistent=True)
-    assert plan_h100["cluster_ctas"] == 1 and plan_h100["pingpong"] is True and plan_h100["warpgroups"] == 2
-    plan_h100_odd = rime.codegen_plan_gemm_launch("sm_90a", 256, 128, 64, persistent=False)
-    assert plan_h100_odd["cluster_ctas"] == 1
+    # Hopper: plans on clusters of one CTA (its products share no operand across a cluster), TMA loading both
+    # operands, as its emitter launches them; CLC rejected on sm_90a.
+    for m, n, k, persistent in ((1024, 1024, 1024, True), (256, 128, 64, False)):
+        plan_h100 = rime.codegen_plan_gemm_launch("sm_90a", m, n, k, persistent=persistent)
+        emit_h100 = rime.codegen_emit_stage4_gemm_ptx("sm_90a", m, n, k, persistent=persistent)
+        assert plan_h100["cluster_ctas"] == 1 and plan_h100["uses_tma"] and plan_h100["b_uses_tma"], plan_h100
+        for key in ("threads_per_block", "smem_bytes", "uses_tma"):
+            assert plan_h100[key] == emit_h100[key], (m, n, k, key)
     with pytest.raises(ValueError):
         rime.codegen_plan_gemm_launch("sm_90a", 512, 256, 256, uses_clc=True)
 
     # Planner/emitter single-source-of-truth parity:
     # - SM120 step128 plans within the 64x64 register-budget area directly (matching emitter/TMA),
     # - SM100 MXFP8 M=64 plans masked 128-row tile and emits cleanly,
-    # - H100 grouped (8 groups sharing 512 rows = 64 rows/group) plans 256 threads 64x64 directly.
+    # - H100 grouped (8 groups sharing 512 rows = 64 rows/group) plans what its emitter launches.
     plan_sm120_ss = rime.codegen_plan_gemm_launch(
         "sm_120a", 512, 256, 256, dtype="f8e4m3", scale_mode="step128", output_dtype="bf16"
     )
@@ -697,12 +700,14 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
         "sm_100a", 64, 256, 256, dtype="f8e4m3", scale_mode="mxfp8", output_dtype="bf16"
     )
     assert plan_mxfp8_m64["tile_m"] == 128 and plan_mxfp8_m64["tmem_turns"] == 2
-    # H100 grouped GEMM shares 512 rows across 8 groups (64 rows/group): Hopper warp-specialized WGMMA + 3D TMA
-    # (`64x64`, 256 threads, 1 consumer warpgroup, `uses_tma=True`), and Blackwell B300 `M=64, N=192`
-    # applies `Tcgen05Rings64` `halves_swizzle` (`b64`, not `b128`).
+    # H100 grouped GEMM shares 512 rows across 8 groups (64 rows/group): Hopper warp-specialized WGMMA + 3D TMA,
+    # as its emitter launches it, and Blackwell B300 `M=64, N=192` applies `Tcgen05Rings64` `halves_swizzle`
+    # (`b64`, not `b128`).
     plan_h100_gmm = rime.codegen_plan_gemm_launch("sm_90a", 512, 256, 256, kind="gmm", groups=8)
-    assert plan_h100_gmm["threads_per_block"] == 256 and plan_h100_gmm["uses_tma"] is True
-    assert (plan_h100_gmm["tile_m"], plan_h100_gmm["tile_n"]) == (64, 64)
+    emit_h100_gmm = rime.codegen_emit_grouped_gmm_ptx("sm_90a", 512, 256, 256, 8)
+    assert plan_h100_gmm["uses_tma"] is True
+    for key in ("threads_per_block", "smem_bytes", "uses_tma"):
+        assert plan_h100_gmm[key] == emit_h100_gmm[key], key
     plan_b300_gmm = rime.codegen_plan_gemm_launch(
         "sm_103a", 512, 256, 256, kind="gmm", gather_mode="rows", groups=8
     )

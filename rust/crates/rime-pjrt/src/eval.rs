@@ -484,8 +484,9 @@ fn moves(op: &Op, of: &[&Shape], ins: &[&[u8]], to: &Shape, out: &mut [u8]) -> R
                     let start = along.start.map_or(0, |nth| {
                         Number::read(element, &ins[1][first + nth * next..][..element.bytes()]).integer(element)
                     });
-                    // Where the whole slice is inside.
-                    let start = u64::try_from(start).ok().filter(|start| *start <= size - along.size)?;
+                    // Where the whole slice is inside: nowhere, along a dimension of fewer places than it has.
+                    let last = size.checked_sub(along.size)?;
+                    let start = u64::try_from(start).ok().filter(|start| *start <= last)?;
                     Some(start + own(along.at))
                 });
                 let Some(target) = target.collect::<Option<Vec<u64>>>() else {
