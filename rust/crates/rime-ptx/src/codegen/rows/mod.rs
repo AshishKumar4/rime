@@ -6135,30 +6135,32 @@ mod tests {
         };
         let ops_g = RowNormOperands { weight_dtype: Some(ReductionIoDType::F32), ..Default::default() };
         let kb_wpr4 = emit_row_norm_bwd_ptx_with_operands(spec_g, ops_g, sm90).unwrap();
-        assert!(kb_wpr4.module.kernels[0].name.contains("_wpr4"), "got {}", kb_wpr4.module.kernels[0].name);
-        let kb_wpr1 = emit_row_norm_bwd_ptx_with_operands(
-            RowNormSpec { threads_per_block: 32, ..spec_g },
-            ops_g,
-            sm90,
-        )
-        .unwrap();
 
-        let x_bf: Vec<f32> = (0..r_g * c_g).map(|i| ((i as f32) * 0.13).sin() * 1.3).collect();
-        let dy_bf: Vec<f32> = (0..r_g * c_g).map(|i| ((i as f32) * 0.19 + 0.4).cos() * 0.9).collect();
-        let g_bf: Vec<f32> = (0..r_g * c_g).map(|i| ((i as f32) * 0.07 - 0.3).sin() * 2.0).collect();
-        let w_f32: Vec<f32> = (0..c_g).map(|j| 0.75 + 0.5 * ((j as f32) * 0.11).cos()).collect();
-        let msq_g: Vec<f32> = (0..r_g)
-            .map(|r| {
-                let s: f64 = x_bf[r * c_g..(r + 1) * c_g].iter().map(|&v| (v as f64) * (v as f64)).sum();
-                (s / (c_g as f64) + eps) as f32
-            })
-            .collect();
-        let run_g = |k: &crate::codegen::ir::GeneratedKernel| {
-            run_ptx_grid(
-                &k.ptx_text,
+        // Exercise matched width (C=128 fast register path), narrow dynamic width (C=96 per-warp
+        // SMEM path), and wide dynamic width (C=192 warp-0 GMEM path) on the SAME hint=128 kernel,
+        // validating all three against an independent f64 oracle on BF16-rounded inputs.
+        for c_run in [c_g, 96usize, 192usize] {
+            let x_raw: Vec<f32> = (0..r_g * c_run).map(|i| ((i as f32) * 0.13).sin() * 1.3).collect();
+            let dy_raw: Vec<f32> = (0..r_g * c_run).map(|i| ((i as f32) * 0.19 + 0.4).cos() * 0.9).collect();
+            let g_raw: Vec<f32> = (0..r_g * c_run).map(|i| ((i as f32) * 0.07 - 0.3).sin() * 2.0).collect();
+            let x_b = bf16_bytes(&x_raw);
+            let dy_b = bf16_bytes(&dy_raw);
+            let g_b = bf16_bytes(&g_raw);
+            let x_q = read_bf16s(&x_b);
+            let dy_q = read_bf16s(&dy_b);
+            let g_q = read_bf16s(&g_b);
+            let w_f32: Vec<f32> = (0..c_run).map(|j| 0.75 + 0.5 * ((j as f32) * 0.11).cos()).collect();
+            let msq_g: Vec<f32> = (0..r_g)
+                .map(|r| {
+                    let s: f64 = x_q[r * c_run..(r + 1) * c_run].iter().map(|&v| (v as f64) * (v as f64)).sum();
+                    (s / (c_run as f64) + eps) as f32
+                })
+                .collect();
+            let res4 = run_ptx_grid(
+                &kb_wpr4.ptx_text,
                 [ctas_g, 1],
-                k.threads_per_block,
-                k.smem_bytes,
+                kb_wpr4.threads_per_block,
+                kb_wpr4.smem_bytes,
                 &[
                     ("p_x", ParamVal::Buf(0)),
                     ("p_dy", ParamVal::Buf(1)),
@@ -6169,35 +6171,76 @@ mod tests {
                     ("p_dgate", ParamVal::Buf(6)),
                     ("p_dw", ParamVal::Buf(7)),
                     ("p_rows", ParamVal::U32(r_g as u32)),
-                    ("p_cols", ParamVal::U32(c_g as u32)),
+                    ("p_cols", ParamVal::U32(c_run as u32)),
                 ],
                 vec![
-                    bf16_bytes(&x_bf),
-                    bf16_bytes(&dy_bf),
+                    x_b,
+                    dy_b,
                     f32_bytes(&msq_g),
                     f32_bytes(&w_f32),
-                    bf16_bytes(&g_bf),
-                    vec![0xFFu8; r_g * c_g * 2],
-                    vec![0xFFu8; r_g * c_g * 2],
-                    vec![0xFFu8; (ctas_g as usize) * c_g * 4],
+                    g_b,
+                    vec![0xFFu8; r_g * c_run * 2],
+                    vec![0xFFu8; r_g * c_run * 2],
+                    vec![0xFFu8; (ctas_g as usize) * c_run * 4],
                 ],
-            )
-        };
-        let res4 = run_g(&kb_wpr4);
-        let res1 = run_g(&kb_wpr1);
-        assert_eq!(res4.buffers[5], res1.buffers[5], "wpr4 dx must match wpr1 bit-for-bit");
-        assert_eq!(res4.buffers[6], res1.buffers[6], "wpr4 dgate must match wpr1 bit-for-bit");
-        let dw4_parts = read_f32s(&res4.buffers[7]);
-        let dw1_parts = read_f32s(&res1.buffers[7]);
-        for j in 0..c_g {
-            let s4 = dw4_parts[j] + dw4_parts[c_g + j];
-            let s1 = dw1_parts[j] + dw1_parts[c_g + j];
-            assert!((s4 - s1).abs() < 1e-4, "dw[{j}]: wpr4={s4} vs wpr1={s1}");
+            );
+            let got_dx = read_bf16s(&res4.buffers[5]);
+            let got_dg = read_bf16s(&res4.buffers[6]);
+            let dw_parts = read_f32s(&res4.buffers[7]);
+            let mut exp_dw = vec![0.0f64; c_run];
+            for r in 0..r_g {
+                let msq = msq_g[r] as f64;
+                let inv = 1.0 / msq.sqrt();
+                let mut sum0 = 0.0f64;
+                let mut m_row = vec![0.0f64; c_run];
+                for j in 0..c_run {
+                    let x = x_q[r * c_run + j] as f64;
+                    let dy = dy_q[r * c_run + j] as f64;
+                    let g = g_q[r * c_run + j] as f64;
+                    let w = w_f32[j] as f64;
+                    let sig = 1.0 / (1.0 + (-g).exp());
+                    let gact = g * sig;
+                    let gslope = sig * (1.0 + g * (1.0 - sig));
+                    let xhat = x * inv;
+                    let exp_dg = dy * (xhat * w) * gslope;
+                    let tol_dg = 2e-2 * exp_dg.abs().max(1.0);
+                    assert!(
+                        ((got_dg[r * c_run + j] as f64) - exp_dg).abs() < tol_dg,
+                        "c={c_run} dgate[{r},{j}]: got {} exp {exp_dg}",
+                        got_dg[r * c_run + j]
+                    );
+                    let dy_eff = dy * gact;
+                    exp_dw[j] += dy_eff * xhat;
+                    let m = dy_eff * w;
+                    m_row[j] = m;
+                    sum0 += m * xhat;
+                }
+                let corr = -sum0 / (msq * (c_run as f64));
+                for j in 0..c_run {
+                    let x = x_q[r * c_run + j] as f64;
+                    let exp_dx = m_row[j] * inv + x * corr;
+                    let tol_dx = 2e-2 * exp_dx.abs().max(1.0);
+                    assert!(
+                        ((got_dx[r * c_run + j] as f64) - exp_dx).abs() < tol_dx,
+                        "c={c_run} dx[{r},{j}]: got {} exp {exp_dx}",
+                        got_dx[r * c_run + j]
+                    );
+                }
+            }
+            for j in 0..c_run {
+                let got_sum = (dw_parts[j] as f64) + (dw_parts[c_run + j] as f64);
+                let tol_dw = 1e-2 * exp_dw[j].abs().max(1.0);
+                assert!(
+                    (got_sum - exp_dw[j]).abs() < tol_dw,
+                    "c={c_run} dw[{j}]: got {got_sum} exp {}",
+                    exp_dw[j]
+                );
+            }
         }
 
-        // 2. LayerNorm (F32, has_weight + has_bias, weight_period=2, C=64, R=15, ctas=2, _wpr4)
-        //    on B300: verifies sequential SMEM flush of both dw & db AND residue-preserving stride
-        //    (`cta 0` accumulates even rows, `cta 1` accumulates odd rows).
+        // 2. LayerNorm (F32, has_weight + has_bias, weight_period=2, C=64, R=15, ctas=2)
+        //    on B300: verifies single-barrier SMEM flush of both dw & db AND residue-preserving
+        //    stride (`cta 0` accumulates even rows, `cta 1` accumulates odd rows).
         let r_l = 15usize;
         let c_l = 64usize;
         let ctas_l = 2u32;
@@ -6224,7 +6267,6 @@ mod tests {
             row_width_hint: c_l as u32,
         };
         let kl = emit_row_norm_bwd_ptx_with_facts(spec_l, sm103).unwrap();
-        assert!(kl.module.kernels[0].name.contains("_wpr4"), "got {}", kl.module.kernels[0].name);
         let xl: Vec<f32> = (0..r_l * c_l).map(|i| ((i as f32) * 0.17).sin() * 1.4).collect();
         let dyl: Vec<f32> = (0..r_l * c_l).map(|i| ((i as f32) * 0.23 - 0.2).cos()).collect();
         let wl: Vec<f32> = (0..2 * c_l).map(|i| 0.6 + 0.4 * ((i as f32) * 0.09).sin()).collect();
