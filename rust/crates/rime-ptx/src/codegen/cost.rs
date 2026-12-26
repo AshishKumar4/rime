@@ -3520,13 +3520,13 @@ mod tests {
         let p_one = derive_attention_plan(AttentionPlanRequest { makes: one_pass_dq_only, ..base_dq }, sm90).unwrap();
         assert_eq!(p_stat.threads_per_block, 256);
         assert_eq!(p_one.threads_per_block, 384);
-        // On Blackwell 128x128 D=256, BackwardDq requires walk_columns = 256 + 2*128 = 512 TMEM cols (not 256).
+        // On Blackwell 64x64 D=256, BackwardDq requires walk_columns = 256 + 2*64 = 384 -> 512 TMEM cols (not 128).
         let bw_dq = derive_attention_plan(
             AttentionPlanRequest {
                 head_dim: 256,
                 value_dim: 256,
-                requested_block_q: 128,
-                requested_block_kv: 128,
+                requested_block_q: 64,
+                requested_block_kv: 64,
                 requested_stages: 1,
                 ..base_dq
             },
