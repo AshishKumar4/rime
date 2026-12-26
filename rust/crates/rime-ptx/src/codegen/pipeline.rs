@@ -388,24 +388,26 @@ impl Pipelines {
     fn idle_buffer(&self) -> Option<String> {
         let (at, bytes) = self.idle_span();
         let mut stage_bytes = self.stage_bytes as usize;
-        for ring in &self.rings {
-            let starts: Vec<u32> = ring.stage_starts.iter().copied().collect();
-            if starts.len() >= 2 {
-                let stride_words = starts
-                    .windows(2)
-                    .map(|w| ((w[1] - w[0]) as usize) / 4)
-                    .min()
-                    .unwrap_or(0);
-                // Count only words written in EVERY stage of the ring, excluding one-off
-                // shared-memory workspace that happens to sit in a gap between stage starts.
-                let common_words = (0..stride_words)
-                    .filter(|&off| {
-                        starts.iter().all(|&s| {
-                            self.used_words.get((s as usize) / 4 + off).copied().unwrap_or(false)
+        if stage_bytes > 0 {
+            for ring in &self.rings {
+                let starts: Vec<u32> = ring.stage_starts.iter().copied().collect();
+                if starts.len() >= 2 {
+                    let stride_words = starts
+                        .windows(2)
+                        .map(|w| ((w[1] - w[0]) as usize) / 4)
+                        .min()
+                        .unwrap_or(0);
+                    // Count only words written in EVERY stage of the ring, excluding one-off
+                    // shared-memory workspace that happens to sit in a gap between stage starts.
+                    let common_words = (0..stride_words)
+                        .filter(|&off| {
+                            starts.iter().all(|&s| {
+                                self.used_words.get((s as usize) / 4 + off).copied().unwrap_or(false)
+                            })
                         })
-                    })
-                    .count();
-                stage_bytes = stage_bytes.max(4 * common_words);
+                        .count();
+                    stage_bytes = stage_bytes.max(4 * common_words);
+                }
             }
         }
         if stage_bytes > 0 && bytes >= stage_bytes {
@@ -950,6 +952,19 @@ mod tests {
             gap_defects.iter().any(|d| d.rule == OverlapRule::LiveBuffers && d.what.contains("96..128")),
             "one-off workspace in gap must not inflate stage footprint to hide 96..128: {gap_defects:?}"
         );
+
+        // 4. Scalar-shared kernels with no TMA/cp.async ring (`stage_bytes == 0`, e.g. recurrence fills)
+        //    must not invent a stage size from `stage_starts` and flag unused workspace.
+        let mut no_ring = Pipelines::new(128);
+        mark_range(&mut no_ring, 0, 64);
+        no_ring.merge(Ring {
+            closed_by: BTreeSet::from([40]),
+            stages: 2,
+            stage_starts: BTreeSet::from([0, 32]),
+            live: 2,
+            trips: BTreeMap::new(),
+        });
+        assert!(no_ring.defects(128, 128, |pc| pc.to_string()).is_empty());
     }
 
     /// `count` stores of `bytes` each by as many statements, side by side from `start`.

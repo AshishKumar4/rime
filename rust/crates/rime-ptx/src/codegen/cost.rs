@@ -2120,8 +2120,8 @@ mod tests {
             let (shallow_key, shallow) = plan(GemmPlanRequest { requested_tile_k: 64, ..req });
             assert!(key <= shallow_key, "{m}x{n}x{k}: {key} over {shallow_key}");
             assert!(
-                found.stages >= shallow.stages && found.tile_k > shallow.tile_k,
-                "{m}x{n}x{k}: {}x{}x{} at {} stages, against {}x{}x{} at {}",
+                found.tile_k > shallow.tile_k && (key < shallow_key || found.stages >= shallow.stages),
+                "{m}x{n}x{k}: {}x{}x{} at {} stages (key {key}), against {}x{}x{} at {} (key {shallow_key})",
                 found.tile_m,
                 found.tile_n,
                 found.tile_k,

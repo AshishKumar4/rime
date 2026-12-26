@@ -696,6 +696,7 @@ pub(crate) fn emit_coalesced_row_stores(
         match out_dtype {
             GemmOutputDType::F32 if n.is_multiple_of(4) => 16,
             GemmOutputDType::Bf16 | GemmOutputDType::F16 if n.is_multiple_of(8) => 16,
+            GemmOutputDType::Bf16 | GemmOutputDType::F16 if n.is_multiple_of(4) => 8,
             GemmOutputDType::F8E4M3 if n.is_multiple_of(16) => 16,
             GemmOutputDType::F8E4M3 if n.is_multiple_of(8) => 8,
             _ => 0,
@@ -733,24 +734,34 @@ pub(crate) fn emit_coalesced_row_stores(
                     ));
                 }
                 GemmOutputDType::Bf16 => {
-                    for p in 0..4usize {
+                    let n_words = (vec_bytes / 4) as usize;
+                    for p in 0..n_words {
                         body.push(format!(
                             "cvt.rn.bf16x2.f32 %r_pk{p}, {}, {};",
                             regs[b + 2 * p + 1],
                             regs[b + 2 * p]
                         ));
                     }
-                    body.push(format!("st.global.v4.b32 {dst}, {{%r_pk0,%r_pk1,%r_pk2,%r_pk3}};"));
+                    if n_words == 4 {
+                        body.push(format!("st.global.v4.b32 {dst}, {{%r_pk0,%r_pk1,%r_pk2,%r_pk3}};"));
+                    } else {
+                        body.push(format!("st.global.v2.b32 {dst}, {{%r_pk0,%r_pk1}};"));
+                    }
                 }
                 GemmOutputDType::F16 => {
-                    for p in 0..4usize {
+                    let n_words = (vec_bytes / 4) as usize;
+                    for p in 0..n_words {
                         body.push(format!(
                             "cvt.rn.f16x2.f32 %r_pk{p}, {}, {};",
                             regs[b + 2 * p + 1],
                             regs[b + 2 * p]
                         ));
                     }
-                    body.push(format!("st.global.v4.b32 {dst}, {{%r_pk0,%r_pk1,%r_pk2,%r_pk3}};"));
+                    if n_words == 4 {
+                        body.push(format!("st.global.v4.b32 {dst}, {{%r_pk0,%r_pk1,%r_pk2,%r_pk3}};"));
+                    } else {
+                        body.push(format!("st.global.v2.b32 {dst}, {{%r_pk0,%r_pk1}};"));
+                    }
                 }
                 GemmOutputDType::F8E4M3 => {
                     let n_words = (vec_bytes / 4) as usize;
