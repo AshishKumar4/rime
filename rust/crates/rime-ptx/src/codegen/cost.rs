@@ -44,7 +44,8 @@ use crate::codegen::rows::plan::{
     ResidualMode, RouterSpec, RowCacheTier, RowChainReduce, RowChainSpec, RowNormEpilogue, RowNormKind,
     RowNormSpec, RowSpecError, SINKHORN_WORKING_MATRICES, SinkhornSpec, StreamMixKind, SwigluSpec,
     TOPK_RADIX_REGISTERS, TopKMaskSpec, derive_persistent_ctas, derive_row_launch_plan,
-    validate_block_quant_spec, validate_chunked_prefix_scan_spec, validate_gather_row_spec,
+    sinkhorn_replay_rounds, validate_block_quant_spec, validate_chunked_prefix_scan_spec,
+    validate_gather_row_spec,
     validate_mhc_collapsed_spec, validate_mhc_stream_mix_spec,
     validate_row_chain_spec, validate_row_norm_spec, validate_sinkhorn_spec,
     validate_swiglu_spec, validate_top_k_mask_spec,
@@ -1805,20 +1806,19 @@ fn row_launch_work(
             let elem = f64::from(spec.io_dtype.element_bytes());
             let hh = f64::from(spec.dim) * f64::from(spec.dim);
             let mat_elems = r * hh;
-            let recompute_rounds = if !spec.backward || spec.iters <= 1 {
+            let recompute_rounds = if !spec.backward {
                 0u64
             } else {
-                let rounds = u64::from(spec.iters - 1);
-                let stride = u64::from(plan.checkpoint_every.max(1));
-                let kept = u64::from(plan.kept_checkpoints);
-                (0..rounds).map(|t| if kept == 0 { t } else { t % stride }).sum()
+                sinkhorn_replay_rounds(spec.iters, plan.kept_checkpoints, plan.checkpoint_every)
             };
             let fwd_rounds = f64::from(spec.iters) + (recompute_rounds as f64);
             let bwd_rounds = if spec.backward { f64::from(spec.iters) } else { 0.0 };
             let device_bytes = mat_elems * elem * if spec.backward { 3.0 } else { 2.0 };
             let shared_bytes = if plan.working_in_regs {
-                if spec.backward {
-                    mat_elems * 4.0 * 2.0 * f64::from(plan.kept_checkpoints)
+                // `pointwise.rs` saves `kept_checkpoints` snapshots in the forward pass and reloads
+                // one snapshot per backward round (`iters - 1`), zero when `kept == 0`.
+                if spec.backward && plan.kept_checkpoints > 0 && spec.iters > 1 {
+                    mat_elems * 4.0 * f64::from(plan.kept_checkpoints + (spec.iters - 1))
                 } else {
                     0.0
                 }
@@ -3590,6 +3590,44 @@ mod tests {
         assert!(w_one_warp.operations < w_two_warps.operations);
         let best_sink = cheapest_row_spec(sink, 1024, 64, &tight).unwrap();
         assert!(row_plan_seconds(best_sink, 1024, 64, &tight).unwrap().is_finite());
+
+        // Shared O(1) `sinkhorn_replay_rounds` matches exact round-by-round replay sums and
+        // register-resident backward prices `kept + (iters - 1)` SMEM matrix transfers (e.g. 7 + 19 = 26).
+        for &(iters, kept, stride) in &[
+            (1u32, 0u32, 1u32),
+            (20, 0, 19),
+            (20, 1, 19),
+            (20, 7, 3),
+            (20, 10, 2),
+            (20, 19, 1),
+            (13, 3, 5),
+        ] {
+            let expected: u64 = if iters <= 1 {
+                0
+            } else {
+                let s = u64::from(stride.max(1));
+                (0..u64::from(iters - 1))
+                    .map(|t| if kept == 0 { t } else { t % s })
+                    .sum()
+            };
+            assert_eq!(sinkhorn_replay_rounds(iters, kept, stride), expected);
+        }
+        let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let sink_h4_spec = SinkhornSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::F32,
+            dim: 4,
+            iters: 20,
+            backward: true,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 128,
+        };
+        let sink_h4_plan = validate_sinkhorn_spec(sink_h4_spec, b200).unwrap();
+        assert!(sink_h4_plan.working_in_regs && sink_h4_plan.kept_checkpoints == 7);
+        let (w_h4, ..) =
+            row_launch_work(RowPriceSpec::Sinkhorn(sink_h4_spec), 1024, 16, &b200).unwrap();
+        assert_eq!(w_h4.shared_bytes, 1024.0 * 16.0 * 4.0 * f64::from(7 + 19));
 
         // Narrow head-dim gated RMSNorm (H100 [133120, 128] BF16) must use zero-SMEM multi-row
         // warp-per-row (<= 256 threads, NEVER 1024 threads with 1008 idle lanes), and narrow

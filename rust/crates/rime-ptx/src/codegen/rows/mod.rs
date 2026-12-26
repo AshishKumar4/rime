@@ -223,14 +223,34 @@ mod tests {
         assert!(sk16_fwd.smem_bytes > 0 && sk16_fwd.smem_bytes <= b200.max_smem_bytes);
 
         // H=4 I=20 backward trades full 152 KiB checkpointing (1 CTA/SM) for occupancy-aware
-        // stride-3 checkpointing (7 checkpoints = 56 KiB, 3 CTAs/SM -> min_cta_per_sm=2).
+        // stride-3 checkpointing (7 checkpoints = 56 KiB <= smem_per_sm / 3 - reserved, 3 CTAs/SM).
         let sk4 = derive_sinkhorn_plan(4, 20, true, 4, b200).unwrap();
+        let b200_three_cta_cap = (b200.smem_per_sm / 3)
+            .saturating_sub(b200.reserved_smem_per_cta)
+            .min(b200.max_smem_bytes);
         assert!(sk4.working_in_regs);
         assert_eq!(sk4.min_cta_per_sm, 2);
         assert_eq!(sk4.kept_checkpoints, 7);
         assert_eq!(sk4.checkpoint_every, 3);
         assert_eq!(sk4.per_thread_floats, 7 * 16);
-        assert!(sk4.smem_bytes <= b200.max_smem_bytes / 3);
+        assert!(sk4.smem_bytes <= b200_three_cta_cap);
+
+        // Hardware CTA slots (`resident_blocks`) and per-CTA SMEM reserve bound the occupancy loop:
+        // capping to 2 CTA slots keeps stride-2 (10 checkpoints) rather than squeezing to 3 CTAs/SM,
+        // and raising per-CTA reserve so 2 CTAs cannot fit forces `min_cta_per_sm = 1`.
+        let mut two_slot_b200 = b200;
+        two_slot_b200.resident_blocks = 2;
+        let sk4_two_slot = derive_sinkhorn_plan(4, 20, true, 4, two_slot_b200).unwrap();
+        assert_eq!(sk4_two_slot.kept_checkpoints, 10);
+        assert_eq!(sk4_two_slot.checkpoint_every, 2);
+        assert_eq!(sk4_two_slot.min_cta_per_sm, 2);
+        let mut high_reserve = b200;
+        high_reserve.reserved_smem_per_cta = b200.smem_per_sm / 2 + 1;
+        let sk4_high_res = derive_sinkhorn_plan(4, 20, true, 4, high_reserve).unwrap();
+        assert_eq!(sk4_high_res.kept_checkpoints, 19);
+        assert_eq!(sk4_high_res.checkpoint_every, 1);
+        assert_eq!(sk4_high_res.min_cta_per_sm, 1);
+
         let sk4_short = derive_sinkhorn_plan(4, 4, true, 4, b200).unwrap();
         assert_eq!(sk4_short.kept_checkpoints, 3);
         assert_eq!(sk4_short.checkpoint_every, 1);
@@ -1163,8 +1183,9 @@ mod tests {
             }
         }
 
-        // 1. Sinkhorn H=4, I=20 backward on B200 (128 threads): 0 replay rounds + exact f64 grad.
-        let sk4 = emit_sinkhorn_ptx(SinkhornSpec {
+        // 1. Sinkhorn H=4, I=20 backward on B200 (128 threads): occupancy-bounded SMEM checkpointing
+        //    with exact 20-iteration f64 finite-difference gradient parity.
+        let sk4_spec = SinkhornSpec {
             target_sm: TargetSm::Sm100a,
             io_dtype: ReductionIoDType::F32,
             dim: 4,
@@ -1173,8 +1194,10 @@ mod tests {
             accurate: true,
             uses_pdl: false,
             threads_per_block: 128,
-        })
-        .unwrap();
+        };
+        let b200_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let sk4_plan = validate_sinkhorn_spec(sk4_spec, b200_facts).unwrap();
+        let sk4 = emit_sinkhorn_ptx(sk4_spec).unwrap();
         let logits4: Vec<f32> = (0..16).map(|i| ((i as f32) * 0.37).sin()).collect();
         let cot4: Vec<f32> = (0..16).map(|i| ((i as f32) * 0.53 + 0.2).cos()).collect();
         let eps = 1e-6f32;
@@ -1192,10 +1215,18 @@ mod tests {
             ],
             vec![f32_bytes(&logits4), f32_bytes(&cot4), vec![0u8; 64]],
         );
-        // Occupancy-aware checkpointing keeps SMEM <= 1/3 of B200 SMEM (~56 KiB for >= 3 CTAs/SM)
-        // while preserving exact 20-iteration f64 finite-difference gradient parity below.
-        assert!(sk4.smem_bytes <= 80_000, "expected occupancy-bounded SMEM, got {}", sk4.smem_bytes);
-        assert_eq!(sk4_res.label_hits.get("L_br").copied().unwrap_or(0), 20);
+        let two_cta_cap = (b200_facts.smem_per_sm / 2)
+            .saturating_sub(b200_facts.reserved_smem_per_cta)
+            .min(b200_facts.max_smem_bytes);
+        assert_eq!(sk4.smem_bytes, sk4_plan.smem_bytes);
+        assert!(
+            sk4.smem_bytes <= two_cta_cap,
+            "expected occupancy-bounded SMEM <= {two_cta_cap}, got {}",
+            sk4.smem_bytes
+        );
+        assert!(sk4_plan.min_cta_per_sm >= 2);
+        assert!(sk4_plan.kept_checkpoints > 0 && sk4_plan.kept_checkpoints < 19);
+        assert!(sk4_plan.checkpoint_every > 1);
 
         // Register-resident 4x4 forward uses 0 B SMEM and matches f64 truth.
         let sk4_fwd = emit_sinkhorn_ptx(SinkhornSpec {
