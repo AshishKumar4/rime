@@ -2697,7 +2697,7 @@ pub fn hopper_epilogue_slack_smem(max_smem_bytes: u32, base_smem: u32) -> u32 {
     }
     let resident = max_smem_bytes / base_smem;
     let per_cta = if resident <= 1 { max_smem_bytes } else { max_smem_bytes / resident };
-    if per_cta > base_smem { per_cta - base_smem } else { 0 }
+    #[allow(clippy::implicit_saturating_sub)] if per_cta > base_smem { per_cta - base_smem } else { 0 }
 }
 
 /// Plans a GEMM whose operands lie as `rows` says.
