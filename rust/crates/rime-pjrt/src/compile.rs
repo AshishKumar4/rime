@@ -140,10 +140,6 @@ pub enum Until {
 /// Compiles `program` for `target`.
 pub fn compile(program: Program, options: &Options, target: &Target) -> Result<Compiled, Error> {
     fit(&program, options)?;
-    let unknown = program.unknown();
-    if !unknown.is_empty() {
-        return Err(Error::unimplemented(format!("these operations: {}", unknown.join(", "))));
-    }
     let fits = |compiled: &Compiled| target.memory.is_none_or(|most| compiled.bytes() <= most);
     let mut least: Option<u64> = None;
     let found = each_way(&program, options, target, &mut |compiled| {
@@ -231,6 +227,12 @@ pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> 
     let hosted = crate::spaces::hosted(&local.program)?;
     let stacked = stacked(&local.program);
     let mut main = frames(&mut local, target, &mut without, &mut declined, &mut refused)?;
+    // Of what nothing here computes, only what runs is refused: a composite a kernel takes never runs its definition.
+    let unknown = crate::frames::unknown(&local.program, &main);
+    if !unknown.is_empty() {
+        let unknown: Vec<String> = unknown.into_iter().collect();
+        return Err(Error::unimplemented(format!("these operations: {}", unknown.join(", "))));
+    }
     if !declined.is_empty() {
         let declined: Vec<String> = declined.into_iter().collect();
         return Err(Error::unimplemented(format!("these composites, which no kernel takes: {}", declined.join("; "))));
@@ -634,7 +636,8 @@ impl Placer<'_> {
     }
 
     /// `steps` with what they make long before it is needed held no longer than it takes, and made again for later uses where
-    /// the program has more than `most` bytes on the device otherwise; and their plan.
+    /// the program has more than `most` bytes on the device otherwise, no more of it than keeps it to `most`, or all of it
+    /// that takes less memory where nothing does; and their plan.
     fn held(
         &mut self,
         mut steps: Vec<Step>,
@@ -644,21 +647,61 @@ impl Placer<'_> {
         let first = steps.clone();
         ahead::share(&mut steps, None, &self.tensors, &self.memory, &speeds);
         let (graph, plan) = self.plan(&steps)?;
-        if most.is_none_or(|most| footprint(&self.tensors, &self.memory, &plan) <= most) {
+        let Some(most) = most.filter(|most| footprint(&self.tensors, &self.memory, &plan) > *most) else {
             return Ok((steps, graph, plan));
-        }
-        let mut again = first;
-        if ahead::remake(&mut again, &mut self.tensors, &mut self.memory, &speeds) {
-            ahead::share(&mut again, None, &self.tensors, &self.memory, &speeds);
-            let (own, less) = self.plan(&again)?;
-            if less.bytes < plan.bytes {
-                return Ok((again, own, less));
+        };
+        // Made again, what would be held the longest first, as little as fits: the least that does is the most of `cuts`
+        // whose plan fits, where it takes the more memory the less is made again.
+        let made = ahead::made(&first, &self.tensors, &self.memory, &speeds);
+        let cuts = ahead::cuts(&made);
+        let known = self.tensors.len();
+        let remade = |placer: &mut Self, least: f64| -> Result<Option<Remade>, Error> {
+            placer.tensors.truncate(known);
+            placer.memory.truncate(known);
+            let mut again = first.clone();
+            if !ahead::remake(&mut again, &mut placer.tensors, &mut placer.memory, &made, least) {
+                return Ok(None);
             }
-            self.tensors.truncate(graph.tensors.len());
-            self.memory.truncate(graph.tensors.len());
+            ahead::share(&mut again, None, &placer.tensors, &placer.memory, &speeds);
+            let (graph, plan) = placer.plan(&again)?;
+            let bytes = footprint(&placer.tensors, &placer.memory, &plan);
+            let tensors = (placer.tensors[known..].to_vec(), placer.memory[known..].to_vec());
+            Ok(Some(Remade { steps: again, graph, plan, bytes, tensors }))
+        };
+        let mut found = remade(self, cuts[0])?;
+        // Where all that can be made again does not fit, the program takes the least memory so, if less.
+        if found.as_ref().is_some_and(|all| all.bytes <= most) {
+            // The plan at `cuts[low]` fits, and at `cuts[high]`, where nothing is made again, it does not.
+            let (mut low, mut high) = (0, cuts.len() - 1);
+            while high - low > 1 {
+                let middle = (low + high) / 2;
+                match remade(self, cuts[middle])? {
+                    Some(fits) if fits.bytes <= most => (low, found) = (middle, Some(fits)),
+                    _ => high = middle,
+                }
+            }
         }
-        Ok((steps, graph, plan))
+        self.tensors.truncate(known);
+        self.memory.truncate(known);
+        match found.filter(|remade| remade.bytes < footprint(&self.tensors, &self.memory, &plan)) {
+            Some(Remade { steps, graph, plan, tensors: (tensors, memory), .. }) => {
+                self.tensors.extend(tensors);
+                self.memory.extend(memory);
+                Ok((steps, graph, plan))
+            }
+            None => Ok((steps, graph, plan)),
+        }
     }
+}
+
+/// Steps that make again some of what they make ahead, with their plan, the bytes of the device's memory they have so, and
+/// the tensors and their memory that making again adds.
+struct Remade {
+    steps: Vec<Step>,
+    graph: rime_graph::Program,
+    plan: Plan,
+    bytes: u64,
+    tensors: (Vec<Tensor>, Vec<Memory>),
 }
 
 /// The bytes that a program of `tensors` in `memory` has of a device's memory by `plan`: those of its tensors apart from

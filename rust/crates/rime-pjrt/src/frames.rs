@@ -134,6 +134,53 @@ pub(crate) fn frames(
     Ok(frame)
 }
 
+/// The operations of `program` that nothing here computes and that a run of `frame` does: its own, those of the bodies
+/// they go into, and those of the composites among them that are written out; not those of a composite a kernel takes,
+/// whose definition never runs.
+pub(crate) fn unknown(program: &Program, frame: &Frame) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    unknown_in_frame(program, frame, &mut found);
+    found
+}
+
+fn unknown_in_frame(program: &Program, frame: &Frame, found: &mut BTreeSet<String>) {
+    for work in &frame.work {
+        match &work.doing {
+            Doing::Node(node) => unknown_in_node(program, node, found),
+            Doing::Loop { turns, body } => {
+                if let Turns::While(condition) = turns {
+                    unknown_in_frame(program, condition, found);
+                }
+                unknown_in_frame(program, body, found);
+            }
+            Doing::Choose { frames, .. } => frames.iter().for_each(|frame| unknown_in_frame(program, frame, found)),
+            Doing::Kernel(_)
+            | Doing::Loops(_)
+            | Doing::Phases(_)
+            | Doing::Sort(_)
+            | Doing::Exchange(_)
+            | Doing::Agreed { .. }
+            | Doing::Transfer { .. }
+            | Doing::Token => {}
+        }
+    }
+}
+
+fn unknown_in_node(program: &Program, node: &Node, found: &mut BTreeSet<String>) {
+    if let Op::Unknown(name) = &node.op {
+        found.insert(name.clone());
+    }
+    let function = match &node.op {
+        Op::Composite(Composite { function, .. }) => Some(program.functions[*function].body),
+        _ => None,
+    };
+    for body in node.op.bodies().into_iter().chain(function) {
+        for inner in &program.bodies[body].nodes {
+            unknown_in_node(program, inner, found);
+        }
+    }
+}
+
 struct Writer<'p> {
     program: &'p mut Program,
     device: Option<&'p rime_xla::wire::DeviceTarget>,
