@@ -131,6 +131,23 @@ impl Stream {
         Ok(())
     }
 
+    /// Join the transfer just submitted on `peer`, reusing its completion
+    /// event. On failure the caller still owns the source and may write it
+    /// again, so no outstanding read may outlive the failed join.
+    pub(crate) fn join_transfer(&mut self, peer: &mut Stream, sent: Result<(), RuntimeError>) -> Result<(), RuntimeError> {
+        let joined = sent.and_then(|()| {
+            let copy = peer.running.back().expect("a submitted transfer has its completion event");
+            self.raw.context().bind_to_thread()?;
+            // SAFETY: both the event and stream live through this call.
+            unsafe { sys::cuStreamWaitEvent(self.raw.cu_stream(), copy.finished.cu_event(), 0) }.result()?;
+            Ok(())
+        });
+        if joined.is_err() {
+            peer.synchronize()?;
+        }
+        joined
+    }
+
     /// Puts on the stream a wait for what is on `other`, a stream of the same context that another library made, so
     /// far: what is put on this one after starts once that is done.
     ///

@@ -304,7 +304,9 @@ impl Gpu {
     pub fn pinned(&self, dtype: BufferDType, dims: &[u64]) -> Result<Tensor, RuntimeError> {
         let (contract, bytes) = contract(dtype, dims)?;
         let memory = Self::pinned_memory(&self.context, bytes, Weak::new())?;
-        Tensor::new(contract, RawDeviceBuffer::foreign(memory, bytes))
+        let mut tensor = Tensor::new(contract, RawDeviceBuffer::foreign(memory, bytes))?;
+        tensor.portable = true;
+        Ok(tensor)
     }
 
     /// `bytes` bytes of the host's memory that copies from the device's go to, and the host reads: see [`Staging`].
@@ -345,13 +347,13 @@ impl Gpu {
     /// on the source stream, after allocation and before later writes to
     /// the source. The destination stream waits for the transfer. The
     /// destination is private until both dependencies have been recorded.
-    /// The two flags specify mapped host storage at the source and destination.
+    /// `to_host` requests a portable pinned destination on this device.
     pub fn from_peer(
         &self,
         target: &mut Stream,
         source: &mut Stream,
         value: &Tensor,
-        [from_host, to_host]: [bool; 2],
+        to_host: bool,
     ) -> Result<Tensor, RuntimeError> {
         let from = value.storage();
         let origin = from.context();
@@ -364,14 +366,27 @@ impl Gpu {
             self.allocate(target, contract.dtype, dims)?
         };
         let to = tensor.storage();
-        if to_host || self.expose_to(origin.cu_device())? {
+        if value.portable && !to_host {
+            // The source is already portable. The destination engine
+            // pulls it directly, including across a PCIe-only pair. Its
+            // submission holds both leases. Future writes on the source
+            // stream must wait until the DMA has consumed the old bytes.
+            let read = from.acquire(source.raw(), false, false)?;
+            target.after(&source.mark()?)?;
+            let sent = target.submit(&self.context, [(to, true)], read, |raw| {
+                // SAFETY: the mapped source and fresh destination cover
+                // the same span and are retained through completion.
+                unsafe { sys::cuMemcpyDtoDAsync_v2(to.cu_deviceptr(), from.cu_deviceptr(), bytes, raw.cu_stream()) }.result()
+            });
+            source.join_transfer(target, sent)?;
+        } else if to_host || self.expose_to(origin.cu_device())? {
             source.after(&target.mark()?)?;
             source.submit(origin, [(from, false)], to.clone(), |raw| {
                 // SAFETY: source owns the read and retains the fresh destination
                 // through completion. The allocation marker precedes the DMA.
                 // Pinned allocations are portable across all CUDA contexts.
                 unsafe {
-                    if from_host || to_host {
+                    if to_host {
                         sys::cuMemcpyDtoDAsync_v2(to.cu_deviceptr(), from.cu_deviceptr(), bytes, raw.cu_stream())
                     } else {
                         sys::cuMemcpyPeerAsync(

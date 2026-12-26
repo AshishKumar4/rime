@@ -431,6 +431,22 @@ fn copies_to_the_host_go_on_the_stream_and_wait_for_nothing() {
         assert_eq!(found, &expected[..bytes]);
     }
     assert_eq!(driver.journal().iter().filter(|line| line.starts_with("pin ")).count(), 1);
+    // A portable host source is visible even to an unlinked GPU. No
+    // intermediate staging is necessary, and the source may be reused
+    // immediately on its stream without racing the transfer.
+    let remote = Gpu::open(2).unwrap();
+    let mut dest = remote.stream().unwrap();
+    let source = gpu.pinned(BufferDType::F32, &[16]).unwrap();
+    source.write(&mut stream, &values).unwrap();
+    driver.journal();
+    driver.seen.clear();
+    driver.hold(handle);
+    let pulled = remote.from_peer(&mut dest, &mut stream, &source, false).unwrap();
+    source.write(&mut stream, &[0.0f32; 16]).unwrap();
+    driver.finish(handle);
+    stream.synchronize().unwrap();
+    assert_eq!(pulled.to_host::<f32>(&mut dest).unwrap(), values);
+    assert!(!driver.journal().iter().any(|line| line.starts_with("pin ")));
     driver.assert_no_misuse();
 }
 
