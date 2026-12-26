@@ -29,7 +29,7 @@ mod plan;
 mod ranks;
 
 pub use certificate::certificate;
-pub use check::{Violation, check};
+pub use check::{Violation, check, overlap};
 pub use plan::{PlanError, plan};
 pub use ranks::{
     Collective, Disagreement, Event, Group, Kind, Reduction, Schedule, Turns, agree, last_writer,

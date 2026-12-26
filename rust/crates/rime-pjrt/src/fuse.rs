@@ -11,7 +11,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rime_xla::loops::{
-    self, BLOCK, Buffer, Fold, Index, Loops, MOST_BUFFERS, Part, Phases, Sort, Store, Ty, has_binary, has_reduction,
+    self, BLOCK, Buffer, Fold, Index, Loops, MOST_BUFFERS, Part, Phases, Sort, Store, Ty, has_binary,
     has_unary,
 };
 
@@ -104,6 +104,7 @@ struct Put {
     inside: Vec<usize>,
     /// What it is combined with what is there by, if it does not take its place.
     by: Option<loops::Binary>,
+    unique: bool,
 }
 
 /// How an element is computed.
@@ -330,7 +331,7 @@ const fn is_root(op: &Op) -> bool {
 }
 
 /// Each dimension's own counter.
-fn counters(rank: usize) -> Vec<Index> {
+pub(crate) fn counters(rank: usize) -> Vec<Index> {
     (0..rank).map(Index::dim).collect()
 }
 
@@ -340,7 +341,7 @@ impl Open {
     }
 
     fn put(&mut self, result: usize, at: Index, of: At) {
-        self.stores.push(Put { result, at, of, inside: Vec::new(), by: None });
+        self.stores.push(Put { result, at, of, inside: Vec::new(), by: None, unique: false });
     }
 
     fn extents(&self) -> Vec<u64> {
@@ -680,8 +681,8 @@ impl Fuser<'_> {
                 // Starts are not only moved.
                 Op::DynamicSlice | Op::Gather(_) => (1..node.operands.len()).all(|nth| of(nth).is_some()),
                 Op::DynamicUpdateSlice => (2..node.operands.len()).all(|nth| of(nth).is_some()),
-                Op::Scatter(Scatter { by, .. }) => {
-                    let has = |by: Binary| binary(by).zip(of(0)).is_some_and(|(by, ty)| has_reduction(by, ty));
+                Op::Scatter(Scatter { by, unique, .. }) => {
+                    let has = |by: Binary| binary(by).zip(of(0)).is_some_and(|(by, ty)| Store::can_combine(by, ty, *unique));
                     of(1).is_some() && by.is_none_or(has)
                 }
                 Op::While { .. }
@@ -1014,27 +1015,29 @@ impl Views {
 
     pub(crate) fn overlaps(&self, program: &Program, left: Value, right: Value) -> bool {
         let ((a, start), (b, at)) = (self.viewed(left), self.viewed(right));
-        a == b && (start == at || (start < at + program.values[right].bytes() as u64
-            && at < start + program.values[left].bytes() as u64))
+        a == b && (left == right || rime_graph::overlap(
+            start, program.values[left].bytes() as u64, at, program.values[right].bytes() as u64,
+        ))
     }
 }
 
 /// A view preserves the distance between any two elements and starts on a tensor boundary.
-pub(crate) fn view_offset(from: &Index, to: &Index, bytes: u64) -> Option<u64> {
-    from.offset_from(to)?.checked_mul(bytes).filter(|at| at.is_multiple_of(rime_graph::ALIGN))
+pub(crate) fn view_offset(from: &Index, to: &Index, dims: &[u64], bytes: u64) -> Option<u64> {
+    let elements = from.over(dims).offset_from(&to.over(dims))?;
+    elements.checked_mul(bytes).filter(|at| at.is_multiple_of(rime_graph::ALIGN))
 }
 
 /// Source and destination of a part that only moves bytes. A bitcast changes neither the
 /// layout nor the element size. The indices below decide which side is contiguous.
-fn copy_indices(loops: &Loops, part: &Part) -> Option<(usize, Index, Index)> {
-    let [Store { output, at, of, when: None, by: None }] = &part.stores[..] else { return None };
+fn copy_indices<'a>(loops: &Loops, part: &'a Part) -> Option<(usize, &'a Index, &'a Index)> {
+    let [Store { output, at, of, when: None, by: None, .. }] = &part.stores[..] else { return None };
     let from = match &part.nodes[*of] {
         loops::Node::Bitcast(_, of) => &part.nodes[*of],
         node => node,
     };
     let loops::Node::Load { input, at: from } = from else { return None };
     let same_width = loops.inputs[*input].ty.bytes() == loops.outputs[*output].ty.bytes();
-    (same_width && part.fold.is_none()).then(|| (*input, from.over(&part.dims), at.over(&part.dims)))
+    (same_width && part.fold.is_none()).then_some((*input, from, at))
 }
 
 /// The byte offset of a contiguous copy. Sources of views already start on a tensor boundary.
@@ -1042,7 +1045,7 @@ fn copied_from(loops: &Loops) -> Option<u64> {
     let ([input], [output], [part]) = (&loops.inputs[..], &loops.outputs[..], &loops.parts[..]) else { return None };
     let (_, from, at) = copy_indices(loops, part)?;
     let bytes = input.ty.bytes();
-    let offset = view_offset(&from, &at, bytes)?;
+    let offset = view_offset(from, at, &part.dims, bytes)?;
     let fits = offset / bytes <= input.count.checked_sub(output.count)?;
     (loops.in_place.is_empty() && fits && part.dims.iter().product::<u64>() == output.count).then_some(offset)
 }
@@ -1064,10 +1067,11 @@ pub(crate) fn assembled(loops: &Loops, output: usize, prior: Option<usize>) -> O
     for part in loops.parts.iter().filter(writes) {
         let (input, from, at) = copy_indices(loops, part)?;
         let buffer = loops.inputs[input];
-        let offset = view_offset(&at, &from, buffer.ty.bytes())?;
-        let entire = Index::ravel(&counters(part.dims.len()), &part.dims).over(&part.dims);
+        let offset = view_offset(at, from, &part.dims, buffer.ty.bytes())?;
+        let entire = Index::ravel(&counters(part.dims.len()), &part.dims);
         if (offset != end && (prior.is_none() || !pieces.is_empty()))
-            || part.dims.iter().product::<u64>() != buffer.count || from != entire
+            || part.dims.iter().product::<u64>() != buffer.count
+            || view_offset(from, &entire, &part.dims, buffer.ty.bytes()) != Some(0)
         {
             return None;
         }
@@ -1445,7 +1449,7 @@ impl Pass<'_, '_> {
             to.push(place);
         }
         let by = scatter.by.and_then(binary);
-        part.stores.push(Put { result: 0, at: Index::ravel(&to, &whole), of: (updates, own), inside, by });
+        part.stores.push(Put { result: 0, at: Index::ravel(&to, &whole), of: (updates, own), inside, by, unique: scatter.unique });
         self.updated(part, asks, into, node);
     }
 
@@ -1962,7 +1966,7 @@ impl Writer<'_> {
             let joined = joined.iter().map(|joined| self.element(&mut nodes, &known, joined)).collect();
             Fold { dims, inits, next, joined, then }
         });
-        let stores = stores.into_iter().map(|Put { result, at, of, inside, by }| {
+        let stores = stores.into_iter().map(|Put { result, at, of, inside, by, unique }| {
             for value in values(&known, &at) {
                 self.element(&mut nodes, &known, &value);
             }
@@ -1975,7 +1979,7 @@ impl Writer<'_> {
                     when = Some(when.map_or(fits, |when| nodes.binary(loops::Binary::And, when, fits)));
                 }
             }
-            Store { output: result, at: nodes.place(&known, &at), of, when, by }
+            Store { output: result, at: nodes.place(&known, &at), of, when, by, unique }
         });
         let stores = stores.collect();
         Part { dims, nodes: nodes.nodes, fold, stores }

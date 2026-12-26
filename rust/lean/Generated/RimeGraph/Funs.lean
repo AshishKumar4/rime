@@ -56,7 +56,7 @@ def order.Order.has
   ok (i6 = 1#u64)
 
 /-- [rime_graph::check::before_all]: loop body 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 326:4-333:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 330:4-337:1 -/
 @[rust_loop_body]
 def check.before_all_loop.body
   (kept : order.Order) (first : Std.Usize) (next : Slice Std.Usize)
@@ -75,7 +75,7 @@ def check.before_all_loop.body
   else ok (done true)
 
 /-- [rime_graph::check::before_all]: loop 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 326:4-333:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 330:4-337:1 -/
 @[rust_loop]
 def check.before_all_loop
   (kept : order.Order) (first : Std.Usize) (next : Slice Std.Usize)
@@ -87,7 +87,7 @@ def check.before_all_loop
     j
 
 /-- [rime_graph::check::before_all]:
-    Source: 'crates/rime-graph/src/check.rs', lines 324:0-333:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 328:0-337:1 -/
 @[reducible]
 def check.before_all
   (kept : order.Order) (first : Std.Usize) (next : Slice Std.Usize) :
@@ -96,7 +96,7 @@ def check.before_all
   check.before_all_loop kept first next 0#usize
 
 /-- [rime_graph::check::all_before]: loop body 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 315:4-322:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 319:4-326:1 -/
 @[rust_loop_body]
 def check.all_before_loop.body
   (kept : order.Order) (first : Slice Std.Usize) (next : Slice Std.Usize)
@@ -115,7 +115,7 @@ def check.all_before_loop.body
   else ok (done true)
 
 /-- [rime_graph::check::all_before]: loop 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 315:4-322:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 319:4-326:1 -/
 @[rust_loop]
 def check.all_before_loop
   (kept : order.Order) (first : Slice Std.Usize) (next : Slice Std.Usize)
@@ -127,7 +127,7 @@ def check.all_before_loop
     i
 
 /-- [rime_graph::check::all_before]:
-    Source: 'crates/rime-graph/src/check.rs', lines 313:0-322:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 317:0-326:1 -/
 @[reducible]
 def check.all_before
   (kept : order.Order) (first : Slice Std.Usize) (next : Slice Std.Usize) :
@@ -136,7 +136,7 @@ def check.all_before
   check.all_before_loop kept first next 0#usize
 
 /-- [rime_graph::check::apart_in_time]:
-    Source: 'crates/rime-graph/src/check.rs', lines 336:0-338:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 340:0-342:1 -/
 def check.apart_in_time
   (kept : order.Order) (first : Slice Std.Usize) (second : Slice Std.Usize) :
   Result Bool
@@ -158,7 +158,7 @@ def check.rising (list : Slice Std.Usize) (i : Std.Usize) : Result Bool := do
     ok (i2 < i3)
 
 /-- [rime_graph::check::held_together]: loop body 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 446:4-453:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 444:4-451:1 -/
 @[rust_loop_body]
 def check.held_together_loop.body
   (kept : order.Order) (users : Slice (alloc.vec.Vec Std.Usize))
@@ -181,7 +181,7 @@ def check.held_together_loop.body
   else ok (done true)
 
 /-- [rime_graph::check::held_together]: loop 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 446:4-453:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 444:4-451:1 -/
 @[rust_loop]
 def check.held_together_loop
   (kept : order.Order) (users : Slice (alloc.vec.Vec Std.Usize))
@@ -194,7 +194,7 @@ def check.held_together_loop
     j
 
 /-- [rime_graph::check::held_together]:
-    Source: 'crates/rime-graph/src/check.rs', lines 440:0-453:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 438:0-451:1 -/
 def check.held_together
   (kept : order.Order) (users : Slice (alloc.vec.Vec Std.Usize))
   (tensors : Slice Std.Usize) (i : Std.Usize) :
@@ -216,7 +216,7 @@ def check.held_together
       else ok false
 
 /-- [rime_graph::check::check_bound]: loop body 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 415:4-437:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 413:4-435:1 -/
 @[rust_loop_body]
 def check.check_bound_loop.body
   (program : Program) (i : Std.U64) (i1 : Std.U64) (kept : order.Order)
@@ -261,7 +261,7 @@ def check.check_bound_loop.body
     else ok (done (core.result.Result.Err check.Violation.Bound))
 
 /-- [rime_graph::check::check_bound]: loop 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 415:4-437:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 413:4-435:1 -/
 @[rust_loop]
 def check.check_bound_loop
   (program : Program) (i : Std.U64) (i1 : Std.U64) (kept : order.Order)
@@ -275,7 +275,7 @@ def check.check_bound_loop
     (bytes, i2)
 
 /-- [rime_graph::check::check_bound]:
-    Source: 'crates/rime-graph/src/check.rs', lines 406:0-437:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 404:0-435:1 -/
 @[reducible]
 def check.check_bound
   (program : Program) (plan : Plan) (kept : order.Order)
@@ -285,8 +285,25 @@ def check.check_bound
   check.check_bound_loop program plan.bytes plan.bound.bytes kept users
     plan.bound.tensors 0#u64 0#usize
 
+/-- [rime_graph::check::overlap]:
+    Source: 'crates/rime-graph/src/check.rs', lines 113:0-119:1
+    Visibility: public -/
+def check.overlap
+  (a : Std.U64) (a_bytes : Std.U64) (b : Std.U64) (b_bytes : Std.U64) :
+  Result Bool
+  := do
+  if a <= b
+  then if b_bytes > 0#u64
+       then let i ← b - a
+            ok (i < a_bytes)
+       else ok false
+  else if a_bytes > 0#u64
+       then let i ← a - b
+            ok (i < b_bytes)
+       else ok false
+
 /-- [rime_graph::check::share]:
-    Source: 'crates/rime-graph/src/check.rs', lines 386:0-403:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 390:0-401:1 -/
 def check.share
   (program : Program) (plan : Plan) (users : Slice (alloc.vec.Vec Std.Usize))
   (a : Std.Usize) (b : Std.Usize) :
@@ -316,26 +333,16 @@ def check.share
         | Memory.At _ _ => ok false
         | Memory.Elsewhere => ok false
         | Memory.Workspace b_bytes _ =>
-          if a_bytes > 0#u64
-          then
-            if b_bytes > 0#u64
-            then
-              let i ←
-                alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-                  Std.U64) plan.offsets a
-              let i1 ←
-                alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-                  Std.U64) plan.offsets b
-              let i2 ← i1 + b_bytes
-              if i < i2
-              then let i3 ← i + a_bytes
-                   ok (i1 < i3)
-              else ok false
-            else ok false
-          else ok false
+          let i ←
+            alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64)
+              plan.offsets a
+          let i1 ←
+            alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64)
+              plan.offsets b
+          check.overlap i a_bytes i1 b_bytes
 
 /-- [rime_graph::check::in_workspace]:
-    Source: 'crates/rime-graph/src/check.rs', lines 357:0-359:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 361:0-363:1 -/
 def check.in_workspace
   (program : Program) (users : Slice (alloc.vec.Vec Std.Usize))
   (tensor : Std.Usize) :
@@ -355,7 +362,7 @@ def check.in_workspace
     | Memory.Workspace _ _ => ok true
 
 /-- [rime_graph::check::shares_apart]: loop body 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 374:4-383:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 378:4-387:1 -/
 @[rust_loop_body]
 def check.shares_apart_loop.body
   (program : Program) (plan : Plan) (kept : order.Order)
@@ -384,7 +391,7 @@ def check.shares_apart_loop.body
   else ok (done (core.result.Result.Ok ()))
 
 /-- [rime_graph::check::shares_apart]: loop 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 374:4-383:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 378:4-387:1 -/
 @[rust_loop]
 def check.shares_apart_loop
   (program : Program) (plan : Plan) (kept : order.Order)
@@ -398,7 +405,7 @@ def check.shares_apart_loop
     first
 
 /-- [rime_graph::check::shares_apart]:
-    Source: 'crates/rime-graph/src/check.rs', lines 362:0-383:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 366:0-387:1 -/
 def check.shares_apart
   (program : Program) (plan : Plan) (kept : order.Order)
   (users : Slice (alloc.vec.Vec Std.Usize)) (second : Std.Usize) :
@@ -410,7 +417,7 @@ def check.shares_apart
   else ok (core.result.Result.Ok ())
 
 /-- [rime_graph::check::check_sharing]: loop body 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 349:4-354:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 353:4-358:1 -/
 @[rust_loop_body]
 def check.check_sharing_loop.body
   (program : Program) (plan : Plan) (kept : order.Order)
@@ -434,7 +441,7 @@ def check.check_sharing_loop.body
   else ok (done (core.result.Result.Ok ()))
 
 /-- [rime_graph::check::check_sharing]: loop 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 349:4-354:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 353:4-358:1 -/
 @[rust_loop]
 def check.check_sharing_loop
   (program : Program) (plan : Plan) (kept : order.Order)
@@ -447,7 +454,7 @@ def check.check_sharing_loop
     second
 
 /-- [rime_graph::check::check_sharing]:
-    Source: 'crates/rime-graph/src/check.rs', lines 342:0-354:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 346:0-358:1 -/
 @[reducible]
 def check.check_sharing
   (program : Program) (plan : Plan) (kept : order.Order)
@@ -457,7 +464,7 @@ def check.check_sharing
   check.check_sharing_loop program plan kept users 0#usize
 
 /-- [rime_graph::check::check_places]: loop body 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 293:4-310:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 297:4-314:1 -/
 @[rust_loop_body]
 def check.check_places_loop.body
   (program : Program) (v : alloc.vec.Vec Std.U64) (i : Std.U64)
@@ -508,7 +515,7 @@ def check.check_places_loop.body
   else ok (done (core.result.Result.Ok ()))
 
 /-- [rime_graph::check::check_places]: loop 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 293:4-310:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 297:4-314:1 -/
 @[rust_loop]
 def check.check_places_loop
   (program : Program) (v : alloc.vec.Vec Std.U64) (i : Std.U64)
@@ -520,7 +527,7 @@ def check.check_places_loop
     tensor
 
 /-- [rime_graph::check::check_places]:
-    Source: 'crates/rime-graph/src/check.rs', lines 288:0-310:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 292:0-314:1 -/
 def check.check_places
   (program : Program) (plan : Plan) (users : Slice (alloc.vec.Vec Std.Usize)) :
   Result (core.result.Result Unit check.Violation)
@@ -539,7 +546,7 @@ def Access.writes_all (self : Access) : Result Bool := do
   | AccessKind.Write _ all => ok all
 
 /-- [rime_graph::check::write]: loop body 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 279:4-284:5 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 283:4-288:5 -/
 @[rust_loop_body]
 def check.write_loop.body
   (accesses : Slice Access) (written : Slice Bool) (i : Std.Usize) :
@@ -559,7 +566,7 @@ def check.write_loop.body
   else ok (done written)
 
 /-- [rime_graph::check::write]: loop 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 279:4-284:5 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 283:4-288:5 -/
 @[rust_loop]
 def check.write_loop
   (written : Slice Bool) (accesses : Slice Access) (i : Std.Usize) :
@@ -570,7 +577,7 @@ def check.write_loop
     (written, i)
 
 /-- [rime_graph::check::write]:
-    Source: 'crates/rime-graph/src/check.rs', lines 277:0-285:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 281:0-289:1 -/
 @[reducible]
 def check.write
   (written : Slice Bool) (accesses : Slice Access) : Result (Slice Bool) := do
@@ -585,7 +592,7 @@ def Access.reads (self : Access) : Result Bool := do
   | AccessKind.Write reads _ => ok reads
 
 /-- [rime_graph::check::reads_written]: loop body 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 262:4-274:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 266:4-278:1 -/
 @[rust_loop_body]
 def check.reads_written_loop.body
   (v : alloc.vec.Vec Memory) (written : Slice Bool) (op : Std.Usize)
@@ -625,7 +632,7 @@ def check.reads_written_loop.body
   else ok (done (core.result.Result.Ok ()))
 
 /-- [rime_graph::check::reads_written]: loop 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 262:4-274:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 266:4-278:1 -/
 @[rust_loop]
 def check.reads_written_loop
   (v : alloc.vec.Vec Memory) (written : Slice Bool) (op : Std.Usize)
@@ -637,7 +644,7 @@ def check.reads_written_loop
     i
 
 /-- [rime_graph::check::reads_written]:
-    Source: 'crates/rime-graph/src/check.rs', lines 259:0-274:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 263:0-278:1 -/
 def check.reads_written
   (program : Program) (written : Slice Bool) (op : Std.Usize) :
   Result (core.result.Result Unit check.Violation)
@@ -648,7 +655,7 @@ def check.reads_written
   check.reads_written_loop program.tensors written op accesses 0#usize
 
 /-- [rime_graph::check::check_first_uses]: loop body 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 250:4-256:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 254:4-260:1 -/
 @[rust_loop_body]
 def check.check_first_uses_loop.body
   (v : alloc.vec.Vec Memory) (v1 : alloc.vec.Vec (alloc.vec.Vec Access))
@@ -681,7 +688,7 @@ def check.check_first_uses_loop.body
   else ok (done (core.result.Result.Ok ()))
 
 /-- [rime_graph::check::check_first_uses]: loop 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 250:4-256:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 254:4-260:1 -/
 @[rust_loop]
 def check.check_first_uses_loop
   (v : alloc.vec.Vec Memory) (v1 : alloc.vec.Vec (alloc.vec.Vec Access))
@@ -693,7 +700,7 @@ def check.check_first_uses_loop
     (written, op)
 
 /-- [rime_graph::check::check_first_uses]:
-    Source: 'crates/rime-graph/src/check.rs', lines 247:0-256:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 251:0-260:1 -/
 def check.check_first_uses
   (program : Program) : Result (core.result.Result Unit check.Violation) := do
   let i := alloc.vec.Vec.len program.tensors
@@ -701,7 +708,7 @@ def check.check_first_uses
   check.check_first_uses_loop program.tensors program.ops written 0#usize
 
 /-- [rime_graph::check::users]: loop body 1:
-    Source: 'crates/rime-graph/src/check.rs', lines 237:8-240:9 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 241:8-244:9 -/
 @[rust_loop_body]
 def check.users_loop0_loop0.body
   (v : alloc.vec.Vec (alloc.vec.Vec Access)) (op : Std.Usize)
@@ -727,7 +734,7 @@ def check.users_loop0_loop0.body
   else ok (done found)
 
 /-- [rime_graph::check::users]: loop 1:
-    Source: 'crates/rime-graph/src/check.rs', lines 237:8-240:9 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 241:8-244:9 -/
 @[rust_loop]
 def check.users_loop0_loop0
   (v : alloc.vec.Vec (alloc.vec.Vec Access))
@@ -740,7 +747,7 @@ def check.users_loop0_loop0
     (found, i)
 
 /-- [rime_graph::check::users]: loop body 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 235:4-242:5 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 239:4-246:5 -/
 @[rust_loop_body]
 def check.users_loop0.body
   (v : alloc.vec.Vec (alloc.vec.Vec Access))
@@ -757,7 +764,7 @@ def check.users_loop0.body
   else ok (done found)
 
 /-- [rime_graph::check::users]: loop 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 235:4-242:5 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 239:4-246:5 -/
 @[rust_loop]
 def check.users_loop0
   (v : alloc.vec.Vec (alloc.vec.Vec Access))
@@ -769,7 +776,7 @@ def check.users_loop0
     (found, op)
 
 /-- [rime_graph::check::users]:
-    Source: 'crates/rime-graph/src/check.rs', lines 232:0-244:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 236:0-248:1 -/
 def check.users
   (program : Program) : Result (alloc.vec.Vec (alloc.vec.Vec Std.Usize)) := do
   let i := alloc.vec.Vec.len program.tensors
@@ -787,7 +794,7 @@ def order.Order.new (ops : Std.Usize) : Result order.Order := do
   ok { words, bits := v }
 
 /-- [rime_graph::check::before_later]: loop body 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 222:4-229:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 226:4-233:1 -/
 @[rust_loop_body]
 def check.before_later_loop.body
   (kept : order.Order) (waits : Slice Std.Usize) (i : Std.Usize)
@@ -807,7 +814,7 @@ def check.before_later_loop.body
   else ok (done false)
 
 /-- [rime_graph::check::before_later]: loop 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 222:4-229:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 226:4-233:1 -/
 @[rust_loop]
 def check.before_later_loop
   (kept : order.Order) (waits : Slice Std.Usize) (i : Std.Usize)
@@ -819,7 +826,7 @@ def check.before_later_loop
     j
 
 /-- [rime_graph::check::before_later]:
-    Source: 'crates/rime-graph/src/check.rs', lines 220:0-229:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 224:0-233:1 -/
 def check.before_later
   (kept : order.Order) (waits : Slice Std.Usize) (i : Std.Usize) :
   Result Bool
@@ -828,7 +835,7 @@ def check.before_later
   check.before_later_loop kept waits i j
 
 /-- [rime_graph::check::each_needed]: loop body 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 207:4-217:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 211:4-221:1 -/
 @[rust_loop_body]
 def check.each_needed_loop.body
   (kept : order.Order) (waits : Slice Std.Usize) (next : Std.Usize)
@@ -849,7 +856,7 @@ def check.each_needed_loop.body
   else ok (done (core.result.Result.Ok ()))
 
 /-- [rime_graph::check::each_needed]: loop 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 207:4-217:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 211:4-221:1 -/
 @[rust_loop]
 def check.each_needed_loop
   (kept : order.Order) (waits : Slice Std.Usize) (next : Std.Usize)
@@ -861,7 +868,7 @@ def check.each_needed_loop
     i
 
 /-- [rime_graph::check::each_needed]:
-    Source: 'crates/rime-graph/src/check.rs', lines 205:0-217:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 209:0-221:1 -/
 @[reducible]
 def check.each_needed
   (kept : order.Order) (waits : Slice Std.Usize) (next : Std.Usize) :
@@ -870,7 +877,7 @@ def check.each_needed
   check.each_needed_loop kept waits next 0#usize
 
 /-- [rime_graph::check::same_before]: loop body 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 193:4-202:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 197:4-206:1 -/
 @[rust_loop_body]
 def check.same_before_loop.body
   (needed : order.Order) (kept : order.Order) (next : Std.Usize)
@@ -899,7 +906,7 @@ def check.same_before_loop.body
   else ok (done (core.result.Result.Ok ()))
 
 /-- [rime_graph::check::same_before]: loop 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 193:4-202:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 197:4-206:1 -/
 @[rust_loop]
 def check.same_before_loop
   (needed : order.Order) (kept : order.Order) (next : Std.Usize)
@@ -911,7 +918,7 @@ def check.same_before_loop
     first
 
 /-- [rime_graph::check::same_before]:
-    Source: 'crates/rime-graph/src/check.rs', lines 191:0-202:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 195:0-206:1 -/
 @[reducible]
 def check.same_before
   (needed : order.Order) (kept : order.Order) (next : Std.Usize) :
@@ -986,7 +993,7 @@ def Access.writes (self : Access) : Result Bool := do
   | AccessKind.Write _ _ => ok true
 
 /-- [rime_graph::check::same_bytes]:
-    Source: 'crates/rime-graph/src/check.rs', lines 113:0-136:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 123:0-140:1 -/
 def check.same_bytes
   (tensors : Slice Memory) (a : Std.Usize) (b : Std.Usize) : Result Bool := do
   if a = b
@@ -997,25 +1004,14 @@ def check.same_bytes
     match m with
     | Memory.At a1 a_bytes =>
       match m1 with
-      | Memory.At b1 b_bytes =>
-        if a1 <= b1
-        then
-          if b_bytes > 0#u64
-          then let i ← b1 - a1
-               ok (i < a_bytes)
-          else ok false
-        else
-          if a_bytes > 0#u64
-          then let i ← a1 - b1
-               ok (i < b_bytes)
-          else ok false
+      | Memory.At b1 b_bytes => check.overlap a1 a_bytes b1 b_bytes
       | Memory.Elsewhere => ok false
       | Memory.Workspace _ _ => ok false
     | Memory.Elsewhere => ok false
     | Memory.Workspace _ _ => ok false
 
 /-- [rime_graph::check::conflicts_with]: loop body 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 153:4-161:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 157:4-165:1 -/
 @[rust_loop_body]
 def check.conflicts_with_loop.body
   (tensors : Slice Memory) (access : Access) (others : Slice Access)
@@ -1045,7 +1041,7 @@ def check.conflicts_with_loop.body
   else ok (done false)
 
 /-- [rime_graph::check::conflicts_with]: loop 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 153:4-161:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 157:4-165:1 -/
 @[rust_loop]
 def check.conflicts_with_loop
   (tensors : Slice Memory) (access : Access) (others : Slice Access)
@@ -1057,7 +1053,7 @@ def check.conflicts_with_loop
     j
 
 /-- [rime_graph::check::conflicts_with]:
-    Source: 'crates/rime-graph/src/check.rs', lines 151:0-161:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 155:0-165:1 -/
 @[reducible]
 def check.conflicts_with
   (tensors : Slice Memory) (access : Access) (others : Slice Access) :
@@ -1066,7 +1062,7 @@ def check.conflicts_with
   check.conflicts_with_loop tensors access others 0#usize
 
 /-- [rime_graph::check::conflict]: loop body 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 141:4-148:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 145:4-152:1 -/
 @[rust_loop_body]
 def check.conflict_loop.body
   (tensors : Slice Memory) (first : Slice Access) (next : Slice Access)
@@ -1085,7 +1081,7 @@ def check.conflict_loop.body
   else ok (done false)
 
 /-- [rime_graph::check::conflict]: loop 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 141:4-148:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 145:4-152:1 -/
 @[rust_loop]
 def check.conflict_loop
   (tensors : Slice Memory) (first : Slice Access) (next : Slice Access)
@@ -1097,7 +1093,7 @@ def check.conflict_loop
     i
 
 /-- [rime_graph::check::conflict]:
-    Source: 'crates/rime-graph/src/check.rs', lines 139:0-148:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 143:0-152:1 -/
 @[reducible]
 def check.conflict
   (tensors : Slice Memory) (first : Slice Access) (next : Slice Access) :
@@ -1106,7 +1102,7 @@ def check.conflict
   check.conflict_loop tensors first next 0#usize
 
 /-- [rime_graph::check::need]: loop body 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 180:4-187:5 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 184:4-191:5 -/
 @[rust_loop_body]
 def check.need_loop.body
   (program : Program) (next : Std.Usize) (needed : order.Order)
@@ -1138,7 +1134,7 @@ def check.need_loop.body
   else ok (done needed)
 
 /-- [rime_graph::check::need]: loop 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 180:4-187:5 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 184:4-191:5 -/
 @[rust_loop]
 def check.need_loop
   (needed : order.Order) (program : Program) (next : Std.Usize)
@@ -1150,7 +1146,7 @@ def check.need_loop
     (needed, first)
 
 /-- [rime_graph::check::need]:
-    Source: 'crates/rime-graph/src/check.rs', lines 177:0-188:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 181:0-192:1 -/
 @[reducible]
 def check.need
   (needed : order.Order) (program : Program) (next : Std.Usize) :
@@ -1159,7 +1155,7 @@ def check.need
   check.need_loop needed program next next
 
 /-- [rime_graph::check::check_waits]: loop body 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 167:4-174:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 171:4-178:1 -/
 @[rust_loop_body]
 def check.check_waits_loop.body
   (v : alloc.vec.Vec Memory) (v1 : alloc.vec.Vec (alloc.vec.Vec Access))
@@ -1199,7 +1195,7 @@ def check.check_waits_loop.body
   else ok (done (core.result.Result.Ok ()))
 
 /-- [rime_graph::check::check_waits]: loop 0:
-    Source: 'crates/rime-graph/src/check.rs', lines 167:4-174:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 171:4-178:1 -/
 @[rust_loop]
 def check.check_waits_loop
   (v : alloc.vec.Vec Memory) (v1 : alloc.vec.Vec (alloc.vec.Vec Access))
@@ -1213,7 +1209,7 @@ def check.check_waits_loop
     (needed, next)
 
 /-- [rime_graph::check::check_waits]:
-    Source: 'crates/rime-graph/src/check.rs', lines 164:0-174:1 -/
+    Source: 'crates/rime-graph/src/check.rs', lines 168:0-178:1 -/
 def check.check_waits
   (program : Program) (plan : Plan) (kept : order.Order) :
   Result (core.result.Result Unit check.Violation)
