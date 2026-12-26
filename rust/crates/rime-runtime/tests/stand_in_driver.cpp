@@ -891,6 +891,10 @@ CUresult CUDAAPI cuGraphNodeGetType(CUgraphNode node, CUgraphNodeType* type) {
     *type = reinterpret_cast<Node*>(node)->type;
     return CUDA_SUCCESS;
 }
+CUresult CUDAAPI cuGraphChildGraphNodeGetGraph(CUgraphNode node, CUgraph* graph) {
+    *graph = reinterpret_cast<CUgraph>(reinterpret_cast<Node*>(node)->child);
+    return *graph ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
+}
 
 CUresult CUDAAPI cuStreamBeginCapture(CUstream stream, CUstreamCaptureMode mode) {
     Guard guard(lock);

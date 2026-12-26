@@ -22,7 +22,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::codegen::machine::{Launch, ParamValue, Run, buffer_address};
+use crate::codegen::machine::{Launch, ParamValue, Pattern, Run, Words, buffer_address};
 use crate::codegen::pipeline::Defect;
 use crate::codegen::semantics::Swizzle;
 
@@ -78,6 +78,19 @@ fn swizzle(s: Swizzle) -> u32 {
     }
 }
 
+/// Each record describes all the words, including ones no CTA sampled, in constant space. The reader
+/// evaluates the same pattern at the requested element, with a full-width product for split offsets.
+fn words(Words { count, pattern }: Words) -> String {
+    let fields = match pattern {
+        Pattern::Constant(value) => format!(r#""constant","value":{value}"#),
+        Pattern::Index => r#""index""#.into(),
+        Pattern::Reversed => r#""reversed""#.into(),
+        Pattern::Alternating => r#""alternating""#.into(),
+        Pattern::Split { end } => format!(r#""split","end":{end}"#),
+    };
+    format!(r#"{{"count":{count},"pattern":{fields}}}"#)
+}
+
 /// One launch as JSON.
 fn launch(l: &Launch) -> String {
     let params: Vec<String> = l
@@ -102,10 +115,7 @@ fn launch(l: &Launch) -> String {
         .iter()
         .enumerate()
         .map(|(i, b)| {
-            let words = match &b.words {
-                Some(ws) => format!("[{}]", ws.all().map(|w| w.to_string()).collect::<Vec<_>>().join(",")),
-                None => "null".into(),
-            };
+            let words = b.words.map_or_else(|| "null".into(), words);
             format!(
                 "{{\"address\":{},\"bytes\":{},\"first\":{},\"words\":{words},\"word_bytes\":{},\"writable\":{},\"initialized\":{},\"scratch\":{}}}",
                 buffer_address(i) + b.first,

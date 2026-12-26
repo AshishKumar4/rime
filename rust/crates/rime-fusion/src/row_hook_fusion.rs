@@ -273,6 +273,8 @@ fn try_hook_gated_read_bwd(
         operands,
         results,
         estimated_saved_seconds,
+        model_flops: 0.0,
+        hardware_flops: 0.0,
     })
 }
 
@@ -430,6 +432,8 @@ fn try_hook_forward_norm_epilogue(
         operands,
         results,
         estimated_saved_seconds,
+        model_flops: 0.0,
+        hardware_flops: 0.0,
     })
 }
 
@@ -618,6 +622,8 @@ fn try_fuse_mhc_stream_mix_squares(
         operands,
         results,
         estimated_saved_seconds,
+        model_flops: 0.0,
+        hardware_flops: 0.0,
     })
 }
 
@@ -738,6 +744,8 @@ fn try_hook_mhc_collapsed_bwd(
         operands,
         results,
         estimated_saved_seconds,
+        model_flops: 0.0,
+        hardware_flops: 0.0,
     })
 }
 
@@ -831,6 +839,8 @@ fn try_hook_row_norm_bwd(
         operands,
         results,
         estimated_saved_seconds,
+        model_flops: 0.0,
+        hardware_flops: 0.0,
     })
 }
 

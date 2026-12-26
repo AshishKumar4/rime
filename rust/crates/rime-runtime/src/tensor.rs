@@ -43,13 +43,7 @@ impl Tensor {
         contract: BufferContract,
         storage: RawDeviceBuffer,
     ) -> Result<Self, RuntimeError> {
-        let address = storage.cu_deviceptr();
-        if !address.is_multiple_of(contract.dtype.element_bytes()) {
-            return Err(RuntimeError::Misaligned {
-                dtype: contract.dtype,
-                address,
-            });
-        }
+        aligned(storage.cu_deviceptr(), contract.dtype)?;
         Ok(Self { contract, storage })
     }
 
@@ -71,7 +65,7 @@ impl Tensor {
         let address = self.storage.cu_deviceptr();
         stream.submit(
             self.storage.context(),
-            &[(self.storage.clone(), true)],
+            [(&self.storage, true)],
             source.clone(),
             |raw| {
                 // SAFETY: the storage is as long as `source`, and the submission holds both.
@@ -85,8 +79,14 @@ impl Tensor {
         let bytes = self.storage.len_bytes();
         check_bytes(into.contract, into.storage.len_bytes(), bytes)?;
         let (from, to) = (self.storage.cu_deviceptr(), into.storage.cu_deviceptr());
-        let buffers = [(self.storage.clone(), false), (into.storage.clone(), true)];
-        stream.submit(self.storage.context(), &buffers, (), |raw| {
+        if from != to {
+            crate::graph::apart((from, bytes as u64), (to, bytes as u64))?;
+        }
+        let buffers = [(&self.storage, false), (&into.storage, true)];
+        stream.submit(self.storage.context(), buffers, (), |raw| {
+            if from == to {
+                return Ok(());
+            }
             // SAFETY: both hold `bytes` bytes, and the submission holds them until the copy is done.
             unsafe { sys::cuMemcpyDtoDAsync_v2(to, from, bytes, raw.cu_stream()) }.result()
         })
@@ -96,7 +96,7 @@ impl Tensor {
         let (address, bytes) = (self.storage.cu_deviceptr(), self.storage.len_bytes());
         stream.submit(
             self.storage.context(),
-            &[(self.storage.clone(), true)],
+            [(&self.storage, true)],
             (),
             |raw| {
                 // SAFETY: the storage is `bytes` long, and the submission holds it.
@@ -117,6 +117,15 @@ impl Tensor {
         let typed =
             unsafe { DeviceBuffer::<T>::from_storage_copy(self.storage.clone(), elements)? };
         stream.wait_with(|raw| typed.to_host_vec(raw))
+    }
+}
+
+/// Check the type a consumer reads, which can be wider than the allocation's element.
+pub(crate) fn aligned(address: u64, dtype: BufferDType) -> Result<(), RuntimeError> {
+    if address.is_multiple_of(dtype.element_bytes()) {
+        Ok(())
+    } else {
+        Err(RuntimeError::Misaligned { dtype, address })
     }
 }
 

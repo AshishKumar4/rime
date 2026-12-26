@@ -442,6 +442,19 @@ pub(super) fn emit_document_end_row(body: &mut Vec<String>, dst: &str, row: &str
     body.push(format!("popc.b64 {dst}, %rd_sd1;"));
 }
 
+/// Scan the keys of `row`'s document in `%r_j`. Its first key and exclusive end bound both sides of
+/// the backward's relative decays. Across a reset even a zero product times the ratio can be NaN.
+pub(super) fn emit_key_range(body: &mut Vec<String>, documents: bool, row: &str) -> String {
+    if documents {
+        emit_document_first_row(body, "%r_j", row);
+        emit_document_end_row(body, "%r_dend", row);
+        "%r_dend".into()
+    } else {
+        body.push("mov.u32 %r_j, 0;".into());
+        CHUNK.to_string()
+    }
+}
+
 /// A parallel launch's chunk `%r_cidx` (`emit_chunk_span`): its tokens in `%r_valid`, its last in `%r_last`, its
 /// first's row in `%rd_row` and the documents starting past its first row in `%rd_cstarts` (`emit_chunk_starts`);
 /// a CTA of a table's chunk past the row's last, of no tokens, exits (before any barrier or tensor memory its

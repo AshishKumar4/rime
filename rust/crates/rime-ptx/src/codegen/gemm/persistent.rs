@@ -47,7 +47,8 @@ use crate::codegen::ir::{
 };
 use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::tma::{
-    BufferDType, TmaDataType, emit_tma_swizzle, tma_atom_bytes, tma_atom_subtile_offset, tma_physical_inner_elems,
+    BufferDType, TmaDataType, emit_elected_tma_issue, emit_tma_swizzle, tma_atom_bytes, tma_atom_subtile_offset,
+    tma_physical_inner_elems,
 };
 
 /// Hopper epilogue SMEM staging geometry derived directly from the planner's reserved epilogue SMEM.
@@ -1233,7 +1234,10 @@ fn build_stage4_hopper_wgmma(
     // which warps 2..3 put in their place. Lanes with nothing to do leave.
     body.push(format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec_regs};"));
     if staging.is_empty() {
-        body.push("@!%p_t0 bra L_PROD_EXIT;".into());
+        body.push("setp.lt.u32 %p_wrap, %r_tid, 32;".into());
+        body.push("@!%p_wrap bra L_PROD_EXIT;".into());
+        body.push("elect.sync _|%p_wrap, 0xffffffff;".into());
+        body.push("@!%p_wrap bra L_PROD_EXIT;".into());
     } else {
         body.push("setp.ge.u32 %p_wrap, %r_tid, 64;".into());
         body.push("@%p_wrap bra L_PROD_SETTLE;".into());
@@ -1347,7 +1351,6 @@ fn build_stage4_hopper_wgmma(
     body.push("sub.u32 %r_cwg, %r_wg, 1;".into());
     body.push(format!("mul.lo.u32 %r_cwg_a, %r_cwg, {cwg_a_stride_bytes};"));
     if let Some(ep) = tma_ep {
-        body.push("setp.eq.u32 %p_wg0, %r_twg, 0;".into());
         if consumer_wgs > 1 {
             body.push("setp.eq.u32 %p_cwg1, %r_cwg, 1;".into());
         }
@@ -1720,7 +1723,14 @@ fn build_stage4_hopper_wgmma(
                 }
             }
             // Wait until the TMA store that last used this staging buffer finished reading SMEM.
-            body.push(format!("@%p_wg0 cp.async.bulk.wait_group.read {};", ep.bufs - 1));
+            let emit_wg_tma = |body: &mut Vec<String>, done_label: &str, issue: &dyn Fn(&mut Vec<String>)| {
+                body.push("setp.lt.u32 %p_wg0, %r_twg, 32;".into());
+                body.push(format!("@!%p_wg0 bra {done_label};"));
+                emit_elected_tma_issue(body, "%p_wg0", done_label, true, issue);
+            };
+            emit_wg_tma(&mut body, &format!("L_EP_WAIT_{s}"), &|body| {
+                body.push(format!("cp.async.bulk.wait_group.read {};", ep.bufs - 1));
+            });
             emit_wg_bar_sync(&mut body, consumer_wgs, &format!("PRE_{s}"));
             if ep.bufs > 1 {
                 body.push(format!("mad.lo.u32 %r_ep_src, %r_ep_buf, {}, %r_ep_wg_base;", ep.sub_bytes));
@@ -1743,11 +1753,13 @@ fn build_stage4_hopper_wgmma(
             } else {
                 body.push(format!("add.u32 %r_ep_col, %r_gc_tile, {col_off};"));
             }
-            body.push(
-                "@%p_wg0 cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%rd_tmap_out, {%r_ep_col, %r_ep_row}], [%r_ep_src];"
-                    .into(),
-            );
-            body.push("@%p_wg0 cp.async.bulk.commit_group;".into());
+            emit_wg_tma(&mut body, &format!("L_EP_TMA_{s}"), &|body| {
+                body.push(
+                    "cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%rd_tmap_out, {%r_ep_col, %r_ep_row}], [%r_ep_src];"
+                        .into(),
+                );
+                body.push("cp.async.bulk.commit_group;".into());
+            });
             if ep.bufs > 1 {
                 body.push("xor.b32 %r_ep_buf, %r_ep_buf, 1;".into());
             }
@@ -1798,7 +1810,11 @@ fn build_stage4_hopper_wgmma(
 
     body.push("L_CONS_DONE:".into());
     if tma_ep.is_some() {
-        body.push("@%p_wg0 cp.async.bulk.wait_group 0;".into());
+        body.push("setp.lt.u32 %p_wg0, %r_twg, 32;".into());
+        body.push("@!%p_wg0 bra L_EP_DRAIN;".into());
+        emit_elected_tma_issue(&mut body, "%p_wg0", "L_EP_DRAIN", true, |body| {
+            body.push("cp.async.bulk.wait_group 0;".into());
+        });
     }
     if req.uses_pdl {
         body.push(format!("bar.sync 1, {consumer_threads};"));
@@ -2634,7 +2650,9 @@ fn build_stage4_mma_sync(
 
     if uses_tma {
         body.push("L_SM120_PROD:".into());
-        body.push("setp.eq.u32 %p_p0, %r_tid, 128;".into());
+        body.push("setp.eq.u32 %p_p0, %r_w, 4;".into());
+        body.push("@!%p_p0 bra L_EXIT;".into());
+        body.push("elect.sync _|%p_p0, 0xffffffff;".into());
         body.push("@!%p_p0 bra L_EXIT;".into());
         WsRing::start(&mut body);
         if plan.persistent {

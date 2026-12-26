@@ -555,13 +555,14 @@ inductive codegen.ir.MmaDType where
 | MxFp4 : codegen.ir.MmaDType
 
 /-- [rime_ptx::codegen::attention::plan::BackwardMakes]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 113:0-120:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 113:0-123:1
     Visibility: public -/
 structure codegen.attention.plan.BackwardMakes where
   key_grads : Bool
   query_grads : Bool
   delta_of_output : Bool
   adds_query_grads : Bool
+  ordered_band : Bool
 
 /-- [rime_ptx::codegen::attention::plan::AttentionPlanRequest]
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 68:0-106:1
@@ -614,7 +615,7 @@ inductive codegen.ir.SwizzleMode where
 | B128 : codegen.ir.SwizzleMode
 
 /-- [rime_ptx::codegen::attention::plan::AttentionLaunchPlan]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 152:0-174:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 160:0-182:1
     Visibility: public -/
 structure codegen.attention.plan.AttentionLaunchPlan where
   family : codegen.legalize.NvidiaIsaFamily
@@ -637,7 +638,7 @@ structure codegen.attention.plan.AttentionLaunchPlan where
   swizzle : codegen.ir.SwizzleMode
 
 /-- [rime_ptx::codegen::attention::plan::PrefillTileConfig]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 178:0-211:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 186:0-221:1
     Visibility: public -/
 structure codegen.attention.plan.PrefillTileConfig where
   family : codegen.legalize.NvidiaIsaFamily
@@ -658,9 +659,10 @@ structure codegen.attention.plan.PrefillTileConfig where
   staged_key_bytes : Std.U32
   values_in_key : Bool
   split_grads : Bool
+  ordered_band : Bool
 
 /-- [rime_ptx::codegen::attention::plan::PrefillResources]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 251:0-256:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 283:0-288:1
     Visibility: public -/
 structure codegen.attention.plan.PrefillResources where
   smem_bytes : Std.U32
