@@ -4126,7 +4126,7 @@ def GemmPlanOk (p : codegen.gemm.plan.GemmLaunchPlan)
   (MultipliesTiles req → facts.family = .BlackwellTcgen05Tmem → 32 ≤ p.tmem_columns.val) ∧
   (MultipliesTiles req → req.kind ≠ .GroupedTgmm → facts.family = .HopperWgmmaTma →
     p.threads_per_block.val = (1 + p.warpgroups.val) * 128) ∧
-  (facts.family = .HopperWgmmaTma → p.cluster_ctas.val = 2 → p.persistent = true ∧ p.pingpong = false) ∧
+  (facts.family = .HopperWgmmaTma → p.cluster_ctas.val = 1) ∧
   (p.uses_tma = true → TensorCores facts.family → ¬ MnTgmm req →
     p.swizzle ≠ .None ∨ gemmTileBytesNat req.dtype p.tile_k.val ≤ 16) ∧
   (req.requested_splits.val > 0 → p.splits = req.requested_splits) ∧
@@ -4565,7 +4565,7 @@ private theorem plan_splitk_gemv_spec
     hs1, hact, hpdl, hclc,
     fun h => absurd h hngrp, fun h => absurd h.1 hntg, fun _ _ => trivial,
     fun h => absurd h hnmt, fun h => absurd h hnmt,
-    fun _ h => by simp at h, (fun h => by cases h), hasked, fun _ => hgrid_rows, hnumbered⟩
+    fun _ => rfl, (fun h => by cases h), hasked, fun _ => hgrid_rows, hnumbered⟩
 
 @[step]
 private theorem linear_ce_summary_scratch_bytes_spec
@@ -5615,78 +5615,8 @@ private theorem plan_linear_ce_merge_spec (req : codegen.gemm.plan.GemmPlanReque
           Nat.zero_le _, by decide, Or.inl rfl, by decide, by decide, by omega, hpdl, hclc,
           (fun h => by rw [hkind] at h; rcases h with h | h <;> cases h),
           (fun h => absurd (hkind.symm.trans h.1) (by simp)), fun _ _ => trivial,
-          fun h => absurd h hnmt, fun h => absurd h hnmt, fun _ h => by simp at h, (fun h => by cases h),
+          fun h => absurd h hnmt, fun h => absurd h hnmt, fun _ => rfl, (fun h => by cases h),
           fun h => whole_as_asked h hwhole, (fun h => by rw [hkind] at h; rcases h with h | h <;> cases h), by decide⟩
-
-set_option linter.unusedSimpArgs false in
-/-- A Hopper tile shares its B down M only where a persistent launch walks tiles both consumer warpgroups multiply. -/
-@[step]
-private theorem hopper_shares_b_spec (req : codegen.gemm.plan.GemmPlanRequest)
-    (exec_family : codegen.legalize.NvidiaIsaFamily) (facts : codegen.legalize.NvidiaTargetFacts)
-    (tile_m tile_n tile_k warpgroups : Std.U32) (pingpong persistent : Bool)
-    (loaded : codegen.gemm.plan.GemmRows) (raw_bytes : Std.U32) :
-    codegen.gemm.plan.hopper_shares_b req exec_family facts tile_m tile_n tile_k warpgroups pingpong persistent
-        loaded raw_bytes ⦃ b => b = true → persistent = true ∧ pingpong = false ⦄ := by
-  unfold codegen.gemm.plan.hopper_shares_b
-  cases persistent
-  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]
-  cases pingpong
-  swap
-  · simp only [↓reduceIte, WP.spec_ok, Bool.false_eq_true, false_implies]
-  simp only [↓reduceIte, Bool.false_eq_true]
-  -- A persistent walk of cooperative tiles: whatever the rest decides, the claim holds.
-  have hfam : (match exec_family with
-      | .AmpereAdaMmaSync => ok false | .HopperWgmmaTma => ok true
-      | .BlackwellTcgen05Tmem => ok false | .BlackwellConsumerMmaTma => ok false) ⦃ _ => True ⦄ := by
-    cases exec_family <;> simp only [WP.spec_ok]
-  have hkind : (match req.kind with
-      | .Dense => ok true | .GroupedGmm => ok false | .GroupedTgmm => ok false | .SplitKGemv => ok false
-      | .SplitKGemvMerge => ok false | .LinearCe => ok false | .LinearCeMerge => ok false) ⦃ _ => True ⦄ := by
-    cases req.kind <;> simp only [WP.spec_ok]
-  have hscale : (match req.scale_mode with
-      | .None => ok true | .StepScales1x128 => ok false | .BlockScaledMxFp8 => ok false
-      | .BlockScaledNvFp4 => ok false | .WeightOnlyMxFp8 => ok false | .WeightOnlyNvFp4 => ok false) ⦃ _ => True ⦄ := by
-    cases req.scale_mode <;> simp only [WP.spec_ok]
-  have hgather : (match req.gather_mode with
-      | .None => ok true | .GatheredRows => ok false | .GatheredSteps => ok false
-      | .GatheredBoth => ok false) ⦃ _ => True ⦄ := by
-    cases req.gather_mode <;> simp only [WP.spec_ok]
-  apply WP.spec_bind hfam
-  intro b _
-  cases b
-  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]
-  simp only [↓reduceIte]
-  apply WP.spec_bind hkind
-  intro b _
-  cases b
-  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]
-  simp only [↓reduceIte]
-  apply WP.spec_bind hscale
-  intro b _
-  cases b
-  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]
-  simp only [↓reduceIte]
-  apply WP.spec_bind hgather
-  intro b _
-  cases b
-  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]
-  simp only [↓reduceIte]
-  step as ⟨gated⟩
-  cases gated
-  swap
-  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]
-  simp only [Bool.false_eq_true, ↓reduceIte]
-  split_ifs
-  all_goals try simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]
-  step as ⟨n16⟩
-  cases n16
-  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]
-  simp only [↓reduceIte]
-  step as ⟨k16⟩
-  cases k16
-  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, false_implies]
-  simp only [↓reduceIte, WP.spec_ok]
-  exact fun _ => trivial
 
 set_option maxHeartbeats 1600000 in
 private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
@@ -5784,17 +5714,7 @@ private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
   simp only [try_branch_ok, bind_ok]
   dsimp only at hs
   obtain ⟨⟨hst1, hst6, hsb, hsbmod, hfit, hexact, hsummary, hsmax⟩, htk⟩ := hs
-  step as ⟨shares, hshares⟩
-  have hshared : (if shares = true then ok 2#u32 else ok cluster_ctas) ⦃ cl =>
-      1 ≤ cl.val ∧ cl.val ≤ 2 ∧ (f = .HopperWgmmaTma → cl.val = 2 → persistent = true ∧ pingpong = false) ⦄ := by
-    cases shares
-    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-      exact ⟨hcl1, hcl2, fun h h2 => absurd (hcl_one (Or.inl h)) (by omega)⟩
-    · simp only [↓reduceIte, WP.spec_ok]
-      exact ⟨by decide, by decide, fun _ _ => hshares rfl⟩
-  apply WP.spec_bind hshared
-  rintro cluster_ctas1 ⟨hc1, hc2, hchop⟩
-  apply WP.spec_bind (gemm_grid_spec req f facts tile_m tile_n tile_k cluster_ctas1 persistent hm hn hk htm htn htk hc1 hc2)
+  apply WP.spec_bind (gemm_grid_spec req f facts tile_m tile_n tile_k cluster_ctas persistent hm hn hk htm htn htk hcl1 hcl2)
   intro rg hg
   cases rg with
   | Err e => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
@@ -5806,13 +5726,13 @@ private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
   simp only [WP.spec_ok, GemmPlanOk]
   refine ⟨⟨trivial, by omega, fun _ => htm, fun h => absurd h.2 hnot_wo, htn, htk, hst1, hst6,
     fun _ => ⟨hsb, hsbmod, hfit, hexact, fun h hn => hsummary h (hsync hn), hsmax⟩, ?_,
-    hc1, hc2, fun h => hcg1 (hcg_gather h), fun h => hcg1 (hcg_kind h), hsteps, ?_,
+    hcl1, hcl2, fun h => hcg1 (hcg_gather h), fun h => hcg1 (hcg_kind h), hsteps, ?_,
     by omega, hth1024, hthmax, by omega, fun h => absurd h hnot_gemv.1, fun _ => ⟨hth128, hthmod⟩,
     hcmax, hc512, hturns, hb1, hs1, hact, hpdl, hclc,
     fun h => ⟨(hgrp h).2, hpersist h⟩, ?_, ?_,
     fun _ h => hc32 (by rw [hcores (Or.inr h)]; exact h),
     fun _ hne h => hthwg (by rw [hcores (Or.inl h)]; exact h) hne,
-    fun h h2 => hchop (by rw [hcores (Or.inl h)]; exact h) h2,
+    fun h => hcl_one (Or.inl (by rw [hcores (Or.inl h)]; exact h)),
     fun hl h hmn => hlegal hl (by rw [hcores h]; exact h) hmn, hasked,
     (fun h => by rcases h with h | h; exacts [absurd h hnot_gemv.1, absurd h hnot_gemv.2]), hnumbered⟩,
     fun h hmn => (hkminor h (hboth h (Or.inl hmn))).1⟩
@@ -6016,7 +5936,7 @@ private theorem plan_weight_only_gmm_spec
             (fun h => by rw [hgm] at h; cases h), (fun _ => ⟨by decide, by decide⟩),
             Nat.zero_le _, by decide, Or.inl rfl, by decide, by decide, hact1, hpdl, hclc,
             (fun _ => ⟨rfl, rfl⟩), (fun h => absurd (hgm.symm.trans h.1) (by simp)), (fun _ _ => rfl),
-            (fun h => absurd h hnmt), (fun h => absurd h hnmt), (fun _ h => by simp at h), (fun h => by cases h),
+            (fun h => absurd h hnmt), (fun h => absurd h hnmt), (fun _ => rfl), (fun h => by cases h),
             (fun h => whole_as_asked h hwhole),
             (fun h => by rw [hgm] at h; rcases h with h | h <;> cases h), by decide⟩
         simp only [WP.spec_ok]

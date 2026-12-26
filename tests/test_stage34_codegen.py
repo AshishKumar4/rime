@@ -671,9 +671,9 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     )
     assert plan_tgmm_det["splits"] == 1
 
-    # Hopper persistent 2x1 cluster cooperative plan + CLC rejection on sm_90a + odd-N non-persistent cluster=1.
+    # Hopper persistent ping-pong plan + CLC rejection on sm_90a + odd-N non-persistent cluster=1.
     plan_h100 = rime.codegen_plan_gemm_launch("sm_90a", 1024, 1024, 1024, persistent=True)
-    assert plan_h100["cluster_ctas"] == 2 and plan_h100["pingpong"] is False and plan_h100["warpgroups"] == 2
+    assert plan_h100["cluster_ctas"] == 1 and plan_h100["pingpong"] is True and plan_h100["warpgroups"] == 2
     plan_h100_odd = rime.codegen_plan_gemm_launch("sm_90a", 256, 128, 64, persistent=False)
     assert plan_h100_odd["cluster_ctas"] == 1
     with pytest.raises(ValueError):
