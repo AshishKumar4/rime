@@ -4031,6 +4031,13 @@ mod tests {
             })
             .unwrap();
             assert_eq!(compiled.launches[0].tma_descriptors.len(), 3);
+            assert!(
+                compiled.launches[0].tma_descriptors.iter().all(|d| d.data_type == 7),
+                "fp32 attention ({precision}) on sm_{}{} must use exact Float32 (7) TMA descriptors, never lossy TFloat32 (11): {:?}",
+                device.sm_major,
+                device.sm_minor,
+                compiled.launches[0].tma_descriptors.iter().map(|d| d.data_type).collect::<Vec<_>>(),
+            );
         }
 
         // 3. Feasible tight SMEM budget on H100 D=128 automatically steps down stages/block_kv
@@ -4763,6 +4770,16 @@ mod tests {
             assert!(
                 (1..=2).contains(&compiled.launches.len()),
                 "D=256 split_grads RoPE backward emits 1 or 2 launches"
+            );
+            assert!(
+                compiled.launches.iter().all(|launch| {
+                    launch
+                        .tma_descriptors
+                        .iter()
+                        .filter(|d| d.element_byte_width == 4)
+                        .all(|d| d.data_type == 7)
+                }),
+                "FP32 dO/dQ TMA descriptors on sm_{sm_major}{sm_minor} must use exact Float32 (7), never lossy TFloat32 (11)"
             );
 
             // Full-occupancy causal D=256 split_grads RoPE (`B=8, S=512, Hq=16, Hkv=4` -> 256 CTAs):

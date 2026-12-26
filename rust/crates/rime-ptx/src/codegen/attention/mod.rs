@@ -1474,8 +1474,16 @@ fn build_attention_formal_abi(
         // `dQ`'s box of fp32 words, a line of its swizzle wide, which the walk adds into (`bwd::dq_tile`).
         if let Some(param) = roles.iter().position(|role| matches!(role, Role::TmaOutput(0))) {
             let (swizzle, _) = bwd::dq_tile(spec);
-            let words = map_of(MmaDType::Tf32, param as u8, spec.block_q, spec.head_cols(), swizzle)?;
-            tma_expectations.push(crate::codegen::abi::FormalTmaExpectation { data_type: TmaDataType::Float32, ..words });
+            tma_expectations.push(map_of(MmaDType::Tf32, param as u8, spec.block_q, spec.head_cols(), swizzle)?);
+        }
+        // Attention reads full 32-bit IEEE FP32 words from SMEM (`emit_tf32_split` for `precision="highest"`,
+        // `emit_halves_tiles_bar` for FP32 `dO` `split_grads`, and RNA `emit_tf32_round_tile` for default
+        // TF32). Hardware `TFloat32` (`11`) TMA descriptors truncate the low 13 mantissa bits during GMEM->SMEM
+        // copy on Hopper/Blackwell silicon, so every 4-byte float attention map must use exact `Float32` (`7`).
+        for exp in &mut tma_expectations {
+            if exp.data_type == TmaDataType::TFloat32 {
+                exp.data_type = TmaDataType::Float32;
+            }
         }
     }
 
