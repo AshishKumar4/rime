@@ -40,10 +40,14 @@ struct Shares {
 }
 
 impl Shares {
-    /// Threads along the part's innermost dimension: one for each whole vector, and one for each step left over.
+    /// One thread for each whole vector and one for each step left over.
+    fn vectors(extent: u64, lanes: u64) -> u64 {
+        extent / lanes + extent % lanes
+    }
+
     fn along(&self, part: &Part) -> u64 {
         let extent = part.dims.last().copied().unwrap_or(1);
-        if self.folds || self.axis.is_none() { extent } else { extent / self.lanes + extent % self.lanes }
+        if self.folds { extent } else { Self::vectors(extent, self.lanes) }
     }
 }
 
@@ -67,70 +71,58 @@ fn shares(part: &Part, loops: &Loops, (sums, device): (bool, u64)) -> Shares {
     let kept = part.dims.len();
     let loads = || {
         part.nodes.iter().filter_map(|node| match node {
-            Node::Load { input, at } => Some((at, loops.inputs[*input].ty.bytes())),
+            Node::Load { input, at } => Some((at, &loops.inputs[*input])),
             _ => None,
         })
     };
     // The bytes of the largest input of which loads read whole vectors along `axis`.
     let widest = |axis: usize, needs: &[Needs]| {
-        let inputs = part.nodes.iter().filter_map(|node| match node {
-            Node::Load { input, at } => Some((at, &loops.inputs[*input])),
-            _ => None,
-        });
-        let whole = inputs.filter(|(at, buffer)| is_vector(at, axis, VECTOR / buffer.ty.bytes(), needs));
+        let whole = loads().filter(|(at, buffer)| is_vector(at, axis, VECTOR / buffer.ty.bytes(), needs));
         whole.map(|(_, buffer)| buffer.count.saturating_mul(buffer.ty.bytes())).max().unwrap_or(0)
     };
-    let stores = || part.stores.iter().map(|store| (&store.at, loops.outputs[store.output].ty.bytes()));
+    let stores = || part.stores.iter().map(|store| (&store.at, &loops.outputs[store.output]));
     // The smallest elements that lie side by side along it fill a vector with the most steps.
     let lanes = |axis: usize, extent: u64, needs: &[Needs]| {
         let side_by_side = loads().chain(stores()).filter(|(at, _)| factor(at, axis, needs) == Some(1));
-        let lanes = side_by_side.map(|(_, bytes)| VECTOR / bytes).max().unwrap_or(1);
+        let lanes = side_by_side.map(|(_, buffer)| VECTOR / buffer.ty.bytes()).max().unwrap_or(1);
         if lanes <= extent { lanes } else { 1 }
     };
     let warp = part.fold.as_ref().is_some_and(|fold| !fold.joined.is_empty() && !fold.dims.is_empty());
     let fold = part.fold.as_ref().and_then(|fold| fold.dims.last()).copied();
     let along_fold = kept + part.fold.as_ref().map_or(0, |fold| fold.dims.len()).saturating_sub(1);
-    // Vectors go along the fold where that is what the most bytes are read side by side along, as a row's are that a
-    // fold takes; along the part's last counter where that is, as a matrix's columns are that a row is folded with.
-    let along_it = fold.and_then(|extent| {
-        let columns = kept.checked_sub(1).map_or(0, |axis| widest(axis, &needs(part, Some(axis))));
-        let needs = needs(part, Some(along_fold));
-        let whole = widest(along_fold, &needs);
-        Some(lanes(along_fold, extent, &needs)).filter(|lanes| *lanes > 1 && whole > 0 && whole >= columns)
-    });
-    let (axis, lanes, folds) = if let Some(lanes) = along_it {
-        (Some(along_fold), lanes, true)
-    } else if warp {
-        // A step stores one element, from one thread of the warp.
-        (None, 1, false)
-    } else if let Some(extent) = part.dims.last() {
-        // A thread that stores several elements one by one keeps others from storing them as one.
-        let needs = needs(part, Some(kept - 1));
+    // Vectorizing the output gives several columns to one thread. Consider that direction only if
+    // enough independent threads remain to fill the device. Vectorizing the reduction itself leaves
+    // the number of threads unchanged, including for a short row times a large matrix.
+    let outer: u64 = part.dims.iter().rev().skip(1).product();
+    let columns = part.dims.split_last().filter(|_| !warp).and_then(|(&extent, prefix)| {
+        let axis = prefix.len();
+        let needs = needs(part, Some(axis));
+        let width = lanes(axis, extent, &needs);
+        if width == 1 || outer.saturating_mul(Shares::vectors(extent, width)) < device {
+            return None;
+        }
         let whole = part.stores.iter().all(|store| {
             let ty = loops.outputs[store.output].ty;
             let alike = store.when.is_none_or(|when| !needs[when].axis);
             let has = store.by.is_none_or(|by| sums && (by, ty) == (Binary::Add, Ty::F32));
-            alike && has && is_vector(&store.at, kept - 1, VECTOR / ty.bytes(), &needs)
+            alike && has && is_vector(&store.at, axis, VECTOR / ty.bytes(), &needs)
         });
-        // A vector's steps one after another in a thread, where the device has threads idle, are each a wait that
-        // another thread would have had at once: a step a thread, unless vectors still leave none idle. A vector is of
-        // all its lanes, which its loads and stores move at once.
-        let all: u64 = part.dims.iter().product();
-        let vector = if whole { lanes(kept - 1, *extent, &needs) } else { 1 };
-        // A fold's lanes are no such waits where each load that moves along the counter is of whole vectors: each turn
-        // of the fold loads a vector's elements at once, as many bytes as its threads apart would. Its vectors still
-        // take more than a block, which a part of a block's steps would be one phase of (`BLOCK`).
-        let moves = |at: &Index| factor(at, kept - 1, &needs) != Some(0);
-        let at_once = part.fold.is_some()
-            && all / vector > super::BLOCK
-            && loads().filter(|(at, _)| moves(at)).all(|(at, bytes)| is_vector(at, kept - 1, VECTOR / bytes, &needs));
-        let vector = if all / vector < device && !at_once { 1 } else { vector };
-        (Some(kept - 1), vector, false)
+        whole.then(|| (axis, width, widest(axis, &needs)))
+    });
+    let along_it = fold.and_then(|extent| {
+        let needs = needs(part, Some(along_fold));
+        let whole = widest(along_fold, &needs);
+        let width = lanes(along_fold, extent, &needs);
+        (width > 1 && whole > 0 && whole >= columns.map_or(0, |(_, _, bytes)| bytes)).then_some(width)
+    });
+    let (axis, lanes, folds) = if let Some(width) = along_it {
+        (Some(along_fold), width, true)
+    } else if let Some((axis, width, _)) = columns {
+        (Some(axis), width, false)
     } else {
         (None, 1, false)
     };
     let mut found = Shares { axis, folds, lanes, threads: 0, warp };
-    let outer: u64 = part.dims.iter().rev().skip(1).product();
     found.threads = outer.saturating_mul(found.along(part)).saturating_mul(if warp { WARP } else { 1 });
     found
 }
@@ -140,16 +132,6 @@ const WARP: u64 = 32;
 
 /// Turns of a loop whose loads a thread puts in flight together, each turn's before it uses any.
 const AHEAD: u64 = 4;
-
-impl Ty {
-    /// Width of a column fold in units of the loads issued before the first use. A vector of eight
-    /// columns and four loads in flight needs twice as many pieces to expose one load per resident
-    /// thread. Rows whose stride breaks vector alignment use one column per thread.
-    pub fn column_groups(self, columns: u64) -> u64 {
-        let lanes = VECTOR / self.bytes();
-        if columns.is_multiple_of(lanes) { lanes.div_ceil(AHEAD) } else { 1 }
-    }
-}
 
 /// A part whose threads of a warp share each step's fold.
 struct Warp {
