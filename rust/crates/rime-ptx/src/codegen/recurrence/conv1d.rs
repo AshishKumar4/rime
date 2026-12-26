@@ -574,7 +574,6 @@ fn conv1d_fwd_planned(
     }
     let layout = derive_conv1d_layout(spec, facts, false)?;
     let req = spec.req;
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let (count, channels) = (req.conv_width, req.value_dim);
     let hist = count - 1;
     let (threads, vec) = (layout.threads, layout.vec);
@@ -616,7 +615,7 @@ fn conv1d_fwd_planned(
     }
     kernel_name.push_str(&spec.params_tag());
     kernel_name.push('_');
-    kernel_name.push_str(arch);
+    kernel_name.push_str(&spec.target_sm.to_string());
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let s32_mask = dtype_bit(BufferDType::S32);
@@ -1425,7 +1424,6 @@ fn conv1d_bwd_planned(
     }
     let layout = derive_conv1d_layout(spec, facts, true)?;
     let req = spec.req;
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let (count, channels) = (req.conv_width, req.value_dim);
     let hist = count - 1;
     let (threads, vec) = (layout.threads, layout.vec);
@@ -1470,7 +1468,7 @@ fn conv1d_bwd_planned(
     }
     kernel_name.push_str(&spec.params_tag());
     kernel_name.push('_');
-    kernel_name.push_str(arch);
+    kernel_name.push_str(&spec.target_sm.to_string());
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let s32_mask = dtype_bit(BufferDType::S32);
@@ -1879,7 +1877,6 @@ fn conv1d_bwd_sums_planned(
     }
     let layout = derive_conv1d_layout(spec, facts, true)?;
     let req = spec.req;
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let (count, channels) = (req.conv_width, req.value_dim);
     let slots = conv1d_sum_slots(req);
     let programs = req.batch.checked_mul(layout.spans).ok_or(RecurrencePlanError::InvalidDimensions)?;
@@ -1895,7 +1892,7 @@ fn conv1d_bwd_sums_planned(
         kernel_name.push_str(&format!("_p{}", piece.width));
     }
     kernel_name.push('_');
-    kernel_name.push_str(arch);
+    kernel_name.push_str(&spec.target_sm.to_string());
     let taps_mask = dtype_bit(io_to_buffer_dtype(spec.taps_dtype));
     let bias_mask = dtype_bit(io_to_buffer_dtype(spec.bias_dtype));
     let d_any = DimConstraint::AnyPos;

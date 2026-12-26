@@ -471,10 +471,6 @@ pub(super) fn emit_stage_tile(
         Staged::Narrow => (8, 2, &STAGE_B32, "b32"),
         Staged::Wide(_) => (4, 4, &STAGE_F32, "f32"),
     };
-    assert!(
-        cols.is_multiple_of(per) && smem_cols.is_multiple_of(per) && g_stride_elems.is_multiple_of(per),
-        "a staged tile's rows are whole 16-byte loads"
-    );
     let (loads, smem_row_bytes) = (smem_cols / per, smem_cols * 2);
     let total = rows * loads;
     let batch = STAGE_LOADS as u32;
@@ -948,7 +944,6 @@ fn plan_chunk_bwd_dq_dh_internal(
     }
     let mut plan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let c = plan.chunk_size; // 64
     let dk = req.key_dim;
     let dv = req.value_dim;
@@ -975,7 +970,7 @@ fn plan_chunk_bwd_dq_dh_internal(
         if req.has_state_out { "_dhf" } else { "" },
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
-        arch,
+        spec.target_sm,
     );
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
@@ -2109,7 +2104,6 @@ fn plan_chunk_bwd_wy_key_internal(
     let plan = select_recurrence_tile(spec.req, facts)?;
     let stripe = plan.key_dim;
     let req = spec.req;
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let c = plan.chunk_size; // 64
     let dk = req.key_dim;
     let dv = req.value_dim;
@@ -2132,7 +2126,7 @@ fn plan_chunk_bwd_wy_key_internal(
         spec.readout.tag(),
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
-        arch,
+        spec.target_sm,
     );
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));

@@ -325,7 +325,7 @@ fn planned_chunk_launch(
         k_outer_box: 1,
         v_outer_box: 1,
     };
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
+    let arch = spec.target_sm;
     let (table, readout) = (table_tag(spec), spec.readout.tag());
     let kernel_name = format!(
         "rime_rec_{}_{}_{}{}_c{CHUNK}_h{}k{}_dk{}_dv{}{shape}{table}{readout}{}{}{}_{arch}",
