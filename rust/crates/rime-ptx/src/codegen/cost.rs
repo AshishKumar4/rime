@@ -244,8 +244,8 @@ type TileTriple = (u32, u32, u32);
 
 struct RankedGemmTiles {
     own_err: Option<GemmPlanError>,
-    /// Legal tile overrides sorted stably by CM02 rank key (`None` denotes the planner's own
-    /// un-overridden `req`, inserted first so ties preserve the planner's default tile).
+    /// Legal tile overrides sorted stably by CM02 rank key, then by the deeper ring and the fewer K steps (`None`
+    /// denotes the planner's own un-overridden `req`, inserted first so it stands at a full tie).
     tiles: Vec<Option<TileTriple>>,
 }
 
@@ -285,18 +285,25 @@ fn rank_dense_gemm_tiles(
     // a narrower swizzle, or none, which TMA fills and the tensor cores read in more and narrower pieces a step than
     // the price counts, so it prices every K tile alike and a tie kept the narrowest. A tile of part rows ranks after
     // every tile of whole ones: an H100 ran 128 x 256 tiles at K tiles of 16 and 32 at 0.56 and 0.93 of its rate at 64,
-    // and 64-row products at 48 (96-byte rows) at 0.67 of their rate at 128 (row 19609).
+    // and 64-row products at 48 (96-byte rows) at 0.67 of their rate at 128 (row 19609). An N-minor B whose stage rows
+    // lie in a 32-byte swizzle, or none, ranks after those whose rows lie in 64 bytes or more: an H100 ran 2112 x 6144 x
+    // 4096 at 128 x 208 (416-byte rows) at 0.66 of the rate of 128 x 200 with B K-minor, and 192- and 320-row products of
+    // 6144 columns at 64 x 144 and 128 x 144 at 0.52 and 0.70 of the price's rate, where rows of 64 bytes ran at it.
     let row_k = 1024 / req.dtype.element_bits();
-    let part_rows = |plan: &GemmLaunchPlan| {
+    let part_rows = |plan: &GemmLaunchPlan, b_swizzle: Option<SwizzleMode>| {
         matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem)
-            && req.k >= row_k
-            && !plan.tile_k.is_multiple_of(row_k)
+            && ((req.k >= row_k && !plan.tile_k.is_multiple_of(row_k))
+                || b_swizzle.is_some_and(|swizzle| swizzle.bytes() < SwizzleMode::B64.bytes()))
     };
-    let mut scored: Vec<(bool, f64, Option<TileTriple>)> = Vec::new();
+    // At a tie the deeper ring ranks first, then the fewer K steps. A price counts a program's steps' waits (`chained`)
+    // only where they outlast its streaming, though each step hands a slot from producer to consumer and back: a few-row
+    // product's K tiles of 64 and 128 price alike, and an H100 ran a 64-row 4096 x 4096 one 1.24 times as long at 64.
+    let walk = |plan: &GemmLaunchPlan| (std::cmp::Reverse(plan.stages), req.k.div_ceil(plan.tile_k));
+    let mut scored: Vec<(bool, f64, (std::cmp::Reverse<u32>, u32), Option<TileTriple>)> = Vec::new();
     let (own_err, own_tma) = match derive_gemm_plan_for_layout(req, *facts, b_layout, reads) {
-        Ok((plan, _)) => {
+        Ok((plan, b_swizzle)) => {
             if let Some(key) = gemm_plan_rank_key(&req, &plan, facts)? {
-                scored.push((part_rows(&plan), key, None));
+                scored.push((part_rows(&plan, b_swizzle), key, walk(&plan), None));
                 (None, (plan.uses_tma, plan.b_uses_tma))
             } else {
                 return Ok(RankedGemmTiles { own_err: None, tiles: vec![None] });
@@ -372,7 +379,7 @@ fn rank_dense_gemm_tiles(
                     requested_tile_k: tile_k,
                     ..req
                 };
-                let Ok((plan, _)) = derive_gemm_plan_for_layout(asked, *facts, b_layout, reads)
+                let Ok((plan, b_swizzle)) = derive_gemm_plan_for_layout(asked, *facts, b_layout, reads)
                 else {
                     continue;
                 };
@@ -382,21 +389,21 @@ fn rank_dense_gemm_tiles(
                     continue;
                 }
                 if let Some(key) = gemm_plan_rank_key(&asked, &plan, facts)? {
-                    scored.push((part_rows(&plan), key, Some((tile_m, tile_n, tile_k))));
+                    scored.push((part_rows(&plan, b_swizzle), key, walk(&plan), Some((tile_m, tile_n, tile_k))));
                 }
             }
         }
     }
 
-    scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-    let tiles = scored.into_iter().map(|(_, _, tile)| tile).collect();
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let tiles = scored.into_iter().map(|(_, _, _, tile)| tile).collect();
     Ok(RankedGemmTiles { own_err, tiles })
 }
 
 /// `req` with the tile whose plan has the lowest CM02 rank key among legal plans accepted by
-/// `derive_gemm_plan_for_layout` and `admit`. Sides that `req` states stay, and at the same rank
-/// key so does the planner's own tile (also returned directly when all three tile sides are pinned
-/// or when the kind has no CM02 price). The planner's or `admit`'s error stands when no legal
+/// `derive_gemm_plan_for_layout` and `admit`. Sides that `req` states stay; at the same rank key the
+/// deeper ring, then the fewer K steps, then the planner's own tile ranks first (also returned
+/// directly when all three tile sides are pinned or when the kind has no CM02 price). The planner's or `admit`'s error stands when no legal
 /// admitted tile exists.
 pub fn cheapest_gemm_request_for_layout(
     req: GemmPlanRequest,
@@ -461,7 +468,7 @@ pub fn cheapest_gemm_request_for_layout(
 }
 
 /// `req` with the tile whose plan has the lowest rank key, of those the planner allows. Sides that `req` states stay, and
-/// at the same rank key so does the planner's own tile, which is also the answer for kinds that have no price. The
+/// ties rank as `cheapest_gemm_request_for_layout` ranks them; the planner's own tile answers for kinds that have no price. The
 /// planner's error stands only where no tile is legal.
 pub fn cheapest_gemm_request(
     req: GemmPlanRequest,
@@ -1877,6 +1884,52 @@ mod tests {
             assert!(found >= 64 && found.is_multiple_of(64), "{m}x{n}x{k}: K tile {found}");
         }
         assert_eq!(tile_k(GemmPlanRequest { persistent: true, requested_tile_k: 16, ..request(4160, 24576, 4096) }), 16);
+    }
+
+    /// An H100's products with B `[K, N]` take N tiles whose rows lie in a swizzle of 64 bytes or more: 128 x 208 (a
+    /// 32-byte swizzle) ran 2112 x 6144 x 4096 at two thirds of the rate of 128 x 200 with B K-minor.
+    #[test]
+    fn an_h100_product_takes_n_minor_b_rows_of_64_bytes_or_more() {
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        for (m, n, k) in [(2112, 6144, 4096), (320, 6144, 4096), (192, 6144, 4096), (64, 6144, 4096)] {
+            let req = GemmPlanRequest { persistent: true, ..request(m, n, k) };
+            let (_, plan, b_swizzle) =
+                cheapest_gemm_request_for_layout(req, &h100, (true, 1), GemmReads::NONE, |_, _| Ok(())).unwrap();
+            let bytes = b_swizzle.unwrap().bytes();
+            assert!(bytes >= 64, "{m}x{n}x{k}: {}x{}x{} lies in {bytes}-byte rows", plan.tile_m, plan.tile_n, plan.tile_k);
+        }
+    }
+
+    /// A decode's persistent products price K tiles of 64 and 128 alike on an H100, their steps' waits hidden in the price
+    /// under their streaming; at 64 a 64-row 4096 x 4096 product ran 1.24 times as long as at 128 with rings as deep,
+    /// each step a slot handed from producer to consumer and back. At a tie the deeper ring, then the fewer K steps, rank
+    /// first.
+    #[test]
+    fn a_tie_of_prices_takes_the_deeper_ring_then_the_fewer_k_steps() {
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let plan = |req: GemmPlanRequest| {
+            let (found, plan, _) =
+                cheapest_gemm_request_for_layout(req, &h100, (true, 1), GemmReads::NONE, |_, _| Ok(())).unwrap();
+            (gemm_plan_rank_key(&found, &plan, &h100).unwrap().unwrap(), plan)
+        };
+        for (m, n, k) in [(8, 4096, 4096), (64, 4096, 4096), (64, 6144, 4096), (64, 24576, 4096), (128, 4096, 12288)] {
+            let req = GemmPlanRequest { persistent: true, ..request(m, n, k) };
+            let (key, found) = plan(req);
+            let (shallow_key, shallow) = plan(GemmPlanRequest { requested_tile_k: 64, ..req });
+            assert!(key <= shallow_key, "{m}x{n}x{k}: {key} over {shallow_key}");
+            assert!(
+                found.stages >= shallow.stages && found.tile_k > shallow.tile_k,
+                "{m}x{n}x{k}: {}x{}x{} at {} stages, against {}x{}x{} at {}",
+                found.tile_m,
+                found.tile_n,
+                found.tile_k,
+                found.stages,
+                shallow.tile_m,
+                shallow.tile_n,
+                shallow.tile_k,
+                shallow.stages
+            );
+        }
     }
 
     /// Sides the planner would not pick itself, and asked sides its own choice of the others does not fit, are searched.
