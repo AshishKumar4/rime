@@ -7000,7 +7000,7 @@ mod tests {
                     ("ptr_dq", ParamVal::Buf(7)),
                     (
                         "tmap_dq",
-                        ParamVal::Tma3d {
+                        ParamVal::Writable(Box::new(ParamVal::Tma3d {
                             buf: 7,
                             batches: hq as u32,
                             rows: sq as u32,
@@ -7008,7 +7008,7 @@ mod tests {
                             box_rows: 64,
                             box_cols: 32,
                             elem_bytes: 4,
-                        },
+                        })),
                     ),
                     ("ptr_dk", ParamVal::Buf(8)),
                     ("ptr_dv", ParamVal::Buf(9)),
@@ -7303,7 +7303,7 @@ mod tests {
                     ("ptr_dq", ParamVal::Buf(7)),
                     (
                         "tmap_dq",
-                        ParamVal::Tma3d {
+                        ParamVal::Writable(Box::new(ParamVal::Tma3d {
                             buf: 7,
                             batches: 1,
                             rows: sq2 as u32,
@@ -7311,7 +7311,7 @@ mod tests {
                             box_rows: 64,
                             box_cols: 32,
                             elem_bytes: 4,
-                        },
+                        })),
                     ),
                     ("ptr_dk", ParamVal::Buf(8)),
                     ("ptr_dv", ParamVal::Buf(9)),

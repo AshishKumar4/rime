@@ -66,6 +66,8 @@ pub enum ParamVal {
     },
     /// A tensor map with another swizzle than one as wide as its rows, which the others have.
     Swizzled(Box<ParamVal>, TmaSwizzle),
+    /// A writable output tensor map (e.g. FP32 `tmap_dq` for `cp.reduce.async.bulk.tensor.add`).
+    Writable(Box<ParamVal>),
 }
 
 pub fn f32_bytes(vals: &[f32]) -> Vec<u8> {
@@ -185,6 +187,10 @@ fn argument(val: &ParamVal) -> Argument {
                 Argument::Map(TensorMap { swizzle, ..map })
             }
             other => panic!("{other:?} has no swizzle"),
+        },
+        ParamVal::Writable(ref of) => match argument(of) {
+            Argument::Map(map) => Argument::Map(TensorMap { writable: true, ..map }),
+            other => panic!("{other:?} is not a tensor map"),
         },
     }
 }
