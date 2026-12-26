@@ -2514,6 +2514,8 @@ def codegen_plan_row_launch(
     threads_per_block: int = 0,
     rows: int = 0,
     weight_period: int = 1,
+    sm_count: int = 0,
+    smem_per_block_optin: int = 0,
 ) -> RowLaunchPlanDict: ...
 def codegen_emit_row_norm_ptx(
     target_sm: str,

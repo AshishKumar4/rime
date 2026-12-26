@@ -1210,6 +1210,8 @@ fn parse_io_dtype(s: &str) -> PyResult<ReductionIoDType> {
     threads_per_block=0,
     rows=0,
     weight_period=1,
+    sm_count=0,
+    smem_per_block_optin=0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_plan_row_launch<'py>(
@@ -1222,10 +1224,18 @@ fn codegen_plan_row_launch<'py>(
     threads_per_block: u32,
     rows: u32,
     weight_period: u32,
+    sm_count: u32,
+    smem_per_block_optin: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let sm = parse_target_sm(target_sm)?;
     let dt = parse_io_dtype(io_dtype)?;
-    let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let mut facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
+    if sm_count > 0 {
+        facts.multiprocessors = sm_count;
+    }
+    if smem_per_block_optin > 0 {
+        facts.max_smem_bytes = smem_per_block_optin;
+    }
     let plan = derive_row_launch_plan(
         dt,
         width_hint,

@@ -478,6 +478,12 @@ def test_stage4_rows_family_direct_ptx_codegen_and_abi() -> None:
     assert p2560["cache_tier"] == "smem_staged" and p2560["persistent_ctas"] is not None
     p4096 = rime.codegen_plan_row_launch("sm_100a", "bf16", width_hint=4096)
     assert p4096["warps_per_block"] == 8
+    # Active target facts override canonical SM facts without changing target_sm.
+    p_h100_sxm = rime.codegen_plan_row_launch("sm_90a", "bf16", width_hint=512, rows=1024)
+    p_h100_pcie = rime.codegen_plan_row_launch("sm_90a", "bf16", width_hint=512, rows=1024, sm_count=114)
+    assert p_h100_sxm["persistent_ctas"] == 528 and p_h100_pcie["persistent_ctas"] == 456
+    p_tight_smem = rime.codegen_plan_row_launch("sm_100a", "bf16", width_hint=2560, smem_per_block_optin=4096)
+    assert p_tight_smem["cache_tier"] == "streaming"
 
     # Router ABI rejects E < K and accepts E >= K; Gather routes=64 composes with K=64 router
     # and binds source_rows (`p_src_rows`) directly to `rows.shape[0]`.
