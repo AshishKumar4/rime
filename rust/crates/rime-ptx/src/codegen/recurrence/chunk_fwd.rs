@@ -3316,6 +3316,12 @@ mod tests {
         assert_eq!(stripes(reverse), 1);
         reverse.req.requested_value_block = 64;
         assert_eq!(stripes(reverse), 2);
+        // The widest feasible divisor need not be a power of two.
+        reverse.req.requested_value_block = 0;
+        reverse.req.batch = 8;
+        reverse.req.key_dim = 64;
+        reverse.req.value_dim = 160;
+        assert_eq!(stripes(reverse), 2);
         let mut narrow = spec;
         narrow.target_sm = TargetSm::Sm103a;
         narrow.req.requested_value_block = 32;

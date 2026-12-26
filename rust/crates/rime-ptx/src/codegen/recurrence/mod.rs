@@ -114,8 +114,8 @@ fn state_grid(
     blocks: u64, dk: u32, bv: u32,
 ) -> Option<StateGrid> {
     let mut resident = (facts.resident_threads / threads).min(facts.max_smem_bytes / smem);
-    if tmem != 0 {
-        resident = resident.min(facts.max_tmem_columns / tmem);
+    if let Some(tiles) = facts.max_tmem_columns.checked_div(tmem) {
+        resident = resident.min(tiles);
     }
     let sms = u64::from(facts.multiprocessors);
     let slots = std::num::NonZeroU64::new(sms * u64::from(resident))?;
@@ -160,12 +160,12 @@ pub fn select_recurrence_tile(
         return Ok(first);
     }
     let heads = u64::from(req.batch) * u64::from(req.num_heads);
-    let narrower = chunk_fwd::value_blocks(req)
-        .filter(|&bv| bv < first.value_block)
+    let alternatives = chunk_fwd::value_blocks(req)
+        .filter(|&bv| bv != first.value_block)
         .filter_map(|bv| {
             derive_recurrence_plan(RecurrencePlanRequest { requested_value_block: bv, ..req }, facts).ok()
         });
-    std::iter::once(first).chain(narrower).filter_map(|plan| {
+    std::iter::once(first).chain(alternatives).filter_map(|plan| {
         let bv = plan.value_block;
         let blocks = heads * u64::from(req.value_dim / bv);
         let grid = state_grid(facts, plan.threads_per_block, plan.smem_bytes, plan.tmem_columns, blocks, req.key_dim, bv)?;
