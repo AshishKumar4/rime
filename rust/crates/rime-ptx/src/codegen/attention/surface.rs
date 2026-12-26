@@ -2228,9 +2228,14 @@ fn emit_warp_reduce(body: &mut Vec<String>, op: &str, reg: &str) {
 }
 
 /// Reduces `%r_sf_lo` (least) and `%r_sf_hi` (greatest) over the CTA's `threads` through `slots_off` and a barrier.
-fn emit_cta_range(body: &mut Vec<String>, threads: u32, slots_off: u32) {
-    emit_warp_reduce(body, "min.s32", "%r_sf_lo");
-    emit_warp_reduce(body, "max.s32", "%r_sf_hi");
+/// When `unsigned` is true, shifts `%r_sf_hi` by `+1` before reducing (`-1 -> 0` for none) and reduces unsigned.
+fn emit_cta_range(body: &mut Vec<String>, threads: u32, slots_off: u32, unsigned: bool) {
+    let (min_op, max_op) = if unsigned { ("min.u32", "max.u32") } else { ("min.s32", "max.s32") };
+    emit_warp_reduce(body, min_op, "%r_sf_lo");
+    if unsigned {
+        body.push("add.u32 %r_sf_hi, %r_sf_hi, 1;".into());
+    }
+    emit_warp_reduce(body, max_op, "%r_sf_hi");
     body.extend([
         "shr.u32 %r_sf_w, %r_tid, 5;".into(),
         "and.b32 %r_sf_l, %r_tid, 31;".into(),
@@ -2242,8 +2247,8 @@ fn emit_cta_range(body: &mut Vec<String>, threads: u32, slots_off: u32) {
     for warp in 0..threads / 32 {
         body.extend([
             format!("ld.shared.v2.u32 {{%r_sf_a, %r_sf_b}}, [%r_smem32 + {}];", slots_off + 8 * warp),
-            "min.s32 %r_sf_lo, %r_sf_lo, %r_sf_a;".into(),
-            "max.s32 %r_sf_hi, %r_sf_hi, %r_sf_b;".into(),
+            format!("{min_op} %r_sf_lo, %r_sf_lo, %r_sf_a;"),
+            format!("{max_op} %r_sf_hi, %r_sf_hi, %r_sf_b;"),
         ]);
     }
 }
@@ -2258,89 +2263,68 @@ fn emit_round_down(body: &mut Vec<String>, dst: &str, src: &str, by: u32) {
     }
 }
 
-/// Reduces unsigned `%r_sf_lo` (least) and `%r_sf_hi` (greatest, `+ 1` so `-1 -> 0` for none) over the CTA's
-/// `threads` through `slots_off` and a barrier.
-fn emit_cta_range_u32(body: &mut Vec<String>, threads: u32, slots_off: u32) {
-    emit_warp_reduce(body, "min.u32", "%r_sf_lo");
-    body.push("add.u32 %r_sf_hi, %r_sf_hi, 1;".into());
-    emit_warp_reduce(body, "max.u32", "%r_sf_hi");
-    body.extend([
-        "shr.u32 %r_sf_w, %r_tid, 5;".into(),
-        "and.b32 %r_sf_l, %r_tid, 31;".into(),
-        "setp.eq.u32 %p_sf, %r_sf_l, 0;".into(),
-        "mad.lo.u32 %r_sf_w, %r_sf_w, 8, %r_smem32;".into(),
-        format!("@%p_sf st.shared.v2.u32 [%r_sf_w + {slots_off}], {{%r_sf_lo, %r_sf_hi}};"),
-        "bar.sync 0;".into(),
-    ]);
-    for warp in 0..threads / 32 {
-        body.extend([
-            format!("ld.shared.v2.u32 {{%r_sf_a, %r_sf_b}}, [%r_smem32 + {}];", slots_off + 8 * warp),
-            "min.u32 %r_sf_lo, %r_sf_lo, %r_sf_a;".into(),
-            "max.u32 %r_sf_hi, %r_sf_hi, %r_sf_b;".into(),
-        ]);
-    }
-}
-
 /// Narrows a forward's keys `[%r_kv, %r_kv_end)` to the tiles that its block of queries (from `%r_q_row_base`) sees by
-/// their spans (runs and, when `spans.ids`, CTA-level disjoint-doc interval `[q_min, q_max]` vs `k_doc_ids`): from the
-/// tile of the least reachable key to the greatest. Every thread of the CTA runs it.
+/// their spans (`runs >= 1` and, when `spans.ids`, CTA-level disjoint-doc interval `[q_min, q_max]` vs `k_doc_ids`
+/// scanned strictly over the already-narrowed `[%r_kv, %r_kv_end)`): from the tile of the least reachable key to the
+/// greatest. Every thread of the CTA runs it.
 pub(super) fn emit_key_range(body: &mut Vec<String>, spec: &AttentionCodegenSpec, threads: u32, slots_off: u32) {
     let Some(spans) = spec.surface.spans.filter(|_| !spec.surface.fill) else {
         return;
     };
     let tokens = spec.tile_tokens();
-    if spans.runs > 0 {
-        body.extend(["mov.u32 %r_sf_lo, 2147483647;".into(), "mov.u32 %r_sf_hi, 2147483648;".into()]);
-        // The tile's queries: its rows, over the heads it packs.
-        for pass in 0..tokens.div_ceil(threads) {
-            let label = format!("L_SF_KEYS_{pass}");
-            body.push(format!("add.u32 %r_sf_q, %r_tid, {};", pass * threads));
-            if (pass + 1) * threads > tokens {
-                body.extend([format!("setp.ge.u32 %p_sf, %r_sf_q, {tokens};"), format!("@%p_sf bra {label};")]);
-            }
+    body.extend(["mov.u32 %r_sf_lo, 2147483647;".into(), "mov.u32 %r_sf_hi, 2147483648;".into()]);
+    // The tile's queries: its rows, over the heads it packs.
+    for pass in 0..tokens.div_ceil(threads) {
+        let label = format!("L_SF_KEYS_{pass}");
+        body.push(format!("add.u32 %r_sf_q, %r_tid, {};", pass * threads));
+        if (pass + 1) * threads > tokens {
+            body.extend([format!("setp.ge.u32 %p_sf, %r_sf_q, {tokens};"), format!("@%p_sf bra {label};")]);
+        }
+        body.extend([
+            "add.u32 %r_sf_q, %r_sf_q, %r_q_row_base;".into(),
+            "setp.ge.u32 %p_sf, %r_sf_q, %r_seq_q;".into(),
+            format!("@%p_sf bra {label};"),
+            format!("mul.wide.u32 %rd_sf, %r_sf_q, {};", 4 * spans.runs),
+        ]);
+        for r in 0..spans.runs {
             body.extend([
-                "add.u32 %r_sf_q, %r_sf_q, %r_q_row_base;".into(),
-                "setp.ge.u32 %p_sf, %r_sf_q, %r_seq_q;".into(),
-                format!("@%p_sf bra {label};"),
-                format!("mul.wide.u32 %rd_sf, %r_sf_q, {};", 4 * spans.runs),
+                "add.u64 %rd_sf_ptr, %rd_sf_start, %rd_sf;".into(),
+                format!("ld.global.u32 %r_sf_a, [%rd_sf_ptr + {}];", 4 * r),
+                "add.u64 %rd_sf_ptr, %rd_sf_end, %rd_sf;".into(),
+                format!("ld.global.u32 %r_sf_b, [%rd_sf_ptr + {}];", 4 * r),
+                "setp.lt.s32 %p_sf, %r_sf_a, %r_sf_b;".into(),
+                "@%p_sf min.s32 %r_sf_lo, %r_sf_lo, %r_sf_a;".into(),
+                "@%p_sf max.s32 %r_sf_hi, %r_sf_hi, %r_sf_b;".into(),
             ]);
-            for r in 0..spans.runs {
-                body.extend([
-                    "add.u64 %rd_sf_ptr, %rd_sf_start, %rd_sf;".into(),
-                    format!("ld.global.u32 %r_sf_a, [%rd_sf_ptr + {}];", 4 * r),
-                    "add.u64 %rd_sf_ptr, %rd_sf_end, %rd_sf;".into(),
-                    format!("ld.global.u32 %r_sf_b, [%rd_sf_ptr + {}];", 4 * r),
-                    "setp.lt.s32 %p_sf, %r_sf_a, %r_sf_b;".into(),
-                    "@%p_sf min.s32 %r_sf_lo, %r_sf_lo, %r_sf_a;".into(),
-                    "@%p_sf max.s32 %r_sf_hi, %r_sf_hi, %r_sf_b;".into(),
-                ]);
-            }
-            body.push(format!("{label}:"));
         }
-        emit_cta_range(body, threads, slots_off);
-        // Within the keys; a block that sees none walks none.
-        body.extend([
-            "max.s32 %r_sf_lo, %r_sf_lo, 0;".into(),
-            "mov.b32 %r_sf_t, %r_seq_kv;".into(),
-            "min.s32 %r_sf_hi, %r_sf_hi, %r_sf_t;".into(),
-            "setp.le.s32 %p_sf, %r_sf_hi, %r_sf_lo;".into(),
-            "@%p_sf mov.u32 %r_sf_lo, 0;".into(),
-            "@%p_sf mov.u32 %r_sf_hi, 0;".into(),
-        ]);
-        emit_round_down(body, "%r_sf_lo", "%r_sf_lo", spec.block_kv);
-        body.extend([
-            "max.u32 %r_kv, %r_kv, %r_sf_lo;".into(),
-            "min.u32 %r_kv_end, %r_kv_end, %r_sf_hi;".into(),
-            "max.u32 %r_kv_end, %r_kv_end, %r_kv;".into(),
-        ]);
+        body.push(format!("{label}:"));
     }
+    emit_cta_range(body, threads, slots_off, false);
+    // Within the keys; a block that sees none walks none.
+    body.extend([
+        "max.s32 %r_sf_lo, %r_sf_lo, 0;".into(),
+        "mov.b32 %r_sf_t, %r_seq_kv;".into(),
+        "min.s32 %r_sf_hi, %r_sf_hi, %r_sf_t;".into(),
+        "setp.le.s32 %p_sf, %r_sf_hi, %r_sf_lo;".into(),
+        "@%p_sf mov.u32 %r_sf_lo, 0;".into(),
+        "@%p_sf mov.u32 %r_sf_hi, 0;".into(),
+    ]);
+    emit_round_down(body, "%r_sf_lo", "%r_sf_lo", spec.block_kv);
+    body.extend([
+        "max.u32 %r_kv, %r_kv, %r_sf_lo;".into(),
+        "min.u32 %r_kv_end, %r_kv_end, %r_sf_hi;".into(),
+        "max.u32 %r_kv_end, %r_kv_end, %r_kv;".into(),
+    ]);
     if spans.ids {
-        // Harvested CTA-level disjoint-doc interval skip: compute signed [q_min, q_max] across this CTA's queries,
-        // then scan k_doc_ids in parallel to narrow [%r_kv, %r_kv_end) to keys overlapping [q_min, q_max].
-        if spans.runs > 0 {
-            body.push("bar.sync 0;".into());
-        }
-        body.extend(["mov.u32 %r_sf_lo, 2147483647;".into(), "mov.u32 %r_sf_hi, 2147483648;".into()]);
+        // CTA-level disjoint-doc interval skip: compute signed [q_min, q_max] across this CTA's queries, then scan
+        // k_doc_ids strictly inside the already-narrowed [%r_kv, %r_kv_end) interval.
+        body.extend([
+            "setp.ge.u32 %p_sf, %r_kv, %r_kv_end;".into(),
+            "@%p_sf bra L_SF_DOC_KEYS_SKIP;".into(),
+            "bar.sync 0;".into(),
+            "mov.u32 %r_sf_lo, 2147483647;".into(),
+            "mov.u32 %r_sf_hi, 2147483648;".into(),
+        ]);
         for pass in 0..tokens.div_ceil(threads) {
             let label = format!("L_SF_KDOCQ_{pass}");
             body.push(format!("add.u32 %r_sf_q, %r_tid, {};", pass * threads));
@@ -2359,23 +2343,23 @@ pub(super) fn emit_key_range(body: &mut Vec<String>, spec: &AttentionCodegenSpec
                 format!("{label}:"),
             ]);
         }
-        emit_cta_range(body, threads, slots_off);
+        emit_cta_range(body, threads, slots_off, false);
         body.extend([
             "mov.u32 %r_sf_dmin, %r_sf_lo;".into(),
             "mov.u32 %r_sf_dmax, %r_sf_hi;".into(),
             "bar.sync 0;".into(),
             "mov.u32 %r_sf_lo, 2147483647;".into(),
             "mov.u32 %r_sf_hi, 4294967295;".into(),
-            "mov.u32 %r_sf_q, %r_tid;".into(),
+            "add.u32 %r_sf_q, %r_kv, %r_tid;".into(),
             "L_SF_DOC_KEYS:".into(),
-            "setp.ge.u32 %p_sf, %r_sf_q, %r_seq_kv;".into(),
+            "setp.ge.u32 %p_sf, %r_sf_q, %r_kv_end;".into(),
             "@%p_sf bra L_SF_DOC_KEYS_DONE;".into(),
         ]);
         let unroll = 4u32;
         for j in 0..unroll {
             body.extend([
                 format!("add.u32 %r_sf_l, %r_sf_q, {};", j * threads),
-                format!("setp.lt.u32 %p_sf{j}, %r_sf_l, %r_seq_kv;"),
+                format!("setp.lt.u32 %p_sf{j}, %r_sf_l, %r_kv_end;"),
                 "mul.wide.u32 %rd_sf, %r_sf_l, 4;".into(),
                 "add.u64 %rd_sf_ptr, %rd_sf_kids, %rd_sf;".into(),
                 format!("mov.u32 %r_sf_a{j}, 0;"),
@@ -2398,7 +2382,7 @@ pub(super) fn emit_key_range(body: &mut Vec<String>, spec: &AttentionCodegenSpec
             "bra L_SF_DOC_KEYS;".into(),
             "L_SF_DOC_KEYS_DONE:".into(),
         ]);
-        emit_cta_range_u32(body, threads, slots_off);
+        emit_cta_range(body, threads, slots_off, true);
         body.extend([
             "setp.le.u32 %p_sf, %r_sf_hi, %r_sf_lo;".into(),
             "@%p_sf mov.u32 %r_sf_lo, 0;".into(),
@@ -2409,17 +2393,22 @@ pub(super) fn emit_key_range(body: &mut Vec<String>, spec: &AttentionCodegenSpec
             "max.u32 %r_kv, %r_kv, %r_sf_lo;".into(),
             "min.u32 %r_kv_end, %r_kv_end, %r_sf_hi;".into(),
             "max.u32 %r_kv_end, %r_kv_end, %r_kv;".into(),
+            "L_SF_DOC_KEYS_SKIP:".into(),
         ]);
     }
 }
 
-/// Narrows a backward's queries `[%r_q, %r_q_end)` to the tiles of the rows whose runs (and, when `spans.ids`,
-/// document ids overlapping this CTA's signed `[k_min, k_max]`) meet its keys `[%r_kv_base, %r_kv_base + block_kv)`:
-/// from the tile of the first such row to the last. Every thread of the CTA runs it.
+/// Narrows a backward's queries `[%r_q, %r_q_end)` to the tiles of the rows whose runs (`runs >= 1`) and, when
+/// `spans.ids`, document ids overlapping this CTA's signed `[k_min, k_max]` meet its keys
+/// `[%r_kv_base, %r_kv_base + block_kv)`, scanning strictly inside `[%r_q, %r_q_end)`. Every thread of the CTA runs it.
 pub(super) fn emit_query_range(body: &mut Vec<String>, spec: &AttentionCodegenSpec, threads: u32, slots_off: u32) {
     let Some(spans) = spec.surface.spans.filter(|_| !spec.surface.fill) else {
         return;
     };
+    body.extend([
+        "setp.ge.u32 %p_sf, %r_q, %r_q_end;".into(),
+        "@%p_sf bra L_SF_QUERIES_SKIP;".into(),
+    ]);
     if spans.ids {
         // Compute CTA-wide signed [k_min, k_max] over this CTA's block_kv keys before scanning queries.
         body.extend(["mov.u32 %r_sf_lo, 2147483647;".into(), "mov.u32 %r_sf_hi, 2147483648;".into()]);
@@ -2444,29 +2433,29 @@ pub(super) fn emit_query_range(body: &mut Vec<String>, spec: &AttentionCodegenSp
                 format!("{label}:"),
             ]);
         }
-        emit_cta_range(body, threads, slots_off);
+        emit_cta_range(body, threads, slots_off, false);
         body.extend([
             "mov.u32 %r_sf_dmin, %r_sf_lo;".into(),
             "mov.u32 %r_sf_dmax, %r_sf_hi;".into(),
             "bar.sync 0;".into(),
         ]);
     }
-    // Rows four at a time, their loads in flight together.
+    // Rows four at a time strictly inside [%r_q, %r_q_end), their loads in flight together.
     let unroll = 4;
     body.extend([
         "mov.u32 %r_sf_lo, 2147483647;".into(),
         "mov.u32 %r_sf_hi, 4294967295;".into(),
         "mov.b32 %r_sf_kv0, %r_kv_base;".into(),
         format!("add.u32 %r_sf_t, %r_kv_base, {};", spec.block_kv),
-        "mov.u32 %r_sf_q, %r_tid;".into(),
+        "add.u32 %r_sf_q, %r_q, %r_tid;".into(),
         "L_SF_QUERIES:".into(),
-        "setp.ge.u32 %p_sf, %r_sf_q, %r_seq_q;".into(),
+        "setp.ge.u32 %p_sf, %r_sf_q, %r_q_end;".into(),
         "@%p_sf bra L_SF_QUERIES_DONE;".into(),
     ]);
     for j in 0..unroll {
         body.extend([
             format!("add.u32 %r_sf_l, %r_sf_q, {};", j * threads),
-            format!("setp.lt.u32 %p_sf{j}, %r_sf_l, %r_seq_q;"),
+            format!("setp.lt.u32 %p_sf{j}, %r_sf_l, %r_q_end;"),
         ]);
         if spans.ids {
             body.extend([
@@ -2480,43 +2469,31 @@ pub(super) fn emit_query_range(body: &mut Vec<String>, spec: &AttentionCodegenSp
                 format!("and.pred %p_sf{j}, %p_sf{j}, %p_sf;"),
             ]);
         }
-        if spans.runs > 0 {
-            body.push(format!("mul.wide.u32 %rd_sf, %r_sf_l, {};", 4 * spans.runs));
-            for r in 0..spans.runs {
-                // Each run of each row in turn: the last run's loads stand for the row's while the others' compare.
-                body.extend([
-                    format!("mov.u32 %r_sf_a{j}, 0;"),
-                    format!("mov.u32 %r_sf_b{j}, 0;"),
-                    "add.u64 %rd_sf_ptr, %rd_sf_start, %rd_sf;".into(),
-                    format!("@%p_sf{j} ld.global.u32 %r_sf_a{j}, [%rd_sf_ptr + {}];", 4 * r),
-                    "add.u64 %rd_sf_ptr, %rd_sf_end, %rd_sf;".into(),
-                    format!("@%p_sf{j} ld.global.u32 %r_sf_b{j}, [%rd_sf_ptr + {}];", 4 * r),
-                ]);
-                if r + 1 < spans.runs {
-                    emit_meets(body, j, threads);
-                }
+        body.push(format!("mul.wide.u32 %rd_sf, %r_sf_l, {};", 4 * spans.runs));
+        for r in 0..spans.runs {
+            // Each run of each row in turn: the last run's loads stand for the row's while the others' compare.
+            body.extend([
+                format!("mov.u32 %r_sf_a{j}, 0;"),
+                format!("mov.u32 %r_sf_b{j}, 0;"),
+                "add.u64 %rd_sf_ptr, %rd_sf_start, %rd_sf;".into(),
+                format!("@%p_sf{j} ld.global.u32 %r_sf_a{j}, [%rd_sf_ptr + {}];", 4 * r),
+                "add.u64 %rd_sf_ptr, %rd_sf_end, %rd_sf;".into(),
+                format!("@%p_sf{j} ld.global.u32 %r_sf_b{j}, [%rd_sf_ptr + {}];", 4 * r),
+            ]);
+            if r + 1 < spans.runs {
+                emit_meets(body, j, threads);
             }
         }
     }
-    if spans.runs > 0 {
-        for j in 0..unroll {
-            emit_meets(body, j, threads);
-        }
-    } else {
-        for j in 0..unroll {
-            body.extend([
-                format!("add.u32 %r_sf_l, %r_sf_q, {};", j * threads),
-                format!("@%p_sf{j} min.u32 %r_sf_lo, %r_sf_lo, %r_sf_l;"),
-                format!("@%p_sf{j} max.s32 %r_sf_hi, %r_sf_hi, %r_sf_l;"),
-            ]);
-        }
+    for j in 0..unroll {
+        emit_meets(body, j, threads);
     }
     body.extend([
         format!("add.u32 %r_sf_q, %r_sf_q, {};", unroll * threads),
         "bra L_SF_QUERIES;".into(),
         "L_SF_QUERIES_DONE:".into(),
     ]);
-    emit_cta_range_u32(body, threads, slots_off);
+    emit_cta_range(body, threads, slots_off, true);
     // `%r_sf_hi` is one past the last row; none leaves the tiles empty.
     body.extend([
         "setp.le.u32 %p_sf, %r_sf_hi, %r_sf_lo;".into(),
@@ -2528,6 +2505,7 @@ pub(super) fn emit_query_range(body: &mut Vec<String>, spec: &AttentionCodegenSp
         "max.u32 %r_q, %r_q, %r_sf_lo;".into(),
         "min.u32 %r_q_end, %r_q_end, %r_sf_hi;".into(),
         "max.u32 %r_q_end, %r_q_end, %r_q;".into(),
+        "L_SF_QUERIES_SKIP:".into(),
     ]);
 }
 

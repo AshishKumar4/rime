@@ -792,6 +792,81 @@ fn attention_keeps_packed_documents_apart_and_goes_back() {
     for ((name, got), want) in [("dq", &dq), ("dk", &dk), ("dv", &dv)].into_iter().zip([exp_dq, exp_dk, exp_dv]) {
         assert_near(name, &values(&mut stream, got), &want, 0.02);
     }
+
+    // Disjoint-doc skip proof with poisoned NaN tiles and a truly unmatched CTA (AttentionMask::Full, full-sequence
+    // runs `[0, 256)` so ONLY CTA-level disjoint-doc interval skipping can prevent entering MMA with NaN operands):
+    // 1. Forward + BackwardDq (`emit_key_range`): q[0..128]=doc 10, q[128..256]=doc 999 (unmatched CTA);
+    //    k[0..128]=doc 10 (finite), k[128..256]=doc 20 (V=NaN). If `emit_key_range` skip disappears, P@V multiplies
+    //    `0 * NaN = NaN` and poisons both CTAs.
+    // 2. BackwardDkvDq (`emit_query_range`): k[0..128]=doc 10, k[128..256]=doc 999 (unmatched CTA);
+    //    q[0..128]=doc 10 (finite), q[128..256]=doc 20 (Q=NaN, dO=NaN). If `emit_query_range` skip disappears,
+    //    P^T@dO and dS^T@Q multiply `0 * NaN = NaN` and poison both CTAs.
+    {
+        let skip_call = Call { layout: AttentionLayout::Bshd, batch: 1, heads: 1, kv_heads: 1, queries: 256, keys: 256, width: HEAD_DIM, value_width: HEAD_DIM };
+        let base_q = filled(256 * HEAD_DIM, 11);
+        let base_k = filled(256 * HEAD_DIM, 13);
+        let base_v = filled(256 * HEAD_DIM, 17);
+        let base_do = filled(256 * HEAD_DIM, 19);
+
+        // Part A: `emit_key_range` (Forward) — V[128..256] poisoned with NaN; CTA 0 matches only k[0..128], CTA 1 unmatched.
+        let mut v_poison = base_v.clone();
+        v_poison[128 * HEAD_DIM..].fill(f32::NAN);
+        let spans_key_skip = Spans {
+            starts: vec![0i32; 256],
+            ends: vec![256i32; 256],
+            query_ids: (0..256).map(|t| if t < 128 { 10 } else { 999 }).collect(),
+            key_ids: (0..256).map(|t| if t < 128 { 10 } else { 20 }).collect(),
+            bits: Vec::new(),
+        };
+        let sp_key = span_operands(&gpu, &mut stream, skip_call, spans_form, &spans_key_skip);
+        let q_t = upload(&gpu, &mut stream, &skip_call.dims(1, 256, HEAD_DIM), &base_q);
+        let k_t = upload(&gpu, &mut stream, &skip_call.dims(1, 256, HEAD_DIM), &base_k);
+        let v_p = upload(&gpu, &mut stream, &skip_call.dims(1, 256, HEAD_DIM), &v_poison);
+        let out_p = gpu.zeros(&mut stream, BufferDType::F32, &skip_call.dims(1, 256, HEAD_DIM)).unwrap();
+        let lse_p = gpu.zeros(&mut stream, BufferDType::F32, &skip_call.stats()).unwrap();
+        let tail_p = gpu.zeros(&mut stream, BufferDType::F32, &skip_call.stats()).unwrap();
+        let fwd_full = load(&gpu, &surface_kernel(target_sm, AttentionDirection::Forward, skip_call, (surface, false), false));
+        let mut args_a = vec![q_t, k_t, v_p];
+        args_a.extend(sp_key);
+        let refs_a: Vec<&Tensor> = args_a.iter().collect();
+        stream.run(fwd_full.launch(&refs_a, &[&out_p, &lse_p, &tail_p], &[scale]).unwrap()).unwrap();
+        let got_out = values(&mut stream, &out_p);
+        assert!(got_out.iter().all(|x| x.is_finite()), "emit_key_range failed to skip NaN doc tile");
+        assert!(got_out[128 * HEAD_DIM..].iter().all(|&x| x == 0.0), "unmatched CTA 1 must output exact 0.0");
+
+        // Part B: `emit_query_range` (BackwardDkvDq) — Q/dO[128..256] poisoned with NaN; CTA 0 matches q[0..128], CTA 1 unmatched.
+        let mut q_poison = base_q;
+        let mut do_poison = base_do;
+        q_poison[128 * HEAD_DIM..].fill(f32::NAN);
+        do_poison[128 * HEAD_DIM..].fill(f32::NAN);
+        let spans_q_skip = Spans {
+            starts: vec![0i32; 256],
+            ends: vec![256i32; 256],
+            query_ids: (0..256).map(|t| if t < 128 { 10 } else { 20 }).collect(),
+            key_ids: (0..256).map(|t| if t < 128 { 10 } else { 999 }).collect(),
+            bits: Vec::new(),
+        };
+        let sp_q = span_operands(&gpu, &mut stream, skip_call, spans_form, &spans_q_skip);
+        let qp_t = upload(&gpu, &mut stream, &skip_call.dims(1, 256, HEAD_DIM), &q_poison);
+        let kp_t = upload(&gpu, &mut stream, &skip_call.dims(1, 256, HEAD_DIM), &base_k);
+        let vp_t = upload(&gpu, &mut stream, &skip_call.dims(1, 256, HEAD_DIM), &base_v);
+        let dop_t = upload(&gpu, &mut stream, &skip_call.dims(1, 256, HEAD_DIM), &do_poison);
+        let lse_b = gpu.zeros(&mut stream, BufferDType::F32, &skip_call.stats()).unwrap();
+        let tail_b = gpu.zeros(&mut stream, BufferDType::F32, &skip_call.stats()).unwrap();
+        let drow_b = gpu.zeros(&mut stream, BufferDType::F32, &skip_call.stats()).unwrap();
+        let dk_p = gpu.zeros(&mut stream, BufferDType::F32, &skip_call.dims(1, 256, HEAD_DIM)).unwrap();
+        let dv_p = gpu.zeros(&mut stream, BufferDType::F32, &skip_call.dims(1, 256, HEAD_DIM)).unwrap();
+        let dkv_full = load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDkvDq, skip_call, (bwd_surface, false), false));
+        let mut args_b = vec![qp_t, kp_t, vp_t, dop_t, lse_b, tail_b, drow_b];
+        args_b.extend(sp_q);
+        let refs_b: Vec<&Tensor> = args_b.iter().collect();
+        stream.run(dkv_full.launch(&refs_b, &[&dk_p, &dv_p], &[scale]).unwrap()).unwrap();
+        for (name, buf) in [("dk", &dk_p), ("dv", &dv_p)] {
+            let got = values(&mut stream, buf);
+            assert!(got.iter().all(|x| x.is_finite()), "emit_query_range failed to skip NaN doc tile in {name}");
+            assert!(got[128 * HEAD_DIM..].iter().all(|&x| x == 0.0), "unmatched key CTA 1 must output exact 0.0 in {name}");
+        }
+    }
 }
 
 /// A call of `heads` query heads to a batch row, `heads / kv_heads` of them to a head of keys, of heads `width` wide and
