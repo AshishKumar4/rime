@@ -47,7 +47,7 @@ use shadow::{
     Access, Event, Events, Footprint, Kind, MANY_LANES, Overlap, PAGE, Part, Proxy, Queue, Seen, Shadow, TICKET,
     WHOLE, bits, parts,
 };
-use values::{ALL_LANES, ANYTHING, LANES, NOTHING, Out, Regs, Val, eval_val, lanes};
+use values::{ALL_LANES, ANYTHING, LANES, NOTHING, Out, Payload, Regs, Val, eval_val, lanes};
 
 use crate::codegen::inst::{
     Access as Role, Addr, Axis, Elem, Guard, MemOrder, Operand, PtxInst, PtxStmt, RedOp, Reg, ScalarOp, Scope,
@@ -997,12 +997,6 @@ impl<'a> Program<'a> {
             Some(label) => format!("`{}` after `{label}`", self.text(pc)),
             None => format!("`{}`", self.text(pc)),
         }
-    }
-
-    /// Whether an unknown value came from global memory.
-    fn is_loaded(&self, val: Val) -> bool {
-        let by = (val.payload && val.by != NOTHING).then(|| &self.ops[val.by as usize - 1].inst);
-        matches!(by, Some(PtxInst::Load { space: Space::Global, .. }))
     }
 
     fn origin(&self, val: Val) -> String {
@@ -2978,7 +2972,7 @@ impl<'a> Machine<'a> {
         let program = self.program;
         let warp = self.warp_comp(c, w) as usize;
         for reg in program.ops[region].iter().flat_map(|op| &op.defs) {
-            self.ctas[c].warps[w].regs.fill(*reg, mask, Val { bits: ANYTHING, by, payload: false });
+            self.ctas[c].warps[w].regs.fill(*reg, mask, Val { bits: ANYTHING, by, payload: Payload::EMPTY });
             self.followers.same(warp, *reg, mask);
         }
     }
@@ -3681,9 +3675,7 @@ impl<'a> Machine<'a> {
     /// Whether a lane stores into shared memory by the statement at `pc` in a loop what a global load brought, as it came,
     /// from rows `cp.async` can copy (`EmittedWork::staged_bytes`).
     fn stages_loaded(&self, pc: usize, vals: &[Val]) -> bool {
-        self.program.ops[pc].as_loaded && vals.iter().any(|val| {
-            self.program.is_loaded(*val) && !self.ragged_loads.contains(&(val.by as usize - 1))
-        })
+        self.program.ops[pc].as_loaded && vals.iter().flat_map(|v| v.payload.loads()).any(|at| !self.ragged_loads.contains(&at))
     }
 
     /// The lanes of `mask` store `src`, `bytes` each, at the shared addresses `addr` names.
@@ -3732,7 +3724,7 @@ impl<'a> Machine<'a> {
                 self.check_aligned(at, total)?;
             }
             let span = self.shared_span(at, total)?;
-            if !observed && vals.iter().any(|val| self.program.is_loaded(*val)) {
+            if !observed && vals.iter().any(|val| val.payload != Payload::EMPTY) {
                 let warp = &self.ctas[c].warps[w];
                 let paired = self.program.ops[pc].packet.is_some_and(|second| {
                     let turn = self.program.ops[second].around.turn(&warp.laps);
@@ -3741,14 +3733,18 @@ impl<'a> Machine<'a> {
                     })) && lanes(mask).all(|lane| {
                         let mut halves = [false; 2];
                         for reg in src {
-                            // Val::by is the instruction number plus one.
-                            let by = warp.regs.get(reg_of(reg), lane).by as usize;
-                            if by == second {
-                                halves[0] = true;
-                            } else if by == second + 1 {
-                                halves[1] = true;
-                            } else {
+                            let payload = warp.regs.get(reg_of(reg), lane).payload;
+                            if payload == Payload::EMPTY {
                                 return false;
+                            }
+                            for from in payload.loads() {
+                                if from == second - 1 {
+                                    halves[0] = true;
+                                } else if from == second {
+                                    halves[1] = true;
+                                } else {
+                                    return false;
+                                }
                             }
                         }
                         halves == [true, true]
@@ -4638,7 +4634,9 @@ impl<'a> Machine<'a> {
                         if val.is_known() {
                             Val::known(val.bits >> (bits * i as u32) & low)
                         } else {
-                            Val { payload: val.payload, ..Val::within(0, low, val.by) }
+                            let bytes = bits / 8;
+                            let payload = val.payload.bytes(i as u32 * bytes, bytes);
+                            Val { payload, ..Val::within(0, low, val.by) }
                         }
                     };
                     if let Some(val) = same {
@@ -5905,8 +5903,7 @@ impl<'a> Machine<'a> {
             .uses
             .iter()
             .map(|reg| self.ctas[c].warps[w].regs.get(*reg, lane))
-            .filter(|val| program.is_loaded(*val))
-            .map(|val| val.by as usize - 1)
+            .flat_map(|val| val.payload.loads())
             .collect();
         let Some(tally) = self.tally.as_deref_mut() else { return };
         for load in read {
@@ -5982,9 +5979,10 @@ impl<'a> Machine<'a> {
                 tally.plain_load((c, w), pc, &loaded_at, total.into());
             }
         }
+        let tensor = Val { payload: Payload::loaded(pc, bytes), ..loaded(pc, bytes) };
         if !words || lanes(mask).all(|lane| at[lane].is_none()) {
             for &reg in dst {
-                self.ctas[c].warps[w].regs.fill(reg, mask, loaded(pc, bytes));
+                self.ctas[c].warps[w].regs.fill(reg, mask, tensor);
                 self.followers.same(warp, reg, mask);
             }
             return Ok(());
@@ -5993,7 +5991,7 @@ impl<'a> Machine<'a> {
         for (i, &reg) in dst.iter().enumerate() {
             for lane in lanes(mask) {
                 let word = at[lane].and_then(|at| self.launch.word(at, i, bytes));
-                regs.compute(lane, word.map_or(loaded(pc, bytes), Val::known));
+                regs.compute(lane, word.map_or(tensor, Val::known));
             }
             regs.put(reg, mask, Out::Row);
         }
@@ -6680,7 +6678,8 @@ fn packed(parts: impl Iterator<Item = Val>, bits: u32) -> Val {
     for (i, part) in parts.enumerate() {
         out.bits |= (part.bits & ((1u64 << bits) - 1)) << (bits * i as u32);
         out.by = out.by.max(part.by);
-        out.payload |= part.payload;
+        let bytes = bits / 8;
+        out.payload.insert(i as u32 * bytes, part.payload, 0, bytes);
     }
     if out.is_known() { out } else { Val { bits: ANYTHING, ..out } }
 }
@@ -6688,7 +6687,10 @@ fn packed(parts: impl Iterator<Item = Val>, bits: u32) -> Val {
 /// Word `word` of a store of `vals`, `bytes` each, at shared byte `at`, in its place in the word.
 fn store_word(vals: &[Val], bytes: u32, at: u32, word: usize) -> Val {
     let shifted = |val: Val, by: u32| {
-        if val.is_known() { Val::known(val.bits << by & 0xffff_ffff) } else { val }
+        if val.is_known() { return Val::known(val.bits << by & 0xffff_ffff); }
+        let mut payload = Payload::EMPTY;
+        payload.insert(by / 8, val.payload, 0, 4 - by / 8);
+        Val { payload, ..val }
     };
     match bytes {
         4 => vals[word],
@@ -6698,7 +6700,10 @@ fn store_word(vals: &[Val], bytes: u32, at: u32, word: usize) -> Val {
             match (val.is_known(), word % words) {
                 (true, at @ (0 | 1)) => Val::known(val.bits >> (32 * at) & 0xffff_ffff),
                 (true, _) => Val::known(0),
-                (false, _) => Val { bits: ANYTHING, ..val },
+                (false, at) => {
+                    let payload = val.payload.bytes((at % 2) as u32 * 4, 4);
+                    Val { bits: ANYTHING, payload, ..val }
+                }
             }
         }
         _ => {
@@ -6720,7 +6725,7 @@ fn load_word(smem: &Shadow, at: u32, bytes: u32) -> Val {
             if low.is_known() {
                 Val::known(low.bits >> (8 * (at % 4)) & mask)
             } else {
-                Val { payload: low.payload, ..Val::within(0, mask, low.by) }
+                Val { payload: low.payload.bytes(at % 4, bytes), ..Val::within(0, mask, low.by) }
             }
         }
         _ => packed([low, smem.val(at as usize / 4 + 1)].into_iter(), 32),
@@ -6729,18 +6734,17 @@ fn load_word(smem: &Shadow, at: u32, bytes: u32) -> Val {
 
 /// Whatever a `bytes`-wide load at `pc` finds.
 fn loaded(pc: usize, bytes: u32) -> Val {
-    let value = match bytes {
+    match bytes {
         1 | 2 => Val::within(0, (1 << (8 * bytes)) - 1, pc as u32 + 1),
         _ => Val::unknown(pc),
-    };
-    Val { payload: true, ..value }
+    }
 }
 
 /// `old` with the bytes `touched` names taken from `new`.
 fn merged(old: Val, new: Val, touched: u8) -> Val {
     let by = old.by.max(new.by);
     if by != 0 {
-        return Val { bits: ANYTHING, by, payload: old.payload || new.payload };
+        return Val { bits: ANYTHING, by, payload: old.payload.replace(new.payload, touched) };
     }
     let mask = (0..4).filter(|b| touched >> b & 1 == 1).fold(0u64, |m, b| m | 0xff << (8 * b));
     Val::known(old.bits & !mask | new.bits & mask)

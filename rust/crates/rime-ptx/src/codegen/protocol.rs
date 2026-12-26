@@ -5553,19 +5553,25 @@ mod tests {
 
     #[test]
     fn a_recurrent_sum_is_not_a_serial_tile_copy() {
-        // Both loops read and pack the same vectors. Only the first
-        // stores the input payload directly. The second stores its
-        // evolving state, including the previous turn's contributions.
-        for accumulating in [false, true] {
+        // Read and pack the same vectors. Only moves and conversions
+        // transport the input payload. The sum stores its evolving state.
+        let mut cases = vec![
+            ("mov.f32 %f6, %f4; mov.f32 %f7, %f5;", true),
+            ("add.f32 %f6, %f6, %f4; add.f32 %f7, %f7, %f5;", false),
+            ("mov.f32 %f6, %f4; ex2.approx.f32 %f7, %f5;", true),
+        ];
+        let pair = "ex2.approx.f32 %f7, %f5; cvt.rn.bf16x2.f32 %r12, %f7, %f4;";
+        let raw = format!("{pair} shl.b32 %r6, %r12, 16; mov.b32 %f6, %r6; mov.f32 %f7, %f6;");
+        let computed = format!("{pair} and.b32 %r6, %r12, 0xffff0000; mov.b32 %f6, %r6; mov.f32 %f7, %f6;");
+        let low = format!("{pair} mov.b32 {{%h1,%h2}}, %r12; cvt.f32.bf16 %f6, %h1; mov.f32 %f7, %f6;");
+        let high = format!("{pair} mov.b32 {{%h1,%h2}}, %r12; cvt.f32.bf16 %f6, %h2; mov.f32 %f7, %f6;");
+        cases.extend([(&raw[..], true), (&computed[..], false), (&low[..], true), (&high[..], false)]);
+        for (operation, copies) in cases {
             let mut tile = String::new();
             for offset in [0, 16, 32, 48] {
                 for part in 0..4 {
                     tile += &format!("ld.global.v2.f32 {{%f4,%f5}}, [%rd1+{}];", 8 * part);
-                    if accumulating {
-                        tile += "add.f32 %f6, %f6, %f4; add.f32 %f7, %f7, %f5;";
-                    } else {
-                        tile += "mov.f32 %f6, %f4; mov.f32 %f7, %f5;";
-                    }
+                    tile += operation;
                     tile += &format!("cvt.rn.bf16x2.f32 %r{}, %f7, %f6;", 8 + part);
                 }
                 tile += &format!("st.shared.v4.b32 [%r1+{offset}], {{%r8,%r9,%r10,%r11}};\n");
@@ -5576,7 +5582,7 @@ mod tests {
             );
             let result = audited(TargetSm::Sm90a, 1, code).unwrap();
             let serial = result.defects.iter().any(|d| d.rule == OverlapRule::LoadsInFlight);
-            assert_eq!(serial, !accumulating);
+            assert_eq!(serial, copies, "{operation}");
         }
     }
 
