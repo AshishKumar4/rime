@@ -802,8 +802,23 @@ fn backward_attention_work_with_grid(
     let (head_cols, value_cols) = (f64::from(plan.head_dim), f64::from(plan.value_dim));
     let element = f64::from(req.dtype.element_bits()) / 8.0;
     let grad_elem = if req.split_grads { 4.0 } else { element };
+    let split_ctas = if !walks_keys
+        && plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
+        && crate::codegen::attention::plan::splits_key_tile(
+            plan.block_kv,
+            plan.head_dim,
+            plan.value_dim,
+            makes.key_grads,
+        )
+    {
+        2.0
+    } else {
+        1.0
+    };
     // Contraction widths per (block_q * block_kv) tile: S (D) + dP (Dv) + dV (Dv) + dK (D) + dQ (D).
-    let score_widths = head_cols + value_cols * if req.split_grads { 2.0 } else { 1.0 };
+    // When Blackwell splits a key tile across 2 CTAs (dV CTA vs dK+dQ CTA), the dV CTA skips dP (`bwd.rs`),
+    // so only S (`head_cols`), softmax, and staging run on both CTAs.
+    let score_widths = split_ctas * head_cols + value_cols * if req.split_grads { 2.0 } else { 1.0 };
     let key_widths = if makes.key_grads {
         head_cols + value_cols * if req.split_grads { 2.0 } else { 1.0 }
     } else {
@@ -816,7 +831,7 @@ fn backward_attention_work_with_grid(
     };
     let total_widths = score_widths + key_widths + dq_widths;
     let mut work = products_of(req.dtype, 2.0 * walked * block_q * block_kv * total_widths * active_heads)?;
-    let scores = walked * block_q * block_kv * active_heads;
+    let scores = split_ctas * walked * block_q * block_kv * active_heads;
     let stage_bytes = if walks_keys {
         block_kv * (head_cols + value_cols) * element
     } else {
@@ -824,11 +839,24 @@ fn backward_attention_work_with_grid(
     };
     let kv_bytes = f64::from(req.seq_kv) * (head_cols + value_cols) * element * kv_heads;
     let q_bytes = f64::from(req.seq_q) * (head_cols * element + value_cols * grad_elem) * q_heads;
-    let dq_writes = if walks_keys {
-        // Query-stationary dQ writes each query row once without global atomics.
+    let dq_tensor_bytes = if makes.query_grads {
         f64::from(req.seq_q) * f64::from(req.head_dim) * 4.0 * q_heads
+    } else {
+        0.0
+    };
+    let dq_dram_bytes = if walks_keys {
+        // Query-stationary dQ writes each query row once without global atomics or dQ_zeros reads.
+        dq_tensor_bytes
     } else if makes.query_grads && makes.adds_query_grads {
-        // Each walked query tile reduces `block_q * head_dim` FP32 words into `dQ` (read + write).
+        // One-pass atomic dQ reads dQ_zeros and writes final dQ once in DRAM; repeated tile adds hit L2.
+        2.0 * dq_tensor_bytes
+    } else {
+        0.0
+    };
+    let dq_l2_bytes = if walks_keys {
+        dq_tensor_bytes
+    } else if makes.query_grads && makes.adds_query_grads {
+        // Each walked query tile reduces `block_q * head_dim` FP32 words into `dQ` in L2 (read + write).
         2.0 * walked * block_q * f64::from(req.head_dim) * 4.0 * kv_heads
     } else {
         0.0
@@ -841,14 +869,14 @@ fn backward_attention_work_with_grid(
     work.exponentials = scores;
     work.operations = 7.0 * scores;
     work.conversions = 2.0 * scores;
-    work.device_bytes = kv_bytes + q_bytes + dk_dv_writes + dq_writes + 2.0 * f64::from(req.seq_q) * q_heads * 4.0;
-    work.l2_bytes = walked * stage_bytes * active_heads
-        + if walks_keys { q_bytes } else { kv_bytes }
+    work.device_bytes = kv_bytes + q_bytes + dk_dv_writes + dq_dram_bytes + 2.0 * f64::from(req.seq_q) * q_heads * 4.0;
+    work.l2_bytes = split_ctas * walked * stage_bytes * active_heads
+        + if walks_keys { q_bytes } else { split_ctas * kv_bytes }
         + dk_dv_writes
-        + dq_writes;
+        + dq_l2_bytes;
     let p_stage_bytes = if walks_keys {
         block_q * block_kv * element
-    } else if makes.query_grads {
+    } else if crate::codegen::attention::plan::makes_gradients(makes) {
         2.0 * block_q * block_kv * element
     } else {
         0.0
@@ -861,8 +889,8 @@ fn backward_attention_work_with_grid(
         ),
         _ => 1,
     });
-    work.shared_bytes = walked * (stage_bytes + p_stage_bytes + consumers * stage_bytes) * active_heads
-        + if walks_keys { q_bytes } else { kv_bytes };
+    work.shared_bytes = split_ctas * walked * (stage_bytes + p_stage_bytes + consumers * stage_bytes) * active_heads
+        + if walks_keys { q_bytes } else { split_ctas * kv_bytes };
     work.kernels = 1.0;
     let mmas_per_step = 2.0
         + if makes.key_grads { 2.0 } else { 0.0 }
@@ -948,17 +976,27 @@ fn attention_launch_geometry_with_grid(
     Some((work, (programs, resident, plan.threads_per_block, plan.smem_bytes)))
 }
 
-/// Predicted seconds of a prefill forward launch of `plan`, which `facts`' planner derived for `req`. `None` for the other
-/// kinds, which `attention_work` does not describe.
+/// Predicted seconds of a prefill forward or backward launch of `plan` with explicit `grid_z = (q_heads, kv_heads)`.
+pub fn attention_plan_seconds_with_grid(
+    req: &AttentionPlanRequest,
+    plan: &AttentionLaunchPlan,
+    grid_z: (u32, u32),
+    facts: &NvidiaTargetFacts,
+) -> Result<Option<f64>, AttentionPlanError> {
+    let Some((work, launch)) = attention_launch_geometry_with_grid(req, plan, grid_z, facts) else {
+        return Ok(None);
+    };
+    quoted(facts, "attention", work, launch).map(Some).map_err(AttentionPlanError::Legalize)
+}
+
+/// Predicted seconds of a prefill forward or backward launch of `plan`, which `facts`' planner derived for `req`.
+/// `None` for the other kinds, which `attention_work` does not describe.
 pub fn attention_plan_seconds(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<f64>, AttentionPlanError> {
-    let Some((work, launch)) = attention_launch_geometry_with_grid(req, plan, (1, 1), facts) else {
-        return Ok(None);
-    };
-    quoted(facts, "attention", work, launch).map(Some).map_err(AttentionPlanError::Legalize)
+    attention_plan_seconds_with_grid(req, plan, (1, 1), facts)
 }
 
 /// Within-group candidate rank key (lower is better) for a prefill forward launch of `plan`.
@@ -3598,6 +3636,7 @@ mod tests {
         let one_pass_dq_only = BackwardMakes {
             key_grads: false,
             query_grads: true,
+            bias_grads: false,
             delta_of_output: false,
             adds_query_grads: true,
             ordered_band: false,
@@ -3605,6 +3644,7 @@ mod tests {
         let stationary_dq = BackwardMakes {
             key_grads: false,
             query_grads: true,
+            bias_grads: false,
             delta_of_output: false,
             adds_query_grads: false,
             ordered_band: false,

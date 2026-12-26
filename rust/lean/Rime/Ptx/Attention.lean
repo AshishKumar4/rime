@@ -653,9 +653,13 @@ def outputDeltaSmem (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen
     (bq bkv dv : Nat) : Nat :=
   1024 + deltaGradBytes family dtype split (bq * dv) + alignedTileBytesNat dtype (min bkv bq * dv)
 
+/-- Whether a backward call makes at least one gradient (`makes_gradients`), as opposed to a delta call. -/
+def makesGradients (makes : codegen.attention.plan.BackwardMakes) : Bool :=
+  makes.key_grads || makes.query_grads || makes.bias_grads
+
 /-- Whether a backward makes a delta of the output alone (`BackwardMakes`), which runs a kernel of its own. -/
 def deltaOfOutput (is_bwd : Bool) (makes : codegen.attention.plan.BackwardMakes) : Bool :=
-  is_bwd && !makes.query_grads && makes.delta_of_output
+  is_bwd && !makesGradients makes && makes.delta_of_output
 
 /-- Whether a backward is the query-stationary pass (`backward_walks_keys`), holding a tile of queries and walking the
 keys on its ring (`!key_grads && query_grads && !adds_query_grads && !delta_of_output`). -/
@@ -678,7 +682,7 @@ private def PrefillCandOk
    else
     prefillSmemBytesMin facts.family is_bwd dtype split block_q.val block_kv.val head_dim.val
       (prefillLocalDv facts.family is_bwd values_in_key dtype staged block_kv.val value_dim.val) block_kv.val
-      stages.val staged (!is_bwd || makes.query_grads)
+      stages.val staged (!is_bwd || makesGradients makes)
       (ownsProbTile facts.family block_kv.val head_dim.val value_dim.val (!is_bwd || makes.key_grads) keeps)
       (backwardWalksKeys is_bwd makes) (is_bwd && makes.ordered_band) ≤ res.smem_bytes.val) ∧
   res.smem_bytes.val ≤ facts.max_smem_bytes.val ∧
@@ -689,7 +693,8 @@ private def PrefillCandOk
     32 ≤ res.tmem_columns.val ∧
     (is_bwd = true →
       if deltaOfOutput is_bwd makes then min block_kv.val block_q.val ≤ res.tmem_columns.val
-      else prefillBwdCols block_kv.val head_dim.val value_dim.val makes.key_grads makes.query_grads makes.adds_query_grads ≤
+      else prefillBwdCols block_kv.val head_dim.val value_dim.val makes.key_grads
+        (makesGradients makes) makes.adds_query_grads ≤
         res.tmem_columns.val) ∧
     (is_bwd = false →
       prefillTmemNeed (walksOneTile is_bwd mask block_q.val block_kv.val) (prefillPCols dtype block_kv.val) block_q.val
@@ -798,7 +803,7 @@ def AttentionPlanOk (p : codegen.attention.plan.AttentionLaunchPlan)
         p.block_q.val p.block_kv.val (valuePart false p.value_dim.val) p.stages.val ≤ p.tmem_columns.val)) ∧
   (req.kind = .PrefillBackward →
     req.page_size.val = 0 ∧
-    (req.makes.query_grads = false → mmaElemBits req.dtype ≠ 8) ∧
+    (makesGradients req.makes = false → mmaElemBits req.dtype ≠ 8) ∧
     (if deltaOfOutput true req.makes || backwardWalksKeys true req.makes then req.batch.val * req.num_q_heads.val ≤ 65535 ∧ req.seq_q.val ≤ 2147483647
      else req.batch.val * req.num_kv_heads.val ≤ 65535 ∧ req.seq_kv.val ≤ 2147483647) ∧
     (deltaOfOutput true req.makes → p.stages.val = 1) ∧
@@ -806,14 +811,15 @@ def AttentionPlanOk (p : codegen.attention.plan.AttentionLaunchPlan)
     (if deltaOfOutput true req.makes then outputDeltaSmem facts.family req.dtype req.split_grads p.block_q.val p.block_kv.val p.value_dim.val ≤ p.smem_bytes.val
      else
       prefillSmemBytesMin facts.family true req.dtype req.split_grads p.block_q.val p.block_kv.val p.head_dim.val p.value_dim.val
-        p.block_kv.val p.stages.val req.staged_key_bytes.val req.makes.query_grads
+        p.block_kv.val p.stages.val req.staged_key_bytes.val (makesGradients req.makes)
         (ownsProbTile facts.family p.block_kv.val p.head_dim.val p.value_dim.val req.makes.key_grads req.keeps_probabilities)
         (backwardWalksKeys true req.makes) req.makes.ordered_band
         ≤ p.smem_bytes.val) ∧
     (facts.family = .BlackwellTcgen05Tmem →
       32 ≤ p.tmem_columns.val ∧
       (if deltaOfOutput true req.makes then min p.block_kv.val p.block_q.val ≤ p.tmem_columns.val
-       else prefillBwdCols p.block_kv.val p.head_dim.val p.value_dim.val req.makes.key_grads req.makes.query_grads
+       else prefillBwdCols p.block_kv.val p.head_dim.val p.value_dim.val req.makes.key_grads
+         (makesGradients req.makes)
          req.makes.adds_query_grads ≤ p.tmem_columns.val)))
 
 /-- Values that fit where they come from (`values_fit_keys`): in the keys, no wider than them. -/
@@ -3317,20 +3323,31 @@ private theorem output_delta_resources_spec (family : codegen.legalize.NvidiaIsa
                 simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
                 exact ⟨hsm, by decide, by decide, fun h => nomatch h⟩
 
+/-- Whether a backward makes at least one gradient (`makes_gradients`), as `makesGradients` has it. -/
+@[step]
+private theorem makes_gradients_spec (makes : codegen.attention.plan.BackwardMakes) :
+    codegen.attention.plan.makes_gradients makes ⦃ b => b = makesGradients makes ⦄ := by
+  unfold codegen.attention.plan.makes_gradients makesGradients
+  rcases makes with ⟨k, q, bg, _, _, _⟩
+  cases k <;> cases q <;> cases bg <;> simp
+
 /-- Whether a call is a delta of the output alone (`delta_of_output`), as `deltaOfOutput` has it. -/
 @[step]
 private theorem delta_of_output_spec (is_bwd : Bool) (makes : codegen.attention.plan.BackwardMakes) :
     codegen.attention.plan.delta_of_output is_bwd makes ⦃ b => b = deltaOfOutput is_bwd makes ⦄ := by
   unfold codegen.attention.plan.delta_of_output deltaOfOutput
-  rcases makes with ⟨_, q, d, _, _⟩
-  cases is_bwd <;> cases q <;> cases d <;> simp
+  cases is_bwd
+  · simp [WP.spec_ok]
+  · simp only [↓reduceIte]
+    step as ⟨mg, hmg⟩
+    cases mg <;> rw [← hmg] <;> simp [WP.spec_ok]
 
 /-- Whether a backward is the query-stationary pass (`backward_walks_keys`), as `backwardWalksKeys` has it. -/
 @[step]
 private theorem backward_walks_keys_spec (is_bwd : Bool) (makes : codegen.attention.plan.BackwardMakes) :
     codegen.attention.plan.backward_walks_keys is_bwd makes ⦃ b => b = backwardWalksKeys is_bwd makes ⦄ := by
   unfold codegen.attention.plan.backward_walks_keys backwardWalksKeys
-  rcases makes with ⟨k, q, d, a, _⟩
+  rcases makes with ⟨k, q, _, d, a, _⟩
   cases is_bwd <;> cases k <;> cases q <;> cases a <;> cases d <;> simp
 
 /-- A delta call of either form takes 16-bit operands or fp32's, none of 8 bits (`makes_take`, `deltas_take`). -/
@@ -3338,10 +3355,15 @@ private theorem backward_walks_keys_spec (is_bwd : Bool) (makes : codegen.attent
 private theorem makes_take_spec (is_bwd : Bool) (makes : codegen.attention.plan.BackwardMakes)
     (dtype : codegen.ir.MmaDType) :
     codegen.attention.plan.makes_take is_bwd makes dtype ⦃ b =>
-      b = true → is_bwd = true → makes.query_grads = false → mmaElemBits dtype ≠ 8 ⦄ := by
+      b = true → is_bwd = true → makesGradients makes = false → mmaElemBits dtype ≠ 8 ⦄ := by
   unfold codegen.attention.plan.makes_take codegen.attention.plan.deltas_take
-  rcases makes with ⟨_, q, _, _, _⟩
-  cases is_bwd <;> cases q <;> cases dtype <;> simp [codegen.ir.MmaDType.element_bits, mmaElemBits]
+  cases is_bwd
+  · simp [WP.spec_ok]
+  · simp only [↓reduceIte]
+    step as ⟨mg, hmg⟩
+    cases mg
+    · rw [← hmg]; cases dtype <;> simp [codegen.ir.MmaDType.element_bits, mmaElemBits, WP.spec_ok]
+    · rw [← hmg]; simp [WP.spec_ok]
 
 @[step]
 private theorem try_prefill_candidate_spec
@@ -3366,7 +3388,7 @@ private theorem try_prefill_candidate_spec
          else
           prefillSmemBytesMin facts.family is_bwd dtype split block_q.val block_kv.val head_dim.val
             (prefillLocalDv facts.family is_bwd values_in_key dtype staged.val block_kv.val value_dim.val) block_kv.val
-            stages.val staged.val (!is_bwd || makes.query_grads)
+            stages.val staged.val (!is_bwd || makesGradients makes)
             (ownsProbTile facts.family block_kv.val head_dim.val value_dim.val (!is_bwd || makes.key_grads) keeps)
             (backwardWalksKeys is_bwd makes) (is_bwd && makes.ordered_band) ≤ res.smem_bytes.val) →
         128 ≤ res.threads_per_block.val → res.threads_per_block.val ≤ 1024 → res.tmem_columns.val ≤ 512 →
@@ -3374,7 +3396,8 @@ private theorem try_prefill_candidate_spec
           32 ≤ res.tmem_columns.val ∧
           (is_bwd = true →
             if deltaOfOutput is_bwd makes then min block_kv.val block_q.val ≤ res.tmem_columns.val
-            else prefillBwdCols block_kv.val head_dim.val value_dim.val makes.key_grads makes.query_grads makes.adds_query_grads ≤
+            else prefillBwdCols block_kv.val head_dim.val value_dim.val makes.key_grads
+              (makesGradients makes) makes.adds_query_grads ≤
         res.tmem_columns.val) ∧
           (is_bwd = false →
             prefillTmemNeed (walksOneTile is_bwd mask block_q.val block_kv.val) (prefillPCols dtype block_kv.val) block_q.val
@@ -3428,10 +3451,13 @@ private theorem try_prefill_candidate_spec
       · simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]
         step as ⟨one_tile, hone⟩
         step as ⟨wk, hwk⟩
+        step as ⟨mg, hmg⟩
+        subst hmg
         apply WP.spec_bind
           (derive_prefill_resources_spec
             { family := facts.family, is_bwd := true, dtype, block_q, block_kv, head_dim, value_dim, stages, cta_div := 1#u32,
-              one_tile, walks_keys := wk, key_grads := makes.key_grads, query_grads := makes.query_grads,
+              one_tile, walks_keys := wk, key_grads := makes.key_grads,
+              query_grads := makesGradients makes,
               adds_query_grads := makes.adds_query_grads, keeps_probabilities := keeps, staged_key_bytes := staged,
               values_in_key, split_grads := split, ordered_band := makes.ordered_band } rfl)
         intro rr hrr
@@ -3636,7 +3662,7 @@ private theorem check_prefill_caps_spec
       | .Err _ => True
       | .Ok _ =>
         req.page_size.val = 0 ∧
-        (is_bwd = true → req.makes.query_grads = false → mmaElemBits req.dtype ≠ 8) ∧
+        (is_bwd = true → makesGradients req.makes = false → mmaElemBits req.dtype ≠ 8) ∧
         (walksKeys is_bwd req.makes = false →
           req.batch.val * req.num_q_heads.val ≤ 65535 ∧ req.num_q_heads.val * valueParts is_bwd req.value_dim.val ≤ 65535 ∧
             req.seq_q.val ≤ 2147483647) ∧
