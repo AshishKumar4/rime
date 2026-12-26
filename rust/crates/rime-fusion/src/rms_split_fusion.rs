@@ -80,6 +80,8 @@ struct NormConsumer {
     kind: ConsumerKind,
 }
 
+pub type GroupAdmitFn<'a> = dyn Fn(&[Replacement], &Replacement, &[NodeId]) -> bool + 'a;
+
 /// Splits eligible whole `rime.row_norm_fwd` composites whose `y` output is fully absorbed by
 /// downstream GEMM / grouped-GEMM / `gated_read` consumers.
 pub fn split_row_norms(
@@ -88,7 +90,7 @@ pub fn split_row_norms(
     target: NvidiaTargetFacts,
     options: &RewriteOptions,
     admit_single: &dyn Fn(&Replacement) -> bool,
-    admit_group: &dyn Fn(&[Replacement], &Replacement, &[NodeId]) -> bool,
+    admit_group: &GroupAdmitFn<'_>,
     claimed: &mut HashSet<NodeId>,
 ) -> Vec<Replacement> {
     let mut out = Vec::new();
