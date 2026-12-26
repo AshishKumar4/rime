@@ -203,6 +203,11 @@ fn one_backward() {
         load(&gpu, &kernel)
     };
     eprintln!("loaded");
+    // `JITONLY` `1`: the driver's compile of the PTX alone, into its cache (`CUDA_CACHE_PATH`), with no launch.
+    if std::env::var("JITONLY").is_ok_and(|only| only == "1") {
+        eprintln!("compiled, not launched");
+        return;
+    }
     let dims = |count: u32| [u64::from(heads), u64::from(count), u64::from(head_dim)];
     let values = |count: u32, seed: usize| -> Vec<f32> {
         (0..(heads * count * head_dim) as usize).map(|i| ((i * 37 + i / 64 * 11 + seed) % 23) as f32 / 8.0 - 1.375).collect()
