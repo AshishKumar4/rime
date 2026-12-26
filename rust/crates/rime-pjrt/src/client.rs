@@ -954,6 +954,9 @@ mod tests {
         }
 
         fn receive(&self, channel: i64, into: &mut [u8]) -> Result<(), Error> {
+            if lock(&self.sent).is_empty() {
+                return Err(Error::internal("the receive overtook its send"));
+            }
             let given: Vec<u8> = (0..into.len() / 4).flat_map(|nth| (channel as f32 * 10.0 + nth as f32).to_le_bytes()).collect();
             into.copy_from_slice(&given);
             Ok(())

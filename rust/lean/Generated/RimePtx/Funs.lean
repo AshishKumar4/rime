@@ -23850,12 +23850,22 @@ def codegen.recurrence.plan.compute_chunk_bwd_g_bytes
             codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
         | some v2 => ok (core.result.Result.Ok v2)
 
-/-- [rime_ptx::codegen::recurrence::plan::derive_chunk_bwd_smem_layout]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1011:0-1234:1
-    Visibility: public -/
-def codegen.recurrence.plan.derive_chunk_bwd_smem_layout
+/-- [rime_ptx::codegen::recurrence::plan::prefetched_bytes]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1035:0-1037:1 -/
+def codegen.recurrence.plan.prefetched_bytes
+  (reuse : Bool) (need : Std.U32) (retired : Std.U32) : Result Std.U32 := do
+  if reuse
+  then if need <= retired
+       then ok 0#u32
+       else ok need
+  else ok need
+
+/-- [rime_ptx::codegen::recurrence::plan::backward_tiles]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1039:0-1265:1 -/
+def codegen.recurrence.plan.backward_tiles
   (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
-  (chunk_size : Std.U32) (key_dim : Std.U32) (value_block : Std.U32) :
+  (chunk_size : Std.U32) (key_dim : Std.U32) (value_block : Std.U32)
+  (reuse : Bool) :
   Result (core.result.Result codegen.recurrence.plan.ChunkBwdSmemLayout
     codegen.recurrence.plan.RecurrencePlanError)
   := do
@@ -24142,8 +24152,11 @@ def codegen.recurrence.plan.derive_chunk_bwd_smem_layout
                                           ok (core.result.Result.Err
                                             codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
                                         | some v14 =>
+                                          let do_input ←
+                                            codegen.recurrence.plan.prefetched_bytes
+                                              reuse v5 val
                                           let o18 ←
-                                            lift (U32.checked_add v14 v5)
+                                            lift (U32.checked_add v14 do_input)
                                           match o18 with
                                           | none =>
                                             ok (core.result.Result.Err
@@ -24167,8 +24180,12 @@ def codegen.recurrence.plan.derive_chunk_bwd_smem_layout
                                                 codegen.recurrence.DecayKind.PerKeyDim
                                                 =>
                                                 ok 0#u32
+                                            let w_input ←
+                                              codegen.recurrence.plan.prefetched_bytes
+                                                reuse w_b1 v12
                                             let o19 ←
-                                              lift (U32.checked_add v15 w_b1)
+                                              lift (U32.checked_add v15
+                                                w_input)
                                             match o19 with
                                             | none =>
                                               ok (core.result.Result.Err
@@ -24234,8 +24251,48 @@ def codegen.recurrence.plan.derive_chunk_bwd_smem_layout
         codegen.recurrence.plan.ChunkBwdSmemLayout (core.convert.FromSame
         codegen.recurrence.plan.RecurrencePlanError) residual
 
+/-- [rime_ptx::codegen::recurrence::plan::derive_chunk_bwd_smem_layout]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1012:0-1021:1
+    Visibility: public -/
+def codegen.recurrence.plan.derive_chunk_bwd_smem_layout
+  (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
+  (chunk_size : Std.U32) (key_dim : Std.U32) (value_block : Std.U32) :
+  Result (core.result.Result codegen.recurrence.plan.ChunkBwdSmemLayout
+    codegen.recurrence.plan.RecurrencePlanError)
+  := do
+  codegen.recurrence.plan.backward_tiles is_wy_key decay delta_rule chunk_size
+    key_dim value_block false
+
+/-- [rime_ptx::codegen::recurrence::plan::resident_backward_tiles]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1025:0-1033:1 -/
+def codegen.recurrence.plan.resident_backward_tiles
+  (req : codegen.recurrence.plan.RecurrencePlanRequest)
+  (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool)
+  (chunk : Std.U32) (vb : Std.U32) (stages : Std.U32) :
+  Result (core.result.Result codegen.recurrence.plan.ChunkBwdSmemLayout
+    codegen.recurrence.plan.RecurrencePlanError)
+  := do
+  let r ←
+    codegen.recurrence.plan.derive_chunk_bwd_smem_layout is_wy_key req.decay
+      req.delta_rule chunk req.key_dim vb
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    if stages = 1#u32
+    then
+      if val.total_bytes > facts.max_smem_bytes
+      then
+        codegen.recurrence.plan.backward_tiles is_wy_key req.decay
+          req.delta_rule chunk req.key_dim vb true
+      else ok (core.result.Result.Ok val)
+    else ok (core.result.Result.Ok val)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      codegen.recurrence.plan.ChunkBwdSmemLayout (core.convert.FromSame
+      codegen.recurrence.plan.RecurrencePlanError) residual
+
 /-- [rime_ptx::codegen::recurrence::plan::chunk_bwd_smem_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1237:0-1249:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1268:0-1280:1 -/
 def codegen.recurrence.plan.chunk_bwd_smem_bytes
   (layout : codegen.recurrence.plan.ChunkBwdSmemLayout) (stages : Std.U32) :
   Result (core.result.Result Std.U32
@@ -24258,7 +24315,7 @@ def codegen.recurrence.plan.chunk_bwd_smem_bytes
       | some v1 => ok (core.result.Result.Ok v1)
 
 /-- [rime_ptx::codegen::recurrence::plan::chunk_bwd_tmem_cols]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1253:0-1270:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1284:0-1301:1 -/
 def codegen.recurrence.plan.chunk_bwd_tmem_cols
   (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind)
   (chunk_size : Std.U32) (vb : Std.U32) :
@@ -24290,7 +24347,7 @@ def codegen.recurrence.plan.chunk_bwd_tmem_cols
       ok (core.result.Result.Ok slice)
 
 /-- [rime_ptx::codegen::recurrence::plan::try_chunk_bwd_vb]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1272:40-1306:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1303:40-1330:1 -/
 def codegen.recurrence.plan.try_chunk_bwd_vb
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool)
@@ -24315,8 +24372,8 @@ def codegen.recurrence.plan.try_chunk_bwd_vb
         if b1
         then
           let r ←
-            codegen.recurrence.plan.derive_chunk_bwd_smem_layout is_wy_key
-              req.decay req.delta_rule chunk_size req.key_dim vb
+            codegen.recurrence.plan.resident_backward_tiles req facts is_wy_key
+              chunk_size vb stages
           let cf ← core.result.Result.Insts.CoreOpsTry.branch r
           match cf with
           | core.ops.control_flow.ControlFlow.Continue val =>
@@ -24380,7 +24437,7 @@ def codegen.recurrence.plan.try_chunk_bwd_vb
           codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::recurrence::plan::pick_chunk_bwd_vb]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1308:0-1330:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1332:0-1354:1 -/
 def codegen.recurrence.plan.pick_chunk_bwd_vb
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool)
@@ -24421,7 +24478,7 @@ def codegen.recurrence.plan.pick_chunk_bwd_vb
               chunk_size 16#u32 1#u32
 
 /-- [rime_ptx::codegen::recurrence::plan::pick_chunk_bwd_stages]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1336:0-1349:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1360:0-1373:1 -/
 def codegen.recurrence.plan.pick_chunk_bwd_stages
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool)
@@ -24453,7 +24510,7 @@ def codegen.recurrence.plan.pick_chunk_bwd_stages
       codegen.recurrence.plan.RecurrencePlanError) residual
 
 /-- [rime_ptx::codegen::recurrence::plan::plan_chunk_bwd]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1352:0-1417:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1376:0-1441:1 -/
 def codegen.recurrence.plan.plan_chunk_bwd
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool) :
@@ -24929,7 +24986,7 @@ def codegen.recurrence.plan.plan_chunk_bwd
       codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_staged_step_smem_layout]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1437:0-1543:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1461:0-1567:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_staged_step_smem_layout
   (decay : codegen.recurrence.DecayKind) (key_dim : Std.U32)
@@ -25974,7 +26031,7 @@ def codegen.recurrence.plan.derive_staged_step_smem_layout
                                                       })
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_staged_step_plan]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1547:0-1602:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1571:0-1626:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_staged_step_plan
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
@@ -26282,7 +26339,7 @@ def codegen.recurrence.plan.derive_staged_step_plan
                 codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_recurrence_plan]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1605:0-1635:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1629:0-1659:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_recurrence_plan
   (req : codegen.recurrence.plan.RecurrencePlanRequest)

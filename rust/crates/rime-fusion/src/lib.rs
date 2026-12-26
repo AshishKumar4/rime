@@ -1939,4 +1939,65 @@ mod tests {
             assert_eq!(rep.results[0].value, Some(out[0]));
         }
     }
+
+    #[test]
+    fn stage5_preserves_decode_bare_dots_and_omits_value_dim_on_three_operand_mla_attention() {
+        let facts = sm103_facts();
+
+        // 1. Bare 1..=16-row decode Op::Dot (no prologue/epilogue hooks) must NOT be hijacked away
+        //    from the per-site best-reference decode route (cuBLASLt/XLA).
+        for decode_rows in [1u64, 8, 16] {
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [decode_rows, 2048])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [2048, 4096])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+                vec![a[0], b[0]],
+                vec![Shape::new(Dtype::Bf16, [decode_rows, 4096])],
+            );
+            g.outputs = vec![dot[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert!(
+                plan.replacements.is_empty(),
+                "bare {decode_rows}-row decode dot should not be rewritten to bare rime.gemm: {plan:?}"
+            );
+        }
+
+        // 2. MLA D192/128 3-operand (Q, K, V) attention omits `value_dim` (valid only with `values=key`).
+        let mut g = Graph::default();
+        let (_, q) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 192])]);
+        let (_, k) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 192])]);
+        let (_, v) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 128])]);
+        let (_, sc) = g.push_node(Op::Constant(ScalarConst::F32(0.07216878f32.to_bits())), vec![], vec![Shape::new(Dtype::F32, [])]);
+        let (_, sc_bc) = g.push_node(Op::Broadcast { dims: vec![] }, vec![sc[0]], vec![Shape::new(Dtype::F32, [4, 64, 64])]);
+        let (_, qk) = g.push_node(
+            Op::Dot(DotDims { lhs_batch: vec![0], rhs_batch: vec![0], lhs_contract: vec![2], rhs_contract: vec![2] }),
+            vec![q[0], k[0]],
+            vec![Shape::new(Dtype::F32, [4, 64, 64])],
+        );
+        let (_, scaled) = g.push_node(Op::Binary(BinaryOp::Mul), vec![qk[0], sc_bc[0]], vec![Shape::new(Dtype::F32, [4, 64, 64])]);
+        let (_, mx) = g.push_node(Op::Reduce { kind: ReduceKind::Max, dims: vec![2] }, vec![scaled[0]], vec![Shape::new(Dtype::F32, [4, 64])]);
+        let (_, mx_bc) = g.push_node(Op::Broadcast { dims: vec![0, 1] }, vec![mx[0]], vec![Shape::new(Dtype::F32, [4, 64, 64])]);
+        let (_, diff) = g.push_node(Op::Binary(BinaryOp::Sub), vec![scaled[0], mx_bc[0]], vec![Shape::new(Dtype::F32, [4, 64, 64])]);
+        let (_, ex) = g.push_node(Op::Unary(UnaryOp::Exp), vec![diff[0]], vec![Shape::new(Dtype::F32, [4, 64, 64])]);
+        let (_, sm) = g.push_node(Op::Reduce { kind: ReduceKind::Sum, dims: vec![2] }, vec![ex[0]], vec![Shape::new(Dtype::F32, [4, 64])]);
+        let (_, sm_bc) = g.push_node(Op::Broadcast { dims: vec![0, 1] }, vec![sm[0]], vec![Shape::new(Dtype::F32, [4, 64, 64])]);
+        let (_, p) = g.push_node(Op::Binary(BinaryOp::Div), vec![ex[0], sm_bc[0]], vec![Shape::new(Dtype::F32, [4, 64, 64])]);
+        let (_, p_bf) = g.push_node(Op::Convert, vec![p[0]], vec![Shape::new(Dtype::Bf16, [4, 64, 64])]);
+        let (_, out) = g.push_node(
+            Op::Dot(DotDims { lhs_batch: vec![0], rhs_batch: vec![0], lhs_contract: vec![2], rhs_contract: vec![1] }),
+            vec![p_bf[0], v[0]],
+            vec![Shape::new(Dtype::F32, [4, 64, 128])],
+        );
+        g.outputs = vec![out[0]];
+        let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+        assert_eq!(plan.replacements.len(), 1, "MLA attention should be recognized: {plan:?}");
+        let rep = &plan.replacements[0];
+        assert_eq!(rep.composite_name, "rime.attention");
+        assert!(
+            !rep.attrs.iter().any(|(k, _)| k == "value_dim"),
+            "3-operand MLA attention must not emit value_dim: {:?}",
+            rep.attrs
+        );
+    }
 }
