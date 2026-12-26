@@ -2165,7 +2165,7 @@ fn built_skus() -> BTreeMap<(String, String), CatalogTarget> {
                 device_kind: "NVIDIA A10".into(),
                 shared_limit: Some(99 * 1024),
                 dense_peaks: peaks_map(&[
-                    ("NVIDIA A10", &[]),
+                    ("NVIDIA A10", &[("bf16", 125e12), ("fp16", 125e12), ("tf32", 62.5e12)]),
                     ("NVIDIA GeForce RTX 3090", &[("bf16", 71e12)]),
                     ("NVIDIA RTX A6000", &[("bf16", 154.8e12)]),
                 ]),
@@ -2189,6 +2189,8 @@ fn built_skus() -> BTreeMap<(String, String), CatalogTarget> {
                     ("NVIDIA RTX A6000", 32e9),
                 ]),
                 provenance: vec![
+                    prov("dense_peaks", ProvenanceKind::Documented, "NVIDIA A10", UnitKind::OpsPerSecond,
+                         "https://www.nvidia.com/en-us/data-center/products/a10-gpu/ (Tensor Core rates without sparsity)"),
                     prov("clock_hz", ProvenanceKind::Documented, "NVIDIA A10", UnitKind::Hertz, "NVIDIA A10 datasheet"),
                     prov("l2_bytes", ProvenanceKind::Documented, "NVIDIA A10", UnitKind::Bytes, "NVIDIA Ampere GA102 whitepaper (6144 KB L2)"),
                 ],

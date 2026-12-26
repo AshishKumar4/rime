@@ -676,8 +676,8 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
         "sm_103a", 4096, 2560, 5120, kind="gmm", gather_mode="rows", groups=256
     )
     assert plan_gmm["uses_cta_group_2"] is False and plan_gmm["cluster_ctas"] == 1
-    # A dense plan comes with its predicted time; a routed one is not priced.
-    assert plan_b300["seconds"] > 0 and plan_gmm["seconds"] is None
+    # Dense and grouped plans both come with predicted time.
+    assert plan_b300["seconds"] > 0 and plan_gmm["seconds"] > 0
     plan_tgmm = rime.codegen_plan_gemm_launch(
         "sm_103a", 4096, 128, 128, kind="tgmm", gather_mode="steps", output_dtype="f32", groups=4,
         allow_split_k=True,
@@ -688,12 +688,12 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     )
     assert plan_tgmm_det["splits"] == 1
 
-    # Hopper: plans on clusters of one CTA (its products share no operand across a cluster), TMA loading both
-    # operands, as its emitter launches them; CLC rejected on sm_90a.
+    # Hopper: plans on clusters of one CTA, TMA loads both operands and stores outputs via TMA; CLC rejected on sm_90a.
     for m, n, k, persistent in ((1024, 1024, 1024, True), (256, 128, 64, False)):
         plan_h100 = rime.codegen_plan_gemm_launch("sm_90a", m, n, k, persistent=persistent)
         emit_h100 = rime.codegen_emit_stage4_gemm_ptx("sm_90a", m, n, k, persistent=persistent)
         assert plan_h100["cluster_ctas"] == 1 and plan_h100["uses_tma"] and plan_h100["b_uses_tma"], plan_h100
+        assert "tma_output:0" in emit_h100["param_signature"], emit_h100["param_signature"]
         for key in ("threads_per_block", "smem_bytes", "uses_tma"):
             assert plan_h100[key] == emit_h100[key], (m, n, k, key)
     with pytest.raises(ValueError):

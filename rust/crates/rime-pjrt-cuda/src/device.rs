@@ -1058,6 +1058,64 @@ mod tests {
     mod running {
         use super::*;
 
+        /// Neither the branch nor the loop contributes a value to the answer. The two
+        /// callbacks are still observable, including those in a condition's final test.
+        #[test]
+        #[ignore = "runs the callbacks on the CUDA device as well as on the reference client"]
+        fn nested_callbacks_survive_dead_result_elimination() {
+            let module = r#""builtin.module"() ({
+              "func.func"() <{sym_name = "main", function_type = (tensor<i32>) -> tensor<i32>}> ({
+                ^bb0(%x: tensor<i32>):
+                %zero = "stablehlo.constant"() <{value = dense<0> : tensor<i32>}> : () -> tensor<i32>
+                %loop = "stablehlo.while"(%zero) ({
+                  ^bb0(%i: tensor<i32>):
+                  %test = "stablehlo.create_token"() : () -> !stablehlo.token
+                  %sent = "stablehlo.send"(%i, %test) <{channel_handle = #stablehlo.channel_handle<handle = 3, type = 2>,
+                    is_host_transfer = true}> : (tensor<i32>, !stablehlo.token) -> !stablehlo.token
+                  %two = "stablehlo.constant"() <{value = dense<2> : tensor<i32>}> : () -> tensor<i32>
+                  %more = "stablehlo.compare"(%i, %two) <{comparison_direction = #stablehlo<comparison_direction LT>,
+                    compare_type = #stablehlo<comparison_type SIGNED>}> : (tensor<i32>, tensor<i32>) -> tensor<i1>
+                  "stablehlo.return"(%more) : (tensor<i1>) -> ()
+                }, {
+                  ^bb0(%j: tensor<i32>):
+                  %unused = "stablehlo.case"(%j) ({
+                    %t = "stablehlo.create_token"() : () -> !stablehlo.token
+                    %a = "stablehlo.send"(%x, %t) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 2>,
+                      is_host_transfer = true}> : (tensor<i32>, !stablehlo.token) -> !stablehlo.token
+                    "stablehlo.return"(%x) : (tensor<i32>) -> ()
+                  }, {
+                    %u = "stablehlo.create_token"() : () -> !stablehlo.token
+                    %b = "stablehlo.send"(%j, %u) <{channel_handle = #stablehlo.channel_handle<handle = 2, type = 2>,
+                      is_host_transfer = true}> : (tensor<i32>, !stablehlo.token) -> !stablehlo.token
+                    "stablehlo.return"(%j) : (tensor<i32>) -> ()
+                  }) : (tensor<i32>) -> tensor<i32>
+                  %one = "stablehlo.constant"() <{value = dense<1> : tensor<i32>}> : () -> tensor<i32>
+                  %next = "stablehlo.add"(%j, %one) : (tensor<i32>, tensor<i32>) -> tensor<i32>
+                  "stablehlo.return"(%next) : (tensor<i32>) -> ()
+                }) : (tensor<i32>) -> tensor<i32>
+                %never = "stablehlo.constant"() <{value = dense<false> : tensor<i1>}> : () -> tensor<i1>
+                %answer = "stablehlo.select"(%never, %loop, %x) : (tensor<i1>, tensor<i32>, tensor<i32>) -> tensor<i32>
+                "func.return"(%answer) : (tensor<i32>) -> ()
+              }) : () -> ()
+            }) : () -> ()"#;
+            let host = Client::new(Box::new(rime_pjrt::host::Host::new(1)));
+            let cuda = Client::new(Box::new(Cuda::open().unwrap()));
+            for client in [host, cuda] {
+                let program = client.compile(module.as_bytes(), &[]).unwrap();
+                let x = client.buffer(0, Space::Device, Shape { element: Element::S32, dims: vec![] }, &7i32.to_le_bytes()).unwrap();
+                let record = Arc::new(Recorder { sent: Mutex::new(Vec::new()) });
+                let transfers: [Arc<dyn Transfers>; 1] = [record.clone()];
+                let (out, end) = program.execute(&[&x], &[], &transfers).unwrap().remove(0);
+                end.wait().unwrap();
+                let mut result = [0; 4];
+                out[0].read(0, &mut result).unwrap();
+                assert_eq!(i32::from_le_bytes(result), 7);
+                let sent = lock(&record.sent);
+                let got: Vec<_> = sent.iter().map(|(id, bytes)| (*id, i32::from_le_bytes(bytes[..].try_into().unwrap()))).collect();
+                assert_eq!(got, [(3, 0), (1, 7), (3, 1), (2, 1), (3, 2)]);
+            }
+        }
+
         /// A tensor's memory is the process's, of the device's that it may have, until it lets go: the pool's, which
         /// keeps it for the process's next.
         #[test]

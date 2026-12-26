@@ -80,14 +80,14 @@ pub struct FormalTmaExpectation {
 }
 
 /// Derives the exact `FormalTmaExpectation` matching `derive_tma_{2d,3d}_plan_with_swizzle`
-/// so launch-time TMA descriptor checks verify copy box, encoding, element stride, swizzle,
-/// interleave, and OOB fill directly against what the emitted PTX expects.
-pub fn derive_expected_tma_spec(
+/// for an explicit `TmaDataType` (used for both `TmaInput` and `TmaOutput` descriptors such as
+/// F32/BF16/F16/FP8 TMA stores).
+pub fn derive_expected_tma_spec_with_dtype(
     param_index: u8,
     rank: u8,
     outer_box: u32,
     inner_box: u32,
-    mma_dtype: MmaDType,
+    data_type: TmaDataType,
     swizzle: SwizzleMode,
 ) -> Result<FormalTmaExpectation, String> {
     if rank != 2 && rank != 3 {
@@ -99,14 +99,9 @@ pub fn derive_expected_tma_spec(
             crate::codegen::tma::TMA_MAX_BOX_DIM
         ));
     }
-    if mma_dtype.is_block_scaled_fp4() && !inner_box.is_multiple_of(2) {
-        return Err(format!("sub-byte FP4 TMA inner_box {inner_box} for param #{param_index} must be even"));
-    }
-    let data_type = mma_dtype_to_tma_dtype(mma_dtype);
     let swz = swizzle_mode_to_tma_swizzle(swizzle);
-    let req_inner_box = crate::codegen::tma::tma_physical_inner_elems(mma_dtype, inner_box);
     let (eff_inner_box, _subtiles, eff_swz) =
-        select_inner_box_swizzle_with_override(req_inner_box, data_type, Some(swz))
+        select_inner_box_swizzle_with_override(inner_box, data_type, Some(swz))
             .map_err(|e| format!("failed to derive FormalTmaExpectation for param #{param_index}: {e:?}"))?;
     Ok(FormalTmaExpectation {
         param_index,
@@ -118,6 +113,25 @@ pub fn derive_expected_tma_spec(
         interleave: TmaInterleave::None,
         oob_fill: TmaOobFill::Zero,
     })
+}
+
+/// Derives the exact `FormalTmaExpectation` matching `derive_tma_{2d,3d}_plan_with_swizzle`
+/// so launch-time TMA descriptor checks verify copy box, encoding, element stride, swizzle,
+/// interleave, and OOB fill directly against what the emitted PTX expects.
+pub fn derive_expected_tma_spec(
+    param_index: u8,
+    rank: u8,
+    outer_box: u32,
+    inner_box: u32,
+    mma_dtype: MmaDType,
+    swizzle: SwizzleMode,
+) -> Result<FormalTmaExpectation, String> {
+    if mma_dtype.is_block_scaled_fp4() && !inner_box.is_multiple_of(2) {
+        return Err(format!("sub-byte FP4 TMA inner_box {inner_box} for param #{param_index} must be even"));
+    }
+    let data_type = mma_dtype_to_tma_dtype(mma_dtype);
+    let req_inner_box = crate::codegen::tma::tma_physical_inner_elems(mma_dtype, inner_box);
+    derive_expected_tma_spec_with_dtype(param_index, rank, outer_box, req_inner_box, data_type, swizzle)
 }
 
 /// The map of a head's rows of `[B, S, H, D]` (rank 4): `rows` tokens of one head, `inner_box` wide, which lands in shared
