@@ -27,6 +27,8 @@ use crate::{Communicator, Gpu, Kernel, RuntimeError, Staging, Step, Stream, Tens
 pub struct Graph {
     gpu: Gpu,
     state: State,
+    /// Capture determines which loops can be controlled entirely by the device.
+    waits_for_host: bool,
     /// Where all of it is. Of arguments, where they were the last time.
     layout: Layout,
     arguments: Vec<Argument>,
@@ -604,6 +606,13 @@ impl Bridge {
 }
 
 impl Graph {
+    /// Whether replay can wait for queued work before it finishes submitting the
+    /// graph. If any rank does, its peers must be able to submit independently.
+    /// This is known after NCCL capture, before the first argument binding.
+    pub fn waits_for_host(&self) -> bool {
+        self.waits_for_host
+    }
+
     /// How the step was ordered and its workspace packed.
     pub fn plan(&self) -> &StepPlan {
         &self.plan
@@ -819,6 +828,7 @@ impl Graph {
         let graph = Self {
             gpu: gpu.clone(),
             state: State::Unbuilt(Box::new(prepared)),
+            waits_for_host: false,
             layout,
             bindings: Bindings::new(&buffers, arguments.len()),
             arguments,
@@ -832,7 +842,7 @@ impl Graph {
     /// Has NCCL make its part, and CUDA all of the graph unless it has to wait for arguments.
     fn complete(&mut self) -> Result<(), RuntimeError> {
         if let State::Unbuilt(prepared) = &mut self.state {
-            prepared.capture_all()?;
+            self.waits_for_host = prepared.capture_all()? == Control::Host;
         }
         match self.arguments.is_empty() {
             true => self.build(),
@@ -968,14 +978,13 @@ impl Prepared {
 
     /// Has NCCL make its part of the graph. Nothing that could fail comes before it, which would leave other ranks
     /// waiting for this one in NCCL.
-    fn capture_all(&mut self) -> Result<(), RuntimeError> {
+    fn capture_all(&mut self) -> Result<Control, RuntimeError> {
         if let Some(capture) = self.capture.take() {
             // SAFETY: the slots are as long as `exchange` in step.rs found them, and the `Graph` this is part of holds
             // them.
             self.captured = unsafe { capture.go() }?;
         }
-        controls(&self.frame, &mut self.captured.iter(), &mut self.control);
-        Ok(())
+        Ok(controls(&self.frame, &mut self.captured.iter(), &mut self.control))
     }
 
     fn build(self, gpu: &Gpu, layout: &Layout, plan: &StepPlan) -> Result<State, RuntimeError> {

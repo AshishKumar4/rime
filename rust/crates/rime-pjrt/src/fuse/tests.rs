@@ -12,6 +12,7 @@ use rime_xla::wire::{ArchSuffix, DeviceTarget};
 use super::*;
 
 use crate::Error;
+use crate::client::Transfers;
 use crate::compile::{Action, Compiled, Step, Target, Until, compile};
 use crate::eval;
 use crate::exchange::{Exchange, Kind, Peers, Room, together};
@@ -178,14 +179,20 @@ fn viewed(compiled: &Compiled, tensors: &[usize], memory: &mut [Vec<u8>]) {
     }
 }
 
-fn steps(compiled: &Compiled, steps_: &[Step], memory: &mut [Vec<u8>], peer: &dyn Peers) -> Result<(), Error> {
+fn steps(
+    compiled: &Compiled,
+    steps_: &[Step],
+    memory: &mut [Vec<u8>],
+    peer: &dyn Peers,
+    transfers: Option<&dyn Transfers>,
+) -> Result<(), Error> {
     let program = &compiled.program;
     for Step { action, reads, writes } in steps_ {
         viewed(compiled, reads, memory);
         let ins: Vec<Vec<u8>> = reads.iter().map(|tensor| memory[*tensor].clone()).collect();
         match action {
             Action::Define(node) => {
-                let results = eval::node(program, node, ins.into_iter().map(Rc::new).collect(), peer, None)?;
+                let results = eval::node(program, node, ins.into_iter().map(Rc::new).collect(), peer, transfers)?;
                 writes.iter().zip(results).for_each(|(to, bytes)| memory[*to].clone_from(&bytes));
             }
             Action::Copy => {
@@ -193,7 +200,12 @@ fn steps(compiled: &Compiled, steps_: &[Step], memory: &mut [Vec<u8>], peer: &dy
                 memory[writes[0]].clone_from(&ins[0]);
             }
             Action::Zero => memory[writes[0]].fill(0),
-            Action::Transfer { channel, .. } => panic!("a transfer on channel {channel}, which these programs have none of"),
+            &Action::Transfer { channel, to_host } => {
+                let sizes = writes.iter().map(|id| compiled.tensors[*id].shape.bytes());
+                let ins: Vec<_> = ins.into_iter().map(Rc::new).collect();
+                let results = eval::transfer(transfers, channel, to_host, &ins, sizes)?;
+                writes.iter().zip(results).for_each(|(to, bytes)| memory[*to].clone_from(&bytes));
+            }
             Action::Exchange(what, shapes) => {
                 let given = |tensor: &usize| compiled.inputs.contains(tensor) || compiled.outputs.contains(tensor);
                 assert!(!reads.iter().chain(writes).any(given), "an exchange of what the caller gives");
@@ -235,7 +247,7 @@ fn steps(compiled: &Compiled, steps_: &[Step], memory: &mut [Vec<u8>], peer: &dy
                         break;
                     }
                     own.iter().for_each(|tensor| memory[*tensor].fill(0xa5));
-                    steps(compiled, turn, memory, peer)?;
+                    steps(compiled, turn, memory, peer, transfers)?;
                     taken += 1;
                 }
                 // The steps inside have committed their writes, including any overlapping views.
@@ -260,17 +272,72 @@ pub(crate) type Held = Vec<Vec<Vec<u8>>>;
 
 /// The results of each device for the arguments of each.
 pub(crate) fn run(compiled: &Compiled, inputs: &Held) -> Held {
+    run_with(compiled, inputs, None)
+}
+
+fn run_with(compiled: &Compiled, inputs: &Held, transfers: Option<&dyn Transfers>) -> Held {
     let ended = Room::run(inputs.iter().collect(), |peer, inputs| {
         let mut memory = Vec::with_capacity(compiled.tensors.len());
         for tensor in &compiled.tensors {
             memory.push(tensor.content(peer.own())?.unwrap_or_else(|| vec![0xa5; tensor.shape.bytes()]));
         }
         compiled.inputs.iter().zip(inputs).for_each(|(tensor, bytes)| memory[*tensor].clone_from(bytes));
-        steps(compiled, &compiled.steps, &mut memory, &peer)?;
+        steps(compiled, &compiled.steps, &mut memory, &peer, transfers)?;
         viewed(compiled, &compiled.outputs, &mut memory);
         Ok(compiled.outputs.iter().map(|tensor| memory[*tensor].clone()).collect())
     });
     ended.expect("results")
+}
+
+/// Reading a layer's weights consumes a message. Even the plan with the
+/// tightest memory budget must use that same message on the return path.
+#[test]
+fn rematerialization_never_consumes_the_next_message() {
+    use std::sync::Mutex;
+
+    struct Inbox(Mutex<Vec<i64>>);
+
+    impl Transfers for Inbox {
+        fn send(&self, _: i64, _: &[u8]) -> Result<(), Error> {
+            unreachable!()
+        }
+
+        fn receive(&self, channel: i64, into: &mut [u8]) -> Result<(), Error> {
+            let mut delivered = self.0.lock().unwrap();
+            if delivered.contains(&channel) {
+                return Err(Error::internal("the next step's weights were requested early"));
+            }
+            delivered.push(channel);
+            for (i, value) in into.chunks_exact_mut(4).enumerate() {
+                value.copy_from_slice(&f32::from(i / 8 == i % 8).to_le_bytes());
+            }
+            Ok(())
+        }
+    }
+
+    let mut maker = Maker::new(1);
+    let rows = (Element::F32, &[128, 8][..]);
+    let mut x = maker.param(rows.0, rows.1);
+    let token = Shape::token();
+    let mut weights = Vec::new();
+    for channel in 0..8 {
+        let start = maker.op(0, Op::After, &[], (token.element, &token.dims));
+        let w = maker.value(Element::F32, &[8, 8]);
+        let over = maker.like(start);
+        maker.node(0, Op::Recv { channel }, &[start], vec![w, over]);
+        weights.push(w);
+    }
+    for &weight in weights.iter().chain(weights.iter().rev()) {
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
+        x = maker.op(0, Op::Dot(dot), &[x, weight], rows);
+    }
+    let target = Target { device: Some(B200), devices: vec![0], memory: Some(0), ..Target::default() };
+    let compiled = crate::compile::least(maker.returns(&[x]), &Options::default(), &target).unwrap();
+    let inbox = Inbox(Mutex::new(Vec::new()));
+    let values: Vec<u8> = (0..128 * 8).flat_map(|i| (i as f32).to_le_bytes()).collect();
+    let given = vec![vec![values]];
+    assert_eq!(run_with(&compiled, &given, Some(&inbox)), given);
+    assert_eq!(inbox.0.into_inner().unwrap().len(), weights.len());
 }
 
 /// `program` for a device, and the results of each there and by definition, for arguments that `random` makes.
