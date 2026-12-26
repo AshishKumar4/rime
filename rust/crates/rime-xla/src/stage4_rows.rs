@@ -17,7 +17,7 @@ use rime_ptx::codegen::hooks::{Dtype as HookDtype, Program};
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
-use rime_ptx::codegen::rows::scan::{emit_channel_prefix_scan, plan_channel_prefix_scan};
+use rime_ptx::codegen::rows::scan::{ScanTerms, emit_channel_scan_with_terms, plan_channel_scan_with_terms};
 use rime_ptx::codegen::rows::{
     BlockQuantFormat, BlockQuantizeOptions, BlockQuantizeSpec, ChunkedPrefixScanSpec,
     CollapsedHookOut, CollapsedHooks, GateActivation, GateForm, GatedReadHooks, GatedReadSpec,
@@ -369,7 +369,7 @@ pub enum Stage4RowsPlan {
     },
     ChunkedPrefixScan {
         spec: ChunkedPrefixScanSpec,
-        channels_last: bool,
+        channels: Option<ScanTerms>,
     },
     RowChain {
         spec: RowChainSpec,
@@ -819,13 +819,10 @@ impl Stage4RowsPlan {
             Self::Router { spec, opts } => plan_router_with_options(*spec, *opts, facts),
             Self::GatherRow { spec } => plan_gather_row_with_facts(*spec, facts),
             Self::TopKMask { spec } => plan_top_k_mask_with_facts(*spec, facts),
-            Self::ChunkedPrefixScan { spec, channels_last } => {
-                if *channels_last {
-                    plan_channel_prefix_scan(*spec, facts)
-                } else {
-                    plan_chunked_prefix_scan_with_facts(*spec, facts)
-                }
-            }
+            Self::ChunkedPrefixScan { spec, channels } => match channels {
+                Some(terms) => plan_channel_scan_with_terms(*spec, facts, *terms),
+                None => plan_chunked_prefix_scan_with_facts(*spec, facts),
+            },
             Self::RowChain {
                 spec,
                 pre_ops,
@@ -957,13 +954,10 @@ impl Stage4RowsPlan {
             Self::Router { spec, opts } => emit_router_ptx_with_options(*spec, *opts, facts),
             Self::GatherRow { spec } => emit_gather_row_ptx_with_facts(*spec, facts),
             Self::TopKMask { spec } => emit_top_k_mask_ptx_with_facts(*spec, facts),
-            Self::ChunkedPrefixScan { spec, channels_last } => {
-                if *channels_last {
-                    emit_channel_prefix_scan(*spec, facts)
-                } else {
-                    emit_chunked_prefix_scan_ptx_with_facts(*spec, facts)
-                }
-            }
+            Self::ChunkedPrefixScan { spec, channels } => match channels {
+                Some(terms) => emit_channel_scan_with_terms(*spec, facts, *terms),
+                None => emit_chunked_prefix_scan_ptx_with_facts(*spec, facts),
+            },
             Self::RowChain {
                 spec,
                 pre_ops,
@@ -1150,8 +1144,10 @@ impl Stage4RowsPlan {
                     return Err("MhcStreamMix emit_squares is valid on forward only".into());
                 }
             }
-            Self::Swiglu { .. }
-            | Self::ChunkedPrefixScan { .. } => {}
+            Self::ChunkedPrefixScan { channels: Some(terms), .. } if !f32::from_bits(terms.scale_bits).is_finite() => {
+                return Err("a scan scale must be finite".into());
+            }
+            Self::Swiglu { .. } | Self::ChunkedPrefixScan { .. } => {}
         }
         Ok(())
     }
@@ -1503,7 +1499,8 @@ impl Stage4RowsPlan {
                 write_wire(&mut out, &spec.top_k)?;
                 write_wire(&mut out, &spec.threads_per_block)?;
             }
-            Self::ChunkedPrefixScan { spec, channels_last } => {
+            Self::ChunkedPrefixScan { spec, channels } => {
+                let terms = channels.unwrap_or_default();
                 out.push(TAG_CHUNKED_PREFIX_SCAN);
                 write_wire(&mut out, &spec.op)?;
                 out.push(pack_flags_u8(&[
@@ -1512,9 +1509,14 @@ impl Stage4RowsPlan {
                     spec.emit_chunk_totals,
                     spec.has_carry_in,
                     spec.uses_pdl,
-                    *channels_last,
+                    channels.is_some(),
+                    terms.addend,
+                    terms.masked,
                 ]));
                 write_wire(&mut out, &spec.threads_per_block)?;
+                if terms.scale_bits != 1.0f32.to_bits() {
+                    write_wire(&mut out, &terms.scale_bits)?;
+                }
             }
             Self::RowChain {
                 spec,
@@ -2097,10 +2099,28 @@ impl Stage4RowsPlan {
             }
             TAG_CHUNKED_PREFIX_SCAN => {
                 let op: PrefixScanOp = cur.read_wire()?;
-                let flags = cur.read_flags_u8(6, "ChunkedPrefixScan")?;
+                let flags = cur.read_u8()?;
                 let threads_per_block = cur.read_u32()?;
+                let channels = if flags & (1 << 5) != 0 {
+                    let mut terms = ScanTerms {
+                        addend: flags & (1 << 6) != 0,
+                        masked: flags & (1 << 7) != 0,
+                        ..ScanTerms::default()
+                    };
+                    if cur.remaining() > 0 {
+                        terms.scale_bits = cur.read_u32()?;
+                        if terms.scale_bits == 1.0f32.to_bits() {
+                            return Err(XlaError::Wire("non-canonical unit channel scan scale".into()));
+                        }
+                    }
+                    Some(terms)
+                } else if flags >> 6 != 0 {
+                    return Err(XlaError::Wire("channel operands on a row scan".into()));
+                } else {
+                    None
+                };
                 Self::ChunkedPrefixScan {
-                    channels_last: flags & (1 << 5) != 0,
+                    channels,
                     spec: ChunkedPrefixScanSpec {
                         target_sm,
                         op,
@@ -3337,8 +3357,17 @@ fn build_rows_plan(
                 "affine" => PrefixScanOp::Affine,
                 other => return Ok(Err(format!("unsupported chunked_prefix_scan op {other:?}"))),
             };
+            let terms = ScanTerms {
+                scale_bits: attrs.take_f32("input_scale", 1.0)?.to_bits(),
+                addend: attrs.take_bool("has_addend", false)?,
+                masked: attrs.take_bool("has_zero_mask", false)?,
+            };
+            let channels = req.operands.first().is_some_and(|t| t.dims.len() == 3).then_some(terms);
+            if channels.is_none() && terms != ScanTerms::default() {
+                return Ok(Err("channel scan terms require a trailing channel axis".into()));
+            }
             Stage4RowsPlan::ChunkedPrefixScan {
-                channels_last: req.operands.first().is_some_and(|t| t.dims.len() == 3),
+                channels,
                 spec: ChunkedPrefixScanSpec {
                     target_sm,
                     op,
@@ -4531,9 +4560,12 @@ mod tests {
         // A chunk of a keywise scan: several warps of channels, including a tail.
         let channels = plan_and_compile(
             COMPOSITE_CHUNKED_PREFIX_SCAN,
+            vec![tensor(Dtype::F32, &[64, 64, 513], false), tensor(Dtype::F32, &[64, 64, 513], false),
+                 tensor(Dtype::F32, &[64, 64], false)],
             vec![tensor(Dtype::F32, &[64, 64, 513], false)],
-            vec![tensor(Dtype::F32, &[64, 64, 513], false)],
-            vec![("op", AttrValue::Str("add".into())), ("reverse", AttrValue::Bool(true))],
+            vec![("op", AttrValue::Str("add".into())), ("reverse", AttrValue::Bool(true)),
+                 ("input_scale", AttrValue::F64(0.5)), ("has_addend", AttrValue::Bool(true)),
+                 ("has_zero_mask", AttrValue::Bool(true))],
         );
         assert_eq!(channels.grid_dims, [64, 1, 3]);
 
@@ -5469,7 +5501,7 @@ mod tests {
                 },
             },
             Stage4RowsPlan::ChunkedPrefixScan {
-                channels_last: true,
+                channels: Some(ScanTerms { scale_bits: 0.5f32.to_bits(), addend: true, masked: true }),
                 spec: ChunkedPrefixScanSpec {
                     target_sm: TargetSm::Sm103a,
                     op: PrefixScanOp::Affine,
