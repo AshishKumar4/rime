@@ -87,6 +87,9 @@ pub struct RowNormOperands<'a> {
     pub branch_dtype: Option<ReductionIoDType>,
     /// Forward only: caller supplies pre-computed per-row `sum(x^2)` (`f32[R]`), skipping Pass 1.
     pub has_total: bool,
+    /// Backward full RMSNorm only: `p_stat0` holds forward `inv_rms = rsqrt(msq)` (e.g. from
+    /// `row_norm_fwd(epilogue="stats_only")`) instead of `msq`, skipping `rsqrt`/`rcp`.
+    pub stat_is_inv: bool,
     /// Forward activation epilogue (`1`-lane `y_pre -> y`) or backward epilogue derivative
     /// (`1`-lane `y_pre -> f'(y_pre)` multiplied into `dy`).
     pub epilogue_hook: Option<&'a Program>,
@@ -149,6 +152,13 @@ fn validate_row_norm_operands(
             || !matches!(spec.residual, ResidualMode::None)
             || spec.gate_form.is_gate_first()
             || !matches!(spec.epilogue, RowNormEpilogue::Plain))
+    {
+        return Err(RowSpecError::InvalidChainConfig);
+    }
+    if ops.stat_is_inv
+        && (!backward
+            || !matches!(spec.kind, RowNormKind::RmsNorm)
+            || matches!(spec.epilogue, RowNormEpilogue::StatsOnly))
     {
         return Err(RowSpecError::InvalidChainConfig);
     }
@@ -253,6 +263,9 @@ fn norm_kernel_name(spec: RowNormSpec, ops: RowNormOperands<'_>, backward: bool)
     }
     if ops.has_total {
         ext.push_str("_tot");
+    }
+    if ops.stat_is_inv {
+        ext.push_str("_sinv");
     }
     ext.push_str(&hooks_symbol_tag(ops.epilogue_hook, ops.cotangent_hook, &[]));
     format!(
@@ -1574,15 +1587,20 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
             body.push("ld.global.f32 %f_mean, [%rd_ptr];".into());
             body.push("add.u64 %rd_ptr, %rd_stat1, %rd_stat_off;".into());
             body.push("ld.global.f32 %f_msq, [%rd_ptr];".into());
+        } else if ops.stat_is_inv {
+            body.push("ld.global.f32 %f_inv, [%rd_ptr];".into());
+            body.push("mov.f32 %f_mean, 0f00000000;".into());
         } else {
             body.push("ld.global.f32 %f_msq, [%rd_ptr];".into());
             body.push("mov.f32 %f_mean, 0f00000000;".into());
         }
-        if spec.accurate {
-            body.push("sqrt.rn.f32 %f_std, %f_msq;".into());
-            body.push("div.rn.f32 %f_inv, 0f3f800000, %f_std;".into());
-        } else {
-            body.push("rsqrt.approx.ftz.f32 %f_inv, %f_msq;".into());
+        if !ops.stat_is_inv {
+            if spec.accurate {
+                body.push("sqrt.rn.f32 %f_std, %f_msq;".into());
+                body.push("div.rn.f32 %f_inv, 0f3f800000, %f_std;".into());
+            } else {
+                body.push("rsqrt.approx.ftz.f32 %f_inv, %f_msq;".into());
+            }
         }
         body.push("mov.f32 %f_mult, %f_inv;".into());
         if spec.inverse_rounded {
@@ -1729,7 +1747,17 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
             }
         } else if spec.inverse_rounded {
             emit_round_to_io_f32(&mut body, "%f_sum0", out_dtype);
-            if spec.accurate {
+            if ops.stat_is_inv {
+                body.push("mul.f32 %f_slope, %f_inv, %f_inv;".into());
+                body.push("mul.f32 %f_slope, %f_slope, %f_inv;".into());
+                body.push("mul.f32 %f_slope, %f_slope, 0fbf000000;".into());
+                body.push("mul.f32 %f_corr, %f_sum0, %f_slope;".into());
+                if spec.accurate {
+                    body.push("div.rn.f32 %f_corr, %f_corr, %f_cols;".into());
+                } else {
+                    body.push("mul.f32 %f_corr, %f_corr, %f_inv_cols;".into());
+                }
+            } else if spec.accurate {
                 body.push("div.rn.f32 %f_slope, %f_inv, %f_msq;".into());
                 body.push("mul.f32 %f_slope, %f_slope, 0fbf000000;".into());
                 body.push("mul.f32 %f_corr, %f_sum0, %f_slope;".into());
@@ -1739,6 +1767,15 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
                 body.push("mul.f32 %f_slope, %f_inv, %f_slope;".into());
                 body.push("mul.f32 %f_slope, %f_slope, 0fbf000000;".into());
                 body.push("mul.f32 %f_corr, %f_sum0, %f_slope;".into());
+                body.push("mul.f32 %f_corr, %f_corr, %f_inv_cols;".into());
+            }
+        } else if ops.stat_is_inv {
+            body.push("mul.f32 %f_slope, %f_inv, %f_inv;".into());
+            body.push("mul.f32 %f_slope, %f_slope, 0fbf000000;".into());
+            body.push("mul.f32 %f_corr, %f_sum0, %f_slope;".into());
+            if spec.accurate {
+                body.push("div.rn.f32 %f_corr, %f_corr, %f_cols;".into());
+            } else {
                 body.push("mul.f32 %f_corr, %f_corr, %f_inv_cols;".into());
             }
         } else if spec.accurate {

@@ -451,6 +451,8 @@ fn transfers_call_the_host_where_the_step_has_them() {
     step.transfer(1, Some(given), true).unwrap();
     step.repeat(2, |step| step.transfer(2, Some(given), true)).unwrap();
     step.transfer(3, Some(got), false).unwrap();
+    step.transfer(4, None, true).unwrap();
+    step.transfer(5, Some(got), true).unwrap();
     let mut graph = gpu.compile(&mut stream, step).unwrap();
     let (values, back) = ([1f32, 2.0, 3.0, 4.0], [5f32, 6.0, 7.0, 8.0]);
     let a = gpu.from_host(&mut stream, BufferDType::F32, &[4], &values).unwrap();
@@ -458,12 +460,69 @@ fn transfers_call_the_host_where_the_step_has_them() {
     let bytes = |of: &[f32]| -> Vec<u8> { of.iter().flat_map(|value| value.to_le_bytes()).collect() };
     let host = Recorder { sent: Mutex::new(Vec::new()), gives: bytes(&back) };
     stream.synchronize().unwrap();
-    stream.replay_with(&mut graph, &[&a, &b], Some(&host)).unwrap();
-    let sent = host.sent.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    assert_eq!(sent, [(1, bytes(&values)), (2, bytes(&values)), (2, bytes(&values))]);
+    for (from, to, values) in [(&a, &b, values), (&b, &a, back)] {
+        stream.replay_with(&mut graph, &[from, to], Some(&host)).unwrap();
+        let sent = std::mem::take(&mut *host.sent.lock().unwrap_or_else(PoisonError::into_inner));
+        assert_eq!(sent, [(1, bytes(&values)), (2, bytes(&values)), (2, bytes(&values)), (4, vec![]), (5, bytes(&back))]);
+    }
     assert_eq!(b.to_host::<f32>(&mut stream).unwrap(), back);
     let refused = stream.replay_with(&mut graph, &[&a, &b], None);
     assert!(matches!(refused, Err(RuntimeError::Transfer { channel: 1, .. })), "{refused:?}");
+    driver.assert_no_misuse();
+}
+
+/// A change to a base rebinds its nested views in a conditional graph. An alias failure must leave
+/// the previous bindings intact, including an overlap with memory fixed at graph construction.
+#[test]
+fn a_loop_rebinds_views_after_a_rejected_replay() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut stream = gpu.stream().unwrap();
+    let mut step = Step::new();
+    let stride = rime_graph::ALIGN / 4;
+    let dims = [3 * stride];
+    let from = step.argument(BufferDType::U32, &dims).unwrap();
+    let span = step.within(from, rime_graph::ALIGN, BufferDType::U32, &[2 * stride]).unwrap();
+    let last = step.within(span, rime_graph::ALIGN, BufferDType::U32, &[stride]).unwrap();
+    let to = step.argument(BufferDType::U32, &[stride]).unwrap();
+    let fixed = gpu.zeros(&mut stream, BufferDType::U32, &[stride]).unwrap();
+    let kept = step.tensor(&fixed);
+    step.repeat(2, |step| {
+        step.copy(last, to)?;
+        step.copy(to, kept)
+    }).unwrap();
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    let to = gpu.zeros(&mut stream, BufferDType::U32, &[stride]).unwrap();
+    let runs = [2u32, 7].map(|value| {
+        let mut words = vec![0; dims[0] as usize];
+        words[2 * stride as usize..].fill(value);
+        gpu.from_host(&mut stream, BufferDType::U32, &dims, &words).unwrap()
+    });
+    // Sibling views are one dependency in the plan but remain separate ranges for CUDA.
+    for offset in [1, 2] {
+        let mut copy = Step::new();
+        let root = copy.argument(BufferDType::U32, &[4 * stride]).unwrap();
+        let mut view = |start| copy.within(root, start, BufferDType::U32, &[2 * stride]).unwrap();
+        let (left, right) = (view(0), view(offset * rime_graph::ALIGN));
+        copy.copy(left, right).unwrap();
+        let mut copied = gpu.compile(&mut stream, copy).unwrap();
+        let words: Vec<_> = (0..4 * stride as u32).collect();
+        let root = gpu.from_host(&mut stream, BufferDType::U32, &[4 * stride], &words).unwrap();
+        let result = stream.replay_with(&mut copied, &[&root], None);
+        if offset == 1 {
+            assert!(matches!(result, Err(RuntimeError::Buffers(_))));
+        } else {
+            result.unwrap();
+            let after = root.to_host::<u32>(&mut stream).unwrap();
+            assert_eq!(after, words[..2 * stride as usize].repeat(2));
+        }
+    }
+    for (nth, &value) in [2u32, 2, 7].iter().enumerate() {
+        let from = &runs[usize::from(nth == 2)];
+        stream.replay_with(&mut graph, &[from, &to], None).unwrap();
+        assert_eq!(fixed.to_host::<u32>(&mut stream).unwrap(), vec![value; stride as usize]);
+        assert!(matches!(graph.ready(&[from, &fixed]), Err(RuntimeError::Buffers(_))));
+    }
     driver.assert_no_misuse();
 }
 
@@ -1273,17 +1332,18 @@ fn arguments_and_views_are_refused_where_they_cannot_be() {
     let mut stream = gpu.stream().unwrap();
     let mut step = Step::new();
     let given = step.argument(BufferDType::U32, &[1]).unwrap();
-    let refused = step.repeat_while(given, |_| Ok(()));
-    assert!(matches!(refused, Err(RuntimeError::ArgumentIn(_))));
     let refused = step.repeat(2, |step| step.argument(BufferDType::U32, &[1]).map(drop));
     assert!(matches!(refused, Err(RuntimeError::ArgumentOfLoop)));
-    step.zero(given).unwrap();
+    step.repeat_while(given, |step| step.zero(given)).unwrap();
     let mut graph = gpu.compile(&mut stream, step).unwrap();
     let one = gpu
         .from_host(&mut stream, BufferDType::U32, &[1], &[1u32])
         .unwrap();
     stream.replay_with(&mut graph, &[&one], None).unwrap();
     assert_eq!(one.to_host::<u32>(&mut stream).unwrap(), [0]);
+    let moved = gpu.from_host(&mut stream, BufferDType::U32, &[1], &[2u32]).unwrap();
+    stream.replay_with(&mut graph, &[&moved], None).unwrap();
+    assert_eq!(moved.to_host::<u32>(&mut stream).unwrap(), [0]);
 
     // A view is the same memory in another shape, for a copy of that shape or a kernel.
     let bytes = gpu
@@ -1310,6 +1370,17 @@ fn arguments_and_views_are_refused_where_they_cannot_be() {
     let odd = bytes.storage().slice_bytes(1, 4).unwrap();
     // SAFETY: only this test uses the memory, and it is initialized.
     let odd = unsafe { Tensor::from_storage(BufferDType::U8, &[4], odd) }.unwrap();
+    let mut flags = Step::new();
+    let bytes_in = flags.argument(BufferDType::U8, &[4]).unwrap();
+    let flag = flags.view(bytes_in, BufferDType::U32, &[1]).unwrap();
+    flags.repeat_while(flag, |step| step.zero(flag)).unwrap();
+    let mut flags = gpu.compile(&mut stream, flags).unwrap();
+    let aligned = gpu.from_host(&mut stream, BufferDType::U8, &[4], &[1u8; 4]).unwrap();
+    assert!(matches!(flags.ready(&[&odd]), Err(RuntimeError::Misaligned { .. })));
+    flags.ready(&[&aligned]).unwrap();
+    assert!(matches!(flags.ready(&[&odd]), Err(RuntimeError::Misaligned { .. })));
+    stream.replay_with(&mut flags, &[&aligned], None).unwrap();
+    assert_eq!(aligned.to_host::<u8>(&mut stream).unwrap(), [0; 4]);
     let odd = step.tensor(&odd);
     assert!(matches!(
         step.view(odd, BufferDType::U32, &[1]),

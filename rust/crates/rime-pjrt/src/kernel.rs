@@ -7,10 +7,12 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use rime_facts::TargetSm;
 use rime_ptx::codegen::abi::FormalKernelAbi;
 use rime_ptx::codegen::tma::BufferContract;
+use rime_fusion::deterministic_splits;
 use rime_xla::XlaError;
 use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
 use rime_xla::loops::{Loops, Phases, Sort, compile_loops, compile_phases, compile_sort};
 use rime_xla::plan::{PlanOutcome, plan_region};
+use rime_xla::schema::{SUMMED_IN_NO_ORDER, SUMMED_IN_PARTS};
 use rime_xla::stage4_gemm::{COMPOSITE_STAGE4_GEMM, GemmWork, stage4_gemm_work};
 use rime_xla::stage4_gemm_ext::COMPOSITE_BATCHED_GEMM;
 use rime_xla::wire::{
@@ -175,9 +177,13 @@ pub(crate) fn on_tensor_cores(dot: &Dot, a: &Shape, b: &Shape, to: &Shape) -> bo
         };
     let (rows, columns) = dot.free(a.dims.len(), b.dims.len());
     let size = |shape: &Shape, dims: &[usize]| -> u64 { dims.iter().map(|dim| shape.dims[*dim]).product() };
-    let matrices = size(a, &rows) > 1 && size(b, &columns) > 1;
+    let matrices = matrix_product(size(a, &rows), size(b, &columns));
     let types = operands && matches!(to.element, Element::Bf16 | Element::F16 | Element::F32);
     types && matrices && [a, b].iter().all(|shape| shape.count() > 0)
+}
+
+fn matrix_product(rows: u64, columns: u64) -> bool {
+    rows > 1 && columns > 1
 }
 
 /// Whether the dimensions of the operands of `dot`, of ranks `a` and `b`, are in the order the kernels for products read
@@ -249,6 +255,28 @@ fn wanted(program: &Program, node: &Node) -> Option<Wanted> {
     }
 }
 
+/// Has a product of `name`, one of the composites that may sum its depth in parts each adding into the output as it ends
+/// ([`SUMMED_IN_PARTS`]), sum it in one, as runs that are to agree to the bit need; refuses one that asks for more.
+fn in_one_part(name: &str, attrs: &mut Vec<(String, AttrValue)>) -> Result<(), Error> {
+    let at = attrs.iter().position(|(attr, _)| attr == "requested_splits");
+    let asked = match at.map(|at| &attrs[at].1) {
+        None => Some(0),
+        Some(AttrValue::I64(asked)) => u32::try_from(*asked).ok(),
+        Some(_) => None,
+    };
+    let asked = asked.ok_or_else(|| Error::invalid(format!("{name}: requested_splits of {:?}", at.map(|at| &attrs[at].1))))?;
+    let Some(one) = deterministic_splits(asked) else {
+        let why = format!("{name} asks to sum its depth in {asked} parts, which cannot agree from run to run");
+        return Err(Error::invalid(format!("{why}, where XLA's debug options ask that runs agree (deterministic ops)")));
+    };
+    let one = ("requested_splits".to_owned(), AttrValue::I64(i64::from(one)));
+    match at {
+        Some(at) => attrs[at] = one,
+        None => attrs.push(one),
+    }
+    Ok(())
+}
+
 /// Whether `plan` keeps every tensor stored by rows, as they are here.
 pub(crate) fn stored_by_rows(plan: &RegionPlanResponse) -> bool {
     plan.operand_layouts.iter().chain(&plan.result_layouts).all(|layout| *layout == row_major(layout.len()))
@@ -258,7 +286,22 @@ pub(crate) fn stored_by_rows(plan: &RegionPlanResponse) -> bool {
 /// `work`: where the kernel's blocks leave processors of the device idle, and what the loops read again, each operand's
 /// element once for each result of its row or column, stays in the device's L2, so that no more of it comes from the
 /// device's memory than the kernel reads.
-fn folded(work: &GemmWork, l2_bytes: u64) -> bool {
+fn folded(work: &GemmWork, request: &RegionPlanRequest) -> bool {
+    // For a matrix-vector product the matrix streams exactly once, however much larger than L2.
+    // Treat a plain dense composite like the bare dot in its definition. Preserve a requested launch
+    // configuration and composite epilogues, which have their own kernels.
+    if let ([_, _], [out]) = (&request.operands[..], &request.results[..])
+        && let Some((&columns, rows)) = out.dims.split_last()
+        && !matrix_product(rows.iter().product(), columns)
+        && request.attrs.iter().all(|(name, value)| match name.as_str() {
+            "b_layout" => true,
+            "requested_splits" => matches!(value, AttrValue::I64(0 | 1)),
+            _ => false,
+        })
+    {
+        return true;
+    }
+    let l2_bytes = request.target.l2_bytes;
     work.blocks < u64::from(work.processors) && work.rereads <= l2_bytes
 }
 
@@ -293,16 +336,24 @@ impl Kernel {
         Ok(Self { name: name.into(), launches: vec![code.into()], scratch: Vec::new(), products: 0.0, turns, updates })
     }
 
-    /// The kernel for `node` on `target`, where Rime has one, as `kernels` found it for the same request before.
+    /// The kernel for `node` on `target`, where Rime has one, as `kernels` found it for the same request before; one that
+    /// sums in one order where runs are to agree to the bit (`deterministic`).
     pub(crate) fn for_node(
         program: &Program,
         node: &Node,
-        target: &DeviceTarget,
+        (target, deterministic): (&DeviceTarget, bool),
         kernels: &Kernels,
     ) -> Result<Found, Error> {
-        let Some(Wanted { name, version, attrs, operands, results }) = wanted(program, node) else {
+        let Some(Wanted { name, version, mut attrs, operands, results }) = wanted(program, node) else {
             return Ok(Found::Nothing(None));
         };
+        // Its kernel's sums differ from run to run, where XLA's debug options ask that runs agree.
+        if deterministic && SUMMED_IN_NO_ORDER.contains(&name.as_str()) {
+            return Ok(Found::Nothing(Some(format!("{name}, whose sums have no order, under deterministic ops"))));
+        }
+        if deterministic && SUMMED_IN_PARTS.contains(&name.as_str()) {
+            in_one_part(&name, &mut attrs)?;
+        }
         let (Some(operands), Some(results)) = (tensors(operands.iter()), tensors(results.iter())) else {
             return Ok(Found::Nothing(Some(format!("{name}, of types no kernel takes"))));
         };
@@ -328,14 +379,14 @@ impl Kernel {
             PlanOutcome::Accepted(plan) => plan,
             PlanOutcome::Declined(why) => return because(&why),
         };
-        let RegionPlanRequest { operands, results, target, .. } = request;
         if !stored_by_rows(&plan) {
             return because("not stored by rows");
         }
         let work = || stage4_gemm_work(&plan.backend_config).map_err(|why| Error::internal(format!("{name}: {why}")));
-        if name == COMPOSITE_STAGE4_GEMM && work()?.is_some_and(|work| folded(&work, target.l2_bytes)) {
+        if name == COMPOSITE_STAGE4_GEMM && work()?.is_some_and(|work| folded(&work, &request)) {
             return Ok(Found::Loops);
         }
+        let RegionPlanRequest { operands, results, target, .. } = request;
         // A product's every result sums the depth of its first operand's rows, `[.., M, K]` in kernel order.
         let is_product = name == COMPOSITE_STAGE4_GEMM || name == COMPOSITE_BATCHED_GEMM;
         let depth = operands.first().and_then(|first| first.dims.last()).copied().unwrap_or(0);

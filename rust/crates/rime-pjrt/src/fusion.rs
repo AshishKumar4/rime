@@ -20,12 +20,14 @@ use crate::kernel::{on_tensor_cores, stored_by_rows};
 use crate::number::{Element, Number};
 use crate::program::{Binary, Body, Compare, Composite, Function, Literal, Node, Op, Param, Program, Setting, Shape, Space, Unary, Value};
 
-/// Has each body of `program` that a device runs take Rime's composites where recognition finds them on `device`.
-pub(crate) fn recognize(program: &mut Program, device: &DeviceTarget) -> Result<(), Error> {
+/// Has each body of `program` that a device runs take Rime's composites where recognition finds them on `device`; each
+/// product summing its depth in one part where runs are to agree to the bit (`deterministic`).
+pub(crate) fn recognize(program: &mut Program, device: &DeviceTarget, deterministic: bool) -> Result<(), Error> {
+    let options = RewriteOptions { deterministic, ..RewriteOptions::default() };
     for body in running(program) {
         let read = Read::of(program, body);
         let admitted = |_: &Replacement, plan: &RegionPlanResponse| stored_by_rows(plan);
-        let plan = rewrite_graph_admitted_with(&read.graph, *device, &RewriteOptions::default(), admitted)
+        let plan = rewrite_graph_admitted_with(&read.graph, *device, &options, admitted)
             .map_err(|why| Error::internal(format!("Rime's recognition: {why}")))?;
         if plan.replacements.is_empty() {
             continue;

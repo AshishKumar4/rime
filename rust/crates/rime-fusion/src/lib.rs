@@ -58,6 +58,16 @@ pub struct RewriteOptions {
     pub recognize_patterns: bool,
     /// Require CM02 cost model non-regression before admitting a fused replacement.
     pub use_cost_gate: bool,
+    /// Whether runs are to agree to the bit (XLA's `xla_gpu_deterministic_ops`): each `rime.gemm` sums its depth in one
+    /// part ([`deterministic_splits`]).
+    pub deterministic: bool,
+}
+
+/// The parts that a product whose kernel may sum its depth in parts, each adding its own into the output as it ends in
+/// whatever order they end, and which `asked` for that many (0 where the planner chooses), sums its depth in where runs
+/// are to agree to the bit: one. None where it asked for more, which cannot agree from run to run.
+pub const fn deterministic_splits(asked: u32) -> Option<u32> {
+    if asked <= 1 { Some(1) } else { None }
 }
 
 impl Default for RewriteOptions {
@@ -68,6 +78,7 @@ impl Default for RewriteOptions {
             fuse_row_hooks: true,
             recognize_patterns: true,
             use_cost_gate: true,
+            deterministic: false,
         }
     }
 }
@@ -135,6 +146,16 @@ where
     if options.fuse_row_hooks {
         for rep in row_hook_fusion::fuse_row_hooks(graph, &index, target, options, &safe_admit, &mut claimed) {
             replacements.push(rep);
+        }
+    }
+
+    // Populate model & hardware FLOPs from replaced `Op::Dot` nodes when not explicitly stated
+    // by a recognizer (e.g. causal/sliding-window attention computes visible-pair FLOPs).
+    for rep in &mut replacements {
+        if rep.model_flops == 0.0 && rep.hardware_flops == 0.0 {
+            let flops = graph.replaced_dot_flops(&rep.replaced_nodes);
+            rep.model_flops = flops;
+            rep.hardware_flops = flops;
         }
     }
 
@@ -556,6 +577,14 @@ mod tests {
         assert_eq!(rep.operands[4].value, Some(w_norm));
         assert_eq!(rep.results.len(), 1);
         assert_eq!(rep.results[0].value, Some(out[0]));
+
+        // Where runs are to agree to the bit, the product sums its depth in one part; else as its planner chooses.
+        let splits = |options: &RewriteOptions| {
+            let plan = rewrite_graph(&g, sm103_facts(), options);
+            plan.replacements[0].attrs.iter().find(|(k, _)| k == "requested_splits").map(|(_, v)| v.clone())
+        };
+        assert_eq!(splits(&RewriteOptions::default()), None);
+        assert_eq!(splits(&RewriteOptions { deterministic: true, ..RewriteOptions::default() }), Some(AttrVal::I64(1)));
     }
 
     #[test]
@@ -1796,6 +1825,87 @@ mod tests {
             assert_eq!(rep.results[0].value, Some(sm[0]));
             assert_eq!(rep.results[1].value, Some(red[0]));
             assert_eq!(rep.replaced_nodes.len(), 3, "shared reshape+convert must stay alive for dot");
+        }
+    }
+
+    #[test]
+    fn fuses_f32_master_b_kn_and_grouped_gmm_prologues_and_epilogues() {
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+
+        // 1. Plain `rime.gemm` (`b_layout="kn"`) with `f32`-master B cast to BF16 fuses into `prologue_b`
+        //    when CM02 proves net DRAM+launch savings (small-M where B is read once per tile).
+        {
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [64, 2048])]);
+            let (_, b_f32) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::F32, [2048, 4096])]);
+            let (_, b_bf16) = g.push_node(Op::Convert, vec![b_f32[0]], vec![Shape::new(Dtype::Bf16, [2048, 4096])]);
+            let (_, gemm) = g.push_node(
+                Op::Composite {
+                    name: "rime.gemm".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("b_layout".into(), AttrVal::Str("kn".into())),
+                        ("output_dtype".into(), AttrVal::Str("bf16".into())),
+                    ],
+                },
+                vec![a[0], b_bf16[0]],
+                vec![Shape::new(Dtype::Bf16, [64, 4096])],
+            );
+            g.outputs = vec![gemm[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1, "b_kn f32-master B should fuse: {plan:?}");
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.gemm");
+            assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_b"), "{:?}", rep.attrs);
+            assert_eq!(rep.operands[1].value, Some(b_f32[0]));
+            assert_eq!(rep.operands[1].dtype, Dtype::F32);
+        }
+
+        // 2. Plain `rime.grouped_gmm` absorbs RMSNorm `x * inv * scale` prologue_a, f32-master W
+        //    prologue_b, and SiLU epilogue hook in one Stage 5 replacement.
+        {
+            let mut g = Graph::default();
+            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [256, 512])]);
+            let (_, inv) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::F32, [256])]);
+            let (_, scale) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [512])]);
+            let (_, w_f32) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [4, 1024, 512])]);
+            let (_, offsets) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::S32, [5])]);
+            let (_, xf) = g.push_node(Op::Convert, vec![x[0]], vec![Shape::new(Dtype::F32, [256, 512])]);
+            let (_, inv_bc) = g.push_node(Op::Broadcast { dims: vec![0] }, vec![inv[0]], vec![Shape::new(Dtype::F32, [256, 512])]);
+            let (_, sc_f) = g.push_node(Op::Convert, vec![scale[0]], vec![Shape::new(Dtype::F32, [512])]);
+            let (_, sc_bc) = g.push_node(Op::Broadcast { dims: vec![1] }, vec![sc_f[0]], vec![Shape::new(Dtype::F32, [256, 512])]);
+            let (_, p1) = g.push_node(Op::Binary(BinaryOp::Mul), vec![xf[0], inv_bc[0]], vec![Shape::new(Dtype::F32, [256, 512])]);
+            let (_, p2) = g.push_node(Op::Binary(BinaryOp::Mul), vec![p1[0], sc_bc[0]], vec![Shape::new(Dtype::F32, [256, 512])]);
+            let (_, a_in) = g.push_node(Op::Convert, vec![p2[0]], vec![Shape::new(Dtype::Bf16, [256, 512])]);
+            let (_, w_bf16) = g.push_node(Op::Convert, vec![w_f32[0]], vec![Shape::new(Dtype::Bf16, [4, 1024, 512])]);
+            let (_, gmm) = g.push_node(
+                Op::Composite {
+                    name: "rime.grouped_gmm".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("b_layout".into(), AttrVal::Str("nk".into())),
+                        ("output_dtype".into(), AttrVal::Str("bf16".into())),
+                    ],
+                },
+                vec![a_in[0], w_bf16[0], offsets[0]],
+                vec![Shape::new(Dtype::Bf16, [256, 1024])],
+            );
+            let (_, yf) = g.push_node(Op::Convert, vec![gmm[0]], vec![Shape::new(Dtype::F32, [256, 1024])]);
+            let (_, sig) = g.push_node(Op::Unary(UnaryOp::Sigmoid), vec![yf[0]], vec![Shape::new(Dtype::F32, [256, 1024])]);
+            let (_, silu) = g.push_node(Op::Binary(BinaryOp::Mul), vec![yf[0], sig[0]], vec![Shape::new(Dtype::F32, [256, 1024])]);
+            let (_, out) = g.push_node(Op::Convert, vec![silu[0]], vec![Shape::new(Dtype::Bf16, [256, 1024])]);
+            g.outputs = vec![out[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1, "grouped_gmm should fuse: {plan:?}");
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.grouped_gmm");
+            assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"), "{:?}", rep.attrs);
+            assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_b"), "{:?}", rep.attrs);
+            assert!(rep.attrs.iter().any(|(k, _)| k == "hook"), "{:?}", rep.attrs);
+            assert_eq!(rep.operands[0].value, Some(x[0]));
+            assert_eq!(rep.operands[1].value, Some(w_f32[0]));
+            assert_eq!(rep.operands[2].value, Some(offsets[0]));
+            assert_eq!(rep.results[0].value, Some(out[0]));
         }
     }
 }

@@ -15,21 +15,23 @@ use std::collections::{HashSet, VecDeque};
 
 use rime_ptx::codegen::cost::gemm_plan_seconds;
 use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
+use rime_ptx::codegen::gemm::grouped::{GroupedCall, GroupedGemmSpec, plan_grouped_gmm_called};
 use rime_ptx::codegen::gemm::hooked::{Hooks, Read, Stored};
 use rime_ptx::codegen::gemm::persistent::{Stage4GemmSpec, plan_stage4_gemm_hooked};
 use rime_ptx::codegen::gemm::plan::{
-    GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
+    GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmReads, GemmScaleMode,
 };
+use rime_ptx::codegen::hooks::{Node as HookNode, Program as HookProgram};
 use rime_ptx::codegen::ir::MmaDType;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 
-use crate::RewriteOptions;
 use crate::hook_build::{
     CompiledHook, TileGrid, collect_forward_elementwise_region, compile_hook_subgraph,
 };
 use crate::ir::{
     AttrVal, DotDims, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, ValueId,
 };
+use crate::{RewriteOptions, deterministic_splits};
 
 /// Maximum prologue or epilogue nodes absorbed into one GEMM hook.
 /// Schedule and execution controls carried identically through `plan_stage4_gemm_hooked`,
@@ -63,11 +65,14 @@ impl Default for GemmControls {
     }
 }
 
-/// Parsed 2D dense matrix multiplication geometry extracted from an `Op::Dot` or plain `rime.gemm`.
+/// Parsed 2D dense or ragged grouped matrix multiplication geometry extracted from `Op::Dot`,
+/// plain `rime.gemm`, or plain `rime.grouped_gmm`.
 struct DenseMatmul {
     a_val: ValueId,
     b_val: ValueId,
     out_val: ValueId,
+    /// `(offsets_val, groups)` for `rime.grouped_gmm`, `None` for dense `Op::Dot` / `rime.gemm`.
+    grouped: Option<(ValueId, u32)>,
     m: u64,
     n: u64,
     k: u64,
@@ -77,8 +82,16 @@ struct DenseMatmul {
     controls: GemmControls,
 }
 
-/// Fuses eligible `Op::Dot` and plain `rime.gemm` composite regions in `graph` into `rime.gemm`
-/// replacements with prologue/epilogue hooks.
+fn is_coordinate_free_elementwise(program: &HookProgram) -> bool {
+    program.sides().is_empty()
+        && !program
+            .nodes()
+            .iter()
+            .any(|n| matches!(n, HookNode::Coordinate(_) | HookNode::Index(_)))
+}
+
+/// Fuses eligible `Op::Dot`, plain `rime.gemm`, and plain `rime.grouped_gmm` regions in `graph`
+/// into hooked `rime.gemm` / `rime.grouped_gmm` replacements.
 pub fn fuse_products(
     graph: &Graph,
     index: &GraphIndex,
@@ -92,19 +105,30 @@ pub fn fuse_products(
         if claimed.contains(&node.id) {
             continue;
         }
-        let (mm, require_hook) = match &node.op {
+        let (mut mm, require_hook) = match &node.op {
             Op::Dot(dims) => match match_dense_matmul(graph, node.id, dims) {
                 Some(mm) => (mm, false),
                 None => continue,
             },
             Op::Composite { name, version: 1, attrs } if name == "rime.gemm" => {
-                match match_plain_gemm_composite(graph, node.id, attrs) {
+                match match_plain_gemm_composite(graph, node.id, attrs, false) {
+                    Some(mm) => (mm, true),
+                    None => continue,
+                }
+            }
+            Op::Composite { name, version: 1, attrs } if name == "rime.grouped_gmm" => {
+                match match_plain_gemm_composite(graph, node.id, attrs, true) {
                     Some(mm) => (mm, true),
                     None => continue,
                 }
             }
             _ => continue,
         };
+        // Where runs are to agree, a dense product sums its depth in one part; one that asks for more stays as it is.
+        if options.deterministic && mm.grouped.is_none() {
+            let Some(splits) = deterministic_splits(mm.controls.requested_splits) else { continue };
+            mm.controls.requested_splits = splits;
+        }
         if let Some(rep) =
             try_fuse_matmul(graph, index, target, options, admit, claimed, node.id, &mm, require_hook)
         {
@@ -117,18 +141,20 @@ pub fn fuse_products(
     out
 }
 
-/// Extracts dense matmul geometry from an unhooked, plain `rime.gemm` composite so surrounding
-/// prologues/epilogues fuse through the exact same pipeline as plain `Op::Dot`.
+/// Extracts dense or grouped matmul geometry from an unhooked, plain `rime.gemm` or
+/// `rime.grouped_gmm` composite so surrounding prologues/epilogues fuse through one pipeline.
 fn match_plain_gemm_composite(
     graph: &Graph,
     node_id: NodeId,
     attrs: &[(String, AttrVal)],
+    grouped: bool,
 ) -> Option<DenseMatmul> {
     let node = graph.node(node_id);
-    if node.operands.len() != 2 || node.results.len() != 1 {
+    let expected_ops = if grouped { 3 } else { 2 };
+    if node.operands.len() != expected_ops || node.results.len() != 1 {
         return None;
     }
-    let mut b_kn = false; // `rime.gemm` schema default `b_layout = "nk"`.
+    let mut b_kn = false; // `rime.gemm` / `rime.grouped_gmm` schema default `b_layout = "nk"`.
     let mut controls = GemmControls::default();
     let req_u32 = |v: &AttrVal| -> Option<u32> {
         let AttrVal::I64(x) = v else { return None };
@@ -156,7 +182,7 @@ fn match_plain_gemm_composite(
             "requested_tile_n" => controls.requested_tile_n = req_u32(v)?,
             "requested_tile_k" => controls.requested_tile_k = req_u32(v)?,
             "requested_stages" => controls.requested_stages = req_u32(v)?,
-            "requested_splits" => controls.requested_splits = req_u32(v)?,
+            "requested_splits" if !grouped => controls.requested_splits = req_u32(v)?,
             "b_layout" => {
                 let AttrVal::Str(s) = v else { return None };
                 b_kn = match s.as_str() {
@@ -195,10 +221,55 @@ fn match_plain_gemm_composite(
     let a_shape = graph.value_shape(a_val);
     let b_shape = graph.value_shape(b_val);
     let out_shape = graph.value_shape(out_val);
-    if a_shape.dtype != b_shape.dtype || a_shape.rank() < 2 || b_shape.rank() != 2 {
+    if a_shape.dtype != b_shape.dtype {
         return None;
     }
     let mma_dtype = a_shape.dtype.to_mma_dtype()?;
+    if grouped {
+        let offsets_val = node.operands[2];
+        let offsets_shape = graph.value_shape(offsets_val);
+        if a_shape.rank() != 2 || b_shape.rank() != 3 || offsets_shape.rank() != 1 {
+            return None;
+        }
+        let num_offsets = offsets_shape.dims[0];
+        if num_offsets < 2 {
+            return None;
+        }
+        let groups_u64 = num_offsets - 1;
+        let groups = u32::try_from(groups_u64).ok()?;
+        if b_shape.dims[0] != groups_u64 {
+            return None;
+        }
+        let m = a_shape.dims[0];
+        let k = a_shape.dims[1];
+        let (bk, n) = if b_kn {
+            (b_shape.dims[1], b_shape.dims[2])
+        } else {
+            (b_shape.dims[2], b_shape.dims[1])
+        };
+        if bk != k || m == 0 || k == 0 || n == 0 {
+            return None;
+        }
+        if out_shape.dims.as_slice() != [m, n] {
+            return None;
+        }
+        return Some(DenseMatmul {
+            a_val,
+            b_val,
+            out_val,
+            grouped: Some((offsets_val, groups)),
+            m,
+            n,
+            k,
+            row_dims: vec![m],
+            b_kn,
+            mma_dtype,
+            controls,
+        });
+    }
+    if a_shape.rank() < 2 || b_shape.rank() != 2 {
+        return None;
+    }
     let k = a_shape.dims[a_shape.rank() - 1];
     let (bk, n) = if b_kn { (b_shape.dims[0], b_shape.dims[1]) } else { (b_shape.dims[1], b_shape.dims[0]) };
     if bk != k || k == 0 || n == 0 {
@@ -209,7 +280,7 @@ fn match_plain_gemm_composite(
     if m == 0 || out_shape.num_elements() != m.checked_mul(n) {
         return None;
     }
-    Some(DenseMatmul { a_val, b_val, out_val, m, n, k, row_dims, b_kn, mma_dtype, controls })
+    Some(DenseMatmul { a_val, b_val, out_val, grouped: None, m, n, k, row_dims, b_kn, mma_dtype, controls })
 }
 
 fn match_dense_matmul(graph: &Graph, dot_id: NodeId, dims: &DotDims) -> Option<DenseMatmul> {
@@ -261,6 +332,7 @@ fn match_dense_matmul(graph: &Graph, dot_id: NodeId, dims: &DotDims) -> Option<D
         a_val,
         b_val,
         out_val,
+        grouped: None,
         m,
         n,
         k,
@@ -297,20 +369,32 @@ fn try_fuse_matmul(
     require_hook: bool,
 ) -> Option<Replacement> {
     let a_grid = TileGrid { rows: mm.m, cols: mm.k, row_dims: mm.row_dims.clone() };
-    let b_grid = if mm.b_kn {
-        TileGrid::from_2d(mm.k, mm.n)
-    } else {
-        TileGrid::from_2d(mm.n, mm.k)
+    let b_grid = match mm.grouped {
+        Some((_, groups)) => {
+            let g = u64::from(groups);
+            if mm.b_kn {
+                TileGrid { rows: g.checked_mul(mm.k)?, cols: mm.n, row_dims: vec![g, mm.k] }
+            } else {
+                TileGrid { rows: g.checked_mul(mm.n)?, cols: mm.k, row_dims: vec![g, mm.n] }
+            }
+        }
+        None => {
+            if mm.b_kn {
+                TileGrid::from_2d(mm.k, mm.n)
+            } else {
+                TileGrid::from_2d(mm.n, mm.k)
+            }
+        }
     };
     let out_grid = TileGrid { rows: mm.m, cols: mm.n, row_dims: mm.row_dims.clone() };
 
     let pro_a = capture_prologue(graph, index, claimed, dot_id, mm.a_val, &a_grid, mm.mma_dtype);
-    let pro_b = if !mm.b_kn {
-        // B prologues require B staged as it lies (K-minor / NK layout).
-        capture_prologue(graph, index, claimed, dot_id, mm.b_val, &b_grid, mm.mma_dtype)
-    } else {
-        None
-    };
+    // Allow elementwise coordinate-free B prologues (such as f32-master -> bf16 casts) on `b_kn`
+    // and grouped weights too; `hooks.lies(mm.b_kn)` + the target planner enforce exact legality.
+    let pro_b = capture_prologue(graph, index, claimed, dot_id, mm.b_val, &b_grid, mm.mma_dtype)
+        .filter(|p| {
+            (!mm.b_kn && mm.grouped.is_none()) || is_coordinate_free_elementwise(&p.hook.program)
+        });
     let epi = capture_epilogue(graph, index, claimed, dot_id, mm.out_val, &out_grid);
 
     // Search all 8 subsets in priority order (most-fused first -> epilogue only ->
@@ -343,7 +427,7 @@ fn try_fuse_matmul(
         };
 
         let req = GemmPlanRequest {
-            kind: GemmKernelKind::Dense,
+            kind: if mm.grouped.is_some() { GemmKernelKind::GroupedGmm } else { GemmKernelKind::Dense },
             dtype: mm.mma_dtype,
             output_dtype,
             epilogue: GemmEpilogue::Plain,
@@ -352,7 +436,7 @@ fn try_fuse_matmul(
             m: mm.m as u32,
             n: mm.n as u32,
             k: mm.k as u32,
-            groups: 1,
+            groups: mm.grouped.map_or(1, |(_, g)| g),
             accumulate: false,
             tiled_scales: false,
             persistent: mm.controls.persistent,
@@ -363,7 +447,7 @@ fn try_fuse_matmul(
             requested_tile_n: mm.controls.requested_tile_n,
             requested_tile_k: mm.controls.requested_tile_k,
             requested_stages: mm.controls.requested_stages,
-            requested_splits: mm.controls.requested_splits,
+            requested_splits: if mm.grouped.is_some() { 0 } else { mm.controls.requested_splits },
         };
 
         let hooks = Hooks {
@@ -372,7 +456,10 @@ fn try_fuse_matmul(
             b: cb.map(|b| Read { stored: b.root_stored, program: &b.hook.program }),
         };
 
-        let spec = Stage4GemmSpec {
+        if hooks.lies(mm.b_kn).is_err() {
+            continue;
+        }
+        let dense_spec = Stage4GemmSpec {
             target_sm: target.target_sm,
             req,
             b_kn: mm.b_kn,
@@ -381,23 +468,62 @@ fn try_fuse_matmul(
             input_tiled_scales: false,
             round_pre_act: false,
         };
-        if hooks.lies(mm.b_kn).is_err() {
-            continue;
-        }
-        let Ok(fused_planned) = plan_stage4_gemm_hooked(spec, target, hooks) else {
-            continue;
+        let fused_planned = if mm.grouped.is_some() {
+            let gspec = GroupedGemmSpec {
+                target_sm: target.target_sm,
+                req,
+                b_kn: mm.b_kn,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            match plan_grouped_gmm_called(
+                gspec,
+                target,
+                GroupedCall { hooks, first: false, scatter: false },
+            ) {
+                Ok(p) => p,
+                Err(_) => continue,
+            }
+        } else {
+            match plan_stage4_gemm_hooked(dense_spec, target, hooks) {
+                Ok(p) => p,
+                Err(_) => continue,
+            }
         };
 
-        // Exact `rime.gemm` operand order: [A, B, epilogue_sides..., a_sides..., b_sides...].
+        // Exact operand order:
+        // - `rime.gemm`: [A, B, epilogue_sides..., a_sides..., b_sides...]
+        // - `rime.grouped_gmm`: [A, W, offsets, epilogue_sides..., a_sides..., b_sides...]
         let a_val = ca.map_or(mm.a_val, |a| a.root_val);
         let b_val = cb.map_or(mm.b_val, |b| b.root_val);
         let a_operand = SlotShape::bound(a_val, graph.value_shape(a_val).dtype, vec![mm.m, mm.k]);
-        let b_operand = SlotShape::bound(
-            b_val,
-            graph.value_shape(b_val).dtype,
-            if mm.b_kn { vec![mm.k, mm.n] } else { vec![mm.n, mm.k] },
-        );
+        let b_dims = match mm.grouped {
+            Some((_, g)) => {
+                if mm.b_kn {
+                    vec![u64::from(g), mm.k, mm.n]
+                } else {
+                    vec![u64::from(g), mm.n, mm.k]
+                }
+            }
+            None => {
+                if mm.b_kn {
+                    vec![mm.k, mm.n]
+                } else {
+                    vec![mm.n, mm.k]
+                }
+            }
+        };
+        let b_operand = SlotShape::bound(b_val, graph.value_shape(b_val).dtype, b_dims);
         let mut operands = vec![a_operand, b_operand];
+        if let Some((offsets_val, g)) = mm.grouped {
+            operands.push(SlotShape::bound(
+                offsets_val,
+                graph.value_shape(offsets_val).dtype,
+                vec![u64::from(g) + 1],
+            ));
+        }
         if let Some(e) = ce {
             operands.extend(e.hook.sides.iter().cloned());
         }
@@ -548,8 +674,9 @@ fn try_fuse_matmul(
                         credited_pro_nodes.insert(n);
                     }
                     // The eliminated intermediate buffer is `target_val` (written by the standalone
-                    // prologue and read by the bare GEMM); both paths still read `pro.root_val`,
-                    // while `bare_s` and `fused_s` both price the operand at the MMA dtype.
+                    // prologue and read by the bare GEMM); both paths still read `pro.root_val`, while
+                    // `bare_s` and `fused_s` both price the operand's device bytes at the MMA dtype (the
+                    // fused one its staged rows as they lie, `GemmReads`).
                     let target_bytes = graph.value_shape(target_val).byte_size().unwrap_or(0);
                     boundary_saved_bytes =
                         boundary_saved_bytes.saturating_add(target_bytes.saturating_mul(2));
@@ -576,19 +703,23 @@ fn try_fuse_matmul(
                 + (boundary_saved_bytes as f64 - replayed_bytes as f64 - severed_bytes as f64)
                     / bw_bytes_per_s;
 
-            let bare_out_dt = wire_to_gemm_out_dtype(graph.value_shape(mm.out_val).dtype)
-                .unwrap_or(GemmOutputDType::Bf16);
-            let bare_req = GemmPlanRequest { output_dtype: bare_out_dt, ..req };
-            let bare_spec = Stage4GemmSpec { req: bare_req, ..spec };
-            let quoted = plan_stage4_gemm_hooked(bare_spec, target, Hooks::default())
-                .ok()
-                .and_then(|bare_planned| {
-                    let fused_lp = fused_planned.launch_plan.as_ref()?;
-                    let bare_lp = bare_planned.launch_plan.as_ref()?;
-                    let fused_s = gemm_plan_seconds(&bare_req, fused_lp, &target).ok()??;
-                    let bare_s = gemm_plan_seconds(&bare_req, bare_lp, &target).ok()??;
-                    Some((bare_s + unfused_extra_s) - fused_s)
-                });
+            let quoted = if mm.grouped.is_some() {
+                Some(unfused_extra_s)
+            } else {
+                let bare_out_dt = wire_to_gemm_out_dtype(graph.value_shape(mm.out_val).dtype)
+                    .unwrap_or(GemmOutputDType::Bf16);
+                let bare_req = GemmPlanRequest { output_dtype: bare_out_dt, ..req };
+                let bare_spec = Stage4GemmSpec { req: bare_req, ..dense_spec };
+                plan_stage4_gemm_hooked(bare_spec, target, Hooks::default())
+                    .ok()
+                    .and_then(|bare_planned| {
+                        let fused_lp = fused_planned.launch_plan.as_ref()?;
+                        let bare_lp = bare_planned.launch_plan.as_ref()?;
+                        let fused_s = gemm_plan_seconds(&bare_req, fused_lp, &target, hooks.reads()).ok()??;
+                        let bare_s = gemm_plan_seconds(&bare_req, bare_lp, &target, GemmReads::NONE).ok()??;
+                        Some((bare_s + unfused_extra_s) - fused_s)
+                    })
+            };
             let Some(quoted_saved) = quoted else {
                 continue;
             };
@@ -630,7 +761,7 @@ fn try_fuse_matmul(
         if mm.controls.requested_stages > 0 {
             attrs.push(("requested_stages".to_owned(), AttrVal::I64(i64::from(mm.controls.requested_stages))));
         }
-        if mm.controls.requested_splits > 0 {
+        if mm.grouped.is_none() && mm.controls.requested_splits > 0 {
             attrs.push(("requested_splits".to_owned(), AttrVal::I64(i64::from(mm.controls.requested_splits))));
         }
         if let Some(e) = ce {
@@ -646,11 +777,17 @@ fn try_fuse_matmul(
         let candidate = Replacement {
             anchor: dot_id,
             replaced_nodes,
-            composite_name: "rime.gemm".to_owned(),
+            composite_name: if mm.grouped.is_some() {
+                "rime.grouped_gmm".to_owned()
+            } else {
+                "rime.gemm".to_owned()
+            },
             attrs,
             operands,
             results,
             estimated_saved_seconds: saved_seconds,
+            model_flops: 0.0,
+            hardware_flops: 0.0,
         };
         if admit(&candidate) {
             return Some(candidate);
@@ -739,7 +876,7 @@ fn capture_prologue(
     if !grid.matches_element_grid(root_shape) {
         return None;
     }
-    let root_mma = root_shape.dtype.to_mma_dtype()?;
+    let root_mma = root_shape.dtype.to_stored_mma_dtype()?;
     let root_stored = Stored::Elements(root_mma);
 
     // Reverse into topological order (root -> target_val).

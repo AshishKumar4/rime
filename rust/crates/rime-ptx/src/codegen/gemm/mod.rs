@@ -975,7 +975,10 @@ fn build_hopper_wgmma_kernel(spec: &GemmCodegenSpec, threads_per_block: u32) -> 
 
     // Producer warpgroup: shed registers (`setmaxnreg.dec`) and drive `stages`-deep TMA ring.
     body.push(format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec_regs};"));
-    // Only the issuing thread may poll `empty`: a slower warp could miss a whole phase and hang.
+    // Only warp 0's elected lane may poll `empty`: a slower warp could miss a whole phase and hang.
+    body.push("setp.lt.u32 %p0, %r1, 32;".into());
+    body.push("@!%p0 bra L_PROD_EXIT;".into());
+    body.push("elect.sync _|%p0, 0xffffffff;".into());
     body.push("@!%p0 bra L_PROD_EXIT;".into());
     body.push("mov.u32 %r8, 0;".into()); // k_idx
     body.push("mov.u32 %r9, 0;".into()); // empty parity (flips on wrap once k_idx >= stages)
@@ -4518,25 +4521,73 @@ mod tests {
                 assert!((got - want).abs() <= tol, "Hopper wgmma ({r},{c}): got={got} want={want}");
             }
         }
-        // Mutation witness: deferring the non-issuing producer guard past `L_SPIN_EMPTY` (the
-        // pre-fix bug) MUST fail, though it takes producer warps that come late for it to deadlock!
-        let mut_ptx = h_k
-            .ptx_text
-            .replacen("@!%p_t0 bra L_PROD_EXIT;", "", 1)
-            .replacen("L_PROD_ISSUE:", "L_PROD_ISSUE:\n    @!%p_t0 bra L_PROD_ADV;", 1)
-            .replacen("add.u32 %r_stage, %r_stage, 1;", "L_PROD_ADV:\n    add.u32 %r_stage, %r_stage, 1;", 1);
-        let mut_failed = std::panic::catch_unwind(|| {
-            run_ptx_grid(
-                &mut_ptx,
-                [1, 1],
-                h_k.threads_per_block,
-                h_k.smem_bytes,
-                &h_params,
-                vec![bf16_bytes(&h_a), bf16_bytes(&h_b), vec![0u8; 256 * 128 * 2]],
-            )
-        })
-        .is_err();
-        assert!(mut_failed, "pre-fix non-issuing producer polling empty_bar must be refused, however late warps come");
+        // Mutation witness: deferring the non-issuing producer guard past `L_PROD_SPIN_E` (the
+        // pre-fix bug, while still keeping one TMA issuer) MUST be refused by the protocol checker,
+        // even though it takes producer warps that come late for it to deadlock.
+        let crate::codegen::machine::launch::ParsedKernelBody {
+            stmts: mut mut_stmts,
+            shared,
+            cluster,
+        } = crate::codegen::machine::launch::parse_ptx_kernel_body(&h_k.ptx_text).unwrap();
+        let elect_seq = crate::codegen::inst::parse_ptx_body(&[
+            "setp.lt.u32 %p_wrap, %r_tid, 32;",
+            "@!%p_wrap bra L_PROD_EXIT;",
+            "elect.sync _|%p_wrap, 0xffffffff;",
+            "@!%p_wrap bra L_PROD_EXIT;",
+        ])
+        .unwrap();
+        let spin_stmt = crate::codegen::inst::parse_ptx_body(&["@!%p_wait bra L_PROD_SPIN_E;"]).unwrap().remove(0);
+        let guard_stmt = crate::codegen::inst::parse_ptx_body(&["@!%p_t0 bra L_PROD_ADV;"]).unwrap().remove(0);
+        let adv_stmt = crate::codegen::inst::parse_ptx_body(&["add.u32 %r_stage, %r_stage, 1;"]).unwrap().remove(0);
+        let adv_lbl = crate::codegen::inst::parse_ptx_body(&["L_PROD_ADV:"]).unwrap().remove(0);
+
+        let elect_at = mut_stmts
+            .windows(elect_seq.len())
+            .position(|w| w == elect_seq.as_slice())
+            .expect("Stage 4 producer must emit warp-0 elect.sync prologue");
+        mut_stmts.drain(elect_at..elect_at + elect_seq.len());
+        let spin_at = mut_stmts
+            .iter()
+            .position(|s| s == &spin_stmt)
+            .expect("Stage 4 producer must emit L_PROD_SPIN_E wait branch");
+        mut_stmts.insert(spin_at + 1, guard_stmt);
+        let adv_at = mut_stmts[spin_at + 2..]
+            .iter()
+            .position(|s| s == &adv_stmt)
+            .expect("Stage 4 producer must advance %r_stage")
+            + spin_at
+            + 2;
+        mut_stmts.insert(adv_at, adv_lbl);
+
+        let mut_err = match crate::codegen::machine::launch::try_run_ptx_stmts(
+            &mut_stmts,
+            shared,
+            [1, 1, 1],
+            cluster,
+            h_k.threads_per_block,
+            h_k.smem_bytes,
+            &h_params,
+            vec![bf16_bytes(&h_a), bf16_bytes(&h_b), vec![0u8; 256 * 128 * 2]],
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("pre-fix non-issuing producer polling empty_bar must be refused, however late warps come"),
+        };
+        // Behavioral proof that the refusal is the late-warp poll race (not duplicate TMA or a broken mutation):
+        // synchronizing all 128 producers right after the spin and before the single-issuer guard makes the exact
+        // same mutant pass.
+        let prod_bar = crate::codegen::inst::parse_ptx_body(&["bar.sync 2, 128;"]).unwrap().remove(0);
+        mut_stmts.insert(spin_at + 1, prod_bar);
+        crate::codegen::machine::launch::try_run_ptx_stmts(
+            &mut_stmts,
+            shared,
+            [1, 1, 1],
+            cluster,
+            h_k.threads_per_block,
+            h_k.smem_bytes,
+            &h_params,
+            vec![bf16_bytes(&h_a), bf16_bytes(&h_b), vec![0u8; 256 * 128 * 2]],
+        )
+        .unwrap_or_else(|why| panic!("synced producer mutant must pass (unsynced error was: {mut_err}), got: {why}"));
 
         // 2. Partial runtime buffer overlap on optional `accumulate=true` alias MUST be rejected
         // (distinct F32 C[128,256] vs output shifted +512 B into C), while disjoint and exact
@@ -10177,6 +10228,90 @@ mod tests {
                         let got = f64::from(out[r * n + c]);
                         assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "{what} ({r}, {c}): {got} != {want}");
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_hopper_product_of_fewer_rows_than_its_tile_loads_them_in_a_box_of_its_rows_behavioral_ptx_eval() {
+        // A decode's 8-row products on 64-row tiles, and a 65-row vocabulary product on 128-row ones: A's box holds
+        // A's rows, none past them, its transactions the box's; the stage rows past them are never stored.
+        use crate::codegen::machine::launch::{ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid};
+        use crate::codegen::tma::BufferDType;
+
+        let draw = |count: usize, salt: usize| -> Vec<f32> {
+            (0..count).map(|i| bf16_to_f32(f32_to_bf16((((i * (2 * salt + 1) + salt) % 13) as f32 - 6.0) * 0.125))).collect()
+        };
+        let mut facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        facts.multiprocessors = 2;
+        for (m, tile_m) in [(8usize, 0u32), (65, 128)] {
+            let (n, k) = (40usize, 136usize);
+            let (a, b) = (draw(m * k, 1), draw(n * k, 2));
+            let spec = Stage4GemmSpec {
+                target_sm: TargetSm::Sm90a,
+                req: GemmPlanRequest {
+                    output_dtype: GemmOutputDType::F32,
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    persistent: true,
+                    uses_pdl: false,
+                    requested_tile_m: tile_m,
+                    ..base_stage4_req()
+                },
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let plan = plan_stage4_gemm_with_facts(spec, facts).unwrap().launch_plan.unwrap();
+            assert!(m < plan.tile_m as usize && plan.uses_tma, "{m} rows: {plan:?}");
+            let kernel = emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
+            let box_of = |param: &str| {
+                let index = kernel.module.kernels[0].params.iter().position(|each| each.name == param).unwrap();
+                let expected = kernel.formal_abi.tma_expectations.iter().find(|each| usize::from(each.param_index) == index);
+                expected.unwrap_or_else(|| panic!("{m} rows: no map for {param}")).box_dim
+            };
+            assert_eq!(box_of("tmap_a")[1] as usize, m, "{m} rows on {}-row tiles", plan.tile_m);
+            let (mu, nu, ku) = (m as u64, n as u64, k as u64);
+            let args = [buf2(BufferDType::Bf16, mu, ku), buf2(BufferDType::Bf16, nu, ku)];
+            let grid = kernel.formal_abi.eval_launch(TargetSm::Sm90a, &args, &[buf2(BufferDType::F32, mu, nu)], &[], None)
+                .unwrap_or_else(|error| panic!("{m} rows: {error:?}"))
+                .grid();
+            let tma = |buf: usize, rows: usize, param: &str| {
+                let found = box_of(param);
+                ParamVal::Tma2d { buf, rows: rows as u32, cols: k as u32, box_rows: found[1], box_cols: found[0], elem_bytes: 2 }
+            };
+            let params: Vec<(&str, ParamVal)> = kernel.module.kernels[0].params.iter()
+                .map(|param| {
+                    let bound = match param.name.as_str() {
+                        "tmap_a" => tma(0, m, "tmap_a"),
+                        "tmap_b" => tma(1, n, "tmap_b"),
+                        "p_out" => ParamVal::Buf(2),
+                        "p_m" => ParamVal::U32(m as u32),
+                        "p_n" => ParamVal::U32(n as u32),
+                        "p_k" => ParamVal::U32(k as u32),
+                        other => panic!("{m} rows: unexpected parameter {other}"),
+                    };
+                    (param.name.as_str(), bound)
+                })
+                .collect();
+            let res = run_ptx_grid(
+                &kernel.ptx_text,
+                [grid[0], grid[1]],
+                kernel.threads_per_block,
+                kernel.smem_bytes,
+                &params,
+                vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; m * n * 4]],
+            );
+            let out = read_f32s(&res.buffers[2]);
+            for r in 0..m {
+                for c in 0..n {
+                    let want: f64 = (0..k).map(|i| f64::from(a[r * k + i]) * f64::from(b[c * k + i])).sum();
+                    let got = f64::from(out[r * n + c]);
+                    assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "{m} rows ({r}, {c}): {got} != {want}");
                 }
             }
         }

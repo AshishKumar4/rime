@@ -66,6 +66,8 @@ pub enum Ty {
     U16,
     U32,
     U64,
+    /// A finite E2M1 code in the low nibble of a PJRT byte. Packed pairs enter through bitcast_convert.
+    E2m1,
     F16,
     Bf16,
     F32,
@@ -76,7 +78,7 @@ impl Ty {
     /// Bytes an element of a tensor takes.
     pub const fn bytes(self) -> u64 {
         match self {
-            Self::Pred | Self::S8 | Self::U8 => 1,
+            Self::Pred | Self::S8 | Self::U8 | Self::E2m1 => 1,
             Self::S16 | Self::U16 | Self::F16 | Self::Bf16 => 2,
             Self::S32 | Self::U32 | Self::F32 => 4,
             Self::S64 | Self::U64 | Self::F64 => 8,
@@ -84,7 +86,7 @@ impl Ty {
     }
 
     pub const fn is_float(self) -> bool {
-        matches!(self, Self::F16 | Self::Bf16 | Self::F32 | Self::F64)
+        matches!(self, Self::E2m1 | Self::F16 | Self::Bf16 | Self::F32 | Self::F64)
     }
 
     pub const fn is_signed(self) -> bool {
@@ -649,7 +651,7 @@ pub fn emit(loops: &Loops, target: TargetSm) -> Result<GeneratedKernel, EmitErro
     loops.parts.iter_mut().for_each(Part::simplify);
     let facts = NvidiaTargetFacts::for_sm(target).map_err(LoopsError::Target)?;
     let device = u64::from(facts.multiprocessors) * u64::from(facts.resident_threads);
-    let written = write::write(&loops, (target_reduces_vectors(target), device))?;
+    let written = write::write(&loops, target, device)?;
     let threads = threads(written.steps);
     let buffers = Buffers { inputs: &loops.inputs, outputs: &loops.outputs, in_place: &loops.in_place };
     certified(Emitter::Loops, written, &buffers, (threads, 0), facts)
@@ -808,7 +810,7 @@ pub fn emit_phases(phases: &Phases, target: TargetSm) -> Result<GeneratedKernel,
     }
     let facts = NvidiaTargetFacts::for_sm(target).map_err(LoopsError::Target)?;
     let device = u64::from(facts.multiprocessors) * u64::from(facts.resident_threads);
-    let written = write::write_phases(&simple, (target_reduces_vectors(target), device))?;
+    let written = write::write_phases(&simple, target, device)?;
     // One block, so that a barrier is all a phase waits at.
     let threads = threads(written.steps);
     if written.steps > threads {

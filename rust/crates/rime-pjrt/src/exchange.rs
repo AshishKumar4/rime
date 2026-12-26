@@ -182,7 +182,8 @@ impl Drop for Leaving<'_> {
     }
 }
 
-fn left_alone() -> Error {
+/// What a device that another's failure left alone fails with, which [`Room::run`] passes over for the other's own.
+pub fn left_alone() -> Error {
     Error::internal("another device of the program failed")
 }
 

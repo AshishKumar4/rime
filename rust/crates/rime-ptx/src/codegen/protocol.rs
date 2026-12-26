@@ -38,7 +38,7 @@ use crate::codegen::ir::PtxKernel;
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::machine::{
     AffineScope, AxisSizeBound, BoxShape, Buffer, Coverage, Launch, Machine, MapGeometry, ParamValue, Program,
-    Rounds, Run, ScratchSizeBound, ScratchTarget, Tally, Watch, Words, only_reduces_into, verify_affine_scratch_coverage,
+    Pattern, Rounds, Run, ScratchSizeBound, ScratchTarget, Tally, Watch, Words, only_reduces_into, verify_affine_scratch_coverage,
 };
 pub use crate::codegen::machine::EmittedWork;
 use crate::codegen::semantics::Swizzle;
@@ -491,32 +491,21 @@ fn solve(abi: &FormalKernelAbi, free: &[(DimRef, u64)]) -> Option<[Vec<[u64; 5]>
 /// Contents of the integer operands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Integers {
-    Zero,
-    Index,
-    Reversed,
-    Alternating,
-    /// `0..=end` split evenly, as group offsets are.
-    Split { end: u64 },
+    Each(Pattern),
     /// 0 in the first integer operand and the largest in every one past it: bounds `[start, end)` in the first two then
     /// hold every element, however late their place (lengths past every end, a cache's keys a row of its table's pages
     /// holds among them), while the operands past them agree, as ids that must match do, and hold bits.
     Raised,
-    Negative,
-    Largest,
 }
 
 impl Integers {
-    /// Element `i` of `n` of the integer operand that `before` integer operands precede.
-    fn at(self, i: u64, n: u64, before: u64) -> u32 {
+    const ZERO: Self = Self::Each(Pattern::Constant(0));
+    const LARGEST: Self = Self::Each(Pattern::Constant(i32::MAX as u32));
+
+    fn pattern(self, before: usize) -> Pattern {
         match self {
-            Self::Zero => 0,
-            Self::Index => i as u32,
-            Self::Reversed => (n - 1 - i) as u32,
-            Self::Alternating => (i & 1) as u32,
-            Self::Split { end } => (u128::from(i) * u128::from(end) / u128::from((n - 1).max(1))) as u32,
-            Self::Raised => before.min(1) as u32 * i32::MAX as u32,
-            Self::Negative => u32::MAX,
-            Self::Largest => i32::MAX as u32,
+            Self::Each(pattern) => pattern,
+            Self::Raised => Pattern::Constant(if before == 0 { 0 } else { i32::MAX as u32 }),
         }
     }
 }
@@ -625,9 +614,9 @@ fn build_launch(
         let count = contract.checked_numel().unwrap_or(0);
         let words = integers.and_then(|ints| {
             (is_arg && is_integer(contract.dtype)).then(|| {
+                let pattern = ints.pattern(integers_before);
                 integers_before += 1;
-                let before = integers_before - 1;
-                Words::new(count, move |e| ints.at(e, count, before))
+                Words { count, pattern }
             })
         });
         buffers.push(Buffer {
@@ -741,7 +730,7 @@ fn build_launch(
         shared_symbol: kernel.extern_shared_sym.clone(),
         buffers,
         vector_reductions: target_reduces_vectors(target_sm),
-        in_bounds: integers.is_none_or(|ints| !steered || ints == Integers::Zero),
+        in_bounds: integers.is_none_or(|ints| !steered || ints == Integers::ZERO),
         track_scratch_races: false,
         pending_tiles: Vec::new(),
         turns,
@@ -813,6 +802,17 @@ fn scratch_size_bound(abi: &FormalKernelAbi, spec: &FormalScratchSpec) -> Scratc
             *base_bytes = base_bytes.saturating_mul(at_one);
         }
     }
+    // An argument's dim: fixed, bound by a grid axis, or at least its least extent.
+    fn arg_dim(abi: &FormalKernelAbi, axes: &mut [AxisSizeBound; 3], base_bytes: &mut i128, (arg, dim): (u8, u8)) {
+        let c = abi.arg_specs.get(usize::from(arg)).and_then(|s| s.dims.get(usize::from(dim)));
+        if let Some(DimConstraint::Fixed(v)) = c {
+            *base_bytes = base_bytes.saturating_mul(i128::from(*v));
+        } else if let Some((a, bound)) = arg_dim_ceil_div_axis_bound(abi, arg, dim, 1) {
+            bind_axis(axes, base_bytes, a, bound);
+        } else {
+            *base_bytes = base_bytes.saturating_mul(min_dim_lower_bound(c));
+        }
+    }
     let mut base_bytes: i128 = 1;
     let mut axes = [AxisSizeBound::Const; 3];
     for factor in &spec.size_factors {
@@ -835,17 +835,10 @@ fn scratch_size_bound(abi: &FormalKernelAbi, spec: &FormalScratchSpec) -> Scratc
                     ),
                 }
             }
-            ScratchFactor::ArgDim { arg, dim } => {
-                let c = abi
-                    .arg_specs
-                    .get(usize::from(arg))
-                    .and_then(|s| s.dims.get(usize::from(dim)));
-                if let Some(DimConstraint::Fixed(v)) = c {
-                    base_bytes = base_bytes.saturating_mul(i128::from(*v));
-                } else if let Some((a, bound)) = arg_dim_ceil_div_axis_bound(abi, arg, dim, 1) {
-                    bind_axis(&mut axes, &mut base_bytes, a, bound);
-                } else {
-                    base_bytes = base_bytes.saturating_mul(min_dim_lower_bound(c));
+            ScratchFactor::ArgDim { arg, dim } => arg_dim(abi, &mut axes, &mut base_bytes, (arg, dim)),
+            ScratchFactor::ArgDims { arg, first, count } => {
+                for dim in first..first.saturating_add(count) {
+                    arg_dim(abi, &mut axes, &mut base_bytes, (arg, dim));
                 }
             }
             ScratchFactor::CeilDivArgDim { arg, dim, div } => {
@@ -901,22 +894,83 @@ fn scratch_size_bound(abi: &FormalKernelAbi, spec: &FormalScratchSpec) -> Scratc
 /// (`grows_with_operands`), so that the sweep's shapes bound it as they bound a result.
 fn accumulates(program: &Program<'_>, launch: &Launch, abi: &FormalKernelAbi, target: ScratchTarget) -> bool {
     let spec = &abi.scratch_specs[target.scratch];
-    spec.needs_initialized && grows_with_operands(spec) && only_reduces_into(program, launch, target.buffer)
+    spec.needs_initialized && grows_with_operands(spec, abi) && only_reduces_into(program, launch, target.buffer)
 }
 
-/// Whether a scratch's bytes grow with its launch's operands: each factor of its size an operand's extent (`ArgDim`) but
-/// for at most one fixed element width (a lane's widest access, 16 bytes), so that no launch outgrows a fixed size.
-fn grows_with_operands(spec: &FormalScratchSpec) -> bool {
+/// Whether a scratch's bytes grow with its launch's operands: either every factor is an operand extent (`ArgDim`,
+/// `ArgDims`) plus at most one fixed element width up to 16 bytes, or the scratch is a validated gathered
+/// query-shared band accumulator (`[Fixed(4 * W), B, (Hq), CeilDivArgDim(Skv, block_kv)]`) whose `CeilDivArgDim`
+/// matches `grid_rules[0]` and whose `W` matches `dims[3]` of a rank-4 F32 `[_, _, 1, W]` band operand.
+fn grows_with_operands(spec: &FormalScratchSpec, abi: &FormalKernelAbi) -> bool {
+    if is_gathered_band_scratch(spec, abi) {
+        return true;
+    }
     let (mut extents, mut widths) = (0, 0);
     for factor in spec.size_factors {
         match factor {
             ScratchFactor::One => {}
-            ScratchFactor::ArgDim { .. } => extents += 1,
+            ScratchFactor::ArgDim { .. } | ScratchFactor::ArgDims { .. } => extents += 1,
             ScratchFactor::Fixed(bytes) if bytes <= 16 => widths += 1,
             _ => return false,
         }
     }
     extents > 0 && widths <= 1
+}
+
+/// Strictly validates the 4-factor per-key-tile gathered band scratch emitted by `attention::gathered_bias_grads`:
+/// - BSHD (`Q` rank 4): `[Fixed(4 * W), ArgDim(Q, 0), ArgDim(Q, 2), CeilDivArgDim(K, 1, div)]`
+/// - BHSD (`Q` rank 3): `[Fixed(4 * W), ArgDim(Q, 0), CeilDivArgDim(K, 1, div), One]`
+///
+/// `div > 0` matches `abi.grid_rules[0]` (`CeilDivArgDim { arg: 1, dim: 1, div, mul >= 1 }`) and `W` matches
+/// `dims[3] == Fixed(W)` of an actual rank-4 F32 operand with `dims[2] == Fixed(1)` (query-shared band bias).
+fn is_gathered_band_scratch(spec: &FormalScratchSpec, abi: &FormalKernelAbi) -> bool {
+    use crate::codegen::abi::{GridDimRule, dtype_bit};
+    use crate::codegen::tma::BufferDType;
+
+    let q_rank = abi.arg_specs.first().and_then(|a| a.rank);
+    let k_ok = abi.arg_specs.get(1).and_then(|a| a.rank).is_some_and(|r| r >= 2);
+    if !k_ok {
+        return false;
+    }
+    let (bytes, div) = match (q_rank, spec.size_factors) {
+        (
+            Some(4),
+            [
+                ScratchFactor::Fixed(bytes),
+                ScratchFactor::ArgDim { arg: 0, dim: 0 },
+                ScratchFactor::ArgDim { arg: 0, dim: 2 },
+                ScratchFactor::CeilDivArgDim { arg: 1, dim: 1, div },
+            ],
+        )
+        | (
+            Some(3),
+            [
+                ScratchFactor::Fixed(bytes),
+                ScratchFactor::ArgDim { arg: 0, dim: 0 },
+                ScratchFactor::CeilDivArgDim { arg: 1, dim: 1, div },
+                ScratchFactor::One,
+            ],
+        ) => (bytes, div),
+        _ => return false,
+    };
+    if bytes == 0 || !bytes.is_multiple_of(4) || div == 0 {
+        return false;
+    }
+    let matches_grid_x = matches!(
+        abi.grid_rules[0],
+        GridDimRule::CeilDivArgDim { arg: 1, dim: 1, div: g_div, mul } if g_div == div && mul >= 1
+    );
+    if !matches_grid_x {
+        return false;
+    }
+    let f32_mask = dtype_bit(BufferDType::F32);
+    let width = bytes / 4;
+    abi.arg_specs.iter().any(|arg| {
+        arg.dtype_mask == f32_mask
+            && arg.rank == Some(4)
+            && arg.dims[2] == DimConstraint::Fixed(1)
+            && arg.dims[3] == DimConstraint::Fixed(width)
+    })
 }
 
 fn scratch_targets(abi: &FormalKernelAbi, scratch_base: usize, abi_wide: bool) -> Vec<ScratchTarget> {
@@ -947,7 +1001,7 @@ pub fn emitted_work(
     let certified =
         abi.eval_launch(target_sm, args, rets, free_scalars, None).map_err(|e| format!("the launch: {e}"))?;
     let most = args.iter().flat_map(|arg| arg.dims.into_iter().take(arg.rank.into())).max().unwrap_or(0);
-    let integers = Some(Integers::Split { end: most });
+    let integers = Some(Integers::Each(Pattern::Split { end: most }));
     let launch = build_launch(kernel, abi, target_sm, args, rets, &certified, integers, turns)?;
     let mut maps = BTreeMap::new();
     for (param, binding) in certified.bindings().iter().enumerate() {
@@ -1749,24 +1803,24 @@ impl Audit<'_> {
             .iter()
             .flat_map(|arg| arg.dims.into_iter().take(arg.rank.into()))
             .collect();
-        let split = |end: u64| Integers::Split { end };
+        let split = |end: u64| Integers::Each(Pattern::Split { end });
         let integer_operands = args.iter().filter(|arg| is_integer(arg.dtype)).count();
         let steered = integer_operands > 0;
         let most = ends.last().copied().unwrap_or(0);
         // Bounds in two operands hold elements only where the operands differ; one integer operand has nothing to raise.
         let raised = (integer_operands > 1).then_some(Integers::Raised);
         let contents = match (steered, values) {
-            (false, _) => vec![Integers::Zero],
+            (false, _) => vec![Integers::ZERO],
             (true, Values::Ordinary) => vec![split(most)],
-            (true, Values::Uniform) => [Integers::Zero, Integers::Largest].into_iter().chain(raised).collect(),
+            (true, Values::Uniform) => [Integers::ZERO, Integers::LARGEST].into_iter().chain(raised).collect(),
             (true, Values::All) => [
                 split(most),
-                Integers::Zero,
-                Integers::Index,
-                Integers::Reversed,
-                Integers::Alternating,
-                Integers::Negative,
-                Integers::Largest,
+                Integers::ZERO,
+                Integers::Each(Pattern::Index),
+                Integers::Each(Pattern::Reversed),
+                Integers::Each(Pattern::Alternating),
+                Integers::Each(Pattern::Constant(u32::MAX)),
+                Integers::LARGEST,
             ]
             .into_iter()
             .chain(raised)
@@ -5423,5 +5477,178 @@ mod tests {
             audit_protocol(ptx_kernel, &wrong_dtype, facts, kernel.turns).is_err(),
             "non-Float32 TmaOutput must be refused for FP32 TMA reduce"
         );
+    }
+
+    #[test]
+    fn gathered_band_scratch_rejects_wrong_width_and_divisor() {
+        use crate::codegen::abi::dtype_bit;
+        use crate::codegen::attention::{
+            AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionSurface, Bias,
+            emit_attention_ptx,
+        };
+        use crate::codegen::tma::BufferDType;
+
+        let kernel = emit_attention_ptx(&AttentionCodegenSpec {
+            symbol: "band_scratch_guard".into(),
+            target_sm: TargetSm::Sm90a,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: 64,
+            block_kv: 64,
+            head_dim: 64,
+            value_dim: 64,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Full,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: SwizzleMode::B128,
+            surface: AttentionSurface {
+                layout: AttentionLayout::Bshd,
+                heads: 4,
+                bias: Some(Bias::Band { width: 48, rows: false, heads: true, queries: false, origin_rows: false }),
+                bias_grads: true,
+                deterministic: true,
+                ..AttentionSurface::default()
+            },
+            kv_splits: 1,
+            packed_heads: 1,
+        })
+        .expect("deterministic query-shared band backward emits");
+        let abi = &kernel.formal_abi;
+        let scratch = &abi.scratch_specs[0];
+        assert!(grows_with_operands(scratch, abi), "valid gathered band scratch must qualify");
+
+        // 1. Wrong Fixed width matching an unrelated non-F32 dim (head_dim = 64 -> 256 B) must be rejected.
+        let mut bad_width = *scratch;
+        bad_width.size_factors[0] = ScratchFactor::Fixed(4 * 64);
+        assert!(!grows_with_operands(&bad_width, abi), "unrelated Fixed(4 * head_dim) must not qualify");
+
+        // 2. Wrong CeilDivArgDim divisor mismatching grid_rules[0] (div = 32 vs block_kv = 64) must be rejected.
+        let mut bad_div = *scratch;
+        bad_div.size_factors[3] = ScratchFactor::CeilDivArgDim { arg: 1, dim: 1, div: 32 };
+        assert!(!grows_with_operands(&bad_div, abi), "mismatched CeilDivArgDim divisor must not qualify");
+
+        // 3. Non-F32 band operand or non-query-shared (dims[2] != Fixed(1)) must be rejected.
+        let band_arg = abi
+            .arg_specs
+            .iter()
+            .position(|a| {
+                a.dtype_mask == dtype_bit(BufferDType::F32)
+                    && a.rank == Some(4)
+                    && a.dims[2] == DimConstraint::Fixed(1)
+                    && a.dims[3] == DimConstraint::Fixed(48)
+            })
+            .expect("band operand");
+        let mut non_f32 = abi.clone();
+        non_f32.arg_specs[band_arg].dtype_mask = dtype_bit(BufferDType::Bf16);
+        assert!(!grows_with_operands(scratch, &non_f32), "non-F32 band operand must not qualify");
+
+        let mut per_query = abi.clone();
+        per_query.arg_specs[band_arg].dims[2] = DimConstraint::AnyPos;
+        assert!(!grows_with_operands(scratch, &per_query), "per-query band operand must not qualify");
+
+        // 4. Dropping Hq (`size_factors[2] = One`) on rank-4 BSHD or replacing Q's batch with the band's singleton axis must be rejected.
+        let mut dropped_hq = *scratch;
+        dropped_hq.size_factors[2] = ScratchFactor::One;
+        assert!(!grows_with_operands(&dropped_hq, abi), "dropping Hq on rank-4 BSHD must not qualify");
+
+        let mut singleton_batch = *scratch;
+        singleton_batch.size_factors[1] = ScratchFactor::ArgDim { arg: band_arg as u8, dim: 0 };
+        assert!(!grows_with_operands(&singleton_batch, abi), "band singleton batch axis must not replace Q[0]");
+    }
+
+    #[test]
+    fn predicated_tma_copy_is_refused() {
+        let broken = handwritten(
+            1,
+            "ld.param.u64 %rd0, [out];
+             mov.u32 %r0, %tid.x;
+             mov.u32 %r1, 0;
+             mov.f32 %f0, 0f00000000;
+             setp.eq.u32 %p0, %r0, 0;
+             @%p0 cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%r1], [%rd0, {0, 0}], [%r1];
+             mul.wide.u32 %rd1, %r0, 4;
+             add.u64 %rd1, %rd0, %rd1;
+             st.global.f32 [%rd1], %f0;
+             ret;"
+                .into(),
+        )
+        .expect_err("per-instruction predicated TMA copy must be refused");
+        assert!(broken.contains("per-instruction predicate"), "{broken}");
+    }
+
+    #[test]
+    fn elect_sync_requires_converged_warp() {
+        let ok = handwritten(
+            1,
+            "ld.param.u64 %rd0, [out];
+             mov.u32 %r0, %tid.x;
+             mov.u32 %r1, 0;
+             mov.f32 %f0, 0f00000000;
+             setp.lt.u32 %p0, %r0, 32;
+             @!%p0 bra L_SKIP;
+             elect.sync _|%p0, 0xffffffff;
+             @!%p0 bra L_SKIP;
+             st.shared.u32 [%r1], %r0;
+             L_SKIP: bar.sync 0;
+             mul.wide.u32 %rd1, %r0, 4;
+             add.u64 %rd1, %rd0, %rd1;
+             st.global.f32 [%rd1], %f0;
+             ret;"
+                .into(),
+        );
+        assert_eq!(ok, Ok(()));
+        let diverged = handwritten(
+            1,
+            "ld.param.u64 %rd0, [out];
+             mov.u32 %r0, %tid.x;
+             mov.f32 %f0, 0f00000000;
+             setp.eq.u32 %p0, %r0, 0;
+             @!%p0 bra L_SKIP;
+             elect.sync _|%p0, 0xffffffff;
+             L_SKIP: mul.wide.u32 %rd1, %r0, 4;
+             add.u64 %rd1, %rd0, %rd1;
+             st.global.f32 [%rd1], %f0;
+             ret;"
+                .into(),
+        );
+        assert!(diverged.is_err(), "diverged warp reaching elect.sync must fail");
+        let varying_mask = handwritten(
+            1,
+            "ld.param.u64 %rd0, [out];
+             mov.u32 %r0, %tid.x;
+             mov.f32 %f0, 0f00000000;
+             setp.eq.u32 %p0, %r0, 0;
+             selp.u32 %r1, 0xffffffff, 0, %p0;
+             elect.sync _|%p0, %r1;
+             mul.wide.u32 %rd1, %r0, 4;
+             add.u64 %rd1, %rd0, %rd1;
+             st.global.f32 [%rd1], %f0;
+             ret;"
+                .into(),
+        );
+        assert!(
+            varying_mask.is_err(),
+            "elect.sync with lane-varying member mask must fail"
+        );
+        let predicated_reduce = handwritten(
+            1,
+            "ld.param.u64 %rd0, [out];
+             mov.u32 %r0, %tid.x;
+             mov.u32 %r1, 0;
+             mov.f32 %f0, 0f00000000;
+             setp.eq.u32 %p0, %r0, 0;
+             @%p0 cp.reduce.async.bulk.tensor.3d.global.shared::cta.add.tile.bulk_group [%rd0, {0, 0, 0}], [%r1];
+             mul.wide.u32 %rd1, %r0, 4;
+             add.u64 %rd1, %rd0, %rd1;
+             st.global.f32 [%rd1], %f0;
+             ret;"
+                .into(),
+        );
+        assert!(predicated_reduce.is_err(), "per-instruction predicated TMA reduce must be refused");
     }
 }

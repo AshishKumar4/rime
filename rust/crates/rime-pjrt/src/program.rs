@@ -1164,7 +1164,8 @@ impl Builder {
             if outs != [want] || !of.contains(&one.element.class()) {
                 return misshapen();
             }
-            return Ok(if one.element.is_number() { Op::Unary(unary) } else { Op::Unknown(name.into()) });
+            let unknown = || Op::Unknown(format!("{name} of {}", one.element));
+            return Ok(if one.element.is_number() { Op::Unary(unary) } else { unknown() });
         }
         if let Some((binary, of)) = binary(short) {
             let [a, b] = ins else {
@@ -1180,7 +1181,8 @@ impl Builder {
             if a != b || outs != [want] || !of.contains(&a.element.class()) {
                 return misshapen();
             }
-            return Ok(if a.element.is_number() { Op::Binary(binary) } else { Op::Unknown(name.into()) });
+            let unknown = || Op::Unknown(format!("{name} of {}", a.element));
+            return Ok(if a.element.is_number() { Op::Binary(binary) } else { unknown() });
         }
         let number = ins.iter().chain(outs).all(|shape| shape.element.is_number());
         let found = match (short, ins, outs) {
@@ -1221,6 +1223,10 @@ impl Builder {
                 (a == b && b == c && c == out).then_some(Op::Fma)
             }
             ("convert", [from], [to]) if number || from == to => (from.dims == to.dims).then_some(Op::Convert),
+            // Of a type whose values Rime has no arithmetic of, such as an exponent-only float.
+            ("convert", [from], [to]) if from.dims == to.dims => {
+                return Ok(Op::Unknown(format!("{name} of {} into {}", from.element, to.element)));
+            }
             ("bitcast_convert", [from], [to]) => {
                 let bits = [from, to].map(|shape| shape.element.width());
                 let (one, parts) = if bits[0] > bits[1] { (from, to) } else { (to, from) };
@@ -1275,6 +1281,7 @@ impl Builder {
             ("gather", [from, starts], [to]) => self.gather(op, from, starts, to)?,
             ("scatter", [into, starts, updates], [to]) if into == to => {
                 let by = match (self.combines(op, 0), self.is_second(op)) {
+                    _ if into.count() == 0 || updates.count() == 0 => None,
                     (_, true) => None,
                     (Some(by), _) => Some(by),
                     _ => return Ok(Op::Unknown(format!("{name} by more than one operation"))),
@@ -1541,7 +1548,11 @@ impl Builder {
                 None => inner.next(),
             };
             let size = if pair.is_some() { 1 } else { at.map_or(1, |at| updates.dims[at]) };
-            fits &= size <= *whole;
+            // A window holds no more than the operand has along it. Along a dimension the windows leave out, or that
+            // pairs updates with the operand's batch, each update is at one place, which may be none: of an operand of
+            // none there, every update is outside, and the result is the operand (XLA bounds only the windows' extents,
+            // `ValidateScatterShapes`).
+            fits &= pair.is_some() || at.is_none() || size <= *whole;
             fits &= if pair.is_some() {
                 start.is_none() && !dropped.contains(&dim) && alike(at, *whole)
             } else {
@@ -2478,11 +2489,11 @@ mod tests {
         assert!(with("tensor<?xf32>", "%r = \"stablehlo.negate\"(%a) : (tensor<?xf32>) -> tensor<?xf32>").is_err());
         // Floats that nothing is calculated with have an order all the same.
         for (order, unknown) in [("TOTALORDER", &[][..]), ("FLOAT", &["stablehlo.compare"][..])] {
-            let program = with("tensor<4xf4E2M1FN>", &format!(
+            let program = with("tensor<4xf8E3M4>", &format!(
                 "%c = \"stablehlo.compare\"(%a, %a) <{{comparison_direction = #stablehlo<comparison_direction LT>, \
                  compare_type = #stablehlo<comparison_type {order}>}}> : \
-                 (tensor<4xf4E2M1FN>, tensor<4xf4E2M1FN>) -> tensor<4xi1>\n \
-                 %r = \"stablehlo.select\"(%c, %a, %a) : (tensor<4xi1>, tensor<4xf4E2M1FN>, tensor<4xf4E2M1FN>) -> tensor<4xf4E2M1FN>"
+                 (tensor<4xf8E3M4>, tensor<4xf8E3M4>) -> tensor<4xi1>\n \
+                 %r = \"stablehlo.select\"(%c, %a, %a) : (tensor<4xi1>, tensor<4xf8E3M4>, tensor<4xf8E3M4>) -> tensor<4xf8E3M4>"
             ));
             assert_eq!(program.expect("a module").unknown(), unknown);
         }

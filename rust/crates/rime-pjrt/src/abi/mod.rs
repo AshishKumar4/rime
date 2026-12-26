@@ -1397,7 +1397,7 @@ functions! {
         let shared = compiled.inputs.iter().zip(&compiled.aliases).filter(|(_, alias)| alias.is_some());
         let shared: Vec<usize> = shared.map(|(input, _)| *input).collect();
         let (inputs, outputs, alias) = (size(&compiled.inputs), size(&compiled.outputs), size(&shared));
-        let workspace = compiled.plan.bytes as i64;
+        let workspace = compiled.workspace as i64;
         let all = inputs[0] + outputs[0] - alias[0] + workspace;
         (*args).generated_code_size_in_bytes = executable.code_bytes as i64;
         ((*args).argument_size_in_bytes, (*args).output_size_in_bytes) = (inputs[0], outputs[0]);

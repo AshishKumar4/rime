@@ -215,6 +215,32 @@ pub(super) fn emit_each_element(
     body.push(format!("L_ELE_{tag}:"));
 }
 
+/// Every four columns `(%r_lr, %r_lc..%r_lc + 3)` of a `[rows, cols]` fp32 tile by the CTA's `threads` in turn (`%r_i`
+/// the quad's index, `4 %r_i` its first element's in a row-major tile), `each` emitting its work on the quad's 16
+/// bytes at once: a state's rows moved four values a load and store rather than one. `cols` holds whole quads.
+pub(super) fn emit_each_quad(
+    body: &mut Vec<String>,
+    rows: u32,
+    cols: u32,
+    threads: u32,
+    tag: &str,
+    each: impl FnOnce(&mut Vec<String>),
+) {
+    assert!(cols.is_multiple_of(4), "a state's rows are whole quads");
+    let quads = cols / 4;
+    body.push("mov.u32 %r_i, %r_tid;".into());
+    body.push(format!("L_EQ_{tag}:"));
+    body.push(format!("setp.ge.u32 %p_done, %r_i, {};", rows * quads));
+    body.push(format!("@%p_done bra L_EQE_{tag};"));
+    body.push(format!("div.u32 %r_lr, %r_i, {quads};"));
+    body.push(format!("rem.u32 %r_lc, %r_i, {quads};"));
+    body.push("shl.b32 %r_lc, %r_lc, 2;".into());
+    each(body);
+    body.push(format!("add.u32 %r_i, %r_i, {threads};"));
+    body.push(format!("bra L_EQ_{tag};"));
+    body.push(format!("L_EQE_{tag}:"));
+}
+
 /// `%rd_ptr`, element `(%r_lr, %r_lc)` of the slot block at `%rd_slot` (`emit_slot_block`), its rows `value_dim`
 /// floats apart.
 pub(super) fn emit_slot_element(body: &mut Vec<String>, value_dim: u32) {
@@ -414,6 +440,19 @@ pub(super) fn emit_document_end_row(body: &mut Vec<String>, dst: &str, row: &str
     body.push("and.b64 %rd_sd1, %rd_sd1, %rd_sd0;".into());
     body.push("sub.u64 %rd_sd1, %rd_sd1, 1;".into());
     body.push(format!("popc.b64 {dst}, %rd_sd1;"));
+}
+
+/// Scan the keys of `row`'s document in `%r_j`. Its first key and exclusive end bound both sides of
+/// the backward's relative decays. Across a reset even a zero product times the ratio can be NaN.
+pub(super) fn emit_key_range(body: &mut Vec<String>, documents: bool, row: &str) -> String {
+    if documents {
+        emit_document_first_row(body, "%r_j", row);
+        emit_document_end_row(body, "%r_dend", row);
+        "%r_dend".into()
+    } else {
+        body.push("mov.u32 %r_j, 0;".into());
+        CHUNK.to_string()
+    }
 }
 
 /// A parallel launch's chunk `%r_cidx` (`emit_chunk_span`): its tokens in `%r_valid`, its last in `%r_last`, its

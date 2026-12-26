@@ -170,7 +170,8 @@ impl GraphRewriteRequest {
             | (u8::from(self.options.fuse_products) << 1)
             | (u8::from(self.options.fuse_row_hooks) << 2)
             | (u8::from(self.options.recognize_patterns) << 3)
-            | (u8::from(self.options.use_cost_gate) << 4);
+            | (u8::from(self.options.use_cost_gate) << 4)
+            | (u8::from(self.options.deterministic) << 5);
         w.write_u8(flags);
 
         // Values
@@ -210,7 +211,7 @@ impl GraphRewriteRequest {
         let mut r = WireReader::new(bytes, MAGIC_GRAPH_REQ)?;
         let target = r.read_device_target()?;
         let flags = r.read_u8()?;
-        if flags & !0x1f != 0 {
+        if flags & !0x3f != 0 {
             return Err(XlaError::Wire(format!("unknown RewriteOptions flags 0x{flags:02x}")));
         }
         let options = RewriteOptions {
@@ -219,6 +220,7 @@ impl GraphRewriteRequest {
             fuse_row_hooks: (flags & 0x04) != 0,
             recognize_patterns: (flags & 0x08) != 0,
             use_cost_gate: (flags & 0x10) != 0,
+            deterministic: (flags & 0x20) != 0,
         };
 
         let val_count = r.read_remaining_bounded_count(5, "graph values")?;
@@ -299,6 +301,8 @@ impl GraphRewriteResponse {
             encode_slots(&mut w, &rep.operands)?;
             encode_slots(&mut w, &rep.results)?;
             w.write_f64(rep.estimated_saved_seconds);
+            w.write_f64(rep.model_flops);
+            w.write_f64(rep.hardware_flops);
         }
         w.finish()
     }
@@ -319,6 +323,8 @@ impl GraphRewriteResponse {
             let operands = decode_slots(&mut r)?;
             let results = decode_slots(&mut r)?;
             let estimated_saved_seconds = r.read_f64()?;
+            let model_flops = r.read_f64()?;
+            let hardware_flops = r.read_f64()?;
             replacements.push(Replacement {
                 anchor,
                 replaced_nodes,
@@ -327,6 +333,8 @@ impl GraphRewriteResponse {
                 operands,
                 results,
                 estimated_saved_seconds,
+                model_flops,
+                hardware_flops,
             });
         }
         r.finish()?;
@@ -755,10 +763,47 @@ mod tests {
         assert_eq!(req_rt.graph.nodes.len(), 3);
         assert_eq!(req_rt.graph.outputs.len(), 2);
 
-        let resp = GraphRewriteResponse { plan: RewritePlan { replacements: Vec::new() } };
+        let resp = GraphRewriteResponse {
+            plan: RewritePlan {
+                replacements: vec![Replacement {
+                    anchor: NodeId(2),
+                    replaced_nodes: vec![NodeId(2)],
+                    composite_name: "rime.gemm".into(),
+                    attrs: Vec::new(),
+                    operands: vec![SlotShape::bound(a[0], FusionDtype::Bf16, vec![16, 32])],
+                    results: vec![SlotShape::bound(neg[0], FusionDtype::Bf16, vec![16, 32])],
+                    estimated_saved_seconds: 1.5e-5,
+                    model_flops: 65536.0,
+                    hardware_flops: 65536.0,
+                }],
+            },
+        };
         let resp_bytes = resp.encode().expect("encode RXGR");
         let resp_rt = GraphRewriteResponse::decode(&resp_bytes).expect("decode RXGR");
-        assert!(resp_rt.plan.replacements.is_empty());
+        assert_eq!(resp_rt.plan.replacements.len(), 1);
+        assert_eq!(resp_rt.plan.replacements[0].model_flops, 65536.0);
+        assert_eq!(resp_rt.plan.replacements[0].hardware_flops, 65536.0);
+
+        // Verify dot FLOP computation on a real Stage 5 GEMM graph.
+        let mut g_dot = Graph::default();
+        let (_, ga) = g_dot.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [128, 256])]);
+        let (_, gb) = g_dot.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 512])]);
+        let (dot_id, gd) = g_dot.push_node(
+            Op::Dot(DotDims {
+                lhs_batch: vec![],
+                rhs_batch: vec![],
+                lhs_contract: vec![1],
+                rhs_contract: vec![0],
+            }),
+            vec![ga[0], gb[0]],
+            vec![Shape::new(FusionDtype::Bf16, [128, 512])],
+        );
+        g_dot.outputs = vec![gd[0]];
+        assert_eq!(g_dot.replaced_dot_flops(&[dot_id]), 2.0 * 128.0 * 256.0 * 512.0);
+        let plan_dot = rewrite_graph_admitted(&g_dot, target, &RewriteOptions::default()).expect("rewrite dot");
+        assert_eq!(plan_dot.replacements.len(), 1);
+        assert_eq!(plan_dot.replacements[0].model_flops, 2.0 * 128.0 * 256.0 * 512.0);
+        assert_eq!(plan_dot.replacements[0].hardware_flops, 2.0 * 128.0 * 256.0 * 512.0);
 
         let mut bad_g = Graph::default();
         let (_, p) = bad_g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::F32, [4])]);
@@ -1200,7 +1245,11 @@ mod tests {
                     scratch_dir: None,
                 };
                 let compiled = compile_kernel(&creq).expect("admitted replacement must compile PTX");
-                assert_eq!(compiled.launches.len(), 1);
+                assert!(
+                    (1..=2).contains(&compiled.launches.len()),
+                    "unexpected launch count {} for {want_name}",
+                    compiled.launches.len()
+                );
             }
             let _ = plan_resp;
         };
@@ -1311,5 +1360,59 @@ mod tests {
         );
         smg.outputs = vec![sm_c[0], sm_red[0]];
         assert_plans_and_compiles(&smg, "rime.mhc_stream_mix");
+
+        // 2e. plain rime.gemm (b_layout="kn") with f32-master B cast absorbed into prologue_b.
+        let mut bkn = Graph::default();
+        let (_, bkn_a) = bkn.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [64, 2048])]);
+        let (_, bkn_bf32) = bkn.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [2048, 4096])]);
+        let (_, bkn_bbf16) = bkn.push_node(Op::Convert, vec![bkn_bf32[0]], vec![Shape::new(FusionDtype::Bf16, [2048, 4096])]);
+        let (_, bkn_g) = bkn.push_node(
+            Op::Composite {
+                name: "rime.gemm".into(),
+                version: 1,
+                attrs: vec![
+                    ("b_layout".into(), AttrVal::Str("kn".into())),
+                    ("output_dtype".into(), AttrVal::Str("bf16".into())),
+                ],
+            },
+            vec![bkn_a[0], bkn_bbf16[0]],
+            vec![Shape::new(FusionDtype::Bf16, [64, 4096])],
+        );
+        bkn.outputs = vec![bkn_g[0]];
+        assert_plans_and_compiles(&bkn, "rime.gemm");
+
+        // 2f. plain rime.grouped_gmm with RMSNorm prologue_a, f32-master W prologue_b, and SiLU epilogue.
+        let mut gmmg = Graph::default();
+        let (_, gx) = gmmg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [128, 256])]);
+        let (_, ginv) = gmmg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [128])]);
+        let (_, gsc) = gmmg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [256])]);
+        let (_, gwf) = gmmg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::F32, [4, 256, 256])]);
+        let (_, goff) = gmmg.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::S32, [5])]);
+        let (_, gxf) = gmmg.push_node(Op::Convert, vec![gx[0]], vec![Shape::new(FusionDtype::F32, [128, 256])]);
+        let (_, ginv_b) = gmmg.push_node(Op::Broadcast { dims: vec![0] }, vec![ginv[0]], vec![Shape::new(FusionDtype::F32, [128, 256])]);
+        let (_, gsc_f) = gmmg.push_node(Op::Convert, vec![gsc[0]], vec![Shape::new(FusionDtype::F32, [256])]);
+        let (_, gsc_b) = gmmg.push_node(Op::Broadcast { dims: vec![1] }, vec![gsc_f[0]], vec![Shape::new(FusionDtype::F32, [128, 256])]);
+        let (_, gp1) = gmmg.push_node(Op::Binary(BinaryOp::Mul), vec![gxf[0], ginv_b[0]], vec![Shape::new(FusionDtype::F32, [128, 256])]);
+        let (_, gp2) = gmmg.push_node(Op::Binary(BinaryOp::Mul), vec![gp1[0], gsc_b[0]], vec![Shape::new(FusionDtype::F32, [128, 256])]);
+        let (_, ga) = gmmg.push_node(Op::Convert, vec![gp2[0]], vec![Shape::new(FusionDtype::Bf16, [128, 256])]);
+        let (_, gwb) = gmmg.push_node(Op::Convert, vec![gwf[0]], vec![Shape::new(FusionDtype::Bf16, [4, 256, 256])]);
+        let (_, gcall) = gmmg.push_node(
+            Op::Composite {
+                name: "rime.grouped_gmm".into(),
+                version: 1,
+                attrs: vec![
+                    ("b_layout".into(), AttrVal::Str("nk".into())),
+                    ("output_dtype".into(), AttrVal::Str("bf16".into())),
+                ],
+            },
+            vec![ga[0], gwb[0], goff[0]],
+            vec![Shape::new(FusionDtype::Bf16, [128, 256])],
+        );
+        let (_, gyf) = gmmg.push_node(Op::Convert, vec![gcall[0]], vec![Shape::new(FusionDtype::F32, [128, 256])]);
+        let (_, gsig) = gmmg.push_node(Op::Unary(UnaryOp::Sigmoid), vec![gyf[0]], vec![Shape::new(FusionDtype::F32, [128, 256])]);
+        let (_, gsilu) = gmmg.push_node(Op::Binary(BinaryOp::Mul), vec![gyf[0], gsig[0]], vec![Shape::new(FusionDtype::F32, [128, 256])]);
+        let (_, gout) = gmmg.push_node(Op::Convert, vec![gsilu[0]], vec![Shape::new(FusionDtype::Bf16, [128, 256])]);
+        gmmg.outputs = vec![gout[0]];
+        assert_plans_and_compiles(&gmmg, "rime.grouped_gmm");
     }
 }

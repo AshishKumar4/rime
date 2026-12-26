@@ -20,7 +20,8 @@ pub fn plan(bytes: &[u8]) -> Result<String, Error> {
 /// What a program holds of memory and when.
 #[derive(Debug)]
 pub(crate) struct Plan {
-    /// The bytes of the workspace that its plan packs its temporaries into.
+    /// The bytes of the workspace that its plan packs its temporaries into, with the buffers of its exchanges apart on
+    /// a device ([`Compiled::workspace`](crate::compile::Compiled)).
     pub(crate) temporary_bytes: u64,
     pub(crate) steps: Vec<Said>,
     pub(crate) tensors: Vec<Held>,
@@ -76,7 +77,7 @@ pub(crate) fn of(compiled: &Compiled) -> Plan {
             Held { bytes, shape, dtype, kind, number, used, origin }
         })
         .collect();
-    Plan { temporary_bytes: compiled.plan.bytes, steps, tensors, loops }
+    Plan { temporary_bytes: compiled.workspace, steps, tensors, loops }
 }
 
 /// Adds `steps` to `said` in the order they run, a loop's turn between its start and its end: each loop to `loops`, and

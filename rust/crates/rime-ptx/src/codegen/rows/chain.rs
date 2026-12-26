@@ -67,6 +67,30 @@ pub enum RowChainOp {
 }
 
 impl RowChainOp {
+    /// Canonical attribute name for this operation (`parse_row_chain_ops` grammar).
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::AddSide(_) => "add_side",
+            Self::SubSide(_) => "sub_side",
+            Self::MulSide(_) => "mul_side",
+            Self::ScaleConst(_) => "scale_const",
+            Self::BiasConst(_) => "bias_const",
+            Self::Silu => "silu",
+            Self::Sigmoid => "sigmoid",
+            Self::Gelu => "gelu",
+            Self::Tanh => "tanh",
+            Self::ReluSq => "relu_sq",
+            Self::Neg => "neg",
+            Self::Abs => "abs",
+            Self::Exp2 => "exp2",
+            Self::Clamp { .. } => "clamp",
+            Self::CastRoundIo => "cast_round_io",
+            Self::PreSubRed => "pre_sub_red",
+            Self::PreDivRed => "pre_div_red",
+            Self::TeeAuxOut(_) => "tee_aux_out",
+        }
+    }
+
     fn tag(self) -> String {
         match self {
             Self::AddSide(i) => format!("as{i}"),
@@ -89,6 +113,106 @@ impl RowChainOp {
             Self::TeeAuxOut(i) => format!("tee{i}"),
         }
     }
+}
+
+fn parse_finite_f32(s: &str, label: &str) -> Result<f32, String> {
+    let val: f32 = s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid {label} float {s:?}"))?;
+    if !val.is_finite() {
+        return Err(format!("{label} must be finite f32, got {s:?}"));
+    }
+    Ok(val)
+}
+
+fn parse_non_nan_f32(s: &str, label: &str) -> Result<f32, String> {
+    let val: f32 = s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid {label} float {s:?}"))?;
+    if val.is_nan() {
+        return Err(format!("{label} must be non-NaN f32, got {s:?}"));
+    }
+    Ok(val)
+}
+
+/// Parses the canonical semicolon-separated `rime.row_chain` `pre_ops`/`post_ops` attribute string
+/// into typed [`RowChainOp`]s (single parser shared by `rime-xla` and `rime-py`).
+pub fn parse_row_chain_ops(raw: &str) -> Result<Vec<RowChainOp>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ops = Vec::new();
+    for token in trimmed.split(';') {
+        let item = token.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let op = if let Some((name, arg)) = item.split_once(':') {
+            let arg = arg.trim();
+            match name.trim() {
+                "add_side" => RowChainOp::AddSide(
+                    arg.parse::<u8>()
+                        .map_err(|_| format!("invalid add_side index {arg:?}"))?,
+                ),
+                "sub_side" => RowChainOp::SubSide(
+                    arg.parse::<u8>()
+                        .map_err(|_| format!("invalid sub_side index {arg:?}"))?,
+                ),
+                "mul_side" => RowChainOp::MulSide(
+                    arg.parse::<u8>()
+                        .map_err(|_| format!("invalid mul_side index {arg:?}"))?,
+                ),
+                "tee_aux_out" => RowChainOp::TeeAuxOut(
+                    arg.parse::<u8>()
+                        .map_err(|_| format!("invalid tee_aux_out index {arg:?}"))?,
+                ),
+                "scale_const" => {
+                    RowChainOp::ScaleConst(parse_finite_f32(arg, "scale_const")?.to_bits())
+                }
+                "bias_const" => {
+                    RowChainOp::BiasConst(parse_finite_f32(arg, "bias_const")?.to_bits())
+                }
+                "clamp" => {
+                    let Some((lo_s, hi_s)) = arg.split_once(',') else {
+                        return Err(format!("clamp requires 'clamp:lo,hi', got {item:?}"));
+                    };
+                    let lo = parse_non_nan_f32(lo_s, "clamp lo")?;
+                    let hi = parse_non_nan_f32(hi_s, "clamp hi")?;
+                    if lo > hi {
+                        return Err(format!("clamp requires lo <= hi, got {lo} > {hi}"));
+                    }
+                    RowChainOp::Clamp {
+                        lo_bits: lo.to_bits(),
+                        hi_bits: hi.to_bits(),
+                    }
+                }
+                other => return Err(format!("unknown RowChainOp {other:?}")),
+            }
+        } else {
+            match item {
+                "silu" => RowChainOp::Silu,
+                "sigmoid" => RowChainOp::Sigmoid,
+                "gelu" => RowChainOp::Gelu,
+                "tanh" => RowChainOp::Tanh,
+                "relu_sq" => RowChainOp::ReluSq,
+                "neg" => RowChainOp::Neg,
+                "abs" => RowChainOp::Abs,
+                "exp2" => RowChainOp::Exp2,
+                "cast_round_io" => RowChainOp::CastRoundIo,
+                "pre_sub_red" => RowChainOp::PreSubRed,
+                "pre_div_red" => RowChainOp::PreDivRed,
+                other => return Err(format!("unknown RowChainOp {other:?}")),
+            }
+        };
+        ops.push(op);
+    }
+    if u16::try_from(ops.len()).is_err() {
+        return Err(format!("row_chain op count {} exceeds u16::MAX", ops.len()));
+    }
+    Ok(ops)
 }
 
 /// Validates elementwise `RowChainOp` prologue/epilogue list invariants against `spec`.

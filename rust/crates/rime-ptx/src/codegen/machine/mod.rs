@@ -34,7 +34,6 @@ mod values;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
-use std::sync::Arc;
 
 pub(crate) use affine::{
     AffineScope, AxisSizeBound, ScratchSizeBound, ScratchTarget, only_reduces_into, verify_affine_scratch_coverage,
@@ -522,6 +521,19 @@ impl<'a> Program<'a> {
                 uses.push(pred);
                 Guard { pred, negated: g.negated }
             });
+            if guard.is_some()
+                && matches!(
+                    inst,
+                    PtxInst::TmaLoad { .. }
+                        | PtxInst::TmaReduceAdd { .. }
+                        | PtxInst::BulkCommit
+                        | PtxInst::BulkWait { .. }
+                )
+            {
+                return Err(format!(
+                    "`{stmt}` carries a per-instruction predicate; wrap TMA copies in a single-lane block"
+                ));
+            }
             let target = match &inst {
                 PtxInst::Bra { target } => *labels
                     .get(target.as_str())
@@ -1096,29 +1108,48 @@ impl<'a> Program<'a> {
 // ------------------------------------------------------------------------------------------------
 
 /// The integers of a buffer, each made from its place when read: a launch of a long buffer takes no memory for them.
-#[derive(Clone)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Words {
-    count: u64,
-    at: Arc<dyn Fn(u64) -> u32 + Send + Sync>,
+    pub(crate) count: u64,
+    pub(crate) pattern: Pattern,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Pattern {
+    Constant(u32),
+    Index,
+    Reversed,
+    Alternating,
+    /// Group offsets spanning `0..=end`.
+    Split { end: u64 },
 }
 
 impl Words {
-    pub(crate) fn new(count: u64, at: impl Fn(u64) -> u32 + Send + Sync + 'static) -> Self {
-        Self { count, at: Arc::new(at) }
+    fn get(self, i: u64) -> Option<u32> {
+        (i < self.count).then(|| match self.pattern {
+            Pattern::Constant(value) => value,
+            Pattern::Index => i as u32,
+            Pattern::Reversed => (self.count - 1 - i) as u32,
+            Pattern::Alternating => (i & 1) as u32,
+            Pattern::Split { end } => (u128::from(i) * u128::from(end) / u128::from((self.count - 1).max(1))) as u32,
+        })
     }
 
-    fn get(&self, element: u64) -> Option<u32> {
-        (element < self.count).then(|| (self.at)(element))
-    }
-
-    pub(crate) fn all(&self) -> impl Iterator<Item = u32> + '_ {
-        (0..self.count).map(|element| (self.at)(element))
-    }
-}
-
-impl std::fmt::Debug for Words {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Words({})", self.count)
+    /// A PTX register need not have the stride of the operand. Consecutive 32-bit words can be
+    /// read as a pair and the high half of an eight-byte integer is zero.
+    fn load(self, stride: u32, offset: u64, bytes: u32) -> Option<u64> {
+        let mut value = 0;
+        let mut read = 0;
+        while read < bytes {
+            let at = offset + u64::from(read);
+            let word = self.get(at / u64::from(stride))?;
+            let first = (at % u64::from(stride)) as u32;
+            let take = (stride - first).min(bytes - read);
+            let part = u64::from(word) >> (first * 8);
+            value |= crate::codegen::semantics::low(take * 8, part) << (read * 8);
+            read += take;
+        }
+        Some(value)
     }
 }
 
@@ -1252,11 +1283,11 @@ impl Launch {
     }
 
     /// The `i`th integer of those `bytes` wide from `at`; `None` where the buffer holds tensor data.
-    fn word(&self, at: u64, i: usize, bytes: u32) -> Option<u32> {
+    fn word(&self, at: u64, i: usize, bytes: u32) -> Option<u64> {
         let (buffer, offset) = self.place(at, 0)?;
         let buffer = &self.buffers[buffer];
-        let element = (offset - buffer.first as usize + i * bytes as usize) / buffer.word_bytes as usize;
-        buffer.words.as_ref()?.get(element as u64)
+        let offset = offset as u64 - buffer.first + i as u64 * u64::from(bytes);
+        buffer.words?.load(buffer.word_bytes, offset, bytes)
     }
 }
 
@@ -4908,6 +4939,7 @@ impl<'a> Machine<'a> {
             | PtxInst::Bra { .. }
             | PtxInst::Shfl { .. }
             | PtxInst::VoteBallot { .. }
+            | PtxInst::ElectSync { .. }
             | PtxInst::BarWarpSync { .. }
             | PtxInst::LdMatrix { .. }
             | PtxInst::MmaSync { .. }
@@ -4968,6 +5000,15 @@ impl<'a> Machine<'a> {
                 let out = packed((0..LANES).map(|lane| regs.get(*pred, lane)), 1);
                 regs.fill(*dst, ALL_LANES, out);
                 regs.note_uniform(*dst);
+            }
+            PtxInst::ElectSync { dst, pred, mask } => {
+                self.full_mask(c, w, mask)?;
+                let regs = &mut self.ctas[c].warps[w].regs;
+                if let Some(d) = dst {
+                    regs.fill(*d, ALL_LANES, Val::known(0));
+                    regs.note_uniform(*d);
+                }
+                regs.put(*pred, ALL_LANES, Out::Bits(1));
             }
             PtxInst::BarWarpSync { mask } => {
                 self.full_mask(c, w, mask)?;
@@ -5263,12 +5304,16 @@ impl<'a> Machine<'a> {
     }
 
     fn full_mask(&self, c: usize, w: usize, mask: &Operand<u32>) -> Step<()> {
-        let mask = self.known_operand((c, w, 0), mask, "a member mask")?;
-        if mask as u32 == ALL_LANES {
-            Ok(())
-        } else {
-            Err(format!("member mask {mask:#x} leaves out lanes that execute it"))
+        for lane in 0..LANES {
+            let value = self.known_operand((c, w, lane), mask, "a member mask")?;
+            if value as u32 != ALL_LANES {
+                return Err(format!("member mask {value:#x} leaves out lanes that execute it"));
+            }
+            if matches!(mask, Operand::Imm(_)) {
+                break;
+            }
         }
+        Ok(())
     }
 
     /// An address every lane of the warp must agree on.
@@ -5609,7 +5654,7 @@ impl<'a> Machine<'a> {
         for (i, &reg) in dst.iter().enumerate() {
             for lane in lanes(mask) {
                 let word = at[lane].and_then(|at| self.launch.word(at, i, bytes));
-                regs.compute(lane, word.map_or(loaded(pc, bytes), |word| Val::known(word.into())));
+                regs.compute(lane, word.map_or(loaded(pc, bytes), Val::known));
             }
             regs.put(reg, mask, Out::Row);
         }
@@ -6379,6 +6424,18 @@ fn matrix_spans(of: Matrix, (rows, k): (u32, u32), bits: u32, by_row: bool) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steering_loads_at_wide_offsets_observe_the_operand_stride() {
+        let count = (1u64 << 32) + 3;
+        let indices = Words { count, pattern: Pattern::Index };
+        let last_pair = (count - 2) * 4;
+        assert_eq!(indices.load(4, last_pair, 8), Some(2 << 32 | 1));
+        assert_eq!(indices.load(4, last_pair + 4, 8), None);
+        let groups = Words { count, pattern: Pattern::Split { end: count * 3 } };
+        assert_eq!(groups.load(8, (count - 1) * 8, 8), Some(9));
+        assert_eq!(groups.load(8, (count - 1) * 8 + 4, 4), Some(0));
+    }
 
     /// Every byte that a tensor core reads of an operand is one the audit asks about, and no more than 8 rows' worth of an
     /// atom besides.

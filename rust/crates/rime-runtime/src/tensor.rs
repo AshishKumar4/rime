@@ -1,9 +1,7 @@
 use std::sync::Arc;
 
 use cuda_core::bytemuck::{AnyBitPattern, NoUninit, cast_slice};
-use cuda_core::{
-    Context, DeviceAllocation, DeviceBuffer, DeviceCopy, IntoResult, RawDeviceBuffer, memcpy_htod_async, memset_d8_async, sys,
-};
+use cuda_core::{DeviceBuffer, DeviceCopy, IntoResult, RawDeviceBuffer, memcpy_htod_async, memset_d8_async, sys};
 use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 
 use crate::{RuntimeError, Stream};
@@ -45,32 +43,12 @@ impl Tensor {
         contract: BufferContract,
         storage: RawDeviceBuffer,
     ) -> Result<Self, RuntimeError> {
-        let address = storage.cu_deviceptr();
-        if !address.is_multiple_of(contract.dtype.element_bytes()) {
-            return Err(RuntimeError::Misaligned {
-                dtype: contract.dtype,
-                address,
-            });
-        }
+        aligned(storage.cu_deviceptr(), contract.dtype)?;
         Ok(Self { contract, storage })
     }
 
     pub fn contract(&self) -> BufferContract {
         self.contract
-    }
-
-    /// A row-major `dtype` array of `dims` in its memory from byte `from`, which it shares: a view of it, which holds its
-    /// memory as long as it is there. It is read where this tensor is; whatever orders this one's use orders its.
-    pub fn within(&self, from: u64, dtype: BufferDType, dims: &[u64]) -> Result<Self, RuntimeError> {
-        let (contract, bytes) = contract(dtype, dims)?;
-        let end = usize::try_from(from).ok().and_then(|from| from.checked_add(bytes));
-        let got = self.storage.len_bytes();
-        let Some(from) = end.filter(|end| *end <= got).map(|end| end - bytes) else {
-            let (dims, expected) = (dims.to_vec(), end.unwrap_or(usize::MAX));
-            return Err(RuntimeError::Bytes { dtype, dims, expected, got });
-        };
-        let part = Part { of: self.storage.clone(), from, bytes };
-        Self::new(contract, RawDeviceBuffer::foreign(Arc::new(part), bytes))
     }
 
     pub fn storage(&self) -> &RawDeviceBuffer {
@@ -87,7 +65,7 @@ impl Tensor {
         let address = self.storage.cu_deviceptr();
         stream.submit(
             self.storage.context(),
-            &[(self.storage.clone(), true)],
+            [(&self.storage, true)],
             source.clone(),
             |raw| {
                 // SAFETY: the storage is as long as `source`, and the submission holds both.
@@ -101,8 +79,14 @@ impl Tensor {
         let bytes = self.storage.len_bytes();
         check_bytes(into.contract, into.storage.len_bytes(), bytes)?;
         let (from, to) = (self.storage.cu_deviceptr(), into.storage.cu_deviceptr());
-        let buffers = [(self.storage.clone(), false), (into.storage.clone(), true)];
-        stream.submit(self.storage.context(), &buffers, (), |raw| {
+        if from != to {
+            crate::graph::apart((from, bytes as u64), (to, bytes as u64))?;
+        }
+        let buffers = [(&self.storage, false), (&into.storage, true)];
+        stream.submit(self.storage.context(), buffers, (), |raw| {
+            if from == to {
+                return Ok(());
+            }
             // SAFETY: both hold `bytes` bytes, and the submission holds them until the copy is done.
             unsafe { sys::cuMemcpyDtoDAsync_v2(to, from, bytes, raw.cu_stream()) }.result()
         })
@@ -112,7 +96,7 @@ impl Tensor {
         let (address, bytes) = (self.storage.cu_deviceptr(), self.storage.len_bytes());
         stream.submit(
             self.storage.context(),
-            &[(self.storage.clone(), true)],
+            [(&self.storage, true)],
             (),
             |raw| {
                 // SAFETY: the storage is `bytes` long, and the submission holds it.
@@ -136,23 +120,12 @@ impl Tensor {
     }
 }
 
-/// Bytes of another's memory, from byte `from`.
-struct Part {
-    of: RawDeviceBuffer,
-    from: usize,
-    bytes: usize,
-}
-
-// SAFETY: its bytes are `of`'s from byte `from`, which `of` holds for as long as it is there.
-unsafe impl DeviceAllocation for Part {
-    fn device_ptr(&self) -> sys::CUdeviceptr {
-        self.of.cu_deviceptr() + self.from as u64
-    }
-    fn len_bytes(&self) -> usize {
-        self.bytes
-    }
-    fn context(&self) -> Arc<Context> {
-        self.of.context().clone()
+/// Check the type a consumer reads, which can be wider than the allocation's element.
+pub(crate) fn aligned(address: u64, dtype: BufferDType) -> Result<(), RuntimeError> {
+    if address.is_multiple_of(dtype.element_bytes()) {
+        Ok(())
+    } else {
+        Err(RuntimeError::Misaligned { dtype, address })
     }
 }
 

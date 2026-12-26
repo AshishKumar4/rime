@@ -13,6 +13,9 @@ pub struct Options {
     /// each partition has all.
     pub inputs: Which,
     pub outputs: Which,
+    /// Whether runs are to agree to the bit, each sum taken in one order: what XLA's `xla_gpu_deterministic_ops` and
+    /// `xla_gpu_exclude_nondeterministic_ops` ask (`DebugOptions` fields 148 and 297, xla/xla.proto).
+    pub deterministic: bool,
 }
 
 /// Some of a list: all or none of it where one thing is said, and else as is said of each.
@@ -30,7 +33,14 @@ impl Which {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { replicas: 1, partitions: 1, devices: Vec::new(), inputs: Which::default(), outputs: Which::default() }
+        Self {
+            replicas: 1,
+            partitions: 1,
+            devices: Vec::new(),
+            inputs: Which::default(),
+            outputs: Which::default(),
+            deterministic: false,
+        }
     }
 }
 
@@ -143,12 +153,23 @@ impl Options {
                 (2, Field::Bytes(layout)) if !layout.is_empty() => {
                     return Err(Error::unimplemented("layouts chosen by the caller"));
                 }
+                (3, Field::Bytes(debug)) => self.read_debug(debug)?,
                 (4, Field::Number(replicas)) => self.replicas = count(replicas)?,
                 (5, Field::Number(partitions)) => self.partitions = count(partitions)?,
                 (9, Field::Bytes(assignment)) => self.read_assignment(assignment)?,
                 (12, field) => truths(&field, &mut self.outputs)?,
                 (18, field) => truths(&field, &mut self.inputs)?,
                 _ => {}
+            }
+            Ok(())
+        })
+    }
+
+    /// A `DebugOptions`: of XLA's own options, those that ask runs to agree to the bit.
+    fn read_debug(&mut self, message: &[u8]) -> Result<(), Error> {
+        fields(message, |number, field| {
+            if let (148 | 297, Field::Number(asked)) = (number, field) {
+                self.deterministic |= asked != 0;
             }
             Ok(())
         })
@@ -209,5 +230,19 @@ mod tests {
         assert_eq!([0, 1, 2].map(|nth| options.inputs.has(nth)), [true, true, true]);
         assert!(Options::read(&[0x10, 1]).is_err());
         assert!(Options::read(&[0x1a, 2, 0x20, 0]).is_err());
+    }
+
+    #[test]
+    fn deterministic_ops_are_read_from_xla_debug_options() {
+        // `xla_gpu_deterministic_ops` (148) and `xla_gpu_exclude_nondeterministic_ops` (297), in the build options'
+        // `debug_options` (3), among others of XLA's that say nothing of it.
+        let deterministic = |debug: &[u8]| {
+            let build = [&[0x1a, debug.len() as u8][..], debug].concat();
+            Options::read(&[&[0x1a, build.len() as u8][..], &build].concat()).expect("options").deterministic
+        };
+        assert!(deterministic(&[0x08, 1, 0xa0, 0x09, 1]));
+        assert!(deterministic(&[0xc8, 0x12, 1, 0x08, 0]));
+        assert!(!deterministic(&[0xa0, 0x09, 0, 0x08, 1]));
+        assert!(!deterministic(&[]));
     }
 }

@@ -20,7 +20,7 @@ use crate::Error;
 use crate::ahead;
 use crate::composed::for_kernels;
 use crate::eval::literal;
-use crate::exchange::Exchange;
+use crate::exchange::{Exchange, Kind};
 use crate::fingerprint::fingerprint;
 pub use crate::frames::Constant;
 use crate::frames::{Doing, Frame, Turns, Work, frames};
@@ -54,6 +54,9 @@ pub struct Compiled {
     /// What each step reads and writes, and where: `tensors` are numbered as in [`Step`].
     pub graph: rime_graph::Program,
     pub plan: Plan,
+    /// The bytes of its workspace: the plan's, or on a device, that of the plan of all but the buffers of its exchanges
+    /// and that of theirs, which are in memory of their own there (see [`workspace`]).
+    pub workspace: u64,
     pub tensors: Vec<Tensor>,
     /// The tensor of each argument and of each result.
     pub inputs: Vec<usize>,
@@ -206,7 +209,7 @@ fn each_way(
         }
         tries.push(local);
         for local in tries {
-            if let Some(taken) = take(finish(local, target, fingerprint.clone())?) {
+            if let Some(taken) = take(finish(local, (target, options.deterministic), fingerprint.clone())?) {
                 return Ok(Some(taken));
             }
         }
@@ -218,29 +221,34 @@ fn each_way(
     Ok(None)
 }
 
-/// The arguments of `program` that no result takes over, in the device's memory: nothing writes them, so what reads
-/// them may read them where they are.
+/// The arguments of `program` in the device's memory: what is side by side in one, or in a version of it that a run
+/// makes in place, may be read where it is, a view of it (`Fuser::may_view`).
 fn viewable(program: &Program) -> HashSet<Value> {
-    let read = |param: &Param| param.alias.is_none() && !param.donor && param.space == Space::Device;
     let args = program.bodies[program.main().body].args.iter();
-    args.zip(&program.main().params).filter(|(_, param)| read(param)).map(|(arg, _)| *arg).collect()
+    let on_device = |(_, param): &(&Value, &Param)| param.space == Space::Device;
+    args.zip(&program.main().params).filter(on_device).map(|(arg, _)| *arg).collect()
 }
 
-/// [`compile`] once the program is what each device does.
-pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> Result<Compiled, Error> {
+/// [`compile`] once the program is what each device does, its kernels each summing in one order where runs are to agree
+/// to the bit (`deterministic`).
+pub(crate) fn finish(
+    mut local: Local,
+    (target, deterministic): (&Target, bool),
+    fingerprint: String,
+) -> Result<Compiled, Error> {
     // What Rime's recognition finds of its kernels becomes their composites, before products are put in their order:
     // of each layer of a scan, written out turn by turn, as of a program that has its layers apart.
     let viewable = viewable(&local.program);
     if let Some(device) = &target.device {
         crate::apart::write_out(&mut local, &viewable)?;
-        crate::fusion::recognize(&mut local.program, device)?;
-        for_kernels(&mut local.program, device)?;
+        crate::fusion::recognize(&mut local.program, device, deterministic)?;
+        for_kernels(&mut local.program, device, deterministic)?;
         crate::simplify::simplify(&mut local.program)?;
     }
     let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let hosted = crate::spaces::hosted(&local.program)?;
     let stacked = stacked(&local.program);
-    let mut main = frames(&mut local, target, &mut without, &mut declined, &mut refused)?;
+    let mut main = frames(&mut local, (target, deterministic), &mut without, &mut declined, &mut refused)?;
     // Of what nothing here computes, only what runs is refused: a composite a kernel takes never runs its definition.
     let unknown = crate::frames::unknown(&local.program, &main);
     if !unknown.is_empty() {
@@ -261,7 +269,9 @@ pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> 
         let hosted = &hosted;
         let threads = resident_threads(device)?;
         let viewable = &viewable;
-        let mut fuser = Fuser { program: &mut local.program, threads, same, within, viewable, refused, hosted };
+        let updated = HashMap::new();
+        let program = &mut local.program;
+        let mut fuser = Fuser { program, threads, same, within, viewable, updated, refused, hosted };
         main = fuser.frame(main);
         if !fuser.refused.is_empty() {
             let refused: Vec<String> = without.into_iter().chain(fuser.refused).collect();
@@ -414,15 +424,20 @@ impl Placer<'_> {
         self.of.get(&value) == Some(&tensor)
     }
 
-    /// Whether nothing in `frame` needs `value` after its work number `nth`.
+    /// Whether nothing in `frame` needs `value` after its work number `nth`, itself or a view of it.
     fn is_over(&self, frame: &Frame, value: Value, nth: usize) -> bool {
-        let kept = frame.results.iter().any(|result| self.is(*result) == value);
+        let kept = frame.results.iter().any(|result| self.bytes_of(*result) == value);
         !kept && frame.work[nth + 1..].iter().all(|work| self.reads(work, value).is_empty())
     }
 
-    /// The places at which `work` reads `value`.
+    /// The value whose bytes `value` has: what it is a view of, or what it is by another name.
+    fn bytes_of(&self, value: Value) -> Value {
+        self.within.get(&self.is(value)).map_or(self.is(value), |(of, _)| self.is(*of))
+    }
+
+    /// The places at which `work` reads `value`, itself or a view of it.
     fn reads(&self, work: &Work, value: Value) -> Vec<usize> {
-        (0..work.reads.len()).filter(|nth| self.is(work.reads[*nth]) == value).collect()
+        (0..work.reads.len()).filter(|nth| self.bytes_of(work.reads[*nth]) == value).collect()
     }
 
     /// Whether `work` can compute `value` where `old` is: it does not read that, or only what it is about to replace.
@@ -500,7 +515,7 @@ impl Placer<'_> {
             if from == goal.tensor || goal.old == Some(*value) {
                 continue;
             }
-            if goals.iter().any(|other| other.old == Some(*value)) {
+            if goals.iter().any(|other| other.old == Some(self.bytes_of(*value))) {
                 let between = self.fresh(*value);
                 steps.push(Step { action: Action::Copy, reads: vec![from], writes: vec![between] });
                 late.push(Step { action: Action::Copy, reads: vec![between], writes: vec![goal.tensor] });
@@ -640,16 +655,18 @@ impl Placer<'_> {
             Action::Loop { own, .. } => (&own[..], false),
             _ => (&[][..], true),
         };
-        let only_read = step.reads.iter().filter(|tensor| !step.writes.contains(tensor));
+        // A view's bytes are those of the tensor it is of: what reads it reads that.
+        let of = |tensor: &usize| self.tensors[*tensor].within.map_or(*tensor, |(of, _)| of);
+        let reads: Vec<usize> = step.reads.iter().map(of).collect();
         let mut found: Vec<Access> = Vec::new();
-        for tensor in only_read {
+        for tensor in reads.iter().filter(|tensor| !step.writes.contains(tensor)) {
             if !found.iter().any(|access| access.tensor == *tensor) {
                 found.push(Access { tensor: *tensor, kind: AccessKind::Read });
             }
         }
         found.extend(step.writes.iter().map(|tensor| Access {
             tensor: *tensor,
-            kind: AccessKind::Write { reads: !whole || step.reads.contains(tensor), all: whole },
+            kind: AccessKind::Write { reads: !whole || reads.contains(tensor), all: whole },
         }));
         found.extend(own.iter().map(|tensor| Access {
             tensor: *tensor,
@@ -659,15 +676,17 @@ impl Placer<'_> {
         found
     }
 
-    /// What `steps` do with each tensor, and the plan of that.
-    fn plan(&self, steps: &[Step]) -> Result<(rime_graph::Program, Plan), Error> {
+    /// What `steps` do with each tensor, the plan of that, and the bytes of the workspace (see [`workspace`]).
+    fn plan(&self, steps: &[Step]) -> Result<(rime_graph::Program, Plan, u64), Error> {
         let ops = steps.iter().map(|step| self.accesses(step)).collect();
         let graph = rime_graph::Program { tensors: self.memory.clone(), ops };
-        let plan = rime_graph::plan(&graph).map_err(|why| match why {
-            rime_graph::PlanError::TooLarge => Error::exhausted(why.to_string()),
-            _ => Error::internal(format!("the program has no plan: {why}")),
-        })?;
-        Ok((graph, plan))
+        let plan = planned(&graph)?;
+        let mut exchanged = vec![false; graph.tensors.len()];
+        if self.device.is_some() {
+            exchanged_by(steps, &self.tensors, &mut exchanged);
+        }
+        let workspace = workspace(&graph, &plan, &exchanged)?;
+        Ok((graph, plan, workspace))
     }
 
     /// `steps` with what they make long before it is needed held no longer than it takes, and made again for later uses where
@@ -677,13 +696,13 @@ impl Placer<'_> {
         &mut self,
         mut steps: Vec<Step>,
         most: Option<u64>,
-    ) -> Result<(Vec<Step>, rime_graph::Program, Plan), Error> {
+    ) -> Result<(Vec<Step>, rime_graph::Program, Plan, u64), Error> {
         let speeds = Speeds::of(self.device, &self.program.links);
         let first = steps.clone();
         ahead::share(&mut steps, None, &self.tensors, &self.memory, &speeds);
-        let (graph, plan) = self.plan(&steps)?;
-        let Some(most) = most.filter(|most| footprint(&self.tensors, &self.memory, &plan) > *most) else {
-            return Ok((steps, graph, plan));
+        let (graph, plan, workspace) = self.plan(&steps)?;
+        let Some(most) = most.filter(|most| footprint(&self.tensors, &self.memory, workspace) > *most) else {
+            return Ok((steps, graph, plan, workspace));
         };
         // Made again, what would be held the longest first, as little as fits: the least that does is the most of `cuts`
         // whose plan fits, where it takes the more memory the less is made again.
@@ -698,10 +717,10 @@ impl Placer<'_> {
                 return Ok(None);
             }
             ahead::share(&mut again, None, &placer.tensors, &placer.memory, &speeds);
-            let (graph, plan) = placer.plan(&again)?;
-            let bytes = footprint(&placer.tensors, &placer.memory, &plan);
+            let (graph, plan, workspace) = placer.plan(&again)?;
+            let bytes = footprint(&placer.tensors, &placer.memory, workspace);
             let tensors = (placer.tensors[known..].to_vec(), placer.memory[known..].to_vec());
-            Ok(Some(Remade { steps: again, graph, plan, bytes, tensors }))
+            Ok(Some(Remade { steps: again, graph, plan, workspace, bytes, tensors }))
         };
         let mut found = remade(self, cuts[0])?;
         // Where all that can be made again does not fit, the program takes the least memory so, if less.
@@ -718,41 +737,87 @@ impl Placer<'_> {
         }
         self.tensors.truncate(known);
         self.memory.truncate(known);
-        match found.filter(|remade| remade.bytes < footprint(&self.tensors, &self.memory, &plan)) {
-            Some(Remade { steps, graph, plan, tensors: (tensors, memory), .. }) => {
+        match found.filter(|remade| remade.bytes < footprint(&self.tensors, &self.memory, workspace)) {
+            Some(Remade { steps, graph, plan, workspace, tensors: (tensors, memory), .. }) => {
                 self.tensors.extend(tensors);
                 self.memory.extend(memory);
-                Ok((steps, graph, plan))
+                Ok((steps, graph, plan, workspace))
             }
-            None => Ok((steps, graph, plan)),
+            None => Ok((steps, graph, plan, workspace)),
         }
     }
 }
 
-/// Steps that make again some of what they make ahead, with their plan, the bytes of the device's memory they have so, and
-/// the tensors and their memory that making again adds.
+/// Steps that make again some of what they make ahead, with their plan, its workspace's bytes, the bytes of the
+/// device's memory they have so, and the tensors and their memory that making again adds.
 struct Remade {
     steps: Vec<Step>,
     graph: rime_graph::Program,
     plan: Plan,
+    workspace: u64,
     bytes: u64,
     tensors: (Vec<Tensor>, Vec<Memory>),
 }
 
-/// The bytes that a program of `tensors` in `memory` has of a device's memory by `plan`: those of its tensors apart from
-/// the plan that are in the device's memory, and the plan's.
-fn footprint(tensors: &[Tensor], memory: &[Memory], plan: &Plan) -> u64 {
+/// The bytes that a program of `tensors` in `memory` has of a device's memory with `workspace` bytes of workspace:
+/// those of its tensors apart from the plan that are in the device's memory, and the workspace's.
+fn footprint(tensors: &[Tensor], memory: &[Memory], workspace: u64) -> u64 {
     // A view of another has no bytes of its own.
     let outside = tensors.iter().zip(memory).filter(|(tensor, memory)| {
         matches!(memory, Memory::Elsewhere) && tensor.space == Space::Device && tensor.within.is_none()
     });
-    outside.map(|(tensor, _)| tensor.shape.bytes() as u64).sum::<u64>().saturating_add(plan.bytes)
+    outside.map(|(tensor, _)| tensor.shape.bytes() as u64).sum::<u64>().saturating_add(workspace)
+}
+
+/// The plan of `graph`, or why there is none.
+fn planned(graph: &rime_graph::Program) -> Result<Plan, Error> {
+    rime_graph::plan(graph).map_err(|why| match why {
+        rime_graph::PlanError::TooLarge => Error::exhausted(why.to_string()),
+        _ => Error::internal(format!("the program has no plan: {why}")),
+    })
+}
+
+/// Marks in `exchanged` the tensors that `steps` and the steps of their loops exchange with other devices, but by a
+/// ragged all-to-all, and those they are views of: a device's runtime has their memory apart from the rest of the
+/// workspace (`rime_runtime`'s collective buffers), as the ragged one's is not, which the other devices write into
+/// there.
+fn exchanged_by(steps: &[Step], tensors: &[Tensor], exchanged: &mut [bool]) {
+    for step in steps {
+        match &step.action {
+            Action::Exchange(what, _) if what.kind != Kind::RaggedAllToAll => {
+                for tensor in step.reads.iter().chain(&step.writes) {
+                    exchanged[tensors[*tensor].within.map_or(*tensor, |(of, _)| of)] = true;
+                }
+            }
+            Action::Loop { steps, .. } => exchanged_by(steps, tensors, exchanged),
+            _ => {}
+        }
+    }
+}
+
+/// The bytes of the workspace of `graph` by `plan` where the workspace tensors that `exchanged` says are in memory of
+/// their own: those of the plan of the rest and of the plan of them, each with the other's elsewhere to it.
+fn workspace(graph: &rime_graph::Program, plan: &Plan, exchanged: &[bool]) -> Result<u64, Error> {
+    let apart = |tensor: usize| exchanged[tensor] && matches!(graph.tensors[tensor], Memory::Workspace { .. });
+    if !(0..graph.tensors.len()).any(apart) {
+        return Ok(plan.bytes);
+    }
+    let of = |own: bool| {
+        let tensors = (graph.tensors.iter().enumerate())
+            .map(|(tensor, memory)| match matches!(memory, Memory::Workspace { .. }) && apart(tensor) != own {
+                true => Memory::Elsewhere,
+                false => *memory,
+            })
+            .collect();
+        planned(&rime_graph::Program { tensors, ops: graph.ops.clone() }).map(|plan| plan.bytes)
+    };
+    Ok(of(false)? + of(true)?)
 }
 
 impl Compiled {
     /// The bytes it has of a device's memory.
     pub(crate) fn bytes(&self) -> u64 {
-        footprint(&self.tensors, &self.graph.tensors, &self.plan)
+        footprint(&self.tensors, &self.graph.tensors, self.workspace)
     }
 }
 
@@ -848,14 +913,55 @@ fn place(
     let outputs: Vec<usize> = goals.iter().map(|goal| goal.tensor).collect();
     let results = main.results.iter().map(|value| program.values[*value].clone()).collect();
     let steps = placer.steps(main, &goals)?;
-    let (steps, graph, plan) = if target.device.is_some() {
+    let (steps, graph, plan, workspace) = if target.device.is_some() {
         placer.held(steps, target.memory)?
     } else {
-        let (graph, plan) = placer.plan(&steps)?;
-        (steps, graph, plan)
+        let (graph, plan, workspace) = placer.plan(&steps)?;
+        (steps, graph, plan, workspace)
     };
     let stacked = stacked.iter().filter_map(|value| placer.of.get(&placer.is(*value)).copied()).collect();
     let tensors = placer.tensors;
     let splits = (input_splits, output_splits);
-    Ok(Compiled { program, steps, graph, plan, tensors, inputs, outputs, results, splits, aliases, fingerprint, stacked })
+    Ok(Compiled {
+        program,
+        steps,
+        graph,
+        plan,
+        workspace,
+        tensors,
+        inputs,
+        outputs,
+        results,
+        splits,
+        aliases,
+        fingerprint,
+        stacked,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use rime_graph::{Access, AccessKind, Memory, Program};
+
+    /// Scratch that an exchange's buffers would share memory with, held before them and after, is priced beside them
+    /// where they are in memory of their own: as large as one of it, beside theirs, as large as both.
+    #[test]
+    fn the_buffers_of_an_exchange_are_priced_apart_from_scratch_they_would_share() {
+        let kib = Memory::Workspace { bytes: 1024, least: 1024 };
+        let write = |tensor| Access { tensor, kind: AccessKind::Write { reads: false, all: true } };
+        let read = |tensor| Access { tensor, kind: AccessKind::Read };
+        // Scratch 0 makes the exchange's 1, which it makes its 2 of, which makes scratch 3.
+        let ops = vec![
+            vec![write(0)],
+            vec![read(0), write(1)],
+            vec![read(1), write(2)],
+            vec![read(2), write(3)],
+            vec![read(3)],
+        ];
+        let graph = Program { tensors: vec![kib; 4], ops };
+        let plan = rime_graph::plan(&graph).expect("a plan");
+        assert_eq!(plan.bytes, 2048);
+        assert_eq!(super::workspace(&graph, &plan, &[false; 4]).expect("a plan"), 2048);
+        assert_eq!(super::workspace(&graph, &plan, &[false, true, true, false]).expect("plans"), 3072);
+    }
 }

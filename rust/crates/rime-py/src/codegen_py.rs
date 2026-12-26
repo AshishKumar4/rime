@@ -1289,6 +1289,7 @@ fn codegen_plan_row_launch<'py>(
     gate_dtype=None,
     branch_dtype=None,
     has_total=false,
+    stat_is_inv=false,
     epilogue_hook=None,
     hook=None,
 ))]
@@ -1321,6 +1322,7 @@ fn codegen_emit_row_norm_ptx<'py>(
     gate_dtype: Option<&str>,
     branch_dtype: Option<&str>,
     has_total: bool,
+    stat_is_inv: bool,
     epilogue_hook: Option<&str>,
     hook: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -1393,6 +1395,7 @@ fn codegen_emit_row_norm_ptx<'py>(
         gate_dtype: gate_dtype.map(parse_io_dtype).transpose()?,
         branch_dtype: branch_dtype.map(parse_io_dtype).transpose()?,
         has_total,
+        stat_is_inv,
         epilogue_hook: if backward { ep_prog.as_ref() } else { ep_prog.as_ref().or(cot_prog.as_ref()) },
         cotangent_hook: if backward { cot_prog.as_ref() } else { None },
     };
@@ -2318,7 +2321,7 @@ fn codegen_plan_gemm_launch<'py>(
     let (tma_box_m, tma_box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
     d.set_item("tma_box_m", tma_box_m)?;
     d.set_item("tma_box_n", tma_box_n)?;
-    let seconds = gemm_plan_seconds(&req, &plan, &facts)
+    let seconds = gemm_plan_seconds(&req, &plan, &facts, GemmReads::NONE)
         .map_err(|err| val_err(format!("gemm launch price: {err:?}")))?;
     d.set_item("seconds", seconds)?;
     Ok(d)
@@ -2882,11 +2885,11 @@ fn codegen_plan_attention_launch<'py>(
     // What a backward makes (`BackwardMakes`): a delta call's `D` alone where it names its form, else the queries'
     // gradient alone or every gradient.
     let makes = match delta_form {
-        None => BackwardMakes { key_grads: !dq_only, query_grads: true, delta_of_output: false, adds_query_grads: true },
+        None => BackwardMakes { key_grads: !dq_only, query_grads: true, delta_of_output: false, adds_query_grads: true, ordered_band: false },
         Some("products") => {
-            BackwardMakes { key_grads: false, query_grads: false, delta_of_output: false, adds_query_grads: false }
+            BackwardMakes { key_grads: false, query_grads: false, delta_of_output: false, adds_query_grads: false, ordered_band: false }
         }
-        Some("output") => BackwardMakes { key_grads: false, query_grads: false, delta_of_output: true, adds_query_grads: false },
+        Some("output") => BackwardMakes { key_grads: false, query_grads: false, delta_of_output: true, adds_query_grads: false, ordered_band: false },
         Some(other) => return Err(val_err(format!("unknown attention delta_form {other:?}"))),
     };
     let req = AttentionPlanRequest {
@@ -2950,7 +2953,7 @@ fn codegen_plan_attention_launch<'py>(
             surface: AttentionSurface {
                 heads: req.num_q_heads,
                 values_in_key: req.values_in_key,
-                dq_only,
+                dq_only: dq_only || delta_form.is_some(),
                 delta: delta_form.is_some(),
                 delta_products: delta_form == Some("products"),
                 accurate: req.accurate,

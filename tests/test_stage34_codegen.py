@@ -613,9 +613,21 @@ def test_stage4_rows_family_direct_ptx_codegen_and_abi() -> None:
     assert gf_staged["smem_bytes"] - gf_stream["smem_bytes"] >= 128 * 4
 
     # All remaining Stage 4 rows emitters emit valid ABI-certified PTX.
+    bwd_msq = rime.codegen_emit_row_norm_ptx("sm_100a", kind="rmsnorm", backward=True, residual="add", has_stream_cotangent=True, row_width_hint=2560)
+    bwd_inv = rime.codegen_emit_row_norm_ptx("sm_100a", kind="rmsnorm", backward=True, residual="add", has_stream_cotangent=True, stat_is_inv=True, row_width_hint=2560)
+    assert "_sinv" in bwd_inv["symbol"] and bwd_inv["symbol"] != bwd_msq["symbol"]
+    for bad_kw in (
+        {"kind": "rmsnorm", "backward": False, "stat_is_inv": True},
+        {"kind": "layernorm", "backward": True, "stat_is_inv": True},
+        {"kind": "rmsnorm", "backward": True, "epilogue": "stats_only", "has_weight": False, "stat_is_inv": True},
+    ):
+        with pytest.raises(ValueError):
+            rime.codegen_emit_row_norm_ptx("sm_100a", **bad_kw)
+
     for gen in (
         rime.codegen_emit_row_norm_ptx("sm_100a", kind="rmsnorm", residual="add", weight_offset=True, row_width_hint=2560, uses_pdl=True),
-        rime.codegen_emit_row_norm_ptx("sm_100a", kind="rmsnorm", backward=True, residual="add", has_stream_cotangent=True, row_width_hint=2560),
+        bwd_msq,
+        bwd_inv,
         rime.codegen_emit_swiglu_ptx("sm_100a", packed=True, backward=False, row_width_hint=5120),
         rime.codegen_emit_swiglu_ptx("sm_100a", packed=True, backward=True, accurate=True, row_width_hint=5120),
         rime.codegen_emit_swiglu_ptx("sm_100a", io_dtype="f32", up_dtype="bf16", packed=False, backward=False, row_width_hint=5120),
@@ -671,18 +683,21 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     )
     assert plan_tgmm_det["splits"] == 1
 
-    # Hopper persistent ping-pong plan + CLC rejection on sm_90a + odd-N non-persistent cluster=1.
-    plan_h100 = rime.codegen_plan_gemm_launch("sm_90a", 1024, 1024, 1024, persistent=True)
-    assert plan_h100["cluster_ctas"] == 1 and plan_h100["pingpong"] is True and plan_h100["warpgroups"] == 2
-    plan_h100_odd = rime.codegen_plan_gemm_launch("sm_90a", 256, 128, 64, persistent=False)
-    assert plan_h100_odd["cluster_ctas"] == 1
+    # Hopper: plans on clusters of one CTA (its products share no operand across a cluster), TMA loading both
+    # operands, as its emitter launches them; CLC rejected on sm_90a.
+    for m, n, k, persistent in ((1024, 1024, 1024, True), (256, 128, 64, False)):
+        plan_h100 = rime.codegen_plan_gemm_launch("sm_90a", m, n, k, persistent=persistent)
+        emit_h100 = rime.codegen_emit_stage4_gemm_ptx("sm_90a", m, n, k, persistent=persistent)
+        assert plan_h100["cluster_ctas"] == 1 and plan_h100["uses_tma"] and plan_h100["b_uses_tma"], plan_h100
+        for key in ("threads_per_block", "smem_bytes", "uses_tma"):
+            assert plan_h100[key] == emit_h100[key], (m, n, k, key)
     with pytest.raises(ValueError):
         rime.codegen_plan_gemm_launch("sm_90a", 512, 256, 256, uses_clc=True)
 
     # Planner/emitter single-source-of-truth parity:
     # - SM120 step128 plans within the 64x64 register-budget area directly (matching emitter/TMA),
     # - SM100 MXFP8 M=64 plans masked 128-row tile and emits cleanly,
-    # - H100 grouped (8 groups sharing 512 rows = 64 rows/group) plans 256 threads 64x64 directly.
+    # - H100 grouped (8 groups sharing 512 rows = 64 rows/group) plans what its emitter launches.
     plan_sm120_ss = rime.codegen_plan_gemm_launch(
         "sm_120a", 512, 256, 256, dtype="f8e4m3", scale_mode="step128", output_dtype="bf16"
     )
@@ -697,12 +712,14 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
         "sm_100a", 64, 256, 256, dtype="f8e4m3", scale_mode="mxfp8", output_dtype="bf16"
     )
     assert plan_mxfp8_m64["tile_m"] == 128 and plan_mxfp8_m64["tmem_turns"] == 2
-    # H100 grouped GEMM shares 512 rows across 8 groups (64 rows/group): Hopper warp-specialized WGMMA + 3D TMA
-    # (`64x64`, 256 threads, 1 consumer warpgroup, `uses_tma=True`), and Blackwell B300 `M=64, N=192`
-    # applies `Tcgen05Rings64` `halves_swizzle` (`b64`, not `b128`).
+    # H100 grouped GEMM shares 512 rows across 8 groups (64 rows/group): Hopper warp-specialized WGMMA + 3D TMA,
+    # as its emitter launches it, and Blackwell B300 `M=64, N=192` applies `Tcgen05Rings64` `halves_swizzle`
+    # (`b64`, not `b128`).
     plan_h100_gmm = rime.codegen_plan_gemm_launch("sm_90a", 512, 256, 256, kind="gmm", groups=8)
-    assert plan_h100_gmm["threads_per_block"] == 256 and plan_h100_gmm["uses_tma"] is True
-    assert (plan_h100_gmm["tile_m"], plan_h100_gmm["tile_n"]) == (64, 64)
+    emit_h100_gmm = rime.codegen_emit_grouped_gmm_ptx("sm_90a", 512, 256, 256, 8)
+    assert plan_h100_gmm["uses_tma"] is True
+    for key in ("threads_per_block", "smem_bytes", "uses_tma"):
+        assert plan_h100_gmm[key] == emit_h100_gmm[key], key
     plan_b300_gmm = rime.codegen_plan_gemm_launch(
         "sm_103a", 512, 256, 256, kind="gmm", gather_mode="rows", groups=8
     )
@@ -1507,3 +1524,54 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         rime.codegen_plan_gemm_launch(
             "sm_100a", 64, 128, 128, kind="grouped_tgmm", dtype="nvfp4", output_dtype="f32"
         )
+
+    # Typed hook program metadata, authoritative row_chain_ops parser, and block-scale tile layout.
+    hb = rime.HookBuilder(2, [1])
+    l0 = hb.lane(0)
+    l1 = hb.lane(1)
+    s0 = hb.side("f32", True, "@16.1.4", "%8")
+    p0 = hb.declare("bf16", False, "+*/2", "*")
+    e0 = hb.entry(p0, 1)
+    c_row = hb.coordinate("row", False)
+    i_col = hb.coordinate("col", True)
+    cst = hb.constant(2.5)
+    iv = hb.integer(7)
+    u = hb.binary("band", l1, i_col)
+    u2 = hb.binary("iadd", u, iv)
+    uf = hb.convert("to_f32", u2)
+    a0 = hb.binary("add", l0, s0)
+    a1 = hb.binary("mul", a0, e0)
+    a2 = hb.binary("add", a1, c_row)
+    a3 = hb.binary("add", a2, cst)
+    a4 = hb.binary("add", a3, uf)
+    rnd = hb.round("bf16", a4)
+    hb.output(rnd, "bf16")
+    hb.output_summed(a4, 32)
+    hp = hb.finish()
+    info = rime.hook_program_info(hp)
+    assert info["lanes"] == 2
+    assert info["unsigned"] == [1]
+    assert info["sides"] == [
+        ("f32", True, ("member", 16, 1, 4), ("periodic", 8, 0, 0)),
+        ("bf16", False, ("parts", 0, 0, 2), ("block", 1, 0, 0)),
+    ]
+    assert info["outputs"][0][1:] == ("bf16", None)
+    assert info["outputs"][1][1:] == ("f32", 32)
+    node_ops = [op for op, _, _ in info["nodes"]]
+    assert {"lane", "side", "entry", "coord", "at", "const", "int", "band", "iadd", "to_f32", "round"} <= set(node_ops)
+    with pytest.raises(rime.HookRefused):
+        rime.hook_program_info("not a valid hook program")
+
+    parsed_chain = rime.row_chain_ops("add_side:0;scale_const:0.5;bias_const:-1.0;silu;exp2;cast_round_io;clamp:-2.0,3.5;tee_aux_out:1")
+    assert [op for op, _ in parsed_chain] == [
+        "add_side", "scale_const", "bias_const", "silu", "exp2", "cast_round_io", "clamp", "tee_aux_out"
+    ]
+    assert parsed_chain[0][1] == (0,)
+    assert parsed_chain[1][1] == (0.5,)
+    assert parsed_chain[2][1] == (-1.0,)
+    assert parsed_chain[6][1] == (-2.0, 3.5)
+    assert parsed_chain[7][1] == (1,)
+    with pytest.raises(ValueError):
+        rime.row_chain_ops("add_const:1.0")
+
+    assert rime.block_scale_layout() == (128, 4, 32, (0, 3, 2, 1, 4))
