@@ -5202,6 +5202,13 @@ impl<'a> Machine<'a> {
                     return Err("exits before its bulk copies are done reading shared memory".into());
                 }
                 warp.live &= !mask;
+                // A masked shuffle waits only for named non-exited lanes.
+                // Re-evaluate its rendezvous when a peer leaves the warp.
+                for lane in lanes(warp.parked) {
+                    if warp.park[lane] == Park::Warp {
+                        warp.parked &= !(1 << lane);
+                    }
+                }
                 Ok(Next::Moved(mask))
             }
             PtxInst::Scalar { .. }
@@ -5263,9 +5270,11 @@ impl<'a> Machine<'a> {
             let leader = unexamined.trailing_zeros() as usize;
             let group = self.known_operand((c, w, leader), mask, "a member mask")? as u32;
             let arrived = group & here;
-            if group & (1 << leader) == 0 || arrived & !unexamined != 0
-                || warp.regs.same(reg_of(mask), arrived).is_none()
-            {
+            let same = warp.regs.same(reg_of(mask), arrived).is_some() || lanes(arrived).all(|lane| {
+                let named = warp.regs.get(reg_of(mask), lane);
+                named.is_known() && named.bits as u32 == group
+            });
+            if group & (1 << leader) == 0 || arrived & !unexamined != 0 || !same {
                 return Err(format!("shuffle lane {leader} names inconsistent members {group:#x}"));
             }
             unexamined &= !arrived;
@@ -5293,7 +5302,7 @@ impl<'a> Machine<'a> {
         }
         let warp = &mut self.ctas[c].warps[w];
         warp.park(on & !done, Park::Warp);
-        if done == ALL_LANES && warp.regs.same(reg_of(mask), done).is_some() {
+        if done == ALL_LANES && warp.regs.get(reg_of(mask), 0).bits as u32 == ALL_LANES {
             warp.meet();
         }
         let regs = &mut warp.regs;

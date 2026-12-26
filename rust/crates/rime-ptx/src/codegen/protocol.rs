@@ -3068,6 +3068,31 @@ mod tests {
                      &format!("@%p0 shfl.sync.idx.b32 %r3, %r1, {peer}, %r2, 0xffff;"));
         audit(half(1)).unwrap();
         audit(half(16)).expect_err("a shuffle cannot read a nonparticipant");
+
+        let exchange = |setup: &str, members: &str| {
+            let code = format!(
+                "ld.param.u64 %rd1, [out];
+                 mov.u32 %r0, %laneid;
+                 mov.u32 %r2, 0;
+                 setp.lt.u32 %p0, %r0, 16;
+                 {setup}
+                 shfl.sync.bfly.b32 %r2, %r0, 1, 31, {members};
+                 mul.wide.u32 %rd2, %r0, 4;
+                 add.u64 %rd3, %rd1, %rd2;
+                 st.global.u32 [%rd3], %r2;
+                 L_END: ret;"
+            );
+            let result = try_run_ptx_stmts(
+                &parse_ptx_body(&[&code]).unwrap(), None, [1; 3], [1; 3], 32, 0,
+                &[("out", ParamVal::Buf(0))], vec![vec![0; 128]],
+            ).unwrap();
+            read_u32s(&result.buffers[0])
+        };
+        let nested = exchange("selp.u32 %r1, 0xffff, 0xffff0000, %p0;", "%r1");
+        assert_eq!(nested, (0..32).map(|lane| lane ^ 1).collect::<Vec<_>>());
+        let exited = exchange("@!%p0 bra L_END;", "0xffffffff");
+        assert_eq!(exited[..16], nested[..16]);
+        assert_eq!(exited[16..], [0; 16]);
     }
 
     /// An inner loop recomputes the row address from the enclosing loop's counter.
