@@ -3668,7 +3668,7 @@ private theorem check_prefill_caps_spec
           cases b1
           · simp only [Bool.false_eq_true, ↓reduceIte]
             step as ⟨b2, hb2⟩
-            simp only [WP.spec_ok, walksKeys, ← hb1, ← hb2]
+            simp only [walksKeys, ← hb1, ← hb2]
             cases b2 <;> decide
           · simp only [↓reduceIte, WP.spec_ok, walksKeys, ← hb1, Bool.not_true, Bool.and_false, Bool.false_and]
       intro walks hwalks
