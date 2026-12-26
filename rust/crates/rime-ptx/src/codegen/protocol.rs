@@ -670,8 +670,7 @@ fn build_launch(
             KernelParamBinding::ScalarU64(v) | KernelParamBinding::ScalarF64Bits(v) => {
                 ParamValue::Word(v)
             }
-            KernelParamBinding::TmaInput { spec, .. }
-            | KernelParamBinding::TmaOutput { spec, .. } => {
+            KernelParamBinding::TmaInput { spec, .. } => {
                 let row = spec
                     .data_type
                     .inner_box_bytes(spec.box_dim[0])
@@ -689,7 +688,46 @@ fn build_launch(
                         ));
                     }
                 };
-                ParamValue::TensorMap(BoxShape { rows, row_bytes: row as u32, swizzle })
+                ParamValue::TensorMap(BoxShape {
+                    rows,
+                    row_bytes: row as u32,
+                    swizzle,
+                    rank: spec.rank as u8,
+                    data_type: spec.data_type,
+                    is_output: false,
+                    writable: false,
+                    initialized: true,
+                })
+            }
+            KernelParamBinding::TmaOutput { ret_index, spec } => {
+                let row = spec
+                    .data_type
+                    .inner_box_bytes(spec.box_dim[0])
+                    .map_err(|e| format!("tensor map of `{}`: {e:?}", param.name))?;
+                let rows: u32 = spec.box_dim[1..spec.rank as usize].iter().product();
+                let swizzle = match spec.swizzle {
+                    TmaSwizzle::None => Swizzle::None,
+                    TmaSwizzle::B32 => Swizzle::B32,
+                    TmaSwizzle::B64 => Swizzle::B64,
+                    TmaSwizzle::B128 => Swizzle::B128,
+                    other => {
+                        return Err(format!(
+                            "tensor map of `{}`: {other:?} is not modelled",
+                            param.name
+                        ));
+                    }
+                };
+                let slot = storage_slot(abi, usize::from(ret_index));
+                ParamValue::TensorMap(BoxShape {
+                    rows,
+                    row_bytes: row as u32,
+                    swizzle,
+                    rank: spec.rank as u8,
+                    data_type: spec.data_type,
+                    is_output: true,
+                    writable: buffers[slot].writable,
+                    initialized: buffers[slot].initialized,
+                })
             }
         };
         params.push((param.name.clone(), value));
@@ -5319,5 +5357,71 @@ mod tests {
         ] {
             assert!(parse_ptx_body(&[stmt]).is_err(), "{stmt}");
         }
+    }
+
+    #[test]
+    fn tma_reduce_requires_writable_initialized_f32_output_map() {
+        use crate::codegen::attention::{
+            AttentionCodegenSpec, AttentionDirection, AttentionMask, AttentionSurface, emit_attention_ptx,
+        };
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let kernel = emit_attention_ptx(&AttentionCodegenSpec {
+            symbol: "tma_reduce_check".into(),
+            target_sm: TargetSm::Sm90a,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: 64,
+            block_kv: 64,
+            head_dim: 64,
+            value_dim: 64,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: SwizzleMode::B128,
+            surface: AttentionSurface::default(),
+            kv_splits: 1,
+            packed_heads: 1,
+        })
+        .expect("Hopper attention backward emits");
+        let ptx_kernel = &kernel.module.kernels[0];
+        let dq_idx = kernel
+            .formal_abi
+            .param_roles
+            .iter()
+            .position(|role| matches!(role, FormalParamRole::TmaOutput(0)))
+            .expect("tmap_dq output binding");
+        // 1. Swapping tmap_dq to a read-only TmaInput (arg 7 = donated F32 dQ) must fail audit_protocol.
+        let mut wrong_dir = kernel.formal_abi.clone();
+        let donated_arg = wrong_dir.allowed_aliases.iter().find(|a| a.ret_index == 0).unwrap().arg_index;
+        wrong_dir.param_roles[dq_idx] = FormalParamRole::TmaInput(donated_arg);
+        assert!(
+            audit_protocol(ptx_kernel, &wrong_dir, facts, kernel.turns).is_err(),
+            "read-only TmaInput must be refused for TMA reduce"
+        );
+        // 2. Dropping the alias / zeroing so output 0 is uninitialized must fail audit_protocol.
+        let mut uninit = kernel.formal_abi.clone();
+        uninit.allowed_aliases.clear();
+        uninit.zeroed_ret_indices.clear();
+        assert!(
+            audit_protocol(ptx_kernel, &uninit, facts, kernel.turns).is_err(),
+            "uninitialized TmaOutput must be refused for TMA reduce"
+        );
+        // 3. Changing tmap_dq's expected TMA data_type from Float32 to Uint32 must fail audit_protocol.
+        let mut wrong_dtype = kernel.formal_abi.clone();
+        let dq_exp = wrong_dtype
+            .tma_expectations
+            .iter_mut()
+            .find(|exp| usize::from(exp.param_index) == dq_idx)
+            .expect("tmap_dq expectation");
+        dq_exp.data_type = crate::codegen::tma::TmaDataType::Uint32;
+        assert!(
+            audit_protocol(ptx_kernel, &wrong_dtype, facts, kernel.turns).is_err(),
+            "non-Float32 TmaOutput must be refused for FP32 TMA reduce"
+        );
     }
 }

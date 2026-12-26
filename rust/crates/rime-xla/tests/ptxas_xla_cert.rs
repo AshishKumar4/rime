@@ -740,7 +740,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ("scale".into(), AttrValue::F64(0.125)),
             ],
             has_inplace_accumulator: false,
-            expect_tma: 4,
+            expect_tma: 5,
             expect_pdl: false,
             expect_aliases: vec![OutputAlias {
                 result_index: 0,
@@ -1957,7 +1957,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ("scale".into(), AttrValue::F64(0.125)),
             ],
             has_inplace_accumulator: false,
-            expect_tma: 4,
+            expect_tma: 5,
             expect_pdl: false,
             expect_aliases: vec![OutputAlias {
                 result_index: 0,

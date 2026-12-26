@@ -56,6 +56,7 @@ use crate::codegen::inst::{
 };
 use crate::codegen::ir::{PtxType, SwizzleMode, decode_smem_matrix_desc, decode_tcgen05_idesc};
 use crate::codegen::semantics::{self, BARRIER_MOST, Matrix, Overrun, Shuffle, Swizzle};
+use crate::codegen::tma::TmaDataType;
 use crate::codegen::pipeline::{
     Around, Batch, Columns, Completion, Knowledge, LaneRuns, LaunchStores, Loop, OverlapRule, OwnWaits,
     Pipelines, Queues, ScalarStore,
@@ -1157,6 +1158,11 @@ pub(crate) struct BoxShape {
     pub(crate) rows: u32,
     pub(crate) row_bytes: u32,
     pub(crate) swizzle: Swizzle,
+    pub(crate) rank: u8,
+    pub(crate) data_type: TmaDataType,
+    pub(crate) is_output: bool,
+    pub(crate) writable: bool,
+    pub(crate) initialized: bool,
 }
 
 impl BoxShape {
@@ -1169,7 +1175,7 @@ impl BoxShape {
     /// line of the swizzle apart, each 16 bytes where the swizzle has them (`semantics::box_address`, as
     /// NV.Async.TensorMap.tileBytes). What lies between rows stays as it was.
     pub(crate) fn pieces(self, to: u32) -> Vec<(u32, u32)> {
-        let Self { rows, row_bytes, swizzle } = self;
+        let Self { rows, row_bytes, swizzle, .. } = self;
         // Rows of whole lines lie next to each other, and each swizzles its bytes within its own lines.
         if swizzle == Swizzle::None || row_bytes.is_multiple_of(swizzle.span()) {
             return vec![(to, rows * row_bytes)];
@@ -5920,6 +5926,16 @@ impl<'a> Machine<'a> {
             Some((_, ParamValue::TensorMap(shape))) => *shape,
             _ => return Err("the tensor map is not a tensor-map parameter".into()),
         };
+        if shape.is_output {
+            return Err("TMA load reads from an output tensor map".into());
+        }
+        if coords.len() != usize::from(shape.rank) {
+            return Err(format!(
+                "TMA load has {} coordinates for a rank-{} tensor map",
+                coords.len(),
+                shape.rank
+            ));
+        }
         let mut at_coords = Vec::with_capacity(coords.len());
         for coord in coords {
             // Coordinates are signed: a box may start before a dimension's first element.
@@ -5974,6 +5990,25 @@ impl<'a> Machine<'a> {
             Some((_, ParamValue::TensorMap(shape))) => *shape,
             _ => return Err("the tensor map is not a tensor-map parameter".into()),
         };
+        if !shape.is_output || !shape.writable {
+            return Err("TMA reduction requires a writable output tensor map".into());
+        }
+        if !shape.initialized {
+            return Err("TMA reduction requires an initialized output tensor map".into());
+        }
+        if shape.data_type != TmaDataType::Float32 {
+            return Err(format!(
+                "FP32 TMA reduction requires a Float32 tensor map, got {:?}",
+                shape.data_type
+            ));
+        }
+        if coords.len() != usize::from(shape.rank) {
+            return Err(format!(
+                "TMA reduction has {} coordinates for a rank-{} tensor map",
+                coords.len(),
+                shape.rank
+            ));
+        }
         let mut at_coords = Vec::with_capacity(coords.len());
         for coord in coords {
             at_coords.push(i64::from(self.known_operand(place, coord, "a tile coordinate")? as u32 as i32));
@@ -6373,7 +6408,16 @@ mod tests {
         // of the line as it was, and still count as their own bytes.
         for swizzle in [Swizzle::None, Swizzle::B32, Swizzle::B64, Swizzle::B128] {
             for (rows, row_bytes) in [(2, 64), (8, 16), (3, 128), (5, 256)] {
-                let shape = BoxShape { rows, row_bytes, swizzle };
+                let shape = BoxShape {
+                    rows,
+                    row_bytes,
+                    swizzle,
+                    rank: 2,
+                    data_type: TmaDataType::BFloat16,
+                    is_output: false,
+                    writable: false,
+                    initialized: true,
+                };
                 let pieces = shape.pieces(1024);
                 let mut written: Vec<u32> = (0..rows)
                     .flat_map(|row| (0..row_bytes).map(move |byte| semantics::box_address(swizzle, 1024, row, row_bytes, byte)))
@@ -6383,7 +6427,16 @@ mod tests {
                 assert_eq!((marked, shape.bytes()), (written, rows * row_bytes), "{swizzle:?} {rows} x {row_bytes}");
             }
         }
-        let narrow = BoxShape { rows: 2, row_bytes: 64, swizzle: Swizzle::B128 };
+        let narrow = BoxShape {
+            rows: 2,
+            row_bytes: 64,
+            swizzle: Swizzle::B128,
+            rank: 2,
+            data_type: TmaDataType::BFloat16,
+            is_output: false,
+            writable: false,
+            initialized: true,
+        };
         assert_eq!(narrow.pieces(0), [(0, 64), (128, 64)]);
     }
 

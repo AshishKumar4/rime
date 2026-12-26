@@ -71,10 +71,20 @@ fn launch(kernel: &Launch, reads: &[usize], writes: &[usize], scratch: &[(usize,
         .unwrap_or_else(|why| refused(&code.symbol, format!("{why:?}")));
     let (params, shared, body) = entry(code);
     assert_eq!(params.len(), abi.param_roles.len(), "{}: its parameters", code.symbol);
-    // Rows that lie next to each other, the innermost dimension first in the spec.
-    let map = |tensor: &usize, spec: &TmaTiledSpec| {
-        let dims = spec.global_dim;
-        let sizes = if spec.rank == 3 { [dims[2], dims[1], dims[0]] } else { [1, dims[1], dims[0]] };
+    // Tensor map preserving full rank (up to 4D, e.g. BSHD `[D, H, S, B]`), box extents, strides, dtype, and direction.
+    let map = |tensor: &usize, spec: &TmaTiledSpec, writable: bool| {
+        let rank = spec.rank as usize;
+        assert!((1..=4).contains(&rank), "{}: TMA rank {rank} exceeds interpreter limit", code.symbol);
+        let mut global_dims = [1u32; 4];
+        let mut box_dims = [1u32; 4];
+        let mut strides_bytes = [0u64; 3];
+        for d in 0..rank {
+            global_dims[d] = spec.global_dim[d] as u32;
+            box_dims[d] = spec.box_dim[d];
+        }
+        for d in 0..rank.saturating_sub(1) {
+            strides_bytes[d] = spec.global_stride_bytes[d];
+        }
         let swizzle = match spec.swizzle {
             TmaSwizzle::None => Swizzle::None,
             TmaSwizzle::B32 => Swizzle::B32,
@@ -85,9 +95,13 @@ fn launch(kernel: &Launch, reads: &[usize], writes: &[usize], scratch: &[(usize,
         let element_bytes = spec.data_type.element_bytes().unwrap_or_else(|| refused(&code.symbol, "packed elements".into()));
         Argument::Map(TensorMap {
             buffer: buffer(tensor),
-            sizes: sizes.map(|size| size as u32),
-            box_sizes: [spec.box_dim[1], spec.box_dim[0]],
+            rank: spec.rank as u8,
+            global_dims,
+            box_dims,
+            strides_bytes,
             element_bytes: element_bytes as u32,
+            data_type: spec.data_type,
+            writable,
             swizzle,
         })
     };
@@ -95,8 +109,8 @@ fn launch(kernel: &Launch, reads: &[usize], writes: &[usize], scratch: &[(usize,
         let argument = match binding {
             KernelParamBinding::DeviceArg(nth) => Argument::Buffer { buffer: buffer(&reads[*nth as usize]), first: 0 },
             KernelParamBinding::DeviceRet(nth) => Argument::Buffer { buffer: buffer(&writes[*nth as usize]), first: 0 },
-            KernelParamBinding::TmaInput { arg_index, spec } => map(&reads[*arg_index as usize], spec),
-            KernelParamBinding::TmaOutput { ret_index, spec } => map(&writes[*ret_index as usize], spec),
+            KernelParamBinding::TmaInput { arg_index, spec } => map(&reads[*arg_index as usize], spec, false),
+            KernelParamBinding::TmaOutput { ret_index, spec } => map(&writes[*ret_index as usize], spec, true),
             KernelParamBinding::ScalarU32(bits) | KernelParamBinding::ScalarF32Bits(bits) => Argument::Word((*bits).into()),
             KernelParamBinding::ScalarU64(bits) | KernelParamBinding::ScalarF64Bits(bits) => Argument::Word(*bits),
             KernelParamBinding::Scratch(nth) => {
