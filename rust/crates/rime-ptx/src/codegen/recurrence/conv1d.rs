@@ -431,9 +431,7 @@ fn emit_taps(body: &mut Vec<String>, spec: &DepthwiseConv1dSpec, taps: &[Vec<Str
     if let Some(bias) = bias {
         body.push(format!("mul.wide.u32 %rd_el, %r_c, {};", spec.bias_dtype.element_bytes()));
         body.push("add.u64 %rd_ptr, %rd_bias, %rd_el;".into());
-        for (v, b) in bias.iter().enumerate() {
-            emit_element_load(body, b, v as u32, spec.bias_dtype);
-        }
+        emit_lanes_load(body, bias, spec.bias_dtype, "%p_live");
     }
 }
 
@@ -2062,17 +2060,19 @@ pub fn emit_depthwise_conv1d_bwd_sums_ptx_with_facts(
     body.push("cvt.u64.u32 %rd_k, %r_slot;".into());
     body.push("add.u64 %rd_el, %rd_el, %rd_k;".into());
     body.push(format!("mad.lo.u64 %rd_ptr, %rd_el, {}, %rd_dw;", spec.taps_dtype.element_bytes()));
-    for (v, total) in sums.iter().enumerate() {
-        emit_element_store(&mut body, total, v as u32 * count, spec.taps_dtype);
+    if count == 1 {
+        emit_lanes_store(&mut body, sums, spec.taps_dtype, "%p_live");
+    } else {
+        for (v, total) in sums.iter().enumerate() {
+            emit_element_store(&mut body, total, v as u32 * count, spec.taps_dtype);
+        }
     }
     if req.has_bias {
         body.push("bra.uni L_EXIT;".into());
         body.push("L_BIAS:".into());
         body.push(format!("mul.wide.u32 %rd_el, %r_c, {};", spec.bias_dtype.element_bytes()));
         body.push("add.u64 %rd_ptr, %rd_db, %rd_el;".into());
-        for (v, total) in sums.iter().enumerate() {
-            emit_element_store(&mut body, total, v as u32, spec.bias_dtype);
-        }
+        emit_lanes_store(&mut body, sums, spec.bias_dtype, "%p_live");
     }
     body.push("L_EXIT:".into());
     body.push("ret;".into());
@@ -2593,7 +2593,7 @@ mod tests {
         for (head, rows, length, taps, accurate, eps, params) in
             [(4u32, 2usize, 80usize, 4usize, false, 1e-6f32, F32), (6, 1, 40, 4, true, 1e-6, F32),
              (4, 1, 24, 48, false, 1e-6, Bf16), (4, 2, 30, 3, true, 1e-6, Bf16), (4, 1, 2, 4, false, 1e-6, F32),
-             (128, 1, 40, 4, false, 1e-6, F32), (2, 1, 1, 2, false, 0.0, F32)]
+             (128, 17, 40, 4, false, 1e-6, F32), (2, 1, 1, 2, false, 0.0, F32)]
         {
             let widths = [2 * head, 2 * head, 8];
             let channels: usize = widths.iter().sum::<u32>() as usize;
@@ -2634,11 +2634,14 @@ mod tests {
             let (got, layout) = run_backward(&spec, b300, &x, &w, &bias, &state, &valid, &docs, &dys, &dsout);
             assert_eq!(layout.streamed, taps == 48, "{layout:?}");
             assert!(layout.spans > 1 || layout.streamed || length < taps, "the walk crosses spans: {layout:?}");
-            // The input's and `state_in`'s gradients each rounded once to bf16, and bf16 parameters' theirs: half a
-            // unit of its value.
             if head == 128 {
                 assert_eq!(layout.smem_bytes, 0, "warps can normalize these heads independently");
+                let programs = req.batch * layout.spans;
+                let streams = sum_streams(b300, layout.threads, layout.vec, accurate);
+                assert!(programs / streams > 1 && !programs.is_multiple_of(streams));
             }
+            // The input's and `state_in`'s gradients each rounded once to bf16, and bf16 parameters' theirs: half a
+            // unit of its value.
             for (index, (name, (got, want))) in ["dx", "dstate_in", "dw", "db"].iter().zip(got.iter().zip(&want)).enumerate() {
                 let scale = want.iter().fold(1.0f64, |most, v| most.max(v.abs()));
                 let rounded = if index < 2 || params == Bf16 { 2f64.powi(-8) } else { 0.0 };
@@ -2651,7 +2654,13 @@ mod tests {
             // a thread as the held walk holds: its input and `state_in` gradients the held walk's.
             if !layout.streamed {
                 let mut narrow = b300;
-                narrow.thread_registers = 32;
+                // Two streamed channels still fit below the cost of holding one
+                // four-tap channel. Shorter filters need a smaller register file.
+                narrow.thread_registers = if taps >= 4 {
+                    thread_registers(streamed_channel_registers(true), 2, STREAMED_SCALARS) as u32
+                } else {
+                    32
+                };
                 narrow.block_registers = 40 * 1024;
                 let (streamed, narrow_layout) =
                     run_backward(&spec, narrow, &x, &w, &bias, &state, &valid, &docs, &dys, &dsout);
@@ -2702,13 +2711,13 @@ mod tests {
         // Each kernel's audit is a thread's.
         std::thread::scope(|scope| {
             for (facts, streamed) in [(b300, false), (narrow, true)] {
-                let mut req = conv_req(1, 4096, 8192, 4);
+                let mut req = conv_req(1, 4096, 16384, 4);
                 req.kind = RecurrenceKernelKind::DepthwiseConv1dBwd;
                 let mut spec = DepthwiseConv1dSpec::whole(TargetSm::Sm103a, ReductionIoDType::Bf16, req);
                 spec.pieces = vec![
-                    ConvPiece { width: 2048, head: 128, out_dtype: ReductionIoDType::Bf16 },
-                    ConvPiece { width: 2048, head: 128, out_dtype: ReductionIoDType::Bf16 },
-                    ConvPiece { width: 4096, head: 0, out_dtype: ReductionIoDType::F32 },
+                    ConvPiece { width: 4096, head: 128, out_dtype: ReductionIoDType::Bf16 },
+                    ConvPiece { width: 4096, head: 128, out_dtype: ReductionIoDType::Bf16 },
+                    ConvPiece { width: 8192, head: 0, out_dtype: ReductionIoDType::F32 },
                 ];
                 spec.has_valid = true;
                 spec.has_documents = true;
