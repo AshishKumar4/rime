@@ -315,7 +315,12 @@ impl Gpu {
     /// Take a pinned DMA buffer. It returns to the pool when the last
     /// submission using it completes, even for a cross-context handoff.
     pub fn transfer_staging(&self, bytes: usize) -> Result<Staging, RuntimeError> {
-        Staging::new(&self.context, bytes, Arc::downgrade(&self.transfers))
+        // Growing requests with one live transfer hold less than twice
+        // the largest size class across all smaller classes together.
+        let capacity = bytes.checked_next_power_of_two().ok_or(RuntimeError::Shape {
+            dtype: BufferDType::U8, dims: vec![bytes as u64],
+        })?;
+        Staging::new(&self.context, capacity, Arc::downgrade(&self.transfers))
     }
 
     /// Enable a directional peer mapping once per device pair. The device
@@ -340,32 +345,33 @@ impl Gpu {
     /// on the source stream, after allocation and before later writes to
     /// the source. The destination stream waits for the transfer. The
     /// destination is private until both dependencies have been recorded.
+    /// The two flags specify mapped host storage at the source and destination.
     pub fn from_peer(
         &self,
         target: &mut Stream,
         source: &mut Stream,
         value: &Tensor,
-        pinned: bool,
+        [from_host, to_host]: [bool; 2],
     ) -> Result<Tensor, RuntimeError> {
         let from = value.storage();
         let origin = from.context();
         let bytes = from.len_bytes();
         let contract = value.contract();
         let dims = &contract.dims[..contract.rank as usize];
-        let tensor = if pinned {
+        let tensor = if to_host {
             self.pinned(contract.dtype, dims)?
         } else {
             self.allocate(target, contract.dtype, dims)?
         };
         let to = tensor.storage();
-        if pinned || self.expose_to(origin.cu_device())? {
+        if to_host || self.expose_to(origin.cu_device())? {
             source.after(&target.mark()?)?;
             source.submit(origin, [(from, false)], to.clone(), |raw| {
                 // SAFETY: source owns the read and retains the fresh destination
                 // through completion. The allocation marker precedes the DMA.
                 // Pinned allocations are portable across all CUDA contexts.
                 unsafe {
-                    if pinned {
+                    if from_host || to_host {
                         sys::cuMemcpyDtoDAsync_v2(to.cu_deviceptr(), from.cu_deviceptr(), bytes, raw.cu_stream())
                     } else {
                         sys::cuMemcpyPeerAsync(
@@ -626,8 +632,8 @@ pub struct Staging {
 
 impl Staging {
     fn new(context: &Arc<Context>, bytes: usize, pool: Weak<Transfers>) -> Result<Self, RuntimeError> {
-        let (contract, bytes) = contract(BufferDType::U8, &[bytes as u64])?;
         let memory = Gpu::pinned_memory(context, bytes, pool)?;
+        let (contract, bytes) = contract(BufferDType::U8, &[memory.bytes as u64])?;
         let tensor = Tensor::new(contract, RawDeviceBuffer::foreign(memory.clone(), bytes))?;
         Ok(Self { tensor, memory })
     }

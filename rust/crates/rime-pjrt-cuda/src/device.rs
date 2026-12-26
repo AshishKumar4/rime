@@ -219,14 +219,14 @@ impl Backend for Cuda {
             Space::PinnedHost => device.gpu.pinned(BufferDType::U8, &dims),
         });
         let tensor = tensor.transpose().map_err(failed)?;
-        Ok(Arc::new(CudaMemory { tensor, device }))
+        Ok(Arc::new(CudaMemory { tensor, device, space }))
     }
 
     /// The device's memory there, which another owns: the device's work waits for what is on the other's `stream` so far.
     #[allow(unsafe_code)]
     fn view(
         &self,
-        (device, _): (i64, Space),
+        (device, space): (i64, Space),
         (address, bytes): (u64, usize),
         release: Release,
         stream: Option<u64>,
@@ -249,7 +249,7 @@ impl Backend for Cuda {
         }
         let ready = device.end_of(&mut work, &[], None)?;
         drop(work);
-        Ok((Arc::new(CudaMemory { tensor, device }), ready))
+        Ok((Arc::new(CudaMemory { tensor, device, space }), ready))
     }
 
     fn duplicate(
@@ -273,11 +273,11 @@ impl Backend for Cuda {
                 let dest = lock(&target.work);
                 (lock(&from.device.work), dest)
             };
-            let pinned = space == Space::PinnedHost;
+            let pinned = [from.space, space].map(|kind| kind == Space::PinnedHost);
             let copy = target.gpu.from_peer(&mut dest, &mut source, tensor, pinned).map_err(failed)?;
             let sent = from.device.end_of(&mut source, std::slice::from_ref(after), None)?;
             let ready = target.end_of(&mut dest, &[sent], None)?;
-            let memory = CudaMemory { tensor: Some(copy), device: Arc::clone(target) };
+            let memory = CudaMemory { tensor: Some(copy), device: Arc::clone(target), space };
             return Ok((Arc::new(memory), ready));
         }
         let copy = self.allocate(device, space, memory.len())?;
@@ -301,6 +301,7 @@ struct CudaMemory {
     /// `None` where it is no bytes.
     tensor: Option<Tensor>,
     device: Arc<Device>,
+    space: Space,
 }
 
 /// Memory of a device that another owns, let go of by `release` once nothing here holds it.

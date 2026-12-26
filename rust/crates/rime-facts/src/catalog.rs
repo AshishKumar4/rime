@@ -1284,21 +1284,10 @@ fn arch_blackwell_base() -> Architecture {
     arch_blackwell_from_facts(require_pinned_facts("b200"))
 }
 
-fn arch_b300() -> Architecture {
-    // Derives B300's 2x exponential throughput (32.0/clock) directly from pinned `MUFU.EX2` facts.
-    let mut a = arch_blackwell_from_facts(require_pinned_facts("b300"));
-    // A K96 instruction issues half again as many multiplies as K64.
-    let k96 = a.rates.tensor_rates["nvfp4"] * 3 / 2;
-    a.rates.tensor_rates.insert("nvfp4_k96".into(), k96);
-    a
-}
-
 fn arch_blackwell_consumer() -> Architecture {
     let facts = require_pinned_facts("rtxpro6000");
     let (portable_cluster, nonportable_cluster) = facts.cluster_limits();
     let mut rates = rates_from_facts(facts);
-    // SM120 5th-gen Tensor Core dense FP4 throughput is 2x dense FP8 (2 * 2048 = 4096 FLOPs/clk/SM).
-    rates.tensor_rates.insert("nvfp4".into(), 4096);
     rates.global_reduction_requests_per_clock = Some(0.2695);
     rates.whole_reduction_requests_per_clock = Some(0.2192);
     rates.pair_reduction_requests_per_clock = Some(0.2190);
@@ -1432,7 +1421,7 @@ pub fn architecture_for(generation: &str) -> Option<Architecture> {
         (8, 9) => Some(arch_ada()),
         (9, 0) => Some(arch_hopper()),
         (10, 0) | (11, 0) => Some(arch_blackwell_base()),
-        (10, 3) => Some(arch_b300()),
+        (10, 3) => Some(arch_blackwell_from_facts(require_pinned_facts("b300"))),
         (12, 0) | (12, 1) => Some(arch_blackwell_consumer()),
         _ => None,
     }

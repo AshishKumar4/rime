@@ -33,9 +33,10 @@ pub struct LaunchShape {
     pub smem_bytes: u32,
 }
 
-/// Evidence for a concrete emitted launch, including its work and the
-/// resource that binds. Collecting this traverses every cluster. It belongs
-/// in an offline comparison, never in a replay or a compile-time estimate.
+/// Evidence for the modeled launch of the emitted PTX. Integer buffers
+/// use the audit's evenly split offsets, so a data-dependent program's
+/// certificate covers that partition only. Collecting this traverses every
+/// cluster and belongs in an offline comparison.
 #[derive(Debug)]
 pub struct Evidence {
     pub digest: [u8; 32],
@@ -45,7 +46,7 @@ pub struct Evidence {
 }
 
 impl Evidence {
-    /// Count the exact launch the ABI derives, including any padding.
+    /// Count the ABI's launch on the interpreter's inputs, including padding.
     pub fn of(
         generated: &GeneratedKernel,
         args: &[BufferContract],
@@ -84,8 +85,8 @@ pub struct Choice {
 }
 
 /// Check a selector against the launches it actually considered. Bound
-/// each price from below by the corresponding hardware floor. A fused
-/// plan or a different device requires a separate comparison.
+/// each price from below by the corresponding hardware floor. The caller
+/// supplies alternative implementations of the same modeled workload.
 pub fn certify_choice(choices: &[(&Evidence, u128)], selected: usize) -> Result<Choice, String> {
     let Some(&(chosen, _)) = choices.get(selected) else {
         return Err("the selected launch is absent".into());

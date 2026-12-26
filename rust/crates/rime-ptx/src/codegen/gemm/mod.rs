@@ -2500,11 +2500,25 @@ mod tests {
         assert!(measured.bound.terms.iter().any(|term| matches!(term.demand,
             rime_facts::bounds::Demand::Rate(cap, n) if cap == active && n == u128::from(macs)
         )));
-        let secs = crate::codegen::cost::gemm_plan_seconds(&req, &plan, &facts, GemmReads::NONE).unwrap().unwrap();
-        let quoted = (secs * limits.clock_mhz as f64 * 1e6).ceil() as u128;
-        let choice = crate::codegen::floor::certify_choice(&[(&measured, quoted)], 0).unwrap();
-        assert!(choice.lower >= active.min_cycles(macs.into()).unwrap());
-        assert!(choice.price >= quoted);
+        // The same product in two narrower tiles. Check both possible
+        // selections against the launch prices and the rival's floor.
+        let narrow = GemmPlanRequest { requested_tile_n: 64, ..req };
+        let other = Stage4GemmSpec { req: narrow, ..spec };
+        let tiled = plan_stage4_gemm_with_facts(other, facts).unwrap().launch_plan.unwrap();
+        let alternate = crate::codegen::floor::Evidence::of(
+            &emit_stage4_gemm_ptx(other).unwrap(), &[a, a, scales, scales], &[buf2(Bt::Bf16, 128, 128)], &[],
+        ).unwrap();
+        let price = |request, launch| {
+            let secs = crate::codegen::cost::gemm_plan_seconds(request, launch, &facts, GemmReads::NONE).unwrap().unwrap();
+            (secs * limits.clock_mhz as f64 * 1e6).ceil() as u128
+        };
+        let choices = [(&measured, price(&req, &plan)), (&alternate, price(&narrow, &tiled))];
+        let floors = choices.map(|(e, _)| e.bound.cycles().unwrap());
+        let [first, second] = [0, 1].map(|i| choices[i].1.max(floors[i]));
+        let best = usize::from(second < first);
+        let choice = crate::codegen::floor::certify_choice(&choices, best).unwrap();
+        assert_eq!((choice.lower, choice.price), (floors[0].min(floors[1]), first.min(second)));
+        assert!(crate::codegen::floor::certify_choice(&choices, 1 - best).is_err());
         for (in_dt, in_k) in [(Bt::U8, 128u64), (Bt::F4E2M1Fn, 256u64)] {
             validate_stage4_launch_against_abi(
                 &k.formal_abi,

@@ -2962,7 +2962,7 @@ fn grouped_products_use_only_their_assigned_tokens() {
         }
         let (k, n) = (k as usize, n as usize);
         let result = run(&compiled, &input);
-        let (mut y, mut dx, mut dw) = [8 * n, 8 * k, 3 * k * n].map(|len| vec![0.0; batches as usize * len]);
+        let [mut y, mut dx, mut dw] = [8 * n, 8 * k, 3 * k * n].map(|len| vec![0.0; batches as usize * len]);
         for (batch, lengths) in lengths.iter().enumerate().take(batches as usize) {
             let mut at = 0;
             for (group, &len) in lengths.iter().enumerate() {

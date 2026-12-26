@@ -1,7 +1,7 @@
 //! Unified exact roofline/chain lower-bound algebra (aligned with `nvgpu-lean` `NV.Bounds`) and
 //! regularized probabilistic residual calibration (`(mu_seconds, sigma_seconds)`).
 //!
-//! Hardware capacities come from `NvgpuLeanFacts` and the architecture catalog's FP4 rates.
+//! Hardware capacities come from `NvgpuLeanFacts`.
 //! Rational rate arithmetic uses exact `u128` GCD reduction so
 //! `ExactRate::per_second` preserves `units * (clock_mhz * 1_000_000) == units_per_sec * cycles`.
 
@@ -489,14 +489,7 @@ impl SkuBounds {
             })
         };
 
-        // The architecture records dense FLOPs/SM/clock. A tensor core
-        // multiply-add is two FLOPs. K96 has a distinct issue rate and
-        // cannot be credited to the ordinary K64 instruction.
-        let architecture = facts.target_isa.as_deref().and_then(crate::catalog::architecture_for);
-        let fp4 = |mode: &str| {
-            let flops = architecture.as_ref()?.rates.tensor_rates.get(mode)?;
-            mac_res(mode, Some(flops / 2))
-        };
+        let (fp4, k96) = facts.packed_rates();
 
         let issue = PipeResource {
             name: "issue".into(),
@@ -535,8 +528,8 @@ impl SkuBounds {
             tensor_macs_16: mac_res("16bit", facts.tensor_fma_per_cycle_16),
             tensor_macs_tf32: mac_res("tf32", facts.tensor_fma_per_cycle_tf32),
             tensor_macs_8: mac_res("8bit", facts.tensor_fma_per_cycle_8),
-            tensor_macs_4: fp4("nvfp4"),
-            tensor_macs_4_k96: fp4("nvfp4_k96"),
+            tensor_macs_4: mac_res("nvfp4", fp4),
+            tensor_macs_4_k96: mac_res("nvfp4_k96", k96),
             tensor_macs_f64: mac_res("f64", facts.tensor_fma_per_cycle_f64),
             issue,
             pipes,

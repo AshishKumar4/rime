@@ -417,6 +417,20 @@ fn copies_to_the_host_go_on_the_stream_and_wait_for_nothing() {
     let want: Vec<u8> = values[2..6].iter().flat_map(|value| value.to_le_bytes()).collect();
     assert_eq!(bytes, want);
     assert!(staging.copy_from(&mut stream, &copy, 60, 8).is_err());
+    // Increasing payloads that fit the same pinned allocation must not
+    // accumulate a new buffer for every slightly larger set of weights.
+    driver.journal();
+    driver.seen.clear();
+    let expected: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    for bytes in 33..=64 {
+        let staging = gpu.transfer_staging(bytes).unwrap();
+        staging.copy_from(&mut stream, &copy, 0, bytes).unwrap();
+        stream.synchronize().unwrap();
+        // SAFETY: the DMA initialized precisely these bytes and is over.
+        let found = unsafe { staging.bytes(bytes) };
+        assert_eq!(found, &expected[..bytes]);
+    }
+    assert_eq!(driver.journal().iter().filter(|line| line.starts_with("pin ")).count(), 1);
     driver.assert_no_misuse();
 }
 

@@ -691,7 +691,10 @@ CUresult CUDAAPI cuMemcpyDtoHAsync(void* to, CUdeviceptr from, size_t bytes, CUs
 CUresult CUDAAPI cuMemcpyPeerAsync(CUdeviceptr to, CUcontext target, CUdeviceptr from, CUcontext source,
                                    size_t bytes, CUstream stream) {
     Guard guard(lock);
-    if (current != source || find(from)->context != source || find(to)->context != target)
+    const Block* input = find(from);
+    const Block* output = find(to);
+    if (!input || !output) return CUDA_ERROR_INVALID_VALUE;
+    if (current != source || input->context != source || output->context != target)
         return CUDA_ERROR_INVALID_CONTEXT;
     return submit(stream, [=] {
         touch("peer", from);
@@ -712,6 +715,8 @@ CUresult CUDAAPI cuMemcpyDtoDAsync(CUdeviceptr to, CUdeviceptr from, size_t byte
 // The host's pinned memory is the host's here, at the same address for the device.
 CUresult CUDAAPI cuMemHostAlloc(void** host, size_t bytes, unsigned int) {
     if (!current) return CUDA_ERROR_INVALID_CONTEXT;
+    Guard guard(lock);
+    note("pin ", bytes);
     *host = std::malloc(bytes == 0 ? 1 : bytes);
     return *host ? CUDA_SUCCESS : CUDA_ERROR_OUT_OF_MEMORY;
 }

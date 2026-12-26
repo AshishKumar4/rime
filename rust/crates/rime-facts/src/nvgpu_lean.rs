@@ -341,6 +341,20 @@ pub struct NvgpuLeanFacts {
 }
 
 impl NvgpuLeanFacts {
+    /// Dense multiply-adds per SM per clock, by the instruction used.
+    /// The exported FP4 fact is for `tcgen05` with K64. SM120 uses the
+    /// consumer `mma.sync` path with twice the FP8 operations per issue.
+    /// B300 K96 issues three halves the K64 work per instruction.
+    pub(crate) fn packed_rates(&self) -> (Option<i64>, Option<i64>) {
+        let arch = self.target_isa.as_deref().and_then(crate::catalog::capability);
+        let ordinary = match arch {
+            Some((12, 0 | 1)) => self.tensor_fma_per_cycle_8.map(|v| v * 2),
+            _ => self.tensor_fma_per_cycle_4,
+        }.filter(|&v| v > 0);
+        let deep = ordinary.filter(|_| arch == Some((10, 3))).map(|v| v * 3 / 2);
+        (ordinary, deep)
+    }
+
     /// Derives per-clock SM tensor FLOP rates (`2 * fmaPerCycle`) directly from the SKU facts.
     pub fn tensor_flop_rates(&self) -> BTreeMap<String, i64> {
         let mut out = BTreeMap::new();
@@ -353,8 +367,12 @@ impl NvgpuLeanFacts {
         if let Some(v) = self.tensor_fma_per_cycle_8.filter(|&v| v > 0) {
             out.insert("8bit".into(), 2 * v);
         }
-        if let Some(v) = self.tensor_fma_per_cycle_4.filter(|&v| v > 0) {
+        let (ordinary, deep) = self.packed_rates();
+        if let Some(v) = ordinary {
             out.insert("nvfp4".into(), 2 * v);
+        }
+        if let Some(v) = deep {
+            out.insert("nvfp4_k96".into(), 2 * v);
         }
         out
     }
