@@ -349,6 +349,9 @@ struct Op {
     ticket: bool,
     /// Of a store into shared memory in a loop, whether it stores what global loads brought, as it came ([`as_loaded`]).
     as_loaded: bool,
+    /// The second of two independent global loads, on both loads and
+    /// the stores that consume the pair.
+    packet: Option<usize>,
     /// A straight-line run of register instructions in a loop, on its first instruction only.
     arithmetic: Option<Box<Arithmetic>>,
 }
@@ -363,6 +366,67 @@ struct Arithmetic {
     meets: bool,
     inputs: Vec<u32>,
     outputs: Vec<u32>,
+}
+
+/// Identify vectors whose *entire* payload was loaded together. A conversion
+/// carries its load only when all its inputs are from that one instruction.
+/// The two loads and conversions must run in one straight line, in the store's
+/// loop, with the same predicate. At execution the warp also checks that this
+/// turn issued the packet for every lane storing it.
+fn mark_packets(ops: &mut [Op], loops: &[Loop], registers: usize) {
+    let mut loaded = vec![None; registers];
+    let mut packed = vec![None; registers];
+    for pc in 0..ops.len() {
+        let op = &ops[pc];
+        let converted = match op.inst {
+            PtxInst::Scalar { op: ScalarOp::CvtBf16x2F32 | ScalarOp::CvtF16x2F32, .. } => {
+                let source = loaded[op.srcs[0] as usize];
+                source.filter(|_| op.srcs.iter().all(|r| loaded[*r as usize] == source))
+            }
+            _ => None,
+        };
+        let load = matches!(op.inst, PtxInst::Load { space: Space::Global, .. });
+        for &dst in &op.defs {
+            loaded[dst as usize] = load.then_some(pc);
+            packed[dst as usize] = converted.map(|from| (from, pc));
+        }
+        let PtxInst::Store { space: Space::Shared, src, .. } = &op.inst else { continue };
+        let mut first = pc;
+        let mut second = 0;
+        let mut last = 0;
+        for part in src {
+            let Some((from, made)) = packed[reg_of(part) as usize] else {
+                first = pc;
+                break;
+            };
+            first = first.min(from);
+            second = second.max(from);
+            last = last.max(made);
+        }
+        if second != first + 1 || !loops.iter().any(|l| l.contains(pc))
+            || loops.iter().any(|l| l.contains(pc) != l.contains(first))
+        {
+            continue;
+        }
+        let (a, b) = (&ops[first], &ops[second]);
+        if ops[first..=last].iter().enumerate().any(|(i, op)| {
+            op.stmt != a.stmt + i || matches!(op.inst, PtxInst::Bra { .. } | PtxInst::Ret)
+                || op.guard.as_ref().is_some_and(|p| a.guard.as_ref() != Some(p))
+                || a.guard.as_ref().is_some_and(|p| op.defs.contains(&p.pred))
+        }) || a.guard != b.guard || a.defs.iter().any(|r| b.uses.contains(r) || b.defs.contains(r)) {
+            continue;
+        }
+        let (PtxInst::Load { addr: x, ty: tx, dst: dx, .. }, PtxInst::Load { addr: y, ty: ty_, dst: dy, .. })
+            = (&a.inst, &b.inst) else { continue };
+        let bytes = if x.offset <= y.offset { tx.bytes() * dx.len() as u32 } else { ty_.bytes() * dy.len() as u32 };
+        if x.base == y.base && x.offset.abs_diff(y.offset) >= u64::from(bytes) {
+            ops[pc].packet = Some(second);
+            ops[first].packet = Some(second);
+            ops[first].around = Around::new(loops, first);
+            ops[second].packet = Some(second);
+            ops[second].around = Around::new(loops, second);
+        }
+    }
 }
 
 /// Whether the statements of `body` that write `reg` all load it from global memory, or move into it what such
@@ -576,7 +640,7 @@ impl<'a> Program<'a> {
             let (differs, around) = (false, Around::default());
             ops.push(Op {
                 guard, inst, target, repeats, counts: false, uses, defs, stmt: index, plain, srcs, differs, decides, around,
-                ticket: false, as_loaded: false, arithmetic: None,
+                ticket: false, as_loaded: false, packet: None, arithmetic: None,
             });
         }
         // A register that nothing writes holds what the GPU leaves undefined, on every path that reads it.
@@ -628,6 +692,7 @@ impl<'a> Program<'a> {
         let steals_tiles = uses(|inst| matches!(inst, PtxInst::ClcTryCancel { .. }));
         let votes = uses(|inst| matches!(inst, PtxInst::VoteBallot { .. }));
         let n_regs = names.count as usize;
+        mark_packets(&mut ops, &loops, n_regs);
         let mut constants: Vec<_> = names.constants.into_iter().map(|(constant, reg)| (reg, constant)).collect();
         // As the program names them, which is how the first that is wrong is reported.
         constants.sort_unstable_by_key(|(reg, _)| *reg);
@@ -1948,8 +2013,10 @@ struct Warp {
     copy_bytes: u32,
     groups: u32,
     copies_of_lane_0: Stages,
-    /// Lane 0's ordinary stores into shared memory, by statement.
+    /// Ordinary stores into shared memory, by statement.
     fills: BTreeMap<usize, Fills>,
+    /// Loads actually issued, by program location: loop turn and participating lanes.
+    packets: BTreeMap<usize, (u64, u32)>,
     /// The first global store since the last load from tensor memory; `None` before any store.
     drained: Option<Drained>,
     store_runs: LaneRuns,
@@ -1993,6 +2060,8 @@ struct Stages {
 struct Fills {
     stages: Stages,
     epoch: u32,
+    /// A lane that supplied data, which may follow zero-filled lanes.
+    observer: usize,
     /// Whether tensor cores read any of it: otherwise it is no stage of theirs.
     feeds_products: bool,
 }
@@ -2050,6 +2119,7 @@ impl Warp {
             groups: 0,
             copies_of_lane_0: Stages::default(),
             fills: BTreeMap::new(),
+            packets: BTreeMap::new(),
             drained: None,
             store_runs: LaneRuns::default(),
             open: vec![(0, 0); pages],
@@ -3669,6 +3739,7 @@ impl<'a> Machine<'a> {
         let mut merging = (usize::MAX, 0);
         let mut vals = Vec::with_capacity(src.len());
         let mut staged = false;
+        let mut observed = false;
         for lane in lanes(mask) {
             let place = (c, w, lane);
             vals.clear();
@@ -3686,8 +3757,34 @@ impl<'a> Machine<'a> {
                 self.check_aligned(at, total)?;
             }
             let span = self.shared_span(at, total)?;
-            if lane == 0 && vals.iter().any(|val| self.program.is_loaded(*val)) {
-                self.note_fill((c, w), pc, (at, total));
+            if !observed && vals.iter().any(|val| self.program.is_loaded(*val)) {
+                let warp = &self.ctas[c].warps[w];
+                let paired = self.program.ops[pc].packet.is_some_and(|second| {
+                    let turn = self.program.ops[second].around.turn(&warp.laps);
+                    (second - 1..=second).all(|i| warp.packets.get(&i).is_some_and(|&(issued, participating)| {
+                        issued == turn && mask & !participating == 0
+                    })) && lanes(mask).all(|lane| {
+                        let mut halves = [false; 2];
+                        for reg in src {
+                            // Val::by is the instruction number plus one.
+                            let by = warp.regs.get(reg_of(reg), lane).by as usize;
+                            if by == second {
+                                halves[0] = true;
+                            } else if by == second + 1 {
+                                halves[1] = true;
+                            } else {
+                                return false;
+                            }
+                        }
+                        halves == [true, true]
+                    })
+                });
+                // The warp may pad different lanes on successive turns.
+                // Identify the stage by the physical store, including that
+                // padding, and follow the loaded word for consumption.
+                let stage = places.as_ref().map_or(at, |p| lanes(mask).fold(at, |lo, l| lo.min(p.at[l])));
+                self.note_fill((c, w, lane), pc, (stage, at, total), paired);
+                observed = true;
             }
             if footprint.is_none() {
                 self.check_write(c, self.agent(c, w, lane, Proxy::Generic), (at, total), None)?;
@@ -4172,6 +4269,7 @@ impl<'a> Machine<'a> {
         let laps = self.ctas[c].warps[w].laps.clone();
         let batch = Batch {
             closed_by,
+            paired: false,
             stage: at,
             end,
             bytes,
@@ -4219,6 +4317,7 @@ impl<'a> Machine<'a> {
         let laps = warp.laps.clone();
         warp.copy_batch = Some(Batch {
             closed_by: pc,
+            paired: false,
             stage: at,
             end: at + 16,
             bytes: 16,
@@ -4247,9 +4346,11 @@ impl<'a> Machine<'a> {
         *cta.copied.entry((pc, warp.groups)).or_default() += std::mem::take(&mut warp.copy_bytes);
     }
 
-    /// An ordinary store by lane 0 of a warp about to write `bytes` it loaded from global memory at `at`. Tensor
+    /// An ordinary store by a warp about to write `bytes` it loaded from global memory at `at`. Tensor
     /// cores may read what it fills; such a batch is complete once they have.
-    fn note_fill(&mut self, (c, w): (usize, usize), pc: usize, (at, bytes): (u32, u32)) {
+    fn note_fill(
+        &mut self, (c, w, lane): (usize, usize, usize), pc: usize, (stage, at, bytes): (u32, u32, u32), paired: bool,
+    ) {
         let last = (at as usize / 4, (self.warp_comp(c, w), self.ctas[c].warps[w].now));
         // Changing what a load brought is work on its stage, not another stage.
         let loaded = |write: Access| {
@@ -4265,18 +4366,20 @@ impl<'a> Machine<'a> {
         let warp = &mut self.ctas[c].warps[w];
         let epoch = warp.epoch;
         let mut fills = warp.fills.remove(&pc).unwrap_or_default();
+        fills.observer = lane;
         let open = fills.epoch == epoch;
         if let Some(batch) = fills.stages.batches.last_mut().filter(|_| open) {
-            batch.stage = batch.stage.min(at);
-            batch.end = batch.end.max(at + bytes);
+            batch.paired &= paired;
+            batch.stage = batch.stage.min(stage);
+            batch.end = batch.end.max(stage + bytes);
             batch.bytes += bytes;
             if let Some(end) = fills.stages.last.last_mut() {
                 *end = last;
             }
         } else {
-            let fed = |i: &usize| self.used_up((c, w, 0), fills.stages.last[*i]).1;
+            let fed = |i: &usize| self.used_up((c, w, lane), fills.stages.last[*i]).1;
             fills.feeds_products |= fills.stages.live.iter().any(fed);
-            let mut live = self.still_live((c, w, 0), &fills.stages);
+            let mut live = self.still_live((c, w, lane), &fills.stages);
             let nth = fills.stages.batches.len();
             let used = live.first().copied().unwrap_or(nth) as u32;
             let queue = self.fill_comp(c, w);
@@ -4285,8 +4388,9 @@ impl<'a> Machine<'a> {
             fills.epoch = epoch;
             fills.stages.batches.push(Batch {
                 closed_by: pc,
-                stage: at,
-                end: at + bytes,
+                paired,
+                stage,
+                end: stage + bytes,
                 bytes,
                 done: (queue, nth as u32 + 1),
                 needed: known.clone(),
@@ -4405,7 +4509,7 @@ impl<'a> Machine<'a> {
         for (c, cta) in self.ctas.iter().enumerate() {
             for (w, warp) in cta.warps.iter().enumerate() {
                 for (pc, fills) in &warp.fills {
-                    let feeds = |i: &usize| self.used_up((c, w, 0), fills.stages.last[*i]).1;
+                    let feeds = |i: &usize| self.used_up((c, w, fills.observer), fills.stages.last[*i]).1;
                     if fills.feeds_products || fills.stages.live.iter().any(feeds) {
                         fed.insert((c, w, *pc));
                     }
@@ -5851,6 +5955,11 @@ impl<'a> Machine<'a> {
         ty: PtxType,
         (dst, addr): (&[u32], &Addr<u32>),
     ) -> Step<()> {
+        if self.program.ops[pc].packet.is_some() {
+            let warp = &mut self.ctas[c].warps[w];
+            let turn = self.program.ops[pc].around.turn(&warp.laps);
+            warp.packets.insert(pc, (turn, mask));
+        }
         let warp = self.warp_comp(c, w) as usize;
         let bytes = ty.bytes();
         let total = bytes * dst.len() as u32;

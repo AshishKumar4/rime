@@ -1590,9 +1590,6 @@ fn try_recognize_attention(
     if let AttentionMask::SlidingWindow { window_size } = mask {
         attrs.push(("window_size".to_owned(), AttrVal::I64(i64::from(window_size))));
     }
-    if value_dim != head_dim {
-        attrs.push(("value_dim".to_owned(), AttrVal::I64(value_dim as i64)));
-    }
     if gqa_ratio > 1 {
         attrs.push(("gqa_ratio".to_owned(), AttrVal::I64(gqa_ratio as i64)));
     }

@@ -239,6 +239,7 @@ const fn is_free(rule: DimConstraint) -> bool {
         rule,
         DimConstraint::AnyPos
             | DimConstraint::AtLeast(_)
+            | DimConstraint::AtLeastMultipleOf { .. }
             | DimConstraint::MultipleOf(_)
             | DimConstraint::LogicalMultipleOf(_)
     )
@@ -267,6 +268,7 @@ fn source_of(rule: DimConstraint) -> Option<(DimRef, u64)> {
         )),
         DimConstraint::AnyPos
         | DimConstraint::AtLeast(_)
+        | DimConstraint::AtLeastMultipleOf { .. }
         | DimConstraint::MultipleOf(_)
         | DimConstraint::LogicalMultipleOf(_)
         | DimConstraint::Fixed(_)
@@ -333,6 +335,7 @@ fn free_dims(abi: &FormalKernelAbi) -> Vec<FreeDim> {
                     (u64::from(m) / gcd(m.into(), pack_of(abi, at)), 1)
                 }
                 DimConstraint::AtLeast(least) => (1, least.into()),
+                DimConstraint::AtLeastMultipleOf { min, mul } => (mul.into(), min.into()),
                 _ => (1, 1),
             };
             FreeDim { at, step, least, tile: None, cluster_tiles: 1, in_grid: false }
@@ -773,6 +776,11 @@ fn min_dim_lower_bound(constraint: Option<&DimConstraint>) -> i128 {
     match constraint {
         Some(DimConstraint::Fixed(v)) => i128::from((*v).max(1)),
         Some(DimConstraint::MultipleOf(v)) | Some(DimConstraint::AtLeast(v)) => i128::from((*v).max(1)),
+        Some(DimConstraint::AtLeastMultipleOf { min, mul }) => {
+            let m = u64::from((*mul).max(1));
+            let lo = u64::from((*min).max(1)).div_ceil(m) * m;
+            i128::from(lo)
+        }
         _ => 1,
     }
 }
@@ -2169,12 +2177,11 @@ impl Audit<'_> {
 mod tests {
     use super::*;
     use crate::codegen::pipeline::OverlapRule;
-    use crate::codegen::reduction::ReductionIoDType;
     use rime_facts::TargetSm;
     use crate::codegen::abi::{FormalScratchSpec, decode_formal_abi, dtype_bit, encode_formal_abi};
     use crate::codegen::attention::{
         AttentionCodegenSpec, AttentionDirection, AttentionMask, AttentionPlanRequest, GRADIENTS_MADE, AttentionScheduleKind, AttentionSurface,
-        QsaAttentionSpec, emit_attention_ptx, emit_qsa_attention_fwd_ptx,
+        emit_attention_ptx,
     };
     use crate::codegen::gemm::{GemmCodegenSpec, emit_gemm_ptx};
     use crate::codegen::inst::{Guard, Imm, Operand, PtxInst, PtxStmt, ScalarOp, parse_ptx_body};
@@ -2986,19 +2993,33 @@ mod tests {
 
     /// The body of that block, which takes its second operand from the descriptor `second` puts in `%rd5`.
     fn wgmma_body(fill: &str, publish: &str, second: &str) -> String {
+        let tile = format!(
+            "mov.u32 %r2, 0;
+             L_FILL: add.u32 %r3, %r1, %r2;
+             {fill}
+             add.u32 %r2, %r2, 16;
+             setp.lt.u32 %p0, %r2, 64;
+             @%p0 bra L_FILL;"
+        );
+        wgmma_tiles("", &tile, publish, second, 1)
+    }
+
+    fn wgmma_tiles(setup: &str, tile: &str, publish: &str, second: &str, turns: u32) -> String {
         let (lbo, sbo) = swizzle_lbo_sbo(SwizzleMode::B128);
         let desc = encode_smem_matrix_desc(0, lbo, sbo, 0, SwizzleMode::B128);
+        let repeat = if turns > 1 {
+            format!("bar.sync 0; add.u32 %r7, %r7, 1; setp.lt.u32 %p7, %r7, {turns}; @%p7 bra L_TURN;")
+        } else {
+            String::new()
+        };
         format!(
             "ld.param.u64 %rd0, [out];
              ld.param.u64 %rd1, [in];
              mov.u32 %r0, %tid.x;
              mul.lo.u32 %r1, %r0, 64;
-             mov.u32 %r2, 0;
-             L_FILL: add.u32 %r3, %r1, %r2;
-             {fill}
-             add.u32 %r2, %r2, 16;
-             setp.lt.u32 %p0, %r2, 64;
-             @%p0 bra L_FILL;
+             {setup}
+             mov.u32 %r7, 0;
+             L_TURN: {tile}
              {publish}
              mov.f32 %f0, 0f00000000; mov.f32 %f1, %f0; mov.f32 %f2, %f0; mov.f32 %f3, %f0;
              mov.u64 %rd2, {desc};
@@ -3007,6 +3028,7 @@ mod tests {
              wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {{%f0, %f1, %f2, %f3}}, %rd2, %rd5, 1, 1, 1, 0, 0;
              wgmma.commit_group.sync.aligned;
              wgmma.wait_group.sync.aligned 0;
+             {repeat}
              mov.u32 %r4, %ctaid.x;
              mul.lo.u32 %r4, %r4, 128;
              add.u32 %r4, %r4, %r0;
@@ -5937,6 +5959,49 @@ mod tests {
             });
             assert!(broken.contains(&OverlapRule::LoadsInFlight), "{target:?}: {broken:?}");
         }
+
+        // A pair held over from outside the loop cannot supply overlap
+        // for the other two words, which arrive one at a time every turn.
+        for (together, hoisted, pad_from) in [
+            (true, false, None), (false, false, None), (false, true, None),
+            (false, false, Some(0)), (false, false, Some(1)),
+        ] {
+            let setup = if hoisted {
+                "ld.global.v2.f32 {%f4,%f5}, [%rd1];
+                 ld.global.v2.f32 {%f6,%f7}, [%rd1+8];
+                 cvt.rn.bf16x2.f32 %r8, %f5, %f4;
+                 cvt.rn.bf16x2.f32 %r9, %f7, %f6;"
+            } else { "" };
+            let mut tile = String::new();
+            for offset in [0, 16, 32, 48] {
+                let first = "ld.global.v4.f32 {%f4,%f5,%f6,%f7}, [%rd1];";
+                let next = "ld.global.v4.f32 {%f8,%f9,%f10,%f11}, [%rd1+16];";
+                let pack = "cvt.rn.bf16x2.f32 %r8, %f5, %f4;
+                            cvt.rn.bf16x2.f32 %r9, %f7, %f6;";
+                if hoisted {
+                    tile += "ld.global.v2.f32 {%f8,%f9}, [%rd1+16];
+                             cvt.rn.bf16x2.f32 %r10, %f9, %f8;
+                             ld.global.v2.f32 {%f10,%f11}, [%rd1+24];";
+                } else {
+                    let (a, b) = if together { (next, pack) } else { (pack, next) };
+                    tile += &format!("{first} {a} {b} cvt.rn.bf16x2.f32 %r10, %f9, %f8;");
+                }
+                tile += "cvt.rn.bf16x2.f32 %r11, %f11, %f10;";
+                if let Some(turn) = pad_from {
+                    tile += "mov.u32 %r6, %laneid; setp.eq.u32 %p6, %r6, 0;";
+                    tile += &format!("setp.ge.u32 %p5, %r7, {turn}; and.pred %p6, %p6, %p5;");
+                    for reg in 8..12 {
+                        tile += &format!("@%p6 mov.b32 %r{reg}, 0;");
+                    }
+                }
+                tile += &format!("st.shared.v4.b32 [%r1+{offset}], {{%r8,%r9,%r10,%r11}};\n");
+            }
+            let code = wgmma_tiles(setup, &tile, "fence.proxy.async.shared::cta; bar.sync 0;", "mov.u64 %rd5, %rd2;", 2);
+            let result = audited(TargetSm::Sm90a, 1, code).unwrap();
+            let serial = result.defects.iter().any(|d| d.rule == OverlapRule::LoadsInFlight);
+            assert_eq!(serial, !together);
+            assert!(!result.defects.iter().any(|d| d.rule == OverlapRule::LiveBuffers));
+        }
     }
 
     #[test]
@@ -5957,45 +6022,39 @@ mod tests {
         assert_eq!(broken, [OverlapRule::NeededWaits]);
     }
 
-    /// Copies, scores and values of three key tiles at once, in tensor memory.
-    fn qsa(target_sm: TargetSm) -> GeneratedKernel {
-        let req = AttentionPlanRequest {
-            kind: AttentionScheduleKind::QsaForward,
+    /// Copies, scores and values of key tiles in flight together (`emit_attention_ptx`).
+    fn prefill_attention(target_sm: TargetSm) -> GeneratedKernel {
+        let is_blackwell = target_sm == TargetSm::Sm100a;
+        let spec = AttentionCodegenSpec {
+            symbol: format!("rime_protocol_attn_{target_sm:?}").to_lowercase(),
+            target_sm,
+            direction: AttentionDirection::Forward,
             dtype: MmaDType::Bf16,
-            batch: 1,
-            seq_q: 1024,
-            seq_kv: 1024,
-            num_q_heads: 8,
-            num_kv_heads: 2,
+            block_q: if is_blackwell { 128 } else { 64 },
+            block_kv: 64,
             head_dim: 64,
             value_dim: 64,
-            page_size: 0,
+            stages: if is_blackwell { 3 } else { 2 },
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
             mask: AttentionMask::Causal,
             softcap: false,
-            has_sinks: false,
-            has_doc_ids: false,
-            accurate: false,
-            uses_pdl: false,
-            requested_block_q: 0,
-            requested_block_kv: 0,
-            requested_stages: 0,
-            requested_splits: 0,
-            keeps_probabilities: false,
-            staged_key_bytes: 0,
-            values_in_key: false,
-            makes: GRADIENTS_MADE,
-            split_grads: false,
+            gqa_ratio: 1,
+            swizzle: if is_blackwell { SwizzleMode::B128 } else { SwizzleMode::None },
+            surface: AttentionSurface::default(),
+            kv_splits: 1,
+            packed_heads: 1,
         };
-        let spec = QsaAttentionSpec { target_sm, io_dtype: ReductionIoDType::Bf16, req };
-        emit_qsa_attention_fwd_ptx(spec).expect("a legal kernel")
+        emit_attention_ptx(&spec).expect("a legal attention kernel")
     }
 
     #[test]
     fn dependent_products_of_different_tiles_overlap() {
-        let target = TargetSm::Sm100a;
-        let clean = qsa(target);
-        assert!(clean.known_defects.is_empty());
-        let broken = newly_broken(&clean, target, |stmts, _| {
+        let ampere = prefill_attention(TargetSm::Sm80);
+        assert!(ampere.known_defects.is_empty());
+        let broken = newly_broken(&ampere, TargetSm::Sm80, |stmts, _| {
             for stmt in stmts.iter_mut() {
                 if let Some(PtxInst::CpAsyncWait { pending }) = inst_mut(stmt) {
                     *pending = 0;
@@ -6003,14 +6062,21 @@ mod tests {
             }
         });
         assert!(broken.contains(&OverlapRule::LoadsInFlight), "{broken:?}");
+
+        let target = TargetSm::Sm100a;
+        let clean = prefill_attention(target);
+        assert!(clean.known_defects.is_empty());
         let broken = newly_broken(&clean, target, |stmts, _| {
-            // Wait for the values of a tile before the scores of the next are multiplied.
-            let values = all(stmts, |i| matches!(i, PtxInst::Tcgen05Commit { .. }))[1];
+            // Wait for the values of a tile (`o_full`) before the scores of the next are multiplied.
+            let mma_loop = label(stmts, "L_MMA_LOOP");
+            let values = (mma_loop..stmts.len())
+                .find(|&i| matches!(inst(&stmts[i]), Some(PtxInst::Tcgen05Commit { .. })))
+                .expect("PV commit in MMA loop");
             insert(
                 stmts,
                 values + 1,
                 "L_MUTANT_WAIT:
-                 mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar_pv], %r_turn;
+                 mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar], %r_b;
                  @!%p_wait bra L_MUTANT_WAIT;",
             );
         });
