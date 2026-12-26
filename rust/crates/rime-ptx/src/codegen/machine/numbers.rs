@@ -12,8 +12,8 @@ use std::sync::atomic::AtomicBool;
 use super::shadow::PAGE;
 use super::values::{ALL_LANES, LANES, NOTHING, Out, Val, lanes};
 use super::{
-    BoxShape, Buffer, Coverage, GROUP_WARPS, Launch, Machine, PARAM_BASE, PARAM_SHIFT, ParamValue, Product, Program, Run,
-    Step, TMEM_COLUMNS, Watch, elem_bits, matrix,
+    BoxShape, Buffer, Coverage, GROUP_WARPS, Launch, Machine, PARAM_BASE, PARAM_SHIFT, ParamValue, Product, Program,
+    Run, Step, TMEM_COLUMNS, TensorMapTarget, Watch, elem_bits, matrix,
 };
 use crate::codegen::abi::GridDimRule;
 use crate::codegen::inst::{
@@ -123,7 +123,7 @@ pub fn run(
                     return Err(format!("`{name}` is of {bytes} bytes, which no buffer {} has", map.buffer));
                 }
                 maps.insert(nth, map);
-                ParamValue::TensorMap(map.shape())
+                ParamValue::TensorMap(map.shape(), TensorMapTarget::Numerical)
             }
         };
         params.push(((*name).to_string(), value));
@@ -458,6 +458,19 @@ impl Numbers {
                     }
                 }
             }
+            PtxInst::TmaStore { map, coords, src } => {
+                for lane in lanes(mask) {
+                    let map = self.maps[&(((held(lane, *map)? ^ PARAM_BASE) >> PARAM_SHIFT) as usize)];
+                    let to_coords: Vec<i64> =
+                        coords.iter().map(|at| known(lane, at).map(|at| i64::from(at as i32))).collect::<Step<_>>()?;
+                    let from_smem = machine.shared_addr((c, w, lane), src)?;
+                    let smem_byte = |addr: u32| -> Step<u8> {
+                        let word = machine.known(machine.ctas[c].smem.val(addr as usize / 4), "a number")?;
+                        Ok(((word >> (8 * (addr % 4))) & 0xff) as u8)
+                    };
+                    map.write(&mut self.buffers[map.buffer], &to_coords, from_smem, smem_byte)?;
+                }
+            }
             PtxInst::TmaReduceAdd { map, coords, src } => {
                 for lane in lanes(mask) {
                     let map = self.maps[&(((held(lane, *map)? ^ PARAM_BASE) >> PARAM_SHIFT) as usize)];
@@ -465,6 +478,28 @@ impl Numbers {
                         coords.iter().map(|at| known(lane, at).map(|at| i64::from(at as i32))).collect::<Step<_>>()?;
                     let from = machine.shared_addr((c, w, lane), src)?;
                     map.add_into(&mut self.buffers[map.buffer], &to, from, &|at| machine.shared_byte(c, at))?;
+                }
+            }
+            PtxInst::StMatrix { trans, addr, src } => {
+                for (nth, reg) in src.iter().enumerate() {
+                    let words = row(&mut |lane| held(lane, *reg))?;
+                    for r in 0..8usize {
+                        let at = machine.shared_addr((c, w, 8 * nth + r), addr)?;
+                        let mut bytes = [0u8; 16];
+                        if *trans {
+                            let (pair, half) = (r / 2, r % 2);
+                            for h in 0..8usize {
+                                let v = ((words[h * 4 + pair] >> (16 * half)) & 0xffff) as u16;
+                                bytes[2 * h..2 * h + 2].copy_from_slice(&v.to_le_bytes());
+                            }
+                        } else {
+                            for pair in 0..4usize {
+                                let v = words[r * 4 + pair] as u32;
+                                bytes[4 * pair..4 * pair + 4].copy_from_slice(&v.to_le_bytes());
+                            }
+                        }
+                        results.shared.push((c, at, bytes.to_vec()));
+                    }
                 }
             }
             PtxInst::LdMatrix { trans, dst, addr } => {
@@ -796,6 +831,38 @@ impl TensorMap {
                         let own = &mut buffer[byte_off..][..4];
                         let sum = f32::from_le_bytes([own[0], own[1], own[2], own[3]]) + f32::from_bits(add);
                         own.copy_from_slice(&sum.to_le_bytes());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write(
+        &self,
+        buffer: &mut [u8],
+        to_coords: &[i64],
+        from_smem: u32,
+        mut smem_byte: impl FnMut(u32) -> Step<u8>,
+    ) -> Step<()> {
+        if !(1..=4).contains(&self.rank) || to_coords.len() != usize::from(self.rank) {
+            return Err(format!("TMA store with {} coords on rank-{} map", to_coords.len(), self.rank));
+        }
+        let bytes = self.element_bytes;
+        let box_cols = self.box_dims[0];
+        for b3 in 0..self.box_dims[3] {
+            for b2 in 0..self.box_dims[2] {
+                for b1 in 0..self.box_dims[1] {
+                    let row = (b3 * self.box_dims[2] + b2) * self.box_dims[1] + b1;
+                    for b0 in 0..box_cols {
+                        let Some(byte_off) = self.box_coords(to_coords, [b0, b1, b2, b3]) else {
+                            continue;
+                        };
+                        let first = semantics::box_address(self.swizzle, from_smem, row, box_cols * bytes, b0 * bytes);
+                        let dst = &mut buffer[byte_off..][..bytes as usize];
+                        for (i, byte) in dst.iter_mut().enumerate() {
+                            *byte = smem_byte(first + i as u32)?;
+                        }
                     }
                 }
             }
