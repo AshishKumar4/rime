@@ -284,6 +284,8 @@ fn try_fuse_batched_matmul(
             operands,
             results,
             estimated_saved_seconds: saved_seconds,
+            model_flops: 0.0,
+            hardware_flops: 0.0,
         };
         candidates.push((saved_seconds, n_rep, ord, candidate));
     };
