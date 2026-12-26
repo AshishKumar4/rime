@@ -2834,8 +2834,7 @@ pub(crate) fn verify_affine_scratch_coverage_classified(
 struct Linear2D {
     base_lo: u128,
     base_hi: u128,
-    row: u32,
-    stride: u128,
+    row: Option<(u32, u128)>,
     col: u32,
     scale: u128,
 }
@@ -2908,10 +2907,7 @@ fn join_val(a: AbsVal, b: AbsVal) -> AbsVal {
         ) if b1 == b2 => {
             let linear = match (lin1, lin2) {
                 (Some(x), Some(y))
-                    if x.row == y.row
-                        && x.stride == y.stride
-                        && x.col == y.col
-                        && x.scale == y.scale =>
+                    if x.row == y.row && x.col == y.col && x.scale == y.scale =>
                 {
                     Some(Linear2D {
                         base_lo: x.base_lo.min(y.base_lo),
@@ -2982,7 +2978,7 @@ impl AbsState {
         }
         for v in &mut self.regs {
             if let AbsVal::Ptr { linear: Some(lin), .. } = v
-                && (lin.row == reg || lin.col == reg)
+                && (lin.row.is_some_and(|(r, _)| r == reg) || lin.col == reg)
             {
                 *v = match *v {
                     AbsVal::Ptr { buf, lo, hi, align, .. } => {
@@ -3276,8 +3272,14 @@ impl AbsState {
                         hi: hi_s,
                         align: mul_pow2(a0, 1u64 << (sh as u32).min(63)),
                     };
-                    if let RegOrigin::SumLinear { row, stride, col } = o0 {
-                        new_origin = RegOrigin::ScaledLinear { row, stride, col, scale };
+                    match o0 {
+                        RegOrigin::SumLinear { row, stride, col } => {
+                            new_origin = RegOrigin::ScaledLinear { row, stride, col, scale };
+                        }
+                        RegOrigin::Alias(col) => {
+                            new_origin = RegOrigin::MulConst(col, scale);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -3329,10 +3331,28 @@ impl AbsState {
                     AbsVal::Ptr { buf, lo: pl, hi: ph, align: pa, linear: plin },
                     AbsVal::Int { lo: il, hi: ih, align: ia },
                 ) if ph.checked_add(ih).is_some_and(|s| s <= u64_max) => {
-                    let lin = if plin.is_none()
-                        && let RegOrigin::ScaledLinear { row, stride, col, scale } = o1
-                    {
-                        Some(Linear2D { base_lo: pl, base_hi: ph, row, stride, col, scale })
+                    let lin = if plin.is_none() {
+                        match o1 {
+                            RegOrigin::ScaledLinear { row, stride, col, scale }
+                                if row != dst && col != dst =>
+                            {
+                                Some(Linear2D {
+                                    base_lo: pl,
+                                    base_hi: ph,
+                                    row: Some((row, stride)),
+                                    col,
+                                    scale,
+                                })
+                            }
+                            RegOrigin::MulConst(col, scale) if col != dst => Some(Linear2D {
+                                base_lo: pl,
+                                base_hi: ph,
+                                row: None,
+                                col,
+                                scale,
+                            }),
+                            _ => None,
+                        }
                     } else {
                         None
                     };
@@ -3348,10 +3368,28 @@ impl AbsState {
                     AbsVal::Int { lo: il, hi: ih, align: ia },
                     AbsVal::Ptr { buf, lo: pl, hi: ph, align: pa, linear: plin },
                 ) if ph.checked_add(ih).is_some_and(|s| s <= u64_max) => {
-                    let lin = if plin.is_none()
-                        && let RegOrigin::ScaledLinear { row, stride, col, scale } = o0
-                    {
-                        Some(Linear2D { base_lo: pl, base_hi: ph, row, stride, col, scale })
+                    let lin = if plin.is_none() {
+                        match o0 {
+                            RegOrigin::ScaledLinear { row, stride, col, scale }
+                                if row != dst && col != dst =>
+                            {
+                                Some(Linear2D {
+                                    base_lo: pl,
+                                    base_hi: ph,
+                                    row: Some((row, stride)),
+                                    col,
+                                    scale,
+                                })
+                            }
+                            RegOrigin::MulConst(col, scale) if col != dst => Some(Linear2D {
+                                base_lo: pl,
+                                base_hi: ph,
+                                row: None,
+                                col,
+                                scale,
+                            }),
+                            _ => None,
+                        }
                     } else {
                         None
                     };
@@ -3510,19 +3548,30 @@ impl AbsState {
             return None;
         };
         if let Some(lin) = linear
-            && let (
-                AbsVal::Int { lo: rlo, hi: rhi, .. },
-                AbsVal::Int { lo: clo, hi: chi, .. },
-            ) = (self.regs[lin.row as usize], self.regs[lin.col as usize])
-            && let Some(lin_hi) = rhi
-                .checked_mul(lin.stride)
-                .and_then(|v| v.checked_add(chi))
-                .and_then(|v| v.checked_mul(lin.scale))
-                .and_then(|v| v.checked_add(lin.base_hi))
+            && let AbsVal::Int { lo: clo, hi: chi, .. } = self.regs[lin.col as usize]
         {
-            let lin_lo = lin.base_lo + (rlo * lin.stride + clo) * lin.scale;
-            lo = lo.max(lin_lo);
-            hi = hi.min(lin_hi);
+            let row_bounds = match lin.row {
+                None => Some((0u128, 0u128)),
+                Some((r, stride)) => match self.regs[r as usize] {
+                    AbsVal::Int { lo: rlo, hi: rhi, .. } => rlo
+                        .checked_mul(stride)
+                        .and_then(|lo_r| rhi.checked_mul(stride).map(|hi_r| (lo_r, hi_r))),
+                    _ => None,
+                },
+            };
+            if let Some((row_lo, row_hi)) = row_bounds
+                && let Some(lin_hi) = row_hi
+                    .checked_add(chi)
+                    .and_then(|v| v.checked_mul(lin.scale))
+                    .and_then(|v| v.checked_add(lin.base_hi))
+                && let Some(lin_lo) = row_lo
+                    .checked_add(clo)
+                    .and_then(|v| v.checked_mul(lin.scale))
+                    .and_then(|v| v.checked_add(lin.base_lo))
+            {
+                lo = lo.max(lin_lo);
+                hi = hi.min(lin_hi);
+            }
         }
         Some((buf, lo, hi, align))
     }
@@ -3670,30 +3719,51 @@ pub(crate) fn verify_reduction_bounds_sound(
             _ => {
                 let apply_step = |s: &mut AbsState| match &op.inst {
                     PtxInst::Scalar { op: sop, dst, .. } => s.eval_scalar(*sop, *dst, &op.srcs),
-                    PtxInst::Load { space: Space::Param, dst, addr, .. } => {
-                        let loaded = match s.regs[reg_of(&addr.base) as usize] {
-                            AbsVal::Param(idx) if addr.offset == 0 => {
-                                match launch.params.get(idx).map(|(_, v)| v) {
-                                    Some(ParamValue::Buffer { buffer, offset }) => AbsVal::Ptr {
-                                        buf: *buffer,
-                                        lo: u128::from(*offset),
-                                        hi: u128::from(*offset),
-                                        align: pow2_align(*offset),
-                                        linear: None,
-                                    },
-                                    Some(ParamValue::Word(w)) => AbsVal::Int {
-                                        lo: u128::from(*w),
-                                        hi: u128::from(*w),
-                                        align: pow2_align(*w),
-                                    },
-                                    _ => AbsVal::Top,
+                    PtxInst::Load { space: Space::Param, ty, dst, addr, .. } => {
+                        let loaded = if dst.len() == 1 {
+                            match s.regs[reg_of(&addr.base) as usize] {
+                                AbsVal::Param(idx) if addr.offset == 0 => {
+                                    match launch.params.get(idx).map(|(_, v)| v) {
+                                        Some(ParamValue::Buffer { buffer, offset })
+                                            if ty.bytes() == 8 =>
+                                        {
+                                            AbsVal::Ptr {
+                                                buf: *buffer,
+                                                lo: u128::from(*offset),
+                                                hi: u128::from(*offset),
+                                                align: pow2_align(*offset),
+                                                linear: None,
+                                            }
+                                        }
+                                        Some(ParamValue::Word(w)) => {
+                                            let val = match ty.bytes() {
+                                                1 => *w & 0xFF,
+                                                2 => *w & 0xFFFF,
+                                                4 => *w & u64::from(u32::MAX),
+                                                8 => *w,
+                                                _ => *w,
+                                            };
+                                            AbsVal::Int {
+                                                lo: u128::from(val),
+                                                hi: u128::from(val),
+                                                align: pow2_align(val),
+                                            }
+                                        }
+                                        _ => AbsVal::Top,
+                                    }
                                 }
+                                _ => AbsVal::Top,
                             }
-                            _ => AbsVal::Top,
+                        } else {
+                            AbsVal::Top
                         };
-                        let d = dst[0];
-                        s.invalidate(d);
-                        s.regs[d as usize] = loaded;
+                        for &d in &op.defs {
+                            s.invalidate(d);
+                            s.regs[d as usize] = AbsVal::Top;
+                        }
+                        if dst.len() == 1 {
+                            s.regs[dst[0] as usize] = loaded;
+                        }
                     }
                     _ => {
                         for &d in &op.defs {
