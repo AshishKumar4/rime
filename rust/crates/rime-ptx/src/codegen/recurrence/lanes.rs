@@ -34,8 +34,11 @@ pub(super) fn emit_inverse_norm(body: &mut Vec<String>, total: &str, eps_bits: u
     if accurate {
         body.push("sqrt.rn.f32 %f_inv, %f_inv;".into());
         body.push("div.rn.f32 %f_inv, 0f3f800000, %f_inv;".into());
-    } else {
+    } else if f32::from_bits(eps_bits) >= f32::MIN_POSITIVE {
+        // A normal positive epsilon bounds the sum of squares away from the subnormal range.
         body.push("rsqrt.approx.ftz.f32 %f_inv, %f_inv;".into());
+    } else {
+        body.push("rsqrt.approx.f32 %f_inv, %f_inv;".into());
     }
 }
 

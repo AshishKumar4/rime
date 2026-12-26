@@ -2363,6 +2363,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_zero_epsilon_conv_preserves_a_valid_heads_direction_under_rescaling() {
+        let mut req = conv_req(1, 2, 2, 2);
+        req.accurate = false;
+        req.has_silu = false;
+        let mut spec = DepthwiseConv1dSpec::whole(TargetSm::Sm103a, ReductionIoDType::Bf16, req);
+        spec.pieces[0].head = 2;
+        spec.norm_eps_bits = 0;
+        // The second vector is normal bf16. Its squared length needs subnormal fp32.
+        let small = 2.0f32.powi(-65);
+        let (out, _) = run(&spec, &[1.0, 0.0, small, 0.0], &[0.0, 1.0, 0.0, 1.0], &[0.0; 2], &[0.0; 2], &[], &[]);
+        assert_eq!(out[0], [1.0, 0.0, 1.0, 0.0]);
+    }
+
     /// The gradients of `spec`'s conv (`reference`) in float64: of its input, `state_in`, taps and bias, from each
     /// piece's output gradient `dys` and the `state_out` cotangent `dsout`.
     #[allow(clippy::too_many_arguments)]
