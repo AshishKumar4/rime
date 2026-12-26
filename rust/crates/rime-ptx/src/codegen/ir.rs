@@ -941,7 +941,8 @@ fn check_kernel(kernel: &PtxKernel) -> Result<(), String> {
             | PtxInst::RedGlobal { .. }
             | PtxInst::AtomGlobalCas { .. }
             | PtxInst::AtomGlobalAddU32 { .. }
-            | PtxInst::StoreReleaseU32 { .. } => {
+            | PtxInst::StoreReleaseU32 { .. }
+            | PtxInst::TmaReduceAdd { .. } => {
                 stores_globally = true;
             }
             _ => {}
