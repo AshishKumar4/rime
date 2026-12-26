@@ -949,12 +949,18 @@ impl<'a> Body<'a> {
                     _ => {
                         let at = self.copy(self.bank(), "0");
                         self.counters[axis].clone_from(&at);
-                        let again = self.out.label();
+                        // A thread that folds by itself, beside others that read beside it, waits for each turn's
+                        // loads as a warp's thread does.
+                        self.turns_ahead(fold, (banks, sums), (&at, axis), (by, whole * by), steps);
+                        self.counters[axis].clone_from(&at);
+                        let (again, past) = (self.out.label(), self.out.label());
+                        self.leave_unless_below(&at, whole * by, &past);
                         self.out.put(format!("{again}:"));
                         self.fold_once(fold, banks, sums, steps);
                         self.out.put(format!("add.u{bits} {at}, {at}, {by};"));
                         let more = self.below(&at, whole * by);
                         self.out.put(format!("@{more} bra {again};"));
+                        self.out.put(format!("{past}:"));
                         if rest > 0 {
                             // The counter is where the last vector ended.
                             self.vectors = false;

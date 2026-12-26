@@ -1710,6 +1710,23 @@ fn a_rows_sum_is_added_to_each_of_its_elements_several_at_a_time() {
     }
 }
 
+/// A row against a matrix whose columns lie side by side, as a decoder's one row against its weights, is folded a
+/// column a thread, threads side by side reading columns side by side, in pieces of the matrix's rows where those are
+/// many; its sums are as one at a time makes them, of a short matrix and of one folded in pieces.
+#[test]
+fn a_row_against_columns_side_by_side_is_folded_a_column_a_thread() {
+    for depth in [64, 4096] {
+        let mut maker = Maker::new(23);
+        let x = maker.param(Element::S32, &[1, depth]);
+        let w = maker.param(Element::S32, &[depth, 512]);
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
+        let y = maker.op(0, Op::Dot(dot), &[x, w], (Element::S32, &[1, 512]));
+        let program = maker.returns(&[y]);
+        let (_, found, want) = both(&program, &mut maker.random);
+        assert!(found == want, "{depth} rows");
+    }
+}
+
 /// A product whose kernel's blocks leave most of a device's processors idle, as a router's of a few rows into a few
 /// experts, is folded in loops over the device, which read it again from L2; one of many tiles is the kernel's, and so
 /// is the router's on a device of one processor.

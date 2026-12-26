@@ -1388,14 +1388,19 @@ impl Pass<'_, '_> {
             return;
         }
         // A fold of no more turns than a launch is worth is one launch. Where there are few to fold for, the threads of
-        // a warp share each fold, so that each takes a 32nd of its turns.
+        // a warp share each fold, so that each takes a 32nd of its turns: where its largest input lies side by side
+        // along the fold. Where that lies side by side along the last of the part's own counters, as a matrix's columns
+        // that a row is multiplied by do, threads side by side take steps side by side, each folding by itself.
         let threads = self.fuser.threads;
         let steps: u64 = dims.iter().product();
-        let shared = count > WARP && steps.saturating_mul(WARP) <= threads;
+        let turn: Vec<Index> = (dims.len()..dims.len() + over.len()).map(Index::dim).collect();
+        let largest = (inputs.iter().zip(place(&own, &turn))).max_by_key(|(input, _)| self.shape(**input).count());
+        let along = |at: &Index| dims.len().checked_sub(1).is_some_and(|last| at.counters() == [last]);
+        let across = largest.is_some_and(|(_, at)| at.last().is_some_and(along));
+        let shared = !across && count > WARP && steps.saturating_mul(WARP) <= threads;
         let lanes = if shared { WARP } else { 1 };
         let alone = count.saturating_mul(steps).div_ceil(threads);
         if count <= alone.max(FOLD) * lanes {
-            let turn: Vec<Index> = (dims.len()..dims.len() + over.len()).map(Index::dim).collect();
             let to = Index::ravel(&own, dims);
             let part = self.folded(folding, inits, (dims, over), (&folding.out, &to), shared);
             let group = self.group(vec![part], results);
@@ -1430,13 +1435,18 @@ impl Pass<'_, '_> {
         let to = [dims, &[pieces]].concat();
         let mut parts = Vec::new();
         let mut asks = Vec::new();
-        let all = [dims, &[whole]].concat();
-        let at = Index::ravel(&counters(rank + 1), &to);
-        // Shared pieces take a warp each, and as many of those as there are threads in all.
+        // Shared pieces take a warp each, and as many of those as there are threads in all. Where steps side by side
+        // read side by side, the part's own counters are the last, after the piece's.
+        let (all, own_at, nth) = if across {
+            ([&[whole], dims].concat(), (1..=rank).map(Index::dim).collect(), Index::dim(0))
+        } else {
+            ([dims, &[whole]].concat(), own.clone(), Index::dim(rank))
+        };
+        let at = Index::ravel(&[&own_at[..], std::slice::from_ref(&nth)].concat(), &to);
         parts.push(self.folded(folding, inits, (&all, &[piece]), (&folding.held, &at), shared));
-        let turn = Index::dim(rank).times(piece as i64).plus(&Index::dim(rank + 1));
+        let turn = nth.times(piece as i64).plus(&Index::dim(rank + 1));
         let extents = [&all[..], &[piece]].concat();
-        asks.push(place(&own, &turn.unravel(over, &extents)));
+        asks.push(place(&own_at, &turn.unravel(over, &extents)));
         if rest > 0 {
             let at = [&own[..], &[Index::constant(whole as i64)]].concat();
             let to = Index::ravel(&at, &to);
