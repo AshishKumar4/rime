@@ -809,7 +809,6 @@ fn plan_stage(
     stage: WalkStage,
 ) -> Result<PlannedStage, RecurrencePlanError> {
     let buffers = stage_buffers(spec, layout, backward, stage);
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let role = match stage {
         WalkStage::Summary => "summary",
         WalkStage::Join => "join",
@@ -847,7 +846,7 @@ fn plan_stage(
         kernel_name.push_str(&format!("_slots{given}x{held}"));
     }
     kernel_name.push('_');
-    kernel_name.push_str(arch);
+    kernel_name.push_str(&spec.target_sm.to_string());
 
     let mut params = Vec::new();
     let mut param_roles = Vec::new();
