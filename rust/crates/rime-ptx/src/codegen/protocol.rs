@@ -3398,8 +3398,10 @@ mod tests {
 
         // 3. Unsampled interior-CTA OOB (`ctaid.x == 17 ? 4 : 0` via `selp`) MUST fail in BOTH
         //    `verify_launch_scratch_coverage` and `audit_protocol` (no sampling escape hatch!).
+        //    Use `AtLeast(2)` so `audit_protocol`'s minimum shape satisfies `SubArgDim(sub=1) >= 1`
+        //    and exercises `AbiWide` on real launches (verified by the in-bounds control below).
         let mut abi_selp = row_of_floats(2);
-        abi_selp.arg_specs[0].dims[0] = DimConstraint::AnyPos;
+        abi_selp.arg_specs[0].dims[0] = DimConstraint::AtLeast(2);
         abi_selp.ret_specs[0].dims[0] = DimConstraint::AnyPos;
         abi_selp.grid_rules[0] = GridDimRule::Fixed(65);
         abi_selp.scratch_specs = vec![FormalScratchSpec {
@@ -3464,45 +3466,53 @@ mod tests {
             "unsampled CTA 17 OOB via selp MUST be rejected by audit_protocol"
         );
 
-        // 4. 32-bit negative-immediate compare (`setp.eq.u32 %p1, %r1, -1`): `Imm::Neg(-1)` has
-        //    raw 64-bit bits `u64::MAX`, which PTX compares as 32-bit `0xFFFFFFFF`. Guarding the
-        //    OOB reduction by `%p1` must stay reachable and fail in both concrete and ABI-wide audits.
-        let neg1_kernel = PtxKernel {
-            name: "red_selp_neg1_oob".into(),
-            reg_decls: vec![
-                PtxRegDecl::named(PtxType::Pred, &["%p0", "%p1"]),
-                PtxRegDecl::named(PtxType::U32, &["%r0", "%r1"]),
-                PtxRegDecl::named(PtxType::U64, &["%rd0", "%rd1", "%rd2", "%rd3"]),
-                PtxRegDecl::named(PtxType::F32, &["%f0"]),
-            ],
-            body: vec![
-                "ld.param.u64 %rd0, [in];".to_string(),
-                "ld.param.u64 %rd1, [scratch];".to_string(),
-                "ld.param.u64 %rd2, [out];".to_string(),
-                "mov.f32 %f0, 0f3F800000;".to_string(),
-                "mov.u32 %r0, %ctaid.x;".to_string(),
-                "setp.eq.u32 %p0, %r0, 17;".to_string(),
-                "selp.b64 %rd3, 4, 0, %p0;".to_string(),
-                "add.u64 %rd1, %rd1, %rd3;".to_string(),
-                "selp.u32 %r1, 0xffffffff, 0, %p0;".to_string(),
-                "setp.eq.u32 %p1, %r1, -1;".to_string(),
-                "@%p1 red.global.add.f32 [%rd1], %f0;".to_string(),
-                "ret;".to_string(),
-            ]
-            .into(),
-            ..selp_kernel.clone()
-        };
-        assert!(
-            verify_launch_scratch_coverage(&neg1_kernel, &abi_selp, TargetSm::Sm90a, &args, &rets, &[]).is_err(),
-            "32-bit -1 compare guard over OOB reduction MUST remain reachable in concrete check"
-        );
-        assert!(
-            audit_protocol(&neg1_kernel, &abi_selp, facts(TargetSm::Sm90a), 0).is_err(),
-            "32-bit -1 compare guard over OOB reduction MUST remain reachable in audit_protocol"
-        );
+        // 4. 32-bit negative-immediate compares (`setp.eq.u32 %p1, %r1, -1` AND `setp.le.u32 %p1, -1, %r1`):
+        //    `Imm::Neg(-1)` has raw 64-bit bits `u64::MAX`, which PTX compares as 32-bit `0xFFFFFFFF`.
+        //    Guarding the OOB reduction by `%p1` must stay reachable (never falsely pruned by truncated
+        //    facts refining the raw 64-bit constant) and fail in both concrete and ABI-wide audits.
+        for (name, cmp_inst) in [
+            ("red_selp_neg1_eq_oob", "setp.eq.u32 %p1, %r1, -1;"),
+            ("red_selp_neg1_le_oob", "setp.le.u32 %p1, -1, %r1;"),
+        ] {
+            let neg1_kernel = PtxKernel {
+                name: name.into(),
+                reg_decls: vec![
+                    PtxRegDecl::named(PtxType::Pred, &["%p0", "%p1"]),
+                    PtxRegDecl::named(PtxType::U32, &["%r0", "%r1"]),
+                    PtxRegDecl::named(PtxType::U64, &["%rd0", "%rd1", "%rd2", "%rd3"]),
+                    PtxRegDecl::named(PtxType::F32, &["%f0"]),
+                ],
+                body: vec![
+                    "ld.param.u64 %rd0, [in];".to_string(),
+                    "ld.param.u64 %rd1, [scratch];".to_string(),
+                    "ld.param.u64 %rd2, [out];".to_string(),
+                    "mov.f32 %f0, 0f3F800000;".to_string(),
+                    "mov.u32 %r0, %ctaid.x;".to_string(),
+                    "setp.eq.u32 %p0, %r0, 17;".to_string(),
+                    "selp.b64 %rd3, 4, 0, %p0;".to_string(),
+                    "add.u64 %rd1, %rd1, %rd3;".to_string(),
+                    "selp.u32 %r1, 0xffffffff, 0, %p0;".to_string(),
+                    cmp_inst.to_string(),
+                    "@%p1 red.global.add.f32 [%rd1], %f0;".to_string(),
+                    "ret;".to_string(),
+                ]
+                .into(),
+                ..selp_kernel.clone()
+            };
+            assert!(
+                verify_launch_scratch_coverage(&neg1_kernel, &abi_selp, TargetSm::Sm90a, &args, &rets, &[]).is_err(),
+                "{name}: 32-bit -1 compare guard over OOB reduction MUST remain reachable in concrete check"
+            );
+            assert!(
+                audit_protocol(&neg1_kernel, &abi_selp, facts(TargetSm::Sm90a), 0).is_err(),
+                "{name}: 32-bit -1 compare guard over OOB reduction MUST remain reachable in audit_protocol"
+            );
+        }
 
         // 5. Unconstrained `ScalarU32 Any k` (`k == 17 ? 4 : 0`): `audit_protocol` sweeps only
-        //    `k in {0, 1}`, so `AbiWide` MUST treat `ScalarParamRule::Any` as Top and reject it.
+        //    `k in {0, 1}`, so `AbiWide` MUST treat `ScalarParamRule::Any` as Top and reject OOB
+        //    while accepting the same non-affine selection shifted right by 3 (`>> 3 == 0`) in both
+        //    concrete and ABI-wide scopes.
         let mut abi_free_k = abi_selp.clone();
         abi_free_k.param_roles.push(FormalParamRole::ScalarU32);
         abi_free_k.scalar_rules.push(ScalarParamRule::Any);
@@ -3510,7 +3520,7 @@ mod tests {
         free_k_params.push(PtxParam { name: "p_k".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
         let free_k_kernel = PtxKernel {
             name: "red_free_scalar_k17_oob".into(),
-            params: free_k_params,
+            params: free_k_params.clone(),
             body: vec![
                 "ld.param.u64 %rd0, [in];".to_string(),
                 "ld.param.u64 %rd1, [scratch];".to_string(),
@@ -3524,11 +3534,46 @@ mod tests {
                 "ret;".to_string(),
             ]
             .into(),
-            ..selp_kernel
+            ..selp_kernel.clone()
         };
         assert!(
             audit_protocol(&free_k_kernel, &abi_free_k, facts(TargetSm::Sm90a), 0).is_err(),
             "unconstrained ScalarU32 Any k==17 OOB MUST be rejected under AbiWide audit_protocol"
+        );
+        let free_k_ok_kernel = PtxKernel {
+            name: "red_free_scalar_k17_shr3_ok".into(),
+            params: free_k_params,
+            body: vec![
+                "ld.param.u64 %rd0, [in];".to_string(),
+                "ld.param.u64 %rd1, [scratch];".to_string(),
+                "ld.param.u64 %rd2, [out];".to_string(),
+                "ld.param.u32 %r0, [p_k];".to_string(),
+                "mov.f32 %f0, 0f3F800000;".to_string(),
+                "setp.eq.u32 %p0, %r0, 17;".to_string(),
+                "selp.b64 %rd3, 4, 0, %p0;".to_string(),
+                "shr.u64 %rd3, %rd3, 3;".to_string(),
+                "add.u64 %rd1, %rd1, %rd3;".to_string(),
+                "red.global.add.f32 [%rd1], %f0;".to_string(),
+                "ret;".to_string(),
+            ]
+            .into(),
+            ..selp_kernel
+        };
+        assert!(
+            verify_launch_scratch_coverage(
+                &free_k_ok_kernel,
+                &abi_free_k,
+                TargetSm::Sm90a,
+                &args,
+                &rets,
+                &[KernelParamBinding::ScalarU32(17)],
+            )
+            .is_ok(),
+            "non-affine Any-k selection shifted to 0 must pass concrete scratch check"
+        );
+        assert!(
+            audit_protocol(&free_k_ok_kernel, &abi_free_k, facts(TargetSm::Sm90a), 0).is_ok(),
+            "non-affine Any-k selection shifted to 0 must pass AbiWide audit_protocol"
         );
     }
 

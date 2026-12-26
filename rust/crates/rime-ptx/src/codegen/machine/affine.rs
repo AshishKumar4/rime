@@ -3329,7 +3329,14 @@ impl AbsState {
         Self::const_u128_of(&self.regs[r as usize])
     }
 
-    fn eval_scalar(&mut self, sop: ScalarOp, dst: u32, srcs: &[u32]) {
+    fn eval_scalar(
+        &mut self,
+        sop: ScalarOp,
+        dst: u32,
+        srcs: &[u32],
+        is_const_bits: &[bool],
+        is_wide_reg: &[bool],
+    ) {
         let u32_max = u128::from(u32::MAX);
         let u64_max = u128::from(u64::MAX);
         let r0 = srcs.first().copied();
@@ -3365,6 +3372,24 @@ impl AbsState {
                 | ScalarOp::SetpEqU32
                 | ScalarOp::SetpNeU32
         );
+        // Never emit predicate refinements against a constant-bits register or a raw register whose
+        // value may exceed 32 bits under a 32-bit comparison: refining raw registers with truncated
+        // facts would falsely mark reachable branches dead (e.g. `setp.le.u32 %p, -1, %r1`).
+        let may_exceed_u32 = |v: &AbsVal| {
+            matches!(v, AbsVal::Int { hi, .. } if *hi > u32_max)
+                || matches!(
+                    v,
+                    AbsVal::Sym(_, false) | AbsVal::Ptr { .. } | AbsVal::SymOff { .. } | AbsVal::Param(_)
+                )
+        };
+        let ref_r0 = r0.filter(|&r| {
+            !is_const_bits[r as usize]
+                && (!is_u32_op || (!is_wide_reg[r as usize] && !may_exceed_u32(&raw0)))
+        });
+        let ref_r1 = r1.filter(|&r| {
+            !is_const_bits[r as usize]
+                && (!is_u32_op || (!is_wide_reg[r as usize] && !may_exceed_u32(&raw1)))
+        });
         let v0 = if is_u32_op { norm_u32(&raw0) } else { raw0 };
         let v1 = if is_u32_op { norm_u32(&raw1) } else { raw1 };
         let v2 = if matches!(sop, ScalarOp::MadLoU32) { norm_u32(&raw2) } else { raw2 };
@@ -3748,7 +3773,14 @@ impl AbsState {
                     if let AbsVal::Int { lo: l0, hi: h0, .. } = &v0
                         && *h0 <= lim
                     {
-                        new_val = AbsVal::Int { lo: l0 >> (sh as u32), hi: h0 >> (sh as u32), align: 1 };
+                        let nlo = l0 >> (sh as u32);
+                        let nhi = h0 >> (sh as u32);
+                        let nal = if nlo == nhi && nhi <= u64_max {
+                            pow2_align(nlo as u64)
+                        } else {
+                            1
+                        };
+                        new_val = AbsVal::Int { lo: nlo, hi: nhi, align: nal };
                     }
                 }
             }
@@ -4030,26 +4062,29 @@ impl AbsState {
                 let is_lt = matches!(sop, ScalarOp::SetpLtU32 | ScalarOp::SetpLtU64);
                 let mut lt_facts = Vec::new();
                 let mut ge_facts = Vec::new();
-                if let (Some(x), Some(y)) = (r0, r1) {
+                if let (Some(x), Some(y)) = (ref_r0, ref_r1) {
                     lt_facts.push(PredFact::LtReg(x, y));
                 }
-                if let (Some(x), AbsVal::Sym(dim, _)) = (r0, &v1) {
+                if let (Some(x), AbsVal::Sym(dim, _)) = (ref_r0, &v1) {
                     lt_facts.push(PredFact::SymUpper(x, dim.clone(), 1));
                 }
-                if let (RegOrigin::SubFromSym { dim, sub_reg }, Some(c)) = (&o0, c1)
+                if ref_r0.is_some()
+                    && let (RegOrigin::SubFromSym { dim, sub_reg }, Some(c)) = (&o0, c1)
                     && c > 0
                     && c <= u64_max
                 {
                     ge_facts.push(PredFact::SymUpper(*sub_reg, dim.clone(), c as u64));
                 }
-                if let (RegOrigin::SubFromConst { total, sub_reg }, Some(c)) = (&o0, c1) {
+                if ref_r0.is_some()
+                    && let (RegOrigin::SubFromConst { total, sub_reg }, Some(c)) = (&o0, c1)
+                {
                     if *total < c {
                         ge_facts.push(PredFact::Contradiction);
                     } else {
                         ge_facts.push(PredFact::Upper(*sub_reg, *total - c));
                     }
                 }
-                if let (Some(x), AbsVal::Int { lo: lb, hi: ub, .. }) = (r0, &v1) {
+                if let (Some(x), AbsVal::Int { lo: lb, hi: ub, .. }) = (ref_r0, &v1) {
                     if *ub == 0 {
                         lt_facts.push(PredFact::Contradiction);
                     } else {
@@ -4085,7 +4120,7 @@ impl AbsState {
                 let is_le = matches!(sop, ScalarOp::SetpLeU32 | ScalarOp::SetpLeU64);
                 let mut le_facts = Vec::new();
                 let mut gt_facts = Vec::new();
-                if let (Some(x), AbsVal::Sym(dim, _)) = (r0, &v1) {
+                if let (Some(x), AbsVal::Sym(dim, _)) = (ref_r0, &v1) {
                     le_facts.push(PredFact::SymUpper(x, dim.clone(), 0));
                     if let RegOrigin::AddConst(base, c) = &o0
                         && *c <= u64_max
@@ -4093,7 +4128,7 @@ impl AbsState {
                         le_facts.push(PredFact::SymUpper(*base, dim.clone(), *c as u64));
                     }
                 }
-                if let (Some(x), AbsVal::Int { lo: lb, hi: ub, .. }) = (r0, &v1) {
+                if let (Some(x), AbsVal::Int { lo: lb, hi: ub, .. }) = (ref_r0, &v1) {
                     le_facts.push(PredFact::Upper(x, *ub));
                     if let RegOrigin::AddConst(base, c) = &o0 {
                         if *ub < *c {
@@ -4111,15 +4146,26 @@ impl AbsState {
                 } else {
                     PredInfo { when_true: gt_facts, when_false: le_facts }
                 };
+                if let (AbsVal::Int { lo: l0, hi: h0, .. }, AbsVal::Int { lo: l1, hi: h1, .. }) =
+                    (&v0, &v1)
+                {
+                    if h0 <= l1 {
+                        let b = u128::from(is_le);
+                        new_val = AbsVal::Int { lo: b, hi: b, align: 1 };
+                    } else if l0 > h1 {
+                        let b = u128::from(!is_le);
+                        new_val = AbsVal::Int { lo: b, hi: b, align: 1 };
+                    }
+                }
             }
             ScalarOp::SetpEqU32 | ScalarOp::SetpEqU64 | ScalarOp::SetpNeU32 | ScalarOp::SetpNeU64 => {
                 let is_eq = matches!(sop, ScalarOp::SetpEqU32 | ScalarOp::SetpEqU64);
                 let mut eq_facts = Vec::new();
                 if let Some(c) = c1 {
-                    if c == 0 && let RegOrigin::MaskedPtr(ptr_r, align) = &o0 {
+                    if c == 0 && ref_r0.is_some() && let RegOrigin::MaskedPtr(ptr_r, align) = &o0 {
                         eq_facts.push(PredFact::AlignPtr(*ptr_r, *align));
                     }
-                    if let Some(x) = r0 {
+                    if let Some(x) = ref_r0 {
                         eq_facts.push(PredFact::Lower(x, c));
                         eq_facts.push(PredFact::Upper(x, c));
                     }
@@ -4214,22 +4260,26 @@ impl AbsState {
     }
 }
 
-fn canon_arg_dim(abi: &FormalKernelAbi, mut arg: u8, mut dim: u8) -> Result<SymAtom, u64> {
-    for _ in 0..8 {
+fn canon_arg_dim_walk(
+    abi: &FormalKernelAbi,
+    mut arg: u8,
+    mut dim: u8,
+    seen: &mut Vec<(u8, u8)>,
+) -> Result<SymAtom, u64> {
+    while !seen.contains(&(arg, dim)) {
+        seen.push((arg, dim));
         let Some(spec) = abi.arg_specs.get(usize::from(arg)) else {
             break;
         };
         match spec.dims.get(usize::from(dim)).copied() {
             Some(DimConstraint::Fixed(c)) => return Err(c),
             Some(DimConstraint::EqArgDim { arg: a2, dim: d2 })
-            | Some(DimConstraint::DivArgDim { arg: a2, dim: d2, div: 1 })
-                if (a2, d2) != (arg, dim) =>
-            {
+            | Some(DimConstraint::DivArgDim { arg: a2, dim: d2, div: 1 }) => {
                 arg = a2;
                 dim = d2;
             }
             Some(DimConstraint::DivArgDim { arg: a2, dim: d2, div }) if div > 1 => {
-                return match canon_arg_dim(abi, a2, d2) {
+                return match canon_arg_dim_walk(abi, a2, d2, seen) {
                     Err(c) if c.is_multiple_of(u64::from(div)) => Err(c / u64::from(div)),
                     Ok(SymAtom::ArgDim(ca, cd)) => Ok(SymAtom::DivArgDim(ca, cd, div)),
                     _ => Ok(SymAtom::ArgDim(arg, dim)),
@@ -4239,6 +4289,11 @@ fn canon_arg_dim(abi: &FormalKernelAbi, mut arg: u8, mut dim: u8) -> Result<SymA
         }
     }
     Ok(SymAtom::ArgDim(arg, dim))
+}
+
+fn canon_arg_dim(abi: &FormalKernelAbi, arg: u8, dim: u8) -> Result<SymAtom, u64> {
+    let mut seen = Vec::new();
+    canon_arg_dim_walk(abi, arg, dim, &mut seen)
 }
 
 fn canon_scratch_factor(abi: &FormalKernelAbi, factor: ScratchFactor) -> Option<SymProd> {
@@ -4312,81 +4367,13 @@ fn canon_scalar_rule(abi: &FormalKernelAbi, rule: ScalarParamRule) -> Option<Sym
     }
 }
 
-fn arg_dim_is_positive(abi: &FormalKernelAbi, arg: u8, dim: u8, depth: u8) -> bool {
-    if depth >= 8 {
-        return false;
-    }
-    let Some(spec) = abi.arg_specs.get(usize::from(arg)) else {
-        return false;
-    };
-    if spec.rank.is_none() {
-        return true;
-    }
-    match spec.dims.get(usize::from(dim)).copied() {
-        Some(DimConstraint::AnyPos) => true,
-        Some(DimConstraint::Fixed(c)) => c > 0,
-        Some(DimConstraint::AtLeast(m)) => m > 0,
-        Some(DimConstraint::MultipleOf(m)) | Some(DimConstraint::LogicalMultipleOf(m)) => m > 0,
-        Some(DimConstraint::LogicalFixed(c)) => c > 0,
-        Some(DimConstraint::AddArgDim { add, .. }) => add > 0,
-        Some(DimConstraint::MultipleOfArgDim { arg: a2, dim: d2 }) => {
-            arg_dim_is_positive(abi, a2, d2, depth + 1)
-        }
-        Some(DimConstraint::EqArgDim { arg: a2, dim: d2 })
-        | Some(DimConstraint::DivArgDim { arg: a2, dim: d2, .. })
-        | Some(DimConstraint::CeilDivArgDim { arg: a2, dim: d2, .. }) => {
-            arg_dim_is_positive(abi, a2, d2, depth + 1)
-        }
-        _ => false,
-    }
-}
-
-fn atom_is_positive(abi: &FormalKernelAbi, atom: SymAtom) -> bool {
-    match atom {
-        SymAtom::ArgDim(a, d) => arg_dim_is_positive(abi, a, d, 0),
-        SymAtom::DivArgDim(a, d, div) => div > 0 && arg_dim_is_positive(abi, a, d, 0),
-        SymAtom::SubArgDim(a, d, sub) => {
-            let enforced_by_scalar = abi.scalar_rules.iter().any(|r| {
-                matches!(
-                    *r,
-                    ScalarParamRule::SubArgDim { arg, dim, sub: s }
-                        if arg == a && dim == d && s >= sub
-                )
-            });
-            let enforced_by_dim = abi
-                .arg_specs
-                .get(usize::from(a))
-                .and_then(|s| s.dims.get(usize::from(d)).copied())
-                .is_some_and(|dc| match dc {
-                    DimConstraint::AtLeast(m) => u64::from(m) > u64::from(sub),
-                    DimConstraint::Fixed(c) => c > u64::from(sub),
-                    _ => false,
-                });
-            enforced_by_scalar || enforced_by_dim
-        }
-    }
-}
-
-fn submultiset_with_positive_extras(
-    abi: &FormalKernelAbi,
-    sub: &[SymAtom],
-    sup: &[SymAtom],
-) -> bool {
+fn is_submultiset(sub: &[SymAtom], sup: &[SymAtom]) -> bool {
     let mut j = 0usize;
     for a in sub {
         while j < sup.len() && sup[j] < *a {
-            if !atom_is_positive(abi, sup[j]) {
-                return false;
-            }
             j += 1;
         }
         if j >= sup.len() || sup[j] != *a {
-            return false;
-        }
-        j += 1;
-    }
-    while j < sup.len() {
-        if !atom_is_positive(abi, sup[j]) {
             return false;
         }
         j += 1;
@@ -4395,9 +4382,9 @@ fn submultiset_with_positive_extras(
 }
 
 /// Telescoping universal proof that `sum_i (reg_i * stride_i) + c_hi + off + bytes <= spec_size`
-/// holds for ALL positive ABI dimension realizations simultaneously.
+/// holds for ALL ABI-valid realizations simultaneously (`FormalScratchSpec::eval_bytes` rejects
+/// any zero factor at launch, so every factor in `spec_size.atoms` is strictly positive `>= 1`).
 fn verify_sym_scratch_bounds(
-    abi: &FormalKernelAbi,
     spec_size: &SymProd,
     terms: &[SymTerm],
     c_hi: u128,
@@ -4409,8 +4396,7 @@ fn verify_sym_scratch_bounds(
         return false;
     };
     if terms.is_empty() {
-        return submultiset_with_positive_extras(abi, &[], &spec_size.atoms)
-            && tail <= u128::from(spec_size.scale);
+        return tail <= u128::from(spec_size.scale);
     }
     let mut sorted = terms.to_vec();
     sorted.sort_by(|a, b| {
@@ -4493,8 +4479,7 @@ fn verify_sym_scratch_bounds(
         };
         covered = nc;
     }
-    submultiset_with_positive_extras(abi, &covered.atoms, &spec_size.atoms)
-        && covered.scale <= spec_size.scale
+    is_submultiset(&covered.atoms, &spec_size.atoms) && covered.scale <= spec_size.scale
 }
 
 /// Sound CFG interval + symbolic ABI-stride + alignment abstract interpreter proving bounds,
@@ -4541,9 +4526,15 @@ pub(crate) fn verify_reduction_bounds_sound(
         sym_bounds: vec![Vec::new(); program.n_regs],
         lt_regs: vec![Vec::new(); program.n_regs],
     };
+    let mut is_const_bits = vec![false; program.n_regs];
+    let mut is_wide_reg = vec![false; program.n_regs];
     for &(reg, ref constant) in &program.constants {
         match constant {
             Constant::Bits(bits) => {
+                is_const_bits[reg as usize] = true;
+                if *bits > u64::from(u32::MAX) {
+                    is_wide_reg[reg as usize] = true;
+                }
                 init.regs[reg as usize] = AbsVal::Int {
                     lo: u128::from(*bits),
                     hi: u128::from(*bits),
@@ -4613,6 +4604,32 @@ pub(crate) fn verify_reduction_bounds_sound(
                     };
                 }
             },
+        }
+    }
+
+    for op in &program.ops {
+        match &op.inst {
+            PtxInst::Load { ty, dst, .. } if ty.bytes() > 4 => {
+                for &d in dst {
+                    is_wide_reg[d as usize] = true;
+                }
+            }
+            PtxInst::Scalar { op: sop, dst, .. } if !sop.is_comparison() => {
+                let t = sop.text();
+                let wide = if t.starts_with("cvt.") {
+                    t.contains(".u64.") || t.contains(".s64.") || t.contains(".f64.")
+                } else {
+                    t.contains(".wide.")
+                        || t.ends_with(".u64")
+                        || t.ends_with(".s64")
+                        || t.ends_with(".b64")
+                        || t.ends_with(".f64")
+                };
+                if wide {
+                    is_wide_reg[*dst as usize] = true;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -4698,7 +4715,9 @@ pub(crate) fn verify_reduction_bounds_sound(
             },
             _ => {
                 let apply_step = |s: &mut AbsState| match &op.inst {
-                    PtxInst::Scalar { op: sop, dst, .. } => s.eval_scalar(*sop, *dst, &op.srcs),
+                    PtxInst::Scalar { op: sop, dst, .. } => {
+                        s.eval_scalar(*sop, *dst, &op.srcs, &is_const_bits, &is_wide_reg)
+                    }
                     PtxInst::Load { space: Space::Param, ty, dst, addr, .. } => {
                         let loaded = if dst.len() == 1 {
                             match s.regs[reg_of(&addr.base) as usize] {
@@ -4871,7 +4890,6 @@ pub(crate) fn verify_reduction_bounds_sound(
             };
             let sym_ok = match &exec_state.regs[base as usize] {
                 AbsVal::Ptr { sym: Some((terms, _, c_hi)), .. } => verify_sym_scratch_bounds(
-                    abi,
                     &spec_size,
                     terms,
                     *c_hi,
