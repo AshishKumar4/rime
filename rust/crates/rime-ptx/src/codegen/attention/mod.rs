@@ -7809,6 +7809,44 @@ mod tests {
             kv_head_major_pages: true,
         }).is_err());
     }
+
+    /// Scratch: which registers the TF32 backward of 32x32 tiles on Hopper reads before any path has written them.
+    #[test]
+    fn scratch_tf32_backward_reads_what_it_wrote() {
+        use crate::codegen::machine::Program;
+        for (target_sm, mask) in [(TargetSm::Sm90a, AttentionMask::Full), (TargetSm::Sm90a, AttentionMask::Causal), (TargetSm::Sm80, AttentionMask::Full)] {
+            let family = products_family(NvidiaTargetFacts::for_sm(target_sm).unwrap().family, MmaDType::Tf32);
+            let spec = AttentionCodegenSpec {
+                symbol: "scratch".into(),
+                target_sm,
+                direction: AttentionDirection::BackwardDkvDq,
+                dtype: MmaDType::Tf32,
+                block_q: 32,
+                block_kv: 32,
+                head_dim: 64,
+                value_dim: 64,
+                stages: 2,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask,
+                softcap: false,
+                gqa_ratio: 1,
+                swizzle: crate::codegen::gemm::derive_gemm_swizzle(family, MmaDType::Tf32, 64),
+                surface: AttentionSurface::default(),
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let kernel = emit_attention_ptx(&spec).unwrap();
+            let stmts = kernel.module.kernels[0].body.stmts().unwrap();
+            let program = Program::lower(stmts).unwrap();
+            let found = program.reads_before_writes();
+            let shown: Vec<String> = found.iter().take(25).map(|(pc, regs)| format!("{pc}: {} <- {regs:?}", program.text(*pc))).collect();
+            eprintln!("DIAG {target_sm:?} {mask:?}: {} reads before writes of {} statements\n{}", found.len(), kernel.ptx_text.lines().count(), shown.join("\n"));
+            assert!(found.is_empty(), "{target_sm:?} {mask:?}: {} reads before writes\n{}", found.len(), shown.join("\n"));
+        }
+    }
 }
 
 #[cfg(kani)]

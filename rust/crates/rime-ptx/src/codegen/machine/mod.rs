@@ -609,6 +609,67 @@ impl<'a> Program<'a> {
         Ok(program)
     }
 
+    /// Each statement that reads a register some path to it has not written (its constants aside), with the
+    /// registers' places in the statement's text: what the GPU leaves undefined, which an emulator may read as zero.
+    pub(crate) fn reads_before_writes(&self) -> Vec<(usize, Vec<u32>)> {
+        let words = self.n_regs.div_ceil(64);
+        let set = |bits: &mut [u64], reg: u32| bits[reg as usize / 64] |= 1 << (reg % 64);
+        let has = |bits: &[u64], reg: u32| bits[reg as usize / 64] >> (reg % 64) & 1 == 1;
+        // What every path to each statement has written: all of it until a path reaches it.
+        let mut held: Vec<Option<Vec<u64>>> = vec![None; self.ops.len()];
+        let mut entry = vec![0u64; words];
+        for (reg, _) in &self.constants {
+            set(&mut entry, *reg);
+        }
+        if self.ops.is_empty() {
+            return Vec::new();
+        }
+        held[0] = Some(entry);
+        let mut work = vec![0usize];
+        while let Some(pc) = work.pop() {
+            let op = &self.ops[pc];
+            let mut out = held[pc].clone().unwrap();
+            if op.guard.is_none() {
+                op.defs.iter().for_each(|def| set(&mut out, *def));
+            }
+            let to = matches!(op.inst, PtxInst::Bra { .. }).then_some(op.target);
+            let ends = matches!(op.inst, PtxInst::Ret | PtxInst::Bra { .. }) && op.guard.is_none();
+            for next in to.into_iter().chain((!ends).then_some(pc + 1)).filter(|next| *next < self.ops.len()) {
+                let grown = match &mut held[next] {
+                    None => {
+                        held[next] = Some(out.clone());
+                        true
+                    }
+                    Some(was) => {
+                        let mut shrank = false;
+                        for (was, now) in was.iter_mut().zip(&out) {
+                            shrank |= *was & !now != 0;
+                            *was &= now;
+                        }
+                        shrank
+                    }
+                };
+                if grown {
+                    work.push(next);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        for (pc, op) in self.ops.iter().enumerate() {
+            let Some(held) = &held[pc] else { continue };
+            // A guarded statement's operands are read only where its guard holds; its guard is read always.
+            let read: Vec<u32> = match &op.guard {
+                Some(guard) => vec![guard.pred],
+                None => op.uses.clone(),
+            };
+            let unwritten: Vec<u32> = read.into_iter().filter(|reg| !has(held, *reg)).collect();
+            if !unwritten.is_empty() {
+                found.push((pc, unwritten));
+            }
+        }
+        found
+    }
+
     /// Whether the loop `turn` is over some time whatever is read from memory in it: every turn comes to one of its ends
     /// that goes by numbers which the thread itself changes each time. That these get there is not shown.
     fn counts(&self, turn: Range<usize>) -> bool {

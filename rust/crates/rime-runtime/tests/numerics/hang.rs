@@ -1,13 +1,14 @@
 //! One attention backward on the device the process sees, of the case the environment names, to the end of its launch:
 //! which ends and which never does on silicon (`cargo test --release --test numerics -- --ignored --nocapture
 //! hang::one_backward`). `DTYPE` is `bf16` or `tf32`, `MASK` `full` or `causal`, `TILE` `block_q,block_kv,ctas,stages`,
-//! `SHAPE` `heads,queries,keys,head_dim`, the layout `[BH, S, D]`.
+//! `SHAPE` `heads,queries,keys,head_dim`, the layout `[BH, S, D]`; `TARGET` `sm80` takes Ampere's PTX on a later GPU.
 
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionMask, AttentionSurface, emit_attention_ptx, products_family,
 };
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
 use rime_ptx::codegen::ir::MmaDType;
+use rime_facts::TargetSm;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_runtime::{BufferDType, Scalar};
 
@@ -22,6 +23,7 @@ fn numbers(name: &str) -> Vec<u32> {
 #[ignore = "one case of a backward on silicon"]
 fn one_backward() {
     let (gpu, mut stream, target) = device();
+    let target = if std::env::var("TARGET").is_ok_and(|target| target == "sm80") { TargetSm::Sm80 } else { target };
     let dtype = if std::env::var("DTYPE").unwrap() == "tf32" { MmaDType::Tf32 } else { MmaDType::Bf16 };
     let mask = if std::env::var("MASK").unwrap() == "causal" { AttentionMask::Causal } else { AttentionMask::Full };
     let [block_q, block_kv, cluster_ctas, stages] = numbers("TILE")[..] else { panic!("TILE") };
