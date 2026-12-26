@@ -1413,6 +1413,8 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     let halves = spec.surface.split_grads;
     let halves_off = p_off + if spec.surface.delta { 0 } else { 2 * p_bytes } + if own_p { p_bytes } else { 0 };
     let half_tile = align_up(spec.dtype.checked_tile_bytes(spec.block_q * value_cols).unwrap_or(0), 1024);
+    let band_off = halves_off + if halves { 2 * half_tile } else { 0 };
+    let band_orig_off = band_off + 4 * spec.block_q * spec.block_kv;
     let grad_addr = if halves { "%r_dhi_addr" } else { "%r_do_addr" };
 
     let kv_tx_bytes = raw_k_tile + raw_v_tile;
@@ -1961,6 +1963,14 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             surface::emit_bias_grad_columns(body, "%r_kv_tok", "%f_pu", keep.as_deref());
         }
     };
+    let orders_band = spec.surface.orders_band_grads();
+    if orders_band {
+        body.extend([
+            "shl.b32 %r_bd_at, %r_local_q, 2;".into(),
+            "add.u32 %r_bd_at, %r_bd_at, %r_smem32;".into(),
+            format!("@%p_active_q st.shared.u32 [%r_bd_at + {band_orig_off}], %r_bias_o0;"),
+        ]);
+    }
     for chunk in 0..s_col_chunks {
         let col_base = chunk * 8;
         if spec.surface.delta {
@@ -2043,6 +2053,16 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 "%f_s",
                 Some("%p_active_q"),
             );
+            if orders_band {
+                let bkv = spec.block_kv;
+                body.extend([
+                    format!("mad.lo.u32 %r_bd_at, %r_local_q, {bkv}, {col_base};"),
+                    "shl.b32 %r_bd_at, %r_bd_at, 2;".into(),
+                    "add.u32 %r_bd_at, %r_bd_at, %r_smem32;".into(),
+                    format!("@%p_active_q st.shared.v4.f32 [%r_bd_at + {band_off}], {{%f_pu0, %f_pu1, %f_pu2, %f_pu3}};"),
+                    format!("@%p_active_q st.shared.v4.f32 [%r_bd_at + {}], {{%f_pu4, %f_pu5, %f_pu6, %f_pu7}};", band_off + 16),
+                ]);
+            }
         }
         if bias_grads && chunk + 1 < s_col_chunks {
             add_bias_grads(&mut body, col_base);
@@ -2154,6 +2174,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         // The tile's columns, in the order of the warps, through the header's words past the spans' reach.
         debug_assert!(slots_off + 8 * (threads_per_block / 32) <= BLACKWELL_COLUMNS_OFF && BLACKWELL_COLUMNS_OFF + 4 * spec.block_kv <= k_off);
         emit_ordered_row_columns(&mut body, spec, BLACKWELL_COLUMNS_OFF, threads_per_block / 32);
+        emit_ordered_band_step(&mut body, spec, (band_off, band_orig_off), threads_per_block, "BW");
     }
     if split {
         body.extend(["bra L_STEP_DONE;".into(), "L_VALUES_STEP:".into()]);
@@ -3019,9 +3040,11 @@ fn emit_two_row_bwd_p_and_ds_stage(
     p_swizzle: SwizzleMode,
     grid: WarpGrid,
     pass: Pass,
+    band_offs: Option<(u32, u32)>,
 ) {
     let part = spec.block_kv / grid.cols;
     let s_groups = part / 8;
+    let orders_band = band_offs.filter(|_| spec.surface.orders_band_grads() && pass.keys() && !spec.walks_keys());
     body.push("shl.b32 %r_kv_col, %r_col_lane, 1;".into());
     body.push(if grid.cols > 1 {
         format!("mad.lo.u32 %r_kv_w, %r_wcol, {part}, %r_kv_base;")
@@ -3032,6 +3055,22 @@ fn emit_two_row_bwd_p_and_ds_stage(
         surface::emit_span_row(body, spec, slot, q_tok, &format!("BWD{slot}{}", pass.tag()));
         surface::emit_row_terms(body, spec, slot);
         surface::emit_span_bits(body, spec, slot, "%r_kv_w", Some("%r_kv_col"));
+    }
+    if let Some((_, band_orig_off)) = orders_band {
+        body.push("setp.eq.u32 %p_bd_hit, %r_col_lane, 0;".into());
+        if grid.cols > 1 {
+            body.extend([
+                "setp.eq.u32 %p_bd_loop, %r_wcol, 0;".into(),
+                "and.pred %p_bd_hit, %p_bd_hit, %p_bd_loop;".into(),
+            ]);
+        }
+        for (row_reg, orig_reg) in [("%r_local_q", "%r_bias_o0"), ("%r_local_q1", "%r_bias_o1")] {
+            body.extend([
+                format!("shl.b32 %r_bd_at, {row_reg}, 2;"),
+                "add.u32 %r_bd_at, %r_bd_at, %r_smem32;".into(),
+                format!("@%p_bd_hit st.shared.u32 [%r_bd_at + {band_orig_off}], {orig_reg};"),
+            ]);
+        }
     }
     if spec.surface.delta {
         body.extend(["mov.f32 %f_dsum0, 0f00000000;".into(), "mov.f32 %f_dsum1, 0f00000000;".into()]);
@@ -3113,7 +3152,16 @@ fn emit_two_row_bwd_p_and_ds_stage(
                 if spec.surface.bias_grads {
                     // A hidden key's logit takes no gradient.
                     body.push("selp.f32 %f_g, %f_ds_val, 0f00000000, %p_mask;".into());
-                    if !keys_walk {
+                    if let Some((band_off, _)) = orders_band {
+                        let row_reg = if slot == "0" { "%r_local_q" } else { "%r_local_q1" };
+                        body.extend([
+                            "sub.u32 %r_bd_c, %r_kv_tok, %r_kv_base;".into(),
+                            format!("mad.lo.u32 %r_bd_at, {row_reg}, {}, %r_bd_c;", spec.block_kv),
+                            "shl.b32 %r_bd_at, %r_bd_at, 2;".into(),
+                            "add.u32 %r_bd_at, %r_bd_at, %r_smem32;".into(),
+                            format!("st.shared.f32 [%r_bd_at + {band_off}], %f_g;"),
+                        ]);
+                    } else if !keys_walk {
                         surface::emit_bias_grad_point(body, spec, slot, "%r_kv_tok", "%f_g");
                     }
                     if columns {
@@ -3212,6 +3260,9 @@ fn emit_two_row_bwd_p_and_ds_stage(
         body.push("fence.proxy.async.shared::cta;".into());
     }
     body.push("bar.sync 0;".into());
+    if let Some(offs) = orders_band {
+        emit_ordered_band_step(body, spec, offs, grid.rows * grid.cols * 32, &format!("TR{}", pass.tag()));
+    }
 }
 
 /// Emits Table-139 2-row global store or atomic-add (`is_atomic`) of `[rows, width]` registers: rows from token `row0` on
@@ -3677,6 +3728,8 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
     let split = spec.surface.split_grads;
     let halves_off = p_off + if spec.surface.delta { 0 } else if keys_walk { p_bytes } else { 2 * p_bytes };
     let half_tile = align_up(spec.dtype.checked_tile_bytes(spec.block_q * value_cols).unwrap_or(0), 1024);
+    let band_off = halves_off + if split { 2 * half_tile } else { 0 };
+    let band_orig_off = band_off + 4 * spec.block_q * spec.block_kv;
     let grad_addr = if split { "%r_dhi_addr" } else { "%r_do_addr" };
 
     let kv_tx_bytes = raw_k_tile + raw_v_tile;
@@ -3840,7 +3893,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         // The scores' and `dP`'s products issue back to back, and the softmax waits for both.
         body.push("wgmma.wait_group.sync.aligned 0;".into());
         // 3. Softmax + softcap deriv + mask -> stage P & dS to SMEM
-        emit_two_row_bwd_p_and_ds_stage(body, spec, true, p_swizzle, grid, pass);
+        emit_two_row_bwd_p_and_ds_stage(body, spec, true, p_swizzle, grid, pass, Some((band_off, band_orig_off)));
         // 4. dV += P^T @ dO  and  5. dK += dS^T @ Q (MN-major × MN-major into stationary regs), each warpgroup its part
         // of the gradients' columns.
         if spec.makes_key_grads() && pass.values() {
@@ -4724,6 +4777,8 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
     let q_off = held_off + held_a + held_b;
     let p_off = q_off + spec.stages * (ring_a + ring_b);
     let ds_off = if keys_walk { p_off } else { p_off + p_bytes };
+    let band_off = p_off + if spec.surface.delta { 0 } else if keys_walk { p_bytes } else { 2 * p_bytes };
+    let band_orig_off = band_off + 4 * spec.block_q * spec.block_kv;
 
     let kv_tx_bytes = raw_k_tile + raw_v_tile;
     // Each column group's part of the keys (the scores and `dP`), of the keys' gradient and `dQ`, and of the values'.
@@ -4953,7 +5008,15 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             emit_dp_product(body, spec, DpFamily::MmaSync { uses_tma, staged }, ("%r_do_addr", "%r_v_addr"), "%f_dp", (first, len));
         });
         // 3. Softmax + softcap deriv + mask -> stage P & dS to SMEM; a walk of the keys stages `dS` alone.
-        emit_two_row_bwd_p_and_ds_stage(body, spec, uses_tma, p_swizzle, grid, if keys_walk { Pass::Keys } else { Pass::Whole });
+        emit_two_row_bwd_p_and_ds_stage(
+            body,
+            spec,
+            uses_tma,
+            p_swizzle,
+            grid,
+            if keys_walk { Pass::Keys } else { Pass::Whole },
+            Some((band_off, band_orig_off)),
+        );
         // 4. dV += P^T @ dO  and  5. dK += dS^T @ Q, each column group its part of the gradients' columns.
         if spec.makes_key_grads() {
             grid.emit_parts(body, &v_parts, "MS_DV", |body, first, len| {
@@ -5599,6 +5662,105 @@ fn emit_ordered_row_columns(body: &mut Vec<String>, spec: &AttentionCodegenSpec,
     ]);
     surface::emit_bias_grad_column(body, "%r_bias_c", "%f_gsum", "%p_gc");
     body.push("bar.sync 0;".into());
+}
+
+/// Sums the step's staged fp32 logits' gradients (`band_off`, `[block_q, block_kv]`) and row origins (`band_orig_off`,
+/// `[block_q]`) along each band column `j` in exact row order `0..valid_q`, adding into this key-tile CTA's exclusive
+/// gathered slice (`%rd_dbias_row0`). Thread `t` owns all `j ≡ t (mod threads)` across every step, so each global word
+/// is updated in program order with zero atomics or cross-CTA contention.
+fn emit_ordered_band_step(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    (band_off, band_orig_off): (u32, u32),
+    threads: u32,
+    tag: &str,
+) {
+    let Some(surface::Bias::Band { width, queries: false, .. }) = spec.surface.bias else {
+        return;
+    };
+    if !(spec.surface.deterministic && spec.surface.bias_grads) || spec.walks_keys() {
+        return;
+    }
+    let (bq, bkv) = (spec.block_q, spec.block_kv);
+    debug_assert!(bkv.is_power_of_two());
+    let bkv_mask = bkv - 1;
+    body.extend([
+        "setp.lt.u32 %p_bd_loop, %r_q, %r_seq_q;".into(),
+        format!("@!%p_bd_loop bra L_BD_DONE_{tag};"),
+        "setp.lt.u32 %p_bd_loop, %r_kv_base, %r_seq_kv;".into(),
+        format!("@!%p_bd_loop bra L_BD_DONE_{tag};"),
+        "sub.u32 %r_bd_vq, %r_seq_q, %r_q;".into(),
+        format!("min.u32 %r_bd_vq, %r_bd_vq, {bq};"),
+        "sub.u32 %r_bd_vk, %r_seq_kv, %r_kv_base;".into(),
+        format!("min.u32 %r_bd_vk, %r_bd_vk, {bkv};"),
+        format!("add.u32 %r_bd_at, %r_smem32, {band_orig_off};"),
+        "ld.shared.u32 %r_bd_omin, [%r_bd_at];".into(),
+        "mov.u32 %r_bd_omax, %r_bd_omin;".into(),
+        "mov.u32 %r_bd_r, 1;".into(),
+        format!("L_BD_MM_{tag}:"),
+        "setp.ge.u32 %p_bd_loop, %r_bd_r, %r_bd_vq;".into(),
+        format!("@%p_bd_loop bra L_BD_MM_END_{tag};"),
+        "shl.b32 %r_bd_at, %r_bd_r, 2;".into(),
+        "add.u32 %r_bd_at, %r_bd_at, %r_smem32;".into(),
+        format!("ld.shared.u32 %r_bd_o, [%r_bd_at + {band_orig_off}];"),
+        "min.s32 %r_bd_omin, %r_bd_omin, %r_bd_o;".into(),
+        "max.s32 %r_bd_omax, %r_bd_omax, %r_bd_o;".into(),
+        "add.u32 %r_bd_r, %r_bd_r, 1;".into(),
+        format!("bra L_BD_MM_{tag};"),
+        format!("L_BD_MM_END_{tag}:"),
+        "cvt.u64.u32 %rd_bd_k0, %r_kv_base;".into(),
+        "cvt.s64.s32 %rd_bd_o, %r_bd_omax;".into(),
+        "sub.u64 %rd_bd_lo, %rd_bd_k0, %rd_bd_o;".into(),
+        "max.s64 %rd_bd_lo, %rd_bd_lo, 0;".into(),
+        format!("min.s64 %rd_bd_lo, %rd_bd_lo, {width};"),
+        "cvt.u32.u64 %r_bd_jlo, %rd_bd_lo;".into(),
+        "add.u32 %r_bd_c, %r_kv_base, %r_bd_vk;".into(),
+        "cvt.u64.u32 %rd_bd_hi, %r_bd_c;".into(),
+        "cvt.s64.s32 %rd_bd_o, %r_bd_omin;".into(),
+        "sub.u64 %rd_bd_hi, %rd_bd_hi, %rd_bd_o;".into(),
+        "max.s64 %rd_bd_hi, %rd_bd_hi, 0;".into(),
+        format!("min.s64 %rd_bd_hi, %rd_bd_hi, {width};"),
+        "cvt.u32.u64 %r_bd_jhi, %rd_bd_hi;".into(),
+        "mov.u32 %r_bd_j, %r_tid;".into(),
+        format!("L_BD_J_{tag}:"),
+        format!("setp.ge.u32 %p_bd_loop, %r_bd_j, {width};"),
+        format!("@%p_bd_loop bra L_BD_DONE_{tag};"),
+        "setp.lt.u32 %p_bd_hit, %r_bd_j, %r_bd_jlo;".into(),
+        format!("@%p_bd_hit bra L_BD_NEXT_{tag};"),
+        "setp.ge.u32 %p_bd_hit, %r_bd_j, %r_bd_jhi;".into(),
+        format!("@%p_bd_hit bra L_BD_NEXT_{tag};"),
+        "mov.f32 %f_gsum, 0f00000000;".into(),
+        "setp.lt.u32 %p_bd_hit, %r_tid, 0;".into(),
+        "mov.u32 %r_bd_r, 0;".into(),
+        format!("L_BD_R_{tag}:"),
+        "setp.ge.u32 %p_bd_loop, %r_bd_r, %r_bd_vq;".into(),
+        format!("@%p_bd_loop bra L_BD_R_END_{tag};"),
+        "shl.b32 %r_bd_at, %r_bd_r, 2;".into(),
+        "add.u32 %r_bd_at, %r_bd_at, %r_smem32;".into(),
+        format!("ld.shared.u32 %r_bd_o, [%r_bd_at + {band_orig_off}];"),
+        "add.u32 %r_bd_c, %r_bd_j, %r_bd_o;".into(),
+        "sub.u32 %r_bd_c, %r_bd_c, %r_kv_base;".into(),
+        "setp.lt.u32 %p_bias, %r_bd_c, %r_bd_vk;".into(),
+        format!("and.b32 %r_bd_c, %r_bd_c, {bkv_mask};"),
+        format!("mad.lo.u32 %r_bd_at, %r_bd_r, {bkv}, %r_bd_c;"),
+        "shl.b32 %r_bd_at, %r_bd_at, 2;".into(),
+        "add.u32 %r_bd_at, %r_bd_at, %r_smem32;".into(),
+        format!("ld.shared.f32 %f_g, [%r_bd_at + {band_off}];"),
+        "selp.f32 %f_g, %f_g, 0f00000000, %p_bias;".into(),
+        "add.f32 %f_gsum, %f_gsum, %f_g;".into(),
+        "or.pred %p_bd_hit, %p_bd_hit, %p_bias;".into(),
+        "add.u32 %r_bd_r, %r_bd_r, 1;".into(),
+        format!("bra L_BD_R_{tag};"),
+        format!("L_BD_R_END_{tag}:"),
+        "mul.wide.u32 %rd_sf, %r_bd_j, 4;".into(),
+        "add.u64 %rd_dbias_at, %rd_dbias_row0, %rd_sf;".into(),
+        "@%p_bd_hit red.global.add.f32 [%rd_dbias_at], %f_gsum;".into(),
+        format!("L_BD_NEXT_{tag}:"),
+        format!("add.u32 %r_bd_j, %r_bd_j, {threads};"),
+        format!("bra L_BD_J_{tag};"),
+        format!("L_BD_DONE_{tag}:"),
+        "bar.sync 0;".into(),
+    ]);
 }
 
 /// Emits the adds of a separable bias's query terms of the two rows a thread's lanes share (`%f_grow0`, `%f_grow1`) into its

@@ -867,19 +867,31 @@ fn scratch_size_bound(abi: &FormalKernelAbi, spec: &FormalScratchSpec) -> Scratc
 /// (`grows_with_operands`), so that the sweep's shapes bound it as they bound a result.
 fn accumulates(program: &Program<'_>, launch: &Launch, abi: &FormalKernelAbi, target: ScratchTarget) -> bool {
     let spec = &abi.scratch_specs[target.scratch];
-    spec.needs_initialized && grows_with_operands(spec) && only_reduces_into(program, launch, target.buffer)
+    spec.needs_initialized && grows_with_operands(spec, abi) && only_reduces_into(program, launch, target.buffer)
 }
 
 /// Whether a scratch's bytes grow with its launch's operands: each factor of its size an operand's extents (`ArgDim`,
-/// `ArgDims`) but
-/// for at most one fixed element width (a lane's widest access, 16 bytes), so that no launch outgrows a fixed size.
-fn grows_with_operands(spec: &FormalScratchSpec) -> bool {
+/// `ArgDims`, `CeilDivArgDim`) plus at most one fixed width (an element width up to 16 bytes, or `4 * W` for a fixed
+/// `f32` dimension `W` pinned in an operand's ABI), so that no launch outgrows a fixed size.
+fn grows_with_operands(spec: &FormalScratchSpec, abi: &FormalKernelAbi) -> bool {
     let (mut extents, mut widths) = (0, 0);
     for factor in spec.size_factors {
         match factor {
             ScratchFactor::One => {}
-            ScratchFactor::ArgDim { .. } | ScratchFactor::ArgDims { .. } => extents += 1,
-            ScratchFactor::Fixed(bytes) if bytes <= 16 => widths += 1,
+            ScratchFactor::ArgDim { .. }
+            | ScratchFactor::ArgDims { .. }
+            | ScratchFactor::CeilDivArgDim { .. } => extents += 1,
+            ScratchFactor::Fixed(bytes)
+                if bytes <= 16
+                    || (bytes > 0
+                        && bytes.is_multiple_of(4)
+                        && abi
+                            .arg_specs
+                            .iter()
+                            .any(|arg| arg.dims.contains(&DimConstraint::Fixed(bytes / 4)))) =>
+            {
+                widths += 1;
+            }
             _ => return false,
         }
     }

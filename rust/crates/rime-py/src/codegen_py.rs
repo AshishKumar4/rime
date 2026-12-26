@@ -2882,11 +2882,11 @@ fn codegen_plan_attention_launch<'py>(
     // What a backward makes (`BackwardMakes`): a delta call's `D` alone where it names its form, else the queries'
     // gradient alone or every gradient.
     let makes = match delta_form {
-        None => BackwardMakes { key_grads: !dq_only, query_grads: true, delta_of_output: false, adds_query_grads: true },
+        None => BackwardMakes { key_grads: !dq_only, query_grads: true, delta_of_output: false, adds_query_grads: true, ordered_band: false },
         Some("products") => {
-            BackwardMakes { key_grads: false, query_grads: false, delta_of_output: false, adds_query_grads: false }
+            BackwardMakes { key_grads: false, query_grads: false, delta_of_output: false, adds_query_grads: false, ordered_band: false }
         }
-        Some("output") => BackwardMakes { key_grads: false, query_grads: false, delta_of_output: true, adds_query_grads: false },
+        Some("output") => BackwardMakes { key_grads: false, query_grads: false, delta_of_output: true, adds_query_grads: false, ordered_band: false },
         Some(other) => return Err(val_err(format!("unknown attention delta_form {other:?}"))),
     };
     let req = AttentionPlanRequest {
@@ -2950,7 +2950,7 @@ fn codegen_plan_attention_launch<'py>(
             surface: AttentionSurface {
                 heads: req.num_q_heads,
                 values_in_key: req.values_in_key,
-                dq_only,
+                dq_only: dq_only || delta_form.is_some(),
                 delta: delta_form.is_some(),
                 delta_products: delta_form == Some("products"),
                 accurate: req.accurate,

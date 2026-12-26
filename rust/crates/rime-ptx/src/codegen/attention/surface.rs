@@ -368,12 +368,19 @@ impl AttentionSurface {
         self.bias_grads && !self.dq_only && (self.fill || self.dropout.is_some())
     }
 
-    /// Backward: whether each batch row and query head adds its part of the bias's gradient into a row of scratch of its
-    /// own, laid out as the bias's terms, that the composite's next launch adds over the rows or heads the bias shares in
-    /// their order: a deterministic call's of a shared bias (`Bias::shared`), whose CTAs of several batch rows or heads
-    /// would otherwise add into one place in no order.
+    /// Backward: whether a deterministic call's query-shared band bias gradient stages each step's fp32 logits'
+    /// gradients and row origins in shared memory so each CTA sums diagonals in row order into its own key-tile slice.
+    pub fn orders_band_grads(&self) -> bool {
+        self.deterministic && self.bias_grads && self.bias.is_some_and(Bias::shared_by_queries)
+    }
+
+    /// Backward: whether each batch row and query head (and each key-tile CTA for a query-shared band) adds its part of
+    /// the bias's gradient into a row of scratch of its own, laid out as the bias's terms, that the composite's next
+    /// launch adds over the shared axes in their order.
     pub fn gathers_bias_grads(&self) -> bool {
-        self.deterministic && self.bias_grads && self.bias.is_some_and(Bias::shared)
+        self.deterministic
+            && self.bias_grads
+            && self.bias.is_some_and(|b| b.shared() || b.shared_by_queries())
     }
 
     /// Whether the forward is a quantized call's: its operands' scales, or its probabilities rounded to codes, which a
@@ -561,6 +568,7 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
     // The spans' registers hold signed bounds: `.b32` goes with signed and unsigned instructions alike.
     let mut b32s: Vec<String> = Vec::new();
     let mut u64s: Vec<String> = vec!["%rd_sf".into(), "%rd_sf_ptr".into(), "%rd_o_at".into()];
+    let mut b64s: Vec<String> = Vec::new();
     let mut preds: Vec<String> = Vec::new();
     let mut f32s: Vec<String> = Vec::new();
     if let Some(spans) = spec.surface.spans {
@@ -700,7 +708,7 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
                     Bias::Dense { .. } | Bias::Band { .. } => {
                         u64s.push(format!("%rd_dbias_row{slot}"));
                         // A gathered row's first term among the scratch's, whose start aligns 16 bytes: its phase.
-                        if spec.surface.gathers_bias_grads() {
+                        if spec.surface.gathers_bias_grads() && !spec.surface.orders_band_grads() {
                             b32s.push(format!("%r_dbias_ph{slot}"));
                         }
                     }
@@ -708,6 +716,17 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
             }
             if bias == Bias::Separable {
                 u64s.push("%rd_dbias_aux".into());
+            }
+            if spec.surface.orders_band_grads() && !spec.walks_keys() {
+                b32s.extend(
+                    [
+                        "%r_bd_vq", "%r_bd_vk", "%r_bd_r", "%r_bd_c", "%r_bd_j", "%r_bd_jlo", "%r_bd_jhi",
+                        "%r_bd_omin", "%r_bd_omax", "%r_bd_o", "%r_bd_at",
+                    ]
+                    .map(String::from),
+                );
+                b64s.extend(["%rd_bd_lo", "%rd_bd_hi", "%rd_bd_k0", "%rd_bd_o"].map(String::from));
+                preds.extend(["%p_bd_hit", "%p_bd_loop"].map(String::from));
             }
         }
     }
@@ -780,6 +799,9 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
         PtxRegDecl::named(ty, &names)
     };
     let mut decls = vec![named(PtxType::U32, &u32s), named(PtxType::U64, &u64s)];
+    if !b64s.is_empty() {
+        decls.push(named(PtxType::B64, &b64s));
+    }
     if !b32s.is_empty() {
         decls.push(named(PtxType::B32, &b32s));
     }
@@ -1563,11 +1585,21 @@ pub(super) fn emit_row_terms(body: &mut Vec<String>, spec: &AttentionCodegenSpec
             Bias::Band { width, queries: true, .. } => {
                 address(body, &row, "%rd_dbias", ("%r_bias_c", "%r_seq_q"), Some("%r_bias_q"), width);
             }
-            Bias::Band { width, queries: false, .. } => address(body, &row, "%rd_dbias", ("%r_bias_c", "1"), None, width),
+            Bias::Band { width, queries: false, .. } => {
+                if !spec.walks_keys() {
+                    body.extend([
+                        format!("add.u32 %r_bd_c, %r_seq_kv, {};", spec.block_kv - 1),
+                        format!("div.u32 %r_bd_c, %r_bd_c, {};", spec.block_kv),
+                        "mad.lo.u32 %r_bd_c, %r_bias_c, %r_bd_c, %r_bid_kv_blk;".into(),
+                        format!("mul.wide.u32 %rd_sf, %r_bd_c, {};", 4 * u64::from(width)),
+                        format!("add.u64 {row}, %rd_dbias, %rd_sf;"),
+                    ]);
+                }
+            }
             Bias::Separable => unreachable!("a separable bias's terms are each batch row's and head's own"),
         }
         // `%rd_sf` holds the row's bytes from the scratch's start, whose phase `emit_bias_grad_points` takes.
-        if matches!(bias, Bias::Dense { .. } | Bias::Band { .. }) {
+        if matches!(bias, Bias::Dense { .. } | Bias::Band { queries: true, .. }) {
             body.extend([format!("cvt.u32.u64 %r_dbias_ph{slot}, %rd_sf;"), format!("shr.u32 %r_dbias_ph{slot}, %r_dbias_ph{slot}, 2;")]);
         }
         return;
@@ -1719,7 +1751,7 @@ pub(super) fn bias_sums_rows(spec: &AttentionCodegenSpec) -> bool {
 /// where each logit has a term of its own: a dense bias's and a band's. A key past the keys or outside the band, and a
 /// query past the queries, add nothing.
 pub(super) fn emit_bias_grad_point(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv_tok: &str, g: &str) {
-    if !spec.surface.bias_grads {
+    if !spec.surface.bias_grads || spec.surface.orders_band_grads() {
         return;
     }
     let at = match spec.surface.bias {
@@ -1757,6 +1789,9 @@ pub(super) fn emit_bias_grad_points(
     g: &str,
     (first, last): (bool, bool),
 ) {
+    if spec.surface.orders_band_grads() {
+        return;
+    }
     let (limit, origin) = match spec.surface.bias {
         Some(Bias::Dense { .. }) if spec.surface.bias_grads => ("%r_seq_kv".to_string(), None),
         Some(Bias::Band { width, .. }) if spec.surface.bias_grads => (width.to_string(), Some(format!("%r_bias_o{slot}"))),

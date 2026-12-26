@@ -117,11 +117,19 @@ pub struct BackwardMakes {
     /// Whether the walk of the queries adds its part of each query tile's gradient into it: a call of one pass, not a
     /// delta call (`bwd::walk_adds_dq`).
     pub adds_query_grads: bool,
+    /// Backward: whether the walk of the queries stages fp32 logits' gradients and row origins for deterministic
+    /// query-shared band bias gradients (`AttentionSurface::orders_band_grads`).
+    pub ordered_band: bool,
 }
 
 /// What a backward of every gradient makes, and what a forward's request names.
-pub const GRADIENTS_MADE: BackwardMakes =
-    BackwardMakes { key_grads: true, query_grads: true, delta_of_output: false, adds_query_grads: true };
+pub const GRADIENTS_MADE: BackwardMakes = BackwardMakes {
+    key_grads: true,
+    query_grads: true,
+    delta_of_output: false,
+    adds_query_grads: true,
+    ordered_band: false,
+};
 
 /// Whether a call is a backward's delta of the output alone (`BackwardMakes::delta_of_output`), which runs a kernel of
 /// its own without a ring, on a forward's grid of its queries' tiles, heads and batch rows.
@@ -208,6 +216,8 @@ pub struct PrefillTileConfig {
     pub values_in_key: bool,
     /// Backward: the output gradient's tiles are fp32 words (`AttentionPlanRequest::split_grads`, `grad_dtype`).
     pub split_grads: bool,
+    /// Backward: stages fp32 logits' gradients and row origins for deterministic query-shared band bias gradients.
+    pub ordered_band: bool,
 }
 
 /// The type of the output gradient's tiles in a call of `dtype`: fp32 words, as TF32's, where it arrives in fp32
@@ -231,6 +241,28 @@ fn delta_grad_bytes(family: NvidiaIsaFamily, dtype: MmaDType, split_grads: bool,
     } else {
         checked_aligned_tile_bytes(grad_dtype(dtype, split_grads), elems)
     }
+}
+
+/// Shared memory for a deterministic backward of a query-shared band bias (`AttentionSurface::orders_band_grads`):
+/// the step's fp32 logits' gradients (`local_q * block_kv`) and row origins (`local_q`), aligned to 1024 B.
+pub(crate) fn band_scratch_bytes(
+    ordered_band: bool,
+    walks_keys: bool,
+    local_q: u32,
+    block_kv: u32,
+) -> Result<u32, AttentionPlanError> {
+    if !ordered_band || walks_keys {
+        return Ok(0);
+    }
+    let cols = match block_kv.checked_add(1) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let elems = match local_q.checked_mul(cols) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    checked_aligned_tile_bytes(MmaDType::Tf32, elems)
 }
 
 /// The shared memory of an fp32 output gradient's halves (`halves_tiled`), `elems` of them in `dtype`'s tiles: none
@@ -2094,13 +2126,18 @@ fn compute_prefill_smem_for_cfg(
             cfg.key_grads,
             cfg.keeps_probabilities,
         );
-        if owns {
+        let s3 = if owns {
             match s3.checked_add(p_bytes) {
-                Some(v) => Ok(v),
-                None => Err(AttentionPlanError::SmemBudgetExceeded),
+                Some(v) => v,
+                None => return Err(AttentionPlanError::SmemBudgetExceeded),
             }
         } else {
-            Ok(s3)
+            s3
+        };
+        let band = band_scratch_bytes(cfg.ordered_band, cfg.walks_keys, local_q, cfg.block_kv)?;
+        match s3.checked_add(band) {
+            Some(v) => Ok(v),
+            None => Err(AttentionPlanError::SmemBudgetExceeded),
         }
     } else {
         let k_elems = match local_kv.checked_mul(cfg.head_dim) {
@@ -2310,6 +2347,7 @@ pub fn derive_prefill_resources(
             staged_key_bytes: staged,
             values_in_key,
             split_grads,
+            ordered_band: is_bwd && makes.ordered_band,
         })?
     };
     if res.smem_bytes > facts.max_smem_bytes {
