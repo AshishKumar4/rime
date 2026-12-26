@@ -28,9 +28,9 @@ use crate::codegen::certify::EmitError;
 use crate::codegen::gemm::epilogue::derive_gemm_plan_for_layout;
 use crate::codegen::gemm::plan::{
     GemmKernelKind, GemmLaunchPlan, GemmPlanError, GemmPlanRequest, GemmReads, GemmScaleMode,
-    RawOperand, stages_rows,
+    RawOperand, gemm_stage_trailer_bytes, hopper_epilogue_tma_box, stages_rows,
 };
-use crate::codegen::ir::{MmaDType, SwizzleMode};
+use crate::codegen::ir::{MmaDType, SwizzleMode, hopper_setmaxnreg_budgets};
 use crate::codegen::legalize::{IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::gated_read::{GatedReadSpec, validate_gated_read_spec};
@@ -124,13 +124,23 @@ fn products_of(dtype: MmaDType, flops: f64) -> Option<Work> {
 /// `mma.sync` ring loops overlap copies across the multi-stage ring; only serial fallback loops wait
 /// on each step's copy in series.
 fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFamily) -> Chain {
-    let steps = f64::from(req.k.div_ceil(plan.tile_k));
+    let steps = match req.kind {
+        GemmKernelKind::GroupedTgmm => {
+            let m_per_g = req.m.div_ceil(req.groups.max(1));
+            let split_rows = m_per_g.div_ceil(plan.splits.max(1));
+            f64::from(split_rows.div_ceil(plan.tile_k))
+        }
+        _ => f64::from(req.k.div_ceil(plan.tile_k)),
+    };
     let columns = steps * f64::from(plan.tile_n);
-    // A CTA stages its part of the tile's rows (a pair's, `cta_group::2`, half of each; a Hopper dense
-    // one-M-tile TMA product's A box is `req.m` rows).
+    // A CTA stages its part of the tile's rows (a pair's, `cta_group::2`, half of each; a Hopper or
+    // 1-CTA Blackwell dense one-M-tile TMA product's A box is `req.m` rows).
     let cluster = f64::from(plan.cluster_ctas);
-    let a_rows = if matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
-        && matches!(req.kind, GemmKernelKind::Dense)
+    let a_rows = if matches!(
+        family,
+        NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
+    ) && matches!(req.kind, GemmKernelKind::Dense)
+        && !plan.uses_cta_group_2
         && plan.uses_tma
         && !matches!(plan.swizzle, SwizzleMode::None)
     {
@@ -140,10 +150,43 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
     };
     let rows = (f64::from(a_rows) + f64::from(plan.tile_n)) / cluster;
     let staged = steps * rows * f64::from(plan.tile_k) * f64::from(req.dtype.element_bits()) / 8.0;
-    let waited = match family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma => {
-            Chain { products: steps, columns, ..Chain::default() }
+    // Price scalarized Hopper epilogue fallback when SMEM-staged/TMA epilogue does not fit.
+    let (ep_stores, ep_store_bytes) = if matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+        && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
+        && !req.output_dtype.is_block_quant()
+    {
+        let base_off = plan
+            .stage_stride_bytes
+            .saturating_mul(plan.stages)
+            .saturating_add(gemm_stage_trailer_bytes(plan.stages));
+        let ep_slack = plan.smem_bytes.saturating_sub(base_off);
+        let (atom, _, _) = hopper_epilogue_tma_box(
+            *req,
+            family,
+            plan.warpgroups,
+            plan.tile_n,
+            ep_slack,
+            plan.uses_tma || plan.b_uses_tma,
+            plan.persistent,
+        );
+        if atom == 0 {
+            let out_tile_n = if req.epilogue.is_gated_packed() { plan.tile_n / 2 } else { plan.tile_n };
+            let elems_per_thr = f64::from(plan.tile_m * out_tile_n) / f64::from((plan.warpgroups * 128).max(1));
+            (elems_per_thr, elems_per_thr * f64::from(req.output_dtype.element_bytes()))
+        } else {
+            (0.0, 0.0)
         }
+    } else {
+        (0.0, 0.0)
+    };
+    let waited = match family {
+        NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma => Chain {
+            products: steps,
+            columns,
+            stores: ep_stores,
+            store_bytes: ep_store_bytes,
+            ..Chain::default()
+        },
         NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => {
             Chain { mma_products: steps, mma_columns: columns, ..Chain::default() }
         }
@@ -170,24 +213,58 @@ fn gemm_work(
     reads: GemmReads,
 ) -> Option<Work> {
     let tiles = |extent: u32, tile: u32| i64::from(extent.div_ceil(tile));
-    let tiles_m = tiles(req.m, plan.tile_m);
-    let tiles_n = tiles(req.n, plan.tile_n);
-    let depth = tiles(req.k, plan.tile_k) * i64::from(plan.tile_k);
+    let element = f64::from(req.dtype.element_bits()) / 8.0;
+    let (tiles_m, tiles_n, depth, operands, result) = match req.kind {
+        GemmKernelKind::Dense => {
+            let tm = tiles(req.m, plan.tile_m);
+            let tn = tiles(req.n, plan.tile_n);
+            let d = tiles(req.k, plan.tile_k) * i64::from(plan.tile_k);
+            let ops = (f64::from(req.m) + f64::from(req.n)) * f64::from(req.k) * element;
+            let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
+            let res = f64::from(req.m) * f64::from(out_n) * f64::from(req.output_dtype.element_bytes());
+            (tm, tn, d, ops, res)
+        }
+        GemmKernelKind::GroupedGmm => {
+            let g = i64::from(req.groups.max(1));
+            let m_per_g = req.m.div_ceil(req.groups.max(1));
+            let tm = g.checked_mul(tiles(m_per_g, plan.tile_m))?;
+            let tn = tiles(req.n, plan.tile_n);
+            let d = tiles(req.k, plan.tile_k) * i64::from(plan.tile_k);
+            let ops = (f64::from(req.m) + f64::from(req.groups.max(1)) * f64::from(req.n))
+                * f64::from(req.k)
+                * element;
+            let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
+            let res = f64::from(req.m) * f64::from(out_n) * f64::from(req.output_dtype.element_bytes());
+            (tm, tn, d, ops, res)
+        }
+        GemmKernelKind::GroupedTgmm => {
+            let g = i64::from(req.groups.max(1));
+            let m_per_g = req.m.div_ceil(req.groups.max(1));
+            let tm = g.checked_mul(tiles(req.n, plan.tile_m))?;
+            let tn = tiles(req.k, plan.tile_n);
+            let d = tiles(m_per_g, plan.tile_k) * i64::from(plan.tile_k);
+            let ops = f64::from(req.m) * (f64::from(req.n) + f64::from(req.k)) * element;
+            let res = f64::from(req.groups.max(1))
+                * f64::from(req.n)
+                * f64::from(req.k)
+                * f64::from(req.output_dtype.element_bytes());
+            (tm, tn, d, ops, res)
+        }
+        _ => return None,
+    };
     let (rows, columns) =
-        (tiles_m * i64::from(plan.tile_m), tiles_n * i64::from(plan.tile_n));
+        (tiles_m.checked_mul(i64::from(plan.tile_m))?, tiles_n.checked_mul(i64::from(plan.tile_n))?);
     let area = rows.checked_mul(columns)?;
     let tensor = match req.dtype {
         MmaDType::NvFp4 | MmaDType::MxFp4 => nvfp4_product(area, depth, false),
         dtype => products_of(dtype, 2.0 * area as f64 * depth as f64)?,
     };
-    let element = f64::from(req.dtype.element_bits()) / 8.0;
-    let operands = (f64::from(req.m) + f64::from(req.n)) * f64::from(req.k) * element;
-    let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
-    let result =
-        f64::from(req.m) * f64::from(out_n) * f64::from(req.output_dtype.element_bytes());
     let steps = tiles_m as f64 * tiles_n as f64 * (depth / i64::from(plan.tile_k)) as f64;
-    let a_rows = if matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
-        && matches!(req.kind, GemmKernelKind::Dense)
+    let a_rows = if matches!(
+        family,
+        NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
+    ) && matches!(req.kind, GemmKernelKind::Dense)
+        && !plan.uses_cta_group_2
         && plan.uses_tma
         && !matches!(plan.swizzle, SwizzleMode::None)
         && req.m < plan.tile_m
@@ -229,20 +306,48 @@ fn gemm_launch_geometry(
     facts: &NvidiaTargetFacts,
     reads: GemmReads,
 ) -> Option<(Work, (i64, i64, u32, u32))> {
-    if req.kind != GemmKernelKind::Dense {
-        return None;
-    }
+    let programs = match req.kind {
+        GemmKernelKind::Dense => i64::from(req.m.div_ceil(plan.tile_m))
+            * i64::from(req.n.div_ceil(plan.tile_n))
+            * i64::from(plan.splits.max(1))
+            * i64::from(plan.cluster_ctas),
+        GemmKernelKind::GroupedGmm => {
+            let m_per_g = req.m.div_ceil(req.groups.max(1));
+            i64::from(req.groups.max(1))
+                * i64::from(m_per_g.div_ceil(plan.tile_m))
+                * i64::from(req.n.div_ceil(plan.tile_n))
+                * i64::from(plan.cluster_ctas)
+        }
+        GemmKernelKind::GroupedTgmm => {
+            i64::from(req.groups.max(1))
+                * i64::from(req.n.div_ceil(plan.tile_m))
+                * i64::from(req.k.div_ceil(plan.tile_n))
+                * i64::from(plan.splits.max(1))
+                * i64::from(plan.cluster_ctas)
+        }
+        _ => return None,
+    };
     let work = gemm_work(req, plan, facts.family, reads)?;
-    let programs = i64::from(req.m.div_ceil(plan.tile_m))
-        * i64::from(req.n.div_ceil(plan.tile_n))
-        * i64::from(plan.splits.max(1))
-        * i64::from(plan.cluster_ctas);
     let by_threads = facts.resident_threads / plan.threads_per_block.max(1);
     let by_memory = facts.max_smem_bytes / plan.smem_bytes.max(1);
+    let (by_regs, by_tmem) = match facts.family {
+        NvidiaIsaFamily::HopperWgmmaTma => {
+            let (prod_regs, cons_regs) = hopper_setmaxnreg_budgets(1 + plan.warpgroups, 1);
+            let cta_regs = 128u32
+                .saturating_mul(prod_regs)
+                .saturating_add(plan.warpgroups.saturating_mul(128).saturating_mul(cons_regs));
+            (65_536u32 / cta_regs.max(1), u32::MAX)
+        }
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+            let by_tmem = if plan.tmem_columns > 0 { 512 / plan.tmem_columns } else { u32::MAX };
+            (65_536u32 / plan.threads_per_block.saturating_mul(128).max(1), by_tmem)
+        }
+        _ => (u32::MAX, u32::MAX),
+    };
     // A persistent launch's CTAs are as many as it launches, each walking its tiles in turn: no more of them reside on a
     // multiprocessor than it gives one, though more would fit.
     let launched = if plan.persistent { plan.active_ctas.div_ceil(facts.multiprocessors.max(1)) } else { u32::MAX };
-    let resident = i64::from(by_threads.min(by_memory).min(launched).max(1));
+    let resident = i64::from(by_threads.min(by_memory).min(by_regs).min(by_tmem).min(launched).max(1));
     Some((work, (programs, resident, plan.threads_per_block, plan.smem_bytes)))
 }
 

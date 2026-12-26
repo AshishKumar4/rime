@@ -507,6 +507,11 @@ pub(crate) fn emit_stage_block_scales_to_smem(
         }
         if is_swiglu {
             body.push(format!("rem.u32 %r_sf_col, %r_tmp, {b_seg};"));
+            if tile_n > local_n {
+                // 2-CTA pair: pair `p = %r_tmp / local_n` owns output columns `[p * b_seg .. (p + 1) * b_seg)`.
+                body.push(format!("div.u32 %r_sf_row, %r_tmp, {local_n};"));
+                body.push(format!("mad.lo.u32 %r_sf_col, %r_sf_row, {b_seg}, %r_sf_col;"));
+            }
             body.push(format!("add.u32 %r_sf_col, {b_base_col_reg}, %r_sf_col;"));
             body.push(format!("div.u32 %r_tmp, %r_tmp, {b_seg};"));
             body.push("and.b32 %r_tmp, %r_tmp, 1;".into());

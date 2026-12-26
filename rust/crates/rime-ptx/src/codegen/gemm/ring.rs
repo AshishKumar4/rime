@@ -38,7 +38,7 @@ use crate::codegen::gemm::grouped::{
 };
 use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, Kept, epilogue_element};
 use crate::codegen::gemm::persistent::{
-    Stage4GemmSpec, b_rows, emit_gated_rows, emit_load_b_part, emit_tma_2d_atoms_stage4, tma_up,
+    Stage4GemmSpec, b_rows, dense_a_box_rows, emit_gated_rows, emit_load_b_part, emit_tma_2d_atoms_stage4, tma_up,
 };
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmLaunchPlan, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
@@ -1508,8 +1508,10 @@ fn build_ws_tcgen05_kernel(
     let local_n = plan.tile_n / cta_group;
     let a_bytes = req.dtype.checked_tile_bytes(local_m * plan.tile_k).unwrap_or(0);
     let b_bytes = req.dtype.checked_tile_bytes(local_n * plan.tile_k).unwrap_or(0);
+    let a_box_rows = if is_gmm { local_m } else { dense_a_box_rows(&req, &plan) };
+    let a_tx_bytes = req.dtype.checked_tile_bytes(a_box_rows * plan.tile_k).unwrap_or(0);
     let row_bytes = req.dtype.checked_tile_bytes(plan.tile_k).unwrap_or(0);
-    let tx_bytes = u32::from(a_uses_tma) * a_bytes + u32::from(b_uses_tma) * b_bytes;
+    let tx_bytes = u32::from(a_uses_tma) * a_tx_bytes + u32::from(b_uses_tma) * b_bytes;
     let stage_stride = plan.stage_stride_bytes;
     let stages = plan.stages;
     let turns = plan.tmem_turns.max(1);
@@ -1878,9 +1880,9 @@ fn build_ws_tcgen05_kernel(
         }
     }
     body.push("L_AFTER_MBAR:".into());
-    if a_copied {
-        // Each stage's A tile zeroed once: a tile copies only its whole groups of eight rows, and the products read
-        // the groups past them, rows no output keeps, which then hold an earlier tile's rows or these zeros.
+    if a_copied || (a_uses_tma && a_box_rows < local_m) {
+        // Each stage's A tile zeroed once: a gathered tile copies only its whole groups of eight rows, and a few-row
+        // dense TMA product loads only `a_box_rows < local_m` rows; the tensor cores read all `local_m` rows.
         body.push("mov.b32 %r_pk0, 0;".into());
         body.push("shl.b32 %r_off, %r_tid, 4;".into());
         body.push("L_ZERO_A:".into());

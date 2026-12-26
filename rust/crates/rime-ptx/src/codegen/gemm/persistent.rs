@@ -30,7 +30,7 @@ use crate::codegen::gemm::epilogue::{
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmKernelKind, GemmLaunchPlan, GemmOutputDType,
     GemmPlanError, GemmPlanRequest, GemmScaleMode, copy_bytes, derive_gemm_tma_box_mn, finished_splits,
-    hopper_epilogue_tma_box,
+    gemm_stage_trailer_bytes, hopper_epilogue_tma_box,
 };
 use crate::codegen::gemm::ring::{
     Arrival, Fetched, Turns, WsRing, build_ws_tcgen05_dense_kernel, emit_pipelined_mma_sync_k_loop,
@@ -50,29 +50,31 @@ use crate::codegen::tma::{
     BufferDType, TmaDataType, emit_tma_swizzle, tma_atom_bytes, tma_atom_subtile_offset, tma_physical_inner_elems,
 };
 
-/// Hopper TMA store epilogue staging geometry derived directly from the planner's reserved epilogue SMEM.
+/// Hopper epilogue SMEM staging geometry derived directly from the planner's reserved epilogue SMEM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct HopperTmaEpilogue {
-    atom_bytes: u32,
-    cols: u32,
-    subtiles: u32,
-    bufs: u32,
-    sub_bytes: u32,
-    base_offset: u32,
-    swizzle: SwizzleMode,
-    tma_dtype: TmaDataType,
+pub(crate) struct HopperTmaEpilogue {
+    pub(crate) atom_bytes: u32,
+    pub(crate) cols: u32,
+    pub(crate) subtiles: u32,
+    pub(crate) bufs: u32,
+    pub(crate) sub_bytes: u32,
+    pub(crate) base_offset: u32,
+    pub(crate) swizzle: SwizzleMode,
+    pub(crate) tma_dtype: TmaDataType,
 }
 
-fn hopper_tma_epilogue(
+pub(crate) fn hopper_smem_epilogue(
     req: GemmPlanRequest,
     plan: GemmLaunchPlan,
     exec_family: NvidiaIsaFamily,
-    launch: Launch,
 ) -> Option<HopperTmaEpilogue> {
-    if launch != Launch::Whole || !matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma) {
+    if !matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma) {
         return None;
     }
-    let base_offset = plan.stage_stride_bytes.checked_mul(plan.stages)?.checked_add(1024)?;
+    let base_offset = plan
+        .stage_stride_bytes
+        .checked_mul(plan.stages)?
+        .checked_add(gemm_stage_trailer_bytes(plan.stages))?;
     let ep_smem = plan.smem_bytes.checked_sub(base_offset)?;
     if ep_smem == 0 {
         return None;
@@ -118,8 +120,20 @@ fn hopper_tma_epilogue(
     })
 }
 
+fn hopper_tma_epilogue(
+    req: GemmPlanRequest,
+    plan: GemmLaunchPlan,
+    exec_family: NvidiaIsaFamily,
+    launch: Launch,
+) -> Option<HopperTmaEpilogue> {
+    if launch != Launch::Whole {
+        return None;
+    }
+    hopper_smem_epilogue(req, plan, exec_family)
+}
+
 /// Emits a 128-thread warpgroup-local barrier (`bar.sync 2, 128` for consumer WG 0, `bar.sync 3, 128` for WG 1).
-fn emit_wg_bar_sync(body: &mut Vec<String>, consumer_wgs: u32, tag: &str) {
+pub(crate) fn emit_wg_bar_sync(body: &mut Vec<String>, consumer_wgs: u32, tag: &str) {
     if consumer_wgs <= 1 {
         body.push("bar.sync 2, 128;".into());
     } else {
@@ -129,6 +143,95 @@ fn emit_wg_bar_sync(body: &mut Vec<String>, consumer_wgs: u32, tag: &str) {
         body.push(format!("L_EP_B1_{tag}:"));
         body.push("bar.sync 3, 128;".into());
         body.push(format!("L_EP_BD_{tag}:"));
+    }
+}
+
+/// Stores one subtile `subtile` (`ep.cols` columns) from WGMMA Table 139 accumulator registers `%f0..`
+/// into the swizzled SMEM staging box at `smem_dst_reg` (`stmatrix.m8n8.x{2,4}` for BF16/F16,
+/// swizzled `st.shared.v2.f32` for F32, `st.shared.b16` for F8E4M3).
+pub(crate) fn emit_hopper_smem_store_subtile(
+    body: &mut Vec<String>,
+    output_dtype: GemmOutputDType,
+    ep: HopperTmaEpilogue,
+    subtile: u32,
+    smem_dst_reg: &str,
+    (r0_smem_off, r1_smem_off): (&str, &str),
+) {
+    let ep_groups = ep.cols / 8;
+    let g_start = subtile * ep_groups;
+    match output_dtype {
+        GemmOutputDType::Bf16 | GemmOutputDType::F16 => {
+            let cvt = if matches!(output_dtype, GemmOutputDType::Bf16) {
+                "cvt.rn.bf16x2.f32"
+            } else {
+                "cvt.rn.f16x2.f32"
+            };
+            if ep.cols >= 16 {
+                let pairs = ep.cols / 16;
+                for q in 0..pairs {
+                    let br0 = (g_start + 2 * q) * 4;
+                    let br1 = (g_start + 2 * q + 1) * 4;
+                    body.push(format!("{cvt} %b_stm0, %f{}, %f{br0};", br0 + 1));
+                    body.push(format!("{cvt} %b_stm1, %f{}, %f{};", br0 + 3, br0 + 2));
+                    body.push(format!("{cvt} %b_stm2, %f{}, %f{br1};", br1 + 1));
+                    body.push(format!("{cvt} %b_stm3, %f{}, %f{};", br1 + 3, br1 + 2));
+                    if q == 0 {
+                        body.push("mov.u32 %r_stm_a, %r_stm_base;".into());
+                    } else {
+                        body.push(format!("add.u32 %r_stm_a, %r_stm_base, {};", q * 32));
+                    }
+                    emit_tma_swizzle(body, "%r_stm_a", "%r_st0", ep.swizzle);
+                    body.push(format!("add.u32 %r_stm_a, {smem_dst_reg}, %r_stm_a;"));
+                    body.push(
+                        "stmatrix.sync.aligned.m8n8.x4.shared.b16 [%r_stm_a], {%b_stm0, %b_stm1, %b_stm2, %b_stm3};"
+                            .into(),
+                    );
+                }
+            } else {
+                let br0 = g_start * 4;
+                body.push(format!("{cvt} %b_stm0, %f{}, %f{br0};", br0 + 1));
+                body.push(format!("{cvt} %b_stm1, %f{}, %f{};", br0 + 3, br0 + 2));
+                body.push("mov.u32 %r_stm_a, %r_stm_base;".into());
+                emit_tma_swizzle(body, "%r_stm_a", "%r_st0", ep.swizzle);
+                body.push(format!("add.u32 %r_stm_a, {smem_dst_reg}, %r_stm_a;"));
+                body.push(
+                    "stmatrix.sync.aligned.m8n8.x2.shared.b16 [%r_stm_a], {%b_stm0, %b_stm1};"
+                        .into(),
+                );
+            }
+        }
+        GemmOutputDType::F32 => {
+            body.push("shl.b32 %r_st2, %r_lquad, 3;".into());
+            for lg in 0..ep_groups {
+                let br = (g_start + lg) * 4;
+                for (r_base, r_lo, r_hi) in [(r0_smem_off, br, br + 1), (r1_smem_off, br + 2, br + 3)] {
+                    body.push(format!("add.u32 %r_stm_a, {r_base}, %r_st2;"));
+                    if lg > 0 {
+                        body.push(format!("add.u32 %r_stm_a, %r_stm_a, {};", lg * 32));
+                    }
+                    emit_tma_swizzle(body, "%r_stm_a", "%r_st0", ep.swizzle);
+                    body.push(format!("add.u32 %r_stm_a, {smem_dst_reg}, %r_stm_a;"));
+                    body.push(format!("st.shared.v2.f32 [%r_stm_a], {{%f{r_lo}, %f{r_hi}}};"));
+                }
+            }
+        }
+        GemmOutputDType::F8E4M3 => {
+            body.push("shl.b32 %r_st2, %r_lquad, 1;".into());
+            for lg in 0..ep_groups {
+                let br = (g_start + lg) * 4;
+                for (r_base, r_lo, r_hi) in [(r0_smem_off, br, br + 1), (r1_smem_off, br + 2, br + 3)] {
+                    body.push(format!("cvt.rn.satfinite.e4m3x2.f32 %h0, %f{r_hi}, %f{r_lo};"));
+                    body.push(format!("add.u32 %r_stm_a, {r_base}, %r_st2;"));
+                    if lg > 0 {
+                        body.push(format!("add.u32 %r_stm_a, %r_stm_a, {};", lg * 8));
+                    }
+                    emit_tma_swizzle(body, "%r_stm_a", "%r_st0", ep.swizzle);
+                    body.push(format!("add.u32 %r_stm_a, {smem_dst_reg}, %r_stm_a;"));
+                    body.push("st.shared.b16 [%r_stm_a], %h0;".into());
+                }
+            }
+        }
+        GemmOutputDType::MxFp8 | GemmOutputDType::NvFp4 => unreachable!(),
     }
 }
 
@@ -268,15 +371,19 @@ pub(crate) const fn b_rows(b_parts: u8) -> &'static str {
     if b_parts == 2 { "%r_ldo" } else { "%r_N" }
 }
 
-/// Rows of A a Hopper dense product's TMA box loads: the tile's, or A's own where one tile holds them all, so no box
-/// runs past A's rows. A box past a tensor is filled with zeros a K step at a time: an H100's 8-row decode products ran
-/// 1.5 times as long as the same kernels at 64 rows, the boxes past A's rows the one difference. The stage rows past A's,
-/// which no box writes, the consumers zero once (`emit_zeroed_a_rows`), as the fill did: the tensor cores read every
-/// row of a stage. A staged A's threads fill its rows themselves, and an unswizzled stage lies in core matrices.
-fn hopper_a_box_rows(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> u32 {
+/// Rows of A a Hopper or 1-CTA Blackwell dense product's TMA box loads: the tile's, or A's own where one tile
+/// holds them all, so no box runs past A's rows. A box past a tensor is filled with zeros a K step at a time: an
+/// H100's 8-row decode products ran 1.5 times as long as the same kernels at 64 rows, the boxes past A's rows the
+/// one difference. The stage rows past A's, which no box writes, are zeroed once before the K-loop, as the fill
+/// did: the tensor cores read every row of a stage. A staged A's threads fill its rows themselves, and an
+/// unswizzled stage lies in core matrices.
+pub(crate) fn dense_a_box_rows(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> u32 {
     let (box_m, _) = derive_gemm_tma_box_mn(*plan, req.epilogue);
-    let one_tile = plan.family == NvidiaIsaFamily::HopperWgmmaTma
-        && req.kind == GemmKernelKind::Dense
+    let one_tile = matches!(
+        plan.family,
+        NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
+    ) && req.kind == GemmKernelKind::Dense
+        && !plan.uses_cta_group_2
         && plan.uses_tma
         && plan.swizzle != SwizzleMode::None;
     if one_tile { box_m.min(req.m) } else { box_m }
@@ -462,7 +569,7 @@ fn build_stage4_gemm_abi_and_params(
     };
     let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
     let (tile_box_m, tma_box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
-    let tma_box_m = hopper_a_box_rows(&req, &plan);
+    let tma_box_m = dense_a_box_rows(&req, &plan);
 
     let mut params = Vec::with_capacity(16);
     let mut param_roles = Vec::with_capacity(16);
@@ -895,7 +1002,7 @@ fn build_stage4_gemm_abi_and_params(
         Launch::Finish { threads } => (threads, 1, 0),
         Launch::Whole | Launch::Sums => {
             let smem = if tma_ep.is_none() && matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma) {
-                plan.stage_stride_bytes * plan.stages + 1024
+                plan.stage_stride_bytes * plan.stages + gemm_stage_trailer_bytes(plan.stages)
             } else {
                 plan.smem_bytes
             };
@@ -953,9 +1060,9 @@ fn build_stage4_hopper_wgmma(
     let a_bytes = req.dtype.checked_tile_bytes(plan.tile_m * plan.tile_k).unwrap_or(0);
     let b_bytes = req.dtype.checked_tile_bytes(plan.tile_n * plan.tile_k).unwrap_or(0);
     let (a_uses_tma, b_uses_tma) = (plan.uses_tma, plan.b_uses_tma);
-    // A's box rows (`hopper_a_box_rows`): its stage keeps the tile's rows, its transactions the box's.
+    // A's box rows (`dense_a_box_rows`): its stage keeps the tile's rows, its transactions the box's.
     let (tile_rows, _) = derive_gemm_tma_box_mn(plan, req.epilogue);
-    let a_rows = hopper_a_box_rows(&req, &plan);
+    let a_rows = dense_a_box_rows(&req, &plan);
     let a_loaded = req.dtype.checked_tile_bytes(a_rows * plan.tile_k).unwrap_or(0);
     let tx_bytes = u32::from(a_uses_tma) * a_loaded + u32::from(b_uses_tma) * b_bytes;
     let stage_stride = plan.stage_stride_bytes;
@@ -1619,80 +1726,14 @@ fn build_stage4_hopper_wgmma(
             } else {
                 body.push("mov.u32 %r_ep_src, %r_ep_wg_base;".into());
             }
-            match req.output_dtype {
-                GemmOutputDType::Bf16 | GemmOutputDType::F16 => {
-                    let cvt = if matches!(req.output_dtype, GemmOutputDType::Bf16) {
-                        "cvt.rn.bf16x2.f32"
-                    } else {
-                        "cvt.rn.f16x2.f32"
-                    };
-                    if ep.cols >= 16 {
-                        let pairs = ep.cols / 16;
-                        for q in 0..pairs {
-                            let br0 = (g_start + 2 * q) * 4;
-                            let br1 = (g_start + 2 * q + 1) * 4;
-                            body.push(format!("{cvt} %b_stm0, %f{}, %f{br0};", br0 + 1));
-                            body.push(format!("{cvt} %b_stm1, %f{}, %f{};", br0 + 3, br0 + 2));
-                            body.push(format!("{cvt} %b_stm2, %f{}, %f{br1};", br1 + 1));
-                            body.push(format!("{cvt} %b_stm3, %f{}, %f{};", br1 + 3, br1 + 2));
-                            if q == 0 {
-                                body.push("mov.u32 %r_stm_a, %r_stm_base;".into());
-                            } else {
-                                body.push(format!("add.u32 %r_stm_a, %r_stm_base, {};", q * 32));
-                            }
-                            emit_tma_swizzle(&mut body, "%r_stm_a", "%r_st0", ep.swizzle);
-                            body.push("add.u32 %r_stm_a, %r_ep_src, %r_stm_a;".into());
-                            body.push(
-                                "stmatrix.sync.aligned.m8n8.x4.shared.b16 [%r_stm_a], {%b_stm0, %b_stm1, %b_stm2, %b_stm3};"
-                                    .into(),
-                            );
-                        }
-                    } else {
-                        let br0 = g_start * 4;
-                        body.push(format!("{cvt} %b_stm0, %f{}, %f{br0};", br0 + 1));
-                        body.push(format!("{cvt} %b_stm1, %f{}, %f{};", br0 + 3, br0 + 2));
-                        body.push("mov.u32 %r_stm_a, %r_stm_base;".into());
-                        emit_tma_swizzle(&mut body, "%r_stm_a", "%r_st0", ep.swizzle);
-                        body.push("add.u32 %r_stm_a, %r_ep_src, %r_stm_a;".into());
-                        body.push(
-                            "stmatrix.sync.aligned.m8n8.x2.shared.b16 [%r_stm_a], {%b_stm0, %b_stm1};"
-                                .into(),
-                        );
-                    }
-                }
-                GemmOutputDType::F32 => {
-                    body.push("shl.b32 %r_st2, %r_lquad, 3;".into());
-                    for lg in 0..ep_groups {
-                        let br = (g_start + lg) * 4;
-                        for (r_base, r_lo, r_hi) in [(r0_smem_off, br, br + 1), (r1_smem_off, br + 2, br + 3)] {
-                            body.push(format!("add.u32 %r_stm_a, {r_base}, %r_st2;"));
-                            if lg > 0 {
-                                body.push(format!("add.u32 %r_stm_a, %r_stm_a, {};", lg * 32));
-                            }
-                            emit_tma_swizzle(&mut body, "%r_stm_a", "%r_st0", ep.swizzle);
-                            body.push("add.u32 %r_stm_a, %r_ep_src, %r_stm_a;".into());
-                            body.push(format!("st.shared.v2.f32 [%r_stm_a], {{%f{r_lo}, %f{r_hi}}};"));
-                        }
-                    }
-                }
-                GemmOutputDType::F8E4M3 => {
-                    body.push("shl.b32 %r_st2, %r_lquad, 1;".into());
-                    for lg in 0..ep_groups {
-                        let br = (g_start + lg) * 4;
-                        for (r_base, r_lo, r_hi) in [(r0_smem_off, br, br + 1), (r1_smem_off, br + 2, br + 3)] {
-                            body.push(format!("cvt.rn.satfinite.e4m3x2.f32 %h0, %f{r_hi}, %f{r_lo};"));
-                            body.push(format!("add.u32 %r_stm_a, {r_base}, %r_st2;"));
-                            if lg > 0 {
-                                body.push(format!("add.u32 %r_stm_a, %r_stm_a, {};", lg * 8));
-                            }
-                            emit_tma_swizzle(&mut body, "%r_stm_a", "%r_st0", ep.swizzle);
-                            body.push("add.u32 %r_stm_a, %r_ep_src, %r_stm_a;".into());
-                            body.push("st.shared.b16 [%r_stm_a], %h0;".into());
-                        }
-                    }
-                }
-                GemmOutputDType::MxFp8 | GemmOutputDType::NvFp4 => unreachable!(),
-            }
+            emit_hopper_smem_store_subtile(
+                &mut body,
+                req.output_dtype,
+                ep,
+                s,
+                "%r_ep_src",
+                (r0_smem_off, r1_smem_off),
+            );
             body.push("fence.proxy.async.shared::cta;".into());
             emit_wg_bar_sync(&mut body, consumer_wgs, &format!("POST_{s}"));
             let col_off = s * ep.cols;

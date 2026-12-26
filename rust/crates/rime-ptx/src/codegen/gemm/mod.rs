@@ -12368,6 +12368,180 @@ mod tests {
         let rounded = Stage4GemmSpec { round_pre_act: true, ..gated };
         assert!(unfit(plan_stage4_gemm_hooked(rounded, sm90_facts, epilogue(&gate_less_up))));
     }
+
+    #[test]
+    fn row_20388_part2_blackwell_abox_stages_hopper_gmm_vec_and_2cta_behavioral() {
+        use crate::codegen::cost::gemm_plan_seconds;
+        let sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let sm100 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let base_req = |kind, m, n, k, groups| GemmPlanRequest {
+            kind,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::Bf16,
+            epilogue: GemmEpilogue::Plain,
+            scale_mode: GemmScaleMode::None,
+            gather_mode: GemmGatherMode::None,
+            m,
+            n,
+            k,
+            groups,
+            accumulate: false,
+            tiled_scales: false,
+            persistent: true,
+            uses_pdl: false,
+            uses_clc: false,
+            accurate: false,
+            requested_tile_m: 0,
+            requested_tile_n: 0,
+            requested_tile_k: 0,
+            requested_stages: 0,
+            requested_splits: 0,
+        };
+
+        // 1. Blackwell tcgen05 dense few-row A-box (`M=8 < local_m=64`) loads only 8 rows via TMA.
+        let bw_few = Stage4GemmSpec {
+            target_sm: TargetSm::Sm100a,
+            req: base_req(GemmKernelKind::Dense, 8, 64, 64, 1),
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        let bw_k = emit_stage4_gemm_ptx_with_facts(bw_few, sm100).expect("Blackwell few-row A-box kernel");
+        let tmap_a = bw_k.formal_abi.tma_expectations.iter().find(|t| t.param_index == 0).unwrap();
+        assert_eq!(tmap_a.box_dim[1], 8, "Blackwell dense A-box clamps to req.m=8");
+        let bw_req8 = base_req(GemmKernelKind::Dense, 8, 4096, 4096, 1);
+        let bw_req64 = base_req(GemmKernelKind::Dense, 64, 4096, 4096, 1);
+        let bw_p8 = derive_gemm_plan(bw_req8, sm100).unwrap();
+        let bw_p64 = derive_gemm_plan(bw_req64, sm100).unwrap();
+        let s8 = gemm_plan_seconds(&bw_req8, &bw_p8, &sm100, GemmReads::NONE).unwrap().unwrap();
+        let s64 = gemm_plan_seconds(&bw_req64, &bw_p64, &sm100, GemmReads::NONE).unwrap().unwrap();
+        assert!(s8 < s64, "Blackwell A-box pricing should price 8 rows ({s8}) below 64 rows ({s64})");
+
+        // 2. Derived ring depth beyond 6 stages (128x128x64 st7 on H100 & B200; 64x64x64 st10 with 2048 B trailer).
+        let h100_128_auto = GemmPlanRequest {
+            requested_tile_m: 128,
+            requested_tile_n: 128,
+            requested_tile_k: 64,
+            ..base_req(GemmKernelKind::Dense, 512, 512, 512, 1)
+        };
+        let p_h_auto = derive_gemm_plan(h100_128_auto, sm90).unwrap();
+        assert_eq!(p_h_auto.stages, 6, "Hopper auto preserves epilogue SMEM slack on 128x128x64");
+        assert!(p_h_auto.smem_bytes > 6 * 32768 + 1024, "Hopper 128x128x64 keeps TMA epilogue SMEM");
+        let p_h_st7 = derive_gemm_plan(GemmPlanRequest { requested_stages: 7, ..h100_128_auto }, sm90).unwrap();
+        assert_eq!(p_h_st7.stages, 7);
+        assert!(p_h_st7.smem_bytes >= 7 * 32768 + 1024 && p_h_st7.smem_bytes <= sm90.max_smem_bytes);
+        let p_b_auto = derive_gemm_plan(h100_128_auto, sm100).unwrap();
+        assert_eq!(p_b_auto.stages, 7, "Blackwell auto unlocks 7 stages on 128x128x64");
+        let h100_st10 = GemmPlanRequest {
+            requested_tile_m: 64,
+            requested_tile_n: 64,
+            requested_tile_k: 64,
+            requested_stages: 10,
+            ..base_req(GemmKernelKind::Dense, 64, 64, 640, 1)
+        };
+        let p_st10 = derive_gemm_plan(h100_st10, sm90).unwrap();
+        assert_eq!(p_st10.stages, 10);
+        assert!(p_st10.smem_bytes >= 10 * 16384 + 2048 && p_st10.smem_bytes <= sm90.max_smem_bytes);
+        emit_stage4_gemm_ptx_with_facts(
+            Stage4GemmSpec { target_sm: TargetSm::Sm90a, req: h100_st10, ..bw_few },
+            sm90,
+        )
+        .expect("Hopper 10-stage ring emits certified PTX");
+
+        // 3. Hopper grouped `gmm` vectorized SMEM epilogue (plain BF16, SwiGLU BF16, scatter BF16, F32).
+        for (label, out_dt, ep, n, scatter) in [
+            ("plain_bf16", GemmOutputDType::Bf16, GemmEpilogue::Plain, 128, false),
+            ("swiglu_bf16", GemmOutputDType::Bf16, GemmEpilogue::SwigluPacked, 256, false),
+            ("scatter_bf16", GemmOutputDType::Bf16, GemmEpilogue::Plain, 128, true),
+            ("plain_f32", GemmOutputDType::F32, GemmEpilogue::Plain, 64, false),
+        ] {
+            let gmm_spec = GroupedGemmSpec {
+                target_sm: TargetSm::Sm90a,
+                req: GemmPlanRequest {
+                    output_dtype: out_dt,
+                    epilogue: ep,
+                    gather_mode: GemmGatherMode::GatheredRows,
+                    ..base_req(GemmKernelKind::GroupedGmm, 128, n, 64, 2)
+                },
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let call = GroupedCall { scatter, ..GroupedCall::default() };
+            let gk = emit_grouped_gmm_ptx_called(gmm_spec, sm90, call).expect(label);
+            assert!(
+                gk.ptx_text.contains("st.global.v4.b32"),
+                "{label} Hopper grouped_gmm must emit coalesced 128-bit stores"
+            );
+            if matches!(out_dt, GemmOutputDType::Bf16) {
+                assert!(
+                    gk.ptx_text.contains("stmatrix.sync.aligned.m8n8.x4.shared.b16"),
+                    "{label} Hopper grouped_gmm BF16 must stage via stmatrix"
+                );
+            }
+        }
+
+        // 4. Blackwell `cta_group::2` lifted exclusions (GatheredRows GMM, StepScales1x128, BlockScaled SwiGLU).
+        let gmm_2cta = GroupedGemmSpec {
+            target_sm: TargetSm::Sm100a,
+            req: GemmPlanRequest {
+                gather_mode: GemmGatherMode::GatheredRows,
+                ..base_req(GemmKernelKind::GroupedGmm, 512, 128, 64, 2)
+            },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        let gmm_2cta_p = derive_gemm_plan(gmm_2cta.req, sm100).unwrap();
+        assert!(gmm_2cta_p.uses_cta_group_2 && gmm_2cta_p.cluster_ctas == 2);
+        emit_grouped_gmm_ptx_with_facts(gmm_2cta, sm100).expect("Blackwell GatheredRows 2-CTA");
+
+        let step_2cta = Stage4GemmSpec {
+            target_sm: TargetSm::Sm100a,
+            req: GemmPlanRequest {
+                dtype: MmaDType::F8E4M3,
+                scale_mode: GemmScaleMode::StepScales1x128,
+                ..base_req(GemmKernelKind::Dense, 256, 128, 128, 1)
+            },
+            ..bw_few
+        };
+        let step_2cta_p = derive_gemm_plan(step_2cta.req, sm100).unwrap();
+        assert!(step_2cta_p.uses_cta_group_2 && step_2cta_p.tile_m == 256 && step_2cta_p.tile_n == 128);
+        emit_stage4_gemm_ptx_with_facts(step_2cta, sm100).expect("Blackwell StepScales 2-CTA");
+
+        let bs_swiglu_2cta = Stage4GemmSpec {
+            target_sm: TargetSm::Sm100a,
+            req: GemmPlanRequest {
+                dtype: MmaDType::F8E4M3,
+                epilogue: GemmEpilogue::SwigluPacked,
+                scale_mode: GemmScaleMode::BlockScaledMxFp8,
+                ..base_req(GemmKernelKind::Dense, 256, 256, 128, 1)
+            },
+            ..bw_few
+        };
+        let bs_swiglu_p = derive_gemm_plan(bs_swiglu_2cta.req, sm100).unwrap();
+        assert!(bs_swiglu_p.uses_cta_group_2 && bs_swiglu_p.tile_m == 256 && bs_swiglu_p.tile_n == 128);
+        emit_stage4_gemm_ptx_with_facts(bs_swiglu_2cta, sm100).expect("Blackwell MXFP8 SwiGLU 2-CTA 256x128");
+        let bs_swiglu_256 = Stage4GemmSpec {
+            req: GemmPlanRequest { requested_tile_m: 256, requested_tile_n: 256, ..bs_swiglu_2cta.req },
+            ..bs_swiglu_2cta
+        };
+        emit_stage4_gemm_ptx_with_facts(bs_swiglu_256, sm100).expect("Blackwell MXFP8 SwiGLU 2-CTA 256x256");
+
+        // 5. Non-dense `cost.rs` pricing returns positive seconds for GroupedGmm and GroupedTgmm.
+        for kind in [GemmKernelKind::GroupedGmm, GemmKernelKind::GroupedTgmm] {
+            let req = base_req(kind, 512, 256, 256, 4);
+            let p = derive_gemm_plan(req, sm90).unwrap();
+            let secs = gemm_plan_seconds(&req, &p, &sm90, GemmReads::NONE).unwrap();
+            assert!(secs.is_some_and(|v| v > 0.0), "{kind:?} should be priced: {secs:?}");
+        }
+    }
 }
 
 #[cfg(kani)]

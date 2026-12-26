@@ -29,8 +29,8 @@ use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
     GemmEpilogueScales, PlannedGemmKernel, TileRowSource, derive_gemm_plan_for_layout,
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32, emit_epilogue_load_f32,
-    emit_epilogue_store_f32, emit_gmm_unrouted_tail_fill, emit_load_block_scale_word, emit_load_epilogue_scales,
-    emit_planar_snake_coords, emit_resolve_tile_row, emit_stage_kn_b_tile_to_smem,
+    emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill, emit_load_block_scale_word,
+    emit_load_epilogue_scales, emit_planar_snake_coords, emit_resolve_tile_row, emit_stage_kn_b_tile_to_smem,
     NMinorB, StageLayout, emit_stage_rowmajor_tile_to_smem, emit_step_scale_column, emit_step_scale_row,
     emit_tma_kn_b_atoms, epilogue_side_elem_bytes, format_hopper_wgmma_ss_inst_major, legalize_gemm_isa_request,
     step_scale_registers, step_scale_row, validate_gemm_round_pre_act,
@@ -39,12 +39,15 @@ use crate::codegen::gemm::gemv::{emit_e2m1_nib_to_f32, emit_e4m3_byte_to_f32, em
 use crate::codegen::gemm::hooked::{
     Declared, Element, Extents, Hooked, Hooks, Role, Stored, element_type, epilogue_element,
 };
-use crate::codegen::gemm::persistent::{b_rows, emit_gated_rows, emit_load_b_part, parts_taken, tma_up};
+use crate::codegen::gemm::persistent::{
+    b_rows, emit_gated_rows, emit_hopper_smem_store_subtile, emit_load_b_part, emit_wg_bar_sync,
+    hopper_smem_epilogue, parts_taken, tma_up,
+};
 use crate::codegen::gemm::plan::GemmReads;
 use crate::codegen::hooks::emit::{defect, emit_load_in};
 use crate::codegen::hooks::{Dtype, Extent};
 use crate::codegen::gemm::plan::{
-    GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
+    GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
     GemmPlanRequest, GemmScaleMode, copy_bytes, derive_gemm_box_mn, derive_gemm_tma_box_mn,
     gemm_n_minor_swizzle, gemm_row_stride_tma_aligned, gemm_tma_swizzle_legal, tgmm_gathers, weight_only_codes,
 };
@@ -887,6 +890,7 @@ fn build_gmm_hopper(
     let active_ctas = plan.active_ctas;
     let consumer_wgs = plan.warpgroups;
     let consumer_threads = consumer_wgs * 128;
+    let gmm_ep = hopper_smem_epilogue(req, plan, NvidiaIsaFamily::HopperWgmmaTma);
     let (prod_dec_regs, cons_inc_regs) = hopper_setmaxnreg_budgets(1 + consumer_wgs, 1);
 
     let k_minor_desc = |rows: u32| {
@@ -1221,6 +1225,27 @@ fn build_gmm_hopper(
     body.push("shr.u32 %r_grp, %r_ln, 2;".into());
     body.push("and.b32 %r_lquad, %r_ln, 3;".into());
     body.push("shl.b32 %r_pr, %r_lquad, 1;".into());
+    if let Some(ep) = gmm_ep {
+        if consumer_wgs > 1 {
+            body.push("setp.eq.u32 %p_cwg1, %r_cwg, 1;".into());
+        }
+        body.push(format!("add.u32 %r_ep_wg_base, %r_smem, {};", ep.base_offset));
+        body.push(format!("mad.lo.u32 %r_ep_wg_base, %r_cwg, {}, %r_ep_wg_base;", ep.bufs * ep.sub_bytes));
+        if matches!(req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16) {
+            body.push("shl.b32 %r_stm_row, %r_w4, 4;".into());
+            body.push("and.b32 %r_st0, %r_ln, 15;".into());
+            body.push("add.u32 %r_stm_row, %r_stm_row, %r_st0;".into());
+            body.push(format!("mul.lo.u32 %r_stm_base, %r_stm_row, {};", ep.atom_bytes));
+            body.push("shr.u32 %r_st0, %r_ln, 4;".into());
+            body.push("shl.b32 %r_st0, %r_st0, 4;".into());
+            body.push("add.u32 %r_stm_base, %r_stm_base, %r_st0;".into());
+        } else {
+            body.push("shl.b32 %r_st1, %r_w4, 4;".into());
+            body.push("add.u32 %r_st1, %r_st1, %r_grp;".into());
+            body.push(format!("mul.lo.u32 %r_ep_r0, %r_st1, {};", ep.atom_bytes));
+            body.push(format!("add.u32 %r_ep_r1, %r_ep_r0, {};", 8 * ep.atom_bytes));
+        }
+    }
 
     let acc_tuple: String = (0..n_acc_regs).map(|i| format!("%f{i}")).collect::<Vec<_>>().join(",");
     let wgmma_inst = format_hopper_wgmma_ss_inst_major(
@@ -1352,53 +1377,224 @@ fn build_gmm_hopper(
     let acc_in_ptr = req.accumulate.then_some("%rd_acc_in");
     let b_col_ptr = spec.epilogue_scales.has_b_column_scales.then_some("%rd_b_col_s");
     let eff_groups = if is_gated { n_groups / 2 } else { n_groups };
-    for g in 0..eff_groups {
-        let br = g * 4;
+    if let Some(ep) = gmm_ep {
         if is_gated {
-            let ub = (g + eff_groups) * 4;
-            for (rreg, sreg, rok, gi, ui, coff, tag) in [
-                ("%r_gr0", s0, "%p_r0_ok", br, ub, g * 8, format!("L_HSW0_{g}")),
-                ("%r_gr0", s0, "%p_r0_ok", br + 1, ub + 1, g * 8 + 1, format!("L_HSW1_{g}")),
-                ("%r_gr1", s1, "%p_r1_ok", br + 2, ub + 2, g * 8, format!("L_HSW2_{g}")),
-                ("%r_gr1", s1, "%p_r1_ok", br + 3, ub + 3, g * 8 + 1, format!("L_HSW3_{g}")),
-            ] {
-                body.push(format!("add.u32 %r_gcol, %r_gc0, {coff};"));
-                body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
-                body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
-                body.push(format!("@!%p_store bra {tag};"));
-                emit_apply_gated_input_scales_f32(
-                    &mut body, &format!("%f{gi}"), &format!("%f{ui}"),
-                    "%r_gcol", "%r_ldo", spec.epilogue_scales, b_col_ptr,
-                );
-                let (gate, up) = (format!("%f{gi}"), format!("%f{ui}"));
-                let element = Element { row: rreg, col: "%r_gcol", stored: sreg, group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
-                let out = epilogue_element(
-                    &mut body, req, spec.round_pre_act, hooked.as_ref(), &[gate.as_str(), up.as_str()], element, None, None, None, None,
-                );
-                emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", sreg, "%r_gcol", "%r_ldo");
-                body.push(format!("{tag}:"));
+            for g in 0..eff_groups {
+                let gb = g * 4;
+                let ub = (g + eff_groups) * 4;
+                for sub in 0..4u32 {
+                    let gr = format!("%f{}", gb + sub);
+                    let ur = format!("%f{}", ub + sub);
+                    if spec.epilogue_scales.has_input_scales() {
+                        let coff = g * 8 + (sub & 1);
+                        body.push(format!("add.u32 %r_gcol, %r_gc0, {coff};"));
+                        body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
+                        body.push(format!("@!%p_col_ok bra L_HGSWSC_{g}_{sub};"));
+                        emit_apply_gated_input_scales_f32(
+                            &mut body, &gr, &ur, "%r_gcol", "%r_ldo", spec.epilogue_scales, b_col_ptr,
+                        );
+                        body.push(format!("L_HGSWSC_{g}_{sub}:"));
+                    }
+                    if hooked.is_none() {
+                        emit_gated_pair_f32(
+                            &mut body,
+                            req.epilogue,
+                            req.output_dtype,
+                            &gr,
+                            &ur,
+                            &gr,
+                            spec.round_pre_act,
+                            req.accurate,
+                        );
+                    }
+                }
             }
-        } else {
-            for (rreg, sreg, rok, ri, coff, tag) in [
-                ("%r_gr0", s0, "%p_r0_ok", br, g * 8, format!("L_HE0_{g}")),
-                ("%r_gr0", s0, "%p_r0_ok", br + 1, g * 8 + 1, format!("L_HE1_{g}")),
-                ("%r_gr1", s1, "%p_r1_ok", br + 2, g * 8, format!("L_HE2_{g}")),
-                ("%r_gr1", s1, "%p_r1_ok", br + 3, g * 8 + 1, format!("L_HE3_{g}")),
-            ] {
-                let reg = format!("%f{ri}");
-                body.push(format!("add.u32 %r_gcol, %r_gc0, {coff};"));
-                body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_N;".into());
-                body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
-                body.push(format!("@!%p_store bra {tag};"));
-                emit_apply_epilogue_input_scales_f32(
-                    &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
-                );
-                let element = Element { row: rreg, col: "%r_gcol", stored: sreg, group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
-                let out = epilogue_element(
-                    &mut body, req, spec.round_pre_act, hooked.as_ref(), &[reg.as_str()], element, None, bias_ptr, res_ptr, acc_in_ptr,
-                );
-                emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", sreg, "%r_gcol", "%r_ldo");
-                body.push(format!("{tag}:"));
+        }
+        let needs_elem_ep = hooked.is_some()
+            || req.accumulate
+            || (!is_gated
+                && (!matches!(req.epilogue, GemmEpilogue::Plain)
+                    || spec.epilogue_scales.has_input_scales()));
+        let ep_groups = ep.cols / 8;
+        body.push("mad.lo.u32 %r_ep_row, %r_cwg, 64, %r_arow;".into());
+        let chunks_per_row = ep.atom_bytes / 16;
+        let chunk_shift = chunks_per_row.trailing_zeros();
+        let rows_per_iter = 128 / chunks_per_row;
+        let iters = 64 / rows_per_iter;
+        let elems_per_chunk = 16 / req.output_dtype.element_bytes();
+        let elem_shift = req.output_dtype.element_bytes().trailing_zeros();
+        let out_elem = req.output_dtype.element_bytes();
+        for s in 0..ep.subtiles {
+            let g_start = s * ep_groups;
+            if needs_elem_ep {
+                for g in g_start..g_start + ep_groups {
+                    let br = g * 4;
+                    for (rreg, sreg, rok, reg_i, coff, tag) in [
+                        ("%r_gr0", s0, "%p_r0_ok", br, g * 8, format!("L_HGV0_{g}")),
+                        ("%r_gr0", s0, "%p_r0_ok", br + 1, g * 8 + 1, format!("L_HGV1_{g}")),
+                        ("%r_gr1", s1, "%p_r1_ok", br + 2, g * 8, format!("L_HGV2_{g}")),
+                        ("%r_gr1", s1, "%p_r1_ok", br + 3, g * 8 + 1, format!("L_HGV3_{g}")),
+                    ] {
+                        let reg = format!("%f{reg_i}");
+                        let up = format!("%f{}", reg_i + eff_groups * 4);
+                        body.push(format!("add.u32 %r_gcol, %r_gc0, {coff};"));
+                        body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
+                        body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
+                        body.push(format!("@!%p_store bra {tag};"));
+                        if !is_gated {
+                            emit_apply_epilogue_input_scales_f32(
+                                &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
+                            );
+                        }
+                        let lanes = if is_gated { vec![reg.as_str(), up.as_str()] } else { vec![reg.as_str()] };
+                        let element = Element {
+                            row: rreg,
+                            col: "%r_gcol",
+                            stored: sreg,
+                            group: Some("%r_g"),
+                            rows: "%r_M_out",
+                            cols: "%r_ldo",
+                        };
+                        let out = epilogue_element(
+                            &mut body,
+                            req,
+                            spec.round_pre_act,
+                            hooked.as_ref(),
+                            &lanes,
+                            element,
+                            None,
+                            if is_gated { None } else { bias_ptr },
+                            if is_gated { None } else { res_ptr },
+                            if is_gated { None } else { acc_in_ptr },
+                        );
+                        if out != reg {
+                            body.push(format!("mov.f32 {reg}, {out};"));
+                        }
+                        body.push(format!("{tag}:"));
+                    }
+                }
+            }
+            emit_hopper_smem_store_subtile(
+                &mut body,
+                req.output_dtype,
+                ep,
+                s,
+                "%r_ep_wg_base",
+                ("%r_ep_r0", "%r_ep_r1"),
+            );
+            emit_wg_bar_sync(&mut body, consumer_wgs, &format!("GPOST_{s}"));
+            body.push(format!("and.b32 %r_st1, %r_twg, {};", chunks_per_row - 1));
+            body.push(format!("shr.u32 %r_st2, %r_twg, {chunk_shift};"));
+            body.push(format!("mul.lo.u32 %r_ep_col, %r_st1, {elems_per_chunk};"));
+            body.push("add.u32 %r_ep_col, %r_bcol, %r_ep_col;".into());
+            if s > 0 {
+                body.push(format!("add.u32 %r_ep_col, %r_ep_col, {};", s * ep.cols));
+            }
+            body.push("setp.lt.u32 %p_col_ok, %r_ep_col, %r_ldo;".into());
+            for iter in 0..iters {
+                if iter == 0 {
+                    body.push("mov.u32 %r_ev_lrow, %r_st2;".into());
+                } else {
+                    body.push(format!("add.u32 %r_ev_lrow, %r_st2, {};", iter * rows_per_iter));
+                }
+                body.push("add.u32 %r_ev_row, %r_ep_row, %r_ev_lrow;".into());
+                body.push("setp.lt.u32 %p_m_ok, %r_ev_row, %r_gend;".into());
+                body.push("and.pred %p_store, %p_m_ok, %p_col_ok;".into());
+                body.push(format!("@!%p_store bra L_GEV_{s}_{iter};"));
+                body.push(format!("mul.lo.u32 %r_stm_a, %r_ev_lrow, {};", ep.atom_bytes));
+                body.push("shl.b32 %r_st0, %r_st1, 4;".into());
+                body.push("add.u32 %r_stm_a, %r_stm_a, %r_st0;".into());
+                emit_tma_swizzle(&mut body, "%r_stm_a", "%r_st0", ep.swizzle);
+                body.push("add.u32 %r_stm_a, %r_ep_wg_base, %r_stm_a;".into());
+                let dst_row = emit_scattered_row(&mut body, call.scatter, "%r_ev_row", None, "%r_ev_srow");
+                body.push(format!("mul.wide.u32 %rd_ep_off, {dst_row}, %r_ldo;"));
+                body.push("cvt.u64.u32 %rd_ep_ptr, %r_ep_col;".into());
+                body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+                body.push(format!("shl.b64 %rd_ep_off, %rd_ep_off, {elem_shift};"));
+                body.push("add.u64 %rd_ep_ptr, %rd_out, %rd_ep_off;".into());
+                body.push("cvt.u32.u64 %r_st0, %rd_ep_ptr;".into());
+                body.push("and.b32 %r_st0, %r_st0, 15;".into());
+                body.push("setp.eq.u32 %p_ev_vec, %r_st0, 0;".into());
+                body.push(format!("add.u32 %r_gcol, %r_ep_col, {elems_per_chunk};"));
+                body.push("setp.le.u32 %p_v, %r_gcol, %r_ldo;".into());
+                body.push("and.pred %p_ev_vec, %p_ev_vec, %p_v;".into());
+                body.push(format!("@!%p_ev_vec bra L_GEV_SC_{s}_{iter};"));
+                body.push("ld.shared.v4.b32 {%b_stm0, %b_stm1, %b_stm2, %b_stm3}, [%r_stm_a];".into());
+                body.push("st.global.v4.b32 [%rd_ep_ptr], {%b_stm0, %b_stm1, %b_stm2, %b_stm3};".into());
+                body.push(format!("bra L_GEV_{s}_{iter};"));
+                body.push(format!("L_GEV_SC_{s}_{iter}:"));
+                body.push("mov.u32 %r_st0, 0;".into());
+                body.push(format!("L_GEV_SCL_{s}_{iter}:"));
+                body.push(format!("setp.ge.u32 %p_v, %r_st0, {elems_per_chunk};"));
+                body.push(format!("@%p_v bra L_GEV_{s}_{iter};"));
+                body.push("add.u32 %r_gcol, %r_ep_col, %r_st0;".into());
+                body.push("setp.ge.u32 %p_v, %r_gcol, %r_ldo;".into());
+                body.push(format!("@%p_v bra L_GEV_{s}_{iter};"));
+                body.push(format!("shl.b32 %r_cvt, %r_st0, {elem_shift};"));
+                body.push("add.u32 %r_cvt, %r_stm_a, %r_cvt;".into());
+                if out_elem == 2 {
+                    body.push("ld.shared.b16 %h0, [%r_cvt];".into());
+                    body.push("st.global.b16 [%rd_ep_ptr], %h0;".into());
+                } else {
+                    body.push("ld.shared.b32 %b_stm0, [%r_cvt];".into());
+                    body.push("st.global.b32 [%rd_ep_ptr], %b_stm0;".into());
+                }
+                body.push(format!("add.u64 %rd_ep_ptr, %rd_ep_ptr, {out_elem};"));
+                body.push("add.u32 %r_st0, %r_st0, 1;".into());
+                body.push(format!("bra L_GEV_SCL_{s}_{iter};"));
+                body.push(format!("L_GEV_{s}_{iter}:"));
+            }
+            emit_wg_bar_sync(&mut body, consumer_wgs, &format!("GNEXT_{s}"));
+        }
+    } else {
+        for g in 0..eff_groups {
+            let br = g * 4;
+            if is_gated {
+                let ub = (g + eff_groups) * 4;
+                for (rreg, sreg, rok, gi, ui, coff, tag) in [
+                    ("%r_gr0", s0, "%p_r0_ok", br, ub, g * 8, format!("L_HSW0_{g}")),
+                    ("%r_gr0", s0, "%p_r0_ok", br + 1, ub + 1, g * 8 + 1, format!("L_HSW1_{g}")),
+                    ("%r_gr1", s1, "%p_r1_ok", br + 2, ub + 2, g * 8, format!("L_HSW2_{g}")),
+                    ("%r_gr1", s1, "%p_r1_ok", br + 3, ub + 3, g * 8 + 1, format!("L_HSW3_{g}")),
+                ] {
+                    body.push(format!("add.u32 %r_gcol, %r_gc0, {coff};"));
+                    body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
+                    body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
+                    body.push(format!("@!%p_store bra {tag};"));
+                    emit_apply_gated_input_scales_f32(
+                        &mut body, &format!("%f{gi}"), &format!("%f{ui}"),
+                        "%r_gcol", "%r_ldo", spec.epilogue_scales, b_col_ptr,
+                    );
+                    let (gate, up) = (format!("%f{gi}"), format!("%f{ui}"));
+                    let element = Element { row: rreg, col: "%r_gcol", stored: sreg, group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
+                    let out = epilogue_element(
+                        &mut body, req, spec.round_pre_act, hooked.as_ref(), &[gate.as_str(), up.as_str()], element, None, None, None, None,
+                    );
+                    emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", sreg, "%r_gcol", "%r_ldo");
+                    body.push(format!("{tag}:"));
+                }
+            } else {
+                for (rreg, sreg, rok, ri, coff, tag) in [
+                    ("%r_gr0", s0, "%p_r0_ok", br, g * 8, format!("L_HE0_{g}")),
+                    ("%r_gr0", s0, "%p_r0_ok", br + 1, g * 8 + 1, format!("L_HE1_{g}")),
+                    ("%r_gr1", s1, "%p_r1_ok", br + 2, g * 8, format!("L_HE2_{g}")),
+                    ("%r_gr1", s1, "%p_r1_ok", br + 3, g * 8 + 1, format!("L_HE3_{g}")),
+                ] {
+                    let reg = format!("%f{ri}");
+                    body.push(format!("add.u32 %r_gcol, %r_gc0, {coff};"));
+                    body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_N;".into());
+                    body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
+                    body.push(format!("@!%p_store bra {tag};"));
+                    emit_apply_epilogue_input_scales_f32(
+                        &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
+                    );
+                    let element = Element { row: rreg, col: "%r_gcol", stored: sreg, group: Some("%r_g"), rows: "%r_M_out", cols: "%r_ldo" };
+                    let out = epilogue_element(
+                        &mut body, req, spec.round_pre_act, hooked.as_ref(), &[reg.as_str()], element, None, bias_ptr, res_ptr, acc_in_ptr,
+                    );
+                    emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", sreg, "%r_gcol", "%r_ldo");
+                    body.push(format!("{tag}:"));
+                }
             }
         }
     }
@@ -1433,15 +1629,14 @@ fn build_gmm_hopper(
         PtxRegDecl::named(
             PtxType::Pred,
             &[
-                "%p_t0", "%p_rel", "%p_aux", "%p_a0", "%p_prod", "%p_gdone", "%p_empty", "%p_tdone",
-                "%p_kdone", "%p_wait", "%p_held", "%p_wrap", "%p_r0_ok",
-                "%p_r1_ok", "%p_col_ok", "%p_store", "%p_ps0", "%p_sig_zero", "%p_v", "%p_r_in",
-                "%p_k_in",
+                "%p_t0", "%p_rel", "%p_cwg1", "%p_m_ok", "%p_ev_vec", "%p_aux", "%p_a0", "%p_prod", "%p_gdone",
+                "%p_empty", "%p_tdone", "%p_kdone", "%p_wait", "%p_held", "%p_wrap", "%p_r0_ok", "%p_r1_ok",
+                "%p_col_ok", "%p_store", "%p_ps0", "%p_sig_zero", "%p_v", "%p_r_in", "%p_k_in",
             ],
         ),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
-        PtxRegDecl::named(PtxType::B32, &["%b_qf16x2"]),
+        PtxRegDecl::named(PtxType::B32, &["%b_qf16x2", "%b_stm0", "%b_stm1", "%b_stm2", "%b_stm3"]),
         PtxRegDecl::named(
             PtxType::U32,
             &[
@@ -1456,6 +1651,9 @@ fn build_gmm_hopper(
                 "%r_src_row", "%r_dst", "%r_remk", "%r_da", "%r_db", "%r_twg", "%r_w4", "%r_ln",
                 "%r_grp", "%r_lquad", "%r_pr", "%r_gr0", "%r_gr1", "%r_gc0", "%r_gcol", "%r_cvt",
                 "%r_ps0", "%r_ps1", "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5", "%r_ps6",
+                "%r_ep_wg_base", "%r_ep_row", "%r_ep_col", "%r_ep_r0", "%r_ep_r1", "%r_stm_row",
+                "%r_stm_base", "%r_stm_a", "%r_st0", "%r_st1", "%r_st2", "%r_ev_lrow", "%r_ev_row",
+                "%r_ev_srow",
             ],
         ),
         PtxRegDecl::named(
@@ -1490,7 +1688,6 @@ fn build_gmm_hopper(
             PtxRegDecl::named(PtxType::F32, &["%f_rs0", "%f_rs1", "%f_cs"]),
             PtxRegDecl::named(PtxType::U64, &["%rd_sfa", "%rd_sfb", "%rd_sfb_k"]),
             PtxRegDecl::named(PtxType::U32, &["%r_tmp"]),
-            PtxRegDecl::named(PtxType::Pred, &["%p_m_ok"]),
             step_scale_registers(),
         ]);
     }

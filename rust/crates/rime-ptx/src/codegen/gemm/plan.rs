@@ -14,8 +14,20 @@ use crate::codegen::legalize::{
 use rime_facts::work::{finished_parts, split_parts};
 use rime_schedule::plan::snake_band;
 
-/// Maximum ring stages auto-derived by the GEMM planner.
-pub const GEMM_MAX_STAGES: u32 = 6;
+/// Maximum ring stages bounded by the 32-bit phase mask (`%r_fpar_mask`).
+pub const GEMM_MAX_STAGES: u32 = 32;
+
+/// Trailer bytes reserved past `stages` ring slots for mbarriers, TMEM address, CLC buffer, and
+/// cached gathered-row indices (1024 B up to 8 stages, 2048 B for 9..=29, 3072 B for 30..=32).
+pub const fn gemm_stage_trailer_bytes(stages: u32) -> u32 {
+    if stages <= 8 {
+        1024
+    } else if stages <= 29 {
+        2048
+    } else {
+        3072
+    }
+}
 
 /// GEMM execution family: dense `A @ B^T`, ragged grouped `gmm`, grouped weight gradient `tgmm`,
 /// skinny-M / decode split-K GEMV (`SplitKGemv` + `SplitKGemvMerge`), or vocab-tiled fused
@@ -457,7 +469,9 @@ pub fn placed_stage_bytes(
 }
 
 /// Stages of `raw_stage` bytes each, their stride aligned to 1024 bytes, and the shared memory of a block with its
-/// 1024-byte trailer: the requested count where it fits, else as many as fit up to `GEMM_MAX_STAGES`, two at least.
+/// derived trailer (`gemm_stage_trailer_bytes`): any requested count up to `GEMM_MAX_STAGES` (32, `%r_fpar_mask`
+/// width) that fits `max_smem_bytes`, else as many auto-derived stages as fit within the 1024-byte trailer (up to 8,
+/// two at least).
 pub fn gemm_stage_budget_of(
     raw_stage: u32,
     max_smem_bytes: u32,
@@ -470,13 +484,11 @@ pub fn gemm_stage_budget_of(
     if stage_stride == 0 {
         return Err(GemmPlanError::SmemBudgetExceeded);
     }
-    // Trailer holds up to `4 * GEMM_MAX_STAGES + 2 * 2` mbarriers (224 B), TMEM addr (4 B), and
-    // CLC response buffer (16 B) — always <= 1024 B.
-    let trailer: u32 = 1024;
     if requested_stages > 0 {
         if requested_stages > GEMM_MAX_STAGES {
             return Err(GemmPlanError::SmemBudgetExceeded);
         }
+        let trailer = gemm_stage_trailer_bytes(requested_stages);
         let staged = match stage_stride.checked_mul(requested_stages) {
             Some(v) => v,
             None => return Err(GemmPlanError::SmemBudgetExceeded),
@@ -490,6 +502,7 @@ pub fn gemm_stage_budget_of(
         }
         return Ok((requested_stages, stage_stride, total));
     }
+    let trailer: u32 = 1024;
     if max_smem_bytes <= trailer {
         return Err(GemmPlanError::SmemBudgetExceeded);
     }
@@ -498,11 +511,7 @@ pub fn gemm_stage_budget_of(
     if max_fit < 2 {
         return Err(GemmPlanError::SmemBudgetExceeded);
     }
-    let stages = if max_fit > GEMM_MAX_STAGES {
-        GEMM_MAX_STAGES
-    } else {
-        max_fit
-    };
+    let stages = if max_fit > 8 { 8 } else { max_fit };
     let total = stage_stride * stages + trailer;
     Ok((stages, stage_stride, total))
 }
@@ -1131,9 +1140,6 @@ fn is_block_scaled_dense_pairable(req: GemmPlanRequest) -> bool {
     ) {
         return false;
     }
-    if req.epilogue.is_gated_packed() {
-        return false;
-    }
     if matches!(
         req.scale_mode,
         GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
@@ -1254,6 +1260,20 @@ fn is_dense_2cta_256n(
     tm * tn >= clusters
 }
 
+fn blackwell_scale_and_m_pairable(req: GemmPlanRequest, tile_n: u32) -> bool {
+    if matches!(req.scale_mode, GemmScaleMode::StepScales1x128) && tile_n > 128 {
+        return false;
+    }
+    let needs_bs_pair = !matches!(
+        req.scale_mode,
+        GemmScaleMode::None | GemmScaleMode::StepScales1x128
+    ) || req.dtype.is_block_scaled_fp4();
+    if needs_bs_pair && !is_block_scaled_dense_pairable(req) {
+        return false;
+    }
+    !(req.requested_tile_m == 0 && is_odd_64_dense_m(req))
+}
+
 fn blackwell_can_pair(req: GemmPlanRequest, facts: NvidiaTargetFacts, tile_n: u32) -> bool {
     if !matches!(
         req.kind,
@@ -1264,23 +1284,8 @@ fn blackwell_can_pair(req: GemmPlanRequest, facts: NvidiaTargetFacts, tile_n: u3
     if !facts.supports_cta_group_2 {
         return false;
     }
-    if matches!(req.gather_mode, GemmGatherMode::GatheredRows | GemmGatherMode::GatheredBoth) {
-        return false;
-    }
     let clc_blocked = req.uses_clc && !matches!(req.kind, GemmKernelKind::Dense);
-    if clc_blocked {
-        return false;
-    }
-    if matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
-        return false;
-    }
-    if !matches!(req.scale_mode, GemmScaleMode::None) && !is_block_scaled_dense_pairable(req) {
-        return false;
-    }
-    if req.dtype.is_block_scaled_fp4() && !is_block_scaled_dense_pairable(req) {
-        return false;
-    }
-    if is_odd_64_dense_m(req) {
+    if clc_blocked || !blackwell_scale_and_m_pairable(req, tile_n) {
         return false;
     }
     if tile_n < 16 || !tile_n.is_multiple_of(16) {
@@ -1307,7 +1312,6 @@ fn blackwell_select_raw_tile(
         || matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8);
     let bs_pairable = is_block_scaled_dense_pairable(req);
     let is_step_scaled = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
-    let gathered_rows = matches!(req.gather_mode, GemmGatherMode::GatheredRows | GemmGatherMode::GatheredBoth);
     let min_1cta_tn = bq_min_tile_n(req.epilogue, req.output_dtype, false, false);
     let min_2cta_tn = bq_min_tile_n(req.epilogue, req.output_dtype, false, true);
     let min_def_tn = if req.requested_tile_m == 256 {
@@ -1336,9 +1340,8 @@ fn blackwell_select_raw_tile(
             GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
         )
             && req.requested_tile_m == 256
-            && !gathered_rows
             && clc_ok
-            && !is_step_scaled
+            && (!is_step_scaled || tn <= 128)
             && (!needs_m128 || bs_pairable)
             && tn >= 16
             && tn.is_multiple_of(16)
@@ -2278,7 +2281,7 @@ fn gemm_tile_k(
         return Ok(tile_k);
     }
     let two_stages = GemmPlanRequest { requested_stages: 2, ..req };
-    match gemm_stages(two_stages, exec_family, facts, tile, loaded, raw_bytes) {
+    match gemm_stages(two_stages, exec_family, facts, tile, 1, loaded, raw_bytes) {
         Ok(_) => Ok(tile_k),
         Err(_) => Ok(tile_k / 2),
     }
@@ -2483,12 +2486,35 @@ fn gemm_ring(
     tile_n: u32,
     tile_k: u32,
     cta_group: u32,
+    warpgroups: u32,
     loaded: GemmRows,
     extra: u32,
     requested_stages: u32,
 ) -> Result<(u32, u32, u32), GemmPlanError> {
     let raw_stage = ring_stage_bytes(req, exec_family, tile_m, tile_n, tile_k, cta_group, loaded, extra)?;
-    gemm_stage_budget_of(raw_stage, facts.max_smem_bytes, requested_stages)
+    // On Hopper dense/grouped kernels without an explicit stage request, preserve 128B epilogue staging slack
+    // per consumer warpgroup whenever at least 4 mainloop stages still fit.
+    let ep_reserve: u32 = if requested_stages == 0
+        && matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma)
+        && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
+        && !req.output_dtype.is_block_quant()
+        && warpgroups >= 1
+        && warpgroups <= 2
+    {
+        warpgroups * 64 * 128
+    } else {
+        0
+    };
+    let budget = if ep_reserve > 0 && facts.max_smem_bytes > ep_reserve + 1024 {
+        let reduced = facts.max_smem_bytes - ep_reserve;
+        match checked_align_up(raw_stage, 1024) {
+            Some(stride) if stride > 0 && (reduced - 1024) / stride >= 4 => reduced,
+            _ => facts.max_smem_bytes,
+        }
+    } else {
+        facts.max_smem_bytes
+    };
+    gemm_stage_budget_of(raw_stage, budget, requested_stages)
 }
 
 /// Bytes of a stage, `extra` beside its operands: an unscaled `mma.sync` stage holds its operands' copies as they lie
@@ -2527,6 +2553,7 @@ fn gemm_stages(
     exec_family: NvidiaIsaFamily,
     facts: NvidiaTargetFacts,
     tile: (u32, u32, u32, u32),
+    warpgroups: u32,
     loaded: GemmRows,
     raw_bytes: u32,
 ) -> Result<(u32, u32, u32), GemmPlanError> {
@@ -2558,6 +2585,7 @@ fn gemm_stages(
         tile_n,
         tile_k,
         cta_group,
+        warpgroups,
         loaded,
         extra_bytes,
         requested_stages,
@@ -2607,14 +2635,15 @@ fn plan_linear_ce_merge(
     })
 }
 
-/// Tries one Hopper TMA epilogue swizzle atom width (`atom` bytes, 64 rows per consumer warpgroup)
+/// Tries one Hopper epilogue swizzle atom width (`atom` bytes, 64 rows per consumer warpgroup)
 /// inside `slack_smem`: returns `(atom, bufs, smem_bytes)` with `bufs = 2` if double-buffered fits
-/// and more than one subtile/tile can reuse it, `1` if single-buffered fits, or `(0, 0, 0)` otherwise.
+/// and `allow_double` is true (for TMA store), `1` if single-buffered fits, or `(0, 0, 0)` otherwise.
 fn hopper_ep_try_atom(
     out_tile_bytes: u64,
     warpgroups: u32,
     slack_smem: u32,
     atom: u32,
+    allow_double: bool,
     persistent: bool,
 ) -> (u32, u32, u32) {
     if atom == 0 || atom > 128 || warpgroups == 0 || warpgroups > 2 || out_tile_bytes == 0 {
@@ -2627,21 +2656,24 @@ fn hopper_ep_try_atom(
     if one > slack_smem {
         return (0, 0, 0);
     }
-    let two = one * 2;
-    if two <= slack_smem {
-        if persistent {
-            return (atom, 2, two);
-        }
-        if out_tile_bytes > (atom as u64) {
-            return (atom, 2, two);
+    if allow_double {
+        let two = one * 2;
+        if two <= slack_smem {
+            if persistent {
+                return (atom, 2, two);
+            }
+            if out_tile_bytes > (atom as u64) {
+                return (atom, 2, two);
+            }
         }
     }
     (atom, 1, one)
 }
 
-/// Derives the Hopper TMA store epilogue staging geometry `(atom_bytes, bufs, smem_bytes)` that
-/// fits in `slack_smem` without reducing mainloop stages or resident CTA occupancy (`(0, 0, 0)`
-/// when TMA store is not used).
+/// Derives the Hopper epilogue SMEM staging geometry `(atom_bytes, bufs, smem_bytes)` that fits in
+/// `slack_smem` without reducing mainloop stages or resident CTA occupancy (`(0, 0, 0)` when SMEM
+/// staging is not used): double-buffered TMA store for dense TMA GEMM, and single-buffered
+/// `stmatrix -> SMEM -> st.global.v4.b32` coalesced staging for grouped `gmm` (`Bf16`/`F16`/`F32`).
 pub fn hopper_epilogue_tma_box(
     req: GemmPlanRequest,
     exec_family: NvidiaIsaFamily,
@@ -2651,13 +2683,22 @@ pub fn hopper_epilogue_tma_box(
     uses_tma: bool,
     persistent: bool,
 ) -> (u32, u32, u32) {
-    if !uses_tma
-        || !matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma)
-        || !matches!(req.kind, GemmKernelKind::Dense)
+    if !matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma)
         || req.output_dtype.is_block_quant()
         || warpgroups == 0
         || warpgroups > 2
     {
+        return (0, 0, 0);
+    }
+    let is_dense = matches!(req.kind, GemmKernelKind::Dense);
+    let is_gmm = matches!(req.kind, GemmKernelKind::GroupedGmm);
+    if !is_dense && !is_gmm {
+        return (0, 0, 0);
+    }
+    if is_dense && !uses_tma {
+        return (0, 0, 0);
+    }
+    if is_gmm && matches!(req.output_dtype, GemmOutputDType::F8E4M3) {
         return (0, 0, 0);
     }
     let out_elem = req.output_dtype.element_bytes();
@@ -2671,23 +2712,24 @@ pub fn hopper_epilogue_tma_box(
     if out_tile_bytes == 0 {
         return (0, 0, 0);
     }
-    let r128 = hopper_ep_try_atom(out_tile_bytes, warpgroups, slack_smem, 128, persistent);
+    let r128 = hopper_ep_try_atom(out_tile_bytes, warpgroups, slack_smem, 128, is_dense, persistent);
     if r128.0 > 0 {
         return r128;
     }
-    let r64 = hopper_ep_try_atom(out_tile_bytes, warpgroups, slack_smem, 64, persistent);
+    let r64 = hopper_ep_try_atom(out_tile_bytes, warpgroups, slack_smem, 64, is_dense, persistent);
     if r64.0 > 0 {
         return r64;
     }
-    let r32 = hopper_ep_try_atom(out_tile_bytes, warpgroups, slack_smem, 32, persistent);
+    let r32 = hopper_ep_try_atom(out_tile_bytes, warpgroups, slack_smem, 32, is_dense, persistent);
     if r32.0 > 0 {
         return r32;
     }
-    // Each WGMMA group spans 8 columns (`8 * out_elem` bytes); F32 needs at least 32-byte atoms.
-    if out_elem > 2 {
+    // Grouped `gmm` coalesced 16B stores require at least 32-byte atoms (`>= 2` 16B chunks per row);
+    // each WGMMA group spans 8 columns (`8 * out_elem` bytes), so F32 also requires `atom >= 32`.
+    if is_gmm || out_elem > 2 {
         return (0, 0, 0);
     }
-    hopper_ep_try_atom(out_tile_bytes, warpgroups, slack_smem, 16, persistent)
+    hopper_ep_try_atom(out_tile_bytes, warpgroups, slack_smem, 16, is_dense, persistent)
 }
 
 /// Free SMEM per CTA within the same resident-CTA occupancy tier as `base_smem` on `max_smem_bytes`.
@@ -2719,7 +2761,7 @@ fn plan_gemm_rows(
     let (tmem_turns, tmem_columns) =
         gemm_tmem(req, exec_family, facts, tile_n, tile_k, persistent)?;
     let (stages, stage_stride_bytes, base_smem) =
-        gemm_stages(req, exec_family, facts, tile, loaded, raw_bytes)?;
+        gemm_stages(req, exec_family, facts, tile, warpgroups, loaded, raw_bytes)?;
     let ep_slack = hopper_epilogue_slack_smem(facts.max_smem_bytes, base_smem);
     let (_, _, ep_smem) = hopper_epilogue_tma_box(
         req,

@@ -31,7 +31,7 @@ use crate::codegen::gemm::epilogue::{
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan,
     GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmScaleMode, derive_gemm_plan,
-    next_tmem_pow2, raw_operand_bytes, RawOperand,
+    gemm_stage_trailer_bytes, next_tmem_pow2, raw_operand_bytes, RawOperand,
 };
 use crate::codegen::gemm::ring::{WsRing, emit_coalesced_row_stores};
 use crate::codegen::sync_check::Ring;
@@ -235,7 +235,7 @@ pub fn plan_syrk_with_facts(
     };
     let mut plan = one_tile(derive_gemm_plan(req, facts)?);
     // SYRK uses scalar global stores rather than Hopper's dense TMA output staging buffer.
-    plan.smem_bytes = plan.stage_stride_bytes * plan.stages + 1024;
+    plan.smem_bytes = plan.stage_stride_bytes * plan.stages + gemm_stage_trailer_bytes(plan.stages);
     if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
         plan.threads_per_block = 128;
     }
@@ -2294,7 +2294,7 @@ pub fn plan_batched_gemm_with_facts(
     };
     let mut plan = one_tile(derive_gemm_plan(req, facts)?);
     // Batched GEMM uses scalar global stores rather than Hopper's dense TMA output staging buffer.
-    plan.smem_bytes = plan.stage_stride_bytes * plan.stages + 1024;
+    plan.smem_bytes = plan.stage_stride_bytes * plan.stages + gemm_stage_trailer_bytes(plan.stages);
     if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
         plan.threads_per_block = 128;
     }
