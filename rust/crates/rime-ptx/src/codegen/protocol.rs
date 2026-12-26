@@ -38,8 +38,8 @@ use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::machine::{
     AffineError, AffineScope, AxisSizeBound, BoxShape, Buffer, Coverage, Launch, Machine, MapGeometry, ParamValue,
     Pattern, Program, Rounds, Run, ScratchSizeBound, ScratchTarget, Tally, TensorMapTarget, Watch, Words,
-    only_reduces_into, verify_affine_scratch_coverage, verify_affine_scratch_coverage_classified,
-    verify_reduction_bounds_sound,
+    effective_dim_rule, only_reduces_into, verify_affine_scratch_coverage,
+    verify_affine_scratch_coverage_classified, verify_reduction_bounds_sound,
 };
 pub use crate::codegen::machine::EmittedWork;
 use crate::codegen::semantics::Swizzle;
@@ -282,7 +282,7 @@ fn root_of(abi: &FormalKernelAbi, mut at: DimRef) -> Option<(DimRef, u64)> {
     // Each step names another dimension, so a longer walk is a cycle and has no root.
     for _ in 0..=5 * (abi.arg_specs.len() + abi.ret_specs.len()) {
         let spec = spec_of(abi, at);
-        let rule = *spec.dims.get(at.dim).filter(|_| at.dim < rank_of(spec))?;
+        let rule = effective_dim_rule(spec, at.dim as u8)?;
         if is_free(rule) {
             return Some((at, factor));
         }
@@ -301,7 +301,9 @@ fn multiple_of(abi: &FormalKernelAbi, free: &[FreeDim], at: DimRef, walked: usiz
     let from = |at: DimRef| {
         if walked < 5 * (abi.arg_specs.len() + abi.ret_specs.len()) { multiple_of(abi, free, at, walked + 1) } else { 1 }
     };
-    let rule = spec_of(abi, at).dims[at.dim];
+    let Some(rule) = effective_dim_rule(spec_of(abi, at), at.dim as u8) else {
+        return 1;
+    };
     match rule {
         _ if is_free(rule) => free.iter().find(|dim| dim.at == at).map_or(1, |dim| dim.step),
         DimConstraint::Fixed(extent) => extent,
@@ -321,7 +323,10 @@ fn all_dims(abi: &FormalKernelAbi) -> impl Iterator<Item = (DimRef, DimConstrain
     let args = abi.arg_specs.iter().enumerate().map(|(i, s)| (Side::Arg, i, s));
     let rets = abi.ret_specs.iter().enumerate().map(|(i, s)| (Side::Ret, i, s));
     args.chain(rets).flat_map(|(side, buffer, spec)| {
-        (0..rank_of(spec)).map(move |dim| (DimRef { side, buffer, dim }, spec.dims[dim]))
+        (0..rank_of(spec)).map(move |dim| {
+            let rule = effective_dim_rule(spec, dim as u8).unwrap_or(DimConstraint::AnyPos);
+            (DimRef { side, buffer, dim }, rule)
+        })
     })
 }
 
@@ -772,13 +777,13 @@ fn build_launch(
     })
 }
 
-fn min_dim_lower_bound(constraint: Option<&DimConstraint>) -> i128 {
+fn min_dim_lower_bound(constraint: Option<DimConstraint>) -> i128 {
     match constraint {
-        Some(DimConstraint::Fixed(v)) => i128::from((*v).max(1)),
-        Some(DimConstraint::MultipleOf(v)) | Some(DimConstraint::AtLeast(v)) => i128::from((*v).max(1)),
+        Some(DimConstraint::Fixed(v)) => i128::from(v.max(1)),
+        Some(DimConstraint::MultipleOf(v)) | Some(DimConstraint::AtLeast(v)) => i128::from(v.max(1)),
         Some(DimConstraint::AtLeastMultipleOf { min, mul }) => {
-            let m = u64::from((*mul).max(1));
-            let lo = u64::from((*min).max(1)).div_ceil(m) * m;
+            let m = u64::from(mul.max(1));
+            let lo = u64::from(min.max(1)).div_ceil(m) * m;
             i128::from(lo)
         }
         _ => 1,
@@ -844,9 +849,9 @@ fn scratch_size_bound(abi: &FormalKernelAbi, spec: &FormalScratchSpec) -> Scratc
     }
     // An argument's dim: fixed, bound by a grid axis, or at least its least extent.
     fn arg_dim(abi: &FormalKernelAbi, axes: &mut [AxisSizeBound; 3], base_bytes: &mut i128, (arg, dim): (u8, u8)) {
-        let c = abi.arg_specs.get(usize::from(arg)).and_then(|s| s.dims.get(usize::from(dim)));
+        let c = abi.arg_specs.get(usize::from(arg)).and_then(|s| effective_dim_rule(s, dim));
         if let Some(DimConstraint::Fixed(v)) = c {
-            *base_bytes = base_bytes.saturating_mul(i128::from(*v));
+            *base_bytes = base_bytes.saturating_mul(i128::from(v));
         } else if let Some((a, bound)) = arg_dim_ceil_div_axis_bound(abi, arg, dim, 1) {
             bind_axis(axes, base_bytes, a, bound);
         } else {
@@ -885,9 +890,9 @@ fn scratch_size_bound(abi: &FormalKernelAbi, spec: &FormalScratchSpec) -> Scratc
                 let c = abi
                     .arg_specs
                     .get(usize::from(arg))
-                    .and_then(|s| s.dims.get(usize::from(dim)));
+                    .and_then(|s| effective_dim_rule(s, dim));
                 let lb = match c {
-                    Some(DimConstraint::Fixed(v)) => i128::from(*v).saturating_sub(i128::from(sub)).max(1),
+                    Some(DimConstraint::Fixed(v)) => i128::from(v).saturating_sub(i128::from(sub)).max(1),
                     _ => min_dim_lower_bound(c).saturating_sub(i128::from(sub)).max(1),
                 };
                 base_bytes = base_bytes.saturating_mul(lb);
@@ -897,9 +902,9 @@ fn scratch_size_bound(abi: &FormalKernelAbi, spec: &FormalScratchSpec) -> Scratc
                 let c = abi
                     .arg_specs
                     .get(usize::from(arg))
-                    .and_then(|s| s.dims.get(usize::from(dim)));
+                    .and_then(|s| effective_dim_rule(s, dim));
                 if let Some(DimConstraint::Fixed(v)) = c {
-                    base_bytes = base_bytes.saturating_mul((i128::from(*v) + d - 1) / d);
+                    base_bytes = base_bytes.saturating_mul((i128::from(v) + d - 1) / d);
                 } else if let Some((a, bound)) = arg_dim_ceil_div_axis_bound(abi, arg, dim, div) {
                     bind_axis(&mut axes, &mut base_bytes, a, bound);
                 } else {
@@ -911,9 +916,9 @@ fn scratch_size_bound(abi: &FormalKernelAbi, spec: &FormalScratchSpec) -> Scratc
                 let c = abi
                     .ret_specs
                     .get(usize::from(ret))
-                    .and_then(|s| s.dims.get(usize::from(dim)));
+                    .and_then(|s| effective_dim_rule(s, dim));
                 if let Some(DimConstraint::Fixed(v)) = c {
-                    base_bytes = base_bytes.saturating_mul(i128::from(*v));
+                    base_bytes = base_bytes.saturating_mul(i128::from(v));
                 } else if let Some(a) = (0..3).find(|&a| {
                     matches!(abi.grid_rules[a], GridDimRule::EqRetDim { ret: gr, dim: gd } if gr == ret && gd == dim)
                 }) {
@@ -928,7 +933,7 @@ fn scratch_size_bound(abi: &FormalKernelAbi, spec: &FormalScratchSpec) -> Scratc
                         },
                     );
                 } else if let Some(DimConstraint::EqArgDim { arg, dim: ad }) = c
-                    && let Some((a, bound)) = arg_dim_ceil_div_axis_bound(abi, *arg, *ad, 1)
+                    && let Some((a, bound)) = arg_dim_ceil_div_axis_bound(abi, arg, ad, 1)
                 {
                     bind_axis(&mut axes, &mut base_bytes, a, bound);
                 } else {
@@ -954,7 +959,7 @@ fn arg_dim_grows(abi: &FormalKernelAbi, arg: u8, dim: u8) -> bool {
     let Some(spec) = abi.arg_specs.get(usize::from(arg)) else {
         return false;
     };
-    let Some(&c) = spec.dims.get(usize::from(dim)) else {
+    let Some(c) = effective_dim_rule(spec, dim) else {
         return false;
     };
     match c {
@@ -965,7 +970,7 @@ fn arg_dim_grows(abi: &FormalKernelAbi, arg: u8, dim: u8) -> bool {
             if (a2, d2) != (arg, dim) =>
         {
             !matches!(
-                abi.arg_specs.get(usize::from(a2)).and_then(|s| s.dims.get(usize::from(d2))),
+                abi.arg_specs.get(usize::from(a2)).and_then(|s| effective_dim_rule(s, d2)),
                 Some(DimConstraint::Fixed(_)) | None
             )
         }
@@ -2929,10 +2934,21 @@ mod tests {
                     drop_first(s, |i| matches!(i, PtxInst::MbarArrive { expect_tx: None, .. }));
                 }),
                 ("products do not wait for the peer's loads", |s| {
-                    let at = all(s, |i| {
+                    let first_mma = all(s, |i| matches!(i, PtxInst::Tcgen05Mma { .. }))[0];
+                    let local_full = all(s, |i| {
+                        matches!(i, PtxInst::MbarTryWait { scope: crate::codegen::inst::Scope::Cta, .. })
+                    })
+                    .into_iter()
+                    .filter(|&i| i < first_mma)
+                    .next_back()
+                    .expect("expected local CTA full-stage wait before first tcgen05.mma");
+                    let peer_full = all(s, |i| {
                         matches!(i, PtxInst::MbarTryWait { scope: crate::codegen::inst::Scope::Cluster, .. })
-                    })[0];
-                    s.drain(at..at + 2);
+                    })
+                    .into_iter()
+                    .find(|&i| i > local_full && i < first_mma)
+                    .expect("expected peer-full cluster wait between local full wait and first tcgen05.mma");
+                    s.drain(peer_full..peer_full + 2);
                 }),
                 ("tensor memory is freed under the peer", |s| drop_last(s, IS_CLUSTER_WAIT)),
             ],
@@ -3957,6 +3973,140 @@ mod tests {
             assert!(
                 audit_protocol(&u8_kernel, &abi_u8, facts(TargetSm::Sm90a), 0).is_err(),
                 "{name}: narrow/vector ld.param guard over OOB reduction MUST remain reachable in audit_protocol"
+            );
+        }
+
+        // 7. Rank-polymorphic (`rank: None`) arg specs ignore `spec.dims` at `eval_launch` (every axis
+        //    is effectively `AnyPos`), so a dormant `LogicalFixed(64)` on dim 0 must NEVER price the
+        //    scratch at 64 elements or pin `EqArgDim(0, 0)` to 64.
+        {
+            let mut abi_poly = abi_selp.clone();
+            abi_poly.arg_specs[0].rank = None;
+            abi_poly.arg_specs[0].dims[0] = DimConstraint::LogicalFixed(64);
+            abi_poly.scratch_specs = vec![FormalScratchSpec {
+                min_align: 16,
+                size_factors: [
+                    ScratchFactor::ArgDim { arg: 0, dim: 0 },
+                    ScratchFactor::Fixed(4),
+                    ScratchFactor::One,
+                    ScratchFactor::One,
+                ],
+                needs_initialized: true,
+                writes_output: true,
+            }];
+            abi_poly.param_roles.push(FormalParamRole::ScalarU32);
+            abi_poly.scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
+            let mut poly_params = selp_kernel.params.clone();
+            poly_params.push(PtxParam { name: "p_n".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+            let poly_kernel = PtxKernel {
+                name: "red_poly_dormant_logical_fixed_oob".into(),
+                params: poly_params,
+                reg_decls: vec![
+                    PtxRegDecl::named(PtxType::Pred, &["%p0", "%p1"]),
+                    PtxRegDecl::named(PtxType::U32, &["%r0", "%r1"]),
+                    PtxRegDecl::named(PtxType::U64, &["%rd0", "%rd1", "%rd2", "%rd3"]),
+                    PtxRegDecl::named(PtxType::F32, &["%f0"]),
+                ],
+                body: vec![
+                    "ld.param.u64 %rd0, [in];".to_string(),
+                    "ld.param.u64 %rd1, [scratch];".to_string(),
+                    "ld.param.u64 %rd2, [out];".to_string(),
+                    "mov.f32 %f0, 0f3F800000;".to_string(),
+                    "mov.u32 %r0, %ctaid.x;".to_string(),
+                    "setp.eq.u32 %p0, %r0, 17;".to_string(),
+                    "selp.b64 %rd3, 4, 0, %p0;".to_string(),
+                    "add.u64 %rd1, %rd1, %rd3;".to_string(),
+                    "ld.param.u32 %r1, [p_n];".to_string(),
+                    "setp.eq.u32 %p1, %r1, 1;".to_string(),
+                    "@%p1 red.global.add.f32 [%rd1], %f0;".to_string(),
+                    "ret;".to_string(),
+                ]
+                .into(),
+                ..selp_kernel.clone()
+            };
+            let args_1 = [BufferContract { dtype: BufferDType::F32, rank: 1, dims: [1, 0, 0, 0, 0] }];
+            assert!(
+                verify_launch_scratch_coverage(&poly_kernel, &abi_poly, TargetSm::Sm90a, &args_1, &rets, &[]).is_err(),
+                "rank=None dormant LogicalFixed(64) OOB at extent=1 MUST fail concrete check"
+            );
+            assert!(
+                audit_protocol(&poly_kernel, &abi_poly, facts(TargetSm::Sm90a), 0).is_err(),
+                "rank=None dormant LogicalFixed(64) OOB MUST fail audit_protocol"
+            );
+        }
+
+        // 8. Refined `selp.u16` / `selp.u32` arms must normalize to instruction width before joining,
+        //    so e.g. `selp.u16 %h1, 0x1ffff, 0, %p0` yields `0xffff` and never prunes the reachable OOB.
+        {
+            let selp_u16_kernel = PtxKernel {
+                name: "red_selp_u16_trunc_oob".into(),
+                reg_decls: vec![
+                    PtxRegDecl::named(PtxType::Pred, &["%p0", "%p1"]),
+                    PtxRegDecl::named(PtxType::U16, &["%h1"]),
+                    PtxRegDecl::named(PtxType::U32, &["%r0", "%r1"]),
+                    PtxRegDecl::named(PtxType::U64, &["%rd0", "%rd1", "%rd2", "%rd3"]),
+                    PtxRegDecl::named(PtxType::F32, &["%f0"]),
+                ],
+                body: vec![
+                    "ld.param.u64 %rd0, [in];".to_string(),
+                    "ld.param.u64 %rd1, [scratch];".to_string(),
+                    "ld.param.u64 %rd2, [out];".to_string(),
+                    "mov.f32 %f0, 0f3F800000;".to_string(),
+                    "mov.u32 %r0, %ctaid.x;".to_string(),
+                    "setp.eq.u32 %p0, %r0, 17;".to_string(),
+                    "selp.b64 %rd3, 4, 0, %p0;".to_string(),
+                    "add.u64 %rd1, %rd1, %rd3;".to_string(),
+                    "selp.u16 %h1, 131071, 0, %p0;".to_string(),
+                    "cvt.u32.u16 %r1, %h1;".to_string(),
+                    "setp.eq.u32 %p1, %r1, 65535;".to_string(),
+                    "@%p1 red.global.add.f32 [%rd1], %f0;".to_string(),
+                    "ret;".to_string(),
+                ]
+                .into(),
+                ..selp_kernel.clone()
+            };
+            assert!(
+                verify_launch_scratch_coverage(&selp_u16_kernel, &abi_selp, TargetSm::Sm90a, &args, &rets, &[]).is_err(),
+                "selp.u16 width-normalized branch over CTA-17 OOB MUST fail concrete check"
+            );
+            assert!(
+                audit_protocol(&selp_u16_kernel, &abi_selp, facts(TargetSm::Sm90a), 0).is_err(),
+                "selp.u16 width-normalized branch over CTA-17 OOB MUST fail audit_protocol"
+            );
+            // Positive control: `selp.u32 %r1, -1, 0, %p0` normalizes `-1` to `u32::MAX` (never
+            // `u64::MAX`), so refining `%r1 < 1` proves the reduction at `scratch + %r1 * 4` safe.
+            let selp_u32_ok_kernel = PtxKernel {
+                name: "red_selp_u32_neg1_in_bounds".into(),
+                reg_decls: vec![
+                    PtxRegDecl::named(PtxType::Pred, &["%p0", "%p1"]),
+                    PtxRegDecl::named(PtxType::U32, &["%r0", "%r1"]),
+                    PtxRegDecl::named(PtxType::U64, &["%rd0", "%rd1", "%rd2", "%rd3"]),
+                    PtxRegDecl::named(PtxType::F32, &["%f0"]),
+                ],
+                body: vec![
+                    "ld.param.u64 %rd0, [in];".to_string(),
+                    "ld.param.u64 %rd1, [scratch];".to_string(),
+                    "ld.param.u64 %rd2, [out];".to_string(),
+                    "mov.f32 %f0, 0f3F800000;".to_string(),
+                    "mov.u32 %r0, %ctaid.x;".to_string(),
+                    "setp.eq.u32 %p0, %r0, 17;".to_string(),
+                    "selp.u32 %r1, -1, 0, %p0;".to_string(),
+                    "setp.lt.u32 %p1, %r1, 1;".to_string(),
+                    "mul.wide.u32 %rd3, %r1, 4;".to_string(),
+                    "add.u64 %rd1, %rd1, %rd3;".to_string(),
+                    "@%p1 red.global.add.f32 [%rd1], %f0;".to_string(),
+                    "ret;".to_string(),
+                ]
+                .into(),
+                ..selp_kernel.clone()
+            };
+            assert!(
+                verify_launch_scratch_coverage(&selp_u32_ok_kernel, &abi_selp, TargetSm::Sm90a, &args, &rets, &[]).is_ok(),
+                "selp.u32 -1/0 refined by < 1 MUST pass concrete check"
+            );
+            assert!(
+                audit_protocol(&selp_u32_ok_kernel, &abi_selp, facts(TargetSm::Sm90a), 0).is_ok(),
+                "selp.u32 -1/0 refined by < 1 MUST pass audit_protocol"
             );
         }
     }

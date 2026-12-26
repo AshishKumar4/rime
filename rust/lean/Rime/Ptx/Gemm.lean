@@ -5373,6 +5373,27 @@ private theorem gemm_threads_spec (req : codegen.gemm.plan.GemmPlanRequest)
       · simp only [hk, ↓reduceIte, WP.spec_ok]
         exact ⟨h1, by omega, by scalar_tac, h3, h4⟩
 
+@[step]
+private theorem single_turn_tmem_cols_spec (turns columns : Std.U32)
+    (ht : turns.val = 1 ∨ turns.val = 2) (hvalid : ValidTmemCols columns.val) :
+    codegen.gemm.plan.single_turn_tmem_cols turns columns ⦃ c =>
+      c.val ≤ columns.val ∧ 32 ≤ c.val ⦄ := by
+  unfold codegen.gemm.plan.single_turn_tmem_cols
+  have h32 : 32 ≤ columns.val := by rcases hvalid with h | h | h | h | h <;> omega
+  by_cases hc : columns > 32#u32
+  · simp only [hc, ↓reduceIte]
+    have ht0 : turns > 0#u32 := by scalar_tac
+    simp only [ht0, ↓reduceIte]
+    have hc64 : 64 ≤ columns.val := by
+      have : columns.val > 32 := by scalar_tac
+      rcases hvalid with h | h | h | h | h <;> omega
+    have h0 : turns.val ≠ 0 := by omega
+    step as ⟨one, hone⟩
+    have hle : one.val ≤ columns.val := by rw [hone]; exact Nat.div_le_self _ _
+    have hge : 32 ≤ one.val := by rcases ht with h | h <;> rw [hone, h] <;> omega
+    exact ⟨hle, hge⟩
+  · simp only [hc, ↓reduceIte, WP.spec_ok]
+    exact ⟨le_refl _, h32⟩
 /-- One or two accumulators within what the device has, and on Blackwell never none: its kernels stay on its tensor
 cores, whoever loads the operands. When `takes_turns = false`, it allocates a single TMEM turn. -/
 @[step]

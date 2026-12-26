@@ -209,7 +209,7 @@ impl GemmCodegenSpec {
         }
         let tmem_columns = if is_blackwell_dc {
             // Single-turn TMEM allocation: reserves 4 A-scale cols + `ceil(tile_n/32)` rounded to
-            // 4-col `x4` chunks (`8` for `<=128`, `12` for `129..=256`).
+            // 4-col `x4` chunks (`8` for `<=128`, `12` for `129..=256`), preserving 32-col minimum.
             let scale_cols = if self.dtype.is_block_scaled_fp4() {
                 if self.tile_n > 128 { 12 } else { 8 }
             } else {
@@ -12592,6 +12592,54 @@ mod tests {
             assert_eq!(g_out[63 * 64 + c], 32.0, "scattered row 0 -> 63 col {c}");
             assert_eq!(g_out[62 * 64 + c], 0.0, "sentinel row 1 must not write col {c}");
             assert_eq!(g_out[61 * 64 + c], 32.0, "scattered row 2 -> 61 col {c}");
+        }
+    }
+
+    #[test]
+    fn legacy_blackwell_cluster_directive_and_narrow_tmem_min_certify() {
+        // 1. Legacy Blackwell dense specs with explicit cluster sizes exceeding `cta_group`
+        //    (`cluster_ctas = 2, group2 = false` and `cluster_ctas = 4, group2 = true`) must emit
+        //    matching `.reqnctapercluster` directives and certify cleanly.
+        for (tile_m, cluster_ctas, uses_cta_group_2) in [(128u32, 2u32, false), (256, 4, true)] {
+            let spec = GemmCodegenSpec {
+                symbol: format!("legacy_cluster_m{tile_m}_c{cluster_ctas}"),
+                target_sm: TargetSm::Sm100a,
+                dtype: MmaDType::Bf16,
+                tile_m,
+                tile_n: 64,
+                tile_k: 64,
+                stages: 2,
+                swizzle: SwizzleMode::B128,
+                cluster_ctas,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2,
+                uses_pdl: false,
+            };
+            let kern = emit_gemm_ptx(&spec)
+                .unwrap_or_else(|e| panic!("M={tile_m} cluster={cluster_ctas} g2={uses_cta_group_2}: {e:?}"));
+            assert_eq!(kern.formal_abi.required_cluster, [cluster_ctas, 1, 1]);
+        }
+
+        // 2. Narrow Blackwell `tile_n ∈ {8, 16}` preserves the 32-column hardware TMEM minimum
+        //    via `single_turn_tmem_cols` instead of halving 32 into illegal 16.
+        for tile_n in [8u32, 16u32] {
+            let spec = GemmCodegenSpec {
+                symbol: format!("legacy_narrow_n{tile_n}"),
+                target_sm: TargetSm::Sm100a,
+                dtype: MmaDType::Bf16,
+                tile_m: 128,
+                tile_n,
+                tile_k: 64,
+                stages: 2,
+                swizzle: SwizzleMode::B128,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+            };
+            let kern = emit_gemm_ptx(&spec)
+                .unwrap_or_else(|e| panic!("narrow tile_n={tile_n} must certify with 32 TMEM cols: {e:?}"));
+            assert_eq!(kern.tmem_columns, 32, "tile_n={tile_n} must allocate >= 32 TMEM cols");
         }
     }
 }

@@ -36,8 +36,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
 pub(crate) use affine::{
-    AffineError, AffineScope, AxisSizeBound, ScratchSizeBound, ScratchTarget, only_reduces_into,
-    verify_affine_scratch_coverage, verify_affine_scratch_coverage_classified,
+    AffineError, AffineScope, AxisSizeBound, ScratchSizeBound, ScratchTarget, effective_dim_rule,
+    only_reduces_into, verify_affine_scratch_coverage, verify_affine_scratch_coverage_classified,
     verify_reduction_bounds_sound,
 };
 pub(crate) use followers::{Run, Watch};
@@ -6534,6 +6534,19 @@ impl<'a> Machine<'a> {
         Ok(mask)
     }
 
+    /// CTAs taking part in a `tcgen05` `cta_group::{1,2}` operation issued by CTA `c`: CTA `c` alone
+    /// for group 1, or the aligned CTA pair `(c & !1)..(c & !1) + 2` in any even-sized cluster for group 2.
+    pub(super) fn product_ctas(&self, c: usize, group: u32) -> Step<Range<usize>> {
+        match group {
+            1 => Ok(c..c + 1),
+            2 if self.ctas.len().is_multiple_of(2) => {
+                let pair = c & !1;
+                Ok(pair..pair + 2)
+            }
+            _ => Err("cta_group::2 needs an even cluster of CTAs".into()),
+        }
+    }
+
     /// `tcgen05.mma`: B out of the shared memory of every CTA in the group, A out of it too or out of their tensor
     /// memory, the product into their tensor memory.
     fn tensor_product(
@@ -6545,11 +6558,7 @@ impl<'a> Machine<'a> {
         let PtxInst::Tcgen05Mma { group, kind, dst, a, b, idesc, scales, accumulate } = inst else {
             return Err("is not a tensor product".into());
         };
-        let ctas = match group {
-            1 => c..c + 1,
-            _ if self.ctas.len() == 2 => 0..2,
-            _ => return Err("cta_group::2 needs a cluster of 2 CTAs".into()),
-        };
+        let ctas = self.product_ctas(c, *group)?;
         let regs = &self.ctas[c].warps[w].regs;
         let idesc = self.known(regs.get(*idesc, lane), "an instruction descriptor")?;
         let a = match a {
@@ -6627,11 +6636,7 @@ impl<'a> Machine<'a> {
         let by = Agent { queue: Some(queue), ..self.agent(c, w, lane, Proxy::Tensor) };
         let from = decode_smem_matrix_desc(desc).start;
         let to = self.shared_addr(place, dst)?;
-        let ctas = match group {
-            1 => c..c + 1,
-            _ if self.ctas.len() == 2 => 0..2,
-            _ => return Err("cta_group::2 needs a cluster of 2 CTAs".into()),
-        };
+        let ctas = self.product_ctas(c, group)?;
         let mut causes = Vec::new();
         for cta in ctas {
             self.shared_causes(&mut causes, cta, &[(from, 512)], false)?;

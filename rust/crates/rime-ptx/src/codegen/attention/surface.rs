@@ -700,7 +700,7 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
             preds.extend(["%p_lead", "%p_lead_row", "%p_bias_v", "%p_bias_s", "%p_g16", "%p_g8", "%p_g4"].map(String::from));
             // The phase of a row of a dense bias or a band and its windows' terms (`emit_bias_grad_points`).
             preds.extend(["%p_bias_n", "%p_bias_h0", "%p_bias_h1", "%p_bias_h2", "%p_bias_h3"].map(String::from));
-            b32s.extend(["%r_bias_k0", "%r_bias_h"].map(String::from));
+            b32s.extend(["%r_bias_k0", "%r_bias_h", "%r_bias_e"].map(String::from));
             f32s.extend((0..3).map(|k| format!("%f_gc{k}")).chain((0..4).map(|k| format!("%f_gw{k}"))));
             for slot in slots {
                 match bias {
@@ -1856,10 +1856,9 @@ pub(super) fn emit_bias_grad_points(
             format!("setp.lt.u32 %p_bias_v, %r_bias_c, {limit};"),
             format!("and.pred %p_bias_v, %p_bias_v, {active};"),
             format!("and.pred %p_bias_v, %p_bias_v, {in_row};"),
-            "add.u32 %r_bias_c, %r_bias_c, 3;".into(),
-            format!("setp.lt.u32 %p_bias, %r_bias_c, {limit};"),
+            format!("sub.u32 %r_bias_e, {limit}, %r_bias_c;"),
+            "setp.ge.u32 %p_bias, %r_bias_e, 4;".into(),
             "and.pred %p_bias_v, %p_bias_v, %p_bias;".into(),
-            "sub.u32 %r_bias_c, %r_bias_c, 3;".into(),
         ]);
         address(body);
         body.extend([

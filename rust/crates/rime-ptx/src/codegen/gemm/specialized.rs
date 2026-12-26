@@ -209,7 +209,7 @@ fn emit_kbytes(body: &mut Vec<String>, dtype: MmaDType) {
     }
 }
 
-fn spec_staging(cfg: &SpecContract, a_bytes: u32, b_bytes: u32) -> Staging {
+fn spec_staging(cfg: &SpecContract, a_bytes: u32, b_bytes: u32) -> Staging<'_> {
     let mut operands: Vec<(&str, &str, u32, u32)> = Vec::with_capacity(1 + cfg.b_row_lims.len());
     operands.push(("%r_arow", "%r_M", cfg.plan.tile_m, 0));
     for (p, lim) in cfg.b_row_lims.iter().enumerate() {
@@ -910,6 +910,16 @@ pub struct SyrkSpec {
     pub requested_tile: u32,
 }
 
+/// Specialized (SYRK, Chained, Batched) emitters run Hopper WGMMA with its planned consumer
+/// warpgroup count and every non-Hopper family with a 128-thread (4-warp) block.
+fn specialized_threads_per_block(plan: &GemmLaunchPlan) -> u32 {
+    if matches!(plan.exec_family(), NvidiaIsaFamily::HopperWgmmaTma) {
+        plan.threads_per_block
+    } else {
+        128
+    }
+}
+
 /// Emits symmetric `C[M, M] = A[M, K] @ A[M, K]^T` (`rime.syrk`) across `sm_80`..`sm_120a`.
 pub fn emit_syrk_ptx(spec: SyrkSpec) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
     let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
@@ -964,9 +974,7 @@ pub fn plan_syrk_with_facts(
     let mut plan = one_tile(derive_gemm_plan(req, facts)?);
     // SYRK uses scalar global stores rather than Hopper's dense TMA output staging buffer.
     plan.smem_bytes = plan.stage_stride_bytes * plan.stages + gemm_stage_trailer_bytes(plan.stages);
-    if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
-        plan.threads_per_block = 128;
-    }
+    plan.threads_per_block = specialized_threads_per_block(&plan);
     if plan.tile_m != plan.tile_n || plan.uses_cta_group_2 {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
@@ -1501,9 +1509,7 @@ pub fn plan_chained_gemm_with_facts(
         last_err = GemmPlanError::SmemBudgetExceeded;
     }
     let (base_req, mut plan, stage_stride) = chosen.ok_or(last_err)?;
-    if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
-        plan.threads_per_block = 128;
-    }
+    plan.threads_per_block = specialized_threads_per_block(&plan);
     let exec_family = plan.exec_family();
     let max_stages = ((facts.max_smem_bytes - trailer) / stage_stride).min(4);
     if max_stages < 2 {
@@ -2023,9 +2029,7 @@ pub fn plan_batched_gemm_with_facts(
     let mut plan = one_tile(derive_gemm_plan(req, facts)?);
     // Batched GEMM uses scalar global stores rather than Hopper's dense TMA output staging buffer.
     plan.smem_bytes = plan.stage_stride_bytes * plan.stages + gemm_stage_trailer_bytes(plan.stages);
-    if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
-        plan.threads_per_block = 128;
-    }
+    plan.threads_per_block = specialized_threads_per_block(&plan);
     if plan.uses_cta_group_2 {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
@@ -2729,16 +2733,17 @@ mod tests {
     #[test]
     fn behavioral_witness_syrk_chained_qkv_and_batched_gemm() {
         // TMA loads rows of 64 elements and not of 65.
-        syrk_chained_qkv_and_batched_match(64);
-        syrk_chained_qkv_and_batched_match(65);
+        let all_targets = [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm120a];
+        syrk_chained_qkv_and_batched_match(64, 64, &all_targets);
+        syrk_chained_qkv_and_batched_match(64, 65, &all_targets);
+        // Multi-M-tile Sm120a TMA (tile_m=64 -> 2 M-tiles, 128 threads) and Hopper 2-WG (384 threads).
+        syrk_chained_qkv_and_batched_match(128, 64, &[TargetSm::Sm120a, TargetSm::Sm90a]);
     }
 
-    fn syrk_chained_qkv_and_batched_match(k: usize) {
+    fn syrk_chained_qkv_and_batched_match(m: usize, k: usize, targets: &[TargetSm]) {
         // `cp.async` with `ldmatrix`, TMA with `wgmma`, TMA with `tcgen05`, and TMA with `ldmatrix`, which reads
         // swizzled tiles.
-        let targets = [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm120a];
-        // Matrix `buf` of `[batches, rows, cols]` through the tensor map parameter `arg` of `gk` expects.
-        let tensor_map = |gk: &GeneratedKernel, arg: usize, buf: usize, [batches, rows, cols]: [usize; 3]| {
+        let tensor_map = |target_sm: TargetSm, gk: &GeneratedKernel, arg: usize, buf: usize, [batches, rows, cols]: [usize; 3]| {
             let tma = &gk.formal_abi.tma_expectations[arg];
             let (box_cols, box_rows) = (tma.box_dim[0], tma.box_dim[1]);
             let (rows, cols, elem_bytes) = (rows as u32, cols as u32, 2);
@@ -2747,11 +2752,14 @@ mod tests {
             } else {
                 ParamVal::Tma2d { buf, rows, cols, box_rows, box_cols, elem_bytes }
             };
-            if gk.ptx_text.contains("ldmatrix") { ParamVal::Swizzled(Box::new(map), tma.swizzle) } else { map }
+            if matches!(target_sm, TargetSm::Sm120a) {
+                ParamVal::Swizzled(Box::new(map), tma.swizzle)
+            } else {
+                map
+            }
         };
 
-        // 1. SYRK `C[64,64] = A[64,64] @ A^T + C_in`.
-        let m = 64usize;
+        // 1. SYRK `C[M,M] = A[M,K] @ A^T + C_in`.
         let a_f32: Vec<f32> = (0..m * k)
             .map(|i| bf16_to_f32(f32_to_bf16((((i * 13 + 7) % 17) as f32 - 8.0) * 0.125)))
             .collect();
@@ -2765,7 +2773,8 @@ mod tests {
             }
         }
         let c_in_bytes: Vec<u8> = c_in_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
-        for target_sm in targets {
+        for &target_sm in targets {
+            let syrk_tile = if matches!(target_sm, TargetSm::Sm90a) && m >= 128 { 128 } else { 64 };
             let gk = emit_syrk_ptx(SyrkSpec {
                 target_sm,
                 dtype: MmaDType::Bf16,
@@ -2774,12 +2783,17 @@ mod tests {
                 k: k as u32,
                 accumulate: true,
                 uses_pdl: false,
-                requested_tile: 64,
+                requested_tile: syrk_tile,
             })
             .unwrap();
+            if matches!(target_sm, TargetSm::Sm120a) {
+                assert_eq!(gk.threads_per_block, 128);
+            } else if matches!(target_sm, TargetSm::Sm90a) && m >= 128 {
+                assert_eq!(gk.threads_per_block, 384);
+            }
             let params = if gk.uses_tma {
                 vec![
-                    ("tmap_a", tensor_map(&gk, 0, 0, [1, m, k])),
+                    ("tmap_a", tensor_map(target_sm, &gk, 0, 0, [1, m, k])),
                     ("p_acc_in", ParamVal::Buf(1)),
                     ("p_out", ParamVal::Buf(2)),
                     ("p_m", ParamVal::U32(m as u32)),
@@ -2794,9 +2808,10 @@ mod tests {
                     ("p_k", ParamVal::U32(k as u32)),
                 ]
             };
+            let syrk_grid = [(m / syrk_tile as usize) as u32, (m / syrk_tile as usize) as u32];
             let res = run_ptx_grid(
                 &gk.ptx_text,
-                [1, 1],
+                syrk_grid,
                 gk.threads_per_block,
                 gk.smem_bytes,
                 &params,
@@ -2833,7 +2848,7 @@ mod tests {
         let bk: Vec<f32> = (0..nk).map(|i| (i as f32) * 0.03 + 0.25).collect();
         let bv: Vec<f32> = (0..nv).map(|i| -(i as f32) * 0.04 + 0.5).collect();
         let to_f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-        for target_sm in targets {
+        for &target_sm in targets {
             let gk = emit_chained_gemm_ptx(ChainedGemmSpec {
                 target_sm,
                 dtype: MmaDType::Bf16,
@@ -2846,12 +2861,18 @@ mod tests {
                 uses_pdl: false,
             })
             .unwrap();
+            if matches!(target_sm, TargetSm::Sm120a) {
+                assert_eq!(gk.threads_per_block, 128);
+            } else if matches!(target_sm, TargetSm::Sm90a) {
+                // Hopper Chained QKV retains producer + consumer warpgroups (`>= 256` threads).
+                assert!(gk.threads_per_block >= 256, "Hopper Chained must retain WGMMA warpgroups");
+            }
             let params = if gk.uses_tma {
                 vec![
-                    ("tmap_x", tensor_map(&gk, 0, 0, [1, m, k])),
-                    ("tmap_w0", tensor_map(&gk, 1, 1, [1, nq, k])),
-                    ("tmap_w1", tensor_map(&gk, 2, 2, [1, nk, k])),
-                    ("tmap_w2", tensor_map(&gk, 3, 3, [1, nv, k])),
+                    ("tmap_x", tensor_map(target_sm, &gk, 0, 0, [1, m, k])),
+                    ("tmap_w0", tensor_map(target_sm, &gk, 1, 1, [1, nq, k])),
+                    ("tmap_w1", tensor_map(target_sm, &gk, 2, 2, [1, nk, k])),
+                    ("tmap_w2", tensor_map(target_sm, &gk, 3, 3, [1, nv, k])),
                     ("p_bias0", ParamVal::Buf(4)),
                     ("p_bias1", ParamVal::Buf(5)),
                     ("p_bias2", ParamVal::Buf(6)),
@@ -2883,9 +2904,15 @@ mod tests {
                     ("p_n2", ParamVal::U32(nv as u32)),
                 ]
             };
+            let ch_tile_m = if matches!(target_sm, TargetSm::Sm90a) {
+                ((gk.threads_per_block / 128) - 1) * 64
+            } else {
+                64
+            };
+            let ch_gy = (m as u32).div_ceil(ch_tile_m);
             let res = run_ptx_grid(
                 &gk.ptx_text,
-                [1, 1],
+                [1, ch_gy],
                 gk.threads_per_block,
                 gk.smem_bytes,
                 &params,
@@ -2924,13 +2951,13 @@ mod tests {
             }
         }
 
-        // 3. 3D Batched GEMM (`B=2, M=64, N=64, K=64`, Bias + accumulate).
-        let batch = 2usize;
+        // 3. 3D Batched GEMM (`B=2, M=m, N=64, K=k`, Bias + accumulate).
+        let (batch, bn) = (2usize, 64usize);
         let ba = mk_mat(batch * m, k, 5);
-        let bb = mk_mat(batch * m, k, 8);
-        let bbias: Vec<f32> = (0..batch * m).map(|i| (i as f32) * 0.02 - 0.5).collect();
-        let bacc: Vec<f32> = (0..batch * m * m).map(|i| ((i % 7) as f32) * 0.1).collect();
-        for target_sm in targets {
+        let bb = mk_mat(batch * bn, k, 8);
+        let bbias: Vec<f32> = (0..batch * bn).map(|i| (i as f32) * 0.02 - 0.5).collect();
+        let bacc: Vec<f32> = (0..batch * m * bn).map(|i| ((i % 7) as f32) * 0.1).collect();
+        for &target_sm in targets {
             let gk = emit_batched_gemm_ptx(BatchedGemmSpec {
                 target_sm,
                 dtype: MmaDType::Bf16,
@@ -2938,17 +2965,22 @@ mod tests {
                 epilogue: GemmEpilogue::Bias,
                 batch: batch as u32,
                 m: m as u32,
-                n: m as u32,
+                n: bn as u32,
                 k: k as u32,
                 accumulate: true,
                 uses_pdl: false,
                 accurate: false,
             })
             .unwrap();
+            if matches!(target_sm, TargetSm::Sm120a) {
+                assert_eq!(gk.threads_per_block, 128);
+            } else if matches!(target_sm, TargetSm::Sm90a) && m >= 128 {
+                assert_eq!(gk.threads_per_block, 384);
+            }
             let mut params = if gk.uses_tma {
                 vec![
-                    ("tmap_a", tensor_map(&gk, 0, 0, [batch, m, k])),
-                    ("tmap_b", tensor_map(&gk, 1, 1, [batch, m, k])),
+                    ("tmap_a", tensor_map(target_sm, &gk, 0, 0, [batch, m, k])),
+                    ("tmap_b", tensor_map(target_sm, &gk, 1, 1, [batch, bn, k])),
                 ]
             } else {
                 vec![("p_a", ParamVal::Buf(0)), ("p_b", ParamVal::Buf(1))]
@@ -2959,7 +2991,7 @@ mod tests {
                 ("p_out", ParamVal::Buf(4)),
                 ("p_batch", ParamVal::U32(batch as u32)),
                 ("p_m", ParamVal::U32(m as u32)),
-                ("p_n", ParamVal::U32(m as u32)),
+                ("p_n", ParamVal::U32(bn as u32)),
                 ("p_k", ParamVal::U32(k as u32)),
             ]);
             let buffers = vec![
@@ -2967,18 +2999,19 @@ mod tests {
                 bf16_bytes(&bb),
                 to_f32_bytes(&bbias),
                 to_f32_bytes(&bacc),
-                vec![0u8; batch * m * m * 4],
+                vec![0u8; batch * m * bn * 4],
             ];
-            let grid = [1, 1, batch as u32];
+            let bg_gy = if matches!(target_sm, TargetSm::Sm90a) && m >= 128 { 1 } else { (m / 64) as u32 };
+            let grid = [1, bg_gy, batch as u32];
             let res = run_ptx_grid_3d(&gk.ptx_text, grid, gk.threads_per_block, gk.smem_bytes, &params, buffers);
             let got = read_f32s(&res.buffers[4]);
             for b in 0..batch {
                 for r in 0..m {
-                    for c in 0..m {
-                        let at = (b * m + r) * m + c;
-                        let mut exp = (bbias[b * m + c] + bacc[at]) as f64;
+                    for c in 0..bn {
+                        let at = (b * m + r) * bn + c;
+                        let mut exp = (bbias[b * bn + c] + bacc[at]) as f64;
                         for kk in 0..k {
-                            let (row, col) = ((b * m + r) * k, (b * m + c) * k);
+                            let (row, col) = ((b * m + r) * k, (b * bn + c) * k);
                             exp += (ba[row + kk] as f64) * (bb[col + kk] as f64);
                         }
                         assert!(
