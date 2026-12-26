@@ -263,7 +263,7 @@ impl<'a> Followers<'a> {
         mask: u32,
         index: usize,
         ty: crate::codegen::ir::PtxType,
-        offset: i32,
+        offset: i64,
         elem: usize,
     ) {
         let word = |run: &Run<'_>| run.launch.param_elem(index, ty, offset, elem).unwrap_or(0);

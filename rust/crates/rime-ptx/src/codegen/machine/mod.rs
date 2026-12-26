@@ -1230,7 +1230,7 @@ pub(crate) struct Launch {
 
 /// Extracts element `elem` at `byte_offset + elem * ty.bytes()` of a little-endian scalar parameter
 /// word for `ld.param[.v2|.v4].<ty>` (PTX ISA 9.7.10.8).
-pub(crate) fn extract_param_elem(word: u64, ty: PtxType, byte_offset: i32, elem: usize) -> Option<u64> {
+pub(crate) fn extract_param_elem(word: u64, ty: PtxType, byte_offset: i64, elem: usize) -> Option<u64> {
     let bytes = ty.bytes();
     if !matches!(bytes, 1 | 2 | 4 | 8) || byte_offset < 0 {
         return None;
@@ -1256,7 +1256,7 @@ impl Launch {
     }
 
     /// What `ld.param` reads of parameter `index`.
-    fn param_elem(&self, index: usize, ty: PtxType, byte_offset: i32, elem: usize) -> Option<u64> {
+    fn param_elem(&self, index: usize, ty: PtxType, byte_offset: i64, elem: usize) -> Option<u64> {
         match self.params.get(index)?.1 {
             ParamValue::Word(word) => extract_param_elem(word, ty, byte_offset, elem),
             ParamValue::Buffer { buffer, offset }
