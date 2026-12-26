@@ -138,6 +138,7 @@ fn scale_mode_to_u8(mode: GemmScaleMode) -> u8 {
         GemmScaleMode::BlockScaledMxFp8 => 2,
         GemmScaleMode::BlockScaledNvFp4 => 3,
         GemmScaleMode::WeightOnlyMxFp8 => 4,
+        GemmScaleMode::WeightOnlyNvFp4 => 5,
     }
 }
 
@@ -148,6 +149,7 @@ fn scale_mode_from_u8(v: u8) -> Result<GemmScaleMode, XlaError> {
         2 => Ok(GemmScaleMode::BlockScaledMxFp8),
         3 => Ok(GemmScaleMode::BlockScaledNvFp4),
         4 => Ok(GemmScaleMode::WeightOnlyMxFp8),
+        5 => Ok(GemmScaleMode::WeightOnlyNvFp4),
         other => Err(XlaError::Wire(format!("unknown GemmScaleMode tag {other}"))),
     }
 }
@@ -519,10 +521,7 @@ impl Stage4GemmPlan {
                 {
                     return Err("grouped GEMM plan carries unsupported dense-only fields".into());
                 }
-                if self.b_kn
-                    && (is_block_scaled_in
-                        || matches!(self.req.scale_mode, GemmScaleMode::WeightOnlyMxFp8))
-                {
+                if self.b_kn && (is_block_scaled_in || self.req.scale_mode.is_weight_only()) {
                     return Err(
                         "b_layout=kn does not support block-scaled or weight-only MXFP8/NVFP4 grouped inputs"
                             .into(),
@@ -1423,12 +1422,12 @@ fn build_gemm_plan(
                         scale_mode,
                         GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
                     );
-                    let is_w_mx = matches!(scale_mode, GemmScaleMode::WeightOnlyMxFp8);
+                    let is_w_only = scale_mode.is_weight_only();
                     // The gather table after the offsets and the scales the mode reads: blockwise FP8's rows' and
                     // matrices' (`[K / 128, M_src]`, `[G, K / 128, N]`) as block-scaled inputs' two.
                     let gather_op_idx = past + if is_bs_in || matches!(scale_mode, GemmScaleMode::StepScales1x128) {
                         5usize
-                    } else if is_w_mx {
+                    } else if is_w_only {
                         4usize
                     } else {
                         3usize
@@ -3087,6 +3086,31 @@ mod tests {
         assert_eq!(
             Stage4GemmPlan::decode(&wmx_plan.backend_config).unwrap().encode().unwrap(),
             wmx_plan.backend_config
+        );
+
+        // Skinny BLOCK_M=16 weight-only NVFP4 grouped_gmm (`scale_mode="nvfp4_w"`).
+        let (wnv_plan, wnv) = plan_and_compile(
+            COMPOSITE_GROUPED_GMM,
+            b300,
+            vec![
+                tensor(Dtype::Bf16, &[32, 256], false),
+                tensor(Dtype::U8, &[8, 256, 128], false),
+                tensor(Dtype::S32, &[9], false),
+                tensor(Dtype::F8E4M3Fn, &[8, 256, 16], false),
+                tensor(Dtype::S32, &[32], false),
+            ],
+            vec![tensor(Dtype::F32, &[32, 256], false)],
+            vec![
+                ("scale_mode".into(), AttrValue::Str("nvfp4_w".into())),
+                ("gather_mode".into(), AttrValue::Str("gathered_rows".into())),
+                ("output_dtype".into(), AttrValue::Str("f32".into())),
+            ],
+            false,
+        );
+        assert!(wnv.entry_symbol.contains("rime_gmm_bf16_f32_plain_gath_nvfp4_w_16x64x64"));
+        assert_eq!(
+            Stage4GemmPlan::decode(&wnv_plan.backend_config).unwrap().encode().unwrap(),
+            wnv_plan.backend_config
         );
 
         // Previously declined small-tile shapes (`2048x256x12 g=1`, `384x512x768 g=3`) are now

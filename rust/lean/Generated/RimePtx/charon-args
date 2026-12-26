@@ -37,7 +37,6 @@
 --start-from=rime_ptx::codegen::gemm::plan::next_tmem_pow2
 --start-from=rime_ptx::codegen::gemm::plan::derive_blackwell_tmem_turns
 --start-from=rime_ptx::codegen::gemm::plan::derive_planar_snake_band
---start-from=rime_ptx::codegen::gemm::plan::derive_gemm_stage_budget
 --start-from=rime_ptx::codegen::gemm::plan::validate_gemm_epilogue_and_scales
 --start-from=rime_ptx::codegen::gemm::plan::derive_tcgen05_halves_swizzle
 --start-from=rime_ptx::codegen::gemm::plan::derive_gemm_swizzle
