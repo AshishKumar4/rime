@@ -5668,10 +5668,21 @@ private theorem hopper_epilogue_tma_box_spec (req : codegen.gemm.plan.GemmPlanRe
     all_goals try exact ⟨by scalar_tac, fun _ => rfl⟩
     all_goals (simpa only [↓reduceIte, Bool.false_eq_true] using (hcore .GroupedGmm _ false true (fun h => by cases h) (fun _ => rfl) (Or.inr rfl)))
 
+/-- Whether a raw operand is stored in bit-packed groups (`RawOperand::Packed`), pinning `K` in the ABI. -/
+private def isPackedRaw (raw : codegen.gemm.plan.RawOperand) : Prop :=
+  match raw with
+  | .Elements _ => False
+  | .Packed _ _ => True
+
+/-- Maximum stages a per-tile-resetting ring can occupy for pinned depth `k` and tile `tile_k`:
+`max 1 (ceil(k / tile_k))`. -/
+private def pinnedRingKCapNat (k tile_k : ℕ) : ℕ :=
+  max 1 ((k + tile_k - 1) / tile_k)
+
 @[step]
 private theorem is_packed_raw_spec (raw : codegen.gemm.plan.RawOperand) :
-    codegen.gemm.plan.is_packed_raw raw ⦃ _ => True ⦄ := by
-  unfold codegen.gemm.plan.is_packed_raw
+    codegen.gemm.plan.is_packed_raw raw ⦃ b => b = true ↔ isPackedRaw raw ⦄ := by
+  unfold codegen.gemm.plan.is_packed_raw isPackedRaw
   cases raw <;> simp [WP.spec_ok]
 
 @[step]
@@ -5686,53 +5697,125 @@ private theorem gemm_uses_mbarrier_spec (f : codegen.legalize.NvidiaIsaFamily)
 
 @[step]
 private theorem pinned_ring_k_cap_spec (req : codegen.gemm.plan.GemmPlanRequest)
-    (uses_mbarrier : Bool) (loaded : codegen.gemm.plan.GemmRows) (tile_k : Std.U32) :
-    codegen.gemm.plan.pinned_ring_k_cap req uses_mbarrier loaded tile_k ⦃ _ => True ⦄ := by
-  unfold codegen.gemm.plan.pinned_ring_k_cap
+    (persistent uses_mbarrier : Bool) (loaded : codegen.gemm.plan.GemmRows) (tile_k : Std.U32) :
+    codegen.gemm.plan.pinned_ring_k_cap req persistent uses_mbarrier loaded tile_k ⦃ cap =>
+      ((tile_k.val > 0 ∧ (uses_mbarrier = false ∨ persistent = false) ∧
+        (isPackedRaw loaded.a_raw ∨ isPackedRaw loaded.b_raw)) →
+        cap.val = pinnedRingKCapNat req.k.val tile_k.val) ∧
+      (¬(tile_k.val > 0 ∧ (uses_mbarrier = false ∨ persistent = false) ∧
+         (isPackedRaw loaded.a_raw ∨ isPackedRaw loaded.b_raw)) →
+        cap.val = 0) ⦄ := by
+  unfold codegen.gemm.plan.pinned_ring_k_cap pinnedRingKCapNat
   by_cases htk : tile_k = 0#u32
   · simp only [htk, ↓reduceIte, WP.spec_ok]
+    have h0 : tile_k.val = 0 := by scalar_tac
+    exact ⟨fun h => absurd h.1 (by omega), fun _ => rfl⟩
   · simp only [htk, ↓reduceIte]
-    by_cases hrs : req.requested_stages != 0#u32
-    · simp only [hrs, ↓reduceIte, WP.spec_ok]
-    · simp only [hrs]
-      apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
-      · cases uses_mbarrier <;> simp only [↓reduceIte, Bool.false_eq_true, WP.spec_ok]
-      intro resets_per_tile _
-      step as ⟨b⟩
-      apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
-      · cases b
-        · simp only [Bool.false_eq_true, ↓reduceIte]; exact is_packed_raw_spec _
-        · simp only [↓reduceIte, WP.spec_ok]
-      intro k_pinned _
-      cases resets_per_tile
+    have htk_pos : tile_k.val > 0 := by
+      have hne : tile_k.val ≠ 0 := fun h => htk (by scalar_tac)
+      omega
+    have hres :
+        (if uses_mbarrier = true then ok (!persistent) else ok true) ⦃ r =>
+          r = true ↔ (uses_mbarrier = false ∨ persistent = false) ⦄ := by
+      cases uses_mbarrier <;> cases persistent <;> simp [WP.spec_ok]
+    apply WP.spec_bind hres
+    intro resets_per_tile hres_iff
+    step as ⟨b, hb_iff⟩
+    have hpin :
+        (if b = true then ok true else codegen.gemm.plan.is_packed_raw loaded.b_raw) ⦃ kp =>
+          kp = true ↔ (isPackedRaw loaded.a_raw ∨ isPackedRaw loaded.b_raw) ⦄ := by
+      cases b
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        apply WP.spec_mono (is_packed_raw_spec loaded.b_raw)
+        intro b2 hb2
+        have hna : ¬isPackedRaw loaded.a_raw := fun ha => by have := hb_iff.mpr ha; simp at this
+        simpa [hna] using hb2
+      · simp only [↓reduceIte, WP.spec_ok]
+        exact ⟨fun _ => Or.inl (hb_iff.mp rfl), fun _ => rfl⟩
+    apply WP.spec_bind hpin
+    intro k_pinned hpin_iff
+    cases resets_per_tile
+    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+      have hnr : ¬(uses_mbarrier = false ∨ persistent = false) := fun h => by
+        have := hres_iff.mpr h; simp at this
+      exact ⟨fun h => absurd h.2.1 hnr, fun _ => rfl⟩
+    · simp only [↓reduceIte]
+      have hr_ok : uses_mbarrier = false ∨ persistent = false := hres_iff.mp rfl
+      cases k_pinned
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+        have hnp : ¬(isPackedRaw loaded.a_raw ∨ isPackedRaw loaded.b_raw) := fun h => by
+          have := hpin_iff.mpr h; simp at this
+        exact ⟨fun h => absurd h.2.2 hnp, fun _ => rfl⟩
       · simp only [↓reduceIte]
-        cases k_pinned
-        · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-        · simp only [↓reduceIte]
-          have htk_ne : tile_k.val ≠ 0 := fun h => htk (by scalar_tac)
-          step as ⟨q, _⟩
-          step as ⟨r, _⟩
-          apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
-          · split_ifs <;> simp only [WP.spec_ok]
-          intro kt _
-          split_ifs <;> simp only [WP.spec_ok]
+        have hp_ok : isPackedRaw loaded.a_raw ∨ isPackedRaw loaded.b_raw := hpin_iff.mp rfl
+        have htk_ne : tile_k.val ≠ 0 := by omega
+        step as ⟨q, hq⟩
+        step as ⟨r, hr⟩
+        have hdiv_mod : tile_k.val * (req.k.val / tile_k.val) + req.k.val % tile_k.val = req.k.val :=
+          Nat.div_add_mod req.k.val tile_k.val
+        have hmod_lt : req.k.val % tile_k.val < tile_k.val := Nat.mod_lt req.k.val htk_pos
+        have hkt :
+            (if r > 0#u32 then q + 1#u32 else ok q) ⦃ kt =>
+              kt.val = (req.k.val + tile_k.val - 1) / tile_k.val ⦄ := by
+          by_cases hr_pos : r > 0#u32
+          · simp only [hr_pos, ↓reduceIte]
+            have hr_gt : 0 < req.k.val % tile_k.val := by scalar_tac
+            have htk_ge2 : 2 ≤ tile_k.val := by omega
+            have hq_fit : q.val + 1 ≤ U32.max := by
+              have hku : req.k.val ≤ U32.max := by scalar_tac
+              have : 2 * q.val ≤ tile_k.val * q.val := Nat.mul_le_mul_right q.val htk_ge2
+              rw [U32.max_eq] at hku ⊢
+              omega
+            step as ⟨kt, hkt_eq⟩
+            have hceil : (req.k.val + tile_k.val - 1) / tile_k.val = q.val + 1 := by
+              symm
+              apply Nat.div_eq_of_lt_le
+              · nlinarith
+              · nlinarith
+            omega
+          · simp only [hr_pos, ↓reduceIte, WP.spec_ok]
+            have hr0 : req.k.val % tile_k.val = 0 := by scalar_tac
+            by_cases hk0 : req.k.val = 0
+            · have hq0 : q.val = 0 := by rw [hq, hk0]; simp
+              have hceil0 : (req.k.val + tile_k.val - 1) / tile_k.val = 0 := by
+                rw [hk0]; exact Nat.div_eq_of_lt (by omega)
+              omega
+            · have hceil : (req.k.val + tile_k.val - 1) / tile_k.val = q.val := by
+                symm
+                apply Nat.div_eq_of_lt_le
+                · nlinarith
+                · nlinarith
+              omega
+        apply WP.spec_bind hkt
+        intro kt hkt_val
+        have hcond :
+            tile_k.val > 0 ∧ (uses_mbarrier = false ∨ persistent = false) ∧
+            (isPackedRaw loaded.a_raw ∨ isPackedRaw loaded.b_raw) :=
+          ⟨htk_pos, hr_ok, hp_ok⟩
+        by_cases hkt0 : kt = 0#u32
+        · simp only [hkt0, ↓reduceIte, WP.spec_ok]
+          have : kt.val = 0 := by scalar_tac
+          have h0 : (req.k.val + tile_k.val - 1) / tile_k.val = 0 := by omega
+          exact ⟨fun _ => by simp [h0], fun hn => absurd hcond hn⟩
+        · simp only [hkt0, ↓reduceIte, WP.spec_ok]
+          have : kt.val ≥ 1 := by
+            have : kt.val ≠ 0 := fun h => hkt0 (by scalar_tac)
+            omega
+          exact ⟨fun _ => by omega, fun hn => absurd hcond hn⟩
 
-/-- `gemm_ring` never panics and certifies the stage budget's ring: `stages ∈ [1, 32]` (`≤ 8` on `cp.async` rings,
-`≥ 2` when auto-derived), a 1024-byte-aligned positive stride, and exact
+/-- `gemm_ring` never panics and certifies the stage budget's ring: `stages ∈ [1, min(32, max_stages)]`
+(`≥ 2` when auto-derived), a 1024-byte-aligned positive stride, and exact
 `total = stride * stages + gemmStageTrailerNat stages ≤ max_smem_bytes`. -/
 @[step]
 private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
     (f : codegen.legalize.NvidiaIsaFamily) (facts : codegen.legalize.NvidiaTargetFacts)
-    (tile_m tile_n tile_k cta_group warpgroups : Std.U32) (loaded : codegen.gemm.plan.GemmRows)
-    (extra requested_stages : Std.U32) :
-    codegen.gemm.plan.gemm_ring req f facts tile_m tile_n tile_k cta_group warpgroups loaded extra requested_stages ⦃ r =>
+    (tile_m tile_n tile_k cta_group warpgroups : Std.U32) (persistent : Bool)
+    (loaded : codegen.gemm.plan.GemmRows) (extra requested_stages max_stages : Std.U32) :
+    codegen.gemm.plan.gemm_ring req f facts tile_m tile_n tile_k cta_group warpgroups persistent loaded extra requested_stages max_stages ⦃ r =>
       match r with
       | .Err _ => True
       | .Ok res =>
-        1 ≤ res.1.val ∧ res.1.val ≤ 32 ∧
-        ((f = .AmpereAdaMmaSync ∨
-          (f = .BlackwellConsumerMmaTma ∧ ¬(loaded.a_tma = true ∧ loaded.b_tma = true))) → res.1.val ≤ 8) ∧
+        1 ≤ res.1.val ∧ res.1.val ≤ 32 ∧ res.1.val ≤ max_stages.val ∧
         res.2.1.val > 0 ∧ res.2.1.val % 1024 = 0 ∧
         res.2.2.val = res.2.1.val * res.1.val + gemmStageTrailerNat res.1.val ∧ res.2.2.val ≤ facts.max_smem_bytes.val ∧
         (requested_stages.val = 0 → 2 ≤ res.1.val) ∧ (requested_stages.val > 0 → res.1 = requested_stages) ⦄ := by
@@ -5742,28 +5825,6 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
   | Err e => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
   | Ok raw =>
     simp only [try_branch_ok, bind_ok]
-    step as ⟨uses_mbarrier, hmbar_spec⟩
-    have hms :
-        (if uses_mbarrier = true then ok codegen.gemm.plan.GEMM_MAX_STAGES
-         else codegen.prefetch.CP_ASYNC_PENDING + 1#u32) ⦃ ms => uses_mbarrier = false → ms.val = 8 ⦄ := by
-      cases uses_mbarrier
-      · simp only [Bool.false_eq_true, ↓reduceIte]
-        have hcp : codegen.prefetch.CP_ASYNC_PENDING.val = 7 := by
-          simp [codegen.prefetch.CP_ASYNC_PENDING]
-        have hfit : codegen.prefetch.CP_ASYNC_PENDING.val + 1 ≤ U32.max := by
-          rw [U32.max_eq]; omega
-        step as ⟨ms, hms_eq⟩
-        omega
-      · simp only [↓reduceIte, WP.spec_ok]; intro h; cases h
-    apply WP.spec_bind hms
-    intro base_max_stages hms_spec
-    step as ⟨k_cap⟩
-    have hms2 :
-        (if k_cap >= 2#u32 then if k_cap < base_max_stages then ok k_cap else ok base_max_stages
-         else ok base_max_stages) ⦃ ms => ms.val ≤ base_max_stages.val ⦄ := by
-      split_ifs <;> simp only [WP.spec_ok] <;> scalar_tac
-    apply WP.spec_bind hms2
-    intro max_stages hms2_le
     have hbud :
         (if requested_stages = 0#u32 then do
            let b ← match f with
@@ -5801,7 +5862,7 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
                    let (atom, _, ep_bytes) ←
                      codegen.gemm.plan.hopper_epilogue_tma_box
                        { req with kind := gkk } f warpgroups tile_n
-                       avail b2 req.persistent
+                       avail b2 persistent
                    if atom > 0#u32 then do
                      let i ← ep_bytes + 1024#u32
                      if facts1.max_smem_bytes > i then facts1.max_smem_bytes - ep_bytes
@@ -5868,7 +5929,7 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
               apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
               · cases loaded.a_tma <;> simp only [↓reduceIte, Bool.false_eq_true, WP.spec_ok]
               intro b2 _
-              apply WP.spec_bind (hopper_epilogue_tma_box_spec _ .HopperWgmmaTma warpgroups tile_n avail b2 req.persistent)
+              apply WP.spec_bind (hopper_epilogue_tma_box_spec _ .HopperWgmmaTma warpgroups tile_n avail b2 persistent)
               rintro ⟨atom, _, ep_bytes⟩ ⟨hep_le, _⟩
               dsimp only [uncurry] at hep_le ⊢
               by_cases ha0 : atom > 0#u32
@@ -5892,21 +5953,27 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
     | Err _ => trivial
     | Ok v =>
       obtain ⟨h1, h32, hmax, hp, hm, heq, hle, h0, hgt⟩ := hres
-      exact ⟨h1, h32, fun hcp => by have := hms_spec (hmbar_spec.mpr hcp); omega, hp, hm, heq, le_trans hle hbud_le, h0, hgt⟩
+      exact ⟨h1, h32, hmax, hp, hm, heq, le_trans hle hbud_le, h0, hgt⟩
 
-/-- The ring fits the block's shared memory, with room for the summary of a cross-entropy that `mma.sync` computes, and
-its tiles have steps. -/
+/-- The ring fits the block's shared memory, with room for the summary of a cross-entropy that `mma.sync` computes,
+its tiles have steps, `cp.async` rings stay `≤ 8`, and packed per-tile-resetting rings stay `≤ pinnedRingKCapNat`. -/
 @[step]
 private theorem gemm_stages_spec (req : codegen.gemm.plan.GemmPlanRequest)
     (f : codegen.legalize.NvidiaIsaFamily) (facts : codegen.legalize.NvidiaTargetFacts)
-    (tile_m tile_n tile_k cta_group warpgroups : Std.U32) (loaded : codegen.gemm.plan.GemmRows) (raw_bytes : Std.U32) :
-    codegen.gemm.plan.gemm_stages req f facts (tile_m, tile_n, tile_k, cta_group) warpgroups loaded raw_bytes ⦃ r =>
+    (tile_m tile_n tile_k cta_group warpgroups : Std.U32) (persistent : Bool)
+    (loaded : codegen.gemm.plan.GemmRows) (raw_bytes : Std.U32) :
+    codegen.gemm.plan.gemm_stages req f facts (tile_m, tile_n, tile_k, cta_group) warpgroups persistent loaded raw_bytes ⦃ r =>
       match r with
       | .Err _ => True
       | .Ok res =>
         GemmStagesOk req f facts tile_m.val res.1.val res.2.1.val res.2.2.val ∧ 1 ≤ tile_k.val ∧
         ((f = .AmpereAdaMmaSync ∨
-          (f = .BlackwellConsumerMmaTma ∧ ¬(loaded.a_tma = true ∧ loaded.b_tma = true))) → res.1.val ≤ 8) ⦄ := by
+          (f = .BlackwellConsumerMmaTma ∧ ¬(loaded.a_tma = true ∧ loaded.b_tma = true))) → res.1.val ≤ 8) ∧
+        (((f = .AmpereAdaMmaSync ∨
+           (f = .BlackwellConsumerMmaTma ∧ ¬(loaded.a_tma = true ∧ loaded.b_tma = true))) ∨
+          persistent = false) →
+          (isPackedRaw loaded.a_raw ∨ isPackedRaw loaded.b_raw) →
+          res.1.val ≤ pinnedRingKCapNat req.k.val tile_k.val) ⦄ := by
   unfold codegen.gemm.plan.gemm_stages
   step as ⟨scale_bytes⟩
   simp only [lift, bind_ok]
@@ -5917,8 +5984,38 @@ private theorem gemm_stages_spec (req : codegen.gemm.plan.GemmPlanRequest)
   · simp only [hk, ↓reduceIte, WP.spec_ok]
   simp only [hk, ↓reduceIte]
   have hk1 : 1 ≤ tile_k.val := by scalar_tac
-  step as ⟨uses_mbarrier, _⟩
-  step as ⟨k_cap⟩
+  step as ⟨uses_mbarrier, hmbar_spec⟩
+  have hms :
+      (if uses_mbarrier = true then ok codegen.gemm.plan.GEMM_MAX_STAGES
+       else codegen.prefetch.CP_ASYNC_PENDING + 1#u32) ⦃ ms => uses_mbarrier = false → ms.val = 8 ⦄ := by
+    cases uses_mbarrier
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      have hcp : codegen.prefetch.CP_ASYNC_PENDING.val = 7 := by
+        simp [codegen.prefetch.CP_ASYNC_PENDING]
+      have hfit : codegen.prefetch.CP_ASYNC_PENDING.val + 1 ≤ U32.max := by
+        rw [U32.max_eq]; omega
+      step as ⟨ms, hms_eq⟩
+      omega
+    · simp only [↓reduceIte, WP.spec_ok]; intro h; cases h
+  apply WP.spec_bind hms
+  intro base_max_stages hms_spec
+  step as ⟨k_cap, hkcap_spec⟩
+  have hms2 :
+      (if k_cap > 0#u32 then if k_cap < base_max_stages then ok k_cap else ok base_max_stages
+       else ok base_max_stages) ⦃ ms =>
+        ms.val ≤ base_max_stages.val ∧ (k_cap.val > 0 → ms.val ≤ k_cap.val) ⦄ := by
+    by_cases hkp : k_cap > 0#u32
+    · simp only [hkp, ↓reduceIte]
+      by_cases hlt : k_cap < base_max_stages
+      · simp only [hlt, ↓reduceIte, WP.spec_ok]
+        exact ⟨by scalar_tac, fun _ => le_refl _⟩
+      · simp only [hlt, ↓reduceIte, WP.spec_ok]
+        exact ⟨le_refl _, fun _ => by scalar_tac⟩
+    · simp only [hkp, ↓reduceIte, WP.spec_ok]
+      have hk0 : k_cap.val = 0 := by scalar_tac
+      exact ⟨le_refl _, fun h => by omega⟩
+  apply WP.spec_bind hms2
+  intro max_stages ⟨hms2_base, hms2_kcap⟩
   apply WP.spec_bind (Pₘ := fun (p : codegen.legalize.NvidiaIsaFamily × Std.U32) => p.1 = f)
   · by_cases hr0 : req.requested_stages = 0#u32
     · simp only [hr0, ↓reduceIte]
@@ -5940,8 +6037,31 @@ private theorem gemm_stages_spec (req : codegen.gemm.plan.GemmPlanRequest)
   | Ok val =>
     obtain ⟨stages, stage_bytes, smem_bytes⟩ := val
     simp only [try_branch_ok, bind_ok]
-    obtain ⟨hst1, hst6, hst8, hpos, hmod, heq, hle, _, _⟩ := hr
-    dsimp only at hst1 hst6 hst8 hpos hmod heq hle ⊢
+    obtain ⟨hst1, hst6, hst_max, hpos, hmod, heq, hle, _, _⟩ := hr
+    dsimp only at hst1 hst6 hst_max hpos hmod heq hle ⊢
+    have hst8 :
+        (f = .AmpereAdaMmaSync ∨
+          (f = .BlackwellConsumerMmaTma ∧ ¬(loaded.a_tma = true ∧ loaded.b_tma = true))) →
+        stages.val ≤ 8 := fun hcp => by
+      have := hms_spec (hmbar_spec.mpr hcp)
+      omega
+    have hst_kcap :
+        ((f = .AmpereAdaMmaSync ∨
+           (f = .BlackwellConsumerMmaTma ∧ ¬(loaded.a_tma = true ∧ loaded.b_tma = true))) ∨
+          persistent = false) →
+        (isPackedRaw loaded.a_raw ∨ isPackedRaw loaded.b_raw) →
+        stages.val ≤ pinnedRingKCapNat req.k.val tile_k.val := fun hreset hpack => by
+      have hres_mb : uses_mbarrier = false ∨ persistent = false :=
+        hreset.elim (fun hcp => Or.inl (hmbar_spec.mpr hcp)) Or.inr
+      have hcond :
+          tile_k.val > 0 ∧ (uses_mbarrier = false ∨ persistent = false) ∧
+          (isPackedRaw loaded.a_raw ∨ isPackedRaw loaded.b_raw) :=
+        ⟨by omega, hres_mb, hpack⟩
+      have hkcap_eq : k_cap.val = pinnedRingKCapNat req.k.val tile_k.val := hkcap_spec.1 hcond
+      have hpos_cap : k_cap.val > 0 := by
+        rw [hkcap_eq]; unfold pinnedRingKCapNat; omega
+      have := hms2_kcap hpos_cap
+      omega
     step as ⟨r1, hr1⟩
     cases r1 with
     | Err e => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
@@ -5957,10 +6077,10 @@ private theorem gemm_stages_spec (req : codegen.gemm.plan.GemmPlanRequest)
         by_cases hmore : summary > smem_bytes
         · simp only [hmore, ↓reduceIte, WP.spec_ok, GemmStagesOk]
           have hgt : smem_bytes.val < summary.val := by scalar_tac
-          exact ⟨⟨hst1, hst6, hpos, hmod, by omega, fun hn => by have := h0 hn; omega, hce', hsle⟩, hk1, hst8⟩
+          exact ⟨⟨hst1, hst6, hpos, hmod, by omega, fun hn => by have := h0 hn; omega, hce', hsle⟩, hk1, hst8, hst_kcap⟩
         · simp only [hmore, ↓reduceIte, WP.spec_ok, GemmStagesOk]
           have hge : summary.val ≤ smem_bytes.val := by scalar_tac
-          exact ⟨⟨hst1, hst6, hpos, hmod, by omega, fun _ => heq, fun hk hf => (hce' hk hf).trans hge, hle⟩, hk1, hst8⟩
+          exact ⟨⟨hst1, hst6, hpos, hmod, by omega, fun _ => heq, fun hk hf => (hce' hk hf).trans hge, hle⟩, hk1, hst8, hst_kcap⟩
 
 /-- The kernel's family is the device's own, but where `mma.sync` runs without TMA. -/
 @[step]
@@ -6347,7 +6467,7 @@ private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
   obtain ⟨stages, stage_bytes, base_smem⟩ := ring
   simp only [try_branch_ok, bind_ok]
   dsimp only at hs
-  obtain ⟨⟨hst1, hst6, hsb, hsbmod, hfit, hexact, hsummary, hsmax⟩, htk, hst8⟩ := hs
+  obtain ⟨⟨hst1, hst6, hsb, hsbmod, hfit, hexact, hsummary, hsmax⟩, htk, hst8, _⟩ := hs
   step as ⟨ep_slack, hslack⟩
   apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
   · cases loaded.a_tma

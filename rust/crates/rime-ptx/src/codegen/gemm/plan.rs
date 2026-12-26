@@ -2315,8 +2315,8 @@ fn gemm_tile_k(
     if req.requested_tile_k > 0 || raw_bytes == 0 {
         return Ok(tile_k);
     }
-    let two_stages = GemmPlanRequest { requested_stages: 2, ..req };
-    match gemm_stages(two_stages, exec_family, facts, tile, 1, loaded, raw_bytes) {
+    let probe = GemmPlanRequest { requested_stages: 0, ..req };
+    match gemm_stages(probe, exec_family, facts, tile, 1, false, loaded, raw_bytes) {
         Ok(_) => Ok(tile_k),
         Err(_) => Ok(tile_k / 2),
     }
@@ -2524,32 +2524,33 @@ const fn gemm_uses_mbarrier(exec_family: NvidiaIsaFamily, loaded: GemmRows) -> b
 }
 
 /// Maximum stages a ring that resets at stage 0 per tile can ever occupy when a packed read
-/// prologue pins `K = Fixed(req.k)` in `FormalKernelAbi`: `ceil(req.k / tile_k)` (`>= 1`), or `0`
-/// when unbounded (`K` varies across launches or the ring persists across tiles).
+/// prologue pins `K = Fixed(req.k)` in `FormalKernelAbi`: `max(1, ceil(req.k / tile_k))` when
+/// `tile_k > 0`, the ring resets per tile (`!uses_mbarrier || !persistent`), and either operand is
+/// `RawOperand::Packed`, else `0` (unbounded). Applies to both auto and explicit stage requests so
+/// planning rejects unreachable stage counts instead of failing `live-buffers` at emission.
 fn pinned_ring_k_cap(
     req: GemmPlanRequest,
+    persistent: bool,
     uses_mbarrier: bool,
     loaded: GemmRows,
     tile_k: u32,
 ) -> u32 {
-    if tile_k == 0 || req.requested_stages != 0 {
+    if tile_k == 0 {
         return 0;
     }
-    let resets_per_tile = !uses_mbarrier || !req.persistent;
+    let resets_per_tile = !uses_mbarrier || !persistent;
     let k_pinned = is_packed_raw(loaded.a_raw) || is_packed_raw(loaded.b_raw);
     if !resets_per_tile || !k_pinned {
         return 0;
     }
     let q = req.k / tile_k;
     let r = req.k % tile_k;
-    let kt = if r > 0 { q.saturating_add(1) } else { q };
+    let kt = if r > 0 { q + 1 } else { q };
     if kt == 0 { 1 } else { kt }
 }
 
-/// The ring of a block: its stages, bytes from one to the next, and shared memory with its trailer
-/// (`gemm_stage_budget_bounded`), each stage `ring_stage_bytes`. `cp.async` rings (`!uses_mbarrier`)
-/// are bounded by `CP_ASYNC_PENDING + 1` so `cp.async.wait_group (stages - 1)` stays legal; mbarrier
-/// TMA rings use up to `GEMM_MAX_STAGES`.
+/// The ring of a block: its stages (up to `max_stages`), bytes from one to the next, and shared
+/// memory with its trailer (`gemm_stage_budget_bounded`), each stage `ring_stage_bytes`.
 #[allow(clippy::too_many_arguments, clippy::implicit_saturating_sub)]
 fn gemm_ring(
     req: GemmPlanRequest,
@@ -2560,23 +2561,13 @@ fn gemm_ring(
     tile_k: u32,
     cta_group: u32,
     warpgroups: u32,
+    persistent: bool,
     loaded: GemmRows,
     extra: u32,
     requested_stages: u32,
+    max_stages: u32,
 ) -> Result<(u32, u32, u32), GemmPlanError> {
     let raw_stage = ring_stage_bytes(req, exec_family, tile_m, tile_n, tile_k, cta_group, loaded, extra)?;
-    let uses_mbarrier = gemm_uses_mbarrier(exec_family, loaded);
-    let base_max_stages = if uses_mbarrier {
-        GEMM_MAX_STAGES
-    } else {
-        crate::codegen::prefetch::CP_ASYNC_PENDING + 1
-    };
-    let k_cap = pinned_ring_k_cap(req, uses_mbarrier, loaded, tile_k);
-    let max_stages = if k_cap >= 2 && k_cap < base_max_stages {
-        k_cap
-    } else {
-        base_max_stages
-    };
     // On Hopper dense/grouped kernels without an explicit stage request, derive the epilogue SMEM
     // reserve from `hopper_epilogue_tma_box` itself (zero when the shape/dtype cannot use the SMEM
     // epilogue, e.g. unaligned N=513 or grouped F8E4M3) whenever >= 4 mainloop stages still fit.
@@ -2605,7 +2596,7 @@ fn gemm_ring(
                     tile_n,
                     avail,
                     loaded.a_tma || loaded.b_tma,
-                    req.persistent,
+                    persistent,
                 );
                 if atom > 0 && facts.max_smem_bytes > ep_bytes + 1024 {
                     facts.max_smem_bytes - ep_bytes
@@ -2651,13 +2642,14 @@ fn ring_stage_bytes(
 }
 
 /// Stages, bytes from one to the next, and shared memory of a block, with `raw_bytes` in each stage beside the operands.
-#[allow(clippy::question_mark)]
+#[allow(clippy::question_mark, clippy::too_many_arguments)]
 fn gemm_stages(
     req: GemmPlanRequest,
     exec_family: NvidiaIsaFamily,
     facts: NvidiaTargetFacts,
     tile: (u32, u32, u32, u32),
     warpgroups: u32,
+    persistent: bool,
     loaded: GemmRows,
     raw_bytes: u32,
 ) -> Result<(u32, u32, u32), GemmPlanError> {
@@ -2672,7 +2664,17 @@ fn gemm_stages(
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     let uses_mbarrier = gemm_uses_mbarrier(exec_family, loaded);
-    let k_cap = pinned_ring_k_cap(req, uses_mbarrier, loaded, tile_k);
+    let base_max_stages = if uses_mbarrier {
+        GEMM_MAX_STAGES
+    } else {
+        crate::codegen::prefetch::CP_ASYNC_PENDING + 1
+    };
+    let k_cap = pinned_ring_k_cap(req, persistent, uses_mbarrier, loaded, tile_k);
+    let max_stages = if k_cap > 0 && k_cap < base_max_stages {
+        k_cap
+    } else {
+        base_max_stages
+    };
     // A `tgmm` whose threads all multiply each step also wait for each step's loads, its issuer among them, so a second
     // stage would sit idle; Blackwell's and Hopper's roles run its ring ahead. Likewise, a packed read prologue whose
     // ABI fixes K to a single K-tile on a per-tile-resetting ring only ever occupies 1 stage.
@@ -2694,9 +2696,11 @@ fn gemm_stages(
         tile_k,
         cta_group,
         warpgroups,
+        persistent,
         loaded,
         extra_bytes,
         requested_stages,
+        max_stages,
     )?;
     let summary_bytes = linear_ce_summary_scratch_bytes(req.kind, exec_family, tile_m)?;
     if summary_bytes > facts.max_smem_bytes {
@@ -2869,7 +2873,7 @@ fn plan_gemm_rows(
     let (tmem_turns, tmem_columns) =
         gemm_tmem(req, exec_family, facts, tile_n, tile_k, persistent)?;
     let (stages, stage_stride_bytes, base_smem) =
-        gemm_stages(req, exec_family, facts, tile, warpgroups, loaded, raw_bytes)?;
+        gemm_stages(req, exec_family, facts, tile, warpgroups, persistent, loaded, raw_bytes)?;
     let ep_slack = hopper_epilogue_slack_smem(facts.max_smem_bytes, base_smem);
     let (_, _, ep_smem) = hopper_epilogue_tma_box(
         req,

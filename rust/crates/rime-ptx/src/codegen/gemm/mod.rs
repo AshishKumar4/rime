@@ -12899,6 +12899,20 @@ mod tests {
             let emitted = emit_stage4_gemm_ptx_hooked(spec, sm80, hooks)
                 .expect("sm80 packed-depth GEMM must pass audit_protocol without LiveBuffers idle stages");
             assert!(emitted.smem_bytes <= sm80.max_smem_bytes);
+            // Explicit stage requests above the ABI-pinned K depth must be rejected cleanly at
+            // planning rather than emitting dead SMEM stages that trip LiveBuffers at audit.
+            let over_spec = Stage4GemmSpec {
+                req: GemmPlanRequest { requested_stages: want_stages + 1, ..spec.req },
+                ..spec
+            };
+            assert!(
+                matches!(
+                    plan_stage4_gemm_hooked(over_spec, sm80, hooks),
+                    Err(EmitError::Plan(GemmPlanError::SmemBudgetExceeded))
+                ),
+                "expected SmemBudgetExceeded for requested_stages={} > k_cap={want_stages}",
+                want_stages + 1
+            );
         }
     }
 }
