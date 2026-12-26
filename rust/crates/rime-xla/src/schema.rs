@@ -822,6 +822,7 @@ const RECURRENCE_CHUNK_BWD_DQ_DH_ATTRS: &[AttrSpec] = &[
     opt_u32("slots_given", 0),
     opt_u32("slots_held", 0),
     opt_u32("slots_entries", 0),
+    opt_u32("slots_turns", 0),
     opt_str("readout", "after", READOUT_NAMES),
     opt_u32("ranks", 1),
     opt_bool("inplace", false),
@@ -867,6 +868,7 @@ const RECURRENCE_CHUNK_H_ATTRS: &[AttrSpec] = &[
     opt_u32("slots_given", 0),
     opt_u32("slots_held", 0),
     opt_u32("slots_entries", 0),
+    opt_u32("slots_turns", 0),
     opt_bool("independent", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
@@ -1621,6 +1623,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("dh_final", "has_state_out"),
             opt_slot("chunks", "has_chunks"),
             opt_slot("forks", "slots_given > 0"),
+            opt_slot("turns", "slots_turns > 0"),
         ],
         results: &[
             req_slot("dh_chunks"),
@@ -1682,6 +1685,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("h0", "has_state_in"),
             opt_slot("chunks", "has_chunks"),
             opt_slot("forks", "slots_given > 0"),
+            opt_slot("turns", "slots_turns > 0"),
             opt_slot("entries", "slots_entries > 0"),
         ],
         results: &[

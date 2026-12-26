@@ -9,6 +9,38 @@ use crate::codegen::recurrence::DecayKind;
 use crate::codegen::recurrence::chunk_bwd::{ChunkRecurrenceBwdSpec, ChunkSlots};
 use crate::codegen::tma::BufferDType;
 
+/// The scalar reference for the forward and adjoint slot tests. Each
+/// head, chunk and pair has its own angle. Leave a suffix unrotated.
+#[cfg(test)]
+pub(super) struct SlotFrames {
+    pub pairs: usize,
+    pub data: Vec<f32>,
+}
+
+#[cfg(test)]
+impl SlotFrames {
+    pub fn new(count: usize, keys: usize) -> Self {
+        let pairs = keys / 4;
+        let data = (0..count * pairs).flat_map(|i| {
+            let angle = 0.7 * (i + 1) as f32;
+            [angle.cos(), angle.sin()]
+        }).collect();
+        Self { pairs, data }
+    }
+
+    pub fn apply(&self, head: usize, row: &mut [f64], width: usize, transpose: bool) {
+        let frame = &self.data[head * self.pairs * 2..][..self.pairs * 2];
+        for (pair, angle) in row.chunks_exact_mut(2 * width).zip(frame.chunks_exact(2)) {
+            let c = f64::from(angle[0]);
+            let s = f64::from(if transpose { -angle[1] } else { angle[1] });
+            let (x, y) = pair.split_at_mut(width);
+            for (x, y) in x.iter_mut().zip(y) {
+                (*x, *y) = (c * *x - s * *y, s * *x + c * *y);
+            }
+        }
+    }
+}
+
 /// The tokens of a chunk: the trained geometry's, a sequence's last chunk a tail of the rest.
 pub const CHUNK: u32 = 64;
 
@@ -86,19 +118,52 @@ pub(super) fn push_chunk_table(
     if spec.slots.forked() {
         params.push(pointer("p_forks"));
         args.push(table(fork_words(spec.slots)));
+        if spec.slots.turns > 0 {
+            params.push(pointer("p_turns"));
+            args.push(slot_states(spec.req.num_heads, spec.slots.turns, 2, spec.requested_chunks));
+        }
     }
 }
 
 /// A kernel name's mark of a packed row's table of `requested_chunks` chunks and a forked call's table of memories
 /// (`ChunkSlots`), none without them.
 pub(super) fn table_tag(spec: ChunkRecurrenceBwdSpec) -> String {
-    let ChunkSlots { given, held, entries, independent } = spec.slots;
-    let mode = if independent { "_ind" } else { "" };
+    let ChunkSlots { given, held, entries, independent, .. } = spec.slots;
+    let mut mode = String::from(if independent { "_ind" } else { "" });
+    if spec.slots.turns > 0 {
+        mode.push_str(&format!("_rot{}", spec.slots.turns));
+    }
     match (spec.requested_chunks, spec.slots.forked(), entries) {
         (0, _, _) => String::new(),
         (chunks, false, _) => format!("_t{chunks}"),
         (chunks, true, 0) => format!("_t{chunks}_f{given}x{held}{mode}"),
         (chunks, true, entries) => format!("_t{chunks}_f{given}x{held}e{entries}{mode}"),
+    }
+}
+
+/// In the entered slot, each even key row x and its odd neighbour y
+/// become (c x - s y, c y + s x). The adjoint uses the opposite signs.
+/// Only a slot load gets this change of basis. The document's entry
+/// write and its adjoint are already in the current document's frame.
+pub(super) fn emit_slot_turn(
+    body: &mut Vec<String>, pairs: u32, values: &[&str], transpose: bool,
+    neighbour: impl FnOnce(&mut Vec<String>, &[&str]),
+) {
+    let peers = &["%f_peer0", "%f_peer1", "%f_peer2", "%f_peer3"][..values.len()];
+    body.push("shr.u32 %r_pair, %r_lr, 1;".into());
+    body.push(format!("setp.lt.u32 %p_turn, %r_pair, {pairs};"));
+    body.push("and.pred %p_turn, %p_turn, %p_in;".into());
+    body.push("mul.wide.u32 %rd_tmp, %r_pair, 8;".into());
+    body.push("add.u64 %rd_tmp, %rd_frame, %rd_tmp;".into());
+    body.push("@%p_turn ld.global.v2.f32 {%f_cos, %f_sin}, [%rd_tmp];".into());
+    body.push("and.b32 %r_pair, %r_lr, 1;".into());
+    body.push(format!("setp.eq.u32 %p_flip, %r_pair, {};", u32::from(transpose)));
+    body.push("and.pred %p_flip, %p_flip, %p_turn;".into());
+    body.push("@%p_flip neg.f32 %f_sin, %f_sin;".into());
+    neighbour(body, peers);
+    for (value, peer) in values.iter().zip(peers) {
+        body.push(format!("@%p_turn mul.f32 {value}, %f_cos, {value};"));
+        body.push(format!("@%p_turn fma.rn.f32 {value}, %f_sin, {peer}, {value};"));
     }
 }
 
@@ -122,12 +187,15 @@ pub(super) fn slot_states(heads: u32, key_dim: u32, value_dim: u32, slots: u32) 
 /// at a chunk entering a slot alone.
 pub(super) fn emit_fork_entry(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, chunk: &str) {
     let entry = u64::from(fork_words(spec.slots)) * 4;
-    let ChunkSlots { given, held, entries, independent } = spec.slots;
+    let ChunkSlots { given, held, entries, independent, .. } = spec.slots;
     body.push("cvt.u64.u32 %rd_ft, %r_b;".into());
     body.push(format!("mul.lo.u64 %rd_ft, %rd_ft, {};", u64::from(spec.requested_chunks) * entry));
     body.push(format!("mul.wide.u32 %rd_tmp, {chunk}, {entry};"));
     body.push("add.u64 %rd_ft, %rd_ft, %rd_tmp;".into());
     body.push("add.u64 %rd_ft, %rd_ft, %rd_forks;".into());
+    if spec.slots.turns > 0 {
+        emit_block_address(body, "%rd_frame", ("%r_NC", chunk), (spec.req.num_heads, spec.slots.turns, 2), "%rd_turns");
+    }
     body.push("ld.global.s32 %r_fload, [%rd_ft];".into());
     body.push("ld.global.s32 %r_fstore, [%rd_ft+4];".into());
     body.push("max.s32 %r_fload, %r_fload, -1;".into());
@@ -281,17 +349,18 @@ pub(super) fn push_reads(spec: ChunkRecurrenceBwdSpec, params: &mut Vec<PtxParam
 /// memories' pointer and a slot's element, whether a chunk leaves a held slot, and the document whose entry write a
 /// chunk adds, the entries' pointer and its block, and whether a chunk and an element take one
 /// (`emit_entry_block`).
-pub(super) const SPAN_U32: [&str; 11] = [
+pub(super) const SPAN_U32: [&str; 12] = [
     "%r_cfirst", "%r_croom", "%r_dfirst", "%r_dfirst1", "%r_dend", "%r_fload", "%r_fstore", "%r_fheld", "%r_fslot",
-    "%r_frows", "%r_fentry",
+    "%r_frows", "%r_fentry", "%r_pair",
 ];
-pub(super) const SPAN_U64: [&str; 11] = [
+pub(super) const SPAN_U64: [&str; 13] = [
     "%rd_chunks", "%rd_ct", "%rd_cstarts", "%rd_sd0", "%rd_sd1", "%rd_forks", "%rd_ft", "%rd_slot", "%rd_held",
-    "%rd_entries", "%rd_entry",
+    "%rd_entries", "%rd_entry", "%rd_turns", "%rd_frame",
 ];
-pub(super) const SPAN_PRED: [&str; 7] =
-    ["%p_reset", "%p_doc", "%p_enter", "%p_given", "%p_left", "%p_entry", "%p_entered"];
-pub(super) const SPAN_F32: [&str; 1] = ["%f_slot"];
+pub(super) const SPAN_PRED: [&str; 9] =
+    ["%p_reset", "%p_doc", "%p_enter", "%p_given", "%p_left", "%p_entry", "%p_entered", "%p_turn", "%p_flip"];
+pub(super) const SPAN_F32: [&str; 7] =
+    ["%f_slot", "%f_cos", "%f_sin", "%f_peer0", "%f_peer1", "%f_peer2", "%f_peer3"];
 
 /// `%r_NC`, a launch's chunks a row (`chunk_dim`'s): `ceil(T / C)` of `%r_T`'s tokens in chunks of `c`, or its
 /// table's, whose pointer it loads into `%rd_chunks` (and a forked call's forks table's into `%rd_forks`).
@@ -310,6 +379,9 @@ pub(super) fn emit_chunk_count(body: &mut Vec<String>, spec: ChunkRecurrenceBwdS
             if spec.slots.forked() {
                 body.push("ld.param.u64 %rd_forks, [p_forks];".into());
                 body.push("cvta.to.global.u64 %rd_forks, %rd_forks;".into());
+                if spec.slots.turns > 0 {
+                    super::chunk_bwd::emit_load_global_ptr(body, "%rd_turns", "p_turns");
+                }
             }
         }
     }
