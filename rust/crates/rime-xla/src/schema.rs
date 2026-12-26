@@ -809,6 +809,7 @@ const RECURRENCE_BWD_ATTRS: &[AttrSpec] = &[
 /// and its held ones' after its results) and its documents' entry writes' gradients (`slots_entries`, after the
 /// held ones').
 const RECURRENCE_CHUNK_BWD_DQ_DH_ATTRS: &[AttrSpec] = &[
+    opt_f64("q_scale", 1.0),
     req_str("decay", DECAY_NAMES),
     req_bool("delta_rule"),
     opt_bool("has_state_out", false),

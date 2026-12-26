@@ -20,11 +20,10 @@ use rime_ptx::codegen::reduction::ReductionIoDType;
 use crate::plan::{PlanOutcome, PlanResult};
 use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
-    AttrMap, PlanCursor, attention_mask_from_wire, attention_mask_to_wire,
-    check_compile_target, check_plan_target, device_facts, emission_failure, emit_reason,
-    finalize_stage4_compile, finalize_stage4_plan_abi, io_dtype_from_u8, io_dtype_to_u8,
-    parse_attention_mask_attr, parse_attention_scale_softcap_attrs,
-    positive_u32_dim, required_output_aliases, validate_attention_scale_softcap_bits, wire_dtype_to_io_dtype,
+    AttrMap, PlanCursor, check_compile_target, check_plan_target, device_facts, emission_failure,
+    emit_reason, finalize_stage4_compile, finalize_stage4_plan_abi, parse_attention_mask_attr,
+    parse_attention_scale_softcap_attrs, positive_u32_dim, required_output_aliases,
+    validate_attention_scale_softcap_bits, wire_dtype_to_io_dtype, wire_enum, write_wire,
 };
 use crate::wire::{
     CompileKernelRequest, RegionPlanRequest,
@@ -61,26 +60,13 @@ impl Stage4AttentionKind {
             Self::DecodeDirect => AttentionScheduleKind::DecodeDirect,
         }
     }
-
-    const fn to_u8(self) -> u8 {
-        match self {
-            Self::DecodeSplitKv => 0,
-            Self::DecodeMerge => 1,
-            Self::DecodeDirect => 4,
-        }
-    }
-
-    fn from_u8(tag: u8) -> Result<Self, XlaError> {
-        match tag {
-            0 => Ok(Self::DecodeSplitKv),
-            1 => Ok(Self::DecodeMerge),
-            4 => Ok(Self::DecodeDirect),
-            other => Err(XlaError::Wire(format!(
-                "unknown Stage4AttentionKind tag {other}"
-            ))),
-        }
-    }
 }
+
+wire_enum!(Stage4AttentionKind, "Stage4AttentionKind" => {
+    0 => Stage4AttentionKind::DecodeSplitKv,
+    1 => Stage4AttentionKind::DecodeMerge,
+    4 => Stage4AttentionKind::DecodeDirect,
+});
 
 /// Canonical lossless plan record persisted in `RXA4` backend configs (every field is encoded and
 /// round-trips byte-for-byte with zero silently dropped fields).
@@ -300,40 +286,32 @@ impl Stage4AttentionPlan {
 
     pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
         self.validate_kind_fields()?;
-        let (mask_tag, window_size) = attention_mask_to_wire(self.mask);
         let mut out = Vec::with_capacity(96);
         out.extend_from_slice(MAGIC_STAGE4_ATTENTION_PLAN);
-        out.extend_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.target_sm.as_u16().to_le_bytes());
-        out.push(self.kind.to_u8());
-        out.push(io_dtype_to_u8(self.io_dtype));
-        out.extend_from_slice(&self.batch.to_le_bytes());
-        out.extend_from_slice(&self.seq_q.to_le_bytes());
-        out.extend_from_slice(&self.seq_kv.to_le_bytes());
-        out.extend_from_slice(&self.num_q_heads.to_le_bytes());
-        out.extend_from_slice(&self.num_kv_heads.to_le_bytes());
-        out.extend_from_slice(&self.head_dim.to_le_bytes());
-        out.extend_from_slice(&self.value_dim.to_le_bytes());
-        out.extend_from_slice(&self.page_size.to_le_bytes());
-        out.push(mask_tag);
-        out.extend_from_slice(&window_size.to_le_bytes());
-        out.push(u8::from(self.softcap));
-        out.push(u8::from(self.has_sinks));
-        out.push(u8::from(self.has_doc_ids));
-        out.push(u8::from(self.accurate));
-        out.push(u8::from(self.uses_pdl));
-        out.extend_from_slice(&self.requested_block_kv.to_le_bytes());
-        out.extend_from_slice(&self.requested_splits.to_le_bytes());
-        out.extend_from_slice(&self.scale_log2e_bits.to_le_bytes());
-        match self.softcap_val_bits {
-            Some(bits) => {
-                out.push(1);
-                out.extend_from_slice(&bits.to_le_bytes());
-            }
-            None => out.push(0),
-        }
-        out.extend_from_slice(&self.max_smem_bytes.to_le_bytes());
-        out.extend_from_slice(&self.sm_count.to_le_bytes());
+        write_wire(&mut out, &RIME_XLA_ABI_VERSION)?;
+        write_wire(&mut out, &self.target_sm)?;
+        write_wire(&mut out, &self.kind)?;
+        write_wire(&mut out, &self.io_dtype)?;
+        write_wire(&mut out, &self.batch)?;
+        write_wire(&mut out, &self.seq_q)?;
+        write_wire(&mut out, &self.seq_kv)?;
+        write_wire(&mut out, &self.num_q_heads)?;
+        write_wire(&mut out, &self.num_kv_heads)?;
+        write_wire(&mut out, &self.head_dim)?;
+        write_wire(&mut out, &self.value_dim)?;
+        write_wire(&mut out, &self.page_size)?;
+        write_wire(&mut out, &self.mask)?;
+        write_wire(&mut out, &self.softcap)?;
+        write_wire(&mut out, &self.has_sinks)?;
+        write_wire(&mut out, &self.has_doc_ids)?;
+        write_wire(&mut out, &self.accurate)?;
+        write_wire(&mut out, &self.uses_pdl)?;
+        write_wire(&mut out, &self.requested_block_kv)?;
+        write_wire(&mut out, &self.requested_splits)?;
+        write_wire(&mut out, &self.scale_log2e_bits)?;
+        write_wire(&mut out, &self.softcap_val_bits)?;
+        write_wire(&mut out, &self.max_smem_bytes)?;
+        write_wire(&mut out, &self.sm_count)?;
         // A trailer of flags where any is set: bit 0 head-major pages (the one a v4 plan had), bits 1-2 the merge's sinks,
         // bits 3-4 its carried state, bit 5 its gate (whose activation and scale follow), and bit 6 decode 1-run spans.
         let sinks: u8 = match self.merge_sinks {
@@ -361,18 +339,16 @@ impl Stage4AttentionPlan {
                 GateAct::Softplus => 3,
                 GateAct::Softplus2 => 4,
             } | (u8::from(gate.per_head) << 4));
-            out.extend_from_slice(&gate.scale.to_le_bytes());
+            write_wire(&mut out, &gate.scale)?;
         }
         Ok(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
         let mut cur = PlanCursor::new(bytes, MAGIC_STAGE4_ATTENTION_PLAN, "Stage4AttentionPlan")?;
-        let sm_code = cur.read_u16()?;
-        let target_sm = TargetSm::from_u16(sm_code)
-            .ok_or_else(|| XlaError::Wire(format!("unknown TargetSm code {sm_code}")))?;
-        let kind = Stage4AttentionKind::from_u8(cur.read_u8()?)?;
-        let io_dtype = io_dtype_from_u8(cur.read_u8()?)?;
+        let target_sm: TargetSm = cur.read_wire()?;
+        let kind: Stage4AttentionKind = cur.read_wire()?;
+        let io_dtype: ReductionIoDType = cur.read_wire()?;
         let batch = cur.read_u32()?;
         let seq_q = cur.read_u32()?;
         let seq_kv = cur.read_u32()?;
@@ -381,9 +357,7 @@ impl Stage4AttentionPlan {
         let head_dim = cur.read_u32()?;
         let value_dim = cur.read_u32()?;
         let page_size = cur.read_u32()?;
-        let mask_tag = cur.read_u8()?;
-        let window_size = cur.read_u32()?;
-        let mask = attention_mask_from_wire(mask_tag, window_size)?;
+        let mask: AttentionMask = cur.read_wire()?;
         let softcap = cur.read_bool()?;
         let has_sinks = cur.read_bool()?;
         let has_doc_ids = cur.read_bool()?;
@@ -392,11 +366,7 @@ impl Stage4AttentionPlan {
         let requested_block_kv = cur.read_u32()?;
         let requested_splits = cur.read_u32()?;
         let scale_log2e_bits = cur.read_u32()?;
-        let softcap_val_bits = if cur.read_bool()? {
-            Some(cur.read_u32()?)
-        } else {
-            None
-        };
+        let softcap_val_bits: Option<u32> = cur.read_wire()?;
         let max_smem_bytes = cur.read_u32()?;
         let sm_count = cur.read_u32()?;
         // The trailer of flags, present where any is set (`encode`).

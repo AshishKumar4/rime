@@ -27,11 +27,11 @@ use rime_ptx::codegen::reduction::ReductionIoDType;
 use crate::plan::{PlanOutcome, PlanResult};
 use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
-    AttrMap, PlanCursor, Stage4LaunchInput, Stage4LaunchPlan, check_compile_target, check_plan_target,
-    decode_hook_program, device_facts, emission_failure, emit_reason, encode_hook_program, finalize_stage4_compile,
-    finalize_stage4_compile_launches, finalize_stage4_plan_abi, finalize_stage4_plan_launches, io_dtype_from_u8,
-    io_dtype_to_u8, mma_dtype_from_u8, mma_dtype_to_u8, positive_u32_dim, wire_dtype_to_io_dtype,
-    wire_dtype_to_mma_dtype,
+    AttrMap, PlanCursor, Stage4LaunchInput, Stage4LaunchPlan, WireCodec, check_compile_target,
+    check_plan_target, device_facts, emission_failure, emit_reason, finalize_stage4_compile,
+    finalize_stage4_compile_launches, finalize_stage4_plan_abi, finalize_stage4_plan_launches,
+    pack_flags_u8, positive_u32_dim, wire_dtype_to_io_dtype, wire_dtype_to_mma_dtype, wire_enum,
+    write_wire,
 };
 use crate::wire::{
     CompileKernelRequest, Dtype, OutputAlias, RegionPlanRequest, ScratchBufferSpec, ScratchZeroRegion,
@@ -52,126 +52,48 @@ pub fn is_stage4_gemm_composite(composite_name: &str) -> bool {
         .is_some_and(|s| s.family == crate::schema::CompositeFamily::Gemm)
 }
 
-fn kind_to_u8(kind: GemmKernelKind) -> u8 {
-    match kind {
-        GemmKernelKind::Dense => 0,
-        GemmKernelKind::GroupedGmm => 1,
-        GemmKernelKind::GroupedTgmm => 2,
-        GemmKernelKind::SplitKGemv => 3,
-        GemmKernelKind::SplitKGemvMerge => 4,
-        GemmKernelKind::LinearCe => 5,
-        GemmKernelKind::LinearCeMerge => 6,
-    }
-}
-
-fn kind_from_u8(v: u8) -> Result<GemmKernelKind, XlaError> {
-    match v {
-        0 => Ok(GemmKernelKind::Dense),
-        1 => Ok(GemmKernelKind::GroupedGmm),
-        2 => Ok(GemmKernelKind::GroupedTgmm),
-        3 => Ok(GemmKernelKind::SplitKGemv),
-        4 => Ok(GemmKernelKind::SplitKGemvMerge),
-        5 => Ok(GemmKernelKind::LinearCe),
-        6 => Ok(GemmKernelKind::LinearCeMerge),
-        other => Err(XlaError::Wire(format!("unknown GemmKernelKind tag {other}"))),
-    }
-}
-
-pub(crate) fn output_dtype_to_u8(dt: GemmOutputDType) -> u8 {
-    match dt {
-        GemmOutputDType::F32 => 0,
-        GemmOutputDType::Bf16 => 1,
-        GemmOutputDType::F16 => 2,
-        GemmOutputDType::F8E4M3 => 3,
-        GemmOutputDType::MxFp8 => 4,
-        GemmOutputDType::NvFp4 => 5,
-    }
-}
-
-pub(crate) fn output_dtype_from_u8(v: u8) -> Result<GemmOutputDType, XlaError> {
-    match v {
-        0 => Ok(GemmOutputDType::F32),
-        1 => Ok(GemmOutputDType::Bf16),
-        2 => Ok(GemmOutputDType::F16),
-        3 => Ok(GemmOutputDType::F8E4M3),
-        4 => Ok(GemmOutputDType::MxFp8),
-        5 => Ok(GemmOutputDType::NvFp4),
-        other => Err(XlaError::Wire(format!(
-            "unknown GemmOutputDType tag {other}"
-        ))),
-    }
-}
-
-pub(crate) fn epilogue_to_u8(ep: GemmEpilogue) -> u8 {
-    match ep {
-        GemmEpilogue::Plain => 0,
-        GemmEpilogue::Bias => 1,
-        GemmEpilogue::ResidualAdd => 2,
-        GemmEpilogue::BiasResidualAdd => 3,
-        GemmEpilogue::Silu => 4,
-        GemmEpilogue::Gelu => 5,
-        GemmEpilogue::ReluSq => 6,
-        GemmEpilogue::SwigluPacked => 7,
-        GemmEpilogue::GegluPacked => 8,
-    }
-}
-
-pub(crate) fn epilogue_from_u8(v: u8) -> Result<GemmEpilogue, XlaError> {
-    match v {
-        0 => Ok(GemmEpilogue::Plain),
-        1 => Ok(GemmEpilogue::Bias),
-        2 => Ok(GemmEpilogue::ResidualAdd),
-        3 => Ok(GemmEpilogue::BiasResidualAdd),
-        4 => Ok(GemmEpilogue::Silu),
-        5 => Ok(GemmEpilogue::Gelu),
-        6 => Ok(GemmEpilogue::ReluSq),
-        7 => Ok(GemmEpilogue::SwigluPacked),
-        8 => Ok(GemmEpilogue::GegluPacked),
-        other => Err(XlaError::Wire(format!("unknown GemmEpilogue tag {other}"))),
-    }
-}
-
-fn scale_mode_to_u8(mode: GemmScaleMode) -> u8 {
-    match mode {
-        GemmScaleMode::None => 0,
-        GemmScaleMode::StepScales1x128 => 1,
-        GemmScaleMode::BlockScaledMxFp8 => 2,
-        GemmScaleMode::BlockScaledNvFp4 => 3,
-        GemmScaleMode::WeightOnlyMxFp8 => 4,
-        GemmScaleMode::WeightOnlyNvFp4 => 5,
-    }
-}
-
-fn scale_mode_from_u8(v: u8) -> Result<GemmScaleMode, XlaError> {
-    match v {
-        0 => Ok(GemmScaleMode::None),
-        1 => Ok(GemmScaleMode::StepScales1x128),
-        2 => Ok(GemmScaleMode::BlockScaledMxFp8),
-        3 => Ok(GemmScaleMode::BlockScaledNvFp4),
-        4 => Ok(GemmScaleMode::WeightOnlyMxFp8),
-        5 => Ok(GemmScaleMode::WeightOnlyNvFp4),
-        other => Err(XlaError::Wire(format!("unknown GemmScaleMode tag {other}"))),
-    }
-}
-
-fn gather_mode_to_u8(mode: GemmGatherMode) -> u8 {
-    match mode {
-        GemmGatherMode::None => 0,
-        GemmGatherMode::GatheredRows => 1,
-        GemmGatherMode::GatheredSteps => 2,
-        GemmGatherMode::GatheredBoth => 3,
-    }
-}
-
-fn gather_mode_from_u8(v: u8) -> Result<GemmGatherMode, XlaError> {
-    match v {
-        0 => Ok(GemmGatherMode::None),
-        1 => Ok(GemmGatherMode::GatheredRows),
-        2 => Ok(GemmGatherMode::GatheredSteps),
-        3 => Ok(GemmGatherMode::GatheredBoth),
-        other => Err(XlaError::Wire(format!("unknown GemmGatherMode tag {other}"))),
-    }
-}
+wire_enum!(GemmKernelKind, "GemmKernelKind" => {
+    0 => GemmKernelKind::Dense,
+    1 => GemmKernelKind::GroupedGmm,
+    2 => GemmKernelKind::GroupedTgmm,
+    3 => GemmKernelKind::SplitKGemv,
+    4 => GemmKernelKind::SplitKGemvMerge,
+    5 => GemmKernelKind::LinearCe,
+    6 => GemmKernelKind::LinearCeMerge,
+});
+wire_enum!(GemmOutputDType, "GemmOutputDType" => {
+    0 => GemmOutputDType::F32,
+    1 => GemmOutputDType::Bf16,
+    2 => GemmOutputDType::F16,
+    3 => GemmOutputDType::F8E4M3,
+    4 => GemmOutputDType::MxFp8,
+    5 => GemmOutputDType::NvFp4,
+});
+wire_enum!(GemmEpilogue, "GemmEpilogue" => {
+    0 => GemmEpilogue::Plain,
+    1 => GemmEpilogue::Bias,
+    2 => GemmEpilogue::ResidualAdd,
+    3 => GemmEpilogue::BiasResidualAdd,
+    4 => GemmEpilogue::Silu,
+    5 => GemmEpilogue::Gelu,
+    6 => GemmEpilogue::ReluSq,
+    7 => GemmEpilogue::SwigluPacked,
+    8 => GemmEpilogue::GegluPacked,
+});
+wire_enum!(GemmScaleMode, "GemmScaleMode" => {
+    0 => GemmScaleMode::None,
+    1 => GemmScaleMode::StepScales1x128,
+    2 => GemmScaleMode::BlockScaledMxFp8,
+    3 => GemmScaleMode::BlockScaledNvFp4,
+    4 => GemmScaleMode::WeightOnlyMxFp8,
+    5 => GemmScaleMode::WeightOnlyNvFp4,
+});
+wire_enum!(GemmGatherMode, "GemmGatherMode" => {
+    0 => GemmGatherMode::None,
+    1 => GemmGatherMode::GatheredRows,
+    2 => GemmGatherMode::GatheredSteps,
+    3 => GemmGatherMode::GatheredBoth,
+});
 
 fn infer_output_dtype(
     results: &[crate::wire::TensorDesc],
@@ -347,42 +269,45 @@ fn packing_of(text: &str) -> Option<Packing> {
 }
 
 /// A read operand's `Stored` on the wire: its tag, then its element type's, or its packing's counts.
-fn encode_stored(out: &mut Vec<u8>, stored: Stored) {
-    match stored {
-        Stored::Elements(dtype) => {
-            out.push(0);
-            out.push(mma_dtype_to_u8(dtype));
-        }
-        Stored::Packed(packing) => {
-            out.push(1);
-            out.extend_from_slice(&packing.group.to_le_bytes());
-            out.extend_from_slice(&packing.words.to_le_bytes());
-            out.push(packing.planes().count() as u8);
-            for plane in packing.planes() {
-                out.push(plane.bits);
-                out.extend_from_slice(&plane.words.to_le_bytes());
-                out.extend_from_slice(&plane.offset.to_le_bytes());
+impl WireCodec for Stored {
+    fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError> {
+        match *self {
+            Stored::Elements(dtype) => {
+                out.push(0);
+                write_wire(out, &dtype)?;
+            }
+            Stored::Packed(packing) => {
+                out.push(1);
+                write_wire(out, &packing.group)?;
+                write_wire(out, &packing.words)?;
+                out.push(packing.planes().count() as u8);
+                for plane in packing.planes() {
+                    write_wire(out, &plane.bits)?;
+                    write_wire(out, &plane.words)?;
+                    write_wire(out, &plane.offset)?;
+                }
             }
         }
+        Ok(())
     }
-}
 
-fn decode_stored(cur: &mut PlanCursor<'_>) -> Result<Stored, XlaError> {
-    match cur.read_u8()? {
-        0 => Ok(Stored::Elements(mma_dtype_from_u8(cur.read_u8()?)?)),
-        1 => {
-            let (group, words) = (cur.read_u32()?, cur.read_u32()?);
-            let mut planes = [None, None];
-            let count = usize::from(cur.read_u8()?);
-            if count == 0 || count > planes.len() {
-                return Err(XlaError::Wire(format!("a packed GEMM operand of {count} streams")));
+    fn wire_decode(cur: &mut PlanCursor<'_>) -> Result<Self, XlaError> {
+        match cur.read_u8()? {
+            0 => Ok(Stored::Elements(cur.read_wire()?)),
+            1 => {
+                let (group, words) = (cur.read_u32()?, cur.read_u32()?);
+                let mut planes = [None, None];
+                let count = usize::from(cur.read_u8()?);
+                if count == 0 || count > planes.len() {
+                    return Err(XlaError::Wire(format!("a packed GEMM operand of {count} streams")));
+                }
+                for plane in planes.iter_mut().take(count) {
+                    *plane = Some(Plane { bits: cur.read_u8()?, words: cur.read_u16()?, offset: cur.read_u16()? });
+                }
+                Ok(Stored::Packed(Packing { group, words, planes }))
             }
-            for plane in planes.iter_mut().take(count) {
-                *plane = Some(Plane { bits: cur.read_u8()?, words: cur.read_u16()?, offset: cur.read_u16()? });
-            }
-            Ok(Stored::Packed(Packing { group, words, planes }))
+            tag => Err(XlaError::Wire(format!("unknown GEMM read operand tag {tag}"))),
         }
-        tag => Err(XlaError::Wire(format!("unknown GEMM read operand tag {tag}"))),
     }
 }
 
@@ -829,47 +754,41 @@ impl Stage4GemmPlan {
         self.validate_kind_fields().map_err(XlaError::Wire)?;
         let mut out = Vec::with_capacity(104);
         out.extend_from_slice(MAGIC_STAGE4_GEMM_PLAN);
-        out.extend_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.target_sm.as_u16().to_le_bytes());
-        out.push(kind_to_u8(self.req.kind));
-        out.push(mma_dtype_to_u8(self.req.dtype));
-        out.push(output_dtype_to_u8(self.req.output_dtype));
-        out.push(epilogue_to_u8(self.req.epilogue));
-        out.push(scale_mode_to_u8(self.req.scale_mode));
-        out.push(gather_mode_to_u8(self.req.gather_mode));
-        out.extend_from_slice(&self.req.m.to_le_bytes());
-        out.extend_from_slice(&self.req.n.to_le_bytes());
-        out.extend_from_slice(&self.req.k.to_le_bytes());
-        out.extend_from_slice(&self.req.groups.to_le_bytes());
-        out.push(u8::from(self.req.accumulate));
-        out.push(u8::from(self.req.tiled_scales));
-        out.push(u8::from(self.req.persistent));
-        out.push(u8::from(self.req.uses_pdl));
-        out.push(u8::from(self.req.uses_clc));
-        out.push(u8::from(self.req.accurate));
-        out.extend_from_slice(&self.req.requested_tile_m.to_le_bytes());
-        out.extend_from_slice(&self.req.requested_tile_n.to_le_bytes());
-        out.extend_from_slice(&self.req.requested_tile_k.to_le_bytes());
-        out.extend_from_slice(&self.req.requested_stages.to_le_bytes());
-        match self.out_tensor_scale_bits {
-            Some(bits) => {
-                out.push(1);
-                out.extend_from_slice(&bits.to_le_bytes());
-            }
-            None => out.push(0),
-        }
-        out.extend_from_slice(&self.max_smem_bytes.to_le_bytes());
-        out.extend_from_slice(&self.sm_count.to_le_bytes());
+        write_wire(&mut out, &RIME_XLA_ABI_VERSION)?;
+        write_wire(&mut out, &self.target_sm)?;
+        write_wire(&mut out, &self.req.kind)?;
+        write_wire(&mut out, &self.req.dtype)?;
+        write_wire(&mut out, &self.req.output_dtype)?;
+        write_wire(&mut out, &self.req.epilogue)?;
+        write_wire(&mut out, &self.req.scale_mode)?;
+        write_wire(&mut out, &self.req.gather_mode)?;
+        write_wire(&mut out, &self.req.m)?;
+        write_wire(&mut out, &self.req.n)?;
+        write_wire(&mut out, &self.req.k)?;
+        write_wire(&mut out, &self.req.groups)?;
+        write_wire(&mut out, &self.req.accumulate)?;
+        write_wire(&mut out, &self.req.tiled_scales)?;
+        write_wire(&mut out, &self.req.persistent)?;
+        write_wire(&mut out, &self.req.uses_pdl)?;
+        write_wire(&mut out, &self.req.uses_clc)?;
+        write_wire(&mut out, &self.req.accurate)?;
+        write_wire(&mut out, &self.req.requested_tile_m)?;
+        write_wire(&mut out, &self.req.requested_tile_n)?;
+        write_wire(&mut out, &self.req.requested_tile_k)?;
+        write_wire(&mut out, &self.req.requested_stages)?;
+        write_wire(&mut out, &self.out_tensor_scale_bits)?;
+        write_wire(&mut out, &self.max_smem_bytes)?;
+        write_wire(&mut out, &self.sm_count)?;
         match self.req.kind {
             GemmKernelKind::SplitKGemv | GemmKernelKind::SplitKGemvMerge => {
-                out.push(io_dtype_to_u8(self.io_dtype));
-                out.push(u8::from(self.round_pre_act));
-                out.extend_from_slice(&self.req.requested_splits.to_le_bytes());
+                write_wire(&mut out, &self.io_dtype)?;
+                write_wire(&mut out, &self.round_pre_act)?;
+                write_wire(&mut out, &self.req.requested_splits)?;
             }
             GemmKernelKind::LinearCe | GemmKernelKind::LinearCeMerge => {
-                out.push(u8::from(self.round_logits));
+                write_wire(&mut out, &self.round_logits)?;
                 // Its outputs past the summaries: bit 0 the best columns, bit 1 the logits.
-                out.push(u8::from(self.emit_best) | (u8::from(self.store_logits) << 1));
+                out.push(pack_flags_u8(&[self.emit_best, self.store_logits]));
             }
             GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {}
         }
@@ -889,29 +808,30 @@ impl Stage4GemmPlan {
             || self.scatter
             || self.b_parts != 1;
         if self.b_kn || self.epilogue_scales.any() || self.keep_oob_logsumexp || has_v016_ext {
-            out.push(u8::from(self.b_kn));
+            write_wire(&mut out, &self.b_kn)?;
             out.push(self.epilogue_scales.to_mask());
-            out.push(u8::from(self.keep_oob_logsumexp));
+            write_wire(&mut out, &self.keep_oob_logsumexp)?;
             if has_v016_ext {
-                let flags = u8::from(self.input_tiled_scales)
-                    | (u8::from(gemm_rpa) << 1)
-                    | (u8::from(gemm_splits) << 2)
-                    | (u8::from(self.hooks.epilogue.is_some()) << 3)
-                    | (u8::from(self.hooks.a.is_some()) << 4)
-                    | (u8::from(self.hooks.b.is_some()) << 5)
-                    | (u8::from(self.first) << 6)
-                    | (u8::from(self.scatter) << 7);
-                out.push(flags);
+                out.push(pack_flags_u8(&[
+                    self.input_tiled_scales,
+                    gemm_rpa,
+                    gemm_splits,
+                    self.hooks.epilogue.is_some(),
+                    self.hooks.a.is_some(),
+                    self.hooks.b.is_some(),
+                    self.first,
+                    self.scatter,
+                ]));
                 if gemm_splits {
-                    out.extend_from_slice(&self.req.requested_splits.to_le_bytes());
+                    write_wire(&mut out, &self.req.requested_splits)?;
                 }
                 // Each program as its canonical text, an operand's after the type it lies as.
                 if let Some(program) = &self.hooks.epilogue {
-                    encode_hook_program(&mut out, program)?;
+                    write_wire(&mut out, program)?;
                 }
                 for (stored, program) in [&self.hooks.a, &self.hooks.b].into_iter().flatten() {
-                    encode_stored(&mut out, *stored);
-                    encode_hook_program(&mut out, program)?;
+                    write_wire(&mut out, stored)?;
+                    write_wire(&mut out, program)?;
                 }
                 // B's parts, past the programs, where it lies in more than one.
                 if self.b_parts != 1 {
@@ -924,15 +844,13 @@ impl Stage4GemmPlan {
 
     pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
         let mut cur = PlanCursor::new(bytes, MAGIC_STAGE4_GEMM_PLAN, "Stage4GemmPlan")?;
-        let sm_code = cur.read_u16()?;
-        let target_sm = TargetSm::from_u16(sm_code)
-            .ok_or_else(|| XlaError::Wire(format!("unknown TargetSm code {sm_code}")))?;
-        let kind = kind_from_u8(cur.read_u8()?)?;
-        let dtype = mma_dtype_from_u8(cur.read_u8()?)?;
-        let output_dtype = output_dtype_from_u8(cur.read_u8()?)?;
-        let epilogue = epilogue_from_u8(cur.read_u8()?)?;
-        let scale_mode = scale_mode_from_u8(cur.read_u8()?)?;
-        let gather_mode = gather_mode_from_u8(cur.read_u8()?)?;
+        let target_sm: TargetSm = cur.read_wire()?;
+        let kind: GemmKernelKind = cur.read_wire()?;
+        let dtype: MmaDType = cur.read_wire()?;
+        let output_dtype: GemmOutputDType = cur.read_wire()?;
+        let epilogue: GemmEpilogue = cur.read_wire()?;
+        let scale_mode: GemmScaleMode = cur.read_wire()?;
+        let gather_mode: GemmGatherMode = cur.read_wire()?;
         let m = cur.read_u32()?;
         let n = cur.read_u32()?;
         let k = cur.read_u32()?;
@@ -947,31 +865,28 @@ impl Stage4GemmPlan {
         let requested_tile_n = cur.read_u32()?;
         let requested_tile_k = cur.read_u32()?;
         let requested_stages = cur.read_u32()?;
-        let out_tensor_scale_bits = if cur.read_bool()? {
-            Some(cur.read_u32()?)
-        } else {
-            None
-        };
+        let out_tensor_scale_bits: Option<u32> = cur.read_wire()?;
         let max_smem_bytes = cur.read_u32()?;
         let sm_count = cur.read_u32()?;
         let (io_dtype, mut round_pre_act, mut requested_splits, round_logits, outputs) = match kind {
             GemmKernelKind::SplitKGemv | GemmKernelKind::SplitKGemvMerge => (
-                io_dtype_from_u8(cur.read_u8()?)?,
+                cur.read_wire()?,
                 cur.read_bool()?,
                 cur.read_u32()?,
                 false,
                 0,
             ),
-            GemmKernelKind::LinearCe | GemmKernelKind::LinearCeMerge => {
-                (ReductionIoDType::F32, false, 0, cur.read_bool()?, cur.read_u8()?)
-            }
+            GemmKernelKind::LinearCe | GemmKernelKind::LinearCeMerge => (
+                ReductionIoDType::F32,
+                false,
+                0,
+                cur.read_bool()?,
+                cur.read_flags_u8(2, "Stage4GemmPlan LinearCe outputs")?,
+            ),
             GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {
                 (ReductionIoDType::F32, false, 0, false, 0)
             }
         };
-        if outputs > 0b11 {
-            return Err(XlaError::Wire(format!("unknown Stage4GemmPlan LinearCe outputs {outputs:#x}")));
-        }
         let (emit_best, store_logits) = (outputs & 1 != 0, outputs & 2 != 0);
         let mut hooks = PlanHooks::default();
         let mut first = false;
@@ -1026,14 +941,14 @@ impl Stage4GemmPlan {
                     requested_splits = rs;
                 }
                 if (flags & 0x08) != 0 {
-                    hooks.epilogue = Some(decode_hook_program(&mut cur)?);
+                    hooks.epilogue = Some(cur.read_wire()?);
                 }
                 first = (flags & 0x40) != 0;
                 scatter = (flags & 0x80) != 0;
                 for (bit, read) in [(0x10, &mut hooks.a), (0x20, &mut hooks.b)] {
                     if (flags & bit) != 0 {
-                        let stored = decode_stored(&mut cur)?;
-                        *read = Some((stored, decode_hook_program(&mut cur)?));
+                        let stored = cur.read_wire()?;
+                        *read = Some((stored, cur.read_wire()?));
                     }
                 }
                 if cur.remaining() > 0 {
