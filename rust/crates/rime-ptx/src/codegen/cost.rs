@@ -136,18 +136,8 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
     // A CTA stages its part of the tile's rows (a pair's, `cta_group::2`, half of each; a Hopper or
     // 1-CTA Blackwell dense one-M-tile TMA product's A box is `req.m` rows).
     let cluster = f64::from(plan.cluster_ctas);
-    let a_rows = if matches!(
-        family,
-        NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
-    ) && matches!(req.kind, GemmKernelKind::Dense)
-        && !plan.uses_cta_group_2
-        && plan.uses_tma
-        && !matches!(plan.swizzle, SwizzleMode::None)
-    {
-        plan.tile_m.min(req.m)
-    } else {
-        plan.tile_m
-    };
+    let a_rows = crate::codegen::gemm::persistent::dense_a_box_rows(req, plan)
+        * if plan.uses_cta_group_2 { 2 } else { 1 };
     let rows = (f64::from(a_rows) + f64::from(plan.tile_n)) / cluster;
     let staged = steps * rows * f64::from(plan.tile_k) * f64::from(req.dtype.element_bits()) / 8.0;
     // Price scalarized Hopper epilogue fallback when SMEM-staged/TMA epilogue does not fit.
@@ -260,19 +250,8 @@ fn gemm_work(
         dtype => products_of(dtype, 2.0 * area as f64 * depth as f64)?,
     };
     let steps = tiles_m as f64 * tiles_n as f64 * (depth / i64::from(plan.tile_k)) as f64;
-    let a_rows = if matches!(
-        family,
-        NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
-    ) && matches!(req.kind, GemmKernelKind::Dense)
-        && !plan.uses_cta_group_2
-        && plan.uses_tma
-        && !matches!(plan.swizzle, SwizzleMode::None)
-        && req.m < plan.tile_m
-    {
-        req.m
-    } else {
-        plan.tile_m
-    };
+    let a_rows = crate::codegen::gemm::persistent::dense_a_box_rows(req, plan)
+        * if plan.uses_cta_group_2 { 2 } else { 1 };
     // Each operand's rows of a tile's steps as they lie (`RawOperand::row_bytes`): one read through a program as its
     // storage packs it, the rest in the product's type.
     let lying = |read: Option<RawOperand>, rows: u32| {
@@ -336,11 +315,20 @@ fn gemm_launch_geometry(
             let cta_regs = 128u32
                 .saturating_mul(prod_regs)
                 .saturating_add(plan.warpgroups.saturating_mul(128).saturating_mul(cons_regs));
-            (65_536u32 / cta_regs.max(1), u32::MAX)
+            (facts.block_registers.checked_div(cta_regs).unwrap_or(u32::MAX), u32::MAX)
         }
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            let by_tmem = 512u32.checked_div(plan.tmem_columns).unwrap_or(u32::MAX);
-            (65_536u32 / plan.threads_per_block.saturating_mul(128).max(1), by_tmem)
+            let by_tmem = facts.max_tmem_columns.checked_div(plan.tmem_columns).unwrap_or(u32::MAX);
+            // Blackwell tcgen05 holds accumulators in TMEM except StepScales1x128, which keeps an
+            // FP32 promotion bank in registers; leave other shapes unconstrained rather than
+            // assuming a hardcoded per-thread register count.
+            let by_regs = if matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
+                let cta_regs = plan.threads_per_block.saturating_mul(facts.thread_registers);
+                facts.block_registers.checked_div(cta_regs).unwrap_or(u32::MAX)
+            } else {
+                u32::MAX
+            };
+            (by_regs, by_tmem)
         }
         _ => (u32::MAX, u32::MAX),
     };
@@ -3116,5 +3104,43 @@ mod tests {
         assert!(w_one_warp.operations < w_two_warps.operations);
         let best_sink = cheapest_row_spec(sink, 1024, 64, &tight).unwrap();
         assert!(row_plan_seconds(best_sink, 1024, 64, &tight).unwrap().is_finite());
+    }
+
+    #[test]
+    fn non_tma_sm86_prices_nonzero_a_rows_and_chain_bytes() {
+        let sm86 = NvidiaTargetFacts::for_sm(TargetSm::Sm86).unwrap();
+        let req = request(256, 256, 512);
+        let plan = derive_gemm_plan(req, sm86).unwrap();
+        assert!(!plan.uses_tma && !plan.b_uses_tma, "expected non-TMA plan on sm86: {plan:?}");
+        assert_eq!(
+            crate::codegen::gemm::persistent::dense_a_box_rows(&req, &plan),
+            plan.tile_m,
+            "non-TMA plan must preserve physical A tile_m rows"
+        );
+        let work = gemm_work(&req, &plan, sm86.family, GemmReads::NONE).unwrap();
+        let chain = gemm_chain(&req, &plan, sm86.family);
+        let tiles_m = f64::from(req.m.div_ceil(plan.tile_m));
+        let tiles_n = f64::from(req.n.div_ceil(plan.tile_n));
+        let steps = tiles_m * tiles_n * f64::from(req.k / plan.tile_k);
+        let result = f64::from(req.m) * f64::from(req.n) * 2.0;
+        let b_only_l2 = steps * f64::from(plan.tile_n) * f64::from(plan.tile_k) * 2.0 + result;
+        let expected_ab_l2 =
+            steps * f64::from(plan.tile_m + plan.tile_n) * f64::from(plan.tile_k) * 2.0 + result;
+        assert!(
+            (work.l2_bytes - expected_ab_l2).abs() < 1.0 && work.l2_bytes > b_only_l2,
+            "non-TMA sm86 must price both A and B L2 traffic: got {}, expected {}",
+            work.l2_bytes,
+            expected_ab_l2,
+        );
+        let expected_copy = f64::from(req.k / plan.tile_k)
+            * f64::from(plan.tile_m + plan.tile_n)
+            * f64::from(plan.tile_k)
+            * 2.0;
+        assert!(
+            (chain.copy_bytes - expected_copy).abs() < 1.0,
+            "non-TMA sm86 must price both A and B chain copy bytes: got {}, expected {}",
+            chain.copy_bytes,
+            expected_copy,
+        );
     }
 }

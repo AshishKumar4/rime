@@ -469,13 +469,15 @@ pub fn placed_stage_bytes(
 }
 
 /// Stages of `raw_stage` bytes each, their stride aligned to 1024 bytes, and the shared memory of a block with its
-/// derived trailer (`gemm_stage_trailer_bytes`): any requested count up to `GEMM_MAX_STAGES` (32, `%r_fpar_mask`
-/// width) that fits `max_smem_bytes`, else as many auto-derived stages as fit within the 1024-byte trailer (up to 8,
-/// two at least).
-pub fn gemm_stage_budget_of(
+/// derived trailer (`gemm_stage_trailer_bytes`): any requested count up to `max_stages` (at most `GEMM_MAX_STAGES`)
+/// that fits `max_smem_bytes`, else as many auto-derived stages up to `max_stages` as fit within `max_smem_bytes`
+/// (two at least).
+#[allow(clippy::implicit_saturating_sub)]
+pub fn gemm_stage_budget_bounded(
     raw_stage: u32,
     max_smem_bytes: u32,
     requested_stages: u32,
+    max_stages: u32,
 ) -> Result<(u32, u32, u32), GemmPlanError> {
     let stage_stride = match checked_align_up(raw_stage, 1024) {
         Some(v) => v,
@@ -484,8 +486,9 @@ pub fn gemm_stage_budget_of(
     if stage_stride == 0 {
         return Err(GemmPlanError::SmemBudgetExceeded);
     }
+    let cap = if max_stages > GEMM_MAX_STAGES { GEMM_MAX_STAGES } else { max_stages };
     if requested_stages > 0 {
-        if requested_stages > GEMM_MAX_STAGES {
+        if requested_stages > cap {
             return Err(GemmPlanError::SmemBudgetExceeded);
         }
         let trailer = gemm_stage_trailer_bytes(requested_stages);
@@ -502,18 +505,50 @@ pub fn gemm_stage_budget_of(
         }
         return Ok((requested_stages, stage_stride, total));
     }
-    let trailer: u32 = 1024;
-    if max_smem_bytes <= trailer {
+    // Closed-form fit across the three trailer tiers:
+    // stages <= 8 -> 1024B trailer; 9..=29 -> 2048B trailer; 30..=32 -> 3072B trailer.
+    let fit1 = if max_smem_bytes > 1024 {
+        let n = (max_smem_bytes - 1024) / stage_stride;
+        let c = if cap < 8 { cap } else { 8 };
+        if n > c { c } else { n }
+    } else {
+        0
+    };
+    let fit2 = if cap > 8 && max_smem_bytes > 2048 {
+        let n = (max_smem_bytes - 2048) / stage_stride;
+        let c = if cap < 29 { cap } else { 29 };
+        if n > c { c } else { n }
+    } else {
+        0
+    };
+    let fit3 = if cap > 29 && max_smem_bytes > 3072 {
+        let n = (max_smem_bytes - 3072) / stage_stride;
+        if n > cap { cap } else { n }
+    } else {
+        0
+    };
+    let stages = if fit3 > 29 {
+        fit3
+    } else if fit2 > 8 {
+        fit2
+    } else {
+        fit1
+    };
+    if stages < 2 {
         return Err(GemmPlanError::SmemBudgetExceeded);
     }
-    let avail = max_smem_bytes - trailer;
-    let max_fit = avail / stage_stride;
-    if max_fit < 2 {
-        return Err(GemmPlanError::SmemBudgetExceeded);
-    }
-    let stages = if max_fit > 8 { 8 } else { max_fit };
+    let trailer = gemm_stage_trailer_bytes(stages);
     let total = stage_stride * stages + trailer;
     Ok((stages, stage_stride, total))
+}
+
+/// Stages of `raw_stage` bytes each, up to `GEMM_MAX_STAGES` (32).
+pub fn gemm_stage_budget_of(
+    raw_stage: u32,
+    max_smem_bytes: u32,
+    requested_stages: u32,
+) -> Result<(u32, u32, u32), GemmPlanError> {
+    gemm_stage_budget_bounded(raw_stage, max_smem_bytes, requested_stages, GEMM_MAX_STAGES)
 }
 
 fn check_gemm_dims_groups(req: GemmPlanRequest) -> Result<(), GemmPlanError> {
@@ -2476,8 +2511,10 @@ fn gemm_tmem(
 }
 
 /// The ring of a block: its stages, bytes from one to the next, and shared memory with its trailer
-/// (`gemm_stage_budget_of`), each stage `ring_stage_bytes`.
-#[allow(clippy::too_many_arguments, clippy::manual_range_contains)]
+/// (`gemm_stage_budget_bounded`), each stage `ring_stage_bytes`. `cp.async` rings (`!uses_mbarrier`)
+/// are bounded by `CP_ASYNC_PENDING + 1` so `cp.async.wait_group (stages - 1)` stays legal; mbarrier
+/// TMA rings use up to `GEMM_MAX_STAGES`.
+#[allow(clippy::too_many_arguments, clippy::implicit_saturating_sub)]
 fn gemm_ring(
     req: GemmPlanRequest,
     exec_family: NvidiaIsaFamily,
@@ -2492,29 +2529,59 @@ fn gemm_ring(
     requested_stages: u32,
 ) -> Result<(u32, u32, u32), GemmPlanError> {
     let raw_stage = ring_stage_bytes(req, exec_family, tile_m, tile_n, tile_k, cta_group, loaded, extra)?;
-    // On Hopper dense/grouped kernels without an explicit stage request, preserve 128B epilogue staging slack
-    // per consumer warpgroup whenever at least 4 mainloop stages still fit.
-    let ep_reserve: u32 = if requested_stages == 0
+    let uses_mbarrier = matches!(
+        exec_family,
+        NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
+    ) || (matches!(exec_family, NvidiaIsaFamily::BlackwellConsumerMmaTma)
+        && loaded.a_tma
+        && loaded.b_tma);
+    let max_stages = if uses_mbarrier {
+        GEMM_MAX_STAGES
+    } else {
+        crate::codegen::prefetch::CP_ASYNC_PENDING + 1
+    };
+    // On Hopper dense/grouped kernels without an explicit stage request, derive the epilogue SMEM
+    // reserve from `hopper_epilogue_tma_box` itself (zero when the shape/dtype cannot use the SMEM
+    // epilogue, e.g. unaligned N=513 or grouped F8E4M3) whenever >= 4 mainloop stages still fit.
+    let budget = if requested_stages == 0
         && matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma)
         && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
-        && !req.output_dtype.is_block_quant()
-        && warpgroups >= 1
-        && warpgroups <= 2
     {
-        warpgroups * 64 * 128
-    } else {
-        0
-    };
-    let budget = if ep_reserve > 0 && facts.max_smem_bytes > ep_reserve + 1024 {
-        let reduced = facts.max_smem_bytes - ep_reserve;
         match checked_align_up(raw_stage, 1024) {
-            Some(stride) if stride > 0 && (reduced - 1024) / stride >= 4 => reduced,
+            Some(stride) if stride > 0 => {
+                let min_ring = match stride.checked_mul(4) {
+                    Some(v) => match v.checked_add(1024) {
+                        Some(t) => t,
+                        None => facts.max_smem_bytes,
+                    },
+                    None => facts.max_smem_bytes,
+                };
+                let avail = if facts.max_smem_bytes > min_ring {
+                    facts.max_smem_bytes - min_ring
+                } else {
+                    0
+                };
+                let (atom, _, ep_bytes) = hopper_epilogue_tma_box(
+                    req,
+                    exec_family,
+                    warpgroups,
+                    tile_n,
+                    avail,
+                    loaded.a_tma || loaded.b_tma,
+                    req.persistent,
+                );
+                if atom > 0 && facts.max_smem_bytes > ep_bytes + 1024 {
+                    facts.max_smem_bytes - ep_bytes
+                } else {
+                    facts.max_smem_bytes
+                }
+            }
             _ => facts.max_smem_bytes,
         }
     } else {
         facts.max_smem_bytes
     };
-    gemm_stage_budget_of(raw_stage, budget, requested_stages)
+    gemm_stage_budget_bounded(raw_stage, budget, requested_stages, max_stages)
 }
 
 /// Bytes of a stage, `extra` beside its operands: an unscaled `mma.sync` stage holds its operands' copies as they lie

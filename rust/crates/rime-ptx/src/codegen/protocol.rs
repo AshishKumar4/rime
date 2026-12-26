@@ -38,7 +38,8 @@ use crate::codegen::ir::PtxKernel;
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::machine::{
     AffineScope, AxisSizeBound, BoxShape, Buffer, Coverage, Launch, Machine, MapGeometry, ParamValue, Program,
-    Rounds, Run, ScratchSizeBound, ScratchTarget, Tally, Watch, Words, only_reduces_into, verify_affine_scratch_coverage,
+    Rounds, Run, ScratchSizeBound, ScratchTarget, Tally, TensorMapTarget, Watch, Words, only_reduces_into,
+    verify_affine_scratch_coverage,
 };
 pub use crate::codegen::machine::EmittedWork;
 use crate::codegen::semantics::Swizzle;
@@ -695,7 +696,7 @@ fn build_launch(
                             .data_type
                             .element_bytes()
                             .ok_or_else(|| format!("tensor map of `{}` packs elements", param.name))?;
-                        Some(MapGeometry {
+                        TensorMapTarget::Output(MapGeometry {
                             buffer: storage_slot(abi, ret_index.into()),
                             rank: spec.rank as usize,
                             dims: spec.global_dim,
@@ -704,7 +705,7 @@ fn build_launch(
                             element_bytes,
                         })
                     }
-                    _ => None,
+                    _ => TensorMapTarget::ReadOnlyInput,
                 };
                 ParamValue::TensorMap(BoxShape { rows, row_bytes: row as u32, swizzle }, target)
             }
@@ -5336,5 +5337,80 @@ mod tests {
         ] {
             assert!(parse_ptx_body(&[stmt]).is_err(), "{stmt}");
         }
+    }
+
+    #[test]
+    fn tma_store_rejects_readonly_input_map_and_rank_mismatch() {
+        let facts = facts(TargetSm::Sm90a);
+        let spec = crate::codegen::gemm::Stage4GemmSpec {
+            target_sm: TargetSm::Sm90a,
+            req: crate::codegen::gemm::GemmPlanRequest {
+                kind: crate::codegen::gemm::GemmKernelKind::Dense,
+                dtype: MmaDType::Bf16,
+                output_dtype: crate::codegen::gemm::GemmOutputDType::Bf16,
+                epilogue: crate::codegen::gemm::GemmEpilogue::Plain,
+                scale_mode: crate::codegen::gemm::GemmScaleMode::None,
+                gather_mode: crate::codegen::gemm::GemmGatherMode::None,
+                m: 128,
+                n: 128,
+                k: 64,
+                groups: 1,
+                accumulate: false,
+                tiled_scales: false,
+                persistent: true,
+                uses_pdl: false,
+                uses_clc: false,
+                accurate: false,
+                requested_tile_m: 128,
+                requested_tile_n: 128,
+                requested_tile_k: 64,
+                requested_stages: 0,
+                requested_splits: 0,
+            },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: crate::codegen::gemm::GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        let kernel = crate::codegen::gemm::emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
+
+        // 1. Retargeting a TMA store to read-only input `tmap_a` MUST fail audit.
+        let base_stmts = kernel.module.kernels[0].body.stmts().expect("typed body");
+        let input_map = base_stmts
+            .iter()
+            .find_map(|stmt| match inst(stmt) {
+                Some(PtxInst::TmaLoad { map, .. }) => Some(map.clone()),
+                _ => None,
+            })
+            .expect("expected TmaLoad in Hopper dense kernel");
+        let mut stmts_in = base_stmts.to_vec();
+        let mut patched = false;
+        for stmt in &mut stmts_in {
+            if let Some(PtxInst::TmaStore { map, .. }) = inst_mut(stmt) {
+                *map = input_map.clone();
+                patched = true;
+            }
+        }
+        assert!(patched, "expected TmaStore in Hopper dense TMA-epilogue kernel");
+        let mut k_in = kernel.module.kernels[0].clone();
+        k_in.body = stmts_in.into();
+        let err_in = audit_protocol(&k_in, &kernel.formal_abi, facts, kernel.turns)
+            .expect_err("TMA store targeting ReadOnlyInput tmap_a must be rejected");
+        assert!(err_in.contains("read-only input"), "unexpected error: {err_in}");
+
+        // 2. Mismatched coordinate rank (3 coords on 2D TmaOutput) MUST fail audit.
+        let mut stmts_rank = base_stmts.to_vec();
+        for stmt in &mut stmts_rank {
+            if let Some(PtxInst::TmaStore { coords, .. }) = inst_mut(stmt) {
+                let extra = coords[0].clone();
+                coords.push(extra);
+            }
+        }
+        let mut k_rank = kernel.module.kernels[0].clone();
+        k_rank.body = stmts_rank.into();
+        let err_rank = audit_protocol(&k_rank, &kernel.formal_abi, facts, kernel.turns)
+            .expect_err("TMA store with mismatched coordinate rank must be rejected");
+        assert!(err_rank.contains("coordinate rank"), "unexpected error: {err_rank}");
     }
 }

@@ -1508,6 +1508,9 @@ fn build_gmm_hopper(
                 emit_tma_swizzle(&mut body, "%r_stm_a", "%r_st0", ep.swizzle);
                 body.push("add.u32 %r_stm_a, %r_ep_wg_base, %r_stm_a;".into());
                 let dst_row = emit_scattered_row(&mut body, call.scatter, "%r_ev_row", None, "%r_ev_srow");
+                if call.scatter {
+                    body.push(format!("@!%p_sct bra L_GEV_{s}_{iter};"));
+                }
                 body.push(format!("mul.wide.u32 %rd_ep_off, {dst_row}, %r_ldo;"));
                 body.push("cvt.u64.u32 %rd_ep_ptr, %r_ep_col;".into());
                 body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
