@@ -1771,7 +1771,7 @@ mod tests {
         assert!(dec_hi.softcap);
         let hi_compiled = compile_kernel(&CompileKernelRequest {
             backend_config: hi_plan.backend_config,
-            target: highest_split_req.target.clone(),
+            target: highest_split_req.target,
             operands: vec![
                 tensor(Dtype::F32, &[4, 1, 16, 128], true),
                 tensor(Dtype::F32, &[4, 512, 8, 128], true),
@@ -1838,7 +1838,7 @@ mod tests {
         assert!(dec_sinks.has_sinks);
         let sinks_compiled = compile_kernel(&CompileKernelRequest {
             backend_config: sinks_plan.backend_config,
-            target: highest_direct_sinks_req.target.clone(),
+            target: highest_direct_sinks_req.target,
             operands: vec![
                 tensor(Dtype::F32, &[4, 1, 16, 64], true),
                 tensor(Dtype::F32, &[4, 512, 8, 64], true),
