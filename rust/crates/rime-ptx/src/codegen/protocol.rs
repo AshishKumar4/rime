@@ -689,7 +689,24 @@ fn build_launch(
                         ));
                     }
                 };
-                ParamValue::TensorMap(BoxShape { rows, row_bytes: row as u32, swizzle })
+                let target = match *binding {
+                    KernelParamBinding::TmaOutput { ret_index, spec } => {
+                        let element_bytes = spec
+                            .data_type
+                            .element_bytes()
+                            .ok_or_else(|| format!("tensor map of `{}` packs elements", param.name))?;
+                        Some(MapGeometry {
+                            buffer: storage_slot(abi, ret_index.into()),
+                            rank: spec.rank as usize,
+                            dims: spec.global_dim,
+                            strides: spec.global_stride_bytes,
+                            boxes: spec.box_dim,
+                            element_bytes,
+                        })
+                    }
+                    _ => None,
+                };
+                ParamValue::TensorMap(BoxShape { rows, row_bytes: row as u32, swizzle }, target)
             }
         };
         params.push((param.name.clone(), value));

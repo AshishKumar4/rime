@@ -234,6 +234,8 @@ pub fn plan_syrk_with_facts(
         requested_splits: 0,
     };
     let mut plan = one_tile(derive_gemm_plan(req, facts)?);
+    // SYRK uses scalar global stores rather than Hopper's dense TMA output staging buffer.
+    plan.smem_bytes = plan.stage_stride_bytes * plan.stages + 1024;
     if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
         plan.threads_per_block = 128;
     }
@@ -674,6 +676,8 @@ fn build_syrk_hopper(
     body.push(format!("mul.lo.u32 %r_bcol, %r_nt, {tile};"));
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
+    body.push("and.b32 %r_twg, %r_tid, 127;".into());
+    body.push("setp.lt.u32 %p_rel, %r_twg, 1;".into());
     body.push("shr.u32 %r_wg, %r_tid, 7;".into());
     body.push("mov.u64 %rd_smem, smem_pool;".into());
     body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
@@ -687,7 +691,7 @@ fn build_syrk_hopper(
         let off = s * 8;
         body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars + {off}], {loaded};"));
         body.push(format!(
-            "mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {consumer_threads};"
+            "mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {consumer_wgs};"
         ));
         staging.emit_bar_init(&mut body, s);
     }
@@ -718,7 +722,6 @@ fn build_syrk_hopper(
     body.push(format!("setmaxnreg.inc.sync.aligned.u32 {cons_inc};"));
     body.push("sub.u32 %r_cwg, %r_wg, 1;".into());
     body.push(format!("mul.lo.u32 %r_cwg_a, %r_cwg, {cwg_a_stride};"));
-    body.push("and.b32 %r_twg, %r_tid, 127;".into());
     body.push("shr.u32 %r_w4, %r_twg, 5;".into());
     body.push("and.b32 %r_ln, %r_twg, 31;".into());
     body.push("shr.u32 %r_grp, %r_ln, 2;".into());
@@ -807,7 +810,7 @@ fn build_syrk_hopper(
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[
-                    "%p_lower", "%p_t0", "%p_prod", "%p_kdone", "%p_pre", "%p_wait", "%p_held", "%p_wrap",
+                    "%p_lower", "%p_t0", "%p_rel", "%p_prod", "%p_kdone", "%p_pre", "%p_wait", "%p_held", "%p_wrap",
                     "%p_not_pre", "%p_flip", "%p_r0_ok", "%p_r1_ok", "%p_col_ok", "%p_up",
                     "%p_store", "%p_mir",
                 ],
@@ -1736,6 +1739,8 @@ fn build_chained_hopper(
     body.push(format!("mul.lo.u32 %r_arow, %r_mt, {tile_m};"));
     body.push(format!("mul.lo.u32 %r_bcol, %r_nt, {tile_n};"));
     body.push("mov.u32 %r_tid, %tid.x;".into());
+    body.push("and.b32 %r_twg, %r_tid, 127;".into());
+    body.push("setp.lt.u32 %p_rel, %r_twg, 1;".into());
     body.push("shr.u32 %r_wg, %r_tid, 7;".into());
     body.push("mov.u64 %rd_smem, smem_pool;".into());
     body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
@@ -1749,7 +1754,7 @@ fn build_chained_hopper(
         let off = s * 8;
         body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars + {off}], {loaded};"));
         body.push(format!(
-            "mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {consumer_threads};"
+            "mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {consumer_wgs};"
         ));
         staging.emit_bar_init(&mut body, s);
     }
@@ -1783,7 +1788,6 @@ fn build_chained_hopper(
     body.push(format!("setmaxnreg.inc.sync.aligned.u32 {cons_inc};"));
     body.push("sub.u32 %r_cwg, %r_wg, 1;".into());
     body.push(format!("mul.lo.u32 %r_cwg_a, %r_cwg, {cwg_a_stride};"));
-    body.push("and.b32 %r_twg, %r_tid, 127;".into());
     body.push("shr.u32 %r_w4, %r_twg, 5;".into());
     body.push("and.b32 %r_ln, %r_twg, 31;".into());
     body.push("shr.u32 %r_grp, %r_ln, 2;".into());
@@ -1902,7 +1906,7 @@ fn build_chained_hopper(
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[
-                    "%p_t0", "%p_prod", "%p_kdone", "%p_pre", "%p_wait", "%p_held", "%p_wrap", "%p_not_pre",
+                    "%p_t0", "%p_rel", "%p_prod", "%p_kdone", "%p_pre", "%p_wait", "%p_held", "%p_wrap", "%p_not_pre",
                     "%p_flip", "%p_r0_ok", "%p_r1_ok", "%p_col_ok", "%p_store",
                 ],
             ),
@@ -2289,6 +2293,8 @@ pub fn plan_batched_gemm_with_facts(
         requested_splits: 0,
     };
     let mut plan = one_tile(derive_gemm_plan(req, facts)?);
+    // Batched GEMM uses scalar global stores rather than Hopper's dense TMA output staging buffer.
+    plan.smem_bytes = plan.stage_stride_bytes * plan.stages + 1024;
     if matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
         plan.threads_per_block = 128;
     }
@@ -2856,6 +2862,8 @@ fn build_batched_hopper(
     body.push(format!("mul.lo.u32 %r_arow, %r_mt, {tile_m};"));
     body.push(format!("mul.lo.u32 %r_bcol, %r_nt, {tile_n};"));
     body.push("mov.u32 %r_tid, %tid.x;".into());
+    body.push("and.b32 %r_twg, %r_tid, 127;".into());
+    body.push("setp.lt.u32 %p_rel, %r_twg, 1;".into());
     body.push("shr.u32 %r_wg, %r_tid, 7;".into());
     body.push("mov.u64 %rd_smem, smem_pool;".into());
     body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
@@ -2869,7 +2877,7 @@ fn build_batched_hopper(
         let off = s * 8;
         body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars + {off}], {loaded};"));
         body.push(format!(
-            "mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {consumer_threads};"
+            "mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {consumer_wgs};"
         ));
         staging.emit_bar_init(&mut body, s);
     }
@@ -2900,7 +2908,6 @@ fn build_batched_hopper(
     body.push(format!("setmaxnreg.inc.sync.aligned.u32 {cons_inc};"));
     body.push("sub.u32 %r_cwg, %r_wg, 1;".into());
     body.push(format!("mul.lo.u32 %r_cwg_a, %r_cwg, {cwg_a_stride};"));
-    body.push("and.b32 %r_twg, %r_tid, 127;".into());
     body.push("shr.u32 %r_w4, %r_twg, 5;".into());
     body.push("and.b32 %r_ln, %r_twg, 31;".into());
     body.push("shr.u32 %r_grp, %r_ln, 2;".into());
@@ -2992,7 +2999,7 @@ fn build_batched_hopper(
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[
-                    "%p_oob", "%p_t0", "%p_prod", "%p_kdone", "%p_pre", "%p_wait", "%p_held", "%p_wrap",
+                    "%p_oob", "%p_t0", "%p_rel", "%p_prod", "%p_kdone", "%p_pre", "%p_wait", "%p_held", "%p_wrap",
                     "%p_not_pre", "%p_flip", "%p_r0_ok", "%p_r1_ok", "%p_col_ok", "%p_store",
                     "%p_sig_zero",
                 ],

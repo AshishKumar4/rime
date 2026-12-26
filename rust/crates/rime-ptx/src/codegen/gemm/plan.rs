@@ -2607,6 +2607,99 @@ fn plan_linear_ce_merge(
     })
 }
 
+/// Tries one Hopper TMA epilogue swizzle atom width (`atom` bytes, 64 rows per consumer warpgroup)
+/// inside `slack_smem`: returns `(atom, bufs, smem_bytes)` with `bufs = 2` if double-buffered fits
+/// and more than one subtile/tile can reuse it, `1` if single-buffered fits, or `(0, 0, 0)` otherwise.
+fn hopper_ep_try_atom(
+    out_tile_bytes: u64,
+    warpgroups: u32,
+    slack_smem: u32,
+    atom: u32,
+    persistent: bool,
+) -> (u32, u32, u32) {
+    if atom == 0 || atom > 128 || warpgroups == 0 || warpgroups > 2 || out_tile_bytes == 0 {
+        return (0, 0, 0);
+    }
+    if !out_tile_bytes.is_multiple_of(atom as u64) {
+        return (0, 0, 0);
+    }
+    let one = warpgroups * 64 * atom;
+    if one > slack_smem {
+        return (0, 0, 0);
+    }
+    let two = one * 2;
+    if two <= slack_smem {
+        if persistent {
+            return (atom, 2, two);
+        }
+        if out_tile_bytes > (atom as u64) {
+            return (atom, 2, two);
+        }
+    }
+    (atom, 1, one)
+}
+
+/// Derives the Hopper TMA store epilogue staging geometry `(atom_bytes, bufs, smem_bytes)` that
+/// fits in `slack_smem` without reducing mainloop stages or resident CTA occupancy (`(0, 0, 0)`
+/// when TMA store is not used).
+pub fn hopper_epilogue_tma_box(
+    req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    warpgroups: u32,
+    tile_n: u32,
+    slack_smem: u32,
+    uses_tma: bool,
+    persistent: bool,
+) -> (u32, u32, u32) {
+    if !uses_tma
+        || !matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma)
+        || !matches!(req.kind, GemmKernelKind::Dense)
+        || req.output_dtype.is_block_quant()
+        || warpgroups == 0
+        || warpgroups > 2
+    {
+        return (0, 0, 0);
+    }
+    let out_elem = req.output_dtype.element_bytes();
+    let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
+    let out_row_bytes = (out_n as u64) * (out_elem as u64);
+    if out_row_bytes < 16 || !out_row_bytes.is_multiple_of(16) {
+        return (0, 0, 0);
+    }
+    let out_tile_n = if req.epilogue.is_gated_packed() { tile_n / 2 } else { tile_n };
+    let out_tile_bytes = (out_tile_n as u64) * (out_elem as u64);
+    if out_tile_bytes == 0 {
+        return (0, 0, 0);
+    }
+    let r128 = hopper_ep_try_atom(out_tile_bytes, warpgroups, slack_smem, 128, persistent);
+    if r128.0 > 0 {
+        return r128;
+    }
+    let r64 = hopper_ep_try_atom(out_tile_bytes, warpgroups, slack_smem, 64, persistent);
+    if r64.0 > 0 {
+        return r64;
+    }
+    let r32 = hopper_ep_try_atom(out_tile_bytes, warpgroups, slack_smem, 32, persistent);
+    if r32.0 > 0 {
+        return r32;
+    }
+    // Each WGMMA group spans 8 columns (`8 * out_elem` bytes); F32 needs at least 32-byte atoms.
+    if out_elem > 2 {
+        return (0, 0, 0);
+    }
+    hopper_ep_try_atom(out_tile_bytes, warpgroups, slack_smem, 16, persistent)
+}
+
+/// Free SMEM per CTA within the same resident-CTA occupancy tier as `base_smem` on `max_smem_bytes`.
+pub fn hopper_epilogue_slack_smem(max_smem_bytes: u32, base_smem: u32) -> u32 {
+    if base_smem == 0 || base_smem >= max_smem_bytes {
+        return 0;
+    }
+    let resident = max_smem_bytes / base_smem;
+    let per_cta = if resident <= 1 { max_smem_bytes } else { max_smem_bytes / resident };
+    if per_cta > base_smem { per_cta - base_smem } else { 0 }
+}
+
 /// Plans a GEMM whose operands lie as `rows` says.
 #[allow(clippy::question_mark)]
 fn plan_gemm_rows(
@@ -2625,8 +2718,19 @@ fn plan_gemm_rows(
     let threads_per_block = gemm_threads(req, exec_family, facts, warpgroups, loaded.a_tma)?;
     let (tmem_turns, tmem_columns) =
         gemm_tmem(req, exec_family, facts, tile_n, tile_k, persistent)?;
-    let (stages, stage_stride_bytes, smem_bytes) =
+    let (stages, stage_stride_bytes, base_smem) =
         gemm_stages(req, exec_family, facts, tile, loaded, raw_bytes)?;
+    let ep_slack = hopper_epilogue_slack_smem(facts.max_smem_bytes, base_smem);
+    let (_, _, ep_smem) = hopper_epilogue_tma_box(
+        req,
+        exec_family,
+        warpgroups,
+        tile_n,
+        ep_slack,
+        loaded.a_tma || loaded.b_tma,
+        persistent,
+    );
+    let smem_bytes = base_smem + ep_smem;
     let (splits, active_ctas, grid_block_n) =
         gemm_grid(req, exec_family, facts, (tile_m, tile_n, tile_k), cluster_ctas, persistent)?;
 

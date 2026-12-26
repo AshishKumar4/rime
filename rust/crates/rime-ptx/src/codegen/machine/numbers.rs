@@ -101,7 +101,7 @@ pub fn run(
                     return Err(format!("`{name}` is of {bytes} bytes, which no buffer {} has", map.buffer));
                 }
                 maps.insert(nth, map);
-                ParamValue::TensorMap(map.shape())
+                ParamValue::TensorMap(map.shape(), None)
             }
         };
         params.push(((*name).to_string(), value));
@@ -436,6 +436,41 @@ impl Numbers {
                     }
                 }
             }
+            PtxInst::TmaStore { map, coords, src } => {
+                for lane in lanes(mask) {
+                    let map = self.maps[&(((held(lane, *map)? ^ PARAM_BASE) >> PARAM_SHIFT) as usize)];
+                    let to_coords: Vec<i64> =
+                        coords.iter().map(|at| known(lane, at).map(|at| i64::from(at as i32))).collect::<Step<_>>()?;
+                    let from_smem = machine.shared_addr((c, w, lane), src)?;
+                    let smem_byte = |addr: u32| -> Step<u8> {
+                        let word = machine.known(machine.ctas[c].smem.val(addr as usize / 4), "a number")?;
+                        Ok(((word >> (8 * (addr % 4))) & 0xff) as u8)
+                    };
+                    map.write(&mut self.buffers[map.buffer], &to_coords, from_smem, smem_byte)?;
+                }
+            }
+            PtxInst::StMatrix { trans, addr, src } => {
+                for (nth, reg) in src.iter().enumerate() {
+                    let words = row(&mut |lane| held(lane, *reg))?;
+                    for r in 0..8usize {
+                        let at = machine.shared_addr((c, w, 8 * nth + r), addr)?;
+                        let mut bytes = [0u8; 16];
+                        if *trans {
+                            let (pair, half) = (r / 2, r % 2);
+                            for h in 0..8usize {
+                                let v = ((words[h * 4 + pair] >> (16 * half)) & 0xffff) as u16;
+                                bytes[2 * h..2 * h + 2].copy_from_slice(&v.to_le_bytes());
+                            }
+                        } else {
+                            for pair in 0..4usize {
+                                let v = words[r * 4 + pair] as u32;
+                                bytes[4 * pair..4 * pair + 4].copy_from_slice(&v.to_le_bytes());
+                            }
+                        }
+                        results.shared.push((c, at, bytes.to_vec()));
+                    }
+                }
+            }
             PtxInst::LdMatrix { trans, dst, addr } => {
                 let word = |lane: usize, nth: u32| {
                     let at = machine.shared_addr((c, w, lane), addr)?;
@@ -702,6 +737,32 @@ impl TensorMap {
             out[first as usize..][..own.len()].copy_from_slice(own);
         }
         out
+    }
+
+    fn write(
+        &self,
+        buffer: &mut [u8],
+        to_coords: &[i64],
+        from_smem: u32,
+        mut smem_byte: impl FnMut(u32) -> Step<u8>,
+    ) -> Step<()> {
+        let ([_, rows, columns], [box_rows, box_columns]) = (self.sizes, self.box_sizes);
+        let bytes = self.element_bytes;
+        let coord = |side: usize| to_coords.get(side).copied().unwrap_or(0);
+        let is_inside = |at: i64, of: u32| (0..of.into()).contains(&at);
+        for (row, column) in (0..box_rows).flat_map(|row| (0..box_columns).map(move |column| (row, column))) {
+            let at = [coord(2), coord(1) + i64::from(row), coord(0) + i64::from(column)];
+            if !at.iter().zip(self.sizes).all(|(at, of)| is_inside(*at, of)) {
+                continue;
+            }
+            let element = (at[0] * i64::from(rows) + at[1]) * i64::from(columns) + at[2];
+            let first = semantics::box_address(self.swizzle, from_smem, row, box_columns * bytes, column * bytes);
+            let dst = &mut buffer[element as usize * bytes as usize..][..bytes as usize];
+            for (i, byte) in dst.iter_mut().enumerate() {
+                *byte = smem_byte(first + i as u32)?;
+            }
+        }
+        Ok(())
     }
 }
 

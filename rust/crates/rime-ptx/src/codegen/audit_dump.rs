@@ -87,7 +87,7 @@ fn launch(l: &Launch) -> String {
             let v = match value {
                 ParamValue::Word(w) => format!("{{\"word\":{w}}}"),
                 ParamValue::Buffer { buffer, offset } => format!("{{\"buffer\":{buffer},\"offset\":{offset}}}"),
-                ParamValue::TensorMap(b) => format!(
+                ParamValue::TensorMap(b, _) => format!(
                     "{{\"tensor_map\":{{\"rows\":{},\"row_bytes\":{},\"swizzle\":{}}}}}",
                     b.rows,
                     b.row_bytes,

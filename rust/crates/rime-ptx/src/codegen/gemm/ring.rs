@@ -366,6 +366,13 @@ impl WsRing<'_> {
         body.push(format!("{guard}{} [%r_fbar];", self.arrive));
     }
 
+    /// Once-per-warpgroup arrival freeing the WGMMA slot at `at`, guarded by `pred` (`%p_rel` or `%p_held`, which
+    /// holds only on thread `%r_twg == 0` of each consumer warpgroup).
+    fn free_wgmma_slot(&self, body: &mut Vec<String>, at: &str, pred: &str) {
+        body.push(format!("@{pred} add.u32 %r_fbar, {}, {at};", self.empty));
+        body.push(format!("@{pred} {} [%r_fbar];", self.arrive));
+    }
+
     /// The consumers' walk of the K steps (loop `L_WS_CK`): each step waits for its slot's full barrier at its phase,
     /// `compute`s its stage (given the step's index and the slot's base, `%r_kidx` and `%r_sbase`), then frees the slot:
     /// a proxy fence first where the slot's next stage is written by TMA (`async_writes`), the consumers' barrier, and
@@ -429,18 +436,19 @@ impl WsRing<'_> {
         self.side(WsRole::Consumer(Consumed::Wgmma { copied, in_flight: true }))
     }
 
-    /// Every consumer thread's arrival on the empty barrier of the slot a walk holds (`%r_hoff`), where `steps`, the
-    /// steps it has taken, is not 0.
+    /// Per-warpgroup arrival on the empty barrier of the slot a walk holds (`%r_hoff`), where `steps`, the steps it
+    /// has taken, is not 0 and this thread is a warpgroup signaling lane (`%p_rel`).
     fn free_held(&self, body: &mut Vec<String>, steps: &str) {
         body.push(format!("setp.ne.u32 %p_held, {steps}, 0;"));
-        self.free_slot(body, "%r_hoff", "@%p_held ");
+        body.push("and.pred %p_held, %p_held, %p_rel;".into());
+        self.free_wgmma_slot(body, "%r_hoff", "%p_held");
     }
 
     /// The consumers' walk of the K steps as Hopper's tensor cores take them (`wgmma`, loop `L_WS_CK`), whose products
     /// a stage reads as each step's land: each step waits for its slot's full barrier at its phase, fences the async
     /// proxy where producers wrote the slot through the generic one (`copied`), issues `multiply`'s asynchronous
     /// products of the slot (given `%r_kidx` and `%r_sbase`) between `wgmma.fence` and their commit, waits for them to
-    /// have read it, and frees it: every consumer thread arrives on its empty barrier. Then `after` (given `%r_kidx`)
+    /// have read it, and frees it once per warpgroup per destination CTA (`%p_rel`). Then `after` (given `%r_kidx`)
     /// does what the step's products leave to its registers alone, the slot already free.
     pub(crate) fn consume_wgmma_read<M, A>(&self, body: &mut Vec<String>, copied: bool, multiply: M, after: A) -> Ring
     where
@@ -455,7 +463,7 @@ impl WsRing<'_> {
         multiply(body, "%r_kidx", "%r_sbase");
         body.push("wgmma.commit_group.sync.aligned;".into());
         body.push("wgmma.wait_group.sync.aligned 0;".into());
-        self.free_slot(body, "%r_boff", "");
+        self.free_wgmma_slot(body, "%r_boff", "%p_rel");
         after(body, "%r_kidx");
         self.consume_tail(body);
         self.side(WsRole::Consumer(Consumed::Wgmma { copied, in_flight: false }))

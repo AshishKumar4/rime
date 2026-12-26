@@ -80,6 +80,11 @@ private theorem gemm_output_is_bq_spec (out : codegen.gemm.plan.GemmOutputDType)
   cases out <;> simp [codegen.gemm.plan.GemmOutputDType.is_block_quant]
 
 @[step]
+private theorem gemm_output_element_bytes_spec (out : codegen.gemm.plan.GemmOutputDType) :
+    codegen.gemm.plan.GemmOutputDType.element_bytes out ⦃ b => b.val ≤ 4 ⦄ := by
+  cases out <;> simp [codegen.gemm.plan.GemmOutputDType.element_bytes]
+
+@[step]
 private theorem gemm_epilogue_is_gated_packed_spec (ep : codegen.gemm.plan.GemmEpilogue) :
     codegen.gemm.plan.GemmEpilogue.is_gated_packed ep ⦃ b =>
       b = true ↔ (ep = .SwigluPacked ∨ ep = .GegluPacked) ⦄ := by
@@ -4092,7 +4097,8 @@ def GemmPlanOk (p : codegen.gemm.plan.GemmLaunchPlan)
   ((req.kind ≠ .SplitKGemv ∧ req.kind ≠ .SplitKGemvMerge ∧ req.kind ≠ .LinearCeMerge) →
     p.stage_stride_bytes.val > 0 ∧ p.stage_stride_bytes.val % 1024 = 0 ∧
     p.smem_bytes.val ≥ p.stage_stride_bytes.val * p.stages.val + 1024 ∧
-    (req.kind ≠ .LinearCe → p.smem_bytes.val = p.stage_stride_bytes.val * p.stages.val + 1024) ∧
+    (req.kind ≠ .LinearCe → (facts.family ≠ .HopperWgmmaTma ∨ req.kind ≠ .Dense) →
+      p.smem_bytes.val = p.stage_stride_bytes.val * p.stages.val + 1024) ∧
     (req.kind = .LinearCe → ¬ TensorCores facts.family → p.tile_m.val * 40 ≤ p.smem_bytes.val) ∧
     p.smem_bytes.val ≤ facts.max_smem_bytes.val) ∧
   ((req.kind = .SplitKGemv ∨ req.kind = .SplitKGemvMerge ∨ req.kind = .LinearCeMerge) →
@@ -5618,6 +5624,191 @@ private theorem plan_linear_ce_merge_spec (req : codegen.gemm.plan.GemmPlanReque
           fun h => absurd h hnmt, fun h => absurd h hnmt, fun _ => rfl, (fun h => by cases h),
           fun h => whole_as_asked h hwhole, (fun h => by rw [hkind] at h; rcases h with h | h <;> cases h), by decide⟩
 
+set_option linter.unusedSimpArgs false in
+/-- Free SMEM per CTA within the same resident-CTA occupancy tier fits inside `max_smem_bytes`. -/
+@[step]
+private theorem hopper_epilogue_slack_smem_spec (max_smem_bytes base_smem : Std.U32) :
+    codegen.gemm.plan.hopper_epilogue_slack_smem max_smem_bytes base_smem ⦃ slack =>
+      base_smem.val ≤ max_smem_bytes.val → base_smem.val + slack.val ≤ max_smem_bytes.val ⦄ := by
+  unfold codegen.gemm.plan.hopper_epilogue_slack_smem
+  by_cases h0 : base_smem = 0#u32
+  · simp only [h0, ↓reduceIte, WP.spec_ok]; intro h; scalar_tac
+  simp only [h0, ↓reduceIte]
+  by_cases hge : base_smem ≥ max_smem_bytes
+  · simp only [hge, ↓reduceIte, WP.spec_ok]; intro h; scalar_tac
+  simp only [hge, ↓reduceIte]
+  have hbpos : base_smem.val > 0 := by scalar_tac
+  step as ⟨resident, hres⟩
+  have hres_pos : resident.val ≥ 1 := by
+    have : base_smem.val < max_smem_bytes.val := by scalar_tac
+    have : 1 ≤ max_smem_bytes.val / base_smem.val := Nat.div_pos (by omega) hbpos
+    omega
+  apply WP.spec_bind (Pₘ := fun (per_cta : Std.U32) => per_cta.val ≤ max_smem_bytes.val)
+  · by_cases hr1 : resident ≤ 1#u32
+    · simp only [hr1, ↓reduceIte, WP.spec_ok]; omega
+    · simp only [hr1, ↓reduceIte]
+      step as ⟨q, hq⟩
+      have : max_smem_bytes.val / resident.val ≤ max_smem_bytes.val := Nat.div_le_self _ _
+      omega
+  intro per_cta hper
+  by_cases hgt : per_cta > base_smem
+  · simp only [hgt, ↓reduceIte]
+    step as ⟨d, hd⟩
+    omega
+  · simp only [hgt, ↓reduceIte, WP.spec_ok]
+    intro h; scalar_tac
+
+set_option linter.unusedSimpArgs false in
+/-- Trying one Hopper TMA epilogue swizzle atom returns SMEM bytes within `slack_smem`. -/
+@[step]
+private theorem hopper_ep_try_atom_spec (out_tile_bytes : Std.U64) (warpgroups slack_smem atom : Std.U32)
+    (persistent : Bool) :
+    codegen.gemm.plan.hopper_ep_try_atom out_tile_bytes warpgroups slack_smem atom persistent ⦃ r =>
+      r.2.2.val ≤ slack_smem.val ⦄ := by
+  unfold codegen.gemm.plan.hopper_ep_try_atom
+  by_cases ha0 : atom = 0#u32
+  · simp only [ha0, ↓reduceIte, WP.spec_ok]; scalar_tac
+  simp only [ha0, ↓reduceIte]
+  by_cases ha128 : atom > 128#u32
+  · simp only [ha128, ↓reduceIte, WP.spec_ok]; scalar_tac
+  simp only [ha128, ↓reduceIte]
+  by_cases hw0 : warpgroups = 0#u32
+  · simp only [hw0, ↓reduceIte, WP.spec_ok]; scalar_tac
+  simp only [hw0, ↓reduceIte]
+  by_cases hw2 : warpgroups > 2#u32
+  · simp only [hw2, ↓reduceIte, WP.spec_ok]; scalar_tac
+  simp only [hw2, ↓reduceIte]
+  by_cases hot0 : out_tile_bytes = 0#u64
+  · simp only [hot0, ↓reduceIte, WP.spec_ok]; scalar_tac
+  simp only [hot0, ↓reduceIte, lift, bind_ok]
+  apply WP.spec_bind (core.num.U64.is_multiple_of.spec out_tile_bytes (UScalar.cast .U64 atom))
+  intro bm _
+  cases bm
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; scalar_tac
+  simp only [↓reduceIte]
+  have hwg_le : warpgroups.val ≤ 2 := by scalar_tac
+  have ha_le : atom.val ≤ 128 := by scalar_tac
+  have h1 : warpgroups.val * 64 ≤ U32.max := by rw [U32.max_eq]; omega
+  step as ⟨w64, hw64⟩
+  have h2 : w64.val * atom.val ≤ U32.max := by
+    have : w64.val * atom.val ≤ 128 * 128 := Nat.mul_le_mul (by omega) ha_le
+    rw [U32.max_eq]; omega
+  step as ⟨one, hone⟩
+  by_cases hgt : one > slack_smem
+  · simp only [hgt, ↓reduceIte, WP.spec_ok]; scalar_tac
+  simp only [hgt, ↓reduceIte]
+  have hone_le : one.val ≤ slack_smem.val := by scalar_tac
+  have h3 : one.val * 2 ≤ U32.max := by
+    have : w64.val * atom.val ≤ 128 * 128 := Nat.mul_le_mul (by omega) ha_le
+    rw [U32.max_eq]; omega
+  step as ⟨two, htwo⟩
+  by_cases h2le : two ≤ slack_smem
+  · simp only [h2le, ↓reduceIte]
+    cases persistent
+    · simp only [Bool.false_eq_true, ↓reduceIte, lift, bind_ok]
+      split_ifs <;> simp only [WP.spec_ok] <;> scalar_tac
+    · simp only [↓reduceIte, WP.spec_ok]; scalar_tac
+  · simp only [h2le, ↓reduceIte, WP.spec_ok]; exact hone_le
+
+set_option maxHeartbeats 800000 in
+set_option linter.unusedSimpArgs false in
+/-- Hopper TMA epilogue SMEM fits inside `slack_smem` and is zero outside Hopper dense GEMMs. -/
+@[step]
+private theorem hopper_epilogue_tma_box_spec (req : codegen.gemm.plan.GemmPlanRequest)
+    (exec_family : codegen.legalize.NvidiaIsaFamily) (warpgroups tile_n slack_smem : Std.U32)
+    (uses_tma persistent : Bool) :
+    codegen.gemm.plan.hopper_epilogue_tma_box req exec_family warpgroups tile_n slack_smem uses_tma persistent ⦃ r =>
+      r.2.2.val ≤ slack_smem.val ∧ (exec_family ≠ .HopperWgmmaTma ∨ req.kind ≠ .Dense → r.2.2.val = 0) ⦄ := by
+  unfold codegen.gemm.plan.hopper_epilogue_tma_box
+  cases uses_tma
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact ⟨by scalar_tac, fun _ => rfl⟩
+  simp only [↓reduceIte]
+  cases exec_family <;> simp only [bind_ok, ↓reduceIte, Bool.false_eq_true, WP.spec_ok]
+  all_goals try exact ⟨by scalar_tac, fun _ => rfl⟩
+  cases hkind : req.kind <;> simp only [bind_ok, ↓reduceIte, Bool.false_eq_true, WP.spec_ok]
+  all_goals try exact ⟨by scalar_tac, fun _ => rfl⟩
+  -- Now exec_family = .HopperWgmmaTma and req.kind = .Dense, so the second conjunct is vacuous.
+  have hvac : ∀ (r : Std.U32 × Std.U32 × Std.U32),
+      r.2.2.val ≤ slack_smem.val →
+      r.2.2.val ≤ slack_smem.val ∧
+        (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma ≠ .HopperWgmmaTma ∨
+          codegen.gemm.plan.GemmKernelKind.Dense ≠ .Dense → r.2.2.val = 0) := fun r h =>
+    ⟨h, fun hne => by rcases hne with h1 | h1 <;> exact absurd rfl h1⟩
+  have hzero : (0#u32, 0#u32, 0#u32).2.2.val ≤ slack_smem.val ∧
+      (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma ≠ .HopperWgmmaTma ∨
+        codegen.gemm.plan.GemmKernelKind.Dense ≠ .Dense → (0#u32, 0#u32, 0#u32).2.2.val = 0) :=
+    hvac (0#u32, 0#u32, 0#u32) (by dsimp only; scalar_tac)
+  step as ⟨bq, _⟩
+  cases bq
+  swap
+  · simp only [↓reduceIte, WP.spec_ok]; exact hzero
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  by_cases hw0 : warpgroups = 0#u32
+  · simp only [hw0, ↓reduceIte, WP.spec_ok]; exact hzero
+  simp only [hw0, ↓reduceIte]
+  by_cases hw2 : warpgroups > 2#u32
+  · simp only [hw2, ↓reduceIte, WP.spec_ok]; exact hzero
+  simp only [hw2, ↓reduceIte]
+  step as ⟨out_elem, hoe⟩
+  step as ⟨gated, _⟩
+  apply WP.spec_bind (Pₘ := fun (out_n : Std.U32) => True)
+  · cases gated
+    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    · simp only [↓reduceIte]; step as ⟨_, _⟩
+  intro out_n _
+  simp only [lift, bind_ok]
+  have hmul1 : (UScalar.cast .U64 out_n).val * (UScalar.cast .U64 out_elem).val ≤ U64.max := by
+    have h1 : (UScalar.cast .U64 out_n).val ≤ U32.max := by scalar_tac
+    have h2 : (UScalar.cast .U64 out_elem).val ≤ 4 := by scalar_tac
+    have := Nat.mul_le_mul h1 h2
+    rw [U32.max_eq, U64.max_eq] at *; omega
+  step as ⟨out_row_bytes, _⟩
+  by_cases hlt16 : out_row_bytes < 16#u64
+  · simp only [hlt16, ↓reduceIte, WP.spec_ok]; exact hzero
+  simp only [hlt16, ↓reduceIte]
+  apply WP.spec_bind (core.num.U64.is_multiple_of.spec out_row_bytes 16#u64)
+  intro bm16 _
+  cases bm16
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact hzero
+  simp only [↓reduceIte]
+  apply WP.spec_bind (Pₘ := fun (out_tile_n : Std.U32) => True)
+  · cases gated
+    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    · simp only [↓reduceIte]; step as ⟨_, _⟩
+  intro out_tile_n _
+  have hmul2 : (UScalar.cast .U64 out_tile_n).val * (UScalar.cast .U64 out_elem).val ≤ U64.max := by
+    have h1 : (UScalar.cast .U64 out_tile_n).val ≤ U32.max := by scalar_tac
+    have h2 : (UScalar.cast .U64 out_elem).val ≤ 4 := by scalar_tac
+    have := Nat.mul_le_mul h1 h2
+    rw [U32.max_eq, U64.max_eq] at *; omega
+  step as ⟨out_tile_bytes, _⟩
+  by_cases hot0 : out_tile_bytes = 0#u64
+  · simp only [hot0, ↓reduceIte, WP.spec_ok]; exact hzero
+  simp only [hot0, ↓reduceIte]
+  apply WP.spec_bind (hopper_ep_try_atom_spec out_tile_bytes warpgroups slack_smem 128#u32 persistent)
+  rintro ⟨i4, i5, i6⟩ hr128
+  dsimp only [uncurry] at hr128 ⊢
+  by_cases h128 : i4 > 0#u32
+  · simp only [h128, ↓reduceIte, WP.spec_ok]; exact hvac (i4, i5, i6) hr128
+  simp only [h128, ↓reduceIte]
+  apply WP.spec_bind (hopper_ep_try_atom_spec out_tile_bytes warpgroups slack_smem 64#u32 persistent)
+  rintro ⟨i7, i8, i9⟩ hr64
+  dsimp only [uncurry] at hr64 ⊢
+  by_cases h64 : i7 > 0#u32
+  · simp only [h64, ↓reduceIte, WP.spec_ok]; exact hvac (i7, i8, i9) hr64
+  simp only [h64, ↓reduceIte]
+  apply WP.spec_bind (hopper_ep_try_atom_spec out_tile_bytes warpgroups slack_smem 32#u32 persistent)
+  rintro ⟨i10, i11, i12⟩ hr32
+  dsimp only [uncurry] at hr32 ⊢
+  by_cases h32 : i10 > 0#u32
+  · simp only [h32, ↓reduceIte, WP.spec_ok]; exact hvac (i10, i11, i12) hr32
+  simp only [h32, ↓reduceIte]
+  by_cases hoe2 : out_elem > 2#u32
+  · simp only [hoe2, ↓reduceIte, WP.spec_ok]; exact hzero
+  simp only [hoe2, ↓reduceIte]
+  apply WP.spec_mono (hopper_ep_try_atom_spec out_tile_bytes warpgroups slack_smem 16#u32 persistent)
+  exact fun r hr => hvac r hr
+
 set_option maxHeartbeats 1600000 in
 private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
     (facts : codegen.legalize.NvidiaTargetFacts) (rows : codegen.gemm.plan.GemmRows)
@@ -5711,10 +5902,26 @@ private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
   cases rs with
   | Err e => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
   | Ok ring =>
-  obtain ⟨stages, stage_bytes, smem_bytes⟩ := ring
+  obtain ⟨stages, stage_bytes, base_smem⟩ := ring
   simp only [try_branch_ok, bind_ok]
   dsimp only at hs
   obtain ⟨⟨hst1, hst6, hsb, hsbmod, hfit, hexact, hsummary, hsmax⟩, htk⟩ := hs
+  step as ⟨ep_slack, hslack⟩
+  apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
+  · cases loaded.a_tma
+    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    · simp only [↓reduceIte, WP.spec_ok]
+  intro ep_tma _
+  apply WP.spec_bind (hopper_epilogue_tma_box_spec req f warpgroups tile_n ep_slack ep_tma persistent)
+  rintro ⟨_, _, ep_smem⟩ ⟨hep_le, hep_zero⟩
+  dsimp only at hep_le hep_zero
+  have hsm_le_max : base_smem.val + ep_smem.val ≤ facts.max_smem_bytes.val := by
+    have := hslack hsmax
+    omega
+  have hsm_fit : base_smem.val + ep_smem.val ≤ U32.max := by
+    have : facts.max_smem_bytes.val ≤ U32.max := by scalar_tac
+    omega
+  step as ⟨smem_bytes, hsm_eq⟩
   apply WP.spec_bind (gemm_grid_spec req f facts tile_m tile_n tile_k cluster_ctas persistent hm hn hk htm htn htk hcl1 hcl2)
   intro rg hg
   cases rg with
@@ -5724,9 +5931,21 @@ private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
   simp only [try_branch_ok, bind_ok]
   dsimp only [uncurry] at hg ⊢
   obtain ⟨hs1, hact, hb1, hsteps, hcol, hasked, hnumbered⟩ := hg
+  have hexact' : req.kind ≠ .LinearCe → (facts.family ≠ .HopperWgmmaTma ∨ req.kind ≠ .Dense) →
+      smem_bytes.val = stage_bytes.val * stages.val + 1024 := by
+    intro hne hnot_hd
+    have hep0 : ep_smem.val = 0 := hep_zero (by
+      rcases hnot_hd with hf' | hk'
+      · left
+        rcases hf with h1 | h1
+        · rw [h1]; exact hf'
+        · rw [h1.1]; simp
+      · exact Or.inr hk')
+    have := hexact hne
+    omega
   simp only [WP.spec_ok, GemmPlanOk]
   refine ⟨⟨trivial, by omega, fun _ => htm, fun h => absurd h.2 hnot_wo, htn, htk, hst1, hst6,
-    fun _ => ⟨hsb, hsbmod, hfit, hexact, fun h hn => hsummary h (hsync hn), hsmax⟩, ?_,
+    fun _ => ⟨hsb, hsbmod, by omega, hexact', fun h hn => (hsummary h (hsync hn)).trans (by omega), by omega⟩, ?_,
     hcl1, hcl2, fun h => hcg1 (hcg_gather h), fun h => hcg1 (hcg_kind h), hsteps, ?_,
     by omega, hth1024, hthmax, by omega, fun h => absurd h hnot_gemv.1, fun _ => ⟨hth128, hthmod⟩,
     hcmax, hc512, hturns, hb1, hs1, hact, hpdl, hclc,
@@ -5930,7 +6149,7 @@ private theorem plan_weight_only_gmm_spec
           unfold GemmPlanOk; dsimp only
           exact ⟨rfl, by omega, (fun h => absurd hwo h.2.2), (fun _ => ⟨htm_eq, htn_v, htk_v⟩),
             by omega, by omega, hst1, hst6,
-            (fun _ => ⟨hv_pos, hv_mod, by omega, (fun _ => hsm_eq), (fun h => by rw [hgm] at h; cases h), hsm_le⟩),
+            (fun _ => ⟨hv_pos, hv_mod, by omega, (fun _ _ => hsm_eq), (fun h => by rw [hgm] at h; cases h), hsm_le⟩),
             (fun h => by rw [hgm] at h; rcases h with h | h | h <;> cases h),
             by decide, by decide, (fun _ => rfl), (fun _ => rfl), (fun _ => rfl), (fun _ => rfl),
             by decide, by decide, htpbhw, by decide,

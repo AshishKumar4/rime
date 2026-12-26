@@ -54,7 +54,7 @@ pub(crate) enum Global {
 /// Where a tensor map's elements lie in its buffer (`TmaTiledSpec`): `dims` elements along each dimension, innermost
 /// first, each step along dimension `i > 0` `strides[i - 1]` bytes on, a copy taking a box of `boxes` elements at
 /// coordinates whose elements past `dims` it fills rather than reads.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MapGeometry {
     pub(crate) buffer: usize,
     pub(crate) rank: usize,
@@ -204,9 +204,17 @@ impl Tally {
         *self.work.macs.entry(bits).or_default() += macs;
     }
 
-    /// A tensor copy through map `param` of the box at `coords`, innermost first, which brings `box_bytes` to shared
-    /// memory: each of its rows within the map's dimensions is read.
+    /// A tensor copy through map `param` of the box at `coords`, innermost first, moving `box_bytes` between shared
+    /// memory and global memory (`Global::Copy` reads, `Global::Store` writes).
     pub(crate) fn tensor_copy(&mut self, param: usize, coords: &[i64], box_bytes: u64) -> Result<(), String> {
+        self.tensor_transfer(param, coords, box_bytes, Global::Copy)
+    }
+
+    pub(crate) fn tensor_store(&mut self, param: usize, coords: &[i64], box_bytes: u64) -> Result<(), String> {
+        self.tensor_transfer(param, coords, box_bytes, Global::Store)
+    }
+
+    fn tensor_transfer(&mut self, param: usize, coords: &[i64], box_bytes: u64, how: Global) -> Result<(), String> {
         self.work.shared_bytes += box_bytes;
         let map = self.maps.get(&param).ok_or_else(|| format!("parameter {param} is no tensor map the launch knows"))?;
         let map = map.clone();
@@ -233,8 +241,10 @@ impl Tally {
                 }
             }
             if inside {
-                self.work.tma_bytes += row.end - row.start;
-                self.span(map.buffer, place + row.start..place + row.end, Global::Copy);
+                if how == Global::Copy {
+                    self.work.tma_bytes += row.end - row.start;
+                }
+                self.span(map.buffer, place + row.start..place + row.end, how);
             }
         }
         Ok(())

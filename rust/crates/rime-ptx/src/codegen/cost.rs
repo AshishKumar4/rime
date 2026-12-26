@@ -126,8 +126,19 @@ fn products_of(dtype: MmaDType, flops: f64) -> Option<Work> {
 fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFamily) -> Chain {
     let steps = f64::from(req.k.div_ceil(plan.tile_k));
     let columns = steps * f64::from(plan.tile_n);
-    // A CTA stages its part of the tile's rows (a pair's, `cta_group::2`, half of each).
-    let rows = f64::from(plan.tile_m + plan.tile_n) / f64::from(plan.cluster_ctas);
+    // A CTA stages its part of the tile's rows (a pair's, `cta_group::2`, half of each; a Hopper dense
+    // one-M-tile TMA product's A box is `req.m` rows).
+    let cluster = f64::from(plan.cluster_ctas);
+    let a_rows = if matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+        && matches!(req.kind, GemmKernelKind::Dense)
+        && plan.uses_tma
+        && !matches!(plan.swizzle, SwizzleMode::None)
+    {
+        plan.tile_m.min(req.m)
+    } else {
+        plan.tile_m
+    };
+    let rows = (f64::from(a_rows) + f64::from(plan.tile_n)) / cluster;
     let staged = steps * rows * f64::from(plan.tile_k) * f64::from(req.dtype.element_bits()) / 8.0;
     let waited = match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma => {
@@ -159,7 +170,8 @@ fn gemm_work(
     reads: GemmReads,
 ) -> Option<Work> {
     let tiles = |extent: u32, tile: u32| i64::from(extent.div_ceil(tile));
-    let (tiles_m, tiles_n) = (tiles(req.m, plan.tile_m), tiles(req.n, plan.tile_n));
+    let tiles_m = tiles(req.m, plan.tile_m);
+    let tiles_n = tiles(req.n, plan.tile_n);
     let depth = tiles(req.k, plan.tile_k) * i64::from(plan.tile_k);
     let (rows, columns) =
         (tiles_m * i64::from(plan.tile_m), tiles_n * i64::from(plan.tile_n));
@@ -174,14 +186,25 @@ fn gemm_work(
     let result =
         f64::from(req.m) * f64::from(out_n) * f64::from(req.output_dtype.element_bytes());
     let steps = tiles_m as f64 * tiles_n as f64 * (depth / i64::from(plan.tile_k)) as f64;
+    let a_rows = if matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+        && matches!(req.kind, GemmKernelKind::Dense)
+        && plan.uses_tma
+        && !matches!(plan.swizzle, SwizzleMode::None)
+        && req.m < plan.tile_m
+    {
+        req.m
+    } else {
+        plan.tile_m
+    };
     // Each operand's rows of a tile's steps as they lie (`RawOperand::row_bytes`): one read through a program as its
     // storage packs it, the rest in the product's type.
     let lying = |read: Option<RawOperand>, rows: u32| {
         let row = read.unwrap_or(RawOperand::Elements(req.dtype)).row_bytes(plan.tile_k)?;
         Some(steps * f64::from(rows) * f64::from(row))
     };
-    let (a_lying, b_lying) = (lying(reads.a, plan.tile_m)?, lying(reads.b, plan.tile_n)?);
-    let staged = steps * f64::from(plan.tile_m + plan.tile_n) * f64::from(plan.tile_k) * element;
+    let a_lying = lying(reads.a, a_rows)?;
+    let b_lying = lying(reads.b, plan.tile_n)?;
+    let staged = steps * (f64::from(a_rows) + f64::from(plan.tile_n)) * f64::from(plan.tile_k) * element;
     // Rows threads stage where tensor cores read them as TMA's would lie (`stages_rows`: an operand TMA does not
     // load, `gemm::staging`) pass through shared memory twice more as they lie: copied into a raw slot, then read
     // from it into the stage.
@@ -338,7 +361,18 @@ fn rank_dense_gemm_tiles(
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
             (vec![64, 128, 256], 8, 256, 256 * 256, dtype.tcgen05_k(), 16)
         }
-        NvidiaIsaFamily::HopperWgmmaTma => (vec![64, 128], 8, 256, 128 * 256, dtype.wgmma_k(), 8),
+        NvidiaIsaFamily::HopperWgmmaTma => (
+            if facts.supports_pingpong && (req.persistent || req.uses_clc) && req.m >= 128 {
+                vec![0, 64, 128]
+            } else {
+                vec![64, 128]
+            },
+            8,
+            256,
+            128 * 256,
+            dtype.wgmma_k(),
+            8,
+        ),
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
             // `derive_mma_sync_tile` bounds `(tile_m, tile_n)` solely by area and alignment
             // (`tile_m % 32 == 0`, `tile_n % n_align == 0`, `tile_m * tile_n <= max_area`).
@@ -381,12 +415,13 @@ fn rank_dense_gemm_tiles(
         u64::try_from(max_k).unwrap_or(u64::MAX)
     };
     for tile_m in m_sides {
-        let max_n = u64::from(n_cap).min(area_cap / u64::from(tile_m.max(1)));
+        let eff_m = if tile_m == 0 { 64 } else { tile_m };
+        let max_n = u64::from(n_cap).min(area_cap / u64::from(eff_m.max(1)));
         if req.requested_tile_n > 0 && u64::from(req.requested_tile_n) > max_n {
             continue;
         }
         for tile_n in sides(req.requested_tile_n, n_step, max_n) {
-            for tile_k in sides(req.requested_tile_k, step_k, deepest(tile_m, tile_n)) {
+            for tile_k in sides(req.requested_tile_k, step_k, deepest(eff_m, tile_n)) {
                 let asked = GemmPlanRequest {
                     requested_tile_m: tile_m,
                     requested_tile_n: tile_n,
@@ -2383,15 +2418,21 @@ mod tests {
         let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         let req = request(64, 64, 4096);
         let plan = derive_gemm_plan(req, facts).unwrap();
-        let padded = GemmLaunchPlan { tile_m: 2 * plan.tile_m, ..plan };
-        let (exact, wide) = (
+        let padded_n = GemmLaunchPlan { tile_n: 2 * plan.tile_n, ..plan };
+        let padded_m = GemmLaunchPlan { tile_m: 2 * plan.tile_m, ..plan };
+        let (exact, wide_n, wide_m) = (
             gemm_work(&req, &plan, facts.family, GemmReads::NONE).unwrap(),
-            gemm_work(&req, &padded, facts.family, GemmReads::NONE).unwrap(),
+            gemm_work(&req, &padded_n, facts.family, GemmReads::NONE).unwrap(),
+            gemm_work(&req, &padded_m, facts.family, GemmReads::NONE).unwrap(),
         );
-        assert!(wide.flops > exact.flops);
-        assert!(wide.shared_bytes > exact.shared_bytes);
+        assert!(wide_n.flops > exact.flops);
+        assert!(wide_n.shared_bytes > exact.shared_bytes);
+        // Hopper's A-box rule stages only `req.m` rows when `req.m < tile_m`, while tensor flops still pay tile_m.
+        assert!(wide_m.flops > exact.flops);
+        assert_eq!(wide_m.shared_bytes, exact.shared_bytes);
         // The operands and result cross device memory once whatever the tile.
-        assert_eq!(wide.device_bytes, exact.device_bytes);
+        assert_eq!(wide_n.device_bytes, exact.device_bytes);
+        assert_eq!(wide_m.device_bytes, exact.device_bytes);
     }
 
     fn rms_norm_spec(sm: TargetSm, cols: u32) -> RowNormSpec {

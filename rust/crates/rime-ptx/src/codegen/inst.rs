@@ -782,6 +782,7 @@ pub enum PtxInst<R = Reg> {
     /// `bar.sync id` over the whole CTA, or over the first `threads` arrivals.
     BarSync { id: u32, threads: Option<u32> },
     LdMatrix { trans: bool, dst: Vec<R>, addr: Addr<R> },
+    StMatrix { trans: bool, addr: Addr<R>, src: Vec<R> },
     MmaSync {
         k: u32,
         kind: Option<MmaSyncKind>,
@@ -811,6 +812,11 @@ pub enum PtxInst<R = Reg> {
     /// barrier at `bar` of its own CTA, or of every CTA of its cluster that `peers` names (`.multicast::cluster`, a mask
     /// of ranks), each at those offsets.
     TmaLoad { dst: Addr<R>, map: R, coords: Vec<Operand<R>>, bar: Addr<R>, peers: Option<Operand<R>> },
+    /// Tiled TMA store of the copy box at `coords` (innermost first) from shared memory at `src`
+    /// into the global tensor of `map`, tracked by the bulk async-group (`.bulk_group`).
+    TmaStore { map: R, coords: Vec<Operand<R>>, src: Addr<R> },
+    BulkCommit,
+    BulkWait { pending: u32, read: bool },
     /// 16-byte `cp.async`, zero-filled past `src_bytes`.
     CpAsync { dst: Addr<R>, src: Addr<R>, src_bytes: Option<Operand<R>> },
     CpAsyncCommit,
@@ -979,6 +985,11 @@ impl<R> PtxInst<R> {
                 let addr = addr.map(f);
                 PtxInst::LdMatrix { trans: *trans, dst: map_all(Def, dst, f), addr }
             }
+            Self::StMatrix { trans, addr, src } => PtxInst::StMatrix {
+                trans: *trans,
+                addr: addr.map(f),
+                src: map_all(Use, src, f),
+            },
             Self::MmaSync { k, kind, a_elem, b_elem, d, a, b, c, scales } => {
                 let (a, b, c) = (map_all(Use, a, f), map_all(Use, b, f), map_all(Use, c, f));
                 let scales = scales.as_deref().map(|[(sa, ia), (sb, ib)]| {
@@ -1026,6 +1037,13 @@ impl<R> PtxInst<R> {
                 bar: bar.map(f),
                 peers: peers.as_ref().map(|p| p.map(f)),
             },
+            Self::TmaStore { map, coords, src } => PtxInst::TmaStore {
+                map: f(Use, map),
+                coords: map_operands(coords, f),
+                src: src.map(f),
+            },
+            Self::BulkCommit => PtxInst::BulkCommit,
+            Self::BulkWait { pending, read } => PtxInst::BulkWait { pending: *pending, read: *read },
             Self::CpAsync { dst, src, src_bytes } => PtxInst::CpAsync {
                 dst: dst.map(f),
                 src: src.map(f),
@@ -1129,6 +1147,7 @@ impl<R> PtxInst<R> {
             Self::Scalar { srcs, .. } => srcs.iter_mut().collect(),
             Self::Load { addr, .. }
             | Self::LdMatrix { addr, .. }
+            | Self::StMatrix { addr, .. }
             | Self::Tcgen05Ld { addr, .. }
             | Self::Tcgen05St { addr, .. } => vec![&mut addr.base],
             Self::Store { addr, src, .. } | Self::RedGlobal { addr, src, .. } => {
@@ -1153,6 +1172,7 @@ impl<R> PtxInst<R> {
             Self::TmaLoad { dst, coords, bar, peers, .. } => {
                 once(&mut dst.base).chain(coords).chain(once(&mut bar.base)).chain(peers).collect()
             }
+            Self::TmaStore { coords, src, .. } => coords.iter_mut().chain(once(&mut src.base)).collect(),
             Self::CpAsync { dst, src, src_bytes } => {
                 [&mut dst.base, &mut src.base].into_iter().chain(src_bytes).collect()
             }
@@ -1182,6 +1202,8 @@ impl<R> PtxInst<R> {
             | Self::ClusterWait
             | Self::CpAsyncCommit
             | Self::CpAsyncWait { .. }
+            | Self::BulkCommit
+            | Self::BulkWait { .. }
             | Self::WgmmaFence
             | Self::WgmmaCommit
             | Self::WgmmaWait { .. }
@@ -1230,6 +1252,9 @@ impl<R> PtxInst<R> {
                 | Self::ProxyFence
                 | Self::MbarInitFence
                 | Self::TmaLoad { .. }
+                | Self::TmaStore { .. }
+                | Self::BulkCommit
+                | Self::BulkWait { .. }
                 | Self::CpAsync { .. }
                 | Self::CpAsyncCommit
                 | Self::CpAsyncWait { .. }
@@ -1250,6 +1275,7 @@ impl<R> PtxInst<R> {
                 | Self::VoteBallot { .. }
                 | Self::BarWarpSync { .. }
                 | Self::LdMatrix { .. }
+                | Self::StMatrix { .. }
                 | Self::MmaSync { .. }
                 | Self::ClusterArrive
                 | Self::ClusterWait
@@ -1306,6 +1332,11 @@ impl<R> PtxInst<R> {
                 dst.len(),
                 if *trans { ".trans" } else { "" }
             ),
+            Self::StMatrix { trans, src, .. } => format!(
+                "stmatrix.sync.aligned.m8n8.x{}{}.shared.b16",
+                src.len(),
+                if *trans { ".trans" } else { "" }
+            ),
             Self::MmaSync { k, kind: None, a_elem, b_elem, .. } => format!(
                 "mma.sync.aligned.m16n8k{k}.row.col.f32.{}.{}.f32",
                 a_elem.text(),
@@ -1342,6 +1373,13 @@ impl<R> PtxInst<R> {
                 "cp.async.bulk.tensor.{}d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster",
                 coords.len()
             ),
+            Self::TmaStore { coords, .. } => format!(
+                "cp.async.bulk.tensor.{}d.global.shared::cta.bulk_group",
+                coords.len()
+            ),
+            Self::BulkCommit => "cp.async.bulk.commit_group".into(),
+            Self::BulkWait { read: true, .. } => "cp.async.bulk.wait_group.read".into(),
+            Self::BulkWait { read: false, .. } => "cp.async.bulk.wait_group".into(),
             Self::CpAsync { .. } => "cp.async.cg.shared.global".into(),
             Self::CpAsyncCommit => "cp.async.commit_group".into(),
             Self::CpAsyncWait { .. } => "cp.async.wait_group".into(),
@@ -1451,6 +1489,7 @@ impl<R: Display> Display for PtxInst<R> {
             Self::BarSync { id, threads: None } => write!(f, " {id}"),
             Self::BarSync { id, threads: Some(threads) } => write!(f, " {id}, {threads}"),
             Self::LdMatrix { dst, addr, .. } => write!(f, " {}, {addr}", Tuple(dst)),
+            Self::StMatrix { addr, src, .. } => write!(f, " {addr}, {}", Tuple(src)),
             Self::MmaSync { d, a, b, c, scales, .. } => {
                 write!(f, " {}, {}, {}, {}", Tuple(d), Tuple(a), Tuple(b), Tuple(c))?;
                 if let Some(scales) = scales {
@@ -1472,6 +1511,10 @@ impl<R: Display> Display for PtxInst<R> {
             Self::TmaLoad { dst, map, coords, bar, peers: Some(peers) } => {
                 write!(f, " {dst}, [{map}, {}], {bar}, {peers}", Tuple(coords))
             }
+            Self::TmaStore { map, coords, src } => {
+                write!(f, " [{map}, {}], {src}", Tuple(coords))
+            }
+            Self::BulkWait { pending, .. } => write!(f, " {pending}"),
             Self::CpAsync { dst, src, src_bytes: None } => write!(f, " {dst}, {src}, 16"),
             Self::CpAsync { dst, src, src_bytes: Some(bytes) } => {
                 write!(f, " {dst}, {src}, 16, {bytes}")
@@ -1515,6 +1558,7 @@ impl<R: Display> Display for PtxInst<R> {
             | Self::ClusterArrive
             | Self::ClusterWait
             | Self::CpAsyncCommit
+            | Self::BulkCommit
             | Self::WgmmaFence
             | Self::WgmmaCommit
             | Self::Tcgen05Relinquish { .. }
@@ -1973,6 +2017,11 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
             dst: args.regs()?,
             addr: args.addr()?,
         }),
+        ("stmatrix", _) => Some(PtxInst::StMatrix {
+            trans: opcode.contains(".trans."),
+            addr: args.addr()?,
+            src: args.regs()?,
+        }),
         ("setmaxnreg", _) => Some(PtxInst::SetMaxNReg {
             raise: opcode.starts_with("setmaxnreg.inc."),
             count: args.count()?,
@@ -2033,6 +2082,16 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
             }
             let src_bytes = if args.is_empty() { None } else { Some(args.operand()?) };
             Some(PtxInst::CpAsync { dst, src, src_bytes })
+        }
+        (_, "cp.async.bulk.commit_group") => Some(PtxInst::BulkCommit),
+        (_, "cp.async.bulk.wait_group") => Some(PtxInst::BulkWait { pending: args.count()?, read: false }),
+        (_, "cp.async.bulk.wait_group.read") => Some(PtxInst::BulkWait { pending: args.count()?, read: true }),
+        ("cp", _) if opcode.starts_with("cp.async.bulk.tensor.") && opcode.contains(".global.shared::cta.") => {
+            let Arg::Tile(map, coords) = args.left.next()? else {
+                return None;
+            };
+            let src = args.addr()?;
+            Some(PtxInst::TmaStore { map, coords, src })
         }
         ("cp", _) if opcode.starts_with("cp.async.bulk.tensor.") => {
             let dst = args.addr()?;

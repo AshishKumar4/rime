@@ -1008,6 +1008,8 @@ fn build_gmm_hopper(
     body.push(format!("div.u32 %r_kt, %r_kt, {tile_k};"));
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
+    body.push("and.b32 %r_twg, %r_tid, 127;".into());
+    body.push("setp.lt.u32 %p_rel, %r_twg, 1;".into());
     body.push("shr.u32 %r_wg, %r_tid, 7;".into());
     body.push("mov.u32 %r_cx, %ctaid.x;".into());
     body.push("shl.b32 %r_t16, %r_tid, 4;".into());
@@ -1025,7 +1027,7 @@ fn build_gmm_hopper(
         let off = s * 8;
         body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars + {off}], {full_arrivals};"));
         body.push(format!(
-            "mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {consumer_threads};"
+            "mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {consumer_wgs};"
         ));
         staging.emit_bar_init(&mut body, s);
     }
@@ -1214,7 +1216,6 @@ fn build_gmm_hopper(
     body.push(format!("setmaxnreg.inc.sync.aligned.u32 {cons_inc_regs};"));
     body.push("sub.u32 %r_cwg, %r_wg, 1;".into());
     body.push(format!("mul.lo.u32 %r_cwg_a, %r_cwg, {cwg_a_stride_bytes};"));
-    body.push("and.b32 %r_twg, %r_tid, 127;".into());
     body.push("shr.u32 %r_w4, %r_twg, 5;".into());
     body.push("and.b32 %r_ln, %r_twg, 31;".into());
     body.push("shr.u32 %r_grp, %r_ln, 2;".into());
@@ -1432,7 +1433,7 @@ fn build_gmm_hopper(
         PtxRegDecl::named(
             PtxType::Pred,
             &[
-                "%p_t0", "%p_aux", "%p_a0", "%p_prod", "%p_gdone", "%p_empty", "%p_tdone",
+                "%p_t0", "%p_rel", "%p_aux", "%p_a0", "%p_prod", "%p_gdone", "%p_empty", "%p_tdone",
                 "%p_kdone", "%p_wait", "%p_held", "%p_wrap", "%p_r0_ok",
                 "%p_r1_ok", "%p_col_ok", "%p_store", "%p_ps0", "%p_sig_zero", "%p_v", "%p_r_in",
                 "%p_k_in",
@@ -1523,7 +1524,6 @@ fn emit_promote_step(
     n_groups: u32,
     (is_gated, has_gather, first, tiled): (bool, bool, bool, bool),
 ) {
-    body.push("and.b32 %r_twg, %r_tid, 127;".into());
     body.push("shr.u32 %r_w4, %r_twg, 5;".into());
     body.push("and.b32 %r_ln, %r_twg, 31;".into());
     body.push("shr.u32 %r_grp, %r_ln, 2;".into());
@@ -4194,6 +4194,8 @@ fn build_tgmm_hopper(
     body.push("mul.lo.u32 %r_total_tiles, %r_tiles_per_sg, %r_G;".into());
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
+    body.push("and.b32 %r_twg, %r_tid, 127;".into());
+    body.push("setp.lt.u32 %p_rel, %r_twg, 1;".into());
     body.push("mov.u32 %r_cx, %ctaid.x;".into());
     body.push("mov.u64 %rd_smem, smem_pool;".into());
     body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
@@ -4205,7 +4207,7 @@ fn build_tgmm_hopper(
     for s in 0..stages {
         let off = s * 8;
         body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars + {off}], {full_arrivals};"));
-        body.push(format!("mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {consumer_threads};"));
+        body.push(format!("mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {consumer_wgs};"));
         if tma {
             body.push(format!("mbarrier.init.shared::cta.b64 [%r_tmad_bars + {off}], 1;"));
         }
@@ -4455,7 +4457,7 @@ fn build_tgmm_hopper(
             PtxType::Pred,
             &[
                 "%p_tdone", "%p_kdone", "%p_v", "%p_r_in", "%p_k_in", "%p_wrap", "%p_r0_ok", "%p_r1_ok", "%p_col_ok",
-                "%p_store", "%p_sp0", "%p_t0", "%p_mz", "%p_cons", "%p_wait", "%p_held",
+                "%p_store", "%p_sp0", "%p_t0", "%p_rel", "%p_mz", "%p_cons", "%p_wait", "%p_held",
             ],
         ),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
@@ -4471,7 +4473,7 @@ fn build_tgmm_hopper(
                 "%r_full_bars", "%r_empty_bars", "%r_tmad_bars", "%r_g", "%r_rem0", "%r_sp", "%r_rem1", "%r_mt", "%r_nt", "%r_nbase",
                 "%r_kbase", "%r_gstart", "%r_gend", "%r_glen", "%r_sp_sz", "%r_sstart", "%r_send",
                 "%r_t", "%r_sbase", "%r_el", "%r_lr", "%r_lt", "%r_gc", "%r_gt", "%r_val",
-                "%r_soff", "%r_dst", "%r_tmp", "%r_da", "%r_db", "%r_slot", "%r_w4", "%r_ln",
+                "%r_soff", "%r_dst", "%r_tmp", "%r_da", "%r_db", "%r_slot", "%r_twg", "%r_w4", "%r_ln",
                 "%r_grp", "%r_pr", "%r_gr0", "%r_gr1", "%r_cbase", "%r_gcol", "%r_cvt", "%r_cwg", "%r_cwg_a",
                 "%r_bbase", "%r_bcol_u", "%r_mvalid", "%r_mz", "%r_mza", "%r_mzero", "%r_tld",
             ],

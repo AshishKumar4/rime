@@ -177,6 +177,7 @@ fn deciding(program: &Program<'_>) -> Vec<bool> {
             PtxInst::Load { addr, .. }
             | PtxInst::Store { addr, .. }
             | PtxInst::LdMatrix { addr, .. }
+            | PtxInst::StMatrix { addr, .. }
             | PtxInst::RedGlobal { addr, .. }
             | PtxInst::AtomSharedAddU32 { addr, .. }
             | PtxInst::AtomGlobalAddU32 { addr, .. }
