@@ -17,6 +17,15 @@ use crate::program::{Along, Binary, Body, Compare, Gather, Node, Op, Scatter, Sh
 
 use super::Maker;
 
+/// Where an update goes along a dimension of the operand: by the number of its start there, or, along a batch's, where
+/// the update is along the dimension of its own that the batch pairs it with, by its place among those its starts are
+/// along.
+#[derive(Clone, Copy)]
+enum Place {
+    Start(usize),
+    Own(usize),
+}
+
 /// How updates combined `by` this, of `element`, are to be put in one order: not at all, where they come to the same in
 /// any; by combining those of a place with each other first, where that comes to what combining them one by one with
 /// what is there does; or not in any way here.
@@ -52,16 +61,28 @@ impl Maker<'_> {
                 return Err(Error::unimplemented(format!("{why}, under deterministic ops")));
             }
         }
-        // The dimensions of the updates that their starts are along, in the starts' order; the operand's that a start
-        // places, and of those the ones a window is wide along; and the rest of the operand's.
+        // The dimensions of the updates that their starts are along, in the starts' order; the operand's that each
+        // update has one place along, by a start or by being of a batch, and of those the ones a window is wide along;
+        // and the rest of the operand's.
         let placed: Vec<usize> = scatter.starts.iter().flatten().copied().collect();
-        let indexed: Vec<usize> = (0..whole.dims.len()).filter(|dim| scatter.to[*dim].start.is_some()).collect();
-        let wide: Vec<usize> = indexed.iter().copied().filter(|dim| scatter.to[*dim].at.is_some()).collect();
-        let rest: Vec<usize> = (0..whole.dims.len()).filter(|dim| scatter.to[*dim].start.is_none()).collect();
-        let count: u64 = placed.iter().map(|dim| given.dims[*dim]).product();
+        let place = |dim: usize| match scatter.to[dim] {
+            Along { start: Some(nth), .. } => Some(Place::Start(nth)),
+            Along { start: None, at: Some(at), .. } => placed.iter().position(|own| *own == at).map(Place::Own),
+            Along { start: None, at: None, .. } => None,
+        };
+        let indexed: Vec<(usize, Place)> =
+            (0..whole.dims.len()).filter_map(|dim| place(dim).map(|place| (dim, place))).collect();
+        let wide: Vec<usize> = (indexed.iter())
+            .filter(|(dim, place)| matches!(place, Place::Start(_)) && scatter.to[*dim].at.is_some())
+            .map(|(dim, _)| *dim)
+            .collect();
+        let rest: Vec<usize> = (0..whole.dims.len()).filter(|dim| place(*dim).is_none()).collect();
+        let sizes: Vec<u64> = placed.iter().map(|dim| given.dims[*dim]).collect();
+        let count: u64 = sizes.iter().product();
         let spread: Vec<u64> = wide.iter().map(|dim| scatter.to[*dim].size).collect();
         let rows = count * spread.iter().product::<u64>();
-        if rows <= 1 || indexed.is_empty() || given.dims.contains(&0) {
+        // An operand of no elements is what it is, whatever goes into it.
+        if rows <= 1 || indexed.is_empty() || given.dims.contains(&0) || whole.dims.contains(&0) {
             return Ok(false);
         }
         // The updates as rows: those of each update along the dimensions its start places, one after another, each the
@@ -82,15 +103,17 @@ impl Maker<'_> {
         let starts = self.transpose(starts, start_order);
         let starts = self.reshape(starts, &[count, numbers]);
         let starts = self.convert(starts, Element::S64);
-        let places: u64 = indexed.iter().map(|dim| whole.dims[*dim]).product();
+        let places: u64 = indexed.iter().map(|(dim, _)| whole.dims[*dim]).product();
         let per_row = [&[count][..], &spread].concat();
         let (mut key, mut inside) = (self.all(Element::S64, &per_row, 0), self.all(Element::Pred, &[count], 1));
         let mut stride = places;
-        for dim in &indexed {
-            let Along { start, size, .. } = scatter.to[*dim];
-            let nth = start.unwrap_or_default() as u64;
+        for (dim, place) in &indexed {
+            let size = scatter.to[*dim].size;
             stride /= whole.dims[*dim];
-            let at = self.slice(starts, 1, (nth, nth + 1));
+            let at = match *place {
+                Place::Start(nth) => self.slice(starts, 1, (nth as u64, nth as u64 + 1)),
+                Place::Own(nth) => self.iota(Element::S64, &sizes, nth),
+            };
             let at = self.reshape(at, &[count]);
             let (low, high) = (self.all(Element::S64, &[count], 0), self.all(Element::S64, &[count], (whole.dims[*dim] - size) as i64));
             let (above, below) = (self.compare(Compare::Ge, at, low), self.compare(Compare::Le, at, high));
@@ -159,7 +182,7 @@ impl Maker<'_> {
         // Where each goes along each dimension a start places: past the end of the first where it goes nowhere.
         let mut stride = places;
         let mut along = Vec::with_capacity(indexed.len());
-        for (nth, dim) in indexed.iter().enumerate() {
+        for (nth, (dim, _)) in indexed.iter().enumerate() {
             stride /= whole.dims[*dim];
             let at = self.by(Binary::Divide, key, stride as i64);
             let at = if nth == 0 { at } else { self.by(Binary::Remainder, at, whole.dims[*dim] as i64) };
@@ -167,7 +190,7 @@ impl Maker<'_> {
         }
         let starts = self.concatenate(&along, 1);
         let mut to = scatter.to.clone();
-        for (nth, dim) in indexed.iter().enumerate() {
+        for (nth, (dim, _)) in indexed.iter().enumerate() {
             to[*dim] = Along { start: Some(nth), at: None, size: 1 };
         }
         let windowed = rest.iter().filter(|dim| scatter.to[**dim].at.is_some());

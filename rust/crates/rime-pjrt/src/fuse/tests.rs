@@ -2053,9 +2053,10 @@ fn a_long_product_sums_its_depth_in_one_part_where_runs_are_to_agree() {
 
 /// Updates of a scatter that go to one place, as an embedding's gradient's rows do, are added as their threads come to
 /// them, each into memory; where runs are to agree to the bit, in the order they are given, each place written once: no
-/// kernel adds into memory. So too where windows that start apart overlap, and where the last update of a place takes
-/// it. What is outside is left out, as it is otherwise. Updates that no order of combining them first can be found for
-/// are refused there.
+/// kernel adds into memory. So too where windows that start apart overlap, where the last update of a place takes it,
+/// and where each batch's updates go into its own part of the operand, as a batch of caches' rows are written. What is
+/// outside is left out, as it is otherwise. Updates that no order of combining them first can be found for are refused
+/// there.
 #[test]
 fn a_scatters_updates_to_one_place_are_combined_in_one_order_where_runs_are_to_agree() {
     let adds_into_memory = |compiled: &Compiled| {
@@ -2065,20 +2066,33 @@ fn a_scatters_updates_to_one_place_are_combined_in_one_order_where_runs_are_to_a
         });
         launched.flatten().any(|ptx| ptx.contains("red.global"))
     };
-    // Rows of an [8, 4] table at six starts; windows of four of a [10] line at three; then the last of each taking it.
+    // Rows of an [8, 4] table at six starts; windows of four of a [10] line at three; then the last of each taking it;
+    // and three rows of each of two batches into its [4, 3] part of a [2, 4, 3] operand, added or the last taking it.
     let rows = [Along { start: Some(0), at: None, size: 1 }, Along { start: None, at: Some(1), size: 4 }];
     let line = [Along { start: Some(0), at: Some(1), size: 4 }];
-    // The operand's extents, where each update goes, the updates' extents, and what they are combined by.
-    type Case<'a> = (&'a [u64], &'a [Along], [u64; 2], Option<Binary>);
-    let cases: [Case<'_>; 3] =
-        [(&[8, 4], &rows, [6, 4], Some(Binary::Add)), (&[10], &line, [3, 4], Some(Binary::Add)), (&[10], &line, [3, 4], None)];
-    for (seed, (dims, to, given, by)) in cases.into_iter().enumerate() {
+    let batch = [
+        Along { start: None, at: Some(0), size: 1 },
+        Along { start: Some(0), at: None, size: 1 },
+        Along { start: None, at: Some(2), size: 3 },
+    ];
+    let (one, batched) = ([Some(0), None], [Some(0), Some(1), None]);
+    // The operand's extents, where each update goes, the starts' extents and the updates' dimensions they are along,
+    // the updates' extents, and what they are combined by.
+    type Case<'a> = (&'a [u64], &'a [Along], (&'a [u64], &'a [Option<usize>]), &'a [u64], Option<Binary>);
+    let cases: [Case<'_>; 5] = [
+        (&[8, 4], &rows, (&[6, 1], &one), &[6, 4], Some(Binary::Add)),
+        (&[10], &line, (&[3, 1], &one), &[3, 4], Some(Binary::Add)),
+        (&[10], &line, (&[3, 1], &one), &[3, 4], None),
+        (&[2, 4, 3], &batch, (&[2, 3, 1], &batched), &[2, 3, 3], Some(Binary::Add)),
+        (&[2, 4, 3], &batch, (&[2, 3, 1], &batched), &[2, 3, 3], None),
+    ];
+    for (seed, (dims, to, (places, own), given, by)) in cases.into_iter().enumerate() {
         for deterministic in [false, true] {
             let mut maker = Maker::new(11 + seed as u64);
             let into = maker.param(Element::F32, dims);
-            let starts = maker.param(Element::S32, &[given[0], 1]);
-            let updates = maker.param(Element::F32, &given);
-            let scatter = Scatter { to: to.to_vec(), starts: vec![Some(0), None], by };
+            let starts = maker.param(Element::S32, places);
+            let updates = maker.param(Element::F32, given);
+            let scatter = Scatter { to: to.to_vec(), starts: own.to_vec(), by };
             let found = maker.op(0, Op::Scatter(scatter), &[into, starts, updates], (Element::F32, dims));
             let program = maker.returns(&[found]);
             let (compiled, found, want) = both_as(&program, &mut maker.random, B200, deterministic);
@@ -2101,6 +2115,34 @@ fn a_scatters_updates_to_one_place_are_combined_in_one_order_where_runs_are_to_a
     let refused = compile(program, &options, &on).expect_err("a refusal");
     assert_eq!(refused.code, crate::Code::Unimplemented, "{}", refused.message);
     assert!(refused.message.contains("in no one order"), "{}", refused.message);
+}
+
+/// A scatter into an operand of no places along a dimension its updates each go to one place of, as a hybrid decoder's
+/// cache of no tokens yet is written, puts every update outside: the result is the operand, with or without runs that
+/// are to agree to the bit.
+#[test]
+fn a_scatter_into_an_operand_of_nothing_is_that_operand() {
+    let (into, at, rows) = ("tensor<1x0x4xf32>", "tensor<1x2xi32>", "tensor<1x4xf32>");
+    let module = format!(
+        "\"builtin.module\"() ({{
+           \"func.func\"() <{{sym_name = \"main\", function_type = ({into}, {at}, {rows}) -> ({into}, {rows})}}> ({{
+             ^bb0(%into: {into}, %at: {at}, %rows: {rows}):
+             %written = \"stablehlo.scatter\"(%into, %at, %rows) <{{scatter_dimension_numbers = #stablehlo.scatter<
+               update_window_dims = [1], inserted_window_dims = [0, 1], scatter_dims_to_operand_dims = [0, 1],
+               index_vector_dim = 1>}}> ({{
+               ^bb0(%old: tensor<f32>, %new: tensor<f32>):
+               \"stablehlo.return\"(%new) : (tensor<f32>) -> ()
+             }}) : ({into}, {at}, {rows}) -> {into}
+             %doubled = \"stablehlo.add\"(%rows, %rows) : ({rows}, {rows}) -> {rows}
+             \"func.return\"(%written, %doubled) : ({into}, {rows}) -> ()
+           }}) : () -> ()
+         }}) : () -> ()"
+    );
+    let program = Program::read(module.as_bytes()).expect("a program");
+    for deterministic in [false, true] {
+        let (_, found, want) = both_as(&program, &mut Random(5), B200, deterministic);
+        assert!(found == want, "deterministic {deterministic}");
+    }
 }
 
 /// A stack that the caller lets go of, updated in place a layer at a time as a scanned decoder's cache is, is read a
