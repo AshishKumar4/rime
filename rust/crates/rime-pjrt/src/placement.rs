@@ -149,9 +149,9 @@ impl Recording<'_> {
             let own = if self.owners[id] == frame.id { self.memory[id] } else { Memory::Elsewhere };
             (own, self.exchanged.contains(&id))
         };
-        let (_, local, exchanged) = Placement::split(frame.ops, memory, turns);
+        let (_, mut local, mut exchanged) = Placement::split(frame.ops, memory, turns);
         let plan = Placement::make(&local, &exchanged).map_err(unplanned)?;
-        plan.check(&local, &exchanged).map_err(|why| Error::internal(why.to_string()))?;
+        plan.check(&mut local, &mut exchanged).map_err(|why| Error::internal(why.to_string()))?;
         let nth = self.plans.len();
         self.plans.push(plan);
         Ok(nth)

@@ -1060,7 +1060,7 @@ mod tests {
     /// Scratch that an exchange's buffers would share memory with, held before them and after, is priced beside them
     /// where they are in memory of their own: as large as one of it, beside theirs, as large as both.
     #[test]
-    fn the_buffers_of_an_exchange_are_priced_apart_from_scratch_they_would_share() {
+    fn the_buffers_of_an_exchange_lend_their_free_intervals_to_scratch() {
         let kib = Memory::Workspace { bytes: 1024, least: 1024 };
         let write = |tensor| Access { tensor, kind: AccessKind::Write { reads: false, all: true } };
         let read = |tensor| Access { tensor, kind: AccessKind::Read };
@@ -1077,9 +1077,13 @@ mod tests {
         assert_eq!(plan.bytes, 2048);
         let separate = [false, true, true, false];
         let memory = |id: usize| (graph.tensors[id], separate[id]);
-        let (_, local, exchanged) = rime_graph::placement::Placement::split(graph.ops, memory, []);
+        let (_, mut local, mut exchanged) = rime_graph::placement::Placement::split(graph.ops, memory, []);
         let packed = rime_graph::placement::Placement::make(&local, &exchanged).unwrap();
-        packed.check(&local, &exchanged).unwrap();
-        assert_eq!(packed.bytes().unwrap(), 3072);
+        let mut invalid = packed.clone();
+        invalid.borrowed.push(1);
+        assert!(invalid.check(&mut local.clone(), &mut exchanged.clone()).is_err());
+        packed.check(&mut local, &mut exchanged).unwrap();
+        assert_eq!(packed.bytes().unwrap(), plan.bound.bytes);
+        assert_eq!(packed.local.waits, plan.waits);
     }
 }

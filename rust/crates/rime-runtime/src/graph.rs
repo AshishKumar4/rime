@@ -331,13 +331,13 @@ impl StepPlan {
             (place, collective[id])
         };
         let turns = loops.iter().map(|(op, child)| (*op, &child.plan, &child.collective_plan));
-        let (used, program, apart) = Placement::split(ops, memory, turns);
+        let (used, mut program, mut apart) = Placement::split(ops, memory, turns);
         let placement = match placements {
             Some(plans) => plans.next().ok_or(Violation::Shape)?,
             None => Placement::make(&program, &apart)?,
         };
-        placement.check(&program, &apart)?;
-        let Placement { local: plan, exchanged: collective_plan } = placement;
+        placement.check(&mut program, &mut apart)?;
+        let Placement { local: plan, exchanged: collective_plan, .. } = placement;
         Ok(Self {
             program,
             plan,

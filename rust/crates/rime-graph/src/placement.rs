@@ -10,6 +10,9 @@ use crate::{Access, AccessKind, Memory, Plan, PlanError, Program, Violation, che
 pub struct Placement {
     pub local: Plan,
     pub exchanged: Plan,
+    /// Ordinary tensors placed in gaps in the registered allocation.
+    /// Checked against the projections before either plan can be used.
+    pub borrowed: Vec<usize>,
 }
 
 impl Placement {
@@ -58,12 +61,33 @@ impl Placement {
     /// The second packing shares the first's waits: changing the arena of
     /// private storage changes neither overlap nor access order.
     pub fn make(local: &Program, exchanged: &Program) -> Result<Self, PlanError> {
-        let local = crate::plan(local)?;
-        let exchanged = crate::plan::with_waits(exchanged, local.waits.clone())?;
-        Ok(Self { local, exchanged })
+        let mut plan = crate::plan(local)?;
+        let mut fixed = crate::plan::with_waits(exchanged, plan.waits.clone())?;
+        let mut borrowed = if plan.bytes == 0 { Vec::new() } else { crate::plan::lend(local, exchanged, &mut fixed)? };
+        if !borrowed.is_empty() {
+            let mut remaining = local.clone();
+            for &slot in &borrowed { remaining.tensors[slot] = Memory::Elsewhere; }
+            let smaller = crate::plan::with_waits(&remaining, plan.waits.clone())?;
+            if smaller.bytes < plan.bytes {
+                plan = smaller;
+            } else {
+                for slot in borrowed.drain(..) { fixed.offsets[slot] = 0; }
+            }
+        }
+        Ok(Self { local: plan, exchanged: fixed, borrowed })
     }
 
-    pub fn check(&self, local: &Program, exchanged: &Program) -> Result<(), Violation> {
+    /// Install the proposed assignment, then verify both placements against
+    /// their actual accesses. Only private ordinary workspace can move.
+    pub fn check(&self, local: &mut Program, exchanged: &mut Program) -> Result<(), Violation> {
+        for &slot in &self.borrowed {
+            let a = local.tensors.get_mut(slot).ok_or(Violation::Shape)?;
+            let b = exchanged.tensors.get_mut(slot).ok_or(Violation::Shape)?;
+            if !matches!((*a, *b), (Memory::Workspace { .. }, Memory::Elsewhere)) {
+                return Err(Violation::Shape);
+            }
+            std::mem::swap(a, b);
+        }
         check(local, &self.local)?;
         check(exchanged, &self.exchanged)?;
         if self.local.waits != self.exchanged.waits {
