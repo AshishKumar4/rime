@@ -248,7 +248,8 @@ pub enum ProtocolAction {
     TmemAlloc { columns: u32 },
     /// `tcgen05.relinquish_alloc_permit.cta_group::{1,2}`
     TmemRelinquishPermit,
-    /// `fence.proxy.async.shared::cta` (establishes mbarrier init and generic-store async visibility)
+    /// `fence.mbarrier_init.release.cluster` and `fence.proxy.async.shared::cta` before the block meets: the barriers'
+    /// initialization, and the generic stores before it, made visible to the async proxy that completes and reads them
     ProxyFence,
     /// Generic SMEM write into a staged slot (requires `ProxyFence` before async MMA/TMA read).
     GenericSmemWrite { slot: u32 },
