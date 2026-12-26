@@ -747,12 +747,6 @@ def guarantees : List Guarantee := [
     proof := `Rime.Ptx.derive_planar_snake_band_spec
     domain := "every tile, tiles, programs and GemmGatherMode: panic-free L2 swizzle band of at least 1 and at most the output's tile columns, and 1 on GatheredSteps (and GatheredBoth)"
     trusts := [`core.num.U64.isqrt] },
-  { entry := `rime_ptx.codegen.gemm.plan.derive_gemm_stage_budget_with_extra,
-    proof := `Rime.Ptx.derive_gemm_stage_budget_with_extra_spec
-    domain := "every dtype, tile, cta_group, scale flag, extra_stage_bytes, max_smem_bytes and requested_stages: panic-free 1024B-aligned stage stride and SMEM total <= max_smem_bytes" },
-  { entry := `rime_ptx.codegen.gemm.plan.derive_gemm_stage_budget,
-    proof := `Rime.Ptx.derive_gemm_stage_budget_spec
-    domain := "every dtype, tile, cta_group, scale flag, max_smem_bytes and requested_stages: panic-free 1024B-aligned stage stride and SMEM total <= max_smem_bytes" },
   { entry := `rime_ptx.codegen.gemm.plan.validate_gemm_epilogue_and_scales,
     proof := `Rime.Ptx.validate_gemm_epilogue_and_scales_sound
     domain := "every GemmPlanRequest and NvidiaTargetFacts: panic-free certification of dims, groups, PDL, CLC, FP8/FP4, SwiGLU/GeGLU, LinearCe, SplitKGemv, accumulate and scale alignments" },

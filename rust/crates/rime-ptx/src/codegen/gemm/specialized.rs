@@ -3895,11 +3895,10 @@ mod tests {
         assert!(tgmm_k.ptx_text.contains(".reqnctapercluster 2, 1, 1"));
     }
 
-    /// A B300 kernel gradient whose rows TMA loads as they lie multiplies one CTA's 128 x 256 tiles, which ran 3.2 to
-    /// 3.5 times a pair's 256 x 128 there; one whose steps are gathered still pairs, and one narrower than 256
-    /// columns takes them all.
+    /// A B300 kernel gradient whose rows lie MN-major in its stages, gathered or not, multiplies one CTA's 128 x 256
+    /// tiles; one narrower than 256 columns takes 128, and one asking for 256 rows a tile pairs.
     #[test]
-    fn a_kernel_gradient_whose_rows_lie_multiplies_one_ctas_wide_tiles() {
+    fn a_kernel_gradient_whose_rows_lie_mn_major_multiplies_one_ctas_wide_tiles() {
         let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let req = GemmPlanRequest {
             kind: GemmKernelKind::GroupedTgmm,
@@ -3930,6 +3929,15 @@ mod tests {
         assert_eq!((narrow.tile_m, narrow.tile_n, narrow.uses_cta_group_2), (128, 128, false));
         let gathered =
             derive_gemm_plan(GemmPlanRequest { gather_mode: GemmGatherMode::GatheredSteps, ..req }, b300).unwrap();
-        assert!(gathered.uses_cta_group_2);
+        assert_eq!(
+            (gathered.tile_m, gathered.tile_n, gathered.cluster_ctas, gathered.uses_cta_group_2),
+            (128, 256, 1, false)
+        );
+        let paired = derive_gemm_plan(
+            GemmPlanRequest { gather_mode: GemmGatherMode::GatheredSteps, requested_tile_m: 256, ..req },
+            b300,
+        )
+        .unwrap();
+        assert!(paired.uses_cta_group_2);
     }
 }

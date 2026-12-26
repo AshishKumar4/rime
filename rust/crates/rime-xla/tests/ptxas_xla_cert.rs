@@ -3737,7 +3737,9 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ScalarU32(4096),
             ],
         },
-        // B300 dense `b_layout="kn"` (`B[K, N]` zero-copy MN-major TMA + tcgen05) and grouped `gmm` KN.
+        // B300 dense `b_layout="kn"` (`B[K, N]` zero-copy MN-major TMA + tcgen05) and grouped `gmm` KN. The dense
+        // product's few output tiles split its depth through FP32 sums (the split pair's first launch, B read as it
+        // lies), a finish rounding them to bf16.
         CertCase {
             label: "gemm_bf16_b_layout_kn_b300",
             composite: COMPOSITE_STAGE4_GEMM,
@@ -3758,6 +3760,11 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             expect_bindings: vec![
                 Operand(0),
                 Operand(1),
+                KernelArgBinding::Scratch { index: 0, byte_offset: 0 },
+                ScalarU32(512),
+                ScalarU32(256),
+                ScalarU32(1024),
+                KernelArgBinding::Scratch { index: 0, byte_offset: 0 },
                 Res(0),
                 ScalarU32(512),
                 ScalarU32(256),

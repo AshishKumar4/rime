@@ -45,6 +45,10 @@ pub(crate) struct RingSkeleton {
 /// before thread 0 (`%p_t0`) frees the slot for them.
 pub(crate) const CONSUMERS: (u32, u32) = (1, 128);
 
+/// The two warps of a warp-specialized tcgen05 ring that copy what TMA does not load (`staging::SETTLE_THREADS`),
+/// which meet at named barrier 2 around rewriting what they all read (a gathered A's rows, a tile's once).
+pub(crate) const AUX_STAGERS: (u32, u32) = (2, 64);
+
 /// One side of a warp-specialized ring as printed, which its kernel's body checks its sync ops against
 /// (`sync_check`): its ring, and what the side does each step.
 #[derive(Clone, Debug, PartialEq, Eq)]

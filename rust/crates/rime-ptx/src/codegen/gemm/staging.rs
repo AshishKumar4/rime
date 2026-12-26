@@ -1448,6 +1448,12 @@ impl<'a> Staging<'a> {
         }
     }
 
+    /// Bytes of the barriers [`emit_bars`](Self::emit_bars) lays from its offset on: each raw slot's that its rows
+    /// have come, and that they have moved on where the fetching warp waits for that.
+    pub(crate) fn bar_bytes(&self) -> u32 {
+        8 * self.stages * (u32::from(!self.is_empty()) + u32::from(self.waits_for_slots()))
+    }
+
     /// Whether the fetching warp waits for a raw slot to be free, and not for the products to have read the stage.
     pub(crate) fn waits_for_slots(&self) -> bool {
         !self.is_empty() && !self.beside_tma
