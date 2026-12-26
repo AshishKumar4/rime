@@ -645,8 +645,9 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
         if plan.warps_per_block == 1 {
             body.push("mov.u32 %r_row, %ctaid.x;".into());
         } else {
+            body.push("mov.u32 %r_cta, %ctaid.x;".into());
             body.push(format!(
-                "mad.lo.u32 %r_row, %ctaid.x, {}, %r_warp;",
+                "mad.lo.u32 %r_row, %r_cta, {}, %r_warp;",
                 plan.warps_per_block
             ));
         }
