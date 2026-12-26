@@ -3444,11 +3444,9 @@ mod tests {
 
     #[test]
     fn a_hopper_tile_of_128_rows_asked_for_is_one_tile_both_warpgroups_multiply_behavioral_ptx_eval() {
-        // Row 19609: a persistent dense product on Hopper asked for 128-row tiles (as CM02 asks for each candidate)
-        // multiplies each with both consumer warpgroups at once, its columns of B read once for both, not as two
-        // ping-pong tiles of 64 rows; B N-minor, as a framework's kernel lies, read by `wgmma` transposed. Every product
-        // is exact past the tails of M, N and K.
-        use crate::codegen::machine::launch::{ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid};
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid,
+        };
         use crate::codegen::tma::BufferDType;
 
         let mut facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
@@ -3490,22 +3488,26 @@ mod tests {
             .grid();
         let params: Vec<(&str, ParamVal)> = kernel.module.kernels[0].params.iter().enumerate()
             .map(|(index, param)| {
-                let tma = |buf: usize, rows: usize, cols: usize| {
+                let tma = |buf: usize, rows: usize, cols: usize, eb: u32| {
                     let expected = kernel.formal_abi.tma_expectations.iter()
                         .find(|expected| usize::from(expected.param_index) == index)
                         .unwrap_or_else(|| panic!("no map for {}", param.name));
-                    ParamVal::Tma2d {
-                        buf,
-                        rows: rows as u32,
-                        cols: cols as u32,
-                        box_rows: expected.box_dim[1],
-                        box_cols: expected.box_dim[0],
-                        elem_bytes: 2,
-                    }
+                    ParamVal::Swizzled(
+                        Box::new(ParamVal::Tma2d {
+                            buf,
+                            rows: rows as u32,
+                            cols: cols as u32,
+                            box_rows: expected.box_dim[1],
+                            box_cols: expected.box_dim[0],
+                            elem_bytes: eb,
+                        }),
+                        expected.swizzle,
+                    )
                 };
                 let bound = match param.name.as_str() {
-                    "tmap_a" => tma(0, m, k),
-                    "tmap_b" => tma(1, k, n),
+                    "tmap_a" => tma(0, m, k, 2),
+                    "tmap_b" => tma(1, k, n, 2),
+                    "tmap_out" => tma(2, m, n, 4),
                     "p_a" => ParamVal::Buf(0),
                     "p_b" => ParamVal::Buf(1),
                     "p_out" => ParamVal::Buf(2),
@@ -3542,7 +3544,9 @@ mod tests {
         // ring of three slots and seven steps (the last part of one), across tiles a CTA takes in turn: ping-pong tiles
         // of 64 rows (its own tile), and tiles of 128 both consumer warpgroups multiply (asked for), on B N-minor.
         // Every product is exact past the tails of M, N and K.
-        use crate::codegen::machine::launch::{ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid};
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid,
+        };
         use crate::codegen::tma::BufferDType;
 
         let mut facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
@@ -3586,22 +3590,26 @@ mod tests {
                 .grid();
             let params: Vec<(&str, ParamVal)> = kernel.module.kernels[0].params.iter().enumerate()
                 .map(|(index, param)| {
-                    let tma = |buf: usize, rows: usize, cols: usize| {
+                    let tma = |buf: usize, rows: usize, cols: usize, eb: u32| {
                         let expected = kernel.formal_abi.tma_expectations.iter()
                             .find(|expected| usize::from(expected.param_index) == index)
                             .unwrap_or_else(|| panic!("no map for {}", param.name));
-                        ParamVal::Tma2d {
-                            buf,
-                            rows: rows as u32,
-                            cols: cols as u32,
-                            box_rows: expected.box_dim[1],
-                            box_cols: expected.box_dim[0],
-                            elem_bytes: 2,
-                        }
+                        ParamVal::Swizzled(
+                            Box::new(ParamVal::Tma2d {
+                                buf,
+                                rows: rows as u32,
+                                cols: cols as u32,
+                                box_rows: expected.box_dim[1],
+                                box_cols: expected.box_dim[0],
+                                elem_bytes: eb,
+                            }),
+                            expected.swizzle,
+                        )
                     };
                     let bound = match param.name.as_str() {
-                        "tmap_a" => tma(0, m, k),
-                        "tmap_b" => tma(1, k, n),
+                        "tmap_a" => tma(0, m, k, 2),
+                        "tmap_b" => tma(1, k, n, 2),
+                        "tmap_out" => tma(2, m, n, 4),
                         "p_a" => ParamVal::Buf(0),
                         "p_b" => ParamVal::Buf(1),
                         "p_out" => ParamVal::Buf(2),
@@ -4441,12 +4449,29 @@ mod tests {
         for (g, c) in h_grid.iter().zip(h_k.formal_abi.required_cluster.iter()) {
             assert_eq!(g % c, 0);
         }
+        let h_out_exp = h_k.formal_abi.tma_expectations.iter().find(|e| e.param_index == 2);
+        let h_out_binding = match h_out_exp {
+            Some(exp) => {
+                let swz = match exp.swizzle {
+                    crate::codegen::tma::TmaSwizzle::B128 => SwizzleMode::B128,
+                    crate::codegen::tma::TmaSwizzle::B64 => SwizzleMode::B64,
+                    crate::codegen::tma::TmaSwizzle::B32 => SwizzleMode::B32,
+                    _ => SwizzleMode::None,
+                };
+                let spec = derive_tma_2d_descriptor(
+                    256, 128, true, exp.box_dim[1], exp.box_dim[0], MmaDType::Bf16, TargetSm::Sm90a, swz,
+                )
+                .unwrap();
+                Kpb::TmaOutput { ret_index: 0, spec }
+            }
+            None => Kpb::DeviceRet(0),
+        };
         validate_stage4_launch_against_abi(
             &h_k.formal_abi,
             &[
                 Kpb::TmaInput { arg_index: 0, spec: htma_a },
                 Kpb::TmaInput { arg_index: 1, spec: htma_b },
-                Kpb::DeviceRet(0),
+                h_out_binding,
                 Kpb::ScalarU32(256),
                 Kpb::ScalarU32(128),
                 Kpb::ScalarU32(192),
@@ -4467,6 +4492,23 @@ mod tests {
         let h_b: Vec<f32> = (0..128 * 192)
             .map(|i| bf16_to_f32(f32_to_bf16((((i * 9 + 3) % 11) as f32 - 5.0) * 0.0625)))
             .collect();
+        let h_out_param = match h_out_exp {
+            Some(exp) => (
+                "tmap_out",
+                ParamVal::Swizzled(
+                    Box::new(ParamVal::Tma2d {
+                        buf: 2,
+                        rows: 256,
+                        cols: 128,
+                        box_rows: exp.box_dim[1],
+                        box_cols: exp.box_dim[0],
+                        elem_bytes: 2,
+                    }),
+                    exp.swizzle,
+                ),
+            ),
+            None => ("p_out", ParamVal::Buf(2)),
+        };
         let h_params = [
             (
                 "tmap_a",
@@ -4490,7 +4532,7 @@ mod tests {
                     elem_bytes: 2,
                 },
             ),
-            ("p_out", ParamVal::Buf(2)),
+            h_out_param,
             ("p_m", ParamVal::U32(256)),
             ("p_n", ParamVal::U32(128)),
             ("p_k", ParamVal::U32(192)),
@@ -7344,22 +7386,26 @@ mod tests {
             assert!(!tma || target_sm != TargetSm::Sm80);
             let params: Vec<(&str, ParamVal)> = kernel.module.kernels[0].params.iter().enumerate()
                 .map(|(index, param)| {
-                    let tma = |buf: usize, rows: usize, cols: usize| {
+                    let tma = |buf: usize, rows: usize, cols: usize, eb: u32| {
                         let expected = kernel.formal_abi.tma_expectations.iter()
                             .find(|expected| usize::from(expected.param_index) == index)
                             .unwrap_or_else(|| panic!("{target_sm:?}: no map for {}", param.name));
-                        ParamVal::Tma2d {
-                            buf,
-                            rows: rows as u32,
-                            cols: cols as u32,
-                            box_rows: expected.box_dim[1],
-                            box_cols: expected.box_dim[0],
-                            elem_bytes: 2,
-                        }
+                        ParamVal::Swizzled(
+                            Box::new(ParamVal::Tma2d {
+                                buf,
+                                rows: rows as u32,
+                                cols: cols as u32,
+                                box_rows: expected.box_dim[1],
+                                box_cols: expected.box_dim[0],
+                                elem_bytes: eb,
+                            }),
+                            expected.swizzle,
+                        )
                     };
                     let bound = match param.name.as_str() {
-                        "tmap_a" => tma(0, m, k),
-                        "tmap_b" => tma(1, n, k),
+                        "tmap_a" => tma(0, m, k, 2),
+                        "tmap_b" => tma(1, n, k, 2),
+                        "tmap_out" => tma(2, m, n, 4),
                         "p_a" => ParamVal::Buf(0),
                         "p_b" => ParamVal::Buf(1),
                         "p_out" => ParamVal::Buf(2),
@@ -7810,14 +7856,17 @@ mod tests {
                         let expected = kernel.formal_abi.tma_expectations.iter()
                             .find(|expected| usize::from(expected.param_index) == param)
                             .unwrap_or_else(|| panic!("{what}: no map for parameter {param}"));
-                        ParamVal::Tma2d {
-                            buf,
-                            rows: rows as u32,
-                            cols: cols as u32,
-                            box_rows: expected.box_dim[1],
-                            box_cols: expected.box_dim[0],
-                            elem_bytes: 2,
-                        }
+                        ParamVal::Swizzled(
+                            Box::new(ParamVal::Tma2d {
+                                buf,
+                                rows: rows as u32,
+                                cols: cols as u32,
+                                box_rows: expected.box_dim[1],
+                                box_cols: expected.box_dim[0],
+                                elem_bytes: if buf == 3 { 4 } else { 2 },
+                            }),
+                            expected.swizzle,
+                        )
                     };
                     let params: Vec<(&str, ParamVal)> = kernel.module.kernels[0].params.iter().enumerate()
                         .map(|(index, param)| {
@@ -7825,6 +7874,7 @@ mod tests {
                                 "tmap_a" => tma(0, index, m, k),
                                 "tmap_b" => tma(1, index, rows, cols),
                                 "tmap_b1" => tma(2, index, rows, cols),
+                                "tmap_out" => tma(3, index, m, half),
                                 "p_a" => ParamVal::Buf(0),
                                 "p_b" => ParamVal::Buf(1),
                                 "p_b1" => ParamVal::Buf(2),
@@ -7992,12 +8042,30 @@ mod tests {
         assert!(k_h.uses_tma && k_h.ptx_text.contains(", 1, 1, 1, 0, 1;"));
         let ha_exp = k_h.formal_abi.tma_expectations[0];
         let hb_exp = k_h.formal_abi.tma_expectations[1];
+        let ho_exp = k_h.formal_abi.tma_expectations.iter().find(|e| e.param_index == 2);
         let ha: Vec<f32> = (0..64 * 64)
             .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 2) % 11) as f32 - 5.0) * 0.125)))
             .collect();
         let hb: Vec<f32> = (0..64 * 64)
             .map(|i| bf16_to_f32(f32_to_bf16((((i * 9 + 3) % 15) as f32 - 7.0) * 0.125)))
             .collect();
+        let h_out_param = match ho_exp {
+            Some(exp) => (
+                "tmap_out",
+                ParamVal::Swizzled(
+                    Box::new(ParamVal::Tma2d {
+                        buf: 2,
+                        rows: 64,
+                        cols: 64,
+                        box_rows: exp.box_dim[1],
+                        box_cols: exp.box_dim[0],
+                        elem_bytes: 2,
+                    }),
+                    exp.swizzle,
+                ),
+            ),
+            None => ("p_out", ParamVal::Buf(2)),
+        };
         let h_res = run_ptx_grid(
             &k_h.ptx_text,
             [1, 1],
@@ -8026,7 +8094,7 @@ mod tests {
                         elem_bytes: 2,
                     },
                 ),
-                ("p_out", ParamVal::Buf(2)),
+                h_out_param,
                 ("p_m", ParamVal::U32(64)),
                 ("p_n", ParamVal::U32(64)),
                 ("p_k", ParamVal::U32(64)),
@@ -10185,22 +10253,26 @@ mod tests {
                     .grid();
                 let params: Vec<(&str, ParamVal)> = kernel.module.kernels[0].params.iter().enumerate()
                     .map(|(index, param)| {
-                        let tma = |buf: usize, rows: usize| {
+                        let tma = |buf: usize, rows: usize, cols: usize, eb: u32| {
                             let expected = kernel.formal_abi.tma_expectations.iter()
                                 .find(|expected| usize::from(expected.param_index) == index)
                                 .unwrap_or_else(|| panic!("{what}: no map for {}", param.name));
-                            ParamVal::Tma2d {
-                                buf,
-                                rows: rows as u32,
-                                cols: k as u32,
-                                box_rows: expected.box_dim[1],
-                                box_cols: expected.box_dim[0],
-                                elem_bytes: 2,
-                            }
+                            ParamVal::Swizzled(
+                                Box::new(ParamVal::Tma2d {
+                                    buf,
+                                    rows: rows as u32,
+                                    cols: cols as u32,
+                                    box_rows: expected.box_dim[1],
+                                    box_cols: expected.box_dim[0],
+                                    elem_bytes: eb,
+                                }),
+                                expected.swizzle,
+                            )
                         };
                         let bound = match param.name.as_str() {
-                            "tmap_a" => tma(0, m),
-                            "tmap_b" => tma(1, n),
+                            "tmap_a" => tma(0, m, k, 2),
+                            "tmap_b" => tma(1, n, k, 2),
+                            "tmap_out" => tma(2, m, n, 4),
                             "p_a" => ParamVal::Buf(0),
                             "p_b" => ParamVal::Buf(1),
                             "p_out" => ParamVal::Buf(2),
@@ -10284,11 +10356,16 @@ mod tests {
                 let found = box_of(param);
                 ParamVal::Tma2d { buf, rows: rows as u32, cols: k as u32, box_rows: found[1], box_cols: found[0], elem_bytes: 2 }
             };
+            let tma_out = |buf: usize, rows: usize, cols: usize, elem_bytes: u32, param: &str| {
+                let found = box_of(param);
+                ParamVal::Tma2d { buf, rows: rows as u32, cols: cols as u32, box_rows: found[1], box_cols: found[0], elem_bytes }
+            };
             let params: Vec<(&str, ParamVal)> = kernel.module.kernels[0].params.iter()
                 .map(|param| {
                     let bound = match param.name.as_str() {
                         "tmap_a" => tma(0, m, "tmap_a"),
                         "tmap_b" => tma(1, n, "tmap_b"),
+                        "tmap_out" => tma_out(2, m, n, 4, "tmap_out"),
                         "p_out" => ParamVal::Buf(2),
                         "p_m" => ParamVal::U32(m as u32),
                         "p_n" => ParamVal::U32(n as u32),
@@ -10315,6 +10392,239 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Behavioral numerical + audit witness for Hopper dense GEMM's `stmatrix -> smem -> TMA store`
+    /// epilogue, once-per-warpgroup `empty_bar` release, 2-CTA cluster B-sharing TMA multicast, and
+    /// non-persistent planar-snake L2 swizzle across BF16/F16/F32/FP8 outputs and SwiGLU/Bias/KN layouts.
+    #[test]
+    fn hopper_tma_store_wg_release_and_nonpersist_swizzle_behavioral_ptx_eval() {
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, e4m3fn_to_f32, f16_to_f32, f32_bytes, f32_to_bf16,
+            f32_to_e4m3fn_satfinite, f32_to_f16, read_bf16s, read_f32s, run_ptx_grid,
+        };
+        use crate::codegen::tma::BufferDType;
+
+        let draw = |count: usize, salt: usize| -> Vec<f32> {
+            (0..count)
+                .map(|i| bf16_to_f32(f32_to_bf16((((i * (2 * salt + 3) + salt * 7 + 1) % 13) as f32 - 6.0) * 0.125)))
+                .collect()
+        };
+        let mut facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        facts.multiprocessors = 4;
+
+        // 1. Cooperative 128x128 (once-per-warpgroup empty release, double-buffered `stmatrix` + TMA store,
+        //    non-persistent planar-snake L2 swizzle, odd M=135 & non-tile N=144 verifying hardware TMA clipping).
+        for (out_dtype, out_buf_dt, out_eb, b_kn, persistent) in [
+            (GemmOutputDType::Bf16, BufferDType::Bf16, 2usize, false, true),
+            (GemmOutputDType::Bf16, BufferDType::Bf16, 2, true, true),
+            (GemmOutputDType::F16, BufferDType::F16, 2, false, false),
+            (GemmOutputDType::F32, BufferDType::F32, 4, false, true),
+            (GemmOutputDType::F8E4M3, BufferDType::F8E4M3Fn, 1, false, true),
+        ] {
+            let (m, n, k) = (135usize, 144usize, 128usize);
+            let a = draw(m * k, 3);
+            let b = draw(n * k, 7);
+            let spec = Stage4GemmSpec {
+                target_sm: TargetSm::Sm90a,
+                req: GemmPlanRequest {
+                    output_dtype: out_dtype,
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    persistent,
+                    uses_pdl: false,
+                    requested_tile_m: 128,
+                    requested_tile_n: 128,
+                    requested_tile_k: 64,
+                    ..base_stage4_req()
+                },
+                b_kn,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let plan = plan_stage4_gemm_with_facts(spec, facts).unwrap().launch_plan.unwrap();
+            assert_eq!(plan.cluster_ctas, 1);
+            let kernel = emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
+            assert!(
+                kernel.module.kernels[0].params.iter().any(|p| p.name == "tmap_out"),
+                "{out_dtype:?} must bind TMA output descriptor"
+            );
+            let box_of = |param: &str| {
+                let index = kernel.module.kernels[0].params.iter().position(|each| each.name == param).unwrap();
+                kernel.formal_abi.tma_expectations.iter().find(|each| usize::from(each.param_index) == index).unwrap()
+            };
+            let (mu, nu, ku) = (m as u64, n as u64, k as u64);
+            let b_buf = if b_kn { buf2(BufferDType::Bf16, ku, nu) } else { buf2(BufferDType::Bf16, nu, ku) };
+            let grid = kernel
+                .formal_abi
+                .eval_launch(TargetSm::Sm90a, &[buf2(BufferDType::Bf16, mu, ku), b_buf], &[buf2(out_buf_dt, mu, nu)], &[], None)
+                .unwrap()
+                .grid();
+            let make_tma = |buf: usize, rows: u32, cols: u32, eb: u32, param: &str| {
+                let exp = box_of(param);
+                ParamVal::Swizzled(
+                    Box::new(ParamVal::Tma2d { buf, rows, cols, box_rows: exp.box_dim[1], box_cols: exp.box_dim[0], elem_bytes: eb }),
+                    exp.swizzle,
+                )
+            };
+            let params: Vec<(&str, ParamVal)> = kernel.module.kernels[0]
+                .params
+                .iter()
+                .map(|param| {
+                    let bound = match param.name.as_str() {
+                        "tmap_a" => make_tma(0, m as u32, k as u32, 2, "tmap_a"),
+                        "tmap_b" => {
+                            if b_kn {
+                                make_tma(1, k as u32, n as u32, 2, "tmap_b")
+                            } else {
+                                make_tma(1, n as u32, k as u32, 2, "tmap_b")
+                            }
+                        }
+                        "tmap_out" => make_tma(2, m as u32, n as u32, out_eb as u32, "tmap_out"),
+                        "p_m" => ParamVal::U32(m as u32),
+                        "p_n" => ParamVal::U32(n as u32),
+                        "p_k" => ParamVal::U32(k as u32),
+                        other => panic!("unexpected param {other}"),
+                    };
+                    (param.name.as_str(), bound)
+                })
+                .collect();
+            let res = run_ptx_grid(
+                &kernel.ptx_text,
+                [grid[0], grid[1]],
+                kernel.threads_per_block,
+                kernel.smem_bytes,
+                &params,
+                vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; m * n * out_eb]],
+            );
+            for r in 0..m {
+                for c in 0..n {
+                    let want: f32 = (0..k)
+                        .map(|i| {
+                            let bv = if b_kn { b[i * n + c] } else { b[c * k + i] };
+                            f64::from(a[r * k + i]) * f64::from(bv)
+                        })
+                        .sum::<f64>() as f32;
+                    let idx = r * n + c;
+                    match out_dtype {
+                        GemmOutputDType::Bf16 => {
+                            let got = read_bf16s(&res.buffers[2])[idx];
+                            let exp = bf16_to_f32(f32_to_bf16(want));
+                            assert!((got - exp).abs() <= 1e-2 * exp.abs().max(1.0), "bf16 ({r},{c}): {got} != {exp}");
+                        }
+                        GemmOutputDType::F16 => {
+                            let got = f16_to_f32(u16::from_le_bytes([res.buffers[2][2 * idx], res.buffers[2][2 * idx + 1]]));
+                            let exp = f16_to_f32(f32_to_f16(want));
+                            assert!((got - exp).abs() <= 1e-2 * exp.abs().max(1.0), "f16 ({r},{c}): {got} != {exp}");
+                        }
+                        GemmOutputDType::F32 => {
+                            let got = read_f32s(&res.buffers[2])[idx];
+                            assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "f32 ({r},{c}): {got} != {want}");
+                        }
+                        GemmOutputDType::F8E4M3 => {
+                            let got = e4m3fn_to_f32(res.buffers[2][idx]);
+                            let exp = e4m3fn_to_f32(f32_to_e4m3fn_satfinite(want));
+                            assert!((got - exp).abs() <= 0.125 * exp.abs().max(1.0), "fp8 ({r},{c}): {got} != {exp}");
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+
+        // 2. Ping-pong 64x128 with Bias epilogue & TMA store: 5x2 = 10 tiles across 2 persistent CTAs
+        //    (5 tiles/CTA) exercises both WG0 and WG1 and wraps both double-buffered epilogue slots on a
+        //    nonzero product.
+        let mut pp_facts = facts;
+        pp_facts.multiprocessors = 2;
+        let (m, n, k) = (258usize, 256usize, 128usize);
+        let (a, b, bias) = (draw(m * k, 1), draw(n * k, 2), draw(n, 3));
+        assert!(a.iter().any(|&v| v != 0.0) && b.iter().any(|&v| v != 0.0));
+        let spec = Stage4GemmSpec {
+            target_sm: TargetSm::Sm90a,
+            req: GemmPlanRequest {
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Bias,
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+                persistent: true,
+                uses_pdl: false,
+                ..base_stage4_req()
+            },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        let plan = plan_stage4_gemm_with_facts(spec, pp_facts).unwrap().launch_plan.unwrap();
+        assert!(plan.pingpong, "default 258x256 persistent Hopper dense plan must ping-pong");
+        assert_eq!(plan.active_ctas, 2);
+        let kernel = emit_stage4_gemm_ptx_with_facts(spec, pp_facts).unwrap();
+        let box_of = |param: &str| {
+            let index = kernel.module.kernels[0].params.iter().position(|each| each.name == param).unwrap();
+            kernel.formal_abi.tma_expectations.iter().find(|each| usize::from(each.param_index) == index).unwrap()
+        };
+        let make_tma = |buf: usize, rows: u32, cols: u32, eb: u32, param: &str| {
+            let exp = box_of(param);
+            ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d { buf, rows, cols, box_rows: exp.box_dim[1], box_cols: exp.box_dim[0], elem_bytes: eb }),
+                exp.swizzle,
+            )
+        };
+        let grid = kernel
+            .formal_abi
+            .eval_launch(
+                TargetSm::Sm90a,
+                &[buf2(BufferDType::Bf16, m as u64, k as u64), buf2(BufferDType::Bf16, n as u64, k as u64), buf1(BufferDType::F32, n as u64)],
+                &[buf2(BufferDType::Bf16, m as u64, n as u64)],
+                &[],
+                None,
+            )
+            .unwrap()
+            .grid();
+        let params: Vec<(&str, ParamVal)> = kernel.module.kernels[0]
+            .params
+            .iter()
+            .map(|param| {
+                let bound = match param.name.as_str() {
+                    "tmap_a" => make_tma(0, m as u32, k as u32, 2, "tmap_a"),
+                    "tmap_b" => make_tma(1, n as u32, k as u32, 2, "tmap_b"),
+                    "p_bias" => ParamVal::Buf(2),
+                    "tmap_out" => make_tma(3, m as u32, n as u32, 2, "tmap_out"),
+                    "p_m" => ParamVal::U32(m as u32),
+                    "p_n" => ParamVal::U32(n as u32),
+                    "p_k" => ParamVal::U32(k as u32),
+                    other => panic!("unexpected param {other}"),
+                };
+                (param.name.as_str(), bound)
+            })
+            .collect();
+        let res = run_ptx_grid(
+            &kernel.ptx_text,
+            [grid[0], grid[1]],
+            kernel.threads_per_block,
+            kernel.smem_bytes,
+            &params,
+            vec![bf16_bytes(&a), bf16_bytes(&b), f32_bytes(&bias), vec![0u8; m * n * 2]],
+        );
+        let out = read_bf16s(&res.buffers[3]);
+        let mut max_abs_dot = 0.0f32;
+        for r in 0..m {
+            for c in 0..n {
+                let dot = (0..k).map(|i| f64::from(a[r * k + i]) * f64::from(b[c * k + i])).sum::<f64>() as f32;
+                max_abs_dot = max_abs_dot.max(dot.abs());
+                let want = dot + bias[c];
+                let exp = bf16_to_f32(f32_to_bf16(want));
+                let got = out[r * n + c];
+                assert!((got - exp).abs() <= 1e-2 * exp.abs().max(1.0), "pingpong bias ({r},{c}): {got} != {exp}");
+            }
+        }
+        assert!(max_abs_dot > 0.25, "pingpong test must verify a nonzero product, got max |dot| = {max_abs_dot}");
     }
 
     #[test]

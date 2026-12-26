@@ -880,6 +880,8 @@ fn build_linear_ce_hopper(
     body.push(format!("div.u32 %r_kt, %r_kt, {};", plan.tile_k));
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
+    body.push("and.b32 %r_twg, %r_tid, 127;".into());
+    body.push("setp.lt.u32 %p_rel, %r_twg, 1;".into());
     body.push("shr.u32 %r_wg, %r_tid, 7;".into());
     body.push("mov.u32 %r_nt, %ctaid.x;".into());
     body.push("mov.u32 %r_mt, %ctaid.y;".into());
@@ -898,7 +900,7 @@ fn build_linear_ce_hopper(
         let off = s * 8;
         body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars + {off}], {loaded};"));
         body.push(format!(
-            "mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {consumer_threads};"
+            "mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {consumer_wgs};"
         ));
         staging.emit_bar_init(&mut body, s);
     }
@@ -975,7 +977,6 @@ fn build_linear_ce_hopper(
 
     // Table 139 register mapping: each quad of 4 lanes (`lane & 3 == 0..3`) owns ALL `tile_n`
     // columns of two rows (`%r_gr0` and `%r_gr1`).
-    body.push("and.b32 %r_twg, %r_tid, 127;".into());
     body.push("shr.u32 %r_w4, %r_twg, 5;".into());
     body.push("and.b32 %r_ln, %r_twg, 31;".into());
     body.push("shr.u32 %r_grp, %r_ln, 2;".into());
@@ -1074,7 +1075,7 @@ fn build_linear_ce_hopper(
         PtxRegDecl::named(
             PtxType::Pred,
             &[
-                "%p_t0", "%p_prod", "%p_kdone", "%p_pre", "%p_wait", "%p_held", "%p_wrap", "%p_not_pre",
+                "%p_t0", "%p_rel", "%p_prod", "%p_kdone", "%p_pre", "%p_wait", "%p_held", "%p_wrap", "%p_not_pre",
                 "%p_flip", "%p_r0_ok", "%p_r1_ok", "%p_col_ok", "%p_valid", "%p_q0", "%p_vnan",
                 "%p_mnan", "%p_mok", "%p_gt", "%p_eq", "%p_clt", "%p_take", "%p_bnan", "%p_istgt",
                 "%p_ninf",

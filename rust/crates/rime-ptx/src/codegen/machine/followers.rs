@@ -53,7 +53,7 @@ impl Run<'_> {
             && params.all(|((_, a), (_, b))| match (a, b) {
                 (ParamValue::Word(_), ParamValue::Word(_)) => true,
                 (ParamValue::Buffer { buffer: a, offset: x }, ParamValue::Buffer { buffer: b, offset: y }) => (a, x) == (b, y),
-                (ParamValue::TensorMap(a), ParamValue::TensorMap(b)) => a == b,
+                (ParamValue::TensorMap(a, ga), ParamValue::TensorMap(b, gb)) => a == b && ga == gb,
                 _ => false,
             })
             && ours.buffers.len() == theirs.buffers.len()

@@ -688,12 +688,12 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     )
     assert plan_tgmm_det["splits"] == 1
 
-    # Hopper: plans on clusters of one CTA (its products share no operand across a cluster), TMA loading both
-    # operands, as its emitter launches them; CLC rejected on sm_90a.
+    # Hopper: plans on clusters of one CTA, TMA loads both operands and stores outputs via TMA; CLC rejected on sm_90a.
     for m, n, k, persistent in ((1024, 1024, 1024, True), (256, 128, 64, False)):
         plan_h100 = rime.codegen_plan_gemm_launch("sm_90a", m, n, k, persistent=persistent)
         emit_h100 = rime.codegen_emit_stage4_gemm_ptx("sm_90a", m, n, k, persistent=persistent)
         assert plan_h100["cluster_ctas"] == 1 and plan_h100["uses_tma"] and plan_h100["b_uses_tma"], plan_h100
+        assert "tma_output:0" in emit_h100["param_signature"], emit_h100["param_signature"]
         for key in ("threads_per_block", "smem_bytes", "uses_tma"):
             assert plan_h100[key] == emit_h100[key], (m, n, k, key)
     with pytest.raises(ValueError):
@@ -1373,6 +1373,20 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
     )
     assert bwd_wy_plan["chunk_size"] == 64 and bwd_wy_plan["value_block"] == 128
     assert bwd_wy_plan["tmem_columns"] == 64
+
+    striped = rime.codegen_plan_recurrence_launch(
+        "sm_86", 2, 256, 8, 128, 128, kind="chunk_bwd_wy_key", decay="per_head", delta_rule=True
+    )
+    assert striped["key_dim"] == 128 and 0 < striped["key_block"] < striped["key_dim"]
+    assert striped["key_dim"] % striped["key_block"] == 0
+    tile = rime.codegen_plan_recurrence_launch(
+        "sm_86", 2, 256, 8, striped["key_block"], 128, kind="chunk_bwd_wy_key",
+        decay="per_head", delta_rule=True, requested_value_block=striped["value_block"],
+    )
+    launch = rime.codegen_emit_recurrence_chunk_bwd_ptx(
+        "sm_86", 2, 256, 8, 128, 128, stage="wy_key", decay="per_head", delta_rule=True
+    )
+    assert launch["smem_bytes"] == striped["smem_bytes"] == tile["smem_bytes"] <= launch["max_smem_bytes"]
 
     # Sequence/Mapping RowChain + Clamp validation + large K=100 / 9-side / 5-aux.
     from types import MappingProxyType
