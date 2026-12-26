@@ -242,6 +242,85 @@ fn attention_goes_back_to_the_gradients_of_its_operands() {
     }
 }
 
+/// The backward at the tiles the planner takes at length, 4096 queries and keys, over a call that no tile of them divides:
+/// heads of 64, 128 and 256 columns, full and causal, every gradient against 64-bit arithmetic. The other tests' tiles of
+/// a backward on Hopper and Blackwell are 64 by 64 at two stages, which no call at length takes there.
+#[test]
+fn attention_goes_back_at_the_planners_tiles() {
+    let (gpu, mut stream, target_sm) = device();
+    let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+    for width in [64, 128, 256] {
+        let call = Call { layout: AttentionLayout::Bhsd, batch: 1, heads: 2, kv_heads: 2, queries: 200, keys: 200, width, value_width: width };
+        let hosts = [1, 2, 5, 9].map(|seed| filled(call.heads * call.queries * width, seed));
+        let [q, k, v, d_out] = hosts.each_ref().map(|values| upload(&gpu, &mut stream, &call.dims(call.heads, call.queries, width), values));
+        let [q_wide, k_wide, v_wide, cotangent] = hosts.each_ref().map(|values| wide(values.as_slice()));
+        let scale = Scalar::F32((scale_of(width) * std::f64::consts::LOG2_E) as f32);
+        for mask in [AttentionMask::Full, AttentionMask::Causal] {
+            let sees = move |_: usize, query: usize, key: usize| mask == AttentionMask::Full || key <= query;
+            let reference = Reference {
+                call,
+                sees: &sees,
+                initial: &|_, _, _| None,
+                values: &v_wide,
+                value_heads_width: width,
+                bias: &|_, _, _, _| 0.0,
+                fill: None,
+                cap: None,
+                drop: &|_, _, _, _| 1.0,
+                scales: &|_, _, _, _| 1.0,
+                rounds: None,
+            };
+            let (weights, out, sums) = reference.forward(&q_wide, &k_wide);
+            let (along, expected, _) = reference.backward([&q_wide, &k_wide], (&weights, &out), &cotangent);
+            let req = AttentionPlanRequest {
+                seq_kv: 4096,
+                num_kv_heads: call.kv_heads as u32,
+                head_dim: width as u32,
+                value_dim: width as u32,
+                mask,
+                ..request(AttentionScheduleKind::PrefillBackward, 4096, call.heads)
+            };
+            let plan = derive_attention_plan(req, facts).unwrap();
+            let kernel = load(
+                &gpu,
+                &emit_attention_ptx(&AttentionCodegenSpec {
+                    symbol: "planned".into(),
+                    target_sm,
+                    direction: AttentionDirection::BackwardDkvDq,
+                    dtype: MmaDType::Bf16,
+                    block_q: plan.block_q,
+                    block_kv: plan.block_kv,
+                    head_dim: width as u32,
+                    value_dim: width as u32,
+                    stages: plan.stages,
+                    cluster_ctas: plan.cluster_ctas,
+                    allow_nonportable_cluster: false,
+                    uses_cta_group_2: plan.uses_cta_group_2,
+                    uses_pdl: false,
+                    mask,
+                    softcap: false,
+                    gqa_ratio: 1,
+                    swizzle: plan.swizzle,
+                    surface: AttentionSurface::default(),
+                    kv_splits: 1,
+                    packed_heads: 1,
+                })
+                .unwrap(),
+            );
+            let [lse, along] = [&sums, &along].map(|values| values.iter().map(|x| *x as f32).collect::<Vec<f32>>());
+            let [lse, tail, along] = [lse, tail_of(&sums), along]
+                .map(|values| gpu.from_host(&mut stream, BufferDType::F32, &call.stats(), &values).unwrap());
+            let [dq, dk, dv] = [(); 3].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &call.dims(call.heads, call.queries, width)).unwrap());
+            let args = [&q, &k, &v, &d_out, &lse, &tail, &along, &dq];
+            stream.run(kernel.launch(&args, &[&dq, &dk, &dv], &[scale]).unwrap()).unwrap();
+            let what = format!("{width} wide, {mask:?}, {}x{} at {} stages", plan.block_q, plan.block_kv, plan.stages);
+            for ((name, got), want) in [("dq", &dq), ("dk", &dk), ("dv", &dv)].into_iter().zip(&expected) {
+                assert_near(&format!("{what}: {name}"), &values(&mut stream, got), want, 0.02);
+            }
+        }
+    }
+}
+
 /// fp32 queries, keys and values off TF32's grid at the highest precision (`AttentionSurface::highest`): three TF32
 /// products of each operand's parts keep fp32's accuracy, where one TF32 product keeps its operands' 10 bits. Forward and
 /// backward, on every target, whose `mma.sync` multiplies TF32.
