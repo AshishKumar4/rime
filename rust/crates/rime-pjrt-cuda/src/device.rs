@@ -133,7 +133,8 @@ impl Device {
     /// of as many bytes as a page at least, and a power of two, so that copies of other sizes take it again.
     fn staging(&self, len: usize) -> Result<Staging, Error> {
         let mut free = lock(&self.staging);
-        if let Some(at) = free.iter().position(|staging| staging.len() >= len) {
+        let fits = free.iter().enumerate().filter(|(_, buffer)| buffer.len() >= len);
+        if let Some((at, _)) = fits.min_by_key(|(_, buffer)| buffer.len()) {
             return Ok(free.swap_remove(at));
         }
         drop(free);
@@ -276,12 +277,27 @@ impl Backend for Cuda {
         after: &Event,
     ) -> Result<(Arc<dyn Memory>, Event), Error> {
         let target = self.device(device)?;
-        let from = memory.as_any().downcast_ref::<CudaMemory>();
-        // Another device's is copied through the host; its own, by the device.
-        let Some(tensor) = from.filter(|from| Arc::ptr_eq(&from.device, target)).and_then(|from| from.tensor.as_ref())
-        else {
+        let Some(from) = memory.as_any().downcast_ref::<CudaMemory>() else {
             return through_host(self, memory, (device, space), after);
         };
+        let Some(tensor) = &from.tensor else {
+            return Ok((self.allocate(device, space, 0)?, after.clone()));
+        };
+        if !Arc::ptr_eq(&from.device, target) {
+            // Acquire streams in device order even on simultaneous opposite copies.
+            let (mut source, mut dest) = if from.device.gpu.context().cu_device() < target.gpu.context().cu_device() {
+                (lock(&from.device.work), lock(&target.work))
+            } else {
+                let dest = lock(&target.work);
+                (lock(&from.device.work), dest)
+            };
+            let pinned = space == Space::PinnedHost;
+            let copy = target.gpu.from_peer(&mut dest, &mut source, tensor, pinned).map_err(failed)?;
+            let sent = from.device.end_of(&mut source, std::slice::from_ref(after), None)?;
+            let ready = target.end_of(&mut dest, &[sent], None)?;
+            let memory = CudaMemory { tensor: Some(copy), device: Arc::clone(target) };
+            return Ok((Arc::new(memory), ready));
+        }
         let copy = self.allocate(device, space, memory.len())?;
         let into = copy.as_any().downcast_ref::<CudaMemory>().and_then(|copy| copy.tensor.as_ref());
         let into = into.ok_or_else(|| Error::internal("a copy of a device's memory has none"))?;
@@ -346,18 +362,33 @@ impl Memory for CudaMemory {
         let Some(tensor) = &self.tensor else {
             return Ok(Event::over(Ok(())));
         };
+        let mut staging = self.device.staging(bytes.len())?;
         let mut work = lock(&self.device.work);
-        tensor.write(&mut work, bytes).map_err(failed)?;
-        self.device.end_of(&mut work, &[], None)
+        #[allow(unsafe_code)]
+        // SAFETY: staging is returned to the pool only after its marker succeeds.
+        unsafe { staging.upload(&mut work, tensor, bytes) }.map_err(failed)?;
+        let marker = work.mark().map_err(failed)?;
+        let device = Arc::clone(&self.device);
+        self.device.ends.add(move || {
+            marker.wait().map_err(failed)?;
+            lock(&device.work).release_finished().map_err(failed)?;
+            lock(&device.staging).push(staging);
+            Ok(())
+        })
     }
 
     fn read(&self, at: usize, into: &mut [u8]) -> Result<(), Error> {
         let Some(tensor) = &self.tensor else {
             return Ok(());
         };
-        let bytes: Vec<u8> = tensor.to_host(&mut lock(&self.device.reads)).map_err(failed)?;
-        let part = bytes.get(at..).and_then(|rest| rest.get(..into.len()));
-        into.copy_from_slice(part.ok_or_else(|| Error::internal("a read past the end of a buffer"))?);
+        let staging = self.device.staging(into.len())?;
+        let mut stream = lock(&self.device.reads);
+        staging.copy_from(&mut stream, tensor, at, into.len()).map_err(failed)?;
+        stream.synchronize().map_err(failed)?;
+        #[allow(unsafe_code)]
+        // SAFETY: the stream has completed the copy of exactly these bytes.
+        into.copy_from_slice(unsafe { staging.bytes(into.len()) });
+        lock(&self.device.staging).push(staging);
         Ok(())
     }
 
@@ -377,14 +408,15 @@ impl Memory for CudaMemory {
         self.device.ends.add(move || {
             // What made them ended before, as it was put on the work before.
             let copied = marker.wait().map_err(failed).and_then(|()| after.wait());
+            lock(&device.work).release_finished().map_err(failed)?;
             if copied.is_ok() {
                 #[allow(unsafe_code)]
                 // SAFETY: the copy into it is done: the work is past the marker after it.
                 let bytes = unsafe { staging.bytes(len) };
                 then(bytes);
+                lock(&device.staging).push(staging);
             }
-            lock(&device.staging).push(staging);
-            copied.and_then(|()| lock(&device.work).release_finished().map_err(failed))
+            copied
         })
     }
 
@@ -461,7 +493,9 @@ impl Part {
     fn load(compiled: &Compiled, device: Arc<Device>, peer: &Peer<'_>) -> Result<Self, Error> {
         // Not the stream programs run on, which nothing is to wait for as long as this takes.
         let mut stream = device.gpu.stream().map_err(failed)?;
-        let mut step = Step::new();
+        let placements = compiled.schedule.for_rank(peer.own())
+            .ok_or_else(|| Error::invalid("the program has no placement for this device"))?;
+        let mut step = Step::new().with_placement(placements.to_vec());
         let mut values: Vec<Option<Value>> = vec![None; compiled.tensors.len()];
         let bytes = |tensor: usize| compiled.tensors[tensor].shape.bytes() as u64;
         let mut given = Vec::new();
@@ -643,6 +677,7 @@ impl Writer<'_> {
             let of = |tensors: &[usize]| tensors.iter().filter_map(|tensor| values[*tensor]).collect::<Vec<Value>>();
             let (reads, writes) = (of(&operation.reads), of(&operation.writes));
             match &operation.action {
+                Action::Barrier => step.barrier(&reads)?,
                 Action::Copy => {
                     for (from, to) in reads.iter().zip(&writes) {
                         step.copy(*from, *to)?;
@@ -670,12 +705,20 @@ impl Writer<'_> {
                         self.add(step, steps, values)
                     };
                     match (until, flag) {
+                        (Until::Choice, _) => {
+                            // SAFETY: the compiler derives the flags from one
+                            // selector, with the default arm covering every
+                            // index outside the other arms. Each arm clears
+                            // its own flag before returning.
+                            #[allow(unsafe_code)]
+                            unsafe { step.alternatives(turn)?; }
+                        }
                         (Until::Count(count), _) => step.repeat(*count, turn)?,
                         (Until::Zero(_), Some(flag)) => {
                             let flag = step.view(flag, BufferDType::U32, &[1])?;
                             step.repeat_while(flag, turn)?;
                         }
-                        (Until::Zero(_), None) => {}
+                        (Until::Zero(_), None) => return Err(RuntimeError::OutOfScope),
                     }
                 }
                 // What it sends or receives is the first tensor it reads or writes: the others are tokens, of no bytes.
@@ -1687,6 +1730,27 @@ mod tests {
         copy.write(&[9; 8]).expect("an event").wait().expect("a write");
         read.wait().expect("the read");
         assert_eq!(told.recv(), Ok(vec![3, 4, 5, 6]));
+        // A cross-device transfer is ordered by CUDA events. It can be
+        // submitted while an earlier completion is still pending on the host.
+        for device in [1, 2] {
+            let word = [device as u8; 8];
+            let put = memory.write(&word).unwrap();
+            let pending = Event::default();
+            let (other, ready) = cuda.duplicate(&memory, (device, Space::Device), &pending).unwrap();
+            let changed = memory.write(&[0; 8]).unwrap();
+            assert!(ready.outcome().is_none());
+            pending.set(Ok(()));
+            put.wait().unwrap();
+            ready.wait().unwrap();
+            changed.wait().unwrap();
+            let (pinned, offload) = cuda.duplicate(&other, (0, Space::PinnedHost), &ready).unwrap();
+            let (restored, on_device) = cuda.duplicate(&pinned, (device, Space::Device), &offload).unwrap();
+            drop((other, pinned));
+            on_device.wait().unwrap();
+            let mut got = [0; 6];
+            restored.read(1, &mut got).unwrap();
+            assert_eq!(got, [device as u8; 6]);
+        }
     }
 
     /// What a test's host was sent, and gives back.

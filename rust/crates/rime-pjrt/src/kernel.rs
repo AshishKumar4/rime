@@ -5,6 +5,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use rime_facts::TargetSm;
+use rime_ptx::codegen::attention::AttentionMask;
 use rime_ptx::codegen::abi::FormalKernelAbi;
 use rime_ptx::codegen::tma::BufferContract;
 use rime_fusion::deterministic_splits;
@@ -12,7 +13,9 @@ use rime_xla::XlaError;
 use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
 use rime_xla::loops::{Loops, Phases, Sort, compile_loops, compile_phases, compile_sort};
 use rime_xla::plan::{PlanOutcome, plan_region};
-use rime_xla::schema::{SUMMED_IN_NO_ORDER, SUMMED_IN_PARTS};
+use rime_xla::stage4_attention::{Stage4AttentionKind as Attention, Stage4AttentionPlan, is_stage4_attention_composite};
+use rime_xla::stage4_recurrence::{Stage4RecurrenceKind as Recurrence, Stage4RecurrencePlan, is_stage4_recurrence_composite};
+use rime_xla::schema::{COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_VERSION, SUMMED_IN_NO_ORDER, SUMMED_IN_PARTS};
 use rime_xla::stage4_gemm::{COMPOSITE_STAGE4_GEMM, GemmWork, stage4_gemm_work};
 use rime_xla::stage4_gemm_ext::COMPOSITE_BATCHED_GEMM;
 use rime_xla::wire::{
@@ -22,7 +25,7 @@ use rime_xla::wire::{
 
 use crate::Error;
 use crate::number::Element;
-use crate::program::{Composite, Dot, Node, Op, Program, Setting, Shape, Value};
+use crate::program::{Composite, Dot, Grouped, Node, Op, Program, Setting, Shape, Value};
 
 /// Kernels that compute one operation, or many in one loop, launched one after the other, with all a launch of them needs.
 #[derive(Debug)]
@@ -222,6 +225,16 @@ fn wanted(program: &Program, node: &Node) -> Option<Wanted> {
     let shapes = |values: &[Value]| values.iter().map(|value| program.values[*value].clone()).collect::<Vec<_>>();
     let (operands, results) = (|| shapes(&node.operands), || shapes(&node.results));
     match &node.op {
+        Op::Grouped(kind) => {
+            let (name, attrs) = match kind {
+                Grouped::Weight => (COMPOSITE_GROUPED_TGMM, Vec::new()),
+                Grouped::Forward | Grouped::Input => {
+                    let layout = if *kind == Grouped::Forward { "kn" } else { "nk" };
+                    (COMPOSITE_GROUPED_GMM, vec![("b_layout".into(), AttrValue::Str(layout.into()))])
+                }
+            };
+            Some(Wanted { name: name.into(), version: COMPOSITE_VERSION, attrs, operands: operands(), results: results() })
+        }
         Op::Composite(Composite { name, version, attrs, .. }) => {
             let attr = |(name, setting): &(String, Setting)| {
                 let value = match setting.clone() {
@@ -387,11 +400,8 @@ impl Kernel {
             return Ok(Found::Loops);
         }
         let RegionPlanRequest { operands, results, target, .. } = request;
-        // A product's every result sums the depth of its first operand's rows, `[.., M, K]` in kernel order.
-        let is_product = name == COMPOSITE_STAGE4_GEMM || name == COMPOSITE_BATCHED_GEMM;
-        let depth = operands.first().and_then(|first| first.dims.last()).copied().unwrap_or(0);
-        let count = |tensor: &TensorDesc| tensor.dims.iter().product::<u64>() as f64;
-        let products = if is_product { results.iter().map(count).sum::<f64>() * depth as f64 } else { 0.0 };
+        let (products, turns) = work_of(&name, &plan.backend_config, &operands, &results)
+            .map_err(|why| Error::internal(format!("{name}: {why}")))?;
         let updates = plan.output_aliases.iter();
         let updates = updates.map(|alias| (alias.result_index as usize, alias.operand_index as usize)).collect();
         let request = CompileKernelRequest {
@@ -407,6 +417,75 @@ impl Kernel {
         let compiled = compile_kernel_with_abi(&request).map_err(|why| Error::internal(format!("{name}: {why}")))?;
         let scratch = compiled.response.scratch_buffers.iter().map(|buffer| buffer.size_bytes).collect();
         let launches = compiled.emitted.into_iter().map(Launch::from).collect();
-        Ok(Found::Kernel(Arc::new(Self { name, launches, scratch, products, turns: 0.0, updates })))
+        Ok(Found::Kernel(Arc::new(Self { name, launches, scratch, products, turns, updates })))
     }
+}
+
+/// Logical multiply-adds on tensor cores and on CUDA cores. These are for
+/// the overlap schedule. A tile's padding is not part of a logical product.
+fn work_of(name: &str, config: &[u8], operands: &[TensorDesc], results: &[TensorDesc]) -> Result<(f64, f64), XlaError> {
+    let products = match name {
+        COMPOSITE_STAGE4_GEMM | COMPOSITE_BATCHED_GEMM | COMPOSITE_GROUPED_GMM => {
+            let rows = results[0].dims.iter().product::<u64>();
+            rows as f64 * *operands[0].dims.last().expect("a product has a depth") as f64
+        }
+        // The groups partition the rows over which AᵀB reduces, even
+        // though the output has a distinct matrix for each group.
+        COMPOSITE_GROUPED_TGMM => {
+            operands[0].dims[0] as f64 * results[0].dims[1] as f64 * results[0].dims[2] as f64
+        }
+        _ if is_stage4_attention_composite(name) => {
+            let p = Stage4AttentionPlan::decode(config)?;
+            let [b, h, q, n, d, v] = [p.batch, p.num_q_heads, p.seq_q, p.seq_kv, p.head_dim, p.value_dim].map(f64::from);
+            let causal = |keys: f64| {
+                let triangle = q.min(keys);
+                triangle * (triangle + 1.0) / 2.0 + (q - triangle) * keys
+            };
+            let pairs = match p.mask {
+                AttentionMask::Full => q * n,
+                AttentionMask::Causal => causal(n),
+                AttentionMask::SlidingWindow { window_size } => {
+                    let window = f64::from(window_size);
+                    // Discard keys preceding the window, including on rectangular inputs.
+                    let tail = (q - window).max(0.0);
+                    let cut = tail.min(n);
+                    causal(n) - (cut * (cut + 1.0) / 2.0 + (tail - cut) * n)
+                }
+            };
+            b * h * match p.kind {
+                Attention::QsaForward => pairs * (d + v), // QKᵀ, PV
+                Attention::QsaBackward => pairs * (3.0 * d + 2.0 * v), // recompute QKᵀ, dP, dV, dQ, dK
+                Attention::DecodeDirect | Attention::DecodeSplitKv => q * n * (d + v),
+                Attention::DecodeMerge => return Ok((0.0, b * h * v * f64::from(p.requested_splits))),
+            }
+        }
+        _ if is_stage4_recurrence_composite(name) => {
+            let p = Stage4RecurrencePlan::decode(config)?;
+            let [b, h, t, k, v, c] =
+                [p.batch, p.num_heads, p.seq_len, p.key_dim, p.value_dim, p.requested_chunk_size].map(f64::from);
+            let state = k * v;
+            let rows = b * h * t;
+            let delta = f64::from(u8::from(p.delta_rule));
+            let work = match p.kind {
+                Recurrence::DepthwiseConv1dFwd | Recurrence::DepthwiseConv1dBwd => {
+                    let passes = if p.kind == Recurrence::DepthwiseConv1dFwd { 1.0 } else { 2.0 };
+                    return Ok((0.0, passes * rows * f64::from(p.conv_width)));
+                }
+                Recurrence::RecurrentStep | Recurrence::RecurrentStepPool | Recurrence::RecurrentStepStaged =>
+                    return Ok((0.0, rows * state * (2.0 + delta))),
+                Recurrence::RecurrentBackward => return Ok((0.0, rows * state * (4.0 + 2.0 * delta))),
+                // Per token, multiply by the state (K×V) or the chunk's
+                // rows (C×K, C×V). The WY solve also contracts across C.
+                Recurrence::ChunkFwdWu => c * (2.0 * k + v + c),
+                Recurrence::ChunkWuBwd => 2.0 * c * (2.0 * k + v + c),
+                Recurrence::ChunkFwdH => (1.0 + delta) * state,
+                Recurrence::ChunkFwdO => state + c * (k + v),
+                Recurrence::ChunkBwdDqDh => (2.0 + delta) * state + c * (k + v),
+                Recurrence::ChunkBwdWyKey => (2.0 + delta) * state + c * (2.0 * k + v),
+            };
+            rows * work
+        }
+        _ => 0.0,
+    };
+    Ok((products, 0.0))
 }

@@ -951,6 +951,14 @@ def guarantees : List Guarantee := [
       interval check for same-step and later readers and the plan's waits imply every reader \
       of a written byte is finished before the write, assuming the kernel's own alias contract" },
   { entry := `rime_graph.check.check,
+    proof := `Rime.Graph.accepted_views
+    domain := "physical overlaps of in-bounds slices of distinct workspace roots, including nonzero \
+      offsets from the actual arena base, imply ordered uses for an accepted plan" },
+  { entry := `rime_graph.check.check,
+    proof := `Rime.Graph.accepted_arenas
+    domain := "for accepted ordinary and collective plans on disjoint allocations, no two views across \
+      arenas touch a common byte and the sum of the bounds is a lower bound for both plans together" },
+  { entry := `rime_graph.check.check,
     proof := `Rime.Graph.accepted_bound
     domain := "the same, of two accepted plans of one program: neither's bound is above the other's \
       workspace, so a plan as small as its bound is the smallest" },

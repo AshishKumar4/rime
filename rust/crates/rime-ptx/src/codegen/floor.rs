@@ -49,6 +49,9 @@ pub fn emitted_floor(sm: TargetSm, work: &EmittedWork, shape: LaunchShape) -> Re
         macs_16: macs(16),
         macs_tf32: macs(32),
         macs_8: macs(8),
+        macs_4: macs(4).checked_sub(work.macs_4_k96.into()).ok_or("K96 work exceeds all FP4 work")?,
+        macs_4_k96: work.macs_4_k96.into(),
+        macs_f64: macs(64),
         ..WorkloadDemands::default()
     };
     let mut bound = bounds.roofline_bound("emitted", &demands).map_err(|e| format!("{sku}: {e:?}"))?;

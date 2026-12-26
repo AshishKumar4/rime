@@ -295,6 +295,15 @@ pub(super) fn rule(program: &Program, node: &Node) -> Rule {
     // One index goes through all of a dimension of size 1, or none.
     let splits = |size: u64| size > 1;
     match &node.op {
+        Op::Barrier => {
+            for (nth, of) in ins.iter().enumerate() {
+                for (dim, &size) in of.dims.iter().enumerate().filter(|(_, size)| splits(**size)) {
+                    let factor = rule.factor(size, Role::Each);
+                    rule.operands[nth][dim].push(factor);
+                    rule.results[nth][dim].push(factor);
+                }
+            }
+        }
         Op::Unary(_) | Op::Binary(_) | Op::Compare(_) | Op::Order(_) | Op::Select | Op::Clamp | Op::Fma | Op::Convert | Op::Bitcast
         | Op::Constrain(_) | Op::Place(_) => {
             for (dim, size) in outs[0].dims.iter().enumerate().filter(|(_, size)| splits(**size)) {
@@ -349,6 +358,24 @@ pub(super) fn rule(program: &Program, node: &Node) -> Rule {
             for (dim, size) in outs[0].dims.iter().enumerate().filter(|(dim, size)| dim != along && splits(**size)) {
                 let factor = rule.factor(*size, Role::Each);
                 rule.operands.iter_mut().chain(&mut rule.results).for_each(|dims| dims[dim].push(factor));
+            }
+        }
+        Op::Grouped(kind) => {
+            use crate::program::Grouped;
+            // Partition free feature dimensions. Rows and their offsets
+            // stay together because a group may straddle any row split.
+            let axes = match kind {
+                Grouped::Forward => &[(1, 2, 1)][..],
+                Grouped::Input => &[(1, 1, 1)][..],
+                Grouped::Weight => &[(0, 1, 1), (1, 1, 2)][..],
+            };
+            for &(input, dim, output) in axes {
+                let size = ins[input].dims[dim];
+                if splits(size) {
+                    let factor = rule.factor(size, Role::Each);
+                    rule.operands[input][dim].push(factor);
+                    rule.results[0][output].push(factor);
+                }
             }
         }
         Op::Dot(dot) => {

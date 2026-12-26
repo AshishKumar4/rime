@@ -201,6 +201,9 @@ struct Uses<'a> {
     writers: HashMap<usize, Vec<usize>>,
     readers: HashMap<usize, Vec<usize>>,
     waits: Vec<Vec<usize>>,
+    /// Collectives with a shared rank retain issue order. Each rank has
+    /// its own CUDA graph and a single ordered NCCL stream in that graph.
+    links: Vec<Vec<u32>>,
 }
 
 impl<'a> Uses<'a> {
@@ -208,11 +211,23 @@ impl<'a> Uses<'a> {
         let mut writers: HashMap<usize, Vec<usize>> = HashMap::new();
         let mut readers: HashMap<usize, Vec<usize>> = HashMap::new();
         let mut waits = Vec::with_capacity(steps.len());
+        let mut links = Vec::with_capacity(steps.len());
+        let mut previous = HashMap::new();
         let root = |id: &usize| Tensor::root(tensors, *id);
         for (nth, step) in steps.iter().enumerate() {
             let made = step.reads.iter().chain(&step.writes).filter_map(|id| writers.get(&root(id)));
             let needed = step.writes.iter().filter_map(|id| readers.get(&root(id)));
-            waits.push(made.chain(needed).flatten().copied().collect());
+            let ranks = match &step.action {
+                Action::Exchange(what, _) => what.groups.iter().filter(|group| group.len() > 1)
+                    .flatten().copied().collect::<Vec<_>>(),
+                _ => Vec::new(),
+            };
+            let mut before: Vec<usize> = made.chain(needed).flatten().copied().collect();
+            before.extend(ranks.iter().filter_map(|rank| previous.insert(*rank, nth)));
+            before.sort_unstable();
+            before.dedup();
+            waits.push(before);
+            links.push(ranks);
             for (ids, uses) in [(&step.writes, &mut writers), (&step.reads, &mut readers)] {
                 for id in ids {
                     let places = uses.entry(root(id)).or_default();
@@ -222,7 +237,7 @@ impl<'a> Uses<'a> {
                 }
             }
         }
-        Self { tensors, writers, readers, waits }
+        Self { tensors, writers, readers, waits, links }
     }
 
     fn wrote(&self, id: usize) -> &[usize] {
@@ -256,34 +271,33 @@ impl Times {
             let made = |tensor: &usize| is_own(tensor) && wrote(tensor).len() == 1 && !accesses.read(*tensor).contains(&nth);
             // A receive consumes the next message even if its value is used
             // twice. Its send and every step that depends on it stay ordered.
-            early[nth] = !matches!(step.action, Action::Loop { .. } | Action::Transfer { .. })
+            early[nth] = !matches!(step.action, Action::Loop { .. } | Action::Transfer { .. } | Action::Barrier)
                 && latest[nth] - soonest[nth] > 2.0 * takes[nth]
                 && step.writes.iter().all(made)
                 && step.reads.iter().all(|tensor| wrote(tensor).iter().filter(|by| **by < nth).all(|by| early[*by]));
         }
 
-        // Each as soon as it can be: one exchange after the other, and one kernel after the other, but for the early ones,
-        // which are small.
-        let is_exchange: Vec<bool> = steps.iter().map(|step| matches!(step.action, Action::Exchange(..))).collect();
+        // Intersecting groups already have a wait. Two disjoint groups
+        // can start at the same time as each other and a compute kernel.
+        let is_exchange: Vec<bool> = accesses.links.iter().map(|ranks| !ranks.is_empty()).collect();
         let is_beside = |nth: usize| early[nth] && !is_exchange[nth];
         let (mut begins, mut ends) = (vec![0.0f64; steps.len()], vec![0.0f64; steps.len()]);
-        let mut clocks = [0.0f64; 2];
+        let mut compute = 0.0f64;
         for nth in 0..steps.len() {
-            let clock = &mut clocks[usize::from(is_exchange[nth])];
-            let first = if is_beside(nth) { 0.0 } else { *clock };
+            let beside = is_exchange[nth] || is_beside(nth);
+            let first = if beside { 0.0 } else { compute };
             begins[nth] = waits[nth].iter().fold(first, |ready, by| ready.max(ends[*by]));
             ends[nth] = begins[nth] + takes[nth];
-            if !is_beside(nth) {
-                *clock = ends[nth];
+            if !beside {
+                compute = ends[nth];
             }
         }
         // Then what is early as late as it can be: over before whatever has to wait for it, and an exchange before the next.
         // It may take twice as long as it is thought to, as an exchange seldom has all of a link.
         let kernels: Vec<usize> = (0..steps.len()).filter(|nth| !early[*nth] && !is_exchange[*nth]).collect();
-        let (mut next, mut needed) = (f64::INFINITY, vec![f64::INFINITY; steps.len()]);
+        let mut needed = vec![f64::INFINITY; steps.len()];
         for nth in (0..steps.len()).rev() {
-            let before = if is_exchange[nth] { next } else { f64::INFINITY };
-            let mut last = before.min(needed[nth] - takes[nth]) - takes[nth];
+            let mut last = needed[nth] - 2.0 * takes[nth];
             if is_beside(nth) {
                 // The kernel that runs by then may have all of the device until it is over, so this one goes before it.
                 let begun = kernels.partition_point(|kernel| begins[*kernel] <= last);
@@ -294,9 +308,6 @@ impl Times {
             if early[nth] && last.is_finite() {
                 begins[nth] = begins[nth].max(last);
                 ends[nth] = begins[nth] + takes[nth];
-            }
-            if is_exchange[nth] {
-                next = next.min(begins[nth]);
             }
             waits[nth].iter().for_each(|by| needed[*by] = needed[*by].min(begins[nth]));
         }
@@ -318,7 +329,16 @@ fn seconds(step: &Step, tensors: &[Tensor], speeds: &Speeds) -> f64 {
     let bytes = |of: &[usize]| of.iter().map(|tensor| tensors[*tensor].shape.bytes() as f64).sum::<f64>();
     let all = bytes(&step.reads) + bytes(&step.writes);
     match &step.action {
-        Action::Exchange(..) => speeds.start + bytes(&step.reads).max(bytes(&step.writes)) / speeds.slowest(),
+        Action::Barrier => 0.0,
+        Action::Exchange(what, _) if what.groups.iter().any(|group| group.len() > 1) => {
+            speeds.start + bytes(&step.reads).max(bytes(&step.writes)) / speeds.slowest()
+        }
+        Action::Loop { until: Until::Choice, steps, .. } => {
+            steps.iter().map(|arm| match &arm.action {
+                Action::Loop { steps, .. } => steps.iter().map(|step| seconds(step, tensors, speeds)).sum(),
+                _ => unreachable!("a choice consists of conditional arms"),
+            }).fold(0.0, f64::max)
+        }
         Action::Loop { until, steps, .. } => {
             let turn: f64 = steps.iter().map(|step| seconds(step, tensors, speeds)).sum();
             turn * if let Until::Count(count) = until { f64::from(*count) } else { crate::partition::SOME }
@@ -335,21 +355,46 @@ fn seconds(step: &Step, tensors: &[Tensor], speeds: &Speeds) -> f64 {
 /// others. Then how long the longest exchange takes.
 #[cfg(test)]
 pub(crate) fn exposed(steps: &[Step], tensors: &[Tensor], speeds: &Speeds) -> (f64, f64) {
-    let waits = Uses::of(steps, tensors).waits;
+    let uses = Uses::of(steps, tensors);
+    let waits = &uses.waits;
     let takes: Vec<f64> = steps.iter().map(|step| seconds(step, tensors, speeds)).collect();
-    let is_exchange: Vec<bool> = steps.iter().map(|step| matches!(step.action, Action::Exchange(..))).collect();
+    let is_exchange: Vec<bool> = uses.links.iter().map(|ranks| !ranks.is_empty()).collect();
     let mut ends: Vec<Option<f64>> = vec![None; steps.len()];
-    let mut clocks = [0.0f64; 2];
+    let mut compute = 0.0f64;
     for _ in 0..steps.len() {
         let ready = |nth: usize| -> Option<(f64, usize)> {
             let over = waits[nth].iter().map(|by| ends[*by]).collect::<Option<Vec<f64>>>()?;
-            Some((over.into_iter().fold(clocks[usize::from(is_exchange[nth])], f64::max), nth))
+            Some((over.into_iter().fold(if is_exchange[nth] { 0.0 } else { compute }, f64::max), nth))
         };
         let open = (0..steps.len()).filter(|nth| ends[*nth].is_none()).filter_map(ready);
         let (begin, nth) = open.min_by(|(a, _), (b, _)| a.total_cmp(b)).expect("a step that waits for none that is left");
         ends[nth] = Some(begin + takes[nth]);
-        clocks[usize::from(is_exchange[nth])] = begin + takes[nth];
+        if !is_exchange[nth] { compute = begin + takes[nth]; }
     }
     let of = |exchanges: bool| takes.iter().zip(&is_exchange).filter(move |(_, is)| **is == exchanges).map(|(takes, _)| *takes);
-    (clocks[0].max(clocks[1]) - of(false).sum::<f64>(), of(true).fold(0.0, f64::max))
+    (ends.into_iter().flatten().fold(0.0, f64::max) - of(false).sum::<f64>(), of(true).fold(0.0, f64::max))
+}
+
+#[test]
+fn disjoint_exchanges_overlap_and_a_shared_rank_orders_them() {
+    use crate::exchange::{Exchange, Kind};
+    use crate::number::Element;
+    use crate::program::{Shape, Space};
+    let shape = Shape { element: Element::U8, dims: vec![1024] };
+    let tensor = Tensor { shape: shape.clone(), constant: None, space: Space::Device, origin: None, within: None };
+    let tensors = vec![tensor; 6];
+    let exchange = |i, groups| Step {
+        action: Action::Exchange(Exchange { kind: Kind::AllToAll { split: 0, concat: 0 }, groups }, vec![shape.clone()]),
+        reads: vec![i], writes: vec![i + 1],
+    };
+    let steps = [
+        exchange(0, vec![vec![0, 1], vec![2], vec![3]]),
+        exchange(2, vec![vec![0], vec![1], vec![2, 3]]),
+        exchange(4, vec![vec![0, 2], vec![1, 3]]),
+    ];
+    let speeds = Speeds::of(None, &[]);
+    let times = Times::of(&steps, &|_| false, &Uses::of(&steps, &tensors), &speeds);
+    assert_eq!(times.begins[0], times.begins[1]);
+    assert!(times.begins[2] >= times.ends[0] && times.begins[2] >= times.ends[1]);
+    assert_eq!(exposed(&steps, &tensors, &speeds).0, times.ends[2]);
 }

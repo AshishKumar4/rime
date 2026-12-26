@@ -27,6 +27,9 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
         let mut kept = Vec::with_capacity(nodes.len());
         let mut seen: HashMap<Key, Vec<Value>> = HashMap::new();
         for mut node in nodes {
+            if matches!(node.op, Op::Barrier) {
+                seen.clear();
+            }
             for value in node.operands.iter_mut().chain(&mut node.captures) {
                 while let Some(other) = same.get(value) {
                     *value = *other;
@@ -89,6 +92,7 @@ fn key(program: &Program, node: &Node) -> Option<Key> {
             | Op::Case { .. }
             | Op::Manual { .. }
             | Op::Unknown(_)
+            | Op::Barrier
             | Op::After
             | Op::Send { .. }
             | Op::Recv { .. }
@@ -179,6 +183,7 @@ fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Re
             | Op::PartitionId
             | Op::Constrain(_)
             | Op::Place(_)
+            | Op::Barrier
             | Op::Unknown(_)
             | Op::After
             | Op::Send { .. }

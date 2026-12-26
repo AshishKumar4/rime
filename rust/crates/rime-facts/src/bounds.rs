@@ -1,8 +1,8 @@
 //! Unified exact roofline/chain lower-bound algebra (aligned with `nvgpu-lean` `NV.Bounds`) and
 //! regularized probabilistic residual calibration (`(mu_seconds, sigma_seconds)`).
 //!
-//! All hardware capacities and pipe intervals are derived directly from `NvgpuLeanFacts` without
-//! duplicating SKU constants. Rational rate arithmetic uses exact `u128` GCD reduction so
+//! Hardware capacities come from `NvgpuLeanFacts` and the architecture catalog's FP4 rates.
+//! Rational rate arithmetic uses exact `u128` GCD reduction so
 //! `ExactRate::per_second` preserves `units * (clock_mhz * 1_000_000) == units_per_sec * cycles`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -322,6 +322,8 @@ pub struct WorkloadDemands {
     pub macs_16: u128,
     pub macs_tf32: u128,
     pub macs_8: u128,
+    pub macs_4: u128,
+    pub macs_4_k96: u128,
     pub macs_f64: u128,
     pub issued_warps: u128,
     pub pipe_warps: BTreeMap<String, u128>,
@@ -345,6 +347,8 @@ pub struct SkuBounds {
     pub tensor_macs_16: Option<RatedResource>,
     pub tensor_macs_tf32: Option<RatedResource>,
     pub tensor_macs_8: Option<RatedResource>,
+    pub tensor_macs_4: Option<RatedResource>,
+    pub tensor_macs_4_k96: Option<RatedResource>,
     pub tensor_macs_f64: Option<RatedResource>,
     pub issue: PipeResource,
     pub pipes: BTreeMap<String, PipeResource>,
@@ -485,6 +489,15 @@ impl SkuBounds {
             })
         };
 
+        // The architecture records dense FLOPs/SM/clock. A tensor core
+        // multiply-add is two FLOPs. K96 has a distinct issue rate and
+        // cannot be credited to the ordinary K64 instruction.
+        let architecture = facts.target_isa.as_deref().and_then(crate::catalog::architecture_for);
+        let fp4 = |mode: &str| {
+            let flops = architecture.as_ref()?.rates.tensor_rates.get(mode)?;
+            mac_res(mode, Some(flops / 2))
+        };
+
         let issue = PipeResource {
             name: "issue".into(),
             unit: "warp instructions".into(),
@@ -522,6 +535,8 @@ impl SkuBounds {
             tensor_macs_16: mac_res("16bit", facts.tensor_fma_per_cycle_16),
             tensor_macs_tf32: mac_res("tf32", facts.tensor_fma_per_cycle_tf32),
             tensor_macs_8: mac_res("8bit", facts.tensor_fma_per_cycle_8),
+            tensor_macs_4: fp4("nvfp4"),
+            tensor_macs_4_k96: fp4("nvfp4_k96"),
             tensor_macs_f64: mac_res("f64", facts.tensor_fma_per_cycle_f64),
             issue,
             pipes,
@@ -566,6 +581,8 @@ impl SkuBounds {
         push_rated(self.tensor_macs_16.as_ref(), workload.macs_16, "16-bit tensor")?;
         push_rated(self.tensor_macs_tf32.as_ref(), workload.macs_tf32, "TF32 tensor")?;
         push_rated(self.tensor_macs_8.as_ref(), workload.macs_8, "FP8 tensor")?;
+        push_rated(self.tensor_macs_4.as_ref(), workload.macs_4, "FP4 tensor")?;
+        push_rated(self.tensor_macs_4_k96.as_ref(), workload.macs_4_k96, "FP4 K96 tensor")?;
         push_rated(self.tensor_macs_f64.as_ref(), workload.macs_f64, "FP64 tensor")?;
 
         if workload.issued_warps > 0 {

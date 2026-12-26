@@ -259,7 +259,8 @@ impl Writer<'_> {
                     }
                     // A composite of Rime's own that its kernels decline is refused, with why, and not computed by its
                     // definition in loops many times slower than a kernel; any other's definition may do without one.
-                    Found::Nothing(Some(why)) if matches!(&node.op, Op::Composite(found) if found.name.starts_with("rime.")) => {
+                    Found::Nothing(Some(why)) if matches!(&node.op, Op::Grouped(_))
+                        || matches!(&node.op, Op::Composite(found) if found.name.starts_with("rime.")) => {
                         let shapes = |values: &[Value]| -> Vec<String> {
                             values.iter().map(|value| format!("{:?} {}", self.program.values[*value].dims, self.program.values[*value].element)).collect()
                         };
@@ -314,7 +315,18 @@ impl Writer<'_> {
                 Op::Case { bodies } if self.device.is_some() => {
                     let among: Vec<Vec<Vec<u32>>> = bodies.iter().map(|body| self.partners(&[*body])).collect();
                     let shared = bodies.first().is_some_and(|body| self.shared.contains(body));
-                    let (mut flags, mut decide) = self.flags(node.operands[0], bodies.len());
+                    // A shared decision must be agreed as a single index.
+                    // Independent maxima of one-hot flags can enable two arms
+                    // when floating reductions on peers round differently.
+                    let mut index = node.operands[0];
+                    if shared && among.iter().flatten().any(|group| group.len() > 1) {
+                        let connected = together(self.program.partitions, among.iter().flatten().map(Vec::as_slice));
+                        let word = self.scalar(Op::Convert, &[index], Element::U32);
+                        index = word.writes[0];
+                        work.push(word);
+                        index = self.agreed(index, &connected, true, &mut work);
+                    }
+                    let (mut flags, mut decide) = self.flags(index, bodies.len());
                     for (flag, among) in flags.iter_mut().zip(&among) {
                         *flag = self.agreed(*flag, among, shared, &mut decide);
                     }
