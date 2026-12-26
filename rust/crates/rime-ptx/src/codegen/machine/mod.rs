@@ -37,7 +37,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 pub(crate) use affine::{
-    AffineScope, AxisSizeBound, ScratchSizeBound, ScratchTarget, verify_affine_scratch_coverage,
+    AffineScope, AxisSizeBound, ScratchSizeBound, ScratchTarget, only_reduces_into, verify_affine_scratch_coverage,
 };
 pub(crate) use followers::{Run, Watch};
 use followers::{Followers, Reach};
@@ -1471,19 +1471,32 @@ pub(crate) struct Moves {
 struct ScratchClusterAccess {
     any_written: Spans,
     any_read: Spans,
+    any_added: Spans,
     race: Option<usize>,
 }
 
+/// How an instruction uses bytes of a scratch buffer: reads them, writes them, or adds to them (`red`, `atom`), which
+/// reads them and writes them at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScratchUse {
+    Read,
+    Write,
+    Add,
+}
+
 impl ScratchClusterAccess {
-    fn merge(&mut self, written: &Spans, read: &Spans, prior_race: Option<usize>) {
+    /// Takes in a cluster's bytes `written`, `read` and `added` to, noting the first byte it races on with those before:
+    /// one cluster's write of a byte another writes, reads or adds to, or its read of a byte another adds to. Clusters
+    /// adding to the same bytes do not race, each add whole.
+    fn merge(&mut self, written: &Spans, read: &Spans, added: &Spans, prior_race: Option<usize>) {
         if self.race.is_none() {
-            self.race = prior_race
-                .or_else(|| self.any_written.first_intersection(written))
-                .or_else(|| self.any_written.first_intersection(read))
-                .or_else(|| self.any_read.first_intersection(written));
+            let before = [(&self.any_written, written), (&self.any_written, read), (&self.any_read, written)];
+            let adds = [(&self.any_written, added), (&self.any_read, added), (&self.any_added, written), (&self.any_added, read)];
+            self.race = prior_race.or_else(|| before.into_iter().chain(adds).find_map(|(had, has)| had.first_intersection(has)));
         }
         self.any_written.union_with(written);
         self.any_read.union_with(read);
+        self.any_added.union_with(added);
     }
 }
 
@@ -1581,7 +1594,7 @@ impl Coverage {
             }
             for (slot, other_slot) in launch.scratch_access.iter_mut().zip(other.scratch_access) {
                 if let (Some(acc), Some(other_acc)) = (slot, other_slot) {
-                    acc.merge(&other_acc.any_written, &other_acc.any_read, other_acc.race);
+                    acc.merge(&other_acc.any_written, &other_acc.any_read, &other_acc.any_added, other_acc.race);
                 }
             }
             launch.stores.add(other.stores, &sets);
@@ -2119,6 +2132,7 @@ pub(crate) struct Machine<'a> {
     /// Per writable scratch buffer, sparse byte intervals this cluster may write or read.
     scratch_writes: Vec<Option<Spans>>,
     scratch_reads: Vec<Option<Spans>>,
+    scratch_adds: Vec<Option<Spans>>,
     /// Registers that may statically carry a pointer derived from any scratch buffer parameter.
     may_scratch: Vec<bool>,
     /// The statement being executed.
@@ -2204,7 +2218,7 @@ impl<'a> Machine<'a> {
             .iter()
             .map(|b| (launch.track_scratch_races && b.is_scratch && b.writable).then(Spans::default))
             .collect();
-        let scratch_reads = scratch_writes.clone();
+        let (scratch_reads, scratch_adds) = (scratch_writes.clone(), scratch_writes.clone());
         let may_scratch = if scratch_set.is_empty() {
             Vec::new()
         } else {
@@ -2236,6 +2250,7 @@ impl<'a> Machine<'a> {
             ragged_loads: HashSet::new(),
             scratch_writes,
             scratch_reads,
+            scratch_adds,
             may_scratch,
             pc: 0,
             numbers,
@@ -4132,15 +4147,13 @@ impl<'a> Machine<'a> {
         }
         if self.launch.pending_tiles.is_empty() && self.launch.track_scratch_races {
             let launch = &mut self.coverage.launches[self.index];
-            for (slot, (w, r)) in launch
-                .scratch_access
-                .iter_mut()
-                .zip(self.scratch_writes.iter_mut().zip(&mut self.scratch_reads))
-            {
-                if let (Some(acc), Some(w), Some(r)) = (slot, w, r) {
+            let uses = self.scratch_writes.iter_mut().zip(&mut self.scratch_reads).zip(&mut self.scratch_adds);
+            for (slot, ((w, r), a)) in launch.scratch_access.iter_mut().zip(uses) {
+                if let (Some(acc), Some(w), Some(r), Some(a)) = (slot, w, r, a) {
                     w.normalize();
                     r.normalize();
-                    acc.merge(w, r, None);
+                    a.normalize();
+                    acc.merge(w, r, a, None);
                 }
             }
         }
@@ -5382,29 +5395,25 @@ impl<'a> Machine<'a> {
         })
     }
 
-    fn note_scratch_span(&mut self, buffer: usize, offset: usize, bytes: u32, write: bool, read: bool) {
-        if write && let Some(w) = &mut self.scratch_writes[buffer] {
-            w.insert(offset..offset + bytes as usize);
-        }
-        if read && let Some(r) = &mut self.scratch_reads[buffer] {
-            r.insert(offset..offset + bytes as usize);
+    /// The spans of a scratch buffer's bytes this cluster uses as `used` does (`ScratchUse`), where its races are tracked.
+    fn scratch_spans(&mut self, buffer: usize, used: ScratchUse) -> Option<&mut Spans> {
+        let spans = match used {
+            ScratchUse::Read => &mut self.scratch_reads,
+            ScratchUse::Write => &mut self.scratch_writes,
+            ScratchUse::Add => &mut self.scratch_adds,
+        };
+        spans[buffer].as_mut()
+    }
+
+    fn note_scratch_span(&mut self, buffer: usize, offset: usize, bytes: u32, used: ScratchUse) {
+        if let Some(spans) = self.scratch_spans(buffer, used) {
+            spans.insert(offset..offset + bytes as usize);
         }
     }
 
-    fn note_scratch_reach(
-        &mut self,
-        buffer: usize,
-        mask: u32,
-        at: &[u64; LANES],
-        bytes: u32,
-        write: bool,
-        read: bool,
-    ) {
-        if write && let Some(w) = &mut self.scratch_writes[buffer] {
-            w.insert_lanes(mask, at, bytes);
-        }
-        if read && let Some(r) = &mut self.scratch_reads[buffer] {
-            r.insert_lanes(mask, at, bytes);
+    fn note_scratch_reach(&mut self, buffer: usize, mask: u32, at: &[u64; LANES], bytes: u32, used: ScratchUse) {
+        if let Some(spans) = self.scratch_spans(buffer, used) {
+            spans.insert_lanes(mask, at, bytes);
         }
     }
 
@@ -5439,7 +5448,12 @@ impl<'a> Machine<'a> {
                 self.check_initialized(buffer, offset, bytes, adds)?;
             }
             if self.launch.buffers[buffer].is_scratch {
-                self.note_scratch_span(buffer, offset, bytes, write, !write || adds);
+                let used = match (write, adds) {
+                    (false, _) => ScratchUse::Read,
+                    (true, false) => ScratchUse::Write,
+                    (true, true) => ScratchUse::Add,
+                };
+                self.note_scratch_span(buffer, offset, bytes, used);
             }
         }
         Ok(place)
@@ -5533,7 +5547,7 @@ impl<'a> Machine<'a> {
             }
             self.note_move(reach.buffer, total);
             if self.launch.buffers[reach.buffer].is_scratch {
-                self.note_scratch_reach(reach.buffer, mask, &reach.at, total, false, true);
+                self.note_scratch_reach(reach.buffer, mask, &reach.at, total, ScratchUse::Read);
             }
             let base = reg_of(&addr.base);
             self.followers.access(warp, base, mask, &reach, (total, total));
@@ -5612,7 +5626,8 @@ impl<'a> Machine<'a> {
             }
             self.note_move(reach.buffer, total);
             if self.launch.buffers[reach.buffer].is_scratch {
-                self.note_scratch_reach(reach.buffer, mask, &reach.at, total, true, adds);
+                let used = if adds { ScratchUse::Add } else { ScratchUse::Write };
+                self.note_scratch_reach(reach.buffer, mask, &reach.at, total, used);
             }
             let base = reg_of(&addr.base);
             self.followers.access(warp, base, mask, &reach, (total, total));
@@ -5796,7 +5811,7 @@ impl<'a> Machine<'a> {
             }
             self.note_move(reach.buffer, 16);
             if self.launch.buffers[reach.buffer].is_scratch {
-                self.note_scratch_reach(reach.buffer, mask, &reach.at, size.1, false, true);
+                self.note_scratch_reach(reach.buffer, mask, &reach.at, size.1, ScratchUse::Read);
             }
             self.followers.access(warp, reg_of(&src.base), mask, reach, size);
         } else {

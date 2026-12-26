@@ -201,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "rime-algebra"
-version = "0.2.16"
+version = "0.2.18"
 dependencies = [
  "blake3",
  "rime-canon",
@@ -212,7 +212,7 @@ dependencies = [
 
 [[package]]
 name = "rime-canon"
-version = "0.2.16"
+version = "0.2.18"
 dependencies = [
  "blake3",
  "rime-facts",
@@ -221,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "rime-facts"
-version = "0.2.16"
+version = "0.2.18"
 dependencies = [
  "blake3",
  "thiserror",
@@ -229,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "rime-ffi"
-version = "0.2.16"
+version = "0.2.18"
 dependencies = [
  "blake3",
  "rime-canon",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "rime-fs"
-version = "0.2.16"
+version = "0.2.18"
 dependencies = [
  "libc",
  "thiserror",
@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "rime-fusion"
-version = "0.2.16"
+version = "0.2.18"
 dependencies = [
  "rime-facts",
  "rime-ptx",
@@ -257,11 +257,11 @@ dependencies = [
 
 [[package]]
 name = "rime-graph"
-version = "0.2.16"
+version = "0.2.18"
 
 [[package]]
 name = "rime-highs"
-version = "0.2.16"
+version = "0.2.18"
 dependencies = [
  "cc",
  "cmake",
@@ -272,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "rime-pjrt"
-version = "0.2.16"
+version = "0.2.18"
 dependencies = [
  "rime-algebra",
  "rime-canon",
@@ -285,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "rime-pjrt-client"
-version = "0.2.16"
+version = "0.2.18"
 dependencies = [
  "cc",
  "rime-pjrt",
@@ -294,14 +294,14 @@ dependencies = [
 
 [[package]]
 name = "rime-pjrt-host"
-version = "0.2.16"
+version = "0.2.18"
 dependencies = [
  "rime-pjrt",
 ]
 
 [[package]]
 name = "rime-ptx"
-version = "0.2.16"
+version = "0.2.18"
 dependencies = [
  "blake3",
  "rime-facts",
@@ -312,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "rime-py"
-version = "0.2.16"
+version = "0.2.18"
 dependencies = [
  "blake3",
  "pyo3",
@@ -329,14 +329,14 @@ dependencies = [
 
 [[package]]
 name = "rime-schedule"
-version = "0.2.16"
+version = "0.2.18"
 dependencies = [
  "rime-facts",
 ]
 
 [[package]]
 name = "rime-xla"
-version = "0.2.16"
+version = "0.2.18"
 dependencies = [
  "rime-canon",
  "rime-facts",

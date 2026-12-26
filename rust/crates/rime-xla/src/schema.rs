@@ -235,6 +235,7 @@ const STEP_GATES_NAMES: &[&str] = &["given", "law", "rated"];
 const GEMM_SCALE_MODES: &[&str] = &[
     "none", "unscaled", "step_scales", "step_scales_1x128", "step128",
     "mxfp8", "block_scaled_mxfp8", "nvfp4", "block_scaled_nvfp4", "mxfp8_w", "weight_only_mxfp8",
+    "nvfp4_w", "weight_only_nvfp4",
 ];
 const GEMM_OUT_DTYPES: &[&str] = &[
     "f32", "float32", "bf16", "bfloat16", "f16", "float16",
