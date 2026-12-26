@@ -1512,3 +1512,54 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         rime.codegen_plan_gemm_launch(
             "sm_100a", 64, 128, 128, kind="grouped_tgmm", dtype="nvfp4", output_dtype="f32"
         )
+
+    # Typed hook program metadata, authoritative row_chain_ops parser, and block-scale tile layout.
+    hb = rime.HookBuilder(2, [1])
+    l0 = hb.lane(0)
+    l1 = hb.lane(1)
+    s0 = hb.side("f32", True, "@16.1.4", "%8")
+    p0 = hb.declare("bf16", False, "+*/2", "*")
+    e0 = hb.entry(p0, 1)
+    c_row = hb.coordinate("row", False)
+    i_col = hb.coordinate("col", True)
+    cst = hb.constant(2.5)
+    iv = hb.integer(7)
+    u = hb.binary("band", l1, i_col)
+    u2 = hb.binary("iadd", u, iv)
+    uf = hb.convert("to_f32", u2)
+    a0 = hb.binary("add", l0, s0)
+    a1 = hb.binary("mul", a0, e0)
+    a2 = hb.binary("add", a1, c_row)
+    a3 = hb.binary("add", a2, cst)
+    a4 = hb.binary("add", a3, uf)
+    rnd = hb.round("bf16", a4)
+    hb.output(rnd, "bf16")
+    hb.output_summed(a4, 32)
+    hp = hb.finish()
+    info = rime.hook_program_info(hp)
+    assert info["lanes"] == 2
+    assert info["unsigned"] == [1]
+    assert info["sides"] == [
+        ("f32", True, ("member", 16, 1, 4), ("periodic", 8, 0, 0)),
+        ("bf16", False, ("parts", 0, 0, 2), ("block", 1, 0, 0)),
+    ]
+    assert info["outputs"][0][1:] == ("bf16", None)
+    assert info["outputs"][1][1:] == ("f32", 32)
+    node_ops = [op for op, _, _ in info["nodes"]]
+    assert {"lane", "side", "entry", "coord", "at", "const", "int", "band", "iadd", "to_f32", "round"} <= set(node_ops)
+    with pytest.raises(rime.HookRefused):
+        rime.hook_program_info("not a valid hook program")
+
+    parsed_chain = rime.row_chain_ops("add_side:0;scale_const:0.5;bias_const:-1.0;silu;exp2;cast_round_io;clamp:-2.0,3.5;tee_aux_out:1")
+    assert [op for op, _ in parsed_chain] == [
+        "add_side", "scale_const", "bias_const", "silu", "exp2", "cast_round_io", "clamp", "tee_aux_out"
+    ]
+    assert parsed_chain[0][1] == (0,)
+    assert parsed_chain[1][1] == (0.5,)
+    assert parsed_chain[2][1] == (-1.0,)
+    assert parsed_chain[6][1] == (-2.0, 3.5)
+    assert parsed_chain[7][1] == (1,)
+    with pytest.raises(ValueError):
+        rime.row_chain_ops("add_const:1.0")
+
+    assert rime.block_scale_layout() == (128, 4, 32, (0, 3, 2, 1, 4))
