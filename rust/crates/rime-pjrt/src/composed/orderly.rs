@@ -53,6 +53,10 @@ impl Maker<'_> {
             return Ok(false);
         };
         let (whole, given) = (self.shape(into), self.shape(updates));
+        if whole.count() == 0 || given.count() == 0 {
+            self.becomes(into, node.results[0]);
+            return Ok(true);
+        }
         match combined(scatter.by, whole.element) {
             Combined::InAnyOrder => return Ok(false),
             Combined::WithEachOther => {}
@@ -81,8 +85,7 @@ impl Maker<'_> {
         let count: u64 = sizes.iter().product();
         let spread: Vec<u64> = wide.iter().map(|dim| scatter.to[*dim].size).collect();
         let rows = count * spread.iter().product::<u64>();
-        // An operand of no elements is what it is, whatever goes into it.
-        if rows <= 1 || indexed.is_empty() || given.dims.contains(&0) || whole.dims.contains(&0) {
+        if rows == 1 {
             return Ok(false);
         }
         // The updates as rows: those of each update along the dimensions its start places, one after another, each the
@@ -93,6 +96,35 @@ impl Maker<'_> {
         let row_dims = [&[rows][..], &window].concat();
         let in_rows = self.transpose(updates, [&placed[..], &wide_at, &rest_at].concat());
         let in_rows = self.reshape(in_rows, &row_dims);
+
+        // An empty index vector puts every row at the origin. Reduce that window once, without sorting or
+        // manufacturing an index to send the other rows out of bounds.
+        if indexed.is_empty() {
+            let dims: Vec<_> = scatter.to.iter().map(|along| along.size).collect();
+            let row = match scatter.by {
+                None => self.slice(in_rows, 0, (rows - 1, rows)),
+                Some(by) => {
+                    let body = self.combiner(given.element, by);
+                    let init = self.all(given.element, &[], i64::from(by == Binary::Multiply));
+                    self.op(Op::Reduce { dims: vec![0], body }, &[in_rows, init], given.element, &window)
+                }
+            };
+            let mut row = self.reshape(row, &dims);
+            if let Some(by) = scatter.by {
+                let mut old = into;
+                for (dim, &size) in dims.iter().enumerate() {
+                    old = self.slice(old, dim, (0, size));
+                }
+                row = self.binary(by, old, row);
+            }
+            if dims != whole.dims {
+                let zero = self.all(Element::S64, &[], 0);
+                let operands = [&[into, row][..], &vec![zero; dims.len()]].concat();
+                row = self.like(Op::DynamicUpdateSlice, &operands);
+            }
+            self.becomes(row, node.results[0]);
+            return Ok(true);
+        }
 
         // Where each row goes, as one number over the dimensions a start places, which orders places as the operand
         // does; past all of them where its window is not inside as a whole, and so goes nowhere.

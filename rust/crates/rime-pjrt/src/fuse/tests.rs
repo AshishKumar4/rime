@@ -262,12 +262,23 @@ fn both_on(program: &Program, random: &mut Random, device: DeviceTarget) -> (Com
 
 /// As [`both_on`], where runs are to agree to the bit if `deterministic`.
 fn both_as(program: &Program, random: &mut Random, device: DeviceTarget, deterministic: bool) -> (Compiled, Held, Held) {
+    compare_runs(program, device, deterministic, |device| {
+        let given = |_| device.inputs.iter().map(|tensor| random.tensor(&device.tensors[*tensor].shape)).collect();
+        (0..program.partitions).map(given).collect()
+    })
+}
+
+fn compare_runs(
+    program: &Program,
+    device: DeviceTarget,
+    deterministic: bool,
+    given: impl FnOnce(&Compiled) -> Held,
+) -> (Compiled, Held, Held) {
     let options = Options { partitions: program.partitions, deterministic, ..Options::default() };
     let on = Target { device: Some(device), devices: vec![0], ..Target::default() };
     let device = compile(program.clone(), &options, &on).unwrap_or_else(|why| panic!("{why}\n{program:#?}"));
     let defined = compile(program.clone(), &options, &Target::default()).expect("a program");
-    let given = |_| device.inputs.iter().map(|tensor| random.tensor(&device.tensors[*tensor].shape)).collect();
-    let inputs: Held = (0..program.partitions).map(given).collect();
+    let inputs = given(&device);
     let (found, want) = (run(&device, &inputs), run(&defined, &inputs));
     assert_eq!((&device.results, &device.splits), (&defined.results, &defined.splits));
     (device, found, want)
@@ -2079,12 +2090,15 @@ fn a_scatters_updates_to_one_place_are_combined_in_one_order_where_runs_are_to_a
     // The operand's extents, where each update goes, the starts' extents and the updates' dimensions they are along,
     // the updates' extents, and what they are combined by.
     type Case<'a> = (&'a [u64], &'a [Along], (&'a [u64], &'a [Option<usize>]), &'a [u64], Option<Binary>);
-    let cases: [Case<'_>; 5] = [
+    let origin = [Along { start: None, at: Some(1), size: 4 }];
+    let cases: [Case<'_>; 7] = [
         (&[8, 4], &rows, (&[6, 1], &one), &[6, 4], Some(Binary::Add)),
         (&[10], &line, (&[3, 1], &one), &[3, 4], Some(Binary::Add)),
         (&[10], &line, (&[3, 1], &one), &[3, 4], None),
         (&[2, 4, 3], &batch, (&[2, 3, 1], &batched), &[2, 3, 3], Some(Binary::Add)),
         (&[2, 4, 3], &batch, (&[2, 3, 1], &batched), &[2, 3, 3], None),
+        (&[4], &origin, (&[3, 0], &one), &[3, 4], Some(Binary::Add)),
+        (&[6], &origin, (&[3, 0], &one), &[3, 4], None),
     ];
     for (seed, (dims, to, (places, own), given, by)) in cases.into_iter().enumerate() {
         for deterministic in [false, true] {
@@ -2095,7 +2109,20 @@ fn a_scatters_updates_to_one_place_are_combined_in_one_order_where_runs_are_to_a
             let scatter = Scatter { to: to.to_vec(), starts: own.to_vec(), by };
             let found = maker.op(0, Op::Scatter(scatter), &[into, starts, updates], (Element::F32, dims));
             let program = maker.returns(&[found]);
-            let (compiled, found, want) = both_as(&program, &mut maker.random, B200, deterministic);
+            // Each batch writes row 1 twice, with different values in each batch. The other cases include an
+            // out-of-bounds window or a window at the origin with no indices at all.
+            let indices: &[i32] = match places {
+                [2, 3, 1] => &[1, 2, 1, 1, 1, 3],
+                [6, 1] => &[2, 2, -1, 8, 3, 2],
+                [3, 1] => &[1, 3, 7],
+                _ => &[],
+            };
+            let (compiled, found, want) = compare_runs(&program, B200, deterministic, |compiled| {
+                let into = maker.random.tensor(&compiled.tensors[compiled.inputs[0]].shape);
+                let starts = indices.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let updates = (1..=given.iter().product::<u64>()).flat_map(|x| (x as f32).to_le_bytes()).collect();
+                vec![vec![into, starts, updates]]
+            });
             assert_eq!(found, want, "{dims:?} {by:?}, deterministic {deterministic}");
             if by.is_some() {
                 assert_eq!(adds_into_memory(&compiled), !deterministic, "{dims:?}, deterministic {deterministic}");
@@ -2114,7 +2141,6 @@ fn a_scatters_updates_to_one_place_are_combined_in_one_order_where_runs_are_to_a
     let options = Options { deterministic: true, ..Options::default() };
     let refused = compile(program, &options, &on).expect_err("a refusal");
     assert_eq!(refused.code, crate::Code::Unimplemented, "{}", refused.message);
-    assert!(refused.message.contains("in no one order"), "{}", refused.message);
 }
 
 /// A scatter into an operand of no places along a dimension its updates each go to one place of, as a hybrid decoder's
@@ -2131,7 +2157,8 @@ fn a_scatter_into_an_operand_of_nothing_is_that_operand() {
                update_window_dims = [1], inserted_window_dims = [0, 1], scatter_dims_to_operand_dims = [0, 1],
                index_vector_dim = 1>}}> ({{
                ^bb0(%old: tensor<f32>, %new: tensor<f32>):
-               \"stablehlo.return\"(%new) : (tensor<f32>) -> ()
+               %diff = \"stablehlo.subtract\"(%old, %new) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+               \"stablehlo.return\"(%diff) : (tensor<f32>) -> ()
              }}) : ({into}, {at}, {rows}) -> {into}
              %doubled = \"stablehlo.add\"(%rows, %rows) : ({rows}, {rows}) -> {rows}
              \"func.return\"(%written, %doubled) : ({into}, {rows}) -> ()

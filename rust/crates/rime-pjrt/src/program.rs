@@ -1281,6 +1281,7 @@ impl Builder {
             ("gather", [from, starts], [to]) => self.gather(op, from, starts, to)?,
             ("scatter", [into, starts, updates], [to]) if into == to => {
                 let by = match (self.combines(op, 0), self.is_second(op)) {
+                    _ if into.count() == 0 || updates.count() == 0 => None,
                     (_, true) => None,
                     (Some(by), _) => Some(by),
                     _ => return Ok(Op::Unknown(format!("{name} by more than one operation"))),

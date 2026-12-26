@@ -686,7 +686,7 @@ impl Maker<'_> {
         let Shape { element, dims } = self.shape(value);
         let over: Vec<usize> = (0..dims.len()).filter(|dim| *dim != feature).collect();
         let zero = self.all(element, &[], 0);
-        let adds = self.adds(element);
+        let adds = self.combiner(element, Binary::Add);
         self.op(Op::Reduce { dims: over, body: adds }, &[value, zero], element, &[dims[feature]])
     }
 
@@ -804,11 +804,11 @@ impl Maker<'_> {
         self.select(is_zero, zero, found)
     }
 
-    /// A body that adds two elements.
-    fn adds(&mut self, element: Element) -> usize {
+    /// A reduction body that combines two elements.
+    fn combiner(&mut self, element: Element, by: Binary) -> usize {
         let args = [self.value(element, &[]), self.value(element, &[])];
         let mut inside = Maker { values: &mut *self.values, bodies: &mut *self.bodies, nodes: Vec::new() };
-        let sum = inside.binary(Binary::Add, args[0], args[1]);
+        let sum = inside.binary(by, args[0], args[1]);
         let nodes = inside.nodes;
         self.bodies.push(Body { args: args.to_vec(), nodes, results: vec![sum] });
         self.bodies.len() - 1
@@ -909,7 +909,7 @@ impl Maker<'_> {
         let (parts, starts) = (self.parts(*value), self.parts(*start));
         let shape = self.values[*result].dims.clone();
         let sums = [0, 1].map(|nth| {
-            let adds = self.adds(Element::F32);
+            let adds = self.combiner(Element::F32, Binary::Add);
             self.op(Op::Reduce { dims: dims.clone(), body: adds }, &[parts[nth], starts[nth]], Element::F32, &shape)
         });
         let found = self.of_parts(sums);
@@ -1850,7 +1850,7 @@ impl Maker<'_> {
         let alike_earlier = self.binary(Binary::And, alike, earlier);
         let goes = self.binary(Binary::Or, before, alike_earlier);
         let goes = self.convert(goes, Element::S32);
-        let adds = self.adds(Element::S32);
+        let adds = self.combiner(Element::S32, Binary::Add);
         let zero = self.all(Element::S32, &[], 0);
         let place = self.op(Op::Reduce { dims: vec![dim + 1], body: adds }, &[goes, zero], Element::S32, &dims);
         // What goes to each place `p`, along `dim`, is the `i`, along the one after it, whose place it is.
@@ -1859,7 +1859,7 @@ impl Maker<'_> {
         let there = self.compare(Compare::Eq, placed, p);
         let none = self.all(Element::S32, &pairs, 0);
         let from = self.select(there, i, none);
-        let adds = self.adds(Element::S32);
+        let adds = self.combiner(Element::S32, Binary::Add);
         let from = self.op(Op::Reduce { dims: vec![dim + 1], body: adds }, &[from, zero], Element::S32, &dims);
         for (value, result) in node.operands.iter().zip(&node.results).filter(|(_, result)| read.contains_key(result)) {
             let sorted = self.along(*value, dim, from);
