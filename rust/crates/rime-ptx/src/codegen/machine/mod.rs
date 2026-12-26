@@ -36,8 +36,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
 pub(crate) use affine::{
-    AffineError, AffineScope, AxisSizeBound, ScratchSizeBound, ScratchTarget, only_reduces_into,
-    verify_affine_scratch_coverage, verify_affine_scratch_coverage_classified,
+    AffineError, AffineScope, AxisSizeBound, ScratchSizeBound, ScratchTarget, effective_dim_rule,
+    only_reduces_into, verify_affine_scratch_coverage, verify_affine_scratch_coverage_classified,
     verify_reduction_bounds_sound,
 };
 pub(crate) use followers::{Run, Watch};

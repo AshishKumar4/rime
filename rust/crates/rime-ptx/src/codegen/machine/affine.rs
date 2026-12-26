@@ -23,8 +23,8 @@ use std::ops::Range;
 
 use super::{Constant, Launch, Op, ParamValue, Program, reg_of, special_value};
 use crate::codegen::abi::{
-    DimConstraint, FormalKernelAbi, FormalParamRole, FormalScratchSpec, GridDimRule,
-    ScalarParamRule, ScratchFactor,
+    DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, FormalScratchSpec,
+    GridDimRule, ScalarParamRule, ScratchFactor,
 };
 use crate::codegen::inst::{PtxInst, ScalarOp, Space, SpecialReg};
 use crate::codegen::machine::values::eval_scalar;
@@ -3109,6 +3109,20 @@ fn norm_u32(v: &AbsVal) -> AbsVal {
     }
 }
 
+/// Normalizes a 16-bit PTX operand modulo `2^16` (matching `values.rs:104`).
+fn norm_u16(v: &AbsVal) -> AbsVal {
+    const U16_MAX: u128 = u16::MAX as u128;
+    match v {
+        AbsVal::Int { lo, hi, .. } if lo == hi => {
+            let w = lo & U16_MAX;
+            AbsVal::Int { lo: w, hi: w, align: pow2_align(w as u64) }
+        }
+        AbsVal::Int { hi, .. } if *hi <= U16_MAX => v.clone(),
+        AbsVal::Int { .. } | AbsVal::Sym(_, _) => AbsVal::Int { lo: 0, hi: U16_MAX, align: 1 },
+        other => other.clone(),
+    }
+}
+
 fn join_sym_bounds(a: &[SymBound], b: &[SymBound]) -> Vec<SymBound> {
     let mut out = Vec::new();
     for ba in a {
@@ -3606,6 +3620,9 @@ impl AbsState {
                     }
                     new_mod4 = self.val_mod4(r0, &v0);
                 }
+            }
+            ScalarOp::MovB16 | ScalarOp::MovU16 | ScalarOp::CvtU16U32 | ScalarOp::CvtU32U16 => {
+                new_val = norm_u16(&v0);
             }
             ScalarOp::CvtU64U32 => {
                 new_val = match &v0 {
@@ -4429,30 +4446,49 @@ impl AbsState {
                 _ => {}
             },
             ScalarOp::SelpU32 | ScalarOp::SelpB32 | ScalarOp::SelpB64 | ScalarOp::SelpU16 | ScalarOp::SelpF32 => {
+                let norm_selp = |v: &AbsVal| match sop {
+                    ScalarOp::SelpU16 => norm_u16(v),
+                    ScalarOp::SelpU32 | ScalarOp::SelpB32 | ScalarOp::SelpF32 => norm_u32(v),
+                    _ => v.clone(),
+                };
+                let selp_bounds = |st: &AbsState, reg: Option<u32>| -> Vec<SymBound> {
+                    if matches!(sop, ScalarOp::SelpU16) {
+                        return Vec::new();
+                    }
+                    reg.filter(|&r| {
+                        !matches!(sop, ScalarOp::SelpU32 | ScalarOp::SelpB32 | ScalarOp::SelpF32)
+                            || (!is_wide_reg[r as usize] && !may_exceed_u32(&st.regs[r as usize]))
+                    })
+                    .map_or_else(Vec::new, |r| st.sym_bounds[r as usize].clone())
+                };
                 match r2 {
                     Some(pr) if self.const_u128(pr).is_some() => {
                         let pick_true = self.const_u128(pr).unwrap() != 0;
-                        new_val = if pick_true { v0 } else { v1 };
-                        new_sym_bounds = if pick_true { sb0 } else { sb1 };
+                        new_val = if pick_true { norm_selp(&v0) } else { norm_selp(&v1) };
+                        new_sym_bounds = if pick_true {
+                            selp_bounds(self, r0)
+                        } else {
+                            selp_bounds(self, r1)
+                        };
                     }
                     Some(pr) => {
                         let ts = self.refine(pr, true);
                         let fs = self.refine(pr, false);
                         match (ts, fs) {
                             (Some(t), None) => {
-                                new_val = r0.map_or(AbsVal::Top, |r| t.regs[r as usize].clone());
-                                new_sym_bounds = r0.map_or_else(Vec::new, |r| t.sym_bounds[r as usize].clone());
+                                new_val = r0.map_or(AbsVal::Top, |r| norm_selp(&t.regs[r as usize]));
+                                new_sym_bounds = selp_bounds(&t, r0);
                             }
                             (None, Some(f)) => {
-                                new_val = r1.map_or(AbsVal::Top, |r| f.regs[r as usize].clone());
-                                new_sym_bounds = r1.map_or_else(Vec::new, |r| f.sym_bounds[r as usize].clone());
+                                new_val = r1.map_or(AbsVal::Top, |r| norm_selp(&f.regs[r as usize]));
+                                new_sym_bounds = selp_bounds(&f, r1);
                             }
                             (Some(t), Some(f)) => {
-                                let tv = r0.map_or(AbsVal::Top, |r| t.regs[r as usize].clone());
-                                let fv = r1.map_or(AbsVal::Top, |r| f.regs[r as usize].clone());
+                                let tv = r0.map_or(AbsVal::Top, |r| norm_selp(&t.regs[r as usize]));
+                                let fv = r1.map_or(AbsVal::Top, |r| norm_selp(&f.regs[r as usize]));
                                 new_val = join_val(&tv, &fv);
-                                let t_sb = r0.map_or_else(Vec::new, |r| t.sym_bounds[r as usize].clone());
-                                let f_sb = r1.map_or_else(Vec::new, |r| f.sym_bounds[r as usize].clone());
+                                let t_sb = selp_bounds(&t, r0);
+                                let f_sb = selp_bounds(&f, r1);
                                 new_sym_bounds = join_sym_bounds(&t_sb, &f_sb);
                                 // Every canonical ABI extent `dim` is strictly positive (`>= 1`),
                                 // so constant `0` satisfies `0 + 1 <= dim`.
@@ -4472,12 +4508,12 @@ impl AbsState {
                                 }
                             }
                             (None, None) => {
-                                new_val = join_val(&v0, &v1);
+                                new_val = join_val(&norm_selp(&v0), &norm_selp(&v1));
                             }
                         }
                     }
                     None => {
-                        new_val = join_val(&v0, &v1);
+                        new_val = join_val(&norm_selp(&v0), &norm_selp(&v1));
                     }
                 }
             }
@@ -4749,6 +4785,24 @@ impl AbsState {
     }
 }
 
+/// Effective dimension constraint enforced by `FormalKernelAbi::eval_launch` (`abi.rs:2013–2017`):
+/// `spec.dims[dim]` only when `spec.rank` is `Some(r)` with `dim < r`, `AnyPos` when `spec.rank`
+/// is `None` (`dim < 5`), and `None` otherwise.
+pub(crate) const fn effective_dim_rule(
+    spec: &FormalBufferSpec,
+    dim: u8,
+) -> Option<DimConstraint> {
+    let d = dim as usize;
+    if d >= 5 {
+        return None;
+    }
+    match spec.rank {
+        Some(rank) if d < rank as usize => Some(spec.dims[d]),
+        Some(_) => None,
+        None => Some(DimConstraint::AnyPos),
+    }
+}
+
 fn canon_arg_dim_walk(
     abi: &FormalKernelAbi,
     mut arg: u8,
@@ -4760,7 +4814,7 @@ fn canon_arg_dim_walk(
         let Some(spec) = abi.arg_specs.get(usize::from(arg)) else {
             break;
         };
-        match spec.dims.get(usize::from(dim)).copied() {
+        match effective_dim_rule(spec, dim) {
             Some(DimConstraint::Fixed(c)) => return Err(c),
             Some(DimConstraint::LogicalFixed(c)) => {
                 let u8_bit = crate::codegen::abi::dtype_bit(crate::codegen::tma::BufferDType::U8);
@@ -4830,7 +4884,7 @@ fn canon_scratch_factor(abi: &FormalKernelAbi, factor: ScratchFactor) -> Option<
         }
         ScratchFactor::RetDim { ret, dim } => {
             let spec = abi.ret_specs.get(usize::from(ret))?;
-            match spec.dims.get(usize::from(dim)).copied() {
+            match effective_dim_rule(spec, dim) {
                 Some(DimConstraint::Fixed(c)) if c > 0 => Some(SymProd::constant(c)),
                 Some(DimConstraint::EqArgDim { arg, dim: adim }) => {
                     canon_scratch_factor(abi, ScratchFactor::ArgDim { arg, dim: adim })
