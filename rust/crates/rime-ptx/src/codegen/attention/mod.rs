@@ -2334,6 +2334,7 @@ pub(super) fn grad_tile(spec: &AttentionCodegenSpec) -> (MmaDType, SwizzleMode) 
 /// Emits the bit-exact 3-part TF32 split of fp32 operand registers `regs` (`x == xh + xm + xl`):
 /// - `{prefix}h{i}`: nearest 11-bit TF32 (`+4096 & 0xFFFFE000`), leaving exact 13-bit residual `r1 = x - xh`.
 /// - `{prefix}m{i}`: nearest 11-bit TF32 of `r1`, leaving exact 2-bit residual `xl = r1 - xm` (`|xl| <= 2^-22 |x|`).
+///
 /// Every part has at most 11 significant bits so Tensor Cores (`mma.sync...tf32`) drop zero mantissa bits.
 /// A NaN propagates to `xl` via `sub.f32`.
 pub(super) fn emit_tf32_split(body: &mut Vec<String>, regs: &[&str], prefix: &str) {
