@@ -66,8 +66,7 @@ use crate::codegen::legalize::{
     isa_family_for, legalize_nvidia_request_with_facts,
 };
 use crate::codegen::tma::{
-    TmaDataType, check_tma_swizzle_row, emit_elected_tma_issue, emit_smem_ld_addr, emit_tma_tile_atoms,
-    emit_tma_tile_atoms_offset,
+    TmaDataType, check_tma_swizzle_row, emit_elected_tma_issue, emit_smem_ld_addr, emit_tma_tile_atoms, emit_tma_tile_atoms_offset,
     target_supports_tma, tma_atom_bytes, tma_atom_subtile_offset,
 };
 use surface::Side;
