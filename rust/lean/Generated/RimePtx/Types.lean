@@ -555,11 +555,12 @@ inductive codegen.ir.MmaDType where
 | MxFp4 : codegen.ir.MmaDType
 
 /-- [rime_ptx::codegen::attention::plan::BackwardMakes]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 113:0-123:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 113:0-124:1
     Visibility: public -/
 structure codegen.attention.plan.BackwardMakes where
   key_grads : Bool
   query_grads : Bool
+  bias_grads : Bool
   delta_of_output : Bool
   adds_query_grads : Bool
   ordered_band : Bool
@@ -615,7 +616,7 @@ inductive codegen.ir.SwizzleMode where
 | B128 : codegen.ir.SwizzleMode
 
 /-- [rime_ptx::codegen::attention::plan::AttentionLaunchPlan]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 167:0-189:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 175:0-197:1
     Visibility: public -/
 structure codegen.attention.plan.AttentionLaunchPlan where
   family : codegen.legalize.NvidiaIsaFamily
@@ -638,7 +639,7 @@ structure codegen.attention.plan.AttentionLaunchPlan where
   swizzle : codegen.ir.SwizzleMode
 
 /-- [rime_ptx::codegen::attention::plan::PrefillTileConfig]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 193:0-228:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 201:0-236:1
     Visibility: public -/
 structure codegen.attention.plan.PrefillTileConfig where
   family : codegen.legalize.NvidiaIsaFamily
@@ -662,7 +663,7 @@ structure codegen.attention.plan.PrefillTileConfig where
   ordered_band : Bool
 
 /-- [rime_ptx::codegen::attention::plan::PrefillResources]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 352:0-357:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 360:0-365:1
     Visibility: public -/
 structure codegen.attention.plan.PrefillResources where
   smem_bytes : Std.U32
@@ -929,7 +930,7 @@ structure codegen.legalize.LegalizedIsaPlan where
   cta_group_size : Std.U32
 
 /-- [rime_ptx::codegen::recurrence::RecurrenceStage]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 116:0-123:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 117:0-124:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.recurrence.RecurrenceStage where
@@ -938,7 +939,7 @@ inductive codegen.recurrence.RecurrenceStage where
 | ChunkOutput : codegen.recurrence.RecurrenceStage
 
 /-- [rime_ptx::codegen::recurrence::DecayKind]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 127:0-131:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 128:0-132:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.recurrence.DecayKind where
@@ -1048,7 +1049,7 @@ structure codegen.recurrence.plan.ChunkedRecurrenceResources where
   direct_pkd_gram : Bool
 
 /-- [rime_ptx::codegen::recurrence::plan::ChunkBwdSmemLayout]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 991:0-1007:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 992:0-1008:1
     Visibility: public -/
 structure codegen.recurrence.plan.ChunkBwdSmemLayout where
   total_bytes : Std.U32
@@ -1068,7 +1069,7 @@ structure codegen.recurrence.plan.ChunkBwdSmemLayout where
   sb_off : Std.U32
 
 /-- [rime_ptx::codegen::recurrence::plan::StagedStepSmemLayout]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1423:0-1434:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1447:0-1458:1
     Visibility: public -/
 structure codegen.recurrence.plan.StagedStepSmemLayout where
   q_off : Std.U32

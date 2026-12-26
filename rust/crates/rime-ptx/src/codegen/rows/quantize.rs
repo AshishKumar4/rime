@@ -1412,6 +1412,10 @@ pub struct RouterOptions {
     pub weight_sum_epsilon_bits: u32,
     /// Bit pattern of f32 `weight_sum_min` (`0.0` = no floor).
     pub weight_sum_min_bits: u32,
+    /// When `spec.emit_counts` is set, expect caller-zeroed `p_counts` (`zeroed_ret_indices = [3]`)
+    /// and allow arbitrary multi-token `rows >= 1` via `red.global.add.u32`. When `false`, the
+    /// single-token (`rows == 1`) kernel zeroes `p_counts` in place so raw FFI needs no pre-zeroing.
+    pub atomic_counts: bool,
 }
 
 impl Default for RouterOptions {
@@ -1426,8 +1430,91 @@ impl Default for RouterOptions {
             excluded_group_score_bits: None,
             weight_sum_epsilon_bits: 0.0f32.to_bits(),
             weight_sum_min_bits: 0.0f32.to_bits(),
+            atomic_counts: false,
         }
     }
+}
+
+/// Shared compile-time eligibility for the 1-warp-per-token register-only grouped butterfly path.
+pub(crate) const fn router_warp_grouped_eligible(
+    spec: RouterSpec,
+    opts: RouterOptions,
+    warps: u32,
+) -> bool {
+    warps == 1 && opts.expert_groups > 1 && opts.expert_groups <= 8 && spec.top_k <= 32
+}
+
+/// Shared layout decision: whether `emit_router_ptx_with_options` executes the 1-warp-per-token
+/// register-only grouped butterfly fast path at runtime for `cols` experts (`P <= 32`).
+pub(crate) const fn router_warp_grouped(
+    spec: RouterSpec,
+    opts: RouterOptions,
+    warps: u32,
+    cols: u32,
+) -> bool {
+    router_warp_grouped_eligible(spec, opts, warps) && cols.div_ceil(opts.expert_groups) <= 32
+}
+
+/// Single source of truth for router hardware plan + 128B-aligned grouped SMEM reservation,
+/// shared by both `plan_router_inner` (emission) and `cost.rs` (occupancy pricing).
+pub(crate) fn validate_router_plan_with_options(
+    spec: RouterSpec,
+    opts: RouterOptions,
+    facts: NvidiaTargetFacts,
+) -> Result<(RowLaunchPlan, u32), RowSpecError> {
+    if opts.bias_in_weights && !opts.has_bias {
+        return Err(RowSpecError::InvalidBlockQuantConfig);
+    }
+    if opts.expert_groups == 0 {
+        return Err(RowSpecError::InvalidTopK);
+    }
+    if opts.expert_groups > 1
+        && (opts.groups_per_token == 0 || opts.groups_per_token > opts.expert_groups)
+    {
+        return Err(RowSpecError::InvalidTopK);
+    }
+    let weps = f32::from_bits(opts.weight_sum_epsilon_bits);
+    let wmin = f32::from_bits(opts.weight_sum_min_bits);
+    if !weps.is_finite() || weps < 0.0 || !wmin.is_finite() || wmin < 0.0 {
+        return Err(RowSpecError::InvalidBlockQuantConfig);
+    }
+    if let Some(bits) = opts.excluded_group_score_bits
+        && f32::from_bits(bits).is_nan()
+    {
+        return Err(RowSpecError::InvalidBlockQuantConfig);
+    }
+    let mut plan = validate_router_spec(spec, facts)?;
+    let base_total_smem = plan.total_smem_bytes;
+    if opts.expert_groups > 1 {
+        let raw_group = opts
+            .expert_groups
+            .checked_mul(8)
+            .ok_or(RowSpecError::SmemBudgetInsufficient)?;
+        let rem = raw_group % 128;
+        let group_bytes = if rem == 0 {
+            raw_group
+        } else {
+            raw_group
+                .checked_add(128 - rem)
+                .ok_or(RowSpecError::SmemBudgetInsufficient)?
+        };
+        let total = base_total_smem
+            .checked_add(group_bytes)
+            .ok_or(RowSpecError::SmemBudgetInsufficient)?;
+        if total > facts.max_smem_bytes {
+            return Err(RowSpecError::SmemBudgetInsufficient);
+        }
+        let fits_two = total <= facts.max_smem_bytes / 2
+            && plan.threads_per_block <= 512
+            && plan.threads_per_block * 2 <= facts.resident_threads;
+        plan.stage_smem_bytes = plan
+            .stage_smem_bytes
+            .checked_add(group_bytes)
+            .ok_or(RowSpecError::SmemBudgetInsufficient)?;
+        plan.total_smem_bytes = total;
+        plan.min_cta_per_sm = if fits_two { 2 } else { 1 };
+    }
+    Ok((plan, base_total_smem))
 }
 
 impl RouterOptions {
@@ -1516,58 +1603,7 @@ fn plan_router_inner(
     opts: RouterOptions,
     facts: NvidiaTargetFacts,
 ) -> Result<(RowLaunchPlan, u32, PlannedRowKernel), RowSpecError> {
-    if opts.bias_in_weights && !opts.has_bias {
-        return Err(RowSpecError::InvalidBlockQuantConfig);
-    }
-    if opts.expert_groups == 0 {
-        return Err(RowSpecError::InvalidTopK);
-    }
-    if opts.expert_groups > 1
-        && (opts.groups_per_token == 0 || opts.groups_per_token > opts.expert_groups)
-    {
-        return Err(RowSpecError::InvalidTopK);
-    }
-    let weps = f32::from_bits(opts.weight_sum_epsilon_bits);
-    let wmin = f32::from_bits(opts.weight_sum_min_bits);
-    if !weps.is_finite() || weps < 0.0 || !wmin.is_finite() || wmin < 0.0 {
-        return Err(RowSpecError::InvalidBlockQuantConfig);
-    }
-    if let Some(bits) = opts.excluded_group_score_bits
-        && f32::from_bits(bits).is_nan()
-    {
-        return Err(RowSpecError::InvalidBlockQuantConfig);
-    }
-    let mut plan = validate_router_spec(spec, facts)?;
-    let base_total_smem = plan.total_smem_bytes;
-    if opts.expert_groups > 1 {
-        let raw_group = opts
-            .expert_groups
-            .checked_mul(8)
-            .ok_or(RowSpecError::SmemBudgetInsufficient)?;
-        let rem = raw_group % 128;
-        let group_bytes = if rem == 0 {
-            raw_group
-        } else {
-            raw_group
-                .checked_add(128 - rem)
-                .ok_or(RowSpecError::SmemBudgetInsufficient)?
-        };
-        let total = base_total_smem
-            .checked_add(group_bytes)
-            .ok_or(RowSpecError::SmemBudgetInsufficient)?;
-        if total > facts.max_smem_bytes {
-            return Err(RowSpecError::SmemBudgetInsufficient);
-        }
-        let fits_two = total <= facts.max_smem_bytes / 2
-            && plan.threads_per_block <= 512
-            && plan.threads_per_block * 2 <= facts.resident_threads;
-        plan.stage_smem_bytes = plan
-            .stage_smem_bytes
-            .checked_add(group_bytes)
-            .ok_or(RowSpecError::SmemBudgetInsufficient)?;
-        plan.total_smem_bytes = total;
-        plan.min_cta_per_sm = if fits_two { 2 } else { 1 };
-    }
+    let (plan, base_total_smem) = validate_router_plan_with_options(spec, opts, facts)?;
     let top_k = spec.top_k;
     let min_per_group = if matches!(opts.group_score, RouterGroupScore::Top2) { 2 } else { 1 };
     let min_experts = if opts.expert_groups > 1 {
@@ -1585,12 +1621,25 @@ fn plan_router_inner(
     let mut params = vec![PtxParam { name: "p_logits".into(), kind: PtxParamKind::Scalar(PtxType::U64) }];
     let mut param_roles = vec![FormalParamRole::DeviceArg(0)];
     let mut scalar_rules = vec![ScalarParamRule::Any];
+    let rows_constraint = if spec.emit_counts && !opts.atomic_counts {
+        DimConstraint::Fixed(1)
+    } else {
+        d_any
+    };
+    let experts_constraint = if opts.expert_groups > 1 {
+        DimConstraint::AtLeastMultipleOf {
+            min: min_experts,
+            mul: opts.expert_groups,
+        }
+    } else {
+        DimConstraint::AtLeast(min_experts)
+    };
     let mut arg_specs = vec![FormalBufferSpec {
         dtype_mask: f32_mask,
         rank: Some(2),
         dims: [
-            if spec.emit_counts { DimConstraint::Fixed(1) } else { d_any },
-            DimConstraint::AtLeast(min_experts),
+            rows_constraint,
+            experts_constraint,
             d_any,
             d_any,
             d_any,
@@ -1646,7 +1695,7 @@ fn plan_router_inner(
         ret_specs,
         scratch_specs: Vec::new(),
         allowed_aliases: Vec::new(),
-        zeroed_ret_indices: Vec::new(),
+        zeroed_ret_indices: if spec.emit_counts && opts.atomic_counts { vec![3] } else { Vec::new() },
         required_block: [plan.threads_per_block, 1, 1],
         required_cluster: [1, 1, 1],
         grid_rules: [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
@@ -1704,6 +1753,7 @@ pub fn emit_router_ptx_with_options(
     let renormalize_linear = spec.renormalize && !renormalize_from_logits;
     let has_groups = opts.expert_groups > 1;
     let use_warp0_regs = top_k <= 32;
+    let warp_grouped = router_warp_grouped_eligible(spec, opts, warps);
     let cval_bytes = if use_warp0_regs { 0 } else { top_k * 4 };
     let cval_off = base_total_smem - cval_bytes;
     let gs_off = base_total_smem;
@@ -1744,6 +1794,9 @@ pub fn emit_router_ptx_with_options(
         if wmin != 0.0 {
             ext_tag.push_str(&format!("_m{:08x}", opts.weight_sum_min_bits));
         }
+        if spec.emit_counts && opts.atomic_counts {
+            ext_tag.push_str("_ac1");
+        }
     }
 
     let kernel_name = format!(
@@ -1777,11 +1830,20 @@ pub fn emit_router_ptx_with_options(
     body.push("mov.u32 %r_row, %ctaid.x; setp.ge.u32 %p_oob, %r_row, %r_rows; @%p_oob bra L_exit;".into());
     body.push(format!("setp.lt.u32 %p_oob, %r_E, {top_k}; @%p_oob bra L_exit;"));
     if has_groups {
+        body.push(format!("rem.u32 %r_oi, %r_E, {}; setp.ne.u32 %p_oob, %r_oi, 0; @%p_oob bra L_exit;", opts.expert_groups));
         body.push(format!("div.u32 %r_P, %r_E, {};", opts.expert_groups));
         let min_per_group = if matches!(opts.group_score, RouterGroupScore::Top2) { 2 } else { 1 };
         body.push(format!("setp.lt.u32 %p_oob, %r_P, {min_per_group}; @%p_oob bra L_exit;"));
     }
     body.push("mov.u32 %r_tid, %tid.x; and.b32 %r_lane, %r_tid, 31; shr.u32 %r_warp, %r_tid, 5;".into());
+    if spec.emit_counts && !opts.atomic_counts {
+        // Single-token (`rows == 1`) path zeroes `p_counts` in place so raw FFI needs no pre-zeroing.
+        body.push("mov.u32 %r_e, %r_tid;".into());
+        body.push("L_cnt_z: setp.ge.u32 %p_d, %r_e, %r_E; @%p_d bra L_cnt_ze;".into());
+        body.push("mul.wide.u32 %rd_off, %r_e, 4; add.u64 %rd_ptr, %rd_cnt, %rd_off; st.global.u32 [%rd_ptr], 0;".into());
+        body.push(format!("add.u32 %r_e, %r_e, {stride}; bra L_cnt_z; L_cnt_ze:"));
+        body.push(if warps > 1 { "bar.sync 0;".into() } else { "bar.warp.sync 0xffffffff;".into() });
+    }
     body.push("mov.u64 %rd_smem_tmp, smem_rt; cvt.u32.u64 %r_smem_base, %rd_smem_tmp;".into());
     body.push(format!("add.u32 %r_bank0, %r_smem_base, {bank0_off};"));
     body.push(format!("add.u32 %r_bank1, %r_smem_base, {bank1_off};"));
@@ -1804,6 +1866,181 @@ pub fn emit_router_ptx_with_options(
     // order-preserving selection keys in `%r_ck0..7`, and zeros picked slots in place (every
     // valid IEEE f32 order key, including `-inf`, is >= 0x007fffff > 0).
     const REG_CACHE: u32 = 8;
+    let fill_key = f32_order_key_const(
+        opts.excluded_group_score_bits
+            .map(f32::from_bits)
+            .unwrap_or(f32::NEG_INFINITY),
+    );
+    if warp_grouped {
+        // 1-warp-per-token coalesced register-only grouped router (`G <= 8`, `P <= 32`, e.g.
+        // DeepSeek V3 `E=256, G=8, P=32`): zero SMEM, zero `bar.sync`, zero `div.u32`, zero
+        // global re-reads. Each lane `l < P` owns expert `g * P + l` for every group `g`.
+        let g_cnt = opts.expert_groups;
+        body.push("setp.le.u32 %p_wgrp, %r_P, 32; @!%p_wgrp bra L_general;".into());
+        body.push("setp.lt.u32 %p_inw, %r_lane, %r_P;".into());
+        body.push("mov.u32 %r_e, %r_lane;".into());
+        if is_softmax {
+            body.push("mov.f32 %f_rmax, 0fff800000;".into());
+        }
+        for g in 0..g_cnt {
+            if g > 0 {
+                body.push("add.u32 %r_e, %r_e, %r_P;".into());
+            }
+            body.push(format!("mov.f32 %f_c{g}, {};", if is_softmax { "0fff800000" } else { "0f00000000" }));
+            body.push("mul.wide.u32 %rd_off, %r_e, 4; add.u64 %rd_ptr, %rd_log_row, %rd_off;".into());
+            body.push(format!("@%p_inw ld.global.f32 %f_c{g}, [%rd_ptr];"));
+            if is_softmax {
+                body.push(format!("max.f32 %f_rmax, %f_rmax, %f_c{g};"));
+            }
+        }
+        if is_softmax {
+            for delta in [16u32, 8, 4, 2, 1] {
+                body.push("mov.b32 %b_shfl_in, %f_rmax;".into());
+                body.push(format!("shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"));
+                body.push("mov.b32 %f_shfl, %b_shfl_out; max.f32 %f_rmax, %f_rmax, %f_shfl;".into());
+            }
+            body.push("mov.f32 %f_rsum, 0f00000000;".into());
+            for g in 0..g_cnt {
+                body.push(format!(
+                    "sub.f32 %f_v, %f_c{g}, %f_rmax; mul.f32 %f_v, %f_v, 0f3fb8aa3b; {ex2} %f_e{g}, %f_v;"
+                ));
+                body.push(format!("selp.f32 %f_e{g}, %f_e{g}, 0f00000000, %p_inw;"));
+                body.push(format!("add.f32 %f_rsum, %f_rsum, %f_e{g};"));
+            }
+            for delta in [16u32, 8, 4, 2, 1] {
+                body.push("mov.b32 %b_shfl_in, %f_rsum;".into());
+                body.push(format!("shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"));
+                body.push("mov.b32 %f_shfl, %b_shfl_out; add.f32 %f_rsum, %f_rsum, %f_shfl;".into());
+            }
+            if !spec.accurate {
+                body.push("rcp.approx.ftz.f32 %f_inv, %f_rsum;".into());
+            }
+        }
+        body.push("mov.u32 %r_e, %r_lane;".into());
+        for g in 0..g_cnt {
+            if g > 0 {
+                body.push("add.u32 %r_e, %r_e, %r_P;".into());
+            }
+            body.push("mul.wide.u32 %rd_off, %r_e, 4;".into());
+            if is_softmax {
+                if spec.accurate {
+                    body.push(format!("div.rn.f32 %f_v, %f_e{g}, %f_rsum;"));
+                } else {
+                    body.push(format!("mul.f32 %f_v, %f_e{g}, %f_inv;"));
+                }
+            } else {
+                emit_router_non_softmax_score(
+                    &mut body,
+                    "%f_v",
+                    &format!("%f_c{g}"),
+                    opts.score_function,
+                    spec.accurate,
+                    ex2,
+                );
+            }
+            body.push("add.u64 %rd_ptr, %rd_sc_row, %rd_off; @%p_inw st.global.f32 [%rd_ptr], %f_v;".into());
+            if opts.has_bias {
+                body.push("mov.f32 %f_b, 0f00000000; add.u64 %rd_ptr, %rd_bias, %rd_off; @%p_inw ld.global.f32 %f_b, [%rd_ptr];".into());
+                body.push("add.f32 %f_sel, %f_v, %f_b;".into());
+            } else {
+                body.push("mov.f32 %f_sel, %f_v;".into());
+            }
+            if !renormalize_from_logits {
+                let pay_reg = if opts.bias_in_weights { "%f_sel" } else { "%f_v" };
+                body.push(format!("mov.f32 %f_c{g}, {pay_reg};"));
+            }
+            emit_f32_order_key_u32(&mut body, &format!("%r_ck{g}"), "%f_sel");
+            body.push(format!("selp.u32 %r_ck{g}, %r_ck{g}, 0, %p_inw;"));
+            match opts.group_score {
+                RouterGroupScore::Max => {
+                    body.push(format!("mov.u32 %r_bk, %r_ck{g};"));
+                    for delta in [16u32, 8, 4, 2, 1] {
+                        body.push(format!("shfl.sync.bfly.b32 %r_ok, %r_bk, {delta}, 31, 0xffffffff;"));
+                        body.push("max.u32 %r_bk, %r_bk, %r_ok;".into());
+                    }
+                    body.push(format!("mov.u32 %r_gs{g}, %r_bk;"));
+                }
+                RouterGroupScore::Top2 => {
+                    body.push(format!("mov.u32 %r_bk, %r_ck{g}; mov.u32 %r_bi, %r_lane; mov.f32 %f_bv, %f_sel;"));
+                    emit_warp_argmax_key_idx_val(
+                        &mut body,
+                        ("%r_bk", "%r_bi", "%f_bv"),
+                        ("%r_ok", "%r_oi", "%f_ov"),
+                        &[16, 8, 4, 2, 1],
+                        false,
+                    );
+                    body.push("mov.f32 %f_wacc, %f_bv;".into());
+                    body.push(format!(
+                        "setp.ne.u32 %p_eq, %r_lane, %r_bi; selp.u32 %r_bk, %r_ck{g}, 0, %p_eq; mov.u32 %r_bi, %r_lane; mov.f32 %f_bv, %f_sel;"
+                    ));
+                    emit_warp_argmax_key_idx_val(
+                        &mut body,
+                        ("%r_bk", "%r_bi", "%f_bv"),
+                        ("%r_ok", "%r_oi", "%f_ov"),
+                        &[16, 8, 4, 2, 1],
+                        false,
+                    );
+                    body.push("add.f32 %f_v, %f_wacc, %f_bv;".into());
+                    emit_f32_order_key_u32(&mut body, &format!("%r_gs{g}"), "%f_v");
+                }
+            }
+        }
+        // Select top `groups_per_token` groups out of `G <= 8` in registers (lowest index wins ties).
+        body.push("mov.u32 %r_gmask, 0;".into());
+        for _ in 0..opts.groups_per_token {
+            body.push("mov.u32 %r_bk, 0; mov.u32 %r_bi, 0xffffffff;".into());
+            for g in 0..g_cnt {
+                let bit = 1u32 << g;
+                body.push(format!(
+                    "and.b32 %r_oi, %r_gmask, {bit}; setp.eq.u32 %p_eq, %r_oi, 0; selp.u32 %r_key, %r_gs{g}, 0, %p_eq;"
+                ));
+                body.push(format!(
+                    "setp.gt.u32 %p_gt, %r_key, %r_bk; selp.u32 %r_bk, %r_key, %r_bk, %p_gt; selp.u32 %r_bi, {g}, %r_bi, %p_gt;"
+                ));
+            }
+            body.push("mov.u32 %r_oi, 1; shl.b32 %r_oi, %r_oi, %r_bi; or.b32 %r_gmask, %r_gmask, %r_oi;".into());
+        }
+        for g in 0..g_cnt {
+            let bit = 1u32 << g;
+            body.push(format!("and.b32 %r_oi, %r_gmask, {bit}; setp.ne.u32 %p_eq, %r_oi, 0;"));
+            body.push(format!("selp.u32 %r_ck{g}, %r_ck{g}, 0x{fill_key:08x}, %p_eq;"));
+            body.push(format!("selp.u32 %r_ck{g}, %r_ck{g}, 0, %p_inw;"));
+        }
+        // Warp-only register Top-K loop over the `G` cached slots.
+        body.push(format!(
+            "mov.u32 %r_my_idx, 0; mov.f32 %f_my_val, {}; mov.u32 %r_k, 0;",
+            if renormalize_from_logits { "0fff800000" } else { "0f00000000" }
+        ));
+        body.push(format!("L_wg_tk: setp.ge.u32 %p_d, %r_k, {top_k}; @%p_d bra L_pass5;"));
+        body.push("mov.u32 %r_e, %r_lane; mov.u32 %r_bk, %r_ck0; mov.u32 %r_bi, %r_lane; mov.f32 %f_bv, %f_c0;".into());
+        for g in 1..g_cnt {
+            body.push("add.u32 %r_e, %r_e, %r_P;".into());
+            body.push(format!(
+                "setp.gt.u32 %p_gt, %r_ck{g}, %r_bk; setp.eq.u32 %p_eq, %r_ck{g}, %r_bk; setp.lt.u32 %p_lti, %r_e, %r_bi;"
+            ));
+            body.push("and.pred %p_eq, %p_eq, %p_lti; or.pred %p_gt, %p_gt, %p_eq;".into());
+            body.push(format!(
+                "selp.u32 %r_bk, %r_ck{g}, %r_bk, %p_gt; selp.u32 %r_bi, %r_e, %r_bi, %p_gt; selp.f32 %f_bv, %f_c{g}, %f_bv, %p_gt;"
+            ));
+        }
+        emit_warp_argmax_key_idx_val(
+            &mut body,
+            ("%r_bk", "%r_bi", "%f_bv"),
+            ("%r_ok", "%r_oi", "%f_ov"),
+            &[16, 8, 4, 2, 1],
+            false,
+        );
+        body.push("setp.eq.u32 %p_eq, %r_lane, %r_k; selp.u32 %r_my_idx, %r_bi, %r_my_idx, %p_eq; selp.f32 %f_my_val, %f_bv, %f_my_val, %p_eq;".into());
+        body.push("mov.u32 %r_e, %r_lane;".into());
+        for g in 0..g_cnt {
+            if g > 0 {
+                body.push("add.u32 %r_e, %r_e, %r_P;".into());
+            }
+            body.push(format!("setp.eq.u32 %p_eq, %r_e, %r_bi; selp.u32 %r_ck{g}, 0, %r_ck{g}, %p_eq;"));
+        }
+        body.push("add.u32 %r_k, %r_k, 1; bra L_wg_tk;".into());
+        body.push("L_general:".into());
+    }
     body.push(format!("setp.le.u32 %p_cached, %r_E, {};", REG_CACHE * stride));
 
     if is_softmax {
@@ -1817,18 +2054,12 @@ pub fn emit_router_ptx_with_options(
             body.push("mul.wide.u32 %rd_off, %r_e, 4; add.u64 %rd_ptr, %rd_log_row, %rd_off;".into());
             body.push(format!("ld.global.f32 %f_c{i}, [%rd_ptr];"));
             body.push(format!("max.f32 %f_acc, %f_acc, %f_c{i};"));
-            if spec.emit_counts {
-                body.push("mov.u32 %r_oi, 0; add.u64 %rd_ptr, %rd_cnt, %rd_off; st.global.u32 [%rd_ptr], %r_oi;".into());
-            }
         }
         body.push("bra L_rmaxe;".into());
         body.push("L_rmax_g: mov.u32 %r_e, %r_tid;".into());
         body.push("L_rmax: setp.ge.u32 %p_d, %r_e, %r_E; @%p_d bra L_rmaxe;".into());
         body.push("mul.wide.u32 %rd_off, %r_e, 4; add.u64 %rd_ptr, %rd_log_row, %rd_off; ld.global.f32 %f_v, [%rd_ptr];".into());
         body.push("max.f32 %f_acc, %f_acc, %f_v;".into());
-        if spec.emit_counts {
-            body.push("mov.u32 %r_oi, 0; add.u64 %rd_ptr, %rd_cnt, %rd_off; st.global.u32 [%rd_ptr], %r_oi;".into());
-        }
         body.push(format!("sub.u32 %r_p, %r_E, %r_e; setp.le.u32 %p_d, %r_p, {stride}; @%p_d bra L_rmaxe; add.u32 %r_e, %r_e, {stride}; bra L_rmax; L_rmaxe:"));
         emit_block_reduce_f32_disjoint(&mut body, "%f_acc", "%f_rmax", ReduceOp::Max, warps, 0, "rt_max");
 
@@ -1871,9 +2102,6 @@ pub fn emit_router_ptx_with_options(
             }
         } else {
             body.push(format!("add.u64 %rd_ptr, %rd_log_row, %rd_off; ld.global.f32 %f_c{i}, [%rd_ptr];"));
-            if spec.emit_counts {
-                body.push("mov.u32 %r_oi, 0; add.u64 %rd_ptr, %rd_cnt, %rd_off; st.global.u32 [%rd_ptr], %r_oi;".into());
-            }
             emit_router_non_softmax_score(
                 &mut body,
                 "%f_v",
@@ -1908,19 +2136,11 @@ pub fn emit_router_ptx_with_options(
             body.push("mul.f32 %f_v, %f_v, %f_inv;".into());
         }
     } else {
-        if spec.emit_counts {
-            body.push("mov.u32 %r_oi, 0; add.u64 %rd_ptr, %rd_cnt, %rd_off; st.global.u32 [%rd_ptr], %r_oi;".into());
-        }
         emit_router_non_softmax_score(&mut body, "%f_v", "%f_v", opts.score_function, spec.accurate, ex2);
     }
     body.push("add.u64 %rd_ptr, %rd_sc_row, %rd_off; st.global.f32 [%rd_ptr], %f_v;".into());
     body.push(format!("sub.u32 %r_p, %r_E, %r_e; setp.le.u32 %p_d, %r_p, {stride}; @%p_d bra L_rsce; add.u32 %r_e, %r_e, {stride}; bra L_rsc; L_rsce:"));
 
-    let fill_key = f32_order_key_const(
-        opts.excluded_group_score_bits
-            .map(f32::from_bits)
-            .unwrap_or(f32::NEG_INFINITY),
-    );
     if has_groups {
         // Ensure all `scores[t, 0..E]` written in Pass 3 are visible across the CTA.
         body.push("bar.sync 0;".into());
@@ -2129,10 +2349,10 @@ pub fn emit_router_ptx_with_options(
         body.push("shl.b32 %r_soff, %r_k, 2; add.u32 %r_saddr, %r_cv_base, %r_soff; st.shared.f32 [%r_saddr], %f_bv;".into());
         body.push("L_rec_done:".into());
     }
-    if spec.emit_counts {
+    if spec.emit_counts && !use_warp0_regs {
         body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_cnt_done;".into());
         body.push("setp.lt.u32 %p_lti, %r_bi, %r_E; @!%p_lti bra L_cnt_done;".into());
-        body.push("mul.wide.u32 %rd_off, %r_bi, 4; add.u64 %rd_ptr, %rd_cnt, %rd_off; ld.global.u32 %r_oi, [%rd_ptr]; add.u32 %r_oi, %r_oi, 1; st.global.u32 [%rd_ptr], %r_oi;".into());
+        body.push("mul.wide.u32 %rd_off, %r_bi, 4; add.u64 %rd_ptr, %rd_cnt, %rd_off; red.global.add.u32 [%rd_ptr], 1;".into());
         body.push("L_cnt_done:".into());
     }
 
@@ -2152,12 +2372,19 @@ pub fn emit_router_ptx_with_options(
     }
     body.push("add.u32 %r_k, %r_k, 1; bra L_tk; L_tke:".into());
 
-    // Pass 5: write chosen indices & weights (Warp-0 parallel renorm + coalesced stores for `top_k <= 32`).
+    // Pass 5: write chosen indices & weights (Warp-0 parallel renorm + coalesced stores + parallel
+    // atomic expert counts for `top_k <= 32`).
+    body.push("L_pass5:".into());
     if use_warp0_regs {
         body.push("setp.ge.u32 %p_oob, %r_tid, 32; @%p_oob bra L_exit;".into());
         body.push(format!("setp.lt.u32 %p_inw, %r_tid, {top_k};"));
         body.push("mul.wide.u32 %rd_off, %r_tid, 4; add.u64 %rd_ptr, %rd_idx_row, %rd_off;".into());
         body.push("@%p_inw st.global.u32 [%rd_ptr], %r_my_idx;".into());
+        if spec.emit_counts {
+            body.push("setp.lt.u32 %p_lti, %r_my_idx, %r_E; and.pred %p_eq, %p_inw, %p_lti;".into());
+            body.push("mul.wide.u32 %rd_ptr, %r_my_idx, 4; add.u64 %rd_ptr, %rd_cnt, %rd_ptr;".into());
+            body.push("@%p_eq red.global.add.u32 [%rd_ptr], 1;".into());
+        }
         let k_pow2 = top_k.checked_next_power_of_two().unwrap_or(32).min(32);
         if renormalize_from_logits {
             body.push("selp.f32 %f_rmax, %f_my_val, 0fff800000, %p_inw;".into());
@@ -2273,7 +2500,10 @@ pub fn emit_router_ptx_with_options(
         "%f_bv", "%f_ov", "%f_my_val",
     ];
     if opts.has_bias {
-        f32_regs.extend(["%f_b", "%f_sel"]);
+        f32_regs.push("%f_b");
+    }
+    if opts.has_bias || warp_grouped {
+        f32_regs.push("%f_sel");
     }
     if matches!(opts.score_function, RouterScore::SqrtSoftplus) {
         f32_regs.extend(["%f_sp_t", "%f_sp_c", "%f_sp_a", "%f_sp_m"]);
@@ -2287,6 +2517,9 @@ pub fn emit_router_ptx_with_options(
     if has_groups {
         u32_regs.extend(["%r_P", "%r_g", "%r_gend", "%r_gs_base", "%r_gk_base"]);
     }
+    if warp_grouped {
+        u32_regs.push("%r_gmask");
+    }
     let mut u64_regs = vec![
         "%rd_log", "%rd_w", "%rd_idx", "%rd_sc", "%rd_cnt", "%rd_smem_tmp", "%rd_row_off",
         "%rd_k_off", "%rd_log_row", "%rd_sc_row", "%rd_w_row", "%rd_idx_row", "%rd_off", "%rd_ptr",
@@ -2298,11 +2531,14 @@ pub fn emit_router_ptx_with_options(
         "%p_oob", "%p_d", "%p_pd", "%p_has_prev", "%p_elig", "%p_ok_nan", "%p_ok_sign", "%p_gt",
         "%p_eq", "%p_lti", "%p_lane0", "%p_inw", "%p_t0", "%p_cached",
     ];
+    if warp_grouped {
+        pred_regs.push("%p_wgrp");
+    }
     if matches!(opts.score_function, RouterScore::SqrtSoftplus) {
         pred_regs.push("%p_sp_lo");
     }
 
-    let reg_decls = vec![
+    let mut reg_decls = vec![
         PtxRegDecl::named(PtxType::F32, &f32_regs),
         PtxRegDecl::bank(PtxType::F32, "%f_c", REG_CACHE),
         PtxRegDecl::bank(PtxType::F32, "%f_e", REG_CACHE),
@@ -2313,6 +2549,9 @@ pub fn emit_router_ptx_with_options(
         PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out"]),
         PtxRegDecl::named(PtxType::Pred, &pred_regs),
     ];
+    if warp_grouped {
+        reg_decls.push(PtxRegDecl::bank(PtxType::U32, "%r_gs", opts.expert_groups));
+    }
 
     let group_turns = if has_groups {
         2u64.saturating_mul(u64::from(opts.groups_per_token))

@@ -488,8 +488,8 @@ impl Stage4RowsPlan {
                         cols,
                     ))
                 }
-                Self::Router { spec, .. } if spec.threads_per_block == 0 => {
-                    Some((RowPriceSpec::Router(*spec), dim_u32(op0, 0)?, dim_u32(op0, 1)?))
+                Self::Router { spec, opts } if spec.threads_per_block == 0 => {
+                    Some((RowPriceSpec::Router(*spec, *opts), dim_u32(op0, 0)?, dim_u32(op0, 1)?))
                 }
                 Self::GatherRow { spec } if spec.threads_per_block == 0 => {
                     Some((RowPriceSpec::GatherRow(*spec), dim_u32(op1, 0)?, dim_u32(op0, 1)?))
@@ -1313,7 +1313,8 @@ impl Stage4RowsPlan {
                     let opt_flags: u8 = u8::from(opts.has_bias)
                         | (u8::from(opts.bias_in_weights) << 1)
                         | (u8::from(matches!(opts.group_score, RouterGroupScore::Max)) << 2)
-                        | (u8::from(opts.excluded_group_score_bits.is_some()) << 3);
+                        | (u8::from(opts.excluded_group_score_bits.is_some()) << 3)
+                        | (u8::from(opts.atomic_counts) << 4);
                     out.push(opt_flags);
                     push_u32(&mut out, opts.expert_groups);
                     push_u32(&mut out, opts.groups_per_token);
@@ -1918,7 +1919,7 @@ impl Stage4RowsPlan {
                         v => return Err(XlaError::Wire(format!("unknown RouterScore tag {v}"))),
                     };
                     let opt_flags = cur.read_u8()?;
-                    if (opt_flags >> 4) != 0 {
+                    if (opt_flags >> 5) != 0 {
                         return Err(XlaError::Wire(format!(
                             "unknown Router opt_flags {opt_flags:#x}"
                         )));
@@ -1946,6 +1947,7 @@ impl Stage4RowsPlan {
                         excluded_group_score_bits,
                         weight_sum_epsilon_bits,
                         weight_sum_min_bits,
+                        atomic_counts: (opt_flags & (1 << 4)) != 0,
                     };
                     if decoded.is_default() {
                         return Err(XlaError::Wire(
@@ -3299,6 +3301,8 @@ fn build_rows_plan(
                     }
                 }
             }
+            let atomic_counts = emit_counts
+                && req.operands.first().is_some_and(|op0| op0.dims.first().copied().unwrap_or(1) > 1);
             Stage4RowsPlan::Router {
                 spec: RouterSpec {
                     target_sm,
@@ -3319,6 +3323,7 @@ fn build_rows_plan(
                     excluded_group_score_bits,
                     weight_sum_epsilon_bits: weps.to_bits(),
                     weight_sum_min_bits: wmin.to_bits(),
+                    atomic_counts,
                 },
             }
         }
@@ -6420,6 +6425,40 @@ mod tests {
         );
         assert_eq!(ms_tbwd.grid_dims, [4, 1, 1]);
         assert!(ms_tbwd.entry_symbol.contains("_tbl8_dw"));
+        // Anchored n=4 table-folded backward without known/valid/stream (`k0_v0_sh1_fast_bwd_part_tbl3`):
+        // exercises coalesced multi-thread `p_dstarts` write after `L_ms_p2` (zero scalar thread-0 run).
+        let ms_n4_k0 = plan_and_compile(
+            COMPOSITE_MIXED_SOURCES,
+            vec![
+                tensor(Dtype::Bf16, &[16, 3 * 256], false),
+                tensor(Dtype::F32, &[1, 3], false),
+                tensor(Dtype::F32, &[3, 256], false),
+                tensor(Dtype::F32, &[4], false),
+                tensor(Dtype::F32, &[3, 4 * 256], false),
+                tensor(Dtype::Bf16, &[16, 256], false),
+                tensor(Dtype::Bf16, &[16, 256], false),
+                tensor(Dtype::Bf16, &[16, 256], false),
+            ],
+            vec![
+                tensor(Dtype::Bf16, &[16, 3 * 256], false),
+                tensor(Dtype::F32, &[4, 3, 256], false),
+                tensor(Dtype::F32, &[16, 4], false),
+                tensor(Dtype::F32, &[4, 3, 4 * 256], false),
+                tensor(Dtype::Bf16, &[16, 256], false),
+                tensor(Dtype::Bf16, &[16, 256], false),
+            ],
+            vec![
+                ("kind", AttrValue::Str("anchored".into())),
+                ("sources", AttrValue::I64(4)),
+                ("scaled", AttrValue::Bool(true)),
+                ("backward", AttrValue::Bool(true)),
+                ("table_rows", AttrValue::I64(3)),
+                ("shifted", AttrValue::Bool(true)),
+                ("last_partial", AttrValue::Bool(true)),
+            ],
+        );
+        assert_eq!(ms_n4_k0.grid_dims, [4, 1, 1]);
+        assert!(ms_n4_k0.entry_symbol.contains("_n4_sc1_k0_v0_sh1_fast_bwd_part_tbl3_"));
         // Single-partial table-folded (`sources=1, last_partial=true, table_rows=4`): `p_state` carries `[R, D]`.
         let _ = plan_and_compile(
             COMPOSITE_MIXED_SOURCES,

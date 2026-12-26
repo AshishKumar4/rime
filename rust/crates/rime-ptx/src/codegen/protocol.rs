@@ -238,6 +238,7 @@ const fn is_free(rule: DimConstraint) -> bool {
         rule,
         DimConstraint::AnyPos
             | DimConstraint::AtLeast(_)
+            | DimConstraint::AtLeastMultipleOf { .. }
             | DimConstraint::MultipleOf(_)
             | DimConstraint::LogicalMultipleOf(_)
     )
@@ -266,6 +267,7 @@ fn source_of(rule: DimConstraint) -> Option<(DimRef, u64)> {
         )),
         DimConstraint::AnyPos
         | DimConstraint::AtLeast(_)
+        | DimConstraint::AtLeastMultipleOf { .. }
         | DimConstraint::MultipleOf(_)
         | DimConstraint::LogicalMultipleOf(_)
         | DimConstraint::Fixed(_)
@@ -332,6 +334,7 @@ fn free_dims(abi: &FormalKernelAbi) -> Vec<FreeDim> {
                     (u64::from(m) / gcd(m.into(), pack_of(abi, at)), 1)
                 }
                 DimConstraint::AtLeast(least) => (1, least.into()),
+                DimConstraint::AtLeastMultipleOf { min, mul } => (mul.into(), min.into()),
                 _ => (1, 1),
             };
             FreeDim { at, step, least, tile: None, cluster_tiles: 1, in_grid: false }
@@ -769,6 +772,11 @@ fn min_dim_lower_bound(constraint: Option<&DimConstraint>) -> i128 {
     match constraint {
         Some(DimConstraint::Fixed(v)) => i128::from((*v).max(1)),
         Some(DimConstraint::MultipleOf(v)) | Some(DimConstraint::AtLeast(v)) => i128::from((*v).max(1)),
+        Some(DimConstraint::AtLeastMultipleOf { min, mul }) => {
+            let m = u64::from((*mul).max(1));
+            let lo = u64::from((*min).max(1)).div_ceil(m) * m;
+            i128::from(lo)
+        }
         _ => 1,
     }
 }

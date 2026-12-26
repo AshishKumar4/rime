@@ -51,7 +51,10 @@ const LN2_F32_HEX: &str = "0f3F317218";
 /// one place of `dQ` meet in no order, and one that turns `dQ` back by its rotations, which takes `dQ` whole; a delta call
 /// makes `D` alone.
 pub fn two_passes(surface: &AttentionSurface) -> bool {
-    !surface.delta && (surface.deterministic || surface.rope_pullback.is_some_and(|back| back.query))
+    !surface.delta
+        && (surface.deterministic
+            || surface.separate_dq
+            || surface.rope_pullback.is_some_and(|back| back.query))
 }
 
 /// Whether a walk of the queries adds each tile's part into `dQ` (`ptr_dq`): a backward's of one pass (`two_passes`),
@@ -2392,6 +2395,9 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                     emit_tmem_barrier(&mut body, 1);
                 }
                 for c in (0..step).step_by(4) {
+                    if col_base + c >= spec.head_dim {
+                        break;
+                    }
                     let byte_off = (col_base + c) * 4;
                     body.push(format!(
                         "@%p_load_q red.global.add.v4.f32 [%rd_ptr + {byte_off}], {};",
@@ -2469,7 +2475,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 ("%r_bid_kv", "%r_kv_head"),
                 4 * width,
             );
-            let total_w = (width / 8).max(1) * 8;
+            let total_w = width.div_ceil(8).max(1) * 8;
             let mut col_base = 0u32;
             let mut chunk = 0u32;
             while col_base < total_w {
@@ -2486,6 +2492,9 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 body.push(format!("L_STORE_{what}_{chunk}:"));
                 drained = body.len();
                 for c in (0..step).step_by(4) {
+                    if col_base + c >= width {
+                        break;
+                    }
                     body.push(format!(
                         "@%p_in_kv st.global.v4.f32 [{ptr} + {}], {};",
                         (col_base + c) * 4,
@@ -3596,11 +3605,18 @@ fn emit_two_row_matrix_write_regs(
                 "mul.wide.u32 %rd_off, %r_col_cur, 4;".into(),
                 "add.u64 %rd_ptr, %rd_out, %rd_off;".into(),
             ]);
+            // Guard lanes whose columns lie past a width not divisible by 8 (e.g. `value_dim = 4` or `12`).
+            let guard = if col0 + g * 8 + 8 > width {
+                body.push(format!("setp.lt.u32 %p_mask, %r_col_cur, {width};"));
+                "@%p_mask "
+            } else {
+                ""
+            };
             let (even, odd) = (reg_at(g * 4 + first), reg_at(g * 4 + first + 1));
             if pair {
-                body.push(format!("{pair_op} [%rd_ptr], {{{even}, {odd}}};"));
+                body.push(format!("{guard}{pair_op} [%rd_ptr], {{{even}, {odd}}};"));
             } else {
-                body.extend([format!("{op} [%rd_ptr], {even};"), format!("{op} [%rd_ptr + 4], {odd};")]);
+                body.extend([format!("{guard}{op} [%rd_ptr], {even};"), format!("{guard}{op} [%rd_ptr + 4], {odd};")]);
             }
         }
         body.push(format!("{lbl}:"));
@@ -7321,12 +7337,13 @@ fn emit_ordered_band_step_bar(
         "max.s64 %rd_bd_hi, %rd_bd_hi, 0;".into(),
         format!("min.s64 %rd_bd_hi, %rd_bd_hi, {width};"),
         "cvt.u32.u64 %r_bd_jhi, %rd_bd_hi;".into(),
-        format!("div.u32 %r_bd_j, %r_bd_jlo, {threads};"),
-        format!("mad.lo.u32 %r_bd_j, %r_bd_j, {threads}, %r_tid;"),
+        "mov.u32 %r_bd_j, %r_tid;".into(),
         format!("L_BD_J_{tag}:"),
-        "setp.ge.u32 %p_bd_loop, %r_bd_j, %r_bd_jhi;".into(),
+        format!("setp.ge.u32 %p_bd_loop, %r_bd_j, {width};"),
         format!("@%p_bd_loop bra L_BD_DONE_{tag};"),
         "setp.lt.u32 %p_bd_hit, %r_bd_j, %r_bd_jlo;".into(),
+        "setp.ge.u32 %p_bias, %r_bd_j, %r_bd_jhi;".into(),
+        "or.pred %p_bd_hit, %p_bd_hit, %p_bias;".into(),
         format!("@%p_bd_hit bra L_BD_NEXT_{tag};"),
         "mov.f32 %f_gsum, 0f00000000;".into(),
         "setp.lt.u32 %p_bd_hit, %r_tid, 0;".into(),

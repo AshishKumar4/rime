@@ -1,0 +1,410 @@
+//! Relative-exponent contractions for a keywise decay. A warp covers an 8 by 8 tile.
+//! Each group of eight lanes owns one 4 by 4 quadrant, sharing the four reads and four
+//! keys at its key dimension. The lanes reduce the sixteen sums down to two per lane.
+
+use crate::codegen::ir::{MmaDType, PtxRegDecl, PtxType};
+
+use super::chunk_bwd::{
+    ChunkReadout, ChunkRecurrenceBwdSpec, emit_pack_f32_to_16, emit_pack_quad, emit_query_exponent, emit_readout_mask,
+    emit_tile_addr, emit_unpack_16_to_f32,
+};
+use super::heads::{CHUNK, Column, documents_within, emit_document_first_row, emit_each_quad, emit_key_range, emit_row_address, token_stride};
+use super::lanes::emit_exchange;
+
+const TILE: u32 = 8;
+const SIDE: u32 = TILE / 2;
+const LANES: u32 = 32 / 4;
+const PAIRS: u32 = SIDE * SIDE;
+const STORES: u32 = PAIRS / LANES;
+
+#[derive(Clone, Copy)]
+pub(super) enum Product {
+    /// The strict lower part of beta R K^T in the unit triangular solve.
+    Solve,
+    /// The same Gram contracted with the inverse's cotangent, leaving dS and beta's terms.
+    Pullback { beta: u32 },
+    /// The causal product Q K^T, used by the output and the state adjoint.
+    Readout,
+}
+
+pub(super) fn registers() -> [PtxRegDecl; 9] {
+    [
+        PtxRegDecl::named(PtxType::U32, &[
+            "%r_tile", "%r_tile_y", "%r_tile_x", "%r_quad_y", "%r_quad_x", "%r_part", "%r_bit",
+        ]),
+        PtxRegDecl::named(PtxType::B32, &["%b_shfl_out", "%b_shfl_in"]),
+        PtxRegDecl::bank(PtxType::Pred, "%p_pair", PAIRS),
+        PtxRegDecl::bank(PtxType::F32, "%f_pair", PAIRS),
+        PtxRegDecl::bank(PtxType::F32, "%f_left", SIDE),
+        PtxRegDecl::bank(PtxType::F32, "%f_right", SIDE),
+        PtxRegDecl::bank(PtxType::F32, "%f_lg", SIDE),
+        PtxRegDecl::bank(PtxType::F32, "%f_rg", SIDE),
+        PtxRegDecl::named(PtxType::F32, &["%f_keep", "%f_send"]),
+    ]
+}
+
+/// At each butterfly keep the half of the remaining entries selected by this lane's bit.
+/// The partner sends its share of exactly those entries. Only the two adjacent columns
+/// this lane writes remain after the last exchange.
+fn reduce(body: &mut Vec<String>) {
+    let mut stride = LANES / 2;
+    while stride > 0 {
+        body.push(format!("and.b32 %r_bit, %r_part, {stride};"));
+        body.push("setp.ne.u32 %p_in, %r_bit, 0;".into());
+        let half = stride * STORES;
+        for i in 0..half {
+            let j = i + half;
+            body.push(format!("selp.f32 %f_keep, %f_pair{j}, %f_pair{i}, %p_in;"));
+            body.push(format!("selp.f32 %f_send, %f_pair{i}, %f_pair{j}, %p_in;"));
+            emit_exchange(body, "%f_send", "%f_tmp", stride);
+            body.push(format!("add.f32 %f_pair{i}, %f_keep, %f_tmp;"));
+        }
+        stride /= 2;
+    }
+}
+
+/// Each tile reads contiguous groups of eight keys. The four rows never cross a core matrix,
+/// so one address per side suffices for all four loads.
+fn load_side(
+    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, core: bool, pitch: u32,
+    (tile, origin, values, logs): (&str, &str, &str, &str), exponent: ChunkReadout,
+) {
+    let req = spec.req;
+    emit_tile_addr(body, core, tile, origin, "%r_dcb", pitch);
+    let (shift, bits) = super::chunk_bwd::bank_bits(pitch);
+    for i in 0..SIDE {
+        let offset = i * if core { 16 } else { pitch };
+        // The first row is a multiple of SIDE. Its low bits and i's are
+        // disjoint, so the sector XOR for this row differs by a constant.
+        let change = (i << shift) & bits;
+        let addr = if core || change == 0 {
+            "%r_saddr"
+        } else {
+            body.push(format!("xor.b32 %r_soff, %r_saddr, {change};"));
+            "%r_soff"
+        };
+        body.push(format!("ld.shared.b16 %h0, [{addr} + {offset}];"));
+        emit_unpack_16_to_f32(body, &format!("{values}{i}"), req.dtype);
+    }
+    for i in 0..SIDE {
+        body.push(format!("add.u32 %r_lr, {origin}, {i};"));
+        emit_query_exponent(
+            body, exponent, &format!("{logs}{i}"), "%r_g_addr", "%r_lr", Some(("%r_d", req.key_dim)),
+            ("%r_idx", "%r_saddr"),
+        );
+    }
+}
+
+/// Column j must belong to row i's own document. Only such pairs can take a decay
+/// difference: beyond a reset the other document's exponent is unrelated to this one.
+fn mask(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, readout: ChunkReadout, pred: &str) {
+    emit_readout_mask(body, readout, pred, "%r_lc", "%r_lr");
+    if documents_within(spec) {
+        body.push("setp.ge.u32 %p_doc, %r_lc, %r_dfirst;".into());
+        body.push(format!("and.pred {pred}, {pred}, %p_doc;"));
+    }
+}
+
+pub(super) fn emit(
+    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, dk_pad: u32, core: bool, threads: u32, product: Product,
+) {
+    let req = spec.req;
+    let (rows, mask_kind, exponent) = match product {
+        Product::Readout => ("%r_q_addr", spec.readout, spec.readout),
+        Product::Solve | Product::Pullback { .. } => (
+            if spec.reads { "%r_r_addr" } else { "%r_k_addr" }, ChunkReadout::Before, ChunkReadout::After,
+        ),
+    };
+    let blocks = CHUNK / TILE;
+    let pow = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
+    body.push("shr.u32 %r_tile, %r_tid, 5;".into());
+    body.push(format!("and.b32 %r_part, %r_tid, {};", LANES - 1));
+    body.push("L_GRAM_TILE:".into());
+    body.push(format!("div.u32 %r_tile_y, %r_tile, {blocks};"));
+    body.push(format!("rem.u32 %r_tile_x, %r_tile, {blocks};"));
+    body.push("shr.u32 %r_quad_y, %r_tid, 2;".into());
+    body.push("shr.u32 %r_quad_x, %r_tid, 1;".into());
+    for axis in ["x", "y"] {
+        body.push(format!("and.b32 %r_quad_{axis}, %r_quad_{axis}, {SIDE};"));
+        body.push(format!("mad.lo.u32 %r_quad_{axis}, %r_tile_{axis}, {TILE}, %r_quad_{axis};"));
+    }
+    for p in 0..PAIRS {
+        body.push(format!("mov.f32 %f_pair{p}, 0f00000000;"));
+    }
+    // Every lane of the warp takes the same branch, including on packed rows.
+    body.push("setp.gt.u32 %p_in, %r_tile_x, %r_tile_y;".into());
+    body.push("@%p_in bra L_GRAM_WRITE;".into());
+    for i in 0..SIDE {
+        body.push(format!("add.u32 %r_lr, %r_quad_y, {i};"));
+        if documents_within(spec) {
+            emit_document_first_row(body, "%r_dfirst", "%r_lr");
+        }
+        for j in 0..SIDE {
+            body.push(format!("add.u32 %r_lc, %r_quad_x, {j};"));
+            mask(body, spec, mask_kind, &format!("%p_pair{}", i * SIDE + j));
+        }
+    }
+    body.push("mov.u32 %r_d, %r_part;".into());
+    body.push("L_GRAM_DIM:".into());
+    body.push("shl.b32 %r_dcb, %r_d, 1;".into());
+    load_side(body, spec, core, dk_pad * 2, (rows, "%r_quad_y", "%f_left", "%f_lg"), exponent);
+    load_side(body, spec, core, dk_pad * 2, ("%r_k_addr", "%r_quad_x", "%f_right", "%f_rg"), ChunkReadout::After);
+    for i in 0..SIDE {
+        for j in 0..SIDE {
+            let p = i * SIDE + j;
+            body.push(format!("sub.f32 %f_dg, %f_lg{i}, %f_rg{j};"));
+            body.push(format!("selp.f32 %f_dg, %f_dg, 0fFF800000, %p_pair{p};"));
+            body.push(format!("{pow} %f_dg, %f_dg;"));
+            // A future key can also overflow the unweighted product. Mask its operand
+            // before multiplying, since an infinite product times a zero decay is NaN.
+            body.push(format!("selp.f32 %f_tmp, %f_left{i}, 0f00000000, %p_pair{p};"));
+            body.push(format!("mul.f32 %f_tmp, %f_tmp, %f_right{j};"));
+            body.push(format!("fma.rn.f32 %f_pair{p}, %f_tmp, %f_dg, %f_pair{p};"));
+        }
+    }
+    body.push(format!("add.u32 %r_d, %r_d, {LANES};"));
+    body.push(format!("setp.lt.u32 %p_in, %r_d, {};", req.key_dim));
+    body.push("@%p_in bra L_GRAM_DIM;".into());
+    reduce(body);
+    body.push("L_GRAM_WRITE:".into());
+    body.push(format!("div.u32 %r_lr, %r_part, {};", SIDE / STORES));
+    body.push("add.u32 %r_lr, %r_lr, %r_quad_y;".into());
+    body.push(format!("rem.u32 %r_bit, %r_part, {};", SIDE / STORES));
+    body.push(format!("mad.lo.u32 %r_bit, %r_bit, {STORES}, %r_quad_x;"));
+    if matches!(product, Product::Pullback { .. }) && documents_within(spec) {
+        emit_document_first_row(body, "%r_dfirst", "%r_lr");
+    }
+    for p in 0..STORES {
+        body.push(format!("add.u32 %r_lc, %r_bit, {p};"));
+        body.push(format!("mad.lo.u32 %r_i, %r_lr, {CHUNK}, %r_lc;"));
+        body.push(format!("mov.f32 %f_sum, %f_pair{p};"));
+        match product {
+            Product::Readout => {
+                store_score(body, spec, core, "%r_s_addr", "%f_sum");
+            }
+            Product::Solve => {
+                body.push("shl.b32 %r_soff, %r_lr, 2;".into());
+                body.push("add.u32 %r_saddr, %r_b_addr, %r_soff;".into());
+                body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
+                body.push("mul.f32 %f_sum, %f_sum, %f_tmp;".into());
+                store_wide(body, "%r_a_addr");
+            }
+            Product::Pullback { beta } => {
+                mask(body, spec, mask_kind, "%p_in");
+                body.push("shl.b32 %r_soff, %r_lr, 2;".into());
+                body.push("add.u32 %r_saddr, %r_vec_addr, %r_soff;".into());
+                body.push(format!("ld.shared.f32 %f_old, [%r_saddr + {beta}];"));
+                body.push("shl.b32 %r_soff, %r_i, 2;".into());
+                body.push("add.u32 %r_saddr, %r_f1_addr, %r_soff;".into());
+                body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
+                body.push("neg.f32 %f_tmp, %f_tmp;".into());
+                body.push("selp.f32 %f_tmp, %f_tmp, 0f00000000, %p_in;".into());
+                body.push("mul.f32 %f_s, %f_tmp, %f_old;".into());
+                body.push("mul.f32 %f_sum, %f_tmp, %f_sum;".into());
+                store_score(body, spec, core, "%r_s16_addr", "%f_s");
+                store_wide(body, "%r_f1_addr");
+            }
+        }
+    }
+    body.push(format!("add.u32 %r_tile, %r_tile, {};", threads / 32));
+    body.push(format!("setp.lt.u32 %p_in, %r_tile, {};", blocks * blocks));
+    body.push("@%p_in bra L_GRAM_TILE;".into());
+}
+
+fn store_score(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, core: bool, tile: &str, value: &str) {
+    emit_pack_f32_to_16(body, value, spec.req.dtype);
+    body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
+    emit_tile_addr(body, core, tile, "%r_lr", "%r_lcb", CHUNK * 2);
+    body.push("st.shared.b16 [%r_saddr], %h0;".into());
+}
+
+fn store_wide(body: &mut Vec<String>, tile: &str) {
+    body.push("shl.b32 %r_soff, %r_i, 2;".into());
+    body.push(format!("add.u32 %r_saddr, {tile}, %r_soff;"));
+    body.push("st.shared.f32 [%r_saddr], %f_sum;".into());
+}
+
+/// The readout's two partials add into fp32 dQ and dK. The solve multiplies the reads'
+/// partial by the current row's scale before adding it, then returns both sides and dG.
+#[derive(Clone, Copy)]
+pub(super) enum Gradient {
+    Readout { width: u32 },
+    Solve { offset: u32, stripe: u32, pitch: u32 },
+}
+
+// No tensor product is live during these sums. Borrow its accumulator registers in groups
+// of four so each visit to a pair shares the same mask, score and row addresses.
+type Quad = [&'static str; 4];
+const G: Quad = ["%f_c0", "%f_c1", "%f_c2", "%f_c3"];
+const GQ: Quad = ["%f_c4", "%f_c5", "%f_c6", "%f_c7"];
+const OTHER: Quad = ["%f_c8", "%f_c9", "%f_c10", "%f_c11"];
+const KEY: Quad = ["%f_c12", "%f_c13", "%f_c14", "%f_c15"];
+const ROW: Quad = ["%f_c16", "%f_c17", "%f_c18", "%f_c19"];
+const COLUMN: Quad = ["%f_c20", "%f_c21", "%f_c22", "%f_c23"];
+const PART: Quad = ["%f_c24", "%f_c25", "%f_c26", "%f_c27"];
+
+/// Four contiguous token elements at the shared address, widened to fp32.
+pub(super) fn load_quad(body: &mut Vec<String>, values: Quad, dtype: MmaDType) {
+    body.push("ld.shared.v2.b32 {%r_pk0, %r_pk1}, [%r_saddr];".into());
+    for (pair, &[low, high]) in values.as_chunks::<2>().0.iter().enumerate() {
+        body.push(format!("mov.b32 {{%h0, %h1}}, %r_pk{pair};"));
+        emit_unpack_16_to_f32(body, low, dtype);
+        body.push("mov.b16 %h0, %h1;".into());
+        emit_unpack_16_to_f32(body, high, dtype);
+    }
+}
+
+fn exponents(body: &mut Vec<String>, row: &str, width: u32, dest: Quad) {
+    body.push(format!("mad.lo.u32 %r_idx, {row}, {width}, %r_d;"));
+    body.push("shl.b32 %r_soff, %r_idx, 2;".into());
+    body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
+    body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", dest.join(", ")));
+}
+
+/// The query term before the update uses the preceding token. A first token of a
+/// document reads no writes, so its value here has no consumer.
+fn prior_exponents(body: &mut Vec<String>, row: &str, width: u32, dest: Quad) {
+    body.push(format!("max.u32 %r_qrow, {row}, 1;"));
+    body.push("sub.u32 %r_qrow, %r_qrow, 1;".into());
+    exponents(body, "%r_qrow", width, dest);
+}
+
+/// Both sides of a relative product, in token order within each document. The reads'
+/// side sums earlier writes, and the keys' side sums later reads. For the solve the
+/// diagonal is empty but both operands use their own token's exponent.
+pub(super) fn pull(
+    body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, core: bool, threads: u32, gradient: Gradient,
+) {
+    let req = spec.req;
+    let (tag, stripe, width, pitch, offset, left, right, readout) = match gradient {
+        Gradient::Readout { width } => (
+            "QK".to_owned(), width, width, width, 0, "%r_sa_addr", "%r_sb_addr", spec.readout,
+        ),
+        Gradient::Solve { offset, stripe, pitch } => (
+            format!("KM{offset}"), stripe, req.key_dim, pitch, offset,
+            if spec.reads { "%r_r_addr" } else { "%r_k_addr" }, "%r_k_addr", ChunkReadout::Before,
+        ),
+    };
+    let before = matches!(gradient, Gradient::Readout { .. }) && readout == ChunkReadout::Before;
+    let pow = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
+    let tile = |body: &mut Vec<String>, base: &str, row: &str, dest: Quad| {
+        body.push("shl.b32 %r_lcb, %r_d, 1;".into());
+        emit_tile_addr(body, core, base, row, "%r_lcb", pitch * 2);
+        load_quad(body, dest, req.dtype);
+    };
+    emit_each_quad(body, CHUNK, stripe, threads, &tag, |body| {
+        body.push(format!("add.u32 %r_d, %r_lc, {offset};"));
+        if offset + stripe > width {
+            body.push(format!("setp.ge.u32 %p_in, %r_d, {width};"));
+            body.push(format!("@%p_in bra L_{tag}_NEXT;"));
+        }
+        exponents(body, "%r_lr", width, G);
+        if before {
+            prior_exponents(body, "%r_lr", width, GQ);
+        }
+        for sum in ROW.into_iter().chain(COLUMN) {
+            body.push(format!("mov.f32 {sum}, 0f00000000;"));
+        }
+        let end = emit_key_range(body, documents_within(spec), "%r_lr");
+        for column in [false, true] {
+            let (i, j, sums, side) = if column {
+                body.push("mov.u32 %r_j, %r_lr;".into());
+                ("%r_j", "%r_lr", COLUMN, "COL")
+            } else {
+                ("%r_lr", "%r_j", ROW, "ROW")
+            };
+            let label = format!("L_{tag}_{side}");
+            body.push(format!("{label}:"));
+            if column {
+                body.push(format!("setp.ge.u32 %p_ddone, %r_j, {end};"));
+                body.push(format!("@%p_ddone bra {label}_END;"));
+            }
+            if !column || readout != ChunkReadout::After {
+                emit_readout_mask(body, readout, "%p_in", j, i);
+                let skip = if column { "ADVANCE" } else { "END" };
+                body.push(format!("@!%p_in bra {label}_{skip};"));
+            }
+            match gradient {
+                Gradient::Readout { .. } => {
+                    body.push(format!("mad.lo.u32 %r_idx, {i}, {CHUNK}, {j};"));
+                    body.push("shl.b32 %r_soff, %r_idx, 2;".into());
+                    body.push("add.u32 %r_saddr, %r_ds_addr, %r_soff;".into());
+                    body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
+                }
+                Gradient::Solve { .. } => {
+                    body.push(format!("shl.b32 %r_lcb, {j}, 1;"));
+                    emit_tile_addr(body, core, "%r_s16_addr", i, "%r_lcb", CHUNK * 2);
+                    body.push("ld.shared.b16 %h0, [%r_saddr];".into());
+                    emit_unpack_16_to_f32(body, "%f_tmp", req.dtype);
+                }
+            }
+            if before && column {
+                prior_exponents(body, "%r_j", width, OTHER);
+            } else {
+                exponents(body, "%r_j", width, OTHER);
+            }
+            tile(body, if column { left } else { right }, "%r_j", KEY);
+            let (hi, lo) = if column { (OTHER, G) } else { (if before { GQ } else { G }, OTHER) };
+            for ((sum, k), (a, b)) in sums.into_iter().zip(KEY).zip(hi.into_iter().zip(lo)) {
+                body.push(format!("sub.f32 %f_dg, {a}, {b};"));
+                body.push(format!("{pow} %f_dg, %f_dg;"));
+                body.push(format!("mul.f32 {k}, %f_tmp, {k};"));
+                body.push(format!("fma.rn.f32 {sum}, {k}, %f_dg, {sum};"));
+            }
+            body.push(format!("{label}_ADVANCE:"));
+            body.push("add.u32 %r_j, %r_j, 1;".into());
+            body.push(format!("bra {label};"));
+            body.push(format!("{label}_END:"));
+        }
+        body.push("shl.b32 %r_soff, %r_i, 4;".into());
+        match gradient {
+            Gradient::Readout { .. } => {
+                for (base, sums) in [("%r_dq_addr", ROW), ("%r_dk_addr", COLUMN)] {
+                    body.push(format!("add.u32 %r_saddr, {base}, %r_soff;"));
+                    body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", PART.join(", ")));
+                    for (part, sum) in PART.into_iter().zip(sums) {
+                        body.push(format!("add.f32 {part}, {part}, {sum};"));
+                    }
+                    body.push(format!("st.shared.v4.f32 [%r_saddr], {{{}}};", PART.join(", ")));
+                }
+            }
+            Gradient::Solve { .. } => {
+                body.push("setp.ge.u32 %p_in, %r_lr, %r_valid;".into());
+                body.push(format!("@%p_in bra L_{tag}_NEXT;"));
+                body.push("add.u32 %r_saddr, %r_f1_addr, %r_soff;".into());
+                body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", PART.join(", ")));
+                tile(body, left, "%r_lr", OTHER);
+                tile(body, right, "%r_lr", KEY);
+                let ln2 = std::f32::consts::LN_2.to_bits();
+                for d in 0..ROW.len() {
+                    let (r, k, g, value, row, col) = (OTHER[d], KEY[d], G[d], PART[d], ROW[d], COLUMN[d]);
+                    body.push(format!("{pow} %f_dg, {g};"));
+                    body.push(format!("mul.f32 {value}, {value}, %f_dg;"));
+                    body.push(format!("add.f32 {row}, {value}, {row};"));
+                    body.push(format!("mul.f32 {k}, {k}, {col};"));
+                    body.push(format!("neg.f32 {k}, {k};"));
+                    body.push(format!("fma.rn.f32 {g}, {r}, {row}, {k};"));
+                    body.push(format!("mul.f32 {g}, {g}, 0f{ln2:08x};"));
+                    if !spec.reads {
+                        body.push(format!("add.f32 {col}, {row}, {col};"));
+                    }
+                }
+                let stride = token_stride(req.num_heads, width);
+                let address = |body: &mut Vec<String>, dst, bytes: u32| {
+                    emit_row_address(body, dst, "%r_lr", stride * u64::from(bytes), Column::Of("%r_d"), bytes);
+                };
+                address(body, "%rd_gdst", 4);
+                body.push(format!("st.global.v4.f32 [%rd_ptr], {{{}}};", G.join(", ")));
+                if spec.reads {
+                    emit_pack_quad(body, ROW, req.dtype);
+                    address(body, "%rd_rdst", 2);
+                    body.push("st.global.v2.b32 [%rd_ptr], {%r_pk0, %r_pk1};".into());
+                }
+                emit_pack_quad(body, COLUMN, req.dtype);
+                address(body, "%rd_dst", 2);
+                body.push("st.global.v2.b32 [%rd_ptr], {%r_pk0, %r_pk1};".into());
+                body.push(format!("L_{tag}_NEXT:"));
+            }
+        }
+    });
+}

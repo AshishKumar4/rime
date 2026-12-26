@@ -751,8 +751,9 @@ pub fn plan_attention_with_facts(
             forward || surface.delta || !(back.query || back.key) || back.key && surface.dq_only || !rope_fits(back.rope, spec.head_dim)
         })
         || surface.deterministic && forward
-        // A call of two passes makes the queries' gradient alone by its walk of the keys (`bwd::two_passes`).
-        || spec.direction == AttentionDirection::BackwardDkvDq && surface.dq_only && bwd::two_passes(&surface)
+        // A call of two passes makes the queries' gradient alone by its walk of the keys (`bwd::two_passes`),
+        // unless it also computes bias gradients (whose column/point terms still require the key walk).
+        || spec.direction == AttentionDirection::BackwardDkvDq && surface.dq_only && bwd::two_passes(&surface) && !surface.bias_grads
         // The pass of the queries' gradient makes `dQ`, not a delta call's `D`. Of the call's surface it makes what the
         // queries' rows take whole: `dQ` turned back by the queries' rotations, and of the bias's gradient a separable
         // bias's rows' sums; the walk of the queries of the call's two passes makes the rest (`bwd::two_passes`).
@@ -7587,7 +7588,7 @@ mod tests {
             makes,
             split_grads: false,
         };
-        let walk = BackwardMakes { key_grads: false, query_grads: false, delta_of_output: false, adds_query_grads: false, ordered_band: false };
+        let walk = BackwardMakes { key_grads: false, query_grads: false, bias_grads: false, delta_of_output: false, adds_query_grads: false, ordered_band: false };
         let of_output = BackwardMakes { delta_of_output: true, ..walk };
         // Deterministic walks over column groups of warps (`mma.sync`'s two of 32 rows and four of heads wider than 128,
         // Hopper's two warpgroups of such heads) add the groups' sums in order through shared memory the plan holds
@@ -7645,6 +7646,18 @@ mod tests {
         for makes in [walk, of_output] {
             let fp8 = AttentionPlanRequest { dtype: MmaDType::F8E4M3, ..request(128, 128, makes) };
             assert_eq!(derive_attention_plan(fp8, b300).unwrap_err(), AttentionPlanError::UnsupportedDTypeOnTarget);
+        }
+        // Two-pass key walks (`query_grads = false`, making `key_grads` or `bias_grads`) are gradient passes, not deltas:
+        // they must remain legal at `F8E4M3` on `sm_103a`.
+        for makes in [
+            BackwardMakes { key_grads: true, ..walk },
+            BackwardMakes { bias_grads: true, ..walk },
+        ] {
+            let fp8 = AttentionPlanRequest { dtype: MmaDType::F8E4M3, ..request(128, 128, makes) };
+            assert!(
+                derive_attention_plan(fp8, b300).is_ok(),
+                "two-pass key walk {makes:?} must accept F8E4M3 on sm_103a"
+            );
         }
     }
 
