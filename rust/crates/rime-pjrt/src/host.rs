@@ -222,23 +222,12 @@ impl HostProgram {
             }
             let made = |tensor: &usize| Rc::new(vec![0; tensors[*tensor].shape.bytes()]);
             let results: Vec<Bytes> = match &step.action {
-                Action::Define(node) => eval::node(program, node, ins, peers)?,
+                Action::Define(node) => eval::node(program, node, ins, peers, transfers.as_deref())?,
                 Action::Copy => ins,
                 Action::Zero => step.writes.iter().map(made).collect(),
                 &Action::Transfer { channel, to_host } => {
-                    let transfers = transfers.as_ref().ok_or_else(|| {
-                        Error::invalid(format!("a program that transfers on channel {channel} is run with no transfers"))
-                    })?;
-                    let mut results: Vec<Bytes> = step.writes.iter().map(made).collect();
-                    match (to_host, ins.first(), results.first_mut()) {
-                        (true, Some(sent), _) => transfers.send(channel, sent)?,
-                        (false, _, Some(got)) => {
-                            let got: &mut Vec<u8> = Rc::make_mut(got);
-                            transfers.receive(channel, got)?;
-                        }
-                        _ => return Err(Error::internal("a transfer has nothing to send or receive")),
-                    }
-                    results
+                    let sizes = step.writes.iter().map(|id| tensors[*id].shape.bytes());
+                    eval::transfer(transfers.as_deref(), channel, to_host, &ins, sizes)?
                 }
                 Action::Launch(_) | Action::Exchange(..) | Action::Loop { .. } => {
                     return Err(Error::internal("the host was given a program for a device"));

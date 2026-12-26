@@ -59,7 +59,7 @@ fn untried(program: &Program, tried: &BTreeSet<usize>) -> Option<(usize, usize)>
 
 /// The operand of `node` whose bytes its result is, as they are, where it only names them otherwise: a reshape, a bitcast,
 /// or a broadcast that only adds dimensions of one.
-fn renamed(node: &Node, values: &[Shape]) -> Option<Value> {
+pub(crate) fn renamed(node: &Node, values: &[Shape]) -> Option<Value> {
     let count = |value: Value| values[value].dims.iter().product::<u64>();
     match &node.op {
         Op::Reshape | Op::Bitcast => Some(node.operands[0]),
