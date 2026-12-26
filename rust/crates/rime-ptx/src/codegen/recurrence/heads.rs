@@ -92,12 +92,13 @@ pub(super) fn push_chunk_table(
 /// A kernel name's mark of a packed row's table of `requested_chunks` chunks and a forked call's table of memories
 /// (`ChunkSlots`), none without them.
 pub(super) fn table_tag(spec: ChunkRecurrenceBwdSpec) -> String {
-    let ChunkSlots { given, held, entries } = spec.slots;
+    let ChunkSlots { given, held, entries, independent } = spec.slots;
+    let mode = if independent { "_ind" } else { "" };
     match (spec.requested_chunks, spec.slots.forked(), entries) {
         (0, _, _) => String::new(),
         (chunks, false, _) => format!("_t{chunks}"),
-        (chunks, true, 0) => format!("_t{chunks}_f{given}x{held}"),
-        (chunks, true, entries) => format!("_t{chunks}_f{given}x{held}e{entries}"),
+        (chunks, true, 0) => format!("_t{chunks}_f{given}x{held}{mode}"),
+        (chunks, true, entries) => format!("_t{chunks}_f{given}x{held}e{entries}{mode}"),
     }
 }
 
@@ -121,7 +122,7 @@ pub(super) fn slot_states(heads: u32, key_dim: u32, value_dim: u32, slots: u32) 
 /// at a chunk entering a slot alone.
 pub(super) fn emit_fork_entry(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, chunk: &str) {
     let entry = u64::from(fork_words(spec.slots)) * 4;
-    let ChunkSlots { given, held, entries } = spec.slots;
+    let ChunkSlots { given, held, entries, independent } = spec.slots;
     body.push("cvt.u64.u32 %rd_ft, %r_b;".into());
     body.push(format!("mul.lo.u64 %rd_ft, %rd_ft, {};", u64::from(spec.requested_chunks) * entry));
     body.push(format!("mul.wide.u32 %rd_tmp, {chunk}, {entry};"));
@@ -130,7 +131,8 @@ pub(super) fn emit_fork_entry(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSp
     body.push("ld.global.s32 %r_fload, [%rd_ft];".into());
     body.push("ld.global.s32 %r_fstore, [%rd_ft+4];".into());
     body.push("max.s32 %r_fload, %r_fload, -1;".into());
-    body.push(format!("min.s32 %r_fload, %r_fload, {};", u64::from(given) + u64::from(held)));
+    let readable = u64::from(given) + if independent { 0 } else { u64::from(held) };
+    body.push(format!("min.s32 %r_fload, %r_fload, {readable};"));
     body.push("max.s32 %r_fstore, %r_fstore, 0;".into());
     body.push(format!("min.s32 %r_fstore, %r_fstore, {held};"));
     body.push("setp.ge.s32 %p_enter, %r_fload, 0;".into());

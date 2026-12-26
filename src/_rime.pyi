@@ -3198,6 +3198,10 @@ def codegen_emit_recurrence_chunk_fwd_ptx(
     key_heads: int | None = None,
     chunks: int = 0,
     reads: bool = False,
+    slots_given: int = 0,
+    slots_held: int = 0,
+    slots_entries: int = 0,
+    independent: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_row_chain_ptx(
     target_sm: str,

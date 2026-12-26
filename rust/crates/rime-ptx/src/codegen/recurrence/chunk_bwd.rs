@@ -213,15 +213,18 @@ pub struct ChunkSlots {
     pub given: u32,
     pub held: u32,
     pub entries: u32,
+    /// The state walk's documents read only given slots. A storing chunk terminates its
+    /// document and owns the held slot at that chunk's index. Unused slots are zero.
+    pub independent: bool,
 }
 
 impl ChunkSlots {
     /// An unforked call's: no table.
-    pub const NONE: Self = Self { given: 0, held: 0, entries: 0 };
+    pub const NONE: Self = Self::of(0, 0);
 
     /// A forked call's table of `given` memories and `held` slots, its documents adding no entry write.
     pub const fn of(given: u32, held: u32) -> Self {
-        Self { given, held, entries: 0 }
+        Self { given, held, entries: 0, independent: false }
     }
 
     /// Whether the call is forked: its table holds given memories.
@@ -273,6 +276,11 @@ impl ChunkRecurrenceBwdSpec {
     /// other chunked launch reads each chunk's entering state from the walk's tape. Held slots belong to a table
     /// of given memories.
     pub const fn slots_taken(&self) -> bool {
+        if self.slots.independent {
+            return matches!(self.req.kind, RecurrenceKernelKind::ChunkState)
+                && self.req.has_state_in && self.slots.forked() && self.slots.held == self.requested_chunks
+                && self.requested_chunks > 0;
+        }
         match (self.slots.forked(), self.slots.held) {
             (false, 0) => self.slots.entries == 0,
             (false, _) => false,
@@ -1007,7 +1015,7 @@ fn plan_chunk_bwd_dq_dh_internal(
     push_table_role(spec, &mut params, &mut arg_specs, &mut param_roles, &mut scalar_rules);
 
     // A forked call's given memories' gradient in the entering state's (`ChunkSlots`), its held ones' after.
-    let ChunkSlots { given, held, entries } = spec.slots;
+    let ChunkSlots { given, held, entries, .. } = spec.slots;
     let entering = if spec.slots.forked() { slot_states(hv, dk, dv, given) } else { head_state(hv, dk, dv) };
     let mut ret_specs = vec![chunk_states(spec, dv), entering, token_operand(io_mask, hv, dv)];
     params.extend([pointer("p_dh_chunks"), pointer("p_dh0"), pointer("p_dv_new")]);

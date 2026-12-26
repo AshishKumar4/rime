@@ -40,7 +40,7 @@ use crate::codegen::recurrence::heads::{
     CHUNK, Column, SPAN_F32, SPAN_PRED, SPAN_U32, SPAN_U64, chunk_grid, chunk_states, decay_operand,
     documents_within, emit_batch_rows, emit_block_element, emit_chunk_count, emit_chunk_span, emit_chunk_starts,
     emit_document_end_row, emit_document_first_row, emit_each_element, emit_each_quad, emit_first_document,
-    emit_fork_entry, emit_heads, emit_key_range,
+    emit_fork_entry, emit_heads, emit_key_range, fork_words,
     emit_entry_block,
     emit_entry_element, emit_last_document, emit_launch_chunk, emit_load_chunk, emit_one_document_throughout,
     emit_row_address, emit_slot_block, emit_slot_element, head_keys, head_state,
@@ -255,7 +255,7 @@ fn check_chunk_request(
     let width = |dim: u32| (16..=256).contains(&dim) && dim.is_multiple_of(16);
     let rows = u64::from(req.batch) * u64::from(req.num_heads);
     let gridded = match stage {
-        ChunkStage::H => rows <= u64::from(CUDA_MAX_GRID_X),
+        ChunkStage::H if !spec.slots.independent => rows <= u64::from(CUDA_MAX_GRID_X),
         _ => spec.chunks() <= CUDA_MAX_GRID_X && rows <= u64::from(CUDA_MAX_GRID_YZ),
     };
     if rows == 0 || req.seq_len == 0 || !width(req.key_dim) || !width(req.value_dim) || !spec.grouped()
@@ -1040,7 +1040,8 @@ fn plan_chunk_fwd_h_internal(
     check_chunk_request(spec, facts, ChunkStage::H)?;
     let req = spec.req;
     let (dk, dv, hv) = (req.key_dim, req.value_dim, req.num_heads);
-    let heads = u64::from(req.batch) * u64::from(hv);
+    let walks = if spec.slots.independent { spec.requested_chunks } else { 1 };
+    let heads = u64::from(req.batch) * u64::from(hv) * u64::from(walks);
     let buffers = spec.stages(2);
     let (bv, stages, layout, _, _) = value_blocks(req)
         .filter_map(|bv| {
@@ -1085,7 +1086,7 @@ fn plan_chunk_fwd_h_internal(
         arg_specs.push(g);
     }
     let state = head_state(hv, dk, dv);
-    let ChunkSlots { given, held, entries } = spec.slots;
+    let ChunkSlots { given, held, entries, independent } = spec.slots;
     if req.has_state_in {
         // A forked call's given memories in the entering state's place (`ChunkSlots`).
         params.push(pointer("p_h0"));
@@ -1116,7 +1117,11 @@ fn plan_chunk_fwd_h_internal(
         params,
         arg_specs,
         ret_specs,
-        grid_rules: [value_head_rows(hv), GridDimRule::Fixed(dv / bv), GridDimRule::Fixed(1)],
+        grid_rules: if independent {
+            [chunk_grid(spec), value_head_rows(hv), GridDimRule::Fixed(dv / bv)]
+        } else {
+            [value_head_rows(hv), GridDimRule::Fixed(dv / bv), GridDimRule::Fixed(1)]
+        },
         value_block: bv,
         stages,
         smem_bytes: layout.total_bytes,
@@ -1206,6 +1211,8 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         emit_load_global_ptr(&mut body, "%rd_hf", "p_h_final");
     }
     let (forked, given, held) = (spec.slots.forked(), spec.slots.given, spec.slots.held);
+    let independent = spec.slots.independent;
+    let (bh_axis, block_axis) = if independent { ("y", "z") } else { ("x", "y") };
     // A slot's block (`emit_slot_block`): the given memories', or the held ones' where the call stores any.
     let slot_tables = ("%rd_h0", if held > 0 { "%rd_held" } else { "%rd_h0" });
     if held > 0 {
@@ -1224,8 +1231,8 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         "shr.u32 %r_warp, %r_tid, 5;".into(),
         "setp.eq.u32 %p_t0, %r_tid, 0;".into(),
         "setp.eq.u32 %p_w0, %r_warp, 0;".into(),
-        "mov.u32 %r_bh, %ctaid.x;".into(),
-        "mov.u32 %r_tmp, %ctaid.y;".into(),
+        format!("mov.u32 %r_bh, %ctaid.{bh_axis};"),
+        format!("mov.u32 %r_tmp, %ctaid.{block_axis};"),
         format!("mul.lo.u32 %r_voff, %r_tmp, {bv};"),
         "setp.ge.u32 %p_oob, %r_bh, %r_BH;".into(),
         "@%p_oob bra L_EXIT;".into(),
@@ -1257,6 +1264,45 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
     ]);
     if delta {
         body.push("add.u64 %rd_vn_v, %rd_vn, %rd_tmp;".into());
+    }
+    // A document's first chunk owns the whole interval up to the next load. A chunk
+    // with no store clears only its own unused slot. No CTA reads another CTA's output.
+    let clear_slot = |body: &mut Vec<String>| {
+        for value in QUAD {
+            body.push(format!("mov.f32 {value}, 0f00000000;"));
+        }
+        emit_each_quad(body, dk, bv, THREADS, "HZ", |body| {
+            emit_slot_element(body, dv);
+            body.push(format!("st.global.v4.f32 [%rd_ptr], {{{}}};", QUAD.join(", ")));
+        });
+    };
+    if independent {
+        body.push("mov.u32 %r_begin, %ctaid.x;".into());
+        body.push("add.u32 %r_stop, %r_begin, 1;".into());
+        emit_fork_entry(&mut body, spec, "%r_begin");
+        body.push("setp.ne.u32 %p_left, %r_fstore, 0;".into());
+        body.push("@%p_left bra L_SLOT_OWNED;".into());
+        body.push(format!("add.u32 %r_fheld, %r_stop, {given};"));
+        emit_slot_block(&mut body, spec, (hv, dk, dv), "%r_fheld", slot_tables, "%rd_voff4");
+        clear_slot(&mut body);
+        body.push("L_SLOT_OWNED:".into());
+        // Chunk zero also owns a prefix with no entering slot. Padding at the end
+        // belongs to the last walk, which keeps its final and zeros the unused tape.
+        body.push("setp.eq.u32 %p_done, %r_begin, 0;".into());
+        body.push("or.pred %p_enter, %p_enter, %p_done;".into());
+        body.push("@!%p_enter bra L_EXIT;".into());
+        body.push("L_OWNER:".into());
+        body.push("setp.ge.u32 %p_done, %r_stop, %r_NC;".into());
+        body.push("@%p_done bra L_INTERVAL;".into());
+        let bytes = fork_words(spec.slots) * 4;
+        body.push(format!("add.u64 %rd_ft, %rd_ft, {bytes};"));
+        body.push("ld.global.s32 %r_fload, [%rd_ft];".into());
+        body.push("setp.ge.s32 %p_enter, %r_fload, 0;".into());
+        body.push("@%p_enter bra L_INTERVAL;".into());
+        body.push("add.u32 %r_stop, %r_stop, 1;".into());
+        body.push("bra L_OWNER;".into());
+        body.push("L_INTERVAL:".into());
+        body.push("sub.u32 %r_steps, %r_stop, %r_begin;".into());
     }
     emit_lane_setup(&mut body, plan.tmem_columns);
 
@@ -1295,30 +1341,35 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         body.push("add.u64 %rd_h0, %rd_h0, %rd_h_bh;".into());
     }
     enter(&mut body, "H0", initial.then_some("%rd_h0"), false);
-    if held > 0 {
+    if held > 0 && !independent {
         // Each held slot's block zero until a document stores it.
-        for value in QUAD {
-            body.push(format!("mov.f32 {value}, 0f00000000;"));
-        }
         body.push("mov.u32 %r_fstore, 0;".into());
         body.push("L_HELD_ZERO:".into());
         body.push(format!("setp.ge.u32 %p_done, %r_fstore, {held};"));
         body.push("@%p_done bra L_HELD_ZEROED;".into());
         body.push(format!("add.u32 %r_fload, %r_fstore, {};", given + 1));
         emit_slot_block(&mut body, spec, (hv, dk, dv), "%r_fload", slot_tables, "%rd_voff4");
-        emit_each_quad(&mut body, dk, bv, THREADS, "HZ", |body| {
-            emit_slot_element(body, dv);
-            body.push(format!("st.global.v4.f32 [%rd_ptr], {{{}}};", QUAD.join(", ")));
-        });
+        clear_slot(&mut body);
         body.push("add.u32 %r_fstore, %r_fstore, 1;".into());
         body.push("bra L_HELD_ZERO;".into());
         body.push("L_HELD_ZEROED:".into());
     }
 
+    // The prefetch ring advances within this walk. The operand tables and state tape
+    // always use the absolute chunk number within the batch row.
+    fn chunk_at<'a>(body: &mut Vec<String>, step: &'a str, independent: bool) -> &'a str {
+        if independent {
+            body.push(format!("add.u32 %r_chunk, %r_begin, {step};"));
+            "%r_chunk"
+        } else {
+            step
+        }
+    }
     // Copies a chunk's operands (`emit_load_chunk`): its exponents and write gate (a tail's past its last token its
     // last one's), keys, `W` and `U`'s block (a tail's rows zero).
     let load = |body: &mut Vec<String>, step: &str, suffix: &str| {
-        emit_load_chunk(body, spec, c, step, "%rd_load");
+        let chunk = chunk_at(body, step, independent);
+        emit_load_chunk(body, spec, c, chunk, "%rd_load");
         // A value head's scalar a token, `F32 [B, T, Hv]` at `src`, to its row of the stage at `off`.
         let scalar_row = |body: &mut Vec<String>, src: &str, off: u32, tag: &str| {
             body.push(format!("add.u32 %r_load_dst, %r_sbase, {off};"));
@@ -1367,7 +1418,8 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         for (slot, off) in slots {
             body.push(format!("add.u32 {slot}, %r_sbase, {off};"));
         }
-        emit_chunk_span(body, spec, c, "%r_kidx", "%r_valid", "%rd_cidx");
+        let chunk = chunk_at(body, "%r_kidx", independent);
+        emit_chunk_span(body, spec, c, chunk, "%r_valid", "%rd_cidx");
         if delta {
             body.push(format!("mul.lo.u64 %rd_dst, %rd_cidx, {value_rows};"));
             body.push("add.u64 %rd_dst, %rd_dst, %rd_vn_v;".into());
@@ -1378,11 +1430,11 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
             // document's; a forked call's document the table slot its first chunk names (`emit_fork_entry`), a
             // given memory, one an earlier document of the row left, or zero. The documents starting past its
             // first row (`emit_chunk_starts`) the state's update reads (step 3).
-            emit_chunk_starts(body, spec, "%r_kidx");
+            emit_chunk_starts(body, spec, chunk);
             body.push("setp.eq.u32 %p_oob, %r_valid, 0;".into());
             body.push("@%p_oob bra L_CHUNK_KEPT;".into());
             if forked {
-                emit_fork_entry(body, spec, "%r_kidx");
+                emit_fork_entry(body, spec, chunk);
                 body.push("@!%p_enter bra L_CHUNK_KEPT;".into());
                 body.push("setp.ne.u32 %p_reset, %r_fload, 0;".into());
                 body.push("@!%p_reset bra L_SLOT_TAKEN;".into());
@@ -1401,7 +1453,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
 
         // 1. The chunk's entering state to `p_h_chunks[bh, chunk, :, v_off..]` and its copy in the tokens' dtype.
         body.push("mul.wide.u32 %rd_hc_c, %r_bh, %r_NC;".into());
-        body.push("cvt.u64.u32 %rd_tmp, %r_kidx;".into());
+        body.push(format!("cvt.u64.u32 %rd_tmp, {chunk};"));
         body.push("add.u64 %rd_hc_c, %rd_hc_c, %rd_tmp;".into());
         body.push(format!("mul.lo.u64 %rd_hc_c, %rd_hc_c, {};", dk * dv * 4));
         body.push("add.u64 %rd_hc_c, %rd_hc_c, %rd_hc;".into());
@@ -1635,7 +1687,11 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
             //    start), which a later document of the row enters.
             body.push("setp.ne.u32 %p_left, %r_fstore, 0;".into());
             body.push("@!%p_left bra L_SLOT_LEFT;".into());
-            body.push(format!("add.u32 %r_fheld, %r_fstore, {given};"));
+            if independent {
+                body.push(format!("add.u32 %r_fheld, {chunk}, {};", given + 1));
+            } else {
+                body.push(format!("add.u32 %r_fheld, %r_fstore, {given};"));
+            }
             emit_slot_block(body, spec, (hv, dk, dv), "%r_fheld", slot_tables, "%rd_voff4");
             emit_state_rows(body, (dk, bv), "HW", |body| emit_slot_element(body, dv));
             body.push("bar.sync 0;".into());
@@ -1646,13 +1702,18 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         }
     };
     let ring = StepRing {
-        stages: plan.stages, stage_stride: layout.stage_bytes, steps: "%r_NC", smem: "%r_ring",
+        stages: plan.stages, stage_stride: layout.stage_bytes,
+        steps: if independent { "%r_steps" } else { "%r_NC" }, smem: "%r_ring",
         refills: spec.refills(plan.stages),
     };
     emit_shared_ring(&mut body, ring, Copies::CpAsync { tensor_cores: core_matrix }, "L_CHUNK_END", &load, &step, &|_| {});
     body.push("L_CHUNK_END:".into());
     emit_tmem_release(&mut body, plan.tmem_columns);
     if req.has_state_out {
+        if independent {
+            body.push("setp.ne.u32 %p_done, %r_stop, %r_NC;".into());
+            body.push("@%p_done bra L_EXIT;".into());
+        }
         body.push("add.u64 %rd_hf, %rd_hf, %rd_h_bh;".into());
         emit_state_rows(&mut body, (dk, bv), "HF", |body| emit_block_element(body, "%rd_hf", dv));
     }
@@ -1664,6 +1725,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
     ];
     let u32s = [
         "%r_B", "%r_b", "%r_h", "%r_hk",
+        "%r_begin", "%r_stop", "%r_steps", "%r_chunk",
         "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_voff", "%r_valid", "%r_valid_ld",
         "%r_last_ld", "%r_lr_src", "%r_g_word", "%r_smem_base", "%r_g_addr", "%r_k_addr", "%r_w_addr", "%r_u_addr",
         "%r_hf_addr", "%r_h16_addr", "%r_b_addr", "%r_bar_mma", "%r_taddr", "%r_tmem_row", "%r_tcol", "%r_lrow",
@@ -3764,8 +3826,8 @@ mod tests {
             // first held, which its second and third enter; its second leaves its final in the second held, which
             // none enters. The second row's first enters the first given, its second a zero memory, and its third
             // the second's final.
-            let (given, held) = (2usize, 2usize);
-            let row_forks = [
+            let given = 2usize;
+            let ordered = [
                 [(2, 1), (3, 0), (-1, 2), (3, 0), (-1, 0)],
                 [(1, 1), (0, 0), (-1, 2), (4, 0), (-1, 0)],
             ];
@@ -3775,15 +3837,31 @@ mod tests {
             // Each row's documents' entry writes, a document each chunk entering a slot, in turn.
             let documents = 3usize;
             let entries: Vec<f32> = (0..BATCH * documents * HEADS * dk * dv).map(|_| (draw() - 0.5) as f32).collect();
-            let document_of = |b: usize, chunk: usize| -> i32 {
-                let entered = row_forks[b][..=chunk].iter().filter(|&&(load, _)| load >= 0).count();
-                if row_forks[b][chunk].0 >= 0 { entered as i32 - 1 } else { -1 }
-            };
-            for (forked, entered) in [(false, false), (true, false), (true, true)] {
-                let layout = match (forked, entered) {
-                    (false, _) => "packed",
-                    (true, false) => "forked",
-                    (true, true) => "forked with entries",
+            for (forked, entered, independent) in [
+                (false, false, false), (true, false, false), (true, true, false),
+                (true, false, true), (true, true, true),
+            ] {
+                // An independent prompt may span chunks. Its terminal chunk stores the
+                // result, and every other slot (including padding) must be zero.
+                let held = if independent { table_chunks } else { 2 };
+                let row_forks = if independent {
+                    [
+                        [(2, 1), (1, 0), (-1, 3), (0, 4), (-1, 0)],
+                        [(1, 1), (0, 0), (-1, 3), (2, 4), (-1, 0)],
+                    ]
+                } else {
+                    ordered
+                };
+                let layout = match (forked, entered, independent) {
+                    (false, _, _) => "packed",
+                    (_, false, false) => "forked",
+                    (_, true, false) => "forked with entries",
+                    (_, false, true) => "independent",
+                    (_, true, true) => "independent with entries",
+                };
+                let document_of = |b: usize, chunk: usize| -> i32 {
+                    let entered = row_forks[b][..=chunk].iter().filter(|&&(load, _)| load >= 0).count();
+                    if row_forks[b][chunk].0 >= 0 { entered as i32 - 1 } else { -1 }
                 };
                 // Float64 of each document alone over the launch's own `W` and `U`.
                 let mut want_hc = vec![0.0f64; heads * table_chunks * dk * dv];
@@ -3844,6 +3922,7 @@ mod tests {
                 let mut spec = tabled(h_spec(sm, decay, t as u32, dk as u32, dv as u32));
                 if forked {
                     spec.slots = ChunkSlots { entries: if entered { documents as u32 } else { 0 },
+                                              independent,
                                               ..ChunkSlots::of(given as u32, held as u32) };
                 }
                 let kernel = emit_recurrence_chunk_fwd_h_ptx(spec).unwrap_or_else(|e| panic!("{sm:?} states: {e:?}"));
@@ -3878,10 +3957,11 @@ mod tests {
                         buffers.push(f32_bytes(&entries));
                     }
                 }
-                let GridDimRule::Fixed(blocks) = kernel.formal_abi.grid_rules[1] else {
+                let GridDimRule::Fixed(blocks) = kernel.formal_abi.grid_rules[if independent { 2 } else { 1 }] else {
                     panic!("a head's value blocks")
                 };
-                let ran = launch(&kernel, [heads as u32, blocks, 1], &names, buffers, t);
+                let grid = if independent { [table_chunks as u32, heads as u32, blocks] } else { [heads as u32, blocks, 1] };
+                let ran = launch(&kernel, grid, &names, buffers, t);
                 let got_hc = read_f32s(&ran[6]);
                 let mut checked = vec![
                     ("V_new", head_rows(&read_bf16s(&ran[7]), HEADS, t, dv), &want_vn),

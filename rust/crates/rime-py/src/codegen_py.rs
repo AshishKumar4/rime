@@ -4555,7 +4555,8 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
 /// `"wu_bwd"` the WY form's backward): its kernel, planned as `rime.recurrence_chunk_{stage}` plans it, its operands
 /// `[batch, seq_len, heads, dim]`, `num_heads` the values' and `key_heads` the keys' (each read by `num_heads /
 /// key_heads` value heads; None, the values'); `chunks` a packed row's chunk table's chunks (its last operand,
-/// `int32 [batch, chunks, 4]`), zero its tokens in turn.
+/// `int32 [batch, chunks, 4]`), zero its tokens in turn. A state walk's independent documents
+/// enter given memories only, storing into the held slot of their final chunk.
 #[pyfunction]
 #[pyo3(signature = (
     target_sm,
@@ -4577,6 +4578,10 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
     key_heads=None,
     chunks=0,
     reads=false,
+    slots_given=0,
+    slots_held=0,
+    slots_entries=0,
+    independent=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
@@ -4599,6 +4604,10 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
     key_heads: Option<u32>,
     chunks: u32,
     reads: bool,
+    slots_given: u32,
+    slots_held: u32,
+    slots_entries: u32,
+    independent: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let kind = match stage {
@@ -4613,7 +4622,7 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
         requested_key_heads: key_heads_of(key_heads, num_heads)?,
         requested_chunks: chunks,
         reads,
-        slots: ChunkSlots::NONE,
+        slots: ChunkSlots { given: slots_given, held: slots_held, entries: slots_entries, independent },
         gated: false,
         readout: ChunkReadout::After,
         wide: false,
