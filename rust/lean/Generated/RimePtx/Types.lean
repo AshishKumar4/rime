@@ -463,7 +463,7 @@ structure codegen.tma.BufferContract where
   dims : Array Std.U64 5#usize
 
 /-- [rime_ptx::codegen::attention::AttentionMask]
-    Source: 'crates/rime-ptx/src/codegen/attention/mod.rs', lines 89:0-93:1
+    Source: 'crates/rime-ptx/src/codegen/attention/mod.rs', lines 90:0-94:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.attention.AttentionMask where

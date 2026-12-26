@@ -788,12 +788,12 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
 pub(super) fn emit_forward_heads(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     let heads = spec.surface.heads;
     let splits = spec.kv_splits.max(1);
-    let parts = spec.value_parts();
+    // The parts of the value head the grid's third axis holds: none where the CTA takes them all, a warpgroup each for each
+    // 64 rows of queries past the loader's (`value_warpgroups`), the first part's warpgroups first.
+    let parts = spec.part_ctas();
     let packed = spec.packed_heads > 1;
-    // The part, and the split, of what the third axis holds past the heads, `%r_zrest`.
-    let split_and_part = |body: &mut Vec<String>| {
+    let part_of = |body: &mut Vec<String>| {
         body.extend([
-            format!("rem.u32 %r_vpart, %r_zrest, {parts};"),
             format!("mul.lo.u32 %r_vpart_col, %r_vpart, {};", spec.value_part()),
             "setp.eq.u32 %p_vpart0, %r_vpart, 0;".into(),
         ]);
@@ -803,6 +803,19 @@ pub(super) fn emit_forward_heads(body: &mut Vec<String>, spec: &AttentionCodegen
                 format!("min.u32 %r_vpart_col, %r_vpart_col, {};", spec.value_cols() - spec.value_part()),
             ]);
         }
+    };
+    if spec.value_warpgroups().is_some() {
+        body.extend([
+            "max.u32 %r_vpart, %r_wg, 1;".into(),
+            "sub.u32 %r_vpart, %r_vpart, 1;".into(),
+            format!("div.u32 %r_vpart, %r_vpart, {};", spec.block_q / 64),
+        ]);
+        part_of(body);
+    }
+    // The part, and the split, of what the third axis holds past the heads, `%r_zrest`.
+    let split_and_part = |body: &mut Vec<String>| {
+        body.push(format!("rem.u32 %r_vpart, %r_zrest, {parts};"));
+        part_of(body);
         if splits > 1 {
             body.push(format!("div.u32 %r_split, %r_zrest, {parts};"));
         }
@@ -1276,13 +1289,9 @@ fn emit_span_pointers(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
         body.push("sub.u32 %r_sf_kv_last, %r_seq_kv, 1;".into());
     }
     if spans.bits {
-        // A row's words: `ceil(Skv / 32)`, or those a pool's operand holds (`key_words`). A batch row's, `words * Sq`,
+        // A row's words (`key_words`: `bits.shape[1]`). A batch row's, `words * Sq`,
         // pass 2^32 at long sequences: the offset is worked in 64 bits.
-        if spec.surface.cache.is_some_and(|cache| cache.pages.is_some()) {
-            body.push("ld.param.u32 %r_sf_words, [key_words];".into());
-        } else {
-            body.extend(["add.u32 %r_sf_words, %r_seq_kv, 31;".into(), "shr.u32 %r_sf_words, %r_sf_words, 5;".into()]);
-        }
+        body.push("ld.param.u32 %r_sf_words, [key_words];".into());
         body.extend([
             "ld.param.u64 %rd_sf_bits, [ptr_key_bits];".into(),
             "cvta.to.global.u64 %rd_sf_bits, %rd_sf_bits;".into(),

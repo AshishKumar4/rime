@@ -1988,6 +1988,9 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
             old: args.operand()?,
             new: args.operand()?,
         }),
+        (_, "red.global.add.v2.f32") => {
+            Some(PtxInst::RedGlobal { op: RedOp::AddF32, addr: args.addr()?, src: args.lanes(2)? })
+        }
         (_, "red.global.add.v4.f32") => {
             Some(PtxInst::RedGlobal { op: RedOp::AddF32, addr: args.addr()?, src: args.lanes(4)? })
         }

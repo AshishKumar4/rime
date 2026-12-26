@@ -444,6 +444,98 @@ fn attention_rounds_fp32_operands_to_the_nearest_tf32() {
     }
 }
 
+/// Prefill attention for its cycles (`NVGPU_LEAN_TIMED=rime_attn NVGPU_LEAN_VERBOSE=1` prints each launch's), at the
+/// planner's tiles (and a forward's of 128 keys, and of two stages): heads of 128 (8 query heads over 2 of keys), causal
+/// and full, forward and backward, a forward of heads of 256, and absorbed
+/// MLA's forward (576 wide, its values the keys' leading 512, 16 query heads over one), over 1024 queries and keys. The
+/// timing job runs it (`--ignored`).
+#[test]
+#[ignore]
+fn attention_for_its_cycles() {
+    const SEQ: usize = 1024;
+    let (gpu, mut stream, target) = device();
+    let facts = NvidiaTargetFacts::for_sm(target).unwrap();
+    for (d, dv, hq, hkv) in [(128usize, 128usize, 8usize, 2usize), (256, 256, 8, 2), (576, 512, 16, 1)] {
+        let in_key = dv != d;
+        for mask in [AttentionMask::Causal, AttentionMask::Full] {
+            // The planner's tile, and for a forward of heads of 128 a tile of 128 keys and one of two stages beside it,
+            // as `(direction, keys, stages)`.
+            let tiles: &[(AttentionDirection, u32, u32)] = match d {
+                128 => &[
+                    (AttentionDirection::Forward, 0, 0),
+                    (AttentionDirection::Forward, 128, 0),
+                    (AttentionDirection::Forward, 0, 2),
+                    (AttentionDirection::BackwardDkvDq, 0, 0),
+                ],
+                _ => &[(AttentionDirection::Forward, 0, 0)],
+            };
+            for &(direction, keys, stages) in tiles {
+                let forward = direction == AttentionDirection::Forward;
+                let kind = if forward { AttentionScheduleKind::PrefillForward } else { AttentionScheduleKind::PrefillBackward };
+                let req = AttentionPlanRequest {
+                    seq_kv: SEQ as u32,
+                    num_kv_heads: hkv as u32,
+                    head_dim: d as u32,
+                    value_dim: dv as u32,
+                    mask,
+                    values_in_key: in_key,
+                    requested_block_kv: keys,
+                    requested_stages: stages,
+                    ..request(kind, SEQ, hq)
+                };
+                let Ok(plan) = derive_attention_plan(req, facts) else {
+                    eprintln!("attention rime_attn_{d}: no tile of {keys} keys");
+                    continue;
+                };
+                let symbol = format!("rime_attn_{d}_{mask:?}_{}_{}_{}", if forward { "fwd" } else { "bwd" }, plan.block_kv, plan.stages)
+                    .to_lowercase();
+                eprintln!("attention {symbol}: {}x{} keys, {} stages, {} threads", plan.block_q, plan.block_kv, plan.stages, plan.threads_per_block);
+                let kernel = load(
+                    &gpu,
+                    &emit_attention_ptx(&AttentionCodegenSpec {
+                        symbol,
+                        target_sm: target,
+                        direction,
+                        dtype: MmaDType::Bf16,
+                        block_q: plan.block_q,
+                        block_kv: plan.block_kv,
+                        head_dim: d as u32,
+                        value_dim: dv as u32,
+                        stages: plan.stages,
+                        cluster_ctas: plan.cluster_ctas,
+                        allow_nonportable_cluster: false,
+                        uses_cta_group_2: plan.uses_cta_group_2,
+                        uses_pdl: false,
+                        mask,
+                        softcap: false,
+                        gqa_ratio: (hq / hkv) as u32,
+                        swizzle: plan.swizzle,
+                        surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: hq as u32, values_in_key: in_key, ..AttentionSurface::default() },
+                        kv_splits: 1,
+                        packed_heads: 1,
+                    })
+                    .unwrap(),
+                );
+                let tensor = |stream: &mut Stream, dims: &[usize]| upload(&gpu, stream, &sizes(dims), &vec![0.0; dims.iter().product()]);
+                let fp32 = |stream: &mut Stream, dims: &[usize]| gpu.zeros(stream, BufferDType::F32, &sizes(dims)).unwrap();
+                let (q, k, v) = (tensor(&mut stream, &[1, SEQ, hq, d]), tensor(&mut stream, &[1, SEQ, hkv, d]), tensor(&mut stream, &[1, SEQ, hkv, dv]));
+                let [sums, tail] = [(); 2].map(|()| fp32(&mut stream, &[1, hq, SEQ]));
+                let scale = Scalar::F32((scale_of(d) * std::f64::consts::LOG2_E) as f32);
+                if forward {
+                    let output = fp32(&mut stream, &[1, SEQ, hq, dv]);
+                    let inputs: Vec<&Tensor> = if in_key { vec![&q, &k] } else { vec![&q, &k, &v] };
+                    stream.run(kernel.launch(&inputs, &[&output, &sums, &tail], &[scale]).unwrap()).unwrap();
+                } else {
+                    let (cotangent, along) = (tensor(&mut stream, &[1, SEQ, hq, dv]), fp32(&mut stream, &[1, hq, SEQ]));
+                    let [dq, dk, dval] = [(hq, d), (hkv, d), (hkv, dv)].map(|(heads, width)| fp32(&mut stream, &[1, SEQ, heads, width]));
+                    let args = [&q, &k, &v, &cotangent, &sums, &tail, &along, &dq];
+                    stream.run(kernel.launch(&args, &[&dq, &dk, &dval], &[scale]).unwrap()).unwrap();
+                }
+            }
+        }
+    }
+}
+
 /// Attention over `keys` keys of a batch of one, with everything about its kernel left to the planner.
 fn request(kind: AttentionScheduleKind, queries: usize, heads: usize) -> AttentionPlanRequest {
     AttentionPlanRequest {
@@ -1514,6 +1606,71 @@ fn attention_takes_mla_heads() {
     // first's 16 columns.
     for (d, dv) in [(576, 512), (576, 400)] {
         mla_heads(d, dv);
+    }
+}
+
+/// A forward of value heads whose half no swizzle atom divides (72, 80 and 112 columns, halves of 40, 40 and 56): on
+/// Blackwell a pair of CTAs sharing each tile of 256 queries, each CTA's half of the values whole 32-byte atoms
+/// (`plan::pair_value_cols`), the columns past the head no store writes; elsewhere one CTA a tile. Every output, and
+/// each row's LSE, as 64-bit arithmetic has them.
+#[test]
+fn a_pair_of_ctas_takes_value_heads_whose_halves_no_atom_divides() {
+    const SEQ: usize = 300;
+    const D: usize = 64;
+    let (gpu, mut stream, target) = device();
+    let pair = matches!(target, TargetSm::Sm100a | TargetSm::Sm103a);
+    let q: Vec<f32> = filled(SEQ * D, 3).iter().map(|x| x / 4.0).collect();
+    let k: Vec<f32> = filled(SEQ * D, 9).iter().map(|x| x / 4.0).collect();
+    let (qw, kw) = (wide(&q), wide(&k));
+    let scale = scale_of(D);
+    let (q_t, k_t) = (upload(&gpu, &mut stream, &sizes(&[1, SEQ, D]), &q), upload(&gpu, &mut stream, &sizes(&[1, SEQ, D]), &k));
+    for dv in [72usize, 80, 112] {
+        let v: Vec<f32> = filled(SEQ * dv, 5).iter().map(|x| x / 4.0).collect();
+        let vw = wide(&v);
+        let family = family(target, MmaDType::Bf16);
+        let [block_q, block_kv, cluster_ctas] = if pair { [256, 128, 2] } else { [64, 64, 1] };
+        let kernel = load(&gpu, &emit_attention_ptx(&AttentionCodegenSpec {
+            symbol: "pair".into(),
+            target_sm: target,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16,
+            block_q,
+            block_kv,
+            head_dim: D as u32,
+            value_dim: dv as u32,
+            stages: 2,
+            cluster_ctas,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: pair,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: derive_gemm_swizzle(family, MmaDType::Bf16, D as u32),
+            surface: AttentionSurface::default(),
+            kv_splits: 1,
+            packed_heads: 1,
+        }).unwrap_or_else(|e| panic!("values {dv} wide, pair {pair}: {e}")));
+        let (mut want_out, mut want_sums) = (vec![0.0; SEQ * dv], vec![0.0; SEQ]);
+        for t in 0..SEQ {
+            let row = &qw[t * D..][..D];
+            let logits: Vec<f64> = (0..=t).map(|j| row.iter().zip(&kw[j * D..][..D]).map(|(a, b)| a * b).sum::<f64>() * scale).collect();
+            let peak = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let weights: Vec<f64> = logits.iter().map(|logit| (logit - peak).exp()).collect();
+            let total: f64 = weights.iter().sum();
+            want_sums[t] = (peak + total.ln()) * std::f64::consts::LOG2_E;
+            let out = &mut want_out[t * dv..][..dv];
+            for (j, weight) in weights.iter().enumerate() {
+                out.iter_mut().zip(&vw[j * dv..][..dv]).for_each(|(o, v)| *o += weight / total * v);
+            }
+        }
+        let v_t = upload(&gpu, &mut stream, &sizes(&[1, SEQ, dv]), &v);
+        let output = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[1, SEQ, dv])).unwrap();
+        let [sums, tail] = [(); 2].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[1, SEQ])).unwrap());
+        let scale_log2e = Scalar::F32((scale * std::f64::consts::LOG2_E) as f32);
+        stream.run(kernel.launch(&[&q_t, &k_t, &v_t], &[&output, &sums, &tail], &[scale_log2e]).unwrap()).unwrap();
+        assert_near(&format!("values {dv} wide, pair {pair}: outputs"), &values(&mut stream, &output), &want_out, 0.01);
+        assert_near(&format!("values {dv} wide, pair {pair}: sums"), &values(&mut stream, &sums), &want_sums, 1e-4);
     }
 }
 
