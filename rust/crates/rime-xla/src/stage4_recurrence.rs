@@ -1023,7 +1023,7 @@ impl Stage4RecurrencePlan {
         };
         let key_heads = if kind.chunked() { cur.read_u32()? } else { 0 };
         let chunks = if kind.chunked() { cur.read_u32()? } else { 0 };
-        let reads = kind.chunked() && cur.read_u8()? != 0;
+        let reads = kind.chunked() && cur.read_bool()?;
         let (slots, gated) = if kind.chunked() {
             let (given, held, entries) = (cur.read_u32()?, cur.read_u32()?, cur.read_u32()?);
             let flags = cur.read_flags_u8(2, "chunk state")?;
@@ -1034,16 +1034,30 @@ impl Stage4RecurrencePlan {
         let readout = if kind.chunked() {
             let (form, ranks) = (cur.read_u8()?, cur.read_u32()?);
             match form {
-                0 => ChunkReadout::After,
-                1 => ChunkReadout::Before,
+                0 => {
+                    if ranks != 1 {
+                        return Err(XlaError::Wire(format!(
+                            "non-canonical chunk readout After ranks {ranks} (expected 1)"
+                        )));
+                    }
+                    ChunkReadout::After
+                }
+                1 => {
+                    if ranks != 1 {
+                        return Err(XlaError::Wire(format!(
+                            "non-canonical chunk readout Before ranks {ranks} (expected 1)"
+                        )));
+                    }
+                    ChunkReadout::Before
+                }
                 2 => ChunkReadout::Apart { ranks },
                 _ => return Err(XlaError::Wire(format!("unknown chunk readout {form}"))),
             }
         } else {
             ChunkReadout::After
         };
-        let wide = kind.chunked() && cur.read_u8()? != 0;
-        let own = kind.chunked() && cur.read_u8()? != 0;
+        let wide = kind.chunked() && cur.read_bool()?;
+        let own = kind.chunked() && cur.read_bool()?;
         let conv = if matches!(kind, Stage4RecurrenceKind::DepthwiseConv1dFwd | Stage4RecurrenceKind::DepthwiseConv1dBwd)
             && cur.remaining() > 0
         {
@@ -3025,6 +3039,17 @@ mod tests {
             let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap() else {
                 panic!("{} must be accepted", req.composite_name);
             };
+            // Chunked wire decode must reject non-boolean reads/wide/own bytes and non-canonical
+            // ranks != 1 on After/Before readouts rather than normalizing malformed inputs.
+            let n = plan.backend_config.len();
+            for bad_off in [n - 1, n - 2, n - 21] {
+                let mut bad = plan.backend_config.clone();
+                bad[bad_off] = 2;
+                assert!(Stage4RecurrencePlan::decode(&bad).is_err(), "offset {bad_off} should reject byte 2");
+            }
+            let mut bad_ranks = plan.backend_config.clone();
+            bad_ranks[n - 6..n - 2].copy_from_slice(&2u32.to_le_bytes());
+            assert!(Stage4RecurrencePlan::decode(&bad_ranks).is_err(), "After with ranks=2 must fail");
             let decoded = Stage4RecurrencePlan::decode(&plan.backend_config).unwrap();
             assert_eq!(decoded.encode().unwrap(), plan.backend_config);
             let compiled = compile_planned(&req, &plan);

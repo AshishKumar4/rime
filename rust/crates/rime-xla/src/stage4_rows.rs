@@ -1033,6 +1033,7 @@ impl Stage4RowsPlan {
             Self::BlockQuantize {
                 spec,
                 tensor_scale_bits,
+                input_parts,
                 scale_group_blocks,
                 ..
             } => {
@@ -1047,6 +1048,14 @@ impl Stage4RowsPlan {
                     && !f32::from_bits(*bits).is_finite()
                 {
                     return Err("BlockQuantize tensor_scale must be finite f32".into());
+                }
+                if spec.fused_gated_swiglu && *input_parts != 2 {
+                    return Err(format!(
+                        "BlockQuantize fused_gated_swiglu requires input_parts == 2 (got {input_parts})"
+                    ));
+                }
+                if u8::try_from((*input_parts).max(1)).is_err() {
+                    return Err(format!("BlockQuantize input_parts {input_parts} exceeds u8"));
                 }
                 let gb = if *scale_group_blocks == 0 { 1 } else { *scale_group_blocks };
                 if gb != 1 && gb != 4 {
@@ -1446,10 +1455,17 @@ impl Stage4RowsPlan {
                     write_wire(&mut out, &spec.rounded_to)?;
                     if has_bq_opts {
                         write_wire(&mut out, &prologue.is_some())?;
-                        out.push((*input_parts).max(1) as u8);
+                        let ip = u8::try_from((*input_parts).max(1))
+                            .map_err(|_| XlaError::Wire(format!("BlockQuantize input_parts {input_parts} exceeds u8")))?;
+                        let sgb = u8::try_from((*scale_group_blocks).max(1)).map_err(|_| {
+                            XlaError::Wire(format!(
+                                "BlockQuantize scale_group_blocks {scale_group_blocks} exceeds u8"
+                            ))
+                        })?;
+                        out.push(ip);
                         write_wire(&mut out, decoded_dtype)?;
                         write_wire(&mut out, kept_dtype)?;
-                        out.push((*scale_group_blocks).max(1) as u8);
+                        out.push(sgb);
                         if let Some(prog) = prologue {
                             write_wire(&mut out, prog)?;
                         }
@@ -3055,8 +3071,15 @@ fn build_rows_plan(
             let fused_gated_swiglu = attrs.take_bool("fused_gated_swiglu", false)?;
             let keep_activation = attrs.take_bool("keep_activation", false)?;
             let raw_input_parts = attrs.take_u32("input_parts", 1)?;
-            let input_parts = if fused_gated_swiglu && raw_input_parts == 1 {
-                2
+            let input_parts = if fused_gated_swiglu {
+                match raw_input_parts {
+                    1 | 2 => 2,
+                    other => {
+                        return Ok(Err(format!(
+                            "block_quantize fused_gated_swiglu requires input_parts == 2 (got {other})"
+                        )));
+                    }
+                }
             } else {
                 raw_input_parts
             };
@@ -6524,7 +6547,8 @@ mod tests {
         }
 
         // 4. block_quantize with fused_gated_swiglu=true and omitted input_parts uses schema
-        //    default 1 at attr parse time and promotes effective input_parts to 2.
+        //    default 1 at attr parse time and promotes effective input_parts to 2; explicit
+        //    non-pair input_parts (e.g. 257, which would truncate on u8 encode) is declined.
         let fused_bq_req = RegionPlanRequest {
             composite_name: COMPOSITE_BLOCK_QUANTIZE.into(),
             composite_version: 1,
@@ -6540,6 +6564,9 @@ mod tests {
             ],
             has_inplace_accumulator: false,
         };
+        let mut bad_fused_bq = fused_bq_req.clone();
+        bad_fused_bq.attrs.push(("input_parts".into(), AttrValue::I64(257)));
+        assert!(matches!(plan_region(&bad_fused_bq).unwrap(), PlanOutcome::Declined(_)));
         assert!(matches!(
             plan_region(&fused_bq_req).unwrap(),
             PlanOutcome::Accepted(_)

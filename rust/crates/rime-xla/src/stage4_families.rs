@@ -36,14 +36,14 @@ use rime_ptx::codegen::reduction::{
 use crate::plan::{PlanOutcome, PlanResult};
 use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
-    AttrMap, PlanCursor, Stage4LaunchInput, Stage4LaunchPlan, attention_mask_from_wire,
+    AttrMap, PlanCursor, Stage4LaunchInput, Stage4LaunchPlan, WireTag, attention_mask_from_wire,
     attention_mask_to_wire, check_compile_target, check_plan_target, device_facts,
     emission_failure, emit_reason, finalize_stage4_compile, finalize_stage4_compile_launches,
     finalize_stage4_plan_abi, finalize_stage4_plan_launches, pack_flags_u8,
     parse_attention_mask_attr, parse_attention_scale_softcap_attrs, parse_recurrence_decay_attr,
     parse_swizzle_str, positive_u32_dim, required_output_aliases,
     validate_attention_scale_softcap_bits, wire_dtype_to_io_dtype, wire_dtype_to_mma_dtype,
-    wire_enum, write_wire,
+    wire_enum,
 };
 use crate::wire::{
     AttrValue, CompileKernelRequest, DeviceTarget, Dtype, OutputAlias, RegionPlanRequest, ScratchBufferSpec, ScratchZeroRegion,
@@ -1343,11 +1343,8 @@ impl Stage4FamilyPlan {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64);
         out.extend_from_slice(MAGIC_STAGE4_FAMILIES_PLAN);
-        let push = |buf: &mut Vec<u8>, v: &dyn Fn(&mut Vec<u8>) -> Result<(), XlaError>| {
-            v(buf).expect("fixed-width Stage4FamilyPlan wire fields cannot fail");
-        };
-        let _ = write_wire(&mut out, &RIME_XLA_ABI_VERSION);
-        let _ = write_wire(&mut out, &self.target_sm());
+        out.extend_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.target_sm().as_u16().to_le_bytes());
         let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
         match *self {
             Self::Reduction {
@@ -1365,9 +1362,9 @@ impl Stage4FamilyPlan {
                 ..
             } => {
                 out.push(TAG_REDUCTION);
-                push(&mut out, &|b| write_wire(b, &kind));
-                push(&mut out, &|b| write_wire(b, &io_dtype));
-                push(&mut out, &|b| write_wire(b, &epilogue));
+                out.push(kind.wire_tag());
+                out.push(io_dtype.wire_tag());
+                out.push(epilogue.wire_tag());
                 out.push(pack_flags_u8(&[has_weight, has_bias, has_residual, accurate, uses_pdl]));
                 push_u32(&mut out, threads_per_block);
                 push_u32(&mut out, row_width_hint);
@@ -1405,10 +1402,10 @@ impl Stage4FamilyPlan {
                     AttentionDirection::BackwardDkvDq => 1 + u8::from(surface.delta) + u8::from(surface.delta_products),
                     AttentionDirection::BackwardDq => 4,
                 });
-                push(&mut out, &|b| write_wire(b, &dtype));
+                out.push(dtype.wire_tag());
                 let (mask_tag, win_size) = attention_mask_to_wire(mask);
                 out.push(mask_tag);
-                push(&mut out, &|b| write_wire(b, &swizzle));
+                out.push(swizzle.wire_tag());
                 out.push(pack_flags_u8(&[
                     allow_nonportable_cluster,
                     uses_cta_group_2,
@@ -1457,10 +1454,10 @@ impl Stage4FamilyPlan {
                 ..
             } => {
                 out.push(TAG_RECURRENCE);
-                push(&mut out, &|b| write_wire(b, &stage));
-                push(&mut out, &|b| write_wire(b, &decay));
-                push(&mut out, &|b| write_wire(b, &dtype));
-                push(&mut out, &|b| write_wire(b, &swizzle));
+                out.push(stage.wire_tag());
+                out.push(decay.wire_tag());
+                out.push(dtype.wire_tag());
+                out.push(swizzle.wire_tag());
                 out.push(pack_flags_u8(&[delta_rule, uses_pdl]));
                 push_u32(&mut out, chunk_size);
                 push_u32(&mut out, key_dim);

@@ -165,6 +165,12 @@ impl<'a> PlanCursor<'a> {
     }
 }
 
+/// Infallible single-byte enum wire tag mapping shared across Stage 4 plan codecs.
+pub(crate) trait WireTag: Copy {
+    fn wire_tag(self) -> u8;
+    fn from_wire_tag(tag: u8) -> Result<Self, XlaError>;
+}
+
 /// Bidirectional canonical binary codec shared across Stage 4 plan encoders and decoders.
 pub(crate) trait WireCodec: Sized {
     fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError>;
@@ -222,21 +228,31 @@ pub(crate) fn read_plan_header<'a>(
 
 macro_rules! wire_enum {
     ($ty:ty, $name:literal => { $($tag:literal => $variant:path),+ $(,)? }) => {
+        impl crate::stage4_bridge::WireTag for $ty {
+            fn wire_tag(self) -> u8 {
+                match self {
+                    $($variant => $tag,)+
+                }
+            }
+
+            fn from_wire_tag(tag: u8) -> Result<Self, crate::XlaError> {
+                match tag {
+                    $($tag => Ok($variant),)+
+                    v => Err(crate::XlaError::Wire(format!("unknown {} tag {v}", $name))),
+                }
+            }
+        }
+
         impl crate::stage4_bridge::WireCodec for $ty {
             fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), crate::XlaError> {
-                out.push(match self {
-                    $($variant => $tag,)+
-                });
+                out.push(<Self as crate::stage4_bridge::WireTag>::wire_tag(*self));
                 Ok(())
             }
 
             fn wire_decode(
                 cur: &mut crate::stage4_bridge::PlanCursor<'_>,
             ) -> Result<Self, crate::XlaError> {
-                match cur.read_u8()? {
-                    $($tag => Ok($variant),)+
-                    v => Err(crate::XlaError::Wire(format!("unknown {} tag {v}", $name))),
-                }
+                <Self as crate::stage4_bridge::WireTag>::from_wire_tag(cur.read_u8()?)
             }
         }
     };
@@ -394,14 +410,11 @@ wire_enum!(SwizzleMode, "SwizzleMode" => {
 });
 
 pub(crate) fn io_dtype_to_u8(dt: ReductionIoDType) -> u8 {
-    let mut b = Vec::with_capacity(1);
-    let _ = dt.wire_encode(&mut b);
-    b[0]
+    dt.wire_tag()
 }
 
 pub(crate) fn io_dtype_from_u8(v: u8) -> Result<ReductionIoDType, XlaError> {
-    let mut cur = PlanCursor { bytes: &[v], pos: 0, label: "ReductionIoDType" };
-    cur.read_wire()
+    ReductionIoDType::from_wire_tag(v)
 }
 
 pub(crate) fn parse_swizzle_str(s: &str) -> Result<SwizzleMode, String> {
