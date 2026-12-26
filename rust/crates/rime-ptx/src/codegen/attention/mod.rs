@@ -2331,12 +2331,11 @@ pub(super) fn grad_tile(spec: &AttentionCodegenSpec) -> (MmaDType, SwizzleMode) 
     (dtype, effective_local_swizzle(dtype, spec.value_cols(), spec.swizzle))
 }
 
-/// Emits the split of fp32 operand registers `regs` into their leading TF32 parts (`{prefix}h{i}`), each the nearest TF32
-/// as an fp32 value (half a TF32 unit added to the bits, which a carry takes into the exponent, before the 13 bits past
-/// TF32's 10 are cleared: `cvt.rna.tf32.f32` by integer steps, as its result's layout is the implementation's), and what
-/// is left of them (`{prefix}l{i}`), exact in fp32 and at most half a unit, whose own 13 low bits the tensor cores drop,
-/// as `emit_split_products` multiplies them. A NaN, whose leading part the carry may take anywhere, leaves a NaN in what
-/// is left of it, and so in the products.
+/// Emits the bit-exact 3-part TF32 split of fp32 operand registers `regs` (`x == xh + xm + xl`):
+/// - `{prefix}h{i}`: nearest 11-bit TF32 (`+4096 & 0xFFFFE000`), leaving exact 13-bit residual `r1 = x - xh`.
+/// - `{prefix}m{i}`: nearest 11-bit TF32 of `r1`, leaving exact 2-bit residual `xl = r1 - xm` (`|xl| <= 2^-22 |x|`).
+/// Every part has at most 11 significant bits so Tensor Cores (`mma.sync...tf32`) drop zero mantissa bits.
+/// A NaN propagates to `xl` via `sub.f32`.
 pub(super) fn emit_tf32_split(body: &mut Vec<String>, regs: &[&str], prefix: &str) {
     for (i, reg) in regs.iter().enumerate() {
         body.extend([
@@ -2344,6 +2343,11 @@ pub(super) fn emit_tf32_split(body: &mut Vec<String>, regs: &[&str], prefix: &st
             format!("and.b32 {prefix}h{i}, {prefix}h{i}, 0xFFFFE000;"),
             format!("mov.b32 %f_split, {reg};"),
             format!("mov.b32 %f_split_hi, {prefix}h{i};"),
+            "sub.f32 %f_split, %f_split, %f_split_hi;".into(),
+            format!("mov.b32 {prefix}m{i}, %f_split;"),
+            format!("add.u32 {prefix}m{i}, {prefix}m{i}, 4096;"),
+            format!("and.b32 {prefix}m{i}, {prefix}m{i}, 0xFFFFE000;"),
+            format!("mov.b32 %f_split_hi, {prefix}m{i};"),
             "sub.f32 %f_split, %f_split, %f_split_hi;".into(),
             format!("mov.b32 {prefix}l{i}, %f_split;"),
         ]);
@@ -2396,17 +2400,33 @@ pub(super) fn emit_tf32_round_tile(body: &mut Vec<String>, (base, bytes): (&str,
     ]);
 }
 
-/// Emits `D = A · B + C` of one `mma.sync` step whose operands split in two (`splits_products`), from the TF32 parts
-/// `emit_tf32_split` left A in (`%r_sa…`) and B in (`%r_sb…`): three products, the small terms first, `lo·hi` into `D`
-/// from `C`, then `hi·lo` and `hi·hi` onto it.
-pub(super) fn emit_split_products(body: &mut Vec<String>, dtype: MmaDType, (d, c): (&str, &str)) {
-    let (ah, al) = ("{%r_sah0, %r_sah1, %r_sah2, %r_sah3}", "{%r_sal0, %r_sal1, %r_sal2, %r_sal3}");
-    let (bh, bl) = ("{%r_sbh0, %r_sbh1}", "{%r_sbl0, %r_sbl1}");
+/// Emits `acc += A · B` of one `mma.sync` `k=8` step whose fp32 operands are split into 3 exact TF32 parts
+/// (`emit_tf32_split`: `x == xh + xm + xl`, zero bits dropped by Tensor Cores). Accumulates all 6 terms
+/// (`al·bh + ah·bl + am·bm + am·bh + ah·bm + ah·bh`, omitted terms `<= 2^-33`) from zero into `%f_split_lo0..3`
+/// before adding once into `acc`, avoiding running-sum swamping and matching IEEE FP32 `fma.rn` fidelity.
+pub(super) fn emit_split_products(body: &mut Vec<String>, dtype: MmaDType, acc: [&str; 4]) {
+    let (ah, am, al) = (
+        "{%r_sah0, %r_sah1, %r_sah2, %r_sah3}",
+        "{%r_sam0, %r_sam1, %r_sam2, %r_sam3}",
+        "{%r_sal0, %r_sal1, %r_sal2, %r_sal3}",
+    );
+    let (bh, bm, bl) = ("{%r_sbh0, %r_sbh1}", "{%r_sbm0, %r_sbm1}", "{%r_sbl0, %r_sbl1}");
+    let lo = "{%f_split_lo0, %f_split_lo1, %f_split_lo2, %f_split_lo3}";
     body.extend([
-        dtype.mma_sync_instruction(d, al, bh, c, "%r_zero", "%r_zero"),
-        dtype.mma_sync_instruction(d, ah, bl, d, "%r_zero", "%r_zero"),
-        dtype.mma_sync_instruction(d, ah, bh, d, "%r_zero", "%r_zero"),
+        "mov.f32 %f_split_lo0, 0f00000000;".into(),
+        "mov.f32 %f_split_lo1, 0f00000000;".into(),
+        "mov.f32 %f_split_lo2, 0f00000000;".into(),
+        "mov.f32 %f_split_lo3, 0f00000000;".into(),
+        dtype.mma_sync_instruction(lo, al, bh, lo, "%r_zero", "%r_zero"),
+        dtype.mma_sync_instruction(lo, ah, bl, lo, "%r_zero", "%r_zero"),
+        dtype.mma_sync_instruction(lo, am, bm, lo, "%r_zero", "%r_zero"),
+        dtype.mma_sync_instruction(lo, am, bh, lo, "%r_zero", "%r_zero"),
+        dtype.mma_sync_instruction(lo, ah, bm, lo, "%r_zero", "%r_zero"),
+        dtype.mma_sync_instruction(lo, ah, bh, lo, "%r_zero", "%r_zero"),
     ]);
+    for (i, dst) in acc.iter().enumerate() {
+        body.push(format!("add.f32 {dst}, {dst}, %f_split_lo{i};"));
+    }
 }
 
 /// The registers of a TF32 call's rounding (`emit_tf32_nearest`, `emit_tf32_round_tile`) or split products
@@ -2425,9 +2445,17 @@ pub(super) fn tf32_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
     vec![
         PtxRegDecl::named(
             PtxType::B32,
-            &["%r_sah0", "%r_sah1", "%r_sah2", "%r_sah3", "%r_sal0", "%r_sal1", "%r_sal2", "%r_sal3", "%r_sbh0", "%r_sbh1", "%r_sbl0", "%r_sbl1"],
+            &[
+                "%r_sah0", "%r_sah1", "%r_sah2", "%r_sah3",
+                "%r_sam0", "%r_sam1", "%r_sam2", "%r_sam3",
+                "%r_sal0", "%r_sal1", "%r_sal2", "%r_sal3",
+                "%r_sbh0", "%r_sbh1", "%r_sbm0", "%r_sbm1", "%r_sbl0", "%r_sbl1",
+            ],
         ),
-        PtxRegDecl::named(PtxType::F32, &["%f_split", "%f_split_hi"]),
+        PtxRegDecl::named(
+            PtxType::F32,
+            &["%f_split", "%f_split_hi", "%f_split_lo0", "%f_split_lo1", "%f_split_lo2", "%f_split_lo3"],
+        ),
     ]
 }
 
@@ -6314,8 +6342,7 @@ fn build_mma_sync_attn_kernel(
                 body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_b0, %r_b1}, [%r_ld_b];".into());
                 if split {
                     emit_tf32_split(body, &["%r_b0", "%r_b1"], "%r_sb");
-                    let quad = format!("{{{s0}, {s1}, {s2}, {s3}}}");
-                    emit_split_products(body, spec.dtype, (&quad, &quad));
+                    emit_split_products(body, spec.dtype, [&s0, &s1, &s2, &s3]);
                 } else {
                     body.push(mma_op(
                         "{%r_a0, %r_a1, %r_a2, %r_a3}",
@@ -6407,8 +6434,7 @@ fn build_mma_sync_attn_kernel(
                 }
                 if split {
                     emit_tf32_split(body, &["%r_b0", "%r_b1"], "%r_sb");
-                    let quad = format!("{{{d0}, {d1}, {d2}, {d3}}}");
-                    emit_split_products(body, spec.dtype, (&quad, &quad));
+                    emit_split_products(body, spec.dtype, [&d0, &d1, &d2, &d3]);
                 } else {
                     body.push(mma_op(&p_regs_arg, &d0, &d1, &d2, &d3, &d0, &d1, &d2, &d3));
                 }

@@ -61,7 +61,7 @@ pub fn two_passes(surface: &AttentionSurface) -> bool {
 }
 
 /// Whether Hopper wide-head (`col_split`, `D > 128`) backward splits into two walks (`dV` then `dK+dQ`)
-/// sharing one accumulator bank to stay spill-free within the 240-register consumer budget.
+/// sharing one accumulator bank to stay spill-free within the derived `hopper_setmaxnreg_budgets` consumer budget.
 /// `halves_regs` (`split_grads` FP32->BF16 conversion) and `2 * s_regs` (`S` + `dP`) have disjoint live ranges,
 /// so peak live registers use `(2 * s_regs).max(halves_regs)` rather than summing both (P1-8).
 #[allow(clippy::too_many_arguments)]
@@ -86,11 +86,7 @@ pub(crate) fn hopper_bwd_two_walk_wide(
     }
     let consumer_wgs = hopper_bwd_consumers(false, true, block_kv);
     let consumer_threads = 128 * consumer_wgs;
-    let cons_inc_regs = if consumer_wgs == 2 {
-        240
-    } else {
-        hopper_setmaxnreg_budgets(1 + consumer_wgs, 1).1
-    };
+    let cons_inc_regs = hopper_setmaxnreg_budgets(1 + consumer_wgs, 1).1;
     let wg_grid = WarpGrid::of(block_q, consumer_threads);
     let elem = dtype.checked_tile_bytes(1).unwrap_or(2);
     let d_swz = effective_local_swizzle(dtype, head_cols, SwizzleMode::B128);
@@ -5242,6 +5238,7 @@ fn emit_hopper_bwd_phase1_p(
             "%f_s",
         );
     }
+    body.push(format!("mul.f32 %f_scale_ln, %f_scale, {LN2_F32_HEX};"));
     for idx in 0..s_groups * 4 {
         body.push(format!("mul.f32 %f_s{idx}, %f_s{idx}, %f_scale_ln;"));
     }
@@ -5390,14 +5387,12 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         && spec.surface.dropout.is_none()
         && !spec.surface.fill
         && !spec.softcap;
-    // 2 consumer WGs use (32, 240) (`32*128 + 240*256 = 65536`, 100% of H100 SM regfile) so D=256 and
-    // D=192/128 stay spill-free single-pass; when derived consumer live registers (`dK`+`dV`+`S`+`dP` + surface)
-    // exceed the 240-reg budget, split into `dV` then `dK+dQ` walks sharing one `%f_dk` bank (-64 regs).
-    let (prod_dec_regs, cons_inc_regs) = if consumer_wgs == 2 {
-        (32u32, 240u32)
-    } else {
-        hopper_setmaxnreg_budgets(1 + consumer_wgs, 1)
-    };
+    // Derive Hopper `setmaxnreg` budgets strictly within the CTA's allocated entry pool
+    // (`3 * 168 = 504` WG-regs -> `(40, 232)` for 2 consumer WGs; exceeding `504` such as `(32, 240) = 512`
+    // causes CUDA 12.x `ptxas` inside XLA to ignore `setmaxnreg.inc` and spill 232-240 B at 168 regs!).
+    // When derived consumer live registers (`dK`+`dV`+`S`+`dP` + surface) exceed `cons_inc_regs`, split into
+    // `dV` then `dK+dQ` walks sharing one `%f_dk` bank (-64 regs).
+    let (prod_dec_regs, cons_inc_regs) = hopper_setmaxnreg_budgets(1 + consumer_wgs, 1);
     let two_walk_wide = hopper_bwd_two_walk_wide(
         spec.dtype,
         keys_walk,
@@ -5865,7 +5860,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         format!("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_done, [%r_smem32 + {kv_bar_off}], 0;"),
         "@!%p_done bra L_H_WAIT_HELD;".into(),
     ]);
-    let load_rows = |body: &mut Vec<String>, tag: &str| {
+    let load_stats = |body: &mut Vec<String>, tag: &str| {
         body.extend([
             "ld.param.u64 %rd_lse_base, [ptr_lse];".into(),
             "cvta.to.global.u64 %rd_lse_base, %rd_lse_base;".into(),
@@ -5893,6 +5888,8 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
             surface::emit_lse_tail_load(body, spec, slot);
             body.push(format!("{lbl}:"));
         }
+    };
+    let convert_halves = |body: &mut Vec<String>, tag: &str| {
         if split {
             body.extend([
                 "mov.u32 %r_dhi_addr, %r_do_addr;".into(),
@@ -5910,7 +5907,8 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         }
     };
     if keys_walk {
-        load_rows(&mut body, "HELD");
+        load_stats(&mut body, "HELD");
+        convert_halves(&mut body, "HELD");
         for slot in ["0", "1"] {
             surface::emit_row_terms(&mut body, spec, slot);
         }
@@ -5972,7 +5970,8 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
             format!("add.u32 {second_tile}, {first_tile}, {ring_a};"),
         ]);
         if !keys_walk {
-            load_rows(body, tag);
+            convert_halves(body, tag);
+            load_stats(body, tag);
         }
     };
     let emit_issue_s_dp = |body: &mut Vec<String>, tag: &str, with_dp: bool| {
@@ -6397,7 +6396,6 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
             });
             body.extend([
                 "ld.param.f32 %f_scale, [scale_log2e];".into(),
-                format!("mul.f32 %f_scale_ln, %f_scale, {LN2_F32_HEX};"),
                 "add.u32 %r_local_q1, %r_local_q, 8;".into(),
             ]);
             surface::emit_key_ids_pointer(body, spec);
@@ -7210,15 +7208,11 @@ fn emit_mma_sync_gemm(
                 body.push(format!("{ld_b} {{%r_b0, %r_b1}}, [%r_ld_b];"));
             }
             let r0 = ng * 4;
-            let acc_quad = format!(
-                "{{{acc_prefix}{r0}, {acc_prefix}{}, {acc_prefix}{}, {acc_prefix}{}}}",
-                r0 + 1,
-                r0 + 2,
-                r0 + 3
-            );
+            let [d0, d1, d2, d3] = [0, 1, 2, 3].map(|o| format!("{acc_prefix}{}", r0 + o));
+            let acc_quad = format!("{{{d0}, {d1}, {d2}, {d3}}}");
             if split {
                 emit_tf32_split(body, &["%r_b0", "%r_b1"], "%r_sb");
-                emit_split_products(body, dtype, (&acc_quad, &acc_quad));
+                emit_split_products(body, dtype, [&d0, &d1, &d2, &d3]);
             } else if halved != Halved::Neither {
                 // The halved operand's `lo` first, then its `hi` onto it.
                 let (a_lo, b_lo) = match halved {

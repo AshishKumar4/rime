@@ -359,7 +359,7 @@ fn attention_multiplies_fp32_at_the_highest_precision() {
     let [lse, tail] = [(); 2].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &dims[..2]).unwrap());
     let launch = forward.launch(&[&operands[0], &operands[1], &operands[2]], &[&output, &lse, &tail], &[scale_log2e()]);
     stream.run(launch.unwrap()).unwrap();
-    assert_near("highest output", &values(&mut stream, &output), &product(&weights, &v, KEYS, HEAD_DIM), 2e-5);
+    assert_near("highest output", &values(&mut stream, &output), &product(&weights, &v, KEYS, HEAD_DIM), 2e-6);
 
     let (along, expected) = gradients(&weights, [&q, &k, &v, &cotangent]);
     let backward = load(&gpu, &attention(target, (AttentionDirection::BackwardDkvDq, dtype, true), AttentionMask::Full, [32, 32, 1, 2]));
@@ -374,7 +374,7 @@ fn attention_multiplies_fp32_at_the_highest_precision() {
     let args = [q, k, v, cotangent, &sums, &tail, &along, &dq];
     stream.run(backward.launch(&args, &[&dq, &dk, &dv], &[scale_log2e()]).unwrap()).unwrap();
     for ((name, got), want) in [("dq", &dq), ("dk", &dk), ("dv", &dv)].into_iter().zip(&expected) {
-        assert_near(&format!("highest {name}"), &values(&mut stream, got), want, 1e-4);
+        assert_near(&format!("highest {name}"), &values(&mut stream, got), want, 5e-6);
     }
 }
 
