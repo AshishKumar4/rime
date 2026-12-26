@@ -24,9 +24,6 @@ use crate::stage4_bridge::{
     finalize_stage4_compile, finalize_stage4_plan_abi, positive_u32_dim, read_plan_header,
     wire_dtype_to_mma_dtype, write_plan_header, write_wire,
 };
-use crate::stage4_gemm::{
-    epilogue_from_u8, epilogue_to_u8, output_dtype_from_u8, output_dtype_to_u8,
-};
 use crate::wire::{CompileKernelRequest, Dtype, OutputAlias, RegionPlanRequest};
 use crate::XlaError;
 
@@ -218,7 +215,7 @@ impl Stage4GemmExtPlan {
             } => {
                 out.push(TAG_SYRK);
                 write_wire(&mut out, dtype)?;
-                out.push(output_dtype_to_u8(*output_dtype));
+                write_wire(&mut out, output_dtype)?;
                 write_wire(&mut out, m)?;
                 write_wire(&mut out, k)?;
                 write_wire(&mut out, accumulate)?;
@@ -235,7 +232,7 @@ impl Stage4GemmExtPlan {
             } => {
                 out.push(TAG_CHAINED_GEMM);
                 write_wire(&mut out, dtype)?;
-                out.push(output_dtype_to_u8(*output_dtype));
+                write_wire(&mut out, output_dtype)?;
                 write_wire(&mut out, num_outputs)?;
                 write_wire(&mut out, m)?;
                 write_wire(&mut out, k)?;
@@ -257,8 +254,8 @@ impl Stage4GemmExtPlan {
             } => {
                 out.push(TAG_BATCHED_GEMM);
                 write_wire(&mut out, dtype)?;
-                out.push(output_dtype_to_u8(*output_dtype));
-                out.push(epilogue_to_u8(*epilogue));
+                write_wire(&mut out, output_dtype)?;
+                write_wire(&mut out, epilogue)?;
                 write_wire(&mut out, batch)?;
                 write_wire(&mut out, m)?;
                 write_wire(&mut out, n)?;
@@ -277,7 +274,7 @@ impl Stage4GemmExtPlan {
         let kind = match cur.read_u8()? {
             TAG_SYRK => Stage4GemmExtKind::Syrk {
                 dtype: cur.read_wire()?,
-                output_dtype: output_dtype_from_u8(cur.read_u8()?)?,
+                output_dtype: cur.read_wire()?,
                 m: cur.read_u32()?,
                 k: cur.read_u32()?,
                 accumulate: cur.read_bool()?,
@@ -285,7 +282,7 @@ impl Stage4GemmExtPlan {
             },
             TAG_CHAINED_GEMM => {
                 let dtype = cur.read_wire()?;
-                let output_dtype = output_dtype_from_u8(cur.read_u8()?)?;
+                let output_dtype = cur.read_wire()?;
                 let num_outputs = cur.read_u8()?;
                 let m = cur.read_u32()?;
                 let k = cur.read_u32()?;
@@ -313,8 +310,8 @@ impl Stage4GemmExtPlan {
             }
             TAG_BATCHED_GEMM => Stage4GemmExtKind::BatchedGemm {
                 dtype: cur.read_wire()?,
-                output_dtype: output_dtype_from_u8(cur.read_u8()?)?,
-                epilogue: epilogue_from_u8(cur.read_u8()?)?,
+                output_dtype: cur.read_wire()?,
+                epilogue: cur.read_wire()?,
                 batch: cur.read_u32()?,
                 m: cur.read_u32()?,
                 n: cur.read_u32()?,

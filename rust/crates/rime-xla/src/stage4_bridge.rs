@@ -404,17 +404,6 @@ pub(crate) fn io_dtype_from_u8(v: u8) -> Result<ReductionIoDType, XlaError> {
     cur.read_wire()
 }
 
-pub(crate) fn mma_dtype_to_u8(dt: MmaDType) -> u8 {
-    let mut b = Vec::with_capacity(1);
-    let _ = dt.wire_encode(&mut b);
-    b[0]
-}
-
-pub(crate) fn mma_dtype_from_u8(v: u8) -> Result<MmaDType, XlaError> {
-    let mut cur = PlanCursor { bytes: &[v], pos: 0, label: "MmaDType" };
-    cur.read_wire()
-}
-
 pub(crate) fn parse_swizzle_str(s: &str) -> Result<SwizzleMode, String> {
     match s {
         "none" => Ok(SwizzleMode::None),
