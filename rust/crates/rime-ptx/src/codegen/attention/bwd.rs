@@ -5811,8 +5811,6 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         format!("setmaxnreg.inc.sync.aligned.u32 {cons_inc_regs};"),
         format!("add.u32 {held_first}, %r_smem32, {held_off};"),
         format!("add.u32 {held_second}, %r_smem32, {};", held_off + held_a),
-        "ld.param.f32 %f_scale, [scale_log2e];".into(),
-        format!("mul.f32 %f_scale_ln, %f_scale, {LN2_F32_HEX};"),
         format!("add.u32 %r_p_addr, %r_smem32, {p_off};"),
         format!("add.u32 %r_ds_addr, %r_smem32, {ds_off};"),
     ]);
@@ -5833,10 +5831,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         "and.b32 %r_col_lane, %r_lane, 3;".into(),
     ]);
     ord_grid.emit(&mut body);
-    body.extend([
-        "mad.lo.u32 %r_local_q, %r_wrow, 16, %r_group;".into(),
-        "add.u32 %r_local_q1, %r_local_q, 8;".into(),
-    ]);
+    body.push("mad.lo.u32 %r_local_q, %r_wrow, 16, %r_group;".into());
     let kv_base_reg = if kv_split {
         body.extend([
             "mad.lo.u32 %r_wg_kv_base, %r_wcol, 64, %r_kv_base;".into(),
@@ -5850,9 +5845,6 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
     } else {
         "%r_kv_base"
     };
-    if !keys_walk {
-        body.push(format!("add.u32 %r_kv_row0, {kv_base_reg}, %r_local_q;"));
-    }
     let zero = |body: &mut Vec<String>, bank: &str, regs: u32| {
         body.extend((0..regs).map(|i| format!("mov.f32 {bank}{i}, 0f00000000;")));
     };
@@ -6403,6 +6395,12 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
             } else {
                 "wgmma.wait_group.sync.aligned 1;".into()
             });
+            body.extend([
+                "ld.param.f32 %f_scale, [scale_log2e];".into(),
+                format!("mul.f32 %f_scale_ln, %f_scale, {LN2_F32_HEX};"),
+                "add.u32 %r_local_q1, %r_local_q, 8;".into(),
+            ]);
+            surface::emit_key_ids_pointer(body, spec);
             emit_hopper_bwd_phase1_p(body, spec, p_swizzle, wg_grid, wg_kv, kv_base_reg);
             body.push("wgmma.wait_group.sync.aligned 0;".into());
             emit_hopper_bwd_phase2_ds(body, spec, p_swizzle, wg_grid, wg_kv, use_rs_dq, |b, n| emit_hopper_f16_ds(b, n, tag));
@@ -6410,6 +6408,12 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
             emit_wg_bar(body, tag);
         } else {
             body.push("wgmma.wait_group.sync.aligned 0;".into());
+            body.extend([
+                "ld.param.f32 %f_scale, [scale_log2e];".into(),
+                format!("mul.f32 %f_scale_ln, %f_scale, {LN2_F32_HEX};"),
+                "add.u32 %r_local_q1, %r_local_q, 8;".into(),
+            ]);
+            surface::emit_key_ids_pointer(body, spec);
             let stage_bar = if kv_split { "" } else { consumer_bar.as_str() };
             emit_two_row_bwd_p_and_ds_stage_bar(
                 body,
@@ -6572,6 +6576,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                 emit_stage_step(&mut body);
             }
             body.extend([
+                format!("add.u32 %r_kv_row0, {kv_base_reg}, %r_local_q;"),
                 "ld.param.u64 %rd_dv_base, [ptr_dv];".into(),
                 "cvta.to.global.u64 %rd_dv_base, %rd_dv_base;".into(),
             ]);
@@ -6669,6 +6674,9 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
     }
 
     body.push("L_H_BWD_EPILOGUE:".into());
+    if !keys_walk {
+        body.push(format!("add.u32 %r_kv_row0, {kv_base_reg}, %r_local_q;"));
+    }
     if dedicated_dq {
         emit_tma_dq_wait(&mut body, "LAST");
     }

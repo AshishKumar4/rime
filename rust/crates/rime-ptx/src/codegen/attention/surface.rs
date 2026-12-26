@@ -1134,9 +1134,6 @@ pub(super) fn emit_consumer_surface_setup(body: &mut Vec<String>, spec: &Attenti
             "@%p_valid min.f32 %f_fill, %f_fill, 0f7F7FFFFF;".into(),
         ]);
     }
-    if spec.keeps_tail() && spec.backward() {
-        pointer(body, "%rd_lse_tail", "ptr_lse_tail");
-    }
     if let Some(dropout) = spec.surface.dropout {
         // The seed's part of every word: `fmix32(fmix32(seed[0] ^ DROP_DOMAIN) ^ seed[1])`.
         pointer(body, "%rd_drop_rows", "ptr_drop_seed");
@@ -1390,8 +1387,7 @@ pub(super) fn emit_span_pointers(body: &mut Vec<String>, spec: &AttentionCodegen
     at_row(body, "%rd_sf_end", "ptr_span_end", "%r_seq_q", spans.runs);
     if spans.ids {
         at_row(body, "%rd_sf_qids", "ptr_query_ids", "%r_seq_q", 1);
-        at_row(body, "%rd_sf_kids", "ptr_key_ids", "%r_seq_kv", 1);
-        body.push("sub.u32 %r_sf_kv_last, %r_seq_kv, 1;".into());
+        emit_key_ids_pointer(body, spec);
     }
     if spans.bits {
         // A row's words (`key_words`: `bits.shape[1]`). A batch row's, `words * Sq`,
@@ -1407,6 +1403,23 @@ pub(super) fn emit_span_pointers(body: &mut Vec<String>, spec: &AttentionCodegen
             "add.u64 %rd_sf_bits, %rd_sf_bits, %rd_sf;".into(),
         ]);
     }
+}
+
+/// Materializes `%rd_sf_kids` (batch row's `ptr_key_ids`) and `%r_sf_kv_last` (`%r_seq_kv - 1`),
+/// allowing callers under tight register pressure (e.g., Hopper `D=256` `split_grads` backward) to keep
+/// those 3 registers dead across WGMMA stages and rematerialize once per tile before softmax.
+pub(super) fn emit_key_ids_pointer(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+    if !spec.surface.spans.is_some_and(|spans| spans.ids) {
+        return;
+    }
+    body.extend([
+        "ld.param.u64 %rd_sf_kids, [ptr_key_ids];".into(),
+        "cvta.to.global.u64 %rd_sf_kids, %rd_sf_kids;".into(),
+        "mul.wide.u32 %rd_sf, %r_batch, %r_seq_kv;".into(),
+        "shl.b64 %rd_sf, %rd_sf, 2;".into(),
+        "add.u64 %rd_sf_kids, %rd_sf_kids, %rd_sf;".into(),
+        "sub.u32 %r_sf_kv_last, %r_seq_kv, 1;".into(),
+    ]);
 }
 
 /// Emits the spans of row `q_tok` into slot `slot`: its runs `%r_sf_lo{slot}_{r}..%r_sf_hi{slot}_{r}`, its id and its
@@ -2113,11 +2126,14 @@ pub(super) fn emit_lse_tail_zero(body: &mut Vec<String>, spec: &AttentionCodegen
 }
 
 /// A backward: loads row slot `slot`'s `lse_tail` from byte offset `%rd_off`, its LSE's.
+/// Loads `ptr_lse_tail` on demand so `%rd_lse_tail` (2 registers) stays dead across the mainloop.
 pub(super) fn emit_lse_tail_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str) {
     if spec.keeps_tail() {
         body.extend([
-            "add.u64 %rd_sf_ptr, %rd_lse_tail, %rd_off;".into(),
-            format!("ld.global.f32 %f_lse_tail{slot}, [%rd_sf_ptr];"),
+            "ld.param.u64 %rd_lse_tail, [ptr_lse_tail];".into(),
+            "cvta.to.global.u64 %rd_lse_tail, %rd_lse_tail;".into(),
+            "add.u64 %rd_lse_tail, %rd_lse_tail, %rd_off;".into(),
+            format!("ld.global.f32 %f_lse_tail{slot}, [%rd_lse_tail];"),
         ]);
     }
 }
