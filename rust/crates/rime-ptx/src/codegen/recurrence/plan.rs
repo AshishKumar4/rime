@@ -1040,11 +1040,11 @@ pub(super) fn resident_backward_tiles(
     req: RecurrencePlanRequest, facts: NvidiaTargetFacts, is_wy_key: bool, chunk: u32, vb: u32,
 ) -> Result<ChunkBwdSmemLayout, RecurrencePlanError> {
     let full = derive_chunk_bwd_smem_layout(is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb)?;
-    if full.total_bytes > facts.max_smem_bytes {
-        let registers = carry_register_bytes(facts, full);
-        return backward_tiles(is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, true, registers);
-    }
-    Ok(full)
+    // A fragment fitting the register file can remain in its tensor-core
+    // lanes even when all operands are resident. Input reuse is independent.
+    let registers = carry_register_bytes(facts, full);
+    let reuse = full.total_bytes > facts.max_smem_bytes;
+    backward_tiles(is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, reuse, registers)
 }
 
 fn prefetched_bytes(reuse: bool, need: u32, retired: u32) -> u32 {
@@ -1156,7 +1156,7 @@ fn backward_tiles(
             Some(v) => v,
             None => return Err(RecurrencePlanError::SmemBudgetExceeded),
         };
-        let carry_bytes = prefetched_bytes(reuse, dh4_b, register_bytes);
+        let carry_bytes = prefetched_bytes(true, dh4_b, register_bytes);
         let s7 = match s6.checked_add(carry_bytes) {
             Some(v) => v,
             None => return Err(RecurrencePlanError::SmemBudgetExceeded),

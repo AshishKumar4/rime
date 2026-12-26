@@ -762,11 +762,6 @@ pub(super) fn emit_rec_bwd_tc_mma_ss(
             let ta = u32::from(a_mn);
             let tb = u32::from(b_mn);
             let n_regs = (n / 8) * 4;
-            if !accumulate {
-                for i in 0..n_regs {
-                    body.push(format!("mov.f32 {}, 0f00000000;", register(i)));
-                }
-            }
             let acc_tuple = (0..n_regs)
                 .map(register)
                 .collect::<Vec<_>>()
@@ -785,8 +780,9 @@ pub(super) fn emit_rec_bwd_tc_mma_ss(
                 body.push("and.b32 %r_db, %r_db, 0x3FFF;".into());
                 body.push("cvt.u64.u32 %rd_db, %r_db;".into());
                 body.push(format!("or.b64 %rd_db, %rd_db, {b_desc_hi};"));
+                let scale_d = u8::from(accumulate || ks > 0);
                 body.push(format!(
-                    "wgmma.mma_async.sync.aligned.m64n{n}k16.f32.{dtype_ptx}.{dtype_ptx} {{{acc_tuple}}}, %rd_da, %rd_db, 1, 1, 1, {ta}, {tb};"
+                    "wgmma.mma_async.sync.aligned.m64n{n}k16.f32.{dtype_ptx}.{dtype_ptx} {{{acc_tuple}}}, %rd_da, %rd_db, {scale_d}, 1, 1, {ta}, {tb};"
                 ));
             }
             body.push("wgmma.commit_group.sync.aligned;".into());
@@ -1762,13 +1758,10 @@ pub fn emit_scaled_query_adjoint(
                 body.push(format!("mul.f32 {b}, {b}, %f_dg;"));
             });
 
-            // 4. Scale Q and K together. Adjacent key columns share their
-            // readout masks and, for a head-wide gate, both exponentials.
-            let width = if dk.is_multiple_of(2) { 2 } else { 1 };
-            emit_each_element(body, c, dk / width, threads, "QKDEC", |body| {
-                if width == 2 {
-                    body.push("shl.b32 %r_lc, %r_lc, 1;".into());
-                }
+            // Four adjacent keys share the readout mask. A scalar-decay
+            // head also shares its exponent across the four values.
+            let quad = [STAGE_F32[0], STAGE_F32[1], STAGE_F32[2], STAGE_F32[3]];
+            emit_each_quad(body, c, dk, threads, "QKDEC", |body| {
                 body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
                 for (query, base) in [(false, "%r_k_addr"), (true, "%r_q_addr")] {
                     if query && split_query {
@@ -1782,17 +1775,8 @@ pub fn emit_scaled_query_adjoint(
                         }
                     }
                     emit_tile_addr(body, core_matrix, base, "%r_lr", "%r_lcb", dk_pad * 2);
-                    if width == 2 {
-                        body.push("ld.shared.v2.b16 {%h0, %h1}, [%r_saddr];".into());
-                    } else {
-                        body.push("ld.shared.b16 %h0, [%r_saddr];".into());
-                    }
-                    for i in 0..width {
-                        let dst = if i == 0 { "%f_kv" } else { "%f_qv" };
-                        if i > 0 {
-                            body.push("mov.b16 %h0, %h1;".into());
-                        }
-                        emit_unpack_16_to_f32(body, dst, req.dtype);
+                    gram::load_quad(body, quad, req.dtype);
+                    for (i, value) in quad.into_iter().enumerate() {
                         if decays && (by_threads || i == 0) {
                             let key = if by_threads {
                                 body.push(format!("add.u32 %r_dc, %r_lc, {i};"));
@@ -1802,8 +1786,7 @@ pub fn emit_scaled_query_adjoint(
                             };
                             if !query && by_threads {
                                 body.push(format!("add.u32 %r_idx, %r_dc, {};", (c - 1) * dk));
-                                body.push("shl.b32 %r_soff, %r_idx, 2;".into());
-                                body.push("add.u32 %r_gptr, %r_g_addr, %r_soff;".into());
+                                body.push("mad.lo.u32 %r_gptr, %r_idx, 4, %r_g_addr;".into());
                                 body.push("ld.shared.f32 %f_gend, [%r_gptr];".into());
                             }
                             let at = if query { readout } else { ChunkReadout::After };
@@ -1814,19 +1797,14 @@ pub fn emit_scaled_query_adjoint(
                             body.push(format!("{ex2} %f_dg, %f_gi;"));
                         }
                         if decays {
-                            body.push(format!("mul.f32 {dst}, {dst}, %f_dg;"));
+                            body.push(format!("mul.f32 {value}, {value}, %f_dg;"));
                         }
                         if documents {
-                            body.push(format!("selp.f32 {dst}, {dst}, 0f00000000, %p_doc;"));
+                            body.push(format!("selp.f32 {value}, {value}, 0f00000000, %p_doc;"));
                         }
                     }
-                    if width == 2 {
-                        body.push(format!("{pack_op} %r_pk0, %f_qv, %f_kv;"));
-                        body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
-                    } else {
-                        emit_pack_f32_to_16(body, "%f_kv", req.dtype);
-                        body.push("st.shared.b16 [%r_saddr], %h0;".into());
-                    }
+                    emit_pack_quad(body, quad, req.dtype);
+                    body.push("st.shared.v2.b32 [%r_saddr], {%r_pk0, %r_pk1};".into());
                 }
             });
             if core_matrix {
