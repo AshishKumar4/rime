@@ -1515,6 +1515,33 @@ impl Audit<'_> {
     /// the last CTAs reach far into a window that grows with their place. A short window is only whole there if
     /// the last tile is.
     fn run_windowed(&mut self, i: usize, tiles: u64) -> Result<(), String> {
+        // Pure integer/bitmask axis (e.g. `spans.bits` `key_words`): lives on an integer operand
+        // and does not size any non-integer operand or result (unlike `offsets[G+1]` which sizes
+        // grouped GEMM's `G` axis on weights/outputs).
+        let is_bitmask_companion = |at: DimRef| {
+            dtype_of(self.abi, spec_of(self.abi, at)).is_some_and(is_integer)
+                && !all_dims(self.abi).any(|(other, _)| {
+                    !dtype_of(self.abi, spec_of(self.abi, other)).is_some_and(is_integer)
+                        && root_of(self.abi, other).is_some_and(|(root, _)| root == at)
+                })
+        };
+        let int_args = self.abi.arg_specs.iter().filter(|s| dtype_of(self.abi, s).is_some_and(is_integer)).count();
+        let has_grid_window = self
+            .free
+            .iter()
+            .enumerate()
+            .any(|(j, dim)| j != i && dim.tile.is_some_and(|tile| dim.in_grid && tile > 1));
+        let has_int_companion = self
+            .free
+            .iter()
+            .enumerate()
+            .any(|(j, dim)| j != i && !dim.in_grid && dim.tile.is_none() && is_bitmask_companion(dim.at));
+        // A single integer operand (e.g. group offsets) under `Values::Uniform` has no `Raised` pair
+        // and sets every offset equal (zero rows per group); without a grid window or companion
+        // bitmask axis, growing a looped output dimension only sweeps empty groups.
+        if int_args == 1 && !has_grid_window && !has_int_companion {
+            return Ok(());
+        }
         for extent in [Extent::Tiles(tiles), Extent::Whole(tiles)] {
             let mut shape = vec![Extent::Whole(1); self.free.len()];
             shape[i] = extent;
@@ -1532,7 +1559,7 @@ impl Audit<'_> {
             self.run_shapes(&[(shape.clone(), Values::Uniform)])?;
             if self.missed().is_some() || !self.coverage.pipelines.turned_over() {
                 for (j, (dim, ext)) in self.free.iter().zip(&mut shape).enumerate() {
-                    if j != i && !dim.in_grid && dim.tile.is_none() && self.steers(dim.at) {
+                    if j != i && !dim.in_grid && dim.tile.is_none() && is_bitmask_companion(dim.at) {
                         // Grow companion integer/bitmask axes (e.g. `key_words` for `spans.bits`)
                         // alongside the walked loop so tiles past word 0 are audited too.
                         *ext = Extent::Whole(reach.div_ceil(16).max(tiles));
