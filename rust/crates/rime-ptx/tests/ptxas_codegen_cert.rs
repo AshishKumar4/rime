@@ -35,6 +35,9 @@ use rime_ptx::codegen::recurrence::chunk_fwd::{
     derive_chunk_wu_bwd_layout, emit_recurrence_chunk_fwd_h_ptx, emit_recurrence_chunk_fwd_o_ptx,
     emit_recurrence_chunk_fwd_wu_ptx, emit_recurrence_chunk_wu_bwd_ptx,
 };
+use rime_ptx::codegen::recurrence::walk::{
+    ChannelWalkSpec, WalkKind, WalkSlots, emit_channel_walk_with_facts,
+};
 use rime_ptx::codegen::recurrence::{
     ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
     RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStage, RecurrenceStepSpec,
@@ -1655,6 +1658,7 @@ fn certify_recurrence(ptxas: &Path, version: Version) -> Report {
 
     for sm in [
         TargetSm::Sm80,
+        TargetSm::Sm86,
         TargetSm::Sm90a,
         TargetSm::Sm100a,
         TargetSm::Sm103a,
@@ -1663,7 +1667,31 @@ fn certify_recurrence(ptxas: &Path, version: Version) -> Report {
         if !ptxas_supports_target(version, sm) {
             continue;
         }
-        let swz = if matches!(sm, TargetSm::Sm80) {
+        // A Mamba-1 walk back through documents entering a given or held state.
+        let forked = ChannelWalkSpec {
+            target_sm: sm,
+            kind: WalkKind::Selective {
+                states: 16,
+                biased: true,
+                rows_dtype: ReductionIoDType::Bf16,
+                slots: Some(WalkSlots { given: 2, held: 1 }),
+            },
+            io_dtype: ReductionIoDType::Bf16,
+            gate_dtype: ReductionIoDType::Bf16,
+            gate_group: 1,
+            batch: 2,
+            seq_len: 128,
+            channels: 256,
+            has_starts: false,
+            uses_pdl: false,
+            span_tokens: 0,
+        };
+        let walk = emit_channel_walk_with_facts(forked, NvidiaTargetFacts::for_sm(sm).unwrap(), true).unwrap();
+        for launch in walk.launches {
+            let kernel = launch.kernel;
+            check_clean_cubin("selective_fork_bwd", &kernel, sm, &kernel.symbol, ptxas, &scratch, &mut report);
+        }
+        let swz = if matches!(sm, TargetSm::Sm80 | TargetSm::Sm86) {
             SwizzleMode::None
         } else {
             SwizzleMode::B128
