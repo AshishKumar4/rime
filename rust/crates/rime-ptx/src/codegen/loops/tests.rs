@@ -116,6 +116,15 @@ fn a_middle_warp_fold_is_audited_without_sweeping_the_grid() {
     assert_eq!(audited.defects, swept.defects);
     assert_eq!(audited.starts, swept.starts);
     assert_eq!((&audited.starts.args[..], &audited.starts.rets[..]), (&[4; 3][..], &[4; 3][..]));
+
+    // A hole in the middle output must still fail, including where the
+    // last step repeats an earlier store so the write count looks right.
+    let mut short = loops;
+    short.outputs[2].count += 1;
+    assert!(emit(&short, target).is_err());
+    short.outputs[2].count = rows;
+    short.parts[1].stores[0].at = Index::dim(0).rem(rows - 1, &[rows]);
+    assert!(emit(&short, target).is_err());
 }
 
 #[test]

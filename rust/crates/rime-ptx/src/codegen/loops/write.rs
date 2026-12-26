@@ -258,6 +258,47 @@ fn distribution(loops: &Loops, device: Parallelism) -> Vec<Shares> {
     all
 }
 
+/// Show that unconditional stores to fresh results partition each result
+/// into contiguous intervals. A counter of stride S and extent N appends
+/// N adjacent copies of an interval of length S, in either direction.
+/// Sorting the strides permits transposes as well as row-major writes.
+/// Arbitrary remainders, dynamic indices and overlapping intervals need
+/// the ordinary sweep instead. In-place results were already initialized.
+fn covers_results(loops: &Loops) -> bool {
+    let mut intervals = vec![Vec::new(); loops.outputs.len()];
+    for part in &loops.parts {
+        let extents = part.extents();
+        for store in &part.stores {
+            if loops.in_place.iter().any(|&(result, _)| result == store.output) {
+                continue;
+            }
+            // Part::check has ruled out predicates and accumulation on
+            // these outputs and checked every index against its bounds.
+            let mut strides = Vec::new();
+            for (atom, stride) in &store.at.terms {
+                let Atom::Dim(dim) = *atom else { return false };
+                if part.zone(dim) == super::Zone::Fold { return false; }
+                if extents[dim] > 1 { strides.push((stride.unsigned_abs(), extents[dim])); }
+            }
+            strides.sort_unstable();
+            let mut width = 1u64;
+            for (stride, extent) in strides {
+                if stride != width { return false; }
+                width *= extent;
+            }
+            let (low, high) = store.at.bounds(&extents);
+            intervals[store.output].push((low as u64, high as u64 + 1));
+        }
+    }
+    for (i, spans) in intervals.iter_mut().enumerate() {
+        if loops.in_place.iter().any(|&(result, _)| result == i) { continue; }
+        spans.sort_unstable();
+        let through = spans.iter().try_fold(0, |end, &(lo, hi)| (lo == end).then_some(hi));
+        if through != Some(loops.outputs[i].count) { return false; }
+    }
+    true
+}
+
 pub(super) fn steps(loops: &Loops, device: Parallelism) -> Result<u64, LoopsError> {
     Ok(laid_out(&distribution(loops, device))?.1)
 }
@@ -325,6 +366,12 @@ pub(super) fn write(loops: &Loops, target: TargetSm, device: Parallelism) -> Res
         shares.lanes.saturating_mul(folds.saturating_add(combined.saturating_mul(steps)))
     });
     let turns = turns.max().unwrap_or(0);
+    // A missed synchronizing site would normally cause a full sweep,
+    // including its fresh-result coverage check. Only reach the site by
+    // additional probes where that coverage follows from the write domains.
+    if !fold_edges.is_empty() && !covers_results(loops) {
+        fold_edges.clear();
+    }
     Ok(Written { body: body.out.text, registers, params, steps, turns, fold_edges })
 }
 
