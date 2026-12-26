@@ -2036,8 +2036,9 @@ struct Barrier {
     published: Clock,
     /// The waits that saw the current phase, but for lanes that some arrival in it is known to come after.
     polls: Vec<Did>,
-    /// Set once `fence.mbarrier_init.release.cluster` followed the initialization.
-    cluster_visible: Option<Event>,
+    /// Set once `fence.mbarrier_init.release.cluster` followed the initialization: what a peer CTA, or a copy or product
+    /// that completes it through the async proxy, must have seen before it uses the barrier.
+    fenced: Option<Event>,
     /// The `mbarrier.arrive.expect_tx` of the current phase.
     expected_by: Option<usize>,
     /// The lanes that had this phase wait for an arrival its count has none for (`cp.async.mbarrier.arrive`), but for
@@ -3508,19 +3509,24 @@ impl<'a> Machine<'a> {
             .ok_or_else(|| format!("no mbarrier was initialized at shared byte {at}"))
     }
 
-    /// The barrier at `at` in CTA `c`, checking that `by` has observed its initialization.
+    /// The barrier at `at` in CTA `c`, checking that `by` has observed its initialization: through
+    /// `fence.mbarrier_init` where `by` is a peer CTA or the async proxy (a copy's or a product's completion), and in
+    /// shared-memory order where it is the CTA's own. On an H100, a TMA load's completion left out a barrier that a
+    /// thread had initialized and only fenced with `fence.proxy.async` before the CTA met, and its waiters never woke.
     fn visible_barrier(&self, c: usize, by: Agent, at: u32) -> Step<usize> {
         let index = self.barrier_at(c, at)?;
         let init = self.ctas[c].smem.to(at as usize / 4, Kind::Write).next();
-        if c != by.cta {
-            let published = self.barriers[index].cluster_visible;
-            if !published.is_some_and(|event| self.observed(by, event, View::Sync)) {
-                return Err(format!(
-                    "the mbarrier at shared byte {at} of CTA {:?} was not published to the cluster",
-                    self.ctas[c].id
-                ));
-            }
-        } else if let Some(init) = init
+        if (c != by.cta || by.proxy == Proxy::Async)
+            && !self.barriers[index].fenced.is_some_and(|event| self.observed(by, event, View::Sync))
+        {
+            let whom = if c != by.cta { "the cluster" } else { "the async proxy" };
+            return Err(format!(
+                "the mbarrier at shared byte {at} of CTA {:?} was not published to {whom} (fence.mbarrier_init)",
+                self.ctas[c].id
+            ));
+        }
+        if c == by.cta
+            && let Some(init) = init
             && !self.shared_order(by, init)
         {
             return Err(self.race(c, at as usize / 4, "uses", "the mbarrier.init", by, init));
@@ -4530,7 +4536,7 @@ impl<'a> Machine<'a> {
                         arriving: Clock::default(),
                         published: Clock::default(),
                         polls: Vec::new(),
-                        cluster_visible: None,
+                        fenced: None,
                         expected_by: None,
                         added: Vec::new(),
                         n_added: 0,
@@ -4634,7 +4640,7 @@ impl<'a> Machine<'a> {
                     let at = self.barriers[index].at as usize / 4;
                     let init = self.ctas[c].smem.to(at, Kind::Write).next();
                     if init.is_some_and(|init| self.observed(by, self.events.get(init), View::Sync)) {
-                        self.barriers[index].cluster_visible = Some(event);
+                        self.barriers[index].fenced = Some(event);
                     }
                 }
                 Ok(Next::Advance)

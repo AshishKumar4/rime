@@ -53,6 +53,7 @@ pub use surface::{
 use rime_facts::TargetSm;
 
 use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::gemm::epilogue::emit_barriers_published;
 use crate::codegen::prefetch::{Copies, StepRing, emit_shared_ring, with_ring_registers};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
@@ -3059,19 +3060,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             }
         }
     }
-    body.extend([
-        "fence.proxy.async.shared::cta;".into(),
-        "tcgen05.fence::before_thread_sync;".into(),
-    ]);
-    if pair {
-        body.extend([
-            "fence.mbarrier_init.release.cluster;".into(),
-            "barrier.cluster.arrive.release.aligned;".into(),
-            "barrier.cluster.wait.acquire.aligned;".into(),
-        ]);
-    } else {
-        body.push("bar.sync 0;".into());
-    }
+    emit_barriers_published(&mut body, true, if pair { 2 } else { 1 });
     body.extend([
         "tcgen05.fence::after_thread_sync;".into(),
         format!("ld.shared.u32 %r_tmem, [%r_smem32 + {tmem_slot_off}];"),
@@ -4479,11 +4468,8 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         }
     }
     let (prod_dec_regs, cons_inc_regs) = hopper_setmaxnreg_budgets(1 + consumer_wgs, 1);
-    body.extend([
-        "fence.proxy.async.shared::cta;".into(),
-        "bar.sync 0;".into(),
-        format!("add.u32 %r_q_addr, %r_smem32, {q_off};"),
-    ]);
+    emit_barriers_published(&mut body, false, 1);
+    body.push(format!("add.u32 %r_q_addr, %r_smem32, {q_off};"));
     emit_kv_loop_bounds(&mut body, spec, threads_per_block, slots_off);
     // A call that rounds its probabilities walks the keys twice (`surface::emit_double_walk`): both loops then run on the
     // walk's coordinate, from which each tile's keys' position and whether it is the first walk's (`%p_peak`) follow.
@@ -5399,11 +5385,8 @@ fn build_mma_sync_attn_kernel(
                 "@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {off}], 1;"
             ));
         }
-        body.extend([
-            "fence.proxy.async.shared::cta;".into(),
-            "bar.sync 0;".into(),
-            format!("@%p_w0 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + 0], {raw_q_bytes};"),
-        ]);
+        emit_barriers_published(&mut body, false, 1);
+        body.push(format!("@%p_w0 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + 0], {raw_q_bytes};"));
         emit_query_tile(&mut body, spec, "%r_q_addr", "%r_q_row_base", "%r_smem32 + 0", spec.block_q);
     } else {
         // Ampere/Ada full-tile 16B-chunk `cp.async.cg` load of Q tile into SMEM[q_off].

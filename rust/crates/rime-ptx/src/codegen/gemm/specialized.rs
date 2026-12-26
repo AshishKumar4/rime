@@ -24,7 +24,7 @@ use crate::codegen::prefetch::{
 };
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
-    PlannedGemmKernel, TileRowSource, emit_epilogue_elem_f32, emit_epilogue_load_f32,
+    PlannedGemmKernel, TileRowSource, emit_barriers_published, emit_epilogue_elem_f32, emit_epilogue_load_f32,
     emit_epilogue_store_f32, StageLayout, emit_stage_rowmajor_tile_to_smem, epilogue_side_elem_bytes,
     format_hopper_wgmma_ss_inst, legalize_gemm_isa_request,
 };
@@ -470,9 +470,7 @@ fn build_syrk_blackwell(
     }
     body.push("mbarrier.init.shared::cta.b64 [%r_done], 1;".into());
     body.push("L_MBAR_DONE:".into());
-    body.push("fence.proxy.async.shared::cta;".into());
-    body.push("tcgen05.fence::before_thread_sync;".into());
-    body.push("bar.sync 0;".into());
+    emit_barriers_published(&mut body, true, 1);
     body.push("tcgen05.fence::after_thread_sync;".into());
     body.push("ld.shared.u32 %r_tmem_base, [%r_taddr];".into());
 
@@ -692,8 +690,7 @@ fn build_syrk_hopper(
         staging.emit_bar_init(&mut body, s);
     }
     body.push("L_MBAR_DONE:".into());
-    body.push("fence.proxy.async.shared::cta;".into());
-    body.push("bar.sync 0;".into());
+    emit_barriers_published(&mut body, false, 1);
 
     body.push("setp.eq.u32 %p_prod, %r_wg, 0;".into());
     body.push("@!%p_prod bra L_CONSUMER;".into());
@@ -926,8 +923,7 @@ fn build_syrk_mma_sync(
             body.push(format!("mbarrier.init.shared::cta.b64 [%r_bars + {}], 1;", s * 8));
         }
         body.push("L_MBAR_DONE:".into());
-        body.push("fence.proxy.async.shared::cta;".into());
-        body.push("bar.sync 0;".into());
+        emit_barriers_published(&mut body, false, 1);
     }
     for fi in 0..n_acc_regs {
         body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
@@ -1477,9 +1473,7 @@ fn build_chained_blackwell(
     }
     body.push("mbarrier.init.shared::cta.b64 [%r_done], 1;".into());
     body.push("L_MBAR_DONE:".into());
-    body.push("fence.proxy.async.shared::cta;".into());
-    body.push("tcgen05.fence::before_thread_sync;".into());
-    body.push("bar.sync 0;".into());
+    emit_barriers_published(&mut body, true, 1);
     body.push("tcgen05.fence::after_thread_sync;".into());
     body.push("ld.shared.u32 %r_tmem_base, [%r_taddr];".into());
 
@@ -1754,8 +1748,7 @@ fn build_chained_hopper(
         staging.emit_bar_init(&mut body, s);
     }
     body.push("L_MBAR_DONE:".into());
-    body.push("fence.proxy.async.shared::cta;".into());
-    body.push("bar.sync 0;".into());
+    emit_barriers_published(&mut body, false, 1);
 
     body.push("setp.eq.u32 %p_prod, %r_wg, 0;".into());
     body.push("@!%p_prod bra L_CONSUMER;".into());
@@ -2018,8 +2011,7 @@ fn build_chained_mma_sync(
             body.push(format!("mbarrier.init.shared::cta.b64 [%r_bars + {}], 1;", s * 8));
         }
         body.push("L_MBAR_DONE:".into());
-        body.push("fence.proxy.async.shared::cta;".into());
-        body.push("bar.sync 0;".into());
+        emit_barriers_published(&mut body, false, 1);
     }
     for fi in 0..total_acc {
         body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
@@ -2590,9 +2582,7 @@ fn build_batched_blackwell(
     }
     body.push("mbarrier.init.shared::cta.b64 [%r_done], 1;".into());
     body.push("L_MBAR_DONE:".into());
-    body.push("fence.proxy.async.shared::cta;".into());
-    body.push("tcgen05.fence::before_thread_sync;".into());
-    body.push("bar.sync 0;".into());
+    emit_barriers_published(&mut body, true, 1);
     body.push("tcgen05.fence::after_thread_sync;".into());
     body.push("ld.shared.u32 %r_tmem_base, [%r_taddr];".into());
 
@@ -2874,8 +2864,7 @@ fn build_batched_hopper(
         staging.emit_bar_init(&mut body, s);
     }
     body.push("L_MBAR_DONE:".into());
-    body.push("fence.proxy.async.shared::cta;".into());
-    body.push("bar.sync 0;".into());
+    emit_barriers_published(&mut body, false, 1);
 
     body.push("setp.eq.u32 %p_prod, %r_wg, 0;".into());
     body.push("@!%p_prod bra L_CONSUMER;".into());
@@ -3147,8 +3136,7 @@ fn build_batched_mma_sync(
             body.push(format!("mbarrier.init.shared::cta.b64 [%r_bars + {}], 1;", s * 8));
         }
         body.push("L_MBAR_DONE:".into());
-        body.push("fence.proxy.async.shared::cta;".into());
-        body.push("bar.sync 0;".into());
+        emit_barriers_published(&mut body, false, 1);
     }
     for fi in 0..n_acc_regs {
         body.push(format!("mov.f32 %f{fi}, 0f00000000;"));

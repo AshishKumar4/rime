@@ -24,7 +24,7 @@ use crate::codegen::abi::{
     AliasRule, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
-use crate::codegen::gemm::epilogue::emit_tmem_barrier;
+use crate::codegen::gemm::epilogue::{emit_barriers_published, emit_tmem_barrier};
 use crate::codegen::prefetch::{
     Copies, StepRing, emit_shared_ring, insert_tmem_free, with_ring_registers,
 };
@@ -1179,8 +1179,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         body.push("@!%p_t0 bra L_BW_MB_DONE;".into());
         body.push("mbarrier.init.shared::cta.b64 [%r_bar_mma], 1;".into());
         body.push("L_BW_MB_DONE:".into());
-        body.push("fence.proxy.async.shared::cta;".into());
-        body.push("bar.sync 0;".into());
+        emit_barriers_published(&mut body, false, 1);
         body.push("tcgen05.fence::after_thread_sync;".into());
         body.push("ld.shared.u32 %r_tmem, [%r_taddr];".into());
         body.push(format!("add.u32 %r_tmem_gram, %r_tmem, {GRAM_COLUMN};"));
@@ -2306,8 +2305,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         body.push("@!%p_t0 bra L_BW_MB_DONE;".into());
         body.push("mbarrier.init.shared::cta.b64 [%r_bar_mma], 1;".into());
         body.push("L_BW_MB_DONE:".into());
-        body.push("fence.proxy.async.shared::cta;".into());
-        body.push("bar.sync 0;".into());
+        emit_barriers_published(&mut body, false, 1);
         body.push("tcgen05.fence::after_thread_sync;".into());
         body.push("ld.shared.u32 %r_tmem, [%r_taddr];".into());
         body.push("shl.b32 %r_tmem_row, %r_warp, 21;".into());

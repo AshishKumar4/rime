@@ -29,7 +29,8 @@ use crate::codegen::gemm::ring::WsRing;
 use crate::codegen::sync_check::Ring;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
-    PlannedGemmKernel, TileRowSource, StageLayout, emit_stage_rowmajor_tile_to_smem, format_hopper_wgmma_ss_inst,
+    PlannedGemmKernel, TileRowSource, StageLayout, emit_barriers_published, emit_stage_rowmajor_tile_to_smem,
+    format_hopper_wgmma_ss_inst,
     legalize_gemm_aux_request, legalize_gemm_isa_request,
 };
 use crate::codegen::rows::primitives::emit_round_to_io_f32;
@@ -574,8 +575,7 @@ fn build_linear_ce_blackwell(
     }
     body.push("mbarrier.init.shared::cta.b64 [%r_done], 1;".into());
     body.push("L_MBAR_DONE:".into());
-    body.push("fence.proxy.async.shared::cta;".into());
-    body.push("bar.sync 0;".into());
+    emit_barriers_published(&mut body, false, 1);
     body.push("ld.shared.u32 %r_tmem, [%r_taddr];".into());
 
     body.push(format!("mul.lo.u32 %r_arow, %r_mt, {};", plan.tile_m));
@@ -903,8 +903,7 @@ fn build_linear_ce_hopper(
         staging.emit_bar_init(&mut body, s);
     }
     body.push("L_MBAR_DONE:".into());
-    body.push("fence.proxy.async.shared::cta;".into());
-    body.push("bar.sync 0;".into());
+    emit_barriers_published(&mut body, false, 1);
 
     body.push("setp.eq.u32 %p_prod, %r_wg, 0;".into());
     body.push("@!%p_prod bra L_CONSUMER;".into());
@@ -1236,8 +1235,7 @@ fn build_linear_ce_mma_sync(
             body.push(format!("mbarrier.init.shared::cta.b64 [%r_bars + {}], 1;", s * 8));
         }
         body.push("L_MBAR_DONE:".into());
-        body.push("fence.proxy.async.shared::cta;".into());
-        body.push("bar.sync 0;".into());
+        emit_barriers_published(&mut body, false, 1);
     }
 
     body.push("shr.u32 %r_w, %r_tid, 5;".into());

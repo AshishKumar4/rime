@@ -70,6 +70,7 @@ use rime_facts::TargetSm;
 use chunk_bwd::{Tail, emit_copy_rows};
 use crate::codegen::abi::FormalKernelAbi;
 use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::gemm::epilogue::emit_barriers_published;
 use crate::codegen::prefetch::{Copies, StepRing, emit_shared_ring, with_ring_registers};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
@@ -1389,9 +1390,9 @@ fn build_blackwell_tcgen05_rec_kernel(
             format!("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r_smem32 + {tmem_slot_off}], {tmem_columns};"),
             "tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;".into(),
             "L_REC_AFTER_ALLOC:".into(),
-            "fence.proxy.async.shared::cta;".into(),
-            "tcgen05.fence::before_thread_sync;".into(),
-            "bar.sync 0;".into(),
+        ]);
+        emit_barriers_published(&mut body, true, 1);
+        body.extend([
             "tcgen05.fence::after_thread_sync;".into(),
             format!("ld.shared.u32 %r_tmem, [%r_smem32 + {tmem_slot_off}];"),
             "shl.b32 %r_tmem_row, %r_warp, 21;".into(),
@@ -2011,9 +2012,8 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
         }
     }
     let (prod_dec_regs, cons_inc_regs) = hopper_setmaxnreg_budgets((threads_per_block / 128).max(2), 1);
+    emit_barriers_published(&mut body, false, 1);
     body.extend([
-        "fence.proxy.async.shared::cta;".into(),
-        "bar.sync 0;".into(),
         "setp.eq.u32 %p_prod, %r_wg, 0;".into(),
         "@!%p_prod bra L_H_REC_CONSUMER;".into(),
         // Producer warpgroup (`wg == 0`): shed registers (`setmaxnreg.dec`), immediately retire all
@@ -2499,11 +2499,8 @@ fn build_mma_sync_rec_kernel(
                 "@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {off}], 1;"
             ));
         }
-        body.extend([
-            "fence.proxy.async.shared::cta;".into(),
-            "bar.sync 0;".into(),
-            "mov.pred %p_t0, %p_w0;".into(),
-        ]);
+        emit_barriers_published(&mut body, false, 1);
+        body.push("mov.pred %p_t0, %p_w0;".into());
     } else {
         body.extend([
             "ld.param.u64 %rd_k, [ptr_k];".into(),

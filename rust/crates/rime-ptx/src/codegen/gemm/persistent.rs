@@ -20,6 +20,7 @@ use crate::codegen::gemm::hooked::{
 use crate::codegen::hooks::Extent;
 use crate::codegen::gemm::epilogue::{
     GemmEpilogueScales, PlannedGemmKernel, TileRowSource, emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
+    emit_barriers_published,
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_load_block_scale_word, emit_load_epilogue_scales, emit_planar_snake_coords,
     emit_quadlane_block_quantize_store, emit_stage_kn_b_tile_to_smem, emit_warp_block_quantize_store,
     NMinorB, StageLayout, emit_stage_rowmajor_tile_to_smem, emit_step_scale_column, emit_step_scale_row,
@@ -935,8 +936,7 @@ fn build_stage4_hopper_wgmma(
         staging.emit_bar_init(&mut body, s);
     }
     body.push("L_MBAR_DONE:".into());
-    body.push("fence.proxy.async.shared::cta;".into());
-    body.push("bar.sync 0;".into());
+    emit_barriers_published(&mut body, false, 1);
 
     body.push("setp.eq.u32 %p_prod, %r_wg, 0;".into());
     body.push("@!%p_prod bra L_CONSUMER;".into());
@@ -1621,8 +1621,7 @@ fn build_stage4_mma_sync(
             body.push(format!("mbarrier.init.shared::cta.b64 [%r_ebars + {off}], 1;"));
         }
         body.push("L_MBAR_DONE:".into());
-        body.push("fence.proxy.async.shared::cta;".into());
-        body.push("bar.sync 0;".into());
+        emit_barriers_published(&mut body, false, 1);
     }
     if let Some(unit_sf) = req.dtype.unit_scale_word() {
         body.push(format!("mov.b32 %r_sfa, 0x{unit_sf:08X};"));

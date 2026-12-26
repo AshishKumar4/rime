@@ -21,7 +21,7 @@ use crate::codegen::abi::{
     FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
-use crate::codegen::gemm::epilogue::emit_tmem_barrier;
+use crate::codegen::gemm::epilogue::{emit_barriers_published, emit_tmem_barrier};
 use crate::codegen::ir::{
     GeneratedKernel, MmaDType, PtxParam, PtxRegDecl, PtxType, SwizzleMode, align_up,
     checked_align_up, emit_tcgen05_local_row_map,
@@ -418,8 +418,9 @@ fn emit_lane_setup(body: &mut Vec<String>, is_bw: bool) {
         "@!%p_t0 bra L_BW_MB_DONE;".into(),
         "mbarrier.init.shared::cta.b64 [%r_bar_mma], 1;".into(),
         "L_BW_MB_DONE:".into(),
-        "fence.proxy.async.shared::cta;".into(),
-        "bar.sync 0;".into(),
+    ]);
+    emit_barriers_published(body, false, 1);
+    body.extend([
         "tcgen05.fence::after_thread_sync;".into(),
         "ld.shared.u32 %r_tmem, [%r_taddr];".into(),
         "shl.b32 %r_tmem_row, %r_warp, 21;".into(),

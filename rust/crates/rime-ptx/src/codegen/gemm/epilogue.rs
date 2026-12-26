@@ -264,6 +264,26 @@ pub(crate) fn emit_slot_release(body: &mut Vec<String>, uses_tma: bool) {
     body.push("bar.sync 0;".into());
 }
 
+/// Publishes the mbarriers that threads of the block just initialized, then meets the block (`cta_group` 1) or its
+/// pair's cluster (2): each initializing thread's `fence.mbarrier_init`, which orders its `mbarrier.init`s before the
+/// barriers' later use by peer CTAs and by the async proxy (TMA's and `tcgen05.commit`'s completions; PTX ISA §9.7.15.4:
+/// the fence "only applies to the prior mbarrier.init operations executed by the same thread"), the proxy fence the
+/// block's other shared-memory writes need before the async proxy reads them, and, where the kernel holds tensor
+/// memory, its fence before the meeting. Without the first, an H100 left a TMA load's completion out of a barrier that
+/// thread 0 had just initialized, and the barrier's waiters never woke. Every thread of the block runs it.
+pub(crate) fn emit_barriers_published(body: &mut Vec<String>, tensor_memory: bool, cta_group: u32) {
+    body.extend(["fence.mbarrier_init.release.cluster;".into(), "fence.proxy.async.shared::cta;".into()]);
+    if tensor_memory {
+        body.push("tcgen05.fence::before_thread_sync;".into());
+    }
+    if cta_group == 2 {
+        body.push("barrier.cluster.arrive.release.aligned;".into());
+        body.push("barrier.cluster.wait.acquire.aligned;".into());
+    } else {
+        body.push("bar.sync 0;".into());
+    }
+}
+
 /// Orders every warp's finished tensor-memory loads and stores before any warp's later tensor-memory
 /// instructions, across both CTAs of a pair (PTX ISA §9.7.18.6.4.4).
 pub(crate) fn emit_tmem_barrier(body: &mut Vec<String>, cta_group: u32) {

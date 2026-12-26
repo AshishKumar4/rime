@@ -22,7 +22,7 @@ use rime_facts::TargetSm;
 
 use crate::codegen::gemm::epilogue::{
     GemmEpilogueScales, TileRowSource, emit_apply_epilogue_input_scales_f32,
-    emit_apply_gated_input_scales_f32, emit_epilogue_load_f32,
+    emit_apply_gated_input_scales_f32, emit_barriers_published, emit_epilogue_load_f32,
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill,
     emit_load_epilogue_scales, emit_planar_snake_coords, emit_slot_release,
     emit_cache_gathered_rows, emit_stage_block_scales_to_smem, emit_stage_cached_gathered_rows,
@@ -1887,16 +1887,7 @@ fn build_ws_tcgen05_kernel(
         body.push("bra L_ZERO_A;".into());
         body.push("L_ZEROED_A:".into());
     }
-    body.push("fence.proxy.async.shared::cta;".into());
-    if cta_group == 2 {
-        body.push("fence.mbarrier_init.release.cluster;".into());
-        body.push("tcgen05.fence::before_thread_sync;".into());
-        body.push("barrier.cluster.arrive.release.aligned;".into());
-        body.push("barrier.cluster.wait.acquire.aligned;".into());
-    } else {
-        body.push("tcgen05.fence::before_thread_sync;".into());
-        body.push("bar.sync 0;".into());
-    }
+    emit_barriers_published(&mut body, true, cta_group);
     body.push("tcgen05.fence::after_thread_sync;".into());
     body.push("ld.shared.u32 %r_tmem_base, [%r_taddr];".into());
 
@@ -3401,16 +3392,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         ));
     }
     body.push("L_AFTER_MBAR:".into());
-    body.push("fence.proxy.async.shared::cta;".into());
-    if cta_group == 2 {
-        body.push("fence.mbarrier_init.release.cluster;".into());
-        body.push("tcgen05.fence::before_thread_sync;".into());
-        body.push("barrier.cluster.arrive.release.aligned;".into());
-        body.push("barrier.cluster.wait.acquire.aligned;".into());
-    } else {
-        body.push("tcgen05.fence::before_thread_sync;".into());
-        body.push("bar.sync 0;".into());
-    }
+    emit_barriers_published(&mut body, true, cta_group);
     body.push("tcgen05.fence::after_thread_sync;".into());
     body.push("ld.shared.u32 %r_tmem_base, [%r_taddr];".into());
 

@@ -619,16 +619,7 @@ fn build_blackwell_tcgen05_kernel(
     }
     body.push("mbarrier.init.shared::cta.b64 [%r_done], 1;".into());
     body.push("L_AFTER_MBAR:".into());
-    body.push("fence.proxy.async.shared::cta;".into());
-    if cta_group == 2 {
-        body.push("fence.mbarrier_init.release.cluster;".into());
-        body.push("tcgen05.fence::before_thread_sync;".into());
-        body.push("barrier.cluster.arrive.release.aligned;".into());
-        body.push("barrier.cluster.wait.acquire.aligned;".into());
-    } else {
-        body.push("tcgen05.fence::before_thread_sync;".into());
-        body.push("bar.sync 0;".into());
-    }
+    epilogue::emit_barriers_published(&mut body, true, cta_group);
     body.push("tcgen05.fence::after_thread_sync;".into());
     body.push("ld.shared.u32 %r12, [%r_taddr];".into()); // TMEM base address `d`
     if let Some(unit_sf) = spec.dtype.unit_scale_word() {
@@ -967,8 +958,7 @@ fn build_hopper_wgmma_kernel(spec: &GemmCodegenSpec, threads_per_block: u32) -> 
         ));
     }
     body.push("L_MBAR_DONE:".into());
-    body.push("fence.proxy.async.shared::cta;".into());
-    body.push("bar.sync 0;".into());
+    epilogue::emit_barriers_published(&mut body, false, 1);
 
     body.push("setp.eq.u32 %p1, %r2, 0;".into());
     body.push("@!%p1 bra L_CONSUMER;".into());
@@ -1373,8 +1363,7 @@ fn build_blackwell_consumer_mma_kernel(
         body.push(format!("mbarrier.init.shared::cta.b64 [%r_bars + {off}], 1;"));
     }
     body.push("L_BAR_INIT:".into());
-    body.push("fence.proxy.async.shared::cta;".into());
-    body.push("bar.sync 0;".into());
+    epilogue::emit_barriers_published(&mut body, false, 1);
 
     for fi in 0..n_acc_regs {
         body.push(format!("mov.f32 %f{fi}, 0f00000000;"));

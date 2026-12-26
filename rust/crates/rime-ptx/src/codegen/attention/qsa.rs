@@ -43,7 +43,7 @@ use crate::codegen::attention::{
     AttentionMask, attention_mask_tag, emit_softcap_prologue_f32, emit_softcap_tanh_f32,
     lanes_of_four,
 };
-use crate::codegen::gemm::epilogue::emit_tmem_barrier;
+use crate::codegen::gemm::epilogue::{emit_barriers_published, emit_tmem_barrier};
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
     PtxRegDecl, PtxType, SwizzleMode, align_up, core_matrix_lbo_sbo, emit_tcgen05_local_row_map,
@@ -1190,8 +1190,7 @@ fn build_tc_qsa_fwd_kernel(
         body.push("mbarrier.init.shared::cta.b64 [%r_bar_mma], 1;".into());
         body.push("mbarrier.init.shared::cta.b64 [%r_bar_pv], 1;".into());
         body.push("L_BW_MB_DONE:".into());
-        body.push("fence.proxy.async.shared::cta;".into());
-        body.push("bar.sync 0;".into());
+        emit_barriers_published(&mut body, false, 1);
         body.push("tcgen05.fence::after_thread_sync;".into());
         body.push("ld.shared.u32 %r_tmem, [%r_taddr];".into());
         body.push("shl.b32 %r_tmem_row, %r_warp, 21;".into());
@@ -1827,8 +1826,7 @@ fn build_tc_qsa_bwd_kernel(
         body.push("@!%p_t0 bra L_BW_MB_DONE;".into());
         body.push("mbarrier.init.shared::cta.b64 [%r_bar_mma], 1;".into());
         body.push("L_BW_MB_DONE:".into());
-        body.push("fence.proxy.async.shared::cta;".into());
-        body.push("bar.sync 0;".into());
+        emit_barriers_published(&mut body, false, 1);
         body.push("tcgen05.fence::after_thread_sync;".into());
         body.push("ld.shared.u32 %r_tmem_dq, [%r_taddr];".into());
         body.push("shl.b32 %r_tmem_dq_row, %r_warp, 21;".into());

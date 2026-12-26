@@ -27,7 +27,7 @@ use crate::codegen::attention::{
     emit_score_mask_pred, emit_split_products, emit_tf32_nearest, emit_tf32_round_tile, emit_tf32_split, grad_tile, halves_tiled,
     lanes_of_four, rounds_tiles, splits_products, tf32_registers,
 };
-use crate::codegen::gemm::epilogue::emit_tmem_barrier;
+use crate::codegen::gemm::epilogue::{emit_barriers_published, emit_tmem_barrier};
 use crate::codegen::legalize::NvidiaIsaFamily;
 use crate::codegen::ir::{
     KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType, SwizzleMode, align_up,
@@ -1472,9 +1472,9 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         format!("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r_smem32 + {tmem_slot_off}], {tmem_columns};"),
         "tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;".into(),
         "L_BWD_AFTER_ALLOC:".into(),
-        "fence.proxy.async.shared::cta;".into(),
-        "tcgen05.fence::before_thread_sync;".into(),
-        "bar.sync 0;".into(),
+    ]);
+    emit_barriers_published(&mut body, true, 1);
+    body.extend([
         "tcgen05.fence::after_thread_sync;".into(),
         format!("ld.shared.u32 %r_tmem_dk, [%r_smem32 + {tmem_slot_off}];"),
         format!("add.u32 %r_tmem_dv, %r_tmem_dk, {dv_tmem_off};"),
@@ -2514,9 +2514,9 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
         format!("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r_smem32 + {tmem_slot}], {tmem_columns};"),
         "tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;".into(),
         "L_DQ_AFTER_ALLOC:".into(),
-        "fence.proxy.async.shared::cta;".into(),
-        "tcgen05.fence::before_thread_sync;".into(),
-        "bar.sync 0;".into(),
+    ]);
+    emit_barriers_published(&mut body, true, 1);
+    body.extend([
         "tcgen05.fence::after_thread_sync;".into(),
         format!("ld.shared.u32 %r_tmem_dq, [%r_smem32 + {tmem_slot}];"),
         format!("add.u32 %r_tmem_s, %r_tmem_dq, {s_tmem_off};"),
@@ -3768,10 +3768,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
     for stage in 0..spec.stages {
         body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], 1;", q_bars_off + stage * 8));
     }
-    body.extend([
-        "fence.proxy.async.shared::cta;".into(),
-        "bar.sync 0;".into(),
-    ]);
+    emit_barriers_published(&mut body, false, 1);
     let zero = |body: &mut Vec<String>, bank: &str, regs: u32| {
         body.extend((0..regs).map(|i| format!("mov.f32 {bank}{i}, 0f00000000;")));
     };
@@ -4814,7 +4811,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             let bar = q_bars_off + stage * 8;
             body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {bar}], 1;"));
         }
-        body.extend(["fence.proxy.async.shared::cta;".into(), "bar.sync 0;".into()]);
+        emit_barriers_published(&mut body, false, 1);
         if keys_walk {
             emit_held_query_tiles(&mut body, spec, &format!("%r_smem32 + {kv_bar_off}"));
         } else {
@@ -5373,11 +5370,16 @@ pub(super) fn build_attention_delta_kernel(
                 body.extend([format!("{cvt} %h_glo, %f_gsum;"), "@%p_in_q st.global.b16 [%rd_dg_row], %h_glo;".into()]);
             }
         }
-        // The tensor cores of Hopper and Blackwell read shared memory through the async proxy, after these stores.
-        if matches!(dp_family, DpFamily::Tcgen05 { .. } | DpFamily::Wgmma) {
-            body.push("fence.proxy.async.shared::cta;".into());
+        // The tensor cores of Hopper and Blackwell read shared memory through the async proxy, after these stores; the
+        // first meeting of Blackwell's also publishes the barrier its products complete, and its tensor memory.
+        if j == 0 && blackwell {
+            emit_barriers_published(&mut body, true, 1);
+        } else {
+            if matches!(dp_family, DpFamily::Tcgen05 { .. } | DpFamily::Wgmma) {
+                body.push("fence.proxy.async.shared::cta;".into());
+            }
+            body.push("bar.sync 0;".into());
         }
-        body.push("bar.sync 0;".into());
         if j == 0 && blackwell {
             body.extend([
                 "tcgen05.fence::after_thread_sync;".into(),

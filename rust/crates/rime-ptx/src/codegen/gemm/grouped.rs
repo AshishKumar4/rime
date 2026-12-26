@@ -28,7 +28,8 @@ use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
     GemmEpilogueScales, PlannedGemmKernel, TileRowSource, derive_gemm_plan_for_layout,
-    emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32, emit_epilogue_load_f32,
+    emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32, emit_barriers_published,
+    emit_epilogue_load_f32,
     emit_epilogue_store_f32, emit_gmm_unrouted_tail_fill, emit_load_block_scale_word, emit_load_epilogue_scales,
     emit_planar_snake_coords, emit_resolve_tile_row, emit_stage_kn_b_tile_to_smem,
     NMinorB, StageLayout, emit_stage_rowmajor_tile_to_smem, emit_step_scale_column, emit_step_scale_row,
@@ -1030,8 +1031,7 @@ fn build_gmm_hopper(
         staging.emit_bar_init(&mut body, s);
     }
     body.push("L_MBAR_DONE:".into());
-    body.push("fence.proxy.async.shared::cta;".into());
-    body.push("bar.sync 0;".into());
+    emit_barriers_published(&mut body, false, 1);
 
     body.push("setp.eq.u32 %p_prod, %r_wg, 0;".into());
     body.push("@!%p_prod bra L_CONSUMER;".into());
@@ -1789,10 +1789,12 @@ fn build_gmm_mma_sync(
             body.push(format!("mbarrier.init.shared::cta.b64 [%r_ebars + {off}], 1;"));
         }
         body.push("L_MBAR_DONE:".into());
-        if !ws_cp {
-            body.push("fence.proxy.async.shared::cta;".into());
+        // `cp.async` alone arrives on the barriers of a warp-specialized copy, which no proxy fence precedes.
+        if ws_cp {
+            body.push("bar.sync 0;".into());
+        } else {
+            emit_barriers_published(&mut body, false, 1);
         }
-        body.push("bar.sync 0;".into());
     }
     if let Some(unit_sf) = req.dtype.unit_scale_word() {
         body.push(format!("mov.b32 %r_sfa, 0x{unit_sf:08X};"));
@@ -4211,8 +4213,7 @@ fn build_tgmm_hopper(
         }
     }
     body.push("L_MBAR_DONE:".into());
-    body.push("fence.proxy.async.shared::cta;".into());
-    body.push("bar.sync 0;".into());
+    emit_barriers_published(&mut body, false, 1);
 
     // Each side's walk of the CTA's tiles: a tile's group, split, rows and columns, and its steps, those of its part
     // (`%r_kt`, none where the part is empty), which `steps` walks and leaves to `L_<p>T_NEXT`; past the last, `done`.
