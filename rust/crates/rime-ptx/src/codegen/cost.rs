@@ -124,14 +124,15 @@ fn products_of(dtype: MmaDType, flops: f64) -> Option<Work> {
 /// `mma.sync` ring loops overlap copies across the multi-stage ring; only serial fallback loops wait
 /// on each step's copy in series.
 fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFamily) -> Chain {
-    let steps = match req.kind {
+    let k_steps = match req.kind {
         GemmKernelKind::GroupedTgmm => {
             let m_per_g = req.m.div_ceil(req.groups.max(1));
             let split_rows = m_per_g.div_ceil(plan.splits.max(1));
-            f64::from(split_rows.div_ceil(plan.tile_k))
+            split_rows.div_ceil(plan.tile_k)
         }
-        _ => f64::from(req.k.div_ceil(plan.tile_k)),
+        _ => req.k.div_ceil(plan.tile_k),
     };
+    let steps = f64::from(k_steps);
     let columns = steps * f64::from(plan.tile_n);
     // A CTA stages its part of the tile's rows (a pair's, `cta_group::2`, half of each; a Hopper or
     // 1-CTA Blackwell dense one-M-tile TMA product's A box is `req.m` rows).
@@ -181,7 +182,10 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
             Chain { mma_products: steps, mma_columns: columns, ..Chain::default() }
         }
     };
-    match NonZeroU32::new(plan.stages) {
+    // A ring has no more loads in flight than the K-walk makes (`attention_work_with_grid`),
+    // and with one stage waits for each step in turn.
+    let effective_stages = plan.stages.min(k_steps);
+    match NonZeroU32::new(effective_stages) {
         Some(stages) if stages.get() > 1 => {
             Chain { copies: steps, copy_bytes: staged, stages, ..waited }
         }
@@ -360,13 +364,16 @@ pub fn gemm_plan_rank_key(
 type DenseGemmCacheKey = (GemmPlanRequest, NvidiaTargetFacts, (bool, u8), GemmReads);
 type TileTriple = (u32, u32, u32);
 
-/// How a tile's plan walks its K steps, the deeper ring and then the fewer steps first (`rank_dense_gemm_tiles`).
+/// How a tile's plan walks its K steps at a tie of rank keys: the deepest in-flight K depth
+/// `(stages * tile_k).min(req.k)` first (so fixed SMEM does not penalize wider K tiles for holding
+/// fewer, larger stages), then the fewer K steps (`rank_dense_gemm_tiles`).
 type KWalk = (std::cmp::Reverse<u32>, u32);
 
 struct RankedGemmTiles {
     own_err: Option<GemmPlanError>,
-    /// Legal tile overrides sorted stably by CM02 rank key, then by the deeper ring and the fewer K steps (`None`
-    /// denotes the planner's own un-overridden `req`, inserted first so it stands at a full tie).
+    /// Legal tile overrides sorted stably by CM02 rank key, then by the deepest in-flight K depth and
+    /// the fewer K steps (`None` denotes the planner's own un-overridden `req`, inserted first so it
+    /// stands at a full tie).
     tiles: Vec<Option<TileTriple>>,
 }
 
@@ -416,10 +423,16 @@ fn rank_dense_gemm_tiles(
             && ((req.k >= row_k && !plan.tile_k.is_multiple_of(row_k))
                 || b_swizzle.is_some_and(|swizzle| swizzle.bytes() < SwizzleMode::B64.bytes()))
     };
-    // At a tie the deeper ring ranks first, then the fewer K steps. A price counts a program's steps' waits (`chained`)
-    // only where they outlast its streaming, though each step hands a slot from producer to consumer and back: a few-row
-    // product's K tiles of 64 and 128 price alike, and an H100 ran a 64-row 4096 x 4096 one 1.24 times as long at 64.
-    let walk = |plan: &GemmLaunchPlan| -> KWalk { (std::cmp::Reverse(plan.stages), req.k.div_ceil(plan.tile_k)) };
+    // At a tie the deepest in-flight K depth `(stages * tile_k).min(req.k)` ranks first, then the fewer K steps.
+    // A price counts a program's steps' waits (`chained`) only where they outlast its streaming, though each step hands
+    // a slot from producer to consumer and back: a few-row product's K tiles of 64 and 128 price alike, and an H100 ran
+    // a 64-row 4096 x 4096 one 1.24 times as long at 64. Measuring in-flight K depth rather than raw stage count keeps
+    // wider K tiles from losing solely because a larger stage divides fixed SMEM into fewer slots, and capping by
+    // `req.k` stops unused stages past the K-loop trip count from skewing ties.
+    let walk = |plan: &GemmLaunchPlan| -> KWalk {
+        let in_flight_k = plan.stages.saturating_mul(plan.tile_k).min(req.k);
+        (std::cmp::Reverse(in_flight_k), req.k.div_ceil(plan.tile_k))
+    };
     let mut scored: Vec<(bool, f64, KWalk, Option<TileTriple>)> = Vec::new();
     let (own_err, own_tma) = match derive_gemm_plan_for_layout(req, *facts, b_layout, reads) {
         Ok((plan, b_swizzle)) => {
@@ -2103,9 +2116,9 @@ mod tests {
     }
 
     /// A decode's persistent products price K tiles of 64 and 128 alike on an H100, their steps' waits hidden in the price
-    /// under their streaming; at 64 a 64-row 4096 x 4096 product ran 1.24 times as long as at 128 with rings as deep,
-    /// each step a slot handed from producer to consumer and back. At a tie the deeper ring, then the fewer K steps, rank
-    /// first.
+    /// under their streaming; at 64 a 64-row 4096 x 4096 product ran 1.24 times as long as at 128 with equal in-flight K
+    /// depth, each step a slot handed from producer to consumer and back. At a tie the deepest in-flight K depth, then
+    /// the fewer K steps, rank first.
     #[test]
     fn a_tie_of_prices_takes_the_deeper_ring_then_the_fewer_k_steps() {
         let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
@@ -2114,14 +2127,20 @@ mod tests {
                 cheapest_gemm_request_for_layout(req, &h100, (true, 1), GemmReads::NONE, |_, _| Ok(())).unwrap();
             (gemm_plan_rank_key(&found, &plan, &h100, GemmReads::NONE).unwrap().unwrap(), plan)
         };
+        let mut saw_equal_price_tie = false;
         for (m, n, k) in [(8, 4096, 4096), (64, 4096, 4096), (64, 6144, 4096), (64, 24576, 4096), (128, 4096, 12288)] {
             let req = GemmPlanRequest { persistent: true, ..request(m, n, k) };
             let (key, found) = plan(req);
             let (shallow_key, shallow) = plan(GemmPlanRequest { requested_tile_k: 64, ..req });
             assert!(key <= shallow_key, "{m}x{n}x{k}: {key} over {shallow_key}");
+            if key == shallow_key {
+                saw_equal_price_tie = true;
+            }
+            let found_in_flight = found.stages.saturating_mul(found.tile_k).min(k);
+            let shallow_in_flight = shallow.stages.saturating_mul(shallow.tile_k).min(k);
             assert!(
-                found.tile_k > shallow.tile_k && (key < shallow_key || found.stages >= shallow.stages),
-                "{m}x{n}x{k}: {}x{}x{} at {} stages (key {key}), against {}x{}x{} at {} (key {shallow_key})",
+                found.tile_k > shallow.tile_k && (key < shallow_key || found_in_flight >= shallow_in_flight),
+                "{m}x{n}x{k}: {}x{}x{} at {} stages (in_flight_k={found_in_flight}, key {key}), against {}x{}x{} at {} (in_flight_k={shallow_in_flight}, key {shallow_key})",
                 found.tile_m,
                 found.tile_n,
                 found.tile_k,
@@ -2132,6 +2151,10 @@ mod tests {
                 shallow.stages
             );
         }
+        assert!(
+            saw_equal_price_tie,
+            "expected at least one equal-price decode shape to exercise the KWalk tie-break directly"
+        );
     }
 
     /// A staged operand's rows pass through its raw slot as they lie (`GemmReads`): a B read through a program from
