@@ -663,7 +663,6 @@ private theorem sinkhorn_work_spec
   apply WP.spec_bind hused
   intro used _
   step as ⟨i1, hi1⟩
-  simp only [lift, bind_ok]
   have hstride :
       (match U64.checked_div i1 used with
        | none => ok rounds
@@ -728,7 +727,6 @@ private theorem sinkhorn_ckpt_budget_loop0_spec
           split_ifs <;> simp only [WP.spec_ok]
         apply WP.spec_bind hpick
         rintro ⟨bc1, bw1, ba1⟩ _
-        dsimp only
         have hc1_fit : c'.val + (1#u32 : Std.U32).val ≤ U32.max := by
           have h1 : (1#u32 : Std.U32).val = 1 := rfl
           rw [U32.max_eq]; omega
@@ -775,7 +773,6 @@ private theorem sinkhorn_ckpt_budget_loop1_spec
           split_ifs <;> simp only [WP.spec_ok]
         apply WP.spec_bind hpick
         rintro ⟨bc1, bw1, ba1⟩ _
-        dsimp only
         have hc1_fit : c'.val + (1#u32 : Std.U32).val ≤ U32.max := by
           have h1 : (1#u32 : Std.U32).val = 1 := rfl
           rw [U32.max_eq]; omega
