@@ -1164,8 +1164,20 @@ impl Stage4FamilyPlan {
             _ => None,
         };
         let keys = !spec.surface.dq_only;
+        if spec.surface.dq_only && spec.surface.bias_grads {
+            return Err(EmitError::Plan(
+                "two-pass dq_only backward cannot compute key/point bias gradients without the key walk".into(),
+            ));
+        }
         let bias = bias_results(&spec);
-        let dq_surface = AttentionSurface { dq_only: false, ..spec.surface };
+        // Pass 0 (`BackwardDq`) never writes gathered bias gradients (only Pass 1 `BackwardDkvDq` writes scratch),
+        // so clear `bias_grads` on `dq_surface` whenever gathered to avoid sizing scratch off `dq_tile.block_kv`.
+        let dq_gathers = spec.surface.gathers_bias_grads();
+        let dq_surface = AttentionSurface {
+            dq_only: false,
+            bias_grads: spec.surface.bias_grads && !dq_gathers,
+            ..spec.surface
+        };
         let queries = if let Some((dq_bq, dq_bkv, dq_st)) = dq_tile {
             let q_spec = AttentionCodegenSpec {
                 symbol: format!("{}_dq", spec.symbol),
@@ -1196,7 +1208,12 @@ impl Stage4FamilyPlan {
                     ))
                 })?
         };
-        let mut passes = vec![(queries, std::iter::once(0).chain(bias.clone()).collect())];
+        let dq_results = if dq_gathers {
+            vec![0]
+        } else {
+            std::iter::once(0).chain(bias.clone()).collect()
+        };
+        let mut passes = vec![(queries, dq_results)];
         if keys {
             passes.push((spec, [1, 2].into_iter().chain(bias).collect()));
         }
@@ -1904,78 +1921,132 @@ fn build_family_plan(
                         && req_block_q == 0
                         && req_block_kv == 0
                         && req_stages == 0
-                        && !(surface.dq_only
-                            && surface.bias_grads
-                            && surface.bias != Some(Bias::Separable));
-                    let (chosen_req, derived) = match rank_pass(direction, surface, makes, true) {
-                        Ok(p) => p,
-                        Err(EmitError::Plan(err)) => {
-                            return Ok(Err(format!(
-                                "Stage 4 prefill attention planner declined: {err:?}"
-                            )));
-                        }
-                        Err(internal) => {
-                            return Err(emission_failure(COMPOSITE_ATTENTION, emit_reason(internal)));
-                        }
+                        && !(surface.dq_only && surface.bias_grads);
+                    let try_rank = |res| match res {
+                        Ok(p) => Ok(Ok(p)),
+                        Err(EmitError::Plan(err)) => Ok(Err(err)),
+                        Err(internal) => Err(emission_failure(COMPOSITE_ATTENTION, emit_reason(internal))),
                     };
-                    // R10: compare actual admitted one-pass atomic backward vs admitted stationary-dQ two-pass
-                    // schedule on CM02 (and rank Pass 0 BackwardDq independently on caller-requested two-pass).
-                    let mut final_plan = derived;
-                    if can_compete_two_pass {
-                        let surface_two = AttentionSurface { separate_dq: true, ..surface };
-                        let surface_dq = AttentionSurface { dq_only: false, ..surface_two };
-                        let t_one = attention_plan_seconds_with_grid(&chosen_req, &derived, grid_z, &facts)
-                            .ok()
-                            .flatten();
-                        let dq_cand = rank_pass(AttentionDirection::BackwardDq, surface_dq, stationary_dq_makes, false).ok();
-                        let dkv_cand = if surface.dq_only {
-                            None
-                        } else {
-                            let dkv_makes = BackwardMakes { adds_query_grads: false, ..makes };
-                            rank_pass(AttentionDirection::BackwardDkvDq, surface_two, dkv_makes, false).ok()
-                        };
-                        if let (Some(t_one), Some((req_dq, plan_dq))) = (t_one, dq_cand) {
-                            let t_dq = attention_plan_seconds_with_grid(&req_dq, &plan_dq, grid_z, &facts)
-                                .ok()
-                                .flatten();
-                            let t_dkv = match &dkv_cand {
-                                Some((req_dkv, plan_dkv)) => {
-                                    attention_plan_seconds_with_grid(req_dkv, plan_dkv, grid_z, &facts)
-                                        .ok()
-                                        .flatten()
-                                }
-                                None if surface.dq_only => Some(0.0),
-                                None => None,
-                            };
-                            if let (Some(t_dq), Some(t_dkv)) = (t_dq, t_dkv)
-                                && t_dq + t_dkv < t_one
-                            {
-                                surface = surface_two;
-                                if let Some((_, plan_dkv)) = dkv_cand {
-                                    dq_tile = Some((plan_dq.block_q, plan_dq.block_kv, plan_dq.stages));
-                                    final_plan = plan_dkv;
-                                } else {
-                                    final_plan = plan_dq;
-                                }
-                            }
+                    // Rank only the actual required passes: forced two-pass `dq_only` runs `BackwardDq` alone
+                    // (avoiding `attention/mod.rs`'s rejection of `BackwardDkvDq && dq_only && two_passes`),
+                    // declines `dq_only && bias_grads`, and never swallows fatal `EmitError::Internal`.
+                    let final_plan = if direction == AttentionDirection::BackwardDkvDq && two_passes(&surface) {
+                        if surface.dq_only && surface.bias_grads {
+                            return Ok(Err(
+                                "two-pass dq_only backward cannot compute key/point bias gradients without the key walk"
+                                    .into(),
+                            ));
                         }
-                    } else if direction == AttentionDirection::BackwardDkvDq
-                        && two_passes(&surface)
-                        && req_block_q == 0
-                        && req_block_kv == 0
-                        && req_stages == 0
-                    {
-                        let surface_dq = AttentionSurface { dq_only: false, ..surface };
-                        if let Ok((_, plan_dq)) =
-                            rank_pass(AttentionDirection::BackwardDq, surface_dq, stationary_dq_makes, false)
-                        {
-                            if surface.dq_only {
-                                final_plan = plan_dq;
-                            } else {
+                        let surface_dq = AttentionSurface {
+                            dq_only: false,
+                            bias_grads: surface.bias_grads && !surface.gathers_bias_grads(),
+                            ..surface
+                        };
+                        let pinned_dq = surface.dq_only;
+                        let (_, plan_dq) = match try_rank(rank_pass(
+                            AttentionDirection::BackwardDq,
+                            surface_dq,
+                            stationary_dq_makes,
+                            pinned_dq,
+                        ))? {
+                            Ok(p) => p,
+                            Err(err) => {
+                                return Ok(Err(format!("Stage 4 prefill attention planner declined: {err:?}")));
+                            }
+                        };
+                        if surface.dq_only {
+                            plan_dq
+                        } else {
+                            let (_, plan_dkv) = match try_rank(rank_pass(direction, surface, makes, true))? {
+                                Ok(p) => p,
+                                Err(err) => {
+                                    return Ok(Err(format!("Stage 4 prefill attention planner declined: {err:?}")));
+                                }
+                            };
+                            if req_block_q == 0 && req_block_kv == 0 && req_stages == 0 {
                                 dq_tile = Some((plan_dq.block_q, plan_dq.block_kv, plan_dq.stages));
                             }
+                            plan_dkv
                         }
-                    }
+                    } else if can_compete_two_pass {
+                        // R10: rank both legal schedules (preserving fatal internal errors) so two-pass can also
+                        // rescue shapes where the one-pass atomic plan declines, or win strictly on CM02 time.
+                        let one_res = try_rank(rank_pass(direction, surface, makes, true))?;
+                        let surface_two = AttentionSurface { separate_dq: true, ..surface };
+                        let surface_dq = AttentionSurface {
+                            dq_only: false,
+                            bias_grads: surface_two.bias_grads && !surface_two.gathers_bias_grads(),
+                            ..surface_two
+                        };
+                        let dq_res = try_rank(rank_pass(
+                            AttentionDirection::BackwardDq,
+                            surface_dq,
+                            stationary_dq_makes,
+                            false,
+                        ))?;
+                        let dkv_res = if surface.dq_only {
+                            Ok(None)
+                        } else {
+                            let dkv_makes = BackwardMakes { adds_query_grads: false, ..makes };
+                            try_rank(rank_pass(AttentionDirection::BackwardDkvDq, surface_two, dkv_makes, false))?
+                                .map(Some)
+                        };
+                        let two_res = match (dq_res, dkv_res) {
+                            (Ok(dq), Ok(dkv)) => Ok((dq, dkv)),
+                            (Err(e), _) | (_, Err(e)) => Err(e),
+                        };
+                        match (one_res, two_res) {
+                            (Ok((req_one, plan_one)), Ok(((req_dq, plan_dq), dkv_opt))) => {
+                                let t_one = attention_plan_seconds_with_grid(&req_one, &plan_one, grid_z, &facts)
+                                    .ok()
+                                    .flatten();
+                                let t_dq = attention_plan_seconds_with_grid(&req_dq, &plan_dq, grid_z, &facts)
+                                    .ok()
+                                    .flatten();
+                                let t_dkv = match &dkv_opt {
+                                    Some((req_dkv, plan_dkv)) => {
+                                        attention_plan_seconds_with_grid(req_dkv, plan_dkv, grid_z, &facts)
+                                            .ok()
+                                            .flatten()
+                                    }
+                                    None => Some(0.0),
+                                };
+                                if let (Some(t_one), Some(t_dq), Some(t_dkv)) = (t_one, t_dq, t_dkv)
+                                    && t_dq + t_dkv < t_one
+                                {
+                                    surface = surface_two;
+                                    if let Some((_, plan_dkv)) = dkv_opt {
+                                        dq_tile = Some((plan_dq.block_q, plan_dq.block_kv, plan_dq.stages));
+                                        plan_dkv
+                                    } else {
+                                        plan_dq
+                                    }
+                                } else {
+                                    plan_one
+                                }
+                            }
+                            (Ok((_, plan_one)), Err(_)) => plan_one,
+                            (Err(_), Ok(((_, plan_dq), dkv_opt))) => {
+                                surface = surface_two;
+                                if let Some((_, plan_dkv)) = dkv_opt {
+                                    dq_tile = Some((plan_dq.block_q, plan_dq.block_kv, plan_dq.stages));
+                                    plan_dkv
+                                } else {
+                                    plan_dq
+                                }
+                            }
+                            (Err(err), Err(_)) => {
+                                return Ok(Err(format!("Stage 4 prefill attention planner declined: {err:?}")));
+                            }
+                        }
+                    } else {
+                        match try_rank(rank_pass(direction, surface, makes, true))? {
+                            Ok((_, plan)) => plan,
+                            Err(err) => {
+                                return Ok(Err(format!("Stage 4 prefill attention planner declined: {err:?}")));
+                            }
+                        }
+                    };
                     (
                         final_plan.block_q,
                         final_plan.block_kv,
@@ -2812,20 +2883,22 @@ fn plan_stage4_family_composite_inner(
                 }
             }
         }
-        // A gathered gradient's passes add into the scratch from its zeros, which the sum then reads.
+        // A gathered gradient's bias-writing pass adds into the scratch from its zeros, which the sum then reads.
         let zeroed: Vec<ScratchZeroRegion> = gathered.iter().map(GatheredBias::zeroed).collect();
         let scratch_bindings: &[(u32, u64)] = if gathered.is_some() { &[(0, 0)] } else { &[] };
         let mut launch_plans: Vec<Stage4LaunchPlan<'_>> = planned
             .iter()
-            .enumerate()
-            .map(|(nth, (kernel, results))| Stage4LaunchPlan {
-                formal_abi: &kernel.formal_abi,
-                ptx_version: kernel.isa_plan.ptx_version,
-                operand_indices: &operands,
-                result_indices: results,
-                scratch_bindings,
-                free_scalars: &free_scalars,
-                zeroed_scratch_regions: if nth == 0 { &zeroed } else { &[] },
+            .map(|(kernel, results)| {
+                let uses_scratch = !kernel.formal_abi.scratch_specs.is_empty();
+                Stage4LaunchPlan {
+                    formal_abi: &kernel.formal_abi,
+                    ptx_version: kernel.isa_plan.ptx_version,
+                    operand_indices: &operands,
+                    result_indices: results,
+                    scratch_bindings: if uses_scratch { scratch_bindings } else { &[] },
+                    free_scalars: &free_scalars,
+                    zeroed_scratch_regions: if uses_scratch { &zeroed } else { &[] },
+                }
             })
             .collect();
         if let Some(gathered) = &gathered {
@@ -2899,17 +2972,21 @@ pub fn compile_stage4_family_kernel(
         let scratch_bindings: Vec<(u32, u64)> = gathered.iter().map(|_| (0, 0)).collect();
         let mut launches = passes
             .into_iter()
-            .enumerate()
-            .map(|(nth, (spec, results))| {
+            .map(|(spec, results)| {
                 let emitted = emit_attention_ptx_with_facts(&spec, facts)
                     .map_err(|err| emission_failure(plan.composite_name(), emit_reason(err)))?;
+                let uses_scratch = !emitted.formal_abi.scratch_specs.is_empty();
                 Ok(Stage4LaunchInput {
                     emitted,
                     operand_indices: operands.clone(),
                     result_indices: results,
-                    scratch_bindings: scratch_bindings.clone(),
+                    scratch_bindings: if uses_scratch { scratch_bindings.clone() } else { Vec::new() },
                     free_scalars: scalar_f32_bits.iter().map(|&bits| KernelParamBinding::ScalarF32Bits(bits)).collect(),
-                    zeroed_scratch_regions: gathered.iter().filter(|_| nth == 0).map(GatheredBias::zeroed).collect(),
+                    zeroed_scratch_regions: if uses_scratch {
+                        gathered.iter().map(GatheredBias::zeroed).collect()
+                    } else {
+                        Vec::new()
+                    },
                     use_pdl: plan.uses_pdl(),
                 })
             })
@@ -4758,6 +4835,232 @@ mod tests {
         if let Stage4FamilyPlan::Attention { surface, .. } = &mut bad_dq_tile {
             surface.separate_dq = false;
         }
-        assert!(Stage4FamilyPlan::decode(&bad_dq_tile.encode()).is_err());
+        // 4. `grads="dq"` + `bias="separable", bias_grads=true`: stationary `BackwardDq` writes only row sums,
+        //    so automatic R10 MUST stay one-pass (owning dQ + both separable bias grads) and forced two-pass
+        //    (`deterministic=true`) must decline cleanly rather than leaving the column gradient zeroed.
+        let sep_ops = |laid: bool, deterministic: bool| {
+            let mut ops = vec![
+                tensor(Dtype::Bf16, &[1, 256, 4, 64], laid),
+                tensor(Dtype::Bf16, &[1, 256, 4, 64], laid),
+                tensor(Dtype::Bf16, &[1, 256, 4, 64], laid),
+                tensor(Dtype::Bf16, &[1, 256, 4, 64], laid),
+                tensor(Dtype::F32, &[1, 4, 256], laid),
+                tensor(Dtype::F32, &[1, 4, 256], laid),
+                tensor(Dtype::F32, &[1, 4, 256], laid),
+            ];
+            if !deterministic {
+                ops.push(tensor(Dtype::F32, &[1, 256, 4, 64], laid)); // dQ_zeros
+            }
+            ops.extend([
+                tensor(Dtype::F32, &[1, 4, 256], laid), // bias_rows
+                tensor(Dtype::F32, &[1, 4, 256], laid), // bias_cols
+                tensor(Dtype::F32, &[1, 4, 256], laid), // dbias_rows_zeros
+                tensor(Dtype::F32, &[1, 4, 256], laid), // dbias_cols_zeros
+            ]);
+            ops
+        };
+        let sep_rets = |laid: bool| {
+            vec![
+                tensor(Dtype::F32, &[1, 256, 4, 64], laid),
+                tensor(Dtype::F32, &[1, 4, 256], laid),
+                tensor(Dtype::F32, &[1, 4, 256], laid),
+            ]
+        };
+        let sep_auto = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION.into(),
+            composite_version: 1,
+            target: h100,
+            operands: sep_ops(false, false),
+            results: sep_rets(false),
+            attrs: vec![
+                ("direction".into(), AttrValue::Str("backward".into())),
+                ("grads".into(), AttrValue::Str("dq".into())),
+                ("layout".into(), AttrValue::Str("bshd".into())),
+                ("heads".into(), AttrValue::I64(4)),
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(0.125)),
+                ("bias".into(), AttrValue::Str("separable".into())),
+                ("bias_grads".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(sep_plan) = plan_region(&sep_auto).expect("sep dq_only auto plan") else {
+            panic!("expected one-pass dq_only + separable bias_grads accepted");
+        };
+        let Stage4FamilyPlan::Attention { surface: sep_surf, .. } =
+            Stage4FamilyPlan::decode(&sep_plan.backend_config).unwrap()
+        else {
+            panic!("expected Attention plan");
+        };
+        assert!(!sep_surf.separate_dq, "dq_only + separable bias_grads must stay one-pass so both row and col bias grads are written");
+        assert_eq!(sep_plan.output_aliases.len(), 3, "one-pass owns dQ + dbias_rows + dbias_cols");
+
+        let mut sep_det = sep_auto;
+        sep_det.operands = sep_ops(false, true);
+        sep_det.attrs.push(("deterministic".into(), AttrValue::Bool(true)));
+        assert!(
+            matches!(plan_region(&sep_det).unwrap(), PlanOutcome::Declined(_)),
+            "forced deterministic dq_only + bias_grads must decline cleanly"
+        );
+
+        // 5. Forced two-pass `grads="dq", deterministic=true` (no bias_grads) ranks `BackwardDq` directly
+        //    instead of hitting `BackwardDkvDq && dq_only && two_passes`, emits 1 launch and compiles cleanly.
+        let det_dq_ops = |laid: bool| {
+            vec![
+                tensor(Dtype::Bf16, &[1, 256, 4, 64], laid),
+                tensor(Dtype::Bf16, &[1, 256, 4, 64], laid),
+                tensor(Dtype::Bf16, &[1, 256, 4, 64], laid),
+                tensor(Dtype::Bf16, &[1, 256, 4, 64], laid),
+                tensor(Dtype::F32, &[1, 4, 256], laid),
+                tensor(Dtype::F32, &[1, 4, 256], laid),
+                tensor(Dtype::F32, &[1, 4, 256], laid),
+            ]
+        };
+        let det_dq_rets = |laid: bool| vec![tensor(Dtype::F32, &[1, 256, 4, 64], laid)];
+        let det_dq_req = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION.into(),
+            composite_version: 1,
+            target: h100,
+            operands: det_dq_ops(false),
+            results: det_dq_rets(false),
+            attrs: vec![
+                ("direction".into(), AttrValue::Str("backward".into())),
+                ("grads".into(), AttrValue::Str("dq".into())),
+                ("layout".into(), AttrValue::Str("bshd".into())),
+                ("heads".into(), AttrValue::I64(4)),
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(0.125)),
+                ("deterministic".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(det_dq_plan) = plan_region(&det_dq_req).expect("det dq_only plan") else {
+            panic!("forced deterministic dq_only (no bias_grads) must plan via BackwardDq directly");
+        };
+        assert!(det_dq_plan.output_aliases.is_empty());
+        let det_dq_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: det_dq_plan.backend_config,
+            target: h100,
+            operands: det_dq_ops(true),
+            results: det_dq_rets(true),
+            output_aliases: det_dq_plan.output_aliases,
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .expect("det dq_only compile");
+        assert_eq!(det_dq_compiled.launches.len(), 1);
+
+        // 6. Ordered query-shared band bias (`deterministic=true, Band{queries:false}`): when `dq_tile.block_kv`
+        //    is smaller than `dkv.block_kv` (64 vs 128), Pass 0 (`BackwardDq`) carries zero scratch specs and Pass 1
+        //    (`BackwardDkvDq`, the actual bias writer) owns the scratch binding cleanly.
+        let band_ops = |laid: bool| {
+            vec![
+                tensor(Dtype::Bf16, &[1, 256, 4, 64], laid),
+                tensor(Dtype::Bf16, &[1, 256, 4, 64], laid),
+                tensor(Dtype::Bf16, &[1, 256, 4, 64], laid),
+                tensor(Dtype::Bf16, &[1, 256, 4, 64], laid),
+                tensor(Dtype::F32, &[1, 4, 256], laid),
+                tensor(Dtype::F32, &[1, 4, 256], laid),
+                tensor(Dtype::F32, &[1, 4, 256], laid),
+                tensor(Dtype::F32, &[1, 4, 1, 32], laid), // query-shared band bias
+                tensor(Dtype::S32, &[1, 256], laid),       // band origins
+                tensor(Dtype::F32, &[1, 4, 1, 32], laid), // dbias_zeros
+            ]
+        };
+        let band_rets = |laid: bool| {
+            vec![
+                tensor(Dtype::F32, &[1, 256, 4, 64], laid),
+                tensor(Dtype::F32, &[1, 256, 4, 64], laid),
+                tensor(Dtype::F32, &[1, 256, 4, 64], laid),
+                tensor(Dtype::F32, &[1, 4, 1, 32], laid),
+            ]
+        };
+        let band_req = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION.into(),
+            composite_version: 1,
+            target: h100,
+            operands: band_ops(false),
+            results: band_rets(false),
+            attrs: vec![
+                ("direction".into(), AttrValue::Str("backward".into())),
+                ("layout".into(), AttrValue::Str("bshd".into())),
+                ("heads".into(), AttrValue::I64(4)),
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(0.125)),
+                ("bias".into(), AttrValue::Str("band".into())),
+                ("bias_grads".into(), AttrValue::Bool(true)),
+                ("deterministic".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(band_plan) = plan_region(&band_req).expect("ordered band two-pass plan") else {
+            panic!("expected deterministic query-shared band backward accepted");
+        };
+        let band_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: band_plan.backend_config,
+            target: h100,
+            operands: band_ops(true),
+            results: band_rets(true),
+            output_aliases: band_plan.output_aliases,
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .expect("ordered band two-pass compile with independent dq_tile");
+        assert_eq!(band_compiled.launches.len(), 3, "BackwardDq + BackwardDkvDq + gathered_bias_sum");
+
+        // Explicitly pin mismatched `dq_tile.block_kv = 64` vs `dkv.block_kv = 128` on ordered shared-band bias:
+        // verifies Pass 0 has zero scratch specs and does not demand `ceil(seq_kv / 64)` against dKV's `ceil(seq_kv / 128)`.
+        let mismatched_band = Stage4FamilyPlan::Attention {
+            target_sm: TargetSm::Sm90a,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: 64,
+            block_kv: 128,
+            head_dim: 64,
+            value_dim: 64,
+            surface: AttentionSurface {
+                layout: AttentionLayout::Bshd,
+                heads: 4,
+                bias: Some(Bias::Band { width: 32, rows: true, heads: true, queries: false, origin_rows: true }),
+                bias_grads: true,
+                deterministic: true,
+                ..AttentionSurface::default()
+            },
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: SwizzleMode::B128,
+            scale_log2e_bits: (0.125f32 * std::f32::consts::LOG2_E).to_bits(),
+            softcap_val_bits: None,
+            fill_bits: None,
+            kv_splits: 1,
+            packed_heads: 1,
+            dq_tile: Some((64, 64, 2)),
+        };
+        let mb_facts = device_facts(TargetSm::Sm90a, h100.smem_per_block_optin, h100.sm_count).unwrap();
+        let mb_cfg = mismatched_band.encode();
+        let (mb_passes, mb_gathered) = mismatched_band.attention_launches(&mb_cfg, mb_facts, &band_ops(true)).unwrap();
+        assert_eq!(mb_passes.len(), 2);
+        let mb_dq_abi = plan_attention_with_facts(&mb_passes[0].0, mb_facts).unwrap().formal_abi;
+        let mb_dkv_abi = plan_attention_with_facts(&mb_passes[1].0, mb_facts).unwrap().formal_abi;
+        assert!(mb_dq_abi.scratch_specs.is_empty(), "Pass 0 BackwardDq must bind no gathered-bias scratch");
+        assert_eq!(mb_dkv_abi.scratch_specs.len(), 1);
+        let mb_gathered = mb_gathered.expect("ordered band gathers bias grads");
+        let mb_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: crate::stage4_bridge::encode_scratch_envelope(&mb_gathered.scratch(), &mb_cfg).unwrap(),
+            target: h100,
+            operands: band_ops(true),
+            results: band_rets(true),
+            output_aliases: mb_gathered.aliases(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .expect("mismatched dq_bkv=64 / dkv_bkv=128 ordered band compiles cleanly");
+        assert_eq!(mb_compiled.launches.len(), 3);
     }
 }

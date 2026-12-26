@@ -810,8 +810,9 @@ fn backward_attention_work_with_grid(
         1.0
     };
     // Contraction widths per (block_q * block_kv) tile: S (D) + dP (Dv) + dV (Dv) + dK (D) + dQ (D).
-    // When Blackwell splits a key tile across 2 CTAs (one for dV, one for dK+dQ), both CTAs run S, dP, and softmax.
-    let score_widths = split_ctas * (head_cols + value_cols * if req.split_grads { 2.0 } else { 1.0 });
+    // When Blackwell splits a key tile across 2 CTAs (dV CTA vs dK+dQ CTA), the dV CTA skips dP (`bwd.rs`),
+    // so only S (`head_cols`), softmax, and staging run on both CTAs.
+    let score_widths = split_ctas * head_cols + value_cols * if req.split_grads { 2.0 } else { 1.0 };
     let key_widths = if makes.key_grads {
         head_cols + value_cols * if req.split_grads { 2.0 } else { 1.0 }
     } else {
