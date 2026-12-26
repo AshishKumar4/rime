@@ -18,15 +18,12 @@ use rime_pjrt::kernel::{Kernel, Launch};
 use rime_pjrt::program::{Binary, Shape, Space};
 use rime_pjrt::{Backend, Element, Error};
 use rime_runtime::cuda_core::{Context, DeviceAllocation, DriverError, RawDeviceBuffer, sys};
-use rime_runtime::{BufferContract, BufferDType, Gpu, Graph, Host, RuntimeError, Scalar, Staging, Step, Stream, Tensor};
+use rime_runtime::{BufferContract, BufferDType, Gpu, Graph, Host, RuntimeError, Scalar, Step, Stream, Tensor};
 use rime_runtime::{Cancellation, Collective, Communicator, CommunicatorId, Index, Kernel as LoadedKernel, Ragged, Reduction, Value};
 use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
 /// The PTX that every driver takes which `rime-runtime` runs on, those of CUDA 13.
 const DRIVER_PTX: (u16, u16) = (9, 0);
-
-/// Bytes of a page of the host's memory, which the driver pins at least.
-const PAGE: usize = 4096;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // Nothing here panics halfway through a change, so what a panicking thread leaves is whole.
@@ -61,8 +58,6 @@ struct Device {
     work: Arc<Mutex<Stream>>,
     reads: Mutex<Stream>,
     ends: Ends,
-    /// The host's pinned memory that copies to the host went through and have let go of, for the next to take.
-    staging: Mutex<Vec<Staging>>,
 }
 
 /// Waits for work that ends in the order it is added, and says when each does.
@@ -108,7 +103,6 @@ impl Device {
             work: Arc::new(Mutex::new(gpu.stream()?)),
             reads: Mutex::new(gpu.stream()?),
             ends: Ends::new(ordinal)?,
-            staging: Mutex::new(Vec::new()),
             gpu,
         })
     }
@@ -127,18 +121,6 @@ impl Device {
             }
             Ok(())
         })
-    }
-
-    /// Pinned memory of the host for a copy of `len` bytes from the device: one that a copy before let go of, or new,
-    /// of as many bytes as a page at least, and a power of two, so that copies of other sizes take it again.
-    fn staging(&self, len: usize) -> Result<Staging, Error> {
-        let mut free = lock(&self.staging);
-        let fits = free.iter().enumerate().filter(|(_, buffer)| buffer.len() >= len);
-        if let Some((at, _)) = fits.min_by_key(|(_, buffer)| buffer.len()) {
-            return Ok(free.swap_remove(at));
-        }
-        drop(free);
-        self.gpu.staging(len.max(PAGE).next_power_of_two()).map_err(failed)
     }
 
     /// What to compile for it.
@@ -362,44 +344,42 @@ impl Memory for CudaMemory {
         let Some(tensor) = &self.tensor else {
             return Ok(Event::over(Ok(())));
         };
-        let mut staging = self.device.staging(bytes.len())?;
+        let mut staging = self.device.gpu.transfer_staging(bytes.len()).map_err(failed)?;
         let mut work = lock(&self.device.work);
         #[allow(unsafe_code)]
-        // SAFETY: staging is returned to the pool only after its marker succeeds.
+        // SAFETY: the pool releases storage only after every DMA submission lets it go.
         unsafe { staging.upload(&mut work, tensor, bytes) }.map_err(failed)?;
-        let marker = work.mark().map_err(failed)?;
-        let device = Arc::clone(&self.device);
-        self.device.ends.add(move || {
-            marker.wait().map_err(failed)?;
-            lock(&device.work).release_finished().map_err(failed)?;
-            lock(&device.staging).push(staging);
-            Ok(())
-        })
+        self.device.end_of(&mut work, &[], None)
     }
 
     fn read(&self, at: usize, into: &mut [u8]) -> Result<(), Error> {
-        let Some(tensor) = &self.tensor else {
+        if into.is_empty() {
             return Ok(());
-        };
-        let staging = self.device.staging(into.len())?;
+        }
+        let tensor = self.tensor.as_ref().ok_or_else(|| Error::invalid("a read past an empty buffer"))?;
+        let staging = self.device.gpu.transfer_staging(into.len()).map_err(failed)?;
         let mut stream = lock(&self.device.reads);
         staging.copy_from(&mut stream, tensor, at, into.len()).map_err(failed)?;
         stream.synchronize().map_err(failed)?;
         #[allow(unsafe_code)]
         // SAFETY: the stream has completed the copy of exactly these bytes.
         into.copy_from_slice(unsafe { staging.bytes(into.len()) });
-        lock(&self.device.staging).push(staging);
         Ok(())
     }
 
     /// The copy goes on the device's work, after what makes the bytes and before what comes later, into pinned memory
     /// of the host, and the device's thread that says when work ends gives them to `then` once it has.
     fn read_then(&self, at: usize, len: usize, after: &Event, then: Then) -> Result<Event, Error> {
-        let Some(tensor) = &self.tensor else {
-            then(&[]);
-            return Ok(Event::over(Ok(())));
-        };
-        let staging = self.device.staging(len)?;
+        if len == 0 {
+            let done = Event::default();
+            let ready = done.clone();
+            after.on_over(move |result| {
+                ready.set(result.map(|()| then(&[])));
+            });
+            return Ok(done);
+        }
+        let tensor = self.tensor.as_ref().ok_or_else(|| Error::invalid("a read past an empty buffer"))?;
+        let staging = self.device.gpu.transfer_staging(len).map_err(failed)?;
         let mut work = lock(&self.device.work);
         staging.copy_from(&mut work, tensor, at, len).map_err(failed)?;
         let marker = work.mark().map_err(failed)?;
@@ -414,7 +394,6 @@ impl Memory for CudaMemory {
                 // SAFETY: the copy into it is done: the work is past the marker after it.
                 let bytes = unsafe { staging.bytes(len) };
                 then(bytes);
-                lock(&device.staging).push(staging);
             }
             copied
         })
@@ -671,8 +650,12 @@ impl Writer<'_> {
         values: &mut [Option<Value>],
     ) -> Result<(), RuntimeError> {
         for operation in operations {
-            for tensor in operation.reads.iter().chain(&operation.writes) {
-                self.viewed(step, values, *tensor)?;
+            // Loop summaries order storage, but consume no operands. Bind
+            // views at their real use, after the owning frame has opened.
+            if !matches!(operation.action, Action::Loop { .. }) {
+                for tensor in operation.reads.iter().chain(&operation.writes) {
+                    self.viewed(step, values, *tensor)?;
+                }
             }
             let of = |tensors: &[usize]| tensors.iter().filter_map(|tensor| values[*tensor]).collect::<Vec<Value>>();
             let (reads, writes) = (of(&operation.reads), of(&operation.writes));
@@ -1433,14 +1416,22 @@ mod tests {
         }
 
         /// Elements side by side of an argument, from a byte any tensor may start at, are read where the argument is:
-        /// a view of it, made of where it is in each run, here two runs of two arguments.
+        /// a view of it, made of where it is in each run. A view of a branch's private update
+        /// has to wait for the branch's own storage before it can be bound.
         #[test]
         #[ignore = "it needs a device that runs programs, as nvgpu-lean's do"]
         fn a_program_reads_elements_side_by_side_where_its_argument_is() {
             let program = r#""builtin.module"() ({
-  "func.func"() <{function_type = (tensor<4096xf32>) -> tensor<1024xf32>, sym_name = "main", sym_visibility = "public"}> ({
-  ^bb0(%arg0: tensor<4096xf32>):
-    %0 = "stablehlo.slice"(%arg0) <{limit_indices = array<i64: 1088>, start_indices = array<i64: 64>, strides = array<i64: 1>}> : (tensor<4096xf32>) -> tensor<1024xf32>
+  "func.func"() <{function_type = (tensor<4096xf32>, tensor<64xf32>, tensor<i32>, tensor<i32>) -> tensor<1024xf32>, sym_name = "main", sym_visibility = "public"}> ({
+  ^bb0(%arg0: tensor<4096xf32>, %patch: tensor<64xf32>, %at: tensor<i32>, %which: tensor<i32>):
+    %0 = "stablehlo.case"(%which) ({
+      %1 = "stablehlo.slice"(%arg0) <{limit_indices = array<i64: 1088>, start_indices = array<i64: 64>, strides = array<i64: 1>}> : (tensor<4096xf32>) -> tensor<1024xf32>
+      "stablehlo.return"(%1) : (tensor<1024xf32>) -> ()
+    }, {
+      %2 = "stablehlo.dynamic_update_slice"(%arg0, %patch, %at) : (tensor<4096xf32>, tensor<64xf32>, tensor<i32>) -> tensor<4096xf32>
+      %3 = "stablehlo.slice"(%2) <{limit_indices = array<i64: 1088>, start_indices = array<i64: 64>, strides = array<i64: 1>}> : (tensor<4096xf32>) -> tensor<1024xf32>
+      "stablehlo.return"(%3) : (tensor<1024xf32>) -> ()
+    }) : (tensor<i32>) -> tensor<1024xf32>
     "func.return"(%0) : (tensor<1024xf32>) -> ()
   }) : () -> ()
 }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
@@ -1448,14 +1439,22 @@ mod tests {
             let program = client.compile(program.as_bytes(), &[]).expect("a program");
             assert!(program.compiled().tensors.iter().any(|tensor| tensor.within.is_some()), "a view of the argument");
             let words = |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|val| val.to_le_bytes()).collect() };
-            for first in [0.0, 0.5] {
-                let all: Vec<f32> = (0..4096).map(|at| at as f32 + first).collect();
+            let scalar = |word: i32| {
+                let shape = Shape { element: Element::S32, dims: vec![] };
+                client.buffer(0, Space::Device, shape, &word.to_le_bytes()).unwrap()
+            };
+            let small = Shape { element: Element::F32, dims: vec![64] };
+            let patch = client.buffer(0, Space::Device, small, &words(&[-7.0; 64])).unwrap();
+            for (first, branch) in [(0.0, 0), (0.5, 1), (1.5, 0)] {
+                let mut all: Vec<f32> = (0..4096).map(|at| at as f32 + first).collect();
                 let shape = Shape { element: Element::F32, dims: vec![4096] };
                 let given = client.buffer(0, Space::Device, shape, &words(&all)).expect("a buffer");
-                let (results, end) = program.execute(&[&given], &[], &[]).expect("a run").remove(0);
+                let args = [&given, &patch, &scalar(73), &scalar(branch)];
+                let (results, end) = program.execute(&args, &[], &[]).expect("a run").remove(0);
                 end.wait().expect("results");
                 let mut bytes = vec![0; 4096];
                 results[0].read(0, &mut bytes).expect("its bytes");
+                if branch != 0 { all[73..137].fill(-7.0); }
                 assert!(bytes == words(&all[64..1088]), "from {first}");
             }
         }

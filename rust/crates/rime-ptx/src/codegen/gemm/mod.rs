@@ -2488,23 +2488,23 @@ mod tests {
         // Both packed U8[128,128] and native F4E2M1Fn[128,256] must require sfa/sfb [*, 16].
         let a = buf2(Bt::F4E2M1Fn, 128, 256);
         let scales = buf2(Bt::U8, 128, 16);
-        let work = crate::codegen::protocol::emitted_work(
-            (&k.module.kernels[0], k.turns), &k.formal_abi, TargetSm::Sm100a,
-            (&[a, a, scales, scales], &[buf2(Bt::Bf16, 128, 128)]), &[],
+        let measured = crate::codegen::floor::Evidence::of(
+            &k, &[a, a, scales, scales], &[buf2(Bt::Bf16, 128, 128)], &[],
         ).unwrap();
         let macs = u64::from(plan.tile_m) * u64::from(plan.tile_n) * 256
             * u64::from(grid[0]) * u64::from(grid[1]);
-        assert_eq!(work.macs.get(&4), Some(&macs));
-        let shape = crate::codegen::floor::LaunchShape {
-            ctas: u64::from(grid[0]) * u64::from(grid[1]),
-            threads: k.threads_per_block, smem_bytes: k.smem_bytes,
-        };
-        let floor = crate::codegen::floor::emitted_floor(TargetSm::Sm100a, &work, shape).unwrap();
-        let cap = rime_facts::bounds::SkuBounds::for_sku("b200").unwrap().tensor_macs_4.unwrap().capacity;
-        let active = rime_facts::bounds::Capacity { instances: shape.ctas.into(), ..cap };
-        assert!(floor.terms.iter().any(|term| matches!(term.demand,
+        assert_eq!(measured.work.macs.get(&4), Some(&macs));
+        let limits = rime_facts::bounds::SkuBounds::for_sku("b200").unwrap();
+        let cap = limits.tensor_macs_4.as_ref().unwrap().capacity;
+        let active = rime_facts::bounds::Capacity { instances: measured.shape.ctas.into(), ..cap };
+        assert!(measured.bound.terms.iter().any(|term| matches!(term.demand,
             rime_facts::bounds::Demand::Rate(cap, n) if cap == active && n == u128::from(macs)
         )));
+        let secs = crate::codegen::cost::gemm_plan_seconds(&req, &plan, &facts, GemmReads::NONE).unwrap().unwrap();
+        let quoted = (secs * limits.clock_mhz as f64 * 1e6).ceil() as u128;
+        let choice = crate::codegen::floor::certify_choice(&[(&measured, quoted)], 0).unwrap();
+        assert!(choice.lower >= active.min_cycles(macs.into()).unwrap());
+        assert!(choice.price >= quoted);
         for (in_dt, in_k) in [(Bt::U8, 128u64), (Bt::F4E2M1Fn, 256u64)] {
             validate_stage4_launch_against_abi(
                 &k.formal_abi,

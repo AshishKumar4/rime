@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::AttentionMask;
+use rime_ptx::codegen::recurrence::RECURRENCE_CHUNK;
 use rime_ptx::codegen::abi::FormalKernelAbi;
 use rime_ptx::codegen::tma::BufferContract;
 use rime_fusion::deterministic_splits;
@@ -16,8 +17,10 @@ use rime_xla::plan::{PlanOutcome, plan_region};
 use rime_xla::stage4_attention::{Stage4AttentionKind as Attention, Stage4AttentionPlan, is_stage4_attention_composite};
 use rime_xla::stage4_recurrence::{Stage4RecurrenceKind as Recurrence, Stage4RecurrencePlan, is_stage4_recurrence_composite};
 use rime_xla::schema::{COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_VERSION, SUMMED_IN_NO_ORDER, SUMMED_IN_PARTS};
-use rime_xla::stage4_gemm::{COMPOSITE_STAGE4_GEMM, GemmWork, stage4_gemm_work};
-use rime_xla::stage4_gemm_ext::COMPOSITE_BATCHED_GEMM;
+use rime_xla::stage4_gemm::{COMPOSITE_STAGE4_GEMM, GemmWork, Stage4GemmPlan, is_stage4_gemm_composite, stage4_gemm_work};
+use rime_xla::stage4_gemm_ext::{
+    COMPOSITE_BATCHED_GEMM, Stage4GemmExtKind, Stage4GemmExtPlan, is_stage4_gemm_ext_composite,
+};
 use rime_xla::wire::{
     AttrValue, CompileKernelRequest, DeviceTarget, Dtype, RegionPlanRequest, RegionPlanResponse, ScratchZeroRegion,
     TensorDesc,
@@ -400,7 +403,7 @@ impl Kernel {
             return Ok(Found::Loops);
         }
         let RegionPlanRequest { operands, results, target, .. } = request;
-        let (products, turns) = work_of(&name, &plan.backend_config, &operands, &results)
+        let (products, turns) = work_of(&name, &plan.backend_config, &operands)
             .map_err(|why| Error::internal(format!("{name}: {why}")))?;
         let updates = plan.output_aliases.iter();
         let updates = updates.map(|alias| (alias.result_index as usize, alias.operand_index as usize)).collect();
@@ -423,16 +426,29 @@ impl Kernel {
 
 /// Logical multiply-adds on tensor cores and on CUDA cores. These are for
 /// the overlap schedule. A tile's padding is not part of a logical product.
-fn work_of(name: &str, config: &[u8], operands: &[TensorDesc], results: &[TensorDesc]) -> Result<(f64, f64), XlaError> {
+fn work_of(name: &str, config: &[u8], operands: &[TensorDesc]) -> Result<(f64, f64), XlaError> {
+    use rime_xla::schema::{COMPOSITE_LINEAR_CE_MERGE, COMPOSITE_SPLITK_GEMV_MERGE};
     let products = match name {
-        COMPOSITE_STAGE4_GEMM | COMPOSITE_BATCHED_GEMM | COMPOSITE_GROUPED_GMM => {
-            let rows = results[0].dims.iter().product::<u64>();
-            rows as f64 * *operands[0].dims.last().expect("a product has a depth") as f64
+        COMPOSITE_SPLITK_GEMV_MERGE | COMPOSITE_LINEAR_CE_MERGE => {
+            return Ok((0.0, operands.iter().map(|op| op.dims.iter().product::<u64>() as f64).sum()));
         }
-        // The groups partition the rows over which AᵀB reduces, even
-        // though the output has a distinct matrix for each group.
-        COMPOSITE_GROUPED_TGMM => {
-            operands[0].dims[0] as f64 * results[0].dims[1] as f64 * results[0].dims[2] as f64
+        // The plan restores packed depths and pre-gate widths. In both
+        // grouped directions its rows already count every group's tokens.
+        _ if is_stage4_gemm_composite(name) => {
+            let req = Stage4GemmPlan::decode(config)?.req;
+            f64::from(req.m) * f64::from(req.n) * f64::from(req.k)
+        }
+        _ if is_stage4_gemm_ext_composite(name) => {
+            match Stage4GemmExtPlan::decode(config)?.kind {
+                Stage4GemmExtKind::BatchedGemm { batch, m, n, k, .. } =>
+                    f64::from(batch) * f64::from(m) * f64::from(n) * f64::from(k),
+                Stage4GemmExtKind::Syrk { m, k, .. } =>
+                    f64::from(m) * (f64::from(m) + 1.0) * f64::from(k) / 2.0,
+                Stage4GemmExtKind::ChainedGemm { m, k, num_outputs, n_dims, .. } => {
+                    let columns: f64 = n_dims[..usize::from(num_outputs)].iter().copied().map(f64::from).sum();
+                    f64::from(m) * f64::from(k) * columns
+                }
+            }
         }
         _ if is_stage4_attention_composite(name) => {
             let p = Stage4AttentionPlan::decode(config)?;
@@ -461,15 +477,20 @@ fn work_of(name: &str, config: &[u8], operands: &[TensorDesc], results: &[Tensor
         }
         _ if is_stage4_recurrence_composite(name) => {
             let p = Stage4RecurrencePlan::decode(config)?;
-            let [b, h, t, k, v, c] =
-                [p.batch, p.num_heads, p.seq_len, p.key_dim, p.value_dim, p.requested_chunk_size].map(f64::from);
+            // Zero is an omitted request. A packed table has a row per
+            // chunk, including any padding needed between documents.
+            let chunk = match p.requested_chunk_size {
+                0 => RECURRENCE_CHUNK,
+                size => size,
+            };
+            let [b, h, t, k, v, c] = [p.batch, p.num_heads, p.seq_len, p.key_dim, p.value_dim, chunk].map(f64::from);
             let state = k * v;
-            let rows = b * h * t;
+            let rows = b * h * if p.chunks == 0 { t } else { c * f64::from(p.chunks) };
             let delta = f64::from(u8::from(p.delta_rule));
             let work = match p.kind {
                 Recurrence::DepthwiseConv1dFwd | Recurrence::DepthwiseConv1dBwd => {
                     let passes = if p.kind == Recurrence::DepthwiseConv1dFwd { 1.0 } else { 2.0 };
-                    return Ok((0.0, passes * rows * f64::from(p.conv_width)));
+                    return Ok((0.0, passes * rows * v * f64::from(p.conv_width)));
                 }
                 Recurrence::RecurrentStep | Recurrence::RecurrentStepPool | Recurrence::RecurrentStepStaged =>
                     return Ok((0.0, rows * state * (2.0 + delta))),
@@ -488,4 +509,44 @@ fn work_of(name: &str, config: &[u8], operands: &[TensorDesc], results: &[Tensor
         _ => 0.0,
     };
     Ok((products, 0.0))
+}
+
+#[test]
+fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
+    use rime_xla::schema::{COMPOSITE_DEPTHWISE_CONV1D_FWD, COMPOSITE_RECURRENCE_CHUNK_WU};
+
+    let tensor = |dtype, dims: &[u64]| TensorDesc { dtype, dims: dims.to_vec(), minor_to_major: row_major(dims.len()) };
+    let tokens = |width| tensor(Dtype::Bf16, &[2, 100, 2, width]);
+    let gates = || tensor(Dtype::F32, &[2, 100, 2]);
+    let mut request = RegionPlanRequest {
+        composite_name: COMPOSITE_RECURRENCE_CHUNK_WU.into(),
+        composite_version: COMPOSITE_VERSION,
+        target: crate::fuse::tests::B200,
+        operands: vec![tokens(128), tokens(128), gates(), gates()],
+        results: vec![tokens(128), tokens(128), tokens(RECURRENCE_CHUNK.into())],
+        attrs: vec![("decay".into(), AttrValue::Str("per_head".into()))],
+        has_inplace_accumulator: false,
+    };
+    let work = |req: &RegionPlanRequest| {
+        let PlanOutcome::Accepted(plan) = plan_region(req).unwrap() else { panic!("no plan for {}", req.composite_name) };
+        work_of(&req.composite_name, &plan.backend_config, &req.operands).unwrap()
+    };
+    let implicit = work(&request);
+    request.attrs.push(("requested_chunk_size".into(), AttrValue::I64(RECURRENCE_CHUNK.into())));
+    assert_eq!(implicit, work(&request));
+    assert!(implicit.0 > 0.0);
+    // A packed gate halves the output width and keeps both products.
+    let input = tensor(Dtype::Bf16, &[256, 256]);
+    request.composite_name = COMPOSITE_STAGE4_GEMM.into();
+    request.operands = vec![input.clone(), tensor(Dtype::Bf16, &[512, 256])];
+    request.results = vec![input];
+    request.attrs = vec![("epilogue".into(), AttrValue::Str("swiglu".into()))];
+    assert_eq!(work(&request), (256.0 * 512.0 * 256.0, 0.0));
+    // Each token has one independent four-tap product per channel.
+    request.composite_name = COMPOSITE_DEPTHWISE_CONV1D_FWD.into();
+    let x = tensor(Dtype::Bf16, &[2, 64, 256]);
+    request.operands = vec![x.clone(), tensor(Dtype::F32, &[256, 4])];
+    request.results = vec![x];
+    request.attrs.clear();
+    assert_eq!(work(&request), (0.0, 2.0 * 64.0 * 256.0 * 4.0));
 }

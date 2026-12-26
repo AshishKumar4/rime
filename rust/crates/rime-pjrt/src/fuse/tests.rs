@@ -2940,16 +2940,17 @@ fn grouped_products_use_only_their_assigned_tokens() {
             outputs.push(result);
         }
         let program = maker.returns(&outputs);
-        let values = |n: u64, scale: u64| -> Vec<u8> {
+        let value = |i: usize, salt: usize| ((i * salt + i / 7) % 11) as f64 - 5.0;
+        let values = |n: u64, salt: usize| -> Vec<u8> {
             let mut bytes = vec![0; element.bytes() * (batches * n) as usize];
             for (nth, output) in bytes.chunks_mut(element.bytes()).enumerate() {
-                Number::Float((1 + (nth as u64 / scale) % 3) as f64).write(element, output);
+                Number::Float(value(nth, salt)).write(element, output);
             }
             bytes
         };
         let lengths = [[2i32, 0, 5], [0, 4, 2]];
         let sizes = lengths[..batches as usize].iter().flatten().flat_map(|x| x.to_le_bytes()).collect();
-        let input = vec![vec![values(8 * k, k), values(8 * n, n), values(3 * k * n, k * n), sizes]];
+        let input = vec![vec![values(8 * k, 3), values(8 * n, 5), values(3 * k * n, 7), sizes]];
         let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
         let compiled = compile(program, &Options::default(), &on).unwrap();
         if element == Element::Bf16 {
@@ -2961,25 +2962,29 @@ fn grouped_products_use_only_their_assigned_tokens() {
         }
         let (k, n) = (k as usize, n as usize);
         let result = run(&compiled, &input);
-        let out = |tensor: usize, nth: usize| Number::read(Element::F32, &result[0][tensor][4 * nth..]).float();
+        let (mut y, mut dx, mut dw) = [8 * n, 8 * k, 3 * k * n].map(|len| vec![0.0; batches as usize * len]);
         for (batch, lengths) in lengths.iter().enumerate().take(batches as usize) {
             let mut at = 0;
             for (group, &len) in lengths.iter().enumerate() {
-                let mut sum = 0.0;
                 for _ in 0..len {
                     let row = batch * 8 + at;
-                    let val = (1 + row % 3) as f64;
-                    let w = (group + 1) as f64;
-                    assert_eq!(out(0, row * n), val * w * k as f64);
-                    assert_eq!(out(1, row * k), val * w * n as f64);
-                    sum += val * val;
+                    for i in 0..k {
+                        for j in 0..n {
+                            let x = value(row * k + i, 3);
+                            let dy = value(row * n + j, 5);
+                            let w = value(((batch * 3 + group) * k + i) * n + j, 7);
+                            y[row * n + j] += x * w;
+                            dx[row * k + i] += dy * w;
+                            dw[((group * batches as usize + batch) * k + i) * n + j] += x * dy;
+                        }
+                    }
                     at += 1;
                 }
-                assert_eq!(out(2, (group * batches as usize + batch) * k * n), sum);
             }
-            for row in batch * 8 + at..(batch + 1) * 8 {
-                assert_eq!((out(0, row * n), out(1, row * k)), (0.0, 0.0));
-            }
+        }
+        for (got, expected) in result[0].iter().zip([y, dx, dw]) {
+            let actual = got.as_chunks::<4>().0.iter().map(|bytes| f64::from(f32::from_le_bytes(*bytes)));
+            assert_eq!(actual.collect::<Vec<_>>(), expected);
         }
     }
 }

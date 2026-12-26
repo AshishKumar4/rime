@@ -1284,17 +1284,12 @@ fn arch_blackwell_base() -> Architecture {
     arch_blackwell_from_facts(require_pinned_facts("b200"))
 }
 
-fn arch_b200() -> Architecture {
-    let mut a = arch_blackwell_base();
-    a.rates.tensor_rates.insert("nvfp4".into(), 32768);
-    a
-}
-
 fn arch_b300() -> Architecture {
     // Derives B300's 2x exponential throughput (32.0/clock) directly from pinned `MUFU.EX2` facts.
     let mut a = arch_blackwell_from_facts(require_pinned_facts("b300"));
-    a.rates.tensor_rates.insert("nvfp4".into(), 32768);
-    a.rates.tensor_rates.insert("nvfp4_k96".into(), 49152);
+    // A K96 instruction issues half again as many multiplies as K64.
+    let k96 = a.rates.tensor_rates["nvfp4"] * 3 / 2;
+    a.rates.tensor_rates.insert("nvfp4_k96".into(), k96);
     a
 }
 
@@ -1436,9 +1431,8 @@ pub fn architecture_for(generation: &str) -> Option<Architecture> {
         (8, 6) | (8, 7) => Some(arch_ampere_consumer()),
         (8, 9) => Some(arch_ada()),
         (9, 0) => Some(arch_hopper()),
-        (10, 0) => Some(arch_b200()),
+        (10, 0) | (11, 0) => Some(arch_blackwell_base()),
         (10, 3) => Some(arch_b300()),
-        (11, 0) => Some(arch_blackwell_base()),
         (12, 0) | (12, 1) => Some(arch_blackwell_consumer()),
         _ => None,
     }
@@ -1577,7 +1571,7 @@ fn pinned_row_unit(name: &str) -> Option<UnitKind> {
         "mem.dramBytesPerSec" | "mem.dramStreamBytesPerSec" | "tma.issueBytesPerSec" => {
             Some(UnitKind::BytesPerSecond)
         }
-        "tensor.fmaPerCycle16" | "tensor.fmaPerCycleTF32" | "tensor.fmaPerCycle8"
+        "tensor.fmaPerCycle16" | "tensor.fmaPerCycleTF32" | "tensor.fmaPerCycle8" | "tensor.fmaPerCycle4"
         | "tensor.fmaPerCycleF64" => Some(UnitKind::FmaPerCyclePerSm),
         "mem.l2NearHitLatency" | "mem.l2FarHitLatency" | "mem.dramLatency"
         | "mem.smemLatency" | "sync.mbarrierLatency" | "sync.clusterMbarrierLatency"

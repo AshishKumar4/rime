@@ -320,6 +320,7 @@ pub struct NvgpuLeanFacts {
     pub tensor_fma_per_cycle_16: Option<i64>,
     pub tensor_fma_per_cycle_tf32: Option<i64>,
     pub tensor_fma_per_cycle_8: Option<i64>,
+    pub tensor_fma_per_cycle_4: Option<i64>,
     pub tensor_fma_per_cycle_f64: Option<i64>,
     pub tma_issue_bytes_per_sec: Option<f64>,
     pub max_cluster_ctas: Option<i64>,
@@ -351,6 +352,9 @@ impl NvgpuLeanFacts {
         }
         if let Some(v) = self.tensor_fma_per_cycle_8.filter(|&v| v > 0) {
             out.insert("8bit".into(), 2 * v);
+        }
+        if let Some(v) = self.tensor_fma_per_cycle_4.filter(|&v| v > 0) {
+            out.insert("nvfp4".into(), 2 * v);
         }
         out
     }
@@ -512,6 +516,7 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
     let mut tensor_fma_per_cycle_16: Option<i64> = None;
     let mut tensor_fma_per_cycle_tf32: Option<i64> = None;
     let mut tensor_fma_per_cycle_8: Option<i64> = None;
+    let mut tensor_fma_per_cycle_4: Option<i64> = None;
     let mut tensor_fma_per_cycle_f64: Option<i64> = None;
     let mut tma_issue_bytes_per_sec: Option<f64> = None;
     let mut max_cluster_ctas: Option<i64> = None;
@@ -603,6 +608,7 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
                 "tensor.fmaPerCycle16" => tensor_fma_per_cycle_16 = number.map(|v| v as i64),
                 "tensor.fmaPerCycleTF32" => tensor_fma_per_cycle_tf32 = number.map(|v| v as i64),
                 "tensor.fmaPerCycle8" => tensor_fma_per_cycle_8 = number.map(|v| v as i64),
+                "tensor.fmaPerCycle4" => tensor_fma_per_cycle_4 = number.map(|v| v as i64),
                 "tensor.fmaPerCycleF64" => tensor_fma_per_cycle_f64 = number.map(|v| v as i64),
                 "tma.issueBytesPerSec" => tma_issue_bytes_per_sec = number,
                 "maxClusterCtas" => max_cluster_ctas = number.map(|v| v as i64),
@@ -670,6 +676,7 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
         tensor_fma_per_cycle_16,
         tensor_fma_per_cycle_tf32,
         tensor_fma_per_cycle_8,
+        tensor_fma_per_cycle_4,
         tensor_fma_per_cycle_f64,
         tma_issue_bytes_per_sec,
         max_cluster_ctas,

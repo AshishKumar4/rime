@@ -26,7 +26,9 @@ use crate::partition::Speeds;
 
 /// Has `steps` hold what they make ahead only as long as it takes. What they share is of the `memory` that the program
 /// alone sees, and where they are the turn of a loop, of its `own`.
-pub(crate) fn share(steps: &mut Vec<Step>, own: Option<&mut Vec<usize>>, tensors: &[Tensor], memory: &[Memory], speeds: &Speeds) {
+pub(crate) fn share(
+    steps: &mut Vec<Step>, own: Option<&mut Vec<usize>>, tensors: &mut Vec<Tensor>, memory: &mut Vec<Memory>, speeds: &Speeds,
+) {
     for step in steps.iter_mut() {
         if let Action::Loop { own, steps, .. } = &mut step.action {
             share(steps, Some(own), tensors, memory, speeds);
@@ -72,7 +74,9 @@ pub(crate) fn share(steps: &mut Vec<Step>, own: Option<&mut Vec<usize>>, tensors
     }
     let mut old: Vec<Option<Step>> = std::mem::take(steps).into_iter().map(Some).collect();
     steps.extend(order.drain(..).filter_map(|nth| old[nth].take()));
-    steps.iter_mut().for_each(|step| rename(step, &names));
+    for step in steps {
+        rename(step, &mut names, tensors, memory);
+    }
     if let Some(own) = own {
         own.retain(|tensor| !names.contains_key(tensor));
     }
@@ -152,7 +156,7 @@ pub(crate) fn remake(steps: &mut Vec<Step>, tensors: &mut Vec<Tensor>, memory: &
                         memory.push(memory[*tensor]);
                         names.insert(*tensor, tensors.len() - 1);
                     }
-                    rename(&mut again, &names);
+                    rename(&mut again, &mut names, tensors, memory);
                     own.push(again);
                 }
             }
@@ -163,23 +167,40 @@ pub(crate) fn remake(steps: &mut Vec<Step>, tensors: &mut Vec<Tensor>, memory: &
     }
     let is_any = !more.is_empty();
     for (nth, mut step) in std::mem::take(steps).into_iter().enumerate() {
-        if let Some((again, names)) = more.remove(&nth) {
+        if let Some((again, mut names)) = more.remove(&nth) {
             steps.extend(again);
-            rename(&mut step, &names);
+            rename(&mut step, &mut names, tensors, memory);
         }
         steps.push(step);
     }
     is_any
 }
 
-fn rename(step: &mut Step, names: &HashMap<usize, usize>) {
-    let is = |tensor: &mut usize| *tensor = names.get(tensor).copied().unwrap_or(*tensor);
-    step.reads.iter_mut().chain(&mut step.writes).for_each(is);
+/// A new version of a root also gives each of its views a new binding.
+/// Earlier readers still need the original binding, including across turns.
+fn rename(step: &mut Step, names: &mut HashMap<usize, usize>, tensors: &mut Vec<Tensor>, memory: &mut Vec<Memory>) {
+    if names.is_empty() { return; }
+    let mut is = |tensor: &mut usize| {
+        if let Some(&id) = names.get(tensor) {
+            *tensor = id;
+        } else if let Some((root, from)) = tensors[*tensor].within
+            && let Some(&base) = names.get(&root)
+        {
+            let id = tensors.len();
+            let mut view = tensors[*tensor].clone();
+            view.within = Some((base, from));
+            tensors.push(view);
+            memory.push(Memory::Elsewhere);
+            names.insert(*tensor, id);
+            *tensor = id;
+        }
+    };
+    step.reads.iter_mut().chain(&mut step.writes).for_each(&mut is);
     if let Action::Loop { until, steps, .. } = &mut step.action {
         if let Until::Zero(flag) = until {
             is(flag);
         }
-        steps.iter_mut().for_each(|step| rename(step, names));
+        steps.iter_mut().for_each(|step| rename(step, names, tensors, memory));
     }
 }
 
@@ -383,14 +404,18 @@ fn disjoint_exchanges_overlap_and_a_shared_rank_orders_them() {
     let shape = Shape { element: Element::U8, dims: vec![1024] };
     let tensor = Tensor { shape: shape.clone(), constant: None, space: Space::Device, origin: None, within: None };
     let tensors = vec![tensor; 6];
-    let exchange = |i, groups| Step {
-        action: Action::Exchange(Exchange { kind: Kind::AllToAll { split: 0, concat: 0 }, groups }, vec![shape.clone()]),
-        reads: vec![i], writes: vec![i + 1],
+    let exchange = |i, pairs: Vec<(u32, u32)>| {
+        let joined: Vec<_> = pairs.iter().map(|&(a, b)| [a, b]).collect();
+        let groups = crate::exchange::together(4, joined.iter().map(|pair| &pair[..]));
+        Step {
+            action: Action::Exchange(Exchange { kind: Kind::Permute(pairs), groups }, vec![shape.clone()]),
+            reads: vec![i], writes: vec![i + 1],
+        }
     };
     let steps = [
-        exchange(0, vec![vec![0, 1], vec![2], vec![3]]),
-        exchange(2, vec![vec![0], vec![1], vec![2, 3]]),
-        exchange(4, vec![vec![0, 2], vec![1, 3]]),
+        exchange(0, vec![(0, 1)]),
+        exchange(2, vec![(2, 3)]),
+        exchange(4, vec![(0, 2), (1, 3)]),
     ];
     let speeds = Speeds::of(None, &[]);
     let times = Times::of(&steps, &|_| false, &Uses::of(&steps, &tensors), &speeds);

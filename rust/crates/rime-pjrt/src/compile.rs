@@ -706,7 +706,9 @@ impl Placer<'_> {
         let own: Vec<usize> = own.collect();
         self.inside.extend(&own);
         let all = |of: fn(&Step) -> &Vec<usize>| -> Vec<usize> {
-            let all: BTreeSet<usize> = turn.iter().flat_map(of).copied().collect();
+            // A child may return a view of storage it creates. Only the
+            // outer roots are obligations of the enclosing frame.
+            let all: BTreeSet<usize> = turn.iter().flat_map(of).map(|&id| Tensor::root(&self.tensors, id)).collect();
             all.into_iter().filter(|tensor| !self.inside.contains(tensor)).collect()
         };
         let (mut reads, writes) = (all(|step| &step.reads), all(|step| &step.writes));
@@ -781,7 +783,7 @@ impl Placer<'_> {
     ) -> Result<(Vec<Step>, Schedule), Error> {
         let speeds = Speeds::of(self.device, &self.program.links);
         let first = steps.clone();
-        ahead::share(&mut steps, None, &self.tensors, &self.memory, &speeds);
+        ahead::share(&mut steps, None, &mut self.tensors, &mut self.memory, &speeds);
         let schedule = self.plan(&steps)?;
         let workspace = schedule.workspace()?;
         let Some(most) = most.filter(|most| footprint(&self.tensors, &self.memory, workspace) > *most) else {
@@ -799,7 +801,7 @@ impl Placer<'_> {
             if !ahead::remake(&mut again, &mut placer.tensors, &mut placer.memory, &made, least) {
                 return Ok(None);
             }
-            ahead::share(&mut again, None, &placer.tensors, &placer.memory, &speeds);
+            ahead::share(&mut again, None, &mut placer.tensors, &mut placer.memory, &speeds);
             let schedule = placer.plan(&again)?;
             let workspace = schedule.workspace()?;
             let bytes = footprint(&placer.tensors, &placer.memory, workspace);
