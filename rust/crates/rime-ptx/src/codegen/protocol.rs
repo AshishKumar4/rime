@@ -660,8 +660,7 @@ fn build_launch(
             KernelParamBinding::ScalarU64(v) | KernelParamBinding::ScalarF64Bits(v) => {
                 ParamValue::Word(v)
             }
-            KernelParamBinding::TmaInput { spec, .. }
-            | KernelParamBinding::TmaOutput { spec, .. } => {
+            KernelParamBinding::TmaInput { spec, .. } => {
                 let row = spec
                     .data_type
                     .inner_box_bytes(spec.box_dim[0])
@@ -679,24 +678,63 @@ fn build_launch(
                         ));
                     }
                 };
-                let target = match *binding {
-                    KernelParamBinding::TmaOutput { ret_index, spec } => {
-                        let element_bytes = spec
-                            .data_type
-                            .element_bytes()
-                            .ok_or_else(|| format!("tensor map of `{}` packs elements", param.name))?;
-                        TensorMapTarget::Output(MapGeometry {
-                            buffer: storage_slot(abi, ret_index.into()),
-                            rank: spec.rank as usize,
-                            dims: spec.global_dim,
-                            strides: spec.global_stride_bytes,
-                            boxes: spec.box_dim,
-                            element_bytes,
-                        })
+                ParamValue::TensorMap(
+                    BoxShape {
+                        rows,
+                        row_bytes: row as u32,
+                        swizzle,
+                        rank: spec.rank as u8,
+                        data_type: spec.data_type,
+                        is_output: false,
+                        writable: false,
+                        initialized: true,
+                    },
+                    TensorMapTarget::ReadOnlyInput,
+                )
+            }
+            KernelParamBinding::TmaOutput { ret_index, spec } => {
+                let row = spec
+                    .data_type
+                    .inner_box_bytes(spec.box_dim[0])
+                    .map_err(|e| format!("tensor map of `{}`: {e:?}", param.name))?;
+                let rows: u32 = spec.box_dim[1..spec.rank as usize].iter().product();
+                let swizzle = match spec.swizzle {
+                    TmaSwizzle::None => Swizzle::None,
+                    TmaSwizzle::B32 => Swizzle::B32,
+                    TmaSwizzle::B64 => Swizzle::B64,
+                    TmaSwizzle::B128 => Swizzle::B128,
+                    other => {
+                        return Err(format!(
+                            "tensor map of `{}`: {other:?} is not modelled",
+                            param.name
+                        ));
                     }
-                    _ => TensorMapTarget::ReadOnlyInput,
                 };
-                ParamValue::TensorMap(BoxShape { rows, row_bytes: row as u32, swizzle }, target)
+                let slot = storage_slot(abi, usize::from(ret_index));
+                let element_bytes = spec
+                    .data_type
+                    .element_bytes()
+                    .ok_or_else(|| format!("tensor map of `{}` packs elements", param.name))?;
+                ParamValue::TensorMap(
+                    BoxShape {
+                        rows,
+                        row_bytes: row as u32,
+                        swizzle,
+                        rank: spec.rank as u8,
+                        data_type: spec.data_type,
+                        is_output: true,
+                        writable: buffers[slot].writable,
+                        initialized: buffers[slot].initialized,
+                    },
+                    TensorMapTarget::Output(MapGeometry {
+                        buffer: slot,
+                        rank: spec.rank as usize,
+                        dims: spec.global_dim,
+                        strides: spec.global_stride_bytes,
+                        boxes: spec.box_dim,
+                        element_bytes,
+                    }),
+                )
             }
         };
         params.push((param.name.clone(), value));
@@ -2362,66 +2400,73 @@ mod tests {
         (work, args, rets)
     }
 
+    /// An attention backward of every gradient on `target_sm`, of 2 heads of 256 tokens 64 wide, as the planner tiles it.
+    fn backward_of(target_sm: TargetSm) -> (crate::codegen::attention::AttentionLaunchPlan, GeneratedKernel) {
+        use crate::codegen::attention::derive_attention_plan;
+        let (heads, seq, dim) = (2u64, 256u64, 64u32);
+        let req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillBackward,
+            dtype: MmaDType::Bf16,
+            batch: 1,
+            seq_q: seq as u32,
+            seq_kv: seq as u32,
+            num_q_heads: heads as u32,
+            num_kv_heads: heads as u32,
+            head_dim: dim,
+            value_dim: dim,
+            page_size: 0,
+            mask: AttentionMask::Full,
+            softcap: false,
+            has_sinks: false,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: false,
+            requested_block_q: 0,
+            requested_block_kv: 0,
+            requested_stages: 0,
+            requested_splits: 0,
+            keeps_probabilities: false,
+            staged_key_bytes: 0,
+            values_in_key: false,
+            makes: GRADIENTS_MADE,
+            split_grads: false,
+        };
+        let plan = derive_attention_plan(req, facts(target_sm)).unwrap();
+        let spec = AttentionCodegenSpec {
+            symbol: "work".into(),
+            target_sm,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: plan.block_q,
+            block_kv: plan.block_kv,
+            head_dim: dim,
+            value_dim: dim,
+            stages: plan.stages,
+            cluster_ctas: plan.cluster_ctas,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: plan.uses_cta_group_2,
+            uses_pdl: false,
+            mask: AttentionMask::Full,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: plan.swizzle,
+            surface: AttentionSurface::default(),
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("{target_sm:?}: {e}"));
+        (plan, generated)
+    }
+
     /// An attention backward's work, counted as its clusters run, is that of its tiles: over every pair of a tile of
     /// queries and one of keys, `S = Q·Kᵀ`, `dP = dO·Vᵀ`, `dV += Pᵀ·dO`, `dK += dSᵀ·Q` and `dQ += dS·K`, three products over
     /// the heads' columns and two over the values', with no tile padded where the tiles divide the sequence; and no plain
     /// load's latency binds it, whether `mma.sync`, `wgmma` or `tcgen05` multiplies (`floor::work_binds`).
     #[test]
     fn an_attention_backward_does_the_work_of_its_tiles_bound_by_it() {
-        use crate::codegen::attention::derive_attention_plan;
         let (heads, seq, dim) = (2u64, 256u64, 64u32);
         for target_sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a] {
-            let req = AttentionPlanRequest {
-                kind: AttentionScheduleKind::PrefillBackward,
-                dtype: MmaDType::Bf16,
-                batch: 1,
-                seq_q: seq as u32,
-                seq_kv: seq as u32,
-                num_q_heads: heads as u32,
-                num_kv_heads: heads as u32,
-                head_dim: dim,
-                value_dim: dim,
-                page_size: 0,
-                mask: AttentionMask::Full,
-                softcap: false,
-                has_sinks: false,
-                has_doc_ids: false,
-                accurate: false,
-                uses_pdl: false,
-                requested_block_q: 0,
-                requested_block_kv: 0,
-                requested_stages: 0,
-                requested_splits: 0,
-                keeps_probabilities: false,
-                staged_key_bytes: 0,
-                values_in_key: false,
-                makes: GRADIENTS_MADE,
-                split_grads: false,
-            };
-            let plan = derive_attention_plan(req, facts(target_sm)).unwrap();
-            let spec = AttentionCodegenSpec {
-                symbol: "work".into(),
-                target_sm,
-                direction: AttentionDirection::BackwardDkvDq,
-                dtype: MmaDType::Bf16,
-                block_q: plan.block_q,
-                block_kv: plan.block_kv,
-                head_dim: dim,
-                value_dim: dim,
-                stages: plan.stages,
-                cluster_ctas: plan.cluster_ctas,
-                allow_nonportable_cluster: false,
-                uses_cta_group_2: plan.uses_cta_group_2,
-                uses_pdl: false,
-                mask: AttentionMask::Full,
-                softcap: false,
-                gqa_ratio: 1,
-                swizzle: plan.swizzle,
-                surface: AttentionSurface::default(),
-                kv_splits: 1,
-                packed_heads: 1,
-            };
-            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("{target_sm:?}: {e}"));
+            let (plan, generated) = backward_of(target_sm);
             // Heads (the leading extent of every operand) 2, the sequence 256.
             let (work, _, _) = work_of(&generated, target_sm, |at| if at.dim == 0 { heads } else { seq });
             let macs = heads * seq * seq * u64::from(5 * dim);
@@ -2431,6 +2476,17 @@ mod tests {
             let floor = crate::codegen::floor::emitted_floor(target_sm, &work, shape).unwrap();
             assert_eq!(crate::codegen::floor::work_binds(&floor), Ok(()), "{target_sm:?}");
         }
+    }
+
+    /// TMA reads Hopper's tile of `dQ` (`bwd::reduces_dq`) out of the stage the step has done with until thread 0, which
+    /// sent it, waits for the reads, before the ring loads the stage again or the CTA ends.
+    #[test]
+    fn a_tile_of_dq_is_read_before_its_stage_is_loaded_again_or_the_cta_ends() {
+        const IS_READ: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::BulkWait { read: true, .. });
+        let (_, generated) = backward_of(TargetSm::Sm90a);
+        assert_eq!(audit(&generated, TargetSm::Sm90a, |_| {}).map(|_| ()), Ok(()));
+        let ended = audit(&generated, TargetSm::Sm90a, |s| drop_first(s, IS_READ)).expect_err("ended during a read");
+        assert!(ended.contains("bulk copies"), "{ended}");
     }
 
     /// A copy of `per` floats a thread through its registers over `ctas` CTAs of 128 threads, the loads of each thread
@@ -5451,6 +5507,72 @@ mod tests {
     }
 
     #[test]
+    fn tma_reduce_requires_writable_initialized_f32_output_map() {
+        use crate::codegen::attention::{
+            AttentionCodegenSpec, AttentionDirection, AttentionMask, AttentionSurface, emit_attention_ptx,
+        };
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let kernel = emit_attention_ptx(&AttentionCodegenSpec {
+            symbol: "tma_reduce_check".into(),
+            target_sm: TargetSm::Sm90a,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: 64,
+            block_kv: 64,
+            head_dim: 64,
+            value_dim: 64,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: SwizzleMode::B128,
+            surface: AttentionSurface::default(),
+            kv_splits: 1,
+            packed_heads: 1,
+        })
+        .expect("Hopper attention backward emits");
+        let ptx_kernel = &kernel.module.kernels[0];
+        let dq_idx = kernel
+            .formal_abi
+            .param_roles
+            .iter()
+            .position(|role| matches!(role, FormalParamRole::TmaOutput(0)))
+            .expect("tmap_dq output binding");
+        // 1. Swapping tmap_dq to a read-only TmaInput (arg 7 = donated F32 dQ) must fail audit_protocol.
+        let mut wrong_dir = kernel.formal_abi.clone();
+        let donated_arg = wrong_dir.allowed_aliases.iter().find(|a| a.ret_index == 0).unwrap().arg_index;
+        wrong_dir.param_roles[dq_idx] = FormalParamRole::TmaInput(donated_arg);
+        assert!(
+            audit_protocol(ptx_kernel, &wrong_dir, facts, kernel.turns).is_err(),
+            "read-only TmaInput must be refused for TMA reduce"
+        );
+        // 2. Dropping the alias / zeroing so output 0 is uninitialized must fail audit_protocol.
+        let mut uninit = kernel.formal_abi.clone();
+        uninit.allowed_aliases.clear();
+        uninit.zeroed_ret_indices.clear();
+        assert!(
+            audit_protocol(ptx_kernel, &uninit, facts, kernel.turns).is_err(),
+            "uninitialized TmaOutput must be refused for TMA reduce"
+        );
+        // 3. Changing tmap_dq's expected TMA data_type from Float32 to Uint32 must fail audit_protocol.
+        let mut wrong_dtype = kernel.formal_abi.clone();
+        let dq_exp = wrong_dtype
+            .tma_expectations
+            .iter_mut()
+            .find(|exp| usize::from(exp.param_index) == dq_idx)
+            .expect("tmap_dq expectation");
+        dq_exp.data_type = crate::codegen::tma::TmaDataType::Uint32;
+        assert!(
+            audit_protocol(ptx_kernel, &wrong_dtype, facts, kernel.turns).is_err(),
+            "non-Float32 TmaOutput must be refused for FP32 TMA reduce"
+        );
+    }
+
+    #[test]
     fn gathered_band_scratch_rejects_wrong_width_and_divisor() {
         use crate::codegen::abi::dtype_bit;
         use crate::codegen::attention::{
@@ -5602,6 +5724,46 @@ mod tests {
              ret;"
                 .into(),
         );
-        assert!(varying_mask.is_err(), "elect.sync with lane-varying member mask must fail");
+        assert!(
+            varying_mask.is_err(),
+            "elect.sync with lane-varying member mask must fail"
+        );
+        // Control: Hopper backward (`backward_of(Sm90a)`) passes `audit_protocol` cleanly with unpredicated
+        // `TmaReduceAdd`, `BulkCommit`, and `BulkWait` inside the elected `%p_done` block.
+        // Adding the already-true elected predicate `@%p_done` to any of those three instructions alone leaves
+        // runtime semantics unchanged, so rejection isolates `Program::lower`'s predicate ban.
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let (_, bwd) = backward_of(TargetSm::Sm90a);
+        let control = &bwd.module.kernels[0];
+        assert!(
+            audit_protocol(control, &bwd.formal_abi, facts, bwd.turns).is_ok(),
+            "Hopper backward control must pass audit_protocol"
+        );
+        let base_stmts = control.body.stmts().unwrap();
+        for (label, matches_op) in [
+            ("TmaReduceAdd", (|i: &PtxInst| matches!(i, PtxInst::TmaReduceAdd { .. })) as fn(&PtxInst) -> bool),
+            ("BulkCommit", |i| matches!(i, PtxInst::BulkCommit)),
+            ("BulkWait", |i| matches!(i, PtxInst::BulkWait { .. })),
+        ] {
+            let mut stmts = base_stmts.to_vec();
+            let pos = stmts
+                .iter()
+                .position(|s| matches!(s, PtxStmt::Op { guard: None, inst } if matches_op(inst)))
+                .unwrap_or_else(|| panic!("expected unpredicated {label} in Hopper backward"));
+            if let PtxStmt::Op { guard, .. } = &mut stmts[pos] {
+                *guard = Some(crate::codegen::inst::Guard {
+                    pred: crate::codegen::inst::Reg::from("%p_done"),
+                    negated: false,
+                });
+            }
+            let mut mutated = control.clone();
+            mutated.body = crate::codegen::inst::PtxBody::from(stmts);
+            let err = audit_protocol(&mutated, &bwd.formal_abi, facts, bwd.turns)
+                .unwrap_err();
+            assert!(
+                err.contains("per-instruction predicate"),
+                "per-instruction predicated {label} must be refused by Program::lower: {err}"
+            );
+        }
     }
 }

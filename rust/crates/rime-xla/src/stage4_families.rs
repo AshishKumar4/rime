@@ -3118,7 +3118,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(bwd_compiled.launches.len(), 1);
-        assert_eq!(bwd_compiled.launches[0].tma_descriptors.len(), 4);
+        // Q, K, V and dO come by TMA, and the walk adds its tiles of dQ into the result by TMA, a map of fp32 words.
+        let maps = &bwd_compiled.launches[0].tma_descriptors;
+        assert_eq!(maps.len(), 5);
+        assert!(maps[4].is_result && maps[4].buffer_index == 0 && maps[4].element_byte_width == 4, "{:?}", maps[4]);
         // Omitting the required dQ alias at compile time must be rejected.
         assert!(compile_kernel(&CompileKernelRequest {
             backend_config: bwd_plan.backend_config,
