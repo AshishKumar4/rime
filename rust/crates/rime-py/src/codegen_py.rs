@@ -69,7 +69,7 @@ use rime_ptx::codegen::recurrence::conv1d::{
 use rime_ptx::codegen::recurrence::{
     ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
     RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStage,
-    RecurrenceStepSpec, derive_recurrence_plan, emit_depthwise_conv1d_bwd_ptx_with_facts,
+    RecurrenceStepSpec, select_recurrence_tile, emit_depthwise_conv1d_bwd_ptx_with_facts,
     emit_depthwise_conv1d_fwd_ptx, emit_recurrence_bwd_ptx, emit_recurrence_chunk_bwd_dq_dh_ptx,
     emit_recurrence_chunk_bwd_wy_key_ptx, emit_recurrence_ptx, emit_recurrence_step_pool_ptx,
     emit_recurrence_step_ptx,
@@ -3362,13 +3362,14 @@ fn codegen_plan_recurrence_launch<'py>(
         requested_value_block,
     };
     let d = PyDict::new(py);
-    match derive_recurrence_plan(req, facts) {
+    match select_recurrence_tile(req, facts) {
         Ok(plan) => {
             d.set_item("admitted", true)?;
             d.set_item("reason", py.None())?;
             d.set_item("family", format!("{:?}", plan.family))?;
             d.set_item("chunk_size", plan.chunk_size)?;
-            d.set_item("key_dim", plan.key_dim)?;
+            d.set_item("key_dim", if is_conv { plan.key_dim } else { req.key_dim })?;
+            d.set_item("key_block", plan.key_dim)?;
             d.set_item("value_block", plan.value_block)?;
             d.set_item("conv_width", plan.conv_width)?;
             d.set_item("stages", plan.stages)?;
@@ -3386,6 +3387,7 @@ fn codegen_plan_recurrence_launch<'py>(
             d.set_item("family", py.None())?;
             d.set_item("chunk_size", 0u32)?;
             d.set_item("key_dim", 0u32)?;
+            d.set_item("key_block", 0u32)?;
             d.set_item("value_block", 0u32)?;
             d.set_item("conv_width", 0u32)?;
             d.set_item("stages", 0u32)?;

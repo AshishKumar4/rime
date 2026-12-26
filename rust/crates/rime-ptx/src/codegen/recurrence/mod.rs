@@ -55,7 +55,7 @@ pub use plan::{
     ChunkedRecurrenceResources, MAX_RECURRENCE_CHUNK,
     RecurrenceKernelKind, RecurrenceLaunchPlan, RecurrencePlanError, RecurrencePlanRequest,
     compute_step_smem, derive_chunk_bwd_smem_layout, derive_chunked_recurrence_resources,
-    derive_chunked_swizzle, derive_chunked_v_swizzle, tma_outer_box_dim,
+    derive_chunked_swizzle, derive_chunked_v_swizzle, derive_recurrence_plan, tma_outer_box_dim,
     tma_row_swizzle_ok, validate_chunked_recurrence_tiles, validate_conv1d_spec,
 };
 pub use step::{
@@ -88,17 +88,27 @@ use crate::codegen::tma::{
     tma_atom_bytes, tma_atom_subtile_offset,
 };
 
-/// Plan a logical launch. WY key gradients can span several identical key tiles in the
-/// same CTA. All other launches use one physical plan directly.
-pub fn derive_recurrence_plan(
+/// Select a certified physical tile. A WY key CTA can iterate over equal tensor-core
+/// stripes of one head, keeping the score gradient. The request carries the logical
+/// width for global strides. The returned `key_dim` sizes a single stripe in shared memory.
+pub fn select_recurrence_tile(
     req: RecurrencePlanRequest,
     facts: NvidiaTargetFacts,
 ) -> Result<RecurrenceLaunchPlan, RecurrencePlanError> {
-    if req.kind == RecurrenceKernelKind::ChunkBwdWyKey {
-        chunk_bwd::wy_tiles(req, facts).map(|(launch, _)| launch)
-    } else {
-        plan::derive_recurrence_plan(req, facts)
+    match derive_recurrence_plan(req, facts) {
+        Err(RecurrencePlanError::SmemBudgetExceeded) if req.kind == RecurrenceKernelKind::ChunkBwdWyKey => {}
+        full => return full,
     }
+    for n in (1..req.key_dim / 16).rev() {
+        let width = n * 16;
+        if req.key_dim.is_multiple_of(width) {
+            let tile = RecurrencePlanRequest { key_dim: width, ..req };
+            if let Ok(plan) = derive_recurrence_plan(tile, facts) {
+                return Ok(plan);
+            }
+        }
+    }
+    Err(RecurrencePlanError::SmemBudgetExceeded)
 }
 
 /// Chunkwise recurrence stage lowered to its own specialized kernel.

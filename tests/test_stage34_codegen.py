@@ -1352,6 +1352,20 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
     assert bwd_wy_plan["chunk_size"] == 64 and bwd_wy_plan["value_block"] == 128
     assert bwd_wy_plan["tmem_columns"] == 64
 
+    striped = rime.codegen_plan_recurrence_launch(
+        "sm_86", 2, 256, 8, 128, 128, kind="chunk_bwd_wy_key", decay="per_head", delta_rule=True
+    )
+    assert striped["key_dim"] == 128 and 0 < striped["key_block"] < striped["key_dim"]
+    assert striped["key_dim"] % striped["key_block"] == 0
+    tile = rime.codegen_plan_recurrence_launch(
+        "sm_86", 2, 256, 8, striped["key_block"], 128, kind="chunk_bwd_wy_key",
+        decay="per_head", delta_rule=True, requested_value_block=striped["value_block"],
+    )
+    launch = rime.codegen_emit_recurrence_chunk_bwd_ptx(
+        "sm_86", 2, 256, 8, 128, 128, stage="wy_key", decay="per_head", delta_rule=True
+    )
+    assert launch["smem_bytes"] == striped["smem_bytes"] == tile["smem_bytes"] <= launch["max_smem_bytes"]
+
     # Sequence/Mapping RowChain + Clamp validation + large K=100 / 9-side / 5-aux.
     from types import MappingProxyType
 

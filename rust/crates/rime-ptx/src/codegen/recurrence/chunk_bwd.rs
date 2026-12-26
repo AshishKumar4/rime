@@ -36,7 +36,7 @@ use crate::codegen::ir::{
 use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::recurrence::{
     DecayKind, PlannedRecurrenceKernel, finalize_planned_recurrence_kernel,
-    legalize_recurrence_request,
+    legalize_recurrence_request, select_recurrence_tile,
 };
 use crate::codegen::recurrence::heads::{
     CHUNK, Column, SPAN_F32, SPAN_PRED, SPAN_U32, SPAN_U64, chunk_grid, chunk_states, decay_operand,
@@ -48,7 +48,7 @@ use crate::codegen::recurrence::heads::{
     scalar, slot_states, table_tag, token_operand, token_stride, value_head_rows,
 };
 use crate::codegen::recurrence::plan::{
-    ChunkBwdSmemLayout, RecurrenceKernelKind, RecurrenceLaunchPlan, RecurrencePlanError,
+    ChunkBwdSmemLayout, RecurrenceKernelKind, RecurrencePlanError,
     RecurrencePlanRequest, derive_chunk_bwd_smem_layout, derive_recurrence_plan,
 };
 use crate::codegen::reduction::ReductionIoDType;
@@ -2070,33 +2070,10 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx(
     emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(spec, facts)
 }
 
-/// The largest whole tensor-core stripe of the keys the CTA can hold. The physical
-/// planner chooses the value block at each width, including a requested width. The
-/// public launch and global strides describe the full head throughout.
-pub(super) fn wy_tiles(
-    req: RecurrencePlanRequest,
-    facts: NvidiaTargetFacts,
-) -> Result<(RecurrenceLaunchPlan, u32), RecurrencePlanError> {
-    let full = derive_recurrence_plan(req, facts);
-    if full != Err(RecurrencePlanError::SmemBudgetExceeded) {
-        return full.map(|launch| (launch, req.key_dim));
-    }
-    for n in (1..req.key_dim / 16).rev() {
-        let width = n * 16;
-        if req.key_dim.is_multiple_of(width) {
-            let tile = RecurrencePlanRequest { key_dim: width, ..req };
-            if let Ok(launch) = derive_recurrence_plan(tile, facts) {
-                return Ok((RecurrenceLaunchPlan { key_dim: req.key_dim, ..launch }, width));
-            }
-        }
-    }
-    Err(RecurrencePlanError::SmemBudgetExceeded)
-}
-
 fn plan_chunk_bwd_wy_key_internal(
     spec: ChunkRecurrenceBwdSpec,
     facts: NvidiaTargetFacts,
-) -> Result<(PlannedRecurrenceKernel, ChunkBwdSmemLayout, u32), RecurrencePlanError> {
+) -> Result<(PlannedRecurrenceKernel, ChunkBwdSmemLayout), RecurrencePlanError> {
     if facts.target_sm != spec.target_sm {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
@@ -2112,7 +2089,8 @@ fn plan_chunk_bwd_wy_key_internal(
     if !spec.grouped() || !spec.chunks_cover() {
         return Err(RecurrencePlanError::InvalidDimensions);
     }
-    let (plan, stripe) = wy_tiles(spec.req, facts)?;
+    let plan = select_recurrence_tile(spec.req, facts)?;
+    let stripe = plan.key_dim;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let c = plan.chunk_size; // 64
@@ -2242,7 +2220,7 @@ fn plan_chunk_bwd_wy_key_internal(
         kernel_name,
         params,
     };
-    Ok((planned, layout, stripe))
+    Ok((planned, layout))
 }
 
 /// Plans `ChunkBwdWyKey` under explicit [`NvidiaTargetFacts`] without emitting PTX or running
@@ -2251,7 +2229,7 @@ pub fn plan_recurrence_chunk_bwd_wy_key_with_facts(
     spec: ChunkRecurrenceBwdSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedRecurrenceKernel, RecurrencePlanError> {
-    plan_chunk_bwd_wy_key_internal(spec, facts).map(|(planned, _, _)| planned)
+    plan_chunk_bwd_wy_key_internal(spec, facts).map(|(planned, _)| planned)
 }
 
 /// Emits `ChunkBwdWyKey` under explicit [`NvidiaTargetFacts`].
@@ -2259,7 +2237,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     spec: ChunkRecurrenceBwdSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
-    let (planned, layout, dk) = plan_chunk_bwd_wy_key_internal(spec, facts)?;
+    let (planned, layout) = plan_chunk_bwd_wy_key_internal(spec, facts)?;
     let plan = planned
         .launch_plan
         .ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
@@ -2271,6 +2249,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     let core_matrix = is_bw || is_hopper;
     let c = plan.chunk_size; // 64
     let width = req.key_dim;
+    let dk = plan.key_dim;
     let striped = dk < width;
     let dv = req.value_dim;
     let vq = plan.value_block; // held-sum width (128 on B300/H100 when Dv >= 128!)

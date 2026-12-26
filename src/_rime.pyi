@@ -2992,6 +2992,7 @@ class RecurrenceLaunchPlanDict(TypedDict):
     family: str | None
     chunk_size: int
     key_dim: int
+    key_block: int
     value_block: int
     conv_width: int
     stages: int
