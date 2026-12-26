@@ -649,9 +649,9 @@ impl ScalarOp {
             | Self::SetpNeU64
             | Self::SetpNeuF32
             | Self::SetpNeuF64 => 1,
+            Self::CvtE2m1x2F32 => 8,
             Self::CvtBf16F32
             | Self::CvtF16F32
-            | Self::CvtE2m1x2F32
             | Self::CvtE4m3x2F32
             | Self::CvtE5m2x2F32
             | Self::CvtU16U32

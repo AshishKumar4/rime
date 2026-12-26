@@ -1228,6 +1228,17 @@ pub(crate) struct Launch {
     pub(crate) turns: u64,
 }
 
+/// Truncates a scalar parameter word to the byte width loaded by `ld.param.<ty>`.
+pub(crate) const fn truncate_param_word(word: u64, ty: PtxType) -> Option<u64> {
+    match ty.bytes() {
+        1 => Some(word & 0xFF),
+        2 => Some(word & 0xFFFF),
+        4 => Some(word & u32::MAX as u64),
+        8 => Some(word),
+        _ => None,
+    }
+}
+
 impl Launch {
     /// Steps after which one warp of the launch counts as looping forever, so that a kernel that never exits is
     /// reported: as many as its program has statements, once more than the words of memory the launch holds and the
@@ -1240,11 +1251,13 @@ impl Launch {
     }
 
     /// What `ld.param` reads of parameter `index`.
-    fn param(&self, index: usize) -> Option<u64> {
+    fn param_typed(&self, index: usize, ty: PtxType) -> Option<u64> {
         match self.params.get(index)?.1 {
-            ParamValue::Word(word) => Some(word),
-            ParamValue::Buffer { buffer, offset } => Some(buffer_address(buffer) + self.buffers[buffer].first + offset),
-            ParamValue::TensorMap(..) => None,
+            ParamValue::Word(word) => truncate_param_word(word, ty),
+            ParamValue::Buffer { buffer, offset } if ty.bytes() == 8 => {
+                Some(buffer_address(buffer) + self.buffers[buffer].first + offset)
+            }
+            _ => None,
         }
     }
 
@@ -4377,7 +4390,7 @@ impl<'a> Machine<'a> {
                 }
                 self.followers.same(warp, *dst, mask);
             }
-            PtxInst::Load { space: Space::Param, dst, addr, .. } => {
+            PtxInst::Load { space: Space::Param, ty, dst, addr } => {
                 let mut left = mask;
                 while left != 0 {
                     let lane = left.trailing_zeros() as usize;
@@ -4385,11 +4398,11 @@ impl<'a> Machine<'a> {
                     let group = if same { left } else { 1 << lane };
                     let at = self.known_operand((c, w, lane), &addr.base, "a parameter address")?;
                     let index = ((at ^ PARAM_BASE) >> PARAM_SHIFT) as usize;
-                    let val = self.launch.param(index).filter(|_| addr.offset == 0);
+                    let val = self.launch.param_typed(index, *ty).filter(|_| addr.offset == 0);
                     let val = val.ok_or("reads a parameter that is not a scalar")?;
                     self.ctas[c].warps[w].regs.fill(dst[0], group, Val::known(val));
                     if self.followers.on != 0 {
-                        self.followers.load_param(warp, dst[0], group, index);
+                        self.followers.load_param(warp, dst[0], group, index, *ty);
                     }
                     left &= !group;
                 }

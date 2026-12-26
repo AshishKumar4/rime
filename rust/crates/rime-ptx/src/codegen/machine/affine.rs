@@ -539,17 +539,18 @@ fn eval_data_op(
         PtxInst::Scalar { op: sop, dst, .. } => {
             regs[*dst as usize] = eval_sym_scalar(*sop, &op.srcs, regs, max_idx);
         }
-        PtxInst::Load { space: Space::Param, dst, addr, .. } => {
+        PtxInst::Load { space: Space::Param, ty, dst, addr } => {
             regs[dst[0] as usize] = match regs[reg_of(&addr.base) as usize] {
                 Sym::Param(idx) if addr.offset == 0 => match launch.params.get(idx).map(|(_, v)| v) {
-                    Some(ParamValue::Buffer { buffer, offset }) => Sym::Affine {
+                    Some(ParamValue::Buffer { buffer, offset }) if ty.bytes() == 8 => Sym::Affine {
                         buf: Some(*buffer),
                         base: i128::from(*offset),
                         coeff: [0, 0, 0, 0],
                     },
                     Some(ParamValue::Word(w)) => {
                         if fixed_params.is_none_or(|fp| fp.get(idx) == Some(&true)) {
-                            Sym::const_u64(*w)
+                            super::truncate_param_word(*w, *ty)
+                                .map_or(Sym::Unknown, Sym::const_u64)
                         } else {
                             Sym::Unknown
                         }
@@ -4737,28 +4738,48 @@ pub(crate) fn verify_reduction_bounds_sound(
                                             let is_fixed = fixed_params
                                                 .is_none_or(|fp| fp.get(idx).copied().unwrap_or(false));
                                             if is_fixed {
-                                                let val = match ty.bytes() {
-                                                    1 => *w & 0xFF,
-                                                    2 => *w & 0xFFFF,
-                                                    4 => *w & u64::from(u32::MAX),
-                                                    _ => *w,
-                                                };
-                                                AbsVal::Int {
-                                                    lo: u128::from(val),
-                                                    hi: u128::from(val),
-                                                    align: pow2_align(val),
-                                                }
+                                                super::truncate_param_word(*w, *ty).map_or(
+                                                    AbsVal::Top,
+                                                    |val| AbsVal::Int {
+                                                        lo: u128::from(val),
+                                                        hi: u128::from(val),
+                                                        align: pow2_align(val),
+                                                    },
+                                                )
                                             } else if let Some(rule) = abi.scalar_rules.get(idx).copied()
                                                 && let Some(sp) = canon_scalar_rule(abi, rule)
                                             {
                                                 if sp.atoms.is_empty() {
-                                                    AbsVal::Int {
-                                                        lo: u128::from(sp.scale),
-                                                        hi: u128::from(sp.scale),
-                                                        align: pow2_align(sp.scale),
-                                                    }
+                                                    super::truncate_param_word(sp.scale, *ty)
+                                                        .map_or(AbsVal::Top, |val| AbsVal::Int {
+                                                            lo: u128::from(val),
+                                                            hi: u128::from(val),
+                                                            align: pow2_align(val),
+                                                        })
                                                 } else {
-                                                    AbsVal::Sym(sp, ty.bytes() <= 4)
+                                                    let role_bytes = match abi.param_roles.get(idx).copied() {
+                                                        Some(FormalParamRole::ScalarU32 | FormalParamRole::ScalarF32) => {
+                                                            Some(4u32)
+                                                        }
+                                                        Some(FormalParamRole::ScalarU64 | FormalParamRole::ScalarF64) => {
+                                                            Some(8u32)
+                                                        }
+                                                        _ => None,
+                                                    };
+                                                    // Retain symbolic ABI extent only when the load
+                                                    // width is lossless for the parameter's ABI type.
+                                                    if role_bytes.is_some_and(|rb| ty.bytes() >= rb)
+                                                        && ty.bytes() <= 8
+                                                    {
+                                                        AbsVal::Sym(sp, role_bytes == Some(4))
+                                                    } else {
+                                                        super::truncate_param_word(u64::MAX, *ty)
+                                                            .map_or(AbsVal::Top, |max_v| AbsVal::Int {
+                                                                lo: 0,
+                                                                hi: u128::from(max_v),
+                                                                align: 1,
+                                                            })
+                                                    }
                                                 }
                                             } else {
                                                 // Unconstrained `ScalarParamRule::Any` (or dynamic

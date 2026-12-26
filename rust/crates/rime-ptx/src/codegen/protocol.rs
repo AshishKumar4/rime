@@ -3579,7 +3579,7 @@ mod tests {
                 "ret;".to_string(),
             ]
             .into(),
-            ..selp_kernel
+            ..selp_kernel.clone()
         };
         assert!(
             verify_launch_scratch_coverage(
@@ -3597,6 +3597,58 @@ mod tests {
             audit_protocol(&free_k_ok_kernel, &abi_free_k, facts(TargetSm::Sm90a), 0).is_ok(),
             "non-affine Any-k selection shifted to 0 must pass AbiWide audit_protocol"
         );
+
+        // 6. Narrow `ld.param.u8` of an `EqArgDim` scalar tied to `Fixed(256)` loads `0` (not 256):
+        //    guarding the CTA-17 OOB reduction by `setp.eq.u32 %p1, %r1, 0;` MUST remain reachable
+        //    and fail in both concrete and `AbiWide` audits (and likewise for dynamic `AnyPos`).
+        for (name, dim1_rule) in [
+            ("red_selp_param_u8_fixed256_oob", DimConstraint::Fixed(256)),
+            ("red_selp_param_u8_anypos_oob", DimConstraint::AnyPos),
+        ] {
+            let mut abi_u8 = abi_selp.clone();
+            abi_u8.arg_specs[0].rank = Some(2);
+            abi_u8.arg_specs[0].dims[1] = dim1_rule;
+            abi_u8.param_roles.push(FormalParamRole::ScalarU32);
+            abi_u8.scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 1 });
+            let mut u8_params = selp_kernel.params.clone();
+            u8_params.push(PtxParam { name: "p_n".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+            let u8_kernel = PtxKernel {
+                name: name.into(),
+                params: u8_params,
+                reg_decls: vec![
+                    PtxRegDecl::named(PtxType::Pred, &["%p0", "%p1"]),
+                    PtxRegDecl::named(PtxType::U32, &["%r0", "%r1"]),
+                    PtxRegDecl::named(PtxType::U64, &["%rd0", "%rd1", "%rd2", "%rd3"]),
+                    PtxRegDecl::named(PtxType::F32, &["%f0"]),
+                ],
+                body: vec![
+                    "ld.param.u64 %rd0, [in];".to_string(),
+                    "ld.param.u64 %rd1, [scratch];".to_string(),
+                    "ld.param.u64 %rd2, [out];".to_string(),
+                    "ld.param.u8 %r1, [p_n];".to_string(),
+                    "mov.f32 %f0, 0f3F800000;".to_string(),
+                    "mov.u32 %r0, %ctaid.x;".to_string(),
+                    "setp.eq.u32 %p0, %r0, 17;".to_string(),
+                    "selp.b64 %rd3, 4, 0, %p0;".to_string(),
+                    "add.u64 %rd1, %rd1, %rd3;".to_string(),
+                    "setp.eq.u32 %p1, %r1, 0;".to_string(),
+                    "@%p1 red.global.add.f32 [%rd1], %f0;".to_string(),
+                    "ret;".to_string(),
+                ]
+                .into(),
+                ..selp_kernel.clone()
+            };
+            let args_2d =
+                [BufferContract { dtype: BufferDType::F32, rank: 2, dims: [2, 256, 0, 0, 0] }];
+            assert!(
+                verify_launch_scratch_coverage(&u8_kernel, &abi_u8, TargetSm::Sm90a, &args_2d, &rets, &[]).is_err(),
+                "{name}: narrow ld.param.u8==0 guard over OOB reduction MUST remain reachable in concrete check"
+            );
+            assert!(
+                audit_protocol(&u8_kernel, &abi_u8, facts(TargetSm::Sm90a), 0).is_err(),
+                "{name}: narrow ld.param.u8==0 guard over OOB reduction MUST remain reachable in audit_protocol"
+            );
+        }
     }
 
     /// The CTAs of a grid that each write scratch of their own, which the audit showed none reads or writes another's
