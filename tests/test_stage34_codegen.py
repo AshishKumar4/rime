@@ -613,9 +613,21 @@ def test_stage4_rows_family_direct_ptx_codegen_and_abi() -> None:
     assert gf_staged["smem_bytes"] - gf_stream["smem_bytes"] >= 128 * 4
 
     # All remaining Stage 4 rows emitters emit valid ABI-certified PTX.
+    bwd_msq = rime.codegen_emit_row_norm_ptx("sm_100a", kind="rmsnorm", backward=True, residual="add", has_stream_cotangent=True, row_width_hint=2560)
+    bwd_inv = rime.codegen_emit_row_norm_ptx("sm_100a", kind="rmsnorm", backward=True, residual="add", has_stream_cotangent=True, stat_is_inv=True, row_width_hint=2560)
+    assert "_sinv" in bwd_inv["symbol"] and bwd_inv["symbol"] != bwd_msq["symbol"]
+    for bad_kw in (
+        {"kind": "rmsnorm", "backward": False, "stat_is_inv": True},
+        {"kind": "layernorm", "backward": True, "stat_is_inv": True},
+        {"kind": "rmsnorm", "backward": True, "epilogue": "stats_only", "has_weight": False, "stat_is_inv": True},
+    ):
+        with pytest.raises(ValueError):
+            rime.codegen_emit_row_norm_ptx("sm_100a", **bad_kw)
+
     for gen in (
         rime.codegen_emit_row_norm_ptx("sm_100a", kind="rmsnorm", residual="add", weight_offset=True, row_width_hint=2560, uses_pdl=True),
-        rime.codegen_emit_row_norm_ptx("sm_100a", kind="rmsnorm", backward=True, residual="add", has_stream_cotangent=True, row_width_hint=2560),
+        bwd_msq,
+        bwd_inv,
         rime.codegen_emit_swiglu_ptx("sm_100a", packed=True, backward=False, row_width_hint=5120),
         rime.codegen_emit_swiglu_ptx("sm_100a", packed=True, backward=True, accurate=True, row_width_hint=5120),
         rime.codegen_emit_swiglu_ptx("sm_100a", io_dtype="f32", up_dtype="bf16", packed=False, backward=False, row_width_hint=5120),
