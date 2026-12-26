@@ -662,7 +662,7 @@ structure codegen.attention.plan.PrefillTileConfig where
   ordered_band : Bool
 
 /-- [rime_ptx::codegen::attention::plan::PrefillResources]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 283:0-288:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 345:0-350:1
     Visibility: public -/
 structure codegen.attention.plan.PrefillResources where
   smem_bytes : Std.U32

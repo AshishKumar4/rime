@@ -2011,7 +2011,8 @@ pub(super) fn emit_kv_loop_bounds(body: &mut Vec<String>, spec: &AttentionCodege
 /// Whether the 2-row forward softmax can keep `%f_m{0,1}` unscaled and fuse `s * scale_log2e - m * scale_log2e` into
 /// a single `fma.rn.f32` per score element (FA3 fused-scale softmax).
 fn fused_softmax_scale(spec: &AttentionCodegenSpec) -> bool {
-    !spec.softcap
+    !matches!(spec.dtype, MmaDType::Tf32)
+        && !spec.softcap
         && spec.surface.bias.is_none()
         && !spec.surface.query_scales
         && !spec.surface.key_scales

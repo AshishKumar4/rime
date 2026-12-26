@@ -4310,4 +4310,78 @@ mod tests {
             compile_kernel(&compile_req).expect("quantized decode compile");
         }
     }
+
+    #[test]
+    fn stage4_attention_bwd_d256_split_grads_packed_rope_admitted_on_hopper_and_blackwell() {
+        // Exact packed gated wide-head (D=256, BF16 Q/K/V, F32 dO, spans+ids, query+key RoPE pullback)
+        // two-pass backward that previously declined with SmemBudgetExceeded when halves took a separate 64 KiB slot.
+        for (sm_major, sm_minor) in [(9u16, 0u16), (10, 0)] {
+            let target = target(sm_major, sm_minor, true, 232_448, 8);
+            let make_ops = |laid: bool| {
+                vec![
+                    tensor(Dtype::Bf16, &[4, 6144, 16, 256], laid),
+                    tensor(Dtype::Bf16, &[4, 6144, 4, 256], laid),
+                    tensor(Dtype::Bf16, &[4, 6144, 4, 256], laid),
+                    tensor(Dtype::F32, &[4, 6144, 16, 256], laid),
+                    tensor(Dtype::F32, &[4, 16, 6144], laid),
+                    tensor(Dtype::F32, &[4, 16, 6144], laid),
+                    tensor(Dtype::F32, &[4, 16, 6144], laid),
+                    tensor(Dtype::S32, &[4, 6144], laid),
+                    tensor(Dtype::S32, &[4, 6144], laid),
+                    tensor(Dtype::S32, &[4, 6144], laid),
+                    tensor(Dtype::S32, &[4, 6144], laid),
+                    tensor(Dtype::F32, &[4, 6144, 32], laid),
+                    tensor(Dtype::F32, &[4, 6144, 32], laid),
+                    tensor(Dtype::F32, &[4, 6144, 32], laid),
+                    tensor(Dtype::F32, &[4, 6144, 32], laid),
+                ]
+            };
+            let make_rets = |laid: bool| {
+                vec![
+                    tensor(Dtype::F32, &[4, 6144, 16, 256], laid),
+                    tensor(Dtype::F32, &[4, 6144, 4, 256], laid),
+                    tensor(Dtype::F32, &[4, 6144, 4, 256], laid),
+                ]
+            };
+            let req = RegionPlanRequest {
+                composite_name: COMPOSITE_ATTENTION.into(),
+                composite_version: 1,
+                target,
+                operands: make_ops(false),
+                results: make_rets(false),
+                attrs: vec![
+                    ("accurate".into(), AttrValue::Bool(false)),
+                    ("direction".into(), AttrValue::Str("backward".into())),
+                    ("heads".into(), AttrValue::I64(16)),
+                    ("ids".into(), AttrValue::Bool(true)),
+                    ("key_rope".into(), AttrValue::Bool(true)),
+                    ("layout".into(), AttrValue::Str("bshd".into())),
+                    ("mask".into(), AttrValue::Str("full".into())),
+                    ("query_rope".into(), AttrValue::Bool(true)),
+                    ("rope".into(), AttrValue::Str("half".into())),
+                    ("rope_span".into(), AttrValue::Str("leading".into())),
+                    ("rotary_dim".into(), AttrValue::I64(64)),
+                    ("scale".into(), AttrValue::F64(0.0625)),
+                    ("softcap".into(), AttrValue::Bool(false)),
+                    ("spans".into(), AttrValue::Bool(true)),
+                    ("uses_pdl".into(), AttrValue::Bool(false)),
+                ],
+                has_inplace_accumulator: false,
+            };
+            let PlanOutcome::Accepted(plan) = plan_region(&req).expect("d256 split_grads plan") else {
+                panic!("sm_{sm_major}{sm_minor} must admit D=256 BF16 split_grads packed RoPE backward");
+            };
+            let compiled = compile_kernel(&CompileKernelRequest {
+                backend_config: plan.backend_config,
+                target,
+                operands: make_ops(true),
+                results: make_rets(true),
+                output_aliases: plan.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .expect("d256 split_grads compile");
+            assert_eq!(compiled.launches.len(), 2, "two-pass RoPE backward emits dKV + dQ launches");
+        }
+    }
 }

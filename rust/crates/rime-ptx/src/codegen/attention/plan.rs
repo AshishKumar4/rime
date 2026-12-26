@@ -265,6 +265,68 @@ pub(crate) fn band_scratch_bytes(
     checked_aligned_tile_bytes(MmaDType::Tf32, elems)
 }
 
+/// Shared memory of Hopper backward's dedicated fp32 `dQ` TMA reduction buffer (`4 * local_q * head_dim`, aligned to
+/// 1024 B): allocated for non-wide 16-bit query-walks with `head_dim <= value_dim` and no `split_grads` / `ordered_band`,
+/// letting `dQ` stage and fire `cp.reduce.async.bulk.tensor.add` overlapped with `dV`+`dK` and `S_{t+1}`+`dP_{t+1}`
+/// without draining WGMMA to reuse stage `t`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hopper_dq_buf_bytes(
+    family: NvidiaIsaFamily,
+    dtype: MmaDType,
+    walks_keys: bool,
+    adds_query_grads: bool,
+    split_grads: bool,
+    ordered_band: bool,
+    local_q: u32,
+    head_dim: u32,
+    value_dim: u32,
+) -> Result<u32, AttentionPlanError> {
+    let is_hopper = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
+    if !is_hopper
+        || walks_keys
+        || !adds_query_grads
+        || split_grads
+        || ordered_band
+        || wide_heads(dtype, head_dim, value_dim)
+        || head_dim > value_dim
+    {
+        return Ok(0);
+    }
+    let elems = match local_q.checked_mul(head_dim) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    checked_aligned_tile_bytes(MmaDType::Tf32, elems)
+}
+
+/// Adds backward's optional trailing scratch (`band_scratch_bytes` + `hopper_dq_buf_bytes`) onto `base`.
+fn add_bwd_tail_smem(
+    base: u32,
+    cfg: PrefillTileConfig,
+    local_q: u32,
+) -> Result<u32, AttentionPlanError> {
+    let band = band_scratch_bytes(cfg.ordered_band, cfg.walks_keys, local_q, cfg.block_kv)?;
+    let with_band = match base.checked_add(band) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let dq_buf = hopper_dq_buf_bytes(
+        cfg.family,
+        cfg.dtype,
+        cfg.walks_keys,
+        cfg.adds_query_grads,
+        cfg.split_grads,
+        cfg.ordered_band,
+        local_q,
+        cfg.head_dim,
+        cfg.value_dim,
+    )?;
+    match with_band.checked_add(dq_buf) {
+        Some(v) => Ok(v),
+        None => Err(AttentionPlanError::SmemBudgetExceeded),
+    }
+}
+
 /// The shared memory of an fp32 output gradient's halves (`halves_tiled`), `elems` of them in `dtype`'s tiles: none
 /// where the call's gradient is of its own type or its family's products take them from registers.
 fn halves_bytes(family: NvidiaIsaFamily, dtype: MmaDType, split_grads: bool, elems: u32) -> Result<u32, AttentionPlanError> {
@@ -2118,12 +2180,8 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        // An fp32 output gradient's halves, where the products read them from tiles of their own (`halves_tiled`).
-        let halves = halves_bytes(cfg.family, cfg.dtype, cfg.split_grads, do_elems)?;
-        let s3 = match s3.checked_add(halves) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
+        // An fp32 output gradient (`split_grads`) converts in-place into its two 16-bit halves (`dhi`, `dlo`) inside
+        // its own `do_bytes` slot (`emit_halves_tiles_bar`), requiring zero extra SMEM (unblocking `D=256` gated bwd).
         // A walk of the keys writes `dQ` through an fp32 tile over the tiles it held and its ring, past the header: its
         // rows of `head_dim` words and 8 more (`bwd::query_grads_pitch`). Its CTA makes no `dV`, whose probabilities a
         // third tile would hold (`owns_probability_tile` of no key gradients).
@@ -2161,11 +2219,7 @@ fn compute_prefill_smem_for_cfg(
         } else {
             s3
         };
-        let band = band_scratch_bytes(cfg.ordered_band, cfg.walks_keys, local_q, cfg.block_kv)?;
-        match s3.checked_add(band) {
-            Some(v) => Ok(v),
-            None => Err(AttentionPlanError::SmemBudgetExceeded),
-        }
+        add_bwd_tail_smem(s3, cfg, local_q)
     } else {
         let k_elems = match local_kv.checked_mul(cfg.head_dim) {
             Some(v) => v,

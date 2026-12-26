@@ -1272,6 +1272,51 @@ ptxas: &Path, version: Version) -> Report {
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
             check_clean_cubin(label, &generated, TargetSm::Sm90a, &spec.symbol, ptxas, &scratch, &mut report);
         }
+        // Gated packed wide-head (D=256) two-pass backward (`split_grads` FP32 dO + packed `spans`/`ids` + rotary
+        // pullback on both query and key): certifies in-place halves conversion fits SMEM on Hopper and Blackwell at 0 B spill.
+        for (sm_tag, sm) in [("sm90a", TargetSm::Sm90a), ("sm100a", TargetSm::Sm100a)] {
+            if !ptxas_supports_target(version, sm) {
+                continue;
+            }
+            for (dir_tag, direction) in [("dkv", AttentionDirection::BackwardDkvDq), ("dq", AttentionDirection::BackwardDq)] {
+                let label = format!("attn_bwd_d256_split_grads_rope_{dir_tag}_{sm_tag}");
+                let spec = AttentionCodegenSpec {
+                    symbol: format!("rime_{label}"),
+                    target_sm: sm,
+                    direction,
+                    dtype: MmaDType::Bf16,
+                    block_q: 64,
+                    block_kv: 64,
+                    head_dim: 256,
+                    value_dim: 256,
+                    stages: 1,
+                    cluster_ctas: 1,
+                    allow_nonportable_cluster: false,
+                    uses_cta_group_2: false,
+                    uses_pdl: false,
+                    mask: AttentionMask::Full,
+                    softcap: false,
+                    gqa_ratio: 4,
+                    swizzle: SwizzleMode::B128,
+                    surface: AttentionSurface {
+                        layout: AttentionLayout::Bshd,
+                        heads: 16,
+                        spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
+                        rope_pullback: Some(RopePullback {
+                            rope: Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: true },
+                            query: true,
+                            key: true,
+                        }),
+                        split_grads: true,
+                        ..AttentionSurface::default()
+                    },
+                    kv_splits: 1,
+                    packed_heads: 1,
+                };
+                let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+                check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+            }
+        }
     }
     // Tiles of 128 queries and 128 keys on Blackwell, whose maps of rows make no lane: the gradients of a key's own bias and
     // of a separable bias's columns, summed in the order of the warps.
