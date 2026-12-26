@@ -2303,7 +2303,7 @@ fn gemm_tile_k(
         return Ok(tile_k);
     }
     let probe = GemmPlanRequest { requested_stages: 0, ..req };
-    match gemm_stages(probe, exec_family, facts, tile, 1, false, loaded, raw_bytes) {
+    match gemm_stages(probe, exec_family, facts, tile, 1, false, loaded, raw_bytes, 1) {
         Ok(_) => Ok(tile_k),
         Err(_) => Ok(tile_k / 2),
     }
@@ -2511,8 +2511,9 @@ const fn gemm_uses_mbarrier(exec_family: NvidiaIsaFamily, loaded: GemmRows) -> b
 }
 
 /// Maximum stages a ring that resets at stage 0 per tile can ever occupy when a packed read
-/// prologue pins `K = Fixed(req.k)` in `FormalKernelAbi`: `max(1, ceil(req.k / tile_k))` when
-/// `tile_k > 0`, the ring resets per tile (`!uses_mbarrier || !persistent`), and either operand is
+/// prologue pins `K = Fixed(req.k)` in `FormalKernelAbi`: `max(1, ceil(ceil(req.k / tile_k) / div))`
+/// (with `div = splits` on Dense Split-K, else `1`) when `tile_k > 0`, the ring resets per tile
+/// (`!uses_mbarrier || !persistent`), the kernel is not `GroupedTgmm`, and either operand is
 /// `RawOperand::Packed`, else `0` (unbounded). Applies to both auto and explicit stage requests so
 /// planning rejects unreachable stage counts instead of failing `live-buffers` at emission.
 fn pinned_ring_k_cap(
@@ -2521,19 +2522,28 @@ fn pinned_ring_k_cap(
     uses_mbarrier: bool,
     loaded: GemmRows,
     tile_k: u32,
+    splits: u32,
 ) -> u32 {
     if tile_k == 0 {
         return 0;
     }
     let resets_per_tile = !uses_mbarrier || !persistent;
     let k_pinned = is_packed_raw(loaded.a_raw) || is_packed_raw(loaded.b_raw);
-    if !resets_per_tile || !k_pinned {
+    if !resets_per_tile || !k_pinned || req.kind.is_tgmm() {
         return 0;
     }
     let q = req.k / tile_k;
     let r = req.k % tile_k;
     let kt = if r > 0 { q + 1 } else { q };
-    if kt == 0 { 1 } else { kt }
+    let div = if matches!(req.kind, GemmKernelKind::Dense) && splits > 1 {
+        splits
+    } else {
+        1
+    };
+    let sq = kt / div;
+    let sr = kt % div;
+    let steps = if sr > 0 { sq + 1 } else { sq };
+    if steps == 0 { 1 } else { steps }
 }
 
 /// The ring of a block: its stages (up to `max_stages`), bytes from one to the next, and shared
@@ -2639,6 +2649,7 @@ fn gemm_stages(
     persistent: bool,
     loaded: GemmRows,
     raw_bytes: u32,
+    splits: u32,
 ) -> Result<(u32, u32, u32), GemmPlanError> {
     let (tile_m, tile_n, tile_k, cta_group) = tile;
     let uses_tma = loaded.a_tma;
@@ -2656,7 +2667,7 @@ fn gemm_stages(
     } else {
         crate::codegen::prefetch::CP_ASYNC_PENDING + 1
     };
-    let k_cap = pinned_ring_k_cap(req, persistent, uses_mbarrier, loaded, tile_k);
+    let k_cap = pinned_ring_k_cap(req, persistent, uses_mbarrier, loaded, tile_k, splits);
     let max_stages = if k_cap > 0 && k_cap < base_max_stages {
         k_cap
     } else {
@@ -2859,8 +2870,22 @@ fn plan_gemm_rows(
     let threads_per_block = gemm_threads(req, exec_family, facts, warpgroups, loaded.a_tma)?;
     let (tmem_turns, tmem_columns) =
         gemm_tmem(req, exec_family, facts, tile_n, tile_k, persistent)?;
-    let (stages, stage_stride_bytes, base_smem) =
-        gemm_stages(req, exec_family, facts, tile, warpgroups, persistent, loaded, raw_bytes)?;
+    if tile_k == 0 {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
+    let (splits, active_ctas, grid_block_n) =
+        gemm_grid(req, exec_family, facts, (tile_m, tile_n, tile_k), cluster_ctas, persistent)?;
+    let (stages, stage_stride_bytes, base_smem) = gemm_stages(
+        req,
+        exec_family,
+        facts,
+        tile,
+        warpgroups,
+        persistent,
+        loaded,
+        raw_bytes,
+        splits,
+    )?;
     let ep_slack = hopper_epilogue_slack_smem(facts.max_smem_bytes, base_smem);
     let (_, _, ep_smem) = hopper_epilogue_tma_box(
         req,
@@ -2872,8 +2897,6 @@ fn plan_gemm_rows(
         persistent,
     );
     let smem_bytes = base_smem + ep_smem;
-    let (splits, active_ctas, grid_block_n) =
-        gemm_grid(req, exec_family, facts, (tile_m, tile_n, tile_k), cluster_ctas, persistent)?;
 
     Ok(GemmLaunchPlan {
         family: facts.family,

@@ -18116,7 +18116,7 @@ def codegen.gemm.plan.gemm_lay_rows
       (core.convert.FromSame codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::hopper_ep_try_atom]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2740:0-2770:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2751:0-2781:1 -/
 def codegen.gemm.plan.hopper_ep_try_atom
   (out_tile_bytes : Std.U64) (warpgroups : Std.U32) (slack_smem : Std.U32)
   (atom : Std.U32) (allow_double : Bool) (persistent : Bool) :
@@ -18163,7 +18163,7 @@ def codegen.gemm.plan.hopper_ep_try_atom
             else ok (0#u32, 0#u32, 0#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::hopper_epilogue_tma_box]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2776:0-2832:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2787:0-2843:1
     Visibility: public -/
 def codegen.gemm.plan.hopper_epilogue_tma_box
   (req : codegen.gemm.plan.GemmPlanRequest)
@@ -18772,7 +18772,7 @@ def codegen.gemm.plan.hopper_epilogue_tma_box
   else ok (0#u32, 0#u32, 0#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::ring_stage_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2606:0-2629:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2616:0-2639:1 -/
 def codegen.gemm.plan.ring_stage_bytes
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily) (tile_m : Std.U32)
@@ -18843,7 +18843,7 @@ def codegen.gemm.plan.ring_stage_bytes
         cta_group b2 extra
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_ring]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2542:0-2600:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2552:0-2610:1 -/
 def codegen.gemm.plan.gemm_ring
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -18946,11 +18946,11 @@ def codegen.gemm.plan.is_packed_raw
   | codegen.gemm.plan.RawOperand.Packed _ _ => ok true
 
 /-- [rime_ptx::codegen::gemm::plan::pinned_ring_k_cap]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2518:0-2537:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2519:0-2547:1 -/
 def codegen.gemm.plan.pinned_ring_k_cap
   (req : codegen.gemm.plan.GemmPlanRequest) (persistent : Bool)
   (uses_mbarrier : Bool) (loaded : codegen.gemm.plan.GemmRows)
-  (tile_k : Std.U32) :
+  (tile_k : Std.U32) (splits : Std.U32) :
   Result Std.U32
   := do
   if tile_k = 0#u32
@@ -18969,14 +18969,38 @@ def codegen.gemm.plan.pinned_ring_k_cap
     then
       if k_pinned
       then
-        let q ← req.k / tile_k
-        let r ← req.k % tile_k
-        let kt ← if r > 0#u32
-                   then q + 1#u32
-                   else ok q
-        if kt = 0#u32
-        then ok 1#u32
-        else ok kt
+        let b1 ← codegen.gemm.plan.GemmKernelKind.is_tgmm req.kind
+        if b1
+        then ok 0#u32
+        else
+          let q ← req.k / tile_k
+          let r ← req.k % tile_k
+          let kt ← if r > 0#u32
+                     then q + 1#u32
+                     else ok q
+          let b2 ←
+            match req.kind with
+            | codegen.gemm.plan.GemmKernelKind.Dense => ok true
+            | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+            | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+            | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+            | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+            | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+            | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+          let div ←
+            if b2
+            then if splits > 1#u32
+                 then ok splits
+                 else ok 1#u32
+            else ok 1#u32
+          let sq ← kt / div
+          let sr ← kt % div
+          let steps ← if sr > 0#u32
+                        then sq + 1#u32
+                        else ok sq
+          if steps = 0#u32
+          then ok 1#u32
+          else ok steps
       else ok 0#u32
     else ok 0#u32
 
@@ -19009,14 +19033,14 @@ def codegen.gemm.plan.gemm_uses_mbarrier
     else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_stages]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2633:0-2697:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2643:0-2708:1 -/
 def codegen.gemm.plan.gemm_stages
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
   (facts : codegen.legalize.NvidiaTargetFacts)
   (tile : (Std.U32 × Std.U32 × Std.U32 × Std.U32)) (warpgroups : Std.U32)
   (persistent : Bool) (loaded : codegen.gemm.plan.GemmRows)
-  (raw_bytes : Std.U32) :
+  (raw_bytes : Std.U32) (splits : Std.U32) :
   Result (core.result.Result (Std.U32 × Std.U32 × Std.U32)
     codegen.gemm.plan.GemmPlanError)
   := do
@@ -19043,7 +19067,7 @@ def codegen.gemm.plan.gemm_stages
         else codegen.prefetch.CP_ASYNC_PENDING + 1#u32
       let k_cap ←
         codegen.gemm.plan.pinned_ring_k_cap req persistent uses_mbarrier loaded
-          tile_k
+          tile_k splits
       let max_stages ←
         if k_cap > 0#u32
         then if k_cap < base_max_stages
@@ -19135,7 +19159,7 @@ def codegen.gemm.plan.gemm_tile_k
           let r2 ←
             codegen.gemm.plan.gemm_stages
               { req with requested_stages := 0#u32 } exec_family facts (tile_m,
-              tile_n, val, cta_group) 1#u32 false loaded raw_bytes
+              tile_n, val, cta_group) 1#u32 false loaded raw_bytes 1#u32
           match r2 with
           | core.result.Result.Ok _ => ok (core.result.Result.Ok val)
           | core.result.Result.Err _ =>
@@ -19341,7 +19365,7 @@ def codegen.gemm.plan.gemm_tmem
   else ok (core.result.Result.Ok (1#u32, 0#u32))
 
 /-- [rime_ptx::codegen::gemm::plan::plan_linear_ce_merge]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2700:0-2735:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2711:0-2746:1 -/
 def codegen.gemm.plan.plan_linear_ce_merge
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -19400,7 +19424,7 @@ def codegen.gemm.plan.plan_linear_ce_merge
       codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::hopper_epilogue_slack_smem]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2835:0-2842:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2846:0-2853:1
     Visibility: public -/
 def codegen.gemm.plan.hopper_epilogue_slack_smem
   (max_smem_bytes : Std.U32) (base_smem : Std.U32) : Result Std.U32 := do
@@ -19420,7 +19444,7 @@ def codegen.gemm.plan.hopper_epilogue_slack_smem
       else ok 0#u32
 
 /-- [rime_ptx::codegen::gemm::plan::plan_gemm_rows]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2846:0-2902:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2857:0-2925:1 -/
 def codegen.gemm.plan.plan_gemm_rows
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -19477,63 +19501,70 @@ def codegen.gemm.plan.plan_gemm_rows
               match cf6 with
               | core.ops.control_flow.ControlFlow.Continue val5 =>
                 let (tmem_turns, tmem_columns) := val5
-                let r7 ←
-                  codegen.gemm.plan.gemm_stages req val facts (tile_m, tile_n,
-                    val2, cta_group) warpgroups persistent loaded raw_bytes
-                let cf7 ← core.result.Result.Insts.CoreOpsTry.branch r7
-                match cf7 with
-                | core.ops.control_flow.ControlFlow.Continue val6 =>
-                  let (stages, stage_stride_bytes, base_smem) := val6
-                  let ep_slack ←
-                    codegen.gemm.plan.hopper_epilogue_slack_smem
-                      facts.max_smem_bytes base_smem
-                  let b1 ← if loaded.a_tma
-                             then ok true
-                             else ok loaded.b_tma
-                  let (_, _, ep_smem) ←
-                    codegen.gemm.plan.hopper_epilogue_tma_box req val
-                      warpgroups tile_n ep_slack b1 persistent
-                  let smem_bytes ← base_smem + ep_smem
-                  let r8 ←
+                if val2 = 0#u32
+                then
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+                else
+                  let r7 ←
                     codegen.gemm.plan.gemm_grid req val facts (tile_m, tile_n,
                       val2) cluster_ctas persistent
-                  let cf8 ← core.result.Result.Insts.CoreOpsTry.branch r8
-                  match cf8 with
-                  | core.ops.control_flow.ControlFlow.Continue val7 =>
-                    let (splits, active_ctas, grid_block_n) := val7
-                    ok (core.result.Result.Ok
-                      {
-                        family := facts.family,
-                        tile_m,
-                        tile_n,
-                        tile_k := val2,
-                        stages,
-                        cluster_ctas,
-                        uses_cta_group_2 := (cta_group = 2#u32),
-                        warpgroups,
-                        threads_per_block := val4,
-                        stage_stride_bytes,
-                        smem_bytes,
-                        tmem_columns,
-                        tmem_turns,
-                        grid_block_n,
-                        pingpong,
-                        persistent,
-                        uses_clc := req.uses_clc,
-                        uses_tma := loaded.a_tma,
-                        b_uses_tma := loaded.b_tma,
-                        splits,
-                        swizzle,
-                        active_ctas
-                      })
+                  let cf7 ← core.result.Result.Insts.CoreOpsTry.branch r7
+                  match cf7 with
+                  | core.ops.control_flow.ControlFlow.Continue val6 =>
+                    let (splits, active_ctas, grid_block_n) := val6
+                    let r8 ←
+                      codegen.gemm.plan.gemm_stages req val facts (tile_m,
+                        tile_n, val2, cta_group) warpgroups persistent loaded
+                        raw_bytes splits
+                    let cf8 ← core.result.Result.Insts.CoreOpsTry.branch r8
+                    match cf8 with
+                    | core.ops.control_flow.ControlFlow.Continue val7 =>
+                      let (stages, stage_stride_bytes, base_smem) := val7
+                      let ep_slack ←
+                        codegen.gemm.plan.hopper_epilogue_slack_smem
+                          facts.max_smem_bytes base_smem
+                      let b1 ←
+                        if loaded.a_tma
+                        then ok true
+                        else ok loaded.b_tma
+                      let (_, _, ep_smem) ←
+                        codegen.gemm.plan.hopper_epilogue_tma_box req val
+                          warpgroups tile_n ep_slack b1 persistent
+                      let smem_bytes ← base_smem + ep_smem
+                      ok (core.result.Result.Ok
+                        {
+                          family := facts.family,
+                          tile_m,
+                          tile_n,
+                          tile_k := val2,
+                          stages,
+                          cluster_ctas,
+                          uses_cta_group_2 := (cta_group = 2#u32),
+                          warpgroups,
+                          threads_per_block := val4,
+                          stage_stride_bytes,
+                          smem_bytes,
+                          tmem_columns,
+                          tmem_turns,
+                          grid_block_n,
+                          pingpong,
+                          persistent,
+                          uses_clc := req.uses_clc,
+                          uses_tma := loaded.a_tma,
+                          b_uses_tma := loaded.b_tma,
+                          splits,
+                          swizzle,
+                          active_ctas
+                        })
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                        codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
+                        codegen.gemm.plan.GemmPlanError) residual
                   | core.ops.control_flow.ControlFlow.Break residual =>
                     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                       codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
                       codegen.gemm.plan.GemmPlanError) residual
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                    codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
-                    codegen.gemm.plan.GemmPlanError) residual
               | core.ops.control_flow.ControlFlow.Break residual =>
                 core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                   codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
@@ -19564,7 +19595,7 @@ def codegen.gemm.plan.plan_gemm_rows
       codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::weight_only_codes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2911:0-2916:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2934:0-2939:1
     Visibility: public -/
 def codegen.gemm.plan.weight_only_codes
   (scale_mode : codegen.gemm.plan.GemmScaleMode) :
@@ -19579,7 +19610,7 @@ def codegen.gemm.plan.weight_only_codes
   | codegen.gemm.plan.GemmScaleMode.WeightOnlyNvFp4 => ok (4#u32, 16#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::weight_only_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2918:0-2951:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2941:0-2974:1 -/
 def codegen.gemm.plan.weight_only_tile
   (req : codegen.gemm.plan.GemmPlanRequest) :
   Result (core.result.Result (Std.U32 × Std.U32 × Std.U32)
@@ -19687,7 +19718,7 @@ def codegen.gemm.plan.weight_only_tile
         else ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
 
 /-- [rime_ptx::codegen::gemm::plan::plan_weight_only_gmm]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2953:0-2995:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2976:0-3018:1 -/
 def codegen.gemm.plan.plan_weight_only_gmm
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -19762,7 +19793,7 @@ def codegen.gemm.plan.plan_weight_only_gmm
       codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::read_rows]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3081:0-3093:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3104:0-3116:1 -/
 def codegen.gemm.plan.read_rows
   (rows : codegen.gemm.plan.GemmRows) (reads : codegen.gemm.plan.GemmReads)
   (apart : Bool) :
@@ -19797,7 +19828,7 @@ def codegen.gemm.plan.read_rows
   ok { rows1 with a_tma := b2, b_tma := b3, a_raw := ro, b_raw := ro1 }
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_a_rows_tma_aligned]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3019:0-3027:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3042:0-3050:1 -/
 def codegen.gemm.plan.gemm_a_rows_tma_aligned
   (req : codegen.gemm.plan.GemmPlanRequest)
   (family : codegen.legalize.NvidiaIsaFamily) :
@@ -19815,7 +19846,7 @@ def codegen.gemm.plan.gemm_a_rows_tma_aligned
   else codegen.gemm.plan.gemm_row_stride_tma_aligned req.dtype req.k
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_plan_for_b]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3031:0-3074:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3054:0-3097:1
     Visibility: public -/
 def codegen.gemm.plan.derive_gemm_plan_for_b
   (req : codegen.gemm.plan.GemmPlanRequest)
@@ -19909,7 +19940,7 @@ def codegen.gemm.plan.derive_gemm_plan_for_b
       codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_plan]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3009:0-3014:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3032:0-3037:1
     Visibility: public -/
 def codegen.gemm.plan.derive_gemm_plan
   (req : codegen.gemm.plan.GemmPlanRequest)

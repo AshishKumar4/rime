@@ -12927,6 +12927,60 @@ mod tests {
                 want_stages + 1
             );
         }
+
+        // Non-persistent packed Split-K on Blackwell (`Sm103a`, K=256, tile_k=64, splits=2): each
+        // CTA executes only `ceil(4 / 2) = 2` K steps starting from stage 0, so planning must derive
+        // `splits` first and cap stages at 2 (passing `LiveBuffers` and rejecting explicit 3).
+        let sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let split_spec = Stage4GemmSpec {
+            target_sm: TargetSm::Sm103a,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::Dense,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::F32,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                gather_mode: GemmGatherMode::None,
+                m: 256,
+                n: 384,
+                k: 256,
+                groups: 1,
+                accumulate: false,
+                tiled_scales: false,
+                persistent: false,
+                uses_pdl: false,
+                uses_clc: false,
+                accurate: false,
+                requested_tile_m: 128,
+                requested_tile_n: 128,
+                requested_tile_k: 64,
+                requested_stages: 0,
+                requested_splits: 2,
+            },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        let split_planned = plan_stage4_gemm_hooked(split_spec, sm103, hooks).unwrap();
+        let split_lp = split_planned.launch_plan.unwrap();
+        assert_eq!(split_lp.splits, 2);
+        assert_eq!(split_lp.stages, 2);
+        let split_emitted = emit_stage4_gemm_ptx_hooked(split_spec, sm103, hooks)
+            .expect("sm103 non-persistent packed split-K GEMM must pass LiveBuffers");
+        assert!(split_emitted.smem_bytes <= sm103.max_smem_bytes);
+        let split_over = Stage4GemmSpec {
+            req: GemmPlanRequest { requested_stages: 3, ..split_spec.req },
+            ..split_spec
+        };
+        assert!(
+            matches!(
+                plan_stage4_gemm_hooked(split_over, sm103, hooks),
+                Err(EmitError::Plan(GemmPlanError::SmemBudgetExceeded))
+            ),
+            "expected SmemBudgetExceeded for non-persistent packed split-K requested_stages=3 > 2"
+        );
     }
 }
 
