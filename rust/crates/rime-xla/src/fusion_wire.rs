@@ -170,7 +170,8 @@ impl GraphRewriteRequest {
             | (u8::from(self.options.fuse_products) << 1)
             | (u8::from(self.options.fuse_row_hooks) << 2)
             | (u8::from(self.options.recognize_patterns) << 3)
-            | (u8::from(self.options.use_cost_gate) << 4);
+            | (u8::from(self.options.use_cost_gate) << 4)
+            | (u8::from(self.options.deterministic) << 5);
         w.write_u8(flags);
 
         // Values
@@ -210,7 +211,7 @@ impl GraphRewriteRequest {
         let mut r = WireReader::new(bytes, MAGIC_GRAPH_REQ)?;
         let target = r.read_device_target()?;
         let flags = r.read_u8()?;
-        if flags & !0x1f != 0 {
+        if flags & !0x3f != 0 {
             return Err(XlaError::Wire(format!("unknown RewriteOptions flags 0x{flags:02x}")));
         }
         let options = RewriteOptions {
@@ -219,6 +220,7 @@ impl GraphRewriteRequest {
             fuse_row_hooks: (flags & 0x04) != 0,
             recognize_patterns: (flags & 0x08) != 0,
             use_cost_gate: (flags & 0x10) != 0,
+            deterministic: (flags & 0x20) != 0,
         };
 
         let val_count = r.read_remaining_bounded_count(5, "graph values")?;

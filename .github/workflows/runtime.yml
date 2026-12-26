@@ -60,8 +60,8 @@ jobs:
       - &emulator
         name: Install the emulated GPUs
         env:
-          BUNDLE: https://github.com/AshishKumar4/nvgpu-lean/releases/download/bundle-30fae8ccbee7/nvgpu-lean-bundle.tar.gz
-          SHA256: 864d8944f3c27451538b321c6fec0642b2ed119d808c1235856767321a39c455
+          BUNDLE: https://github.com/AshishKumar4/nvgpu-lean/releases/download/bundle-22e4e5a7a73a/nvgpu-lean-bundle.tar.gz
+          SHA256: 92cd13e2a6c4f830c4a3d8da7e2b5184c084ca8b0edf18d888114a10f6726897
         run: |
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 -o bundle.tar.gz "$BUNDLE"
@@ -76,11 +76,14 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/jax"
           # Dew's JAX, which donates buffers on rime_cuda as it does on CUDA.
           "$RUNNER_TEMP/jax/bin/pip" install --quiet --extra-index-url https://pypi.dewml.dev/simple \
-            jax==0.12.2.post42 jaxlib==0.12.2.post36
+            -r tools/jax_pin.txt
           target=$(sh tools/rust_toolchain.sh cargo metadata --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
           export NVGPU_LEAN_GPU=b200
           . "$RUNNER_TEMP/nvgpu-lean/env.sh"
           sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --release --locked --lib
+          # What needs four devices that run kernels and wait for each other, as nvgpu-lean's do, one test at a time.
+          NVGPU_LEAN_GPU=b200x4 sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml \
+            --release --locked --lib -- --ignored running:: --test-threads=1
           PJRT_NAMES_AND_LIBRARY_PATHS="rime_cuda:$target/release/librime_pjrt_cuda.so" \
             "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-cuda/tests/jax_client.py
 

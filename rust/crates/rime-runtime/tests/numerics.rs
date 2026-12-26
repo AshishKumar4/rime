@@ -86,21 +86,23 @@ fn assert_near(what: &str, got: &[f32], want: &[f64], share: f64) {
 }
 
 /// Each rank's updates of its rows land in the result of the rank each is for, where the update says, written into the
-/// others' memory between two collectives: as many ranks as there are devices, up to four, one alone its own only peer.
+/// others' memory between two collectives, their devices waiting for each other: one rank alone, its own only peer,
+/// then as many as there are devices, from two up to four.
 /// Rows of sixteen bytes are moved sixteen at a time, of twelve four, and of five one; their offsets and sizes are
 /// integers of four bytes with a sign, two without, and eight.
 #[test]
 fn a_ragged_all_to_all_lands_each_ranks_rows_where_they_say() {
     const EACH: usize = 2;
     let devices = rime_runtime::cuda_core::Context::device_count().unwrap();
-    let ranks = usize::try_from(devices).unwrap().clamp(1, 4);
-    let (rows, landing, updates) = (4, 16, ranks * EACH);
     let start = |d: usize, i: usize| ((d + 2 * i) % 3) as i32;
     let size = |d: usize, i: usize| ((d + i) % 3) as i32;
     let land = |d: usize, i: usize| ((d * EACH + i % EACH) * 2) as i32;
     // Once, and in a loop of three turns run twice, where its devices meet each turn of each run.
     let kinds = [(16_usize, 4, true, None), (12, 2, false, None), (5, 8, true, Some(3))];
-    for (row_bytes, index_bytes, signed, turns) in kinds {
+    let all = usize::try_from(devices).unwrap().clamp(2, 4);
+    let runs = [1, all].into_iter().flat_map(|ranks| kinds.map(|kind| (ranks, kind)));
+    for (ranks, (row_bytes, index_bytes, signed, turns)) in runs {
+        let (rows, landing, updates) = (4, 16, ranks * EACH);
         let index = rime_runtime::Index { bytes: index_bytes, signed };
         let byte = |d: usize, at: usize| (d * 64 + at % 61) as u8;
         let mut want = vec![vec![0xee_u8; landing * row_bytes]; ranks];
@@ -207,6 +209,58 @@ fn graphs_that_share_a_workspace_compute_as_by_themselves() {
     assert_eq!(small_to.to_host::<u32>(&mut stream).unwrap(), small_words);
 }
 
+/// Where a graph of one rank left the shared workspace mapped in a piece too small for the buffer of a later collective,
+/// that buffer is in the next piece, whole: NCCL hangs registering one that spans two, where its ranks are of one process.
+/// The ranks sum through it, and the earlier graph still computes as by itself.
+#[test]
+fn ranks_sum_through_a_workspace_that_a_graph_of_one_rank_left_in_pieces() {
+    let count: u32 = 3 << 18;
+    let found = on_ranks(2, |mut rank| {
+        rank.gpu.share_workspace().unwrap();
+        let mut stream = rank.gpu.stream().unwrap();
+        let small = (rank.number == 0).then(|| {
+            let words: Vec<u32> = (7..7 + 1024).collect();
+            let from = rank.gpu.from_host(&mut stream, BufferDType::U32, &[1024], &words).unwrap();
+            let to = rank.gpu.zeros(&mut stream, BufferDType::U32, &[1024]).unwrap();
+            let mut step = Step::new();
+            let (from_, to_) = (step.tensor(&from), step.tensor(&to));
+            let between = step.workspace(BufferDType::U32, &[1024]).unwrap();
+            step.copy(from_, between).unwrap();
+            step.copy(between, to_).unwrap();
+            let graph = rank.gpu.compile(&mut stream, step).unwrap();
+            stream.synchronize().unwrap();
+            (graph, to, words, rank.gpu.workspace_bytes().unwrap())
+        });
+        let world = rank.world();
+        let offset = u32::try_from(rank.number).unwrap();
+        let from = rank.words(&(0..count).map(|at| at % 1000 + offset).collect::<Vec<u32>>());
+        let to = rank.words(&vec![0; count as usize]);
+        let mut step = Step::new();
+        let (from_, to_) = (step.tensor(&from), step.tensor(&to));
+        let between = step.workspace(BufferDType::U32, &[u64::from(count)]).unwrap();
+        step.copy(from_, between).unwrap();
+        let add = rime_runtime::Collective::AllReduce(rime_runtime::Reduction::Sum);
+        step.collective(&world, add, &[(between, between)]).unwrap();
+        step.copy(between, to_).unwrap();
+        let mut graph = rank.compile(step).unwrap();
+        rank.replay(&mut graph);
+        let mapped = rank.gpu.workspace_bytes().unwrap();
+        let small = small.map(|(mut small, to, words, first)| {
+            rank.replay(&mut small);
+            (rank.read(&to) == words, first)
+        });
+        (rank.read(&to), mapped, small)
+    });
+    let sums: Vec<u32> = (0..count).map(|at| 2 * (at % 1000) + 1).collect();
+    for (number, (sum, _, _)) in found.iter().enumerate() {
+        assert!(*sum == sums, "rank {number}'s sum");
+    }
+    let (computes, first) = found[0].2.expect("rank 0 has the graph of one rank");
+    assert!(computes, "the graph of one rank, after the sum");
+    // Rank 0's sum is through what rank 1's is, past the piece mapped for the graph of one rank.
+    assert_eq!(found[0].1, first + found[1].1);
+}
+
 #[test]
 fn a_row_norm_computes_each_row() {
     let (gpu, mut stream, target) = device();
@@ -249,6 +303,48 @@ fn a_row_norm_computes_each_row() {
             assert!(close(got, want), "[{row}, {col}]: {got} {want}");
         }
     }
+}
+
+/// A product's right matrix that is the second of two in one tensor is read where it is, a view of the tensor there as
+/// a stack's layer is: from a graph given the stack each run, the product is of that matrix. A matrix copied over the
+/// view first, as a cache's layer is updated in place, is the one the product then reads, and is in the stack after the
+/// run. A view past the stack's end, or from a byte that no tensor may start at, is none.
+#[test]
+fn a_matrix_product_reads_a_matrix_where_it_is_in_a_stack() {
+    let (gpu, mut stream, target) = device();
+    let shape @ [m, n, k] = CLUSTERED;
+    let bf16 = |values: &[i32]| -> Vec<u16> {
+        values.iter().map(|&value| ((value as f32).to_bits() >> 16) as u16).collect()
+    };
+    let matrices = [(m, 1), (n, 2), (n, 3), (n, 4)].map(|(rows, seed)| matrix(rows, k as usize, seed));
+    let [left, first, second, third] = &matrices;
+    let a = gpu.from_host(&mut stream, BufferDType::Bf16, &[m, k], &bf16(left)).unwrap();
+    let y = gpu.zeros(&mut stream, BufferDType::F32, &[m, n]).unwrap();
+    let kernel = load(&gpu, &gemm(target, shape));
+    let layer_bytes = n * k * 2;
+    for updated in [false, true] {
+        let both = bf16(&[&first[..], second].concat());
+        let stack = gpu.from_host(&mut stream, BufferDType::Bf16, &[2 * n, k], &both).unwrap();
+        let fresh = gpu.from_host(&mut stream, BufferDType::Bf16, &[n, k], &bf16(third)).unwrap();
+        let mut step = Step::new();
+        let whole = step.argument(BufferDType::Bf16, &[2 * n, k]).unwrap();
+        let layer = step.within(whole, layer_bytes, BufferDType::Bf16, &[n, k]).unwrap();
+        let [from, to, new] = [&a, &y, &fresh].map(|tensor| step.tensor(tensor));
+        if updated {
+            step.copy(new, layer).unwrap();
+        }
+        step.launch(&kernel, &[from, layer], &[to], &[]).unwrap();
+        let mut graph = gpu.compile(&mut stream, step).unwrap();
+        stream.replay_with(&mut graph, &[&stack], None).unwrap();
+        let read = if updated { third } else { second };
+        assert!(y.to_host::<f32>(&mut stream).unwrap() == product(left, read, k as usize), "updated {updated}");
+        let held = stack.to_host::<u16>(&mut stream).unwrap();
+        assert!(held == bf16(&[&first[..], read].concat()), "updated {updated}: the stack after the run");
+    }
+    let mut step = Step::new();
+    let whole = step.argument(BufferDType::Bf16, &[2 * n, k]).unwrap();
+    assert!(step.within(whole, layer_bytes + 256, BufferDType::Bf16, &[n, k]).is_err(), "past its end");
+    assert!(step.within(whole, 2, BufferDType::Bf16, &[n - 1, k]).is_err(), "from a byte no tensor starts at");
 }
 
 /// `a @ b.T` over small integers, which BF16 holds and F32 sums exactly: launched, then replayed

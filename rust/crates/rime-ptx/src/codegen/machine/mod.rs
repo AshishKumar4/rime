@@ -37,7 +37,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 pub(crate) use affine::{
-    AffineScope, AxisSizeBound, ScratchSizeBound, ScratchTarget, verify_affine_scratch_coverage,
+    AffineScope, AxisSizeBound, ScratchSizeBound, ScratchTarget, only_reduces_into, verify_affine_scratch_coverage,
 };
 pub(crate) use followers::{Run, Watch};
 use followers::{Followers, Reach};
@@ -392,8 +392,9 @@ pub(crate) struct Program<'a> {
     turn_waits: Vec<usize>,
     turn_ranks: Vec<u32>,
     n_regs: usize,
-    /// By its first statement, each loop whose alike turns a warp takes at once ([`alike`]).
-    alike: Vec<Option<alike::Alike>>,
+    /// By its first statement, each loop whose alike turns a warp takes at once ([`alike`]): a word a statement, which
+    /// every step looks at.
+    alike: Vec<Option<Box<alike::Alike>>>,
 }
 
 /// Numbers for registers and constants.
@@ -718,24 +719,80 @@ impl<'a> Program<'a> {
         }
     }
 
-    /// Whether the kernel does anything else with the address in parameter `name` than read and write global memory
-    /// some way from it.
-    pub(crate) fn looks_at(&self, name: &str) -> bool {
-        let named = |constant: &Constant| matches!(constant, Constant::Symbol(known) if known == name);
-        let Some((symbol, _)) = self.constants.iter().find(|(_, constant)| named(constant)) else {
-            return false;
-        };
+    /// Which of the parameters `names` hold an address that the kernel does anything else with than read and write
+    /// global memory some way from it.
+    pub(crate) fn looks_at(&self, names: &[&str]) -> Vec<bool> {
+        let each = names.chunks(u64::BITS as usize).map(|names| (names.len(), self.looks_at_each(names)));
+        each.flat_map(|(count, looks)| (0..count).map(move |nth| (looks >> nth) & 1 == 1)).collect()
+    }
+
+    /// Of no more parameters `names` than a word has bits, the word of those whose address the kernel looks at, as each
+    /// statement finds what its registers may hold where each path to it leaves them.
+    fn looks_at_each(&self, names: &[&str]) -> u64 {
+        let mut symbols = vec![0u64; self.n_regs];
+        for (reg, constant) in &self.constants {
+            if let Constant::Symbol(name) = constant {
+                let nths = names.iter().enumerate().filter(|(_, known)| **known == name.as_str());
+                symbols[*reg as usize] = nths.fold(0, |bits, (nth, _)| bits | (1 << nth));
+            }
+        }
+        // What goes some way from an address: a sum or difference with it, a copy, and a product added to it.
         let goes_on = |op: &Op| {
-            let further = [ScalarOp::AddU64, ScalarOp::SubU64, ScalarOp::MovU64, ScalarOp::CvtaGlobalU64];
-            matches!(op.inst, PtxInst::Scalar { op, .. } if further.contains(&op))
+            use ScalarOp::{AddU64, CvtaGlobalU64, MadLoU64, MovU64, SubU64};
+            matches!(op.inst, PtxInst::Scalar { op: AddU64 | SubU64 | MovU64 | CvtaGlobalU64 | MadLoU64, .. })
         };
-        let mut from = vec![false; self.n_regs];
-        self.spread(&mut from, |op, has| match &op.inst {
-            PtxInst::Load { space: Space::Param, addr, .. } => reg_of(&addr.base) == *symbol,
-            _ => has && goes_on(op),
-        });
-        let any = |regs: &[u32]| regs.iter().any(|reg| from[*reg as usize]);
-        self.ops.iter().any(|op| !goes_on(op) && (any(&op.srcs) || any(&op.decides)))
+        let named = |op: &Op| match &op.inst {
+            PtxInst::Load { space: Space::Param, addr, .. } => symbols[reg_of(&addr.base) as usize],
+            _ => 0,
+        };
+        // The registers that may hold some way from one on some path, and where each is among them.
+        let mut may = vec![false; self.n_regs];
+        self.spread(&mut may, |op, has| named(op) != 0 || has && goes_on(op));
+        let mut place = vec![usize::MAX; self.n_regs];
+        let mayhold: Vec<u32> = (0..self.n_regs as u32).filter(|reg| may[*reg as usize]).collect();
+        mayhold.iter().enumerate().for_each(|(at, reg)| place[*reg as usize] = at);
+        let of = |held: &[u64], regs: &[u32]| {
+            regs.iter().filter(|reg| place[**reg as usize] != usize::MAX).fold(0, |bits, reg| bits | held[place[*reg as usize]])
+        };
+        // What each may hold as each statement begins, on the paths to it so far, and which statements those reach.
+        let mut begins = vec![vec![0u64; mayhold.len()]; self.ops.len()];
+        let mut reached = vec![false; self.ops.len()];
+        let mut next = Vec::new();
+        if !self.ops.is_empty() {
+            reached[0] = true;
+            next.push(0);
+        }
+        while let Some(pc) = next.pop() {
+            let op = &self.ops[pc];
+            let mut held = begins[pc].clone();
+            let carried = named(op) | if goes_on(op) { of(&held, &op.srcs) } else { 0 };
+            for def in op.defs.iter().map(|def| place[*def as usize]).filter(|at| *at != usize::MAX) {
+                // A guarded statement may leave what was there.
+                held[def] = carried | if op.guard.is_some() { held[def] } else { 0 };
+            }
+            let to = matches!(op.inst, PtxInst::Bra { .. }).then_some(op.target);
+            let ends = matches!(op.inst, PtxInst::Ret | PtxInst::Bra { .. }) && op.guard.is_none();
+            for after in to.into_iter().chain((!ends).then_some(pc + 1)).filter(|after| *after < self.ops.len()) {
+                let mut grown = !std::mem::replace(&mut reached[after], true);
+                for (was, now) in begins[after].iter_mut().zip(&held) {
+                    grown |= now & !*was != 0;
+                    *was |= now;
+                }
+                if grown {
+                    next.push(after);
+                }
+            }
+        }
+        // A product added to an address goes on from it; a product of the address looks at it, as does anything else.
+        let mut looks = 0;
+        for ((op, held), _) in self.ops.iter().zip(&begins).zip(&reached).filter(|(_, reached)| **reached) {
+            looks |= match &op.inst {
+                PtxInst::Scalar { op: ScalarOp::MadLoU64, .. } => of(held, &op.srcs[..2]),
+                _ if goes_on(op) => 0,
+                _ => of(held, &op.srcs) | of(held, &op.decides),
+            };
+        }
+        looks
     }
 
     /// Every instruction the audit must witness: the synchronization itself, and the back edges of
@@ -1250,11 +1307,26 @@ impl Bytes {
         self.insert(span);
     }
 
-    fn has(&self, mut span: Range<usize>) -> bool {
-        span.all(|at| {
-            let page = self.pages.get(&(at / PAGE_BYTES));
-            page.is_some_and(|page| page[at / 64 % PAGE_WORDS] >> (at % 64) & 1 == 1)
-        })
+    /// Whether all of `span` is in it: a page at a time, and of each page a word at a time, as [`Self::insert`] puts
+    /// them there.
+    fn has(&self, span: Range<usize>) -> bool {
+        let mut at = span.start;
+        while at < span.end {
+            let Some(page) = self.pages.get(&(at / PAGE_BYTES)) else {
+                return false;
+            };
+            let end = span.end.min((at / PAGE_BYTES + 1) * PAGE_BYTES);
+            while at < end {
+                let bit = at % 64;
+                let count = (64 - bit).min(end - at);
+                let all = (u64::MAX >> (64 - count)) << bit;
+                if page[at / 64 % PAGE_WORDS] & all != all {
+                    return false;
+                }
+                at += count;
+            }
+        }
+        true
     }
 
     fn first_missing(&self) -> Option<usize> {
@@ -1409,19 +1481,32 @@ pub(crate) struct Moves {
 struct ScratchClusterAccess {
     any_written: Spans,
     any_read: Spans,
+    any_added: Spans,
     race: Option<usize>,
 }
 
+/// How an instruction uses bytes of a scratch buffer: reads them, writes them, or adds to them (`red`, `atom`), which
+/// reads them and writes them at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScratchUse {
+    Read,
+    Write,
+    Add,
+}
+
 impl ScratchClusterAccess {
-    fn merge(&mut self, written: &Spans, read: &Spans, prior_race: Option<usize>) {
+    /// Takes in a cluster's bytes `written`, `read` and `added` to, noting the first byte it races on with those before:
+    /// one cluster's write of a byte another writes, reads or adds to, or its read of a byte another adds to. Clusters
+    /// adding to the same bytes do not race, each add whole.
+    fn merge(&mut self, written: &Spans, read: &Spans, added: &Spans, prior_race: Option<usize>) {
         if self.race.is_none() {
-            self.race = prior_race
-                .or_else(|| self.any_written.first_intersection(written))
-                .or_else(|| self.any_written.first_intersection(read))
-                .or_else(|| self.any_read.first_intersection(written));
+            let before = [(&self.any_written, written), (&self.any_written, read), (&self.any_read, written)];
+            let adds = [(&self.any_written, added), (&self.any_read, added), (&self.any_added, written), (&self.any_added, read)];
+            self.race = prior_race.or_else(|| before.into_iter().chain(adds).find_map(|(had, has)| had.first_intersection(has)));
         }
         self.any_written.union_with(written);
         self.any_read.union_with(read);
+        self.any_added.union_with(added);
     }
 }
 
@@ -1519,7 +1604,7 @@ impl Coverage {
             }
             for (slot, other_slot) in launch.scratch_access.iter_mut().zip(other.scratch_access) {
                 if let (Some(acc), Some(other_acc)) = (slot, other_slot) {
-                    acc.merge(&other_acc.any_written, &other_acc.any_read, other_acc.race);
+                    acc.merge(&other_acc.any_written, &other_acc.any_read, &other_acc.any_added, other_acc.race);
                 }
             }
             launch.stores.add(other.stores, &sets);
@@ -2049,6 +2134,7 @@ pub(crate) struct Machine<'a> {
     /// Per writable scratch buffer, sparse byte intervals this cluster may write or read.
     scratch_writes: Vec<Option<Spans>>,
     scratch_reads: Vec<Option<Spans>>,
+    scratch_adds: Vec<Option<Spans>>,
     /// Registers that may statically carry a pointer derived from any scratch buffer parameter.
     may_scratch: Vec<bool>,
     /// The statement being executed.
@@ -2134,7 +2220,7 @@ impl<'a> Machine<'a> {
             .iter()
             .map(|b| (launch.track_scratch_races && b.is_scratch && b.writable).then(Spans::default))
             .collect();
-        let scratch_reads = scratch_writes.clone();
+        let (scratch_reads, scratch_adds) = (scratch_writes.clone(), scratch_writes.clone());
         let may_scratch = if scratch_set.is_empty() {
             Vec::new()
         } else {
@@ -2166,6 +2252,7 @@ impl<'a> Machine<'a> {
             ragged_loads: HashSet::new(),
             scratch_writes,
             scratch_reads,
+            scratch_adds,
             may_scratch,
             pc: 0,
             numbers,
@@ -4062,15 +4149,13 @@ impl<'a> Machine<'a> {
         }
         if self.launch.pending_tiles.is_empty() && self.launch.track_scratch_races {
             let launch = &mut self.coverage.launches[self.index];
-            for (slot, (w, r)) in launch
-                .scratch_access
-                .iter_mut()
-                .zip(self.scratch_writes.iter_mut().zip(&mut self.scratch_reads))
-            {
-                if let (Some(acc), Some(w), Some(r)) = (slot, w, r) {
+            let uses = self.scratch_writes.iter_mut().zip(&mut self.scratch_reads).zip(&mut self.scratch_adds);
+            for (slot, ((w, r), a)) in launch.scratch_access.iter_mut().zip(uses) {
+                if let (Some(acc), Some(w), Some(r), Some(a)) = (slot, w, r, a) {
                     w.normalize();
                     r.normalize();
-                    acc.merge(w, r, None);
+                    a.normalize();
+                    acc.merge(w, r, a, None);
                 }
             }
         }
@@ -5272,29 +5357,25 @@ impl<'a> Machine<'a> {
         })
     }
 
-    fn note_scratch_span(&mut self, buffer: usize, offset: usize, bytes: u32, write: bool, read: bool) {
-        if write && let Some(w) = &mut self.scratch_writes[buffer] {
-            w.insert(offset..offset + bytes as usize);
-        }
-        if read && let Some(r) = &mut self.scratch_reads[buffer] {
-            r.insert(offset..offset + bytes as usize);
+    /// The spans of a scratch buffer's bytes this cluster uses as `used` does (`ScratchUse`), where its races are tracked.
+    fn scratch_spans(&mut self, buffer: usize, used: ScratchUse) -> Option<&mut Spans> {
+        let spans = match used {
+            ScratchUse::Read => &mut self.scratch_reads,
+            ScratchUse::Write => &mut self.scratch_writes,
+            ScratchUse::Add => &mut self.scratch_adds,
+        };
+        spans[buffer].as_mut()
+    }
+
+    fn note_scratch_span(&mut self, buffer: usize, offset: usize, bytes: u32, used: ScratchUse) {
+        if let Some(spans) = self.scratch_spans(buffer, used) {
+            spans.insert(offset..offset + bytes as usize);
         }
     }
 
-    fn note_scratch_reach(
-        &mut self,
-        buffer: usize,
-        mask: u32,
-        at: &[u64; LANES],
-        bytes: u32,
-        write: bool,
-        read: bool,
-    ) {
-        if write && let Some(w) = &mut self.scratch_writes[buffer] {
-            w.insert_lanes(mask, at, bytes);
-        }
-        if read && let Some(r) = &mut self.scratch_reads[buffer] {
-            r.insert_lanes(mask, at, bytes);
+    fn note_scratch_reach(&mut self, buffer: usize, mask: u32, at: &[u64; LANES], bytes: u32, used: ScratchUse) {
+        if let Some(spans) = self.scratch_spans(buffer, used) {
+            spans.insert_lanes(mask, at, bytes);
         }
     }
 
@@ -5329,7 +5410,12 @@ impl<'a> Machine<'a> {
                 self.check_initialized(buffer, offset, bytes, adds)?;
             }
             if self.launch.buffers[buffer].is_scratch {
-                self.note_scratch_span(buffer, offset, bytes, write, !write || adds);
+                let used = match (write, adds) {
+                    (false, _) => ScratchUse::Read,
+                    (true, false) => ScratchUse::Write,
+                    (true, true) => ScratchUse::Add,
+                };
+                self.note_scratch_span(buffer, offset, bytes, used);
             }
         }
         Ok(place)
@@ -5423,7 +5509,7 @@ impl<'a> Machine<'a> {
             }
             self.note_move(reach.buffer, total);
             if self.launch.buffers[reach.buffer].is_scratch {
-                self.note_scratch_reach(reach.buffer, mask, &reach.at, total, false, true);
+                self.note_scratch_reach(reach.buffer, mask, &reach.at, total, ScratchUse::Read);
             }
             let base = reg_of(&addr.base);
             self.followers.access(warp, base, mask, &reach, (total, total));
@@ -5502,7 +5588,8 @@ impl<'a> Machine<'a> {
             }
             self.note_move(reach.buffer, total);
             if self.launch.buffers[reach.buffer].is_scratch {
-                self.note_scratch_reach(reach.buffer, mask, &reach.at, total, true, adds);
+                let used = if adds { ScratchUse::Add } else { ScratchUse::Write };
+                self.note_scratch_reach(reach.buffer, mask, &reach.at, total, used);
             }
             let base = reg_of(&addr.base);
             self.followers.access(warp, base, mask, &reach, (total, total));
@@ -5686,7 +5773,7 @@ impl<'a> Machine<'a> {
             }
             self.note_move(reach.buffer, 16);
             if self.launch.buffers[reach.buffer].is_scratch {
-                self.note_scratch_reach(reach.buffer, mask, &reach.at, size.1, false, true);
+                self.note_scratch_reach(reach.buffer, mask, &reach.at, size.1, ScratchUse::Read);
             }
             self.followers.access(warp, reg_of(&src.base), mask, reach, size);
         } else {

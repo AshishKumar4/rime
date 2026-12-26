@@ -45,6 +45,10 @@ pub(crate) struct RingSkeleton {
 /// before thread 0 (`%p_t0`) frees the slot for them.
 pub(crate) const CONSUMERS: (u32, u32) = (1, 128);
 
+/// The two warps of a warp-specialized tcgen05 ring that copy what TMA does not load (`staging::SETTLE_THREADS`),
+/// which meet at named barrier 2 around rewriting what they all read (a gathered A's rows, a tile's once).
+pub(crate) const AUX_STAGERS: (u32, u32) = (2, 64);
+
 /// One side of a warp-specialized ring as printed, which its kernel's body checks its sync ops against
 /// (`sync_check`): its ring, and what the side does each step.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,15 +60,7 @@ pub(crate) struct WsSide {
     pub wait: String,
     pub arrive: String,
     pub turns: Option<Box<OwnedTurns>>,
-    pub shared: Option<Box<OwnedShared>>,
     pub role: WsRole,
-}
-
-/// [`Shared`](crate::codegen::gemm::ring::Shared), owned by the side it describes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct OwnedShared {
-    pub ctas: u32,
-    pub mask: String,
 }
 
 /// [`Turns`](crate::codegen::gemm::ring::Turns), owned by the side it describes.
@@ -122,10 +118,10 @@ pub(crate) enum Ring {
 
 /// The registers a ring's template owns: its counters and phase bits, its step, its slots' bases and barriers, its
 /// turn's owner, and the predicates of its branches. Nothing a caller's stage does may write one.
-const RING_REGISTERS: [&str; 25] = [
+const RING_REGISTERS: [&str; 23] = [
     "%r_stage", "%r_pstage", "%r_par", "%r_epar", "%r_fpar_mask", "%r_bit", "%r_tkt", "%r_kidx", "%r_pk", "%r_boff",
-    "%r_hoff", "%r_fbar", "%rd_fbar", "%rd_cbar", "%r_pbar", "%r_sbase", "%r_psbase", "%r_owner", "%p_kdone",
-    "%p_wait", "%p_wrap", "%p_pref", "%p_owner", "%p_held", "%p_t0",
+    "%r_hoff", "%r_fbar", "%r_pbar", "%r_sbase", "%r_psbase", "%r_owner", "%p_kdone", "%p_wait", "%p_wrap",
+    "%p_pref", "%p_owner", "%p_held", "%p_t0",
 ];
 
 /// A ring's counters: the slot each side is at and its phase, or each slot's (a consumer taking turns).
@@ -192,8 +188,7 @@ fn expected_bytes(
         };
         let template = ws_side(side);
         let span = matched(stmts, &template)?;
-        let moved = transaction_bytes(stmts, span, side.shared.as_deref(), box_bytes)
-            .map_err(|why| format!("{}: {why}", template.name))?;
+        let moved = transaction_bytes(stmts, span, box_bytes).map_err(|why| format!("{}: {why}", template.name))?;
         if moved != u64::from(*expected) {
             return Err(format!("{}: its loads move {moved} bytes, its producer expects {expected}", template.name));
         }
@@ -202,43 +197,20 @@ fn expected_bytes(
 }
 
 /// The bytes the TMA loads within `span` bring its slot, each its map's box (`box_bytes` of the parameter it was read
-/// from, at the load's dimensionality): a load its CTA alone takes once, and where the cluster's CTAs fill the slots
-/// together (`shared`), one every CTA of it takes (`.multicast::cluster`) once for each of them, every CTA loading its
-/// part alike, at the same offsets, onto the same barrier.
+/// from, at the load's dimensionality), its CTA's alone: no load fills other CTAs' slots (`.multicast::cluster`).
 fn transaction_bytes(
     stmts: &[PtxStmt],
     (start, end): (usize, usize),
-    shared: Option<&OwnedShared>,
     box_bytes: &dyn Fn(&str, usize) -> Result<u64, String>,
 ) -> Result<u64, String> {
     stmts[start..=end].iter().try_fold(0u64, |moved, stmt| {
         let PtxStmt::Op { inst: PtxInst::TmaLoad { map, coords, peers, .. }, .. } = stmt else { return Ok(moved) };
+        if peers.is_some() {
+            return Err("a load fills other CTAs' slots".into());
+        }
         let param = map_parameter(stmts, start, map.as_str())?;
-        let copies = match (peers, shared) {
-            (None, _) => 1,
-            (Some(_), Some(shared)) => {
-                every_cta(stmts, start, shared)?;
-                u64::from(shared.ctas)
-            }
-            (Some(_), None) => return Err("a load fills other CTAs' slots in a ring no cluster shares".into()),
-        };
-        let bytes = box_bytes(&param, coords.len())?.checked_mul(copies);
-        bytes.and_then(|bytes| moved.checked_add(bytes)).ok_or_else(|| "its loads' bytes overflow".to_owned())
+        moved.checked_add(box_bytes(&param, coords.len())?).ok_or_else(|| "its loads' bytes overflow".to_owned())
     })
-}
-
-/// Whether the mask register of a ring the cluster's CTAs fill together names every CTA of it: its only write in the
-/// kernel is `mov.b16 mask, <all ranks>`, before the producer's loop at `start`, and no branch passes it on the way.
-fn every_cta(stmts: &[PtxStmt], start: usize, shared: &OwnedShared) -> Result<(), String> {
-    let mask = shared.mask.as_str();
-    let all = (1u32 << shared.ctas) - 1;
-    let writes: Vec<usize> =
-        (0..stmts.len()).filter(|&i| matches!(&stmts[i], PtxStmt::Op { inst, .. } if defines(inst, mask))).collect();
-    let printed = stmt_of(&format!("mov.b16 {mask}, {all};"));
-    match writes[..] {
-        [only] if only < start && !bypassed(stmts, only, start) && stmts[only] == printed => Ok(()),
-        _ => Err(format!("{mask} names not every CTA of its cluster of {}", shared.ctas)),
-    }
 }
 
 /// The parameter the tensor map in `register` was read from, for a producer whose loop starts at `start`: the
@@ -420,23 +392,12 @@ fn turn_select(turns: &OwnedTurns, full: &str) -> [String; 3] {
 
 /// A warp-specialized side's template (`WsRing::consume`, `WsRing::produce`).
 fn ws_side(side: &WsSide) -> Template {
-    let WsSide { stages, stride, full, empty, wait, arrive, turns, shared, role } = side;
+    let WsSide { stages, stride, full, empty, wait, arrive, turns, role } = side;
     let mut lines: Vec<String> = Vec::new();
-    // The arrival that frees the slot whose barrier lies `at` past the empty ones, where `guard` holds: on its CTA's
-    // empty barrier, or on each of a sharing cluster's.
+    // The arrival on its CTA's empty barrier that frees the slot whose barrier lies `at` past the empty ones, where
+    // `guard` holds.
     let free = |at: &str, guard: &str| -> Vec<String> {
-        let mut free = vec![format!("{guard}add.u32 %r_fbar, {empty}, {at};")];
-        match shared.as_deref() {
-            None => free.push(format!("{guard}{arrive} [%r_fbar];")),
-            Some(OwnedShared { ctas, .. }) => {
-                free.push(format!("{guard}cvt.u64.u32 %rd_fbar, %r_fbar;"));
-                for rank in 0..*ctas {
-                    free.push(format!("{guard}mapa.shared::cluster.u64 %rd_cbar, %rd_fbar, {rank};"));
-                    free.push(format!("{guard}mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_cbar];"));
-                }
-            }
-        }
-        free
+        vec![format!("{guard}add.u32 %r_fbar, {empty}, {at};"), format!("{guard}{arrive} [%r_fbar];")]
     };
     // Every consumer thread's arrival freeing the slot its walk holds (`%r_hoff`), where its `steps` are not 0.
     let free_held = |steps: &str| -> Vec<String> {
@@ -630,7 +591,6 @@ fn ws_side(side: &WsSide) -> Template {
         }
     };
     let mut inputs = vec!["%r_kt".into(), "%r_smem".into(), full.clone(), empty.clone()];
-    inputs.extend(shared.iter().map(|shared| shared.mask.clone()));
     inputs.extend(turns.iter().flat_map(|turns| [turns.counter.clone(), turns.full[0].clone(), turns.full[1].clone()]));
     match role {
         WsRole::Fetch { rows, free, .. } => inputs.extend([rows.clone(), free.clone()]),
@@ -818,10 +778,8 @@ fn inert(span: &[PtxStmt], stage: &Item, inputs: &[String]) -> Result<(), String
             (_, PtxInst::Bra { target }) => own(target),
             (_, PtxInst::WgmmaMma { .. }) => false,
             (Item::Issue { loads: false }, PtxInst::CpAsync { .. }) => true,
-            (Item::Issue { loads: true }, PtxInst::TmaLoad { bar, peers, .. }) => {
-                bar.offset == 0
-                    && matches!(&bar.base, Operand::Reg(r) if r.as_str() == "%r_pbar")
-                    && peers.as_ref().is_none_or(|p| matches!(p, Operand::Reg(r) if inputs.iter().any(|i| i == r.as_str())))
+            (Item::Issue { loads: true }, PtxInst::TmaLoad { bar, peers: None, .. }) => {
+                bar.offset == 0 && matches!(&bar.base, Operand::Reg(r) if r.as_str() == "%r_pbar")
             }
             (_, inst) => !synchronizes(inst),
         };
@@ -907,9 +865,7 @@ fn is_mov_zero(stmt: &PtxStmt, register: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codegen::gemm::ring::{
-        Arrival, Fetched, RawSlots, Shared, Turns, WsRing, emit_pipelined_mma_sync_k_loop,
-    };
+    use crate::codegen::gemm::ring::{Arrival, Fetched, RawSlots, Turns, WsRing, emit_pipelined_mma_sync_k_loop};
 
     fn parsed(text: &[String]) -> Vec<PtxStmt> {
         parse_ptx_body(text).expect("the kernel parses")
@@ -951,7 +907,6 @@ mod tests {
             wait: "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64",
             arrive: "mbarrier.arrive.release.cta.shared::cta.b64 _,",
             turns: None,
-            shared: None,
         };
         let mut body = vec![
             "mov.u32 %r_tid, %tid.x;".to_owned(),
@@ -1005,7 +960,6 @@ mod tests {
             wait: "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64",
             arrive: "mbarrier.arrive.release.cta.shared::cta.b64 _,",
             turns: None,
-            shared: None,
         };
         let product = hopper_product();
         let mut body = vec!["mov.u32 %r_tid, %tid.x;".to_owned(), "@%p_prod bra L_PROD;".to_owned()];
@@ -1462,81 +1416,6 @@ mod tests {
         }
     }
 
-    /// A ring whose slots a cluster's CTAs fill together: each loads A alone and its half of B into both CTAs
-    /// (`.multicast::cluster`, the mask in `%rh_peers` naming both), and its consumers free each slot on both CTAs'
-    /// empty barriers. Its producer expects A's bytes and both halves of B's, which pass; refused are a producer that
-    /// expects only its own loads, a mask that names one CTA, and a consumer that frees only its own CTA's slot.
-    #[test]
-    fn a_ring_a_cluster_fills_together_is_its_template() {
-        let ring = WsRing::acquiring(3, 8192, "%r_bars", "%r_ebars").sharing(Shared { ctas: 2, mask: "%rh_peers" });
-        let product = hopper_product();
-        let kernel = |expected: u32, mask: &str| {
-            let mut body: Vec<String> = [
-                "mov.u64 %rd_tmap_a, tmap_a;",
-                "cvta.param.u64 %rd_tmap_a, %rd_tmap_a;",
-                "mov.u64 %rd_tmap_b, tmap_b;",
-                "cvta.param.u64 %rd_tmap_b, %rd_tmap_b;",
-                "mov.u32 %r_tid, %tid.x;",
-            ]
-            .map(str::to_owned)
-            .to_vec();
-            body.push(format!("mov.b16 %rh_peers, {mask};"));
-            body.push("@%p_prod bra L_PROD;".to_owned());
-            WsRing::start(&mut body);
-            body.push("L_C_TILE:".to_owned());
-            let consumer = ring.consume_wgmma_read(
-                &mut body,
-                false,
-                |body, _kidx, sbase| {
-                    body.push(format!("shr.u32 %r_da, {sbase}, 4;"));
-                    body.push("cvt.u64.u32 %rd_da, %r_da;".to_owned());
-                    body.push(product.clone());
-                },
-                |_, _| {},
-            );
-            body.extend(["@%p_tile bra L_C_TILE;", "bra L_EXIT;", "L_PROD:"].map(str::to_owned));
-            WsRing::start(&mut body);
-            body.push("L_P_TILE:".to_owned());
-            let producer =
-                ring.produce(&mut body, ("P", "L_PK", "L_P_NEXT"), Arrival::Transactions(expected), |body, _, _, _| {
-                    body.push(
-                        "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%r_psbase], \
-                         [%rd_tmap_a, {%r_x, %r_y}], [%r_pbar];"
-                            .to_owned(),
-                    );
-                    body.push(
-                        "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster \
-                         [%r_bshare_dst], [%rd_tmap_b, {%r_x, %r_bshare_row}], [%r_pbar], %rh_peers;"
-                            .to_owned(),
-                    );
-                });
-            body.extend(["L_P_NEXT:", "@%p_tile bra L_P_TILE;", "L_EXIT:", "ret;"].map(str::to_owned));
-            (parsed(&body), vec![consumer, producer])
-        };
-        let boxes = |param: &str, dims: usize| match (param, dims) {
-            ("tmap_a", 2) => Ok(16384u64),
-            ("tmap_b", 2) => Ok(8192),
-            (other, _) => Err(format!("no {dims}-dimensional box for {other}")),
-        };
-        let (stmts, rings) = kernel(16384 + 2 * 8192, "3");
-        check_rings(&stmts, &rings).expect("the shared ring is its template");
-        expected_bytes(&stmts, &rings, &boxes).expect("A's bytes and both halves of B's");
-        let (own, own_rings) = kernel(16384 + 8192, "3");
-        assert!(expected_bytes(&own, &own_rings, &boxes).is_err(), "a producer expecting only its own loads");
-        let (one, one_rings) = kernel(16384 + 2 * 8192, "1");
-        assert!(expected_bytes(&one, &one_rings, &boxes).is_err(), "a mask naming one CTA");
-        let (mapped, freed) =
-            ("mapa.shared::cluster.u64 %rd_cbar, %rd_fbar, 1;", "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_cbar];");
-        let only_own = without_nth(&without_nth(&stmts, mapped, 0), freed, 1);
-        refused(&only_own, &rings, "a consumer freeing its own CTA's slot alone");
-        // The load prints as it parses, its mask an operand of its own.
-        let multicast = concat!(
-            "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster ",
-            "[%r_bshare_dst], [%rd_tmap_b, {%r_x, %r_bshare_row}], [%r_pbar], %rh_peers;"
-        );
-        assert_eq!(stmt(multicast).to_string(), multicast);
-    }
-
     /// A transaction producer whose loads move the bytes it expects, its two maps' boxes, passes; one that deletes or
     /// doubles one of its loads, or loads through a map read from no parameter, is refused.
     #[test]
@@ -1550,7 +1429,6 @@ mod tests {
             wait: "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64",
             arrive: "mbarrier.arrive.release.cta.shared::cta.b64 _,",
             turns: None,
-            shared: None,
         };
         let kernel = |loads: &[&str], extra: &[&str]| {
             let mut body: Vec<String> = [

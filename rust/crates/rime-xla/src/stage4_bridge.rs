@@ -1723,6 +1723,7 @@ pub(crate) fn finalize_stage4_plan_launches(
                 backend_config: Vec::new(),
                 output_dims_json,
             }),
+            splits: None,
             output_dims: Some(output_dims),
         });
     }
@@ -1805,6 +1806,7 @@ pub(crate) fn finalize_stage4_plan_launches(
             output_dims_json,
         }),
         output_dims: Some(output_dims),
+        splits: None,
     })
 }
 

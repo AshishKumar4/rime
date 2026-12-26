@@ -5914,7 +5914,7 @@ def work.split_parts
       else ok 1#u32
 
 /-- [rime_facts::work::sharing]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1733:0-1738:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1749:0-1754:1
     Visibility: public -/
 def work.sharing
   (programs : Std.I64) (resident : Std.I64) (target : catalog.TargetSpec) :
@@ -5930,7 +5930,7 @@ def work.sharing
     ok (core.cmp.impls.OrdI64.min resident i)
 
 /-- [rime_facts::work::busiest_programs]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1742:0-1750:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1758:0-1766:1
     Visibility: public -/
 def work.busiest_programs
   (programs : Std.I64)
@@ -5956,7 +5956,7 @@ def work.busiest_programs
   core.num.I64.saturating_mul i2 i3
 
 /-- [rime_facts::work::streamed]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1752:0-1759:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1768:0-1775:1
     Visibility: public -/
 def work.streamed
   (per_program_bytes : F64) (busiest : Std.I64) (bandwidth : work.ratio.Rate)
@@ -5973,7 +5973,7 @@ def work.streamed
     per_program_bytes) fl1)
 
 /-- [rime_facts::work::{rime_facts::work::Serial}::hidden]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1777:4-1783:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1793:4-1799:5
     Visibility: public -/
 def work.Serial.hidden
   (self : work.Serial) (tensor : F64) (issue : F64) : Result F64 := do
@@ -5991,7 +5991,7 @@ def work.Serial.hidden
     work.ratio.Divisor.quotient d (IEEEFloat.mul fl fl1)
 
 /-- [rime_facts::work::{rime_facts::work::ResidentWave<'_0>}::seconds]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1803:4-1815:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1819:4-1831:5 -/
 def work.ResidentWave.seconds
   (self : work.ResidentWave) (held : Std.I64) : Result F64 := do
   let i ← held - 1#i64
@@ -6019,7 +6019,7 @@ def work.ResidentWave.seconds
     F64.Insts.Rime_factsWorkSettled.larger (IEEEFloat.mul fl1 fl2) self.lone
 
 /-- [rime_facts::work::streamed_busiest]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1902:0-1919:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1918:0-1935:1 -/
 def work.streamed_busiest
   (per_program : work.Work) (programs : Std.I64) (resident : Std.I64)
   (priced : work.PricedTarget) :
@@ -6042,7 +6042,7 @@ def work.streamed_busiest
         work.streamed per_program.device_bytes busiest bandwidth sms
 
 /-- [rime_facts::work::launch_seconds]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1818:0-1894:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1834:0-1910:1
     Visibility: public -/
 def work.launch_seconds
   (work1 : work.Work) (programs : Std.I64) (priced : work.PricedTarget)
@@ -6173,7 +6173,7 @@ def work.launch_seconds
   F64.Insts.Rime_factsWorkSettled.larger (IEEEFloat.add wave_secs fl6) fl7
 
 /-- [rime_facts::work::largest_of]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1925:4-1928:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1941:4-1944:5 -/
 @[rust_loop_body]
 def work.largest_of_loop.body
   (rest : Slice F64) (largest : F64) (i : Std.Usize) :
@@ -6189,7 +6189,7 @@ def work.largest_of_loop.body
   else ok (done largest)
 
 /-- [rime_facts::work::largest_of]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1925:4-1928:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1941:4-1944:5 -/
 @[rust_loop]
 def work.largest_of_loop
   (rest : Slice F64) (largest : F64) (i : Std.Usize) : Result F64 := do
@@ -6198,13 +6198,13 @@ def work.largest_of_loop
     (largest, i)
 
 /-- [rime_facts::work::largest_of]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1922:0-1930:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1938:0-1946:1 -/
 @[reducible]
 def work.largest_of (first : F64) (rest : Slice F64) : Result F64 := do
   work.largest_of_loop rest first 0#usize
 
 /-- [rime_facts::work::{rime_facts::work::FusedSchedule<'_0>}::pieces]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1939:4-1942:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1955:4-1958:5
     Visibility: public -/
 def work.FusedSchedule.pieces
   (self : work.FusedSchedule) (done1 : work.Work) :
@@ -6224,7 +6224,7 @@ def work.FusedSchedule.pieces
   ok (alloc.slice.Slice.into_vec y)
 
 /-- [rime_facts::work::{rime_facts::work::FusedSchedule<'_0>}::spanned]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1944:4-1946:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1960:4-1962:5
     Visibility: public -/
 def work.FusedSchedule.spanned
   (self : work.FusedSchedule) (done1 : work.Work) : Result F64 := do
@@ -6234,7 +6234,7 @@ def work.FusedSchedule.spanned
   ok fl
 
 /-- [rime_facts::work::{rime_facts::work::FusedSchedule<'_0>}::price]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1948:4-1950:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1964:4-1966:5
     Visibility: public -/
 def work.FusedSchedule.price
   (self : work.FusedSchedule) (done1 : work.Work) : Result F64 := do
@@ -6244,14 +6244,14 @@ def work.FusedSchedule.price
   work.largest_of fl s
 
 /-- [rime_facts::work::{rime_facts::work::FusedSchedule<'_0>}::tiebreak]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1952:4-1954:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1968:4-1970:5
     Visibility: public -/
 def work.FusedSchedule.tiebreak
   (self : work.FusedSchedule) (_done : work.Work) : Result F64 := do
   ok (F64.ofBits 0#64)
 
 /-- [rime_facts::work::{rime_facts::work::FusedSchedule<'_0>}::unpriced]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1956:4-1965:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1972:4-1981:5
     Visibility: public -/
 def work.FusedSchedule.unpriced
   (self : work.FusedSchedule) (done1 : work.Work) :
@@ -6270,7 +6270,7 @@ def work.FusedSchedule.unpriced
   else alloc.vec.Vec.push out1 (F64.ofBits 0#64)
 
 /-- [rime_facts::work::{rime_facts::work::WalkSchedule<'_0>}::pieces]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1975:4-1978:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1991:4-1994:5
     Visibility: public -/
 def work.WalkSchedule.pieces
   (self : work.WalkSchedule) (done1 : work.Work) :
@@ -6285,7 +6285,7 @@ def work.WalkSchedule.pieces
   alloc.slice.Slice.to_vec core.clone.CloneF64 s
 
 /-- [rime_facts::work::{rime_facts::work::WalkSchedule<'_0>}::spanned]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1980:4-1982:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1996:4-1998:5
     Visibility: public -/
 def work.WalkSchedule.spanned
   (self : work.WalkSchedule) (done1 : work.Work) : Result F64 := do
@@ -6293,14 +6293,14 @@ def work.WalkSchedule.spanned
   work.path done1 ts
 
 /-- [rime_facts::work::{rime_facts::work::WalkSchedule<'_0>}::price]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1984:4-1986:5
+    Source: 'crates/rime-facts/src/work.rs', lines 2000:4-2002:5
     Visibility: public -/
 def work.WalkSchedule.price
   (self : work.WalkSchedule) (done1 : work.Work) : Result F64 := do
   work.walked done1 self.facts
 
 /-- [rime_facts::work::{rime_facts::work::WalkSchedule<'_0>}::tiebreak]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1988:4-1990:5
+    Source: 'crates/rime-facts/src/work.rs', lines 2004:4-2006:5
     Visibility: public -/
 def work.WalkSchedule.tiebreak
   (self : work.WalkSchedule) (done1 : work.Work) : Result F64 := do
@@ -6309,7 +6309,7 @@ def work.WalkSchedule.tiebreak
   work.UnitSeconds.sum us
 
 /-- [rime_facts::work::{rime_facts::work::WalkSchedule<'_0>}::unpriced]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1992:4-1996:5
+    Source: 'crates/rime-facts/src/work.rs', lines 2008:4-2012:5
     Visibility: public -/
 def work.WalkSchedule.unpriced
   (self : work.WalkSchedule) (done1 : work.Work) :
@@ -6323,7 +6323,7 @@ def work.WalkSchedule.unpriced
   alloc.vec.Vec.push out fl
 
 /-- [rime_facts::work::cheaper_values]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 2010:4-2013:5
+    Source: 'crates/rime-facts/src/work.rs', lines 2026:4-2029:5
     Visibility: public -/
 @[rust_loop_body]
 def work.cheaper_values_loop.body
@@ -6344,7 +6344,7 @@ def work.cheaper_values_loop.body
   else ok (done within)
 
 /-- [rime_facts::work::cheaper_values]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 2010:4-2013:5
+    Source: 'crates/rime-facts/src/work.rs', lines 2026:4-2029:5
     Visibility: public -/
 @[rust_loop]
 def work.cheaper_values_loop
@@ -6358,7 +6358,7 @@ def work.cheaper_values_loop
     (within, i)
 
 /-- [rime_facts::work::cheaper_values]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1999:0-2015:1
+    Source: 'crates/rime-facts/src/work.rs', lines 2015:0-2031:1
     Visibility: public -/
 def work.cheaper_values
   (form_value : F64) (form_unpriced : Slice F64) (than_value : F64)
@@ -6375,7 +6375,7 @@ def work.cheaper_values
   else ok false
 
 /-- [rime_facts::work::mosaic_division]:
-    Source: 'crates/rime-facts/src/work.rs', lines 2026:0-2032:1
+    Source: 'crates/rime-facts/src/work.rs', lines 2042:0-2048:1
     Visibility: public -/
 def work.mosaic_division : Result work.Work := do
   let w ← work.Work.Insts.CoreDefaultDefault.default
@@ -6388,7 +6388,7 @@ def work.mosaic_division : Result work.Work := do
     }
 
 /-- [rime_facts::work::ieee_division]:
-    Source: 'crates/rime-facts/src/work.rs', lines 2034:0-2040:1
+    Source: 'crates/rime-facts/src/work.rs', lines 2050:0-2056:1
     Visibility: public -/
 def work.ieee_division : Result work.Work := do
   let w ← work.Work.Insts.CoreDefaultDefault.default
@@ -6401,7 +6401,7 @@ def work.ieee_division : Result work.Work := do
     }
 
 /-- [rime_facts::work::polynomial_form]:
-    Source: 'crates/rime-facts/src/work.rs', lines 2042:0-2060:1
+    Source: 'crates/rime-facts/src/work.rs', lines 2058:0-2076:1
     Visibility: public -/
 def work.polynomial_form (prim_name : Str) : Result (Option work.Work) := do
   let b ← Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "erf")
@@ -6432,7 +6432,7 @@ def work.polynomial_form (prim_name : Str) : Result (Option work.Work) := do
     else ok none
 
 /-- [rime_facts::work::kernel_form]:
-    Source: 'crates/rime-facts/src/work.rs', lines 2062:0-2134:1
+    Source: 'crates/rime-facts/src/work.rs', lines 2078:0-2150:1
     Visibility: public -/
 def work.kernel_form
   (kind : work.KernelFormsKind) (prim_name : Str) :
@@ -6668,7 +6668,7 @@ def work.kernel_form
                     else work.polynomial_form prim_name
 
 /-- [rime_facts::work::xla_form]:
-    Source: 'crates/rime-facts/src/work.rs', lines 2136:0-2175:1
+    Source: 'crates/rime-facts/src/work.rs', lines 2152:0-2191:1
     Visibility: public -/
 def work.xla_form (prim_name : Str) : Result (Option work.Work) := do
   let b ← Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "exp")
@@ -6764,7 +6764,7 @@ def work.xla_form (prim_name : Str) : Result (Option work.Work) := do
               else ok none
 
 /-- [rime_facts::work::conversion_form]:
-    Source: 'crates/rime-facts/src/work.rs', lines 2177:0-2214:1
+    Source: 'crates/rime-facts/src/work.rs', lines 2193:0-2230:1
     Visibility: public -/
 def work.conversion_form
   (src_dtype : Str) (dst_dtype : Str) : Result (Option work.Work) := do
@@ -6870,7 +6870,7 @@ def work.conversion_form
           else ok none
 
 /-- [rime_facts::work::software_division_work]:
-    Source: 'crates/rime-facts/src/work.rs', lines 2216:0-2247:1
+    Source: 'crates/rime-facts/src/work.rs', lines 2232:0-2263:1
     Visibility: public -/
 def work.software_division_work
   (is_cuda_mp : Bool) (kind : work.KernelFormsKind) : Result work.Work := do
@@ -6947,7 +6947,7 @@ def work.software_division_work
         }
 
 /-- [rime_facts::work::tpu_passes]:
-    Source: 'crates/rime-facts/src/work.rs', lines 2249:0-2256:1
+    Source: 'crates/rime-facts/src/work.rs', lines 2265:0-2272:1
     Visibility: public -/
 def work.tpu_passes (precision_name : Str) : Result (Option Std.I64) := do
   let b ← Str.Insts.CoreCmpPartialEqStr.eq precision_name (toStr "DEFAULT")
@@ -6965,7 +6965,7 @@ def work.tpu_passes (precision_name : Str) : Result (Option Std.I64) := do
       else ok none
 
 /-- [rime_facts::work::tpu_algorithm_precision]:
-    Source: 'crates/rime-facts/src/work.rs', lines 2258:0-2265:1
+    Source: 'crates/rime-facts/src/work.rs', lines 2274:0-2281:1
     Visibility: public -/
 def work.tpu_algorithm_precision
   (preset_name : Str) : Result (Option Str) := do
@@ -6986,7 +6986,7 @@ def work.tpu_algorithm_precision
       else ok none
 
 /-- [rime_facts::work::mode_work_field]:
-    Source: 'crates/rime-facts/src/work.rs', lines 2267:0-2275:1
+    Source: 'crates/rime-facts/src/work.rs', lines 2283:0-2291:1
     Visibility: public -/
 def work.mode_work_field (mode : Str) : Result Str := do
   let b ← Str.Insts.CoreCmpPartialEqStr.eq mode (toStr "16bit")

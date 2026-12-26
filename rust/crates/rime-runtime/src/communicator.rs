@@ -1,5 +1,6 @@
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 use cuda_core::{Context, DriverError, ForeignOwner, sys};
 use rime_graph::{Group, Kind};
@@ -35,6 +36,51 @@ enum End {
     Owner(#[expect(dead_code, reason = "held, for its drop")] Arc<dyn ForeignOwner>),
 }
 
+/// The communicators the process destroys itself: how many it has joined and not let go of, and how many of their
+/// destroys are under way, each on a thread of its own. NCCL's exit handler unloads what an unfinished destroy still
+/// uses, so whoever lets go of the process's last one waits for every destroy to end: all are under way by then, and
+/// so meet.
+struct Destroys {
+    joined: usize,
+    under_way: usize,
+}
+
+static DESTROYS: (Mutex<Destroys>, Condvar) = (
+    Mutex::new(Destroys {
+        joined: 0,
+        under_way: 0,
+    }),
+    Condvar::new(),
+);
+
+fn destroys() -> std::sync::MutexGuard<'static, Destroys> {
+    DESTROYS.0.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A destroy under way, until the communicator is freed or left as it is.
+pub(crate) struct Destroying(AtomicBool);
+
+impl Destroying {
+    fn begin() -> Self {
+        destroys().under_way += 1;
+        Self(AtomicBool::new(false))
+    }
+
+    /// Ends it, once.
+    pub(crate) fn end(&self) {
+        if !self.0.swap(true, Ordering::AcqRel) {
+            destroys().under_way -= 1;
+            DESTROYS.1.notify_all();
+        }
+    }
+}
+
+impl Drop for Destroying {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
 impl Communicator {
     pub(crate) fn join(
         context: &Arc<Context>,
@@ -58,14 +104,16 @@ impl Communicator {
             name,
             ranks: ranks.to_vec(),
         };
-        Ok(Self::new(
+        let joined = Self::new(
             nccl,
             handle,
             (group, own),
             context,
             network,
             End::Destroy(retirement),
-        ))
+        );
+        destroys().joined += 1;
+        Ok(joined)
     }
 
     /// # Safety
@@ -205,7 +253,8 @@ impl Joined {
         if let (End::Destroy(retirement), Some(handle)) = (&self.end, handle) {
             let failed = self.failed.get().is_some();
             let context = self.context.clone();
-            retirement.take(Retired::Communicator(self.nccl, handle, failed, context));
+            let destroying = Destroying::begin();
+            retirement.take(Retired::Communicator(self.nccl, handle, failed, context, destroying));
         }
     }
 }
@@ -218,6 +267,14 @@ impl Drop for Joined {
             .unwrap_or_else(PoisonError::into_inner);
         let handle = handle.take();
         self.retire(handle);
+        if matches!(self.end, End::Destroy(_)) {
+            let mut left = destroys();
+            left.joined -= 1;
+            if left.joined == 0 {
+                let ended = DESTROYS.1.wait_while(left, |left| left.under_way > 0);
+                drop(ended.unwrap_or_else(PoisonError::into_inner));
+            }
+        }
     }
 }
 

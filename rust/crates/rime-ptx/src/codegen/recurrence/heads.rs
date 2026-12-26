@@ -10,7 +10,7 @@ use crate::codegen::recurrence::chunk_bwd::{ChunkRecurrenceBwdSpec, ChunkSlots};
 use crate::codegen::tma::BufferDType;
 
 /// The tokens of a chunk: the trained geometry's, a sequence's last chunk a tail of the rest.
-pub(super) const CHUNK: u32 = 64;
+pub const CHUNK: u32 = 64;
 
 /// A launch's pointer parameter.
 pub(super) fn pointer(name: &str) -> PtxParam {

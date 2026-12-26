@@ -8,7 +8,7 @@
 
 use crate::codegen::attention::AttentionMask;
 use crate::codegen::gemm::plan::{PARTS_MERGED_AT_ONCE, derive_gemm_swizzle};
-use crate::codegen::ir::{MmaDType, SwizzleMode, checked_align_up};
+use crate::codegen::ir::{MmaDType, SwizzleMode, checked_align_up, hopper_setmaxnreg_budgets};
 use crate::codegen::prefetch::CP_ASYNC_PENDING;
 use crate::codegen::legalize::{
     IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts, dtype_supported_on, div_ceil_u64, ring_stages,
@@ -114,10 +114,14 @@ pub struct BackwardMakes {
     pub key_grads: bool,
     pub query_grads: bool,
     pub delta_of_output: bool,
+    /// Whether the walk of the queries adds its part of each query tile's gradient into it: a call of one pass, not a
+    /// delta call (`bwd::walk_adds_dq`).
+    pub adds_query_grads: bool,
 }
 
 /// What a backward of every gradient makes, and what a forward's request names.
-pub const GRADIENTS_MADE: BackwardMakes = BackwardMakes { key_grads: true, query_grads: true, delta_of_output: false };
+pub const GRADIENTS_MADE: BackwardMakes =
+    BackwardMakes { key_grads: true, query_grads: true, delta_of_output: false, adds_query_grads: true };
 
 /// Whether a call is a backward's delta of the output alone (`BackwardMakes::delta_of_output`), which runs a kernel of
 /// its own without a ring, on a forward's grid of its queries' tiles, heads and batch rows.
@@ -184,10 +188,17 @@ pub struct PrefillTileConfig {
     pub cta_div: u32,
     /// Whether every CTA walks a single tile of keys (`walks_one_key_tile`).
     pub one_tile: bool,
+    /// Backward: whether the CTA holds a tile of queries and their output gradient and walks the tiles of keys and values
+    /// on its ring (the pass of the queries' gradient, `AttentionDirection::BackwardDq`), staging `dS` alone; else it
+    /// holds a tile of keys and values and walks the tiles of queries.
+    pub walks_keys: bool,
     /// Backward: whether the CTA makes the gradients of its keys and values, beside the queries'.
     pub key_grads: bool,
     /// Backward: whether the CTA makes the queries' gradient. A delta call (`D` alone) makes no gradient.
     pub query_grads: bool,
+    /// Backward: whether the walk of the queries adds its part of each query tile's gradient into it, which a Blackwell
+    /// walk holds in tensor memory (`backward_columns`).
+    pub adds_query_grads: bool,
     /// Backward: whether the bias's gradient reads probabilities other than those `dV` takes (`owns_probability_tile`):
     /// a call with the bias's gradient and a fill or a dropout.
     pub keeps_probabilities: bool,
@@ -651,12 +662,22 @@ pub fn decode_merge_smem_bytes(splits: u32) -> Option<u32> {
     }
 }
 
+/// Whether a Hopper forward's tile of `block_q` rows holds its part of the values (`value_part`) in its consumer
+/// warpgroups' registers: one warpgroup's 64 rows any part, at 255 registers a thread beside the loader, and two
+/// warpgroups' a part of at most 128 columns, at 232 each (an output of 256 columns spilled 552 bytes a thread there,
+/// none at one warpgroup).
+pub const fn hopper_rows_hold_values(block_q: u32, value_dim: u32) -> bool {
+    block_q <= 64 || value_part(false, value_dim) <= 128
+}
+
 /// The rows of a forward tile that decodes `seq_q` queries of each of a group's `gqa_ratio` heads on `family`: one
 /// warpgroup's, Blackwell's product of 128 and 64 elsewhere, or two warpgroups of Hopper where the packed queries need
 /// them.
-const fn decode_rows(family: NvidiaIsaFamily, gqa_ratio: u32, seq_q: u32) -> u32 {
+const fn decode_rows(family: NvidiaIsaFamily, gqa_ratio: u32, seq_q: u32, value_dim: u32) -> u32 {
     if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        || matches!(family, NvidiaIsaFamily::HopperWgmmaTma) && gqa_ratio as u64 * seq_q as u64 > 64
+        || matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+            && hopper_rows_hold_values(128, value_dim)
+            && gqa_ratio as u64 * seq_q as u64 > 64
     {
         128
     } else {
@@ -667,7 +688,11 @@ const fn decode_rows(family: NvidiaIsaFamily, gqa_ratio: u32, seq_q: u32) -> u32
 /// The rows of a decode's forward tile: those asked for (`requested_block_q`, which the tile picker takes or refuses), else
 /// the family's for these heads (`decode_rows`).
 const fn decode_tile_rows(req: AttentionPlanRequest, family: NvidiaIsaFamily, gqa_ratio: u32) -> u32 {
-    if req.requested_block_q > 0 { req.requested_block_q } else { decode_rows(family, gqa_ratio, req.seq_q) }
+    if req.requested_block_q > 0 {
+        req.requested_block_q
+    } else {
+        decode_rows(family, gqa_ratio, req.seq_q, req.value_dim)
+    }
 }
 
 /// The query heads of a group (`gqa_ratio`) that a tile of `rows` rows, a power of two, packs: the most that divide both,
@@ -751,14 +776,16 @@ fn plan_decode_forward(
     if grid_x > CUDA_MAX_GRID_X as u64 || req.batch > CUDA_MAX_GRID_YZ || heads > CUDA_MAX_GRID_YZ {
         return Err(AttentionPlanError::InvalidDimensions);
     }
-    // Each part of the value head (`value_parts`) is a CTA of its own beside the heads of every split.
+    // Each part of the value head (`value_parts`) is a CTA of its own beside the heads of every split, unless the CTA
+    // takes them all (`forward_part_ctas`).
     let parts = value_parts(false, req.value_dim);
     let kv_splits = if direct {
         1
     } else if req.requested_splits > 0 {
         req.requested_splits
     } else {
-        let ctas = grid_x.saturating_mul(req.batch as u64).saturating_mul(heads as u64).saturating_mul(parts as u64);
+        let part_ctas = forward_part_ctas(facts.family, req.dtype, req.values_in_key, req.staged_key_bytes, block_q, block_kv, req.value_dim);
+        let ctas = grid_x.saturating_mul(req.batch as u64).saturating_mul(heads as u64).saturating_mul(part_ctas as u64);
         let tiles = (req.seq_kv - 1) / block_kv + 1;
         split_parts(ctas, tiles, 1, PARTS_MERGED_AT_ONCE, facts.multiprocessors.saturating_mul(2))
     };
@@ -1420,6 +1447,18 @@ pub const fn value_part(is_bwd: bool, value_dim: u32) -> u32 {
     if share.is_multiple_of(16) { share } else { (share / 16 + 1) * 16 }
 }
 
+/// The `N` of a forward's `P · V` over a part of `part` value columns (`value_part`), of a `pair` of CTAs or of one: a
+/// pair's CTAs each hold half of `V`'s columns (`cta_group::2` splits `B` along `N` between them), each half whole
+/// 32-byte swizzle atoms, the narrowest MN-major rows `tcgen05` reads past 16 bytes, so 64 bytes of columns at a time;
+/// the columns past the part's load as zeros (past the tensor) or as the keys' (values in the keys), and go to no store.
+/// `None` past `u32`.
+pub const fn pair_value_cols(dtype: MmaDType, part: u32, pair: bool) -> Option<u32> {
+    if !pair {
+        return Some(part);
+    }
+    checked_align_up(part, 512 / dtype.element_bits())
+}
+
 /// Whether a forward reads its values from the tile of its keys, whose leading columns they are (`values_in_key`): the
 /// CTA's tile holds every key (`cta_div` 1) with no rows past them that the products read (`pv_k` the tile's keys), no
 /// cache of codes converts the values by scales of their own (`staged_key_bytes` 0), and each part of the values
@@ -1443,6 +1482,137 @@ pub const fn values_share_keys(
         && pv_k == block_kv
         && part_bytes.is_multiple_of(128)
         && value_bytes.is_multiple_of(128)
+}
+
+/// Whether a Hopper forward of `stages` stages takes its values on a ring of their own beside its keys': where they have
+/// a tile of their own (`local_dv` columns, none where it reads them from the keys' tile) that no cache of codes converts
+/// with the keys (`staged_key_bytes` 0), and two stages. A stage's keys are then free once scored and its values once
+/// multiplied, so that a tile's scores multiply while the tile before multiplies its values (FlashAttention 3's overlap
+/// within a warpgroup) with two stages; from three on, a stage of keys and values together overlaps them already, and
+/// barriers of the values' own only add waits (emulated H100, heads of 128 in tiles of 128 by 64 at three stages:
+/// 52.9k cycles without them, 60.0k with).
+pub const fn hopper_values_ring(family: NvidiaIsaFamily, local_dv: u32, staged_key_bytes: u32, stages: u32) -> bool {
+    match family {
+        NvidiaIsaFamily::HopperWgmmaTma => local_dv > 0 && staged_key_bytes == 0 && stages == 2,
+        _ => false,
+    }
+}
+
+/// The bytes of a prefill forward's barriers for each of its `stages` stages: the keys' full and empty ones, and the
+/// values' where they have a ring of their own (`hopper_values_ring`).
+pub const fn ring_barrier_bytes(family: NvidiaIsaFamily, local_dv: u32, staged_key_bytes: u32, stages: u32) -> u32 {
+    if hopper_values_ring(family, local_dv, staged_key_bytes, stages) { 32 } else { 16 }
+}
+
+/// The words of each thread's fragment of a Hopper forward's probabilities, `P`: `wgmma`'s A operand, four for each step of
+/// `wgmma_k` keys (and one step where the tile has fewer keys).
+pub const fn hopper_probability_words(dtype: MmaDType, block_kv: u32) -> u32 {
+    let steps = block_kv / dtype.wgmma_k();
+    if steps == 0 { 4 } else { steps * 4 }
+}
+
+/// The consumer warpgroups of a Hopper forward whose CTA multiplies by every part of its value head (`value_parts`), so
+/// that no part's CTA scores its queries again: for each 64 rows of queries, one that scores them and multiplies by the
+/// first part, handing their probabilities to one for each other part through shared memory (`probability_slot_bytes`).
+/// Where the parts read their values from the keys' tile (`shares`, `values_share_keys`), the CTA's threads are within a
+/// CTA's 1024 (eight warpgroups with the loader's), and each consumer's registers beside the loader's
+/// (`hopper_setmaxnreg_budgets`) hold the first part's output, the scores and their probabilities as the kernel lays
+/// them out; `None` where the CTA takes one part, the others CTAs of their own.
+pub const fn hopper_value_warpgroups(
+    hopper_forward: bool,
+    shares: bool,
+    dtype: MmaDType,
+    block_q: u32,
+    block_kv: u32,
+    value_dim: u32,
+) -> Option<u32> {
+    let parts = value_parts(false, value_dim);
+    let rows = block_q / 64;
+    if !hopper_forward || !shares || parts == 1 || rows == 0 || !block_q.is_multiple_of(64) || parts > 7 || rows > 7 / parts {
+        return None;
+    }
+    let warpgroups = rows * parts;
+    let (_, registers) = hopper_setmaxnreg_budgets(1 + warpgroups, 1);
+    // A thread's fragments: of the output's part, two columns a register; of the scores, four registers each 8 keys.
+    let half_part = value_part(false, value_dim) / 2;
+    let outputs = if half_part < 4 { 4 } else { half_part };
+    let tile_groups = block_kv / 8;
+    let score_groups = if tile_groups < 2 { 2 } else { tile_groups };
+    let words = hopper_probability_words(dtype, block_kv);
+    if outputs > registers {
+        return None;
+    }
+    let free = registers - outputs;
+    if score_groups > free / 4 {
+        return None;
+    }
+    if words > free - score_groups * 4 {
+        return None;
+    }
+    Some(warpgroups)
+}
+
+/// The shared memory where the warpgroup that scores 64 rows of a Hopper forward's queries hands them to those of the
+/// other parts of its values (`hopper_value_warpgroups`): each thread's fragment of the probabilities, `P`
+/// (`hopper_probability_words`), and two fp32 words of its rows (their rescale, then their totals), for each of the 128,
+/// and the slot's two barriers.
+pub const fn probability_slot_bytes(dtype: MmaDType, block_kv: u32) -> Option<u32> {
+    match hopper_probability_words(dtype, block_kv).checked_mul(512) {
+        Some(fragments) => fragments.checked_add(1024 + 16),
+        None => None,
+    }
+}
+
+/// The CTAs of a one-CTA forward's grid for each tile of a head's queries: one for each part of its value head
+/// (`value_parts`), but one for all of them where a Hopper CTA takes every part (`hopper_value_warpgroups`).
+pub const fn forward_part_ctas(
+    family: NvidiaIsaFamily,
+    dtype: MmaDType,
+    values_in_key: bool,
+    staged_key_bytes: u32,
+    block_q: u32,
+    block_kv: u32,
+    value_dim: u32,
+) -> u32 {
+    let parts = value_parts(false, value_dim);
+    let hopper = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
+    let shares = match (dtype.checked_tile_bytes(value_part(false, value_dim)), dtype.checked_tile_bytes(value_dim)) {
+        (Some(part_bytes), Some(value_bytes)) => {
+            values_share_keys(false, values_in_key, staged_key_bytes, 1, block_kv, block_kv, part_bytes, value_bytes)
+        }
+        _ => false,
+    };
+    match hopper_value_warpgroups(hopper, shares, dtype, block_q, block_kv, value_dim) {
+        Some(_) => 1,
+        None => parts,
+    }
+}
+
+/// The shared memory of a prefill CTA whose ring takes `ring_bytes`, beside which a Hopper forward that takes every part
+/// of its values (`value_warpgroups`, `hopper_value_warpgroups`) has a slot of probabilities for each 64 of its `local_q`
+/// rows (`probability_slot_bytes`).
+const fn with_probability_slots(
+    ring_bytes: u32,
+    value_warpgroups: Option<u32>,
+    dtype: MmaDType,
+    local_q: u32,
+    block_kv: u32,
+) -> Result<u32, AttentionPlanError> {
+    let slot = match value_warpgroups {
+        Some(_) => probability_slot_bytes(dtype, block_kv),
+        None => return Ok(ring_bytes),
+    };
+    let slots = match slot {
+        Some(slot) => (local_q / 64).checked_mul(slot),
+        None => None,
+    };
+    match slots {
+        Some(slots) => match ring_bytes.checked_add(slots) {
+            Some(bytes) => Ok(bytes),
+            None => Err(AttentionPlanError::SmemBudgetExceeded),
+        },
+        None => Err(AttentionPlanError::SmemBudgetExceeded),
+    }
 }
 
 /// Softmax warpgroups of a Blackwell forward: one for each 128 rows of queries a CTA holds (at most 256), all sharing its
@@ -1523,6 +1693,7 @@ pub const fn backward_columns(
     value_dim: u32,
     key_grads: bool,
     query_grads: bool,
+    adds_query_grads: bool,
 ) -> Option<(u32, bool)> {
     let tail = if block_kv >= head_dim { block_kv } else { head_dim };
     if !key_grads {
@@ -1534,23 +1705,36 @@ pub const fn backward_columns(
             None => None,
         };
     }
+    // The scores and `dP` take the tail in turn with `dQ` where the walk adds into it (`adds_query_grads`), else alone.
+    let held = if adds_query_grads { tail } else { block_kv };
     if !splits_key_tile(block_kv, head_dim, value_dim, key_grads) {
         // At most 512 columns, so no sum overflows.
-        return Some((head_dim + value_dim + tail, false));
+        return Some((head_dim + value_dim + held, false));
     }
     let wider = if head_dim >= value_dim { head_dim } else { value_dim };
-    match wider.checked_add(tail) {
+    match wider.checked_add(held) {
         Some(v) => Some((v, true)),
         None => None,
     }
 }
 
-/// Tensor-memory columns of a prefill CTA (`p_cols` those `P` packs into): backward, `backward_columns`; forward, each
+/// Tensor-memory columns of a Blackwell backward's walk of the keys (`AttentionDirection::BackwardDq`): `dQ`'s `head_dim`
+/// columns, which hold it across the walk, then the scores' `block_kv` and `dP`'s beside them.
+pub const fn walk_columns(block_kv: u32, head_dim: u32) -> Option<u32> {
+    match block_kv.checked_mul(2) {
+        Some(two) => head_dim.checked_add(two),
+        None => None,
+    }
+}
+
+/// Tensor-memory columns of a prefill CTA (`p_cols` those `P` packs into): backward, `backward_columns`, and a walk of the
+/// keys' `walk_columns` beside them (`walks_keys`); forward, each
 /// softmax warpgroup's scores and output (`value_dim` wide). Where a CTA walks one tile of keys, a warpgroup's output lies
 /// over its scores past `P`, which nothing reads once `P` is written.
 #[allow(clippy::too_many_arguments)] fn derive_prefill_tmem(
     family: NvidiaIsaFamily,
     is_bwd: bool,
+    walks_keys: bool,
     one_tile: bool,
     local_q: u32,
     block_kv: u32,
@@ -1558,6 +1742,7 @@ pub const fn backward_columns(
     value_dim: u32,
     key_grads: bool,
     query_grads: bool,
+    adds_query_grads: bool,
     p_cols: u32,
     stages: u32,
     max_tmem_columns: u32,
@@ -1566,10 +1751,17 @@ pub const fn backward_columns(
         return Ok(0);
     }
     let needed = if is_bwd {
-        match backward_columns(block_kv, head_dim, value_dim, key_grads, query_grads) {
+        let columns = match backward_columns(block_kv, head_dim, value_dim, key_grads, query_grads, adds_query_grads) {
             Some((columns, _)) => columns,
             None => return Err(AttentionPlanError::TmemBudgetExceeded),
-        }
+        };
+        // A walk of the keys holds `dQ` across it beside the scores and `dP` (`walk_columns`).
+        let walk = match walk_columns(block_kv, head_dim) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::TmemBudgetExceeded),
+        };
+        let floor = if walks_keys { walk } else { 0 };
+        if floor > columns { floor } else { columns }
     } else if one_tile {
         let consumers = blackwell_prefill_consumers(local_q);
         let past_p = match p_cols.checked_add(value_dim) {
@@ -1821,16 +2013,41 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        let q_total = match q_stage.checked_mul(cfg.stages) {
+        // The tiles the CTA holds, and those each stage of its ring holds: the keys and values, and a query tile and its
+        // output gradient, or the other way round where it walks the keys (`walks_keys`).
+        let held = if cfg.walks_keys { q_stage } else { kv2 };
+        let staged = if cfg.walks_keys { kv2 } else { q_stage };
+        let q_total = match staged.checked_mul(cfg.stages) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        // `P` and `dS`, which a delta call stages neither of (its threads keep `P`, `query_grads` false).
-        let p2 = match p_bytes.checked_mul(if cfg.query_grads { 2 } else { 0 }) {
+        // `P` and `dS`, which a delta call stages neither of (its threads keep `P`, `query_grads` false), and of which
+        // a walk of the keys stages `dS` alone (it makes no `dV`).
+        let p_tiles = if cfg.walks_keys {
+            1
+        } else if cfg.query_grads {
+            2
+        } else {
+            0
+        };
+        let p2 = match p_bytes.checked_mul(p_tiles) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        let s1 = match 1024u32.checked_add(kv2) {
+        // The header: the barriers, a ring's 16 bytes a stage, the spans' reach and the skipped tiles' words.
+        let bwd_bars = match cfg.stages.checked_mul(16) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let bwd_hdr_raw = match bwd_bars.checked_add(288) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let bwd_hdr = match checked_align_up(bwd_hdr_raw, 1024) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let s1 = match bwd_hdr.checked_add(held) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
@@ -1848,6 +2065,27 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
+        // A walk of the keys writes `dQ` through an fp32 tile over the tiles it held and its ring, past the header: its
+        // rows of `head_dim` words and 8 more (`bwd::query_grads_pitch`). Its CTA makes no `dV`, whose probabilities a
+        // third tile would hold (`owns_probability_tile` of no key gradients).
+        let words = match cfg.head_dim.checked_mul(4) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let pitch = match words.checked_add(32) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let dq_tile = match local_q.checked_mul(pitch) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let dq_reach = match bwd_hdr.checked_add(dq_tile) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let dq_floor = if cfg.walks_keys { dq_reach } else { 0 };
+        let s3 = if dq_floor > s3 { dq_floor } else { s3 };
         let owns = owns_probability_tile(
             cfg.family,
             cfg.block_kv,
@@ -1915,11 +2153,16 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        let st16 = match cfg.stages.checked_mul(16) {
+        // A stage's barriers (`ring_barrier_bytes`) and its keys' word where the walk skips tiles.
+        let per_stage = match ring_barrier_bytes(cfg.family, local_dv, cfg.staged_key_bytes, cfg.stages).checked_add(4) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        let trailer_raw = match st16.checked_add(128) {
+        let trailer_bars = match cfg.stages.checked_mul(per_stage) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let trailer_raw = match trailer_bars.checked_add(256) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
@@ -1952,8 +2195,11 @@ pub fn derive_prefill_resources(
     let local_q = cfg.block_q / cfg.cta_div;
     let local_kv = cfg.block_kv / cfg.cta_div;
     // A forward's CTA multiplies by one part of the values (`value_parts`), whose tile it reads from the keys' where they
-    // hold it (`values_share_keys`).
-    let part = value_part(cfg.is_bwd, cfg.value_dim);
+    // hold it (`values_share_keys`); a pair's, each CTA's share whole swizzle atoms (`pair_value_cols`).
+    let part = match pair_value_cols(cfg.dtype, value_part(cfg.is_bwd, cfg.value_dim), cfg.cta_div > 1) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
     let is_blackwell_dc = matches!(cfg.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
     let is_hopper = matches!(cfg.family, NvidiaIsaFamily::HopperWgmmaTma);
     let pv_k = prefill_pv_k(is_blackwell_dc, cfg.is_bwd, cfg.dtype, cfg.block_kv)?;
@@ -1968,7 +2214,10 @@ pub fn derive_prefill_resources(
     let shares =
         values_share_keys(cfg.is_bwd, cfg.values_in_key, cfg.staged_key_bytes, cfg.cta_div, cfg.block_kv, pv_k, part_bytes, value_bytes);
     let local_dv = if shares { 0 } else { part / cfg.cta_div };
-    let smem_bytes = compute_prefill_smem_for_cfg(cfg, local_q, local_kv, local_dv, pv_k)?;
+    let ring_bytes = compute_prefill_smem_for_cfg(cfg, local_q, local_kv, local_dv, pv_k)?;
+    // A Hopper forward that takes every part of its values in its CTA hands each 64 rows' probabilities through a slot.
+    let value_warpgroups = hopper_value_warpgroups(is_hopper && !cfg.is_bwd, shares, cfg.dtype, local_q, cfg.block_kv, cfg.value_dim);
+    let smem_bytes = with_probability_slots(ring_bytes, value_warpgroups, cfg.dtype, local_q, cfg.block_kv)?;
     // `P` packs `32 / bits` elements a column.
     let p_cols = match pv_k.checked_mul(cfg.dtype.element_bits()) {
         Some(v) => v / 32,
@@ -1977,6 +2226,7 @@ pub fn derive_prefill_resources(
     let tmem_columns = derive_prefill_tmem(
         cfg.family,
         cfg.is_bwd,
+        cfg.walks_keys,
         cfg.one_tile,
         local_q,
         cfg.block_kv,
@@ -1984,11 +2234,13 @@ pub fn derive_prefill_resources(
         part,
         cfg.key_grads,
         cfg.query_grads,
+        cfg.adds_query_grads,
         p_cols,
         cfg.stages,
         512,
     )?;
-    // A Hopper forward has a warpgroup that loads beside one for every 64 rows of queries; a Blackwell forward a warp
+    // A Hopper forward has a warpgroup that loads beside one for every 64 rows of queries, or where it takes every part of
+    // its values, one for every 64 rows and part (`hopper_value_warpgroups`); a Blackwell forward a warp
     // that loads and one that multiplies beside a softmax warpgroup for every 128. Beside two, those two warps fill a
     // warpgroup that hands its registers to the softmax: ten warps would cap every thread at 168.
     // A backward on Hopper or with `mma.sync` has a warp for every 16 rows of queries in each of its column groups, which
@@ -1998,7 +2250,12 @@ pub fn derive_prefill_resources(
     let threads_per_block = if cfg.is_bwd {
         if !is_blackwell_dc && wide { 256 } else { 128 }
     } else if is_hopper {
-        if local_q == 128 { 384 } else { 256 }
+        match value_warpgroups {
+            Some(warpgroups) => 128 * (1 + warpgroups),
+            None => {
+                if local_q == 128 { 384 } else { 256 }
+            }
+        }
     } else if is_blackwell_dc {
         if blackwell_prefill_consumers(local_q) == 2 { 384 } else { 192 }
     } else {
@@ -2045,8 +2302,10 @@ pub fn derive_prefill_resources(
             stages,
             cta_div: 1,
             one_tile: walks_one_key_tile(is_bwd, mask, block_q, block_kv),
+            walks_keys: false,
             key_grads: !is_bwd || makes.key_grads,
             query_grads: !is_bwd || makes.query_grads,
+            adds_query_grads: is_bwd && makes.adds_query_grads,
             keeps_probabilities: keeps,
             staged_key_bytes: staged,
             values_in_key,
@@ -2178,12 +2437,25 @@ fn pick_prefill_for_stages(
                 Err(_) => Err(first_err),
             },
         },
-        NvidiaIsaFamily::HopperWgmmaTma => pick_prefill_rows(req, facts, 128, stages),
+        NvidiaIsaFamily::HopperWgmmaTma => {
+            // A tile of 64 rows where its CTA takes every part of the values (`hopper_value_warpgroups`), whose scores
+            // no part's CTA then finds again, or where two warpgroups' registers would not hold its part of them
+            // (`hopper_rows_hold_values`).
+            let takes = hopper_takes_parts(req);
+            let holds = hopper_rows_hold_values(128, req.value_dim);
+            pick_prefill_rows(req, facts, if takes || !holds { 64 } else { 128 }, stages)
+        }
         _ => {
             let (bkv, res) = pick_prefill_kv(req, facts, false, 64, stages)?;
             Ok((64, bkv, res))
         }
     }
+}
+
+/// Whether a Hopper forward's tile of 64 rows and 64 keys takes every part of its value head (`hopper_value_warpgroups`).
+fn hopper_takes_parts(req: AttentionPlanRequest) -> bool {
+    let part_ctas = forward_part_ctas(NvidiaIsaFamily::HopperWgmmaTma, req.dtype, req.values_in_key, req.staged_key_bytes, 64, 64, req.value_dim);
+    part_ctas < value_parts(false, req.value_dim)
 }
 
 /// The forward tile of `rows` rows of queries where one fits, else of 64.

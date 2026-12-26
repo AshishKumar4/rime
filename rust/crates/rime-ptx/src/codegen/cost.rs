@@ -21,14 +21,14 @@ use crate::codegen::attention::{
 };
 use crate::codegen::attention::plan::{
     AttentionLaunchPlan, AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind,
-    blackwell_prefill_consumers, prefill_pv_k, value_part, value_parts,
+    blackwell_prefill_consumers, forward_part_ctas, hopper_rows_hold_values, prefill_pv_k, value_part, value_parts,
     values_share_keys,
 };
 use crate::codegen::certify::EmitError;
 use crate::codegen::gemm::epilogue::derive_gemm_plan_for_layout;
 use crate::codegen::gemm::plan::{
     GemmKernelKind, GemmLaunchPlan, GemmPlanError, GemmPlanRequest, GemmReads, GemmScaleMode,
-    RawOperand, gemm_b_sharers,
+    RawOperand, stages_rows,
 };
 use crate::codegen::ir::{MmaDType, SwizzleMode};
 use crate::codegen::legalize::{IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts};
@@ -126,10 +126,8 @@ fn products_of(dtype: MmaDType, flops: f64) -> Option<Work> {
 fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFamily) -> Chain {
     let steps = f64::from(req.k.div_ceil(plan.tile_k));
     let columns = steps * f64::from(plan.tile_n);
-    // A CTA stages its part of the tile's rows (a pair's, `cta_group::2`, half of each), and of B's where the
-    // cluster's CTAs share it (`gemm_b_sharers`).
-    let cluster = f64::from(plan.cluster_ctas);
-    let rows = f64::from(plan.tile_m) * f64::from(gemm_b_sharers(*plan)) / cluster + f64::from(plan.tile_n) / cluster;
+    // A CTA stages its part of the tile's rows (a pair's, `cta_group::2`, half of each).
+    let rows = f64::from(plan.tile_m + plan.tile_n) / f64::from(plan.cluster_ctas);
     let staged = steps * rows * f64::from(plan.tile_k) * f64::from(req.dtype.element_bits()) / 8.0;
     let waited = match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma => {
@@ -160,11 +158,7 @@ fn gemm_work(
     family: NvidiaIsaFamily,
 ) -> Option<Work> {
     let tiles = |extent: u32, tile: u32| i64::from(extent.div_ceil(tile));
-    // Where a cluster's CTAs share B (`gemm_b_sharers`), it walks its tiles down M together, a whole cluster's apiece,
-    // and stages each B once.
-    let sharers = gemm_b_sharers(*plan);
-    let tiles_m = i64::from(req.m.div_ceil(plan.tile_m).div_ceil(sharers) * sharers);
-    let tiles_n = tiles(req.n, plan.tile_n);
+    let (tiles_m, tiles_n) = (tiles(req.m, plan.tile_m), tiles(req.n, plan.tile_n));
     let depth = tiles(req.k, plan.tile_k) * i64::from(plan.tile_k);
     let (rows, columns) =
         (tiles_m * i64::from(plan.tile_m), tiles_n * i64::from(plan.tile_n));
@@ -178,15 +172,20 @@ fn gemm_work(
     let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
     let result =
         f64::from(req.m) * f64::from(out_n) * f64::from(req.output_dtype.element_bytes());
-    let staged = tiles_m as f64
-        * tiles_n as f64
-        * (f64::from(plan.tile_m) + f64::from(plan.tile_n) / f64::from(sharers))
-        * depth as f64
-        * element;
+    let tile_bytes = |rows: u32| tiles_m as f64 * tiles_n as f64 * f64::from(rows) * depth as f64 * element;
+    let staged = tile_bytes(plan.tile_m + plan.tile_n);
+    // Rows threads stage where tensor cores read them as TMA's would lie (`stages_rows`: an operand TMA does not
+    // load, `gemm::staging`) pass through shared memory twice more: copied into a raw slot, then moved from it into
+    // the stage.
+    let moved_rows = if stages_rows(*req, family) {
+        u32::from(!plan.uses_tma) * plan.tile_m + u32::from(!plan.b_uses_tma) * plan.tile_n
+    } else {
+        0
+    };
     Some(Work {
         device_bytes: operands + result,
         l2_bytes: staged + result,
-        shared_bytes: staged,
+        shared_bytes: staged + 2.0 * tile_bytes(moved_rows),
         kernels: 1.0,
         chains: vec![gemm_chain(req, plan, family)],
         ..tensor
@@ -202,12 +201,10 @@ fn gemm_launch_geometry(
         return None;
     }
     let work = gemm_work(req, plan, facts.family)?;
-    // A cluster that shares B takes a tile for each of its CTAs; a pair of CTAs (`cta_group::2`) takes one together.
-    let sharers = gemm_b_sharers(*plan);
-    let programs = i64::from(req.m.div_ceil(plan.tile_m).div_ceil(sharers) * sharers)
+    let programs = i64::from(req.m.div_ceil(plan.tile_m))
         * i64::from(req.n.div_ceil(plan.tile_n))
         * i64::from(plan.splits.max(1))
-        * i64::from(plan.cluster_ctas / sharers);
+        * i64::from(plan.cluster_ctas);
     let by_threads = facts.resident_threads / plan.threads_per_block.max(1);
     let by_memory = facts.max_smem_bytes / plan.smem_bytes.max(1);
     // A persistent launch's CTAs are as many as it launches, each walking its tiles in turn: no more of them reside on a
@@ -379,8 +376,8 @@ fn rank_dense_gemm_tiles(
                 else {
                     continue;
                 };
-                // Never drop hardware TMA when the planner's own tile uses TMA (`gemm_work` does
-                // not price software thread-copy overhead against async TMA loads).
+                // Never drop hardware TMA when the planner's own tile uses TMA: `gemm_work` prices a
+                // staged operand's moves through shared memory, not its threads' issue of the copies.
                 if (own_tma.0 && !plan.uses_tma) || (own_tma.1 && !plan.b_uses_tma) {
                     continue;
                 }
@@ -495,7 +492,8 @@ fn prefill_key_tiles(req: &AttentionPlanRequest, block_q: u32, block_kv: u32) ->
         .collect()
 }
 
-/// What a prefill forward of `plan` makes the device do. Each part of the value head (`value_parts`, a CTA's) walks the
+/// What a prefill forward of `plan` makes the device do. Each part of the value head (`value_parts`, a CTA's, or a
+/// warpgroup's of one CTA that takes them all, `forward_part_ctas`, whose scores the first part's finds once) walks the
 /// tiles of keys: both products of every softmax warpgroup over the heads' tile columns, the scores' by the query and key
 /// heads and `P · V`'s by its part of the values (Lean `forwardMacs`), a probability for each score (masked ones on the
 /// tiles a mask cuts), its stage of keys and of its values unless it reads them from the keys' (`values_share_keys`), and
@@ -527,20 +525,26 @@ fn attention_work_with_grid(
     let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
     let shares =
         values_share_keys(false, req.values_in_key, req.staged_key_bytes, cta_div, plan.block_kv, pv_k, part_bytes, value_bytes);
+    // The CTAs of each tile of queries: each scores its queries and stages its keys, and one that takes every part of the
+    // values (`forward_part_ctas`) hands its probabilities to the other parts' warpgroups through shared memory.
+    let part_ctas = forward_part_ctas(plan.family, req.dtype, req.values_in_key, req.staged_key_bytes, plan.block_q, plan.block_kv, value_cols);
+    let handed = f64::from(u32::from(part_ctas < parts)) * (f64::from(parts) - 1.0);
     let (head_cols, part, pv_k, parts) = (f64::from(head_cols), f64::from(part), f64::from(pv_k), f64::from(parts));
+    let part_ctas = f64::from(part_ctas);
     let element = f64::from(req.dtype.element_bits()) / 8.0;
     let rows = f64::from(req.seq_q) * heads;
-    let scores = parts * walked * block_q * block_kv * heads;
+    let scores = part_ctas * walked * block_q * block_kv * heads;
     // A mask cuts the tiles that hold the diagonal or the end of the keys, which take a compare and a select a score.
     let cut = match req.mask {
         AttentionMask::Full => f64::from(u32::from(!req.seq_kv.is_multiple_of(plan.block_kv))) * tiles.len() as f64,
         _ => (block_q / block_kv).ceil().max(1.0) * tiles.len() as f64,
     }
     .min(walked)
-        * parts;
-    let mut work = products_of(req.dtype, 2.0 * parts * walked * block_q * (block_kv * head_cols + pv_k * part) * heads)?;
+        * part_ctas;
+    let mut work =
+        products_of(req.dtype, 2.0 * walked * block_q * (part_ctas * block_kv * head_cols + parts * pv_k * part) * heads)?;
     let stage_bytes = (block_kv * head_cols + if shares { 0.0 } else { pv_k * part }) * element;
-    let staged = parts * (walked * stage_bytes * heads + rows * head_cols * element);
+    let staged = part_ctas * (walked * stage_bytes * heads + rows * head_cols * element);
     let consumers = f64::from(match plan.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
             blackwell_prefill_consumers(plan.block_q / if plan.uses_cta_group_2 { 2 } else { 1 })
@@ -550,7 +554,7 @@ fn attention_work_with_grid(
     });
     let outputs = rows * f64::from(req.value_dim) * 4.0;
     let values = if req.values_in_key { 0.0 } else { f64::from(req.value_dim) };
-    work.exponentials = scores + parts * walked * block_q * heads;
+    work.exponentials = scores + part_ctas * walked * block_q * heads;
     work.operations = 4.0 * scores + 3.0 * cut * block_q * block_kv * heads;
     work.conversions = scores / 2.0;
     work.device_bytes = rows * f64::from(req.head_dim) * element
@@ -558,9 +562,13 @@ fn attention_work_with_grid(
         + outputs
         + 2.0 * rows * 4.0;
     work.l2_bytes = staged + outputs;
-    // Each warpgroup's products read its queries, the keys and the values of a tile.
-    work.shared_bytes =
-        staged + parts * walked * (block_q * head_cols + consumers * (block_kv * head_cols + pv_k * part)) * element * heads;
+    // Each warpgroup's products read its queries, the keys and the values of a tile, and the probabilities each tile
+    // hands over are written once and read by each other part.
+    work.shared_bytes = staged
+        + walked * (part_ctas * (block_q * head_cols + consumers * block_kv * head_cols) + parts * consumers * pv_k * part)
+            * element
+            * heads
+        + if handed > 0.0 { (1.0 + handed) * walked * block_q * block_kv * element * heads } else { 0.0 };
     work.kernels = 1.0;
     let steps = longest * consumers;
     let waited = Chain { products: 2.0 * steps, columns: steps * (block_kv + part), barriers: steps, ..Chain::default() };
@@ -590,7 +598,7 @@ fn attention_launch_geometry_with_grid(
         * i64::from(req.num_q_heads)
         * i64::from(grid_z.0.max(1))
         * i64::from(plan.cluster_ctas.max(1))
-        * i64::from(value_parts(false, plan.value_dim));
+        * i64::from(forward_part_ctas(plan.family, req.dtype, req.values_in_key, req.staged_key_bytes, plan.block_q, plan.block_kv, plan.value_dim));
     let by_threads = facts.resident_threads / plan.threads_per_block.max(1);
     let by_memory = facts.max_smem_bytes / plan.smem_bytes.max(1);
     let by_tmem = facts.max_tmem_columns.checked_div(plan.tmem_columns).unwrap_or(u32::MAX);
@@ -709,6 +717,13 @@ fn rank_prefill_attention_tiles(
     // request asks. A depth searched here would follow the price's ring wherever shared memory allows: hundreds of stages
     // on a tile of 1 KiB, for a walk of one tile.
     for block_q in asked(req.requested_block_q, &[64, 128, 256]) {
+        // A Hopper tile whose consumers' registers would not hold its part of the values spills; one asked for stays.
+        if req.requested_block_q == 0
+            && matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma)
+            && !hopper_rows_hold_values(block_q, req.value_dim)
+        {
+            continue;
+        }
         for block_kv in asked(req.requested_block_kv, &block_kvs) {
             let tile = AttentionPlanRequest { requested_block_q: block_q, requested_block_kv: block_kv, ..req };
             let Ok(plan) = effective_attention_plan(tile, *facts) else { continue };
@@ -2149,6 +2164,44 @@ mod tests {
             let apart = attention_work(&AttentionPlanRequest { values_in_key: false, ..req }, &plan).unwrap();
             assert_eq!(apart.device_bytes - work.device_bytes, 1024.0 * 400.0 * 2.0, "{sm:?}");
         }
+    }
+
+    /// Absorbed MLA, values the keys' leading 512 columns: on Hopper one CTA scores each tile once for both parts of 256,
+    /// so the call multiplies the scores once and `P · V` over every part; elsewhere each part's CTA scores them again.
+    #[test]
+    fn a_hopper_cta_of_every_value_part_scores_once() {
+        let req = AttentionPlanRequest {
+            num_q_heads: 16,
+            num_kv_heads: 1,
+            head_dim: 576,
+            value_dim: 512,
+            values_in_key: true,
+            ..prefill(1024, 576, AttentionMask::Full)
+        };
+        for (sm, scored) in [(TargetSm::Sm90a, 1), (TargetSm::Sm103a, 2)] {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            let plan = derive_attention_plan(req, facts).unwrap_or_else(|e| panic!("{sm:?}: {e:?}"));
+            let work = attention_work(&req, &plan).unwrap();
+            let blackwell = plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem;
+            let pv_k = u64::from(prefill_pv_k(blackwell, false, req.dtype, plan.block_kv).unwrap());
+            let (bq, bkv) = (u64::from(plan.block_q), u64::from(plan.block_kv));
+            let tiles = 1024u64.div_ceil(bq) * 1024u64.div_ceil(bkv);
+            let macs = 16 * tiles * bq * (scored * bkv * 576 + 2 * pv_k * 256);
+            assert_eq!(work.flops, 2.0 * macs as f64, "{sm:?}");
+        }
+    }
+
+    /// Heads of 256 on Hopper: the priced tile takes one warpgroup's 64 rows, whose registers hold an output of 256
+    /// columns, and never two warpgroups' 128 rows, which would spill it; heads of 128 may take 128 rows.
+    #[test]
+    fn a_hopper_tile_holds_its_output_in_its_registers() {
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let wide = AttentionPlanRequest { num_q_heads: 8, num_kv_heads: 8, ..prefill(4096, 256, AttentionMask::Causal) };
+        let (_, plan) = cheapest_attention_request_with_admit(wide, (1, 1), &h100, |_| Ok(())).unwrap();
+        assert_eq!(plan.block_q, 64);
+        assert_eq!(derive_attention_plan(wide, h100).unwrap().block_q, 64);
+        let narrow = AttentionPlanRequest { num_q_heads: 8, num_kv_heads: 8, ..prefill(4096, 128, AttentionMask::Causal) };
+        assert_eq!(derive_attention_plan(narrow, h100).unwrap().block_q, 128);
     }
 
     #[test]

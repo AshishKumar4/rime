@@ -611,6 +611,7 @@ pub fn derive_gemm_plan_for_layout(
                 super::plan::GemmScaleMode::BlockScaledMxFp8
                     | super::plan::GemmScaleMode::BlockScaledNvFp4
                     | super::plan::GemmScaleMode::WeightOnlyMxFp8
+                    | super::plan::GemmScaleMode::WeightOnlyNvFp4
             ))
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
@@ -764,25 +765,6 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
     body.push(format!("L_KMASK_DONE_{tag}:"));
 }
 
-/// The part of each of B's loads one CTA of a cluster takes where its CTAs load B together, each part into all of them
-/// at the same offsets (`.multicast::cluster`): `ctas` of them, this one's rank in `rank`, their mask in the 16-bit
-/// `mask`; a load's rows, N's where B lies K-minor and K's where it lies N-minor, cut into `ctas` parts of whole rows.
-#[derive(Clone, Copy, Debug)]
-pub struct BShare<'a> {
-    pub ctas: u32,
-    pub rank: &'a str,
-    pub mask: &'a str,
-}
-
-/// A TMA load's state space of its destination, its modifier, and the operand after its barrier: its own CTA's, or
-/// every CTA's of the cluster where they take its parts together (`share`).
-pub(crate) fn tma_spelling(share: Option<BShare<'_>>) -> (&'static str, &'static str, String) {
-    match share {
-        None => ("cta", "", String::new()),
-        Some(share) => ("cluster", ".multicast::cluster", format!(", {}", share.mask)),
-    }
-}
-
 /// Emits MN-major 2D (`g_reg = None`) or 3D (`g_reg = Some(g)`) TMA loads for N-minor `B[K, N]` /
 /// `W[G, K, N]` into SMEM `[b_base_reg ..]` as contiguous N-swizzle atoms (gate atoms followed by
 /// up atoms when `is_gated`, sharing uniform stride `LBO = tile_k * b_atom_bytes`).
@@ -806,7 +788,6 @@ pub fn emit_tma_kn_b_atoms(
     (up_map, up_cols): (&str, &str),
     bar_reg: &str,
     is_gated: bool,
-    share: Option<BShare<'_>>,
 ) {
     let elem_bytes = match dtype {
         MmaDType::Tf32 => 4u32,
@@ -819,16 +800,6 @@ pub fn emit_tma_kn_b_atoms(
     let b_atom_elems = b_atom_bytes / elem_bytes;
     let b_atom_smem_bytes = tile_k * b_atom_bytes;
     let segments = if is_gated { 2u32 } else { 1u32 };
-    // Where the cluster's CTAs load B together, this one takes its part of each atom's K rows into all of them.
-    let (k_row, base, (space, multicast, peers)) = match share {
-        None => (k_reg, b_base_reg, tma_spelling(None)),
-        Some(share) => {
-            let part = tile_k / share.ctas;
-            body.push(format!("mad.lo.u32 %r_bshare_row, {}, {part}, {k_reg};", share.rank));
-            body.push(format!("mad.lo.u32 %r_bshare_dst, {}, {}, {b_base_reg};", share.rank, part * b_atom_bytes));
-            ("%r_bshare_row", "%r_bshare_dst", tma_spelling(Some(share)))
-        }
-    };
 
     for seg in 0..segments {
         let map = if seg == 0 { tmap_reg } else { up_map };
@@ -842,14 +813,14 @@ pub fn emit_tma_kn_b_atoms(
                 body.push(format!("add.u32 %r_bcol_u, %r_bcol_u, {b_atom_elems};"));
             }
             let off = (seg * b_seg_atoms + atom) * b_atom_smem_bytes;
-            let dst = if off == 0 { format!("[{base}]") } else { format!("[{base} + {off}]") };
+            let dst = if off == 0 { format!("[{b_base_reg}]") } else { format!("[{b_base_reg} + {off}]") };
             if let Some(g) = g_reg {
                 body.push(format!(
-                    "cp.async.bulk.tensor.3d.shared::{space}.global.tile.mbarrier::complete_tx::bytes{multicast} {dst}, [{map}, {{%r_bcol_u, {k_row}, {g}}}], [{bar_reg}]{peers};"
+                    "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{map}, {{%r_bcol_u, {k_reg}, {g}}}], [{bar_reg}];"
                 ));
             } else {
                 body.push(format!(
-                    "cp.async.bulk.tensor.2d.shared::{space}.global.tile.mbarrier::complete_tx::bytes{multicast} {dst}, [{map}, {{%r_bcol_u, {k_row}}}], [{bar_reg}]{peers};"
+                    "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{map}, {{%r_bcol_u, {k_reg}}}], [{bar_reg}];"
                 ));
             }
         }
@@ -927,7 +898,10 @@ pub fn legalize_gemm_isa_request(
     };
     let mut isa_plan =
         legalize_nvidia_request_with_facts(legalize_req, facts).map_err(GemmPlanError::Legalize)?;
+    // A K-major box's rows lie in the stage's swizzle; a kernel gradient's MN-major ones each in its own columns',
+    // which its ABI's tensor maps state (`grouped::TgmmLoads::MnMajor`).
     if plan.uses_tma
+        && !super::plan::tgmm_mn_rows(req)
         && matches!(
             exec_family,
             NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
@@ -1364,6 +1338,163 @@ pub(crate) fn emit_stage_rows(
         }
     }
     body.push(format!("L_STG_DONE_{tag}:"));
+}
+
+/// Copies a gathered `[tile_rows, tile_k]` tile to `sbase` as the tensor cores' core matrices lay it
+/// (`StageLayout::CoreMatrix`), each row the operand's at the tile's entry of `rows` in shared memory: a 32-bit row
+/// number each, `0xFFFFFFFF` where the tile has no row there ([`emit_cache_gathered_rows`] writes them once a tile,
+/// so no K step reads the gather table from global memory).
+///
+/// Each thread's 16-byte pieces are walked in the stage's own order, so a warp's 32 pieces fill 512 consecutive
+/// bytes, every bank once. The pieces are copied by `cp.async.cg` where `aligned` holds (the operand and its rows'
+/// `k_bytes` whole 16-byte pieces), else element by element. Only the first `valid_bytes` of the stage are written:
+/// whole groups of eight rows, the rest of the tile rows no output keeps, which the kernel zeroed once at its entry
+/// (each later tile's rows there those of an earlier one, read only into rows no output keeps).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_stage_cached_gathered_rows(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    (tile_rows, tile_k): (u32, u32),
+    threads: u32,
+    sbase: &str,
+    gptr: &str,
+    (k_bytes, k_off): (&str, &str),
+    (rows, valid_bytes): (&str, &str),
+    aligned: &str,
+    tag: &str,
+) {
+    let (elem_bytes, ty, elem, zero) = match dtype {
+        MmaDType::Tf32 => (4u32, "u32", "%r_cvt", "u32"),
+        MmaDType::Bf16 | MmaDType::F16 => (2, "u16", "%uh0", "u16"),
+        MmaDType::F8E4M3 | MmaDType::F8E5M2 | MmaDType::NvFp4 | MmaDType::MxFp4 => (1, "u8", "%r_cvt", "u32"),
+    };
+    let row_bytes = dtype.checked_tile_bytes(tile_k).unwrap_or(0);
+    // A tcgen05 tile's: its rows whole core matrices, eight of them 16 bytes each.
+    assert!(
+        row_bytes.is_multiple_of(16) && row_bytes > 0 && tile_rows.is_multiple_of(8),
+        "a core-matrix stage of {tile_rows} rows of {row_bytes} bytes"
+    );
+    let vec_stride = threads * 16;
+    let looped = tile_rows * row_bytes > vec_stride;
+    // Eight rows of the stage lie together: `row_bytes / 16` core matrices of 128 bytes.
+    let group_bytes = 8 * row_bytes;
+
+    body.push(format!("setp.ge.u32 %p_v, %r_t16, {valid_bytes};"));
+    body.push(format!("@%p_v bra L_STG_DONE_{tag};"));
+    body.push("mov.u32 %r_off, %r_t16;".into());
+    body.push(format!("@!{aligned} bra L_SCAL_{tag};"));
+    for whole in [true, false] {
+        let walk = if whole { format!("L_VEC_{tag}") } else { format!("L_SCAL_{tag}") };
+        if !whole {
+            body.push(format!("bra L_STG_DONE_{tag};"));
+        }
+        body.push(format!("{walk}:"));
+        // The piece at `off` of the stage: row `8 * (off / group) + (off % group / 16) % 8` of the tile, its byte
+        // `16 * (off % group / 128)` of the row.
+        if group_bytes.is_power_of_two() {
+            body.push(format!("shr.u32 %r_lr, %r_off, {};", group_bytes.trailing_zeros()));
+            body.push(format!("and.b32 %r_remk, %r_off, {};", group_bytes - 1));
+        } else {
+            body.push(format!("div.u32 %r_lr, %r_off, {group_bytes};"));
+            body.push(format!("rem.u32 %r_remk, %r_off, {group_bytes};"));
+        }
+        body.push("shl.b32 %r_lr, %r_lr, 3;".into());
+        body.push("shr.u32 %r_lc, %r_remk, 7;".into());
+        body.push("shl.b32 %r_lc, %r_lc, 4;".into());
+        body.push("shr.u32 %r_remk, %r_remk, 4;".into());
+        body.push("and.b32 %r_remk, %r_remk, 7;".into());
+        body.push("or.b32 %r_lr, %r_lr, %r_remk;".into());
+        body.push(format!("add.u32 %r_dst, {sbase}, %r_off;"));
+        body.push("shl.b32 %r_remk, %r_lr, 2;".into());
+        body.push(format!("add.u32 %r_remk, {rows}, %r_remk;"));
+        body.push("ld.shared.u32 %r_src_row, [%r_remk];".into());
+        body.push("setp.ne.u32 %p_r_in, %r_src_row, 0xFFFFFFFF;".into());
+        body.push(format!("add.u32 %r_lc, %r_lc, {k_off};"));
+        body.push(format!("setp.lt.u32 %p_k_in, %r_lc, {k_bytes};"));
+        body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
+        // Bytes of the piece the row holds, none past its end or of no row (whose address is row 0's).
+        body.push("selp.u32 %r_lr, %r_src_row, 0, %p_r_in;".into());
+        body.push(format!("sub.u32 %r_remk, {k_bytes}, %r_lc;"));
+        body.push("min.u32 %r_remk, %r_remk, 16;".into());
+        body.push("selp.u32 %r_remk, %r_remk, 0, %p_r_in;".into());
+        body.push(format!("mul.wide.u32 %rd_ep_off, %r_lr, {k_bytes};"));
+        body.push("cvt.u64.u32 %rd_ep_ptr, %r_lc;".into());
+        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+        body.push(format!("add.u64 %rd_ep_ptr, {gptr}, %rd_ep_off;"));
+        if whole {
+            body.push("cp.async.cg.shared.global [%r_dst], [%rd_ep_ptr], 16, %r_remk;".into());
+        } else {
+            for byte in (0..16).step_by(elem_bytes as usize) {
+                body.push(format!("setp.gt.u32 %p_v, %r_remk, {byte};"));
+                body.push(format!("mov.{zero} {elem}, 0;"));
+                body.push(format!("@%p_v ld.global.{ty} {elem}, {};", at("%rd_ep_ptr", byte)));
+                body.push(format!("st.shared.{ty} {}, {elem};", at("%r_dst", byte)));
+            }
+        }
+        if looped {
+            body.push(format!("add.u32 %r_off, %r_off, {vec_stride};"));
+            body.push(format!("setp.lt.u32 %p_v, %r_off, {valid_bytes};"));
+            body.push(format!("@%p_v bra {walk};"));
+        }
+    }
+    body.push(format!("L_STG_DONE_{tag}:"));
+}
+
+/// Writes the rows of a gathered operand's tile once (`emit_stage_cached_gathered_rows` reads them each K step) to
+/// `rows` in shared memory, `threads` threads each its share: entry `i` the row at `base_row + i` of the gather table
+/// (`gather_ptr`) where it is below `row_lim` and names a row below `m_src` (`TileRowSource::Gathered`'s), else
+/// `0xFFFFFFFF`. Puts the bytes of the stage those rows fill in `valid_bytes`: whole groups of eight rows of
+/// `row_bytes`, as the core matrices lie. The `threads` threads meet at named barrier `bar` before writing (each
+/// done reading the last tile's) and after.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_cache_gathered_rows(
+    body: &mut Vec<String>,
+    (tile_rows, row_bytes): (u32, u32),
+    (bar, threads): (u32, u32),
+    (base_row, row_lim): (&str, &str),
+    (gather_ptr, m_src): (&str, &str),
+    (rows, valid_bytes): (&str, &str),
+) {
+    body.push(format!("setp.lt.u32 %p_v, {base_row}, {row_lim};"));
+    body.push(format!("sub.u32 %r_tmp, {row_lim}, {base_row};"));
+    body.push("selp.u32 %r_tmp, %r_tmp, 0, %p_v;".into());
+    body.push(format!("min.u32 %r_tmp, %r_tmp, {tile_rows};"));
+    body.push("add.u32 %r_lr, %r_tmp, 7;".into());
+    body.push("and.b32 %r_lr, %r_lr, 0xFFFFFFF8;".into());
+    body.push(format!("mul.lo.u32 {valid_bytes}, %r_lr, {row_bytes};"));
+    body.push(format!("bar.sync {bar}, {threads};"));
+    for round in 0..tile_rows.div_ceil(threads) {
+        if round == 0 {
+            body.push("mov.u32 %r_lr, %r_tid;".into());
+        } else {
+            body.push(format!("add.u32 %r_lr, %r_tid, {};", round * threads));
+        }
+        let partial = (round + 1) * threads > tile_rows;
+        if partial {
+            body.push(format!("setp.lt.u32 %p_v, %r_lr, {tile_rows};"));
+            body.push(format!("@!%p_v bra L_GC_SKIP_{round};"));
+        }
+        // No row past the tile's, and none a negative or too large entry names (`TileRowSource::Gathered`).
+        body.push("setp.lt.u32 %p_v, %r_lr, %r_tmp;".into());
+        body.push("mov.u32 %r_src_row, 0xFFFFFFFF;".into());
+        body.push(format!("@!%p_v bra L_GC_ST_{round};"));
+        body.push(format!("add.u32 %r_lc, {base_row}, %r_lr;"));
+        body.push("mul.wide.u32 %rd_ep_off, %r_lc, 4;".into());
+        body.push(format!("add.u64 %rd_ep_ptr, {gather_ptr}, %rd_ep_off;"));
+        body.push("ld.global.u32 %r_src_row, [%rd_ep_ptr];".into());
+        body.push("setp.lt.u32 %p_r_in, %r_src_row, 0x80000000;".into());
+        body.push(format!("setp.lt.u32 %p_k_in, %r_src_row, {m_src};"));
+        body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
+        body.push("selp.u32 %r_src_row, %r_src_row, 0xFFFFFFFF, %p_r_in;".into());
+        body.push(format!("L_GC_ST_{round}:"));
+        body.push("shl.b32 %r_dst, %r_lr, 2;".into());
+        body.push(format!("add.u32 %r_dst, {rows}, %r_dst;"));
+        body.push("st.shared.u32 [%r_dst], %r_src_row;".into());
+        if partial {
+            body.push(format!("L_GC_SKIP_{round}:"));
+        }
+    }
+    body.push(format!("bar.sync {bar}, {threads};"));
 }
 
 /// An N-minor B as an `mma.sync` stage holds it (`B[K, N]`, a 16-bit element's): the tile's `[tile_k, tile_n]` rows
@@ -1822,6 +1953,99 @@ pub fn emit_thread_block_quantize_store(
     }
     body.push(format!("add.u64 %rd_ep_ptr, {scales_ptr}, %rd_ep_off;"));
     body.push("st.global.u8 [%rd_ep_ptr], %r_qst;".into());
+}
+
+/// Quantizes the block each lane's FP32 `value` lies in, a lane a column of row `row_u32` (column `col_u32`, the
+/// lane's own: a warp's 32 lanes 32 consecutive columns from a multiple of 32), storing its code to `out_ptr` and the
+/// block's scale to `scales_ptr` (linear, or Blackwell's 128×4 tiles), as `emit_thread_block_quantize_store` lays them.
+/// A block is 32 lanes (MXFP8) or 16 (NVFP4), its peak met by butterfly shuffles; an NVFP4 pair's two codes stored by
+/// its even lane. Lanes past `in_pred` hold zero and store nothing, every lane of the warp shuffling.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_warp_block_quantize_store(
+    body: &mut Vec<String>,
+    value: &str,
+    out_dtype: GemmOutputDType,
+    tiled_scales: bool,
+    (out_ptr, scales_ptr): (&str, &str),
+    tensor_scale_f32: Option<&str>,
+    (row_u32, col_u32, ld_out_u32): (&str, &str, &str),
+    in_pred: &str,
+) {
+    let is_fp4 = matches!(out_dtype, GemmOutputDType::NvFp4);
+    let block = if is_fp4 { 16u32 } else { 32 };
+    body.push(format!("mov.b32 %r_qpeak, {value};"));
+    body.push("and.b32 %r_qpeak, %r_qpeak, 0x7fffffff;".into());
+    for delta in (0..block.trailing_zeros()).rev().map(|bit| 1u32 << bit) {
+        body.push(format!("shfl.sync.bfly.b32 %r_qtmp, %r_qpeak, {delta}, 0x1f, 0xffffffff;"));
+        body.push("max.u32 %r_qpeak, %r_qpeak, %r_qtmp;".into());
+    }
+    if is_fp4 {
+        emit_nvfp4_scale_from_peak(
+            body,
+            "%r_qpeak",
+            tensor_scale_f32.unwrap_or("0f3f800000"),
+            "%r_qst",
+            "%f_qinv",
+            "%p_qpos",
+            "%f_qenc",
+            "%f_qheld",
+            "%f_qheld6",
+            "%f_qsc",
+            "%f_qdec",
+            "%f_qden",
+            "%r_qtmp",
+            "%b_qf16x2",
+            "%p_qfin",
+            "%p_qgt8",
+            "%p_qinv",
+        );
+        body.push(format!("mul.f32 %f_qsc, {value}, %f_qinv;"));
+        body.push("selp.f32 %f_qsc, %f_qsc, 0f00000000, %p_qpos;".into());
+        // The odd lane's code beside the even lane's, which stores their byte.
+        body.push("mov.b32 %r_qtmp, %f_qsc;".into());
+        body.push("shfl.sync.down.b32 %r_qtmp, %r_qtmp, 1, 0x1f, 0xffffffff;".into());
+        body.push("mov.b32 %f_qodd, %r_qtmp;".into());
+        body.push("cvt.rn.satfinite.e2m1x2.f32 %b8_qp, %f_qodd, %f_qsc;".into());
+        body.push("mov.b32 %b_qpair, {%b8_qp, %b8_qp, %b8_qp, %b8_qp};".into());
+        body.push("mov.b32 %r_cvt, %b_qpair;".into());
+        body.push(format!("and.b32 %r_qtmp, {col_u32}, 1;"));
+        body.push("setp.eq.u32 %p_qinv, %r_qtmp, 0;".into());
+        body.push(format!("and.pred %p_qinv, %p_qinv, {in_pred};"));
+        body.push(format!("shr.u32 %r_qtmp, {ld_out_u32}, 1;"));
+        body.push(format!("mul.wide.u32 %rd_ep_off, {row_u32}, %r_qtmp;"));
+        body.push(format!("shr.u32 %r_qtmp, {col_u32}, 1;"));
+    } else {
+        emit_mxfp8_scale_from_peak(
+            body, "%r_qpeak", "%r_qbi", "%r_qtmp", "%r_qib", "%r_qst", "%f_qinv", "%p_qfin", "%p_qgt8",
+        );
+        body.push(format!("mul.f32 %f_qsc, {value}, %f_qinv;"));
+        body.push("cvt.rn.satfinite.e4m3x2.f32 %h0, %f_qsc, %f_qsc;".into());
+        body.push("mov.b16 %uh0, %h0;".into());
+        body.push("cvt.u32.u16 %r_cvt, %uh0;".into());
+        body.push(format!("mov.pred %p_qinv, {in_pred};"));
+        body.push(format!("mul.wide.u32 %rd_ep_off, {row_u32}, {ld_out_u32};"));
+        body.push(format!("mov.u32 %r_qtmp, {col_u32};"));
+    }
+    body.push("cvt.u64.u32 %rd_ep_ptr, %r_qtmp;".into());
+    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+    body.push(format!("add.u64 %rd_ep_ptr, {out_ptr}, %rd_ep_off;"));
+    body.push("@%p_qinv st.global.u8 [%rd_ep_ptr], %r_cvt;".into());
+    // The block's first lane stores its scale.
+    let shift = block.trailing_zeros();
+    body.push(format!("and.b32 %r_qtmp, {col_u32}, {};", block - 1));
+    body.push("setp.eq.u32 %p_qinv, %r_qtmp, 0;".into());
+    body.push(format!("and.pred %p_qinv, %p_qinv, {in_pred};"));
+    body.push(format!("shr.u32 %r_qblk, {col_u32}, {shift};"));
+    body.push(format!("shr.u32 %r_qnblks, {ld_out_u32}, {shift};"));
+    if tiled_scales {
+        emit_place(body, "%rd_ep_off", (row_u32, "%r_qblk", "%r_qnblks"), ["%r_st0", "%r_st1"], "%rd_st_tmp");
+    } else {
+        body.push(format!("mul.wide.u32 %rd_ep_off, {row_u32}, %r_qnblks;"));
+        body.push("cvt.u64.u32 %rd_ep_ptr, %r_qblk;".into());
+        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+    }
+    body.push(format!("add.u64 %rd_ep_ptr, {scales_ptr}, %rd_ep_off;"));
+    body.push("@%p_qinv st.global.u8 [%rd_ep_ptr], %r_qst;".into());
 }
 
 /// 4-lane warp-cooperative block quantization for Hopper `wgmma` (Table 139) and `mma.sync.m16n8`

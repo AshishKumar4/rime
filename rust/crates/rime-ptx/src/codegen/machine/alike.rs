@@ -17,7 +17,7 @@
 //! alike.
 
 use super::values::{LANES, Out, Regs, Val, lanes};
-use super::{Launch, Machine, Program, loaded, reg_of};
+use super::{Launch, Machine, Program, ScratchUse, loaded, reg_of};
 use crate::codegen::inst::{PtxInst, ScalarOp, Space};
 use crate::codegen::pipeline::Loop;
 
@@ -241,15 +241,15 @@ fn holds(op: ScalarOp) -> fn(i128) -> bool {
 }
 
 /// The loops of `program` whose alike turns can be taken at once, by their first statement.
-pub(super) fn find(program: &Program<'_>) -> Vec<Option<Alike>> {
-    let mut found: Vec<Option<Alike>> = (0..program.ops.len()).map(|_| None).collect();
+pub(super) fn find(program: &Program<'_>) -> Vec<Option<Box<Alike>>> {
+    let mut found: Vec<Option<Box<Alike>>> = (0..program.ops.len()).map(|_| None).collect();
     if program.loops.is_empty() {
         return found;
     }
     let decides = deciding(program);
     for (nth, &Loop { first, last }) in program.loops.iter().enumerate() {
         if let Some(alike) = of_loop(program, &decides, nth, Loop { first, last }) {
-            found[first] = Some(alike);
+            found[first] = Some(Box::new(alike));
         }
     }
     found
@@ -469,7 +469,7 @@ impl Machine<'_> {
             self.note_move(buffer, bytes);
             if store.is_none() && self.launch.buffers[buffer].is_scratch {
                 for turn in 0..turns {
-                    self.note_scratch_reach(buffer, first.passes[nth], &at_turn(&from, &then, turn), bytes, false, true);
+                    self.note_scratch_reach(buffer, first.passes[nth], &at_turn(&from, &then, turn), bytes, ScratchUse::Read);
                 }
             }
         }
@@ -481,7 +481,7 @@ impl Machine<'_> {
                 let (pc, passes, at) = (alike.first + nth, first.passes[nth], at_turn(&from, &then, turn));
                 self.pc = pc as u32;
                 if self.launch.buffers[buffer].is_scratch {
-                    self.note_scratch_reach(buffer, passes, &at, bytes, true, false);
+                    self.note_scratch_reach(buffer, passes, &at, bytes, ScratchUse::Write);
                 }
                 self.mark(buffer, passes, &at, bytes);
                 let stored = self.note_global_stores((c, w), &program.ops[pc], passes, Some(&at), (bytes, store == Some(true)));

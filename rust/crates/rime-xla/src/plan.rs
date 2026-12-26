@@ -79,6 +79,10 @@ pub enum PlanOutcome {
 pub struct PlanResult {
     pub outcome: PlanOutcome,
     pub output_dims: Option<OutputDims>,
+    /// The parts a GEMM-family launch splits its sums' rows into, as its plan on the request's device facts resolves
+    /// them (`GemmLaunchPlan::splits`): a kernel gradient's of several adds them in FP32 alone, so its caller asks
+    /// for FP32 sums and rounds them once after. `None` where no GEMM is planned.
+    pub splits: Option<u32>,
 }
 
 impl PlanResult {
@@ -86,6 +90,7 @@ impl PlanResult {
         Self {
             outcome: PlanOutcome::Declined(reason),
             output_dims: None,
+            splits: None,
         }
     }
 }

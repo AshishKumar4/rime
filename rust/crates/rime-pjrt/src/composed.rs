@@ -4,6 +4,8 @@
 //! What they become computes the same elements, so whatever is known of the others, how they are split over devices and
 //! computed in loops, is known of these too.
 
+mod orderly;
+
 use std::collections::HashMap;
 
 use rime_xla::loops::{BLOCK, sort_passes};
@@ -1549,8 +1551,9 @@ impl Maker<'_> {
 // --- for devices --------------------------------------------------------------------------------
 
 /// Has `program`, which is flat, without the operations that kernels on `device` do not compute as they are but as others.
-/// A sort that the device has too little memory for stays one.
-pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget) -> Result<(), Error> {
+/// A sort that the device has too little memory for stays one. Where runs are to agree to the bit (`deterministic`), the
+/// updates of a scatter that go to one place are combined in the order they are given (`orderly`).
+pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, deterministic: bool) -> Result<(), Error> {
     // A device has no complex numbers: what they are of is computed of their parts.
     rewrite(program, &mut |maker, _, node| {
         if !maker.complex_sums(&node) {
@@ -1574,6 +1577,24 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget) -> Resul
             maker.nodes.push(node);
         }
     });
+    if deterministic {
+        let mut failed = None;
+        rewrite(program, &mut |maker, _, node| {
+            let is_made = match &node.op {
+                Op::Scatter(scatter) => maker.orderly(scatter, &node).unwrap_or_else(|why| {
+                    failed = Some(why);
+                    false
+                }),
+                _ => false,
+            };
+            if !is_made {
+                maker.nodes.push(node);
+            }
+        });
+        if let Some(why) = failed {
+            return Err(why);
+        }
+    }
     // What a sort compares by becomes a part of it, and so comes first.
     rewrite(program, &mut |maker, _, node| match node.op {
         Op::Order(op) => {

@@ -88,7 +88,8 @@ theorem specs_attention_causal_macs (p : NV.Core.Params) (a : NV.Bounds.Specs.At
 
 /-- The multiply-adds a forward issues: each of the `parts` parts of the value head (a CTA each) multiplies every one of
 its tiles' `bq × bkv` scores over `dcols` columns of the query and key heads, and `P · V` over the tile's keys padded
-to `pvk` and its part's `vpart` columns. -/
+to `pvk` and its part's `vpart` columns. A Hopper CTA that takes every part (`hopper_value_warpgroups`) scores each
+tile once, so that its multiply-adds are within these. -/
 def forwardMacs (heads sq skv bq bkv pvk dcols vpart parts : ℕ) : ℕ :=
   heads * (tiles sq bq * tiles skv bkv) * (parts * (bq * (bkv * dcols + pvk * vpart)))
 

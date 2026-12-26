@@ -31,6 +31,7 @@ pub(crate) fn fingerprint(program: &Program, options: &Options, target: &Target)
     out.write_u64(options.devices.len() as u64);
     options.devices.iter().for_each(|device| out.write_i64(*device));
     out.write_str(&format!("{:?} {:?}", options.inputs, options.outputs));
+    out.write_bool(options.deterministic);
     out.write_bool(target.device.is_some());
     if let Some(device) = &target.device {
         out.write_u16(device.sm_major);

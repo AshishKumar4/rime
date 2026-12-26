@@ -12,7 +12,7 @@ use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, BackwardMakes, GRADIENTS_MADE,
     AttentionScheduleKind, AttentionSurface, Bias, Carried, CodeKind, CodeScales, Codes, DecodeMergeSpec, Dropout, FlashDecodeSpec, KeyCache, KeySpans, Pages,
     Gate, GateAct, QsaAttentionSpec, QueryPrologue, Rope, RopePullback, Sinks,
-    Rounds, derive_attention_plan, emit_attention_ptx,
+    Rounds, derive_attention_plan, emit_attention_ptx, two_passes,
     emit_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
     emit_qsa_attention_fwd_ptx,
 };
@@ -1230,6 +1230,13 @@ ptxas: &Path, version: Version) -> Report {
             let spec = AttentionCodegenSpec { symbol: format!("rime_{label}"), value_dim: hd / 2, surface, ..spec.clone() };
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
             check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+            // A call of two passes' pass of the queries' gradient, which holds each tile of queries and walks the keys.
+            if two_passes(&spec.surface) {
+                let label = format!("{label}_queries");
+                let queries = AttentionCodegenSpec { symbol: format!("rime_{label}"), direction: AttentionDirection::BackwardDq, ..spec.clone() };
+                let generated = emit_attention_ptx(&queries).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+                check_clean_cubin(&label, &generated, sm, &queries.symbol, ptxas, &scratch, &mut report);
+            }
         }
     }
     // Tiles of 128 queries and 128 keys on Blackwell, whose maps of rows make no lane: the gradients of a key's own bias and
@@ -1271,6 +1278,11 @@ ptxas: &Path, version: Version) -> Report {
             };
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
             check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+            // Its pass of the queries' gradient, of the same tiles.
+            let label = format!("{label}_queries");
+            let queries = AttentionCodegenSpec { symbol: format!("rime_{label}"), direction: AttentionDirection::BackwardDq, ..spec };
+            let generated = emit_attention_ptx(&queries).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+            check_clean_cubin(&label, &generated, sm, &queries.symbol, ptxas, &scratch, &mut report);
         }
     }
     // Heads 256 wide over packed documents, as Qwen-class models train (16 query heads to 2 of keys): each tile of keys
@@ -1409,7 +1421,7 @@ ptxas: &Path, version: Version) -> Report {
             for &(suffix, split_grads, delta, delta_products) in deltas {
                 let label = format!("{label}_{suffix}");
                 let makes = if delta {
-                    BackwardMakes { key_grads: false, query_grads: false, delta_of_output: !delta_products }
+                    BackwardMakes { key_grads: false, query_grads: false, delta_of_output: !delta_products, adds_query_grads: false }
                 } else {
                     GRADIENTS_MADE
                 };
@@ -1439,6 +1451,38 @@ ptxas: &Path, version: Version) -> Report {
                 check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
             }
         }
+    }
+    // A pair of Blackwell CTAs over value heads whose halves no swizzle atom divides (72, 80 and 112 columns): each CTA's
+    // half of the values whole 32-byte atoms (`plan::pair_value_cols`).
+    for (sm, dv) in [(TargetSm::Sm100a, 72), (TargetSm::Sm100a, 80), (TargetSm::Sm103a, 112)] {
+        if !ptxas_supports_target(version, sm) {
+            continue;
+        }
+        let label = format!("attn_fwd_pair_dv{dv}_{}", sm.ptx_arch_name().unwrap_or("sm"));
+        let spec = AttentionCodegenSpec {
+            symbol: format!("rime_{label}"),
+            target_sm: sm,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16,
+            block_q: 256,
+            block_kv: 128,
+            head_dim: 64,
+            value_dim: dv,
+            stages: 2,
+            cluster_ctas: 2,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: true,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: SwizzleMode::B128,
+            surface: AttentionSurface::default(),
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+        check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
     }
     // Heads wider than 128 with `mma.sync` and on Hopper: column groups of warps (warpgroups) take each gradient's columns
     // in parts, four on `mma.sync`'s 32 rows, two on Hopper's 64, which walk the queries twice, `dV` and then `dK` with

@@ -219,6 +219,8 @@ pub enum ScratchFactor {
     CeilDivArgDim { arg: u8, dim: u8, div: u32 },
     RetDim { ret: u8, dim: u8 },
     GridDim(u8),
+    /// The product of `count` of an argument's dims from `first`: whole rows of it, each of its own.
+    ArgDims { arg: u8, first: u8, count: u8 },
 }
 
 /// Formal contract on one kernel-declared scratch buffer view (`FormalParamRole::Scratch(idx)`).
@@ -289,6 +291,16 @@ impl FormalScratchSpec {
                         ));
                     }
                     b.dims[usize::from(dim)]
+                }
+                ScratchFactor::ArgDims { arg, first, count } => {
+                    let b = args
+                        .get(usize::from(arg))
+                        .ok_or_else(|| format!("FormalScratchSpec ArgDims arg {arg} out of range ({})", args.len()))?;
+                    let dims = usize::from(first)..usize::from(first) + usize::from(count);
+                    if count == 0 || dims.end > usize::from(b.rank) {
+                        return Err(format!("FormalScratchSpec ArgDims {dims:?} past arg {arg} rank {}", b.rank));
+                    }
+                    b.dims[dims].iter().product()
                 }
                 ScratchFactor::CeilDivArgDim { arg, dim, div } => {
                     if div == 0 {
@@ -508,6 +520,13 @@ impl FormalKernelAbi {
                         if usize::from(arg) >= self.arg_specs.len() || dim >= 5 {
                             return Err(format!(
                                 "FormalKernelAbi scratch_specs[{i}] ArgDim({arg}, {dim}) out of range"
+                            ));
+                        }
+                    }
+                    ScratchFactor::ArgDims { arg, first, count } => {
+                        if usize::from(arg) >= self.arg_specs.len() || count == 0 || usize::from(first) + usize::from(count) > 5 {
+                            return Err(format!(
+                                "FormalKernelAbi scratch_specs[{i}] ArgDims({arg}, {first}, {count}) out of range"
                             ));
                         }
                     }
@@ -1093,6 +1112,9 @@ pub fn encode_formal_abi(abi: &FormalKernelAbi) -> Result<Vec<u8>, String> {
                         out.push(5);
                         out.push(axis);
                     }
+                    ScratchFactor::ArgDims { arg, first, count } => {
+                        out.extend([6, arg, first, count]);
+                    }
                 }
             }
         }
@@ -1166,6 +1188,11 @@ impl<'a> AbiCursor<'a> {
                 dim: self.read_u8()?,
             }),
             5 => Ok(ScratchFactor::GridDim(self.read_u8()?)),
+            6 => Ok(ScratchFactor::ArgDims {
+                arg: self.read_u8()?,
+                first: self.read_u8()?,
+                count: self.read_u8()?,
+            }),
             tag => Err(format!("unknown ScratchFactor tag {tag}")),
         }
     }

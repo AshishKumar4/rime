@@ -113,12 +113,12 @@ pub enum Constant {
     Device,
 }
 
-/// What one device does, or the definition of each operation where there is no `device`. `without` gets what no kernel
-/// could be found for, and why; `declined` the composites of Rime's own that no kernel takes, with their shapes and why;
+/// What one device does, or the definition of each operation where there is no `device`, its kernels each summing in one
+/// order where runs are to agree to the bit (`deterministic`). `without` gets what no kernel could be found for, and why; `declined` the composites of Rime's own that no kernel takes, with their shapes and why;
 /// and `refused` what cannot be done over several devices.
 pub(crate) fn frames(
     local: &mut Local,
-    target: &Target,
+    (target, deterministic): (&Target, bool),
     without: &mut BTreeSet<String>,
     declined: &mut BTreeSet<String>,
     refused: &mut BTreeSet<String>,
@@ -127,17 +127,76 @@ pub(crate) fn frames(
     let (main, fixed) = (program.main().body, constants(program));
     let refused = &mut *refused;
     let (device, kernels) = (target.device.as_ref(), &target.kernels);
-    let mut writer =
-        Writer { program: &mut *program, device, kernels, without, declined, refused, same: HashMap::new(), fixed, shared };
+    let mut writer = Writer {
+        program: &mut *program,
+        device,
+        kernels,
+        deterministic,
+        without,
+        declined,
+        refused,
+        same: HashMap::new(),
+        fixed,
+        shared,
+    };
     let frame = writer.frame(main)?;
     crate::alike::check(program, &frame, inputs, refused);
     Ok(frame)
+}
+
+/// The operations of `program` that nothing here computes and that a run of `frame` does: its own, those of the bodies
+/// they go into, and those of the composites among them that are written out; not those of a composite a kernel takes,
+/// whose definition never runs.
+pub(crate) fn unknown(program: &Program, frame: &Frame) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    unknown_in_frame(program, frame, &mut found);
+    found
+}
+
+fn unknown_in_frame(program: &Program, frame: &Frame, found: &mut BTreeSet<String>) {
+    for work in &frame.work {
+        match &work.doing {
+            Doing::Node(node) => unknown_in_node(program, node, found),
+            Doing::Loop { turns, body } => {
+                if let Turns::While(condition) = turns {
+                    unknown_in_frame(program, condition, found);
+                }
+                unknown_in_frame(program, body, found);
+            }
+            Doing::Choose { frames, .. } => frames.iter().for_each(|frame| unknown_in_frame(program, frame, found)),
+            Doing::Kernel(_)
+            | Doing::Loops(_)
+            | Doing::Phases(_)
+            | Doing::Sort(_)
+            | Doing::Exchange(_)
+            | Doing::Agreed { .. }
+            | Doing::Transfer { .. }
+            | Doing::Token => {}
+        }
+    }
+}
+
+fn unknown_in_node(program: &Program, node: &Node, found: &mut BTreeSet<String>) {
+    if let Op::Unknown(name) = &node.op {
+        found.insert(name.clone());
+    }
+    let function = match &node.op {
+        Op::Composite(Composite { function, .. }) => Some(program.functions[*function].body),
+        _ => None,
+    };
+    for body in node.op.bodies().into_iter().chain(function) {
+        for inner in &program.bodies[body].nodes {
+            unknown_in_node(program, inner, found);
+        }
+    }
 }
 
 struct Writer<'p> {
     program: &'p mut Program,
     device: Option<&'p rime_xla::wire::DeviceTarget>,
     kernels: &'p Kernels,
+    /// Whether runs are to agree to the bit: each kernel sums in one order.
+    deterministic: bool,
     without: &'p mut BTreeSet<String>,
     declined: &'p mut BTreeSet<String>,
     refused: &'p mut BTreeSet<String>,
@@ -180,7 +239,7 @@ impl Writer<'_> {
             let captured = self.named(&node.captures);
             node.operands = self.named(&node.operands);
             if let Some(device) = self.device {
-                match Kernel::for_node(self.program, &node, device, self.kernels)? {
+                match Kernel::for_node(self.program, &node, (device, self.deterministic), self.kernels)? {
                     Found::Kernel(kernel) => {
                         let Node { operands: reads, results: writes, .. } = node;
                         work.push(Work { reads, writes, doing: Doing::Kernel(kernel) });

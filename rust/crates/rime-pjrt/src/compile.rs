@@ -29,7 +29,7 @@ use crate::kernel::{Kernel, Kernels, Plain};
 use crate::number::Element;
 use crate::options::Options;
 use crate::partition::{Local, Speeds, partition};
-use crate::program::{Node, Op, Origin, Program, Shape, Space, Value};
+use crate::program::{Node, Op, Origin, Param, Program, Shape, Space, Value};
 use crate::sharding::Split;
 
 /// What programs are compiled for.
@@ -83,6 +83,9 @@ pub struct Tensor {
     pub space: Space,
     /// Where what it holds was made, where the program says.
     pub origin: Option<Origin>,
+    /// Where it is bytes of another, which it is read in: that tensor, which is no such view, and the byte of it that
+    /// it starts at. Nothing writes either while the program runs.
+    pub within: Option<(usize, u64)>,
 }
 
 impl Tensor {
@@ -140,10 +143,6 @@ pub enum Until {
 /// Compiles `program` for `target`.
 pub fn compile(program: Program, options: &Options, target: &Target) -> Result<Compiled, Error> {
     fit(&program, options)?;
-    let unknown = program.unknown();
-    if !unknown.is_empty() {
-        return Err(Error::unimplemented(format!("these operations: {}", unknown.join(", "))));
-    }
     let fits = |compiled: &Compiled| target.memory.is_none_or(|most| compiled.bytes() <= most);
     let mut least: Option<u64> = None;
     let found = each_way(&program, options, target, &mut |compiled| {
@@ -207,7 +206,7 @@ fn each_way(
         }
         tries.push(local);
         for local in tries {
-            if let Some(taken) = take(finish(local, target, fingerprint.clone())?) {
+            if let Some(taken) = take(finish(local, (target, options.deterministic), fingerprint.clone())?) {
                 return Ok(Some(taken));
             }
         }
@@ -219,18 +218,40 @@ fn each_way(
     Ok(None)
 }
 
-/// [`compile`] once the program is what each device does.
-pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> Result<Compiled, Error> {
-    // What Rime's recognition finds of its kernels becomes their composites, before products are put in their order.
+/// The arguments of `program` in the device's memory: what is side by side in one, or in a version of it that a run
+/// makes in place, may be read where it is, a view of it (`Fuser::may_view`).
+fn viewable(program: &Program) -> HashSet<Value> {
+    let args = program.bodies[program.main().body].args.iter();
+    let on_device = |(_, param): &(&Value, &Param)| param.space == Space::Device;
+    args.zip(&program.main().params).filter(on_device).map(|(arg, _)| *arg).collect()
+}
+
+/// [`compile`] once the program is what each device does, its kernels each summing in one order where runs are to agree
+/// to the bit (`deterministic`).
+pub(crate) fn finish(
+    mut local: Local,
+    (target, deterministic): (&Target, bool),
+    fingerprint: String,
+) -> Result<Compiled, Error> {
+    // What Rime's recognition finds of its kernels becomes their composites, before products are put in their order:
+    // of each layer of a scan, written out turn by turn, as of a program that has its layers apart.
+    let viewable = viewable(&local.program);
     if let Some(device) = &target.device {
-        crate::fusion::recognize(&mut local.program, device)?;
-        for_kernels(&mut local.program, device)?;
+        crate::apart::write_out(&mut local, &viewable)?;
+        crate::fusion::recognize(&mut local.program, device, deterministic)?;
+        for_kernels(&mut local.program, device, deterministic)?;
         crate::simplify::simplify(&mut local.program)?;
     }
     let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let hosted = crate::spaces::hosted(&local.program)?;
     let stacked = stacked(&local.program);
-    let mut main = frames(&mut local, target, &mut without, &mut declined, &mut refused)?;
+    let mut main = frames(&mut local, (target, deterministic), &mut without, &mut declined, &mut refused)?;
+    // Of what nothing here computes, only what runs is refused: a composite a kernel takes never runs its definition.
+    let unknown = crate::frames::unknown(&local.program, &main);
+    if !unknown.is_empty() {
+        let unknown: Vec<String> = unknown.into_iter().collect();
+        return Err(Error::unimplemented(format!("these operations: {}", unknown.join(", "))));
+    }
     if !declined.is_empty() {
         let declined: Vec<String> = declined.into_iter().collect();
         return Err(Error::unimplemented(format!("these composites, which no kernel takes: {}", declined.join("; "))));
@@ -239,20 +260,23 @@ pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> 
         let refused: Vec<String> = refused.into_iter().collect();
         return Err(Error::unimplemented(format!("over several devices: {}", refused.join("; "))));
     }
-    let mut same = HashMap::new();
+    let (mut same, mut within) = (HashMap::new(), HashMap::new());
     if let Some(device) = &target.device {
         let refused = BTreeSet::new();
         let hosted = &hosted;
         let threads = resident_threads(device)?;
-        let mut fuser = Fuser { program: &mut local.program, threads, same, refused, hosted };
+        let viewable = &viewable;
+        let updated = HashMap::new();
+        let program = &mut local.program;
+        let mut fuser = Fuser { program, threads, same, within, viewable, updated, refused, hosted };
         main = fuser.frame(main);
         if !fuser.refused.is_empty() {
             let refused: Vec<String> = without.into_iter().chain(fuser.refused).collect();
             return Err(Error::unimplemented(format!("these operations on this device: {}", refused.join(", "))));
         }
-        same = fuser.same;
+        (same, within) = (fuser.same, fuser.within);
     }
-    let compiled = place(local, main, (same, hosted, stacked), target, fingerprint)?;
+    let compiled = place(local, main, (same, within), (hosted, stacked), target, fingerprint)?;
     rime_graph::check(&compiled.graph, &compiled.plan)
         .map_err(|why| Error::internal(format!("the plan of the program is wrong: {why}")))?;
     Ok(compiled)
@@ -272,6 +296,8 @@ struct Placer<'p> {
     device: Option<&'p DeviceTarget>,
     /// Values that have the bytes of others.
     same: HashMap<Value, Value>,
+    /// Values that are bytes of others from a byte of those, which nothing writes.
+    within: HashMap<Value, (Value, u64)>,
     tensors: Vec<Tensor>,
     memory: Vec<Memory>,
     of: HashMap<Value, usize>,
@@ -294,7 +320,7 @@ struct Goal {
 
 impl Placer<'_> {
     fn add(&mut self, shape: &Shape, constant: Option<Constant>, memory: Memory, space: Space) -> usize {
-        self.tensors.push(Tensor { shape: shape.clone(), constant, space, origin: None });
+        self.tensors.push(Tensor { shape: shape.clone(), constant, space, origin: None, within: None });
         self.memory.push(memory);
         self.tensors.len() - 1
     }
@@ -332,11 +358,29 @@ impl Placer<'_> {
     /// The tensor that `value` is in. One of no bytes is computed by nothing.
     fn tensor(&mut self, value: Value) -> usize {
         let value = self.is(value);
-        self.of.get(&value).copied().unwrap_or_else(|| {
-            let tensor = self.fresh(value);
-            self.of.insert(value, tensor);
-            tensor
-        })
+        if let Some(tensor) = self.of.get(&value) {
+            return *tensor;
+        }
+        let tensor = match self.within.get(&value).copied() {
+            Some((of, from)) => self.view(value, of, from),
+            None => self.fresh(value),
+        };
+        self.of.insert(value, tensor);
+        tensor
+    }
+
+    /// A tensor for `value`, which is the bytes of `of` from byte `from`: of those of the tensor whose bytes they are,
+    /// which the caller gives where it gives that one.
+    fn view(&mut self, value: Value, of: Value, from: u64) -> usize {
+        let of = self.tensor(of);
+        let (of, from) = self.tensors[of].within.map_or((of, from), |(within, at)| (within, at + from));
+        let shape = self.program.values[value].clone();
+        let tensor = self.add(&shape, None, Memory::Elsewhere, self.tensors[of].space);
+        self.tensors[tensor].within = Some((of, from));
+        if self.is_given(of) {
+            self.given.insert(tensor);
+        }
+        tensor
     }
 
     fn all(&mut self, values: &[Value]) -> Vec<usize> {
@@ -377,15 +421,20 @@ impl Placer<'_> {
         self.of.get(&value) == Some(&tensor)
     }
 
-    /// Whether nothing in `frame` needs `value` after its work number `nth`.
+    /// Whether nothing in `frame` needs `value` after its work number `nth`, itself or a view of it.
     fn is_over(&self, frame: &Frame, value: Value, nth: usize) -> bool {
-        let kept = frame.results.iter().any(|result| self.is(*result) == value);
+        let kept = frame.results.iter().any(|result| self.bytes_of(*result) == value);
         !kept && frame.work[nth + 1..].iter().all(|work| self.reads(work, value).is_empty())
     }
 
-    /// The places at which `work` reads `value`.
+    /// The value whose bytes `value` has: what it is a view of, or what it is by another name.
+    fn bytes_of(&self, value: Value) -> Value {
+        self.within.get(&self.is(value)).map_or(self.is(value), |(of, _)| self.is(*of))
+    }
+
+    /// The places at which `work` reads `value`, itself or a view of it.
     fn reads(&self, work: &Work, value: Value) -> Vec<usize> {
-        (0..work.reads.len()).filter(|nth| self.is(work.reads[*nth]) == value).collect()
+        (0..work.reads.len()).filter(|nth| self.bytes_of(work.reads[*nth]) == value).collect()
     }
 
     /// Whether `work` can compute `value` where `old` is: it does not read that, or only what it is about to replace.
@@ -463,7 +512,7 @@ impl Placer<'_> {
             if from == goal.tensor || goal.old == Some(*value) {
                 continue;
             }
-            if goals.iter().any(|other| other.old == Some(*value)) {
+            if goals.iter().any(|other| other.old == Some(self.bytes_of(*value))) {
                 let between = self.fresh(*value);
                 steps.push(Step { action: Action::Copy, reads: vec![from], writes: vec![between] });
                 late.push(Step { action: Action::Copy, reads: vec![between], writes: vec![goal.tensor] });
@@ -603,16 +652,18 @@ impl Placer<'_> {
             Action::Loop { own, .. } => (&own[..], false),
             _ => (&[][..], true),
         };
-        let only_read = step.reads.iter().filter(|tensor| !step.writes.contains(tensor));
+        // A view's bytes are those of the tensor it is of: what reads it reads that.
+        let of = |tensor: &usize| self.tensors[*tensor].within.map_or(*tensor, |(of, _)| of);
+        let reads: Vec<usize> = step.reads.iter().map(of).collect();
         let mut found: Vec<Access> = Vec::new();
-        for tensor in only_read {
+        for tensor in reads.iter().filter(|tensor| !step.writes.contains(tensor)) {
             if !found.iter().any(|access| access.tensor == *tensor) {
                 found.push(Access { tensor: *tensor, kind: AccessKind::Read });
             }
         }
         found.extend(step.writes.iter().map(|tensor| Access {
             tensor: *tensor,
-            kind: AccessKind::Write { reads: !whole || step.reads.contains(tensor), all: whole },
+            kind: AccessKind::Write { reads: !whole || reads.contains(tensor), all: whole },
         }));
         found.extend(own.iter().map(|tensor| Access {
             tensor: *tensor,
@@ -634,7 +685,8 @@ impl Placer<'_> {
     }
 
     /// `steps` with what they make long before it is needed held no longer than it takes, and made again for later uses where
-    /// the program has more than `most` bytes on the device otherwise; and their plan.
+    /// the program has more than `most` bytes on the device otherwise, no more of it than keeps it to `most`, or all of it
+    /// that takes less memory where nothing does; and their plan.
     fn held(
         &mut self,
         mut steps: Vec<Step>,
@@ -644,28 +696,69 @@ impl Placer<'_> {
         let first = steps.clone();
         ahead::share(&mut steps, None, &self.tensors, &self.memory, &speeds);
         let (graph, plan) = self.plan(&steps)?;
-        if most.is_none_or(|most| footprint(&self.tensors, &self.memory, &plan) <= most) {
+        let Some(most) = most.filter(|most| footprint(&self.tensors, &self.memory, &plan) > *most) else {
             return Ok((steps, graph, plan));
-        }
-        let mut again = first;
-        if ahead::remake(&mut again, &mut self.tensors, &mut self.memory, &speeds) {
-            ahead::share(&mut again, None, &self.tensors, &self.memory, &speeds);
-            let (own, less) = self.plan(&again)?;
-            if less.bytes < plan.bytes {
-                return Ok((again, own, less));
+        };
+        // Made again, what would be held the longest first, as little as fits: the least that does is the most of `cuts`
+        // whose plan fits, where it takes the more memory the less is made again.
+        let made = ahead::made(&first, &self.tensors, &self.memory, &speeds);
+        let cuts = ahead::cuts(&made);
+        let known = self.tensors.len();
+        let remade = |placer: &mut Self, least: f64| -> Result<Option<Remade>, Error> {
+            placer.tensors.truncate(known);
+            placer.memory.truncate(known);
+            let mut again = first.clone();
+            if !ahead::remake(&mut again, &mut placer.tensors, &mut placer.memory, &made, least) {
+                return Ok(None);
             }
-            self.tensors.truncate(graph.tensors.len());
-            self.memory.truncate(graph.tensors.len());
+            ahead::share(&mut again, None, &placer.tensors, &placer.memory, &speeds);
+            let (graph, plan) = placer.plan(&again)?;
+            let bytes = footprint(&placer.tensors, &placer.memory, &plan);
+            let tensors = (placer.tensors[known..].to_vec(), placer.memory[known..].to_vec());
+            Ok(Some(Remade { steps: again, graph, plan, bytes, tensors }))
+        };
+        let mut found = remade(self, cuts[0])?;
+        // Where all that can be made again does not fit, the program takes the least memory so, if less.
+        if found.as_ref().is_some_and(|all| all.bytes <= most) {
+            // The plan at `cuts[low]` fits, and at `cuts[high]`, where nothing is made again, it does not.
+            let (mut low, mut high) = (0, cuts.len() - 1);
+            while high - low > 1 {
+                let middle = (low + high) / 2;
+                match remade(self, cuts[middle])? {
+                    Some(fits) if fits.bytes <= most => (low, found) = (middle, Some(fits)),
+                    _ => high = middle,
+                }
+            }
         }
-        Ok((steps, graph, plan))
+        self.tensors.truncate(known);
+        self.memory.truncate(known);
+        match found.filter(|remade| remade.bytes < footprint(&self.tensors, &self.memory, &plan)) {
+            Some(Remade { steps, graph, plan, tensors: (tensors, memory), .. }) => {
+                self.tensors.extend(tensors);
+                self.memory.extend(memory);
+                Ok((steps, graph, plan))
+            }
+            None => Ok((steps, graph, plan)),
+        }
     }
+}
+
+/// Steps that make again some of what they make ahead, with their plan, the bytes of the device's memory they have so, and
+/// the tensors and their memory that making again adds.
+struct Remade {
+    steps: Vec<Step>,
+    graph: rime_graph::Program,
+    plan: Plan,
+    bytes: u64,
+    tensors: (Vec<Tensor>, Vec<Memory>),
 }
 
 /// The bytes that a program of `tensors` in `memory` has of a device's memory by `plan`: those of its tensors apart from
 /// the plan that are in the device's memory, and the plan's.
 fn footprint(tensors: &[Tensor], memory: &[Memory], plan: &Plan) -> u64 {
+    // A view of another has no bytes of its own.
     let outside = tensors.iter().zip(memory).filter(|(tensor, memory)| {
-        matches!(memory, Memory::Elsewhere) && tensor.space == Space::Device
+        matches!(memory, Memory::Elsewhere) && tensor.space == Space::Device && tensor.within.is_none()
     });
     outside.map(|(tensor, _)| tensor.shape.bytes() as u64).sum::<u64>().saturating_add(plan.bytes)
 }
@@ -703,7 +796,8 @@ fn stacked(program: &Program) -> HashSet<Value> {
 fn place(
     local: Local,
     mut main: Frame,
-    (same, hosted, stacked): (HashMap<Value, Value>, HashSet<Value>, HashSet<Value>),
+    (same, within): (HashMap<Value, Value>, HashMap<Value, (Value, u64)>),
+    (hosted, stacked): (HashSet<Value>, HashSet<Value>),
     target: &Target,
     fingerprint: String,
 ) -> Result<Compiled, Error> {
@@ -712,6 +806,7 @@ fn place(
         program: &program,
         device: target.device.as_ref(),
         same,
+        within,
         tensors: Vec::new(),
         memory: Vec::new(),
         of: HashMap::new(),

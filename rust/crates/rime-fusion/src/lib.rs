@@ -58,6 +58,16 @@ pub struct RewriteOptions {
     pub recognize_patterns: bool,
     /// Require CM02 cost model non-regression before admitting a fused replacement.
     pub use_cost_gate: bool,
+    /// Whether runs are to agree to the bit (XLA's `xla_gpu_deterministic_ops`): each `rime.gemm` sums its depth in one
+    /// part ([`deterministic_splits`]).
+    pub deterministic: bool,
+}
+
+/// The parts that a product whose kernel may sum its depth in parts, each adding its own into the output as it ends in
+/// whatever order they end, and which `asked` for that many (0 where the planner chooses), sums its depth in where runs
+/// are to agree to the bit: one. None where it asked for more, which cannot agree from run to run.
+pub const fn deterministic_splits(asked: u32) -> Option<u32> {
+    if asked <= 1 { Some(1) } else { None }
 }
 
 impl Default for RewriteOptions {
@@ -68,6 +78,7 @@ impl Default for RewriteOptions {
             fuse_row_hooks: true,
             recognize_patterns: true,
             use_cost_gate: true,
+            deterministic: false,
         }
     }
 }
@@ -566,6 +577,14 @@ mod tests {
         assert_eq!(rep.operands[4].value, Some(w_norm));
         assert_eq!(rep.results.len(), 1);
         assert_eq!(rep.results[0].value, Some(out[0]));
+
+        // Where runs are to agree to the bit, the product sums its depth in one part; else as its planner chooses.
+        let splits = |options: &RewriteOptions| {
+            let plan = rewrite_graph(&g, sm103_facts(), options);
+            plan.replacements[0].attrs.iter().find(|(k, _)| k == "requested_splits").map(|(_, v)| v.clone())
+        };
+        assert_eq!(splits(&RewriteOptions::default()), None);
+        assert_eq!(splits(&RewriteOptions { deterministic: true, ..RewriteOptions::default() }), Some(AttrVal::I64(1)));
     }
 
     #[test]
@@ -1200,7 +1219,9 @@ mod tests {
         // 11. CM02 launch/materialization accounting:
         //     - Shared prologue `h = silu(x); h @ h.T` (NK) removes ONE materialized prologue
         //       region, so its `estimated_saved_seconds` MUST NOT double-count a second launch
-        //       relative to single-prologue `h = silu(x); h @ W.T`.
+        //       relative to single-prologue `h = silu(x); h @ W.T`. Their fused products differ
+        //       (`h @ W.T` loads W by TMA beside A's program, `h @ h.T` stages both), so the two
+        //       savings stay within half a launch of each other, never a launch apart.
         //     - Pure-view (`Reshape`-only) epilogue or prologue MUST NOT receive fake launch or
         //       materialization credit to beat bare GEMM.
         {
@@ -1229,9 +1250,10 @@ mod tests {
             let plan_single = rewrite_graph(&g_single, sm103_facts(), &RewriteOptions::default());
             assert_eq!(plan_shared.replacements.len(), 1);
             assert_eq!(plan_single.replacements.len(), 1);
+            let launch = kernel_launch_seconds(sm103_facts());
             assert!(
                 plan_shared.replacements[0].estimated_saved_seconds
-                    <= plan_single.replacements[0].estimated_saved_seconds + 1e-12,
+                    <= plan_single.replacements[0].estimated_saved_seconds + launch / 2.0,
                 "shared prologue `h @ h.T` ({:.3e}s) must not credit a second launch over single-prologue `h @ W.T` ({:.3e}s)",
                 plan_shared.replacements[0].estimated_saved_seconds,
                 plan_single.replacements[0].estimated_saved_seconds,
