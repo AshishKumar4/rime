@@ -2589,9 +2589,10 @@ mod tests {
                 sc_v[r1] = 999.0;
             } else if c < 9 {
                 sc_v[r1] = 8.0 + (c as f32);
-            } else if c >= 1024 && (c - 1024) % 23 == 0 && (c - 1024) / 23 < 19 {
-                sc_v[r1] = 3.25;
-            } else if c == 200 || c == 600 {
+            } else if (c >= 1024 && (c - 1024) % 23 == 0 && (c - 1024) / 23 < 19)
+                || c == 200
+                || c == 600
+            {
                 sc_v[r1] = 3.25;
             } else {
                 sc_v[r1] = ((c * 17) % 19) as f32 * 0.125 - 1.0;
@@ -2601,35 +2602,6 @@ mod tests {
             keep_v[r2] = u8::from(matches!(c, 1 | 5 | 513 | 1025 | 1030 | 1200 | 1539));
             sc_v[r2] = (c as f32) * 0.25;
         }
-        let rv_res = run_ptx_grid(
-            &radix_u8.ptx_text,
-            [rows_v as u32, 1],
-            radix_u8.threads_per_block,
-            radix_u8.smem_bytes,
-            &[
-                ("p_logits", ParamVal::Buf(0)),
-                ("p_keep", ParamVal::Buf(1)),
-                ("p_masked", ParamVal::Buf(2)),
-                ("p_rows", ParamVal::U32(rows_v as u32)),
-                ("p_cols", ParamVal::U32(cols_v as u32)),
-            ],
-            vec![f32_bytes(&sc_v), keep_v.clone(), vec![0xffu8; rows_v * cols_v]],
-        );
-        for ri in 0..rows_v {
-            let mut pairs: Vec<(u32, usize)> = (0..cols_v)
-                .filter(|&c| keep_v[ri * cols_v + c] != 0)
-                .map(|c| (order_key(sc_v[ri * cols_v + c]), c))
-                .collect();
-            pairs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            let mut expected = vec![0u8; cols_v];
-            for &(_, c) in pairs.iter().take(k_val) {
-                expected[c] = 1;
-            }
-            let got = &rv_res.buffers[2][ri * cols_v..(ri + 1) * cols_v];
-            assert_eq!(got, expected.as_slice(), "vectorized f32 radix u8 top_k_mask mismatch on row {ri}");
-        }
-
-        // Narrow BF16 multi-chunk (`V = 1540`) witness with 0xff-seeded output and 3rd-chunk ties.
         let radix_bf16 = emit_top_k_mask_ptx(TopKMaskSpec {
             target_sm: TargetSm::Sm103a,
             io_dtype: ReductionIoDType::Bf16,
@@ -2643,32 +2615,37 @@ mod tests {
         })
         .unwrap();
         let sc_v_bf16: Vec<f32> = sc_v.iter().map(|&v| bf16_to_f32(f32_to_bf16(v))).collect();
-        let rv_bf16_res = run_ptx_grid(
-            &radix_bf16.ptx_text,
-            [rows_v as u32, 1],
-            radix_bf16.threads_per_block,
-            radix_bf16.smem_bytes,
-            &[
-                ("p_logits", ParamVal::Buf(0)),
-                ("p_keep", ParamVal::Buf(1)),
-                ("p_masked", ParamVal::Buf(2)),
-                ("p_rows", ParamVal::U32(rows_v as u32)),
-                ("p_cols", ParamVal::U32(cols_v as u32)),
-            ],
-            vec![bf16_bytes(&sc_v), keep_v.clone(), vec![0xffu8; rows_v * cols_v]],
-        );
-        for ri in 0..rows_v {
-            let mut pairs: Vec<(u32, usize)> = (0..cols_v)
-                .filter(|&c| keep_v[ri * cols_v + c] != 0)
-                .map(|c| (order_key(sc_v_bf16[ri * cols_v + c]), c))
-                .collect();
-            pairs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            let mut expected = vec![0u8; cols_v];
-            for &(_, c) in pairs.iter().take(k_val) {
-                expected[c] = 1;
+        for (label, kernel, vals, input_bytes) in [
+            ("f32", &radix_u8, sc_v.as_slice(), f32_bytes(&sc_v)),
+            ("bf16", &radix_bf16, sc_v_bf16.as_slice(), bf16_bytes(&sc_v)),
+        ] {
+            let rv_res = run_ptx_grid(
+                &kernel.ptx_text,
+                [rows_v as u32, 1],
+                kernel.threads_per_block,
+                kernel.smem_bytes,
+                &[
+                    ("p_logits", ParamVal::Buf(0)),
+                    ("p_keep", ParamVal::Buf(1)),
+                    ("p_masked", ParamVal::Buf(2)),
+                    ("p_rows", ParamVal::U32(rows_v as u32)),
+                    ("p_cols", ParamVal::U32(cols_v as u32)),
+                ],
+                vec![input_bytes, keep_v.clone(), vec![0xffu8; rows_v * cols_v]],
+            );
+            for ri in 0..rows_v {
+                let mut pairs: Vec<(u32, usize)> = (0..cols_v)
+                    .filter(|&c| keep_v[ri * cols_v + c] != 0)
+                    .map(|c| (order_key(vals[ri * cols_v + c]), c))
+                    .collect();
+                pairs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let mut expected = vec![0u8; cols_v];
+                for &(_, c) in pairs.iter().take(k_val) {
+                    expected[c] = 1;
+                }
+                let got = &rv_res.buffers[2][ri * cols_v..(ri + 1) * cols_v];
+                assert_eq!(got, expected.as_slice(), "vectorized {label} radix u8 top_k_mask mismatch on row {ri}");
             }
-            let got = &rv_bf16_res.buffers[2][ri * cols_v..(ri + 1) * cols_v];
-            assert_eq!(got, expected.as_slice(), "vectorized bf16 radix u8 top_k_mask mismatch on row {ri}");
         }
 
         // Also test radix logit-mask mode (`mask_output=false, has_keep=false`) on row 0.
