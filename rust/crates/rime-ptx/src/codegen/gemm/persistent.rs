@@ -397,7 +397,7 @@ fn build_stage4_gemm_abi_and_params(
     let k_dim_rule = match (hooks.packed_depth(req), req.scale_mode) {
         (Some(planned), _) => planned,
         (None, GemmScaleMode::None) => {
-            if plan.uses_tma {
+            if plan.loads_k_rows_by_tma(spec.b_kn) {
                 DimConstraint::LogicalMultipleOf(tma_k_align)
             } else if req.dtype.is_block_scaled_fp4() {
                 DimConstraint::LogicalMultipleOf(2)

@@ -5628,11 +5628,12 @@ private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
     (hnot_gemv : req.kind ≠ .SplitKGemv ∧ req.kind ≠ .SplitKGemvMerge) (hnot_merge : req.kind ≠ .LinearCeMerge)
     (hnot_wo : ¬ WeightOnly req.scale_mode)
     (hminor : ¬ TensorCores facts.family → rows.b_n_minor = false)
-    (hboth : rows.b_n_minor = false → (¬ MnTgmm req ∨ ¬ TensorCores facts.family) → rows.b_tma = rows.a_tma) :
+    (hboth : rows.b_n_minor = false → ¬ TensorCores facts.family → rows.b_tma = rows.a_tma) :
     codegen.gemm.plan.plan_gemm_rows req facts rows ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok p => GemmPlanOk p req facts ∧ (rows.b_n_minor = false → ¬ MnTgmm req → p.b_uses_tma = p.uses_tma) ⦄ := by
+      | .Ok p => GemmPlanOk p req facts ∧
+          (rows.b_n_minor = false → rows.b_tma = rows.a_tma → p.b_uses_tma = p.uses_tma) ⦄ := by
   unfold codegen.gemm.plan.plan_gemm_rows
   step as ⟨is_ce, hce⟩
   apply WP.spec_bind (Pₘ := fun (p : Bool) => (req.kind = .GroupedGmm ∨ req.kind = .GroupedTgmm) → p = true)
@@ -5735,7 +5736,7 @@ private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
     fun h => hcl_one (Or.inl (by rw [hcores (Or.inl h)]; exact h)),
     fun hl h hmn => hlegal hl (by rw [hcores h]; exact h) hmn, hasked,
     (fun h => by rcases h with h | h; exacts [absurd h hnot_gemv.1, absurd h hnot_gemv.2]), hnumbered⟩,
-    fun h hmn => (hkminor h (hboth h (Or.inl hmn))).1⟩
+    fun h hb => (hkminor h hb).1⟩
   · rintro (h | h | h)
     · exact absurd h hnot_gemv.1
     · exact absurd h hnot_gemv.2
@@ -5747,7 +5748,7 @@ private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
   · exact hsw_mn
   · intro h hl
     refine hsw ?_ (Or.inl (hsync h))
-    rw [← (hkminor (hminor h) (hboth (hminor h) (Or.inr h))).2 (hsync h)]
+    rw [← (hkminor (hminor h) (hboth (hminor h) h)).2 (hsync h)]
     exact hl
 
 /-- A weight-only MXFP8 gmm's tile: 16 rows, 32 or 64 columns and 32 or 64 steps, or refused. -/
@@ -5971,38 +5972,47 @@ private theorem gemm_a_rows_tma_aligned_spec (req : codegen.gemm.plan.GemmPlanRe
 
 set_option maxHeartbeats 800000 in
 /-- `read_rows` never panics, and stages an operand read through a program (`GemmReads`) exactly as `GemmRows` says: B
-lies as it did; an operand read through a program lies as it asks and TMA does not load it, nor, where B lies K-minor,
-the other operand; with no operand read so, the rows are as they were; an operand TMA did not load stays unloaded,
-and where B lies K-minor TMA still loads both operands or neither. -/
+lies as it did; an operand read through a program lies as it asks and TMA does not load it, nor, where B lies K-minor
+and the kernel does not stage its operands apart (`apart`), the other operand; with no operand read so, the rows are as
+they were; an operand TMA did not load stays unloaded; where B lies K-minor and the operands are not staged apart, TMA
+still loads both operands or neither; and where they are, an operand no program reads loads as it did. -/
 @[step]
-private theorem read_rows_spec (rows : codegen.gemm.plan.GemmRows) (reads : codegen.gemm.plan.GemmReads) :
-    codegen.gemm.plan.read_rows rows reads ⦃ r =>
+private theorem read_rows_spec (rows : codegen.gemm.plan.GemmRows) (reads : codegen.gemm.plan.GemmReads)
+    (apart : Bool) :
+    codegen.gemm.plan.read_rows rows reads apart ⦃ r =>
       r.b_n_minor = rows.b_n_minor ∧
         (∀ x, reads.a = some x → r.a_raw = x ∧ r.a_tma = false) ∧
         (∀ x, reads.b = some x → r.b_raw = x ∧ r.b_tma = false) ∧
         (reads.a = none → r.a_raw = rows.a_raw) ∧
         (reads.b = none → r.b_raw = rows.b_raw) ∧
-        (rows.b_n_minor = false → (reads.a ≠ none ∨ reads.b ≠ none) → r.a_tma = false ∧ r.b_tma = false) ∧
+        (apart = false → rows.b_n_minor = false → (reads.a ≠ none ∨ reads.b ≠ none) →
+          r.a_tma = false ∧ r.b_tma = false) ∧
         (reads.a = none → reads.b = none → r.a_tma = rows.a_tma ∧ r.b_tma = rows.b_tma) ∧
         (rows.a_tma = false → r.a_tma = false) ∧
         (rows.b_tma = false → r.b_tma = false) ∧
-        ((rows.b_n_minor = false → rows.b_tma = rows.a_tma) → r.b_n_minor = false → r.b_tma = r.a_tma) ⦄ := by
+        (apart = false → (rows.b_n_minor = false → rows.b_tma = rows.a_tma) → r.b_n_minor = false →
+          r.b_tma = r.a_tma) ∧
+        (apart = true → reads.a = none → r.a_tma = rows.a_tma) ∧
+        (apart = true → reads.b = none → r.b_tma = rows.b_tma) ⦄ := by
   unfold codegen.gemm.plan.read_rows
   cases ha : reads.a <;> cases hb : reads.b <;> cases hn : rows.b_n_minor <;> cases hat : rows.a_tma <;>
-    cases hbt : rows.b_tma <;>
+    cases hbt : rows.b_tma <;> cases apart <;>
     simp_all [core.option.Option.is_some, core.option.Option.unwrap_or, lift, bind_ok, WP.spec_ok]
 
 /-- `derive_gemm_plan_for_b` never panics, and what it accepts is as `GemmPlanOk` says: every tile, stage, thread, split
 and TMEM column within what the device has, descriptors that are legal, and tensor cores that multiply every tile on
 Hopper and Blackwell, whether or not TMA can load its rows, and whatever operands it reads through programs
-(`reads`). If B lies K-minor, TMA loads both operands or neither. -/
+(`reads`). If B lies K-minor, TMA loads both operands or neither, where no program reads an operand or the kernel does
+not stage its operands apart (`stages_rows`: Hopper's and Blackwell's tensor cores, but a kernel gradient). -/
 theorem derive_gemm_plan_for_b_sound (req : codegen.gemm.plan.GemmPlanRequest)
     (facts : codegen.legalize.NvidiaTargetFacts) (b_n_minor : Bool) (reads : codegen.gemm.plan.GemmReads) :
     codegen.gemm.plan.derive_gemm_plan_for_b req facts b_n_minor reads ⦃ r =>
       match r with
       | .Err _ => True
       | .Ok p => GemmPlanOk p req facts ∧
-          (b_n_minor = false → MultipliesTiles req → ¬ MnTgmm req → p.b_uses_tma = p.uses_tma) ⦄ := by
+          (b_n_minor = false → MultipliesTiles req → ¬ MnTgmm req →
+            ((reads.a = none ∧ reads.b = none) ∨ ¬ TensorCores facts.family ∨ req.kind = .GroupedTgmm) →
+            p.b_uses_tma = p.uses_tma) ⦄ := by
   unfold codegen.gemm.plan.derive_gemm_plan_for_b
   step as ⟨rv, hrv⟩
   cases rv with
@@ -6015,11 +6025,13 @@ theorem derive_gemm_plan_for_b_sound (req : codegen.gemm.plan.GemmPlanRequest)
       (match r with
         | .Err _ => True
         | .Ok p => GemmPlanOk p req facts ∧
-            (b_n_minor = false → MultipliesTiles req → ¬ MnTgmm req → p.b_uses_tma = p.uses_tma)) := by
+            (b_n_minor = false → MultipliesTiles req → ¬ MnTgmm req →
+              ((reads.a = none ∧ reads.b = none) ∨ ¬ TensorCores facts.family ∨ req.kind = .GroupedTgmm) →
+              p.b_uses_tma = p.uses_tma)) := by
     intro r hnmt hr
     cases r with
     | Err _ => trivial
-    | Ok p => exact ⟨hr, fun _ h _ => absurd h hnmt⟩
+    | Ok p => exact ⟨hr, fun _ h _ _ => absurd h hnmt⟩
   step as ⟨gemv, hgemv⟩
   cases gemv
   swap
@@ -6113,10 +6125,18 @@ theorem derive_gemm_plan_for_b_sound (req : codegen.gemm.plan.GemmPlanRequest)
         intro _ _ h
         exact absurd (hminor.trans h) (by simp)
   intro b_tma hb
+  step as ⟨apart, hapart⟩
   apply WP.spec_bind (read_rows_spec
-    { a_tma, b_tma, b_n_minor := minor, a_raw := .Elements req.dtype, b_raw := .Elements req.dtype } reads)
+    { a_tma, b_tma, b_n_minor := minor, a_raw := .Elements req.dtype, b_raw := .Elements req.dtype } reads apart)
   intro rows hrows
-  obtain ⟨hrows_minor, -, -, -, -, -, -, hrows_a, hrows_b, hrows_both⟩ := hrows
+  obtain ⟨hrows_minor, -, -, -, -, -, hrows_none, hrows_a, hrows_b, hrows_both, -, -⟩ := hrows
+  -- Staged rows lie as TMA's where tensor cores multiply them, but in a kernel gradient (`stages_rows`).
+  have hjoint : (¬ TensorCores facts.family ∨ req.kind = .GroupedTgmm) → apart = false := fun h => by
+    cases ha : apart
+    · rfl
+    · rcases h with h | h
+      · exact absurd (hapart.mp ha).1 h
+      · exact absurd h (hapart.mp ha).2
   apply WP.spec_mono (plan_gemm_rows_spec req facts rows hm hn hk hpdl hclc
     (fun h => ⟨(hgrp h).1, (hgrp h).2.1⟩) hnot_gemv hnot_merge hnot_wo
     (fun h => by
@@ -6125,12 +6145,11 @@ theorem derive_gemm_plan_for_b_sound (req : codegen.gemm.plan.GemmPlanRequest)
         · rfl
         · exact absurd (hcores.mp hc) h
       simp [hrows_minor, hminor, this])
-    (fun hrm hcase => by
+    (fun hrm hntc => by
       have hm0 : minor = false := by simpa [hrows_minor] using hrm
       have hm1 : (b_n_minor && cores) = false := by rw [← hminor]; exact hm0
       by_cases hmn : MnTgmm req
-      · have hntc : ¬ TensorCores facts.family := hcase.resolve_left (not_not.mpr hmn)
-        have ha : a_tma = false := by
+      · have ha : a_tma = false := by
           cases h : a_tma
           · rfl
           · exact absurd (ha_tc hmn h) hntc
@@ -6139,11 +6158,21 @@ theorem derive_gemm_plan_for_b_sound (req : codegen.gemm.plan.GemmPlanRequest)
           · rfl
           · exact absurd ((hb hm1).2 hmn h) hntc
         rw [hrows_a ha, hrows_b hbf]
-      · exact hrows_both (fun _ => (hb hm1).1 hmn) hrm))
+      · exact hrows_both (hjoint (Or.inl hntc)) (fun _ => (hb hm1).1 hmn) hrm))
   intro r hr
   cases r with
   | Err _ => trivial
-  | Ok p => exact ⟨hr.1, fun h _ hmn => hr.2 (by simp [hrows_minor, hminor, h]) hmn⟩
+  | Ok p =>
+    refine ⟨hr.1, fun h _ hmn hcase => ?_⟩
+    have hm1 : (b_n_minor && cores) = false := by simp [h]
+    have hrm : rows.b_n_minor = false := by simp [hrows_minor, hminor, h]
+    have hin : b_tma = a_tma := (hb hm1).1 hmn
+    apply hr.2 hrm
+    rcases hcase with ⟨hna, hnb⟩ | hcase
+    · obtain ⟨hra, hrb⟩ := hrows_none hna hnb
+      rw [hra, hrb]
+      exact hin
+    · exact hrows_both (hjoint hcase) (fun _ => hin) hrm
 
 /-- `derive_gemm_plan` is the same for a B that lies K-minor. -/
 theorem derive_gemm_plan_sound (req : codegen.gemm.plan.GemmPlanRequest)
@@ -6157,6 +6186,6 @@ theorem derive_gemm_plan_sound (req : codegen.gemm.plan.GemmPlanRequest)
   intro r hr
   cases r with
   | Err _ => trivial
-  | Ok p => exact ⟨hr.1, hr.2 rfl⟩
+  | Ok p => exact ⟨hr.1, fun hm hmn => hr.2 rfl hm hmn (Or.inl (by simp [codegen.gemm.plan.GemmReads.NONE]))⟩
 
 end Rime.Ptx
