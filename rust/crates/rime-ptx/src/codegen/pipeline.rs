@@ -148,9 +148,10 @@ impl Queues {
 struct Ring {
     closed_by: BTreeSet<usize>,
     stages: usize,
-    /// First two consecutive stage start offsets in shared memory (when `stages >= 2`), used to
-    /// measure the full actually-written footprint of one stage across all writers (TMA + staging + zero-fill).
-    stage_span: Option<(u32, u32)>,
+    /// Distinct shared-memory start offsets observed for this ring's stages across all clusters,
+    /// merged by set union (commutative/associative/idempotent) to measure the common per-stage
+    /// footprint across all writers without counting one-off workspace in gaps.
+    stage_starts: BTreeSet<u32>,
     /// Most stages in use at once.
     live: usize,
     /// By the closing statements a launch ran: per number of batches in a trip, the fewest in flight when one
@@ -282,14 +283,11 @@ impl Pipelines {
                 longest = longest.max(trip.len());
                 note_trip(&mut trips, trip.len(), in_flight(trip, batches));
             }
-            let stage_span = {
-                let mut iter = all.iter().copied();
-                iter.next().and_then(|s0| iter.next().map(|s1| (s0, s1)))
-            };
+            let live_max = ring.iter().map(live).max().unwrap_or(0);
             self.merge(Ring {
                 stages,
-                stage_span,
-                live: ring.iter().map(live).max().unwrap_or(0),
+                stage_starts: all,
+                live: live_max,
                 trips: BTreeMap::from([(closed_by.clone(), trips)]),
                 closed_by,
             });
@@ -304,9 +302,7 @@ impl Pipelines {
         for known in same {
             ring.closed_by.extend(known.closed_by);
             ring.stages = ring.stages.max(known.stages);
-            if ring.stage_span.is_none() {
-                ring.stage_span = known.stage_span;
-            }
+            ring.stage_starts.extend(known.stage_starts);
             ring.live = ring.live.max(known.live);
             for (statements, trips) in known.trips {
                 let same = ring.trips.entry(statements).or_default();
@@ -393,13 +389,23 @@ impl Pipelines {
         let (at, bytes) = self.idle_span();
         let mut stage_bytes = self.stage_bytes as usize;
         for ring in &self.rings {
-            if let Some((s0, s1)) = ring.stage_span {
-                let lo = (s0 as usize) / 4;
-                let hi = ((s1 as usize) / 4).min(self.used_words.len());
-                if lo < hi {
-                    let used = 4 * self.used_words[lo..hi].iter().filter(|&&u| u).count();
-                    stage_bytes = stage_bytes.max(used);
-                }
+            let starts: Vec<u32> = ring.stage_starts.iter().copied().collect();
+            if starts.len() >= 2 {
+                let stride_words = starts
+                    .windows(2)
+                    .map(|w| ((w[1] - w[0]) as usize) / 4)
+                    .min()
+                    .unwrap_or(0);
+                // Count only words written in EVERY stage of the ring, excluding one-off
+                // shared-memory workspace that happens to sit in a gap between stage starts.
+                let common_words = (0..stride_words)
+                    .filter(|&off| {
+                        starts.iter().all(|&s| {
+                            self.used_words.get((s as usize) / 4 + off).copied().unwrap_or(false)
+                        })
+                    })
+                    .count();
+                stage_bytes = stage_bytes.max(4 * common_words);
             }
         }
         if stage_bytes > 0 && bytes >= stage_bytes {
@@ -844,7 +850,7 @@ mod tests {
                     seen.note_break(OverlapRule::NeededWaits, 50 - cluster, 40);
                     seen.note_break(OverlapRule::NeededWaits, 60, 40);
                     let closed_by = BTreeSet::from([[20, 30, 10][cluster]]);
-                    seen.merge(Ring { closed_by, stages: 2, live: 1, trips: BTreeMap::new(), stage_span: None });
+                    seen.merge(Ring { closed_by, stages: 2, live: 1, trips: BTreeMap::new(), stage_starts: BTreeSet::new() });
                 }
                 all.add(seen);
             }
@@ -857,6 +863,93 @@ mod tests {
         for threads in others {
             assert_eq!(report(threads), first, "{threads:?}");
         }
+    }
+
+    #[test]
+    fn mixed_writer_stage_footprint_is_order_independent_and_excludes_one_off_workspace() {
+        let mark_range = |p: &mut Pipelines, lo: usize, hi: usize| {
+            for w in (lo / 4)..(hi / 4) {
+                p.use_word(w);
+            }
+        };
+
+        // 1. Order independence: two clusters share `closed_by`, observing `{0, 32}` vs `{0, 64}`,
+        //    batch=16, used 0..96 in a 128-byte allocation, live=stages. Both merge orders must agree
+        //    and catch the 32-byte idle tail (96..128 >= min stride 32).
+        let run_order = |first_starts: &[u32], second_starts: &[u32]| {
+            let mut a = Pipelines::new(128);
+            a.note_stage(16);
+            mark_range(&mut a, 0, 96);
+            a.merge(Ring {
+                closed_by: BTreeSet::from([10]),
+                stages: 2,
+                stage_starts: first_starts.iter().copied().collect(),
+                live: 2,
+                trips: BTreeMap::new(),
+            });
+            let mut b = Pipelines::new(128);
+            b.note_stage(16);
+            mark_range(&mut b, 0, 96);
+            b.merge(Ring {
+                closed_by: BTreeSet::from([10]),
+                stages: 2,
+                stage_starts: second_starts.iter().copied().collect(),
+                live: 2,
+                trips: BTreeMap::new(),
+            });
+            a.add(b);
+            a.defects(128, 128, |pc| pc.to_string())
+        };
+        let ab = run_order(&[0, 32], &[0, 64]);
+        let ba = run_order(&[0, 64], &[0, 32]);
+        assert_eq!(ab, ba, "LiveBuffers defect must not depend on cluster merge order");
+        assert!(
+            ab.iter().any(|d| d.rule == OverlapRule::LiveBuffers && d.what.contains("96..128")),
+            "expected LiveBuffers for 96..128 idle room, got {ab:?}"
+        );
+
+        // 2. Mixed-writer stage (batch=16 TMA + 48 B staging/zero-fill = 64 B/stage across 3 stages
+        //    at 0, 64, 128): 32 B trailer slack is clean, while a 64 B extra idle stage is caught.
+        let mk_mixed = |smem: u32| {
+            let mut p = Pipelines::new(smem);
+            p.note_stage(16);
+            mark_range(&mut p, 0, 192);
+            p.merge(Ring {
+                closed_by: BTreeSet::from([20]),
+                stages: 3,
+                stage_starts: BTreeSet::from([0, 64, 128]),
+                live: 3,
+                trips: BTreeMap::new(),
+            });
+            p.defects(smem, smem, |pc| pc.to_string())
+        };
+        assert!(mk_mixed(224).is_empty(), "32 B trailer slack < 64 B stage must be clean");
+        let extra = mk_mixed(256);
+        assert!(
+            extra.iter().any(|d| d.rule == OverlapRule::LiveBuffers && d.what.contains("192..256")),
+            "64 B extra idle stage must be caught, got {extra:?}"
+        );
+
+        // 3. One-off shared workspace sitting in a gap between stage starts (stages at 0 and 64 each
+        //    write 32 B; unrelated workspace writes 32..64 once; 96..128 is idle): common per-stage
+        //    footprint is 32 B (excluding 32..64), so 96..128 (32 B) is still reported as idle!
+        let mut gap = Pipelines::new(128);
+        gap.note_stage(16);
+        mark_range(&mut gap, 0, 32);   // stage 0
+        mark_range(&mut gap, 32, 64);  // one-off workspace in gap
+        mark_range(&mut gap, 64, 96);  // stage 1
+        gap.merge(Ring {
+            closed_by: BTreeSet::from([30]),
+            stages: 2,
+            stage_starts: BTreeSet::from([0, 64]),
+            live: 2,
+            trips: BTreeMap::new(),
+        });
+        let gap_defects = gap.defects(128, 128, |pc| pc.to_string());
+        assert!(
+            gap_defects.iter().any(|d| d.rule == OverlapRule::LiveBuffers && d.what.contains("96..128")),
+            "one-off workspace in gap must not inflate stage footprint to hide 96..128: {gap_defects:?}"
+        );
     }
 
     /// `count` stores of `bytes` each by as many statements, side by side from `start`.
