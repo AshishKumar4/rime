@@ -54,6 +54,7 @@ use rime_ptx::codegen::legalize::{
 use rime_ptx::codegen::recurrence::gates::StepGates;
 use rime_ptx::codegen::recurrence::step::{
     ConvChannelOrder, RecurrenceStagedStepSpec, StagedReadout, emit_recurrence_step_staged_ptx,
+    plan_recurrence_step_staged_with_facts,
 };
 use rime_ptx::codegen::recurrence::chunk_fwd::{
     emit_recurrence_chunk_fwd_h_ptx, emit_recurrence_chunk_fwd_o_ptx, emit_recurrence_chunk_fwd_wu_ptx,
@@ -82,13 +83,14 @@ use rime_ptx::codegen::rows::{
     CollapsedHookOut, CollapsedHooks, GateActivation, GateForm, GatedReadSpec, GatherRowKind,
     GatherRowSpec, MhcCollapsedNormSpec, MhcCollapsedOptions, MhcStreamMixOptions,
     MhcStreamMixSpec, MixedSourcesKind, MixedSourcesOptions, MixedSourcesSpec, PrefixScanOp,
-    ResidualMode, RouterSpec, RowCacheTier, RowChainOp, RowChainReduce, RowChainSpec, RowMapOut,
+    ResidualMode, RouterGroupScore, RouterOptions, RouterScore, RouterSpec, RowCacheTier,
+    RowChainOp, RowChainReduce, RowChainSpec, RowMapOut,
     RowMapSpec, RowNormEpilogue, RowNormKind, RowNormOperands, RowNormSpec, SinkhornSpec,
     StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec, derive_persistent_ctas,
     derive_row_launch_plan, emit_block_quantize_ptx_with_options, emit_chunked_prefix_scan_ptx,
     emit_gated_read_ptx_with_facts, emit_gather_row_ptx,
     emit_mhc_collapsed_norm_ptx_with_options, emit_mhc_stream_mix_ptx_with_options,
-    emit_mixed_sources_ptx_with_options, emit_router_ptx, emit_row_chain_ptx,
+    emit_mixed_sources_ptx_with_options, emit_router_ptx_with_options, emit_row_chain_ptx,
     emit_row_map_ptx_with_facts, emit_row_norm_bwd_ptx_with_operands,
     emit_row_norm_fwd_ptx_with_operands, emit_sinkhorn_ptx, emit_swiglu_ptx, emit_top_k_mask_ptx,
 };
@@ -1818,6 +1820,7 @@ fn codegen_emit_gated_read_ptx<'py>(
     decoded_dtype=None,
     kept_dtype=None,
     scale_group_blocks=1,
+    slices=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_block_quantize_ptx<'py>(
@@ -1843,6 +1846,7 @@ fn codegen_emit_block_quantize_ptx<'py>(
     decoded_dtype: Option<&str>,
     kept_dtype: Option<&str>,
     scale_group_blocks: u32,
+    slices: Option<Vec<u8>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let fmt = match format {
         "mxfp8" => BlockQuantFormat::MxFp8,
@@ -1875,12 +1879,14 @@ fn codegen_emit_block_quantize_ptx<'py>(
         uses_pdl,
         threads_per_block,
     };
+    let slice_vec = slices.unwrap_or_default();
     let opts = BlockQuantizeOptions {
         prologue: pro_prog.as_ref(),
         input_parts,
         decoded_dtype: dec_dt,
         kept_dtype: kept_dt,
         scale_group_blocks,
+        slices: &slice_vec,
     };
     let generated = emit_block_quantize_ptx_with_options(spec, opts, facts)
         .map_err(|err| emit_err("block quantize", err))?;
@@ -1933,6 +1939,15 @@ fn codegen_emit_row_map_ptx<'py>(
     accurate=false,
     uses_pdl=false,
     threads_per_block=128,
+    score_function="softmax",
+    has_bias=false,
+    bias_in_weights=false,
+    expert_groups=1,
+    groups_per_token=1,
+    group_score="top2",
+    excluded_group_score=None,
+    weight_sum_epsilon=0.0,
+    weight_sum_min=0.0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_router_ptx<'py>(
@@ -1944,9 +1959,31 @@ fn codegen_emit_router_ptx<'py>(
     accurate: bool,
     uses_pdl: bool,
     threads_per_block: u32,
+    score_function: &str,
+    has_bias: bool,
+    bias_in_weights: bool,
+    expert_groups: u32,
+    groups_per_token: u32,
+    group_score: &str,
+    excluded_group_score: Option<f64>,
+    weight_sum_epsilon: f64,
+    weight_sum_min: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let sm = parse_target_sm(target_sm)?;
+    let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let score_fn = match score_function {
+        "softmax" => RouterScore::Softmax,
+        "sigmoid" => RouterScore::Sigmoid,
+        "sqrtsoftplus" => RouterScore::SqrtSoftplus,
+        other => return Err(val_err(format!("unsupported router score_function {other:?}"))),
+    };
+    let gscore = match group_score {
+        "top2" => RouterGroupScore::Top2,
+        "max" => RouterGroupScore::Max,
+        other => return Err(val_err(format!("unsupported router group_score {other:?}"))),
+    };
     let spec = RouterSpec {
-        target_sm: parse_target_sm(target_sm)?,
+        target_sm: sm,
         top_k,
         renormalize,
         emit_counts,
@@ -1954,7 +1991,18 @@ fn codegen_emit_router_ptx<'py>(
         uses_pdl,
         threads_per_block,
     };
-    let generated = emit_router_ptx(spec)
+    let opts = RouterOptions {
+        score_function: score_fn,
+        has_bias,
+        bias_in_weights,
+        expert_groups,
+        groups_per_token,
+        group_score: gscore,
+        excluded_group_score_bits: excluded_group_score.map(|v| (v as f32).to_bits()),
+        weight_sum_epsilon_bits: (weight_sum_epsilon as f32).to_bits(),
+        weight_sum_min_bits: (weight_sum_min as f32).to_bits(),
+    };
+    let generated = emit_router_ptx_with_options(spec, opts, facts)
         .map_err(|err| emit_err("router", err))?;
     kernel_to_py(py, &generated)
 }
@@ -2872,7 +2920,7 @@ fn codegen_plan_attention_launch<'py>(
         req.kind,
         AttentionScheduleKind::PrefillForward | AttentionScheduleKind::PrefillBackward
     );
-    let (_, plan) = cheapest_attention_request_with_admit(req, (1, 1), &facts, |candidate| {
+    let planned = cheapest_attention_request_with_admit(req, (1, 1), &facts, |candidate| {
         if !is_prefill {
             return Ok(());
         }
@@ -2912,25 +2960,51 @@ fn codegen_plan_attention_launch<'py>(
             packed_heads: candidate.gqa_group_tile,
         };
         plan_attention_with_facts(&spec, facts).map(|_| ())
-    })
-    .map_err(|err| emit_err("attention launch plan", err))?;
+    });
     let d = PyDict::new(py);
-    d.set_item("family", format!("{:?}", plan.family))?;
-    d.set_item("block_q", plan.block_q)?;
-    d.set_item("block_kv", plan.block_kv)?;
-    d.set_item("head_dim", plan.head_dim)?;
-    d.set_item("value_dim", plan.value_dim)?;
-    d.set_item("gqa_ratio", plan.gqa_ratio)?;
-    d.set_item("gqa_packed_q", plan.gqa_packed_q)?;
-    d.set_item("gqa_group_tile", plan.gqa_group_tile)?;
-    d.set_item("uses_tensor_core", plan.uses_tensor_core)?;
-    d.set_item("stages", plan.stages)?;
-    d.set_item("threads_per_block", plan.threads_per_block)?;
-    d.set_item("smem_bytes", plan.smem_bytes)?;
-    d.set_item("tmem_columns", plan.tmem_columns)?;
-    d.set_item("kv_splits", plan.kv_splits)?;
-    d.set_item("page_size", plan.page_size)?;
-    d.set_item("swizzle", plan.swizzle.tag())?;
+    match planned {
+        Ok((_, plan)) => {
+            d.set_item("admitted", true)?;
+            d.set_item("reason", py.None())?;
+            d.set_item("family", format!("{:?}", plan.family))?;
+            d.set_item("block_q", plan.block_q)?;
+            d.set_item("block_kv", plan.block_kv)?;
+            d.set_item("head_dim", plan.head_dim)?;
+            d.set_item("value_dim", plan.value_dim)?;
+            d.set_item("gqa_ratio", plan.gqa_ratio)?;
+            d.set_item("gqa_packed_q", plan.gqa_packed_q)?;
+            d.set_item("gqa_group_tile", plan.gqa_group_tile)?;
+            d.set_item("uses_tensor_core", plan.uses_tensor_core)?;
+            d.set_item("stages", plan.stages)?;
+            d.set_item("threads_per_block", plan.threads_per_block)?;
+            d.set_item("smem_bytes", plan.smem_bytes)?;
+            d.set_item("tmem_columns", plan.tmem_columns)?;
+            d.set_item("kv_splits", plan.kv_splits)?;
+            d.set_item("page_size", plan.page_size)?;
+            d.set_item("swizzle", plan.swizzle.tag())?;
+        }
+        Err(EmitError::Plan(reason)) => {
+            d.set_item("admitted", false)?;
+            d.set_item("reason", format!("{reason:?}"))?;
+            d.set_item("family", py.None())?;
+            d.set_item("block_q", 0u32)?;
+            d.set_item("block_kv", 0u32)?;
+            d.set_item("head_dim", 0u32)?;
+            d.set_item("value_dim", 0u32)?;
+            d.set_item("gqa_ratio", 0u32)?;
+            d.set_item("gqa_packed_q", false)?;
+            d.set_item("gqa_group_tile", 0u32)?;
+            d.set_item("uses_tensor_core", false)?;
+            d.set_item("stages", 0u32)?;
+            d.set_item("threads_per_block", 0u32)?;
+            d.set_item("smem_bytes", 0u32)?;
+            d.set_item("tmem_columns", 0u32)?;
+            d.set_item("kv_splits", 0u32)?;
+            d.set_item("page_size", 0u32)?;
+            d.set_item("swizzle", py.None())?;
+        }
+        Err(err @ EmitError::Internal(_)) => return Err(emit_err("attention launch plan", err)),
+    }
     Ok(d)
 }
 
@@ -3287,22 +3361,43 @@ fn codegen_plan_recurrence_launch<'py>(
         requested_chunk_size,
         requested_value_block,
     };
-    let plan = derive_recurrence_plan(req, facts)
-        .map_err(|err| val_err(format!("recurrence launch plan rejected: {err:?}")))?;
     let d = PyDict::new(py);
-    d.set_item("family", format!("{:?}", plan.family))?;
-    d.set_item("chunk_size", plan.chunk_size)?;
-    d.set_item("key_dim", plan.key_dim)?;
-    d.set_item("value_block", plan.value_block)?;
-    d.set_item("conv_width", plan.conv_width)?;
-    d.set_item("stages", plan.stages)?;
-    d.set_item("threads_per_block", plan.threads_per_block)?;
-    d.set_item("smem_bytes", plan.smem_bytes)?;
-    d.set_item("tmem_columns", plan.tmem_columns)?;
-    d.set_item("swizzle", plan.swizzle.tag())?;
-    d.set_item("v_swizzle", plan.v_swizzle.tag())?;
-    d.set_item("k_outer_box", plan.k_outer_box)?;
-    d.set_item("v_outer_box", plan.v_outer_box)?;
+    match derive_recurrence_plan(req, facts) {
+        Ok(plan) => {
+            d.set_item("admitted", true)?;
+            d.set_item("reason", py.None())?;
+            d.set_item("family", format!("{:?}", plan.family))?;
+            d.set_item("chunk_size", plan.chunk_size)?;
+            d.set_item("key_dim", plan.key_dim)?;
+            d.set_item("value_block", plan.value_block)?;
+            d.set_item("conv_width", plan.conv_width)?;
+            d.set_item("stages", plan.stages)?;
+            d.set_item("threads_per_block", plan.threads_per_block)?;
+            d.set_item("smem_bytes", plan.smem_bytes)?;
+            d.set_item("tmem_columns", plan.tmem_columns)?;
+            d.set_item("swizzle", plan.swizzle.tag())?;
+            d.set_item("v_swizzle", plan.v_swizzle.tag())?;
+            d.set_item("k_outer_box", plan.k_outer_box)?;
+            d.set_item("v_outer_box", plan.v_outer_box)?;
+        }
+        Err(err) => {
+            d.set_item("admitted", false)?;
+            d.set_item("reason", format!("{err:?}"))?;
+            d.set_item("family", py.None())?;
+            d.set_item("chunk_size", 0u32)?;
+            d.set_item("key_dim", 0u32)?;
+            d.set_item("value_block", 0u32)?;
+            d.set_item("conv_width", 0u32)?;
+            d.set_item("stages", 0u32)?;
+            d.set_item("threads_per_block", 0u32)?;
+            d.set_item("smem_bytes", 0u32)?;
+            d.set_item("tmem_columns", 0u32)?;
+            d.set_item("swizzle", py.None())?;
+            d.set_item("v_swizzle", py.None())?;
+            d.set_item("k_outer_box", 0u32)?;
+            d.set_item("v_outer_box", 0u32)?;
+        }
+    }
     Ok(d)
 }
 
@@ -3390,6 +3485,292 @@ fn codegen_emit_recurrence_step_ptx<'py>(
 
 /// Emits single-launch multi-token SMEM-resident speculative GDN verify PTX (`S >= 1`, optional
 /// causal conv, active mask, Q/K L2 norm, and Gated RMSNorm epilogue).
+#[allow(clippy::too_many_arguments)]
+fn build_recurrence_step_staged_spec(
+    target_sm: &str,
+    batch: u32,
+    seq_len: u32,
+    num_heads: u32,
+    key_dim: u32,
+    value_dim: u32,
+    key_heads: u32,
+    io_dtype: &str,
+    state_dtype: &str,
+    hist_dtype: &str,
+    taps_dtype: Option<&str>,
+    cbias_dtype: Option<&str>,
+    out_weight_dtype: Option<&str>,
+    decay: &str,
+    delta_rule: bool,
+    conv_width: u32,
+    conv_order: &str,
+    has_silu: bool,
+    has_bias: bool,
+    has_skip: bool,
+    has_active: bool,
+    qk_l2norm: bool,
+    q_scale: f32,
+    has_gated_rmsnorm: bool,
+    gate_first: bool,
+    norm_eps: f32,
+    norm_round_in: bool,
+    stochastic_bf16_state: bool,
+    accurate: bool,
+    uses_pdl: bool,
+    last_only: bool,
+    has_output: bool,
+    out_dtype: Option<&str>,
+    has_write_gate: bool,
+    readout: &str,
+    has_own: bool,
+    gate_activation: &str,
+    norm_rounded: bool,
+    gates: &str,
+    gate_bound: Option<f32>,
+    gate_limit_lo: Option<f32>,
+    gate_limit_hi: Option<f32>,
+    write_step: bool,
+    gate_dtype: Option<&str>,
+) -> PyResult<RecurrenceStagedStepSpec> {
+    let io = parse_io_dtype(io_dtype)?;
+    let st = parse_io_dtype(state_dtype)?;
+    let gates = StepGates::from_options(
+        gates,
+        gate_bound,
+        gate_limit_lo,
+        gate_limit_hi,
+        write_step,
+        gate_dtype.map(parse_io_dtype).transpose()?,
+        io,
+    )
+    .map_err(val_err)?;
+    let out = match out_dtype {
+        Some(s) => parse_io_dtype(s)?,
+        None => io,
+    };
+    let gate_activation = GateActivation::from_str_name(gate_activation).map_err(val_err)?;
+    let hd = parse_io_dtype(hist_dtype)?;
+    let td = match taps_dtype {
+        Some(s) => parse_io_dtype(s)?,
+        None => io,
+    };
+    let cd = match cbias_dtype {
+        Some(s) => parse_io_dtype(s)?,
+        None => io,
+    };
+    let owd = match out_weight_dtype {
+        Some(s) => parse_io_dtype(s)?,
+        None => io,
+    };
+    let order = ConvChannelOrder::from_str_name(conv_order).map_err(val_err)?;
+    Ok(RecurrenceStagedStepSpec {
+        target_sm: parse_target_sm(target_sm)?,
+        io_dtype: io,
+        state_dtype: st,
+        hist_dtype: hd,
+        taps_dtype: td,
+        cbias_dtype: cd,
+        out_weight_dtype: owd,
+        req: RecurrencePlanRequest {
+            kind: RecurrenceKernelKind::RecurrentStepStaged,
+            dtype: io.to_mma_dtype(),
+            decay: parse_decay_kind_str(decay)?,
+            delta_rule,
+            batch,
+            seq_len,
+            num_heads,
+            key_dim,
+            value_dim,
+            conv_width,
+            has_skip,
+            has_state_in: true,
+            has_state_out: true,
+            has_silu,
+            has_bias,
+            accurate,
+            uses_pdl,
+            requested_chunk_size: 1,
+            requested_value_block: value_dim,
+        },
+        key_heads,
+        conv_order: order,
+        has_active,
+        qk_l2norm,
+        q_scale_bits: q_scale.to_bits(),
+        has_gated_rmsnorm,
+        gate_first,
+        norm_eps_bits: norm_eps.to_bits(),
+        norm_round_in,
+        stochastic_bf16_state,
+        last_only,
+        has_output,
+        out_dtype: out,
+        has_write_gate,
+        readout: StagedReadout::from_str_name(readout).map_err(val_err)?,
+        has_own,
+        gate_activation,
+        norm_rounded,
+        gates,
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    target_sm,
+    batch,
+    seq_len,
+    num_heads,
+    key_dim,
+    value_dim,
+    *,
+    key_heads=0,
+    io_dtype="bf16",
+    state_dtype="bf16",
+    hist_dtype="bf16",
+    taps_dtype=None,
+    cbias_dtype=None,
+    out_weight_dtype=None,
+    decay="per_head",
+    delta_rule=true,
+    conv_width=0,
+    conv_order="vqk",
+    has_silu=false,
+    has_bias=false,
+    has_skip=false,
+    has_active=false,
+    qk_l2norm=false,
+    q_scale=1.0,
+    has_gated_rmsnorm=false,
+    gate_first=false,
+    norm_eps=1e-6,
+    norm_round_in=false,
+    stochastic_bf16_state=false,
+    accurate=false,
+    uses_pdl=false,
+    last_only=false,
+    has_output=true,
+    out_dtype=None,
+    has_write_gate=false,
+    readout="after",
+    has_own=false,
+    gate_activation="silu",
+    norm_rounded=false,
+    gates="given",
+    gate_bound=None,
+    gate_limit_lo=None,
+    gate_limit_hi=None,
+    write_step=false,
+    gate_dtype=None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn codegen_plan_recurrence_step_staged<'py>(
+    py: Python<'py>,
+    target_sm: &str,
+    batch: u32,
+    seq_len: u32,
+    num_heads: u32,
+    key_dim: u32,
+    value_dim: u32,
+    key_heads: u32,
+    io_dtype: &str,
+    state_dtype: &str,
+    hist_dtype: &str,
+    taps_dtype: Option<&str>,
+    cbias_dtype: Option<&str>,
+    out_weight_dtype: Option<&str>,
+    decay: &str,
+    delta_rule: bool,
+    conv_width: u32,
+    conv_order: &str,
+    has_silu: bool,
+    has_bias: bool,
+    has_skip: bool,
+    has_active: bool,
+    qk_l2norm: bool,
+    q_scale: f32,
+    has_gated_rmsnorm: bool,
+    gate_first: bool,
+    norm_eps: f32,
+    norm_round_in: bool,
+    stochastic_bf16_state: bool,
+    accurate: bool,
+    uses_pdl: bool,
+    last_only: bool,
+    has_output: bool,
+    out_dtype: Option<&str>,
+    has_write_gate: bool,
+    readout: &str,
+    has_own: bool,
+    gate_activation: &str,
+    norm_rounded: bool,
+    gates: &str,
+    gate_bound: Option<f32>,
+    gate_limit_lo: Option<f32>,
+    gate_limit_hi: Option<f32>,
+    write_step: bool,
+    gate_dtype: Option<&str>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let spec = build_recurrence_step_staged_spec(
+        target_sm,
+        batch,
+        seq_len,
+        num_heads,
+        key_dim,
+        value_dim,
+        key_heads,
+        io_dtype,
+        state_dtype,
+        hist_dtype,
+        taps_dtype,
+        cbias_dtype,
+        out_weight_dtype,
+        decay,
+        delta_rule,
+        conv_width,
+        conv_order,
+        has_silu,
+        has_bias,
+        has_skip,
+        has_active,
+        qk_l2norm,
+        q_scale,
+        has_gated_rmsnorm,
+        gate_first,
+        norm_eps,
+        norm_round_in,
+        stochastic_bf16_state,
+        accurate,
+        uses_pdl,
+        last_only,
+        has_output,
+        out_dtype,
+        has_write_gate,
+        readout,
+        has_own,
+        gate_activation,
+        norm_rounded,
+        gates,
+        gate_bound,
+        gate_limit_lo,
+        gate_limit_hi,
+        write_step,
+        gate_dtype,
+    )?;
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let d = PyDict::new(py);
+    match plan_recurrence_step_staged_with_facts(spec, facts) {
+        Ok(_) => {
+            d.set_item("admitted", true)?;
+            d.set_item("reason", py.None())?;
+        }
+        Err(err) => {
+            d.set_item("admitted", false)?;
+            d.set_item("reason", format!("{err:?}"))?;
+        }
+    }
+    Ok(d)
+}
+
 #[pyfunction]
 #[pyo3(signature = (
     target_sm,
@@ -3486,86 +3867,52 @@ fn codegen_emit_recurrence_step_staged_ptx<'py>(
     write_step: bool,
     gate_dtype: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let io = parse_io_dtype(io_dtype)?;
-    let st = parse_io_dtype(state_dtype)?;
-    let gates = StepGates::from_options(
+    let spec = build_recurrence_step_staged_spec(
+        target_sm,
+        batch,
+        seq_len,
+        num_heads,
+        key_dim,
+        value_dim,
+        key_heads,
+        io_dtype,
+        state_dtype,
+        hist_dtype,
+        taps_dtype,
+        cbias_dtype,
+        out_weight_dtype,
+        decay,
+        delta_rule,
+        conv_width,
+        conv_order,
+        has_silu,
+        has_bias,
+        has_skip,
+        has_active,
+        qk_l2norm,
+        q_scale,
+        has_gated_rmsnorm,
+        gate_first,
+        norm_eps,
+        norm_round_in,
+        stochastic_bf16_state,
+        accurate,
+        uses_pdl,
+        last_only,
+        has_output,
+        out_dtype,
+        has_write_gate,
+        readout,
+        has_own,
+        gate_activation,
+        norm_rounded,
         gates,
         gate_bound,
         gate_limit_lo,
         gate_limit_hi,
         write_step,
-        gate_dtype.map(parse_io_dtype).transpose()?,
-        io,
-    )
-    .map_err(val_err)?;
-    let out = match out_dtype {
-        Some(s) => parse_io_dtype(s)?,
-        None => io,
-    };
-    let gate_activation = GateActivation::from_str_name(gate_activation).map_err(val_err)?;
-    let hd = parse_io_dtype(hist_dtype)?;
-    let td = match taps_dtype {
-        Some(s) => parse_io_dtype(s)?,
-        None => io,
-    };
-    let cd = match cbias_dtype {
-        Some(s) => parse_io_dtype(s)?,
-        None => io,
-    };
-    let owd = match out_weight_dtype {
-        Some(s) => parse_io_dtype(s)?,
-        None => io,
-    };
-    let order = ConvChannelOrder::from_str_name(conv_order).map_err(val_err)?;
-    let spec = RecurrenceStagedStepSpec {
-        target_sm: parse_target_sm(target_sm)?,
-        io_dtype: io,
-        state_dtype: st,
-        hist_dtype: hd,
-        taps_dtype: td,
-        cbias_dtype: cd,
-        out_weight_dtype: owd,
-        req: RecurrencePlanRequest {
-            kind: RecurrenceKernelKind::RecurrentStepStaged,
-            dtype: io.to_mma_dtype(),
-            decay: parse_decay_kind_str(decay)?,
-            delta_rule,
-            batch,
-            seq_len,
-            num_heads,
-            key_dim,
-            value_dim,
-            conv_width,
-            has_skip,
-            has_state_in: true,
-            has_state_out: true,
-            has_silu,
-            has_bias,
-            accurate,
-            uses_pdl,
-            requested_chunk_size: 1,
-            requested_value_block: value_dim,
-        },
-        key_heads,
-        conv_order: order,
-        has_active,
-        qk_l2norm,
-        q_scale_bits: q_scale.to_bits(),
-        has_gated_rmsnorm,
-        gate_first,
-        norm_eps_bits: norm_eps.to_bits(),
-        norm_round_in,
-        stochastic_bf16_state,
-        last_only,
-        has_output,
-        out_dtype: out,
-        has_write_gate,
-        readout: StagedReadout::from_str_name(readout).map_err(val_err)?,
-        has_own,
-        gate_activation,
-        norm_rounded,
-        gates,
-    };
+        gate_dtype,
+    )?;
     let generated = emit_recurrence_step_staged_ptx(spec)
         .map_err(|err| emit_err("recurrence step staged", err))?;
     kernel_to_py(py, &generated)
@@ -4964,6 +5311,8 @@ fn codegen_plan_xla_composite<'py>(
 }
 
 pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("RECURRENCE_CHUNK", rime_ptx::codegen::recurrence::RECURRENCE_CHUNK)?;
+    m.add("CHUNK_TABLE_WORDS", rime_ptx::codegen::recurrence::CHUNK_TABLE_WORDS)?;
     m.add_function(wrap_pyfunction!(xla_composite_schema, m)?)?;
     m.add_function(wrap_pyfunction!(xla_composite_output_dims, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_xla_composite, m)?)?;
@@ -4982,6 +5331,7 @@ pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(codegen_emit_recurrence_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_recurrence_launch, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_recurrence_step_ptx, m)?)?;
+    m.add_function(wrap_pyfunction!(codegen_plan_recurrence_step_staged, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_recurrence_step_staged_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_recurrence_step_pool_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_recurrence_chunk_bwd_ptx, m)?)?;

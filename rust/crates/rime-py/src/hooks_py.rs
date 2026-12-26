@@ -3,6 +3,7 @@
 //! canonical text (`Program::canonical`), which a GEMM composite's `hook`/`prologue_a`/`prologue_b` attribute
 //! carries.
 
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use rime_ptx::codegen::hooks::{
@@ -12,8 +13,10 @@ use rime_ptx::codegen::hooks::{
 
 use crate::errors::val_err;
 
+pyo3::create_exception!(_rime, HookRefused, PyValueError);
+
 fn hook_err(error: HookError) -> PyErr {
-    val_err(error.to_string())
+    HookRefused::new_err(error.to_string())
 }
 
 fn dtype(tag: &str) -> PyResult<Dtype> {
@@ -203,6 +206,7 @@ impl HookBuilder {
 }
 
 pub(crate) fn register_hooks(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("HookRefused", m.py().get_type::<HookRefused>())?;
     m.add_class::<HookBuilder>()?;
     Ok(())
 }
