@@ -575,11 +575,10 @@ impl Graph {
             addresses[argument.slot] = at;
         }
         arguments_apart(&mut spans)?;
-        // Of the slots of arguments, those somewhere else than in the last replay.
-        let moved: Vec<usize> = (self.arguments.iter())
-            .map(|argument| argument.slot)
-            .filter(|slot| addresses[*slot] != self.layout.addresses[*slot])
-            .collect();
+        located(&self.layout.slots, &mut addresses);
+        // Of the slots of arguments and their views, those somewhere else than in the last replay.
+        let moved: Vec<usize> =
+            (0..addresses.len()).filter(|slot| addresses[*slot] != self.layout.addresses[*slot]).collect();
         self.layout.addresses = addresses;
         match &mut self.state {
             // Nothing is lost if the arguments do not fit.
@@ -681,6 +680,7 @@ impl Graph {
             plan.place(workspace.cu_deviceptr(), &frame, &mut addresses);
             buffers.push((workspace, true));
         }
+        located(&slots, &mut addresses);
         let collective = !schedule.events.is_empty();
         let conditions = match plan.loops.is_empty() {
             true => None,
@@ -982,16 +982,31 @@ fn bind_all(
     Ok(())
 }
 
+/// Has each view among `slots` where the bytes it is of are in `addresses` ([`Step::within`](crate::Step::within)).
+fn located(slots: &[Slot], addresses: &mut [u64]) {
+    for (slot, view) in slots.iter().enumerate() {
+        if let Some((of, at)) = view.within {
+            addresses[slot] = addresses[of] + at;
+        }
+    }
+}
+
 /// Adds to `found` the bytes of each buffer of a collective in `frame` and its loops that the plan places, by where
 /// `offsets` has them.
 fn collective_buffers(slots: &[Slot], offsets: &[u64], frame: &Frame, found: &mut Vec<Range<usize>>) {
     for node in &frame.nodes {
         match &node.action {
             Action::Collective { pairs, .. } => {
+                // A view's bytes are those of the slot it is of, from where it starts there.
+                let bytes = |slot: usize| (slots[slot].within.unwrap_or((slot, 0)), slots[slot].bytes);
                 let placed = (pairs.iter())
-                    .flat_map(|pair| [pair.from, pair.to])
-                    .filter(|slot| slots[*slot].tensor.is_none() && slots[*slot].argument.is_none());
-                found.extend(placed.map(|slot| offsets[slot] as usize..(offsets[slot] + slots[slot].bytes) as usize));
+                    .flat_map(|pair| [pair.from, pair.to].map(bytes))
+                    .filter(|((of, _), _)| slots[*of].tensor.is_none() && slots[*of].argument.is_none());
+                let range = |((of, at), bytes): ((usize, u64), u64)| {
+                    let first = offsets[of] + at;
+                    first as usize..(first + bytes) as usize
+                };
+                found.extend(placed.map(range));
             }
             Action::Loop { body, .. } => collective_buffers(slots, offsets, body, found),
             _ => {}

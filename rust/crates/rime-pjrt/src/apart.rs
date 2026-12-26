@@ -1,9 +1,9 @@
-//! Loops of a known number of turns whose products take a slice, at the turn's count, of an argument that nothing
-//! writes, as a scan over a model's layers takes each layer's weights: written out turn by turn. Each turn's layer is
-//! then a slice of the argument at a place known before the program runs, which a kernel reads where it is (a view,
-//! `compile`), where a loop's turn would copy it out before its product could read it. A slice of what the program
-//! computes has no such view: a loop that takes only those stays a loop, whose turns are one kernel each, where turns
-//! written out would each be kernels of their own, reading at places of their own.
+//! Loops of a known number of turns whose products take a slice, at the turn's count, of an argument in the device's
+//! memory, as a scan over a model's layers takes each layer's weights and cache: written out turn by turn. Each turn's
+//! layer is then a slice of the argument at a place known before the program runs, which a kernel reads where it is
+//! (a view, `compile`), where a loop's turn would copy it out before its product could read it. A slice of what the
+//! program computes has no such view: a loop that takes only those stays a loop, whose turns are one kernel each,
+//! where turns written out would each be kernels of their own, reading at places of their own.
 //!
 //! Loops whose turns exchange what they slice so, as a layer's weights gathered from other devices, stay loops: `next`
 //! gathers each turn's ahead in the one before it.
@@ -15,8 +15,8 @@ use crate::flat::{Copied, Counted, constant, constants, copy, counted, counted_o
 use crate::partition::Local;
 use crate::program::{Body, Node, Op, Program, Shape, Value};
 
-/// Has each loop of `local` that takes its products' operands from slices, at its count, of one of `viewable` (arguments
-/// that nothing writes) written out turn by turn.
+/// Has each loop of `local` that takes its products' operands from slices, at its count, of one of `viewable` (the
+/// arguments in the device's memory) written out turn by turn.
 pub(crate) fn write_out(local: &mut Local, viewable: &HashSet<Value>) -> Result<(), Error> {
     let viewable = &named(&local.program, viewable);
     let mut tried = BTreeSet::new();
@@ -83,7 +83,8 @@ fn named(program: &Program, viewable: &HashSet<Value>) -> HashSet<Value> {
 }
 
 /// Whether a product of `turn`, whose counter is its argument `counter`, takes an operand that is a slice, at a place
-/// that depends on the count, of one of `viewable`, where nothing of the turn exchanges what depends on the count alone.
+/// that depends on the count, of one of `viewable`, where nothing of the turn exchanges what depends on the count
+/// alone: a product of its own, or a composite, as a frontend's `rime.gemm` is, which a kernel takes whole operands of.
 fn takes_layers(turn: &Body, counter: usize, (viewable, values): (&HashSet<Value>, &[Shape])) -> bool {
     let counted_on = counted_on(turn, counter);
     let gathers = |node: &Node| matches!(node.op, Op::Exchange(_)) && node.results.iter().all(|at| counted_on.contains(at));
@@ -105,7 +106,8 @@ fn takes_layers(turn: &Body, counter: usize, (viewable, values): (&HashSet<Value
         }
         _ => false,
     };
-    turn.nodes.iter().any(|node| matches!(node.op, Op::Dot(_)) && node.operands.iter().any(|operand| layer(*operand)))
+    let takes = |node: &Node| matches!(node.op, Op::Dot(_) | Op::Composite(_));
+    turn.nodes.iter().any(|node| takes(node) && node.operands.iter().any(|operand| layer(*operand)))
 }
 
 /// Writes out the loop at place `nth` of body `at`, turn by turn, if its turns take layers of one of `viewable`; and says
