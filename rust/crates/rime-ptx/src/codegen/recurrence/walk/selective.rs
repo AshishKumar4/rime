@@ -445,7 +445,7 @@ impl WalkBody<'_> {
             body.push(format!("mov.f32 {m}, {ONE};"));
             body.push(format!("mov.f32 {h}, {ZERO};"));
         }
-        self.emit_turns(body, "S", |body| {
+        self.emit_turns(body, "S", self.layout.turns, |body| {
             self.emit_stage_rows(body, &[Part::Inputs]);
             self.emit_tokens(body, true, false, false);
             for (n, (m, h)) in (0..states).zip(decay.iter().zip(&state)) {
@@ -472,7 +472,7 @@ impl WalkBody<'_> {
             body.push(format!("mov.f32 {m}, {ONE};"));
             body.push(format!("mov.f32 {q}, {ZERO};"));
         }
-        self.emit_turns_back(body, "R", |body| {
+        self.emit_turns_back(body, "R", None, |body| {
             self.emit_stage_rows(body, &[Part::Reads]);
             self.emit_tokens(body, false, false, true);
             for (n, (m, q)) in (0..states).zip(decay.iter().zip(&carry)) {
@@ -517,7 +517,7 @@ impl WalkBody<'_> {
             self.emit_entering_ptr(body, Part::Entering.register(), states);
             self.emit_cells_run(body, true, &cells, "%p_live");
         }
-        self.emit_turns(body, "W", |body| {
+        self.emit_turns(body, "W", self.layout.turns, |body| {
             self.emit_stage_rows(body, &[Part::Inputs, Part::Reads]);
             self.emit_tokens(body, true, true, false);
             for (n, h) in (0..states).zip(&state) {
@@ -542,14 +542,6 @@ impl WalkBody<'_> {
             self.emit_row_ptr(body, Part::Row.register());
             self.emit_cells_run(body, true, &cells, "%p_live");
         }
-    }
-
-    /// `%rd_sp`: state `n`'s checkpoint of turn `%r_k` (`[B spans blocks, turns N, threads]`, rows `k N + n`).
-    fn emit_checkpoint_ptr(&self, body: &mut Vec<String>, n: u32) {
-        let states = self.states();
-        body.push(format!("mul.wide.u32 %rd_k, %r_k, {};", u64::from(states) * self.layout.row_bytes()));
-        self.emit_scratch_ptr(body, Scratch::Checkpoints, u64::from(self.layout.turns) * u64::from(states), n, None);
-        body.push("add.u64 %rd_sp, %rd_sp, %rd_k;".into());
     }
 
     /// The lane's bits `%p_b0..%p_b4`, and `%r_red`: its share of its warp's halved B and C gradients in shared
@@ -604,11 +596,9 @@ impl WalkBody<'_> {
             self.emit_slots_zeroed(body, Part::GivenBar, slots.given, &cells, "G");
             self.emit_slots_zeroed(body, Part::HeldBar, slots.held, &cells, "H");
         }
-        self.emit_turns(body, "F", |body| {
-            for (n, h) in (0..states).zip(&state) {
-                self.emit_checkpoint_ptr(body, n);
-                emit_scratch_lanes(body, true, "%rd_sp", std::slice::from_ref(h));
-            }
+        let later = [8, 4, 2, 1];
+        let chunk = self.chunk();
+        self.replay(body, &cells, &carries, |body| {
             self.emit_stage_rows(body, &[Part::Inputs]);
             self.emit_tokens(body, true, false, false);
             for (n, h) in (0..states).zip(&state) {
@@ -620,11 +610,7 @@ impl WalkBody<'_> {
                     body.push(format!("fma.rn.f32 {h}, %f_e, {h}, %f_w;"));
                 }
             }
-        });
-        self.emit_entering(body, &carries, true);
-        let later = [8, 4, 2, 1];
-        let chunk = self.chunk();
-        self.emit_turns_back(body, "B", |body| {
+        }, |body| {
             self.emit_stage_rows(body, &[Part::Inputs, Part::Reads]);
             self.emit_tokens(body, true, false, true);
             for i in 0..turn {
@@ -633,9 +619,8 @@ impl WalkBody<'_> {
             }
             for (n, (q, rate_bar)) in (0..states).zip(carry.iter().zip(&rates_bar)) {
                 let rate = format!("%f_A0_{n}");
-                // The turn's states recomputed from its checkpoint: each token's decay and entering state.
-                self.emit_checkpoint_ptr(body, n);
-                emit_scratch_lanes(body, false, "%rd_sp", &["%f_hr".to_string()]);
+                // Replay supplied this turn's entering cells before the token loads.
+                body.push(format!("mov.f32 %f_hr, {};", state[n as usize]));
                 for first in (0..turn).step_by(chunk as usize) {
                     self.emit_staged(body, 0, n, first, &self.b_names(first, chunk));
                     for i in first..first + chunk {
