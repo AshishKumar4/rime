@@ -224,6 +224,8 @@ fn try_recognize_swiglu(
         operands,
         results: vec![SlotShape::bound(out_val, out_shape.dtype, vec![grid.rows, grid.cols])],
         estimated_saved_seconds,
+        model_flops: 0.0,
+        hardware_flops: 0.0,
     })
 }
 
@@ -480,6 +482,8 @@ fn try_recognize_rmsnorm(
         operands,
         results,
         estimated_saved_seconds,
+        model_flops: 0.0,
+        hardware_flops: 0.0,
     })
 }
 
@@ -713,6 +717,8 @@ fn try_recognize_layernorm(
         operands,
         results,
         estimated_saved_seconds,
+        model_flops: 0.0,
+        hardware_flops: 0.0,
     })
 }
 
@@ -1595,6 +1601,26 @@ fn try_recognize_attention(
         attrs.push(("softcap_val".to_owned(), AttrVal::F64(cap)));
     }
 
+    let visible_pairs: u64 = match mask {
+        AttentionMask::Full => seq_q.saturating_mul(seq_kv),
+        AttentionMask::Causal => {
+            let shift = seq_kv.saturating_sub(seq_q);
+            (0..seq_q).map(|q| seq_kv.min(q + 1 + shift)).sum()
+        }
+        AttentionMask::SlidingWindow { window_size } => {
+            let shift = seq_kv.saturating_sub(seq_q);
+            let win = u64::from(window_size);
+            (0..seq_q)
+                .map(|q| {
+                    let hi = seq_kv.min(q + 1 + shift);
+                    let lo = (q + 1 + shift).saturating_sub(win);
+                    hi.saturating_sub(lo)
+                })
+                .sum()
+        }
+    };
+    let attn_flops = 2.0 * (bh_q as f64) * (visible_pairs as f64) * ((head_dim + value_dim) as f64);
+
     Some(Replacement {
         anchor: pv_dot_id,
         replaced_nodes,
@@ -1611,6 +1637,8 @@ fn try_recognize_attention(
             SlotShape::auxiliary(Dtype::F32, vec![bh_q, seq_q]),
         ],
         estimated_saved_seconds,
+        model_flops: attn_flops,
+        hardware_flops: attn_flops,
     })
 }
 

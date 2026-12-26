@@ -27,8 +27,8 @@ pub mod row_map;
 pub mod scan;
 
 pub use chain::{
-    RowChainOp, emit_row_chain_ptx, emit_row_chain_ptx_with_facts, plan_row_chain_with_facts,
-    validate_row_chain_ops,
+    RowChainOp, emit_row_chain_ptx, emit_row_chain_ptx_with_facts, parse_row_chain_ops,
+    plan_row_chain_with_facts, validate_row_chain_ops,
 };
 pub use gated_read::{
     GatedReadSpec, emit_gated_read_ptx_with_facts, plan_gated_read_with_facts,

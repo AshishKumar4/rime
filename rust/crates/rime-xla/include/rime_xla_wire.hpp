@@ -102,6 +102,7 @@ struct RegionPlanResponse {
   std::vector<OutputAlias> output_aliases;
   std::vector<ScratchBufferSpec> scratch_buffers;
   std::vector<uint8_t> backend_config;
+  std::optional<std::string> output_dims_json;
 };
 
 struct CompileKernelRequest {
@@ -137,6 +138,8 @@ struct TmaDescriptorBinding {
   uint32_t buffer_index = 0;
   uint8_t rank = 0;
   uint8_t element_byte_width = 0;
+  // CUDA CUtensorMapDataType discriminant (0..=12, matching rime_ptx::TmaDataType).
+  uint8_t data_type = 0;
   std::vector<uint64_t> global_dims;
   std::vector<uint64_t> global_strides;
   std::vector<uint32_t> box_dims;
@@ -539,6 +542,19 @@ class Reader {
     return true;
   }
 
+  bool ReadOptStr(std::optional<std::string>& out, std::string& err) {
+    bool present = false;
+    if (!ReadBool(present, err)) return false;
+    if (!present) {
+      out = std::nullopt;
+      return true;
+    }
+    std::string val;
+    if (!ReadStr(val, err)) return false;
+    out = std::move(val);
+    return true;
+  }
+
   bool ReadLayout(std::vector<uint32_t>& out, bool allow_empty,
                   std::string& err) {
     size_t n = 0;
@@ -674,6 +690,9 @@ inline bool DecodeRegionPlanResponse(const uint8_t* ptr, size_t len,
   if (!r.ReadBytes(out.backend_config, err)) {
     return false;
   }
+  if (!r.ReadOptStr(out.output_dims_json, err)) {
+    return false;
+  }
   return r.Finish(err);
 }
 
@@ -782,7 +801,7 @@ inline bool DecodeCompileKernelResponse(const uint8_t* ptr, size_t len,
     }
 
     size_t tma_count = 0;
-    if (!r.ReadRemainingBoundedCount(27, tma_count, err)) return false;
+    if (!r.ReadRemainingBoundedCount(28, tma_count, err)) return false;
     launch.tma_descriptors.reserve(tma_count);
     for (size_t i = 0; i < tma_count; ++i) {
       TmaDescriptorBinding desc;
@@ -790,6 +809,7 @@ inline bool DecodeCompileKernelResponse(const uint8_t* ptr, size_t len,
       if (!r.ReadU32(desc.buffer_index, err)) return false;
       if (!r.ReadU8(desc.rank, err)) return false;
       if (!r.ReadU8(desc.element_byte_width, err)) return false;
+      if (!r.ReadU8(desc.data_type, err)) return false;
       if (desc.rank < 1 || desc.rank > 5) {
         err = "TMA rank outside [1, 5]";
         return false;
@@ -797,6 +817,37 @@ inline bool DecodeCompileKernelResponse(const uint8_t* ptr, size_t len,
       if (desc.element_byte_width != 1 && desc.element_byte_width != 2 &&
           desc.element_byte_width != 4 && desc.element_byte_width != 8) {
         err = "TMA element_byte_width not in {1, 2, 4, 8}";
+        return false;
+      }
+      uint8_t expected_width = 0;
+      switch (desc.data_type) {
+        case 0:  // Uint8
+          expected_width = 1;
+          break;
+        case 1:  // Uint16
+        case 6:  // Float16
+        case 9:  // BFloat16
+          expected_width = 2;
+          break;
+        case 2:   // Uint32
+        case 3:   // Int32
+        case 7:   // Float32
+        case 10:  // Float32Ftz
+        case 11:  // TFloat32
+        case 12:  // TFloat32Ftz
+          expected_width = 4;
+          break;
+        case 4:  // Uint64
+        case 5:  // Int64
+        case 8:  // Float64
+          expected_width = 8;
+          break;
+        default:
+          err = "unknown TMA data_type tag";
+          return false;
+      }
+      if (expected_width != desc.element_byte_width) {
+        err = "TMA data_type does not match element_byte_width";
         return false;
       }
       desc.global_dims.resize(desc.rank);
@@ -1109,6 +1160,8 @@ struct GraphReplacement {
   std::vector<GraphSlotShape> operands;
   std::vector<GraphSlotShape> results;
   double estimated_saved_seconds = 0.0;
+  double model_flops = 0.0;
+  double hardware_flops = 0.0;
 };
 
 struct GraphRewriteResponse {
@@ -1356,6 +1409,12 @@ inline bool DecodeGraphRewriteResponse(const uint8_t* ptr, size_t len,
     uint64_t saved_bits = 0;
     if (!r.ReadU64(saved_bits, err)) return false;
     std::memcpy(&rep.estimated_saved_seconds, &saved_bits, sizeof(double));
+    uint64_t model_bits = 0;
+    if (!r.ReadU64(model_bits, err)) return false;
+    std::memcpy(&rep.model_flops, &model_bits, sizeof(double));
+    uint64_t hw_bits = 0;
+    if (!r.ReadU64(hw_bits, err)) return false;
+    std::memcpy(&rep.hardware_flops, &hw_bits, sizeof(double));
     out.replacements.push_back(std::move(rep));
   }
   return r.Finish(err);
