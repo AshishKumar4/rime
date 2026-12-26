@@ -176,15 +176,22 @@ pub fn run_ptx_grid(
     run_ptx_grid_3d(ptx_text, [grid[0], grid[1], 1], threads, smem_bytes, params, buffers)
 }
 
+/// Parsed kernel body statements, extern shared symbol name, and cluster dimensions.
+pub struct ParsedKernelBody<'a> {
+    pub stmts: Vec<PtxStmt>,
+    pub shared: Option<&'a str>,
+    pub cluster: [u32; 3],
+}
+
 /// Parses `ptx_text` into its body statements, extern shared symbol name, and cluster shape.
-pub fn parse_ptx_kernel_body(ptx_text: &str) -> Result<(Vec<PtxStmt>, Option<&str>, [u32; 3]), String> {
+pub fn parse_ptx_kernel_body(ptx_text: &str) -> Result<ParsedKernelBody<'_>, String> {
     let lines = || ptx_text.lines().map(str::trim);
     // `.extern .shared .align 128 .b8 name[];`
     let shared = lines().find(|line| line.starts_with('.') && line.contains(".shared "));
     let shared = shared.and_then(|line| line.split_once('[')?.0.split_whitespace().last());
     let body = lines().skip_while(|line| *line != "{").skip(1).take_while(|line| *line != "}");
     let body: Vec<&str> = body.filter(|line| !line.starts_with('.')).collect();
-    let body = parse_ptx_body(&body)?;
+    let stmts = parse_ptx_body(&body)?;
     let cluster = lines()
         .take_while(|line| *line != "{")
         .find_map(|line| line.strip_prefix(".reqnctapercluster"))
@@ -201,7 +208,7 @@ pub fn parse_ptx_kernel_body(ptx_text: &str) -> Result<(Vec<PtxStmt>, Option<&st
             ]
         })
         .unwrap_or([1; 3]);
-    Ok((body, shared, cluster))
+    Ok(ParsedKernelBody { stmts, shared, cluster })
 }
 
 /// Fallible execution of already-parsed PTX statements across a 3D grid (`threads` threads, `smem_bytes`).
@@ -235,7 +242,7 @@ pub fn run_ptx_grid_3d(
     params: &[(&str, ParamVal)],
     buffers: Vec<Vec<u8>>,
 ) -> EvalResult {
-    let (body, shared, cluster) = parse_ptx_kernel_body(ptx_text).unwrap_or_else(|why| panic!("{why}"));
-    try_run_ptx_stmts(&body, shared, grid, cluster, threads, smem_bytes, params, buffers)
+    let parsed = parse_ptx_kernel_body(ptx_text).unwrap_or_else(|why| panic!("{why}"));
+    try_run_ptx_stmts(&parsed.stmts, parsed.shared, grid, parsed.cluster, threads, smem_bytes, params, buffers)
         .unwrap_or_else(|why| panic!("{why}"))
 }

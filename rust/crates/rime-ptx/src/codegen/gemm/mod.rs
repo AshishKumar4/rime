@@ -4524,8 +4524,11 @@ mod tests {
         // Mutation witness: deferring the non-issuing producer guard past `L_PROD_SPIN_E` (the
         // pre-fix bug, while still keeping one TMA issuer) MUST be refused by the protocol checker,
         // even though it takes producer warps that come late for it to deadlock.
-        let (mut mut_stmts, shared, cluster) =
-            crate::codegen::machine::launch::parse_ptx_kernel_body(&h_k.ptx_text).unwrap();
+        let crate::codegen::machine::launch::ParsedKernelBody {
+            stmts: mut mut_stmts,
+            shared,
+            cluster,
+        } = crate::codegen::machine::launch::parse_ptx_kernel_body(&h_k.ptx_text).unwrap();
         let elect_seq = crate::codegen::inst::parse_ptx_body(&[
             "setp.lt.u32 %p_wrap, %r_tid, 32;",
             "@!%p_wrap bra L_PROD_EXIT;",
