@@ -28,7 +28,7 @@ use crate::codegen::certify::EmitError;
 use crate::codegen::gemm::epilogue::derive_gemm_plan_for_layout;
 use crate::codegen::gemm::plan::{
     GemmKernelKind, GemmLaunchPlan, GemmPlanError, GemmPlanRequest, GemmReads, GemmScaleMode,
-    RawOperand,
+    RawOperand, stages_rows,
 };
 use crate::codegen::ir::{MmaDType, SwizzleMode};
 use crate::codegen::legalize::{IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts};
@@ -172,15 +172,20 @@ fn gemm_work(
     let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
     let result =
         f64::from(req.m) * f64::from(out_n) * f64::from(req.output_dtype.element_bytes());
-    let staged = tiles_m as f64
-        * tiles_n as f64
-        * f64::from(plan.tile_m + plan.tile_n)
-        * depth as f64
-        * element;
+    let tile_bytes = |rows: u32| tiles_m as f64 * tiles_n as f64 * f64::from(rows) * depth as f64 * element;
+    let staged = tile_bytes(plan.tile_m + plan.tile_n);
+    // Rows threads stage where tensor cores read them as TMA's would lie (`stages_rows`: an operand TMA does not
+    // load, `gemm::staging`) pass through shared memory twice more: copied into a raw slot, then moved from it into
+    // the stage.
+    let moved_rows = if stages_rows(*req, family) {
+        u32::from(!plan.uses_tma) * plan.tile_m + u32::from(!plan.b_uses_tma) * plan.tile_n
+    } else {
+        0
+    };
     Some(Work {
         device_bytes: operands + result,
         l2_bytes: staged + result,
-        shared_bytes: staged,
+        shared_bytes: staged + 2.0 * tile_bytes(moved_rows),
         kernels: 1.0,
         chains: vec![gemm_chain(req, plan, family)],
         ..tensor
@@ -371,8 +376,8 @@ fn rank_dense_gemm_tiles(
                 else {
                     continue;
                 };
-                // Never drop hardware TMA when the planner's own tile uses TMA (`gemm_work` does
-                // not price software thread-copy overhead against async TMA loads).
+                // Never drop hardware TMA when the planner's own tile uses TMA: `gemm_work` prices a
+                // staged operand's moves through shared memory, not its threads' issue of the copies.
                 if (own_tma.0 && !plan.uses_tma) || (own_tma.1 && !plan.b_uses_tma) {
                     continue;
                 }
