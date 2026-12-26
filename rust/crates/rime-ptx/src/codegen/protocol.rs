@@ -5307,4 +5307,62 @@ mod tests {
             assert!(parse_ptx_body(&[stmt]).is_err(), "{stmt}");
         }
     }
+
+    #[test]
+    fn predicated_tma_copy_is_refused() {
+        let broken = handwritten(
+            1,
+            "ld.param.u64 %rd0, [out];
+             mov.u32 %r0, %tid.x;
+             mov.u32 %r1, 0;
+             mov.f32 %f0, 0f00000000;
+             setp.eq.u32 %p0, %r0, 0;
+             @%p0 cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%r1], [%rd0, {0, 0}], [%r1];
+             mul.wide.u32 %rd1, %r0, 4;
+             add.u64 %rd1, %rd0, %rd1;
+             st.global.f32 [%rd1], %f0;
+             ret;"
+                .into(),
+        )
+        .expect_err("per-instruction predicated TMA copy must be refused");
+        assert!(broken.contains("per-instruction predicate"), "{broken}");
+    }
+
+    #[test]
+    fn elect_sync_requires_converged_warp() {
+        let ok = handwritten(
+            1,
+            "ld.param.u64 %rd0, [out];
+             mov.u32 %r0, %tid.x;
+             mov.u32 %r1, 0;
+             mov.f32 %f0, 0f00000000;
+             setp.lt.u32 %p0, %r0, 32;
+             @!%p0 bra L_SKIP;
+             elect.sync _|%p0, 0xffffffff;
+             @!%p0 bra L_SKIP;
+             st.shared.u32 [%r1], %r0;
+             L_SKIP: bar.sync 0;
+             mul.wide.u32 %rd1, %r0, 4;
+             add.u64 %rd1, %rd0, %rd1;
+             st.global.f32 [%rd1], %f0;
+             ret;"
+                .into(),
+        );
+        assert_eq!(ok, Ok(()));
+        let diverged = handwritten(
+            1,
+            "ld.param.u64 %rd0, [out];
+             mov.u32 %r0, %tid.x;
+             mov.f32 %f0, 0f00000000;
+             setp.eq.u32 %p0, %r0, 0;
+             @!%p0 bra L_SKIP;
+             elect.sync _|%p0, 0xffffffff;
+             L_SKIP: mul.wide.u32 %rd1, %r0, 4;
+             add.u64 %rd1, %rd0, %rd1;
+             st.global.f32 [%rd1], %f0;
+             ret;"
+                .into(),
+        );
+        assert!(diverged.is_err(), "diverged warp reaching elect.sync must fail");
+    }
 }

@@ -2020,7 +2020,10 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
         // non-issuer threads (`tid != 0`) so delayed producer warps cannot deadlock on recycled
         // `empty_bar` parity, then let thread 0 drive the `stages`-deep TMA ring.
         format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec_regs};"),
-        "@!%p_w0 bra L_H_PROD_EXIT;".into(),
+        "setp.lt.u32 %p_prod, %r_tid, 32;".into(),
+        "@!%p_prod bra L_H_PROD_EXIT;".into(),
+        "elect.sync _|%p_prod, 0xffffffff;".into(),
+        "@!%p_prod bra L_H_PROD_EXIT;".into(),
         "mov.u32 %r_chunk, %r_chunk_base;".into(),
         "mov.u32 %r_stage, 0;".into(),
         "mov.u32 %r_phase, 0;".into(),

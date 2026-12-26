@@ -516,6 +516,11 @@ impl<'a> Program<'a> {
                 uses.push(pred);
                 Guard { pred, negated: g.negated }
             });
+            if guard.is_some() && matches!(inst, PtxInst::TmaLoad { .. }) {
+                return Err(format!(
+                    "`{stmt}` carries a per-instruction predicate; wrap TMA copies in a single-lane block"
+                ));
+            }
             let target = match &inst {
                 PtxInst::Bra { target } => *labels
                     .get(target.as_str())
@@ -4849,6 +4854,7 @@ impl<'a> Machine<'a> {
             | PtxInst::Bra { .. }
             | PtxInst::Shfl { .. }
             | PtxInst::VoteBallot { .. }
+            | PtxInst::ElectSync { .. }
             | PtxInst::BarWarpSync { .. }
             | PtxInst::LdMatrix { .. }
             | PtxInst::MmaSync { .. }
@@ -4909,6 +4915,15 @@ impl<'a> Machine<'a> {
                 let out = packed((0..LANES).map(|lane| regs.get(*pred, lane)), 1);
                 regs.fill(*dst, ALL_LANES, out);
                 regs.note_uniform(*dst);
+            }
+            PtxInst::ElectSync { dst, pred, mask } => {
+                self.full_mask(c, w, mask)?;
+                let regs = &mut self.ctas[c].warps[w].regs;
+                if let Some(d) = dst {
+                    regs.fill(*d, ALL_LANES, Val::known(0));
+                    regs.note_uniform(*d);
+                }
+                regs.put(*pred, ALL_LANES, Out::Bits(1));
             }
             PtxInst::BarWarpSync { mask } => {
                 self.full_mask(c, w, mask)?;

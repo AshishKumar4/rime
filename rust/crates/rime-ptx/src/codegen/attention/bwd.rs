@@ -38,7 +38,8 @@ use crate::codegen::prefetch::{
     Copies, Emit, StepRing, Walk, emit_shared_ring, emit_shared_ring_walks, insert_tmem_free, with_ring_registers,
 };
 use crate::codegen::tma::{
-    emit_smem_ld_addr, emit_tma_tile_atoms, target_reduces_vectors, tma_atom_bytes, tma_atom_subtile_offset,
+    emit_elected_tma_issue, emit_smem_ld_addr, emit_tma_tile_atoms, target_reduces_vectors, tma_atom_bytes,
+    tma_atom_subtile_offset,
 };
 
 const LN2_F32_HEX: &str = "0f3F317218";
@@ -1575,10 +1576,9 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         "setp.eq.u32 %p_acc_one, %r_tid, %r_tid;".into(),
         "setp.lt.u32 %p_acc_kv, %r_tid, 0;".into(),
         "setp.eq.u32 %p_mma, %r_tid, 32;".into(),
-        // Load stationary K and V once via TMA.
-        format!("@%p_w0 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + {kv_bar_off}], {kv_tx_bytes};"),
     ]);
-    emit_key_tiles(&mut body, spec, (d_swizzle, v_swizzle), &format!("%r_smem32 + {kv_bar_off}"));
+    // Load stationary K and V once via TMA.
+    emit_key_tiles(&mut body, spec, (d_swizzle, v_swizzle), &format!("%r_smem32 + {kv_bar_off}"), kv_tx_bytes);
     let skip_bits = bwd_skips_bits(spec);
     let active_q_off = skip_bits.then_some(skip_smem.active_q_off);
     emit_tile_count(&mut body, spec, threads_per_block, slots_off);
@@ -1587,8 +1587,11 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     let load_tile = |body: &mut Vec<String>, done: &str| {
         // Loads query tile `%r_load_tile`, if there is one, into stage `%r_load_stage`.
         body.extend([
+            "setp.lt.u32 %p_loads, %r_tid, 32;".into(),
+            format!("@!%p_loads bra {done};"),
+            "elect.sync _|%p_loads, 0xffffffff;".into(),
+            format!("@!%p_loads bra {done};"),
             "setp.lt.u32 %p_loads, %r_load_tile, %r_tiles;".into(),
-            "and.pred %p_loads, %p_loads, %p_w0;".into(),
             format!("@!%p_loads bra {done};"),
             format!("mad.lo.u32 %r_load_slot, %r_load_stage, {}, %r_q_slots;", ring.stage_stride),
             format!("add.u32 %r_load_do, %r_load_slot, {q_slot};"),
@@ -3287,49 +3290,58 @@ fn emit_softcap_constants(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     body.extend(["ld.param.f32 %f_cap, [softcap_val];".into(), "mul.f32 %f_cap, %f_cap, 0f3FB8AA3B;".into()]);
 }
 
-/// Loads the CTA's tile of keys (`head_cols` wide) and of values (`value_cols` wide) by TMA from thread 0, completing
-/// `bar`: the columns past a narrower head the tensor fills with zeros.
-fn emit_key_tiles(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (k_swz, v_swz): (SwizzleMode, SwizzleMode), bar: &str) {
-    for (slot, map, width, swizzle) in
-        [("%r_k_addr", "%rd_tmap_k", spec.head_cols(), k_swz), ("%r_v_addr", "%rd_tmap_v", spec.value_cols(), v_swz)]
-    {
-        emit_tma_tile_atoms(
-            body,
-            spec.dtype,
-            swizzle,
-            width,
-            spec.block_kv,
-            slot,
-            map,
-            surface::tile_rows(spec, "%r_kv_base", "%r_bid_kv", "%r_kv_head"),
-            bar,
-        );
-    }
+/// Loads the CTA's tile of keys (`head_cols` wide) and of values (`value_cols` wide) by TMA from warp 0's elected
+/// lane, completing `bar`: the columns past a narrower head the tensor fills with zeros.
+fn emit_key_tiles(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    (k_swz, v_swz): (SwizzleMode, SwizzleMode),
+    bar: &str,
+    tx_bytes: u32,
+) {
+    emit_elected_tma_issue(body, "%p_done", "L_KV_ISSUED", false, |body| {
+        body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [{bar}], {tx_bytes};"));
+        for (slot, map, width, swizzle) in
+            [("%r_k_addr", "%rd_tmap_k", spec.head_cols(), k_swz), ("%r_v_addr", "%rd_tmap_v", spec.value_cols(), v_swz)]
+        {
+            emit_tma_tile_atoms(
+                body,
+                spec.dtype,
+                swizzle,
+                width,
+                spec.block_kv,
+                slot,
+                map,
+                surface::tile_rows(spec, "%r_kv_base", "%r_bid_kv", "%r_kv_head"),
+                bar,
+            );
+        }
+    });
 }
 
-/// Loads the tiles a backward's walk of the keys holds (`AttentionCodegenSpec::walks_keys`) by TMA from thread 0,
-/// completing `bar`: its query tile (`%r_q_addr`) and their output gradient (`%r_do_addr`, of its own words, `grad_tile`),
-/// from token `%r_q` of head `%r_bid_bh`.
+/// Loads the tiles a backward's walk of the keys holds (`AttentionCodegenSpec::walks_keys`) by TMA from warp 0's
+/// elected lane, completing `bar`: its query tile (`%r_q_addr`) and their output gradient (`%r_do_addr`, of its own
+/// words, `grad_tile`), from token `%r_q` of head `%r_bid_bh`.
 fn emit_held_query_tiles(body: &mut Vec<String>, spec: &AttentionCodegenSpec, bar: &str) {
     let grad = grad_tile(spec).0;
     let tiles = [("%r_q_addr", "%rd_tmap_q", spec.dtype, spec.head_cols()), ("%r_do_addr", "%rd_tmap_do", grad, spec.value_cols())];
     let bytes: u32 = tiles.iter().map(|&(_, _, dtype, width)| dtype.checked_tile_bytes(spec.block_q * width).unwrap_or(0)).sum();
-    body.extend(["setp.ne.u32 %p_done, %r_tid, 0;".into(), "@%p_done bra L_HELD_ISSUED;".into()]);
-    body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [{bar}], {bytes};"));
-    for (slot, map, dtype, width) in tiles {
-        emit_tma_tile_atoms(
-            body,
-            dtype,
-            effective_local_swizzle(dtype, width, spec.swizzle),
-            width,
-            spec.block_q,
-            slot,
-            map,
-            surface::tile_rows(spec, "%r_q", "%r_bid_bh", "%r_q_head"),
-            bar,
-        );
-    }
-    body.push("L_HELD_ISSUED:".into());
+    emit_elected_tma_issue(body, "%p_done", "L_HELD_ISSUED", false, |body| {
+        body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [{bar}], {bytes};"));
+        for (slot, map, dtype, width) in tiles {
+            emit_tma_tile_atoms(
+                body,
+                dtype,
+                effective_local_swizzle(dtype, width, spec.swizzle),
+                width,
+                spec.block_q,
+                slot,
+                map,
+                surface::tile_rows(spec, "%r_q", "%r_bid_bh", "%r_q_head"),
+                bar,
+            );
+        }
+    });
 }
 
 /// The bytes a row of a walk of the keys' fp32 tile of `dQ` takes in shared memory (`emit_query_grads_out`): its
@@ -3781,10 +3793,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         emit_held_query_tiles(&mut body, spec, &format!("%r_smem32 + {kv_bar_off}"));
     } else {
         zero(&mut body, "%f_dv", dv_regs);
-        body.push(format!(
-            "@%p_w0 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + {kv_bar_off}], {kv_tx_bytes};"
-        ));
-        emit_key_tiles(&mut body, spec, (d_swizzle, v_swizzle), &format!("%r_smem32 + {kv_bar_off}"));
+        emit_key_tiles(&mut body, spec, (d_swizzle, v_swizzle), &format!("%r_smem32 + {kv_bar_off}"), kv_tx_bytes);
     }
     // Each row's statistics, its `LSE` (and `D` where the walk makes `dS`), and an fp32 output gradient's halves: a
     // step's, or once where the CTA holds its queries.
@@ -4818,10 +4827,7 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
         if keys_walk {
             emit_held_query_tiles(&mut body, spec, &format!("%r_smem32 + {kv_bar_off}"));
         } else {
-            body.push(format!(
-                "@%p_w0 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + {kv_bar_off}], {kv_tx_bytes};"
-            ));
-            emit_key_tiles(&mut body, spec, (d_swizzle, v_swizzle), &format!("%r_smem32 + {kv_bar_off}"));
+            emit_key_tiles(&mut body, spec, (d_swizzle, v_swizzle), &format!("%r_smem32 + {kv_bar_off}"), kv_tx_bytes);
         }
     } else if keys_walk {
         // The query tile and its output gradient the CTA holds, a group of copies ahead of its ring's.

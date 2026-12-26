@@ -778,6 +778,7 @@ pub enum PtxInst<R = Reg> {
     // --- collectives --------------------------------------------------------------------------
     Shfl { mode: ShflMode, dst: R, src: R, lane: Operand<R>, limit: Operand<R>, mask: Operand<R> },
     VoteBallot { dst: R, pred: R, mask: Operand<R> },
+    ElectSync { dst: Option<R>, pred: R, mask: Operand<R> },
     BarWarpSync { mask: Operand<R> },
     /// `bar.sync id` over the whole CTA, or over the first `threads` arrivals.
     BarSync { id: u32, threads: Option<u32> },
@@ -973,6 +974,10 @@ impl<R> PtxInst<R> {
                 let (pred, mask) = (f(Use, pred), mask.map(f));
                 PtxInst::VoteBallot { dst: f(Def, dst), pred, mask }
             }
+            Self::ElectSync { dst, pred, mask } => {
+                let mask = mask.map(f);
+                PtxInst::ElectSync { dst: dst.as_ref().map(|d| f(Def, d)), pred: f(Def, pred), mask }
+            }
             Self::BarWarpSync { mask } => PtxInst::BarWarpSync { mask: mask.map(f) },
             Self::BarSync { id, threads } => PtxInst::BarSync { id: *id, threads: *threads },
             Self::LdMatrix { trans, dst, addr } => {
@@ -1140,7 +1145,7 @@ impl<R> PtxInst<R> {
             Self::LoadAcquireU32 { addr, .. } => vec![&mut addr.base],
             Self::AtomGlobalCas { addr, old, new, .. } => vec![&mut addr.base, old, new],
             Self::Shfl { lane, limit, mask, .. } => vec![lane, limit, mask],
-            Self::VoteBallot { mask, .. } | Self::BarWarpSync { mask } => vec![mask],
+            Self::VoteBallot { mask, .. } | Self::ElectSync { mask, .. } | Self::BarWarpSync { mask } => vec![mask],
             Self::MmaSync { scales, .. } => {
                 let scales = scales.iter_mut().flat_map(|scales| scales.iter_mut());
                 scales.flat_map(|(scale, index)| once(scale).chain(index)).collect()
@@ -1248,6 +1253,7 @@ impl<R> PtxInst<R> {
             self,
             Self::Shfl { .. }
                 | Self::VoteBallot { .. }
+                | Self::ElectSync { .. }
                 | Self::BarWarpSync { .. }
                 | Self::LdMatrix { .. }
                 | Self::MmaSync { .. }
@@ -1299,6 +1305,7 @@ impl<R> PtxInst<R> {
             Self::StoreReleaseU32 { .. } => "st.release.gpu.global.u32".into(),
             Self::Shfl { mode, .. } => format!("shfl.sync.{}.b32", mode.text()),
             Self::VoteBallot { .. } => "vote.sync.ballot.b32".into(),
+            Self::ElectSync { .. } => "elect.sync".into(),
             Self::BarWarpSync { .. } => "bar.warp.sync".into(),
             Self::BarSync { .. } => "bar.sync".into(),
             Self::LdMatrix { trans, dst, .. } => format!(
@@ -1447,6 +1454,8 @@ impl<R: Display> Display for PtxInst<R> {
                 write!(f, " {dst}, {src}, {lane}, {limit}, {mask}")
             }
             Self::VoteBallot { dst, pred, mask } => write!(f, " {dst}, {pred}, {mask}"),
+            Self::ElectSync { dst: None, pred, mask } => write!(f, " _|{pred}, {mask}"),
+            Self::ElectSync { dst: Some(dst), pred, mask } => write!(f, " {dst}|{pred}, {mask}"),
             Self::BarWarpSync { mask } => write!(f, " {mask}"),
             Self::BarSync { id, threads: None } => write!(f, " {id}"),
             Self::BarSync { id, threads: Some(threads) } => write!(f, " {id}, {threads}"),
@@ -1589,6 +1598,8 @@ enum Arg {
     /// `[%map, {coords}]`
     Tile(Reg, Vec<Operand>),
     Tuple(Vec<Operand>),
+    /// `d|p` or `_|p`
+    Pair(Option<Reg>, Reg),
     /// `_`
     Discard,
 }
@@ -1625,6 +1636,10 @@ fn parse_arg(token: &str) -> Option<Arg> {
         let base = parse_operand(base)?;
         return matches!(base, Operand::Reg(_) | Operand::Symbol(_))
             .then_some(Arg::Addr(Addr { base, offset }));
+    }
+    if let Some((left, right)) = token.split_once('|') {
+        let dst = if left == "_" { None } else { Some(parse_reg(left)?) };
+        return Some(Arg::Pair(dst, parse_reg(right)?));
     }
     parse_operand(token).map(Arg::Plain)
 }
@@ -1695,6 +1710,13 @@ impl Args {
 
     fn discard(&mut self) -> Option<()> {
         matches!(self.left.next()?, Arg::Discard).then_some(())
+    }
+
+    fn pair(&mut self) -> Option<(Option<Reg>, Reg)> {
+        match self.left.next()? {
+            Arg::Pair(dst, pred) => Some((dst, pred)),
+            _ => None,
+        }
     }
 
     /// The remaining operands, all plain.
@@ -2003,6 +2025,10 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
             pred: args.reg()?,
             mask: args.operand()?,
         }),
+        (_, "elect.sync") => {
+            let (dst, pred) = args.pair()?;
+            Some(PtxInst::ElectSync { dst, pred, mask: args.operand()? })
+        }
         (_, "bar.warp.sync") => Some(PtxInst::BarWarpSync { mask: args.operand()? }),
         (_, "bar.sync") => Some(PtxInst::BarSync {
             id: args.count()?,

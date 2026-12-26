@@ -114,10 +114,16 @@ impl StepRing<'_> {
 
     /// Loads step `%r_ring_step`, if there is one, into the current stage.
     fn emit_load(&self, body: &mut Vec<String>, copies: Copies<'_>, load: EmitLoad<'_>, suffix: &str) {
-        body.push(format!("setp.lt.u32 %p_ring_skip, %r_ring_step, {};", self.steps));
         if matches!(copies, Copies::Tma { .. }) {
-            body.push("and.pred %p_ring_skip, %p_ring_skip, %p_t0;".into());
+            body.extend([
+                "mov.u32 %r_ring_next, %tid.x;".into(),
+                "setp.lt.u32 %p_ring_skip, %r_ring_next, 32;".into(),
+                format!("@!%p_ring_skip bra L_LOADED_{suffix};"),
+                "elect.sync _|%p_ring_skip, 0xffffffff;".into(),
+                format!("@!%p_ring_skip bra L_LOADED_{suffix};"),
+            ]);
         }
+        body.push(format!("setp.lt.u32 %p_ring_skip, %r_ring_step, {};", self.steps));
         body.push(format!("@!%p_ring_skip bra L_LOADED_{suffix};"));
         load(body, "%r_ring_step", suffix);
         body.push(format!("L_LOADED_{suffix}:"));
@@ -315,7 +321,12 @@ pub(crate) fn emit_producer(
     load: EmitIssue<'_>,
 ) -> Vec<Ring> {
     if staging.is_empty() {
-        body.push("@!%p_t0 bra L_PROD_EXIT;".into());
+        body.extend([
+            "setp.lt.u32 %p_t0, %r_tid, 32;".into(),
+            "@!%p_t0 bra L_PROD_EXIT;".into(),
+            "elect.sync _|%p_t0, 0xffffffff;".into(),
+            "@!%p_t0 bra L_PROD_EXIT;".into(),
+        ]);
         WsRing::start(body);
         return vec![ws.produce(body, ("PROD", "L_PROD_K", "L_PROD_EXIT"), Arrival::Transactions(bytes), load)];
     }

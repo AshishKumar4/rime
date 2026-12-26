@@ -6807,7 +6807,7 @@ def codegen.attention.plan.tensor_cores_take_decode
   | codegen.ir.MmaDType.MxFp4 => ok false
 
 /-- [rime_ptx::codegen::prefetch::CP_ASYNC_PENDING]
-    Source: 'crates/rime-ptx/src/codegen/prefetch.rs', lines 342:0-342:43 -/
+    Source: 'crates/rime-ptx/src/codegen/prefetch.rs', lines 353:0-353:43 -/
 @[global_simps, irreducible]
 def codegen.prefetch.CP_ASYNC_PENDING : Std.U32 := 7#u32
 
