@@ -5,7 +5,7 @@ use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, GRADIENTS_MADE, AttentionScheduleKind,
     AttentionSurface, Bias, Carried, DecodeMergeSpec, checked_tile_cols, Dropout, FlashDecodeSpec, CodeKind, CodeScales, Codes, Gate, GateAct, KeyCache, KeySpans, Pages,
     QsaAttentionSpec, QueryPrologue, Rope, RopePullback, Rounds, Sinks, derive_attention_plan, emit_attention_ptx, emit_decode_merge_ptx,
-    products_family, two_passes,
+    products_family, two_passes, emit_gathered_bias_sum,
     emit_flash_decode_direct_ptx,
     emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx, emit_qsa_attention_fwd_ptx,
 };
@@ -13,7 +13,7 @@ use rime_ptx::codegen::gemm::derive_gemm_swizzle;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use rime_ptx::codegen::reduction::ReductionIoDType;
-use rime_runtime::{BufferDType, Gpu, Scalar, Stream, Tensor};
+use rime_runtime::{BufferDType, Gpu, Scalar, Step, Stream, Tensor, Value};
 
 use crate::common::load;
 use crate::{assert_near, device, sizes, upload, values};
@@ -923,6 +923,89 @@ impl Reference<'_> {
             }
         }
         (along, [dq, dk, dv], dlogit)
+    }
+}
+
+/// A deterministic backward of a bias that batch rows or heads share: its two passes gather each batch row's and query
+/// head's part of the bias's gradient in their launch's scratch, and the launch after them adds those into the gradient's
+/// zeros in their order (`AttentionSurface::gathers_bias_grads`, `emit_gathered_bias_sum`). Every gradient against
+/// 64-bit arithmetic, the same bits run after run: a key's bias of each head, a dense one of each batch row, and a band of
+/// each head's queries.
+#[test]
+fn a_deterministic_call_sums_a_shared_bias_gradient_in_order() {
+    let (gpu, mut stream, target_sm) = device();
+    let call = Call { layout: AttentionLayout::Bshd, batch: 2, heads: 4, kv_heads: 2, queries: 160, keys: 160, width: 64, value_width: 64 };
+    let (b, h, sq, sk, d) = (call.batch, call.heads, call.queries, call.keys, call.width);
+    let [q_host, k_host, v_host, cotangent] =
+        [(b * sq * h, 1), (b * sk * call.kv_heads, 2), (b * sk * call.kv_heads, 5), (b * sq * h, 9)].map(|(rows, seed)| filled(rows * d, seed));
+    let [q, k, v, d_out] = [(h, sq, &q_host), (call.kv_heads, sk, &k_host), (call.kv_heads, sk, &v_host), (h, sq, &cotangent)]
+        .map(|(heads, tokens, values)| upload(&gpu, &mut stream, &call.dims(heads, tokens, d), values));
+    let (q_wide, k_wide, v_wide) = (wide(&q_host), wide(&k_host), wide(&v_host));
+    // Every key, as the surface's kernels take them (`surface_spec`).
+    let sees = |_: usize, _: usize, _: usize| true;
+    let scale = Scalar::F32((scale_of(d) * std::f64::consts::LOG2_E) as f32);
+    let forms = [
+        Bias::Key { rows: false, heads: true },
+        Bias::Dense { rows: true, heads: false },
+        Bias::Band { width: BAND as u32, rows: false, heads: true, queries: true, origin_rows: false },
+    ];
+    for form in forms {
+        let bias = BiasCase::new(form, call);
+        let bias_of = |row: usize, head: usize, query: usize, key: usize| bias.of(row, head, query, key);
+        let reference = Reference {
+            call,
+            sees: &sees,
+            initial: &|_, _, _| None,
+            values: &v_wide,
+            value_heads_width: d,
+            bias: &bias_of,
+            fill: None,
+            cap: None,
+            drop: &|_, _, _, _| 1.0,
+            scales: &|_, _, _, _| 1.0,
+            rounds: None,
+        };
+        let (weights, out, sums) = reference.forward(&q_wide, &k_wide);
+        let (along, grads, dlogit) = reference.backward([&q_wide, &k_wide], (&weights, &out), &wide(&cotangent));
+        let surface = AttentionSurface { layout: AttentionLayout::Bshd, bias: Some(form), bias_grads: true, deterministic: true, ..AttentionSurface::default() };
+        let [queries_pass, keys_pass] = [AttentionDirection::BackwardDq, AttentionDirection::BackwardDkvDq]
+            .map(|direction| load(&gpu, &surface_kernel(target_sm, direction, call, (surface, false), false)));
+        // Rows of the bias's terms for each batch row and head: a dense bias's and a band's of each query.
+        let (dims, _) = &bias.terms[0];
+        let (queries, terms) = if dims.len() == 4 { (dims[2], dims[3]) } else { (1, dims[2]) };
+        let sum = emit_gathered_bias_sum(form, (b as u32, h as u32), (queries as u32, terms as u32), &sizes(dims), target_sm);
+        let sum = load(&gpu, &sum.unwrap());
+        let stats = |stream: &mut Stream, values: &[f32]| gpu.from_host(stream, BufferDType::F32, &call.stats(), values).unwrap();
+        let lse = stats(&mut stream, &sums.iter().map(|x| *x as f32).collect::<Vec<f32>>());
+        let tail = stats(&mut stream, &tail_of(&sums));
+        let along = stats(&mut stream, &along.iter().map(|x| *x as f32).collect::<Vec<f32>>());
+        let operands = bias.operands(&gpu, &mut stream);
+        let mut runs: Vec<[Vec<f32>; 4]> = Vec::new();
+        for _ in 0..2 {
+            let zeros = |stream: &mut Stream, dims: &[u64]| gpu.zeros(stream, BufferDType::F32, dims).unwrap();
+            let made = [(h, sq), (call.kv_heads, sk), (call.kv_heads, sk)].map(|(heads, tokens)| zeros(&mut stream, &call.dims(heads, tokens, d)));
+            let dbias = zeros(&mut stream, &sizes(dims));
+            let mut step = Step::new();
+            let args: Vec<Value> = [&q, &k, &v, &d_out, &lse, &tail, &along].into_iter().chain(&operands).map(|tensor| step.tensor(tensor)).collect();
+            let [dq, dk, dv] = made.each_ref().map(|tensor| step.tensor(tensor));
+            let gradient = step.tensor(&dbias);
+            let gathered = step.workspace(BufferDType::F32, &[(b * h * queries * terms) as u64]).unwrap();
+            step.zero(gathered).unwrap();
+            step.launch_with_scratch(&queries_pass, &args, &[dq], &[(gathered, 0)], &[scale]).unwrap();
+            step.launch_with_scratch(&keys_pass, &args, &[dk, dv], &[(gathered, 0)], &[scale]).unwrap();
+            step.launch_with_scratch(&sum, &[gradient], &[gradient], &[(gathered, 0)], &[]).unwrap();
+            let mut graph = gpu.compile(&mut stream, step).unwrap();
+            stream.replay(&mut graph).unwrap();
+            stream.synchronize().unwrap();
+            let [dq, dk, dv] = made.each_ref().map(|tensor| values(&mut stream, tensor));
+            runs.push([dq, dk, dv, values(&mut stream, &dbias)]);
+        }
+        let want = [grads[0].clone(), grads[1].clone(), grads[2].clone(), bias.grads(call, &dlogit).remove(0)];
+        for (at, name) in ["dq", "dk", "dv", "dbias"].into_iter().enumerate() {
+            assert_near(&format!("{form:?} {name}"), &runs[0][at], &want[at], 0.02);
+            let same = runs[0][at].iter().zip(&runs[1][at]).all(|(first, again)| first.to_bits() == again.to_bits());
+            assert!(same, "{form:?}: a deterministic call's {name} differs between runs");
+        }
     }
 }
 
