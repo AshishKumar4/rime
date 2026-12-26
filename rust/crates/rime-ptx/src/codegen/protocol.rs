@@ -890,67 +890,52 @@ fn grows_with_operands(spec: &FormalScratchSpec, abi: &FormalKernelAbi) -> bool 
     extents > 0 && widths <= 1
 }
 
-/// Strictly validates the 4-factor per-key-tile gathered band scratch `[Fixed(4 * W), B, (Hq), CeilDivArgDim]`:
-/// - `Fixed(4 * W)` matches `dims[3] == Fixed(W)` of an actual rank-4 F32 operand with `dims[2] == Fixed(1)`
-///   (query-shared band bias `[B|1, H|1, 1, W]`).
-/// - `CeilDivArgDim { arg, dim, div }` has `div > 0`, valid in-rank `(arg, dim)`, and matches `abi.grid_rules[0]`'s
-///   key-tile `CeilDivArgDim { arg, dim, div, .. }`.
-/// - All remaining non-`One` factors are in-rank `ArgDim`s (at least one, for batch / head slices).
+/// Strictly validates the 4-factor per-key-tile gathered band scratch emitted by `attention::gathered_bias_grads`:
+/// - BSHD (`Q` rank 4): `[Fixed(4 * W), ArgDim(Q, 0), ArgDim(Q, 2), CeilDivArgDim(K, 1, div)]`
+/// - BHSD (`Q` rank 3): `[Fixed(4 * W), ArgDim(Q, 0), CeilDivArgDim(K, 1, div), One]`
+/// where `div > 0` matches `abi.grid_rules[0]` (`CeilDivArgDim { arg: 1, dim: 1, div, mul >= 1 }`) and `W` matches
+/// `dims[3] == Fixed(W)` of an actual rank-4 F32 operand with `dims[2] == Fixed(1)` (query-shared band bias).
 fn is_gathered_band_scratch(spec: &FormalScratchSpec, abi: &FormalKernelAbi) -> bool {
     use crate::codegen::abi::{GridDimRule, dtype_bit};
     use crate::codegen::tma::BufferDType;
 
-    let f32_mask = dtype_bit(BufferDType::F32);
-    let mut fixed_bytes: Option<u64> = None;
-    let mut tile_factor: Option<(u8, u8, u32)> = None;
-    let mut arg_dims = 0u32;
-    for factor in spec.size_factors {
-        match factor {
-            ScratchFactor::One => {}
-            ScratchFactor::ArgDim { arg, dim } => {
-                let Some(arg_spec) = abi.arg_specs.get(usize::from(arg)) else {
-                    return false;
-                };
-                if !arg_spec.rank.is_some_and(|rank| dim < rank) {
-                    return false;
-                }
-                arg_dims += 1;
-            }
-            ScratchFactor::CeilDivArgDim { arg, dim, div } => {
-                if tile_factor.is_some() || div == 0 {
-                    return false;
-                }
-                let Some(arg_spec) = abi.arg_specs.get(usize::from(arg)) else {
-                    return false;
-                };
-                if !arg_spec.rank.is_some_and(|rank| dim < rank) {
-                    return false;
-                }
-                tile_factor = Some((arg, dim, div));
-            }
-            ScratchFactor::Fixed(bytes) => {
-                if fixed_bytes.is_some() || bytes == 0 || !bytes.is_multiple_of(4) {
-                    return false;
-                }
-                fixed_bytes = Some(bytes);
-            }
-            _ => return false,
-        }
-    }
-    let (Some(bytes), Some((t_arg, t_dim, t_div))) = (fixed_bytes, tile_factor) else {
+    let q_rank = abi.arg_specs.first().and_then(|a| a.rank);
+    let k_ok = abi.arg_specs.get(1).and_then(|a| a.rank).is_some_and(|r| r >= 2);
+    if !k_ok {
         return false;
+    }
+    let (bytes, div) = match (q_rank, spec.size_factors) {
+        (
+            Some(4),
+            [
+                ScratchFactor::Fixed(bytes),
+                ScratchFactor::ArgDim { arg: 0, dim: 0 },
+                ScratchFactor::ArgDim { arg: 0, dim: 2 },
+                ScratchFactor::CeilDivArgDim { arg: 1, dim: 1, div },
+            ],
+        )
+        | (
+            Some(3),
+            [
+                ScratchFactor::Fixed(bytes),
+                ScratchFactor::ArgDim { arg: 0, dim: 0 },
+                ScratchFactor::CeilDivArgDim { arg: 1, dim: 1, div },
+                ScratchFactor::One,
+            ],
+        ) => (bytes, div),
+        _ => return false,
     };
-    if arg_dims == 0 {
+    if bytes == 0 || !bytes.is_multiple_of(4) || div == 0 {
         return false;
     }
     let matches_grid_x = matches!(
         abi.grid_rules[0],
-        GridDimRule::CeilDivArgDim { arg, dim, div, mul }
-            if arg == t_arg && dim == t_dim && div == t_div && mul >= 1
+        GridDimRule::CeilDivArgDim { arg: 1, dim: 1, div: g_div, mul } if g_div == div && mul >= 1
     );
     if !matches_grid_x {
         return false;
     }
+    let f32_mask = dtype_bit(BufferDType::F32);
     let width = bytes / 4;
     abi.arg_specs.iter().any(|arg| {
         arg.dtype_mask == f32_mask
@@ -5453,5 +5438,14 @@ mod tests {
         let mut per_query = abi.clone();
         per_query.arg_specs[band_arg].dims[2] = DimConstraint::AnyPos;
         assert!(!grows_with_operands(scratch, &per_query), "per-query band operand must not qualify");
+
+        // 4. Dropping Hq (`size_factors[2] = One`) on rank-4 BSHD or replacing Q's batch with the band's singleton axis must be rejected.
+        let mut dropped_hq = *scratch;
+        dropped_hq.size_factors[2] = ScratchFactor::One;
+        assert!(!grows_with_operands(&dropped_hq, abi), "dropping Hq on rank-4 BSHD must not qualify");
+
+        let mut singleton_batch = *scratch;
+        singleton_batch.size_factors[1] = ScratchFactor::ArgDim { arg: band_arg as u8, dim: 0 };
+        assert!(!grows_with_operands(&singleton_batch, abi), "band singleton batch axis must not replace Q[0]");
     }
 }
