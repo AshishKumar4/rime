@@ -254,7 +254,9 @@ impl Times {
         let mut early = vec![false; steps.len()];
         for (nth, step) in steps.iter().enumerate() {
             let made = |tensor: &usize| is_own(tensor) && wrote(tensor).len() == 1 && !accesses.read(*tensor).contains(&nth);
-            early[nth] = !matches!(step.action, Action::Loop { .. })
+            // A receive consumes the next message even if its value is used
+            // twice. Its send and every step that depends on it stay ordered.
+            early[nth] = !matches!(step.action, Action::Loop { .. } | Action::Transfer { .. })
                 && latest[nth] - soonest[nth] > 2.0 * takes[nth]
                 && step.writes.iter().all(made)
                 && step.reads.iter().all(|tensor| wrote(tensor).iter().filter(|by| **by < nth).all(|by| early[*by]));

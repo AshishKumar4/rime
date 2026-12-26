@@ -1280,6 +1280,30 @@ theorem accepted_undisturbed (p : Program) (plan : Plan) (hfit : Fits p) :
     ⟨fun _ _ _ _ _ _ hab ha hb hshare => (hr.mp hok).undisturbed hs hab ha hb hshare,
       fun _ _ hx h1 h2 => (hr.mp hok).written_before hs hx h1 h2⟩
 
+/-- A producer gives its result to a later consumer. In particular a callback
+can give a token to a join or to another callback. Tensor identity carries the
+dependency even if the token occupies no bytes in the workspace. -/
+def Gives (p : Program) (i j : ℕ) : Prop :=
+  i < j ∧ ∃ x ∈ touches p i, ∃ y ∈ touches p j,
+    writesAll x = true ∧ reads y = true ∧ x.tensor = y.tensor
+
+/-- Every producer in a chain of tokens has completed before the final
+consumer may run. This includes every incoming chain of an after-all join
+and holds even if intermediate operations take zero time. -/
+theorem accepted_tokens (p : Program) (plan : Plan) (hfit : Fits p) :
+    check.check p plan ⦃ r => r = .Ok () → ∀ t s, Respects t (Waits plan) s →
+      ∀ i j, Before (Gives p) i j → s i + t.done i ≤ s j ⦄ := by
+  refine WP.spec_mono (check_spec p plan hfit) ?_
+  intro r hr hok t s hs i j chain
+  have edge : ∀ a b, Gives p a b → Needs p a b := by
+    rintro a b ⟨lt, x, hx, y, hy, hw, _, same⟩
+    exact ⟨lt, touches_lt hy, x, hx, y, hy, .inl (writes_of_all hw), .inl (by rw [same])⟩
+  have before : Before (Needs p) i j := by
+    induction chain with
+    | single h => exact .single (edge _ _ h)
+    | tail _ h ih => exact ih.tail (edge _ _ h)
+  exact (((hr.mp hok).order i j).mp before).over hs
+
 /-- **An old reader of a donated slice is done before the first write of any byte it reads.**
 The placer records read and write accesses on the backing tensor, retaining each view's interval.
 For each old reader other than the kernel's own update operand, it checks disjointness if the
