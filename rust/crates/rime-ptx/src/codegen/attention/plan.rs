@@ -137,6 +137,13 @@ pub const fn delta_of_output(is_bwd: bool, makes: BackwardMakes) -> bool {
     is_bwd && !makes.query_grads && makes.delta_of_output
 }
 
+/// Whether a backward call is the query-stationary pass (`AttentionDirection::BackwardDq`), which holds a tile of
+/// queries and walks the keys on its ring (`PrefillTileConfig::walks_keys`): makes `dQ` alone without global `dQ`
+/// reductions (`!key_grads && query_grads && !adds_query_grads && !delta_of_output`).
+pub const fn backward_walks_keys(is_bwd: bool, makes: BackwardMakes) -> bool {
+    is_bwd && !makes.key_grads && makes.query_grads && !makes.adds_query_grads && !makes.delta_of_output
+}
+
 /// Whether a call's passes of 16-bit elements, the gate's, the query prologue's and the rotations' pullback's loads and
 /// stores, take `dtype`: the 16-bit types.
 pub const fn passes_take(dtype: MmaDType) -> bool {
@@ -263,6 +270,68 @@ pub(crate) fn band_scratch_bytes(
         None => return Err(AttentionPlanError::SmemBudgetExceeded),
     };
     checked_aligned_tile_bytes(MmaDType::Tf32, elems)
+}
+
+/// Shared memory of Hopper backward's dedicated fp32 `dQ` TMA reduction buffer (`4 * local_q * head_dim`, aligned to
+/// 1024 B): allocated for non-wide 16-bit query-walks with `head_dim <= value_dim` and no `split_grads` / `ordered_band`,
+/// letting `dQ` stage and fire `cp.reduce.async.bulk.tensor.add` overlapped with `dV`+`dK` and `S_{t+1}`+`dP_{t+1}`
+/// without draining WGMMA to reuse stage `t`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hopper_dq_buf_bytes(
+    family: NvidiaIsaFamily,
+    dtype: MmaDType,
+    walks_keys: bool,
+    adds_query_grads: bool,
+    split_grads: bool,
+    ordered_band: bool,
+    local_q: u32,
+    head_dim: u32,
+    value_dim: u32,
+) -> Result<u32, AttentionPlanError> {
+    let is_hopper = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
+    if !is_hopper
+        || walks_keys
+        || !adds_query_grads
+        || split_grads
+        || ordered_band
+        || wide_heads(dtype, head_dim, value_dim)
+        || head_dim > value_dim
+    {
+        return Ok(0);
+    }
+    let elems = match local_q.checked_mul(head_dim) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    checked_aligned_tile_bytes(MmaDType::Tf32, elems)
+}
+
+/// Adds backward's optional trailing scratch (`band_scratch_bytes` + `hopper_dq_buf_bytes`) onto `base`.
+fn add_bwd_tail_smem(
+    base: u32,
+    cfg: PrefillTileConfig,
+    local_q: u32,
+) -> Result<u32, AttentionPlanError> {
+    let band = band_scratch_bytes(cfg.ordered_band, cfg.walks_keys, local_q, cfg.block_kv)?;
+    let with_band = match base.checked_add(band) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let dq_buf = hopper_dq_buf_bytes(
+        cfg.family,
+        cfg.dtype,
+        cfg.walks_keys,
+        cfg.adds_query_grads,
+        cfg.split_grads,
+        cfg.ordered_band,
+        local_q,
+        cfg.head_dim,
+        cfg.value_dim,
+    )?;
+    match with_band.checked_add(dq_buf) {
+        Some(v) => Ok(v),
+        None => Err(AttentionPlanError::SmemBudgetExceeded),
+    }
 }
 
 /// The shared memory of an fp32 output gradient's halves (`halves_tiled`), `elems` of them in `dtype`'s tiles: none
@@ -397,6 +466,7 @@ const fn overlapped_stages(family: NvidiaIsaFamily, is_bwd: bool) -> u32 {
                 3
             }
         }
+        NvidiaIsaFamily::HopperWgmmaTma if is_bwd => 3,
         _ => 2,
     }
 }
@@ -1231,6 +1301,11 @@ fn pick_qsa_tc(
     if let Some((bq, bkv, smem, tmem)) = pick_qsa_tc_tile(req, facts, is_bwd, full) {
         return Some(deepen_qsa(req, facts, is_bwd, full, bq, bkv, smem, tmem));
     }
+    if full > 2
+        && let Some((bq, bkv, smem, tmem)) = pick_qsa_tc_tile(req, facts, is_bwd, 2)
+    {
+        return Some(deepen_qsa(req, facts, is_bwd, 2, bq, bkv, smem, tmem));
+    }
     if let Some((bq, bkv, smem, tmem)) = pick_qsa_tc_tile(req, facts, is_bwd, 1) {
         return Some((1, bq, bkv, smem, tmem));
     }
@@ -1873,8 +1948,7 @@ pub const fn wide_heads(dtype: MmaDType, head_dim: u32, value_dim: u32) -> bool 
 /// a backward with `mma.sync` also holds 32, its warps in two column groups, or four where its heads are wide
 /// (`wide_heads`, `derive_prefill_resources`), and only 32 there: 64 rows' accumulators of such heads, two column groups' half
 /// of the tile's gradients a thread, leave its surfaces too few of a thread's 255 registers. Hopper's warpgroups, whose
-/// products take 64 rows, walk such a backward's queries twice instead (`bwd::hopper_passes`), each gradient's
-/// accumulators alone.
+/// products take 64 rows, split wide heads across two consumer warpgroups (`hopper_bwd_consumers`) under `setmaxnreg`.
 const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, wide: bool, rows: u32) -> bool {
     if rows == 64 {
         is_hopper || !(is_bwd && wide)
@@ -1893,6 +1967,30 @@ const fn warp_mma_takes(is_hopper: bool, dtype: MmaDType) -> bool {
         MmaDType::Bf16 | MmaDType::F16 => true,
         MmaDType::Tf32 => !is_hopper,
         MmaDType::F8E4M3 | MmaDType::F8E5M2 | MmaDType::NvFp4 | MmaDType::MxFp4 => false,
+    }
+}
+
+/// Consumer warpgroups of a Hopper backward CTA (`1` or `2`), beside its dedicated TMA producer warpgroup:
+/// two for wide heads (splitting head columns in half so `D=256` runs in a single pass under `setmaxnreg 232`) or
+/// for `block_kv == 128` query-walks (splitting keys 64 per warpgroup with zero cross-WG sync), and one otherwise.
+pub const fn hopper_bwd_consumers(walks_keys: bool, wide: bool, block_kv: u32) -> u32 {
+    if wide || (!walks_keys && block_kv == 128) { 2 } else { 1 }
+}
+
+/// Whether a non-Blackwell backward key tile `block_kv` is legal for `local_q` query rows:
+/// Hopper supports `64` (1 WG, or 2 col-split WGs for wide heads) and `128` (2 KV-split WGs when `!wide`);
+/// `mma.sync` stays square (`block_kv == local_q`).
+const fn backward_kv_ok(is_hopper: bool, wide: bool, local_q: u32, block_kv: u32) -> bool {
+    if is_hopper {
+        if block_kv == 64 {
+            true
+        } else if block_kv == 128 {
+            !wide
+        } else {
+            false
+        }
+    } else {
+        block_kv == local_q
     }
 }
 
@@ -1949,15 +2047,13 @@ const fn warp_mma_takes(is_hopper: bool, dtype: MmaDType) -> bool {
         if !warp_mma_takes(is_hopper, dtype) {
             return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
         }
-        if uses_cta_group_2 || !warpgroups_hold(is_hopper, is_bwd, wide_heads(dtype, head_dim, value_dim), local_q) {
+        let wide = wide_heads(dtype, head_dim, value_dim);
+        if uses_cta_group_2 || !warpgroups_hold(is_hopper, is_bwd, wide, local_q) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
         let max_kv = if is_hopper { 256 } else { 128 };
         if is_bwd {
-            // A backward's tile is square, its warps' rows of keys those of its queries, and its heads at most 256 (its
-            // column groups take parts of them); a forward's query and key heads are the `K` of its scores, as wide as
-            // shared memory holds their tiles.
-            if block_kv != local_q || head_dim > 256 {
+            if !backward_kv_ok(is_hopper, wide, local_q, block_kv) || head_dim > 256 {
                 return Err(AttentionPlanError::TileUnsupportedOnFamily);
             }
         } else {
@@ -2091,12 +2187,8 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        // An fp32 output gradient's halves, where the products read them from tiles of their own (`halves_tiled`).
-        let halves = halves_bytes(cfg.family, cfg.dtype, cfg.split_grads, do_elems)?;
-        let s3 = match s3.checked_add(halves) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
+        // An fp32 output gradient (`split_grads`) converts in-place into its two 16-bit halves (`dhi`, `dlo`) inside
+        // its own `do_bytes` slot (`emit_halves_tiles_bar`), requiring zero extra SMEM (unblocking `D=256` gated bwd).
         // A walk of the keys writes `dQ` through an fp32 tile over the tiles it held and its ring, past the header: its
         // rows of `head_dim` words and 8 more (`bwd::query_grads_pitch`). Its CTA makes no `dV`, whose probabilities a
         // third tile would hold (`owns_probability_tile` of no key gradients).
@@ -2134,11 +2226,7 @@ fn compute_prefill_smem_for_cfg(
         } else {
             s3
         };
-        let band = band_scratch_bytes(cfg.ordered_band, cfg.walks_keys, local_q, cfg.block_kv)?;
-        match s3.checked_add(band) {
-            Some(v) => Ok(v),
-            None => Err(AttentionPlanError::SmemBudgetExceeded),
-        }
+        add_bwd_tail_smem(s3, cfg, local_q)
     } else {
         let k_elems = match local_kv.checked_mul(cfg.head_dim) {
             Some(v) => v,
@@ -2285,7 +2373,13 @@ pub fn derive_prefill_resources(
     // 64 rows and four for 32, whose accumulators then take at most 64 of a thread's registers.
     let wide = wide_heads(cfg.dtype, cfg.head_dim, cfg.value_dim);
     let threads_per_block = if cfg.is_bwd {
-        if !is_blackwell_dc && wide { 256 } else { 128 }
+        if is_hopper {
+            128 * (1 + hopper_bwd_consumers(cfg.walks_keys, wide, cfg.block_kv))
+        } else if !is_blackwell_dc && wide {
+            256
+        } else {
+            128
+        }
     } else if is_hopper {
         match value_warpgroups {
             Some(warpgroups) => 128 * (1 + warpgroups),
@@ -2339,7 +2433,7 @@ pub fn derive_prefill_resources(
             stages,
             cta_div: 1,
             one_tile: walks_one_key_tile(is_bwd, mask, block_q, block_kv),
-            walks_keys: false,
+            walks_keys: backward_walks_keys(is_bwd, makes),
             key_grads: !is_bwd || makes.key_grads,
             query_grads: !is_bwd || makes.query_grads,
             adds_query_grads: is_bwd && makes.adds_query_grads,
@@ -2383,16 +2477,22 @@ fn pick_prefill_kv(
         )?;
         return Ok((req.requested_block_kv, res));
     }
-    // A backward's tile takes as many keys as rows where they fit, else 64 where its family takes fewer keys than rows
-    // (Blackwell's: `validate_prefill_tiles`, which refuses the narrower tile elsewhere).
+    // Backward tile selection along KV:
+    // - Hopper / Blackwell: try 128 keys first (2 KV-split consumer WGs on Hopper, full N=128 tcgen05 on Blackwell),
+    //   then fall back to 64.
+    // - `mma.sync`: square (`block_q x block_q`).
     if is_bwd {
+        let first_kv = match facts.family {
+            NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem => 128,
+            _ => block_q,
+        };
         return match try_prefill_candidate(
             facts,
             true,
             req.dtype,
             req.mask,
             block_q,
-            block_q,
+            first_kv,
             req.head_dim,
             req.value_dim,
             stages,
@@ -2402,9 +2502,9 @@ fn pick_prefill_kv(
             req.makes,
             req.split_grads,
         ) {
-            Ok(res) => Ok((block_q, res)),
+            Ok(res) => Ok((first_kv, res)),
             Err(why) => {
-                if block_q == 64 {
+                if first_kv == 64 {
                     return Err(why);
                 }
                 match try_prefill_candidate(
@@ -2526,6 +2626,15 @@ fn pick_prefill(
     if !is_bwd {
         return pick_prefill_staged(req, facts, false, 0);
     }
+    if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+        return match pick_prefill_staged(req, facts, true, 128) {
+            Ok(tile) => Ok(tile),
+            Err(first_err) => match pick_prefill_staged(req, facts, true, 64) {
+                Ok(tile) => Ok(tile),
+                Err(_) => Err(first_err),
+            },
+        };
+    }
     match pick_prefill_staged(req, facts, true, 64) {
         Ok(tile) => Ok(tile),
         Err(first_err) => match pick_prefill_staged(req, facts, true, 32) {
@@ -2591,7 +2700,7 @@ fn prefill_ring_stages(
     // A stage is refilled only by a walk longer than the ring: one deeper than a stage short of its tiles holds nothing.
     // Nor deeper than `cp.async.wait_group` leaves loads on their way, where its copies are `cp.async` (an `mma.sync`
     // family's without TMA, or keys gathered on any): a deeper ring would wait on stages its products do not read.
-    let walk = walk_tiles(is_bwd, req.seq_q, req.seq_kv, block_q, block_kv);
+    let walk = walk_tiles(is_bwd && !backward_walks_keys(is_bwd, req.makes), req.seq_q, req.seq_kv, block_q, block_kv);
     let refilled = at_most(walk.saturating_sub(1), CP_ASYNC_PENDING as u64 + 1);
     match ring.step(bytes, macs, req.dtype.element_bits(), held_steps) {
         Some(step) => at_most(ring_stages(step), refilled),
@@ -2745,7 +2854,7 @@ fn check_prefill_caps(
     if !makes_take(is_bwd, req.makes, req.dtype) {
         return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
     }
-    let walks_keys = is_bwd && !delta_of_output(is_bwd, req.makes);
+    let walks_keys = is_bwd && !delta_of_output(is_bwd, req.makes) && !backward_walks_keys(is_bwd, req.makes);
     let grid_y_heads = if walks_keys {
         req.num_kv_heads
     } else {
