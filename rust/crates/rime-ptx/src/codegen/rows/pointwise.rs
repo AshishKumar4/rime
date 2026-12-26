@@ -585,6 +585,63 @@ impl MhcCollapsedOptions {
     }
 }
 
+/// Shared layout decision: elements processed per thread per vector step in `MhcCollapsedNorm`.
+pub(crate) const fn mhc_collapsed_vec_elems(spec: MhcCollapsedNormSpec) -> u32 {
+    if spec.backward {
+        if spec.streams > 8 {
+            1
+        } else if spec.streams > 4 {
+            4
+        } else {
+            16 / spec.io_dtype.element_bytes()
+        }
+    } else {
+        16 / spec.io_dtype.element_bytes()
+    }
+}
+
+/// Shared layout decision: elements processed per thread per vector step in `MhcStreamMix`.
+pub(crate) const fn mhc_stream_mix_vec_elems(spec: MhcStreamMixSpec) -> u32 {
+    if spec.streams <= 4 {
+        16 / spec.io_dtype.element_bytes()
+    } else if spec.streams <= 8 {
+        4
+    } else {
+        1
+    }
+}
+
+/// Single source of truth for `MhcCollapsedNorm` pre-epilogue value (`y_pre`) shared across
+/// forward/backward vector and scalar paths so `weight_first` rounding agrees bit-for-bit.
+fn emit_mhc_preact_f32(
+    body: &mut Vec<String>,
+    dst: &str,
+    read_reg: &str,
+    w_reg: Option<&str>,
+    opts: MhcCollapsedOptions,
+    spec: MhcCollapsedNormSpec,
+    out_dtype: ReductionIoDType,
+    has_epilogue: bool,
+) {
+    if let Some(wr) = w_reg {
+        if opts.weight_first && !spec.after_cast {
+            body.push(format!("mul.f32 {dst}, {read_reg}, {wr};"));
+            body.push(format!("mul.f32 {dst}, {dst}, %f_mult;"));
+        } else {
+            body.push(format!("mul.f32 {dst}, {read_reg}, %f_mult;"));
+            if spec.after_cast {
+                emit_round_to_io_f32(body, dst, out_dtype);
+            }
+            body.push(format!("mul.f32 {dst}, {dst}, {wr};"));
+        }
+    } else {
+        body.push(format!("mul.f32 {dst}, {read_reg}, %f_mult;"));
+        if spec.after_cast && !has_epilogue {
+            emit_round_to_io_f32(body, dst, out_dtype);
+        }
+    }
+}
+
 fn plan_mhc_collapsed_norm_inner(
     spec: MhcCollapsedNormSpec,
     opts: MhcCollapsedOptions,
@@ -1271,23 +1328,29 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                     body.push(format!("add.f32 {}, {}, 0f3f800000;", w_vec[i], w_vec[i]));
                     emit_round_to_io_f32(&mut body, w_vec[i], weight_dtype);
                 }
-                if opts.weight_first && !spec.after_cast {
-                    body.push(format!("mul.f32 {}, {}, {};", x_vec[i], x_vec[i], w_vec[i]));
-                    body.push(format!("mul.f32 {}, {}, %f_mult;", x_vec[i], x_vec[i]));
-                } else {
-                    body.push(format!("mul.f32 {}, {}, %f_mult;", x_vec[i], x_vec[i]));
-                    if spec.after_cast {
-                        emit_round_to_io_f32(&mut body, x_vec[i], out_dtype);
-                    }
-                    body.push(format!("mul.f32 {}, {}, {};", x_vec[i], x_vec[i], w_vec[i]));
-                }
+                emit_mhc_preact_f32(
+                    &mut body,
+                    x_vec[i],
+                    x_vec[i],
+                    Some(w_vec[i]),
+                    opts,
+                    spec,
+                    out_dtype,
+                    hooks.epilogue.is_some(),
+                );
             }
         } else {
             for &xr in &x_vec[..vlen] {
-                body.push(format!("mul.f32 {xr}, {xr}, %f_mult;"));
-                if spec.after_cast && hooks.epilogue.is_none() {
-                    emit_round_to_io_f32(&mut body, xr, out_dtype);
-                }
+                emit_mhc_preact_f32(
+                    &mut body,
+                    xr,
+                    xr,
+                    None,
+                    opts,
+                    spec,
+                    out_dtype,
+                    hooks.epilogue.is_some(),
+                );
             }
         }
         if let Some(ep) = hooks.epilogue {
@@ -1347,21 +1410,27 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                 body.push("add.f32 %f_w, %f_w, 0f3f800000;".into());
                 emit_round_to_io_f32(&mut body, "%f_w", weight_dtype);
             }
-            if opts.weight_first && !spec.after_cast {
-                body.push("mul.f32 %f_val, %f_val, %f_w;".into());
-                body.push("mul.f32 %f_val, %f_val, %f_mult;".into());
-            } else {
-                body.push("mul.f32 %f_val, %f_val, %f_mult;".into());
-                if spec.after_cast {
-                    emit_round_to_io_f32(&mut body, "%f_val", out_dtype);
-                }
-                body.push("mul.f32 %f_val, %f_val, %f_w;".into());
-            }
+            emit_mhc_preact_f32(
+                &mut body,
+                "%f_val",
+                "%f_val",
+                Some("%f_w"),
+                opts,
+                spec,
+                out_dtype,
+                hooks.epilogue.is_some(),
+            );
         } else {
-            body.push("mul.f32 %f_val, %f_val, %f_mult;".into());
-            if spec.after_cast && hooks.epilogue.is_none() {
-                emit_round_to_io_f32(&mut body, "%f_val", out_dtype);
-            }
+            emit_mhc_preact_f32(
+                &mut body,
+                "%f_val",
+                "%f_val",
+                None,
+                opts,
+                spec,
+                out_dtype,
+                hooks.epilogue.is_some(),
+            );
         }
         if let Some(ep) = hooks.epilogue {
             let outs = emit_program_at(
@@ -1410,19 +1479,20 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                 }
             }
             body.push("mul.f32 %f_xhat, %f_val, %f_mult;".into());
-            if hooks.epilogue.is_some() && !spec.has_weight {
-                body.push("mov.f32 %f_ypre, %f_xhat;".into());
-            }
             if spec.after_cast {
                 emit_round_to_io_f32(body, "%f_xhat", out_dtype);
             }
             if let Some(ep) = hooks.epilogue {
-                if opts.weight_first && spec.has_weight && !spec.after_cast {
-                    body.push("mul.f32 %f_ypre, %f_mult, %f_w;".into());
-                    body.push("mul.f32 %f_ypre, %f_val, %f_ypre;".into());
-                } else if spec.has_weight {
-                    body.push("mul.f32 %f_ypre, %f_xhat, %f_w;".into());
-                }
+                emit_mhc_preact_f32(
+                    body,
+                    "%f_ypre",
+                    "%f_val",
+                    spec.has_weight.then_some("%f_w"),
+                    opts,
+                    spec,
+                    out_dtype,
+                    true,
+                );
                 let outs = emit_program_at(
                     body,
                     ep,
@@ -1606,18 +1676,16 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                     if i > 0 {
                         body.push("add.u32 %r_hcol, %r_hcol, 1;".into());
                     }
-                    body.push(format!("mul.f32 %f_xhat, {xr}, %f_mult;"));
-                    if !spec.has_weight {
-                        body.push("mov.f32 %f_ypre, %f_xhat;".into());
-                    }
-                    if spec.after_cast {
-                        emit_round_to_io_f32(&mut body, "%f_xhat", out_dtype);
-                    }
-                    if opts.weight_first && spec.has_weight && !spec.after_cast {
-                        body.push(format!("mul.f32 %f_ypre, %f_mult, {wr}; mul.f32 %f_ypre, {xr}, %f_ypre;"));
-                    } else if spec.has_weight {
-                        body.push(format!("mul.f32 %f_ypre, %f_xhat, {wr};"));
-                    }
+                    emit_mhc_preact_f32(
+                        &mut body,
+                        "%f_ypre",
+                        xr,
+                        spec.has_weight.then_some(wr),
+                        opts,
+                        spec,
+                        out_dtype,
+                        true,
+                    );
                     let outs = emit_program_at(
                         &mut body,
                         ep,
@@ -1898,9 +1966,6 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                 let wr = w_vec[i];
                 let dxr = t_vec[i];
                 body.push(format!("mul.f32 %f_xhat, {xr}, %f_mult;"));
-                if hooks.epilogue.is_some() && !spec.has_weight {
-                    body.push("mov.f32 %f_ypre, %f_xhat;".into());
-                }
                 if spec.after_cast {
                     emit_round_to_io_f32(&mut body, "%f_xhat", out_dtype);
                 }
@@ -1908,11 +1973,16 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                     if i > 0 {
                         body.push("add.u32 %r_hcol, %r_hcol, 1;".into());
                     }
-                    if opts.weight_first && spec.has_weight && !spec.after_cast {
-                        body.push(format!("mul.f32 %f_ypre, %f_mult, {wr}; mul.f32 %f_ypre, {xr}, %f_ypre;"));
-                    } else if spec.has_weight {
-                        body.push(format!("mul.f32 %f_ypre, %f_xhat, {wr};"));
-                    }
+                    emit_mhc_preact_f32(
+                        &mut body,
+                        "%f_ypre",
+                        xr,
+                        spec.has_weight.then_some(wr),
+                        opts,
+                        spec,
+                        out_dtype,
+                        true,
+                    );
                     let outs = emit_program_at(
                         &mut body,
                         ep,

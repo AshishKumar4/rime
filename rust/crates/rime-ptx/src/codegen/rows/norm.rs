@@ -2324,7 +2324,8 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
     } else {
         "bar.warp.sync 0xffffffff;"
     };
-    if partial_rows > 0 && stage_cap > 0 {
+    if partial_rows > 0 {
+        // Order scalar zeroing before vectorized RMW in BOTH SMEM and GMEM partial buffers.
         body.push(bwd_sync.into());
     }
 
@@ -2970,7 +2971,8 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
         }
         body.push("L_bwd_p2_done:".into());
     }
-    if partial_rows > 0 && stage_cap > 0 && (bwd_plan.warps_per_block == 1 || is_stats_only) {
+    if partial_rows > 0 && (bwd_plan.warps_per_block == 1 || is_stats_only) {
+        // Order vectorized/scalar partial writes across persistent rows in BOTH SMEM and GMEM.
         body.push(bwd_sync.into());
     }
 

@@ -488,8 +488,8 @@ impl Stage4RowsPlan {
                         cols,
                     ))
                 }
-                Self::Router { spec, .. } if spec.threads_per_block == 0 => {
-                    Some((RowPriceSpec::Router(*spec), dim_u32(op0, 0)?, dim_u32(op0, 1)?))
+                Self::Router { spec, opts } if spec.threads_per_block == 0 => {
+                    Some((RowPriceSpec::Router(*spec, *opts), dim_u32(op0, 0)?, dim_u32(op0, 1)?))
                 }
                 Self::GatherRow { spec } if spec.threads_per_block == 0 => {
                     Some((RowPriceSpec::GatherRow(*spec), dim_u32(op1, 0)?, dim_u32(op0, 1)?))
@@ -1313,7 +1313,8 @@ impl Stage4RowsPlan {
                     let opt_flags: u8 = u8::from(opts.has_bias)
                         | (u8::from(opts.bias_in_weights) << 1)
                         | (u8::from(matches!(opts.group_score, RouterGroupScore::Max)) << 2)
-                        | (u8::from(opts.excluded_group_score_bits.is_some()) << 3);
+                        | (u8::from(opts.excluded_group_score_bits.is_some()) << 3)
+                        | (u8::from(opts.atomic_counts) << 4);
                     out.push(opt_flags);
                     push_u32(&mut out, opts.expert_groups);
                     push_u32(&mut out, opts.groups_per_token);
@@ -1918,7 +1919,7 @@ impl Stage4RowsPlan {
                         v => return Err(XlaError::Wire(format!("unknown RouterScore tag {v}"))),
                     };
                     let opt_flags = cur.read_u8()?;
-                    if (opt_flags >> 4) != 0 {
+                    if (opt_flags >> 5) != 0 {
                         return Err(XlaError::Wire(format!(
                             "unknown Router opt_flags {opt_flags:#x}"
                         )));
@@ -1946,6 +1947,7 @@ impl Stage4RowsPlan {
                         excluded_group_score_bits,
                         weight_sum_epsilon_bits,
                         weight_sum_min_bits,
+                        atomic_counts: (opt_flags & (1 << 4)) != 0,
                     };
                     if decoded.is_default() {
                         return Err(XlaError::Wire(
@@ -3299,6 +3301,8 @@ fn build_rows_plan(
                     }
                 }
             }
+            let atomic_counts = emit_counts
+                && req.operands.first().is_some_and(|op0| op0.dims.first().copied().unwrap_or(1) > 1);
             Stage4RowsPlan::Router {
                 spec: RouterSpec {
                     target_sm,
@@ -3319,6 +3323,7 @@ fn build_rows_plan(
                     excluded_group_score_bits,
                     weight_sum_epsilon_bits: weps.to_bits(),
                     weight_sum_min_bits: wmin.to_bits(),
+                    atomic_counts,
                 },
             }
         }

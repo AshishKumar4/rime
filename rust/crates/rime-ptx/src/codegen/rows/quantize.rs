@@ -1412,6 +1412,10 @@ pub struct RouterOptions {
     pub weight_sum_epsilon_bits: u32,
     /// Bit pattern of f32 `weight_sum_min` (`0.0` = no floor).
     pub weight_sum_min_bits: u32,
+    /// When `spec.emit_counts` is set, expect caller-zeroed `p_counts` (`zeroed_ret_indices = [3]`)
+    /// and allow arbitrary multi-token `rows >= 1` via `red.global.add.u32`. When `false`, the
+    /// single-token (`rows == 1`) kernel zeroes `p_counts` in place so raw FFI needs no pre-zeroing.
+    pub atomic_counts: bool,
 }
 
 impl Default for RouterOptions {
@@ -1426,8 +1430,24 @@ impl Default for RouterOptions {
             excluded_group_score_bits: None,
             weight_sum_epsilon_bits: 0.0f32.to_bits(),
             weight_sum_min_bits: 0.0f32.to_bits(),
+            atomic_counts: false,
         }
     }
+}
+
+/// Shared layout decision: whether `emit_router_ptx_with_options` uses the 1-warp-per-token
+/// register-only grouped butterfly fast path (`G <= 8`, `P <= 32`, `top_k <= 32`).
+pub(crate) const fn router_warp_grouped(
+    spec: RouterSpec,
+    opts: RouterOptions,
+    warps: u32,
+    cols: u32,
+) -> bool {
+    warps == 1
+        && opts.expert_groups > 1
+        && opts.expert_groups <= 8
+        && spec.top_k <= 32
+        && cols.div_ceil(opts.expert_groups) <= 32
 }
 
 impl RouterOptions {
@@ -1585,12 +1605,25 @@ fn plan_router_inner(
     let mut params = vec![PtxParam { name: "p_logits".into(), kind: PtxParamKind::Scalar(PtxType::U64) }];
     let mut param_roles = vec![FormalParamRole::DeviceArg(0)];
     let mut scalar_rules = vec![ScalarParamRule::Any];
+    let rows_constraint = if spec.emit_counts && !opts.atomic_counts {
+        DimConstraint::Fixed(1)
+    } else {
+        d_any
+    };
+    let experts_constraint = if opts.expert_groups > 1 {
+        DimConstraint::AtLeastMultipleOf {
+            min: min_experts,
+            mul: opts.expert_groups,
+        }
+    } else {
+        DimConstraint::AtLeast(min_experts)
+    };
     let mut arg_specs = vec![FormalBufferSpec {
         dtype_mask: f32_mask,
         rank: Some(2),
         dims: [
-            d_any,
-            DimConstraint::AtLeast(min_experts),
+            rows_constraint,
+            experts_constraint,
             d_any,
             d_any,
             d_any,
@@ -1646,7 +1679,7 @@ fn plan_router_inner(
         ret_specs,
         scratch_specs: Vec::new(),
         allowed_aliases: Vec::new(),
-        zeroed_ret_indices: if spec.emit_counts { vec![3] } else { Vec::new() },
+        zeroed_ret_indices: if spec.emit_counts && opts.atomic_counts { vec![3] } else { Vec::new() },
         required_block: [plan.threads_per_block, 1, 1],
         required_cluster: [1, 1, 1],
         grid_rules: [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
@@ -1745,6 +1778,9 @@ pub fn emit_router_ptx_with_options(
         if wmin != 0.0 {
             ext_tag.push_str(&format!("_m{:08x}", opts.weight_sum_min_bits));
         }
+        if spec.emit_counts && opts.atomic_counts {
+            ext_tag.push_str("_ac1");
+        }
     }
 
     let kernel_name = format!(
@@ -1778,11 +1814,20 @@ pub fn emit_router_ptx_with_options(
     body.push("mov.u32 %r_row, %ctaid.x; setp.ge.u32 %p_oob, %r_row, %r_rows; @%p_oob bra L_exit;".into());
     body.push(format!("setp.lt.u32 %p_oob, %r_E, {top_k}; @%p_oob bra L_exit;"));
     if has_groups {
+        body.push(format!("rem.u32 %r_oi, %r_E, {}; setp.ne.u32 %p_oob, %r_oi, 0; @%p_oob bra L_exit;", opts.expert_groups));
         body.push(format!("div.u32 %r_P, %r_E, {};", opts.expert_groups));
         let min_per_group = if matches!(opts.group_score, RouterGroupScore::Top2) { 2 } else { 1 };
         body.push(format!("setp.lt.u32 %p_oob, %r_P, {min_per_group}; @%p_oob bra L_exit;"));
     }
     body.push("mov.u32 %r_tid, %tid.x; and.b32 %r_lane, %r_tid, 31; shr.u32 %r_warp, %r_tid, 5;".into());
+    if spec.emit_counts && !opts.atomic_counts {
+        // Single-token (`rows == 1`) path zeroes `p_counts` in place so raw FFI needs no pre-zeroing.
+        body.push("mov.u32 %r_e, %r_tid;".into());
+        body.push("L_cnt_z: setp.ge.u32 %p_d, %r_e, %r_E; @%p_d bra L_cnt_ze;".into());
+        body.push("mul.wide.u32 %rd_off, %r_e, 4; add.u64 %rd_ptr, %rd_cnt, %rd_off; st.global.u32 [%rd_ptr], 0;".into());
+        body.push(format!("add.u32 %r_e, %r_e, {stride}; bra L_cnt_z; L_cnt_ze:"));
+        body.push(if warps > 1 { "bar.sync 0;".into() } else { "bar.warp.sync 0xffffffff;".into() });
+    }
     body.push("mov.u64 %rd_smem_tmp, smem_rt; cvt.u32.u64 %r_smem_base, %rd_smem_tmp;".into());
     body.push(format!("add.u32 %r_bank0, %r_smem_base, {bank0_off};"));
     body.push(format!("add.u32 %r_bank1, %r_smem_base, {bank1_off};"));

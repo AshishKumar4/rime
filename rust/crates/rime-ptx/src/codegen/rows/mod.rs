@@ -4246,6 +4246,7 @@ mod tests {
                     excluded_group_score_bits: None,
                     weight_sum_epsilon_bits: 1e-20f32.to_bits(),
                     weight_sum_min_bits: 0.0f32.to_bits(),
+                    atomic_counts: false,
                 },
             ),
             // DeepSeek-V3 uncached (E > 8 * stride): tests global fallback with bias + groups + linear renorm
@@ -4266,6 +4267,7 @@ mod tests {
                     excluded_group_score_bits: Some(0.0f32.to_bits()),
                     weight_sum_epsilon_bits: 1e-20f32.to_bits(),
                     weight_sum_min_bits: 0.0f32.to_bits(),
+                    atomic_counts: false,
                 },
             ),
             // DeepSeek-V4.1 sqrt(softplus) + bias_in_weights + max group score + weight_sum_min + top_k > 32
@@ -4286,6 +4288,7 @@ mod tests {
                     excluded_group_score_bits: None,
                     weight_sum_epsilon_bits: 1e-6f32.to_bits(),
                     weight_sum_min_bits: 0.25f32.to_bits(),
+                    atomic_counts: false,
                 },
             ),
             // Softmax + bias (not in weights) + unrenormalized
@@ -4306,6 +4309,7 @@ mod tests {
                     excluded_group_score_bits: None,
                     weight_sum_epsilon_bits: 0.0f32.to_bits(),
                     weight_sum_min_bits: 0.0f32.to_bits(),
+                    atomic_counts: false,
                 },
             ),
         ];
@@ -4480,12 +4484,12 @@ mod tests {
         }
 
         // Multi-token (`rows = 4`) 1-warp-per-token register-only butterfly grouped router
-        // (`E=256, G=8, P=32, groups_per_token=4, top_k=8`, sigmoid + bias + atomic `emit_counts`)
-        // plus softmax Max grouped variant, matching float64 reference across all tokens and
-        // summing atomic expert counts across CTAs.
-        for &(mlabel, score_fn, gscore) in &[
-            ("warp_deepseek_256_sig_top2_multi", RouterScore::Sigmoid, RouterGroupScore::Top2),
-            ("warp_grouped_256_sm_max_multi", RouterScore::Softmax, RouterGroupScore::Max),
+        // (`E=256, G=8, P=32, groups_per_token=4, top_k=8`, sigmoid + visible eps + atomic
+        // `emit_counts`) plus softmax Max grouped variant (comparing against selected logits),
+        // matching float64 reference across all tokens and summing atomic counts across CTAs.
+        for &(mlabel, score_fn, gscore, eps_val) in &[
+            ("warp_deepseek_256_sig_top2_multi", RouterScore::Sigmoid, RouterGroupScore::Top2, 0.05f32),
+            ("warp_grouped_256_sm_max_multi", RouterScore::Softmax, RouterGroupScore::Max, 0.0f32),
         ] {
             let t_rows = 4usize;
             let experts = 256usize;
@@ -4498,8 +4502,9 @@ mod tests {
                 groups_per_token: 4,
                 group_score: gscore,
                 excluded_group_score_bits: Some(0.0f32.to_bits()),
-                weight_sum_epsilon_bits: 1e-6f32.to_bits(),
+                weight_sum_epsilon_bits: eps_val.to_bits(),
                 weight_sum_min_bits: 0.0f32.to_bits(),
+                atomic_counts: true,
             };
             let spec = RouterSpec {
                 target_sm: sm,
@@ -4590,14 +4595,113 @@ mod tests {
                 for &i in &exp_idx {
                     exp_cnt[i as usize] += 1;
                 }
-                let chosen: Vec<f64> = exp_idx.iter().map(|&i| ref_sc[i as usize]).collect();
-                let total = chosen.iter().sum::<f64>() + 1e-6;
-                for (j, (&gw, &c)) in got_w[r * 8..(r + 1) * 8].iter().zip(chosen.iter()).enumerate() {
-                    let ew = c / total;
+                let exp_w: Vec<f64> = match score_fn {
+                    RouterScore::Softmax => {
+                        let chosen_l: Vec<f64> = exp_idx.iter().map(|&i| f64::from(row_log[i as usize])).collect();
+                        let m = chosen_l.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                        let ex: Vec<f64> = chosen_l.iter().map(|&v| (v - m).exp()).collect();
+                        let s: f64 = ex.iter().sum();
+                        ex.into_iter().map(|v| v / s).collect()
+                    }
+                    _ => {
+                        let chosen: Vec<f64> = exp_idx.iter().map(|&i| ref_sc[i as usize]).collect();
+                        let total = chosen.iter().sum::<f64>() + f64::from(eps_val);
+                        chosen.into_iter().map(|c| c / total).collect()
+                    }
+                };
+                for (j, (&gw, &ew)) in got_w[r * 8..(r + 1) * 8].iter().zip(exp_w.iter()).enumerate() {
                     assert!((gw as f64 - ew).abs() <= 2e-4, "{mlabel} row {r} w[{j}]: {gw} vs {ew}");
                 }
             }
             assert_eq!(got_cnt, exp_cnt, "{mlabel} multi-token atomic counts mismatch");
+        }
+
+        // Grouped router ABI MUST reject indivisible E=5, G=2, Top2, k=1 and raw PTX exits cleanly;
+        // single-token raw FFI `emit_counts` (`atomic_counts=false`) needs no pre-zeroing.
+        {
+            let g2_opts = RouterOptions {
+                expert_groups: 2,
+                groups_per_token: 1,
+                group_score: RouterGroupScore::Top2,
+                ..RouterOptions::default()
+            };
+            let g2_spec = RouterSpec {
+                target_sm: sm,
+                top_k: 1,
+                renormalize: false,
+                emit_counts: true,
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: 32,
+            };
+            let g2_k = emit_router_ptx_with_options(g2_spec, g2_opts, facts).unwrap();
+            assert!(g2_k.formal_abi.zeroed_ret_indices.is_empty());
+            let bad_div = validate_stage4_launch_against_abi(
+                &g2_k.formal_abi,
+                &[
+                    KernelParamBinding::DeviceArg(0),
+                    KernelParamBinding::DeviceRet(0),
+                    KernelParamBinding::DeviceRet(1),
+                    KernelParamBinding::DeviceRet(2),
+                    KernelParamBinding::DeviceRet(3),
+                    KernelParamBinding::ScalarU32(1),
+                    KernelParamBinding::ScalarU32(5),
+                ],
+                sm,
+                &[buf2(BufferDType::F32, 1, 5)],
+                &[
+                    buf2(BufferDType::F32, 1, 1),
+                    buf2(BufferDType::S32, 1, 1),
+                    buf2(BufferDType::F32, 1, 5),
+                    buf1(BufferDType::S32, 5),
+                ],
+                [1, 1, 1],
+                g2_k.formal_abi.required_block,
+                g2_k.formal_abi.required_cluster,
+                g2_k.smem_bytes,
+                Some(&[]),
+            );
+            assert!(bad_div.is_err(), "grouped router ABI must reject E=5 not divisible by G=2");
+            let sentinel = vec![0x77u8; 20];
+            let res_bad = run_ptx_grid(
+                &g2_k.ptx_text,
+                [1, 1],
+                g2_k.threads_per_block,
+                g2_k.smem_bytes,
+                &[
+                    ("p_logits", ParamVal::Buf(0)),
+                    ("p_weights", ParamVal::Buf(1)),
+                    ("p_indices", ParamVal::Buf(2)),
+                    ("p_scores", ParamVal::Buf(3)),
+                    ("p_counts", ParamVal::Buf(4)),
+                    ("p_rows", ParamVal::U32(1)),
+                    ("p_experts", ParamVal::U32(5)),
+                ],
+                vec![f32_bytes(&[0.1, 0.2, 0.3, 0.4, 0.5]), vec![0u8; 4], vec![0u8; 4], sentinel.clone(), sentinel.clone()],
+            );
+            assert_eq!(res_bad.buffers[3], sentinel, "indivisible E=5 must exit without touching scores");
+            assert_eq!(res_bad.buffers[4], sentinel, "indivisible E=5 must exit without touching counts");
+
+            // Valid 1-token E=4 overwrites dirty `p_counts` without caller pre-zeroing.
+            let dirty_cnt = s32_bytes(&[99, 99, 99, 99]);
+            let res_ok = run_ptx_grid(
+                &g2_k.ptx_text,
+                [1, 1],
+                g2_k.threads_per_block,
+                g2_k.smem_bytes,
+                &[
+                    ("p_logits", ParamVal::Buf(0)),
+                    ("p_weights", ParamVal::Buf(1)),
+                    ("p_indices", ParamVal::Buf(2)),
+                    ("p_scores", ParamVal::Buf(3)),
+                    ("p_counts", ParamVal::Buf(4)),
+                    ("p_rows", ParamVal::U32(1)),
+                    ("p_experts", ParamVal::U32(4)),
+                ],
+                vec![f32_bytes(&[0.1, 0.2, 0.8, 0.4]), vec![0u8; 4], vec![0u8; 4], vec![0u8; 16], dirty_cnt],
+            );
+            assert_eq!(read_u32s(&res_ok.buffers[2]), vec![2]);
+            assert_eq!(read_u32s(&res_ok.buffers[4]), vec![0, 0, 1, 0]);
         }
     }
 
@@ -5737,6 +5841,184 @@ mod tests {
                 let got_dw: f64 = (0..rows).map(|r| f64::from(dw_got[r * cols + c])).sum();
                 assert!((got_dw - exp_dw[c]).abs() <= 5e-3);
             }
+        }
+
+        // 5. GMEM partial-accumulator ordering witness (`row_width_hint = 0`, `stage_cap == 0`,
+        //    1-warp F32 RMSNorm bwd at `cols = 132` and `cols = 129`, 2 persistent rows on 1 CTA).
+        for cols in [132usize, 129] {
+            let rows = 2usize;
+            let x: Vec<f32> = (0..rows * cols).map(|i| ((i % 13) as f32 - 6.0) * 0.2).collect();
+            let dy: Vec<f32> = (0..rows * cols).map(|i| ((i % 11) as f32 - 5.0) * 0.15).collect();
+            let w: Vec<f32> = (0..cols).map(|i| 0.9 + ((i % 5) as f32) * 0.05).collect();
+            let msq: Vec<f32> = (0..rows)
+                .map(|r| {
+                    let s: f64 = x[r * cols..(r + 1) * cols].iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+                    (s / (cols as f64) + f64::from(eps)) as f32
+                })
+                .collect();
+            let spec = RowNormSpec {
+                target_sm: TargetSm::Sm100a,
+                kind: RowNormKind::RmsNorm,
+                io_dtype: ReductionIoDType::F32,
+                residual: ResidualMode::None,
+                gate_form: GateForm::None,
+                gate_activation: GateActivation::Silu,
+                epilogue: RowNormEpilogue::Plain,
+                has_weight: true,
+                has_bias: false,
+                weight_offset: false,
+                after_cast: false,
+                inverse_rounded: false,
+                weight_first: false,
+                weight_period: 1,
+                inject_group_size: 1,
+                has_stream_cotangent: false,
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: 32,
+                row_width_hint: 0,
+            };
+            let k = emit_row_norm_bwd_ptx_with_facts(spec, b200).unwrap();
+            let res = run_ptx_grid(
+                &k.ptx_text,
+                [1, 1],
+                k.threads_per_block,
+                k.smem_bytes,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_dy", ParamVal::Buf(1)),
+                    ("p_stat0", ParamVal::Buf(2)),
+                    ("p_w", ParamVal::Buf(3)),
+                    ("p_dx", ParamVal::Buf(4)),
+                    ("p_dw", ParamVal::Buf(5)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                ],
+                vec![
+                    f32_bytes(&x),
+                    f32_bytes(&dy),
+                    f32_bytes(&msq),
+                    f32_bytes(&w),
+                    vec![0u8; rows * cols * 4],
+                    vec![0u8; cols * 4],
+                ],
+            );
+            let dw_got = read_f32s(&res.buffers[5]);
+            for c in 0..cols {
+                let mut exp_dw = 0.0f64;
+                for r in 0..rows {
+                    let inv = 1.0 / f64::from(msq[r]).sqrt();
+                    exp_dw += f64::from(dy[r * cols + c]) * f64::from(x[r * cols + c]) * inv;
+                }
+                assert!((f64::from(dw_got[c]) - exp_dw).abs() <= 1e-4, "gmem partial cols={cols} c={c}: got={} exp={exp_dw}", dw_got[c]);
+            }
+        }
+
+        // 6. mHC `weight_first` discontinuous-slope parity witness: F32 `read=3, w=7, msq=9`
+        //    gives `(read * w) * (1/3) == 7.0`, whereas `read * ((1/3) * w) == nextafter(7.0, +inf)`.
+        //    Forward & backward epilogue hooks with threshold `y_pre > 7.0` must both evaluate `false`.
+        {
+            use crate::codegen::hooks::{Builder, Compare, Dtype as HookDtype};
+
+            let thresh_slope = {
+                let mut b = Builder::new(1);
+                let y = b.lane(0).unwrap();
+                let seven = b.constant(7.0).unwrap();
+                let zero = b.constant(0.0).unwrap();
+                let one = b.constant(1.0).unwrap();
+                let gt = b.compare(Compare::Gt, y, seven).unwrap();
+                let sel = b.select(gt, one, zero).unwrap();
+                b.output(sel, HookDtype::F32).unwrap();
+                b.finish().unwrap()
+            };
+            let cols = 4usize;
+            let opts = MhcCollapsedOptions {
+                weight_first: true,
+                ..Default::default()
+            };
+            let base = MhcCollapsedNormSpec {
+                target_sm: TargetSm::Sm100a,
+                io_dtype: ReductionIoDType::F32,
+                streams: 1,
+                backward: false,
+                has_weight: true,
+                weight_offset: false,
+                after_cast: false,
+                has_read_cotangent: false,
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: 32,
+                row_width_hint: 4,
+            };
+            let kf = emit_mhc_collapsed_norm_ptx_with_options(
+                base,
+                opts,
+                CollapsedHooks { epilogue: Some(&thresh_slope), ..Default::default() },
+                b200,
+            )
+            .unwrap();
+            let kb = emit_mhc_collapsed_norm_ptx_with_options(
+                MhcCollapsedNormSpec { backward: true, ..base },
+                opts,
+                CollapsedHooks { epilogue: Some(&thresh_slope), ..Default::default() },
+                b200,
+            )
+            .unwrap();
+            let rf = run_ptx_grid(
+                &kf.ptx_text,
+                [1, 1],
+                kf.threads_per_block,
+                kf.smem_bytes,
+                &[
+                    ("p_streams", ParamVal::Buf(0)),
+                    ("p_pre", ParamVal::Buf(1)),
+                    ("p_w", ParamVal::Buf(2)),
+                    ("p_y", ParamVal::Buf(3)),
+                    ("p_read", ParamVal::Buf(4)),
+                    ("p_msq", ParamVal::Buf(5)),
+                    ("p_rows", ParamVal::U32(1)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                    ("p_eps", ParamVal::F32(0.0)),
+                ],
+                vec![
+                    f32_bytes(&[3.0; 4]),
+                    f32_bytes(&[1.0]),
+                    f32_bytes(&[7.0; 4]),
+                    vec![0u8; 16],
+                    vec![0u8; 16],
+                    vec![0u8; 4],
+                ],
+            );
+            assert_eq!(read_f32s(&rf.buffers[3]), vec![0.0; 4], "fwd weight_first (3*7)*(1/3) must equal 7.0");
+            let rb = run_ptx_grid(
+                &kb.ptx_text,
+                [1, 1],
+                kb.threads_per_block,
+                kb.smem_bytes,
+                &[
+                    ("p_streams", ParamVal::Buf(0)),
+                    ("p_pre", ParamVal::Buf(1)),
+                    ("p_w", ParamVal::Buf(2)),
+                    ("p_dy", ParamVal::Buf(3)),
+                    ("p_msq", ParamVal::Buf(4)),
+                    ("p_dstreams", ParamVal::Buf(5)),
+                    ("p_dpre", ParamVal::Buf(6)),
+                    ("p_dw", ParamVal::Buf(7)),
+                    ("p_rows", ParamVal::U32(1)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                ],
+                vec![
+                    f32_bytes(&[3.0; 4]),
+                    f32_bytes(&[1.0]),
+                    f32_bytes(&[7.0; 4]),
+                    f32_bytes(&[1.0; 4]),
+                    f32_bytes(&[9.0]),
+                    vec![0u8; 16],
+                    vec![0u8; 4],
+                    vec![0u8; 16],
+                ],
+            );
+            assert_eq!(read_f32s(&rb.buffers[7]), vec![0.0; 4], "bwd weight_first hook must reconstruct (3*7)*(1/3) == 7.0, giving 0 slope");
         }
     }
 }

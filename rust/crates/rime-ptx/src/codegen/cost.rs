@@ -49,9 +49,10 @@ use crate::codegen::rows::plan::{
     validate_swiglu_spec, validate_top_k_mask_spec,
 };
 use crate::codegen::rows::pointwise::{
-    MhcCollapsedOptions, MhcStreamMixOptions, MixedSourcesOptions, mixed_sources_est_regs,
-    validate_mixed_sources_plan_with_options,
+    MhcCollapsedOptions, MhcStreamMixOptions, MixedSourcesOptions, mhc_collapsed_vec_elems,
+    mhc_stream_mix_vec_elems, mixed_sources_est_regs, validate_mixed_sources_plan_with_options,
 };
+use crate::codegen::rows::quantize::{RouterOptions, RouterScore, router_warp_grouped};
 use crate::codegen::rows::row_map::RowMapSpec;
 
 /// The device `facts` describes, at its catalogued rates and its own multiprocessor count.
@@ -1209,7 +1210,7 @@ pub enum RowPriceSpec {
         kept_dtype: Option<ReductionIoDType>,
         scale_group_blocks: u32,
     },
-    Router(RouterSpec),
+    Router(RouterSpec, RouterOptions),
     GatherRow(GatherRowSpec),
     RowChain(RowChainSpec),
     RowMap {
@@ -1234,7 +1235,7 @@ impl RowPriceSpec {
             Self::MixedSources(spec, _) => spec.threads_per_block,
             Self::GatedRead(spec) => spec.threads_per_block,
             Self::BlockQuantize { spec, .. } => spec.threads_per_block,
-            Self::Router(spec) => spec.threads_per_block,
+            Self::Router(spec, _) => spec.threads_per_block,
             Self::GatherRow(spec) => spec.threads_per_block,
             Self::RowChain(spec) => spec.threads_per_block,
             Self::RowMap { spec, .. } => spec.threads_per_block,
@@ -1277,7 +1278,9 @@ impl RowPriceSpec {
                 kept_dtype,
                 scale_group_blocks,
             },
-            Self::Router(spec) => Self::Router(RouterSpec { threads_per_block: threads, ..spec }),
+            Self::Router(spec, opts) => {
+                Self::Router(RouterSpec { threads_per_block: threads, ..spec }, opts)
+            }
             Self::GatherRow(spec) => Self::GatherRow(GatherRowSpec { threads_per_block: threads, ..spec }),
             Self::RowChain(spec) => Self::RowChain(RowChainSpec { threads_per_block: threads, ..spec }),
             Self::RowMap { spec, io_bytes, row_sums, ops } => Self::RowMap {
@@ -1946,33 +1949,71 @@ fn row_launch_work(
             let live_regs = if spec.dual_orientation { 64 } else { 40 };
             Ok((work, programs, threads, shared, live_regs))
         }
-        RowPriceSpec::Router(spec) => {
+        RowPriceSpec::Router(spec, opts) => {
             let plan = validate_router_spec(spec, *facts)?;
             let k = f64::from(spec.top_k);
-            // Reads `p_logits` (`elems * 4`), writes `p_scores` (`elems * 4`), `p_weights` & `p_indices` (`r * k * 8`),
-            // and optionally atomically updates pre-zeroed `p_counts`.
+            let has_groups = opts.expert_groups > 1;
+            let warp_grp = router_warp_grouped(spec, opts, plan.warps_per_block, cols);
+            let group_smem = if has_groups && !warp_grp {
+                opts.expert_groups.saturating_mul(8)
+            } else {
+                0
+            };
+            let smem_bytes = plan
+                .total_smem_bytes
+                .checked_add(group_smem)
+                .ok_or(RowSpecError::SmemBudgetInsufficient)?;
+            if smem_bytes > facts.max_smem_bytes {
+                return Err(RowSpecError::SmemBudgetInsufficient);
+            }
+            // Reads `p_logits` (`elems * 4`) + optional bias (`c * 4`), writes `p_scores` (`elems * 4`),
+            // `p_weights` & `p_indices` (`r * k * 8`), and optionally updates `p_counts`.
             let device_bytes = elems * 8.0
+                + if opts.has_bias { c * 4.0 } else { 0.0 }
                 + r * k * 8.0
                 + if spec.emit_counts { c * 4.0 + r * k * 8.0 } else { 0.0 };
-            let cached = u64::from(cols) <= u64::from(plan.threads_per_block) * 8;
+            let cached = warp_grp || u64::from(cols) <= u64::from(plan.threads_per_block) * 8;
             let l2_reread = if cached {
                 0.0
             } else {
                 elems * 4.0 * (2.0 + k) + if spec.renormalize { r * k * 4.0 } else { 0.0 }
             };
+            let is_softmax = matches!(opts.score_function, RouterScore::Softmax);
+            let score_passes = if is_softmax { 2.0 } else { 0.0 };
+            let group_passes = if has_groups && !warp_grp { f64::from(opts.expert_groups) } else { 0.0 };
+            let passes = k + score_passes + group_passes;
+            let shuffles = if warp_grp {
+                let g_shfl = f64::from(opts.expert_groups) * 5.0 * 32.0 * r;
+                warp_reduce_shuffles(r, plan.threads_per_block, k + score_passes) + g_shfl
+            } else {
+                warp_reduce_shuffles(r, plan.threads_per_block, passes)
+            };
+            let shared_bytes = if warp_grp {
+                0.0
+            } else {
+                warp_reduce_smem(r, plan.warps_per_block, passes)
+                    + r * k * 8.0
+                    + r * f64::from(group_smem) * 2.0
+            };
             let work = Work {
                 device_bytes,
                 l2_bytes: device_bytes + l2_reread,
-                shared_bytes: warp_reduce_smem(r, plan.warps_per_block, k + 2.0) + r * k * 8.0,
+                shared_bytes,
                 operations: elems * (k + 4.0),
-                exponentials: elems + if spec.renormalize { r * k } else { 0.0 },
-                shuffles: warp_reduce_shuffles(r, plan.threads_per_block, k + 2.0),
-                whole_reductions: r * (k + 2.0),
+                exponentials: elems + if spec.renormalize && is_softmax { r * k } else { 0.0 },
+                shuffles,
+                whole_reductions: r * (k + score_passes),
                 kernels: 1.0,
                 ..Work::default()
             };
-            let live_regs = if cached { 64 } else { 48 };
-            Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes, live_regs))
+            let live_regs = if warp_grp {
+                opts.expert_groups * 2 + 40
+            } else if cached {
+                64
+            } else {
+                48
+            };
+            Ok((work, i64::from(rows), plan.threads_per_block, if warp_grp { 0 } else { smem_bytes }, live_regs))
         }
         RowPriceSpec::GatherRow(spec) => {
             let plan = validate_gather_row_spec(spec, *facts)?;
@@ -2194,27 +2235,15 @@ fn row_candidate_warps(
             pow2(cols.div_ceil(vec_elems * 32))
         }
         RowPriceSpec::MhcCollapsedNorm(mc, _) => {
-            let vec_elems = if mc.backward && mc.streams > 4 && mc.streams <= 8 {
-                4
-            } else {
-                16 / mc.io_dtype.element_bytes()
-            };
-            pow2(cols.div_ceil(vec_elems * 32))
+            pow2(cols.div_ceil(mhc_collapsed_vec_elems(mc) * 32))
         }
         RowPriceSpec::MhcStreamMix(sm, _) => {
-            let vec_elems = if sm.streams <= 4 {
-                16 / sm.io_dtype.element_bytes()
-            } else if sm.streams <= 8 {
-                4
-            } else {
-                1
-            };
-            pow2(cols.div_ceil(vec_elems * 32))
+            pow2(cols.div_ceil(mhc_stream_mix_vec_elems(sm) * 32))
         }
         RowPriceSpec::BlockQuantize { .. } => pow2(cols.div_ceil(16)),
         RowPriceSpec::MixedSources(..)
         | RowPriceSpec::GatedRead(_)
-        | RowPriceSpec::Router(_)
+        | RowPriceSpec::Router(..)
         | RowPriceSpec::GatherRow(_)
         | RowPriceSpec::RowChain(_)
         | RowPriceSpec::RowMap { .. }
@@ -3035,15 +3064,18 @@ mod tests {
                     2048,
                 ),
                 (
-                    RowPriceSpec::Router(RouterSpec {
-                        target_sm: sm,
-                        top_k: 8,
-                        renormalize: true,
-                        emit_counts: true,
-                        accurate: false,
-                        uses_pdl: false,
-                        threads_per_block: 0,
-                    }),
+                    RowPriceSpec::Router(
+                        RouterSpec {
+                            target_sm: sm,
+                            top_k: 8,
+                            renormalize: true,
+                            emit_counts: true,
+                            accurate: false,
+                            uses_pdl: false,
+                            threads_per_block: 0,
+                        },
+                        RouterOptions::default(),
+                    ),
                     2048,
                     256,
                 ),
@@ -3327,8 +3359,8 @@ mod tests {
             uses_pdl: false,
             threads_per_block: 128,
         };
-        let (w_cached, ..) = row_launch_work(RowPriceSpec::Router(rt), 1024, 1024, &sm103).unwrap();
-        let (w_uncached, ..) = row_launch_work(RowPriceSpec::Router(rt), 1024, 1025, &sm103).unwrap();
+        let (w_cached, ..) = row_launch_work(RowPriceSpec::Router(rt, RouterOptions::default()), 1024, 1024, &sm103).unwrap();
+        let (w_uncached, ..) = row_launch_work(RowPriceSpec::Router(rt, RouterOptions::default()), 1024, 1025, &sm103).unwrap();
         assert!(w_cached.device_bytes >= 1024.0 * 1024.0 * 8.0);
         assert_eq!(w_cached.exponentials, 1024.0 * (1024.0 + 8.0));
         assert_eq!(w_cached.l2_bytes, w_cached.device_bytes);
