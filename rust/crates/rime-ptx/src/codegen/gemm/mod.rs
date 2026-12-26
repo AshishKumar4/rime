@@ -4569,10 +4569,22 @@ mod tests {
             Err(err) => err,
             Ok(_) => panic!("pre-fix non-issuing producer polling empty_bar must be refused, however late warps come"),
         };
-        assert!(
-            !mut_err.contains("duplicate") && !mut_err.contains("tx"),
-            "mutation must keep a single TMA issuer and fail on late-warp mbarrier polling, got: {mut_err}"
-        );
+        // Behavioral proof that the refusal is the late-warp poll race (not duplicate TMA or a broken mutation):
+        // synchronizing all 128 producers right after the spin and before the single-issuer guard makes the exact
+        // same mutant pass.
+        let prod_bar = crate::codegen::inst::parse_ptx_body(&["bar.sync 2, 128;"]).unwrap().remove(0);
+        mut_stmts.insert(spin_at + 1, prod_bar);
+        crate::codegen::machine::launch::try_run_ptx_stmts(
+            &mut_stmts,
+            shared,
+            [1, 1, 1],
+            cluster,
+            h_k.threads_per_block,
+            h_k.smem_bytes,
+            &h_params,
+            vec![bf16_bytes(&h_a), bf16_bytes(&h_b), vec![0u8; 256 * 128 * 2]],
+        )
+        .unwrap_or_else(|why| panic!("synced producer mutant must pass (unsynced error was: {mut_err}), got: {why}"));
 
         // 2. Partial runtime buffer overlap on optional `accumulate=true` alias MUST be rejected
         // (distinct F32 C[128,256] vs output shifted +512 B into C), while disjoint and exact
