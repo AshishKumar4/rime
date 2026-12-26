@@ -822,7 +822,8 @@ fn attention_keeps_packed_documents_apart_and_goes_back() {
         let q_t = upload(&gpu, &mut stream, &skip_call.dims(1, 256, HEAD_DIM), &base_q);
         let k_t = upload(&gpu, &mut stream, &skip_call.dims(1, 256, HEAD_DIM), &base_k);
         let v_p = upload(&gpu, &mut stream, &skip_call.dims(1, 256, HEAD_DIM), &v_poison);
-        let out_p = gpu.zeros(&mut stream, BufferDType::F32, &skip_call.dims(1, 256, HEAD_DIM)).unwrap();
+        let sentinel = vec![1.25f32; 256 * HEAD_DIM];
+        let out_p = gpu.from_host(&mut stream, BufferDType::F32, &skip_call.dims(1, 256, HEAD_DIM), &sentinel).unwrap();
         let lse_p = gpu.zeros(&mut stream, BufferDType::F32, &skip_call.stats()).unwrap();
         let tail_p = gpu.zeros(&mut stream, BufferDType::F32, &skip_call.stats()).unwrap();
         let fwd_full = load(&gpu, &surface_kernel(target_sm, AttentionDirection::Forward, skip_call, (surface, false), false));
@@ -854,8 +855,8 @@ fn attention_keeps_packed_documents_apart_and_goes_back() {
         let lse_b = gpu.zeros(&mut stream, BufferDType::F32, &skip_call.stats()).unwrap();
         let tail_b = gpu.zeros(&mut stream, BufferDType::F32, &skip_call.stats()).unwrap();
         let drow_b = gpu.zeros(&mut stream, BufferDType::F32, &skip_call.stats()).unwrap();
-        let dk_p = gpu.zeros(&mut stream, BufferDType::F32, &skip_call.dims(1, 256, HEAD_DIM)).unwrap();
-        let dv_p = gpu.zeros(&mut stream, BufferDType::F32, &skip_call.dims(1, 256, HEAD_DIM)).unwrap();
+        let dk_p = gpu.from_host(&mut stream, BufferDType::F32, &skip_call.dims(1, 256, HEAD_DIM), &sentinel).unwrap();
+        let dv_p = gpu.from_host(&mut stream, BufferDType::F32, &skip_call.dims(1, 256, HEAD_DIM), &sentinel).unwrap();
         let dkv_full = load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDkvDq, skip_call, (bwd_surface, false), false));
         let mut args_b = vec![qp_t, kp_t, vp_t, dop_t, lse_b, tail_b, drow_b];
         args_b.extend(sp_q);
