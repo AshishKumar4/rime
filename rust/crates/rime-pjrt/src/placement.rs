@@ -86,7 +86,7 @@ pub(super) fn device(steps: &[Step], tensors: &[Tensor], memory: &[Memory], rank
         let mut frame = Frame::default();
         recording.add(&mut frame, steps)?;
         recording.close(frame)?;
-        placements.push(recording.plans);
+        placements.push(recording.plans.into_iter().map(|(plan, _)| plan).collect());
     }
     Ok(Schedule::Device { classes, placements })
 }
@@ -98,7 +98,7 @@ struct Recording<'a> {
     owners: Vec<usize>,
     exchanged: HashSet<usize>,
     network: Option<usize>,
-    plans: Vec<Placement>,
+    plans: Vec<(Placement, u64)>,
     frames: usize,
 }
 
@@ -144,16 +144,17 @@ impl Recording<'_> {
     }
 
     fn close(&mut self, frame: Frame) -> Result<usize, Error> {
-        let turns = frame.turns.iter().map(|&(op, i)| (op, &self.plans[i].local, &self.plans[i].exchanged));
+        let turns = frame.turns.iter().map(|&(op, i)| (op, &self.plans[i].0.local, &self.plans[i].0.exchanged));
+        let children: Vec<_> = frame.turns.iter().map(|&(_, i)| self.plans[i].1).collect();
         let memory = |id| {
             let own = if self.owners[id] == frame.id { self.memory[id] } else { Memory::Elsewhere };
             (own, self.exchanged.contains(&id))
         };
         let (_, mut local, mut exchanged) = Placement::split(frame.ops, memory, turns);
-        let plan = Placement::make(&local, &exchanged).map_err(unplanned)?;
+        let (plan, before) = Placement::make(&local, &exchanged, &children).map_err(unplanned)?;
         plan.check(&mut local, &mut exchanged).map_err(|why| Error::internal(why.to_string()))?;
         let nth = self.plans.len();
-        self.plans.push(plan);
+        self.plans.push((plan, before));
         Ok(nth)
     }
 

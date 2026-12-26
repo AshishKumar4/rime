@@ -1057,8 +1057,8 @@ fn place(
 mod tests {
     use rime_graph::{Access, AccessKind, Memory, Program};
 
-    /// Scratch that an exchange's buffers would share memory with, held before them and after, is priced beside them
-    /// where they are in memory of their own: as large as one of it, beside theirs, as large as both.
+    /// Scratch live on either side of a registered exchange can occupy
+    /// the registered ranges when their lifetimes permit it.
     #[test]
     fn the_buffers_of_an_exchange_lend_their_free_intervals_to_scratch() {
         let kib = Memory::Workspace { bytes: 1024, least: 1024 };
@@ -1078,12 +1078,43 @@ mod tests {
         let separate = [false, true, true, false];
         let memory = |id: usize| (graph.tensors[id], separate[id]);
         let (_, mut local, mut exchanged) = rime_graph::placement::Placement::split(graph.ops, memory, []);
-        let packed = rime_graph::placement::Placement::make(&local, &exchanged).unwrap();
+        let (packed, _) = rime_graph::placement::Placement::make(&local, &exchanged, &[]).unwrap();
         let mut invalid = packed.clone();
         invalid.borrowed.push(1);
         assert!(invalid.check(&mut local.clone(), &mut exchanged.clone()).is_err());
         packed.check(&mut local, &mut exchanged).unwrap();
         assert_eq!(packed.bytes().unwrap(), plan.bound.bytes);
         assert_eq!(packed.local.waits, plan.waits);
+    }
+
+    #[test]
+    fn a_smaller_turn_preserves_the_original_parent_packing() {
+        use rime_graph::placement::{Placement, read, write};
+        let slot = |n| {
+            let bytes = n * rime_graph::ALIGN;
+            Memory::Workspace { bytes, least: bytes }
+        };
+        let child = vec![vec![write(0), write(1)], vec![read(0), write(2)]];
+        let memory = |id| (slot(if id == 0 { 4 } else { 2 }), id == 2);
+        let (_, mut local, mut net) = Placement::split(child, memory, []);
+        let (turn, before) = Placement::make(&local, &net, &[]).unwrap();
+        turn.check(&mut local, &mut net).unwrap();
+        assert!(turn.local.bytes < before);
+        // Three five-block buffers. The first and the turn may overlap.
+        // The second waits for both, and the last waits only for the first.
+        // The turn used to be largest, so shrinking it changes the order.
+        let ops = vec![
+            vec![write(0), write(3)],
+            vec![write(4)],
+            vec![read(3), read(4), write(1)],
+            vec![read(3), write(2)],
+        ];
+        let memory = |id| (if id < 3 { slot(5) } else { Memory::Elsewhere }, false);
+        let (_, mut local, mut net) = Placement::split(ops, memory, [(1, &turn.local, &turn.exchanged)]);
+        let (parent, _) = Placement::make(&local, &net, &[before]).unwrap();
+        parent.check(&mut local, &mut net).unwrap();
+        // The turn and the second buffer can share the first six blocks.
+        // The first and last buffers can share the other five.
+        assert!(parent.local.bytes <= 11 * rime_graph::ALIGN);
     }
 }

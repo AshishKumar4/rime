@@ -311,11 +311,14 @@ impl StepPlan {
         frame: &Frame,
         collective: &[bool],
         placements: &mut Option<std::vec::IntoIter<Placement>>,
-    ) -> Result<Self, RuntimeError> {
+    ) -> Result<(Self, u64), RuntimeError> {
         let mut loops = Vec::new();
+        let mut children = Vec::new();
         for (op, node) in frame.nodes.iter().enumerate() {
             if let Action::Loop { body, .. } = &node.action {
-                loops.push((op, Self::make(slots, body, collective, placements)?));
+                let (child, before) = Self::make(slots, body, collective, placements)?;
+                loops.push((op, child));
+                if placements.is_none() { children.push(before); }
             }
         }
         let ops = frame.nodes.iter().map(|node| crate::step::of_whole(&node.accesses, slots)).collect();
@@ -332,20 +335,24 @@ impl StepPlan {
         };
         let turns = loops.iter().map(|(op, child)| (*op, &child.plan, &child.collective_plan));
         let (used, mut program, mut apart) = Placement::split(ops, memory, turns);
-        let placement = match placements {
-            Some(plans) => plans.next().ok_or(Violation::Shape)?,
-            None => Placement::make(&program, &apart)?,
+        let (placement, before) = match placements {
+            Some(plans) => {
+                let plan = plans.next().ok_or(Violation::Shape)?;
+                let bytes = plan.local.bytes;
+                (plan, bytes)
+            }
+            None => Placement::make(&program, &apart, &children)?,
         };
         placement.check(&mut program, &mut apart)?;
         let Placement { local: plan, exchanged: collective_plan, .. } = placement;
-        Ok(Self {
+        Ok((Self {
             program,
             plan,
             collective: apart,
             collective_plan,
             loops,
             slots: used,
-        })
+        }, before))
     }
 
     /// Fills in the address of all workspace: the step's from `base`, and the buffers of its collectives from
@@ -732,7 +739,7 @@ impl Graph {
         }
         let mut collective = vec![false; slots.len()];
         collective_slots(&slots, &frame, &mut collective);
-        let plan = StepPlan::make(&slots, &frame, &collective, &mut placements)?;
+        let (plan, _) = StepPlan::make(&slots, &frame, &collective, &mut placements)?;
         if placements.is_some_and(|mut plans| plans.next().is_some()) {
             return Err(Violation::Shape.into());
         }

@@ -59,10 +59,34 @@ impl Placement {
 
     /// For each arena the checker runs against the actual operations.
     /// The second packing shares the first's waits: changing the arena of
-    /// private storage changes neither overlap nor access order.
-    pub fn make(local: &Program, exchanged: &Program) -> Result<Self, PlanError> {
+    /// private storage changes neither overlap nor access order. The last
+    /// argument gives each child arena's size without lending, in split
+    /// order. Return the corresponding size for this frame as well.
+    pub fn make(local: &Program, exchanged: &Program, children: &[u64]) -> Result<(Self, u64), PlanError> {
         let mut plan = crate::plan(local)?;
         let mut fixed = crate::plan::with_waits(exchanged, plan.waits.clone())?;
+        // Smaller children can change the packing order and make a parent
+        // bigger. The original offsets remain feasible for every shrunken
+        // interval. Keep them as a candidate up to and including the root.
+        let mut original = None;
+        let slots = local.tensors.iter().enumerate().rev().zip(children.iter().rev());
+        for ((slot, &memory), &before) in slots {
+            if let Memory::Workspace { bytes, least } = memory && before > bytes {
+                let original = original.get_or_insert_with(|| local.clone());
+                original.tensors[slot] = Memory::Workspace { bytes: before, least };
+            }
+        }
+        let before = match original {
+            Some(wide) => {
+                let base = crate::plan::with_waits(&wide, plan.waits.clone())?;
+                if base.bytes < plan.bytes {
+                    plan.offsets = base.offsets;
+                    plan.bytes = base.bytes;
+                }
+                base.bytes
+            }
+            None => plan.bytes,
+        };
         let mut borrowed = if plan.bytes == 0 { Vec::new() } else { crate::plan::lend(local, exchanged, &mut fixed)? };
         if !borrowed.is_empty() {
             let mut remaining = local.clone();
@@ -74,7 +98,7 @@ impl Placement {
                 for slot in borrowed.drain(..) { fixed.offsets[slot] = 0; }
             }
         }
-        Ok(Self { local: plan, exchanged: fixed, borrowed })
+        Ok((Self { local: plan, exchanged: fixed, borrowed }, before))
     }
 
     /// Install the proposed assignment, then verify both placements against
