@@ -1502,13 +1502,30 @@ impl Audit<'_> {
             let mut shape = vec![Extent::Whole(1); self.free.len()];
             shape[i] = extent;
             let reach = self.free[i].size(extent);
-            for (dim, extent) in self.free.iter().zip(&mut shape) {
+            let mut grew_companion = false;
+            for (j, (dim, ext)) in self.free.iter().zip(&mut shape).enumerate() {
+                if j == i {
+                    continue;
+                }
                 // A grid axis of single elements counts batches or heads, not positions.
                 if let Some(tile) = dim.tile.filter(|tile| dim.in_grid && *tile > 1) {
-                    *extent = Extent::Whole(reach.div_ceil(tile * dim.cluster_tiles));
+                    *ext = Extent::Whole(reach.div_ceil(tile * dim.cluster_tiles));
                 }
             }
-            self.run_shapes(&[(shape, Values::Uniform)])?;
+            self.run_shapes(&[(shape.clone(), Values::Uniform)])?;
+            if self.missed().is_some() || !self.coverage.pipelines.turned_over() {
+                for (j, (dim, ext)) in self.free.iter().zip(&mut shape).enumerate() {
+                    if j != i && !dim.in_grid && dim.tile.is_none() && self.steers(dim.at) {
+                        // Grow companion integer/bitmask axes (e.g. `key_words` for `spans.bits`)
+                        // alongside the walked loop so tiles past word 0 are audited too.
+                        *ext = Extent::Whole(reach.div_ceil(16).max(tiles));
+                        grew_companion = true;
+                    }
+                }
+                if grew_companion {
+                    self.run_shapes(&[(shape, Values::Uniform)])?;
+                }
+            }
             if self.missed().is_none() && self.coverage.pipelines.turned_over() {
                 break;
             }
