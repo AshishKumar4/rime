@@ -497,6 +497,10 @@ enum Integers {
     /// hold every element, however late their place (lengths past every end, a cache's keys a row of its table's pages
     /// holds among them), while the operands past them agree, as ids that must match do, and hold bits.
     Raised,
+    /// `[0, i32::MAX)` bounds in operands 0..2, `i32::MAX` length in operand 2, and `0` in trailing index tables
+    /// (e.g. `page_table` after `span_start`, `span_end`, `kv_lens`) so valid-page loops execute alongside `Raised`'s
+    /// out-of-bounds skip coverage.
+    RaisedIndexed,
 }
 
 impl Integers {
@@ -507,6 +511,7 @@ impl Integers {
         match self {
             Self::Each(pattern) => pattern,
             Self::Raised => Pattern::Constant(if before == 0 { 0 } else { i32::MAX as u32 }),
+            Self::RaisedIndexed => Pattern::Constant(if before == 1 || before == 2 { i32::MAX as u32 } else { 0 }),
         }
     }
 }
@@ -1844,6 +1849,7 @@ impl Audit<'_> {
         let most = ends.last().copied().unwrap_or(0);
         // Bounds in two operands hold elements only where the operands differ; one integer operand has nothing to raise.
         let raised = (integer_operands > 1).then_some(Integers::Raised);
+        let raised_indexed = (integer_operands > 2).then_some(Integers::RaisedIndexed);
         let contents = match (steered, values) {
             (false, _) => vec![Integers::ZERO],
             (true, Values::Ordinary) => vec![split(most)],
@@ -1859,6 +1865,7 @@ impl Audit<'_> {
             ]
             .into_iter()
             .chain(raised)
+            .chain(raised_indexed)
             .chain(ends.iter().map(|end| split(*end)))
             .collect(),
         };
@@ -2495,14 +2502,16 @@ mod tests {
         }
     }
 
-    /// TMA reads Hopper's tile of `dQ` (`bwd::reduces_dq`) out of the stage the step has done with until thread 0, which
-    /// sent it, waits for the reads, before the ring loads the stage again or the CTA ends.
+    /// TMA reads Hopper's tile of `dQ` (`bwd::reduces_dq`) out of its staging buffer until the elected lane waits for
+    /// the reads, before the next tile overwrites the buffer (or the ring reloads its stage) and before the CTA ends.
     #[test]
     fn a_tile_of_dq_is_read_before_its_stage_is_loaded_again_or_the_cta_ends() {
         const IS_READ: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::BulkWait { read: true, .. });
         let (_, generated) = backward_of(TargetSm::Sm90a);
         assert_eq!(audit(&generated, TargetSm::Sm90a, |_| {}).map(|_| ()), Ok(()));
-        let ended = audit(&generated, TargetSm::Sm90a, |s| drop_first(s, IS_READ)).expect_err("ended during a read");
+        let overwritten = audit(&generated, TargetSm::Sm90a, |s| drop_first(s, IS_READ)).expect_err("overwrote during a read");
+        assert!(overwritten.contains("cp.reduce.async.bulk.tensor") || overwritten.contains("bulk copies"), "{overwritten}");
+        let ended = audit(&generated, TargetSm::Sm90a, |s| drop_last(s, IS_READ)).expect_err("ended during a read");
         assert!(ended.contains("bulk copies"), "{ended}");
     }
 

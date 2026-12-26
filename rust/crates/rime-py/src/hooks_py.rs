@@ -229,8 +229,9 @@ fn axis_tuple(axis: Axis) -> HookAxisTuple {
 fn hook_program_info<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyDict>> {
     let program = Program::parse(text).map_err(hook_err)?;
     let lanes = program.lanes();
-    let unsigned: Vec<u8> = (0..lanes)
+    let unsigned: Vec<u32> = (0..lanes)
         .filter(|&lane| program.lane_kind(lane) == Kind::U32)
+        .map(u32::from)
         .collect();
     let sides: Vec<(&'static str, bool, HookAxisTuple, HookAxisTuple)> =
         program
