@@ -2234,10 +2234,61 @@ fn build_family_plan(
     Ok(Ok(plan))
 }
 
+/// Whether the vector FP32 decode kernel (`stage4_attention.rs`) natively supports `surface` and `attrs`,
+/// so a float32 `"highest"` decode runs true 24-bit IEEE FP32 FMA instead of 2-part TF32 tensor-core emulation.
+fn vector_decode_supports_highest_f32(
+    surface: &AttentionSurface,
+    direct: bool,
+    attrs: &[(String, AttrValue)],
+) -> bool {
+    let attrs_supported = attrs.iter().all(|(k, _)| {
+        matches!(
+            k.as_str(),
+            "accurate"
+                | "uses_pdl"
+                | "precision"
+                | "mask"
+                | "window_size"
+                | "scale"
+                | "softcap"
+                | "softcap_val"
+                | "page_size"
+                | "kv_head_major_pages"
+                | "has_sinks"
+                | "sinks"
+                | "requested_block_kv"
+                | "requested_splits"
+                | "seq_kv"
+                | "spans"
+                | "values"
+        )
+    });
+    attrs_supported
+        && surface.layout == AttentionLayout::Bshd
+        && surface.spans.is_none()
+        && surface.bias.is_none()
+        && !surface.values_in_key
+        && surface.carried.is_none()
+        && surface.gate.is_none()
+        && surface.query_prologue.is_none()
+        && surface.rope_pullback.is_none()
+        && surface.dropout.is_none()
+        && !surface.fill
+        && surface.rounds.is_none()
+        && !surface.key_scales
+        && surface.cache.is_none_or(|cache| !cache.sources && cache.codes.is_none())
+        && match surface.sinks {
+            None => true,
+            Some(Sinks::Head) => direct,
+            Some(Sinks::Query) => false,
+        }
+}
+
 /// Whether a decode composite (`rime.attention_decode_direct` or `_split_kv`) decodes on the prefill forward, as
 /// `derive_attention_plan` routes it (`decode_runs_on_forward`): where tensor cores take its queries' type and heads and a
-/// tile of the forward fits the target. The vector kernels take the rest. A call the forward's reading refuses stays with
-/// it where tensor cores take its type and heads (`tensor_cores_take_decode`), so that it names what it does not take.
+/// tile of the forward fits the target. The vector kernels take the rest, including float32 `"highest"` decodes whose
+/// surface the vector FP32 kernel natively supports. A call the forward's reading refuses stays with it where tensor
+/// cores take its type and heads (`tensor_cores_take_decode`), so that it names what it does not take.
 pub(crate) fn decodes_on_forward(req: &RegionPlanRequest) -> bool {
     let direct = match req.composite_name.as_str() {
         crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_DIRECT => true,
@@ -2250,6 +2301,12 @@ pub(crate) fn decodes_on_forward(req: &RegionPlanRequest) -> bool {
         decode_forward_call(req, target_sm, &mut attrs, (direct, uses_pdl)).ok()?.ok()
     });
     if let Some(call) = call {
+        if call.plan_req.dtype == MmaDType::Tf32
+            && call.surface.highest
+            && vector_decode_supports_highest_f32(&call.surface, direct, &req.attrs)
+        {
+            return false;
+        }
         let ratio = call.plan_req.num_q_heads / call.plan_req.num_kv_heads;
         return decode_runs_on_forward(call.plan_req, call.facts, ratio);
     }

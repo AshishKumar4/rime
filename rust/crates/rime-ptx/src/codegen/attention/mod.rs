@@ -2234,11 +2234,8 @@ pub(super) fn grad_tile(spec: &AttentionCodegenSpec) -> (MmaDType, SwizzleMode) 
 }
 
 /// Emits the split of fp32 operand registers `regs` into their leading TF32 parts (`{prefix}h{i}`), each the nearest TF32
-/// as an fp32 value (half a TF32 unit added to the bits, which a carry takes into the exponent, before the 13 bits past
-/// TF32's 10 are cleared: `cvt.rna.tf32.f32` by integer steps, as its result's layout is the implementation's), and what
-/// is left of them (`{prefix}l{i}`), exact in fp32 and at most half a unit, whose own 13 low bits the tensor cores drop,
-/// as `emit_split_products` multiplies them. A NaN, whose leading part the carry may take anywhere, leaves a NaN in what
-/// is left of it, and so in the products.
+/// as an fp32 value (`cvt.rna.tf32.f32` by integer steps), and their low residuals (`{prefix}l{i}`), rounded to nearest
+/// TF32 (`+ 4096`, preserving NaN) so the tensor cores do not truncate the low residual toward zero.
 pub(super) fn emit_tf32_split(body: &mut Vec<String>, regs: &[&str], prefix: &str) {
     for (i, reg) in regs.iter().enumerate() {
         body.extend([
@@ -2248,6 +2245,8 @@ pub(super) fn emit_tf32_split(body: &mut Vec<String>, regs: &[&str], prefix: &st
             format!("mov.b32 %f_split_hi, {prefix}h{i};"),
             "sub.f32 %f_split, %f_split, %f_split_hi;".into(),
             format!("mov.b32 {prefix}l{i}, %f_split;"),
+            format!("setp.nan.f32 %p_tf_nan, {prefix}l{i}, {prefix}l{i};"),
+            format!("@!%p_tf_nan add.u32 {prefix}l{i}, {prefix}l{i}, 4096;"),
         ]);
     }
 }
@@ -2299,16 +2298,24 @@ pub(super) fn emit_tf32_round_tile(body: &mut Vec<String>, (base, bytes): (&str,
 }
 
 /// Emits `D = A · B + C` of one `mma.sync` step whose operands split in two (`splits_products`), from the TF32 parts
-/// `emit_tf32_split` left A in (`%r_sa…`) and B in (`%r_sb…`): three products, the small terms first, `lo·hi` into `D`
-/// from `C`, then `hi·lo` and `hi·hi` onto it.
+/// `emit_tf32_split` left A in (`%r_sa…`) and B in (`%r_sb…`): accumulates `lo·lo + lo·hi + hi·lo` in a dedicated
+/// zero-initialized low accumulator `%f_sla0..3` so small correction terms are not truncated against `C` on each MMA,
+/// multiplies `hi·hi + C` into `D`, and adds `%f_sla0..3` once per `k8` step.
 pub(super) fn emit_split_products(body: &mut Vec<String>, dtype: MmaDType, (d, c): (&str, &str)) {
     let (ah, al) = ("{%r_sah0, %r_sah1, %r_sah2, %r_sah3}", "{%r_sal0, %r_sal1, %r_sal2, %r_sal3}");
     let (bh, bl) = ("{%r_sbh0, %r_sbh1}", "{%r_sbl0, %r_sbl1}");
+    let lo = "{%f_sla0, %f_sla1, %f_sla2, %f_sla3}";
+    let zero = "{%f_sz0, %f_sz0, %f_sz0, %f_sz0}";
     body.extend([
-        dtype.mma_sync_instruction(d, al, bh, c, "%r_zero", "%r_zero"),
-        dtype.mma_sync_instruction(d, ah, bl, d, "%r_zero", "%r_zero"),
-        dtype.mma_sync_instruction(d, ah, bh, d, "%r_zero", "%r_zero"),
+        "mov.f32 %f_sz0, 0f00000000;".into(),
+        dtype.mma_sync_instruction(lo, al, bl, zero, "%r_zero", "%r_zero"),
+        dtype.mma_sync_instruction(lo, al, bh, lo, "%r_zero", "%r_zero"),
+        dtype.mma_sync_instruction(lo, ah, bl, lo, "%r_zero", "%r_zero"),
+        dtype.mma_sync_instruction(d, ah, bh, c, "%r_zero", "%r_zero"),
     ]);
+    for (idx, dr) in d.trim_matches(|ch| ch == '{' || ch == '}').split(',').map(str::trim).enumerate() {
+        body.push(format!("add.f32 {dr}, {dr}, %f_sla{idx};"));
+    }
 }
 
 /// The registers of a TF32 call's rounding (`emit_tf32_nearest`, `emit_tf32_round_tile`) or split products
@@ -2325,11 +2332,15 @@ pub(super) fn tf32_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
         ];
     }
     vec![
+        PtxRegDecl::named(PtxType::Pred, &["%p_tf_nan"]),
         PtxRegDecl::named(
             PtxType::B32,
             &["%r_sah0", "%r_sah1", "%r_sah2", "%r_sah3", "%r_sal0", "%r_sal1", "%r_sal2", "%r_sal3", "%r_sbh0", "%r_sbh1", "%r_sbl0", "%r_sbl1"],
         ),
-        PtxRegDecl::named(PtxType::F32, &["%f_split", "%f_split_hi"]),
+        PtxRegDecl::named(
+            PtxType::F32,
+            &["%f_split", "%f_split_hi", "%f_sz0", "%f_sla0", "%f_sla1", "%f_sla2", "%f_sla3"],
+        ),
     ]
 }
 
