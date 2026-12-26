@@ -72,6 +72,24 @@ pub(crate) struct Slot {
     pub(crate) within: Option<(usize, u64)>,
 }
 
+impl Slot {
+    pub(crate) fn root(slots: &[Self], slot: usize) -> usize {
+        slots[slot].within.map_or(slot, |(root, _)| root)
+    }
+
+    pub(crate) fn argument_root(slots: &[Self], slot: usize) -> Option<usize> {
+        let root = Self::root(slots, slot);
+        slots[root].argument.as_ref().map(|_| root)
+    }
+
+    fn check_view(&self, offset: u64, dtype: BufferDType) -> Result<(), RuntimeError> {
+        if let Some(tensor) = &self.tensor {
+            crate::tensor::aligned(tensor.storage().cu_deviceptr() + offset, dtype)?;
+        }
+        Ok(())
+    }
+}
+
 /// Operations that run in one graph: the step's, or one turn of a loop's.
 #[derive(Clone)]
 pub(crate) struct Frame {
@@ -92,7 +110,7 @@ impl Frame {
 
 #[derive(Clone)]
 pub(crate) struct Node {
-    /// What it does with each slot.
+    /// Keep the original ranges for alias checks. Only scheduling and liveness merge views.
     pub(crate) accesses: Vec<Access>,
     pub(crate) action: Action,
 }
@@ -173,20 +191,6 @@ pub(crate) enum Action {
     },
 }
 
-impl Action {
-    /// The slots it reads or writes the memory of, where it is an operation that arguments' addresses are given to.
-    pub(crate) fn slots(&self) -> Box<dyn Iterator<Item = usize> + '_> {
-        match self {
-            Self::Launch { args, rets, scratch, .. } => {
-                let operands = args.iter().chain(rets).map(|operand| operand.slot);
-                Box::new(operands.chain(scratch.iter().map(|view| view.slot)))
-            }
-            Self::Fill { slot, .. } => Box::new(std::iter::once(*slot)),
-            Self::Copy { from, to } => Box::new([*from, *to].into_iter()),
-            _ => Box::new(std::iter::empty()),
-        }
-    }
-}
 
 /// The tensors of a ragged all-to-all: see [`Step::ragged_all_to_all`].
 #[derive(Clone, Copy, Debug)]
@@ -274,11 +278,11 @@ fn scratch_accesses(views: &[(ScratchView, bool)], slots: &[Slot]) -> Vec<Access
 
 /// `accesses`, what each does with a view ([`Step::within`]) done with the slot it is of: of which a write keeps the
 /// rest. What one does with a view and another with the slot it is of, or with another view of it, is one access.
-fn of_whole(accesses: Vec<Access>, slots: &[Slot]) -> Vec<Access> {
+pub(crate) fn of_whole(accesses: &[Access], slots: &[Slot]) -> Vec<Access> {
     let of = |access: &Access| slots[access.tensor].within.map(|(of, _)| of);
     let viewed: Vec<usize> = accesses.iter().filter_map(of).collect();
     let mut found: Vec<Access> = Vec::with_capacity(accesses.len());
-    for Access { tensor, kind } in accesses {
+    for &Access { tensor, kind } in accesses {
         let (tensor, kind) = match (slots[tensor].within, kind) {
             (Some((of, _)), AccessKind::Write { .. }) => (of, AccessKind::Write { reads: true, all: false }),
             (Some((of, _)), AccessKind::Read) => (of, AccessKind::Read),
@@ -367,8 +371,8 @@ impl Step {
     /// A tensor that is named each time the step runs, in [`Stream::replay_with`](crate::Stream::replay_with), which
     /// takes them in the order of these calls.
     ///
-    /// Loops can use one, but none can be added in a loop. Neither a collective nor the flag of
-    /// [`repeat_while`](Self::repeat_while) can be one: copy it to workspace for them.
+    /// Loops can use one, including as their flag, but none can be added in a loop. Collectives
+    /// capture fixed addresses and use workspace for values that move between replays.
     pub fn argument(&mut self, dtype: BufferDType, dims: &[u64]) -> Result<Value, RuntimeError> {
         if self.frames.len() > 1 {
             return Err(RuntimeError::ArgumentOfLoop);
@@ -405,13 +409,8 @@ impl Step {
                 got,
             });
         }
-        // Workspace is aligned to any type.
-        if let Some(tensor) = &slot.tensor {
-            let address = tensor.storage().cu_deviceptr();
-            if !address.is_multiple_of(dtype.element_bytes()) {
-                return Err(RuntimeError::Misaligned { dtype, address });
-            }
-        }
+        let (root, offset) = slot.within.unwrap_or((slots[0], 0));
+        self.slots[root].check_view(offset, dtype)?;
         Ok(Value { contract, ..value })
     }
 
@@ -430,6 +429,7 @@ impl Step {
         }
         // A view of a view is one of what that is of.
         let (of, at) = whole.within.map_or((slots[0], from), |(of, at)| (of, at + from));
+        self.slots[of].check_view(at, dtype)?;
         let frame = self.slots[of].frame;
         let bytes = bytes as u64;
         self.slots.push(Slot { bytes, least: bytes, tensor: None, argument: None, frame, within: Some((of, at)) });
@@ -846,9 +846,6 @@ impl Step {
             });
         }
         let flag = slots[0];
-        if self.is_argument(flag) {
-            return Err(RuntimeError::ArgumentIn("the flag of a loop"));
-        }
         let condition = self.place(0);
         let test = |step: &mut Self| {
             step.push(
@@ -944,7 +941,7 @@ impl Step {
     }
 
     fn is_argument(&self, slot: usize) -> bool {
-        self.slots[slot].argument.is_some()
+        Slot::argument_root(&self.slots, slot).is_some()
     }
 
     fn innermost(&mut self) -> &mut Frame {
@@ -954,7 +951,6 @@ impl Step {
     }
 
     fn push(&mut self, accesses: Vec<Access>, action: Action) {
-        let accesses = of_whole(accesses, &self.slots);
         self.innermost().nodes.push(Node { accesses, action });
     }
 
@@ -1001,12 +997,12 @@ impl Drop for OpenLoop<'_> {
 fn outside(body: &Frame, slots: &[Slot], runs: bool) -> Vec<Access> {
     let mut found: Vec<Access> = Vec::new();
     for node in &body.nodes {
-        for access in &node.accesses {
+        for access in of_whole(&node.accesses, slots) {
             if slots[access.tensor].frame == body.id && slots[access.tensor].tensor.is_none() {
                 continue;
             }
             let Some(other) = found.iter_mut().find(|other| other.tensor == access.tensor) else {
-                found.push(*access);
+                found.push(access);
                 continue;
             };
             if other.writes() || access.writes() {

@@ -177,9 +177,13 @@ pub(crate) fn on_tensor_cores(dot: &Dot, a: &Shape, b: &Shape, to: &Shape) -> bo
         };
     let (rows, columns) = dot.free(a.dims.len(), b.dims.len());
     let size = |shape: &Shape, dims: &[usize]| -> u64 { dims.iter().map(|dim| shape.dims[*dim]).product() };
-    let matrices = size(a, &rows) > 1 && size(b, &columns) > 1;
+    let matrices = matrix_product(size(a, &rows), size(b, &columns));
     let types = operands && matches!(to.element, Element::Bf16 | Element::F16 | Element::F32);
     types && matrices && [a, b].iter().all(|shape| shape.count() > 0)
+}
+
+fn matrix_product(rows: u64, columns: u64) -> bool {
+    rows > 1 && columns > 1
 }
 
 /// Whether the dimensions of the operands of `dot`, of ranks `a` and `b`, are in the order the kernels for products read
@@ -282,7 +286,22 @@ pub(crate) fn stored_by_rows(plan: &RegionPlanResponse) -> bool {
 /// `work`: where the kernel's blocks leave processors of the device idle, and what the loops read again, each operand's
 /// element once for each result of its row or column, stays in the device's L2, so that no more of it comes from the
 /// device's memory than the kernel reads.
-fn folded(work: &GemmWork, l2_bytes: u64) -> bool {
+fn folded(work: &GemmWork, request: &RegionPlanRequest) -> bool {
+    // For a matrix-vector product the matrix streams exactly once, however much larger than L2.
+    // Treat a plain dense composite like the bare dot in its definition. Preserve a requested launch
+    // configuration and composite epilogues, which have their own kernels.
+    if let ([_, _], [out]) = (&request.operands[..], &request.results[..])
+        && let Some((&columns, rows)) = out.dims.split_last()
+        && !matrix_product(rows.iter().product(), columns)
+        && request.attrs.iter().all(|(name, value)| match name.as_str() {
+            "b_layout" => true,
+            "requested_splits" => matches!(value, AttrValue::I64(0 | 1)),
+            _ => false,
+        })
+    {
+        return true;
+    }
+    let l2_bytes = request.target.l2_bytes;
     work.blocks < u64::from(work.processors) && work.rereads <= l2_bytes
 }
 
@@ -360,14 +379,14 @@ impl Kernel {
             PlanOutcome::Accepted(plan) => plan,
             PlanOutcome::Declined(why) => return because(&why),
         };
-        let RegionPlanRequest { operands, results, target, .. } = request;
         if !stored_by_rows(&plan) {
             return because("not stored by rows");
         }
         let work = || stage4_gemm_work(&plan.backend_config).map_err(|why| Error::internal(format!("{name}: {why}")));
-        if name == COMPOSITE_STAGE4_GEMM && work()?.is_some_and(|work| folded(&work, target.l2_bytes)) {
+        if name == COMPOSITE_STAGE4_GEMM && work()?.is_some_and(|work| folded(&work, &request)) {
             return Ok(Found::Loops);
         }
+        let RegionPlanRequest { operands, results, target, .. } = request;
         // A product's every result sums the depth of its first operand's rows, `[.., M, K]` in kernel order.
         let is_product = name == COMPOSITE_STAGE4_GEMM || name == COMPOSITE_BATCHED_GEMM;
         let depth = operands.first().and_then(|first| first.dims.last()).copied().unwrap_or(0);

@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use super::index::Atom;
 use super::math::{Bank, Writer};
+use super::{TargetSm, target_reduces_vectors};
 use super::{Binary, Fold, Index, Loops, LoopsError, Node, Part, Phases, Store, Ty, reduction};
 use crate::codegen::ir::PtxRegDecl;
 
@@ -140,6 +141,16 @@ const WARP: u64 = 32;
 /// Turns of a loop whose loads a thread puts in flight together, each turn's before it uses any.
 const AHEAD: u64 = 4;
 
+impl Ty {
+    /// Width of a column fold in units of the loads issued before the first use. A vector of eight
+    /// columns and four loads in flight needs twice as many pieces to expose one load per resident
+    /// thread. Rows whose stride breaks vector alignment use one column per thread.
+    pub fn column_groups(self, columns: u64) -> u64 {
+        let lanes = VECTOR / self.bytes();
+        if columns.is_multiple_of(lanes) { lanes.div_ceil(AHEAD) } else { 1 }
+    }
+}
+
 /// A part whose threads of a warp share each step's fold.
 struct Warp {
     /// The register of the thread's number in its warp.
@@ -240,11 +251,12 @@ pub(super) fn steps(loops: &Loops, device: u64) -> Result<u64, LoopsError> {
     Ok(laid_out(&shares)?.1)
 }
 
-pub(super) fn write(loops: &Loops, target: (bool, u64)) -> Result<Written, LoopsError> {
-    let shares: Vec<Shares> = loops.parts.iter().map(|part| shares(part, loops, target)).collect();
+pub(super) fn write(loops: &Loops, target: TargetSm, device: u64) -> Result<Written, LoopsError> {
+    let sharing = (target_reduces_vectors(target), device);
+    let shares: Vec<Shares> = loops.parts.iter().map(|part| shares(part, loops, sharing)).collect();
     let (starts, steps) = laid_out(&shares)?;
     let largest = loops.parts.iter().map(largest).max().unwrap_or(0).max(i128::from(steps));
-    let (mut body, params) = Body::new(loops, (loops.inputs.len(), loops.outputs.len()), largest > i128::from(i32::MAX));
+    let (mut body, params) = Body::new(loops, (loops.inputs.len(), loops.outputs.len()), largest > i128::from(i32::MAX), target);
     let threads = super::threads(steps);
     let (block, thread) = (body.out.reg(Bank::B32), body.out.reg(Bank::B32));
     body.out.put(format!("mov.u32 {block}, %ctaid.x;"));
@@ -304,10 +316,11 @@ pub(super) fn write(loops: &Loops, target: (bool, u64)) -> Result<Written, Loops
 
 /// The body of a kernel of one block that takes each of `phases` in turn, a barrier between them: each phase's parts
 /// laid out from its first thread on, as `write` lays out those of one.
-pub(super) fn write_phases(phases: &Phases, target: (bool, u64)) -> Result<Written, LoopsError> {
+pub(super) fn write_phases(phases: &Phases, target: TargetSm, device: u64) -> Result<Written, LoopsError> {
+    let sharing = (target_reduces_vectors(target), device);
     let all = || phases.phases.iter().flat_map(|loops| loops.parts.iter().map(move |part| (loops, part)));
     let shares: Vec<Vec<Shares>> =
-        phases.phases.iter().map(|loops| loops.parts.iter().map(|part| shares(part, loops, target)).collect()).collect();
+        phases.phases.iter().map(|loops| loops.parts.iter().map(|part| shares(part, loops, sharing)).collect()).collect();
     // Where each part's threads start in its phase, and how many the most of any phase takes.
     let mut starts: Vec<Vec<u64>> = Vec::with_capacity(shares.len());
     let mut steps = 0u64;
@@ -319,7 +332,7 @@ pub(super) fn write_phases(phases: &Phases, target: (bool, u64)) -> Result<Writt
     let largest = all().map(|(_, part)| largest(part)).max().unwrap_or(0).max(i128::from(steps));
     let [given, stored] = phases.buffers();
     let first = &phases.phases[0];
-    let (mut body, params) = Body::new(first, (given.len(), stored.len()), largest > i128::from(i32::MAX));
+    let (mut body, params) = Body::new(first, (given.len(), stored.len()), largest > i128::from(i32::MAX), target);
     let (kernel_inputs, kernel_outputs) = (body.inputs.clone(), body.outputs.clone());
     let thread = body.out.reg(Bank::B32);
     body.out.put(format!("mov.u32 {thread}, %tid.x;"));
@@ -395,8 +408,8 @@ fn largest(part: &Part) -> i128 {
 impl<'a> Body<'a> {
     /// A body that has loaded the addresses of so many inputs and outputs, and their parameters' names. It computes
     /// numbers as `loops` do.
-    pub(super) fn new(loops: &'a Loops, (inputs, outputs): (usize, usize), wide: bool) -> (Self, Vec<String>) {
-        let mut out = Writer::default();
+    pub(super) fn new(loops: &'a Loops, (inputs, outputs): (usize, usize), wide: bool, target: TargetSm) -> (Self, Vec<String>) {
+        let mut out = Writer::new(target);
         let named = |kind: &str, count: usize| (0..count).map(|nth| format!("{kind}{nth}")).collect::<Vec<_>>();
         let (inputs, outputs) = (named("in", inputs), named("out", outputs));
         let params = [&inputs[..], &outputs[..]].concat();
@@ -1233,10 +1246,11 @@ impl<'a> Body<'a> {
         if bits >= 32 {
             return word.to_owned();
         }
-        let above = 32 - bits * (nth + 1);
+        let width = if ty == Ty::E2m1 { 4 } else { bits };
+        let above = 32 - bits * nth - width;
         let high = if above > 0 { self.out.op(Bank::B32, "shl.b32", &[word, &above.to_string()]) } else { word.into() };
         let op = if ty.is_signed() { "shr.s32" } else { "shr.u32" };
-        let own = self.out.op(Bank::B32, op, &[&high, &(32 - bits).to_string()]);
+        let own = self.out.op(Bank::B32, op, &[&high, &(32 - width).to_string()]);
         if ty == Ty::Pred { self.out.op(Bank::Pred, "setp.ne.u32", &[&own, "0"]) } else { own }
     }
 
