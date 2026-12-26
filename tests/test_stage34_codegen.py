@@ -1048,27 +1048,31 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
 
 def test_stage4_attention_decode_and_qsa_direct_ptx_codegen_and_abi() -> None:
     # FlashDecoding GQA-packed paged split-KV plan on Blackwell B300 (asymmetric MLA 192/128);
-    # split decode refuses sinks (sinks fold at merge).
-    with pytest.raises(ValueError):
-        rime.codegen_plan_attention_launch(
-            "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, page_size=16,
-            mask="sliding_window", window_size=4096, softcap=True, has_sinks=True, uses_pdl=True,
-        )
+    # split decode refuses sinks (sinks fold at merge) via `{admitted: False, reason: ...}`.
+    declined_sinks = rime.codegen_plan_attention_launch(
+        "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, page_size=16,
+        mask="sliding_window", window_size=4096, softcap=True, has_sinks=True, uses_pdl=True,
+    )
+    assert declined_sinks["admitted"] is False and declined_sinks["reason"]
+    assert declined_sinks["kv_splits"] == 0 and declined_sinks["family"] is None
     plan_dec = rime.codegen_plan_attention_launch(
         "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, page_size=16,
         mask="sliding_window", window_size=4096, softcap=True, uses_pdl=True,
     )
+    assert plan_dec["admitted"] is True and plan_dec["reason"] is None
     assert plan_dec["gqa_ratio"] == 8 and plan_dec["gqa_packed_q"] is True
     assert plan_dec["kv_splits"] >= 8 and plan_dec["page_size"] == 16
 
-    with pytest.raises(ValueError):
-        rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 30, 8, 128)
-    with pytest.raises(ValueError):
-        rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 32, 4, 128, has_doc_ids=True)
-    with pytest.raises(ValueError):
+    for bad_plan in (
+        rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 30, 8, 128),
+        rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 32, 4, 128, has_doc_ids=True),
         rime.codegen_plan_attention_launch(
             "sm_103a", 2, 64, 64, 8, 4, 128, kind="qsa_fwd", page_size=16
-        )
+        ),
+    ):
+        assert bad_plan["admitted"] is False and bad_plan["reason"]
+    with pytest.raises(ValueError):
+        rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 32, 4, 128, kind="bogus_kind")
 
     plan_mrg = rime.codegen_plan_attention_launch(
         "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, kind="decode_merge", page_size=16,
@@ -1237,21 +1241,22 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         assert rec_gen["smem_bytes"] == plan_rec["smem_bytes"]
         assert rec_gen["tmem_columns"] == plan_rec["tmem_columns"]
 
-    # Explicit scope enforcement (no silent flag drops) & arbitrary long-tap conv1d (W=31).
-    with pytest.raises(ValueError):
-        rime.codegen_plan_recurrence_launch("sm_103a", 2, 256, 1, 1, 2560, kind="conv1d_fwd", conv_width=1, has_state_in=True)
-    with pytest.raises(ValueError):
-        rime.codegen_plan_recurrence_launch("sm_103a", 2, 2048, 16, 128, 128, kind="chunk_state", has_state_in=True)
-    with pytest.raises(ValueError):
-        rime.codegen_plan_recurrence_launch("sm_103a", 2, 2048, 16, 128, 128, kind="chunk_state", accurate=True)
-    with pytest.raises(ValueError):
-        rime.codegen_plan_recurrence_launch("sm_103a", 2, 64, 16, 128, 128, kind="bwd", has_state_in=False)
-    with pytest.raises(ValueError):
+    # Explicit scope enforcement (verdict `{admitted: False, reason: ...}`) & arbitrary long-tap conv1d (W=31).
+    for bad_rec in (
+        rime.codegen_plan_recurrence_launch("sm_103a", 2, 256, 1, 1, 2560, kind="conv1d_fwd", conv_width=1, has_state_in=True),
+        rime.codegen_plan_recurrence_launch("sm_103a", 2, 2048, 16, 128, 128, kind="chunk_state", has_state_in=True),
+        rime.codegen_plan_recurrence_launch("sm_103a", 2, 2048, 16, 128, 128, kind="chunk_state", accurate=True),
+        rime.codegen_plan_recurrence_launch("sm_103a", 2, 64, 16, 128, 128, kind="bwd", has_state_in=False),
         rime.codegen_plan_recurrence_launch(
             "sm_103a", 2, 100, 16, 128, 128, kind="chunk_intra", requested_chunk_size=100
-        )
+        ),
+    ):
+        assert bad_rec["admitted"] is False and bad_rec["reason"]
+        assert bad_rec["chunk_size"] == 0 and bad_rec["family"] is None
+    with pytest.raises(ValueError):
+        rime.codegen_plan_recurrence_launch("sm_103a", 2, 64, 16, 128, 128, kind="bogus_kind")
     tail_plan = rime.codegen_plan_recurrence_launch("sm_103a", 2, 100, 16, 128, 128, kind="chunk_intra")
-    assert tail_plan["chunk_size"] == 64
+    assert tail_plan["admitted"] is True and tail_plan["reason"] is None and tail_plan["chunk_size"] == 64
 
     conv31_plan = rime.codegen_plan_recurrence_launch(
         "sm_103a", 2, 256, 1, 1, 2560, kind="conv1d_bwd", conv_width=31, has_state_in=True, has_state_out=True

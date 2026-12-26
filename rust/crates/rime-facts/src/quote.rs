@@ -27,18 +27,54 @@ pub fn sku_of(sm: TargetSm) -> Option<&'static str> {
     sm.catalog_generation().and_then(default_sku)
 }
 
+/// Whether `sku` (case-insensitive) has pinned `nvgpu-lean` hardware facts.
+pub fn has_pinned_facts(sku: &str) -> bool {
+    pinned_facts_for(sku).is_some()
+}
+
+/// Canonical catalog SKU id (`"b200"`, `"b300"`, `"h100"`, `"gh200"`, ...) for a device `identifier`
+/// (exact `device_kind`, case-insensitive SKU id, or longest known device-kind prefix including
+/// `"NVIDIA GB200"` and `"NVIDIA GB300"`), falling back to `default_sku(generation)` when `generation`
+/// is given. Returns `None` when unknown or when `pinned_only` is true and the resolved SKU lacks
+/// pinned `nvgpu-lean` facts.
+pub fn sku_of_device(identifier: &str, generation: Option<&str>, pinned_only: bool) -> Option<String> {
+    static ENTRIES: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    let entries = ENTRIES.get_or_init(|| {
+        let mut out: Vec<(String, String)> = catalog_skus()
+            .into_iter()
+            .map(|((sku, _isa), spec)| (spec.device_kind, sku))
+            .collect();
+        out.push(("NVIDIA GB200".into(), "b200".into()));
+        out.push(("NVIDIA GB300".into(), "b300".into()));
+        out
+    });
+    let matched = entries
+        .iter()
+        .find(|(device_kind, _)| identifier == device_kind)
+        .map(|(_, sku)| sku.as_str())
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|(_, sku)| identifier.eq_ignore_ascii_case(sku))
+                .map(|(_, sku)| sku.as_str())
+        })
+        .or_else(|| {
+            entries
+                .iter()
+                .filter(|(device_kind, _)| identifier.starts_with(device_kind.as_str()))
+                .max_by_key(|(device_kind, _)| device_kind.len())
+                .map(|(_, sku)| sku.as_str())
+        })
+        .or_else(|| generation.and_then(default_sku));
+    matched
+        .filter(|sku| !pinned_only || pinned_facts_for(sku).is_some())
+        .map(str::to_owned)
+}
+
 /// The SKU a target `spec` describes, which the calibration and the physics bound name: the catalog SKU of its device
 /// kind, else the one the catalog prices its generation as.
 pub fn sku_of_spec(spec: &TargetSpec) -> Option<String> {
-    static BY_DEVICE: OnceLock<Vec<(String, String)>> = OnceLock::new();
-    let by_device = BY_DEVICE.get_or_init(|| {
-        catalog_skus().into_iter().map(|((sku, _isa), spec)| (spec.device_kind, sku)).collect()
-    });
-    by_device
-        .iter()
-        .find(|(device_kind, _)| *device_kind == spec.device_kind)
-        .map(|(_, sku)| sku.clone())
-        .or_else(|| default_sku(&spec.generation).map(str::to_owned))
+    sku_of_device(&spec.device_kind, Some(&spec.generation), false)
 }
 
 /// What `launches` of a kernel `family` on `sku` are quoted at, of Rime's `analytic` price for them: that price times
@@ -77,6 +113,15 @@ mod tests {
         let unlisted = TargetSpec { device_kind: "an unlisted part".into(), ..gh200.clone() };
         assert_eq!(sku_of_spec(&unlisted).as_deref(), default_sku(&gh200.generation));
         assert_ne!(default_sku(&gh200.generation), Some("gh200"));
+        assert_eq!(sku_of_device("NVIDIA B200", None, true).as_deref(), Some("b200"));
+        assert_eq!(sku_of_device("NVIDIA GB200", None, true).as_deref(), Some("b200"));
+        assert_eq!(sku_of_device("NVIDIA GB300 SXM", None, true).as_deref(), Some("b300"));
+        assert_eq!(sku_of_device("NVIDIA B300 SXM6 AC", None, true).as_deref(), Some("b300"));
+        assert_eq!(sku_of_device("Tesla T4", None, false).as_deref(), Some("t4"));
+        assert_eq!(sku_of_device("Tesla T4", None, true), None);
+        assert_eq!(sku_of_device("unknown-gpu", None, false), None);
+        assert_eq!(sku_of_device("unknown-gpu", Some("sm100"), true).as_deref(), Some("b200"));
+        assert!(has_pinned_facts("b200") && has_pinned_facts("B300") && !has_pinned_facts("t4"));
     }
 
     /// On every SKU the calibration names, a quote is finite and never less than the physics bound of its launches.
