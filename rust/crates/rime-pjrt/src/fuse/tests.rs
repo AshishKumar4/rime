@@ -2951,7 +2951,9 @@ fn grouped_products_use_only_their_assigned_tokens() {
         let lengths = [[2i32, 0, 5], [0, 4, 2]];
         let sizes = lengths[..batches as usize].iter().flatten().flat_map(|x| x.to_le_bytes()).collect();
         let input = vec![vec![values(8 * k, 3), values(8 * n, 5), values(3 * k * n, 7), sizes]];
-        let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+        // Unlike the fold-splitting tests, exercise the actual persistent
+        // grouped grid, whose work distribution depends on the SM count.
+        let on = Target { device: Some(DeviceTarget { sm_count: 148, ..B200 }), devices: vec![0], ..Target::default() };
         let compiled = compile(program, &Options::default(), &on).unwrap();
         if element == Element::Bf16 {
             let work: f64 = compiled.steps.iter().filter_map(|step| match &step.action {
