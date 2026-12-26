@@ -6298,7 +6298,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                 "%rd_dq_base",
                 ("%r_bid_bh", "%r_q_head"),
                 ("%r_seq_q", "%r_q_tok"),
-                &dq_reg_at,
+                dq_reg_at,
                 true,
                 tag,
             );
@@ -6311,7 +6311,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                 "%rd_dq_base",
                 ("%r_bid_bh", "%r_q_head"),
                 ("%r_seq_q", "%r_q_tok"),
-                &dq_reg_at,
+                dq_reg_at,
                 true,
                 tag,
             );
@@ -6364,7 +6364,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                         );
                         body.push("wgmma.wait_group.sync.aligned 0;".into());
                         if f16_ds {
-                            emit_f16_ds_scale_regs(body, dq_cap / 2, &dq_reg_at, "%f_ds_scale", &format!("HP_DQP_{tag}_{first}_{off}"));
+                            emit_f16_ds_scale_regs(body, dq_cap / 2, dq_reg_at, "%f_ds_scale", &format!("HP_DQP_{tag}_{first}_{off}"));
                         }
                         emit_hp_dq_chunk(body, first + off, dq_cap, &format!("L_HP_DQP_{tag}_{}_{}", first, off));
                         off += dq_cap;
@@ -6385,7 +6385,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                         // wide `dV`+`dK` WGMMA pipeline (`D=256` with full surface compiles at 0 B spill).
                         body.push("wgmma.wait_group.sync.aligned 0;".into());
                         if f16_ds {
-                            emit_f16_ds_scale_regs(body, last_len / 2, &dq_reg_at, "%f_ds_scale", &format!("HP_DQC_{tag}_{first}"));
+                            emit_f16_ds_scale_regs(body, last_len / 2, dq_reg_at, "%f_ds_scale", &format!("HP_DQC_{tag}_{first}"));
                         }
                         emit_hp_dq_chunk(body, first + off, last_len, &format!("L_HP_DQ_{tag}_{first}"));
                     }
@@ -6431,7 +6431,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                 let last_off = ((len - 1) / dq_cap) * dq_cap;
                 let last_len = len - last_off;
                 if f16_ds {
-                    emit_f16_ds_scale_regs(body, last_len / 2, &dq_reg_at, "%f_ds_scale", &format!("HP_DQW_{tag}_{first}"));
+                    emit_f16_ds_scale_regs(body, last_len / 2, dq_reg_at, "%f_ds_scale", &format!("HP_DQW_{tag}_{first}"));
                 }
                 emit_hp_dq_chunk(body, first + last_off, last_len, &format!("L_HP_DQ_{tag}_{first}"));
             });

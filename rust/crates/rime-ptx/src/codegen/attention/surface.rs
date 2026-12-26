@@ -2869,6 +2869,7 @@ fn emit_store_query_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec,
 /// - RMSNorm sum-of-squares accumulates across lanes with a 5-step warp butterfly reduction (32× shorter latency chain),
 /// - rotary `(cos, sin)` and norm-weight loads coalesce across lanes `0..31`, and
 /// - saved `Q'` (`prologue.keeps`) writes 16-byte chunks coalesced along each row after `bar.warp.sync`.
+///
 /// Rows past `%r_seq_q` stay as they came.
 pub(super) fn emit_query_prologue(
     body: &mut Vec<String>,

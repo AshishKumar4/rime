@@ -872,8 +872,9 @@ fn backward_attention_work_with_grid(
     let dq_l2_bytes = if walks_keys {
         dq_tensor_bytes
     } else if makes.query_grads && makes.adds_query_grads {
-        // Each walked query tile reduces `block_q * head_dim` FP32 words into `dQ` in L2 (read + write).
-        2.0 * walked * block_q * f64::from(req.head_dim) * 4.0 * kv_heads
+        // Each walked query tile issues one-way fire-and-forget L2 reductions (`red.global.add` / TMA `ReduceAdd`)
+        // of `block_q * head_dim` FP32 words from the SM to L2 (no SM readback across the crossbar).
+        walked * block_q * f64::from(req.head_dim) * 4.0 * kv_heads
     } else {
         0.0
     };

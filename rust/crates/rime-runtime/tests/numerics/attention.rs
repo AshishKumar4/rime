@@ -3566,10 +3566,12 @@ fn backward_handles_all_neg_inf_bias_and_fp16_ds_overflow() {
                 split_grads,
                 ..AttentionSurface::default()
             };
-            let block_q = if hd == 256 && matches!(target_sm, TargetSm::Sm80 | TargetSm::Sm86 | TargetSm::Sm89) {
-                32
+            let (block_q, block_kv, stages) = if hd == 256 && matches!(target_sm, TargetSm::Sm80 | TargetSm::Sm86 | TargetSm::Sm89) {
+                (32, 32, 2)
+            } else if hd == 256 {
+                (64, 64, 1)
             } else {
-                64
+                (64, 64, 2)
             };
             let bwd_spec = AttentionCodegenSpec {
                 symbol: format!("rime_p18_{tag}"),
@@ -3577,10 +3579,10 @@ fn backward_handles_all_neg_inf_bias_and_fp16_ds_overflow() {
                 direction: AttentionDirection::BackwardDkvDq,
                 dtype: MmaDType::Bf16,
                 block_q,
-                block_kv: 64,
+                block_kv,
                 head_dim: hd as u32,
                 value_dim: hd as u32,
-                stages: if hd == 256 { 1 } else { 2 },
+                stages,
                 cluster_ctas: 1,
                 allow_nonportable_cluster: false,
                 uses_cta_group_2: false,
