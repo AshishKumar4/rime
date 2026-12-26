@@ -384,7 +384,7 @@ fn build_gmm_abi_and_params(
         }
         (None, GemmScaleMode::BlockScaledNvFp4) => DimConstraint::LogicalMultipleOf(64),
         (None, _) => {
-            if plan.uses_tma {
+            if plan.loads_k_rows_by_tma(spec.b_kn) {
                 DimConstraint::LogicalMultipleOf(tma_k_align)
             } else if req.dtype.is_block_scaled_fp4() {
                 DimConstraint::LogicalMultipleOf(2)

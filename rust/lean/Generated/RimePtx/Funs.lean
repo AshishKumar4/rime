@@ -5292,7 +5292,7 @@ def codegen.attention.plan.validate_paged_kv_alignment
             codegen.attention.plan.AttentionPlanError.InvalidPageAlignment)
 
 /-- [rime_ptx::codegen::gemm::plan::PARTS_MERGED_AT_ONCE]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1914:0-1914:40
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1921:0-1921:40
     Visibility: public -/
 @[global_simps, irreducible]
 def codegen.gemm.plan.PARTS_MERGED_AT_ONCE : Std.U32 := 8#u32
@@ -9027,7 +9027,7 @@ def codegen.attention.plan.decode_runs_on_forward
   | core.result.Result.Err _ => ok false
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_swizzle]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 932:0-952:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 939:0-959:1
     Visibility: public -/
 def codegen.gemm.plan.derive_gemm_swizzle
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
@@ -10765,7 +10765,7 @@ def codegen.gemm.plan.GemmScaleMode.is_weight_only
   | codegen.gemm.plan.GemmScaleMode.WeightOnlyNvFp4 => ok true
 
 /-- [rime_ptx::codegen::gemm::plan::next_tmem_pow2]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 302:0-317:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 309:0-324:1
     Visibility: public -/
 def codegen.gemm.plan.next_tmem_pow2
   (cols : Std.U32) :
@@ -10795,7 +10795,7 @@ def codegen.gemm.plan.next_tmem_pow2
             else ok (core.result.Result.Ok 512#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::derive_blackwell_tmem_turns_with_scales]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 321:0-344:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 328:0-351:1
     Visibility: public -/
 def codegen.gemm.plan.derive_blackwell_tmem_turns_with_scales
   (tile_n : Std.U32) (scale_cols : Std.U32) (max_tmem_cols : Std.U32) :
@@ -10851,7 +10851,7 @@ def codegen.gemm.plan.derive_blackwell_tmem_turns_with_scales
           codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::derive_blackwell_tmem_turns]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 350:0-361:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 357:0-368:1
     Visibility: public -/
 def codegen.gemm.plan.derive_blackwell_tmem_turns
   (tile_n : Std.U32) (needs_tmem_scales : Bool) (max_tmem_cols : Std.U32) :
@@ -10868,7 +10868,7 @@ def codegen.gemm.plan.derive_blackwell_tmem_turns
     max_tmem_cols
 
 /-- [rime_ptx::codegen::gemm::plan::derive_planar_snake_band]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 365:0-377:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 372:0-384:1
     Visibility: public -/
 def codegen.gemm.plan.derive_planar_snake_band
   (tile : (Std.U32 × Std.U32)) (tiles : (Std.U32 × Std.U32))
@@ -10890,7 +10890,7 @@ def codegen.gemm.plan.derive_planar_snake_band
       1#u32
 
 /-- [rime_ptx::codegen::gemm::plan::output_steps]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 380:0-388:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 387:0-395:1 -/
 def codegen.gemm.plan.output_steps
   (dtype : codegen.ir.MmaDType) (tile_m : Std.U32) (tile_n : Std.U32)
   (tile_k : Std.U32) :
@@ -10923,7 +10923,7 @@ def codegen.gemm.plan.output_steps
       else ok core.num.U32.MAX
 
 /-- [rime_ptx::codegen::gemm::plan::placed_stage_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 393:0-450:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 400:0-457:1
     Visibility: public -/
 def codegen.gemm.plan.placed_stage_bytes
   (dtype : codegen.ir.MmaDType) (tile_m : Std.U32) (tile_n : Std.U32)
@@ -11050,7 +11050,7 @@ def codegen.gemm.plan.placed_stage_bytes
                 codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_stage_budget_of]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 454:0-501:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 461:0-508:1
     Visibility: public -/
 def codegen.gemm.plan.gemm_stage_budget_of
   (raw_stage : Std.U32) (max_smem_bytes : Std.U32) (requested_stages : Std.U32)
@@ -11115,7 +11115,7 @@ def codegen.gemm.plan.gemm_stage_budget_of
             ok (core.result.Result.Ok (stages, v, total))
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_dims_groups]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 503:0-544:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 510:0-551:1 -/
 def codegen.gemm.plan.check_gemm_dims_groups
   (req : codegen.gemm.plan.GemmPlanRequest) :
   Result (core.result.Result Unit codegen.gemm.plan.GemmPlanError)
@@ -11286,7 +11286,7 @@ def codegen.gemm.plan.check_gemm_dims_groups
               else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_pdl]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 546:0-551:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 553:0-558:1 -/
 def codegen.gemm.plan.check_gemm_pdl
   (uses_pdl : Bool) (supports_pdl : Bool) :
   Result (core.result.Result Unit codegen.gemm.plan.GemmPlanError)
@@ -11301,7 +11301,7 @@ def codegen.gemm.plan.check_gemm_pdl
   else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_clc]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 553:0-558:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 560:0-565:1 -/
 def codegen.gemm.plan.check_gemm_clc
   (uses_clc : Bool) (supports_clc : Bool) :
   Result (core.result.Result Unit codegen.gemm.plan.GemmPlanError)
@@ -11316,7 +11316,7 @@ def codegen.gemm.plan.check_gemm_clc
   else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_target_caps]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 560:0-570:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 567:0-577:1 -/
 def codegen.gemm.plan.check_gemm_target_caps
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -11346,7 +11346,7 @@ def codegen.gemm.plan.check_gemm_target_caps
       codegen.gemm.plan.GemmPlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_output_caps]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 572:0-591:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 579:0-598:1 -/
 def codegen.gemm.plan.check_gemm_output_caps
   (out : codegen.gemm.plan.GemmOutputDType) (supports_fp8 : Bool)
   (supports_fp4 : Bool) :
@@ -11376,7 +11376,7 @@ def codegen.gemm.plan.check_gemm_output_caps
         codegen.gemm.plan.GemmPlanError.Fp4OutputUnsupportedOnTarget)
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_epilogue_and_acc]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 593:0-635:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 600:0-642:1 -/
 def codegen.gemm.plan.check_gemm_epilogue_and_acc
   (req : codegen.gemm.plan.GemmPlanRequest) :
   Result (core.result.Result Unit codegen.gemm.plan.GemmPlanError)
@@ -13233,7 +13233,7 @@ def codegen.gemm.plan.check_gemm_epilogue_and_acc
           else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_block_quant_align]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 637:0-676:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 644:0-683:1 -/
 def codegen.gemm.plan.check_gemm_block_quant_align
   (m : Std.U32) (out_cols : Std.U32) (out : codegen.gemm.plan.GemmOutputDType)
   (tiled_scales : Bool) :
@@ -13290,7 +13290,7 @@ def codegen.gemm.plan.check_gemm_block_quant_align
         codegen.gemm.plan.GemmPlanError.BlockQuantOutputAlignment)
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_scale_mode]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 678:0-772:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 685:0-779:1 -/
 def codegen.gemm.plan.check_gemm_scale_mode
   (req : codegen.gemm.plan.GemmPlanRequest)
   (family : codegen.legalize.NvidiaIsaFamily) :
@@ -13560,7 +13560,7 @@ def codegen.gemm.plan.check_gemm_scale_mode
             codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_grouped_caps]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 774:0-795:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 781:0-802:1 -/
 def codegen.gemm.plan.check_gemm_grouped_caps
   (req : codegen.gemm.plan.GemmPlanRequest) :
   Result (core.result.Result Unit codegen.gemm.plan.GemmPlanError)
@@ -13659,7 +13659,7 @@ def codegen.gemm.plan.check_gemm_grouped_caps
   else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_row_stride_tma_aligned]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 798:0-806:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 805:0-813:1
     Visibility: public -/
 def codegen.gemm.plan.gemm_row_stride_tma_aligned
   (dtype : codegen.ir.MmaDType) (k : Std.U32) : Result Bool := do
@@ -13687,7 +13687,7 @@ def codegen.gemm.plan.gemm_row_stride_tma_aligned
       else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::tgmm_gathered]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 810:0-817:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 817:0-824:1
     Visibility: public -/
 def codegen.gemm.plan.tgmm_gathered
   (mode : codegen.gemm.plan.GemmGatherMode) (x : Bool) : Result Bool := do
@@ -13698,7 +13698,7 @@ def codegen.gemm.plan.tgmm_gathered
   | codegen.gemm.plan.GemmGatherMode.GatheredBoth => ok true
 
 /-- [rime_ptx::codegen::gemm::plan::tgmm_mn_rows]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 826:0-829:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 833:0-836:1
     Visibility: public -/
 def codegen.gemm.plan.tgmm_mn_rows
   (req : codegen.gemm.plan.GemmPlanRequest) : Result Bool := do
@@ -13725,7 +13725,7 @@ def codegen.gemm.plan.tgmm_mn_rows
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::mn_major_reads_dtype]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1002:0-1010:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1009:0-1017:1
     Visibility: public -/
 def codegen.gemm.plan.mn_major_reads_dtype
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) :
@@ -13754,7 +13754,7 @@ def codegen.gemm.plan.mn_major_reads_dtype
   | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
 
 /-- [rime_ptx::codegen::gemm::plan::swizzle_rank]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 898:0-905:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 905:0-912:1 -/
 def codegen.gemm.plan.swizzle_rank
   (s : codegen.ir.SwizzleMode) : Result Std.U32 := do
   match s with
@@ -13764,7 +13764,7 @@ def codegen.gemm.plan.swizzle_rank
   | codegen.ir.SwizzleMode.B128 => ok 3#u32
 
 /-- [rime_ptx::codegen::gemm::plan::min_swizzle_mode]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 907:0-909:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 914:0-916:1 -/
 def codegen.gemm.plan.min_swizzle_mode
   (a : codegen.ir.SwizzleMode) (b : codegen.ir.SwizzleMode) :
   Result codegen.ir.SwizzleMode
@@ -13776,7 +13776,7 @@ def codegen.gemm.plan.min_swizzle_mode
   else ok b
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_n_minor_swizzle]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1015:0-1025:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1022:0-1032:1
     Visibility: public -/
 def codegen.gemm.plan.gemm_n_minor_swizzle
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
@@ -13796,7 +13796,7 @@ def codegen.gemm.plan.gemm_n_minor_swizzle
   else ok none
 
 /-- [rime_ptx::codegen::gemm::plan::tgmm_operand_lies]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 835:0-840:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 842:0-847:1
     Visibility: public -/
 def codegen.gemm.plan.tgmm_operand_lies
   (req : codegen.gemm.plan.GemmPlanRequest)
@@ -13817,7 +13817,7 @@ def codegen.gemm.plan.tgmm_operand_lies
     else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::blackwell_tgmm_rows_mn]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 844:0-846:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 851:0-853:1
     Visibility: public -/
 def codegen.gemm.plan.blackwell_tgmm_rows_mn
   (req : codegen.gemm.plan.GemmPlanRequest) : Result Bool := do
@@ -13829,7 +13829,7 @@ def codegen.gemm.plan.blackwell_tgmm_rows_mn
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::bq_min_tile_n]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 851:0-875:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 858:0-882:1 -/
 def codegen.gemm.plan.bq_min_tile_n
   (epilogue : codegen.gemm.plan.GemmEpilogue)
   (output_dtype : codegen.gemm.plan.GemmOutputDType) (is_mma_sync : Bool)
@@ -13866,7 +13866,7 @@ def codegen.gemm.plan.bq_min_tile_n
   else ok 0#u32
 
 /-- [rime_ptx::codegen::gemm::plan::validate_gemm_epilogue_and_scales]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 879:0-896:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 886:0-903:1
     Visibility: public -/
 def codegen.gemm.plan.validate_gemm_epilogue_and_scales
   (req : codegen.gemm.plan.GemmPlanRequest)
@@ -13939,7 +13939,7 @@ def codegen.gemm.plan.validate_gemm_epilogue_and_scales
       Unit (core.convert.FromSame codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::derive_tcgen05_halves_swizzle]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 914:0-929:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 921:0-936:1
     Visibility: public -/
 def codegen.gemm.plan.derive_tcgen05_halves_swizzle
   (dtype : codegen.ir.MmaDType) (extent : Std.U32) :
@@ -14001,7 +14001,7 @@ def codegen.gemm.plan.derive_tcgen05_halves_swizzle
         else ok codegen.ir.SwizzleMode.None
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_swizzle_for_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 957:0-972:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 964:0-979:1
     Visibility: public -/
 def codegen.gemm.plan.derive_gemm_swizzle_for_tile
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
@@ -14027,7 +14027,7 @@ def codegen.gemm.plan.derive_gemm_swizzle_for_tile
   else ok base
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_tma_swizzle_legal]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 978:0-997:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 985:0-1004:1
     Visibility: public -/
 def codegen.gemm.plan.gemm_tma_swizzle_legal
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
@@ -14086,7 +14086,7 @@ def codegen.ir.MmaDType.mma_sync_k
   | codegen.ir.MmaDType.MxFp4 => ok 64#u32
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_tile_k]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1027:0-1118:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1034:0-1125:1 -/
 def codegen.gemm.plan.derive_gemm_tile_k
   (req : codegen.gemm.plan.GemmPlanRequest)
   (family : codegen.legalize.NvidiaIsaFamily) :
@@ -14659,7 +14659,7 @@ def codegen.gemm.plan.derive_gemm_tile_k
               codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::is_block_scaled_dense_pairable]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1120:0-1137:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1127:0-1144:1 -/
 def codegen.gemm.plan.is_block_scaled_dense_pairable
   (req : codegen.gemm.plan.GemmPlanRequest) : Result Bool := do
   let b ←
@@ -14691,7 +14691,7 @@ def codegen.gemm.plan.is_block_scaled_dense_pairable
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::is_odd_64_dense_m]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1139:0-1159:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1146:0-1166:1 -/
 def codegen.gemm.plan.is_odd_64_dense_m
   (req : codegen.gemm.plan.GemmPlanRequest) : Result Bool := do
   let b ←
@@ -14735,7 +14735,7 @@ def codegen.gemm.plan.is_odd_64_dense_m
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::is_dense_odd_half_n]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1161:0-1184:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1168:0-1191:1 -/
 def codegen.gemm.plan.is_dense_odd_half_n
   (req : codegen.gemm.plan.GemmPlanRequest) (eff_n : Std.U32)
   (min_1cta_tn : Std.U32) :
@@ -14793,7 +14793,7 @@ def codegen.gemm.plan.is_dense_odd_half_n
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::is_grouped_unscaled_plain]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1186:0-1200:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1193:0-1207:1 -/
 def codegen.gemm.plan.is_grouped_unscaled_plain
   (req : codegen.gemm.plan.GemmPlanRequest) (min_1cta_tn : Std.U32) :
   Result Bool
@@ -14827,7 +14827,7 @@ def codegen.gemm.plan.is_grouped_unscaled_plain
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::is_dense_2cta_256n]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1202:0-1248:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1209:0-1255:1 -/
 def codegen.gemm.plan.is_dense_2cta_256n
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (eff_m : Std.U32)
@@ -14985,7 +14985,7 @@ def codegen.gemm.plan.is_dense_2cta_256n
     else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::blackwell_can_pair]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1250:0-1293:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1257:0-1300:1 -/
 def codegen.gemm.plan.blackwell_can_pair
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (tile_n : Std.U32) :
@@ -15618,7 +15618,7 @@ def codegen.gemm.plan.blackwell_can_pair
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::blackwell_select_raw_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1295:0-1391:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1302:0-1398:1 -/
 def codegen.gemm.plan.blackwell_select_raw_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -16005,7 +16005,7 @@ def codegen.gemm.plan.blackwell_select_raw_tile
                   else ok (64#u32, 64#u32, 1#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::derive_blackwell_dc_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1393:0-1426:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1400:0-1433:1 -/
 def codegen.gemm.plan.derive_blackwell_dc_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -16080,7 +16080,7 @@ def codegen.gemm.plan.derive_blackwell_dc_tile
       codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::hopper_tile_rows]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1430:0-1442:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1437:0-1449:1 -/
 def codegen.gemm.plan.hopper_tile_rows
   (req : codegen.gemm.plan.GemmPlanRequest) : Result Std.U32 := do
   match req.kind with
@@ -16096,7 +16096,7 @@ def codegen.gemm.plan.hopper_tile_rows
   | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok req.m
 
 /-- [rime_ptx::codegen::gemm::plan::hopper_select_raw_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1444:0-1466:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1451:0-1473:1 -/
 def codegen.gemm.plan.hopper_select_raw_tile
   (req : codegen.gemm.plan.GemmPlanRequest) : Result (Std.U32 × Std.U32) := do
   let eff_m ← codegen.gemm.plan.hopper_tile_rows req
@@ -16148,7 +16148,7 @@ def codegen.gemm.plan.hopper_select_raw_tile
     else ok (tm, 64#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::hopper_uses_pingpong]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1472:0-1486:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1479:0-1493:1 -/
 def codegen.gemm.plan.hopper_uses_pingpong
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (cwg : Std.U32) :
@@ -16193,7 +16193,7 @@ def codegen.gemm.plan.hopper_uses_pingpong
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::hopper_cluster_ctas]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1488:0-1492:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1495:0-1499:1 -/
 def codegen.gemm.plan.hopper_cluster_ctas
   (_req : codegen.gemm.plan.GemmPlanRequest) (_cwg : Std.U32) (_pp : Bool) :
   Result Std.U32
@@ -16201,7 +16201,7 @@ def codegen.gemm.plan.hopper_cluster_ctas
   ok 1#u32
 
 /-- [rime_ptx::codegen::gemm::plan::derive_hopper_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1494:0-1515:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1501:0-1522:1 -/
 def codegen.gemm.plan.derive_hopper_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -16254,7 +16254,7 @@ def codegen.gemm.plan.derive_hopper_tile
           codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::derive_mma_sync_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1517:0-1598:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1524:0-1605:1 -/
 def codegen.gemm.plan.derive_mma_sync_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -16621,7 +16621,7 @@ def codegen.gemm.plan.derive_mma_sync_tile
             codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_family_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1600:0-1620:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1607:0-1627:1 -/
 def codegen.gemm.plan.derive_gemm_family_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -16678,7 +16678,7 @@ def codegen.gemm.plan.derive_gemm_family_tile
       codegen.gemm.plan.derive_mma_sync_tile { req with kind := gkk } facts
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_block_quant_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1622:0-1664:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1629:0-1671:1 -/
 def codegen.gemm.plan.check_gemm_block_quant_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (family : codegen.legalize.NvidiaIsaFamily) (tile_n : Std.U32)
@@ -16740,7 +16740,7 @@ def codegen.gemm.plan.check_gemm_block_quant_tile
   else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_active_ctas]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1693:0-1716:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1700:0-1723:1 -/
 def codegen.gemm.plan.derive_gemm_active_ctas
   (effective_persistent : Bool) (multiprocessors : Std.U32)
   (cluster_ctas : Std.U32) (tiles_m : Std.U32) (tiles_n : Std.U32) :
@@ -16769,7 +16769,7 @@ def codegen.gemm.plan.derive_gemm_active_ctas
     else ok (UScalar.cast .U32 total_u64)
 
 /-- [rime_ptx::codegen::gemm::plan::gemv_takes_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1720:0-1729:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1727:0-1736:1 -/
 def codegen.gemm.plan.gemv_takes_tile
   (req : codegen.gemm.plan.GemmPlanRequest) (block_k : Std.U32) :
   Result Bool
@@ -16802,7 +16802,7 @@ def codegen.gemm.plan.gemv_takes_tile
       else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::gemv_active_ctas]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1732:0-1743:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1739:0-1750:1 -/
 def codegen.gemm.plan.gemv_active_ctas
   (req : codegen.gemm.plan.GemmPlanRequest) (out_n : Std.U32) (tiles : Std.U64)
   (splits : Std.U32) :
@@ -16829,13 +16829,13 @@ def codegen.gemm.plan.gemv_active_ctas
   else ok (UScalar.cast .U32 blocks)
 
 /-- [rime_ptx::codegen::gemm::plan::GEMV_THREADS]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1746:0-1746:33
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1753:0-1753:33
     Visibility: public -/
 @[global_simps, irreducible]
 def codegen.gemm.plan.GEMV_THREADS : Std.U32 := 64#u32
 
 /-- [rime_ptx::codegen::gemm::plan::gemv_rows]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1753:0-1767:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1760:0-1774:1
     Visibility: public -/
 def codegen.gemm.plan.gemv_rows
   (req : codegen.gemm.plan.GemmPlanRequest) (block_k : Std.U32) :
@@ -16894,7 +16894,7 @@ def codegen.gemm.plan.gemv_rows
       else ok 1#u32
 
 /-- [rime_ptx::codegen::gemm::plan::gemv_rows_hold]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1770:0-1776:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1777:0-1783:1
     Visibility: public -/
 def codegen.gemm.plan.gemv_rows_hold
   (req : codegen.gemm.plan.GemmPlanRequest) (rows : Std.U32) :
@@ -16920,7 +16920,7 @@ def codegen.gemm.plan.gemv_rows_hold
     else ok (req.requested_tile_m = rows)
 
 /-- [rime_ptx::codegen::gemm::plan::gemv_tile_n]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1780:0-1788:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1787:0-1795:1
     Visibility: public -/
 def codegen.gemm.plan.gemv_tile_n
   (rows : Std.U32) (paired : Bool) : Result Std.U32 := do
@@ -16931,7 +16931,7 @@ def codegen.gemm.plan.gemv_tile_n
        else ok 64#u32
 
 /-- [rime_ptx::codegen::gemm::plan::gemv_registers]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1793:0-1805:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1800:0-1812:1
     Visibility: public -/
 def codegen.gemm.plan.gemv_registers
   (rows : Std.U32) (block_k : Std.U32) (paired : Bool) : Result Std.U32 := do
@@ -16960,7 +16960,7 @@ def codegen.gemm.plan.gemv_registers
     i7 + 40#u32
 
 /-- [rime_ptx::codegen::gemm::plan::gemv_resident]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1809:0-1814:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1816:0-1821:1
     Visibility: public -/
 def codegen.gemm.plan.gemv_resident
   (facts : codegen.legalize.NvidiaTargetFacts) (threads : Std.U32)
@@ -16979,7 +16979,7 @@ def codegen.gemm.plan.gemv_resident
   else ok resident
 
 /-- [rime_ptx::codegen::gemm::plan::can_launch]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1917:0-1919:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1924:0-1926:1 -/
 def codegen.gemm.plan.can_launch
   (x : Std.U64) (y : Std.U32) (z : Std.U32) : Result Bool := do
   let i ← codegen.abi.CUDA_MAX_GRID_X
@@ -16992,7 +16992,7 @@ def codegen.gemm.plan.can_launch
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::launches_gemv]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1923:0-1929:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1930:0-1936:1 -/
 def codegen.gemm.plan.launches_gemv
   (req : codegen.gemm.plan.GemmPlanRequest) (n_tiles : Std.U32)
   (splits : Std.U32) :
@@ -17011,7 +17011,7 @@ def codegen.gemm.plan.launches_gemv
     codegen.gemm.plan.can_launch i req.m splits
 
 /-- [rime_ptx::codegen::gemm::plan::plan_splitk_gemv]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1817:0-1884:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1824:0-1891:1 -/
 def codegen.gemm.plan.plan_splitk_gemv
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -17116,7 +17116,7 @@ def codegen.gemm.plan.plan_splitk_gemv
       codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::linear_ce_summary_scratch_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1888:0-1910:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1895:0-1917:1 -/
 def codegen.gemm.plan.linear_ce_summary_scratch_bytes
   (kind : codegen.gemm.plan.GemmKernelKind)
   (exec_family : codegen.legalize.NvidiaIsaFamily) (tile_m : Std.U32) :
@@ -17157,7 +17157,7 @@ def codegen.gemm.plan.linear_ce_summary_scratch_bytes
   else ok (core.result.Result.Ok 0#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::numbers_splits]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1932:0-1934:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1939:0-1941:1 -/
 def codegen.gemm.plan.numbers_splits
   (tiles : Std.U64) (splits : Std.U32) : Result Bool := do
   if splits <= codegen.abi.CUDA_MAX_GRID_Z
@@ -17169,7 +17169,7 @@ def codegen.gemm.plan.numbers_splits
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_splits_k]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1938:0-1948:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1945:0-1955:1 -/
 def codegen.gemm.plan.gemm_splits_k
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily) :
@@ -17226,7 +17226,7 @@ def codegen.gemm.plan.gemm_splits_k
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::derive_plan_splits_and_ctas]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1952:0-1988:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1959:0-1995:1 -/
 def codegen.gemm.plan.derive_plan_splits_and_ctas
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -17290,7 +17290,7 @@ def codegen.gemm.plan.derive_plan_splits_and_ctas
       codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::copies_beside]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2002:0-2006:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2009:0-2013:1
     Visibility: public -/
 def codegen.gemm.plan.copies_beside
   (req : codegen.gemm.plan.GemmPlanRequest)
@@ -17322,7 +17322,7 @@ def codegen.gemm.plan.copies_beside
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::uses_blackwell_warp_spec]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2011:0-2024:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2018:0-2031:1
     Visibility: public -/
 def codegen.gemm.plan.uses_blackwell_warp_spec
   (req : codegen.gemm.plan.GemmPlanRequest)
@@ -17399,7 +17399,7 @@ def codegen.gemm.plan.uses_blackwell_warp_spec
     else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::block_scale_sf_slots]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2028:0-2042:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2035:0-2049:1
     Visibility: public -/
 def codegen.gemm.plan.block_scale_sf_slots
   (req : codegen.gemm.plan.GemmPlanRequest) (tile_k : Std.U32) :
@@ -17464,7 +17464,7 @@ def codegen.gemm.plan.block_scale_sf_slots
     else ok 0#u32
 
 /-- [rime_ptx::codegen::gemm::plan::block_scale_smem_bytes_per_stage]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2046:0-2062:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2053:0-2069:1
     Visibility: public -/
 def codegen.gemm.plan.block_scale_smem_bytes_per_stage
   (req : codegen.gemm.plan.GemmPlanRequest)
@@ -17488,7 +17488,7 @@ def codegen.gemm.plan.block_scale_smem_bytes_per_stage
   else ok 0#u32
 
 /-- [rime_ptx::codegen::gemm::plan::block_scale_tmem_cols]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2066:0-2076:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2073:0-2083:1
     Visibility: public -/
 def codegen.gemm.plan.block_scale_tmem_cols
   (req : codegen.gemm.plan.GemmPlanRequest) (tile_n : Std.U32)
@@ -17530,7 +17530,7 @@ def codegen.gemm.plan.block_scale_tmem_cols
   else ok 0#u32
 
 /-- [rime_ptx::codegen::gemm::plan::packed_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2123:0-2128:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2130:0-2135:1 -/
 def codegen.gemm.plan.packed_bytes
   (groups : Std.U32) (words : Std.U32) : Result (Option Std.U32) := do
   let o ← lift (U32.checked_mul groups words)
@@ -17539,7 +17539,7 @@ def codegen.gemm.plan.packed_bytes
   | some w => ok (U32.checked_mul w 4#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::{rime_ptx::codegen::gemm::plan::RawOperand}::row_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2090:4-2119:5
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2097:4-2126:5
     Visibility: public -/
 def codegen.gemm.plan.RawOperand.row_bytes
   (self : codegen.gemm.plan.RawOperand) (inner : Std.U32) :
@@ -17577,7 +17577,7 @@ def codegen.gemm.plan.RawOperand.row_bytes
                 codegen.gemm.plan.packed_bytes i1 words
 
 /-- [rime_ptx::codegen::gemm::plan::raw_operand_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2132:0-2148:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2139:0-2155:1
     Visibility: public -/
 def codegen.gemm.plan.raw_operand_bytes
   (raw : codegen.gemm.plan.RawOperand) (rows : Std.U32) (inner : Std.U32) :
@@ -17609,7 +17609,7 @@ def codegen.gemm.plan.raw_operand_bytes
         | some v3 => ok (core.result.Result.Ok v3)
 
 /-- [rime_ptx::codegen::gemm::plan::copy_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2153:0-2166:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2160:0-2173:1
     Visibility: public -/
 def codegen.gemm.plan.copy_bytes
   (raw : codegen.gemm.plan.RawOperand) (rows : Std.U32) (inner : Std.U32) :
@@ -17635,14 +17635,14 @@ def codegen.gemm.plan.copy_bytes
       | some v2 => ok (core.result.Result.Ok v2)
 
 /-- [rime_ptx::codegen::gemm::plan::{rime_ptx::codegen::gemm::plan::GemmReads}::NONE]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2179:4-2179:53
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2186:4-2186:53
     Visibility: public -/
 @[global_simps, irreducible]
 def codegen.gemm.plan.GemmReads.NONE : codegen.gemm.plan.GemmReads :=
   { a := none, b := none }
 
 /-- [rime_ptx::codegen::gemm::plan::raw_b_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2196:0-2216:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2203:0-2223:1 -/
 def codegen.gemm.plan.raw_b_bytes
   (req : codegen.gemm.plan.GemmPlanRequest) (rows : codegen.gemm.plan.GemmRows)
   (local_n : Std.U32) (tile_k : Std.U32) :
@@ -17675,7 +17675,7 @@ def codegen.gemm.plan.raw_b_bytes
     else codegen.gemm.plan.raw_operand_bytes rows.b_raw local_n tile_k
 
 /-- [rime_ptx::codegen::gemm::plan::raw_stage_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2220:0-2236:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2227:0-2243:1 -/
 def codegen.gemm.plan.raw_stage_bytes
   (req : codegen.gemm.plan.GemmPlanRequest) (rows : codegen.gemm.plan.GemmRows)
   (local_m : Std.U32) (local_n : Std.U32) (tile_k : Std.U32) :
@@ -17707,7 +17707,7 @@ def codegen.gemm.plan.raw_stage_bytes
       Std.U32 (core.convert.FromSame codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_loaded_rows]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2391:0-2419:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2398:0-2426:1 -/
 def codegen.gemm.plan.gemm_loaded_rows
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -17760,7 +17760,7 @@ def codegen.gemm.plan.gemm_loaded_rows
     else ok { rows with b_tma }
 
 /-- [rime_ptx::codegen::gemm::plan::is_tensor_core_family]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2385:0-2387:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2392:0-2394:1 -/
 def codegen.gemm.plan.is_tensor_core_family
   (family : codegen.legalize.NvidiaIsaFamily) : Result Bool := do
   match family with
@@ -17770,7 +17770,7 @@ def codegen.gemm.plan.is_tensor_core_family
   | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
 
 /-- [rime_ptx::codegen::gemm::plan::stages_rows]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2380:0-2382:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2387:0-2389:1 -/
 def codegen.gemm.plan.stages_rows
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily) :
@@ -17783,7 +17783,7 @@ def codegen.gemm.plan.stages_rows
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_raw_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2363:0-2377:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2370:0-2384:1 -/
 def codegen.gemm.plan.gemm_raw_bytes
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -17797,7 +17797,7 @@ def codegen.gemm.plan.gemm_raw_bytes
   else ok (core.result.Result.Ok 0#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_stage_swizzle]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2297:0-2314:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2304:0-2321:1 -/
 def codegen.gemm.plan.gemm_stage_swizzle
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -17822,7 +17822,7 @@ def codegen.gemm.plan.gemm_stage_swizzle
       else ok codegen.ir.SwizzleMode.None
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_lay_rows]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2241:0-2254:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2248:0-2261:1 -/
 def codegen.gemm.plan.gemm_lay_rows
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -17853,7 +17853,7 @@ def codegen.gemm.plan.gemm_lay_rows
       (core.convert.FromSame codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::ring_stage_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2491:0-2514:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2498:0-2521:1 -/
 def codegen.gemm.plan.ring_stage_bytes
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily) (tile_m : Std.U32)
@@ -17924,7 +17924,7 @@ def codegen.gemm.plan.ring_stage_bytes
         cta_group b2 extra
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_ring]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2471:0-2485:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2478:0-2492:1 -/
 def codegen.gemm.plan.gemm_ring
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -17949,7 +17949,7 @@ def codegen.gemm.plan.gemm_ring
       codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_stages]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2518:0-2563:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2525:0-2570:1 -/
 def codegen.gemm.plan.gemm_stages
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -18026,7 +18026,7 @@ def codegen.gemm.plan.gemm_stages
           codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_tile_k]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2259:0-2278:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2266:0-2285:1 -/
 def codegen.gemm.plan.gemm_tile_k
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -18071,7 +18071,7 @@ def codegen.gemm.plan.gemm_tile_k
       Std.U32 (core.convert.FromSame codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_exec_family]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2282:0-2294:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2289:0-2301:1 -/
 def codegen.gemm.plan.gemm_exec_family
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -18095,7 +18095,7 @@ def codegen.gemm.plan.gemm_exec_family
           codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync)
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_grid]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2317:0-2359:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2324:0-2366:1 -/
 def codegen.gemm.plan.gemm_grid
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -18171,7 +18171,7 @@ def codegen.gemm.plan.gemm_grid
       codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_threads]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2423:0-2441:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2430:0-2448:1 -/
 def codegen.gemm.plan.gemm_threads
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -18213,7 +18213,7 @@ def codegen.gemm.plan.gemm_threads
     else ok (core.result.Result.Ok threads)
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_tmem]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2445:0-2466:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2452:0-2473:1 -/
 def codegen.gemm.plan.gemm_tmem
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -18262,7 +18262,7 @@ def codegen.gemm.plan.gemm_tmem
   else ok (core.result.Result.Ok (1#u32, 0#u32))
 
 /-- [rime_ptx::codegen::gemm::plan::plan_linear_ce_merge]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2566:0-2601:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2573:0-2608:1 -/
 def codegen.gemm.plan.plan_linear_ce_merge
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -18320,8 +18320,100 @@ def codegen.gemm.plan.plan_linear_ce_merge
       codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
       codegen.gemm.plan.GemmPlanError) residual
 
+/-- [rime_ptx::codegen::gemm::plan::hopper_shares_b]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2617:0-2647:1 -/
+def codegen.gemm.plan.hopper_shares_b
+  (req : codegen.gemm.plan.GemmPlanRequest)
+  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (facts : codegen.legalize.NvidiaTargetFacts) (tile_m : Std.U32)
+  (tile_n : Std.U32) (tile_k : Std.U32) (warpgroups : Std.U32)
+  (pingpong : Bool) (persistent : Bool) (loaded : codegen.gemm.plan.GemmRows)
+  (raw_bytes : Std.U32) :
+  Result Bool
+  := do
+  if persistent
+  then
+    if pingpong
+    then ok false
+    else
+      let b ←
+        match exec_family with
+        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
+        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
+        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
+        | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+      if b
+      then
+        let b1 ←
+          match req.kind with
+          | codegen.gemm.plan.GemmKernelKind.Dense => ok true
+          | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+          | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+          | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+          | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+          | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+        if b1
+        then
+          let b2 ←
+            match req.scale_mode with
+            | codegen.gemm.plan.GemmScaleMode.None => ok true
+            | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
+            | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok false
+            | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
+            | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
+            | codegen.gemm.plan.GemmScaleMode.WeightOnlyNvFp4 => ok false
+          if b2
+          then
+            let b3 ←
+              match req.gather_mode with
+              | codegen.gemm.plan.GemmGatherMode.None => ok true
+              | codegen.gemm.plan.GemmGatherMode.GatheredRows => ok false
+              | codegen.gemm.plan.GemmGatherMode.GatheredSteps => ok false
+              | codegen.gemm.plan.GemmGatherMode.GatheredBoth => ok false
+            if b3
+            then
+              let b4 ←
+                codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
+              if b4
+              then ok false
+              else
+                if req.uses_clc
+                then ok false
+                else
+                  if warpgroups = 2#u32
+                  then
+                    if loaded.a_tma
+                    then
+                      if loaded.b_tma
+                      then
+                        if raw_bytes = 0#u32
+                        then
+                          if req.m > tile_m
+                          then
+                            let b5 ←
+                              core.num.U32.is_multiple_of tile_n 16#u32
+                            if b5
+                            then
+                              let b6 ←
+                                core.num.U32.is_multiple_of tile_k 16#u32
+                              if b6
+                              then ok (facts.multiprocessors >= 2#u32)
+                              else ok false
+                            else ok false
+                          else ok false
+                        else ok false
+                      else ok false
+                    else ok false
+                  else ok false
+            else ok false
+          else ok false
+        else ok false
+      else ok false
+  else ok false
+
 /-- [rime_ptx::codegen::gemm::plan::plan_gemm_rows]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2605:0-2650:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2657:0-2716:1 -/
 def codegen.gemm.plan.plan_gemm_rows
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -18385,9 +18477,17 @@ def codegen.gemm.plan.plan_gemm_rows
                 match cf7 with
                 | core.ops.control_flow.ControlFlow.Continue val6 =>
                   let (stages, stage_stride_bytes, smem_bytes) := val6
+                  let shares_b ←
+                    codegen.gemm.plan.hopper_shares_b req val facts tile_m
+                      tile_n val2 warpgroups pingpong persistent loaded
+                      raw_bytes
+                  let cluster_ctas1 ←
+                    if shares_b
+                    then ok 2#u32
+                    else ok cluster_ctas
                   let r8 ←
                     codegen.gemm.plan.gemm_grid req val facts (tile_m, tile_n,
-                      val2) cluster_ctas persistent
+                      val2) cluster_ctas1 persistent
                   let cf8 ← core.result.Result.Insts.CoreOpsTry.branch r8
                   match cf8 with
                   | core.ops.control_flow.ControlFlow.Continue val7 =>
@@ -18399,7 +18499,7 @@ def codegen.gemm.plan.plan_gemm_rows
                         tile_n,
                         tile_k := val2,
                         stages,
-                        cluster_ctas,
+                        cluster_ctas := cluster_ctas1,
                         uses_cta_group_2 := (cta_group = 2#u32),
                         warpgroups,
                         threads_per_block := val4,
@@ -18455,7 +18555,7 @@ def codegen.gemm.plan.plan_gemm_rows
       codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::weight_only_codes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2659:0-2664:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2725:0-2730:1
     Visibility: public -/
 def codegen.gemm.plan.weight_only_codes
   (scale_mode : codegen.gemm.plan.GemmScaleMode) :
@@ -18470,7 +18570,7 @@ def codegen.gemm.plan.weight_only_codes
   | codegen.gemm.plan.GemmScaleMode.WeightOnlyNvFp4 => ok (4#u32, 16#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::weight_only_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2666:0-2699:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2732:0-2765:1 -/
 def codegen.gemm.plan.weight_only_tile
   (req : codegen.gemm.plan.GemmPlanRequest) :
   Result (core.result.Result (Std.U32 × Std.U32 × Std.U32)
@@ -18578,7 +18678,7 @@ def codegen.gemm.plan.weight_only_tile
         else ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
 
 /-- [rime_ptx::codegen::gemm::plan::plan_weight_only_gmm]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2701:0-2742:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2767:0-2808:1 -/
 def codegen.gemm.plan.plan_weight_only_gmm
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -18652,39 +18752,42 @@ def codegen.gemm.plan.plan_weight_only_gmm
       codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::read_rows]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2826:0-2837:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2894:0-2906:1 -/
 def codegen.gemm.plan.read_rows
-  (rows : codegen.gemm.plan.GemmRows) (reads : codegen.gemm.plan.GemmReads) :
+  (rows : codegen.gemm.plan.GemmRows) (reads : codegen.gemm.plan.GemmReads)
+  (apart : Bool) :
   Result codegen.gemm.plan.GemmRows
   := do
+  let (rows1, alone) ←
+    if apart
+    then ok (rows, true)
+    else ok (rows, rows.b_n_minor)
   let b := core.option.Option.is_some reads.a
   let staged_a ←
     if b
     then ok true
-    else
-      if ¬ rows.b_n_minor
-      then ok (core.option.Option.is_some reads.b)
-      else ok false
+    else if ¬ alone
+         then ok (core.option.Option.is_some reads.b)
+         else ok false
   let b1 := core.option.Option.is_some reads.b
   let staged_b ←
     if b1
     then ok true
-    else
-      if ¬ rows.b_n_minor
-      then ok (core.option.Option.is_some reads.a)
-      else ok false
-  let b2 ← if rows.a_tma
+    else if ¬ alone
+         then ok (core.option.Option.is_some reads.a)
+         else ok false
+  let b2 ← if rows1.a_tma
              then ok (¬ staged_a)
              else ok false
-  let b3 ← if rows.b_tma
+  let b3 ← if rows1.b_tma
              then ok (¬ staged_b)
              else ok false
-  let ro ← lift (core.option.Option.unwrap_or reads.a rows.a_raw)
-  let ro1 ← lift (core.option.Option.unwrap_or reads.b rows.b_raw)
-  ok { rows with a_tma := b2, b_tma := b3, a_raw := ro, b_raw := ro1 }
+  let ro ← lift (core.option.Option.unwrap_or reads.a rows1.a_raw)
+  let ro1 ← lift (core.option.Option.unwrap_or reads.b rows1.b_raw)
+  ok { rows1 with a_tma := b2, b_tma := b3, a_raw := ro, b_raw := ro1 }
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_a_rows_tma_aligned]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2766:0-2774:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2832:0-2840:1 -/
 def codegen.gemm.plan.gemm_a_rows_tma_aligned
   (req : codegen.gemm.plan.GemmPlanRequest)
   (family : codegen.legalize.NvidiaIsaFamily) :
@@ -18702,7 +18805,7 @@ def codegen.gemm.plan.gemm_a_rows_tma_aligned
   else codegen.gemm.plan.gemm_row_stride_tma_aligned req.dtype req.k
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_plan_for_b]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2778:0-2821:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2844:0-2887:1
     Visibility: public -/
 def codegen.gemm.plan.derive_gemm_plan_for_b
   (req : codegen.gemm.plan.GemmPlanRequest)
@@ -18776,6 +18879,7 @@ def codegen.gemm.plan.derive_gemm_plan_for_b
                       req.k
                   else ok false
                 else ok b_tma
+            let b3 ← codegen.gemm.plan.stages_rows req facts.family
             let gr ←
               codegen.gemm.plan.read_rows
                 {
@@ -18784,7 +18888,7 @@ def codegen.gemm.plan.derive_gemm_plan_for_b
                   b_n_minor := b_n_minor1,
                   a_raw := (codegen.gemm.plan.RawOperand.Elements req.dtype),
                   b_raw := (codegen.gemm.plan.RawOperand.Elements req.dtype)
-                } reads
+                } reads b3
             codegen.gemm.plan.plan_gemm_rows req facts gr
       else
         ok (core.result.Result.Err
@@ -18795,7 +18899,7 @@ def codegen.gemm.plan.derive_gemm_plan_for_b
       codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_plan]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2756:0-2761:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2822:0-2827:1
     Visibility: public -/
 def codegen.gemm.plan.derive_gemm_plan
   (req : codegen.gemm.plan.GemmPlanRequest)
