@@ -804,8 +804,10 @@ mod tests {
             );
             let got_y = read_bf16s(&res.buffers[1]);
             let got_msq: Vec<f32> = res.buffers[2]
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
                 .collect();
             let x_q = read_bf16s(&bf16_bytes(&x_vals));
             let g_q = read_bf16s(&bf16_bytes(&g_vals));

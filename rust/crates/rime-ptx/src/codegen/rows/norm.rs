@@ -766,7 +766,9 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
         // Register-resident single-load fast path when `cols == row_width_hint` (32 * {1, 2, 4, 8})
         // and pointers are aligned, sharing ONE warp reduction + stat store with the general
         // warp-strided fallback so zero sync/shuffle instructions are duplicated.
-        let fast_elems = (spec.row_width_hint % 32 == 0)
+        let fast_elems = spec
+            .row_width_hint
+            .is_multiple_of(32)
             .then_some(spec.row_width_hint / 32)
             .filter(|&e| matches!(e, 1 | 2 | 4 | 8));
         if let Some(elems) = fast_elems {
