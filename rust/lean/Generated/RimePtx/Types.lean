@@ -947,7 +947,7 @@ inductive codegen.recurrence.DecayKind where
 | PerKeyDim : codegen.recurrence.DecayKind
 
 /-- [rime_ptx::codegen::recurrence::plan::RecurrenceKernelKind]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 26:0-38:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 24:0-36:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.recurrence.plan.RecurrenceKernelKind where
@@ -964,7 +964,7 @@ inductive codegen.recurrence.plan.RecurrenceKernelKind where
 | DepthwiseConv1dBwd : codegen.recurrence.plan.RecurrenceKernelKind
 
 /-- [rime_ptx::codegen::recurrence::plan::RecurrencePlanError]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 60:0-70:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 58:0-68:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.recurrence.plan.RecurrencePlanError where
@@ -981,7 +981,7 @@ inductive codegen.recurrence.plan.RecurrencePlanError where
   codegen.recurrence.plan.RecurrencePlanError
 
 /-- [rime_ptx::codegen::recurrence::plan::RecurrencePlanRequest]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 74:0-94:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 72:0-92:1
     Visibility: public -/
 structure codegen.recurrence.plan.RecurrencePlanRequest where
   kind : codegen.recurrence.plan.RecurrenceKernelKind
@@ -1005,7 +1005,7 @@ structure codegen.recurrence.plan.RecurrencePlanRequest where
   requested_value_block : Std.U32
 
 /-- [rime_ptx::codegen::recurrence::plan::RecurrenceLaunchPlan]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 98:0-116:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 96:0-114:1
     Visibility: public -/
 structure codegen.recurrence.plan.RecurrenceLaunchPlan where
   family : codegen.legalize.NvidiaIsaFamily
@@ -1023,7 +1023,7 @@ structure codegen.recurrence.plan.RecurrenceLaunchPlan where
   v_outer_box : Std.U32
 
 /-- [rime_ptx::codegen::recurrence::plan::ChunkedRecurrenceConfig]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 120:0-129:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 118:0-127:1
     Visibility: public -/
 structure codegen.recurrence.plan.ChunkedRecurrenceConfig where
   family : codegen.legalize.NvidiaIsaFamily
@@ -1036,7 +1036,7 @@ structure codegen.recurrence.plan.ChunkedRecurrenceConfig where
   stages : Std.U32
 
 /-- [rime_ptx::codegen::recurrence::plan::ChunkedRecurrenceResources]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 133:0-141:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 131:0-139:1
     Visibility: public -/
 structure codegen.recurrence.plan.ChunkedRecurrenceResources where
   tile_m : Std.U32
@@ -1048,7 +1048,7 @@ structure codegen.recurrence.plan.ChunkedRecurrenceResources where
   direct_pkd_gram : Bool
 
 /-- [rime_ptx::codegen::recurrence::plan::ChunkBwdSmemLayout]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 991:0-1007:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 989:0-1005:1
     Visibility: public -/
 structure codegen.recurrence.plan.ChunkBwdSmemLayout where
   total_bytes : Std.U32
@@ -1068,7 +1068,7 @@ structure codegen.recurrence.plan.ChunkBwdSmemLayout where
   sb_off : Std.U32
 
 /-- [rime_ptx::codegen::recurrence::plan::StagedStepSmemLayout]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1423:0-1434:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1421:0-1432:1
     Visibility: public -/
 structure codegen.recurrence.plan.StagedStepSmemLayout where
   q_off : Std.U32
