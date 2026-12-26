@@ -591,13 +591,51 @@ impl Placer<'_> {
         }
     }
 
+    /// A private intermediate with a single consumer can die at the
+    /// consumer's stores without introducing an order between readers.
+    /// Count every read of a view and every value that escapes the frame.
+    fn single_use(&self, frame: &Frame) -> HashSet<Value> {
+        let mut uses = HashMap::new();
+        for work in &frame.work {
+            for &value in &work.writes {
+                uses.insert(value, 0usize);
+            }
+        }
+        for &value in frame.work.iter().flat_map(|work| &work.reads).chain(&frame.results) {
+            if let Some(count) = uses.get_mut(&self.views.viewed(value).0) {
+                *count += 1;
+            }
+        }
+        uses.into_iter().filter_map(|(value, count)| (count == 1).then_some(value)).collect()
+    }
+
+    /// Use the same per-element alias proof as a donated result. Only a
+    /// whole intermediate still awaiting placement can take the new slot.
+    fn reuse(&self, work: &mut Work, result: Value, single: &HashSet<Value>) {
+        if !matches!(work.doing, Doing::Loops(_) | Doing::Phases(_)) {
+            return;
+        }
+        let bytes = self.program.values[result].bytes();
+        for index in 0..work.reads.len() {
+            let old = self.views.is(work.reads[index]);
+            if single.contains(&old) && !self.of.contains_key(&old)
+                && self.program.values[old].bytes() == bytes && self.space(old) == self.space(result)
+                && self.updates(work, result, old)
+            {
+                return;
+            }
+        }
+    }
+
     /// The steps that `frame` is once those of its results that can be computed in `goals` are settled there.
     fn steps(&mut self, mut frame: Frame, goals: &[Goal]) -> Result<Vec<Step>, Error> {
         self.update_parts(&mut frame);
+        let single = self.single_use(&frame);
         let results: Vec<Value> = frame.results.iter().map(|value| self.views.is(*value)).collect();
         for nth in (0..frame.work.len()).rev() {
             for value in frame.work[nth].writes.clone() {
                 if !self.of.contains_key(&value) {
+                    self.reuse(&mut frame.work[nth], value, &single);
                     let tensor = self.fresh(value);
                     self.settle(&mut frame, value, Goal { tensor, old: None });
                 }

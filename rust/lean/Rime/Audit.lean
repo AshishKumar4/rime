@@ -970,7 +970,8 @@ def guarantees : List Guarantee := [
     proof := `Rime.Graph.accepted_distribution
     domain := "for an accepted plan and a direct gather or transpose recorded as a write to the view's root, \
       each byte of its in-bounds receive view belongs to just one equal-width sender interval in the arena, \
-      and every subsequent reader waits for that node including its exit rendezvous" },
+      every subsequent reader waits for its exit rendezvous, and any packets covering all remote slices \
+      require at least NV's capacity floor for their distinct bytes under its receiver service model" },
   { entry := `rime_graph.check.check,
     proof := `Rime.Graph.accepted_bound
     domain := "the same, of two accepted plans of one program: neither's bound is above the other's \

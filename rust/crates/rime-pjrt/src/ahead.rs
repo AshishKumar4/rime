@@ -348,11 +348,20 @@ impl Times {
 /// for the turns of its folds where loops take many.
 fn seconds(step: &Step, tensors: &[Tensor], speeds: &Speeds) -> f64 {
     let bytes = |of: &[usize]| of.iter().map(|tensor| tensors[*tensor].shape.bytes() as f64).sum::<f64>();
-    let all = bytes(&step.reads) + bytes(&step.writes);
+    let (read, written) = (bytes(&step.reads), bytes(&step.writes));
+    let all = read + written;
     match &step.action {
         Action::Barrier => 0.0,
-        Action::Exchange(what, _) | Action::Peer(what, _) if what.groups.iter().any(|group| group.len() > 1) => {
-            speeds.start + bytes(&step.reads).max(bytes(&step.writes)) / speeds.slowest()
+        Action::Peer(what, _) => {
+            // One rendezvous covers all pieces. The link carries exactly
+            // the nonlocal intervals (Rime.Graph.accepted_distribution).
+            let ranks = what.groups.iter().map(Vec::len).max().unwrap_or(1);
+            if ranks == 1 { return all / speeds.memory; }
+            let payload = written * Speeds::remote(ranks as f64);
+            speeds.start + (payload / speeds.slowest()).max(all / speeds.memory)
+        }
+        Action::Exchange(what, _) if what.groups.iter().any(|group| group.len() > 1) => {
+            speeds.start + read.max(written) / speeds.slowest()
         }
         Action::Loop { until: Until::Choice, steps, .. } => {
             steps.iter().map(|arm| match &arm.action {
