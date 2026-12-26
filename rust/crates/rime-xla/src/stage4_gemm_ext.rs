@@ -20,15 +20,16 @@ use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use crate::plan::{PlanOutcome, PlanResult};
 use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
-    AttrMap, PlanCursor, check_compile_target, check_plan_target,
-    device_facts, emission_failure, emit_reason, finalize_stage4_compile, finalize_stage4_plan_abi,
-    mma_dtype_from_u8, mma_dtype_to_u8, positive_u32_dim, wire_dtype_to_mma_dtype,
-};
-use crate::stage4_gemm::{
-    epilogue_from_u8, epilogue_to_u8, output_dtype_from_u8, output_dtype_to_u8,
+    AttrMap, check_compile_target, check_plan_target, device_facts, emission_failure, emit_reason,
+    finalize_stage4_compile, finalize_stage4_plan_abi, positive_u32_dim, read_plan_header,
+    wire_dtype_to_mma_dtype, write_plan_header, write_wire,
 };
 use crate::wire::{CompileKernelRequest, Dtype, OutputAlias, RegionPlanRequest};
-use crate::{RIME_XLA_ABI_VERSION, XlaError};
+use crate::XlaError;
+
+const TAG_SYRK: u8 = 2;
+const TAG_CHAINED_GEMM: u8 = 3;
+const TAG_BATCHED_GEMM: u8 = 4;
 
 /// Binary magic header for Stage 5.4 specialized GEMM plans (`"RXE4"`).
 pub const MAGIC_STAGE4_GEMM_EXT_PLAN: &[u8; 4] = b"RXE4";
@@ -196,13 +197,13 @@ impl Stage4GemmExtPlan {
 
     pub fn encode(&self) -> Result<Vec<u8>, XlaError> {
         self.validate().map_err(XlaError::Wire)?;
-        let mut out = Vec::with_capacity(64);
-        out.extend_from_slice(MAGIC_STAGE4_GEMM_EXT_PLAN);
-        out.extend_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.target_sm.as_u16().to_le_bytes());
-        out.extend_from_slice(&self.max_smem_bytes.to_le_bytes());
-        out.extend_from_slice(&self.sm_count.to_le_bytes());
-        out.push(u8::from(self.uses_pdl));
+        let mut out = write_plan_header(
+            MAGIC_STAGE4_GEMM_EXT_PLAN,
+            self.target_sm,
+            self.max_smem_bytes,
+            self.sm_count,
+        );
+        write_wire(&mut out, &self.uses_pdl)?;
         match &self.kind {
             Stage4GemmExtKind::Syrk {
                 dtype,
@@ -212,13 +213,13 @@ impl Stage4GemmExtPlan {
                 accumulate,
                 requested_tile,
             } => {
-                out.push(2);
-                out.push(mma_dtype_to_u8(*dtype));
-                out.push(output_dtype_to_u8(*output_dtype));
-                out.extend_from_slice(&m.to_le_bytes());
-                out.extend_from_slice(&k.to_le_bytes());
-                out.push(u8::from(*accumulate));
-                out.extend_from_slice(&requested_tile.to_le_bytes());
+                out.push(TAG_SYRK);
+                write_wire(&mut out, dtype)?;
+                write_wire(&mut out, output_dtype)?;
+                write_wire(&mut out, m)?;
+                write_wire(&mut out, k)?;
+                write_wire(&mut out, accumulate)?;
+                write_wire(&mut out, requested_tile)?;
             }
             Stage4GemmExtKind::ChainedGemm {
                 dtype,
@@ -229,19 +230,19 @@ impl Stage4GemmExtPlan {
                 n_dims,
                 has_bias,
             } => {
-                out.push(3);
-                out.push(mma_dtype_to_u8(*dtype));
-                out.push(output_dtype_to_u8(*output_dtype));
-                out.push(*num_outputs);
-                out.extend_from_slice(&m.to_le_bytes());
-                out.extend_from_slice(&k.to_le_bytes());
-                for &d in n_dims {
-                    out.extend_from_slice(&d.to_le_bytes());
+                out.push(TAG_CHAINED_GEMM);
+                write_wire(&mut out, dtype)?;
+                write_wire(&mut out, output_dtype)?;
+                write_wire(&mut out, num_outputs)?;
+                write_wire(&mut out, m)?;
+                write_wire(&mut out, k)?;
+                for d in n_dims {
+                    write_wire(&mut out, d)?;
                 }
                 if *num_outputs == 2 {
-                    out.extend_from_slice(&0u32.to_le_bytes());
+                    write_wire(&mut out, &0u32)?;
                 }
-                out.push(u8::from(*has_bias));
+                write_wire(&mut out, has_bias)?;
             }
             Stage4GemmExtKind::BatchedGemm {
                 dtype,
@@ -254,41 +255,37 @@ impl Stage4GemmExtPlan {
                 accumulate,
                 accurate,
             } => {
-                out.push(4);
-                out.push(mma_dtype_to_u8(*dtype));
-                out.push(output_dtype_to_u8(*output_dtype));
-                out.push(epilogue_to_u8(*epilogue));
-                out.extend_from_slice(&batch.to_le_bytes());
-                out.extend_from_slice(&m.to_le_bytes());
-                out.extend_from_slice(&n.to_le_bytes());
-                out.extend_from_slice(&k.to_le_bytes());
-                out.push(u8::from(*accumulate));
-                out.push(u8::from(*accurate));
+                out.push(TAG_BATCHED_GEMM);
+                write_wire(&mut out, dtype)?;
+                write_wire(&mut out, output_dtype)?;
+                write_wire(&mut out, epilogue)?;
+                write_wire(&mut out, batch)?;
+                write_wire(&mut out, m)?;
+                write_wire(&mut out, n)?;
+                write_wire(&mut out, k)?;
+                write_wire(&mut out, accumulate)?;
+                write_wire(&mut out, accurate)?;
             }
         }
         Ok(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
-        let mut cur = PlanCursor::new(bytes, MAGIC_STAGE4_GEMM_EXT_PLAN, "Stage4GemmExtPlan")?;
-        let sm_code = cur.read_u16()?;
-        let target_sm = TargetSm::from_u16(sm_code)
-            .ok_or_else(|| XlaError::Wire(format!("unknown TargetSm code {sm_code}")))?;
-        let max_smem_bytes = cur.read_u32()?;
-        let sm_count = cur.read_u32()?;
+        let (mut cur, target_sm, max_smem_bytes, sm_count) =
+            read_plan_header(bytes, MAGIC_STAGE4_GEMM_EXT_PLAN, "Stage4GemmExtPlan")?;
         let uses_pdl = cur.read_bool()?;
         let kind = match cur.read_u8()? {
-            2 => Stage4GemmExtKind::Syrk {
-                dtype: mma_dtype_from_u8(cur.read_u8()?)?,
-                output_dtype: output_dtype_from_u8(cur.read_u8()?)?,
+            TAG_SYRK => Stage4GemmExtKind::Syrk {
+                dtype: cur.read_wire()?,
+                output_dtype: cur.read_wire()?,
                 m: cur.read_u32()?,
                 k: cur.read_u32()?,
                 accumulate: cur.read_bool()?,
                 requested_tile: cur.read_u32()?,
             },
-            3 => {
-                let dtype = mma_dtype_from_u8(cur.read_u8()?)?;
-                let output_dtype = output_dtype_from_u8(cur.read_u8()?)?;
+            TAG_CHAINED_GEMM => {
+                let dtype = cur.read_wire()?;
+                let output_dtype = cur.read_wire()?;
                 let num_outputs = cur.read_u8()?;
                 let m = cur.read_u32()?;
                 let k = cur.read_u32()?;
@@ -320,10 +317,10 @@ impl Stage4GemmExtPlan {
                     has_bias,
                 }
             }
-            4 => Stage4GemmExtKind::BatchedGemm {
-                dtype: mma_dtype_from_u8(cur.read_u8()?)?,
-                output_dtype: output_dtype_from_u8(cur.read_u8()?)?,
-                epilogue: epilogue_from_u8(cur.read_u8()?)?,
+            TAG_BATCHED_GEMM => Stage4GemmExtKind::BatchedGemm {
+                dtype: cur.read_wire()?,
+                output_dtype: cur.read_wire()?,
+                epilogue: cur.read_wire()?,
                 batch: cur.read_u32()?,
                 m: cur.read_u32()?,
                 n: cur.read_u32()?,
