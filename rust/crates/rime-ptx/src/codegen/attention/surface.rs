@@ -2711,66 +2711,89 @@ fn emit_store_query_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec,
     body.extend([format!("{cvt} %h_pl, {src};"), format!("st.shared.b16 [{at}], %h_pl;")]);
 }
 
-/// Emits the query prologue (`AttentionSurface::query_prologue`) of the tile's row `local` of the tile of queries at
-/// `tile` laid out `layout`, the block's row `logical` (its coordinates), by the thread that holds it where `active` does:
-/// the RMS in `f32` of the row as the norm meets it (rotated first where the rotation comes first, whose tables may scale
-/// as well as turn), each element times it and its weight, and each rotated pair turned by the angle of its query's row of
-/// the tables, in the stated order; each element rounded once back in its place and, where the forward keeps it, in `Q'`.
-/// Rows past the queries stay as they came.
+/// Emits the query prologue (`AttentionSurface::query_prologue`) over rows `0..num_rows` of the tile of queries at
+/// `tile` laid out `layout` (with logical block row offset `logical_base`, `None` for 0), striped across `num_warps`
+/// warps (`warp_id` in `0..num_warps`). Each warp cooperates across its 32 lanes on one row at a time:
+/// - RMSNorm sum-of-squares accumulates across lanes with a 5-step warp butterfly reduction (32× shorter latency chain),
+/// - rotary `(cos, sin)` and norm-weight loads coalesce across lanes `0..31`, and
+/// - saved `Q'` (`prologue.keeps`) writes 16-byte chunks coalesced along each row after `bar.warp.sync`.
+/// Rows past `%r_seq_q` stay as they came.
 pub(super) fn emit_query_prologue(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     (tile, layout): (&str, QueryTile),
-    (local, logical, active): (&str, &str, &str),
+    (num_rows, logical_base, warp_id, num_warps): (u32, Option<&str>, &str, u32),
     tag: &str,
 ) {
     let Some(prologue) = spec.surface.query_prologue else { return };
     let d = spec.head_dim;
-    let row = emit_query_row(body, spec, "p", logical);
-    body.extend([
-        format!("setp.lt.u32 %p_pl_in, {}, %r_seq_q;", row.tok),
-        format!("and.pred %p_pl_in, %p_pl_in, {active};"),
-        format!("@!%p_pl_in bra L_PL_DONE_{tag};"),
-    ]);
-    let element = |body: &mut Vec<String>, col: &str, dst: &str| emit_query_element(body, spec, (tile, layout), (local, col), dst);
-    if prologue.keeps {
-        let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
-        body.extend(["ld.param.u64 %rd_pl_ptr, [ptr_q_prologued];".into(), "cvta.to.global.u64 %rd_pl_ptr, %rd_pl_ptr;".into()]);
-        emit_row_address(body, spec, Side::Query, "%rd_pl_row", "%rd_pl_ptr", (&row.tok, "%r_seq_q"), (&row.bh, &row.head), elem * d);
-    }
-    // The rotation's columns `[first, last)` and the tables' row of the query (`[B|1, Sq, rotary_dim / 2]`).
+    let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
+    let pairs = prologue.rope.map_or(0, |rope| rope.rotary_dim / 2);
     let (first, last) = match prologue.rope {
         Some(rope) => {
-            let half = rope.rotary_dim / 2;
-            // Tables of each batch row take the query's batch row.
-            if rope.rows {
-                let batch = match spec.surface.layout {
-                    AttentionLayout::Bshd => "%r_batch".to_string(),
-                    AttentionLayout::Bhsd => {
-                        body.push(format!("div.u32 %r_pl_b, {}, {};", row.bh, spec.surface.heads));
-                        "%r_pl_b".to_string()
-                    }
-                };
-                body.push(format!("mad.lo.u32 %r_pl_t, {batch}, %r_seq_q, {};", row.tok));
-            } else {
-                body.push(format!("mov.u32 %r_pl_t, {};", row.tok));
-            }
-            body.extend([
-                format!("mul.wide.u32 %rd_pl_cs, %r_pl_t, {};", 4 * half),
-                "ld.param.u64 %rd_pl_ptr, [ptr_query_cos];".into(),
-                "cvta.to.global.u64 %rd_pl_ptr, %rd_pl_ptr;".into(),
-                "add.u64 %rd_pl_cos, %rd_pl_cs, %rd_pl_ptr;".into(),
-                "ld.param.u64 %rd_pl_ptr, [ptr_query_sin];".into(),
-                "cvta.to.global.u64 %rd_pl_ptr, %rd_pl_ptr;".into(),
-                "add.u64 %rd_pl_cs, %rd_pl_cs, %rd_pl_ptr;".into(),
-            ]);
             let start = if rope.trailing { d - rope.rotary_dim } else { 0 };
             (start, start + rope.rotary_dim)
         }
         None => (0, 0),
     };
-    // Pair `%r_pl_p`'s two elements, `%f_pl_xa` and `%f_pl_xb` at `%r_pl_a` and `%r_pl_bb`: columns `start + 2p` and the
-    // next, or `start + p` and `half` past it.
+    let rope_first = prologue.rope.is_some() && prologue.rope_first;
+    body.push("and.b32 %r_pl_l, %r_tid, 31;".into());
+    if prologue.keeps {
+        body.extend([
+            "ld.param.u64 %rd_pl_qout, [ptr_q_prologued];".into(),
+            "cvta.to.global.u64 %rd_pl_qout, %rd_pl_qout;".into(),
+        ]);
+    }
+    if prologue.rope.is_some() {
+        body.extend([
+            "ld.param.u64 %rd_pl_cos_base, [ptr_query_cos];".into(),
+            "cvta.to.global.u64 %rd_pl_cos_base, %rd_pl_cos_base;".into(),
+            "ld.param.u64 %rd_pl_sin_base, [ptr_query_sin];".into(),
+            "cvta.to.global.u64 %rd_pl_sin_base, %rd_pl_sin_base;".into(),
+        ]);
+    }
+    if prologue.norm_eps.is_some() {
+        body.extend([
+            "ld.param.u64 %rd_pl_w, [ptr_query_norm];".into(),
+            "cvta.to.global.u64 %rd_pl_w, %rd_pl_w;".into(),
+        ]);
+    }
+    body.extend([
+        format!("mov.u32 %r_pl_r, {warp_id};"),
+        format!("L_PL_ROW_{tag}:"),
+        format!("setp.ge.u32 %p_pl_in, %r_pl_r, {num_rows};"),
+        format!("@%p_pl_in bra L_PL_DONE_{tag};"),
+        match logical_base {
+            Some(base) => format!("add.u32 %r_pl_local, {base}, %r_pl_r;"),
+            None => "mov.u32 %r_pl_local, %r_pl_r;".into(),
+        },
+    ]);
+    let row = emit_query_row(body, spec, "p", "%r_pl_local");
+    body.extend([
+        format!("setp.lt.u32 %p_pl_in, {}, %r_seq_q;", row.tok),
+        format!("@!%p_pl_in bra L_PL_NEXT_{tag};"),
+    ]);
+    let element = |body: &mut Vec<String>, col: &str, dst: &str| emit_query_element(body, spec, (tile, layout), ("%r_pl_r", col), dst);
+    if let Some(rope) = prologue.rope {
+        let half = rope.rotary_dim / 2;
+        if rope.rows {
+            let batch = match spec.surface.layout {
+                AttentionLayout::Bshd => "%r_batch".to_string(),
+                AttentionLayout::Bhsd => {
+                    body.push(format!("div.u32 %r_pl_b, {}, {};", row.bh, spec.surface.heads));
+                    "%r_pl_b".to_string()
+                }
+            };
+            body.push(format!("mad.lo.u32 %r_pl_t, {batch}, %r_seq_q, {};", row.tok));
+        } else {
+            body.push(format!("mov.u32 %r_pl_t, {};", row.tok));
+        }
+        body.extend([
+            format!("mul.wide.u32 %rd_pl_cs, %r_pl_t, {};", 4 * half),
+            "add.u64 %rd_pl_cos, %rd_pl_cs, %rd_pl_cos_base;".into(),
+            "add.u64 %rd_pl_cs, %rd_pl_cs, %rd_pl_sin_base;".into(),
+        ]);
+    }
     let pair = |body: &mut Vec<String>| {
         let Some(rope) = prologue.rope else { return };
         if rope.interleaved {
@@ -2783,7 +2806,6 @@ pub(super) fn emit_query_prologue(
         emit_load_query_element(body, spec, "%r_pl_a", "%f_pl_xa");
         emit_load_query_element(body, spec, "%r_pl_bb", "%f_pl_xb");
     };
-    // `(a cos - b sin, b cos + a sin)` of the pair into `%f_pl_ya` and `%f_pl_yb`.
     let turn = |body: &mut Vec<String>| {
         body.extend([
             "mul.wide.u32 %rd_pl_ptr, %r_pl_p, 4;".into(),
@@ -2799,10 +2821,14 @@ pub(super) fn emit_query_prologue(
             "fma.rn.f32 %f_pl_yb, %f_pl_xb, %f_pl_c, %f_pl_yb;".into(),
         ]);
     };
-    let pairs = prologue.rope.map_or(0, |rope| rope.rotary_dim / 2);
-    // Columns `0..d` outside `[skip_from, skip_to)`, column `%r_pl_c`, each through `each`.
+    // Columns `0..d` striped across the 32 lanes of the warp, skipping `[skip_from, skip_to)`.
     let columns = |body: &mut Vec<String>, (skip_from, skip_to): (u32, u32), label: &str, each: &dyn Fn(&mut Vec<String>)| {
-        body.extend(["mov.u32 %r_pl_c, 0;".into(), format!("L_PL_{label}_{tag}:")]);
+        body.extend([
+            "mov.u32 %r_pl_c, %r_pl_l;".into(),
+            format!("L_PL_{label}_{tag}:"),
+            format!("setp.ge.u32 %p_pl_loop, %r_pl_c, {d};"),
+            format!("@%p_pl_loop bra L_PL_{label}_END_{tag};"),
+        ]);
         if skip_to > skip_from {
             body.extend([
                 format!("setp.ge.u32 %p_pl_skip, %r_pl_c, {skip_from};"),
@@ -2816,43 +2842,58 @@ pub(super) fn emit_query_prologue(
         each(body);
         body.extend([
             format!("L_PL_{label}_NEXT_{tag}:"),
-            "add.u32 %r_pl_c, %r_pl_c, 1;".into(),
-            format!("setp.lt.u32 %p_pl_loop, %r_pl_c, {d};"),
-            format!("@%p_pl_loop bra L_PL_{label}_{tag};"),
+            "add.u32 %r_pl_c, %r_pl_c, 32;".into(),
+            format!("bra L_PL_{label}_{tag};"),
+            format!("L_PL_{label}_END_{tag}:"),
         ]);
     };
-    // Pairs `0..pairs`, pair `%r_pl_p`, each through `each`.
+    // Pairs `0..pairs` striped across the 32 lanes of the warp.
     let each_pair = |body: &mut Vec<String>, label: &str, each: &dyn Fn(&mut Vec<String>)| {
-        body.extend(["mov.u32 %r_pl_p, 0;".into(), format!("L_PL_{label}_{tag}:")]);
+        body.extend([
+            "mov.u32 %r_pl_p, %r_pl_l;".into(),
+            format!("L_PL_{label}_{tag}:"),
+            format!("setp.ge.u32 %p_pl_loop, %r_pl_p, {pairs};"),
+            format!("@%p_pl_loop bra L_PL_{label}_END_{tag};"),
+        ]);
         pair(body);
         each(body);
         body.extend([
-            "add.u32 %r_pl_p, %r_pl_p, 1;".into(),
-            format!("setp.lt.u32 %p_pl_loop, %r_pl_p, {pairs};"),
-            format!("@%p_pl_loop bra L_PL_{label}_{tag};"),
+            "add.u32 %r_pl_p, %r_pl_p, 32;".into(),
+            format!("bra L_PL_{label}_{tag};"),
+            format!("L_PL_{label}_END_{tag}:"),
         ]);
     };
-    // The norm's factor `1 / sqrt(mean(y^2) + eps)` of the row `y` it meets, which the weight multiplies element by element.
-    let rope_first = prologue.rope.is_some() && prologue.rope_first;
     if let Some(eps) = prologue.norm_eps {
         body.push("mov.f32 %f_pl_ss, 0f00000000;".into());
         if rope_first {
             each_pair(body, "SUMPAIR", &|body: &mut Vec<String>| {
                 turn(body);
-                body.extend(["fma.rn.f32 %f_pl_ss, %f_pl_ya, %f_pl_ya, %f_pl_ss;".into(), "fma.rn.f32 %f_pl_ss, %f_pl_yb, %f_pl_yb, %f_pl_ss;".into()]);
+                body.extend([
+                    "fma.rn.f32 %f_pl_ss, %f_pl_ya, %f_pl_ya, %f_pl_ss;".into(),
+                    "fma.rn.f32 %f_pl_ss, %f_pl_yb, %f_pl_yb, %f_pl_ss;".into(),
+                ]);
             });
         }
         let skip = if rope_first { (first, last) } else { (0, 0) };
-        columns(body, skip, "SUM", &|body: &mut Vec<String>| body.push("fma.rn.f32 %f_pl_ss, %f_pl_xa, %f_pl_xa, %f_pl_ss;".into()));
+        if skip.1 - skip.0 < d {
+            columns(body, skip, "SUM", &|body: &mut Vec<String>| body.push("fma.rn.f32 %f_pl_ss, %f_pl_xa, %f_pl_xa, %f_pl_ss;".into()));
+        }
+        for delta in [16u32, 8, 4, 2, 1] {
+            body.extend([
+                "mov.b32 %b_pl_in, %f_pl_ss;".into(),
+                format!("shfl.sync.bfly.b32 %b_pl_out, %b_pl_in, {delta}, 31, 0xffffffff;"),
+                "mov.b32 %f_pl_w, %b_pl_out;".into(),
+                "add.f32 %f_pl_ss, %f_pl_ss, %f_pl_w;".into(),
+            ]);
+        }
         body.extend([
             format!("mul.f32 %f_pl_ss, %f_pl_ss, 0f{:08X};", (1.0f32 / d as f32).to_bits()),
             format!("add.f32 %f_pl_ss, %f_pl_ss, 0f{eps:08X};"),
             "rsqrt.approx.f32 %f_pl_r, %f_pl_ss;".into(),
-            "ld.param.u64 %rd_pl_w, [ptr_query_norm];".into(),
-            "cvta.to.global.u64 %rd_pl_w, %rd_pl_w;".into(),
+            // Order all lanes' SMEM reads in SUM/SUMPAIR before PAIR/REST writes different columns of the same row.
+            "bar.warp.sync 0xffffffff;".into(),
         ]);
     }
-    // `x` times the norm's factor and its weight at column `col`, in place.
     let normed = |body: &mut Vec<String>, x: &str, col: &str| {
         if prologue.norm_eps.is_some() {
             body.extend([
@@ -2879,34 +2920,43 @@ pub(super) fn emit_query_prologue(
             emit_store_query_element(body, spec, "%r_pl_bb", "%f_pl_yb");
         });
     }
-    // The columns no rotation takes, normed.
-    if prologue.norm_eps.is_some() {
+    if prologue.norm_eps.is_some() && last - first < d {
         columns(body, (first, last), "REST", &|body: &mut Vec<String>| {
             normed(body, "%f_pl_xa", "%r_pl_c");
             emit_store_query_element(body, spec, "%r_pl_a", "%f_pl_xa");
         });
     }
-    // Where the forward keeps `Q'`, the row as it now lies in the tile, 16 bytes at a time (eight elements lie together
-    // in any of the tile's layouts).
     if prologue.keeps {
-        let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
-        body.extend(["mov.u32 %r_pl_c, 0;".into(), format!("L_PL_KEEP_{tag}:")]);
+        // Synchronize the warp's element stores to row `%r_pl_r` before coalesced 16-byte row stores.
+        body.push("bar.warp.sync 0xffffffff;".into());
+        emit_row_address(body, spec, Side::Query, "%rd_pl_row", "%rd_pl_qout", (&row.tok, "%r_seq_q"), (&row.bh, &row.head), elem * d);
+        let step = 16 / elem;
+        body.extend([
+            format!("shl.b32 %r_pl_c, %r_pl_l, {};", step.trailing_zeros()),
+            format!("L_PL_KEEP_{tag}:"),
+            format!("setp.ge.u32 %p_pl_loop, %r_pl_c, {d};"),
+            format!("@%p_pl_loop bra L_PL_KEEP_END_{tag};"),
+        ]);
         element(body, "%r_pl_c", "%r_pl_a");
         body.extend([
             "ld.shared.v4.b32 {%r_pl_k0, %r_pl_k1, %r_pl_k2, %r_pl_k3}, [%r_pl_a];".into(),
             format!("mul.wide.u32 %rd_pl_ptr, %r_pl_c, {elem};"),
             "add.u64 %rd_pl_ptr, %rd_pl_ptr, %rd_pl_row;".into(),
-            // Every part of the value head turns its queries alike; the first keeps them.
             format!(
                 "{}st.global.v4.b32 [%rd_pl_ptr], {{%r_pl_k0, %r_pl_k1, %r_pl_k2, %r_pl_k3}};",
                 if spec.value_parts() > 1 { "@%p_vpart0 " } else { "" }
             ),
-            format!("add.u32 %r_pl_c, %r_pl_c, {};", 16 / elem),
-            format!("setp.lt.u32 %p_pl_loop, %r_pl_c, {d};"),
-            format!("@%p_pl_loop bra L_PL_KEEP_{tag};"),
+            format!("add.u32 %r_pl_c, %r_pl_c, {};", 32 * step),
+            format!("bra L_PL_KEEP_{tag};"),
+            format!("L_PL_KEEP_END_{tag}:"),
         ]);
     }
-    body.push(format!("L_PL_DONE_{tag}:"));
+    body.extend([
+        format!("L_PL_NEXT_{tag}:"),
+        format!("add.u32 %r_pl_r, %r_pl_r, {num_warps};"),
+        format!("bra L_PL_ROW_{tag};"),
+        format!("L_PL_DONE_{tag}:"),
+    ]);
 }
 
 /// The registers of `emit_query_prologue`.
@@ -2915,9 +2965,13 @@ pub(super) fn prologue_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl>
         return Vec::new();
     }
     let row = query_row(spec, "p");
-    let mut u32s: Vec<String> = ["%r_pl_bytes", "%r_pl_atom", "%r_pl_a", "%r_pl_bb", "%r_pl_c", "%r_pl_p", "%r_pl_ca", "%r_pl_cb", "%r_pl_b", "%r_pl_t", "%r_pl_local", "%r_pl_tile", "%r_pl_k0", "%r_pl_k1", "%r_pl_k2", "%r_pl_k3"]
-        .map(String::from)
-        .to_vec();
+    let mut u32s: Vec<String> = [
+        "%r_pl_bytes", "%r_pl_atom", "%r_pl_a", "%r_pl_bb", "%r_pl_c", "%r_pl_p", "%r_pl_ca", "%r_pl_cb",
+        "%r_pl_b", "%r_pl_t", "%r_pl_local", "%r_pl_tile", "%r_pl_w", "%r_pl_l", "%r_pl_r", "%r_pl_base",
+        "%r_pl_k0", "%r_pl_k1", "%r_pl_k2", "%r_pl_k3",
+    ]
+    .map(String::from)
+    .to_vec();
     for name in [row.tok, row.pos, row.head, row.bh] {
         if name.ends_with('p') && !u32s.contains(&name) {
             u32s.push(name);
@@ -2926,9 +2980,10 @@ pub(super) fn prologue_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl>
     let names: Vec<&str> = u32s.iter().map(String::as_str).collect();
     vec![
         PtxRegDecl::named(PtxType::U32, &names),
+        PtxRegDecl::named(PtxType::B32, &["%b_pl_in", "%b_pl_out"]),
         PtxRegDecl::named(PtxType::F32, &["%f_pl_ss", "%f_pl_r", "%f_pl_w", "%f_pl_xa", "%f_pl_xb", "%f_pl_ya", "%f_pl_yb", "%f_pl_c", "%f_pl_s"]),
         PtxRegDecl::named(PtxType::B16, &["%h_pl"]),
-        PtxRegDecl::named(PtxType::U64, &["%rd_pl_row", "%rd_pl_ptr", "%rd_pl_w", "%rd_pl_cs", "%rd_pl_cos"]),
-        PtxRegDecl::named(PtxType::Pred, &["%p_pl_in", "%p_pl_loop", "%p_pl_skip", "%p_pl_act"]),
+        PtxRegDecl::named(PtxType::U64, &["%rd_pl_row", "%rd_pl_ptr", "%rd_pl_w", "%rd_pl_cs", "%rd_pl_cos", "%rd_pl_qout", "%rd_pl_cos_base", "%rd_pl_sin_base"]),
+        PtxRegDecl::named(PtxType::Pred, &["%p_pl_in", "%p_pl_loop", "%p_pl_skip"]),
     ]
 }

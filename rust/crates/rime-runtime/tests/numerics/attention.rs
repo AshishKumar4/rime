@@ -118,6 +118,22 @@ fn family(target_sm: TargetSm, dtype: MmaDType) -> NvidiaIsaFamily {
 fn upload_as(gpu: &Gpu, stream: &mut Stream, dims: &[u64], values: &[f32], dtype: MmaDType) -> Tensor {
     match dtype {
         MmaDType::Tf32 => gpu.from_host(stream, BufferDType::F32, dims, values).unwrap(),
+        MmaDType::F16 => {
+            let f16: Vec<u16> = values
+                .iter()
+                .map(|&x| {
+                    let bits = x.to_bits();
+                    let sign = ((bits >> 16) & 0x8000) as u16;
+                    if bits & 0x7fff_ffff == 0 {
+                        return sign;
+                    }
+                    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+                    let mant = ((bits >> 13) & 0x03ff) as u16;
+                    sign | ((exp as u16) << 10) | mant
+                })
+                .collect();
+            gpu.from_host(stream, BufferDType::F16, dims, &f16).unwrap()
+        }
         _ => upload(gpu, stream, dims, values),
     }
 }
@@ -2966,5 +2982,352 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
         let what = format!("decode paged d={d} spans={has_spans} cap={cap_opt:?} sinks={has_sinks}");
         assert_near(&format!("{what} out"), &values(&mut stream, &out), &want_out, 0.006);
         assert_near(&format!("{what} lse"), &values(&mut stream, &lse), &want_lse, 1e-3);
+    }
+}
+
+/// P0-1 + P0-2 behavioral witnesses across Ampere, Hopper, and Blackwell (both one-pass and two-pass):
+/// 1. Mask-eligible row with all-`-inf` additive bias produces finite zero gradients (no `(-inf) - (-inf) = NaN`).
+/// 2. FP16 backward with `D=64`, `Q=0.25`, `K=+-0.125`, `V=+-3`, `dO=8192` (`|dS|=98304 > 65504` FP16 max while
+///    `|dQ|=|dK|=24576` are finite) produces exact finite gradients without FP16 narrowing overflow.
+#[test]
+fn backward_handles_all_neg_inf_bias_and_fp16_ds_overflow() {
+    let (gpu, mut stream, target_sm) = device();
+    let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+    let d = 64usize;
+    let scale_nat = 1.0f64 / (d as f64).sqrt(); // 0.125
+    let scale_s = Scalar::F32((scale_nat * std::f64::consts::LOG2_E) as f32);
+
+    // 1. P0-1: Dense additive bias where row 0..32 have all `-inf` bias (valid keys under Full mask -> LSE = -inf)
+    //    while rows 32..64 have finite bias 0.0; backward must produce finite 0.0 for masked rows and exact finite
+    //    gradients for unmasked rows with zero NaNs.
+    {
+        let (sq, skv, h) = (64usize, 64usize, 1usize);
+        let q_h = filled(sq * d, 11);
+        let k_h = filled(skv * d, 13);
+        let v_h = filled(skv * d, 17);
+        let do_h = filled(sq * d, 19);
+        let mut bias_h = vec![0.0f32; sq * skv];
+        for r in 0..32 {
+            for c in 0..skv {
+                bias_h[r * skv + c] = f32::NEG_INFINITY;
+            }
+        }
+        let q = upload_as(&gpu, &mut stream, &sizes(&[h, sq, d]), &q_h, MmaDType::Bf16);
+        let k = upload_as(&gpu, &mut stream, &sizes(&[h, skv, d]), &k_h, MmaDType::Bf16);
+        let v = upload_as(&gpu, &mut stream, &sizes(&[h, skv, d]), &v_h, MmaDType::Bf16);
+        let d_out = upload_as(&gpu, &mut stream, &sizes(&[h, sq, d]), &do_h, MmaDType::Bf16);
+        let bias_buf = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[1, 1, sq, skv]), &bias_h).unwrap();
+        let surf = AttentionSurface {
+            bias: Some(Bias::Dense { rows: false, heads: false }),
+            ..AttentionSurface::default()
+        };
+        let call = Call { layout: AttentionLayout::Bhsd, batch: 1, heads: h, kv_heads: h, queries: sq, keys: skv, width: d, value_width: d };
+        let fwd_spec = AttentionCodegenSpec {
+            mask: AttentionMask::Full,
+            ..surface_spec(target_sm, AttentionDirection::Forward, call, (surf, false), false)
+        };
+        let fwd = load(&gpu, &emit_attention_ptx(&fwd_spec).unwrap());
+        let out = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, sq, d])).unwrap();
+        let lse = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, sq])).unwrap();
+        let lse_tail = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, sq])).unwrap();
+        stream.run(fwd.launch(&[&q, &k, &v, &bias_buf], &[&out, &lse, &lse_tail], &[scale_s]).unwrap()).unwrap();
+        let got_lse = values(&mut stream, &lse);
+        assert!(got_lse[0].is_infinite() && got_lse[0].is_sign_negative(), "all--inf bias row must have -inf LSE");
+        let got_out = values(&mut stream, &out);
+        let mut d_row_h = vec![0.0f32; sq];
+        for r in 0..sq {
+            d_row_h[r] = (0..d).map(|c| got_out[r * d + c] * do_h[r * d + c]).sum();
+        }
+        let d_row = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[h, sq]), &d_row_h).unwrap();
+
+        for deterministic in [false, true] {
+            let b_surf = AttentionSurface { deterministic, ..surf };
+            let dq = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, sq, d])).unwrap();
+            let dk = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, skv, d])).unwrap();
+            let dv = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, skv, d])).unwrap();
+            if deterministic {
+                let dq_spec = AttentionCodegenSpec {
+                    mask: AttentionMask::Full,
+                    ..surface_spec(target_sm, AttentionDirection::BackwardDq, call, (b_surf, false), false)
+                };
+                let dkv_spec = AttentionCodegenSpec {
+                    mask: AttentionMask::Full,
+                    ..surface_spec(target_sm, AttentionDirection::BackwardDkvDq, call, (b_surf, false), false)
+                };
+                stream.run(load(&gpu, &emit_attention_ptx(&dq_spec).unwrap()).launch(&[&q, &k, &v, &d_out, &lse, &lse_tail, &d_row, &bias_buf], &[&dq], &[scale_s]).unwrap()).unwrap();
+                stream.run(load(&gpu, &emit_attention_ptx(&dkv_spec).unwrap()).launch(&[&q, &k, &v, &d_out, &lse, &lse_tail, &d_row, &bias_buf], &[&dk, &dv], &[scale_s]).unwrap()).unwrap();
+            } else {
+                let bwd_spec = AttentionCodegenSpec {
+                    mask: AttentionMask::Full,
+                    ..surface_spec(target_sm, AttentionDirection::BackwardDkvDq, call, (b_surf, false), false)
+                };
+                stream.run(load(&gpu, &emit_attention_ptx(&bwd_spec).unwrap()).launch(&[&q, &k, &v, &d_out, &lse, &lse_tail, &d_row, &dq, &bias_buf], &[&dq, &dk, &dv], &[scale_s]).unwrap()).unwrap();
+            }
+            for (name, buf) in [("dq", &dq), ("dk", &dk), ("dv", &dv)] {
+                let got = values(&mut stream, buf);
+                assert!(got.iter().all(|v| v.is_finite()), "P0-1 {name} (det={deterministic}) had NaN/Inf");
+                if name == "dq" {
+                    assert!(got[..32 * d].iter().all(|&v| v == 0.0), "P0-1 masked rows dQ must be 0");
+                }
+            }
+        }
+    }
+
+    // 2. P0-2: FP16 `D=64`, `Sq=Skv=128` (2 tiles -> tests monotonic rescale across tiles too!).
+    //    Tile 0 (keys 0..64): equal scores, `V[0..2] = +-3`, `V[2..] = 0`, `dO = 8192`, `Q = 0.25`, `K = +-0.125`:
+    //    Wait: use `Skv = 2` (or masked to 2 keys via Causal on row 1, or Full `Skv = 2` with `Sq = 64`) so `P = 0.5`:
+    //    `dP = 64 * (+-3) * 8192 = +-1_572_864`, `D = 0`, `|dS| = 0.5 * 1_572_864 * 0.125 = 98_304 > 65_504` (FP16 max!),
+    //    while `|dQ| = 2 * 98_304 * 0.125 = 24_576` and `|dK| = 64 * 98_304 * 0.25 = 1_572_864` (per query row `24_576`).
+    {
+        let (sq, skv, h) = (64usize, 2usize, 1usize);
+        let q_h = vec![0.25f32; sq * d];
+        let mut k_h = vec![0.0f32; skv * d];
+        let mut v_h = vec![0.0f32; skv * d];
+        for c in 0..d {
+            k_h[c] = 0.125;
+            k_h[d + c] = -0.125;
+            v_h[c] = 3.0;
+            v_h[d + c] = -3.0;
+        }
+        // Choose Q so Q@K = 0 for both keys: alternating +0.25, -0.25 on Q with constant +0.125 / -0.125 on K!
+        let mut q_zero_dot = vec![0.0f32; sq * d];
+        for r in 0..sq {
+            for c in 0..d {
+                q_zero_dot[r * d + c] = if c % 2 == 0 { 0.25 } else { -0.25 };
+            }
+        }
+        let do_h = vec![8192.0f32; sq * d];
+        // Analytic f64 truth: Q@K_0 = 0, Q@K_1 = 0 => P = [0.5, 0.5], O = 0, D = 0.
+        // dP_0 = +1_572_864, dP_1 = -1_572_864 => dS_0 = +98_304, dS_1 = -98_304.
+        // dQ[r, c] = dS_0 * K_0[c] + dS_1 * K_1[c] = 98_304 * 0.125 + (-98_304) * (-0.125) = +24_576.
+        // dK[0, c] = sum_r dS_0 * Q[r, c] = 64 * 98_304 * (+-0.25) = +-1_572_864; dK[1, c] = -dK[0, c].
+        // dV[0, c] = dV[1, c] = 64 * 0.5 * 8192 = 262_144.
+        let want_dq = vec![24_576.0f64; sq * d];
+        let mut want_dk = vec![0.0f64; skv * d];
+        for c in 0..d {
+            let sgn = if c % 2 == 0 { 1.0 } else { -1.0 };
+            want_dk[c] = 64.0 * 98_304.0 * 0.25 * sgn;
+            want_dk[d + c] = -want_dk[c];
+        }
+        let want_dv = vec![262_144.0f64; skv * d];
+        let lse_h = vec![1.0f32; sq]; // log2(2) = 1.0
+        let d_row_h = vec![0.0f32; sq];
+
+        let q = upload_as(&gpu, &mut stream, &sizes(&[h, sq, d]), &q_zero_dot, MmaDType::F16);
+        let k = upload_as(&gpu, &mut stream, &sizes(&[h, skv, d]), &k_h, MmaDType::F16);
+        let v = upload_as(&gpu, &mut stream, &sizes(&[h, skv, d]), &v_h, MmaDType::F16);
+        let d_out = upload_as(&gpu, &mut stream, &sizes(&[h, sq, d]), &do_h, MmaDType::F16);
+        let lse = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[h, sq]), &lse_h).unwrap();
+        let lse_tail = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, sq])).unwrap();
+        let d_row = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[h, sq]), &d_row_h).unwrap();
+        let swizzle = if matches!(facts.family, NvidiaIsaFamily::AmpereAdaMmaSync) {
+            SwizzleMode::None
+        } else {
+            SwizzleMode::B128
+        };
+
+        for deterministic in [false, true] {
+            let surf = AttentionSurface { deterministic, ..AttentionSurface::default() };
+            let make_spec = |dir| AttentionCodegenSpec {
+                symbol: format!("rime_p02_fp16_{dir:?}_{deterministic}").to_lowercase(),
+                target_sm,
+                direction: dir,
+                dtype: MmaDType::F16,
+                block_q: 64,
+                block_kv: 64,
+                head_dim: d as u32,
+                value_dim: d as u32,
+                stages: 2,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask: AttentionMask::Full,
+                softcap: false,
+                gqa_ratio: 1,
+                swizzle,
+                surface: surf,
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let dq = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, sq, d])).unwrap();
+            let dk = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, skv, d])).unwrap();
+            let dv = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, skv, d])).unwrap();
+            if deterministic {
+                stream.run(load(&gpu, &emit_attention_ptx(&make_spec(AttentionDirection::BackwardDq)).unwrap()).launch(&[&q, &k, &v, &d_out, &lse, &lse_tail, &d_row], &[&dq], &[scale_s]).unwrap()).unwrap();
+                stream.run(load(&gpu, &emit_attention_ptx(&make_spec(AttentionDirection::BackwardDkvDq)).unwrap()).launch(&[&q, &k, &v, &d_out, &lse, &lse_tail, &d_row], &[&dk, &dv], &[scale_s]).unwrap()).unwrap();
+            } else {
+                stream.run(load(&gpu, &emit_attention_ptx(&make_spec(AttentionDirection::BackwardDkvDq)).unwrap()).launch(&[&q, &k, &v, &d_out, &lse, &lse_tail, &d_row, &dq], &[&dq, &dk, &dv], &[scale_s]).unwrap()).unwrap();
+            }
+            for (name, buf, want) in [("dq", &dq, &want_dq), ("dk", &dk, &want_dk), ("dv", &dv, &want_dv)] {
+                let got = values(&mut stream, buf);
+                assert!(got.iter().all(|x| x.is_finite()), "P0-2 FP16 {name} (det={deterministic}) overflowed to Inf/NaN");
+                assert_near(&format!("P0-2 FP16 {name} det={deterministic}"), &got, want, 1e-3);
+            }
+        }
+        let _ = q_h;
+    }
+
+    // 3. P0-2 Multi-tile mid-walk rescale: `Sq = Skv = 128` (2 Q tiles × 2 KV tiles).
+    //    Tile 0 has small `|dS|` (`scale = 1.0`); Tile 1 has `|dS| = 131_072 > 65_504`, forcing dynamic
+    //    monotonic scaling mid-walk to rescale Tile 0's accumulated `dK` (in `BackwardDkvDq`) AND `dQ` (in `BackwardDq`).
+    {
+        let (sq, skv, h) = (128usize, 128usize, 1usize);
+        let mut q_h = vec![0.0f32; sq * d];
+        let mut k_h = vec![0.0f32; skv * d];
+        let mut v_h = vec![0.0f32; skv * d];
+        let mut do_h = vec![0.0f32; sq * d];
+        for r in 0..sq {
+            let do_mag = if r < 64 { 1.0f32 } else { 16_384.0f32 };
+            for c in 0..d {
+                q_h[r * d + c] = if c % 2 == 0 { 0.25 } else { -0.25 };
+                do_h[r * d + c] = do_mag;
+            }
+        }
+        let k_mag = 1.0f32 / 512.0f32; // exact power of 2 in F16
+        for c in 0..d {
+            k_h[c] = k_mag;
+            k_h[d + c] = -k_mag;
+            v_h[c] = 1.0;
+            v_h[d + c] = -1.0;
+            k_h[64 * d + c] = k_mag;
+            k_h[65 * d + c] = -k_mag;
+            v_h[64 * d + c] = 128.0;
+            v_h[65 * d + c] = -128.0;
+        }
+        // Equal Q@K = 0 for all 128 keys -> P = 1/128, O = 0, D = 0, LSE = log2(128) = 7.0.
+        // For r < 64 (`dO = 1`): dP[0..2] = +-64 -> dS = +-64/128 * 0.125 = +-0.0625; dP[64..66] = +-8192 -> dS = +-8.
+        // For r >= 64 (`dO = 16384`): dP[0..2] = +-1_048_576 -> dS = +-1024; dP[64..66] = +-134_217_728 -> dS = +-131_072!
+        let mut want_dq = vec![0.0f64; sq * d];
+        let mut want_dk = vec![0.0f64; skv * d];
+        let mut want_dv = vec![0.0f64; skv * d];
+        let p = 1.0f64 / 128.0;
+        for r in 0..sq {
+            let do_mag = if r < 64 { 1.0f64 } else { 16_384.0f64 };
+            let ds0 = p * (64.0 * 1.0 * do_mag) * 0.125;
+            let ds64 = p * (64.0 * 128.0 * do_mag) * 0.125;
+            let dq_val = 2.0 * (ds0 + ds64) * f64::from(k_mag);
+            for c in 0..d {
+                let q_val = if c % 2 == 0 { 0.25 } else { -0.25 };
+                want_dq[r * d + c] = dq_val;
+                want_dk[c] += ds0 * q_val;
+                want_dk[d + c] -= ds0 * q_val;
+                want_dk[64 * d + c] += ds64 * q_val;
+                want_dk[65 * d + c] -= ds64 * q_val;
+            }
+        }
+        let sum_do = 64.0 * 1.0 + 64.0 * 16_384.0;
+        for ki in 0..skv {
+            for c in 0..d {
+                want_dv[ki * d + c] = p * sum_do;
+            }
+        }
+        let lse_h = vec![7.0f32; sq];
+        let d_row_h = vec![0.0f32; sq];
+        let q = upload_as(&gpu, &mut stream, &sizes(&[h, sq, d]), &q_h, MmaDType::F16);
+        let k = upload_as(&gpu, &mut stream, &sizes(&[h, skv, d]), &k_h, MmaDType::F16);
+        let v = upload_as(&gpu, &mut stream, &sizes(&[h, skv, d]), &v_h, MmaDType::F16);
+        let d_out = upload_as(&gpu, &mut stream, &sizes(&[h, sq, d]), &do_h, MmaDType::F16);
+        let lse = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[h, sq]), &lse_h).unwrap();
+        let lse_tail = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, sq])).unwrap();
+        let d_row = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[h, sq]), &d_row_h).unwrap();
+        let swizzle = if matches!(facts.family, NvidiaIsaFamily::AmpereAdaMmaSync) {
+            SwizzleMode::None
+        } else {
+            SwizzleMode::B128
+        };
+        for deterministic in [false, true] {
+            let surf = AttentionSurface { deterministic, ..AttentionSurface::default() };
+            let make_spec = |dir| AttentionCodegenSpec {
+                symbol: format!("rime_p02_multi_{dir:?}_{deterministic}").to_lowercase(),
+                target_sm,
+                direction: dir,
+                dtype: MmaDType::F16,
+                block_q: 64,
+                block_kv: 64,
+                head_dim: d as u32,
+                value_dim: d as u32,
+                stages: 2,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask: AttentionMask::Full,
+                softcap: false,
+                gqa_ratio: 1,
+                swizzle,
+                surface: surf,
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let dq = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, sq, d])).unwrap();
+            let dk = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, skv, d])).unwrap();
+            let dv = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, skv, d])).unwrap();
+            if deterministic {
+                stream.run(load(&gpu, &emit_attention_ptx(&make_spec(AttentionDirection::BackwardDq)).unwrap()).launch(&[&q, &k, &v, &d_out, &lse, &lse_tail, &d_row], &[&dq], &[scale_s]).unwrap()).unwrap();
+                stream.run(load(&gpu, &emit_attention_ptx(&make_spec(AttentionDirection::BackwardDkvDq)).unwrap()).launch(&[&q, &k, &v, &d_out, &lse, &lse_tail, &d_row], &[&dk, &dv], &[scale_s]).unwrap()).unwrap();
+            } else {
+                stream.run(load(&gpu, &emit_attention_ptx(&make_spec(AttentionDirection::BackwardDkvDq)).unwrap()).launch(&[&q, &k, &v, &d_out, &lse, &lse_tail, &d_row, &dq], &[&dq, &dk, &dv], &[scale_s]).unwrap()).unwrap();
+            }
+            for (name, buf, want) in [("dq", &dq, &want_dq), ("dk", &dk, &want_dk), ("dv", &dv, &want_dv)] {
+                let got = values(&mut stream, buf);
+                assert!(got.iter().all(|x| x.is_finite()), "P0-2 multi-tile {name} (det={deterministic}) overflowed");
+                assert_near(&format!("P0-2 multi-tile {name} det={deterministic}"), &got, want, 1e-2);
+            }
+        }
+    }
+
+    // 4. P1-4: Forward `spans.bits` active-tile compaction (only KV tile 1 = keys 64..128 active, tile 0 skipped).
+    {
+        let (sq, skv, h) = (64usize, 128usize, 1usize);
+        let q_h = filled(h * sq * d, 53);
+        let k_h = filled(h * skv * d, 59);
+        let v_h = filled(h * skv * d, 61);
+        let start_h = vec![0i32; sq];
+        let end_h = vec![skv as i32; sq];
+        let words = skv.div_ceil(32); // 4 words: words 0..2 = 0 (skip tile 0), words 2..4 = -1 (tile 1 active)
+        let mut bits_h = vec![0i32; words * sq];
+        for w in 2..4 {
+            for qi in 0..sq {
+                bits_h[w * sq + qi] = -1i32;
+            }
+        }
+        let call = Call { layout: AttentionLayout::Bhsd, batch: 1, heads: h, kv_heads: h, queries: sq, keys: skv, width: d, value_width: d };
+        let surf = AttentionSurface {
+            spans: Some(KeySpans { runs: 1, ids: false, bits: true }),
+            ..AttentionSurface::default()
+        };
+        let fwd_spec = AttentionCodegenSpec {
+            mask: AttentionMask::Full,
+            ..surface_spec(target_sm, AttentionDirection::Forward, call, (surf, false), false)
+        };
+        let q = upload(&gpu, &mut stream, &sizes(&[h, sq, d]), &q_h);
+        let k = upload(&gpu, &mut stream, &sizes(&[h, skv, d]), &k_h);
+        let v = upload(&gpu, &mut stream, &sizes(&[h, skv, d]), &v_h);
+        let starts = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[1, sq]), &start_h).unwrap();
+        let ends = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[1, sq]), &end_h).unwrap();
+        let bits = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[1, words, sq]), &bits_h).unwrap();
+        let out = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, sq, d])).unwrap();
+        let lse = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, sq])).unwrap();
+        let tail = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, sq])).unwrap();
+        stream
+            .run(load(&gpu, &emit_attention_ptx(&fwd_spec).unwrap()).launch(&[&q, &k, &v, &starts, &ends, &bits], &[&out, &lse, &tail], &[scale_s]).unwrap())
+            .unwrap();
+        let reference = Reference {
+            call,
+            sees: &|_, _, ki| ki >= 64,
+            initial: &|_, _, _| None,
+            values: &wide(&v_h),
+            value_heads_width: d,
+            bias: &|_, _, _, _| 0.0,
+            fill: None,
+            cap: None,
+            drop: &|_, _, _, _| 1.0,
+            scales: &|_, _, _, _| 1.0,
+            rounds: None,
+        };
+        let (_, want_out, want_lse) = reference.forward(&wide(&q_h), &wide(&k_h));
+        assert_near("P1-4 spans.bits compacted fwd out", &values(&mut stream, &out), &want_out, 0.02);
+        assert_near("P1-4 spans.bits compacted fwd lse", &values(&mut stream, &lse), &want_lse, 1e-3);
     }
 }
