@@ -933,7 +933,7 @@ fn plan_stage(
     // A selective scan's launches stage its rows and sum its partials in shared memory (`selective::smem_bytes`),
     // and a grouped backward's walk its decays' gradients (`grouped::smem_bytes`).
     let smem_bytes = match spec.kind {
-        WalkKind::Selective { states, .. } => selective::smem_bytes(layout, states, backward, stage),
+        WalkKind::Selective { .. } => selective::smem_bytes(spec, facts, layout, backward, stage),
         WalkKind::Diagonal => grouped::smem_bytes(layout, stage),
         WalkKind::Wkv4 => 0,
     };
@@ -1009,7 +1009,7 @@ pub fn emit_channel_walk_with_facts(
     let (layout, scratch, launches) = planned_walk(&spec, facts, backward)?;
     let mut emitted = Vec::with_capacity(launches.len());
     for (stage, planned) in launches {
-        let body = WalkBody { spec: &spec, layout: &layout, buffers: &planned.buffers, backward };
+        let body = WalkBody { spec: &spec, layout: &layout, buffers: &planned.buffers, backward, facts };
         let (body, reg_decls) = body.emit(stage);
         let shared = (planned.planned.formal_abi.smem_bytes != 0).then(|| SMEM_SYMBOL.to_string());
         let kernel = finalize_planned_recurrence_kernel(
@@ -1066,6 +1066,7 @@ fn emit_f32_run(body: &mut Vec<String>, store: bool, regs: &[String], pred: &str
 
 /// A walk launch's body being emitted.
 struct WalkBody<'a> {
+    facts: NvidiaTargetFacts,
     spec: &'a ChannelWalkSpec,
     layout: &'a WalkLayout,
     buffers: &'a Buffers,
