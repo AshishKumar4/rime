@@ -308,7 +308,7 @@ fn rematerialization_never_consumes_the_next_message() {
                 return Err(Error::internal("the next step's weights were requested early"));
             }
             delivered.push(channel);
-            for (i, value) in into.chunks_exact_mut(4).enumerate() {
+            for (i, value) in into.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 value.copy_from_slice(&f32::from(i / 8 == i % 8).to_le_bytes());
             }
             Ok(())
