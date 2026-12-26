@@ -2167,9 +2167,8 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
 /// (`[C, Dk_pad]`, `ChunkRecurrenceBwdSpec::reads`, else none), its keys and keys `K 2^g` (`[C, Dk_pad]`), values
 /// (`[C, Dv]`), `dW` (`[C, Dk_pad]`) and `dU` (`[C, Dv]`), its inverse `T`, `T`'s columns scaled, `dT` then `X = dT
 /// T^T`, and the scores' gradient `dS` (`[C, C]` each, the tensor cores' layout), and two `F32 [C, C]` products.
-/// Pieces whose lives do not meet share their bytes: `K 2^g` (read last by `dW (K 2^g)^T`), then `dT` and `X`
-/// (read last by `T^T X`), then `dS` beside `T`'s scaled columns; and the values (read last by `dU V^T`), then the
-/// second product (zeroed once they are read).
+/// The scaled keys retire after `dW (K 2^g)^T`. Their storage then holds `T` beside `dT`, `X` and `dS` in turn.
+/// The values retire after `dU V^T`. The second product and then the scaled columns of `T` reuse their space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkWuBwdLayout {
     pub vecs_off: u32,
@@ -2216,17 +2215,17 @@ pub fn derive_chunk_wu_bwd_layout(
     };
     let r_off = if reads { next(c * dk_pad * 2)? } else { 0 };
     let k_off = next(c * dk_pad * 2)?;
-    // `K 2^g`, then `dT` and `X`, then `dS` and `T`'s scaled columns beside it (`[C, C]` 16-bit each).
+    // `K 2^g`, then two adjacent inverse-sized matrices.
     let tile = u64::from(piece(c * c * 2)?);
     let kg_off = next((c * dk_pad * 2).max(2 * tile))?;
     let (d16_off, s16_off) = (kg_off, kg_off);
-    let ts_off = kg_off + u32::try_from(tile).map_err(|_| budget)?;
-    // The values, then the second product.
+    let t_off = kg_off + u32::try_from(tile).map_err(|_| budget)?;
+    // The values, then the second product, then the scaled inverse.
     let v_off = next((c * dv * 2).max(c * c * 4))?;
     let f2_off = v_off;
+    let ts_off = f2_off;
     let dw_off = next(c * dk_pad * 2)?;
     let du_off = next(c * dv * 2)?;
-    let t_off = next(c * c * 2)?;
     let f1_off = next(c * c * 4)?;
     let total_bytes = at;
     Ok(ChunkWuBwdLayout {
@@ -2440,7 +2439,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     };
 
     // 1. The chunk's exponents (a tail's past its last token its last one's) and write gates (a tail's zero), and
-    //    the gradients' sums zeroed; then its keys, `K 2^g`, values, `dW`, `dU` and `T` (a tail's rows zero) and
+    //    the gradients' sums zeroed; then its keys, `K 2^g`, values, `dW` and `dU` (a tail's rows zero) and
     //    both products zeroed.
     body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
     body.push("@!%p_in bra L_VEC_DONE;".into());
@@ -2484,7 +2483,6 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             src: "%rd_dw", dst: "%r_dw_addr", width: dk, stride: token_stride(hv, dk), padded: dk_pad, tag: "DW",
         },
         PaddedTile { src: "%rd_du", dst: "%r_du_addr", width: dv, stride: token_stride(hv, dv), padded: dv, tag: "DU" },
-        PaddedTile { src: "%rd_a", dst: "%r_t_addr", width: c, stride: token_stride(hv, c), padded: c, tag: "T" },
     ];
     if spec.reads {
         tiles.push(PaddedTile {
@@ -2550,6 +2548,15 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         false, false, false, "WB_DTK",
     );
     emit_drain_tc_to_smem_f32(&mut body, family, c, "%r_f1_addr", 0, 0, c, SmemAccumMode::Add, "WB_DTK");
+    body.push("bar.sync 0;".into());
+    // All warps have consumed the scaled keys. Their storage now holds the inverse
+    // and its gradient beside one another.
+    body.push(format!("mul.lo.u64 %rd_src, %rd_row, {};", token_stride(hv, c) * 2));
+    body.push("add.u64 %rd_src, %rd_src, %rd_a;".into());
+    emit_stage_tile(
+        &mut body, Staged::Narrow, "%rd_src", "%r_t_addr", (c, "%r_valid"), (c, c), hv * c,
+        core_matrix, THREADS, "T",
+    );
     body.push("bar.sync 0;".into());
     if by_head {
         body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
@@ -2747,6 +2754,8 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         body.push("sub.f32 %f_tmp, %f_tmp, %f_sum;".into());
         body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
         body.push("L_COL_DONE:".into());
+        // No column may still be reading F2 when the scaled inverse replaces it.
+        body.push("bar.sync 0;".into());
     }
 
     // `T`'s columns scaled by `beta_c 2^g_c` (`decayed`) or `beta_c`, in the tokens' dtype.
@@ -3911,6 +3920,63 @@ mod tests {
 
     /// What a launch's outputs hold before it runs, so a slot it leaves unwritten reads as neither zero nor a value.
     const SENTINEL: f32 = 7.0;
+
+    /// Two grouped value heads, a chunk and a tail. The A10 must carry the score gradient across
+    /// key stripes, with the same reductions as a whole head at the same value block on Hopper.
+    #[test]
+    fn a_wide_heads_key_stripes_keep_the_whole_chunk_gradient() {
+        use RecurrenceKernelKind::{ChunkBwdDqDh, ChunkBwdWyKey, ChunkIntra, ChunkOutput, ChunkState};
+        let (t, d) = (70, 128);
+        let tokens = ROWS * t;
+        let chunks = t.div_ceil(CHUNK as usize);
+        let draw = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n).map(|i| (((i * seed + 11) % 127) as f32 - 63.0) / 512.0).collect()
+        };
+        let narrow = |n, seed| bf16_bytes(&draw(n, seed));
+        let state = |seed| f32_bytes(&draw(ROWS * chunks * d * d, seed));
+        let key = |seed| narrow(BATCH * KEY_HEADS * t * d, seed);
+        let value = |seed| narrow(tokens * d, seed);
+        let names = ["p_q", "p_k", "p_v_new", "p_do", "p_h_chunks", "p_dh_chunks", "p_dv_new", "p_g",
+                     "p_dq", "p_dk", "p_dw", "p_dg"];
+        for decay in [DecayKind::PerHead, DecayKind::PerKeyDim] {
+            let mut spec = wu_spec(TargetSm::Sm86, decay, t as u32, d as u32, d as u32);
+            if decay == DecayKind::PerHead {
+                // All six training launches must fit together at this shape.
+                let stage = |kind| ChunkRecurrenceBwdSpec { req: RecurrencePlanRequest { kind, ..spec.req }, ..spec };
+                emit_recurrence_chunk_fwd_wu_ptx(stage(ChunkIntra)).unwrap();
+                emit_recurrence_chunk_fwd_h_ptx(stage(ChunkState)).unwrap();
+                emit_recurrence_chunk_fwd_o_ptx(stage(ChunkOutput)).unwrap();
+                emit_recurrence_chunk_bwd_dq_dh_ptx(stage(ChunkBwdDqDh)).unwrap();
+                emit_recurrence_chunk_wu_bwd_ptx(stage(ChunkIntra)).unwrap();
+            }
+            spec.req.kind = ChunkBwdWyKey;
+            let gates = if decay == DecayKind::PerHead { 1 } else { d };
+            if gates == d {
+                spec.req.requested_value_block = 64;
+            }
+            let g = (0..tokens * gates).map(|i| {
+                let row = i / gates / HEADS % t % CHUNK as usize;
+                -(((row + 1) * (1 + i % gates % 7)) as f32) / 128.0
+            }).collect::<Vec<_>>();
+            let run = |sm| {
+                let case = ChunkRecurrenceBwdSpec { target_sm: sm, ..spec };
+                let kernel = emit_recurrence_chunk_bwd_wy_key_ptx(case).unwrap();
+                let values = vec![
+                    key(11), key(13), value(17), value(19), state(23), state(29), value(31), f32_bytes(&g),
+                    vec![0xff; tokens * d * 2], vec![0xff; tokens * d * 2], vec![0xff; tokens * d * 2],
+                    vec![0xff; tokens * gates * 4],
+                ];
+                launch(&kernel, [chunks as u32, ROWS as u32, 1], &names, values, t).split_off(8)
+            };
+            let striped = run(TargetSm::Sm86);
+            let whole = run(TargetSm::Sm90a);
+            for ((actual, expected), name) in striped.iter().zip(&whole).zip(&names[8..]) {
+                let read = if *name == "p_dg" { read_f32s } else { read_bf16s };
+                let first = read(actual).into_iter().zip(read(expected)).position(|(a, b)| !a.is_finite() || a != b);
+                assert_eq!(first, None, "{decay:?} {name} first different or unwritten element");
+            }
+        }
+    }
 
     /// Runs `kernel` over `grid` with `params` naming `buffers` in order and the batch and token counts, returning its
     /// buffers.
