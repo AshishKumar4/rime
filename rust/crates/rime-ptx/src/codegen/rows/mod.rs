@@ -6348,5 +6348,33 @@ mod tests {
             assert!(((got_dw[i] as f64) - exp_dw[i]).abs() < 1e-4, "ln dw[{i}]: got {} exp {}", got_dw[i], exp_dw[i]);
             assert!(((got_db[i] as f64) - exp_db[i]).abs() < 1e-4, "ln db[{i}]: got {} exp {}", got_db[i], exp_db[i]);
         }
+
+        // 3. Unweighted single-warp C=256 F32 preserves the 1-warp 8-elem/lane WPR register path
+        //    (only multi-warp WPR requires partial_rows > 0).
+        let spec_unw = RowNormSpec {
+            target_sm: TargetSm::Sm90a,
+            kind: RowNormKind::RmsNorm,
+            io_dtype: ReductionIoDType::F32,
+            residual: ResidualMode::None,
+            gate_form: GateForm::None,
+            gate_activation: GateActivation::Silu,
+            epilogue: RowNormEpilogue::Plain,
+            has_weight: false,
+            has_bias: false,
+            weight_offset: false,
+            after_cast: false,
+            inverse_rounded: false,
+            weight_first: false,
+            weight_period: 1,
+            inject_group_size: 1,
+            has_stream_cotangent: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 32,
+            row_width_hint: 256,
+        };
+        let unw_plan =
+            super::norm::derive_row_norm_bwd_plan(spec_unw, RowNormPriceOpts::default(), sm90).unwrap();
+        assert!(unw_plan.warp_per_row && unw_plan.wpr_multi_elems.is_none());
     }
 }

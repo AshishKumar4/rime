@@ -84,8 +84,7 @@ pub const fn derive_row_norm_bwd_plan(
         Err(e) => return Err(e),
     };
     let partial_rows = (spec.has_weight as u32) + (spec.has_bias as u32);
-    let elems_opt = if partial_rows > 0
-        && !matches!(spec.epilogue, RowNormEpilogue::StatsOnly)
+    let elems_opt = if !matches!(spec.epilogue, RowNormEpilogue::StatsOnly)
         && !opts.has_epilogue_hook
         && !opts.has_cotangent_hook
         && spec.row_width_hint > 0
@@ -96,7 +95,8 @@ pub const fn derive_row_norm_bwd_plan(
     } else {
         None
     };
-    let wpr_multi_candidate = elems_opt.is_some() && base_plan.warps_per_block > 1;
+    let wpr_multi_candidate =
+        partial_rows > 0 && elems_opt.is_some() && base_plan.warps_per_block > 1;
     let staged_rows = if wpr_multi_candidate {
         partial_rows * base_plan.warps_per_block
     } else {
@@ -2578,6 +2578,12 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
         // Init: matched aligned fast path uses register accumulators; dynamic widths zero per-warp
         // SMEM (`%p_smem`) or warp-0 GMEM (`!%p_smem`). Each lane owns `col = lane + 32 * k` in both
         // zeroing and Pass 2 accumulation, so no intra-loop barrier is needed.
+        // Remaining-count step avoids `u32` wrap on `col += 32` when `cols > u32::MAX - 32`.
+        let emit_wpr_col_step = |body: &mut Vec<String>, loop_lbl: &str, done_lbl: &str| {
+            body.push("sub.u32 %r_vcol, %r_cols, %r_col;".into());
+            body.push(format!("setp.le.u32 %p_done, %r_vcol, 32; @%p_done bra {done_lbl};"));
+            body.push(format!("add.u32 %r_col, %r_col, 32; bra {loop_lbl};"));
+        };
         body.push("@!%p_single bra L_wpr_init_dyn;".into());
         if spec.has_weight {
             emit_elems_global_load_to_f32(&mut body, &W_VEC_REGS[..elems_usize], "%rd_w_row", weight_dtype);
@@ -2605,7 +2611,7 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
         if spec.has_bias {
             body.push("add.u32 %r_saddr, %r_wpr_db_base, %r_soff; st.shared.f32 [%r_saddr], %f_std;".into());
         }
-        body.push("add.u32 %r_col, %r_col, 32; bra L_wpr_zero_smem;".into());
+        emit_wpr_col_step(&mut body, "L_wpr_zero_smem", "L_wpr_init_done");
         body.push("L_wpr_zero_gmem:".into());
         body.push("setp.eq.u32 %p_w0, %r_warp, 0; @!%p_w0 bra L_wpr_init_done;".into());
         body.push("mov.u32 %r_col, %r_lane; L_wpr_zero_gm_lp:".into());
@@ -2617,7 +2623,7 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
         if spec.has_bias {
             body.push("add.u64 %rd_optr, %rd_db_row, %rd_coff; st.global.f32 [%rd_optr], %f_std;".into());
         }
-        body.push("add.u32 %r_col, %r_col, 32; bra L_wpr_zero_gm_lp;".into());
+        emit_wpr_col_step(&mut body, "L_wpr_zero_gm_lp", "L_wpr_init_done");
         body.push("L_wpr_init_done:".into());
 
         // Widened u64 persistent row cursor: avoids u32 wrap on large grids.
@@ -2646,7 +2652,7 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
         body.push("setp.ge.u32 %p_done, %r_col, %r_cols; @%p_done bra L_wpr_reduce;".into());
         emit_bwd_col_terms(&mut body);
         emit_bwd_scalar_p1_acc(&mut body);
-        body.push("add.u32 %r_col, %r_col, 32; bra L_wpr_p1_sc;".into());
+        emit_wpr_col_step(&mut body, "L_wpr_p1_sc", "L_wpr_reduce");
         body.push("L_wpr_reduce:".into());
         emit_bwd_reduce_stats(&mut body, true, "wpr");
 
@@ -2680,7 +2686,7 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
             "L_wpr_acc_gmem",
             "L_wpr_acc_done",
         );
-        body.push("add.u32 %r_col, %r_col, 32; bra L_wpr_p2_sc;".into());
+        emit_wpr_col_step(&mut body, "L_wpr_p2_sc", "L_wpr_p2_done");
         body.push("L_wpr_p2_done:".into());
 
         if has_inject {
@@ -2745,7 +2751,7 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
         if spec.has_bias {
             emit_wpr_sc_reduce(&mut body, "%r_db_stage_base", "%f_db", "%rd_db_row");
         }
-        body.push("add.u32 %r_col, %r_col, 32; bra L_wpr_flush_sc_lp;".into());
+        emit_wpr_col_step(&mut body, "L_wpr_flush_sc_lp", "L_exit");
         body.push("L_exit:".into());
         if spec.uses_pdl {
             body.push("bar.sync 0;".into());

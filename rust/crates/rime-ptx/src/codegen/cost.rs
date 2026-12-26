@@ -1537,12 +1537,13 @@ fn row_launch_work(
                     ((programs as f64) * partial_f * c * 4.0, flush_smem)
                 } else if wpr_multi {
                     if cols <= spec.row_width_hint {
-                        // Dynamic narrow width (`cols < hint`): per-warp SMEM RMW + warp-0 flush loads.
-                        let flush_reads = (programs as f64) * partial_f * f64::from(plan.warps_per_block) * c * 4.0;
-                        ((programs as f64) * partial_f * c * 4.0, r * partial_f * c * 8.0 + flush_reads)
+                        // Dynamic narrow width (`cols < hint`): per-warp SMEM zero-init + per-row RMW + warp-0 flush reads.
+                        let smem_init_and_flush =
+                            (programs as f64) * partial_f * f64::from(2 * plan.warps_per_block) * c * 4.0;
+                        ((programs as f64) * partial_f * c * 4.0, r * partial_f * c * 8.0 + smem_init_and_flush)
                     } else {
-                        // Dynamic wide width (`cols > hint`): warp 0 accumulates partials directly in GMEM.
-                        (r * partial_f * c * 8.0, 0.0)
+                        // Dynamic wide width (`cols > hint`): warp-0 GMEM zero-init + per-row GMEM RMW.
+                        (((programs as f64) * 4.0 + r * 8.0) * partial_f * c, 0.0)
                     }
                 } else {
                     match plan.cache_tier {
@@ -1571,7 +1572,7 @@ fn row_launch_work(
                     + f64::from(u8::from(is_gated && g_elem < 4.0)) * 2.0
                     + f64::from(u8::from(spec.has_weight && w_elem < 4.0));
                 let (reduce_smem, shuffles, whole_reductions) = if wpr_fast || wpr_multi {
-                    let cta_flushes = if plan.warps_per_block > 1 && cols <= spec.row_width_hint {
+                    let cta_flushes = if plan.warps_per_block > 1 {
                         programs as f64
                     } else {
                         0.0
