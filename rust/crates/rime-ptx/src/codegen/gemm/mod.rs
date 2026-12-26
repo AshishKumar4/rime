@@ -12479,6 +12479,40 @@ mod tests {
             Err(GemmPlanError::SmemBudgetExceeded),
             "sm_86 cp.async must reject requested_stages=10 (> CP_ASYNC_PENDING + 1 = 8)"
         );
+        // Weight-only `cp.async` GMM (`WeightOnlyMxFp8`, 16x64x64 on sm_86 99 KiB) stays bounded
+        // at <= CP_ASYNC_PENDING + 1 (8) for auto stages and rejects requested_stages = 10.
+        let wo_sm86 = GemmPlanRequest {
+            scale_mode: GemmScaleMode::WeightOnlyMxFp8,
+            requested_tile_m: 16,
+            requested_tile_n: 64,
+            requested_tile_k: 64,
+            ..base_req(GemmKernelKind::GroupedGmm, 128, 64, 64, 2)
+        };
+        let wo_auto = derive_gemm_plan(wo_sm86, sm86).expect("sm_86 weight-only auto plan");
+        assert!(
+            wo_auto.stages <= 8,
+            "sm_86 weight-only cp.async auto stages {} must not exceed CP_ASYNC_PENDING + 1 (8)",
+            wo_auto.stages
+        );
+        emit_grouped_gmm_ptx_with_facts(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm86,
+                req: wo_sm86,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            sm86,
+        )
+        .expect("sm_86 weight-only auto plan must certify cleanly");
+        let wo_over = GemmPlanRequest { requested_stages: 10, ..wo_sm86 };
+        assert_eq!(
+            derive_gemm_plan(wo_over, sm86),
+            Err(GemmPlanError::SmemBudgetExceeded),
+            "sm_86 weight-only cp.async must reject requested_stages=10 (> CP_ASYNC_PENDING + 1 = 8)"
+        );
 
         // 3. Hopper grouped `gmm` vectorized SMEM epilogue: execute real PTX with sentinel scatter
         //    (`-1` and `m_out + 7`) and odd runtime width (`N = 129`), verifying exact scattered output
@@ -12579,7 +12613,7 @@ mod tests {
                 }
                 let g = usize::from(r >= offsets[1] as usize);
                 let src_r = gather[r] as usize;
-                for c in (0..n_dim).step_by(11) {
+                for c in 0..n_dim {
                     let want: f32 = (0..k_dim)
                         .map(|kk| f64::from(a[src_r * k_dim + kk]) * f64::from(w[(g * n_dim + c) * k_dim + kk]))
                         .sum::<f64>() as f32;
@@ -12608,20 +12642,30 @@ mod tests {
         };
         let gmm_2cta_p = derive_gemm_plan(gmm_2cta.req, sm100).unwrap();
         assert!(gmm_2cta_p.uses_cta_group_2 && gmm_2cta_p.cluster_ctas == 2);
-        emit_grouped_gmm_ptx_with_facts(gmm_2cta, sm100).expect("Blackwell GatheredRows 2-CTA");
+        let gmm_2cta_k = emit_grouped_gmm_ptx_with_facts(gmm_2cta, sm100).expect("Blackwell GatheredRows 2-CTA");
+        assert_eq!(gmm_2cta_k.formal_abi.required_cluster[0], 2);
 
+        let step_2cta_auto = GemmPlanRequest {
+            dtype: MmaDType::F8E4M3,
+            scale_mode: GemmScaleMode::StepScales1x128,
+            ..base_req(GemmKernelKind::Dense, 256, 128, 128, 1)
+        };
+        let step_2cta_p = derive_gemm_plan(step_2cta_auto, sm100).unwrap();
+        assert!(step_2cta_p.uses_cta_group_2 && step_2cta_p.tile_m == 256 && step_2cta_p.tile_n == 128);
         let step_2cta = Stage4GemmSpec {
             target_sm: TargetSm::Sm100a,
             req: GemmPlanRequest {
-                dtype: MmaDType::F8E4M3,
-                scale_mode: GemmScaleMode::StepScales1x128,
-                ..base_req(GemmKernelKind::Dense, 256, 128, 128, 1)
+                requested_tile_m: 256,
+                requested_tile_n: 128,
+                ..step_2cta_auto
             },
             ..bw_few
         };
-        let step_2cta_p = derive_gemm_plan(step_2cta.req, sm100).unwrap();
-        assert!(step_2cta_p.uses_cta_group_2 && step_2cta_p.tile_m == 256 && step_2cta_p.tile_n == 128);
-        emit_stage4_gemm_ptx_with_facts(step_2cta, sm100).expect("Blackwell StepScales 2-CTA");
+        let step_2cta_k = emit_stage4_gemm_ptx_with_facts(step_2cta, sm100).expect("Blackwell StepScales 2-CTA");
+        assert_eq!(
+            step_2cta_k.formal_abi.required_cluster[0], 2,
+            "emitted Blackwell StepScales 2-CTA kernel must require cluster_ctas == 2"
+        );
 
         let mut sm100_2cta = sm100;
         sm100_2cta.multiprocessors = 2;

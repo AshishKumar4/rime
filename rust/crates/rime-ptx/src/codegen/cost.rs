@@ -319,16 +319,7 @@ fn gemm_launch_geometry(
         }
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
             let by_tmem = facts.max_tmem_columns.checked_div(plan.tmem_columns).unwrap_or(u32::MAX);
-            // Blackwell tcgen05 holds accumulators in TMEM except StepScales1x128, which keeps an
-            // FP32 promotion bank in registers; leave other shapes unconstrained rather than
-            // assuming a hardcoded per-thread register count.
-            let by_regs = if matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
-                let cta_regs = plan.threads_per_block.saturating_mul(facts.thread_registers);
-                facts.block_registers.checked_div(cta_regs).unwrap_or(u32::MAX)
-            } else {
-                u32::MAX
-            };
-            (by_regs, by_tmem)
+            (u32::MAX, by_tmem)
         }
         _ => (u32::MAX, u32::MAX),
     };
