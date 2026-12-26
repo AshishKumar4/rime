@@ -148,6 +148,9 @@ impl Queues {
 struct Ring {
     closed_by: BTreeSet<usize>,
     stages: usize,
+    /// First two consecutive stage start offsets in shared memory (when `stages >= 2`), used to
+    /// measure the full actually-written footprint of one stage across all writers (TMA + staging + zero-fill).
+    stage_span: Option<(u32, u32)>,
     /// Most stages in use at once.
     live: usize,
     /// By the closing statements a launch ran: per number of batches in a trip, the fewest in flight when one
@@ -279,8 +282,13 @@ impl Pipelines {
                 longest = longest.max(trip.len());
                 note_trip(&mut trips, trip.len(), in_flight(trip, batches));
             }
+            let stage_span = {
+                let mut iter = all.iter().copied();
+                iter.next().and_then(|s0| iter.next().map(|s1| (s0, s1)))
+            };
             self.merge(Ring {
                 stages,
+                stage_span,
                 live: ring.iter().map(live).max().unwrap_or(0),
                 trips: BTreeMap::from([(closed_by.clone(), trips)]),
                 closed_by,
@@ -296,6 +304,9 @@ impl Pipelines {
         for known in same {
             ring.closed_by.extend(known.closed_by);
             ring.stages = ring.stages.max(known.stages);
+            if ring.stage_span.is_none() {
+                ring.stage_span = known.stage_span;
+            }
             ring.live = ring.live.max(known.live);
             for (statements, trips) in known.trips {
                 let same = ring.trips.entry(statements).or_default();
@@ -380,11 +391,21 @@ impl Pipelines {
     /// A buffer the kernel allocates that no launch so far needed.
     fn idle_buffer(&self) -> Option<String> {
         let (at, bytes) = self.idle_span();
-        if self.stage_bytes > 0 && bytes >= self.stage_bytes as usize {
+        let mut stage_bytes = self.stage_bytes as usize;
+        for ring in &self.rings {
+            if let Some((s0, s1)) = ring.stage_span {
+                let lo = (s0 as usize) / 4;
+                let hi = ((s1 as usize) / 4).min(self.used_words.len());
+                if lo < hi {
+                    let used = 4 * self.used_words[lo..hi].iter().filter(|&&u| u).count();
+                    stage_bytes = stage_bytes.max(used);
+                }
+            }
+        }
+        if stage_bytes > 0 && bytes >= stage_bytes {
             return Some(format!(
-                "shared bytes {at}..{} are allocated and never used: room for another stage of {} bytes",
+                "shared bytes {at}..{} are allocated and never used: room for another stage of {stage_bytes} bytes",
                 at + bytes,
-                self.stage_bytes
             ));
         }
         let (allocated, live) = self.tmem;
@@ -823,7 +844,7 @@ mod tests {
                     seen.note_break(OverlapRule::NeededWaits, 50 - cluster, 40);
                     seen.note_break(OverlapRule::NeededWaits, 60, 40);
                     let closed_by = BTreeSet::from([[20, 30, 10][cluster]]);
-                    seen.merge(Ring { closed_by, stages: 2, live: 1, trips: BTreeMap::new() });
+                    seen.merge(Ring { closed_by, stages: 2, live: 1, trips: BTreeMap::new(), stage_span: None });
                 }
                 all.add(seen);
             }
