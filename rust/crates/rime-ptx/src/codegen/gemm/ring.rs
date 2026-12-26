@@ -51,8 +51,8 @@ use crate::codegen::gemm::staging::{
 use crate::codegen::ir::{
     KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType, SwizzleMode,
     core_matrix_lbo_sbo, emit_tcgen05_local_row_map, encode_tcgen05_idesc, encode_tcgen05_idesc_major,
-    encode_tcgen05_idesc_scaled, encode_tcgen05_smem_desc, swizzle_lbo_sbo,
-    swizzle_mn_major_lbo_sbo,
+    encode_tcgen05_idesc_scaled, encode_tcgen05_idesc_scaled_k96, encode_tcgen05_smem_desc,
+    encode_tcgen05_smem_desc_abs, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::NvidiaIsaFamily;
 use crate::codegen::sync_check::{
@@ -1562,28 +1562,204 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
 
 /// Waits for the current stage's `full_bars` (and peer CTA `pfull_bars` in 2-CTA mode), bridging
 /// generic `cp.async` writes into the async proxy when `aux_uses_cp` is true.
-fn emit_mma_wait_full_stage(body: &mut Vec<String>, cta_group: u32, aux_uses_cp: bool) {
+fn emit_mma_wait_full_stage_tagged(
+    body: &mut Vec<String>,
+    cta_group: u32,
+    aux_uses_cp: bool,
+    tag: &str,
+) {
     body.push("shl.b32 %r_boff, %r_stage, 3;".into());
     body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
-    body.push("L_MMA_SPIN_F:".into());
+    body.push(format!("L_MMA_SPIN_F{tag}:"));
     body.push(
         "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar], %r_par;".into(),
     );
-    body.push("@!%p_wait bra L_MMA_SPIN_F;".into());
+    body.push(format!("@!%p_wait bra L_MMA_SPIN_F{tag};"));
     if cta_group == 2 {
         body.push("add.u32 %r_bar, %r_pfull_bars, %r_boff;".into());
-        body.push("L_MMA_SPIN_PF:".into());
+        body.push(format!("L_MMA_SPIN_PF{tag}:"));
         body.push(
             "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 %p_wait, [%r_bar], %r_par;"
                 .into(),
         );
-        body.push("@!%p_wait bra L_MMA_SPIN_PF;".into());
+        body.push(format!("@!%p_wait bra L_MMA_SPIN_PF{tag};"));
     }
     if aux_uses_cp {
         // `cp.async.mbarrier.arrive.noinc` completes generic-proxy writes asynchronously; bridge
         // generic -> async proxy on the consumer before issuing `tcgen05.mma`.
         body.push("fence.proxy.async.shared::cta;".into());
     }
+}
+
+fn emit_mma_wait_full_stage(body: &mut Vec<String>, cta_group: u32, aux_uses_cp: bool) {
+    emit_mma_wait_full_stage_tagged(body, cta_group, aux_uses_cp, "");
+}
+
+/// Emits the Blackwell Ultra (`sm_103a`) K=96 NVFP4 triple-stage MMA loop (`L_MMA_K96`):
+/// consumes 3 standard 128 B SW128 TMA stages (`X, Y, Z` = `768` FP4 elements) as 8 K=96
+/// `tcgen05.mma.*.kind::mxf4nvf4.block_scale.block16` instructions in absolute LBO mode (`bit 52 = 1`),
+/// releasing `X` before waiting on `Z` (peak 2 live stages, zero extra SMEM/TMEM or TMA changes).
+/// Any leftover 1–2 stages (`K % 768 ∈ {256, 512}`) fall directly through to `L_MMA_K` (K=64).
+#[allow(clippy::too_many_arguments)]
+fn emit_sm103_k96_triple_loop(
+    body: &mut Vec<String>,
+    cta_group: u32,
+    cta_mod: &str,
+    tile_m: u32,
+    tile_n: u32,
+    stages: u32,
+    stage_stride: u32,
+    a_bytes: u32,
+    b_bytes: u32,
+    sf_tmem_off: u32,
+    sfb_chunks: u32,
+    sbo_tma: u32,
+    desc_sf_template: u64,
+) {
+    let desc_abs_template = encode_tcgen05_smem_desc_abs(0, 0, sbo_tma, SwizzleMode::B128);
+    let panels_per_slot = 1 + sfb_chunks;
+    let sfb_tmem_off = sf_tmem_off + 12;
+    let sfb_q_stride = 4 * sfb_chunks;
+
+    let emit_advance = |body: &mut Vec<String>| {
+        body.push("add.u32 %r_stage, %r_stage, 1;".into());
+        body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"));
+        body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
+        body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
+    };
+    let emit_commit = |body: &mut Vec<String>, bar_base: &str, boff: &str| {
+        body.push(format!("add.u32 %r_bar, {bar_base}, {boff};"));
+        if cta_group == 2 {
+            body.push("mov.u32 %r_mask, 3;".into());
+            body.push("shl.b32 %r_mask, %r_mask, %r_lrank;".into());
+            body.push("cvt.u16.u32 %rh0, %r_mask;".into());
+            body.push(
+                "tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r_bar], %rh0;"
+                    .into(),
+            );
+        } else {
+            body.push(
+                "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r_bar];"
+                    .into(),
+            );
+        }
+    };
+    let emit_cp_panel = |body: &mut Vec<String>, stage_reg: &str, smem_off: u32, tmem_col: u32| {
+        body.push(format!("add.u32 %r_sf_base, {stage_reg}, {smem_off};"));
+        body.push(format!("add.u32 %r_tcol, %r_tmem_base, {tmem_col};"));
+        body.push("shr.u32 %r_da, %r_sf_base, 4;".into());
+        body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
+        body.push("cvt.u64.u32 %rd_da, %r_da;".into());
+        body.push(format!("or.b64 %rd_da, %rd_da, {desc_sf_template};"));
+        body.push(format!("tcgen05.cp.{cta_mod}.32x128b.warpx4 [%r_tcol], %rd_da;"));
+    };
+    let emit_load_quartets = |body: &mut Vec<String>, sources: [(&str, u32); 3]| {
+        for (q, (sreg, slot)) in sources.into_iter().enumerate() {
+            let q = q as u32;
+            let a_off = a_bytes + b_bytes + slot * panels_per_slot * 512;
+            emit_cp_panel(body, sreg, a_off, sf_tmem_off + q * 4);
+            for ch in 0..sfb_chunks {
+                let b_off = a_bytes + b_bytes + (slot * panels_per_slot + 1 + ch) * 512;
+                emit_cp_panel(body, sreg, b_off, sfb_tmem_off + q * sfb_q_stride + ch * 4);
+            }
+        }
+    };
+    let emit_abs_desc = |body: &mut Vec<String>,
+                         dst64: &str,
+                         tmp32: &str,
+                         start_reg: &str,
+                         start_off: u32,
+                         lbo_reg: &str,
+                         lbo_off: u32| {
+        if start_off == 0 {
+            body.push(format!("shr.u32 {tmp32}, {start_reg}, 4;"));
+        } else {
+            body.push(format!("add.u32 {tmp32}, {start_reg}, {start_off};"));
+            body.push(format!("shr.u32 {tmp32}, {tmp32}, 4;"));
+        }
+        body.push(format!("and.b32 {tmp32}, {tmp32}, 0x3FFF;"));
+        if lbo_off == 0 {
+            body.push(format!("shr.u32 %r_tmp, {lbo_reg}, 4;"));
+        } else {
+            body.push(format!("add.u32 %r_tmp, {lbo_reg}, {lbo_off};"));
+            body.push("shr.u32 %r_tmp, %r_tmp, 4;".into());
+        }
+        body.push("and.b32 %r_tmp, %r_tmp, 0x3FFF;".into());
+        body.push("shl.b32 %r_tmp, %r_tmp, 16;".into());
+        body.push(format!("or.b32 {tmp32}, {tmp32}, %r_tmp;"));
+        body.push(format!("cvt.u64.u32 {dst64}, {tmp32};"));
+        body.push(format!("or.b64 {dst64}, {dst64}, {desc_abs_template};"));
+    };
+    let emit_mma_k96 = |body: &mut Vec<String>,
+                        start_reg: &str,
+                        start_off: u32,
+                        lbo_reg: &str,
+                        sf_q: u32,
+                        sf_id: u32,
+                        first_of_triple: bool| {
+        emit_abs_desc(body, "%rd_da", "%r_da", start_reg, start_off, lbo_reg, 0);
+        emit_abs_desc(body, "%rd_db", "%r_db", start_reg, a_bytes + start_off, lbo_reg, a_bytes);
+        let idesc_val = encode_tcgen05_idesc_scaled_k96(tile_m, tile_n, sf_id, sf_id);
+        body.push(format!("mov.u32 %r_idesc, {idesc_val};"));
+        if first_of_triple {
+            body.push("setp.ne.u32 %p_acc, %r_kidx, %r_kstart;".into());
+        } else {
+            body.push("setp.eq.u32 %p_acc, %r_tid, %r_tid;".into());
+        }
+        body.push(format!("add.u32 %r_tmem_sfa, %r_tmem_base, {};", sf_tmem_off + sf_q * 4));
+        body.push(format!(
+            "add.u32 %r_tmem_sfb, %r_tmem_base, {};",
+            sfb_tmem_off + sf_q * sfb_q_stride
+        ));
+        body.push(format!(
+            "tcgen05.mma.{cta_mod}.kind::mxf4nvf4.block_scale.block16 [%r_tmem_cur], %rd_da, %rd_db, %r_idesc, [%r_tmem_sfa], [%r_tmem_sfb], %p_acc;"
+        ));
+    };
+
+    body.push("L_MMA_K96:".into());
+    body.push("add.u32 %r_tmp, %r_kidx, 3;".into());
+    body.push("setp.gt.u32 %p_kdone, %r_tmp, %r_kend;".into());
+    body.push("@%p_kdone bra L_MMA_K;".into());
+
+    // Stage X (`%r_sbase`, barrier offset `%r_st0`): Pair 0 (`X+0`, `X+48`).
+    emit_mma_wait_full_stage_tagged(body, cta_group, false, "_K96X");
+    body.push("mov.u32 %r_st0, %r_boff;".into());
+    body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
+    emit_advance(body);
+    emit_load_quartets(body, [("%r_sbase", 0), ("%r_sbase", 1), ("%r_sbase", 2)]);
+    emit_mma_k96(body, "%r_sbase", 0, "%r_sbase", 0, 0, true);
+    emit_mma_k96(body, "%r_sbase", 48, "%r_sbase", 1, 2, false);
+
+    // Stage Y (`%r_bbase`, barrier offset `%r_st1`): Pair 1 (`X+96 -> Y`, release X, `Y+16`).
+    emit_mma_wait_full_stage_tagged(body, cta_group, false, "_K96Y");
+    body.push("mov.u32 %r_st1, %r_boff;".into());
+    body.push(format!("mad.lo.u32 %r_bbase, %r_stage, {stage_stride}, %r_smem;"));
+    emit_advance(body);
+    emit_load_quartets(body, [("%r_sbase", 3), ("%r_bbase", 0), ("%r_bbase", 1)]);
+    emit_mma_k96(body, "%r_sbase", 96, "%r_bbase", 0, 0, false);
+    emit_commit(body, "%r_empty_bars", "%r_st0");
+    emit_mma_k96(body, "%r_bbase", 16, "%r_bbase", 1, 2, false);
+
+    // Stage Z (reuses `%r_sbase`, `%r_st0`): Pair 2 (`Y+64`, `Y+112 -> Z`, release Y) + Pair 3 (`Z+32`, `Z+80`, release Z).
+    emit_mma_wait_full_stage_tagged(body, cta_group, false, "_K96Z");
+    body.push("mov.u32 %r_st0, %r_boff;".into());
+    body.push(format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, %r_smem;"));
+    emit_advance(body);
+    emit_load_quartets(body, [("%r_bbase", 2), ("%r_bbase", 3), ("%r_sbase", 0)]);
+    emit_mma_k96(body, "%r_bbase", 64, "%r_bbase", 0, 0, false);
+    emit_mma_k96(body, "%r_bbase", 112, "%r_sbase", 1, 2, false);
+    emit_commit(body, "%r_empty_bars", "%r_st1");
+    emit_load_quartets(body, [("%r_sbase", 1), ("%r_sbase", 2), ("%r_sbase", 3)]);
+    emit_mma_k96(body, "%r_sbase", 32, "%r_sbase", 0, 0, false);
+    emit_mma_k96(body, "%r_sbase", 80, "%r_sbase", 1, 2, false);
+    emit_commit(body, "%r_empty_bars", "%r_st0");
+
+    body.push("add.u32 %r_kidx, %r_kidx, 3;".into());
+    body.push("setp.eq.u32 %p_last_k, %r_kidx, %r_kend;".into());
+    body.push("@!%p_last_k bra L_MMA_K96;".into());
+    body.push("shl.b32 %r_tmp, %r_turn, 3;".into());
+    emit_commit(body, "%r_tfull_bars", "%r_tmp");
+    body.push("bra L_MMA_TILE_END;".into());
 }
 
 /// Issues pipelined `tcgen05.cp` for every 512 B block-scale panel staged in SMEM at `a_plus_b_bytes`
@@ -2803,6 +2979,33 @@ fn build_ws_tcgen05_kernel(
         }
     }
     body.push("mov.u32 %r_kidx, %r_kstart;".into());
+    let uses_sm103_k96 = matches!(cfg.target_sm, TargetSm::Sm103a)
+        && matches!(req.dtype, MmaDType::NvFp4)
+        && matches!(req.scale_mode, GemmScaleMode::BlockScaledNvFp4)
+        && !is_const_fp4
+        && !a_copied
+        && b_kn_atom_bytes.is_none()
+        && plan.swizzle == SwizzleMode::B128
+        && plan.tile_k == 256
+        && stages >= 2
+        && !has_step_scales;
+    if uses_sm103_k96 {
+        emit_sm103_k96_triple_loop(
+            &mut body,
+            cta_group,
+            cta_mod,
+            plan.tile_m,
+            plan.tile_n,
+            stages,
+            stage_stride,
+            a_bytes,
+            b_bytes,
+            sf_tmem_off,
+            sfb_chunks,
+            swizzle_lbo_sbo(SwizzleMode::B128).1,
+            desc_sf_template,
+        );
+    }
     body.push("L_MMA_K:".into());
     body.push("setp.ge.u32 %p_kdone, %r_kidx, %r_kend;".into());
     body.push("@%p_kdone bra L_MMA_TILE_END;".into());

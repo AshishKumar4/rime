@@ -228,9 +228,10 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
 fn gemm_work(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
-    family: NvidiaIsaFamily,
+    facts: &NvidiaTargetFacts,
     reads: GemmReads,
 ) -> Option<Work> {
+    let family = facts.family;
     let tiles = |extent: u32, tile: u32| i64::from(extent.div_ceil(tile));
     let element = f64::from(req.dtype.element_bits()) / 8.0;
     let (tiles_m, tiles_n, depth, operands, result) = match req.kind {
@@ -274,8 +275,17 @@ fn gemm_work(
     let (rows, columns) =
         (tiles_m.checked_mul(i64::from(plan.tile_m))?, tiles_n.checked_mul(i64::from(plan.tile_n))?);
     let area = rows.checked_mul(columns)?;
+    let wide_nvfp4_k96 = matches!(facts.target_sm, rime_facts::TargetSm::Sm103a)
+        && matches!(req.dtype, MmaDType::NvFp4)
+        && matches!(req.scale_mode, GemmScaleMode::BlockScaledNvFp4)
+        && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
+        && plan.tile_k == 256
+        && plan.swizzle == SwizzleMode::B128
+        && plan.stages >= 2
+        && plan.uses_tma
+        && plan.b_uses_tma;
     let tensor = match req.dtype {
-        MmaDType::NvFp4 | MmaDType::MxFp4 => nvfp4_product(area, depth, false),
+        MmaDType::NvFp4 | MmaDType::MxFp4 => nvfp4_product(area, depth, wide_nvfp4_k96),
         dtype => products_of(dtype, 2.0 * area as f64 * depth as f64)?,
     };
     let steps = tiles_m as f64 * tiles_n as f64 * (depth / i64::from(plan.tile_k)) as f64;
@@ -335,7 +345,7 @@ fn gemm_launch_geometry(
         }
         _ => return None,
     };
-    let work = gemm_work(req, plan, facts.family, reads)?;
+    let work = gemm_work(req, plan, facts, reads)?;
     let by_threads = facts.resident_threads / plan.threads_per_block.max(1);
     let by_memory = facts.max_smem_bytes / plan.smem_bytes.max(1);
     let (by_regs, by_tmem) = match facts.family {
@@ -2514,7 +2524,7 @@ mod tests {
         let stored = GemmReads { a: None, b: Some(RawOperand::Elements(MmaDType::Bf16)) };
         let (plan, _) = derive_gemm_plan_for_layout(req, b200, (false, 1), packed).unwrap();
         assert!(plan.uses_tma && !plan.b_uses_tma, "{plan:?}");
-        let work = |reads| gemm_work(&req, &plan, b200.family, reads).unwrap();
+        let work = |reads| gemm_work(&req, &plan, &b200, reads).unwrap();
         let (codes, values) = (work(packed), work(stored));
         let steps = f64::from(req.m.div_ceil(plan.tile_m) * req.n.div_ceil(plan.tile_n) * req.k.div_ceil(plan.tile_k));
         let rows = steps * f64::from(plan.tile_n * plan.tile_k);
@@ -2629,8 +2639,8 @@ mod tests {
         let gated_req = GemmPlanRequest { epilogue: GemmEpilogue::SwigluPacked, ..plain_req };
         let plain_plan = derive_gemm_plan(plain_req, b200).unwrap();
         let gated_plan = derive_gemm_plan(gated_req, b200).unwrap();
-        let plain_work = gemm_work(&plain_req, &plain_plan, b200.family, GemmReads::NONE).unwrap();
-        let gated_work = gemm_work(&gated_req, &gated_plan, b200.family, GemmReads::NONE).unwrap();
+        let plain_work = gemm_work(&plain_req, &plain_plan, &b200, GemmReads::NONE).unwrap();
+        let gated_work = gemm_work(&gated_req, &gated_plan, &b200, GemmReads::NONE).unwrap();
         let half_out_bytes = 256.0 * 256.0 * 2.0;
         assert!(
             ((plain_work.device_bytes - gated_work.device_bytes) - half_out_bytes).abs() < 1e-6,
@@ -2943,9 +2953,9 @@ mod tests {
         let padded_n = GemmLaunchPlan { tile_n: 2 * plan.tile_n, ..plan };
         let padded_m = GemmLaunchPlan { tile_m: 2 * plan.tile_m, ..plan };
         let (exact, wide_n, wide_m) = (
-            gemm_work(&req, &plan, facts.family, GemmReads::NONE).unwrap(),
-            gemm_work(&req, &padded_n, facts.family, GemmReads::NONE).unwrap(),
-            gemm_work(&req, &padded_m, facts.family, GemmReads::NONE).unwrap(),
+            gemm_work(&req, &plan, &facts, GemmReads::NONE).unwrap(),
+            gemm_work(&req, &padded_n, &facts, GemmReads::NONE).unwrap(),
+            gemm_work(&req, &padded_m, &facts, GemmReads::NONE).unwrap(),
         );
         assert!(wide_n.flops > exact.flops);
         assert!(wide_n.shared_bytes > exact.shared_bytes);
@@ -3820,7 +3830,7 @@ mod tests {
             plan.tile_m,
             "non-TMA plan must preserve physical A tile_m rows"
         );
-        let work = gemm_work(&req, &plan, sm86.family, GemmReads::NONE).unwrap();
+        let work = gemm_work(&req, &plan, &sm86, GemmReads::NONE).unwrap();
         let chain = gemm_chain(&req, &plan, sm86.family);
         let tiles_m = f64::from(req.m.div_ceil(plan.tile_m));
         let tiles_n = f64::from(req.n.div_ceil(plan.tile_n));
@@ -3866,7 +3876,7 @@ mod tests {
         assert_eq!(split_chain.products, 1.0);
         assert_eq!(split_chain.copies, 0.0);
         assert_eq!(split_chain.whole_copies, 1.0);
-        let split_work = gemm_work(&split_req, &split_plan, b200.family, GemmReads::NONE).unwrap();
+        let split_work = gemm_work(&split_req, &split_plan, &b200, GemmReads::NONE).unwrap();
         assert_eq!(split_work.flops, 2.0 * 128.0 * 128.0 * 256.0);
     }
 }

@@ -574,6 +574,19 @@ pub const fn encode_tcgen05_smem_desc(
     ) | (1u64 << 46)
 }
 
+/// Encodes a 64-bit Blackwell `tcgen05` shared-memory matrix descriptor in absolute LBO mode
+/// (`bit 46 = 1`, `bit 52 = 1`, PTX 8.8+ / SM103a K=96): `[13:0]` = start address >> 4,
+/// `[29:16]` = absolute second-buffer base address >> 4, `[45:32]` = SBO >> 4.
+pub const fn encode_tcgen05_smem_desc_abs(
+    start_addr_bytes: u32,
+    second_buf_bytes: u32,
+    stride_dim_bytes: u32,
+    swizzle: SwizzleMode,
+) -> u64 {
+    encode_tcgen05_smem_desc(start_addr_bytes, second_buf_bytes, stride_dim_bytes, 0, swizzle)
+        | (1u64 << 52)
+}
+
 /// Emits a 14-bit masked SMEM matrix descriptor (`((addr >> 4) & 0x3FFF) | desc_base`) per PTX ISA
 /// §9.7.14.5.11 so high generic/shared address bits never bleed into LBO bits `[29:16]`.
 pub(crate) fn emit_smem_desc_addr(
@@ -662,6 +675,23 @@ pub const fn encode_tcgen05_idesc_scaled(
     };
     let m_bits: u32 = ((tile_m >> 7) & 0x3) << 27;
     ab_bits | a_maj | b_maj | n_bits | scale_fmt | m_bits
+}
+
+/// Encodes the 32-bit Blackwell Ultra (`sm_103a`) K=96 NVFP4 block-scaled instruction descriptor
+/// (`kind::mxf4nvf4.block_scale.block16`, PTX 8.8/9.5 + CUTLASS `sm103_blockscaled_mma_warpspecialized`):
+/// K-major E2M1 A & B (`0x480`), UE4M3 scales (`bit 23 = 0`), K=96 depth bit (`bit 31 = 1`),
+/// `M/128` at `[28:27]`, `N/8` at `[22:17]`, `idA` at `[30:29]`, `idB` at `[5:4]`.
+pub const fn encode_tcgen05_idesc_scaled_k96(
+    tile_m: u32,
+    tile_n: u32,
+    id_a: u32,
+    id_b: u32,
+) -> u32 {
+    0x8000_0480u32
+        | (((tile_m >> 7) & 0x3) << 27)
+        | (((tile_n >> 3) & 0x3F) << 17)
+        | ((id_a & 0x3) << 29)
+        | ((id_b & 0x3) << 4)
 }
 
 /// Encodes the 32-bit Blackwell `tcgen05.mma` instruction descriptor (`idesc`) for K-major A & B.

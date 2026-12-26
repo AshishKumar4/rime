@@ -12594,6 +12594,231 @@ mod tests {
             assert_eq!(g_out[61 * 64 + c], 32.0, "scattered row 2 -> 61 col {c}");
         }
     }
+
+    #[test]
+    fn sm103a_nvfp4_k96_triple_stage_and_tail_match_f64_across_1cta_and_2cta_behavioral_ptx_eval() {
+        use crate::codegen::cost::gemm_plan_seconds;
+        use crate::codegen::gemm::GemmEpilogueScales;
+        use crate::codegen::gemm::persistent::{Stage4GemmSpec, emit_stage4_gemm_ptx_with_facts};
+        use crate::codegen::inst::{PtxInst, PtxStmt, Tcgen05Kind, parse_ptx_body};
+        use crate::codegen::machine::launch::{ParamVal, read_f32s, run_ptx_grid};
+
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let decode_e2m1 = |nib: u8| -> f64 {
+            const MAG: [f64; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+            let v = MAG[(nib & 0x7) as usize];
+            if (nib & 0x8) != 0 { -v } else { v }
+        };
+        let decode_ue4m3 = |b: u8| -> f64 {
+            let exp = (b >> 3) & 0xF;
+            let man = b & 0x7;
+            if exp == 0 {
+                (man as f64) * 2.0f64.powi(-9)
+            } else {
+                (1.0 + (man as f64) / 8.0) * 2.0f64.powi((exp as i32) - 7)
+            }
+        };
+        let nibs = [0x1u8, 0x2, 0x3, 0x4, 0x9, 0xA, 0xB, 0xC];
+        let scales = [0x30u8, 0x38, 0x3C, 0x40, 0x34, 0x44]; // 0.5, 1.0, 1.5, 2.0, 0.75, 3.0
+
+        // 1. Verify B300 K=96 NVFP4 pricing reflects the +50% wide K=96 rate vs B200 K=64.
+        let large_req = GemmPlanRequest {
+            kind: GemmKernelKind::Dense,
+            dtype: MmaDType::NvFp4,
+            output_dtype: GemmOutputDType::Bf16,
+            epilogue: GemmEpilogue::Plain,
+            scale_mode: GemmScaleMode::BlockScaledNvFp4,
+            gather_mode: GemmGatherMode::None,
+            m: 4096,
+            n: 4096,
+            k: 4096,
+            groups: 1,
+            persistent: true,
+            uses_clc: false,
+            uses_pdl: false,
+            accumulate: false,
+            tiled_scales: false,
+            accurate: false,
+            requested_tile_m: 256,
+            requested_tile_n: 256,
+            requested_tile_k: 256,
+            requested_stages: 0,
+            requested_splits: 1,
+        };
+        let p_b300 = derive_gemm_plan(large_req, b300).unwrap();
+        let p_b200 = derive_gemm_plan(large_req, b200).unwrap();
+        let t_b300 = gemm_plan_seconds(&large_req, &p_b300, &b300, GemmReads::NONE).unwrap().unwrap();
+        let t_b200 = gemm_plan_seconds(&large_req, &p_b200, &b200, GemmReads::NONE).unwrap().unwrap();
+        assert!(t_b300 < t_b200, "B300 K=96 NVFP4 ({t_b300:.6e}s) must price faster than B200 K=64 ({t_b200:.6e}s)");
+
+        // 2. Behavioral PTX execution + ptxas 13.4 certification across:
+        //    - cta_group::1 M=128 N=128 K=768 (pure K=96 3-stage triple crossing X->Y and Y->Z)
+        //    - cta_group::1 M=128 N=128 K=1024 (K=96 triple + K=64 1-stage tail)
+        //    - cta_group::2 M=256 N=256 K=768 (2-CTA cluster multicast + 2 SFB chunks)
+        for (m, n, k, tm, tn) in [
+            (128usize, 128usize, 768usize, 128u32, 128u32),
+            (128, 128, 1024, 128, 128),
+            (256, 256, 768, 256, 256),
+        ] {
+            let k_bytes = k / 2;
+            let kblks = k / 16;
+            let mut a = vec![0u8; m * k_bytes];
+            let mut b = vec![0u8; n * k_bytes];
+            let mut sfa = vec![0u8; m * kblks];
+            let mut sfb = vec![0u8; n * kblks];
+            for r in 0..m {
+                for byte in 0..k_bytes {
+                    let lo = nibs[(r * 3 + byte * 5 + 1) % nibs.len()];
+                    let hi = nibs[(r * 5 + byte * 7 + 2) % nibs.len()];
+                    a[r * k_bytes + byte] = (lo & 0xF) | ((hi & 0xF) << 4);
+                }
+                for kb in 0..kblks {
+                    sfa[r * kblks + kb] = scales[(r * 3 + kb * 7) % scales.len()];
+                }
+            }
+            for c in 0..n {
+                for byte in 0..k_bytes {
+                    let lo = nibs[(c * 7 + byte * 3 + 2) % nibs.len()];
+                    let hi = nibs[(c * 11 + byte * 5 + 3) % nibs.len()];
+                    b[c * k_bytes + byte] = (lo & 0xF) | ((hi & 0xF) << 4);
+                }
+                for kb in 0..kblks {
+                    sfb[c * kblks + kb] = scales[(c * 5 + kb * 11 + 1) % scales.len()];
+                }
+            }
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::Dense,
+                dtype: MmaDType::NvFp4,
+                output_dtype: GemmOutputDType::F32,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::BlockScaledNvFp4,
+                gather_mode: GemmGatherMode::None,
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+                groups: 1,
+                persistent: true,
+                uses_clc: false,
+                uses_pdl: false,
+                accumulate: false,
+                tiled_scales: false,
+                accurate: false,
+                requested_tile_m: tm,
+                requested_tile_n: tn,
+                requested_tile_k: 256,
+                requested_stages: 0,
+                requested_splits: 1,
+            };
+            let lp = derive_gemm_plan(req, b300).unwrap();
+            let kern = emit_stage4_gemm_ptx_with_facts(
+                Stage4GemmSpec {
+                    target_sm: TargetSm::Sm103a,
+                    req,
+                    b_kn: false,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                b300,
+            )
+            .unwrap();
+            let body_lines: Vec<&str> = kern
+                .ptx_text
+                .split_once('{')
+                .unwrap()
+                .1
+                .rsplit_once('}')
+                .unwrap()
+                .0
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with('.'))
+                .collect();
+            let k96_count = parse_ptx_body(&body_lines)
+                .unwrap()
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s,
+                        PtxStmt::Op {
+                            inst: PtxInst::Tcgen05Mma { kind: Tcgen05Kind::Mxf4Nvf4Block16, .. },
+                            ..
+                        }
+                    )
+                })
+                .count();
+            assert_eq!(k96_count, 8, "expected 8 K=96 block16 MMAs per 3-stage triple");
+            let tma_a = kern.formal_abi.tma_expectations[0];
+            let tma_b = kern.formal_abi.tma_expectations[1];
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [lp.active_ctas, 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &[
+                    (
+                        "tmap_a",
+                        ParamVal::Tma2d {
+                            buf: 0,
+                            rows: m as u32,
+                            cols: k_bytes as u32,
+                            box_rows: tma_a.box_dim[1],
+                            box_cols: tma_a.box_dim[0],
+                            elem_bytes: 1,
+                        },
+                    ),
+                    (
+                        "tmap_b",
+                        ParamVal::Tma2d {
+                            buf: 1,
+                            rows: n as u32,
+                            cols: k_bytes as u32,
+                            box_rows: tma_b.box_dim[1],
+                            box_cols: tma_b.box_dim[0],
+                            elem_bytes: 1,
+                        },
+                    ),
+                    ("p_sfa", ParamVal::Buf(2)),
+                    ("p_sfb", ParamVal::Buf(3)),
+                    ("p_out", ParamVal::Buf(4)),
+                    ("p_m", ParamVal::U32(m as u32)),
+                    ("p_n", ParamVal::U32(n as u32)),
+                    ("p_k", ParamVal::U32(k as u32)),
+                ],
+                vec![a.clone(), b.clone(), sfa.clone(), sfb.clone(), vec![0u8; m * n * 4]],
+            );
+            let out = read_f32s(&res.buffers[4]);
+            let probe_rows: &[usize] = if m == 256 {
+                &[0, 31, 32, 127, 128, 159, 255]
+            } else {
+                &[0, 31, 32, 63, 95, 127]
+            };
+            let probe_cols: &[usize] = if n == 256 {
+                &[0, 31, 32, 127, 128, 159, 255]
+            } else {
+                &[0, 31, 32, 63, 95, 127]
+            };
+            for &r in probe_rows {
+                for &c in probe_cols {
+                    let got = out[r * n + c] as f64;
+                    let mut want = 0.0f64;
+                    for kk in 0..k {
+                        let an = (a[r * k_bytes + (kk >> 1)] >> ((kk & 1) * 4)) & 0xF;
+                        let bn = (b[c * k_bytes + (kk >> 1)] >> ((kk & 1) * 4)) & 0xF;
+                        let av = decode_e2m1(an) * decode_ue4m3(sfa[r * kblks + kk / 16]);
+                        let bv = decode_e2m1(bn) * decode_ue4m3(sfb[c * kblks + kk / 16]);
+                        want += av * bv;
+                    }
+                    assert!(
+                        got.is_finite() && (got - want).abs() <= 1e-3 * want.abs().max(1.0),
+                        "sm_103a K=96 ({m}x{n}x{k}) ({r},{c}): got={got} want={want}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(kani)]

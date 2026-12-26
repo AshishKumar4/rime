@@ -857,12 +857,13 @@ spelled! {
         Mxf8f6f4 = "kind::mxf8f6f4.block_scale.scale_vec::1X",
         Mxf4 = "kind::mxf4.block_scale.scale_vec::2X",
         Mxf4Nvf4 = "kind::mxf4nvf4.block_scale.scale_vec::4X",
+        Mxf4Nvf4Block16 = "kind::mxf4nvf4.block_scale.block16",
     }
 }
 
 impl Tcgen05Kind {
     pub const fn is_block_scaled(self) -> bool {
-        matches!(self, Self::Mxf8f6f4 | Self::Mxf4 | Self::Mxf4Nvf4)
+        matches!(self, Self::Mxf8f6f4 | Self::Mxf4 | Self::Mxf4Nvf4 | Self::Mxf4Nvf4Block16)
     }
 }
 
