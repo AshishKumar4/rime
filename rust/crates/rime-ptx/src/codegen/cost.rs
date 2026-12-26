@@ -819,6 +819,7 @@ pub fn prefers_two_pass_backward(
             query_grads: true,
             delta_of_output: false,
             adds_query_grads: false,
+            ordered_band: false,
         },
         ..req
     };

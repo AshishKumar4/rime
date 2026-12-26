@@ -38,7 +38,8 @@ use crate::codegen::prefetch::{
     Copies, Emit, StepRing, Walk, emit_shared_ring, emit_shared_ring_walks, insert_tmem_free, with_ring_registers,
 };
 use crate::codegen::tma::{
-    emit_elected_tma_issue, emit_smem_ld_addr, emit_tma_tile_atoms, target_reduces_vectors, tma_atom_bytes,
+    TmaCopy, emit_elected_tma_issue, emit_smem_ld_addr, emit_tma_tile_atoms, emit_tma_tile_atoms_offset,
+    target_reduces_vectors, tma_atom_bytes,
     tma_atom_subtile_offset,
 };
 
@@ -110,10 +111,30 @@ pub(super) fn emit_ticket(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s
 }
 
 /// Emits `%rd_dq_base` (`ptr_dq`), where the backward writes it (`writes_dq`): `dQ`, or a delta call's `D`.
+/// When TMA reduces `dQ` (`reduces_dq`), the elected lane materializes `%rd_tmap_dq` inside the reduce block so
+/// the 64-bit descriptor pointer is not held live across the main loop.
 fn emit_dq_base(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
-    if writes_dq(spec) {
+    if !reduces_dq(spec) && writes_dq(spec) {
         body.extend(["ld.param.u64 %rd_dq_base, [ptr_dq];".into(), "cvta.to.global.u64 %rd_dq_base, %rd_dq_base;".into()]);
     }
+}
+
+/// Whether the walk of the queries adds each tile's part of `dQ` through a tile of fp32 words in shared memory that TMA
+/// adds into `dQ` (`tmap_dq`, `cp.reduce.async.bulk.tensor`), as FlashAttention-3 does: Hopper's, wherever a walk adds
+/// `dQ` (`walk_adds_dq`) and the tile fits the stage of queries and their gradient the step has done with (`dq_tile`),
+/// which it takes. Its rows past the queries and columns past the head lie outside the tensor, which takes none of them.
+pub(super) fn reduces_dq(spec: &AttentionCodegenSpec) -> bool {
+    let (q_slot, do_slot) = query_slots(spec);
+    walk_adds_dq(spec)
+        && matches!(spec.tile_family(), Ok((NvidiaIsaFamily::HopperWgmmaTma, _)))
+        && dq_tile(spec).1 <= q_slot + do_slot
+}
+
+/// `reduces_dq`'s tile of fp32 `dQ`: the widest swizzle whose lines its rows fill, its boxes a line wide, and its bytes,
+/// which a stage of 16-bit queries and their gradient as wide holds exactly.
+pub(super) fn dq_tile(spec: &AttentionCodegenSpec) -> (SwizzleMode, u32) {
+    let swizzle = effective_local_swizzle(MmaDType::Tf32, spec.head_cols(), SwizzleMode::B128);
+    (swizzle, 4 * spec.block_q * spec.head_cols())
 }
 
 /// Emits `%rd_drow_base`, the rows of `D` the backward reads (`ptr_d_row`); a delta over the walk reads none.
@@ -4060,6 +4081,11 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
     let band_off = halves_off + if split { 2 * half_tile } else { 0 };
     let band_orig_off = band_off + 4 * spec.block_q * spec.block_kv;
     let grad_addr = if split { "%r_dhi_addr" } else { "%r_do_addr" };
+    // `dQ`'s tile of fp32 words, where the walk adds each tile's part by TMA (`reduces_dq`), in the stage the step has done
+    // with: boxes of a swizzled line each (`span` bytes) of the tile's rows; a thread's rows' lines take the same swizzle.
+    let reduces = reduces_dq(spec);
+    let (dq_swizzle, _) = dq_tile(spec);
+    let span = tma_atom_bytes(MmaDType::Tf32, dq_swizzle, head_cols);
 
     let kv_tx_bytes = raw_k_tile + raw_v_tile;
     let ord_grid = WarpGrid::of(spec.block_q, consumer_threads);
@@ -4698,11 +4724,121 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
             ]);
         }
     };
+    let emit_stage_dq_slice = |body: &mut Vec<String>, col0: u32, len: u32, accumulate: bool| {
+        body.extend([
+            format!("mul.lo.u32 %r_dq_line0, %r_local_q, {span};"),
+            format!("add.u32 %r_dq_line1, %r_dq_line0, {};", 8 * span),
+            "shr.u32 %r_dq_y, %r_dq_line0, 3;".into(),
+            format!("and.b32 %r_dq_y, %r_dq_y, {};", dq_swizzle.tma_xor_mask()),
+            "shl.b32 %r_dq_at, %r_col_lane, 3;".into(),
+            "xor.b32 %r_dq_y, %r_dq_y, %r_dq_at;".into(),
+            "add.u32 %r_dq_l0, %r_dq_line0, %r_q_addr;".into(),
+            "add.u32 %r_dq_l1, %r_dq_line1, %r_q_addr;".into(),
+        ]);
+        for g in 0..len / 8 {
+            let at = 4 * (col0 + 8 * g);
+            let (boxed, in_line) = (at / span * spec.block_q * span, at % span);
+            for (line, row) in [("%r_dq_l0", 0u32), ("%r_dq_l1", 2u32)] {
+                if in_line == 0 {
+                    body.push(format!("add.u32 %r_dq_at, %r_dq_y, {line};"));
+                } else {
+                    body.extend([
+                        format!("xor.b32 %r_dq_at, %r_dq_y, {in_line};"),
+                        format!("add.u32 %r_dq_at, %r_dq_at, {line};"),
+                    ]);
+                }
+                let (even, odd) = (dq_reg_at(4 * g + row), dq_reg_at(4 * g + row + 1));
+                if accumulate {
+                    body.extend([
+                        format!("ld.shared.v2.f32 {{%f_dq_add0, %f_dq_add1}}, [%r_dq_at + {boxed}];"),
+                        format!("add.f32 {even}, {even}, %f_dq_add0;"),
+                        format!("add.f32 {odd}, {odd}, %f_dq_add1;"),
+                    ]);
+                }
+                body.push(format!("st.shared.v2.f32 [%r_dq_at + {boxed}], {{{even}, {odd}}};"));
+            }
+        }
+    };
+    let emit_tma_dq_commit = |body: &mut Vec<String>, tag: &str, wait_now: bool| {
+        body.extend(["fence.proxy.async.shared::cta;".into(), consumer_bar.clone()]);
+        emit_elected_tma_issue(body, "%p_done", &format!("L_DQ_REDUCE_{tag}"), false, |body| {
+            body.extend(["mov.u64 %rd_tmap_dq, tmap_dq;".into(), "cvta.param.u64 %rd_tmap_dq, %rd_tmap_dq;".into()]);
+            emit_tma_tile_atoms_offset(
+                body,
+                MmaDType::Tf32,
+                dq_swizzle,
+                head_cols,
+                (spec.block_q, spec.block_q, spec.block_q),
+                "%r_q_addr",
+                "%rd_tmap_dq",
+                None,
+                "",
+                surface::tile_rows(spec, "%r_q", "%r_bid_bh", "%r_q_head"),
+                TmaCopy::ReduceAdd,
+            );
+            body.push("cp.async.bulk.commit_group;".into());
+            if wait_now {
+                body.push("cp.async.bulk.wait_group.read 0;".into());
+            }
+        });
+        if wait_now {
+            body.push(consumer_bar.clone());
+        }
+    };
+    let emit_tma_dq_wait = |body: &mut Vec<String>, tag: &str| {
+        emit_elected_tma_issue(body, "%p_done", &format!("L_DQ_WAIT_{tag}"), false, |body| {
+            body.push("cp.async.bulk.wait_group.read 0;".into());
+        });
+        body.push(consumer_bar.clone());
+    };
+    let emit_stage_and_reduce_dq = |body: &mut Vec<String>, tag: &str, wait_now: bool| {
+        body.push(consumer_bar.clone());
+        if col_split {
+            // Stage `t` (`%r_q_addr..`) is free after `dV`+`dK` drained; compute chunked `dQ` reusing `%f_s`+`%f_dp`
+            // (`extra_dq_regs == 0`) directly into its swizzled slice of `%r_q_addr`.
+            wg_grid.emit_parts(body, &d_parts, &format!("HP_DQ_{tag}"), |body, first, len| {
+                let mut off = 0u32;
+                while off < len {
+                    let chunk = dq_cap.min(len - off);
+                    emit_hopper_wgmma_ss(
+                        body,
+                        spec.dtype,
+                        (spec.block_q, (first + off, chunk, head_cols), wg_kv),
+                        (false, true),
+                        (p_swizzle, d_swizzle),
+                        ("%r_ds_addr", "%r_k_addr"),
+                        &dq_list(chunk),
+                        false,
+                    );
+                    body.push("wgmma.wait_group.sync.aligned 0;".into());
+                    emit_stage_dq_slice(body, first + off, chunk, false);
+                    off += chunk;
+                }
+            });
+        } else if kv_split {
+            // WG 1 stores its `dQ_lo` into `%r_q_addr`, WG 2 adds `dQ_hi` in SMEM -> 1 TMA reduce for both WGs (2× less atomic traffic!).
+            body.extend([
+                "setp.eq.u32 %p_done, %r_wcol, 0;".into(),
+                format!("@!%p_done bra L_DQ_WG1_SKIP_{tag};"),
+            ]);
+            emit_stage_dq_slice(body, 0, head_cols, false);
+            body.extend([
+                format!("L_DQ_WG1_SKIP_{tag}:"),
+                consumer_bar.clone(),
+                "setp.ne.u32 %p_done, %r_wcol, 0;".into(),
+                format!("@!%p_done bra L_DQ_WG2_SKIP_{tag};"),
+            ]);
+            emit_stage_dq_slice(body, 0, head_cols, true);
+            body.push(format!("L_DQ_WG2_SKIP_{tag}:"));
+        } else {
+            emit_stage_dq_slice(body, 0, head_cols, false);
+        }
+        emit_tma_dq_commit(body, tag, wait_now);
+    };
     let emit_issue_dq_dv_dk = |body: &mut Vec<String>, tag: &str| {
-        // Issue `dQ` FIRST so `wgmma.wait_group 2` lets `dQ` global adds overlap with `dV` + `dK` in Tensor Cores!
-        // When a column-split part exceeds `dq_cap` (`2 * s_regs` regs = 64 cols), flush leading chunks into `dQ`
-        // reusing `%f_s`+`%f_dp` (`extra_dq_regs == 0`), then overlap the final chunk with `dV` + `dK`.
-        if keys_walk || adds_dq {
+        // When `!reduces`, issue `dQ` FIRST so `wgmma.wait_group 2` lets `dQ` global adds overlap with `dV` + `dK`.
+        // When `col_split && reduces`, defer chunked `dQ` until `dV`+`dK` finish so `%r_q_addr` can stage `dQ` at 0 extra regs.
+        if keys_walk || (adds_dq && !(col_split && reduces)) {
             if use_rs_dq {
                 emit_hopper_wgmma_rs(
                     body,
@@ -4900,32 +5036,55 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         body.push("L_H_OV_STEP:".into());
         emit_softmax_and_sync(&mut body, "OV", Pass::Whole);
         emit_issue_dq_dv_dk(&mut body, "OV");
-        if !col_split {
-            // Wait ONLY for `dQ_t` while `dV_t` and `dK_t` still execute in Tensor Cores!
+        if reduces {
+            // Drain `dQ`/`dV`/`dK`, stage combined `dQ` into stage `t` (`%r_q_addr`), and fire TMA bulk reduce
+            // asynchronously so `S_{t+1}` + `dP_{t+1}` execute while `cp.reduce.async.bulk.tensor.add` flies!
+            body.push("wgmma.wait_group.sync.aligned 0;".into());
+            emit_stage_and_reduce_dq(&mut body, "OV", false);
+            body.push("mov.u32 %r_empty_prev, %r_empty_bar;".into());
+            emit_stage_step(&mut body);
+            body.extend([
+                "setp.ge.u32 %p_kdone, %r_kidx, %r_tiles;".into(),
+                "@%p_kdone bra L_H_OV_LAST;".into(),
+            ]);
+            emit_acquire_stage(&mut body, "NEXT", "L_H_OV_LAST");
+            emit_issue_s_dp(&mut body, "NEXT", true);
+            emit_tma_dq_wait(&mut body, "OV");
+            body.extend([
+                "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_prev];".into(),
+                "bra L_H_OV_STEP;".into(),
+                "L_H_OV_LAST:".into(),
+            ]);
+            emit_tma_dq_wait(&mut body, "LAST");
+            body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_prev];".into());
+        } else {
+            if !col_split {
+                // Wait ONLY for `dQ_t` while `dV_t` and `dK_t` still execute in Tensor Cores!
+                body.push("wgmma.wait_group.sync.aligned 2;".into());
+                emit_dq_adds(&mut body, "OV");
+            }
+            // Now `%f_s` and `%f_dp` are free; advance to `t + 1` and issue `S_{t+1}` + `dP_{t+1}` BEFORE draining `dV_t`+`dK_t`!
+            body.push("mov.u32 %r_empty_prev, %r_empty_bar;".into());
+            emit_stage_step(&mut body);
+            body.extend([
+                "setp.ge.u32 %p_kdone, %r_kidx, %r_tiles;".into(),
+                "@%p_kdone bra L_H_OV_LAST;".into(),
+            ]);
+            emit_acquire_stage(&mut body, "NEXT", "L_H_OV_LAST");
+            emit_issue_s_dp(&mut body, "NEXT", true);
+            // Drain `dV_t` + `dK_t` while `S_{t+1}` + `dP_{t+1}` are ALREADY running!
             body.push("wgmma.wait_group.sync.aligned 2;".into());
-            emit_dq_adds(&mut body, "OV");
+            // Async->Generic proxy fence before the next step's `st.shared` overwrites `P`/`dS`.
+            body.push("fence.proxy.async.shared::cta;".into());
+            emit_wg_bar(&mut body, "OV_REUSE");
+            body.extend([
+                "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_prev];".into(),
+                "bra L_H_OV_STEP;".into(),
+                "L_H_OV_LAST:".into(),
+                "wgmma.wait_group.sync.aligned 0;".into(),
+                "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_prev];".into(),
+            ]);
         }
-        // Now `%f_s` and `%f_dp` are free; advance to `t + 1` and issue `S_{t+1}` + `dP_{t+1}` BEFORE draining `dV_t`+`dK_t`!
-        body.push("mov.u32 %r_empty_prev, %r_empty_bar;".into());
-        emit_stage_step(&mut body);
-        body.extend([
-            "setp.ge.u32 %p_kdone, %r_kidx, %r_tiles;".into(),
-            "@%p_kdone bra L_H_OV_LAST;".into(),
-        ]);
-        emit_acquire_stage(&mut body, "NEXT", "L_H_OV_LAST");
-        emit_issue_s_dp(&mut body, "NEXT", true);
-        // Drain `dV_t` + `dK_t` while `S_{t+1}` + `dP_{t+1}` are ALREADY running!
-        body.push("wgmma.wait_group.sync.aligned 2;".into());
-        // Async->Generic proxy fence before the next step's `st.shared` overwrites `P`/`dS`.
-        body.push("fence.proxy.async.shared::cta;".into());
-        emit_wg_bar(&mut body, "OV_REUSE");
-        body.extend([
-            "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_prev];".into(),
-            "bra L_H_OV_STEP;".into(),
-            "L_H_OV_LAST:".into(),
-            "wgmma.wait_group.sync.aligned 0;".into(),
-            "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_prev];".into(),
-        ]);
     } else {
         if two_walk_wide {
             // Pass 0 (`dV` only, accumulating into `%f_dk` so `%f_dv` is never allocated -> -64 regs).
@@ -4994,7 +5153,10 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         emit_softmax_and_sync(&mut body, "STEP", if two_walk_wide { Pass::Keys } else { Pass::Whole });
         if !spec.surface.delta {
             emit_issue_dq_dv_dk(&mut body, "STEP");
-            if !keys_walk && adds_dq && makes_keys && !col_split {
+            if reduces {
+                body.push("wgmma.wait_group.sync.aligned 0;".into());
+                emit_stage_and_reduce_dq(&mut body, "STEP", true);
+            } else if !keys_walk && adds_dq && makes_keys && !col_split {
                 // Still overlap `dQ` global adds with `dV` + `dK` in Tensor Cores!
                 let pending_kv = if split { 3 } else { 2 };
                 body.push(format!("wgmma.wait_group.sync.aligned {pending_kv};"));
@@ -5174,6 +5336,12 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                         "%r_step_b",
                         "%r_p_off",
                         "%r_swz",
+                        "%r_dq_line0",
+                        "%r_dq_line1",
+                        "%r_dq_l0",
+                        "%r_dq_l1",
+                        "%r_dq_y",
+                        "%r_dq_at",
                     ],
                 ),
                 PtxRegDecl::named(PtxType::B32, &["%r_pack"]),
@@ -5185,6 +5353,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                         "%rd_tmap_k",
                         "%rd_tmap_v",
                         "%rd_tmap_do",
+                        "%rd_tmap_dq",
                         "%rd_lse_base",
                         "%rd_drow_base",
                         "%rd_dq_base",
@@ -5217,6 +5386,8 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                         "%f_dcap",
                         "%f_p_val",
                         "%f_ds_val",
+                        "%f_dq_add0",
+                        "%f_dq_add1",
                     ],
                 ),
             ],
