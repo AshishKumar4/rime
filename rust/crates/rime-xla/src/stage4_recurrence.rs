@@ -29,7 +29,7 @@ use rime_ptx::codegen::recurrence::{
     CHUNK_TABLE_WORDS, ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, PlannedRecurrenceKernel,
     RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStepSpec,
     emit_depthwise_conv1d_bwd_ptx_with_facts, emit_depthwise_conv1d_fwd_ptx_with_facts,
-    emit_recurrence_bwd_ptx_with_facts, emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts,
+    chunk_bwd::emit_scaled_query_adjoint, emit_recurrence_bwd_ptx_with_facts,
     emit_recurrence_chunk_bwd_wy_key_ptx_with_facts, emit_recurrence_step_pool_ptx_with_facts,
     emit_recurrence_step_ptx_with_facts, plan_depthwise_conv1d_bwd_with_facts,
     plan_depthwise_conv1d_fwd_with_facts, plan_recurrence_bwd_with_facts,
@@ -337,6 +337,8 @@ pub struct Stage4RecurrencePlan {
     /// The output launch's weight of each token's own write (`has_own`, its operand after the decays;
     /// `ChunkRecurrenceBwdSpec::own`); false elsewhere.
     pub own: bool,
+    /// Scale the unrounded bf16 query with its per-head gate in the state adjoint.
+    pub query_scale_bits: u32,
     pub max_smem_bytes: u32,
     pub sm_count: u32,
     pub staged: Option<StagedStepExtra>,
@@ -420,6 +422,15 @@ impl Stage4RecurrencePlan {
     }
 
     fn validate_self(&self) -> Result<(), String> {
+        if !f32::from_bits(self.query_scale_bits).is_finite() {
+            return Err("query scale must be finite".into());
+        }
+        if self.query_scale_bits != 1.0f32.to_bits()
+            && (self.kind != Stage4RecurrenceKind::ChunkBwdDqDh
+                || self.io_dtype != ReductionIoDType::Bf16 || self.decay != DecayKind::PerHead)
+        {
+            return Err("only the per-head bf16 state adjoint reads an unscaled query".into());
+        }
         if self.batch == 0 || self.seq_len == 0 || self.value_dim == 0 {
             return Err("batch, seq_len, and value_dim must be positive".into());
         }
@@ -830,7 +841,7 @@ impl Stage4RecurrencePlan {
             }
             Stage4RecurrenceSpec::Backward(s) => emit_recurrence_bwd_ptx_with_facts(s, facts),
             Stage4RecurrenceSpec::ChunkBwdDqDh(s) => {
-                emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(s, facts)
+                emit_scaled_query_adjoint(s, facts, f32::from_bits(self.query_scale_bits))
             }
             Stage4RecurrenceSpec::ChunkBwdWyKey(s) => {
                 emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(s, facts)
@@ -896,6 +907,9 @@ impl Stage4RecurrencePlan {
             out.extend_from_slice(&ranks.to_le_bytes());
             out.push(u8::from(self.wide));
             out.push(u8::from(self.own));
+            if self.query_scale_bits != 1.0f32.to_bits() {
+                out.extend_from_slice(&self.query_scale_bits.to_le_bytes());
+            }
         } else if matches!(self.kind, Stage4RecurrenceKind::RecurrentStepStaged) {
             let st = self.staged.ok_or_else(|| {
                 XlaError::Wire("RecurrentStepStaged missing staged metadata".into())
@@ -1091,6 +1105,15 @@ impl Stage4RecurrencePlan {
         };
         let wide = kind.chunked() && cur.read_u8()? != 0;
         let own = kind.chunked() && cur.read_u8()? != 0;
+        let query_scale_bits = if kind == Stage4RecurrenceKind::ChunkBwdDqDh && cur.remaining() != 0 {
+            let scale = f32::from_bits(cur.read_u32()?);
+            if scale == 1.0 {
+                return Err(XlaError::Wire("non-canonical query scale trailer in ChunkBwdDqDh RXR4 plan".into()));
+            }
+            scale.to_bits()
+        } else {
+            1.0f32.to_bits()
+        };
         let conv = if matches!(kind, Stage4RecurrenceKind::DepthwiseConv1dFwd | Stage4RecurrenceKind::DepthwiseConv1dBwd)
             && cur.remaining() > 0
         {
@@ -1161,6 +1184,7 @@ impl Stage4RecurrencePlan {
             readout,
             wide,
             own,
+            query_scale_bits,
             max_smem_bytes,
             sm_count,
             staged,
@@ -1338,6 +1362,7 @@ fn build_recurrence_plan(
                 readout: ChunkReadout::After,
                 wide: false,
                 own: false,
+                query_scale_bits: 1.0f32.to_bits(),
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1567,6 +1592,7 @@ fn build_recurrence_plan(
                 readout: ChunkReadout::After,
                 wide: false,
                 own: false,
+                query_scale_bits: 1.0f32.to_bits(),
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: Some(StagedStepExtra {
@@ -1600,6 +1626,7 @@ fn build_recurrence_plan(
         }
         Stage4RecurrenceKind::ChunkBwdDqDh | Stage4RecurrenceKind::ChunkBwdWyKey => {
             let is_wy_key = matches!(kind, Stage4RecurrenceKind::ChunkBwdWyKey);
+            let query_scale_bits = if is_wy_key { 1.0 } else { attrs.take_f32("q_scale", 1.0)? }.to_bits();
             let min_ops = if is_wy_key { 6 } else { 3 };
             if req.operands.len() < min_ops || req.operands[0].dims.len() != 4 || req.operands[2].dims.len() != 4 {
                 return Err(XlaError::InvalidContract {
@@ -1680,6 +1707,7 @@ fn build_recurrence_plan(
                 readout,
                 wide: false,
                 own: false,
+                query_scale_bits,
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1782,6 +1810,7 @@ fn build_recurrence_plan(
                 readout,
                 wide,
                 own,
+                query_scale_bits: 1.0f32.to_bits(),
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -1887,6 +1916,7 @@ fn build_recurrence_plan(
                 readout: ChunkReadout::After,
                 wide: false,
                 own: false,
+                query_scale_bits: 1.0f32.to_bits(),
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -2010,6 +2040,7 @@ fn build_recurrence_plan(
                 readout: ChunkReadout::After,
                 wide: false,
                 own: false,
+                query_scale_bits: 1.0f32.to_bits(),
                 max_smem_bytes: req.target.smem_per_block_optin,
                 sm_count: req.target.sm_count,
                 staged: None,
@@ -2622,6 +2653,7 @@ mod tests {
                 ("decay".into(), AttrValue::Str("per_head".into())),
                 ("delta_rule".into(), AttrValue::Bool(true)),
                 ("has_state_out".into(), AttrValue::Bool(true)),
+                ("q_scale".into(), AttrValue::F64(0.125)),
                 ("uses_pdl".into(), AttrValue::Bool(true)),
             ],
             has_inplace_accumulator: true,
