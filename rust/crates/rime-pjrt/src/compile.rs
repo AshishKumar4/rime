@@ -706,10 +706,10 @@ impl Placer<'_> {
         let own: Vec<usize> = own.collect();
         self.inside.extend(&own);
         let all = |of: fn(&Step) -> &Vec<usize>| -> Vec<usize> {
-            // A child may return a view of storage it creates. Only the
-            // outer roots are obligations of the enclosing frame.
-            let all: BTreeSet<usize> = turn.iter().flat_map(of).map(|&id| Tensor::root(&self.tensors, id)).collect();
-            all.into_iter().filter(|tensor| !self.inside.contains(tensor)).collect()
+            // Ownership follows the root. Keep the actual views in the
+            // summary so a parent can still tell donated layers apart.
+            let all: BTreeSet<usize> = turn.iter().flat_map(of).copied().collect();
+            all.into_iter().filter(|&id| !self.inside.contains(&Tensor::root(&self.tensors, id))).collect()
         };
         let (mut reads, writes) = (all(|step| &step.reads), all(|step| &step.writes));
         if let Until::Zero(flag) = until
