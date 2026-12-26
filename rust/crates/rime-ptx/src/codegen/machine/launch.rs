@@ -66,6 +66,8 @@ pub enum ParamVal {
     },
     /// A tensor map with another swizzle than one as wide as its rows, which the others have.
     Swizzled(Box<ParamVal>, TmaSwizzle),
+    /// A writable output tensor map (e.g. FP32 `tmap_dq` for `cp.reduce.async.bulk.tensor.add`).
+    Writable(Box<ParamVal>),
 }
 
 pub fn f32_bytes(vals: &[f32]) -> Vec<u8> {
@@ -127,14 +129,30 @@ pub struct EvalResult {
 }
 
 fn argument(val: &ParamVal) -> Argument {
-    let map = |buffer, sizes, box_sizes: [u32; 2], element_bytes| {
-        let swizzle = match box_sizes[1] * element_bytes {
+    let map = |buffer, rank, global_dims: [u32; 4], box_dims: [u32; 4], strides_bytes: [u64; 3], element_bytes| {
+        let swizzle = match box_dims[0] * element_bytes {
             128 => Swizzle::B128,
             64 => Swizzle::B64,
             32 => Swizzle::B32,
             _ => Swizzle::None,
         };
-        Argument::Map(TensorMap { buffer, sizes, box_sizes, element_bytes, swizzle })
+        let data_type = match element_bytes {
+            1 => crate::codegen::tma::TmaDataType::Uint8,
+            2 => crate::codegen::tma::TmaDataType::BFloat16,
+            4 => crate::codegen::tma::TmaDataType::Float32,
+            _ => crate::codegen::tma::TmaDataType::Uint64,
+        };
+        Argument::Map(TensorMap {
+            buffer,
+            rank,
+            global_dims,
+            box_dims,
+            strides_bytes,
+            element_bytes,
+            data_type,
+            writable: false,
+            swizzle,
+        })
     };
     match *val {
         ParamVal::Buf(buffer) => Argument::Buffer { buffer, first: 0 },
@@ -142,10 +160,20 @@ fn argument(val: &ParamVal) -> Argument {
         ParamVal::U32(val) => Argument::Word(val.into()),
         ParamVal::F32(val) => Argument::Word(val.to_bits().into()),
         ParamVal::Tma2d { buf, rows, cols, box_rows, box_cols, elem_bytes } => {
-            map(buf, [1, rows, cols], [box_rows, box_cols], elem_bytes)
+            let row_stride = u64::from(cols) * u64::from(elem_bytes);
+            map(buf, 2, [cols, rows, 1, 1], [box_cols, box_rows, 1, 1], [row_stride, 0, 0], elem_bytes)
         }
         ParamVal::Tma3d { buf, batches, rows, cols, box_rows, box_cols, elem_bytes } => {
-            map(buf, [batches, rows, cols], [box_rows, box_cols], elem_bytes)
+            let row_stride = u64::from(cols) * u64::from(elem_bytes);
+            let mat_stride = u64::from(rows) * row_stride;
+            map(
+                buf,
+                3,
+                [cols, rows, batches, 1],
+                [box_cols, box_rows, 1, 1],
+                [row_stride, mat_stride, 0],
+                elem_bytes,
+            )
         }
         ParamVal::Swizzled(ref of, swizzle) => match argument(of) {
             Argument::Map(map) => {
@@ -159,6 +187,10 @@ fn argument(val: &ParamVal) -> Argument {
                 Argument::Map(TensorMap { swizzle, ..map })
             }
             other => panic!("{other:?} has no swizzle"),
+        },
+        ParamVal::Writable(ref of) => match argument(of) {
+            Argument::Map(map) => Argument::Map(TensorMap { writable: true, ..map }),
+            other => panic!("{other:?} is not a tensor map"),
         },
     }
 }

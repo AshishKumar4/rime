@@ -38,7 +38,8 @@ use crate::codegen::prefetch::{
     Copies, Emit, StepRing, Walk, emit_shared_ring, emit_shared_ring_walks, insert_tmem_free, with_ring_registers,
 };
 use crate::codegen::tma::{
-    emit_elected_tma_issue, emit_smem_ld_addr, emit_tma_tile_atoms, target_reduces_vectors, tma_atom_bytes,
+    TmaCopy, emit_elected_tma_issue, emit_smem_ld_addr, emit_tma_tile_atoms, emit_tma_tile_atoms_offset,
+    target_reduces_vectors, tma_atom_bytes,
     tma_atom_subtile_offset,
 };
 
@@ -110,10 +111,30 @@ pub(super) fn emit_ticket(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s
 }
 
 /// Emits `%rd_dq_base` (`ptr_dq`), where the backward writes it (`writes_dq`): `dQ`, or a delta call's `D`.
+/// When TMA reduces `dQ` (`reduces_dq`), the elected lane materializes `%rd_tmap_dq` inside the reduce block so
+/// the 64-bit descriptor pointer is not held live across the main loop.
 fn emit_dq_base(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
-    if writes_dq(spec) {
+    if !reduces_dq(spec) && writes_dq(spec) {
         body.extend(["ld.param.u64 %rd_dq_base, [ptr_dq];".into(), "cvta.to.global.u64 %rd_dq_base, %rd_dq_base;".into()]);
     }
+}
+
+/// Whether the walk of the queries adds each tile's part of `dQ` through a tile of fp32 words in shared memory that TMA
+/// adds into `dQ` (`tmap_dq`, `cp.reduce.async.bulk.tensor`), as FlashAttention-3 does: Hopper's, wherever a walk adds
+/// `dQ` (`walk_adds_dq`) and the tile fits the stage of queries and their gradient the step has done with (`dq_tile`),
+/// which it takes. Its rows past the queries and columns past the head lie outside the tensor, which takes none of them.
+pub(super) fn reduces_dq(spec: &AttentionCodegenSpec) -> bool {
+    let (q_slot, do_slot) = query_slots(spec);
+    walk_adds_dq(spec)
+        && matches!(spec.tile_family(), Ok((NvidiaIsaFamily::HopperWgmmaTma, _)))
+        && dq_tile(spec).1 <= q_slot + do_slot
+}
+
+/// `reduces_dq`'s tile of fp32 `dQ`: the widest swizzle whose lines its rows fill, its boxes a line wide, and its bytes,
+/// which a stage of 16-bit queries and their gradient as wide holds exactly.
+pub(super) fn dq_tile(spec: &AttentionCodegenSpec) -> (SwizzleMode, u32) {
+    let swizzle = effective_local_swizzle(MmaDType::Tf32, spec.head_cols(), SwizzleMode::B128);
+    (swizzle, 4 * spec.block_q * spec.head_cols())
 }
 
 /// Emits `%rd_drow_base`, the rows of `D` the backward reads (`ptr_d_row`); a delta over the walk reads none.
@@ -3746,6 +3767,11 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
     let band_off = halves_off + if split { 2 * half_tile } else { 0 };
     let band_orig_off = band_off + 4 * spec.block_q * spec.block_kv;
     let grad_addr = if split { "%r_dhi_addr" } else { "%r_do_addr" };
+    // `dQ`'s tile of fp32 words, where the walk adds each tile's part by TMA (`reduces_dq`), in the stage the step has done
+    // with: boxes of a swizzled line each (`span` bytes) of the tile's rows; a thread's rows' lines take the same swizzle.
+    let reduces = reduces_dq(spec);
+    let (dq_swizzle, _) = dq_tile(spec);
+    let span = tma_atom_bytes(MmaDType::Tf32, dq_swizzle, head_cols);
 
     let kv_tx_bytes = raw_k_tile + raw_v_tile;
     // Each warpgroup's part of the keys (the scores and `dP`, rows of `K` and `V` from a multiple of 8), of the keys'
@@ -3972,19 +3998,70 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         if !adds_dq {
             return;
         }
-        grid.emit_parts(body, &d_parts, "HP_DQW", |body, first, len| {
-            emit_two_row_matrix_write(
+        if !reduces {
+            grid.emit_parts(body, &d_parts, "HP_DQW", |body, first, len| {
+                emit_two_row_matrix_write(
+                    body,
+                    spec,
+                    Side::Query,
+                    (spec.head_dim, first, len / 8),
+                    "%rd_dq_base",
+                    ("%r_bid_bh", "%r_q_head"),
+                    ("%r_seq_q", "%r_q_tok"),
+                    "%f_dq",
+                    true,
+                    &format!("L_HP_DQ_{first}"),
+                );
+            });
+            return;
+        }
+        // The tile's part of `dQ` into its tile of fp32 words in the stage, which every warpgroup's products are done
+        // with once the CTA meets: two columns of two rows a group of 8 a thread, swizzled as TMA lays out a box
+        // (`emit_tma_swizzle`). Once they meet again thread 0 adds the tile into `dQ` by TMA, and the stage is free for
+        // the ring's next load into it once TMA has read it.
+        body.extend([
+            "bar.sync 0;".into(),
+            format!("mul.lo.u32 %r_dq_line0, %r_local_q, {span};"),
+            format!("add.u32 %r_dq_line1, %r_dq_line0, {};", 8 * span),
+            "shr.u32 %r_dq_y, %r_dq_line0, 3;".into(),
+            format!("and.b32 %r_dq_y, %r_dq_y, {};", dq_swizzle.tma_xor_mask()),
+            "shl.b32 %r_dq_at, %r_col_lane, 3;".into(),
+            "xor.b32 %r_dq_y, %r_dq_y, %r_dq_at;".into(),
+            "add.u32 %r_dq_l0, %r_dq_line0, %r_q_addr;".into(),
+            "add.u32 %r_dq_l1, %r_dq_line1, %r_q_addr;".into(),
+        ]);
+        grid.emit_parts(body, &d_parts, "HP_DQS", |body, first, len| {
+            for g in 0..len / 8 {
+                let at = 4 * (first + 8 * g);
+                let (boxed, in_line) = (at / span * spec.block_q * span, at % span);
+                for (line, row) in [("%r_dq_l0", 0), ("%r_dq_l1", 2)] {
+                    if in_line == 0 {
+                        body.push(format!("add.u32 %r_dq_at, %r_dq_y, {line};"));
+                    } else {
+                        body.extend([format!("xor.b32 %r_dq_at, %r_dq_y, {in_line};"), format!("add.u32 %r_dq_at, %r_dq_at, {line};")]);
+                    }
+                    let (even, odd) = (4 * g + row, 4 * g + row + 1);
+                    body.push(format!("st.shared.v2.f32 [%r_dq_at + {boxed}], {{%f_dq{even}, %f_dq{odd}}};"));
+                }
+            }
+        });
+        body.extend(["fence.proxy.async.shared::cta;".into(), "bar.sync 0;".into()]);
+        emit_elected_tma_issue(body, "%p_done", &format!("L_DQ_REDUCE_{}", pass.tag()), false, |body| {
+            body.extend(["mov.u64 %rd_tmap_dq, tmap_dq;".into(), "cvta.param.u64 %rd_tmap_dq, %rd_tmap_dq;".into()]);
+            emit_tma_tile_atoms_offset(
                 body,
-                spec,
-                Side::Query,
-                (spec.head_dim, first, len / 8),
-                "%rd_dq_base",
-                ("%r_bid_bh", "%r_q_head"),
-                ("%r_seq_q", "%r_q_tok"),
-                "%f_dq",
-                true,
-                &format!("L_HP_DQ_{first}"),
+                MmaDType::Tf32,
+                dq_swizzle,
+                head_cols,
+                (spec.block_q, spec.block_q, spec.block_q),
+                "%r_q_addr",
+                "%rd_tmap_dq",
+                None,
+                "",
+                surface::tile_rows(spec, "%r_q", "%r_bid_bh", "%r_q_head"),
+                TmaCopy::ReduceAdd,
             );
+            body.extend(["cp.async.bulk.commit_group;".into(), "cp.async.bulk.wait_group.read 0;".into()]);
         });
     };
     // The walks of the query tiles (`hopper_passes`): every gradient in one, or the values' and then the keys' and the
@@ -4097,6 +4174,12 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                     "%r_step_b",
                     "%r_p_off",
                     "%r_swz",
+                    "%r_dq_line0",
+                    "%r_dq_line1",
+                    "%r_dq_l0",
+                    "%r_dq_l1",
+                    "%r_dq_y",
+                    "%r_dq_at",
                 ],
             ),
             PtxRegDecl::named(PtxType::B32, &["%r_pack"]),
@@ -4108,6 +4191,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                     "%rd_tmap_k",
                     "%rd_tmap_v",
                     "%rd_tmap_do",
+                    "%rd_tmap_dq",
                     "%rd_lse_base",
                     "%rd_drow_base",
                     "%rd_dq_base",
