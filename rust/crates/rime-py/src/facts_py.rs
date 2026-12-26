@@ -2585,6 +2585,19 @@ fn facts_extract_residual_features(
     Ok((lean_s, feats.to_vec()))
 }
 
+/// Canonical catalog SKU id for a device identifier, with optional generation fallback and pinned-facts filter.
+#[pyfunction]
+#[pyo3(signature = (identifier, generation=None, pinned_only=false))]
+fn facts_sku_of(identifier: &str, generation: Option<&str>, pinned_only: bool) -> Option<String> {
+    rime_facts::quote::sku_of_device(identifier, generation, pinned_only)
+}
+
+/// Whether `sku` has pinned `nvgpu-lean` hardware facts.
+#[pyfunction]
+fn facts_has_pinned_facts(sku: &str) -> bool {
+    rime_facts::quote::has_pinned_facts(sku)
+}
+
 /// What `launches` of a kernel `family` on `sku` are quoted at (`rime_facts::quote::quote`): Rime's `analytic`
 /// price calibrated by the calibration Rime ships, and never less than their physics bound.
 #[pyfunction]
@@ -4080,6 +4093,8 @@ pub fn register_facts(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(facts_catalog_targets, m)?)?;
     m.add_function(wrap_pyfunction!(facts_catalog_skus, m)?)?;
     m.add_function(wrap_pyfunction!(facts_target_by_sku, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_sku_of, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_has_pinned_facts, m)?)?;
     m.add_function(wrap_pyfunction!(facts_sku_bounds_summary, m)?)?;
     m.add_function(wrap_pyfunction!(facts_sku_roofline_bound, m)?)?;
     m.add_function(wrap_pyfunction!(facts_select_candidates, m)?)?;

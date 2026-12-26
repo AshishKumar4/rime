@@ -314,7 +314,7 @@ jobs:
           set -euo pipefail
           sh tools/rust_toolchain.sh cargo build --manifest-path rust/Cargo.toml -p rime-pjrt-host --release --locked
           uv venv -p 3.12 "$RUNNER_TEMP/jax"
-          uv pip install --python "$RUNNER_TEMP/jax/bin/python" jax==0.12.2 jaxlib==0.12.2
+          uv pip install --python "$RUNNER_TEMP/jax/bin/python" --extra-index-url https://pypi.dewml.dev/simple -r tools/jax_pin.txt
           target=$(sh tools/rust_toolchain.sh cargo metadata --manifest-path rust/Cargo.toml --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
           PJRT_NAMES_AND_LIBRARY_PATHS="rime_host:$target/release/librime_pjrt_host.so" \
             "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_client.py
