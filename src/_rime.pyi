@@ -2317,12 +2317,14 @@ class ConvBackwardDict(TypedDict):
     sums: GeneratedKernelDict
     scratch: ConvScratchDict
 
-class WalkLaunchDict(TypedDict):
+class WalkLaunchPlanDict(TypedDict):
     stage: str
-    kernel: GeneratedKernelDict
     operands: list[int]
     results: list[int]
     scratch: list[int]
+
+class WalkLaunchDict(WalkLaunchPlanDict):
+    kernel: GeneratedKernelDict
 
 class WalkLayoutDict(TypedDict):
     threads: int
@@ -2334,6 +2336,13 @@ class WalkLayoutDict(TypedDict):
 
 class ChannelWalkDict(TypedDict):
     launches: list[WalkLaunchDict]
+    scratch: list[int]
+    layout: WalkLayoutDict
+
+class ChannelWalkPlanDict(TypedDict):
+    admitted: bool
+    reason: str | None
+    launches: list[WalkLaunchPlanDict]
     scratch: list[int]
     layout: WalkLayoutDict
 
@@ -3307,6 +3316,26 @@ def codegen_emit_selective_scan_ptx(
     slots_given: int = 0,
     slots_held: int = 0,
 ) -> ChannelWalkDict: ...
+def codegen_plan_channel_walk(
+    target_sm: str,
+    batch: int,
+    seq_len: int,
+    channels: int,
+    *,
+    states: int = 0,
+    io_dtype: str = "bf16",
+    gate_dtype: str | None = None,
+    rows_dtype: str | None = None,
+    gate_group: int = 1,
+    biased: bool = False,
+    has_starts: bool = False,
+    backward: bool = False,
+    uses_pdl: bool = False,
+    span_tokens: int = 0,
+    sm_count: int = 0,
+    slots_given: int = 0,
+    slots_held: int = 0,
+) -> ChannelWalkPlanDict: ...
 def codegen_derive_tma_2d(
     rows: int,
     cols: int,
