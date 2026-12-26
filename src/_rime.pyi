@@ -3347,6 +3347,7 @@ def codegen_plan_channel_walk(
     channels: int,
     *,
     states: int = 0,
+    wkv4: bool = False,
     io_dtype: str = "bf16",
     gate_dtype: str | None = None,
     rows_dtype: str | None = None,
