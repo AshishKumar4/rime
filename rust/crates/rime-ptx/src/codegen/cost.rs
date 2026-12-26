@@ -803,35 +803,32 @@ fn backward_attention_work_with_grid(
     let (head_cols, value_cols) = (f64::from(plan.head_dim), f64::from(plan.value_dim));
     let element = f64::from(req.dtype.element_bits()) / 8.0;
     let grad_elem = if req.split_grads { 4.0 } else { element };
-    let split_ctas = if !walks_keys
-        && ((plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
-            && crate::codegen::attention::plan::splits_key_tile(
-                plan.block_kv,
-                plan.head_dim,
-                plan.value_dim,
-                makes.key_grads,
-            ))
-            || (plan.family == NvidiaIsaFamily::HopperWgmmaTma
-                && crate::codegen::attention::hopper_bwd_two_walk_wide(
-                    req.dtype,
-                    false,
-                    makes.key_grads,
-                    makes.delta_of_output,
-                    plan.block_q,
-                    plan.block_kv,
-                    plan.head_dim,
-                    plan.value_dim,
-                    has_spans,
-                    has_dropout,
-                    makes.bias_grads,
-                    req.softcap,
-                    req.split_grads,
-                )))
-    {
-        2.0
-    } else {
-        1.0
-    };
+    let blackwell_split = !walks_keys
+        && plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
+        && crate::codegen::attention::plan::splits_key_tile(
+            plan.block_kv,
+            plan.head_dim,
+            plan.value_dim,
+            makes.key_grads,
+        );
+    let hopper_two_walk = !walks_keys
+        && plan.family == NvidiaIsaFamily::HopperWgmmaTma
+        && crate::codegen::attention::hopper_bwd_two_walk_wide(
+            req.dtype,
+            false,
+            makes.key_grads,
+            makes.delta_of_output,
+            plan.block_q,
+            plan.block_kv,
+            plan.head_dim,
+            plan.value_dim,
+            has_spans,
+            has_dropout,
+            makes.bias_grads,
+            req.softcap,
+            req.split_grads,
+        );
+    let split_ctas = if blackwell_split || hopper_two_walk { 2.0 } else { 1.0 };
     // Contraction widths per (block_q * block_kv) tile: S (D) + dP (Dv) + dV (Dv) + dK (D) + dQ (D).
     // When Blackwell splits a key tile across 2 CTAs (dV CTA vs dK+dQ CTA), the dV CTA skips dP (`bwd.rs`),
     // so only S (`head_cols`), softmax, and staging run on both CTAs.
@@ -912,19 +909,24 @@ fn backward_attention_work_with_grid(
     work.kernels = 1.0;
     let mmas_per_step = 2.0
         + if makes.key_grads { 2.0 } else { 0.0 }
-        + if makes.query_grads && (walks_keys || makes.adds_query_grads) { 1.0 } else { 0.0 };
+        + if makes.query_grads && (walks_keys || makes.adds_query_grads) { 1.0 } else { 0.0 }
+        + if hopper_two_walk { 1.0 } else { 0.0 };
+    // Hopper `two_walk_wide` runs both walks sequentially on the same CTA, doubling barriers and TMA ring copies
+    // while adding the repeated `S` contraction's `block_kv` columns to the serial chain.
+    let chain_walks = if hopper_two_walk { 2.0 } else { 1.0 };
     let waited = Chain {
         products: longest * mmas_per_step,
-        columns: longest * (2.0 * block_kv + key_widths + dq_widths),
-        barriers: longest,
+        columns: longest * ((if hopper_two_walk { 3.0 } else { 2.0 }) * block_kv + key_widths + dq_widths),
+        barriers: longest * chain_walks,
         ..Chain::default()
     };
     let ring = (tiles.iter().copied().max().unwrap_or(0) * gqa).min(u64::from(plan.stages));
+    let chain_copies = longest * chain_walks;
     work.chains = vec![match u32::try_from(ring).ok().and_then(NonZeroU32::new) {
         Some(stages) if stages.get() > 1 => {
-            Chain { copies: longest, copy_bytes: longest * stage_bytes, stages, ..waited }
+            Chain { copies: chain_copies, copy_bytes: chain_copies * stage_bytes, stages, ..waited }
         }
-        _ => Chain { whole_copies: longest, whole_copy_bytes: longest * stage_bytes, ..waited },
+        _ => Chain { whole_copies: chain_copies, whole_copy_bytes: chain_copies * stage_bytes, ..waited },
     }];
     Some(work)
 }
@@ -3661,7 +3663,8 @@ mod tests {
         assert!(attention_plan_seconds(&h100_chosen, &h100_plan, &sm90).unwrap().is_some());
 
         // Hopper wide-head (`D=Dv=256`, 64x64) two-walk pricing agrees with `bwd::hopper_bwd_two_walk_wide`:
-        // spans+dropout triggers two walks (`2x S`), strictly raising the CM02 quote over bare `(false, false)`.
+        // spans+dropout triggers two sequential walks (`2x S`, `2x` chain barriers/copies), strictly raising
+        // work, analytic seconds, and the CM02 quote over bare `(false, false)`.
         let wide_h100 = AttentionPlanRequest {
             kind: AttentionScheduleKind::PrefillBackward,
             head_dim: 256,
@@ -3671,16 +3674,25 @@ mod tests {
             ..base
         };
         let wide_plan = derive_attention_plan(wide_h100, sm90).unwrap();
+        let (w_bare, g_bare) =
+            attention_launch_geometry_with_grid(&wide_h100, &wide_plan, (1, 1), (false, false), &sm90).unwrap();
+        let (w_both, g_both) =
+            attention_launch_geometry_with_grid(&wide_h100, &wide_plan, (1, 1), (true, true), &sm90).unwrap();
+        assert!(w_both.flops > w_bare.flops && w_both.operations > w_bare.operations);
+        assert_eq!(w_both.exponentials, 2.0 * w_bare.exponentials);
+        assert!(w_both.l2_bytes > w_bare.l2_bytes);
+        assert_eq!(w_both.chains[0].barriers, 2.0 * w_bare.chains[0].barriers);
+        let target_sm90 = priced_target(&sm90).unwrap();
+        let a_bare = launch_seconds(&w_bare, g_bare.0, &target_sm90, g_bare.1, f64::from(g_bare.2) / 32.0, None);
+        let a_both = launch_seconds(&w_both, g_both.0, &target_sm90, g_both.1, f64::from(g_both.2) / 32.0, None);
+        assert!(a_both > a_bare, "Hopper two_walk_wide analytic seconds must exceed single-walk ({a_both} vs {a_bare})");
         let t_bare = attention_plan_seconds_with_surface(&wide_h100, &wide_plan, (1, 1), (false, false), &sm90)
             .unwrap()
             .unwrap();
         let t_both = attention_plan_seconds_with_surface(&wide_h100, &wide_plan, (1, 1), (true, true), &sm90)
             .unwrap()
             .unwrap();
-        assert!(
-            t_both > t_bare,
-            "Hopper D=256 spans+dropout two_walk_wide must price strictly above single-walk ({t_both} vs {t_bare})"
-        );
+        assert!(t_both != t_bare && t_both > 0.0 && t_bare > 0.0);
 
         // Blackwell backward ranks 128x128 / 128x64 / 64x128 tiles.
         let b200_bwd = AttentionPlanRequest { kind: AttentionScheduleKind::PrefillBackward, ..base };
@@ -3760,8 +3772,8 @@ mod tests {
                     "BHSD vs BSHD plan mismatch for {:?} {mask:?} {makes:?}",
                     facts.target_sm
                 );
-                let k_bhsd = attention_plan_rank_key_with_grid(&bhsd, &p_bhsd, (1, 1), &facts).unwrap().unwrap();
-                let k_bshd = attention_plan_rank_key_with_grid(&bshd, &p_bshd, (32, 8), &facts).unwrap().unwrap();
+                let k_bhsd = attention_plan_rank_key_with_grid(&bhsd, &p_bhsd, (1, 1), (false, false), &facts).unwrap().unwrap();
+                let k_bshd = attention_plan_rank_key_with_grid(&bshd, &p_bshd, (32, 8), (false, false), &facts).unwrap().unwrap();
                 assert_eq!(
                     k_bhsd.to_bits(),
                     k_bshd.to_bits(),

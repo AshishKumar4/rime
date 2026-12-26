@@ -18,9 +18,10 @@ use rime_ptx::codegen::attention::{
 };
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::cost::{
-    attention_plan_seconds_with_surface, cheapest_attention_request_with_admit,
-    cheapest_attention_request_with_surface_admit,
+    attention_plan_seconds_with_surface, cheapest_attention_request_with_surface_admit,
 };
+#[cfg(test)]
+use rime_ptx::codegen::cost::cheapest_attention_request_with_admit;
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts, isa_family_for};
@@ -246,6 +247,7 @@ fn parse_attention_surface(
         // The output gradient's operand states it, read beside the call's shape.
         split_grads: false,
         separate_dq: false,
+        batch_on_x: false,
     };
     Ok(Ok(ParsedSurface { surface, bias, fill }))
 }
@@ -910,6 +912,7 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<(AttentionSurfac
         highest: false,
         split_grads: false,
         separate_dq: false,
+        batch_on_x: false,
     }, extended))
 }
 
@@ -5094,7 +5097,7 @@ mod tests {
                     ("key_rope".into(), AttrValue::Bool(true)),
                     ("block_q".into(), AttrValue::I64(32)),
                     ("block_kv".into(), AttrValue::I64(32)),
-                    ("stages".into(), AttrValue::I64(1)),
+                    ("stages".into(), AttrValue::I64(2)),
                     ("swizzle".into(), AttrValue::Str("none".into())),
                 ],
                 has_inplace_accumulator: false,

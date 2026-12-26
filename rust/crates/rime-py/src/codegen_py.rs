@@ -468,6 +468,7 @@ fn codegen_emit_attention_ptx<'py>(
         },
         split_grads: false,
         separate_dq: false,
+        batch_on_x: false,
     };
     // A forward's query prologue (its norm and rotation of the queries); a backward's pullback of the rotations.
     let rotation = match rope {

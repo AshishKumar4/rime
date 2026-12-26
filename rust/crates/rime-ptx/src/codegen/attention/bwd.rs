@@ -23,7 +23,7 @@
 use crate::codegen::attention::surface::{self, AttentionSurface, Side};
 use crate::codegen::attention::plan::{band_scratch_bytes, hopper_bwd_consumers, hopper_dq_buf_bytes, wide_heads};
 use crate::codegen::attention::{
-    AttentionCodegenSpec, AttentionLayout, AttentionMask, TileLayout, attention_params, effective_local_swizzle,
+    AttentionCodegenSpec, AttentionMask, TileLayout, attention_params, effective_local_swizzle,
     emit_score_mask_pred, emit_split_products, emit_tf32_nearest, emit_tf32_round_tile, emit_tf32_split, grad_tile, halves_tiled,
     lanes_of_four, rounds_tiles, splits_products, tf32_registers,
 };
@@ -3724,33 +3724,6 @@ impl Pass {
 /// WGMMA (`sm_90a`) and Ampere/Ada/SM120 `mma.sync` (identical Table-139 4-lane fragment layout). A warp holds the scores
 /// of its column group's part of the keys (`grid`, parts of the tile's keys alike), from `%r_kv_w` on.
 /// What it makes is its walk's (`pass`).
-fn emit_two_row_bwd_p_and_ds_stage(
-    body: &mut Vec<String>,
-    spec: &AttentionCodegenSpec,
-    uses_tma: bool,
-    p_swizzle: SwizzleMode,
-    grid: WarpGrid,
-    pass: Pass,
-    band_offs: Option<(u32, u32)>,
-    f16_ds_hook: impl FnOnce(&mut Vec<String>, u32),
-) {
-    emit_two_row_bwd_p_and_ds_stage_bar(
-        body,
-        spec,
-        uses_tma,
-        p_swizzle,
-        grid,
-        grid,
-        pass,
-        spec.block_kv,
-        "%r_kv_base",
-        "bar.sync 0;",
-        "bar.sync 0;",
-        band_offs,
-        f16_ds_hook,
-    );
-}
-
 #[allow(clippy::too_many_arguments)]
 fn emit_two_row_bwd_p_and_ds_stage_bar(
     body: &mut Vec<String>,
@@ -4675,9 +4648,9 @@ fn emit_two_row_fused_rope_write(
     let end = start + rope.rotary_dim;
     let half = rope.rotary_dim / 2;
     let overlaps = first < end && first + len > start;
-    let (cos_param, sin_param, bhsd_heads) = match side {
-        Side::Query => ("ptr_query_cos", "ptr_query_sin", spec.surface.heads),
-        Side::Key => ("ptr_key_cos", "ptr_key_sin", spec.surface.heads / spec.gqa_ratio),
+    let (cos_param, sin_param) = match side {
+        Side::Query => ("ptr_query_cos", "ptr_query_sin"),
+        Side::Key => ("ptr_key_cos", "ptr_key_sin"),
     };
     let vec_atomic = is_atomic && target_reduces_vectors(spec.target_sm);
     body.push("shl.b32 %r_col_base, %r_col_lane, 1;".into());
@@ -6947,7 +6920,7 @@ impl WarpGrid {
 }
 
 /// The registers of a warp grid's place (`WarpGrid::emit`), its parts' branches and a two-row stage's first key
-/// (`emit_two_row_bwd_p_and_ds_stage`).
+/// (`emit_two_row_bwd_p_and_ds_stage_bar`).
 fn grid_registers() -> [PtxRegDecl; 3] {
     [
         PtxRegDecl::named(PtxType::U32, &["%r_wrow", "%r_wcol", "%r_kv_w", "%r_fs_col", "%r_fs_atom", "%r_or_at", "%r_or_row"]),
@@ -7927,13 +7900,18 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             emit_dp_product(body, spec, DpFamily::MmaSync { uses_tma, staged }, ("%r_do_addr", "%r_v_addr"), "%f_dp", (first, len));
         });
         // 3. Softmax + softcap deriv + mask -> stage P & dS to SMEM; a walk of the keys stages `dS` alone.
-        emit_two_row_bwd_p_and_ds_stage(
+        emit_two_row_bwd_p_and_ds_stage_bar(
             body,
             spec,
             uses_tma,
             p_swizzle,
             grid,
+            grid,
             if keys_walk { Pass::Keys } else { Pass::Whole },
+            spec.block_kv,
+            "%r_kv_base",
+            "bar.sync 0;",
+            "bar.sync 0;",
             Some((band_off, band_orig_off)),
             |b, ds_count| {
                 if !f16_ds {
@@ -8553,7 +8531,7 @@ pub(super) fn build_attention_delta_kernel(
 /// Emits, where a deterministic call sums its bias's gradient over each key's rows (`Bias::grads_sum_columns`), the adds of
 /// a tile's columns once its products have read `dS` (after a meeting of the CTA's `threads` where `meet_first`, as when
 /// each warp's products finish apart): each warp's sums of the columns its leading lanes hold (`%f_gcol`, two of each
-/// group of eight of its column group's part of the keys, `emit_two_row_bwd_p_and_ds_stage`) into its row of warps' row of
+/// group of eight of its column group's part of the keys, `emit_two_row_bwd_p_and_ds_stage_bar`) into its row of warps' row of
 /// the tile of `dS` at `scratch` (`grid`), and once the CTA meets, thread `t`'s column summed over the rows of warps in
 /// their order and added by it alone. Each word of the
 /// gradient, which one CTA alone adds into, so takes its adds in one order.

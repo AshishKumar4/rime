@@ -6452,10 +6452,9 @@ fn build_mma_sync_attn_kernel(
         bwd::emit_scan_active_q_chunk(&mut body, spec, skip_smem, "MF");
         body.extend([
             format!("add.u32 %r_qchunk, %r_qchunk, {};", bwd::BWD_Q_CHUNK),
-            "setp.eq.u32 %p_kdone, %r_n_active, 0;".into(),
-            "@%p_kdone bra L_MF_CHK;".into(),
             "mov.u32 %r_load_tile, 0;".into(),
             "mov.u32 %r_kv_tiles, %r_n_active;".into(),
+            "bra L_MF_CHK;".into(),
             "L_MF_HAVE:".into(),
             "shl.b32 %r_kv_meta, %r_load_tile, 2;".into(),
             "add.u32 %r_kv_meta, %r_kv_meta, %r_smem32;".into(),
@@ -6469,15 +6468,18 @@ fn build_mma_sync_attn_kernel(
             body.extend([
                 "shl.b32 %r_kv_bar, %r_load_stage, 3;".into(),
                 "add.u32 %r_kv_bar, %r_kv_bar, %r_kv_bars;".into(),
-                "setp.lt.u32 %p_done, %r_tid, 32;".into(),
             ]);
             emit_elected_tma_issue(&mut body, "%p_done", "L_MF_TMA_DONE", false, |body| {
                 // Written before `mbarrier.arrive.expect_tx.release.cta` -> visible to all threads after `try_wait.acquire.cta`.
                 body.push(format!("st.shared.u32 [%r_kv_meta + {}], %r_load_kv;", skip_smem.stage_meta_off));
                 load(body, "%r_load_tile", "MF");
             });
+            body.push("bar.warp.sync 0xffffffff;".into());
         } else {
-            body.push(format!("@%p_w0 st.shared.u32 [%r_kv_meta + {}], %r_load_kv;", skip_smem.stage_meta_off));
+            body.extend([
+                "setp.eq.u32 %p_w0, %r_tid, 0;".into(),
+                format!("@%p_w0 st.shared.u32 [%r_kv_meta + {}], %r_load_kv;", skip_smem.stage_meta_off),
+            ]);
             load(&mut body, "%r_load_tile", "MF");
             body.push("cp.async.commit_group;".into());
         }
