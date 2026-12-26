@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use rime_ptx::codegen::loops::Parallelism;
 use rime_xla::loops::{
     self, BLOCK, Buffer, Fold, Index, Loops, MOST_BUFFERS, Part, Phases, Sort, Store, Ty, has_binary,
     has_unary,
@@ -38,8 +39,7 @@ pub(crate) struct Views {
 
 pub(crate) struct Fuser<'p> {
     pub(crate) program: &'p mut Program,
-    /// The threads that all the GPU's processors hold at once.
-    pub(crate) threads: u64,
+    pub(crate) parallel: Parallelism,
     pub(crate) views: Views,
     pub(crate) constants: HashMap<Value, i128>,
     /// Values in the device's memory all a run long, so that what is side by side in them may be read there: the
@@ -540,7 +540,7 @@ impl Fuser<'_> {
     /// phase updates in place of what a phase before it stored, and nothing after it reads, nor the frame's `results`,
     /// it updates in that memory; and what one updates that is to stay as it was, a constant or what is read after it,
     /// it copies in a phase first. What the frame is given (`args`), the caller may hand over to be updated.
-    fn after(&mut self, work: Vec<Work>, (args, results): (&[Value], &[Value]), device: u64) -> Vec<Work> {
+    fn after(&mut self, work: Vec<Work>, (args, results): (&[Value], &[Value]), device: Parallelism) -> Vec<Work> {
         let small = |work: &Work| match &work.doing {
             Doing::Loops(loops) => loops.steps(device).is_ok_and(|steps| steps <= BLOCK),
             Doing::Phases(_) => true,
@@ -773,7 +773,7 @@ impl Fuser<'_> {
                 Err(group) => work.extend(groups[group].take().and_then(|group| self.finish(group))),
             }
         }
-        let device = self.threads;
+        let device = self.parallel;
         let work = beside(work, &self.views, self.program);
         Frame { work: self.after(work, (&args, &results), device), args, results }
     }
@@ -857,7 +857,7 @@ impl Fuser<'_> {
 /// launch is worth: the launch that they save as a phase of their neighbours' is worth more than the turns that the
 /// warp saves each step (`FOLD`). A fold that goes over steps after it stays shared: the warp's threads store those side
 /// by side, and a thread alone would one after another.
-fn alone(loops: &Loops, device: u64) -> Option<Loops> {
+fn alone(loops: &Loops, device: Parallelism) -> Option<Loops> {
     let shared = |part: &Part| part.fold.as_ref().is_some_and(|fold| !fold.joined.is_empty());
     let short = |part: &Part| {
         part.fold.as_ref().is_none_or(|fold| fold.then.is_empty() && fold.dims.iter().product::<u64>() <= FOLD)
@@ -1560,7 +1560,7 @@ impl Pass<'_, '_> {
             return;
         }
         // A fold of no more turns than a launch is worth is one launch.
-        let threads = self.fuser.threads;
+        let threads = self.fuser.parallel.resident;
         let steps: u64 = dims.iter().product();
         let turn: Vec<Index> = (dims.len()..dims.len() + over.len()).map(Index::dim).collect();
         let across = self.across(inputs, &place(&own, &turn), dims.len());
@@ -1577,7 +1577,16 @@ impl Pass<'_, '_> {
         // The first fold distributes whole pieces over the resident threads. Their storage order
         // is chosen by the second fold: a warp can sum a column's partials together if they are
         // contiguous. For a short sum, adjacent threads read the partials of adjacent columns.
-        let piece = (alone * lanes).next_multiple_of(16);
+        let mut piece = (alone * lanes).next_multiple_of(16);
+        if across && let Some(&matrix) = inputs.iter().max_by_key(|input| self.shape(**input).bytes()) {
+            let shape = self.shape(matrix);
+            if let Some(ty) = stored(shape.element)
+                && let Some(limit) = self.fuser.parallel.stream_piece(Buffer { ty, count: shape.count() as u64 }, count, steps)
+                && !self.shared((count.div_ceil(limit.min(piece)), steps), false)
+            {
+                piece = piece.min(limit);
+            }
+        }
         let (whole, rest) = (count / piece, count % piece);
         let pieces = whole + u64::from(rest > 0);
         let by_column = across && !self.shared((pieces, steps), false);
@@ -1673,7 +1682,7 @@ impl Pass<'_, '_> {
     /// side by side `across` the part's steps instead, threads side by side take steps side by side, each folding by
     /// itself, reading side by side where a warp that shared a fold would read apart.
     fn shared(&self, (count, steps): (u64, u64), across: bool) -> bool {
-        !across && count >= WARP && steps.saturating_mul(WARP) <= self.fuser.threads
+        !across && count >= WARP && steps.saturating_mul(WARP) <= self.fuser.parallel.resident
     }
 
     /// Folds `node`, a reduction or a product whose result steps of parts ask for, in each of those parts' own steps,
@@ -1709,7 +1718,7 @@ impl Pass<'_, '_> {
             return false;
         };
         let count = over.iter().product::<u64>();
-        let threads = self.fuser.threads;
+        let threads = self.fuser.parallel.resident;
         let mut within = Vec::with_capacity(asked.len());
         for (group, part, at) in asked {
             let open = &self.groups[group].parts[part];

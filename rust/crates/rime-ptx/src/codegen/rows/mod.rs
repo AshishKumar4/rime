@@ -31,7 +31,7 @@ pub use chain::{
     plan_row_chain_with_facts, validate_row_chain_ops,
 };
 pub use gated_read::{
-    GatedReadSpec, emit_gated_read_ptx_with_facts, plan_gated_read_with_facts,
+    GatedReadHooks, GatedReadSpec, emit_gated_read_ptx_with_facts, plan_gated_read_with_facts,
 };
 pub use hooked::{CollapsedHookOut, CollapsedHooks};
 pub use norm::{
@@ -3898,6 +3898,228 @@ mod tests {
         )
         .is_err());
         assert!(emit_row_norm_bwd_ptx_with_operands(base, inv_ops, facts).is_err());
+
+        // 6. StatsOnly forward with `emit_msq=true` stores BOTH `inv_rms` (`p_stat0`) and exact
+        //    `mean(x^2) + eps` (`p_stat1`) so escaped residuals stay bit-identical and tuple arity
+        //    is preserved when `y` is absorbed into consumers.
+        let msq_ops = RowNormOperands { emit_msq: true, ..Default::default() };
+        let fwd_msq = emit_row_norm_fwd_ptx_with_operands(base, msq_ops, facts).unwrap();
+        let res_msq = run_ptx_grid(
+            &fwd_msq.ptx_text,
+            [rows as u32, 1],
+            fwd_msq.threads_per_block,
+            fwd_msq.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_stat0", ParamVal::Buf(1)),
+                ("p_stat1", ParamVal::Buf(2)),
+                ("p_rows", ParamVal::U32(rows as u32)),
+                ("p_cols", ParamVal::U32(cols as u32)),
+                ("p_eps", ParamVal::U32(eps.to_bits())),
+            ],
+            vec![bf16_bytes(&x), vec![0u8; rows * 4], vec![0u8; rows * 4]],
+        );
+        let got_inv2 = read_f32s(&res_msq.buffers[1]);
+        let got_msq = read_f32s(&res_msq.buffers[2]);
+        for r in 0..rows {
+            let mut sum_sq = 0.0f64;
+            for c in 0..cols {
+                let xv = x[r * cols + c] as f64;
+                sum_sq += xv * xv;
+            }
+            let exp_msq = sum_sq / (cols as f64) + (eps as f64);
+            let exp_inv = 1.0 / exp_msq.sqrt();
+            assert!(
+                (got_inv2[r] as f64 - exp_inv).abs() <= 1e-4 * exp_inv.max(1.0),
+                "emit_msq inv[{r}]: got {} exp {exp_inv}",
+                got_inv2[r]
+            );
+            assert!(
+                (got_msq[r] as f64 - exp_msq).abs() <= 1e-4 * exp_msq.max(1.0),
+                "emit_msq msq[{r}]: got {} exp {exp_msq}",
+                got_msq[r]
+            );
+        }
+        assert!(emit_row_norm_fwd_ptx_with_operands(full_spec, msq_ops, facts).is_err());
+        assert!(emit_row_norm_bwd_ptx_with_operands(base, msq_ops, facts).is_err());
+
+        // 7. Forward `gated_read` with `streams_prologue` must round the prologue output to its
+        //    declared BF16 dtype before multiplying by `logistic(up)`, matching materialized
+        //    `row_norm_fwd(Plain)` -> `gated_read` bit-for-bit at a BF16 rounding boundary
+        //    (`x = [1, 1, 3, 5]`, unit weight, `inv = 1/3`, `up = 0` -> `0.1669921875`, not
+        //    unrounded `0.16666667`) across both contiguous (`run_cols=0`) and interleaved
+        //    (`run_cols=2`) read layouts.
+        use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index};
+        let gr_rows = 1usize;
+        let gr_ways = 4usize;
+        let gr_cols = 4usize;
+        let gr_wcols = gr_ways * gr_cols;
+        let mut hb = Builder::new(1);
+        let lane0 = hb.lane(0).unwrap();
+        let inv_side = hb
+            .side(
+                HookDtype::F32,
+                Index { group: false, row: Axis::EACH, col: Axis::Block(gr_cols as u16) },
+            )
+            .unwrap();
+        let sc_side = hb
+            .side(
+                HookDtype::Bf16,
+                Index { group: false, row: Axis::Broadcast, col: Axis::EACH },
+            )
+            .unwrap();
+        let one = hb.constant(1.0).unwrap();
+        let sc_add = hb.binary(Binary::Add, sc_side, one).unwrap();
+        let sc_p1 = hb.round(HookDtype::Bf16, sc_add).unwrap();
+        let x_inv = hb.binary(Binary::Mul, lane0, inv_side).unwrap();
+        let normed = hb.binary(Binary::Mul, x_inv, sc_p1).unwrap();
+        hb.output(normed, HookDtype::Bf16).unwrap();
+        let gr_prog = hb.finish().unwrap();
+
+        let gr_x: Vec<f32> = (0..gr_ways).flat_map(|_| [1.0f32, 1.0, 3.0, 5.0]).collect();
+        let gr_sc = vec![0.0f32; gr_wcols];
+        let mat_norm_spec = RowNormSpec {
+            target_sm: TargetSm::Sm103a,
+            kind: RowNormKind::RmsNorm,
+            io_dtype: ReductionIoDType::Bf16,
+            residual: ResidualMode::None,
+            gate_form: GateForm::None,
+            gate_activation: GateActivation::Silu,
+            epilogue: RowNormEpilogue::Plain,
+            has_weight: true,
+            has_bias: false,
+            weight_offset: true,
+            after_cast: false,
+            inverse_rounded: false,
+            weight_first: false,
+            weight_period: gr_ways as u32,
+            inject_group_size: 1,
+            has_stream_cotangent: false,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 64,
+            row_width_hint: gr_cols as u32,
+        };
+        let mat_norm = emit_row_norm_fwd_ptx_with_operands(
+            mat_norm_spec,
+            RowNormOperands::default(),
+            facts,
+        )
+        .unwrap();
+        let mat_norm_res = run_ptx_grid(
+            &mat_norm.ptx_text,
+            [gr_ways as u32, 1],
+            mat_norm.threads_per_block,
+            mat_norm.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_y", ParamVal::Buf(1)),
+                ("p_stat0", ParamVal::Buf(2)),
+                ("p_w", ParamVal::Buf(3)),
+                ("p_rows", ParamVal::U32(gr_ways as u32)),
+                ("p_cols", ParamVal::U32(gr_cols as u32)),
+                ("p_eps", ParamVal::U32(0.0f32.to_bits())),
+            ],
+            vec![
+                bf16_bytes(&gr_x),
+                vec![0u8; gr_wcols * 2],
+                vec![0u8; gr_ways * 4],
+                bf16_bytes(&gr_sc),
+            ],
+        );
+        let mat_y_bytes = mat_norm_res.buffers[1].clone();
+        let gr_inv_bytes: Vec<u8> = vec![1.0f32 / 3.0; gr_ways]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+
+        for &(run_cols, up_dt, out_dt) in &[
+            (0u32, ReductionIoDType::F32, ReductionIoDType::F32),
+            (2u32, ReductionIoDType::F32, ReductionIoDType::F32),
+            (0u32, ReductionIoDType::Bf16, ReductionIoDType::Bf16),
+        ] {
+            let gr_spec = GatedReadSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                up_dtype: up_dt,
+                out_dtype: out_dt,
+                ways: gr_ways as u32,
+                run_cols,
+                backward: false,
+                has_other: false,
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: 64,
+                row_width_hint: gr_cols as u32,
+            };
+            let plain_gr = emit_gated_read_ptx_with_facts(
+                gr_spec,
+                GatedReadHooks::default(),
+                facts,
+            )
+            .unwrap();
+            let fused_gr = emit_gated_read_ptx_with_facts(
+                gr_spec,
+                GatedReadHooks { streams_prologue: Some(&gr_prog), cotangent: None },
+                facts,
+            )
+            .unwrap();
+            let up_bytes = if matches!(up_dt, ReductionIoDType::F32) {
+                vec![0u8; gr_rows * gr_wcols * 4]
+            } else {
+                bf16_bytes(&vec![0.0f32; gr_rows * gr_wcols])
+            };
+            let out_bytes = gr_rows * gr_cols * (out_dt.element_bytes() as usize);
+            let plain_res = run_ptx_grid(
+                &plain_gr.ptx_text,
+                [gr_rows as u32, 1],
+                plain_gr.threads_per_block,
+                plain_gr.smem_bytes,
+                &[
+                    ("p_up", ParamVal::Buf(0)),
+                    ("p_streams", ParamVal::Buf(1)),
+                    ("p_out", ParamVal::Buf(2)),
+                    ("p_rows", ParamVal::U32(gr_rows as u32)),
+                    ("p_cols", ParamVal::U32(gr_cols as u32)),
+                ],
+                vec![up_bytes.clone(), mat_y_bytes.clone(), vec![0u8; out_bytes]],
+            );
+            let fused_res = run_ptx_grid(
+                &fused_gr.ptx_text,
+                [gr_rows as u32, 1],
+                fused_gr.threads_per_block,
+                fused_gr.smem_bytes,
+                &[
+                    ("p_up", ParamVal::Buf(0)),
+                    ("p_streams", ParamVal::Buf(1)),
+                    ("p_hook_a0", ParamVal::Buf(2)),
+                    ("p_hook_a1", ParamVal::Buf(3)),
+                    ("p_out", ParamVal::Buf(4)),
+                    ("p_rows", ParamVal::U32(gr_rows as u32)),
+                    ("p_cols", ParamVal::U32(gr_cols as u32)),
+                ],
+                vec![
+                    up_bytes,
+                    bf16_bytes(&gr_x),
+                    gr_inv_bytes.clone(),
+                    bf16_bytes(&gr_sc),
+                    vec![0u8; out_bytes],
+                ],
+            );
+            assert_eq!(
+                fused_res.buffers[4], plain_res.buffers[2],
+                "gated_read streams_prologue must match materialized row_norm_fwd->gated_read bit-for-bit (run_cols={run_cols}, up={up_dt:?}, out={out_dt:?})"
+            );
+            if matches!(out_dt, ReductionIoDType::F32) {
+                let got_f32 = read_f32s(&fused_res.buffers[4]);
+                assert_eq!(
+                    got_f32[0],
+                    171.0_f32 / 1024.0,
+                    "expected BF16-rounded 1/3 * 0.5 = 171/1024 = 0.1669921875 (not unrounded 1/6), got {}",
+                    got_f32[0]
+                );
+            }
+        }
     }
 
     #[test]

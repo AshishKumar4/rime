@@ -23,6 +23,7 @@ import Rime.Graph.Agree
 import Rime.Ptx.Ir
 import Rime.Ptx.Descriptors
 import Rime.Ptx.Legalize
+import Rime.Ptx.Streaming
 import Rime.Ptx.Reduction
 import Rime.Ptx.Rows
 import Rime.Ptx.Gemm
@@ -670,6 +671,9 @@ def guarantees : List Guarantee := [
     domain := "every string: exact NVIDIA PTX ISA §4.4 identifier decision procedure"
     trusts := [`core.str.Str.as_bytes, `core.num.U8.is_ascii_alphabetic,
       `core.num.U8.is_ascii_alphanumeric] },
+  { entry := `rime_ptx.codegen.loops.stream_waves,
+    proof := `Rime.Ptx.stream_waves_spec
+    domain := "positive SM count and rate denominator, every latency and rate numerator: least whole waves covering the bandwidth-delay product with four 16-byte loads in flight per thread" },
   { entry := `rime_ptx.codegen.legalize.isa_family_for,
     proof := `Rime.Ptx.isa_family_for_spec
     domain := "every TargetSm: exact NVIDIA ISA family without silently promoting non-arch-accelerated SM90+/SM100+/SM120+" },
