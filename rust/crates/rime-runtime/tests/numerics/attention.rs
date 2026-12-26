@@ -1118,7 +1118,8 @@ fn surface_spec(
     // Heads wider than 128 take tiles as the planner has them with `mma.sync`, whose shared memory holds as many stages as
     // it does: a backward's 32 rows, four column groups of warps taking each gradient's columns in parts.
     let wide_heads = call.width.max(call.value_width) > 128 && !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma);
-    let planned = || {
+    // The planner's tile, or its stages of a tile of `tile` queries and keys.
+    let planned = |tile: u32| {
         let kind = match direction {
             AttentionDirection::Forward => AttentionScheduleKind::PrefillForward,
             AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq => AttentionScheduleKind::PrefillBackward,
@@ -1130,6 +1131,8 @@ fn surface_spec(
             head_dim: call.width as u32,
             value_dim: call.value_width as u32,
             softcap,
+            requested_block_q: tile,
+            requested_block_kv: tile,
             ..request(kind, call.queries, call.heads)
         };
         let plan = derive_attention_plan(req, NvidiaTargetFacts::for_sm(target_sm).unwrap()).unwrap();
@@ -1138,7 +1141,10 @@ fn surface_spec(
     let [block_q, block_kv, cluster_ctas, stages] = match (target_sm, direction) {
         (TargetSm::Sm100a | TargetSm::Sm103a, AttentionDirection::Forward) if pair => [256, 128, 2, 2],
         (TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm90a, AttentionDirection::Forward) => [128, 64, 1, 2],
-        _ if wide_heads => planned(),
+        _ if wide_heads => planned(0),
+        // A backward's tile of 64 queries and keys, at the stages its shared memory holds: Hopper's of heads 256 wide
+        // beside its tile of `dQ` (`bwd::reduces_dq`), one.
+        (_, AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq) => planned(64),
         _ => [64, 64, 1, 2],
     };
     AttentionCodegenSpec {
