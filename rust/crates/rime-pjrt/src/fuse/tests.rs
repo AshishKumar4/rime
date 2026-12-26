@@ -1850,6 +1850,48 @@ fn a_split_projection_keeps_the_device_busy_through_its_merge() {
     }
 }
 
+/// A cold projection much larger than L2 must cover the pinned bandwidth-delay product.
+/// The launched grid should remain within one split of the first whole wave count
+/// meeting that bound. Rounding a split's depth may leave one shorter piece.
+#[test]
+fn streaming_columns_keep_a_full_window_in_flight() {
+    use rime_facts::{bounds::SkuBounds, catalog::pinned_facts_for, quote::sku_of};
+    for (major, minor) in [(9, 0), (10, 0), (10, 3)] {
+        let mut device = DeviceTarget { sm_major: major, sm_minor: minor, ..B200 };
+        let sm = device.to_target_sm().unwrap();
+        let part = pinned_facts_for(sku_of(sm).unwrap()).unwrap();
+        let caps = SkuBounds::from_facts(part).unwrap();
+        device.sm_count = caps.sms;
+        device.l2_bytes = part.l2_bytes.unwrap() as u64;
+        let target = Target { device: Some(device), devices: vec![0], ..Target::default() };
+        let (k, n) = (4096, 24576);
+        let mut maker = Maker::new(22);
+        let x = maker.param(Element::Bf16, &[1, k]);
+        let w = maker.param(Element::Bf16, &[k, n]);
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
+        let y = maker.op(0, Op::Dot(dot), &[x, w], (Element::Bf16, &[1, n]));
+        let plan = compile(maker.returns(&[y]), &Options::default(), &target).unwrap();
+        let [product, merge] = &plan.steps[..] else { panic!("a split product") };
+        let grid = |step: &Step| {
+            let Action::Launch(kernel) = &step.action else { panic!("a kernel") };
+            let launch = &kernel.launches[0];
+            let abi = &launch.code.abi;
+            let bound = abi.eval_launch(launch.code.target, &launch.args, &launch.rets, &[], None).unwrap();
+            u64::from(bound.grid()[0]) * u64::from(abi.required_block[0])
+        };
+        let parallel = Parallelism::of(&loops::facts(&device).unwrap()).unwrap();
+        let active = grid(product);
+        let required = parallel.stream_threads(k * n * 2).unwrap();
+        let rate = caps.dram.unwrap().capacity.rate;
+        let covers = |threads: u64| u128::from(threads) * 16 * 4 * rate.cycles
+            >= u128::from(part.dram_latency.unwrap()) * rate.units;
+        assert!(covers(active));
+        assert!(!covers(required - BLOCK * u64::from(caps.sms)));
+        assert!((required..required + n / 8).contains(&active), "{sm:?} {active} vs {required}");
+        assert_eq!(grid(merge), n);
+    }
+}
+
 /// A grid of full vectors can occupy a smaller part of the same architecture while leaving SMs idle
 /// on the larger one. The emitted launch must agree with the thread count used by fusion on each.
 #[test]
@@ -1870,7 +1912,8 @@ fn column_vectors_use_the_devices_own_processor_count() {
         let device = launch.kernel.module.target_sm;
         let run = abi.eval_launch(device, &launch.args, &launch.rets, &[], None).unwrap();
         let threads = u64::from(run.grid()[0]) * u64::from(abi.required_block[0]);
-        assert_eq!(threads, op.steps(u64::from(sm_count) * 2048).unwrap());
+        let parallel = Parallelism::of(&loops::facts(&target).unwrap()).unwrap();
+        assert_eq!(threads, op.steps(parallel).unwrap());
         threads
     };
     assert!(grid_threads(114) < grid_threads(132));
