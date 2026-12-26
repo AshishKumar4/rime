@@ -6645,7 +6645,7 @@ mod tests {
                 tensor(Dtype::F32, &[16, 96], false),
             ],
             attrs: vec![
-                ("kind".into(), AttrValue::Str("rms".into())),
+                ("kind".into(), AttrValue::Str("rmsnorm".into())),
                 ("has_weight".into(), AttrValue::Bool(true)),
                 ("row_width_hint".into(), AttrValue::I64(128)),
                 ("threads_per_block".into(), AttrValue::I64(128)),
