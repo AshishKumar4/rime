@@ -1294,10 +1294,10 @@ fn pick_qsa_tc(
     if let Some((bq, bkv, smem, tmem)) = pick_qsa_tc_tile(req, facts, is_bwd, full) {
         return Some(deepen_qsa(req, facts, is_bwd, full, bq, bkv, smem, tmem));
     }
-    if full > 2 {
-        if let Some((bq, bkv, smem, tmem)) = pick_qsa_tc_tile(req, facts, is_bwd, 2) {
-            return Some(deepen_qsa(req, facts, is_bwd, 2, bq, bkv, smem, tmem));
-        }
+    if full > 2
+        && let Some((bq, bkv, smem, tmem)) = pick_qsa_tc_tile(req, facts, is_bwd, 2)
+    {
+        return Some(deepen_qsa(req, facts, is_bwd, 2, bq, bkv, smem, tmem));
     }
     if let Some((bq, bkv, smem, tmem)) = pick_qsa_tc_tile(req, facts, is_bwd, 1) {
         return Some((1, bq, bkv, smem, tmem));
