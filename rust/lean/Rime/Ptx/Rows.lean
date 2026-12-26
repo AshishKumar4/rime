@@ -685,9 +685,9 @@ private theorem sinkhorn_work_spec
   apply WP.spec_bind hstride
   intro stride hs_pos
   simp only [lift, bind_ok]
-  step as ⟨i3, _⟩
+  step as ⟨i3⟩
   step as ⟨i4, _⟩
-  step as ⟨i5, _⟩
+  step as ⟨i5⟩
   step
 
 private theorem sinkhorn_ckpt_budget_body_spec
@@ -723,10 +723,10 @@ private theorem sinkhorn_ckpt_budget_body_spec
     · simp only [hlt, ↓reduceIte]
       have hbs_le : base_smem.val ≤ cta_smem.val := by scalar_tac
       step as ⟨avail, _⟩
-      step as ⟨work, _⟩
+      step as ⟨work⟩
       simp only [lift, bind_ok]
-      step as ⟨i1, _⟩
-      step as ⟨i2, _⟩
+      step as ⟨i1⟩
+      step as ⟨i2⟩
       have hpick :
           (if i1 ≤ i2 then ok (UScalar.cast .U64 c, work, avail)
            else ok (best_c, best_work, best_avail)) ⦃ _ => True ⦄ := by
@@ -758,6 +758,7 @@ private theorem sinkhorn_ckpt_budget_loop0_spec
     (fun s => 2 ≤ s.2.2.2.val ∧ s.2.2.2.val ≤ 17)
   · rintro ⟨bc, bw, ba, c'⟩ ⟨hlo, hhi⟩
     simp only at hlo hhi
+    dsimp only
     unfold codegen.rows.plan.sinkhorn_ckpt_budget_loop0.body
     exact sinkhorn_ckpt_budget_body_spec
       iters base_smem per_ckpt_smem max_smem max_ctas rounds bc bw ba c'
@@ -781,6 +782,7 @@ private theorem sinkhorn_ckpt_budget_loop1_spec
     (fun s => 2 ≤ s.2.2.2.val ∧ s.2.2.2.val ≤ 17)
   · rintro ⟨bc, bw, ba, c'⟩ ⟨hlo, hhi⟩
     simp only at hlo hhi
+    dsimp only
     unfold codegen.rows.plan.sinkhorn_ckpt_budget_loop1.body
     exact sinkhorn_ckpt_budget_body_spec
       iters base_smem per_ckpt_smem max_smem max_ctas rounds bc bw ba c'
@@ -873,7 +875,7 @@ private theorem sinkhorn_ckpt_budget_spec
     have hr_le : (UScalar.cast .U64 i).val ≤ U32.max := by
       have : i.val ≤ U32.max := by scalar_tac
       omega
-    step as ⟨best_work, _⟩
+    step as ⟨best_work⟩
     apply WP.spec_bind (hloop_fn max_ctas1 (UScalar.cast .U64 i) best_work hmax_le hr_pos hr_le)
     intro best_avail _
     by_cases hba : best_avail ≤ full_avail
