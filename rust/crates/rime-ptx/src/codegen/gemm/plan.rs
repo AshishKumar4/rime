@@ -11,7 +11,7 @@ use crate::codegen::ir::{MmaDType, SwizzleMode, checked_align_up};
 use crate::codegen::legalize::{
     IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts, dtype_supported_on,
 };
-use rime_facts::work::{finished_parts, split_parts};
+use rime_facts::work::{finished_parts, split_parts, split_parts_at_most};
 use rime_schedule::plan::snake_band;
 
 /// Maximum ring stages bounded by the 32-bit phase mask (`%r_fpar_mask`).
@@ -1991,6 +1991,7 @@ fn derive_plan_splits_and_ctas(
     tiles_n: u32,
     k_tiles: u32,
     output_steps: u32,
+    stage_split_cap: bool,
 ) -> Result<(u32, u32), GemmPlanError> {
     let outputs = (tiles_m as u64 * tiles_n as u64).saturating_mul(req.groups as u64);
     let may_split = gemm_splits_k(req, exec_family);
@@ -2000,7 +2001,18 @@ fn derive_plan_splits_and_ctas(
     } else if pays {
         // Each group has its own share of the rows a `tgmm` sums over.
         let steps = if req.groups > 1 { (k_tiles - 1) / req.groups + 1 } else { k_tiles };
-        split_parts(outputs, steps, output_steps, 0, facts.multiprocessors / cluster_ctas)
+        let wave = facts.multiprocessors / cluster_ctas;
+        let cap_splits = stage_split_cap && req.requested_stages > 1;
+        if cap_splits {
+            let cap = if steps >= req.requested_stages {
+                (steps - 1) / (req.requested_stages - 1)
+            } else {
+                1
+            };
+            split_parts_at_most(outputs, steps, output_steps, 0, wave, cap)
+        } else {
+            split_parts(outputs, steps, output_steps, 0, wave)
+        }
     } else {
         1
     };
@@ -2353,6 +2365,7 @@ fn gemm_grid(
     tile: (u32, u32, u32),
     cluster_ctas: u32,
     persistent: bool,
+    stage_split_cap: bool,
 ) -> Result<(u32, u32, u32), GemmPlanError> {
     let (tile_m, tile_n, tile_k) = tile;
     let is_tgmm = req.kind.is_tgmm();
@@ -2371,6 +2384,7 @@ fn gemm_grid(
         tiles_n,
         k_tiles,
         output_steps(req.dtype, tile_m, tile_n, tile_k),
+        stage_split_cap,
     )?;
     // Blocks take a tile each, or as many as are at work share all tiles.
     let launches = if persistent && !req.uses_clc {
@@ -2510,26 +2524,35 @@ const fn gemm_uses_mbarrier(exec_family: NvidiaIsaFamily, loaded: GemmRows) -> b
         && loaded.b_tma)
 }
 
-/// Maximum stages a ring that resets at stage 0 per tile can ever occupy when a packed read
-/// prologue pins `K = Fixed(req.k)` in `FormalKernelAbi`: `max(1, ceil(ceil(req.k / tile_k) / div))`
-/// (with `div = splits` on Dense Split-K, else `1`) when `tile_k > 0`, the ring resets per tile
-/// (`!uses_mbarrier || !persistent`), the kernel is not `GroupedTgmm`, and either operand is
-/// `RawOperand::Packed`, else `0` (unbounded). Applies to both auto and explicit stage requests so
-/// planning rejects unreachable stage counts instead of failing `live-buffers` at emission.
-fn pinned_ring_k_cap(
+/// Whether the CTA's staged operand ring streams across persistent tiles instead of resetting to slot 0 per tile.
+const fn ring_streams_across_tiles(
     req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
     persistent: bool,
     uses_mbarrier: bool,
+) -> bool {
+    persistent && (uses_mbarrier || copies_beside(req, exec_family))
+}
+
+/// Maximum stages a ring that resets at stage 0 per tile can ever occupy when a packed read
+/// prologue pins `K = Fixed(req.k)` in `FormalKernelAbi`: `max(1, ceil(ceil(req.k / tile_k) / div))`
+/// (with `div = splits` on Dense Split-K, else `1`) when `tile_k > 0`, the ring does NOT stream
+/// across tiles (`!streams_across_tiles`, i.e. neither a persistent mbarrier ring nor a persistent
+/// Ampere `copies_beside` streaming `WsRing`), the kernel is not `GroupedTgmm`, and either operand
+/// is `RawOperand::Packed`, else `0` (unbounded). Applies to both auto and explicit stage requests
+/// so planning rejects unreachable stage counts instead of failing `live-buffers` at emission.
+fn pinned_ring_k_cap(
+    req: GemmPlanRequest,
+    streams_across_tiles: bool,
     loaded: GemmRows,
     tile_k: u32,
     splits: u32,
 ) -> u32 {
-    if tile_k == 0 {
+    if tile_k == 0 || streams_across_tiles {
         return 0;
     }
-    let resets_per_tile = !uses_mbarrier || !persistent;
     let k_pinned = is_packed_raw(loaded.a_raw) || is_packed_raw(loaded.b_raw);
-    if !resets_per_tile || !k_pinned || req.kind.is_tgmm() {
+    if !k_pinned || req.kind.is_tgmm() {
         return 0;
     }
     let q = req.k / tile_k;
@@ -2662,12 +2685,14 @@ fn gemm_stages(
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     let uses_mbarrier = gemm_uses_mbarrier(exec_family, loaded);
+    let streams_across_tiles =
+        ring_streams_across_tiles(req, exec_family, persistent, uses_mbarrier);
     let base_max_stages = if uses_mbarrier {
         GEMM_MAX_STAGES
     } else {
         crate::codegen::prefetch::CP_ASYNC_PENDING + 1
     };
-    let k_cap = pinned_ring_k_cap(req, persistent, uses_mbarrier, loaded, tile_k, splits);
+    let k_cap = pinned_ring_k_cap(req, streams_across_tiles, loaded, tile_k, splits);
     let max_stages = if k_cap > 0 && k_cap < base_max_stages {
         k_cap
     } else {
@@ -2873,8 +2898,19 @@ fn plan_gemm_rows(
     if tile_k == 0 {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    let (splits, active_ctas, grid_block_n) =
-        gemm_grid(req, exec_family, facts, (tile_m, tile_n, tile_k), cluster_ctas, persistent)?;
+    let uses_mbarrier = gemm_uses_mbarrier(exec_family, loaded);
+    let streams = ring_streams_across_tiles(req, exec_family, persistent, uses_mbarrier);
+    let packed = is_packed_raw(loaded.a_raw) || is_packed_raw(loaded.b_raw);
+    let stage_split_cap = !streams && packed && req.kind.is_dense();
+    let (splits, active_ctas, grid_block_n) = gemm_grid(
+        req,
+        exec_family,
+        facts,
+        (tile_m, tile_n, tile_k),
+        cluster_ctas,
+        persistent,
+        stage_split_cap,
+    )?;
     let (stages, stage_stride_bytes, base_smem) = gemm_stages(
         req,
         exec_family,

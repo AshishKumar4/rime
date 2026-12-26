@@ -316,11 +316,19 @@ def guarantees : List Guarantee := [
     domain := "every blocks, each, joined, programs: u64 and wave_size, count: NonZeroU64 with blocks + each + \
       count in u64"
     trusts := readsNonZeroU64 },
+  { entry := `rime_facts.work.waved_spans_bounded, proof := `Rime.Facts.waved_spans_bounded_spec
+    domain := "every blocks, each, joined, programs, fewest, most: u64 with blocks + each + max(max(fewest, 1), most) \
+      in u64, and wave_size: NonZeroU64"
+    trusts := readsNonZeroU64 ++ [`clamped_ne_zero, `core.num.nonzero.NonZeroU64NonZeroU64Inner.MIN,
+      `core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_add] },
   { entry := `rime_facts.work.waved_spans, proof := `Rime.Facts.waved_spans_spec
     domain := "every blocks, each, joined, programs, fewest: u64 with blocks + each + max(fewest, 1, blocks) in \
       u64, and wave_size: NonZeroU64"
     trusts := readsNonZeroU64 ++ [`clamped_ne_zero, `core.num.nonzero.NonZeroU64NonZeroU64Inner.MIN,
       `core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_add] },
+  { entry := `rime_facts.work.split_parts_at_most, proof := `Rime.Facts.split_parts_at_most_spec
+    domain := "every outputs: u64 and steps, output_steps, joined, wave, max_parts: u32"
+    trusts := splitParts },
   { entry := `rime_facts.work.split_parts, proof := `Rime.Facts.split_parts_spec
     domain := "every outputs: u64 and steps, output_steps, joined, wave: u32"
     trusts := splitParts },

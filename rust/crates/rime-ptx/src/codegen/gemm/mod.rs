@@ -12981,6 +12981,87 @@ mod tests {
             ),
             "expected SmemBudgetExceeded for non-persistent packed split-K requested_stages=3 > 2"
         );
+
+        // Persistent Ampere `GroupedGmm` (`copies_beside == true`) streams its `WsRing` across
+        // tiles without resetting to slot 0, so `stages = 3` (> 2 K-tiles at K=256, tile_k=128)
+        // must remain admissible and pass `audit_protocol` / `LiveBuffers`.
+        let (grp_packing, grp_prog) = nvfp4_natural(true);
+        let grp_hooks = Hooks {
+            epilogue: None,
+            a: None,
+            b: Some(Read { stored: Stored::Packed(grp_packing), program: &grp_prog }),
+        };
+        let grp_spec = GroupedGemmSpec {
+            target_sm: TargetSm::Sm80,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::F32,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                gather_mode: GemmGatherMode::None,
+                m: 4096,
+                n: 512,
+                k: 256,
+                groups: 2,
+                accumulate: false,
+                tiled_scales: false,
+                persistent: true,
+                uses_pdl: false,
+                uses_clc: false,
+                accurate: false,
+                requested_tile_m: 64,
+                requested_tile_n: 64,
+                requested_tile_k: 128,
+                requested_stages: 3,
+                requested_splits: 1,
+            },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        let grp_call = GroupedCall { hooks: grp_hooks, ..GroupedCall::default() };
+        let grp_planned = plan_grouped_gmm_called(grp_spec, sm80, grp_call)
+            .expect("SM80 persistent copies_beside GroupedGmm must admit stages=3 across streaming tiles");
+        assert_eq!(grp_planned.launch_plan.unwrap().stages, 3);
+        let grp_emitted = emit_grouped_gmm_ptx_called(grp_spec, sm80, grp_call)
+            .expect("SM80 persistent copies_beside GroupedGmm stages=3 must pass LiveBuffers");
+        assert!(grp_emitted.smem_bytes <= sm80.max_smem_bytes);
+
+        // Non-persistent packed auto-split with explicit `requested_stages = 2` (`K=512`, `tile_k=64`,
+        // `k_tiles = 8`): unbounded auto-split would pick 8 splits (1 K-step each) and reject
+        // `requested_stages = 2`; constraining automatic split candidates selects 4 splits (2 K-steps
+        // each, cheapest valid option) while explicit `requested_splits = 8` still fails cleanly.
+        let auto_split_spec = Stage4GemmSpec {
+            req: GemmPlanRequest {
+                k: 512,
+                requested_splits: 0,
+                requested_stages: 2,
+                ..split_spec.req
+            },
+            ..split_spec
+        };
+        let auto_planned = plan_stage4_gemm_hooked(auto_split_spec, sm103, hooks)
+            .expect("auto-split must pick cheapest valid split count satisfying requested_stages=2");
+        let auto_lp = auto_planned.launch_plan.unwrap();
+        assert_eq!(auto_lp.splits, 4);
+        assert_eq!(auto_lp.stages, 2);
+        let auto_emitted = emit_stage4_gemm_ptx_hooked(auto_split_spec, sm103, hooks)
+            .expect("sm103 non-persistent packed auto-split=4 stages=2 must pass LiveBuffers");
+        assert!(auto_emitted.smem_bytes <= sm103.max_smem_bytes);
+        let explicit_conflict = Stage4GemmSpec {
+            req: GemmPlanRequest { requested_splits: 8, ..auto_split_spec.req },
+            ..auto_split_spec
+        };
+        assert!(
+            matches!(
+                plan_stage4_gemm_hooked(explicit_conflict, sm103, hooks),
+                Err(EmitError::Plan(GemmPlanError::SmemBudgetExceeded))
+            ),
+            "explicit requested_splits=8 with requested_stages=2 (> ceil(8/8)=1) must reject"
+        );
     }
 }
 
