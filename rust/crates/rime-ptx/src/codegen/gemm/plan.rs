@@ -2477,7 +2477,7 @@ fn gemm_tmem(
 
 /// The ring of a block: its stages, bytes from one to the next, and shared memory with its trailer
 /// (`gemm_stage_budget_of`), each stage `ring_stage_bytes`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::manual_range_contains)]
 fn gemm_ring(
     req: GemmPlanRequest,
     exec_family: NvidiaIsaFamily,
@@ -2739,7 +2739,7 @@ pub fn hopper_epilogue_slack_smem(max_smem_bytes: u32, base_smem: u32) -> u32 {
     }
     let resident = max_smem_bytes / base_smem;
     let per_cta = if resident <= 1 { max_smem_bytes } else { max_smem_bytes / resident };
-    if per_cta > base_smem { per_cta - base_smem } else { 0 }
+    #[allow(clippy::implicit_saturating_sub)] if per_cta > base_smem { per_cta - base_smem } else { 0 }
 }
 
 /// Plans a GEMM whose operands lie as `rows` says.
