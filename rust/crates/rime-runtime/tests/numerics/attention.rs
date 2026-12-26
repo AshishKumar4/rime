@@ -4,10 +4,10 @@ use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, GRADIENTS_MADE, AttentionScheduleKind,
     AttentionSurface, Bias, Carried, DecodeMergeSpec, checked_tile_cols, Dropout, FlashDecodeSpec, CodeKind, CodeScales, Codes, Gate, GateAct, KeyCache, KeySpans, Pages,
-    QsaAttentionSpec, QueryPrologue, Rope, RopePullback, Rounds, Sinks, derive_attention_plan, emit_attention_ptx, emit_decode_merge_ptx,
+    QueryPrologue, Rope, RopePullback, Rounds, Sinks, derive_attention_plan, emit_attention_ptx, emit_decode_merge_ptx,
     products_family, two_passes, emit_gathered_bias_sum,
     emit_flash_decode_direct_ptx,
-    emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx, emit_qsa_attention_fwd_ptx,
+    emit_flash_decode_split_kv_ptx,
 };
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
@@ -707,81 +707,27 @@ fn decoding_is_attention_whole_and_in_parts() {
     }
 }
 
-/// Documents of 130 tokens packed in a sequence, whose queries see only the keys of their own up to them, and back.
+/// Non-monotonic and negative document IDs packed across multiple tiles, exercising the CTA disjoint-doc interval
+/// skip in `surface.rs` (`emit_key_range` and `emit_query_range`) across both forward and two-pass backward.
 #[test]
 fn attention_keeps_packed_documents_apart_and_goes_back() {
     let (gpu, mut stream, target_sm) = device();
-    let document = |token: usize| token / 130;
-    let all = [(QUERIES, 1), (KEYS, 2), (KEYS, 5), (QUERIES, 7)].map(|(count, seed)| (count, rows(count, seed)));
-    // Heads come after the tokens here.
-    let [q, k, v, cotangent] = (all.each_ref()).map(|(count, values)| {
-        let by_token = exchanged(values, HEADS, *count, HEAD_DIM);
-        upload(&gpu, &mut stream, &sizes(&[1, *count, HEADS, HEAD_DIM]), &by_token)
-    });
-    let [of_query, of_key] = [QUERIES, KEYS].map(|count| {
-        let documents: Vec<i32> = (0..count).map(|token| document(token) as i32).collect();
-        gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[1, count]), &documents).unwrap()
-    });
-    let wide = all.map(|(_, values)| wide(&values));
-    let (weights, expected_sums) =
-        weights(&wide[0], &wide[1], |query, key| key <= query && document(key) == document(query));
-    let expected = product(&weights, &wide[2], KEYS, HEAD_DIM);
-    let spec = |kind| QsaAttentionSpec {
-        target_sm,
-        io_dtype: ReductionIoDType::Bf16,
-        req: AttentionPlanRequest {
-            mask: AttentionMask::Causal,
-            has_doc_ids: true,
-            ..request(kind, QUERIES, HEADS)
-        },
+    let call = Call { layout: AttentionLayout::Bshd, batch: 1, heads: HEADS, kv_heads: HEADS, queries: QUERIES, keys: KEYS, width: HEAD_DIM, value_width: HEAD_DIM };
+    let document = |token: usize| -> i32 {
+        if token < 90 { 10 } else if token < 190 { -5 } else if token < 280 { 3 } else { -100 }
     };
-    let by_token = sizes(&[1, QUERIES, HEADS, HEAD_DIM]);
-    let output = gpu.zeros(&mut stream, BufferDType::Bf16, &by_token).unwrap();
-    let sums = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[1, HEADS, QUERIES])).unwrap();
-    let forward = emit_qsa_attention_fwd_ptx(spec(AttentionScheduleKind::QsaForward)).unwrap();
-    let launch = load(&gpu, &forward).launch(
-        &[&q, &k, &v, &of_query, &of_key],
-        &[&output, &sums],
-        &[scale_log2e(), NO_CAP],
-    );
-    stream.run(launch.unwrap()).unwrap();
-    let by_head = |values: Vec<f32>, count: usize| exchanged(&values, count, HEADS, HEAD_DIM);
-    assert_near("outputs", &by_head(values(&mut stream, &output), QUERIES), &expected, 0.01);
-    assert_near("sums", &values(&mut stream, &sums), &expected_sums, 1e-4);
-
-    let (_, expected) = gradients(&weights, wide.each_ref().map(|values| &values[..]));
-    let dq = gpu.zeros(&mut stream, BufferDType::Bf16, &by_token).unwrap();
-    let [dk, dv] = [(); 2]
-        .map(|()| gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[1, KEYS, HEADS, HEAD_DIM])).unwrap());
-    let back = emit_qsa_attention_bwd_ptx(spec(AttentionScheduleKind::QsaBackward)).unwrap();
-    let launch = load(&gpu, &back).launch(
-        &[&q, &k, &v, &output, &cotangent, &sums, &of_query, &of_key, &dk, &dv],
-        &[&dq, &dk, &dv],
-        &[scale_log2e(), NO_CAP],
-    );
-    stream.run(launch.unwrap()).unwrap();
-    let results = [("dq", &dq, QUERIES), ("dk", &dk, KEYS), ("dv", &dv, KEYS)];
-    for ((name, got, count), want) in results.into_iter().zip(&expected) {
-        assert_near(name, &by_head(values(&mut stream, got), count), want, 0.02);
-    }
-}
-
-/// Q-stationary attention of heads 256 wide (Qwen4's QSA) back over partial tiles of queries and keys, on the device's
-/// tensor cores wherever a tile of them fits (`qsa_backward_takes_heads_256_wide_on_hopper_and_ampere`): every gradient.
-#[test]
-fn qsa_attention_goes_back_over_heads_256_wide() {
-    let (gpu, mut stream, target_sm) = device();
-    let call = Call { layout: AttentionLayout::Bshd, batch: 1, heads: 4, kv_heads: 2, queries: 130, keys: 200, width: 256, value_width: 256 };
-    let (h, hk, d) = (call.heads, call.kv_heads, call.width);
-    let [q_host, k_host, v_host, cotangent] =
-        [(call.queries * h, 1), (call.keys * hk, 2), (call.keys * hk, 5), (call.queries * h, 9)].map(|(rows, seed)| filled(rows * d, seed));
-    let sees = |_: usize, _: usize, _: usize| true;
+    let q_host = filled(call.queries * HEADS * HEAD_DIM, 1);
+    let k_host = filled(call.keys * HEADS * HEAD_DIM, 2);
+    let v_host = filled(call.keys * HEADS * HEAD_DIM, 5);
+    let cotangent_host = filled(call.queries * HEADS * HEAD_DIM, 7);
+    let (q_wide, k_wide, v_wide) = (wide(&q_host), wide(&k_host), wide(&v_host));
+    let sees = |_: usize, query: usize, key: usize| key <= query && document(key) == document(query);
     let reference = Reference {
         call,
         sees: &sees,
         initial: &|_, _, _| None,
-        values: &wide(&v_host),
-        value_heads_width: d,
+        values: &v_wide,
+        value_heads_width: HEAD_DIM,
         bias: &|_, _, _, _| 0.0,
         fill: None,
         cap: None,
@@ -789,34 +735,55 @@ fn qsa_attention_goes_back_over_heads_256_wide() {
         scales: &|_, _, _, _| 1.0,
         rounds: None,
     };
-    let (weights, out, sums) = reference.forward(&wide(&q_host), &wide(&k_host));
-    // The output as the forward stores it.
-    let out: Vec<f64> = out.iter().map(|x| bf16(*x)).collect();
-    let (_, expected, _) = reference.backward([&wide(&q_host), &wide(&k_host)], (&weights, &out), &wide(&cotangent));
-    let req = AttentionPlanRequest {
-        seq_kv: call.keys as u32,
-        num_kv_heads: hk as u32,
-        head_dim: d as u32,
-        value_dim: d as u32,
-        ..request(AttentionScheduleKind::QsaBackward, call.queries, h)
+    let (weights, expected_out, expected_sums) = reference.forward(&q_wide, &k_wide);
+    let expected_out_bf16: Vec<f64> = expected_out.iter().map(|x| bf16(*x)).collect();
+    let (along, [exp_dq, exp_dk, exp_dv], _) =
+        reference.backward([&q_wide, &k_wide], (&weights, &expected_out_bf16), &wide(&cotangent_host));
+
+    let q = upload(&gpu, &mut stream, &call.dims(HEADS, call.queries, HEAD_DIM), &q_host);
+    let k = upload(&gpu, &mut stream, &call.dims(HEADS, call.keys, HEAD_DIM), &k_host);
+    let v = upload(&gpu, &mut stream, &call.dims(HEADS, call.keys, HEAD_DIM), &v_host);
+    let d_out = upload(&gpu, &mut stream, &call.dims(HEADS, call.queries, HEAD_DIM), &cotangent_host);
+    // Full-sequence runs `[0, keys)` so ONLY CTA disjoint-doc interval skipping (`spans.ids`) narrows walked tiles.
+    let spans_data = Spans {
+        starts: vec![0i32; call.queries],
+        ends: vec![call.keys as i32; call.queries],
+        query_ids: (0..call.queries).map(document).collect(),
+        key_ids: (0..call.keys).map(document).collect(),
+        bits: Vec::new(),
     };
-    let [q, k, v, o, d_out] = [
-        (h, call.queries, &q_host),
-        (hk, call.keys, &k_host),
-        (hk, call.keys, &v_host),
-        (h, call.queries, &laid(call, &out, d).iter().map(|x| *x as f32).collect::<Vec<f32>>()),
-        (h, call.queries, &cotangent),
-    ]
-    .map(|(heads, tokens, values)| upload(&gpu, &mut stream, &call.dims(heads, tokens, d), values));
-    let lse = gpu.from_host(&mut stream, BufferDType::F32, &call.stats(), &sums.iter().map(|x| *x as f32).collect::<Vec<_>>()).unwrap();
-    let dq = gpu.zeros(&mut stream, BufferDType::Bf16, &call.dims(h, call.queries, d)).unwrap();
-    let [dk, dv] = [(); 2].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &call.dims(hk, call.keys, d)).unwrap());
-    let back = emit_qsa_attention_bwd_ptx(QsaAttentionSpec { target_sm, io_dtype: ReductionIoDType::Bf16, req }).unwrap();
-    let scale = Scalar::F32((scale_of(d) * std::f64::consts::LOG2_E) as f32);
-    let launch = load(&gpu, &back).launch(&[&q, &k, &v, &o, &d_out, &lse, &dk, &dv], &[&dq, &dk, &dv], &[scale, NO_CAP]);
-    stream.run(launch.unwrap()).unwrap();
-    for ((name, got), want) in [("dq", &dq), ("dk", &dk), ("dv", &dv)].into_iter().zip(&expected) {
-        assert_near(name, &values(&mut stream, got), want, 0.02);
+    let spans_form = KeySpans { runs: 1, ids: true, bits: false };
+    let span_tensors = span_operands(&gpu, &mut stream, call, spans_form, &spans_data);
+    let surface = AttentionSurface { layout: call.layout, spans: Some(spans_form), ..AttentionSurface::default() };
+    let scale = Scalar::F32((scale_of(HEAD_DIM) * std::f64::consts::LOG2_E) as f32);
+
+    let output = gpu.zeros(&mut stream, BufferDType::Bf16, &call.dims(HEADS, call.queries, HEAD_DIM)).unwrap();
+    let lse = gpu.zeros(&mut stream, BufferDType::F32, &call.stats()).unwrap();
+    let lse_tail = gpu.zeros(&mut stream, BufferDType::F32, &call.stats()).unwrap();
+    let fwd = load(&gpu, &surface_kernel(target_sm, AttentionDirection::Forward, call, (surface, false), false));
+    let mut fwd_args = vec![q.clone(), k.clone(), v.clone()];
+    fwd_args.extend(span_tensors.iter().cloned());
+    let fwd_refs: Vec<&Tensor> = fwd_args.iter().collect();
+    stream.run(fwd.launch(&fwd_refs, &[&output, &lse, &lse_tail], &[scale]).unwrap()).unwrap();
+    assert_near("outputs", &values(&mut stream, &output), &laid(call, &expected_out, HEAD_DIM), 0.01);
+    assert_near("sums", &values(&mut stream, &lse), &expected_sums, 1e-4);
+
+    // Backward: two-pass deterministic (`BackwardDq` walks keys via `emit_key_range`, `BackwardDkvDq` walks queries
+    // via `emit_query_range`), verifying BOTH disjoint-doc skip paths end-to-end.
+    let bwd_surface = AttentionSurface { deterministic: true, ..surface };
+    let delta_buf = gpu.from_host(&mut stream, BufferDType::F32, &call.stats(), &along.iter().map(|x| *x as f32).collect::<Vec<_>>()).unwrap();
+    let dq = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(HEADS, call.queries, HEAD_DIM)).unwrap();
+    let dk = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(HEADS, call.keys, HEAD_DIM)).unwrap();
+    let dv = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(HEADS, call.keys, HEAD_DIM)).unwrap();
+    let mut bwd_args = vec![q, k, v, d_out, lse, lse_tail, delta_buf];
+    bwd_args.extend(span_tensors);
+    let bwd_refs: Vec<&Tensor> = bwd_args.iter().collect();
+    let dq_pass = load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDq, call, (bwd_surface, false), false));
+    let dkv_pass = load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDkvDq, call, (bwd_surface, false), false));
+    stream.run(dq_pass.launch(&bwd_refs, &[&dq], &[scale]).unwrap()).unwrap();
+    stream.run(dkv_pass.launch(&bwd_refs, &[&dk, &dv], &[scale]).unwrap()).unwrap();
+    for ((name, got), want) in [("dq", &dq), ("dk", &dk), ("dv", &dv)].into_iter().zip([exp_dq, exp_dk, exp_dv]) {
+        assert_near(name, &values(&mut stream, got), &want, 0.02);
     }
 }
 

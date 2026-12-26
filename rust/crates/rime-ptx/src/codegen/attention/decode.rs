@@ -124,7 +124,7 @@ pub fn emit_flash_decode_split_kv_ptx(
 }
 
 /// Emission-free ISA plan, launch geometry, and formal launch ABI shared by Stage 4 FlashDecoding
-/// and QSA attention plan-only admission and compile-time PTX emission.
+/// and FlashDecoding plan-only admission and compile-time PTX emission.
 #[derive(Debug, Clone)]
 pub struct PlannedAttentionKernel {
     pub target_sm: TargetSm,
@@ -1179,7 +1179,7 @@ pub(super) fn tiles_in_window(mask: AttentionMask, rows: u32, tile: u64) -> u32 
 
 
 /// Shared Table-139 2-row post-mask online softmax + register O rescale + register-resident P
-/// packing reused across both FlashDecoding (`decode.rs`) and Tensor-Core QSA (`qsa.rs`).
+/// packing for FlashDecoding (`decode.rs`).
 pub(super) fn emit_tc_two_row_post_mask_softmax_and_pack_p(
     body: &mut Vec<String>,
     s_groups: u32,
@@ -1725,11 +1725,6 @@ pub fn emit_decode_merge_ptx_with_facts(
 mod plan_only_tests {
     use super::*;
     use crate::codegen::ir::MmaDType;
-    use crate::codegen::attention::qsa::{
-        QsaAttentionSpec, emit_qsa_attention_bwd_ptx_with_facts,
-        emit_qsa_attention_fwd_ptx_with_facts, plan_qsa_attention_bwd_with_facts,
-        plan_qsa_attention_fwd_with_facts,
-    };
 
     fn assert_planned_attention_matches_emitted(
         label: &str,
@@ -1755,7 +1750,7 @@ mod plan_only_tests {
     }
 
     #[test]
-    fn planned_decode_and_qsa_match_emitted_and_honor_facts() {
+    fn planned_decode_matches_emitted_and_honors_facts() {
         let sm = TargetSm::Sm100a;
         let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
         let other_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
@@ -1851,49 +1846,9 @@ mod plan_only_tests {
             &emit_decode_merge_ptx_with_facts(merge_spec, facts).unwrap(),
         );
 
-        let qsa_fwd_spec = QsaAttentionSpec {
-            target_sm: sm,
-            io_dtype: ReductionIoDType::Bf16,
-            req: AttentionPlanRequest {
-                kind: AttentionScheduleKind::QsaForward,
-                seq_q: 64,
-                seq_kv: 64,
-                num_q_heads: 4,
-                num_kv_heads: 2,
-                has_doc_ids: true,
-                requested_splits: 0,
-                ..base_req
-            },
-        };
-        let qsa_fwd_plan = plan_qsa_attention_fwd_with_facts(qsa_fwd_spec, facts).unwrap();
-        let qsa_fwd_emit = emit_qsa_attention_fwd_ptx_with_facts(qsa_fwd_spec, facts).unwrap();
-        assert_planned_attention_matches_emitted("qsa_fwd", &qsa_fwd_plan, &qsa_fwd_emit);
-        assert!(plan_qsa_attention_fwd_with_facts(qsa_fwd_spec, other_facts).is_err());
-
-        let qsa_bwd_spec = QsaAttentionSpec {
-            req: AttentionPlanRequest {
-                kind: AttentionScheduleKind::QsaBackward,
-                ..qsa_fwd_spec.req
-            },
-            ..qsa_fwd_spec
-        };
-        let qsa_bwd_plan = plan_qsa_attention_bwd_with_facts(qsa_bwd_spec, facts).unwrap();
-        let qsa_bwd_emit = emit_qsa_attention_bwd_ptx_with_facts(qsa_bwd_spec, facts).unwrap();
-        assert_planned_attention_matches_emitted("qsa_bwd", &qsa_bwd_plan, &qsa_bwd_emit);
-        assert!(plan_qsa_attention_bwd_with_facts(qsa_bwd_spec, other_facts).is_err());
-
-        let mut narrow_facts = facts;
-        narrow_facts.max_smem_bytes = qsa_fwd_plan.formal_abi.smem_bytes.saturating_sub(16);
-        if let Ok(narrow_plan) = plan_qsa_attention_fwd_with_facts(qsa_fwd_spec, narrow_facts) {
-            let narrow_emit =
-                emit_qsa_attention_fwd_ptx_with_facts(qsa_fwd_spec, narrow_facts).unwrap();
-            assert!(narrow_plan.formal_abi.smem_bytes <= narrow_facts.max_smem_bytes);
-            assert_planned_attention_matches_emitted("qsa_fwd_narrow", &narrow_plan, &narrow_emit);
-        }
-
         let mut tiny_facts = facts;
         tiny_facts.max_smem_bytes = 256;
-        assert!(plan_qsa_attention_fwd_with_facts(qsa_fwd_spec, tiny_facts).is_err());
-        assert!(emit_qsa_attention_fwd_ptx_with_facts(qsa_fwd_spec, tiny_facts).is_err());
+        assert!(plan_flash_decode_split_kv_with_facts(split_spec, tiny_facts).is_err());
+        assert!(emit_flash_decode_split_kv_ptx_with_facts(split_spec, tiny_facts).is_err());
     }
 }

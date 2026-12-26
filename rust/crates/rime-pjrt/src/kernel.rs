@@ -12,7 +12,7 @@ use rime_xla::XlaError;
 use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
 use rime_xla::loops::{Loops, Phases, Sort, compile_loops, compile_phases, compile_sort};
 use rime_xla::plan::{PlanOutcome, plan_region};
-use rime_xla::schema::{SUMMED_IN_NO_ORDER, SUMMED_IN_PARTS};
+use rime_xla::schema::SUMMED_IN_PARTS;
 use rime_xla::stage4_gemm::{COMPOSITE_STAGE4_GEMM, GemmWork, stage4_gemm_work};
 use rime_xla::stage4_gemm_ext::COMPOSITE_BATCHED_GEMM;
 use rime_xla::wire::{
@@ -347,10 +347,6 @@ impl Kernel {
         let Some(Wanted { name, version, mut attrs, operands, results }) = wanted(program, node) else {
             return Ok(Found::Nothing(None));
         };
-        // Its kernel's sums differ from run to run, where XLA's debug options ask that runs agree.
-        if deterministic && SUMMED_IN_NO_ORDER.contains(&name.as_str()) {
-            return Ok(Found::Nothing(Some(format!("{name}, whose sums have no order, under deterministic ops"))));
-        }
         if deterministic && SUMMED_IN_PARTS.contains(&name.as_str()) {
             in_one_part(&name, &mut attrs)?;
         }
