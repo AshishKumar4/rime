@@ -367,7 +367,9 @@ macro_rules! variants {
     };
 }
 
-fields!(Compiled { program, steps, graph, plan, tensors, inputs, outputs, results, splits, aliases, fingerprint, stacked });
+fields!(Compiled {
+    program, steps, graph, plan, workspace, tensors, inputs, outputs, results, splits, aliases, fingerprint, stacked
+});
 fields!(Tensor { shape, constant, space, origin, within });
 fields!(Origin { name, source, names });
 variants!(Constant { 0 => Literal(literal), 1 => Device });
