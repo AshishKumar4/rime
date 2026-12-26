@@ -15,6 +15,8 @@ pub const BLOCKS: u32 = 4;
 pub const LINES: u32 = 32;
 /// Bytes a line holds: a scale byte for each block of each of its rows.
 pub const LINE_BYTES: u32 = ROWS / LINES * BLOCKS;
+/// Permutation from `[row_tiles, rows / lines, lines, block_tiles, blocks]` to `[row_tiles, block_tiles, lines, rows / lines, blocks]`.
+pub const TILE_PERMUTATION: [u32; 5] = [0, 3, 2, 1, 4];
 
 /// The tiled shape of `rows` rows of `blocks` scales each: tiles down, tiles across, lines, bytes a line.
 pub const fn shape(rows: u64, blocks: u64) -> [u64; 4] {

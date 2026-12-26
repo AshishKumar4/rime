@@ -5,11 +5,14 @@
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyTuple};
 
+use rime_ptx::codegen::block_scales;
 use rime_ptx::codegen::hooks::{
-    Axis, Binary, Bits, Builder, Compare, Convert, Coordinate, Dtype, HookError, Index, Kind, Logic, Unary,
-    Value,
+    Axis, Binary, Bits, Builder, Compare, Convert, Coordinate, Dtype, HookError, Index, Kind,
+    Logic, Node, Program, Unary, Value,
 };
+use rime_ptx::codegen::rows::{RowChainOp, parse_row_chain_ops};
 
 use crate::errors::val_err;
 
@@ -205,8 +208,146 @@ impl HookBuilder {
     }
 }
 
+type HookAxisTuple = (&'static str, u16, u16, u16);
+
+fn axis_tuple(axis: Axis) -> HookAxisTuple {
+    match axis {
+        Axis::Broadcast => ("broadcast", 0, 0, 0),
+        Axis::Block(span) => ("block", span, 0, 0),
+        Axis::Periodic(period) => ("periodic", period, 0, 0),
+        Axis::Member { span, at, count } => ("member", span, at, count),
+        Axis::Slot { at, count } => ("slot", 0, at, count),
+        Axis::Part { at, count } => ("part", 0, at, count),
+        Axis::Slots(count) => ("slots", 0, 0, count),
+        Axis::Parts(count) => ("parts", 0, 0, count),
+    }
+}
+
+/// Decodes a canonical Rime element program once into typed metadata (`lanes`, `unsigned`,
+/// `sides`, `nodes`, `outputs`), eliminating duplicate text parsers in Python callers.
+#[pyfunction]
+fn hook_program_info<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyDict>> {
+    let program = Program::parse(text).map_err(hook_err)?;
+    let lanes = program.lanes();
+    let unsigned: Vec<u8> = (0..lanes)
+        .filter(|&lane| program.lane_kind(lane) == Kind::U32)
+        .collect();
+    let sides: Vec<(&'static str, bool, HookAxisTuple, HookAxisTuple)> =
+        program
+            .sides()
+            .iter()
+            .map(|side| {
+                (
+                    side.dtype.tag(),
+                    side.index.group,
+                    axis_tuple(side.index.row),
+                    axis_tuple(side.index.col),
+                )
+            })
+            .collect();
+    let mut nodes: Vec<(&'static str, Py<PyTuple>, Option<&'static str>)> =
+        Vec::with_capacity(program.nodes().len());
+    for node in program.nodes() {
+        let (op, args, tag): (&'static str, Vec<u64>, Option<&'static str>) = match *node {
+            Node::Lane(lane) => ("lane", vec![u64::from(lane)], None),
+            Node::Side(side) => ("side", vec![u64::from(side)], None),
+            Node::Entry(side, at) => ("entry", vec![u64::from(side), u64::from(at)], None),
+            Node::Coordinate(coord) => ("coord", Vec::new(), Some(coord.tag())),
+            Node::Index(coord) => ("at", Vec::new(), Some(coord.tag())),
+            Node::Constant(bits) => ("const", vec![u64::from(bits)], None),
+            Node::Integer(value) => ("int", vec![u64::from(value)], None),
+            Node::Bits(op, a, b) => (op.tag(), vec![a.index() as u64, b.index() as u64], None),
+            Node::Convert(op, a) => (op.tag(), vec![a.index() as u64], None),
+            Node::Unary(op, a) => (op.tag(), vec![a.index() as u64], None),
+            Node::Binary(op, a, b) => (op.tag(), vec![a.index() as u64, b.index() as u64], None),
+            Node::Compare(op, a, b) => (op.tag(), vec![a.index() as u64, b.index() as u64], None),
+            Node::Logic(op, a, b) => (op.tag(), vec![a.index() as u64, b.index() as u64], None),
+            Node::Not(a) => ("not", vec![a.index() as u64], None),
+            Node::Select(p, a, b) => (
+                "select",
+                vec![p.index() as u64, a.index() as u64, b.index() as u64],
+                None,
+            ),
+            Node::Round(dt, a) => ("round", vec![a.index() as u64], Some(dt.tag())),
+        };
+        let py_args = PyTuple::new(py, args)?.unbind();
+        nodes.push((op, py_args, tag));
+    }
+    let outputs: Vec<(usize, &'static str, Option<u16>)> = program
+        .outputs()
+        .iter()
+        .map(|out| (out.value.index(), out.dtype.tag(), out.summed))
+        .collect();
+    let d = PyDict::new(py);
+    d.set_item("lanes", lanes)?;
+    d.set_item("unsigned", unsigned)?;
+    d.set_item("sides", sides)?;
+    d.set_item("nodes", nodes)?;
+    d.set_item("outputs", outputs)?;
+    Ok(d)
+}
+
+/// Parses a `rime.row_chain` `pre_ops`/`post_ops` attribute string through Rime's single
+/// authoritative `RowChainOp` parser, returning `[(op_name, args_tuple), ...]`.
+#[pyfunction]
+fn row_chain_ops<'py>(
+    py: Python<'py>,
+    ops_spec: &str,
+) -> PyResult<Vec<(&'static str, Py<PyTuple>)>> {
+    let ops = parse_row_chain_ops(ops_spec).map_err(val_err)?;
+    let mut out = Vec::with_capacity(ops.len());
+    for op in ops {
+        let args: Py<PyTuple> = match op {
+            RowChainOp::AddSide(i)
+            | RowChainOp::SubSide(i)
+            | RowChainOp::MulSide(i)
+            | RowChainOp::TeeAuxOut(i) => PyTuple::new(py, [u32::from(i)])?.unbind(),
+            RowChainOp::ScaleConst(bits) | RowChainOp::BiasConst(bits) => {
+                PyTuple::new(py, [f64::from(f32::from_bits(bits))])?.unbind()
+            }
+            RowChainOp::Clamp { lo_bits, hi_bits } => PyTuple::new(
+                py,
+                [
+                    f64::from(f32::from_bits(lo_bits)),
+                    f64::from(f32::from_bits(hi_bits)),
+                ],
+            )?
+            .unbind(),
+            RowChainOp::Silu
+            | RowChainOp::Sigmoid
+            | RowChainOp::Gelu
+            | RowChainOp::Tanh
+            | RowChainOp::ReluSq
+            | RowChainOp::Neg
+            | RowChainOp::Abs
+            | RowChainOp::Exp2
+            | RowChainOp::CastRoundIo
+            | RowChainOp::PreSubRed
+            | RowChainOp::PreDivRed => PyTuple::empty(py).unbind(),
+        };
+        out.push((op.name(), args));
+    }
+    Ok(out)
+}
+
+/// Shared Blackwell 32×128b block-scale tile geometry `(rows, scales_per_row, lanes, permutation)`
+/// owned by `rime_ptx::codegen::block_scales`.
+#[pyfunction]
+fn block_scale_layout() -> (u32, u32, u32, (u32, u32, u32, u32, u32)) {
+    let p = block_scales::TILE_PERMUTATION;
+    (
+        block_scales::ROWS,
+        block_scales::BLOCKS,
+        block_scales::LINES,
+        (p[0], p[1], p[2], p[3], p[4]),
+    )
+}
+
 pub(crate) fn register_hooks(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("HookRefused", m.py().get_type::<HookRefused>())?;
     m.add_class::<HookBuilder>()?;
+    m.add_function(wrap_pyfunction!(hook_program_info, m)?)?;
+    m.add_function(wrap_pyfunction!(row_chain_ops, m)?)?;
+    m.add_function(wrap_pyfunction!(block_scale_layout, m)?)?;
     Ok(())
 }
