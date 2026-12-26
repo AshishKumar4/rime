@@ -669,7 +669,12 @@ impl Graph {
             let workspace = match gpu.shared_workspace() {
                 Some(shared) => {
                     let bytes = usize::try_from(plan.plan.bytes).map_err(|_| PlanError::TooLarge)?;
-                    RawDeviceBuffer::foreign(Arc::new(shared.lease(bytes)?), bytes)
+                    // Where in it the buffers of its collectives are, which are each to be in one piece of its memory.
+                    let mut offsets = vec![0; slots.len()];
+                    plan.place(0, &frame, &mut offsets);
+                    let mut whole = Vec::new();
+                    collective_buffers(&slots, &offsets, &frame, &mut whole);
+                    RawDeviceBuffer::foreign(Arc::new(shared.lease(bytes, &whole)?), bytes)
                 }
                 None => gpu.zeros(stream, BufferDType::U8, &[plan.plan.bytes])?.storage().clone(),
             };
@@ -975,6 +980,23 @@ fn bind_all(
         }
     }
     Ok(())
+}
+
+/// Adds to `found` the bytes of each buffer of a collective in `frame` and its loops that the plan places, by where
+/// `offsets` has them.
+fn collective_buffers(slots: &[Slot], offsets: &[u64], frame: &Frame, found: &mut Vec<Range<usize>>) {
+    for node in &frame.nodes {
+        match &node.action {
+            Action::Collective { pairs, .. } => {
+                let placed = (pairs.iter())
+                    .flat_map(|pair| [pair.from, pair.to])
+                    .filter(|slot| slots[*slot].tensor.is_none() && slots[*slot].argument.is_none());
+                found.extend(placed.map(|slot| offsets[slot] as usize..(offsets[slot] + slots[slot].bytes) as usize));
+            }
+            Action::Loop { body, .. } => collective_buffers(slots, offsets, body, found),
+            _ => {}
+        }
+    }
 }
 
 /// Adds the collectives of `frame` and its loops to `found`, in the order all ranks have them.
