@@ -20,7 +20,7 @@ use crate::Error;
 use crate::ahead;
 use crate::composed::for_kernels;
 use crate::eval::literal;
-use crate::exchange::Exchange;
+use crate::exchange::{Exchange, Kind};
 use crate::fingerprint::fingerprint;
 pub use crate::frames::Constant;
 use crate::frames::{Doing, Frame, Turns, Work, frames};
@@ -54,6 +54,9 @@ pub struct Compiled {
     /// What each step reads and writes, and where: `tensors` are numbered as in [`Step`].
     pub graph: rime_graph::Program,
     pub plan: Plan,
+    /// The bytes of its workspace: the plan's, or on a device, that of the plan of all but the buffers of its exchanges
+    /// and that of theirs, which are in memory of their own there (see [`workspace`]).
+    pub workspace: u64,
     pub tensors: Vec<Tensor>,
     /// The tensor of each argument and of each result.
     pub inputs: Vec<usize>,
@@ -673,15 +676,17 @@ impl Placer<'_> {
         found
     }
 
-    /// What `steps` do with each tensor, and the plan of that.
-    fn plan(&self, steps: &[Step]) -> Result<(rime_graph::Program, Plan), Error> {
+    /// What `steps` do with each tensor, the plan of that, and the bytes of the workspace (see [`workspace`]).
+    fn plan(&self, steps: &[Step]) -> Result<(rime_graph::Program, Plan, u64), Error> {
         let ops = steps.iter().map(|step| self.accesses(step)).collect();
         let graph = rime_graph::Program { tensors: self.memory.clone(), ops };
-        let plan = rime_graph::plan(&graph).map_err(|why| match why {
-            rime_graph::PlanError::TooLarge => Error::exhausted(why.to_string()),
-            _ => Error::internal(format!("the program has no plan: {why}")),
-        })?;
-        Ok((graph, plan))
+        let plan = planned(&graph)?;
+        let mut exchanged = vec![false; graph.tensors.len()];
+        if self.device.is_some() {
+            exchanged_by(steps, &self.tensors, &mut exchanged);
+        }
+        let workspace = workspace(&graph, &plan, &exchanged)?;
+        Ok((graph, plan, workspace))
     }
 
     /// `steps` with what they make long before it is needed held no longer than it takes, and made again for later uses where
@@ -691,13 +696,13 @@ impl Placer<'_> {
         &mut self,
         mut steps: Vec<Step>,
         most: Option<u64>,
-    ) -> Result<(Vec<Step>, rime_graph::Program, Plan), Error> {
+    ) -> Result<(Vec<Step>, rime_graph::Program, Plan, u64), Error> {
         let speeds = Speeds::of(self.device, &self.program.links);
         let first = steps.clone();
         ahead::share(&mut steps, None, &self.tensors, &self.memory, &speeds);
-        let (graph, plan) = self.plan(&steps)?;
-        let Some(most) = most.filter(|most| footprint(&self.tensors, &self.memory, &plan) > *most) else {
-            return Ok((steps, graph, plan));
+        let (graph, plan, workspace) = self.plan(&steps)?;
+        let Some(most) = most.filter(|most| footprint(&self.tensors, &self.memory, workspace) > *most) else {
+            return Ok((steps, graph, plan, workspace));
         };
         // Made again, what would be held the longest first, as little as fits: the least that does is the most of `cuts`
         // whose plan fits, where it takes the more memory the less is made again.
@@ -712,10 +717,10 @@ impl Placer<'_> {
                 return Ok(None);
             }
             ahead::share(&mut again, None, &placer.tensors, &placer.memory, &speeds);
-            let (graph, plan) = placer.plan(&again)?;
-            let bytes = footprint(&placer.tensors, &placer.memory, &plan);
+            let (graph, plan, workspace) = placer.plan(&again)?;
+            let bytes = footprint(&placer.tensors, &placer.memory, workspace);
             let tensors = (placer.tensors[known..].to_vec(), placer.memory[known..].to_vec());
-            Ok(Some(Remade { steps: again, graph, plan, bytes, tensors }))
+            Ok(Some(Remade { steps: again, graph, plan, workspace, bytes, tensors }))
         };
         let mut found = remade(self, cuts[0])?;
         // Where all that can be made again does not fit, the program takes the least memory so, if less.
@@ -732,41 +737,87 @@ impl Placer<'_> {
         }
         self.tensors.truncate(known);
         self.memory.truncate(known);
-        match found.filter(|remade| remade.bytes < footprint(&self.tensors, &self.memory, &plan)) {
-            Some(Remade { steps, graph, plan, tensors: (tensors, memory), .. }) => {
+        match found.filter(|remade| remade.bytes < footprint(&self.tensors, &self.memory, workspace)) {
+            Some(Remade { steps, graph, plan, workspace, tensors: (tensors, memory), .. }) => {
                 self.tensors.extend(tensors);
                 self.memory.extend(memory);
-                Ok((steps, graph, plan))
+                Ok((steps, graph, plan, workspace))
             }
-            None => Ok((steps, graph, plan)),
+            None => Ok((steps, graph, plan, workspace)),
         }
     }
 }
 
-/// Steps that make again some of what they make ahead, with their plan, the bytes of the device's memory they have so, and
-/// the tensors and their memory that making again adds.
+/// Steps that make again some of what they make ahead, with their plan, its workspace's bytes, the bytes of the
+/// device's memory they have so, and the tensors and their memory that making again adds.
 struct Remade {
     steps: Vec<Step>,
     graph: rime_graph::Program,
     plan: Plan,
+    workspace: u64,
     bytes: u64,
     tensors: (Vec<Tensor>, Vec<Memory>),
 }
 
-/// The bytes that a program of `tensors` in `memory` has of a device's memory by `plan`: those of its tensors apart from
-/// the plan that are in the device's memory, and the plan's.
-fn footprint(tensors: &[Tensor], memory: &[Memory], plan: &Plan) -> u64 {
+/// The bytes that a program of `tensors` in `memory` has of a device's memory with `workspace` bytes of workspace:
+/// those of its tensors apart from the plan that are in the device's memory, and the workspace's.
+fn footprint(tensors: &[Tensor], memory: &[Memory], workspace: u64) -> u64 {
     // A view of another has no bytes of its own.
     let outside = tensors.iter().zip(memory).filter(|(tensor, memory)| {
         matches!(memory, Memory::Elsewhere) && tensor.space == Space::Device && tensor.within.is_none()
     });
-    outside.map(|(tensor, _)| tensor.shape.bytes() as u64).sum::<u64>().saturating_add(plan.bytes)
+    outside.map(|(tensor, _)| tensor.shape.bytes() as u64).sum::<u64>().saturating_add(workspace)
+}
+
+/// The plan of `graph`, or why there is none.
+fn planned(graph: &rime_graph::Program) -> Result<Plan, Error> {
+    rime_graph::plan(graph).map_err(|why| match why {
+        rime_graph::PlanError::TooLarge => Error::exhausted(why.to_string()),
+        _ => Error::internal(format!("the program has no plan: {why}")),
+    })
+}
+
+/// Marks in `exchanged` the tensors that `steps` and the steps of their loops exchange with other devices, but by a
+/// ragged all-to-all, and those they are views of: a device's runtime has their memory apart from the rest of the
+/// workspace (`rime_runtime`'s collective buffers), as the ragged one's is not, which the other devices write into
+/// there.
+fn exchanged_by(steps: &[Step], tensors: &[Tensor], exchanged: &mut [bool]) {
+    for step in steps {
+        match &step.action {
+            Action::Exchange(what, _) if what.kind != Kind::RaggedAllToAll => {
+                for tensor in step.reads.iter().chain(&step.writes) {
+                    exchanged[tensors[*tensor].within.map_or(*tensor, |(of, _)| of)] = true;
+                }
+            }
+            Action::Loop { steps, .. } => exchanged_by(steps, tensors, exchanged),
+            _ => {}
+        }
+    }
+}
+
+/// The bytes of the workspace of `graph` by `plan` where the workspace tensors that `exchanged` says are in memory of
+/// their own: those of the plan of the rest and of the plan of them, each with the other's elsewhere to it.
+fn workspace(graph: &rime_graph::Program, plan: &Plan, exchanged: &[bool]) -> Result<u64, Error> {
+    let apart = |tensor: usize| exchanged[tensor] && matches!(graph.tensors[tensor], Memory::Workspace { .. });
+    if !(0..graph.tensors.len()).any(apart) {
+        return Ok(plan.bytes);
+    }
+    let of = |own: bool| {
+        let tensors = (graph.tensors.iter().enumerate())
+            .map(|(tensor, memory)| match matches!(memory, Memory::Workspace { .. }) && apart(tensor) != own {
+                true => Memory::Elsewhere,
+                false => *memory,
+            })
+            .collect();
+        planned(&rime_graph::Program { tensors, ops: graph.ops.clone() }).map(|plan| plan.bytes)
+    };
+    Ok(of(false)? + of(true)?)
 }
 
 impl Compiled {
     /// The bytes it has of a device's memory.
     pub(crate) fn bytes(&self) -> u64 {
-        footprint(&self.tensors, &self.graph.tensors, &self.plan)
+        footprint(&self.tensors, &self.graph.tensors, self.workspace)
     }
 }
 
@@ -862,14 +913,55 @@ fn place(
     let outputs: Vec<usize> = goals.iter().map(|goal| goal.tensor).collect();
     let results = main.results.iter().map(|value| program.values[*value].clone()).collect();
     let steps = placer.steps(main, &goals)?;
-    let (steps, graph, plan) = if target.device.is_some() {
+    let (steps, graph, plan, workspace) = if target.device.is_some() {
         placer.held(steps, target.memory)?
     } else {
-        let (graph, plan) = placer.plan(&steps)?;
-        (steps, graph, plan)
+        let (graph, plan, workspace) = placer.plan(&steps)?;
+        (steps, graph, plan, workspace)
     };
     let stacked = stacked.iter().filter_map(|value| placer.of.get(&placer.is(*value)).copied()).collect();
     let tensors = placer.tensors;
     let splits = (input_splits, output_splits);
-    Ok(Compiled { program, steps, graph, plan, tensors, inputs, outputs, results, splits, aliases, fingerprint, stacked })
+    Ok(Compiled {
+        program,
+        steps,
+        graph,
+        plan,
+        workspace,
+        tensors,
+        inputs,
+        outputs,
+        results,
+        splits,
+        aliases,
+        fingerprint,
+        stacked,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use rime_graph::{Access, AccessKind, Memory, Program};
+
+    /// Scratch that an exchange's buffers would share memory with, held before them and after, is priced beside them
+    /// where they are in memory of their own: as large as one of it, beside theirs, as large as both.
+    #[test]
+    fn the_buffers_of_an_exchange_are_priced_apart_from_scratch_they_would_share() {
+        let kib = Memory::Workspace { bytes: 1024, least: 1024 };
+        let write = |tensor| Access { tensor, kind: AccessKind::Write { reads: false, all: true } };
+        let read = |tensor| Access { tensor, kind: AccessKind::Read };
+        // Scratch 0 makes the exchange's 1, which it makes its 2 of, which makes scratch 3.
+        let ops = vec![
+            vec![write(0)],
+            vec![read(0), write(1)],
+            vec![read(1), write(2)],
+            vec![read(2), write(3)],
+            vec![read(3)],
+        ];
+        let graph = Program { tensors: vec![kib; 4], ops };
+        let plan = rime_graph::plan(&graph).expect("a plan");
+        assert_eq!(plan.bytes, 2048);
+        assert_eq!(super::workspace(&graph, &plan, &[false; 4]).expect("a plan"), 2048);
+        assert_eq!(super::workspace(&graph, &plan, &[false, true, true, false]).expect("plans"), 3072);
+    }
 }

@@ -3,7 +3,7 @@ use std::ptr::null_mut;
 use std::sync::Arc;
 
 use cuda_core::{Context, DriverError, IntoResult, RawDeviceBuffer, sys};
-use rime_graph::{Access, Memory, Plan, PlanError, Program, Schedule};
+use rime_graph::{Access, AccessKind, Memory, Plan, PlanError, Program, Schedule};
 use rime_ptx::codegen::abi::CertifiedLaunch;
 use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 
@@ -16,6 +16,7 @@ use crate::owned::Owned;
 use crate::schedule::schedule;
 use crate::step::{Action, Frame, Node, Operand, Pair, ScratchView, Slot, Until};
 use crate::work::{EntryPoint, Param, Work, add_node, copy_node, fill_node, set_node, zeroed_node};
+use crate::workspace::OnePiece;
 use crate::{Communicator, Gpu, Kernel, RuntimeError, Step, Stream, Tensor};
 
 /// A [`Step`] built into one CUDA graph, to be put on a stream again and again.
@@ -205,6 +206,11 @@ fn arguments_apart(spans: &mut [Span]) -> Result<(), RuntimeError> {
 pub struct StepPlan {
     pub program: Program,
     pub plan: Plan,
+    /// The program again, of the buffers of its collectives, which are in memory of their own ([`OnePiece`]), and of
+    /// each loop's turn's after its own tensors; and their plan. Its other workspace is elsewhere to it, as they are to
+    /// `program`.
+    pub collective: Program,
+    pub collective_plan: Plan,
     /// The plan of each loop's turn, by the loop's place among the operations.
     pub loops: Vec<(usize, StepPlan)>,
     /// The step's slot for each of the program's tensors.
@@ -222,15 +228,16 @@ impl StepPlan {
         format!("{{\"step\": {own}, \"loops\": [{}]}}", loops.join(", "))
     }
 
-    /// Plans `frame`, its loops first, and checks each plan against its operations.
-    fn make(slots: &mut [Slot], frame: &Frame) -> Result<Self, RuntimeError> {
+    /// Plans `frame`, its loops first, and checks each plan against its operations: the slots that `collective` says
+    /// are apart from the rest.
+    fn make(slots: &mut [Slot], frame: &Frame, collective: &[bool]) -> Result<Self, RuntimeError> {
         let mut loops = Vec::new();
         for (op, node) in frame.nodes.iter().enumerate() {
             if let Action::Loop {
                 workspace, body, ..
             } = &node.action
             {
-                let turn = Self::make(slots, body)?;
+                let turn = Self::make(slots, body, collective)?;
                 // A turn is over before the next, so every turn can use the same memory.
                 slots[*workspace].bytes = turn.plan.bytes;
                 slots[*workspace].least = turn.plan.bound.bytes;
@@ -280,29 +287,52 @@ impl StepPlan {
             }
             program.ops.push(accesses);
         }
+        let mut apart = program.clone();
+        for (tensor, &slot) in used.iter().enumerate() {
+            if let Memory::Workspace { .. } = program.tensors[tensor] {
+                let other = if collective[slot] { &mut program } else { &mut apart };
+                other.tensors[tensor] = Memory::Elsewhere;
+            }
+        }
+        // A turn's buffers are its loop's while it runs.
+        for (nth, (op, turn)) in loops.iter().enumerate() {
+            let (bytes, least) = (turn.collective_plan.bytes, turn.collective_plan.bound.bytes);
+            apart.tensors.push(Memory::Workspace { bytes, least });
+            let kind = AccessKind::Write { reads: false, all: true };
+            apart.ops[*op].push(Access { tensor: used.len() + nth, kind });
+        }
         let plan = rime_graph::plan(&program)?;
         rime_graph::check(&program, &plan)?;
+        let collective_plan = rime_graph::plan(&apart)?;
+        rime_graph::check(&apart, &collective_plan)?;
         Ok(Self {
             program,
             plan,
+            collective: apart,
+            collective_plan,
             loops,
             slots: used,
         })
     }
 
-    /// Fills in the address of all workspace, the step's starting at `base`.
-    fn place(&self, base: u64, frame: &Frame, addresses: &mut [u64]) {
+    /// Fills in the address of all workspace: the step's from `base`, and the buffers of its collectives from
+    /// `collective`.
+    fn place(&self, (base, collective): (u64, u64), frame: &Frame, addresses: &mut [u64]) {
         for (tensor, &slot) in self.slots.iter().enumerate() {
             if let Memory::Workspace { .. } = self.program.tensors[tensor] {
                 addresses[slot] = base + self.plan.offsets[tensor];
             }
+            if let Memory::Workspace { .. } = self.collective.tensors[tensor] {
+                addresses[slot] = collective + self.collective_plan.offsets[tensor];
+            }
         }
-        for (op, turn) in &self.loops {
+        for (nth, (op, turn)) in self.loops.iter().enumerate() {
             if let Action::Loop {
                 workspace, body, ..
             } = &frame.nodes[*op].action
             {
-                turn.place(addresses[*workspace], body, addresses);
+                let turns = collective + self.collective_plan.offsets[self.slots.len() + nth];
+                turn.place((addresses[*workspace], turns), body, addresses);
             }
         }
     }
@@ -632,7 +662,9 @@ impl Graph {
         if !of_device(&frame, gpu) {
             return Err(INVALID_CONTEXT.into());
         }
-        let plan = StepPlan::make(&mut slots, &frame)?;
+        let mut collective = vec![false; slots.len()];
+        collective_slots(&slots, &frame, &mut collective);
+        let plan = StepPlan::make(&mut slots, &frame, &collective)?;
         let schedule = schedule(&plan, &frame, &slots, network)?;
 
         let mut buffers = Vec::new();
@@ -664,22 +696,29 @@ impl Graph {
                 })
             })
             .collect();
+        let size = |plan: &Plan| usize::try_from(plan.bytes).map_err(|_| PlanError::TooLarge);
+        let shared = gpu.shared_workspace();
+        let mut bases = (0, 0);
         if plan.plan.bytes > 0 {
-            let workspace = match gpu.shared_workspace() {
-                Some(shared) => {
-                    let bytes = usize::try_from(plan.plan.bytes).map_err(|_| PlanError::TooLarge)?;
-                    // Where in it the buffers of its collectives are, which are each to be in one piece of its memory.
-                    let mut offsets = vec![0; slots.len()];
-                    plan.place(0, &frame, &mut offsets);
-                    let mut whole = Vec::new();
-                    collective_buffers(&slots, &offsets, &frame, &mut whole);
-                    RawDeviceBuffer::foreign(Arc::new(shared.lease(bytes, &whole)?), bytes)
-                }
+            let bytes = size(&plan.plan)?;
+            let workspace = match &shared {
+                Some(shared) => RawDeviceBuffer::foreign(Arc::new(shared.lease(bytes)?), bytes),
                 None => gpu.zeros(stream, BufferDType::U8, &[plan.plan.bytes])?.storage().clone(),
             };
-            plan.place(workspace.cu_deviceptr(), &frame, &mut addresses);
+            bases.0 = workspace.cu_deviceptr();
             buffers.push((workspace, true));
         }
+        if plan.collective_plan.bytes > 0 {
+            let bytes = size(&plan.collective_plan)?;
+            let piece = match &shared {
+                Some(shared) => shared.collective(bytes)?,
+                None => Arc::new(OnePiece::new(context, bytes)?),
+            };
+            let piece = RawDeviceBuffer::foreign(piece, bytes);
+            bases.1 = piece.cu_deviceptr();
+            buffers.push((piece, true));
+        }
+        plan.place(bases, &frame, &mut addresses);
         located(&slots, &mut addresses);
         let collective = !schedule.events.is_empty();
         let conditions = match plan.loops.is_empty() {
@@ -991,24 +1030,16 @@ fn located(slots: &[Slot], addresses: &mut [u64]) {
     }
 }
 
-/// Adds to `found` the bytes of each buffer of a collective in `frame` and its loops that the plan places, by where
-/// `offsets` has them.
-fn collective_buffers(slots: &[Slot], offsets: &[u64], frame: &Frame, found: &mut Vec<Range<usize>>) {
+/// Marks in `found` the slot of each buffer of a collective in `frame` and its loops, or that a view of it is of.
+fn collective_slots(slots: &[Slot], frame: &Frame, found: &mut [bool]) {
     for node in &frame.nodes {
         match &node.action {
             Action::Collective { pairs, .. } => {
-                // A view's bytes are those of the slot it is of, from where it starts there.
-                let bytes = |slot: usize| (slots[slot].within.unwrap_or((slot, 0)), slots[slot].bytes);
-                let placed = (pairs.iter())
-                    .flat_map(|pair| [pair.from, pair.to].map(bytes))
-                    .filter(|((of, _), _)| slots[*of].tensor.is_none() && slots[*of].argument.is_none());
-                let range = |((of, at), bytes): ((usize, u64), u64)| {
-                    let first = offsets[of] + at;
-                    first as usize..(first + bytes) as usize
-                };
-                found.extend(placed.map(range));
+                for slot in pairs.iter().flat_map(|pair| [pair.from, pair.to]) {
+                    found[slots[slot].within.map_or(slot, |(of, _)| of)] = true;
+                }
             }
-            Action::Loop { body, .. } => collective_buffers(slots, offsets, body, found),
+            Action::Loop { body, .. } => collective_slots(slots, body, found),
             _ => {}
         }
     }
