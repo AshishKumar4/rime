@@ -1464,8 +1464,7 @@ impl Pass<'_, '_> {
         let threads = self.fuser.threads;
         let steps: u64 = dims.iter().product();
         let turn: Vec<Index> = (dims.len()..dims.len() + over.len()).map(Index::dim).collect();
-        let columns = self.columns(inputs, &place(&own, &turn), dims.len());
-        let across = columns.is_some();
+        let across = self.across(inputs, &place(&own, &turn), dims.len());
         let shared = self.shared((count, steps), across);
         let lanes = if shared { WARP } else { 1 };
         let alone = count.saturating_mul(steps).div_ceil(threads);
@@ -1476,23 +1475,23 @@ impl Pass<'_, '_> {
             self.ask_all((group, 0), (inputs, inits), folding, place(&own, &turn));
             return;
         }
-        // Longer ones are folded in pieces first, as many as there are threads, each its share of all there is: what
-        // the device reads at once is what all of its threads ask for, and the pieces' second fold is of few. Where
-        // steps side by side read side by side, what each piece comes to is beside the next step's, as they are read.
-        // Plan for the matrix loads the emitted loop actually issues. One vector instruction serves
-        // several columns. The unrolled loop can overlap only its independent loads, and the excess
-        // needs more pieces along the reduction to keep the device busy.
-        let groups = columns.map_or(1, |(ty, width)| ty.column_groups(width));
-        let piece = (alone * lanes).div_ceil(groups).next_multiple_of(16);
+        // The first fold distributes whole pieces over the resident threads. Their storage order
+        // is chosen by the second fold: a warp can sum a column's partials together if they are
+        // contiguous. For a short sum, adjacent threads read the partials of adjacent columns.
+        let piece = (alone * lanes).next_multiple_of(16);
         let (whole, rest) = (count / piece, count % piece);
         let pieces = whole + u64::from(rest > 0);
-        let laid = |dims: &[u64]| if across { [&[pieces][..], dims].concat() } else { [dims, &[pieces]].concat() };
+        let by_column = across && !self.shared((pieces, steps), false);
+        let partials = move |indices: &[Index], piece: &[Index]| {
+            if by_column { [piece, indices].concat() } else { [indices, piece].concat() }
+        };
+        let to = if by_column { [&[pieces][..], dims].concat() } else { [dims, &[pieces]].concat() };
         let between: Vec<Value> = folding
             .held
             .iter()
             .map(|held| {
                 let element = self.shape(*held).element;
-                self.fuser.value(element, laid(dims))
+                self.fuser.value(element, to.clone())
             })
             .collect();
         // What pieces of a fold come to was made where the fold was.
@@ -1506,10 +1505,7 @@ impl Pass<'_, '_> {
         let last = self.combine(folding);
         let rank = dims.len();
         let held = between.len();
-        let there = move |at: &[Index], turn: &[Index]| {
-            let at = if across { [turn, at].concat() } else { [at, turn].concat() };
-            vec![at; held]
-        };
+        let there = move |at: &[Index], turn: &[Index]| vec![partials(at, turn); held];
         let second = Folds {
             folding: last.clone(),
             inputs: between.clone(),
@@ -1522,7 +1518,6 @@ impl Pass<'_, '_> {
             self.fold(&last, (&between, inits), (dims, &[pieces]), &there, results);
         }
 
-        let to = laid(dims);
         let mut parts = Vec::new();
         let mut asks = Vec::new();
         // Shared pieces take a warp each, and as many of those as there are threads in all. Where steps side by side
@@ -1532,17 +1527,14 @@ impl Pass<'_, '_> {
         } else {
             ([dims, &[whole]].concat(), own.clone(), Index::dim(rank))
         };
-        let nth_at = std::slice::from_ref(&nth);
-        let at = if across { [nth_at, &own_at[..]].concat() } else { [&own_at[..], nth_at].concat() };
-        let at = Index::ravel(&at, &to);
+        let at = Index::ravel(&partials(&own_at, std::slice::from_ref(&nth)), &to);
         parts.push(self.folded(folding, inits, (&all, &[piece]), (&folding.held, &at), shared));
         let turn = nth.times(piece as i64).plus(&Index::dim(rank + 1));
         let extents = [&all[..], &[piece]].concat();
         asks.push(place(&own_at, &turn.unravel(over, &extents)));
         if rest > 0 {
             let last = [Index::constant(whole as i64)];
-            let at = if across { [&last[..], &own[..]].concat() } else { [&own[..], &last[..]].concat() };
-            let to = Index::ravel(&at, &to);
+            let to = Index::ravel(&partials(&own, &last), &to);
             parts.push(self.folded(folding, inits, (dims, &[rest]), (&folding.held, &to), shared && rest > WARP));
             let turn = Index::constant((whole * piece) as i64).plus(&Index::dim(rank));
             asks.push(place(&own, &turn.unravel(over, &[dims, &[rest]].concat())));
@@ -1571,14 +1563,10 @@ impl Pass<'_, '_> {
 
     /// Whether the largest of `inputs`, each at its place of `places`, lies side by side along the last of a part's `own`
     /// counters, as a matrix's columns that a row is multiplied by do.
-    fn columns(&self, inputs: &[Value], places: &[Vec<Index>], own: usize) -> Option<(Ty, u64)> {
-        let (input, at) = inputs.iter().zip(places).max_by_key(|(input, _)| self.shape(**input).bytes())?;
-        let shape = self.shape(*input);
-        let last = own.checked_sub(1)?;
-        if at.last()?.counters() != [last] {
-            return None;
-        }
-        Some((stored(shape.element)?, *shape.dims.last()?))
+    fn across(&self, inputs: &[Value], places: &[Vec<Index>], own: usize) -> bool {
+        let largest = inputs.iter().zip(places).max_by_key(|(input, _)| self.shape(**input).bytes());
+        let along = |at: &Index| own.checked_sub(1).is_some_and(|last| at.counters() == [last]);
+        largest.is_some_and(|(_, at)| at.last().is_some_and(along))
     }
 
     /// Whether the threads of a warp share each fold of `count` turns for each of `steps`, each taking a 32nd of its
@@ -1633,7 +1621,7 @@ impl Pass<'_, '_> {
             let (own, then) = (open.dims[..rows].to_vec(), open.dims[rows..].to_vec());
             let (steps, after) = (own.iter().product::<u64>(), then.iter().product::<u64>());
             let turn: Vec<Index> = (rows..rows + over.len()).map(Index::dim).collect();
-            let shared = self.shared((count, steps), self.columns(&inputs, &place(&at, &turn), rows).is_some());
+            let shared = self.shared((count, steps), self.across(&inputs, &place(&at, &turn), rows));
             let alone = count.saturating_mul(steps).div_ceil(threads);
             let piece = alone.max(FOLD) * if shared { WARP } else { 1 };
             let Group { asks, results, updates, .. } = &self.groups[group];

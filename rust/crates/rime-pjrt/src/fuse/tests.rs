@@ -1782,8 +1782,7 @@ fn a_rows_sum_is_added_to_each_of_its_elements_several_at_a_time() {
 /// A row against a matrix whose columns lie side by side, as a decoder's one row against its weights, is folded a
 /// column a thread, threads side by side reading columns side by side, in pieces of the matrix's rows where those are
 /// many; its sums are as one at a time makes them, of a short matrix and of one folded in pieces. So too where what is
-/// made of the sums, as a residual added to them, is in the launch that folds them: no warp's threads share a column,
-/// each reading a row of its own.
+/// made of the sums, as a residual added to them, is in the launch that folds them.
 #[test]
 fn a_row_against_columns_side_by_side_is_folded_a_column_a_thread() {
     for (depth, columns, added) in [(64, 512, false), (4096, 512, false), (64, 32, true), (4096, 32, true)] {
@@ -1797,14 +1796,33 @@ fn a_row_against_columns_side_by_side_is_folded_a_column_a_thread() {
             y = maker.op(0, Op::Binary(Binary::Add), &[y, residual], (Element::S32, &[1, columns]));
         }
         let program = maker.returns(&[y]);
-        let (compiled, found, want) = both(&program, &mut maker.random);
+        let (_, found, want) = both(&program, &mut maker.random);
         assert!(found == want, "{depth} rows of {columns}");
-        if added && depth == 64 {
-            let launched = compiled.steps.iter().filter_map(|step| match &step.action {
-                Action::Launch(kernel) => Some(kernel.launches.iter().map(|launch| launch.code.ptx.as_str())),
-                _ => None,
-            });
-            assert!(!launched.flatten().any(|ptx| ptx.contains("shfl")), "{depth} rows of {columns}: no warp shares a column");
+    }
+}
+
+/// On a full processor array a vector of columns per thread could shrink a long partial sum to two blocks.
+/// Both the streaming product and the sum of its parts have work for every SM.
+#[test]
+fn a_split_projection_keeps_the_device_busy_through_its_merge() {
+    let device = DeviceTarget { sm_major: 9, sm_count: 132, ..B200 };
+    let target = Target { device: Some(device), devices: vec![0], ..Target::default() };
+    for (depth, columns) in [(4096, 4096), (4096, 6144), (12288, 4096)] {
+        let mut maker = Maker::new(23);
+        let x = maker.param(Element::Bf16, &[1, depth]);
+        let w = maker.param(Element::Bf16, &[depth, columns]);
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
+        let y = maker.op(0, Op::Dot(dot), &[x, w], (Element::Bf16, &[1, columns]));
+        let compiled = compile(maker.returns(&[y]), &Options::default(), &target).unwrap();
+        let launches: Vec<_> = compiled.steps.iter().filter_map(|step| match &step.action {
+            Action::Launch(kernel) => Some(kernel.launches.iter()),
+            _ => None,
+        }).flatten().collect();
+        assert!(!launches.is_empty());
+        for launch in launches {
+            let bound = launch.code.abi.eval_launch(launch.code.target, &launch.args, &launch.rets, &[], None).unwrap();
+            let blocks = bound.grid().into_iter().product::<u32>();
+            assert!(blocks >= device.sm_count, "{depth} x {columns}: {blocks} blocks for {:?}", launch.args);
         }
     }
 }
