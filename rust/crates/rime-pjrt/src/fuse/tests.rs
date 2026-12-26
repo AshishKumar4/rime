@@ -250,7 +250,12 @@ fn both(program: &Program, random: &mut Random) -> (Compiled, Held, Held) {
 
 /// As [`both`], for `device`.
 fn both_on(program: &Program, random: &mut Random, device: DeviceTarget) -> (Compiled, Held, Held) {
-    let options = Options { partitions: program.partitions, ..Options::default() };
+    both_as(program, random, device, false)
+}
+
+/// As [`both_on`], where runs are to agree to the bit if `deterministic`.
+fn both_as(program: &Program, random: &mut Random, device: DeviceTarget, deterministic: bool) -> (Compiled, Held, Held) {
+    let options = Options { partitions: program.partitions, deterministic, ..Options::default() };
     let on = Target { device: Some(device), devices: vec![0], ..Target::default() };
     let device = compile(program.clone(), &options, &on).unwrap_or_else(|why| panic!("{why}\n{program:#?}"));
     let defined = compile(program.clone(), &options, &Target::default()).expect("a program");
@@ -1719,18 +1724,31 @@ fn a_rows_sum_is_added_to_each_of_its_elements_several_at_a_time() {
 
 /// A row against a matrix whose columns lie side by side, as a decoder's one row against its weights, is folded a
 /// column a thread, threads side by side reading columns side by side, in pieces of the matrix's rows where those are
-/// many; its sums are as one at a time makes them, of a short matrix and of one folded in pieces.
+/// many; its sums are as one at a time makes them, of a short matrix and of one folded in pieces. So too where what is
+/// made of the sums, as a residual added to them, is in the launch that folds them: no warp's threads share a column,
+/// each reading a row of its own.
 #[test]
 fn a_row_against_columns_side_by_side_is_folded_a_column_a_thread() {
-    for depth in [64, 4096] {
+    for (depth, columns, added) in [(64, 512, false), (4096, 512, false), (64, 32, true), (4096, 32, true)] {
         let mut maker = Maker::new(23);
         let x = maker.param(Element::S32, &[1, depth]);
-        let w = maker.param(Element::S32, &[depth, 512]);
+        let w = maker.param(Element::S32, &[depth, columns]);
         let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
-        let y = maker.op(0, Op::Dot(dot), &[x, w], (Element::S32, &[1, 512]));
+        let mut y = maker.op(0, Op::Dot(dot), &[x, w], (Element::S32, &[1, columns]));
+        if added {
+            let residual = maker.param(Element::S32, &[1, columns]);
+            y = maker.op(0, Op::Binary(Binary::Add), &[y, residual], (Element::S32, &[1, columns]));
+        }
         let program = maker.returns(&[y]);
-        let (_, found, want) = both(&program, &mut maker.random);
-        assert!(found == want, "{depth} rows");
+        let (compiled, found, want) = both(&program, &mut maker.random);
+        assert!(found == want, "{depth} rows of {columns}");
+        if added && depth == 64 {
+            let launched = compiled.steps.iter().filter_map(|step| match &step.action {
+                Action::Launch(kernel) => Some(kernel.launches.iter().map(|launch| launch.code.ptx.as_str())),
+                _ => None,
+            });
+            assert!(!launched.flatten().any(|ptx| ptx.contains("shfl")), "{depth} rows of {columns}: no warp shares a column");
+        }
     }
 }
 
@@ -1970,18 +1988,133 @@ fn rows_side_by_side_of_an_argument_are_read_where_they_are() {
     assert_eq!((launched, views.len()), (1, 0));
 }
 
+/// A product whose depth is long against the few tiles of its result sums it in parts on a Blackwell device, each adding
+/// its own into the result as it ends, in whatever order they end; where runs are to agree to the bit, in one part, which
+/// adds nothing into memory. A product that asks for parts there is refused, as is a kernel whose sums have no order.
+#[test]
+fn a_long_product_sums_its_depth_in_one_part_where_runs_are_to_agree() {
+    let on = Target { device: Some(DeviceTarget { sm_count: 148, ..B200 }), devices: vec![0], ..Target::default() };
+    let mut maker = Maker::new(3);
+    let (a, b) = (maker.param(Element::Bf16, &[128, 16384]), maker.param(Element::Bf16, &[16384, 128]));
+    let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
+    let product = maker.op(0, Op::Dot(dot), &[a, b], (Element::F32, &[128, 128]));
+    let program = maker.returns(&[product]);
+    let adds = |deterministic| {
+        let options = Options { deterministic, ..Options::default() };
+        let compiled = compile(program.clone(), &options, &on).expect("a program");
+        let launched = compiled.steps.iter().filter_map(|step| match &step.action {
+            Action::Launch(kernel) => Some(kernel.launches.iter().map(|launch| launch.code.ptx.as_str())),
+            _ => None,
+        });
+        let codes: Vec<&str> = launched.flatten().collect();
+        assert!(!codes.is_empty(), "deterministic {deterministic}: the product is launched");
+        codes.iter().any(|ptx| ptx.contains("red.global.add"))
+    };
+    assert!(adds(false));
+    assert!(!adds(true));
+
+    // A product that asks for parts, and a kernel whose sums have no order to ask for.
+    let refused = |name: &str, attrs: &str| {
+        let (a, b, c) = ("tensor<128x4096xbf16>", "tensor<4096x128xbf16>", "tensor<128x128xf32>");
+        let module = format!(
+            "\"builtin.module\"() ({{
+               \"func.func\"() <{{sym_name = \"main\", function_type = ({a}, {b}) -> {c}}}> ({{
+                 ^bb0(%x: {a}, %y: {b}):
+                 %r = \"stablehlo.composite\"(%x, %y) <{{composite_attributes = {{{attrs}}},
+                   decomposition = @product, name = \"{name}\", version = 1 : i32}}> : ({a}, {b}) -> {c}
+                 \"func.return\"(%r) : ({c}) -> ()
+               }}) : () -> ()
+               \"func.func\"() <{{sym_name = \"product\", function_type = ({a}, {b}) -> {c}, sym_visibility = \"private\"}}> ({{
+                 ^bb0(%x: {a}, %y: {b}):
+                 %r = \"stablehlo.dot_general\"(%x, %y) <{{dot_dimension_numbers = #stablehlo.dot<
+                   lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>}}> : ({a}, {b}) -> {c}
+                 \"func.return\"(%r) : ({c}) -> ()
+               }}) : () -> ()
+             }}) {{mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32}} : () -> ()"
+        );
+        let program = Program::read(module.as_bytes()).expect("a program");
+        let options = Options { deterministic: true, ..Options::default() };
+        compile(program, &options, &on).expect_err("a refusal")
+    };
+    let parts = refused("rime.gemm", "b_layout = \"kn\", requested_splits = 4 : i64");
+    assert_eq!(parts.code, crate::Code::InvalidArgument, "{}", parts.message);
+    assert!(parts.message.contains("in 4 parts"), "{}", parts.message);
+    let unordered = refused("rime.qsa_attention_bwd", "");
+    assert_eq!(unordered.code, crate::Code::Unimplemented, "{}", unordered.message);
+    assert!(unordered.message.contains("rime.qsa_attention_bwd, whose sums have no order"), "{}", unordered.message);
+}
+
+/// Updates of a scatter that go to one place, as an embedding's gradient's rows do, are added as their threads come to
+/// them, each into memory; where runs are to agree to the bit, in the order they are given, each place written once: no
+/// kernel adds into memory. So too where windows that start apart overlap, and where the last update of a place takes
+/// it. What is outside is left out, as it is otherwise. Updates that no order of combining them first can be found for
+/// are refused there.
+#[test]
+fn a_scatters_updates_to_one_place_are_combined_in_one_order_where_runs_are_to_agree() {
+    let adds_into_memory = |compiled: &Compiled| {
+        let launched = compiled.steps.iter().filter_map(|step| match &step.action {
+            Action::Launch(kernel) => Some(kernel.launches.iter().map(|launch| launch.code.ptx.as_str())),
+            _ => None,
+        });
+        launched.flatten().any(|ptx| ptx.contains("red.global"))
+    };
+    // Rows of an [8, 4] table at six starts; windows of four of a [10] line at three; then the last of each taking it.
+    let rows = [Along { start: Some(0), at: None, size: 1 }, Along { start: None, at: Some(1), size: 4 }];
+    let line = [Along { start: Some(0), at: Some(1), size: 4 }];
+    // The operand's extents, where each update goes, the updates' extents, and what they are combined by.
+    type Case<'a> = (&'a [u64], &'a [Along], [u64; 2], Option<Binary>);
+    let cases: [Case<'_>; 3] =
+        [(&[8, 4], &rows, [6, 4], Some(Binary::Add)), (&[10], &line, [3, 4], Some(Binary::Add)), (&[10], &line, [3, 4], None)];
+    for (seed, (dims, to, given, by)) in cases.into_iter().enumerate() {
+        for deterministic in [false, true] {
+            let mut maker = Maker::new(11 + seed as u64);
+            let into = maker.param(Element::F32, dims);
+            let starts = maker.param(Element::S32, &[given[0], 1]);
+            let updates = maker.param(Element::F32, &given);
+            let scatter = Scatter { to: to.to_vec(), starts: vec![Some(0), None], by };
+            let found = maker.op(0, Op::Scatter(scatter), &[into, starts, updates], (Element::F32, dims));
+            let program = maker.returns(&[found]);
+            let (compiled, found, want) = both_as(&program, &mut maker.random, B200, deterministic);
+            assert_eq!(found, want, "{dims:?} {by:?}, deterministic {deterministic}");
+            if by.is_some() {
+                assert_eq!(adds_into_memory(&compiled), !deterministic, "{dims:?}, deterministic {deterministic}");
+            }
+        }
+    }
+    // What each update takes away from what is there comes to another float in another order, and has no one order
+    // that its updates could be combined in first.
+    let mut maker = Maker::new(14);
+    let (into, starts, updates) =
+        (maker.param(Element::F32, &[8, 4]), maker.param(Element::S32, &[6, 1]), maker.param(Element::F32, &[6, 4]));
+    let scatter = Scatter { to: rows.to_vec(), starts: vec![Some(0), None], by: Some(Binary::Subtract) };
+    let found = maker.op(0, Op::Scatter(scatter), &[into, starts, updates], (Element::F32, &[8, 4]));
+    let program = maker.returns(&[found]);
+    let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let options = Options { deterministic: true, ..Options::default() };
+    let refused = compile(program, &options, &on).expect_err("a refusal");
+    assert_eq!(refused.code, crate::Code::Unimplemented, "{}", refused.message);
+    assert!(refused.message.contains("in no one order"), "{}", refused.message);
+}
+
 /// A scan whose products take each turn's layer of a stack among the program's arguments is written out turn by turn,
-/// which then reads each layer where it is; one whose stack the program computes stays a loop, its turn one kernel. Both
-/// compute what the loop does.
+/// which then reads each layer where it is: so too where the stack is the argument without its leading dimension of one,
+/// and the layer is a product's operand through a broadcast that only adds one, as JAX's scans over a model's layers
+/// have them. One whose stack the program computes stays a loop, its turn one kernel. All compute what the loop does.
 #[test]
 fn a_scan_whose_products_take_layers_of_an_argument_is_written_out() {
-    for computed in [false, true] {
+    for stack in ["argument", "named otherwise", "computed"] {
         let mut maker = Maker::new(9);
-        let (x, layers) = (maker.param(Element::S32, &[4, 16]), maker.param(Element::S32, &[3, 16, 16]));
-        let layers = if computed {
-            maker.op(0, Op::Binary(Binary::Add), &[layers, layers], (Element::S32, &[3, 16, 16]))
-        } else {
-            layers
+        let x = maker.param(Element::S32, &[4, 16]);
+        let layers = match stack {
+            "argument" => maker.param(Element::S32, &[3, 16, 16]),
+            "named otherwise" => {
+                let layers = maker.param(Element::S32, &[1, 3, 16, 16]);
+                maker.op(0, Op::Reshape, &[layers], (Element::S32, &[3, 16, 16]))
+            }
+            _ => {
+                let layers = maker.param(Element::S32, &[3, 16, 16]);
+                maker.op(0, Op::Binary(Binary::Add), &[layers, layers], (Element::S32, &[3, 16, 16]))
+            }
         };
         let zero = maker.splat(0, Element::S32, &[], 0);
         let state = [zero, x];
@@ -1994,6 +2127,12 @@ fn a_scan_whose_products_take_layers_of_an_argument_is_written_out() {
         let start = maker.splat(turn, Element::S32, &[], 0);
         let layer = maker.op(turn, Op::DynamicSlice, &[layers, counter, start, start], (Element::S32, &[1, 16, 16]));
         let layer = maker.op(turn, Op::Reshape, &[layer], (Element::S32, &[16, 16]));
+        let layer = if stack == "named otherwise" {
+            let layer = maker.op(turn, Op::Broadcast { dims: vec![1, 2] }, &[layer], (Element::S32, &[1, 16, 16]));
+            maker.op(turn, Op::Reshape, &[layer], (Element::S32, &[16, 16]))
+        } else {
+            layer
+        };
         let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
         let next = maker.op(turn, Op::Dot(dot), &[rows, layer], (Element::S32, &[4, 16]));
         let one = maker.splat(turn, Element::S32, &[], 1);
@@ -2003,9 +2142,9 @@ fn a_scan_whose_products_take_layers_of_an_argument_is_written_out() {
         maker.node(0, Op::While { condition, body: turn }, &state, results.clone());
         let program = maker.returns(&results[1..]);
         let (compiled, found, want) = both(&program, &mut maker.random);
-        assert_eq!(found, want, "computed {computed}");
+        assert_eq!(found, want, "{stack}");
         let loops = count(&compiled.steps, &|step| matches!(step.action, Action::Loop { .. }));
-        assert_eq!(loops, usize::from(computed), "computed {computed}");
+        assert_eq!(loops, usize::from(stack == "computed"), "{stack}");
     }
 }
 

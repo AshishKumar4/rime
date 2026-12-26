@@ -1445,17 +1445,12 @@ impl Pass<'_, '_> {
             asks.into_iter().for_each(|ask| self.ask((group, 0), ask));
             return;
         }
-        // A fold of no more turns than a launch is worth is one launch. Where there are few to fold for, the threads of
-        // a warp share each fold, so that each takes a 32nd of its turns: where its largest input lies side by side
-        // along the fold. Where that lies side by side along the last of the part's own counters, as a matrix's columns
-        // that a row is multiplied by do, threads side by side take steps side by side, each folding by itself.
+        // A fold of no more turns than a launch is worth is one launch.
         let threads = self.fuser.threads;
         let steps: u64 = dims.iter().product();
         let turn: Vec<Index> = (dims.len()..dims.len() + over.len()).map(Index::dim).collect();
-        let largest = (inputs.iter().zip(place(&own, &turn))).max_by_key(|(input, _)| self.shape(**input).count());
-        let along = |at: &Index| dims.len().checked_sub(1).is_some_and(|last| at.counters() == [last]);
-        let across = largest.is_some_and(|(_, at)| at.last().is_some_and(along));
-        let shared = !across && count > WARP && steps.saturating_mul(WARP) <= threads;
+        let across = self.across(inputs, &place(&own, &turn), dims.len());
+        let shared = self.shared((count, steps), across);
         let lanes = if shared { WARP } else { 1 };
         let alone = count.saturating_mul(steps).div_ceil(threads);
         if count <= alone.max(FOLD) * lanes {
@@ -1484,11 +1479,23 @@ impl Pass<'_, '_> {
                 self.fuser.program.origins.insert(*piece, origin);
             }
         }
-        // What the pieces come to is folded as they were, which the fold's own body does for a reduction.
+        // What the pieces come to is folded as they were, which the fold's own body does for a reduction: in the steps of
+        // what is made of it, where those would take the fold itself so ([`Self::within`]).
         let last = self.combine(folding);
         let rank = dims.len();
-        let there = |at: &[Index], turn: &[Index]| vec![[at, turn].concat(); between.len()];
-        self.fold(&last, (&between, inits), (dims, &[pieces]), &there, results);
+        let held = between.len();
+        let there = move |at: &[Index], turn: &[Index]| vec![[at, turn].concat(); held];
+        let second = Folds {
+            folding: last.clone(),
+            inputs: between.clone(),
+            inits: inits.to_vec(),
+            over: vec![pieces],
+            place: Box::new(there),
+            zero: None,
+        };
+        if !matches!(results, [result] if self.folded_within(*result, second)) {
+            self.fold(&last, (&between, inits), (dims, &[pieces]), &there, results);
+        }
 
         let to = [dims, &[pieces]].concat();
         let mut parts = Vec::new();
@@ -1534,6 +1541,22 @@ impl Pass<'_, '_> {
         Reduction { folding, kept, dims: dims.to_vec(), input, inputs: node.results.len() }
     }
 
+    /// Whether the largest of `inputs`, each at its place of `places`, lies side by side along the last of a part's `own`
+    /// counters, as a matrix's columns that a row is multiplied by do.
+    fn across(&self, inputs: &[Value], places: &[Vec<Index>], own: usize) -> bool {
+        let largest = inputs.iter().zip(places).max_by_key(|(input, _)| self.shape(**input).count());
+        let along = |at: &Index| own.checked_sub(1).is_some_and(|last| at.counters() == [last]);
+        largest.is_some_and(|(_, at)| at.last().is_some_and(along))
+    }
+
+    /// Whether the threads of a warp share each fold of `count` turns for each of `steps`, each taking a 32nd of its
+    /// turns: where there are few to fold for, and its largest input lies side by side along the fold. Where that lies
+    /// side by side `across` the part's steps instead, threads side by side take steps side by side, each folding by
+    /// itself, reading side by side where a warp that shared a fold would read apart.
+    fn shared(&self, (count, steps): (u64, u64), across: bool) -> bool {
+        !across && count > WARP && steps.saturating_mul(WARP) <= self.fuser.threads
+    }
+
     /// Folds `node`, a reduction or a product whose result steps of parts ask for, in each of those parts' own steps,
     /// where all of them ask for each element once at most and the fold is short enough not to be split: what a part
     /// makes of what the fold comes to, it works out after the fold, so that the fold and what is made of it are one
@@ -1546,15 +1569,24 @@ impl Pass<'_, '_> {
         let (Op::Reduce { .. } | Op::Dot(_), [result]) = (&node.op, &node.results[..]) else {
             return false;
         };
-        let Some(asked) = self.asked.get(result).cloned() else {
-            return false;
-        };
-        // Parts that each ask for elements of their own, as the queries' heads and the keys' do of a norm of each head.
-        let parts: BTreeSet<(usize, usize)> = asked.iter().map(|(group, part, _)| (*group, *part)).collect();
-        if self.needed.contains(result) || parts.len() != asked.len() {
+        if self.asked_apart(*result).is_none() {
             return false;
         }
-        let Some(Folds { folding, inputs, inits, over, place, zero }) = self.folds(node) else {
+        self.folds(node).is_some_and(|folds| self.folded_within(*result, folds))
+    }
+
+    /// What parts ask for `result` at, where each asks for elements of its own, as the queries' heads and the keys' do
+    /// of a norm of each head, and nothing else needs it.
+    fn asked_apart(&self, result: Value) -> Option<Vec<(usize, usize, Vec<Index>)>> {
+        let asked = self.asked.get(&result)?;
+        let parts: BTreeSet<(usize, usize)> = asked.iter().map(|(group, part, _)| (*group, *part)).collect();
+        (!self.needed.contains(&result) && parts.len() == asked.len()).then(|| asked.clone())
+    }
+
+    /// Has `folds`, which make `result`, folded in the steps of the parts that ask for it, as [`Self::within`] has a
+    /// node's; whether they are.
+    fn folded_within(&mut self, result: Value, Folds { folding, inputs, inits, over, place, zero }: Folds) -> bool {
+        let Some(asked) = self.asked_apart(result) else {
             return false;
         };
         let count = over.iter().product::<u64>();
@@ -1568,7 +1600,8 @@ impl Pass<'_, '_> {
             let rows = open.moved_by(&at).last().map_or(0, |dim| dim + 1);
             let (own, then) = (open.dims[..rows].to_vec(), open.dims[rows..].to_vec());
             let (steps, after) = (own.iter().product::<u64>(), then.iter().product::<u64>());
-            let shared = count > WARP && steps.saturating_mul(WARP) <= threads;
+            let turn: Vec<Index> = (rows..rows + over.len()).map(Index::dim).collect();
+            let shared = self.shared((count, steps), self.across(&inputs, &place(&at, &turn), rows));
             let alone = count.saturating_mul(steps).div_ceil(threads);
             let piece = alone.max(FOLD) * if shared { WARP } else { 1 };
             let Group { asks, results, updates, .. } = &self.groups[group];
@@ -1584,12 +1617,12 @@ impl Pass<'_, '_> {
             within.push(((group, part, at), (rows, own, then), (steps, shared)));
         }
         let steps: u64 = within.iter().map(|(_, _, (steps, _))| steps).sum();
-        if steps > self.shape(*result).count() as u64 {
+        if steps > self.shape(result).count() as u64 {
             return false;
         }
-        self.asked.remove(result);
+        self.asked.remove(&result);
         for ((group, part, at), (rows, own, then), (_, shared)) in within {
-            self.groups[group].asks.remove(result);
+            self.groups[group].asks.remove(&result);
             if !then.is_empty() {
                 self.later((group, part), rows, over.len());
             }
@@ -1598,7 +1631,7 @@ impl Pass<'_, '_> {
             open.dims = own;
             open.fold = folded.fold.map(|fold| OpenFold { then, ..fold });
             open.known.extend(folded.known);
-            open.known.insert((*result, at.clone()), Made::Same((folding.out[0], Vec::new())));
+            open.known.insert((result, at.clone()), Made::Same((folding.out[0], Vec::new())));
             let turn: Vec<Index> = (rows..rows + over.len()).map(Index::dim).collect();
             self.ask_all((group, part), (&inputs, &inits), &folding, place(&at, &turn));
         }

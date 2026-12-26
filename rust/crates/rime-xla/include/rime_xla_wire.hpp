@@ -1084,6 +1084,7 @@ struct GraphRewriteOptions {
   bool fuse_row_hooks = true;
   bool recognize_patterns = true;
   bool use_cost_gate = true;
+  bool deterministic = false;
 };
 
 struct GraphRewriteRequest {
@@ -1243,7 +1244,8 @@ inline bool EncodeGraphRewriteRequest(const GraphRewriteRequest& req,
                   static_cast<uint8_t>(req.options.fuse_products ? 2u : 0u) |
                   static_cast<uint8_t>(req.options.fuse_row_hooks ? 4u : 0u) |
                   static_cast<uint8_t>(req.options.recognize_patterns ? 8u : 0u) |
-                  static_cast<uint8_t>(req.options.use_cost_gate ? 16u : 0u);
+                  static_cast<uint8_t>(req.options.use_cost_gate ? 16u : 0u) |
+                  static_cast<uint8_t>(req.options.deterministic ? 32u : 0u);
   w.WriteU8(flags);
 
   w.WriteU32(static_cast<uint32_t>(req.values.size()));
