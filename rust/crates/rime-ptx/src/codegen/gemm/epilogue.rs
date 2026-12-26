@@ -269,8 +269,9 @@ pub(crate) fn emit_slot_release(body: &mut Vec<String>, uses_tma: bool) {
 /// barriers' later use by peer CTAs and by the async proxy (TMA's and `tcgen05.commit`'s completions; PTX ISA §9.7.15.4:
 /// the fence "only applies to the prior mbarrier.init operations executed by the same thread"), the proxy fence the
 /// block's other shared-memory writes need before the async proxy reads them, and, where the kernel holds tensor
-/// memory, its fence before the meeting. Without the first, an H100 left a TMA load's completion out of a barrier that
-/// thread 0 had just initialized, and the barrier's waiters never woke. Every thread of the block runs it.
+/// memory, its fence before the meeting. An H100 ran the TF32 attention backward to its end with the first and never
+/// woke the waiters of its key tile's barrier without it, by the driver's compile and by ptxas's alike. Every thread of
+/// the block runs it.
 pub(crate) fn emit_barriers_published(body: &mut Vec<String>, tensor_memory: bool, cta_group: u32) {
     body.extend(["fence.mbarrier_init.release.cluster;".into(), "fence.proxy.async.shared::cta;".into()]);
     if tensor_memory {

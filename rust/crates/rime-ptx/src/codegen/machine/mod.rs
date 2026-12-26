@@ -3511,8 +3511,8 @@ impl<'a> Machine<'a> {
 
     /// The barrier at `at` in CTA `c`, checking that `by` has observed its initialization: through
     /// `fence.mbarrier_init` where `by` is a peer CTA or the async proxy (a copy's or a product's completion), and in
-    /// shared-memory order where it is the CTA's own. On an H100, a TMA load's completion left out a barrier that a
-    /// thread had initialized and only fenced with `fence.proxy.async` before the CTA met, and its waiters never woke.
+    /// shared-memory order where it is the CTA's own: every kernel publishes its barriers so
+    /// (`gemm::epilogue::emit_barriers_published`).
     fn visible_barrier(&self, c: usize, by: Agent, at: u32) -> Step<usize> {
         let index = self.barrier_at(c, at)?;
         let init = self.ctas[c].smem.to(at as usize / 4, Kind::Write).next();
