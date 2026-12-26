@@ -261,7 +261,7 @@ impl Writer<'_> {
             }
             match node.op {
                 Op::Composite(Composite { function, .. }) => {
-                    let (nodes, same) = definition(self.program, &node, function);
+                    let (nodes, same) = definition(&node, self.program.body_of(function));
                     self.same.extend(same);
                     left.extend(nodes.into_iter().rev());
                 }
@@ -269,12 +269,20 @@ impl Writer<'_> {
                     self.exchange(&what, &node.operands, node.results, &mut work);
                 }
                 Op::While { condition, body } if self.device.is_some() => {
-                    let among = self.partners(&[condition, body]);
                     let count = turns(self.program, (condition, body), &node.operands, &self.fixed);
                     if count == Some(0) {
                         self.same.extend(node.results.into_iter().zip(node.operands));
                         continue;
                     }
+                    if count == Some(1) {
+                        // There is no next turn to keep a private state for. Inlining also
+                        // lets this turn's arithmetic fuse with its callers and consumers.
+                        let (nodes, same) = definition(&node, &self.program.bodies[body]);
+                        self.same.extend(same);
+                        left.extend(nodes.into_iter().rev());
+                        continue;
+                    }
+                    let among = self.partners(&[condition, body]);
                     let shared = self.shared.contains(&condition);
                     let turns = match count {
                         Some(count) => Turns::Count(count),

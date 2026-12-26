@@ -700,9 +700,10 @@ impl Loops {
         let alone = parts.iter().filter(|part| stores(part)).count() == 1;
         parts.iter().all(|part| {
             // All that the part stores there, and not only some of it, has to be the step's own.
-            let mut places = part.stores.iter().filter(|store| store.output == output).map(|store| &store.at);
+            let extents = part.extents();
+            let mut places = part.stores.iter().filter(|store| store.output == output).map(|store| store.at.over(&extents));
             let place = places.next().filter(|place| alone && places.all(|other| other == *place) && part.is_apart(place));
-            let own = |at: &Index| place == Some(at);
+            let own = |at: &Index| place.as_ref().is_some_and(|store| at.over(&extents) == *store);
             part.nodes.iter().all(|node| !matches!(node, Node::Load { input: from, at } if *from == input && !own(at)))
         })
     }

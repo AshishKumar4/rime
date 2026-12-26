@@ -802,7 +802,7 @@ impl Fuser<'_> {
         self.scalars(&mut part, &body.nodes);
         part.put(0, Index::default(), (body.results[0], Vec::new()));
         // It has two elements of each tensor, whether it looks at them or not.
-        let mut writer = Writer { program: self.program, inputs: body.args.clone() };
+        let mut writer = Writer { program: self.program, constants: &self.constants, inputs: body.args.clone() };
         let parts = vec![writer.part(part)];
         let (inputs, outputs) = (self.buffers(&body.args), self.buffers(&body.results));
         let before = Loops { inputs, outputs, parts, in_place: Vec::new() };
@@ -817,7 +817,7 @@ impl Fuser<'_> {
         if let Some(into) = group.updates {
             self.updated.insert(group.results[0], into);
         }
-        let mut writer = Writer { program: self.program, inputs: group.updates.into_iter().collect() };
+        let mut writer = Writer { program: self.program, constants: &self.constants, inputs: group.updates.into_iter().collect() };
         let parts = group.parts.into_iter().map(|part| writer.part(part)).collect();
         let mut reads = writer.inputs;
         let in_place = if group.updates.is_some() { vec![(0, 0)] } else { Vec::new() };
@@ -1856,6 +1856,7 @@ impl Pass<'_, '_> {
 
 /// Writes down the loops of one kernel.
 struct Writer<'p> {
+    constants: &'p HashMap<Value, i128>,
     program: &'p Program,
     inputs: Vec<Value>,
 }
@@ -2020,6 +2021,12 @@ impl Writer<'_> {
         // Every type here has one: an operation of another is refused before.
         let ty = stored(shape.element).unwrap_or(Ty::U8);
         match made {
+            // An integer captured by the loop and the same literal in its body must
+            // produce the same start expression, including for a dynamic layer update.
+            None if self.constants.contains_key(&at.0) => {
+                let bits = self.constants[&at.0] as u64;
+                nodes.add(loops::Node::Const(ty, bits & (u64::MAX >> (64 - 8 * ty.bytes()))))
+            }
             None => {
                 let input = self.inputs.iter().position(|value| *value == at.0).unwrap_or_else(|| {
                     self.inputs.push(at.0);

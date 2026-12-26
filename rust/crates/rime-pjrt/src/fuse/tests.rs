@@ -2090,6 +2090,60 @@ fn a_loop_updates_its_state_where_it_is() {
     assert_eq!(count(turns, &|step| matches!(step.action, Action::Copy) && large(step)), 0);
 }
 
+/// A layerwise optimizer slices away a singleton, works with a matrix and puts it back.
+/// The slice normalizes negative indices with captured constants, the store with local ones.
+#[test]
+fn updating_the_layer_just_read_does_not_copy_the_other_layers() {
+    for turns in [1, 4] {
+        let mut maker = Maker::new(31);
+        let ty = Element::S32;
+        let bank = maker.param(ty, &[4, 8, 64]);
+        maker.program.functions[0].params[0].alias = Some(0);
+        let zero = maker.splat(0, ty, &[], 0);
+        let size = maker.splat(0, ty, &[], 4);
+        let state = [zero, bank];
+        let (condition, body) = (maker.body(&state), maker.body(&state));
+        let index = maker.program.bodies[condition].args[0];
+        let limit = maker.splat(condition, ty, &[], turns);
+        let more = maker.op(condition, Op::Compare(Compare::Lt), &[index, limit], (Element::Pred, &[]));
+        maker.program.bodies[condition].results = vec![more];
+        let [index, stack] = maker.program.bodies[body].args[..] else { unreachable!() };
+        let normalized = |maker: &mut Maker, zero, size| {
+            let negative = maker.op(body, Op::Compare(Compare::Lt), &[index, zero], (Element::Pred, &[]));
+            let wrapped = maker.op(body, Op::Binary(Binary::Add), &[index, size], (ty, &[]));
+            maker.op(body, Op::Select, &[negative, wrapped, index], (ty, &[]))
+        };
+        let from = normalized(&mut maker, zero, size);
+        let local = maker.splat(body, ty, &[], 0);
+        let rows = maker.splat(body, ty, &[], 4);
+        let to = normalized(&mut maker, local, rows);
+        let layer = maker.op(body, Op::DynamicSlice, &[stack, from, zero, zero], (ty, &[1, 8, 64]));
+        let row = maker.op(body, Op::Reshape, &[layer], (ty, &[8, 64]));
+        let row = maker.op(body, Op::Unary(Unary::Negate), &[row], (ty, &[8, 64]));
+        let new = maker.op(body, Op::Reshape, &[row], (ty, &[1, 8, 64]));
+        let stack = maker.op(body, Op::DynamicUpdateSlice, &[stack, new, to, local, local], (ty, &[4, 8, 64]));
+        let one = maker.splat(body, ty, &[], 1);
+        let next = maker.op(body, Op::Binary(Binary::Add), &[index, one], (ty, &[]));
+        maker.program.bodies[body].results = vec![next, stack];
+        let results = state.map(|id| maker.like(id));
+        maker.node(0, Op::While { condition, body }, &state, results.to_vec());
+        // The last step selects the new optimizer state when every update is committed.
+        // The unused old arm must not keep the original bank live across the scan.
+        let commit = maker.splat(0, Element::Pred, &[], 1);
+        let gate = maker.param(Element::Pred, &[]);
+        let proposed = maker.op(0, Op::Select, &[gate, results[1], results[1]], (ty, &[4, 8, 64]));
+        let result = maker.op(0, Op::Select, &[commit, proposed, bank], (ty, &[4, 8, 64]));
+        let program = maker.returns(&[result]);
+        let (plan, got, want) = both(&program, &mut maker.random);
+        assert_eq!(got, want);
+        assert_eq!(plan.outputs, [plan.inputs[0]]);
+        let bank_copy = |step: &Step| matches!(step.action, Action::Copy)
+            && plan.tensors[step.writes[0]].shape.count() >= 4 * 8 * 64;
+        assert_eq!(count(&plan.steps, &bank_copy), 0);
+        assert_eq!(plan.steps.iter().any(|step| matches!(step.action, Action::Loop { .. })), turns > 1);
+    }
+}
+
 /// The rows of an argument that no result takes over, side by side and from a byte any tensor may start at, are read
 /// where they are, a view of the argument: no launch copies them. From another byte they are copied.
 #[test]
