@@ -216,7 +216,7 @@ impl WalkBody<'_> {
                 body.push(format!("mov.f32 %f_dbonus{i}, {ZERO};"));
             }
             self.components(body, Part::FinalBar, &ADJOINT, false);
-            self.emit_turns_back(body, "WEIGHTS", |body| self.wkv_turn(body));
+            self.emit_turns_back(body, "WEIGHTS", None, |body| self.wkv_turn(body));
             self.components(body, Part::Row, &ADJOINT, true);
             // Each token position within the turn accumulated independently.
             // Join those chains pairwise, keeping the longest dependency short.
@@ -232,7 +232,7 @@ impl WalkBody<'_> {
             }
         } else {
             self.components(body, Part::State, &STATE, false);
-            self.emit_turns(body, "WEIGHTS", |body| self.wkv_turn(body));
+            self.emit_turns(body, "WEIGHTS", self.layout.turns, |body| self.wkv_turn(body));
             self.components(body, Part::Row, &STATE, true);
         }
     }

@@ -38,32 +38,28 @@ const FORKED_VALUES: u32 = 8;
 /// The tokens of a turn whose B and C rows a walk back holds at once (`WalkBody::chunk`).
 const CHUNK: u32 = 4;
 
-/// A token's registers in a turn of a walk, forked or not.
-fn turn_values(forked: bool) -> u32 {
-    if forked { TURN_VALUES + FORKED_VALUES } else { TURN_VALUES }
-}
-
 /// A thread's rates, carries and rate gradients, skip and bias with their gradients,
-/// a chunk's B and C rows, and the walk's scalars. The forked reverse walk also
+/// a chunk's B and C rows, and the walk's scalars. In reverse the entering
+/// states stay live across staging as well. The forked reverse walk also
 /// pipelines slot loads across the unrolled states. Count each stream once a state:
 /// the replayed input (`emit_taken`), its accumulated gradient (`emit_taken_bar`)
 /// and a held output's incoming gradient (`emit_left_bar`).
 fn held(spec: &ChannelWalkSpec, backward: bool) -> u32 {
     let slot_loads = if backward && spec.slots().is_some() { 2 + u32::from(spec.held() > 0) } else { 0 };
-    (3 + slot_loads) * spec.width() + 4 + 2 * CHUNK + WALK_SCALARS
+    (3 + u32::from(backward) + slot_loads) * spec.width() + 4 + 2 * CHUNK + WALK_SCALARS
 }
 
 /// Both directions agree on the spans. A reverse turn can be shorter than the
 /// forward's, which it divides, so its checkpoints still lie inside the span.
 pub(super) fn turns(spec: &ChannelWalkSpec, facts: NvidiaTargetFacts, backward: bool) -> (u32, u32, u32) {
-    let values = turn_values(spec.slots().is_some());
+    let slots = if spec.slots().is_some() { FORKED_VALUES } else { 0 };
     let fits = |reverse| {
-        let room = facts.thread_registers.saturating_sub(held(spec, reverse)) / values;
+        let room = facts.thread_registers.saturating_sub(held(spec, reverse)) / (TURN_VALUES + slots);
         1 << room.max(1).ilog2()
     };
     let forward = spec.seq_len.min(fits(false)).next_power_of_two();
     let turn = if backward { fits(true).min(forward) } else { forward };
-    (forward, turn, held(spec, false) + values * forward)
+    (forward, turn, held(spec, false) + (TURN_VALUES + slots) * forward)
 }
 
 /// The partial rows a backward program writes a turn: its tokens' B and C gradients, `turn 2N` values, a thread's
@@ -77,13 +73,40 @@ fn staged_bytes(layout: &WalkLayout, states: u32, rows: u32) -> u32 {
     rows * states * layout.turn * 4
 }
 
+fn adjoint_bytes(layout: &WalkLayout, states: u32) -> u32 {
+    staged_bytes(layout, states, 2) * (1 + layout.threads / 32)
+}
+
+/// Ampere and Ada schedule neighbouring B and C loads across the reductions in
+/// the straight-line reverse walk. The peak at two tokens and 32 states
+/// includes 40 registers per token. Keep the rate gradients beside the
+/// rows when that live set fills a thread, preserving the span geometry.
+fn shared_rates(spec: &ChannelWalkSpec, layout: &WalkLayout, facts: NvidiaTargetFacts) -> u32 {
+    if matches!(facts.family, crate::codegen::legalize::NvidiaIsaFamily::AmpereAdaMmaSync)
+        && spec.slots().is_none()
+        && layout.turns > 1
+        && held(spec, true) + 40 * layout.turn > facts.thread_registers
+    {
+        let room = facts.max_smem_bytes.saturating_sub(adjoint_bytes(layout, spec.width()));
+        (room / (4 * layout.threads)).min(spec.width())
+    } else {
+        0
+    }
+}
+
 /// The shared memory a selective launch takes: a turn's staged rows (B the forward's summary's, C the backward's,
 /// both the walks'), and the backward walk's warps' halved B and C gradients after them, `[warps, N, 2 turn]` fp32.
-pub(super) fn smem_bytes(layout: &WalkLayout, states: u32, backward: bool, stage: WalkStage) -> u32 {
+pub(super) fn smem_bytes(
+    spec: &ChannelWalkSpec, facts: NvidiaTargetFacts, layout: &WalkLayout, backward: bool, stage: WalkStage,
+) -> u32 {
+    let states = spec.width();
     match (stage, backward) {
         (WalkStage::Summary, _) => staged_bytes(layout, states, 1),
         (WalkStage::Walk, false) => staged_bytes(layout, states, 2),
-        (WalkStage::Walk, true) => staged_bytes(layout, states, 2) + layout.threads / 32 * states * 2 * layout.turn * 4,
+        (WalkStage::Walk, true) => {
+            let rows = shared_rates(spec, layout, facts);
+            adjoint_bytes(layout, states) + rows * layout.threads * 4
+        }
         (WalkStage::Join | WalkStage::Reduce, _) => 0,
     }
 }
@@ -445,7 +468,7 @@ impl WalkBody<'_> {
             body.push(format!("mov.f32 {m}, {ONE};"));
             body.push(format!("mov.f32 {h}, {ZERO};"));
         }
-        self.emit_turns(body, "S", |body| {
+        self.emit_turns(body, "S", self.layout.turns, |body| {
             self.emit_stage_rows(body, &[Part::Inputs]);
             self.emit_tokens(body, true, false, false);
             for (n, (m, h)) in (0..states).zip(decay.iter().zip(&state)) {
@@ -472,7 +495,7 @@ impl WalkBody<'_> {
             body.push(format!("mov.f32 {m}, {ONE};"));
             body.push(format!("mov.f32 {q}, {ZERO};"));
         }
-        self.emit_turns_back(body, "R", |body| {
+        self.emit_turns_back(body, "R", None, |body| {
             self.emit_stage_rows(body, &[Part::Reads]);
             self.emit_tokens(body, false, false, true);
             for (n, (m, q)) in (0..states).zip(decay.iter().zip(&carry)) {
@@ -517,7 +540,7 @@ impl WalkBody<'_> {
             self.emit_entering_ptr(body, Part::Entering.register(), states);
             self.emit_cells_run(body, true, &cells, "%p_live");
         }
-        self.emit_turns(body, "W", |body| {
+        self.emit_turns(body, "W", self.layout.turns, |body| {
             self.emit_stage_rows(body, &[Part::Inputs, Part::Reads]);
             self.emit_tokens(body, true, true, false);
             for (n, h) in (0..states).zip(&state) {
@@ -542,14 +565,6 @@ impl WalkBody<'_> {
             self.emit_row_ptr(body, Part::Row.register());
             self.emit_cells_run(body, true, &cells, "%p_live");
         }
-    }
-
-    /// `%rd_sp`: state `n`'s checkpoint of turn `%r_k` (`[B spans blocks, turns N, threads]`, rows `k N + n`).
-    fn emit_checkpoint_ptr(&self, body: &mut Vec<String>, n: u32) {
-        let states = self.states();
-        body.push(format!("mul.wide.u32 %rd_k, %r_k, {};", u64::from(states) * self.layout.row_bytes()));
-        self.emit_scratch_ptr(body, Scratch::Checkpoints, u64::from(self.layout.turns) * u64::from(states), n, None);
-        body.push("add.u64 %rd_sp, %rd_sp, %rd_k;".into());
     }
 
     /// The lane's bits `%p_b0..%p_b4`, and `%r_red`: its share of its warp's halved B and C gradients in shared
@@ -599,16 +614,23 @@ impl WalkBody<'_> {
         for d in rates_bar.iter().map(String::as_str).chain(["%f_dD", "%f_dbias"]) {
             body.push(format!("mov.f32 {d}, {ZERO};"));
         }
+        let shared = shared_rates(self.spec, self.layout, self.facts);
+        let address = |n: u32| format!("[%r_da + {}]", n * self.layout.threads * 4);
+        if shared > 0 {
+            body.push("mad.lo.u32 %r_da, %r_tid, 4, %r_smem;".into());
+            body.push(format!("add.u32 %r_da, %r_da, {};", adjoint_bytes(self.layout, states)));
+            for (n, value) in (0..shared).zip(&rates_bar) {
+                body.push(format!("st.shared.f32 {}, {value};", address(n)));
+            }
+        }
         self.emit_entering(body, &cells, false);
         if let Some(slots) = self.spec.slots() {
             self.emit_slots_zeroed(body, Part::GivenBar, slots.given, &cells, "G");
             self.emit_slots_zeroed(body, Part::HeldBar, slots.held, &cells, "H");
         }
-        self.emit_turns(body, "F", |body| {
-            for (n, h) in (0..states).zip(&state) {
-                self.emit_checkpoint_ptr(body, n);
-                emit_scratch_lanes(body, true, "%rd_sp", std::slice::from_ref(h));
-            }
+        let later = [8, 4, 2, 1];
+        let chunk = self.chunk();
+        self.replay(body, &cells, &carries, |body| {
             self.emit_stage_rows(body, &[Part::Inputs]);
             self.emit_tokens(body, true, false, false);
             for (n, h) in (0..states).zip(&state) {
@@ -620,11 +642,7 @@ impl WalkBody<'_> {
                     body.push(format!("fma.rn.f32 {h}, %f_e, {h}, %f_w;"));
                 }
             }
-        });
-        self.emit_entering(body, &carries, true);
-        let later = [8, 4, 2, 1];
-        let chunk = self.chunk();
-        self.emit_turns_back(body, "B", |body| {
+        }, |body| {
             self.emit_stage_rows(body, &[Part::Inputs, Part::Reads]);
             self.emit_tokens(body, true, false, true);
             for i in 0..turn {
@@ -633,9 +651,11 @@ impl WalkBody<'_> {
             }
             for (n, (q, rate_bar)) in (0..states).zip(carry.iter().zip(&rates_bar)) {
                 let rate = format!("%f_A0_{n}");
-                // The turn's states recomputed from its checkpoint: each token's decay and entering state.
-                self.emit_checkpoint_ptr(body, n);
-                emit_scratch_lanes(body, false, "%rd_sp", &["%f_hr".to_string()]);
+                if n < shared {
+                    body.push(format!("ld.shared.f32 {rate_bar}, {};", address(n)));
+                }
+                // Replay supplied this turn's entering cells before the token loads.
+                body.push(format!("mov.f32 %f_hr, {};", state[n as usize]));
                 for first in (0..turn).step_by(chunk as usize) {
                     self.emit_staged(body, 0, n, first, &self.b_names(first, chunk));
                     for i in first..first + chunk {
@@ -666,6 +686,9 @@ impl WalkBody<'_> {
                         emit_pair_halving(body, &format!("%f_kv{i}"), "%f_vc", 16);
                     }
                 }
+                if n < shared {
+                    body.push(format!("st.shared.f32 {}, {rate_bar};", address(n)));
+                }
                 let kept = emit_halving(body, &names("%f_kv", turn), &later);
                 let elected = if (2 * turn).ilog2() < 5 { "@%p_red " } else { "" };
                 for (j, value) in kept.iter().enumerate() {
@@ -680,6 +703,11 @@ impl WalkBody<'_> {
         if self.layout.spans == 1 && self.spec.slots().is_none() {
             self.emit_row_ptr(body, Part::Row.register());
             self.emit_cells_run(body, true, &carries, "%p_live");
+        }
+        if shared > 0 {
+            for (n, value) in (0..shared).zip(&rates_bar) {
+                body.push(format!("ld.shared.f32 {value}, {};", address(n)));
+            }
         }
         self.emit_entering_ptr(body, Part::RatesBar.register(), states);
         emit_f32_run(body, true, &rates_bar, "%p_live");
@@ -878,7 +906,7 @@ impl WalkBody<'_> {
         pred.extend(["%p_x", "%p_y", "%p_o", "%p_k", "%p_gl", "%p_red"].map(String::from));
         f32_.extend(GATE_LAW_F32.map(String::from));
         u32_.extend(
-            ["%r_smem", "%r_lane", "%r_warp", "%r_red", "%r_e", "%r_a", "%r_x", "%r_y", "%r_n", "%r_o", "%r_i"]
+            ["%r_da", "%r_smem", "%r_lane", "%r_warp", "%r_red", "%r_e", "%r_a", "%r_x", "%r_y", "%r_n", "%r_o", "%r_i"]
                 .map(String::from),
         );
     }
