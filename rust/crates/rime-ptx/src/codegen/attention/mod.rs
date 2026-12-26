@@ -2286,10 +2286,8 @@ fn emit_two_row_rescale_and_pack_p(body: &mut Vec<String>, spec: &AttentionCodeg
     }
 }
 
-/// A `tf32` call's register-resident `P` (`mma.sync` `m16n8k8`): of each step's 8 keys, a lane of group `g` takes columns
-/// `t` and `t + 4` (its place `t` in its four) of rows `g` and `g + 8` (`a0..a3`), which the scores' fragment gives the
-/// lanes of its four in pairs, column `c` lane `c / 2`'s `c % 2`-th.
-fn emit_two_row_tf32_p(body: &mut Vec<String>, spec: &AttentionCodegenSpec, pv_steps: u32) {
+/// Sets up lane indices for `emit_two_row_tf32_p_step` (once per tile before `P @ V`).
+fn emit_two_row_tf32_p_setup(body: &mut Vec<String>) {
     body.extend([
         "and.b32 %r_pk_lo, %r_lane, 0xFFFFFFFC;".into(),
         "shr.u32 %r_pk_h, %r_col_lane, 1;".into(),
@@ -2298,12 +2296,45 @@ fn emit_two_row_tf32_p(body: &mut Vec<String>, spec: &AttentionCodegenSpec, pv_s
         "and.b32 %r_pk_h, %r_col_lane, 1;".into(),
         "setp.ne.u32 %p_pk_odd, %r_pk_h, 0;".into(),
     ]);
+}
+
+/// Packs one `tf32` `P @ V` step (`step`, 8 keys) from `%f_s{step*4..+4}` into `%r_p0..3` on demand,
+/// keeping live `%r_p` at 4 registers instead of `4 * pv_steps` and ordering `emit_tf32_split` across steps.
+fn emit_two_row_tf32_p_step(body: &mut Vec<String>, spec: &AttentionCodegenSpec, step: u32) {
+    let r0 = step * 4;
+    for r in r0..r0 + 4 {
+        surface::emit_round_codes(body, spec, &format!("%f_s{r}"));
+    }
+    // `a0` (row `g`, column `t`), `a1` (`g + 8`), `a2` (column `t + 4`), `a3`.
+    for (k, (src, lo, hi)) in [
+        ("%r_pk_lo", r0, r0 + 1),
+        ("%r_pk_lo", r0 + 2, r0 + 3),
+        ("%r_pk_hi", r0, r0 + 1),
+        ("%r_pk_hi", r0 + 2, r0 + 3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        body.extend([
+            format!("mov.b32 %r_pk_x0, %f_s{lo};"),
+            format!("mov.b32 %r_pk_x1, %f_s{hi};"),
+            format!("shfl.sync.idx.b32 %r_pk_x0, %r_pk_x0, {src}, 31, 0xffffffff;"),
+            format!("shfl.sync.idx.b32 %r_pk_x1, %r_pk_x1, {src}, 31, 0xffffffff;"),
+            format!("selp.b32 %r_p{k}, %r_pk_x1, %r_pk_x0, %p_pk_odd;"),
+        ]);
+    }
+}
+
+/// A `tf32` call's register-resident `P` (`mma.sync` `m16n8k8`): of each step's 8 keys, a lane of group `g` takes columns
+/// `t` and `t + 4` (its place `t` in its four) of rows `g` and `g + 8` (`a0..a3`), which the scores' fragment gives the
+/// lanes of its four in pairs, column `c` lane `c / 2`'s `c % 2`-th.
+fn emit_two_row_tf32_p(body: &mut Vec<String>, spec: &AttentionCodegenSpec, pv_steps: u32) {
+    emit_two_row_tf32_p_setup(body);
     for step in 0..pv_steps {
         let r0 = step * 4;
         for r in r0..r0 + 4 {
             surface::emit_round_codes(body, spec, &format!("%f_s{r}"));
         }
-        // `a0` (row `g`, column `t`), `a1` (`g + 8`), `a2` (column `t + 4`), `a3`.
         for (k, (src, lo, hi)) in [("%r_pk_lo", r0, r0 + 1), ("%r_pk_lo", r0 + 2, r0 + 3), ("%r_pk_hi", r0, r0 + 1), ("%r_pk_hi", r0 + 2, r0 + 3)]
             .into_iter()
             .enumerate()
@@ -2460,6 +2491,11 @@ pub(super) fn tf32_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
             PtxType::F32,
             &["%f_split", "%f_split_hi", "%f_split_lo0", "%f_split_lo1", "%f_split_lo2", "%f_split_lo3"],
         ),
+        PtxRegDecl::named(
+            PtxType::U32,
+            &["%r_sp_k", "%r_sp_at", "%r_sp_in", "%r_sp_qa", "%r_sp_ka", "%r_sp_ac", "%r_sp_bc"],
+        ),
+        PtxRegDecl::named(PtxType::Pred, &["%p_sp"]),
     ]
 }
 
@@ -5922,7 +5958,7 @@ fn build_mma_sync_attn_kernel(
     let s_regs = s_groups * 4;
     let o_n_tiles = (part / 8).max(1);
     let o_regs = o_n_tiles * 4;
-    let p_regs = pv_steps * 4;
+    let p_regs = if spec.dtype == MmaDType::Tf32 { 4 } else { pv_steps * 4 };
 
     let mut body: Vec<String> = Vec::new();
     if spec.uses_pdl {
@@ -6298,26 +6334,48 @@ fn build_mma_sync_attn_kernel(
         let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
         let d_atom_bytes = tma_atom_bytes(spec.dtype, spec.swizzle, spec.head_cols());
         let v_atom_bytes = tma_atom_bytes(spec.dtype, v_swz, v_width);
-        for step in 0..qk_steps {
-            let k_byte = step * mk_bytes;
+        if split {
+            // Loop `k = 0..qk_steps` in PTX so `ptxas` never hoists 3-part split registers across unrolled K steps.
+            let qk_total_bytes = qk_steps * mk_bytes;
+            let stride = if uses_tma { d_atom_bytes.max(1) } else { q_row_bytes };
+            body.extend([
+                "mov.u32 %r_sp_k, 0;".into(),
+                "L_SP_QK:".into(),
+            ]);
+            if uses_tma {
+                body.extend([
+                    format!("div.u32 %r_sp_at, %r_sp_k, {stride};"),
+                    format!("rem.u32 %r_sp_in, %r_sp_k, {stride};"),
+                    format!("mad.lo.u32 %r_sp_qa, %r_sp_at, {}, %r_q_addr;", spec.block_q * stride),
+                    format!("mad.lo.u32 %r_sp_ka, %r_sp_at, {}, %r_k_addr;", spec.block_kv * stride),
+                ]);
+            } else {
+                body.extend([
+                    "mov.u32 %r_sp_in, %r_sp_k;".into(),
+                    "mov.u32 %r_sp_qa, %r_q_addr;".into(),
+                    "mov.u32 %r_sp_ka, %r_k_addr;".into(),
+                ]);
+            }
+            body.extend([
+                "add.u32 %r_sp_ac, %r_lm_acol, %r_sp_in;".into(),
+                "add.u32 %r_sp_bc, %r_lm_bcol, %r_sp_in;".into(),
+            ]);
             emit_smem_ld_addr(
                 body,
                 "%r_ld_a",
-                "%r_q_addr",
+                "%r_sp_qa",
                 "%r_q_warp_row",
-                "%r_lm_acol",
+                "%r_sp_ac",
                 spec.block_q,
                 q_row_bytes,
                 d_atom_bytes,
-                k_byte,
+                0,
                 uses_tma,
                 spec.swizzle,
                 "%r_swz",
             );
             body.push("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_a0, %r_a1, %r_a2, %r_a3}, [%r_ld_a];".into());
-            if split {
-                emit_tf32_split(body, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"], "%r_sa");
-            }
+            emit_tf32_split(body, &["%r_a0", "%r_a1", "%r_a2", "%r_a3"], "%r_sa");
             for g in 0..s_groups {
                 let k_row_off = g * 8;
                 let s0 = format!("%f_s{}", g * 4);
@@ -6332,10 +6390,36 @@ fn build_mma_sync_attn_kernel(
                 emit_smem_ld_addr(
                     body,
                     "%r_ld_b",
-                    "%r_k_addr",
+                    "%r_sp_ka",
                     "%r_k_row",
-                    "%r_lm_bcol",
+                    "%r_sp_bc",
                     spec.block_kv,
+                    q_row_bytes,
+                    d_atom_bytes,
+                    0,
+                    uses_tma,
+                    spec.swizzle,
+                    "%r_swz",
+                );
+                body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_b0, %r_b1}, [%r_ld_b];".into());
+                emit_tf32_split(body, &["%r_b0", "%r_b1"], "%r_sb");
+                emit_split_products(body, spec.dtype, [&s0, &s1, &s2, &s3]);
+            }
+            body.extend([
+                format!("add.u32 %r_sp_k, %r_sp_k, {mk_bytes};"),
+                format!("setp.lt.u32 %p_sp, %r_sp_k, {qk_total_bytes};"),
+                "@%p_sp bra L_SP_QK;".into(),
+            ]);
+        } else {
+            for step in 0..qk_steps {
+                let k_byte = step * mk_bytes;
+                emit_smem_ld_addr(
+                    body,
+                    "%r_ld_a",
+                    "%r_q_addr",
+                    "%r_q_warp_row",
+                    "%r_lm_acol",
+                    spec.block_q,
                     q_row_bytes,
                     d_atom_bytes,
                     k_byte,
@@ -6343,11 +6427,33 @@ fn build_mma_sync_attn_kernel(
                     spec.swizzle,
                     "%r_swz",
                 );
-                body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_b0, %r_b1}, [%r_ld_b];".into());
-                if split {
-                    emit_tf32_split(body, &["%r_b0", "%r_b1"], "%r_sb");
-                    emit_split_products(body, spec.dtype, [&s0, &s1, &s2, &s3]);
-                } else {
+                body.push("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_a0, %r_a1, %r_a2, %r_a3}, [%r_ld_a];".into());
+                for g in 0..s_groups {
+                    let k_row_off = g * 8;
+                    let s0 = format!("%f_s{}", g * 4);
+                    let s1 = format!("%f_s{}", g * 4 + 1);
+                    let s2 = format!("%f_s{}", g * 4 + 2);
+                    let s3 = format!("%f_s{}", g * 4 + 3);
+                    if k_row_off == 0 {
+                        body.push("mov.u32 %r_k_row, %r_lm_brow;".into());
+                    } else {
+                        body.push(format!("add.u32 %r_k_row, %r_lm_brow, {k_row_off};"));
+                    }
+                    emit_smem_ld_addr(
+                        body,
+                        "%r_ld_b",
+                        "%r_k_addr",
+                        "%r_k_row",
+                        "%r_lm_bcol",
+                        spec.block_kv,
+                        q_row_bytes,
+                        d_atom_bytes,
+                        k_byte,
+                        uses_tma,
+                        spec.swizzle,
+                        "%r_swz",
+                    );
+                    body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_b0, %r_b1}, [%r_ld_b];".into());
                     body.push(mma_op(
                         "{%r_a0, %r_a1, %r_a2, %r_a3}",
                         &s0,
@@ -6365,21 +6471,31 @@ fn build_mma_sync_attn_kernel(
         if rounds {
             body.push("@%p_peak bra L_MMA_PEAKS;".into());
         }
-        // Shared full-tile 2-row online softmax packing `P` directly into `%r_p[0..p_regs]` (zero SMEM P!).
+        // Shared full-tile 2-row online softmax packing `P` directly into `%r_p` (zero SMEM P!).
+        // TF32 packs 4 registers per `P @ V` step on demand to cap live registers (`-60` regs on `bkv=128`).
         emit_two_row_softmax(body, spec, s_groups);
-        emit_two_row_rescale_and_pack_p(body, spec, o_n_tiles, pv_steps);
+        if spec.dtype == MmaDType::Tf32 {
+            emit_two_row_rescale(body, o_n_tiles);
+            emit_two_row_tf32_p_setup(body);
+        } else {
+            emit_two_row_rescale_and_pack_p(body, spec, o_n_tiles, pv_steps);
+        }
         // Register-resident `P @ V` across `pv_steps = block_kv / 16` and `o_n_tiles = head_dim / 8`.
         for step in 0..pv_steps {
-            let p_base = step * 4;
-            let p_regs_arg = format!(
-                "{{%r_p{}, %r_p{}, %r_p{}, %r_p{}}}",
-                p_base,
-                p_base + 1,
-                p_base + 2,
-                p_base + 3
-            );
             let v_row_base = step * mk;
-            let p: Vec<String> = (p_base..p_base + 4).map(|i| format!("%r_p{i}")).collect();
+            let (p_regs_arg, p): (String, Vec<String>) = if spec.dtype == MmaDType::Tf32 {
+                emit_two_row_tf32_p_step(body, spec, step);
+                (
+                    "{%r_p0, %r_p1, %r_p2, %r_p3}".into(),
+                    vec!["%r_p0".into(), "%r_p1".into(), "%r_p2".into(), "%r_p3".into()],
+                )
+            } else {
+                let p_base = step * 4;
+                (
+                    format!("{{%r_p{}, %r_p{}, %r_p{}, %r_p{}}}", p_base, p_base + 1, p_base + 2, p_base + 3),
+                    (p_base..p_base + 4).map(|i| format!("%r_p{i}")).collect(),
+                )
+            };
             let p: Vec<&str> = p.iter().map(String::as_str).collect();
             if split {
                 emit_tf32_split(body, &p, "%r_sa");
