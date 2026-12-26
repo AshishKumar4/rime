@@ -4692,7 +4692,7 @@ mod tests {
     /// An arrival that products bring about when they are done says nothing of what their thread stored by itself.
     #[test]
     fn a_commit_publishes_no_store() {
-        let kernel = |count: u32, arrive: &str| {
+        let kernel = |count: u32, arrive: &str, published: &str| {
             handwritten(1, format!(
                 "ld.param.u64 %rd0, [out];
                  mov.u32 %r0, %tid.x;
@@ -4701,6 +4701,7 @@ mod tests {
                  setp.eq.u32 %p0, %r0, 0;
                  setp.ne.u32 %p1, %r0, 96;
                  @%p0 mbarrier.init.shared::cta.b64 [%r1], {count};
+                 {published}
                  fence.proxy.async.shared::cta;
                  bar.sync 0;
                  @%p0 st.shared.u32 [%r1+8], %r1;
@@ -4715,12 +4716,18 @@ mod tests {
                  ret;"
             ))
         };
+        let fenced = "fence.mbarrier_init.release.cluster;";
         let release = "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];";
-        assert_eq!(kernel(1, release), Ok(()));
+        assert_eq!(kernel(1, release, fenced), Ok(()));
         let commit = "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r1];";
-        let race = kernel(1, commit).expect_err("nothing orders the store before the load");
+        let race = kernel(1, commit, fenced).expect_err("nothing orders the store before the load");
         assert!(race.contains("a write"), "{race}");
-        let many = kernel(1 << 20, release).expect_err("more arrivals than an mbarrier counts");
+        // The async proxy completes only a barrier whose initialization `fence.mbarrier_init` published; the thread's
+        // own arrival needs no such fence.
+        assert_eq!(kernel(1, release, ""), Ok(()));
+        let unpublished = kernel(1, commit, "").expect_err("the commit completes a barrier its init never published");
+        assert!(unpublished.contains("not published to the async proxy"), "{unpublished}");
+        let many = kernel(1 << 20, release, fenced).expect_err("more arrivals than an mbarrier counts");
         assert!(many.contains("counts at most"), "{many}");
     }
 
@@ -4741,6 +4748,7 @@ mod tests {
                  shl.b32 %r3, %r0, 2;
                  st.shared.u32 [%r3 + 1024], %r0;
                  @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
+                 fence.mbarrier_init.release.cluster;
                  @!%p2 bra L_READY;
                  tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r2], 32;
                  tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;
@@ -4824,6 +4832,7 @@ mod tests {
                  setp.eq.u32 %p0, %r0, 0;
                  setp.eq.u32 %p1, %r0, {late};
                  @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
+                 fence.mbarrier_init.release.cluster;
                  @%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
                  fence.proxy.async.shared::cta;
                  bar.sync 0;
@@ -4857,6 +4866,7 @@ mod tests {
                  setp.eq.u32 %p0, %r0, 0;
                  setp.gt.u32 %p1, %r0, 31;
                  @%p0 mbarrier.init.shared::cta.b64 [%r2], 1;
+                 fence.mbarrier_init.release.cluster;
                  @%p0 st.shared.u32 [%r1], %r0;
                  fence.proxy.async.shared::cta;
                  bar.sync 0;
@@ -4901,6 +4911,7 @@ mod tests {
                  setp.eq.u32 %p1, %r0, 32;
                  @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
                  @%p0 mbarrier.init.shared::cta.b64 [%r2], 1;
+                 fence.mbarrier_init.release.cluster;
                  @%p0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
                  @%p0 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r2], 16;
                  fence.proxy.async.shared::cta;
@@ -4995,6 +5006,7 @@ mod tests {
                  setp.eq.u32 %p5, %r0, 2;
                  @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
                  @%p0 mbarrier.init.shared::cta.b64 [%r2], 1;
+                 fence.mbarrier_init.release.cluster;
                  fence.proxy.async.shared::cta;
                  bar.sync 0;
                  @%p1 st.shared.u32 [%r3], %r0;

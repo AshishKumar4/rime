@@ -1378,10 +1378,7 @@ fn build_blackwell_tcgen05_rec_kernel(
         ));
     }
     if direct_pkd {
-        body.extend([
-            "fence.proxy.async.shared::cta;".into(),
-            "bar.sync 0;".into(),
-        ]);
+        emit_barriers_published(&mut body, false, 1);
     } else {
         body.extend([
             format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {mma_bar_off}], 1;"),
