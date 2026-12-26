@@ -33,7 +33,7 @@ use crate::sharding::{Axis, Dim, Sharding, Split};
 const DOMAIN: &str = "rime.pjrt.executable";
 
 /// The layout of what follows the domain, which changes whenever a type here does.
-const FORMAT: u32 = 3;
+const FORMAT: u32 = 4;
 
 /// What an executable was made from and for, beside its program.
 #[derive(Debug, PartialEq, Eq)]
@@ -368,7 +368,7 @@ macro_rules! variants {
 }
 
 fields!(Compiled { program, steps, graph, plan, tensors, inputs, outputs, results, splits, aliases, fingerprint, stacked });
-fields!(Tensor { shape, constant, space, origin });
+fields!(Tensor { shape, constant, space, origin, within });
 fields!(Origin { name, source, names });
 variants!(Constant { 0 => Literal(literal), 1 => Device });
 fields!(Step { action, reads, writes });
