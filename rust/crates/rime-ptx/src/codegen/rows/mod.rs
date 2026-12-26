@@ -4256,6 +4256,127 @@ mod tests {
                 assert_eq!(got_c, exp_c, "{label} counts mismatch");
             }
         }
+
+        // Multi-token (`rows = 4`) 1-warp-per-token register-only butterfly grouped router
+        // (`E=256, G=8, P=32, groups_per_token=4, top_k=8`, sigmoid + bias + atomic `emit_counts`)
+        // plus softmax Max grouped variant, matching float64 reference across all tokens and
+        // summing atomic expert counts across CTAs.
+        for &(mlabel, score_fn, gscore) in &[
+            ("warp_deepseek_256_sig_top2_multi", RouterScore::Sigmoid, RouterGroupScore::Top2),
+            ("warp_grouped_256_sm_max_multi", RouterScore::Softmax, RouterGroupScore::Max),
+        ] {
+            let t_rows = 4usize;
+            let experts = 256usize;
+            let top_k = 8u32;
+            let opts = RouterOptions {
+                score_function: score_fn,
+                has_bias: true,
+                bias_in_weights: false,
+                expert_groups: 8,
+                groups_per_token: 4,
+                group_score: gscore,
+                excluded_group_score_bits: Some(0.0f32.to_bits()),
+                weight_sum_epsilon_bits: 1e-6f32.to_bits(),
+                weight_sum_min_bits: 0.0f32.to_bits(),
+            };
+            let spec = RouterSpec {
+                target_sm: sm,
+                top_k,
+                renormalize: true,
+                emit_counts: true,
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: 32,
+            };
+            let kern = emit_router_ptx_with_options(spec, opts, facts).unwrap();
+            assert_eq!(kern.formal_abi.zeroed_ret_indices, vec![3]);
+            let logits: Vec<f32> = (0..t_rows * experts)
+                .map(|i| (((i * 37 + 11) % 97) as f32 - 48.0) * 0.07)
+                .collect();
+            let bias: Vec<f32> = (0..experts)
+                .map(|e| (((e * 13 + 5) % 29) as f32 - 14.0) * 0.04)
+                .collect();
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [t_rows as u32, 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &[
+                    ("p_logits", ParamVal::Buf(0)),
+                    ("p_bias", ParamVal::Buf(1)),
+                    ("p_weights", ParamVal::Buf(2)),
+                    ("p_indices", ParamVal::Buf(3)),
+                    ("p_scores", ParamVal::Buf(4)),
+                    ("p_counts", ParamVal::Buf(5)),
+                    ("p_rows", ParamVal::U32(t_rows as u32)),
+                    ("p_experts", ParamVal::U32(experts as u32)),
+                ],
+                vec![
+                    f32_bytes(&logits),
+                    f32_bytes(&bias),
+                    vec![0u8; t_rows * (top_k as usize) * 4],
+                    vec![0u8; t_rows * (top_k as usize) * 4],
+                    vec![0u8; t_rows * experts * 4],
+                    vec![0u8; experts * 4],
+                ],
+            );
+            let got_w = read_f32s(&res.buffers[2]);
+            let got_idx = read_u32s(&res.buffers[3]);
+            let got_sc = read_f32s(&res.buffers[4]);
+            let got_cnt = read_u32s(&res.buffers[5]);
+            let mut exp_cnt = vec![0u32; experts];
+            for r in 0..t_rows {
+                let row_log = &logits[r * experts..(r + 1) * experts];
+                let row_sc = &got_sc[r * experts..(r + 1) * experts];
+                let ref_sc: Vec<f64> = match score_fn {
+                    RouterScore::Softmax => {
+                        let m = row_log.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b as f64));
+                        let ex: Vec<f64> = row_log.iter().map(|&v| ((v as f64) - m).exp()).collect();
+                        let s: f64 = ex.iter().sum();
+                        ex.into_iter().map(|v| v / s).collect()
+                    }
+                    _ => row_log.iter().map(|&v| 1.0 / (1.0 + (-(v as f64)).exp())).collect(),
+                };
+                for (e, (&gs, &es)) in row_sc.iter().zip(ref_sc.iter()).enumerate() {
+                    assert!((gs as f64 - es).abs() <= 2e-4, "{mlabel}[{r},{e}]: {gs} vs {es}");
+                }
+                let mut sel: Vec<f32> = (0..experts).map(|e| row_sc[e] + bias[e]).collect();
+                let mut gscores = Vec::with_capacity(8);
+                for g in 0..8 {
+                    let mut vals: Vec<f32> = sel[g * 32..(g + 1) * 32].to_vec();
+                    vals.sort_by_key(|&a| std::cmp::Reverse(order_key(a)));
+                    let gs = match gscore {
+                        RouterGroupScore::Max => vals[0],
+                        RouterGroupScore::Top2 => vals[0] + vals[1],
+                    };
+                    gscores.push((order_key(gs), g));
+                }
+                gscores.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let mut kept = [false; 8];
+                for &(_, g) in gscores.iter().take(4) {
+                    kept[g] = true;
+                }
+                for (e, s) in sel.iter_mut().enumerate() {
+                    if !kept[e / 32] {
+                        *s = 0.0;
+                    }
+                }
+                let mut order: Vec<usize> = (0..experts).collect();
+                order.sort_by(|&a, &b| order_key(sel[b]).cmp(&order_key(sel[a])).then_with(|| a.cmp(&b)));
+                let exp_idx: Vec<u32> = order.iter().take(top_k as usize).map(|&i| i as u32).collect();
+                assert_eq!(&got_idx[r * 8..(r + 1) * 8], &exp_idx[..], "{mlabel} row {r} idx");
+                for &i in &exp_idx {
+                    exp_cnt[i as usize] += 1;
+                }
+                let chosen: Vec<f64> = exp_idx.iter().map(|&i| ref_sc[i as usize]).collect();
+                let total = chosen.iter().sum::<f64>() + 1e-6;
+                for (j, (&gw, &c)) in got_w[r * 8..(r + 1) * 8].iter().zip(chosen.iter()).enumerate() {
+                    let ew = c / total;
+                    assert!((gw as f64 - ew).abs() <= 2e-4, "{mlabel} row {r} w[{j}]: {gw} vs {ew}");
+                }
+            }
+            assert_eq!(got_cnt, exp_cnt, "{mlabel} multi-token atomic counts mismatch");
+        }
     }
 
     #[test]
