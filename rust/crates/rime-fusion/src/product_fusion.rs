@@ -18,7 +18,7 @@ use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
 use rime_ptx::codegen::gemm::hooked::{Hooks, Read, Stored};
 use rime_ptx::codegen::gemm::persistent::{Stage4GemmSpec, plan_stage4_gemm_hooked};
 use rime_ptx::codegen::gemm::plan::{
-    GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
+    GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmReads, GemmScaleMode,
 };
 use rime_ptx::codegen::ir::MmaDType;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
@@ -548,8 +548,9 @@ fn try_fuse_matmul(
                         credited_pro_nodes.insert(n);
                     }
                     // The eliminated intermediate buffer is `target_val` (written by the standalone
-                    // prologue and read by the bare GEMM); both paths still read `pro.root_val`,
-                    // while `bare_s` and `fused_s` both price the operand at the MMA dtype.
+                    // prologue and read by the bare GEMM); both paths still read `pro.root_val`, while
+                    // `bare_s` and `fused_s` both price the operand's device bytes at the MMA dtype (the
+                    // fused one its staged rows as they lie, `GemmReads`).
                     let target_bytes = graph.value_shape(target_val).byte_size().unwrap_or(0);
                     boundary_saved_bytes =
                         boundary_saved_bytes.saturating_add(target_bytes.saturating_mul(2));
@@ -585,8 +586,8 @@ fn try_fuse_matmul(
                 .and_then(|bare_planned| {
                     let fused_lp = fused_planned.launch_plan.as_ref()?;
                     let bare_lp = bare_planned.launch_plan.as_ref()?;
-                    let fused_s = gemm_plan_seconds(&bare_req, fused_lp, &target).ok()??;
-                    let bare_s = gemm_plan_seconds(&bare_req, bare_lp, &target).ok()??;
+                    let fused_s = gemm_plan_seconds(&bare_req, fused_lp, &target, hooks.reads()).ok()??;
+                    let bare_s = gemm_plan_seconds(&bare_req, bare_lp, &target, GemmReads::NONE).ok()??;
                     Some((bare_s + unfused_extra_s) - fused_s)
                 });
             let Some(quoted_saved) = quoted else {

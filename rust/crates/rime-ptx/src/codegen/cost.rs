@@ -150,12 +150,13 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
     }
 }
 
-/// What launching `plan` makes the device do. A partial tile costs a whole one, and every tile
-/// stages its own copy of its rows and columns.
+/// What launching `plan` makes the device do, its operands read as `reads` says they lie. A partial tile costs a
+/// whole one, and every tile stages its own copy of its rows and columns.
 fn gemm_work(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
     family: NvidiaIsaFamily,
+    reads: GemmReads,
 ) -> Option<Work> {
     let tiles = |extent: u32, tile: u32| i64::from(extent.div_ceil(tile));
     let (tiles_m, tiles_n) = (tiles(req.m, plan.tile_m), tiles(req.n, plan.tile_n));
@@ -172,20 +173,27 @@ fn gemm_work(
     let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
     let result =
         f64::from(req.m) * f64::from(out_n) * f64::from(req.output_dtype.element_bytes());
-    let tile_bytes = |rows: u32| tiles_m as f64 * tiles_n as f64 * f64::from(rows) * depth as f64 * element;
-    let staged = tile_bytes(plan.tile_m + plan.tile_n);
+    let steps = tiles_m as f64 * tiles_n as f64 * (depth / i64::from(plan.tile_k)) as f64;
+    // Each operand's rows of a tile's steps as they lie (`RawOperand::row_bytes`): one read through a program as its
+    // storage packs it, the rest in the product's type.
+    let lying = |read: Option<RawOperand>, rows: u32| {
+        let row = read.unwrap_or(RawOperand::Elements(req.dtype)).row_bytes(plan.tile_k)?;
+        Some(steps * f64::from(rows) * f64::from(row))
+    };
+    let (a_lying, b_lying) = (lying(reads.a, plan.tile_m)?, lying(reads.b, plan.tile_n)?);
+    let staged = steps * f64::from(plan.tile_m + plan.tile_n) * f64::from(plan.tile_k) * element;
     // Rows threads stage where tensor cores read them as TMA's would lie (`stages_rows`: an operand TMA does not
-    // load, `gemm::staging`) pass through shared memory twice more: copied into a raw slot, then moved from it into
-    // the stage.
-    let moved_rows = if stages_rows(*req, family) {
-        u32::from(!plan.uses_tma) * plan.tile_m + u32::from(!plan.b_uses_tma) * plan.tile_n
+    // load, `gemm::staging`) pass through shared memory twice more as they lie: copied into a raw slot, then read
+    // from it into the stage.
+    let moved = if stages_rows(*req, family) {
+        f64::from(u8::from(!plan.uses_tma)) * a_lying + f64::from(u8::from(!plan.b_uses_tma)) * b_lying
     } else {
-        0
+        0.0
     };
     Some(Work {
         device_bytes: operands + result,
-        l2_bytes: staged + result,
-        shared_bytes: staged + 2.0 * tile_bytes(moved_rows),
+        l2_bytes: a_lying + b_lying + result,
+        shared_bytes: staged + 2.0 * moved,
         kernels: 1.0,
         chains: vec![gemm_chain(req, plan, family)],
         ..tensor
@@ -196,11 +204,12 @@ fn gemm_launch_geometry(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
     facts: &NvidiaTargetFacts,
+    reads: GemmReads,
 ) -> Option<(Work, (i64, i64, u32, u32))> {
     if req.kind != GemmKernelKind::Dense {
         return None;
     }
-    let work = gemm_work(req, plan, facts.family)?;
+    let work = gemm_work(req, plan, facts.family, reads)?;
     let programs = i64::from(req.m.div_ceil(plan.tile_m))
         * i64::from(req.n.div_ceil(plan.tile_n))
         * i64::from(plan.splits.max(1))
@@ -214,26 +223,28 @@ fn gemm_launch_geometry(
     Some((work, (programs, resident, plan.threads_per_block, plan.smem_bytes)))
 }
 
-/// Predicted seconds of a dense launch of `plan`, which `facts`' planner derived for `req`. `None` for the
-/// kinds whose rows are routed or split, which `gemm_work` does not describe.
+/// Predicted seconds of a dense launch of `plan`, which `facts`' planner derived for `req` and its operands' `reads`.
+/// `None` for the kinds whose rows are routed or split, which `gemm_work` does not describe.
 pub fn gemm_plan_seconds(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
     facts: &NvidiaTargetFacts,
+    reads: GemmReads,
 ) -> Result<Option<f64>, GemmPlanError> {
-    let Some((work, launch)) = gemm_launch_geometry(req, plan, facts) else {
+    let Some((work, launch)) = gemm_launch_geometry(req, plan, facts, reads) else {
         return Ok(None);
     };
     quoted(facts, "gemm", work, launch).map(Some).map_err(GemmPlanError::Legalize)
 }
 
-/// Within-group candidate rank key (lower is better) for a dense launch of `plan`.
+/// Within-group candidate rank key (lower is better) for a dense launch of `plan`, its operands read as `reads` says.
 pub fn gemm_plan_rank_key(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
     facts: &NvidiaTargetFacts,
+    reads: GemmReads,
 ) -> Result<Option<f64>, GemmPlanError> {
-    let Some((work, launch)) = gemm_launch_geometry(req, plan, facts) else {
+    let Some((work, launch)) = gemm_launch_geometry(req, plan, facts, reads) else {
         return Ok(None);
     };
     ranked(facts, "gemm", work, launch).map(Some).map_err(GemmPlanError::Legalize)
@@ -305,7 +316,7 @@ fn rank_dense_gemm_tiles(
     let mut scored: Vec<(bool, f64, KWalk, Option<TileTriple>)> = Vec::new();
     let (own_err, own_tma) = match derive_gemm_plan_for_layout(req, *facts, b_layout, reads) {
         Ok((plan, b_swizzle)) => {
-            if let Some(key) = gemm_plan_rank_key(&req, &plan, facts)? {
+            if let Some(key) = gemm_plan_rank_key(&req, &plan, facts, reads)? {
                 scored.push((part_rows(&plan, b_swizzle), key, walk(&plan), None));
                 (None, (plan.uses_tma, plan.b_uses_tma))
             } else {
@@ -391,7 +402,7 @@ fn rank_dense_gemm_tiles(
                 if (own_tma.0 && !plan.uses_tma) || (own_tma.1 && !plan.b_uses_tma) {
                     continue;
                 }
-                if let Some(key) = gemm_plan_rank_key(&asked, &plan, facts)? {
+                if let Some(key) = gemm_plan_rank_key(&asked, &plan, facts, reads)? {
                     scored.push((part_rows(&plan, b_swizzle), key, walk(&plan), Some((tile_m, tile_n, tile_k))));
                 }
             }
@@ -1832,7 +1843,7 @@ mod tests {
             let price = |m, n, k| {
                 let req = request(m, n, k);
                 let plan = derive_gemm_plan(req, facts).unwrap();
-                gemm_plan_seconds(&req, &plan, &facts).unwrap().unwrap()
+                gemm_plan_seconds(&req, &plan, &facts, GemmReads::NONE).unwrap().unwrap()
             };
             let small = price(300, 1000, 256);
             let large = price(4096, 4096, 4096);
@@ -1847,7 +1858,7 @@ mod tests {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let rank = |req| {
                 let plan = derive_gemm_plan(req, facts).ok()?;
-                gemm_plan_rank_key(&req, &plan, &facts).unwrap()
+                gemm_plan_rank_key(&req, &plan, &facts, GemmReads::NONE).unwrap()
             };
             for (m, n, k) in [(1024, 1024, 64), (300, 1000, 256), (128, 4096, 4096)] {
                 let least = rank(cheapest_gemm_request(request(m, n, k), &facts).unwrap()).unwrap();
@@ -1913,7 +1924,7 @@ mod tests {
         let plan = |req: GemmPlanRequest| {
             let (found, plan, _) =
                 cheapest_gemm_request_for_layout(req, &h100, (true, 1), GemmReads::NONE, |_, _| Ok(())).unwrap();
-            (gemm_plan_rank_key(&found, &plan, &h100).unwrap().unwrap(), plan)
+            (gemm_plan_rank_key(&found, &plan, &h100, GemmReads::NONE).unwrap().unwrap(), plan)
         };
         for (m, n, k) in [(8, 4096, 4096), (64, 4096, 4096), (64, 6144, 4096), (64, 24576, 4096), (128, 4096, 12288)] {
             let req = GemmPlanRequest { persistent: true, ..request(m, n, k) };
@@ -1935,13 +1946,33 @@ mod tests {
         }
     }
 
+    /// A staged operand's rows pass through its raw slot as they lie (`GemmReads`): a B read through a program from
+    /// 4-bit codes, eight to a word, moves and reads a quarter of the bytes of one stored in bf16 (row 20330), while
+    /// its stage holds the product's type either way.
+    #[test]
+    fn a_staged_operand_moves_through_its_raw_slot_as_it_lies() {
+        let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let req = GemmPlanRequest { persistent: true, ..request(256, 4096, 4096) };
+        let packed = GemmReads { a: None, b: Some(RawOperand::Packed { group: 8, words: 1 }) };
+        let stored = GemmReads { a: None, b: Some(RawOperand::Elements(MmaDType::Bf16)) };
+        let (plan, _) = derive_gemm_plan_for_layout(req, b200, (false, 1), packed).unwrap();
+        assert!(plan.uses_tma && !plan.b_uses_tma, "{plan:?}");
+        let work = |reads| gemm_work(&req, &plan, b200.family, reads).unwrap();
+        let (codes, values) = (work(packed), work(stored));
+        let steps = f64::from(req.m.div_ceil(plan.tile_m) * req.n.div_ceil(plan.tile_n) * req.k.div_ceil(plan.tile_k));
+        let rows = steps * f64::from(plan.tile_n * plan.tile_k);
+        let (as_codes, as_values) = (rows / 2.0, rows * 2.0);
+        assert_eq!(values.l2_bytes - codes.l2_bytes, as_values - as_codes);
+        assert_eq!(values.shared_bytes - codes.shared_bytes, 2.0 * (as_values - as_codes));
+    }
+
     /// Sides the planner would not pick itself, and asked sides its own choice of the others does not fit, are searched.
     #[test]
     fn the_search_takes_every_legal_side() {
         let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
         let price = |req, facts| {
             let plan = derive_gemm_plan(req, facts).unwrap();
-            gemm_plan_seconds(&req, &plan, &facts).unwrap().unwrap()
+            gemm_plan_seconds(&req, &plan, &facts, GemmReads::NONE).unwrap().unwrap()
         };
         let tf32 = GemmPlanRequest {
             dtype: MmaDType::Tf32,
@@ -2013,10 +2044,10 @@ mod tests {
                 ..req
             };
             let explicit_plan = derive_gemm_plan(explicit, a100).unwrap();
-            let explicit_key = gemm_plan_rank_key(&explicit, &explicit_plan, &a100).unwrap().unwrap();
+            let explicit_key = gemm_plan_rank_key(&explicit, &explicit_plan, &a100, GemmReads::NONE).unwrap().unwrap();
             let best_req = cheapest_gemm_request(req, &a100).unwrap();
             let best_plan = derive_gemm_plan(best_req, a100).unwrap();
-            let best_key = gemm_plan_rank_key(&best_req, &best_plan, &a100).unwrap().unwrap();
+            let best_key = gemm_plan_rank_key(&best_req, &best_plan, &a100, GemmReads::NONE).unwrap().unwrap();
             assert!(best_key <= explicit_key, "SM80 {tm}x{tn}x{tk} missed: {best_key} > {explicit_key}");
         }
         // Rejecting a fully pinned request propagates the admit error rather than returning Ok.
@@ -2041,8 +2072,8 @@ mod tests {
         let gated_req = GemmPlanRequest { epilogue: GemmEpilogue::SwigluPacked, ..plain_req };
         let plain_plan = derive_gemm_plan(plain_req, b200).unwrap();
         let gated_plan = derive_gemm_plan(gated_req, b200).unwrap();
-        let plain_work = gemm_work(&plain_req, &plain_plan, b200.family).unwrap();
-        let gated_work = gemm_work(&gated_req, &gated_plan, b200.family).unwrap();
+        let plain_work = gemm_work(&plain_req, &plain_plan, b200.family, GemmReads::NONE).unwrap();
+        let gated_work = gemm_work(&gated_req, &gated_plan, b200.family, GemmReads::NONE).unwrap();
         let half_out_bytes = 256.0 * 256.0 * 2.0;
         assert!(
             ((plain_work.device_bytes - gated_work.device_bytes) - half_out_bytes).abs() < 1e-6,
@@ -2071,7 +2102,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!((found_plan.tile_m, found_plan.tile_n, found_plan.tile_k), (32, 128, 640));
-        let deep_key = gemm_plan_rank_key(&found_req, &found_plan, &a100).unwrap().unwrap();
+        let deep_key = gemm_plan_rank_key(&found_req, &found_plan, &a100, packed_reads).unwrap().unwrap();
         let (best_packed_req, best_packed_plan, _) = cheapest_gemm_request_for_layout(
             deep_base,
             &a100,
@@ -2081,7 +2112,7 @@ mod tests {
         )
         .unwrap();
         let best_packed_key =
-            gemm_plan_rank_key(&best_packed_req, &best_packed_plan, &a100).unwrap().unwrap();
+            gemm_plan_rank_key(&best_packed_req, &best_packed_plan, &a100, packed_reads).unwrap().unwrap();
         assert!(
             best_packed_key <= deep_key,
             "packed 4-bit B 32x128x640 missed by search: {best_packed_key} > {deep_key}"
@@ -2354,8 +2385,8 @@ mod tests {
         let plan = derive_gemm_plan(req, facts).unwrap();
         let padded = GemmLaunchPlan { tile_m: 2 * plan.tile_m, ..plan };
         let (exact, wide) = (
-            gemm_work(&req, &plan, facts.family).unwrap(),
-            gemm_work(&req, &padded, facts.family).unwrap(),
+            gemm_work(&req, &plan, facts.family, GemmReads::NONE).unwrap(),
+            gemm_work(&req, &padded, facts.family, GemmReads::NONE).unwrap(),
         );
         assert!(wide.flops > exact.flops);
         assert!(wide.shared_bytes > exact.shared_bytes);
