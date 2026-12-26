@@ -30,10 +30,10 @@ use rime_ptx::codegen::abi::{
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionSurface, Bias, Dropout,
     Carried, Gate, GateAct, KeyCache, KeySpans, Pages, QueryPrologue, Rope, RopePullback, Sinks, AttentionPlanRequest, BackwardMakes, GRADIENTS_MADE,
-    AttentionScheduleKind, FlashDecodeSpec, QsaAttentionSpec, Rounds,
+    AttentionScheduleKind, FlashDecodeSpec, Rounds,
     derive_attention_plan, emit_attention_ptx, emit_flash_decode_direct_ptx,
-    DecodeMergeSpec, emit_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
-    emit_qsa_attention_fwd_ptx, plan_attention_with_facts,
+    DecodeMergeSpec, emit_decode_merge_ptx, emit_flash_decode_split_kv_ptx,
+    plan_attention_with_facts,
 };
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::cost::{
@@ -1210,6 +1210,8 @@ fn parse_io_dtype(s: &str) -> PyResult<ReductionIoDType> {
     threads_per_block=0,
     rows=0,
     weight_period=1,
+    sm_count=0,
+    smem_per_block_optin=0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_plan_row_launch<'py>(
@@ -1222,10 +1224,18 @@ fn codegen_plan_row_launch<'py>(
     threads_per_block: u32,
     rows: u32,
     weight_period: u32,
+    sm_count: u32,
+    smem_per_block_optin: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let sm = parse_target_sm(target_sm)?;
     let dt = parse_io_dtype(io_dtype)?;
-    let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let mut facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
+    if sm_count > 0 {
+        facts.multiprocessors = sm_count;
+    }
+    if smem_per_block_optin > 0 {
+        facts.max_smem_bytes = smem_per_block_optin;
+    }
     let plan = derive_row_launch_plan(
         dt,
         width_hint,
@@ -3176,98 +3186,6 @@ fn codegen_emit_flash_decode_ptx<'py>(
         }
     }
     .map_err(|err| emit_err("flash decode", err))?;
-    kernel_to_py(py, &generated)
-}
-
-/// Emits QSA / sink-augmented / packed-document / asymmetric-dim Forward or Backward Attention PTX.
-#[pyfunction]
-#[pyo3(signature = (
-    target_sm,
-    batch,
-    seq_q,
-    seq_kv,
-    num_q_heads,
-    num_kv_heads,
-    head_dim,
-    *,
-    value_dim=0,
-    backward=false,
-    io_dtype="bf16",
-    mask="causal",
-    window_size=0,
-    softcap=false,
-    has_sinks=false,
-    has_doc_ids=false,
-    accurate=false,
-    uses_pdl=false,
-    requested_block_q=0,
-    requested_block_kv=0,
-))]
-#[allow(clippy::too_many_arguments)]
-fn codegen_emit_qsa_attention_ptx<'py>(
-    py: Python<'py>,
-    target_sm: &str,
-    batch: u32,
-    seq_q: u32,
-    seq_kv: u32,
-    num_q_heads: u32,
-    num_kv_heads: u32,
-    head_dim: u32,
-    value_dim: u32,
-    backward: bool,
-    io_dtype: &str,
-    mask: &str,
-    window_size: u32,
-    softcap: bool,
-    has_sinks: bool,
-    has_doc_ids: bool,
-    accurate: bool,
-    uses_pdl: bool,
-    requested_block_q: u32,
-    requested_block_kv: u32,
-) -> PyResult<Bound<'py, PyDict>> {
-    let io = parse_io_dtype(io_dtype)?;
-    let spec = QsaAttentionSpec {
-        target_sm: parse_target_sm(target_sm)?,
-        io_dtype: io,
-        req: AttentionPlanRequest {
-            kind: if backward {
-                AttentionScheduleKind::QsaBackward
-            } else {
-                AttentionScheduleKind::QsaForward
-            },
-            dtype: io.to_mma_dtype(),
-            batch,
-            seq_q,
-            seq_kv,
-            num_q_heads,
-            num_kv_heads,
-            head_dim,
-            value_dim: if value_dim == 0 { head_dim } else { value_dim },
-            page_size: 0,
-            mask: parse_attention_mask_str(mask, window_size)?,
-            softcap,
-            has_sinks,
-            has_doc_ids,
-            accurate,
-            uses_pdl,
-            requested_block_q,
-            requested_block_kv,
-            requested_stages: 0,
-            requested_splits: 0,
-            keeps_probabilities: false,
-            staged_key_bytes: 0,
-            values_in_key: false,
-            makes: GRADIENTS_MADE,
-            split_grads: false,
-        },
-    };
-    let generated = if backward {
-        emit_qsa_attention_bwd_ptx(spec)
-    } else {
-        emit_qsa_attention_fwd_ptx(spec)
-    }
-    .map_err(|err| emit_err("qsa attention", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -5372,7 +5290,6 @@ pub fn register_codegen(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(codegen_emit_attention_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_attention_launch, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_flash_decode_ptx, m)?)?;
-    m.add_function(wrap_pyfunction!(codegen_emit_qsa_attention_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_recurrence_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_plan_recurrence_launch, m)?)?;
     m.add_function(wrap_pyfunction!(codegen_emit_recurrence_step_ptx, m)?)?;

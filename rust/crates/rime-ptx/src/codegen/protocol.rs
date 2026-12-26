@@ -2067,12 +2067,11 @@ impl Audit<'_> {
 mod tests {
     use super::*;
     use crate::codegen::pipeline::OverlapRule;
-    use crate::codegen::reduction::ReductionIoDType;
     use rime_facts::TargetSm;
     use crate::codegen::abi::{FormalScratchSpec, decode_formal_abi, dtype_bit, encode_formal_abi};
     use crate::codegen::attention::{
         AttentionCodegenSpec, AttentionDirection, AttentionMask, AttentionPlanRequest, GRADIENTS_MADE, AttentionScheduleKind, AttentionSurface,
-        QsaAttentionSpec, emit_attention_ptx, emit_qsa_attention_fwd_ptx,
+        emit_attention_ptx,
     };
     use crate::codegen::gemm::{GemmCodegenSpec, emit_gemm_ptx};
     use crate::codegen::inst::{Guard, Imm, Operand, PtxInst, PtxStmt, ScalarOp, parse_ptx_body};
@@ -5485,45 +5484,39 @@ mod tests {
         assert_eq!(broken, [OverlapRule::NeededWaits]);
     }
 
-    /// Copies, scores and values of three key tiles at once, in tensor memory.
-    fn qsa(target_sm: TargetSm) -> GeneratedKernel {
-        let req = AttentionPlanRequest {
-            kind: AttentionScheduleKind::QsaForward,
+    /// Copies, scores and values of key tiles in flight together (`emit_attention_ptx`).
+    fn prefill_attention(target_sm: TargetSm) -> GeneratedKernel {
+        let is_blackwell = target_sm == TargetSm::Sm100a;
+        let spec = AttentionCodegenSpec {
+            symbol: format!("rime_protocol_attn_{target_sm:?}").to_lowercase(),
+            target_sm,
+            direction: AttentionDirection::Forward,
             dtype: MmaDType::Bf16,
-            batch: 1,
-            seq_q: 1024,
-            seq_kv: 1024,
-            num_q_heads: 8,
-            num_kv_heads: 2,
+            block_q: if is_blackwell { 128 } else { 64 },
+            block_kv: 64,
             head_dim: 64,
             value_dim: 64,
-            page_size: 0,
+            stages: if is_blackwell { 3 } else { 2 },
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
             mask: AttentionMask::Causal,
             softcap: false,
-            has_sinks: false,
-            has_doc_ids: false,
-            accurate: false,
-            uses_pdl: false,
-            requested_block_q: 0,
-            requested_block_kv: 0,
-            requested_stages: 0,
-            requested_splits: 0,
-            keeps_probabilities: false,
-            staged_key_bytes: 0,
-            values_in_key: false,
-            makes: GRADIENTS_MADE,
-            split_grads: false,
+            gqa_ratio: 1,
+            swizzle: if is_blackwell { SwizzleMode::B128 } else { SwizzleMode::None },
+            surface: AttentionSurface::default(),
+            kv_splits: 1,
+            packed_heads: 1,
         };
-        let spec = QsaAttentionSpec { target_sm, io_dtype: ReductionIoDType::Bf16, req };
-        emit_qsa_attention_fwd_ptx(spec).expect("a legal kernel")
+        emit_attention_ptx(&spec).expect("a legal attention kernel")
     }
 
     #[test]
     fn dependent_products_of_different_tiles_overlap() {
-        let target = TargetSm::Sm100a;
-        let clean = qsa(target);
-        assert!(clean.known_defects.is_empty());
-        let broken = newly_broken(&clean, target, |stmts, _| {
+        let ampere = prefill_attention(TargetSm::Sm80);
+        assert!(ampere.known_defects.is_empty());
+        let broken = newly_broken(&ampere, TargetSm::Sm80, |stmts, _| {
             for stmt in stmts.iter_mut() {
                 if let Some(PtxInst::CpAsyncWait { pending }) = inst_mut(stmt) {
                     *pending = 0;
@@ -5531,14 +5524,21 @@ mod tests {
             }
         });
         assert!(broken.contains(&OverlapRule::LoadsInFlight), "{broken:?}");
+
+        let target = TargetSm::Sm100a;
+        let clean = prefill_attention(target);
+        assert!(clean.known_defects.is_empty());
         let broken = newly_broken(&clean, target, |stmts, _| {
-            // Wait for the values of a tile before the scores of the next are multiplied.
-            let values = all(stmts, |i| matches!(i, PtxInst::Tcgen05Commit { .. }))[1];
+            // Wait for the values of a tile (`o_full`) before the scores of the next are multiplied.
+            let mma_loop = label(stmts, "L_MMA_LOOP");
+            let values = (mma_loop..stmts.len())
+                .find(|&i| matches!(inst(&stmts[i]), Some(PtxInst::Tcgen05Commit { .. })))
+                .expect("PV commit in MMA loop");
             insert(
                 stmts,
                 values + 1,
                 "L_MUTANT_WAIT:
-                 mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar_pv], %r_turn;
+                 mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar], %r_b;
                  @!%p_wait bra L_MUTANT_WAIT;",
             );
         });
