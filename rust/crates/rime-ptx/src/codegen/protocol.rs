@@ -1131,7 +1131,13 @@ pub fn verify_launch_scratch_coverage(
                 Ok(aligns) => aligns,
                 Err(AffineError::Defect(why)) => return Err(why),
                 Err(AffineError::Unproven(_)) => {
-                    verify_reduction_bounds_sound(&program, &launch, &commuting)?
+                    verify_reduction_bounds_sound(
+                        &program,
+                        &launch,
+                        &commuting,
+                        &AffineScope::Concrete,
+                        abi,
+                    )?
                 }
             };
             check_aligns(&commuting, &aligns)?;
@@ -1549,7 +1555,7 @@ impl Audit<'_> {
     fn run_planned(&mut self, planned: Vec<Planned>) -> Result<(), String> {
         self.launches += planned.len();
         audit_dump::batch("sweep")?;
-        let ran = Self::run((self.program, self.steals_tiles), &planned, self.clusters, &mut self.coverage);
+        let ran = Self::run((self.program, self.steals_tiles, self.abi), &planned, self.clusters, &mut self.coverage);
         audit_dump::verdict(&ran)?;
         self.clusters += ran?;
         for plan in &planned {
@@ -1573,7 +1579,7 @@ impl Audit<'_> {
     /// Runs the clusters of `planned`, before which there were `before`: those that do the same as one, and those that
     /// differ at the same time. How many they are.
     fn run(
-        (program, steals_tiles): (&Program<'_>, bool),
+        (program, steals_tiles, abi): (&Program<'_>, bool, &FormalKernelAbi),
         planned: &[Planned],
         before: usize,
         coverage: &mut Coverage,
@@ -1652,8 +1658,14 @@ impl Audit<'_> {
                         Ok(aligns) => aligns,
                         Err(AffineError::Defect(why)) => return Err(describe(why)),
                         Err(AffineError::Unproven(_)) => {
-                            verify_reduction_bounds_sound(program, &plan.launch, &accum)
-                                .map_err(describe)?
+                            verify_reduction_bounds_sound(
+                                program,
+                                &plan.launch,
+                                &accum,
+                                &plan.affine_scope,
+                                abi,
+                            )
+                            .map_err(describe)?
                         }
                     };
                     for (buf, align) in aligns {
@@ -1788,7 +1800,7 @@ impl Audit<'_> {
     fn raise(&self, starts: &mut [u32], moved: &[Planned]) -> Result<bool, String> {
         let mut coverage = Coverage::new(self.program, self.abi.smem_bytes);
         audit_dump::batch("alignment")?;
-        let ran = Self::run((self.program, self.steals_tiles), moved, 0, &mut coverage);
+        let ran = Self::run((self.program, self.steals_tiles, self.abi), moved, 0, &mut coverage);
         audit_dump::verdict(&ran)?;
         self.moved_clusters.set(self.moved_clusters.get() + ran?);
         let moves = coverage.moves.iter().map(|((buffer, _), moves)| (*buffer, moves.bytes));
@@ -3450,6 +3462,73 @@ mod tests {
         assert!(
             audit_protocol(&selp_kernel, &abi_selp, facts(TargetSm::Sm90a), 0).is_err(),
             "unsampled CTA 17 OOB via selp MUST be rejected by audit_protocol"
+        );
+
+        // 4. 32-bit negative-immediate compare (`setp.eq.u32 %p1, %r1, -1`): `Imm::Neg(-1)` has
+        //    raw 64-bit bits `u64::MAX`, which PTX compares as 32-bit `0xFFFFFFFF`. Guarding the
+        //    OOB reduction by `%p1` must stay reachable and fail in both concrete and ABI-wide audits.
+        let neg1_kernel = PtxKernel {
+            name: "red_selp_neg1_oob".into(),
+            reg_decls: vec![
+                PtxRegDecl::named(PtxType::Pred, &["%p0", "%p1"]),
+                PtxRegDecl::named(PtxType::U32, &["%r0", "%r1"]),
+                PtxRegDecl::named(PtxType::U64, &["%rd0", "%rd1", "%rd2", "%rd3"]),
+                PtxRegDecl::named(PtxType::F32, &["%f0"]),
+            ],
+            body: vec![
+                "ld.param.u64 %rd0, [in];".to_string(),
+                "ld.param.u64 %rd1, [scratch];".to_string(),
+                "ld.param.u64 %rd2, [out];".to_string(),
+                "mov.f32 %f0, 0f3F800000;".to_string(),
+                "mov.u32 %r0, %ctaid.x;".to_string(),
+                "setp.eq.u32 %p0, %r0, 17;".to_string(),
+                "selp.b64 %rd3, 4, 0, %p0;".to_string(),
+                "add.u64 %rd1, %rd1, %rd3;".to_string(),
+                "selp.u32 %r1, 0xffffffff, 0, %p0;".to_string(),
+                "setp.eq.u32 %p1, %r1, -1;".to_string(),
+                "@%p1 red.global.add.f32 [%rd1], %f0;".to_string(),
+                "ret;".to_string(),
+            ]
+            .into(),
+            ..selp_kernel.clone()
+        };
+        assert!(
+            verify_launch_scratch_coverage(&neg1_kernel, &abi_selp, TargetSm::Sm90a, &args, &rets, &[]).is_err(),
+            "32-bit -1 compare guard over OOB reduction MUST remain reachable in concrete check"
+        );
+        assert!(
+            audit_protocol(&neg1_kernel, &abi_selp, facts(TargetSm::Sm90a), 0).is_err(),
+            "32-bit -1 compare guard over OOB reduction MUST remain reachable in audit_protocol"
+        );
+
+        // 5. Unconstrained `ScalarU32 Any k` (`k == 17 ? 4 : 0`): `audit_protocol` sweeps only
+        //    `k in {0, 1}`, so `AbiWide` MUST treat `ScalarParamRule::Any` as Top and reject it.
+        let mut abi_free_k = abi_selp.clone();
+        abi_free_k.param_roles.push(FormalParamRole::ScalarU32);
+        abi_free_k.scalar_rules.push(ScalarParamRule::Any);
+        let mut free_k_params = selp_kernel.params.clone();
+        free_k_params.push(PtxParam { name: "p_k".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+        let free_k_kernel = PtxKernel {
+            name: "red_free_scalar_k17_oob".into(),
+            params: free_k_params,
+            body: vec![
+                "ld.param.u64 %rd0, [in];".to_string(),
+                "ld.param.u64 %rd1, [scratch];".to_string(),
+                "ld.param.u64 %rd2, [out];".to_string(),
+                "ld.param.u32 %r0, [p_k];".to_string(),
+                "mov.f32 %f0, 0f3F800000;".to_string(),
+                "setp.eq.u32 %p0, %r0, 17;".to_string(),
+                "selp.b64 %rd3, 4, 0, %p0;".to_string(),
+                "add.u64 %rd1, %rd1, %rd3;".to_string(),
+                "red.global.add.f32 [%rd1], %f0;".to_string(),
+                "ret;".to_string(),
+            ]
+            .into(),
+            ..selp_kernel
+        };
+        assert!(
+            audit_protocol(&free_k_kernel, &abi_free_k, facts(TargetSm::Sm90a), 0).is_err(),
+            "unconstrained ScalarU32 Any k==17 OOB MUST be rejected under AbiWide audit_protocol"
         );
     }
 

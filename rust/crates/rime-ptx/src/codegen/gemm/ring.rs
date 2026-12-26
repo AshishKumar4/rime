@@ -796,6 +796,8 @@ pub(crate) fn emit_coalesced_row_stores(
         };
 
         body.push(format!("@!%p_row_ok bra L_V4D_{tag};"));
+        body.push(format!("setp.lt.u32 %p_col_ok, {col_base_reg}, {ldo_reg};"));
+        body.push(format!("@!%p_col_ok bra L_V4D_{tag};"));
         body.push(format!("mul.wide.u32 %rd_ep_off, {row_reg}, {ldo_reg};"));
         body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col_base_reg};"));
         body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
@@ -810,21 +812,20 @@ pub(crate) fn emit_coalesced_row_stores(
         body.push(format!("setp.eq.u32 %p_store, {al_reg}, 0;"));
         body.push(format!("@!%p_store bra L_V4U_{tag};"));
 
-        body.push(format!("add.u32 %r_tmp, {col_base_reg}, {n};"));
-        body.push(format!("setp.le.u32 %p_col_ok, %r_tmp, {ldo_reg};"));
+        body.push(format!("sub.u32 %r_tmp, {ldo_reg}, {col_base_reg};"));
+        body.push(format!("setp.ge.u32 %p_col_ok, %r_tmp, {n};"));
         body.push(format!("@!%p_col_ok bra L_V4P_{tag};"));
         for v in 0..n_vec {
             emit_vec_group(body, v);
         }
         body.push(format!("bra L_V4D_{tag};"));
 
-        // Aligned boundary tile (`col_base + n > ldo`): vectorize every full group
-        // before falling back to scalar only for the final tail.
+        // Aligned boundary tile (`col_base < ldo` and `ldo - col_base < n`): vectorize every full
+        // group before falling back to scalar only for the final tail.
         body.push(format!("L_V4P_{tag}:"));
         for v in 0..n_vec {
             let end_col = (v + 1) * elems_per_vec;
-            body.push(format!("add.u32 %r_tmp, {col_base_reg}, {end_col};"));
-            body.push(format!("setp.le.u32 %p_col_ok, %r_tmp, {ldo_reg};"));
+            body.push(format!("setp.ge.u32 %p_col_ok, %r_tmp, {end_col};"));
             body.push(format!("@!%p_col_ok bra L_V4PT_{tag}_{v};"));
             emit_vec_group(body, v);
             body.push(format!("bra L_V4PN_{tag}_{v};"));
