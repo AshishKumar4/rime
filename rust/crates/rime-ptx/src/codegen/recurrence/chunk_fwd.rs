@@ -579,6 +579,112 @@ fn emit_padded_tiles(
     }
 }
 
+/// The rows of a diagonal block of a chunk's inverse (`emit_unit_lower_inverse`): fla's solve's sub-chunk.
+const SOLVE_BLOCK: u32 = 16;
+
+/// `T = (I + A)^-1` of the strictly lower fp32 `[c, c]` matrix at `a_addr` in shared memory, its strictly lower part
+/// written in place of `A`'s (the WY launch's inverse), in fp32 on the threads by blocks of `SOLVE_BLOCK` rows. Each
+/// diagonal block's inverse first, a thread a column, all blocks at once: column `j` of `(I + A_bb)^-1` from its own
+/// earlier rows alone, `t_r = -sum_{k < r} A[r, k] t_k` with `t_j = 1`, so it lives in the thread's registers.
+/// Then each later block row `i` in turn, a thread a column `j` of the rows above it: `M_ij = sum_{j <= k < i} A_ik
+/// T_kj` (`T_jj` with its unit diagonal) and `T_ij = -T_ii M_ij`, the column's `SOLVE_BLOCK` values in registers.
+/// Its dependent chain is a block's rows and the block rows, where row by row it was every row's (a barrier a row
+/// and up to `c - 2` dependent products). Every product fp32, as the row-by-row solve's.
+fn emit_unit_lower_inverse(body: &mut Vec<String>, c: u32, a_addr: &str) {
+    let b = SOLVE_BLOCK;
+    assert!(c.is_multiple_of(b) && c <= THREADS, "a chunk's inverse is whole blocks, a column a thread");
+    let held: [&str; SOLVE_BLOCK as usize] = std::array::from_fn(|r| STAGE_F32[r]);
+    let row = c * 4;
+    // The diagonal blocks: thread `tid < c` the column `tid` of its block (`%r_lr` the block's first row, `%r_d` the
+    // column within it).
+    body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
+    body.push("@!%p_in bra L_INV_DIAG_W;".into());
+    body.push(format!("and.b32 %r_lr, %r_tid, 0x{:X};", !(b - 1)));
+    body.push(format!("and.b32 %r_d, %r_tid, {};", b - 1));
+    body.push(format!("mul.lo.u32 %r_idx, %r_lr, {};", (c + 1) * 4));
+    body.push(format!("add.u32 %r_aptr, {a_addr}, %r_idx;"));
+    for (k, value) in held.iter().enumerate() {
+        body.push(format!("setp.eq.u32 %p_ddone, %r_d, {k};"));
+        body.push(format!("selp.f32 {value}, 0f3F800000, 0f00000000, %p_ddone;"));
+    }
+    for r in 1..b {
+        for k in 0..r {
+            body.push(format!("ld.shared.f32 %f_qv, [%r_aptr + {}];", r * row + k * 4));
+            body.push(if k == 0 {
+                format!("mul.f32 %f_sum, %f_qv, {};", held[0])
+            } else {
+                format!("fma.rn.f32 %f_sum, %f_qv, {}, %f_sum;", held[k as usize])
+            });
+        }
+        body.push("neg.f32 %f_sum, %f_sum;".into());
+        body.push(format!("setp.lt.u32 %p_ddone, %r_d, {r};"));
+        body.push(format!("selp.f32 {0}, %f_sum, {0}, %p_ddone;", held[r as usize]));
+    }
+    body.push("L_INV_DIAG_W:".into());
+    // Written once every thread of the block has read the rows it replaces.
+    body.push("bar.sync 0;".into());
+    body.push("@!%p_in bra L_INV_DIAG_S;".into());
+    body.push(format!("mad.lo.u32 %r_idx, %r_lr, {c}, %r_tid;"));
+    body.push("shl.b32 %r_soff, %r_idx, 2;".into());
+    body.push(format!("add.u32 %r_saddr, {a_addr}, %r_soff;"));
+    for r in 1..b {
+        body.push(format!("setp.lt.u32 %p_ddone, %r_d, {r};"));
+        body.push(format!("@%p_ddone st.shared.f32 [%r_saddr + {}], {};", r * row, held[r as usize]));
+    }
+    body.push("L_INV_DIAG_S:".into());
+    body.push("bar.sync 0;".into());
+    // Each later block row `first..first + b`, thread `tid < first` its column of the rows above.
+    for first in (b..c).step_by(b as usize) {
+        let tag = format!("L_INV{first}");
+        body.push(format!("setp.lt.u32 %p_in, %r_tid, {first};"));
+        body.push(format!("@!%p_in bra {tag}_W;"));
+        // `M`'s column from `A`'s, the term of `T_jj`'s unit diagonal (`k = j`).
+        body.push(format!("add.u32 %r_idx, %r_tid, {};", first * c));
+        body.push("shl.b32 %r_soff, %r_idx, 2;".into());
+        body.push(format!("add.u32 %r_saddr, {a_addr}, %r_soff;"));
+        for (r, value) in held.iter().enumerate() {
+            body.push(format!("ld.shared.f32 {value}, [%r_saddr + {}];", r as u32 * row));
+        }
+        // Then `A[first + r, k] T[k, j]` for every `j < k < first`.
+        body.push("add.u32 %r_d, %r_tid, 1;".into());
+        body.push(format!("{tag}_K:"));
+        body.push(format!("setp.ge.u32 %p_ddone, %r_d, {first};"));
+        body.push(format!("@%p_ddone bra {tag}_W;"));
+        body.push(format!("mad.lo.u32 %r_idx, %r_d, {c}, %r_tid;"));
+        body.push("shl.b32 %r_soff, %r_idx, 2;".into());
+        body.push(format!("add.u32 %r_aptr, {a_addr}, %r_soff;"));
+        body.push("ld.shared.f32 %f_kv, [%r_aptr];".into());
+        body.push(format!("add.u32 %r_idx, %r_d, {};", first * c));
+        body.push("shl.b32 %r_soff, %r_idx, 2;".into());
+        body.push(format!("add.u32 %r_aptr, {a_addr}, %r_soff;"));
+        for (r, value) in held.iter().enumerate() {
+            body.push(format!("ld.shared.f32 %f_qv, [%r_aptr + {}];", r as u32 * row));
+            body.push(format!("fma.rn.f32 {value}, %f_qv, %f_kv, {value};"));
+        }
+        body.push("add.u32 %r_d, %r_d, 1;".into());
+        body.push(format!("bra {tag}_K;"));
+        body.push(format!("{tag}_W:"));
+        // `T_ij = -T_ii M_ij` once every thread has read the block row it replaces: from the last row up, so each
+        // row reads `M`'s rows above it as they were.
+        body.push("bar.sync 0;".into());
+        body.push(format!("@!%p_in bra {tag}_S;"));
+        for r in (0..b).rev() {
+            body.push(format!("mov.f32 %f_sum, {};", held[r as usize]));
+            for k in 0..r {
+                let at = (first + r) * row + (first + k) * 4;
+                body.push(format!("ld.shared.f32 %f_qv, [{a_addr} + {at}];"));
+                body.push(format!("fma.rn.f32 %f_sum, %f_qv, {}, %f_sum;", held[k as usize]));
+            }
+            body.push(format!("neg.f32 {}, %f_sum;", held[r as usize]));
+        }
+        for (r, value) in held.iter().enumerate() {
+            body.push(format!("st.shared.f32 [%r_saddr + {}], {value};", r as u32 * row));
+        }
+        body.push(format!("{tag}_S:"));
+        body.push("bar.sync 0;".into());
+    }
+}
+
 /// The state launch's `[dk, bv]` fp32 state in shared memory (at `%r_hf_addr`, rows of `bv` values) stored to
 /// global memory four values a thread at a time (`emit_each_quad`), each quad at the `%rd_ptr` its row `%r_lr` and
 /// first value `%r_lc` give (`address`): a held slot's or the call's final state.
@@ -872,42 +978,8 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     }
     body.push("bar.sync 0;".into());
 
-    // 3. `T = (I + A)^-1`, unit lower, row by row in place: `T[i, j] = -(A[i, j] + sum_{j < k < i} A[i, k] T[k, j])`,
-    //    each thread `j < i` of a row its own entry, written once every entry of the row is read.
-    body.push("mov.u32 %r_row, 1;".into());
-    body.push("L_SOLVE:".into());
-    body.push("setp.lt.u32 %p_in, %r_tid, %r_row;".into());
-    body.push("mov.f32 %f_sum, 0f00000000;".into());
-    body.push("@!%p_in bra L_SOLVE_W;".into());
-    body.push(format!("mul.lo.u32 %r_idx, %r_row, {c};"));
-    body.push("add.u32 %r_idx, %r_idx, %r_tid;".into());
-    body.push("shl.b32 %r_soff, %r_idx, 2;".into());
-    body.push("add.u32 %r_aptr, %r_a_addr, %r_soff;".into());
-    body.push("ld.shared.f32 %f_sum, [%r_aptr];".into());
-    body.push("add.u32 %r_d, %r_tid, 1;".into());
-    body.push("L_SOLVE_K:".into());
-    body.push("setp.ge.u32 %p_ddone, %r_d, %r_row;".into());
-    body.push("@%p_ddone bra L_SOLVE_N;".into());
-    body.push(format!("mad.lo.u32 %r_idx, %r_row, {c}, %r_d;"));
-    body.push("shl.b32 %r_soff, %r_idx, 2;".into());
-    body.push("add.u32 %r_saddr, %r_a_addr, %r_soff;".into());
-    body.push("ld.shared.f32 %f_qv, [%r_saddr];".into());
-    body.push(format!("mad.lo.u32 %r_idx, %r_d, {c}, %r_tid;"));
-    body.push("shl.b32 %r_soff, %r_idx, 2;".into());
-    body.push("add.u32 %r_saddr, %r_a_addr, %r_soff;".into());
-    body.push("ld.shared.f32 %f_kv, [%r_saddr];".into());
-    body.push("fma.rn.f32 %f_sum, %f_qv, %f_kv, %f_sum;".into());
-    body.push("add.u32 %r_d, %r_d, 1;".into());
-    body.push("bra L_SOLVE_K;".into());
-    body.push("L_SOLVE_N:".into());
-    body.push("neg.f32 %f_sum, %f_sum;".into());
-    body.push("L_SOLVE_W:".into());
-    body.push("bar.sync 0;".into());
-    body.push("@%p_in st.shared.f32 [%r_aptr], %f_sum;".into());
-    body.push("bar.sync 0;".into());
-    body.push("add.u32 %r_row, %r_row, 1;".into());
-    body.push(format!("setp.lt.u32 %p_in, %r_row, {c};"));
-    body.push("@%p_in bra L_SOLVE;".into());
+    // 3. `T = (I + A)^-1`, unit lower, in place (`emit_unit_lower_inverse`).
+    emit_unit_lower_inverse(&mut body, c, "%r_a_addr");
 
     // 4. `T` in the tokens' dtype, its diagonal ones and above it zeros, to the tensor cores and the chunk's rows of
     //    `p_a` (a tail's rows none); the keys scaled in place to `beta_i K[i, d] 2^g[i(, d)]` and the values to
