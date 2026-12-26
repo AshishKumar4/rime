@@ -5231,7 +5231,7 @@ impl<'a> Machine<'a> {
             PtxInst::MmaSync { d, k, a_elem, .. } => {
                 // `m16n8k*`, a warp's.
                 if let Some(tally) = self.tally.as_deref_mut() {
-                    tally.products(elem_bits(*a_elem), 16 * 8 * u64::from(*k));
+                    tally.products(elem_bits(*a_elem), *k, 16 * 8 * u64::from(*k));
                 }
                 for &reg in d {
                     self.ctas[c].warps[w].regs.fill(reg, ALL_LANES, Val::unknown(pc));
@@ -5453,7 +5453,7 @@ impl<'a> Machine<'a> {
                 let desc = self.group_uniform(c, group.clone(), *b, "a matrix descriptor")?;
                 spans.extend(matrix_spans(matrix(desc), (*n, *k), elem_bits(*b_elem), !trans_b));
                 if let Some(tally) = self.tally.as_deref_mut() {
-                    tally.products(elem_bits(*a_elem), 64 * u64::from(*n) * u64::from(*k));
+                    tally.products(elem_bits(*a_elem), *k, 64 * u64::from(*n) * u64::from(*k));
                     tally.shared(spans.iter().map(|(_, bytes)| u64::from(*bytes)).sum());
                 }
                 for (at, bytes) in spans {
@@ -6435,7 +6435,7 @@ impl<'a> Machine<'a> {
         };
         let accumulates = self.operand(place, accumulate);
         if let Some(tally) = self.tally.as_deref_mut() {
-            tally.products(bits, u64::from(m) * u64::from(n) * u64::from(k));
+            tally.products(bits, k, u64::from(m) * u64::from(n) * u64::from(k));
             let read: u64 = spans.iter().map(|(_, bytes)| u64::from(*bytes)).sum();
             tally.shared(read * ctas.len() as u64);
         }
