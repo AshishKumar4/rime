@@ -3999,6 +3999,49 @@ mod tests {
     /// What a launch's outputs hold before it runs, so a slot it leaves unwritten reads as neither zero nor a value.
     const SENTINEL: f32 = 7.0;
 
+    /// Each chunk reads the first key of its exiting gradient and subtracts it at the two
+    /// coordinates W selects, one in a partial key stripe. Both value slices use that stripe.
+    #[test]
+    fn the_keywise_carry_reuses_the_score_tile_for_every_value_slice() {
+        let (t, dk, dv) = (70usize, 80usize, 128usize);
+        let mut spec = wu_spec(TargetSm::Sm90a, DecayKind::PerKeyDim, t as u32, dk as u32, dv as u32);
+        spec.req.kind = RecurrenceKernelKind::ChunkBwdDqDh;
+        spec.req.has_state_out = true;
+        spec.req.requested_value_block = dv as u32;
+        let mut k = vec![0.0; BATCH * KEY_HEADS * t * dk];
+        let mut w = vec![0.0; ROWS * t * dk];
+        for token in [0, t - 1] {
+            for row in k.chunks_mut(t * dk) {
+                row[token * dk] = 1.0;
+            }
+            for row in w.chunks_mut(t * dk) {
+                row[token * dk + 1] = 1.0;
+                row[token * dk + dk - 1] = -0.5;
+            }
+        }
+        let mut exit = vec![0.0; ROWS * dk * dv];
+        for (h, head) in exit.chunks_mut(dk * dv).enumerate() {
+            for (j, x) in head[..dv].iter_mut().enumerate() {
+                *x = (1 + h + j % 7) as f32;
+            }
+        }
+        let names = ["p_q", "p_k", "p_do", "p_w", "p_g", "p_dh_final", "p_dh_chunks", "p_dh0", "p_dv_new"];
+        let buffers = vec![
+            vec![0; k.len() * 2], bf16_bytes(&tokens(&k, KEY_HEADS, t, dk)), vec![0; ROWS * t * dv * 2],
+            bf16_bytes(&tokens(&w, HEADS, t, dk)), vec![0; w.len() * 4], f32_bytes(&exit),
+            vec![0; exit.len() * 8], vec![0; exit.len() * 4], vec![0; ROWS * t * dv * 2],
+        ];
+        let kernel = emit_recurrence_chunk_bwd_dq_dh_ptx(spec).unwrap();
+        let walked = launch(&kernel, [ROWS as u32, 1, 1], &names, buffers, t);
+        for head in exit.chunks_mut(dk * dv) {
+            for j in 0..dv {
+                head[dv + j] = -2.0 * head[j];
+                head[(dk - 1) * dv + j] = head[j];
+            }
+        }
+        assert_eq!(read_f32s(&walked[7]), exit);
+    }
+
     /// Two grouped value heads, a chunk and a tail. The A10 must carry the score gradient across
     /// key stripes, with the same reductions as a whole head at the same value block on Hopper.
     #[test]

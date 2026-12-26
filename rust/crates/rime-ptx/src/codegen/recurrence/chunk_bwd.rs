@@ -1132,13 +1132,6 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         smem: "%r_ring",
         refills: spec.refills(plan.stages),
     };
-    let slots = [
-        ("%r_g_addr", layout.g_off),
-        ("%r_q_addr", layout.q_off),
-        ("%r_k_addr", layout.k_off),
-        ("%r_do_addr", layout.do_off),
-        ("%r_w_addr", layout.w_off),
-    ];
     let dh_f32_off = layout.dh_f32_off;
     let dh_16_off = layout.dh_16_off;
 
@@ -1333,7 +1326,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         if matches!(req.decay, DecayKind::PerHead) {
             // One exponent per token, which make one row of shared memory, a tail's past its last token its
             // last one's.
-            body.push(format!("add.u32 %r_load_dst, %r_sbase, {};", slots[0].1 - layout.g_off));
+            body.push("mov.u32 %r_load_dst, %r_sbase;".into());
             body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
             body.push(format!("@!%p_in bra L_GPH_{suffix};"));
             body.push("min.u32 %r_lr_src, %r_tid, %r_last_ld;".into());
@@ -1349,9 +1342,9 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         }
         // Each copy's rows: its bytes read, its shared row's bytes and the bytes between its tokens' rows (a head's
         // of every head, `token_stride`, in 64 bits).
-        let mut copy = |src: &str, slot: usize, row: (u32, u32, u64), core_matrix: bool, tail: Tail, tag: &str| {
+        let mut copy = |src: &str, off: u32, row: (u32, u32, u64), core_matrix: bool, tail: Tail, tag: &str| {
             let (row_bytes, smem_row_bytes, stride_bytes) = row;
-            body.push(format!("add.u32 %r_load_dst, %r_sbase, {};", slots[slot].1 - layout.g_off));
+            body.push(format!("add.u32 %r_load_dst, %r_sbase, {};", off - layout.g_off));
             body.push(format!("mul.lo.u64 %rd_load_src, %rd_load, {stride_bytes};"));
             body.push(format!("add.u64 %rd_load_src, %rd_load_src, {src};"));
             emit_copy_rows(
@@ -1360,19 +1353,25 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             );
         };
         if matches!(req.decay, DecayKind::PerKeyDim) {
-            copy("%rd_g", 0, (dk * 4, dk * 4, token_stride(hv, dk) * 4), false, Tail::Last, "G");
+            copy("%rd_g", layout.g_off, (dk * 4, dk * 4, token_stride(hv, dk) * 4), false, Tail::Last, "G");
         }
         let keys = (dk * 2, dk_pad * 2, token_stride(hk, dk) * 2);
-        copy("%rd_q", 1, keys, core_matrix, Tail::Zeros, "Q");
-        copy("%rd_k", 2, keys, core_matrix, Tail::Zeros, "K");
-        copy("%rd_do_v", 3, (bv * 2, bv * 2, token_stride(hv, dv) * 2), core_matrix, Tail::Zeros, "DO");
+        copy("%rd_q", layout.q_off, keys, core_matrix, Tail::Zeros, "Q");
+        copy("%rd_k", layout.k_off, keys, core_matrix, Tail::Zeros, "K");
+        copy("%rd_do_v", layout.do_off, (bv * 2, bv * 2, token_stride(hv, dv) * 2), core_matrix, Tail::Zeros, "DO");
         if req.delta_rule && !by_threads {
-            copy("%rd_w", 4, (dk * 2, dk_pad * 2, token_stride(hv, dk) * 2), core_matrix, Tail::Zeros, "W");
+            copy("%rd_w", layout.w_off, (dk * 2, dk_pad * 2, token_stride(hv, dk) * 2), core_matrix, Tail::Zeros, "W");
         }
     };
     let step = |body: &mut Vec<String>| {
-        for (slot, off) in slots {
+        for (slot, off) in [
+            ("%r_g_addr", layout.g_off), ("%r_q_addr", layout.q_off),
+            ("%r_k_addr", layout.k_off), ("%r_do_addr", layout.do_off),
+        ] {
             body.push(format!("add.u32 {slot}, %r_sbase, {};", off - layout.g_off));
+        }
+        if req.delta_rule && !by_threads {
+            body.push(format!("add.u32 %r_w_addr, %r_sbase, {};", layout.w_off - layout.g_off));
         }
         reversed(body, "%r_kidx", "%r_cidx");
         // The chunk's tokens: a tail's rows past them store nothing; a table's chunk of none (past its row's last)
@@ -1687,20 +1686,6 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             }
         }
 
-        // The last query product has drained on every warp. A keywise score already lives in S,
-        // so its W can take the retiring Q slot. Read this chunk's rows, not the ring's next load.
-        if by_threads && req.delta_rule {
-            body.push(format!("mul.lo.u64 %rd_load_src, %rd_cidx, {};", token_stride(hv, dk) * 2));
-            body.push("add.u64 %rd_load_src, %rd_load_src, %rd_w;".into());
-            emit_stage_tile(
-                body, Staged::Narrow, "%rd_load_src", "%r_w_addr", (c, "%r_valid"), (dk, dk_pad), hv * dk,
-                core_matrix, threads, "W",
-            );
-            if core_matrix {
-                body.push("fence.proxy.async.shared::cta;".into());
-            }
-            body.push("bar.sync 0;".into());
-        }
         // `S` replaces `Q_c`, whose last product is done, once its rows are decayed and cut off at the diagonal.
         if !by_threads {
             if is_bw {
@@ -1885,14 +1870,31 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             body.push("bar.sync 0;".into());
             for d_stripe in 0..(dk_pad / 64) {
                 let d0 = d_stripe * 64;
-                let w_sl = slice_byte_offset(d0, dk_pad * 2, true, core_matrix);
+                // The final dV slice retired the keywise Gram matrix. Its single tile holds one
+                // stripe of W through all value slices, independently of the prefetch ring.
+                let (w, w_sl, pitch) = if by_threads {
+                    body.push(format!("mul.lo.u64 %rd_load_src, %rd_cidx, {};", token_stride(hv, dk) * 2));
+                    body.push("add.u64 %rd_load_src, %rd_load_src, %rd_w;".into());
+                    body.push(format!("add.u64 %rd_load_src, %rd_load_src, {};", d0 * 2));
+                    emit_stage_tile(
+                        body, Staged::Narrow, "%rd_load_src", gram, (c, "%r_valid"), ((dk - d0).min(c), c),
+                        hv * dk, core_matrix, threads, &format!("W_{d_stripe}"),
+                    );
+                    if core_matrix {
+                        body.push("fence.proxy.async.shared::cta;".into());
+                    }
+                    body.push("bar.sync 0;".into());
+                    (gram, 0, c * 2)
+                } else {
+                    ("%r_w_addr", slice_byte_offset(d0, dk_pad * 2, true, core_matrix), dk_pad * 2)
+                };
                 let mut bv_o = 0u32;
                 let mut bv_i = 0u32;
                 while bv_o < bv {
                     let nt = (bv - bv_o).min(64);
                     let dvn_sl = slice_byte_offset(bv_o, bv * 2, true, core_matrix);
                     emit_rec_bwd_tc_mma_ss(
-                        body, family, SLICE, req.dtype, nt, c, "%r_w_addr", w_sl, dk_pad * 2, true,
+                        body, family, SLICE, req.dtype, nt, c, w, w_sl, pitch, true,
                         "%r_do_addr", dvn_sl, bv * 2, true, false, false, &format!("DH_WDV_{d_stripe}_{bv_i}"),
                     );
                     emit_drain_tc_to_smem_f32(
