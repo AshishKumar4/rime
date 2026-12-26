@@ -1065,11 +1065,42 @@ pub fn emit_chunked_prefix_scan_ptx(
     emit_chunked_prefix_scan_ptx_with_facts(spec, facts)
 }
 
+/// Form a channel scan's additive term as (b + addend) * scale.
+/// A token mask zeroes that input in the forward direction and projects
+/// the output in the reverse direction, leaving the carried sum intact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanTerms {
+    scale_bits: u32,
+    pub addend: bool,
+    pub masked: bool,
+}
+
+impl ScanTerms {
+    /// Preserve the f32 bits across the plan and the emitted instruction.
+    pub fn new(scale: f32, addend: bool, masked: bool) -> Result<Self, &'static str> {
+        if !scale.is_finite() {
+            return Err("a scan scale must be finite");
+        }
+        Ok(Self { scale_bits: scale.to_bits(), addend, masked })
+    }
+
+    pub const fn scale_bits(self) -> u32 {
+        self.scale_bits
+    }
+}
+
+impl Default for ScanTerms {
+    fn default() -> Self {
+        Self { scale_bits: 1.0f32.to_bits(), addend: false, masked: false }
+    }
+}
+
 fn plan_chunked_prefix_scan_inner(
     spec: ChunkedPrefixScanSpec,
     facts: NvidiaTargetFacts,
-    channels_last: bool,
+    channels: Option<ScanTerms>,
 ) -> Result<(RowLaunchPlan, PlannedRowKernel), RowSpecError> {
+    let channels_last = channels.is_some();
     let plan = if channels_last {
         // Each lane owns its entire carry. No allocation or budget is
         // needed for cross-warp totals. plan_row_kernel checks PDL.
@@ -1098,41 +1129,46 @@ fn plan_chunked_prefix_scan_inner(
     let mut param_roles = Vec::new();
     let mut scalar_rules = Vec::new();
 
-    for (output, tiles, used, names) in [
-        (false, false, true, ["p_a", "p_b"]),
-        (false, true, spec.has_carry_in, ["p_carry_a", "p_carry_b"]),
-        (true, false, true, ["p_out_a", "p_out_b"]),
-        (true, true, spec.emit_chunk_totals, ["p_tot_a", "p_tot_b"]),
+    let terms = channels.unwrap_or_default();
+    for (name, used, output, tiles, dims_count) in [
+        ("p_a", affine, false, false, rank),
+        ("p_b", true, false, false, rank),
+        ("p_carry_a", spec.has_carry_in && affine, false, true, rank),
+        ("p_carry_b", spec.has_carry_in, false, true, rank),
+        ("p_addend", terms.addend, false, false, rank),
+        ("p_mask", terms.masked, false, false, 2),
+        ("p_out_a", affine, true, false, rank),
+        ("p_out_b", true, true, false, rank),
+        ("p_tot_a", spec.emit_chunk_totals && affine, true, true, rank),
+        ("p_tot_b", spec.emit_chunk_totals, true, true, rank),
     ] {
         if !used {
             continue;
         }
-        for name in &names[usize::from(!affine)..] {
-            let mut dims = [DimConstraint::AnyPos; 5];
-            if !arg_specs.is_empty() {
-                for dim in 0..rank {
-                    dims[usize::from(dim)] = DimConstraint::EqArgDim { arg: 0, dim };
-                }
-                if tiles {
-                    dims[1] = DimConstraint::CeilDivArgDim { arg: 0, dim: 1, div: tile_elems as u16 };
-                }
+        let mut dims = [DimConstraint::AnyPos; 5];
+        if !arg_specs.is_empty() {
+            for dim in 0..dims_count {
+                dims[usize::from(dim)] = DimConstraint::EqArgDim { arg: 0, dim };
             }
-            let buffer = FormalBufferSpec {
-                dtype_mask: dtype_bit(BufferDType::F32),
-                rank: Some(rank),
-                dims,
-                same_dtype_as_arg: None,
-            };
-            params.push(PtxParam { name: (*name).into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            if output {
-                param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
-                ret_specs.push(buffer);
-            } else {
-                param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-                arg_specs.push(buffer);
+            if tiles {
+                dims[1] = DimConstraint::CeilDivArgDim { arg: 0, dim: 1, div: tile_elems as u16 };
             }
-            scalar_rules.push(ScalarParamRule::Any);
         }
+        let buffer = FormalBufferSpec {
+            dtype_mask: dtype_bit(BufferDType::F32),
+            rank: Some(dims_count),
+            dims,
+            same_dtype_as_arg: None,
+        };
+        params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        if output {
+            param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
+            ret_specs.push(buffer);
+        } else {
+            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+            arg_specs.push(buffer);
+        }
+        scalar_rules.push(ScalarParamRule::Any);
     }
     let sizes = ["p_rows", "p_len", "p_channels"];
     for dim in u8::from(channels_last)..rank {
@@ -1191,7 +1227,7 @@ pub fn plan_chunked_prefix_scan_with_facts(
     spec: ChunkedPrefixScanSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedRowKernel, RowSpecError> {
-    plan_chunked_prefix_scan_inner(spec, facts, false).map(|(_, planned)| planned)
+    plan_chunked_prefix_scan_inner(spec, facts, None).map(|(_, planned)| planned)
 }
 
 /// A scan along the middle axis of [rows, sequence, channels]. Each lane
@@ -1200,7 +1236,16 @@ pub fn plan_channel_prefix_scan(
     spec: ChunkedPrefixScanSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedRowKernel, RowSpecError> {
-    plan_chunked_prefix_scan_inner(spec, facts, true).map(|(_, planned)| planned)
+    plan_channel_scan_with_terms(spec, facts, ScanTerms::default())
+}
+
+/// Plan the same scan with the terms read by the channel lanes.
+pub fn plan_channel_scan_with_terms(
+    spec: ChunkedPrefixScanSpec,
+    facts: NvidiaTargetFacts,
+    terms: ScanTerms,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    plan_chunked_prefix_scan_inner(spec, facts, Some(terms)).map(|(_, planned)| planned)
 }
 
 fn scan_identity(op: PrefixScanOp) -> (&'static str, &'static str) {
@@ -1219,7 +1264,16 @@ pub fn emit_channel_prefix_scan(
     spec: ChunkedPrefixScanSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
-    let (plan, planned) = plan_chunked_prefix_scan_inner(spec, facts, true)?;
+    emit_channel_scan_with_terms(spec, facts, ScanTerms::default())
+}
+
+/// Load and scale the terms before advancing the channel carries.
+pub fn emit_channel_scan_with_terms(
+    spec: ChunkedPrefixScanSpec,
+    facts: NvidiaTargetFacts,
+    terms: ScanTerms,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let (plan, planned) = plan_chunked_prefix_scan_inner(spec, facts, Some(terms))?;
     let threads = plan.threads_per_block;
     let tile = threads * 4;
     let affine = spec.op == PrefixScanOp::Affine;
@@ -1238,6 +1292,13 @@ pub fn emit_channel_prefix_scan(
                 body.push(format!("cvta.to.global.u64 {ptr}, {ptr};"));
                 pointers.push(ptr);
             }
+        }
+    }
+    for (field, used) in [("addend", terms.addend), ("mask", terms.masked)] {
+        if used {
+            body.push(format!("ld.param.u64 %rd_{field}, [p_{field}];"));
+            body.push(format!("cvta.to.global.u64 %rd_{field}, %rd_{field};"));
+            pointers.push(format!("%rd_{field}"));
         }
     }
     body.extend([
@@ -1289,6 +1350,9 @@ pub fn emit_channel_prefix_scan(
     body.push("cvt.u64.u32 %rd_index, %r_first;".into());
     body.push("add.u64 %rd_index, %rd_row, %rd_index;".into());
     body.push("mad.lo.u64 %rd_pos, %rd_index, %rd_step, %rd_c;".into());
+    if terms.masked {
+        body.push("mad.lo.u64 %rd_zero, %rd_index, 4, %rd_mask;".into());
+    }
     body.push("L_TOKENS:".into());
     let advance = if spec.reverse { "sub" } else { "add" };
     const LOADS: u32 = 8;
@@ -1299,14 +1363,39 @@ pub fn emit_channel_prefix_scan(
             body.push(format!("add.u64 %rd_ptr, %rd_{field}, %rd_pos;"));
             body.push(format!("@%p_in{i} ld.global.f32 %f_{field}{i}, [%rd_ptr];"));
         }
+        if terms.addend {
+            body.push("add.u64 %rd_ptr, %rd_addend, %rd_pos;".into());
+            body.push(format!("@%p_in{i} ld.global.f32 %f_add{i}, [%rd_ptr];"));
+        }
+        if terms.masked {
+            body.push(format!("@%p_in{i} ld.global.f32 %f_mask{i}, [%rd_zero];"));
+            body.push(format!("{advance}.u64 %rd_zero, %rd_zero, 4;"));
+        }
         body.push(format!("{advance}.u64 %rd_pos, %rd_pos, %rd_step;"));
     }
     for i in 0..LOADS {
         body.push(format!("@!%p_in{i} bra L_TOTAL;"));
+        if terms.addend {
+            body.push(format!("add.f32 %f_b{i}, %f_b{i}, %f_add{i};"));
+        }
+        if terms.scale_bits != 1.0f32.to_bits() {
+            body.push(format!("mul.f32 %f_b{i}, %f_b{i}, 0f{:08X};", terms.scale_bits));
+        }
+        if terms.masked {
+            body.push(format!("setp.ne.f32 %p_zero, %f_mask{i}, 0f00000000;"));
+            if !spec.reverse {
+                body.push(format!("@%p_zero mov.f32 %f_b{i}, 0f00000000;"));
+            }
+        }
         let store = |body: &mut Vec<String>| {
             for field in fields {
                 body.push(format!("add.u64 %rd_ptr, %rd_out_{field}, %rd_at{i};"));
-                body.push(format!("st.global.f32 [%rd_ptr], %f_carry_{field};"));
+                if terms.masked && spec.reverse && *field == "b" {
+                    body.push("selp.f32 %f_projected, 0f00000000, %f_carry_b, %p_zero;".into());
+                    body.push("st.global.f32 [%rd_ptr], %f_projected;".into());
+                } else {
+                    body.push(format!("st.global.f32 [%rd_ptr], %f_carry_{field};"));
+                }
             }
         };
         if spec.exclusive {
@@ -1344,7 +1433,7 @@ pub fn emit_channel_prefix_scan(
         body.push("griddepcontrol.launch_dependents;".into());
     }
     body.push("ret;".into());
-    let regs = vec![
+    let mut regs = vec![
         PtxRegDecl::Named { ty: PtxType::U64, names: pointers },
         PtxRegDecl::named(PtxType::U32, &[
             "%r_len", "%r_channels", "%r_row", "%r_c", "%r_stride", "%r_tid", "%r_tile", "%r_gy", "%r_first",
@@ -1360,7 +1449,20 @@ pub fn emit_channel_prefix_scan(
         PtxRegDecl::bank(PtxType::F32, "%f_a", LOADS),
         PtxRegDecl::bank(PtxType::F32, "%f_b", LOADS),
     ];
-    let symbol = scan_symbol(spec, tile, "_channels");
+    if terms.addend {
+        regs.push(PtxRegDecl::bank(PtxType::F32, "%f_add", LOADS));
+    }
+    if terms.masked {
+        regs.push(PtxRegDecl::bank(PtxType::F32, "%f_mask", LOADS));
+        regs.push(PtxRegDecl::named(PtxType::U64, &["%rd_zero"]));
+        regs.push(PtxRegDecl::named(PtxType::Pred, &["%p_zero"]));
+        regs.push(PtxRegDecl::named(PtxType::F32, &["%f_projected"]));
+    }
+    let mut symbol = scan_symbol(spec, tile, "_channels");
+    if terms != ScanTerms::default() {
+        symbol.push_str(&format!("_s{:08x}{}{}", terms.scale_bits,
+            if terms.addend { "_add" } else { "" }, if terms.masked { "_masked" } else { "" }));
+    }
     finalize_planned_row_kernel(Emitter::PrefixScan, facts, planned, symbol, None, regs, body)
 }
 
@@ -1384,7 +1486,7 @@ pub fn emit_chunked_prefix_scan_ptx_with_facts(
     spec: ChunkedPrefixScanSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
-    let (plan, planned) = plan_chunked_prefix_scan_inner(spec, facts, false)?;
+    let (plan, planned) = plan_chunked_prefix_scan_inner(spec, facts, None)?;
     let threads = plan.threads_per_block;
     let warps = plan.warps_per_block;
     let tile_elems = threads * 4;
@@ -1772,29 +1874,35 @@ mod tests {
         let b: Vec<_> = (0..n).map(|i| (i % 13) as f32 - 6.0).collect();
         let ca = vec![1.0; slots];
         let cb: Vec<_> = (0..slots).map(|i| i as f32).collect();
-        for (reverse, exclusive) in [(false, false), (true, true)] {
-            let kernel = emit_channel_prefix_scan(ChunkedPrefixScanSpec {
+        let add: Vec<_> = (0..n).map(|i| (i % 7) as f32).collect();
+        let mask: Vec<_> = (0..rows * len).map(|t| if t % 19 == 0 { 1.0 } else { 0.0 }).collect();
+        let paired = ScanTerms::new(0.5, true, true).unwrap();
+        for (reverse, exclusive, terms) in [
+            (false, false, ScanTerms::default()),
+            (false, true, paired),
+            (true, false, ScanTerms::new(1.0, false, true).unwrap()),
+            (true, true, paired),
+        ] {
+            let kernel = emit_channel_scan_with_terms(ChunkedPrefixScanSpec {
                 target_sm: sm, op: PrefixScanOp::Affine, exclusive, reverse,
                 emit_chunk_totals: true, has_carry_in: true, uses_pdl: false, threads_per_block: 32,
-            }, facts).unwrap();
+            }, facts, terms).unwrap();
             // On the reverse pass let one block walk both grid strides.
             let grid = if reverse { [rows as u32, 1, 1] } else { [rows as u32, tiles as u32, channels.div_ceil(32) as u32] };
-            let actual = run_ptx_grid_3d(
-                &kernel.ptx_text, grid,
-                kernel.threads_per_block, kernel.smem_bytes,
-                &[
-                    ("p_a", ParamVal::Buf(0)), ("p_b", ParamVal::Buf(1)),
-                    ("p_carry_a", ParamVal::Buf(2)), ("p_carry_b", ParamVal::Buf(3)),
-                    ("p_out_a", ParamVal::Buf(4)), ("p_out_b", ParamVal::Buf(5)),
-                    ("p_tot_a", ParamVal::Buf(6)), ("p_tot_b", ParamVal::Buf(7)),
-                    ("p_len", ParamVal::U32(len as u32)), ("p_channels", ParamVal::U32(channels as u32)),
-                ],
-                vec![
-                    f32_bytes(&a), f32_bytes(&b), f32_bytes(&ca), f32_bytes(&cb),
-                    vec![0xff; n * 4], vec![0xff; n * 4], vec![0xff; slots * 4], vec![0xff; slots * 4],
-                ],
-            );
-            let [oa, ob, ta, tb] = [4, 5, 6, 7].map(|i| read_f32s(&actual.buffers[i]));
+            let mut buffers = vec![f32_bytes(&a), f32_bytes(&b), f32_bytes(&ca), f32_bytes(&cb)];
+            if terms.addend {
+                buffers.push(f32_bytes(&add));
+            }
+            if terms.masked {
+                buffers.push(f32_bytes(&mask));
+            }
+            let outputs = buffers.len();
+            buffers.extend([n, n, slots, slots].map(|words| vec![0xff; words * 4]));
+            let mut args: Vec<_> = kernel.module.kernels[0].params.iter().take(buffers.len())
+                .enumerate().map(|(i, p)| (p.name.as_str(), ParamVal::Buf(i))).collect();
+            args.extend([("p_len", ParamVal::U32(len as u32)), ("p_channels", ParamVal::U32(channels as u32))]);
+            let actual = run_ptx_grid_3d(&kernel.ptx_text, grid, kernel.threads_per_block, kernel.smem_bytes, &args, buffers);
+            let [oa, ob, ta, tb] = [0, 1, 2, 3].map(|i| read_f32s(&actual.buffers[outputs + i]));
             for s in 0..slots {
                 let (r, t, col) = (s / channels / tiles, s / channels % tiles, s % channels);
                 let mut carry = (ca[s], cb[s]);
@@ -1802,8 +1910,12 @@ mod tests {
                     let token = if reverse { len - 1 - k } else { k };
                     let i = (r * len + token) * channels + col;
                     let prior = carry;
-                    carry = (carry.0 * a[i], a[i] * carry.1 + b[i]);
-                    assert_eq!((oa[i], ob[i]), if exclusive { prior } else { carry });
+                    let masked = terms.masked && mask[r * len + token] != 0.0;
+                    let offset = if terms.addend { b[i] + add[i] } else { b[i] };
+                    let term = if !reverse && masked { 0.0 } else { offset * f32::from_bits(terms.scale_bits()) };
+                    carry = (carry.0 * a[i], a[i] * carry.1 + term);
+                    let (slope, value) = if exclusive { prior } else { carry };
+                    assert_eq!((oa[i], ob[i]), (slope, if reverse && masked { 0.0 } else { value }));
                 }
                 assert_eq!((ta[s], tb[s]), carry);
             }

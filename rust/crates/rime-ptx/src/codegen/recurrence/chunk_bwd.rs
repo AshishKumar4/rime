@@ -213,6 +213,9 @@ pub struct ChunkSlots {
     pub given: u32,
     pub held: u32,
     pub entries: u32,
+    /// Adjacent key pairs rotated on a slot load, before adding its entry.
+    /// One (cos, sin) pair per chunk, head and key pair, f32 [B, NC, Hv, A, 2].
+    pub turns: u32,
     /// The state walk's documents read only given slots. A storing chunk terminates its
     /// document and owns the held slot at that chunk's index. Unused slots are zero.
     pub independent: bool,
@@ -224,7 +227,7 @@ impl ChunkSlots {
 
     /// A forked call's table of `given` memories and `held` slots, its documents adding no entry write.
     pub const fn of(given: u32, held: u32) -> Self {
-        Self { given, held, entries: 0, independent: false }
+        Self { given, held, entries: 0, turns: 0, independent: false }
     }
 
     /// Whether the call is forked: its table holds given memories.
@@ -276,13 +279,16 @@ impl ChunkRecurrenceBwdSpec {
     /// other chunked launch reads each chunk's entering state from the walk's tape. Held slots belong to a table
     /// of given memories.
     pub const fn slots_taken(&self) -> bool {
+        if self.slots.turns > self.req.key_dim / 2 {
+            return false;
+        }
         if self.slots.independent {
             return matches!(self.req.kind, RecurrenceKernelKind::ChunkState)
                 && self.req.has_state_in && self.slots.forked() && self.slots.held == self.requested_chunks
                 && self.requested_chunks > 0;
         }
         match (self.slots.forked(), self.slots.held) {
-            (false, 0) => self.slots.entries == 0,
+            (false, 0) => self.slots.entries == 0 && self.slots.turns == 0,
             (false, _) => false,
             (true, _) => {
                 self.requested_chunks > 0
@@ -926,6 +932,25 @@ impl Adjoint {
         }
         if self.tmem() {
             body.push(format!("L_ROW_END_{tag}:"));
+        }
+    }
+
+    /// The other key of the same pair at the same two value columns.
+    /// Adjacent rows map to adjacent lanes on tcgen05 and to neighbouring
+    /// groups of four lanes in the register fragments of mma and wgmma.
+    fn partner(&self, body: &mut Vec<String>, values: [&str; 2], peer: &[&str]) {
+        if self.registers {
+            let (stride, mask) = if self.tmem() { (1, "0x0000ffff") } else { (4, "0xffffffff") };
+            for (source, dest) in values.into_iter().zip(peer) {
+                body.push(format!("mov.b32 %r_pk0, {source};"));
+                body.push(format!("shfl.sync.bfly.b32 %r_pk1, %r_pk0, {stride}, 31, {mask};"));
+                body.push(format!("mov.b32 {dest}, %r_pk1;"));
+            }
+        } else {
+            body.push("xor.b32 %r_pair, %r_lr, 1;".into());
+            body.push(format!("mad.lo.u32 %r_pair, %r_pair, {}, %r_lc;", self.values));
+            body.push("mad.lo.u32 %r_pair, %r_pair, 4, %r_dhf_addr;".into());
+            body.push(format!("@%p_turn ld.shared.v2.f32 {{{}}}, [%r_pair];", peer.join(", ")));
         }
     }
 
@@ -2038,21 +2063,39 @@ pub fn emit_scaled_query_adjoint(
             if entered {
                 emit_entry_block(body, spec, (hv, dk, dv), "%rd_voff_f32");
             }
-            carry.pairs(body, "SLOT_GRAD", Access::Update, |body, a, b| {
+            // A shared row may still be its neighbour's source. A register
+            // pair can be cleared as soon as its warp has exchanged rows.
+            let shared_turn = spec.slots.turns > 0 && !carry.registers;
+            let clear = |body: &mut Vec<String>, a: &str, b: &str| {
+                body.push(format!("mov.f32 {a}, 0f00000000;"));
+                body.push(format!("mov.f32 {b}, 0f00000000;"));
+            };
+            let access = if shared_turn { Access::Read } else { Access::Update };
+            carry.pairs(body, "SLOT_GRAD", access, |body, a, b| {
+                if entered {
+                    emit_entry_element(body, (dk, dv));
+                    body.push(format!("@%p_entered st.global.v2.f32 [%rd_ptr], {{{a}, {b}}};"));
+                }
                 body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
                 body.push("and.pred %p_in, %p_in, %p_reset;".into());
+                if spec.slots.turns > 0 {
+                    super::heads::emit_slot_turn(body, spec.slots.turns, &[a, b], true, |body, peer| {
+                        carry.partner(body, [a, b], peer);
+                    });
+                }
                 emit_slot_element(body, dv);
                 body.push("@%p_in ld.global.v2.f32 {%f_slot, %f_tmp}, [%rd_ptr];".into());
                 body.push(format!("@%p_in add.f32 %f_slot, %f_slot, {a};"));
                 body.push(format!("@%p_in add.f32 %f_tmp, %f_tmp, {b};"));
                 body.push("@%p_in st.global.v2.f32 [%rd_ptr], {%f_slot, %f_tmp};".into());
-                if entered {
-                    emit_entry_element(body, (dk, dv));
-                    body.push(format!("@%p_entered st.global.v2.f32 [%rd_ptr], {{{a}, {b}}};"));
+                if !shared_turn {
+                    clear(body, a, b);
                 }
-                body.push(format!("mov.f32 {a}, 0f00000000;"));
-                body.push(format!("mov.f32 {b}, 0f00000000;"));
             });
+            if shared_turn {
+                body.push("bar.sync 0;".into());
+                carry.pairs(body, "CLEAR_DH", Access::Write, clear);
+            }
             body.push("bar.sync 0;".into());
             body.push("L_CHUNK_SKIP:".into());
         } else if spec.requested_chunks > 0 {

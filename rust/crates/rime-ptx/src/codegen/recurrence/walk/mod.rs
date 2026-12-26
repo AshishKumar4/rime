@@ -11,8 +11,8 @@
 //! each span from its own, writing its outputs and that entering state (`entering`, the backward's residual). The
 //! backward mirrors it from the last token, a token's state's cotangent `q_t = dy_t + a_{t+1} q_{t+1}`, `dx_t =
 //! q_t`, `dg_t = (q_t h_{t-1}) a_t` and `dstate = a_0 q_0`: its summaries take each span's decay and carry out from
-//! zero, `a_{t0} q_{t0}`, its join each span's carry in, and its walk back recomputes each turn's states from the
-//! checkpoint its walk forward from the span's entering state (the forward's) left in the scratch. A decay may
+//! zero, `a_{t0} q_{t0}`, its join each span's carry in, and its walk back recomputes each turn's states from that
+//! turn's entering cells. The prefix stops at the last turn's entry, kept in registers. A decay may
 //! serve a group of adjacent channels (`gate_group`, a head's), its gradient its channels' shares summed in the walk
 //! back (`grouped`).
 //!
@@ -161,6 +161,17 @@ pub struct WalkLayout {
 }
 
 impl WalkLayout {
+    /// The last turn starts from the live registers left by replay. If
+    /// just the original input remains, the diagonal walk needs only the
+    /// thread's one vector of cells to retain it across the turn.
+    fn checkpoint_turns(&self, spec: &ChannelWalkSpec) -> u32 {
+        match spec.kind {
+            WalkKind::Wkv4 => 0,
+            WalkKind::Diagonal if self.turns == 2 => 0,
+            _ => self.turns - 1,
+        }
+    }
+
     /// The bytes of a program's scratch row: its block's channels, fp32.
     fn row_bytes(&self) -> u64 {
         u64::from(self.threads) * u64::from(self.vec) * 4
@@ -241,8 +252,8 @@ pub fn derive_walk_layout(
         // The forward's turn sets both directions' spans and their tokens: the backward's turn, a power of two
         // no wider (it loads the output gradients too), divides them, so its spans' entering states are the
         // forward's (`Part::Entering`).
-        let forward_turn = walk_turn(facts, threads, vec, 2, WALK_SCALARS);
-        let turn = if backward { walk_turn(facts, threads, vec, 3, WALK_SCALARS) } else { forward_turn };
+        let forward_turn = length.min(walk_turn(facts, threads, vec, 2, WALK_SCALARS)).next_power_of_two();
+        let turn = if backward { walk_turn(facts, threads, vec, 3, WALK_SCALARS).min(forward_turn) } else { forward_turn };
         (forward_turn, turn, 2 * vec * forward_turn + WALK_SCALARS)
     };
     let resident = (facts.block_registers / (threads * registers)).clamp(1, (facts.resident_threads / threads).max(1));
@@ -292,7 +303,7 @@ pub fn derive_walk_layout(
 /// one stands): each span's map, `[B spans blocks, MAP_ROWS width, threads vec]`, its decays and the forward's
 /// last states from zero or the backward's carries out from zero; each span's entering values, `[B blocks spans,
 /// width, threads vec]` (a join program's spans in turn), the forward's states or the backward's carries in; the
-/// backward's checkpoints, `[B spans blocks, turns width, threads vec]`, each turn's entering states; and a
+/// backward's earlier states, `[B spans blocks, checkpoint_turns width, threads vec]`; and a
 /// selective scan's backward's partial sums of B's and C's gradients over each block's channels, `[B spans blocks,
 /// turns rows, threads]` (`selective::partial_rows`), or a grouped backward's parts' sums of their decay's gradient,
 /// `[B spans blocks, turns rows, threads vec]` (`grouped::partial_rows`). A buffer a walk takes none of is zero
@@ -331,7 +342,7 @@ pub fn walk_scratch(spec: &ChannelWalkSpec, layout: &WalkLayout, backward: bool)
     Ok(WalkScratch {
         maps_bytes: if joined { celled(MAP_ROWS)? } else { 0 },
         states_bytes: if joined { celled(1)? } else { 0 },
-        checkpoints_bytes: if backward && spec.kind != WalkKind::Wkv4 { celled(layout.turns)? } else { 0 },
+        checkpoints_bytes: if backward { celled(layout.checkpoint_turns(spec))? } else { 0 },
         partials_bytes: rows_bytes(partials)?,
     })
 }
@@ -728,7 +739,10 @@ fn stage_buffers(spec: &ChannelWalkSpec, layout: &WalkLayout, backward: bool, st
         parts.extend(row.then_some(Part::Row));
         parts
     };
-    let partials = (backward && (spec.selective() || parted)).then_some((Scratch::Partials, true));
+    let intermediates = (layout.checkpoint_turns(spec) != 0)
+        .then_some((Scratch::Checkpoints, true))
+        .into_iter()
+        .chain((spec.selective() || parted).then_some((Scratch::Partials, true)));
     let spread = [spec.batch, layout.spans, layout.blocks];
     let rowwise = [spec.batch, 1, layout.blocks];
     let selective = spec.selective();
@@ -773,7 +787,7 @@ fn stage_buffers(spec: &ChannelWalkSpec, layout: &WalkLayout, backward: bool, st
         (true, WalkStage::Walk) if joined => Buffers {
             args: reads(true, true, Some(Part::Entering), &[]),
             rets: pulled(false),
-            scratch: [(Scratch::States, false), (Scratch::Checkpoints, true)].into_iter().chain(partials).collect(),
+            scratch: std::iter::once((Scratch::States, false)).chain(intermediates).collect(),
             grid: spread,
         },
         (true, WalkStage::Walk) if forked => Buffers {
@@ -782,13 +796,13 @@ fn stage_buffers(spec: &ChannelWalkSpec, layout: &WalkLayout, backward: bool, st
                 .chain(held.then_some(Part::Held))
                 .collect(),
             rets: pulled(false).into_iter().chain([Part::GivenBar]).chain(held.then_some(Part::HeldBar)).collect(),
-            scratch: [(Scratch::Checkpoints, true)].into_iter().chain(partials).collect(),
+            scratch: intermediates.collect(),
             grid: spread,
         },
         (true, WalkStage::Walk) => Buffers {
             args: reads(true, true, Some(Part::Entering), &[Part::FinalBar]),
             rets: pulled(true),
-            scratch: [(Scratch::Checkpoints, true)].into_iter().chain(partials).collect(),
+            scratch: intermediates.collect(),
             grid: spread,
         },
         // Each turn of each span a program, its tokens' B and C gradients summed over the blocks, or its decays'
@@ -1281,11 +1295,10 @@ impl WalkBody<'_> {
         body.push(format!("mad.lo.u32 %r_tk, %r_k, {}, %r_t0;", self.layout.turn));
     }
 
-    /// A forward loop over the span's turns, `%r_k` from zero, around `inner`; a span of one turn runs it once,
-    /// straight, no back edge that no launch takes.
-    fn emit_turns(&self, body: &mut Vec<String>, tag: &str, inner: impl Fn(&mut Vec<String>)) {
+    /// A forward loop over `turns` whole turns, `%r_k` from zero.
+    fn emit_turns(&self, body: &mut Vec<String>, tag: &str, turns: u32, inner: impl Fn(&mut Vec<String>)) {
         body.push("mov.u32 %r_k, 0;".into());
-        if self.layout.turns == 1 {
+        if turns == 1 {
             self.emit_turn_start(body);
             inner(body);
             return;
@@ -1294,13 +1307,51 @@ impl WalkBody<'_> {
         self.emit_turn_start(body);
         inner(body);
         body.push("add.u32 %r_k, %r_k, 1;".into());
-        body.push(format!("setp.lt.u32 %p_more, %r_k, {};", self.layout.turns));
+        body.push(format!("setp.lt.u32 %p_more, %r_k, {turns};"));
         body.push(format!("@%p_more bra L_{tag};"));
     }
 
-    /// A reverse loop over the span's turns, `%r_k` from the last, around `inner`; a span of one turn runs it
-    /// once, straight.
-    fn emit_turns_back(&self, body: &mut Vec<String>, tag: &str, inner: impl Fn(&mut Vec<String>)) {
+    /// A turn's entering cells at `%r_k`, in the same lane that replays
+    /// them. Scratch rows contain whole cells across all lanes of a CTA.
+    fn checkpoint(&self, body: &mut Vec<String>, cells: &[Vec<String>], save: bool) {
+        let turns = self.layout.checkpoint_turns(self.spec);
+        if turns == 0 {
+            for (current, saved) in cells.iter().flatten().zip(self.cells("%f_m").into_iter().flatten()) {
+                let (dst, src) = if save { (&saved, current) } else { (current, &saved) };
+                body.push(format!("mov.f32 {dst}, {src};"));
+            }
+            return;
+        }
+        let width = u64::from(self.spec.width());
+        body.push(format!("mul.wide.u32 %rd_k, %r_k, {};", width * self.layout.row_bytes()));
+        for (n, lanes) in cells.iter().enumerate() {
+            self.emit_scratch_ptr(body, Scratch::Checkpoints, u64::from(turns) * width, n as u32, None);
+            body.push("add.u64 %rd_sp, %rd_sp, %rd_k;".into());
+            emit_scratch_lanes(body, save, "%rd_sp", lanes);
+        }
+    }
+
+    /// Advance only to the entering state of the last turn. That state
+    /// stays live for the first reverse iteration. Earlier ones are
+    /// restored after the reverse loop decrements its turn number.
+    fn replay(
+        &self, body: &mut Vec<String>, cells: &[Vec<String>], carries: &[Vec<String>],
+        advance: impl Fn(&mut Vec<String>), reverse: impl Fn(&mut Vec<String>),
+    ) {
+        if self.layout.turns > 1 {
+            self.emit_turns(body, "F", self.layout.turns - 1, |body| {
+                self.checkpoint(body, cells, true);
+                advance(body);
+            });
+        }
+        self.emit_entering(body, carries, true);
+        self.emit_turns_back(body, "B", Some(cells), reverse);
+    }
+
+    /// A reverse loop over the span's turns, with the replayed states where needed.
+    fn emit_turns_back(
+        &self, body: &mut Vec<String>, tag: &str, restore: Option<&[Vec<String>]>, inner: impl Fn(&mut Vec<String>),
+    ) {
         body.push(format!("mov.u32 %r_k, {};", self.layout.turns - 1));
         if self.layout.turns == 1 {
             self.emit_turn_start(body);
@@ -1313,6 +1364,9 @@ impl WalkBody<'_> {
         body.push("setp.eq.u32 %p_done, %r_k, 0;".into());
         body.push(format!("@%p_done bra L_{tag}E;"));
         body.push("sub.u32 %r_k, %r_k, 1;".into());
+        if let Some(cells) = restore {
+            self.checkpoint(body, cells, false);
+        }
         body.push(format!("bra L_{tag};"));
         body.push(format!("L_{tag}E:"));
     }
@@ -1330,7 +1384,7 @@ impl WalkBody<'_> {
             body.push(format!("mov.f32 {m}, 0f3f800000;"));
             body.push(format!("mov.f32 {h}, {ZERO};"));
         }
-        self.emit_turns(body, "S", |body| {
+        self.emit_turns(body, "S", self.layout.turns, |body| {
             self.emit_turn_loads(body, Some(&xs[..]), &as_, None);
             for i in 0..self.layout.turn as usize {
                 for v in 0..self.layout.vec as usize {
@@ -1355,7 +1409,7 @@ impl WalkBody<'_> {
             body.push(format!("mov.f32 {m}, 0f3f800000;"));
             body.push(format!("mov.f32 {c}, {ZERO};"));
         }
-        self.emit_turns_back(body, "R", |body| {
+        self.emit_turns_back(body, "R", None, |body| {
             self.emit_turn_loads(body, None, &as_, Some(&dys[..]));
             for i in (0..self.layout.turn as usize).rev() {
                 for v in 0..self.layout.vec as usize {
@@ -1455,7 +1509,7 @@ impl WalkBody<'_> {
         self.emit_entering(body, std::slice::from_ref(&state), false);
         self.emit_entering_ptr(body, Part::Entering.register(), 1);
         emit_lanes_store(body, &state, ReductionIoDType::F32, "%p_live");
-        self.emit_turns(body, "W", |body| {
+        self.emit_turns(body, "W", self.layout.turns, |body| {
             self.emit_turn_loads(body, Some(&xs[..]), &as_, None);
             for i in 0..self.layout.turn as usize {
                 for v in 0..self.layout.vec as usize {
@@ -1472,9 +1526,8 @@ impl WalkBody<'_> {
         }
     }
 
-    /// Each token's gradients from its span's last: a walk forward from the entering state leaves each turn's
-    /// entering state in the program's checkpoints, then each turn from the last recomputes its states from its
-    /// checkpoint and walks them back, `q = dy_t + c` its write's gradient, `(q h_{t-1}) a_t` its decay's (a
+    /// Each token's gradients from its span's last. Replay the entering state of each turn, reconstruct the
+    /// states of its tokens and walk them back: `q = dy_t + c` its write's gradient, `(q h_{t-1}) a_t` its decay's (a
     /// grouped backward's its group's sum, `grouped`), `c = a_t q` carried on, from the span's carry in; a row of one
     /// span's carry out, the entering state's cotangent.
     fn emit_walk_back(&self, body: &mut Vec<String>) {
@@ -1487,25 +1540,14 @@ impl WalkBody<'_> {
             self.emit_group_places(body);
         }
         self.emit_entering(body, std::slice::from_ref(&state), false);
-        let checkpoint = |body: &mut Vec<String>| {
-            body.push(format!("mul.wide.u32 %rd_k, %r_k, {};", self.layout.row_bytes()));
-            self.emit_scratch_ptr(body, Scratch::Checkpoints, self.layout.turns, 0, None);
-            body.push("add.u64 %rd_sp, %rd_sp, %rd_k;".into());
-        };
-        self.emit_turns(body, "F", |body| {
-            checkpoint(body);
-            emit_scratch_lanes(body, true, "%rd_sp", &state);
+        self.replay(body, std::slice::from_ref(&state), std::slice::from_ref(&carry), |body| {
             self.emit_turn_loads(body, Some(&xs[..]), &as_, None);
             for i in 0..turn {
                 for v in 0..vec {
                     body.push(format!("fma.rn.f32 {0}, {1}, {0}, {2};", state[v], as_[v][i], xs[v][i]));
                 }
             }
-        });
-        self.emit_entering(body, std::slice::from_ref(&carry), true);
-        self.emit_turns_back(body, "B", |body| {
-            checkpoint(body);
-            emit_scratch_lanes(body, false, "%rd_sp", &state);
+        }, |body| {
             self.emit_turn_loads(body, Some(&xs[..]), &as_, Some(&dys[..]));
             // The turn's states recomputed, each token's entering one where its write was.
             for i in 0..turn {
@@ -1742,18 +1784,21 @@ mod tests {
         // block's eight warps; and 2560, a group's parts over two blocks summed in a reduction of their own.
         let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let mut spanned = 0;
-        for (rows, length, channels, starts, group) in [
-            (2usize, 200usize, 96usize, true, 1usize),
-            (1, 7, 64, false, 1),
-            (3, 64, 32, true, 1),
-            (2, 200, 96, true, 32),
-            (1, 90, 96, false, 3),
-            (2, 50, 200, true, 100),
-            (1, 33, 1024, true, 512),
-            (1, 40, 2560, false, 2560),
+        for (rows, length, channels, starts, group, span_tokens) in [
+            (2usize, 200usize, 96usize, true, 1usize, 0),
+            (1, 3, 64, false, 1, 0),
+            (1, 7, 64, false, 1, 0),
+            (3, 64, 32, true, 1, 0),
+            (2, 200, 96, true, 32, 0),
+            (1, 90, 96, false, 3, 48),
+            (2, 50, 200, true, 100, 0),
+            (1, 33, 1024, true, 512, 0),
+            (1, 40, 2560, false, 2560, 0),
         ] {
-            let mut walk = spec(rows as u32, length as u32, channels as u32, starts);
-            walk.gate_group = group as u32;
+            let walk = ChannelWalkSpec {
+                gate_group: group as u32, span_tokens,
+                ..spec(rows as u32, length as u32, channels as u32, starts)
+            };
             let n = rows * length * channels;
             let x: Vec<f32> = (0..n).map(|i| bf16((((i * 7 + 3) % 23) as f32 - 11.0) * 0.05)).collect();
             let g: Vec<f32> = (0..n / group).map(|i| bf16(-(((i * 5 + 1) % 13) as f32) * 0.04)).collect();
@@ -1782,6 +1827,10 @@ mod tests {
             operands.extend([bf16_bytes(&dy), f32_bytes(&dfinal)]);
             let (backward, back_layout) =
                 run_channel_walk(&walk, b300, true, operands, vec![n * 2, n / group * 2, rows * channels * 4]);
+            if back_layout.turns <= 2 {
+                let scratch = walk_scratch(&walk, &back_layout, true).unwrap();
+                assert_eq!(scratch.checkpoints_bytes, 0, "{scratch:?}");
+            }
             assert_eq!((back_layout.spans, back_layout.tokens), (layout.spans, layout.tokens));
             assert!(layout.tokens.is_multiple_of(back_layout.turn), "{layout:?} {back_layout:?}");
             let got = [
