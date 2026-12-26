@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::Builder;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use rime_pjrt::client::{Delivery, Event, Held, Loaded, Memory, Release, Run, Transfers, through_host};
+use rime_pjrt::client::{Delivery, Event, Held, Loaded, Memory, Release, Run, Then, Transfers, through_host};
 use rime_pjrt::compile::{Action, Compiled, Step as Operation, Target, Tensor as Shaped, Until};
 use rime_pjrt::exchange::{Exchange, Kind, Peer, Peers, Room};
 use rime_pjrt::kernel::{Kernel, Launch};
@@ -61,6 +61,7 @@ struct Device {
 }
 
 /// Waits for work that ends in the order it is added, and says when each does.
+#[derive(Clone)]
 struct Ends(Sender<(Wait, Event)>);
 
 type Wait = Box<dyn FnOnce() -> Result<(), Error> + Send>;
@@ -89,6 +90,13 @@ impl Ends {
         let sent = self.0.send((Box::new(wait), event.clone()));
         sent.map_err(|_| Error::internal("the device's thread has ended"))?;
         Ok(event)
+    }
+
+    /// A read completes on the same queue as device work. An observer
+    /// on the callback thread may already be waiting for that completion.
+    fn delivery(&self, read: impl FnOnce(Then) -> Result<(), Error> + Send + 'static) -> Delivery {
+        let ends = self.clone();
+        Box::new(move |then| ends.add(move || read(then)))
     }
 }
 
@@ -368,8 +376,9 @@ impl Memory for CudaMemory {
     /// The copy goes on the device's work, after what makes the bytes and before what comes later, into pinned memory
     /// of the host, and the device's thread that says when work ends gives them to `then` once it has.
     fn start_read(&self, at: usize, len: usize, after: &Event) -> Result<Delivery, Error> {
+        let after = after.clone();
         if len == 0 {
-            return Ok(Delivery::new(after.clone(), |then| then(&[])));
+            return Ok(self.device.ends.delivery(move |then| after.wait().map(|()| then(&[]))));
         }
         let tensor = self.tensor.as_ref().ok_or_else(|| Error::invalid("a read past an empty buffer"))?;
         let staging = self.device.gpu.transfer_staging(len).map_err(failed)?;
@@ -377,18 +386,17 @@ impl Memory for CudaMemory {
         staging.copy_from(&mut work, tensor, at, len).map_err(failed)?;
         let marker = work.mark().map_err(failed)?;
         drop(work);
-        let (device, after) = (Arc::clone(&self.device), after.clone());
-        let copied = self.device.ends.add(move || {
+        let device = Arc::clone(&self.device);
+        Ok(self.device.ends.delivery(move |then| {
             // What made them ended before, as it was put on the work before.
             let copied = marker.wait().map_err(failed).and_then(|()| after.wait());
             lock(&device.work).release_finished().map_err(failed)?;
-            copied
-        })?;
-        Ok(Delivery::new(copied, move |then| {
+            copied?;
             #[allow(unsafe_code)]
             // SAFETY: the copy into it is done: the work is past the marker after it.
             let bytes = unsafe { staging.bytes(len) };
             then(bytes);
+            Ok(())
         }))
     }
 
@@ -1799,7 +1807,8 @@ mod tests {
         let written = memory.write(&[1, 2, 3, 4, 5, 6, 7, 8]).expect("an event");
         let (copy, copied) = cuda.duplicate(&memory, (0, Space::Device), &written).expect("a copy");
         let (tell, told) = channel();
-        let read = copy.start_read(2, 4, &copied).unwrap().finish(Box::new(move |bytes| tell.send(bytes.to_vec()).unwrap()));
+        let pending = copy.start_read(2, 4, &copied).unwrap();
+        let read = pending(Box::new(move |bytes| tell.send(bytes.to_vec()).unwrap())).unwrap();
         // What comes after the read does not change what it reads.
         memory.write(&[0; 8]).expect("an event");
         copy.write(&[9; 8]).expect("an event").wait().expect("a write");
@@ -1887,7 +1896,9 @@ mod tests {
         let second = ends.add(|| Err(Error::internal("lost"))).expect("an event");
         let (tell, told) = channel();
         let next = second.clone();
-        first.on_over(move |outcome| drop(tell.send((outcome, next.wait()))));
+        let deliver = ends.delivery(move |then| next.wait().map(|()| then(&[])));
+        let read = deliver(Box::new(|_| panic!("a failed read has no bytes"))).unwrap();
+        first.on_over(move |outcome| drop(tell.send((outcome, read.wait()))));
         assert!(first.outcome().is_none());
         let_go.send(()).expect("the thread waits for this");
         assert_eq!(told.recv(), Ok((Ok(()), Err(Error::internal("lost")))));

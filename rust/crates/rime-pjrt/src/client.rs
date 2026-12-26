@@ -94,7 +94,10 @@ pub trait Memory: Send + Sync {
         after.wait()?;
         let mut bytes = crate::eval::zeroed(len)?;
         self.read(at, &mut bytes)?;
-        Ok(Delivery::new(Event::over(Ok(())), move |then| then(&bytes)))
+        Ok(Box::new(move |then| {
+            then(&bytes);
+            Ok(Event::over(Ok(())))
+        }))
     }
 
     /// Where its bytes start in the addresses of its device's memory (the host's, for memory of the host), for a caller
@@ -113,25 +116,7 @@ pub type Then = Box<dyn FnOnce(&[u8]) + Send>;
 
 /// The snapshot is retained through delivery. Only a successful copy
 /// runs the consumer, and its completion includes the consumer's work.
-pub struct Delivery {
-    ready: Event,
-    give: Box<dyn FnOnce(Then) + Send>,
-}
-
-impl Delivery {
-    pub fn new(ready: Event, give: impl FnOnce(Then) + Send + 'static) -> Self {
-        Self { ready, give: Box::new(give) }
-    }
-
-    pub fn finish(self, then: Then) -> Event {
-        let done = Event::default();
-        let end = done.clone();
-        self.ready.on_over(move |result| {
-            end.set(result.map(|()| (self.give)(then)));
-        });
-        done
-    }
-}
+pub type Delivery = Box<dyn FnOnce(Then) -> Result<Event, Error> + Send>;
 
 /// What one device is given to run a program on.
 pub struct Run {
@@ -460,7 +445,7 @@ impl Buffer {
         let memory = self.memory.read().unwrap_or_else(PoisonError::into_inner);
         let pending = memory.as_ref().ok_or_else(deleted)?.start_read(at, len, &self.ready)?;
         drop(memory);
-        Ok(pending.finish(then))
+        pending(then)
     }
 
     /// Another tensor with the same elements, in any memory of its client: another device's, another of its device's,
