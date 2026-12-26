@@ -2542,6 +2542,7 @@ def codegen_emit_row_norm_ptx(
     gate_dtype: str | None = None,
     branch_dtype: str | None = None,
     has_total: bool = False,
+    stat_is_inv: bool = False,
     epilogue_hook: str | None = None,
     hook: str | None = None,
 ) -> GeneratedKernelDict: ...
