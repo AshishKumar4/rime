@@ -824,9 +824,23 @@ pub fn emit_chunked_prefix_scan_ptx(
 /// the output in the reverse direction, leaving the carried sum intact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScanTerms {
-    pub scale_bits: u32,
+    scale_bits: u32,
     pub addend: bool,
     pub masked: bool,
+}
+
+impl ScanTerms {
+    /// Preserve the f32 bits across the plan and the emitted instruction.
+    pub fn new(scale: f32, addend: bool, masked: bool) -> Result<Self, &'static str> {
+        if !scale.is_finite() {
+            return Err("a scan scale must be finite");
+        }
+        Ok(Self { scale_bits: scale.to_bits(), addend, masked })
+    }
+
+    pub const fn scale_bits(self) -> u32 {
+        self.scale_bits
+    }
 }
 
 impl Default for ScanTerms {
@@ -1616,31 +1630,33 @@ mod tests {
         let cb: Vec<_> = (0..slots).map(|i| i as f32).collect();
         let add: Vec<_> = (0..n).map(|i| (i % 7) as f32).collect();
         let mask: Vec<_> = (0..rows * len).map(|t| if t % 19 == 0 { 1.0 } else { 0.0 }).collect();
-        let terms = ScanTerms { scale_bits: 0.5f32.to_bits(), addend: true, masked: true };
-        for (reverse, exclusive) in [(false, false), (true, true)] {
+        let paired = ScanTerms::new(0.5, true, true).unwrap();
+        for (reverse, exclusive, terms) in [
+            (false, false, ScanTerms::default()),
+            (false, true, paired),
+            (true, false, ScanTerms::new(1.0, false, true).unwrap()),
+            (true, true, paired),
+        ] {
             let kernel = emit_channel_scan_with_terms(ChunkedPrefixScanSpec {
                 target_sm: sm, op: PrefixScanOp::Affine, exclusive, reverse,
                 emit_chunk_totals: true, has_carry_in: true, uses_pdl: false, threads_per_block: 32,
             }, facts, terms).unwrap();
             // On the reverse pass let one block walk both grid strides.
             let grid = if reverse { [rows as u32, 1, 1] } else { [rows as u32, tiles as u32, channels.div_ceil(32) as u32] };
-            let actual = run_ptx_grid_3d(
-                &kernel.ptx_text, grid,
-                kernel.threads_per_block, kernel.smem_bytes,
-                &[
-                    ("p_a", ParamVal::Buf(0)), ("p_b", ParamVal::Buf(1)),
-                    ("p_carry_a", ParamVal::Buf(2)), ("p_carry_b", ParamVal::Buf(3)),
-                    ("p_addend", ParamVal::Buf(4)), ("p_mask", ParamVal::Buf(5)),
-                    ("p_out_a", ParamVal::Buf(6)), ("p_out_b", ParamVal::Buf(7)),
-                    ("p_tot_a", ParamVal::Buf(8)), ("p_tot_b", ParamVal::Buf(9)),
-                    ("p_len", ParamVal::U32(len as u32)), ("p_channels", ParamVal::U32(channels as u32)),
-                ],
-                vec![
-                    f32_bytes(&a), f32_bytes(&b), f32_bytes(&ca), f32_bytes(&cb), f32_bytes(&add), f32_bytes(&mask),
-                    vec![0xff; n * 4], vec![0xff; n * 4], vec![0xff; slots * 4], vec![0xff; slots * 4],
-                ],
-            );
-            let [oa, ob, ta, tb] = [6, 7, 8, 9].map(|i| read_f32s(&actual.buffers[i]));
+            let mut buffers = vec![f32_bytes(&a), f32_bytes(&b), f32_bytes(&ca), f32_bytes(&cb)];
+            if terms.addend {
+                buffers.push(f32_bytes(&add));
+            }
+            if terms.masked {
+                buffers.push(f32_bytes(&mask));
+            }
+            let outputs = buffers.len();
+            buffers.extend([n, n, slots, slots].map(|words| vec![0xff; words * 4]));
+            let mut args: Vec<_> = kernel.module.kernels[0].params.iter().take(buffers.len())
+                .enumerate().map(|(i, p)| (p.name.as_str(), ParamVal::Buf(i))).collect();
+            args.extend([("p_len", ParamVal::U32(len as u32)), ("p_channels", ParamVal::U32(channels as u32))]);
+            let actual = run_ptx_grid_3d(&kernel.ptx_text, grid, kernel.threads_per_block, kernel.smem_bytes, &args, buffers);
+            let [oa, ob, ta, tb] = [0, 1, 2, 3].map(|i| read_f32s(&actual.buffers[outputs + i]));
             for s in 0..slots {
                 let (r, t, col) = (s / channels / tiles, s / channels % tiles, s % channels);
                 let mut carry = (ca[s], cb[s]);
@@ -1648,8 +1664,9 @@ mod tests {
                     let token = if reverse { len - 1 - k } else { k };
                     let i = (r * len + token) * channels + col;
                     let prior = carry;
-                    let masked = mask[r * len + token] != 0.0;
-                    let term = if !reverse && masked { 0.0 } else { (b[i] + add[i]) * 0.5 };
+                    let masked = terms.masked && mask[r * len + token] != 0.0;
+                    let offset = if terms.addend { b[i] + add[i] } else { b[i] };
+                    let term = if !reverse && masked { 0.0 } else { offset * f32::from_bits(terms.scale_bits()) };
                     carry = (carry.0 * a[i], a[i] * carry.1 + term);
                     let (slope, value) = if exclusive { prior } else { carry };
                     assert_eq!((oa[i], ob[i]), (slope, if reverse && masked { 0.0 } else { value }));

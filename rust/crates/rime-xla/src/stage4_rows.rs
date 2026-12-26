@@ -1144,9 +1144,6 @@ impl Stage4RowsPlan {
                     return Err("MhcStreamMix emit_squares is valid on forward only".into());
                 }
             }
-            Self::ChunkedPrefixScan { channels: Some(terms), .. } if !f32::from_bits(terms.scale_bits).is_finite() => {
-                return Err("a scan scale must be finite".into());
-            }
             Self::Swiglu { .. } | Self::ChunkedPrefixScan { .. } => {}
         }
         Ok(())
@@ -1514,8 +1511,8 @@ impl Stage4RowsPlan {
                     terms.masked,
                 ]));
                 write_wire(&mut out, &spec.threads_per_block)?;
-                if terms.scale_bits != 1.0f32.to_bits() {
-                    write_wire(&mut out, &terms.scale_bits)?;
+                if terms.scale_bits() != 1.0f32.to_bits() {
+                    write_wire(&mut out, &terms.scale_bits())?;
                 }
             }
             Self::RowChain {
@@ -2102,18 +2099,17 @@ impl Stage4RowsPlan {
                 let flags = cur.read_u8()?;
                 let threads_per_block = cur.read_u32()?;
                 let channels = if flags & (1 << 5) != 0 {
-                    let mut terms = ScanTerms {
-                        addend: flags & (1 << 6) != 0,
-                        masked: flags & (1 << 7) != 0,
-                        ..ScanTerms::default()
-                    };
-                    if cur.remaining() > 0 {
-                        terms.scale_bits = cur.read_u32()?;
-                        if terms.scale_bits == 1.0f32.to_bits() {
+                    let scale = if cur.remaining() == 0 {
+                        1.0
+                    } else {
+                        let scale = f32::from_bits(cur.read_u32()?);
+                        if scale == 1.0 {
                             return Err(XlaError::Wire("non-canonical unit channel scan scale".into()));
                         }
-                    }
-                    Some(terms)
+                        scale
+                    };
+                    Some(ScanTerms::new(scale, flags & (1 << 6) != 0, flags & (1 << 7) != 0)
+                        .map_err(|e| XlaError::Wire(e.into()))?)
                 } else if flags >> 6 != 0 {
                     return Err(XlaError::Wire("channel operands on a row scan".into()));
                 } else {
@@ -3357,11 +3353,11 @@ fn build_rows_plan(
                 "affine" => PrefixScanOp::Affine,
                 other => return Ok(Err(format!("unsupported chunked_prefix_scan op {other:?}"))),
             };
-            let terms = ScanTerms {
-                scale_bits: attrs.take_f32("input_scale", 1.0)?.to_bits(),
-                addend: attrs.take_bool("has_addend", false)?,
-                masked: attrs.take_bool("has_zero_mask", false)?,
-            };
+            let terms = ScanTerms::new(
+                attrs.take_f32("input_scale", 1.0)?,
+                attrs.take_bool("has_addend", false)?,
+                attrs.take_bool("has_zero_mask", false)?,
+            ).map_err(|e| XlaError::InvalidContract { composite: req.composite_name.clone(), detail: e.into() })?;
             let channels = req.operands.first().is_some_and(|t| t.dims.len() == 3).then_some(terms);
             if channels.is_none() && terms != ScanTerms::default() {
                 return Ok(Err("channel scan terms require a trailing channel axis".into()));
@@ -5501,7 +5497,7 @@ mod tests {
                 },
             },
             Stage4RowsPlan::ChunkedPrefixScan {
-                channels: Some(ScanTerms { scale_bits: 0.5f32.to_bits(), addend: true, masked: true }),
+                channels: Some(ScanTerms::new(0.5, true, true).unwrap()),
                 spec: ChunkedPrefixScanSpec {
                     target_sm: TargetSm::Sm103a,
                     op: PrefixScanOp::Affine,
