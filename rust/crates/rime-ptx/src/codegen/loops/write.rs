@@ -91,8 +91,8 @@ fn shares(part: &Part, loops: &Loops, (sums, device): (bool, u64)) -> Shares {
     let along_fold = kept + part.fold.as_ref().map_or(0, |fold| fold.dims.len()).saturating_sub(1);
     // Vectors go along the fold where that is what the most bytes are read side by side along, as a row's are that a
     // fold takes; along the part's last counter where that is, as a matrix's columns are that a row is folded with.
-    let columns = widest(kept - 1, &needs(part, Some(kept - 1)));
     let along_it = fold.and_then(|extent| {
+        let columns = kept.checked_sub(1).map_or(0, |axis| widest(axis, &needs(part, Some(axis))));
         let needs = needs(part, Some(along_fold));
         let whole = widest(along_fold, &needs);
         Some(lanes(along_fold, extent, &needs)).filter(|lanes| *lanes > 1 && whole > 0 && whole >= columns)
