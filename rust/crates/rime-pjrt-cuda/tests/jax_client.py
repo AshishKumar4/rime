@@ -166,6 +166,22 @@ for _ in range(3):
 near(state, y)
 np.testing.assert_array_equal(np.asarray(kept), x)
 
+# Disjoint writes through views share the donated input. Replaying on a new stack must also
+# relocate the views. The untouched suffix of each row distinguishes the two inputs.
+@jax.jit(donate_argnums=0)
+def update_layers(stack, updates):
+    layers = [lax.dynamic_update_slice(stack[i:i + 1], updates[i:i + 1], (0, 0)) for i in range(len(stack))]
+    return jnp.concatenate(layers)
+
+
+for seed in (63, 64):
+    original = integers(seed, 3, 1024)
+    updates = integers(seed + 2, 3, 512)
+    stack = jax.device_put(original)
+    updated = update_layers(stack, updates)
+    assert stack.is_deleted()
+    np.testing.assert_array_equal(np.asarray(updated), np.concatenate((updates, original[:, 512:]), axis=1))
+
 # Rows that belong to no group are zero, whatever was in their memory: here that of the argument it takes over.
 def grouped(x, w, offsets, *acc):
     def define(x, w, offsets, *acc, **_):
