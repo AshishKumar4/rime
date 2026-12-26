@@ -21274,19 +21274,19 @@ def codegen.loops.stream_waves
   codegen.legalize.div_ceil_u64 window i7
 
 /-- [rime_ptx::codegen::recurrence::plan::CUDA_MAX_GRID_X]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 20:0-20:47
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 18:0-18:47
     Visibility: public -/
 @[global_simps, irreducible]
 def codegen.recurrence.plan.CUDA_MAX_GRID_X : Std.U32 := 2147483647#u32
 
 /-- [rime_ptx::codegen::recurrence::plan::CUDA_MAX_GRID_YZ]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 22:0-22:41
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 20:0-20:41
     Visibility: public -/
 @[global_simps, irreducible]
 def codegen.recurrence.plan.CUDA_MAX_GRID_YZ : Std.U32 := 65535#u32
 
 /-- [rime_ptx::codegen::recurrence::plan::validate_conv1d_spec]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 147:0-170:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 145:0-168:1
     Visibility: public -/
 def codegen.recurrence.plan.validate_conv1d_spec
   (kernel_width : Std.U32) (channels : Std.U32) (uses_pdl : Bool)
@@ -21339,7 +21339,7 @@ def codegen.recurrence.plan.validate_conv1d_spec
           else ok (core.result.Result.Ok threads)
 
 /-- [rime_ptx::codegen::recurrence::plan::compute_step_smem]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 174:0-214:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 172:0-212:1
     Visibility: public -/
 def codegen.recurrence.plan.compute_step_smem
   (is_bwd : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
@@ -21398,7 +21398,7 @@ def codegen.recurrence.plan.compute_step_smem
             else ok (core.result.Result.Ok v4)
 
 /-- [rime_ptx::codegen::recurrence::plan::tma_outer_box_dim]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 219:0-239:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 217:0-237:1
     Visibility: public -/
 def codegen.recurrence.plan.tma_outer_box_dim
   (outer_rows : Std.U32) : Result Std.U32 := do
@@ -21434,7 +21434,7 @@ def codegen.recurrence.plan.tma_outer_box_dim
                 else ok 0#u32
 
 /-- [rime_ptx::codegen::recurrence::plan::tma_row_swizzle_ok]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 245:0-273:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 243:0-271:1
     Visibility: public -/
 def codegen.recurrence.plan.tma_row_swizzle_ok
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
@@ -21478,7 +21478,7 @@ def codegen.recurrence.plan.tma_row_swizzle_ok
       else ok false
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_chunked_swizzle]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 276:0-282:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 274:0-280:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_chunked_swizzle
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
@@ -21488,7 +21488,7 @@ def codegen.recurrence.plan.derive_chunked_swizzle
   codegen.gemm.plan.derive_gemm_swizzle family dtype key_dim
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_chunked_v_swizzle]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 288:0-302:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 286:0-300:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_chunked_v_swizzle
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
@@ -21512,7 +21512,7 @@ def codegen.recurrence.plan.derive_chunked_v_swizzle
     else codegen.gemm.plan.derive_gemm_swizzle family dtype value_block
 
 /-- [rime_ptx::codegen::recurrence::plan::rows_fit]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 328:0-333:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 326:0-331:1 -/
 def codegen.recurrence.plan.rows_fit
   (stage : codegen.recurrence.RecurrenceStage) (tile_m : Std.U32)
   (unit : Std.U32) :
@@ -21525,7 +21525,7 @@ def codegen.recurrence.plan.rows_fit
   | codegen.recurrence.RecurrenceStage.ChunkOutput => ok (tile_m = 64#u32)
 
 /-- [rime_ptx::codegen::recurrence::plan::family_tiles]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 336:0-409:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 334:0-407:1 -/
 def codegen.recurrence.plan.family_tiles
   (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) (tile_m : Std.U32)
   (tile_n : Std.U32) (tile_k : Std.U32) :
@@ -21974,7 +21974,7 @@ def codegen.recurrence.plan.family_tiles
         codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::recurrence::plan::validate_chunked_recurrence_tiles]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 306:0-324:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 304:0-322:1
     Visibility: public -/
 def codegen.recurrence.plan.validate_chunked_recurrence_tiles
   (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
@@ -22051,7 +22051,7 @@ def codegen.recurrence.plan.validate_chunked_recurrence_tiles
                 tile_m tile_n tile_k
 
 /-- [rime_ptx::codegen::recurrence::plan::chunked_threads]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 414:0-430:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 412:0-428:1 -/
 def codegen.recurrence.plan.chunked_threads
   (family : codegen.legalize.NvidiaIsaFamily)
   (stage : codegen.recurrence.RecurrenceStage) (tile_m : Std.U32) :
@@ -22082,7 +22082,7 @@ def codegen.recurrence.plan.chunked_threads
     else ok (some 128#u32)
 
 /-- [rime_ptx::codegen::recurrence::plan::round_tmem_cols]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 432:0-447:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 430:0-445:1 -/
 def codegen.recurrence.plan.round_tmem_cols
   (raw : Std.U32) :
   Result (core.result.Result Std.U32
@@ -22107,7 +22107,7 @@ def codegen.recurrence.plan.round_tmem_cols
           else ok (core.result.Result.Ok 512#u32)
 
 /-- [rime_ptx::codegen::recurrence::plan::compute_chunked_smem]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 449:0-564:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 447:0-562:1 -/
 def codegen.recurrence.plan.compute_chunked_smem
   (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
   Result (core.result.Result Std.U32
@@ -22351,7 +22351,7 @@ def codegen.recurrence.plan.compute_chunked_smem
                               | some v13 => ok (core.result.Result.Ok v13)
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_chunked_recurrence_resources]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 568:0-608:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 566:0-606:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_chunked_recurrence_resources
   (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
@@ -22596,7 +22596,7 @@ def codegen.recurrence.plan.derive_chunked_recurrence_resources
       codegen.recurrence.plan.RecurrencePlanError) residual
 
 /-- [rime_ptx::codegen::recurrence::plan::try_chunked_candidate]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 610:0-642:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 608:0-640:1 -/
 def codegen.recurrence.plan.try_chunked_candidate
   (facts : codegen.legalize.NvidiaTargetFacts)
   (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
@@ -22704,7 +22704,7 @@ def codegen.recurrence.plan.try_chunked_candidate
         residual
 
 /-- [rime_ptx::codegen::recurrence::plan::try_vb_divisor]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 644:0-659:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 642:0-657:1 -/
 def codegen.recurrence.plan.try_vb_divisor
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -22736,7 +22736,7 @@ def codegen.recurrence.plan.try_vb_divisor
       codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::recurrence::plan::pick_chunked_vb]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 661:0-707:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 659:0-705:1 -/
 def codegen.recurrence.plan.pick_chunked_vb
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -22931,7 +22931,7 @@ def codegen.recurrence.plan.pick_chunked_vb
               | core.result.Result.Err _ => ok r128
 
 /-- [rime_ptx::codegen::recurrence::plan::try_chunk_size]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 711:0-720:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 709:0-718:1 -/
 def codegen.recurrence.plan.try_chunk_size
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -22956,7 +22956,7 @@ def codegen.recurrence.plan.try_chunk_size
       residual
 
 /-- [rime_ptx::codegen::recurrence::plan::pick_chunked_for_stages]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 722:0-751:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 720:0-749:1 -/
 def codegen.recurrence.plan.pick_chunked_for_stages
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -22994,7 +22994,7 @@ def codegen.recurrence.plan.pick_chunked_for_stages
           | core.result.Result.Err _ => ok r64
 
 /-- [rime_ptx::codegen::recurrence::plan::check_conv1d_caps]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 753:0-773:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 751:0-771:1 -/
 def codegen.recurrence.plan.check_conv1d_caps
   (req : codegen.recurrence.plan.RecurrencePlanRequest) :
   Result (core.result.Result Unit codegen.recurrence.plan.RecurrencePlanError)
@@ -23103,7 +23103,7 @@ def codegen.recurrence.plan.check_conv1d_caps
       codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::recurrence::plan::plan_conv1d]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 775:0-804:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 773:0-802:1 -/
 def codegen.recurrence.plan.plan_conv1d
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -23203,7 +23203,7 @@ def codegen.recurrence.plan.plan_conv1d
       codegen.recurrence.plan.RecurrencePlanError) residual
 
 /-- [rime_ptx::codegen::recurrence::plan::step_or_bwd_state_ok]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 806:0-819:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 804:0-817:1 -/
 def codegen.recurrence.plan.step_or_bwd_state_ok
   (is_bwd : Bool) (is_pool : Bool) (has_state_in : Bool) (has_state_out : Bool)
   :
@@ -23219,7 +23219,7 @@ def codegen.recurrence.plan.step_or_bwd_state_ok
     else ok true
 
 /-- [rime_ptx::codegen::recurrence::plan::plan_step_or_bwd]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 821:0-891:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 819:0-889:1 -/
 def codegen.recurrence.plan.plan_step_or_bwd
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -23817,7 +23817,7 @@ def codegen.recurrence.plan.plan_step_or_bwd
       codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::recurrence::plan::plan_chunked]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 893:0-948:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 891:0-946:1 -/
 def codegen.recurrence.plan.plan_chunked
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -23968,7 +23968,7 @@ def codegen.recurrence.plan.plan_chunked
                             ok (core.result.Result.Err first_err)
 
 /-- [rime_ptx::codegen::recurrence::plan::compute_chunk_bwd_g_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 950:0-982:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 948:0-980:1 -/
 def codegen.recurrence.plan.compute_chunk_bwd_g_bytes
   (decay : codegen.recurrence.DecayKind) (chunk_size : Std.U32)
   (key_dim : Std.U32) :
@@ -24011,7 +24011,7 @@ def codegen.recurrence.plan.compute_chunk_bwd_g_bytes
         | some v2 => ok (core.result.Result.Ok v2)
 
 /-- [rime_ptx::codegen::recurrence::plan::prefetched_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1050:0-1052:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1048:0-1050:1 -/
 def codegen.recurrence.plan.prefetched_bytes
   (reuse : Bool) (need : Std.U32) (retired : Std.U32) : Result Std.U32 := do
   if reuse
@@ -24021,7 +24021,7 @@ def codegen.recurrence.plan.prefetched_bytes
   else ok need
 
 /-- [rime_ptx::codegen::recurrence::plan::backward_tiles]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1055:0-1283:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1053:0-1281:1 -/
 def codegen.recurrence.plan.backward_tiles
   (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
   (chunk_size : Std.U32) (key_dim : Std.U32) (value_block : Std.U32)
@@ -24415,7 +24415,7 @@ def codegen.recurrence.plan.backward_tiles
         codegen.recurrence.plan.RecurrencePlanError) residual
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_chunk_bwd_smem_layout]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1013:0-1022:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1011:0-1020:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_chunk_bwd_smem_layout
   (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
@@ -24427,7 +24427,7 @@ def codegen.recurrence.plan.derive_chunk_bwd_smem_layout
     key_dim value_block false 0#u32
 
 /-- [rime_ptx::codegen::recurrence::plan::carry_register_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1030:0-1035:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1028:0-1033:1 -/
 def codegen.recurrence.plan.carry_register_bytes
   (facts : codegen.legalize.NvidiaTargetFacts)
   (layout : codegen.recurrence.plan.ChunkBwdSmemLayout) :
@@ -24455,7 +24455,7 @@ def codegen.recurrence.plan.carry_register_bytes
   else ok 0#u32
 
 /-- [rime_ptx::codegen::recurrence::plan::resident_backward_tiles]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1039:0-1048:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1037:0-1046:1 -/
 def codegen.recurrence.plan.resident_backward_tiles
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool)
@@ -24481,7 +24481,7 @@ def codegen.recurrence.plan.resident_backward_tiles
       codegen.recurrence.plan.RecurrencePlanError) residual
 
 /-- [rime_ptx::codegen::recurrence::plan::chunk_bwd_smem_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1286:0-1298:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1284:0-1296:1 -/
 def codegen.recurrence.plan.chunk_bwd_smem_bytes
   (layout : codegen.recurrence.plan.ChunkBwdSmemLayout) (stages : Std.U32) :
   Result (core.result.Result Std.U32
@@ -24504,7 +24504,7 @@ def codegen.recurrence.plan.chunk_bwd_smem_bytes
       | some v1 => ok (core.result.Result.Ok v1)
 
 /-- [rime_ptx::codegen::recurrence::plan::chunk_bwd_tmem_cols]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1302:0-1319:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1300:0-1317:1 -/
 def codegen.recurrence.plan.chunk_bwd_tmem_cols
   (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind)
   (chunk_size : Std.U32) (vb : Std.U32) :
@@ -24536,7 +24536,7 @@ def codegen.recurrence.plan.chunk_bwd_tmem_cols
       ok (core.result.Result.Ok slice)
 
 /-- [rime_ptx::codegen::recurrence::plan::try_chunk_bwd_vb]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1321:40-1348:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1319:40-1346:1 -/
 def codegen.recurrence.plan.try_chunk_bwd_vb
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool)
@@ -24626,7 +24626,7 @@ def codegen.recurrence.plan.try_chunk_bwd_vb
           codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::recurrence::plan::pick_chunk_bwd_vb]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1350:0-1372:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1348:0-1370:1 -/
 def codegen.recurrence.plan.pick_chunk_bwd_vb
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool)
@@ -24667,7 +24667,7 @@ def codegen.recurrence.plan.pick_chunk_bwd_vb
               chunk_size 16#u32 1#u32
 
 /-- [rime_ptx::codegen::recurrence::plan::pick_chunk_bwd_stages]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1378:0-1391:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1376:0-1389:1 -/
 def codegen.recurrence.plan.pick_chunk_bwd_stages
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool)
@@ -24699,7 +24699,7 @@ def codegen.recurrence.plan.pick_chunk_bwd_stages
       codegen.recurrence.plan.RecurrencePlanError) residual
 
 /-- [rime_ptx::codegen::recurrence::plan::plan_chunk_bwd]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1394:0-1459:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1392:0-1457:1 -/
 def codegen.recurrence.plan.plan_chunk_bwd
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool) :
@@ -25175,7 +25175,7 @@ def codegen.recurrence.plan.plan_chunk_bwd
       codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_staged_step_smem_layout]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1479:0-1585:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1477:0-1583:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_staged_step_smem_layout
   (decay : codegen.recurrence.DecayKind) (key_dim : Std.U32)
@@ -26220,7 +26220,7 @@ def codegen.recurrence.plan.derive_staged_step_smem_layout
                                                       })
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_staged_step_plan]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1589:0-1644:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1587:0-1642:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_staged_step_plan
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
@@ -26528,7 +26528,7 @@ def codegen.recurrence.plan.derive_staged_step_plan
                 codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_recurrence_plan]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1647:0-1677:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1645:0-1675:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_recurrence_plan
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
@@ -27469,8 +27469,234 @@ def codegen.rows.plan.derive_persistent_ctas
               ok (core.result.Result.Err
                 codegen.rows.plan.RowSpecError.ZeroRows)
 
+/-- [rime_ptx::codegen::rows::plan::sat_mul_u64]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 602:0-607:1 -/
+def codegen.rows.plan.sat_mul_u64
+  (a : Std.U64) (b : Std.U64) : Result Std.U64 := do
+  let o ← lift (U64.checked_mul a b)
+  match o with
+  | none => ok core.num.U64.MAX
+  | some v => ok v
+
+/-- [rime_ptx::codegen::rows::plan::sat_add_u64]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 609:0-614:1 -/
+def codegen.rows.plan.sat_add_u64
+  (a : Std.U64) (b : Std.U64) : Result Std.U64 := do
+  let o ← lift (U64.checked_add a b)
+  match o with
+  | none => ok core.num.U64.MAX
+  | some v => ok v
+
+/-- [rime_ptx::codegen::rows::plan::sinkhorn_work]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 616:0-627:1 -/
+def codegen.rows.plan.sinkhorn_work
+  (iters : Std.U32) (rounds : Std.U64) (avail : Std.U32)
+  (per_ckpt_smem : Std.U32) :
+  Result Std.U64
+  := do
+  let i ← avail / per_ckpt_smem
+  let kept ← lift (UScalar.cast .U64 i)
+  let used ← if kept < rounds
+               then ok kept
+               else ok rounds
+  let i1 ← rounds - 1#u64
+  let o ← lift (U64.checked_div i1 used)
+  let stride ← match o with
+                 | none => ok rounds
+                 | some q => q + 1#u64
+  let i2 ← lift (UScalar.cast .U64 iters)
+  let i3 ← codegen.rows.plan.sat_mul_u64 4#u64 i2
+  let i4 ← stride - 1#u64
+  let i5 ← codegen.rows.plan.sat_mul_u64 i4 rounds
+  codegen.rows.plan.sat_add_u64 i3 i5
+
+/-- [rime_ptx::codegen::rows::plan::sinkhorn_ckpt_budget]: loop body 0:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 682:4-696:5 -/
+@[rust_loop_body]
+def codegen.rows.plan.sinkhorn_ckpt_budget_loop0.body
+  (iters : Std.U32) (base_smem : Std.U32) (per_ckpt_smem : Std.U32)
+  (i : Std.U32) (max_ctas : Std.U32) (rounds : Std.U64) (best_c : Std.U64)
+  (best_work : Std.U64) (best_avail : Std.U32) (c : Std.U32) :
+  Result (ControlFlow (Std.U64 × Std.U64 × Std.U32 × Std.U32) Std.U32)
+  := do
+  if c <= max_ctas
+  then
+    let cta_smem ← i / c
+    if cta_smem < base_smem
+    then ok (done best_avail)
+    else
+      let avail ← cta_smem - base_smem
+      let work ←
+        codegen.rows.plan.sinkhorn_work iters rounds avail per_ckpt_smem
+      let c64 ← lift (UScalar.cast .U64 c)
+      let i1 ← codegen.rows.plan.sat_mul_u64 work best_c
+      let i2 ← codegen.rows.plan.sat_mul_u64 best_work c64
+      let (best_c1, best_work1, best_avail1) ←
+        if i1 <= i2
+        then ok (c64, work, avail)
+        else ok (best_c, best_work, best_avail)
+      let c1 ← c + 1#u32
+      ok (cont (best_c1, best_work1, best_avail1, c1))
+  else ok (done best_avail)
+
+/-- [rime_ptx::codegen::rows::plan::sinkhorn_ckpt_budget]: loop 0:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 682:4-696:5 -/
+@[rust_loop]
+def codegen.rows.plan.sinkhorn_ckpt_budget_loop0
+  (iters : Std.U32) (base_smem : Std.U32) (per_ckpt_smem : Std.U32)
+  (i : Std.U32) (max_ctas : Std.U32) (rounds : Std.U64) (best_c : Std.U64)
+  (best_work : Std.U64) (best_avail : Std.U32) (c : Std.U32) :
+  Result Std.U32
+  := do
+  loop
+    (fun (best_c1, best_work1, best_avail1, c1) =>
+      codegen.rows.plan.sinkhorn_ckpt_budget_loop0.body iters base_smem
+      per_ckpt_smem i max_ctas rounds best_c1 best_work1 best_avail1 c1)
+    (best_c, best_work, best_avail, c)
+
+/-- [rime_ptx::codegen::rows::plan::sinkhorn_ckpt_budget]: loop body 1:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 682:4-696:5 -/
+@[rust_loop_body]
+def codegen.rows.plan.sinkhorn_ckpt_budget_loop1.body
+  (iters : Std.U32) (base_smem : Std.U32) (per_ckpt_smem : Std.U32)
+  (i : Std.U32) (max_ctas : Std.U32) (rounds : Std.U64) (best_c : Std.U64)
+  (best_work : Std.U64) (best_avail : Std.U32) (c : Std.U32) :
+  Result (ControlFlow (Std.U64 × Std.U64 × Std.U32 × Std.U32) Std.U32)
+  := do
+  if c <= max_ctas
+  then
+    let cta_smem ← i / c
+    if cta_smem < base_smem
+    then ok (done best_avail)
+    else
+      let avail ← cta_smem - base_smem
+      let work ←
+        codegen.rows.plan.sinkhorn_work iters rounds avail per_ckpt_smem
+      let c64 ← lift (UScalar.cast .U64 c)
+      let i1 ← codegen.rows.plan.sat_mul_u64 work best_c
+      let i2 ← codegen.rows.plan.sat_mul_u64 best_work c64
+      let (best_c1, best_work1, best_avail1) ←
+        if i1 <= i2
+        then ok (c64, work, avail)
+        else ok (best_c, best_work, best_avail)
+      let c1 ← c + 1#u32
+      ok (cont (best_c1, best_work1, best_avail1, c1))
+  else ok (done best_avail)
+
+/-- [rime_ptx::codegen::rows::plan::sinkhorn_ckpt_budget]: loop 1:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 682:4-696:5 -/
+@[rust_loop]
+def codegen.rows.plan.sinkhorn_ckpt_budget_loop1
+  (iters : Std.U32) (base_smem : Std.U32) (per_ckpt_smem : Std.U32)
+  (i : Std.U32) (max_ctas : Std.U32) (rounds : Std.U64) (best_c : Std.U64)
+  (best_work : Std.U64) (best_avail : Std.U32) (c : Std.U32) :
+  Result Std.U32
+  := do
+  loop
+    (fun (best_c1, best_work1, best_avail1, c1) =>
+      codegen.rows.plan.sinkhorn_ckpt_budget_loop1.body iters base_smem
+      per_ckpt_smem i max_ctas rounds best_c1 best_work1 best_avail1 c1)
+    (best_c, best_work, best_avail, c)
+
+/-- [rime_ptx::codegen::rows::plan::sinkhorn_ckpt_budget]:
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 635:0-702:1 -/
+def codegen.rows.plan.sinkhorn_ckpt_budget
+  (iters : Std.U32) (threads : Std.U32) (work_floats : Std.U32)
+  (working_in_regs : Bool) (base_smem : Std.U32) (per_ckpt_smem : Std.U32)
+  (facts : codegen.legalize.NvidiaTargetFacts) :
+  Result Std.U32
+  := do
+  if base_smem > facts.max_smem_bytes
+  then ok 0#u32
+  else
+    let full_avail ← facts.max_smem_bytes - base_smem
+    if per_ckpt_smem = 0#u32
+    then ok full_avail
+    else
+      if iters <= 1#u32
+      then ok full_avail
+      else
+        if threads = 0#u32
+        then ok full_avail
+        else
+          if working_in_regs
+          then
+            let o ←
+              lift (U32.checked_add work_floats
+                codegen.rows.plan.ROW_CONTROL_REGISTERS)
+            match o with
+            | none => ok full_avail
+            | some v =>
+              let max_by_threads ← facts.resident_threads / threads
+              let o1 ← lift (U32.checked_mul threads v)
+              let max_by_regs ←
+                match o1 with
+                | none => ok max_by_threads
+                | some cta_regs =>
+                  if cta_regs > 0#u32
+                  then facts.block_registers / cta_regs
+                  else ok max_by_threads
+              let max_ctas ←
+                if max_by_threads < max_by_regs
+                then ok max_by_threads
+                else ok max_by_regs
+              let max_ctas1 ←
+                if max_ctas > 16#u32
+                then ok 16#u32
+                else ok max_ctas
+              if max_ctas1 <= 1#u32
+              then ok full_avail
+              else
+                let i ← iters - 1#u32
+                let rounds ← lift (UScalar.cast .U64 i)
+                let best_work ←
+                  codegen.rows.plan.sinkhorn_work iters rounds full_avail
+                    per_ckpt_smem
+                let best_avail ←
+                  codegen.rows.plan.sinkhorn_ckpt_budget_loop0 iters base_smem
+                    per_ckpt_smem facts.max_smem_bytes max_ctas1 rounds 1#u64
+                    best_work full_avail 2#u32
+                if best_avail <= full_avail
+                then ok best_avail
+                else ok full_avail
+          else
+            let max_by_threads ← facts.resident_threads / threads
+            let o ←
+              lift (U32.checked_mul threads
+                codegen.rows.plan.ROW_CONTROL_REGISTERS)
+            let max_by_regs ←
+              match o with
+              | none => ok max_by_threads
+              | some cta_regs =>
+                if cta_regs > 0#u32
+                then facts.block_registers / cta_regs
+                else ok max_by_threads
+            let max_ctas ←
+              if max_by_threads < max_by_regs
+              then ok max_by_threads
+              else ok max_by_regs
+            let max_ctas1 ←
+              if max_ctas > 16#u32
+              then ok 16#u32
+              else ok max_ctas
+            if max_ctas1 <= 1#u32
+            then ok full_avail
+            else
+              let i ← iters - 1#u32
+              let rounds ← lift (UScalar.cast .U64 i)
+              let best_work ←
+                codegen.rows.plan.sinkhorn_work iters rounds full_avail
+                  per_ckpt_smem
+              let best_avail ←
+                codegen.rows.plan.sinkhorn_ckpt_budget_loop1 iters base_smem
+                  per_ckpt_smem facts.max_smem_bytes max_ctas1 rounds 1#u64
+                  best_work full_avail 2#u32
+              if best_avail <= full_avail
+              then ok best_avail
+              else ok full_avail
+
 /-- [rime_ptx::codegen::rows::plan::derive_sinkhorn_plan]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 608:0-716:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 710:0-826:1
     Visibility: public -/
 def codegen.rows.plan.derive_sinkhorn_plan
   (dim : Std.U32) (iters : Std.U32) (backward : Bool) (warps : Std.U32)
@@ -27645,7 +27871,9 @@ def codegen.rows.plan.derive_sinkhorn_plan
                                           codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
                                       | some v7 =>
                                         let avail_ckpt_smem ←
-                                          facts.max_smem_bytes - v5
+                                          codegen.rows.plan.sinkhorn_ckpt_budget
+                                            iters threads v3 (v3 <=
+                                            avail_work_regs) v5 v7 facts
                                         let max_kept ← avail_ckpt_smem / v7
                                         let used_kept ←
                                           if max_kept < rounds
@@ -27877,7 +28105,9 @@ def codegen.rows.plan.derive_sinkhorn_plan
                                     codegen.rows.plan.RowSpecError.SmemBudgetInsufficient)
                                 | some v4 =>
                                   let avail_ckpt_smem ←
-                                    facts.max_smem_bytes - v2
+                                    codegen.rows.plan.sinkhorn_ckpt_budget
+                                      iters threads v (v <= avail_work_regs) v2
+                                      v4 facts
                                   let max_kept ← avail_ckpt_smem / v4
                                   let used_kept ←
                                     if max_kept < rounds
@@ -28009,7 +28239,7 @@ def codegen.rows.plan.derive_sinkhorn_plan
                                 })
 
 /-- [rime_ptx::codegen::rows::plan::norm_stage_rows_count]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 718:0-724:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 828:0-834:1 -/
 def codegen.rows.plan.norm_stage_rows_count
   (gate_form : codegen.rows.plan.GateForm)
   (io_dtype : codegen.reduction.ReductionIoDType) :
@@ -28029,7 +28259,7 @@ def codegen.rows.plan.norm_stage_rows_count
   else ok 1#u32
 
 /-- [rime_ptx::codegen::rows::plan::norm_epilogue_staged_rows]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 726:0-754:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 836:0-864:1 -/
 def codegen.rows.plan.norm_epilogue_staged_rows
   (spec : codegen.rows.plan.RowNormSpec)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -28077,7 +28307,7 @@ def codegen.rows.plan.norm_epilogue_staged_rows
         codegen.rows.plan.RowSpecError.InvalidBlockQuantConfig)
 
 /-- [rime_ptx::codegen::rows::plan::validate_row_norm_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 757:0-785:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 867:0-895:1
     Visibility: public -/
 def codegen.rows.plan.validate_row_norm_spec
   (spec : codegen.rows.plan.RowNormSpec)
@@ -28448,7 +28678,7 @@ def codegen.rows.plan.validate_row_norm_spec
             | core.result.Result.Err err => ok (core.result.Result.Err err)
 
 /-- [rime_ptx::codegen::rows::plan::validate_swiglu_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 788:0-804:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 898:0-914:1
     Visibility: public -/
 def codegen.rows.plan.validate_swiglu_spec
   (spec : codegen.rows.plan.SwigluSpec)
@@ -28530,7 +28760,7 @@ def codegen.rows.plan.validate_swiglu_spec
         false requested facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_mhc_collapsed_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 808:0-866:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 918:0-976:1
     Visibility: public -/
 def codegen.rows.plan.validate_mhc_collapsed_spec
   (spec : codegen.rows.plan.MhcCollapsedNormSpec)
@@ -28724,7 +28954,7 @@ def codegen.rows.plan.validate_mhc_collapsed_spec
         | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::validate_mhc_stream_mix_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 870:0-929:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 980:0-1039:1
     Visibility: public -/
 def codegen.rows.plan.validate_mhc_stream_mix_spec
   (spec : codegen.rows.plan.MhcStreamMixSpec)
@@ -28914,7 +29144,7 @@ def codegen.rows.plan.validate_mhc_stream_mix_spec
         | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::validate_sinkhorn_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 932:0-958:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1042:0-1068:1
     Visibility: public -/
 def codegen.rows.plan.validate_sinkhorn_spec
   (spec : codegen.rows.plan.SinkhornSpec)
@@ -29002,7 +29232,7 @@ def codegen.rows.plan.validate_sinkhorn_spec
                 spec.backward 1#u32 facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_mixed_sources_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 962:0-1009:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1072:0-1119:1
     Visibility: public -/
 def codegen.rows.plan.validate_mixed_sources_spec
   (spec : codegen.rows.plan.MixedSourcesSpec)
@@ -29160,7 +29390,7 @@ def codegen.rows.plan.validate_mixed_sources_spec
         | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::check_block_quant_hw]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1011:0-1032:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1121:0-1142:1 -/
 def codegen.rows.plan.check_block_quant_hw
   (spec : codegen.rows.plan.BlockQuantizeSpec)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -29190,7 +29420,7 @@ def codegen.rows.plan.check_block_quant_hw
           codegen.rows.plan.RowSpecError.Fp4UnsupportedOnTarget)
 
 /-- [rime_ptx::codegen::rows::plan::check_block_quant_config]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1034:0-1058:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1144:0-1168:1 -/
 def codegen.rows.plan.check_block_quant_config
   (spec : codegen.rows.plan.BlockQuantizeSpec) :
   Result (core.result.Result Unit codegen.rows.plan.RowSpecError)
@@ -29259,7 +29489,7 @@ def codegen.rows.plan.check_block_quant_config
           else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::rows::plan::validate_block_quant_threads]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1060:0-1087:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1170:0-1197:1 -/
 def codegen.rows.plan.validate_block_quant_threads
   (spec : codegen.rows.plan.BlockQuantizeSpec)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -29299,7 +29529,7 @@ def codegen.rows.plan.validate_block_quant_threads
     | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::validate_block_quant_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1090:0-1101:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1200:0-1211:1
     Visibility: public -/
 def codegen.rows.plan.validate_block_quant_spec
   (spec : codegen.rows.plan.BlockQuantizeSpec)
@@ -29317,7 +29547,7 @@ def codegen.rows.plan.validate_block_quant_spec
   | core.result.Result.Err e => ok (core.result.Result.Err e)
 
 /-- [rime_ptx::codegen::rows::plan::validate_topk_workspace_plan]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1106:0-1178:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1216:0-1288:1 -/
 def codegen.rows.plan.validate_topk_workspace_plan
   (top_k : Std.U32) (needs_chosen_table : Bool) (uses_pdl : Bool)
   (requested_threads : Std.U32) (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -29618,7 +29848,7 @@ def codegen.rows.plan.validate_topk_workspace_plan
       | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::validate_router_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1181:0-1186:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1291:0-1296:1
     Visibility: public -/
 def codegen.rows.plan.validate_router_spec
   (spec : codegen.rows.plan.RouterSpec)
@@ -29630,7 +29860,7 @@ def codegen.rows.plan.validate_router_spec
     spec.threads_per_block facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_gather_row_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1190:0-1253:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1300:0-1363:1
     Visibility: public -/
 def codegen.rows.plan.validate_gather_row_spec
   (spec : codegen.rows.plan.GatherRowSpec)
@@ -30007,13 +30237,13 @@ def codegen.rows.plan.validate_gather_row_spec
         | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::ROW_CHAIN_MAX_ABI_PARAMS]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1256:0-1256:46
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1366:0-1366:46
     Visibility: public -/
 @[global_simps, irreducible]
 def codegen.rows.plan.ROW_CHAIN_MAX_ABI_PARAMS : Std.U32 := 255#u32
 
 /-- [rime_ptx::codegen::rows::plan::validate_row_chain_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1365:0-1421:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1475:0-1531:1
     Visibility: public -/
 def codegen.rows.plan.validate_row_chain_spec
   (spec : codegen.rows.plan.RowChainSpec)
@@ -30222,7 +30452,7 @@ def codegen.rows.plan.validate_row_chain_spec
                 staged_rows false spec.threads_per_block facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_topk_radix_plan]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1424:0-1474:1 -/
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1534:0-1584:1 -/
 def codegen.rows.plan.validate_topk_radix_plan
   (top_k : Std.U32) (uses_pdl : Bool) (requested_threads : Std.U32)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -30378,7 +30608,7 @@ def codegen.rows.plan.validate_topk_radix_plan
       | core.result.Result.Err _ => ok r
 
 /-- [rime_ptx::codegen::rows::plan::validate_top_k_mask_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1479:0-1488:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1589:0-1598:1
     Visibility: public -/
 def codegen.rows.plan.validate_top_k_mask_spec
   (spec : codegen.rows.plan.TopKMaskSpec)
@@ -30400,7 +30630,7 @@ def codegen.rows.plan.validate_top_k_mask_spec
         spec.threads_per_block facts
 
 /-- [rime_ptx::codegen::rows::plan::validate_chunked_prefix_scan_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1491:0-1531:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1601:0-1641:1
     Visibility: public -/
 def codegen.rows.plan.validate_chunked_prefix_scan_spec
   (spec : codegen.rows.plan.ChunkedPrefixScanSpec)

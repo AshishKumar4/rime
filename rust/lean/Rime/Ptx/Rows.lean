@@ -635,6 +635,272 @@ private theorem sinkhorn_fits_two_spec
   · simp only [h1, ↓reduceIte, WP.spec_ok]; intro h; cases h
 
 @[step]
+private theorem sat_mul_u64_spec (a b : Std.U64) :
+    codegen.rows.plan.sat_mul_u64 a b ⦃ _ => True ⦄ := by
+  unfold codegen.rows.plan.sat_mul_u64
+  simp only [lift, bind_ok]
+  cases U64.checked_mul a b <;> simp only [WP.spec_ok]
+
+@[step]
+private theorem sat_add_u64_spec (a b : Std.U64) :
+    codegen.rows.plan.sat_add_u64 a b ⦃ _ => True ⦄ := by
+  unfold codegen.rows.plan.sat_add_u64
+  simp only [lift, bind_ok]
+  cases U64.checked_add a b <;> simp only [WP.spec_ok]
+
+@[step]
+private theorem sinkhorn_work_spec
+    (iters : Std.U32) (rounds : Std.U64) (avail per_ckpt_smem : Std.U32)
+    (hr_pos : 1 ≤ rounds.val) (hr_le : rounds.val ≤ U32.max)
+    (hpc_pos : 0 < per_ckpt_smem.val) :
+    codegen.rows.plan.sinkhorn_work iters rounds avail per_ckpt_smem ⦃ _ => True ⦄ := by
+  unfold codegen.rows.plan.sinkhorn_work
+  step as ⟨i, _⟩
+  simp only [lift, bind_ok]
+  have hused :
+      (if UScalar.cast .U64 i < rounds then ok (UScalar.cast .U64 i) else ok rounds) ⦃ _ => True ⦄ := by
+    split_ifs <;> simp only [WP.spec_ok]
+  apply WP.spec_bind hused
+  intro used _
+  step as ⟨i1, hi1⟩
+  simp only [lift, bind_ok]
+  have hstride :
+      (match U64.checked_div i1 used with
+       | none => ok rounds
+       | some q => q + 1#u64) ⦃ s => 1 ≤ s.val ⦄ := by
+    have hdiv := U64.checked_div_bv_spec i1 used
+    cases hq : U64.checked_div i1 used with
+    | none => simp only [WP.spec_ok]; exact hr_pos
+    | some q =>
+      simp only [hq] at hdiv
+      obtain ⟨_, hqv, -⟩ := hdiv
+      have hq_le : q.val ≤ i1.val := by
+        rw [hqv]; exact Nat.div_le_self _ _
+      have hq_fit : q.val + (1#u64 : Std.U64).val ≤ U64.max := by
+        have h1 : (1#u64 : Std.U64).val = 1 := rfl
+        have h32 : U32.max < U64.max := by rw [U32.max_eq, U64.max_eq]; omega
+        omega
+      step as ⟨s, hs⟩
+      omega
+  apply WP.spec_bind hstride
+  intro stride hs_pos
+  simp only [lift, bind_ok]
+  step as ⟨i3, _⟩
+  step as ⟨i4, _⟩
+  step as ⟨i5, _⟩
+  step
+
+private theorem sinkhorn_ckpt_budget_body_spec
+    (iters base_smem per_ckpt_smem max_smem max_ctas : Std.U32)
+    (rounds best_c best_work : Std.U64) (best_avail c : Std.U32)
+    (hmax_le : max_ctas.val ≤ 16)
+    (hr_pos : 1 ≤ rounds.val) (hr_le : rounds.val ≤ U32.max)
+    (hpc_pos : 0 < per_ckpt_smem.val)
+    (hc_lo : 2 ≤ c.val) (hc_hi : c.val ≤ 17) :
+    (if c ≤ max_ctas then do
+       let cta_smem ← max_smem / c
+       if cta_smem < base_smem then ok (ControlFlow.done best_avail)
+       else do
+         let avail ← cta_smem - base_smem
+         let work ← codegen.rows.plan.sinkhorn_work iters rounds avail per_ckpt_smem
+         let c64 ← lift (UScalar.cast .U64 c)
+         let i1 ← codegen.rows.plan.sat_mul_u64 work best_c
+         let i2 ← codegen.rows.plan.sat_mul_u64 best_work c64
+         let (best_c1, best_work1, best_avail1) ←
+           if i1 ≤ i2 then ok (c64, work, avail) else ok (best_c, best_work, best_avail)
+         let c1 ← c + 1#u32
+         ok (ControlFlow.cont (best_c1, best_work1, best_avail1, c1))
+     else ok (ControlFlow.done best_avail)) ⦃ cf =>
+      match cf with
+      | .done _ => True
+      | .cont s' => (2 ≤ s'.2.2.2.val ∧ s'.2.2.2.val ≤ 17) ∧ 17 - s'.2.2.2.val < 17 - c.val ⦄ := by
+  by_cases hc : c ≤ max_ctas
+  · simp only [hc, ↓reduceIte]
+    have hc_le : c.val ≤ 16 := by have : c.val ≤ max_ctas.val := hc; omega
+    step as ⟨cta_smem, _⟩
+    by_cases hlt : cta_smem < base_smem
+    · simp only [hlt, ↓reduceIte, WP.spec_ok]
+    · simp only [hlt, ↓reduceIte]
+      have hbs_le : base_smem.val ≤ cta_smem.val := by scalar_tac
+      step as ⟨avail, _⟩
+      step as ⟨work, _⟩
+      simp only [lift, bind_ok]
+      step as ⟨i1, _⟩
+      step as ⟨i2, _⟩
+      have hpick :
+          (if i1 ≤ i2 then ok (UScalar.cast .U64 c, work, avail)
+           else ok (best_c, best_work, best_avail)) ⦃ _ => True ⦄ := by
+        split_ifs <;> simp only [WP.spec_ok]
+      apply WP.spec_bind hpick
+      rintro ⟨bc1, bw1, ba1⟩ _
+      dsimp only
+      have hc1_fit : c.val + (1#u32 : Std.U32).val ≤ U32.max := by
+        have h1 : (1#u32 : Std.U32).val = 1 := rfl
+        rw [U32.max_eq]; omega
+      step as ⟨c1, hc1⟩
+      exact ⟨⟨by omega, by omega⟩, by omega⟩
+  · simp only [hc, ↓reduceIte, WP.spec_ok]
+
+@[step]
+private theorem sinkhorn_ckpt_budget_loop0_spec
+    (iters base_smem per_ckpt_smem max_smem max_ctas : Std.U32)
+    (rounds best_c best_work : Std.U64) (best_avail c : Std.U32)
+    (hmax_le : max_ctas.val ≤ 16)
+    (hr_pos : 1 ≤ rounds.val) (hr_le : rounds.val ≤ U32.max)
+    (hpc_pos : 0 < per_ckpt_smem.val)
+    (hc_lo : 2 ≤ c.val) (hc_hi : c.val ≤ 17) :
+    codegen.rows.plan.sinkhorn_ckpt_budget_loop0
+      iters base_smem per_ckpt_smem max_smem max_ctas rounds best_c best_work best_avail c
+      ⦃ _ => True ⦄ := by
+  unfold codegen.rows.plan.sinkhorn_ckpt_budget_loop0
+  apply loop.spec_decr_nat
+    (fun (s : Std.U64 × Std.U64 × Std.U32 × Std.U32) => 17 - s.2.2.2.val)
+    (fun s => 2 ≤ s.2.2.2.val ∧ s.2.2.2.val ≤ 17)
+  · rintro ⟨bc, bw, ba, c'⟩ ⟨hlo, hhi⟩
+    simp only at hlo hhi
+    unfold codegen.rows.plan.sinkhorn_ckpt_budget_loop0.body
+    exact sinkhorn_ckpt_budget_body_spec
+      iters base_smem per_ckpt_smem max_smem max_ctas rounds bc bw ba c'
+      hmax_le hr_pos hr_le hpc_pos hlo hhi
+  · exact ⟨hc_lo, hc_hi⟩
+
+@[step]
+private theorem sinkhorn_ckpt_budget_loop1_spec
+    (iters base_smem per_ckpt_smem max_smem max_ctas : Std.U32)
+    (rounds best_c best_work : Std.U64) (best_avail c : Std.U32)
+    (hmax_le : max_ctas.val ≤ 16)
+    (hr_pos : 1 ≤ rounds.val) (hr_le : rounds.val ≤ U32.max)
+    (hpc_pos : 0 < per_ckpt_smem.val)
+    (hc_lo : 2 ≤ c.val) (hc_hi : c.val ≤ 17) :
+    codegen.rows.plan.sinkhorn_ckpt_budget_loop1
+      iters base_smem per_ckpt_smem max_smem max_ctas rounds best_c best_work best_avail c
+      ⦃ _ => True ⦄ := by
+  unfold codegen.rows.plan.sinkhorn_ckpt_budget_loop1
+  apply loop.spec_decr_nat
+    (fun (s : Std.U64 × Std.U64 × Std.U32 × Std.U32) => 17 - s.2.2.2.val)
+    (fun s => 2 ≤ s.2.2.2.val ∧ s.2.2.2.val ≤ 17)
+  · rintro ⟨bc, bw, ba, c'⟩ ⟨hlo, hhi⟩
+    simp only at hlo hhi
+    unfold codegen.rows.plan.sinkhorn_ckpt_budget_loop1.body
+    exact sinkhorn_ckpt_budget_body_spec
+      iters base_smem per_ckpt_smem max_smem max_ctas rounds bc bw ba c'
+      hmax_le hr_pos hr_le hpc_pos hlo hhi
+  · exact ⟨hc_lo, hc_hi⟩
+
+@[step]
+private theorem sinkhorn_ckpt_budget_spec
+    (iters threads work_floats : Std.U32) (working_in_regs : Bool)
+    (base_smem per_ckpt_smem : Std.U32) (facts : codegen.legalize.NvidiaTargetFacts)
+    (hbs_le : base_smem.val ≤ facts.max_smem_bytes.val) :
+    codegen.rows.plan.sinkhorn_ckpt_budget
+      iters threads work_floats working_in_regs base_smem per_ckpt_smem facts
+      ⦃ avail => avail.val ≤ facts.max_smem_bytes.val - base_smem.val ⦄ := by
+  unfold codegen.rows.plan.sinkhorn_ckpt_budget
+  have hgt_f : ¬ (base_smem > facts.max_smem_bytes) := by scalar_tac
+  simp only [hgt_f, ↓reduceIte]
+  step as ⟨full_avail, hfa⟩
+  by_cases hpc0 : per_ckpt_smem = 0#u32
+  · simp only [hpc0, ↓reduceIte, WP.spec_ok]; omega
+  simp only [hpc0, ↓reduceIte]
+  have hpc_pos : 0 < per_ckpt_smem.val := by scalar_tac
+  by_cases hit1 : iters ≤ 1#u32
+  · simp only [hit1, ↓reduceIte, WP.spec_ok]; omega
+  simp only [hit1, ↓reduceIte]
+  have hit_gt1 : 1 < iters.val := by scalar_tac
+  by_cases hth0 : threads = 0#u32
+  · simp only [hth0, ↓reduceIte, WP.spec_ok]; omega
+  simp only [hth0, ↓reduceIte]
+  have hth_pos : 0 < threads.val := by scalar_tac
+  have htail :
+      ∀ (live_regs : Std.U32)
+        (loop_fn : Std.U32 → Std.U64 → Std.U64 → Result Std.U32),
+      (∀ max_ctas1 rounds best_work,
+        max_ctas1.val ≤ 16 → 1 ≤ rounds.val → rounds.val ≤ U32.max →
+        loop_fn max_ctas1 rounds best_work ⦃ _ => True ⦄) →
+      (do
+        let max_by_threads ← facts.resident_threads / threads
+        let max_by_regs ←
+          match U32.checked_mul threads live_regs with
+          | none => ok max_by_threads
+          | some cta_regs =>
+            if cta_regs > 0#u32 then facts.block_registers / cta_regs else ok max_by_threads
+        let max_ctas ← if max_by_threads < max_by_regs then ok max_by_threads else ok max_by_regs
+        let max_ctas1 ← if max_ctas > 16#u32 then ok 16#u32 else ok max_ctas
+        if max_ctas1 ≤ 1#u32 then ok full_avail
+        else do
+          let i ← iters - 1#u32
+          let best_work ←
+            codegen.rows.plan.sinkhorn_work iters (UScalar.cast .U64 i) full_avail per_ckpt_smem
+          let best_avail ← loop_fn max_ctas1 (UScalar.cast .U64 i) best_work
+          if best_avail ≤ full_avail then ok best_avail else ok full_avail)
+      ⦃ avail => avail.val ≤ facts.max_smem_bytes.val - base_smem.val ⦄ := by
+    intro live_regs loop_fn hloop_fn
+    step as ⟨max_by_threads, _⟩
+    have hmr :
+        (match U32.checked_mul threads live_regs with
+         | none => ok max_by_threads
+         | some cta_regs =>
+           if cta_regs > 0#u32 then facts.block_registers / cta_regs else ok max_by_threads)
+        ⦃ _ => True ⦄ := by
+      cases U32.checked_mul threads live_regs with
+      | none => simp only [WP.spec_ok]
+      | some cta_regs =>
+        by_cases hcr : cta_regs > 0#u32
+        · simp only [hcr, ↓reduceIte]
+          have : 0 < cta_regs.val := by scalar_tac
+          step
+        · simp only [hcr, ↓reduceIte, WP.spec_ok]
+    apply WP.spec_bind hmr
+    intro max_by_regs _
+    have hmc :
+        (if max_by_threads < max_by_regs then ok max_by_threads else ok max_by_regs) ⦃ _ => True ⦄ := by
+      split_ifs <;> simp only [WP.spec_ok]
+    apply WP.spec_bind hmc
+    intro max_ctas _
+    have hmc1 :
+        (if max_ctas > 16#u32 then ok 16#u32 else ok max_ctas) ⦃ m => m.val ≤ 16 ⦄ := by
+      by_cases h16 : max_ctas > 16#u32
+      · simp only [h16, ↓reduceIte, WP.spec_ok]; decide
+      · simp only [h16, ↓reduceIte, WP.spec_ok]; scalar_tac
+    apply WP.spec_bind hmc1
+    intro max_ctas1 hmax_le
+    by_cases hle1 : max_ctas1 ≤ 1#u32
+    · simp only [hle1, ↓reduceIte, WP.spec_ok]; omega
+    simp only [hle1, ↓reduceIte]
+    step as ⟨i, hi⟩
+    have hr_c : (UScalar.cast .U64 i).val = i.val := by scalar_tac
+    have hr_pos : 1 ≤ (UScalar.cast .U64 i).val := by omega
+    have hr_le : (UScalar.cast .U64 i).val ≤ U32.max := by
+      have : i.val ≤ U32.max := by scalar_tac
+      omega
+    step as ⟨best_work, _⟩
+    apply WP.spec_bind (hloop_fn max_ctas1 (UScalar.cast .U64 i) best_work hmax_le hr_pos hr_le)
+    intro best_avail _
+    by_cases hba : best_avail ≤ full_avail
+    · simp only [hba, ↓reduceIte, WP.spec_ok]
+      have : best_avail.val ≤ full_avail.val := hba
+      omega
+    · simp only [hba, ↓reduceIte, WP.spec_ok]; omega
+  cases working_in_regs
+  · simp only [Bool.false_eq_true, ↓reduceIte, lift, bind_ok]
+    exact htail codegen.rows.plan.ROW_CONTROL_REGISTERS
+      (fun m r bw => codegen.rows.plan.sinkhorn_ckpt_budget_loop1
+        iters base_smem per_ckpt_smem facts.max_smem_bytes m r 1#u64 bw full_avail 2#u32)
+      (fun m r bw hm hr1 hrl => sinkhorn_ckpt_budget_loop1_spec
+        iters base_smem per_ckpt_smem facts.max_smem_bytes m r 1#u64 bw full_avail 2#u32
+        hm hr1 hrl hpc_pos (by decide) (by decide))
+  · simp only [↓reduceIte, lift, bind_ok]
+    cases U32.checked_add work_floats codegen.rows.plan.ROW_CONTROL_REGISTERS with
+    | none => simp only [WP.spec_ok]; omega
+    | some v =>
+      exact htail v
+        (fun m r bw => codegen.rows.plan.sinkhorn_ckpt_budget_loop0
+          iters base_smem per_ckpt_smem facts.max_smem_bytes m r 1#u64 bw full_avail 2#u32)
+        (fun m r bw hm hr1 hrl => sinkhorn_ckpt_budget_loop0_spec
+          iters base_smem per_ckpt_smem facts.max_smem_bytes m r 1#u64 bw full_avail 2#u32
+          hm hr1 hrl hpc_pos (by decide) (by decide))
+
+@[step]
 theorem derive_sinkhorn_plan_spec
     (dim iters : Std.U32) (backward : Bool) (warps : Std.U32)
     (facts : codegen.legalize.NvidiaTargetFacts) :
