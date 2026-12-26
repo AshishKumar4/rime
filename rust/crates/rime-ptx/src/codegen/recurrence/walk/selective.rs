@@ -77,15 +77,21 @@ fn adjoint_bytes(layout: &WalkLayout, states: u32) -> u32 {
     staged_bytes(layout, states, 2) * (1 + layout.threads / 32)
 }
 
-/// Ampere schedules neighbouring B and C loads across the reductions in
+/// Ampere and Ada schedule neighbouring B and C loads across the reductions in
 /// the straight-line reverse walk. The peak at two tokens and 32 states
 /// includes 40 registers per token. Keep the rate gradients beside the
 /// rows when that live set fills a thread, preserving the span geometry.
-fn shared_rates(spec: &ChannelWalkSpec, layout: &WalkLayout, facts: NvidiaTargetFacts) -> bool {
-    matches!(facts.target_sm, TargetSm::Sm80 | TargetSm::Sm86)
+fn shared_rates(spec: &ChannelWalkSpec, layout: &WalkLayout, facts: NvidiaTargetFacts) -> u32 {
+    if matches!(facts.family, crate::codegen::legalize::NvidiaIsaFamily::AmpereAdaMmaSync)
         && spec.slots().is_none()
         && layout.turns > 1
         && held(spec, true) + 40 * layout.turn > facts.thread_registers
+    {
+        let room = facts.max_smem_bytes.saturating_sub(adjoint_bytes(layout, spec.width()));
+        (room / (4 * layout.threads)).min(spec.width())
+    } else {
+        0
+    }
 }
 
 /// The shared memory a selective launch takes: a turn's staged rows (B the forward's summary's, C the backward's,
@@ -98,8 +104,8 @@ pub(super) fn smem_bytes(
         (WalkStage::Summary, _) => staged_bytes(layout, states, 1),
         (WalkStage::Walk, false) => staged_bytes(layout, states, 2),
         (WalkStage::Walk, true) => {
-            let rows = u32::from(shared_rates(spec, layout, facts)) * layout.threads;
-            adjoint_bytes(layout, states) + rows * states * 4
+            let rows = shared_rates(spec, layout, facts);
+            adjoint_bytes(layout, states) + rows * layout.threads * 4
         }
         (WalkStage::Join | WalkStage::Reduce, _) => 0,
     }
@@ -610,10 +616,10 @@ impl WalkBody<'_> {
         }
         let shared = shared_rates(self.spec, self.layout, self.facts);
         let address = |n: u32| format!("[%r_da + {}]", n * self.layout.threads * 4);
-        if shared {
+        if shared > 0 {
             body.push("mad.lo.u32 %r_da, %r_tid, 4, %r_smem;".into());
             body.push(format!("add.u32 %r_da, %r_da, {};", adjoint_bytes(self.layout, states)));
-            for (n, value) in (0..states).zip(&rates_bar) {
+            for (n, value) in (0..shared).zip(&rates_bar) {
                 body.push(format!("st.shared.f32 {}, {value};", address(n)));
             }
         }
@@ -645,7 +651,7 @@ impl WalkBody<'_> {
             }
             for (n, (q, rate_bar)) in (0..states).zip(carry.iter().zip(&rates_bar)) {
                 let rate = format!("%f_A0_{n}");
-                if shared {
+                if n < shared {
                     body.push(format!("ld.shared.f32 {rate_bar}, {};", address(n)));
                 }
                 // Replay supplied this turn's entering cells before the token loads.
@@ -680,7 +686,7 @@ impl WalkBody<'_> {
                         emit_pair_halving(body, &format!("%f_kv{i}"), "%f_vc", 16);
                     }
                 }
-                if shared {
+                if n < shared {
                     body.push(format!("st.shared.f32 {}, {rate_bar};", address(n)));
                 }
                 let kept = emit_halving(body, &names("%f_kv", turn), &later);
@@ -698,8 +704,8 @@ impl WalkBody<'_> {
             self.emit_row_ptr(body, Part::Row.register());
             self.emit_cells_run(body, true, &carries, "%p_live");
         }
-        if shared {
-            for (n, value) in (0..states).zip(&rates_bar) {
+        if shared > 0 {
+            for (n, value) in (0..shared).zip(&rates_bar) {
                 body.push(format!("ld.shared.f32 {value}, {};", address(n)));
             }
         }
