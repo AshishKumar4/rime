@@ -20,9 +20,14 @@ pub(super) fn emit_exchange(body: &mut Vec<String>, src: &str, dst: &str, offset
 
 /// Sum `value` over each aligned power-of-two group of `lanes` in a warp, leaving the sum on every lane.
 pub(super) fn emit_lane_sum(body: &mut Vec<String>, value: &str, tmp: &str, lanes: u32) {
-    let mut offset = lanes / 2;
+    emit_strided_lane_sum(body, value, tmp, lanes, 1);
+}
+
+/// Sum lanes with equal column number in each group of `rows * columns` lanes.
+pub(super) fn emit_strided_lane_sum(body: &mut Vec<String>, value: &str, tmp: &str, rows: u32, columns: u32) {
+    let mut offset = rows / 2;
     while offset > 0 {
-        emit_exchange(body, value, tmp, offset);
+        emit_exchange(body, value, tmp, offset * columns);
         body.push(format!("add.f32 {value}, {value}, {tmp};"));
         offset /= 2;
     }
