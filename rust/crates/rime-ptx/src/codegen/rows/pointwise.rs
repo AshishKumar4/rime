@@ -620,9 +620,9 @@ fn emit_mhc_preact_f32(
     w_reg: Option<&str>,
     opts: MhcCollapsedOptions,
     spec: MhcCollapsedNormSpec,
-    out_dtype: ReductionIoDType,
     has_epilogue: bool,
 ) {
+    let out_dtype = opts.out_dtype(spec);
     if let Some(wr) = w_reg {
         if opts.weight_first && !spec.after_cast {
             body.push(format!("mul.f32 {dst}, {read_reg}, {wr};"));
@@ -1164,8 +1164,8 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
     let dy_vec = ["%f_dy0", "%f_dy1", "%f_dy2", "%f_dy3", "%f_dy4", "%f_dy5", "%f_dy6", "%f_dy7"];
     let w_vec = ["%f_w0", "%f_w1", "%f_w2", "%f_w3", "%f_w4", "%f_w5", "%f_w6", "%f_w7"];
     let dw_vec = ["%f_dw0", "%f_dw1", "%f_dw2", "%f_dw3", "%f_dw4", "%f_dw5", "%f_dw6", "%f_dw7"];
-    let vec_bwd_fast = spec.backward && hooks.formed.is_none() && hooks.cotangent.is_none() && s_cnt <= 8;
-    let vlen_bwd = if s_cnt <= 4 { vlen } else { 4 };
+    let vlen_bwd = mhc_collapsed_vec_elems(spec) as usize;
+    let vec_bwd_fast = spec.backward && hooks.formed.is_none() && hooks.cotangent.is_none() && vlen_bwd > 1;
 
     if !spec.backward {
         body.push("mov.u32 %r_row, %ctaid.x; setp.ge.u32 %p_oob, %r_row, %r_rows; @%p_oob bra L_exit;".into());
@@ -1335,7 +1335,6 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                     Some(w_vec[i]),
                     opts,
                     spec,
-                    out_dtype,
                     hooks.epilogue.is_some(),
                 );
             }
@@ -1348,7 +1347,6 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                     None,
                     opts,
                     spec,
-                    out_dtype,
                     hooks.epilogue.is_some(),
                 );
             }
@@ -1417,7 +1415,6 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                 Some("%f_w"),
                 opts,
                 spec,
-                out_dtype,
                 hooks.epilogue.is_some(),
             );
         } else {
@@ -1428,7 +1425,6 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                 None,
                 opts,
                 spec,
-                out_dtype,
                 hooks.epilogue.is_some(),
             );
         }
@@ -1490,7 +1486,6 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                     spec.has_weight.then_some("%f_w"),
                     opts,
                     spec,
-                    out_dtype,
                     true,
                 );
                 let outs = emit_program_at(
@@ -1683,7 +1678,6 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                         spec.has_weight.then_some(wr),
                         opts,
                         spec,
-                        out_dtype,
                         true,
                     );
                     let outs = emit_program_at(
@@ -1980,7 +1974,6 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
                         spec.has_weight.then_some(wr),
                         opts,
                         spec,
-                        out_dtype,
                         true,
                     );
                     let outs = emit_program_at(
@@ -2547,11 +2540,8 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
     // loads each input stream ONCE into registers (`v4.b32` = 8 BF16/F16 elems for `S <= 4`,
     // `v4.f32` / `v2.b32` = 4 elems for F32 or `5 <= S <= 8`), computes all `S` output vectors
     // from registers, and emits `S` coalesced vector stores (eliminating S-fold global re-reads).
-    let vec_elems: u32 = if s_cnt <= 8 {
-        if elem_bytes == 2 && s_cnt <= 4 { 8 } else { 4 }
-    } else {
-        0
-    };
+    let raw_vec = mhc_stream_mix_vec_elems(spec);
+    let vec_elems: u32 = if raw_vec > 1 { raw_vec } else { 0 };
     let emit_vec_load = |body: &mut Vec<String>, dsts: &[String], ptr: &str, dt: ReductionIoDType| {
         let refs: Vec<&str> = dsts.iter().map(String::as_str).collect();
         match (dsts.len(), dt) {

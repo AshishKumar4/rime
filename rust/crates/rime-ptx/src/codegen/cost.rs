@@ -44,7 +44,7 @@ use crate::codegen::rows::plan::{
     RowNormSpec, RowSpecError, SINKHORN_WORKING_MATRICES, SinkhornSpec, StreamMixKind, SwigluSpec,
     TOPK_RADIX_REGISTERS, TopKMaskSpec, derive_persistent_ctas, derive_row_launch_plan,
     validate_block_quant_spec, validate_chunked_prefix_scan_spec, validate_gather_row_spec,
-    validate_mhc_collapsed_spec, validate_mhc_stream_mix_spec, validate_router_spec,
+    validate_mhc_collapsed_spec, validate_mhc_stream_mix_spec,
     validate_row_chain_spec, validate_row_norm_spec, validate_sinkhorn_spec,
     validate_swiglu_spec, validate_top_k_mask_spec,
 };
@@ -52,7 +52,10 @@ use crate::codegen::rows::pointwise::{
     MhcCollapsedOptions, MhcStreamMixOptions, MixedSourcesOptions, mhc_collapsed_vec_elems,
     mhc_stream_mix_vec_elems, mixed_sources_est_regs, validate_mixed_sources_plan_with_options,
 };
-use crate::codegen::rows::quantize::{RouterOptions, RouterScore, router_warp_grouped};
+use crate::codegen::rows::quantize::{
+    RouterGroupScore, RouterOptions, RouterScore, router_warp_grouped,
+    validate_router_plan_with_options,
+};
 use crate::codegen::rows::row_map::RowMapSpec;
 
 /// The device `facts` describes, at its catalogued rates and its own multiprocessor count.
@@ -1950,22 +1953,11 @@ fn row_launch_work(
             Ok((work, programs, threads, shared, live_regs))
         }
         RowPriceSpec::Router(spec, opts) => {
-            let plan = validate_router_spec(spec, *facts)?;
+            let (plan, base_total_smem) = validate_router_plan_with_options(spec, opts, *facts)?;
             let k = f64::from(spec.top_k);
             let has_groups = opts.expert_groups > 1;
             let warp_grp = router_warp_grouped(spec, opts, plan.warps_per_block, cols);
-            let group_smem = if has_groups && !warp_grp {
-                opts.expert_groups.saturating_mul(8)
-            } else {
-                0
-            };
-            let smem_bytes = plan
-                .total_smem_bytes
-                .checked_add(group_smem)
-                .ok_or(RowSpecError::SmemBudgetInsufficient)?;
-            if smem_bytes > facts.max_smem_bytes {
-                return Err(RowSpecError::SmemBudgetInsufficient);
-            }
+            let group_smem = plan.total_smem_bytes.saturating_sub(base_total_smem);
             // Reads `p_logits` (`elems * 4`) + optional bias (`c * 4`), writes `p_scores` (`elems * 4`),
             // `p_weights` & `p_indices` (`r * k * 8`), and optionally updates `p_counts`.
             let device_bytes = elems * 8.0
@@ -1983,7 +1975,12 @@ fn row_launch_work(
             let group_passes = if has_groups && !warp_grp { f64::from(opts.expert_groups) } else { 0.0 };
             let passes = k + score_passes + group_passes;
             let shuffles = if warp_grp {
-                let g_shfl = f64::from(opts.expert_groups) * 5.0 * 32.0 * r;
+                // Top2 performs two 3-word (key, idx, val) warp reductions per group vs Max's one scalar reduction.
+                let g_shfl_words = match opts.group_score {
+                    RouterGroupScore::Top2 => 6.0,
+                    RouterGroupScore::Max => 1.0,
+                };
+                let g_shfl = f64::from(opts.expert_groups) * g_shfl_words * 5.0 * 32.0 * r;
                 warp_reduce_shuffles(r, plan.threads_per_block, k + score_passes) + g_shfl
             } else {
                 warp_reduce_shuffles(r, plan.threads_per_block, passes)
@@ -2013,7 +2010,9 @@ fn row_launch_work(
             } else {
                 48
             };
-            Ok((work, i64::from(rows), plan.threads_per_block, if warp_grp { 0 } else { smem_bytes }, live_regs))
+            // Occupancy uses the kernel's actual reserved SMEM (`plan.total_smem_bytes`), keeping
+            // dynamic SMEM traffic (`shared_bytes = 0.0` on `warp_grp`) separate.
+            Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes, live_regs))
         }
         RowPriceSpec::GatherRow(spec) => {
             let plan = validate_gather_row_spec(spec, *facts)?;

@@ -1435,19 +1435,86 @@ impl Default for RouterOptions {
     }
 }
 
-/// Shared layout decision: whether `emit_router_ptx_with_options` uses the 1-warp-per-token
-/// register-only grouped butterfly fast path (`G <= 8`, `P <= 32`, `top_k <= 32`).
+/// Shared compile-time eligibility for the 1-warp-per-token register-only grouped butterfly path.
+pub(crate) const fn router_warp_grouped_eligible(
+    spec: RouterSpec,
+    opts: RouterOptions,
+    warps: u32,
+) -> bool {
+    warps == 1 && opts.expert_groups > 1 && opts.expert_groups <= 8 && spec.top_k <= 32
+}
+
+/// Shared layout decision: whether `emit_router_ptx_with_options` executes the 1-warp-per-token
+/// register-only grouped butterfly fast path at runtime for `cols` experts (`P <= 32`).
 pub(crate) const fn router_warp_grouped(
     spec: RouterSpec,
     opts: RouterOptions,
     warps: u32,
     cols: u32,
 ) -> bool {
-    warps == 1
-        && opts.expert_groups > 1
-        && opts.expert_groups <= 8
-        && spec.top_k <= 32
-        && cols.div_ceil(opts.expert_groups) <= 32
+    router_warp_grouped_eligible(spec, opts, warps) && cols.div_ceil(opts.expert_groups) <= 32
+}
+
+/// Single source of truth for router hardware plan + 128B-aligned grouped SMEM reservation,
+/// shared by both `plan_router_inner` (emission) and `cost.rs` (occupancy pricing).
+pub(crate) fn validate_router_plan_with_options(
+    spec: RouterSpec,
+    opts: RouterOptions,
+    facts: NvidiaTargetFacts,
+) -> Result<(RowLaunchPlan, u32), RowSpecError> {
+    if opts.bias_in_weights && !opts.has_bias {
+        return Err(RowSpecError::InvalidBlockQuantConfig);
+    }
+    if opts.expert_groups == 0 {
+        return Err(RowSpecError::InvalidTopK);
+    }
+    if opts.expert_groups > 1
+        && (opts.groups_per_token == 0 || opts.groups_per_token > opts.expert_groups)
+    {
+        return Err(RowSpecError::InvalidTopK);
+    }
+    let weps = f32::from_bits(opts.weight_sum_epsilon_bits);
+    let wmin = f32::from_bits(opts.weight_sum_min_bits);
+    if !weps.is_finite() || weps < 0.0 || !wmin.is_finite() || wmin < 0.0 {
+        return Err(RowSpecError::InvalidBlockQuantConfig);
+    }
+    if let Some(bits) = opts.excluded_group_score_bits
+        && f32::from_bits(bits).is_nan()
+    {
+        return Err(RowSpecError::InvalidBlockQuantConfig);
+    }
+    let mut plan = validate_router_spec(spec, facts)?;
+    let base_total_smem = plan.total_smem_bytes;
+    if opts.expert_groups > 1 {
+        let raw_group = opts
+            .expert_groups
+            .checked_mul(8)
+            .ok_or(RowSpecError::SmemBudgetInsufficient)?;
+        let rem = raw_group % 128;
+        let group_bytes = if rem == 0 {
+            raw_group
+        } else {
+            raw_group
+                .checked_add(128 - rem)
+                .ok_or(RowSpecError::SmemBudgetInsufficient)?
+        };
+        let total = base_total_smem
+            .checked_add(group_bytes)
+            .ok_or(RowSpecError::SmemBudgetInsufficient)?;
+        if total > facts.max_smem_bytes {
+            return Err(RowSpecError::SmemBudgetInsufficient);
+        }
+        let fits_two = total <= facts.max_smem_bytes / 2
+            && plan.threads_per_block <= 512
+            && plan.threads_per_block * 2 <= facts.resident_threads;
+        plan.stage_smem_bytes = plan
+            .stage_smem_bytes
+            .checked_add(group_bytes)
+            .ok_or(RowSpecError::SmemBudgetInsufficient)?;
+        plan.total_smem_bytes = total;
+        plan.min_cta_per_sm = if fits_two { 2 } else { 1 };
+    }
+    Ok((plan, base_total_smem))
 }
 
 impl RouterOptions {
@@ -1536,58 +1603,7 @@ fn plan_router_inner(
     opts: RouterOptions,
     facts: NvidiaTargetFacts,
 ) -> Result<(RowLaunchPlan, u32, PlannedRowKernel), RowSpecError> {
-    if opts.bias_in_weights && !opts.has_bias {
-        return Err(RowSpecError::InvalidBlockQuantConfig);
-    }
-    if opts.expert_groups == 0 {
-        return Err(RowSpecError::InvalidTopK);
-    }
-    if opts.expert_groups > 1
-        && (opts.groups_per_token == 0 || opts.groups_per_token > opts.expert_groups)
-    {
-        return Err(RowSpecError::InvalidTopK);
-    }
-    let weps = f32::from_bits(opts.weight_sum_epsilon_bits);
-    let wmin = f32::from_bits(opts.weight_sum_min_bits);
-    if !weps.is_finite() || weps < 0.0 || !wmin.is_finite() || wmin < 0.0 {
-        return Err(RowSpecError::InvalidBlockQuantConfig);
-    }
-    if let Some(bits) = opts.excluded_group_score_bits
-        && f32::from_bits(bits).is_nan()
-    {
-        return Err(RowSpecError::InvalidBlockQuantConfig);
-    }
-    let mut plan = validate_router_spec(spec, facts)?;
-    let base_total_smem = plan.total_smem_bytes;
-    if opts.expert_groups > 1 {
-        let raw_group = opts
-            .expert_groups
-            .checked_mul(8)
-            .ok_or(RowSpecError::SmemBudgetInsufficient)?;
-        let rem = raw_group % 128;
-        let group_bytes = if rem == 0 {
-            raw_group
-        } else {
-            raw_group
-                .checked_add(128 - rem)
-                .ok_or(RowSpecError::SmemBudgetInsufficient)?
-        };
-        let total = base_total_smem
-            .checked_add(group_bytes)
-            .ok_or(RowSpecError::SmemBudgetInsufficient)?;
-        if total > facts.max_smem_bytes {
-            return Err(RowSpecError::SmemBudgetInsufficient);
-        }
-        let fits_two = total <= facts.max_smem_bytes / 2
-            && plan.threads_per_block <= 512
-            && plan.threads_per_block * 2 <= facts.resident_threads;
-        plan.stage_smem_bytes = plan
-            .stage_smem_bytes
-            .checked_add(group_bytes)
-            .ok_or(RowSpecError::SmemBudgetInsufficient)?;
-        plan.total_smem_bytes = total;
-        plan.min_cta_per_sm = if fits_two { 2 } else { 1 };
-    }
+    let (plan, base_total_smem) = validate_router_plan_with_options(spec, opts, facts)?;
     let top_k = spec.top_k;
     let min_per_group = if matches!(opts.group_score, RouterGroupScore::Top2) { 2 } else { 1 };
     let min_experts = if opts.expert_groups > 1 {
@@ -1737,7 +1753,7 @@ pub fn emit_router_ptx_with_options(
     let renormalize_linear = spec.renormalize && !renormalize_from_logits;
     let has_groups = opts.expert_groups > 1;
     let use_warp0_regs = top_k <= 32;
-    let warp_grouped = warps == 1 && has_groups && opts.expert_groups <= 8 && use_warp0_regs;
+    let warp_grouped = router_warp_grouped_eligible(spec, opts, warps);
     let cval_bytes = if use_warp0_regs { 0 } else { top_k * 4 };
     let cval_off = base_total_smem - cval_bytes;
     let gs_off = base_total_smem;
