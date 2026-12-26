@@ -50,7 +50,7 @@ impl Stream {
             zeroed,
             work,
         } = launch;
-        self.submit(&context, &buffers, work.function.clone(), |raw| {
+        self.submit(&context, buffers.iter().map(|(buffer, write)| (buffer, *write)), work.function.clone(), |raw| {
             for storage in zeroed {
                 let (address, bytes) = (storage.cu_deviceptr(), storage.len_bytes());
                 // SAFETY: the storage is `bytes` long, and is one of the buffers the submission holds.
@@ -91,19 +91,18 @@ impl Stream {
     ) -> Result<(), RuntimeError> {
         graph.check_communicators()?;
         let executable = graph.give(arguments)?;
-        let buffers = graph.buffers(arguments);
-        let addresses = graph.addresses().to_vec();
+        let buffers = graph.buffers(arguments, &executable);
         let network = graph.network.as_ref();
         let turn = network
             .map(|network| network.take(self.raw.cu_stream()))
             .transpose()?;
         self.submit(
             graph.context(),
-            &buffers,
+            buffers,
             (executable.clone(), turn),
             |raw| {
                 raw.context().bind_to_thread()?;
-                let hosted = Hosted { host, addresses: &addresses };
+                let hosted = Hosted { host, addresses: graph.addresses() };
                 // SAFETY: the submission holds the graphs and their buffers, and the context is current. CUDA wants
                 // one thread at a time on a graph, which `&mut` gives.
                 unsafe { executable.launch(raw.cu_stream(), hosted) }
@@ -171,10 +170,10 @@ impl Stream {
     /// Takes a lease on each of `buffers`, to write it where the flag says so, then calls `enqueue`
     /// to put work of `context` on the stream. The leases and `kept` are held until that work is
     /// finished.
-    pub(crate) fn submit<E>(
+    pub(crate) fn submit<'a, E>(
         &mut self,
         context: &Arc<Context>,
-        buffers: &[(RawDeviceBuffer, bool)],
+        buffers: impl IntoIterator<Item = (&'a RawDeviceBuffer, bool)>,
         kept: impl Send + 'static,
         enqueue: impl FnOnce(&Arc<cuda_core::Stream>) -> Result<(), E>,
     ) -> Result<(), RuntimeError>
@@ -188,9 +187,10 @@ impl Stream {
         self.release_finished()?;
         // Without an event the work could never be let go of, so there is one before there is work.
         let finished = context.new_event_with_flags(None)?;
-        let mut leases = Vec::with_capacity(buffers.len());
+        let buffers = buffers.into_iter();
+        let mut leases = Vec::with_capacity(buffers.size_hint().0);
         for (storage, written) in buffers {
-            leases.push(storage.acquire(&self.raw, *written, false)?);
+            leases.push(storage.acquire(&self.raw, written, false)?);
         }
         // Leaked where nothing will show that the work is done: a panic, or an event that fails.
         let held = ManuallyDrop::new((leases, kept));

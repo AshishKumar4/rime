@@ -59,6 +59,8 @@ pub(super) struct Writer {
     pub(super) text: Vec<String>,
     used: [u32; Bank::ALL.len()],
     labels: u32,
+    fp4_pairs: bool,
+    bytes: u32,
 }
 
 fn f32_bits(val: f32) -> String {
@@ -110,6 +112,18 @@ fn widened(bits: u16) -> u32 {
 }
 
 impl Writer {
+    pub(super) fn new(target: super::TargetSm) -> Self {
+        let fp4_pairs = matches!(target.compute_capability(), Some((major, _)) if major >= 10);
+        Self { fp4_pairs, ..Self::default() }
+    }
+
+    /// Byte registers exist only at a packed conversion. Elsewhere a code is in the low four bits of a word.
+    fn byte(&mut self) -> String {
+        let name = format!("%q{}", self.bytes);
+        self.bytes += 1;
+        name
+    }
+
     pub(super) fn reg(&mut self, bank: Bank) -> String {
         let count = &mut self.used[bank as usize];
         *count += 1;
@@ -123,7 +137,8 @@ impl Writer {
 
     pub(super) fn registers(&self) -> Vec<PtxRegDecl> {
         let used = Bank::ALL.into_iter().zip(self.used).filter(|(_, count)| *count > 0);
-        used.map(|(bank, count)| PtxRegDecl::bank(bank.ty(), bank.prefix(), count)).collect()
+        let bytes = (self.bytes != 0).then(|| PtxRegDecl::bank(PtxType::B8, "%q", self.bytes));
+        used.map(|(bank, count)| PtxRegDecl::bank(bank.ty(), bank.prefix(), count)).chain(bytes).collect()
     }
 
     pub(super) fn put(&mut self, statement: String) {
@@ -161,6 +176,7 @@ impl Writer {
             Ty::S8 => i32::from(low as i8) as u32,
             Ty::S16 => i32::from(low as i16) as u32,
             Ty::U8 => low & 0xff,
+            Ty::E2m1 => low & 15,
             Ty::U16 => low & 0xffff,
             Ty::Bf16 => low << 16,
             Ty::F16 => widened(low as u16),
@@ -172,6 +188,7 @@ impl Writer {
     /// What `ty` has room for of a 32-bit integer.
     fn wrapped(&mut self, ty: Ty, val: String) -> String {
         match ty {
+            Ty::E2m1 => self.v("and.b32", &[&val, "15"]),
             Ty::U8 => self.v("and.b32", &[&val, "0xff"]),
             Ty::U16 => self.v("and.b32", &[&val, "0xffff"]),
             Ty::S8 | Ty::S16 => {
@@ -183,8 +200,61 @@ impl Writer {
         }
     }
 
+    /// E2M1 to F32. Below one the only magnitudes are zero and a half. Every other code needs only
+    /// a change of bias and a shift of its one fraction bit. The sign is independent, even on zero.
+    fn decode_fp4(&mut self, code: &str) -> String {
+        if self.fp4_pairs {
+            let bytes = [(); 4].map(|()| self.byte());
+            self.put(format!("mov.b32 {{{}}}, {code};", bytes.join(", ")));
+            let pair = self.v("cvt.rn.f16x2.e2m1x2", &[&bytes[0]]);
+            let [lo, hi] = [(); 2].map(|()| self.reg(Bank::B16));
+            self.put(format!("mov.b32 {{{lo}, {hi}}}, {pair};"));
+            return self.widen(Ty::F16, &lo);
+        }
+        let mag = self.v("and.b32", &[code, "7"]);
+        let small = self.p("setp.lt.u32", &[&mag, "2"]);
+        let sub = self.v("mul.lo.u32", &[&mag, "0x3f000000"]);
+        let biased = self.v("add.u32", &[&mag, "252"]);
+        let normal = self.v("shl.b32", &[&biased, "22"]);
+        let bits = self.v("selp.b32", &[&sub, &normal, &small]);
+        let sign = self.v("and.b32", &[code, "8"]);
+        let sign = self.v("shl.b32", &[&sign, "28"]);
+        self.v("or.b32", &[&bits, &sign])
+    }
+
+    /// Round once to nearest even and saturate. Adding 2^22 puts the low bit of F32 at one half,
+    /// exactly the spacing below one. Above it, round the magnitude at bit 22 before changing bias.
+    fn encode_fp4(&mut self, x: &str) -> String {
+        if self.fp4_pairs {
+            let pair = self.byte();
+            self.put(format!("cvt.rn.satfinite.e2m1x2.f32 {pair}, {x}, {x};"));
+            let word = self.v("mov.b32", &[&format!("{{{pair}, {pair}, {pair}, {pair}}}")]);
+            return self.wrapped(Ty::E2m1, word);
+        }
+        let abs = self.v("abs.f32", &[x]);
+        let mag = self.v("min.f32", &[&abs, &f32_bits(6.)]);
+        let small = self.p("setp.lt.f32", &[&mag, &f32_bits(1.)]);
+        let sub = self.v("add.f32", &[&mag, &f32_bits(4194304.)]);
+        let sub = self.v("and.b32", &[&sub, "3"]);
+        let high = self.v("shr.u32", &[&mag, "22"]);
+        let odd = self.v("and.b32", &[&high, "1"]);
+        let rounded = self.v("add.u32", &[&mag, "0x1fffff"]);
+        let rounded = self.v("add.u32", &[&rounded, &odd]);
+        let normal = self.v("shr.u32", &[&rounded, "22"]);
+        let normal = self.v("sub.u32", &[&normal, "252"]);
+        let code = self.v("selp.b32", &[&sub, &normal, &small]);
+        let sign = self.v("shr.u32", &[x, "28"]);
+        let sign = self.v("and.b32", &[&sign, "8"]);
+        let nan = self.p("setp.neu.f32", &[x, x]);
+        let sign = self.v("selp.b32", &["0", &sign, &nan]);
+        self.v("or.b32", &[&code, &sign])
+    }
+
     /// The nearest number that `ty` has to a 32-bit float.
     fn rounded(&mut self, ty: Ty, val: String) -> String {
+        if ty == Ty::E2m1 {
+            return self.encode_fp4(&val);
+        }
         let (Ty::Bf16 | Ty::F16) = ty else {
             return val;
         };
@@ -223,6 +293,18 @@ impl Writer {
     }
 
     pub(super) fn unary(&mut self, op: Unary, ty: Ty, a: &str) -> String {
+        if ty == Ty::E2m1 {
+            return match op {
+                Unary::Abs => self.v("and.b32", &[a, "7"]),
+                Unary::Negate => self.v("xor.b32", &[a, "8"]),
+                Unary::IsFinite => self.constant(Ty::Pred, 1),
+                _ => {
+                    let x = self.decode_fp4(a);
+                    let y = self.unary_f32(op, Ty::F32, &x);
+                    self.encode_fp4(&y)
+                }
+            };
+        }
         if ty == Ty::F64 {
             return self.unary_f64(op, a);
         }
@@ -924,6 +1006,11 @@ impl Writer {
 
     pub(super) fn binary(&mut self, op: Binary, ty: Ty, a: &str, b: &str) -> String {
         match ty {
+            Ty::E2m1 => {
+                let [a, b] = [a, b].map(|x| self.decode_fp4(x));
+                let y = self.binary(op, Ty::F32, &a, &b);
+                self.encode_fp4(&y)
+            }
             Ty::Pred => {
                 let op = match op {
                     Binary::Add | Binary::Or | Binary::Maximum => "or.pred",
@@ -1201,6 +1288,11 @@ impl Writer {
 
     pub(super) fn fma(&mut self, ty: Ty, a: &str, b: &str, c: &str) -> String {
         match ty {
+            Ty::E2m1 => {
+                let [a, b, c] = [a, b, c].map(|x| self.decode_fp4(x));
+                let y = self.v("fma.rn.f32", &[&a, &b, &c]);
+                return self.encode_fp4(&y);
+            }
             Ty::F64 => return self.w("fma.rn.f64", &[a, b, c]),
             Ty::F32 => return self.v("fma.rn.f32", &[a, b, c]),
             _ => {}
@@ -1236,6 +1328,10 @@ impl Writer {
             Compare::Lt => "lt",
         };
         let kind = match ty {
+            Ty::E2m1 => {
+                let [a, b] = [a, b].map(|x| self.decode_fp4(x));
+                return self.compare(op, Ty::F32, &a, &b);
+            }
             Ty::Pred => {
                 let [a, b] = [a, b].map(|pred| self.v("selp.b32", &["1", "0", pred]));
                 return self.p(&format!("setp.{name}.u32"), &[&a, &b]);
@@ -1258,6 +1354,14 @@ impl Writer {
         }
         let (wide, far) = (Bank::of(from) == Bank::B64, Bank::of(to) == Bank::B64);
         match (from, to) {
+            (Ty::E2m1, _) => {
+                let x = self.decode_fp4(a);
+                match to {
+                    Ty::F16 | Ty::Bf16 | Ty::F32 => x,
+                    _ => self.convert(Ty::F32, to, &x),
+                }
+            }
+            (Ty::Pred, Ty::E2m1) => self.v("selp.b32", &["2", "0", a]),
             (Ty::Pred, _) if to.is_float() || !far => {
                 let one = match to {
                     Ty::F64 => return self.w("selp.b64", &[&f64_bits(1.0), &f64_bits(0.0), a]),

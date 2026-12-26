@@ -196,7 +196,7 @@ pub(super) fn write(sort: &Sort, facts: &NvidiaTargetFacts) -> Result<Sorting, L
     // Where all there is fits in a smaller tile, it is that.
     let tile = if inside { largest.min((runs * to).next_power_of_two().max(32 * OWN)) } else { largest };
     let tensors = sort.of.len();
-    let (body, params) = Body::new(&sort.before, (tensors, tensors), count > i32::MAX as u64);
+    let (body, params) = Body::new(&sort.before, (tensors, tensors), count > i32::MAX as u64, facts.target_sm);
     let offsets = sort.of.iter().scan(0, |next, ty| {
         let own = *next;
         *next += tile * ty.bytes();

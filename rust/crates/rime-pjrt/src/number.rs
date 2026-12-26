@@ -1,6 +1,7 @@
 //! Element types, and the numbers they hold.
 
 use std::fmt;
+use rime_ptx::codegen::semantics::{self as fp, Format, Rounding, Top};
 
 /// The type of a tensor's elements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -166,28 +167,27 @@ impl Element {
 
     /// How a float narrower than 64 bits is made up; `None` for those this crate only moves.
     const fn layout(self) -> Option<Layout> {
-        let infinite = match self {
-            F32 | Bf16 | F16 | F8E5M2 => true,
-            F8E4M3FN => false,
+        Some(Layout(match self {
+            F4E2M1FN => fp::E2M1,
+            F8E4M3FN => fp::E4M3,
+            F8E5M2 => fp::E5M2,
+            F16 => fp::F16,
+            Bf16 => fp::BF16,
+            F32 => fp::F32,
             _ => return None,
-        };
-        match self.fields() {
-            Some((exponent, mantissa)) => Some(Layout { exponent, mantissa, infinite }),
-            None => None,
-        }
+        }))
     }
 
     /// How many bits the exponent and the mantissa of a float have.
     pub(crate) const fn fields(self) -> Option<(u32, u32)> {
+        if let Some(Layout(layout)) = self.layout() {
+            return Some((layout.exponent, layout.fraction));
+        }
         Some(match self {
-            F4E2M1FN => (2, 1),
             F8E3M4 => (3, 4),
-            F8E4M3 | F8E4M3FN | F8E4M3B11FNUZ | F8E4M3FNUZ => (4, 3),
-            F8E5M2 | F8E5M2FNUZ => (5, 2),
+            F8E4M3 | F8E4M3B11FNUZ | F8E4M3FNUZ => (4, 3),
+            F8E5M2FNUZ => (5, 2),
             F8E8M0FNU => (8, 0),
-            Bf16 => (8, 7),
-            F16 => (5, 10),
-            F32 => (8, 23),
             F64 => (11, 52),
             _ => return None,
         })
@@ -210,7 +210,7 @@ impl Element {
 
     /// Whether this crate calculates with the float, and it has infinities.
     pub(crate) const fn has_infinities(self) -> bool {
-        matches!(self, F64) || matches!(self.layout(), Some(Layout { infinite: true, .. }))
+        matches!(self, F64) || matches!(self.layout(), Some(Layout(Format { top: Top::Ieee, .. })))
     }
 
     /// Whether this crate can calculate with it.
@@ -225,74 +225,29 @@ impl fmt::Display for Element {
     }
 }
 
-/// A float's fields. Without infinities, only all ones is no number.
+/// PJRT uses the same finite fields and rounding as PTX. Preserve the sign of a missing number for
+/// StableHLO total order, with its quiet bit set. Every E2M1 code, including the last, is finite.
 #[derive(Clone, Copy)]
-struct Layout {
-    exponent: u32,
-    mantissa: u32,
-    infinite: bool,
-}
+struct Layout(Format);
 
 impl Layout {
-    const fn bias(self) -> i32 {
-        (1 << (self.exponent - 1)) - 1
-    }
-
-    const fn sign(self) -> u64 {
-        1 << (self.exponent + self.mantissa)
-    }
-
-    /// `val`, rounded to nearest and to even between two. What is too large becomes infinite, or no number
-    /// where there are no infinities.
     fn encode(self, val: f64) -> u64 {
-        let sign = if val.is_sign_negative() { self.sign() } else { 0 };
-        let ones = self.sign() - 1;
-        let infinity = ones >> self.mantissa << self.mantissa;
-        let not_a_number = if self.infinite { infinity | 1 << (self.mantissa - 1) } else { ones };
-        let too_large = if self.infinite { infinity } else { ones };
-        if val.is_nan() {
-            return sign | not_a_number;
+        let format = self.0;
+        if val.is_nan() && format.top != Top::Numbers {
+            let payload = match format.top {
+                Top::Ieee => 1 << (format.fraction - 1),
+                _ => (1 << format.fraction) - 1,
+            };
+            return format.pack(val.is_sign_negative(), (1 << format.exponent) - 1, payload);
         }
-        if val.is_infinite() {
-            return sign | too_large;
-        }
-        let bits = val.abs().to_bits();
-        if bits == 0 {
-            return sign;
-        }
-        // Halving below the smallest exponent drops bits of the significand instead.
-        let exponent = (bits >> 52) as i32 - 1023 + self.bias();
-        let significand = if bits >> 52 == 0 { bits } else { bits & ((1 << 52) - 1) | 1 << 52 };
-        let drop = 52 - self.mantissa as i32 + (1 - exponent).max(0);
-        if drop > 54 {
-            return sign;
-        }
-        let kept = significand >> drop;
-        let rest = significand & ((1 << drop) - 1);
-        let half = 1u64 << (drop - 1);
-        let up = rest > half || rest == half && kept & 1 == 1;
-        // The significand's leading bit adds one to the exponent below it, and so does a carry out of it.
-        let magnitude = ((exponent.max(1) - 1) as u64) * (1 << self.mantissa) + kept + u64::from(up);
-        let largest = if self.infinite { infinity - 1 } else { ones - 1 };
-        sign | if magnitude > largest { too_large } else { magnitude }
+        fp::convert(fp::F64, format, Rounding::Nearest, false, val.to_bits())
     }
 
     fn decode(self, bits: u64) -> f64 {
-        let magnitude = bits & (self.sign() - 1);
-        let (exponent, mantissa) = (magnitude >> self.mantissa, magnitude & ((1 << self.mantissa) - 1));
-        let top = exponent == (1 << self.exponent) - 1;
-        let val = if top && self.infinite {
-            if mantissa == 0 { f64::INFINITY } else { f64::NAN }
-        } else if top && mantissa == (1 << self.mantissa) - 1 {
-            f64::NAN
-        } else {
-            // Two to this power is itself a number, if a small one.
-            let power = exponent.max(1) as i32 - self.bias() - self.mantissa as i32;
-            let scale = f64::from_bits(((power + 1023) as u64) << 52);
-            let leading = if exponent == 0 { 0 } else { 1 << self.mantissa };
-            (leading | mantissa) as f64 * scale
-        };
-        if bits & self.sign() != 0 { -val } else { val }
+        if self.0.is_nan(bits) {
+            return if self.0.decode(bits).negative { -f64::NAN } else { f64::NAN };
+        }
+        f64::from_bits(fp::convert(self.0, fp::F64, Rounding::Nearest, false, bits))
     }
 }
 
@@ -454,9 +409,9 @@ mod tests {
 
     #[test]
     fn every_narrow_float_comes_back() {
-        for element in [Bf16, F16, F8E5M2, F8E4M3FN] {
+        for element in [Bf16, F16, F8E5M2, F8E4M3FN, F4E2M1FN] {
             let size = element.bytes();
-            for bits in 0..1u32 << (8 * size) {
+            for bits in 0..1u32 << element.width() {
                 let bytes = bits.to_le_bytes();
                 let val = Number::read(element, &bytes[..size]);
                 let mut back = [0; 4];

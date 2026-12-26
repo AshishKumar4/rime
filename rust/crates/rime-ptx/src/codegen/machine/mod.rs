@@ -34,7 +34,6 @@ mod values;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
-use std::sync::Arc;
 
 pub(crate) use affine::{
     AffineScope, AxisSizeBound, ScratchSizeBound, ScratchTarget, only_reduces_into, verify_affine_scratch_coverage,
@@ -1090,29 +1089,31 @@ impl<'a> Program<'a> {
 // ------------------------------------------------------------------------------------------------
 
 /// The integers of a buffer, each made from its place when read: a launch of a long buffer takes no memory for them.
-#[derive(Clone)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Words {
-    count: u64,
-    at: Arc<dyn Fn(u64) -> u32 + Send + Sync>,
+    pub(crate) count: u64,
+    pub(crate) pattern: Pattern,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Pattern {
+    Constant(u32),
+    Index,
+    Reversed,
+    Alternating,
+    /// Group offsets spanning `0..=end`.
+    Split { end: u64 },
 }
 
 impl Words {
-    pub(crate) fn new(count: u64, at: impl Fn(u64) -> u32 + Send + Sync + 'static) -> Self {
-        Self { count, at: Arc::new(at) }
-    }
-
-    fn get(&self, element: u64) -> Option<u32> {
-        (element < self.count).then(|| (self.at)(element))
-    }
-
-    pub(crate) fn all(&self) -> impl Iterator<Item = u32> + '_ {
-        (0..self.count).map(|element| (self.at)(element))
-    }
-}
-
-impl std::fmt::Debug for Words {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Words({})", self.count)
+    fn get(self, i: u64) -> Option<u32> {
+        (i < self.count).then(|| match self.pattern {
+            Pattern::Constant(value) => value,
+            Pattern::Index => i as u32,
+            Pattern::Reversed => (self.count - 1 - i) as u32,
+            Pattern::Alternating => (i & 1) as u32,
+            Pattern::Split { end } => (u128::from(i) * u128::from(end) / u128::from((self.count - 1).max(1))) as u32,
+        })
     }
 }
 

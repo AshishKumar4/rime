@@ -42,6 +42,14 @@ impl Index {
         at.iter().zip(dims).fold(Self::default(), |nth, (at, size)| nth.times(*size as i64).plus(at))
     }
 
+    /// Distance from `start` when every counter and dynamic start moves the two indices together.
+    pub fn offset_from(&self, start: &Self) -> Option<u64> {
+        if self.terms != start.terms {
+            return None;
+        }
+        self.constant.checked_sub(start.constant)?.try_into().ok()
+    }
+
     /// Where in a tensor of `dims` element number `self` is. None of `dims` is 0.
     pub fn unravel(&self, dims: &[u64], extents: &[u64]) -> Vec<Self> {
         let mut inner: u64 = dims.iter().product();

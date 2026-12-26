@@ -1223,7 +1223,7 @@ impl Builder {
                 (a == b && b == c && c == out).then_some(Op::Fma)
             }
             ("convert", [from], [to]) if number || from == to => (from.dims == to.dims).then_some(Op::Convert),
-            // Of a type whose values Rime has no arithmetic of, such as a float of four bits.
+            // Of a type whose values Rime has no arithmetic of, such as an exponent-only float.
             ("convert", [from], [to]) if from.dims == to.dims => {
                 return Ok(Op::Unknown(format!("{name} of {} into {}", from.element, to.element)));
             }
@@ -2489,11 +2489,11 @@ mod tests {
         assert!(with("tensor<?xf32>", "%r = \"stablehlo.negate\"(%a) : (tensor<?xf32>) -> tensor<?xf32>").is_err());
         // Floats that nothing is calculated with have an order all the same.
         for (order, unknown) in [("TOTALORDER", &[][..]), ("FLOAT", &["stablehlo.compare"][..])] {
-            let program = with("tensor<4xf4E2M1FN>", &format!(
+            let program = with("tensor<4xf8E3M4>", &format!(
                 "%c = \"stablehlo.compare\"(%a, %a) <{{comparison_direction = #stablehlo<comparison_direction LT>, \
                  compare_type = #stablehlo<comparison_type {order}>}}> : \
-                 (tensor<4xf4E2M1FN>, tensor<4xf4E2M1FN>) -> tensor<4xi1>\n \
-                 %r = \"stablehlo.select\"(%c, %a, %a) : (tensor<4xi1>, tensor<4xf4E2M1FN>, tensor<4xf4E2M1FN>) -> tensor<4xf4E2M1FN>"
+                 (tensor<4xf8E3M4>, tensor<4xf8E3M4>) -> tensor<4xi1>\n \
+                 %r = \"stablehlo.select\"(%c, %a, %a) : (tensor<4xi1>, tensor<4xf8E3M4>, tensor<4xf8E3M4>) -> tensor<4xf8E3M4>"
             ));
             assert_eq!(program.expect("a module").unknown(), unknown);
         }

@@ -71,7 +71,7 @@ impl Tensor {
         let address = self.storage.cu_deviceptr();
         stream.submit(
             self.storage.context(),
-            &[(self.storage.clone(), true)],
+            [(&self.storage, true)],
             source.clone(),
             |raw| {
                 // SAFETY: the storage is as long as `source`, and the submission holds both.
@@ -85,8 +85,8 @@ impl Tensor {
         let bytes = self.storage.len_bytes();
         check_bytes(into.contract, into.storage.len_bytes(), bytes)?;
         let (from, to) = (self.storage.cu_deviceptr(), into.storage.cu_deviceptr());
-        let buffers = [(self.storage.clone(), false), (into.storage.clone(), true)];
-        stream.submit(self.storage.context(), &buffers, (), |raw| {
+        let buffers = [(&self.storage, false), (&into.storage, true)];
+        stream.submit(self.storage.context(), buffers, (), |raw| {
             // SAFETY: both hold `bytes` bytes, and the submission holds them until the copy is done.
             unsafe { sys::cuMemcpyDtoDAsync_v2(to, from, bytes, raw.cu_stream()) }.result()
         })
@@ -96,7 +96,7 @@ impl Tensor {
         let (address, bytes) = (self.storage.cu_deviceptr(), self.storage.len_bytes());
         stream.submit(
             self.storage.context(),
-            &[(self.storage.clone(), true)],
+            [(&self.storage, true)],
             (),
             |raw| {
                 // SAFETY: the storage is `bytes` long, and the submission holds it.

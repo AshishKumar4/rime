@@ -173,20 +173,6 @@ pub(crate) enum Action {
     },
 }
 
-impl Action {
-    /// The slots it reads or writes the memory of, where it is an operation that arguments' addresses are given to.
-    pub(crate) fn slots(&self) -> Box<dyn Iterator<Item = usize> + '_> {
-        match self {
-            Self::Launch { args, rets, scratch, .. } => {
-                let operands = args.iter().chain(rets).map(|operand| operand.slot);
-                Box::new(operands.chain(scratch.iter().map(|view| view.slot)))
-            }
-            Self::Fill { slot, .. } => Box::new(std::iter::once(*slot)),
-            Self::Copy { from, to } => Box::new([*from, *to].into_iter()),
-            _ => Box::new(std::iter::empty()),
-        }
-    }
-}
 
 /// The tensors of a ragged all-to-all: see [`Step::ragged_all_to_all`].
 #[derive(Clone, Copy, Debug)]
@@ -367,8 +353,8 @@ impl Step {
     /// A tensor that is named each time the step runs, in [`Stream::replay_with`](crate::Stream::replay_with), which
     /// takes them in the order of these calls.
     ///
-    /// Loops can use one, but none can be added in a loop. Neither a collective nor the flag of
-    /// [`repeat_while`](Self::repeat_while) can be one: copy it to workspace for them.
+    /// Loops can use one, including as their flag, but none can be added in a loop. Collectives
+    /// capture fixed addresses and use workspace for values that move between replays.
     pub fn argument(&mut self, dtype: BufferDType, dims: &[u64]) -> Result<Value, RuntimeError> {
         if self.frames.len() > 1 {
             return Err(RuntimeError::ArgumentOfLoop);
@@ -846,9 +832,6 @@ impl Step {
             });
         }
         let flag = slots[0];
-        if self.is_argument(flag) {
-            return Err(RuntimeError::ArgumentIn("the flag of a loop"));
-        }
         let condition = self.place(0);
         let test = |step: &mut Self| {
             step.push(
@@ -944,7 +927,8 @@ impl Step {
     }
 
     fn is_argument(&self, slot: usize) -> bool {
-        self.slots[slot].argument.is_some()
+        let root = self.slots[slot].within.map_or(slot, |(root, _)| root);
+        self.slots[root].argument.is_some()
     }
 
     fn innermost(&mut self) -> &mut Frame {

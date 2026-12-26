@@ -4392,8 +4392,8 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
 
 /// Every operation on elements of every type that has it, on vectors and what is left over of them, and a fold.
 fn certify_loops(ptxas: &Path, version: Version) -> Report {
-    const TYPES: [Ty; 13] = [
-        Ty::Pred, Ty::S8, Ty::S16, Ty::S32, Ty::S64, Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::F16, Ty::Bf16, Ty::F32,
+    const TYPES: [Ty; 14] = [
+        Ty::Pred, Ty::S8, Ty::S16, Ty::S32, Ty::S64, Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::E2m1, Ty::F16, Ty::Bf16, Ty::F32,
         Ty::F64,
     ];
     const UNARY: [Unary; 25] = [

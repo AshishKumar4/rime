@@ -186,6 +186,7 @@ const fn ty(element: Element) -> Option<Ty> {
         Element::U16 => Ty::U16,
         Element::U32 => Ty::U32,
         Element::U64 => Ty::U64,
+        Element::F4E2M1FN => Ty::E2m1,
         Element::F16 => Ty::F16,
         Element::Bf16 => Ty::Bf16,
         Element::F32 => Ty::F32,
@@ -829,19 +830,18 @@ impl Fuser<'_> {
             loops.inputs.push(loops.inputs[0]);
             reads.push(into);
         }
-        // A copy into another memory is a copy all the same.
-        if copies(&loops) && self.hosted.contains(&group.results[0]) == self.hosted.contains(&reads[0]) {
-            self.same.insert(group.results[0], reads[0]);
-            return None;
-        }
         // Bytes side by side of what nothing writes, as a layer of a stack of weights, are read where they are, from a
         // place where any tensor may start.
-        if let Some(first) = copied_from(&loops) {
-            let ((from, at), bytes) = (self.viewed(reads[0]), loops.inputs[0].ty.bytes());
-            let hosted = self.hosted.contains(&group.results[0]) || self.hosted.contains(&reads[0]);
-            let at = at + first * bytes;
-            if !hosted && self.may_view(from) && at.is_multiple_of(rime_graph::ALIGN) {
-                self.within.insert(group.results[0], (from, at));
+        if let Some(offset) = copied_from(&loops) {
+            let (source, result) = (reads[0], group.results[0]);
+            let (host, to_host) = (self.hosted.contains(&source), self.hosted.contains(&result));
+            if host == to_host && loops.inputs[0].count == loops.outputs[0].count {
+                self.same.insert(result, source);
+                return None;
+            }
+            let (from, at) = self.viewed(source);
+            if !host && !to_host && self.may_view(from) {
+                self.within.insert(result, (from, at + offset));
                 return None;
             }
         }
@@ -1014,8 +1014,12 @@ impl Fuser<'_> {
     }
 }
 
-/// Where `loops` only stores each element of its input from the one it starts at in that order, all of them in one
-/// piece, whatever type either says they have: the element of its input that it starts at.
+/// A view preserves the distance between any two elements and starts on a tensor boundary.
+pub(crate) fn view_offset(from: &Index, to: &Index, bytes: u64) -> Option<u64> {
+    from.offset_from(to)?.checked_mul(bytes).filter(|at| at.is_multiple_of(rime_graph::ALIGN))
+}
+
+/// The byte offset of a contiguous copy. Sources of views already start on a tensor boundary.
 fn copied_from(loops: &Loops) -> Option<u64> {
     let ([input], [output], [part]) = (&loops.inputs[..], &loops.outputs[..], &loops.parts[..]) else {
         return None;
@@ -1030,30 +1034,13 @@ fn copied_from(loops: &Loops) -> Option<u64> {
     let loops::Node::Load { at: from, .. } = from else {
         return None;
     };
-    // Each step stores the next element, and loads the one as far from it as the first is from the first.
-    let steps = Index::ravel(&counters(part.dims.len()), &part.dims);
-    let first = from.value(&vec![0; part.dims.len()], &|_| 0);
-    let whole = part.fold.is_none() && *at == steps && part.dims.iter().product::<u64>() == output.count;
-    let alike = *from == steps.plus(&Index::constant(first)) && input.ty.bytes() == output.ty.bytes();
-    let first = u64::try_from(first).ok()?;
-    let fits = first.checked_add(output.count).is_some_and(|end| end <= input.count);
-    (whole && alike && fits && loops.in_place.is_empty()).then_some(first)
-}
-
-/// Whether `loops` only stores every element of its input where it was, whatever type either says they have.
-fn copies(loops: &Loops) -> bool {
-    let ([input], [output], [part]) = (&loops.inputs[..], &loops.outputs[..], &loops.parts[..]) else {
-        return false;
-    };
-    let [Store { at, of, .. }] = &part.stores[..] else {
-        return false;
-    };
-    let from = match &part.nodes[*of] {
-        loops::Node::Bitcast(_, of) => &part.nodes[*of],
-        node => node,
-    };
-    let there = matches!(from, loops::Node::Load { at: from, .. } if from == at);
-    there && loops.in_place.is_empty() && (input.ty.bytes(), input.count) == (output.ty.bytes(), output.count)
+    if !loops.in_place.is_empty() || input.ty.bytes() != output.ty.bytes() || part.fold.is_some() {
+        return None;
+    }
+    let bytes = input.ty.bytes();
+    let offset = view_offset(from, at, bytes)?;
+    let fits = offset / bytes <= input.count.checked_sub(output.count)?;
+    (fits && part.dims.iter().product::<u64>() == output.count).then_some(offset)
 }
 
 /// One frame's operations, from the last to the first.
@@ -1406,7 +1393,7 @@ impl Pass<'_, '_> {
         let (a, b) = (self.shape(node.operands[0]).clone(), self.shape(node.operands[1]).clone());
         let of = self.shape(node.results[0]).element;
         // Sums of floats of 16 bits are taken in 32, and rounded at the end.
-        let sum = if matches!(of, Element::F16 | Element::Bf16) { Element::F32 } else { of };
+        let sum = if matches!(of, Element::F4E2M1FN | Element::F16 | Element::Bf16) { Element::F32 } else { of };
         let mut scalar = |element: Element| self.fuser.value(element, Vec::new());
         let node_of = |op: Op, operands: &[Value], result: Value| Node {
             op,
@@ -1477,7 +1464,8 @@ impl Pass<'_, '_> {
         let threads = self.fuser.threads;
         let steps: u64 = dims.iter().product();
         let turn: Vec<Index> = (dims.len()..dims.len() + over.len()).map(Index::dim).collect();
-        let across = self.across(inputs, &place(&own, &turn), dims.len());
+        let columns = self.columns(inputs, &place(&own, &turn), dims.len());
+        let across = columns.is_some();
         let shared = self.shared((count, steps), across);
         let lanes = if shared { WARP } else { 1 };
         let alone = count.saturating_mul(steps).div_ceil(threads);
@@ -1491,7 +1479,11 @@ impl Pass<'_, '_> {
         // Longer ones are folded in pieces first, as many as there are threads, each its share of all there is: what
         // the device reads at once is what all of its threads ask for, and the pieces' second fold is of few. Where
         // steps side by side read side by side, what each piece comes to is beside the next step's, as they are read.
-        let piece = (alone * lanes).next_multiple_of(16);
+        // Plan for the matrix loads the emitted loop actually issues. One vector instruction serves
+        // several columns. The unrolled loop can overlap only its independent loads, and the excess
+        // needs more pieces along the reduction to keep the device busy.
+        let groups = columns.map_or(1, |(ty, width)| ty.column_groups(width));
+        let piece = (alone * lanes).div_ceil(groups).next_multiple_of(16);
         let (whole, rest) = (count / piece, count % piece);
         let pieces = whole + u64::from(rest > 0);
         let laid = |dims: &[u64]| if across { [&[pieces][..], dims].concat() } else { [dims, &[pieces]].concat() };
@@ -1579,10 +1571,14 @@ impl Pass<'_, '_> {
 
     /// Whether the largest of `inputs`, each at its place of `places`, lies side by side along the last of a part's `own`
     /// counters, as a matrix's columns that a row is multiplied by do.
-    fn across(&self, inputs: &[Value], places: &[Vec<Index>], own: usize) -> bool {
-        let largest = inputs.iter().zip(places).max_by_key(|(input, _)| self.shape(**input).count());
-        let along = |at: &Index| own.checked_sub(1).is_some_and(|last| at.counters() == [last]);
-        largest.is_some_and(|(_, at)| at.last().is_some_and(along))
+    fn columns(&self, inputs: &[Value], places: &[Vec<Index>], own: usize) -> Option<(Ty, u64)> {
+        let (input, at) = inputs.iter().zip(places).max_by_key(|(input, _)| self.shape(**input).bytes())?;
+        let shape = self.shape(*input);
+        let last = own.checked_sub(1)?;
+        if at.last()?.counters() != [last] {
+            return None;
+        }
+        Some((stored(shape.element)?, *shape.dims.last()?))
     }
 
     /// Whether the threads of a warp share each fold of `count` turns for each of `steps`, each taking a 32nd of its
@@ -1637,7 +1633,7 @@ impl Pass<'_, '_> {
             let (own, then) = (open.dims[..rows].to_vec(), open.dims[rows..].to_vec());
             let (steps, after) = (own.iter().product::<u64>(), then.iter().product::<u64>());
             let turn: Vec<Index> = (rows..rows + over.len()).map(Index::dim).collect();
-            let shared = self.shared((count, steps), self.across(&inputs, &place(&at, &turn), rows));
+            let shared = self.shared((count, steps), self.columns(&inputs, &place(&at, &turn), rows).is_some());
             let alone = count.saturating_mul(steps).div_ceil(threads);
             let piece = alone.max(FOLD) * if shared { WARP } else { 1 };
             let Group { asks, results, updates, .. } = &self.groups[group];

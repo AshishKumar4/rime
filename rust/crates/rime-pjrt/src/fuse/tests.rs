@@ -987,6 +987,45 @@ fn small_floats_convert_as_their_bits_say() {
     }
 }
 
+/// Unpack every pair, perform arithmetic, and repack in the order used by block-scaled weights.
+/// The second input includes ties whose neighbours have different spacing, and a value just past a tie.
+#[test]
+fn fp4_pairs_convert_in_both_directions() {
+    let module = r#"
+        "builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<256xui8>, tensor<8xf64>) ->
+            (tensor<512xbf16>, tensor<256xui8>, tensor<8xf4E2M1FN>)}> ({
+            ^bb0(%packed: tensor<256xui8>, %x: tensor<8xf64>):
+            %pairs = "stablehlo.bitcast_convert"(%packed) : (tensor<256xui8>) -> tensor<256x2xf4E2M1FN>
+            %flat = "stablehlo.reshape"(%pairs) : (tensor<256x2xf4E2M1FN>) -> tensor<512xf4E2M1FN>
+            %wide = "stablehlo.convert"(%flat) : (tensor<512xf4E2M1FN>) -> tensor<512xbf16>
+            %back = "stablehlo.convert"(%wide) : (tensor<512xbf16>) -> tensor<512xf4E2M1FN>
+            %neg = "stablehlo.negate"(%back) : (tensor<512xf4E2M1FN>) -> tensor<512xf4E2M1FN>
+            %two = "stablehlo.reshape"(%neg) : (tensor<512xf4E2M1FN>) -> tensor<256x2xf4E2M1FN>
+            %bytes = "stablehlo.bitcast_convert"(%two) : (tensor<256x2xf4E2M1FN>) -> tensor<256xui8>
+            %rounded = "stablehlo.convert"(%x) : (tensor<8xf64>) -> tensor<8xf4E2M1FN>
+            "func.return"(%wide, %bytes, %rounded) : (tensor<512xbf16>, tensor<256xui8>, tensor<8xf4E2M1FN>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+    let program = Program::read(module.as_bytes()).expect("a program");
+    let bytes: Vec<u8> = (0..=255).collect();
+    let magnitudes = [0f32, 0.5, 1., 1.5, 2., 3., 4., 6.];
+    let wide: Vec<u8> = bytes.iter().flat_map(|&pair| [pair & 15, pair >> 4]).flat_map(|code| {
+        let x = magnitudes[usize::from(code & 7)];
+        let x = if code & 8 == 0 { x } else { -x };
+        ((x.to_bits() >> 16) as u16).to_le_bytes()
+    }).collect();
+    let values = [0.25f64, 0.75, 1.25, 1.25 + 2f64.powi(-40), -1.75, 3.5, 5., -9.];
+    let inputs = vec![vec![bytes.clone(), values.into_iter().flat_map(f64::to_le_bytes).collect()]];
+    let expected = vec![wide, bytes.iter().map(|byte| byte ^ 0x88).collect(), vec![0, 2, 2, 3, 12, 6, 6, 15]];
+    let h100 = DeviceTarget { sm_major: 9, ..B200 };
+    for device in [h100, B200] {
+        let (_, actual, defined) = compare_runs(&program, device, true, |_| inputs.clone());
+        assert_eq!(defined[0], expected);
+        assert_eq!(actual, defined, "{device:?}");
+    }
+}
+
 /// The bytes of floats below zero, taken for integers, are in the memory of the floats and in another order.
 #[test]
 fn what_devices_reduce_is_of_the_type_that_they_reduce_it_as() {
