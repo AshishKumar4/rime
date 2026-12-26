@@ -22,6 +22,8 @@ pub(super) struct Written {
     pub(super) params: Vec<String>,
     /// How many threads it takes. Each has a number below this.
     pub(super) steps: u64,
+    /// First and last participating threads of every cooperative fold.
+    pub(super) fold_edges: Vec<u64>,
     /// The most turns a thread takes around a fold, which walks no memory of its own (`certify_kernel_turning`).
     pub(super) turns: u64,
 }
@@ -287,7 +289,11 @@ pub(super) fn write(loops: &Loops, target: TargetSm, device: Parallelism) -> Res
     body.out.put(format!("setp.ne.u32 {unaligned}, {low}, 0;"));
 
     let mut done = 0;
+    let mut fold_edges = Vec::new();
     for ((part, shares), first) in loops.parts.iter().zip(&shares).zip(starts) {
+        if shares.warp && shares.threads != 0 {
+            fold_edges.extend([first, first + shares.threads - 1]);
+        }
         let next = body.out.label();
         if first > done {
             // Those before the warp it starts at take no step.
@@ -319,7 +325,7 @@ pub(super) fn write(loops: &Loops, target: TargetSm, device: Parallelism) -> Res
         shares.lanes.saturating_mul(folds.saturating_add(combined.saturating_mul(steps)))
     });
     let turns = turns.max().unwrap_or(0);
-    Ok(Written { body: body.out.text, registers, params, steps, turns })
+    Ok(Written { body: body.out.text, registers, params, steps, turns, fold_edges })
 }
 
 /// The body of a kernel of one block that takes each of `phases` in turn, a barrier between them: each phase's parts
@@ -396,7 +402,8 @@ pub(super) fn write_phases(phases: &Phases, target: TargetSm, device: Parallelis
         each.max().unwrap_or(0)
     });
     let turns = turns.fold(0u64, u64::saturating_add);
-    Ok(Written { body: body.out.text, registers, params, steps, turns })
+    // All phases execute in one block.
+    Ok(Written { body: body.out.text, registers, params, steps, turns, fold_edges: Vec::new() })
 }
 
 /// The largest number that comes up in `part`'s indices.

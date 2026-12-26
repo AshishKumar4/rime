@@ -1783,6 +1783,7 @@ impl Audit<'_> {
             (0..3).all(|axis| {
                 let (nth, count) = (origin[axis] / cluster[axis], grid[axis] / cluster[axis]);
                 nth + 1 < CLUSTERS_PER_AXIS || nth + 1 == count
+                    || (axis == 0 && self.kernel.body.fold_blocks.binary_search(&origin[0]).is_ok())
             })
         };
         let apart = self.abi.scratch_specs.is_empty() || plan.launch.track_scratch_races;
@@ -1977,15 +1978,28 @@ impl Audit<'_> {
         {
             return Ok(None);
         }
+        // A fused loop can put an entire warp reduction between two
+        // arbitrarily large pointwise parts. Execute its boundary CTAs
+        // as well as the usual samples. The same coverage checker still
+        // demands every synchronization site, with run_along for any miss.
         let along = |axis: usize| -> Vec<u32> {
-            let count = grid[axis] / cluster[axis];
-            (0..count)
-                .filter(|i| match clusters {
-                    Clusters::Sampled(per_axis) => run_all_clusters || *i + 1 < per_axis || *i + 1 == count,
-                    Clusters::Along(whole) => axis == whole || *i == 0,
-                })
-                .map(|i| i * cluster[axis])
-                .collect()
+            let stride = cluster[axis];
+            let count = grid[axis] / stride;
+            match clusters {
+                Clusters::Sampled(per_axis) if !run_all_clusters && count > per_axis => {
+                    let mut starts: Vec<_> = (0..per_axis - 1).map(|i| i * stride).collect();
+                    if axis == 0 {
+                        let blocks = self.kernel.body.fold_blocks.iter().copied().take_while(|&block| block < grid[0]);
+                        starts.extend(blocks.map(|block| block / stride * stride));
+                    }
+                    starts.push((count - 1) * stride);
+                    starts.sort_unstable();
+                    starts.dedup();
+                    starts
+                }
+                Clusters::Along(whole) if axis != whole => vec![0],
+                _ => (0..count).map(|i| i * stride).collect(),
+            }
         };
         let (xs, ys, zs) = (along(0), along(1), along(2));
         let every = [&xs, &ys, &zs]
