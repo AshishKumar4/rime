@@ -3465,6 +3465,11 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
             let bar = q_bars_off + stage * 8;
             body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {bar}], 1;"));
         }
+        // Scratch: the barriers' initialization made visible to the copies' completions (`fence.mbarrier_init`) unless
+        // `RIME_NO_INIT_FENCE` is set.
+        if std::env::var("RIME_NO_INIT_FENCE").is_err() {
+            body.push("@%p_w0 fence.mbarrier_init.release.cluster;".into());
+        }
         body.extend([
             "fence.proxy.async.shared::cta;".into(),
             "bar.sync 0;".into(),

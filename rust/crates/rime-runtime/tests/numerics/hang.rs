@@ -186,6 +186,25 @@ fn one_backward() {
         eprintln!("key barrier at 512: {} uses", text.matches("[%r_smem32 + 512]").count());
         kernel.ptx_text = text;
     }
+    // `INVAL` `1`: the CTA meets before it returns, and thread 0 invalidates the barriers it initialized.
+    if variant("INVAL") {
+        let inits: Vec<String> = kernel
+            .ptx_text
+            .lines()
+            .filter(|l| l.contains("mbarrier.init"))
+            .filter_map(|l| l.split('[').nth(1).and_then(|rest| rest.split(']').next()).map(str::to_string))
+            .collect();
+        let mut out = Vec::new();
+        for line in kernel.ptx_text.lines() {
+            if line.trim() == "ret;" {
+                out.push("bar.sync 0;".to_string());
+                out.extend(inits.iter().map(|at| format!("@%p_w0 mbarrier.inval.shared::cta.b64 [{at}];")));
+            }
+            out.push(line.to_string());
+        }
+        kernel.ptx_text = out.join("\n");
+        eprintln!("barriers invalidated before the return: {inits:?}");
+    }
     // `UNALIGNED` `1`: every `bar.sync` as `barrier.sync`, which warps may reach at instructions of their own.
     if std::env::var("UNALIGNED").is_ok_and(|unaligned| unaligned == "1") {
         kernel.ptx_text = kernel.ptx_text.replace("bar.sync 0;", "barrier.sync 0;");
