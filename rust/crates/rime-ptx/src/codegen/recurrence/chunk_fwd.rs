@@ -3739,9 +3739,9 @@ mod tests {
     }
 
     /// A packed row's documents through the WY and state launches of a chunk table on every family, against float64
-    /// of each document alone: two batch rows of 150 tokens whose documents start at tokens 40 and 130 (the first
-    /// continuing the row's entering state), each document starting a chunk of its own (`[0, 40)`, `[40, 104)`,
-    /// `[104, 130)`, `[130, 150)`) and a table entry past the row's last chunk of no tokens at the row's end
+    /// of each document alone. Two rows of 214 tokens continue their entering states, start a three-chunk
+    /// document at token 40 (refilling a two-stage ring from a nonzero offset), then another at token 194.
+    /// The table includes an extra chunk of no tokens at the row's end
     /// (`[T, 0, 0, 0]`), its entering state on the tape zero; each chunk's decays a head's, cumulative from its first
     /// token. `W` and `U` are each chunk's own, each chunk's entering state the one
     /// its document leaves before it (a document's first chunk's zero), `V_new` and the final state the last
@@ -3753,9 +3753,9 @@ mod tests {
     /// spans multiple value blocks, so each slot is read and written at a nonzero column offset too.
     #[test]
     fn a_packed_rows_documents_each_walk_their_own_chunks() {
-        let (heads, t, dk, dv) = (ROWS, 150usize, 32usize, 128usize);
-        let spans = [(0usize, 40usize), (40, 64), (104, 26), (130, 20)];
-        let starts_document = [false, true, false, true];
+        let (heads, t, dk, dv) = (ROWS, 214usize, 32usize, 128usize);
+        let spans = [(0usize, 40usize), (40, 64), (104, 64), (168, 26), (194, 20)];
+        let starts_document = [false, true, false, false, true];
         let table_chunks = spans.len() + 1;
         let mut table = Vec::new();
         for _ in 0..BATCH {
@@ -3828,8 +3828,8 @@ mod tests {
             // the second's final.
             let given = 2usize;
             let ordered = [
-                [(2, 1), (3, 0), (-1, 2), (3, 0), (-1, 0)],
-                [(1, 1), (0, 0), (-1, 2), (4, 0), (-1, 0)],
+                [(2, 1), (3, 0), (-1, 0), (-1, 2), (3, 0), (-1, 0)],
+                [(1, 1), (0, 0), (-1, 0), (-1, 2), (4, 0), (-1, 0)],
             ];
             let given_states: Vec<f32> = (0..BATCH * given * HEADS * dk * dv).map(|_| (draw() - 0.5) as f32).collect();
             let slot_at =
@@ -3846,8 +3846,8 @@ mod tests {
                 let held = if independent { table_chunks } else { 2 };
                 let row_forks = if independent {
                     [
-                        [(2, 1), (1, 0), (-1, 3), (0, 4), (-1, 0)],
-                        [(1, 1), (0, 0), (-1, 3), (2, 4), (-1, 0)],
+                        [(2, 1), (1, 0), (-1, 0), (-1, 4), (0, 5), (-1, 0)],
+                        [(1, 1), (0, 0), (-1, 0), (-1, 4), (2, 5), (-1, 0)],
                     ]
                 } else {
                     ordered
