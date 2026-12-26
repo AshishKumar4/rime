@@ -5,6 +5,7 @@
 //! says so ([`Ends`]). Memory is read on a second stream, which waits for nothing but what it reads.
 
 use std::any::Any;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::Builder;
@@ -18,7 +19,7 @@ use rime_pjrt::program::{Binary, Shape, Space};
 use rime_pjrt::{Backend, Element, Error};
 use rime_runtime::cuda_core::{Context, DeviceAllocation, DriverError, RawDeviceBuffer, sys};
 use rime_runtime::{BufferContract, BufferDType, Gpu, Graph, Host, RuntimeError, Scalar, Staging, Step, Stream, Tensor};
-use rime_runtime::{Collective, Communicator, CommunicatorId, Index, Kernel as LoadedKernel, Ragged, Reduction, Value};
+use rime_runtime::{Cancellation, Collective, Communicator, CommunicatorId, Index, Kernel as LoadedKernel, Ragged, Reduction, Value};
 use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
 /// The PTX that every driver takes which `rime-runtime` runs on, those of CUDA 13.
@@ -403,6 +404,8 @@ struct Part {
     device: Arc<Device>,
     /// `None` where there is nothing to do.
     graph: Option<Mutex<Graph>>,
+    /// Available without locking the graph being submitted.
+    cancel: Option<Cancellation>,
     /// What it exchanges tensors through.
     joined: Vec<Communicator>,
     /// For each argument of the graph, the argument or result of the program that it is.
@@ -420,15 +423,26 @@ fn transfers_in(steps: &[Operation]) -> bool {
 }
 
 /// A run's transfers, as the runtime calls its host.
-struct Through<'t>(&'t dyn Transfers);
+struct Through<'t> {
+    transfers: &'t dyn Transfers,
+    failure: Cell<Option<Error>>,
+}
+
+impl Through<'_> {
+    fn failed(&self, why: Error) -> String {
+        let message = why.message.clone();
+        self.failure.set(Some(why));
+        message
+    }
+}
 
 impl Host for Through<'_> {
     fn send(&self, channel: i64, bytes: &[u8]) -> Result<(), String> {
-        self.0.send(channel, bytes).map_err(|why| why.message)
+        self.transfers.send(channel, bytes).map_err(|why| self.failed(why))
     }
 
     fn receive(&self, channel: i64, into: &mut [u8]) -> Result<(), String> {
-        self.0.receive(channel, into).map_err(|why| why.message)
+        self.transfers.receive(channel, into).map_err(|why| self.failed(why))
     }
 }
 
@@ -507,7 +521,8 @@ impl Part {
         };
         // Its constants and workspace are then there for the other stream.
         stream.synchronize().map_err(failed)?;
-        Ok(Self { device, graph, joined: joined.into_values().collect(), given, code_bytes })
+        let cancel = graph.as_ref().and_then(|graph| lock(graph).cancellation());
+        Ok(Self { device, graph, cancel, joined: joined.into_values().collect(), given, code_bytes })
     }
 }
 
@@ -862,16 +877,29 @@ impl Part {
     fn start(&self, arguments: &[&Tensor], run: &Run) -> Result<Event, Error> {
         let mut stream = lock(&self.device.work);
         if let Some(graph) = &self.graph {
-            let through = run.transfers.as_deref().map(Through);
+            let through = run.transfers.as_deref().map(|transfers| Through { transfers, failure: Cell::default() });
             let host = through.as_ref().map(|through| through as &dyn Host);
-            stream.replay_with(&mut lock(graph), arguments, host).map_err(failed)?;
+            stream.replay_with(&mut lock(graph), arguments, host)
+                .map_err(|why| through.and_then(|host| host.failure.take()).unwrap_or_else(|| failed(why)))?;
         }
         self.device.end_of(&mut stream, &run.after)
     }
 }
 
 fn abort(parts: &[Part]) {
+    Cancellation::stop_all(parts.iter().filter_map(|part| part.cancel.as_ref()));
     parts.iter().flat_map(|part| &part.joined).for_each(Communicator::abort);
+}
+
+/// The graph's references, including the tables peers can still address,
+/// must survive until every stream has retired the failed submission.
+fn drain(parts: &[Part]) -> Result<(), Error> {
+    let mut result = Ok(());
+    for part in parts {
+        let stopped = lock(&part.device.work).synchronize().map_err(failed);
+        result = result.and(stopped);
+    }
+    result
 }
 
 /// One in-flight submission across independently enqueuing ranks. No stream
@@ -986,7 +1014,14 @@ impl CudaProgram {
                 Err(_) => batch.fail(Error::unavailable("a device's launch thread has ended")),
             }
         }
-        lock(&batch.ready).1.clone().map_or(Ok(events), Err)
+        let (left, failure) = lock(&batch.ready).clone();
+        if let Some(why) = failure {
+            if left == 0 {
+                drain(&self.parts)?;
+            }
+            return Err(why);
+        }
+        Ok(events)
     }
 }
 
@@ -1007,8 +1042,13 @@ impl Loaded for CudaProgram {
         // A device that starts waits for those that do not, so none does before all can.
         let ready = self.parts.iter().zip(&runs).map(|(part, run)| Ok((part, part.ready(run)?, run)));
         let ready = ready.collect::<Result<Vec<_>, Error>>()?;
-        ready.into_iter().map(|(part, arguments, run)| part.start(&arguments, run))
-            .collect::<Result<_, _>>().inspect_err(|_| abort(&self.parts))
+        let started = ready.into_iter().map(|(part, arguments, run)| part.start(&arguments, run))
+            .collect::<Result<_, _>>();
+        if started.is_err() {
+            abort(&self.parts);
+            drain(&self.parts)?;
+        }
+        started
     }
 
     fn code_bytes(&self) -> usize {
@@ -1031,7 +1071,7 @@ mod tests {
     #[ignore = "uses two devices and the stand-in NCCL's host capture"]
     fn host_controlled_collective_ranks_start_together() {
         let cuda = Cuda::open().unwrap();
-        for fail in [false, true] {
+        for fail in [false, true, false] {
             let id = CommunicatorId::new().unwrap();
             let devices = cuda.devices[..2].to_vec();
             let built = Room::run(devices, |peer, device| {
@@ -1047,8 +1087,8 @@ mod tests {
                 step.collective(&world, max, &[(more, flag)]).map_err(failed)?;
                 step.repeat_while(flag, |step| {
                     if fail && own == 1 {
-                        // No callback is supplied. Rank zero may already be
-                        // waiting for the next collective when this fails.
+                        // Rank zero may already be waiting for the next
+                        // collective when this callback fails.
                         step.transfer(7, None, true)?;
                     }
                     step.collective(&world, Collective::AllReduce(Reduction::Sum), &[(value, value)])?;
@@ -1062,7 +1102,8 @@ mod tests {
                 let graph = gpu.compile_among(&mut stream, step, exchange).map_err(failed)?;
                 stream.synchronize().map_err(failed)?;
                 let part = Part {
-                    device, graph: Some(Mutex::new(graph)), joined: vec![world], given: Vec::new(), code_bytes: 0,
+                    device, cancel: graph.cancellation(), graph: Some(Mutex::new(graph)), joined: vec![world],
+                    given: Vec::new(), code_bytes: 0,
                 };
                 Ok((part, total))
             }).unwrap();
@@ -1079,6 +1120,11 @@ mod tests {
                 part.joined[0].status().unwrap();
             }
             if fail {
+                let mut given = runs();
+                let failed = Arc::new(FailSend::default());
+                given[1].transfers = Some(failed.clone());
+                assert_eq!(program.run(given).err().unwrap().code, rime_pjrt::Code::InvalidArgument);
+                assert_eq!(*lock(&failed.channel), Some(7));
                 assert!(program.run(runs()).is_err());
                 for part in &*program.parts {
                     assert!(part.joined[0].status().is_err());
@@ -1094,6 +1140,22 @@ mod tests {
                     assert_eq!(received, [2]);
                 }
             }
+        }
+    }
+
+    #[derive(Default)]
+    struct FailSend {
+        channel: Mutex<Option<i64>>,
+    }
+
+    impl Transfers for FailSend {
+        fn send(&self, channel: i64, _: &[u8]) -> Result<(), Error> {
+            *lock(&self.channel) = Some(channel);
+            Err(Error::invalid("the designated transfer failed"))
+        }
+
+        fn receive(&self, _: i64, _: &mut [u8]) -> Result<(), Error> {
+            unreachable!()
         }
     }
 
@@ -1461,7 +1523,7 @@ mod tests {
             let (all_rows, all_out, all_index) = ("tensor<16x2xi32>", "tensor<64x2xi32>", "tensor<32xi32>");
             let split = |rank: usize| if rank == 2 { "<@mesh, [{\"d\"}, {}]>" } else { "<@mesh, [{\"d\"}]>" };
             let given = [2, 2, 1, 1, 1, 1].map(split).join(", ");
-            let program = format!(
+            let module = |before: &str, after: &str| format!(
                 "\"builtin.module\"() ({{
                    \"sdy.mesh\"() <{{mesh = #sdy.mesh<[\"d\"=4]>, sym_name = \"mesh\"}}> : () -> ()
                    \"func.func\"() <{{sym_name = \"main\", function_type = ({all_rows}, {all_out}, {all_index}, {all_index}, \
@@ -1471,9 +1533,11 @@ mod tests {
                        in_shardings = #sdy.sharding_per_value<[{given}]>, manual_axes = #sdy<manual_axes{{\"d\"}}>,
                        out_shardings = #sdy.sharding_per_value<[{landed}]>}}> ({{
                        ^bb0(%rp: {part}, %op: {out}, %ap: {index}, %bp: {index}, %cp: {index}, %dp: {index}):
+                       {before}
                        %z = \"stablehlo.custom_call\"(%rp, %op, %ap, %bp, %cp, %dp) <{{api_version = 4 : i32,
                          backend_config = {{channel_id = 1 : i64, replica_groups = dense<[[0, 1, 2, 3]]> : tensor<1x4xi64>}},
                          call_target_name = \"ragged_all_to_all\"}}> : ({part}, {out}, {index}, {index}, {index}, {index}) -> {out}
+                       {after}
                        \"sdy.return\"(%z) : ({out}) -> ()
                      }}) : ({all_rows}, {all_out}, {all_index}, {all_index}, {all_index}, {all_index}) -> {all_out}
                      \"func.return\"(%y) : ({all_out}) -> ()
@@ -1483,7 +1547,7 @@ mod tests {
             );
             let client = Client::new(Box::new(Cuda::open().expect("devices")));
             let options = [0x1a, 7, 0x28, 4, 0x60, 1, 0x90, 1, 1];
-            let program = client.compile(program.as_bytes(), &options).expect("a program");
+            let program = client.compile(module("", "").as_bytes(), &options).expect("a program");
             let start = |d: usize, i: usize| ((d + 2 * i) % 3) as i32;
             let size = |d: usize, i: usize| ((d + i) % 3) as i32;
             let land = |d: usize, i: usize| ((d * EACH + i % EACH) * 2) as i32;
@@ -1505,7 +1569,28 @@ mod tests {
                     given.push(indices(device, of));
                 }
             }
-            let ended = program.execute(&given.iter().collect::<Vec<_>>(), &[], &[]).expect("a run");
+            // An interrupted sender cannot strand a peer waiting at either
+            // barrier. A different program then takes the same buffers again.
+            let send = |value: &str, ty: &str, channel: u32| format!(
+                "%token{channel} = \"stablehlo.create_token\"() : () -> !stablehlo.token
+                 %sent{channel} = \"stablehlo.send\"({value}, %token{channel}) <{{
+                   channel_handle = #stablehlo.channel_handle<handle = {channel}, type = 2>, is_host_transfer = true
+                 }}> : ({ty}, !stablehlo.token) -> !stablehlo.token"
+            );
+            let interrupted = module(&send("%rp", part, 3), &send("%z", out, 4));
+            let interrupted = client.compile(interrupted.as_bytes(), &options).unwrap();
+            let given: Vec<_> = given.iter().collect();
+            let fail = Arc::new(FailSend::default());
+            let mut hosts: Vec<Arc<dyn Transfers>> = (0..4).map(|_| {
+                Arc::new(Recorder { sent: Mutex::new(Vec::new()) }) as Arc<dyn Transfers>
+            }).collect();
+            hosts[1] = fail.clone();
+            let outcome = interrupted.execute(&given, &[], &hosts);
+            assert_eq!(outcome.err().unwrap().code, rime_pjrt::Code::InvalidArgument);
+            assert_eq!(*lock(&fail.channel), Some(3));
+            assert!(interrupted.execute(&given, &[], &hosts).is_err());
+            drop(interrupted);
+            let ended = program.execute(&given, &[], &[]).expect("a run");
             for (to, (results, end)) in ended.into_iter().enumerate() {
                 end.wait().expect("results");
                 let mut want = vec![-1; landing * 2];
