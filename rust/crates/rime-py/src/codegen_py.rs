@@ -467,6 +467,7 @@ fn codegen_emit_attention_ptx<'py>(
             other => return Err(val_err(format!("unknown attention precision {other:?}"))),
         },
         split_grads: false,
+        separate_dq: false,
     };
     // A forward's query prologue (its norm and rotation of the queries); a backward's pullback of the rotations.
     let rotation = match rope {
@@ -2022,6 +2023,7 @@ fn codegen_emit_router_ptx<'py>(
         excluded_group_score_bits: excluded_group_score.map(|v| (v as f32).to_bits()),
         weight_sum_epsilon_bits: (weight_sum_epsilon as f32).to_bits(),
         weight_sum_min_bits: (weight_sum_min as f32).to_bits(),
+        atomic_counts: false,
     };
     let generated = emit_router_ptx_with_options(spec, opts, facts)
         .map_err(|err| emit_err("router", err))?;
@@ -2903,11 +2905,11 @@ fn codegen_plan_attention_launch<'py>(
     // What a backward makes (`BackwardMakes`): a delta call's `D` alone where it names its form, else the queries'
     // gradient alone or every gradient.
     let makes = match delta_form {
-        None => BackwardMakes { key_grads: !dq_only, query_grads: true, delta_of_output: false, adds_query_grads: true, ordered_band: false },
+        None => BackwardMakes { key_grads: !dq_only, query_grads: true, bias_grads: false, delta_of_output: false, adds_query_grads: true, ordered_band: false },
         Some("products") => {
-            BackwardMakes { key_grads: false, query_grads: false, delta_of_output: false, adds_query_grads: false, ordered_band: false }
+            BackwardMakes { key_grads: false, query_grads: false, bias_grads: false, delta_of_output: false, adds_query_grads: false, ordered_band: false }
         }
-        Some("output") => BackwardMakes { key_grads: false, query_grads: false, delta_of_output: true, adds_query_grads: false, ordered_band: false },
+        Some("output") => BackwardMakes { key_grads: false, query_grads: false, bias_grads: false, delta_of_output: true, adds_query_grads: false, ordered_band: false },
         Some(other) => return Err(val_err(format!("unknown attention delta_form {other:?}"))),
     };
     let req = AttentionPlanRequest {
