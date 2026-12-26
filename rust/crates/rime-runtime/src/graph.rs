@@ -136,12 +136,8 @@ impl Layout {
         Ok(())
     }
 
-    fn is_argument(&self, slot: usize) -> bool {
-        self.slots[slot].argument.is_some()
-    }
-
     fn uses_arguments(&self, node: &Node) -> bool {
-        (node.accesses.iter()).any(|access| self.is_argument(access.tensor))
+        node.accesses.iter().any(|access| Slot::argument_root(&self.slots, access.tensor).is_some())
     }
 
     fn fill(&self, context: &Context, slot: usize, byte: u8, span: Option<(u64, u64)>) -> sys::CUgraphNodeParams {
@@ -156,7 +152,7 @@ impl Layout {
 }
 
 /// Checks that two ranges of memory, one of which is written, share none of it.
-fn apart((a, a_bytes): (u64, u64), (b, b_bytes): (u64, u64)) -> Result<(), RuntimeError> {
+pub(crate) fn apart((a, a_bytes): (u64, u64), (b, b_bytes): (u64, u64)) -> Result<(), RuntimeError> {
     if a < b + b_bytes && b < a + a_bytes {
         return Err(RuntimeError::Buffers(format!(
             "of {a_bytes} bytes at {a:#x} and {b_bytes} bytes at {b:#x}, which overlap, one is written"
@@ -307,7 +303,7 @@ impl StepPlan {
         let mut used = Vec::new();
         let mut places = vec![None; slots.len()];
         for node in &frame.nodes {
-            let mut accesses = node.accesses.clone();
+            let mut accesses = crate::step::of_whole(&node.accesses, slots);
             for access in &mut accesses {
                 let slot = access.tensor;
                 access.tensor = *places[slot].get_or_insert_with(|| {
@@ -1084,7 +1080,7 @@ fn collective_slots(slots: &[Slot], frame: &Frame, found: &mut [bool]) {
         match &node.action {
             Action::Collective { pairs, .. } => {
                 for slot in pairs.iter().flat_map(|pair| [pair.from, pair.to]) {
-                    found[slots[slot].within.map_or(slot, |(of, _)| of)] = true;
+                    found[Slot::root(slots, slot)] = true;
                 }
             }
             Action::Loop { body, .. } => collective_slots(slots, body, found),
@@ -1187,12 +1183,13 @@ struct Builder<'a> {
 }
 
 impl Builder<'_> {
-    /// Step already records view accesses against their root, including through nested views.
+    /// Register each node against the argument whose relocation changes it, including through nested views.
     fn remember(&mut self, node: &Node, added: sys::CUgraphNode, patch: Patch) {
         let nth = self.uses.len();
         for access in &node.accesses {
-            let users = &mut self.users[access.tensor];
-            if self.layout.is_argument(access.tensor) && users.last() != Some(&nth) {
+            let Some(root) = Slot::argument_root(&self.layout.slots, access.tensor) else { continue };
+            let users = &mut self.users[root];
+            if users.last() != Some(&nth) {
                 users.push(nth);
             }
         }

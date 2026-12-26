@@ -1115,6 +1115,23 @@ impl Words {
             Pattern::Split { end } => (u128::from(i) * u128::from(end) / u128::from((self.count - 1).max(1))) as u32,
         })
     }
+
+    /// A PTX register need not have the stride of the operand. Consecutive 32-bit words can be
+    /// read as a pair and the high half of an eight-byte integer is zero.
+    fn load(self, stride: u32, offset: u64, bytes: u32) -> Option<u64> {
+        let mut value = 0;
+        let mut read = 0;
+        while read < bytes {
+            let at = offset + u64::from(read);
+            let word = self.get(at / u64::from(stride))?;
+            let first = (at % u64::from(stride)) as u32;
+            let take = (stride - first).min(bytes - read);
+            let part = u64::from(word) >> (first * 8);
+            value |= crate::codegen::semantics::low(take * 8, part) << (read * 8);
+            read += take;
+        }
+        Some(value)
+    }
 }
 
 /// What the kernel finds in one global buffer.
@@ -1242,11 +1259,11 @@ impl Launch {
     }
 
     /// The `i`th integer of those `bytes` wide from `at`; `None` where the buffer holds tensor data.
-    fn word(&self, at: u64, i: usize, bytes: u32) -> Option<u32> {
+    fn word(&self, at: u64, i: usize, bytes: u32) -> Option<u64> {
         let (buffer, offset) = self.place(at, 0)?;
         let buffer = &self.buffers[buffer];
-        let element = (offset - buffer.first as usize + i * bytes as usize) / buffer.word_bytes as usize;
-        buffer.words.as_ref()?.get(element as u64)
+        let offset = offset as u64 - buffer.first + i as u64 * u64::from(bytes);
+        buffer.words?.load(buffer.word_bytes, offset, bytes)
     }
 }
 
@@ -5551,7 +5568,7 @@ impl<'a> Machine<'a> {
         for (i, &reg) in dst.iter().enumerate() {
             for lane in lanes(mask) {
                 let word = at[lane].and_then(|at| self.launch.word(at, i, bytes));
-                regs.compute(lane, word.map_or(loaded(pc, bytes), |word| Val::known(word.into())));
+                regs.compute(lane, word.map_or(loaded(pc, bytes), Val::known));
             }
             regs.put(reg, mask, Out::Row);
         }
@@ -6244,6 +6261,18 @@ fn matrix_spans(of: Matrix, (rows, k): (u32, u32), bits: u32, by_row: bool) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steering_loads_at_wide_offsets_observe_the_operand_stride() {
+        let count = (1u64 << 32) + 3;
+        let indices = Words { count, pattern: Pattern::Index };
+        let last_pair = (count - 2) * 4;
+        assert_eq!(indices.load(4, last_pair, 8), Some(2 << 32 | 1));
+        assert_eq!(indices.load(4, last_pair + 4, 8), None);
+        let groups = Words { count, pattern: Pattern::Split { end: count * 3 } };
+        assert_eq!(groups.load(8, (count - 1) * 8, 8), Some(9));
+        assert_eq!(groups.load(8, (count - 1) * 8 + 4, 4), Some(0));
+    }
 
     /// Every byte that a tensor core reads of an operand is one the audit asks about, and no more than 8 rows' worth of an
     /// atom besides.

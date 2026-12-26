@@ -834,7 +834,7 @@ fn launch(
 
 impl Part {
     /// What its graph is to run on, which is then ready for it.
-    fn ready<'r>(&self, Run { inputs, outputs, after, .. }: &'r Run) -> Result<Vec<&'r Tensor>, Error> {
+    fn arguments<'r>(&self, Run { inputs, outputs, after, .. }: &'r Run) -> Result<Vec<&'r Tensor>, Error> {
         if let Some(Err(why)) = after.iter().filter_map(Event::outcome).find(Result::is_err) {
             return Err(why);
         }
@@ -848,9 +848,6 @@ impl Part {
             let memory = memory.ok_or_else(|| Error::internal("a buffer is not of this plugin"))?;
             let tensor = memory.tensor.as_ref();
             arguments.push(tensor.ok_or_else(|| Error::internal("a buffer has no memory"))?);
-        }
-        if let Some(graph) = &self.graph {
-            lock(graph).ready(&arguments).map_err(failed)?;
         }
         Ok(arguments)
     }
@@ -869,14 +866,26 @@ impl Part {
 
 impl Loaded for CudaProgram {
     fn run(&self, runs: Vec<Run>) -> Result<Vec<Event>, Error> {
-        let _order = (self.parts.len() > 1).then(|| lock(&self.order));
+        // Only peers need a preflight before any stream starts. A single replay binds once under
+        // its stream lock, so another caller cannot move its arguments between binding and launch.
+        if let ([part], [run]) = (&self.parts[..], &runs[..]) {
+            part.start(&part.arguments(run)?, run.transfers.as_deref())?;
+            return Ok(vec![part.device.end_of(&mut lock(&part.device.work), &run.after)?]);
+        }
+        let _order = lock(&self.order);
         let all = || self.parts.iter().zip(&runs);
         // A device that starts waits for those that do not, so none does before all can.
-        let ready: Vec<Vec<&Tensor>> = all().map(|(part, run)| part.ready(run)).collect::<Result<_, _>>()?;
+        let ready: Vec<Vec<&Tensor>> = all().map(|(part, run)| {
+            let arguments = part.arguments(run)?;
+            if let Some(graph) = &part.graph {
+                lock(graph).ready(&arguments).map_err(failed)?;
+            }
+            Ok(arguments)
+        }).collect::<Result<_, Error>>()?;
         let start = |(part, (arguments, run)): (&Part, (&Vec<&Tensor>, &Run))| part.start(arguments, run.transfers.as_deref());
         let starts = || self.parts.iter().zip(ready.iter().zip(&runs));
         // Devices that wait for the host in their runs start at once, as they may wait for each other too.
-        let started = if self.parts.len() > 1 && self.parts.iter().any(|part| part.transfers) {
+        let started = if self.parts.iter().any(|part| part.transfers) {
             std::thread::scope(|scope| {
                 let started: Vec<_> = starts().map(|part| scope.spawn(move || start(part))).collect();
                 let joined = started.into_iter().map(|started| started.join());

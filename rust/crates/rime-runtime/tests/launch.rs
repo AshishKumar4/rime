@@ -498,6 +498,25 @@ fn a_loop_rebinds_views_after_a_rejected_replay() {
         words[2 * stride as usize..].fill(value);
         gpu.from_host(&mut stream, BufferDType::U32, &dims, &words).unwrap()
     });
+    // Sibling views are one dependency in the plan but remain separate ranges for CUDA.
+    for offset in [1, 2] {
+        let mut copy = Step::new();
+        let root = copy.argument(BufferDType::U32, &[4 * stride]).unwrap();
+        let mut view = |start| copy.within(root, start, BufferDType::U32, &[2 * stride]).unwrap();
+        let (left, right) = (view(0), view(offset * rime_graph::ALIGN));
+        copy.copy(left, right).unwrap();
+        let mut copied = gpu.compile(&mut stream, copy).unwrap();
+        let words: Vec<_> = (0..4 * stride as u32).collect();
+        let root = gpu.from_host(&mut stream, BufferDType::U32, &[4 * stride], &words).unwrap();
+        let result = stream.replay_with(&mut copied, &[&root], None);
+        if offset == 1 {
+            assert!(matches!(result, Err(RuntimeError::Buffers(_))));
+        } else {
+            result.unwrap();
+            let after = root.to_host::<u32>(&mut stream).unwrap();
+            assert_eq!(after, words[..2 * stride as usize].repeat(2));
+        }
+    }
     for (nth, &value) in [2u32, 2, 7].iter().enumerate() {
         let from = &runs[usize::from(nth == 2)];
         stream.replay_with(&mut graph, &[from, &to], None).unwrap();

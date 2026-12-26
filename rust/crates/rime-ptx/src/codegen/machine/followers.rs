@@ -435,7 +435,7 @@ impl<'a> Followers<'a> {
                     let word = |run: &Run<'_>, by: u64| run.launch.word(reach.at[lane].wrapping_add(by), i, bytes);
                     match (word(&self.lead, 0), word(&self.runs[run], by)) {
                         (Some(ours), Some(theirs)) => {
-                            let by = u64::from(theirs).wrapping_sub(ours.into());
+                            let by = theirs.wrapping_sub(ours);
                             same &= *found.get_or_insert(by) == by;
                         }
                         (ours, theirs) => same &= ours == theirs,

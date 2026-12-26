@@ -72,6 +72,17 @@ pub(crate) struct Slot {
     pub(crate) within: Option<(usize, u64)>,
 }
 
+impl Slot {
+    pub(crate) fn root(slots: &[Self], slot: usize) -> usize {
+        slots[slot].within.map_or(slot, |(root, _)| root)
+    }
+
+    pub(crate) fn argument_root(slots: &[Self], slot: usize) -> Option<usize> {
+        let root = Self::root(slots, slot);
+        slots[root].argument.as_ref().map(|_| root)
+    }
+}
+
 /// Operations that run in one graph: the step's, or one turn of a loop's.
 #[derive(Clone)]
 pub(crate) struct Frame {
@@ -92,7 +103,7 @@ impl Frame {
 
 #[derive(Clone)]
 pub(crate) struct Node {
-    /// What it does with each slot.
+    /// Keep the original ranges for alias checks. Only scheduling and liveness merge views.
     pub(crate) accesses: Vec<Access>,
     pub(crate) action: Action,
 }
@@ -260,11 +271,11 @@ fn scratch_accesses(views: &[(ScratchView, bool)], slots: &[Slot]) -> Vec<Access
 
 /// `accesses`, what each does with a view ([`Step::within`]) done with the slot it is of: of which a write keeps the
 /// rest. What one does with a view and another with the slot it is of, or with another view of it, is one access.
-fn of_whole(accesses: Vec<Access>, slots: &[Slot]) -> Vec<Access> {
+pub(crate) fn of_whole(accesses: &[Access], slots: &[Slot]) -> Vec<Access> {
     let of = |access: &Access| slots[access.tensor].within.map(|(of, _)| of);
     let viewed: Vec<usize> = accesses.iter().filter_map(of).collect();
     let mut found: Vec<Access> = Vec::with_capacity(accesses.len());
-    for Access { tensor, kind } in accesses {
+    for &Access { tensor, kind } in accesses {
         let (tensor, kind) = match (slots[tensor].within, kind) {
             (Some((of, _)), AccessKind::Write { .. }) => (of, AccessKind::Write { reads: true, all: false }),
             (Some((of, _)), AccessKind::Read) => (of, AccessKind::Read),
@@ -927,8 +938,7 @@ impl Step {
     }
 
     fn is_argument(&self, slot: usize) -> bool {
-        let root = self.slots[slot].within.map_or(slot, |(root, _)| root);
-        self.slots[root].argument.is_some()
+        Slot::argument_root(&self.slots, slot).is_some()
     }
 
     fn innermost(&mut self) -> &mut Frame {
@@ -938,7 +948,6 @@ impl Step {
     }
 
     fn push(&mut self, accesses: Vec<Access>, action: Action) {
-        let accesses = of_whole(accesses, &self.slots);
         self.innermost().nodes.push(Node { accesses, action });
     }
 
@@ -985,12 +994,12 @@ impl Drop for OpenLoop<'_> {
 fn outside(body: &Frame, slots: &[Slot], runs: bool) -> Vec<Access> {
     let mut found: Vec<Access> = Vec::new();
     for node in &body.nodes {
-        for access in &node.accesses {
+        for access in of_whole(&node.accesses, slots) {
             if slots[access.tensor].frame == body.id && slots[access.tensor].tensor.is_none() {
                 continue;
             }
             let Some(other) = found.iter_mut().find(|other| other.tensor == access.tensor) else {
-                found.push(*access);
+                found.push(access);
                 continue;
             };
             if other.writes() || access.writes() {

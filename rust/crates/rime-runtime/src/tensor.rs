@@ -85,8 +85,14 @@ impl Tensor {
         let bytes = self.storage.len_bytes();
         check_bytes(into.contract, into.storage.len_bytes(), bytes)?;
         let (from, to) = (self.storage.cu_deviceptr(), into.storage.cu_deviceptr());
+        if from != to {
+            crate::graph::apart((from, bytes as u64), (to, bytes as u64))?;
+        }
         let buffers = [(&self.storage, false), (&into.storage, true)];
         stream.submit(self.storage.context(), buffers, (), |raw| {
+            if from == to {
+                return Ok(());
+            }
             // SAFETY: both hold `bytes` bytes, and the submission holds them until the copy is done.
             unsafe { sys::cuMemcpyDtoDAsync_v2(to, from, bytes, raw.cu_stream()) }.result()
         })
