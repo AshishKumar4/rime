@@ -2933,8 +2933,9 @@ fn plan_weight_only_gmm(
     let w_scales_bytes = tile_n * (tile_k / block);
     let raw_stage = a_bytes + w_codes_bytes + w_scales_bytes;
     let active_ctas = if facts.multiprocessors == 0 { 1 } else { facts.multiprocessors };
+    let max_stages = crate::codegen::prefetch::CP_ASYNC_PENDING + 1;
     let (stages, stage_stride_bytes, smem_bytes) =
-        gemm_stage_budget_of(raw_stage, facts.max_smem_bytes, req.requested_stages)?;
+        gemm_stage_budget_bounded(raw_stage, facts.max_smem_bytes, req.requested_stages, max_stages)?;
     Ok(GemmLaunchPlan {
         family: facts.family,
         tile_m,
