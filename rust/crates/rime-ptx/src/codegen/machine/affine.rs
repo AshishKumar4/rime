@@ -4620,20 +4620,8 @@ pub(crate) fn verify_reduction_bounds_sound(
                     is_wide_reg[d as usize] = true;
                 }
             }
-            PtxInst::Scalar { op: sop, dst, .. } if !sop.is_comparison() => {
-                let t = sop.text();
-                let wide = if t.starts_with("cvt.") {
-                    t.contains(".u64.") || t.contains(".s64.") || t.contains(".f64.")
-                } else {
-                    t.contains(".wide.")
-                        || t.ends_with(".u64")
-                        || t.ends_with(".s64")
-                        || t.ends_with(".b64")
-                        || t.ends_with(".f64")
-                };
-                if wide {
-                    is_wide_reg[*dst as usize] = true;
-                }
+            PtxInst::Scalar { op: sop, dst, .. } if sop.result_bits() > 32 => {
+                is_wide_reg[*dst as usize] = true;
             }
             _ => {}
         }
