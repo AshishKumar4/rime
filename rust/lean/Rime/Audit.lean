@@ -948,6 +948,11 @@ def guarantees : List Guarantee := [
       tensors that share a byte, all uses of one are over before any of the other starts; and what is read \
       of a workspace tensor, an operation that writes all of it has written before" },
   { entry := `rime_graph.check.check,
+    proof := `Rime.Graph.accepted_tokens
+    domain := "for all producer-to-consumer chains represented in an accepted plan's accesses, \
+      including zero-byte tokens and joins, each producer finishes before the final consumer starts \
+      whenever starts respect checked waits" },
+  { entry := `rime_graph.check.check,
     proof := `Rime.Graph.accepted_donation
     runs := [`rime_graph.check.overlap]
     domain := "given root accesses for a donated slice and each other old reader, the placer's \
@@ -967,6 +972,12 @@ def guarantees : List Guarantee := [
       of its group are at it and mean the same by it, of a permutation also who gets from whom; an all-reduce \
       leaves one word on all its ranks, and a rank waits for nothing else. That loops end, that all it refuses \
       would get stuck, that what it takes for a permutation is one, and what NCCL and CUDA do are not claimed" },
+  { entry := `rime_graph.ranks.agree,
+    proof := `Rime.Graph.Ranks.accepted_hosted
+    domain := "for every accepted rank schedule and reachable rank state, allowing each launcher to \
+      block on its own submitted event after every step: all ranks are done or a host submission or \
+      device step can advance. Assumes independent launchers, returning local callbacks and collectives \
+      that complete once their participants arrive" },
   -- Stage 5 in-process XLA:GPU library (`rime-xla`):
   { entry := `rime_xla.wire.ArchSuffix.from_u8_opt,
     proof := `Rime.Xla.arch_suffix_from_u8_opt_spec

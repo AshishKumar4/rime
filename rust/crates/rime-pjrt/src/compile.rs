@@ -325,7 +325,10 @@ impl Placer<'_> {
 
     fn workspace(&mut self, shape: &Shape) -> usize {
         let bytes = shape.bytes() as u64;
-        self.add(shape, None, Memory::Workspace { bytes, least: bytes }, Space::Device)
+        // An empty tensor needs no producer to initialize its storage. A
+        // token still has an identity for the waits between its users.
+        let memory = if bytes == 0 { Memory::Elsewhere } else { Memory::Workspace { bytes, least: bytes } };
+        self.add(shape, None, memory, Space::Device)
     }
 
     /// The memory that `value` is in.
@@ -734,7 +737,6 @@ impl Placer<'_> {
             tensor: *tensor,
             kind: AccessKind::Write { reads: false, all: true },
         }));
-        found.retain(|access| self.tensors[access.tensor].shape.bytes() > 0);
         found
     }
 
