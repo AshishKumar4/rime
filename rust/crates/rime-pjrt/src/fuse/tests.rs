@@ -1970,6 +1970,62 @@ fn rows_side_by_side_of_an_argument_are_read_where_they_are() {
     assert_eq!((launched, views.len()), (1, 0));
 }
 
+/// A product whose depth is long against the few tiles of its result sums it in parts on a Blackwell device, each adding
+/// its own into the result as it ends, in whatever order they end; where runs are to agree to the bit, in one part, which
+/// adds nothing into memory. A product that asks for parts there is refused, as is a kernel whose sums have no order.
+#[test]
+fn a_long_product_sums_its_depth_in_one_part_where_runs_are_to_agree() {
+    let on = Target { device: Some(DeviceTarget { sm_count: 148, ..B200 }), devices: vec![0], ..Target::default() };
+    let mut maker = Maker::new(3);
+    let (a, b) = (maker.param(Element::Bf16, &[128, 16384]), maker.param(Element::Bf16, &[16384, 128]));
+    let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
+    let product = maker.op(0, Op::Dot(dot), &[a, b], (Element::F32, &[128, 128]));
+    let program = maker.returns(&[product]);
+    let adds = |deterministic| {
+        let options = Options { deterministic, ..Options::default() };
+        let compiled = compile(program.clone(), &options, &on).expect("a program");
+        let launched = compiled.steps.iter().filter_map(|step| match &step.action {
+            Action::Launch(kernel) => Some(kernel.launches.iter().map(|launch| launch.code.ptx.as_str())),
+            _ => None,
+        });
+        let codes: Vec<&str> = launched.flatten().collect();
+        assert!(!codes.is_empty(), "deterministic {deterministic}: the product is launched");
+        codes.iter().any(|ptx| ptx.contains("red.global.add"))
+    };
+    assert!(adds(false));
+    assert!(!adds(true));
+
+    // A product that asks for parts, and a kernel whose sums have no order to ask for.
+    let refused = |name: &str, attrs: &str| {
+        let (a, b, c) = ("tensor<128x4096xbf16>", "tensor<4096x128xbf16>", "tensor<128x128xf32>");
+        let module = format!(
+            "\"builtin.module\"() ({{
+               \"func.func\"() <{{sym_name = \"main\", function_type = ({a}, {b}) -> {c}}}> ({{
+                 ^bb0(%x: {a}, %y: {b}):
+                 %r = \"stablehlo.composite\"(%x, %y) <{{composite_attributes = {{{attrs}}},
+                   decomposition = @product, name = \"{name}\", version = 1 : i32}}> : ({a}, {b}) -> {c}
+                 \"func.return\"(%r) : ({c}) -> ()
+               }}) : () -> ()
+               \"func.func\"() <{{sym_name = \"product\", function_type = ({a}, {b}) -> {c}, sym_visibility = \"private\"}}> ({{
+                 ^bb0(%x: {a}, %y: {b}):
+                 %r = \"stablehlo.dot_general\"(%x, %y) <{{dot_dimension_numbers = #stablehlo.dot<
+                   lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>}}> : ({a}, {b}) -> {c}
+                 \"func.return\"(%r) : ({c}) -> ()
+               }}) : () -> ()
+             }}) {{mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32}} : () -> ()"
+        );
+        let program = Program::read(module.as_bytes()).expect("a program");
+        let options = Options { deterministic: true, ..Options::default() };
+        compile(program, &options, &on).expect_err("a refusal")
+    };
+    let parts = refused("rime.gemm", "b_layout = \"kn\", requested_splits = 4 : i64");
+    assert_eq!(parts.code, crate::Code::InvalidArgument, "{}", parts.message);
+    assert!(parts.message.contains("in 4 parts"), "{}", parts.message);
+    let unordered = refused("rime.qsa_attention_bwd", "");
+    assert_eq!(unordered.code, crate::Code::Unimplemented, "{}", unordered.message);
+    assert!(unordered.message.contains("rime.qsa_attention_bwd, whose sums have no order"), "{}", unordered.message);
+}
+
 /// A scan whose products take each turn's layer of a stack among the program's arguments is written out turn by turn,
 /// which then reads each layer where it is; one whose stack the program computes stays a loop, its turn one kernel. Both
 /// compute what the loop does.

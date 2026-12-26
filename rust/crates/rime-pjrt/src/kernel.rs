@@ -7,10 +7,12 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use rime_facts::TargetSm;
 use rime_ptx::codegen::abi::FormalKernelAbi;
 use rime_ptx::codegen::tma::BufferContract;
+use rime_fusion::deterministic_splits;
 use rime_xla::XlaError;
 use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
 use rime_xla::loops::{Loops, Phases, Sort, compile_loops, compile_phases, compile_sort};
 use rime_xla::plan::{PlanOutcome, plan_region};
+use rime_xla::schema::{SUMMED_IN_NO_ORDER, SUMMED_IN_PARTS};
 use rime_xla::stage4_gemm::{COMPOSITE_STAGE4_GEMM, GemmWork, stage4_gemm_work};
 use rime_xla::stage4_gemm_ext::COMPOSITE_BATCHED_GEMM;
 use rime_xla::wire::{
@@ -249,6 +251,28 @@ fn wanted(program: &Program, node: &Node) -> Option<Wanted> {
     }
 }
 
+/// Has a product of `name`, one of the composites that may sum its depth in parts each adding into the output as it ends
+/// ([`SUMMED_IN_PARTS`]), sum it in one, as runs that are to agree to the bit need; refuses one that asks for more.
+fn in_one_part(name: &str, attrs: &mut Vec<(String, AttrValue)>) -> Result<(), Error> {
+    let at = attrs.iter().position(|(attr, _)| attr == "requested_splits");
+    let asked = match at.map(|at| &attrs[at].1) {
+        None => Some(0),
+        Some(AttrValue::I64(asked)) => u32::try_from(*asked).ok(),
+        Some(_) => None,
+    };
+    let asked = asked.ok_or_else(|| Error::invalid(format!("{name}: requested_splits of {:?}", at.map(|at| &attrs[at].1))))?;
+    let Some(one) = deterministic_splits(asked) else {
+        let why = format!("{name} asks to sum its depth in {asked} parts, which cannot agree from run to run");
+        return Err(Error::invalid(format!("{why}, where XLA's debug options ask that runs agree (deterministic ops)")));
+    };
+    let one = ("requested_splits".to_owned(), AttrValue::I64(i64::from(one)));
+    match at {
+        Some(at) => attrs[at] = one,
+        None => attrs.push(one),
+    }
+    Ok(())
+}
+
 /// Whether `plan` keeps every tensor stored by rows, as they are here.
 pub(crate) fn stored_by_rows(plan: &RegionPlanResponse) -> bool {
     plan.operand_layouts.iter().chain(&plan.result_layouts).all(|layout| *layout == row_major(layout.len()))
@@ -293,16 +317,24 @@ impl Kernel {
         Ok(Self { name: name.into(), launches: vec![code.into()], scratch: Vec::new(), products: 0.0, turns, updates })
     }
 
-    /// The kernel for `node` on `target`, where Rime has one, as `kernels` found it for the same request before.
+    /// The kernel for `node` on `target`, where Rime has one, as `kernels` found it for the same request before; one that
+    /// sums in one order where runs are to agree to the bit (`deterministic`).
     pub(crate) fn for_node(
         program: &Program,
         node: &Node,
-        target: &DeviceTarget,
+        (target, deterministic): (&DeviceTarget, bool),
         kernels: &Kernels,
     ) -> Result<Found, Error> {
-        let Some(Wanted { name, version, attrs, operands, results }) = wanted(program, node) else {
+        let Some(Wanted { name, version, mut attrs, operands, results }) = wanted(program, node) else {
             return Ok(Found::Nothing(None));
         };
+        // Its kernel's sums differ from run to run, where XLA's debug options ask that runs agree.
+        if deterministic && SUMMED_IN_NO_ORDER.contains(&name.as_str()) {
+            return Ok(Found::Nothing(Some(format!("{name}, whose sums have no order, under deterministic ops"))));
+        }
+        if deterministic && SUMMED_IN_PARTS.contains(&name.as_str()) {
+            in_one_part(&name, &mut attrs)?;
+        }
         let (Some(operands), Some(results)) = (tensors(operands.iter()), tensors(results.iter())) else {
             return Ok(Found::Nothing(Some(format!("{name}, of types no kernel takes"))));
         };

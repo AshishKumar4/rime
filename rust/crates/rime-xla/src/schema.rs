@@ -50,6 +50,14 @@ pub const COMPOSITE_SPLITK_GEMV_MERGE: &str = "rime.splitk_gemv_merge";
 pub const COMPOSITE_LINEAR_CE: &str = "rime.linear_ce";
 pub const COMPOSITE_LINEAR_CE_MERGE: &str = "rime.linear_ce_merge";
 
+/// The composites whose kernels may sum a product's depth in parts (`requested_splits`, 0 where the planner chooses),
+/// each adding its own into the output as it ends, in whatever order they end: in one part, each sum has one order.
+pub const SUMMED_IN_PARTS: [&str; 2] = [COMPOSITE_STAGE4_GEMM, COMPOSITE_GROUPED_TGMM];
+
+/// The composites whose kernels add into their results in whatever order their blocks end, with no order to ask for:
+/// their sums differ from run to run.
+pub const SUMMED_IN_NO_ORDER: [&str; 1] = [COMPOSITE_QSA_ATTENTION_BWD];
+
 // Stage 4 specialized GEMM family.
 pub const COMPOSITE_SYRK: &str = "rime.syrk";
 pub const COMPOSITE_CHAINED_GEMM: &str = "rime.chained_gemm";

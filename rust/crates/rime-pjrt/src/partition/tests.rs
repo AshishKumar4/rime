@@ -785,7 +785,7 @@ fn a_loop_of_layers_gathers_the_next_layer_behind_its_work() {
             if target.device.is_some() {
                 assert!(crate::next::ahead(&mut local)?, "a loop that gathers ahead");
             }
-            finish(local, target, String::new())
+            finish(local, (target, options.deterministic), String::new())
         };
         check_by(&program, &anywhere(), &mut maker, &format!("{layers} layers"), (|_| None, ahead));
     }
