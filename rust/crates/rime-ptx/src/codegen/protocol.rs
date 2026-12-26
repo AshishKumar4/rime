@@ -870,32 +870,94 @@ fn accumulates(program: &Program<'_>, launch: &Launch, abi: &FormalKernelAbi, ta
     spec.needs_initialized && grows_with_operands(spec, abi) && only_reduces_into(program, launch, target.buffer)
 }
 
-/// Whether a scratch's bytes grow with its launch's operands: each factor of its size an operand's extents (`ArgDim`,
-/// `ArgDims`, `CeilDivArgDim`) plus at most one fixed width (an element width up to 16 bytes, or `4 * W` for a fixed
-/// `f32` dimension `W` pinned in an operand's ABI), so that no launch outgrows a fixed size.
+/// Whether a scratch's bytes grow with its launch's operands: either every factor is an operand extent (`ArgDim`,
+/// `ArgDims`) plus at most one fixed element width up to 16 bytes, or the scratch is a validated gathered
+/// query-shared band accumulator (`[Fixed(4 * W), B, (Hq), CeilDivArgDim(Skv, block_kv)]`) whose `CeilDivArgDim`
+/// matches `grid_rules[0]` and whose `W` matches `dims[3]` of a rank-4 F32 `[_, _, 1, W]` band operand.
 fn grows_with_operands(spec: &FormalScratchSpec, abi: &FormalKernelAbi) -> bool {
+    if is_gathered_band_scratch(spec, abi) {
+        return true;
+    }
     let (mut extents, mut widths) = (0, 0);
     for factor in spec.size_factors {
         match factor {
             ScratchFactor::One => {}
-            ScratchFactor::ArgDim { .. }
-            | ScratchFactor::ArgDims { .. }
-            | ScratchFactor::CeilDivArgDim { .. } => extents += 1,
-            ScratchFactor::Fixed(bytes)
-                if bytes <= 16
-                    || (bytes > 0
-                        && bytes.is_multiple_of(4)
-                        && abi
-                            .arg_specs
-                            .iter()
-                            .any(|arg| arg.dims.contains(&DimConstraint::Fixed(bytes / 4)))) =>
-            {
-                widths += 1;
-            }
+            ScratchFactor::ArgDim { .. } | ScratchFactor::ArgDims { .. } => extents += 1,
+            ScratchFactor::Fixed(bytes) if bytes <= 16 => widths += 1,
             _ => return false,
         }
     }
     extents > 0 && widths <= 1
+}
+
+/// Strictly validates the 4-factor per-key-tile gathered band scratch `[Fixed(4 * W), B, (Hq), CeilDivArgDim]`:
+/// - `Fixed(4 * W)` matches `dims[3] == Fixed(W)` of an actual rank-4 F32 operand with `dims[2] == Fixed(1)`
+///   (query-shared band bias `[B|1, H|1, 1, W]`).
+/// - `CeilDivArgDim { arg, dim, div }` has `div > 0`, valid in-rank `(arg, dim)`, and matches `abi.grid_rules[0]`'s
+///   key-tile `CeilDivArgDim { arg, dim, div, .. }`.
+/// - All remaining non-`One` factors are in-rank `ArgDim`s (at least one, for batch / head slices).
+fn is_gathered_band_scratch(spec: &FormalScratchSpec, abi: &FormalKernelAbi) -> bool {
+    use crate::codegen::abi::{GridDimRule, dtype_bit};
+    use crate::codegen::tma::BufferDType;
+
+    let f32_mask = dtype_bit(BufferDType::F32);
+    let mut fixed_bytes: Option<u64> = None;
+    let mut tile_factor: Option<(u8, u8, u32)> = None;
+    let mut arg_dims = 0u32;
+    for factor in spec.size_factors {
+        match factor {
+            ScratchFactor::One => {}
+            ScratchFactor::ArgDim { arg, dim } => {
+                let Some(arg_spec) = abi.arg_specs.get(usize::from(arg)) else {
+                    return false;
+                };
+                if !arg_spec.rank.is_some_and(|rank| dim < rank) {
+                    return false;
+                }
+                arg_dims += 1;
+            }
+            ScratchFactor::CeilDivArgDim { arg, dim, div } => {
+                if tile_factor.is_some() || div == 0 {
+                    return false;
+                }
+                let Some(arg_spec) = abi.arg_specs.get(usize::from(arg)) else {
+                    return false;
+                };
+                if !arg_spec.rank.is_some_and(|rank| dim < rank) {
+                    return false;
+                }
+                tile_factor = Some((arg, dim, div));
+            }
+            ScratchFactor::Fixed(bytes) => {
+                if fixed_bytes.is_some() || bytes == 0 || !bytes.is_multiple_of(4) {
+                    return false;
+                }
+                fixed_bytes = Some(bytes);
+            }
+            _ => return false,
+        }
+    }
+    let (Some(bytes), Some((t_arg, t_dim, t_div))) = (fixed_bytes, tile_factor) else {
+        return false;
+    };
+    if arg_dims == 0 {
+        return false;
+    }
+    let matches_grid_x = matches!(
+        abi.grid_rules[0],
+        GridDimRule::CeilDivArgDim { arg, dim, div, mul }
+            if arg == t_arg && dim == t_dim && div == t_div && mul >= 1
+    );
+    if !matches_grid_x {
+        return false;
+    }
+    let width = bytes / 4;
+    abi.arg_specs.iter().any(|arg| {
+        arg.dtype_mask == f32_mask
+            && arg.rank == Some(4)
+            && arg.dims[2] == DimConstraint::Fixed(1)
+            && arg.dims[3] == DimConstraint::Fixed(width)
+    })
 }
 
 fn scratch_targets(abi: &FormalKernelAbi, scratch_base: usize, abi_wide: bool) -> Vec<ScratchTarget> {
@@ -5318,5 +5380,78 @@ mod tests {
         ] {
             assert!(parse_ptx_body(&[stmt]).is_err(), "{stmt}");
         }
+    }
+
+    #[test]
+    fn gathered_band_scratch_rejects_wrong_width_and_divisor() {
+        use crate::codegen::abi::dtype_bit;
+        use crate::codegen::attention::{
+            AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionSurface, Bias,
+            emit_attention_ptx,
+        };
+        use crate::codegen::tma::BufferDType;
+
+        let kernel = emit_attention_ptx(&AttentionCodegenSpec {
+            symbol: "band_scratch_guard".into(),
+            target_sm: TargetSm::Sm90a,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: 64,
+            block_kv: 64,
+            head_dim: 64,
+            value_dim: 64,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Full,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: SwizzleMode::B128,
+            surface: AttentionSurface {
+                layout: AttentionLayout::Bshd,
+                heads: 4,
+                bias: Some(Bias::Band { width: 48, rows: false, heads: true, queries: false, origin_rows: false }),
+                bias_grads: true,
+                deterministic: true,
+                ..AttentionSurface::default()
+            },
+            kv_splits: 1,
+            packed_heads: 1,
+        })
+        .expect("deterministic query-shared band backward emits");
+        let abi = &kernel.formal_abi;
+        let scratch = &abi.scratch_specs[0];
+        assert!(grows_with_operands(scratch, abi), "valid gathered band scratch must qualify");
+
+        // 1. Wrong Fixed width matching an unrelated non-F32 dim (head_dim = 64 -> 256 B) must be rejected.
+        let mut bad_width = *scratch;
+        bad_width.size_factors[0] = ScratchFactor::Fixed(4 * 64);
+        assert!(!grows_with_operands(&bad_width, abi), "unrelated Fixed(4 * head_dim) must not qualify");
+
+        // 2. Wrong CeilDivArgDim divisor mismatching grid_rules[0] (div = 32 vs block_kv = 64) must be rejected.
+        let mut bad_div = *scratch;
+        bad_div.size_factors[3] = ScratchFactor::CeilDivArgDim { arg: 1, dim: 1, div: 32 };
+        assert!(!grows_with_operands(&bad_div, abi), "mismatched CeilDivArgDim divisor must not qualify");
+
+        // 3. Non-F32 band operand or non-query-shared (dims[2] != Fixed(1)) must be rejected.
+        let band_arg = abi
+            .arg_specs
+            .iter()
+            .position(|a| {
+                a.dtype_mask == dtype_bit(BufferDType::F32)
+                    && a.rank == Some(4)
+                    && a.dims[2] == DimConstraint::Fixed(1)
+                    && a.dims[3] == DimConstraint::Fixed(48)
+            })
+            .expect("band operand");
+        let mut non_f32 = abi.clone();
+        non_f32.arg_specs[band_arg].dtype_mask = dtype_bit(BufferDType::Bf16);
+        assert!(!grows_with_operands(scratch, &non_f32), "non-F32 band operand must not qualify");
+
+        let mut per_query = abi.clone();
+        per_query.arg_specs[band_arg].dims[2] = DimConstraint::AnyPos;
+        assert!(!grows_with_operands(scratch, &per_query), "per-query band operand must not qualify");
     }
 }
