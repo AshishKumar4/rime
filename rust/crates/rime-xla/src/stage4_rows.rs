@@ -1049,9 +1049,9 @@ impl Stage4RowsPlan {
                 {
                     return Err("BlockQuantize tensor_scale must be finite f32".into());
                 }
-                if spec.fused_gated_swiglu && *input_parts != 2 {
+                if spec.fused_gated_swiglu && !matches!((*input_parts).max(1), 1 | 2) {
                     return Err(format!(
-                        "BlockQuantize fused_gated_swiglu requires input_parts == 2 (got {input_parts})"
+                        "BlockQuantize fused_gated_swiglu requires input_parts in 1..=2 (got {input_parts})"
                     ));
                 }
                 if u8::try_from((*input_parts).max(1)).is_err() {
