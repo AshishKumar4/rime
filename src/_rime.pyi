@@ -863,6 +863,24 @@ class HookBuilder:
     def output_summed(self, a: int, span: int) -> None: ...
     def finish(self) -> str: ...
 
+class HookProgramInfoDict(TypedDict):
+    lanes: int
+    unsigned: list[int]
+    sides: list[
+        tuple[
+            str,
+            bool,
+            tuple[str, int, int, int],
+            tuple[str, int, int, int],
+        ]
+    ]
+    nodes: list[tuple[str, tuple[int, ...], str | None]]
+    outputs: list[tuple[int, str, int | None]]
+
+def hook_program_info(text: str) -> HookProgramInfoDict: ...
+def row_chain_ops(ops_spec: str) -> list[tuple[str, tuple[int | float, ...]]]: ...
+def block_scale_layout() -> tuple[int, int, int, tuple[int, int, int, int, int]]: ...
+
 class RegionBuilder:
     def __init__(self) -> None: ...
     def add_aval(
@@ -2524,6 +2542,7 @@ def codegen_emit_row_norm_ptx(
     gate_dtype: str | None = None,
     branch_dtype: str | None = None,
     has_total: bool = False,
+    stat_is_inv: bool = False,
     epilogue_hook: str | None = None,
     hook: str | None = None,
 ) -> GeneratedKernelDict: ...
@@ -2992,6 +3011,7 @@ class RecurrenceLaunchPlanDict(TypedDict):
     family: str | None
     chunk_size: int
     key_dim: int
+    key_block: int
     value_block: int
     conv_width: int
     stages: int
@@ -3197,6 +3217,10 @@ def codegen_emit_recurrence_chunk_fwd_ptx(
     key_heads: int | None = None,
     chunks: int = 0,
     reads: bool = False,
+    slots_given: int = 0,
+    slots_held: int = 0,
+    slots_entries: int = 0,
+    independent: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_row_chain_ptx(
     target_sm: str,

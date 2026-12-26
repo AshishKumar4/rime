@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use rime_canon::framing::to_hex;
 use rime_graph::{Access, AccessKind, Memory, Plan};
-use rime_ptx::codegen::legalize::NvidiaTargetFacts;
+use rime_ptx::codegen::loops::resident_threads;
 use rime_xla::wire::DeviceTarget;
 
 use crate::Error;
@@ -24,7 +24,7 @@ use crate::exchange::{Exchange, Kind};
 use crate::fingerprint::fingerprint;
 pub use crate::frames::Constant;
 use crate::frames::{Doing, Frame, Turns, Work, frames};
-use crate::fuse::Fuser;
+use crate::fuse::{Fuser, Views};
 use crate::kernel::{Kernel, Kernels, Plain};
 use crate::number::Element;
 use crate::options::Options;
@@ -86,12 +86,16 @@ pub struct Tensor {
     pub space: Space,
     /// Where what it holds was made, where the program says.
     pub origin: Option<Origin>,
-    /// Where it is bytes of another, which it is read in: that tensor, which is no such view, and the byte of it that
-    /// it starts at. Nothing writes either while the program runs.
+    /// The root tensor and byte offset of a view. An in-place update may write the view once
+    /// the old bytes are dead. The graph orders accesses against the root.
     pub within: Option<(usize, u64)>,
 }
 
 impl Tensor {
+    pub(crate) fn root(tensors: &[Self], id: usize) -> usize {
+        tensors[id].within.map_or(id, |(of, _)| of)
+    }
+
     /// Its elements in row-major order, where they are the same in every run of the program's device number `device`.
     pub fn content(&self, device: u32) -> Result<Option<Vec<u8>>, Error> {
         let bytes = |constant: &Constant| match constant {
@@ -263,44 +267,35 @@ pub(crate) fn finish(
         let refused: Vec<String> = refused.into_iter().collect();
         return Err(Error::unimplemented(format!("over several devices: {}", refused.join("; "))));
     }
-    let (mut same, mut within) = (HashMap::new(), HashMap::new());
+    let mut views = Views::default();
     if let Some(device) = &target.device {
         let refused = BTreeSet::new();
         let hosted = &hosted;
-        let threads = resident_threads(device)?;
+        let facts = rime_xla::loops::facts(device).map_err(|why| Error::unimplemented(why.to_string()))?;
+        let threads = resident_threads(&facts);
         let viewable = &viewable;
         let updated = HashMap::new();
         let program = &mut local.program;
-        let mut fuser = Fuser { program, threads, same, within, viewable, updated, refused, hosted };
+        let constants = crate::flat::constants(program);
+        let mut fuser = Fuser { program, threads, views, constants, viewable, updated, refused, hosted };
         main = fuser.frame(main);
         if !fuser.refused.is_empty() {
             let refused: Vec<String> = without.into_iter().chain(fuser.refused).collect();
             return Err(Error::unimplemented(format!("these operations on this device: {}", refused.join(", "))));
         }
-        (same, within) = (fuser.same, fuser.within);
+        views = fuser.views;
     }
-    let compiled = place(local, main, (same, within), (hosted, stacked), target, fingerprint)?;
+    let compiled = place(local, main, views, (hosted, stacked), target, fingerprint)?;
     rime_graph::check(&compiled.graph, &compiled.plan)
         .map_err(|why| Error::internal(format!("the plan of the program is wrong: {why}")))?;
     Ok(compiled)
-}
-
-/// The threads that all of `device`'s processors hold at once, by what rime-facts says one of its kind holds.
-fn resident_threads(device: &DeviceTarget) -> Result<u64, Error> {
-    let named = || format!("sm_{}{}", device.sm_major, device.sm_minor);
-    let sm = device.to_target_sm().ok_or_else(|| Error::unimplemented(format!("no kernels for {}", named())))?;
-    let facts = NvidiaTargetFacts::for_sm(sm).map_err(|why| Error::unimplemented(format!("{}: {why:?}", named())))?;
-    Ok(u64::from(device.sm_count) * u64::from(facts.resident_threads))
 }
 
 /// Gives every value that is used a tensor, and says what each step does with them.
 struct Placer<'p> {
     program: &'p Program,
     device: Option<&'p DeviceTarget>,
-    /// Values that have the bytes of others.
-    same: HashMap<Value, Value>,
-    /// Values that are bytes of others from a byte of those, which nothing writes.
-    within: HashMap<Value, (Value, u64)>,
+    views: Views,
     tensors: Vec<Tensor>,
     memory: Vec<Memory>,
     of: HashMap<Value, usize>,
@@ -335,7 +330,7 @@ impl Placer<'_> {
 
     /// The memory that `value` is in.
     fn space(&self, value: Value) -> Space {
-        if self.hosted.contains(&self.is(value)) { Space::PinnedHost } else { Space::Device }
+        if self.hosted.contains(&self.views.is(value)) { Space::PinnedHost } else { Space::Device }
     }
 
     /// A new tensor for `value`: workspace, or one of the host's memory apart from the plan where the program keeps it
@@ -346,25 +341,17 @@ impl Placer<'_> {
             Space::Device => self.workspace(&shape),
             Space::PinnedHost => self.add(&shape, None, Memory::Elsewhere, Space::PinnedHost),
         };
-        self.tensors[tensor].origin = self.program.origins.get(&self.is(value)).cloned();
+        self.tensors[tensor].origin = self.program.origins.get(&self.views.is(value)).cloned();
         tensor
-    }
-
-    /// The value whose bytes `value` has.
-    fn is(&self, mut value: Value) -> Value {
-        while let Some(same) = self.same.get(&value) {
-            value = *same;
-        }
-        value
     }
 
     /// The tensor that `value` is in. One of no bytes is computed by nothing.
     fn tensor(&mut self, value: Value) -> usize {
-        let value = self.is(value);
+        let value = self.views.is(value);
         if let Some(tensor) = self.of.get(&value) {
             return *tensor;
         }
-        let tensor = match self.within.get(&value).copied() {
+        let tensor = match self.views.within.get(&value).copied() {
             Some((of, from)) => self.view(value, of, from),
             None => self.fresh(value),
         };
@@ -418,7 +405,7 @@ impl Placer<'_> {
             self.of.insert(value, tensor);
             let work = &frame.work[nth];
             let from = work.updates().into_iter().find(|(to, _)| work.writes[*to] == value);
-            next = from.map(|(_, from)| self.is(work.reads[from]));
+            next = from.map(|(_, from)| self.views.is(work.reads[from]));
             next = next.filter(|from| self.is_over(frame, *from, nth) && self.reads(work, *from).len() == 1);
         }
         self.of.get(&value) == Some(&tensor)
@@ -426,45 +413,33 @@ impl Placer<'_> {
 
     /// Whether nothing in `frame` needs `value` after its work number `nth`, itself or a view of it.
     fn is_over(&self, frame: &Frame, value: Value, nth: usize) -> bool {
-        let kept = frame.results.iter().any(|result| self.bytes_of(*result) == value);
+        let kept = frame.results.iter().any(|result| self.views.overlaps(self.program, *result, value));
         !kept && frame.work[nth + 1..].iter().all(|work| self.reads(work, value).is_empty())
-    }
-
-    /// The value whose bytes `value` has: what it is a view of, or what it is by another name.
-    fn bytes_of(&self, value: Value) -> Value {
-        self.within.get(&self.is(value)).map_or(self.is(value), |(of, _)| self.is(*of))
     }
 
     /// The places at which `work` reads `value`, itself or a view of it.
     fn reads(&self, work: &Work, value: Value) -> Vec<usize> {
-        (0..work.reads.len()).filter(|nth| self.bytes_of(work.reads[*nth]) == value).collect()
+        (0..work.reads.len()).filter(|nth| self.views.overlaps(self.program, work.reads[*nth], value)).collect()
     }
 
     /// Whether `work` can compute `value` where `old` is: it does not read that, or only what it is about to replace.
     fn updates(&self, work: &mut Work, value: Value, old: Value) -> bool {
         let reads = self.reads(work, old);
-        let to = work.writes.iter().position(|write| *write == value).unwrap_or_default();
+        let to = work.writes.iter().position(|write| *write == value).expect("the result being placed");
         match reads[..] {
             [] => true,
             [from] if work.updates().contains(&(to, from)) => true,
-            [from] => match &mut work.doing {
-                Doing::Loops(loops) if loops.in_place.is_empty() && loops.can_update(to, from) => {
-                    loops.in_place.push((to, from));
-                    true
-                }
-                Doing::Phases(phases) => match (phases.stored(to), phases.given(from)) {
-                    (Some((phase, output)), Some((of, input))) if phase == of => {
-                        let loops = &mut phases.phases[phase];
-                        let fits = loops.in_place.is_empty() && loops.can_update(output, input);
-                        if fits {
-                            loops.in_place.push((output, input));
-                        }
-                        fits
-                    }
-                    _ => false,
-                },
-                _ => false,
-            },
+            [from] => {
+                let (loops, output, input) = match &mut work.doing {
+                    Doing::Loops(loops) => (loops.as_mut(), to, from),
+                    Doing::Phases(phases) => match (phases.stored(to), phases.given(from)) {
+                        (Some((phase, output)), Some((of, input))) if phase == of => (&mut phases.phases[phase], output, input),
+                        _ => return false,
+                    },
+                    _ => return false,
+                };
+                loops.try_update(output, input)
+            }
             _ => false,
         }
     }
@@ -473,7 +448,7 @@ impl Placer<'_> {
     fn frame(&mut self, mut frame: Frame, goals: &[Goal]) -> Result<Vec<Step>, Error> {
         self.open(&frame);
         for (nth, goal) in goals.iter().enumerate() {
-            let value = self.is(frame.results[nth]);
+            let value = self.views.is(frame.results[nth]);
             self.settle(&mut frame, value, *goal);
         }
         self.steps(frame, goals)
@@ -493,9 +468,92 @@ impl Placer<'_> {
         }
     }
 
+    /// A donated stack can be returned by updating its slices directly. Each producer must
+    /// already admit the exact input/output alias, and the assembly must put that entire slice
+    /// back at its own byte offset. Reads through other views, including captures and carried
+    /// state of a later loop, keep the old interval live. Unrelated slices can be read later.
+    fn update_parts(&mut self, frame: &mut Frame) {
+        if self.views.within.is_empty() {
+            return;
+        }
+        let mut producers = HashMap::new();
+        let mut placed = HashSet::new();
+        for (nth, work) in frame.work.iter().enumerate() {
+            let updates = work.updates();
+            for &(output, input) in &updates {
+                producers.insert(work.writes[output], (nth, input));
+            }
+            let Doing::Loops(loops) = &work.doing else { continue };
+            for (output, &result) in work.writes.iter().enumerate() {
+                let Some(&destination) = self.of.get(&result) else { continue };
+                if !self.is_given(destination) {
+                    continue;
+                }
+                let prior = updates.iter().find_map(|&(out, input)| (output == out).then_some(input));
+                let Some(parts) = crate::fuse::assembled(loops, output, prior) else { continue };
+                let changes = frame.work[nth + 1..].iter().any(|node| {
+                    node.writes.iter().any(|value| self.of.get(value) == Some(&destination))
+                });
+                let fits = |(input, offset): (usize, u64)| {
+                    let mut value = self.views.is(work.reads[input]);
+                    if changes && !self.is_over(frame, value, nth) {
+                        return None;
+                    }
+                    // A layer may pass through several admitted updates. Each consumes the last
+                    // use of its predecessor. Only the final value may escape to another reader.
+                    let mut chain = Vec::new();
+                    let (old, writer, from) = loop {
+                        let &(writer, from) = producers.get(&value)?;
+                        let producer = &frame.work[writer];
+                        let old = self.views.is(producer.reads[from]);
+                        if self.of.contains_key(&value) || self.program.values[old].bytes() != self.program.values[value].bytes() {
+                            return None;
+                        }
+                        chain.push(value);
+                        if self.views.within.contains_key(&old) {
+                            break (old, writer, from);
+                        }
+                        if !self.is_over(frame, old, writer) || self.reads(producer, old) != [from] {
+                            return None;
+                        }
+                        value = old;
+                    };
+                    let (base, at) = self.views.viewed(old);
+                    let same = match prior {
+                        Some(slot) => base == self.views.is(work.reads[slot]),
+                        None => frame.args.contains(&base),
+                    };
+                    if !same || self.of.get(&base) != Some(&destination) || offset != at {
+                        return None;
+                    }
+                    let overlaps = |&value: &Value| self.views.overlaps(self.program, old, value);
+                    // An update of the stack passes its other bytes through; it reads none of
+                    // the layer itself. The same is not true for any other input of this work.
+                    let used = frame.work[writer..].iter().enumerate().any(|(later, node)| {
+                        node.reads.iter().enumerate().any(|(index, read)| {
+                            (later != 0 || index != from) && (writer + later != nth || prior != Some(index)) && overlaps(read)
+                        })
+                    });
+                    (!used && !frame.results.iter().any(overlaps)).then_some((chain, old))
+                };
+                if let Some(layers) = parts.into_iter().map(fits).collect::<Option<Vec<_>>>() {
+                    for (chain, old) in layers {
+                        let view = self.tensor(old);
+                        self.of.extend(chain.into_iter().map(|value| (value, view)));
+                    }
+                    placed.insert(result);
+                }
+            }
+        }
+        if !placed.is_empty() {
+            frame.work.retain_mut(|work| crate::fuse::omit_assembled(work, &placed));
+        }
+    }
+
     /// The steps that `frame` is once those of its results that can be computed in `goals` are settled there.
     fn steps(&mut self, mut frame: Frame, goals: &[Goal]) -> Result<Vec<Step>, Error> {
-        let results: Vec<Value> = frame.results.iter().map(|value| self.is(*value)).collect();
+        self.update_parts(&mut frame);
+        let results: Vec<Value> = frame.results.iter().map(|value| self.views.is(*value)).collect();
         for nth in (0..frame.work.len()).rev() {
             for value in frame.work[nth].writes.clone() {
                 if !self.of.contains_key(&value) {
@@ -515,7 +573,7 @@ impl Placer<'_> {
             if from == goal.tensor || goal.old == Some(*value) {
                 continue;
             }
-            if goals.iter().any(|other| other.old == Some(self.bytes_of(*value))) {
+            if goals.iter().any(|other| other.old == Some(self.views.viewed(*value).0)) {
                 let between = self.fresh(*value);
                 steps.push(Step { action: Action::Copy, reads: vec![from], writes: vec![between] });
                 late.push(Step { action: Action::Copy, reads: vec![between], writes: vec![goal.tensor] });
@@ -655,19 +713,23 @@ impl Placer<'_> {
             Action::Loop { own, .. } => (&own[..], false),
             _ => (&[][..], true),
         };
-        // A view's bytes are those of the tensor it is of: what reads it reads that.
-        let of = |tensor: &usize| self.tensors[*tensor].within.map_or(*tensor, |(of, _)| of);
+        let of = |tensor: &usize| Tensor::root(&self.tensors, *tensor);
         let reads: Vec<usize> = step.reads.iter().map(of).collect();
+        let writes: Vec<usize> = step.writes.iter().map(of).collect();
         let mut found: Vec<Access> = Vec::new();
-        for tensor in reads.iter().filter(|tensor| !step.writes.contains(tensor)) {
+        for tensor in reads.iter().filter(|tensor| !writes.contains(tensor)) {
             if !found.iter().any(|access| access.tensor == *tensor) {
                 found.push(Access { tensor: *tensor, kind: AccessKind::Read });
             }
         }
-        found.extend(step.writes.iter().map(|tensor| Access {
-            tensor: *tensor,
-            kind: AccessKind::Write { reads: !whole || reads.contains(tensor), all: whole },
-        }));
+        for (&tensor, &slot) in writes.iter().zip(&step.writes) {
+            if found.iter().any(|access| access.tensor == tensor) {
+                continue;
+            }
+            let all = whole && tensor == slot;
+            let kind = AccessKind::Write { reads: !all || reads.contains(&tensor), all };
+            found.push(Access { tensor, kind });
+        }
         found.extend(own.iter().map(|tensor| Access {
             tensor: *tensor,
             kind: AccessKind::Write { reads: false, all: true },
@@ -786,7 +848,7 @@ fn exchanged_by(steps: &[Step], tensors: &[Tensor], exchanged: &mut [bool]) {
         match &step.action {
             Action::Exchange(what, _) if what.kind != Kind::RaggedAllToAll => {
                 for tensor in step.reads.iter().chain(&step.writes) {
-                    exchanged[tensors[*tensor].within.map_or(*tensor, |(of, _)| of)] = true;
+                    exchanged[Tensor::root(tensors, *tensor)] = true;
                 }
             }
             Action::Loop { steps, .. } => exchanged_by(steps, tensors, exchanged),
@@ -847,7 +909,7 @@ fn stacked(program: &Program) -> HashSet<Value> {
 fn place(
     local: Local,
     mut main: Frame,
-    (same, within): (HashMap<Value, Value>, HashMap<Value, (Value, u64)>),
+    views: Views,
     (hosted, stacked): (HashSet<Value>, HashSet<Value>),
     target: &Target,
     fingerprint: String,
@@ -856,8 +918,7 @@ fn place(
     let mut placer = Placer {
         program: &program,
         device: target.device.as_ref(),
-        same,
-        within,
+        views,
         tensors: Vec::new(),
         memory: Vec::new(),
         of: HashMap::new(),
@@ -877,7 +938,7 @@ fn place(
     let mut goals = Vec::with_capacity(main.results.len());
     for nth in 0..main.results.len() {
         // A result takes an argument's memory over where the caller allows it and that is right.
-        let value = placer.is(main.results[nth]);
+        let value = placer.views.is(main.results[nth]);
         let alias = program.main().params.iter().position(|param| param.alias == Some(nth));
         // Of as many bytes, in the memory the result is to be in.
         let (bytes, space) = (program.values[main.results[nth]].bytes(), program.main().spaces[nth]);
@@ -919,7 +980,7 @@ fn place(
         let (graph, plan, workspace) = placer.plan(&steps)?;
         (steps, graph, plan, workspace)
     };
-    let stacked = stacked.iter().filter_map(|value| placer.of.get(&placer.is(*value)).copied()).collect();
+    let stacked = stacked.iter().filter_map(|value| placer.of.get(&placer.views.is(*value)).copied()).collect();
     let tensors = placer.tensors;
     let splits = (input_splits, output_splits);
     Ok(Compiled {

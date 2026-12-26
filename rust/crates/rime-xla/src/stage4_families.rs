@@ -478,18 +478,20 @@ fn gathered_bias(spec: &AttentionCodegenSpec, operands: &[TensorDesc]) -> Result
     // `[B, Sq, Hq, D]` queries hold a batch row's heads apart from it, `[BH, Sq, D]` both in their first axis.
     let batch = if spec.surface.layout == AttentionLayout::Bshd { extent(dim(0, 0)?)? } else { extent(dim(0, 0)?)? / heads };
     let (seq_q, seq_kv) = (extent(dim(0, 1)?)?, extent(dim(1, 1)?)?);
-    // Each batch row's and head's rows of terms: a dense bias's and a band's of each query.
-    let (queries, terms) = match bias {
-        Bias::Key { .. } => (1, seq_kv),
-        Bias::Dense { .. } => (seq_q, seq_kv),
-        Bias::Band { width, queries, .. } => (if queries { seq_q } else { 1 }, width),
+    // Each batch row's and head's rows of terms: a dense bias's and a band's of each query; a deterministic
+    // query-shared band gathers one slice per key-tile CTA (`ceil(seq_kv / block_kv)`).
+    let (queries, slices, terms) = match bias {
+        Bias::Key { .. } => (1, 1, seq_kv),
+        Bias::Dense { .. } => (seq_q, 1, seq_kv),
+        Bias::Band { width, queries: true, .. } => (seq_q, 1, width),
+        Bias::Band { width, queries: false, .. } => (1, seq_kv.div_ceil(spec.block_kv), width),
         Bias::Separable => return Err(EmitError::Internal("a separable bias's terms are each row's and head's own".into())),
     };
     let operand = operands.len().checked_sub(1).and_then(|last| u32::try_from(last).ok());
     let operand = operand.ok_or_else(|| EmitError::Internal("rime.attention of no operands".into()))?;
     let dims = &operands[operand as usize].dims;
-    let sum = emit_gathered_bias_sum(bias, (batch, heads), (queries, terms), dims, spec.target_sm).map_err(emit_reason)?;
-    let bytes = 4 * u64::from(batch) * u64::from(heads) * u64::from(queries) * u64::from(terms);
+    let sum = emit_gathered_bias_sum(bias, (batch, heads), (queries, slices, terms), dims, spec.target_sm).map_err(emit_reason)?;
+    let bytes = 4 * u64::from(batch) * u64::from(heads) * u64::from(queries) * u64::from(slices) * u64::from(terms);
     Ok(Some(GatheredBias { bytes, sum, operand, result: bias_results(spec).start }))
 }
 
@@ -1752,10 +1754,15 @@ fn build_family_plan(
                             query_grads: !surface.delta,
                             delta_of_output: surface.delta && !surface.delta_products,
                             adds_query_grads: !surface.delta && !two_passes(&surface),
+                            ordered_band: surface.orders_band_grads(),
                         },
-                        AttentionDirection::BackwardDq => {
-                            BackwardMakes { key_grads: false, query_grads: true, delta_of_output: false, adds_query_grads: false }
-                        }
+                        AttentionDirection::BackwardDq => BackwardMakes {
+                            key_grads: false,
+                            query_grads: true,
+                            delta_of_output: false,
+                            adds_query_grads: false,
+                            ordered_band: false,
+                        },
                     };
                     let plan_req = AttentionPlanRequest {
                         kind: match direction {
@@ -1950,6 +1957,7 @@ fn build_family_plan(
                                         staged_key_bytes: 0,
                                         values_in_key: surface.values_in_key,
                                         split_grads: surface.split_grads,
+                                        ordered_band: surface.orders_band_grads(),
                                     })
                                 };
                                 let Ok(res) = resources else {
@@ -2224,6 +2232,56 @@ fn build_family_plan(
         return Ok(Err(reason));
     }
     Ok(Ok(plan))
+}
+
+/// Whether a decode composite should try the FP32-accumulating vector decode planner (`RXA4`,
+/// `stage4_attention.rs`) before tensor-core forward decode (`RXF4`), falling through to `RXF4`
+/// whenever unsupported:
+/// 1. Float32 decode explicitly requesting `"highest"` precision (24-bit IEEE FP32 vs 2-part TF32).
+/// 2. Underfilled 16-bit decode (`seq_q * gqa_ratio < 4`) without an explicit tile override
+///    (`requested_block_kv == 0`): a 64-row MMA tile wastes >=95% of its rows on zero padding
+///    and quantizes `P` to 16-bit before `P @ V`, whereas vector decode streams K/V once via
+///    `LDG.E.128` with full FP32 `P @ V` accumulation.
+pub(crate) fn prefers_vector_decode(req: &RegionPlanRequest) -> bool {
+    if !matches!(
+        req.composite_name.as_str(),
+        crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_DIRECT
+            | crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_SPLIT_KV
+    ) {
+        return false;
+    }
+    let Some(q) = req.operands.first().filter(|t| t.dims.len() == 4) else {
+        return false;
+    };
+    if q.dtype == Dtype::F32
+        && req
+            .attrs
+            .iter()
+            .any(|(k, v)| k == "precision" && matches!(v, AttrValue::Str(s) if s == "highest"))
+    {
+        return true;
+    }
+    if !matches!(q.dtype, Dtype::Bf16 | Dtype::F16) {
+        return false;
+    }
+    if req
+        .attrs
+        .iter()
+        .any(|(k, v)| k == "requested_block_kv" && matches!(*v, AttrValue::I64(n) if n > 0))
+    {
+        return false;
+    }
+    let Some(k) = req.operands.get(1).filter(|t| t.dims.len() == 4) else {
+        return false;
+    };
+    let head_major = req
+        .attrs
+        .iter()
+        .any(|(k, v)| k == "kv_head_major_pages" && matches!(v, AttrValue::Bool(true)));
+    let h_q = q.dims[2];
+    let h_kv = if head_major { k.dims[0] } else { k.dims[2] };
+    let seq_q = q.dims[1];
+    h_kv > 0 && h_q.is_multiple_of(h_kv) && seq_q.saturating_mul(h_q / h_kv) < 4
 }
 
 /// Whether a decode composite (`rime.attention_decode_direct` or `_split_kv`) decodes on the prefill forward, as
@@ -2511,17 +2569,47 @@ pub fn plan_stage4_family_composite(req: &RegionPlanRequest) -> Result<PlanOutco
     Ok(plan_stage4_family_composite_detailed(req, false)?.outcome)
 }
 
+/// Single dispatch for `AttentionDecodeQsa` (`plan.rs` and direct family callers):
+/// calls where `prefers_vector_decode` holds try the FP32-accumulating vector planner
+/// (`stage4_attention.rs`) first and fall through to `RXF4` whenever unsupported; all other
+/// decode/QSA requests follow `decodes_on_forward`.
+pub(crate) fn plan_stage4_decode_qsa_detailed(
+    req: &RegionPlanRequest,
+    results_optional: bool,
+) -> Result<PlanResult, XlaError> {
+    if prefers_vector_decode(req) {
+        let vector = crate::stage4_attention::plan_stage4_attention_composite_detailed(
+            req,
+            results_optional,
+        );
+        if matches!(&vector, Ok(res) if matches!(res.outcome, PlanOutcome::Accepted(_)))
+            || !decodes_on_forward(req)
+        {
+            return vector;
+        }
+        return plan_stage4_family_composite_inner(req, results_optional);
+    }
+    if decodes_on_forward(req) {
+        plan_stage4_family_composite_inner(req, results_optional)
+    } else {
+        crate::stage4_attention::plan_stage4_attention_composite_detailed(req, results_optional)
+    }
+}
+
 pub(crate) fn plan_stage4_family_composite_detailed(
     req: &RegionPlanRequest,
     results_optional: bool,
 ) -> Result<PlanResult, XlaError> {
-    // A decode that runs on the forward's kernel is planned as the attention family's.
-    if crate::stage4_attention::is_stage4_attention_composite(&req.composite_name) && !decodes_on_forward(req) {
-        return crate::stage4_attention::plan_stage4_attention_composite_detailed(
-            req,
-            results_optional,
-        );
+    if crate::stage4_attention::is_stage4_attention_composite(&req.composite_name) {
+        return plan_stage4_decode_qsa_detailed(req, results_optional);
     }
+    plan_stage4_family_composite_inner(req, results_optional)
+}
+
+fn plan_stage4_family_composite_inner(
+    req: &RegionPlanRequest,
+    results_optional: bool,
+) -> Result<PlanResult, XlaError> {
     if crate::stage4_recurrence::is_stage4_recurrence_composite(&req.composite_name) {
         return crate::stage4_recurrence::plan_stage4_recurrence_composite_detailed(
             req,
@@ -3110,7 +3198,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(bwd_compiled.launches.len(), 1);
-        assert_eq!(bwd_compiled.launches[0].tma_descriptors.len(), 4);
+        // Q, K, V and dO come by TMA, and the walk adds its tiles of dQ into the result by TMA, a map of fp32 words.
+        let maps = &bwd_compiled.launches[0].tma_descriptors;
+        assert_eq!(maps.len(), 5);
+        assert!(maps[4].is_result && maps[4].buffer_index == 0 && maps[4].element_byte_width == 4, "{:?}", maps[4]);
         // Omitting the required dQ alias at compile time must be rejected.
         assert!(compile_kernel(&CompileKernelRequest {
             backend_config: bwd_plan.backend_config,

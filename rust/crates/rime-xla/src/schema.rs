@@ -295,6 +295,7 @@ const ROW_NORM_BWD_ATTRS: &[AttrSpec] = &[
     opt_u32("weight_period", 1),
     opt_u32("inject_group_size", 1),
     opt_bool("has_stream_cotangent", false),
+    opt_bool("stat_is_inv", false),
     opt_str_none("epilogue_hook", &[]),
     opt_str_none("hook", &[]),
     opt_f64("eps", 1e-6),
@@ -864,7 +865,8 @@ const RECURRENCE_CHUNK_O_ATTRS: &[AttrSpec] = &[
 /// the linear rule's values as they come, its write gate scaling its decayed keys where `has_write_gate`) and a forked
 /// call's table of memories (`slots_given`, `slots_held`: its given memories in the entering state's place, its forks
 /// table after the chunk table and its held memories after its results) and its documents' entry writes
-/// (`slots_entries`, an operand after the forks table).
+/// (`slots_entries`, an operand after the forks table). For `independent`, documents enter only given
+/// slots and the last chunk of each document writes the held slot with that chunk's index.
 const RECURRENCE_CHUNK_H_ATTRS: &[AttrSpec] = &[
     req_str("decay", DECAY_NAMES),
     opt_bool("delta_rule", true),
@@ -877,6 +879,7 @@ const RECURRENCE_CHUNK_H_ATTRS: &[AttrSpec] = &[
     opt_u32("slots_given", 0),
     opt_u32("slots_held", 0),
     opt_u32("slots_entries", 0),
+    opt_bool("independent", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
 ];

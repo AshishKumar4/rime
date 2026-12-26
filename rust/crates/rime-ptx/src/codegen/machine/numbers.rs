@@ -21,6 +21,7 @@ use crate::codegen::inst::{
 };
 use crate::codegen::ir::GeneratedKernel;
 use crate::codegen::semantics::{self, BF16, E2M1, E4M3, E5M2, F16, F32, F64, Format, Matrix, Rounding, Swizzle};
+use crate::codegen::tma::TmaDataType;
 
 /// What a launch passes for a parameter.
 #[derive(Debug, Clone, Copy)]
@@ -32,15 +33,21 @@ pub enum Argument {
     Map(TensorMap),
 }
 
-/// A tensor map of rows that lie next to each other. Whatever a box has beyond them is zero.
+/// A tensor map of up to rank 4 (`[d0, d1, d2, d3]`, innermost dimension first). Whatever a box has beyond
+/// the tensor bounds is zero on loads and dropped on reductions.
 #[derive(Debug, Clone, Copy)]
 pub struct TensorMap {
     pub buffer: usize,
-    /// How many matrices there are, how many rows one has, and how many elements a row.
-    pub sizes: [u32; 3],
-    /// How many rows and elements of each a copy moves.
-    pub box_sizes: [u32; 2],
+    pub rank: u8,
+    /// Global extents, innermost dimension first (unused trailing slots are 1).
+    pub global_dims: [u32; 4],
+    /// Box extents, innermost dimension first (unused trailing slots are 1).
+    pub box_dims: [u32; 4],
+    /// Byte strides of dimensions `1..rank` (unused trailing slots are 0).
+    pub strides_bytes: [u64; 3],
     pub element_bytes: u32,
+    pub data_type: TmaDataType,
+    pub writable: bool,
     pub swizzle: Swizzle,
 }
 
@@ -96,7 +103,22 @@ pub fn run(
                 ParamValue::Buffer { buffer, offset: first as u64 - firsts[buffer].unwrap_or(0) }
             }
             Argument::Map(map) => {
-                let bytes = map.sizes.iter().fold(map.element_bytes as usize, |all, size| all * *size as usize);
+                let rank = usize::from(map.rank);
+                if !(1..=4).contains(&rank) {
+                    return Err(format!("`{name}` has unsupported TMA rank {}", map.rank));
+                }
+                let bytes = if map.global_dims[..rank].contains(&0) {
+                    0
+                } else {
+                    let mut last_byte = u64::from(map.global_dims[0] - 1) * u64::from(map.element_bytes);
+                    for d in 1..rank {
+                        last_byte = last_byte.saturating_add(
+                            u64::from(map.global_dims[d] - 1) * map.strides_bytes[d - 1],
+                        );
+                    }
+                    usize::try_from(last_byte.saturating_add(u64::from(map.element_bytes)))
+                        .unwrap_or(usize::MAX)
+                };
                 if buffers.get(map.buffer).is_none_or(|buffer| buffer.len() < bytes) {
                     return Err(format!("`{name}` is of {bytes} bytes, which no buffer {} has", map.buffer));
                 }
@@ -426,7 +448,7 @@ impl Numbers {
                     let from: Vec<i64> =
                         coords.iter().map(|at| known(lane, at).map(|at| i64::from(at as i32))).collect::<Step<_>>()?;
                     let to = machine.shared_addr((c, w, lane), dst)?;
-                    let copied = map.read(&self.buffers[map.buffer], &from, to);
+                    let copied = map.read(&self.buffers[map.buffer], &from, to)?;
                     let targets = machine.cta_mask((c, w, lane), peers.as_ref())?;
                     // Only what the copy writes: rows may lie further apart than they are long.
                     for target in (0..machine.ctas.len()).filter(|t| targets >> t & 1 == 1) {
@@ -447,6 +469,15 @@ impl Numbers {
                         Ok(((word >> (8 * (addr % 4))) & 0xff) as u8)
                     };
                     map.write(&mut self.buffers[map.buffer], &to_coords, from_smem, smem_byte)?;
+                }
+            }
+            PtxInst::TmaReduceAdd { map, coords, src } => {
+                for lane in lanes(mask) {
+                    let map = self.maps[&(((held(lane, *map)? ^ PARAM_BASE) >> PARAM_SHIFT) as usize)];
+                    let to: Vec<i64> =
+                        coords.iter().map(|at| known(lane, at).map(|at| i64::from(at as i32))).collect::<Step<_>>()?;
+                    let from = machine.shared_addr((c, w, lane), src)?;
+                    map.add_into(&mut self.buffers[map.buffer], &to, from, &|at| machine.shared_byte(c, at))?;
                 }
             }
             PtxInst::StMatrix { trans, addr, src } => {
@@ -714,29 +745,97 @@ fn shared_product(
 
 impl TensorMap {
     fn shape(&self) -> BoxShape {
-        let [rows, columns] = self.box_sizes;
-        BoxShape { rows, row_bytes: columns * self.element_bytes, swizzle: self.swizzle }
+        let rows = self.box_dims[1] * self.box_dims[2] * self.box_dims[3];
+        BoxShape {
+            rows,
+            row_bytes: self.box_dims[0] * self.element_bytes,
+            swizzle: self.swizzle,
+            rank: self.rank,
+            data_type: self.data_type,
+            is_output: self.writable,
+            writable: self.writable,
+            initialized: true,
+        }
+    }
+
+    fn box_coords(&self, origin: &[i64], b: [u32; 4]) -> Option<usize> {
+        let rank = usize::from(self.rank);
+        let mut byte_off: u64 = 0;
+        for d in 0..rank {
+            let at = origin[d] + i64::from(b[d]);
+            if !(0..i64::from(self.global_dims[d])).contains(&at) {
+                return None;
+            }
+            let stride = if d == 0 { u64::from(self.element_bytes) } else { self.strides_bytes[d - 1] };
+            byte_off += (at as u64) * stride;
+        }
+        usize::try_from(byte_off).ok()
     }
 
     /// The words that a copy of the box at `from`, which is by element first, leaves from byte `to` of shared memory on.
-    fn read(&self, buffer: &[u8], from: &[i64], to: u32) -> Vec<u8> {
-        let ([_, rows, columns], [box_rows, box_columns]) = (self.sizes, self.box_sizes);
-        let bytes = self.element_bytes;
-        let from = |side: usize| from.get(side).copied().unwrap_or(0);
-        let pitch = (box_columns * bytes).max(self.swizzle.span());
-        let mut out = vec![0; (box_rows * pitch) as usize];
-        let is_inside = |at: i64, of: u32| (0..of.into()).contains(&at);
-        for (row, column) in (0..box_rows).flat_map(|row| (0..box_columns).map(move |column| (row, column))) {
-            let at = [from(2), from(1) + i64::from(row), from(0) + i64::from(column)];
-            if !at.iter().zip(self.sizes).all(|(at, of)| is_inside(*at, of)) {
-                continue;
-            }
-            let element = (at[0] * i64::from(rows) + at[1]) * i64::from(columns) + at[2];
-            let own = &buffer[element as usize * bytes as usize..][..bytes as usize];
-            let first = semantics::box_address(self.swizzle, to, row, box_columns * bytes, column * bytes) - to;
-            out[first as usize..][..own.len()].copy_from_slice(own);
+    fn read(&self, buffer: &[u8], from: &[i64], to: u32) -> Step<Vec<u8>> {
+        if !(1..=4).contains(&self.rank) || from.len() != usize::from(self.rank) {
+            return Err(format!("TMA read with {} coords on rank-{} map", from.len(), self.rank));
         }
-        out
+        let bytes = self.element_bytes;
+        let box_rows = self.box_dims[1] * self.box_dims[2] * self.box_dims[3];
+        let box_cols = self.box_dims[0];
+        let pitch = (box_cols * bytes).max(self.swizzle.span());
+        let mut out = vec![0; (box_rows * pitch) as usize];
+        for b3 in 0..self.box_dims[3] {
+            for b2 in 0..self.box_dims[2] {
+                for b1 in 0..self.box_dims[1] {
+                    let row = (b3 * self.box_dims[2] + b2) * self.box_dims[1] + b1;
+                    for b0 in 0..box_cols {
+                        let Some(byte_off) = self.box_coords(from, [b0, b1, b2, b3]) else {
+                            continue;
+                        };
+                        let own = &buffer[byte_off..][..bytes as usize];
+                        let first = semantics::box_address(self.swizzle, to, row, box_cols * bytes, b0 * bytes) - to;
+                        out[first as usize..][..own.len()].copy_from_slice(own);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Adds the fp32 words of the box that lies in shared memory from byte `from` on, as a copy of it lands there
+    /// (`read`), into those of `buffer` at `to`, by element first. Those outside the tensor go nowhere.
+    fn add_into(&self, buffer: &mut [u8], to: &[i64], from: u32, byte: &dyn Fn(u32) -> Step<u8>) -> Step<()> {
+        if !self.writable {
+            return Err("TMA reduction targets a read-only tensor map".into());
+        }
+        if self.data_type != TmaDataType::Float32 || self.element_bytes != 4 {
+            return Err(format!(
+                "FP32 TMA reduction requires Float32 (4-byte) elements, got {:?} ({} bytes)",
+                self.data_type, self.element_bytes
+            ));
+        }
+        if !(1..=4).contains(&self.rank) || to.len() != usize::from(self.rank) {
+            return Err(format!("TMA reduction with {} coords on rank-{} map", to.len(), self.rank));
+        }
+        let box_cols = self.box_dims[0];
+        for b3 in 0..self.box_dims[3] {
+            for b2 in 0..self.box_dims[2] {
+                for b1 in 0..self.box_dims[1] {
+                    let row = (b3 * self.box_dims[2] + b2) * self.box_dims[1] + b1;
+                    for b0 in 0..box_cols {
+                        let Some(byte_off) = self.box_coords(to, [b0, b1, b2, b3]) else {
+                            continue;
+                        };
+                        let first = semantics::box_address(self.swizzle, from, row, box_cols * 4, b0 * 4);
+                        let add = (0..4).try_fold(0u32, |word, nth| {
+                            Ok::<_, String>(word | u32::from(byte(first + nth)?) << (8 * nth))
+                        })?;
+                        let own = &mut buffer[byte_off..][..4];
+                        let sum = f32::from_le_bytes([own[0], own[1], own[2], own[3]]) + f32::from_bits(add);
+                        own.copy_from_slice(&sum.to_le_bytes());
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn write(
@@ -746,20 +845,26 @@ impl TensorMap {
         from_smem: u32,
         mut smem_byte: impl FnMut(u32) -> Step<u8>,
     ) -> Step<()> {
-        let ([_, rows, columns], [box_rows, box_columns]) = (self.sizes, self.box_sizes);
+        if !(1..=4).contains(&self.rank) || to_coords.len() != usize::from(self.rank) {
+            return Err(format!("TMA store with {} coords on rank-{} map", to_coords.len(), self.rank));
+        }
         let bytes = self.element_bytes;
-        let coord = |side: usize| to_coords.get(side).copied().unwrap_or(0);
-        let is_inside = |at: i64, of: u32| (0..of.into()).contains(&at);
-        for (row, column) in (0..box_rows).flat_map(|row| (0..box_columns).map(move |column| (row, column))) {
-            let at = [coord(2), coord(1) + i64::from(row), coord(0) + i64::from(column)];
-            if !at.iter().zip(self.sizes).all(|(at, of)| is_inside(*at, of)) {
-                continue;
-            }
-            let element = (at[0] * i64::from(rows) + at[1]) * i64::from(columns) + at[2];
-            let first = semantics::box_address(self.swizzle, from_smem, row, box_columns * bytes, column * bytes);
-            let dst = &mut buffer[element as usize * bytes as usize..][..bytes as usize];
-            for (i, byte) in dst.iter_mut().enumerate() {
-                *byte = smem_byte(first + i as u32)?;
+        let box_cols = self.box_dims[0];
+        for b3 in 0..self.box_dims[3] {
+            for b2 in 0..self.box_dims[2] {
+                for b1 in 0..self.box_dims[1] {
+                    let row = (b3 * self.box_dims[2] + b2) * self.box_dims[1] + b1;
+                    for b0 in 0..box_cols {
+                        let Some(byte_off) = self.box_coords(to_coords, [b0, b1, b2, b3]) else {
+                            continue;
+                        };
+                        let first = semantics::box_address(self.swizzle, from_smem, row, box_cols * bytes, b0 * bytes);
+                        let dst = &mut buffer[byte_off..][..bytes as usize];
+                        for (i, byte) in dst.iter_mut().enumerate() {
+                            *byte = smem_byte(first + i as u32)?;
+                        }
+                    }
+                }
             }
         }
         Ok(())

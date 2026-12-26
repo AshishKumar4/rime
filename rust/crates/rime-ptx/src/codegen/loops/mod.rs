@@ -66,6 +66,8 @@ pub enum Ty {
     U16,
     U32,
     U64,
+    /// A finite E2M1 code in the low nibble of a PJRT byte. Packed pairs enter through bitcast_convert.
+    E2m1,
     F16,
     Bf16,
     F32,
@@ -76,7 +78,7 @@ impl Ty {
     /// Bytes an element of a tensor takes.
     pub const fn bytes(self) -> u64 {
         match self {
-            Self::Pred | Self::S8 | Self::U8 => 1,
+            Self::Pred | Self::S8 | Self::U8 | Self::E2m1 => 1,
             Self::S16 | Self::U16 | Self::F16 | Self::Bf16 => 2,
             Self::S32 | Self::U32 | Self::F32 => 4,
             Self::S64 | Self::U64 | Self::F64 => 8,
@@ -84,7 +86,7 @@ impl Ty {
     }
 
     pub const fn is_float(self) -> bool {
-        matches!(self, Self::F16 | Self::Bf16 | Self::F32 | Self::F64)
+        matches!(self, Self::E2m1 | Self::F16 | Self::Bf16 | Self::F32 | Self::F64)
     }
 
     pub const fn is_signed(self) -> bool {
@@ -232,12 +234,19 @@ pub struct Store {
     /// What it is combined with what is there by, whatever other steps put there at the same time. Where there is none
     /// it takes its place, and of several steps' that go to one place any may be there in the end.
     pub by: Option<Binary>,
+    /// Distinct active updates are known to touch disjoint elements. The combiner can
+    /// read the original element and store its result without an atomic operation.
+    pub unique: bool,
 }
 
 impl Store {
+    pub const fn can_combine(op: Binary, ty: Ty, unique: bool) -> bool {
+        if unique { has_binary(op, ty) } else { has_reduction(op, ty) }
+    }
+
     /// An element that always takes the place of what is there.
     pub const fn new(output: usize, at: Index, of: usize) -> Self {
-        Self { output, at, of, when: None, by: None }
+        Self { output, at, of, when: None, by: None, unique: false }
     }
 }
 
@@ -345,6 +354,38 @@ enum Zone {
 }
 
 impl Part {
+    /// Evaluate equal pointwise reads once, before any store, when several results
+    /// update a common set of inputs. Node indices, including starts embedded in
+    /// addresses, belong to the part that originally computed them.
+    fn together(parts: &[&Self]) -> Self {
+        let mut joined = Self { dims: parts[0].dims.clone(), ..Self::default() };
+        let mut known = std::collections::HashMap::new();
+        for part in parts {
+            let mut ids = Vec::with_capacity(part.nodes.len());
+            for node in &part.nodes {
+                let mut next = node.clone();
+                let id = |i: usize| ids[i];
+                match &mut next {
+                    Node::Const(..) | Node::Held(_) | Node::Beside(_) => {}
+                    Node::Count(at) | Node::Load { at, .. } => *at = at.with_starts(&id),
+                    Node::Start { of: a, .. } | Node::Unary(_, a) | Node::Convert(_, a) | Node::Bitcast(_, a) => *a = id(*a),
+                    Node::Binary(_, a, b) | Node::Compare(_, a, b) => (*a, *b) = (id(*a), id(*b)),
+                    Node::Select(a, b, c) | Node::Fma(a, b, c) => (*a, *b, *c) = (id(*a), id(*b), id(*c)),
+                }
+                let nth = known.entry(next.clone()).or_insert_with(|| {
+                    joined.nodes.push(next);
+                    joined.nodes.len() - 1
+                });
+                ids.push(*nth);
+            }
+            let id = |i: usize| ids[i];
+            joined.stores.extend(part.stores.iter().map(|store| Store {
+                at: store.at.with_starts(&id), of: id(store.of), when: store.when.map(id), ..store.clone()
+            }));
+        }
+        joined
+    }
+
     /// The extent of each counter: those of its own dimensions, then those of its fold.
     fn extents(&self) -> Vec<u64> {
         let fold = self.fold.iter().flat_map(|fold| fold.dims.iter().chain(&fold.then));
@@ -481,7 +522,7 @@ impl Part {
         if self.stores.iter().flat_map(ends).any(|node| inside_fold.get(node).is_none_or(|inside| *inside)) {
             return malformed("a part stores what is only known inside its fold");
         }
-        for Store { output, at, of, when, by } in &self.stores {
+        for Store { output, at, of, when, by, unique } in &self.stores {
             let Some(buffer) = loops.outputs.get(*output) else {
                 return malformed("a part stores to no output");
             };
@@ -495,7 +536,7 @@ impl Part {
             if when.is_some_and(|when| types.get(when) != Some(&Ty::Pred)) {
                 return malformed(format!("a part stores {of} where what is no truth is true"));
             }
-            if by.is_some_and(|by| !has_reduction(by, buffer.ty)) {
+            if by.is_some_and(|by| !Store::can_combine(by, buffer.ty, *unique)) {
                 return malformed(format!("a part combines elements of output {output} by {by:?}, which has no instruction"));
             }
             if (when.is_some() || by.is_some()) && loops.in_place.iter().all(|(own, _)| own != output) {
@@ -615,29 +656,71 @@ impl Loops {
         self
     }
 
+    /// Try to give one more result its input's storage. If several parts read the same
+    /// elements, as when an optimizer updates parameters and both moments, a single
+    /// step can read the old values once and produce all the replacements.
+    pub fn try_update(&mut self, output: usize, input: usize) -> bool {
+        if self.in_place.iter().any(|&(to, from)| to == output || from == input) {
+            return false;
+        }
+        if !self.can_update(output, input) {
+            let touches = |part: &Part| {
+                part.stores.iter().any(|s| s.output == output)
+                    || part.nodes.iter().any(|node| matches!(node, Node::Load { input: i, .. } if *i == input))
+            };
+            let used: Vec<_> = self.parts.iter().filter(|part| touches(part)).collect();
+            if used.len() < 2 || used.iter().any(|part| part.fold.is_some() || part.dims != used[0].dims) {
+                return false;
+            }
+            let combined = Part::together(&used);
+            if !self.can_update_in(output, input, std::slice::from_ref(&combined)) {
+                return false;
+            }
+            self.parts.retain(|part| !touches(part));
+            self.parts.push(combined);
+        }
+        self.in_place.push((output, input));
+        true
+    }
+
     /// Whether `output` can be `input`'s own memory: no step loads from it what another may already have stored. A step
     /// loads all it does from there before it stores anything. Elements are as large in both, or a place in one would be
     /// another in the other.
     pub fn can_update(&self, output: usize, input: usize) -> bool {
+        self.can_update_in(output, input, &self.parts)
+    }
+
+    fn can_update_in(&self, output: usize, input: usize, parts: &[Part]) -> bool {
         let size = |buffer: &Buffer| (buffer.ty.bytes(), buffer.count);
         let (to, from) = (self.outputs.get(output).map(size), self.inputs.get(input).map(size));
         if to.is_none() || to != from {
             return false;
         }
         let stores = |part: &Part| part.stores.iter().any(|store| store.output == output);
-        let alone = self.parts.iter().filter(|part| stores(part)).count() == 1;
-        self.parts.iter().all(|part| {
+        let alone = parts.iter().filter(|part| stores(part)).count() == 1;
+        parts.iter().all(|part| {
             // All that the part stores there, and not only some of it, has to be the step's own.
-            let mut places = part.stores.iter().filter(|store| store.output == output).map(|store| &store.at);
+            let extents = part.extents();
+            let mut places = part.stores.iter().filter(|store| store.output == output).map(|store| store.at.over(&extents));
             let place = places.next().filter(|place| alone && places.all(|other| other == *place) && part.is_apart(place));
-            let own = |at: &Index| place == Some(at);
+            let own = |at: &Index| place.as_ref().is_some_and(|store| at.over(&extents) == *store);
             part.nodes.iter().all(|node| !matches!(node, Node::Load { input: from, at } if *from == input && !own(at)))
         })
     }
 }
 
-/// The kernel for `loops` on `target`.
+/// Resident thread capacity shared by fold planning and vector selection.
+pub fn resident_threads(facts: &NvidiaTargetFacts) -> u64 {
+    u64::from(facts.multiprocessors) * u64::from(facts.resident_threads)
+}
+
+/// The kernel for `loops` on the catalog part of `target`.
 pub fn emit(loops: &Loops, target: TargetSm) -> Result<GeneratedKernel, EmitError<LoopsError>> {
+    emit_with_facts(loops, NvidiaTargetFacts::for_sm(target).map_err(LoopsError::Target)?)
+}
+
+/// The kernel for a device with its actual multiprocessor count.
+pub fn emit_with_facts(loops: &Loops, facts: NvidiaTargetFacts) -> Result<GeneratedKernel, EmitError<LoopsError>> {
     check(loops)?;
     if loops.inputs.len() + loops.outputs.len() > MOST_BUFFERS {
         return Err(LoopsError::TooLarge.into());
@@ -647,9 +730,7 @@ pub fn emit(loops: &Loops, target: TargetSm) -> Result<GeneratedKernel, EmitErro
     }
     let mut loops = loops.clone();
     loops.parts.iter_mut().for_each(Part::simplify);
-    let facts = NvidiaTargetFacts::for_sm(target).map_err(LoopsError::Target)?;
-    let device = u64::from(facts.multiprocessors) * u64::from(facts.resident_threads);
-    let written = write::write(&loops, (target_reduces_vectors(target), device))?;
+    let written = write::write(&loops, facts.target_sm, resident_threads(&facts))?;
     let threads = threads(written.steps);
     let buffers = Buffers { inputs: &loops.inputs, outputs: &loops.outputs, in_place: &loops.in_place };
     certified(Emitter::Loops, written, &buffers, (threads, 0), facts)
@@ -775,6 +856,11 @@ impl Loops {
 
 /// The kernel for `phases` on `target`, of one block, whose threads take each phase's steps in turn.
 pub fn emit_phases(phases: &Phases, target: TargetSm) -> Result<GeneratedKernel, EmitError<LoopsError>> {
+    emit_phases_with_facts(phases, NvidiaTargetFacts::for_sm(target).map_err(LoopsError::Target)?)
+}
+
+/// As [`emit_phases`], on the part described by `facts`.
+pub fn emit_phases_with_facts(phases: &Phases, facts: NvidiaTargetFacts) -> Result<GeneratedKernel, EmitError<LoopsError>> {
     let malformed = |why: &str| Err(LoopsError::Malformed(why.into()).into());
     if phases.phases.len() < 2 || phases.bound.len() != phases.phases.len() {
         return malformed("phases are of more than one loops, each with what of its inputs is bound");
@@ -806,9 +892,7 @@ pub fn emit_phases(phases: &Phases, target: TargetSm) -> Result<GeneratedKernel,
     if inputs.len() + outputs.len() > MOST_BUFFERS {
         return Err(LoopsError::TooLarge.into());
     }
-    let facts = NvidiaTargetFacts::for_sm(target).map_err(LoopsError::Target)?;
-    let device = u64::from(facts.multiprocessors) * u64::from(facts.resident_threads);
-    let written = write::write_phases(&simple, (target_reduces_vectors(target), device))?;
+    let written = write::write_phases(&simple, facts.target_sm, resident_threads(&facts))?;
     // One block, so that a barrier is all a phase waits at.
     let threads = threads(written.steps);
     if written.steps > threads {

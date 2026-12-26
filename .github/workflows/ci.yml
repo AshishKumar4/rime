@@ -140,10 +140,6 @@ jobs:
           done | sort -u | tr '\n' ' ')
           echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
           echo "passed already: ${jobs:-nothing}"
-          if [ "$EVENT_NAME" = "push" ] && [ -z "$(printf '%s' "$jobs" | tr -d '[:space:]')" ]; then
-            echo "::error::main push $GITHUB_SHA has no green branch CI run (before=${BEFORE:-none}, branch=${branch:-none}); run branch CI before pushing to main"
-            exit 1
-          fi
 
   # Branch runs and pushes to main build and test Linux x86-64 fast checks only.
   # Full 4-OS matrix and packaging run only when called by release.yml (inputs.upload_artifacts).

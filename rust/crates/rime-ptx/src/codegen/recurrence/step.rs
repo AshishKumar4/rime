@@ -21,6 +21,7 @@ use crate::codegen::recurrence::{
 use crate::codegen::recurrence::gates::{
     GATE_LAW_F32, GateLaw, LOG2_E_BITS, StepGates, emit_gate_law, emit_sigmoid,
 };
+use crate::codegen::recurrence::lanes::emit_inverse_norm;
 use crate::codegen::recurrence::plan::{
     RecurrenceKernelKind, RecurrencePlanError, RecurrencePlanRequest, StagedStepSmemLayout,
     derive_recurrence_plan, derive_staged_step_plan,
@@ -219,7 +220,6 @@ fn plan_recurrence_step_core(
     }
     let plan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let threads = plan.threads_per_block;
     let dk = req.key_dim;
     let dv = req.value_dim;
@@ -240,7 +240,7 @@ fn plan_recurrence_step_core(
         if !is_pool && spec.has_active { "_act" } else { "" },
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
-        arch,
+        spec.target_sm,
     );
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
@@ -1178,7 +1178,6 @@ pub fn plan_recurrence_bwd_with_facts(
     }
     let plan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let threads = plan.threads_per_block;
     let dk = req.key_dim;
     let dv = req.value_dim;
@@ -1197,7 +1196,7 @@ pub fn plan_recurrence_bwd_with_facts(
         if req.has_skip { "_skip" } else { "" },
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
-        arch,
+        spec.target_sm,
     );
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
@@ -2385,7 +2384,6 @@ fn plan_recurrence_step_staged_internal(
     let (plan, layout) = derive_staged_step_plan(req, state_eb, hist_eb, facts)?;
     let threads = plan.threads_per_block; // 128
     let warps = threads / 32; // 4
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let q_scale_bits = spec.q_scale_bits;
     let apply_q_scale = q_scale_bits != 1.0f32.to_bits();
     let norm_eps_bits = spec.norm_eps_bits;
@@ -2500,7 +2498,7 @@ fn plan_recurrence_step_staged_internal(
         kernel_name.push_str(&tag);
     }
     kernel_name.push('_');
-    kernel_name.push_str(arch);
+    kernel_name.push_str(&spec.target_sm.to_string());
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let st_mask = dtype_bit(io_to_buffer_dtype(spec.state_dtype));
@@ -3310,13 +3308,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             body.push(format!("bra L_L2S_{tag};"));
             body.push(format!("L_L2SE_{tag}:"));
             emit_block_reduce_f32(&mut body, "%f_sq", "%f_inv", ReduceOp::Sum, warps, 0, &format!("l2_{tag}"));
-            body.push(format!("add.f32 %f_inv, %f_inv, 0f{l2_eps:08x};"));
-            if req.accurate {
-                body.push("sqrt.rn.f32 %f_inv, %f_inv;".into());
-                body.push("div.rn.f32 %f_inv, 0f3f800000, %f_inv;".into());
-            } else {
-                body.push("rsqrt.approx.ftz.f32 %f_inv, %f_inv;".into());
-            }
+            emit_inverse_norm(&mut body, "%f_inv", l2_eps, req.accurate);
             if apply_scale && apply_q_scale {
                 body.push(format!("mul.f32 %f_inv, %f_inv, 0f{q_scale_bits:08x};"));
             }
@@ -3614,13 +3606,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         emit_block_reduce_f32(&mut body, "%f_sq", "%f_inv", ReduceOp::Sum, warps, 0, "gn_rms");
         let inv_dv_bits = (1.0f32 / (dv as f32)).to_bits();
         body.push(format!("mul.f32 %f_inv, %f_inv, 0f{inv_dv_bits:08x};"));
-        body.push(format!("add.f32 %f_inv, %f_inv, 0f{norm_eps_bits:08x};"));
-        if req.accurate {
-            body.push("sqrt.rn.f32 %f_inv, %f_inv;".into());
-            body.push("div.rn.f32 %f_inv, 0f3f800000, %f_inv;".into());
-        } else {
-            body.push("rsqrt.approx.ftz.f32 %f_inv, %f_inv;".into());
-        }
+        emit_inverse_norm(&mut body, "%f_inv", norm_eps_bits, req.accurate);
 
         body.push("mov.u32 %r_col, %r_tid;".into());
         body.push("L_GN2:".into());

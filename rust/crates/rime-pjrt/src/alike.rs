@@ -183,7 +183,7 @@ impl Alike<'_> {
                 continue;
             }
             let ins = reads.iter().map(|value| Some(self.known.get(value)?[device as usize].clone()));
-            let results = ins.collect::<Option<Vec<Bytes>>>().map(|ins| eval::node(self.program, node, ins, &Alone(device)));
+            let results = ins.collect::<Option<Vec<Bytes>>>().map(|ins| eval::node(self.program, node, ins, &Alone(device), None));
             let Some(Ok(results)) = results else {
                 return groups;
             };

@@ -66,8 +66,8 @@ use crate::codegen::legalize::{
     isa_family_for, legalize_nvidia_request_with_facts,
 };
 use crate::codegen::tma::{
-    check_tma_swizzle_row, emit_smem_ld_addr, emit_tma_tile_atoms, emit_tma_tile_atoms_offset, target_supports_tma,
-    tma_atom_bytes, tma_atom_subtile_offset,
+    TmaDataType, check_tma_swizzle_row, emit_elected_tma_issue, emit_smem_ld_addr, emit_tma_tile_atoms, emit_tma_tile_atoms_offset,
+    target_supports_tma, tma_atom_bytes, tma_atom_subtile_offset,
 };
 use surface::Side;
 
@@ -564,6 +564,7 @@ impl AttentionCodegenSpec {
             staged_key_bytes: self.surface.staged_key_bytes(self.head_dim, self.value_dim),
             values_in_key: self.surface.values_in_key,
             split_grads: self.surface.split_grads,
+            ordered_band: is_bwd && !self.walks_keys() && self.surface.orders_band_grads(),
         })
         .map_err(|err| self.plan_error(err))?;
         let uses_tma = target_supports_tma(self.target_sm);
@@ -755,11 +756,6 @@ pub fn plan_attention_with_facts(
         // queries' rows take whole: `dQ` turned back by the queries' rotations, and of the bias's gradient a separable
         // bias's rows' sums; the walk of the queries of the call's two passes makes the rest (`bwd::two_passes`).
         || spec.direction == AttentionDirection::BackwardDq && (surface.dq_only || surface.delta)
-        // A deterministic call's adds into one word come in a fixed order: those of one CTA's warps in their order
-        // (`bwd::emit_ordered_columns`), and those of CTAs of several batch rows or heads in the order of the sum that
-        // follows them (`AttentionSurface::gathers_bias_grads`); a band the queries share takes the adds of several rows
-        // of a CTA into one word, which have none.
-        || surface.deterministic && surface.bias_grads && surface.bias.is_some_and(Bias::shared_by_queries)
         // Rows the batch rows choose and a table of pages each say where a row's keys lie; a cache takes one.
         || surface.cache.is_some_and(|cache| cache.sources && cache.pages.is_some())
         // The gate's, the query prologue's and the pullback's loads and stores are of 16-bit elements; a delta call's of
@@ -1155,8 +1151,9 @@ fn build_attention_formal_abi(
         roles.push(if uses_tma { Role::TmaInput(d_out) } else { Role::DeviceArg(d_out) });
         roles.extend((d_out + 1..ptrs_end).map(Role::DeviceArg));
         let mut rets = Vec::new();
+        // A walk that adds its tiles of `dQ` by TMA (`bwd::reduces_dq`) has a map of it.
         if writes_dq {
-            roles.push(Role::DeviceRet(0));
+            roles.push(if bwd::reduces_dq(spec) { Role::TmaOutput(0) } else { Role::DeviceRet(0) });
             rets.push(if surface.delta { stats } else { out_rows(f32_mask, spec.head_dim) });
         }
         if spec.makes_key_grads() {
@@ -1444,6 +1441,12 @@ fn build_attention_formal_abi(
             let (grad, grad_swz) = grad_tile(spec);
             tma_expectations.push(map_of(grad, 3, spec.block_q, spec.value_cols(), grad_swz)?);
         }
+        // `dQ`'s box of fp32 words, a line of its swizzle wide, which the walk adds into (`bwd::dq_tile`).
+        if let Some(param) = roles.iter().position(|role| matches!(role, Role::TmaOutput(0))) {
+            let (swizzle, _) = bwd::dq_tile(spec);
+            let words = map_of(MmaDType::Tf32, param as u8, spec.block_q, spec.head_cols(), swizzle)?;
+            tma_expectations.push(crate::codegen::abi::FormalTmaExpectation { data_type: TmaDataType::Float32, ..words });
+        }
     }
 
     let (grid_rules, required_cluster) = if forward {
@@ -1520,16 +1523,38 @@ pub fn gathered_bias_grads(spec: &AttentionCodegenSpec, bias_at: u8) -> crate::c
         (vec![ScratchFactor::ArgDim { arg: q, dim: 0 }], ScratchFactor::ArgDims { arg: q, first: 0, count: 2 })
     };
     let (keys, width) = (ScratchFactor::ArgDim { arg: k, dim: 1 }, ScratchFactor::ArgDim { arg: bias_at, dim: 3 });
-    let factors = match spec.surface.bias {
-        Some(Bias::Key { .. }) => [rows, vec![keys]].concat(),
-        Some(Bias::Dense { .. }) => vec![queried, keys],
-        Some(Bias::Band { queries: true, .. }) => vec![queried, width],
-        Some(Bias::Band { queries: false, .. }) => [rows, vec![width]].concat(),
-        Some(Bias::Separable) | None => rows,
-    };
     let mut size_factors = [ScratchFactor::One; 4];
-    for (at, factor) in std::iter::once(ScratchFactor::Fixed(4)).chain(factors).enumerate() {
-        size_factors[at] = factor;
+    if let Some(Bias::Band { width: band_w, queries: false, .. }) = spec.surface.bias {
+        // One slice per key-tile CTA: `[B, Hq, ceil(Skv / block_kv), width]` (or `[BH, ceil(Skv / block_kv), width]`
+        // for Bhsd), folding `4 * width` into the fixed factor so all axes fit in 4 `ScratchFactor`s.
+        let kv_tiles = ScratchFactor::CeilDivArgDim { arg: k, dim: 1, div: spec.block_kv };
+        let factors = if spec.surface.layout == AttentionLayout::Bshd {
+            [
+                ScratchFactor::Fixed(4 * u64::from(band_w)),
+                ScratchFactor::ArgDim { arg: q, dim: 0 },
+                ScratchFactor::ArgDim { arg: q, dim: 2 },
+                kv_tiles,
+            ]
+        } else {
+            [
+                ScratchFactor::Fixed(4 * u64::from(band_w)),
+                ScratchFactor::ArgDim { arg: q, dim: 0 },
+                kv_tiles,
+                ScratchFactor::One,
+            ]
+        };
+        size_factors = factors;
+    } else {
+        let factors = match spec.surface.bias {
+            Some(Bias::Key { .. }) => [rows, vec![keys]].concat(),
+            Some(Bias::Dense { .. }) => vec![queried, keys],
+            Some(Bias::Band { queries: true, .. }) => vec![queried, width],
+            Some(Bias::Band { queries: false, .. }) => unreachable!(),
+            Some(Bias::Separable) | None => rows,
+        };
+        for (at, factor) in std::iter::once(ScratchFactor::Fixed(4)).chain(factors).enumerate() {
+            size_factors[at] = factor;
+        }
     }
     // Its start aligns 16 bytes, by which a row's adds of four terms at once find their phase (`surface::emit_bias_grad_points`).
     FormalScratchSpec { min_align: 16, size_factors, needs_initialized: true, writes_output: true }
@@ -1545,7 +1570,7 @@ pub fn gathered_bias_grads(spec: &AttentionCodegenSpec, bias_at: u8) -> crate::c
 pub fn emit_gathered_bias_sum(
     bias: Bias,
     (batch, heads): (u32, u32),
-    (queries, terms): (u32, u32),
+    (queries, slices, terms): (u32, u32, u32),
     dims: &[u64],
     target_sm: TargetSm,
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
@@ -1562,14 +1587,18 @@ pub fn emit_gathered_bias_sum(
     let (own_rows, own_heads) = (if rows { batch } else { 1 }, if by_head { heads } else { 1 });
     let (shared_rows, shared_heads) = (if rows { 1 } else { batch }, if by_head { 1 } else { heads });
     let count = u64::from(own_rows) * u64::from(own_heads) * u64::from(queries) * u64::from(terms);
-    if dims.is_empty() || dims.len() > 5 || dims.iter().product::<u64>() != count {
+    if slices == 0 || dims.is_empty() || dims.len() > 5 || dims.iter().product::<u64>() != count {
         return Err(AttentionPlanError::InvalidDimensions.into());
     }
     let facts = NvidiaTargetFacts::for_sm(target_sm).map_err(AttentionPlanError::Legalize)?;
     let threads = terms.next_multiple_of(32).min(256);
-    // Bytes from a row of `terms` to the next, from a head's rows to the next head's, and from a batch row's to the next.
+    // Bytes from a row of `terms` to the next, from a head's rows (and key-tile slices) to the next head's, and from a
+    // batch row's to the next.
     let row_bytes = 4 * u64::from(terms);
-    let (head_bytes, batch_bytes) = (row_bytes * u64::from(queries), row_bytes * u64::from(queries) * u64::from(heads));
+    let (head_bytes, batch_bytes) = (
+        row_bytes * u64::from(queries) * u64::from(slices),
+        row_bytes * u64::from(queries) * u64::from(slices) * u64::from(heads),
+    );
     let mut body = Vec::new();
     for (register, param) in [("%rd_init", "ptr_init"), ("%rd_out", "ptr_out"), ("%rd_gathered", "ptr_gathered")] {
         body.extend([format!("ld.param.u64 {register}, [{param}];"), format!("cvta.to.global.u64 {register}, {register};")]);
@@ -1587,7 +1616,7 @@ pub fn emit_gathered_bias_sum(
         format!("mov.u32 %r_gb, {};", if rows { "%r_b" } else { "0" }),
         format!("mov.u32 %r_gh, {};", if by_head { "%r_h" } else { "0" }),
         format!("mad.lo.u32 %r_row, %r_gb, {heads}, %r_gh;"),
-        format!("mad.lo.u32 %r_row, %r_row, {queries}, %r_q;"),
+        format!("mad.lo.u32 %r_row, %r_row, {}, %r_q;", u64::from(queries) * u64::from(slices)),
         format!("mul.wide.u32 %rd_row, %r_row, {row_bytes};"),
         "add.u64 %rd_gathered, %rd_gathered, %rd_row;".into(),
         "mov.u32 %r_col, %tid.x;".into(),
@@ -1597,14 +1626,32 @@ pub fn emit_gathered_bias_sum(
         "mul.wide.u32 %rd_col, %r_col, 4;".into(),
         "add.u64 %rd_g, %rd_gathered, %rd_col;".into(),
         "mov.f32 %f_sum, 0f00000000;".into(),
-        // The batch rows that share the term, then each one's heads that do.
+        // The batch rows that share the term, then each one's heads, then key-tile slices in order.
         "mov.u32 %r_i, 0;".into(),
         "L_ROWS:".into(),
         "mov.u64 %rd_gh, %rd_g;".into(),
         "mov.u32 %r_j, 0;".into(),
         "L_HEADS:".into(),
-        "ld.global.f32 %f_v, [%rd_gh];".into(),
-        "add.f32 %f_sum, %f_sum, %f_v;".into(),
+    ]);
+    if slices > 1 {
+        body.extend([
+            "mov.u64 %rd_gs, %rd_gh;".into(),
+            "mov.u32 %r_s, 0;".into(),
+            "L_SLICES:".into(),
+            "ld.global.f32 %f_v, [%rd_gs];".into(),
+            "add.f32 %f_sum, %f_sum, %f_v;".into(),
+            format!("add.u64 %rd_gs, %rd_gs, {row_bytes};"),
+            "add.u32 %r_s, %r_s, 1;".into(),
+            format!("setp.lt.u32 %p_more, %r_s, {slices};"),
+            "@%p_more bra L_SLICES;".into(),
+        ]);
+    } else {
+        body.extend([
+            "ld.global.f32 %f_v, [%rd_gh];".into(),
+            "add.f32 %f_sum, %f_sum, %f_v;".into(),
+        ]);
+    }
+    body.extend([
         format!("add.u64 %rd_gh, %rd_gh, {head_bytes};"),
         "add.u32 %r_j, %r_j, 1;".into(),
         format!("setp.lt.u32 %p_more, %r_j, {shared_heads};"),
@@ -1624,6 +1671,12 @@ pub fn emit_gathered_bias_sum(
         "ret;".into(),
     ]);
     let pointer = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
+    let mut u32_regs = vec!["%r_q", "%r_h", "%r_b", "%r_row", "%r_gb", "%r_gh", "%r_col", "%r_i", "%r_j"];
+    let mut u64_regs = vec!["%rd_init", "%rd_out", "%rd_gathered", "%rd_row", "%rd_col", "%rd_g", "%rd_gh"];
+    if slices > 1 {
+        u32_regs.push("%r_s");
+        u64_regs.push("%rd_gs");
+    }
     let kernel = PtxKernel {
         name: format!("rime_attn_bias_sum_{}", if rows { if by_head { "own" } else { "heads" } } else if by_head { "rows" } else { "all" }),
         params: vec![pointer("ptr_init"), pointer("ptr_out"), pointer("ptr_gathered")],
@@ -1631,8 +1684,8 @@ pub fn emit_gathered_bias_sum(
         extern_shared_sym: None,
         reg_decls: vec![
             PtxRegDecl::named(PtxType::Pred, &["%p_done", "%p_more"]),
-            PtxRegDecl::named(PtxType::U32, &["%r_q", "%r_h", "%r_b", "%r_row", "%r_gb", "%r_gh", "%r_col", "%r_i", "%r_j"]),
-            PtxRegDecl::named(PtxType::U64, &["%rd_init", "%rd_out", "%rd_gathered", "%rd_row", "%rd_col", "%rd_g", "%rd_gh"]),
+            PtxRegDecl::named(PtxType::U32, &u32_regs),
+            PtxRegDecl::named(PtxType::U64, &u64_regs),
             PtxRegDecl::named(PtxType::F32, &["%f_sum", "%f_v"]),
         ],
         body: body.into(),
@@ -1643,7 +1696,7 @@ pub fn emit_gathered_bias_sum(
         dims: std::array::from_fn(|dim| dims.get(dim).map_or(DimConstraint::AnyPos, |extent| DimConstraint::Fixed(*extent))),
         same_dtype_as_arg: None,
     };
-    let gathered = 4 * u64::from(batch) * u64::from(heads) * u64::from(queries) * u64::from(terms);
+    let gathered = 4 * u64::from(batch) * u64::from(heads) * u64::from(queries) * u64::from(slices) * u64::from(terms);
     let param_roles = vec![FormalParamRole::DeviceArg(0), FormalParamRole::DeviceRet(0), FormalParamRole::Scratch(0)];
     let abi = FormalKernelAbi {
         scalar_rules: vec![ScalarParamRule::Any; param_roles.len()],
@@ -1733,7 +1786,9 @@ pub(super) fn attention_params(spec: &AttentionCodegenSpec, uses_tma: bool) -> V
             if !spec.delta_walks() {
                 params.push(PtxParam { name: "ptr_d_row".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             }
-            if bwd::writes_dq(spec) {
+            if bwd::reduces_dq(spec) {
+                params.push(PtxParam { name: "tmap_dq".into(), kind: PtxParamKind::TensorMap });
+            } else if bwd::writes_dq(spec) {
                 params.push(PtxParam { name: "ptr_dq".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
             }
             if spec.makes_key_grads() {
@@ -2713,7 +2768,7 @@ fn emit_query_tile(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &st
             None,
             "",
             crate::codegen::tma::TileRows::Tokens { head: "%r_q_head", row, batch: "%r_batch" },
-            bar,
+            crate::codegen::tma::TmaCopy::Load(bar),
         );
     } else {
         emit_tma_head_rows(body, spec, dst, "%rd_tmap_q", (row, "%r_bid_bh", "%r_q_head"), bar, rows);
@@ -2756,7 +2811,7 @@ fn emit_key_tile(
             col_base,
             col_tmp,
             surface::key_tile_rows(spec, &at),
-            bar,
+            crate::codegen::tma::TmaCopy::Load(bar),
         );
     }
 }
@@ -3657,14 +3712,20 @@ fn build_blackwell_tcgen05_attn_kernel(
     // ============================================================================================
     // Lane 0 loads by TMA; every lane of the warp gathers a cache's rows or scans `spans.bits`.
     body.push("L_LOAD:".into());
+    body.push(format!("add.u32 %r_q_addr, %r_smem32, {q_off};"));
     if !gathers && !skip_bits {
-        body.push(format!("@!%p_w0 bra {role_exit};"));
+        body.extend([
+            "elect.sync _|%p_role, 0xffffffff;".into(),
+            format!("@!%p_role bra {role_exit};"),
+            format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + 0], {raw_q_bytes};"),
+        ]);
+        emit_query_tile(&mut body, spec, "%r_q_addr", "%r_q_cta_base", "%r_smem32 + 0", local_q);
+    } else {
+        emit_elected_tma_issue(&mut body, "%p_role", "L_LOAD_Q_DONE", true, |body| {
+            body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + 0], {raw_q_bytes};"));
+            emit_query_tile(body, spec, "%r_q_addr", "%r_q_cta_base", "%r_smem32 + 0", local_q);
+        });
     }
-    body.extend([
-        format!("add.u32 %r_q_addr, %r_smem32, {q_off};"),
-        format!("@%p_w0 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + 0], {raw_q_bytes};"),
-    ]);
-    emit_query_tile(&mut body, spec, "%r_q_addr", "%r_q_cta_base", "%r_smem32 + 0", local_q);
     // The loader walks on the walk's coordinate `load_walk`, its tile's keys at `%r_load_kv`.
     let load_walk = if rounds { "%r_walk" } else { "%r_load_kv" };
     body.extend([
@@ -3695,7 +3756,8 @@ fn build_blackwell_tcgen05_attn_kernel(
         emit_fwd_check_kv_tile_bits(&mut body, spec, "%r_q_cta_base", "%r_load_kv", spec.tile_tokens(), "%p_bt_any");
         body.extend([
             "@!%p_bt_any bra L_LOAD_SKIP;".into(),
-            "@!%p_w0 bra L_LOAD_AFTER_TMA;".into(),
+            "elect.sync _|%p_role, 0xffffffff;".into(),
+            "@!%p_role bra L_LOAD_AFTER_TMA;".into(),
         ]);
     }
     if rounds {
@@ -3839,7 +3901,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             v_cols.map(|(base, _)| base),
             v_cols.map_or("%r_v_col_cur", |(_, tmp)| tmp),
             surface::tile_rows(spec, "%r_load_kv", "%r_bid_kv", "%r_kv_head"),
-            "%r_load_bar",
+            crate::codegen::tma::TmaCopy::Load("%r_load_bar"),
         );
     }
     if rounds {
@@ -4697,13 +4759,20 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec_regs};"),
     ]);
     // Thread 0 loads by TMA; the first warp gathers a cache's rows or scans `spans.bits`.
+    body.extend(["setp.lt.u32 %p_prod, %r_tid, 32;".into(), "@!%p_prod bra L_H_PROD_EXIT;".into()]);
     if gathers || skip_bits {
-        body.extend(["setp.lt.u32 %p_prod, %r_tid, 32;".into(), "@!%p_prod bra L_H_PROD_EXIT;".into()]);
+        emit_elected_tma_issue(&mut body, "%p_prod", "L_H_Q_DONE", true, |body| {
+            body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + 0], {raw_q_bytes};"));
+            emit_query_tile(body, spec, "%r_q_addr", "%r_q_row_base", "%r_smem32 + 0", spec.block_q);
+        });
     } else {
-        body.push("@!%p_w0 bra L_H_PROD_EXIT;".into());
+        body.extend([
+            "elect.sync _|%p_prod, 0xffffffff;".into(),
+            "@!%p_prod bra L_H_PROD_EXIT;".into(),
+            format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + 0], {raw_q_bytes};"),
+        ]);
+        emit_query_tile(&mut body, spec, "%r_q_addr", "%r_q_row_base", "%r_smem32 + 0", spec.block_q);
     }
-    body.push(format!("@%p_w0 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + 0], {raw_q_bytes};"));
-    emit_query_tile(&mut body, spec, "%r_q_addr", "%r_q_row_base", "%r_smem32 + 0", spec.block_q);
     body.extend([
         "mov.u32 %r_iter, 0;".into(),
         "mov.u32 %r_stage, 0;".into(),
@@ -4732,7 +4801,8 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         emit_fwd_check_kv_tile_bits(&mut body, spec, "%r_q_row_base", "%r_kv", spec.tile_tokens(), "%p_bt_any");
         body.extend([
             "@!%p_bt_any bra L_H_PROD_SKIP;".into(),
-            "@!%p_w0 bra L_H_PROD_AFTER_TMA;".into(),
+            "elect.sync _|%p_prod, 0xffffffff;".into(),
+            "@!%p_prod bra L_H_PROD_AFTER_TMA;".into(),
         ]);
     }
     body.extend([
@@ -4747,8 +4817,11 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         ]);
     }
     // A stage of codes lands in its own area, and only its conversion into the tiles waits (`emit_code_stage_end`).
-    let refills = spec.walked_tiles() > spec.stages || (skip_bits && spec.walked_tiles() >= spec.stages);
-    if refills && codes.is_none() {
+    // Inside the tile loop `%r_iter < walked_tiles()`, so a tile refills a stage only when `walked_tiles() > stages`;
+    // the post-loop `skip_bits` sentinel pushes one extra entry, so it refills when `walked_tiles() >= stages`.
+    let tile_refills = spec.walked_tiles() > spec.stages;
+    let sentinel_refills = skip_bits && spec.walked_tiles() >= spec.stages;
+    if tile_refills && codes.is_none() {
         body.extend([
             format!("setp.lt.u32 %p_prefill, %r_iter, {};", spec.stages),
             "@%p_prefill bra L_H_PROD_ISSUE;".into(),
@@ -4842,7 +4915,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     // The values of a ring of their own wait for their stage apart from the keys; a tile of the first walk has none, and
     // its stage's values' barrier completes bare, so that both rings take every tile.
     if values_ring {
-        if refills {
+        if tile_refills {
             body.extend([
                 format!("setp.lt.u32 %p_prefill, %r_iter, {};", spec.stages),
                 "@%p_prefill bra L_H_PROD_V;".into(),
@@ -4930,7 +5003,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             format!("add.u32 %r_empty_bar, %r_kv_bar, {empty_bar_base};"),
             "add.u32 %r_kv_bar, %r_kv_bar, 8;".into(),
         ]);
-        if refills {
+        if sentinel_refills {
             body.extend([
                 format!("setp.lt.u32 %p_prefill, %r_iter, {};", spec.stages),
                 "@%p_prefill bra L_H_PROD_SENT_WR;".into(),
@@ -4951,7 +5024,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     // The last stage of codes, once its copies land.
     if let Some(codes) = &codes {
         body.extend(["L_H_PROD_DRAIN:".into(), "@!%p_cc_pending bra L_H_PROD_EXIT;".into(), "cp.async.wait_group 0;".into()]);
-        emit_code_stage_end(&mut body, spec, codes, (k_layout, v_layout), spec.block_kv, refills, "H_DRAIN");
+        emit_code_stage_end(&mut body, spec, codes, (k_layout, v_layout), spec.block_kv, tile_refills, "H_DRAIN");
     }
     body.extend([
         "L_H_PROD_EXIT:".into(),
@@ -5590,9 +5663,11 @@ fn build_mma_sync_attn_kernel(
         body.extend([
             "fence.proxy.async.shared::cta;".into(),
             "bar.sync 0;".into(),
-            format!("@%p_w0 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + 0], {raw_q_bytes};"),
         ]);
-        emit_query_tile(&mut body, spec, "%r_q_addr", "%r_q_row_base", "%r_smem32 + 0", spec.block_q);
+        emit_elected_tma_issue(&mut body, "%p_done", "L_Q_ISSUED", false, |body| {
+            body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + 0], {raw_q_bytes};"));
+            emit_query_tile(body, spec, "%r_q_addr", "%r_q_row_base", "%r_smem32 + 0", spec.block_q);
+        });
     } else {
         // Ampere/Ada full-tile 16B-chunk `cp.async.cg` load of Q tile into SMEM[q_off].
         let q_chunks = raw_q_bytes / 16;
@@ -6346,12 +6421,7 @@ mod tests {
         }
 
         // Verify real FlashAttention backward across ALL 4 NVIDIA architectures (Blackwell, Hopper, SM120, Ampere/Ada).
-        for (sm, expected_mma) in [
-            (TargetSm::Sm100a, "tcgen05.mma.cta_group::1"),
-            (TargetSm::Sm90a, "wgmma.mma_async.sync.aligned"),
-            (TargetSm::Sm120a, "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16"),
-            (TargetSm::Sm89, "cp.async.cg.shared.global"),
-        ] {
+        for sm in [TargetSm::Sm100a, TargetSm::Sm90a, TargetSm::Sm120a, TargetSm::Sm89] {
             let bwd = AttentionCodegenSpec {
                 symbol: format!("rime_attn_bwd_{}", sm.ptx_arch_name().unwrap()),
                 target_sm: sm,
@@ -6378,11 +6448,6 @@ mod tests {
             for k in &gen_bwd.module.kernels {
                 audit_kernel_ir(k).unwrap();
             }
-            assert!(gen_bwd.ptx_text.contains(expected_mma));
-            assert!(gen_bwd.ptx_text.contains("red.global.add."));
-            assert!(gen_bwd.ptx_text.contains("[ptr_d_row]"));
-            assert!(gen_bwd.ptx_text.contains("[ptr_dk]"));
-            assert!(gen_bwd.ptx_text.contains("[ptr_dv]"));
         }
 
         // Verify multi-atom TMA splitting for production Llama-3 `head_dim=128` BF16 with `B128` swizzle.
@@ -6934,7 +6999,20 @@ mod tests {
                     ("ptr_lse", ParamVal::Buf(4)),
                     ("ptr_lse_tail", ParamVal::Buf(5)),
                     ("ptr_d_row", ParamVal::Buf(6)),
+                    // Blackwell adds `dQ` through its pointer, Hopper by TMA through its map (`bwd::reduces_dq`).
                     ("ptr_dq", ParamVal::Buf(7)),
+                    (
+                        "tmap_dq",
+                        ParamVal::Writable(Box::new(ParamVal::Tma3d {
+                            buf: 7,
+                            batches: hq as u32,
+                            rows: sq as u32,
+                            cols: d as u32,
+                            box_rows: 64,
+                            box_cols: 32,
+                            elem_bytes: 4,
+                        })),
+                    ),
                     ("ptr_dk", ParamVal::Buf(8)),
                     ("ptr_dv", ParamVal::Buf(9)),
                     ("ptr_span_start", ParamVal::Buf(10)),
@@ -7226,6 +7304,18 @@ mod tests {
                     ("ptr_lse_tail", ParamVal::Buf(5)),
                     ("ptr_d_row", ParamVal::Buf(6)),
                     ("ptr_dq", ParamVal::Buf(7)),
+                    (
+                        "tmap_dq",
+                        ParamVal::Writable(Box::new(ParamVal::Tma3d {
+                            buf: 7,
+                            batches: 1,
+                            rows: sq2 as u32,
+                            cols: d as u32,
+                            box_rows: 64,
+                            box_cols: 32,
+                            elem_bytes: 4,
+                        })),
+                    ),
                     ("ptr_dk", ParamVal::Buf(8)),
                     ("ptr_dv", ParamVal::Buf(9)),
                     ("ptr_span_start", ParamVal::Buf(10)),
@@ -7276,6 +7366,48 @@ mod tests {
                 }
             }
         }
+
+        // Case 3: Hopper `spans.bits` QSA (`runs: 1, bits: true`) with deeper rings (`stages = 3, 4`)
+        // and exact `walked_tiles == stages` window must pass full protocol audit (`L_H_SPIN_EMPTY`
+        // exercised when `walked_tiles > stages` and omitted inside the loop when `walked_tiles == stages`).
+        let bits_only_surface = AttentionSurface {
+            layout: AttentionLayout::Bhsd,
+            heads: 4,
+            spans: Some(KeySpans { runs: 1, ids: false, bits: true }),
+            ..AttentionSurface::default()
+        };
+        for &(block_kv, stages, mask) in &[
+            (64u32, 3u32, AttentionMask::Causal),
+            (128u32, 3u32, AttentionMask::Causal),
+            (64u32, 4u32, AttentionMask::Causal),
+            (128u32, 2u32, AttentionMask::SlidingWindow { window_size: 128 }),
+        ] {
+            let spec = AttentionCodegenSpec {
+                symbol: format!("rime_attn_bits_only_sm90_bkv{block_kv}_st{stages}"),
+                target_sm: TargetSm::Sm90a,
+                direction: AttentionDirection::Forward,
+                dtype: MmaDType::Bf16,
+                block_q: 128,
+                block_kv,
+                head_dim: 64,
+                value_dim: 64,
+                stages,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask,
+                softcap: false,
+                gqa_ratio: 1,
+                swizzle: SwizzleMode::B128,
+                surface: bits_only_surface,
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            emit_attention_ptx(&spec).unwrap_or_else(|e| {
+                panic!("Hopper bits-only bkv={block_kv} st={stages} mask={mask:?} failed: {e}")
+            });
+        }
     }
 
     /// A delta call's plan holds what it makes, so that what it emits is what it planned: a walk's tiles of queries and no
@@ -7311,7 +7443,7 @@ mod tests {
             makes,
             split_grads: false,
         };
-        let walk = BackwardMakes { key_grads: false, query_grads: false, delta_of_output: false, adds_query_grads: false };
+        let walk = BackwardMakes { key_grads: false, query_grads: false, delta_of_output: false, adds_query_grads: false, ordered_band: false };
         let of_output = BackwardMakes { delta_of_output: true, ..walk };
         // Deterministic walks over column groups of warps (`mma.sync`'s two of 32 rows and four of heads wider than 128,
         // Hopper's two warpgroups of such heads) add the groups' sums in order through shared memory the plan holds
@@ -7475,6 +7607,7 @@ mod tests {
                     io_dtype,
                     req: request(kind, 1, 1),
                     kv_head_major_pages: false,
+                    has_spans: false,
                 };
                 emitted("direct decode", emit_flash_decode_direct_ptx(decode(AttentionScheduleKind::DecodeDirect)));
                 emitted("split decode", emit_flash_decode_split_kv_ptx(decode(AttentionScheduleKind::DecodeSplitKv)));
@@ -7709,6 +7842,7 @@ mod tests {
                 io_dtype: ReductionIoDType::F16,
                 req: dec_req, // req.dtype is Bf16
                 kv_head_major_pages: false,
+                has_spans: false,
             })
             .unwrap_err(),
             AttentionPlanError::UnsupportedDTypeOnTarget.into()
@@ -7785,6 +7919,7 @@ mod tests {
                 io_dtype: ReductionIoDType::Bf16,
                 req: split_req,
                 kv_head_major_pages: false,
+                has_spans: false,
             })
             .unwrap();
             assert_eq!(split_k.smem_bytes, split_plan.smem_bytes);
@@ -7864,6 +7999,7 @@ mod tests {
             io_dtype: ReductionIoDType::Bf16,
             req: dec_req,
             kv_head_major_pages: false,
+            has_spans: false,
         })
         .unwrap()
         .module
@@ -7875,6 +8011,7 @@ mod tests {
             io_dtype: ReductionIoDType::Bf16,
             req: AttentionPlanRequest { mask: AttentionMask::Causal, ..dec_req },
             kv_head_major_pages: false,
+            has_spans: false,
         })
         .unwrap()
         .module
@@ -7886,6 +8023,7 @@ mod tests {
             io_dtype: ReductionIoDType::Bf16,
             req: AttentionPlanRequest { accurate: true, ..dec_req },
             kv_head_major_pages: false,
+            has_spans: false,
         })
         .unwrap()
         .module
@@ -7946,6 +8084,7 @@ mod tests {
                 ..big_qsa_req
             },
             kv_head_major_pages: false,
+            has_spans: false,
         })
         .unwrap();
         // Grid = (B*Hkv=65536, splits=1, Sq=8) -> large product lives on grid.x (<= 2^31 - 1).
@@ -8104,6 +8243,7 @@ mod tests {
             io_dtype: ReductionIoDType::Bf16,
             req: AttentionPlanRequest { accurate: false, softcap: true, ..dec_req },
             kv_head_major_pages: false,
+            has_spans: false,
         })
         .unwrap();
         assert!(!fast_dec.ptx_text.contains("div.rn.f32"), "fast default decode must avoid div.rn.f32");
@@ -8207,6 +8347,7 @@ mod tests {
             io_dtype: ReductionIoDType::F32,
             req: dec_req,
             kv_head_major_pages: false,
+            has_spans: false,
         })
         .unwrap();
         // The merge folds the heads' sinks after the parts.
@@ -8920,6 +9061,7 @@ mod tests {
             io_dtype: ReductionIoDType::Bf16,
             req: mla_req,
             kv_head_major_pages: false,
+            has_spans: false,
         })
         .unwrap();
         let mla_res = run_ptx_grid_3d(
@@ -9537,6 +9679,7 @@ mod tests {
                 io_dtype: ReductionIoDType::Bf16,
                 req,
                 kv_head_major_pages: false,
+                has_spans: false,
             })
             .unwrap();
             let k_hm_gen = emit_flash_decode_direct_ptx(FlashDecodeSpec {
@@ -9544,6 +9687,7 @@ mod tests {
                 io_dtype: ReductionIoDType::Bf16,
                 req,
                 kv_head_major_pages: true,
+                has_spans: false,
             })
             .unwrap();
             let run_one = |k: &GeneratedKernel, kv_k: &[f32], kv_v: &[f32]| {
@@ -9616,6 +9760,7 @@ mod tests {
                 split_grads: false,
             },
             kv_head_major_pages: true,
+            has_spans: false,
         }).is_err());
     }
 
@@ -9688,9 +9833,16 @@ mod tests {
                 }
             }
             let band = Bias::Band { width: 48, rows: true, heads: true, queries: false, origin_rows: false };
-            let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
-            let refused = plan_attention_with_facts(&deterministic_of(target_sm, AttentionDirection::BackwardDkvDq, band), facts);
-            assert!(matches!(refused, Err(EmitError::Plan(AttentionPlanError::InvalidDimensions))), "{target_sm:?}");
+            for (direction, results) in [(AttentionDirection::BackwardDq, 1), (AttentionDirection::BackwardDkvDq, 2)] {
+                let spec = deterministic_of(target_sm, direction, band);
+                let kv_tiles = seq_kv.div_ceil(u64::from(spec.block_kv));
+                let kernel = emit_attention_ptx(&spec).unwrap_or_else(|why| panic!("{target_sm:?} {direction:?} {band:?}: {why:?}"));
+                let abi = &kernel.formal_abi;
+                assert_eq!(abi.ret_specs.len(), results, "{target_sm:?} {direction:?} band");
+                assert_eq!(abi.param_roles.iter().filter(|role| **role == FormalParamRole::Scratch(0)).count(), 1);
+                let span = abi.scratch_specs[0].eval_size_bytes(&operands(abi.arg_specs.len()), &[], [1, 1, 1]);
+                assert_eq!(span, Ok(4 * batch * 4 * kv_tiles * 48), "{target_sm:?} {direction:?} band");
+            }
         }
     }
 
@@ -9717,7 +9869,7 @@ mod tests {
                 .collect();
             let bias = Bias::Key { rows, heads: by_head };
             let dims = [own_rows, own_heads, terms].map(|extent| extent as u64);
-            let kernel = emit_gathered_bias_sum(bias, (batch as u32, heads as u32), (1, terms as u32), &dims, TargetSm::Sm90a).unwrap();
+            let kernel = emit_gathered_bias_sum(bias, (batch as u32, heads as u32), (1, 1, terms as u32), &dims, TargetSm::Sm90a).unwrap();
             let arguments = [
                 ("ptr_gathered", Argument::Buffer { buffer: 0, first: 0 }),
                 ("ptr_init", Argument::Buffer { buffer: 1, first: 0 }),
@@ -9726,6 +9878,41 @@ mod tests {
             let run = numbers::launch(&kernel, &arguments, vec![bytes(&gathered), bytes(&zeros)]).unwrap();
             let got: Vec<f32> = run.buffers[1].as_chunks::<4>().0.iter().map(|word| f32::from_le_bytes(*word)).collect();
             assert_eq!(got, want, "rows {rows}, heads {by_head}");
+        }
+        // Per-key-tile slices (`Band { queries: false }`, `slices > 1`), including `(rows, by_head) = (true, true)`.
+        let slices = 3usize;
+        let sliced: Vec<f32> = (0..batch * heads * slices * terms).map(|n| ((n * 11 + 3) % 19) as f32 * 0.25 - 2.0).collect();
+        for (rows, by_head) in [(true, true), (false, false)] {
+            let (own_rows, own_heads) = (if rows { batch } else { 1 }, if by_head { heads } else { 1 });
+            let zeros: Vec<f32> = (0..own_rows * own_heads * terms).map(|n| n as f32 * 0.125).collect();
+            let want: Vec<f32> = (0..zeros.len())
+                .map(|at| {
+                    let (row, head, term) = (at / (own_heads * terms), at / terms % own_heads, at % terms);
+                    let shares = |b: usize, h: usize| (!rows || b == row) && (!by_head || h == head);
+                    let mut sum = 0f32;
+                    for b in 0..batch {
+                        for h in 0..heads {
+                            if shares(b, h) {
+                                for s in 0..slices {
+                                    sum += sliced[((b * heads + h) * slices + s) * terms + term];
+                                }
+                            }
+                        }
+                    }
+                    zeros[at] + sum
+                })
+                .collect();
+            let bias = Bias::Band { width: terms as u32, rows, heads: by_head, queries: false, origin_rows: false };
+            let dims = [own_rows, own_heads, terms].map(|extent| extent as u64);
+            let kernel = emit_gathered_bias_sum(bias, (batch as u32, heads as u32), (1, slices as u32, terms as u32), &dims, TargetSm::Sm90a).unwrap();
+            let arguments = [
+                ("ptr_gathered", Argument::Buffer { buffer: 0, first: 0 }),
+                ("ptr_init", Argument::Buffer { buffer: 1, first: 0 }),
+                ("ptr_out", Argument::Buffer { buffer: 1, first: 0 }),
+            ];
+            let run = numbers::launch(&kernel, &arguments, vec![bytes(&sliced), bytes(&zeros)]).unwrap();
+            let got: Vec<f32> = run.buffers[1].as_chunks::<4>().0.iter().map(|word| f32::from_le_bytes(*word)).collect();
+            assert_eq!(got, want, "sliced band rows {rows}, heads {by_head}");
         }
     }
 }

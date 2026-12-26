@@ -38,8 +38,8 @@ use crate::codegen::ir::PtxKernel;
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::machine::{
     AffineError, AffineScope, AxisSizeBound, BoxShape, Buffer, Coverage, Launch, Machine, MapGeometry, ParamValue,
-    Program, Rounds, Run, ScratchSizeBound, ScratchTarget, Tally, TensorMapTarget, Watch, Words, only_reduces_into,
-    verify_affine_scratch_coverage, verify_affine_scratch_coverage_classified,
+    Pattern, Program, Rounds, Run, ScratchSizeBound, ScratchTarget, Tally, TensorMapTarget, Watch, Words,
+    only_reduces_into, verify_affine_scratch_coverage, verify_affine_scratch_coverage_classified,
     verify_reduction_bounds_sound,
 };
 pub use crate::codegen::machine::EmittedWork;
@@ -493,32 +493,26 @@ fn solve(abi: &FormalKernelAbi, free: &[(DimRef, u64)]) -> Option<[Vec<[u64; 5]>
 /// Contents of the integer operands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Integers {
-    Zero,
-    Index,
-    Reversed,
-    Alternating,
-    /// `0..=end` split evenly, as group offsets are.
-    Split { end: u64 },
+    Each(Pattern),
     /// 0 in the first integer operand and the largest in every one past it: bounds `[start, end)` in the first two then
     /// hold every element, however late their place (lengths past every end, a cache's keys a row of its table's pages
     /// holds among them), while the operands past them agree, as ids that must match do, and hold bits.
     Raised,
-    Negative,
-    Largest,
+    /// `[0, i32::MAX)` bounds in operands 0..2, `i32::MAX` length in operand 2, and `0` in trailing index tables
+    /// (e.g. `page_table` after `span_start`, `span_end`, `kv_lens`) so valid-page loops execute alongside `Raised`'s
+    /// out-of-bounds skip coverage.
+    RaisedIndexed,
 }
 
 impl Integers {
-    /// Element `i` of `n` of the integer operand that `before` integer operands precede.
-    fn at(self, i: u64, n: u64, before: u64) -> u32 {
+    const ZERO: Self = Self::Each(Pattern::Constant(0));
+    const LARGEST: Self = Self::Each(Pattern::Constant(i32::MAX as u32));
+
+    fn pattern(self, before: usize) -> Pattern {
         match self {
-            Self::Zero => 0,
-            Self::Index => i as u32,
-            Self::Reversed => (n - 1 - i) as u32,
-            Self::Alternating => (i & 1) as u32,
-            Self::Split { end } => (u128::from(i) * u128::from(end) / u128::from((n - 1).max(1))) as u32,
-            Self::Raised => before.min(1) as u32 * i32::MAX as u32,
-            Self::Negative => u32::MAX,
-            Self::Largest => i32::MAX as u32,
+            Self::Each(pattern) => pattern,
+            Self::Raised => Pattern::Constant(if before == 0 { 0 } else { i32::MAX as u32 }),
+            Self::RaisedIndexed => Pattern::Constant(if before == 1 || before == 2 { i32::MAX as u32 } else { 0 }),
         }
     }
 }
@@ -630,9 +624,9 @@ fn build_launch(
         let count = contract.checked_numel().unwrap_or(0);
         let words = integers.and_then(|ints| {
             (is_arg && is_integer(contract.dtype)).then(|| {
+                let pattern = ints.pattern(integers_before);
                 integers_before += 1;
-                let before = integers_before - 1;
-                Words::new(count, move |e| ints.at(e, count, before))
+                Words { count, pattern }
             })
         });
         buffers.push(Buffer {
@@ -675,8 +669,7 @@ fn build_launch(
             KernelParamBinding::ScalarU64(v) | KernelParamBinding::ScalarF64Bits(v) => {
                 ParamValue::Word(v)
             }
-            KernelParamBinding::TmaInput { spec, .. }
-            | KernelParamBinding::TmaOutput { spec, .. } => {
+            KernelParamBinding::TmaInput { spec, .. } => {
                 let row = spec
                     .data_type
                     .inner_box_bytes(spec.box_dim[0])
@@ -694,24 +687,63 @@ fn build_launch(
                         ));
                     }
                 };
-                let target = match *binding {
-                    KernelParamBinding::TmaOutput { ret_index, spec } => {
-                        let element_bytes = spec
-                            .data_type
-                            .element_bytes()
-                            .ok_or_else(|| format!("tensor map of `{}` packs elements", param.name))?;
-                        TensorMapTarget::Output(MapGeometry {
-                            buffer: storage_slot(abi, ret_index.into()),
-                            rank: spec.rank as usize,
-                            dims: spec.global_dim,
-                            strides: spec.global_stride_bytes,
-                            boxes: spec.box_dim,
-                            element_bytes,
-                        })
+                ParamValue::TensorMap(
+                    BoxShape {
+                        rows,
+                        row_bytes: row as u32,
+                        swizzle,
+                        rank: spec.rank as u8,
+                        data_type: spec.data_type,
+                        is_output: false,
+                        writable: false,
+                        initialized: true,
+                    },
+                    TensorMapTarget::ReadOnlyInput,
+                )
+            }
+            KernelParamBinding::TmaOutput { ret_index, spec } => {
+                let row = spec
+                    .data_type
+                    .inner_box_bytes(spec.box_dim[0])
+                    .map_err(|e| format!("tensor map of `{}`: {e:?}", param.name))?;
+                let rows: u32 = spec.box_dim[1..spec.rank as usize].iter().product();
+                let swizzle = match spec.swizzle {
+                    TmaSwizzle::None => Swizzle::None,
+                    TmaSwizzle::B32 => Swizzle::B32,
+                    TmaSwizzle::B64 => Swizzle::B64,
+                    TmaSwizzle::B128 => Swizzle::B128,
+                    other => {
+                        return Err(format!(
+                            "tensor map of `{}`: {other:?} is not modelled",
+                            param.name
+                        ));
                     }
-                    _ => TensorMapTarget::ReadOnlyInput,
                 };
-                ParamValue::TensorMap(BoxShape { rows, row_bytes: row as u32, swizzle }, target)
+                let slot = storage_slot(abi, usize::from(ret_index));
+                let element_bytes = spec
+                    .data_type
+                    .element_bytes()
+                    .ok_or_else(|| format!("tensor map of `{}` packs elements", param.name))?;
+                ParamValue::TensorMap(
+                    BoxShape {
+                        rows,
+                        row_bytes: row as u32,
+                        swizzle,
+                        rank: spec.rank as u8,
+                        data_type: spec.data_type,
+                        is_output: true,
+                        writable: buffers[slot].writable,
+                        initialized: buffers[slot].initialized,
+                    },
+                    TensorMapTarget::Output(MapGeometry {
+                        buffer: slot,
+                        rank: spec.rank as usize,
+                        dims: spec.global_dim,
+                        strides: spec.global_stride_bytes,
+                        boxes: spec.box_dim,
+                        element_bytes,
+                    }),
+                )
             }
         };
         params.push((param.name.clone(), value));
@@ -725,7 +757,7 @@ fn build_launch(
         shared_symbol: kernel.extern_shared_sym.clone(),
         buffers,
         vector_reductions: target_reduces_vectors(target_sm),
-        in_bounds: integers.is_none_or(|ints| !steered || ints == Integers::Zero),
+        in_bounds: integers.is_none_or(|ints| !steered || ints == Integers::ZERO),
         track_scratch_races: false,
         pending_tiles: Vec::new(),
         turns,
@@ -928,10 +960,14 @@ fn arg_dim_grows(abi: &FormalKernelAbi, arg: u8, dim: u8) -> bool {
     }
 }
 
-/// Whether a scratch's bytes grow with its launch's operands: each factor of its size an operand's extents (`ArgDim`,
-/// `ArgDims`, `SubArgDim` on non-fixed axes) but for at most one fixed element width (a lane's widest access, 16 bytes),
-/// so that no launch outgrows a fixed size.
+/// Whether a scratch's bytes grow with its launch's operands: either every factor is an operand extent (`ArgDim`,
+/// `ArgDims`, `SubArgDim` on non-fixed axes) plus at most one fixed element width up to 16 bytes, or the scratch is a
+/// validated gathered query-shared band accumulator (`[Fixed(4 * W), B, (Hq), CeilDivArgDim(Skv, block_kv)]`) whose
+/// `CeilDivArgDim` matches `grid_rules[0]` and whose `W` matches `dims[3]` of a rank-4 F32 `[_, _, 1, W]` band operand.
 fn grows_with_operands(spec: &FormalScratchSpec, abi: &FormalKernelAbi) -> bool {
+    if is_gathered_band_scratch(spec, abi) {
+        return true;
+    }
     let (mut extents, mut widths) = (0, 0);
     for factor in spec.size_factors {
         match factor {
@@ -951,6 +987,62 @@ fn grows_with_operands(spec: &FormalScratchSpec, abi: &FormalKernelAbi) -> bool 
         }
     }
     extents > 0 && widths <= 1
+}
+
+/// Strictly validates the 4-factor per-key-tile gathered band scratch emitted by `attention::gathered_bias_grads`:
+/// - BSHD (`Q` rank 4): `[Fixed(4 * W), ArgDim(Q, 0), ArgDim(Q, 2), CeilDivArgDim(K, 1, div)]`
+/// - BHSD (`Q` rank 3): `[Fixed(4 * W), ArgDim(Q, 0), CeilDivArgDim(K, 1, div), One]`
+///
+/// `div > 0` matches `abi.grid_rules[0]` (`CeilDivArgDim { arg: 1, dim: 1, div, mul >= 1 }`) and `W` matches
+/// `dims[3] == Fixed(W)` of an actual rank-4 F32 operand with `dims[2] == Fixed(1)` (query-shared band bias).
+fn is_gathered_band_scratch(spec: &FormalScratchSpec, abi: &FormalKernelAbi) -> bool {
+    use crate::codegen::abi::{GridDimRule, dtype_bit};
+    use crate::codegen::tma::BufferDType;
+
+    let q_rank = abi.arg_specs.first().and_then(|a| a.rank);
+    let k_ok = abi.arg_specs.get(1).and_then(|a| a.rank).is_some_and(|r| r >= 2);
+    if !k_ok {
+        return false;
+    }
+    let (bytes, div) = match (q_rank, spec.size_factors) {
+        (
+            Some(4),
+            [
+                ScratchFactor::Fixed(bytes),
+                ScratchFactor::ArgDim { arg: 0, dim: 0 },
+                ScratchFactor::ArgDim { arg: 0, dim: 2 },
+                ScratchFactor::CeilDivArgDim { arg: 1, dim: 1, div },
+            ],
+        )
+        | (
+            Some(3),
+            [
+                ScratchFactor::Fixed(bytes),
+                ScratchFactor::ArgDim { arg: 0, dim: 0 },
+                ScratchFactor::CeilDivArgDim { arg: 1, dim: 1, div },
+                ScratchFactor::One,
+            ],
+        ) => (bytes, div),
+        _ => return false,
+    };
+    if bytes == 0 || !bytes.is_multiple_of(4) || div == 0 {
+        return false;
+    }
+    let matches_grid_x = matches!(
+        abi.grid_rules[0],
+        GridDimRule::CeilDivArgDim { arg: 1, dim: 1, div: g_div, mul } if g_div == div && mul >= 1
+    );
+    if !matches_grid_x {
+        return false;
+    }
+    let f32_mask = dtype_bit(BufferDType::F32);
+    let width = bytes / 4;
+    abi.arg_specs.iter().any(|arg| {
+        arg.dtype_mask == f32_mask
+            && arg.rank == Some(4)
+            && arg.dims[2] == DimConstraint::Fixed(1)
+            && arg.dims[3] == DimConstraint::Fixed(width)
+    })
 }
 
 fn scratch_targets(abi: &FormalKernelAbi, scratch_base: usize, abi_wide: bool) -> Vec<ScratchTarget> {
@@ -982,7 +1074,7 @@ pub fn emitted_work(
     let certified =
         abi.eval_launch(target_sm, args, rets, free_scalars, None).map_err(|e| format!("the launch: {e}"))?;
     let most = args.iter().flat_map(|arg| arg.dims.into_iter().take(arg.rank.into())).max().unwrap_or(0);
-    let integers = Some(Integers::Split { end: most });
+    let integers = Some(Integers::Each(Pattern::Split { end: most }));
     let launch = build_launch(kernel, abi, target_sm, args, rets, &certified, integers, turns)?;
     let mut maps = BTreeMap::new();
     for (param, binding) in certified.bindings().iter().enumerate() {
@@ -1501,13 +1593,30 @@ impl Audit<'_> {
             let mut shape = vec![Extent::Whole(1); self.free.len()];
             shape[i] = extent;
             let reach = self.free[i].size(extent);
-            for (dim, extent) in self.free.iter().zip(&mut shape) {
+            let mut grew_companion = false;
+            for (j, (dim, ext)) in self.free.iter().zip(&mut shape).enumerate() {
+                if j == i {
+                    continue;
+                }
                 // A grid axis of single elements counts batches or heads, not positions.
                 if let Some(tile) = dim.tile.filter(|tile| dim.in_grid && *tile > 1) {
-                    *extent = Extent::Whole(reach.div_ceil(tile * dim.cluster_tiles));
+                    *ext = Extent::Whole(reach.div_ceil(tile * dim.cluster_tiles));
                 }
             }
-            self.run_shapes(&[(shape, Values::Uniform)])?;
+            self.run_shapes(&[(shape.clone(), Values::Uniform)])?;
+            if self.missed().is_some() || !self.coverage.pipelines.turned_over() {
+                for (j, (dim, ext)) in self.free.iter().zip(&mut shape).enumerate() {
+                    if j != i && !dim.in_grid && dim.tile.is_none() && self.steers(dim.at) {
+                        // Grow companion integer/bitmask axes (e.g. `key_words` for `spans.bits`)
+                        // alongside the walked loop so tiles past word 0 are audited too.
+                        *ext = Extent::Whole(reach.div_ceil(16).max(tiles));
+                        grew_companion = true;
+                    }
+                }
+                if grew_companion {
+                    self.run_shapes(&[(shape, Values::Uniform)])?;
+                }
+            }
             if self.missed().is_none() && self.coverage.pipelines.turned_over() {
                 break;
             }
@@ -1851,27 +1960,29 @@ impl Audit<'_> {
             .iter()
             .flat_map(|arg| arg.dims.into_iter().take(arg.rank.into()))
             .collect();
-        let split = |end: u64| Integers::Split { end };
+        let split = |end: u64| Integers::Each(Pattern::Split { end });
         let integer_operands = args.iter().filter(|arg| is_integer(arg.dtype)).count();
         let steered = integer_operands > 0;
         let most = ends.last().copied().unwrap_or(0);
         // Bounds in two operands hold elements only where the operands differ; one integer operand has nothing to raise.
         let raised = (integer_operands > 1).then_some(Integers::Raised);
+        let raised_indexed = (integer_operands > 2).then_some(Integers::RaisedIndexed);
         let contents = match (steered, values) {
-            (false, _) => vec![Integers::Zero],
+            (false, _) => vec![Integers::ZERO],
             (true, Values::Ordinary) => vec![split(most)],
-            (true, Values::Uniform) => [Integers::Zero, Integers::Largest].into_iter().chain(raised).collect(),
+            (true, Values::Uniform) => [Integers::ZERO, Integers::LARGEST].into_iter().chain(raised).collect(),
             (true, Values::All) => [
                 split(most),
-                Integers::Zero,
-                Integers::Index,
-                Integers::Reversed,
-                Integers::Alternating,
-                Integers::Negative,
-                Integers::Largest,
+                Integers::ZERO,
+                Integers::Each(Pattern::Index),
+                Integers::Each(Pattern::Reversed),
+                Integers::Each(Pattern::Alternating),
+                Integers::Each(Pattern::Constant(u32::MAX)),
+                Integers::LARGEST,
             ]
             .into_iter()
             .chain(raised)
+            .chain(raised_indexed)
             .chain(ends.iter().map(|end| split(*end)))
             .collect(),
         };
@@ -2437,66 +2548,73 @@ mod tests {
         (work, args, rets)
     }
 
+    /// An attention backward of every gradient on `target_sm`, of 2 heads of 256 tokens 64 wide, as the planner tiles it.
+    fn backward_of(target_sm: TargetSm) -> (crate::codegen::attention::AttentionLaunchPlan, GeneratedKernel) {
+        use crate::codegen::attention::derive_attention_plan;
+        let (heads, seq, dim) = (2u64, 256u64, 64u32);
+        let req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillBackward,
+            dtype: MmaDType::Bf16,
+            batch: 1,
+            seq_q: seq as u32,
+            seq_kv: seq as u32,
+            num_q_heads: heads as u32,
+            num_kv_heads: heads as u32,
+            head_dim: dim,
+            value_dim: dim,
+            page_size: 0,
+            mask: AttentionMask::Full,
+            softcap: false,
+            has_sinks: false,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: false,
+            requested_block_q: 0,
+            requested_block_kv: 0,
+            requested_stages: 0,
+            requested_splits: 0,
+            keeps_probabilities: false,
+            staged_key_bytes: 0,
+            values_in_key: false,
+            makes: GRADIENTS_MADE,
+            split_grads: false,
+        };
+        let plan = derive_attention_plan(req, facts(target_sm)).unwrap();
+        let spec = AttentionCodegenSpec {
+            symbol: "work".into(),
+            target_sm,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: plan.block_q,
+            block_kv: plan.block_kv,
+            head_dim: dim,
+            value_dim: dim,
+            stages: plan.stages,
+            cluster_ctas: plan.cluster_ctas,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: plan.uses_cta_group_2,
+            uses_pdl: false,
+            mask: AttentionMask::Full,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: plan.swizzle,
+            surface: AttentionSurface::default(),
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("{target_sm:?}: {e}"));
+        (plan, generated)
+    }
+
     /// An attention backward's work, counted as its clusters run, is that of its tiles: over every pair of a tile of
     /// queries and one of keys, `S = Q·Kᵀ`, `dP = dO·Vᵀ`, `dV += Pᵀ·dO`, `dK += dSᵀ·Q` and `dQ += dS·K`, three products over
     /// the heads' columns and two over the values', with no tile padded where the tiles divide the sequence; and no plain
     /// load's latency binds it, whether `mma.sync`, `wgmma` or `tcgen05` multiplies (`floor::work_binds`).
     #[test]
     fn an_attention_backward_does_the_work_of_its_tiles_bound_by_it() {
-        use crate::codegen::attention::derive_attention_plan;
         let (heads, seq, dim) = (2u64, 256u64, 64u32);
         for target_sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a] {
-            let req = AttentionPlanRequest {
-                kind: AttentionScheduleKind::PrefillBackward,
-                dtype: MmaDType::Bf16,
-                batch: 1,
-                seq_q: seq as u32,
-                seq_kv: seq as u32,
-                num_q_heads: heads as u32,
-                num_kv_heads: heads as u32,
-                head_dim: dim,
-                value_dim: dim,
-                page_size: 0,
-                mask: AttentionMask::Full,
-                softcap: false,
-                has_sinks: false,
-                has_doc_ids: false,
-                accurate: false,
-                uses_pdl: false,
-                requested_block_q: 0,
-                requested_block_kv: 0,
-                requested_stages: 0,
-                requested_splits: 0,
-                keeps_probabilities: false,
-                staged_key_bytes: 0,
-                values_in_key: false,
-                makes: GRADIENTS_MADE,
-                split_grads: false,
-            };
-            let plan = derive_attention_plan(req, facts(target_sm)).unwrap();
-            let spec = AttentionCodegenSpec {
-                symbol: "work".into(),
-                target_sm,
-                direction: AttentionDirection::BackwardDkvDq,
-                dtype: MmaDType::Bf16,
-                block_q: plan.block_q,
-                block_kv: plan.block_kv,
-                head_dim: dim,
-                value_dim: dim,
-                stages: plan.stages,
-                cluster_ctas: plan.cluster_ctas,
-                allow_nonportable_cluster: false,
-                uses_cta_group_2: plan.uses_cta_group_2,
-                uses_pdl: false,
-                mask: AttentionMask::Full,
-                softcap: false,
-                gqa_ratio: 1,
-                swizzle: plan.swizzle,
-                surface: AttentionSurface::default(),
-                kv_splits: 1,
-                packed_heads: 1,
-            };
-            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("{target_sm:?}: {e}"));
+            let (plan, generated) = backward_of(target_sm);
             // Heads (the leading extent of every operand) 2, the sequence 256.
             let (work, _, _) = work_of(&generated, target_sm, |at| if at.dim == 0 { heads } else { seq });
             let macs = heads * seq * seq * u64::from(5 * dim);
@@ -2506,6 +2624,17 @@ mod tests {
             let floor = crate::codegen::floor::emitted_floor(target_sm, &work, shape).unwrap();
             assert_eq!(crate::codegen::floor::work_binds(&floor), Ok(()), "{target_sm:?}");
         }
+    }
+
+    /// TMA reads Hopper's tile of `dQ` (`bwd::reduces_dq`) out of the stage the step has done with until thread 0, which
+    /// sent it, waits for the reads, before the ring loads the stage again or the CTA ends.
+    #[test]
+    fn a_tile_of_dq_is_read_before_its_stage_is_loaded_again_or_the_cta_ends() {
+        const IS_READ: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::BulkWait { read: true, .. });
+        let (_, generated) = backward_of(TargetSm::Sm90a);
+        assert_eq!(audit(&generated, TargetSm::Sm90a, |_| {}).map(|_| ()), Ok(()));
+        let ended = audit(&generated, TargetSm::Sm90a, |s| drop_first(s, IS_READ)).expect_err("ended during a read");
+        assert!(ended.contains("bulk copies"), "{ended}");
     }
 
     /// A copy of `per` floats a thread through its registers over `ctas` CTAs of 128 threads, the loads of each thread
@@ -5893,5 +6022,266 @@ mod tests {
         let err_rank = audit_protocol(&k_rank, &kernel.formal_abi, facts, kernel.turns)
             .expect_err("TMA store with mismatched coordinate rank must be rejected");
         assert!(err_rank.contains("coordinate rank"), "unexpected error: {err_rank}");
+    }
+
+    #[test]
+    fn tma_reduce_requires_writable_initialized_f32_output_map() {
+        use crate::codegen::attention::{
+            AttentionCodegenSpec, AttentionDirection, AttentionMask, AttentionSurface, emit_attention_ptx,
+        };
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let kernel = emit_attention_ptx(&AttentionCodegenSpec {
+            symbol: "tma_reduce_check".into(),
+            target_sm: TargetSm::Sm90a,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: 64,
+            block_kv: 64,
+            head_dim: 64,
+            value_dim: 64,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: SwizzleMode::B128,
+            surface: AttentionSurface::default(),
+            kv_splits: 1,
+            packed_heads: 1,
+        })
+        .expect("Hopper attention backward emits");
+        let ptx_kernel = &kernel.module.kernels[0];
+        let dq_idx = kernel
+            .formal_abi
+            .param_roles
+            .iter()
+            .position(|role| matches!(role, FormalParamRole::TmaOutput(0)))
+            .expect("tmap_dq output binding");
+        // 1. Swapping tmap_dq to a read-only TmaInput (arg 7 = donated F32 dQ) must fail audit_protocol.
+        let mut wrong_dir = kernel.formal_abi.clone();
+        let donated_arg = wrong_dir.allowed_aliases.iter().find(|a| a.ret_index == 0).unwrap().arg_index;
+        wrong_dir.param_roles[dq_idx] = FormalParamRole::TmaInput(donated_arg);
+        assert!(
+            audit_protocol(ptx_kernel, &wrong_dir, facts, kernel.turns).is_err(),
+            "read-only TmaInput must be refused for TMA reduce"
+        );
+        // 2. Dropping the alias / zeroing so output 0 is uninitialized must fail audit_protocol.
+        let mut uninit = kernel.formal_abi.clone();
+        uninit.allowed_aliases.clear();
+        uninit.zeroed_ret_indices.clear();
+        assert!(
+            audit_protocol(ptx_kernel, &uninit, facts, kernel.turns).is_err(),
+            "uninitialized TmaOutput must be refused for TMA reduce"
+        );
+        // 3. Changing tmap_dq's expected TMA data_type from Float32 to Uint32 must fail audit_protocol.
+        let mut wrong_dtype = kernel.formal_abi.clone();
+        let dq_exp = wrong_dtype
+            .tma_expectations
+            .iter_mut()
+            .find(|exp| usize::from(exp.param_index) == dq_idx)
+            .expect("tmap_dq expectation");
+        dq_exp.data_type = crate::codegen::tma::TmaDataType::Uint32;
+        assert!(
+            audit_protocol(ptx_kernel, &wrong_dtype, facts, kernel.turns).is_err(),
+            "non-Float32 TmaOutput must be refused for FP32 TMA reduce"
+        );
+    }
+
+    #[test]
+    fn gathered_band_scratch_rejects_wrong_width_and_divisor() {
+        use crate::codegen::abi::dtype_bit;
+        use crate::codegen::attention::{
+            AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionSurface, Bias,
+            emit_attention_ptx,
+        };
+        use crate::codegen::tma::BufferDType;
+
+        let kernel = emit_attention_ptx(&AttentionCodegenSpec {
+            symbol: "band_scratch_guard".into(),
+            target_sm: TargetSm::Sm90a,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: 64,
+            block_kv: 64,
+            head_dim: 64,
+            value_dim: 64,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Full,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: SwizzleMode::B128,
+            surface: AttentionSurface {
+                layout: AttentionLayout::Bshd,
+                heads: 4,
+                bias: Some(Bias::Band { width: 48, rows: false, heads: true, queries: false, origin_rows: false }),
+                bias_grads: true,
+                deterministic: true,
+                ..AttentionSurface::default()
+            },
+            kv_splits: 1,
+            packed_heads: 1,
+        })
+        .expect("deterministic query-shared band backward emits");
+        let abi = &kernel.formal_abi;
+        let scratch = &abi.scratch_specs[0];
+        assert!(grows_with_operands(scratch, abi), "valid gathered band scratch must qualify");
+
+        // 1. Wrong Fixed width matching an unrelated non-F32 dim (head_dim = 64 -> 256 B) must be rejected.
+        let mut bad_width = *scratch;
+        bad_width.size_factors[0] = ScratchFactor::Fixed(4 * 64);
+        assert!(!grows_with_operands(&bad_width, abi), "unrelated Fixed(4 * head_dim) must not qualify");
+
+        // 2. Wrong CeilDivArgDim divisor mismatching grid_rules[0] (div = 32 vs block_kv = 64) must be rejected.
+        let mut bad_div = *scratch;
+        bad_div.size_factors[3] = ScratchFactor::CeilDivArgDim { arg: 1, dim: 1, div: 32 };
+        assert!(!grows_with_operands(&bad_div, abi), "mismatched CeilDivArgDim divisor must not qualify");
+
+        // 3. Non-F32 band operand or non-query-shared (dims[2] != Fixed(1)) must be rejected.
+        let band_arg = abi
+            .arg_specs
+            .iter()
+            .position(|a| {
+                a.dtype_mask == dtype_bit(BufferDType::F32)
+                    && a.rank == Some(4)
+                    && a.dims[2] == DimConstraint::Fixed(1)
+                    && a.dims[3] == DimConstraint::Fixed(48)
+            })
+            .expect("band operand");
+        let mut non_f32 = abi.clone();
+        non_f32.arg_specs[band_arg].dtype_mask = dtype_bit(BufferDType::Bf16);
+        assert!(!grows_with_operands(scratch, &non_f32), "non-F32 band operand must not qualify");
+
+        let mut per_query = abi.clone();
+        per_query.arg_specs[band_arg].dims[2] = DimConstraint::AnyPos;
+        assert!(!grows_with_operands(scratch, &per_query), "per-query band operand must not qualify");
+
+        // 4. Dropping Hq (`size_factors[2] = One`) on rank-4 BSHD or replacing Q's batch with the band's singleton axis must be rejected.
+        let mut dropped_hq = *scratch;
+        dropped_hq.size_factors[2] = ScratchFactor::One;
+        assert!(!grows_with_operands(&dropped_hq, abi), "dropping Hq on rank-4 BSHD must not qualify");
+
+        let mut singleton_batch = *scratch;
+        singleton_batch.size_factors[1] = ScratchFactor::ArgDim { arg: band_arg as u8, dim: 0 };
+        assert!(!grows_with_operands(&singleton_batch, abi), "band singleton batch axis must not replace Q[0]");
+    }
+
+    #[test]
+    fn predicated_tma_copy_is_refused() {
+        let broken = handwritten(
+            1,
+            "ld.param.u64 %rd0, [out];
+             mov.u32 %r0, %tid.x;
+             mov.u32 %r1, 0;
+             mov.f32 %f0, 0f00000000;
+             setp.eq.u32 %p0, %r0, 0;
+             @%p0 cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%r1], [%rd0, {0, 0}], [%r1];
+             mul.wide.u32 %rd1, %r0, 4;
+             add.u64 %rd1, %rd0, %rd1;
+             st.global.f32 [%rd1], %f0;
+             ret;"
+                .into(),
+        )
+        .expect_err("per-instruction predicated TMA copy must be refused");
+        assert!(broken.contains("per-instruction predicate"), "{broken}");
+    }
+
+    #[test]
+    fn elect_sync_requires_converged_warp() {
+        let ok = handwritten(
+            1,
+            "ld.param.u64 %rd0, [out];
+             mov.u32 %r0, %tid.x;
+             mov.u32 %r1, 0;
+             mov.f32 %f0, 0f00000000;
+             setp.lt.u32 %p0, %r0, 32;
+             @!%p0 bra L_SKIP;
+             elect.sync _|%p0, 0xffffffff;
+             @!%p0 bra L_SKIP;
+             st.shared.u32 [%r1], %r0;
+             L_SKIP: bar.sync 0;
+             mul.wide.u32 %rd1, %r0, 4;
+             add.u64 %rd1, %rd0, %rd1;
+             st.global.f32 [%rd1], %f0;
+             ret;"
+                .into(),
+        );
+        assert_eq!(ok, Ok(()));
+        let diverged = handwritten(
+            1,
+            "ld.param.u64 %rd0, [out];
+             mov.u32 %r0, %tid.x;
+             mov.f32 %f0, 0f00000000;
+             setp.eq.u32 %p0, %r0, 0;
+             @!%p0 bra L_SKIP;
+             elect.sync _|%p0, 0xffffffff;
+             L_SKIP: mul.wide.u32 %rd1, %r0, 4;
+             add.u64 %rd1, %rd0, %rd1;
+             st.global.f32 [%rd1], %f0;
+             ret;"
+                .into(),
+        );
+        assert!(diverged.is_err(), "diverged warp reaching elect.sync must fail");
+        let varying_mask = handwritten(
+            1,
+            "ld.param.u64 %rd0, [out];
+             mov.u32 %r0, %tid.x;
+             mov.f32 %f0, 0f00000000;
+             setp.eq.u32 %p0, %r0, 0;
+             selp.u32 %r1, 0xffffffff, 0, %p0;
+             elect.sync _|%p0, %r1;
+             mul.wide.u32 %rd1, %r0, 4;
+             add.u64 %rd1, %rd0, %rd1;
+             st.global.f32 [%rd1], %f0;
+             ret;"
+                .into(),
+        );
+        assert!(
+            varying_mask.is_err(),
+            "elect.sync with lane-varying member mask must fail"
+        );
+        // Control: Hopper backward (`backward_of(Sm90a)`) passes `audit_protocol` cleanly with unpredicated
+        // `TmaReduceAdd`, `BulkCommit`, and `BulkWait` inside the elected `%p_done` block.
+        // Adding the already-true elected predicate `@%p_done` to any of those three instructions alone leaves
+        // runtime semantics unchanged, so rejection isolates `Program::lower`'s predicate ban.
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let (_, bwd) = backward_of(TargetSm::Sm90a);
+        let control = &bwd.module.kernels[0];
+        assert!(
+            audit_protocol(control, &bwd.formal_abi, facts, bwd.turns).is_ok(),
+            "Hopper backward control must pass audit_protocol"
+        );
+        let base_stmts = control.body.stmts().unwrap();
+        for (label, matches_op) in [
+            ("TmaReduceAdd", (|i: &PtxInst| matches!(i, PtxInst::TmaReduceAdd { .. })) as fn(&PtxInst) -> bool),
+            ("BulkCommit", |i| matches!(i, PtxInst::BulkCommit)),
+            ("BulkWait", |i| matches!(i, PtxInst::BulkWait { .. })),
+        ] {
+            let mut stmts = base_stmts.to_vec();
+            let pos = stmts
+                .iter()
+                .position(|s| matches!(s, PtxStmt::Op { guard: None, inst } if matches_op(inst)))
+                .unwrap_or_else(|| panic!("expected unpredicated {label} in Hopper backward"));
+            if let PtxStmt::Op { guard, .. } = &mut stmts[pos] {
+                *guard = Some(crate::codegen::inst::Guard {
+                    pred: crate::codegen::inst::Reg::from("%p_done"),
+                    negated: false,
+                });
+            }
+            let mut mutated = control.clone();
+            mutated.body = crate::codegen::inst::PtxBody::from(stmts);
+            let err = audit_protocol(&mutated, &bwd.formal_abi, facts, bwd.turns)
+                .unwrap_err();
+            assert!(
+                err.contains("per-instruction predicate"),
+                "per-instruction predicated {label} must be refused by Program::lower: {err}"
+            );
+        }
     }
 }

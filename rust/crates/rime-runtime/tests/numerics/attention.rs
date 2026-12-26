@@ -242,6 +242,85 @@ fn attention_goes_back_to_the_gradients_of_its_operands() {
     }
 }
 
+/// The backward at the tiles the planner takes at length, 4096 queries and keys, over a call that no tile of them divides:
+/// heads of 64, 128 and 256 columns, full and causal, every gradient against 64-bit arithmetic. The other tests' tiles of
+/// a backward on Hopper and Blackwell are 64 by 64 at two stages, which no call at length takes there.
+#[test]
+fn attention_goes_back_at_the_planners_tiles() {
+    let (gpu, mut stream, target_sm) = device();
+    let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+    for width in [64, 128, 256] {
+        let call = Call { layout: AttentionLayout::Bhsd, batch: 1, heads: 2, kv_heads: 2, queries: 200, keys: 200, width, value_width: width };
+        let hosts = [1, 2, 5, 9].map(|seed| filled(call.heads * call.queries * width, seed));
+        let [q, k, v, d_out] = hosts.each_ref().map(|values| upload(&gpu, &mut stream, &call.dims(call.heads, call.queries, width), values));
+        let [q_wide, k_wide, v_wide, cotangent] = hosts.each_ref().map(|values| wide(values.as_slice()));
+        let scale = Scalar::F32((scale_of(width) * std::f64::consts::LOG2_E) as f32);
+        for mask in [AttentionMask::Full, AttentionMask::Causal] {
+            let sees = move |_: usize, query: usize, key: usize| mask == AttentionMask::Full || key <= query;
+            let reference = Reference {
+                call,
+                sees: &sees,
+                initial: &|_, _, _| None,
+                values: &v_wide,
+                value_heads_width: width,
+                bias: &|_, _, _, _| 0.0,
+                fill: None,
+                cap: None,
+                drop: &|_, _, _, _| 1.0,
+                scales: &|_, _, _, _| 1.0,
+                rounds: None,
+            };
+            let (weights, out, sums) = reference.forward(&q_wide, &k_wide);
+            let (along, expected, _) = reference.backward([&q_wide, &k_wide], (&weights, &out), &cotangent);
+            let req = AttentionPlanRequest {
+                seq_kv: 4096,
+                num_kv_heads: call.kv_heads as u32,
+                head_dim: width as u32,
+                value_dim: width as u32,
+                mask,
+                ..request(AttentionScheduleKind::PrefillBackward, 4096, call.heads)
+            };
+            let plan = derive_attention_plan(req, facts).unwrap();
+            let kernel = load(
+                &gpu,
+                &emit_attention_ptx(&AttentionCodegenSpec {
+                    symbol: "planned".into(),
+                    target_sm,
+                    direction: AttentionDirection::BackwardDkvDq,
+                    dtype: MmaDType::Bf16,
+                    block_q: plan.block_q,
+                    block_kv: plan.block_kv,
+                    head_dim: width as u32,
+                    value_dim: width as u32,
+                    stages: plan.stages,
+                    cluster_ctas: plan.cluster_ctas,
+                    allow_nonportable_cluster: false,
+                    uses_cta_group_2: plan.uses_cta_group_2,
+                    uses_pdl: false,
+                    mask,
+                    softcap: false,
+                    gqa_ratio: 1,
+                    swizzle: plan.swizzle,
+                    surface: AttentionSurface::default(),
+                    kv_splits: 1,
+                    packed_heads: 1,
+                })
+                .unwrap(),
+            );
+            let [lse, along] = [&sums, &along].map(|values| values.iter().map(|x| *x as f32).collect::<Vec<f32>>());
+            let [lse, tail, along] = [lse, tail_of(&sums), along]
+                .map(|values| gpu.from_host(&mut stream, BufferDType::F32, &call.stats(), &values).unwrap());
+            let [dq, dk, dv] = [(); 3].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &call.dims(call.heads, call.queries, width)).unwrap());
+            let args = [&q, &k, &v, &d_out, &lse, &tail, &along, &dq];
+            stream.run(kernel.launch(&args, &[&dq, &dk, &dv], &[scale]).unwrap()).unwrap();
+            let what = format!("{width} wide, {mask:?}, {}x{} at {} stages", plan.block_q, plan.block_kv, plan.stages);
+            for ((name, got), want) in [("dq", &dq), ("dk", &dk), ("dv", &dv)].into_iter().zip(&expected) {
+                assert_near(&format!("{what}: {name}"), &values(&mut stream, got), want, 0.02);
+            }
+        }
+    }
+}
+
 /// fp32 queries, keys and values off TF32's grid at the highest precision (`AttentionSurface::highest`): three TF32
 /// products of each operand's parts keep fp32's accuracy, where one TF32 product keeps its operands' 10 bits. Forward and
 /// backward, on every target, whose `mma.sync` multiplies TF32.
@@ -593,6 +672,7 @@ fn decoding_is_attention_whole_and_in_parts() {
         io_dtype: ReductionIoDType::Bf16,
         req: AttentionPlanRequest { requested_splits, ..request(kind, 1, heads) },
         kv_head_major_pages: false,
+        has_spans: false,
     };
     let mut run = |kernel: GeneratedKernel, args: &[&Tensor], outputs: (BufferDType, &[usize]), sums: &[usize], scalars: &[Scalar]| {
         let output = gpu.zeros(&mut stream, outputs.0, &sizes(outputs.1)).unwrap();
@@ -948,6 +1028,8 @@ fn a_deterministic_call_sums_a_shared_bias_gradient_in_order() {
         Bias::Key { rows: false, heads: true },
         Bias::Dense { rows: true, heads: false },
         Bias::Band { width: BAND as u32, rows: false, heads: true, queries: true, origin_rows: false },
+        Bias::Band { width: BAND as u32, rows: false, heads: true, queries: false, origin_rows: false },
+        Bias::Band { width: BAND as u32, rows: true, heads: true, queries: false, origin_rows: true },
     ];
     for form in forms {
         let bias = BiasCase::new(form, call);
@@ -968,12 +1050,18 @@ fn a_deterministic_call_sums_a_shared_bias_gradient_in_order() {
         let (weights, out, sums) = reference.forward(&q_wide, &k_wide);
         let (along, grads, dlogit) = reference.backward([&q_wide, &k_wide], (&weights, &out), &wide(&cotangent));
         let surface = AttentionSurface { layout: AttentionLayout::Bshd, bias: Some(form), bias_grads: true, deterministic: true, ..AttentionSurface::default() };
-        let [queries_pass, keys_pass] = [AttentionDirection::BackwardDq, AttentionDirection::BackwardDkvDq]
-            .map(|direction| load(&gpu, &surface_kernel(target_sm, direction, call, (surface, false), false)));
-        // Rows of the bias's terms for each batch row and head: a dense bias's and a band's of each query.
+        let specs = [AttentionDirection::BackwardDq, AttentionDirection::BackwardDkvDq]
+            .map(|direction| surface_spec(target_sm, direction, call, (surface, false), false));
+        let [queries_pass, keys_pass] = specs.each_ref().map(|spec| load(&gpu, &emit_attention_ptx(spec).unwrap()));
+        // Rows of the bias's terms for each batch row and head: a dense bias's and a band's of each query; a
+        // query-shared band gathers one slice per key-tile CTA.
         let (dims, _) = &bias.terms[0];
         let (queries, terms) = if dims.len() == 4 { (dims[2], dims[3]) } else { (1, dims[2]) };
-        let sum = emit_gathered_bias_sum(form, (b as u32, h as u32), (queries as u32, terms as u32), &sizes(dims), target_sm);
+        let slices = match form {
+            Bias::Band { queries: false, .. } => sk.div_ceil(specs[1].block_kv as usize),
+            _ => 1,
+        };
+        let sum = emit_gathered_bias_sum(form, (b as u32, h as u32), (queries as u32, slices as u32, terms as u32), &sizes(dims), target_sm);
         let sum = load(&gpu, &sum.unwrap());
         let stats = |stream: &mut Stream, values: &[f32]| gpu.from_host(stream, BufferDType::F32, &call.stats(), values).unwrap();
         let lse = stats(&mut stream, &sums.iter().map(|x| *x as f32).collect::<Vec<f32>>());
@@ -989,7 +1077,7 @@ fn a_deterministic_call_sums_a_shared_bias_gradient_in_order() {
             let args: Vec<Value> = [&q, &k, &v, &d_out, &lse, &tail, &along].into_iter().chain(&operands).map(|tensor| step.tensor(tensor)).collect();
             let [dq, dk, dv] = made.each_ref().map(|tensor| step.tensor(tensor));
             let gradient = step.tensor(&dbias);
-            let gathered = step.workspace(BufferDType::F32, &[(b * h * queries * terms) as u64]).unwrap();
+            let gathered = step.workspace(BufferDType::F32, &[(b * h * queries * slices * terms) as u64]).unwrap();
             step.zero(gathered).unwrap();
             step.launch_with_scratch(&queries_pass, &args, &[dq], &[(gathered, 0)], &[scale]).unwrap();
             step.launch_with_scratch(&keys_pass, &args, &[dk, dv], &[(gathered, 0)], &[scale]).unwrap();
@@ -1122,7 +1210,8 @@ fn surface_spec(
     // Heads wider than 128 take tiles as the planner has them with `mma.sync`, whose shared memory holds as many stages as
     // it does: a backward's 32 rows, four column groups of warps taking each gradient's columns in parts.
     let wide_heads = call.width.max(call.value_width) > 128 && !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma);
-    let planned = || {
+    // The planner's tile, or its stages of a tile of `tile` queries and keys.
+    let planned = |tile: u32| {
         let kind = match direction {
             AttentionDirection::Forward => AttentionScheduleKind::PrefillForward,
             AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq => AttentionScheduleKind::PrefillBackward,
@@ -1134,6 +1223,8 @@ fn surface_spec(
             head_dim: call.width as u32,
             value_dim: call.value_width as u32,
             softcap,
+            requested_block_q: tile,
+            requested_block_kv: tile,
             ..request(kind, call.queries, call.heads)
         };
         let plan = derive_attention_plan(req, NvidiaTargetFacts::for_sm(target_sm).unwrap()).unwrap();
@@ -1142,7 +1233,10 @@ fn surface_spec(
     let [block_q, block_kv, cluster_ctas, stages] = match (target_sm, direction) {
         (TargetSm::Sm100a | TargetSm::Sm103a, AttentionDirection::Forward) if pair => [256, 128, 2, 2],
         (TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm90a, AttentionDirection::Forward) => [128, 64, 1, 2],
-        _ if wide_heads => planned(),
+        _ if wide_heads => planned(0),
+        // A backward's tile of 64 queries and keys, at the stages its shared memory holds: Hopper's of heads 256 wide
+        // beside its tile of `dQ` (`bwd::reduces_dq`), one.
+        (_, AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq) => planned(64),
         _ => [64, 64, 1, 2],
     };
     AttentionCodegenSpec {
@@ -1215,7 +1309,15 @@ impl BiasCase {
             Bias::Key { .. } => (vec![eighths(vec![1, h, sk], 11, 0.5)], None),
             Bias::Dense { .. } => (vec![eighths(vec![b, 1, sq, sk], 13, 0.75)], None),
             Bias::Separable => (vec![eighths(vec![b, h, sq], 9, 1.0), eighths(vec![b, h, sk], 7, 0.0)], None),
-            Bias::Band { .. } => (vec![eighths(vec![1, h, sq, BAND], 5, 0.25)], Some((vec![1, sq], (0..sq).map(band_origin).collect()))),
+            Bias::Band { width, rows, heads, queries, origin_rows } => {
+                let w = width as usize;
+                let dims = vec![if rows { b } else { 1 }, if heads { h } else { 1 }, if queries { sq } else { 1 }, w];
+                let orows = if origin_rows { b } else { 1 };
+                let origins: Vec<i32> = (0..orows)
+                    .flat_map(|row| (0..sq).map(move |q| band_origin(q) + (row as i32) * 3))
+                    .collect();
+                (vec![eighths(dims, 5, 0.25)], Some((vec![orows, sq], origins)))
+            }
         };
         Self { bias, terms, origins }
     }
@@ -1234,9 +1336,11 @@ impl BiasCase {
             Bias::Separable => {
                 vec![(0, Self::place(dims(0), [row, head, query, 0])), (1, Self::place(dims(1), [row, head, key, 0]))]
             }
-            Bias::Band { .. } => {
-                let column = key as i64 - i64::from(band_origin(query));
-                let held = (0..BAND as i64).contains(&column);
+            Bias::Band { width, origin_rows, .. } => {
+                let (odims, odata) = self.origins.as_ref().unwrap();
+                let orig = odata[(if origin_rows { row } else { 0 }) * odims[1] + query];
+                let column = key as i64 - i64::from(orig);
+                let held = (0..width as i64).contains(&column);
                 held.then(|| (0, Self::place(dims(0), [row, head, query, column as usize]))).into_iter().collect()
             }
         }
@@ -2547,5 +2651,136 @@ fn attention_takes_its_edges() {
         assert_near(&format!("{what} fp32 delta dO through the gate"), &values(&mut stream, &d_eff32), &want_eff32, 1e-3);
         assert_near(&format!("{what} fp32 delta D"), &values(&mut stream, &terms32), &want_d32, 1e-3);
         assert_near(&format!("{what} fp32 delta gate's gradient"), &values(&mut stream, &d_gate32), &want_gate, 0.02);
+    }
+}
+
+/// Vector `DecodeDirect` with head-major pages (`page_size=16`), 1-run `spans`, `softcap=0.5`, and head `sinks`
+/// (`B=2, Sq=1, Hq=4, Hkv=2, D ∈ {64, 256}`) keeps `P @ V` in FP32 and matches 64-bit truth closely across both
+/// windowed (`spans=true`) and non-windowed (`kv_lens`-only) calls.
+#[test]
+fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
+    let (gpu, mut stream, target_sm) = device();
+    let (b, sq, hq, hkv, pg, pool, max_pg) = (2usize, 1usize, 4usize, 2usize, 16usize, 4usize, 2usize);
+    let page_table_host: [i32; 4] = [2, 0, 0, 3];
+    let kv_lens_host: [i32; 2] = [21, 32];
+    let span_start_host: [i32; 2] = [5, 17];
+    // Row 0 ends before kv_len (18 < 21); row 1 ends past kv_len (40 > 32), exercising both sides of min(kv_len, end).
+    let span_end_host: [i32; 2] = [18, 40];
+    let sinks_host: [f32; 4] = [-0.75, 0.25, -0.125, 0.5];
+    for (d, has_spans, cap_opt, has_sinks) in [
+        (256usize, true, Some(0.5f32), true),
+        (256usize, false, Some(0.5f32), false),
+        (64usize, true, None, true),
+        (64usize, false, None, false),
+    ] {
+        let q_host = filled(b * sq * hq * d, 19);
+        let k_host = filled(hkv * pool * pg * d, 29);
+        let v_host = filled(hkv * pool * pg * d, 43);
+        let scale_nat = (d as f64).powf(-0.5);
+        let scale_log2e = (scale_nat * std::f64::consts::LOG2_E) as f32;
+        let spec = FlashDecodeSpec {
+            target_sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::DecodeDirect,
+                dtype: MmaDType::Bf16,
+                batch: b as u32,
+                seq_q: sq as u32,
+                seq_kv: (max_pg * pg) as u32,
+                num_q_heads: hq as u32,
+                num_kv_heads: hkv as u32,
+                head_dim: d as u32,
+                value_dim: d as u32,
+                page_size: pg as u32,
+                mask: AttentionMask::Full,
+                softcap: cap_opt.is_some(),
+                has_sinks,
+                has_doc_ids: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: 1,
+                keeps_probabilities: false,
+                staged_key_bytes: 0,
+                values_in_key: false,
+                makes: GRADIENTS_MADE,
+                split_grads: false,
+            },
+            kv_head_major_pages: true,
+            has_spans,
+        };
+        let kernel = load(&gpu, &emit_flash_decode_direct_ptx(spec).unwrap());
+        let q = upload_as(&gpu, &mut stream, &sizes(&[b, sq, hq, d]), &q_host, MmaDType::Bf16);
+        let k = upload_as(&gpu, &mut stream, &sizes(&[hkv, pool, pg, d]), &k_host, MmaDType::Bf16);
+        let v = upload_as(&gpu, &mut stream, &sizes(&[hkv, pool, pg, d]), &v_host, MmaDType::Bf16);
+        let sstart = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, sq]), &span_start_host).unwrap();
+        let send = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, sq]), &span_end_host).unwrap();
+        let lens = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b]), &kv_lens_host).unwrap();
+        let pt = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, max_pg]), &page_table_host).unwrap();
+        let sinks = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[hq]), &sinks_host).unwrap();
+        let mut args: Vec<&Tensor> = vec![&q, &k, &v];
+        if has_spans {
+            args.extend([&sstart, &send]);
+        }
+        args.extend([&lens, &pt]);
+        if has_sinks {
+            args.push(&sinks);
+        }
+        let out = gpu.zeros(&mut stream, BufferDType::Bf16, &sizes(&[b, sq, hq, d])).unwrap();
+        let lse = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[b, hq, sq])).unwrap();
+        let scalars = [Scalar::F32(scale_log2e), Scalar::F32(cap_opt.unwrap_or(0.0))];
+        stream.run(kernel.launch(&args, &[&out, &lse], &scalars).unwrap()).unwrap();
+
+        let mut want_out = vec![0.0f64; b * sq * hq * d];
+        let mut want_lse = vec![0.0f64; b * hq * sq];
+        let gqa = hq / hkv;
+        for row in 0..b {
+            let klo = if has_spans { span_start_host[row].max(0) as usize } else { 0 };
+            let khi = if has_spans {
+                (kv_lens_host[row].min(span_end_host[row])).max(0) as usize
+            } else {
+                kv_lens_host[row].max(0) as usize
+            };
+            for head in 0..hq {
+                let kh = head / gqa;
+                let mut logits = Vec::with_capacity(khi.saturating_sub(klo));
+                let mut m = if has_sinks { f64::from(sinks_host[head]) } else { f64::NEG_INFINITY };
+                for ki in klo..khi {
+                    let phys = page_table_host[row * max_pg + ki / pg] as usize;
+                    let poff = ki % pg;
+                    let mut dot = 0.0f64;
+                    for c in 0..d {
+                        let qv = bf16(f64::from(q_host[(row * hq + head) * d + c]));
+                        let kv = bf16(f64::from(k_host[((kh * pool + phys) * pg + poff) * d + c]));
+                        dot += qv * kv;
+                    }
+                    let logit = match cap_opt {
+                        Some(cap) => f64::from(cap) * (dot * scale_nat / f64::from(cap)).tanh(),
+                        None => dot * scale_nat,
+                    };
+                    m = m.max(logit);
+                    logits.push((phys, poff, logit));
+                }
+                let mut denom = if has_sinks { (f64::from(sinks_host[head]) - m).exp() } else { 0.0 };
+                let mut acc = vec![0.0f64; d];
+                for &(phys, poff, logit) in &logits {
+                    let w = (logit - m).exp();
+                    denom += w;
+                    for c in 0..d {
+                        let vv = bf16(f64::from(v_host[((kh * pool + phys) * pg + poff) * d + c]));
+                        acc[c] += w * vv;
+                    }
+                }
+                want_lse[row * hq + head] = (m + denom.ln()) * std::f64::consts::LOG2_E;
+                for c in 0..d {
+                    want_out[(row * hq + head) * d + c] = acc[c] / denom;
+                }
+            }
+        }
+        let what = format!("decode paged d={d} spans={has_spans} cap={cap_opt:?} sinks={has_sinks}");
+        assert_near(&format!("{what} out"), &values(&mut stream, &out), &want_out, 0.006);
+        assert_near(&format!("{what} lse"), &values(&mut stream, &lse), &want_lse, 1e-3);
     }
 }

@@ -9,6 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::Error;
+use crate::client::Transfers;
 use crate::exchange::{Exchange, Kind, Peers};
 use crate::number::{Class, Element, Number, fused};
 use crate::program::{Binary, Compare, Composite, Dot, Literal, Node, Op, Program, Shape, Unary, Value};
@@ -56,13 +57,14 @@ pub(crate) fn node(
     node: &Node,
     mut ins: Vec<Bytes>,
     peers: &dyn Peers,
+    transfers: Option<&dyn Transfers>,
 ) -> Result<Vec<Bytes>, Error> {
     let captured = ins.split_off(node.operands.len());
     let around: HashMap<Value, Bytes> = node.captures.iter().copied().zip(captured).collect();
     // Each body can use the values of those around it, which are the frames below its own.
     let mut frames = Vec::new();
     // What the last frame to end was for.
-    let mut done = match enter(program, node, ins, peers)? {
+    let mut done = match enter(program, node, ins, peers, transfers)? {
         Entered::Done(results) => return Ok(results),
         Entered::Inside(frame) => {
             frames.push(frame);
@@ -76,7 +78,7 @@ pub(crate) fn node(
             frame.at += 1;
         }
         if let Some(node) = body.nodes.get(frame.at) {
-            match enter(program, node, get(&frames, &around, &node.operands)?, peers)? {
+            match enter(program, node, get(&frames, &around, &node.operands)?, peers, transfers)? {
                 Entered::Done(results) => done = Some(results),
                 Entered::Inside(frame) => frames.push(frame),
             }
@@ -159,8 +161,34 @@ enum Entered {
     Inside(Frame),
 }
 
-fn enter(program: &Program, node: &Node, ins: Vec<Bytes>, peers: &dyn Peers) -> Result<Entered, Error> {
+/// A transfer made by a top-level host step or inside a control-flow region. The last
+/// result is its token, carrying the order even though it has no bytes.
+pub(crate) fn transfer(
+    transfers: Option<&dyn Transfers>,
+    channel: i64,
+    to_host: bool,
+    ins: &[Bytes],
+    sizes: impl Iterator<Item = usize>,
+) -> Result<Vec<Bytes>, Error> {
+    let host = transfers.ok_or_else(|| Error::invalid(format!("a program that transfers on channel {channel} is run with no transfers")))?;
+    let mut out = sizes.map(|bytes| zeroed(bytes).map(Rc::new)).collect::<Result<Vec<_>, _>>()?;
+    match (to_host, ins.first(), out.first_mut()) {
+        (true, Some(sent), _) => host.send(channel, sent)?,
+        (false, _, Some(got)) => host.receive(channel, Rc::make_mut(got).as_mut_slice())?,
+        _ => return Err(Error::internal("a transfer has nothing to send or receive")),
+    }
+    Ok(out)
+}
+
+fn enter(
+    program: &Program, node: &Node, ins: Vec<Bytes>, peers: &dyn Peers, transfers: Option<&dyn Transfers>,
+) -> Result<Entered, Error> {
     let (body, args, then) = match &node.op {
+        Op::Send { channel } | Op::Recv { channel } => {
+            let sizes = node.results.iter().map(|id| program.values[*id].bytes());
+            let to_host = matches!(node.op, Op::Send { .. });
+            return transfer(transfers, *channel, to_host, &ins, sizes).map(Entered::Done);
+        }
         Op::Call { function } | Op::Composite(Composite { function, .. }) => {
             (program.functions[*function].body, ins, Then::Return)
         }
@@ -295,10 +323,6 @@ pub(crate) fn compute(
     // A token holds nothing.
     if matches!(op, Op::After) {
         return Ok(vec![Vec::new(); to.len()]);
-    }
-    if let Op::Send { channel } | Op::Recv { channel } = op {
-        let why = format!("a transfer on channel {channel} inside a loop, branch or call that the host computes as it is");
-        return Err(Error::unimplemented(why));
     }
     if let Op::Reduce { dims, body } = op {
         return reduce(program, (dims, *body), of, ins, to);

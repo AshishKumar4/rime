@@ -71,10 +71,19 @@ fn launch(kernel: &Launch, reads: &[usize], writes: &[usize], scratch: &[(usize,
         .unwrap_or_else(|why| refused(&code.symbol, format!("{why:?}")));
     let (params, shared, body) = entry(code);
     assert_eq!(params.len(), abi.param_roles.len(), "{}: its parameters", code.symbol);
-    // Rows that lie next to each other, the innermost dimension first in the spec.
-    let map = |tensor: &usize, spec: &TmaTiledSpec| {
-        let dims = spec.global_dim;
-        let sizes = if spec.rank == 3 { [dims[2], dims[1], dims[0]] } else { [1, dims[1], dims[0]] };
+    // Tensor map preserving full rank (up to 4D, e.g. BSHD `[D, H, S, B]`), box extents, strides, dtype, and direction.
+    let map = |tensor: &usize, spec: &TmaTiledSpec, writable: bool| {
+        let rank = spec.rank as usize;
+        assert!((1..=4).contains(&rank), "{}: TMA rank {rank} exceeds interpreter limit", code.symbol);
+        let mut global_dims = [1u32; 4];
+        let mut box_dims = [1u32; 4];
+        let mut strides_bytes = [0u64; 3];
+        for d in 0..rank {
+            global_dims[d] = spec.global_dim[d] as u32;
+            box_dims[d] = spec.box_dim[d];
+        }
+        let n = rank.saturating_sub(1);
+        strides_bytes[..n].copy_from_slice(&spec.global_stride_bytes[..n]);
         let swizzle = match spec.swizzle {
             TmaSwizzle::None => Swizzle::None,
             TmaSwizzle::B32 => Swizzle::B32,
@@ -85,9 +94,13 @@ fn launch(kernel: &Launch, reads: &[usize], writes: &[usize], scratch: &[(usize,
         let element_bytes = spec.data_type.element_bytes().unwrap_or_else(|| refused(&code.symbol, "packed elements".into()));
         Argument::Map(TensorMap {
             buffer: buffer(tensor),
-            sizes: sizes.map(|size| size as u32),
-            box_sizes: [spec.box_dim[1], spec.box_dim[0]],
+            rank: spec.rank as u8,
+            global_dims,
+            box_dims,
+            strides_bytes,
             element_bytes: element_bytes as u32,
+            data_type: spec.data_type,
+            writable,
             swizzle,
         })
     };
@@ -95,8 +108,8 @@ fn launch(kernel: &Launch, reads: &[usize], writes: &[usize], scratch: &[(usize,
         let argument = match binding {
             KernelParamBinding::DeviceArg(nth) => Argument::Buffer { buffer: buffer(&reads[*nth as usize]), first: 0 },
             KernelParamBinding::DeviceRet(nth) => Argument::Buffer { buffer: buffer(&writes[*nth as usize]), first: 0 },
-            KernelParamBinding::TmaInput { arg_index, spec } => map(&reads[*arg_index as usize], spec),
-            KernelParamBinding::TmaOutput { ret_index, spec } => map(&writes[*ret_index as usize], spec),
+            KernelParamBinding::TmaInput { arg_index, spec } => map(&reads[*arg_index as usize], spec, false),
+            KernelParamBinding::TmaOutput { ret_index, spec } => map(&writes[*ret_index as usize], spec, true),
             KernelParamBinding::ScalarU32(bits) | KernelParamBinding::ScalarF32Bits(bits) => Argument::Word((*bits).into()),
             KernelParamBinding::ScalarU64(bits) | KernelParamBinding::ScalarF64Bits(bits) => Argument::Word(*bits),
             KernelParamBinding::Scratch(nth) => {
@@ -168,12 +181,11 @@ fn viewed(compiled: &Compiled, tensors: &[usize], memory: &mut [Vec<u8>]) {
 fn steps(compiled: &Compiled, steps_: &[Step], memory: &mut [Vec<u8>], peer: &dyn Peers) -> Result<(), Error> {
     let program = &compiled.program;
     for Step { action, reads, writes } in steps_ {
-        assert!(writes.iter().all(|tensor| compiled.tensors[*tensor].within.is_none()), "a step writes a view");
         viewed(compiled, reads, memory);
         let ins: Vec<Vec<u8>> = reads.iter().map(|tensor| memory[*tensor].clone()).collect();
         match action {
             Action::Define(node) => {
-                let results = eval::node(program, node, ins.into_iter().map(Rc::new).collect(), peer)?;
+                let results = eval::node(program, node, ins.into_iter().map(Rc::new).collect(), peer, None)?;
                 writes.iter().zip(results).for_each(|(to, bytes)| memory[*to].clone_from(&bytes));
             }
             Action::Copy => {
@@ -226,6 +238,17 @@ fn steps(compiled: &Compiled, steps_: &[Step], memory: &mut [Vec<u8>], peer: &dy
                     steps(compiled, turn, memory, peer)?;
                     taken += 1;
                 }
+                // The steps inside have committed their writes, including any overlapping views.
+                continue;
+            }
+        }
+        // This oracle holds a separate Vec for each view. Write its changes back to the
+        // backing tensor so reads of the whole or another view see exactly the same bytes.
+        for &tensor in writes {
+            if let Some((root, at)) = compiled.tensors[tensor].within {
+                let at = at as usize;
+                let [src, dst] = memory.get_disjoint_mut([tensor, root]).unwrap();
+                dst[at..at + src.len()].copy_from_slice(src);
             }
         }
     }
@@ -670,7 +693,7 @@ impl Maker {
             Element::F32 => self.random.one(&[None, Some(Binary::Add), Some(Binary::Maximum), Some(Binary::Minimum)]),
             _ => self.random.one(&[None, Some(Binary::Add), Some(Binary::Maximum), Some(Binary::Minimum), Some(Binary::Xor)]),
         };
-        self.op(body, Op::Scatter(Scatter { to: from, starts, by }), &[a, moved, updates], (element, &dims))
+        self.op(body, Op::Scatter(Scatter { unique: false, to: from, starts, by }), &[a, moved, updates], (element, &dims))
     }
 
     /// Sorts `a` along `dim`, with where each of its elements was, and takes some from the start of either.
@@ -984,6 +1007,45 @@ fn small_floats_convert_as_their_bits_say() {
                 .collect();
             assert!(apart.is_empty(), "{small}, result {nth}: (element, (found, wanted)) {apart:x?}");
         }
+    }
+}
+
+/// Unpack every pair, perform arithmetic, and repack in the order used by block-scaled weights.
+/// The second input includes ties whose neighbours have different spacing, and a value just past a tie.
+#[test]
+fn fp4_pairs_convert_in_both_directions() {
+    let module = r#"
+        "builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<256xui8>, tensor<8xf64>) ->
+            (tensor<512xbf16>, tensor<256xui8>, tensor<8xf4E2M1FN>)}> ({
+            ^bb0(%packed: tensor<256xui8>, %x: tensor<8xf64>):
+            %pairs = "stablehlo.bitcast_convert"(%packed) : (tensor<256xui8>) -> tensor<256x2xf4E2M1FN>
+            %flat = "stablehlo.reshape"(%pairs) : (tensor<256x2xf4E2M1FN>) -> tensor<512xf4E2M1FN>
+            %wide = "stablehlo.convert"(%flat) : (tensor<512xf4E2M1FN>) -> tensor<512xbf16>
+            %back = "stablehlo.convert"(%wide) : (tensor<512xbf16>) -> tensor<512xf4E2M1FN>
+            %neg = "stablehlo.negate"(%back) : (tensor<512xf4E2M1FN>) -> tensor<512xf4E2M1FN>
+            %two = "stablehlo.reshape"(%neg) : (tensor<512xf4E2M1FN>) -> tensor<256x2xf4E2M1FN>
+            %bytes = "stablehlo.bitcast_convert"(%two) : (tensor<256x2xf4E2M1FN>) -> tensor<256xui8>
+            %rounded = "stablehlo.convert"(%x) : (tensor<8xf64>) -> tensor<8xf4E2M1FN>
+            "func.return"(%wide, %bytes, %rounded) : (tensor<512xbf16>, tensor<256xui8>, tensor<8xf4E2M1FN>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+    let program = Program::read(module.as_bytes()).expect("a program");
+    let bytes: Vec<u8> = (0..=255).collect();
+    let magnitudes = [0f32, 0.5, 1., 1.5, 2., 3., 4., 6.];
+    let wide: Vec<u8> = bytes.iter().flat_map(|&pair| [pair & 15, pair >> 4]).flat_map(|code| {
+        let x = magnitudes[usize::from(code & 7)];
+        let x = if code & 8 == 0 { x } else { -x };
+        ((x.to_bits() >> 16) as u16).to_le_bytes()
+    }).collect();
+    let values = [0.25f64, 0.75, 1.25, 1.25 + 2f64.powi(-40), -1.75, 3.5, 5., -9.];
+    let inputs = vec![vec![bytes.clone(), values.into_iter().flat_map(f64::to_le_bytes).collect()]];
+    let expected = vec![wide, bytes.iter().map(|byte| byte ^ 0x88).collect(), vec![0, 2, 2, 3, 12, 6, 6, 15]];
+    let h100 = DeviceTarget { sm_major: 9, ..B200 };
+    for device in [h100, B200] {
+        let (_, actual, defined) = compare_runs(&program, device, true, |_| inputs.clone());
+        assert_eq!(defined[0], expected);
+        assert_eq!(actual, defined, "{device:?}");
     }
 }
 
@@ -1743,8 +1805,7 @@ fn a_rows_sum_is_added_to_each_of_its_elements_several_at_a_time() {
 /// A row against a matrix whose columns lie side by side, as a decoder's one row against its weights, is folded a
 /// column a thread, threads side by side reading columns side by side, in pieces of the matrix's rows where those are
 /// many; its sums are as one at a time makes them, of a short matrix and of one folded in pieces. So too where what is
-/// made of the sums, as a residual added to them, is in the launch that folds them: no warp's threads share a column,
-/// each reading a row of its own.
+/// made of the sums, as a residual added to them, is in the launch that folds them.
 #[test]
 fn a_row_against_columns_side_by_side_is_folded_a_column_a_thread() {
     for (depth, columns, added) in [(64, 512, false), (4096, 512, false), (64, 32, true), (4096, 32, true)] {
@@ -1758,16 +1819,61 @@ fn a_row_against_columns_side_by_side_is_folded_a_column_a_thread() {
             y = maker.op(0, Op::Binary(Binary::Add), &[y, residual], (Element::S32, &[1, columns]));
         }
         let program = maker.returns(&[y]);
-        let (compiled, found, want) = both(&program, &mut maker.random);
+        let (_, found, want) = both(&program, &mut maker.random);
         assert!(found == want, "{depth} rows of {columns}");
-        if added && depth == 64 {
-            let launched = compiled.steps.iter().filter_map(|step| match &step.action {
-                Action::Launch(kernel) => Some(kernel.launches.iter().map(|launch| launch.code.ptx.as_str())),
-                _ => None,
-            });
-            assert!(!launched.flatten().any(|ptx| ptx.contains("shfl")), "{depth} rows of {columns}: no warp shares a column");
+    }
+}
+
+/// On a full processor array a vector of columns per thread could shrink a long partial sum to two blocks.
+/// Both the streaming product and the sum of its parts have work for every SM.
+#[test]
+fn a_split_projection_keeps_the_device_busy_through_its_merge() {
+    let device = DeviceTarget { sm_major: 9, sm_count: 132, ..B200 };
+    let target = Target { device: Some(device), devices: vec![0], ..Target::default() };
+    for (depth, columns) in [(4096, 4096), (4096, 6144), (4096, 8192), (12288, 4096)] {
+        let mut maker = Maker::new(23);
+        let x = maker.param(Element::Bf16, &[1, depth]);
+        let w = maker.param(Element::Bf16, &[depth, columns]);
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
+        let y = maker.op(0, Op::Dot(dot), &[x, w], (Element::Bf16, &[1, columns]));
+        let compiled = compile(maker.returns(&[y]), &Options::default(), &target).unwrap();
+        let launches: Vec<_> = compiled.steps.iter().filter_map(|step| match &step.action {
+            Action::Launch(kernel) => Some(kernel.launches.iter()),
+            _ => None,
+        }).flatten().collect();
+        assert!(!launches.is_empty());
+        for launch in launches {
+            let bound = launch.code.abi.eval_launch(launch.code.target, &launch.args, &launch.rets, &[], None).unwrap();
+            let blocks = bound.grid().into_iter().product::<u32>();
+            assert!(blocks >= device.sm_count, "{depth} x {columns}: {blocks} blocks for {:?}", launch.args);
         }
     }
+}
+
+/// A grid of full vectors can occupy a smaller part of the same architecture while leaving SMs idle
+/// on the larger one. The emitted launch must agree with the thread count used by fusion on each.
+#[test]
+fn column_vectors_use_the_devices_own_processor_count() {
+    let count = 1 << 20;
+    let buffer = Buffer { ty: Ty::F32, count };
+    let part = Part {
+        dims: vec![count],
+        nodes: vec![loops::Node::Load { input: 0, at: Index::dim(0) }, loops::Node::Unary(loops::Unary::Abs, 0)],
+        fold: None,
+        stores: vec![Store::new(0, Index::dim(0), 1)],
+    };
+    let op = Loops { inputs: vec![buffer], outputs: vec![buffer], parts: vec![part], in_place: Vec::new() };
+    let grid_threads = |sm_count| {
+        let target = DeviceTarget { sm_major: 9, sm_count, ..B200 };
+        let launch = loops::compile_loops(&op, &target).unwrap();
+        let abi = &launch.kernel.formal_abi;
+        let device = launch.kernel.module.target_sm;
+        let run = abi.eval_launch(device, &launch.args, &launch.rets, &[], None).unwrap();
+        let threads = u64::from(run.grid()[0]) * u64::from(abi.required_block[0]);
+        assert_eq!(threads, op.steps(u64::from(sm_count) * 2048).unwrap());
+        threads
+    };
+    assert!(grid_threads(114) < grid_threads(132));
 }
 
 /// A product whose kernel's blocks leave most of a device's processors idle, as a router's of a few rows into a few
@@ -1984,6 +2090,62 @@ fn a_loop_updates_its_state_where_it_is() {
     assert_eq!(count(turns, &|step| matches!(step.action, Action::Copy) && large(step)), 0);
 }
 
+/// A layerwise optimizer slices away a singleton, works with a matrix and puts it back.
+/// The slice normalizes negative indices with captured constants, the store with local ones.
+#[test]
+fn updating_the_layer_just_read_does_not_copy_the_other_layers() {
+    for turns in [1, 4] {
+        let mut maker = Maker::new(31);
+        let ty = Element::S32;
+        let bank = maker.param(ty, &[4, 8, 64]);
+        maker.program.functions[0].params[0].alias = Some(0);
+        let zero = maker.splat(0, ty, &[], 0);
+        let size = maker.splat(0, ty, &[], 4);
+        let state = [zero, bank];
+        let (condition, body) = (maker.body(&state), maker.body(&state));
+        let index = maker.program.bodies[condition].args[0];
+        let limit = maker.splat(condition, ty, &[], turns);
+        let more = maker.op(condition, Op::Compare(Compare::Lt), &[index, limit], (Element::Pred, &[]));
+        maker.program.bodies[condition].results = vec![more];
+        let [index, stack] = maker.program.bodies[body].args[..] else { unreachable!() };
+        let normalized = |maker: &mut Maker, zero, size| {
+            let negative = maker.op(body, Op::Compare(Compare::Lt), &[index, zero], (Element::Pred, &[]));
+            let wrapped = maker.op(body, Op::Binary(Binary::Add), &[index, size], (ty, &[]));
+            maker.op(body, Op::Select, &[negative, wrapped, index], (ty, &[]))
+        };
+        let from = normalized(&mut maker, zero, size);
+        let local = maker.splat(body, ty, &[], 0);
+        let rows = maker.splat(body, ty, &[], 4);
+        let to = normalized(&mut maker, local, rows);
+        let layer = maker.op(body, Op::DynamicSlice, &[stack, from, zero, zero], (ty, &[1, 8, 64]));
+        let row = maker.op(body, Op::Reshape, &[layer], (ty, &[8, 64]));
+        let row = maker.op(body, Op::Unary(Unary::Negate), &[row], (ty, &[8, 64]));
+        let new = maker.op(body, Op::Reshape, &[row], (ty, &[1, 8, 64]));
+        let stack = maker.op(body, Op::DynamicUpdateSlice, &[stack, new, to, local, local], (ty, &[4, 8, 64]));
+        let one = maker.splat(body, ty, &[], 1);
+        let next = maker.op(body, Op::Binary(Binary::Add), &[index, one], (ty, &[]));
+        maker.program.bodies[body].results = vec![next, stack];
+        let results = state.map(|id| maker.like(id));
+        maker.node(0, Op::While { condition, body }, &state, results.to_vec());
+        // The last step selects the new optimizer state when every update is committed.
+        // The unused old arm must not keep the original bank live across the scan.
+        let commit = maker.splat(0, Element::Pred, &[], 1);
+        let gate = maker.param(Element::Pred, &[]);
+        let proposed = maker.op(0, Op::Select, &[gate, results[1], results[1]], (ty, &[4, 8, 64]));
+        let result = maker.op(0, Op::Select, &[commit, proposed, bank], (ty, &[4, 8, 64]));
+        let whole = maker.op(0, Op::Reshape, &[result], (ty, &[1, 4, 8, 64]));
+        let narrow = maker.op(0, Op::Convert, &[whole], (Element::S16, &[1, 4, 8, 64]));
+        let program = maker.returns(&[whole, narrow]);
+        let (plan, got, want) = both(&program, &mut maker.random);
+        assert_eq!(got, want);
+        assert_eq!(plan.outputs[0], plan.inputs[0]);
+        let bank_copy = |step: &Step| matches!(step.action, Action::Copy)
+            && plan.tensors[step.writes[0]].shape.count() >= 4 * 8 * 64;
+        assert_eq!(count(&plan.steps, &bank_copy), 0);
+        assert_eq!(plan.steps.iter().any(|step| matches!(step.action, Action::Loop { .. })), turns > 1);
+    }
+}
+
 /// The rows of an argument that no result takes over, side by side and from a byte any tensor may start at, are read
 /// where they are, a view of the argument: no launch copies them. From another byte they are copied.
 #[test]
@@ -2106,7 +2268,7 @@ fn a_scatters_updates_to_one_place_are_combined_in_one_order_where_runs_are_to_a
             let into = maker.param(Element::F32, dims);
             let starts = maker.param(Element::S32, places);
             let updates = maker.param(Element::F32, given);
-            let scatter = Scatter { to: to.to_vec(), starts: own.to_vec(), by };
+            let scatter = Scatter { unique: false, to: to.to_vec(), starts: own.to_vec(), by };
             let found = maker.op(0, Op::Scatter(scatter), &[into, starts, updates], (Element::F32, dims));
             let program = maker.returns(&[found]);
             // Each batch writes row 1 twice, with different values in each batch. The other cases include an
@@ -2134,13 +2296,97 @@ fn a_scatters_updates_to_one_place_are_combined_in_one_order_where_runs_are_to_a
     let mut maker = Maker::new(14);
     let (into, starts, updates) =
         (maker.param(Element::F32, &[8, 4]), maker.param(Element::S32, &[6, 1]), maker.param(Element::F32, &[6, 4]));
-    let scatter = Scatter { to: rows.to_vec(), starts: vec![Some(0), None], by: Some(Binary::Subtract) };
+    let scatter = Scatter { unique: false, to: rows.to_vec(), starts: vec![Some(0), None], by: Some(Binary::Subtract) };
     let found = maker.op(0, Op::Scatter(scatter), &[into, starts, updates], (Element::F32, &[8, 4]));
     let program = maker.returns(&[found]);
     let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
     let options = Options { deterministic: true, ..Options::default() };
     let refused = compile(program, &options, &on).expect_err("a refusal");
     assert_eq!(refused.code, crate::Code::Unimplemented, "{}", refused.message);
+}
+
+/// Disjoint windows may subtract in place. An invalid index clamped onto a valid window
+/// must not participate in the read or the subtraction. The last columns test the tail.
+#[test]
+fn a_unique_scatter_keeps_narrow_updates_and_skips_whole_invalid_windows() {
+    for (name, element) in [("bf16", Element::Bf16), ("f32", Element::F32), ("i16", Element::S16)] {
+        let table = format!("tensor<8x33x{name}>");
+        let rows = format!("tensor<4x33x{name}>");
+        let places = "tensor<4x1xi32>";
+        let module = format!(r#""builtin.module"() ({{
+          "func.func"() <{{sym_name = "main", function_type = ({table}, {places}, {rows}) -> {table},
+                           arg_attrs = [{{tf.aliasing_output = 0 : i32}}, {{}}, {{}}]}}> ({{
+            ^bb0(%base: {table}, %at: {places}, %updates: {rows}):
+            %out = "stablehlo.scatter"(%base, %at, %updates) <{{unique_indices = true,
+              scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [1],
+              inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>}}> ({{
+              ^bb0(%a: tensor<{name}>, %b: tensor<{name}>):
+                %d = "stablehlo.subtract"(%a, %b) : (tensor<{name}>, tensor<{name}>) -> tensor<{name}>
+                "stablehlo.return"(%d) : (tensor<{name}>) -> ()
+            }}) : ({table}, {places}, {rows}) -> {table}
+            "func.return"(%out) : ({table}) -> ()
+          }}) : () -> ()
+        }}) : () -> ()"#);
+        let program = Program::read(module.as_bytes()).unwrap();
+        let bytes = |size| (0..size).flat_map(|i| {
+            let mut bytes = vec![0; element.bytes()];
+            Number::Int(i % 13 - 6).write(element, &mut bytes);
+            bytes
+        }).collect::<Vec<_>>();
+        let indices = [-1i32, 0, 7, 8].into_iter().flat_map(i32::to_le_bytes).collect::<Vec<_>>();
+        for deterministic in [false, true] {
+            let (plan, got, want) = compare_runs(&program, B200, deterministic, |_| {
+                vec![vec![bytes(8 * 33), indices.clone(), bytes(4 * 33)]]
+            });
+            assert_eq!(got, want);
+            assert_eq!(plan.outputs[0], plan.inputs[0]);
+            assert_eq!(plan.workspace, 0);
+        }
+    }
+}
+
+/// A training transaction can update a parameter and its moments together. The old values
+/// are used in each other's arithmetic and have to be read before any of the stores.
+#[test]
+fn pointwise_updates_can_take_several_donations_in_one_launch() {
+    let mut maker = Maker::new(61);
+    let shape = (Element::S32, &[4096][..]);
+    let [a, b, c] = [0, 1, 2].map(|i| {
+        let input = maker.param(shape.0, shape.1);
+        maker.program.functions[0].params[i].alias = Some(i);
+        input
+    });
+    let updated = [(a, b), (b, c), (c, a)].map(|(x, y)| maker.op(0, Op::Binary(Binary::Subtract), &[x, y], shape));
+    let program = maker.returns(&updated);
+    let (plan, got, want) = both(&program, &mut maker.random);
+    assert_eq!(got, want);
+    assert_eq!(plan.inputs, plan.outputs);
+    assert_eq!(plan.steps.len(), 1);
+}
+
+/// A foreign composite can use nested attributes without a representation in the kernel
+/// ABI. Its decomposition reads a dimension of the original input as a constant.
+#[test]
+fn an_extent_in_a_foreign_composite_is_computed_before_a_shard_is_taken() {
+    let module = r#""builtin.module"() ({
+      "sdy.mesh"() <{mesh = #sdy.mesh<["x"=2]>, sym_name = "mesh"}> : () -> ()
+      "func.func"() <{sym_name = "main", function_type = (tensor<8x4xf32>) -> tensor<i32>,
+                       arg_attrs = [{sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>}]}> ({
+        ^bb0(%x: tensor<8x4xf32>):
+        %out = "stablehlo.composite"(%x) <{name = "other.rows", decomposition = @rows,
+             composite_attributes = {precision_config = ["DEFAULT", "DEFAULT"]}}> : (tensor<8x4xf32>) -> tensor<i32>
+        "func.return"(%out) : (tensor<i32>) -> ()
+      }) : () -> ()
+      "func.func"() <{sym_name = "rows", sym_visibility = "private", function_type = (tensor<8x4xf32>) -> tensor<i32>}> ({
+        ^bb0(%x: tensor<8x4xf32>):
+        %n = "stablehlo.get_dimension_size"(%x) <{dimension = 0 : i64}> : (tensor<8x4xf32>) -> tensor<i32>
+        "func.return"(%n) : (tensor<i32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 2 : i32} : () -> ()"#;
+    let program = Program::read(module.as_bytes()).unwrap();
+    let (plan, got, _) = both(&program, &mut Random(1));
+    assert_eq!(plan.tensors[plan.inputs[0]].shape.dims, [4, 4]);
+    assert_eq!(got, vec![vec![8i32.to_le_bytes().to_vec()]; 2]);
 }
 
 /// A scatter into an operand of no places along a dimension its updates each go to one place of, as a hybrid decoder's
@@ -2220,6 +2466,158 @@ fn a_stack_updated_in_place_is_read_a_layer_at_a_time_where_it_is() {
         let (_, found, want) = both(&program, &mut maker.random);
         assert!(found == want, "the versions before the updates, the stack's result first {first}");
     }
+}
+
+/// A donated stack returned as the concatenation of its updated layers stays where it is.
+/// A later loop carrying an overlapping slice must still see the old bytes, and putting layers
+/// back in another order cannot overwrite one before it has been read.
+#[test]
+fn a_donated_stack_is_written_through_its_disjoint_slices() {
+    for (donate, overlap, reverse, chain) in [
+        (true, false, false, false),
+        (false, false, false, false),
+        (true, true, false, false),
+        (true, false, true, false),
+        (true, false, false, true),
+    ] {
+        let mut maker = Maker::new(91);
+        let ty = Element::S32;
+        let stack = maker.param(ty, &[3, 1024]);
+        let mut update = maker.param(ty, &[1, 512]);
+        maker.program.functions[0].params[0].alias = donate.then_some(0);
+        let zero = maker.splat(0, ty, &[], 0);
+        let mut parts = Vec::new();
+        for layer in 0..3 {
+            let cut = Op::Slice { start: vec![layer, 0], stride: vec![1, 1] };
+            let old = maker.op(0, cut, &[stack], (ty, &[1, 1024]));
+            let next = maker.op(0, Op::DynamicUpdateSlice, &[old, update, zero, zero], (ty, &[1, 1024]));
+            parts.push(next);
+            if layer == 0 && chain {
+                let cut = Op::Slice { start: vec![0, 256], stride: vec![1, 1] };
+                update = maker.op(0, cut, &[next], (ty, &[1, 512]));
+            }
+            if layer == 0 && overlap {
+                let cut = Op::Slice { start: vec![0, 256], stride: vec![1, 1] };
+                let saved = maker.op(0, cut.clone(), &[old], (ty, &[1, 512]));
+                let current = maker.op(0, cut, &[next], (ty, &[1, 512]));
+                let state = [zero, current, saved];
+                let (condition, body) = (maker.body(&state), maker.body(&state));
+                let i = maker.program.bodies[condition].args[0];
+                let limit = maker.splat(condition, ty, &[], 2);
+                let more = maker.op(condition, Op::Compare(Compare::Lt), &[i, limit], (Element::Pred, &[]));
+                maker.program.bodies[condition].results = vec![more];
+                let [i, new, prior] = maker.program.bodies[body].args[..] else { unreachable!() };
+                let one = maker.splat(body, ty, &[], 1);
+                let advance = maker.op(body, Op::Binary(Binary::Add), &[i, one], (ty, &[]));
+                let sum = maker.op(body, Op::Binary(Binary::Add), &[new, prior], (ty, &[1, 512]));
+                maker.program.bodies[body].results = vec![advance, sum, prior];
+                let results = state.map(|value| maker.like(value));
+                maker.node(0, Op::While { condition, body }, &state, results.to_vec());
+                update = results[1];
+            }
+        }
+        if reverse {
+            parts.reverse();
+        }
+        let result = maker.op(0, Op::Concatenate { dim: 0 }, &parts, (ty, &[3, 1024]));
+        let program = if chain {
+            // The second update must wait for the first even through a view. A separate result
+            // sharing the assembly kernel must keep its input and output ordinals after removal.
+            let sibling = maker.op(0, Op::Binary(Binary::Add), &[parts[1], parts[2]], (ty, &[1, 1024]));
+            maker.returns(&[result, update, sibling])
+        } else {
+            maker.returns(&[result])
+        };
+        let (compiled, found, want) = both(&program, &mut maker.random);
+        assert_eq!(found, want, "donated {donate}, overlap {overlap}, reversed {reverse}, chained {chain}");
+        let inplace = compiled.steps.iter().flat_map(|step| &step.writes)
+            .filter_map(|tensor| compiled.tensors[*tensor].within).count();
+        if donate && !overlap && !reverse {
+            assert_eq!(inplace, 3);
+            assert_eq!(compiled.workspace, 0);
+        } else {
+            assert_eq!(inplace, 0);
+        }
+    }
+}
+
+/// Each turn of a scan reads a layer, updates it twice and puts it back. Starts past the
+/// ends clamp to exactly the intervals that were read. A dynamic destination or an old
+/// version returned to the caller cannot use the same storage this way.
+#[test]
+fn a_donated_stack_takes_its_layers_back_at_their_own_offsets() {
+    for (dynamic, save) in [(false, false), (true, false), (false, true)] {
+        let mut maker = Maker::new(76);
+        let ty = Element::S32;
+        let mut stack = maker.param(ty, &[3, 1, 1024]);
+        let patch = maker.param(ty, &[1, 512]);
+        let index = maker.param(ty, &[]);
+        maker.program.functions[0].params[0].alias = Some(0);
+        let zero = maker.splat(0, ty, &[], 0);
+        let mut results = Vec::new();
+        for (layer, start) in [-1, 1, 4].into_iter().enumerate() {
+            let slice = Op::Slice { start: vec![layer as u64, 0, 0], stride: vec![1; 3] };
+            let old = maker.op(0, slice, &[stack], (ty, &[1, 1, 1024]));
+            let old = maker.op(0, Op::Reshape, &[old], (ty, &[1, 1024]));
+            let first = maker.op(0, Op::DynamicUpdateSlice, &[old, patch, zero, index], (ty, &[1, 1024]));
+            let next = maker.op(0, Op::DynamicUpdateSlice, &[first, patch, zero, zero], (ty, &[1, 1024]));
+            if save && layer == 0 {
+                results.push(first);
+            }
+            let updated = maker.op(0, Op::Reshape, &[next], (ty, &[1, 1, 1024]));
+            let at = if dynamic { index } else { maker.splat(0, ty, &[], start) };
+            stack = maker.op(0, Op::DynamicUpdateSlice, &[stack, updated, at, zero, zero], (ty, &[3, 1, 1024]));
+        }
+        results.insert(0, stack);
+        let program = maker.returns(&results);
+        let (compiled, found, want) = both(&program, &mut maker.random);
+        assert_eq!(found, want);
+        let layers = compiled.steps.iter().flat_map(|step| &step.writes)
+            .filter_map(|id| compiled.tensors[*id].within).count();
+        if !dynamic && !save {
+            assert_eq!(compiled.workspace, 0);
+            assert_eq!(layers, 6);
+        } else if dynamic {
+            assert_eq!(layers, 0);
+        } else {
+            assert_eq!(layers, 4);
+        }
+    }
+}
+
+/// A loop can replace a layer with a fresh value or by copying a different carry into it.
+/// In either case the following reader of the stack sees the bytes from the final turn.
+#[test]
+fn a_donated_stack_can_carry_layers_through_a_loop() {
+    let mut maker = Maker::new(91);
+    let ty = Element::S32;
+    let stack = maker.param(ty, &[2, 1024]);
+    maker.program.functions[0].params[0].alias = Some(0);
+    let zero = maker.splat(0, ty, &[], 0);
+    let mut layer = |row| {
+        let slice = Op::Slice { start: vec![row, 0], stride: vec![1, 1] };
+        maker.op(0, slice, &[stack], (ty, &[1, 1024]))
+    };
+    let state = [zero, layer(0), layer(1)];
+    let (condition, body) = (maker.body(&state), maker.body(&state));
+    let i = maker.program.bodies[condition].args[0];
+    let limit = maker.splat(condition, ty, &[], 3);
+    let more = maker.op(condition, Op::Compare(Compare::Lt), &[i, limit], (Element::Pred, &[]));
+    maker.program.bodies[condition].results = vec![more];
+    let [i, a, b] = maker.program.bodies[body].args[..] else { unreachable!() };
+    let one = maker.splat(body, ty, &[], 1);
+    let advance = maker.op(body, Op::Binary(Binary::Add), &[i, one], (ty, &[]));
+    let sum = maker.op(body, Op::Binary(Binary::Add), &[a, b], (ty, &[1, 1024]));
+    maker.program.bodies[body].results = vec![advance, b, sum];
+    let results = state.map(|value| maker.like(value));
+    maker.node(0, Op::While { condition, body }, &state, results.to_vec());
+    let result = maker.op(0, Op::Concatenate { dim: 0 }, &results[1..], (ty, &[2, 1024]));
+    let program = maker.returns(&[result]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    assert_eq!(found, want);
+    let on_stack = |&id: &usize| compiled.tensors[id].within.is_some_and(|(root, _)| root == compiled.inputs[0]);
+    assert!(compiled.steps.iter().any(|step| matches!(step.action, Action::Loop { .. })
+        && step.writes.iter().filter(|id| on_stack(id)).count() == 2));
 }
 
 /// A scan whose products take each turn's layer of a stack among the program's arguments is written out turn by turn,

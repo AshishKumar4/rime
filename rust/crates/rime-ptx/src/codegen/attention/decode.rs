@@ -49,6 +49,10 @@ pub struct FlashDecodeSpec {
     /// `[Hkv, num_pages, page_size, D]` directly without transposing (otherwise reads
     /// page-major `[num_pages, page_size, Hkv, D]`).
     pub kv_head_major_pages: bool,
+    /// When `true`, reads per-query 1-run key spans `span_start[B, Sq]` and `span_end[B, Sq]`
+    /// (S32, placed immediately after `V` and before `kv_lens`) and intersects each query's
+    /// KV range with `[max(0, start), max(0, end))`.
+    pub has_spans: bool,
 }
 
 /// Emits 16B-vectorized (`LDG.E.128`) unpack of 4× `b32` words (`%r_v0..%r_v3`) into FP32
@@ -231,9 +235,10 @@ fn plan_flash_decode_core(
     let mask_tag = attention_mask_tag(req.mask);
     let mode_tag = if is_direct { "direct" } else { "split" };
     let hm_tag = if spec.kv_head_major_pages { "_hm" } else { "" };
+    let spn_tag = if spec.has_spans { "_spn" } else { "" };
 
     let kernel_name = format!(
-        "rime_attn_decode_{mode_tag}{hm_tag}_{}_hkv{}_gqa{}_gt{}_dqk{}_dv{}_sp{}_pg{}_{}{}{}{}{}_{}",
+        "rime_attn_decode_{mode_tag}{hm_tag}{spn_tag}_{}_hkv{}_gqa{}_gt{}_dqk{}_dv{}_sp{}_pg{}_{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         req.num_kv_heads,
         plan.gqa_ratio,
@@ -264,7 +269,6 @@ fn plan_flash_decode_core(
         PtxParam { name: "p_q".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
         PtxParam { name: "p_k".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
         PtxParam { name: "p_v".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-        PtxParam { name: "p_kv_lens".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
     ];
     let mut arg_specs = vec![
         FormalBufferSpec {
@@ -323,27 +327,44 @@ fn plan_flash_decode_core(
             },
             same_dtype_as_arg: Some(0),
         },
-        FormalBufferSpec {
-            dtype_mask: s32_mask,
-            rank: Some(1),
-            dims: [eq_b, d_any, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        },
     ];
     let mut param_roles = vec![
         FormalParamRole::DeviceArg(0),
         FormalParamRole::DeviceArg(1),
         FormalParamRole::DeviceArg(2),
-        FormalParamRole::DeviceArg(3),
     ];
-    let mut scalar_rules = vec![ScalarParamRule::Any; 4];
+    let mut scalar_rules = vec![ScalarParamRule::Any; 3];
 
+    if spec.has_spans {
+        for name in ["p_span_start", "p_span_end"] {
+            params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+            arg_specs.push(FormalBufferSpec {
+                dtype_mask: s32_mask,
+                rank: Some(2),
+                dims: [eq_b, eq_sq, d_any, d_any, d_any],
+                same_dtype_as_arg: None,
+            });
+            scalar_rules.push(ScalarParamRule::Any);
+        }
+    }
+    params.push(PtxParam { name: "p_kv_lens".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+    param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+    arg_specs.push(FormalBufferSpec {
+        dtype_mask: s32_mask,
+        rank: Some(1),
+        dims: [eq_b, d_any, d_any, d_any, d_any],
+        same_dtype_as_arg: None,
+    });
+    scalar_rules.push(ScalarParamRule::Any);
+
+    let pt_arg = arg_specs.len() as u8;
     if is_paged {
         params.push(PtxParam {
             name: "p_page_table".into(),
             kind: PtxParamKind::Scalar(PtxType::U64),
         });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        param_roles.push(FormalParamRole::DeviceArg(pt_arg));
         arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_b, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
         scalar_rules.push(ScalarParamRule::Any);
     }
@@ -428,7 +449,7 @@ fn plan_flash_decode_core(
             ScalarParamRule::EqArgDim { arg: 1, dim: 1 }
         },
         if is_paged {
-            ScalarParamRule::EqArgDim { arg: 4, dim: 1 }
+            ScalarParamRule::EqArgDim { arg: pt_arg, dim: 1 }
         } else {
             ScalarParamRule::Fixed(0)
         },
@@ -516,6 +537,7 @@ fn emit_decode_common_prologue(
     body: &mut Vec<String>,
     req: AttentionPlanRequest,
     plan: AttentionLaunchPlan,
+    has_spans: bool,
 ) {
     let is_paged = plan.page_size > 0;
     let h_kv = req.num_kv_heads;
@@ -529,6 +551,12 @@ fn emit_decode_common_prologue(
     body.push("cvta.to.global.u64 %rd_k, %rd_k;".into());
     body.push("ld.param.u64 %rd_v, [p_v];".into());
     body.push("cvta.to.global.u64 %rd_v, %rd_v;".into());
+    if has_spans {
+        body.push("ld.param.u64 %rd_sstart, [p_span_start];".into());
+        body.push("cvta.to.global.u64 %rd_sstart, %rd_sstart;".into());
+        body.push("ld.param.u64 %rd_send, [p_span_end];".into());
+        body.push("cvta.to.global.u64 %rd_send, %rd_send;".into());
+    }
     body.push("ld.param.u64 %rd_lens, [p_kv_lens];".into());
     body.push("cvta.to.global.u64 %rd_lens, %rd_lens;".into());
     if is_paged {
@@ -601,6 +629,19 @@ fn emit_decode_common_prologue(
             body.push(format!("sub.u32 %r_tmp, %r_khi, {window_size};"));
             body.push("selp.u32 %r_klo, %r_tmp, 0, %p_tmp;".into());
         }
+    }
+    if has_spans {
+        emit_row(body, "%r_b", &[("%r_Sq", "%r_qi")]);
+        emit_row_address(body, "%rd_ptr", "%rd_sstart", 4);
+        body.push("ld.global.u32 %r_tmp, [%rd_ptr];".into());
+        body.push("setp.ge.u32 %p_tmp, %r_tmp, 0x80000000;".into());
+        body.push("selp.u32 %r_tmp, 0, %r_tmp, %p_tmp;".into());
+        body.push("max.u32 %r_klo, %r_klo, %r_tmp;".into());
+        emit_row_address(body, "%rd_ptr", "%rd_send", 4);
+        body.push("ld.global.u32 %r_tmp, [%rd_ptr];".into());
+        body.push("setp.ge.u32 %p_tmp, %r_tmp, 0x80000000;".into());
+        body.push("selp.u32 %r_tmp, 0, %r_tmp, %p_tmp;".into());
+        body.push("min.u32 %r_khi, %r_khi, %r_tmp;".into());
     }
     body.push("setp.gt.u32 %p_tmp, %r_khi, %r_klo;".into());
     body.push("sub.u32 %r_span, %r_khi, %r_klo;".into());
@@ -703,7 +744,7 @@ fn build_vec_gqa_decode_kernel(
     body.push(
         "// Stage 4 KV-once LDG.E.128 GQA-packed FlashDecoding (contiguous & paged KV)".into(),
     );
-    emit_decode_common_prologue(&mut body, req, plan);
+    emit_decode_common_prologue(&mut body, req, plan, spec.has_spans);
 
     body.push("mov.u64 %rd_smem, smem_dec;".into());
     body.push("cvt.u32.u64 %r_smem_base, %rd_smem;".into());
@@ -1074,8 +1115,9 @@ fn build_vec_gqa_decode_kernel(
         PtxRegDecl::named(
             PtxType::U64,
             &[
-                "%rd_q", "%rd_k", "%rd_v", "%rd_lens", "%rd_pt", "%rd_sinks", "%rd_po", "%rd_plse",
-                "%rd_smem", "%rd_off", "%rd_ptr", "%rd_row", "%rd_count", "%rd_qrow", "%rd_krow", "%rd_vrow", "%rd_orow",
+                "%rd_q", "%rd_k", "%rd_v", "%rd_sstart", "%rd_send", "%rd_lens", "%rd_pt", "%rd_sinks", "%rd_po",
+                "%rd_plse", "%rd_smem", "%rd_off", "%rd_ptr", "%rd_row", "%rd_count", "%rd_qrow", "%rd_krow",
+                "%rd_vrow", "%rd_orow",
             ],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f_m", g_blk),
@@ -1750,6 +1792,7 @@ mod plan_only_tests {
             io_dtype: ReductionIoDType::Bf16,
             req: base_req,
             kv_head_major_pages: false,
+            has_spans: false,
         };
         let split_plan = plan_flash_decode_split_kv_with_facts(split_spec, facts).unwrap();
         let split_emit = emit_flash_decode_split_kv_ptx_with_facts(split_spec, facts).unwrap();
@@ -1769,6 +1812,25 @@ mod plan_only_tests {
             "decode_direct",
             &plan_flash_decode_direct_with_facts(direct_spec, facts).unwrap(),
             &emit_flash_decode_direct_ptx_with_facts(direct_spec, facts).unwrap(),
+        );
+        let spans_direct_spec = FlashDecodeSpec {
+            kv_head_major_pages: true,
+            has_spans: true,
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::DecodeDirect,
+                page_size: 16,
+                requested_block_kv: 0,
+                requested_splits: 1,
+                has_sinks: true,
+                softcap: true,
+                ..base_req
+            },
+            ..split_spec
+        };
+        assert_planned_attention_matches_emitted(
+            "decode_direct_spans_paged",
+            &plan_flash_decode_direct_with_facts(spans_direct_spec, facts).unwrap(),
+            &emit_flash_decode_direct_ptx_with_facts(spans_direct_spec, facts).unwrap(),
         );
 
         let merge_spec = DecodeMergeSpec {

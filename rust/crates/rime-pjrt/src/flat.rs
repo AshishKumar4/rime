@@ -189,9 +189,8 @@ pub(crate) fn rename(program: &mut Program, bodies: &[usize], same: &HashMap<Val
     }
 }
 
-/// The operations of the composite `node`, which compute its results.
-pub(crate) fn definition(program: &Program, node: &Node, function: usize) -> (Vec<Node>, HashMap<Value, Value>) {
-    let body = program.body_of(function);
+/// Bind a composite's definition or a single iteration to the node that calls it.
+pub(crate) fn definition(node: &Node, body: &Body) -> (Vec<Node>, HashMap<Value, Value>) {
     // Its results are called what they are inside, and its arguments what they are outside.
     let results = node.results.iter().copied().zip(body.results.iter().copied());
     (body.nodes.clone(), body.args.iter().copied().zip(node.operands.iter().copied()).chain(results).collect())
@@ -280,6 +279,9 @@ pub(crate) fn counted(
     inits: &[Value],
     fixed: &HashMap<Value, i128>,
 ) -> Option<Counted> {
+    if crate::frames::transfers_in(program, &[condition]) {
+        return None;
+    }
     let made = |body: &Body, value: Value| body.nodes.iter().find(|node| node.results.contains(&value)).cloned();
     let (condition, body) = (&program.bodies[condition], &program.bodies[body]);
     let test = made(condition, *condition.results.first()?)?;

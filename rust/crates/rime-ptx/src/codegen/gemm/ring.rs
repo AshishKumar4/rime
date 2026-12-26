@@ -509,7 +509,10 @@ impl WsRing<'_> {
             Fetched::Alone => None,
             Fetched::BesideTma { bytes, load } => {
                 body.push(format!("add.u32 %r_pbar, {}, %r_boff;", self.full));
-                body.push(format!("@!%p_t0 bra L_{role}_ISSUED;"));
+                body.push("setp.lt.u32 %p_wrap, %r_tid, 32;".into());
+                body.push(format!("@!%p_wrap bra L_{role}_ISSUED;"));
+                body.push("elect.sync _|%p_wrap, 0xffffffff;".into());
+                body.push(format!("@!%p_wrap bra L_{role}_ISSUED;"));
                 body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_pbar], {bytes};"));
                 load(body, "%r_kidx", "%r_psbase", "%r_pbar");
                 body.push(format!("L_{role}_ISSUED:"));
@@ -693,6 +696,7 @@ pub(crate) fn emit_coalesced_row_stores(
         match out_dtype {
             GemmOutputDType::F32 if n.is_multiple_of(4) => 16,
             GemmOutputDType::Bf16 | GemmOutputDType::F16 if n.is_multiple_of(8) => 16,
+            GemmOutputDType::Bf16 | GemmOutputDType::F16 if n.is_multiple_of(4) => 8,
             GemmOutputDType::F8E4M3 if n.is_multiple_of(16) => 16,
             GemmOutputDType::F8E4M3 if n.is_multiple_of(8) => 8,
             _ => 0,
@@ -732,24 +736,34 @@ pub(crate) fn emit_coalesced_row_stores(
                     ));
                 }
                 GemmOutputDType::Bf16 => {
-                    for p in 0..4usize {
+                    let n_words = (vec_bytes / 4) as usize;
+                    for p in 0..n_words {
                         body.push(format!(
                             "cvt.rn.bf16x2.f32 %r_pk{p}, {}, {};",
                             regs[b + 2 * p + 1],
                             regs[b + 2 * p]
                         ));
                     }
-                    body.push(format!("st.global.v4.b32 {dst}, {{%r_pk0,%r_pk1,%r_pk2,%r_pk3}};"));
+                    if n_words == 4 {
+                        body.push(format!("st.global.v4.b32 {dst}, {{%r_pk0,%r_pk1,%r_pk2,%r_pk3}};"));
+                    } else {
+                        body.push(format!("st.global.v2.b32 {dst}, {{%r_pk0,%r_pk1}};"));
+                    }
                 }
                 GemmOutputDType::F16 => {
-                    for p in 0..4usize {
+                    let n_words = (vec_bytes / 4) as usize;
+                    for p in 0..n_words {
                         body.push(format!(
                             "cvt.rn.f16x2.f32 %r_pk{p}, {}, {};",
                             regs[b + 2 * p + 1],
                             regs[b + 2 * p]
                         ));
                     }
-                    body.push(format!("st.global.v4.b32 {dst}, {{%r_pk0,%r_pk1,%r_pk2,%r_pk3}};"));
+                    if n_words == 4 {
+                        body.push(format!("st.global.v4.b32 {dst}, {{%r_pk0,%r_pk1,%r_pk2,%r_pk3}};"));
+                    } else {
+                        body.push(format!("st.global.v2.b32 {dst}, {{%r_pk0,%r_pk1}};"));
+                    }
                 }
                 GemmOutputDType::F8E4M3 => {
                     let n_words = (vec_bytes / 4) as usize;
@@ -2256,7 +2270,8 @@ fn build_ws_tcgen05_kernel(
         body.push("L_ROLE_TMA:".into());
         body.push("setp.eq.u32 %p_l0, %r_lane, 0;".into());
         if !plan.uses_clc && staging.is_empty() {
-            body.push("@!%p_l0 bra L_REJOIN;".into());
+            body.push("elect.sync _|%p_role, 0xffffffff;".into());
+            body.push("@!%p_role bra L_REJOIN;".into());
         }
         body.push("mov.u32 %r_gstep, 0;".into());
         body.push("mov.u32 %r_stage, 0;".into());
@@ -2264,7 +2279,8 @@ fn build_ws_tcgen05_kernel(
         emit_role_init(&mut body);
         emit_role_begin(&mut body, "TMA", "L_REJOIN", true, false, false);
         if plan.uses_clc && staging.is_empty() {
-            body.push("@!%p_l0 bra L_TMA_NEXT;".into());
+            body.push("elect.sync _|%p_role, 0xffffffff;".into());
+            body.push("@!%p_role bra L_TMA_NEXT;".into());
         }
 
         body.push("mov.u32 %r_kidx, %r_kstart;".into());
@@ -2291,7 +2307,8 @@ fn build_ws_tcgen05_kernel(
         body.push("shl.b32 %r_boff, %r_stage, 3;".into());
         if has_tma_producer {
             if !staging.is_empty() {
-                body.push("@!%p_l0 bra L_TMA_ISSUED;".into());
+                body.push("elect.sync _|%p_role, 0xffffffff;".into());
+                body.push("@!%p_role bra L_TMA_ISSUED;".into());
             }
             body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
             body.push(format!(
@@ -3515,7 +3532,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     // ============================================================================================
     if uses_tma {
         body.push("L_ROLE_TMA:".into());
-        body.push("setp.eq.u32 %p_l0, %r_lane, 0;".into());
+        body.push("elect.sync _|%p_l0, 0xffffffff;".into());
         body.push("@!%p_l0 bra L_REJOIN;".into());
         body.push("mov.u32 %r_gstep, 0;".into());
         body.push("mov.u32 %r_stage, 0;".into());

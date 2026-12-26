@@ -158,24 +158,31 @@ impl Maker<'_> {
         let (Some(from), Some(into)) = (unsigned(of.element), unsigned(to.element)) else {
             return false;
         };
-        let bits = self.bits(value, from);
+        // PJRT holds each sub-byte value in the low bits of a byte. Work on those bytes, masking each lane
+        // before packing so that neither sign extension nor unused input bits reach its neighbour.
+        let carrier = |ty: Element| if ty.width() < 8 { Element::U8 } else { ty };
+        let bits = self.bits(value, carrier(from));
         let small = i64::from(from.width().min(into.width()));
         let count = i64::from(from.width().max(into.width())) / small;
+        let lane = |maker: &mut Self, bits| {
+            let part = maker.convert(bits, carrier(into));
+            if small < 8 { maker.by(Binary::And, part, (1 << small) - 1) } else { part }
+        };
         let found = if from.width() > into.width() {
             let own = [&of.dims[..], &[1]].concat();
             let part = |nth: i64| {
                 let part = self.by(Binary::ShiftRightLogical, bits, nth * small);
-                let part = self.convert(part, into);
+                let part = lane(self, part);
                 self.reshape(part, &own)
             };
             let parts: Vec<Value> = (0..count).map(part).collect();
             self.concatenate(&parts, of.dims.len())
         } else {
-            let mut all = self.all(into, &to.dims, 0);
+            let mut all = self.all(carrier(into), &to.dims, 0);
             for nth in 0..count {
                 let part = self.slice(bits, to.dims.len(), (nth as u64, nth as u64 + 1));
                 let part = self.reshape(part, &to.dims);
-                let part = self.convert(part, into);
+                let part = lane(self, part);
                 let part = self.by(Binary::ShiftLeft, part, nth * small);
                 all = self.binary(Binary::Or, all, part);
             }
@@ -244,10 +251,9 @@ impl Maker<'_> {
 
 // --- floats of fewer than 16 bits -----------------------------------------------------------------
 
-/// Whether `element` is a float this crate calculates with whose type loops have none, those being of 16 bits and more:
-/// its values are what its bits are taken for.
+/// The byte floats that loops calculate from their fields. E2M1 has its own conversions in the loop emitter.
 fn is_small_float(element: Element) -> bool {
-    element.class() == Class::Float && element.width() < 16 && element.is_number()
+    element.class() == Class::Float && element.width() == 8 && element.is_number()
 }
 
 impl Maker<'_> {
@@ -1427,7 +1433,7 @@ impl Maker<'_> {
         let (starts, updates) = (self.reshape(found[1], &[given, 1]), self.reshape(source, &[given]));
         let into = self.spread(init, &[count]);
         let to = vec![Along { start: Some(0), at: None, size: 1 }];
-        let sums = self.like(Op::Scatter(Scatter { to, starts: vec![Some(0), None], by: Some(by) }), &[into, starts, updates]);
+        let sums = self.like(Op::Scatter(Scatter { unique: false, to, starts: vec![Some(0), None], by: Some(by) }), &[into, starts, updates]);
         self.becomes(sums, result);
     }
 }
@@ -1565,7 +1571,7 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
             maker.nodes.push(node);
         }
     });
-    // Loops have no floats of fewer than 16 bits: what converts to or from them is of their bits.
+    // Convert byte floats through their bit fields.
     rewrite(program, &mut |maker, _, node| {
         if !maker.small_floats(&node) {
             maker.nodes.push(node);
@@ -1892,13 +1898,17 @@ impl Maker<'_> {
     /// A scatter by operations that a device does on memory that others change at the same time. Nothing where it is one
     /// already, or cannot be made of those.
     fn scatter(&mut self, scatter: &Scatter, node: &Node) -> Option<()> {
+        // A unique update does its arithmetic in registers and needs no atomic widening.
+        if scatter.unique {
+            return None;
+        }
         let [into, starts, updates] = node.operands[..] else {
             return None;
         };
         let by = scatter.by?;
         let element = self.shape(into).element;
         let as_wide = match element {
-            Element::F16 | Element::Bf16 => Element::F32,
+            Element::F4E2M1FN | Element::F16 | Element::Bf16 => Element::F32,
             Element::S8 | Element::S16 => Element::S32,
             Element::Pred | Element::U8 | Element::U16 => Element::U32,
             element => element,
