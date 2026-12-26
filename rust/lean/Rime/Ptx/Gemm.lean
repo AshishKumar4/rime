@@ -4183,6 +4183,16 @@ transposed. -/
 def MnTgmm (req : codegen.gemm.plan.GemmPlanRequest) : Prop :=
   req.kind = .GroupedTgmm ∧ req.scale_mode ≠ .BlockScaledMxFp8 ∧ req.scale_mode ≠ .BlockScaledNvFp4
 
+/-- Exact condition under which a Blackwell CTA can execute more than one TMEM turn. -/
+def GemmTmemTakesTurns (req : codegen.gemm.plan.GemmPlanRequest)
+    (tile_m tile_n cluster_ctas splits active_ctas : ℕ) (persistent : Bool) : Prop :=
+  req.scale_mode = .StepScales1x128 ∨
+  (req.kind = .GroupedGmm ∨ req.kind = .GroupedTgmm) ∨
+  req.uses_clc = true ∨
+  (persistent = true ∧
+    min U64.max (min U64.max (((req.m.val - 1) / tile_m + 1) * ((req.n.val - 1) / tile_n + 1)) * splits) >
+      active_ctas / cluster_ctas)
+
 /-- Certified hardware-legality invariant satisfied by every accepted `GemmLaunchPlan` across all
 seven kernel kinds (`Dense`, native Blackwell/Hopper `GroupedGmm`/`GroupedTgmm`, `SplitKGemv`/
 `SplitKGemvMerge`, and `LinearCe`/`LinearCeMerge`). -/
@@ -4244,7 +4254,9 @@ def GemmPlanOk (p : codegen.gemm.plan.GemmLaunchPlan)
     p.swizzle ≠ .None ∨ gemmTileBytesNat req.dtype p.tile_k.val ≤ 16) ∧
   (req.requested_splits.val > 0 → p.splits = req.requested_splits) ∧
   ((req.kind = .SplitKGemv ∨ req.kind = .SplitKGemvMerge) → req.m.val ≤ 65535) ∧
-  p.splits.val ≤ 65535
+  p.splits.val ≤ 65535 ∧
+  (¬ GemmTmemTakesTurns req p.tile_m.val p.tile_n.val p.cluster_ctas.val p.splits.val p.active_ctas.val p.persistent →
+    p.tmem_turns.val = 1)
 
 /-- One split is what was asked for, where any was and no more than one. -/
 private theorem whole_as_asked {asked : Std.U32} (h : asked.val > 0) (hle : asked.val ≤ 1) : 1#u32 = asked :=
@@ -4678,7 +4690,7 @@ private theorem plan_splitk_gemv_spec
     hs1, hact, hpdl, hclc,
     fun h => absurd h hngrp, fun h => absurd h.1 hntg, fun _ _ => trivial,
     fun h => absurd h hnmt, fun h => absurd h hnmt,
-    fun _ => rfl, (fun h => by cases h), hasked, fun _ => hgrid_rows, hnumbered⟩
+    fun _ => rfl, (fun h => by cases h), hasked, fun _ => hgrid_rows, hnumbered, fun _ => rfl⟩
 
 @[step]
 private theorem linear_ce_summary_scratch_bytes_spec
@@ -5360,16 +5372,6 @@ private theorem gemm_threads_spec (req : codegen.gemm.plan.GemmPlanRequest)
       · simp only [hk, ↓reduceIte, WP.spec_ok]
       · simp only [hk, ↓reduceIte, WP.spec_ok]
         exact ⟨h1, by omega, by scalar_tac, h3, h4⟩
-
-/-- Exact condition under which a Blackwell CTA can execute more than one TMEM turn. -/
-def GemmTmemTakesTurns (req : codegen.gemm.plan.GemmPlanRequest)
-    (tile_m tile_n cluster_ctas splits active_ctas : ℕ) (persistent : Bool) : Prop :=
-  req.scale_mode = .StepScales1x128 ∨
-  (req.kind = .GroupedGmm ∨ req.kind = .GroupedTgmm) ∨
-  req.uses_clc = true ∨
-  (persistent = true ∧
-    min U64.max (min U64.max (((req.m.val - 1) / tile_m + 1) * ((req.n.val - 1) / tile_n + 1)) * splits) >
-      active_ctas / cluster_ctas)
 
 /-- One or two accumulators within what the device has, and on Blackwell never none: its kernels stay on its tensor
 cores, whoever loads the operands. When `takes_turns = false`, it allocates a single TMEM turn. -/
@@ -6663,7 +6665,8 @@ private theorem plan_linear_ce_merge_spec (req : codegen.gemm.plan.GemmPlanReque
           (fun h => by rw [hkind] at h; rcases h with h | h <;> cases h),
           (fun h => absurd (hkind.symm.trans h.1) (by simp)), fun _ _ => trivial,
           fun h => absurd h hnmt, fun h => absurd h hnmt, fun _ => rfl, (fun h => by cases h),
-          fun h => whole_as_asked h hwhole, (fun h => by rw [hkind] at h; rcases h with h | h <;> cases h), by decide⟩
+          fun h => whole_as_asked h hwhole, (fun h => by rw [hkind] at h; rcases h with h | h <;> cases h), by decide,
+          fun _ => rfl⟩
 
 set_option linter.unusedSimpArgs false in
 /-- Free SMEM per CTA within the same resident-CTA occupancy tier fits inside `max_smem_bytes`. -/
@@ -6819,7 +6822,7 @@ private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
   obtain ⟨splits, active_ctas, band, takes_turns⟩ := grid
   simp only [try_branch_ok, bind_ok]
   dsimp only [uncurry] at hg ⊢
-  obtain ⟨hs1, hact, hb1, hsteps, hcol, hasked, hnumbered, _, _⟩ := hg
+  obtain ⟨hs1, hact, hb1, hsteps, hcol, hasked, hnumbered, _, htake⟩ := hg
   step as ⟨rtm, htmem⟩
   cases rtm with
   | Err e => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
@@ -6827,7 +6830,7 @@ private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
   obtain ⟨tmem_turns, tmem_columns⟩ := tmem
   simp only [try_branch_ok, bind_ok]
   dsimp only at htmem ⊢
-  obtain ⟨hturns, hcmax, hc512, hc32, _⟩ := htmem
+  obtain ⟨hturns, hcmax, hc512, hc32, hsingle⟩ := htmem
   step as ⟨rs, hs⟩
   cases rs with
   | Err e => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
@@ -6924,7 +6927,8 @@ private theorem plan_gemm_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
     fun _ hne h => hthwg (by rw [hcores (Or.inl h)]; exact h) hne,
     fun h => hcl_one (Or.inl (by rw [hcores (Or.inl h)]; exact h)),
     fun hl h hmn => hlegal hl (by rw [hcores h]; exact h) hmn, hasked,
-    (fun h => by rcases h with h | h; exacts [absurd h hnot_gemv.1, absurd h hnot_gemv.2]), hnumbered⟩,
+    (fun h => by rcases h with h | h; exacts [absurd h hnot_gemv.1, absurd h hnot_gemv.2]), hnumbered,
+    fun hnt => hsingle (by cases h : takes_turns; · rfl; · exact absurd (htake.mp h) hnt)⟩,
     fun h hb => (hkminor h hb).1, hst_kcap'⟩
   · rintro (h | h | h)
     · exact absurd h hnot_gemv.1
@@ -7134,7 +7138,7 @@ private theorem plan_weight_only_gmm_spec
             (fun _ => ⟨rfl, rfl⟩), (fun h => absurd (hgm.symm.trans h.1) (by simp)), (fun _ _ => rfl),
             (fun h => absurd h hnmt), (fun h => absurd h hnmt), (fun _ => rfl), (fun h => by cases h),
             (fun h => whole_as_asked h hwhole),
-            (fun h => by rw [hgm] at h; rcases h with h | h <;> cases h), by decide⟩
+            (fun h => by rw [hgm] at h; rcases h with h | h <;> cases h), by decide, fun _ => rfl⟩
         simp only [WP.spec_ok]
         exact hmk_ok stages v smem_bytes act hst1 hst6 hst8 hv_pos hv_mod hsm_eq hsm_le hact1
 /-- TMA loads the `dY` of a kernel gradient whose operands lie MN-major only on a family of tensor cores. -/
