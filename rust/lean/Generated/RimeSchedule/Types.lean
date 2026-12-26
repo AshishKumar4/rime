@@ -382,7 +382,7 @@ structure protocol.RingLtsState where
   tmem : protocol.TmemLtsState
 
 /-- [rime_schedule::protocol::ProtocolAction]
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 246:0-271:1
+    Source: 'crates/rime-schedule/src/protocol.rs', lines 246:0-272:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive protocol.ProtocolAction where

@@ -2036,9 +2036,9 @@ struct Barrier {
     published: Clock,
     /// The waits that saw the current phase, but for lanes that some arrival in it is known to come after.
     polls: Vec<Did>,
-    /// Set once `fence.mbarrier_init.release.cluster` followed the initialization: what a peer CTA, or a copy or product
-    /// that completes it through the async proxy, must have seen before it uses the barrier.
-    fenced: Option<Event>,
+    /// The `fence.mbarrier_init.release.cluster`s of threads that had seen the initialization: one of which a peer CTA,
+    /// or a copy or product that completes the barrier through the async proxy, must have seen before it uses it.
+    fenced: Vec<Event>,
     /// The `mbarrier.arrive.expect_tx` of the current phase.
     expected_by: Option<usize>,
     /// The lanes that had this phase wait for an arrival its count has none for (`cp.async.mbarrier.arrive`), but for
@@ -3517,7 +3517,7 @@ impl<'a> Machine<'a> {
         let index = self.barrier_at(c, at)?;
         let init = self.ctas[c].smem.to(at as usize / 4, Kind::Write).next();
         if (c != by.cta || by.proxy == Proxy::Async)
-            && !self.barriers[index].fenced.is_some_and(|event| self.observed(by, event, View::Sync))
+            && !self.barriers[index].fenced.iter().any(|event| self.observed(by, *event, View::Sync))
         {
             let whom = if c != by.cta { "the cluster" } else { "the async proxy" };
             return Err(format!(
@@ -4536,7 +4536,7 @@ impl<'a> Machine<'a> {
                         arriving: Clock::default(),
                         published: Clock::default(),
                         polls: Vec::new(),
-                        fenced: None,
+                        fenced: Vec::new(),
                         expected_by: None,
                         added: Vec::new(),
                         n_added: 0,
@@ -4632,15 +4632,18 @@ impl<'a> Machine<'a> {
                 Ok(Next::Advance)
             }
             PtxInst::MbarInitFence => {
-                let lane = mask.trailing_zeros() as usize;
-                let by = self.agent(c, w, lane, Proxy::Generic);
-                let access = self.access(c, w, 1 << lane).by_lane(lane);
-                let event = self.events.get(access);
-                for index in self.ctas[c].barriers.values().copied().collect::<Vec<_>>() {
-                    let at = self.barriers[index].at as usize / 4;
-                    let init = self.ctas[c].smem.to(at, Kind::Write).next();
-                    if init.is_some_and(|init| self.observed(by, self.events.get(init), View::Sync)) {
-                        self.barriers[index].fenced = Some(event);
+                // PTX ISA 9.7.15.4: the fence orders the prior `mbarrier.init`s of its own thread, so each lane publishes
+                // the barriers whose initialization it has seen.
+                for lane in lanes(mask) {
+                    let by = self.agent(c, w, lane, Proxy::Generic);
+                    let access = self.access(c, w, 1 << lane).by_lane(lane);
+                    let event = self.events.get(access);
+                    for index in self.ctas[c].barriers.values().copied().collect::<Vec<_>>() {
+                        let at = self.barriers[index].at as usize / 4;
+                        let init = self.ctas[c].smem.to(at, Kind::Write).next();
+                        if init.is_some_and(|init| self.observed(by, self.events.get(init), View::Sync)) {
+                            self.barriers[index].fenced.push(event);
+                        }
                     }
                 }
                 Ok(Next::Advance)
