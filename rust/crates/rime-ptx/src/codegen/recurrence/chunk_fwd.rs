@@ -39,7 +39,8 @@ use crate::codegen::recurrence::chunk_bwd::{
 use crate::codegen::recurrence::heads::{
     CHUNK, Column, SPAN_F32, SPAN_PRED, SPAN_U32, SPAN_U64, chunk_grid, chunk_states, decay_operand,
     documents_within, emit_batch_rows, emit_chunk_count, emit_chunk_span, emit_chunk_starts,
-    emit_document_first_row, emit_each_element, emit_each_quad, emit_first_document, emit_fork_entry, emit_heads,
+    emit_document_end_row, emit_document_first_row, emit_each_element, emit_each_quad, emit_first_document,
+    emit_fork_entry, emit_heads, emit_key_range,
     emit_entry_block,
     emit_entry_element, emit_last_document, emit_launch_chunk, emit_load_chunk, emit_one_document_throughout,
     emit_row_address, emit_slot_block, emit_slot_element, head_keys, head_state,
@@ -2742,6 +2743,10 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     //    P[i, j]`, and `dS[i, j] = dM[i, j] beta_i 2^(g_i - g_j)` (`j < i`, else zero) in the tokens' dtype.
     body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
     body.push("@!%p_in bra L_ROW_DONE;".into());
+    // dM is already zero between documents. Never scale that zero by another document's decay.
+    if documents && by_head {
+        emit_document_first_row(&mut body, "%r_dfirst", "%r_tid");
+    }
     vec_at(&mut body, b_vec, "%r_tid");
     body.push("ld.shared.f32 %f_old, [%r_saddr];".into());
     body.push("mov.f32 %f_sum, 0f00000000;".into());
@@ -2752,6 +2757,10 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     body.push("mov.f32 %f_tmp, 0f00000000;".into());
     body.push("mov.f32 %f_qv, 0f00000000;".into());
     body.push("setp.ge.u32 %p_oob_s, %r_d, %r_tid;".into());
+    if documents && by_head {
+        body.push("setp.lt.u32 %p_doc, %r_d, %r_dfirst;".into());
+        body.push("or.pred %p_oob_s, %p_oob_s, %p_doc;".into());
+    }
     body.push("@%p_oob_s bra L_ROW_S;".into());
     pair(&mut body, "%r_tid", "%r_d");
     body.push("add.f32 %f_sum, %f_sum, %f_tmp;".into());
@@ -2784,8 +2793,14 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         body.push("@!%p_in bra L_COL_DONE;".into());
         body.push("mov.f32 %f_sum, 0f00000000;".into());
         body.push("add.u32 %r_d, %r_tid, 1;".into());
+        let end = if documents {
+            emit_document_end_row(&mut body, "%r_dend", "%r_tid");
+            "%r_dend".to_string()
+        } else {
+            c.to_string()
+        };
         body.push("L_COL:".into());
-        body.push(format!("setp.ge.u32 %p_ddone, %r_d, {c};"));
+        body.push(format!("setp.ge.u32 %p_ddone, %r_d, {end};"));
         body.push("@%p_ddone bra L_COL_E;".into());
         pair(&mut body, "%r_d", "%r_tid");
         vec_at(&mut body, b_vec, "%r_d");
@@ -2860,9 +2875,9 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             body.push("mul.f32 %f_tmp, %f_tmp, %f_dg;".into());
             body.push("mov.f32 %f_row, 0f00000000;".into());
             body.push("mov.f32 %f_col, 0f00000000;".into());
-            body.push("mov.u32 %r_j, 0;".into());
+            let end = emit_key_range(body, documents, "%r_lr");
             body.push(format!("L_{tag}_J:"));
-            body.push(format!("setp.ge.u32 %p_ddone, %r_j, {c};"));
+            body.push(format!("setp.ge.u32 %p_ddone, %r_j, {end};"));
             body.push(format!("@%p_ddone bra L_{tag}_JE;"));
             body.push("setp.eq.u32 %p_oob_s, %r_j, %r_lr;".into());
             body.push(format!("@%p_oob_s bra L_{tag}_JN;"));
@@ -4549,6 +4564,20 @@ mod tests {
             for packed in [false, true] {
                 let (table, masks) = layout_table(t, packed);
                 let chunks = masks.len();
+                // One fast head forgets eleven bits a token. Resetting the exponent at a document boundary
+                // makes the ratio across the boundary overflow, though every ratio within a document is <= 1.
+                if packed {
+                    for d in 0..per_token {
+                        let mut exponent = 0.0;
+                        for i in 0..t {
+                            if i % c == 0 || DOCUMENTS.contains(&i) {
+                                exponent = 0.0;
+                            }
+                            exponent -= 11.0;
+                            g[i * gw + d] = exponent;
+                        }
+                    }
+                }
                 // Float64 gradients a chunk's document at a time (each its own WY form, `W` past the chunk's first
                 // zero, so its gradient none), the first checked against central differences.
                 let wide = |x: &[f32]| x.iter().map(|&y| f64::from(y)).collect::<Vec<f64>>();
