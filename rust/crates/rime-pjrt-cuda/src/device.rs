@@ -115,13 +115,17 @@ impl Device {
 
     /// The event that is over once all that was put on `work`, which is this device's, has ended, and nothing holds the
     /// memory it used on its behalf. It fails where one of `after` does, which are events of this device from before.
-    fn end_of(&self, work: &mut Stream, after: &[Event]) -> Result<Event, Error> {
+    fn end_of(&self, work: &mut Stream, after: &[Event], cancel: Option<Cancellation>) -> Result<Event, Error> {
         let marker = work.mark().map_err(failed)?;
         let (after, stream) = (after.to_vec(), Arc::clone(&self.work));
         self.ends.add(move || {
             let ended = marker.wait().and_then(|()| lock(&stream).release_finished()).map_err(failed);
             // All of them are over by now.
-            after.iter().try_for_each(Event::wait).and(ended)
+            after.iter().try_for_each(Event::wait).and(ended)?;
+            if cancel.as_ref().is_some_and(Cancellation::stopped) {
+                return Err(rime_pjrt::exchange::left_alone());
+            }
+            Ok(())
         })
     }
 
@@ -260,7 +264,7 @@ impl Backend for Cuda {
             // SAFETY: the caller gave a stream of the device's primary context, which its work is of.
             unsafe { work.wait_for(stream) }.map_err(failed)?;
         }
-        let ready = device.end_of(&mut work, &[])?;
+        let ready = device.end_of(&mut work, &[], None)?;
         drop(work);
         Ok((Arc::new(CudaMemory { tensor, device }), ready))
     }
@@ -283,7 +287,7 @@ impl Backend for Cuda {
         let into = into.ok_or_else(|| Error::internal("a copy of a device's memory has none"))?;
         let mut work = lock(&target.work);
         tensor.copy_into(&mut work, into).map_err(failed)?;
-        let ready = target.end_of(&mut work, std::slice::from_ref(after))?;
+        let ready = target.end_of(&mut work, std::slice::from_ref(after), None)?;
         Ok((copy, ready))
     }
 
@@ -344,7 +348,7 @@ impl Memory for CudaMemory {
         };
         let mut work = lock(&self.device.work);
         tensor.write(&mut work, bytes).map_err(failed)?;
-        self.device.end_of(&mut work, &[])
+        self.device.end_of(&mut work, &[], None)
     }
 
     fn read(&self, at: usize, into: &mut [u8]) -> Result<(), Error> {
@@ -882,7 +886,7 @@ impl Part {
             stream.replay_with(&mut lock(graph), arguments, host)
                 .map_err(|why| through.and_then(|host| host.failure.take()).unwrap_or_else(|| failed(why)))?;
         }
-        self.device.end_of(&mut stream, &run.after)
+        self.device.end_of(&mut stream, &run.after, self.cancel.clone())
     }
 }
 
@@ -893,13 +897,13 @@ fn abort(parts: &[Part]) {
 
 /// The graph's references, including the tables peers can still address,
 /// must survive until every stream has retired the failed submission.
-fn drain(parts: &[Part]) -> Result<(), Error> {
-    let mut result = Ok(());
+fn drain(parts: &[Part], mut failure: Error) -> Error {
     for part in parts {
-        let stopped = lock(&part.device.work).synchronize().map_err(failed);
-        result = result.and(stopped);
+        if let Err(why) = lock(&part.device.work).synchronize() {
+            failure.message.push_str(&format!("; while draining a peer: {why}"));
+        }
     }
-    result
+    failure
 }
 
 /// One in-flight submission across independently enqueuing ranks. No stream
@@ -978,10 +982,15 @@ impl Launcher {
 }
 
 impl CudaProgram {
-    fn new(parts: Vec<Part>, order: Arc<Mutex<Vec<Launcher>>>) -> Result<Self, Error> {
-        let concurrent = parts.len() > 1 && parts.iter().any(|part| {
-            part.graph.as_ref().is_some_and(|graph| lock(graph).waits_for_host())
-        });
+    fn new(mut parts: Vec<Part>, order: Arc<Mutex<Vec<Launcher>>>) -> Result<Self, Error> {
+        let multiple = parts.len() > 1;
+        let mut graphs: Vec<_> = parts.iter_mut().filter_map(|part| {
+            part.graph.as_mut().map(|graph| graph.get_mut().unwrap_or_else(PoisonError::into_inner))
+        }).collect();
+        if multiple {
+            Graph::retain_peers(&mut graphs);
+        }
+        let concurrent = multiple && graphs.iter().any(|graph| graph.waits_for_host());
         if concurrent {
             let mut workers = lock(&order);
             for rank in workers.len()..parts.len() {
@@ -1016,10 +1025,7 @@ impl CudaProgram {
         }
         let (left, failure) = lock(&batch.ready).clone();
         if let Some(why) = failure {
-            if left == 0 {
-                drain(&self.parts)?;
-            }
-            return Err(why);
+            return Err(if left == 0 { drain(&self.parts, why) } else { why });
         }
         Ok(events)
     }
@@ -1044,11 +1050,10 @@ impl Loaded for CudaProgram {
         let ready = ready.collect::<Result<Vec<_>, Error>>()?;
         let started = ready.into_iter().map(|(part, arguments, run)| part.start(&arguments, run))
             .collect::<Result<_, _>>();
-        if started.is_err() {
+        started.map_err(|why| {
             abort(&self.parts);
-            drain(&self.parts)?;
-        }
-        started
+            drain(&self.parts, why)
+        })
     }
 
     fn code_bytes(&self) -> usize {
@@ -1080,9 +1085,10 @@ mod tests {
                 let world = gpu.join(&id, &[0, 1], own).map_err(failed)?;
                 let mut stream = gpu.stream().map_err(failed)?;
                 let mut word = |n: u32| gpu.from_host(&mut stream, BufferDType::U32, &[1], &[n]).map_err(failed);
-                let (more, flag, total) = (word(own as u32)?, word(0)?, word(1)?);
+                let (seed, more, flag, total) = (word(own as u32)?, word(0)?, word(0)?, word(1)?);
                 let mut step = Step::new();
-                let [more, flag, value] = [&more, &flag, &total].map(|word| step.tensor(word));
+                let [seed, more, flag, value] = [&seed, &more, &flag, &total].map(|word| step.tensor(word));
+                step.copy(seed, more).map_err(failed)?;
                 let max = Collective::AllReduce(Reduction::Max);
                 step.collective(&world, max, &[(more, flag)]).map_err(failed)?;
                 step.repeat_while(flag, |step| {
@@ -1120,10 +1126,19 @@ mod tests {
                 part.joined[0].status().unwrap();
             }
             if fail {
+                let pending = Event::default();
+                let mut first = runs();
+                first[1].transfers = Some(Arc::new(Recorder { sent: Mutex::default() }));
+                first.iter_mut().for_each(|run| run.after.push(pending.clone()));
+                let earlier = program.run(first).unwrap();
                 let mut given = runs();
                 let failed = Arc::new(FailSend::default());
                 given[1].transfers = Some(failed.clone());
                 assert_eq!(program.run(given).err().unwrap().code, rime_pjrt::Code::InvalidArgument);
+                pending.set(Ok(()));
+                for event in earlier {
+                    assert!(event.wait().is_err());
+                }
                 assert_eq!(*lock(&failed.channel), Some(7));
                 assert!(program.run(runs()).is_err());
                 for part in &*program.parts {
@@ -1137,7 +1152,7 @@ mod tests {
                 }
                 for (part, total) in program.parts.iter().zip(totals) {
                     let received: Vec<u32> = total.to_host(&mut lock(&part.device.work)).unwrap();
-                    assert_eq!(received, [2]);
+                    assert_eq!(received, [4]);
                 }
             }
         }

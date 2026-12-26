@@ -31,6 +31,9 @@ pub struct Graph {
     /// Capture determines which loops can be controlled entirely by the device.
     waits_for_host: bool,
     cancel: Option<Cancellation>,
+    /// A submission that can still address a peer keeps that peer's allocations.
+    pub(crate) peers: Option<Arc<[RawDeviceBuffer]>>,
+    peer_writes: bool,
     /// Where all of it is. Of arguments, where they were the last time.
     layout: Layout,
     arguments: Vec<Argument>,
@@ -531,8 +534,13 @@ impl Cancellation {
         }
     }
 
+    /// Whether the graph was stopped while its submissions could still be in flight.
+    pub fn stopped(&self) -> bool {
+        self.word().load(Ordering::Acquire) != 0
+    }
+
     fn check(stop: Option<&Self>) -> Result<(), RuntimeError> {
-        if stop.is_some_and(|stop| stop.word().load(Ordering::Acquire) != 0) {
+        if stop.is_some_and(Self::stopped) {
             return Err(RuntimeError::Collective("a rank failed during submission".into()));
         }
         Ok(())
@@ -648,6 +656,18 @@ impl Bridge {
 }
 
 impl Graph {
+    /// Bind the lifetimes of graphs that send directly into peers' memory.
+    /// A stream retiring late after a failed rank may still write another
+    /// rank's table or received tensor. Keep the allocations themselves,
+    /// without retaining the peer streams or the graphs that own them.
+    pub fn retain_peers(graphs: &mut [&mut Self]) {
+        let shared: Arc<[RawDeviceBuffer]> = graphs.iter().filter(|graph| graph.peer_writes)
+            .flat_map(|graph| graph.buffers.iter().map(|(storage, _)| storage.clone())).collect();
+        for graph in graphs.iter_mut().filter(|graph| graph.peer_writes) {
+            graph.peers = Some(Arc::clone(&shared));
+        }
+    }
+
     /// A handle an independent launcher can use even during a blocked replay.
     pub fn cancellation(&self) -> Option<Cancellation> {
         self.cancel.clone()
@@ -829,6 +849,7 @@ impl Graph {
         };
         let mut found = Vec::new();
         ragged(&frame, &mut found);
+        let peer_writes = found.iter().any(|(_, among, _)| among.is_some());
         let ragged = match found.is_empty() {
             true => None,
             false => {
@@ -877,6 +898,8 @@ impl Graph {
             gpu: gpu.clone(),
             state: State::Unbuilt(Box::new(prepared)),
             waits_for_host: false,
+            peer_writes,
+            peers: None,
             cancel: collective.then(|| gpu.staging(size_of::<u32>()).map(|word| Cancellation(Arc::new(word)))).transpose()?,
             layout,
             bindings: Bindings::new(&buffers, arguments.len()),
