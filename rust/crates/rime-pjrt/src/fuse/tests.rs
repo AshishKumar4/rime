@@ -1724,18 +1724,31 @@ fn a_rows_sum_is_added_to_each_of_its_elements_several_at_a_time() {
 
 /// A row against a matrix whose columns lie side by side, as a decoder's one row against its weights, is folded a
 /// column a thread, threads side by side reading columns side by side, in pieces of the matrix's rows where those are
-/// many; its sums are as one at a time makes them, of a short matrix and of one folded in pieces.
+/// many; its sums are as one at a time makes them, of a short matrix and of one folded in pieces. So too where what is
+/// made of the sums, as a residual added to them, is in the launch that folds them: no warp's threads share a column,
+/// each reading a row of its own.
 #[test]
 fn a_row_against_columns_side_by_side_is_folded_a_column_a_thread() {
-    for depth in [64, 4096] {
+    for (depth, columns, added) in [(64, 512, false), (4096, 512, false), (64, 32, true), (4096, 32, true)] {
         let mut maker = Maker::new(23);
         let x = maker.param(Element::S32, &[1, depth]);
-        let w = maker.param(Element::S32, &[depth, 512]);
+        let w = maker.param(Element::S32, &[depth, columns]);
         let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
-        let y = maker.op(0, Op::Dot(dot), &[x, w], (Element::S32, &[1, 512]));
+        let mut y = maker.op(0, Op::Dot(dot), &[x, w], (Element::S32, &[1, columns]));
+        if added {
+            let residual = maker.param(Element::S32, &[1, columns]);
+            y = maker.op(0, Op::Binary(Binary::Add), &[y, residual], (Element::S32, &[1, columns]));
+        }
         let program = maker.returns(&[y]);
-        let (_, found, want) = both(&program, &mut maker.random);
-        assert!(found == want, "{depth} rows");
+        let (compiled, found, want) = both(&program, &mut maker.random);
+        assert!(found == want, "{depth} rows of {columns}");
+        if added && depth == 64 {
+            let launched = compiled.steps.iter().filter_map(|step| match &step.action {
+                Action::Launch(kernel) => Some(kernel.launches.iter().map(|launch| launch.code.ptx.as_str())),
+                _ => None,
+            });
+            assert!(!launched.flatten().any(|ptx| ptx.contains("shfl")), "{depth} rows of {columns}: no warp shares a column");
+        }
     }
 }
 
@@ -2084,17 +2097,24 @@ fn a_scatters_updates_to_one_place_are_combined_in_one_order_where_runs_are_to_a
 }
 
 /// A scan whose products take each turn's layer of a stack among the program's arguments is written out turn by turn,
-/// which then reads each layer where it is; one whose stack the program computes stays a loop, its turn one kernel. Both
-/// compute what the loop does.
+/// which then reads each layer where it is: so too where the stack is the argument without its leading dimension of one,
+/// and the layer is a product's operand through a broadcast that only adds one, as JAX's scans over a model's layers
+/// have them. One whose stack the program computes stays a loop, its turn one kernel. All compute what the loop does.
 #[test]
 fn a_scan_whose_products_take_layers_of_an_argument_is_written_out() {
-    for computed in [false, true] {
+    for stack in ["argument", "named otherwise", "computed"] {
         let mut maker = Maker::new(9);
-        let (x, layers) = (maker.param(Element::S32, &[4, 16]), maker.param(Element::S32, &[3, 16, 16]));
-        let layers = if computed {
-            maker.op(0, Op::Binary(Binary::Add), &[layers, layers], (Element::S32, &[3, 16, 16]))
-        } else {
-            layers
+        let x = maker.param(Element::S32, &[4, 16]);
+        let layers = match stack {
+            "argument" => maker.param(Element::S32, &[3, 16, 16]),
+            "named otherwise" => {
+                let layers = maker.param(Element::S32, &[1, 3, 16, 16]);
+                maker.op(0, Op::Reshape, &[layers], (Element::S32, &[3, 16, 16]))
+            }
+            _ => {
+                let layers = maker.param(Element::S32, &[3, 16, 16]);
+                maker.op(0, Op::Binary(Binary::Add), &[layers, layers], (Element::S32, &[3, 16, 16]))
+            }
         };
         let zero = maker.splat(0, Element::S32, &[], 0);
         let state = [zero, x];
@@ -2107,6 +2127,12 @@ fn a_scan_whose_products_take_layers_of_an_argument_is_written_out() {
         let start = maker.splat(turn, Element::S32, &[], 0);
         let layer = maker.op(turn, Op::DynamicSlice, &[layers, counter, start, start], (Element::S32, &[1, 16, 16]));
         let layer = maker.op(turn, Op::Reshape, &[layer], (Element::S32, &[16, 16]));
+        let layer = if stack == "named otherwise" {
+            let layer = maker.op(turn, Op::Broadcast { dims: vec![1, 2] }, &[layer], (Element::S32, &[1, 16, 16]));
+            maker.op(turn, Op::Reshape, &[layer], (Element::S32, &[16, 16]))
+        } else {
+            layer
+        };
         let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
         let next = maker.op(turn, Op::Dot(dot), &[rows, layer], (Element::S32, &[4, 16]));
         let one = maker.splat(turn, Element::S32, &[], 1);
@@ -2116,9 +2142,9 @@ fn a_scan_whose_products_take_layers_of_an_argument_is_written_out() {
         maker.node(0, Op::While { condition, body: turn }, &state, results.clone());
         let program = maker.returns(&results[1..]);
         let (compiled, found, want) = both(&program, &mut maker.random);
-        assert_eq!(found, want, "computed {computed}");
+        assert_eq!(found, want, "{stack}");
         let loops = count(&compiled.steps, &|step| matches!(step.action, Action::Loop { .. }));
-        assert_eq!(loops, usize::from(computed), "computed {computed}");
+        assert_eq!(loops, usize::from(stack == "computed"), "{stack}");
     }
 }
 
