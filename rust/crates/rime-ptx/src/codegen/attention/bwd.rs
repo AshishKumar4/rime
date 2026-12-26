@@ -110,12 +110,11 @@ pub(super) fn emit_ticket(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s
     ]);
 }
 
-/// Emits `%rd_dq_base` (`ptr_dq`), where the backward writes it (`writes_dq`): `dQ`, or a delta call's `D`; or `dQ`'s map
-/// (`%rd_tmap_dq`, `tmap_dq`), where TMA adds into it (`reduces_dq`).
+/// Emits `%rd_dq_base` (`ptr_dq`), where the backward writes it (`writes_dq`): `dQ`, or a delta call's `D`.
+/// When TMA reduces `dQ` (`reduces_dq`), the elected lane materializes `%rd_tmap_dq` inside the reduce block so
+/// the 64-bit descriptor pointer is not held live across the main loop.
 fn emit_dq_base(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
-    if reduces_dq(spec) {
-        body.extend(["mov.u64 %rd_tmap_dq, tmap_dq;".into(), "cvta.param.u64 %rd_tmap_dq, %rd_tmap_dq;".into()]);
-    } else if writes_dq(spec) {
+    if !reduces_dq(spec) && writes_dq(spec) {
         body.extend(["ld.param.u64 %rd_dq_base, [ptr_dq];".into(), "cvta.to.global.u64 %rd_dq_base, %rd_dq_base;".into()]);
     }
 }
@@ -3859,18 +3858,6 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
             format!("add.u32 {LO_HALF}, %r_smem32, {};", halves_off + half_tile),
         ]);
     }
-    // Where in `dQ`'s tile the lines that the thread's rows start lie, and where its two columns of a group of 8 lie in a
-    // line: TMA's swizzle of a line (`emit_tma_swizzle`) takes the same bits of each row of a thread, 8 rows apart.
-    if reduces {
-        body.extend([
-            format!("mul.lo.u32 %r_dq_line0, %r_local_q, {span};"),
-            format!("add.u32 %r_dq_line1, %r_dq_line0, {};", 8 * span),
-            "shr.u32 %r_dq_y, %r_dq_line0, 3;".into(),
-            format!("and.b32 %r_dq_y, %r_dq_y, {};", dq_swizzle.tma_xor_mask()),
-            "shl.b32 %r_dq_at, %r_col_lane, 3;".into(),
-            "xor.b32 %r_dq_y, %r_dq_y, %r_dq_at;".into(),
-        ]);
-    }
     let passes = hopper_passes(spec);
     for stage in 0..spec.stages {
         body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], 1;", q_bars_off + stage * 8));
@@ -4034,6 +4021,12 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         // the ring's next load into it once TMA has read it.
         body.extend([
             "bar.sync 0;".into(),
+            format!("mul.lo.u32 %r_dq_line0, %r_local_q, {span};"),
+            format!("add.u32 %r_dq_line1, %r_dq_line0, {};", 8 * span),
+            "shr.u32 %r_dq_y, %r_dq_line0, 3;".into(),
+            format!("and.b32 %r_dq_y, %r_dq_y, {};", dq_swizzle.tma_xor_mask()),
+            "shl.b32 %r_dq_at, %r_col_lane, 3;".into(),
+            "xor.b32 %r_dq_y, %r_dq_y, %r_dq_at;".into(),
             "add.u32 %r_dq_l0, %r_dq_line0, %r_q_addr;".into(),
             "add.u32 %r_dq_l1, %r_dq_line1, %r_q_addr;".into(),
         ]);
@@ -4054,6 +4047,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         });
         body.extend(["fence.proxy.async.shared::cta;".into(), "bar.sync 0;".into()]);
         emit_elected_tma_issue(body, "%p_done", &format!("L_DQ_REDUCE_{}", pass.tag()), false, |body| {
+            body.extend(["mov.u64 %rd_tmap_dq, tmap_dq;".into(), "cvta.param.u64 %rd_tmap_dq, %rd_tmap_dq;".into()]);
             emit_tma_tile_atoms_offset(
                 body,
                 MmaDType::Tf32,
