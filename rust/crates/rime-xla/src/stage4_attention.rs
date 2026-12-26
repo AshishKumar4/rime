@@ -164,7 +164,7 @@ impl Stage4AttentionPlan {
         let plan_req = self.to_plan_request();
         let spec = match self.kind {
             Stage4AttentionKind::DecodeSplitKv => {
-                Stage4AttentionSpec::DecodeSplitKv(FlashDecodeSpec {
+                Stage4AttentionSpec::SplitKv(FlashDecodeSpec {
                     target_sm: self.target_sm,
                     io_dtype: self.io_dtype,
                     req: plan_req,
@@ -172,7 +172,7 @@ impl Stage4AttentionPlan {
                     has_spans: self.has_spans,
                 })
             }
-            Stage4AttentionKind::DecodeMerge => Stage4AttentionSpec::DecodeMerge(DecodeMergeSpec {
+            Stage4AttentionKind::DecodeMerge => Stage4AttentionSpec::Merge(DecodeMergeSpec {
                 target_sm: self.target_sm,
                 io_dtype: self.io_dtype,
                 splits: self.requested_splits,
@@ -185,7 +185,7 @@ impl Stage4AttentionPlan {
                 uses_pdl: self.uses_pdl,
             }),
             Stage4AttentionKind::DecodeDirect => {
-                Stage4AttentionSpec::DecodeDirect(FlashDecodeSpec {
+                Stage4AttentionSpec::Direct(FlashDecodeSpec {
                     target_sm: self.target_sm,
                     io_dtype: self.io_dtype,
                     req: plan_req,
@@ -200,9 +200,9 @@ impl Stage4AttentionPlan {
     fn plan_kernel(&self) -> Result<PlannedAttentionKernel, EmitError<String>> {
         let (spec, facts) = self.to_spec_and_facts()?;
         let res = match spec {
-            Stage4AttentionSpec::DecodeSplitKv(s) => plan_flash_decode_split_kv_with_facts(s, facts),
-            Stage4AttentionSpec::DecodeMerge(s) => plan_decode_merge_with_facts(s, facts),
-            Stage4AttentionSpec::DecodeDirect(s) => plan_flash_decode_direct_with_facts(s, facts),
+            Stage4AttentionSpec::SplitKv(s) => plan_flash_decode_split_kv_with_facts(s, facts),
+            Stage4AttentionSpec::Merge(s) => plan_decode_merge_with_facts(s, facts),
+            Stage4AttentionSpec::Direct(s) => plan_flash_decode_direct_with_facts(s, facts),
         };
         res.map_err(|reason| EmitError::Plan(format!("{reason:?}")))
     }
@@ -210,11 +210,11 @@ impl Stage4AttentionPlan {
     fn emit_kernel(&self) -> Result<GeneratedKernel, EmitError<String>> {
         let (spec, facts) = self.to_spec_and_facts()?;
         let res = match spec {
-            Stage4AttentionSpec::DecodeSplitKv(s) => {
+            Stage4AttentionSpec::SplitKv(s) => {
                 emit_flash_decode_split_kv_ptx_with_facts(s, facts)
             }
-            Stage4AttentionSpec::DecodeMerge(s) => emit_decode_merge_ptx_with_facts(s, facts),
-            Stage4AttentionSpec::DecodeDirect(s) => {
+            Stage4AttentionSpec::Merge(s) => emit_decode_merge_ptx_with_facts(s, facts),
+            Stage4AttentionSpec::Direct(s) => {
                 emit_flash_decode_direct_ptx_with_facts(s, facts)
             }
         };
@@ -800,9 +800,9 @@ fn build_attention_plan(
 }
 
 enum Stage4AttentionSpec {
-    DecodeSplitKv(FlashDecodeSpec),
-    DecodeMerge(DecodeMergeSpec),
-    DecodeDirect(FlashDecodeSpec),
+    SplitKv(FlashDecodeSpec),
+    Merge(DecodeMergeSpec),
+    Direct(FlashDecodeSpec),
 }
 
 /// Plans one Stage 4 FlashDecoding / QSA attention composite inside XLA:GPU's HLO pass without
@@ -887,8 +887,7 @@ mod tests {
     use crate::plan::plan_region;
     use crate::stage4_bridge::row_major_layout;
     use crate::wire::{
-        ArchSuffix, AttrValue, CompiledKernelPayload, DeviceTarget, Dtype,
-        OutputAlias, TensorDesc,
+        ArchSuffix, AttrValue, CompiledKernelPayload, DeviceTarget, Dtype, TensorDesc,
     };
 
     fn target(sm_major: u16, sm_minor: u16, accelerated: bool, smem: u32, sms: u32) -> DeviceTarget {

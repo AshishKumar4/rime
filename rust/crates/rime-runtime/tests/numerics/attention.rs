@@ -713,9 +713,9 @@ fn decoding_is_attention_whole_and_in_parts() {
 fn attention_keeps_packed_documents_apart_and_goes_back() {
     let (gpu, mut stream, target_sm) = device();
     let call = Call { layout: AttentionLayout::Bshd, batch: 1, heads: HEADS, kv_heads: HEADS, queries: QUERIES, keys: KEYS, width: HEAD_DIM, value_width: HEAD_DIM };
-    let document = |token: usize| -> i32 {
+    fn document(token: usize) -> i32 {
         if token < 90 { 10 } else if token < 190 { -5 } else if token < 280 { 3 } else { -100 }
-    };
+    }
     let q_host = filled(call.queries * HEADS * HEAD_DIM, 1);
     let k_host = filled(call.keys * HEADS * HEAD_DIM, 2);
     let v_host = filled(call.keys * HEADS * HEAD_DIM, 5);
@@ -757,10 +757,17 @@ fn attention_keeps_packed_documents_apart_and_goes_back() {
     let surface = AttentionSurface { layout: call.layout, spans: Some(spans_form), ..AttentionSurface::default() };
     let scale = Scalar::F32((scale_of(HEAD_DIM) * std::f64::consts::LOG2_E) as f32);
 
-    let output = gpu.zeros(&mut stream, BufferDType::Bf16, &call.dims(HEADS, call.queries, HEAD_DIM)).unwrap();
+    let output = gpu.zeros(&mut stream, BufferDType::F32, &call.dims(HEADS, call.queries, HEAD_DIM)).unwrap();
     let lse = gpu.zeros(&mut stream, BufferDType::F32, &call.stats()).unwrap();
     let lse_tail = gpu.zeros(&mut stream, BufferDType::F32, &call.stats()).unwrap();
-    let fwd = load(&gpu, &surface_kernel(target_sm, AttentionDirection::Forward, call, (surface, false), false));
+    let causal_kernel = |dir, surf| {
+        let spec = AttentionCodegenSpec {
+            mask: AttentionMask::Causal,
+            ..surface_spec(target_sm, dir, call, (surf, false), false)
+        };
+        load(&gpu, &emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("packed docs {dir:?}: {e}")))
+    };
+    let fwd = causal_kernel(AttentionDirection::Forward, surface);
     let mut fwd_args = vec![q.clone(), k.clone(), v.clone()];
     fwd_args.extend(span_tensors.iter().cloned());
     let fwd_refs: Vec<&Tensor> = fwd_args.iter().collect();
@@ -778,8 +785,8 @@ fn attention_keeps_packed_documents_apart_and_goes_back() {
     let mut bwd_args = vec![q, k, v, d_out, lse, lse_tail, delta_buf];
     bwd_args.extend(span_tensors);
     let bwd_refs: Vec<&Tensor> = bwd_args.iter().collect();
-    let dq_pass = load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDq, call, (bwd_surface, false), false));
-    let dkv_pass = load(&gpu, &surface_kernel(target_sm, AttentionDirection::BackwardDkvDq, call, (bwd_surface, false), false));
+    let dq_pass = causal_kernel(AttentionDirection::BackwardDq, bwd_surface);
+    let dkv_pass = causal_kernel(AttentionDirection::BackwardDkvDq, bwd_surface);
     stream.run(dq_pass.launch(&bwd_refs, &[&dq], &[scale]).unwrap()).unwrap();
     stream.run(dkv_pass.launch(&bwd_refs, &[&dk, &dv], &[scale]).unwrap()).unwrap();
     for ((name, got), want) in [("dq", &dq), ("dk", &dk), ("dv", &dv)].into_iter().zip([exp_dq, exp_dk, exp_dv]) {

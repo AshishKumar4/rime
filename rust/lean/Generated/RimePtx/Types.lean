@@ -464,7 +464,7 @@ structure codegen.tma.BufferContract where
   dims : Array Std.U64 5#usize
 
 /-- [rime_ptx::codegen::attention::AttentionMask]
-    Source: 'crates/rime-ptx/src/codegen/attention/mod.rs', lines 98:0-102:1
+    Source: 'crates/rime-ptx/src/codegen/attention/mod.rs', lines 93:0-97:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.attention.AttentionMask where
@@ -473,7 +473,7 @@ inductive codegen.attention.AttentionMask where
 | SlidingWindow : Std.U32 → codegen.attention.AttentionMask
 
 /-- [rime_ptx::codegen::attention::plan::AttentionScheduleKind]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 26:0-34:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 26:0-32:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.attention.plan.AttentionScheduleKind where
@@ -482,8 +482,6 @@ inductive codegen.attention.plan.AttentionScheduleKind where
 | DecodeSplitKv : codegen.attention.plan.AttentionScheduleKind
 | DecodeMerge : codegen.attention.plan.AttentionScheduleKind
 | DecodeDirect : codegen.attention.plan.AttentionScheduleKind
-| QsaForward : codegen.attention.plan.AttentionScheduleKind
-| QsaBackward : codegen.attention.plan.AttentionScheduleKind
 
 /-- [rime_ptx::codegen::legalize::IsaLegalityError]
     Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 249:0-273:1
@@ -523,7 +521,7 @@ inductive codegen.legalize.IsaLegalityError where
 | ArithmeticOverflow : codegen.legalize.IsaLegalityError
 
 /-- [rime_ptx::codegen::attention::plan::AttentionPlanError]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 52:0-64:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 48:0-60:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.attention.plan.AttentionPlanError where
@@ -555,7 +553,7 @@ inductive codegen.ir.MmaDType where
 | MxFp4 : codegen.ir.MmaDType
 
 /-- [rime_ptx::codegen::attention::plan::BackwardMakes]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 113:0-124:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 109:0-120:1
     Visibility: public -/
 structure codegen.attention.plan.BackwardMakes where
   key_grads : Bool
@@ -566,7 +564,7 @@ structure codegen.attention.plan.BackwardMakes where
   ordered_band : Bool
 
 /-- [rime_ptx::codegen::attention::plan::AttentionPlanRequest]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 68:0-106:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 64:0-102:1
     Visibility: public -/
 structure codegen.attention.plan.AttentionPlanRequest where
   kind : codegen.attention.plan.AttentionScheduleKind
@@ -616,7 +614,7 @@ inductive codegen.ir.SwizzleMode where
 | B128 : codegen.ir.SwizzleMode
 
 /-- [rime_ptx::codegen::attention::plan::AttentionLaunchPlan]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 175:0-197:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 171:0-193:1
     Visibility: public -/
 structure codegen.attention.plan.AttentionLaunchPlan where
   family : codegen.legalize.NvidiaIsaFamily
@@ -639,7 +637,7 @@ structure codegen.attention.plan.AttentionLaunchPlan where
   swizzle : codegen.ir.SwizzleMode
 
 /-- [rime_ptx::codegen::attention::plan::PrefillTileConfig]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 201:0-236:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 197:0-232:1
     Visibility: public -/
 structure codegen.attention.plan.PrefillTileConfig where
   family : codegen.legalize.NvidiaIsaFamily
@@ -663,7 +661,7 @@ structure codegen.attention.plan.PrefillTileConfig where
   ordered_band : Bool
 
 /-- [rime_ptx::codegen::attention::plan::PrefillResources]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 360:0-365:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 356:0-361:1
     Visibility: public -/
 structure codegen.attention.plan.PrefillResources where
   smem_bytes : Std.U32

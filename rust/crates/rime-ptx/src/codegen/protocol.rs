@@ -2045,7 +2045,6 @@ impl Audit<'_> {
 mod tests {
     use super::*;
     use crate::codegen::pipeline::OverlapRule;
-    use crate::codegen::reduction::ReductionIoDType;
     use rime_facts::TargetSm;
     use crate::codegen::abi::{FormalScratchSpec, decode_formal_abi, dtype_bit, encode_formal_abi};
     use crate::codegen::attention::{
