@@ -1739,7 +1739,14 @@ fn plan_row_norm_bwd_inner(
         facts,
     )?;
 
-    let (params, formal_abi) = build_norm_bwd_abi_and_params(spec, ops, bwd_plan)?;
+    let wpr_bwd_multi = wpr_bwd
+        && bwd_plan.stage_smem_bytes
+            >= base_plan
+                .warps_per_block
+                .saturating_mul(spec.row_width_hint)
+                .saturating_mul(4);
+    let wpr_exact_cols = wpr_bwd_multi.then_some(spec.row_width_hint);
+    let (params, formal_abi) = build_norm_bwd_abi_and_params(spec, ops, bwd_plan, wpr_exact_cols)?;
     let planned = plan_row_kernel(
         spec.target_sm,
         ops.legalize_dtype(spec),
@@ -2119,7 +2126,237 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
     let fast_elems = (bwd_plan.warps_per_block == 1 || wpr_bwd_multi)
         .then_some(wpr_bwd_elems)
         .flatten();
-    let use_shared_single_reg = can_single_reg && !wpr_bwd_multi;
+
+    // Dedicated self-contained multi-warp warp-per-row persistent backward kernel:
+    // `FormalKernelAbi` fixes `cols == fast_cols == 32 * elems`, so every warp independently walks
+    // `row = cta + warp * ncta; row += ncta * warps` (preserving `row % weight_period == cta % weight_period`)
+    // with zero `bar.sync` inside the row loop and one warp-to-CTA SMEM flush at exit.
+    if wpr_bwd_multi
+        && let Some(elems) = fast_elems
+    {
+        let elems_usize = elems as usize;
+        let fast_cols = spec.row_width_hint;
+        let warps = bwd_plan.warps_per_block;
+        let warp_bytes = fast_cols * 4;
+        let lane_bytes = elems * 4;
+        let emit_elems_scalar_load_to_f32 =
+            |body: &mut Vec<String>, regs: &[&str], base_reg: &str, op_dtype: ReductionIoDType| {
+                let eb = op_dtype.element_bytes();
+                let lbytes = (regs.len() as u32) * eb;
+                body.push(format!("mul.wide.u32 %rd_coff, %r_lane, {lbytes};"));
+                body.push(format!("add.u64 %rd_ptr2, {base_reg}, %rd_coff;"));
+                for (i, &r) in regs.iter().enumerate() {
+                    if i > 0 {
+                        body.push(format!("add.u64 %rd_ptr2, %rd_ptr2, {eb};"));
+                    }
+                    emit_scalar_load_to_f32(body, r, "%rd_ptr2", op_dtype);
+                }
+            };
+        let emit_elems_scalar_store_from_f32 =
+            |body: &mut Vec<String>, base_reg: &str, regs: &[&str], op_dtype: ReductionIoDType| {
+                let eb = op_dtype.element_bytes();
+                let lbytes = (regs.len() as u32) * eb;
+                body.push(format!("mul.wide.u32 %rd_coff, %r_lane, {lbytes};"));
+                body.push(format!("add.u64 %rd_optr, {base_reg}, %rd_coff;"));
+                for (i, &r) in regs.iter().enumerate() {
+                    if i > 0 {
+                        body.push(format!("add.u64 %rd_optr, %rd_optr, {eb};"));
+                    }
+                    emit_scalar_store_from_f32(body, "%rd_optr", r, op_dtype);
+                }
+            };
+        let emit_elems_smem_store_f32 = |body: &mut Vec<String>, regs: &[&str]| match regs.len() {
+            1 => body.push(format!("st.shared.f32 [%r_saddr], {};", regs[0])),
+            2 => body.push(format!("st.shared.v2.f32 [%r_saddr], {{{}, {}}};", regs[0], regs[1])),
+            4 => emit_v4_smem_store_from_f32(body, "%r_saddr", &regs[0..4], ReductionIoDType::F32),
+            8 => {
+                emit_v4_smem_store_from_f32(body, "%r_saddr", &regs[0..4], ReductionIoDType::F32);
+                body.push("add.u32 %r_saddr, %r_saddr, 16;".into());
+                emit_v4_smem_store_from_f32(body, "%r_saddr", &regs[4..8], ReductionIoDType::F32);
+            }
+            n => unreachable!("unsupported wpr bwd elements per lane: {n}"),
+        };
+        let emit_elems_smem_load_f32 = |body: &mut Vec<String>, regs: &[&str]| match regs.len() {
+            1 => body.push(format!("ld.shared.f32 {}, [%r_saddr];", regs[0])),
+            2 => body.push(format!("ld.shared.v2.f32 {{{}, {}}}, [%r_saddr];", regs[0], regs[1])),
+            4 => emit_v4_smem_load_to_f32(body, &regs[0..4], "%r_saddr", ReductionIoDType::F32),
+            8 => {
+                emit_v4_smem_load_to_f32(body, &regs[0..4], "%r_saddr", ReductionIoDType::F32);
+                body.push("add.u32 %r_saddr, %r_saddr, 16;".into());
+                emit_v4_smem_load_to_f32(body, &regs[4..8], "%r_saddr", ReductionIoDType::F32);
+            }
+            n => unreachable!("unsupported wpr bwd elements per lane: {n}"),
+        };
+
+        // Uniform pointer-alignment check for vectorized v2/v4 loads/stores vs scalar fallback.
+        let mut req_align = (elems * io_bytes).min(16).max((elems * out_bytes).min(16));
+        body.push("or.b64 %rd_or_ptrs, %rd_x, %rd_dy; or.b64 %rd_or_ptrs, %rd_or_ptrs, %rd_dx;".into());
+        if spec.has_weight {
+            req_align = req_align.max((elems * w_bytes).min(16)).max((elems * 4).min(16));
+            body.push("or.b64 %rd_or_ptrs, %rd_or_ptrs, %rd_w_row; or.b64 %rd_or_ptrs, %rd_or_ptrs, %rd_dw_row;".into());
+        }
+        if spec.has_bias {
+            req_align = req_align.max((elems * 4).min(16));
+            body.push("or.b64 %rd_or_ptrs, %rd_or_ptrs, %rd_db_row;".into());
+        }
+        if is_gated {
+            req_align = req_align.max((elems * g_bytes).min(16));
+            body.push("or.b64 %rd_or_ptrs, %rd_or_ptrs, %rd_gate; or.b64 %rd_or_ptrs, %rd_or_ptrs, %rd_dgate;".into());
+        }
+        if has_ds {
+            body.push("or.b64 %rd_or_ptrs, %rd_or_ptrs, %rd_ds;".into());
+        }
+        if has_inject {
+            req_align = req_align.max((elems * br_bytes).min(16));
+            body.push("or.b64 %rd_or_ptrs, %rd_or_ptrs, %rd_branch;".into());
+        }
+        let align_mask = req_align - 1;
+        if align_mask > 0 {
+            body.push(format!("cvt.u32.u64 %r_align, %rd_or_ptrs; and.b32 %r_align, %r_align, {align_mask};"));
+            body.push("setp.eq.u32 %p_single, %r_align, 0;".into());
+        } else {
+            body.push("setp.eq.u32 %p_single, %r_cols, %r_cols;".into());
+        }
+
+        if spec.has_weight {
+            body.push("@!%p_single bra L_wpr_w_sc;".into());
+            emit_elems_global_load_to_f32(&mut body, &W_VEC_REGS[..elems_usize], "%rd_w_row", weight_dtype);
+            body.push("bra L_wpr_w_done; L_wpr_w_sc:".into());
+            emit_elems_scalar_load_to_f32(&mut body, &W_VEC_REGS[..elems_usize], "%rd_w_row", weight_dtype);
+            body.push("L_wpr_w_done:".into());
+            for &wr in &W_VEC_REGS[..elems_usize] {
+                emit_weight_transform(&mut body, wr, spec, weight_dtype, out_dtype);
+            }
+            for &dwr in &DW_VEC_REGS[..elems_usize] {
+                body.push(format!("mov.f32 {dwr}, 0f00000000;"));
+            }
+        }
+        if spec.has_bias {
+            for &dbr in &DB_VEC_REGS[..elems_usize] {
+                body.push(format!("mov.f32 {dbr}, 0f00000000;"));
+            }
+        }
+
+        body.push("mad.lo.u32 %r_row, %r_warp, %r_ncta, %r_cta;".into());
+        body.push(format!("mul.lo.u32 %r_vbytes, %r_ncta, {warps};"));
+        body.push("L_wpr_bwd_loop:".into());
+        body.push("setp.ge.u32 %p_oob, %r_row, %r_rows; @%p_oob bra L_wpr_bwd_flush;".into());
+        emit_bwd_row_setup(&mut body);
+        body.push("mov.f32 %f_acc0, 0f00000000; mov.f32 %f_acc1, 0f00000000;".into());
+        body.push("@!%p_single bra L_wpr_ld_sc;".into());
+        emit_elems_global_load_to_f32(&mut body, &X_VEC_REGS[..elems_usize], "%rd_x_row", spec.io_dtype);
+        emit_elems_global_load_to_f32(&mut body, &O_VEC_REGS[..elems_usize], "%rd_dy_row", out_dtype);
+        if is_gated {
+            emit_elems_global_load_to_f32(&mut body, &G_VEC_REGS[..elems_usize], "%rd_gate_row", gate_dtype);
+        }
+        body.push("bra L_wpr_ld_done; L_wpr_ld_sc:".into());
+        emit_elems_scalar_load_to_f32(&mut body, &X_VEC_REGS[..elems_usize], "%rd_x_row", spec.io_dtype);
+        emit_elems_scalar_load_to_f32(&mut body, &O_VEC_REGS[..elems_usize], "%rd_dy_row", out_dtype);
+        if is_gated {
+            emit_elems_scalar_load_to_f32(&mut body, &G_VEC_REGS[..elems_usize], "%rd_gate_row", gate_dtype);
+        }
+        body.push("L_wpr_ld_done:".into());
+
+        emit_reg_pass1(&mut body, elems_usize);
+        emit_bwd_reduce_stats(&mut body, true, "wpr");
+        body.push("mov.f32 %f_acc2, 0f00000000;".into());
+        emit_reg_pass2(&mut body, elems_usize);
+
+        body.push("@!%p_single bra L_wpr_st_sc;".into());
+        if has_ds {
+            emit_elems_global_load_to_f32(&mut body, &B_VEC_REGS[..elems_usize], "%rd_ds_row", spec.io_dtype);
+            for i in 0..elems_usize {
+                body.push(format!("add.f32 {}, {}, {};", X_VEC_REGS[i], X_VEC_REGS[i], B_VEC_REGS[i]));
+            }
+        }
+        if has_inject {
+            emit_elems_global_load_to_f32(&mut body, &B_VEC_REGS[..elems_usize], "%rd_branch_row", branch_dtype);
+            for i in 0..elems_usize {
+                body.push(format!("fma.rn.f32 %f_acc2, {}, {}, %f_acc2;", X_VEC_REGS[i], B_VEC_REGS[i]));
+            }
+        }
+        emit_elems_global_store_from_f32(&mut body, "%rd_dx_row", &X_VEC_REGS[..elems_usize], spec.io_dtype);
+        if is_gated {
+            emit_elems_global_store_from_f32(&mut body, "%rd_dgate_row", &G_VEC_REGS[..elems_usize], gate_dtype);
+        }
+        body.push("bra L_wpr_st_done; L_wpr_st_sc:".into());
+        if has_ds {
+            emit_elems_scalar_load_to_f32(&mut body, &B_VEC_REGS[..elems_usize], "%rd_ds_row", spec.io_dtype);
+            for i in 0..elems_usize {
+                body.push(format!("add.f32 {}, {}, {};", X_VEC_REGS[i], X_VEC_REGS[i], B_VEC_REGS[i]));
+            }
+        }
+        if has_inject {
+            emit_elems_scalar_load_to_f32(&mut body, &B_VEC_REGS[..elems_usize], "%rd_branch_row", branch_dtype);
+            for i in 0..elems_usize {
+                body.push(format!("fma.rn.f32 %f_acc2, {}, {}, %f_acc2;", X_VEC_REGS[i], B_VEC_REGS[i]));
+            }
+        }
+        emit_elems_scalar_store_from_f32(&mut body, "%rd_dx_row", &X_VEC_REGS[..elems_usize], spec.io_dtype);
+        if is_gated {
+            emit_elems_scalar_store_from_f32(&mut body, "%rd_dgate_row", &G_VEC_REGS[..elems_usize], gate_dtype);
+        }
+        body.push("L_wpr_st_done:".into());
+
+        if has_inject {
+            emit_warp_reduce_f32(&mut body, "%f_acc2", "%f_sum0", ReduceOp::Sum);
+            body.push("setp.eq.u32 %p_lane0, %r_lane, 0; @!%p_lane0 bra L_wpr_after_dinj;".into());
+            body.push("add.u64 %rd_optr, %rd_dinject, %rd_stat_off;".into());
+            body.push("st.global.f32 [%rd_optr], %f_sum0;".into());
+            body.push("L_wpr_after_dinj:".into());
+        }
+        body.push("add.u32 %r_row, %r_row, %r_vbytes; bra L_wpr_bwd_loop;".into());
+
+        body.push("L_wpr_bwd_flush:".into());
+        body.push(format!("mul.lo.u32 %r_soff, %r_lane, {lane_bytes};"));
+        let emit_wpr_partial_flush =
+            |body: &mut Vec<String>, acc_regs: &[&str], out_ptr: &str, tag: &str| {
+                body.push(format!("mad.lo.u32 %r_saddr, %r_warp, {warp_bytes}, %r_stage_base;"));
+                body.push("add.u32 %r_saddr, %r_saddr, %r_soff;".into());
+                emit_elems_smem_store_f32(body, acc_regs);
+                body.push("bar.sync 0;".into());
+                body.push(format!("setp.eq.u32 %p_w0, %r_warp, 0; @!%p_w0 bra L_wpr_after_{tag};"));
+                for w in 1..warps {
+                    let w_off = w * warp_bytes;
+                    body.push(format!("add.u32 %r_saddr, %r_stage_base, {w_off};"));
+                    body.push("add.u32 %r_saddr, %r_saddr, %r_soff;".into());
+                    emit_elems_smem_load_f32(body, &X_VEC_REGS[..elems_usize]);
+                    for i in 0..elems_usize {
+                        body.push(format!("add.f32 {}, {}, {};", acc_regs[i], acc_regs[i], X_VEC_REGS[i]));
+                    }
+                }
+                body.push(format!("@!%p_single bra L_wpr_fl_{tag}_sc;"));
+                emit_elems_global_store_from_f32(body, out_ptr, acc_regs, ReductionIoDType::F32);
+                body.push(format!("bra L_wpr_after_{tag}; L_wpr_fl_{tag}_sc:"));
+                emit_elems_scalar_store_from_f32(body, out_ptr, acc_regs, ReductionIoDType::F32);
+                body.push(format!("L_wpr_after_{tag}:"));
+            };
+        if spec.has_weight {
+            emit_wpr_partial_flush(&mut body, &DW_VEC_REGS[..elems_usize], "%rd_dw_row", "dw");
+        }
+        if spec.has_bias {
+            if spec.has_weight {
+                body.push("bar.sync 0;".into());
+            }
+            emit_wpr_partial_flush(&mut body, &DB_VEC_REGS[..elems_usize], "%rd_db_row", "db");
+        }
+        body.push("L_exit:".into());
+        if spec.uses_pdl {
+            body.push("bar.sync 0;".into());
+            body.push("griddepcontrol.launch_dependents;".into());
+        }
+        body.push("ret;".into());
+        return finalize_planned_row_kernel(
+            Emitter::RowNormBackward,
+            facts,
+            planned,
+            kernel_name,
+            Some("smem_row".into()),
+            common_norm_reg_decls(),
+            body,
+        );
+    }
+    let use_shared_single_reg = can_single_reg;
     let emit_reg_pass1 = |body: &mut Vec<String>, count: usize| {
         for i in 0..count {
             let xr = X_VEC_REGS[i];
@@ -2264,110 +2501,7 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
                     body.push(format!("mov.f32 {dbr}, 0f00000000;"));
                 }
             }
-            if wpr_bwd_multi {
-                // Multi-warp warp-per-row persistent walk: each warp independently walks
-                // `row = cta + warp * ncta; row += ncta * warps` (preserving `row % weight_period
-                // == cta % weight_period` since `ncta` is a multiple of `weight_period`) with zero
-                // `bar.sync` inside the row loop, then performs one warp-to-CTA SMEM flush at exit.
-                let warps = bwd_plan.warps_per_block;
-                let warp_bytes = fast_cols * 4;
-                let lane_bytes = elems * 4;
-                body.push("mad.lo.u32 %r_row, %r_warp, %r_ncta, %r_cta;".into());
-                body.push(format!("mul.lo.u32 %r_vbytes, %r_ncta, {warps};"));
-                body.push("L_wpr_bwd_loop:".into());
-                body.push("setp.ge.u32 %p_oob, %r_row, %r_rows; @%p_oob bra L_wpr_bwd_flush;".into());
-                emit_bwd_row_setup(&mut body);
-                body.push("mov.f32 %f_acc0, 0f00000000; mov.f32 %f_acc1, 0f00000000;".into());
-                emit_elems_global_load_to_f32(&mut body, &X_VEC_REGS[..elems_usize], "%rd_x_row", spec.io_dtype);
-                emit_elems_global_load_to_f32(&mut body, &O_VEC_REGS[..elems_usize], "%rd_dy_row", out_dtype);
-                if is_gated {
-                    emit_elems_global_load_to_f32(&mut body, &G_VEC_REGS[..elems_usize], "%rd_gate_row", gate_dtype);
-                }
-                emit_reg_pass1(&mut body, elems_usize);
-                emit_bwd_reduce_stats(&mut body, true, "wpr");
-                body.push("mov.f32 %f_acc2, 0f00000000;".into());
-                emit_reg_pass2(&mut body, elems_usize);
-                if has_ds {
-                    emit_elems_global_load_to_f32(&mut body, &B_VEC_REGS[..elems_usize], "%rd_ds_row", spec.io_dtype);
-                    for i in 0..elems_usize {
-                        body.push(format!("add.f32 {}, {}, {};", X_VEC_REGS[i], X_VEC_REGS[i], B_VEC_REGS[i]));
-                    }
-                }
-                if has_inject {
-                    emit_elems_global_load_to_f32(&mut body, &B_VEC_REGS[..elems_usize], "%rd_branch_row", branch_dtype);
-                    for i in 0..elems_usize {
-                        body.push(format!("fma.rn.f32 %f_acc2, {}, {}, %f_acc2;", X_VEC_REGS[i], B_VEC_REGS[i]));
-                    }
-                }
-                emit_elems_global_store_from_f32(&mut body, "%rd_dx_row", &X_VEC_REGS[..elems_usize], spec.io_dtype);
-                if is_gated {
-                    emit_elems_global_store_from_f32(&mut body, "%rd_dgate_row", &G_VEC_REGS[..elems_usize], gate_dtype);
-                }
-                if has_inject {
-                    emit_warp_reduce_f32(&mut body, "%f_acc2", "%f_sum0", ReduceOp::Sum);
-                    body.push("setp.eq.u32 %p_lane0, %r_lane, 0; @!%p_lane0 bra L_wpr_after_dinj;".into());
-                    body.push("add.u64 %rd_optr, %rd_dinject, %rd_stat_off;".into());
-                    body.push("st.global.f32 [%rd_optr], %f_sum0;".into());
-                    body.push("L_wpr_after_dinj:".into());
-                }
-                body.push("add.u32 %r_row, %r_row, %r_vbytes; bra L_wpr_bwd_loop;".into());
-
-                body.push("L_wpr_bwd_flush:".into());
-                let emit_elems_smem_store_f32 = |body: &mut Vec<String>, regs: &[&str]| match regs.len() {
-                    1 => body.push(format!("st.shared.f32 [%r_saddr], {};", regs[0])),
-                    2 => body.push(format!("st.shared.v2.f32 [%r_saddr], {{{}, {}}};", regs[0], regs[1])),
-                    4 => emit_v4_smem_store_from_f32(body, "%r_saddr", &regs[0..4], ReductionIoDType::F32),
-                    8 => {
-                        emit_v4_smem_store_from_f32(body, "%r_saddr", &regs[0..4], ReductionIoDType::F32);
-                        body.push("add.u32 %r_saddr, %r_saddr, 16;".into());
-                        emit_v4_smem_store_from_f32(body, "%r_saddr", &regs[4..8], ReductionIoDType::F32);
-                    }
-                    n => unreachable!("unsupported wpr bwd elements per lane: {n}"),
-                };
-                let emit_elems_smem_load_f32 = |body: &mut Vec<String>, regs: &[&str]| match regs.len() {
-                    1 => body.push(format!("ld.shared.f32 {}, [%r_saddr];", regs[0])),
-                    2 => body.push(format!("ld.shared.v2.f32 {{{}, {}}}, [%r_saddr];", regs[0], regs[1])),
-                    4 => emit_v4_smem_load_to_f32(body, &regs[0..4], "%r_saddr", ReductionIoDType::F32),
-                    8 => {
-                        emit_v4_smem_load_to_f32(body, &regs[0..4], "%r_saddr", ReductionIoDType::F32);
-                        body.push("add.u32 %r_saddr, %r_saddr, 16;".into());
-                        emit_v4_smem_load_to_f32(body, &regs[4..8], "%r_saddr", ReductionIoDType::F32);
-                    }
-                    n => unreachable!("unsupported wpr bwd elements per lane: {n}"),
-                };
-                body.push(format!("mul.lo.u32 %r_soff, %r_lane, {lane_bytes};"));
-                let emit_wpr_partial_flush =
-                    |body: &mut Vec<String>, acc_regs: &[&str], out_ptr: &str, tag: &str| {
-                        body.push(format!("mad.lo.u32 %r_saddr, %r_warp, {warp_bytes}, %r_stage_base;"));
-                        body.push("add.u32 %r_saddr, %r_saddr, %r_soff;".into());
-                        emit_elems_smem_store_f32(body, acc_regs);
-                        body.push("bar.sync 0;".into());
-                        body.push(format!("setp.eq.u32 %p_w0, %r_warp, 0; @!%p_w0 bra L_wpr_after_{tag};"));
-                        for w in 1..warps {
-                            let w_off = w * warp_bytes;
-                            body.push(format!("add.u32 %r_saddr, %r_stage_base, {w_off};"));
-                            body.push("add.u32 %r_saddr, %r_saddr, %r_soff;".into());
-                            emit_elems_smem_load_f32(body, &X_VEC_REGS[..elems_usize]);
-                            for i in 0..elems_usize {
-                                body.push(format!("add.f32 {}, {}, {};", acc_regs[i], acc_regs[i], X_VEC_REGS[i]));
-                            }
-                        }
-                        emit_elems_global_store_from_f32(body, out_ptr, acc_regs, ReductionIoDType::F32);
-                        body.push(format!("L_wpr_after_{tag}:"));
-                    };
-                if spec.has_weight {
-                    emit_wpr_partial_flush(&mut body, &DW_VEC_REGS[..elems_usize], "%rd_dw_row", "dw");
-                }
-                if spec.has_bias {
-                    if spec.has_weight {
-                        body.push("bar.sync 0;".into());
-                    }
-                    emit_wpr_partial_flush(&mut body, &DB_VEC_REGS[..elems_usize], "%rd_db_row", "db");
-                }
-                body.push("bra L_exit;".into());
-            } else {
-                body.push("bra L_init_done;".into());
-            }
+            body.push("bra L_init_done;".into());
         } else {
             let max_single_cols = stride * (vlen as u32);
             let min_op_bytes = io_bytes
@@ -3208,6 +3342,7 @@ fn build_norm_bwd_abi_and_params(
     spec: RowNormSpec,
     ops: RowNormOperands<'_>,
     plan: RowLaunchPlan,
+    wpr_exact_cols: Option<u32>,
 ) -> Result<(Vec<PtxParam>, FormalKernelAbi), RowSpecError> {
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let out_dt = ops.out_dtype(spec);
@@ -3249,11 +3384,15 @@ fn build_norm_bwd_abi_and_params(
             same_dtype_as_arg: (out_dt == spec.io_dtype).then_some(0),
         }
     };
+    let col_dim = match wpr_exact_cols {
+        Some(cols) => DimConstraint::Exact(cols),
+        None => d_any,
+    };
     let mut arg_specs = vec![
         FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(2),
-            dims: [d_any, d_any, d_any, d_any, d_any],
+            dims: [d_any, col_dim, d_any, d_any, d_any],
             same_dtype_as_arg: None,
         },
         dy_spec,
