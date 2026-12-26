@@ -266,6 +266,8 @@ struct Template {
     started_before: &'static [&'static str],
     /// Whether its template guards on `%p_t0`, which must say the thread is the block's first.
     elected: bool,
+    /// Whether its template guards on `%r_tid` for inline warp-0 `elect.sync`, so `%r_tid` must read `%tid.x`.
+    reads_tid: bool,
 }
 
 /// `lines` as template statements, with `Issue` and `Compute` where a line names them.
@@ -290,7 +292,10 @@ fn template(
     let elected = items.iter().any(|item| {
         matches!(item, Item::Stmt(stmt) if matches!(&**stmt, PtxStmt::Op { guard: Some(g), .. } if g.pred.as_str() == "%p_t0"))
     });
-    Template { name, items, inputs, mbarriers, started_before, elected }
+    let reads_tid = items.iter().any(|item| {
+        matches!(item, Item::Stmt(stmt) if matches!(&**stmt, PtxStmt::Op { inst: PtxInst::ElectSync { .. }, .. }))
+    });
+    Template { name, items, inputs, mbarriers, started_before, elected, reads_tid }
 }
 
 /// A pipelined `cp.async` ring's template (`emit_pipelined_mma_sync_k_loop`).
@@ -538,7 +543,10 @@ fn ws_side(side: &WsSide) -> Template {
             if let Some(bytes) = beside {
                 lines.extend([
                     format!("add.u32 %r_pbar, {full}, %r_boff;"),
-                    format!("@!%p_t0 bra L_{role}_ISSUED;"),
+                    "setp.lt.u32 %p_wrap, %r_tid, 32;".into(),
+                    format!("@!%p_wrap bra L_{role}_ISSUED;"),
+                    "elect.sync _|%p_wrap, 0xffffffff;".into(),
+                    format!("@!%p_wrap bra L_{role}_ISSUED;"),
                     format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_pbar], {bytes};"),
                     "<load>".into(),
                     format!("L_{role}_ISSUED:"),
@@ -667,7 +675,15 @@ pub(crate) fn check_rings(stmts: &[PtxStmt], rings: &[Ring]) -> Result<(), Strin
         (0..stmts.len()).filter(|&at| matches!(&stmts[at], PtxStmt::Op { inst, .. } if defines(inst, register))).collect()
     };
     let bypassed = |from: usize, to: usize| bypassed(stmts, from, to);
-    for (template, &(start, _)) in templates.iter().zip(&spans) {
+    for (template, &(start, end)) in templates.iter().zip(&spans) {
+        if template.reads_tid {
+            let tid_writes = writes("%r_tid");
+            let valid_tid = tid_writes.iter().all(|&at| at >= end || stmts[at] == thread)
+                && tid_writes.iter().rev().find(|&&at| at < start).is_some_and(|&read| !bypassed(read, start));
+            if !valid_tid {
+                return Err(format!("{}: %r_tid is not the thread's index", template.name));
+            }
+        }
         if !template.elected {
             continue;
         }
@@ -1186,7 +1202,7 @@ mod tests {
             ("copies before the raw slot is free", without_nth(&alone, &free_wait, 0), &alone_rings),
             ("a free wait at the settling threads' phase", without_nth(&alone, "xor.b32 %r_epar, %r_par, 1;", 0), &alone_rings),
             ("rows arriving without the copies' own arrival", without_nth(&alone, noinc_rows, 0), &alone_rings),
-            ("TMA's bytes expected by every lane", without_nth(&beside, "@!%p_t0 bra L_F_ISSUED;", 0), &beside_rings),
+            ("TMA's bytes expected by every lane", without_nth(&beside, "@!%p_wrap bra L_F_ISSUED;", 1), &beside_rings),
             ("moves before the rows have come", without_nth(&alone, &rows_wait, 1), &alone_rings),
             ("a stage written before it is read", without_nth(&alone, &free_wait, 1), &alone_rings),
             ("moves unfenced from the tensor cores", without_nth(&alone, fence, 1), &alone_rings),

@@ -515,6 +515,11 @@ impl<'a> Program<'a> {
                 uses.push(pred);
                 Guard { pred, negated: g.negated }
             });
+            if guard.is_some() && matches!(inst, PtxInst::TmaLoad { .. }) {
+                return Err(format!(
+                    "`{stmt}` carries a per-instruction predicate; wrap TMA copies in a single-lane block"
+                ));
+            }
             let target = match &inst {
                 PtxInst::Bra { target } => *labels
                     .get(target.as_str())
@@ -4867,6 +4872,7 @@ impl<'a> Machine<'a> {
             | PtxInst::Bra { .. }
             | PtxInst::Shfl { .. }
             | PtxInst::VoteBallot { .. }
+            | PtxInst::ElectSync { .. }
             | PtxInst::BarWarpSync { .. }
             | PtxInst::LdMatrix { .. }
             | PtxInst::MmaSync { .. }
@@ -4927,6 +4933,15 @@ impl<'a> Machine<'a> {
                 let out = packed((0..LANES).map(|lane| regs.get(*pred, lane)), 1);
                 regs.fill(*dst, ALL_LANES, out);
                 regs.note_uniform(*dst);
+            }
+            PtxInst::ElectSync { dst, pred, mask } => {
+                self.full_mask(c, w, mask)?;
+                let regs = &mut self.ctas[c].warps[w].regs;
+                if let Some(d) = dst {
+                    regs.fill(*d, ALL_LANES, Val::known(0));
+                    regs.note_uniform(*d);
+                }
+                regs.put(*pred, ALL_LANES, Out::Bits(1));
             }
             PtxInst::BarWarpSync { mask } => {
                 self.full_mask(c, w, mask)?;
@@ -5222,12 +5237,16 @@ impl<'a> Machine<'a> {
     }
 
     fn full_mask(&self, c: usize, w: usize, mask: &Operand<u32>) -> Step<()> {
-        let mask = self.known_operand((c, w, 0), mask, "a member mask")?;
-        if mask as u32 == ALL_LANES {
-            Ok(())
-        } else {
-            Err(format!("member mask {mask:#x} leaves out lanes that execute it"))
+        for lane in 0..LANES {
+            let value = self.known_operand((c, w, lane), mask, "a member mask")?;
+            if value as u32 != ALL_LANES {
+                return Err(format!("member mask {value:#x} leaves out lanes that execute it"));
+            }
+            if matches!(mask, Operand::Imm(_)) {
+                break;
+            }
         }
+        Ok(())
     }
 
     /// An address every lane of the warp must agree on.

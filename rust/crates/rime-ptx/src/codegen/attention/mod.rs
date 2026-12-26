@@ -66,8 +66,8 @@ use crate::codegen::legalize::{
     isa_family_for, legalize_nvidia_request_with_facts,
 };
 use crate::codegen::tma::{
-    check_tma_swizzle_row, emit_smem_ld_addr, emit_tma_tile_atoms, emit_tma_tile_atoms_offset, target_supports_tma,
-    tma_atom_bytes, tma_atom_subtile_offset,
+    check_tma_swizzle_row, emit_elected_tma_issue, emit_smem_ld_addr, emit_tma_tile_atoms, emit_tma_tile_atoms_offset,
+    target_supports_tma, tma_atom_bytes, tma_atom_subtile_offset,
 };
 use surface::Side;
 
@@ -3657,14 +3657,20 @@ fn build_blackwell_tcgen05_attn_kernel(
     // ============================================================================================
     // Lane 0 loads by TMA; every lane of the warp gathers a cache's rows or scans `spans.bits`.
     body.push("L_LOAD:".into());
+    body.push(format!("add.u32 %r_q_addr, %r_smem32, {q_off};"));
     if !gathers && !skip_bits {
-        body.push(format!("@!%p_w0 bra {role_exit};"));
+        body.extend([
+            "elect.sync _|%p_role, 0xffffffff;".into(),
+            format!("@!%p_role bra {role_exit};"),
+            format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + 0], {raw_q_bytes};"),
+        ]);
+        emit_query_tile(&mut body, spec, "%r_q_addr", "%r_q_cta_base", "%r_smem32 + 0", local_q);
+    } else {
+        emit_elected_tma_issue(&mut body, "%p_role", "L_LOAD_Q_DONE", true, |body| {
+            body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + 0], {raw_q_bytes};"));
+            emit_query_tile(body, spec, "%r_q_addr", "%r_q_cta_base", "%r_smem32 + 0", local_q);
+        });
     }
-    body.extend([
-        format!("add.u32 %r_q_addr, %r_smem32, {q_off};"),
-        format!("@%p_w0 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + 0], {raw_q_bytes};"),
-    ]);
-    emit_query_tile(&mut body, spec, "%r_q_addr", "%r_q_cta_base", "%r_smem32 + 0", local_q);
     // The loader walks on the walk's coordinate `load_walk`, its tile's keys at `%r_load_kv`.
     let load_walk = if rounds { "%r_walk" } else { "%r_load_kv" };
     body.extend([
@@ -3695,7 +3701,8 @@ fn build_blackwell_tcgen05_attn_kernel(
         emit_fwd_check_kv_tile_bits(&mut body, spec, "%r_q_cta_base", "%r_load_kv", spec.tile_tokens(), "%p_bt_any");
         body.extend([
             "@!%p_bt_any bra L_LOAD_SKIP;".into(),
-            "@!%p_w0 bra L_LOAD_AFTER_TMA;".into(),
+            "elect.sync _|%p_role, 0xffffffff;".into(),
+            "@!%p_role bra L_LOAD_AFTER_TMA;".into(),
         ]);
     }
     if rounds {
@@ -4697,13 +4704,20 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec_regs};"),
     ]);
     // Thread 0 loads by TMA; the first warp gathers a cache's rows or scans `spans.bits`.
+    body.extend(["setp.lt.u32 %p_prod, %r_tid, 32;".into(), "@!%p_prod bra L_H_PROD_EXIT;".into()]);
     if gathers || skip_bits {
-        body.extend(["setp.lt.u32 %p_prod, %r_tid, 32;".into(), "@!%p_prod bra L_H_PROD_EXIT;".into()]);
+        emit_elected_tma_issue(&mut body, "%p_prod", "L_H_Q_DONE", true, |body| {
+            body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + 0], {raw_q_bytes};"));
+            emit_query_tile(body, spec, "%r_q_addr", "%r_q_row_base", "%r_smem32 + 0", spec.block_q);
+        });
     } else {
-        body.push("@!%p_w0 bra L_H_PROD_EXIT;".into());
+        body.extend([
+            "elect.sync _|%p_prod, 0xffffffff;".into(),
+            "@!%p_prod bra L_H_PROD_EXIT;".into(),
+            format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + 0], {raw_q_bytes};"),
+        ]);
+        emit_query_tile(&mut body, spec, "%r_q_addr", "%r_q_row_base", "%r_smem32 + 0", spec.block_q);
     }
-    body.push(format!("@%p_w0 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + 0], {raw_q_bytes};"));
-    emit_query_tile(&mut body, spec, "%r_q_addr", "%r_q_row_base", "%r_smem32 + 0", spec.block_q);
     body.extend([
         "mov.u32 %r_iter, 0;".into(),
         "mov.u32 %r_stage, 0;".into(),
@@ -4732,7 +4746,8 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         emit_fwd_check_kv_tile_bits(&mut body, spec, "%r_q_row_base", "%r_kv", spec.tile_tokens(), "%p_bt_any");
         body.extend([
             "@!%p_bt_any bra L_H_PROD_SKIP;".into(),
-            "@!%p_w0 bra L_H_PROD_AFTER_TMA;".into(),
+            "elect.sync _|%p_prod, 0xffffffff;".into(),
+            "@!%p_prod bra L_H_PROD_AFTER_TMA;".into(),
         ]);
     }
     body.extend([
@@ -5590,9 +5605,11 @@ fn build_mma_sync_attn_kernel(
         body.extend([
             "fence.proxy.async.shared::cta;".into(),
             "bar.sync 0;".into(),
-            format!("@%p_w0 mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + 0], {raw_q_bytes};"),
         ]);
-        emit_query_tile(&mut body, spec, "%r_q_addr", "%r_q_row_base", "%r_smem32 + 0", spec.block_q);
+        emit_elected_tma_issue(&mut body, "%p_done", "L_Q_ISSUED", false, |body| {
+            body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_smem32 + 0], {raw_q_bytes};"));
+            emit_query_tile(body, spec, "%r_q_addr", "%r_q_row_base", "%r_smem32 + 0", spec.block_q);
+        });
     } else {
         // Ampere/Ada full-tile 16B-chunk `cp.async.cg` load of Q tile into SMEM[q_off].
         let q_chunks = raw_q_bytes / 16;
