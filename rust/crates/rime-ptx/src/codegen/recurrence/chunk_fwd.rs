@@ -30,15 +30,17 @@ use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::prefetch::{Copies, StepRing, emit_shared_ring, insert_tmem_free, with_ring_registers};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::recurrence::chunk_bwd::{
-    ChunkRecurrenceBwdSpec, ChunkSlots, READOUT_PRED, READOUT_U32, SLICE, SmemAccumMode, Tail,
-    decay_tag, emit_copy_rows, emit_core_matrix_addr, emit_drain_tc_to_smem_f32, emit_load_global_ptr,
-    emit_non_bw_lane_setup, emit_pack_f32_to_16, emit_query_exponent, emit_readout_mask, emit_rec_bwd_tc_mma_ss,
-    emit_unpack_16_to_f32, slice_byte_offset,
+    ChunkRecurrenceBwdSpec, ChunkSlots, READOUT_PRED, READOUT_U32, SLICE, STAGE_B32, STAGE_F32, STAGE_PRED,
+    STAGE_U32, SmemAccumMode, Staged, Tail, decay_tag, emit_copy_rows, emit_core_matrix_addr,
+    emit_drain_tc_to_smem_f32, emit_load_global_ptr, emit_non_bw_lane_setup, emit_pack_f32_to_16, emit_pack_quad,
+    emit_query_exponent, emit_readout_mask, emit_rec_bwd_tc_mma_ss, emit_stage_tile, emit_unpack_16_to_f32,
+    slice_byte_offset,
 };
 use crate::codegen::recurrence::heads::{
     CHUNK, Column, SPAN_F32, SPAN_PRED, SPAN_U32, SPAN_U64, chunk_grid, chunk_states, decay_operand,
     documents_within, emit_batch_rows, emit_chunk_count, emit_chunk_span, emit_chunk_starts,
-    emit_document_first_row, emit_each_element, emit_first_document, emit_fork_entry, emit_heads, emit_entry_block,
+    emit_document_first_row, emit_each_element, emit_each_quad, emit_first_document, emit_fork_entry, emit_heads,
+    emit_entry_block,
     emit_entry_element, emit_last_document, emit_launch_chunk, emit_load_chunk, emit_one_document_throughout,
     emit_row_address, emit_slot_block, emit_slot_element, head_keys, head_state,
     leading_operand, pointer, push_chunk_table,
@@ -57,6 +59,10 @@ use crate::codegen::tma::BufferDType;
 
 /// The threads of a CTA: four warps, two rows of 16 tokens each in `mma.sync`'s tiles.
 const THREADS: u32 = 128;
+
+/// The fp32 registers a state's four values move through (`emit_each_quad`): the staging's first load's
+/// (`chunk_bwd::STAGE_F32`), which no state loop holds while a tile is staged.
+const QUAD: [&str; 4] = [STAGE_F32[0], STAGE_F32[1], STAGE_F32[2], STAGE_F32[3]];
 
 /// The tensor-memory columns of one product's slice (`chunk_bwd::SLICE`, at most 64 columns).
 const SLICE_COLUMNS: u32 = 64;
@@ -573,6 +579,126 @@ fn emit_padded_tiles(
     }
 }
 
+/// The rows of a diagonal block of a chunk's inverse (`emit_unit_lower_inverse`): fla's solve's sub-chunk.
+const SOLVE_BLOCK: u32 = 16;
+
+/// `T = (I + A)^-1` of the strictly lower fp32 `[c, c]` matrix at `a_addr` in shared memory, its strictly lower part
+/// written in place of `A`'s (the WY launch's inverse), in fp32 on the threads by blocks of `SOLVE_BLOCK` rows. Each
+/// diagonal block's inverse first, a thread a column, all blocks at once: column `j` of `(I + A_bb)^-1` from its own
+/// earlier rows alone, `t_r = -sum_{k < r} A[r, k] t_k` with `t_j = 1`, so it lives in the thread's registers.
+/// Then each later block row `i` in turn, a thread a column `j` of the rows above it: `M_ij = sum_{j <= k < i} A_ik
+/// T_kj` (`T_jj` with its unit diagonal) and `T_ij = -T_ii M_ij`, the column's `SOLVE_BLOCK` values in registers.
+/// Its dependent chain is a block's rows and the block rows, where row by row it was every row's (a barrier a row
+/// and up to `c - 2` dependent products). Every product fp32, as the row-by-row solve's.
+fn emit_unit_lower_inverse(body: &mut Vec<String>, c: u32, a_addr: &str) {
+    let b = SOLVE_BLOCK;
+    assert!(c.is_multiple_of(b) && c <= THREADS, "a chunk's inverse is whole blocks, a column a thread");
+    let held: [&str; SOLVE_BLOCK as usize] = std::array::from_fn(|r| STAGE_F32[r]);
+    let row = c * 4;
+    // The diagonal blocks: thread `tid < c` the column `tid` of its block (`%r_lr` the block's first row, `%r_d` the
+    // column within it).
+    body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
+    body.push("@!%p_in bra L_INV_DIAG_W;".into());
+    body.push(format!("and.b32 %r_lr, %r_tid, 0x{:X};", !(b - 1)));
+    body.push(format!("and.b32 %r_d, %r_tid, {};", b - 1));
+    body.push(format!("mul.lo.u32 %r_idx, %r_lr, {};", (c + 1) * 4));
+    body.push(format!("add.u32 %r_aptr, {a_addr}, %r_idx;"));
+    for (k, value) in held.iter().enumerate() {
+        body.push(format!("setp.eq.u32 %p_ddone, %r_d, {k};"));
+        body.push(format!("selp.f32 {value}, 0f3F800000, 0f00000000, %p_ddone;"));
+    }
+    for r in 1..b {
+        for k in 0..r {
+            body.push(format!("ld.shared.f32 %f_qv, [%r_aptr + {}];", r * row + k * 4));
+            body.push(if k == 0 {
+                format!("mul.f32 %f_sum, %f_qv, {};", held[0])
+            } else {
+                format!("fma.rn.f32 %f_sum, %f_qv, {}, %f_sum;", held[k as usize])
+            });
+        }
+        body.push("neg.f32 %f_sum, %f_sum;".into());
+        body.push(format!("setp.lt.u32 %p_ddone, %r_d, {r};"));
+        body.push(format!("selp.f32 {0}, %f_sum, {0}, %p_ddone;", held[r as usize]));
+    }
+    body.push("L_INV_DIAG_W:".into());
+    // Written once every thread of the block has read the rows it replaces.
+    body.push("bar.sync 0;".into());
+    body.push("@!%p_in bra L_INV_DIAG_S;".into());
+    body.push(format!("mad.lo.u32 %r_idx, %r_lr, {c}, %r_tid;"));
+    body.push("shl.b32 %r_soff, %r_idx, 2;".into());
+    body.push(format!("add.u32 %r_saddr, {a_addr}, %r_soff;"));
+    for r in 1..b {
+        body.push(format!("setp.lt.u32 %p_ddone, %r_d, {r};"));
+        body.push(format!("@%p_ddone st.shared.f32 [%r_saddr + {}], {};", r * row, held[r as usize]));
+    }
+    body.push("L_INV_DIAG_S:".into());
+    body.push("bar.sync 0;".into());
+    // Each later block row `first..first + b`, thread `tid < first` its column of the rows above.
+    for first in (b..c).step_by(b as usize) {
+        let tag = format!("L_INV{first}");
+        body.push(format!("setp.lt.u32 %p_in, %r_tid, {first};"));
+        body.push(format!("@!%p_in bra {tag}_W;"));
+        // `M`'s column from `A`'s, the term of `T_jj`'s unit diagonal (`k = j`).
+        body.push(format!("add.u32 %r_idx, %r_tid, {};", first * c));
+        body.push("shl.b32 %r_soff, %r_idx, 2;".into());
+        body.push(format!("add.u32 %r_saddr, {a_addr}, %r_soff;"));
+        for (r, value) in held.iter().enumerate() {
+            body.push(format!("ld.shared.f32 {value}, [%r_saddr + {}];", r as u32 * row));
+        }
+        // Then `A[first + r, k] T[k, j]` for every `j < k < first`.
+        body.push("add.u32 %r_d, %r_tid, 1;".into());
+        body.push(format!("{tag}_K:"));
+        body.push(format!("setp.ge.u32 %p_ddone, %r_d, {first};"));
+        body.push(format!("@%p_ddone bra {tag}_W;"));
+        body.push(format!("mad.lo.u32 %r_idx, %r_d, {c}, %r_tid;"));
+        body.push("shl.b32 %r_soff, %r_idx, 2;".into());
+        body.push(format!("add.u32 %r_aptr, {a_addr}, %r_soff;"));
+        body.push("ld.shared.f32 %f_kv, [%r_aptr];".into());
+        body.push(format!("add.u32 %r_idx, %r_d, {};", first * c));
+        body.push("shl.b32 %r_soff, %r_idx, 2;".into());
+        body.push(format!("add.u32 %r_aptr, {a_addr}, %r_soff;"));
+        for (r, value) in held.iter().enumerate() {
+            body.push(format!("ld.shared.f32 %f_qv, [%r_aptr + {}];", r as u32 * row));
+            body.push(format!("fma.rn.f32 {value}, %f_qv, %f_kv, {value};"));
+        }
+        body.push("add.u32 %r_d, %r_d, 1;".into());
+        body.push(format!("bra {tag}_K;"));
+        body.push(format!("{tag}_W:"));
+        // `T_ij = -T_ii M_ij` once every thread has read the block row it replaces: from the last row up, so each
+        // row reads `M`'s rows above it as they were.
+        body.push("bar.sync 0;".into());
+        body.push(format!("@!%p_in bra {tag}_S;"));
+        for r in (0..b).rev() {
+            body.push(format!("mov.f32 %f_sum, {};", held[r as usize]));
+            for k in 0..r {
+                let at = (first + r) * row + (first + k) * 4;
+                body.push(format!("ld.shared.f32 %f_qv, [{a_addr} + {at}];"));
+                body.push(format!("fma.rn.f32 %f_sum, %f_qv, {}, %f_sum;", held[k as usize]));
+            }
+            body.push(format!("neg.f32 {}, %f_sum;", held[r as usize]));
+        }
+        for (r, value) in held.iter().enumerate() {
+            body.push(format!("st.shared.f32 [%r_saddr + {}], {value};", r as u32 * row));
+        }
+        body.push(format!("{tag}_S:"));
+        body.push("bar.sync 0;".into());
+    }
+}
+
+/// The state launch's `[dk, bv]` fp32 state in shared memory (at `%r_hf_addr`, rows of `bv` values) stored to
+/// global memory four values a thread at a time (`emit_each_quad`), each quad at the `%rd_ptr` its row `%r_lr` and
+/// first value `%r_lc` give (`address`): a held slot's or the call's final state.
+fn emit_state_rows(body: &mut Vec<String>, (dk, bv): (u32, u32), tag: &str, address: impl FnOnce(&mut Vec<String>)) {
+    emit_each_quad(body, dk, bv, THREADS, tag, |body| {
+        let quad = QUAD.join(", ");
+        body.push("shl.b32 %r_soff, %r_i, 4;".into());
+        body.push("add.u32 %r_saddr, %r_hf_addr, %r_soff;".into());
+        body.push(format!("ld.shared.v4.f32 {{{quad}}}, [%r_saddr];"));
+        address(body);
+        body.push(format!("st.global.v4.f32 [%rd_ptr], {{{quad}}};"));
+    });
+}
+
 /// A chunk launch's registers: its predicates, `u32`s, `u64`s and `f32` scalars, beside every launch's 16-bit
 /// halves, packed `b32` operands, descriptors and the products' 32 fp32 accumulators (`%f_c`).
 fn chunk_registers(preds: &[&str], u32s: &[&str], u64s: &[&str], f32s: &[&str]) -> Vec<PtxRegDecl> {
@@ -580,6 +706,10 @@ fn chunk_registers(preds: &[&str], u32s: &[&str], u64s: &[&str], f32s: &[&str]) 
     f32_names.extend((0..32).map(|i| format!("%f_c{i}")));
     vec![
         PtxRegDecl::named(PtxType::Pred, preds),
+        PtxRegDecl::named(PtxType::Pred, &STAGE_PRED),
+        PtxRegDecl::named(PtxType::U32, &STAGE_U32),
+        PtxRegDecl::named(PtxType::F32, &STAGE_F32),
+        PtxRegDecl::named(PtxType::B32, &STAGE_B32),
         PtxRegDecl::named(PtxType::Pred, &SPAN_PRED),
         PtxRegDecl::named(PtxType::Pred, &READOUT_PRED),
         PtxRegDecl::named(PtxType::U32, &SPAN_U32),
@@ -848,42 +978,8 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     }
     body.push("bar.sync 0;".into());
 
-    // 3. `T = (I + A)^-1`, unit lower, row by row in place: `T[i, j] = -(A[i, j] + sum_{j < k < i} A[i, k] T[k, j])`,
-    //    each thread `j < i` of a row its own entry, written once every entry of the row is read.
-    body.push("mov.u32 %r_row, 1;".into());
-    body.push("L_SOLVE:".into());
-    body.push("setp.lt.u32 %p_in, %r_tid, %r_row;".into());
-    body.push("mov.f32 %f_sum, 0f00000000;".into());
-    body.push("@!%p_in bra L_SOLVE_W;".into());
-    body.push(format!("mul.lo.u32 %r_idx, %r_row, {c};"));
-    body.push("add.u32 %r_idx, %r_idx, %r_tid;".into());
-    body.push("shl.b32 %r_soff, %r_idx, 2;".into());
-    body.push("add.u32 %r_aptr, %r_a_addr, %r_soff;".into());
-    body.push("ld.shared.f32 %f_sum, [%r_aptr];".into());
-    body.push("add.u32 %r_d, %r_tid, 1;".into());
-    body.push("L_SOLVE_K:".into());
-    body.push("setp.ge.u32 %p_ddone, %r_d, %r_row;".into());
-    body.push("@%p_ddone bra L_SOLVE_N;".into());
-    body.push(format!("mad.lo.u32 %r_idx, %r_row, {c}, %r_d;"));
-    body.push("shl.b32 %r_soff, %r_idx, 2;".into());
-    body.push("add.u32 %r_saddr, %r_a_addr, %r_soff;".into());
-    body.push("ld.shared.f32 %f_qv, [%r_saddr];".into());
-    body.push(format!("mad.lo.u32 %r_idx, %r_d, {c}, %r_tid;"));
-    body.push("shl.b32 %r_soff, %r_idx, 2;".into());
-    body.push("add.u32 %r_saddr, %r_a_addr, %r_soff;".into());
-    body.push("ld.shared.f32 %f_kv, [%r_saddr];".into());
-    body.push("fma.rn.f32 %f_sum, %f_qv, %f_kv, %f_sum;".into());
-    body.push("add.u32 %r_d, %r_d, 1;".into());
-    body.push("bra L_SOLVE_K;".into());
-    body.push("L_SOLVE_N:".into());
-    body.push("neg.f32 %f_sum, %f_sum;".into());
-    body.push("L_SOLVE_W:".into());
-    body.push("bar.sync 0;".into());
-    body.push("@%p_in st.shared.f32 [%r_aptr], %f_sum;".into());
-    body.push("bar.sync 0;".into());
-    body.push("add.u32 %r_row, %r_row, 1;".into());
-    body.push(format!("setp.lt.u32 %p_in, %r_row, {c};"));
-    body.push("@%p_in bra L_SOLVE;".into());
+    // 3. `T = (I + A)^-1`, unit lower, in place (`emit_unit_lower_inverse`).
+    emit_unit_lower_inverse(&mut body, c, "%r_a_addr");
 
     // 4. `T` in the tokens' dtype, its diagonal ones and above it zeros, to the tensor cores and the chunk's rows of
     //    `p_a` (a tail's rows none); the keys scaled in place to `beta_i K[i, d] 2^g[i(, d)]` and the values to
@@ -1408,24 +1504,29 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         body.push(format!("mul.lo.u64 %rd_hc_c, %rd_hc_c, {};", dk * dv * 4));
         body.push("add.u64 %rd_hc_c, %rd_hc_c, %rd_hc;".into());
         body.push("add.u64 %rd_hc_c, %rd_hc_c, %rd_voff4;".into());
-        emit_each_element(body, dk_pad, bv, THREADS, "HS", |body| {
-            body.push("shl.b32 %r_soff, %r_i, 2;".into());
+        // Four values a thread at a time (`emit_each_quad`): one 16-byte load of the state, one store of it and one
+        // 8-byte store of its 16-bit copy.
+        emit_each_quad(body, dk_pad, bv, THREADS, "HS", |body| {
+            let quad = QUAD.join(", ");
+            body.push("shl.b32 %r_soff, %r_i, 4;".into());
             body.push("add.u32 %r_saddr, %r_hf_addr, %r_soff;".into());
-            body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
+            body.push(format!("ld.shared.v4.f32 {{{quad}}}, [%r_saddr];"));
             if spec.requested_chunks > 0 {
-                body.push("@%p_oob mov.f32 %f_tmp, 0f00000000;".into());
+                for value in QUAD {
+                    body.push(format!("@%p_oob mov.f32 {value}, 0f00000000;"));
+                }
             }
             body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
             body.push(format!("mad.lo.u32 %r_idx, %r_lr, {dv}, %r_lc;"));
             body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
             body.push("add.u64 %rd_ptr, %rd_hc_c, %rd_off;".into());
-            body.push("@%p_in st.global.f32 [%rd_ptr], %f_tmp;".into());
+            body.push(format!("@%p_in st.global.v4.f32 [%rd_ptr], {{{quad}}};"));
             // `W H`'s operand, the delta rule's alone.
             if delta {
-                emit_pack_f32_to_16(body, "%f_tmp", dtype);
+                emit_pack_quad(body, QUAD, dtype);
                 body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
                 emit_tile_addr(body, core_matrix, "%r_h16_addr", "%r_lr", "%r_lcb", bv * 2);
-                body.push("st.shared.b16 [%r_saddr], %h0;".into());
+                body.push("st.shared.v2.b32 [%r_saddr], {%r_pk0, %r_pk1};".into());
             }
         });
         if core_matrix && delta {
@@ -1522,7 +1623,9 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                 }
             };
             if decays || documents {
-                emit_each_element(body, dk, bv, THREADS, "HD", |body| {
+                // A row's decay is its key's, alike over its values: four of them a thread at a time.
+                emit_each_quad(body, dk, bv, THREADS, "HD", |body| {
+                    let quad = QUAD.join(", ");
                     if decays {
                         last(body, "%r_lr");
                         body.push(format!("{ex2} %f_dg, %f_gend;"));
@@ -1533,12 +1636,13 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                         emit_one_document_throughout(body, "%p_doc");
                         body.push("selp.f32 %f_dg, %f_dg, 0f00000000, %p_doc;".into());
                     }
-                    body.push(format!("mad.lo.u32 %r_idx, %r_lr, {bv}, %r_lc;"));
-                    body.push("shl.b32 %r_soff, %r_idx, 2;".into());
+                    body.push("shl.b32 %r_soff, %r_i, 4;".into());
                     body.push("add.u32 %r_saddr, %r_hf_addr, %r_soff;".into());
-                    body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
-                    body.push("mul.f32 %f_tmp, %f_tmp, %f_dg;".into());
-                    body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
+                    body.push(format!("ld.shared.v4.f32 {{{quad}}}, [%r_saddr];"));
+                    for value in QUAD {
+                        body.push(format!("mul.f32 {value}, {value}, %f_dg;"));
+                    }
+                    body.push(format!("st.shared.v4.f32 [%r_saddr], {{{quad}}};"));
                 });
             }
             emit_each_element(body, c, dk, THREADS, "KD", |body| {
@@ -1606,14 +1710,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
             body.push("@!%p_left bra L_SLOT_LEFT;".into());
             body.push(format!("add.u32 %r_fheld, %r_fstore, {given};"));
             emit_slot_block(body, spec, (hv, dk, dv), "%r_fheld", slot_tables, "%rd_voff4");
-            emit_each_element(body, dk, bv, THREADS, "HW", |body| {
-                body.push(format!("mad.lo.u32 %r_idx, %r_lr, {bv}, %r_lc;"));
-                body.push("shl.b32 %r_soff, %r_idx, 2;".into());
-                body.push("add.u32 %r_saddr, %r_hf_addr, %r_soff;".into());
-                body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
-                emit_slot_element(body, dv);
-                body.push("st.global.f32 [%rd_ptr], %f_tmp;".into());
-            });
+            emit_state_rows(body, (dk, bv), "HW", |body| emit_slot_element(body, dv));
             body.push("bar.sync 0;".into());
             body.push("L_SLOT_LEFT:".into());
         }
@@ -1626,16 +1723,11 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
     body.push("L_CHUNK_END:".into());
     emit_tmem_release(&mut body, is_bw);
     if req.has_state_out {
-        emit_each_element(&mut body, dk, bv, THREADS, "HF", |body| {
-            body.push(format!("mad.lo.u32 %r_idx, %r_lr, {bv}, %r_lc;"));
-            body.push("shl.b32 %r_soff, %r_idx, 2;".into());
-            body.push("add.u32 %r_saddr, %r_hf_addr, %r_soff;".into());
-            body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
+        emit_state_rows(&mut body, (dk, bv), "HF", |body| {
             body.push(format!("mad.lo.u32 %r_idx, %r_lr, {dv}, %r_lc;"));
             body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
             body.push("add.u64 %rd_ptr, %rd_hf, %rd_h_bh;".into());
             body.push("add.u64 %rd_ptr, %rd_ptr, %rd_off;".into());
-            body.push("st.global.f32 [%rd_ptr], %f_tmp;".into());
         });
     }
     emit_exit(&mut body, req.uses_pdl);
@@ -1914,18 +2006,10 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     body.push("add.u64 %rd_src, %rd_src, %rd_hc;".into());
     body.push("mul.wide.u32 %rd_tmp, %r_voff, 4;".into());
     body.push("add.u64 %rd_src, %rd_src, %rd_tmp;".into());
-    emit_each_element(&mut body, dk_pad, bv, THREADS, "H", |body| {
-        body.push("mov.f32 %f_tmp, 0f00000000;".into());
-        body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
-        body.push(format!("mad.lo.u32 %r_idx, %r_lr, {dv}, %r_lc;"));
-        body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
-        body.push("add.u64 %rd_ptr, %rd_src, %rd_off;".into());
-        body.push("@%p_in ld.global.f32 %f_tmp, [%rd_ptr];".into());
-        emit_pack_f32_to_16(body, "%f_tmp", dtype);
-        body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
-        emit_tile_addr(body, core_matrix, "%r_h16_addr", "%r_lr", "%r_lcb", bv * 2);
-        body.push("st.shared.b16 [%r_saddr], %h0;".into());
-    });
+    emit_stage_tile(
+        &mut body, Staged::Wide(dtype), "%rd_src", "%r_h16_addr", (dk_pad, &dk.to_string()), (bv, bv), dv,
+        core_matrix, THREADS, "H",
+    );
     if core_matrix {
         body.push("fence.proxy.async.shared::cta;".into());
     }

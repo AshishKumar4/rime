@@ -2156,21 +2156,24 @@ fn a_stack_updated_in_place_is_read_a_layer_at_a_time_where_it_is() {
 /// A scan whose products take each turn's layer of a stack among the program's arguments is written out turn by turn,
 /// which then reads each layer where it is: so too where the stack is the argument without its leading dimension of one,
 /// and the layer is a product's operand through a broadcast that only adds one, as JAX's scans over a model's layers
-/// have them. One whose stack the program computes stays a loop, its turn one kernel. All compute what the loop does.
+/// have them. One whose stack the program computes stays a loop, its turn one kernel, as does one whose layers start
+/// where no tensor may, which no view could read. All compute what the loop does.
 #[test]
 fn a_scan_whose_products_take_layers_of_an_argument_is_written_out() {
-    for stack in ["argument", "named otherwise", "computed"] {
+    for stack in ["argument", "named otherwise", "computed", "of small layers"] {
+        // A layer of 4x4 integers is 64 bytes.
+        let n = if stack == "of small layers" { 4 } else { 16 };
         let mut maker = Maker::new(9);
-        let x = maker.param(Element::S32, &[4, 16]);
+        let x = maker.param(Element::S32, &[4, n]);
         let layers = match stack {
-            "argument" => maker.param(Element::S32, &[3, 16, 16]),
+            "argument" | "of small layers" => maker.param(Element::S32, &[3, n, n]),
             "named otherwise" => {
-                let layers = maker.param(Element::S32, &[1, 3, 16, 16]);
-                maker.op(0, Op::Reshape, &[layers], (Element::S32, &[3, 16, 16]))
+                let layers = maker.param(Element::S32, &[1, 3, n, n]);
+                maker.op(0, Op::Reshape, &[layers], (Element::S32, &[3, n, n]))
             }
             _ => {
-                let layers = maker.param(Element::S32, &[3, 16, 16]);
-                maker.op(0, Op::Binary(Binary::Add), &[layers, layers], (Element::S32, &[3, 16, 16]))
+                let layers = maker.param(Element::S32, &[3, n, n]);
+                maker.op(0, Op::Binary(Binary::Add), &[layers, layers], (Element::S32, &[3, n, n]))
             }
         };
         let zero = maker.splat(0, Element::S32, &[], 0);
@@ -2182,16 +2185,16 @@ fn a_scan_whose_products_take_layers_of_an_argument_is_written_out() {
         maker.program.bodies[condition].results = vec![pred];
         let [counter, rows] = maker.program.bodies[turn].args[..] else { unreachable!("it has two") };
         let start = maker.splat(turn, Element::S32, &[], 0);
-        let layer = maker.op(turn, Op::DynamicSlice, &[layers, counter, start, start], (Element::S32, &[1, 16, 16]));
-        let layer = maker.op(turn, Op::Reshape, &[layer], (Element::S32, &[16, 16]));
+        let layer = maker.op(turn, Op::DynamicSlice, &[layers, counter, start, start], (Element::S32, &[1, n, n]));
+        let layer = maker.op(turn, Op::Reshape, &[layer], (Element::S32, &[n, n]));
         let layer = if stack == "named otherwise" {
-            let layer = maker.op(turn, Op::Broadcast { dims: vec![1, 2] }, &[layer], (Element::S32, &[1, 16, 16]));
-            maker.op(turn, Op::Reshape, &[layer], (Element::S32, &[16, 16]))
+            let layer = maker.op(turn, Op::Broadcast { dims: vec![1, 2] }, &[layer], (Element::S32, &[1, n, n]));
+            maker.op(turn, Op::Reshape, &[layer], (Element::S32, &[n, n]))
         } else {
             layer
         };
         let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
-        let next = maker.op(turn, Op::Dot(dot), &[rows, layer], (Element::S32, &[4, 16]));
+        let next = maker.op(turn, Op::Dot(dot), &[rows, layer], (Element::S32, &[4, n]));
         let one = maker.splat(turn, Element::S32, &[], 1);
         let count_up = maker.op(turn, Op::Binary(Binary::Add), &[counter, one], (Element::S32, &[]));
         maker.program.bodies[turn].results = vec![count_up, next];
@@ -2201,7 +2204,7 @@ fn a_scan_whose_products_take_layers_of_an_argument_is_written_out() {
         let (compiled, found, want) = both(&program, &mut maker.random);
         assert_eq!(found, want, "{stack}");
         let loops = count(&compiled.steps, &|step| matches!(step.action, Action::Loop { .. }));
-        assert_eq!(loops, usize::from(stack == "computed"), "{stack}");
+        assert_eq!(loops, usize::from(stack == "computed" || stack == "of small layers"), "{stack}");
     }
 }
 
