@@ -2023,6 +2023,7 @@ fn codegen_emit_router_ptx<'py>(
         excluded_group_score_bits: excluded_group_score.map(|v| (v as f32).to_bits()),
         weight_sum_epsilon_bits: (weight_sum_epsilon as f32).to_bits(),
         weight_sum_min_bits: (weight_sum_min as f32).to_bits(),
+        atomic_counts: false,
     };
     let generated = emit_router_ptx_with_options(spec, opts, facts)
         .map_err(|err| emit_err("router", err))?;
