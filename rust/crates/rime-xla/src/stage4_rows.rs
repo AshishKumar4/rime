@@ -3266,7 +3266,7 @@ fn build_rows_plan(
                             "router experts ({experts}) must be >= top_k ({top_k})"
                         )));
                     }
-                    if experts % u64::from(expert_groups) != 0 {
+                    if !experts.is_multiple_of(u64::from(expert_groups)) {
                         return Ok(Err(format!(
                             "router experts ({experts}) must be divisible by expert_groups ({expert_groups})"
                         )));

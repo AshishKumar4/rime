@@ -4393,7 +4393,7 @@ mod tests {
                     let mut best_d = f32::INFINITY;
                     for (idx, &cand) in e2m1_lut.iter().enumerate() {
                         let d = (a - cand).abs();
-                        if d < best_d || (d == best_d && idx % 2 == 0) {
+                        if d < best_d || (d == best_d && idx.is_multiple_of(2)) {
                             best = idx;
                             best_d = d;
                         }
