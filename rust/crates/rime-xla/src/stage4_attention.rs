@@ -573,6 +573,9 @@ fn build_attention_plan(
             if attrs.take_bool("spans", false)? {
                 return Ok(Err(format!("{}: the vector decode kernels take no spans", req.composite_name)));
             }
+            if attrs.take_bool("sources", false)? {
+                return Ok(Err(format!("{}: the vector decode kernels take no sources", req.composite_name)));
+            }
             if let Some(values) = attrs.take_str("values")?.filter(|values| *values != "value") {
                 return Ok(Err(format!("{}: the vector decode kernels read values of their own, not {values:?}", req.composite_name)));
             }
@@ -1855,6 +1858,46 @@ mod tests {
         assert_eq!(sinks_compiled.launches.len(), 1);
         assert_eq!(sinks_compiled.launches[0].grid_dims, [32, 1, 1]);
         assert!(sinks_compiled.launches[0].tma_descriptors.is_empty());
+
+        let mut with_sources_false = highest_split_req.clone();
+        with_sources_false.attrs.push(("sources".into(), AttrValue::Bool(false)));
+        let PlanOutcome::Accepted(src_false_plan) = plan_region(&with_sources_false).unwrap() else {
+            panic!("expected highest f32 split decode with sources=false accepted");
+        };
+        assert_eq!(&src_false_plan.backend_config[..4], MAGIC_STAGE4_ATTENTION_PLAN);
+
+        // Unaligned page_size=24 with requested_block_kv=32 is rejected by vector decode and falls through to RXF4.
+        let unaligned_paged_req = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
+            composite_version: 1,
+            target: target(8, 0, false, 166_912, 108),
+            operands: vec![
+                tensor(Dtype::F32, &[2, 1, 16, 64], false),
+                tensor(Dtype::F32, &[8, 24, 8, 64], false),
+                tensor(Dtype::F32, &[8, 24, 8, 64], false),
+                tensor(Dtype::S32, &[2], false),
+                tensor(Dtype::S32, &[2, 4], false),
+            ],
+            results: vec![
+                tensor(Dtype::F32, &[2, 1, 16, 64], false),
+                tensor(Dtype::F32, &[2, 16, 1], false),
+            ],
+            attrs: vec![
+                ("mask".into(), AttrValue::Str("full".into())),
+                ("scale".into(), AttrValue::F64(0.125)),
+                ("page_size".into(), AttrValue::I64(24)),
+                ("requested_block_kv".into(), AttrValue::I64(32)),
+                ("precision".into(), AttrValue::Str("highest".into())),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(unaligned_plan) = plan_region(&unaligned_paged_req).unwrap() else {
+            panic!("expected highest f32 unaligned paged decode to fall through to RXF4");
+        };
+        assert_eq!(
+            &unaligned_plan.backend_config[..4],
+            crate::stage4_families::MAGIC_STAGE4_FAMILIES_PLAN
+        );
 
         let mut bad_split_sinks = highest_split_req;
         bad_split_sinks.attrs.push(("sinks".into(), AttrValue::Str("head".into())));

@@ -2301,9 +2301,10 @@ pub(super) fn emit_tf32_round_tile(body: &mut Vec<String>, (base, bytes): (&str,
 /// `emit_tf32_split` left A in (`%r_sa…`) and B in (`%r_sb…`): accumulates `lo·lo + lo·hi + hi·lo` in a dedicated
 /// zero-initialized low accumulator `%f_sla0..3` so small correction terms are not truncated against `C` on each MMA,
 /// multiplies `hi·hi + C` into `D`, and adds `%f_sla0..3` once per `k8` step.
-pub(super) fn emit_split_products(body: &mut Vec<String>, dtype: MmaDType, (d, c): (&str, &str)) {
+pub(super) fn emit_split_products(body: &mut Vec<String>, dtype: MmaDType, d: [&str; 4], c: &str) {
     let (ah, al) = ("{%r_sah0, %r_sah1, %r_sah2, %r_sah3}", "{%r_sal0, %r_sal1, %r_sal2, %r_sal3}");
     let (bh, bl) = ("{%r_sbh0, %r_sbh1}", "{%r_sbl0, %r_sbl1}");
+    let quad = format!("{{{}, {}, {}, {}}}", d[0], d[1], d[2], d[3]);
     let lo = "{%f_sla0, %f_sla1, %f_sla2, %f_sla3}";
     let zero = "{%f_sz0, %f_sz0, %f_sz0, %f_sz0}";
     body.extend([
@@ -2311,9 +2312,9 @@ pub(super) fn emit_split_products(body: &mut Vec<String>, dtype: MmaDType, (d, c
         dtype.mma_sync_instruction(lo, al, bl, zero, "%r_zero", "%r_zero"),
         dtype.mma_sync_instruction(lo, al, bh, lo, "%r_zero", "%r_zero"),
         dtype.mma_sync_instruction(lo, ah, bl, lo, "%r_zero", "%r_zero"),
-        dtype.mma_sync_instruction(d, ah, bh, c, "%r_zero", "%r_zero"),
+        dtype.mma_sync_instruction(&quad, ah, bh, c, "%r_zero", "%r_zero"),
     ]);
-    for (idx, dr) in d.trim_matches(|ch| ch == '{' || ch == '}').split(',').map(str::trim).enumerate() {
+    for (idx, dr) in d.iter().enumerate() {
         body.push(format!("add.f32 {dr}, {dr}, %f_sla{idx};"));
     }
 }
@@ -5986,7 +5987,7 @@ fn build_mma_sync_attn_kernel(
                 if split {
                     emit_tf32_split(body, &["%r_b0", "%r_b1"], "%r_sb");
                     let quad = format!("{{{s0}, {s1}, {s2}, {s3}}}");
-                    emit_split_products(body, spec.dtype, (&quad, &quad));
+                    emit_split_products(body, spec.dtype, [&s0, &s1, &s2, &s3], &quad);
                 } else {
                     body.push(mma_op(
                         "{%r_a0, %r_a1, %r_a2, %r_a3}",
@@ -6079,7 +6080,7 @@ fn build_mma_sync_attn_kernel(
                 if split {
                     emit_tf32_split(body, &["%r_b0", "%r_b1"], "%r_sb");
                     let quad = format!("{{{d0}, {d1}, {d2}, {d3}}}");
-                    emit_split_products(body, spec.dtype, (&quad, &quad));
+                    emit_split_products(body, spec.dtype, [&d0, &d1, &d2, &d3], &quad);
                 } else {
                     body.push(mma_op(&p_regs_arg, &d0, &d1, &d2, &d3, &d0, &d1, &d2, &d3));
                 }
