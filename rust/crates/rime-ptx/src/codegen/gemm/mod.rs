@@ -975,7 +975,10 @@ fn build_hopper_wgmma_kernel(spec: &GemmCodegenSpec, threads_per_block: u32) -> 
 
     // Producer warpgroup: shed registers (`setmaxnreg.dec`) and drive `stages`-deep TMA ring.
     body.push(format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec_regs};"));
-    // Only the issuing thread may poll `empty`: a slower warp could miss a whole phase and hang.
+    // Only warp 0's elected lane may poll `empty`: a slower warp could miss a whole phase and hang.
+    body.push("setp.lt.u32 %p0, %r1, 32;".into());
+    body.push("@!%p0 bra L_PROD_EXIT;".into());
+    body.push("elect.sync _|%p0, 0xffffffff;".into());
     body.push("@!%p0 bra L_PROD_EXIT;".into());
     body.push("mov.u32 %r8, 0;".into()); // k_idx
     body.push("mov.u32 %r9, 0;".into()); // empty parity (flips on wrap once k_idx >= stages)
@@ -4522,9 +4525,18 @@ mod tests {
         // pre-fix bug) MUST fail, though it takes producer warps that come late for it to deadlock!
         let mut_ptx = h_k
             .ptx_text
-            .replacen("@!%p_t0 bra L_PROD_EXIT;", "", 1)
-            .replacen("L_PROD_ISSUE:", "L_PROD_ISSUE:\n    @!%p_t0 bra L_PROD_ADV;", 1)
+            .replacen(
+                "setp.lt.u32 %p_wrap, %r_tid, 32;\n    @!%p_wrap bra L_PROD_EXIT;\n    elect.sync _|%p_wrap, 0xffffffff;\n    @!%p_wrap bra L_PROD_EXIT;",
+                "",
+                1,
+            )
+            .replacen(
+                "@!%p_wait bra L_PROD_SPIN_E;",
+                "@!%p_wait bra L_PROD_SPIN_E;\n    @!%p_t0 bra L_PROD_ADV;",
+                1,
+            )
             .replacen("add.u32 %r_stage, %r_stage, 1;", "L_PROD_ADV:\n    add.u32 %r_stage, %r_stage, 1;", 1);
+        assert!(mut_ptx.contains("L_PROD_ADV:"), "Stage 4 producer mutation must patch L_PROD_SPIN_E");
         let mut_failed = std::panic::catch_unwind(|| {
             run_ptx_grid(
                 &mut_ptx,

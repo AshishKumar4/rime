@@ -5219,12 +5219,16 @@ impl<'a> Machine<'a> {
     }
 
     fn full_mask(&self, c: usize, w: usize, mask: &Operand<u32>) -> Step<()> {
-        let mask = self.known_operand((c, w, 0), mask, "a member mask")?;
-        if mask as u32 == ALL_LANES {
-            Ok(())
-        } else {
-            Err(format!("member mask {mask:#x} leaves out lanes that execute it"))
+        for lane in 0..LANES {
+            let value = self.known_operand((c, w, lane), mask, "a member mask")?;
+            if value as u32 != ALL_LANES {
+                return Err(format!("member mask {value:#x} leaves out lanes that execute it"));
+            }
+            if matches!(mask, Operand::Imm(_)) {
+                break;
+            }
         }
+        Ok(())
     }
 
     /// An address every lane of the warp must agree on.

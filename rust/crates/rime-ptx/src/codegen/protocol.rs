@@ -5364,5 +5364,20 @@ mod tests {
                 .into(),
         );
         assert!(diverged.is_err(), "diverged warp reaching elect.sync must fail");
+        let varying_mask = handwritten(
+            1,
+            "ld.param.u64 %rd0, [out];
+             mov.u32 %r0, %tid.x;
+             mov.f32 %f0, 0f00000000;
+             setp.eq.u32 %p0, %r0, 0;
+             selp.u32 %r1, 0xffffffff, 0, %p0;
+             elect.sync _|%p0, %r1;
+             mul.wide.u32 %rd1, %r0, 4;
+             add.u64 %rd1, %rd0, %rd1;
+             st.global.f32 [%rd1], %f0;
+             ret;"
+                .into(),
+        );
+        assert!(varying_mask.is_err(), "elect.sync with lane-varying member mask must fail");
     }
 }

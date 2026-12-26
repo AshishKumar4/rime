@@ -736,7 +736,6 @@ fn emit_query_ring(
     emit_tile_count(body, spec, threads, slots_off);
     body.push(format!("add.u32 %r_q_slots, %r_smem32, {q_off};"));
     if uses_tma {
-        body.push("mov.pred %p_t0, %p_w0;".into());
         body.push(format!("add.u32 %r_q_bars, %r_smem32, {q_bars_off};"));
     }
     if skip_bits {
@@ -797,20 +796,21 @@ fn emit_query_ring(
         ]);
         match copy {
             None => {
-                body.extend([
-                    "@!%p_t0 bra L_QR_LD_DONE;".into(),
-                    "shl.b32 %r_boff, %r_load_stage, 3;".into(),
-                    "add.u32 %r_load_bar, %r_q_bars, %r_boff;".into(),
-                ]);
-                emit_tile_tma(
-                    body,
-                    spec,
-                    "%r_load_tile",
-                    ["%r_load_slot", "%r_load_do"],
-                    "%r_load_bar",
-                    active_q_off,
-                    Some(("%r_load_stage", skip_smem.stage_meta_off)),
-                );
+                emit_elected_tma_issue(body, "%p_loads", "L_QR_TMA_DONE", false, |body| {
+                    body.extend([
+                        "shl.b32 %r_boff, %r_load_stage, 3;".into(),
+                        "add.u32 %r_load_bar, %r_q_bars, %r_boff;".into(),
+                    ]);
+                    emit_tile_tma(
+                        body,
+                        spec,
+                        "%r_load_tile",
+                        ["%r_load_slot", "%r_load_do"],
+                        "%r_load_bar",
+                        active_q_off,
+                        Some(("%r_load_stage", skip_smem.stage_meta_off)),
+                    );
+                });
             }
             Some(copy) => {
                 emit_tile_origin(body, spec, "%r_load_tile", ("%r_load_q", "%r_load_bh", "%r_load_head"), active_q_off);
@@ -2625,8 +2625,11 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
     // Thread 0 loads tile `%r_load_tile`, if there is one, into stage `%r_load_stage`.
     let load_tile = |body: &mut Vec<String>, done: &str| {
         body.extend([
+            "setp.lt.u32 %p_loads, %r_tid, 32;".into(),
+            format!("@!%p_loads bra {done};"),
+            "elect.sync _|%p_loads, 0xffffffff;".into(),
+            format!("@!%p_loads bra {done};"),
             "setp.lt.u32 %p_loads, %r_load_tile, %r_tiles;".into(),
-            "and.pred %p_loads, %p_loads, %p_w0;".into(),
             format!("@!%p_loads bra {done};"),
             format!("mad.lo.u32 %r_load_slot, %r_load_stage, {stride}, %r_q_slots;"),
             format!("add.u32 %r_load_do, %r_load_slot, {ring_a};"),

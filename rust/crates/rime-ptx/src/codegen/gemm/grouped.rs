@@ -1045,7 +1045,10 @@ fn build_gmm_hopper(
         body.push("@%p_aux bra L_PROD_AUX;".into());
     }
     if staging.is_empty() {
-        body.push("@!%p_t0 bra L_PROD_EXIT;".into());
+        body.push("setp.lt.u32 %p_wrap, %r_tid, 32;".into());
+        body.push("@!%p_wrap bra L_PROD_EXIT;".into());
+        body.push("elect.sync _|%p_wrap, 0xffffffff;".into());
+        body.push("@!%p_wrap bra L_PROD_EXIT;".into());
     } else {
         body.push(format!("setp.ge.u32 %p_aux, %r_tid, {FETCH_LANES};"));
         body.push("@%p_aux bra L_PROD_EXIT;".into());
@@ -2358,7 +2361,9 @@ fn build_gmm_mma_sync(
             body.push("setp.ge.u32 %p_aux, %r_tid, 192;".into());
             body.push("@%p_aux bra L_SM120_AUX;".into());
         }
-        body.push("setp.eq.u32 %p_p0, %r_tid, 128;".into());
+        body.push("setp.eq.u32 %p_p0, %r_w, 4;".into());
+        body.push("@!%p_p0 bra L_EXIT;".into());
+        body.push("elect.sync _|%p_p0, 0xffffffff;".into());
         body.push("@!%p_p0 bra L_EXIT;".into());
         body.push("mov.u32 %r_g, 0;".into());
         body.push("mov.u32 %r_gtile_base, 0;".into());
@@ -4245,7 +4250,8 @@ fn build_tgmm_hopper(
         body.push("@%p_v bra L_PROD_ZERO;".into());
         // Lane 0 of warp 0 has TMA load each step's `[tile_k, columns]` rows of the operands it loads, as they lie,
         // onto the stage's barrier of its loads.
-        body.push("@!%p_t0 bra L_PROD_EXIT;".into());
+        body.push("elect.sync _|%p_wrap, 0xffffffff;".into());
+        body.push("@!%p_wrap bra L_PROD_EXIT;".into());
         let loads_ring = WsRing::acquiring(stages, stage_stride, "%r_tmad_bars", "%r_empty_bars");
         walk(&mut body, "P", "L_PROD_EXIT", &mut |body: &mut Vec<String>| {
             let load = |body: &mut Vec<String>, kidx: &str, sbase: &str, bar: &str| {
