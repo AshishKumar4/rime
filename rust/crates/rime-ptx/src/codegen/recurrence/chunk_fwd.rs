@@ -3821,6 +3821,10 @@ mod tests {
 
     fn carry_slices(sm: TargetSm, dk: usize, decay: DecayKind, bv: u32) {
         let (t, dv) = (70usize, 128usize);
+        // A scale halfway between adjacent bf16 values. The state read
+        // preserves it, while the score applied to the write rounds to 1/2.
+        let scaled = decay == DecayKind::PerHead;
+        let scale = if scaled { 0.5 + 1.0 / 512.0 } else { 1.0 };
         let mut k = vec![0.0; BATCH * KEY_HEADS * t * dk];
         let mut q = vec![0.0; k.len()];
         let mut dout = vec![0.0; ROWS * t * dv];
@@ -3831,6 +3835,9 @@ mod tests {
             }
             for row in q.chunks_mut(t * dk) {
                 row[token * dk + 2] = 1.0;
+                if scaled && token == 0 {
+                    row[0] = 1.0;
+                }
             }
             for row in dout.chunks_mut(t * dv) {
                 row[token * dv..][..dv].fill(if token == 0 { 1.0 } else { 2.0 });
@@ -3850,9 +3857,13 @@ mod tests {
         let seed = f32_bytes(&exit);
         for head in exit.chunks_mut(dk * dv) {
             for j in 0..dv {
-                head[dv + j] = -2.0 * head[j];
-                head[2 * dv + j] = 3.0;
-                head[(dk - 1) * dv + j] = head[j];
+                let written = 2.0 * head[j] + if scaled { 0.5 } else { 0.0 };
+                head[dv + j] = -written;
+                head[2 * dv + j] = 3.0 * scale;
+                head[(dk - 1) * dv + j] = written * 0.5;
+                if scaled {
+                    head[j] += scale;
+                }
             }
         }
         let mut spec = wu_spec(sm, decay, t as u32, dk as u32, dv as u32);
@@ -3866,7 +3877,8 @@ mod tests {
             vec![0; ROWS * t * width * 4], seed,
             vec![0; exit.len() * 8], vec![0; exit.len() * 4], vec![0; ROWS * t * dv * 2],
         ];
-        let kernel = emit_recurrence_chunk_bwd_dq_dh_ptx(spec).unwrap();
+        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let kernel = crate::codegen::recurrence::chunk_bwd::emit_scaled_query_adjoint(spec, facts, scale).unwrap();
         let walked = launch(&kernel, [ROWS as u32, dv as u32 / bv, 1], &names, buffers, t);
         assert_eq!(read_f32s(&walked[7]), exit, "{sm:?} {decay:?}");
     }
