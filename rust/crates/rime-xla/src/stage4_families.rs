@@ -421,6 +421,9 @@ fn bias_results(spec: &AttentionCodegenSpec) -> std::ops::Range<u32> {
     first..first + terms
 }
 
+/// The passes of a backward (`attention_passes`): each pass's kernel and the results it writes, by their indices.
+type Passes = Vec<(AttentionCodegenSpec, Vec<u32>)>;
+
 /// A backward that gathers its bias's gradient (`AttentionSurface::gathers_bias_grads`): the scratch its passes add each
 /// batch row's and query head's terms into (`gathered_bias_grads`), and the launch after them that sums those into the
 /// gradient (`emit_gathered_bias_sum`).
@@ -1132,11 +1135,7 @@ impl Stage4FamilyPlan {
     /// call's): its pass of the queries' gradient (`AttentionDirection::BackwardDq`), of `dQ` and the bias's gradients,
     /// at the most of the planned stages that its own resources hold; and unless the call makes the queries' gradient
     /// alone, its walk of the queries, of `dK`, `dV` and the bias's gradients.
-    fn attention_passes(
-        &self,
-        encoded_plan: &[u8],
-        facts: NvidiaTargetFacts,
-    ) -> Result<Vec<(AttentionCodegenSpec, Vec<u32>)>, EmitError<String>> {
+    fn attention_passes(&self, encoded_plan: &[u8], facts: NvidiaTargetFacts) -> Result<Passes, EmitError<String>> {
         let spec = self
             .attention_spec(encoded_plan)
             .ok_or_else(|| EmitError::Internal("Stage4FamilyPlan::Attention spec missing".into()))?;
@@ -1171,7 +1170,7 @@ impl Stage4FamilyPlan {
         encoded_plan: &[u8],
         facts: NvidiaTargetFacts,
         operands: &[TensorDesc],
-    ) -> Result<(Vec<(AttentionCodegenSpec, Vec<u32>)>, Option<GatheredBias>), EmitError<String>> {
+    ) -> Result<(Passes, Option<GatheredBias>), EmitError<String>> {
         let passes = self.attention_passes(encoded_plan, facts)?;
         let Some((spec, _)) = passes.last() else {
             return Err(EmitError::Internal("a backward of two passes of no pass".into()));
