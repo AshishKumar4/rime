@@ -1239,6 +1239,40 @@ ptxas: &Path, version: Version) -> Report {
             }
         }
     }
+    // Hopper warp-specialized FA3 backward: 64x128 2-WG KV-split (3-stage overlapped, D=64/128)
+    // and 64x64 2-WG col-split single-pass D=256 (0 B spills under setmaxnreg 40 / 232).
+    if ptxas_supports_target(version, TargetSm::Sm90a) {
+        for (label, bkv, hd, stages) in [
+            ("attn_bwd_kvsplit_d64_sm90a", 128u32, 64u32, 3u32),
+            ("attn_bwd_kvsplit_d128_sm90a", 128, 128, 3),
+            ("attn_bwd_colsplit_d256_sm90a", 64, 256, 2),
+        ] {
+            let spec = AttentionCodegenSpec {
+                symbol: format!("rime_{label}"),
+                target_sm: TargetSm::Sm90a,
+                direction: AttentionDirection::BackwardDkvDq,
+                dtype: MmaDType::Bf16,
+                block_q: 64,
+                block_kv: bkv,
+                head_dim: hd,
+                value_dim: hd,
+                stages,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: true,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                gqa_ratio: 4,
+                swizzle: SwizzleMode::B128,
+                surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: 8, ..AttentionSurface::default() },
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+            check_clean_cubin(label, &generated, TargetSm::Sm90a, &spec.symbol, ptxas, &scratch, &mut report);
+        }
+    }
     // Tiles of 128 queries and 128 keys on Blackwell, whose maps of rows make no lane: the gradients of a key's own bias and
     // of a separable bias's columns, summed in the order of the warps.
     for (label, sm) in [("attn_bwd_square_sm100a", TargetSm::Sm100a), ("attn_bwd_square_sm103a", TargetSm::Sm103a)] {

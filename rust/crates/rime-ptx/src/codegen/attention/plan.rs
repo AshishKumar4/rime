@@ -365,6 +365,7 @@ const fn overlapped_stages(family: NvidiaIsaFamily, is_bwd: bool) -> u32 {
                 3
             }
         }
+        NvidiaIsaFamily::HopperWgmmaTma if is_bwd => 3,
         _ => 2,
     }
 }
@@ -1199,6 +1200,11 @@ fn pick_qsa_tc(
     if let Some((bq, bkv, smem, tmem)) = pick_qsa_tc_tile(req, facts, is_bwd, full) {
         return Some(deepen_qsa(req, facts, is_bwd, full, bq, bkv, smem, tmem));
     }
+    if full > 2 {
+        if let Some((bq, bkv, smem, tmem)) = pick_qsa_tc_tile(req, facts, is_bwd, 2) {
+            return Some(deepen_qsa(req, facts, is_bwd, 2, bq, bkv, smem, tmem));
+        }
+    }
     if let Some((bq, bkv, smem, tmem)) = pick_qsa_tc_tile(req, facts, is_bwd, 1) {
         return Some((1, bq, bkv, smem, tmem));
     }
@@ -1841,8 +1847,7 @@ pub const fn wide_heads(dtype: MmaDType, head_dim: u32, value_dim: u32) -> bool 
 /// a backward with `mma.sync` also holds 32, its warps in two column groups, or four where its heads are wide
 /// (`wide_heads`, `derive_prefill_resources`), and only 32 there: 64 rows' accumulators of such heads, two column groups' half
 /// of the tile's gradients a thread, leave its surfaces too few of a thread's 255 registers. Hopper's warpgroups, whose
-/// products take 64 rows, walk such a backward's queries twice instead (`bwd::hopper_passes`), each gradient's
-/// accumulators alone.
+/// products take 64 rows, split wide heads across two consumer warpgroups (`hopper_bwd_consumers`) under `setmaxnreg`.
 const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, wide: bool, rows: u32) -> bool {
     if rows == 64 {
         is_hopper || !(is_bwd && wide)
@@ -1861,6 +1866,30 @@ const fn warp_mma_takes(is_hopper: bool, dtype: MmaDType) -> bool {
         MmaDType::Bf16 | MmaDType::F16 => true,
         MmaDType::Tf32 => !is_hopper,
         MmaDType::F8E4M3 | MmaDType::F8E5M2 | MmaDType::NvFp4 | MmaDType::MxFp4 => false,
+    }
+}
+
+/// Consumer warpgroups of a Hopper backward CTA (`1` or `2`), beside its dedicated TMA producer warpgroup:
+/// two for wide heads (splitting head columns in half so `D=256` runs in a single pass under `setmaxnreg 232`) or
+/// for `block_kv == 128` query-walks (splitting keys 64 per warpgroup with zero cross-WG sync), and one otherwise.
+pub const fn hopper_bwd_consumers(walks_keys: bool, wide: bool, block_kv: u32) -> u32 {
+    if wide || (!walks_keys && block_kv == 128) { 2 } else { 1 }
+}
+
+/// Whether a non-Blackwell backward key tile `block_kv` is legal for `local_q` query rows:
+/// Hopper supports `64` (1 WG, or 2 col-split WGs for wide heads) and `128` (2 KV-split WGs when `!wide`);
+/// `mma.sync` stays square (`block_kv == local_q`).
+const fn backward_kv_ok(is_hopper: bool, wide: bool, local_q: u32, block_kv: u32) -> bool {
+    if is_hopper {
+        if block_kv == 64 {
+            true
+        } else if block_kv == 128 {
+            !wide
+        } else {
+            false
+        }
+    } else {
+        block_kv == local_q
     }
 }
 
@@ -1917,15 +1946,13 @@ const fn warp_mma_takes(is_hopper: bool, dtype: MmaDType) -> bool {
         if !warp_mma_takes(is_hopper, dtype) {
             return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
         }
-        if uses_cta_group_2 || !warpgroups_hold(is_hopper, is_bwd, wide_heads(dtype, head_dim, value_dim), local_q) {
+        let wide = wide_heads(dtype, head_dim, value_dim);
+        if uses_cta_group_2 || !warpgroups_hold(is_hopper, is_bwd, wide, local_q) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
         let max_kv = if is_hopper { 256 } else { 128 };
         if is_bwd {
-            // A backward's tile is square, its warps' rows of keys those of its queries, and its heads at most 256 (its
-            // column groups take parts of them); a forward's query and key heads are the `K` of its scores, as wide as
-            // shared memory holds their tiles.
-            if block_kv != local_q || head_dim > 256 {
+            if !backward_kv_ok(is_hopper, wide, local_q, block_kv) || head_dim > 256 {
                 return Err(AttentionPlanError::TileUnsupportedOnFamily);
             }
         } else {
@@ -2248,7 +2275,13 @@ pub fn derive_prefill_resources(
     // 64 rows and four for 32, whose accumulators then take at most 64 of a thread's registers.
     let wide = wide_heads(cfg.dtype, cfg.head_dim, cfg.value_dim);
     let threads_per_block = if cfg.is_bwd {
-        if !is_blackwell_dc && wide { 256 } else { 128 }
+        if is_hopper {
+            128 * (1 + hopper_bwd_consumers(cfg.walks_keys, wide, cfg.block_kv))
+        } else if !is_blackwell_dc && wide {
+            256
+        } else {
+            128
+        }
     } else if is_hopper {
         match value_warpgroups {
             Some(warpgroups) => 128 * (1 + warpgroups),
@@ -2345,16 +2378,22 @@ fn pick_prefill_kv(
         )?;
         return Ok((req.requested_block_kv, res));
     }
-    // A backward's tile takes as many keys as rows where they fit, else 64 where its family takes fewer keys than rows
-    // (Blackwell's: `validate_prefill_tiles`, which refuses the narrower tile elsewhere).
+    // Backward tile selection along KV:
+    // - Hopper / Blackwell: try 128 keys first (2 KV-split consumer WGs on Hopper, full N=128 tcgen05 on Blackwell),
+    //   then fall back to 64.
+    // - `mma.sync`: square (`block_q x block_q`).
     if is_bwd {
+        let first_kv = match facts.family {
+            NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem => 128,
+            _ => block_q,
+        };
         return match try_prefill_candidate(
             facts,
             true,
             req.dtype,
             req.mask,
             block_q,
-            block_q,
+            first_kv,
             req.head_dim,
             req.value_dim,
             stages,
@@ -2364,9 +2403,9 @@ fn pick_prefill_kv(
             req.makes,
             req.split_grads,
         ) {
-            Ok(res) => Ok((block_q, res)),
+            Ok(res) => Ok((first_kv, res)),
             Err(why) => {
-                if block_q == 64 {
+                if first_kv == 64 {
                     return Err(why);
                 }
                 match try_prefill_candidate(
@@ -2487,6 +2526,15 @@ fn pick_prefill(
     }
     if !is_bwd {
         return pick_prefill_staged(req, facts, false, 0);
+    }
+    if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+        return match pick_prefill_staged(req, facts, true, 128) {
+            Ok(tile) => Ok(tile),
+            Err(first_err) => match pick_prefill_staged(req, facts, true, 64) {
+                Ok(tile) => Ok(tile),
+                Err(_) => Err(first_err),
+            },
+        };
     }
     match pick_prefill_staged(req, facts, true, 64) {
         Ok(tile) => Ok(tile),

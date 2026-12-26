@@ -1432,12 +1432,21 @@ fn build_attention_formal_abi(
         let v_swz = effective_local_swizzle(spec.dtype, local_dv, spec.swizzle);
         // A box spans the tile's columns: those past the head lie past the tensor, which fills them with zeros.
         let qk_swz = if forward { spec.swizzle } else { effective_local_swizzle(spec.dtype, spec.head_cols(), spec.swizzle) };
+        let hopper_kv_split = matches!(plan.family, NvidiaIsaFamily::HopperWgmmaTma)
+            && !forward
+            && !spec.walks_keys()
+            && spec.block_kv == 128;
         tma_expectations.push(if spec.packed_heads > 1 { packed_map(0, spec.head_cols(), qk_swz)? } else { map(0, local_q, spec.head_cols(), qk_swz)? });
         if keys_by_tma {
-            tma_expectations.push(key_map(1, surface::keys_a_load(spec, local_kv), spec.head_cols(), qk_swz)?);
+            let k_rows = if hopper_kv_split { 64 } else { surface::keys_a_load(spec, local_kv) };
+            tma_expectations.push(key_map(1, k_rows, spec.head_cols(), qk_swz)?);
             // Values in the keys come through the keys' map.
-            let v_rows = if surface.values_in_key { local_kv } else { spec.block_kv };
-            tma_expectations.push(key_map(2, surface::keys_a_load(spec, v_rows), local_dv, v_swz)?);
+            let v_rows = if hopper_kv_split {
+                64
+            } else {
+                surface::keys_a_load(spec, if surface.values_in_key { local_kv } else { spec.block_kv })
+            };
+            tma_expectations.push(key_map(2, v_rows, local_dv, v_swz)?);
         }
         // The output gradient's box, of its own words (`grad_tile`).
         if !forward {
@@ -1944,7 +1953,21 @@ pub(super) fn emit_kv_loop_bounds(body: &mut Vec<String>, spec: &AttentionCodege
 /// Ampere/Ada/SM120 `mma.sync.m16n8k16` share (identical Table-139 4-lane per-row fragment layout: each thread holds
 /// `row0 = %r_q_tok` and `row1 = %r_q_tok1`), and leaves each row's largest in `%f_row_max{0,1}` of all four lanes that
 /// hold it.
+/// Whether the 2-row forward softmax can keep `%f_m{0,1}` unscaled and fuse `s * scale_log2e - m * scale_log2e` into
+/// a single `fma.rn.f32` per score element (FA3 fused-scale softmax).
+fn fused_softmax_scale(spec: &AttentionCodegenSpec) -> bool {
+    !spec.softcap
+        && spec.surface.bias.is_none()
+        && !spec.surface.query_scales
+        && !spec.surface.key_scales
+        && spec.surface.rounds.is_none()
+        && spec.surface.sinks.is_none()
+        && spec.surface.carried.is_none()
+        && !spec.surface.fill
+}
+
 fn emit_two_row_scores(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s_groups: u32) {
+    let fused_scale = fused_softmax_scale(spec);
     body.extend([
         "// Full-tile 2-row online softmax (row0 = %r_q_tok, row1 = %r_q_tok1).".into(),
         "shl.b32 %r_kv_col, %r_col_lane, 1;".into(),
@@ -1976,7 +1999,9 @@ fn emit_two_row_scores(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s_gr
                     ("%r_q_tok1", "1", bot_r, "%f_row_max1"),
                 ] {
                     let sr = format!("%f_s{s_idx}");
-                    body.push(format!("mul.rn.f32 {sr}, {sr}, %f_scale;"));
+                    if !fused_scale {
+                        body.push(format!("mul.rn.f32 {sr}, {sr}, %f_scale;"));
+                    }
                     surface::emit_scales(body, spec, slot, "%r_kv_tok", &sr);
                     emit_forward_softcap(body, spec, &sr);
                     surface::emit_bias(body, spec, slot, "%r_kv_tok", &sr);
@@ -2027,6 +2052,7 @@ fn emit_two_row_peaks(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s_gro
 /// It touches neither the output nor `P`, which a product of the tile before may still be using. A call that rounds its
 /// probabilities takes its rows' peaks as their maxima from its first tile on, which no later tile passes.
 fn emit_two_row_softmax(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s_groups: u32) {
+    let fused_scale = fused_softmax_scale(spec);
     emit_two_row_scores(body, spec, s_groups);
     if spec.surface.rounds.is_some() {
         body.extend(["max.f32 %f_row_max0, %f_row_max0, %f_peak0;".into(), "max.f32 %f_row_max1, %f_row_max1, %f_peak1;".into()]);
@@ -2038,11 +2064,23 @@ fn emit_two_row_softmax(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s_g
         body.push(format!("max.f32 {m_new}, {m_reg}, {row_max};"));
         body.push(format!("setp.eq.f32 {all_masked_p}, {m_new}, 0fFF800000;"));
         body.push(format!("sub.f32 {alpha_reg}, {m_reg}, {m_new};"));
+        if fused_scale {
+            body.push(format!("mul.f32 {alpha_reg}, {alpha_reg}, %f_scale;"));
+        }
         body.push(format!(
             "selp.f32 {alpha_reg}, 0f00000000, {alpha_reg}, {all_masked_p};"
         ));
         body.push(format!("ex2.approx.f32 {alpha_reg}, {alpha_reg};"));
         body.push(format!("mov.f32 {m_reg}, {m_new};"));
+    }
+    if fused_scale {
+        // Precompute `-m * scale_log2e` once per row so every score takes one `fma.rn.f32(s, scale_log2e, -m_scaled)`.
+        body.extend([
+            "mul.f32 %f_m0_new, %f_m0, %f_scale;".into(),
+            "neg.f32 %f_m0_new, %f_m0_new;".into(),
+            "mul.f32 %f_m1_new, %f_m1, %f_scale;".into(),
+            "neg.f32 %f_m1_new, %f_m1_new;".into(),
+        ]);
     }
     body.extend([
         "mov.f32 %f_row_sum0, 0f00000000;".into(),
@@ -2050,12 +2088,16 @@ fn emit_two_row_softmax(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s_g
     ]);
     for g in 0..s_groups {
         let r0 = g * 4;
-        for (m_reg, sum_reg, all_masked_p, regs) in [
-            ("%f_m0", "%f_row_sum0", "%p_all_masked0", [r0, r0 + 1]),
-            ("%f_m1", "%f_row_sum1", "%p_all_masked1", [r0 + 2, r0 + 3]),
+        for (m_reg, neg_ms, sum_reg, all_masked_p, regs) in [
+            ("%f_m0", "%f_m0_new", "%f_row_sum0", "%p_all_masked0", [r0, r0 + 1]),
+            ("%f_m1", "%f_m1_new", "%f_row_sum1", "%p_all_masked1", [r0 + 2, r0 + 3]),
         ] {
             for r in regs {
-                body.push(format!("sub.f32 %f_s{r}, %f_s{r}, {m_reg};"));
+                if fused_scale {
+                    body.push(format!("fma.rn.f32 %f_s{r}, %f_s{r}, %f_scale, {neg_ms};"));
+                } else {
+                    body.push(format!("sub.f32 %f_s{r}, %f_s{r}, {m_reg};"));
+                }
                 body.push(format!("selp.f32 %f_s{r}, 0fFF800000, %f_s{r}, {all_masked_p};"));
                 body.push(format!("ex2.approx.f32 %f_s{r}, %f_s{r};"));
                 body.push(format!("add.f32 {sum_reg}, {sum_reg}, %f_s{r};"));
@@ -2321,6 +2363,14 @@ fn emit_two_row_o_epilogue(
         surface::emit_reciprocal(body, spec, inv_l, "%f_l_safe");
     }
     let rows = [surface::query_row(spec, "0"), surface::query_row(spec, "1")];
+    if fused_softmax_scale(spec) {
+        for m in ["%f_m0", "%f_m1"] {
+            body.extend([
+                format!("setp.ne.f32 %p_zero_l, {m}, 0fFF800000;"),
+                format!("@%p_zero_l mul.f32 {m}, {m}, %f_scale;"),
+            ]);
+        }
+    }
     body.push("setp.eq.u32 %p_lse_w, %r_col_lane, 0;".into());
     emit_lse_store_regs(body, spec, &rows[0], "%f_m0", "%f_l0", &format!("{lbl_prefix}_SKIP_LSE0"));
     emit_lse_store_regs(body, spec, &rows[1], "%f_m1", "%f_l1", &format!("{lbl_prefix}_SKIP_LSE1"));
@@ -3148,6 +3198,13 @@ fn build_blackwell_tcgen05_attn_kernel(
             "mov.u16 %rh_mcast, 3;".into(),
         ]);
     } else {
+        if spec.walk_mask() == AttentionMask::Causal && spec.packed_heads == 1 {
+            body.extend([
+                "mov.u32 %r_q_last, %nctaid.x;".into(),
+                "sub.u32 %r_q_last, %r_q_last, 1;".into(),
+                "sub.u32 %r_bid_q, %r_q_last, %r_bid_q;".into(),
+            ]);
+        }
         body.extend([
             format!("mul.lo.u32 %r_q_row_base, %r_bid_q, {};", spec.block_q),
             "mov.u32 %r_k_cta_off, 0;".into(),
@@ -4569,7 +4626,14 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         && !gathers
         && spec.block_kv.is_multiple_of(32);
     let stage_kv_off = align_up(slots_off + 8 * threads_per_block / 32, 4);
-    let header_end = stage_kv_off + if skip_bits { 4 * spec.stages } else { 0 };
+    let mut header_end = stage_kv_off + if skip_bits { 4 * spec.stages } else { 0 };
+    let value_wgs = spec.value_warpgroups();
+    let pingpong = consumers == 2 && overlapped && value_wgs.is_none() && !rounds && !skip_bits;
+    let pp_bar0 = align_up(header_end, 8);
+    let pp_bar1 = pp_bar0 + 8;
+    if pingpong {
+        header_end = pp_bar1 + 8;
+    }
     let q_off = align_up(header_end, 1024);
     let kv_base = q_off + q_bytes;
     // A cache of codes lands each stage's codes past the stages' tiles (`codes`), which the producer's first warp takes
@@ -4606,7 +4670,6 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     // Where the CTA takes every part of its values (`value_warpgroups`), the warpgroup that scores each 64 rows multiplies
     // by the first part and hands their probabilities to one for each other part through a slot past the ring
     // (`probability_slot_bytes`), whose two barriers end it: the probabilities are in it, and the other parts took them.
-    let value_wgs = spec.value_warpgroups();
     let consumer_wgs = value_wgs.unwrap_or(consumers);
     let slot_bytes = probability_slot_bytes(spec.dtype, spec.block_kv).unwrap_or(0);
     let slots_at = kv_base + spec.stages * kv_stage_stride;
@@ -4621,6 +4684,16 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     body.extend([
         "mov.u32 %r_tid, %tid.x;".into(),
         "mov.u32 %r_bid_q, %ctaid.x;".into(),
+    ]);
+    if spec.walk_mask() == AttentionMask::Causal && spec.packed_heads == 1 {
+        // Reverse causal Q-tile order so the longest (bottom) query tiles launch first and hide wave tails.
+        body.extend([
+            "mov.u32 %r_q_last, %nctaid.x;".into(),
+            "sub.u32 %r_q_last, %r_q_last, 1;".into(),
+            "sub.u32 %r_bid_q, %r_q_last, %r_bid_q;".into(),
+        ]);
+    }
+    body.extend([
         format!("mul.lo.u32 %r_q_row_base, %r_bid_q, {};", spec.block_q),
         "and.b32 %r_lane, %r_tid, 31;".into(),
         "shr.u32 %r_wg, %r_tid, 7;".into(),
@@ -4665,6 +4738,12 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
                 format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], {};", full + 8, 128 * (wgs / consumers - 1)),
             ]);
         }
+    }
+    if pingpong {
+        body.extend([
+            format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {pp_bar0}], 128;"),
+            format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {pp_bar1}], 128;"),
+        ]);
     }
     let (prod_dec_regs, cons_inc_regs) = hopper_setmaxnreg_budgets(1 + consumer_wgs, 1);
     body.extend([
@@ -5067,6 +5146,16 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         "mov.u32 %r_stage, 0;".into(),
         "setp.eq.u32 %p_first_kv, %r_tid, %r_tid;".into(),
     ]);
+    if pingpong {
+        body.extend([
+            "mov.u32 %r_pp_par, 0;".into(),
+            "setp.eq.u32 %p_pp_wg0, %r_local_q, 0;".into(),
+            format!("add.u32 %r_pp_b0, %r_smem32, {pp_bar0};"),
+            format!("add.u32 %r_pp_b1, %r_smem32, {pp_bar1};"),
+            "selp.u32 %r_pp_wait, %r_pp_b1, %r_pp_b0, %p_pp_wg0;".into(),
+            "selp.u32 %r_pp_sig, %r_pp_b0, %r_pp_b1, %p_pp_wg0;".into(),
+        ]);
+    }
     walk_start(&mut body);
     body.push("L_H_KV_LOOP:".into());
     if !skip_bits {
@@ -5107,6 +5196,18 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     if gathers {
         // The gathered rows came through the generic proxy; `wgmma` reads them through the async one.
         body.push("fence.proxy.async.shared::cta;".into());
+    }
+    if pingpong {
+        // Alternate WGMMA ownership between consumer WG0 and WG1 so one runs Tensor Cores while the other runs MUFU softmax.
+        body.extend([
+            "and.pred %p_arr, %p_pp_wg0, %p_first_kv;".into(),
+            "@%p_arr bra L_H_PP_GO;".into(),
+            "L_H_PP_WAIT:".into(),
+            "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_arr, [%r_pp_wait], %r_pp_par;".into(),
+            "@!%p_arr bra L_H_PP_WAIT;".into(),
+            "xor.b32 %r_pp_par, %r_pp_par, 1;".into(),
+            "L_H_PP_GO:".into(),
+        ]);
     }
     body.extend([
         "wgmma.fence.sync.aligned;".into(),
@@ -5161,12 +5262,16 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             "wgmma.wait_group.sync.aligned 0;".into(),
             "L_H_SCORED:".into(),
         ]);
+        if pingpong {
+            body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_pp_sig];".into());
+        }
         free_keys(&mut body);
         emit_two_row_softmax(&mut body, spec, s_groups);
         // The output and `P` are free, and the stage before with them, once its values are multiplied.
+        // Emit `wait_group 0` unconditionally before `@%p_first_kv` so ptxas sees no path reading `%f_o*` with `PV` in flight (C7514).
         body.extend([
-            "@%p_first_kv bra L_H_PACK;".into(),
             "wgmma.wait_group.sync.aligned 0;".into(),
+            "@%p_first_kv bra L_H_PACK;".into(),
             "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_prev];".into(),
             "L_H_PACK:".into(),
         ]);
@@ -5236,6 +5341,14 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     body.push("ret;".into());
     let ring_registers = if values_ring {
         vec![PtxRegDecl::named(PtxType::U32, &["%r_vfull_bar", "%r_vempty_bar", "%r_vfull_prev", "%r_vphase_prev"])]
+    } else {
+        Vec::new()
+    };
+    let pp_registers = if pingpong {
+        vec![
+            PtxRegDecl::named(PtxType::U32, &["%r_pp_par", "%r_pp_b0", "%r_pp_b1", "%r_pp_wait", "%r_pp_sig"]),
+            PtxRegDecl::named(PtxType::Pred, &["%p_pp_wg0"]),
+        ]
     } else {
         Vec::new()
     };
@@ -5344,7 +5457,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             reqnctapercluster: (spec.cluster_ctas > 1).then_some([spec.cluster_ctas, 1, 1]),
         },
         extern_shared_sym: Some("smem_buf".into()),
-        reg_decls: [surface::surface_registers(spec, &["0", "1"]), key_load_registers(spec, &["%rd_tmp", "%rd_ptr", "%p_done"]), value_part_registers(spec), handoff_registers, ring_registers, vec![
+        reg_decls: [surface::surface_registers(spec, &["0", "1"]), key_load_registers(spec, &["%rd_tmp", "%rd_ptr", "%p_done"]), value_part_registers(spec), handoff_registers, ring_registers, pp_registers, vec![
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[
@@ -5540,6 +5653,16 @@ fn build_mma_sync_attn_kernel(
     body.extend([
         "mov.u32 %r_tid, %tid.x;".into(),
         "mov.u32 %r_bid_q, %ctaid.x;".into(),
+    ]);
+    if spec.walk_mask() == AttentionMask::Causal && spec.packed_heads == 1 {
+        // Reverse causal Q-tile order so the longest (bottom) query tiles launch first and hide wave tails.
+        body.extend([
+            "mov.u32 %r_q_last, %nctaid.x;".into(),
+            "sub.u32 %r_q_last, %r_q_last, 1;".into(),
+            "sub.u32 %r_bid_q, %r_q_last, %r_bid_q;".into(),
+        ]);
+    }
+    body.extend([
         format!("mul.lo.u32 %r_q_row_base, %r_bid_q, {};", spec.block_q),
         "and.b32 %r_lane, %r_tid, 31;".into(),
         "shr.u32 %r_warp, %r_tid, 5;".into(),
@@ -9791,7 +9914,10 @@ mod kani_proofs {
             assert!(threads >= 32 && threads <= 1024 && threads % 32 == 0);
             if matches!(direction, AttentionDirection::BackwardDkvDq) {
                 assert!(!spec.uses_cta_group_2);
-                if !matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+                if matches!(plan.family, NvidiaIsaFamily::HopperWgmmaTma) {
+                    assert!(spec.head_dim <= 256);
+                    assert!(spec.block_kv == 64 || spec.block_kv == 128);
+                } else if !matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
                     assert!(spec.head_dim <= 256);
                     assert_eq!(spec.block_kv, spec.block_q);
                 }

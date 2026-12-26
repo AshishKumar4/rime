@@ -267,7 +267,8 @@ def PrefillFamilyTilesOk (family : codegen.legalize.NvidiaIsaFamily) (dtype : co
   (family ≠ .BlackwellTcgen05Tmem →
     (block_q = 64 ∨ (block_q = 128 ∧ family = .HopperWgmmaTma ∧ is_bwd = false) ∨
       (block_q = 32 ∧ is_bwd = true ∧ family ≠ .HopperWgmmaTma)) ∧
-    (is_bwd = true → block_kv = block_q) ∧
+    (is_bwd = true → block_kv = block_q ∨
+      (family = .HopperWgmmaTma ∧ block_kv = 128 ∧ head_dim ≤ (wideLimit dtype).val ∧ value_dim ≤ (wideLimit dtype).val)) ∧
     (family ≠ .HopperWgmmaTma → block_kv ≤ 128) ∧
     (is_bwd = true → (wideLimit dtype).val < head_dim ∨ (wideLimit dtype).val < value_dim →
       block_q = 32 ∨ family = .HopperWgmmaTma))
@@ -2086,6 +2087,40 @@ private theorem warp_mma_takes_spec (is_hopper : Bool) (dtype : codegen.ir.MmaDT
   cases dtype <;> cases is_hopper <;> simp [WP.spec_ok]
 
 @[step]
+private theorem backward_kv_ok_spec (is_hopper wide : Bool) (local_q block_kv : Std.U32) :
+    codegen.attention.plan.backward_kv_ok is_hopper wide local_q block_kv ⦃ b =>
+      b = true → (is_hopper = true ∧ (block_kv.val = 64 ∨ (block_kv.val = 128 ∧ wide = false))) ∨
+        (is_hopper = false ∧ block_kv.val = local_q.val) ⦄ := by
+  unfold codegen.attention.plan.backward_kv_ok
+  cases is_hopper
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    intro h
+    have heq : block_kv = local_q := by simpa [decide_eq_true_eq] using h
+    exact Or.inr ⟨trivial, by rw [heq]⟩
+  · simp only [↓reduceIte]
+    by_cases h64 : block_kv = 64#u32
+    · simp only [h64, ↓reduceIte, WP.spec_ok]
+      intro _; exact Or.inl ⟨trivial, Or.inl (by decide)⟩
+    · simp only [h64, ↓reduceIte]
+      by_cases h128 : block_kv = 128#u32
+      · cases wide <;> simp only [h128, ↓reduceIte, WP.spec_ok, decide_eq_true_eq, Bool.false_eq_true, not_false_eq_true, not_true_eq_false]
+        · intro _; exact Or.inl ⟨trivial, Or.inr ⟨by decide, trivial⟩⟩
+        · intro h; exact absurd h (by decide)
+      · simp only [h128, ↓reduceIte, WP.spec_ok]
+        intro h; exact absurd h (by decide)
+
+@[step]
+private theorem hopper_bwd_consumers_spec (walks_keys wide : Bool) (block_kv : Std.U32) :
+    codegen.attention.plan.hopper_bwd_consumers walks_keys wide block_kv ⦃ c =>
+      1 ≤ c.val ∧ c.val ≤ 2 ⦄ := by
+  unfold codegen.attention.plan.hopper_bwd_consumers
+  cases wide <;> cases walks_keys <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  · split <;> simp only [WP.spec_ok] <;> exact ⟨by decide, by decide⟩
+  · exact ⟨by decide, by decide⟩
+  · exact ⟨by decide, by decide⟩
+  · exact ⟨by decide, by decide⟩
+
+@[step]
 private theorem validate_prefill_tiles_spec
     (family : codegen.legalize.NvidiaIsaFamily) (is_bwd : Bool)
     (dtype : codegen.ir.MmaDType) (local_q block_kv head_dim value_dim : Std.U32) (uses_cta_group_2 : Bool) :
@@ -2278,10 +2313,10 @@ private theorem validate_prefill_tiles_spec
     cases takes
     · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
     · simp only [↓reduceIte]
+      -- Heads wider than 128 hold 32 rows (`warpgroups_hold`).
+      step as ⟨wide, hwide⟩
       cases uses_cta_group_2
       · simp only [Bool.false_eq_true, ↓reduceIte]
-        -- Heads wider than 128 hold 32 rows (`warpgroups_hold`).
-        step as ⟨wide, hwide⟩
         apply WP.spec_bind (warpgroups_hold_spec _ is_bwd wide local_q)
         intro holds hholds
         cases holds
@@ -2323,12 +2358,12 @@ private theorem validate_prefill_tiles_spec
                         intro hnhop
                         first | (exact absurd rfl hnhop) | scalar_tac
           · simp only [↓reduceIte]
-            -- A backward's tile is square: its keys are its rows of queries, 64 or 32 of them.
-            cases hkvq : (block_kv != local_q)
-            · simp only [Bool.false_eq_true, ↓reduceIte]
-              have hkv_eq : block_kv.val = local_q.val := by
-                have hne : ¬ (block_kv != local_q) = true := by simp [hkvq]
-                simpa [bne_iff_ne] using hne
+            apply WP.spec_bind (backward_kv_ok_spec _ wide local_q block_kv)
+            intro kv_ok hkv_ok
+            cases kv_ok
+            · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+            · simp only [↓reduceIte]
+              have hkv := hkv_ok rfl
               by_cases hd256 : head_dim > 256#u32
               · simp only [hd256, ↓reduceIte, WP.spec_ok]
               · simp only [hd256, ↓reduceIte]
@@ -2346,16 +2381,31 @@ private theorem validate_prefill_tiles_spec
                     | Ok _ =>
                       obtain ⟨hv16, hvp, hvm⟩ := hr
                       rcases hq_ok with ⟨h, hnw⟩ | ⟨_, _, hb⟩ | ⟨h, _, hh⟩
-                      · refine ⟨by omega, by omega, by omega, by scalar_tac, fun _ => by scalar_tac, hd_mod, hv16, hvp, hvm,
-                          (fun h => nomatch h), fun _ => ⟨Or.inl h, fun _ => hkv_eq, fun _ => by omega, fun _ hw => ?_⟩⟩
-                        first | exact Or.inr rfl | exact absurd (hnw rfl (hwide.mpr hw)) (by decide)
+                      · rcases hkv with ⟨hhop, h64 | ⟨h128, hnw0⟩⟩ | ⟨hnhop, hkv_eq⟩
+                        · refine ⟨by omega, by omega, by omega, by scalar_tac, fun _ => by scalar_tac, hd_mod, hv16, hvp, hvm,
+                            (fun h => nomatch h), fun _ => ⟨Or.inl h, fun _ => Or.inl (by omega), fun hnh => ?_, fun _ hw => ?_⟩⟩
+                          · first | exact absurd rfl hnh | omega
+                          · first | exact Or.inr rfl | exact absurd (hnw rfl (hwide.mpr hw)) (by decide)
+                        · have hle : head_dim.val ≤ (wideLimit dtype).val ∧ value_dim.val ≤ (wideLimit dtype).val := by
+                            have hnot : ¬ ((wideLimit dtype).val < head_dim.val ∨ (wideLimit dtype).val < value_dim.val) := by
+                              intro hor; exact absurd (hwide.mpr hor) (by simp [hnw0])
+                            omega
+                          refine ⟨by omega, by omega, by omega, by scalar_tac, fun _ => by scalar_tac, hd_mod, hv16, hvp, hvm,
+                            (fun h => nomatch h), fun _ => ⟨Or.inl h, fun _ => Or.inr ⟨?_, h128, hle.1, hle.2⟩, fun hnh => ?_, fun _ hw => ?_⟩⟩
+                          · first | rfl | exact absurd hhop (by decide)
+                          · first | exact absurd rfl hnh | exact absurd hhop (by decide)
+                          · first | exact Or.inr rfl | exact absurd (hnw rfl (hwide.mpr hw)) (by decide)
+                        · refine ⟨by omega, by omega, by omega, by scalar_tac, fun _ => by scalar_tac, hd_mod, hv16, hvp, hvm,
+                            (fun h => nomatch h), fun _ => ⟨Or.inl h, fun _ => Or.inl hkv_eq, fun _ => by omega, fun _ hw => ?_⟩⟩
+                          first | exact Or.inr rfl | exact absurd (hnw rfl (hwide.mpr hw)) (by decide)
                       · exact absurd hb (by decide)
-                      · refine ⟨by omega, by omega, by omega, by scalar_tac, fun _ => by scalar_tac, hd_mod, hv16, hvp, hvm,
-                          (fun h => nomatch h), fun _ => ⟨Or.inr (Or.inr ⟨h, rfl, ?_⟩), fun _ => hkv_eq, fun _ => by omega,
-                            fun _ _ => Or.inl h⟩⟩
-                        intro hhop
-                        simp at hh hhop
-            · simp only [↓reduceIte, WP.spec_ok]
+                      · rcases hkv with ⟨hhop, _⟩ | ⟨_, hkv_eq⟩
+                        · simp at hh hhop
+                        · refine ⟨by omega, by omega, by omega, by scalar_tac, fun _ => by scalar_tac, hd_mod, hv16, hvp, hvm,
+                            (fun h => nomatch h), fun _ => ⟨Or.inr (Or.inr ⟨h, rfl, ?_⟩), fun _ => Or.inl hkv_eq, fun _ => by omega,
+                              fun _ _ => Or.inl h⟩⟩
+                          intro hhop
+                          simp at hh hhop
       · simp only [↓reduceIte, WP.spec_ok]
 
 /-- Whether a backward CTA holds a third tile of probabilities (`ownsProbTile`). -/
@@ -3011,7 +3061,14 @@ private theorem derive_prefill_resources_spec
               -- Hopper forward's warpgroups beside its loader, at most seven.
               step as ⟨wide, _⟩
               split
-              · split_ifs <;> simp only [WP.spec_ok] <;> exact ⟨hr1, by decide, by decide, hr2.2.1, htm⟩
+              · cases is_hopper
+                · simp only [Bool.false_eq_true, ↓reduceIte]
+                  split_ifs <;> simp only [WP.spec_ok] <;> exact ⟨hr1, by decide, by decide, hr2.2.1, htm⟩
+                · simp only [↓reduceIte]
+                  step as ⟨cons, hcons1, hcons2⟩
+                  step as ⟨wgs, hwgs⟩
+                  step as ⟨t, ht⟩
+                  exact ⟨hr1, by clear * - ht hwgs hcons1 hcons2; scalar_tac, by clear * - ht hwgs hcons1 hcons2; scalar_tac, hr2.2.1, htm⟩
               · cases is_hopper
                 · simp only [Bool.false_eq_true, ↓reduceIte]
                   cases is_blackwell_dc
@@ -3294,13 +3351,27 @@ private theorem pick_prefill_kv_spec
           cases r2 with
           | Ok res => simp only [WP.spec_ok]; exact hr2
           | Err _ => simp only [WP.spec_ok]
-    · -- A backward's square tile, or 64 keys where the square does not fit and the family takes them.
+    · -- Backward: Hopper/Blackwell try 128 keys then 64; `mma.sync` tries square then 64.
       simp only [↓reduceIte]
+      have hfam :
+          (match facts.family with
+           | .AmpereAdaMmaSync => ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync, block_q)
+           | .HopperWgmmaTma => ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma, 128#u32)
+           | .BlackwellTcgen05Tmem => ok (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem, 128#u32)
+           | .BlackwellConsumerMmaTma => ok (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma, block_q)) ⦃ q =>
+            q.1 = facts.family ⦄ := by
+        cases facts.family <;> simp [WP.spec_ok]
+      apply attn_spec_bind_prod2 hfam
+      intro nif first_kv hnif
+      dsimp only at hnif
+      have hfeq : ({ facts with family := nif } : codegen.legalize.NvidiaTargetFacts) = facts := by
+        cases facts; cases hnif; rfl
+      rw [hfeq]
       step as ⟨r, hr⟩
       cases r with
       | Ok res => simp only [WP.spec_ok]; exact hr
       | Err _ =>
-        by_cases h64 : block_q = 64#u32
+        by_cases h64 : first_kv = 64#u32
         · simp only [h64, ↓reduceIte, WP.spec_ok]
         · simp only [h64, ↓reduceIte]
           step as ⟨r1, hr1⟩
@@ -4282,15 +4353,54 @@ private theorem pick_qsa_tc_spec
     subst hbq hbkv
     exact (WP.spec_ok _).mpr ⟨hs1, hok⟩
   | none =>
-    step as ⟨o1, ho1⟩
-    cases o1 with
-    | some t =>
-      rcases t with ⟨bq, bkv, sm, tm⟩
-      dsimp only at ho1
-      change ok (some (1#u32, bq, bkv, sm, tm)) ⦃ _ ⦄
-      rw [WP.spec_ok]
-      exact ⟨by dsimp only; decide, by simpa using ho1⟩
-    | none => simp only [WP.spec_ok]
+    have h1 :
+        (do
+          let o1 ← codegen.attention.plan.pick_qsa_tc_tile req facts is_bwd 1#u32
+          match o1 with
+          | none => ok none
+          | some t =>
+            let (bq, bkv, smem, tmem) := t
+            ok (some (1#u32, bq, bkv, smem, tmem))) ⦃ o =>
+          match o with
+          | none => True
+          | some t =>
+            1 ≤ t.1.val ∧
+            (req.dtype = .Bf16 ∨ req.dtype = .F16) ∧
+            16 ≤ req.head_dim.val ∧ req.head_dim.val ≤ 256 ∧ req.head_dim.val % 16 = 0 ∧
+            req.head_dim = req.value_dim ∧
+            (t.2.1.val = 64 ∨ (facts.family = .BlackwellTcgen05Tmem ∧ is_bwd = false ∧ t.2.1.val = 128)) ∧
+            (t.2.2.1.val = 16 ∨ t.2.2.1.val = 32 ∨ t.2.2.1.val = 64) ∧
+            (is_bwd = true → (facts.family = .BlackwellTcgen05Tmem ∨ facts.family = .HopperWgmmaTma) → t.2.2.1.val = 64) ∧
+            t.2.2.2.1.val = qsaTcSmemBytes facts.family is_bwd req.has_doc_ids req.dtype t.2.1.val t.2.2.1.val req.head_dim.val t.1.val ∧
+            t.2.2.2.1.val ≤ facts.max_smem_bytes.val ∧
+            t.2.2.2.2.val ≤ facts.max_tmem_columns.val ∧ t.2.2.2.2.val ≤ 512 ∧
+            (facts.family = .BlackwellTcgen05Tmem →
+              (is_bwd = false → t.2.2.1.val + req.head_dim.val ≤ t.2.2.2.2.val) ∧
+              (is_bwd = true → req.head_dim.val + max t.2.2.1.val req.head_dim.val ≤ t.2.2.2.2.val)) ⦄ := by
+      step as ⟨o1, ho1⟩
+      cases o1 with
+      | some t =>
+        rcases t with ⟨bq, bkv, sm, tm⟩
+        dsimp only at ho1
+        change ok (some (1#u32, bq, bkv, sm, tm)) ⦃ _ ⦄
+        rw [WP.spec_ok]
+        exact ⟨by dsimp only; decide, by simpa using ho1⟩
+      | none => simp only [WP.spec_ok]
+    by_cases hgt2 : full > 2#u32
+    · simp only [hgt2, ↓reduceIte]
+      step as ⟨o2, ho2⟩
+      cases o2 with
+      | some t =>
+        rcases t with ⟨bq, bkv, sm, tm⟩
+        dsimp only at ho2
+        apply WP.spec_bind (deepen_qsa_spec req facts is_bwd 2#u32 bq bkv sm tm (by decide) ho2)
+        rintro ⟨s', bq', bkv', sm', tm'⟩ ⟨hs1, hbq, hbkv, hok⟩
+        dsimp only at hbq hbkv
+        subst hbq hbkv
+        exact (WP.spec_ok _).mpr ⟨hs1, hok⟩
+      | none => exact h1
+    · simp only [hgt2, ↓reduceIte]
+      exact h1
 
 set_option maxHeartbeats 800000 in
 /-- The splits of a decode kernel: as many as were asked for, one where nothing is merged, and never more than a launch
@@ -4949,16 +5059,43 @@ private theorem pick_prefill_spec
     · simp only [Bool.false_eq_true, ↓reduceIte]
       exact pick_prefill_staged_spec req facts false 0#u32 (fun _ => rfl)
     · simp only [↓reduceIte]
-      apply WP.spec_bind (pick_prefill_staged_spec req facts true 64#u32 (fun h => absurd h (by decide)))
-      intro r hr
-      cases r with
-      | Ok _ => simp only [WP.spec_ok]; exact hr
-      | Err _ =>
-        apply WP.spec_bind (pick_prefill_staged_spec req facts true 32#u32 (fun h => absurd h (by decide)))
-        intro r1 hr1
-        cases r1 with
-        | Ok _ => simp only [WP.spec_ok]; exact hr1
-        | Err _ => simp only [WP.spec_ok]
+      have hfam :
+          (match facts.family with
+           | .AmpereAdaMmaSync => ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync, false)
+           | .HopperWgmmaTma => ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma, false)
+           | .BlackwellTcgen05Tmem => ok (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem, true)
+           | .BlackwellConsumerMmaTma => ok (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma, false)) ⦃ q =>
+            q.1 = facts.family ⦄ := by
+        cases facts.family <;> simp [WP.spec_ok]
+      apply attn_spec_bind_prod2 hfam
+      intro nif is_bw hnif
+      dsimp only at hnif
+      have hfeq : ({ facts with family := nif } : codegen.legalize.NvidiaTargetFacts) = facts := by
+        cases facts; cases hnif; rfl
+      rw [hfeq]
+      cases is_bw
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        apply WP.spec_bind (pick_prefill_staged_spec req facts true 64#u32 (fun h => absurd h (by decide)))
+        intro r hr
+        cases r with
+        | Ok _ => simp only [WP.spec_ok]; exact hr
+        | Err _ =>
+          apply WP.spec_bind (pick_prefill_staged_spec req facts true 32#u32 (fun h => absurd h (by decide)))
+          intro r1 hr1
+          cases r1 with
+          | Ok _ => simp only [WP.spec_ok]; exact hr1
+          | Err _ => simp only [WP.spec_ok]
+      · simp only [↓reduceIte]
+        apply WP.spec_bind (pick_prefill_staged_spec req facts true 128#u32 (fun h => absurd h (by decide)))
+        intro r hr
+        cases r with
+        | Ok _ => simp only [WP.spec_ok]; exact hr
+        | Err _ =>
+          apply WP.spec_bind (pick_prefill_staged_spec req facts true 64#u32 (fun h => absurd h (by decide)))
+          intro r1 hr1
+          cases r1 with
+          | Ok _ => simp only [WP.spec_ok]; exact hr1
+          | Err _ => simp only [WP.spec_ok]
 
 /-- Whether tensor cores take a decode (`tensor_cores_take_decode`) is decided without failing. -/
 @[step]

@@ -604,27 +604,244 @@ fn attention_work_with_grid(
     Some(work)
 }
 
+/// The tiles of queries each tile of `block_kv` keys of a prefill backward walks, as its kernel bounds them.
+fn prefill_query_tiles(req: &AttentionPlanRequest, block_q: u32, block_kv: u32) -> Vec<u64> {
+    let (seq_q, seq_kv, block_q, block_kv) =
+        (u64::from(req.seq_q), u64::from(req.seq_kv), u64::from(block_q), u64::from(block_kv));
+    (0..seq_kv.div_ceil(block_kv))
+        .map(|tile| {
+            let first = tile * block_kv;
+            let (start, end) = match req.mask {
+                AttentionMask::Full => (0, seq_q),
+                AttentionMask::Causal => (first / block_q * block_q, seq_q),
+                AttentionMask::SlidingWindow { window_size } => {
+                    let start = first / block_q * block_q;
+                    let end = first.saturating_add(block_kv).saturating_add(u64::from(window_size)).saturating_sub(1).min(seq_q);
+                    (start, end)
+                }
+            };
+            end.saturating_sub(start).div_ceil(block_q)
+        })
+        .collect()
+}
+
+/// What a prefill backward of `plan` makes the device do: walks query tiles per key tile (× GQA ratio) issuing up to
+/// 5 contractions (`S`, `dP`, `dV`, `dK`, `dQ`), softmax exponentials, `P`/`dS` SMEM staging, and `dQ` reductions.
+fn backward_attention_work_with_grid(
+    req: &AttentionPlanRequest,
+    plan: &AttentionLaunchPlan,
+    grid_z: (u32, u32),
+) -> Option<Work> {
+    let makes = req.makes;
+    let walks_keys = !makes.key_grads && makes.query_grads;
+    let tiles = if walks_keys {
+        prefill_key_tiles(req, plan.block_q, plan.block_kv)
+    } else {
+        prefill_query_tiles(req, plan.block_q, plan.block_kv)
+    };
+    let gqa = if walks_keys { 1u64 } else { u64::from(plan.gqa_ratio.max(1)) };
+    let walked = (tiles.iter().sum::<u64>() * gqa) as f64;
+    let longest = (tiles.iter().copied().max().unwrap_or(0) * gqa) as f64;
+    let kv_heads = f64::from(req.batch) * f64::from(req.num_kv_heads) * f64::from(grid_z.1.max(1));
+    let q_heads = f64::from(req.batch) * f64::from(req.num_q_heads) * f64::from(grid_z.0.max(1));
+    let active_heads = if walks_keys { q_heads } else { kv_heads };
+    let (block_q, block_kv) = (f64::from(plan.block_q), f64::from(plan.block_kv));
+    let (head_cols, value_cols) = (f64::from(plan.head_dim), f64::from(plan.value_dim));
+    let element = f64::from(req.dtype.element_bits()) / 8.0;
+    let grad_elem = if req.split_grads { 4.0 } else { element };
+    // Contraction widths per (block_q * block_kv) tile: S (D) + dP (Dv) + dV (Dv) + dK (D) + dQ (D).
+    let score_widths = head_cols + value_cols * if req.split_grads { 2.0 } else { 1.0 };
+    let key_widths = if makes.key_grads {
+        head_cols + value_cols * if req.split_grads { 2.0 } else { 1.0 }
+    } else {
+        0.0
+    };
+    let dq_widths = if makes.query_grads && (walks_keys || makes.adds_query_grads) {
+        head_cols
+    } else {
+        0.0
+    };
+    let total_widths = score_widths + key_widths + dq_widths;
+    let mut work = products_of(req.dtype, 2.0 * walked * block_q * block_kv * total_widths * active_heads)?;
+    let scores = walked * block_q * block_kv * active_heads;
+    let stage_bytes = if walks_keys {
+        block_kv * (head_cols + value_cols) * element
+    } else {
+        block_q * (head_cols * element + value_cols * grad_elem)
+    };
+    let kv_bytes = f64::from(req.seq_kv) * (head_cols + value_cols) * element * kv_heads;
+    let q_bytes = f64::from(req.seq_q) * (head_cols * element + value_cols * grad_elem) * q_heads;
+    let dq_writes = if walks_keys {
+        // Query-stationary dQ writes each query row once without global atomics.
+        f64::from(req.seq_q) * f64::from(req.head_dim) * 4.0 * q_heads
+    } else if makes.query_grads && makes.adds_query_grads {
+        // Each walked query tile reduces `block_q * head_dim` FP32 words into `dQ` (read + write).
+        2.0 * walked * block_q * f64::from(req.head_dim) * 4.0 * kv_heads
+    } else {
+        0.0
+    };
+    let dk_dv_writes = if makes.key_grads {
+        f64::from(req.seq_kv) * f64::from(req.head_dim + req.value_dim) * 4.0 * kv_heads
+    } else {
+        0.0
+    };
+    work.exponentials = scores;
+    work.operations = 7.0 * scores;
+    work.conversions = 2.0 * scores;
+    work.device_bytes = kv_bytes + q_bytes + dk_dv_writes + dq_writes + 2.0 * f64::from(req.seq_q) * q_heads * 4.0;
+    work.l2_bytes = walked * stage_bytes * active_heads
+        + if walks_keys { q_bytes } else { kv_bytes }
+        + dk_dv_writes
+        + dq_writes;
+    let p_stage_bytes = if walks_keys {
+        block_q * block_kv * element
+    } else if makes.query_grads {
+        2.0 * block_q * block_kv * element
+    } else {
+        0.0
+    };
+    let consumers = f64::from(match plan.family {
+        NvidiaIsaFamily::HopperWgmmaTma => crate::codegen::attention::plan::hopper_bwd_consumers(
+            walks_keys,
+            crate::codegen::attention::plan::wide_heads(req.dtype, plan.head_dim, plan.value_dim),
+            plan.block_kv,
+        ),
+        _ => 1,
+    });
+    work.shared_bytes = walked * (stage_bytes + p_stage_bytes + consumers * stage_bytes) * active_heads
+        + if walks_keys { q_bytes } else { kv_bytes };
+    work.kernels = 1.0;
+    let mmas_per_step = 2.0
+        + if makes.key_grads { 2.0 } else { 0.0 }
+        + if makes.query_grads && (walks_keys || makes.adds_query_grads) { 1.0 } else { 0.0 };
+    let waited = Chain {
+        products: longest * mmas_per_step,
+        columns: longest * (2.0 * block_kv + key_widths + dq_widths),
+        barriers: longest,
+        ..Chain::default()
+    };
+    let ring = (tiles.iter().copied().max().unwrap_or(0) * gqa).min(u64::from(plan.stages));
+    work.chains = vec![match u32::try_from(ring).ok().and_then(NonZeroU32::new) {
+        Some(stages) if stages.get() > 1 => {
+            Chain { copies: longest, copy_bytes: longest * stage_bytes, stages, ..waited }
+        }
+        _ => Chain { whole_copies: longest, whole_copy_bytes: longest * stage_bytes, ..waited },
+    }];
+    Some(work)
+}
+
 fn attention_launch_geometry_with_grid(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
     grid_z: (u32, u32),
     facts: &NvidiaTargetFacts,
 ) -> Option<(Work, (i64, i64, u32, u32))> {
-    if req.kind != AttentionScheduleKind::PrefillForward {
-        return None;
-    }
-    let work = attention_work_with_grid(req, plan, grid_z)?;
-    let programs = i64::from(req.seq_q.div_ceil(plan.block_q))
-        * i64::from(req.batch)
-        * i64::from(req.num_q_heads)
-        * i64::from(grid_z.0.max(1))
-        * i64::from(plan.cluster_ctas.max(1))
-        * i64::from(forward_part_ctas(plan.family, req.dtype, req.values_in_key, req.staged_key_bytes, plan.block_q, plan.block_kv, plan.value_dim));
+    let (work, programs) = match req.kind {
+        AttentionScheduleKind::PrefillForward => {
+            let work = attention_work_with_grid(req, plan, grid_z)?;
+            let programs = i64::from(req.seq_q.div_ceil(plan.block_q))
+                * i64::from(req.batch)
+                * i64::from(req.num_q_heads)
+                * i64::from(grid_z.0.max(1))
+                * i64::from(plan.cluster_ctas.max(1))
+                * i64::from(forward_part_ctas(
+                    plan.family,
+                    req.dtype,
+                    req.values_in_key,
+                    req.staged_key_bytes,
+                    plan.block_q,
+                    plan.block_kv,
+                    plan.value_dim,
+                ));
+            (work, programs)
+        }
+        AttentionScheduleKind::PrefillBackward
+            if !crate::codegen::attention::plan::delta_of_output(true, req.makes) =>
+        {
+            let work = backward_attention_work_with_grid(req, plan, grid_z)?;
+            let walks_keys = !req.makes.key_grads && req.makes.query_grads;
+            let programs = if walks_keys {
+                i64::from(req.seq_q.div_ceil(plan.block_q))
+                    * i64::from(req.batch)
+                    * i64::from(req.num_q_heads)
+                    * i64::from(grid_z.0.max(1))
+            } else {
+                let split_ctas = if plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
+                    && crate::codegen::attention::plan::splits_key_tile(
+                        plan.block_kv,
+                        plan.head_dim,
+                        plan.value_dim,
+                        req.makes.key_grads,
+                    )
+                {
+                    2i64
+                } else {
+                    1i64
+                };
+                i64::from(req.seq_kv.div_ceil(plan.block_kv))
+                    * split_ctas
+                    * i64::from(req.batch)
+                    * i64::from(req.num_kv_heads)
+                    * i64::from(grid_z.1.max(1))
+            };
+            (work, programs)
+        }
+        _ => return None,
+    };
     let by_threads = facts.resident_threads / plan.threads_per_block.max(1);
     let by_memory = facts.max_smem_bytes / plan.smem_bytes.max(1);
     let by_tmem = facts.max_tmem_columns.checked_div(plan.tmem_columns).unwrap_or(u32::MAX);
     let resident = i64::from(by_threads.min(by_memory).min(by_tmem).max(1));
     Some((work, (programs, resident, plan.threads_per_block, plan.smem_bytes)))
+}
+
+/// Compares one-pass backward (`dK, dV, dQ` with global `dQ` reductions) against two-pass backward (`dK, dV` walk
+/// without `dQ` adds + query-stationary `dQ` walk without global atomics) on the shared CM02 cost model (`R10`).
+pub fn prefers_two_pass_backward(
+    req: AttentionPlanRequest,
+    grid_z: (u32, u32),
+    facts: &NvidiaTargetFacts,
+) -> Result<bool, AttentionPlanError> {
+    if req.kind != AttentionScheduleKind::PrefillBackward || !req.makes.key_grads || !req.makes.query_grads {
+        return Ok(false);
+    }
+    let one_pass_req = AttentionPlanRequest {
+        makes: crate::codegen::attention::plan::BackwardMakes { adds_query_grads: true, ..req.makes },
+        ..req
+    };
+    let dkv_only_req = AttentionPlanRequest {
+        makes: crate::codegen::attention::plan::BackwardMakes { adds_query_grads: false, ..req.makes },
+        ..req
+    };
+    let dq_only_req = AttentionPlanRequest {
+        makes: crate::codegen::attention::plan::BackwardMakes {
+            key_grads: false,
+            query_grads: true,
+            delta_of_output: false,
+            adds_query_grads: false,
+        },
+        ..req
+    };
+    let Ok((r_one, p_one)) = cheapest_attention_request_with_admit(one_pass_req, grid_z, facts, |_| Ok(())) else {
+        return Ok(false);
+    };
+    let Ok((r_dkv, p_dkv)) = cheapest_attention_request_with_admit(dkv_only_req, grid_z, facts, |_| Ok(())) else {
+        return Ok(false);
+    };
+    let Ok((r_dq, p_dq)) = cheapest_attention_request_with_admit(dq_only_req, grid_z, facts, |_| Ok(())) else {
+        return Ok(false);
+    };
+    let (Some((w_one, l_one)), Some((w_dkv, l_dkv)), Some((w_dq, l_dq))) = (
+        attention_launch_geometry_with_grid(&r_one, &p_one, grid_z, facts),
+        attention_launch_geometry_with_grid(&r_dkv, &p_dkv, grid_z, facts),
+        attention_launch_geometry_with_grid(&r_dq, &p_dq, grid_z, facts),
+    ) else {
+        return Ok(false);
+    };
+    let t_one = quoted(facts, "attention", w_one, l_one).map_err(AttentionPlanError::Legalize)?;
+    let t_two = quoted(facts, "attention", w_dkv, l_dkv).map_err(AttentionPlanError::Legalize)?
+        + quoted(facts, "attention", w_dq, l_dq).map_err(AttentionPlanError::Legalize)?;
+    Ok(t_two < t_one)
 }
 
 /// Predicted seconds of a prefill forward launch of `plan`, which `facts`' planner derived for `req`. `None` for the other
@@ -684,7 +901,24 @@ fn effective_attention_plan(
     req: AttentionPlanRequest,
     facts: NvidiaTargetFacts,
 ) -> Result<AttentionLaunchPlan, AttentionPlanError> {
-    let mut plan = derive_attention_plan(req, facts)?;
+    let mut norm_req = req;
+    if matches!(
+        req.kind,
+        AttentionScheduleKind::PrefillForward | AttentionScheduleKind::PrefillBackward
+    ) && req.requested_block_q > 0
+        && req.requested_block_kv > 0
+        && req.requested_stages > 0
+        && req.num_kv_heads > 0
+        && req.num_q_heads.is_multiple_of(req.num_kv_heads)
+    {
+        let forward = matches!(req.kind, AttentionScheduleKind::PrefillForward);
+        let gqa = req.num_q_heads / req.num_kv_heads;
+        let cap = max_walked_tiles_for_mask(forward, req.mask, req.requested_block_q, req.requested_block_kv, gqa);
+        if norm_req.requested_stages > cap {
+            norm_req.requested_stages = cap;
+        }
+    }
+    let mut plan = derive_attention_plan(norm_req, facts)?;
     if matches!(
         req.kind,
         AttentionScheduleKind::PrefillForward | AttentionScheduleKind::PrefillBackward
@@ -697,7 +931,7 @@ fn effective_attention_plan(
                     requested_block_q: plan.block_q,
                     requested_block_kv: plan.block_kv,
                     requested_stages: cap,
-                    ..req
+                    ..norm_req
                 },
                 facts,
             )?;
@@ -733,13 +967,16 @@ fn rank_prefill_attention_tiles(
         Err(err) => Some(err),
     };
     let asked = |asked: u32, all: &[u32]| if asked > 0 { vec![asked] } else { all.to_vec() };
-    let block_kvs: Vec<u32> = (16..=256).step_by(16).collect();
+    let is_bwd = matches!(req.kind, AttentionScheduleKind::PrefillBackward);
+    let q_candidates: &[u32] = if is_bwd { &[32, 64, 128] } else { &[64, 128, 256] };
+    let block_kvs: Vec<u32> = if is_bwd { vec![32, 64, 128] } else { (16..=256).step_by(16).collect() };
     // The ranking chooses tiles; each tile's ring is as deep as the planner makes it (`pick_prefill_staged`), or as the
     // request asks. A depth searched here would follow the price's ring wherever shared memory allows: hundreds of stages
     // on a tile of 1 KiB, for a walk of one tile.
-    for block_q in asked(req.requested_block_q, &[64, 128, 256]) {
-        // A Hopper tile whose consumers' registers would not hold its part of the values spills; one asked for stays.
-        if req.requested_block_q == 0
+    for block_q in asked(req.requested_block_q, q_candidates) {
+        // A Hopper forward tile whose consumers' registers would not hold its part of the values spills; one asked for stays.
+        if !is_bwd
+            && req.requested_block_q == 0
             && matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma)
             && !hopper_rows_hold_values(block_q, req.value_dim)
         {
@@ -758,7 +995,7 @@ fn rank_prefill_attention_tiles(
     Ok(RankedAttentionTiles { own_err, tiles })
 }
 
-/// `req` with the prefill forward tile whose normalized plan has the lowest CM02 rank key among
+/// `req` with the prefill forward or backward tile whose normalized plan has the lowest CM02 rank key among
 /// legal plans accepted by `effective_attention_plan` and `admit`. `grid_z = (q_heads, kv_heads)`
 /// scales head counts and launch programs when a caller maps heads onto grid Z (e.g. `Bshd`).
 /// What `req` states stays (with `stages` normalized to `min(stages, most_tiles)` and
@@ -771,8 +1008,10 @@ pub fn cheapest_attention_request_with_admit(
     mut admit: impl FnMut(&AttentionLaunchPlan) -> Result<(), EmitError<AttentionPlanError>>,
 ) -> Result<(AttentionPlanRequest, AttentionLaunchPlan), EmitError<AttentionPlanError>> {
     let norm_grid = (grid_z.0.max(1), grid_z.1.max(1));
-    if req.kind != AttentionScheduleKind::PrefillForward
-        || (req.requested_block_q > 0 && req.requested_block_kv > 0 && req.requested_stages > 0)
+    if !matches!(
+        req.kind,
+        AttentionScheduleKind::PrefillForward | AttentionScheduleKind::PrefillBackward
+    ) || (req.requested_block_q > 0 && req.requested_block_kv > 0 && req.requested_stages > 0)
     {
         let plan = effective_attention_plan(req, *facts)?;
         admit(&plan)?;
@@ -2970,5 +3209,73 @@ mod tests {
         assert!(w_one_warp.operations < w_two_warps.operations);
         let best_sink = cheapest_row_spec(sink, 1024, 64, &tight).unwrap();
         assert!(row_plan_seconds(best_sink, 1024, 64, &tight).unwrap().is_finite());
+    }
+
+    #[test]
+    fn pinned_tile_caps_stages_before_deriving_plan_and_ranks_backward_tiles() {
+        let sm100 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let base = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillForward,
+            dtype: MmaDType::Bf16,
+            batch: 2,
+            seq_q: 2048,
+            seq_kv: 2048,
+            num_q_heads: 16,
+            num_kv_heads: 16,
+            head_dim: 128,
+            value_dim: 128,
+            page_size: 0,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            has_sinks: false,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: false,
+            keeps_probabilities: false,
+            staged_key_bytes: 0,
+            values_in_key: false,
+            makes: crate::codegen::attention::plan::GRADIENTS_MADE,
+            split_grads: false,
+            requested_block_q: 0,
+            requested_block_kv: 0,
+            requested_stages: 0,
+            requested_splits: 1,
+        };
+
+        // Pinned SM100 BF16 128x128 D=192 window=1 requesting 3 stages must cap stages to 1
+        // before derive_attention_plan rather than refusing SMEM at 3 stages.
+        let win1 = AttentionPlanRequest {
+            num_q_heads: 8,
+            num_kv_heads: 8,
+            head_dim: 192,
+            value_dim: 192,
+            mask: AttentionMask::SlidingWindow { window_size: 1 },
+            requested_block_q: 128,
+            requested_block_kv: 128,
+            requested_stages: 3,
+            ..base
+        };
+        let (_, win1_plan) = cheapest_attention_request_with_admit(win1, (1, 1), &sm100, |_| Ok(())).unwrap();
+        assert_eq!((win1_plan.block_q, win1_plan.block_kv, win1_plan.stages), (128, 128, 1));
+        assert!(win1_plan.smem_bytes <= sm100.max_smem_bytes);
+
+        // Hopper backward ranks non-square 64x128 alongside 64x64 and selects a valid plan.
+        let h100_bwd = AttentionPlanRequest { kind: AttentionScheduleKind::PrefillBackward, ..base };
+        let (h100_chosen, h100_plan) =
+            cheapest_attention_request_with_admit(h100_bwd, (1, 1), &sm90, |_| Ok(())).unwrap();
+        assert_eq!(h100_plan.block_q, 64);
+        assert!(matches!(h100_plan.block_kv, 64 | 128));
+        assert!(attention_plan_seconds(&h100_chosen, &h100_plan, &sm90).unwrap().is_some());
+        let _ = prefers_two_pass_backward(h100_bwd, (1, 1), &sm90).unwrap();
+
+        // Blackwell backward ranks 128x128 / 128x64 / 64x128 tiles.
+        let b200_bwd = AttentionPlanRequest { kind: AttentionScheduleKind::PrefillBackward, ..base };
+        let (b200_chosen, b200_plan) =
+            cheapest_attention_request_with_admit(b200_bwd, (1, 1), &sm100, |_| Ok(())).unwrap();
+        assert!(matches!(b200_plan.block_q, 64 | 128));
+        assert!(matches!(b200_plan.block_kv, 64 | 128));
+        assert!(attention_plan_seconds(&b200_chosen, &b200_plan, &sm100).unwrap().is_some());
+        let _ = prefers_two_pass_backward(b200_bwd, (1, 1), &sm100).unwrap();
     }
 }

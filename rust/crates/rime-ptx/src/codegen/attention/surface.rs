@@ -1055,7 +1055,9 @@ pub(super) fn emit_row_address(
 /// Emits what the surface reads before any row: the bias's pointers (`%rd_bias`, and `%rd_bias_aux` for a separable
 /// bias's columns or a band's origins), the fill (`%f_fill`, weighed by powers of 2) and the spans' pointers
 /// (`emit_span_pointers`).
-pub(super) fn emit_surface_setup(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+/// Emits the consumer-side surface pointers and constants (bias, bias grads, fill, LSE tail, dropout, cache)
+/// without span pointers, so warp-specialized Hopper kernels can keep these out of the producer's register budget.
+pub(super) fn emit_consumer_surface_setup(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     let pointer = |body: &mut Vec<String>, dst: &str, param: &str| {
         body.extend([format!("ld.param.u64 {dst}, [{param}];"), format!("cvta.to.global.u64 {dst}, {dst};")]);
     };
@@ -1151,6 +1153,10 @@ pub(super) fn emit_surface_setup(body: &mut Vec<String>, spec: &AttentionCodegen
         }
         body.push("mov.u32 %r_kv_reach, %r_seq_kv;".into());
     }
+}
+
+pub(super) fn emit_surface_setup(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+    emit_consumer_surface_setup(body, spec);
     emit_span_pointers(body, spec);
     if spec.surface.cache.is_some() {
         // The row's keys, none below 0 and at most what the cache holds; its queries are the last of them.
@@ -1325,7 +1331,7 @@ pub(super) fn emit_drop(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slo
 /// Emits the pointers that the spans read, at batch row `%r_batch`: `%rd_sf_start` and `%rd_sf_end` at its first query,
 /// `%rd_sf_qids` and `%rd_sf_kids` at its first query and key, `%rd_sf_bits` at its first word; `%r_sf_words` words a
 /// row, and `%r_sf_kv_last`, the last key.
-fn emit_span_pointers(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+pub(super) fn emit_span_pointers(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     let Some(spans) = spec.surface.spans else {
         return;
     };
