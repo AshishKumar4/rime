@@ -756,11 +756,11 @@ pub fn plan_attention_with_facts(
         // queries' rows take whole: `dQ` turned back by the queries' rotations, and of the bias's gradient a separable
         // bias's rows' sums; the walk of the queries of the call's two passes makes the rest (`bwd::two_passes`).
         || spec.direction == AttentionDirection::BackwardDq && (surface.dq_only || surface.delta)
-        // A deterministic call orders the key tiles' adds into `dQ` (and a separable bias's query terms); a bias's
-        // gradient that CTAs of several rows, heads or key tiles share has no order.
         // A deterministic call's adds into one word come in a fixed order: those of one CTA's warps in their order
-        // (`bwd::emit_ordered_columns`), and of CTAs only in their turns.
-        || surface.deterministic && surface.bias_grads && surface.bias.is_some_and(Bias::grads_meet_across_ctas)
+        // (`bwd::emit_ordered_columns`), and those of CTAs of several batch rows or heads in the order of the sum that
+        // follows them (`AttentionSurface::gathers_bias_grads`); a band the queries share takes the adds of several rows
+        // of a CTA into one word, which have none.
+        || surface.deterministic && surface.bias_grads && surface.bias.is_some_and(Bias::shared_by_queries)
         // Rows the batch rows choose and a table of pages each say where a row's keys lie; a cache takes one.
         || surface.cache.is_some_and(|cache| cache.sources && cache.pages.is_some())
         // The gate's, the query prologue's and the pullback's loads and stores are of 16-bit elements; a delta call's of
@@ -1279,6 +1279,8 @@ fn build_attention_formal_abi(
         )],
         None => Vec::new(),
     };
+    // The bias's first operand, among the arguments that `extra` follows them as.
+    let bias_at = (args.len() + extra.len()) as u8;
     extra.extend(bias_terms.iter().copied());
     if let Some(Bias::Band { origin_rows, .. }) = surface.bias {
         extra.push(buffer(i32_mask, &[own(origin_rows, batch), seq_q], None));
@@ -1287,8 +1289,14 @@ fn build_attention_formal_abi(
         roles.push(Role::DeviceArg(args.len() as u8));
         args.push(operand);
     }
-    // The bias's gradient: results laid out as its terms, each added into an operand of zeros that is its storage.
-    if surface.bias_grads {
+    // The bias's gradient: results laid out as its terms, each added into an operand of zeros that is its storage; or,
+    // where the call gathers it, rows of its terms in the launch's scratch (`gathered_bias_grads`).
+    let gathers = surface.gathers_bias_grads();
+    let mut scratch_specs = Vec::new();
+    if gathers {
+        roles.push(Role::Scratch(0));
+        scratch_specs.push(gathered_bias_grads(spec, bias_at));
+    } else if surface.bias_grads {
         for terms in &bias_terms {
             let ret = rets.len() as u8;
             roles.push(Role::DeviceRet(ret));
@@ -1349,7 +1357,7 @@ fn build_attention_formal_abi(
         roles.push(Role::DeviceArg(args.len() as u8));
         args.push(operand);
     }
-    if surface.bias_grads {
+    if surface.bias_grads && !gathers {
         let first = rets.len() - bias_terms.len();
         for (i, terms) in bias_terms.iter().enumerate() {
             aliases.push(AliasRule { arg_index: args.len() as u8, ret_index: (first + i) as u8, required: true });
@@ -1485,7 +1493,7 @@ fn build_attention_formal_abi(
         tma_expectations,
         arg_specs: args,
         ret_specs: rets,
-        scratch_specs: Vec::new(),
+        scratch_specs,
         allowed_aliases: aliases,
         zeroed_ret_indices: Vec::new(),
         required_block: [threads_per_block, 1, 1],
@@ -1496,6 +1504,186 @@ fn build_attention_formal_abi(
         starts: Default::default(),
         ptx_blake3: [0u8; 32],
     })
+}
+
+/// The scratch a backward gathers its bias's gradient in (`AttentionSurface::gathers_bias_grads`): `f32`, a row of the
+/// bias's terms for each batch row and query head, `[B * Hq, ..]` (`surface::emit_row_terms`), its keys' `Skv`, a dense
+/// bias's `Sq x Skv` or a band's `Sq|1 x width` (the width its operand, argument `bias_at`, holds). Each factor of its
+/// size is an operand's extent, as a result's are: a launch before zeroes it and the launch only adds into it.
+pub fn gathered_bias_grads(spec: &AttentionCodegenSpec, bias_at: u8) -> crate::codegen::abi::FormalScratchSpec {
+    use crate::codegen::abi::{FormalScratchSpec, ScratchFactor};
+
+    let (q, k) = (0u8, 1u8);
+    // `[B, Sq, Hq, D]` queries hold a batch row's heads apart from it, its queries between; `[BH, Sq, D]` both first.
+    let (rows, queried) = if spec.surface.layout == AttentionLayout::Bshd {
+        (vec![ScratchFactor::ArgDim { arg: q, dim: 0 }, ScratchFactor::ArgDim { arg: q, dim: 2 }], ScratchFactor::ArgDims { arg: q, first: 0, count: 3 })
+    } else {
+        (vec![ScratchFactor::ArgDim { arg: q, dim: 0 }], ScratchFactor::ArgDims { arg: q, first: 0, count: 2 })
+    };
+    let (keys, width) = (ScratchFactor::ArgDim { arg: k, dim: 1 }, ScratchFactor::ArgDim { arg: bias_at, dim: 3 });
+    let factors = match spec.surface.bias {
+        Some(Bias::Key { .. }) => [rows, vec![keys]].concat(),
+        Some(Bias::Dense { .. }) => vec![queried, keys],
+        Some(Bias::Band { queries: true, .. }) => vec![queried, width],
+        Some(Bias::Band { queries: false, .. }) => [rows, vec![width]].concat(),
+        Some(Bias::Separable) | None => rows,
+    };
+    let mut size_factors = [ScratchFactor::One; 4];
+    for (at, factor) in std::iter::once(ScratchFactor::Fixed(4)).chain(factors).enumerate() {
+        size_factors[at] = factor;
+    }
+    // Its start aligns 16 bytes, by which a row's adds of four terms at once find their phase (`surface::emit_bias_grad_points`).
+    FormalScratchSpec { min_align: 16, size_factors, needs_initialized: true, writes_output: true }
+}
+
+/// The launch after a backward that gathers its bias's gradient (`AttentionSurface::gathers_bias_grads`): each term of the
+/// gradient, from its storage's zeros (`ptr_init`, whose memory the result `ptr_out` is), plus that term of each batch
+/// row and query head that shares it, in their order, from the backward's scratch (`ptr_gathered`, the launch's:
+/// `gathered_bias_grads`). Of `batch` batch rows of `heads` query heads, each `queries` rows (a dense bias's and a band's
+/// of each query, else one) of `terms` terms; the gradient a tensor of `dims`, as the call lays it out. A block takes a
+/// row of the result (`[q, h, b]` its grid), its threads its terms side by side, each adding the rows that share its
+/// term one after another.
+pub fn emit_gathered_bias_sum(
+    bias: Bias,
+    (batch, heads): (u32, u32),
+    (queries, terms): (u32, u32),
+    dims: &[u64],
+    target_sm: TargetSm,
+) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
+    use crate::codegen::abi::{
+        AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, FormalScratchSpec, GridDimRule,
+        ScalarParamRule, dtype_bit,
+    };
+    use crate::codegen::tma::BufferDType;
+
+    let (rows, by_head) = match bias {
+        Bias::Key { rows, heads } | Bias::Dense { rows, heads } | Bias::Band { rows, heads, .. } => (rows, heads),
+        Bias::Separable => (true, true),
+    };
+    let (own_rows, own_heads) = (if rows { batch } else { 1 }, if by_head { heads } else { 1 });
+    let (shared_rows, shared_heads) = (if rows { 1 } else { batch }, if by_head { 1 } else { heads });
+    let count = u64::from(own_rows) * u64::from(own_heads) * u64::from(queries) * u64::from(terms);
+    if dims.is_empty() || dims.len() > 5 || dims.iter().product::<u64>() != count {
+        return Err(AttentionPlanError::InvalidDimensions.into());
+    }
+    let facts = NvidiaTargetFacts::for_sm(target_sm).map_err(AttentionPlanError::Legalize)?;
+    let threads = terms.next_multiple_of(32).min(256);
+    // Bytes from a row of `terms` to the next, from a head's rows to the next head's, and from a batch row's to the next.
+    let row_bytes = 4 * u64::from(terms);
+    let (head_bytes, batch_bytes) = (row_bytes * u64::from(queries), row_bytes * u64::from(queries) * u64::from(heads));
+    let mut body = Vec::new();
+    for (register, param) in [("%rd_init", "ptr_init"), ("%rd_out", "ptr_out"), ("%rd_gathered", "ptr_gathered")] {
+        body.extend([format!("ld.param.u64 {register}, [{param}];"), format!("cvta.to.global.u64 {register}, {register};")]);
+    }
+    body.extend([
+        "mov.u32 %r_q, %ctaid.x;".into(),
+        "mov.u32 %r_h, %ctaid.y;".into(),
+        "mov.u32 %r_b, %ctaid.z;".into(),
+        // The result's row, `(b * Ho + h) * Q + q`, and the first of the gathered rows that share it.
+        format!("mad.lo.u32 %r_row, %r_b, {own_heads}, %r_h;"),
+        format!("mad.lo.u32 %r_row, %r_row, {queries}, %r_q;"),
+        format!("mul.wide.u32 %rd_row, %r_row, {row_bytes};"),
+        "add.u64 %rd_out, %rd_out, %rd_row;".into(),
+        "add.u64 %rd_init, %rd_init, %rd_row;".into(),
+        format!("mov.u32 %r_gb, {};", if rows { "%r_b" } else { "0" }),
+        format!("mov.u32 %r_gh, {};", if by_head { "%r_h" } else { "0" }),
+        format!("mad.lo.u32 %r_row, %r_gb, {heads}, %r_gh;"),
+        format!("mad.lo.u32 %r_row, %r_row, {queries}, %r_q;"),
+        format!("mul.wide.u32 %rd_row, %r_row, {row_bytes};"),
+        "add.u64 %rd_gathered, %rd_gathered, %rd_row;".into(),
+        "mov.u32 %r_col, %tid.x;".into(),
+        "L_COLUMN:".into(),
+        format!("setp.ge.u32 %p_done, %r_col, {terms};"),
+        "@%p_done bra L_EXIT;".into(),
+        "mul.wide.u32 %rd_col, %r_col, 4;".into(),
+        "add.u64 %rd_g, %rd_gathered, %rd_col;".into(),
+        "mov.f32 %f_sum, 0f00000000;".into(),
+        // The batch rows that share the term, then each one's heads that do.
+        "mov.u32 %r_i, 0;".into(),
+        "L_ROWS:".into(),
+        "mov.u64 %rd_gh, %rd_g;".into(),
+        "mov.u32 %r_j, 0;".into(),
+        "L_HEADS:".into(),
+        "ld.global.f32 %f_v, [%rd_gh];".into(),
+        "add.f32 %f_sum, %f_sum, %f_v;".into(),
+        format!("add.u64 %rd_gh, %rd_gh, {head_bytes};"),
+        "add.u32 %r_j, %r_j, 1;".into(),
+        format!("setp.lt.u32 %p_more, %r_j, {shared_heads};"),
+        "@%p_more bra L_HEADS;".into(),
+        format!("add.u64 %rd_g, %rd_g, {batch_bytes};"),
+        "add.u32 %r_i, %r_i, 1;".into(),
+        format!("setp.lt.u32 %p_more, %r_i, {shared_rows};"),
+        "@%p_more bra L_ROWS;".into(),
+        "add.u64 %rd_g, %rd_init, %rd_col;".into(),
+        "ld.global.f32 %f_v, [%rd_g];".into(),
+        "add.f32 %f_sum, %f_v, %f_sum;".into(),
+        "add.u64 %rd_g, %rd_out, %rd_col;".into(),
+        "st.global.f32 [%rd_g], %f_sum;".into(),
+        format!("add.u32 %r_col, %r_col, {threads};"),
+        "bra L_COLUMN;".into(),
+        "L_EXIT:".into(),
+        "ret;".into(),
+    ]);
+    let pointer = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
+    let kernel = PtxKernel {
+        name: format!("rime_attn_bias_sum_{}", if rows { if by_head { "own" } else { "heads" } } else if by_head { "rows" } else { "all" }),
+        params: vec![pointer("ptr_init"), pointer("ptr_out"), pointer("ptr_gathered")],
+        directives: KernelDirectives { reqntid: Some([threads, 1, 1]), ..KernelDirectives::default() },
+        extern_shared_sym: None,
+        reg_decls: vec![
+            PtxRegDecl::named(PtxType::Pred, &["%p_done", "%p_more"]),
+            PtxRegDecl::named(PtxType::U32, &["%r_q", "%r_h", "%r_b", "%r_row", "%r_gb", "%r_gh", "%r_col", "%r_i", "%r_j"]),
+            PtxRegDecl::named(PtxType::U64, &["%rd_init", "%rd_out", "%rd_gathered", "%rd_row", "%rd_col", "%rd_g", "%rd_gh"]),
+            PtxRegDecl::named(PtxType::F32, &["%f_sum", "%f_v"]),
+        ],
+        body: body.into(),
+    };
+    let gradient = FormalBufferSpec {
+        dtype_mask: dtype_bit(BufferDType::F32),
+        rank: Some(dims.len() as u8),
+        dims: std::array::from_fn(|dim| dims.get(dim).map_or(DimConstraint::AnyPos, |extent| DimConstraint::Fixed(*extent))),
+        same_dtype_as_arg: None,
+    };
+    let gathered = 4 * u64::from(batch) * u64::from(heads) * u64::from(queries) * u64::from(terms);
+    let param_roles = vec![FormalParamRole::DeviceArg(0), FormalParamRole::DeviceRet(0), FormalParamRole::Scratch(0)];
+    let abi = FormalKernelAbi {
+        scalar_rules: vec![ScalarParamRule::Any; param_roles.len()],
+        param_roles,
+        tma_expectations: Vec::new(),
+        arg_specs: vec![gradient],
+        ret_specs: vec![gradient],
+        scratch_specs: vec![FormalScratchSpec::fixed(16, gathered, true, false)],
+        allowed_aliases: vec![AliasRule { arg_index: 0, ret_index: 0, required: true }],
+        zeroed_ret_indices: Vec::new(),
+        required_block: [threads, 1, 1],
+        required_cluster: [1; 3],
+        grid_rules: [GridDimRule::Fixed(queries), GridDimRule::Fixed(own_heads), GridDimRule::Fixed(own_rows)],
+        smem_bytes: 0,
+        subbyte_fp4: false,
+        starts: Default::default(),
+        ptx_blake3: [0; 32],
+    };
+    let request = IsaRequest {
+        target_sm,
+        // It multiplies nothing.
+        mma_dtype: MmaDType::Bf16,
+        tile_m: 16,
+        tile_n: 8,
+        tile_k: 16,
+        stages: 1,
+        smem_bytes: 0,
+        tmem_columns: 0,
+        threads_per_block: threads,
+        cluster_ctas: 1,
+        allow_nonportable_cluster: false,
+        uses_tma: false,
+        uses_mma: false,
+        uses_cta_group_2: false,
+        uses_clc: false,
+        uses_pdl: false,
+    };
+    let plan = legalize_nvidia_request_with_facts(request, facts).map_err(AttentionPlanError::Legalize)?;
+    certify_kernel(Emitter::AttentionBackward, facts, plan, 0, kernel, abi)
 }
 
 pub(super) fn attention_params(spec: &AttentionCodegenSpec, uses_tma: bool) -> Vec<PtxParam> {
@@ -9412,6 +9600,116 @@ mod tests {
             },
             kv_head_major_pages: true,
         }).is_err());
+    }
+
+    /// A backward spec of `bias`, deterministic, on `[B, S, H, D]` operands of 4 query heads over 2 of the keys, heads of
+    /// 64 and tiles of 64.
+    fn deterministic_of(target_sm: TargetSm, direction: AttentionDirection, bias: Bias) -> AttentionCodegenSpec {
+        let family = NvidiaTargetFacts::for_sm(target_sm).unwrap().family;
+        AttentionCodegenSpec {
+            symbol: "gathers".into(),
+            target_sm,
+            direction,
+            dtype: MmaDType::Bf16,
+            block_q: 64,
+            block_kv: 64,
+            head_dim: 64,
+            value_dim: 64,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: 2,
+            swizzle: crate::codegen::gemm::derive_gemm_swizzle(family, MmaDType::Bf16, 64),
+            surface: AttentionSurface {
+                layout: AttentionLayout::Bshd,
+                heads: 4,
+                bias: Some(bias),
+                bias_grads: true,
+                deterministic: true,
+                ..AttentionSurface::default()
+            },
+            kv_splits: 1,
+            packed_heads: 1,
+        }
+    }
+
+    /// A deterministic backward of a bias that batch rows or heads share gathers each one's part of its gradient in its
+    /// launch's scratch, a row of the bias's terms for each batch row and query head (`AttentionSurface::
+    /// gathers_bias_grads`), in both passes, and takes no result of it; a band that the queries share still adds the
+    /// rows of a CTA into one place in no order.
+    #[test]
+    fn a_deterministic_backward_gathers_a_shared_bias_gradient() {
+        use crate::codegen::abi::FormalParamRole;
+        use crate::codegen::tma::{BufferContract, BufferDType};
+
+        let (batch, seq_q, seq_kv) = (3u64, 96u64, 80u64);
+        let rows = |seq: u64, heads: u64| BufferContract { dtype: BufferDType::Bf16, rank: 4, dims: [batch, seq, heads, 64, 0] };
+        // The queries and keys, then the band's terms in every other argument's place, whose width the band's span reads.
+        let band = BufferContract { dtype: BufferDType::F32, rank: 4, dims: [1, 4, seq_q, 48, 0] };
+        let operands = |args: usize| [vec![rows(seq_q, 4), rows(seq_kv, 2)], vec![band; args - 2]].concat();
+        let forms = [
+            (Bias::Key { rows: false, heads: true }, seq_kv),
+            (Bias::Key { rows: true, heads: false }, seq_kv),
+            (Bias::Dense { rows: false, heads: false }, seq_q * seq_kv),
+            (Bias::Band { width: 48, rows: false, heads: true, queries: true, origin_rows: false }, seq_q * 48),
+        ];
+        for target_sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a] {
+            for (bias, terms) in forms {
+                for (direction, results) in [(AttentionDirection::BackwardDq, 1), (AttentionDirection::BackwardDkvDq, 2)] {
+                    let spec = deterministic_of(target_sm, direction, bias);
+                    let what = format!("{target_sm:?} {direction:?} {bias:?}");
+                    let kernel = emit_attention_ptx(&spec).unwrap_or_else(|why| panic!("{what}: {why:?}"));
+                    let abi = &kernel.formal_abi;
+                    assert_eq!(abi.ret_specs.len(), results, "{what}");
+                    assert_eq!(abi.param_roles.iter().filter(|role| **role == FormalParamRole::Scratch(0)).count(), 1, "{what}");
+                    let span = abi.scratch_specs[0].eval_size_bytes(&operands(abi.arg_specs.len()), &[], [1, 1, 1]);
+                    assert_eq!(span, Ok(4 * batch * 4 * terms), "{what}");
+                }
+            }
+            let band = Bias::Band { width: 48, rows: true, heads: true, queries: false, origin_rows: false };
+            let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+            let refused = plan_attention_with_facts(&deterministic_of(target_sm, AttentionDirection::BackwardDkvDq, band), facts);
+            assert!(matches!(refused, Err(EmitError::Plan(AttentionPlanError::InvalidDimensions))), "{target_sm:?}");
+        }
+    }
+
+    /// The launch after a gathering backward adds each term of the gathered rows into the gradient's zeros: those of the
+    /// batch rows and heads that share the term, in their order (`emit_gathered_bias_sum`).
+    #[test]
+    fn a_gathered_bias_gradient_sums_the_rows_that_share_each_term() {
+        use crate::codegen::numbers::{self, Argument};
+
+        let (batch, heads, terms) = (3usize, 2usize, 5usize);
+        let gathered: Vec<f32> = (0..batch * heads * terms).map(|n| ((n * 13) % 17) as f32 * 0.375 - 2.5).collect();
+        let bytes = |values: &[f32]| values.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<u8>>();
+        for (rows, by_head) in [(false, true), (true, false), (false, false)] {
+            let (own_rows, own_heads) = (if rows { batch } else { 1 }, if by_head { heads } else { 1 });
+            let zeros: Vec<f32> = (0..own_rows * own_heads * terms).map(|n| n as f32 * 0.25).collect();
+            let want: Vec<f32> = (0..zeros.len())
+                .map(|at| {
+                    let (row, head, term) = (at / (own_heads * terms), at / terms % own_heads, at % terms);
+                    let shares = |b: usize, h: usize| (!rows || b == row) && (!by_head || h == head);
+                    let pairs = (0..batch).flat_map(|b| (0..heads).map(move |h| (b, h)));
+                    let sum = pairs.filter(|(b, h)| shares(*b, *h)).fold(0f32, |sum, (b, h)| sum + gathered[(b * heads + h) * terms + term]);
+                    zeros[at] + sum
+                })
+                .collect();
+            let bias = Bias::Key { rows, heads: by_head };
+            let dims = [own_rows, own_heads, terms].map(|extent| extent as u64);
+            let kernel = emit_gathered_bias_sum(bias, (batch as u32, heads as u32), (1, terms as u32), &dims, TargetSm::Sm90a).unwrap();
+            let arguments = [
+                ("ptr_gathered", Argument::Buffer { buffer: 0, first: 0 }),
+                ("ptr_init", Argument::Buffer { buffer: 1, first: 0 }),
+                ("ptr_out", Argument::Buffer { buffer: 1, first: 0 }),
+            ];
+            let run = numbers::launch(&kernel, &arguments, vec![bytes(&gathered), bytes(&zeros)]).unwrap();
+            let got: Vec<f32> = run.buffers[1].as_chunks::<4>().0.iter().map(|word| f32::from_le_bytes(*word)).collect();
+            assert_eq!(got, want, "rows {rows}, heads {by_head}");
+        }
     }
 }
 

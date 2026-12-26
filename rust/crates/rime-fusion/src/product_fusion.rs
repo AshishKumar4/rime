@@ -23,13 +23,13 @@ use rime_ptx::codegen::gemm::plan::{
 use rime_ptx::codegen::ir::MmaDType;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 
-use crate::RewriteOptions;
 use crate::hook_build::{
     CompiledHook, TileGrid, collect_forward_elementwise_region, compile_hook_subgraph,
 };
 use crate::ir::{
     AttrVal, DotDims, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, ValueId,
 };
+use crate::{RewriteOptions, deterministic_splits};
 
 /// Maximum prologue or epilogue nodes absorbed into one GEMM hook.
 /// Schedule and execution controls carried identically through `plan_stage4_gemm_hooked`,
@@ -92,7 +92,7 @@ pub fn fuse_products(
         if claimed.contains(&node.id) {
             continue;
         }
-        let (mm, require_hook) = match &node.op {
+        let (mut mm, require_hook) = match &node.op {
             Op::Dot(dims) => match match_dense_matmul(graph, node.id, dims) {
                 Some(mm) => (mm, false),
                 None => continue,
@@ -105,6 +105,11 @@ pub fn fuse_products(
             }
             _ => continue,
         };
+        // Where runs are to agree, the product sums its depth in one part; one that asks for more stays as it is.
+        if options.deterministic {
+            let Some(splits) = deterministic_splits(mm.controls.requested_splits) else { continue };
+            mm.controls.requested_splits = splits;
+        }
         if let Some(rep) =
             try_fuse_matmul(graph, index, target, options, admit, claimed, node.id, &mm, require_hook)
         {

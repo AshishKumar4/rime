@@ -206,7 +206,7 @@ fn each_way(
         }
         tries.push(local);
         for local in tries {
-            if let Some(taken) = take(finish(local, target, fingerprint.clone())?) {
+            if let Some(taken) = take(finish(local, (target, options.deterministic), fingerprint.clone())?) {
                 return Ok(Some(taken));
             }
         }
@@ -226,21 +226,26 @@ fn viewable(program: &Program) -> HashSet<Value> {
     args.zip(&program.main().params).filter(|(_, param)| read(param)).map(|(arg, _)| *arg).collect()
 }
 
-/// [`compile`] once the program is what each device does.
-pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> Result<Compiled, Error> {
+/// [`compile`] once the program is what each device does, its kernels each summing in one order where runs are to agree
+/// to the bit (`deterministic`).
+pub(crate) fn finish(
+    mut local: Local,
+    (target, deterministic): (&Target, bool),
+    fingerprint: String,
+) -> Result<Compiled, Error> {
     // What Rime's recognition finds of its kernels becomes their composites, before products are put in their order:
     // of each layer of a scan, written out turn by turn, as of a program that has its layers apart.
     let viewable = viewable(&local.program);
     if let Some(device) = &target.device {
         crate::apart::write_out(&mut local, &viewable)?;
-        crate::fusion::recognize(&mut local.program, device)?;
-        for_kernels(&mut local.program, device)?;
+        crate::fusion::recognize(&mut local.program, device, deterministic)?;
+        for_kernels(&mut local.program, device, deterministic)?;
         crate::simplify::simplify(&mut local.program)?;
     }
     let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let hosted = crate::spaces::hosted(&local.program)?;
     let stacked = stacked(&local.program);
-    let mut main = frames(&mut local, target, &mut without, &mut declined, &mut refused)?;
+    let mut main = frames(&mut local, (target, deterministic), &mut without, &mut declined, &mut refused)?;
     // Of what nothing here computes, only what runs is refused: a composite a kernel takes never runs its definition.
     let unknown = crate::frames::unknown(&local.program, &main);
     if !unknown.is_empty() {

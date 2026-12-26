@@ -1094,6 +1094,63 @@ mod tests {
             }
         }
 
+        /// Where XLA's debug options ask that runs agree (`xla_gpu_deterministic_ops`), the rows of a scatter that go to
+        /// one place, as an embedding's gradient's do, are added in one order: two runs give the same bits, the sums of
+        /// what goes to each row.
+        #[test]
+        #[ignore = "it needs a device that runs kernels, as nvgpu-lean's do"]
+        fn a_scatters_rows_are_added_alike_in_every_run_where_runs_are_to_agree() {
+            let (table, at, rows) = ("tensor<64x128xf32>", "tensor<512x1xi32>", "tensor<512x128xf32>");
+            let program = format!(
+                "\"builtin.module\"() ({{
+                   \"func.func\"() <{{function_type = ({table}, {at}, {rows}) -> {table}, sym_name = \"main\"}}> ({{
+                   ^bb0(%table: {table}, %at: {at}, %rows: {rows}):
+                     %sums = \"stablehlo.scatter\"(%table, %at, %rows) <{{scatter_dimension_numbers = #stablehlo.scatter<
+                       update_window_dims = [1], inserted_window_dims = [0], scatter_dims_to_operand_dims = [0],
+                       index_vector_dim = 1>}}> ({{
+                       ^bb0(%old: tensor<f32>, %new: tensor<f32>):
+                       %sum = \"stablehlo.add\"(%old, %new) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+                       \"stablehlo.return\"(%sum) : (tensor<f32>) -> ()
+                     }}) : ({table}, {at}, {rows}) -> {table}
+                     \"func.return\"(%sums) : ({table}) -> ()
+                   }}) : () -> ()
+                 }}) {{mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32}} : () -> ()"
+            );
+            // The build options' debug options, with `xla_gpu_deterministic_ops`.
+            let deterministic = [0x1a, 5, 0x1a, 3, 0xa0, 0x09, 1];
+            let client = Client::new(Box::new(Cuda::open().expect("a device")));
+            let program = client.compile(program.as_bytes(), &deterministic).expect("a program");
+            let words = |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|val| val.to_le_bytes()).collect() };
+            let places: Vec<i32> = (0..512).map(|nth| nth * 37 % 61).collect();
+            let added: Vec<f32> = (0..512 * 128).map(|nth| ((nth * 7919 % 1000) as f32 - 500.0) / 7.0).collect();
+            let given = [
+                (vec![64, 128], words(&vec![0.0; 64 * 128]), Element::F32),
+                (vec![512, 1], places.iter().flat_map(|place| place.to_le_bytes()).collect(), Element::S32),
+                (vec![512, 128], words(&added), Element::F32),
+            ];
+            let buffers: Vec<_> = given
+                .into_iter()
+                .map(|(dims, bytes, element)| client.buffer(0, Space::Device, Shape { element, dims }, &bytes).expect("a buffer"))
+                .collect();
+            let run = || {
+                let (results, end) = program.execute(&buffers.iter().collect::<Vec<_>>(), &[], &[]).expect("a run").remove(0);
+                end.wait().expect("results");
+                let mut bytes = vec![0; 64 * 128 * 4];
+                results[0].read(0, &mut bytes).expect("its bytes");
+                bytes.as_chunks::<4>().0.iter().map(|word| f32::from_le_bytes(*word)).collect::<Vec<f32>>()
+            };
+            let first = run();
+            assert!(first.iter().zip(run()).all(|(one, other)| one.to_bits() == other.to_bits()), "two runs agree");
+            let mut sums = vec![0.0f64; 64 * 128];
+            for (nth, place) in places.iter().enumerate() {
+                for column in 0..128 {
+                    sums[*place as usize * 128 + column] += f64::from(added[nth * 128 + column]);
+                }
+            }
+            let near = first.iter().zip(&sums).all(|(found, sum)| (f64::from(*found) - sum).abs() <= 1e-3 * sum.abs().max(1.0));
+            assert!(near, "the sums of what goes to each row");
+        }
+
         /// JAX's memory kinds on a device: a program takes a tensor in the host's pinned memory, which the device
         /// reaches, moves it to the device's own, doubles it there, and gives it back in the host's.
         #[test]

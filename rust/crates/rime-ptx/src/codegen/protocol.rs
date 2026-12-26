@@ -775,6 +775,17 @@ fn scratch_size_bound(abi: &FormalKernelAbi, spec: &FormalScratchSpec) -> Scratc
             *base_bytes = base_bytes.saturating_mul(at_one);
         }
     }
+    // An argument's dim: fixed, bound by a grid axis, or at least its least extent.
+    fn arg_dim(abi: &FormalKernelAbi, axes: &mut [AxisSizeBound; 3], base_bytes: &mut i128, (arg, dim): (u8, u8)) {
+        let c = abi.arg_specs.get(usize::from(arg)).and_then(|s| s.dims.get(usize::from(dim)));
+        if let Some(DimConstraint::Fixed(v)) = c {
+            *base_bytes = base_bytes.saturating_mul(i128::from(*v));
+        } else if let Some((a, bound)) = arg_dim_ceil_div_axis_bound(abi, arg, dim, 1) {
+            bind_axis(axes, base_bytes, a, bound);
+        } else {
+            *base_bytes = base_bytes.saturating_mul(min_dim_lower_bound(c));
+        }
+    }
     let mut base_bytes: i128 = 1;
     let mut axes = [AxisSizeBound::Const; 3];
     for factor in &spec.size_factors {
@@ -797,17 +808,10 @@ fn scratch_size_bound(abi: &FormalKernelAbi, spec: &FormalScratchSpec) -> Scratc
                     ),
                 }
             }
-            ScratchFactor::ArgDim { arg, dim } => {
-                let c = abi
-                    .arg_specs
-                    .get(usize::from(arg))
-                    .and_then(|s| s.dims.get(usize::from(dim)));
-                if let Some(DimConstraint::Fixed(v)) = c {
-                    base_bytes = base_bytes.saturating_mul(i128::from(*v));
-                } else if let Some((a, bound)) = arg_dim_ceil_div_axis_bound(abi, arg, dim, 1) {
-                    bind_axis(&mut axes, &mut base_bytes, a, bound);
-                } else {
-                    base_bytes = base_bytes.saturating_mul(min_dim_lower_bound(c));
+            ScratchFactor::ArgDim { arg, dim } => arg_dim(abi, &mut axes, &mut base_bytes, (arg, dim)),
+            ScratchFactor::ArgDims { arg, first, count } => {
+                for dim in first..first.saturating_add(count) {
+                    arg_dim(abi, &mut axes, &mut base_bytes, (arg, dim));
                 }
             }
             ScratchFactor::CeilDivArgDim { arg, dim, div } => {
@@ -866,14 +870,15 @@ fn accumulates(program: &Program<'_>, launch: &Launch, abi: &FormalKernelAbi, ta
     spec.needs_initialized && grows_with_operands(spec) && only_reduces_into(program, launch, target.buffer)
 }
 
-/// Whether a scratch's bytes grow with its launch's operands: each factor of its size an operand's extent (`ArgDim`) but
+/// Whether a scratch's bytes grow with its launch's operands: each factor of its size an operand's extents (`ArgDim`,
+/// `ArgDims`) but
 /// for at most one fixed element width (a lane's widest access, 16 bytes), so that no launch outgrows a fixed size.
 fn grows_with_operands(spec: &FormalScratchSpec) -> bool {
     let (mut extents, mut widths) = (0, 0);
     for factor in spec.size_factors {
         match factor {
             ScratchFactor::One => {}
-            ScratchFactor::ArgDim { .. } => extents += 1,
+            ScratchFactor::ArgDim { .. } | ScratchFactor::ArgDims { .. } => extents += 1,
             ScratchFactor::Fixed(bytes) if bytes <= 16 => widths += 1,
             _ => return false,
         }
