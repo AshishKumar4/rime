@@ -1035,8 +1035,9 @@ pub fn derive_chunk_fwd_h_layout(
 
 /// The state walk serializes the chunks of a head, but its value columns are independent. Count
 /// sequential product slices across waves of resident CTAs. Splitting a head helps where it fills
-/// idle SMs or lets more warpgroups share an SM. On a tie keep the wider block to reuse K and W,
-/// then overlap the next chunk's loads where a second stage fits.
+/// idle SMs or lets more warpgroups share an SM. Account for both buffers whenever a second
+/// stage fits, so the multiplier never has to wait for a serial refill. For equal numbers of
+/// slices, expose more independent warpgroups, then reuse K and W over the widest block.
 fn plan_chunk_fwd_h_internal(
     spec: ChunkRecurrenceBwdSpec,
     facts: NvidiaTargetFacts,
@@ -1049,16 +1050,22 @@ fn plan_chunk_fwd_h_internal(
     if facts.family == NvidiaIsaFamily::BlackwellTcgen05Tmem {
         capacity = capacity.min(facts.max_tmem_columns / SLICE_COLUMNS);
     }
-    let (bv, stages, layout, _) = value_blocks(req)
-        .flat_map(|bv| (1..=spec.chunks().min(2)).map(move |stages| (bv, stages)))
-        .filter_map(|(bv, stages)| {
-            let layout = derive_chunk_fwd_h_layout(req.decay, req.delta_rule, spec.gated, dk, bv, stages).ok()?;
+    let (bv, stages, layout, _, _) = value_blocks(req)
+        .filter_map(|bv| {
+            let (stages, layout) = [2, 1].into_iter().find_map(|stages| {
+                let layout = derive_chunk_fwd_h_layout(req.decay, req.delta_rule, spec.gated, dk, bv, stages).ok()?;
+                (layout.total_bytes <= facts.max_smem_bytes).then_some((stages, layout))
+            })?;
             let resident = capacity.min(facts.max_smem_bytes / layout.total_bytes);
             let slots = std::num::NonZeroU64::new(u64::from(facts.multiprocessors) * u64::from(resident))?;
-            let waves = (heads * u64::from(dv / bv)).div_ceil(slots.get());
-            Some((bv, stages, layout, waves * u64::from(bv.div_ceil(SLICE_COLUMNS))))
+            let blocks = heads * u64::from(dv / bv);
+            let waves = blocks.div_ceil(slots.get());
+            let slices = waves * u64::from(bv.div_ceil(SLICE_COLUMNS));
+            // Count a second resident group only where there is work for it on every SM.
+            let active = (blocks / u64::from(facts.multiprocessors)).clamp(1, u64::from(resident));
+            Some((bv, stages, layout, slices, active))
         })
-        .min_by_key(|&(bv, stages, _, slices)| (slices, std::cmp::Reverse((bv, stages))))
+        .min_by_key(|&(bv, _, _, slices, active)| (slices, std::cmp::Reverse((active, bv))))
         .ok_or(RecurrencePlanError::SmemBudgetExceeded)?;
     let io = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     // The delta rule's `W` beside its keys and `U` (the WY launch's); the linear rule's values alone, its update
@@ -3340,16 +3347,15 @@ mod tests {
             let mut request = spec;
             request.req.batch = batch;
             let device = NvidiaTargetFacts { multiprocessors, ..facts };
-            let plan = plan_recurrence_chunk_fwd_h_with_facts(request, device).unwrap();
-            let launch = plan.launch_plan.unwrap();
-            let GridDimRule::Fixed(blocks) = plan.formal_abi.grid_rules[1] else { panic!("value grid") };
-            (blocks, launch.stages, facts.max_smem_bytes / launch.smem_bytes)
+            let emitted = emit_recurrence_chunk_fwd_h_ptx_with_facts(request, device).unwrap();
+            let GridDimRule::Fixed(blocks) = emitted.formal_abi.grid_rules[1] else { panic!("value grid") };
+            (blocks, facts.max_smem_bytes / emitted.smem_bytes)
         };
-        // One head per SM can read ahead. With more heads than SMs, two independent warpgroups
-        // per SM each walk one value slice instead of one group issuing both slices in series.
-        assert_eq!(run(1, facts.multiprocessors), (2, 2, 1));
-        assert_eq!(run(16, facts.multiprocessors), (2, 1, 2));
-        assert_eq!(run(1, 32), (2, 1, 2));
+        // A sparse grid keeps full tensor-core slices. A busier grid fits two independent
+        // warpgroups on each SM, each with the next chunk's loads in flight.
+        assert_eq!(run(1, facts.multiprocessors), (2, 1));
+        assert_eq!(run(16, facts.multiprocessors), (4, 2));
+        assert_eq!(run(1, 32), (4, 2));
     }
 
     /// The delta rule's state launch on every family against float64 over the WY launch's own `W` and `U`: two heads
