@@ -277,7 +277,8 @@ pub struct GemmLaunchPlan {
     pub pingpong: bool,
     pub persistent: bool,
     pub uses_clc: bool,
-    /// Whether TMA loads A, and B where it lies K-minor as A does. What it cannot load is staged (`gemm::staging`).
+    /// Whether TMA loads A, and B where it lies K-minor as A does, but where one of the two is read through a program
+    /// on a family whose staged rows lie as TMA's (`read_rows`). What it cannot load is staged (`gemm::staging`).
     pub uses_tma: bool,
     /// Whether TMA loads B.
     pub b_uses_tma: bool,
@@ -287,6 +288,12 @@ pub struct GemmLaunchPlan {
 }
 
 impl GemmLaunchPlan {
+    /// Whether TMA loads rows along K, each whole pieces of 16 bytes: A's, or B's where it lies K-minor (not `b_kn`),
+    /// as it may beside an A read through a program (`read_rows`).
+    pub const fn loads_k_rows_by_tma(self, b_kn: bool) -> bool {
+        self.uses_tma || (self.b_uses_tma && !b_kn)
+    }
+
     /// The family whose instructions the kernel is of: the device's own, but that SM120 runs Ampere's `cp.async` kernel
     /// where TMA loads nothing. Both multiply by `mma.sync`.
     pub const fn exec_family(self) -> NvidiaIsaFamily {
@@ -2377,7 +2384,7 @@ fn gemm_raw_bytes(
 }
 
 /// Whether what TMA cannot load is staged as TMA would have put it, so that tensor cores read it as the rest.
-const fn stages_rows(req: GemmPlanRequest, exec_family: NvidiaIsaFamily) -> bool {
+pub(crate) const fn stages_rows(req: GemmPlanRequest, exec_family: NvidiaIsaFamily) -> bool {
     is_tensor_core_family(exec_family) && !req.kind.is_tgmm()
 }
 
@@ -2600,51 +2607,6 @@ fn plan_linear_ce_merge(
     })
 }
 
-/// Whether a Hopper tile shares its B with the next one down M in a cluster of two, each CTA loading half of B's box
-/// rows into both (`.multicast::cluster`), as cuBLAS's 2 x 1 clusters do: a dense product's tile both consumer
-/// warpgroups multiply (no ping-pong) that a persistent launch walks, more than one tile down M, its operands both
-/// loaded by TMA as they lie (nothing staged beside them), its sides whole multiples of 16 (so B's box rows, N's where
-/// B lies K-minor and K's where it lies N-minor, halve into whole swizzle periods of 8), no gated pair and no step
-/// scales. Each tile stages a third less from the L2, which an H100's 128 x 256 tiles waited on (row 19609).
-#[allow(clippy::too_many_arguments)]
-fn hopper_shares_b(
-    req: GemmPlanRequest,
-    exec_family: NvidiaIsaFamily,
-    facts: NvidiaTargetFacts,
-    tile_m: u32,
-    tile_n: u32,
-    tile_k: u32,
-    warpgroups: u32,
-    pingpong: bool,
-    persistent: bool,
-    loaded: GemmRows,
-    raw_bytes: u32,
-) -> bool {
-    if !persistent || pingpong {
-        return false;
-    }
-    matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma)
-        && matches!(req.kind, GemmKernelKind::Dense)
-        && matches!(req.scale_mode, GemmScaleMode::None)
-        && matches!(req.gather_mode, GemmGatherMode::None)
-        && !req.epilogue.is_gated_packed()
-        && !req.uses_clc
-        && warpgroups == 2
-        && loaded.a_tma
-        && loaded.b_tma
-        && raw_bytes == 0
-        && req.m > tile_m
-        && tile_n.is_multiple_of(16)
-        && tile_k.is_multiple_of(16)
-        && facts.multiprocessors >= 2
-}
-
-/// The CTAs whose loads fill one B: a Hopper cluster's, each loading a part of the B its tiles down M share
-/// (`hopper_shares_b`); one elsewhere, a pair of CTAs (`cta_group::2`) each holding half of its tile's B.
-pub const fn gemm_b_sharers(plan: GemmLaunchPlan) -> u32 {
-    if plan.cluster_ctas > 1 && !plan.uses_cta_group_2 { plan.cluster_ctas } else { 1 }
-}
-
 /// Plans a GEMM whose operands lie as `rows` says.
 #[allow(clippy::question_mark)]
 fn plan_gemm_rows(
@@ -2665,20 +2627,6 @@ fn plan_gemm_rows(
         gemm_tmem(req, exec_family, facts, tile_n, tile_k, persistent)?;
     let (stages, stage_stride_bytes, smem_bytes) =
         gemm_stages(req, exec_family, facts, tile, loaded, raw_bytes)?;
-    let shares_b = hopper_shares_b(
-        req,
-        exec_family,
-        facts,
-        tile_m,
-        tile_n,
-        tile_k,
-        warpgroups,
-        pingpong,
-        persistent,
-        loaded,
-        raw_bytes,
-    );
-    let cluster_ctas = if shares_b { 2 } else { cluster_ctas };
     let (splits, active_ctas, grid_block_n) =
         gemm_grid(req, exec_family, facts, (tile_m, tile_n, tile_k), cluster_ctas, persistent)?;
 
@@ -2876,14 +2824,17 @@ pub fn derive_gemm_plan_for_b(
         a_raw: RawOperand::Elements(req.dtype),
         b_raw: RawOperand::Elements(req.dtype),
     };
-    plan_gemm_rows(req, facts, read_rows(rows, reads))
+    plan_gemm_rows(req, facts, read_rows(rows, reads, stages_rows(req, facts.family)))
 }
 
 /// `rows` where `reads` names operands read through programs: each lies in its raw slot as its own type and is
-/// staged, never loaded by TMA, and so is a B lying K-minor beside such an A, or an A beside such a B, so that TMA
-/// loads both K-minor operands or neither (`GemmLaunchPlan::uses_tma`).
-fn read_rows(rows: GemmRows, reads: GemmReads) -> GemmRows {
-    let beside = !rows.b_n_minor;
+/// staged, never loaded by TMA. Where staged rows lie as TMA would have put them (`apart`, `stages_rows`), TMA still
+/// loads the other operand, which the kernels stage apart (`GemmLaunchPlan::b_uses_tma`); elsewhere a kernel loads
+/// both K-minor operands by TMA or neither (`GemmLaunchPlan::uses_tma`), so a B lying K-minor beside such an A, or
+/// an A beside such a B, is staged too.
+fn read_rows(rows: GemmRows, reads: GemmReads, apart: bool) -> GemmRows {
+    let alone = apart || rows.b_n_minor;
+    let beside = !alone;
     let staged_a = reads.a.is_some() || (beside && reads.b.is_some());
     let staged_b = reads.b.is_some() || (beside && reads.a.is_some());
     GemmRows {

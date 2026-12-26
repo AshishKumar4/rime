@@ -131,6 +131,36 @@ impl PyNodeSiliconProfile {
         Ok(Self { inner })
     }
 
+    #[staticmethod]
+    fn is_valid_sm_clock(sku: &str, sm_clock_mhz: f64) -> bool {
+        NodeSiliconProfile::is_valid_sm_clock(sku, sm_clock_mhz)
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (sku, *, sm_clock_mhz=None, base=None, dram_bytes_per_s=None, l2_bytes_per_s=None, tensor16_flops_per_s=None, launch_gap_seconds=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn from_validated_probe(
+        sku: &str,
+        sm_clock_mhz: Option<f64>,
+        base: Option<PyRef<'_, PyNodeSiliconProfile>>,
+        dram_bytes_per_s: Option<f64>,
+        l2_bytes_per_s: Option<f64>,
+        tensor16_flops_per_s: Option<f64>,
+        launch_gap_seconds: Option<f64>,
+    ) -> PyResult<(Self, BTreeMap<String, String>)> {
+        let (inner, rejected) = NodeSiliconProfile::from_validated_probe(
+            sku,
+            sm_clock_mhz,
+            base.as_deref().map(|b| &b.inner),
+            dram_bytes_per_s,
+            l2_bytes_per_s,
+            tensor16_flops_per_s,
+            launch_gap_seconds,
+        )
+        .map_err(val_err)?;
+        Ok((Self { inner }, rejected))
+    }
+
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("sku", self.inner.sku())?;

@@ -9,7 +9,7 @@
 //! used what was there, as the plan sees by itself.
 //!
 //! What is used again long after, as weights are on the way back, is held until then, unless the program does not fit the
-//! device's memory so. Then it is made again.
+//! device's memory so. Then it is made again, what would be held the longest first, and no more of it than it takes to fit.
 //!
 //! To share is to cost no time. So the steps are gone through as if each took as long as the device's speeds say, one
 //! exchange after the other on the link, beside one kernel after the other. Then each step like these is put as late as
@@ -82,9 +82,31 @@ pub(crate) fn share(steps: &mut Vec<Step>, own: Option<&mut Vec<usize>>, tensors
     }
 }
 
-/// Has `steps` make again what they make ahead, where it would else be held for longer than it takes to make.
-/// That takes less memory, and more exchanges. Whether there is any such thing.
-pub(crate) fn remake(steps: &mut Vec<Step>, tensors: &mut Vec<Tensor>, memory: &mut Vec<Memory>, speeds: &Speeds) -> bool {
+/// What an early step of some steps makes, and the later steps that use it, which could have it made again first.
+pub(crate) struct Made {
+    /// The early step.
+    made: usize,
+    /// The steps it takes to make what it makes, itself among them.
+    from: BTreeSet<usize>,
+    /// Each later step that uses what it makes, in their order, with how many times longer than it takes to make that it
+    /// would be held for this use since the one before; `None` where what it is made of is not there any more by then.
+    uses: Vec<(usize, Option<f64>)>,
+}
+
+/// Each `least` for [`remake`] that makes again less than the one before: one, then how many times longer than it takes to
+/// make it each use of `all` would hold what it uses, of those that would hold it longer than it takes, from the shortest.
+/// At the last, nothing is made again.
+pub(crate) fn cuts(all: &[Made]) -> Vec<f64> {
+    let longer = all.iter().flat_map(|made| made.uses.iter().filter_map(|(_, longer)| *longer));
+    let mut cuts: Vec<f64> = [1.0].into_iter().chain(longer.filter(|longer| *longer > 1.0)).collect();
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup();
+    cuts
+}
+
+/// What `steps` make ahead of the steps that use it: what they could make again where it would else be held for longer
+/// than it takes to make.
+pub(crate) fn made(steps: &[Step], tensors: &[Tensor], memory: &[Memory], speeds: &Speeds) -> Vec<Made> {
     let is_own = |tensor: &usize| matches!(memory[*tensor], Memory::Workspace { .. });
     let Times { early, begins, ends } = Times::of(steps, &is_own, tensors, speeds);
     let [mut writers, mut readers]: [HashMap<usize, Vec<usize>>; 2] = Default::default();
@@ -93,12 +115,10 @@ pub(crate) fn remake(steps: &mut Vec<Step>, tensors: &mut Vec<Tensor>, memory: &
         step.reads.iter().for_each(|tensor| readers.entry(*tensor).or_default().push(nth));
     }
     let wrote = |tensor: &usize| writers.get(tensor).map_or(&[][..], Vec::as_slice);
-    // What goes before a step, and what that step reads instead.
-    let mut more: HashMap<usize, (Vec<Step>, HashMap<usize, usize>)> = HashMap::new();
+    let mut all = Vec::new();
     for made in (0..steps.len()).filter(|nth| early[*nth]) {
         let used = steps[made].writes.iter().filter_map(|tensor| readers.get(tensor)).flatten();
         let used: BTreeSet<usize> = used.copied().filter(|nth| !early[*nth]).collect();
-        // The steps it takes to make it.
         let mut from = BTreeSet::from([made]);
         let mut left = vec![made];
         while let Some(nth) = left.pop() {
@@ -106,15 +126,34 @@ pub(crate) fn remake(steps: &mut Vec<Step>, tensors: &mut Vec<Tensor>, memory: &
             left.extend(before.filter(|by| from.insert(**by)));
         }
         let takes: f64 = from.iter().map(|nth| ends[*nth] - begins[*nth]).sum();
-        let (mut over, mut names) = (f64::INFINITY, HashMap::new());
+        // The first use is of what the early step made.
+        let mut over = f64::INFINITY;
+        let mut uses = Vec::with_capacity(used.len());
         for user in used {
             // What it is made of has to be there still.
             let given = from.iter().flat_map(|nth| &steps[*nth].reads);
             let is_there = given.flat_map(wrote).all(|by| from.contains(by) || *by >= user);
-            if begins[user] - over > takes && is_there {
+            uses.push((user, is_there.then(|| (begins[user] - over) / takes)));
+            over = if over.is_finite() { over.max(ends[user]) } else { ends[user] };
+        }
+        all.push(Made { made, from, uses });
+    }
+    all
+}
+
+/// Has `steps` make again what they make ahead, as `all` has it, for each use for which it would else be held more than
+/// `least` times as long as it takes to make, `least` being one at least. Later uses take what is made again for the one
+/// before. That takes less memory, and more exchanges. Whether there is any such use.
+pub(crate) fn remake(steps: &mut Vec<Step>, tensors: &mut Vec<Tensor>, memory: &mut Vec<Memory>, all: &[Made], least: f64) -> bool {
+    // What goes before a step, and what that step reads instead.
+    let mut more: HashMap<usize, (Vec<Step>, HashMap<usize, usize>)> = HashMap::new();
+    for Made { made, from, uses } in all {
+        let mut names = HashMap::new();
+        for (user, longer) in uses {
+            if longer.is_some_and(|longer| longer > least) {
                 names.clear();
-                let own = &mut more.entry(user).or_default().0;
-                for nth in &from {
+                let own = &mut more.entry(*user).or_default().0;
+                for nth in from {
                     let mut again = steps[*nth].clone();
                     for tensor in &again.writes {
                         tensors.push(tensors[*tensor].clone());
@@ -126,9 +165,8 @@ pub(crate) fn remake(steps: &mut Vec<Step>, tensors: &mut Vec<Tensor>, memory: &
                 }
             }
             if !names.is_empty() {
-                more.entry(user).or_default().1.extend(steps[made].writes.iter().map(|tensor| (*tensor, names[tensor])));
+                more.entry(*user).or_default().1.extend(steps[*made].writes.iter().map(|tensor| (*tensor, names[tensor])));
             }
-            over = if over.is_finite() { over.max(ends[user]) } else { ends[user] };
         }
     }
     let is_any = !more.is_empty();

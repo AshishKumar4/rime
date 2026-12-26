@@ -765,25 +765,6 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
     body.push(format!("L_KMASK_DONE_{tag}:"));
 }
 
-/// The part of each of B's loads one CTA of a cluster takes where its CTAs load B together, each part into all of them
-/// at the same offsets (`.multicast::cluster`): `ctas` of them, this one's rank in `rank`, their mask in the 16-bit
-/// `mask`; a load's rows, N's where B lies K-minor and K's where it lies N-minor, cut into `ctas` parts of whole rows.
-#[derive(Clone, Copy, Debug)]
-pub struct BShare<'a> {
-    pub ctas: u32,
-    pub rank: &'a str,
-    pub mask: &'a str,
-}
-
-/// A TMA load's state space of its destination, its modifier, and the operand after its barrier: its own CTA's, or
-/// every CTA's of the cluster where they take its parts together (`share`).
-pub(crate) fn tma_spelling(share: Option<BShare<'_>>) -> (&'static str, &'static str, String) {
-    match share {
-        None => ("cta", "", String::new()),
-        Some(share) => ("cluster", ".multicast::cluster", format!(", {}", share.mask)),
-    }
-}
-
 /// Emits MN-major 2D (`g_reg = None`) or 3D (`g_reg = Some(g)`) TMA loads for N-minor `B[K, N]` /
 /// `W[G, K, N]` into SMEM `[b_base_reg ..]` as contiguous N-swizzle atoms (gate atoms followed by
 /// up atoms when `is_gated`, sharing uniform stride `LBO = tile_k * b_atom_bytes`).
@@ -807,7 +788,6 @@ pub fn emit_tma_kn_b_atoms(
     (up_map, up_cols): (&str, &str),
     bar_reg: &str,
     is_gated: bool,
-    share: Option<BShare<'_>>,
 ) {
     let elem_bytes = match dtype {
         MmaDType::Tf32 => 4u32,
@@ -820,16 +800,6 @@ pub fn emit_tma_kn_b_atoms(
     let b_atom_elems = b_atom_bytes / elem_bytes;
     let b_atom_smem_bytes = tile_k * b_atom_bytes;
     let segments = if is_gated { 2u32 } else { 1u32 };
-    // Where the cluster's CTAs load B together, this one takes its part of each atom's K rows into all of them.
-    let (k_row, base, (space, multicast, peers)) = match share {
-        None => (k_reg, b_base_reg, tma_spelling(None)),
-        Some(share) => {
-            let part = tile_k / share.ctas;
-            body.push(format!("mad.lo.u32 %r_bshare_row, {}, {part}, {k_reg};", share.rank));
-            body.push(format!("mad.lo.u32 %r_bshare_dst, {}, {}, {b_base_reg};", share.rank, part * b_atom_bytes));
-            ("%r_bshare_row", "%r_bshare_dst", tma_spelling(Some(share)))
-        }
-    };
 
     for seg in 0..segments {
         let map = if seg == 0 { tmap_reg } else { up_map };
@@ -843,14 +813,14 @@ pub fn emit_tma_kn_b_atoms(
                 body.push(format!("add.u32 %r_bcol_u, %r_bcol_u, {b_atom_elems};"));
             }
             let off = (seg * b_seg_atoms + atom) * b_atom_smem_bytes;
-            let dst = if off == 0 { format!("[{base}]") } else { format!("[{base} + {off}]") };
+            let dst = if off == 0 { format!("[{b_base_reg}]") } else { format!("[{b_base_reg} + {off}]") };
             if let Some(g) = g_reg {
                 body.push(format!(
-                    "cp.async.bulk.tensor.3d.shared::{space}.global.tile.mbarrier::complete_tx::bytes{multicast} {dst}, [{map}, {{%r_bcol_u, {k_row}, {g}}}], [{bar_reg}]{peers};"
+                    "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{map}, {{%r_bcol_u, {k_reg}, {g}}}], [{bar_reg}];"
                 ));
             } else {
                 body.push(format!(
-                    "cp.async.bulk.tensor.2d.shared::{space}.global.tile.mbarrier::complete_tx::bytes{multicast} {dst}, [{map}, {{%r_bcol_u, {k_row}}}], [{bar_reg}]{peers};"
+                    "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{map}, {{%r_bcol_u, {k_reg}}}], [{bar_reg}];"
                 ));
             }
         }
@@ -1983,6 +1953,99 @@ pub fn emit_thread_block_quantize_store(
     }
     body.push(format!("add.u64 %rd_ep_ptr, {scales_ptr}, %rd_ep_off;"));
     body.push("st.global.u8 [%rd_ep_ptr], %r_qst;".into());
+}
+
+/// Quantizes the block each lane's FP32 `value` lies in, a lane a column of row `row_u32` (column `col_u32`, the
+/// lane's own: a warp's 32 lanes 32 consecutive columns from a multiple of 32), storing its code to `out_ptr` and the
+/// block's scale to `scales_ptr` (linear, or Blackwell's 128×4 tiles), as `emit_thread_block_quantize_store` lays them.
+/// A block is 32 lanes (MXFP8) or 16 (NVFP4), its peak met by butterfly shuffles; an NVFP4 pair's two codes stored by
+/// its even lane. Lanes past `in_pred` hold zero and store nothing, every lane of the warp shuffling.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_warp_block_quantize_store(
+    body: &mut Vec<String>,
+    value: &str,
+    out_dtype: GemmOutputDType,
+    tiled_scales: bool,
+    (out_ptr, scales_ptr): (&str, &str),
+    tensor_scale_f32: Option<&str>,
+    (row_u32, col_u32, ld_out_u32): (&str, &str, &str),
+    in_pred: &str,
+) {
+    let is_fp4 = matches!(out_dtype, GemmOutputDType::NvFp4);
+    let block = if is_fp4 { 16u32 } else { 32 };
+    body.push(format!("mov.b32 %r_qpeak, {value};"));
+    body.push("and.b32 %r_qpeak, %r_qpeak, 0x7fffffff;".into());
+    for delta in (0..block.trailing_zeros()).rev().map(|bit| 1u32 << bit) {
+        body.push(format!("shfl.sync.bfly.b32 %r_qtmp, %r_qpeak, {delta}, 0x1f, 0xffffffff;"));
+        body.push("max.u32 %r_qpeak, %r_qpeak, %r_qtmp;".into());
+    }
+    if is_fp4 {
+        emit_nvfp4_scale_from_peak(
+            body,
+            "%r_qpeak",
+            tensor_scale_f32.unwrap_or("0f3f800000"),
+            "%r_qst",
+            "%f_qinv",
+            "%p_qpos",
+            "%f_qenc",
+            "%f_qheld",
+            "%f_qheld6",
+            "%f_qsc",
+            "%f_qdec",
+            "%f_qden",
+            "%r_qtmp",
+            "%b_qf16x2",
+            "%p_qfin",
+            "%p_qgt8",
+            "%p_qinv",
+        );
+        body.push(format!("mul.f32 %f_qsc, {value}, %f_qinv;"));
+        body.push("selp.f32 %f_qsc, %f_qsc, 0f00000000, %p_qpos;".into());
+        // The odd lane's code beside the even lane's, which stores their byte.
+        body.push("mov.b32 %r_qtmp, %f_qsc;".into());
+        body.push("shfl.sync.down.b32 %r_qtmp, %r_qtmp, 1, 0x1f, 0xffffffff;".into());
+        body.push("mov.b32 %f_qodd, %r_qtmp;".into());
+        body.push("cvt.rn.satfinite.e2m1x2.f32 %b8_qp, %f_qodd, %f_qsc;".into());
+        body.push("mov.b32 %b_qpair, {%b8_qp, %b8_qp, %b8_qp, %b8_qp};".into());
+        body.push("mov.b32 %r_cvt, %b_qpair;".into());
+        body.push(format!("and.b32 %r_qtmp, {col_u32}, 1;"));
+        body.push("setp.eq.u32 %p_qinv, %r_qtmp, 0;".into());
+        body.push(format!("and.pred %p_qinv, %p_qinv, {in_pred};"));
+        body.push(format!("shr.u32 %r_qtmp, {ld_out_u32}, 1;"));
+        body.push(format!("mul.wide.u32 %rd_ep_off, {row_u32}, %r_qtmp;"));
+        body.push(format!("shr.u32 %r_qtmp, {col_u32}, 1;"));
+    } else {
+        emit_mxfp8_scale_from_peak(
+            body, "%r_qpeak", "%r_qbi", "%r_qtmp", "%r_qib", "%r_qst", "%f_qinv", "%p_qfin", "%p_qgt8",
+        );
+        body.push(format!("mul.f32 %f_qsc, {value}, %f_qinv;"));
+        body.push("cvt.rn.satfinite.e4m3x2.f32 %h0, %f_qsc, %f_qsc;".into());
+        body.push("mov.b16 %uh0, %h0;".into());
+        body.push("cvt.u32.u16 %r_cvt, %uh0;".into());
+        body.push(format!("mov.pred %p_qinv, {in_pred};"));
+        body.push(format!("mul.wide.u32 %rd_ep_off, {row_u32}, {ld_out_u32};"));
+        body.push(format!("mov.u32 %r_qtmp, {col_u32};"));
+    }
+    body.push("cvt.u64.u32 %rd_ep_ptr, %r_qtmp;".into());
+    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+    body.push(format!("add.u64 %rd_ep_ptr, {out_ptr}, %rd_ep_off;"));
+    body.push("@%p_qinv st.global.u8 [%rd_ep_ptr], %r_cvt;".into());
+    // The block's first lane stores its scale.
+    let shift = block.trailing_zeros();
+    body.push(format!("and.b32 %r_qtmp, {col_u32}, {};", block - 1));
+    body.push("setp.eq.u32 %p_qinv, %r_qtmp, 0;".into());
+    body.push(format!("and.pred %p_qinv, %p_qinv, {in_pred};"));
+    body.push(format!("shr.u32 %r_qblk, {col_u32}, {shift};"));
+    body.push(format!("shr.u32 %r_qnblks, {ld_out_u32}, {shift};"));
+    if tiled_scales {
+        emit_place(body, "%rd_ep_off", (row_u32, "%r_qblk", "%r_qnblks"), ["%r_st0", "%r_st1"], "%rd_st_tmp");
+    } else {
+        body.push(format!("mul.wide.u32 %rd_ep_off, {row_u32}, %r_qnblks;"));
+        body.push("cvt.u64.u32 %rd_ep_ptr, %r_qblk;".into());
+        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+    }
+    body.push(format!("add.u64 %rd_ep_ptr, {scales_ptr}, %rd_ep_off;"));
+    body.push("@%p_qinv st.global.u8 [%rd_ep_ptr], %r_qst;".into());
 }
 
 /// 4-lane warp-cooperative block quantization for Hopper `wgmma` (Table 139) and `mma.sync.m16n8`

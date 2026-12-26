@@ -28,7 +28,7 @@ use crate::codegen::certify::EmitError;
 use crate::codegen::gemm::epilogue::derive_gemm_plan_for_layout;
 use crate::codegen::gemm::plan::{
     GemmKernelKind, GemmLaunchPlan, GemmPlanError, GemmPlanRequest, GemmReads, GemmScaleMode,
-    RawOperand, gemm_b_sharers,
+    RawOperand, stages_rows,
 };
 use crate::codegen::ir::{MmaDType, SwizzleMode};
 use crate::codegen::legalize::{IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts};
@@ -126,10 +126,8 @@ fn products_of(dtype: MmaDType, flops: f64) -> Option<Work> {
 fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFamily) -> Chain {
     let steps = f64::from(req.k.div_ceil(plan.tile_k));
     let columns = steps * f64::from(plan.tile_n);
-    // A CTA stages its part of the tile's rows (a pair's, `cta_group::2`, half of each), and of B's where the
-    // cluster's CTAs share it (`gemm_b_sharers`).
-    let cluster = f64::from(plan.cluster_ctas);
-    let rows = f64::from(plan.tile_m) * f64::from(gemm_b_sharers(*plan)) / cluster + f64::from(plan.tile_n) / cluster;
+    // A CTA stages its part of the tile's rows (a pair's, `cta_group::2`, half of each).
+    let rows = f64::from(plan.tile_m + plan.tile_n) / f64::from(plan.cluster_ctas);
     let staged = steps * rows * f64::from(plan.tile_k) * f64::from(req.dtype.element_bits()) / 8.0;
     let waited = match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma => {
@@ -160,11 +158,7 @@ fn gemm_work(
     family: NvidiaIsaFamily,
 ) -> Option<Work> {
     let tiles = |extent: u32, tile: u32| i64::from(extent.div_ceil(tile));
-    // Where a cluster's CTAs share B (`gemm_b_sharers`), it walks its tiles down M together, a whole cluster's apiece,
-    // and stages each B once.
-    let sharers = gemm_b_sharers(*plan);
-    let tiles_m = i64::from(req.m.div_ceil(plan.tile_m).div_ceil(sharers) * sharers);
-    let tiles_n = tiles(req.n, plan.tile_n);
+    let (tiles_m, tiles_n) = (tiles(req.m, plan.tile_m), tiles(req.n, plan.tile_n));
     let depth = tiles(req.k, plan.tile_k) * i64::from(plan.tile_k);
     let (rows, columns) =
         (tiles_m * i64::from(plan.tile_m), tiles_n * i64::from(plan.tile_n));
@@ -178,15 +172,20 @@ fn gemm_work(
     let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
     let result =
         f64::from(req.m) * f64::from(out_n) * f64::from(req.output_dtype.element_bytes());
-    let staged = tiles_m as f64
-        * tiles_n as f64
-        * (f64::from(plan.tile_m) + f64::from(plan.tile_n) / f64::from(sharers))
-        * depth as f64
-        * element;
+    let tile_bytes = |rows: u32| tiles_m as f64 * tiles_n as f64 * f64::from(rows) * depth as f64 * element;
+    let staged = tile_bytes(plan.tile_m + plan.tile_n);
+    // Rows threads stage where tensor cores read them as TMA's would lie (`stages_rows`: an operand TMA does not
+    // load, `gemm::staging`) pass through shared memory twice more: copied into a raw slot, then moved from it into
+    // the stage.
+    let moved_rows = if stages_rows(*req, family) {
+        u32::from(!plan.uses_tma) * plan.tile_m + u32::from(!plan.b_uses_tma) * plan.tile_n
+    } else {
+        0
+    };
     Some(Work {
         device_bytes: operands + result,
         l2_bytes: staged + result,
-        shared_bytes: staged,
+        shared_bytes: staged + 2.0 * tile_bytes(moved_rows),
         kernels: 1.0,
         chains: vec![gemm_chain(req, plan, family)],
         ..tensor
@@ -202,12 +201,10 @@ fn gemm_launch_geometry(
         return None;
     }
     let work = gemm_work(req, plan, facts.family)?;
-    // A cluster that shares B takes a tile for each of its CTAs; a pair of CTAs (`cta_group::2`) takes one together.
-    let sharers = gemm_b_sharers(*plan);
-    let programs = i64::from(req.m.div_ceil(plan.tile_m).div_ceil(sharers) * sharers)
+    let programs = i64::from(req.m.div_ceil(plan.tile_m))
         * i64::from(req.n.div_ceil(plan.tile_n))
         * i64::from(plan.splits.max(1))
-        * i64::from(plan.cluster_ctas / sharers);
+        * i64::from(plan.cluster_ctas);
     let by_threads = facts.resident_threads / plan.threads_per_block.max(1);
     let by_memory = facts.max_smem_bytes / plan.smem_bytes.max(1);
     // A persistent launch's CTAs are as many as it launches, each walking its tiles in turn: no more of them reside on a
@@ -379,8 +376,8 @@ fn rank_dense_gemm_tiles(
                 else {
                     continue;
                 };
-                // Never drop hardware TMA when the planner's own tile uses TMA (`gemm_work` does
-                // not price software thread-copy overhead against async TMA loads).
+                // Never drop hardware TMA when the planner's own tile uses TMA: `gemm_work` prices a
+                // staged operand's moves through shared memory, not its threads' issue of the copies.
                 if (own_tma.0 && !plan.uses_tma) || (own_tma.1 && !plan.b_uses_tma) {
                     continue;
                 }

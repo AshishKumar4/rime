@@ -436,6 +436,8 @@ impl Host for Through<'_> {
 enum Given {
     Input(usize),
     Output(usize),
+    /// Bytes of an input from one of its bytes on: a view, which is read where the input is.
+    Within { input: usize, from: u64, bytes: u64 },
 }
 
 impl Part {
@@ -455,6 +457,14 @@ impl Part {
                 values[tensor] = Some(step.argument(BufferDType::U8, &[bytes(tensor)]).map_err(failed)?);
                 given.push(which);
             }
+        }
+        // A view of an input is another argument, the input's bytes from where it starts.
+        for (tensor, of) in compiled.tensors.iter().enumerate().filter(|(tensor, _)| bytes(*tensor) > 0) {
+            let Some((within, from)) = of.within else { continue };
+            let input = compiled.inputs.iter().position(|input| *input == within);
+            let input = input.ok_or_else(|| Error::internal("a view is of what no argument is"))?;
+            values[tensor] = Some(step.argument(BufferDType::U8, &[bytes(tensor)]).map_err(failed)?);
+            given.push(Given::Within { input, from, bytes: bytes(tensor) });
         }
         let mut inside = Vec::new();
         for_each(&compiled.steps, &mut |step| {
@@ -509,6 +519,13 @@ impl Part {
         stream.synchronize().map_err(failed)?;
         Ok(Self { device, graph, joined: joined.into_values().collect(), given, code_bytes, transfers })
     }
+}
+
+/// The tensor of `memory`, which is this plugin's.
+fn tensor(memory: &Arc<dyn Memory>) -> Result<&Tensor, Error> {
+    let memory = memory.as_any().downcast_ref::<CudaMemory>();
+    let memory = memory.ok_or_else(|| Error::internal("a buffer is not of this plugin"))?;
+    memory.tensor.as_ref().ok_or_else(|| Error::internal("a buffer has no memory"))
 }
 
 /// Calls `visit` with each of `steps`, and those of the loops in them.
@@ -817,36 +834,36 @@ fn launch(
 
 impl Part {
     /// What its graph is to run on, which is then ready for it.
-    fn ready<'r>(&self, Run { inputs, outputs, after, .. }: &'r Run) -> Result<Vec<&'r Tensor>, Error> {
+    fn ready(&self, Run { inputs, outputs, after, .. }: &Run) -> Result<Vec<Tensor>, Error> {
         if let Some(Err(why)) = after.iter().filter_map(Event::outcome).find(Result::is_err) {
             return Err(why);
         }
         let mut arguments = Vec::with_capacity(self.given.len());
         for given in &self.given {
-            let memory = match given {
-                Given::Input(nth) => &inputs[*nth],
-                Given::Output(nth) => &outputs[*nth],
-            };
-            let memory = memory.as_any().downcast_ref::<CudaMemory>();
-            let memory = memory.ok_or_else(|| Error::internal("a buffer is not of this plugin"))?;
-            let tensor = memory.tensor.as_ref();
-            arguments.push(tensor.ok_or_else(|| Error::internal("a buffer has no memory"))?);
+            arguments.push(match given {
+                Given::Input(nth) => tensor(&inputs[*nth])?.clone(),
+                Given::Output(nth) => tensor(&outputs[*nth])?.clone(),
+                Given::Within { input, from, bytes } => {
+                    tensor(&inputs[*input])?.within(*from, BufferDType::U8, &[*bytes]).map_err(failed)?
+                }
+            });
         }
         if let Some(graph) = &self.graph {
-            lock(graph).ready(&arguments).map_err(failed)?;
+            lock(graph).ready(&arguments.iter().collect::<Vec<_>>()).map_err(failed)?;
         }
         Ok(arguments)
     }
 
     /// Starts it on what it is ready for, after all that was started on its device before. Its transfers go to
     /// `transfers`, and it returns once the last of them has.
-    fn start(&self, arguments: &[&Tensor], transfers: Option<&dyn Transfers>) -> Result<(), Error> {
+    fn start(&self, arguments: &[Tensor], transfers: Option<&dyn Transfers>) -> Result<(), Error> {
         let Some(graph) = &self.graph else {
             return Ok(());
         };
         let through = transfers.map(Through);
         let host = through.as_ref().map(|through| through as &dyn Host);
-        lock(&self.device.work).replay_with(&mut lock(graph), arguments, host).map_err(failed)
+        let arguments: Vec<&Tensor> = arguments.iter().collect();
+        lock(&self.device.work).replay_with(&mut lock(graph), &arguments, host).map_err(failed)
     }
 }
 
@@ -855,8 +872,8 @@ impl Loaded for CudaProgram {
         let _order = (self.parts.len() > 1).then(|| lock(&self.order));
         let all = || self.parts.iter().zip(&runs);
         // A device that starts waits for those that do not, so none does before all can.
-        let ready: Vec<Vec<&Tensor>> = all().map(|(part, run)| part.ready(run)).collect::<Result<_, _>>()?;
-        let start = |(part, (arguments, run)): (&Part, (&Vec<&Tensor>, &Run))| part.start(arguments, run.transfers.as_deref());
+        let ready: Vec<Vec<Tensor>> = all().map(|(part, run)| part.ready(run)).collect::<Result<_, _>>()?;
+        let start = |(part, (arguments, run)): (&Part, (&Vec<Tensor>, &Run))| part.start(arguments, run.transfers.as_deref());
         let starts = || self.parts.iter().zip(ready.iter().zip(&runs));
         // Devices that wait for the host in their runs start at once, as they may wait for each other too.
         let started = if self.parts.len() > 1 && self.parts.iter().any(|part| part.transfers) {
@@ -1047,6 +1064,34 @@ mod tests {
             assert!(held.in_use >= before.in_use + BYTES as u64, "{before:?} then {held:?}");
             assert!(held.peak >= Some(held.in_use) && pool.0 >= held.in_use && pool.1 >= pool.0, "{held:?}");
             assert!(held.limit >= held.in_use, "{held:?}");
+        }
+
+        /// Elements side by side of an argument, from a byte any tensor may start at, are read where the argument is:
+        /// a view of it, made of where it is in each run, here two runs of two arguments.
+        #[test]
+        #[ignore = "it needs a device that runs programs, as nvgpu-lean's do"]
+        fn a_program_reads_elements_side_by_side_where_its_argument_is() {
+            let program = r#""builtin.module"() ({
+  "func.func"() <{function_type = (tensor<4096xf32>) -> tensor<1024xf32>, sym_name = "main", sym_visibility = "public"}> ({
+  ^bb0(%arg0: tensor<4096xf32>):
+    %0 = "stablehlo.slice"(%arg0) <{limit_indices = array<i64: 1088>, start_indices = array<i64: 64>, strides = array<i64: 1>}> : (tensor<4096xf32>) -> tensor<1024xf32>
+    "func.return"(%0) : (tensor<1024xf32>) -> ()
+  }) : () -> ()
+}) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+            let client = Client::new(Box::new(Cuda::open().expect("a device")));
+            let program = client.compile(program.as_bytes(), &[]).expect("a program");
+            assert!(program.compiled().tensors.iter().any(|tensor| tensor.within.is_some()), "a view of the argument");
+            let words = |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|val| val.to_le_bytes()).collect() };
+            for first in [0.0, 0.5] {
+                let all: Vec<f32> = (0..4096).map(|at| at as f32 + first).collect();
+                let shape = Shape { element: Element::F32, dims: vec![4096] };
+                let given = client.buffer(0, Space::Device, shape, &words(&all)).expect("a buffer");
+                let (results, end) = program.execute(&[&given], &[], &[]).expect("a run").remove(0);
+                end.wait().expect("results");
+                let mut bytes = vec![0; 4096];
+                results[0].read(0, &mut bytes).expect("its bytes");
+                assert!(bytes == words(&all[64..1088]), "from {first}");
+            }
         }
 
         /// JAX's memory kinds on a device: a program takes a tensor in the host's pinned memory, which the device

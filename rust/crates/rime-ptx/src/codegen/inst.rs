@@ -294,6 +294,7 @@ spelled! {
         CvtBf16F32 = "cvt.rn.bf16.f32",
         CvtBf16x2F32 = "cvt.rn.bf16x2.f32",
         CvtF16F32 = "cvt.rn.f16.f32",
+        CvtF16x2E2m1x2 = "cvt.rn.f16x2.e2m1x2",
         CvtF16x2E4m3x2 = "cvt.rn.f16x2.e4m3x2",
         CvtF16x2E5m2x2 = "cvt.rn.f16x2.e5m2x2",
         CvtF16x2F32 = "cvt.rn.f16x2.f32",
@@ -481,6 +482,7 @@ impl ScalarOp {
             | Self::CutF32U64
             | Self::CvtBf16F32
             | Self::CvtF16F32
+            | Self::CvtF16x2E2m1x2
             | Self::CvtF16x2E4m3x2
             | Self::CvtF16x2E5m2x2
             | Self::CvtF32Bf16

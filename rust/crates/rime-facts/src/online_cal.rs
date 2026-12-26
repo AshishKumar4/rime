@@ -17,6 +17,8 @@
 //!   uninformative prior (`None`) distinct from an exact deterministic prior (`log_sigma == 0.0`),
 //!   and re-rank candidates through [`crate::bounds::select_candidates`].
 
+use std::collections::BTreeMap;
+
 use crate::FactsError;
 use crate::bounds::{
     BoundsError, CandidateSelection, ResidualEstimate, SkuBounds, select_candidates,
@@ -241,6 +243,192 @@ impl NodeSiliconProfile {
         let facts = pinned_facts_for(&probe.sku)
             .ok_or_else(|| FactsError::UnknownTarget(probe.sku.clone()))?;
         Self::from_probe_and_facts(probe, facts)
+    }
+
+    /// Whether `sm_clock_mhz` is a physically valid sustained clock for `sku`'s pinned facts.
+    pub fn is_valid_sm_clock(sku: &str, sm_clock_mhz: f64) -> bool {
+        let Some(facts) = pinned_facts_for(sku) else {
+            return false;
+        };
+        let Ok(bounds) = SkuBounds::from_facts(facts) else {
+            return false;
+        };
+        checked_ratio(sm_clock_mhz, bounds.clock_mhz as f64, "sm_clock_mhz").is_ok()
+    }
+
+    /// Builds or updates a validated [`NodeSiliconProfile`] from optional probe fields without
+    /// throwing on out-of-range clocks or throughput samples: each rejected field is returned in
+    /// the second element (`field -> reason`) while valid sibling rates or `base` scales are
+    /// retained. Raises [`BoundsError`] only when `sku` is unknown or lacks pinned facts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_validated_probe(
+        sku: &str,
+        sm_clock_mhz: Option<f64>,
+        base: Option<&Self>,
+        dram_bytes_per_s: Option<f64>,
+        l2_bytes_per_s: Option<f64>,
+        tensor16_flops_per_s: Option<f64>,
+        launch_gap_seconds: Option<f64>,
+    ) -> Result<(Self, BTreeMap<String, String>), BoundsError> {
+        let facts = pinned_facts_for(sku)
+            .ok_or_else(|| FactsError::UnknownTarget(sku.into()))?;
+        let bounds = SkuBounds::from_facts(facts)?;
+        let spec_clock_mhz = bounds.clock_mhz as f64;
+        let clock_hz = spec_clock_mhz * 1e6;
+        let prior = base.filter(|p| p.sku.eq_ignore_ascii_case(&facts.part));
+        let mut rejected = BTreeMap::new();
+
+        let fallback_clock = prior.map_or(spec_clock_mhz, |p| p.measured_clock_mhz);
+        let (valid_clock, clock_scale) = match sm_clock_mhz {
+            Some(clk) => match checked_ratio(clk, spec_clock_mhz, "sm_clock_mhz") {
+                Ok(scale) => (clk, scale),
+                Err(err) => {
+                    rejected.insert("sm_clock_mhz".to_string(), err.to_string());
+                    (fallback_clock, fallback_clock / spec_clock_mhz)
+                }
+            },
+            None => (fallback_clock, fallback_clock / spec_clock_mhz),
+        };
+
+        let reclock = |existing: &Self| -> Self {
+            let ratio = clock_scale / existing.clock_scale;
+            let project = |val: f64, label: &str| {
+                let scaled = val * ratio;
+                if checked_scale(scaled, label).is_ok() {
+                    scaled
+                } else {
+                    clock_scale
+                }
+            };
+            Self {
+                sku: existing.sku.clone(),
+                spec_clock_mhz: existing.spec_clock_mhz,
+                measured_clock_mhz: valid_clock,
+                clock_scale,
+                dram_scale: existing.dram_scale,
+                l2_scale: project(existing.l2_scale, "l2_scale"),
+                tensor_scale: project(existing.tensor_scale, "tensor_scale"),
+                launch_gap_seconds: existing.launch_gap_seconds,
+                spec_launch_gap_seconds: existing.spec_launch_gap_seconds,
+            }
+        };
+
+        let mut kept_any = false;
+        let mut kept_dram: Option<f64> = None;
+        if let Some(v) = dram_bytes_per_s {
+            let dram_spec = bounds
+                .dram
+                .as_ref()
+                .map(|r| r.capacity.aggregate_per_cycle_f64() * clock_hz)
+                .ok_or_else(|| {
+                    BoundsError::InvalidModel(format!("SKU {:?} missing DRAM spec rate", facts.part))
+                })?;
+            match checked_ratio(v, dram_spec, "dram_bytes_per_s") {
+                Ok(scale) => {
+                    kept_dram = Some(scale);
+                    kept_any = true;
+                }
+                Err(err) => {
+                    rejected.insert("dram_bytes_per_s".to_string(), err.to_string());
+                }
+            }
+        }
+
+        let mut kept_l2: Option<f64> = None;
+        if let Some(v) = l2_bytes_per_s {
+            let l2_spec = bounds
+                .l2
+                .as_ref()
+                .map(|r| r.capacity.aggregate_per_cycle_f64() * clock_hz)
+                .ok_or_else(|| {
+                    BoundsError::InvalidModel(format!("SKU {:?} missing L2 spec rate", facts.part))
+                })?;
+            match checked_ratio(v, l2_spec, "l2_bytes_per_s") {
+                Ok(scale) => {
+                    kept_l2 = Some(scale);
+                    kept_any = true;
+                }
+                Err(err) => {
+                    rejected.insert("l2_bytes_per_s".to_string(), err.to_string());
+                }
+            }
+        }
+
+        let mut kept_tensor: Option<f64> = None;
+        if let Some(v) = tensor16_flops_per_s {
+            let t16_spec = bounds
+                .tensor_macs_16
+                .as_ref()
+                .map(|r| 2.0 * r.capacity.aggregate_per_cycle_f64() * clock_hz)
+                .ok_or_else(|| {
+                    BoundsError::InvalidModel(format!(
+                        "SKU {:?} missing 16-bit tensor spec rate",
+                        facts.part
+                    ))
+                })?;
+            match checked_ratio(v, t16_spec, "tensor16_flops_per_s") {
+                Ok(scale) => {
+                    kept_tensor = Some(scale);
+                    kept_any = true;
+                }
+                Err(err) => {
+                    rejected.insert("tensor16_flops_per_s".to_string(), err.to_string());
+                }
+            }
+        }
+
+        let mut kept_gap: Option<f64> = None;
+        if let Some(g) = launch_gap_seconds {
+            match checked_launch_gap(g, "launch_gap_seconds") {
+                Ok(gap) => {
+                    kept_gap = Some(gap);
+                    kept_any = true;
+                }
+                Err(err) => {
+                    rejected.insert("launch_gap_seconds".to_string(), err.to_string());
+                }
+            }
+        }
+
+        if kept_any {
+            let spec_launch_gap_seconds = facts
+                .launch_kernel_gap_ps
+                .map_or(0.0, |ps| (ps as f64) * 1e-12);
+            return Ok((
+                Self {
+                    sku: facts.part.clone(),
+                    spec_clock_mhz,
+                    measured_clock_mhz: valid_clock,
+                    clock_scale,
+                    dram_scale: kept_dram.unwrap_or(1.0),
+                    l2_scale: kept_l2.unwrap_or(clock_scale),
+                    tensor_scale: kept_tensor.unwrap_or(clock_scale),
+                    launch_gap_seconds: kept_gap.unwrap_or(spec_launch_gap_seconds),
+                    spec_launch_gap_seconds,
+                },
+                rejected,
+            ));
+        }
+        if let Some(existing) = prior {
+            return Ok((reclock(existing), rejected));
+        }
+        let spec_launch_gap_seconds = facts
+            .launch_kernel_gap_ps
+            .map_or(0.0, |ps| (ps as f64) * 1e-12);
+        Ok((
+            Self {
+                sku: facts.part.clone(),
+                spec_clock_mhz,
+                measured_clock_mhz: valid_clock,
+                clock_scale,
+                dram_scale: 1.0,
+                l2_scale: clock_scale,
+                tensor_scale: clock_scale,
+                launch_gap_seconds: spec_launch_gap_seconds,
+                spec_launch_gap_seconds,
+            },
+            rejected,
+        ))
     }
 
     /// Canonical restore entry point: resolves `sku` against pinned `nvgpu-lean` facts, derives
@@ -992,5 +1180,54 @@ mod tests {
         .unwrap();
         assert_eq!(sel.best_regret_index, 1);
         assert!(fused[1].mu_seconds < fused[0].mu_seconds);
+    }
+
+    #[test]
+    fn validated_probe_reports_rejected_fields_without_dropping_valid_siblings() {
+        let facts = pinned_facts_for("b300").unwrap();
+        let bounds = SkuBounds::from_facts(facts).unwrap();
+        let hz = (bounds.clock_mhz as f64) * 1e6;
+        let dram_spec = bounds.dram.as_ref().unwrap().capacity.aggregate_per_cycle_f64() * hz;
+        let l2_spec = bounds.l2.as_ref().unwrap().capacity.aggregate_per_cycle_f64() * hz;
+        let t16_spec = 2.0 * bounds.tensor_macs_16.as_ref().unwrap().capacity.aggregate_per_cycle_f64() * hz;
+
+        assert!(NodeSiliconProfile::is_valid_sm_clock("b300", bounds.clock_mhz as f64));
+        assert!(!NodeSiliconProfile::is_valid_sm_clock("b300", 1.0));
+        assert!(!NodeSiliconProfile::is_valid_sm_clock("unknown-gpu", 1000.0));
+
+        // Out-of-range DRAM is reported in `rejected` while valid L2 and tensor rates are kept.
+        let (prof, rejected) = NodeSiliconProfile::from_validated_probe(
+            "b300",
+            None,
+            None,
+            Some(dram_spec / 1000.0),
+            Some(0.9 * l2_spec),
+            Some(0.8 * t16_spec),
+            None,
+        )
+        .unwrap();
+        assert!(rejected.contains_key("dram_bytes_per_s"));
+        assert_eq!(rejected.len(), 1);
+        assert!((prof.dram_scale() - 1.0).abs() < 1e-12);
+        assert!((prof.l2_scale() - 0.9).abs() < 1e-9);
+        assert!((prof.tensor_scale() - 0.8).abs() < 1e-9);
+
+        // Invalid clock falls back to `base`'s clock and preserves `base` scales via reclock.
+        let (reclocked, rej2) = NodeSiliconProfile::from_validated_probe(
+            "b300",
+            Some(1.0),
+            Some(&prof),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(rej2.contains_key("sm_clock_mhz"));
+        assert!((reclocked.l2_scale() - 0.9).abs() < 1e-9);
+        assert!((reclocked.tensor_scale() - 0.8).abs() < 1e-9);
+
+        // Unknown SKU still returns Err (never silently swallowed).
+        assert!(NodeSiliconProfile::from_validated_probe("unknown-gpu", None, None, None, None, None, None).is_err());
     }
 }

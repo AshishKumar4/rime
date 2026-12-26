@@ -15,6 +15,8 @@ CPU_ABI_TARGET_NAME: str
 CUDA_MAX_GRID_X: int
 CUDA_MAX_GRID_Y: int
 CUDA_MAX_GRID_Z: int
+RECURRENCE_CHUNK: int
+CHUNK_TABLE_WORDS: int
 CANON_NODE_KINDS: dict[str, int]
 
 class CanonNodeKinds:
@@ -836,6 +838,9 @@ class CanonSession:
         self, roots: Sequence[int]
     ) -> tuple[list[bytes], dict[str, int]]: ...
 
+class HookRefused(ValueError):
+    """Raised when `HookBuilder` rejects a hook outside Rime's element-program contract."""
+
 class HookBuilder:
     """One element program (`rime_ptx::codegen::hooks`): each method returns the index of the value it makes,
     `finish` the program's canonical text, which a GEMM composite's `hook`/`prologue_a`/`prologue_b` carries."""
@@ -1066,6 +1071,10 @@ def facts_family_for(generation: str) -> str | None: ...
 def facts_catalog_targets() -> dict[str, TargetHandle]: ...
 def facts_catalog_skus() -> dict[tuple[str, str], TargetHandle]: ...
 def facts_target_by_sku(sku_id: str, isa: str) -> TargetHandle: ...
+def facts_sku_of(
+    identifier: str, generation: str | None = None, pinned_only: bool = False
+) -> str | None: ...
+def facts_has_pinned_facts(sku: str) -> bool: ...
 def facts_sku_bounds_summary(sku: str) -> SkuBoundsSummaryDict: ...
 def facts_sku_roofline_bound(
     sku: str,
@@ -1872,6 +1881,19 @@ class NodeSiliconProfile:
         tensor16_flops_per_s: float | None = None,
         launch_gap_seconds: float | None = None,
     ) -> NodeSiliconProfile: ...
+    @staticmethod
+    def is_valid_sm_clock(sku: str, sm_clock_mhz: float) -> bool: ...
+    @staticmethod
+    def from_validated_probe(
+        sku: str,
+        *,
+        sm_clock_mhz: float | None = None,
+        base: NodeSiliconProfile | None = None,
+        dram_bytes_per_s: float | None = None,
+        l2_bytes_per_s: float | None = None,
+        tensor16_flops_per_s: float | None = None,
+        launch_gap_seconds: float | None = None,
+    ) -> tuple[NodeSiliconProfile, dict[str, str]]: ...
     def to_dict(self) -> dict[str, object]: ...
     @staticmethod
     def from_dict(data: Mapping[str, object]) -> NodeSiliconProfile: ...
@@ -2295,12 +2317,14 @@ class ConvBackwardDict(TypedDict):
     sums: GeneratedKernelDict
     scratch: ConvScratchDict
 
-class WalkLaunchDict(TypedDict):
+class WalkLaunchPlanDict(TypedDict):
     stage: str
-    kernel: GeneratedKernelDict
     operands: list[int]
     results: list[int]
     scratch: list[int]
+
+class WalkLaunchDict(WalkLaunchPlanDict):
+    kernel: GeneratedKernelDict
 
 class WalkLayoutDict(TypedDict):
     threads: int
@@ -2312,6 +2336,13 @@ class WalkLayoutDict(TypedDict):
 
 class ChannelWalkDict(TypedDict):
     launches: list[WalkLaunchDict]
+    scratch: list[int]
+    layout: WalkLayoutDict
+
+class ChannelWalkPlanDict(TypedDict):
+    admitted: bool
+    reason: str | None
+    launches: list[WalkLaunchPlanDict]
     scratch: list[int]
     layout: WalkLayoutDict
 
@@ -2608,6 +2639,7 @@ def codegen_emit_block_quantize_ptx(
     decoded_dtype: str | None = None,
     kept_dtype: str | None = None,
     scale_group_blocks: int = 1,
+    slices: Sequence[int] | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_row_map_ptx(
     target_sm: str,
@@ -2626,6 +2658,15 @@ def codegen_emit_router_ptx(
     accurate: bool = False,
     uses_pdl: bool = False,
     threads_per_block: int = 128,
+    score_function: str = "softmax",
+    has_bias: bool = False,
+    bias_in_weights: bool = False,
+    expert_groups: int = 1,
+    groups_per_token: int = 1,
+    group_score: str = "top2",
+    excluded_group_score: float | None = None,
+    weight_sum_epsilon: float = 0.0,
+    weight_sum_min: float = 0.0,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_gather_row_ptx(
     target_sm: str,
@@ -2851,7 +2892,9 @@ def codegen_emit_linear_ce_ptx(
     requested_tile_k: int = 0,
 ) -> GeneratedKernelDict: ...
 class AttentionLaunchPlanDict(TypedDict):
-    family: str
+    admitted: bool
+    reason: str | None
+    family: str | None
     block_q: int
     block_kv: int
     head_dim: int
@@ -2866,7 +2909,7 @@ class AttentionLaunchPlanDict(TypedDict):
     tmem_columns: int
     kv_splits: int
     page_size: int
-    swizzle: str
+    swizzle: str | None
 
 def codegen_plan_attention_launch(
     target_sm: str,
@@ -2943,6 +2986,23 @@ def codegen_emit_qsa_attention_ptx(
     requested_block_q: int = 0,
     requested_block_kv: int = 0,
 ) -> GeneratedKernelDict: ...
+class RecurrenceLaunchPlanDict(TypedDict):
+    admitted: bool
+    reason: str | None
+    family: str | None
+    chunk_size: int
+    key_dim: int
+    value_block: int
+    conv_width: int
+    stages: int
+    threads_per_block: int
+    smem_bytes: int
+    tmem_columns: int
+    swizzle: str | None
+    v_swizzle: str | None
+    k_outer_box: int
+    v_outer_box: int
+
 def codegen_plan_recurrence_launch(
     target_sm: str,
     batch: int,
@@ -2965,7 +3025,7 @@ def codegen_plan_recurrence_launch(
     uses_pdl: bool = False,
     requested_chunk_size: int = 0,
     requested_value_block: int = 0,
-) -> dict[str, object]: ...
+) -> RecurrenceLaunchPlanDict: ...
 def codegen_emit_recurrence_step_ptx(
     target_sm: str,
     batch: int,
@@ -2985,6 +3045,57 @@ def codegen_emit_recurrence_step_ptx(
     accurate: bool = False,
     uses_pdl: bool = False,
 ) -> GeneratedKernelDict: ...
+class RecurrenceStepStagedPlanDict(TypedDict):
+    admitted: bool
+    reason: str | None
+
+def codegen_plan_recurrence_step_staged(
+    target_sm: str,
+    batch: int,
+    seq_len: int,
+    num_heads: int,
+    key_dim: int,
+    value_dim: int,
+    *,
+    key_heads: int = 0,
+    io_dtype: str = "bf16",
+    state_dtype: str = "bf16",
+    hist_dtype: str = "bf16",
+    taps_dtype: str | None = None,
+    cbias_dtype: str | None = None,
+    out_weight_dtype: str | None = None,
+    decay: str = "per_head",
+    delta_rule: bool = True,
+    conv_width: int = 0,
+    conv_order: str = "vqk",
+    has_silu: bool = False,
+    has_bias: bool = False,
+    has_skip: bool = False,
+    has_active: bool = False,
+    qk_l2norm: bool = False,
+    q_scale: float = 1.0,
+    has_gated_rmsnorm: bool = False,
+    gate_first: bool = False,
+    norm_eps: float = 1e-6,
+    norm_round_in: bool = False,
+    stochastic_bf16_state: bool = False,
+    accurate: bool = False,
+    uses_pdl: bool = False,
+    last_only: bool = False,
+    has_output: bool = True,
+    out_dtype: str | None = None,
+    has_write_gate: bool = False,
+    readout: str = "after",
+    has_own: bool = False,
+    gate_activation: str = "silu",
+    norm_rounded: bool = False,
+    gates: str = "given",
+    gate_bound: float | None = None,
+    gate_limit_lo: float | None = None,
+    gate_limit_hi: float | None = None,
+    write_step: bool = False,
+    gate_dtype: str | None = None,
+) -> RecurrenceStepStagedPlanDict: ...
 def codegen_emit_recurrence_step_staged_ptx(
     target_sm: str,
     batch: int,
@@ -3205,6 +3316,26 @@ def codegen_emit_selective_scan_ptx(
     slots_given: int = 0,
     slots_held: int = 0,
 ) -> ChannelWalkDict: ...
+def codegen_plan_channel_walk(
+    target_sm: str,
+    batch: int,
+    seq_len: int,
+    channels: int,
+    *,
+    states: int = 0,
+    io_dtype: str = "bf16",
+    gate_dtype: str | None = None,
+    rows_dtype: str | None = None,
+    gate_group: int = 1,
+    biased: bool = False,
+    has_starts: bool = False,
+    backward: bool = False,
+    uses_pdl: bool = False,
+    span_tokens: int = 0,
+    sm_count: int = 0,
+    slots_given: int = 0,
+    slots_held: int = 0,
+) -> ChannelWalkPlanDict: ...
 def codegen_derive_tma_2d(
     rows: int,
     cols: int,

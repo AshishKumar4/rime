@@ -245,7 +245,6 @@ pub(crate) fn emit_gmm_tma_atoms(
             (up_map, up_rows),
             bar_reg,
             swiglu_b_segments == 2,
-            None,
         );
     } else if swiglu_b_segments == 2 {
         body.push(format!("add.u32 %r_bcol_u, {n_reg}, {up_rows};"));
@@ -385,7 +384,7 @@ fn build_gmm_abi_and_params(
         }
         (None, GemmScaleMode::BlockScaledNvFp4) => DimConstraint::LogicalMultipleOf(64),
         (None, _) => {
-            if plan.uses_tma {
+            if plan.loads_k_rows_by_tma(spec.b_kn) {
                 DimConstraint::LogicalMultipleOf(tma_k_align)
             } else if req.dtype.is_block_scaled_fp4() {
                 DimConstraint::LogicalMultipleOf(2)
@@ -2172,7 +2171,6 @@ fn build_gmm_mma_sync(
         wait: wait_parity,
         arrive,
         turns: None,
-        shared: None,
     };
     if w_uses_tma || ws_cp {
         rings.push(ws_ring.consume(&mut body, !ws_cp, emit_compute_stage));
@@ -4255,14 +4253,14 @@ fn build_tgmm_hopper(
                 if a.tma {
                     emit_tma_kn_b_atoms(
                         body, req.dtype, a.swizzle, tile_k, tile_m, "%rd_tmap_a", sbase, "%r_nbase", "%r_tld", None,
-                        ("%rd_tmap_a", "%r_nbase"), bar, false, None,
+                        ("%rd_tmap_a", "%r_nbase"), bar, false,
                     );
                 }
                 if b.tma {
                     body.push(format!("add.u32 %r_bbase, {sbase}, {a_bytes};"));
                     emit_tma_kn_b_atoms(
                         body, req.dtype, b.swizzle, tile_k, tile_n, "%rd_tmap_b", "%r_bbase", "%r_kbase", "%r_tld", None,
-                        ("%rd_tmap_b", "%r_kbase"), bar, false, None,
+                        ("%rd_tmap_b", "%r_kbase"), bar, false,
                     );
                 }
             };

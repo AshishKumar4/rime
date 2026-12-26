@@ -671,9 +671,9 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     )
     assert plan_tgmm_det["splits"] == 1
 
-    # Hopper persistent 2x1 cluster cooperative plan + CLC rejection on sm_90a + odd-N non-persistent cluster=1.
+    # Hopper persistent ping-pong plan + CLC rejection on sm_90a + odd-N non-persistent cluster=1.
     plan_h100 = rime.codegen_plan_gemm_launch("sm_90a", 1024, 1024, 1024, persistent=True)
-    assert plan_h100["cluster_ctas"] == 2 and plan_h100["pingpong"] is False and plan_h100["warpgroups"] == 2
+    assert plan_h100["cluster_ctas"] == 1 and plan_h100["pingpong"] is True and plan_h100["warpgroups"] == 2
     plan_h100_odd = rime.codegen_plan_gemm_launch("sm_90a", 256, 128, 64, persistent=False)
     assert plan_h100_odd["cluster_ctas"] == 1
     with pytest.raises(ValueError):
@@ -1048,27 +1048,31 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
 
 def test_stage4_attention_decode_and_qsa_direct_ptx_codegen_and_abi() -> None:
     # FlashDecoding GQA-packed paged split-KV plan on Blackwell B300 (asymmetric MLA 192/128);
-    # split decode refuses sinks (sinks fold at merge).
-    with pytest.raises(ValueError):
-        rime.codegen_plan_attention_launch(
-            "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, page_size=16,
-            mask="sliding_window", window_size=4096, softcap=True, has_sinks=True, uses_pdl=True,
-        )
+    # split decode refuses sinks (sinks fold at merge) via `{admitted: False, reason: ...}`.
+    declined_sinks = rime.codegen_plan_attention_launch(
+        "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, page_size=16,
+        mask="sliding_window", window_size=4096, softcap=True, has_sinks=True, uses_pdl=True,
+    )
+    assert declined_sinks["admitted"] is False and declined_sinks["reason"]
+    assert declined_sinks["kv_splits"] == 0 and declined_sinks["family"] is None
     plan_dec = rime.codegen_plan_attention_launch(
         "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, page_size=16,
         mask="sliding_window", window_size=4096, softcap=True, uses_pdl=True,
     )
+    assert plan_dec["admitted"] is True and plan_dec["reason"] is None
     assert plan_dec["gqa_ratio"] == 8 and plan_dec["gqa_packed_q"] is True
     assert plan_dec["kv_splits"] >= 8 and plan_dec["page_size"] == 16
 
-    with pytest.raises(ValueError):
-        rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 30, 8, 128)
-    with pytest.raises(ValueError):
-        rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 32, 4, 128, has_doc_ids=True)
-    with pytest.raises(ValueError):
+    for bad_plan in (
+        rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 30, 8, 128),
+        rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 32, 4, 128, has_doc_ids=True),
         rime.codegen_plan_attention_launch(
             "sm_103a", 2, 64, 64, 8, 4, 128, kind="qsa_fwd", page_size=16
-        )
+        ),
+    ):
+        assert bad_plan["admitted"] is False and bad_plan["reason"]
+    with pytest.raises(ValueError):
+        rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 32, 4, 128, kind="bogus_kind")
 
     plan_mrg = rime.codegen_plan_attention_launch(
         "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, kind="decode_merge", page_size=16,
@@ -1185,6 +1189,12 @@ def test_stage4_attention_decode_and_qsa_direct_ptx_codegen_and_abi() -> None:
         )
 
 
+def unemitted(walk: dict) -> dict:
+    """An emitted channel walk as Rime plans it (`codegen_plan_channel_walk`): its launches without their kernels."""
+    launches = [{key: value for key, value in launch.items() if key != "kernel"} for launch in walk["launches"]]
+    return {**walk, "launches": launches}
+
+
 def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> None:
     # Canonical lowercase swizzle + plan -> emit chunked recurrence round-trip across SMs,
     # including coherent unpinned C=64 matching chunk_bwd, explicit requested_chunk_size=128,
@@ -1231,21 +1241,22 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         assert rec_gen["smem_bytes"] == plan_rec["smem_bytes"]
         assert rec_gen["tmem_columns"] == plan_rec["tmem_columns"]
 
-    # Explicit scope enforcement (no silent flag drops) & arbitrary long-tap conv1d (W=31).
-    with pytest.raises(ValueError):
-        rime.codegen_plan_recurrence_launch("sm_103a", 2, 256, 1, 1, 2560, kind="conv1d_fwd", conv_width=1, has_state_in=True)
-    with pytest.raises(ValueError):
-        rime.codegen_plan_recurrence_launch("sm_103a", 2, 2048, 16, 128, 128, kind="chunk_state", has_state_in=True)
-    with pytest.raises(ValueError):
-        rime.codegen_plan_recurrence_launch("sm_103a", 2, 2048, 16, 128, 128, kind="chunk_state", accurate=True)
-    with pytest.raises(ValueError):
-        rime.codegen_plan_recurrence_launch("sm_103a", 2, 64, 16, 128, 128, kind="bwd", has_state_in=False)
-    with pytest.raises(ValueError):
+    # Explicit scope enforcement (verdict `{admitted: False, reason: ...}`) & arbitrary long-tap conv1d (W=31).
+    for bad_rec in (
+        rime.codegen_plan_recurrence_launch("sm_103a", 2, 256, 1, 1, 2560, kind="conv1d_fwd", conv_width=1, has_state_in=True),
+        rime.codegen_plan_recurrence_launch("sm_103a", 2, 2048, 16, 128, 128, kind="chunk_state", has_state_in=True),
+        rime.codegen_plan_recurrence_launch("sm_103a", 2, 2048, 16, 128, 128, kind="chunk_state", accurate=True),
+        rime.codegen_plan_recurrence_launch("sm_103a", 2, 64, 16, 128, 128, kind="bwd", has_state_in=False),
         rime.codegen_plan_recurrence_launch(
             "sm_103a", 2, 100, 16, 128, 128, kind="chunk_intra", requested_chunk_size=100
-        )
+        ),
+    ):
+        assert bad_rec["admitted"] is False and bad_rec["reason"]
+        assert bad_rec["chunk_size"] == 0 and bad_rec["family"] is None
+    with pytest.raises(ValueError):
+        rime.codegen_plan_recurrence_launch("sm_103a", 2, 64, 16, 128, 128, kind="bogus_kind")
     tail_plan = rime.codegen_plan_recurrence_launch("sm_103a", 2, 100, 16, 128, 128, kind="chunk_intra")
-    assert tail_plan["chunk_size"] == 64
+    assert tail_plan["admitted"] is True and tail_plan["reason"] is None and tail_plan["chunk_size"] == 64
 
     conv31_plan = rime.codegen_plan_recurrence_launch(
         "sm_103a", 2, 256, 1, 1, 2560, kind="conv1d_bwd", conv_width=31, has_state_in=True, has_state_out=True
@@ -1279,12 +1290,17 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
             assert "red.global" not in launch["ptx_text"]
             kernels.append(launch)
     # A diagonal recurrence's forward and backward over rows of spans: a summary, a join and a walk through
-    # their scratch, each launch bound to the composite's operands, results and scratch buffers.
+    # their scratch, each launch bound to the composite's operands, results and scratch buffers; planned without
+    # emitting, the same launches without their kernels, and a call the emitter refuses refused.
     for backward in (False, True):
         walked = rime.codegen_emit_diagonal_scan_ptx("sm_103a", 8, 4096, 2560, has_starts=True, backward=backward)
         assert [launch["stage"] for launch in walked["launches"]] == ["summary", "join", "walk"]
         assert len(walked["scratch"]) == (3 if backward else 2) and walked["layout"]["spans"] > 1
+        planned = rime.codegen_plan_channel_walk("sm_103a", 8, 4096, 2560, has_starts=True, backward=backward)
+        assert (planned.pop("admitted"), planned.pop("reason")) == (True, None) and planned == unemitted(walked)
         kernels.extend(launch["kernel"] for launch in walked["launches"])
+    declined = rime.codegen_plan_channel_walk("sm_103a", 1, 64, 96, gate_group=5)
+    assert not declined["admitted"] and declined["reason"] and not declined["launches"]
     # Mamba's selective scan over one 4096-token row of 5120 channels and 16 states, its step biased: spans, and the
     # backward's B and C gradients summed over the blocks by a reduction of its own.
     for backward in (False, True):
@@ -1294,6 +1310,10 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         stages = ["summary", "join", "walk"] + (["reduce"] if backward else [])
         assert [launch["stage"] for launch in scanned["launches"]] == stages
         assert len(scanned["scratch"]) == (4 if backward else 2) and scanned["layout"]["spans"] > 1
+        planned = rime.codegen_plan_channel_walk(
+            "sm_103a", 1, 4096, 5120, states=16, biased=True, has_starts=True, backward=backward
+        )
+        assert (planned.pop("admitted"), planned.pop("reason")) == (True, None) and planned == unemitted(scanned)
         kernels.extend(launch["kernel"] for launch in scanned["launches"])
     # A forked scan over one 4096-token row of a decision tree's documents, a given state and 64 held: one span, the
     # forward a walk through no scratch, the backward its walk and reduction.

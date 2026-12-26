@@ -39,9 +39,10 @@ pub use chunk_bwd::{
     emit_recurrence_chunk_bwd_wy_key_ptx_with_facts, plan_recurrence_chunk_bwd_dq_dh_with_facts,
     plan_recurrence_chunk_bwd_wy_key_with_facts,
 };
-/// The words of a chunk's entry in a packed row's chunk table (`S32 [B, NC, 4]`): its first token, its tokens and
-/// the 64-bit mask of the documents starting at its rows (`heads::TABLE_WORDS`).
-pub use heads::TABLE_WORDS as CHUNK_TABLE_WORDS;
+/// The tokens of a chunk (`heads::CHUNK`) and the words of a chunk's entry in a packed row's chunk table
+/// (`S32 [B, NC, 4]`, `heads::TABLE_WORDS`): its first token, its tokens and the 64-bit mask of the documents
+/// starting at its rows.
+pub use heads::{CHUNK as RECURRENCE_CHUNK, TABLE_WORDS as CHUNK_TABLE_WORDS};
 pub use conv1d::{
     ConvLayout, ConvPiece, DepthwiseConv1dSpec, derive_conv1d_layout, emit_depthwise_conv1d_bwd_ptx,
     emit_depthwise_conv1d_bwd_ptx_with_facts, emit_depthwise_conv1d_fwd_ptx,

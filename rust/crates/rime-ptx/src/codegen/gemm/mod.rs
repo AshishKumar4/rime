@@ -2104,6 +2104,20 @@ mod tests {
         }
     }
 
+    /// A's binding in `kernel`: its map of `[rows, cols]` 16-bit elements where TMA loads it (`tmap_a`), else its
+    /// buffer (`p_a`); buffer 0 either way.
+    fn a_bound(kernel: &GeneratedKernel, rows: u32, cols: u32) -> (&'static str, crate::codegen::machine::launch::ParamVal) {
+        use crate::codegen::machine::launch::ParamVal;
+        match kernel.module.kernels[0].params.iter().position(|param| param.name == "tmap_a") {
+            Some(index) => {
+                let map = kernel.formal_abi.tma_expectations.iter().find(|map| usize::from(map.param_index) == index).unwrap();
+                let (box_cols, box_rows) = (map.box_dim[0], map.box_dim[1]);
+                ("tmap_a", ParamVal::Tma2d { buf: 0, rows, cols, box_rows, box_cols, elem_bytes: 2 })
+            }
+            None => ("p_a", ParamVal::Buf(0)),
+        }
+    }
+
     fn buf2(
         dtype: crate::codegen::tma::BufferDType,
         d0: u64,
@@ -3315,127 +3329,114 @@ mod tests {
         }
     }
 
+    /// A split pair's finish quantizes its output's blocks as the whole kernel does: a product of 128 rows by 128 columns
+    /// over a depth of 256, MXFP8 or NVFP4 out, its scales in rows or in Blackwell's tiles, its two parts' FP32 sums (exact:
+    /// sixteenths of sixteenths) through a finish whose warps quantize each block, and the depth taken whole by one launch.
+    /// Their codes and scales are the same bytes.
     #[test]
-    fn a_hopper_cluster_shares_b_down_m_behavioral_ptx_eval() {
-        // Row 19609: a persistent Hopper tile both consumer warpgroups multiply shares its B with the next tile down M
-        // in a cluster of two, each CTA loading half of B's box rows into both (`.multicast::cluster`) and freeing
-        // each slot on both CTAs' empty barriers. Three tiles down M (the cluster's second turn half past M), three
-        // across N, seven steps of K over two slots, B N-minor and K-minor: every product exact past every tail.
-        use crate::codegen::machine::launch::{ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid};
-        use crate::codegen::tma::BufferDType;
+    fn a_split_pairs_finish_quantizes_its_blocks_as_the_whole_product_does_behavioral_ptx_eval() {
+        use crate::codegen::machine::launch::{ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, run_ptx_grid_3d};
+        use crate::codegen::tma::{BufferContract, BufferDType, KernelParamBinding};
 
-        let mut facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
-        facts.multiprocessors = 2;
-        let (m, n, k) = (300usize, 320usize, 200usize);
-        for b_kn in [true, false] {
-            let req = GemmPlanRequest {
-                output_dtype: GemmOutputDType::F32,
-                m: m as u32,
-                n: n as u32,
-                k: k as u32,
-                persistent: true,
-                uses_pdl: false,
-                requested_tile_m: 128,
-                requested_tile_n: 128,
-                requested_tile_k: 32,
-                requested_stages: 2,
-                ..base_stage4_req()
-            };
-            let (plan, _) = derive_gemm_plan_for_layout(req, facts, (b_kn, 1), GemmReads::NONE).unwrap();
-            assert!(plan.cluster_ctas == 2 && !plan.uses_cta_group_2 && !plan.pingpong, "{b_kn}: {plan:?}");
-            let spec = Stage4GemmSpec {
-                target_sm: TargetSm::Sm90a,
-                req,
-                b_kn,
-                b_parts: 1,
-                epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales: false,
-                round_pre_act: false,
-            };
-            let kernel = emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
-            assert_eq!(kernel.formal_abi.required_cluster, [2, 1, 1]);
-            let draw = |count: usize, salt: usize| -> Vec<f32> {
-                (0..count)
-                    .map(|i| bf16_to_f32(f32_to_bf16((((i * (2 * salt + 1) + salt) % 13) as f32 - 6.0) * 0.125)))
-                    .collect()
-            };
-            let (a, b) = (draw(m * k, 1), draw(k * n, 2));
-            let (mu, nu, ku) = (m as u64, n as u64, k as u64);
-            let (b_rows, b_cols) = if b_kn { (k, n) } else { (n, k) };
-            let args = [buf2(BufferDType::Bf16, mu, ku), buf2(BufferDType::Bf16, b_rows as u64, b_cols as u64)];
-            let grid = kernel.formal_abi.eval_launch(TargetSm::Sm90a, &args, &[buf2(BufferDType::F32, mu, nu)], &[], None)
-                .unwrap_or_else(|error| panic!("{error:?}"))
-                .grid();
-            let params: Vec<(&str, ParamVal)> = kernel.module.kernels[0].params.iter().enumerate()
-                .map(|(index, param)| {
-                    let tma = |buf: usize, rows: usize, cols: usize| {
-                        let expected = kernel.formal_abi.tma_expectations.iter()
-                            .find(|expected| usize::from(expected.param_index) == index)
-                            .unwrap_or_else(|| panic!("no map for {}", param.name));
-                        ParamVal::Tma2d {
-                            buf,
-                            rows: rows as u32,
-                            cols: cols as u32,
-                            box_rows: expected.box_dim[1],
-                            box_cols: expected.box_dim[0],
-                            elem_bytes: 2,
-                        }
-                    };
-                    let bound = match param.name.as_str() {
-                        "tmap_a" => tma(0, m, k),
-                        "tmap_b" => tma(1, b_rows, b_cols),
-                        "p_out" => ParamVal::Buf(2),
-                        "p_m" => ParamVal::U32(m as u32),
-                        "p_n" => ParamVal::U32(n as u32),
-                        "p_k" => ParamVal::U32(k as u32),
-                        other => panic!("unexpected parameter {other}"),
-                    };
-                    (param.name.as_str(), bound)
-                })
-                .collect();
-            let b_stored = if b_kn { b.clone() } else { (0..n * k).map(|i| b[(i % k) * n + i / k]).collect() };
-            let res = run_ptx_grid(
-                &kernel.ptx_text,
-                [grid[0], grid[1]],
-                kernel.threads_per_block,
-                kernel.smem_bytes,
-                &params,
-                vec![bf16_bytes(&a), bf16_bytes(&b_stored), vec![0u8; m * n * 4]],
-            );
-            let out = read_f32s(&res.buffers[2]);
-            for r in 0..m {
-                for c in 0..n {
-                    let want: f64 = (0..k).map(|i| f64::from(a[r * k + i]) * f64::from(b[i * n + c])).sum();
-                    let got = f64::from(out[r * n + c]);
-                    assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "{b_kn} ({r}, {c}): {got} != {want}");
-                }
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let (m, n, k) = (128usize, 128usize, 256usize);
+        let draw = |count: usize, salt: usize| -> Vec<f32> {
+            (0..count).map(|i| bf16_to_f32(f32_to_bf16((((i * (2 * salt + 1) + salt) % 13) as f32 - 6.0) * 0.0625))).collect()
+        };
+        let (a, b) = (draw(m * k, 1), draw(n * k, 2));
+        let operands = [buf2(BufferDType::Bf16, m as u64, k as u64), buf2(BufferDType::Bf16, n as u64, k as u64)];
+        // Every launch's buffers: A, B, the FP32 sums, the codes and the scales.
+        let (sums_at, codes_at, scales_at) = (2usize, 3usize, 4usize);
+        for output_dtype in [GemmOutputDType::MxFp8, GemmOutputDType::NvFp4] {
+            for tiled_scales in [false, true] {
+                let fp4 = output_dtype == GemmOutputDType::NvFp4;
+                let block = if fp4 { 16 } else { 32 };
+                let (code_cols, scale_cols) = (if fp4 { n / 2 } else { n }, n / block);
+                let codes = buf2(BufferDType::U8, m as u64, code_cols as u64);
+                let scale_dtype = if fp4 { BufferDType::F8E4M3Fn } else { BufferDType::F8E8M0Fnu };
+                let scales = if tiled_scales {
+                    BufferContract { dtype: scale_dtype, rank: 4, dims: [(m / 128) as u64, (n / (4 * block)) as u64, 32, 16, 1] }
+                } else {
+                    buf2(scale_dtype, m as u64, scale_cols as u64)
+                };
+                let spec = |requested_splits| Stage4GemmSpec {
+                    target_sm: TargetSm::Sm100a,
+                    req: GemmPlanRequest {
+                        m: m as u32,
+                        n: n as u32,
+                        k: k as u32,
+                        output_dtype,
+                        tiled_scales,
+                        persistent: false,
+                        uses_pdl: false,
+                        requested_tile_m: 128,
+                        requested_tile_n: 64,
+                        requested_tile_k: 64,
+                        requested_stages: 2,
+                        requested_splits,
+                        ..base_stage4_req()
+                    },
+                    b_kn: false,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                };
+                // A launch of `kernel` over `buffers`, its parameters bound by name (`out`, the buffer its `p_out` is).
+                let run = |kernel: &GeneratedKernel, rets: &[BufferContract], out: usize, buffers: Vec<Vec<u8>>| {
+                    // An NVFP4 output's tensor scale, 1, its one free scalar.
+                    let free: Vec<KernelParamBinding> = kernel.module.kernels[0].params.iter()
+                        .filter(|param| param.name == "p_out_tscale")
+                        .map(|_| KernelParamBinding::ScalarF32Bits(1.0f32.to_bits()))
+                        .collect();
+                    let grid = kernel.formal_abi.eval_launch(TargetSm::Sm100a, &operands, rets, &free, None).unwrap().grid();
+                    let params: Vec<(&str, ParamVal)> = kernel.module.kernels[0].params.iter().enumerate()
+                        .map(|(index, param)| {
+                            let tma = |buf: usize, rows: usize| {
+                                let expected = kernel.formal_abi.tma_expectations.iter()
+                                    .find(|expected| usize::from(expected.param_index) == index)
+                                    .unwrap_or_else(|| panic!("no map for {}", param.name));
+                                ParamVal::Tma2d {
+                                    buf,
+                                    rows: rows as u32,
+                                    cols: k as u32,
+                                    box_rows: expected.box_dim[1],
+                                    box_cols: expected.box_dim[0],
+                                    elem_bytes: 2,
+                                }
+                            };
+                            let bound = match param.name.as_str() {
+                                "tmap_a" => tma(0, m),
+                                "tmap_b" => tma(1, n),
+                                "p_sums" => ParamVal::Buf(sums_at),
+                                "p_out" => ParamVal::Buf(out),
+                                "p_out_scales" => ParamVal::Buf(scales_at),
+                                "p_out_tscale" => ParamVal::F32(1.0),
+                                "p_m" => ParamVal::U32(m as u32),
+                                "p_n" => ParamVal::U32(n as u32),
+                                "p_k" => ParamVal::U32(k as u32),
+                                other => panic!("unexpected parameter {other}"),
+                            };
+                            (param.name.as_str(), bound)
+                        })
+                        .collect();
+                    run_ptx_grid_3d(&kernel.ptx_text, grid, kernel.threads_per_block, kernel.smem_bytes, &params, buffers)
+                };
+                let fresh = |sums: Vec<u8>| {
+                    vec![bf16_bytes(&a), bf16_bytes(&b), sums, vec![0u8; m * code_cols], vec![0u8; m * scale_cols]]
+                };
+                assert!(plan_stage4_gemm_pair(spec(1), facts, Hooks::default()).unwrap().is_none());
+                let whole = emit_stage4_gemm_ptx_with_facts(spec(1), facts).unwrap();
+                let alone = run(&whole, &[codes, scales], codes_at, fresh(Vec::new()));
+                let pair = emit_stage4_gemm_pair(spec(2), facts, Hooks::default()).unwrap().expect("a split pair");
+                let summed = run(&pair.sums, &[], sums_at, fresh(vec![0u8; m * n * 4]));
+                let finished = run(&pair.finish, &[codes, scales], codes_at, fresh(summed.buffers[sums_at].clone()));
+                let label = format!("{output_dtype:?} tiled={tiled_scales}");
+                assert_eq!(finished.buffers[codes_at], alone.buffers[codes_at], "{label}: codes");
+                assert_eq!(finished.buffers[scales_at], alone.buffers[scales_at], "{label}: scales");
+                assert!(alone.buffers[scales_at].iter().any(|scale| *scale != 0), "{label}: no scale was stored");
             }
         }
-    }
-
-    /// An H100's persistent tiles both consumer warpgroups multiply share B down M in clusters of two where more than one
-    /// tile lies down M; a tile alone down M, a ping-pong one, a gated pair's and a launch a tile a CTA load their own.
-    #[test]
-    fn a_persistent_hopper_tile_shares_b_down_m_in_a_cluster() {
-        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
-        let wide = GemmPlanRequest {
-            m: 4160,
-            n: 24576,
-            k: 4096,
-            persistent: true,
-            requested_tile_m: 128,
-            requested_tile_n: 256,
-            requested_tile_k: 64,
-            ..base_stage4_req()
-        };
-        let cluster = |req: GemmPlanRequest| {
-            derive_gemm_plan_for_layout(req, h100, (false, 1), GemmReads::NONE).map(|(plan, _)| plan.cluster_ctas).unwrap()
-        };
-        assert_eq!(cluster(wide), 2);
-        assert_eq!(cluster(GemmPlanRequest { m: 64, ..wide }), 1);
-        assert_eq!(cluster(GemmPlanRequest { requested_tile_m: 0, ..wide }), 1);
-        assert_eq!(cluster(GemmPlanRequest { epilogue: GemmEpilogue::SwigluPacked, ..wide }), 1);
-        assert_eq!(cluster(GemmPlanRequest { persistent: false, ..wide }), 1);
     }
 
     #[test]
@@ -9468,7 +9469,7 @@ mod tests {
             kernel.threads_per_block,
             kernel.smem_bytes,
             &[
-                ("p_a", ParamVal::Buf(0)),
+                a_bound(&kernel, m_out, k),
                 ("p_w", ParamVal::Buf(1)),
                 ("p_offsets", ParamVal::Buf(2)),
                 ("p_out", ParamVal::Buf(3)),
@@ -9559,7 +9560,7 @@ mod tests {
                         kernel.threads_per_block,
                         kernel.smem_bytes,
                         &[
-                            ("p_a", ParamVal::Buf(0)),
+                            a_bound(&kernel, m_out, k),
                             ("p_w", ParamVal::Buf(1)),
                             ("p_offsets", ParamVal::Buf(2)),
                             ("p_out", ParamVal::Buf(3)),
@@ -9945,7 +9946,7 @@ mod tests {
     }
 
     #[test]
-    fn a_grouped_gemm_absorbs_an_rms_seam_in_its_a_program_on_hopper_and_ampere_behavioral_ptx_eval() {
+    fn a_grouped_gemm_absorbs_an_rms_seam_in_its_a_program_on_every_family_behavioral_ptx_eval() {
         use crate::codegen::abi::GridDimRule;
         use crate::codegen::hooks::{Axis, Binary, Builder, Dtype, Index};
         use crate::codegen::machine::launch::{
@@ -9954,7 +9955,8 @@ mod tests {
 
         // Row 19640 on a routed product: each group's rows scaled per depth by their stream's inverse RMS (a
         // [rows, 4] side in 64-deep blocks) times the norm's weight, through the A program, on the wgmma staging
-        // (sm90) and the mma.sync fragments (sm80).
+        // (sm90), the tcgen05 ring's (sm100) and the mma.sync fragments (sm80). Where the tensor cores read staged
+        // rows as TMA's, TMA still loads the matrices beside A's program; `mma.sync` stages both.
         let streams = 4usize;
         let rms = {
             let mut b = Builder::new(1);
@@ -9977,7 +9979,7 @@ mod tests {
         let inv_rms: Vec<f32> = (0..m_out as usize * streams).map(|i| 0.5 + (i % 5) as f32 * 0.125).collect();
         let weight: Vec<f32> = (0..k as usize).map(|i| 0.75 + (i % 3) as f32 * 0.25).collect();
         let offsets: Vec<u8> = [0u32, 10, 24].iter().flat_map(|v| v.to_le_bytes()).collect();
-        for target_sm in [TargetSm::Sm90a, TargetSm::Sm80] {
+        for target_sm in [TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm80] {
             let mut facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
             facts.multiprocessors = 2;
             let kernel = emit_grouped_gmm_ptx_called(
@@ -10015,24 +10017,34 @@ mod tests {
                 GridDimRule::Fixed(count) => count,
                 _ => 1,
             };
+            let tensor_cores = target_sm != TargetSm::Sm80;
+            let maps = &kernel.formal_abi.tma_expectations;
+            assert_eq!(maps.iter().map(|map| map.rank).collect::<Vec<_>>(), if tensor_cores { vec![3] } else { vec![] }, "{target_sm:?}");
+            let mut params = vec![
+                ("p_a", ParamVal::Buf(0)),
+                ("p_offsets", ParamVal::Buf(2)),
+                ("p_out", ParamVal::Buf(3)),
+                ("p_groups", ParamVal::U32(groups)),
+                ("p_n", ParamVal::U32(n)),
+                ("p_k", ParamVal::U32(k)),
+                ("p_m_src", ParamVal::U32(m_out)),
+                ("p_m_out", ParamVal::U32(m_out)),
+                ("p_hook_a0", ParamVal::Buf(4)),
+                ("p_hook_a1", ParamVal::Buf(5)),
+            ];
+            params.push(match maps.first() {
+                Some(map) => {
+                    let (box_cols, box_rows) = (map.box_dim[0], map.box_dim[1]);
+                    ("tmap_w", ParamVal::Tma3d { buf: 1, batches: groups, rows: n, cols: k, box_rows, box_cols, elem_bytes: 2 })
+                }
+                None => ("p_w", ParamVal::Buf(1)),
+            });
             let res = run_ptx_grid(
                 &kernel.ptx_text,
                 [grid_x, 1],
                 kernel.threads_per_block,
                 kernel.smem_bytes,
-                &[
-                    ("p_a", ParamVal::Buf(0)),
-                    ("p_w", ParamVal::Buf(1)),
-                    ("p_offsets", ParamVal::Buf(2)),
-                    ("p_out", ParamVal::Buf(3)),
-                    ("p_groups", ParamVal::U32(groups)),
-                    ("p_n", ParamVal::U32(n)),
-                    ("p_k", ParamVal::U32(k)),
-                    ("p_m_src", ParamVal::U32(m_out)),
-                    ("p_m_out", ParamVal::U32(m_out)),
-                    ("p_hook_a0", ParamVal::Buf(4)),
-                    ("p_hook_a1", ParamVal::Buf(5)),
-                ],
+                &params,
                 vec![
                     bf16_bytes(&x),
                     bf16_bytes(&w),
@@ -10058,6 +10070,113 @@ mod tests {
                         (got - want).abs() <= 1e-3 * want.abs().max(1.0),
                         "{target_sm:?} ({r}, {c}): {got} != {want}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_dense_product_reading_one_operand_through_a_program_loads_the_other_by_tma_behavioral_ptx_eval() {
+        // A decoding step's vocabulary product reads A through the program of the norm before it: where tensor cores
+        // read staged rows as TMA's (Hopper's wgmma, Blackwell's tcgen05), TMA still loads the K-minor B beside it,
+        // and A beside a B read through a program. Each operand's program scales it by a power of two, so every
+        // product is exact past the tails of M, N and K.
+        use crate::codegen::hooks::{Binary, Builder, Dtype};
+        use crate::codegen::machine::launch::{ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid};
+        use crate::codegen::tma::BufferDType;
+
+        let scaled = |by: f32| {
+            let mut b = Builder::new(1);
+            let x = b.lane(0).unwrap();
+            let factor = b.constant(by).unwrap();
+            let made = b.binary(Binary::Mul, x, factor).unwrap();
+            b.output(made, Dtype::Bf16).unwrap();
+            b.finish().unwrap()
+        };
+        let (halved, doubled) = (scaled(0.5), scaled(2.0));
+        let (m, n, k) = (70usize, 40usize, 136usize);
+        let draw = |count: usize, salt: usize| -> Vec<f32> {
+            (0..count).map(|i| bf16_to_f32(f32_to_bf16((((i * (2 * salt + 1) + salt) % 13) as f32 - 6.0) * 0.125))).collect()
+        };
+        let (a, b) = (draw(m * k, 1), draw(n * k, 2));
+        for target_sm in [TargetSm::Sm90a, TargetSm::Sm100a] {
+            let mut facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+            facts.multiprocessors = 2;
+            for (read_a, hooks) in [
+                (true, Hooks { a: Some(Read { stored: Stored::Elements(MmaDType::Bf16), program: &halved }), ..Hooks::default() }),
+                (false, Hooks { b: Some(Read { stored: Stored::Elements(MmaDType::Bf16), program: &doubled }), ..Hooks::default() }),
+            ] {
+                let what = format!("{target_sm:?} read_a {read_a}");
+                let spec = Stage4GemmSpec {
+                    target_sm,
+                    req: GemmPlanRequest {
+                        output_dtype: GemmOutputDType::F32,
+                        m: m as u32,
+                        n: n as u32,
+                        k: k as u32,
+                        persistent: true,
+                        uses_pdl: false,
+                        ..base_stage4_req()
+                    },
+                    b_kn: false,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                };
+                let plan = plan_stage4_gemm_hooked(spec, facts, hooks).unwrap().launch_plan.unwrap();
+                assert_eq!((plan.uses_tma, plan.b_uses_tma), (!read_a, read_a), "{what}");
+                let kernel = emit_stage4_gemm_ptx_hooked(spec, facts, hooks).unwrap();
+                let (mu, nu, ku) = (m as u64, n as u64, k as u64);
+                let args = [buf2(BufferDType::Bf16, mu, ku), buf2(BufferDType::Bf16, nu, ku)];
+                let grid = kernel.formal_abi.eval_launch(target_sm, &args, &[buf2(BufferDType::F32, mu, nu)], &[], None)
+                    .unwrap_or_else(|error| panic!("{what}: {error:?}"))
+                    .grid();
+                let params: Vec<(&str, ParamVal)> = kernel.module.kernels[0].params.iter().enumerate()
+                    .map(|(index, param)| {
+                        let tma = |buf: usize, rows: usize| {
+                            let expected = kernel.formal_abi.tma_expectations.iter()
+                                .find(|expected| usize::from(expected.param_index) == index)
+                                .unwrap_or_else(|| panic!("{what}: no map for {}", param.name));
+                            ParamVal::Tma2d {
+                                buf,
+                                rows: rows as u32,
+                                cols: k as u32,
+                                box_rows: expected.box_dim[1],
+                                box_cols: expected.box_dim[0],
+                                elem_bytes: 2,
+                            }
+                        };
+                        let bound = match param.name.as_str() {
+                            "tmap_a" => tma(0, m),
+                            "tmap_b" => tma(1, n),
+                            "p_a" => ParamVal::Buf(0),
+                            "p_b" => ParamVal::Buf(1),
+                            "p_out" => ParamVal::Buf(2),
+                            "p_m" => ParamVal::U32(m as u32),
+                            "p_n" => ParamVal::U32(n as u32),
+                            "p_k" => ParamVal::U32(k as u32),
+                            other => panic!("{what}: unexpected parameter {other}"),
+                        };
+                        (param.name.as_str(), bound)
+                    })
+                    .collect();
+                let res = run_ptx_grid(
+                    &kernel.ptx_text,
+                    [grid[0], grid[1]],
+                    kernel.threads_per_block,
+                    kernel.smem_bytes,
+                    &params,
+                    vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; m * n * 4]],
+                );
+                let out = read_f32s(&res.buffers[2]);
+                let (by_a, by_b) = if read_a { (0.5, 1.0) } else { (1.0, 2.0) };
+                for r in 0..m {
+                    for c in 0..n {
+                        let want: f64 = (0..k).map(|i| f64::from(a[r * k + i] * by_a) * f64::from(b[c * k + i] * by_b)).sum();
+                        let got = f64::from(out[r * n + c]);
+                        assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "{what} ({r}, {c}): {got} != {want}");
+                    }
                 }
             }
         }

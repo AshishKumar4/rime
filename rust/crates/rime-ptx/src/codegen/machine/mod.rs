@@ -1312,11 +1312,26 @@ impl Bytes {
         self.insert(span);
     }
 
-    fn has(&self, mut span: Range<usize>) -> bool {
-        span.all(|at| {
-            let page = self.pages.get(&(at / PAGE_BYTES));
-            page.is_some_and(|page| page[at / 64 % PAGE_WORDS] >> (at % 64) & 1 == 1)
-        })
+    /// Whether all of `span` is in it: a page at a time, and of each page a word at a time, as [`Self::insert`] puts
+    /// them there.
+    fn has(&self, span: Range<usize>) -> bool {
+        let mut at = span.start;
+        while at < span.end {
+            let Some(page) = self.pages.get(&(at / PAGE_BYTES)) else {
+                return false;
+            };
+            let end = span.end.min((at / PAGE_BYTES + 1) * PAGE_BYTES);
+            while at < end {
+                let bit = at % 64;
+                let count = (64 - bit).min(end - at);
+                let all = (u64::MAX >> (64 - count)) << bit;
+                if page[at / 64 % PAGE_WORDS] & all != all {
+                    return false;
+                }
+                at += count;
+            }
+        }
+        true
     }
 
     fn first_missing(&self) -> Option<usize> {

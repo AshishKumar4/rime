@@ -71,10 +71,11 @@ pub use pointwise::{
 };
 pub use primitives::PlannedRowKernel;
 pub use quantize::{
-    BlockQuantizeOptions, emit_block_quantize_ptx, emit_block_quantize_ptx_with_facts,
-    emit_block_quantize_ptx_with_options, emit_gather_row_ptx, emit_gather_row_ptx_with_facts,
-    emit_router_ptx, emit_router_ptx_with_facts, plan_block_quantize_with_facts,
-    plan_block_quantize_with_options, plan_gather_row_with_facts, plan_router_with_facts,
+    BlockQuantizeOptions, RouterGroupScore, RouterOptions, RouterScore, emit_block_quantize_ptx,
+    emit_block_quantize_ptx_with_facts, emit_block_quantize_ptx_with_options, emit_gather_row_ptx,
+    emit_gather_row_ptx_with_facts, emit_router_ptx, emit_router_ptx_with_facts,
+    emit_router_ptx_with_options, plan_block_quantize_with_facts, plan_block_quantize_with_options,
+    plan_gather_row_with_facts, plan_router_with_facts, plan_router_with_options,
 };
 pub use row_map::{
     RowMapOut, RowMapSpec, emit_row_map_ptx_with_facts, plan_row_map_with_facts,
@@ -97,8 +98,9 @@ mod tests {
     use crate::codegen::ir::audit_kernel_ir;
     use crate::codegen::reduction::ReductionIoDType;
     use crate::codegen::machine::launch::{
-        ParamVal, bf16_bytes, bf16_to_f32, f16_to_f32, f32_bytes, f32_to_bf16, f32_to_f16,
-        read_bf16s, read_f32s, read_u32s, run_ptx_grid, s32_bytes,
+        ParamVal, bf16_bytes, bf16_to_f32, e4m3fn_to_f32, f16_to_f32, f32_bytes, f32_to_bf16,
+        f32_to_e4m3fn_satfinite, f32_to_f16, read_bf16s, read_f32s, read_u32s, run_ptx_grid,
+        s32_bytes,
     };
     use crate::codegen::tma::{BufferContract, BufferDType, KernelParamBinding};
 
@@ -3787,6 +3789,263 @@ mod tests {
     }
 
     #[test]
+    fn router_sigmoid_sqrtsoftplus_bias_and_grouped_topk_emulator_oracle() {
+        let sm = TargetSm::Sm100a;
+        let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let cases: &[(&str, usize, u32, bool, bool, bool, RouterOptions)] = &[
+            // DeepSeek-V3 / Kimi-K2 cached: sigmoid + selection bias + 8 groups top2 -> 4 groups + linear renorm
+            (
+                "deepseek_v3_cached",
+                256,
+                8,
+                true,
+                true,
+                false,
+                RouterOptions {
+                    score_function: RouterScore::Sigmoid,
+                    has_bias: true,
+                    bias_in_weights: false,
+                    expert_groups: 8,
+                    groups_per_token: 4,
+                    group_score: RouterGroupScore::Top2,
+                    excluded_group_score_bits: None,
+                    weight_sum_epsilon_bits: 1e-20f32.to_bits(),
+                    weight_sum_min_bits: 0.0f32.to_bits(),
+                },
+            ),
+            // DeepSeek-V3 uncached (E > 8 * stride): tests global fallback with bias + groups + linear renorm
+            (
+                "deepseek_v3_uncached",
+                1536,
+                8,
+                true,
+                false,
+                false,
+                RouterOptions {
+                    score_function: RouterScore::Sigmoid,
+                    has_bias: true,
+                    bias_in_weights: false,
+                    expert_groups: 8,
+                    groups_per_token: 4,
+                    group_score: RouterGroupScore::Top2,
+                    excluded_group_score_bits: Some(0.0f32.to_bits()),
+                    weight_sum_epsilon_bits: 1e-20f32.to_bits(),
+                    weight_sum_min_bits: 0.0f32.to_bits(),
+                },
+            ),
+            // DeepSeek-V4.1 sqrt(softplus) + bias_in_weights + max group score + weight_sum_min + top_k > 32
+            (
+                "deepseek_v4_sqrtsoftplus_k40",
+                64,
+                40,
+                true,
+                true,
+                true,
+                RouterOptions {
+                    score_function: RouterScore::SqrtSoftplus,
+                    has_bias: true,
+                    bias_in_weights: true,
+                    expert_groups: 4,
+                    groups_per_token: 3,
+                    group_score: RouterGroupScore::Max,
+                    excluded_group_score_bits: None,
+                    weight_sum_epsilon_bits: 1e-6f32.to_bits(),
+                    weight_sum_min_bits: 0.25f32.to_bits(),
+                },
+            ),
+            // Softmax + bias (not in weights) + unrenormalized
+            (
+                "softmax_bias_unnorm",
+                128,
+                6,
+                false,
+                false,
+                true,
+                RouterOptions {
+                    score_function: RouterScore::Softmax,
+                    has_bias: true,
+                    bias_in_weights: false,
+                    expert_groups: 4,
+                    groups_per_token: 2,
+                    group_score: RouterGroupScore::Top2,
+                    excluded_group_score_bits: None,
+                    weight_sum_epsilon_bits: 0.0f32.to_bits(),
+                    weight_sum_min_bits: 0.0f32.to_bits(),
+                },
+            ),
+        ];
+
+        let order_key = |v: f32| -> u32 {
+            let n = v + 0.0f32;
+            if n.is_nan() {
+                return u32::MAX;
+            }
+            let b = n.to_bits();
+            if b >= 0x8000_0000 { b ^ u32::MAX } else { b ^ 0x8000_0000 }
+        };
+
+        for &(label, experts, top_k, renormalize, emit_counts, accurate, opts) in cases {
+            let spec = RouterSpec {
+                target_sm: sm,
+                top_k,
+                renormalize,
+                emit_counts,
+                accurate,
+                uses_pdl: false,
+                threads_per_block: 128,
+            };
+            let kern = emit_router_ptx_with_options(spec, opts, facts).unwrap();
+            let logits: Vec<f32> = (0..experts)
+                .map(|e| {
+                    if e == 3 && matches!(opts.score_function, RouterScore::SqrtSoftplus) {
+                        -25.0f32 // exercises exp(x/2) tail branch below ln(eps)
+                    } else {
+                        (((e * 41 + 7) % 101) as f32 - 50.0) * 0.09
+                    }
+                })
+                .collect();
+            let bias: Vec<f32> = (0..experts)
+                .map(|e| (((e * 17 + 3) % 31) as f32 - 15.0) * 0.03)
+                .collect();
+
+            let mut params: Vec<(&str, ParamVal)> = vec![("p_logits", ParamVal::Buf(0))];
+            let mut bufs: Vec<Vec<u8>> = vec![f32_bytes(&logits)];
+            if opts.has_bias {
+                params.push(("p_bias", ParamVal::Buf(bufs.len())));
+                bufs.push(f32_bytes(&bias));
+            }
+            let w_buf = bufs.len();
+            params.push(("p_weights", ParamVal::Buf(w_buf)));
+            bufs.push(vec![0u8; (top_k as usize) * 4]);
+            let i_buf = bufs.len();
+            params.push(("p_indices", ParamVal::Buf(i_buf)));
+            bufs.push(vec![0u8; (top_k as usize) * 4]);
+            let s_buf = bufs.len();
+            params.push(("p_scores", ParamVal::Buf(s_buf)));
+            bufs.push(vec![0u8; experts * 4]);
+            let c_buf = if emit_counts {
+                let idx = bufs.len();
+                params.push(("p_counts", ParamVal::Buf(idx)));
+                bufs.push(vec![0u8; experts * 4]);
+                Some(idx)
+            } else {
+                None
+            };
+            params.push(("p_rows", ParamVal::U32(1)));
+            params.push(("p_experts", ParamVal::U32(experts as u32)));
+
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [1, 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &params,
+                bufs,
+            );
+            let got_w = read_f32s(&res.buffers[w_buf]);
+            let got_idx = read_u32s(&res.buffers[i_buf]);
+            let got_sc = read_f32s(&res.buffers[s_buf]);
+
+            // Float64 reference oracle matching Dew's `moe.Router`.
+            let ref_sc: Vec<f64> = match opts.score_function {
+                RouterScore::Softmax => {
+                    let m = logits.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b as f64));
+                    let ex: Vec<f64> = logits.iter().map(|&v| ((v as f64) - m).exp()).collect();
+                    let s: f64 = ex.iter().sum();
+                    ex.into_iter().map(|v| v / s).collect()
+                }
+                RouterScore::Sigmoid => logits.iter().map(|&v| 1.0 / (1.0 + (-(v as f64)).exp())).collect(),
+                RouterScore::SqrtSoftplus => {
+                    let tail = (f32::EPSILON as f64).ln();
+                    logits
+                        .iter()
+                        .map(|&v| {
+                            let x = v as f64;
+                            if x < tail {
+                                (x * 0.5).exp()
+                            } else {
+                                (x.max(0.0) + (-x.abs()).exp().ln_1p()).sqrt()
+                            }
+                        })
+                        .collect()
+                }
+            };
+            for (e, (&gs, &es)) in got_sc.iter().zip(ref_sc.iter()).enumerate() {
+                assert!(
+                    (gs as f64 - es).abs() <= 2e-4,
+                    "{label} score[{e}] mismatch: got {gs} exp {es}"
+                );
+            }
+            // Use PTX's quantized f32 scores for deterministic tie-free selection comparison.
+            let mut sel: Vec<f32> = (0..experts)
+                .map(|e| if opts.has_bias { got_sc[e] + bias[e] } else { got_sc[e] })
+                .collect();
+            if opts.expert_groups > 1 {
+                let g_cnt = opts.expert_groups as usize;
+                let per_g = experts / g_cnt;
+                let mut gscores = Vec::with_capacity(g_cnt);
+                for g in 0..g_cnt {
+                    let mut vals: Vec<f32> = sel[g * per_g..(g + 1) * per_g].to_vec();
+                    vals.sort_by_key(|&a| std::cmp::Reverse(order_key(a)));
+                    let gs = match opts.group_score {
+                        RouterGroupScore::Max => vals[0],
+                        RouterGroupScore::Top2 => vals[0] + vals[1],
+                    };
+                    gscores.push((order_key(gs), g));
+                }
+                gscores.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let mut kept = vec![false; g_cnt];
+                for &(_, g) in gscores.iter().take(opts.groups_per_token as usize) {
+                    kept[g] = true;
+                }
+                let fill = opts
+                    .excluded_group_score_bits
+                    .map(f32::from_bits)
+                    .unwrap_or(f32::NEG_INFINITY);
+                for (e, s) in sel.iter_mut().enumerate() {
+                    if !kept[e / per_g] {
+                        *s = fill;
+                    }
+                }
+            }
+            let mut order: Vec<usize> = (0..experts).collect();
+            order.sort_by(|&a, &b| order_key(sel[b]).cmp(&order_key(sel[a])).then_with(|| a.cmp(&b)));
+            let exp_idx: Vec<u32> = order.iter().take(top_k as usize).map(|&i| i as u32).collect();
+            assert_eq!(got_idx, exp_idx, "{label} indices mismatch");
+
+            let gating: Vec<f64> = (0..experts)
+                .map(|e| if opts.bias_in_weights { ref_sc[e] + bias[e] as f64 } else { ref_sc[e] })
+                .collect();
+            let chosen_g: Vec<f64> = exp_idx.iter().map(|&i| gating[i as usize]).collect();
+            let exp_w: Vec<f64> = if renormalize {
+                let weps = f32::from_bits(opts.weight_sum_epsilon_bits) as f64;
+                let wmin = f32::from_bits(opts.weight_sum_min_bits) as f64;
+                let mut total = chosen_g.iter().sum::<f64>() + weps;
+                if wmin > 0.0 {
+                    total = total.max(wmin);
+                }
+                chosen_g.iter().map(|&v| v / total).collect()
+            } else {
+                chosen_g
+            };
+            for (j, (&gw, &ew)) in got_w.iter().zip(exp_w.iter()).enumerate() {
+                assert!(
+                    (gw as f64 - ew).abs() <= 2e-4,
+                    "{label} weight[{j}] mismatch: got {gw} exp {ew}"
+                );
+            }
+            if let Some(cb) = c_buf {
+                let got_c = read_u32s(&res.buffers[cb]);
+                let mut exp_c = vec![0u32; experts];
+                for &i in &exp_idx {
+                    exp_c[i as usize] += 1;
+                }
+                assert_eq!(got_c, exp_c, "{label} counts mismatch");
+            }
+        }
+    }
+
+    #[test]
     fn extended_rows_mhc_row_map_block_quant_and_table_mixed_sources_emulator_witnesses() {
         use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index, Unary};
 
@@ -4068,6 +4327,7 @@ mod tests {
                     decoded_dtype: None,
                     kept_dtype: Some(ReductionIoDType::F32),
                     scale_group_blocks: 1,
+                    slices: &[],
                 },
                 f,
             )
@@ -4087,6 +4347,101 @@ mod tests {
             )
             .unwrap();
             audit_kernel_ir(&k_g4.module.kernels[0]).unwrap();
+            // Bit-exact simulator check for NVFP4 multi-term residual slices (`[0, 1, 0]`)
+            // against `bits.nvfp4_slices` Dekker-split reference on Blackwell (`sm_100a`).
+            if bq_sm == TargetSm::Sm100a {
+                let k_sl = emit_block_quantize_ptx_with_options(
+                    BlockQuantizeSpec { format: BlockQuantFormat::NvFp4, ..base_bq },
+                    BlockQuantizeOptions { slices: &[0, 1, 0], ..Default::default() },
+                    f,
+                )
+                .unwrap();
+                audit_kernel_ir(&k_sl.module.kernels[0]).unwrap();
+                let sl_rows = 2usize;
+                let sl_cols = 32usize; // 2 blocks of 16 per row
+                let tscale = 0.37f32;
+                let x_vals: Vec<f32> = (0..sl_rows * sl_cols)
+                    .map(|i| bf16_to_f32(f32_to_bf16((((i * 29 + 5) % 61) as f32 - 30.0) * 0.13)))
+                    .collect();
+                let res = run_ptx_grid(
+                    &k_sl.ptx_text,
+                    [sl_rows as u32, 1],
+                    k_sl.threads_per_block,
+                    k_sl.smem_bytes,
+                    &[
+                        ("p_x", ParamVal::Buf(0)),
+                        ("p_codes", ParamVal::Buf(1)),
+                        ("p_scales", ParamVal::Buf(2)),
+                        ("p_rows", ParamVal::U32(sl_rows as u32)),
+                        ("p_cols", ParamVal::U32(sl_cols as u32)),
+                        ("p_tensor_scale", ParamVal::F32(tscale)),
+                    ],
+                    vec![
+                        bf16_bytes(&x_vals),
+                        vec![0u8; sl_rows * (sl_cols / 2) * 3],
+                        vec![0u8; sl_rows * (sl_cols / 16) * 3],
+                    ],
+                );
+                let got_codes = &res.buffers[1];
+                let got_scales = &res.buffers[2];
+                // Reference matching `emit_nvfp4_scale_from_peak` + Dekker split `bits.nvfp4_slices`:
+                let e2m1_lut = [0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+                let quant_e2m1 = |v: f32| -> (u8, f32) {
+                    let sign = if v.is_sign_negative() { 8u8 } else { 0u8 };
+                    let a = v.abs().min(6.0);
+                    let mut best = 0usize;
+                    let mut best_d = f32::INFINITY;
+                    for (idx, &cand) in e2m1_lut.iter().enumerate() {
+                        let d = (a - cand).abs();
+                        if d < best_d || (d == best_d && idx.is_multiple_of(2)) {
+                            best = idx;
+                            best_d = d;
+                        }
+                    }
+                    let q = if sign != 0 { -e2m1_lut[best] } else { e2m1_lut[best] };
+                    (sign | (best as u8), q)
+                };
+                let ts_hi = f32::from_bits(tscale.to_bits() & 0xffff_f000);
+                let ts_lo = tscale - ts_hi;
+                let enc = 1.0f32 / tscale;
+                let held = enc.min(f32::MAX);
+                let held6 = held * f32::from_bits(0x3e2aaaab);
+                for r in 0..sl_rows {
+                    for b in 0..(sl_cols / 16) {
+                        let mut cur = [0.0f32; 16];
+                        cur.copy_from_slice(&x_vals[r * sl_cols + b * 16..r * sl_cols + (b + 1) * 16]);
+                        let mut term_codes = [[0u8; 8]; 2];
+                        let mut term_scales = [0u8; 2];
+                        for term in 0..2 {
+                            let peak = cur.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                            let sb = f32_to_e4m3fn_satfinite(peak * held6);
+                            let sdec = e4m3fn_to_f32(sb);
+                            let inv = if sdec > 0.0 { held / sdec } else { 0.0 };
+                            term_scales[term] = sb;
+                            for p in 0..8 {
+                                let e_sc = if sdec > 0.0 { cur[2 * p] * inv } else { 0.0 };
+                                let o_sc = if sdec > 0.0 { cur[2 * p + 1] * inv } else { 0.0 };
+                                let (ec, eq) = quant_e2m1(e_sc);
+                                let (oc, oq) = quant_e2m1(o_sc);
+                                term_codes[term][p] = ec | (oc << 4);
+                                if term == 0 {
+                                    let ev = eq * sdec;
+                                    cur[2 * p] = (cur[2 * p] - ev * ts_hi) - ev * ts_lo;
+                                    let ov = oq * sdec;
+                                    cur[2 * p + 1] = (cur[2 * p + 1] - ov * ts_hi) - ov * ts_lo;
+                                }
+                            }
+                        }
+                        for (copy, &t_idx) in [0usize, 1, 0].iter().enumerate() {
+                            let blk_out = b * 3 + copy;
+                            let sc_off = r * ((sl_cols / 16) * 3) + blk_out;
+                            assert_eq!(got_scales[sc_off], term_scales[t_idx], "scale mismatch r={r} b={b} copy={copy}");
+                            let c_off = r * ((sl_cols / 2) * 3) + blk_out * 8;
+                            assert_eq!(&got_codes[c_off..c_off + 8], &term_codes[t_idx], "codes mismatch r={r} b={b} copy={copy}");
+                        }
+                    }
+                }
+            }
         }
 
         // 4. MixedSources table-folded (`table_rows=6, R_w=2 -> R=4, persistent G=2,
