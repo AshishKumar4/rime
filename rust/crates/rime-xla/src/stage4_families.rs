@@ -2304,6 +2304,11 @@ pub(crate) fn decodes_on_forward(req: &RegionPlanRequest) -> bool {
         if call.plan_req.dtype == MmaDType::Tf32
             && call.surface.highest
             && vector_decode_supports_highest_f32(&call.surface, direct, &req.attrs)
+            && rime_ptx::codegen::attention::plan::derive_vector_decode_plan(
+                call.plan_req,
+                call.facts,
+            )
+            .is_ok()
         {
             return false;
         }

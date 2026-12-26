@@ -1761,16 +1761,32 @@ mod tests {
             panic!("expected highest f32 split decode accepted");
         };
         assert_eq!(&hi_plan.backend_config[..4], MAGIC_STAGE4_ATTENTION_PLAN);
+        let dec_hi = Stage4AttentionPlan::decode(&hi_plan.backend_config).unwrap();
+        assert_eq!(dec_hi.kind, Stage4AttentionKind::DecodeSplitKv);
+        assert_eq!(dec_hi.io_dtype, ReductionIoDType::F32);
+        assert_eq!(dec_hi.requested_splits, 4);
+        assert!(dec_hi.softcap);
         let hi_compiled = compile_kernel(&CompileKernelRequest {
             backend_config: hi_plan.backend_config,
             target: highest_split_req.target.clone(),
-            operands: highest_split_req.operands.clone(),
-            results: highest_split_req.results.clone(),
-            require_ptxas: false,
-            sm_override: None,
+            operands: vec![
+                tensor(Dtype::F32, &[4, 1, 16, 128], true),
+                tensor(Dtype::F32, &[4, 512, 8, 128], true),
+                tensor(Dtype::F32, &[4, 512, 8, 128], true),
+                tensor(Dtype::S32, &[4], true),
+            ],
+            results: vec![
+                tensor(Dtype::F32, &[64, 1, 4, 128], true),
+                tensor(Dtype::F32, &[64, 1, 4], true),
+            ],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
         })
         .unwrap();
-        assert!(hi_compiled.launches[0].entry_symbol.starts_with("rime_attn_decode_split_f32_"));
+        assert_eq!(hi_compiled.launches.len(), 1);
+        assert_eq!(hi_compiled.launches[0].grid_dims, [32, 4, 1]);
+        assert!(hi_compiled.launches[0].tma_descriptors.is_empty());
 
         let mut default_split_req = highest_split_req.clone();
         default_split_req.attrs.pop();
@@ -1780,7 +1796,10 @@ mod tests {
         let PlanOutcome::Accepted(def_plan) = plan_region(&default_split_req).unwrap() else {
             panic!("expected default f32 split decode accepted");
         };
-        assert_eq!(&def_plan.backend_config[..4], crate::stage4_families::MAGIC_STAGE4_FAMILY_PLAN);
+        assert_eq!(
+            &def_plan.backend_config[..4],
+            crate::stage4_families::MAGIC_STAGE4_FAMILIES_PLAN
+        );
 
         let highest_direct_sinks_req = RegionPlanRequest {
             composite_name: COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
@@ -1811,17 +1830,31 @@ mod tests {
         };
         assert_eq!(&sinks_plan.backend_config[..4], MAGIC_STAGE4_ATTENTION_PLAN);
         let dec_sinks = Stage4AttentionPlan::decode(&sinks_plan.backend_config).unwrap();
+        assert_eq!(dec_sinks.kind, Stage4AttentionKind::DecodeDirect);
+        assert_eq!(dec_sinks.io_dtype, ReductionIoDType::F32);
         assert!(dec_sinks.has_sinks);
         let sinks_compiled = compile_kernel(&CompileKernelRequest {
             backend_config: sinks_plan.backend_config,
             target: highest_direct_sinks_req.target.clone(),
-            operands: highest_direct_sinks_req.operands.clone(),
-            results: highest_direct_sinks_req.results.clone(),
-            require_ptxas: false,
-            sm_override: None,
+            operands: vec![
+                tensor(Dtype::F32, &[4, 1, 16, 64], true),
+                tensor(Dtype::F32, &[4, 512, 8, 64], true),
+                tensor(Dtype::F32, &[4, 512, 8, 64], true),
+                tensor(Dtype::S32, &[4], true),
+                tensor(Dtype::F32, &[16], true),
+            ],
+            results: vec![
+                tensor(Dtype::F32, &[4, 1, 16, 64], true),
+                tensor(Dtype::F32, &[4, 16, 1], true),
+            ],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
         })
         .unwrap();
-        assert!(sinks_compiled.launches[0].entry_symbol.starts_with("rime_attn_decode_direct_f32_"));
+        assert_eq!(sinks_compiled.launches.len(), 1);
+        assert_eq!(sinks_compiled.launches[0].grid_dims, [32, 1, 1]);
+        assert!(sinks_compiled.launches[0].tma_descriptors.is_empty());
 
         let mut bad_split_sinks = highest_split_req;
         bad_split_sinks.attrs.push(("sinks".into(), AttrValue::Str("head".into())));
