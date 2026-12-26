@@ -15,10 +15,10 @@ pub(super) fn output_dtype(spec: &ChannelWalkSpec) -> ReductionIoDType {
 }
 
 /// Turns are shared by the forward and the reverse. The reverse holds a key,
-/// value, output cotangent and three entering components per token, and a bit
-/// for a reset on a packed row. A warp covers consecutive channels.
+/// value, output cotangent, three entering components, the aged frame and
+/// two parameter shares per token, plus a reset bit on a packed row.
 pub(super) fn layout(spec: &ChannelWalkSpec, facts: NvidiaTargetFacts) -> Result<WalkLayout, RecurrencePlanError> {
-    let live = 6 + u32::from(spec.has_starts);
+    let live = 3 + STATE.len() as u32 + 1 + 2 + u32::from(spec.has_starts);
     let turn = spec.seq_len.min(walk_turn(facts, 32, 1, live, WALK_SCALARS)).next_power_of_two();
     if spec.span_tokens != 0 && spec.span_tokens != turn {
         return Err(RecurrencePlanError::InvalidDimensions);
