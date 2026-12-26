@@ -313,7 +313,6 @@ impl NodeSiliconProfile {
             }
         };
 
-        let mut kept_any = false;
         let mut kept_dram: Option<f64> = None;
         if let Some(v) = dram_bytes_per_s {
             let dram_spec = bounds
@@ -326,7 +325,6 @@ impl NodeSiliconProfile {
             match checked_ratio(v, dram_spec, "dram_bytes_per_s") {
                 Ok(scale) => {
                     kept_dram = Some(scale);
-                    kept_any = true;
                 }
                 Err(err) => {
                     rejected.insert("dram_bytes_per_s".to_string(), err.to_string());
@@ -346,7 +344,6 @@ impl NodeSiliconProfile {
             match checked_ratio(v, l2_spec, "l2_bytes_per_s") {
                 Ok(scale) => {
                     kept_l2 = Some(scale);
-                    kept_any = true;
                 }
                 Err(err) => {
                     rejected.insert("l2_bytes_per_s".to_string(), err.to_string());
@@ -369,7 +366,6 @@ impl NodeSiliconProfile {
             match checked_ratio(v, t16_spec, "tensor16_flops_per_s") {
                 Ok(scale) => {
                     kept_tensor = Some(scale);
-                    kept_any = true;
                 }
                 Err(err) => {
                     rejected.insert("tensor16_flops_per_s".to_string(), err.to_string());
@@ -382,7 +378,6 @@ impl NodeSiliconProfile {
             match checked_launch_gap(g, "launch_gap_seconds") {
                 Ok(gap) => {
                     kept_gap = Some(gap);
-                    kept_any = true;
                 }
                 Err(err) => {
                     rejected.insert("launch_gap_seconds".to_string(), err.to_string());
@@ -390,45 +385,38 @@ impl NodeSiliconProfile {
             }
         }
 
-        if kept_any {
-            let spec_launch_gap_seconds = facts
-                .launch_kernel_gap_ps
-                .map_or(0.0, |ps| (ps as f64) * 1e-12);
-            return Ok((
+        let mut profile = match prior {
+            Some(existing) => reclock(existing),
+            None => {
+                let spec_launch_gap_seconds = facts
+                    .launch_kernel_gap_ps
+                    .map_or(0.0, |ps| (ps as f64) * 1e-12);
                 Self {
                     sku: facts.part.clone(),
                     spec_clock_mhz,
                     measured_clock_mhz: valid_clock,
                     clock_scale,
-                    dram_scale: kept_dram.unwrap_or(1.0),
-                    l2_scale: kept_l2.unwrap_or(clock_scale),
-                    tensor_scale: kept_tensor.unwrap_or(clock_scale),
-                    launch_gap_seconds: kept_gap.unwrap_or(spec_launch_gap_seconds),
+                    dram_scale: 1.0,
+                    l2_scale: clock_scale,
+                    tensor_scale: clock_scale,
+                    launch_gap_seconds: spec_launch_gap_seconds,
                     spec_launch_gap_seconds,
-                },
-                rejected,
-            ));
+                }
+            }
+        };
+        if let Some(scale) = kept_dram {
+            profile.dram_scale = scale;
         }
-        if let Some(existing) = prior {
-            return Ok((reclock(existing), rejected));
+        if let Some(scale) = kept_l2 {
+            profile.l2_scale = scale;
         }
-        let spec_launch_gap_seconds = facts
-            .launch_kernel_gap_ps
-            .map_or(0.0, |ps| (ps as f64) * 1e-12);
-        Ok((
-            Self {
-                sku: facts.part.clone(),
-                spec_clock_mhz,
-                measured_clock_mhz: valid_clock,
-                clock_scale,
-                dram_scale: 1.0,
-                l2_scale: clock_scale,
-                tensor_scale: clock_scale,
-                launch_gap_seconds: spec_launch_gap_seconds,
-                spec_launch_gap_seconds,
-            },
-            rejected,
-        ))
+        if let Some(scale) = kept_tensor {
+            profile.tensor_scale = scale;
+        }
+        if let Some(gap) = kept_gap {
+            profile.launch_gap_seconds = gap;
+        }
+        Ok((profile, rejected))
     }
 
     /// Canonical restore entry point: resolves `sku` against pinned `nvgpu-lean` facts, derives
@@ -1226,6 +1214,56 @@ mod tests {
         assert!(rej2.contains_key("sm_clock_mhz"));
         assert!((reclocked.l2_scale() - 0.9).abs() < 1e-9);
         assert!((reclocked.tensor_scale() - 0.8).abs() < 1e-9);
+
+        // Partial probe over a measured same-SKU base preserves absent measured scales
+        // (reclocked to the new clock) and overlays only the accepted sample.
+        let (measured, rej_base) = NodeSiliconProfile::from_validated_probe(
+            "b300",
+            Some(bounds.clock_mhz as f64),
+            None,
+            Some(0.85 * dram_spec),
+            Some(0.92 * l2_spec),
+            Some(0.88 * t16_spec),
+            Some(2.0e-6),
+        )
+        .unwrap();
+        assert!(rej_base.is_empty());
+        let new_clock = 0.9 * (bounds.clock_mhz as f64);
+        let (partial, rej_partial) = NodeSiliconProfile::from_validated_probe(
+            "b300",
+            Some(new_clock),
+            Some(&measured),
+            None,
+            None,
+            None,
+            Some(3.5e-6),
+        )
+        .unwrap();
+        assert!(rej_partial.is_empty());
+        assert!((partial.measured_clock_mhz() - new_clock).abs() < 1e-9);
+        assert!((partial.dram_scale() - 0.85).abs() < 1e-9);
+        assert!((partial.l2_scale() - 0.92 * 0.9).abs() < 1e-9);
+        assert!((partial.tensor_scale() - 0.88 * 0.9).abs() < 1e-9);
+        assert!((partial.launch_gap_seconds() - 3.5e-6).abs() < 1e-12);
+
+        // Rejected sibling readings keep the base's measured values while applying valid siblings.
+        let (mixed, rej_mixed) = NodeSiliconProfile::from_validated_probe(
+            "b300",
+            None,
+            Some(&measured),
+            Some(dram_spec / 1000.0),
+            Some(0.75 * l2_spec),
+            Some(t16_spec * 1000.0),
+            Some(4.0e-6),
+        )
+        .unwrap();
+        assert!(rej_mixed.contains_key("dram_bytes_per_s"));
+        assert!(rej_mixed.contains_key("tensor16_flops_per_s"));
+        assert_eq!(rej_mixed.len(), 2);
+        assert!((mixed.dram_scale() - 0.85).abs() < 1e-9);
+        assert!((mixed.l2_scale() - 0.75).abs() < 1e-9);
+        assert!((mixed.tensor_scale() - 0.88).abs() < 1e-9);
+        assert!((mixed.launch_gap_seconds() - 4.0e-6).abs() < 1e-12);
 
         // Unknown SKU still returns Err (never silently swallowed).
         assert!(NodeSiliconProfile::from_validated_probe("unknown-gpu", None, None, None, None, None, None).is_err());

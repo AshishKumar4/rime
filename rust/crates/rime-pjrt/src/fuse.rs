@@ -1489,16 +1489,18 @@ impl Pass<'_, '_> {
             return;
         }
         // Longer ones are folded in pieces first, as many as there are threads, each its share of all there is: what
-        // the device reads at once is what all of its threads ask for, and the pieces' second fold is of few.
+        // the device reads at once is what all of its threads ask for, and the pieces' second fold is of few. Where
+        // steps side by side read side by side, what each piece comes to is beside the next step's, as they are read.
         let piece = (alone * lanes).next_multiple_of(16);
         let (whole, rest) = (count / piece, count % piece);
         let pieces = whole + u64::from(rest > 0);
+        let laid = |dims: &[u64]| if across { [&[pieces][..], dims].concat() } else { [dims, &[pieces]].concat() };
         let between: Vec<Value> = folding
             .held
             .iter()
             .map(|held| {
                 let element = self.shape(*held).element;
-                self.fuser.value(element, [dims, &[pieces]].concat())
+                self.fuser.value(element, laid(dims))
             })
             .collect();
         // What pieces of a fold come to was made where the fold was.
@@ -1512,7 +1514,10 @@ impl Pass<'_, '_> {
         let last = self.combine(folding);
         let rank = dims.len();
         let held = between.len();
-        let there = move |at: &[Index], turn: &[Index]| vec![[at, turn].concat(); held];
+        let there = move |at: &[Index], turn: &[Index]| {
+            let at = if across { [turn, at].concat() } else { [at, turn].concat() };
+            vec![at; held]
+        };
         let second = Folds {
             folding: last.clone(),
             inputs: between.clone(),
@@ -1525,7 +1530,7 @@ impl Pass<'_, '_> {
             self.fold(&last, (&between, inits), (dims, &[pieces]), &there, results);
         }
 
-        let to = [dims, &[pieces]].concat();
+        let to = laid(dims);
         let mut parts = Vec::new();
         let mut asks = Vec::new();
         // Shared pieces take a warp each, and as many of those as there are threads in all. Where steps side by side
@@ -1535,13 +1540,16 @@ impl Pass<'_, '_> {
         } else {
             ([dims, &[whole]].concat(), own.clone(), Index::dim(rank))
         };
-        let at = Index::ravel(&[&own_at[..], std::slice::from_ref(&nth)].concat(), &to);
+        let nth_at = std::slice::from_ref(&nth);
+        let at = if across { [nth_at, &own_at[..]].concat() } else { [&own_at[..], nth_at].concat() };
+        let at = Index::ravel(&at, &to);
         parts.push(self.folded(folding, inits, (&all, &[piece]), (&folding.held, &at), shared));
         let turn = nth.times(piece as i64).plus(&Index::dim(rank + 1));
         let extents = [&all[..], &[piece]].concat();
         asks.push(place(&own_at, &turn.unravel(over, &extents)));
         if rest > 0 {
-            let at = [&own[..], &[Index::constant(whole as i64)]].concat();
+            let last = [Index::constant(whole as i64)];
+            let at = if across { [&last[..], &own[..]].concat() } else { [&own[..], &last[..]].concat() };
             let to = Index::ravel(&at, &to);
             parts.push(self.folded(folding, inits, (dims, &[rest]), (&folding.held, &to), shared && rest > WARP));
             let turn = Index::constant((whole * piece) as i64).plus(&Index::dim(rank));
