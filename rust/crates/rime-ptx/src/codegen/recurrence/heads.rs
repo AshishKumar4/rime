@@ -187,7 +187,7 @@ fn emit_block_address(
 
 /// `%rd_ptr`, element `(%r_lr, %r_lc)` of the block at `block` (`emit_block_address`'s), its rows `value_dim` floats
 /// apart.
-fn emit_block_element(body: &mut Vec<String>, block: &str, value_dim: u32) {
+pub(super) fn emit_block_element(body: &mut Vec<String>, block: &str, value_dim: u32) {
     body.push(format!("mad.lo.u32 %r_idx, %r_lr, {value_dim}, %r_lc;"));
     body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
     body.push(format!("add.u64 %rd_ptr, {block}, %rd_off;"));
@@ -215,9 +215,8 @@ pub(super) fn emit_each_element(
     body.push(format!("L_ELE_{tag}:"));
 }
 
-/// Every four columns `(%r_lr, %r_lc..%r_lc + 3)` of a `[rows, cols]` fp32 tile by the CTA's `threads` in turn (`%r_i`
-/// the quad's index, `4 %r_i` its first element's in a row-major tile), `each` emitting its work on the quad's 16
-/// bytes at once: a state's rows moved four values a load and store rather than one. `cols` holds whole quads.
+/// Visit four columns per thread. The state and key tiles have whole 16-column rows.
+/// `%r_i` indexes quads and `%r_lc` names the first column of each quad.
 pub(super) fn emit_each_quad(
     body: &mut Vec<String>,
     rows: u32,
@@ -226,19 +225,10 @@ pub(super) fn emit_each_quad(
     tag: &str,
     each: impl FnOnce(&mut Vec<String>),
 ) {
-    assert!(cols.is_multiple_of(4), "a state's rows are whole quads");
-    let quads = cols / 4;
-    body.push("mov.u32 %r_i, %r_tid;".into());
-    body.push(format!("L_EQ_{tag}:"));
-    body.push(format!("setp.ge.u32 %p_done, %r_i, {};", rows * quads));
-    body.push(format!("@%p_done bra L_EQE_{tag};"));
-    body.push(format!("div.u32 %r_lr, %r_i, {quads};"));
-    body.push(format!("rem.u32 %r_lc, %r_i, {quads};"));
-    body.push("shl.b32 %r_lc, %r_lc, 2;".into());
-    each(body);
-    body.push(format!("add.u32 %r_i, %r_i, {threads};"));
-    body.push(format!("bra L_EQ_{tag};"));
-    body.push(format!("L_EQE_{tag}:"));
+    emit_each_element(body, rows, cols / 4, threads, tag, |body| {
+        body.push("shl.b32 %r_lc, %r_lc, 2;".into());
+        each(body);
+    });
 }
 
 /// `%rd_ptr`, element `(%r_lr, %r_lc)` of the slot block at `%rd_slot` (`emit_slot_block`), its rows `value_dim`
