@@ -5,9 +5,9 @@
 //! the `K - 1` past it that the next span owns, carrying their pre-activation gradients.
 //!
 //! The output's pieces (`ConvPiece`: a delta rule's queries, keys and values) are each written apart in their
-//! own dtype, a normalized piece's heads each l2-normalized over their channels (`x / sqrt(sum x^2 + eps)`, its
-//! root and quotient each rounded once), its sums across a head's threads by butterfly where a power-of-two
-//! group of at most a warp holds the head, else through shared memory. `documents` keeps a token's window to its
+//! own dtype, a normalized piece's heads each l2-normalized over their channels (`x / sqrt(sum x^2 + eps)`).
+//! Aligned subgroups of a warp sum by butterfly exchanges. Only their partials meet in shared memory.
+//! `documents` keeps a token's window to its
 //! own document's tokens (packed rows); `valid` zeroes an invalid token's output; `state_in` and `state_out`
 //! carry the `K - 1` inputs before and after the call. The pre-activation sums its taps from the oldest, then
 //! adds the bias, as Dew's conv does (`short_conv.preactivation`).
@@ -30,8 +30,8 @@ use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxType};
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::recurrence::lanes::{
-    LaneLaunch, at, emit_lanes_load, emit_lanes_store, emit_mask_ptr, emit_scratch_lanes, emit_token_ptr,
-    emit_widened, lane_names, lane_registers, plan_lane_kernel,
+    LaneLaunch, at, emit_inverse_norm, emit_lane_sum, emit_lanes_load, emit_lanes_store, emit_mask_ptr,
+    emit_scratch_lanes, emit_token_ptr, emit_widened, lane_names, lane_registers, plan_lane_kernel,
 };
 use crate::codegen::recurrence::{PlannedRecurrenceKernel, finalize_planned_recurrence_kernel};
 use crate::codegen::recurrence::plan::{
@@ -107,11 +107,11 @@ impl DepthwiseConv1dSpec {
 
 /// How a normalized piece sums a head's squares across the threads that hold it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HeadSum {
-    /// A power-of-two group of at most a warp's threads, by butterfly.
-    Shuffled(u32),
-    /// Any other group of threads, each thread's partial through shared memory.
-    Shared(u32),
+struct HeadSum {
+    /// Threads holding the head.
+    group: u32,
+    /// Largest aligned power of two that divides both the head and the warp.
+    lanes: u32,
 }
 
 /// A conv's program layout (`derive_conv1d_layout`): `threads` a program, `vec` adjacent channels a thread,
@@ -134,7 +134,7 @@ pub struct ConvLayout {
     /// Each piece's first block, then `blocks`.
     first_blocks: Vec<u32>,
     sums: Vec<Option<HeadSum>>,
-    /// Shared memory a program's head sums take: two slots a thread, alternate sums each other's.
+    /// Two buffers of one partial per subgroup where more than one subgroup holds a head.
     pub smem_bytes: u32,
 }
 
@@ -247,17 +247,16 @@ pub fn derive_conv1d_layout(
         .map(|piece| {
             (piece.head != 0).then(|| {
                 let group = piece.head / vec;
-                if group <= 32 && group.is_power_of_two() { HeadSum::Shuffled(group) } else { HeadSum::Shared(group) }
+                let lanes = (1 << group.trailing_zeros()).min(32);
+                HeadSum { group, lanes }
             })
         })
         .collect();
     // A program whole warps and, where a head sums through shared memory, whole groups of its threads: the
     // most of that multiple the planned threads hold, at least one.
     let mut multiple = 32u32;
-    for sum in &sums {
-        if let Some(HeadSum::Shared(group)) = sum {
-            multiple = lcm(multiple, *group).ok_or(RecurrencePlanError::InvalidDimensions)?;
-        }
+    for sum in sums.iter().flatten() {
+        multiple = lcm(multiple, sum.group).ok_or(RecurrencePlanError::InvalidDimensions)?;
     }
     if multiple > facts.max_threads_per_block {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
@@ -295,8 +294,8 @@ pub fn derive_conv1d_layout(
     if furthest > u64::from(u32::MAX) {
         return Err(RecurrencePlanError::InvalidDimensions);
     }
-    let shared = sums.iter().any(|sum| matches!(sum, Some(HeadSum::Shared(_))));
-    let smem_bytes = if shared { 2 * threads * 4 } else { 0 };
+    let smem_bytes = sums.iter().flatten().filter(|sum| sum.group > sum.lanes)
+        .map(|sum| 2 * (threads / sum.lanes) * 4).max().unwrap_or(0);
     Ok(ConvLayout { threads, vec, tokens, spans, blocks, streamed, starts, first_blocks, sums, smem_bytes })
 }
 
@@ -321,49 +320,38 @@ fn emit_slot_ptr(body: &mut Vec<String>, base: &str, slot: &str, stride: u32, ch
 }
 
 
-/// `dst`, the sum of `src` over the threads of a normalized head (`sum`), every thread's: its butterfly, or its
-/// partial through shared memory (`%r_smem`), the slot `%r_phase` alternating, so a barrier a sum suffices; the
-/// group's partials added in thread order, unrolled, so the sum branches nowhere (a backward walk's piece's sums
-/// lie in a branch that must rejoin, `emit_piece_gradients`).
+/// A head's sum on all its threads. Each aligned subgroup leaves one partial. Alternate
+/// shared buffers so the next sum can start before the other warps finish reading this one.
 fn emit_head_sum(body: &mut Vec<String>, sum: HeadSum, src: &str, dst: &str, threads: u32) {
-    match sum {
-        HeadSum::Shuffled(group) => {
-            body.push(format!("mov.f32 {dst}, {src};"));
-            let mut delta = group / 2;
-            while delta >= 1 {
-                body.push(format!("mov.b32 %b_shfl_in, {dst};"));
-                body.push(format!("shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"));
-                body.push("mov.b32 %f_shfl, %b_shfl_out;".into());
-                body.push(format!("add.f32 {dst}, {dst}, %f_shfl;"));
-                delta /= 2;
-            }
-        }
-        HeadSum::Shared(group) => {
-            body.push(format!("mad.lo.u32 %r_soff, %r_phase, {threads}, %r_tid;"));
-            body.push("shl.b32 %r_soff, %r_soff, 2;".into());
-            body.push("add.u32 %r_saddr, %r_smem, %r_soff;".into());
-            body.push(format!("st.shared.f32 [%r_saddr], {src};"));
-            body.push("bar.sync 0;".into());
-            body.push(format!("div.u32 %r_gi, %r_tid, {group};"));
-            body.push(format!("mul.lo.u32 %r_gi, %r_gi, {group};"));
-            body.push(format!("mad.lo.u32 %r_soff, %r_phase, {threads}, %r_gi;"));
-            body.push("shl.b32 %r_soff, %r_soff, 2;".into());
-            body.push("add.u32 %r_saddr, %r_smem, %r_soff;".into());
-            body.push(format!("mov.f32 {dst}, 0f00000000;"));
-            for member in 0..group {
-                body.push(format!("ld.shared.f32 %f_shfl, [%r_saddr+{}];", member * 4));
-                body.push(format!("add.f32 {dst}, {dst}, %f_shfl;"));
-            }
-            body.push("xor.b32 %r_phase, %r_phase, 1;".into());
-        }
+    let HeadSum { group, lanes } = sum;
+    body.push(format!("mov.f32 {dst}, {src};"));
+    emit_lane_sum(body, dst, "%f_shfl", lanes);
+    if group == lanes {
+        return;
     }
-}
-
-/// `1 / sqrt(total + eps)` into `dst`, its root and quotient each rounded once.
-fn emit_inverse_norm(body: &mut Vec<String>, total: &str, dst: &str, eps_bits: u32) {
-    body.push(format!("add.f32 {dst}, {total}, 0f{eps_bits:08x};"));
-    body.push(format!("sqrt.rn.f32 {dst}, {dst};"));
-    body.push(format!("div.rn.f32 {dst}, 0f3f800000, {dst};"));
+    let slots = threads / lanes;
+    let partials = group / lanes;
+    body.extend([
+        format!("and.b32 %r_gi, %r_tid, {};", lanes - 1),
+        "setp.eq.u32 %p_lead, %r_gi, 0;".into(),
+        format!("shr.u32 %r_gi, %r_tid, {};", lanes.ilog2()),
+        format!("mad.lo.u32 %r_soff, %r_phase, {slots}, %r_gi;"),
+        "shl.b32 %r_soff, %r_soff, 2;".into(),
+        "add.u32 %r_saddr, %r_smem, %r_soff;".into(),
+        format!("@%p_lead st.shared.f32 [%r_saddr], {dst};"),
+        "bar.sync 0;".into(),
+        format!("div.u32 %r_gi, %r_tid, {group};"),
+        format!("mul.lo.u32 %r_gi, %r_gi, {partials};"),
+        format!("mad.lo.u32 %r_soff, %r_phase, {slots}, %r_gi;"),
+        "shl.b32 %r_soff, %r_soff, 2;".into(),
+        "add.u32 %r_saddr, %r_smem, %r_soff;".into(),
+        format!("ld.shared.f32 {dst}, [%r_saddr];"),
+    ]);
+    for member in 1..partials {
+        body.push(format!("ld.shared.f32 %f_shfl, [%r_saddr+{}];", member * 4));
+        body.push(format!("add.f32 {dst}, {dst}, %f_shfl;"));
+    }
+    body.push("xor.b32 %r_phase, %r_phase, 1;".into());
 }
 
 
@@ -811,7 +799,7 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
                 body.push(format!("fma.rn.f32 %f_ss, {a}, {a}, %f_ss;"));
             }
             emit_head_sum(&mut body, sum, "%f_ss", "%f_tot", threads);
-            emit_inverse_norm(&mut body, "%f_tot", "%f_inv", spec.norm_eps_bits);
+            emit_inverse_norm(&mut body, "%f_tot", spec.norm_eps_bits, req.accurate);
             for a in &pre {
                 body.push(format!("mul.f32 {a}, {a}, %f_inv;"));
             }
@@ -887,7 +875,7 @@ pub fn emit_depthwise_conv1d_fwd_ptx_with_facts(
     .map(String::from)
     .to_vec();
     u32_names.extend(docs.iter().cloned());
-    let mut pred_names: Vec<String> = ["%p_oob", "%p_tok", "%p_sig_zero", "%p_live", "%p_in", "%p_held", "%p_ld",
+    let mut pred_names: Vec<String> = ["%p_lead", "%p_oob", "%p_tok", "%p_sig_zero", "%p_live", "%p_in", "%p_held", "%p_ld",
         "%p_sel", "%p_val", "%p_last", "%p_more"].map(String::from).to_vec();
     pred_names.extend((0..hist.max(1)).map(|j| format!("%p_m{j}")));
     let mut u64_names: Vec<String> = [
@@ -1042,7 +1030,7 @@ fn emit_token_gradient(
             body.push(format!("fma.rn.f32 %f_ss, {a}, {a}, %f_ss;"));
         }
         emit_head_sum(body, sum, "%f_ss", "%f_tot", layout.threads);
-        emit_inverse_norm(body, "%f_tot", "%f_inv", spec.norm_eps_bits);
+        emit_inverse_norm(body, "%f_tot", spec.norm_eps_bits, spec.req.accurate);
         for a in act {
             body.push(format!("mul.f32 {a}, {a}, %f_inv;"));
         }
@@ -1852,7 +1840,7 @@ pub fn emit_depthwise_conv1d_bwd_ptx_with_facts(
     .to_vec();
     u32_names.extend(docs.iter().cloned());
     u32_names.extend(carry_docs.iter().cloned());
-    let mut pred_names: Vec<String> = ["%p_done", "%p_sig_zero", "%p_live", "%p_tok", "%p_dy", "%p_in", "%p_held",
+    let mut pred_names: Vec<String> = ["%p_lead", "%p_done", "%p_sig_zero", "%p_live", "%p_tok", "%p_dy", "%p_in", "%p_held",
         "%p_ld", "%p_sel", "%p_val", "%p_own", "%p_e", "%p_more", "%p_first", "%p_st"].map(String::from).to_vec();
     pred_names.extend((0..hist.max(1)).map(|j| format!("%p_m{j}")));
     if spec.pieces.len() > 1 {
@@ -2307,8 +2295,7 @@ mod tests {
 
     #[test]
     fn a_normalized_head_of_any_width_lies_whole_in_a_program_of_whole_warps() {
-        // Heads whose threads no butterfly sums (80 and 112 channels at four a thread: 20 and 28 threads) lie
-        // whole in a program of whole warps, as do a warp's.
+        // Heads of 80 and 112 channels at four a thread take multiple subgroups of four lanes.
         let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         for (head, width) in [(80u32, 640u32), (112, 896), (128, 1024)] {
             let mut spec = DepthwiseConv1dSpec::whole(
@@ -2336,7 +2323,8 @@ mod tests {
         // Two hold their taps and bias in bf16, held and streamed, each read widened.
         use ReductionIoDType::{Bf16, F32};
         for (head, rows, length, taps, params) in
-            [(4u32, 2usize, 80usize, 4usize, F32), (6, 1, 40, 4, Bf16), (4, 1, 24, 80, Bf16), (4, 1, 24, 80, F32)]
+            [(4u32, 2usize, 80usize, 4usize, F32), (6, 1, 40, 4, Bf16), (80, 1, 40, 4, F32),
+             (4, 1, 24, 80, Bf16), (4, 1, 24, 80, F32)]
         {
             let widths = [2 * head, 2 * head, 8];
             let channels: usize = widths.iter().sum::<u32>() as usize;
@@ -2373,6 +2361,20 @@ mod tests {
             }
             assert_eq!(got_state, want_state, "head {head}: the state out is the window after the last token");
         }
+    }
+
+    #[test]
+    fn a_zero_epsilon_conv_preserves_a_valid_heads_direction_under_rescaling() {
+        let mut req = conv_req(1, 2, 2, 2);
+        req.accurate = false;
+        req.has_silu = false;
+        let mut spec = DepthwiseConv1dSpec::whole(TargetSm::Sm103a, ReductionIoDType::Bf16, req);
+        spec.pieces[0].head = 2;
+        spec.norm_eps_bits = 0;
+        // The second vector is normal bf16. Its squared length needs subnormal fp32.
+        let small = 2.0f32.powi(-65);
+        let (out, _) = run(&spec, &[1.0, 0.0, small, 0.0], &[0.0, 1.0, 0.0, 1.0], &[0.0; 2], &[0.0; 2], &[], &[]);
+        assert_eq!(out[0], [1.0, 0.0, 1.0, 0.0]);
     }
 
     /// The gradients of `spec`'s conv (`reference`) in float64: of its input, `state_in`, taps and bias, from each
@@ -2532,7 +2534,7 @@ mod tests {
         for (head, rows, length, taps, accurate, eps, params) in
             [(4u32, 2usize, 80usize, 4usize, false, 1e-6f32, F32), (6, 1, 40, 4, true, 1e-6, F32),
              (4, 1, 24, 48, false, 1e-6, Bf16), (4, 2, 30, 3, true, 1e-6, Bf16), (4, 1, 2, 4, false, 1e-6, F32),
-             (2, 1, 1, 2, false, 0.0, F32)]
+             (128, 1, 40, 4, false, 1e-6, F32), (2, 1, 1, 2, false, 0.0, F32)]
         {
             let widths = [2 * head, 2 * head, 8];
             let channels: usize = widths.iter().sum::<u32>() as usize;
