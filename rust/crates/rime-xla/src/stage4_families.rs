@@ -2234,18 +2234,54 @@ fn build_family_plan(
     Ok(Ok(plan))
 }
 
-/// Whether `req` is a float32 decode composite explicitly requesting `"highest"` precision, which should try
-/// true 24-bit IEEE FP32 vector decode (`stage4_attention.rs`) before 2-part TF32 tensor-core emulation (`RXF4`).
-pub(crate) fn prefers_vector_highest_f32_decode(req: &RegionPlanRequest) -> bool {
-    matches!(
+/// Whether a decode composite should try the FP32-accumulating vector decode planner (`RXA4`,
+/// `stage4_attention.rs`) before tensor-core forward decode (`RXF4`), falling through to `RXF4`
+/// whenever unsupported:
+/// 1. Float32 decode explicitly requesting `"highest"` precision (24-bit IEEE FP32 vs 2-part TF32).
+/// 2. Underfilled 16-bit decode (`seq_q * gqa_ratio < 4`) without an explicit tile override
+///    (`requested_block_kv == 0`): a 64-row MMA tile wastes >=95% of its rows on zero padding
+///    and quantizes `P` to 16-bit before `P @ V`, whereas vector decode streams K/V once via
+///    `LDG.E.128` with full FP32 `P @ V` accumulation.
+pub(crate) fn prefers_vector_decode(req: &RegionPlanRequest) -> bool {
+    if !matches!(
         req.composite_name.as_str(),
         crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_DIRECT
             | crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_SPLIT_KV
-    ) && req.operands.first().is_some_and(|t| t.dtype == Dtype::F32)
+    ) {
+        return false;
+    }
+    let Some(q) = req.operands.first().filter(|t| t.dims.len() == 4) else {
+        return false;
+    };
+    if q.dtype == Dtype::F32
         && req
             .attrs
             .iter()
             .any(|(k, v)| k == "precision" && matches!(v, AttrValue::Str(s) if s == "highest"))
+    {
+        return true;
+    }
+    if !matches!(q.dtype, Dtype::Bf16 | Dtype::F16) {
+        return false;
+    }
+    if req
+        .attrs
+        .iter()
+        .any(|(k, v)| k == "requested_block_kv" && matches!(*v, AttrValue::I64(n) if n > 0))
+    {
+        return false;
+    }
+    let Some(k) = req.operands.get(1).filter(|t| t.dims.len() == 4) else {
+        return false;
+    };
+    let head_major = req
+        .attrs
+        .iter()
+        .any(|(k, v)| k == "kv_head_major_pages" && matches!(v, AttrValue::Bool(true)));
+    let h_q = q.dims[2];
+    let h_kv = if head_major { k.dims[0] } else { k.dims[2] };
+    let seq_q = q.dims[1];
+    h_kv > 0 && h_q.is_multiple_of(h_kv) && seq_q.saturating_mul(h_q / h_kv) < 4
 }
 
 /// Whether a decode composite (`rime.attention_decode_direct` or `_split_kv`) decodes on the prefill forward, as
@@ -2534,14 +2570,14 @@ pub fn plan_stage4_family_composite(req: &RegionPlanRequest) -> Result<PlanOutco
 }
 
 /// Single dispatch for `AttentionDecodeQsa` (`plan.rs` and direct family callers):
-/// float32 decode with explicit `precision="highest"` tries the true 24-bit IEEE FP32 vector planner
-/// (`stage4_attention.rs`) first and falls through to `RXF4` whenever unsupported; all other decode/QSA
-/// requests follow `decodes_on_forward`.
+/// calls where `prefers_vector_decode` holds try the FP32-accumulating vector planner
+/// (`stage4_attention.rs`) first and fall through to `RXF4` whenever unsupported; all other
+/// decode/QSA requests follow `decodes_on_forward`.
 pub(crate) fn plan_stage4_decode_qsa_detailed(
     req: &RegionPlanRequest,
     results_optional: bool,
 ) -> Result<PlanResult, XlaError> {
-    if prefers_vector_highest_f32_decode(req) {
+    if prefers_vector_decode(req) {
         let vector = crate::stage4_attention::plan_stage4_attention_composite_detailed(
             req,
             results_optional,
