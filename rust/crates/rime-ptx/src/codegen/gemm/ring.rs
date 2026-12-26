@@ -501,7 +501,10 @@ impl WsRing<'_> {
             Fetched::Alone => None,
             Fetched::BesideTma { bytes, load } => {
                 body.push(format!("add.u32 %r_pbar, {}, %r_boff;", self.full));
-                body.push(format!("@!%p_t0 bra L_{role}_ISSUED;"));
+                body.push("setp.lt.u32 %p_wrap, %r_tid, 32;".into());
+                body.push(format!("@!%p_wrap bra L_{role}_ISSUED;"));
+                body.push("elect.sync _|%p_wrap, 0xffffffff;".into());
+                body.push(format!("@!%p_wrap bra L_{role}_ISSUED;"));
                 body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_pbar], {bytes};"));
                 load(body, "%r_kidx", "%r_psbase", "%r_pbar");
                 body.push(format!("L_{role}_ISSUED:"));
@@ -2245,7 +2248,8 @@ fn build_ws_tcgen05_kernel(
         body.push("L_ROLE_TMA:".into());
         body.push("setp.eq.u32 %p_l0, %r_lane, 0;".into());
         if !plan.uses_clc && staging.is_empty() {
-            body.push("@!%p_l0 bra L_REJOIN;".into());
+            body.push("elect.sync _|%p_role, 0xffffffff;".into());
+            body.push("@!%p_role bra L_REJOIN;".into());
         }
         body.push("mov.u32 %r_gstep, 0;".into());
         body.push("mov.u32 %r_stage, 0;".into());
@@ -2253,7 +2257,8 @@ fn build_ws_tcgen05_kernel(
         emit_role_init(&mut body);
         emit_role_begin(&mut body, "TMA", "L_REJOIN", true, false, false);
         if plan.uses_clc && staging.is_empty() {
-            body.push("@!%p_l0 bra L_TMA_NEXT;".into());
+            body.push("elect.sync _|%p_role, 0xffffffff;".into());
+            body.push("@!%p_role bra L_TMA_NEXT;".into());
         }
 
         body.push("mov.u32 %r_kidx, %r_kstart;".into());
@@ -2280,7 +2285,8 @@ fn build_ws_tcgen05_kernel(
         body.push("shl.b32 %r_boff, %r_stage, 3;".into());
         if has_tma_producer {
             if !staging.is_empty() {
-                body.push("@!%p_l0 bra L_TMA_ISSUED;".into());
+                body.push("elect.sync _|%p_role, 0xffffffff;".into());
+                body.push("@!%p_role bra L_TMA_ISSUED;".into());
             }
             body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
             body.push(format!(
@@ -3504,7 +3510,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     // ============================================================================================
     if uses_tma {
         body.push("L_ROLE_TMA:".into());
-        body.push("setp.eq.u32 %p_l0, %r_lane, 0;".into());
+        body.push("elect.sync _|%p_l0, 0xffffffff;".into());
         body.push("@!%p_l0 bra L_REJOIN;".into());
         body.push("mov.u32 %r_gstep, 0;".into());
         body.push("mov.u32 %r_stage, 0;".into());

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::codegen::inst::parse_ptx_body;
+use crate::codegen::inst::{PtxStmt, parse_ptx_body};
 use crate::codegen::numbers::{self, Argument, Shape, TensorMap};
 use crate::codegen::semantics::{self, BF16, E4M3, F16, F32, Format, Rounding, Swizzle};
 use crate::codegen::tma::TmaSwizzle;
@@ -66,6 +66,8 @@ pub enum ParamVal {
     },
     /// A tensor map with another swizzle than one as wide as its rows, which the others have.
     Swizzled(Box<ParamVal>, TmaSwizzle),
+    /// A writable output tensor map (e.g. FP32 `tmap_dq` for `cp.reduce.async.bulk.tensor.add`).
+    Writable(Box<ParamVal>),
 }
 
 pub fn f32_bytes(vals: &[f32]) -> Vec<u8> {
@@ -127,14 +129,30 @@ pub struct EvalResult {
 }
 
 fn argument(val: &ParamVal) -> Argument {
-    let map = |buffer, sizes, box_sizes: [u32; 2], element_bytes| {
-        let swizzle = match box_sizes[1] * element_bytes {
+    let map = |buffer, rank, global_dims: [u32; 4], box_dims: [u32; 4], strides_bytes: [u64; 3], element_bytes| {
+        let swizzle = match box_dims[0] * element_bytes {
             128 => Swizzle::B128,
             64 => Swizzle::B64,
             32 => Swizzle::B32,
             _ => Swizzle::None,
         };
-        Argument::Map(TensorMap { buffer, sizes, box_sizes, element_bytes, swizzle })
+        let data_type = match element_bytes {
+            1 => crate::codegen::tma::TmaDataType::Uint8,
+            2 => crate::codegen::tma::TmaDataType::BFloat16,
+            4 => crate::codegen::tma::TmaDataType::Float32,
+            _ => crate::codegen::tma::TmaDataType::Uint64,
+        };
+        Argument::Map(TensorMap {
+            buffer,
+            rank,
+            global_dims,
+            box_dims,
+            strides_bytes,
+            element_bytes,
+            data_type,
+            writable: false,
+            swizzle,
+        })
     };
     match *val {
         ParamVal::Buf(buffer) => Argument::Buffer { buffer, first: 0 },
@@ -142,10 +160,20 @@ fn argument(val: &ParamVal) -> Argument {
         ParamVal::U32(val) => Argument::Word(val.into()),
         ParamVal::F32(val) => Argument::Word(val.to_bits().into()),
         ParamVal::Tma2d { buf, rows, cols, box_rows, box_cols, elem_bytes } => {
-            map(buf, [1, rows, cols], [box_rows, box_cols], elem_bytes)
+            let row_stride = u64::from(cols) * u64::from(elem_bytes);
+            map(buf, 2, [cols, rows, 1, 1], [box_cols, box_rows, 1, 1], [row_stride, 0, 0], elem_bytes)
         }
         ParamVal::Tma3d { buf, batches, rows, cols, box_rows, box_cols, elem_bytes } => {
-            map(buf, [batches, rows, cols], [box_rows, box_cols], elem_bytes)
+            let row_stride = u64::from(cols) * u64::from(elem_bytes);
+            let mat_stride = u64::from(rows) * row_stride;
+            map(
+                buf,
+                3,
+                [cols, rows, batches, 1],
+                [box_cols, box_rows, 1, 1],
+                [row_stride, mat_stride, 0],
+                elem_bytes,
+            )
         }
         ParamVal::Swizzled(ref of, swizzle) => match argument(of) {
             Argument::Map(map) => {
@@ -159,6 +187,10 @@ fn argument(val: &ParamVal) -> Argument {
                 Argument::Map(TensorMap { swizzle, ..map })
             }
             other => panic!("{other:?} has no swizzle"),
+        },
+        ParamVal::Writable(ref of) => match argument(of) {
+            Argument::Map(map) => Argument::Map(TensorMap { writable: true, ..map }),
+            other => panic!("{other:?} is not a tensor map"),
         },
     }
 }
@@ -176,22 +208,22 @@ pub fn run_ptx_grid(
     run_ptx_grid_3d(ptx_text, [grid[0], grid[1], 1], threads, smem_bytes, params, buffers)
 }
 
-/// Runs `ptx_text` across a 3D `grid = [gx, gy, gz]` of CTAs (`threads` threads, `smem_bytes`).
-pub fn run_ptx_grid_3d(
-    ptx_text: &str,
-    grid: [u32; 3],
-    threads: u32,
-    smem_bytes: u32,
-    params: &[(&str, ParamVal)],
-    buffers: Vec<Vec<u8>>,
-) -> EvalResult {
+/// Parsed kernel body statements, extern shared symbol name, and cluster dimensions.
+pub struct ParsedKernelBody<'a> {
+    pub stmts: Vec<PtxStmt>,
+    pub shared: Option<&'a str>,
+    pub cluster: [u32; 3],
+}
+
+/// Parses `ptx_text` into its body statements, extern shared symbol name, and cluster shape.
+pub fn parse_ptx_kernel_body(ptx_text: &str) -> Result<ParsedKernelBody<'_>, String> {
     let lines = || ptx_text.lines().map(str::trim);
     // `.extern .shared .align 128 .b8 name[];`
     let shared = lines().find(|line| line.starts_with('.') && line.contains(".shared "));
     let shared = shared.and_then(|line| line.split_once('[')?.0.split_whitespace().last());
     let body = lines().skip_while(|line| *line != "{").skip(1).take_while(|line| *line != "}");
     let body: Vec<&str> = body.filter(|line| !line.starts_with('.')).collect();
-    let body = parse_ptx_body(&body).unwrap_or_else(|why| panic!("{why}"));
+    let stmts = parse_ptx_body(&body)?;
     let cluster = lines()
         .take_while(|line| *line != "{")
         .find_map(|line| line.strip_prefix(".reqnctapercluster"))
@@ -208,12 +240,41 @@ pub fn run_ptx_grid_3d(
             ]
         })
         .unwrap_or([1; 3]);
+    Ok(ParsedKernelBody { stmts, shared, cluster })
+}
+
+/// Fallible execution of already-parsed PTX statements across a 3D grid (`threads` threads, `smem_bytes`).
+#[allow(clippy::too_many_arguments)]
+pub fn try_run_ptx_stmts(
+    body: &[PtxStmt],
+    shared: Option<&str>,
+    grid: [u32; 3],
+    cluster: [u32; 3],
+    threads: u32,
+    smem_bytes: u32,
+    params: &[(&str, ParamVal)],
+    buffers: Vec<Vec<u8>>,
+) -> Result<EvalResult, String> {
     let shape = Shape { grid, block: [threads, 1, 1], cluster, shared_bytes: smem_bytes, turns: 0 };
     let arguments: Vec<(&str, Argument)> = params.iter().map(|(name, val)| (*name, argument(val))).collect();
-    let run = numbers::run(&body, shared, shape, &arguments, buffers).unwrap_or_else(|why| panic!("{why}"));
-    EvalResult {
+    let run = numbers::run(body, shared, shape, &arguments, buffers)?;
+    Ok(EvalResult {
         buffers: run.buffers,
         label_hits: run.label_hits,
         mbar_wait_tids: run.waiters.into_iter().map(|(at, threads)| (at, threads.into_iter().collect())).collect(),
-    }
+    })
+}
+
+/// Runs `ptx_text` across a 3D `grid = [gx, gy, gz]` of CTAs (`threads` threads, `smem_bytes`).
+pub fn run_ptx_grid_3d(
+    ptx_text: &str,
+    grid: [u32; 3],
+    threads: u32,
+    smem_bytes: u32,
+    params: &[(&str, ParamVal)],
+    buffers: Vec<Vec<u8>>,
+) -> EvalResult {
+    let parsed = parse_ptx_kernel_body(ptx_text).unwrap_or_else(|why| panic!("{why}"));
+    try_run_ptx_stmts(&parsed.stmts, parsed.shared, grid, parsed.cluster, threads, smem_bytes, params, buffers)
+        .unwrap_or_else(|why| panic!("{why}"))
 }

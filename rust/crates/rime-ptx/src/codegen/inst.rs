@@ -778,6 +778,7 @@ pub enum PtxInst<R = Reg> {
     // --- collectives --------------------------------------------------------------------------
     Shfl { mode: ShflMode, dst: R, src: R, lane: Operand<R>, limit: Operand<R>, mask: Operand<R> },
     VoteBallot { dst: R, pred: R, mask: Operand<R> },
+    ElectSync { dst: Option<R>, pred: R, mask: Operand<R> },
     BarWarpSync { mask: Operand<R> },
     /// `bar.sync id` over the whole CTA, or over the first `threads` arrivals.
     BarSync { id: u32, threads: Option<u32> },
@@ -811,6 +812,15 @@ pub enum PtxInst<R = Reg> {
     /// barrier at `bar` of its own CTA, or of every CTA of its cluster that `peers` names (`.multicast::cluster`, a mask
     /// of ranks), each at those offsets.
     TmaLoad { dst: Addr<R>, map: R, coords: Vec<Operand<R>>, bar: Addr<R>, peers: Option<Operand<R>> },
+    /// Tiled TMA reduction: the copy box at the shared memory at `src`, laid out as a load of it lands, added into the
+    /// tensor of `map` at `coords` (innermost first), into the issuing thread's open bulk group. What lies outside the
+    /// tensor goes nowhere.
+    TmaReduceAdd { map: R, coords: Vec<Operand<R>>, src: Addr<R> },
+    /// `cp.async.bulk.commit_group`: the thread's bulk copies since its last commit form a group.
+    BulkCommit,
+    /// `cp.async.bulk.wait_group[.read] pending`: all but the `pending` most recent of the thread's bulk groups are
+    /// done, or with `read`, done reading their sources.
+    BulkWait { pending: u32, read: bool },
     /// 16-byte `cp.async`, zero-filled past `src_bytes`.
     CpAsync { dst: Addr<R>, src: Addr<R>, src_bytes: Option<Operand<R>> },
     CpAsyncCommit,
@@ -973,6 +983,10 @@ impl<R> PtxInst<R> {
                 let (pred, mask) = (f(Use, pred), mask.map(f));
                 PtxInst::VoteBallot { dst: f(Def, dst), pred, mask }
             }
+            Self::ElectSync { dst, pred, mask } => {
+                let mask = mask.map(f);
+                PtxInst::ElectSync { dst: dst.as_ref().map(|d| f(Def, d)), pred: f(Def, pred), mask }
+            }
             Self::BarWarpSync { mask } => PtxInst::BarWarpSync { mask: mask.map(f) },
             Self::BarSync { id, threads } => PtxInst::BarSync { id: *id, threads: *threads },
             Self::LdMatrix { trans, dst, addr } => {
@@ -1026,6 +1040,11 @@ impl<R> PtxInst<R> {
                 bar: bar.map(f),
                 peers: peers.as_ref().map(|p| p.map(f)),
             },
+            Self::TmaReduceAdd { map, coords, src } => {
+                PtxInst::TmaReduceAdd { map: f(Use, map), coords: map_operands(coords, f), src: src.map(f) }
+            }
+            Self::BulkCommit => PtxInst::BulkCommit,
+            Self::BulkWait { pending, read } => PtxInst::BulkWait { pending: *pending, read: *read },
             Self::CpAsync { dst, src, src_bytes } => PtxInst::CpAsync {
                 dst: dst.map(f),
                 src: src.map(f),
@@ -1140,7 +1159,7 @@ impl<R> PtxInst<R> {
             Self::LoadAcquireU32 { addr, .. } => vec![&mut addr.base],
             Self::AtomGlobalCas { addr, old, new, .. } => vec![&mut addr.base, old, new],
             Self::Shfl { lane, limit, mask, .. } => vec![lane, limit, mask],
-            Self::VoteBallot { mask, .. } | Self::BarWarpSync { mask } => vec![mask],
+            Self::VoteBallot { mask, .. } | Self::ElectSync { mask, .. } | Self::BarWarpSync { mask } => vec![mask],
             Self::MmaSync { scales, .. } => {
                 let scales = scales.iter_mut().flat_map(|scales| scales.iter_mut());
                 scales.flat_map(|(scale, index)| once(scale).chain(index)).collect()
@@ -1153,6 +1172,7 @@ impl<R> PtxInst<R> {
             Self::TmaLoad { dst, coords, bar, peers, .. } => {
                 once(&mut dst.base).chain(coords).chain(once(&mut bar.base)).chain(peers).collect()
             }
+            Self::TmaReduceAdd { coords, src, .. } => coords.iter_mut().chain(once(&mut src.base)).collect(),
             Self::CpAsync { dst, src, src_bytes } => {
                 [&mut dst.base, &mut src.base].into_iter().chain(src_bytes).collect()
             }
@@ -1182,6 +1202,8 @@ impl<R> PtxInst<R> {
             | Self::ClusterWait
             | Self::CpAsyncCommit
             | Self::CpAsyncWait { .. }
+            | Self::BulkCommit
+            | Self::BulkWait { .. }
             | Self::WgmmaFence
             | Self::WgmmaCommit
             | Self::WgmmaWait { .. }
@@ -1230,6 +1252,9 @@ impl<R> PtxInst<R> {
                 | Self::ProxyFence
                 | Self::MbarInitFence
                 | Self::TmaLoad { .. }
+                | Self::TmaReduceAdd { .. }
+                | Self::BulkCommit
+                | Self::BulkWait { .. }
                 | Self::CpAsync { .. }
                 | Self::CpAsyncCommit
                 | Self::CpAsyncWait { .. }
@@ -1248,6 +1273,7 @@ impl<R> PtxInst<R> {
             self,
             Self::Shfl { .. }
                 | Self::VoteBallot { .. }
+                | Self::ElectSync { .. }
                 | Self::BarWarpSync { .. }
                 | Self::LdMatrix { .. }
                 | Self::MmaSync { .. }
@@ -1299,6 +1325,7 @@ impl<R> PtxInst<R> {
             Self::StoreReleaseU32 { .. } => "st.release.gpu.global.u32".into(),
             Self::Shfl { mode, .. } => format!("shfl.sync.{}.b32", mode.text()),
             Self::VoteBallot { .. } => "vote.sync.ballot.b32".into(),
+            Self::ElectSync { .. } => "elect.sync".into(),
             Self::BarWarpSync { .. } => "bar.warp.sync".into(),
             Self::BarSync { .. } => "bar.sync".into(),
             Self::LdMatrix { trans, dst, .. } => format!(
@@ -1342,6 +1369,12 @@ impl<R> PtxInst<R> {
                 "cp.async.bulk.tensor.{}d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster",
                 coords.len()
             ),
+            Self::TmaReduceAdd { coords, .. } => {
+                format!("cp.reduce.async.bulk.tensor.{}d.global.shared::cta.add.tile.bulk_group", coords.len())
+            }
+            Self::BulkCommit => "cp.async.bulk.commit_group".into(),
+            Self::BulkWait { read: false, .. } => "cp.async.bulk.wait_group".into(),
+            Self::BulkWait { read: true, .. } => "cp.async.bulk.wait_group.read".into(),
             Self::CpAsync { .. } => "cp.async.cg.shared.global".into(),
             Self::CpAsyncCommit => "cp.async.commit_group".into(),
             Self::CpAsyncWait { .. } => "cp.async.wait_group".into(),
@@ -1447,6 +1480,8 @@ impl<R: Display> Display for PtxInst<R> {
                 write!(f, " {dst}, {src}, {lane}, {limit}, {mask}")
             }
             Self::VoteBallot { dst, pred, mask } => write!(f, " {dst}, {pred}, {mask}"),
+            Self::ElectSync { dst: None, pred, mask } => write!(f, " _|{pred}, {mask}"),
+            Self::ElectSync { dst: Some(dst), pred, mask } => write!(f, " {dst}|{pred}, {mask}"),
             Self::BarWarpSync { mask } => write!(f, " {mask}"),
             Self::BarSync { id, threads: None } => write!(f, " {id}"),
             Self::BarSync { id, threads: Some(threads) } => write!(f, " {id}, {threads}"),
@@ -1476,7 +1511,10 @@ impl<R: Display> Display for PtxInst<R> {
             Self::CpAsync { dst, src, src_bytes: Some(bytes) } => {
                 write!(f, " {dst}, {src}, 16, {bytes}")
             }
-            Self::CpAsyncWait { pending } | Self::WgmmaWait { pending } => write!(f, " {pending}"),
+            Self::TmaReduceAdd { map, coords, src } => write!(f, " [{map}, {}], {src}", Tuple(coords)),
+            Self::CpAsyncWait { pending } | Self::WgmmaWait { pending } | Self::BulkWait { pending, .. } => {
+                write!(f, " {pending}")
+            }
             Self::CpAsyncMbarArrive { addr, .. } => write!(f, " {addr}"),
             Self::WgmmaMma { acc, a, b, flags, .. } => {
                 match a {
@@ -1515,6 +1553,7 @@ impl<R: Display> Display for PtxInst<R> {
             | Self::ClusterArrive
             | Self::ClusterWait
             | Self::CpAsyncCommit
+            | Self::BulkCommit
             | Self::WgmmaFence
             | Self::WgmmaCommit
             | Self::Tcgen05Relinquish { .. }
@@ -1589,6 +1628,8 @@ enum Arg {
     /// `[%map, {coords}]`
     Tile(Reg, Vec<Operand>),
     Tuple(Vec<Operand>),
+    /// `d|p` or `_|p`
+    Pair(Option<Reg>, Reg),
     /// `_`
     Discard,
 }
@@ -1626,6 +1667,10 @@ fn parse_arg(token: &str) -> Option<Arg> {
         let base = parse_operand(base)?;
         return matches!(base, Operand::Reg(_) | Operand::Symbol(_))
             .then_some(Arg::Addr(Addr { base, offset }));
+    }
+    if let Some((left, right)) = token.split_once('|') {
+        let dst = if left == "_" { None } else { Some(parse_reg(left)?) };
+        return Some(Arg::Pair(dst, parse_reg(right)?));
     }
     parse_operand(token).map(Arg::Plain)
 }
@@ -1696,6 +1741,13 @@ impl Args {
 
     fn discard(&mut self) -> Option<()> {
         matches!(self.left.next()?, Arg::Discard).then_some(())
+    }
+
+    fn pair(&mut self) -> Option<(Option<Reg>, Reg)> {
+        match self.left.next()? {
+            Arg::Pair(dst, pred) => Some((dst, pred)),
+            _ => None,
+        }
     }
 
     /// The remaining operands, all plain.
@@ -2004,6 +2056,10 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
             pred: args.reg()?,
             mask: args.operand()?,
         }),
+        (_, "elect.sync") => {
+            let (dst, pred) = args.pair()?;
+            Some(PtxInst::ElectSync { dst, pred, mask: args.operand()? })
+        }
         (_, "bar.warp.sync") => Some(PtxInst::BarWarpSync { mask: args.operand()? }),
         (_, "bar.sync") => Some(PtxInst::BarSync {
             id: args.count()?,
@@ -2034,6 +2090,15 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
             let src_bytes = if args.is_empty() { None } else { Some(args.operand()?) };
             Some(PtxInst::CpAsync { dst, src, src_bytes })
         }
+        ("cp", _) if opcode.starts_with("cp.reduce.async.bulk.tensor.") => {
+            let Arg::Tile(map, coords) = args.left.next()? else {
+                return None;
+            };
+            Some(PtxInst::TmaReduceAdd { map, coords, src: args.addr()? })
+        }
+        (_, "cp.async.bulk.commit_group") => Some(PtxInst::BulkCommit),
+        (_, "cp.async.bulk.wait_group") => Some(PtxInst::BulkWait { pending: args.count()?, read: false }),
+        (_, "cp.async.bulk.wait_group.read") => Some(PtxInst::BulkWait { pending: args.count()?, read: true }),
         ("cp", _) if opcode.starts_with("cp.async.bulk.tensor.") => {
             let dst = args.addr()?;
             let Arg::Tile(map, coords) = args.left.next()? else {

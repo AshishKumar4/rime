@@ -1421,7 +1421,7 @@ ptxas: &Path, version: Version) -> Report {
             for &(suffix, split_grads, delta, delta_products) in deltas {
                 let label = format!("{label}_{suffix}");
                 let makes = if delta {
-                    BackwardMakes { key_grads: false, query_grads: false, delta_of_output: !delta_products, adds_query_grads: false }
+                    BackwardMakes { key_grads: false, query_grads: false, delta_of_output: !delta_products, adds_query_grads: false, ordered_band: false }
                 } else {
                     GRADIENTS_MADE
                 };

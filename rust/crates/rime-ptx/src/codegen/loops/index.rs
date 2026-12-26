@@ -50,6 +50,12 @@ impl Index {
         self.constant.checked_sub(start.constant)?.try_into().ok()
     }
 
+    /// The same index on this iteration space, where a singleton counter can only be zero.
+    /// A reshape may already have dropped it from one side of an otherwise contiguous copy.
+    pub fn over(&self, extents: &[u64]) -> Self {
+        self.with_dims(&|dim| if extents[dim] == 1 { Self::default() } else { Self::dim(dim) }, extents)
+    }
+
     /// Where in a tensor of `dims` element number `self` is. None of `dims` is 0.
     pub fn unravel(&self, dims: &[u64], extents: &[u64]) -> Vec<Self> {
         let mut inner: u64 = dims.iter().product();
