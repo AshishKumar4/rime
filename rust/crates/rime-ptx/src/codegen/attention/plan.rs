@@ -113,6 +113,7 @@ pub struct AttentionPlanRequest {
 pub struct BackwardMakes {
     pub key_grads: bool,
     pub query_grads: bool,
+    pub bias_grads: bool,
     pub delta_of_output: bool,
     /// Whether the walk of the queries adds its part of each query tile's gradient into it: a call of one pass, not a
     /// delta call (`bwd::walk_adds_dq`).
@@ -126,6 +127,7 @@ pub struct BackwardMakes {
 pub const GRADIENTS_MADE: BackwardMakes = BackwardMakes {
     key_grads: true,
     query_grads: true,
+    bias_grads: false,
     delta_of_output: false,
     adds_query_grads: true,
     ordered_band: false,
@@ -2435,7 +2437,7 @@ pub fn derive_prefill_resources(
             one_tile: walks_one_key_tile(is_bwd, mask, block_q, block_kv),
             walks_keys: backward_walks_keys(is_bwd, makes),
             key_grads: !is_bwd || makes.key_grads,
-            query_grads: !is_bwd || makes.query_grads,
+            query_grads: !is_bwd || makes.key_grads || makes.query_grads || makes.bias_grads,
             adds_query_grads: is_bwd && makes.adds_query_grads,
             keeps_probabilities: keeps,
             staged_key_bytes: staged,

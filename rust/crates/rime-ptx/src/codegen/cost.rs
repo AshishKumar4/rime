@@ -870,7 +870,7 @@ fn backward_attention_work_with_grid(
         + dq_l2_bytes;
     let p_stage_bytes = if walks_keys {
         block_q * block_kv * element
-    } else if makes.query_grads {
+    } else if makes.key_grads || makes.query_grads || makes.bias_grads {
         2.0 * block_q * block_kv * element
     } else {
         0.0
@@ -3556,6 +3556,7 @@ mod tests {
         let one_pass_dq_only = BackwardMakes {
             key_grads: false,
             query_grads: true,
+            bias_grads: false,
             delta_of_output: false,
             adds_query_grads: true,
             ordered_band: false,
@@ -3563,6 +3564,7 @@ mod tests {
         let stationary_dq = BackwardMakes {
             key_grads: false,
             query_grads: true,
+            bias_grads: false,
             delta_of_output: false,
             adds_query_grads: false,
             ordered_band: false,
