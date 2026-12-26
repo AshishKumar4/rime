@@ -882,10 +882,26 @@ impl Program {
     }
 }
 
+impl Coordinate {
+    /// Canonical text tag (`"row"`, `"col"`, `"group"`).
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Row => "row",
+            Self::Col => "col",
+            Self::Group => "group",
+        }
+    }
+}
+
 impl Unary {
     /// The operation its canonical text names `tag`.
     pub fn named(tag: &str) -> Option<Self> {
         UNARY.iter().find(|(_, name)| *name == tag).map(|(op, _)| *op)
+    }
+
+    /// Canonical text tag of this unary operation.
+    pub fn tag(self) -> &'static str {
+        tag_of(&UNARY, self)
     }
 }
 
@@ -894,6 +910,11 @@ impl Bits {
     pub fn named(tag: &str) -> Option<Self> {
         BITS.iter().find(|(_, name)| *name == tag).map(|(op, _)| *op)
     }
+
+    /// Canonical text tag of this bitwise/integer operation.
+    pub fn tag(self) -> &'static str {
+        tag_of(&BITS, self)
+    }
 }
 
 impl Convert {
@@ -901,11 +922,21 @@ impl Convert {
     pub fn named(tag: &str) -> Option<Self> {
         CONVERT.iter().find(|(_, name)| *name == tag).map(|(op, _)| *op)
     }
+
+    /// Canonical text tag of this conversion.
+    pub fn tag(self) -> &'static str {
+        tag_of(&CONVERT, self)
+    }
 }
 
 impl Binary {
     pub fn named(tag: &str) -> Option<Self> {
         BINARY.iter().find(|(_, name)| *name == tag).map(|(op, _)| *op)
+    }
+
+    /// Canonical text tag of this binary operation.
+    pub fn tag(self) -> &'static str {
+        tag_of(&BINARY, self)
     }
 }
 
@@ -913,11 +944,21 @@ impl Compare {
     pub fn named(tag: &str) -> Option<Self> {
         COMPARE.iter().find(|(_, name)| *name == tag).map(|(op, _)| *op)
     }
+
+    /// Canonical text tag of this comparison.
+    pub fn tag(self) -> &'static str {
+        tag_of(&COMPARE, self)
+    }
 }
 
 impl Logic {
     pub fn named(tag: &str) -> Option<Self> {
         LOGIC.iter().find(|(_, name)| *name == tag).map(|(op, _)| *op)
+    }
+
+    /// Canonical text tag of this logical operation.
+    pub fn tag(self) -> &'static str {
+        tag_of(&LOGIC, self)
     }
 }
 

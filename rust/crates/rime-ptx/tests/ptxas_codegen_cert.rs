@@ -1421,7 +1421,7 @@ ptxas: &Path, version: Version) -> Report {
             for &(suffix, split_grads, delta, delta_products) in deltas {
                 let label = format!("{label}_{suffix}");
                 let makes = if delta {
-                    BackwardMakes { key_grads: false, query_grads: false, delta_of_output: !delta_products, adds_query_grads: false }
+                    BackwardMakes { key_grads: false, query_grads: false, delta_of_output: !delta_products, adds_query_grads: false, ordered_band: false }
                 } else {
                     GRADIENTS_MADE
                 };
@@ -1684,9 +1684,26 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             row_width_hint: 128,
             ..stream_rms
         };
+        let wpr2_ungated_rms = RowNormSpec {
+            gate_form: GateForm::None,
+            residual: ResidualMode::None,
+            has_stream_cotangent: false,
+            weight_offset: true,
+            threads_per_block: 64,
+            row_width_hint: 128,
+            ..stream_rms
+        };
+        let wpr2_gated_rms = RowNormSpec {
+            gate_form: GateForm::GateAfter,
+            weight_offset: false,
+            threads_per_block: 64,
+            ..gated_rms
+        };
         for (tag, g) in [
             ("rows_gated_rmsnorm_fwd", emit_row_norm_fwd_ptx(gated_rms).unwrap()),
             ("rows_gated_rmsnorm_bwd", emit_row_norm_bwd_ptx(gated_rms).unwrap()),
+            ("rows_wpr2_ungated_rmsnorm_fwd_128", emit_row_norm_fwd_ptx(wpr2_ungated_rms).unwrap()),
+            ("rows_wpr2_gated_rmsnorm_fwd_128", emit_row_norm_fwd_ptx(wpr2_gated_rms).unwrap()),
         ] {
             let sym = &g.module.kernels[0].name;
             check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
@@ -4392,8 +4409,8 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
 
 /// Every operation on elements of every type that has it, on vectors and what is left over of them, and a fold.
 fn certify_loops(ptxas: &Path, version: Version) -> Report {
-    const TYPES: [Ty; 13] = [
-        Ty::Pred, Ty::S8, Ty::S16, Ty::S32, Ty::S64, Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::F16, Ty::Bf16, Ty::F32,
+    const TYPES: [Ty; 14] = [
+        Ty::Pred, Ty::S8, Ty::S16, Ty::S32, Ty::S64, Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::E2m1, Ty::F16, Ty::Bf16, Ty::F32,
         Ty::F64,
     ];
     const UNARY: [Unary; 25] = [

@@ -975,7 +975,10 @@ fn build_hopper_wgmma_kernel(spec: &GemmCodegenSpec, threads_per_block: u32) -> 
 
     // Producer warpgroup: shed registers (`setmaxnreg.dec`) and drive `stages`-deep TMA ring.
     body.push(format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec_regs};"));
-    // Only the issuing thread may poll `empty`: a slower warp could miss a whole phase and hang.
+    // Only warp 0's elected lane may poll `empty`: a slower warp could miss a whole phase and hang.
+    body.push("setp.lt.u32 %p0, %r1, 32;".into());
+    body.push("@!%p0 bra L_PROD_EXIT;".into());
+    body.push("elect.sync _|%p0, 0xffffffff;".into());
     body.push("@!%p0 bra L_PROD_EXIT;".into());
     body.push("mov.u32 %r8, 0;".into()); // k_idx
     body.push("mov.u32 %r9, 0;".into()); // empty parity (flips on wrap once k_idx >= stages)
@@ -4560,25 +4563,73 @@ mod tests {
                 assert!((got - want).abs() <= tol, "Hopper wgmma ({r},{c}): got={got} want={want}");
             }
         }
-        // Mutation witness: deferring the non-issuing producer guard past `L_SPIN_EMPTY` (the
-        // pre-fix bug) MUST fail, though it takes producer warps that come late for it to deadlock!
-        let mut_ptx = h_k
-            .ptx_text
-            .replacen("@!%p_t0 bra L_PROD_EXIT;", "", 1)
-            .replacen("L_PROD_ISSUE:", "L_PROD_ISSUE:\n    @!%p_t0 bra L_PROD_ADV;", 1)
-            .replacen("add.u32 %r_stage, %r_stage, 1;", "L_PROD_ADV:\n    add.u32 %r_stage, %r_stage, 1;", 1);
-        let mut_failed = std::panic::catch_unwind(|| {
-            run_ptx_grid(
-                &mut_ptx,
-                [1, 1],
-                h_k.threads_per_block,
-                h_k.smem_bytes,
-                &h_params,
-                vec![bf16_bytes(&h_a), bf16_bytes(&h_b), vec![0u8; 256 * 128 * 2]],
-            )
-        })
-        .is_err();
-        assert!(mut_failed, "pre-fix non-issuing producer polling empty_bar must be refused, however late warps come");
+        // Mutation witness: deferring the non-issuing producer guard past `L_PROD_SPIN_E` (the
+        // pre-fix bug, while still keeping one TMA issuer) MUST be refused by the protocol checker,
+        // even though it takes producer warps that come late for it to deadlock.
+        let crate::codegen::machine::launch::ParsedKernelBody {
+            stmts: mut mut_stmts,
+            shared,
+            cluster,
+        } = crate::codegen::machine::launch::parse_ptx_kernel_body(&h_k.ptx_text).unwrap();
+        let elect_seq = crate::codegen::inst::parse_ptx_body(&[
+            "setp.lt.u32 %p_wrap, %r_tid, 32;",
+            "@!%p_wrap bra L_PROD_EXIT;",
+            "elect.sync _|%p_wrap, 0xffffffff;",
+            "@!%p_wrap bra L_PROD_EXIT;",
+        ])
+        .unwrap();
+        let spin_stmt = crate::codegen::inst::parse_ptx_body(&["@!%p_wait bra L_PROD_SPIN_E;"]).unwrap().remove(0);
+        let guard_stmt = crate::codegen::inst::parse_ptx_body(&["@!%p_t0 bra L_PROD_ADV;"]).unwrap().remove(0);
+        let adv_stmt = crate::codegen::inst::parse_ptx_body(&["add.u32 %r_stage, %r_stage, 1;"]).unwrap().remove(0);
+        let adv_lbl = crate::codegen::inst::parse_ptx_body(&["L_PROD_ADV:"]).unwrap().remove(0);
+
+        let elect_at = mut_stmts
+            .windows(elect_seq.len())
+            .position(|w| w == elect_seq.as_slice())
+            .expect("Stage 4 producer must emit warp-0 elect.sync prologue");
+        mut_stmts.drain(elect_at..elect_at + elect_seq.len());
+        let spin_at = mut_stmts
+            .iter()
+            .position(|s| s == &spin_stmt)
+            .expect("Stage 4 producer must emit L_PROD_SPIN_E wait branch");
+        mut_stmts.insert(spin_at + 1, guard_stmt);
+        let adv_at = mut_stmts[spin_at + 2..]
+            .iter()
+            .position(|s| s == &adv_stmt)
+            .expect("Stage 4 producer must advance %r_stage")
+            + spin_at
+            + 2;
+        mut_stmts.insert(adv_at, adv_lbl);
+
+        let mut_err = match crate::codegen::machine::launch::try_run_ptx_stmts(
+            &mut_stmts,
+            shared,
+            [1, 1, 1],
+            cluster,
+            h_k.threads_per_block,
+            h_k.smem_bytes,
+            &h_params,
+            vec![bf16_bytes(&h_a), bf16_bytes(&h_b), vec![0u8; 256 * 128 * 2]],
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("pre-fix non-issuing producer polling empty_bar must be refused, however late warps come"),
+        };
+        // Behavioral proof that the refusal is the late-warp poll race (not duplicate TMA or a broken mutation):
+        // synchronizing all 128 producers right after the spin and before the single-issuer guard makes the exact
+        // same mutant pass.
+        let prod_bar = crate::codegen::inst::parse_ptx_body(&["bar.sync 2, 128;"]).unwrap().remove(0);
+        mut_stmts.insert(spin_at + 1, prod_bar);
+        crate::codegen::machine::launch::try_run_ptx_stmts(
+            &mut_stmts,
+            shared,
+            [1, 1, 1],
+            cluster,
+            h_k.threads_per_block,
+            h_k.smem_bytes,
+            &h_params,
+            vec![bf16_bytes(&h_a), bf16_bytes(&h_b), vec![0u8; 256 * 128 * 2]],
+        )
+        .unwrap_or_else(|why| panic!("synced producer mutant must pass (unsynced error was: {mut_err}), got: {why}"));
 
         // 2. Partial runtime buffer overlap on optional `accumulate=true` alias MUST be rejected
         // (distinct F32 C[128,256] vs output shifted +512 B into C), while disjoint and exact

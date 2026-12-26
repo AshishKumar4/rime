@@ -948,6 +948,8 @@ fn a_deterministic_call_sums_a_shared_bias_gradient_in_order() {
         Bias::Key { rows: false, heads: true },
         Bias::Dense { rows: true, heads: false },
         Bias::Band { width: BAND as u32, rows: false, heads: true, queries: true, origin_rows: false },
+        Bias::Band { width: BAND as u32, rows: false, heads: true, queries: false, origin_rows: false },
+        Bias::Band { width: BAND as u32, rows: true, heads: true, queries: false, origin_rows: true },
     ];
     for form in forms {
         let bias = BiasCase::new(form, call);
@@ -968,12 +970,18 @@ fn a_deterministic_call_sums_a_shared_bias_gradient_in_order() {
         let (weights, out, sums) = reference.forward(&q_wide, &k_wide);
         let (along, grads, dlogit) = reference.backward([&q_wide, &k_wide], (&weights, &out), &wide(&cotangent));
         let surface = AttentionSurface { layout: AttentionLayout::Bshd, bias: Some(form), bias_grads: true, deterministic: true, ..AttentionSurface::default() };
-        let [queries_pass, keys_pass] = [AttentionDirection::BackwardDq, AttentionDirection::BackwardDkvDq]
-            .map(|direction| load(&gpu, &surface_kernel(target_sm, direction, call, (surface, false), false)));
-        // Rows of the bias's terms for each batch row and head: a dense bias's and a band's of each query.
+        let specs = [AttentionDirection::BackwardDq, AttentionDirection::BackwardDkvDq]
+            .map(|direction| surface_spec(target_sm, direction, call, (surface, false), false));
+        let [queries_pass, keys_pass] = specs.each_ref().map(|spec| load(&gpu, &emit_attention_ptx(spec).unwrap()));
+        // Rows of the bias's terms for each batch row and head: a dense bias's and a band's of each query; a
+        // query-shared band gathers one slice per key-tile CTA.
         let (dims, _) = &bias.terms[0];
         let (queries, terms) = if dims.len() == 4 { (dims[2], dims[3]) } else { (1, dims[2]) };
-        let sum = emit_gathered_bias_sum(form, (b as u32, h as u32), (queries as u32, terms as u32), &sizes(dims), target_sm);
+        let slices = match form {
+            Bias::Band { queries: false, .. } => sk.div_ceil(specs[1].block_kv as usize),
+            _ => 1,
+        };
+        let sum = emit_gathered_bias_sum(form, (b as u32, h as u32), (queries as u32, slices as u32, terms as u32), &sizes(dims), target_sm);
         let sum = load(&gpu, &sum.unwrap());
         let stats = |stream: &mut Stream, values: &[f32]| gpu.from_host(stream, BufferDType::F32, &call.stats(), values).unwrap();
         let lse = stats(&mut stream, &sums.iter().map(|x| *x as f32).collect::<Vec<f32>>());
@@ -989,7 +997,7 @@ fn a_deterministic_call_sums_a_shared_bias_gradient_in_order() {
             let args: Vec<Value> = [&q, &k, &v, &d_out, &lse, &tail, &along].into_iter().chain(&operands).map(|tensor| step.tensor(tensor)).collect();
             let [dq, dk, dv] = made.each_ref().map(|tensor| step.tensor(tensor));
             let gradient = step.tensor(&dbias);
-            let gathered = step.workspace(BufferDType::F32, &[(b * h * queries * terms) as u64]).unwrap();
+            let gathered = step.workspace(BufferDType::F32, &[(b * h * queries * slices * terms) as u64]).unwrap();
             step.zero(gathered).unwrap();
             step.launch_with_scratch(&queries_pass, &args, &[dq], &[(gathered, 0)], &[scale]).unwrap();
             step.launch_with_scratch(&keys_pass, &args, &[dk, dv], &[(gathered, 0)], &[scale]).unwrap();
@@ -1215,7 +1223,15 @@ impl BiasCase {
             Bias::Key { .. } => (vec![eighths(vec![1, h, sk], 11, 0.5)], None),
             Bias::Dense { .. } => (vec![eighths(vec![b, 1, sq, sk], 13, 0.75)], None),
             Bias::Separable => (vec![eighths(vec![b, h, sq], 9, 1.0), eighths(vec![b, h, sk], 7, 0.0)], None),
-            Bias::Band { .. } => (vec![eighths(vec![1, h, sq, BAND], 5, 0.25)], Some((vec![1, sq], (0..sq).map(band_origin).collect()))),
+            Bias::Band { width, rows, heads, queries, origin_rows } => {
+                let w = width as usize;
+                let dims = vec![if rows { b } else { 1 }, if heads { h } else { 1 }, if queries { sq } else { 1 }, w];
+                let orows = if origin_rows { b } else { 1 };
+                let origins: Vec<i32> = (0..orows)
+                    .flat_map(|row| (0..sq).map(move |q| band_origin(q) + (row as i32) * 3))
+                    .collect();
+                (vec![eighths(dims, 5, 0.25)], Some((vec![orows, sq], origins)))
+            }
         };
         Self { bias, terms, origins }
     }
@@ -1234,9 +1250,11 @@ impl BiasCase {
             Bias::Separable => {
                 vec![(0, Self::place(dims(0), [row, head, query, 0])), (1, Self::place(dims(1), [row, head, key, 0]))]
             }
-            Bias::Band { .. } => {
-                let column = key as i64 - i64::from(band_origin(query));
-                let held = (0..BAND as i64).contains(&column);
+            Bias::Band { width, origin_rows, .. } => {
+                let (odims, odata) = self.origins.as_ref().unwrap();
+                let orig = odata[(if origin_rows { row } else { 0 }) * odims[1] + query];
+                let column = key as i64 - i64::from(orig);
+                let held = (0..width as i64).contains(&column);
                 held.then(|| (0, Self::place(dims(0), [row, head, query, column as usize]))).into_iter().collect()
             }
         }
