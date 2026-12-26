@@ -3466,14 +3466,50 @@ mod tests {
             "unsampled CTA 17 OOB via selp MUST be rejected by audit_protocol"
         );
 
-        // 4. 32-bit negative-immediate compares (`setp.eq.u32 %p1, %r1, -1` AND `setp.le.u32 %p1, -1, %r1`):
-        //    `Imm::Neg(-1)` has raw 64-bit bits `u64::MAX`, which PTX compares as 32-bit `0xFFFFFFFF`.
-        //    Guarding the OOB reduction by `%p1` must stay reachable (never falsely pruned by truncated
-        //    facts refining the raw 64-bit constant) and fail in both concrete and ABI-wide audits.
-        for (name, cmp_inst) in [
-            ("red_selp_neg1_eq_oob", "setp.eq.u32 %p1, %r1, -1;"),
-            ("red_selp_neg1_le_oob", "setp.le.u32 %p1, -1, %r1;"),
+        // 4. 32-bit negative-immediate compares (`setp.eq.u32`, `setp.le.u32`, plus derived
+        //    `SubFromConst` and `AddConst` guards from negative immediates): `Imm::Neg(-1)` /
+        //    `Imm::Neg(-2)` have raw 64-bit bits `u64::MAX` / `u64::MAX - 1`, which PTX operates on
+        //    modulo 2^32. Guarding the OOB reduction by `%p1` must stay reachable (never pruned by
+        //    truncated direct or inverse origin facts) and fail in both concrete and ABI-wide audits.
+        for (name, guard_insts) in [
+            (
+                "red_selp_neg1_eq_oob",
+                &["selp.u32 %r1, 0xffffffff, 0, %p0;", "setp.eq.u32 %p1, %r1, -1;"][..],
+            ),
+            (
+                "red_selp_neg1_le_oob",
+                &["selp.u32 %r1, 0xffffffff, 0, %p0;", "setp.le.u32 %p1, -1, %r1;"][..],
+            ),
+            (
+                "red_selp_neg_sub_from_const_oob",
+                &[
+                    "mov.u32 %r1, -1;",
+                    "sub.u32 %r1, %r1, -2;",
+                    "setp.ge.u32 %p1, %r1, 1;",
+                ][..],
+            ),
+            (
+                "red_selp_neg_add_const_oob",
+                &[
+                    "mov.u32 %r1, 1;",
+                    "add.u32 %r1, -2, %r1;",
+                    "setp.le.u32 %p1, %r1, -1;",
+                ][..],
+            ),
         ] {
+            let mut body = vec![
+                "ld.param.u64 %rd0, [in];".to_string(),
+                "ld.param.u64 %rd1, [scratch];".to_string(),
+                "ld.param.u64 %rd2, [out];".to_string(),
+                "mov.f32 %f0, 0f3F800000;".to_string(),
+                "mov.u32 %r0, %ctaid.x;".to_string(),
+                "setp.eq.u32 %p0, %r0, 17;".to_string(),
+                "selp.b64 %rd3, 4, 0, %p0;".to_string(),
+                "add.u64 %rd1, %rd1, %rd3;".to_string(),
+            ];
+            body.extend(guard_insts.iter().map(|s| (*s).to_string()));
+            body.push("@%p1 red.global.add.f32 [%rd1], %f0;".to_string());
+            body.push("ret;".to_string());
             let neg1_kernel = PtxKernel {
                 name: name.into(),
                 reg_decls: vec![
@@ -3482,30 +3518,16 @@ mod tests {
                     PtxRegDecl::named(PtxType::U64, &["%rd0", "%rd1", "%rd2", "%rd3"]),
                     PtxRegDecl::named(PtxType::F32, &["%f0"]),
                 ],
-                body: vec![
-                    "ld.param.u64 %rd0, [in];".to_string(),
-                    "ld.param.u64 %rd1, [scratch];".to_string(),
-                    "ld.param.u64 %rd2, [out];".to_string(),
-                    "mov.f32 %f0, 0f3F800000;".to_string(),
-                    "mov.u32 %r0, %ctaid.x;".to_string(),
-                    "setp.eq.u32 %p0, %r0, 17;".to_string(),
-                    "selp.b64 %rd3, 4, 0, %p0;".to_string(),
-                    "add.u64 %rd1, %rd1, %rd3;".to_string(),
-                    "selp.u32 %r1, 0xffffffff, 0, %p0;".to_string(),
-                    cmp_inst.to_string(),
-                    "@%p1 red.global.add.f32 [%rd1], %f0;".to_string(),
-                    "ret;".to_string(),
-                ]
-                .into(),
+                body: body.into(),
                 ..selp_kernel.clone()
             };
             assert!(
                 verify_launch_scratch_coverage(&neg1_kernel, &abi_selp, TargetSm::Sm90a, &args, &rets, &[]).is_err(),
-                "{name}: 32-bit -1 compare guard over OOB reduction MUST remain reachable in concrete check"
+                "{name}: 32-bit negative-immediate guard over OOB reduction MUST remain reachable in concrete check"
             );
             assert!(
                 audit_protocol(&neg1_kernel, &abi_selp, facts(TargetSm::Sm90a), 0).is_err(),
-                "{name}: 32-bit -1 compare guard over OOB reduction MUST remain reachable in audit_protocol"
+                "{name}: 32-bit negative-immediate guard over OOB reduction MUST remain reachable in audit_protocol"
             );
         }
 

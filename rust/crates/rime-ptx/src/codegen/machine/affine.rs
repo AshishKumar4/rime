@@ -3382,14 +3382,13 @@ impl AbsState {
                     AbsVal::Sym(_, false) | AbsVal::Ptr { .. } | AbsVal::SymOff { .. } | AbsVal::Param(_)
                 )
         };
-        let ref_r0 = r0.filter(|&r| {
+        let can_refine = |r: u32, raw: &AbsVal| {
             !is_const_bits[r as usize]
-                && (!is_u32_op || (!is_wide_reg[r as usize] && !may_exceed_u32(&raw0)))
-        });
-        let ref_r1 = r1.filter(|&r| {
-            !is_const_bits[r as usize]
-                && (!is_u32_op || (!is_wide_reg[r as usize] && !may_exceed_u32(&raw1)))
-        });
+                && (!is_u32_op || (!is_wide_reg[r as usize] && !may_exceed_u32(raw)))
+        };
+        let can_refine_reg = |r: u32| can_refine(r, &self.regs[r as usize]);
+        let ref_r0 = r0.filter(|&r| can_refine(r, &raw0));
+        let ref_r1 = r1.filter(|&r| can_refine(r, &raw1));
         let v0 = if is_u32_op { norm_u32(&raw0) } else { raw0 };
         let v1 = if is_u32_op { norm_u32(&raw1) } else { raw1 };
         let v2 = if matches!(sop, ScalarOp::MadLoU32) { norm_u32(&raw2) } else { raw2 };
@@ -3416,7 +3415,7 @@ impl AbsState {
             }
             ScalarOp::MovU32 | ScalarOp::MovB32 | ScalarOp::MovS32 | ScalarOp::MovF32 => {
                 let alias_or_o0 = if !matches!(sop, ScalarOp::MovF32) && matches!(o0, RegOrigin::None) {
-                    r0.map_or(RegOrigin::None, RegOrigin::Alias)
+                    ref_r0.map_or(RegOrigin::None, RegOrigin::Alias)
                 } else {
                     o0
                 };
@@ -3439,7 +3438,7 @@ impl AbsState {
                     AbsVal::Sym(sp, true) => AbsVal::Sym(sp.clone(), true),
                     _ => AbsVal::Int { lo: 0, hi: u32_max, align: 1 },
                 };
-                new_origin = r0.map_or(RegOrigin::None, RegOrigin::Alias);
+                new_origin = ref_r0.map_or(RegOrigin::None, RegOrigin::Alias);
                 new_sym_bounds = sb0;
             }
             ScalarOp::CvtU32U64 => match &v0 {
@@ -3467,7 +3466,7 @@ impl AbsState {
                     && h0 + h1 <= u32_max
                 {
                     new_val = AbsVal::Int { lo: l0 + l1, hi: h0 + h1, align: gcd_pow2(*a0, *a1) };
-                    if let (Some(base_r), Some(c)) = (r0, c1) {
+                    if let (Some(base_r), Some(c)) = (ref_r0, c1) {
                         new_origin = RegOrigin::AddConst(base_r, c);
                     }
                 }
@@ -3488,7 +3487,7 @@ impl AbsState {
                     };
                     new_val = AbsVal::Int { lo: 0, hi, align: 1 };
                     new_origin = RegOrigin::RemConst(x, *c);
-                } else if let (AbsVal::Sym(dim, true), Some(sub_r)) = (&v0, r1)
+                } else if let (AbsVal::Sym(dim, true), Some(sub_r)) = (&v0, ref_r1)
                     && sb1.iter().any(|b| b.dim == *dim && b.slack >= 1)
                 {
                     new_val = AbsVal::Int { lo: 1, hi: u32_max, align: 1 };
@@ -3503,7 +3502,7 @@ impl AbsState {
                 {
                     new_val = AbsVal::Int { lo: l0 - h1, hi: h0 - l1, align: gcd_pow2(*a0, *a1) };
                     if l0 == h0
-                        && let Some(sub_r) = r1
+                        && let Some(sub_r) = ref_r1
                     {
                         new_origin = RegOrigin::SubFromConst { total: *l0, sub_reg: sub_r };
                     }
@@ -3568,7 +3567,7 @@ impl AbsState {
                         {
                             new_val =
                                 AbsVal::Int { lo: l0 * l1, hi: h0 * h1, align: mul_pow2(a0, a1) };
-                            if let (Some(row_r), Some(stride)) = (r0, c1) {
+                            if let (Some(row_r), Some(stride)) = (ref_r0, c1) {
                                 new_origin = RegOrigin::MulConst(row_r, stride);
                             }
                         }
@@ -4070,6 +4069,7 @@ impl AbsState {
                 }
                 if ref_r0.is_some()
                     && let (RegOrigin::SubFromSym { dim, sub_reg }, Some(c)) = (&o0, c1)
+                    && can_refine_reg(*sub_reg)
                     && c > 0
                     && c <= u64_max
                 {
@@ -4077,6 +4077,7 @@ impl AbsState {
                 }
                 if ref_r0.is_some()
                     && let (RegOrigin::SubFromConst { total, sub_reg }, Some(c)) = (&o0, c1)
+                    && can_refine_reg(*sub_reg)
                 {
                     if *total < c {
                         ge_facts.push(PredFact::Contradiction);
@@ -4089,7 +4090,9 @@ impl AbsState {
                         lt_facts.push(PredFact::Contradiction);
                     } else {
                         lt_facts.push(PredFact::Upper(x, ub - 1));
-                        if let RegOrigin::AddConst(base, c) = &o0 {
+                        if let RegOrigin::AddConst(base, c) = &o0
+                            && can_refine_reg(*base)
+                        {
                             if ub - 1 < *c {
                                 lt_facts.push(PredFact::Contradiction);
                             } else {
@@ -4123,6 +4126,7 @@ impl AbsState {
                 if let (Some(x), AbsVal::Sym(dim, _)) = (ref_r0, &v1) {
                     le_facts.push(PredFact::SymUpper(x, dim.clone(), 0));
                     if let RegOrigin::AddConst(base, c) = &o0
+                        && can_refine_reg(*base)
                         && *c <= u64_max
                     {
                         le_facts.push(PredFact::SymUpper(*base, dim.clone(), *c as u64));
@@ -4130,7 +4134,9 @@ impl AbsState {
                 }
                 if let (Some(x), AbsVal::Int { lo: lb, hi: ub, .. }) = (ref_r0, &v1) {
                     le_facts.push(PredFact::Upper(x, *ub));
-                    if let RegOrigin::AddConst(base, c) = &o0 {
+                    if let RegOrigin::AddConst(base, c) = &o0
+                        && can_refine_reg(*base)
+                    {
                         if *ub < *c {
                             le_facts.push(PredFact::Contradiction);
                         } else {
