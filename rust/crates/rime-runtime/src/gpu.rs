@@ -503,11 +503,15 @@ unsafe impl DeviceAllocation for PinnedMemory {
 /// Pinned memory of the host that a stream copies a device's bytes into ([`copy_from`](Self::copy_from)), for the host
 /// to read once the stream is past the copy ([`bytes`](Self::bytes)), while the stream goes on with other work.
 pub struct Staging {
-    tensor: Tensor,
+    pub(crate) tensor: Tensor,
     memory: Arc<PinnedMemory>,
 }
 
 impl Staging {
+    pub(crate) fn host(&self) -> *mut c_void {
+        self.memory.host
+    }
+
     pub fn len(&self) -> usize {
         self.memory.bytes
     }
@@ -527,8 +531,8 @@ impl Staging {
             return Err(RuntimeError::Outside { at: 0, len, bytes: self.len() });
         }
         let (host, address) = (self.memory.host, storage.cu_deviceptr() + at as u64);
-        let buffers = [(storage.clone(), false), (self.tensor.storage().clone(), true)];
-        stream.submit(storage.context(), &buffers, (), |raw| {
+        let buffers = [(storage, false), (self.tensor.storage(), true)];
+        stream.submit(storage.context(), buffers, (), |raw| {
             // SAFETY: both hold `len` bytes there, the host's is pinned, and the submission holds them until the
             // copy is done.
             unsafe { sys::cuMemcpyDtoHAsync_v2(host, address, len, raw.cu_stream()) }.result()

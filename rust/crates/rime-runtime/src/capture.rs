@@ -98,6 +98,7 @@ pub(crate) struct Captured {
     /// Whether it calls the host or uses events, which CUDA runs in no loop of a graph: NCCL's graph does where it
     /// reaches another machine.
     pub(crate) calls_host: bool,
+    pub(crate) empty: bool,
     context: Arc<Context>,
 }
 
@@ -133,6 +134,7 @@ impl Captured {
             graph,
             among: among.clone(),
             calls_host: false,
+            empty: false,
             context: context.clone(),
         };
         started?;
@@ -142,28 +144,36 @@ impl Captured {
             let invalidated = sys::cudaError_enum_CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
             return Err(DriverError(invalidated).into());
         }
-        captured.calls_host = captured.calls_host()?;
+        let nodes = Self::nodes(graph)?;
+        captured.empty = nodes.is_empty();
+        captured.calls_host = Self::calls_host(nodes)?;
         Ok(captured)
     }
 
-    pub(crate) fn nodes(&self) -> Result<Vec<sys::CUgraphNode>, DriverError> {
+    fn nodes(graph: sys::CUgraph) -> Result<Vec<sys::CUgraphNode>, DriverError> {
         let mut count = 0;
         // SAFETY: the graph is live, and given no array CUDA writes only the count.
-        unsafe { sys::cuGraphGetNodes(self.graph, null_mut(), &mut count) }.result()?;
+        unsafe { sys::cuGraphGetNodes(graph, null_mut(), &mut count) }.result()?;
         let mut nodes = vec![null_mut(); count];
         if count > 0 {
             // SAFETY: the array has room for `count` nodes.
-            unsafe { sys::cuGraphGetNodes(self.graph, nodes.as_mut_ptr(), &mut count) }.result()?;
+            unsafe { sys::cuGraphGetNodes(graph, nodes.as_mut_ptr(), &mut count) }.result()?;
         }
         Ok(nodes)
     }
 
-    /// Whether it calls the host or uses events.
-    fn calls_host(&self) -> Result<bool, DriverError> {
-        for node in self.nodes()? {
+    /// CUDA's conditional-body restrictions extend to all child graphs in the capture.
+    fn calls_host(mut nodes: Vec<sys::CUgraphNode>) -> Result<bool, DriverError> {
+        while let Some(node) = nodes.pop() {
             let mut kind = 0;
             // SAFETY: the node is of a live graph.
             unsafe { sys::cuGraphNodeGetType(node, &mut kind) }.result()?;
+            if kind == sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_GRAPH {
+                let mut child = null_mut();
+                // SAFETY: this is a child graph node, still owned by the live capture.
+                unsafe { sys::cuGraphChildGraphNodeGetGraph(node, &mut child) }.result()?;
+                nodes.extend(Self::nodes(child)?);
+            }
             if matches!(
                 kind,
                 sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_HOST

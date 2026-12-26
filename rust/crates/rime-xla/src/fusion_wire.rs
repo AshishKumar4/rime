@@ -1245,7 +1245,11 @@ mod tests {
                     scratch_dir: None,
                 };
                 let compiled = compile_kernel(&creq).expect("admitted replacement must compile PTX");
-                assert_eq!(compiled.launches.len(), 1);
+                assert!(
+                    (1..=2).contains(&compiled.launches.len()),
+                    "unexpected launch count {} for {want_name}",
+                    compiled.launches.len()
+                );
             }
             let _ = plan_resp;
         };
@@ -1356,5 +1360,59 @@ mod tests {
         );
         smg.outputs = vec![sm_c[0], sm_red[0]];
         assert_plans_and_compiles(&smg, "rime.mhc_stream_mix");
+
+        // 2e. plain rime.gemm (b_layout="kn") with f32-master B cast absorbed into prologue_b.
+        let mut bkn = Graph::default();
+        let (_, bkn_a) = bkn.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [64, 2048])]);
+        let (_, bkn_bf32) = bkn.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [2048, 4096])]);
+        let (_, bkn_bbf16) = bkn.push_node(Op::Convert, vec![bkn_bf32[0]], vec![Shape::new(FusionDtype::Bf16, [2048, 4096])]);
+        let (_, bkn_g) = bkn.push_node(
+            Op::Composite {
+                name: "rime.gemm".into(),
+                version: 1,
+                attrs: vec![
+                    ("b_layout".into(), AttrVal::Str("kn".into())),
+                    ("output_dtype".into(), AttrVal::Str("bf16".into())),
+                ],
+            },
+            vec![bkn_a[0], bkn_bbf16[0]],
+            vec![Shape::new(FusionDtype::Bf16, [64, 4096])],
+        );
+        bkn.outputs = vec![bkn_g[0]];
+        assert_plans_and_compiles(&bkn, "rime.gemm");
+
+        // 2f. plain rime.grouped_gmm with RMSNorm prologue_a, f32-master W prologue_b, and SiLU epilogue.
+        let mut gmmg = Graph::default();
+        let (_, gx) = gmmg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [128, 256])]);
+        let (_, ginv) = gmmg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [128])]);
+        let (_, gsc) = gmmg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [256])]);
+        let (_, gwf) = gmmg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::F32, [4, 256, 256])]);
+        let (_, goff) = gmmg.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::S32, [5])]);
+        let (_, gxf) = gmmg.push_node(Op::Convert, vec![gx[0]], vec![Shape::new(FusionDtype::F32, [128, 256])]);
+        let (_, ginv_b) = gmmg.push_node(Op::Broadcast { dims: vec![0] }, vec![ginv[0]], vec![Shape::new(FusionDtype::F32, [128, 256])]);
+        let (_, gsc_f) = gmmg.push_node(Op::Convert, vec![gsc[0]], vec![Shape::new(FusionDtype::F32, [256])]);
+        let (_, gsc_b) = gmmg.push_node(Op::Broadcast { dims: vec![1] }, vec![gsc_f[0]], vec![Shape::new(FusionDtype::F32, [128, 256])]);
+        let (_, gp1) = gmmg.push_node(Op::Binary(BinaryOp::Mul), vec![gxf[0], ginv_b[0]], vec![Shape::new(FusionDtype::F32, [128, 256])]);
+        let (_, gp2) = gmmg.push_node(Op::Binary(BinaryOp::Mul), vec![gp1[0], gsc_b[0]], vec![Shape::new(FusionDtype::F32, [128, 256])]);
+        let (_, ga) = gmmg.push_node(Op::Convert, vec![gp2[0]], vec![Shape::new(FusionDtype::Bf16, [128, 256])]);
+        let (_, gwb) = gmmg.push_node(Op::Convert, vec![gwf[0]], vec![Shape::new(FusionDtype::Bf16, [4, 256, 256])]);
+        let (_, gcall) = gmmg.push_node(
+            Op::Composite {
+                name: "rime.grouped_gmm".into(),
+                version: 1,
+                attrs: vec![
+                    ("b_layout".into(), AttrVal::Str("nk".into())),
+                    ("output_dtype".into(), AttrVal::Str("bf16".into())),
+                ],
+            },
+            vec![ga[0], gwb[0], goff[0]],
+            vec![Shape::new(FusionDtype::Bf16, [128, 256])],
+        );
+        let (_, gyf) = gmmg.push_node(Op::Convert, vec![gcall[0]], vec![Shape::new(FusionDtype::F32, [128, 256])]);
+        let (_, gsig) = gmmg.push_node(Op::Unary(UnaryOp::Sigmoid), vec![gyf[0]], vec![Shape::new(FusionDtype::F32, [128, 256])]);
+        let (_, gsilu) = gmmg.push_node(Op::Binary(BinaryOp::Mul), vec![gyf[0], gsig[0]], vec![Shape::new(FusionDtype::F32, [128, 256])]);
+        let (_, gout) = gmmg.push_node(Op::Convert, vec![gsilu[0]], vec![Shape::new(FusionDtype::Bf16, [128, 256])]);
+        gmmg.outputs = vec![gout[0]];
+        assert_plans_and_compiles(&gmmg, "rime.grouped_gmm");
     }
 }

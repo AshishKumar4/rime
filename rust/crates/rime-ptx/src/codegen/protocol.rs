@@ -38,7 +38,7 @@ use crate::codegen::ir::PtxKernel;
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::machine::{
     AffineScope, AxisSizeBound, BoxShape, Buffer, Coverage, Launch, Machine, MapGeometry, ParamValue, Program,
-    Rounds, Run, ScratchSizeBound, ScratchTarget, Tally, Watch, Words, only_reduces_into, verify_affine_scratch_coverage,
+    Pattern, Rounds, Run, ScratchSizeBound, ScratchTarget, Tally, Watch, Words, only_reduces_into, verify_affine_scratch_coverage,
 };
 pub use crate::codegen::machine::EmittedWork;
 use crate::codegen::semantics::Swizzle;
@@ -491,32 +491,21 @@ fn solve(abi: &FormalKernelAbi, free: &[(DimRef, u64)]) -> Option<[Vec<[u64; 5]>
 /// Contents of the integer operands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Integers {
-    Zero,
-    Index,
-    Reversed,
-    Alternating,
-    /// `0..=end` split evenly, as group offsets are.
-    Split { end: u64 },
+    Each(Pattern),
     /// 0 in the first integer operand and the largest in every one past it: bounds `[start, end)` in the first two then
     /// hold every element, however late their place (lengths past every end, a cache's keys a row of its table's pages
     /// holds among them), while the operands past them agree, as ids that must match do, and hold bits.
     Raised,
-    Negative,
-    Largest,
 }
 
 impl Integers {
-    /// Element `i` of `n` of the integer operand that `before` integer operands precede.
-    fn at(self, i: u64, n: u64, before: u64) -> u32 {
+    const ZERO: Self = Self::Each(Pattern::Constant(0));
+    const LARGEST: Self = Self::Each(Pattern::Constant(i32::MAX as u32));
+
+    fn pattern(self, before: usize) -> Pattern {
         match self {
-            Self::Zero => 0,
-            Self::Index => i as u32,
-            Self::Reversed => (n - 1 - i) as u32,
-            Self::Alternating => (i & 1) as u32,
-            Self::Split { end } => (u128::from(i) * u128::from(end) / u128::from((n - 1).max(1))) as u32,
-            Self::Raised => before.min(1) as u32 * i32::MAX as u32,
-            Self::Negative => u32::MAX,
-            Self::Largest => i32::MAX as u32,
+            Self::Each(pattern) => pattern,
+            Self::Raised => Pattern::Constant(if before == 0 { 0 } else { i32::MAX as u32 }),
         }
     }
 }
@@ -625,9 +614,9 @@ fn build_launch(
         let count = contract.checked_numel().unwrap_or(0);
         let words = integers.and_then(|ints| {
             (is_arg && is_integer(contract.dtype)).then(|| {
+                let pattern = ints.pattern(integers_before);
                 integers_before += 1;
-                let before = integers_before - 1;
-                Words::new(count, move |e| ints.at(e, count, before))
+                Words { count, pattern }
             })
         });
         buffers.push(Buffer {
@@ -703,7 +692,7 @@ fn build_launch(
         shared_symbol: kernel.extern_shared_sym.clone(),
         buffers,
         vector_reductions: target_reduces_vectors(target_sm),
-        in_bounds: integers.is_none_or(|ints| !steered || ints == Integers::Zero),
+        in_bounds: integers.is_none_or(|ints| !steered || ints == Integers::ZERO),
         track_scratch_races: false,
         pending_tiles: Vec::new(),
         turns,
@@ -914,7 +903,7 @@ pub fn emitted_work(
     let certified =
         abi.eval_launch(target_sm, args, rets, free_scalars, None).map_err(|e| format!("the launch: {e}"))?;
     let most = args.iter().flat_map(|arg| arg.dims.into_iter().take(arg.rank.into())).max().unwrap_or(0);
-    let integers = Some(Integers::Split { end: most });
+    let integers = Some(Integers::Each(Pattern::Split { end: most }));
     let launch = build_launch(kernel, abi, target_sm, args, rets, &certified, integers, turns)?;
     let mut maps = BTreeMap::new();
     for (param, binding) in certified.bindings().iter().enumerate() {
@@ -1716,24 +1705,24 @@ impl Audit<'_> {
             .iter()
             .flat_map(|arg| arg.dims.into_iter().take(arg.rank.into()))
             .collect();
-        let split = |end: u64| Integers::Split { end };
+        let split = |end: u64| Integers::Each(Pattern::Split { end });
         let integer_operands = args.iter().filter(|arg| is_integer(arg.dtype)).count();
         let steered = integer_operands > 0;
         let most = ends.last().copied().unwrap_or(0);
         // Bounds in two operands hold elements only where the operands differ; one integer operand has nothing to raise.
         let raised = (integer_operands > 1).then_some(Integers::Raised);
         let contents = match (steered, values) {
-            (false, _) => vec![Integers::Zero],
+            (false, _) => vec![Integers::ZERO],
             (true, Values::Ordinary) => vec![split(most)],
-            (true, Values::Uniform) => [Integers::Zero, Integers::Largest].into_iter().chain(raised).collect(),
+            (true, Values::Uniform) => [Integers::ZERO, Integers::LARGEST].into_iter().chain(raised).collect(),
             (true, Values::All) => [
                 split(most),
-                Integers::Zero,
-                Integers::Index,
-                Integers::Reversed,
-                Integers::Alternating,
-                Integers::Negative,
-                Integers::Largest,
+                Integers::ZERO,
+                Integers::Each(Pattern::Index),
+                Integers::Each(Pattern::Reversed),
+                Integers::Each(Pattern::Alternating),
+                Integers::Each(Pattern::Constant(u32::MAX)),
+                Integers::LARGEST,
             ]
             .into_iter()
             .chain(raised)
