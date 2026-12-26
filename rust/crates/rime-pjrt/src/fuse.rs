@@ -31,11 +31,15 @@ pub(crate) struct Fuser<'p> {
     pub(crate) threads: u64,
     /// Values that have the same bytes as others, and are not computed.
     pub(crate) same: HashMap<Value, Value>,
-    /// Values that are bytes of others from the byte after their value, and are not computed: of `viewable`.
+    /// Values that are bytes of others from the byte after their value, and are not computed: of `viewable`, or of a
+    /// version of one that a run makes in place.
     pub(crate) within: HashMap<Value, (Value, u64)>,
-    /// Values whose bytes no one writes while the program runs, so that what is side by side in them may be read there:
-    /// the arguments that no result takes over.
+    /// Values in the device's memory all a run long, so that what is side by side in them may be read there: the
+    /// arguments in the device's memory.
     pub(crate) viewable: &'p HashSet<Value>,
+    /// What each value that is made in the place of another is made in the place of: an update's result, of what it
+    /// updates.
+    pub(crate) updated: HashMap<Value, Value>,
     /// Operations that no loop computes.
     pub(crate) refused: BTreeSet<String>,
     /// Values in the host's memory (`spaces`).
@@ -553,6 +557,13 @@ impl Fuser<'_> {
             last.extend(work.reads.iter().map(|value| (is(*value), nth)));
         }
         last.extend(results.iter().map(|value| (is(*value), usize::MAX)));
+        // What reads a view reads the bytes it is of, which are there until then.
+        for (view, (of, _)) in &self.within {
+            if let Some(&read) = last.get(&is(*view)) {
+                let of = last.entry(is(*of)).or_insert(read);
+                *of = read.max(*of);
+            }
+        }
         let constants: HashSet<Value> = (work.iter())
             .filter_map(|work| match &work.doing {
                 Doing::Node(Node { op: Op::Constant(_), results, .. }) => Some(results[0]),
@@ -799,6 +810,9 @@ impl Fuser<'_> {
 
     /// The work that `group` is; none where its result has the bytes of something else.
     fn finish(&mut self, group: Group) -> Option<Work> {
+        if let Some(into) = group.updates {
+            self.updated.insert(group.results[0], into);
+        }
         let mut writer = Writer { program: self.program, inputs: group.updates.into_iter().collect() };
         let parts = group.parts.into_iter().map(|part| writer.part(part)).collect();
         let mut reads = writer.inputs;
@@ -826,7 +840,7 @@ impl Fuser<'_> {
             let ((from, at), bytes) = (self.viewed(reads[0]), loops.inputs[0].ty.bytes());
             let hosted = self.hosted.contains(&group.results[0]) || self.hosted.contains(&reads[0]);
             let at = at + first * bytes;
-            if !hosted && self.viewable.contains(&from) && at.is_multiple_of(rime_graph::ALIGN) {
+            if !hosted && self.may_view(from) && at.is_multiple_of(rime_graph::ALIGN) {
                 self.within.insert(group.results[0], (from, at));
                 return None;
             }
@@ -971,6 +985,20 @@ fn join(before: Work, next: Work) -> Work {
 }
 
 impl Fuser<'_> {
+    /// Whether what is side by side in `value` may be read where it is: one of `viewable`, or a version of one that a
+    /// run makes in place, which a view of it reads as it is then, whatever later versions are made there after.
+    fn may_view(&self, mut value: Value) -> bool {
+        loop {
+            if self.viewable.contains(&value) {
+                return true;
+            }
+            let Some(into) = self.updated.get(&value) else {
+                return false;
+            };
+            value = self.viewed(*into).0;
+        }
+    }
+
     /// The value whose bytes `value` is, and the byte of those it starts at.
     fn viewed(&self, mut value: Value) -> (Value, u64) {
         let mut at = 0;

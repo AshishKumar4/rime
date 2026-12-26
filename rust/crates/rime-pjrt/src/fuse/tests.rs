@@ -154,9 +154,22 @@ fn exchange(what: &Exchange, element: Element, mine: &[u8], size: usize, peer: &
     Ok(found)
 }
 
+/// Has each of `tensors` that is a view hold the bytes of what it is of, from where it starts there, as they are now: a
+/// view is that memory.
+fn viewed(compiled: &Compiled, tensors: &[usize], memory: &mut [Vec<u8>]) {
+    for tensor in tensors {
+        if let Some((of, from)) = compiled.tensors[*tensor].within {
+            let from = usize::try_from(from).expect("a byte of memory");
+            memory[*tensor] = memory[of][from..from + compiled.tensors[*tensor].shape.bytes()].to_vec();
+        }
+    }
+}
+
 fn steps(compiled: &Compiled, steps_: &[Step], memory: &mut [Vec<u8>], peer: &dyn Peers) -> Result<(), Error> {
     let program = &compiled.program;
     for Step { action, reads, writes } in steps_ {
+        assert!(writes.iter().all(|tensor| compiled.tensors[*tensor].within.is_none()), "a step writes a view");
+        viewed(compiled, reads, memory);
         let ins: Vec<Vec<u8>> = reads.iter().map(|tensor| memory[*tensor].clone()).collect();
         match action {
             Action::Define(node) => {
@@ -230,14 +243,8 @@ pub(crate) fn run(compiled: &Compiled, inputs: &Held) -> Held {
             memory.push(tensor.content(peer.own())?.unwrap_or_else(|| vec![0xa5; tensor.shape.bytes()]));
         }
         compiled.inputs.iter().zip(inputs).for_each(|(tensor, bytes)| memory[*tensor].clone_from(bytes));
-        // A view is of what nothing writes, so its bytes are those it starts with.
-        for (tensor, of) in compiled.tensors.iter().enumerate() {
-            if let Some((within, from)) = of.within {
-                let from = usize::try_from(from).expect("a byte of memory");
-                memory[tensor] = memory[within][from..from + of.shape.bytes()].to_vec();
-            }
-        }
         steps(compiled, &compiled.steps, &mut memory, &peer)?;
+        viewed(compiled, &compiled.outputs, &mut memory);
         Ok(compiled.outputs.iter().map(|tensor| memory[*tensor].clone()).collect())
     });
     ended.expect("results")
@@ -2094,6 +2101,56 @@ fn a_scatters_updates_to_one_place_are_combined_in_one_order_where_runs_are_to_a
     let refused = compile(program, &options, &on).expect_err("a refusal");
     assert_eq!(refused.code, crate::Code::Unimplemented, "{}", refused.message);
     assert!(refused.message.contains("in no one order"), "{}", refused.message);
+}
+
+/// A stack that the caller lets go of, updated in place a layer at a time as a scanned decoder's cache is, is read a
+/// layer at a time where it is by a product that takes the layer whole, between the layer's update and the next: each
+/// layer a view of the stack, which each update makes where the argument is. Where a version of the stack is read after
+/// the next is made, that version is read as it was.
+#[test]
+fn a_stack_updated_in_place_is_read_a_layer_at_a_time_where_it_is() {
+    let mut maker = Maker::new(31);
+    let (cache, mut row) = (maker.param(Element::Bf16, &[3, 64, 64]), maker.param(Element::Bf16, &[64, 64]));
+    maker.program.functions[0].params[0].alias = Some(1);
+    let zero = maker.splat(0, Element::S32, &[], 0);
+    let mut stack = cache;
+    for layer in 0..3 {
+        let at = maker.splat(0, Element::S32, &[], layer as i64);
+        let update = maker.op(0, Op::Reshape, &[row], (Element::Bf16, &[1, 64, 64]));
+        stack = maker.op(0, Op::DynamicUpdateSlice, &[stack, update, at, zero, zero], (Element::Bf16, &[3, 64, 64]));
+        let cut = Op::Slice { start: vec![layer, 0, 0], stride: vec![1, 1, 1] };
+        let slice = maker.op(0, cut, &[stack], (Element::Bf16, &[1, 64, 64]));
+        let slice = maker.op(0, Op::Reshape, &[slice], (Element::Bf16, &[64, 64]));
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
+        row = maker.op(0, Op::Dot(dot), &[row, slice], (Element::Bf16, &[64, 64]));
+    }
+    let program = maker.returns(&[row, stack]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    near(&found, &want, &compiled);
+    let cache = compiled.inputs[0];
+    let of_cache = compiled.tensors.iter().filter(|tensor| tensor.within.is_some_and(|(of, _)| of == cache));
+    assert_eq!(of_cache.count(), 3, "a view of the cache for each layer");
+
+    // The version before each update, read once all are made: the stack's result before them, or after.
+    for first in [false, true] {
+        let mut maker = Maker::new(37);
+        let (cache, x) = (maker.param(Element::F32, &[3, 4, 64]), maker.param(Element::F32, &[1, 4, 64]));
+        maker.program.functions[0].params[0].alias = Some(if first { 0 } else { 3 });
+        let zero = maker.splat(0, Element::S32, &[], 0);
+        let (mut stack, mut row, mut layers) = (cache, x, Vec::new());
+        for layer in 0..3 {
+            let at = maker.splat(0, Element::S32, &[], layer as i64);
+            row = maker.op(0, Op::Binary(Binary::Add), &[row, x], (Element::F32, &[1, 4, 64]));
+            let next = maker.op(0, Op::DynamicUpdateSlice, &[stack, row, at, zero, zero], (Element::F32, &[3, 4, 64]));
+            let cut = Op::Slice { start: vec![layer, 0, 0], stride: vec![1, 1, 1] };
+            layers.push(maker.op(0, cut, &[stack], (Element::F32, &[1, 4, 64])));
+            stack = next;
+        }
+        let results = if first { [&[stack], &layers[..]].concat() } else { [&layers[..], &[stack]].concat() };
+        let program = maker.returns(&results);
+        let (_, found, want) = both(&program, &mut maker.random);
+        assert!(found == want, "the versions before the updates, the stack's result first {first}");
+    }
 }
 
 /// A scan whose products take each turn's layer of a stack among the program's arguments is written out turn by turn,

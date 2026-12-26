@@ -1,9 +1,7 @@
 use std::sync::Arc;
 
 use cuda_core::bytemuck::{AnyBitPattern, NoUninit, cast_slice};
-use cuda_core::{
-    Context, DeviceAllocation, DeviceBuffer, DeviceCopy, IntoResult, RawDeviceBuffer, memcpy_htod_async, memset_d8_async, sys,
-};
+use cuda_core::{DeviceBuffer, DeviceCopy, IntoResult, RawDeviceBuffer, memcpy_htod_async, memset_d8_async, sys};
 use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 
 use crate::{RuntimeError, Stream};
@@ -57,20 +55,6 @@ impl Tensor {
 
     pub fn contract(&self) -> BufferContract {
         self.contract
-    }
-
-    /// A row-major `dtype` array of `dims` in its memory from byte `from`, which it shares: a view of it, which holds its
-    /// memory as long as it is there. It is read where this tensor is; whatever orders this one's use orders its.
-    pub fn within(&self, from: u64, dtype: BufferDType, dims: &[u64]) -> Result<Self, RuntimeError> {
-        let (contract, bytes) = contract(dtype, dims)?;
-        let end = usize::try_from(from).ok().and_then(|from| from.checked_add(bytes));
-        let got = self.storage.len_bytes();
-        let Some(from) = end.filter(|end| *end <= got).map(|end| end - bytes) else {
-            let (dims, expected) = (dims.to_vec(), end.unwrap_or(usize::MAX));
-            return Err(RuntimeError::Bytes { dtype, dims, expected, got });
-        };
-        let part = Part { of: self.storage.clone(), from, bytes };
-        Self::new(contract, RawDeviceBuffer::foreign(Arc::new(part), bytes))
     }
 
     pub fn storage(&self) -> &RawDeviceBuffer {
@@ -133,26 +117,6 @@ impl Tensor {
         let typed =
             unsafe { DeviceBuffer::<T>::from_storage_copy(self.storage.clone(), elements)? };
         stream.wait_with(|raw| typed.to_host_vec(raw))
-    }
-}
-
-/// Bytes of another's memory, from byte `from`.
-struct Part {
-    of: RawDeviceBuffer,
-    from: usize,
-    bytes: usize,
-}
-
-// SAFETY: its bytes are `of`'s from byte `from`, which `of` holds for as long as it is there.
-unsafe impl DeviceAllocation for Part {
-    fn device_ptr(&self) -> sys::CUdeviceptr {
-        self.of.cu_deviceptr() + self.from as u64
-    }
-    fn len_bytes(&self) -> usize {
-        self.bytes
-    }
-    fn context(&self) -> Arc<Context> {
-        self.of.context().clone()
     }
 }
 
