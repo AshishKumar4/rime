@@ -20,7 +20,10 @@ fn give_up_spins(ptx: &str, threads: u32, dq_base: Option<&str>) -> (String, Vec
             out.push(line.to_string());
             out.extend([
                 ".reg .u32 %r_dbg, %r_dbg_k, %r_dbg_at;".to_string(),
-                ".reg .u64 %rd_dbg_t, %rd_dbg_now, %rd_dbg_a;".into(),
+                ".reg .u64 %rd_dbg_t, %rd_dbg_now, %rd_dbg_a, %rd_dbg_w0, %rd_dbg_w1, %rd_dbg_w2;".into(),
+                "mov.u64 %rd_dbg_w0, 0;".into(),
+                "mov.u64 %rd_dbg_w1, 0;".into(),
+                "mov.u64 %rd_dbg_w2, 0;".into(),
                 ".reg .pred %p_dbg;".into(),
                 "mov.u32 %r_dbg, 0;".into(),
                 "mov.u32 %r_dbg_k, 0;".into(),
@@ -40,6 +43,12 @@ fn give_up_spins(ptx: &str, threads: u32, dq_base: Option<&str>) -> (String, Vec
                     format!("add.u64 %rd_dbg_a, {base}, %rd_dbg_a;"),
                     "st.global.u32 [%rd_dbg_a], %r_dbg;".into(),
                     format!("st.global.u32 [%rd_dbg_a + {}], %r_dbg_k;", 4 * threads),
+                    // Each wait's barrier as its thread last saw it, as it left the wait: 6 words a thread from `2 * threads`.
+                    "mul.wide.u32 %rd_dbg_a, %r_dbg_at, 24;".into(),
+                    format!("add.u64 %rd_dbg_a, {base}, %rd_dbg_a;"),
+                    format!("st.global.u64 [%rd_dbg_a + {}], %rd_dbg_w0;", 8 * threads),
+                    format!("st.global.u64 [%rd_dbg_a + {}], %rd_dbg_w1;", 8 * threads + 8),
+                    format!("st.global.u64 [%rd_dbg_a + {}], %rd_dbg_w2;", 8 * threads + 16),
                 ]);
             }
             out.push(line.to_string());
@@ -51,7 +60,8 @@ fn give_up_spins(ptx: &str, threads: u32, dq_base: Option<&str>) -> (String, Vec
                 let target = target.trim_end_matches(';').trim();
                 let from = lines[..i].iter().rposition(|l| l.trim() == format!("{target}:"));
                 if let Some(from) = from.filter(|from| i - from < 12 && lines[*from..i].iter().any(|l| l.contains("mbarrier.try_wait") || l.contains("mbarrier.test_wait"))) {
-                    let _ = from;
+                    let wait = lines[from..i].iter().find(|l| l.contains("mbarrier.try_wait") || l.contains("mbarrier.test_wait")).unwrap();
+                    let addr = wait.split('[').nth(1).and_then(|rest| rest.split(']').next()).unwrap().to_string();
                     let bit = labels.len() as u32;
                     labels.push(target.to_string());
                     let ok = format!("{target}_DBG_OK{bit}");
@@ -66,6 +76,9 @@ fn give_up_spins(ptx: &str, threads: u32, dq_base: Option<&str>) -> (String, Vec
                         format!("or.b32 %r_dbg, %r_dbg, {};", 1u32 << bit.min(31)),
                         format!("{ok}:"),
                     ]);
+                    if bit < 3 {
+                        out.push(format!("ld.shared.u64 %rd_dbg_w{bit}, [{addr}];"));
+                    }
                     continue;
                 }
             }
@@ -139,12 +152,46 @@ fn one_backward() {
         labels = waits;
         eprintln!("waits that give up: {labels:?}");
     }
+    // `KVLATE` `1`: the key tile's loads issued after the queries' first; `INITFENCE` `1`: `fence.mbarrier_init` after the
+    // barriers' initialization; `KVBAR` `1`: the key tile's barrier at byte 512 of shared memory rather than 0.
+    let variant = |name: &str| std::env::var(name).is_ok_and(|on| on == "1");
+    if variant("KVLATE") {
+        let lines: Vec<String> = kernel.ptx_text.lines().map(str::to_string).collect();
+        let first = lines.iter().position(|l| l.contains("mbarrier.arrive.expect_tx") && l.contains("[%r_smem32]")).unwrap();
+        let mut last = first;
+        while lines[last + 1].contains("cp.async.bulk.tensor") && lines[last + 1].trim_end().ends_with("[%r_smem32];") {
+            last += 1;
+        }
+        let moved: Vec<String> = lines[first..=last].to_vec();
+        let mut rest: Vec<String> = lines[..first].iter().chain(&lines[last + 1..]).cloned().collect();
+        let at = rest.iter().position(|l| l.trim() == "L_PREFILLED:").unwrap() + 1;
+        rest.splice(at..at, moved);
+        kernel.ptx_text = rest.join("\n");
+        eprintln!("keys issued late: {} lines", last + 1 - first);
+    }
+    if variant("INITFENCE") {
+        let lines: Vec<String> = kernel.ptx_text.lines().map(str::to_string).collect();
+        let init = lines.iter().rposition(|l| l.contains("mbarrier.init")).unwrap();
+        let fence = init + lines[init..].iter().position(|l| l.contains("fence.proxy.async")).unwrap();
+        let mut out = lines.clone();
+        out.insert(fence + 1, "fence.mbarrier_init.release.cluster;".into());
+        kernel.ptx_text = out.join("\n");
+        eprintln!("mbarrier_init fence");
+    }
+    if variant("KVBAR") {
+        let text = kernel.ptx_text.replace("[%r_smem32], 1;", "[%r_smem32 + 512], 1;")
+            .replace("[%r_smem32], 16384;", "[%r_smem32 + 512], 16384;")
+            .replace("], [%r_smem32];", "], [%r_smem32 + 512];")
+            .replace("[%r_smem32], 0;", "[%r_smem32 + 512], 0;");
+        eprintln!("key barrier at 512: {} uses", text.matches("[%r_smem32 + 512]").count());
+        kernel.ptx_text = text;
+    }
     // `UNALIGNED` `1`: every `bar.sync` as `barrier.sync`, which warps may reach at instructions of their own.
     if std::env::var("UNALIGNED").is_ok_and(|unaligned| unaligned == "1") {
         kernel.ptx_text = kernel.ptx_text.replace("bar.sync 0;", "barrier.sync 0;");
-        kernel.formal_abi.ptx_blake3 = rime_ptx::codegen::abi::compute_ptx_blake3(&kernel.ptx_text);
         eprintln!("barriers unaligned");
     }
+    kernel.formal_abi.ptx_blake3 = rime_ptx::codegen::abi::compute_ptx_blake3(&kernel.ptx_text);
     let threads = kernel.threads_per_block as usize;
     let kernel = load(&gpu, &kernel);
     eprintln!("loaded");
@@ -192,6 +239,16 @@ fn one_backward() {
         for ((bits, step), tids) in seen {
             let waits: Vec<&String> = labels.iter().enumerate().filter(|(i, _)| bits >> i & 1 == 1).map(|(_, l)| l).collect();
             eprintln!("threads {}..={} ({}): gave up {waits:?} first at step {}", tids[0], tids[tids.len() - 1], tids.len(), i64::from(step) - 1);
+        }
+        let mut raw = std::collections::BTreeMap::<Vec<u64>, Vec<usize>>::new();
+        for tid in 0..threads {
+            let at = 2 * threads + 6 * tid;
+            let word = |w: usize| u64::from(words[at + 2 * w]) | u64::from(words[at + 2 * w + 1]) << 32;
+            raw.entry((0..3).map(word).collect()).or_default().push(tid);
+        }
+        for (seen, tids) in raw {
+            let shown: Vec<String> = seen.iter().map(|w| format!("{w:#018x}")).collect();
+            eprintln!("threads {}..={} ({}): barriers as left {:?} = {shown:?}", tids[0], tids[tids.len() - 1], tids.len(), &labels[..labels.len().min(3)]);
         }
     }
 }
@@ -365,4 +422,37 @@ fn barriers_threads_reach_apart() {
         report.push(format!("D{head_dim}: {bars} bars, {} apart: {}", apart.len(), apart.iter().take(6).cloned().collect::<Vec<_>>().join(" ;; ")));
     }
     panic!("{}", report.join(" ## "));
+}
+
+/// Scratch: the shapes of instruction (numbers as `#`) the TF32 backward of heads 64 wide has and those of heads 32 and
+/// 128 wide do not, with their counts.
+#[test]
+fn shapes_heads_64_alone_have() {
+    let shapes = |head_dim: u32| -> std::collections::BTreeMap<String, usize> {
+        let mut counts = std::collections::BTreeMap::new();
+        for line in tf32_backward(head_dim).ptx_text.lines().map(str::trim) {
+            let shape: String = line
+                .chars()
+                .map(|c| if c.is_ascii_digit() { '#' } else { c })
+                .collect::<String>()
+                .split('#')
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+                .join("#");
+            *counts.entry(shape).or_insert(0) += 1;
+        }
+        counts
+    };
+    let (narrow, sixty_four, wide) = (shapes(32), shapes(64), shapes(128));
+    let alone: Vec<String> = sixty_four
+        .iter()
+        .filter(|(shape, _)| !narrow.contains_key(*shape) && !wide.contains_key(*shape))
+        .map(|(shape, n)| format!("{n}x `{shape}`"))
+        .collect();
+    let missing: Vec<String> = narrow
+        .keys()
+        .filter(|shape| wide.contains_key(*shape) && !sixty_four.contains_key(*shape))
+        .map(|shape| format!("`{shape}`"))
+        .collect();
+    panic!("alone {}: {} ## missing {}: {}", alone.len(), alone.join(" ; "), missing.len(), missing.join(" ; "));
 }

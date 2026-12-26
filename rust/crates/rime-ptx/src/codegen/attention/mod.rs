@@ -7810,6 +7810,55 @@ mod tests {
         }).is_err());
     }
 
+    /// Scratch: what the TF32 backward of heads 64 wide on Hopper does between its keys' load and its wait for them.
+    #[test]
+    fn scratch_tf32_backward_before_its_keys() {
+        let highest = std::env::var("HIGHEST").is_ok_and(|highest| highest == "1");
+        let family = products_family(NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap().family, MmaDType::Tf32);
+        let spec = AttentionCodegenSpec {
+            symbol: "scratch".into(),
+            target_sm: TargetSm::Sm90a,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Tf32,
+            block_q: 32,
+            block_kv: 32,
+            head_dim: 64,
+            value_dim: 64,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Full,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: crate::codegen::gemm::derive_gemm_swizzle(family, MmaDType::Tf32, 64),
+            surface: AttentionSurface { highest, ..AttentionSurface::default() },
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let kernel = emit_attention_ptx(&spec).unwrap();
+        let lines: Vec<&str> = kernel.ptx_text.lines().map(str::trim).collect();
+        let from = lines.iter().position(|l| l.contains("mbarrier.init")).unwrap();
+        let to = lines.iter().position(|l| *l == "L_WAIT_KV_FIRST:").unwrap();
+        let kept: Vec<String> = (from + 10..=to + 3)
+            .filter(|i| {
+                let _ = i;
+                true
+            })
+            .filter(|i| {
+                let l = lines[*i];
+                !l.is_empty()
+            })
+            .map(|i| format!("{i}: {}", lines[i].chars().take(110).collect::<String>()))
+            .collect();
+        println!("{} kept of {}..{}", kept.len(), from, to);
+        for line in kept.iter().take(54) {
+            println!("{line}");
+        }
+        panic!("shown");
+    }
+
     /// Scratch: which registers the TF32 backward of 32x32 tiles on Hopper reads before any path has written them.
     #[test]
     fn scratch_tf32_backward_reads_what_it_wrote() {
