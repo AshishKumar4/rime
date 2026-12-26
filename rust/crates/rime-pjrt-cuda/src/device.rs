@@ -1104,7 +1104,8 @@ mod tests {
                 let program = client.compile(module.as_bytes(), &[]).unwrap();
                 let x = client.buffer(0, Space::Device, Shape { element: Element::S32, dims: vec![] }, &7i32.to_le_bytes()).unwrap();
                 let record = Arc::new(Recorder { sent: Mutex::new(Vec::new()) });
-                let (out, end) = program.execute(&[&x], &[], &[record.clone()]).unwrap().remove(0);
+                let transfers: [Arc<dyn Transfers>; 1] = [record.clone()];
+                let (out, end) = program.execute(&[&x], &[], &transfers).unwrap().remove(0);
                 end.wait().unwrap();
                 let mut result = [0; 4];
                 out[0].read(0, &mut result).unwrap();
