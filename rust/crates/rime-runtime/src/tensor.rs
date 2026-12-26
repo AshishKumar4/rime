@@ -14,6 +14,8 @@ use crate::{RuntimeError, Stream};
 pub struct Tensor {
     contract: BufferContract,
     storage: RawDeviceBuffer,
+    /// The allocation is mapped into every CUDA context.
+    pub(crate) portable: bool,
 }
 
 impl Tensor {
@@ -44,7 +46,7 @@ impl Tensor {
         storage: RawDeviceBuffer,
     ) -> Result<Self, RuntimeError> {
         aligned(storage.cu_deviceptr(), contract.dtype)?;
-        Ok(Self { contract, storage })
+        Ok(Self { contract, storage, portable: false })
     }
 
     pub fn contract(&self) -> BufferContract {

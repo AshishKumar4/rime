@@ -749,10 +749,45 @@ impl Fuser<'_> {
             })
             .collect();
         pass.makes.extend(makes);
+        // A view of an offloaded bank is a base and indices. Preserve all
+        // those dependencies at a barrier without copying a slice into a
+        // second host allocation just to bring it back to the device.
+        let mut addressing = HashMap::new();
+        for work in &work {
+            if let Doing::Node(node) = &work.doing
+                && node.op.is_move() && pass.fuser.hosted.contains(&node.results[0])
+            {
+                addressing.insert(node.results[0], node.operands.clone());
+            }
+        }
         // In reverse: work as it is, or a group.
         let mut found: Vec<Result<Work, usize>> = Vec::with_capacity(work.len());
-        for work in work.into_iter().rev() {
+        for mut work in work.into_iter().rev() {
             match work.doing {
+                Doing::Node(Node { op: Op::Barrier, .. }) => {
+                    let mut dependencies = BTreeSet::new();
+                    for (&source, result) in work.reads.iter().zip(work.writes.drain(..)) {
+                        pass.fuser.views.same.insert(result, source);
+                        let mut root = source;
+                        if !pass.needed.contains(&result) && addressing.contains_key(&source) {
+                            for (group, part, at) in pass.asked.remove(&result).unwrap_or_default() {
+                                pass.groups[group].asks.remove(&result);
+                                let from = (source, at.clone());
+                                pass.groups[group].parts[part].known.insert((result, at), Made::Same(from.clone()));
+                                pass.ask((group, part), from);
+                            }
+                            while let Some(inputs) = addressing.get(&root) {
+                                dependencies.extend(inputs.iter().skip(1).copied());
+                                root = inputs[0];
+                            }
+                        }
+                        dependencies.insert(root);
+                    }
+                    work.reads = dependencies.into_iter().collect();
+                    pass.needed.extend(&work.reads);
+                    pass.read_elsewhere.extend(&work.reads);
+                    found.push(Ok(work));
+                }
                 Doing::Node(ref node) if !pass.is_tensor(node) => {
                     let first = pass.groups.len();
                     pass.node(node);
@@ -891,7 +926,8 @@ fn beside(work: Vec<Work>, views: &Views, program: &Program) -> Vec<Work> {
         if matches!(&next.doing, Doing::Loops(_)) {
             for at in (0..joined.len()).rev() {
                 let before = &joined[at];
-                let exchanges = matches!(before.doing, Doing::Exchange(_) | Doing::Agreed { .. } | Doing::Loop { .. });
+                let exchanges = matches!(before.doing, Doing::Exchange(_) | Doing::Agreed { .. } | Doing::Loop { .. }
+                    | Doing::Node(Node { op: Op::Barrier, .. }));
                 if exchanges || waits(before, &next) {
                     break;
                 }

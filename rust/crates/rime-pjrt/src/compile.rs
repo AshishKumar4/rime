@@ -12,7 +12,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use rime_canon::framing::to_hex;
-use rime_graph::{Access, AccessKind, Memory, Plan};
+use rime_graph::{Access, AccessKind, Memory};
+pub use crate::placement::Schedule;
 use rime_ptx::codegen::loops::Parallelism;
 use rime_xla::wire::DeviceTarget;
 
@@ -20,7 +21,7 @@ use crate::Error;
 use crate::ahead;
 use crate::composed::for_kernels;
 use crate::eval::literal;
-use crate::exchange::{Exchange, Kind};
+use crate::exchange::Exchange;
 use crate::fingerprint::fingerprint;
 pub use crate::frames::Constant;
 use crate::frames::{Doing, Frame, Turns, Work, frames};
@@ -51,12 +52,12 @@ pub struct Target {
 pub struct Compiled {
     pub program: Program,
     pub steps: Vec<Step>,
-    /// What each step reads and writes, and where: `tensors` are numbered as in [`Step`].
-    pub graph: rime_graph::Program,
-    pub plan: Plan,
-    /// The bytes of its workspace: the plan's, or on a device, that of the plan of all but the buffers of its exchanges
-    /// and that of theirs, which are in memory of their own there (see [`workspace`]).
+    /// What the host executes, or the checked per-rank CUDA placements.
+    pub schedule: Schedule,
+    /// Bytes of the two arenas together, on the rank needing the most.
     pub workspace: u64,
+    /// Bytes held outside those arenas, including arguments and results.
+    pub(crate) external: u64,
     pub tensors: Vec<Tensor>,
     /// The tensor of each argument and of each result.
     pub inputs: Vec<usize>,
@@ -137,6 +138,8 @@ pub enum Action {
     /// others, tokens, of no bytes, what it reads orders it after what wrote them, and what it writes, what reads them
     /// after it.
     Transfer { channel: i64, to_host: bool },
+    /// The same storage after a cut in the optimization schedule.
+    Barrier,
 }
 
 /// How long a loop goes on.
@@ -145,6 +148,9 @@ pub enum Until {
     Count(u32),
     /// Until the one `U32` of this tensor is zero, which is looked at before each turn.
     Zero(usize),
+    /// A single pass through mutually exclusive arms, each a loop of zero
+    /// or one turn. Together the arms define every result.
+    Choice,
 }
 
 /// Compiles `program` for `target`.
@@ -285,10 +291,7 @@ pub(crate) fn finish(
         }
         views = fuser.views;
     }
-    let compiled = place(local, main, views, (hosted, stacked), target, fingerprint)?;
-    rime_graph::check(&compiled.graph, &compiled.plan)
-        .map_err(|why| Error::internal(format!("the plan of the program is wrong: {why}")))?;
-    Ok(compiled)
+    place(local, main, views, (hosted, stacked), target, fingerprint)
 }
 
 /// Gives every value that is used a tensor, and says what each step does with them.
@@ -427,6 +430,12 @@ impl Placer<'_> {
 
     /// Whether `work` can compute `value` where `old` is: it does not read that, or only what it is about to replace.
     fn updates(&self, work: &mut Work, value: Value, old: Value) -> bool {
+        // Each arm gets the original value in its goal. It decides where the
+        // old bytes are dead, just as a loop body does. A branch that returns
+        // the donor itself then performs no update.
+        if matches!(work.doing, Doing::Choose { .. }) {
+            return true;
+        }
         let reads = self.reads(work, old);
         let to = work.writes.iter().position(|write| *write == value).expect("the result being placed");
         match reads[..] {
@@ -604,6 +613,10 @@ impl Placer<'_> {
             }
         }
         let action = match doing {
+            Doing::Node(Node { op: Op::Barrier, .. }) if self.device.is_some() => {
+                to.clone_from(&from);
+                Action::Barrier
+            }
             Doing::Node(Node { op: Op::Reshape | Op::Bitcast, .. }) => Action::Copy,
             Doing::Node(node) => Action::Define(node),
             Doing::Kernel(kernel) => {
@@ -636,15 +649,22 @@ impl Placer<'_> {
             // Its token, of no bytes, is written after those it reads.
             Doing::Token => Action::Zero,
             Doing::Choose { flags, frames } => {
-                steps.extend(to.iter().map(|tensor| Step { action: Action::Zero, reads: Vec::new(), writes: vec![*tensor] }));
+                let mut arms = Vec::with_capacity(frames.len());
+                let mut goals: Vec<_> = to.iter().map(|&tensor| {
+                    let prior = from.iter().position(|&id| Tensor::root(&self.tensors, id) == tensor);
+                    let old = prior.map(|nth| self.views.viewed(reads[nth]).0);
+                    Goal { tensor, old }
+                }).collect();
                 for (flag, frame) in flags.iter().zip(frames) {
                     let flag = self.tensor(*flag);
-                    let goals: Vec<Goal> = to.iter().chain([&flag]).map(|tensor| Goal { tensor: *tensor, old: None }).collect();
                     let first = self.tensors.len();
+                    goals.push(Goal { tensor: flag, old: None });
                     let turn = self.frame(frame, &goals)?;
-                    steps.push(self.turn(first, Until::Zero(flag), turn));
+                    goals.pop();
+                    arms.push(self.turn(first, Until::Zero(flag), turn));
+                    to.push(flag);
                 }
-                return Ok(());
+                Action::Loop { until: Until::Choice, own: Vec::new(), steps: arms }
             }
         };
         steps.push(Step { action, reads: from, writes: to });
@@ -686,8 +706,10 @@ impl Placer<'_> {
         let own: Vec<usize> = own.collect();
         self.inside.extend(&own);
         let all = |of: fn(&Step) -> &Vec<usize>| -> Vec<usize> {
+            // Ownership follows the root. Keep the actual views in the
+            // summary so a parent can still tell donated layers apart.
             let all: BTreeSet<usize> = turn.iter().flat_map(of).copied().collect();
-            all.into_iter().filter(|tensor| !self.inside.contains(tensor)).collect()
+            all.into_iter().filter(|&id| !self.inside.contains(&Tensor::root(&self.tensors, id))).collect()
         };
         let (mut reads, writes) = (all(|step| &step.reads), all(|step| &step.writes));
         if let Until::Zero(flag) = until
@@ -713,7 +735,7 @@ impl Placer<'_> {
     fn accesses(&self, step: &Step) -> Vec<Access> {
         // A loop may take no turns, or leave some of what it writes as it was.
         let (own, whole) = match &step.action {
-            Action::Loop { own, .. } => (&own[..], false),
+            Action::Loop { until, own, .. } => (&own[..], matches!(until, Until::Choice)),
             _ => (&[][..], true),
         };
         let of = |tensor: &usize| Tensor::root(&self.tensors, *tensor);
@@ -740,17 +762,15 @@ impl Placer<'_> {
         found
     }
 
-    /// What `steps` do with each tensor, the plan of that, and the bytes of the workspace (see [`workspace`]).
-    fn plan(&self, steps: &[Step]) -> Result<(rime_graph::Program, Plan, u64), Error> {
+    fn plan(&self, steps: &[Step]) -> Result<Schedule, Error> {
+        if self.device.is_some() {
+            return crate::placement::device(steps, &self.tensors, &self.memory, self.program.partitions);
+        }
         let ops = steps.iter().map(|step| self.accesses(step)).collect();
         let graph = rime_graph::Program { tensors: self.memory.clone(), ops };
-        let plan = planned(&graph)?;
-        let mut exchanged = vec![false; graph.tensors.len()];
-        if self.device.is_some() {
-            exchanged_by(steps, &self.tensors, &mut exchanged);
-        }
-        let workspace = workspace(&graph, &plan, &exchanged)?;
-        Ok((graph, plan, workspace))
+        let plan = rime_graph::plan(&graph).map_err(crate::placement::unplanned)?;
+        rime_graph::check(&graph, &plan).map_err(|why| Error::internal(why.to_string()))?;
+        Ok(Schedule::Host(plan))
     }
 
     /// `steps` with what they make long before it is needed held no longer than it takes, and made again for later uses where
@@ -760,13 +780,14 @@ impl Placer<'_> {
         &mut self,
         mut steps: Vec<Step>,
         most: Option<u64>,
-    ) -> Result<(Vec<Step>, rime_graph::Program, Plan, u64), Error> {
+    ) -> Result<(Vec<Step>, Schedule), Error> {
         let speeds = Speeds::of(self.device, &self.program.links);
         let first = steps.clone();
-        ahead::share(&mut steps, None, &self.tensors, &self.memory, &speeds);
-        let (graph, plan, workspace) = self.plan(&steps)?;
+        ahead::share(&mut steps, None, &mut self.tensors, &mut self.memory, &speeds);
+        let schedule = self.plan(&steps)?;
+        let workspace = schedule.workspace()?;
         let Some(most) = most.filter(|most| footprint(&self.tensors, &self.memory, workspace) > *most) else {
-            return Ok((steps, graph, plan, workspace));
+            return Ok((steps, schedule));
         };
         // Made again, what would be held the longest first, as little as fits: the least that does is the most of `cuts`
         // whose plan fits, where it takes the more memory the less is made again.
@@ -780,11 +801,12 @@ impl Placer<'_> {
             if !ahead::remake(&mut again, &mut placer.tensors, &mut placer.memory, &made, least) {
                 return Ok(None);
             }
-            ahead::share(&mut again, None, &placer.tensors, &placer.memory, &speeds);
-            let (graph, plan, workspace) = placer.plan(&again)?;
+            ahead::share(&mut again, None, &mut placer.tensors, &mut placer.memory, &speeds);
+            let schedule = placer.plan(&again)?;
+            let workspace = schedule.workspace()?;
             let bytes = footprint(&placer.tensors, &placer.memory, workspace);
             let tensors = (placer.tensors[known..].to_vec(), placer.memory[known..].to_vec());
-            Ok(Some(Remade { steps: again, graph, plan, workspace, bytes, tensors }))
+            Ok(Some(Remade { steps: again, schedule, bytes, tensors }))
         };
         let mut found = remade(self, cuts[0])?;
         // Where all that can be made again does not fit, the program takes the least memory so, if less.
@@ -802,12 +824,12 @@ impl Placer<'_> {
         self.tensors.truncate(known);
         self.memory.truncate(known);
         match found.filter(|remade| remade.bytes < footprint(&self.tensors, &self.memory, workspace)) {
-            Some(Remade { steps, graph, plan, workspace, tensors: (tensors, memory), .. }) => {
+            Some(Remade { steps, schedule, tensors: (tensors, memory), .. }) => {
                 self.tensors.extend(tensors);
                 self.memory.extend(memory);
-                Ok((steps, graph, plan, workspace))
+                Ok((steps, schedule))
             }
-            None => Ok((steps, graph, plan, workspace)),
+            None => Ok((steps, schedule)),
         }
     }
 }
@@ -816,9 +838,7 @@ impl Placer<'_> {
 /// device's memory they have so, and the tensors and their memory that making again adds.
 struct Remade {
     steps: Vec<Step>,
-    graph: rime_graph::Program,
-    plan: Plan,
-    workspace: u64,
+    schedule: Schedule,
     bytes: u64,
     tensors: (Vec<Tensor>, Vec<Memory>),
 }
@@ -833,55 +853,10 @@ fn footprint(tensors: &[Tensor], memory: &[Memory], workspace: u64) -> u64 {
     outside.map(|(tensor, _)| tensor.shape.bytes() as u64).sum::<u64>().saturating_add(workspace)
 }
 
-/// The plan of `graph`, or why there is none.
-fn planned(graph: &rime_graph::Program) -> Result<Plan, Error> {
-    rime_graph::plan(graph).map_err(|why| match why {
-        rime_graph::PlanError::TooLarge => Error::exhausted(why.to_string()),
-        _ => Error::internal(format!("the program has no plan: {why}")),
-    })
-}
-
-/// Marks in `exchanged` the tensors that `steps` and the steps of their loops exchange with other devices, but by a
-/// ragged all-to-all, and those they are views of: a device's runtime has their memory apart from the rest of the
-/// workspace (`rime_runtime`'s collective buffers), as the ragged one's is not, which the other devices write into
-/// there.
-fn exchanged_by(steps: &[Step], tensors: &[Tensor], exchanged: &mut [bool]) {
-    for step in steps {
-        match &step.action {
-            Action::Exchange(what, _) if what.kind != Kind::RaggedAllToAll => {
-                for tensor in step.reads.iter().chain(&step.writes) {
-                    exchanged[Tensor::root(tensors, *tensor)] = true;
-                }
-            }
-            Action::Loop { steps, .. } => exchanged_by(steps, tensors, exchanged),
-            _ => {}
-        }
-    }
-}
-
-/// The bytes of the workspace of `graph` by `plan` where the workspace tensors that `exchanged` says are in memory of
-/// their own: those of the plan of the rest and of the plan of them, each with the other's elsewhere to it.
-fn workspace(graph: &rime_graph::Program, plan: &Plan, exchanged: &[bool]) -> Result<u64, Error> {
-    let apart = |tensor: usize| exchanged[tensor] && matches!(graph.tensors[tensor], Memory::Workspace { .. });
-    if !(0..graph.tensors.len()).any(apart) {
-        return Ok(plan.bytes);
-    }
-    let of = |own: bool| {
-        let tensors = (graph.tensors.iter().enumerate())
-            .map(|(tensor, memory)| match matches!(memory, Memory::Workspace { .. }) && apart(tensor) != own {
-                true => Memory::Elsewhere,
-                false => *memory,
-            })
-            .collect();
-        planned(&rime_graph::Program { tensors, ops: graph.ops.clone() }).map(|plan| plan.bytes)
-    };
-    Ok(of(false)? + of(true)?)
-}
-
 impl Compiled {
     /// The bytes it has of a device's memory.
     pub(crate) fn bytes(&self) -> u64 {
-        footprint(&self.tensors, &self.graph.tensors, self.workspace)
+        self.external.saturating_add(self.workspace)
     }
 }
 
@@ -976,21 +951,23 @@ fn place(
     let outputs: Vec<usize> = goals.iter().map(|goal| goal.tensor).collect();
     let results = main.results.iter().map(|value| program.values[*value].clone()).collect();
     let steps = placer.steps(main, &goals)?;
-    let (steps, graph, plan, workspace) = if target.device.is_some() {
+    let (steps, schedule) = if target.device.is_some() {
         placer.held(steps, target.memory)?
     } else {
-        let (graph, plan, workspace) = placer.plan(&steps)?;
-        (steps, graph, plan, workspace)
+        let schedule = placer.plan(&steps)?;
+        (steps, schedule)
     };
+    let workspace = schedule.workspace()?;
+    let external = footprint(&placer.tensors, &placer.memory, 0);
     let stacked = stacked.iter().filter_map(|value| placer.of.get(&placer.views.is(*value)).copied()).collect();
     let tensors = placer.tensors;
     let splits = (input_splits, output_splits);
     Ok(Compiled {
         program,
         steps,
-        graph,
-        plan,
+        schedule,
         workspace,
+        external,
         tensors,
         inputs,
         outputs,
@@ -1024,7 +1001,11 @@ mod tests {
         let graph = Program { tensors: vec![kib; 4], ops };
         let plan = rime_graph::plan(&graph).expect("a plan");
         assert_eq!(plan.bytes, 2048);
-        assert_eq!(super::workspace(&graph, &plan, &[false; 4]).expect("a plan"), 2048);
-        assert_eq!(super::workspace(&graph, &plan, &[false, true, true, false]).expect("plans"), 3072);
+        let separate = [false, true, true, false];
+        let memory = |id: usize| (graph.tensors[id], separate[id]);
+        let (_, local, exchanged) = rime_graph::placement::Placement::split(graph.ops, memory, []);
+        let packed = rime_graph::placement::Placement::make(&local, &exchanged).unwrap();
+        packed.check(&local, &exchanged).unwrap();
+        assert_eq!(packed.bytes().unwrap(), 3072);
     }
 }

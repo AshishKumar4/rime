@@ -4429,6 +4429,10 @@ fn key_heads_of(key_heads: Option<u32>, num_heads: u32) -> PyResult<u32> {
     requested_value_block=0,
     key_heads=None,
     chunks=0,
+    slots_given=0,
+    slots_held=0,
+    slots_entries=0,
+    slots_turns=0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
@@ -4450,6 +4454,10 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
     requested_value_block: u32,
     key_heads: Option<u32>,
     chunks: u32,
+    slots_given: u32,
+    slots_held: u32,
+    slots_entries: u32,
+    slots_turns: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let is_wy_key = match stage {
@@ -4463,7 +4471,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
         requested_key_heads: key_heads_of(key_heads, num_heads)?,
         requested_chunks: chunks,
         reads: false,
-        slots: ChunkSlots::NONE,
+        slots: ChunkSlots { entries: slots_entries, turns: slots_turns, ..ChunkSlots::of(slots_given, slots_held) },
         gated: false,
         readout: ChunkReadout::After,
         wide: false,
@@ -4533,6 +4541,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
     slots_given=0,
     slots_held=0,
     slots_entries=0,
+    slots_turns=0,
     independent=false,
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -4559,6 +4568,7 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
     slots_given: u32,
     slots_held: u32,
     slots_entries: u32,
+    slots_turns: u32,
     independent: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
@@ -4574,7 +4584,7 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
         requested_key_heads: key_heads_of(key_heads, num_heads)?,
         requested_chunks: chunks,
         reads,
-        slots: ChunkSlots { given: slots_given, held: slots_held, entries: slots_entries, independent },
+        slots: ChunkSlots { given: slots_given, held: slots_held, entries: slots_entries, turns: slots_turns, independent },
         gated: false,
         readout: ChunkReadout::After,
         wide: false,

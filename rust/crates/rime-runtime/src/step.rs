@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rime_graph::placement::{Placement, read, update, write};
 use rime_graph::{Access, AccessKind, Kind};
 use rime_ptx::codegen::abi::CertifiedLaunch;
 use rime_ptx::codegen::tma::{BufferContract, BufferDType};
@@ -34,6 +36,7 @@ use crate::{Communicator, Kernel, RuntimeError, Scalar, Tensor, nccl};
 /// # }
 /// ```
 pub struct Step {
+    pub(crate) placement: Option<Vec<Placement>>,
     pub(crate) slots: Vec<Slot>,
     /// What every collective writes, which keeps them in order: see [`rime_graph::Schedule`]. No memory.
     network: Option<usize>,
@@ -96,6 +99,8 @@ pub(crate) struct Frame {
     /// No other frame has it, of this step or another.
     pub(crate) id: u64,
     pub(crate) nodes: Vec<Node>,
+    /// Last optimization barrier for each root slot in this frame.
+    barriers: HashMap<usize, usize>,
 }
 
 impl Frame {
@@ -104,6 +109,7 @@ impl Frame {
         Self {
             id: MADE.fetch_add(1, Ordering::Relaxed),
             nodes: Vec::new(),
+            barriers: HashMap::new(),
         }
     }
 }
@@ -117,6 +123,7 @@ pub(crate) struct Node {
 
 #[derive(Clone)]
 pub(crate) enum Action {
+    Barrier,
     Launch {
         kernel: Kernel,
         certified: CertifiedLaunch,
@@ -141,8 +148,6 @@ pub(crate) enum Action {
     Loop {
         condition: usize,
         until: Until,
-        /// Where the workspace of one turn is.
-        workspace: usize,
         body: Frame,
     },
     Collective {
@@ -234,103 +239,12 @@ pub(crate) struct Pair {
     pub(crate) shape: BufferContract,
 }
 
-/// The memory a launch's scratch parameter is: `span` bytes of a slot from byte `first`, which it writes or only reads.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ScratchView {
-    pub(crate) slot: usize,
-    pub(crate) first: u64,
-    pub(crate) span: u64,
-    pub(crate) writes: bool,
-}
-
-impl ScratchView {
-    /// Whether it shares bytes with `other`'s, where either writes them.
-    fn collides(&self, other: &Self) -> bool {
-        (self.writes || other.writes) && self.slot == other.slot
-            && self.first < other.first + other.span && other.first < self.first + self.span
-    }
-}
-
-/// What a launch does with the memory of its scratch `views`, each with whether it needs what is there: reads a slot
-/// where a view does, and writes all of it where the views it writes from nothing cover it, which the views of a
-/// composite's launches in turn do.
-fn scratch_accesses(views: &[(ScratchView, bool)], slots: &[Slot]) -> Vec<Access> {
-    let mut held: Vec<usize> = views.iter().map(|(view, _)| view.slot).collect();
-    held.sort_unstable();
-    held.dedup();
-    let mut accesses = Vec::with_capacity(held.len());
-    for slot in held {
-        let of = || views.iter().filter(move |(view, _)| view.slot == slot);
-        let reads = of().any(|(_, needs)| *needs);
-        if !of().any(|(view, _)| view.writes) {
-            accesses.extend(reads.then(|| read(slot)));
-            continue;
-        }
-        let written = of().filter(|(view, needs)| view.writes && !needs);
-        let mut whole: Vec<(u64, u64)> = written.map(|(view, _)| (view.first, view.first + view.span)).collect();
-        whole.sort_unstable();
-        let reached = whole.iter().try_fold(0, |end, &(first, last)| (first <= end).then_some(end.max(last)));
-        let all = reached.is_some_and(|end| end >= slots[slot].bytes);
-        accesses.push(Access { tensor: slot, kind: AccessKind::Write { reads, all } });
-    }
-    accesses
-}
+pub(crate) use rime_graph::placement::ScratchView;
 
 /// `accesses`, what each does with a view ([`Step::within`]) done with the slot it is of: of which a write keeps the
 /// rest. What one does with a view and another with the slot it is of, or with another view of it, is one access.
 pub(crate) fn of_whole(accesses: &[Access], slots: &[Slot]) -> Vec<Access> {
-    let of = |access: &Access| slots[access.tensor].within.map(|(of, _)| of);
-    let viewed: Vec<usize> = accesses.iter().filter_map(of).collect();
-    let mut found: Vec<Access> = Vec::with_capacity(accesses.len());
-    for &Access { tensor, kind } in accesses {
-        let (tensor, kind) = match (slots[tensor].within, kind) {
-            (Some((of, _)), AccessKind::Write { .. }) => (of, AccessKind::Write { reads: true, all: false }),
-            (Some((of, _)), AccessKind::Read) => (of, AccessKind::Read),
-            (None, kind) => (tensor, kind),
-        };
-        let other = found.iter_mut().find(|other| other.tensor == tensor).filter(|_| viewed.contains(&tensor));
-        let Some(other) = other else {
-            found.push(Access { tensor, kind });
-            continue;
-        };
-        other.kind = match (other.kind, kind) {
-            (AccessKind::Read, AccessKind::Read) => AccessKind::Read,
-            (AccessKind::Write { all, .. }, AccessKind::Read) | (AccessKind::Read, AccessKind::Write { all, .. }) => {
-                AccessKind::Write { reads: true, all }
-            }
-            (AccessKind::Write { reads, all }, AccessKind::Write { reads: more, all: rest }) => {
-                AccessKind::Write { reads: reads || more, all: all || rest }
-            }
-        };
-    }
-    found
-}
-
-fn read(tensor: usize) -> Access {
-    Access {
-        tensor,
-        kind: AccessKind::Read,
-    }
-}
-
-fn write(tensor: usize) -> Access {
-    Access {
-        tensor,
-        kind: AccessKind::Write {
-            reads: false,
-            all: true,
-        },
-    }
-}
-
-fn update(tensor: usize) -> Access {
-    Access {
-        tensor,
-        kind: AccessKind::Write {
-            reads: true,
-            all: true,
-        },
-    }
+    rime_graph::placement::whole(accesses, |id| Slot::root(slots, id))
 }
 
 impl Default for Step {
@@ -343,9 +257,17 @@ impl Step {
     pub fn new() -> Self {
         Self {
             slots: Vec::new(),
+            placement: None,
             network: None,
             frames: vec![Frame::new()],
         }
+    }
+
+    /// Reuse placements from a compile-only recording, in postorder.
+    /// Graph construction checks both arenas against its actual operations.
+    pub fn with_placement(mut self, placement: Vec<Placement>) -> Self {
+        self.placement = Some(placement);
+        self
     }
 
     /// The step's own frame outlives every loop's, so its id is the step's.
@@ -500,19 +422,7 @@ impl Step {
         for &slot in &zeroed {
             self.push(vec![write(slot)], Action::Fill { slot, byte: 0, span: None });
         }
-        let results = rets.iter().map(|&slot| {
-            // One the kernel adds into, or that is also an argument, holds something it reads.
-            if zeroed.contains(&slot) || args.contains(&slot) {
-                update(slot)
-            } else {
-                write(slot)
-            }
-        });
-        let inputs = args
-            .iter()
-            .filter(|slot| !rets.contains(slot))
-            .map(|&slot| read(slot));
-        let accesses = inputs.chain(results).chain(scratch_accesses(&views, &self.slots)).collect();
+        let accesses = rime_graph::placement::launch(&args, &rets, &zeroed, &views, |slot| self.slots[slot].bytes);
         let kernel = kernel.clone();
         let operands = |slots: Vec<usize>, contracts: Vec<BufferContract>| -> Vec<Operand> {
             let pairs = slots.into_iter().zip(contracts);
@@ -558,6 +468,20 @@ impl Step {
                 span: None,
             },
         );
+        Ok(())
+    }
+
+    /// Require all producers of these values before any of their consumers,
+    /// without touching their bytes or acquiring a write lease on a read-only input.
+    pub fn barrier(&mut self, values: &[Value]) -> Result<(), RuntimeError> {
+        let (_, slots) = self.operands(values)?;
+        let token = self.place(0);
+        let accesses = slots.iter().copied().map(read).chain([write(token)]).collect();
+        self.push(accesses, Action::Barrier);
+        for slot in slots {
+            let root = Slot::root(&self.slots, slot);
+            self.innermost().barriers.insert(root, token);
+        }
         Ok(())
     }
 
@@ -798,6 +722,36 @@ impl Step {
         Ok(())
     }
 
+    /// Emit a choice as a sequence of conditional loops. A slot written
+    /// completely in every arm is initialized when the last arm is over.
+    /// No bytes are cleared before taking the chosen arm.
+    ///
+    /// # Safety
+    /// The caller must ensure that exactly one of these loops takes a turn.
+    pub unsafe fn alternatives(
+        &mut self,
+        arms: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        let first = self.innermost().nodes.len();
+        arms(self)?;
+        let frame = self.frames.last_mut().expect("a step has a frame");
+        let mut definite = Vec::new();
+        let mut last = None;
+        for node in &mut frame.nodes[first..] {
+            match &node.action {
+                Action::Test { .. } => continue,
+                Action::Loop { until: Until::Zero(_), body, .. } => {
+                    definite.push(outside(body, &self.slots, true));
+                    last = Some(node);
+                }
+                _ => return Err(RuntimeError::OutOfScope),
+            }
+        }
+        let last = last.ok_or(RuntimeError::OutOfScope)?;
+        rime_graph::placement::alternatives(&definite, &mut last.accesses);
+        Ok(())
+    }
+
     /// Runs what `body` adds `count` times over, without the host.
     pub fn repeat(
         &mut self,
@@ -886,19 +840,15 @@ impl Step {
             .pop()
             .expect("the loop is open until `open` is dropped");
         drop(open);
-        // Its size is one turn's plan, which `Graph::compile` makes.
-        let workspace = self.place(0);
         // A counted loop takes at least one turn.
         let runs = matches!(until, Until::Turns(_));
-        let mut accesses = outside(&body, &self.slots, runs);
-        accesses.push(write(workspace));
+        let accesses = outside(&body, &self.slots, runs);
         start(self);
         self.push(
             accesses,
             Action::Loop {
                 condition,
                 until,
-                workspace,
                 body,
             },
         );
@@ -911,6 +861,7 @@ impl Step {
             slots,
             network,
             mut frames,
+            ..
         } = self;
         match (frames.pop(), frames.is_empty()) {
             (Some(frame), true) => Ok((slots, network, frame)),
@@ -950,7 +901,17 @@ impl Step {
             .expect("a step's own frame is never taken")
     }
 
-    fn push(&mut self, accesses: Vec<Access>, action: Action) {
+    fn push(&mut self, mut accesses: Vec<Access>, action: Action) {
+        let frame = self.frames.last().expect("a step has a frame");
+        if !frame.barriers.is_empty() {
+            let tokens = accesses.iter().filter_map(|access| {
+                frame.barriers.get(&Slot::root(&self.slots, access.tensor)).copied()
+            });
+            let mut tokens: Vec<_> = tokens.collect();
+            tokens.sort_unstable();
+            tokens.dedup();
+            accesses.extend(tokens.into_iter().map(read));
+        }
         self.innermost().nodes.push(Node { accesses, action });
     }
 
@@ -995,32 +956,9 @@ impl Drop for OpenLoop<'_> {
 /// It uses what a slot held before where a turn reads the slot before it has surely written all of it. One
 /// that may take no turns (`runs` false) may write what a turn writes, but surely writes nothing.
 fn outside(body: &Frame, slots: &[Slot], runs: bool) -> Vec<Access> {
-    let mut found: Vec<Access> = Vec::new();
-    for node in &body.nodes {
-        for access in of_whole(&node.accesses, slots) {
-            if slots[access.tensor].frame == body.id && slots[access.tensor].tensor.is_none() {
-                continue;
-            }
-            let Some(other) = found.iter_mut().find(|other| other.tensor == access.tensor) else {
-                found.push(access);
-                continue;
-            };
-            if other.writes() || access.writes() {
-                other.kind = AccessKind::Write {
-                    reads: other.reads() || (access.reads() && !other.writes_all()),
-                    all: other.writes_all() || access.writes_all(),
-                };
-            }
-        }
-    }
-    if !runs {
-        for access in &mut found {
-            if let AccessKind::Write { all, .. } = &mut access.kind {
-                *all = false;
-            }
-        }
-    }
-    found
+    let ops: Vec<_> = body.nodes.iter().map(|node| of_whole(&node.accesses, slots)).collect();
+    let external = |i: usize| slots[i].frame != body.id || slots[i].tensor.is_some();
+    rime_graph::placement::outside(ops.iter().map(Vec::as_slice), external, runs)
 }
 
 /// The element type and count to ask NCCL for, to run `kind` among `ranks` ranks from one tensor to another.

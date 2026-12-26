@@ -1698,7 +1698,7 @@ def gbdt.rime_priced
   else gbdt.rime_priced_loop features 0#usize
 
 /-- [rime_facts::gbdt::node_fault]:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 497:0-514:1 -/
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 486:0-503:1 -/
 def gbdt.node_fault
   (node : gbdt.TreeNode) (idx : Std.Usize) (n : Std.Usize)
   (feature_dim : Std.Usize) :
@@ -1733,7 +1733,7 @@ def gbdt.node_fault
   else ok (some gbdt.TreeFault.NonFinite)
 
 /-- [rime_facts::gbdt::{rime_facts::gbdt::RegressionTree}::fault]: loop body 0:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 527:8-532:9
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 516:8-521:9
     Visibility: public -/
 @[rust_loop_body]
 def gbdt.RegressionTree.fault_loop.body
@@ -1759,7 +1759,7 @@ def gbdt.RegressionTree.fault_loop.body
   else ok (done found)
 
 /-- [rime_facts::gbdt::{rime_facts::gbdt::RegressionTree}::fault]: loop 0:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 527:8-532:9
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 516:8-521:9
     Visibility: public -/
 @[rust_loop]
 def gbdt.RegressionTree.fault_loop
@@ -1773,7 +1773,7 @@ def gbdt.RegressionTree.fault_loop
     (found, idx)
 
 /-- [rime_facts::gbdt::{rime_facts::gbdt::RegressionTree}::fault]:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 520:4-534:5
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 509:4-523:5
     Visibility: public -/
 def gbdt.RegressionTree.fault
   (self : gbdt.RegressionTree) (feature_dim : Std.Usize) :
@@ -1785,7 +1785,7 @@ def gbdt.RegressionTree.fault
   else gbdt.RegressionTree.fault_loop self.nodes feature_dim n none 0#usize
 
 /-- [rime_facts::gbdt::{rime_facts::gbdt::RegressionTree}::has_split]:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 555:4-561:5
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 544:4-550:5
     Visibility: public -/
 def gbdt.RegressionTree.has_split
   (self : gbdt.RegressionTree) : Result Bool := do
@@ -1799,7 +1799,7 @@ def gbdt.RegressionTree.has_split
     ok (tn.left != 0#u16)
 
 /-- [rime_facts::gbdt::{rime_facts::gbdt::RegressionTree}::predict]: loop body 0:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 569:8-576:9
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 558:8-565:9
     Visibility: public -/
 @[rust_loop_body]
 def gbdt.RegressionTree.predict_loop.body
@@ -1821,7 +1821,7 @@ def gbdt.RegressionTree.predict_loop.body
   else ok (done (self.nodes, idx))
 
 /-- [rime_facts::gbdt::{rime_facts::gbdt::RegressionTree}::predict]: loop 0:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 569:8-576:9
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 558:8-565:9
     Visibility: public -/
 @[rust_loop]
 def gbdt.RegressionTree.predict_loop
@@ -1833,7 +1833,7 @@ def gbdt.RegressionTree.predict_loop
     idx
 
 /-- [rime_facts::gbdt::{rime_facts::gbdt::RegressionTree}::predict]:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 567:4-578:5
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 556:4-567:5
     Visibility: public -/
 def gbdt.RegressionTree.predict
   (self : gbdt.RegressionTree) (features : Slice F64) : Result F64 := do
@@ -1844,7 +1844,7 @@ def gbdt.RegressionTree.predict
   ok tn.value
 
 /-- [rime_facts::gbdt::{rime_facts::gbdt::GbdtMember}::has_learned_split]: loop body 0:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 604:8-611:5
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 593:8-600:5
     Visibility: public -/
 @[rust_loop_body]
 def gbdt.GbdtMember.has_learned_split_loop.body
@@ -1865,7 +1865,7 @@ def gbdt.GbdtMember.has_learned_split_loop.body
   else ok (done false)
 
 /-- [rime_facts::gbdt::{rime_facts::gbdt::GbdtMember}::has_learned_split]: loop 0:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 604:8-611:5
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 593:8-600:5
     Visibility: public -/
 @[rust_loop]
 def gbdt.GbdtMember.has_learned_split_loop
@@ -1875,7 +1875,7 @@ def gbdt.GbdtMember.has_learned_split_loop
     i
 
 /-- [rime_facts::gbdt::{rime_facts::gbdt::GbdtMember}::has_learned_split]:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 602:4-611:5
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 591:4-600:5
     Visibility: public -/
 @[reducible]
 def gbdt.GbdtMember.has_learned_split
@@ -1883,7 +1883,7 @@ def gbdt.GbdtMember.has_learned_split
   gbdt.GbdtMember.has_learned_split_loop self 0#usize
 
 /-- [rime_facts::gbdt::{rime_facts::gbdt::GbdtMember}::predict]: loop body 0:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 618:8-621:9
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 607:8-610:9
     Visibility: public -/
 @[rust_loop_body]
 def gbdt.GbdtMember.predict_loop.body
@@ -1903,7 +1903,7 @@ def gbdt.GbdtMember.predict_loop.body
   else ok (done out)
 
 /-- [rime_facts::gbdt::{rime_facts::gbdt::GbdtMember}::predict]: loop 0:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 618:8-621:9
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 607:8-610:9
     Visibility: public -/
 @[rust_loop]
 def gbdt.GbdtMember.predict_loop
@@ -1916,7 +1916,7 @@ def gbdt.GbdtMember.predict_loop
     (out, i)
 
 /-- [rime_facts::gbdt::{rime_facts::gbdt::GbdtMember}::predict]:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 615:4-623:5
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 604:4-612:5
     Visibility: public -/
 @[reducible]
 def gbdt.GbdtMember.predict
