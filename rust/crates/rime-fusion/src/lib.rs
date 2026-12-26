@@ -132,24 +132,28 @@ where
         state.commit_replacement(graph, rep, check);
         true
     };
-    let admit_group = |dependents: &[Replacement], producer: &Replacement| -> bool {
-        if !admit(producer) || dependents.iter().any(|r| !admit(r)) {
-            return false;
-        }
-        let mut staged = contracted.borrow().clone();
-        for rep in dependents {
-            let Some(check) = staged.check_replacement(graph, &index, rep) else {
+    let admit_group =
+        |dependents: &[Replacement], producer: &Replacement, dead_views: &[NodeId]| -> bool {
+            if !admit(producer) || dependents.iter().any(|r| !admit(r)) {
+                return false;
+            }
+            let mut staged = contracted.borrow().clone();
+            for rep in dependents {
+                let Some(check) = staged.check_replacement(graph, &index, rep) else {
+                    return false;
+                };
+                staged.commit_replacement(graph, rep, check);
+            }
+            if !staged.retire_dead_nodes(graph, &index, dead_views) {
+                return false;
+            }
+            let Some(prod_check) = staged.check_replacement(graph, &index, producer) else {
                 return false;
             };
-            staged.commit_replacement(graph, rep, check);
-        }
-        let Some(prod_check) = staged.check_replacement(graph, &index, producer) else {
-            return false;
+            staged.commit_replacement(graph, producer, prod_check);
+            *contracted.borrow_mut() = staged;
+            true
         };
-        staged.commit_replacement(graph, producer, prod_check);
-        *contracted.borrow_mut() = staged;
-        true
-    };
     let mut replacements: Vec<Replacement> = Vec::new();
 
     if options.recognize_patterns {
@@ -436,6 +440,50 @@ impl ContractedDag {
             max_prod_ord: Some(max_p),
             forward_in_span,
         })
+    }
+
+    /// Retires intermediate view nodes (e.g., `Reshape`, dtype-preserving `Bitcast`, or identity
+    /// `Convert` / `checkpoint_name` markers) whose outputs are unused outside `dead_nodes` and
+    /// already-committed replacements, without forcing callers to fold them into `replaced_nodes`
+    /// (so differing per-op frontend attributes such as `checkpoint_name` never fail region
+    /// placement checks while dead views stay unbindable before XLA DCE removes them).
+    fn retire_dead_nodes(&mut self, graph: &Graph, index: &GraphIndex, dead_nodes: &[NodeId]) -> bool {
+        if dead_nodes.is_empty() {
+            return true;
+        }
+        let n = graph.nodes.len();
+        let mut dead_set: HashSet<NodeId> = HashSet::with_capacity(dead_nodes.len());
+        for &nid in dead_nodes {
+            let idx = nid.0 as usize;
+            if idx >= n || self.node_to_rep[idx].is_some() || !dead_set.insert(nid) {
+                return false;
+            }
+        }
+        for &nid in dead_nodes {
+            for &r in &graph.node(nid).results {
+                if index.is_graph_output(r)
+                    || self.super_operand_users.get(&r).is_some_and(|us| !us.is_empty())
+                    || index.users_of(r).iter().any(|&u| {
+                        !dead_set.contains(&u) && self.node_to_rep[u.0 as usize].is_none()
+                    })
+                {
+                    return false;
+                }
+            }
+        }
+        let dead_rep = self.super_ord.len();
+        self.super_results.push(Vec::new());
+        self.super_ord.push(usize::MAX);
+        for &nid in dead_nodes {
+            let idx = nid.0 as usize;
+            let old_ord = self.single_ord[idx];
+            self.by_ord[old_ord] = None;
+            self.node_to_rep[idx] = Some(dead_rep);
+            for &r in &graph.node(nid).results {
+                self.erased_values[r.0 as usize] = true;
+            }
+        }
+        true
     }
 
     fn commit_replacement(&mut self, graph: &Graph, rep: &Replacement, check: ApprovedContraction) {
