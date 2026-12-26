@@ -11275,6 +11275,44 @@ mod tests {
     /// scaled by an E4M3 code, as each group's 16-row tiles take them, on a B300 and an A100: each output the reference
     /// product of the gathered rows by the weights made in BF16, unrouted rows zero.
     #[test]
+    fn a_banked_gathered_gmm_of_many_groups_certifies_its_cached_rows_staging() {
+        // 256 groups of a bank's matrices from `first`, their rows gathered and B lying `[K, N]`, on a B300: each
+        // tile's gathered rows read once to shared memory and its pieces walked from there, every launch's copies
+        // within the stage its protocol audit holds them to (`certify_kernel`).
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::Bf16,
+            epilogue: GemmEpilogue::Plain,
+            scale_mode: GemmScaleMode::None,
+            gather_mode: GemmGatherMode::GatheredRows,
+            m: 512,
+            n: 512,
+            k: 2048,
+            groups: 256,
+            persistent: true,
+            uses_pdl: false,
+            ..base_stage4_req()
+        };
+        let banked = emit_grouped_gmm_ptx_called(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req,
+                b_kn: true,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            facts,
+            GroupedCall { first: true, ..GroupedCall::default() },
+        )
+        .unwrap();
+        assert!(banked.symbol.contains("gath_kn_bank"), "{}", banked.symbol);
+    }
+
+    #[test]
     fn weight_only_nvfp4_grouped_gmm_matches_its_reference_behavioral_ptx_eval() {
         use crate::codegen::machine::launch::{
             ParamVal, bf16_bytes, bf16_to_f32, e4m3fn_to_f32, f32_to_bf16, read_f32s, run_ptx_grid, s32_bytes,
