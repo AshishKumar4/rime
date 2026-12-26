@@ -711,12 +711,14 @@ pub(crate) fn emit_coalesced_row_stores(
         };
         let elems_per_vec: u32 = vec_bytes / elem_bytes;
         let n_vec = n / elems_per_vec;
+        let ptr_reg = if dense_split_k { "%rd_red_ptr" } else { "%rd_ep_ptr" };
+        let al_reg = if dense_split_k { "%r_red_al" } else { "%r_tmp" };
         let emit_vec_group = |body: &mut Vec<String>, v: u32| {
             let byte_off = v * vec_bytes;
             let dst = if byte_off == 0 {
-                "[%rd_ep_ptr]".to_string()
+                format!("[{ptr_reg}]")
             } else {
-                format!("[%rd_ep_ptr + {byte_off}]")
+                format!("[{ptr_reg} + {byte_off}]")
             };
             let b = (v * elems_per_vec) as usize;
             if dense_split_k {
@@ -799,8 +801,8 @@ pub(crate) fn emit_coalesced_row_stores(
                 body.push("cvt.u64.u32 %rd_ep_ptr, %r_c1;".into());
                 body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
                 body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
-                body.push(format!("add.u64 %rd_ep_ptr, {out_ptr}, %rd_ep_off;"));
-                body.push(format!("red.global.add.f32 [%rd_ep_ptr], {reg};"));
+                body.push(format!("add.u64 %rd_red_ptr, {out_ptr}, %rd_ep_off;"));
+                body.push(format!("red.global.add.f32 [%rd_red_ptr], {reg};"));
             } else {
                 emit_epilogue_store_f32(body, reg, out_dtype, out_ptr, row_reg, "%r_c1", ldo_reg);
             }
@@ -808,6 +810,8 @@ pub(crate) fn emit_coalesced_row_stores(
         };
 
         body.push(format!("@!%p_row_ok bra L_V4D_{tag};"));
+        body.push(format!("setp.lt.u32 %p_col_ok, {col_base_reg}, {ldo_reg};"));
+        body.push(format!("@!%p_col_ok bra L_V4D_{tag};"));
         body.push(format!("mul.wide.u32 %rd_ep_off, {row_reg}, {ldo_reg};"));
         body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col_base_reg};"));
         body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
@@ -816,27 +820,26 @@ pub(crate) fn emit_coalesced_row_stores(
         } else if elem_bytes == 2 {
             body.push("shl.b64 %rd_ep_off, %rd_ep_off, 1;".into());
         }
-        body.push(format!("add.u64 %rd_ep_ptr, {out_ptr}, %rd_ep_off;"));
-        body.push("cvt.u32.u64 %r_tmp, %rd_ep_ptr;".into());
-        body.push(format!("and.b32 %r_tmp, %r_tmp, {};", vec_bytes - 1));
-        body.push("setp.eq.u32 %p_store, %r_tmp, 0;".into());
+        body.push(format!("add.u64 {ptr_reg}, {out_ptr}, %rd_ep_off;"));
+        body.push(format!("cvt.u32.u64 {al_reg}, {ptr_reg};"));
+        body.push(format!("and.b32 {al_reg}, {al_reg}, {};", vec_bytes - 1));
+        body.push(format!("setp.eq.u32 %p_store, {al_reg}, 0;"));
         body.push(format!("@!%p_store bra L_V4U_{tag};"));
 
-        body.push(format!("add.u32 %r_tmp, {col_base_reg}, {n};"));
-        body.push(format!("setp.le.u32 %p_col_ok, %r_tmp, {ldo_reg};"));
+        body.push(format!("sub.u32 %r_tmp, {ldo_reg}, {col_base_reg};"));
+        body.push(format!("setp.ge.u32 %p_col_ok, %r_tmp, {n};"));
         body.push(format!("@!%p_col_ok bra L_V4P_{tag};"));
         for v in 0..n_vec {
             emit_vec_group(body, v);
         }
         body.push(format!("bra L_V4D_{tag};"));
 
-        // Aligned boundary tile (`col_base + n > ldo`): vectorize every full group
-        // before falling back to scalar only for the final tail.
+        // Aligned boundary tile (`col_base < ldo` and `ldo - col_base < n`): vectorize every full
+        // group before falling back to scalar only for the final tail.
         body.push(format!("L_V4P_{tag}:"));
         for v in 0..n_vec {
             let end_col = (v + 1) * elems_per_vec;
-            body.push(format!("add.u32 %r_tmp, {col_base_reg}, {end_col};"));
-            body.push(format!("setp.le.u32 %p_col_ok, %r_tmp, {ldo_reg};"));
+            body.push(format!("setp.ge.u32 %p_col_ok, %r_tmp, {end_col};"));
             body.push(format!("@!%p_col_ok bra L_V4PT_{tag}_{v};"));
             emit_vec_group(body, v);
             body.push(format!("bra L_V4PN_{tag}_{v};"));
@@ -868,8 +871,8 @@ pub(crate) fn emit_coalesced_row_stores(
             body.push("cvt.u64.u32 %rd_ep_ptr, %r_c1;".into());
             body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
             body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
-            body.push(format!("add.u64 %rd_ep_ptr, {out_ptr}, %rd_ep_off;"));
-            body.push(format!("red.global.add.f32 [%rd_ep_ptr], {reg};"));
+            body.push(format!("add.u64 %rd_red_ptr, {out_ptr}, %rd_ep_off;"));
+            body.push(format!("red.global.add.f32 [%rd_red_ptr], {reg};"));
         } else {
             emit_epilogue_store_f32(body, reg, out_dtype, out_ptr, row_reg, "%r_c1", ldo_reg);
         }
@@ -1187,7 +1190,6 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
         );
         let n_chunks = plan.tile_n / chunk;
         if n_chunks > 1 {
-            body.push("mov.u32 %r_ch, 0;".into());
             body.push("mov.u32 %r_ch_off, 0;".into());
             body.push("L_EP_CH:".into());
         }
@@ -1221,7 +1223,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
         }
         body.push("tcgen05.wait::ld.sync.aligned;".into());
         if n_chunks > 1 {
-            body.push(format!("setp.eq.u32 %p_last_k, %r_ch, {};", n_chunks - 1));
+            body.push(format!("setp.eq.u32 %p_last_k, %r_ch_off, {};", plan.tile_n - chunk));
             body.push("@!%p_last_k bra L_EP_NOREL;".into());
             on_tmem_released(body);
             body.push("L_EP_NOREL:".into());
@@ -1267,8 +1269,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
         store_kept(body, hooked, element.stored, chunk, "EL");
         if n_chunks > 1 {
             body.push(format!("add.u32 %r_ch_off, %r_ch_off, {chunk};"));
-            body.push("add.u32 %r_ch, %r_ch, 1;".into());
-            body.push(format!("setp.lt.u32 %p_v, %r_ch, {n_chunks};"));
+            body.push(format!("setp.lt.u32 %p_v, %r_ch_off, {};", plan.tile_n));
             body.push("@%p_v bra L_EP_CH;".into());
         }
     } else {
@@ -3072,7 +3073,7 @@ fn build_ws_tcgen05_kernel(
                 "%r_sf_ch", "%r_ch", "%r_ch_off", "%r_ps0", "%r_ps1",
                 "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5", "%r_ps6", "%r_qpeak", "%r_qabs", "%r_qbi",
                 "%r_qtmp", "%r_qib", "%r_qst", "%r_qblk", "%r_qnblks", "%r_st0", "%r_st1",
-                "%r_st2", "%r_gathered", "%r_a_bytes",
+                "%r_st2", "%r_gathered", "%r_a_bytes", "%r_red_al",
             ],
         ),
         PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
@@ -3085,7 +3086,7 @@ fn build_ws_tcgen05_kernel(
                 "%rd_w_stride", "%rd_off", "%rd_gath", "%rd_sfa", "%rd_sfb", "%rd_sfb_all",
                 "%rd_bias", "%rd_bias_all", "%rd_res", "%rd_acc_in", "%rd_b_col_s",
                 "%rd_b_col_all", "%rd_out", "%rd_os", "%rd_smem", "%rd_pbar", "%rd_ep_off",
-                "%rd_ep_ptr", "%rd_st_tmp",
+                "%rd_ep_ptr", "%rd_red_ptr", "%rd_st_tmp",
             ],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f", drain_regs),
@@ -4357,7 +4358,6 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     } else {
         emit_turn_full(&mut body);
         if n_chunks > 1 {
-            body.push("mov.u32 %r_ch, 0;".into());
             body.push("mov.u32 %r_ch_off, 0;".into());
             body.push("L_TE_CH:".into());
         }
@@ -4374,7 +4374,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             }
         });
         if n_chunks > 1 {
-            body.push(format!("setp.eq.u32 %p_last_k, %r_ch, {};", n_chunks - 1));
+            body.push(format!("setp.eq.u32 %p_last_k, %r_ch_off, {};", tile_n - chunk));
             body.push("@!%p_last_k bra L_EP_REL_DONE;".into());
         }
         emit_turn_release(&mut body, "L_EP_REL_DONE");
@@ -4386,8 +4386,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         emit_chunk_store(&mut body, &drained, "TE");
         if n_chunks > 1 {
             body.push(format!("add.u32 %r_ch_off, %r_ch_off, {chunk};"));
-            body.push("add.u32 %r_ch, %r_ch, 1;".into());
-            body.push(format!("setp.lt.u32 %p_v, %r_ch, {n_chunks};"));
+            body.push(format!("setp.lt.u32 %p_v, %r_ch_off, {tile_n};"));
             body.push("@%p_v bra L_TE_CH;".into());
         }
         emit_next_turn(&mut body, turns);
@@ -4446,6 +4445,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 "%r_sb_acc", "%r_sb_k", "%r_sb_u", "%r_sf_base", "%r_sf_wbit", "%r_sf_r16",
                 "%r_sf_q", "%r_sf_row", "%r_sf_col", "%r_sf_dst", "%r_sf_slot", "%r_sf_ch",
                 "%r_ch", "%r_ch_off", "%r_bcol_u", "%r_mvalid", "%r_mz", "%r_mza", "%r_mzero",
+                "%r_red_al",
             ],
         ),
         PtxRegDecl::named(PtxType::B64, &["%rd_da", "%rd_db"]),
@@ -4455,6 +4455,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 "%rd_tmap_a", "%rd_tmap_b", "%rd_dy", "%rd_x", "%rd_off", "%rd_sfa", "%rd_sfb",
                 "%rd_gath", "%rd_b_col_all", "%rd_b_col_s", "%rd_acc_in", "%rd_acc_g", "%rd_dw",
                 "%rd_dw_g", "%rd_dw_stride", "%rd_smem", "%rd_pbar", "%rd_ep_off", "%rd_ep_ptr",
+                "%rd_red_ptr",
             ],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f", drain_regs),

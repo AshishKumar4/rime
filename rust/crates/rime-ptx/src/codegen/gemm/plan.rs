@@ -809,7 +809,7 @@ fn check_gemm_scale_mode(
     }
 }
 
-fn check_gemm_grouped_caps(req: GemmPlanRequest) -> Result<(), GemmPlanError> {
+pub(crate) fn check_gemm_grouped_caps(req: GemmPlanRequest) -> Result<(), GemmPlanError> {
     if !matches!(req.kind, GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm) {
         return Ok(());
     }

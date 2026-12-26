@@ -67,7 +67,7 @@ pub enum Stage4GemmExtKind {
         num_outputs: u8,
         m: u32,
         k: u32,
-        n_dims: [u32; 3],
+        n_dims: Vec<u32>,
         has_bias: bool,
     },
     BatchedGemm {
@@ -138,7 +138,7 @@ impl Stage4GemmExtPlan {
                 num_outputs: *num_outputs,
                 m: *m,
                 k: *k,
-                n_dims: *n_dims,
+                n_dims: n_dims.clone(),
                 has_bias: *has_bias,
                 uses_pdl: self.uses_pdl,
             }),
@@ -173,7 +173,7 @@ impl Stage4GemmExtPlan {
         let (spec, facts) = self.to_spec_and_facts()?;
         let res = match &spec {
             Stage4GemmExtSpec::Syrk(s) => plan_syrk_with_facts(*s, facts),
-            Stage4GemmExtSpec::ChainedGemm(s) => plan_chained_gemm_with_facts(*s, facts),
+            Stage4GemmExtSpec::ChainedGemm(s) => plan_chained_gemm_with_facts(s, facts),
             Stage4GemmExtSpec::BatchedGemm(s) => plan_batched_gemm_with_facts(*s, facts),
         };
         res.map_err(emit_reason)
@@ -186,7 +186,7 @@ impl Stage4GemmExtPlan {
                 emit_syrk_ptx_with_facts(*s, facts).map_err(emit_reason)?
             }
             Stage4GemmExtSpec::ChainedGemm(s) => {
-                emit_chained_gemm_ptx_with_facts(*s, facts).map_err(emit_reason)?
+                emit_chained_gemm_ptx_with_facts(s, facts).map_err(emit_reason)?
             }
             Stage4GemmExtSpec::BatchedGemm(s) => {
                 emit_batched_gemm_ptx_with_facts(*s, facts).map_err(emit_reason)?
@@ -239,6 +239,9 @@ impl Stage4GemmExtPlan {
                 for d in n_dims {
                     write_wire(&mut out, d)?;
                 }
+                if *num_outputs == 2 {
+                    write_wire(&mut out, &0u32)?;
+                }
                 write_wire(&mut out, has_bias)?;
             }
             Stage4GemmExtKind::BatchedGemm {
@@ -286,18 +289,24 @@ impl Stage4GemmExtPlan {
                 let num_outputs = cur.read_u8()?;
                 let m = cur.read_u32()?;
                 let k = cur.read_u32()?;
-                let n_dims = [cur.read_u32()?, cur.read_u32()?, cur.read_u32()?];
-                let has_bias = cur.read_bool()?;
-                if !(2..=3).contains(&num_outputs) {
+                if num_outputs < 2 {
                     return Err(XlaError::Wire(format!(
-                        "ChainedGemm num_outputs {num_outputs} must be 2 or 3"
+                        "ChainedGemm num_outputs {num_outputs} must be >= 2"
                     )));
                 }
-                if num_outputs == 2 && n_dims[2] != 0 {
-                    return Err(XlaError::Wire(
-                        "ChainedGemm unused n_dims[2] must be 0 when num_outputs == 2".into(),
-                    ));
+                let mut n_dims = Vec::with_capacity(usize::from(num_outputs));
+                for _ in 0..usize::from(num_outputs) {
+                    n_dims.push(cur.read_u32()?);
                 }
+                if num_outputs == 2 {
+                    let pad = cur.read_u32()?;
+                    if pad != 0 {
+                        return Err(XlaError::Wire(format!(
+                            "ChainedGemm num_outputs=2 expected 0 padding width, got {pad}"
+                        )));
+                    }
+                }
+                let has_bias = cur.read_bool()?;
                 Stage4GemmExtKind::ChainedGemm {
                     dtype,
                     output_dtype,
@@ -378,16 +387,11 @@ impl Stage4GemmExtPlan {
                 ) {
                     return Err("ChainedGemm output_dtype must be f32, bf16, or f16".into());
                 }
-                if !(2..=3).contains(num_outputs) || *m == 0 || *k == 0 || n_dims[0] == 0 {
+                if *num_outputs < 2 || *m == 0 || *k == 0 || n_dims.len() != usize::from(*num_outputs) {
                     return Err("ChainedGemm dimensions or num_outputs invalid".into());
                 }
-                if *num_outputs == 2 && n_dims[2] != 0 {
-                    return Err("ChainedGemm unused n_dims[2] must be 0 when num_outputs == 2".into());
-                }
-                for &np in &n_dims[..usize::from(*num_outputs)] {
-                    if np == 0 || np > n_dims[0] {
-                        return Err("ChainedGemm requires 0 < n_dims[p] <= n_dims[0]".into());
-                    }
+                if n_dims.contains(&0) {
+                    return Err("ChainedGemm requires positive n_dims".into());
                 }
                 Ok(())
             }
@@ -484,8 +488,9 @@ fn build_plan(
         COMPOSITE_CHAINED_GEMM => {
             let (p_cnt, has_bias) = if results_optional && req.results.is_empty() {
                 let extra = req.operands.len().saturating_sub(1);
-                // For P in {2, 3}, unbiased operand counts {3, 4} and biased counts {5, 7} are disjoint.
-                let hb = attrs.take_bool("has_bias", matches!(req.operands.len(), 5 | 7))?;
+                // Biases are rank-1 `[N_p]` trailing operands while weights are rank-2 `[N_p, K]`.
+                let default_bias = req.operands.last().is_some_and(|op| op.dims.len() == 1);
+                let hb = attrs.take_bool("has_bias", default_bias)?;
                 let p = if hb {
                     if !extra.is_multiple_of(2) {
                         return Err(XlaError::InvalidContract {
@@ -506,11 +511,11 @@ fn build_plan(
                 let hb = attrs.take_bool("has_bias", req.operands.len() == 1 + 2 * p)?;
                 (p, hb)
             };
-            if !(2..=3).contains(&p_cnt) || req.operands.len() < 1 + p_cnt {
+            if p_cnt < 2 || p_cnt > usize::from(u8::MAX) || req.operands.len() < 1 + p_cnt {
                 return Err(XlaError::InvalidContract {
                     composite: req.composite_name.clone(),
                     detail: format!(
-                        "rime.chained_gemm requires 2..=3 outputs and >= 1+P operands, got ({}, {})",
+                        "rime.chained_gemm requires >= 2 outputs and >= 1+P operands, got ({}, {})",
                         req.operands.len(),
                         p_cnt
                     ),
@@ -552,7 +557,7 @@ fn build_plan(
             ) else {
                 return Ok(Err("rime.chained_gemm M/K dimensions exceed u32 or are zero".into()));
             };
-            let mut n_dims = [0u32; 3];
+            let mut n_dims = Vec::with_capacity(p_cnt);
             for p in 0..p_cnt {
                 if req.operands[1 + p].dims.len() != 2 {
                     return Err(XlaError::InvalidContract {
@@ -561,7 +566,7 @@ fn build_plan(
                     });
                 }
                 match positive_u32_dim(req.operands[1 + p].dims[0], "N_p") {
-                    Ok(np) => n_dims[p] = np,
+                    Ok(np) => n_dims.push(np),
                     Err(reason) => return Ok(Err(reason)),
                 }
             }
@@ -849,17 +854,73 @@ mod tests {
             "ChainedGemm must reject W1 wider than planned n_dims[1]"
         );
 
-        // Unused n_dims[2] != 0 for num_outputs == 2 is rejected symmetrically by encode() & decode().
-        let mut bad_n2 = dec;
-        if let Stage4GemmExtKind::ChainedGemm { ref mut n_dims, .. } = bad_n2.kind {
-            n_dims[2] = 64;
+        // Backward-compatible legacy P=2 wire encoding carries a zero 3rd width before `has_bias`;
+        // nonzero padding in that slot is rejected cleanly.
+        let mut legacy_p2 = plan_res.backend_config.clone();
+        let dec_p2 = Stage4GemmExtPlan::decode(&legacy_p2).unwrap();
+        assert_eq!(dec_p2.encode().unwrap(), legacy_p2);
+        let pad_off = legacy_p2.len() - 5;
+        assert_eq!(&legacy_p2[pad_off..pad_off + 4], &0u32.to_le_bytes());
+        legacy_p2[pad_off..pad_off + 4].copy_from_slice(&64u32.to_le_bytes());
+        assert!(Stage4GemmExtPlan::decode(&legacy_p2).is_err());
+
+        // Mismatched n_dims.len() != num_outputs is rejected symmetrically by encode() & decode().
+        let mut bad_n = dec;
+        if let Stage4GemmExtKind::ChainedGemm { ref mut n_dims, .. } = bad_n.kind {
+            n_dims.push(64);
         }
-        assert!(bad_n2.encode().is_err());
+        assert!(bad_n.encode().is_err());
         let mut raw = plan_res.backend_config;
-        // ChainedGemm tail layout: n_dims[2] (4 bytes) + has_bias (1 byte) -> offset len - 5.
-        let pos = raw.len() - 5;
-        raw[pos..pos + 4].copy_from_slice(&64u32.to_le_bytes());
+        raw.extend_from_slice(&64u32.to_le_bytes());
         assert!(Stage4GemmExtPlan::decode(&raw).is_err());
+
+        // 4-output non-first-widest ChainedGemm (`n_dims = [64, 128, 64, 256]`) plans and compiles cleanly.
+        let req4 = RegionPlanRequest {
+            composite_name: COMPOSITE_CHAINED_GEMM.to_string(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[64, 64], false),
+                tensor(Dtype::Bf16, &[64, 64], false),
+                tensor(Dtype::Bf16, &[128, 64], false),
+                tensor(Dtype::Bf16, &[64, 64], false),
+                tensor(Dtype::Bf16, &[256, 64], false),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[64, 64], false),
+                tensor(Dtype::Bf16, &[64, 128], false),
+                tensor(Dtype::Bf16, &[64, 64], false),
+                tensor(Dtype::Bf16, &[64, 256], false),
+            ],
+            attrs: Vec::new(),
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(plan4) = plan_region(&req4).unwrap() else {
+            panic!("expected 4-output non-first-widest ChainedGemm accepted");
+        };
+        let dec4 = Stage4GemmExtPlan::decode(&plan4.backend_config).unwrap();
+        assert_eq!(dec4.encode().unwrap(), plan4.backend_config);
+        let ok4 = compile_kernel(&CompileKernelRequest {
+            backend_config: plan4.backend_config,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[64, 64], true),
+                tensor(Dtype::Bf16, &[64, 64], true),
+                tensor(Dtype::Bf16, &[128, 64], true),
+                tensor(Dtype::Bf16, &[64, 64], true),
+                tensor(Dtype::Bf16, &[256, 64], true),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[64, 64], true),
+                tensor(Dtype::Bf16, &[64, 128], true),
+                tensor(Dtype::Bf16, &[64, 64], true),
+                tensor(Dtype::Bf16, &[64, 256], true),
+            ],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        });
+        assert!(ok4.is_ok(), "4-output non-first-widest ChainedGemm compile must succeed: {ok4:?}");
     }
 
     #[test]

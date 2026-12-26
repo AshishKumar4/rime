@@ -275,7 +275,7 @@ impl Launch {
 
 /// The threads of a finish's block (`Launch::Finish`): one for each of a row's `columns`, in whole warps, as many as a
 /// block of the target of `facts` holds.
-fn finish_threads(columns: u32, facts: NvidiaTargetFacts) -> u32 {
+pub(crate) fn finish_threads(columns: u32, facts: NvidiaTargetFacts) -> u32 {
     columns.next_multiple_of(32).min(facts.max_threads_per_block)
 }
 

@@ -21,8 +21,8 @@
 use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
-    AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
-    ScalarParamRule, derive_expected_tma_spec, dtype_bit, mma_dtype_mask,
+    AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, FormalScratchSpec,
+    GridDimRule, ScalarParamRule, ScratchFactor, derive_expected_tma_spec, dtype_bit, mma_dtype_mask,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
@@ -32,24 +32,26 @@ use crate::codegen::gemm::epilogue::{
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill, emit_load_block_scale_word,
     emit_load_epilogue_scales, emit_planar_snake_coords, emit_resolve_tile_row, emit_stage_kn_b_tile_to_smem,
     NMinorB, StageLayout, emit_stage_rowmajor_tile_to_smem, emit_step_scale_column, emit_step_scale_row,
-    emit_tma_kn_b_atoms, epilogue_side_elem_bytes, format_hopper_wgmma_ss_inst_major, legalize_gemm_isa_request,
-    step_scale_registers, step_scale_row, validate_gemm_round_pre_act,
+    emit_tma_kn_b_atoms, epilogue_side_elem_bytes, format_hopper_wgmma_ss_inst_major, legalize_gemm_aux_request,
+    legalize_gemm_isa_request, step_scale_registers, step_scale_row, validate_gemm_round_pre_act,
 };
 use crate::codegen::gemm::gemv::{emit_e2m1_nib_to_f32, emit_e4m3_byte_to_f32, emit_ue8m0_byte_to_f32};
 use crate::codegen::gemm::hooked::{
     Declared, Element, Extents, Hooked, Hooks, Role, Stored, element_type, epilogue_element,
 };
 use crate::codegen::gemm::persistent::{
-    b_rows, emit_gated_rows, emit_hopper_smem_store_subtile, emit_load_b_part, emit_wg_bar_sync,
-    hopper_smem_epilogue, parts_taken, tma_up,
+    SplitPair, b_rows, emit_gated_rows, emit_hopper_smem_store_subtile, emit_load_b_part, emit_wg_bar_sync,
+    finish_threads, hopper_smem_epilogue, parts_taken, tma_up,
 };
+use crate::codegen::legalize::IsaRequest;
 use crate::codegen::gemm::plan::GemmReads;
 use crate::codegen::hooks::emit::{defect, emit_load_in};
 use crate::codegen::hooks::{Dtype, Extent};
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
-    GemmPlanRequest, GemmScaleMode, copy_bytes, derive_gemm_box_mn, derive_gemm_tma_box_mn,
-    gemm_n_minor_swizzle, gemm_row_stride_tma_aligned, gemm_tma_swizzle_legal, tgmm_gathers, weight_only_codes,
+    GemmPlanRequest, GemmScaleMode, check_gemm_grouped_caps, copy_bytes, derive_gemm_box_mn,
+    derive_gemm_tma_box_mn, gemm_n_minor_swizzle, gemm_row_stride_tma_aligned,
+    gemm_tma_swizzle_legal, tgmm_gathers, weight_only_codes,
 };
 use crate::codegen::gemm::ring::{
     Arrival, Fetched, RawSlots, WsRing, build_ws_tcgen05_gmm_kernel, build_ws_tcgen05_tgmm_kernel,
@@ -3774,8 +3776,13 @@ pub(crate) fn emit_tgmm_transpose_stage(
         body.push(format!("@%p_v bra L_LDE_{pfx};"));
         // Coalesced global reads: neighboring lanes walk contiguous columns (`%r_lr`) within the
         // same token row (`%r_lt`), sharing 1 cache line + 1 broadcast `gather[gt]` per warp.
-        body.push(format!("div.u32 %r_lt, %r_el, {tile_cols};"));
-        body.push(format!("rem.u32 %r_lr, %r_el, {tile_cols};"));
+        if tile_cols.is_power_of_two() {
+            body.push(format!("shr.u32 %r_lt, %r_el, {};", tile_cols.trailing_zeros()));
+            body.push(format!("and.b32 %r_lr, %r_el, {};", tile_cols - 1));
+        } else {
+            body.push(format!("div.u32 %r_lt, %r_el, {tile_cols};"));
+            body.push(format!("rem.u32 %r_lr, %r_el, {tile_cols};"));
+        }
         body.push(format!("add.u32 %r_gc, {base_c_reg}, %r_lr;"));
         body.push("add.u32 %r_gt, %r_t, %r_lt;".into());
         body.push(format!("setp.lt.u32 %p_r_in, %r_gc, {lim_c_reg};"));
@@ -4242,8 +4249,8 @@ fn emit_tgmm_store_elem(
         body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col_reg};"));
         body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
         body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
-        body.push("add.u64 %rd_ep_ptr, %rd_dw_g, %rd_ep_off;".into());
-        body.push(format!("red.global.add.f32 [%rd_ep_ptr], {reg};"));
+        body.push("add.u64 %rd_red_ptr, %rd_dw_g, %rd_ep_off;".into());
+        body.push(format!("red.global.add.f32 [%rd_red_ptr], {reg};"));
         return;
     }
     let side_eb = epilogue_side_elem_bytes(out_dtype);
@@ -4689,7 +4696,7 @@ fn build_tgmm_hopper(
             &[
                 "%rd_dy", "%rd_x", "%rd_tmap_a", "%rd_tmap_b", "%rd_off", "%rd_gath", "%rd_b_col_all", "%rd_b_col_s",
                 "%rd_acc_in", "%rd_acc_g", "%rd_dw", "%rd_dw_g", "%rd_dw_stride", "%rd_smem",
-                "%rd_da", "%rd_db", "%rd_ep_off", "%rd_ep_ptr",
+                "%rd_da", "%rd_db", "%rd_ep_off", "%rd_ep_ptr", "%rd_red_ptr",
             ],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),
@@ -5121,7 +5128,7 @@ fn build_tgmm_mma_sync(
             &[
                 "%rd_dy", "%rd_x", "%rd_off", "%rd_gath", "%rd_b_col_all", "%rd_b_col_s",
                 "%rd_acc_in", "%rd_acc_g", "%rd_dw", "%rd_dw_g", "%rd_dw_stride", "%rd_smem",
-                "%rd_ep_off", "%rd_ep_ptr",
+                "%rd_ep_off", "%rd_ep_ptr", "%rd_red_ptr",
             ],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),
@@ -5188,31 +5195,56 @@ pub fn plan_grouped_tgmm_with_facts(
     plan_grouped_tgmm_called(spec, facts, Hooks::default())
 }
 
-/// `spec` as a `tgmm` call of `hooks` plans it: its rows summed in one part (`requested_splits = 1`) where an
-/// epilogue program reads each whole sum, else as asked.
-fn tgmm_summed_whole(spec: GroupedGemmSpec, hooks: Hooks<'_>) -> GroupedGemmSpec {
-    match hooks.epilogue {
-        Some(_) => GroupedGemmSpec { req: GemmPlanRequest { requested_splits: 1, ..spec.req }, ..spec },
-        None => spec,
+/// Validates single-launch `tgmm` split policy for `hooks`: rejects explicit `requested_splits > 1`
+/// with an epilogue program (callers requesting parallel split-K with a hook use `plan_grouped_tgmm_pair`),
+/// while defaulting auto (`requested_splits == 0`) single-launch hooked calls to 1 split.
+fn tgmm_single_launch_spec(
+    spec: GroupedGemmSpec,
+    hooks: Hooks<'_>,
+) -> Result<GroupedGemmSpec, GemmPlanError> {
+    if hooks.epilogue.is_some() {
+        if spec.req.requested_splits > 1 {
+            return Err(GemmPlanError::ProgramUnfit);
+        }
+        Ok(GroupedGemmSpec { req: GemmPlanRequest { requested_splits: 1, ..spec.req }, ..spec })
+    } else {
+        Ok(spec)
     }
+}
+
+fn tgmm_sums_bytes(req: GemmPlanRequest) -> Result<u64, GemmPlanError> {
+    u64::from(req.groups)
+        .checked_mul(u64::from(req.n))
+        .and_then(|v| v.checked_mul(u64::from(req.k)))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or(GemmPlanError::InvalidDimensions)
 }
 
 /// `plan_grouped_tgmm_with_facts` of a call storing its sums through an epilogue program (`hooks.epilogue`,
 /// its lane each element's sum, its sides over the output's `[G, N, K]`, its group the element's, its one
-/// output the element stored): the program reads the whole sum, so the call's rows are summed in one part
-/// (`tgmm_summed_whole`).
+/// output the element stored). Rejects explicit `requested_splits > 1` with an epilogue hook in single-launch
+/// mode; use [`plan_grouped_tgmm_pair`] for parallel split-K hooked TGMM.
 pub fn plan_grouped_tgmm_called(
     spec: GroupedGemmSpec,
     facts: NvidiaTargetFacts,
     hooks: Hooks<'_>,
 ) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
+    let spec = tgmm_single_launch_spec(spec, hooks)?;
+    plan_grouped_tgmm_internal(spec, facts, hooks, false)
+}
+
+fn plan_grouped_tgmm_internal(
+    spec: GroupedGemmSpec,
+    facts: NvidiaTargetFacts,
+    hooks: Hooks<'_>,
+    is_sums: bool,
+) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
     // An epilogue's further outputs lie `[rows, cols]`, one group's; an operand's program reads its elements
     // (`emit_tgmm_transpose_stage`), whose columns no packing's groups lie along.
     let packed = [hooks.a, hooks.b].into_iter().flatten().any(|read| matches!(read.stored, Stored::Packed(_)));
-    if packed || hooks.epilogue.is_some_and(|program| program.outputs().len() > 1) {
+    if packed || hooks.epilogue.is_some_and(|program| program.outputs().len() > 1 || program.sums_rows()) {
         return Err(GemmPlanError::ProgramUnfit.into());
     }
-    let spec = tgmm_summed_whole(spec, hooks);
     hooks.admitted(spec.req, spec.round_pre_act, facts)?;
     let is_block_scaled_in = matches!(
         spec.req.scale_mode,
@@ -5330,6 +5362,11 @@ pub fn plan_grouped_tgmm_called(
     param_roles.push(FormalParamRole::DeviceArg(2));
     scalar_rules.extend([ScalarParamRule::Any; 3]);
 
+    let offsets_dim = if is_sums {
+        DimConstraint::Fixed(u64::from(req.groups) + 1)
+    } else {
+        DimConstraint::AtLeast(2)
+    };
     let mut arg_specs = if is_block_scaled_in {
         let m_rule = match req.scale_mode {
             GemmScaleMode::BlockScaledMxFp8 => DimConstraint::LogicalMultipleOf(32),
@@ -5339,7 +5376,7 @@ pub fn plan_grouped_tgmm_called(
         vec![
             FormalBufferSpec { dtype_mask: in_mask, rank: Some(2), dims: [d_any, m_rule, d_any, d_any, d_any], same_dtype_as_arg: None },
             FormalBufferSpec { dtype_mask: in_mask, rank: Some(2), dims: [d_any, DimConstraint::EqArgDim { arg: 0, dim: 1 }, d_any, d_any, d_any], same_dtype_as_arg: Some(0) },
-            FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [DimConstraint::AtLeast(2), d_any, d_any, d_any, d_any], same_dtype_as_arg: None },
+            FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [offsets_dim, d_any, d_any, d_any, d_any], same_dtype_as_arg: None },
         ]
     } else {
         // X's rows are dY's where neither is gathered; a table's entries are the call's rows otherwise.
@@ -5362,7 +5399,7 @@ pub fn plan_grouped_tgmm_called(
         vec![
             FormalBufferSpec { dtype_mask: a_mask, rank: Some(2), dims: [d_any, columns(req.n), d_any, d_any, d_any], same_dtype_as_arg: None },
             FormalBufferSpec { dtype_mask: b_mask, rank: Some(2), dims: [x_rows_dim, columns(req.k), d_any, d_any, d_any], same_dtype_as_arg: b_same },
-            FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [DimConstraint::AtLeast(2), d_any, d_any, d_any, d_any], same_dtype_as_arg: None },
+            FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [offsets_dim, d_any, d_any, d_any, d_any], same_dtype_as_arg: None },
         ]
     };
 
@@ -5522,18 +5559,34 @@ pub fn plan_grouped_tgmm_called(
         });
     }
 
-    let mut ret_specs = vec![FormalBufferSpec {
-        dtype_mask: out_mask,
-        rank: Some(3),
-        dims: [
-            DimConstraint::SubMulArgDim { arg: 2, dim: 0, sub: 1, mul: 1 },
-            eq_dy_n,
-            eq_x_k,
-            d_any,
-            d_any,
-        ],
-        same_dtype_as_arg: None,
-    }];
+    let mut scratch_specs = Vec::new();
+    let mut ret_specs = if is_sums {
+        scratch_specs.push(FormalScratchSpec {
+            min_align: 16,
+            size_factors: [
+                ScratchFactor::SubArgDim { arg: 2, dim: 0, sub: 1 },
+                ScratchFactor::ArgDim { arg: 0, dim },
+                ScratchFactor::ArgDim { arg: 1, dim },
+                ScratchFactor::Fixed(4),
+            ],
+            needs_initialized: true,
+            writes_output: true,
+        });
+        Vec::new()
+    } else {
+        vec![FormalBufferSpec {
+            dtype_mask: out_mask,
+            rank: Some(3),
+            dims: [
+                DimConstraint::SubMulArgDim { arg: 2, dim: 0, sub: 1, mul: 1 },
+                eq_dy_n,
+                eq_x_k,
+                d_any,
+                d_any,
+            ],
+            same_dtype_as_arg: None,
+        }]
+    };
     params.push(PtxParam { name: "p_dw".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
     params.push(PtxParam { name: "p_groups".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     params.push(PtxParam { name: "p_n".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
@@ -5541,7 +5594,7 @@ pub fn plan_grouped_tgmm_called(
     params.push(PtxParam { name: "p_m_tok".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     params.push(PtxParam { name: "p_m_src".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     param_roles.extend([
-        FormalParamRole::DeviceRet(0),
+        if is_sums { FormalParamRole::Scratch(0) } else { FormalParamRole::DeviceRet(0) },
         FormalParamRole::ScalarU32,
         FormalParamRole::ScalarU32,
         FormalParamRole::ScalarU32,
@@ -5612,7 +5665,7 @@ pub fn plan_grouped_tgmm_called(
         let extents = Extents { rows: Extent::of(arg, 0), cols: Extent::of(arg, 1), groups };
         Hooked::of(read.program, role).declare(&mut declared, extents)?;
     }
-    let zeroed_ret_indices = if splits > 1 && !req.accumulate {
+    let zeroed_ret_indices = if !is_sums && splits > 1 && !req.accumulate {
         vec![0]
     } else {
         Vec::new()
@@ -5622,7 +5675,7 @@ pub fn plan_grouped_tgmm_called(
         scalar_rules,
         arg_specs,
         ret_specs,
-        scratch_specs: Vec::new(),
+        scratch_specs,
         allowed_aliases,
         zeroed_ret_indices,
         required_block: [plan.threads_per_block, 1, 1],
@@ -5669,8 +5722,17 @@ pub fn emit_grouped_tgmm_ptx_called(
     facts: NvidiaTargetFacts,
     hooks: Hooks<'_>,
 ) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
-    let planned = plan_grouped_tgmm_called(spec, facts, hooks)?;
-    let spec = tgmm_summed_whole(spec, hooks);
+    let spec = tgmm_single_launch_spec(spec, hooks)?;
+    let planned = plan_grouped_tgmm_internal(spec, facts, hooks, false)?;
+    emit_tgmm_from_planned(spec, facts, hooks, planned)
+}
+
+fn emit_tgmm_from_planned(
+    spec: GroupedGemmSpec,
+    facts: NvidiaTargetFacts,
+    hooks: Hooks<'_>,
+    planned: PlannedGemmKernel,
+) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
     let plan = planned
         .launch_plan
         .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
@@ -5703,4 +5765,395 @@ pub fn emit_grouped_tgmm_ptx_called(
         kernel,
         planned.formal_abi,
     )
+}
+
+#[allow(clippy::type_complexity)]
+fn plan_tgmm_pair<'a>(
+    spec: GroupedGemmSpec,
+    facts: NvidiaTargetFacts,
+    hooks: Hooks<'a>,
+) -> Result<Option<(SplitPair<PlannedGemmKernel>, GroupedGemmSpec, Hooks<'a>)>, EmitError<GemmPlanError>> {
+    let Some(epilogue_prog) = hooks.epilogue else {
+        return Ok(None);
+    };
+    if spec.req.requested_splits == 1 {
+        return Ok(None);
+    }
+    let packed = [hooks.a, hooks.b]
+        .into_iter()
+        .flatten()
+        .any(|read| matches!(read.stored, Stored::Packed(_)));
+    if packed || epilogue_prog.outputs().len() > 1 || epilogue_prog.sums_rows() {
+        return Err(GemmPlanError::ProgramUnfit.into());
+    }
+    hooks.admitted(spec.req, spec.round_pre_act, facts)?;
+    let is_block_scaled_in = matches!(
+        spec.req.scale_mode,
+        GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
+    );
+    if !matches!(spec.req.kind, GemmKernelKind::GroupedTgmm)
+        || spec.b_kn
+        || spec.b_parts != 1
+        || spec.round_pre_act
+        || spec.epilogue_scales.has_out_tensor_scale_buf
+        || (spec.input_tiled_scales && !is_block_scaled_in)
+        || facts.target_sm != spec.target_sm
+    {
+        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
+    }
+    check_gemm_grouped_caps(spec.req)?;
+    let sums_spec = GroupedGemmSpec {
+        req: GemmPlanRequest {
+            output_dtype: GemmOutputDType::F32,
+            accumulate: false,
+            ..spec.req
+        },
+        epilogue_scales: GemmEpilogueScales::default(),
+        ..spec
+    };
+    let sums_hooks = Hooks { epilogue: None, ..hooks };
+    let sums = plan_grouped_tgmm_internal(sums_spec, facts, sums_hooks, true)?;
+    let Some(sums_plan) = sums.launch_plan.filter(|plan| plan.splits > 1) else {
+        if spec.req.requested_splits > 1 {
+            return Err(GemmPlanError::TileUnsupportedOnFamily.into());
+        }
+        return Ok(None);
+    };
+    let req = spec.req;
+    let threads = finish_threads(req.k, facts);
+    let isa_plan = legalize_gemm_aux_request(
+        IsaRequest {
+            target_sm: spec.target_sm,
+            mma_dtype: req.dtype,
+            tile_m: 16,
+            tile_n: 8,
+            tile_k: 16,
+            stages: 1,
+            smem_bytes: 0,
+            tmem_columns: 0,
+            threads_per_block: threads,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_tma: false,
+            uses_mma: false,
+            uses_cta_group_2: false,
+            uses_clc: false,
+            uses_pdl: false,
+        },
+        facts,
+        req.dtype,
+        req.output_dtype,
+    )?;
+
+    let dim = u8::from(!is_block_scaled_in);
+    let (rows, cols) = (Extent::of(0, dim), Extent::of(1, dim));
+    let (eq_dy_n, eq_x_k) = (rows.whole(), cols.whole());
+    let d_any = DimConstraint::AnyPos;
+    let out_mask = grouped_output_mask(req.output_dtype);
+    let f32_mask = dtype_bit(BufferDType::F32);
+    let groups_dim = DimConstraint::SubMulArgDim { arg: 2, dim: 0, sub: 1, mul: 1 };
+
+    // Finish ABI keeps dY (0), X (1), offsets (2) in arg_specs with fixed planned extents (matching
+    // dense split-K finish) so affine scratch coverage verifies `[G, N, K]` reads without passing
+    // unused pointer params, then binds epilogue scales, optional acc_in, and epilogue hook sides.
+    let mut arg_specs = vec![
+        sums.formal_abi.arg_specs[0],
+        sums.formal_abi.arg_specs[1],
+        sums.formal_abi.arg_specs[2],
+    ];
+    arg_specs[0].dims[usize::from(dim)] = DimConstraint::Fixed(req.n.into());
+    arg_specs[1].dims[usize::from(dim)] = DimConstraint::Fixed(req.k.into());
+    arg_specs[2].dims[0] = DimConstraint::Fixed(u64::from(req.groups) + 1);
+    let mut params = Vec::with_capacity(14);
+    let mut param_roles = Vec::with_capacity(14);
+    let mut scalar_rules = Vec::with_capacity(14);
+    let mut allowed_aliases = Vec::new();
+
+    params.push(PtxParam { name: "p_sums".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+    param_roles.push(FormalParamRole::Scratch(0));
+    scalar_rules.push(ScalarParamRule::Any);
+
+    let scales = spec.epilogue_scales;
+    if scales.has_a_tensor_scale {
+        params.push(PtxParam { name: "p_a_tscale".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: f32_mask,
+            rank: Some(1),
+            dims: [DimConstraint::Fixed(1), d_any, d_any, d_any, d_any],
+            same_dtype_as_arg: None,
+        });
+        scalar_rules.push(ScalarParamRule::Any);
+    }
+    if scales.has_b_tensor_scale {
+        params.push(PtxParam { name: "p_b_tscale".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: f32_mask,
+            rank: Some(1),
+            dims: [DimConstraint::Fixed(1), d_any, d_any, d_any, d_any],
+            same_dtype_as_arg: None,
+        });
+        scalar_rules.push(ScalarParamRule::Any);
+    }
+    if scales.has_b_column_scales {
+        params.push(PtxParam { name: "p_b_col_scales".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: f32_mask,
+            rank: Some(2),
+            dims: [groups_dim, eq_x_k, d_any, d_any, d_any],
+            same_dtype_as_arg: None,
+        });
+        scalar_rules.push(ScalarParamRule::Any);
+    }
+    if req.accumulate {
+        let acc_arg_idx = arg_specs.len() as u8;
+        params.push(PtxParam { name: "p_acc_in".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(acc_arg_idx));
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: out_mask,
+            rank: Some(3),
+            dims: [groups_dim, eq_dy_n, eq_x_k, d_any, d_any],
+            same_dtype_as_arg: None,
+        });
+        scalar_rules.push(ScalarParamRule::Any);
+        allowed_aliases.push(AliasRule { arg_index: acc_arg_idx, ret_index: 0, required: false });
+    }
+
+    let mut ret_specs = vec![FormalBufferSpec {
+        dtype_mask: out_mask,
+        rank: Some(3),
+        dims: [groups_dim, eq_dy_n, eq_x_k, d_any, d_any],
+        same_dtype_as_arg: None,
+    }];
+    params.push(PtxParam { name: "p_dw".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+    params.push(PtxParam { name: "p_groups".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+    params.push(PtxParam { name: "p_n".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+    params.push(PtxParam { name: "p_k".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+    param_roles.extend([
+        FormalParamRole::DeviceRet(0),
+        FormalParamRole::ScalarU32,
+        FormalParamRole::ScalarU32,
+        FormalParamRole::ScalarU32,
+    ]);
+    scalar_rules.extend([
+        ScalarParamRule::Any,
+        ScalarParamRule::Fixed(req.groups),
+        ScalarParamRule::Fixed(req.n),
+        ScalarParamRule::Fixed(req.k),
+    ]);
+    if let Some(hooked) = hooks.epilogue() {
+        let mut declared = Declared {
+            params: &mut params,
+            param_roles: &mut param_roles,
+            scalar_rules: &mut scalar_rules,
+            arg_specs: &mut arg_specs,
+            ret_specs: &mut ret_specs,
+        };
+        hooked.declare(&mut declared, Extents { rows, cols, groups: groups_dim })?;
+    }
+
+    let scratch_specs = vec![FormalScratchSpec {
+        min_align: 16,
+        size_factors: [
+            ScratchFactor::SubArgDim { arg: 2, dim: 0, sub: 1 },
+            ScratchFactor::ArgDim { arg: 0, dim },
+            ScratchFactor::ArgDim { arg: 1, dim },
+            ScratchFactor::Fixed(4),
+        ],
+        needs_initialized: true,
+        writes_output: false,
+    }];
+    let formal_abi = FormalKernelAbi {
+        param_roles,
+        scalar_rules,
+        arg_specs,
+        ret_specs,
+        scratch_specs,
+        allowed_aliases,
+        zeroed_ret_indices: Vec::new(),
+        required_block: [threads, 1, 1],
+        required_cluster: [1, 1, 1],
+        grid_rules: [
+            GridDimRule::Fixed(req.n),
+            GridDimRule::Fixed(req.groups),
+            GridDimRule::Fixed(1),
+        ],
+        smem_bytes: 0,
+        subbyte_fp4: false,
+        tma_expectations: Vec::new(),
+        starts: Default::default(),
+        ptx_blake3: [0u8; 32],
+    };
+
+    // Map caller operands:
+    //   [0..lead_sums]: dY, X, offsets, input_scales, gathers
+    //   [lead_sums..lead_sums+ep_extra]: epilogue_scales, acc_in, epilogue_sides
+    //   [lead_sums+ep_extra..]: read_a_sides, read_b_sides
+    let read_sides = hooks.a.map_or(0, |r| r.program.sides().len() as u32)
+        + hooks.b.map_or(0, |r| r.program.sides().len() as u32);
+    let lead_sums = sums.formal_abi.arg_specs.len() as u32 - read_sides;
+    let ep_extra = formal_abi.arg_specs.len() as u32 - 3;
+    let sums_operands: Vec<u32> = (0..lead_sums)
+        .chain(lead_sums + ep_extra..lead_sums + ep_extra + read_sides)
+        .collect();
+    let finish_operands: Vec<u32> = (0..3)
+        .chain(lead_sums..lead_sums + ep_extra)
+        .collect();
+
+    let sc_tag = if scales.any() { format!("_sc{:x}", scales.to_mask()) } else { String::new() };
+    let kernel_name = format!(
+        "rime_tgmm_finish_{}_sp{}{}{}{}{}_{}",
+        req.output_dtype.tag(),
+        sums_plan.splits,
+        sc_tag,
+        if req.accumulate { "_accum" } else { "" },
+        if req.accurate { "_accurate" } else { "" },
+        Hooks { a: None, b: None, ..hooks }.tag(),
+        spec.target_sm.ptx_arch_name().unwrap_or("sm_100a"),
+    );
+    let finish = PlannedGemmKernel {
+        target_sm: spec.target_sm,
+        isa_plan,
+        launch_plan: None,
+        exec_family: facts.family,
+        b_kn_swz: None,
+        tmem_columns: 0,
+        threads_per_block: threads,
+        formal_abi,
+        kernel_name,
+        params,
+    };
+    let pair = SplitPair {
+        sums,
+        finish,
+        sums_operands,
+        finish_operands,
+        scratch_bytes: tgmm_sums_bytes(req)?,
+    };
+    Ok(Some((pair, sums_spec, sums_hooks)))
+}
+
+/// Plans a hooked `tgmm` split-K reduction pair (`sums` + `finish`): returns `Some` when an epilogue hook
+/// is present and split-K (`splits > 1`) is chosen or requested, or `None` when a single launch suffices.
+pub fn plan_grouped_tgmm_pair(
+    spec: GroupedGemmSpec,
+    facts: NvidiaTargetFacts,
+    hooks: Hooks<'_>,
+) -> Result<Option<SplitPair<PlannedGemmKernel>>, EmitError<GemmPlanError>> {
+    Ok(plan_tgmm_pair(spec, facts, hooks)?.map(|(pair, _, _)| pair))
+}
+
+/// Emits a hooked `tgmm` split-K reduction pair (`plan_grouped_tgmm_pair`), each launch certified.
+pub fn emit_grouped_tgmm_pair(
+    spec: GroupedGemmSpec,
+    facts: NvidiaTargetFacts,
+    hooks: Hooks<'_>,
+) -> Result<Option<SplitPair<GeneratedKernel>>, EmitError<GemmPlanError>> {
+    let Some((pair, sums_spec, sums_hooks)) = plan_tgmm_pair(spec, facts, hooks)? else {
+        return Ok(None);
+    };
+    let SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes } = pair;
+    let sums = emit_tgmm_from_planned(sums_spec, facts, sums_hooks, sums)?;
+    let PlannedGemmKernel { isa_plan, formal_abi, kernel_name, params, threads_per_block, .. } = finish;
+    let kernel = build_tgmm_finish(spec, hooks, threads_per_block, kernel_name, params);
+    let finish = certify_kernel(Emitter::GroupedTgmm, facts, isa_plan, 0, kernel, formal_abi)?;
+    Ok(Some(SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes }))
+}
+
+fn build_tgmm_finish(
+    spec: GroupedGemmSpec,
+    hooks: Hooks<'_>,
+    threads: u32,
+    kernel_name: String,
+    params: Vec<PtxParam>,
+) -> PtxKernel {
+    let req = spec.req;
+    let scales = spec.epilogue_scales;
+    let hooked = hooks.epilogue();
+    let out_eb = req.output_dtype.element_bytes();
+    let mut body: Vec<String> = Vec::with_capacity(96);
+    emit_load_epilogue_scales(&mut body, scales, true);
+    body.push("ld.param.u64 %rd_sums, [p_sums];".into());
+    body.push("cvta.to.global.u64 %rd_sums, %rd_sums;".into());
+    if req.accumulate {
+        body.push("ld.param.u64 %rd_acc_in, [p_acc_in];".into());
+        body.push("cvta.to.global.u64 %rd_acc_in, %rd_acc_in;".into());
+    }
+    body.push("ld.param.u64 %rd_dw, [p_dw];".into());
+    body.push("cvta.to.global.u64 %rd_dw, %rd_dw;".into());
+    if let Some(hooked) = &hooked {
+        hooked.loads(&mut body);
+    }
+    body.push("ld.param.u32 %r_G, [p_groups];".into());
+    body.push("ld.param.u32 %r_N, [p_n];".into());
+    body.push("ld.param.u32 %r_K, [p_k];".into());
+    body.push("mov.u32 %r_row, %ctaid.x;".into());
+    body.push("mov.u32 %r_g, %ctaid.y;".into());
+    body.push("mul.wide.u32 %rd_sum_g, %r_N, %r_K;".into());
+    body.push("cvt.u64.u32 %rd_ep_off, %r_g;".into());
+    body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_sum_g;".into());
+    body.push("shl.b64 %rd_sum_g, %rd_ep_off, 2;".into());
+    body.push("add.u64 %rd_sums_g, %rd_sums, %rd_sum_g;".into());
+    if out_eb > 1 {
+        body.push(format!("mul.lo.u64 %rd_ep_off, %rd_ep_off, {out_eb};"));
+    }
+    body.push("add.u64 %rd_dw_g, %rd_dw, %rd_ep_off;".into());
+    if req.accumulate {
+        body.push("add.u64 %rd_acc_g, %rd_acc_in, %rd_ep_off;".into());
+    }
+    if scales.has_b_column_scales {
+        body.push("mul.wide.u32 %rd_ep_off, %r_g, %r_K;".into());
+        body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
+        body.push("add.u64 %rd_b_col_s, %rd_b_col_all, %rd_ep_off;".into());
+    }
+    let b_col_ptr = scales.has_b_column_scales.then_some("%rd_b_col_s");
+    body.push("mov.u32 %r_col, %tid.x;".into());
+    body.push("L_TF_COL:".into());
+    body.push("setp.ge.u32 %p_oob, %r_col, %r_K;".into());
+    body.push("@%p_oob bra L_TF_EXIT;".into());
+    body.push("mul.wide.u32 %rd_ep_off, %r_row, %r_K;".into());
+    body.push("cvt.u64.u32 %rd_ep_ptr, %r_col;".into());
+    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+    body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
+    body.push("add.u64 %rd_sum_ptr, %rd_sums_g, %rd_ep_off;".into());
+    body.push("ld.global.f32 %f0, [%rd_sum_ptr];".into());
+    emit_apply_epilogue_input_scales_f32(&mut body, "%f0", "%r_col", scales, b_col_ptr);
+    let out = tgmm_element(&mut body, hooked.as_ref(), "%f0", "%r_row", "%r_col", req.accurate);
+    emit_tgmm_store_elem(&mut body, &out, "%r_row", "%r_col", req.output_dtype, req.accumulate, 1, "L_TF_ST");
+    body.push(format!("add.u32 %r_col, %r_col, {threads};"));
+    body.push("bra L_TF_COL;".into());
+    body.push("L_TF_EXIT:".into());
+    body.push("ret;".into());
+
+    let reg_decls = vec![
+        PtxRegDecl::named(PtxType::Pred, &["%p_oob"]),
+        PtxRegDecl::named(PtxType::U16, &["%uh0"]),
+        PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
+        PtxRegDecl::named(PtxType::B32, &["%b_qf16x2"]),
+        PtxRegDecl::named(PtxType::U32, &["%r_G", "%r_N", "%r_K", "%r_g", "%r_row", "%r_col", "%r_cvt"]),
+        PtxRegDecl::named(
+            PtxType::U64,
+            &[
+                "%rd_sums", "%rd_sums_g", "%rd_sum_g", "%rd_sum_ptr", "%rd_dw", "%rd_dw_g",
+                "%rd_acc_in", "%rd_acc_g", "%rd_b_col_all", "%rd_b_col_s",
+                "%rd_ep_off", "%rd_ep_ptr",
+            ],
+        ),
+        PtxRegDecl::named(PtxType::F32, &["%f0", "%f_ab_ts", "%f_ep_tmp", "%f_ep_tmp2"]),
+    ];
+    PtxKernel {
+        name: kernel_name,
+        params,
+        directives: KernelDirectives {
+            reqntid: Some([threads, 1, 1]),
+            maxntid: None,
+            minnctapersm: Some(1),
+            reqnctapercluster: None,
+        },
+        extern_shared_sym: None,
+        reg_decls,
+        body: body.into(),
+    }
 }

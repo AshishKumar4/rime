@@ -173,7 +173,7 @@ fn products_that_share_an_operand_are_exact() {
         num_outputs: 3,
         m: m as u32,
         k: K as u32,
-        n_dims: widths.map(|width| width as u32),
+        n_dims: widths.iter().map(|&width| width as u32).collect(),
         has_bias: false,
         uses_pdl: false,
     });

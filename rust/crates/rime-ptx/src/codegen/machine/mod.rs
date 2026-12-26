@@ -36,7 +36,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
 pub(crate) use affine::{
-    AffineScope, AxisSizeBound, ScratchSizeBound, ScratchTarget, only_reduces_into, verify_affine_scratch_coverage,
+    AffineError, AffineScope, AxisSizeBound, ScratchSizeBound, ScratchTarget, effective_dim_rule,
+    only_reduces_into, verify_affine_scratch_coverage, verify_affine_scratch_coverage_classified,
+    verify_reduction_bounds_sound,
 };
 pub(crate) use followers::{Run, Watch};
 use followers::{Followers, Reach};
@@ -1412,6 +1414,22 @@ pub(crate) struct Launch {
     pub(crate) turns: u64,
 }
 
+/// Extracts element `elem` at `byte_offset + elem * ty.bytes()` of a little-endian scalar parameter
+/// word for `ld.param[.v2|.v4].<ty>` (PTX ISA 9.7.10.8).
+pub(crate) fn extract_param_elem(word: u64, ty: PtxType, byte_offset: i64, elem: usize) -> Option<u64> {
+    let bytes = ty.bytes();
+    if !matches!(bytes, 1 | 2 | 4 | 8) || byte_offset < 0 {
+        return None;
+    }
+    let off = u32::try_from(byte_offset).ok()?.checked_add((elem as u32).checked_mul(bytes)?)?;
+    if off.checked_add(bytes)? > 8 {
+        return None;
+    }
+    let shifted = word >> (off * 8);
+    let mask = if bytes == 8 { u64::MAX } else { (1u64 << (bytes * 8)) - 1 };
+    Some(shifted & mask)
+}
+
 impl Launch {
     /// Steps after which one warp of the launch counts as looping forever, so that a kernel that never exits is
     /// reported: as many as its program has statements, once more than the words of memory the launch holds and the
@@ -1424,11 +1442,15 @@ impl Launch {
     }
 
     /// What `ld.param` reads of parameter `index`.
-    fn param(&self, index: usize) -> Option<u64> {
+    fn param_elem(&self, index: usize, ty: PtxType, byte_offset: i64, elem: usize) -> Option<u64> {
         match self.params.get(index)?.1 {
-            ParamValue::Word(word) => Some(word),
-            ParamValue::Buffer { buffer, offset } => Some(buffer_address(buffer) + self.buffers[buffer].first + offset),
-            ParamValue::TensorMap(..) => None,
+            ParamValue::Word(word) => extract_param_elem(word, ty, byte_offset, elem),
+            ParamValue::Buffer { buffer, offset }
+                if elem == 0 && byte_offset == 0 && ty.bytes() == 8 =>
+            {
+                Some(buffer_address(buffer) + self.buffers[buffer].first + offset)
+            }
+            _ => None,
         }
     }
 
@@ -4668,7 +4690,7 @@ impl<'a> Machine<'a> {
                 }
                 self.followers.same(warp, *dst, mask);
             }
-            PtxInst::Load { space: Space::Param, dst, addr, .. } => {
+            PtxInst::Load { space: Space::Param, ty, dst, addr } => {
                 let mut left = mask;
                 while left != 0 {
                     let lane = left.trailing_zeros() as usize;
@@ -4676,11 +4698,19 @@ impl<'a> Machine<'a> {
                     let group = if same { left } else { 1 << lane };
                     let at = self.known_operand((c, w, lane), &addr.base, "a parameter address")?;
                     let index = ((at ^ PARAM_BASE) >> PARAM_SHIFT) as usize;
-                    let val = self.launch.param(index).filter(|_| addr.offset == 0);
-                    let val = val.ok_or("reads a parameter that is not a scalar")?;
-                    self.ctas[c].warps[w].regs.fill(dst[0], group, Val::known(val));
-                    if self.followers.on != 0 {
-                        self.followers.load_param(warp, dst[0], group, index);
+                    let mut vals = Vec::with_capacity(dst.len());
+                    for elem in 0..dst.len() {
+                        let val = self
+                            .launch
+                            .param_elem(index, *ty, addr.offset, elem)
+                            .ok_or("reads a parameter that is not a scalar")?;
+                        vals.push(val);
+                    }
+                    for (elem, (&d, val)) in dst.iter().zip(vals).enumerate() {
+                        self.ctas[c].warps[w].regs.fill(d, group, Val::known(val));
+                        if self.followers.on != 0 {
+                            self.followers.load_param(warp, d, group, index, *ty, addr.offset, elem);
+                        }
                     }
                     left &= !group;
                 }

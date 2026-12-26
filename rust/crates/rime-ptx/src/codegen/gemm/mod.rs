@@ -37,9 +37,9 @@ pub use epilogue::{
 };
 pub use grouped::{
     GroupedCall, GroupedGemmSpec, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_called, emit_grouped_gmm_ptx_with_facts,
-    emit_grouped_tgmm_ptx, emit_grouped_tgmm_ptx_called, emit_grouped_tgmm_ptx_overwrite,
+    emit_grouped_tgmm_pair, emit_grouped_tgmm_ptx, emit_grouped_tgmm_ptx_called, emit_grouped_tgmm_ptx_overwrite,
     emit_grouped_tgmm_ptx_with_facts, plan_grouped_gmm_called, plan_grouped_gmm_with_facts, plan_grouped_tgmm_called,
-    plan_grouped_tgmm_with_facts,
+    plan_grouped_tgmm_pair, plan_grouped_tgmm_with_facts,
 };
 pub use linear_ce::{
     LinearCeSpec, emit_linear_ce_fwd_ptx, emit_linear_ce_fwd_ptx_with_facts,
@@ -12232,14 +12232,14 @@ mod tests {
             num_outputs: 2,
             m: 128,
             k: 128,
-            n_dims: [128, 128, 0],
+            n_dims: vec![128, 128],
             has_bias: true,
             uses_pdl: false,
         };
         assert_planned_gemm_matches_emitted(
             "chained_gemm",
-            &plan_chained_gemm_with_facts(chained_spec, facts).unwrap(),
-            &emit_chained_gemm_ptx_with_facts(chained_spec, facts).unwrap(),
+            &plan_chained_gemm_with_facts(&chained_spec, facts).unwrap(),
+            &emit_chained_gemm_ptx_with_facts(&chained_spec, facts).unwrap(),
         );
 
         let batched_spec = BatchedGemmSpec {
@@ -12889,6 +12889,401 @@ mod tests {
             let secs = gemm_plan_seconds(&req, &p, &sm90, GemmReads::NONE).unwrap();
             assert!(secs.is_some_and(|v| v > 0.0), "{kind:?} should be priced: {secs:?}");
         }
+    }
+
+    #[test]
+    fn hooked_tgmm_split_pair_behavioral_ptx_eval() {
+        use crate::codegen::abi::FormalParamRole;
+        use crate::codegen::gemm::grouped::{
+            emit_grouped_tgmm_pair, plan_grouped_tgmm_called, plan_grouped_tgmm_pair,
+        };
+        use crate::codegen::gemm::hooked::Hooks;
+        use crate::codegen::hooks::{Axis, Binary, Builder, Dtype, Index};
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, run_ptx_grid_3d,
+        };
+        use crate::codegen::tma::{BufferContract, BufferDType};
+
+        let sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let sm100 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let (g, m, n, k) = (2usize, 256usize, 128usize, 128usize);
+
+        let mut b = Builder::new(1);
+        let lane = b.lane(0).unwrap();
+        let half = b.constant(0.5).unwrap();
+        let scaled = b.binary(Binary::Mul, lane, half).unwrap();
+        let side = b
+            .side(Dtype::Bf16, Index { group: true, row: Axis::EACH, col: Axis::EACH })
+            .unwrap();
+        let sum = b.binary(Binary::Add, scaled, side).unwrap();
+        b.output(sum, Dtype::Bf16).unwrap();
+        let ep = b.finish().unwrap();
+        let hooks = Hooks { epilogue: Some(&ep), ..Hooks::default() };
+
+        let make_spec = |target_sm: TargetSm, splits: u32| GroupedGemmSpec {
+            target_sm,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedTgmm,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                gather_mode: GemmGatherMode::None,
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+                groups: g as u32,
+                accumulate: false,
+                tiled_scales: false,
+                persistent: true,
+                uses_pdl: false,
+                uses_clc: false,
+                accurate: false,
+                requested_tile_m: 128,
+                requested_tile_n: 128,
+                requested_tile_k: 64,
+                requested_stages: 2,
+                requested_splits: splits,
+            },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+
+        // 1. Single-launch hooked TGMM must explicitly reject requested_splits > 1 instead of
+        //    silently clamping to 1.
+        let err = plan_grouped_tgmm_called(make_spec(TargetSm::Sm90a, 2), sm90, hooks)
+            .expect_err("single-launch hooked TGMM must reject requested_splits > 1");
+        assert!(matches!(err, EmitError::Plan(GemmPlanError::ProgramUnfit)), "{err:?}");
+
+        // 2. Hopper split-finish pair honors requested_splits=2 and evaluates numerically exact.
+        let spec_h = make_spec(TargetSm::Sm90a, 2);
+        let planned_h = plan_grouped_tgmm_pair(spec_h, sm90, hooks)
+            .unwrap()
+            .expect("expected Hopper TGMM split-finish pair");
+        assert_eq!(planned_h.sums.launch_plan.unwrap().splits, 2);
+        assert_eq!(planned_h.scratch_bytes, (g * n * k * 4) as u64);
+
+        let pair_h = emit_grouped_tgmm_pair(spec_h, sm90, hooks)
+            .unwrap()
+            .expect("expected emitted Hopper TGMM split-finish pair");
+        let draw = |count: usize, salt: usize| -> Vec<f32> {
+            (0..count)
+                .map(|i| {
+                    bf16_to_f32(f32_to_bf16(
+                        (((i * (2 * salt + 3) + salt + 1) % 11) as f32 - 5.0) * 0.0625,
+                    ))
+                })
+                .collect()
+        };
+        let dy = draw(m * n, 1);
+        let x = draw(m * k, 2);
+        let side_vals = draw(g * n * k, 3);
+        let offsets: [u32; 3] = [0, 130, m as u32];
+        let mut off_bytes = Vec::with_capacity(12);
+        for v in offsets {
+            off_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let sums = &pair_h.sums;
+        let sums_args = [
+            buf2(BufferDType::Bf16, m as u64, n as u64),
+            buf2(BufferDType::Bf16, m as u64, k as u64),
+            buf1(BufferDType::S32, (g + 1) as u64),
+        ];
+        let sums_grid = sums
+            .formal_abi
+            .eval_launch(TargetSm::Sm90a, &sums_args, &[], &[], None)
+            .unwrap()
+            .grid();
+        let sums_params: Vec<(&str, ParamVal)> = sums.module.kernels[0]
+            .params
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| {
+                let tma = |buf: usize, rows: usize, cols: usize| {
+                    let ex = sums
+                        .formal_abi
+                        .tma_expectations
+                        .iter()
+                        .find(|e| usize::from(e.param_index) == idx)
+                        .unwrap();
+                    ParamVal::Tma2d {
+                        buf,
+                        rows: rows as u32,
+                        cols: cols as u32,
+                        box_rows: ex.box_dim[1],
+                        box_cols: ex.box_dim[0],
+                        elem_bytes: 2,
+                    }
+                };
+                let val = match p.name.as_str() {
+                    "tmap_a" => tma(0, m, n),
+                    "tmap_b" => tma(1, m, k),
+                    "p_dy" => ParamVal::Buf(0),
+                    "p_x" => ParamVal::Buf(1),
+                    "p_offsets" => ParamVal::Buf(2),
+                    "p_dw" => ParamVal::Buf(3),
+                    "p_groups" => ParamVal::U32(g as u32),
+                    "p_n" => ParamVal::U32(n as u32),
+                    "p_k" => ParamVal::U32(k as u32),
+                    "p_m_tok" => ParamVal::U32(m as u32),
+                    "p_m_src" => ParamVal::U32(m as u32),
+                    other => panic!("unexpected sums param {other}"),
+                };
+                (p.name.as_str(), val)
+            })
+            .collect();
+        let sums_out = run_ptx_grid_3d(
+            &sums.ptx_text,
+            sums_grid,
+            sums.threads_per_block,
+            sums.smem_bytes,
+            &sums_params,
+            vec![bf16_bytes(&dy), bf16_bytes(&x), off_bytes, vec![0u8; g * n * k * 4]],
+        );
+
+        let finish = &pair_h.finish;
+        let buf3 = |dt: BufferDType, d0: u64, d1: u64, d2: u64| BufferContract {
+            dtype: dt,
+            rank: 3,
+            dims: [d0, d1, d2, 1, 0],
+        };
+        let finish_args = [
+            sums_args[0],
+            sums_args[1],
+            sums_args[2],
+            buf3(BufferDType::Bf16, g as u64, n as u64, k as u64),
+        ];
+        let finish_rets = [buf3(BufferDType::Bf16, g as u64, n as u64, k as u64)];
+        let finish_grid = finish
+            .formal_abi
+            .eval_launch(TargetSm::Sm90a, &finish_args, &finish_rets, &[], None)
+            .unwrap()
+            .grid();
+        assert_eq!(finish_grid, [n as u32, g as u32, 1]);
+        let finish_params: Vec<(&str, ParamVal)> = finish.module.kernels[0]
+            .params
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| {
+                let val = match finish.formal_abi.param_roles[idx] {
+                    FormalParamRole::Scratch(0) => ParamVal::Buf(0),
+                    FormalParamRole::DeviceRet(0) => ParamVal::Buf(1),
+                    FormalParamRole::DeviceArg(3) => ParamVal::Buf(2),
+                    FormalParamRole::ScalarU32 => match p.name.as_str() {
+                        "p_groups" => ParamVal::U32(g as u32),
+                        "p_n" => ParamVal::U32(n as u32),
+                        "p_k" => ParamVal::U32(k as u32),
+                        other => panic!("unexpected finish scalar param {other}"),
+                    },
+                    other => panic!("unexpected finish param {} ({other:?})", p.name),
+                };
+                (p.name.as_str(), val)
+            })
+            .collect();
+        let finished = run_ptx_grid_3d(
+            &finish.ptx_text,
+            finish_grid,
+            finish.threads_per_block,
+            finish.smem_bytes,
+            &finish_params,
+            vec![
+                sums_out.buffers[3].clone(),
+                vec![0u8; g * n * k * 2],
+                bf16_bytes(&side_vals),
+            ],
+        );
+        let got = read_bf16s(&finished.buffers[1]);
+        let mut max_dot = 0.0f32;
+        for gi in 0..g {
+            let t0 = offsets[gi] as usize;
+            let t1 = offsets[gi + 1] as usize;
+            for r in 0..n {
+                for c in 0..k {
+                    let mut acc = 0.0f64;
+                    for t in t0..t1 {
+                        acc += f64::from(dy[t * n + r]) * f64::from(x[t * k + c]);
+                    }
+                    max_dot = max_dot.max(acc.abs() as f32);
+                    let idx = (gi * n + r) * k + c;
+                    let want = bf16_to_f32(f32_to_bf16((0.5 * acc) as f32 + side_vals[idx]));
+                    assert!(got[idx].is_finite(), "non-finite BF16 output at idx={idx}: {}", got[idx]);
+                    assert_eq!(
+                        f32_to_bf16(got[idx]),
+                        f32_to_bf16(want),
+                        "hooked TGMM split-finish pair BF16 mismatch at ({gi},{r},{c}): got {} vs want {want}",
+                        got[idx]
+                    );
+                }
+            }
+        }
+        assert!(max_dot > 0.25, "test inputs must produce non-trivial products: max_dot={max_dot}");
+
+        // 3. Blackwell tcgen05 split-finish pair also certifies cleanly with requested_splits=2,
+        //    and `FormalKernelAbi` wire encoding round-trips `ScratchFactor::SubArgDim`.
+        let pair_bw = emit_grouped_tgmm_pair(make_spec(TargetSm::Sm100a, 2), sm100, hooks)
+            .unwrap()
+            .expect("expected Blackwell TGMM split-finish pair");
+        assert_eq!(pair_bw.sums.formal_abi.scratch_specs.len(), 1);
+        let wire = crate::codegen::abi::encode_formal_abi(&pair_bw.sums.formal_abi).unwrap();
+        let decoded = crate::codegen::abi::decode_formal_abi(&wire).unwrap();
+        assert_eq!(decoded.scratch_specs, pair_bw.sums.formal_abi.scratch_specs);
+
+        // 4. SM90 F8E4M3 hooked TGMM with `accumulate=true` and `requested_splits=2` must declare
+        //    `%h1` and `%b_qf16x2` in `build_tgmm_finish`, pass IR certification, and accumulate accurately.
+        let mut f8_b = Builder::new(1);
+        let f8_lane = f8_b.lane(0).unwrap();
+        let f8_half = f8_b.constant(0.5).unwrap();
+        let f8_scaled = f8_b.binary(Binary::Mul, f8_lane, f8_half).unwrap();
+        let f8_side = f8_b
+            .side(Dtype::Bf16, Index { group: true, row: Axis::EACH, col: Axis::EACH })
+            .unwrap();
+        let f8_sum = f8_b.binary(Binary::Add, f8_scaled, f8_side).unwrap();
+        f8_b.output(f8_sum, Dtype::F8E4M3).unwrap();
+        let f8_ep = f8_b.finish().unwrap();
+        let f8_hooks = Hooks { epilogue: Some(&f8_ep), ..Hooks::default() };
+        let mut f8_spec = make_spec(TargetSm::Sm90a, 2);
+        f8_spec.req.output_dtype = GemmOutputDType::F8E4M3;
+        f8_spec.req.accumulate = true;
+        let pair_f8 = emit_grouped_tgmm_pair(f8_spec, sm90, f8_hooks)
+            .unwrap()
+            .expect("expected SM90 F8E4M3 accumulate TGMM split-finish pair");
+        let f8_fin = &pair_f8.finish;
+        let f8_fin_args = [
+            sums_args[0],
+            sums_args[1],
+            sums_args[2],
+            buf3(BufferDType::F8E4M3Fn, g as u64, n as u64, k as u64),
+            buf3(BufferDType::Bf16, g as u64, n as u64, k as u64),
+        ];
+        let f8_fin_rets = [buf3(BufferDType::F8E4M3Fn, g as u64, n as u64, k as u64)];
+        let f8_fin_grid = f8_fin
+            .formal_abi
+            .eval_launch(TargetSm::Sm90a, &f8_fin_args, &f8_fin_rets, &[], None)
+            .unwrap()
+            .grid();
+        let acc_f8_bytes = vec![0x38u8; g * n * k]; // +1.0 in E4M3FN
+        let f8_fin_params: Vec<(&str, ParamVal)> = f8_fin.module.kernels[0]
+            .params
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| {
+                let val = match f8_fin.formal_abi.param_roles[idx] {
+                    FormalParamRole::Scratch(0) => ParamVal::Buf(0),
+                    FormalParamRole::DeviceArg(3) => ParamVal::Buf(1),
+                    FormalParamRole::DeviceRet(0) => ParamVal::Buf(2),
+                    FormalParamRole::DeviceArg(4) => ParamVal::Buf(3),
+                    FormalParamRole::ScalarU32 => match p.name.as_str() {
+                        "p_groups" => ParamVal::U32(g as u32),
+                        "p_n" => ParamVal::U32(n as u32),
+                        "p_k" => ParamVal::U32(k as u32),
+                        other => panic!("unexpected f8 finish scalar {other}"),
+                    },
+                    other => panic!("unexpected f8 finish param {} ({other:?})", p.name),
+                };
+                (p.name.as_str(), val)
+            })
+            .collect();
+        let f8_out = run_ptx_grid_3d(
+            &f8_fin.ptx_text,
+            f8_fin_grid,
+            f8_fin.threads_per_block,
+            f8_fin.smem_bytes,
+            &f8_fin_params,
+            vec![
+                sums_out.buffers[3].clone(),
+                acc_f8_bytes,
+                vec![0u8; g * n * k],
+                bf16_bytes(&side_vals),
+            ],
+        );
+        let sums_f32: Vec<f32> = sums_out.buffers[3]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| f32::from_le_bytes(b))
+            .collect();
+        let decode_e4m3fn = |b: u8| -> f32 {
+            let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+            let exp = (b >> 3) & 0x0f;
+            let mant = (b & 0x07) as f32;
+            let mag = if exp == 0 { mant / 512.0 } else { (1.0 + mant / 8.0) * 2.0f32.powi(i32::from(exp) - 7) };
+            sign * mag
+        };
+        for (idx, &got_byte) in f8_out.buffers[2].iter().enumerate() {
+            assert_ne!(got_byte & 0x7f, 0x7f, "unexpected FP8 NaN at idx={idx}");
+            let got_f = decode_e4m3fn(got_byte);
+            let want_f = 0.5 * sums_f32[idx] + side_vals[idx] + 1.0;
+            assert!(
+                (got_f - want_f).abs() <= 0.125 * want_f.abs().max(1.0),
+                "SM90 F8E4M3 accumulate mismatch at idx={idx}: got {got_f} vs want {want_f}"
+            );
+        }
+
+        // 5. Block-quantized outputs (`MxFp8` / `NvFp4`) with an F32 hook (which passes `Hooked::fits`)
+        //    must be rejected by `check_gemm_grouped_caps` before F32 sums rewrite: first prove the
+        //    identical F32 hook succeeds for `GemmOutputDType::F32`, then switch only `output_dtype`.
+        let mut f32_b = Builder::new(1);
+        let f32_lane = f32_b.lane(0).unwrap();
+        let f32_half = f32_b.constant(0.5).unwrap();
+        let f32_scaled = f32_b.binary(Binary::Mul, f32_lane, f32_half).unwrap();
+        let f32_side = f32_b
+            .side(Dtype::Bf16, Index { group: true, row: Axis::EACH, col: Axis::EACH })
+            .unwrap();
+        let f32_sum = f32_b.binary(Binary::Add, f32_scaled, f32_side).unwrap();
+        f32_b.output(f32_sum, Dtype::F32).unwrap();
+        let f32_ep = f32_b.finish().unwrap();
+        let f32_hooks = Hooks { epilogue: Some(&f32_ep), ..Hooks::default() };
+        let mut ok_f32_spec = make_spec(TargetSm::Sm90a, 2);
+        ok_f32_spec.req.output_dtype = GemmOutputDType::F32;
+        assert!(
+            plan_grouped_tgmm_pair(ok_f32_spec, sm90, f32_hooks).unwrap().is_some(),
+            "F32 hook control must succeed for GemmOutputDType::F32"
+        );
+        for bad_out in [GemmOutputDType::MxFp8, GemmOutputDType::NvFp4] {
+            let mut bad_spec = ok_f32_spec;
+            bad_spec.req.output_dtype = bad_out;
+            assert!(
+                plan_grouped_tgmm_pair(bad_spec, sm90, f32_hooks).is_err(),
+                "plan_grouped_tgmm_pair must reject {bad_out:?} even with F32 hook"
+            );
+            assert!(
+                emit_grouped_tgmm_pair(bad_spec, sm90, f32_hooks).is_err(),
+                "emit_grouped_tgmm_pair must reject {bad_out:?} even with F32 hook"
+            );
+        }
+
+        // 6. Non-identity operand mapping: GatheredRows (operand 3 = gather_idx) + epilogue scales
+        //    (4 = a_tscale, 5 = b_col_scales) + acc_in (6) + epilogue side (7) + A read side (8).
+        use crate::codegen::gemm::hooked::{Read, Stored};
+        let mut rb = Builder::new(1);
+        let ra = rb.lane(0).unwrap();
+        let rs = rb.side(Dtype::Bf16, Index::ELEMENT).unwrap();
+        let rv = rb.binary(Binary::Add, ra, rs).unwrap();
+        rb.output(rv, Dtype::Bf16).unwrap();
+        let read_prog = rb.finish().unwrap();
+        let mut map_spec = make_spec(TargetSm::Sm90a, 2);
+        map_spec.req.gather_mode = GemmGatherMode::GatheredRows;
+        map_spec.req.accumulate = true;
+        map_spec.epilogue_scales = GemmEpilogueScales {
+            has_a_tensor_scale: true,
+            has_b_tensor_scale: false,
+            has_b_column_scales: true,
+            has_out_tensor_scale_buf: false,
+        };
+        let mapped_hooks = Hooks {
+            epilogue: Some(&ep),
+            a: Some(Read { stored: Stored::Elements(MmaDType::Bf16), program: &read_prog }),
+            b: None,
+        };
+        let mapped_pair = emit_grouped_tgmm_pair(map_spec, sm90, mapped_hooks)
+            .unwrap()
+            .expect("expected gathered + scaled + hooked TGMM split-finish pair");
+        assert_eq!(mapped_pair.sums_operands, vec![0, 1, 2, 3, 8]);
+        assert_eq!(mapped_pair.finish_operands, vec![0, 1, 2, 4, 5, 6, 7]);
     }
 
     #[test]
