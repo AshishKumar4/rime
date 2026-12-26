@@ -3668,8 +3668,9 @@ private theorem check_prefill_caps_spec
           cases b1
           · simp only [Bool.false_eq_true, ↓reduceIte]
             step as ⟨b2, hb2⟩
-            simp [walksKeys, hb1, hb2]
-          · simp [walksKeys, hb1]
+            simp only [WP.spec_ok, walksKeys, ← hb1, ← hb2]
+            cases b2 <;> decide
+          · simp only [↓reduceIte, WP.spec_ok, walksKeys, ← hb1, Bool.not_true, Bool.and_false, Bool.false_and]
       intro walks hwalks
       have hgy :
           (if walks = true then ok req.num_kv_heads else ok req.num_q_heads) ⦃ h =>
@@ -5059,9 +5060,8 @@ private theorem prefill_ring_stages_spec (req : codegen.attention.plan.Attention
     cases is_bwd
     · simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]
       step*
-    · simp only [↓reduceIte, bind_ok]
+    · simp only [↓reduceIte]
       step as ⟨_, _⟩
-      simp only [bind_ok]
       step*
 
 /-- A tile found with `stages` stages keeps its rows and keys deepened (`deepen_prefill`): at least one stage, and a legal
