@@ -1414,5 +1414,248 @@ mod tests {
         let (_, gout) = gmmg.push_node(Op::Convert, vec![gsilu[0]], vec![Shape::new(FusionDtype::Bf16, [128, 256])]);
         gmmg.outputs = vec![gout[0]];
         assert_plans_and_compiles(&gmmg, "rime.grouped_gmm");
+
+        // 2g. Post-SPMD whole `rime.row_norm_fwd` split across all 6 producer shapes:
+        // dense bf16, f32-master B, grouped experts, in-graph training (`stat_is_inv=true`),
+        // escaped-`msq` training (`emit_msq=true`), and HC `residual="injected"` fan-out into
+        // both `down+inject` `rime.gemm` and `rime.gated_read(streams_prologue=...)`.
+        let assert_all_plan_and_compile = |graph: &Graph, want_names: &[&str]| -> RewritePlan {
+            let plan = rewrite_graph_admitted(graph, target, &RewriteOptions::default())
+                .expect("rms split rewrite");
+            for &name in want_names {
+                assert!(
+                    plan.replacements.iter().any(|r| r.composite_name == name),
+                    "expected replacement {name}, got {:?}",
+                    plan.replacements.iter().map(|r| &r.composite_name).collect::<Vec<_>>()
+                );
+            }
+            for rep in &plan.replacements {
+                let plan_resp = plan_replacement(target, rep).expect("rms split replacement must plan");
+                #[cfg(not(miri))]
+                {
+                    let creq = CompileKernelRequest {
+                        target,
+                        backend_config: plan_resp.backend_config,
+                        operands: rep
+                            .operands
+                            .iter()
+                            .map(|s| TensorDesc {
+                                dtype: fusion_dtype_to_wire(s.dtype).unwrap(),
+                                dims: s.composite_dims.clone(),
+                                minor_to_major: row_major_layout(s.composite_dims.len()),
+                            })
+                            .collect(),
+                        results: rep
+                            .results
+                            .iter()
+                            .map(|s| TensorDesc {
+                                dtype: fusion_dtype_to_wire(s.dtype).unwrap(),
+                                dims: s.composite_dims.clone(),
+                                minor_to_major: row_major_layout(s.composite_dims.len()),
+                            })
+                            .collect(),
+                        output_aliases: Vec::new(),
+                        ptxas_path: None,
+                        scratch_dir: None,
+                    };
+                    let compiled = compile_kernel(&creq)
+                        .expect("rms split replacement must compile cleanly to certified PTX");
+                    assert!(!compiled.launches.is_empty());
+                }
+            }
+            plan
+        };
+
+        // (i) Dense bf16 + f32-master B + grouped experts + in-graph training + escaped-msq.
+        for kind in ["dense", "master", "experts", "train", "train_escaped"] {
+            let mut g = Graph::default();
+            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
+            let (_, sc) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [1024])]);
+            let (_, norm_res) = g.push_node(
+                Op::Composite {
+                    name: "rime.row_norm_fwd".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                        ("after_cast".into(), AttrVal::Bool(true)),
+                        ("eps".into(), AttrVal::F64(1e-6)),
+                    ],
+                },
+                vec![x[0], sc[0]],
+                vec![
+                    Shape::new(FusionDtype::Bf16, [512, 1024]),
+                    Shape::new(FusionDtype::F32, [512]),
+                ],
+            );
+            let y_val = norm_res[0];
+            let msq_val = norm_res[1];
+            match kind {
+                "dense" => {
+                    let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1536])]);
+                    let (_, out) = g.push_node(
+                        Op::Composite {
+                            name: "rime.gemm".into(),
+                            version: 1,
+                            attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
+                        },
+                        vec![y_val, w[0]],
+                        vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
+                    );
+                    g.outputs = vec![out[0]];
+                    let p = assert_all_plan_and_compile(&g, &["rime.row_norm_fwd", "rime.gemm"]);
+                    assert!(p.replacements[0].attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("stats_only".into())));
+                    assert!(!p.replacements[0].attrs.iter().any(|(k, _)| k == "emit_msq"));
+                    assert_eq!(p.replacements[1].operands.len(), 4);
+                }
+                "master" => {
+                    let (_, wf) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::F32, [1024, 1536])]);
+                    let (_, wb) = g.push_node(Op::Convert, vec![wf[0]], vec![Shape::new(FusionDtype::Bf16, [1024, 1536])]);
+                    let (_, out) = g.push_node(
+                        Op::Composite {
+                            name: "rime.gemm".into(),
+                            version: 1,
+                            attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
+                        },
+                        vec![y_val, wb[0]],
+                        vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
+                    );
+                    g.outputs = vec![out[0]];
+                    let p = assert_all_plan_and_compile(&g, &["rime.row_norm_fwd", "rime.gemm"]);
+                    assert!(p.replacements[1].attrs.iter().any(|(k, _)| k == "prologue_a"));
+                    assert!(p.replacements[1].attrs.iter().any(|(k, _)| k == "prologue_b"));
+                }
+                "experts" => {
+                    let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 1024, 1536])]);
+                    let (_, offs) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::S32, [5])]);
+                    let (_, out) = g.push_node(
+                        Op::Composite {
+                            name: "rime.grouped_gmm".into(),
+                            version: 1,
+                            attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
+                        },
+                        vec![y_val, w[0], offs[0]],
+                        vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
+                    );
+                    g.outputs = vec![out[0]];
+                    let p = assert_all_plan_and_compile(&g, &["rime.row_norm_fwd", "rime.grouped_gmm"]);
+                    assert_eq!(p.replacements[1].operands.len(), 5);
+                }
+                "train" => {
+                    let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1536])]);
+                    let (_, dy) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
+                    let (_, out) = g.push_node(
+                        Op::Composite {
+                            name: "rime.gemm".into(),
+                            version: 1,
+                            attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
+                        },
+                        vec![y_val, w[0]],
+                        vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
+                    );
+                    let (_, msq_2d) = g.push_node(Op::Reshape, vec![msq_val], vec![Shape::new(FusionDtype::F32, [2, 256])]);
+                    let (_, msq_1d) = g.push_node(Op::Reshape, vec![msq_2d[0]], vec![Shape::new(FusionDtype::F32, [512])]);
+                    let (_, bwd) = g.push_node(
+                        Op::Composite {
+                            name: "rime.row_norm_bwd".into(),
+                            version: 1,
+                            attrs: vec![
+                                ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                                ("after_cast".into(), AttrVal::Bool(true)),
+                                ("eps".into(), AttrVal::F64(1e-6)),
+                            ],
+                        },
+                        vec![x[0], dy[0], msq_1d[0], sc[0]],
+                        vec![
+                            Shape::new(FusionDtype::Bf16, [512, 1024]),
+                            Shape::new(FusionDtype::F32, [128, 1024]),
+                        ],
+                    );
+                    g.outputs = vec![out[0], bwd[0], bwd[1]];
+                    let p = assert_all_plan_and_compile(
+                        &g,
+                        &["rime.row_norm_fwd", "rime.gemm", "rime.row_norm_bwd"],
+                    );
+                    assert!(p.replacements[2].attrs.iter().any(|(k, v)| k == "stat_is_inv" && *v == AttrVal::Bool(true)));
+                }
+                "train_escaped" => {
+                    let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1536])]);
+                    let (_, out) = g.push_node(
+                        Op::Composite {
+                            name: "rime.gemm".into(),
+                            version: 1,
+                            attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
+                        },
+                        vec![y_val, w[0]],
+                        vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
+                    );
+                    g.outputs = vec![out[0], msq_val];
+                    let p = assert_all_plan_and_compile(&g, &["rime.row_norm_fwd", "rime.gemm"]);
+                    assert!(p.replacements[0].attrs.iter().any(|(k, v)| k == "emit_msq" && *v == AttrVal::Bool(true)));
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        // (ii) HC `GatedResidual` fan-out: `row_norm_fwd(residual="injected", weight_offset=true,
+        // weight_period=4)` -> shared reshape `[2048, 2048] -> [512, 8192]` feeding BOTH
+        // `down+inject` `rime.gemm` AND `rime.gated_read`.
+        let mut hcg = Graph::default();
+        let (_, hc_x) = hcg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [2048, 2048])]);
+        let (_, hc_w) = hcg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 2048])]);
+        let (_, hc_br) = hcg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 2048])]);
+        let (_, hc_inj) = hcg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::F32, [2048])]);
+        let (_, hc_dw) = hcg.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::Bf16, [8192, 260])]);
+        let (_, hc_up) = hcg.push_node(Op::Parameter(5), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 8192])]);
+        let (_, hc_norm) = hcg.push_node(
+            Op::Composite {
+                name: "rime.row_norm_fwd".into(),
+                version: 1,
+                attrs: vec![
+                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                    ("residual".into(), AttrVal::Str("injected".into())),
+                    ("weight_offset".into(), AttrVal::Bool(true)),
+                    ("weight_period".into(), AttrVal::I64(4)),
+                    ("inject_group_size".into(), AttrVal::I64(4)),
+                    ("eps".into(), AttrVal::F64(1e-6)),
+                ],
+            },
+            vec![hc_x[0], hc_w[0], hc_br[0], hc_inj[0]],
+            vec![
+                Shape::new(FusionDtype::Bf16, [2048, 2048]),
+                Shape::new(FusionDtype::Bf16, [2048, 2048]),
+                Shape::new(FusionDtype::F32, [2048]),
+            ],
+        );
+        let (_, hc_flat) = hcg.push_node(Op::Reshape, vec![hc_norm[0]], vec![Shape::new(FusionDtype::Bf16, [512, 8192])]);
+        let (_, hc_down) = hcg.push_node(
+            Op::Composite {
+                name: "rime.gemm".into(),
+                version: 1,
+                attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
+            },
+            vec![hc_flat[0], hc_dw[0]],
+            vec![Shape::new(FusionDtype::Bf16, [512, 260])],
+        );
+        let (_, hc_read) = hcg.push_node(
+            Op::Composite {
+                name: "rime.gated_read".into(),
+                version: 1,
+                attrs: vec![
+                    ("ways".into(), AttrVal::I64(4)),
+                    ("backward".into(), AttrVal::Bool(false)),
+                ],
+            },
+            vec![hc_up[0], hc_flat[0]],
+            vec![Shape::new(FusionDtype::Bf16, [512, 2048])],
+        );
+        hcg.outputs = vec![hc_down[0], hc_read[0], hc_norm[1]];
+        let hc_plan = assert_all_plan_and_compile(
+            &hcg,
+            &["rime.row_norm_fwd", "rime.gemm", "rime.gated_read"],
+        );
+        assert_eq!(hc_plan.replacements.len(), 3);
+        assert!(hc_plan.replacements[2].attrs.iter().any(|(k, _)| k == "streams_prologue"));
+        assert!(hc_plan.replacements[1].operands.iter().any(|s| s.composite_dims == [512, 4]));
+        assert!(hc_plan.replacements[2].operands.iter().any(|s| s.composite_dims == [512, 4]));
     }
 }

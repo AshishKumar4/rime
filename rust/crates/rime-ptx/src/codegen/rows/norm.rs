@@ -101,6 +101,9 @@ pub struct RowNormOperands<'a> {
     pub branch_dtype: Option<ReductionIoDType>,
     /// Forward only: caller supplies pre-computed per-row `sum(x^2)` (`f32[R]`), skipping Pass 1.
     pub has_total: bool,
+    /// Forward stats-only RMSNorm only: write `msq = mean(x^2) + eps` instead of `inv_rms`
+    /// so escaped forward residuals stay bit-identical when `y` is absorbed into consumers.
+    pub emit_msq: bool,
     /// Backward full RMSNorm only: `p_stat0` holds forward `inv_rms = rsqrt(msq)` (e.g. from
     /// `row_norm_fwd(epilogue="stats_only")`) instead of `msq`, skipping `rsqrt`/`rcp`.
     pub stat_is_inv: bool,
@@ -167,6 +170,13 @@ fn validate_row_norm_operands(
             || !matches!(spec.residual, ResidualMode::None)
             || spec.gate_form.is_gate_first()
             || !matches!(spec.epilogue, RowNormEpilogue::Plain))
+    {
+        return Err(RowSpecError::InvalidChainConfig);
+    }
+    if ops.emit_msq
+        && (backward
+            || !matches!(spec.kind, RowNormKind::RmsNorm)
+            || !matches!(spec.epilogue, RowNormEpilogue::StatsOnly))
     {
         return Err(RowSpecError::InvalidChainConfig);
     }
@@ -335,6 +345,9 @@ fn norm_kernel_name(
     }
     if ops.has_total {
         ext.push_str("_tot");
+    }
+    if ops.emit_msq {
+        ext.push_str("_msq");
     }
     if ops.stat_is_inv {
         ext.push_str("_sinv");
@@ -1245,7 +1258,7 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
         body.push("st.global.f32 [%rd_optr], %f_mean;".into());
         body.push("add.u64 %rd_optr, %rd_stat1, %rd_stat_off;".into());
         body.push("st.global.f32 [%rd_optr], %f_msq;".into());
-    } else if is_stats_only {
+    } else if is_stats_only && !ops.emit_msq {
         body.push("st.global.f32 [%rd_optr], %f_inv;".into());
     } else {
         body.push("st.global.f32 [%rd_optr], %f_msq;".into());

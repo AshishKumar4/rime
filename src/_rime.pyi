@@ -2542,6 +2542,7 @@ def codegen_emit_row_norm_ptx(
     gate_dtype: str | None = None,
     branch_dtype: str | None = None,
     has_total: bool = False,
+    emit_msq: bool = False,
     stat_is_inv: bool = False,
     epilogue_hook: str | None = None,
     hook: str | None = None,
@@ -2633,6 +2634,7 @@ def codegen_emit_gated_read_ptx(
     uses_pdl: bool = False,
     threads_per_block: int = 0,
     row_width_hint: int = 2048,
+    streams_prologue: str | None = None,
     hook: str | None = None,
     hook_outs: str | None = None,
 ) -> GeneratedKernelDict: ...

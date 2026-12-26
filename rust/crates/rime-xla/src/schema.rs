@@ -272,6 +272,7 @@ const ROW_NORM_ATTRS: &[AttrSpec] = &[
     opt_u32("inject_group_size", 1),
     opt_bool("has_stream_cotangent", false),
     opt_bool("has_total", false),
+    opt_bool("emit_msq", false),
     opt_str_none("hook", &[]),
     opt_f64("eps", 1e-6),
     opt_bool("accurate", false),
@@ -381,6 +382,7 @@ const GATED_READ_ATTRS: &[AttrSpec] = &[
     req_bool("backward"),
     opt_u32("run_cols", 0),
     opt_bool("has_other", false),
+    opt_str_none("streams_prologue", &[]),
     opt_str_none("hook", &[]),
     opt_str_none("hook_outs", &[]),
     opt_bool("accurate", false),
@@ -1110,6 +1112,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         operands: &[
             req_slot("up"),
             req_slot("streams"),
+            opt_slot("streams_prologue_sides", "!backward && streams_prologue != none"),
             opt_slot("d_read", "backward"),
             opt_slot("other", "backward && has_other"),
             opt_slot("hook_sides", "backward && hook != none"),

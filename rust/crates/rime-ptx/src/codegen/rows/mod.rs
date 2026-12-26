@@ -31,7 +31,7 @@ pub use chain::{
     plan_row_chain_with_facts, validate_row_chain_ops,
 };
 pub use gated_read::{
-    GatedReadSpec, emit_gated_read_ptx_with_facts, plan_gated_read_with_facts,
+    GatedReadHooks, GatedReadSpec, emit_gated_read_ptx_with_facts, plan_gated_read_with_facts,
 };
 pub use hooked::{CollapsedHookOut, CollapsedHooks};
 pub use norm::{
@@ -3898,6 +3898,143 @@ mod tests {
         )
         .is_err());
         assert!(emit_row_norm_bwd_ptx_with_operands(base, inv_ops, facts).is_err());
+
+        // 6. StatsOnly forward with `emit_msq=true` stores exact `mean(x^2) + eps` (not `inv_rms`)
+        //    so escaped forward residuals stay bit-identical when `y` is absorbed into consumers.
+        let msq_ops = RowNormOperands { emit_msq: true, ..Default::default() };
+        let fwd_msq = emit_row_norm_fwd_ptx_with_operands(base, msq_ops, facts).unwrap();
+        assert!(fwd_msq.symbol.contains("_msq"));
+        let res_msq = run_ptx_grid(
+            &fwd_msq.ptx_text,
+            [rows as u32, 1],
+            fwd_msq.threads_per_block,
+            fwd_msq.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_stat0", ParamVal::Buf(1)),
+                ("p_rows", ParamVal::U32(rows as u32)),
+                ("p_cols", ParamVal::U32(cols as u32)),
+                ("p_eps", ParamVal::U32(eps.to_bits())),
+            ],
+            vec![bf16_bytes(&x), vec![0u8; rows * 4]],
+        );
+        let got_msq = read_f32s(&res_msq.buffers[1]);
+        for r in 0..rows {
+            let mut sum_sq = 0.0f64;
+            for c in 0..cols {
+                let xv = x[r * cols + c] as f64;
+                sum_sq += xv * xv;
+            }
+            let exp_msq = sum_sq / (cols as f64) + (eps as f64);
+            assert!(
+                (got_msq[r] as f64 - exp_msq).abs() <= 1e-4 * exp_msq.max(1.0),
+                "emit_msq[{r}]: got {} exp {exp_msq}",
+                got_msq[r]
+            );
+        }
+        assert!(emit_row_norm_fwd_ptx_with_operands(full_spec, msq_ops, facts).is_err());
+        assert!(emit_row_norm_bwd_ptx_with_operands(base, msq_ops, facts).is_err());
+
+        // 7. Forward `gated_read` with `streams_prologue` absorbing grouped RMSNorm (`inv: [R, 4]`
+        //    via `Axis::Block(cols)` + offset `scale: [4 * cols]` via `Axis::EACH`) matches f64.
+        use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index};
+        let gr_rows = 2usize;
+        let gr_ways = 4usize;
+        let gr_cols = 16usize;
+        let gr_wcols = gr_ways * gr_cols;
+        let mut hb = Builder::new(1);
+        let lane0 = hb.lane(0).unwrap();
+        let inv_side = hb
+            .side(
+                HookDtype::F32,
+                Index { group: false, row: Axis::EACH, col: Axis::Block(gr_cols as u16) },
+            )
+            .unwrap();
+        let sc_side = hb
+            .side(
+                HookDtype::Bf16,
+                Index { group: false, row: Axis::Broadcast, col: Axis::EACH },
+            )
+            .unwrap();
+        let one = hb.constant(1.0).unwrap();
+        let sc_add = hb.binary(Binary::Add, sc_side, one).unwrap();
+        let sc_p1 = hb.round(HookDtype::Bf16, sc_add).unwrap();
+        let x_inv = hb.binary(Binary::Mul, lane0, inv_side).unwrap();
+        let normed = hb.binary(Binary::Mul, x_inv, sc_p1).unwrap();
+        hb.output(normed, HookDtype::Bf16).unwrap();
+        let gr_prog = hb.finish().unwrap();
+        let gr_spec = GatedReadSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            up_dtype: ReductionIoDType::Bf16,
+            out_dtype: ReductionIoDType::Bf16,
+            ways: gr_ways as u32,
+            run_cols: 0,
+            backward: false,
+            has_other: false,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 64,
+            row_width_hint: gr_cols as u32,
+        };
+        let gr_kern = emit_gated_read_ptx_with_facts(
+            gr_spec,
+            GatedReadHooks { streams_prologue: Some(&gr_prog), cotangent: None },
+            facts,
+        )
+        .unwrap();
+        let gr_up: Vec<f32> = (0..gr_rows * gr_wcols)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 11 + 3) % 29) as f32 - 14.0) * 0.1)))
+            .collect();
+        let gr_st: Vec<f32> = (0..gr_rows * gr_wcols)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 7 + 5) % 23) as f32 - 11.0) * 0.12)))
+            .collect();
+        let gr_inv: Vec<f32> = (0..gr_rows * gr_ways).map(|i| 0.5 + 0.15 * (i as f32)).collect();
+        let gr_sc: Vec<f32> = (0..gr_wcols)
+            .map(|i| bf16_to_f32(f32_to_bf16(((i % 9) as f32 - 4.0) * 0.08)))
+            .collect();
+        let gr_inv_bytes: Vec<u8> = gr_inv.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let gr_res = run_ptx_grid(
+            &gr_kern.ptx_text,
+            [gr_rows as u32, 1],
+            gr_kern.threads_per_block,
+            gr_kern.smem_bytes,
+            &[
+                ("p_up", ParamVal::Buf(0)),
+                ("p_streams", ParamVal::Buf(1)),
+                ("p_hook_a0", ParamVal::Buf(2)),
+                ("p_hook_a1", ParamVal::Buf(3)),
+                ("p_out", ParamVal::Buf(4)),
+                ("p_rows", ParamVal::U32(gr_rows as u32)),
+                ("p_cols", ParamVal::U32(gr_cols as u32)),
+            ],
+            vec![
+                bf16_bytes(&gr_up),
+                bf16_bytes(&gr_st),
+                gr_inv_bytes,
+                bf16_bytes(&gr_sc),
+                vec![0u8; gr_rows * gr_cols * 2],
+            ],
+        );
+        let got_gr = read_bf16s(&gr_res.buffers[4]);
+        for r in 0..gr_rows {
+            for c in 0..gr_cols {
+                let mut acc = 0.0f64;
+                for s in 0..gr_ways {
+                    let idx = r * gr_wcols + s * gr_cols + c;
+                    let g = 1.0 / (1.0 + (-gr_up[idx] as f64).exp());
+                    let st_n = (gr_st[idx] as f64) * (gr_inv[r * gr_ways + s] as f64)
+                        * (1.0 + gr_sc[s * gr_cols + c] as f64);
+                    acc += g * st_n;
+                }
+                let exp = acc / (gr_ways as f64);
+                assert!(
+                    (got_gr[r * gr_cols + c] as f64 - exp).abs() <= 2e-2 * exp.abs().max(1.0),
+                    "gated_read streams_prologue[{r},{c}]: got {} exp {exp}",
+                    got_gr[r * gr_cols + c]
+                );
+            }
+        }
     }
 
     #[test]
