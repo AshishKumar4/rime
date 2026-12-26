@@ -2497,6 +2497,16 @@ fn gemm_threads(
     Ok(threads)
 }
 
+/// Single-turn Blackwell TMEM column count derived from a `(turns, columns)` allocation while
+/// preserving the hardware 32-column minimum (`tcgen05.alloc` requires `>= 32` columns).
+pub const fn single_turn_tmem_cols(turns: u32, columns: u32) -> u32 {
+    if columns > 32 && turns > 0 {
+        columns / turns
+    } else {
+        columns
+    }
+}
+
 /// Accumulators a block takes turns with, and the TMEM columns of all of them with their scales.
 #[allow(clippy::question_mark)]
 fn gemm_tmem(
@@ -2517,8 +2527,7 @@ fn gemm_tmem(
     if takes_turns {
         Ok((turns, columns))
     } else {
-        // 32 columns are the least there is to allocate.
-        Ok((1, if columns > 32 { columns / turns } else { columns }))
+        Ok((1, single_turn_tmem_cols(turns, columns)))
     }
 }
 

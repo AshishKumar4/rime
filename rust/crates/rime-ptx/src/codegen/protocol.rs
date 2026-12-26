@@ -2925,7 +2925,11 @@ mod tests {
                     }
                 }),
                 ("tensor memory is freed under the other warps' loads", |s| drop_last(s, IS_BAR)),
-                ("loads are not ordered before the teardown barrier", |s| drop_last(s, IS_BEFORE)),
+                ("loads are not ordered before the teardown barrier", |s| {
+                    for at in all(s, IS_BEFORE).into_iter().skip(1).rev() {
+                        s.remove(at);
+                    }
+                }),
                 ("the allocation permit is kept", |s| {
                     drop_first(s, |i| matches!(i, PtxInst::Tcgen05Relinquish { .. }));
                 }),
@@ -2971,9 +2975,21 @@ mod tests {
                     drop_first(s, |i| matches!(i, PtxInst::MbarArrive { expect_tx: None, .. }));
                 }),
                 ("products do not wait for the peer's loads", |s| {
-                    let counts = parse_ptx_body(&["@%p_leader mov.u32 %r26, 2;"]).expect("a count");
-                    let at = s.iter().position(|stmt| *stmt == counts[0]).expect("the leader's count");
-                    s.remove(at);
+                    let first_mma = all(s, |i| matches!(i, PtxInst::Tcgen05Mma { .. }))[0];
+                    let local_full = all(s, |i| {
+                        matches!(i, PtxInst::MbarTryWait { scope: crate::codegen::inst::Scope::Cta, .. })
+                    })
+                    .into_iter()
+                    .filter(|&i| i < first_mma)
+                    .next_back()
+                    .expect("expected local CTA full-stage wait before first tcgen05.mma");
+                    let peer_full = all(s, |i| {
+                        matches!(i, PtxInst::MbarTryWait { scope: crate::codegen::inst::Scope::Cluster, .. })
+                    })
+                    .into_iter()
+                    .find(|&i| i > local_full && i < first_mma)
+                    .expect("expected peer-full cluster wait between local full wait and first tcgen05.mma");
+                    s.drain(peer_full..peer_full + 2);
                 }),
                 ("tensor memory is freed under the peer", |s| drop_last(s, IS_CLUSTER_WAIT)),
             ],
@@ -6184,9 +6200,27 @@ mod tests {
         }
     }
 
+    fn split_ring_gemm(target_sm: TargetSm) -> GeneratedKernel {
+        use crate::codegen::gemm::{BatchedGemmSpec, GemmEpilogue, GemmOutputDType, emit_batched_gemm_ptx};
+        emit_batched_gemm_ptx(BatchedGemmSpec {
+            target_sm,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::F32,
+            epilogue: GemmEpilogue::Plain,
+            batch: 1,
+            m: 128,
+            n: 64,
+            k: 128,
+            accumulate: false,
+            uses_pdl: false,
+            accurate: false,
+        })
+        .expect("legal split-ring Blackwell GEMM")
+    }
+
     #[test]
     fn a_product_may_not_wait_for_products_it_does_not_need() {
-        let broken = newly_broken(&gemm(TargetSm::Sm100a, 1), TargetSm::Sm100a, |stmts, _| {
+        let broken = newly_broken(&split_ring_gemm(TargetSm::Sm100a), TargetSm::Sm100a, |stmts, _| {
             // Wait for each product right after issuing it.
             let commit = all(stmts, |i| matches!(i, PtxInst::Tcgen05Commit { .. }))[0];
             insert(
@@ -6284,7 +6318,7 @@ mod tests {
 
     #[test]
     fn stores_that_hold_tensor_memory_are_reported() {
-        let broken = newly_broken(&gemm(TargetSm::Sm100a, 1), TargetSm::Sm100a, |stmts, _| {
+        let broken = newly_broken(&split_ring_gemm(TargetSm::Sm100a), TargetSm::Sm100a, |stmts, _| {
             // Free tensor memory at the very end instead of after the last load from it.
             let freed = label(stmts, "L_TMEM_FREED");
             let fence = |i: &usize| {
