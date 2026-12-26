@@ -90,10 +90,7 @@ impl Layout {
             let buffer = |&Operand { slot, contract }: &Operand| {
                 let address = self.addresses[slot];
                 // An argument is aligned to its own elements, and may be seen as wider ones.
-                if !address.is_multiple_of(contract.dtype.element_bytes()) {
-                    let dtype = contract.dtype;
-                    return Err(RuntimeError::Misaligned { dtype, address });
-                }
+                crate::tensor::aligned(address, contract.dtype)?;
                 Ok(Buffer { contract, address })
             };
             operands.iter().map(buffer).collect()
@@ -140,14 +137,18 @@ impl Layout {
         node.accesses.iter().any(|access| Slot::argument_root(&self.slots, access.tensor).is_some())
     }
 
-    fn fill(&self, context: &Context, slot: usize, byte: u8, span: Option<(u64, u64)>) -> sys::CUgraphNodeParams {
-        let (offset, bytes) = span.unwrap_or((0, self.slots[slot].bytes));
-        fill_node(context, self.addresses[slot] + offset, byte, bytes)
-    }
-
-    fn copy(&self, context: &Context, from: usize, to: usize) -> sys::CUgraphNodeParams {
-        let (source, target) = (self.addresses[from], self.addresses[to]);
-        copy_node(context, source, target, self.slots[from].bytes)
+    /// Copy and fill parameters are identical at construction and after a relocation.
+    fn memory_node(&self, context: &Context, action: &Action) -> Option<sys::CUgraphNodeParams> {
+        Some(match *action {
+            Action::Fill { slot, byte, span } => {
+                let (offset, bytes) = span.unwrap_or((0, self.slots[slot].bytes));
+                fill_node(context, self.addresses[slot] + offset, byte, bytes)
+            }
+            Action::Copy { from, to } => {
+                copy_node(context, self.addresses[from], self.addresses[to], self.slots[from].bytes)
+            }
+            _ => return None,
+        })
     }
 }
 
@@ -872,8 +873,9 @@ enum Patch {
     Test { function: Arc<EntryPoint>, handle: sys::CUgraphConditionalHandle, flag: usize },
 }
 
-fn test_flag(function: &Arc<EntryPoint>, handle: sys::CUgraphConditionalHandle, word: u64) -> Work {
-    one_thread(function.clone(), vec![Param::U64(handle), Param::U64(word)])
+fn test_flag(function: &Arc<EntryPoint>, handle: sys::CUgraphConditionalHandle, word: u64) -> Result<Work, RuntimeError> {
+    crate::tensor::aligned(word, BufferDType::U32)?;
+    Ok(one_thread(function.clone(), vec![Param::U64(handle), Param::U64(word)]))
 }
 
 /// Gives the nodes of `uses` in the graphs of `run` the addresses of `layout`.
@@ -886,47 +888,31 @@ fn rebind<'a>(
     // All that can be wrong with the arguments is found before any node changes.
     let mut works = Vec::new();
     for (_, _, patch) in uses.clone() {
-        let Patch::Plain(action) = patch else { continue };
-        if let Action::Launch {
-            kernel,
-            certified,
-            args,
-            rets,
-            scratch,
-        } = action.as_ref()
-        {
-            works.push(layout.bind(kernel, certified, args, rets, scratch)?);
-        }
+        let work = match patch {
+            Patch::Test { function, handle, flag } => test_flag(function, *handle, layout.addresses[*flag])?,
+            Patch::Plain(action) => match action.as_ref() {
+                Action::Launch { kernel, certified, args, rets, scratch } => layout.bind(kernel, certified, args, rets, scratch)?,
+                _ => continue,
+            },
+        };
+        works.push(work);
     }
     let mut works = works.into_iter();
     let context = gpu.context();
     context.bind_to_thread()?;
     for &(nth, node, ref patch) in uses {
         let launchable = run.executables[nth].launchable();
-        let action = match patch {
-            Patch::Test { function, handle, flag } => {
-                let work = test_flag(function, *handle, layout.addresses[*flag]);
-                // SAFETY: the graph and function are unchanged, only the leased word moves.
-                unsafe { work.set(launchable, node) }?;
-                continue;
-            }
-            Patch::Plain(action) => action.as_ref(),
-        };
-        let mut params = match *action {
-            Action::Launch { .. } => {
-                let work = works.next().expect("every launch was bound");
-                // SAFETY: as below. The node was made of this launch, elsewhere.
-                unsafe { work.set(launchable, node) }?;
-                continue;
-            }
-            Action::Fill { slot, byte, span } => layout.fill(context, slot, byte, span),
-            Action::Copy { from, to } => layout.copy(context, from, to),
-            _ => unreachable!("no other operation can use an argument"),
-        };
-        // SAFETY: the node is of the graph that this executable was made of, or of a loop in it: see `set_node`.
-        // `&mut Graph` keeps other threads off both. The context is current, only addresses change, and the
-        // submission that runs it holds what is there.
-        unsafe { set_node(launchable, node, &mut params) }?;
+        if let Patch::Plain(action) = patch
+            && let Some(mut params) = layout.memory_node(context, action)
+        {
+            // SAFETY: the node belongs to this graph or a loop in it. The context is current,
+            // only addresses change, and the submission holds what is there.
+            unsafe { set_node(launchable, node, &mut params) }?;
+        } else {
+            let work = works.next().expect("every launch was bound");
+            // SAFETY: as above, with the same function as the original node.
+            unsafe { work.set(launchable, node) }?;
+        }
     }
     Ok(())
 }
@@ -1333,7 +1319,7 @@ impl Builder<'_> {
                 Action::Test { condition, flag } => {
                     let handle = self.conditions[condition];
                     let function = self.condition_kernels().test.clone();
-                    let work = test_flag(&function, handle, self.layout.addresses[flag]);
+                    let work = test_flag(&function, handle, self.layout.addresses[flag])?;
                     let added = self.launch(graph, &waits, work)?;
                     if given {
                         self.remember(node, added, Patch::Test { function, handle, flag });
@@ -1492,14 +1478,10 @@ impl Builder<'_> {
         action: &Action,
     ) -> Result<sys::CUgraphNode, DriverError> {
         let context = self.gpu.context();
-        let mut node = match *action {
-            Action::Fill { slot, byte, span } => self.layout.fill(context, slot, byte, span),
-            Action::Copy { from, to } => self.layout.copy(context, from, to),
-            _ => {
-                let work = self.works[self.at.work].clone().expect("every launch was bound");
-                self.at.work += 1;
-                return self.launch(graph, waits, work);
-            }
+        let Some(mut node) = self.layout.memory_node(context, action) else {
+            let work = self.works[self.at.work].clone().expect("every launch was bound");
+            self.at.work += 1;
+            return self.launch(graph, waits, work);
         };
         // SAFETY: as in `launch`; the slots are as long as the node says, those of a copy being of one shape.
         unsafe { add_node(graph, waits, &mut node) }

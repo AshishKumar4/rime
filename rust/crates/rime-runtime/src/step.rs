@@ -81,6 +81,13 @@ impl Slot {
         let root = Self::root(slots, slot);
         slots[root].argument.as_ref().map(|_| root)
     }
+
+    fn check_view(&self, offset: u64, dtype: BufferDType) -> Result<(), RuntimeError> {
+        if let Some(tensor) = &self.tensor {
+            crate::tensor::aligned(tensor.storage().cu_deviceptr() + offset, dtype)?;
+        }
+        Ok(())
+    }
 }
 
 /// Operations that run in one graph: the step's, or one turn of a loop's.
@@ -402,13 +409,8 @@ impl Step {
                 got,
             });
         }
-        // Workspace is aligned to any type.
-        if let Some(tensor) = &slot.tensor {
-            let address = tensor.storage().cu_deviceptr();
-            if !address.is_multiple_of(dtype.element_bytes()) {
-                return Err(RuntimeError::Misaligned { dtype, address });
-            }
-        }
+        let (root, offset) = slot.within.unwrap_or((slots[0], 0));
+        self.slots[root].check_view(offset, dtype)?;
         Ok(Value { contract, ..value })
     }
 
@@ -427,6 +429,7 @@ impl Step {
         }
         // A view of a view is one of what that is of.
         let (of, at) = whole.within.map_or((slots[0], from), |(of, at)| (of, at + from));
+        self.slots[of].check_view(at, dtype)?;
         let frame = self.slots[of].frame;
         let bytes = bytes as u64;
         self.slots.push(Slot { bytes, least: bytes, tensor: None, argument: None, frame, within: Some((of, at)) });

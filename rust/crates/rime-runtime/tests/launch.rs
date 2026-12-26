@@ -1370,6 +1370,16 @@ fn arguments_and_views_are_refused_where_they_cannot_be() {
     let odd = bytes.storage().slice_bytes(1, 4).unwrap();
     // SAFETY: only this test uses the memory, and it is initialized.
     let odd = unsafe { Tensor::from_storage(BufferDType::U8, &[4], odd) }.unwrap();
+    let mut flags = Step::new();
+    let bytes_in = flags.argument(BufferDType::U8, &[4]).unwrap();
+    let flag = flags.view(bytes_in, BufferDType::U32, &[1]).unwrap();
+    flags.repeat_while(flag, |step| step.zero(flag)).unwrap();
+    let mut flags = gpu.compile(&mut stream, flags).unwrap();
+    let aligned = gpu.from_host(&mut stream, BufferDType::U8, &[4], &[1u8; 4]).unwrap();
+    flags.ready(&[&aligned]).unwrap();
+    assert!(matches!(flags.ready(&[&odd]), Err(RuntimeError::Misaligned { .. })));
+    stream.replay_with(&mut flags, &[&aligned], None).unwrap();
+    assert_eq!(aligned.to_host::<u8>(&mut stream).unwrap(), [0; 4]);
     let odd = step.tensor(&odd);
     assert!(matches!(
         step.view(odd, BufferDType::U32, &[1]),

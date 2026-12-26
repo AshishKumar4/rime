@@ -43,13 +43,7 @@ impl Tensor {
         contract: BufferContract,
         storage: RawDeviceBuffer,
     ) -> Result<Self, RuntimeError> {
-        let address = storage.cu_deviceptr();
-        if !address.is_multiple_of(contract.dtype.element_bytes()) {
-            return Err(RuntimeError::Misaligned {
-                dtype: contract.dtype,
-                address,
-            });
-        }
+        aligned(storage.cu_deviceptr(), contract.dtype)?;
         Ok(Self { contract, storage })
     }
 
@@ -123,6 +117,15 @@ impl Tensor {
         let typed =
             unsafe { DeviceBuffer::<T>::from_storage_copy(self.storage.clone(), elements)? };
         stream.wait_with(|raw| typed.to_host_vec(raw))
+    }
+}
+
+/// Check the type a consumer reads, which can be wider than the allocation's element.
+pub(crate) fn aligned(address: u64, dtype: BufferDType) -> Result<(), RuntimeError> {
+    if address.is_multiple_of(dtype.element_bytes()) {
+        Ok(())
+    } else {
+        Err(RuntimeError::Misaligned { dtype, address })
     }
 }
 
