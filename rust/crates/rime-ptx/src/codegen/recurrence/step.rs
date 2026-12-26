@@ -21,6 +21,7 @@ use crate::codegen::recurrence::{
 use crate::codegen::recurrence::gates::{
     GATE_LAW_F32, GateLaw, LOG2_E_BITS, StepGates, emit_gate_law, emit_sigmoid,
 };
+use crate::codegen::recurrence::lanes::emit_inverse_norm;
 use crate::codegen::recurrence::plan::{
     RecurrenceKernelKind, RecurrencePlanError, RecurrencePlanRequest, StagedStepSmemLayout,
     derive_recurrence_plan, derive_staged_step_plan,
@@ -3310,13 +3311,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             body.push(format!("bra L_L2S_{tag};"));
             body.push(format!("L_L2SE_{tag}:"));
             emit_block_reduce_f32(&mut body, "%f_sq", "%f_inv", ReduceOp::Sum, warps, 0, &format!("l2_{tag}"));
-            body.push(format!("add.f32 %f_inv, %f_inv, 0f{l2_eps:08x};"));
-            if req.accurate {
-                body.push("sqrt.rn.f32 %f_inv, %f_inv;".into());
-                body.push("div.rn.f32 %f_inv, 0f3f800000, %f_inv;".into());
-            } else {
-                body.push("rsqrt.approx.ftz.f32 %f_inv, %f_inv;".into());
-            }
+            emit_inverse_norm(&mut body, "%f_inv", l2_eps, req.accurate);
             if apply_scale && apply_q_scale {
                 body.push(format!("mul.f32 %f_inv, %f_inv, 0f{q_scale_bits:08x};"));
             }
@@ -3614,13 +3609,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         emit_block_reduce_f32(&mut body, "%f_sq", "%f_inv", ReduceOp::Sum, warps, 0, "gn_rms");
         let inv_dv_bits = (1.0f32 / (dv as f32)).to_bits();
         body.push(format!("mul.f32 %f_inv, %f_inv, 0f{inv_dv_bits:08x};"));
-        body.push(format!("add.f32 %f_inv, %f_inv, 0f{norm_eps_bits:08x};"));
-        if req.accurate {
-            body.push("sqrt.rn.f32 %f_inv, %f_inv;".into());
-            body.push("div.rn.f32 %f_inv, 0f3f800000, %f_inv;".into());
-        } else {
-            body.push("rsqrt.approx.ftz.f32 %f_inv, %f_inv;".into());
-        }
+        emit_inverse_norm(&mut body, "%f_inv", norm_eps_bits, req.accurate);
 
         body.push("mov.u32 %r_col, %r_tid;".into());
         body.push("L_GN2:".into());

@@ -1618,8 +1618,9 @@ fn parse_arg(token: &str) -> Option<Arg> {
         if let [map, coords] = split_operands(inner)[..] {
             return Some(Arg::Tile(parse_reg(map)?, parse_tuple(coords)?));
         }
+        // What an address adds to its register is a signed word of 32 bits (PTX ISA, "Addresses as Operands").
         let (base, offset) = match inner.split_once('+') {
-            Some((base, offset)) => (base.trim(), offset.trim().parse::<i64>().ok()?),
+            Some((base, offset)) => (base.trim(), i64::from(offset.trim().parse::<i32>().ok()?)),
             None => (inner, 0),
         };
         let base = parse_operand(base)?;

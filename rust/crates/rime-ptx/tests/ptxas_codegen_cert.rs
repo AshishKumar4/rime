@@ -4518,6 +4518,22 @@ fn certify_loops(ptxas: &Path, version: Version) -> Report {
             in_place: Vec::new(),
         },
     ));
+    // A transpose of [4, 2^30] words, whose stores go four words at once, each read a stride of gigabytes past the last.
+    let (rows, columns) = (1 << 30, 4);
+    kernels.push((
+        "loops_wide_stride".into(),
+        Loops {
+            parts: vec![Part {
+                dims: vec![rows, columns],
+                nodes: vec![Node::Load { input: 0, at: Index::dim(1).times(rows as i64).plus(&Index::dim(0)) }],
+                fold: None,
+                stores: vec![Store::new(0, Index::dim(0).times(columns as i64).plus(&Index::dim(1)), 0)],
+            }],
+            inputs: vec![Buffer { ty: Ty::F32, count: rows * columns }],
+            outputs: vec![Buffer { ty: Ty::F32, count: rows * columns }],
+            in_place: Vec::new(),
+        },
+    ));
     for sm in [
         TargetSm::Sm80,
         TargetSm::Sm89,

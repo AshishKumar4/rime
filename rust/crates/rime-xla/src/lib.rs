@@ -29,7 +29,7 @@ pub mod wire;
 use thiserror::Error;
 
 /// Canonical ABI and wire protocol version matching `RIME_XLA_ABI_VERSION` in `include/rime_xla.h`.
-pub const RIME_XLA_ABI_VERSION: u32 = 5;
+pub const RIME_XLA_ABI_VERSION: u32 = 6;
 
 pub mod stage4_attention;
 pub mod stage4_recurrence;
