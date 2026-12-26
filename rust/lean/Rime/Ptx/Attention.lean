@@ -4550,7 +4550,6 @@ private theorem plan_decode_forward_spec
         simp only [WP.spec_ok, this, ↓reduceIte]
     intro heads hheads
     have hheads_pos : 1 ≤ heads.val := by rw [hheads]; split <;> omega
-    try simp only [lift, bind_ok]
     apply WP.spec_bind (Pₘ := fun (b : Bool) => b = true → req.batch.val ≤ 2147483647)
     · split
       · refine (WP.spec_ok _).mpr (fun hb => ?_)
@@ -4560,8 +4559,7 @@ private theorem plan_decode_forward_spec
     intro fits_natural hnat
     apply WP.spec_bind (Pₘ := fun (b : Bool) => b = true → req.batch.val ≤ 2147483647)
     · split
-      · try simp only [lift, bind_ok]
-        refine (WP.spec_ok _).mpr (fun _ => ?_)
+      · refine (WP.spec_ok _).mpr (fun _ => ?_)
         have : req.batch.val ≤ codegen.attention.plan.CUDA_MAX_GRID_X.val := by scalar_tac
         omega
       · exact (WP.spec_ok _).mpr (fun h => by cases h)
@@ -4595,7 +4593,6 @@ private theorem plan_decode_forward_spec
           refine (WP.spec_ok _).mpr ⟨by scalar_tac, fun hd => absurd (hdirect.mpr hd) hnd, fun _ _ => rfl⟩
         · rename_i hreq
           step as ⟨part_ctas⟩
-          try simp only [lift, bind_ok]
           step as ⟨c1, _⟩
           step as ⟨c2, _⟩
           step as ⟨ctas, _⟩
