@@ -3194,9 +3194,14 @@ mod tests {
         impl MilpOracle for NoLpOracle {
             fn identity(&self, _: &[(String, MilpOptionValue)]) -> Result<MilpSolverIdentity, MilpError> {
                 Ok(MilpSolverIdentity {
-                    solver: "no-lp".into(),
-                    version: "1".into(),
+                    solver_name: "no-lp",
+                    major: 1,
+                    minor: 0,
+                    patch: 0,
                     options: Vec::new(),
+                    defaults: Vec::new(),
+                    feasible_slack: 0.0,
+                    checker_version: 1,
                 })
             }
             fn solve(&self, _: &MilpProblem, _: &[(String, MilpOptionValue)]) -> Result<MilpProposal, MilpError> {
@@ -3215,17 +3220,31 @@ mod tests {
         let spec = RegionPriceSpec {
             target,
             schedule: PriceSchedule::Fused,
-            precision_names: Vec::new(),
-            asks_default: true,
-            dot_arith: None,
-            dot_tpu_preset: None,
+            stable: false,
+            forbid_derivation_markers: false,
+            forms_table: rime_facts::op_work::FormsTable::None,
+            leaves: BTreeMap::from([(
+                0,
+                crate::pricing::LeafPriceInfo {
+                    shape: vec![4],
+                    dtype: "float32".into(),
+                    itemsize_override: None,
+                    outside_work: None,
+                },
+            )]),
+            params: Vec::new(),
+            literals: None,
+            expected_roots: None,
+            states: Vec::new(),
+            allowed_state_sides: None,
+            rescaled_ops: Vec::new(),
         };
         let work = Work {
             operations: 1024.0,
             device_bytes: 4096.0,
             ..Work::default()
         };
-        let cost = spec.work_to_cost(&work, false, 0.0);
+        let cost = spec.work_to_cost(&work, 0.0, false);
         let mut g = ExtractGraph::new(1, 2);
         let n_a = g.add_node(0, "AltA", vec![], cost.clone()).unwrap();
         let _n_b = g.add_node(0, "AltB", vec![], cost.clone()).unwrap();
@@ -3274,27 +3293,28 @@ mod tests {
             for r in 0..step.row_lower.len() {
                 let s = step.row_indptr[r] as usize;
                 let e = step.row_indptr[r + 1] as usize;
-                let mut z_col = None;
-                let mut rhs = 0.0;
-                for idx in s..e {
-                    let c = step.row_indices[idx] as usize;
-                    let v = step.row_data[idx];
-                    if step.var_integer[c] == 0 && v < 0.0 {
-                        z_col = Some((c, -v));
-                    } else {
-                        rhs += v * sol[c];
+                let mut bound_col = None;
+                let mut req = 0.0f64;
+                for k in s..e {
+                    let c = step.row_indices[k] as usize;
+                    let a = step.row_data[k];
+                    if step.integrality[c] == 0
+                        && a == 1.0
+                        && step.row_lower[r] == 0.0
+                        && step.row_upper[r].is_infinite()
+                    {
+                        bound_col = Some(c);
+                    } else if c == col_a && a < 0.0 {
+                        req += -a;
                     }
                 }
-                if let Some((zc, zcoef)) = z_col {
-                    sol[zc] = sol[zc].max((rhs - step.row_upper[r]) / zcoef);
+                if let Some(bc) = bound_col
+                    && req > sol[bc]
+                {
+                    sol[bc] = req;
                 }
             }
-            let obj: f64 = step
-                .cost
-                .iter()
-                .zip(sol.iter())
-                .map(|(&c, &v)| c * v)
-                .sum();
+            let obj: f64 = (0..step.width).map(|j| step.cost_vec[j] * sol[j]).sum();
             sess.submit_solution(obj, &sol, Some(obj)).unwrap();
         }
         // Checked finalization with an oracle must fall through to canonical B&B and certify `n_a`.
