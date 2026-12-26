@@ -49,6 +49,7 @@ pub struct RowNormPriceOpts {
 /// Whether forward `RowNorm` uses the multi-row-per-CTA warp-resident path (one warp per row,
 /// zero SMEM, zero CTA barriers, register-resident single load for narrow head-dim widths
 /// `<= 512` bytes such as `64`/`128`/`256` BF16 or `32`/`64`/`128` F32).
+/// Whether a forward row-norm launch uses the zero-SMEM multi-row warp-per-row fast path.
 pub const fn row_norm_fwd_warp_per_row(spec: RowNormSpec, opts: RowNormPriceOpts) -> bool {
     let row_bytes = (spec.row_width_hint as u64) * (spec.io_dtype.element_bytes() as u64);
     spec.row_width_hint > 0
@@ -56,6 +57,19 @@ pub const fn row_norm_fwd_warp_per_row(spec: RowNormSpec, opts: RowNormPriceOpts
         && !opts.has_total
         && !opts.has_epilogue_hook
         && matches!(spec.epilogue, RowNormEpilogue::Plain)
+}
+
+/// Whether a weighted backward row-norm launch supports the multi-warp warp-per-row persistent
+/// fast path (each warp owns an independent row stride with zero `bar.sync` inside the row loop
+/// and reduces its register `dw`/`db` accumulators across warps once in SMEM at flush).
+pub const fn row_norm_bwd_warp_per_row(spec: RowNormSpec, opts: RowNormPriceOpts) -> bool {
+    let partial_rows = (spec.has_weight as u32) + (spec.has_bias as u32);
+    partial_rows > 0
+        && !matches!(spec.epilogue, RowNormEpilogue::StatsOnly)
+        && !opts.has_epilogue_hook
+        && spec.row_width_hint > 0
+        && spec.row_width_hint.is_multiple_of(32)
+        && matches!(spec.row_width_hint / 32, 1 | 2 | 4 | 8)
 }
 
 impl RowNormPriceOpts {
@@ -1704,13 +1718,22 @@ fn plan_row_norm_bwd_inner(
         return Err(RowSpecError::InvalidBlockQuantConfig);
     }
     validate_row_norm_operands(spec, ops, true, facts)?;
-    // Backward SMEM staging holds fp32 `dw` (and `db` for LayerNorm) partials across the persistent walk!
+    // Backward SMEM staging holds fp32 `dw` (and `db` for LayerNorm) partials across the persistent walk,
+    // or one fp32 row per warp for the one-shot warp-to-CTA flush on multi-warp warp-per-row backward.
     let partial_rows = u32::from(spec.has_weight) + u32::from(spec.has_bias);
     let base_plan = validate_row_norm_spec(spec, facts)?;
+    let wpr_bwd = ops.cotangent_hook.is_none()
+        && row_norm_bwd_warp_per_row(spec, ops.price_opts())
+        && base_plan.warps_per_block > 1;
+    let staged_rows = if wpr_bwd {
+        partial_rows.max(base_plan.warps_per_block)
+    } else {
+        partial_rows
+    };
     let bwd_plan = crate::codegen::rows::plan::derive_row_launch_plan(
         crate::codegen::reduction::ReductionIoDType::F32,
         spec.row_width_hint,
-        partial_rows,
+        staged_rows,
         spec.gate_form.is_gated(),
         base_plan.threads_per_block,
         facts,
@@ -1794,7 +1817,27 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
     let (bwd_plan, planned) = plan_row_norm_bwd_inner(spec, ops, facts)?;
     let partial_rows = u32::from(spec.has_weight) + u32::from(spec.has_bias);
-    let kernel_name = norm_kernel_name(spec, ops, true, None);
+    let is_stats_only = matches!(spec.epilogue, RowNormEpilogue::StatsOnly);
+    let can_single_reg = !is_stats_only && ops.epilogue_hook.is_none() && ops.cotangent_hook.is_none();
+    let wpr_bwd_elems = (can_single_reg
+        && ops.cotangent_hook.is_none()
+        && spec.row_width_hint.is_multiple_of(32))
+    .then(|| spec.row_width_hint / 32)
+    .filter(|&e| matches!(e, 1 | 2 | 4 | 8));
+    let wpr_bwd_multi = wpr_bwd_elems.is_some()
+        && bwd_plan.warps_per_block > 1
+        && partial_rows > 0
+        && bwd_plan.stage_smem_bytes
+            >= bwd_plan
+                .warps_per_block
+                .saturating_mul(spec.row_width_hint)
+                .saturating_mul(4);
+    let kernel_name = norm_kernel_name(
+        spec,
+        ops,
+        true,
+        wpr_bwd_multi.then_some(bwd_plan.warps_per_block),
+    );
     let io_bytes = spec.io_dtype.element_bytes();
     let out_dtype = ops.out_dtype(spec);
     let weight_dtype = ops.weight_dtype(spec);
@@ -1807,7 +1850,6 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
     let stride = bwd_plan.threads_per_block;
     let is_ln = matches!(spec.kind, RowNormKind::LayerNorm);
     let is_gated = spec.gate_form.is_gated();
-    let is_stats_only = matches!(spec.epilogue, RowNormEpilogue::StatsOnly);
     let has_inject = matches!(spec.residual, ResidualMode::Injected);
     let has_ds = spec.has_stream_cotangent;
     let has_ep_bias = spec.has_bias && ops.epilogue_hook.is_some();
@@ -2069,20 +2111,15 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
 
     // Single-read register-resident persistent backward fast path (zero re-reads of x/dy/w/gate
     // between Pass 1 & Pass 2, and register-resident persistent dw/db with zero SMEM traffic!):
-    // - Tier A (`warps == 1`, `row_width_hint = 32 * {1,2,4,8}`): narrow warp-per-row QK-norm bwd
-    //   (zero SMEM, zero `bar.sync`, warp-only butterfly reduce).
-    // - Tier B (`warps > 1` or non-hinted width): multi-warp single-chunk (`cols <= threads * vlen`).
-    // Shares ONE `L_row_loop`, ONE `L_bwd_reduce`, and ONE `L_bwd_inj` with the general v4/scalar
-    // path so zero sync or shuffle instructions are duplicated.
-    let can_single_reg = !is_stats_only && ops.epilogue_hook.is_none() && ops.cotangent_hook.is_none();
-    let fast_elems = (can_single_reg && bwd_plan.warps_per_block == 1)
-        .then(|| {
-            spec.row_width_hint
-                .is_multiple_of(32)
-                .then_some(spec.row_width_hint / 32)
-                .filter(|&e| matches!(e, 1 | 2 | 4 | 8))
-        })
+    // - Tier A (`warps == 1` or multi-warp `wpr_bwd_multi`, `row_width_hint = 32 * {1,2,4,8}`):
+    //   warp-per-row narrow norm bwd (zero `bar.sync` inside the row loop, warp-only butterfly reduce;
+    //   when `warps > 1`, each warp owns an independent residue-preserving row stride and reduces its
+    //   register `dw`/`db` accumulators across warps once in SMEM at exit).
+    // - Tier B (`warps > 1` non-wpr or non-hinted width): multi-warp single-chunk (`cols <= threads * vlen`).
+    let fast_elems = (bwd_plan.warps_per_block == 1 || wpr_bwd_multi)
+        .then_some(wpr_bwd_elems)
         .flatten();
+    let use_shared_single_reg = can_single_reg && !wpr_bwd_multi;
     let emit_reg_pass1 = |body: &mut Vec<String>, count: usize| {
         for i in 0..count {
             let xr = X_VEC_REGS[i];
@@ -2227,7 +2264,110 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
                     body.push(format!("mov.f32 {dbr}, 0f00000000;"));
                 }
             }
-            body.push("bra L_init_done;".into());
+            if wpr_bwd_multi {
+                // Multi-warp warp-per-row persistent walk: each warp independently walks
+                // `row = cta + warp * ncta; row += ncta * warps` (preserving `row % weight_period
+                // == cta % weight_period` since `ncta` is a multiple of `weight_period`) with zero
+                // `bar.sync` inside the row loop, then performs one warp-to-CTA SMEM flush at exit.
+                let warps = bwd_plan.warps_per_block;
+                let warp_bytes = fast_cols * 4;
+                let lane_bytes = elems * 4;
+                body.push("mad.lo.u32 %r_row, %r_warp, %r_ncta, %r_cta;".into());
+                body.push(format!("mul.lo.u32 %r_vbytes, %r_ncta, {warps};"));
+                body.push("L_wpr_bwd_loop:".into());
+                body.push("setp.ge.u32 %p_oob, %r_row, %r_rows; @%p_oob bra L_wpr_bwd_flush;".into());
+                emit_bwd_row_setup(&mut body);
+                body.push("mov.f32 %f_acc0, 0f00000000; mov.f32 %f_acc1, 0f00000000;".into());
+                emit_elems_global_load_to_f32(&mut body, &X_VEC_REGS[..elems_usize], "%rd_x_row", spec.io_dtype);
+                emit_elems_global_load_to_f32(&mut body, &O_VEC_REGS[..elems_usize], "%rd_dy_row", out_dtype);
+                if is_gated {
+                    emit_elems_global_load_to_f32(&mut body, &G_VEC_REGS[..elems_usize], "%rd_gate_row", gate_dtype);
+                }
+                emit_reg_pass1(&mut body, elems_usize);
+                emit_bwd_reduce_stats(&mut body, true, "wpr");
+                body.push("mov.f32 %f_acc2, 0f00000000;".into());
+                emit_reg_pass2(&mut body, elems_usize);
+                if has_ds {
+                    emit_elems_global_load_to_f32(&mut body, &B_VEC_REGS[..elems_usize], "%rd_ds_row", spec.io_dtype);
+                    for i in 0..elems_usize {
+                        body.push(format!("add.f32 {}, {}, {};", X_VEC_REGS[i], X_VEC_REGS[i], B_VEC_REGS[i]));
+                    }
+                }
+                if has_inject {
+                    emit_elems_global_load_to_f32(&mut body, &B_VEC_REGS[..elems_usize], "%rd_branch_row", branch_dtype);
+                    for i in 0..elems_usize {
+                        body.push(format!("fma.rn.f32 %f_acc2, {}, {}, %f_acc2;", X_VEC_REGS[i], B_VEC_REGS[i]));
+                    }
+                }
+                emit_elems_global_store_from_f32(&mut body, "%rd_dx_row", &X_VEC_REGS[..elems_usize], spec.io_dtype);
+                if is_gated {
+                    emit_elems_global_store_from_f32(&mut body, "%rd_dgate_row", &G_VEC_REGS[..elems_usize], gate_dtype);
+                }
+                if has_inject {
+                    emit_warp_reduce_f32(&mut body, "%f_acc2", "%f_sum0", ReduceOp::Sum);
+                    body.push("setp.eq.u32 %p_lane0, %r_lane, 0; @!%p_lane0 bra L_wpr_after_dinj;".into());
+                    body.push("add.u64 %rd_optr, %rd_dinject, %rd_stat_off;".into());
+                    body.push("st.global.f32 [%rd_optr], %f_sum0;".into());
+                    body.push("L_wpr_after_dinj:".into());
+                }
+                body.push("add.u32 %r_row, %r_row, %r_vbytes; bra L_wpr_bwd_loop;".into());
+
+                body.push("L_wpr_bwd_flush:".into());
+                let emit_elems_smem_store_f32 = |body: &mut Vec<String>, regs: &[&str]| match regs.len() {
+                    1 => body.push(format!("st.shared.f32 [%r_saddr], {};", regs[0])),
+                    2 => body.push(format!("st.shared.v2.f32 [%r_saddr], {{{}, {}}};", regs[0], regs[1])),
+                    4 => emit_v4_smem_store_from_f32(body, "%r_saddr", &regs[0..4], ReductionIoDType::F32),
+                    8 => {
+                        emit_v4_smem_store_from_f32(body, "%r_saddr", &regs[0..4], ReductionIoDType::F32);
+                        body.push("add.u32 %r_saddr, %r_saddr, 16;".into());
+                        emit_v4_smem_store_from_f32(body, "%r_saddr", &regs[4..8], ReductionIoDType::F32);
+                    }
+                    n => unreachable!("unsupported wpr bwd elements per lane: {n}"),
+                };
+                let emit_elems_smem_load_f32 = |body: &mut Vec<String>, regs: &[&str]| match regs.len() {
+                    1 => body.push(format!("ld.shared.f32 {}, [%r_saddr];", regs[0])),
+                    2 => body.push(format!("ld.shared.v2.f32 {{{}, {}}}, [%r_saddr];", regs[0], regs[1])),
+                    4 => emit_v4_smem_load_to_f32(body, &regs[0..4], "%r_saddr", ReductionIoDType::F32),
+                    8 => {
+                        emit_v4_smem_load_to_f32(body, &regs[0..4], "%r_saddr", ReductionIoDType::F32);
+                        body.push("add.u32 %r_saddr, %r_saddr, 16;".into());
+                        emit_v4_smem_load_to_f32(body, &regs[4..8], "%r_saddr", ReductionIoDType::F32);
+                    }
+                    n => unreachable!("unsupported wpr bwd elements per lane: {n}"),
+                };
+                body.push(format!("mul.lo.u32 %r_soff, %r_lane, {lane_bytes};"));
+                let mut emit_wpr_partial_flush =
+                    |body: &mut Vec<String>, acc_regs: &[&str], out_ptr: &str, tag: &str| {
+                        body.push(format!("mad.lo.u32 %r_saddr, %r_warp, {warp_bytes}, %r_stage_base;"));
+                        body.push("add.u32 %r_saddr, %r_saddr, %r_soff;".into());
+                        emit_elems_smem_store_f32(body, acc_regs);
+                        body.push("bar.sync 0;".into());
+                        body.push(format!("setp.eq.u32 %p_w0, %r_warp, 0; @!%p_w0 bra L_wpr_after_{tag};"));
+                        for w in 1..warps {
+                            let w_off = w * warp_bytes;
+                            body.push(format!("add.u32 %r_saddr, %r_stage_base, {w_off};"));
+                            body.push("add.u32 %r_saddr, %r_saddr, %r_soff;".into());
+                            emit_elems_smem_load_f32(body, &X_VEC_REGS[..elems_usize]);
+                            for i in 0..elems_usize {
+                                body.push(format!("add.f32 {}, {}, {};", acc_regs[i], acc_regs[i], X_VEC_REGS[i]));
+                            }
+                        }
+                        emit_elems_global_store_from_f32(body, out_ptr, acc_regs, ReductionIoDType::F32);
+                        body.push(format!("L_wpr_after_{tag}:"));
+                    };
+                if spec.has_weight {
+                    emit_wpr_partial_flush(&mut body, &DW_VEC_REGS[..elems_usize], "%rd_dw_row", "dw");
+                }
+                if spec.has_bias {
+                    if spec.has_weight {
+                        body.push("bar.sync 0;".into());
+                    }
+                    emit_wpr_partial_flush(&mut body, &DB_VEC_REGS[..elems_usize], "%rd_db_row", "db");
+                }
+                body.push("bra L_exit;".into());
+            } else {
+                body.push("bra L_init_done;".into());
+            }
         } else {
             let max_single_cols = stride * (vlen as u32);
             let min_op_bytes = io_bytes
@@ -2316,7 +2456,7 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
         body.push("bra L_zero_part;".into());
         body.push("L_zero_part_end:".into());
     }
-    if can_single_reg {
+    if use_shared_single_reg {
         body.push("L_init_done:".into());
     }
     let bwd_sync = if bwd_plan.warps_per_block > 1 {
@@ -2335,7 +2475,7 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
     body.push("setp.ge.u32 %p_oob, %r_row, %r_rows; @%p_oob bra L_flush_partials;".into());
     emit_bwd_row_setup(&mut body);
 
-    if can_single_reg {
+    if use_shared_single_reg {
         body.push("@%p_single bra L_bwd_p1_reg;".into());
     }
 
@@ -2619,7 +2759,7 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
         body.push(format!("add.u32 %r_col, %r_col, {stride};"));
         body.push("bra L_bwd_p1;".into());
         body.push("L_bwd_p1_end:".into());
-        if can_single_reg {
+        if use_shared_single_reg {
             body.push("bra L_bwd_reduce;".into());
             body.push("L_bwd_p1_reg:".into());
             body.push("mov.f32 %f_acc0, 0f00000000; mov.f32 %f_acc1, 0f00000000;".into());
@@ -2648,7 +2788,7 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
 
     // Pass 2: write dx (+ ds), dgate, dw/db partials, and dinject.
     body.push("mov.f32 %f_acc2, 0f00000000;".into());
-    if can_single_reg {
+    if use_shared_single_reg {
         body.push("@%p_single bra L_bwd_p2_reg;".into());
     }
     if can_vec_bwd_p2 {
@@ -2925,7 +3065,7 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
     body.push("bra L_bwd_p2;".into());
     body.push("L_bwd_p2_end:".into());
 
-    if can_single_reg {
+    if use_shared_single_reg {
         body.push("bra L_bwd_p2_done;".into());
         body.push("L_bwd_p2_reg:".into());
         if let Some(elems) = fast_elems {
@@ -2996,7 +3136,7 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
     if partial_rows > 0 && stage_cap > 0 {
         body.push(bwd_sync.into());
     }
-    if can_single_reg && partial_rows > 0 {
+    if use_shared_single_reg && partial_rows > 0 {
         body.push("@!%p_single bra L_flush_general;".into());
         if let Some(elems) = fast_elems {
             let elems_usize = elems as usize;

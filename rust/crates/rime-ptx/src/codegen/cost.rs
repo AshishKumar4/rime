@@ -36,7 +36,9 @@ use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::gated_read::{
     GatedReadHooks, GatedReadSpec, validate_gated_read_spec,
 };
-use crate::codegen::rows::norm::{RowNormPriceOpts, row_norm_fwd_warp_per_row};
+use crate::codegen::rows::norm::{
+    RowNormPriceOpts, row_norm_bwd_warp_per_row, row_norm_fwd_warp_per_row,
+};
 use crate::codegen::rows::plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GatherRowKind,
     GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesSpec, ROW_CONTROL_REGISTERS,
@@ -1494,14 +1496,27 @@ fn row_launch_work(
                     return Err(RowSpecError::InvalidBlockQuantConfig);
                 }
                 let partial_rows = u32::from(spec.has_weight) + u32::from(spec.has_bias);
+                let wpr_bwd_eligible = row_norm_bwd_warp_per_row(spec, opts);
+                let staged_rows = if wpr_bwd_eligible && base.warps_per_block > 1 {
+                    partial_rows.max(base.warps_per_block)
+                } else {
+                    partial_rows
+                };
                 let plan = derive_row_launch_plan(
                     ReductionIoDType::F32,
                     spec.row_width_hint,
-                    partial_rows,
+                    staged_rows,
                     is_gated,
                     base.threads_per_block,
                     *facts,
                 )?;
+                let wpr_bwd = wpr_bwd_eligible
+                    && (plan.warps_per_block == 1
+                        || plan.stage_smem_bytes
+                            >= plan
+                                .warps_per_block
+                                .saturating_mul(spec.row_width_hint)
+                                .saturating_mul(4));
                 let programs = if partial_rows > 0 {
                     if let Some(ctas) = fixed_ctas.filter(|&c| c > 0) {
                         i64::from(ctas)
@@ -1524,11 +1539,24 @@ fn row_launch_work(
                         0.0
                     };
                 let partial_f = f64::from(partial_rows);
-                let (partial_gmem, partial_smem) = match plan.cache_tier {
-                    RowCacheTier::SmemStaged { .. } if partial_rows > 0 => {
-                        ((programs as f64) * partial_f * c * 4.0, r * partial_f * c * 8.0)
+                let io_vlen = 16 / spec.io_dtype.element_bytes();
+                let single_reg = !is_stats_only
+                    && !opts.has_epilogue_hook
+                    && (wpr_bwd || cols <= plan.threads_per_block * io_vlen);
+                let (partial_gmem, partial_smem) = if wpr_bwd {
+                    let flush_smem = if plan.warps_per_block > 1 {
+                        (programs as f64) * partial_f * f64::from(plan.warps_per_block) * c * 4.0 * 2.0
+                    } else {
+                        0.0
+                    };
+                    ((programs as f64) * partial_f * c * 4.0, flush_smem)
+                } else {
+                    match plan.cache_tier {
+                        RowCacheTier::SmemStaged { .. } if partial_rows > 0 => {
+                            ((programs as f64) * partial_f * c * 4.0, r * partial_f * c * 8.0)
+                        }
+                        _ => (r * partial_f * c * 8.0, 0.0),
                     }
-                    _ => (r * partial_f * c * 8.0, 0.0),
                 };
                 let writes = elems * elem
                     + if is_gated { elems * g_elem } else { 0.0 }
@@ -1536,7 +1564,7 @@ fn row_launch_work(
                     + partial_gmem;
                 let device_bytes = reads + writes;
                 let l2_bytes = device_bytes
-                    + if is_stats_only {
+                    + if is_stats_only || single_reg {
                         0.0
                     } else {
                         elems * (elem + y_elem)
@@ -1548,23 +1576,27 @@ fn row_launch_work(
                     + f64::from(u8::from(!is_stats_only && y_elem < 4.0)) * 2.0
                     + f64::from(u8::from(is_gated && g_elem < 4.0)) * 2.0
                     + f64::from(u8::from(spec.has_weight && w_elem < 4.0));
+                let reduce_warps = if wpr_bwd { 1 } else { plan.warps_per_block };
+                let reduce_threads = if wpr_bwd { 32 } else { plan.threads_per_block };
                 let work = Work {
                     device_bytes,
                     l2_bytes,
-                    shared_bytes: warp_reduce_smem(r, plan.warps_per_block, passes) + partial_smem,
+                    shared_bytes: warp_reduce_smem(r, reduce_warps, passes) + partial_smem,
                     operations: elems * (if is_ln { 12.0 } else { 8.0 } + if is_gated { 8.0 } else { 0.0 }),
                     exponentials: if is_gated { 2.0 * elems } else { 0.0 },
                     conversions: elems * narrow_terms,
-                    shuffles: warp_reduce_shuffles(r, plan.threads_per_block, passes),
+                    shuffles: warp_reduce_shuffles(r, reduce_threads, passes),
                     whole_reductions: r * passes,
                     kernels: 1.0,
                     ..Work::default()
                 };
-                let io_vlen = 16 / spec.io_dtype.element_bytes();
-                let single_reg = !is_stats_only
-                    && !opts.has_epilogue_hook
-                    && cols <= plan.threads_per_block * io_vlen;
-                let live_regs = if single_reg { 4 * io_vlen + 32 } else { 56 };
+                let live_regs = if wpr_bwd {
+                    4 * (spec.row_width_hint / 32) + if is_gated { 64 } else { 48 }
+                } else if single_reg {
+                    4 * io_vlen + 32
+                } else {
+                    56
+                };
                 Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, live_regs))
             }
         }
@@ -2257,6 +2289,21 @@ fn row_candidate_warps(
             [1u32, 2, 4, 8]
                 .into_iter()
                 .filter(|&w| w <= max_warps && (w == 1 || rows >= w))
+                .collect()
+        }
+        RowPriceSpec::RowNorm { spec: rn, backward: true, fixed_ctas, opts }
+            if row_norm_bwd_warp_per_row(rn, opts) =>
+        {
+            let ctas = fixed_ctas.unwrap_or(1).max(1);
+            [1u32, 2, 4, 8]
+                .into_iter()
+                .filter(|&w| {
+                    w <= max_warps
+                        && (w == 1
+                            || (u64::from(rows) >= u64::from(ctas).saturating_mul(u64::from(w))
+                                && u64::from(w) * u64::from(cols) * 4 + 128
+                                    <= u64::from(facts.max_smem_bytes)))
+                })
                 .collect()
         }
         RowPriceSpec::RowNorm { spec: rn, .. } => {
@@ -3549,15 +3596,19 @@ mod tests {
             RowPriceSpec::RowNorm {
                 spec: narrow_gated,
                 backward: true,
-                fixed_ctas: None,
+                fixed_ctas: Some(528),
                 opts: RowNormPriceOpts::default(),
             },
-            133_120,
+            32_768,
             128,
             &h100,
         )
         .unwrap();
-        assert_eq!(bwd_narrow.requested_threads(), 32);
+        let bwd_threads = bwd_narrow.requested_threads();
+        assert!(
+            (64..=256).contains(&bwd_threads),
+            "narrow 128-col gated RMSNorm bwd on 528 CTAs must pick multi-warp wpr (2..8 warps/CTA), got {bwd_threads}"
+        );
     }
 
     #[test]
