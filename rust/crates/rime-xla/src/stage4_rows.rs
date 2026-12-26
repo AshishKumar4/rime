@@ -17,6 +17,7 @@ use rime_ptx::codegen::hooks::{Dtype as HookDtype, Program};
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
+use rime_ptx::codegen::rows::scan::{emit_channel_prefix_scan, plan_channel_prefix_scan};
 use rime_ptx::codegen::rows::{
     BlockQuantFormat, BlockQuantizeOptions, BlockQuantizeSpec, ChunkedPrefixScanSpec,
     CollapsedHookOut, CollapsedHooks, GateActivation, GateForm, GatedReadHooks, GatedReadSpec,
@@ -368,6 +369,7 @@ pub enum Stage4RowsPlan {
     },
     ChunkedPrefixScan {
         spec: ChunkedPrefixScanSpec,
+        channels_last: bool,
     },
     RowChain {
         spec: RowChainSpec,
@@ -415,7 +417,7 @@ impl Stage4RowsPlan {
             Self::Router { spec, .. } => spec.target_sm,
             Self::GatherRow { spec } => spec.target_sm,
             Self::TopKMask { spec } => spec.target_sm,
-            Self::ChunkedPrefixScan { spec } => spec.target_sm,
+            Self::ChunkedPrefixScan { spec, .. } => spec.target_sm,
             Self::RowChain { spec, .. } => spec.target_sm,
             Self::RowMap { spec, .. } => spec.target_sm,
         }
@@ -434,7 +436,7 @@ impl Stage4RowsPlan {
             Self::Router { spec, .. } => spec.uses_pdl,
             Self::GatherRow { spec } => spec.uses_pdl,
             Self::TopKMask { spec } => spec.uses_pdl,
-            Self::ChunkedPrefixScan { spec } => spec.uses_pdl,
+            Self::ChunkedPrefixScan { spec, .. } => spec.uses_pdl,
             Self::RowChain { spec, .. } => spec.uses_pdl,
             Self::RowMap { spec, .. } => spec.uses_pdl,
         }
@@ -693,7 +695,7 @@ impl Stage4RowsPlan {
             Self::Router { spec, .. } => spec.threads_per_block = threads,
             Self::GatherRow { spec } => spec.threads_per_block = threads,
             Self::TopKMask { spec } => spec.threads_per_block = threads,
-            Self::ChunkedPrefixScan { spec } => spec.threads_per_block = threads,
+            Self::ChunkedPrefixScan { spec, .. } => spec.threads_per_block = threads,
             Self::RowChain { spec, .. } => spec.threads_per_block = threads,
             Self::RowMap { spec, .. } => spec.threads_per_block = threads,
         }
@@ -817,7 +819,13 @@ impl Stage4RowsPlan {
             Self::Router { spec, opts } => plan_router_with_options(*spec, *opts, facts),
             Self::GatherRow { spec } => plan_gather_row_with_facts(*spec, facts),
             Self::TopKMask { spec } => plan_top_k_mask_with_facts(*spec, facts),
-            Self::ChunkedPrefixScan { spec } => plan_chunked_prefix_scan_with_facts(*spec, facts),
+            Self::ChunkedPrefixScan { spec, channels_last } => {
+                if *channels_last {
+                    plan_channel_prefix_scan(*spec, facts)
+                } else {
+                    plan_chunked_prefix_scan_with_facts(*spec, facts)
+                }
+            }
             Self::RowChain {
                 spec,
                 pre_ops,
@@ -949,8 +957,12 @@ impl Stage4RowsPlan {
             Self::Router { spec, opts } => emit_router_ptx_with_options(*spec, *opts, facts),
             Self::GatherRow { spec } => emit_gather_row_ptx_with_facts(*spec, facts),
             Self::TopKMask { spec } => emit_top_k_mask_ptx_with_facts(*spec, facts),
-            Self::ChunkedPrefixScan { spec } => {
-                emit_chunked_prefix_scan_ptx_with_facts(*spec, facts)
+            Self::ChunkedPrefixScan { spec, channels_last } => {
+                if *channels_last {
+                    emit_channel_prefix_scan(*spec, facts)
+                } else {
+                    emit_chunked_prefix_scan_ptx_with_facts(*spec, facts)
+                }
             }
             Self::RowChain {
                 spec,
@@ -1491,7 +1503,7 @@ impl Stage4RowsPlan {
                 write_wire(&mut out, &spec.top_k)?;
                 write_wire(&mut out, &spec.threads_per_block)?;
             }
-            Self::ChunkedPrefixScan { spec } => {
+            Self::ChunkedPrefixScan { spec, channels_last } => {
                 out.push(TAG_CHUNKED_PREFIX_SCAN);
                 write_wire(&mut out, &spec.op)?;
                 out.push(pack_flags_u8(&[
@@ -1500,6 +1512,7 @@ impl Stage4RowsPlan {
                     spec.emit_chunk_totals,
                     spec.has_carry_in,
                     spec.uses_pdl,
+                    *channels_last,
                 ]));
                 write_wire(&mut out, &spec.threads_per_block)?;
             }
@@ -2084,9 +2097,10 @@ impl Stage4RowsPlan {
             }
             TAG_CHUNKED_PREFIX_SCAN => {
                 let op: PrefixScanOp = cur.read_wire()?;
-                let flags = cur.read_flags_u8(5, "ChunkedPrefixScan")?;
+                let flags = cur.read_flags_u8(6, "ChunkedPrefixScan")?;
                 let threads_per_block = cur.read_u32()?;
                 Self::ChunkedPrefixScan {
+                    channels_last: flags & (1 << 5) != 0,
                     spec: ChunkedPrefixScanSpec {
                         target_sm,
                         op,
@@ -3324,6 +3338,7 @@ fn build_rows_plan(
                 other => return Ok(Err(format!("unsupported chunked_prefix_scan op {other:?}"))),
             };
             Stage4RowsPlan::ChunkedPrefixScan {
+                channels_last: req.operands.first().is_some_and(|t| t.dims.len() == 3),
                 spec: ChunkedPrefixScanSpec {
                     target_sm,
                     op,
@@ -4513,6 +4528,15 @@ mod tests {
         assert!(scan.use_pdl);
         assert_eq!(scan.grid_dims, [8, 4, 1]);
 
+        // A chunk of a keywise scan: several warps of channels, including a tail.
+        let channels = plan_and_compile(
+            COMPOSITE_CHUNKED_PREFIX_SCAN,
+            vec![tensor(Dtype::F32, &[64, 64, 513], false)],
+            vec![tensor(Dtype::F32, &[64, 64, 513], false)],
+            vec![("op", AttrValue::Str("add".into())), ("reverse", AttrValue::Bool(true))],
+        );
+        assert_eq!(channels.grid_dims, [64, 1, 3]);
+
         // 3. Composable row chain: residual add + tee aux out -> RMSNorm -> SiLU + scale + clamp.
         let chain_req = RegionPlanRequest {
             composite_name: COMPOSITE_ROW_CHAIN.into(),
@@ -5445,6 +5469,7 @@ mod tests {
                 },
             },
             Stage4RowsPlan::ChunkedPrefixScan {
+                channels_last: true,
                 spec: ChunkedPrefixScanSpec {
                     target_sm: TargetSm::Sm103a,
                     op: PrefixScanOp::Affine,
