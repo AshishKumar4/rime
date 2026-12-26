@@ -75,6 +75,15 @@ impl Dtype {
         }
     }
 
+    /// Storage element type for GEMM prologue `Stored::Elements(...)` (includes FP32 master weights
+    /// and activations mapped to `MmaDType::Tf32` per `gemm::hooked::element_type`).
+    pub const fn to_stored_mma_dtype(self) -> Option<MmaDType> {
+        match self {
+            Self::F32 => Some(MmaDType::Tf32),
+            other => other.to_mma_dtype(),
+        }
+    }
+
     pub const fn to_row_io_dtype(self) -> Option<ReductionIoDType> {
         match self {
             Self::Bf16 => Some(ReductionIoDType::Bf16),
