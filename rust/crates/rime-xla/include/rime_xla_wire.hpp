@@ -138,6 +138,8 @@ struct TmaDescriptorBinding {
   uint32_t buffer_index = 0;
   uint8_t rank = 0;
   uint8_t element_byte_width = 0;
+  // CUDA CUtensorMapDataType discriminant (0..=12, matching rime_ptx::TmaDataType).
+  uint8_t data_type = 0;
   std::vector<uint64_t> global_dims;
   std::vector<uint64_t> global_strides;
   std::vector<uint32_t> box_dims;
@@ -799,7 +801,7 @@ inline bool DecodeCompileKernelResponse(const uint8_t* ptr, size_t len,
     }
 
     size_t tma_count = 0;
-    if (!r.ReadRemainingBoundedCount(27, tma_count, err)) return false;
+    if (!r.ReadRemainingBoundedCount(28, tma_count, err)) return false;
     launch.tma_descriptors.reserve(tma_count);
     for (size_t i = 0; i < tma_count; ++i) {
       TmaDescriptorBinding desc;
@@ -807,6 +809,7 @@ inline bool DecodeCompileKernelResponse(const uint8_t* ptr, size_t len,
       if (!r.ReadU32(desc.buffer_index, err)) return false;
       if (!r.ReadU8(desc.rank, err)) return false;
       if (!r.ReadU8(desc.element_byte_width, err)) return false;
+      if (!r.ReadU8(desc.data_type, err)) return false;
       if (desc.rank < 1 || desc.rank > 5) {
         err = "TMA rank outside [1, 5]";
         return false;
@@ -814,6 +817,37 @@ inline bool DecodeCompileKernelResponse(const uint8_t* ptr, size_t len,
       if (desc.element_byte_width != 1 && desc.element_byte_width != 2 &&
           desc.element_byte_width != 4 && desc.element_byte_width != 8) {
         err = "TMA element_byte_width not in {1, 2, 4, 8}";
+        return false;
+      }
+      uint8_t expected_width = 0;
+      switch (desc.data_type) {
+        case 0:  // Uint8
+          expected_width = 1;
+          break;
+        case 1:  // Uint16
+        case 6:  // Float16
+        case 9:  // BFloat16
+          expected_width = 2;
+          break;
+        case 2:   // Uint32
+        case 3:   // Int32
+        case 7:   // Float32
+        case 10:  // Float32Ftz
+        case 11:  // TFloat32
+        case 12:  // TFloat32Ftz
+          expected_width = 4;
+          break;
+        case 4:  // Uint64
+        case 5:  // Int64
+        case 8:  // Float64
+          expected_width = 8;
+          break;
+        default:
+          err = "unknown TMA data_type tag";
+          return false;
+      }
+      if (expected_width != desc.element_byte_width) {
+        err = "TMA data_type does not match element_byte_width";
         return false;
       }
       desc.global_dims.resize(desc.rank);

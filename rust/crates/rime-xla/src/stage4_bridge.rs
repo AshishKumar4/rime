@@ -650,6 +650,7 @@ fn tma_spec_to_wire(
         buffer_index,
         rank: spec.rank as u8,
         element_byte_width,
+        data_type: spec.data_type as u8,
         global_dims,
         global_strides,
         box_dims,

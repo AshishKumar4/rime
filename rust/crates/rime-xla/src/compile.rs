@@ -233,6 +233,7 @@ pub(crate) fn compute_kernel_digest(
             dw.write_u32(tma.buffer_index);
             dw.write_u8(tma.rank);
             dw.write_u8(tma.element_byte_width);
+            dw.write_u8(tma.data_type);
             for &d in &tma.global_dims[..rank] {
                 dw.write_u64(d);
             }

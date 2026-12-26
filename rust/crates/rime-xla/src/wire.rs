@@ -925,12 +925,16 @@ impl RegionPlanResponse {
 
 /// Pointer-free TMA tensor map descriptor bound to one operand or result buffer in
 /// `KernelLaunchSpec`, matching `stream_executor::gpu::TmaDescriptor::Create(...)` 1:1.
+/// `data_type` carries the exact CUDA `CUtensorMapDataType` discriminant (`0..=12`, matching
+/// `rime_ptx::codegen::tma::TmaDataType as u8`) so typed TMA reductions such as FP32 `BULK` add
+/// encode `CU_TENSOR_MAP_DATA_TYPE_FLOAT32` rather than `UINT32`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TmaDescriptorBinding {
     pub is_result: bool,
     pub buffer_index: u32,
     pub rank: u8,
     pub element_byte_width: u8,
+    pub data_type: u8,
     pub global_dims: [u64; 5],
     pub global_strides: [u64; 4],
     pub box_dims: [u32; 5],
@@ -939,6 +943,17 @@ pub struct TmaDescriptorBinding {
     pub swizzle: u8,
     pub l2_promotion: u8,
     pub float_oob_fill: u8,
+}
+
+/// Element byte width for a CUDA `CUtensorMapDataType` discriminant (`0..=12`).
+pub const fn tma_data_type_element_bytes(data_type: u8) -> Option<u8> {
+    match data_type {
+        0 => Some(1),                         // Uint8
+        1 | 6 | 9 => Some(2),                 // Uint16, Float16, BFloat16
+        2 | 3 | 7 | 10 | 11 | 12 => Some(4),  // Uint32, Int32, Float32, Float32Ftz, TFloat32, TFloat32Ftz
+        4 | 5 | 8 => Some(8),                 // Uint64, Int64, Float64
+        _ => None,
+    }
 }
 
 impl TmaDescriptorBinding {
@@ -955,6 +970,21 @@ impl TmaDescriptorBinding {
                 "TMA element_byte_width {} not in {{1, 2, 4, 8}}",
                 self.element_byte_width
             )));
+        }
+        match tma_data_type_element_bytes(self.data_type) {
+            Some(expected) if expected == self.element_byte_width => {}
+            Some(expected) => {
+                return Err(XlaError::Wire(format!(
+                    "TMA data_type {} requires element_byte_width {expected}, got {}",
+                    self.data_type, self.element_byte_width
+                )));
+            }
+            None => {
+                return Err(XlaError::Wire(format!(
+                    "unknown TMA data_type tag {}",
+                    self.data_type
+                )));
+            }
         }
         if self.interleave > 2 {
             return Err(XlaError::Wire(format!(
@@ -1262,6 +1292,7 @@ impl CompileKernelResponse {
                 w.write_u32(desc.buffer_index);
                 w.write_u8(desc.rank);
                 w.write_u8(desc.element_byte_width);
+                w.write_u8(desc.data_type);
                 for &d in &desc.global_dims[..rank] {
                     w.write_u64(d);
                 }
@@ -1376,13 +1407,14 @@ impl CompileKernelResponse {
                 arg_bindings.push(binding);
             }
 
-            let tma_count = r.read_remaining_bounded_count(27, "tma_descriptors")?;
+            let tma_count = r.read_remaining_bounded_count(28, "tma_descriptors")?;
             let mut tma_descriptors: Vec<TmaDescriptorBinding> = Vec::with_capacity(tma_count);
             for _ in 0..tma_count {
                 let is_result = r.read_bool()?;
                 let buffer_index = r.read_u32()?;
                 let rank_u8 = r.read_u8()?;
                 let element_byte_width = r.read_u8()?;
+                let data_type = r.read_u8()?;
                 let rank = usize::from(rank_u8);
                 if !(1..=5).contains(&rank) {
                     return Err(XlaError::Wire(format!(
@@ -1414,6 +1446,7 @@ impl CompileKernelResponse {
                     buffer_index,
                     rank: rank_u8,
                     element_byte_width,
+                    data_type,
                     global_dims,
                     global_strides,
                     box_dims,
@@ -1629,6 +1662,7 @@ mod tests {
             buffer_index: 0,
             rank: 3,
             element_byte_width: 2,
+            data_type: 9, // BFloat16
             global_dims: [64, 256, 4, 0, 0],
             global_strides: [128, 32_768, 0, 0],
             box_dims: [64, 64, 1, 0, 0],
@@ -1738,6 +1772,19 @@ mod tests {
         let mut bad_width = valid_tma;
         bad_width.element_byte_width = 3;
         assert!(bad_width.validate().is_err());
+
+        // Unknown or mismatched TMA data_type rejected; valid FP32 accepted.
+        let mut bad_dtype = valid_tma;
+        bad_dtype.data_type = 13;
+        assert!(bad_dtype.validate().is_err());
+        let mut mismatch_dtype = valid_tma;
+        mismatch_dtype.data_type = 7; // Float32 (4B) vs element_byte_width=2
+        assert!(mismatch_dtype.validate().is_err());
+        let mut f32_tma = valid_tma;
+        f32_tma.element_byte_width = 4;
+        f32_tma.data_type = 7; // Float32
+        f32_tma.box_dims[0] = 32;
+        assert!(f32_tma.validate().is_ok());
 
         // Non-zero unused tail slot rejected.
         let mut bad_tail = valid_tma;
