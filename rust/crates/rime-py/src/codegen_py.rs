@@ -3103,6 +3103,7 @@ fn codegen_emit_flash_decode_ptx<'py>(
             split_grads: false,
         },
         kv_head_major_pages,
+        has_spans: false,
     };
     let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(|e| val_err(format!("{e:?}")))?;
     let generated = if merge {

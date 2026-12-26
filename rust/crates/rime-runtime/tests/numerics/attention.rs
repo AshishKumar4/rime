@@ -672,6 +672,7 @@ fn decoding_is_attention_whole_and_in_parts() {
         io_dtype: ReductionIoDType::Bf16,
         req: AttentionPlanRequest { requested_splits, ..request(kind, 1, heads) },
         kv_head_major_pages: false,
+        has_spans: false,
     };
     let mut run = |kernel: GeneratedKernel, args: &[&Tensor], outputs: (BufferDType, &[usize]), sums: &[usize], scalars: &[Scalar]| {
         let output = gpu.zeros(&mut stream, outputs.0, &sizes(outputs.1)).unwrap();
@@ -2650,5 +2651,136 @@ fn attention_takes_its_edges() {
         assert_near(&format!("{what} fp32 delta dO through the gate"), &values(&mut stream, &d_eff32), &want_eff32, 1e-3);
         assert_near(&format!("{what} fp32 delta D"), &values(&mut stream, &terms32), &want_d32, 1e-3);
         assert_near(&format!("{what} fp32 delta gate's gradient"), &values(&mut stream, &d_gate32), &want_gate, 0.02);
+    }
+}
+
+/// Vector `DecodeDirect` with head-major pages (`page_size=16`), 1-run `spans`, `softcap=0.5`, and head `sinks`
+/// (`B=2, Sq=1, Hq=4, Hkv=2, D ∈ {64, 256}`) keeps `P @ V` in FP32 and matches 64-bit truth closely across both
+/// windowed (`spans=true`) and non-windowed (`kv_lens`-only) calls.
+#[test]
+fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
+    let (gpu, mut stream, target_sm) = device();
+    let (b, sq, hq, hkv, pg, pool, max_pg) = (2usize, 1usize, 4usize, 2usize, 16usize, 4usize, 2usize);
+    let page_table_host: [i32; 4] = [2, 0, 0, 3];
+    let kv_lens_host: [i32; 2] = [21, 32];
+    let span_start_host: [i32; 2] = [5, 17];
+    // Row 0 ends before kv_len (18 < 21); row 1 ends past kv_len (40 > 32), exercising both sides of min(kv_len, end).
+    let span_end_host: [i32; 2] = [18, 40];
+    let sinks_host: [f32; 4] = [-0.75, 0.25, -0.125, 0.5];
+    for (d, has_spans, cap_opt, has_sinks) in [
+        (256usize, true, Some(0.5f32), true),
+        (256usize, false, Some(0.5f32), false),
+        (64usize, true, None, true),
+        (64usize, false, None, false),
+    ] {
+        let q_host = filled(b * sq * hq * d, 19);
+        let k_host = filled(hkv * pool * pg * d, 29);
+        let v_host = filled(hkv * pool * pg * d, 43);
+        let scale_nat = (d as f64).powf(-0.5);
+        let scale_log2e = (scale_nat * std::f64::consts::LOG2_E) as f32;
+        let spec = FlashDecodeSpec {
+            target_sm,
+            io_dtype: ReductionIoDType::Bf16,
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::DecodeDirect,
+                dtype: MmaDType::Bf16,
+                batch: b as u32,
+                seq_q: sq as u32,
+                seq_kv: (max_pg * pg) as u32,
+                num_q_heads: hq as u32,
+                num_kv_heads: hkv as u32,
+                head_dim: d as u32,
+                value_dim: d as u32,
+                page_size: pg as u32,
+                mask: AttentionMask::Full,
+                softcap: cap_opt.is_some(),
+                has_sinks,
+                has_doc_ids: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: 1,
+                keeps_probabilities: false,
+                staged_key_bytes: 0,
+                values_in_key: false,
+                makes: GRADIENTS_MADE,
+                split_grads: false,
+            },
+            kv_head_major_pages: true,
+            has_spans,
+        };
+        let kernel = load(&gpu, &emit_flash_decode_direct_ptx(spec).unwrap());
+        let q = upload_as(&gpu, &mut stream, &sizes(&[b, sq, hq, d]), &q_host, MmaDType::Bf16);
+        let k = upload_as(&gpu, &mut stream, &sizes(&[hkv, pool, pg, d]), &k_host, MmaDType::Bf16);
+        let v = upload_as(&gpu, &mut stream, &sizes(&[hkv, pool, pg, d]), &v_host, MmaDType::Bf16);
+        let sstart = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, sq]), &span_start_host).unwrap();
+        let send = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, sq]), &span_end_host).unwrap();
+        let lens = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b]), &kv_lens_host).unwrap();
+        let pt = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, max_pg]), &page_table_host).unwrap();
+        let sinks = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[hq]), &sinks_host).unwrap();
+        let mut args: Vec<&Tensor> = vec![&q, &k, &v];
+        if has_spans {
+            args.extend([&sstart, &send]);
+        }
+        args.extend([&lens, &pt]);
+        if has_sinks {
+            args.push(&sinks);
+        }
+        let out = gpu.zeros(&mut stream, BufferDType::Bf16, &sizes(&[b, sq, hq, d])).unwrap();
+        let lse = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[b, hq, sq])).unwrap();
+        let scalars = [Scalar::F32(scale_log2e), Scalar::F32(cap_opt.unwrap_or(0.0))];
+        stream.run(kernel.launch(&args, &[&out, &lse], &scalars).unwrap()).unwrap();
+
+        let mut want_out = vec![0.0f64; b * sq * hq * d];
+        let mut want_lse = vec![0.0f64; b * hq * sq];
+        let gqa = hq / hkv;
+        for row in 0..b {
+            let klo = if has_spans { span_start_host[row].max(0) as usize } else { 0 };
+            let khi = if has_spans {
+                (kv_lens_host[row].min(span_end_host[row])).max(0) as usize
+            } else {
+                kv_lens_host[row].max(0) as usize
+            };
+            for head in 0..hq {
+                let kh = head / gqa;
+                let mut logits = Vec::with_capacity(khi.saturating_sub(klo));
+                let mut m = if has_sinks { f64::from(sinks_host[head]) } else { f64::NEG_INFINITY };
+                for ki in klo..khi {
+                    let phys = page_table_host[row * max_pg + ki / pg] as usize;
+                    let poff = ki % pg;
+                    let mut dot = 0.0f64;
+                    for c in 0..d {
+                        let qv = bf16(f64::from(q_host[(row * hq + head) * d + c]));
+                        let kv = bf16(f64::from(k_host[((kh * pool + phys) * pg + poff) * d + c]));
+                        dot += qv * kv;
+                    }
+                    let logit = match cap_opt {
+                        Some(cap) => f64::from(cap) * (dot * scale_nat / f64::from(cap)).tanh(),
+                        None => dot * scale_nat,
+                    };
+                    m = m.max(logit);
+                    logits.push((phys, poff, logit));
+                }
+                let mut denom = if has_sinks { (f64::from(sinks_host[head]) - m).exp() } else { 0.0 };
+                let mut acc = vec![0.0f64; d];
+                for &(phys, poff, logit) in &logits {
+                    let w = (logit - m).exp();
+                    denom += w;
+                    for c in 0..d {
+                        let vv = bf16(f64::from(v_host[((kh * pool + phys) * pg + poff) * d + c]));
+                        acc[c] += w * vv;
+                    }
+                }
+                want_lse[row * hq + head] = (m + denom.ln()) * std::f64::consts::LOG2_E;
+                for c in 0..d {
+                    want_out[(row * hq + head) * d + c] = acc[c] / denom;
+                }
+            }
+        }
+        let what = format!("decode paged d={d} spans={has_spans} cap={cap_opt:?} sinks={has_sinks}");
+        assert_near(&format!("{what} out"), &values(&mut stream, &out), &want_out, 0.006);
+        assert_near(&format!("{what} lse"), &values(&mut stream, &lse), &want_lse, 1e-3);
     }
 }

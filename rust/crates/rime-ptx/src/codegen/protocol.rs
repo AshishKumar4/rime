@@ -502,6 +502,10 @@ enum Integers {
     /// hold every element, however late their place (lengths past every end, a cache's keys a row of its table's pages
     /// holds among them), while the operands past them agree, as ids that must match do, and hold bits.
     Raised,
+    /// `[0, i32::MAX)` bounds in operands 0..2, `i32::MAX` length in operand 2, and `0` in trailing index tables
+    /// (e.g. `page_table` after `span_start`, `span_end`, `kv_lens`) so valid-page loops execute alongside `Raised`'s
+    /// out-of-bounds skip coverage.
+    RaisedIndexed,
 }
 
 impl Integers {
@@ -512,6 +516,7 @@ impl Integers {
         match self {
             Self::Each(pattern) => pattern,
             Self::Raised => Pattern::Constant(if before == 0 { 0 } else { i32::MAX as u32 }),
+            Self::RaisedIndexed => Pattern::Constant(if before == 1 || before == 2 { i32::MAX as u32 } else { 0 }),
         }
     }
 }
@@ -1850,6 +1855,7 @@ impl Audit<'_> {
         let most = ends.last().copied().unwrap_or(0);
         // Bounds in two operands hold elements only where the operands differ; one integer operand has nothing to raise.
         let raised = (integer_operands > 1).then_some(Integers::Raised);
+        let raised_indexed = (integer_operands > 2).then_some(Integers::RaisedIndexed);
         let contents = match (steered, values) {
             (false, _) => vec![Integers::ZERO],
             (true, Values::Ordinary) => vec![split(most)],
@@ -1865,6 +1871,7 @@ impl Audit<'_> {
             ]
             .into_iter()
             .chain(raised)
+            .chain(raised_indexed)
             .chain(ends.iter().map(|end| split(*end)))
             .collect(),
         };
