@@ -463,7 +463,7 @@ structure codegen.tma.BufferContract where
   dims : Array Std.U64 5#usize
 
 /-- [rime_ptx::codegen::attention::AttentionMask]
-    Source: 'crates/rime-ptx/src/codegen/attention/mod.rs', lines 97:0-101:1
+    Source: 'crates/rime-ptx/src/codegen/attention/mod.rs', lines 98:0-102:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.attention.AttentionMask where
@@ -926,7 +926,7 @@ structure codegen.legalize.LegalizedIsaPlan where
   cta_group_size : Std.U32
 
 /-- [rime_ptx::codegen::recurrence::RecurrenceStage]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 92:0-99:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 93:0-100:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.recurrence.RecurrenceStage where
@@ -935,7 +935,7 @@ inductive codegen.recurrence.RecurrenceStage where
 | ChunkOutput : codegen.recurrence.RecurrenceStage
 
 /-- [rime_ptx::codegen::recurrence::DecayKind]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 103:0-107:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 104:0-108:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.recurrence.DecayKind where
