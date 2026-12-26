@@ -1001,7 +1001,7 @@ impl<'a> Program<'a> {
 
     /// Whether an unknown value came from global memory.
     fn is_loaded(&self, val: Val) -> bool {
-        let by = (!val.is_known() && val.by != NOTHING).then(|| &self.ops[val.by as usize - 1].inst);
+        let by = (val.payload && val.by != NOTHING).then(|| &self.ops[val.by as usize - 1].inst);
         matches!(by, Some(PtxInst::Load { space: Space::Global, .. }))
     }
 
@@ -2978,7 +2978,7 @@ impl<'a> Machine<'a> {
         let program = self.program;
         let warp = self.warp_comp(c, w) as usize;
         for reg in program.ops[region].iter().flat_map(|op| &op.defs) {
-            self.ctas[c].warps[w].regs.fill(*reg, mask, Val { bits: ANYTHING, by });
+            self.ctas[c].warps[w].regs.fill(*reg, mask, Val { bits: ANYTHING, by, payload: false });
             self.followers.same(warp, *reg, mask);
         }
     }
@@ -3681,12 +3681,9 @@ impl<'a> Machine<'a> {
     /// Whether a lane stores into shared memory by the statement at `pc` in a loop what a global load brought, as it came,
     /// from rows `cp.async` can copy (`EmittedWork::staged_bytes`).
     fn stages_loaded(&self, pc: usize, vals: &[Val]) -> bool {
-        let program = self.program;
-        let loaded = |val: &Val| (val.by != 0 && val.by != NOTHING).then(|| val.by as usize - 1);
-        let from_global = |at: usize| {
-            matches!(program.ops[at].inst, PtxInst::Load { space: Space::Global, .. }) && !self.ragged_loads.contains(&at)
-        };
-        program.ops[pc].as_loaded && vals.iter().filter_map(loaded).any(from_global)
+        self.program.ops[pc].as_loaded && vals.iter().any(|val| {
+            self.program.is_loaded(*val) && !self.ragged_loads.contains(&(val.by as usize - 1))
+        })
     }
 
     /// The lanes of `mask` store `src`, `bytes` each, at the shared addresses `addr` names.
@@ -4641,7 +4638,7 @@ impl<'a> Machine<'a> {
                         if val.is_known() {
                             Val::known(val.bits >> (bits * i as u32) & low)
                         } else {
-                            Val::within(0, low, val.by)
+                            Val { payload: val.payload, ..Val::within(0, low, val.by) }
                         }
                     };
                     if let Some(val) = same {
@@ -6683,8 +6680,9 @@ fn packed(parts: impl Iterator<Item = Val>, bits: u32) -> Val {
     for (i, part) in parts.enumerate() {
         out.bits |= (part.bits & ((1u64 << bits) - 1)) << (bits * i as u32);
         out.by = out.by.max(part.by);
+        out.payload |= part.payload;
     }
-    if out.is_known() { out } else { Val { bits: ANYTHING, by: out.by } }
+    if out.is_known() { out } else { Val { bits: ANYTHING, ..out } }
 }
 
 /// Word `word` of a store of `vals`, `bytes` each, at shared byte `at`, in its place in the word.
@@ -6700,7 +6698,7 @@ fn store_word(vals: &[Val], bytes: u32, at: u32, word: usize) -> Val {
             match (val.is_known(), word % words) {
                 (true, at @ (0 | 1)) => Val::known(val.bits >> (32 * at) & 0xffff_ffff),
                 (true, _) => Val::known(0),
-                (false, _) => Val { bits: ANYTHING, by: val.by },
+                (false, _) => Val { bits: ANYTHING, ..val },
             }
         }
         _ => {
@@ -6722,7 +6720,7 @@ fn load_word(smem: &Shadow, at: u32, bytes: u32) -> Val {
             if low.is_known() {
                 Val::known(low.bits >> (8 * (at % 4)) & mask)
             } else {
-                Val::within(0, mask, low.by)
+                Val { payload: low.payload, ..Val::within(0, mask, low.by) }
             }
         }
         _ => packed([low, smem.val(at as usize / 4 + 1)].into_iter(), 32),
@@ -6731,17 +6729,18 @@ fn load_word(smem: &Shadow, at: u32, bytes: u32) -> Val {
 
 /// Whatever a `bytes`-wide load at `pc` finds.
 fn loaded(pc: usize, bytes: u32) -> Val {
-    match bytes {
+    let value = match bytes {
         1 | 2 => Val::within(0, (1 << (8 * bytes)) - 1, pc as u32 + 1),
         _ => Val::unknown(pc),
-    }
+    };
+    Val { payload: true, ..value }
 }
 
 /// `old` with the bytes `touched` names taken from `new`.
 fn merged(old: Val, new: Val, touched: u8) -> Val {
     let by = old.by.max(new.by);
     if by != 0 {
-        return Val { bits: ANYTHING, by };
+        return Val { bits: ANYTHING, by, payload: old.payload || new.payload };
     }
     let mask = (0..4).filter(|b| touched >> b & 1 == 1).fold(0u64, |m, b| m | 0xff << (8 * b));
     Val::known(old.bits & !mask | new.bits & mask)

@@ -156,20 +156,25 @@ def reuseInputs (budget : Nat) (wy : Bool) (decay : codegen.recurrence.DecayKind
 
 /-- Two registers per fp32 carry component for the current and arriving values of
 the accumulator. The block still allocates registers for all four warps. -/
-def carryRegisterBytes (facts : codegen.legalize.NvidiaTargetFacts) (bytes : Nat) : Nat :=
+def carryRegisterBytes (facts : codegen.legalize.NvidiaTargetFacts) (decay : codegen.recurrence.DecayKind)
+    (bytes : Nat) : Nat :=
   let owners : Nat := match facts.family with
     | .BlackwellTcgen05Tmem => 64
     | _ => 128
-  let count := 120 + bytes / (2 * owners)
+  let fixed : Nat := match facts.family, decay with
+    | .AmpereAdaMmaSync, .PerHead | .BlackwellConsumerMmaTma, .PerHead => 128
+    | _, _ => 120
+  let count := fixed + bytes / (2 * owners)
   if count ≤ facts.thread_registers.val ∧ count ≤ facts.block_registers.val / 128 then bytes else 0
 
-def residentRegisters (facts : codegen.legalize.NvidiaTargetFacts) (wy : Bool) (dk vb : Nat) : Nat :=
-  carryRegisterBytes facts (if wy then 0 else alignUp1024 (alignUp dk 64 * vb * 4))
+def residentRegisters (facts : codegen.legalize.NvidiaTargetFacts) (wy : Bool)
+    (decay : codegen.recurrence.DecayKind) (dk vb : Nat) : Nat :=
+  carryRegisterBytes facts decay (if wy then 0 else alignUp1024 (alignUp dk 64 * vb * 4))
 
 def residentBytes (facts : codegen.legalize.NvidiaTargetFacts) (wy : Bool) (decay : codegen.recurrence.DecayKind)
     (delta : Bool) (c dk vb : Nat) : Nat :=
   let reuse := reuseInputs facts.max_smem_bytes.val wy decay delta c dk vb
-  chunkBwdSmemBytes wy decay delta reuse (residentRegisters facts wy dk vb) c dk vb
+  chunkBwdSmemBytes wy decay delta reuse (residentRegisters facts wy decay dk vb) c dk vb
 
 /-- Both stages use the same operand layout, excluding the CTA's persistent state. -/
 def residentStageBytes (facts : codegen.legalize.NvidiaTargetFacts) (decay : codegen.recurrence.DecayKind)
@@ -2895,12 +2900,13 @@ theorem derive_chunk_bwd_smem_layout_spec
   exact backward_tiles_spec is_wy_key decay delta_rule chunk_size key_dim value_block false 0#u32
 
 private theorem carry_register_bytes_spec (facts : codegen.legalize.NvidiaTargetFacts)
+    (decay : codegen.recurrence.DecayKind)
     (lay : codegen.recurrence.plan.ChunkBwdSmemLayout) (h : lay.dh_f32_off.val ≤ lay.dh_16_off.val) :
-    codegen.recurrence.plan.carry_register_bytes facts lay ⦃ r =>
-      r.val = carryRegisterBytes facts (lay.dh_16_off.val - lay.dh_f32_off.val) ⦄ := by
+    codegen.recurrence.plan.carry_register_bytes facts decay lay ⦃ r =>
+      r.val = carryRegisterBytes facts decay (lay.dh_16_off.val - lay.dh_f32_off.val) ⦄ := by
   unfold codegen.recurrence.plan.carry_register_bytes carryRegisterBytes
   step as ⟨b, hb⟩
-  cases facts.family <;> simp only [bind_ok, ↓reduceIte, reduceCtorEq, Nat.reduceMul]
+  cases facts.family <;> cases decay <;> simp only [bind_ok, ↓reduceIte, reduceCtorEq, Nat.reduceMul]
   all_goals
     step as ⟨i, hi⟩
     step as ⟨j, hj⟩
@@ -2923,7 +2929,7 @@ private theorem resident_backward_tiles_spec
       | .Ok lay => ChunkBwdSmemLayoutOk lay wy req.decay req.delta_rule
           (reuseInputs facts.max_smem_bytes.val wy req.decay req.delta_rule
             chunk.val req.key_dim.val vb.val)
-          (residentRegisters facts wy req.key_dim.val vb.val)
+          (residentRegisters facts wy req.decay req.key_dim.val vb.val)
           chunk.val req.key_dim.val vb.val ⦄ := by
   unfold codegen.recurrence.plan.resident_backward_tiles
   step as ⟨r, hr⟩
@@ -2940,7 +2946,7 @@ private theorem resident_backward_tiles_spec
         simpa only [Bool.false_eq_true, ↓reduceIte, full] using (hr.2.2.2.1 rfl).2.2.2.2.2.2.2.1
       · have hp := hr.2.2.2.2 rfl
         simp [hp.1, hp.2.1]
-    apply WP.spec_bind (carry_register_bytes_spec facts lay (by omega))
+    apply WP.spec_bind (carry_register_bytes_spec facts req.decay lay (by omega))
     intro avail havail
     rw [dims, Nat.add_sub_cancel_left] at havail
     have size := hr.1

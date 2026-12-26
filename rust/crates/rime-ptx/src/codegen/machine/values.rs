@@ -40,6 +40,9 @@ pub(super) struct Val {
     pub(super) bits: u64,
     /// 0 when known, else 1 + the statement the unknown came from.
     pub(super) by: u32,
+    /// The value still represents a load payload, possibly repacked or
+    /// converted. Arithmetic retains its diagnostic origin but ends staging.
+    pub(super) payload: bool,
 }
 
 /// The range of an unknown 32-bit value nothing bounds.
@@ -48,22 +51,22 @@ pub(super) const ANYTHING: u64 = (u32::MAX as u64) << 32;
 pub(super) const NOTHING: u32 = u32::MAX;
 
 impl Val {
-    pub(super) const NEVER_WRITTEN: Self = Self { bits: ANYTHING, by: NOTHING };
+    pub(super) const NEVER_WRITTEN: Self = Self { bits: ANYTHING, by: NOTHING, payload: false };
 
     pub(super) const fn known(bits: u64) -> Self {
-        Self { bits, by: 0 }
+        Self { bits, by: 0, payload: false }
     }
 
     pub(super) const fn unknown(pc: usize) -> Self {
-        Self { bits: ANYTHING, by: pc as u32 + 1 }
+        Self { bits: ANYTHING, by: pc as u32 + 1, payload: false }
     }
 
     /// An unknown value from the same source as `by`, within `low..=high`.
     pub(super) const fn within(low: u64, high: u64, by: u32) -> Self {
         if high > u32::MAX as u64 {
-            return Self { bits: ANYTHING, by };
+            return Self { bits: ANYTHING, by, payload: false };
         }
-        Self { bits: high << 32 | low, by }
+        Self { bits: high << 32 | low, by, payload: false }
     }
 
     pub(super) const fn is_known(self) -> bool {
@@ -298,6 +301,20 @@ pub(super) const fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
     })
 }
 
+/// Instructions that transport a payload without applying a numerical
+/// operation to it. A select with a known predicate follows the chosen value.
+const fn transports(op: ScalarOp) -> bool {
+    use ScalarOp::*;
+    matches!(op,
+        MovB16 | MovB32 | MovB64 | MovF32 | MovS32 | MovU16 | MovU32 | MovU64
+        | CvtF32Bf16 | CvtF32F16 | CvtF64F32 | CvtBf16F32 | CvtBf16x2F32 | CvtF16F32 | CvtF16x2F32
+        | CvtF16x2E2m1x2 | CvtF16x2E4m3x2 | CvtF16x2E5m2x2 | CvtE2m1x2F32 | CvtE4m3x2F32 | CvtE5m2x2F32
+        | CvtF32F64 | CvtF32S32 | CvtF32S64 | CvtF32U32 | CvtF32U64 | CvtF64S32 | CvtF64S64 | CvtF64U32
+        | CvtF64U64 | CutF32F64 | CutF32S32 | CutF32S64 | CutF32U32 | CutF32U64 | CvtS32F32 | CvtS32F64
+        | CvtS64F32 | CvtS64F64 | CvtU32F32 | CvtU32F64 | CvtU64F32 | CvtU64F64 | CvtS32U32 | CvtS64S32
+        | CvtU16U32 | CvtU32S32 | CvtU32U16 | CvtU32U64 | CvtU64U32)
+}
+
 /// `op` on values, some unknown: known where the known operands or the unknowns' ranges alone
 /// decide the result, else as tight a range as they give.
 pub(super) fn eval_val(op: ScalarOp, s: [Val; 3], arity: usize, pc: usize) -> Val {
@@ -311,7 +328,8 @@ pub(super) fn eval_val(op: ScalarOp, s: [Val; 3], arity: usize, pc: usize) -> Va
     let has = |bits: u64| sources.contains(&Val::known(bits));
     let [a, b, c] = s;
     let ((a0, a1), (b0, b1)) = (a.bounds(), b.bounds());
-    let within = |low, high| Val::within(low, high, by);
+    let payload = transports(op) && sources.iter().any(|v| v.payload);
+    let within = |low, high| Val { payload, ..Val::within(low, high, by) };
     let decided = |always: bool, never: bool| match (always, never) {
         (true, _) => Val::known(1),
         (_, true) => Val::known(0),
@@ -384,7 +402,7 @@ pub(super) fn eval_val(op: ScalarOp, s: [Val; 3], arity: usize, pc: usize) -> Va
         | ScalarOp::RcpFtzF32
         | ScalarOp::RsqrtFtzF32
         | ScalarOp::SqrtF32 => Val::unknown(pc),
-        _ => Val { bits: ANYTHING, by },
+        _ => Val { bits: ANYTHING, by, payload },
     }
 }
 
@@ -430,6 +448,8 @@ struct Row {
     by: Words,
     /// Lanes whose value is known.
     known: u32,
+    /// Lanes carrying a load payload.
+    payload: u32,
 }
 
 impl Row {
@@ -439,11 +459,13 @@ impl Row {
             hi: [(val.bits >> 32) as u32; LANES],
             by: [val.by; LANES],
             known: if val.is_known() { ALL_LANES } else { 0 },
+            payload: if val.payload { ALL_LANES } else { 0 },
         }
     }
 
     const fn get(&self, lane: usize) -> Val {
-        Val { bits: (self.hi[lane] as u64) << 32 | self.lo[lane] as u64, by: self.by[lane] }
+        Val { bits: (self.hi[lane] as u64) << 32 | self.lo[lane] as u64, by: self.by[lane],
+              payload: self.payload & (1 << lane) != 0 }
     }
 
     const fn put(&mut self, lane: usize, val: Val) {
@@ -452,6 +474,7 @@ impl Row {
         self.by[lane] = val.by;
         let bit = 1 << lane;
         self.known = if val.is_known() { self.known | bit } else { self.known & !bit };
+        self.payload = if val.payload { self.payload | bit } else { self.payload & !bit };
     }
 
     /// Takes `from`'s values in the lanes of `mask`.
@@ -463,6 +486,7 @@ impl Row {
             self.by[lane] = if taken { from.by[lane] } else { self.by[lane] };
         }
         self.known = self.known & !mask | from.known & mask;
+        self.payload = self.payload & !mask | from.payload & mask;
     }
 
     /// The value all lanes of `mask` hold, where they agree.
@@ -506,8 +530,8 @@ impl Reg {
     const fn bits(&self) -> Option<u32> {
         match self {
             Self::Bits(bits) => Some(*bits),
-            Self::Same(Val { bits: 0, by: 0 }) => Some(0),
-            Self::Same(Val { bits: 1, by: 0 }) => Some(ALL_LANES),
+            Self::Same(Val { bits: 0, by: 0, .. }) => Some(0),
+            Self::Same(Val { bits: 1, by: 0, .. }) => Some(ALL_LANES),
             _ => None,
         }
     }
@@ -544,6 +568,14 @@ enum Source<'a> {
 }
 
 impl Source<'_> {
+    const fn payload(&self) -> u32 {
+        match self {
+            Self::Same(val) if val.payload => ALL_LANES,
+            Self::Row(row) => row.payload,
+            _ => 0,
+        }
+    }
+
     /// Of the lanes of `mask`, those where it is known.
     const fn known(&self, mask: u32) -> u32 {
         match self {
@@ -1025,7 +1057,8 @@ fn eval_sources(op: ScalarOp, s: &[Source<'_>; 3], arity: usize, mask: u32, pc: 
                 *by = (*by).max(from);
             }
         }
-        *out = Row { by, known: 0, ..Row::of(Val { bits: ANYTHING, by: NOTHING }) };
+        let payload = if transports(op) { s[..arity].iter().fold(0, |mask, x| mask | x.payload()) } else { 0 };
+        *out = Row { by, payload, ..Row::of(Val::NEVER_WRITTEN) };
         return Out::Row;
     }
     for lane in lanes(mask) {
@@ -1053,6 +1086,7 @@ fn select(s: &[Source<'_>; 3], mask: u32, out: &mut Row) {
         out.by[lane] = if first { a_by[lane] } else { b_by[lane] };
     }
     out.known = chosen & a_known | !chosen & b_known;
+    out.payload = chosen & s[0].payload() | !chosen & s[1].payload();
 }
 
 /// `$rows` of `$from` by each of these operations that `$op` may be, written into it, so that what [`eval_scalar`] makes
@@ -1072,7 +1106,7 @@ fn eval_row(op: ScalarOp, s: &[Source<'_>; 3], out: &mut Row) -> Option<()> {
         Some(lo) => (lo, [0; LANES]),
         None => eval_wide(op, s)?,
     };
-    (out.by, out.known) = ([0; LANES], ALL_LANES);
+    (out.by, out.known, out.payload) = ([0; LANES], ALL_LANES, 0);
     Some(())
 }
 
@@ -1162,7 +1196,7 @@ mod tests {
                 _ => self.next(),
             };
             match self.below(6) {
-                0 => Val::unknown(self.below(9)),
+                0 => Val { payload: self.below(2) == 1, ..Val::unknown(self.below(9)) },
                 1 => Val::within(bits & 0xff, (bits & 0xff) + self.next() % 99, 1 + self.below(9) as u32),
                 2 => Val::NEVER_WRITTEN,
                 _ => Val::known(bits),

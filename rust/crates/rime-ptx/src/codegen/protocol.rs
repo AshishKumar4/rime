@@ -5552,6 +5552,35 @@ mod tests {
     }
 
     #[test]
+    fn a_recurrent_sum_is_not_a_serial_tile_copy() {
+        // Both loops read and pack the same vectors. Only the first
+        // stores the input payload directly. The second stores its
+        // evolving state, including the previous turn's contributions.
+        for accumulating in [false, true] {
+            let mut tile = String::new();
+            for offset in [0, 16, 32, 48] {
+                for part in 0..4 {
+                    tile += &format!("ld.global.v2.f32 {{%f4,%f5}}, [%rd1+{}];", 8 * part);
+                    if accumulating {
+                        tile += "add.f32 %f6, %f6, %f4; add.f32 %f7, %f7, %f5;";
+                    } else {
+                        tile += "mov.f32 %f6, %f4; mov.f32 %f7, %f5;";
+                    }
+                    tile += &format!("cvt.rn.bf16x2.f32 %r{}, %f7, %f6;", 8 + part);
+                }
+                tile += &format!("st.shared.v4.b32 [%r1+{offset}], {{%r8,%r9,%r10,%r11}};\n");
+            }
+            let code = wgmma_tiles(
+                "mov.f32 %f6, 0f00000000; mov.f32 %f7, 0f00000000;", &tile,
+                "fence.proxy.async.shared::cta; bar.sync 0;", "mov.u64 %rd5, %rd2;", 2,
+            );
+            let result = audited(TargetSm::Sm90a, 1, code).unwrap();
+            let serial = result.defects.iter().any(|d| d.rule == OverlapRule::LoadsInFlight);
+            assert_eq!(serial, !accumulating);
+        }
+    }
+
+    #[test]
     fn a_product_may_not_wait_for_products_it_does_not_need() {
         let broken = newly_broken(&gemm(TargetSm::Sm100a, 1), TargetSm::Sm100a, |stmts, _| {
             // Wait for each product right after issuing it.
