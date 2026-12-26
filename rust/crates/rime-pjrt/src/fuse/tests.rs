@@ -82,9 +82,8 @@ fn launch(kernel: &Launch, reads: &[usize], writes: &[usize], scratch: &[(usize,
             global_dims[d] = spec.global_dim[d] as u32;
             box_dims[d] = spec.box_dim[d];
         }
-        for d in 0..rank.saturating_sub(1) {
-            strides_bytes[d] = spec.global_stride_bytes[d];
-        }
+        let n = rank.saturating_sub(1);
+        strides_bytes[..n].copy_from_slice(&spec.global_stride_bytes[..n]);
         let swizzle = match spec.swizzle {
             TmaSwizzle::None => Swizzle::None,
             TmaSwizzle::B32 => Swizzle::B32,
