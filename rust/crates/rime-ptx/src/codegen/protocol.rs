@@ -2948,6 +2948,50 @@ mod tests {
         }
     }
 
+    /// The final lane's clamp excludes lane 1 so it reads its own word. This
+    /// is both an observable value and, used as an index, an out-of-bounds
+    /// access the other lanes' clamps cannot justify.
+    #[test]
+    fn shuffled_indices_obey_the_receiving_lanes_clamp() {
+        use crate::codegen::machine::launch::{ParamVal, read_u32s, s32_bytes, try_run_ptx_stmts};
+
+        let body = |clamp: &str, source: &str| format!(
+            "ld.param.u64 %rd0, [in];
+             ld.param.u64 %rd1, [out];
+             mov.u32 %r0, %tid.x;
+             and.b32 %r1, %r0, 31;
+             mov.u32 %r2, 31;
+             mov.u32 %r5, 1;
+             {clamp}
+             shfl.sync.idx.b32 %r3, {source}, 1, %r2, 0xffffffff;
+             mul.wide.u32 %rd2, %r3, 4;
+             add.u64 %rd3, %rd0, %rd2;
+             ld.global.u32 %r4, [%rd3];
+             mul.wide.u32 %rd4, %r0, 4;
+             add.u64 %rd5, %rd1, %rd4;
+             st.global.u32 [%rd5], %r4;
+             ret;"
+        );
+        let varying = body("xor.b32 %r2, %r1, 31;", "%r1");
+        let result = try_run_ptx_stmts(
+            &parse_ptx_body(&[&varying]).unwrap(), None, [1; 3], [1; 3], 32, 0,
+            &[("in", ParamVal::Buf(0)), ("out", ParamVal::Buf(1))],
+            vec![s32_bytes(&(0..32).collect::<Vec<_>>()), vec![0; 128]],
+        ).unwrap();
+        let mut expected = [1; 32];
+        expected[31] = 31;
+        assert_eq!(read_u32s(&result.buffers[1]), expected);
+
+        let mut abi = row_of_floats(1);
+        abi.arg_specs[0].dims[0] = DimConstraint::Fixed(2);
+        let params = [("in", PtxType::U64), ("out", PtxType::U64)];
+        let audit = |body| audit_of(TargetSm::Sm90a, &params, &abi, body);
+        audit(body("", "%r1")).unwrap();
+        audit(varying).expect_err("lane 31 reads past the pair");
+        let unknown = "setp.eq.u32 %p0, %r1, 31; @%p0 ld.global.u32 %r2, [%rd0];";
+        audit(body(unknown, "%r5")).expect_err("even a uniform source needs a known clamp in every lane");
+    }
+
     /// An inner loop recomputes the row address from the enclosing loop's counter.
     /// Reentering it must see the next row even if a cached input is a vector of
     /// thread indices. A later row may overrun or change the membership of a

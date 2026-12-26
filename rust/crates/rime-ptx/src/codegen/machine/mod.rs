@@ -5152,7 +5152,6 @@ impl<'a> Machine<'a> {
         match inst {
             PtxInst::Shfl { mode, dst, src, lane: delta, limit, mask } => {
                 self.full_mask(c, w, mask)?;
-                let limit = self.known_operand((c, w, 0), limit, "a shuffle limit")? as u32;
                 let shuffle = match mode {
                     ShflMode::Up => Shuffle::Up,
                     ShflMode::Down => Shuffle::Down,
@@ -5160,13 +5159,17 @@ impl<'a> Machine<'a> {
                     ShflMode::Idx => Shuffle::Index,
                 };
                 let regs = &self.ctas[c].warps[w].regs;
-                let common = regs.same(reg_of(delta), ALL_LANES).filter(|v| v.is_known());
-                if let Some(value) = common.and_then(|_| regs.same(*src, ALL_LANES)) {
+                // PTX shfl.sync computes the sending lane from the receiver's b and c.
+                // Even a uniform source doesn't establish that every control is known.
+                if let Some(value) = regs.same(*src, ALL_LANES)
+                    && [delta, limit].iter().all(|op| regs.same(reg_of(op), ALL_LANES).is_some_and(Val::is_known))
+                {
                     self.ctas[c].warps[w].regs.fill(*dst, ALL_LANES, value);
                 } else {
                     for lane in 0..LANES {
                         let by = self.known_operand((c, w, lane), delta, "a shuffle lane")? as u32;
-                        let (from, _) = semantics::shuffle_source(shuffle, lane as u32, by, limit);
+                        let clamp = self.known_operand((c, w, lane), limit, "a shuffle limit")? as u32;
+                        let (from, _) = semantics::shuffle_source(shuffle, lane as u32, by, clamp);
                         let regs = &mut self.ctas[c].warps[w].regs;
                         regs.compute(lane, regs.get(*src, from as usize));
                     }
