@@ -991,13 +991,6 @@ const LOG2_E_BITS: u32 = 0x3fb8_aa3b;
 /// Zero, fp32.
 const ZERO: &str = "0f00000000";
 
-/// A shuffle of `src` to the lane `offset` across into `dst`, through the transfers' words.
-fn emit_exchange(body: &mut Vec<String>, src: &str, dst: &str, offset: u32) {
-    body.push(format!("mov.b32 %b_shfl_in, {src};"));
-    body.push(format!("shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {offset}, 31, 0xffffffff;"));
-    body.push(format!("mov.b32 {dst}, %b_shfl_out;"));
-}
-
 /// A launch's shared memory, where it takes any (a selective scan's, `selective::smem_bytes`, and a grouped
 /// backward's walk's, `grouped::smem_bytes`).
 const SMEM_SYMBOL: &str = "smem_walk";

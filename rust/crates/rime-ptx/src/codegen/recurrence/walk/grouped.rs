@@ -13,6 +13,7 @@
 //! run.
 
 use super::*;
+use crate::codegen::recurrence::lanes::emit_lane_sum;
 
 /// A grouped backward's programs (`grouping`), which lay its walk (`laid`).
 #[derive(Debug, Clone, Copy)]
@@ -177,12 +178,7 @@ impl WalkBody<'_> {
                 body.push(format!("@{pred} ld.shared.f32 %f_v, [%r_x+{}];", m * lanes * 4));
                 body.push("add.f32 %f_gs, %f_gs, %f_v;".into());
             }
-            let mut offset = lanes / 2;
-            while offset > 0 {
-                emit_exchange(body, "%f_gs", "%f_v", offset);
-                body.push("add.f32 %f_gs, %f_gs, %f_v;".into());
-                offset /= 2;
-            }
+            emit_lane_sum(body, "%f_gs", "%f_v", lanes);
             body.push("and.pred %p_x, %p_lead, %p_pair;".into());
             body.push("shl.b32 %r_y, %r_pair, 2;".into());
             body.push("add.u32 %r_y, %r_y, %r_smem;".into());

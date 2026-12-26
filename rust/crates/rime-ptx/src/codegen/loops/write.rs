@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use super::index::Atom;
 use super::math::{Bank, Writer};
+use super::{TargetSm, target_reduces_vectors};
 use super::{Binary, Fold, Index, Loops, LoopsError, Node, Part, Phases, Store, Ty, reduction};
 use crate::codegen::ir::PtxRegDecl;
 
@@ -39,10 +40,14 @@ struct Shares {
 }
 
 impl Shares {
-    /// Threads along the part's innermost dimension: one for each whole vector, and one for each step left over.
+    /// One thread for each whole vector and one for each step left over.
+    fn vectors(extent: u64, lanes: u64) -> u64 {
+        extent / lanes + extent % lanes
+    }
+
     fn along(&self, part: &Part) -> u64 {
         let extent = part.dims.last().copied().unwrap_or(1);
-        if self.folds || self.axis.is_none() { extent } else { extent / self.lanes + extent % self.lanes }
+        if self.folds { extent } else { Self::vectors(extent, self.lanes) }
     }
 }
 
@@ -66,70 +71,58 @@ fn shares(part: &Part, loops: &Loops, (sums, device): (bool, u64)) -> Shares {
     let kept = part.dims.len();
     let loads = || {
         part.nodes.iter().filter_map(|node| match node {
-            Node::Load { input, at } => Some((at, loops.inputs[*input].ty.bytes())),
+            Node::Load { input, at } => Some((at, &loops.inputs[*input])),
             _ => None,
         })
     };
     // The bytes of the largest input of which loads read whole vectors along `axis`.
     let widest = |axis: usize, needs: &[Needs]| {
-        let inputs = part.nodes.iter().filter_map(|node| match node {
-            Node::Load { input, at } => Some((at, &loops.inputs[*input])),
-            _ => None,
-        });
-        let whole = inputs.filter(|(at, buffer)| is_vector(at, axis, VECTOR / buffer.ty.bytes(), needs));
+        let whole = loads().filter(|(at, buffer)| is_vector(at, axis, VECTOR / buffer.ty.bytes(), needs));
         whole.map(|(_, buffer)| buffer.count.saturating_mul(buffer.ty.bytes())).max().unwrap_or(0)
     };
-    let stores = || part.stores.iter().map(|store| (&store.at, loops.outputs[store.output].ty.bytes()));
+    let stores = || part.stores.iter().map(|store| (&store.at, &loops.outputs[store.output]));
     // The smallest elements that lie side by side along it fill a vector with the most steps.
     let lanes = |axis: usize, extent: u64, needs: &[Needs]| {
         let side_by_side = loads().chain(stores()).filter(|(at, _)| factor(at, axis, needs) == Some(1));
-        let lanes = side_by_side.map(|(_, bytes)| VECTOR / bytes).max().unwrap_or(1);
+        let lanes = side_by_side.map(|(_, buffer)| VECTOR / buffer.ty.bytes()).max().unwrap_or(1);
         if lanes <= extent { lanes } else { 1 }
     };
     let warp = part.fold.as_ref().is_some_and(|fold| !fold.joined.is_empty() && !fold.dims.is_empty());
     let fold = part.fold.as_ref().and_then(|fold| fold.dims.last()).copied();
     let along_fold = kept + part.fold.as_ref().map_or(0, |fold| fold.dims.len()).saturating_sub(1);
-    // Vectors go along the fold where that is what the most bytes are read side by side along, as a row's are that a
-    // fold takes; along the part's last counter where that is, as a matrix's columns are that a row is folded with.
-    let columns = widest(kept - 1, &needs(part, Some(kept - 1)));
-    let along_it = fold.and_then(|extent| {
-        let needs = needs(part, Some(along_fold));
-        let whole = widest(along_fold, &needs);
-        Some(lanes(along_fold, extent, &needs)).filter(|lanes| *lanes > 1 && whole > 0 && whole >= columns)
-    });
-    let (axis, lanes, folds) = if let Some(lanes) = along_it {
-        (Some(along_fold), lanes, true)
-    } else if warp {
-        // A step stores one element, from one thread of the warp.
-        (None, 1, false)
-    } else if let Some(extent) = part.dims.last() {
-        // A thread that stores several elements one by one keeps others from storing them as one.
-        let needs = needs(part, Some(kept - 1));
+    // Vectorizing the output gives several columns to one thread. Consider that direction only if
+    // enough independent threads remain to fill the device. Vectorizing the reduction itself leaves
+    // the number of threads unchanged, including for a short row times a large matrix.
+    let outer: u64 = part.dims.iter().rev().skip(1).product();
+    let columns = part.dims.split_last().filter(|_| !warp).and_then(|(&extent, prefix)| {
+        let axis = prefix.len();
+        let needs = needs(part, Some(axis));
+        let width = lanes(axis, extent, &needs);
+        if width == 1 || outer.saturating_mul(Shares::vectors(extent, width)) < device {
+            return None;
+        }
         let whole = part.stores.iter().all(|store| {
             let ty = loops.outputs[store.output].ty;
             let alike = store.when.is_none_or(|when| !needs[when].axis);
             let has = store.by.is_none_or(|by| sums && (by, ty) == (Binary::Add, Ty::F32));
-            alike && has && is_vector(&store.at, kept - 1, VECTOR / ty.bytes(), &needs)
+            alike && has && is_vector(&store.at, axis, VECTOR / ty.bytes(), &needs)
         });
-        // A vector's steps one after another in a thread, where the device has threads idle, are each a wait that
-        // another thread would have had at once: a step a thread, unless vectors still leave none idle. A vector is of
-        // all its lanes, which its loads and stores move at once.
-        let all: u64 = part.dims.iter().product();
-        let vector = if whole { lanes(kept - 1, *extent, &needs) } else { 1 };
-        // A fold's lanes are no such waits where each load that moves along the counter is of whole vectors: each turn
-        // of the fold loads a vector's elements at once, as many bytes as its threads apart would. Its vectors still
-        // take more than a block, which a part of a block's steps would be one phase of (`BLOCK`).
-        let moves = |at: &Index| factor(at, kept - 1, &needs) != Some(0);
-        let at_once = part.fold.is_some()
-            && all / vector > super::BLOCK
-            && loads().filter(|(at, _)| moves(at)).all(|(at, bytes)| is_vector(at, kept - 1, VECTOR / bytes, &needs));
-        let vector = if all / vector < device && !at_once { 1 } else { vector };
-        (Some(kept - 1), vector, false)
+        whole.then(|| (axis, width, widest(axis, &needs)))
+    });
+    let along_it = fold.and_then(|extent| {
+        let needs = needs(part, Some(along_fold));
+        let whole = widest(along_fold, &needs);
+        let width = lanes(along_fold, extent, &needs);
+        (width > 1 && whole > 0 && whole >= columns.map_or(0, |(_, _, bytes)| bytes)).then_some(width)
+    });
+    let (axis, lanes, folds) = if let Some(width) = along_it {
+        (Some(along_fold), width, true)
+    } else if let Some((axis, width, _)) = columns {
+        (Some(axis), width, false)
     } else {
         (None, 1, false)
     };
     let mut found = Shares { axis, folds, lanes, threads: 0, warp };
-    let outer: u64 = part.dims.iter().rev().skip(1).product();
     found.threads = outer.saturating_mul(found.along(part)).saturating_mul(if warp { WARP } else { 1 });
     found
 }
@@ -240,11 +233,12 @@ pub(super) fn steps(loops: &Loops, device: u64) -> Result<u64, LoopsError> {
     Ok(laid_out(&shares)?.1)
 }
 
-pub(super) fn write(loops: &Loops, target: (bool, u64)) -> Result<Written, LoopsError> {
-    let shares: Vec<Shares> = loops.parts.iter().map(|part| shares(part, loops, target)).collect();
+pub(super) fn write(loops: &Loops, target: TargetSm, device: u64) -> Result<Written, LoopsError> {
+    let sharing = (target_reduces_vectors(target), device);
+    let shares: Vec<Shares> = loops.parts.iter().map(|part| shares(part, loops, sharing)).collect();
     let (starts, steps) = laid_out(&shares)?;
     let largest = loops.parts.iter().map(largest).max().unwrap_or(0).max(i128::from(steps));
-    let (mut body, params) = Body::new(loops, (loops.inputs.len(), loops.outputs.len()), largest > i128::from(i32::MAX));
+    let (mut body, params) = Body::new(loops, (loops.inputs.len(), loops.outputs.len()), largest > i128::from(i32::MAX), target);
     let threads = super::threads(steps);
     let (block, thread) = (body.out.reg(Bank::B32), body.out.reg(Bank::B32));
     body.out.put(format!("mov.u32 {block}, %ctaid.x;"));
@@ -304,10 +298,11 @@ pub(super) fn write(loops: &Loops, target: (bool, u64)) -> Result<Written, Loops
 
 /// The body of a kernel of one block that takes each of `phases` in turn, a barrier between them: each phase's parts
 /// laid out from its first thread on, as `write` lays out those of one.
-pub(super) fn write_phases(phases: &Phases, target: (bool, u64)) -> Result<Written, LoopsError> {
+pub(super) fn write_phases(phases: &Phases, target: TargetSm, device: u64) -> Result<Written, LoopsError> {
+    let sharing = (target_reduces_vectors(target), device);
     let all = || phases.phases.iter().flat_map(|loops| loops.parts.iter().map(move |part| (loops, part)));
     let shares: Vec<Vec<Shares>> =
-        phases.phases.iter().map(|loops| loops.parts.iter().map(|part| shares(part, loops, target)).collect()).collect();
+        phases.phases.iter().map(|loops| loops.parts.iter().map(|part| shares(part, loops, sharing)).collect()).collect();
     // Where each part's threads start in its phase, and how many the most of any phase takes.
     let mut starts: Vec<Vec<u64>> = Vec::with_capacity(shares.len());
     let mut steps = 0u64;
@@ -319,7 +314,7 @@ pub(super) fn write_phases(phases: &Phases, target: (bool, u64)) -> Result<Writt
     let largest = all().map(|(_, part)| largest(part)).max().unwrap_or(0).max(i128::from(steps));
     let [given, stored] = phases.buffers();
     let first = &phases.phases[0];
-    let (mut body, params) = Body::new(first, (given.len(), stored.len()), largest > i128::from(i32::MAX));
+    let (mut body, params) = Body::new(first, (given.len(), stored.len()), largest > i128::from(i32::MAX), target);
     let (kernel_inputs, kernel_outputs) = (body.inputs.clone(), body.outputs.clone());
     let thread = body.out.reg(Bank::B32);
     body.out.put(format!("mov.u32 {thread}, %tid.x;"));
@@ -395,8 +390,8 @@ fn largest(part: &Part) -> i128 {
 impl<'a> Body<'a> {
     /// A body that has loaded the addresses of so many inputs and outputs, and their parameters' names. It computes
     /// numbers as `loops` do.
-    pub(super) fn new(loops: &'a Loops, (inputs, outputs): (usize, usize), wide: bool) -> (Self, Vec<String>) {
-        let mut out = Writer::default();
+    pub(super) fn new(loops: &'a Loops, (inputs, outputs): (usize, usize), wide: bool, target: TargetSm) -> (Self, Vec<String>) {
+        let mut out = Writer::new(target);
         let named = |kind: &str, count: usize| (0..count).map(|nth| format!("{kind}{nth}")).collect::<Vec<_>>();
         let (inputs, outputs) = (named("in", inputs), named("out", outputs));
         let params = [&inputs[..], &outputs[..]].concat();
@@ -1184,7 +1179,14 @@ impl<'a> Body<'a> {
             }
             address
         });
-        (address, by.unwrap_or(0) * step as i64 * bytes as i64)
+        let offset = by.unwrap_or(0) * step as i64 * bytes as i64;
+        // What an address adds to its register is a signed word of 32 bits (PTX ISA, "Addresses as Operands"); more
+        // than that, as a step of a vector along a stride of gigabytes is, is added to the register first.
+        if i32::try_from(offset).is_ok() {
+            return (address, offset);
+        }
+        let op = if offset < 0 { "sub.u64" } else { "add.u64" };
+        (self.out.op(Bank::B64, op, &[&address, &offset.unsigned_abs().to_string()]), 0)
     }
 
     /// The register with an element, or with its bits where it is a float of 16.
@@ -1226,10 +1228,11 @@ impl<'a> Body<'a> {
         if bits >= 32 {
             return word.to_owned();
         }
-        let above = 32 - bits * (nth + 1);
+        let width = if ty == Ty::E2m1 { 4 } else { bits };
+        let above = 32 - bits * nth - width;
         let high = if above > 0 { self.out.op(Bank::B32, "shl.b32", &[word, &above.to_string()]) } else { word.into() };
         let op = if ty.is_signed() { "shr.s32" } else { "shr.u32" };
-        let own = self.out.op(Bank::B32, op, &[&high, &(32 - bits).to_string()]);
+        let own = self.out.op(Bank::B32, op, &[&high, &(32 - width).to_string()]);
         if ty == Ty::Pred { self.out.op(Bank::Pred, "setp.ne.u32", &[&own, "0"]) } else { own }
     }
 
