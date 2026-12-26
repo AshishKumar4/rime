@@ -709,9 +709,69 @@ impl Loops {
     }
 }
 
-/// Resident thread capacity shared by fold planning and vector selection.
-pub fn resident_threads(facts: &NvidiaTargetFacts) -> u64 {
-    u64::from(facts.multiprocessors) * u64::from(facts.resident_threads)
+/// Minimum whole waves of vector loads whose outstanding bytes cover the DRAM
+/// bandwidth-delay product. The rate is an exact fraction of bytes per SM clock
+/// across the whole device. The numerator and the bytes in one wave fit in u64.
+pub const fn stream_waves(latency: u32, units: u32, cycles: u32, sms: u32) -> u64 {
+    use crate::codegen::legalize::div_ceil_u64;
+    let window = div_ceil_u64(latency as u64 * units as u64, cycles as u64);
+    div_ceil_u64(window, sms as u64 * BLOCK * write::VECTOR * write::AHEAD)
+}
+
+/// Shared by split planning, the count used in fusion, and the emitted launch.
+#[derive(Clone, Copy, Debug)]
+pub struct Parallelism {
+    pub resident: u64,
+    /// L2 capacity and the active threads needed for a streaming column fold.
+    stream: Option<(u64, u64)>,
+    sums: bool,
+}
+
+impl Parallelism {
+    pub fn of(facts: &NvidiaTargetFacts) -> Result<Self, IsaLegalityError> {
+        use rime_facts::{bounds::SkuBounds, catalog::pinned_facts_for, quote::sku_of};
+        let sms = facts.multiprocessors;
+        let resident = u64::from(sms) * u64::from(facts.resident_threads);
+        let sums = target_reduces_vectors(facts.target_sm);
+        let measured = sku_of(facts.target_sm).and_then(pinned_facts_for);
+        let stream = match measured.and_then(|part| Some((part, part.dram_latency?, part.l2_bytes?))) {
+            Some((part, latency, l2)) => {
+                let defect = IsaLegalityError::CatalogFactUnavailable;
+                let bounds = SkuBounds::from_facts(part).map_err(|_| defect)?;
+                let rate = bounds.dram.ok_or(defect)?.capacity.rate;
+                let units = u32::try_from(rate.units).map_err(|_| defect)?;
+                let cycles = u32::try_from(rate.cycles).map_err(|_| defect)?;
+                let waves = stream_waves(latency, units, cycles, sms);
+                let l2 = u64::try_from(l2).map_err(|_| defect)?;
+                Some((l2, waves * u64::from(sms) * BLOCK))
+            }
+            _ => None,
+        };
+        Ok(Self { resident, stream, sums })
+    }
+
+    /// A reduction of partial sums that fit in cache still needs independent
+    /// work across the device. Only a streaming load can use the DRAM window.
+    pub fn stream_threads(self, bytes: u64) -> Option<u64> {
+        self.stream.and_then(|(l2, threads)| (bytes > l2).then_some(threads))
+    }
+
+    /// Largest aligned split length keeping enough independent column vectors in
+    /// flight. The final piece must itself have a full window of prefetched turns.
+    /// Only a full, row-aligned sweep of the matrix qualifies.
+    pub fn stream_piece(self, matrix: Buffer, depth: u64, columns: u64) -> Option<u64> {
+        let per = write::VECTOR / matrix.ty.bytes();
+        if columns == 0 || !columns.is_multiple_of(per) || depth.checked_mul(columns)? != matrix.count {
+            return None;
+        }
+        let threads = self.stream_threads(matrix.count.checked_mul(matrix.ty.bytes())?)?;
+        let pieces = threads.div_ceil(columns / per);
+        if pieces <= 1 {
+            return Some(depth);
+        }
+        let max = depth.checked_sub(write::AHEAD)? / (pieces - 1);
+        (max >= write::AHEAD).then_some(max / write::AHEAD * write::AHEAD)
+    }
 }
 
 /// The kernel for `loops` on the catalog part of `target`.
@@ -730,7 +790,7 @@ pub fn emit_with_facts(loops: &Loops, facts: NvidiaTargetFacts) -> Result<Genera
     }
     let mut loops = loops.clone();
     loops.parts.iter_mut().for_each(Part::simplify);
-    let written = write::write(&loops, facts.target_sm, resident_threads(&facts))?;
+    let written = write::write(&loops, facts.target_sm, Parallelism::of(&facts).map_err(LoopsError::Target)?)?;
     let threads = threads(written.steps);
     let buffers = Buffers { inputs: &loops.inputs, outputs: &loops.outputs, in_place: &loops.in_place };
     certified(Emitter::Loops, written, &buffers, (threads, 0), facts)
@@ -834,9 +894,9 @@ impl Phases {
 }
 
 impl Loops {
-    /// The steps that a launch of it takes, on a device that holds `device` threads at once: one each a block of
+    /// The steps that a launch of it takes on `device`: one each a block of
     /// [`Phases`] has where there are no more than [`BLOCK`].
-    pub fn steps(&self, device: u64) -> Result<u64, LoopsError> {
+    pub fn steps(&self, device: Parallelism) -> Result<u64, LoopsError> {
         let mut loops = self.clone();
         loops.parts.iter_mut().for_each(Part::simplify);
         write::steps(&loops, device)
@@ -892,7 +952,7 @@ pub fn emit_phases_with_facts(phases: &Phases, facts: NvidiaTargetFacts) -> Resu
     if inputs.len() + outputs.len() > MOST_BUFFERS {
         return Err(LoopsError::TooLarge.into());
     }
-    let written = write::write_phases(&simple, facts.target_sm, resident_threads(&facts))?;
+    let written = write::write_phases(&simple, facts.target_sm, Parallelism::of(&facts).map_err(LoopsError::Target)?)?;
     // One block, so that a barrier is all a phase waits at.
     let threads = threads(written.steps);
     if written.steps > threads {

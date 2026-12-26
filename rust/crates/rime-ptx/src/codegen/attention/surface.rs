@@ -318,6 +318,9 @@ pub struct AttentionSurface {
     /// is left, `lo`'s product first and `hi`'s onto it: `mma.sync` from its fp32 words in registers, `wgmma` and `tcgen05`
     /// from tiles of the halves (`plan::halves_tiled`). `D` stays the diagonal of the `dP` the backward forms.
     pub split_grads: bool,
+    /// Backward: cost-selected query-stationary `dQ` pass (`R10`): runs `BackwardDq` (no global `dQ` atomics) and
+    /// `BackwardDkvDq` (`adds_query_grads = false`) whenever CM02 prices two passes faster than one atomic pass.
+    pub separate_dq: bool,
 }
 
 impl Default for AttentionSurface {
@@ -347,6 +350,7 @@ impl Default for AttentionSurface {
             deterministic: false,
             highest: false,
             split_grads: false,
+            separate_dq: false,
         }
     }
 }

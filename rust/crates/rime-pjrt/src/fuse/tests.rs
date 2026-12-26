@@ -1850,6 +1850,48 @@ fn a_split_projection_keeps_the_device_busy_through_its_merge() {
     }
 }
 
+/// A cold projection much larger than L2 must cover the pinned bandwidth-delay product.
+/// The launched grid should remain within one split of the first whole wave count
+/// meeting that bound. Rounding a split's depth may leave one shorter piece.
+#[test]
+fn streaming_columns_keep_a_full_window_in_flight() {
+    use rime_facts::{bounds::SkuBounds, catalog::pinned_facts_for, quote::sku_of};
+    for (major, minor) in [(9, 0), (10, 0), (10, 3)] {
+        let mut device = DeviceTarget { sm_major: major, sm_minor: minor, ..B200 };
+        let sm = device.to_target_sm().unwrap();
+        let part = pinned_facts_for(sku_of(sm).unwrap()).unwrap();
+        let caps = SkuBounds::from_facts(part).unwrap();
+        device.sm_count = caps.sms;
+        device.l2_bytes = part.l2_bytes.unwrap() as u64;
+        let target = Target { device: Some(device), devices: vec![0], ..Target::default() };
+        let (k, n) = (4096, 24576);
+        let mut maker = Maker::new(22);
+        let x = maker.param(Element::Bf16, &[1, k]);
+        let w = maker.param(Element::Bf16, &[k, n]);
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
+        let y = maker.op(0, Op::Dot(dot), &[x, w], (Element::Bf16, &[1, n]));
+        let plan = compile(maker.returns(&[y]), &Options::default(), &target).unwrap();
+        let [product, merge] = &plan.steps[..] else { panic!("a split product") };
+        let grid = |step: &Step| {
+            let Action::Launch(kernel) = &step.action else { panic!("a kernel") };
+            let launch = &kernel.launches[0];
+            let abi = &launch.code.abi;
+            let bound = abi.eval_launch(launch.code.target, &launch.args, &launch.rets, &[], None).unwrap();
+            u64::from(bound.grid()[0]) * u64::from(abi.required_block[0])
+        };
+        let parallel = Parallelism::of(&loops::facts(&device).unwrap()).unwrap();
+        let active = grid(product);
+        let required = parallel.stream_threads(k * n * 2).unwrap();
+        let rate = caps.dram.unwrap().capacity.rate;
+        let covers = |threads: u64| u128::from(threads) * 16 * 4 * rate.cycles
+            >= u128::from(part.dram_latency.unwrap()) * rate.units;
+        assert!(covers(active));
+        assert!(!covers(required - BLOCK * u64::from(caps.sms)));
+        assert!((required..required + n / 8).contains(&active), "{sm:?} {active} vs {required}");
+        assert_eq!(grid(merge), n);
+    }
+}
+
 /// A grid of full vectors can occupy a smaller part of the same architecture while leaving SMs idle
 /// on the larger one. The emitted launch must agree with the thread count used by fusion on each.
 #[test]
@@ -1870,7 +1912,8 @@ fn column_vectors_use_the_devices_own_processor_count() {
         let device = launch.kernel.module.target_sm;
         let run = abi.eval_launch(device, &launch.args, &launch.rets, &[], None).unwrap();
         let threads = u64::from(run.grid()[0]) * u64::from(abi.required_block[0]);
-        assert_eq!(threads, op.steps(u64::from(sm_count) * 2048).unwrap());
+        let parallel = Parallelism::of(&loops::facts(&target).unwrap()).unwrap();
+        assert_eq!(threads, op.steps(parallel).unwrap());
         threads
     };
     assert!(grid_threads(114) < grid_threads(132));
@@ -2809,4 +2852,154 @@ fn a_branch_may_return_what_is_around_it() {
     let program = maker.returns(&[chosen]);
     let (_, found, want) = both(&program, &mut maker.random);
     assert_eq!(found, want);
+}
+
+/// Weighted training `rime.row_norm_fwd` -> `rime.gemm` + `rime.row_norm_bwd` must stay sound
+/// through PJRT recognition and execution: unspliceable multi-composite splits are declined at
+/// admission (never partially rewriting `row_norm_bwd` or erasing `y`), and executed outputs match
+/// the composite fallback definitions.
+#[test]
+fn weighted_row_norm_train_stays_sound_through_pjrt_recognition() {
+    use crate::program::{Composite, Dot, Setting};
+
+    let mut maker = Maker::new(19634);
+    let (rows, cols, out_cols) = (64u64, 128u64, 128u64);
+    let x = maker.param(Element::Bf16, &[rows, cols]);
+    let sc = maker.param(Element::Bf16, &[cols]);
+    let w = maker.param(Element::Bf16, &[cols, out_cols]);
+    let dy = maker.param(Element::Bf16, &[rows, cols]);
+    let (wide, row) = ((Element::F32, &[rows, cols][..]), (Element::F32, &[rows][..]));
+
+    let float_in = |maker: &mut Maker, body: usize, val: f64, dims: &[u64]| -> Value {
+        let mut bytes = vec![0; Element::F32.bytes()];
+        Number::Float(val).write(Element::F32, &mut bytes);
+        maker.op(body, Op::Constant(Literal { bytes, splat: true }), &[], (Element::F32, dims))
+    };
+
+    // Fallback body for `rime.row_norm_fwd(x, sc) -> (y, msq)`.
+    let fwd_body = maker.body(&[x, sc]);
+    let [fx, fsc] = maker.program.bodies[fwd_body].args[..] else { unreachable!() };
+    let fx32 = maker.op(fwd_body, Op::Convert, &[fx], wide);
+    let fsq = maker.op(fwd_body, Op::Binary(Binary::Multiply), &[fx32, fx32], wide);
+    let fsum = maker.reduce(fwd_body, fsq, &[1], Binary::Add, 0);
+    let fcols = float_in(&mut maker, fwd_body, cols as f64, &[rows]);
+    let fmean = maker.op(fwd_body, Op::Binary(Binary::Divide), &[fsum, fcols], row);
+    let feps = float_in(&mut maker, fwd_body, 1e-6, &[rows]);
+    let fmsq = maker.op(fwd_body, Op::Binary(Binary::Add), &[fmean, feps], row);
+    let finv = maker.op(fwd_body, Op::Unary(Unary::Rsqrt), &[fmsq], row);
+    let finv_b = maker.op(fwd_body, Op::Broadcast { dims: vec![0] }, &[finv], wide);
+    let fnorm = maker.op(fwd_body, Op::Binary(Binary::Multiply), &[fx32, finv_b], wide);
+    let fsc32 = maker.op(fwd_body, Op::Convert, &[fsc], (Element::F32, &[cols]));
+    let fsc_b = maker.op(fwd_body, Op::Broadcast { dims: vec![1] }, &[fsc32], wide);
+    let fy32 = maker.op(fwd_body, Op::Binary(Binary::Multiply), &[fnorm, fsc_b], wide);
+    let fy = maker.op(fwd_body, Op::Convert, &[fy32], (Element::Bf16, &[rows, cols]));
+    maker.program.bodies[fwd_body].results = vec![fy, fmsq];
+    let fwd_fn = maker.program.functions.len();
+    maker.program.functions.push(Function {
+        name: "rime.row_norm_fwd".into(),
+        body: fwd_body,
+        params: vec![Param::default(); 2],
+        results: vec![None; 2],
+        spaces: vec![Space::Device; 2],
+    });
+    let y = maker.value(Element::Bf16, &[rows, cols]);
+    let msq = maker.value(Element::F32, &[rows]);
+    let fwd_attrs = vec![
+        ("kind".into(), Setting::Text("rmsnorm".into())),
+        ("eps".into(), Setting::Float(1e-6)),
+    ];
+    maker.node(
+        0,
+        Op::Composite(Composite { name: "rime.row_norm_fwd".into(), version: 1, attrs: fwd_attrs, function: fwd_fn }),
+        &[x, sc],
+        vec![y, msq],
+    );
+
+    // Fallback body for `rime.gemm(y, w, b_layout="kn") -> out`.
+    let gemm_body = maker.body(&[y, w]);
+    let [ga, gb] = maker.program.bodies[gemm_body].args[..] else { unreachable!() };
+    let dot_op = Op::Dot(Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false });
+    let gout32 = maker.op(gemm_body, dot_op, &[ga, gb], (Element::F32, &[rows, out_cols]));
+    let gout = maker.op(gemm_body, Op::Convert, &[gout32], (Element::Bf16, &[rows, out_cols]));
+    maker.program.bodies[gemm_body].results = vec![gout];
+    let gemm_fn = maker.program.functions.len();
+    maker.program.functions.push(Function {
+        name: "rime.gemm".into(),
+        body: gemm_body,
+        params: vec![Param::default(); 2],
+        results: vec![None],
+        spaces: vec![Space::Device],
+    });
+    let gemm_out = maker.value(Element::Bf16, &[rows, out_cols]);
+    let gemm_attrs = vec![("b_layout".into(), Setting::Text("kn".into()))];
+    maker.node(
+        0,
+        Op::Composite(Composite { name: "rime.gemm".into(), version: 1, attrs: gemm_attrs, function: gemm_fn }),
+        &[y, w],
+        vec![gemm_out],
+    );
+
+    // Fallback body for `rime.row_norm_bwd(x, dy, msq, sc) -> (dx, dw[1, cols])`.
+    let bwd_body = maker.body(&[x, dy, msq, sc]);
+    let [bx, bdy, bmsq, bsc] = maker.program.bodies[bwd_body].args[..] else { unreachable!() };
+    let bx32 = maker.op(bwd_body, Op::Convert, &[bx], wide);
+    let bdy32 = maker.op(bwd_body, Op::Convert, &[bdy], wide);
+    let bsc32 = maker.op(bwd_body, Op::Convert, &[bsc], (Element::F32, &[cols]));
+    let bsc_b = maker.op(bwd_body, Op::Broadcast { dims: vec![1] }, &[bsc32], wide);
+    let binv = maker.op(bwd_body, Op::Unary(Unary::Rsqrt), &[bmsq], row);
+    let binv_b = maker.op(bwd_body, Op::Broadcast { dims: vec![0] }, &[binv], wide);
+    let bdy_w = maker.op(bwd_body, Op::Binary(Binary::Multiply), &[bdy32, bsc_b], wide);
+    let bprod = maker.op(bwd_body, Op::Binary(Binary::Multiply), &[bdy_w, bx32], wide);
+    let bdot = maker.reduce(bwd_body, bprod, &[1], Binary::Add, 0);
+    let bcols = float_in(&mut maker, bwd_body, cols as f64, &[rows]);
+    let bdot_m = maker.op(bwd_body, Op::Binary(Binary::Divide), &[bdot, bcols], row);
+    let bcoeff = maker.op(bwd_body, Op::Binary(Binary::Divide), &[bdot_m, bmsq], row);
+    let bcoeff_b = maker.op(bwd_body, Op::Broadcast { dims: vec![0] }, &[bcoeff], wide);
+    let bcorr = maker.op(bwd_body, Op::Binary(Binary::Multiply), &[bx32, bcoeff_b], wide);
+    let bdiff = maker.op(bwd_body, Op::Binary(Binary::Subtract), &[bdy_w, bcorr], wide);
+    let bdx32 = maker.op(bwd_body, Op::Binary(Binary::Multiply), &[bdiff, binv_b], wide);
+    let bdx = maker.op(bwd_body, Op::Convert, &[bdx32], (Element::Bf16, &[rows, cols]));
+    let bnx = maker.op(bwd_body, Op::Binary(Binary::Multiply), &[bx32, binv_b], wide);
+    let bdw_el = maker.op(bwd_body, Op::Binary(Binary::Multiply), &[bdy32, bnx], wide);
+    let bdw_1d = maker.reduce(bwd_body, bdw_el, &[0], Binary::Add, 0);
+    let bdw = maker.op(bwd_body, Op::Reshape, &[bdw_1d], (Element::F32, &[1, cols]));
+    maker.program.bodies[bwd_body].results = vec![bdx, bdw];
+    let bwd_fn = maker.program.functions.len();
+    maker.program.functions.push(Function {
+        name: "rime.row_norm_bwd".into(),
+        body: bwd_body,
+        params: vec![Param::default(); 4],
+        results: vec![None; 2],
+        spaces: vec![Space::Device; 2],
+    });
+    let dx = maker.value(Element::Bf16, &[rows, cols]);
+    let dw = maker.value(Element::F32, &[1, cols]);
+    let bwd_attrs = vec![
+        ("kind".into(), Setting::Text("rmsnorm".into())),
+        ("eps".into(), Setting::Float(1e-6)),
+    ];
+    maker.node(
+        0,
+        Op::Composite(Composite { name: "rime.row_norm_bwd".into(), version: 1, attrs: bwd_attrs, function: bwd_fn }),
+        &[x, dy, msq, sc],
+        vec![dx, dw],
+    );
+
+    let program = maker.returns(&[gemm_out, dx, dw]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    compiled.program.clone().checked().expect("recognized PJRT training program must stay well-typed and closed");
+    let read_bf16 = |bytes: &[u8]| -> Vec<f64> {
+        bytes.as_chunks::<2>().0.iter().map(|two| Number::read(Element::Bf16, two).float()).collect()
+    };
+    let read_f32 = |bytes: &[u8]| -> Vec<f64> {
+        bytes.as_chunks::<4>().0.iter().map(|four| Number::read(Element::F32, four).float()).collect()
+    };
+    for (out_idx, is_f32) in [(0usize, false), (1, false), (2, true)] {
+        let got = if is_f32 { read_f32(&found[0][out_idx]) } else { read_bf16(&found[0][out_idx]) };
+        let exp = if is_f32 { read_f32(&want[0][out_idx]) } else { read_bf16(&want[0][out_idx]) };
+        for (i, (g, e)) in got.into_iter().zip(exp).enumerate() {
+            let tol = if is_f32 { 5e-2 * e.abs().max(1.0) } else { 2e-2 * e.abs().max(1.0) };
+            assert!((g - e).abs() <= tol, "output {out_idx}[{i}]: got {g} want {e}");
+        }
+    }
 }
