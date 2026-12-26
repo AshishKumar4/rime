@@ -121,7 +121,8 @@ fn one_backward() {
         softcap: false,
         gqa_ratio: 1,
         swizzle: derive_gemm_swizzle(family, dtype, head_dim),
-        surface: AttentionSurface::default(),
+        // `HIGHEST` `1`: TF32's products split in three, its staged tiles left as they land.
+        surface: AttentionSurface { highest: std::env::var("HIGHEST").is_ok_and(|highest| highest == "1"), ..AttentionSurface::default() },
         kv_splits: 1,
         packed_heads: 1,
     })
@@ -134,8 +135,15 @@ fn one_backward() {
         let base = if forward { None } else { Some("%rd_dq_base") };
         let (ptx, waits) = give_up_spins(&kernel.ptx_text, kernel.threads_per_block, base);
         kernel.ptx_text = ptx;
+        kernel.formal_abi.ptx_blake3 = rime_ptx::codegen::abi::compute_ptx_blake3(&kernel.ptx_text);
         labels = waits;
         eprintln!("waits that give up: {labels:?}");
+    }
+    // `UNALIGNED` `1`: every `bar.sync` as `barrier.sync`, which warps may reach at instructions of their own.
+    if std::env::var("UNALIGNED").is_ok_and(|unaligned| unaligned == "1") {
+        kernel.ptx_text = kernel.ptx_text.replace("bar.sync 0;", "barrier.sync 0;");
+        kernel.formal_abi.ptx_blake3 = rime_ptx::codegen::abi::compute_ptx_blake3(&kernel.ptx_text);
+        eprintln!("barriers unaligned");
     }
     let threads = kernel.threads_per_block as usize;
     let kernel = load(&gpu, &kernel);
@@ -254,4 +262,107 @@ fn spins_give_up_where_they_wait() {
         .map(|e| format!("p{}:{:?}x{}x{}:{:?}", e.param_index, e.data_type, e.box_dim[0], e.box_dim[1], e.swizzle))
         .collect();
     panic!("{} | {} | {}", boxes.join(" "), kernel.threads_per_block, tokens.join(" "));
+}
+
+/// The kernel of the TF32 backward of 32x32 tiles on Hopper for heads `head_dim` wide.
+fn tf32_backward(head_dim: u32) -> rime_ptx::codegen::ir::GeneratedKernel {
+    let target = TargetSm::Sm90a;
+    let family = products_family(NvidiaTargetFacts::for_sm(target).unwrap().family, MmaDType::Tf32);
+    emit_attention_ptx(&AttentionCodegenSpec {
+        symbol: "hang".into(),
+        target_sm: target,
+        direction: AttentionDirection::BackwardDkvDq,
+        dtype: MmaDType::Tf32,
+        block_q: 32,
+        block_kv: 32,
+        head_dim,
+        value_dim: head_dim,
+        stages: 2,
+        cluster_ctas: 1,
+        allow_nonportable_cluster: false,
+        uses_cta_group_2: false,
+        uses_pdl: false,
+        mask: AttentionMask::Full,
+        softcap: false,
+        gqa_ratio: 1,
+        swizzle: derive_gemm_swizzle(family, MmaDType::Tf32, head_dim),
+        surface: AttentionSurface::default(),
+        kv_splits: 1,
+        packed_heads: 1,
+    })
+    .unwrap()
+}
+
+/// Of a kernel's text, each `bar.sync` (and warp-collective op) that some threads may not reach with the rest: inside a
+/// forward branch, or a loop, whose predicate is made of the thread's index. With the branch's line and text.
+fn barriers_apart(ptx: &str) -> Vec<String> {
+    let lines: Vec<&str> = ptx.lines().map(str::trim).collect();
+    let regs = |text: &str| -> Vec<String> {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '%' || c == '_' || c == '.'))
+            .filter(|t| t.starts_with('%'))
+            .map(|t| t.trim_end_matches('.').to_string())
+            .collect()
+    };
+    let mut varying: std::collections::HashSet<String> = ["%tid.x", "%tid", "%laneid", "%warpid"].iter().map(|s| s.to_string()).collect();
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for line in &lines {
+            if line.ends_with(':') || line.starts_with('.') || line.starts_with("//") || line.contains(" bra ") || line.starts_with("bra") {
+                continue;
+            }
+            let body = line.strip_prefix('@').map_or(*line, |rest| rest.split_once(' ').map_or("", |(_, r)| r));
+            let Some((op, operands)) = body.split_once(' ') else { continue };
+            if op.starts_with("st.") || op.starts_with("red.") || op.starts_with("bar") || op.starts_with("mbarrier") || op.starts_with("cp.") || op.starts_with("fence") {
+                continue;
+            }
+            let mut all = regs(operands);
+            if all.is_empty() {
+                continue;
+            }
+            let dst = all.remove(0);
+            // The destinations an mma or a vector load writes are their own; only those of plain instructions spread.
+            if op.starts_with("mma") || op.starts_with("ld.shared") || op.starts_with("ld.global") || op.starts_with("ldmatrix") {
+                continue;
+            }
+            if !varying.contains(&dst) && all.iter().any(|r| varying.contains(r) || r.starts_with("%tid")) {
+                varying.insert(dst);
+                grew = true;
+            }
+        }
+    }
+    let label_at: std::collections::HashMap<&str, usize> =
+        lines.iter().enumerate().filter_map(|(i, l)| l.strip_suffix(':').map(|name| (name, i))).collect();
+    let mut found = Vec::new();
+    for (b, line) in lines.iter().enumerate() {
+        let Some(rest) = line.strip_prefix('@') else { continue };
+        let Some((pred, target)) = rest.split_once(" bra ") else { continue };
+        let pred = pred.trim_start_matches('!');
+        if !varying.contains(pred) {
+            continue;
+        }
+        let target = target.trim_end_matches(';').trim();
+        let Some(&t) = label_at.get(target) else { continue };
+        let range = if t > b { b + 1..t } else { t..b };
+        for i in range {
+            let l = lines[i];
+            if l.starts_with("bar.") || l.starts_with("barrier.") || l.contains("shfl.sync") || l.contains("vote.sync") || l.contains(".sync.aligned") && !l.starts_with("mma") && !l.starts_with("ldmatrix") {
+                found.push(format!("{i}: `{l}` under {b}: `{line}` -> {t}"));
+            }
+        }
+    }
+    found
+}
+
+/// Scratch: the barriers of the TF32 backward that threads may reach apart, for heads 32, 64 and 128 wide.
+#[test]
+fn barriers_threads_reach_apart() {
+    let mut report = Vec::new();
+    for head_dim in [32, 64, 128] {
+        let kernel = tf32_backward(head_dim);
+        let apart = barriers_apart(&kernel.ptx_text);
+        let bars = kernel.ptx_text.lines().filter(|l| l.trim().starts_with("bar.sync")).count();
+        report.push(format!("D{head_dim}: {bars} bars, {} apart: {}", apart.len(), apart.iter().take(6).cloned().collect::<Vec<_>>().join(" ;; ")));
+    }
+    panic!("{}", report.join(" ## "));
 }
