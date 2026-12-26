@@ -528,10 +528,13 @@ fn codegen_emit_attention_ptx<'py>(
             ..surface
         }
     };
-    // `delta`: the backward's `D` alone, of the backward these arguments state (`AttentionSurface::delta`).
+    // `delta`: the backward's `D` alone, of the backward these arguments state (`AttentionSurface::delta`); `queries`: its
+    // pass of the queries' gradient (`AttentionDirection::BackwardDq`), which a backward of two passes (`two_passes`, a
+    // deterministic one or one turning the queries' rotations back) runs before its walk of the queries, `backward`.
     let (dir, delta) = match direction {
         "forward" | "fwd" => (AttentionDirection::Forward, false),
         "backward" | "bwd" => (AttentionDirection::BackwardDkvDq, false),
+        "queries" => (AttentionDirection::BackwardDq, false),
         "delta" => (AttentionDirection::BackwardDkvDq, true),
         other => return Err(val_err(format!("unknown AttentionDirection {other:?}"))),
     };
@@ -2879,9 +2882,11 @@ fn codegen_plan_attention_launch<'py>(
     // What a backward makes (`BackwardMakes`): a delta call's `D` alone where it names its form, else the queries'
     // gradient alone or every gradient.
     let makes = match delta_form {
-        None => BackwardMakes { key_grads: !dq_only, query_grads: true, delta_of_output: false },
-        Some("products") => BackwardMakes { key_grads: false, query_grads: false, delta_of_output: false },
-        Some("output") => BackwardMakes { key_grads: false, query_grads: false, delta_of_output: true },
+        None => BackwardMakes { key_grads: !dq_only, query_grads: true, delta_of_output: false, adds_query_grads: true },
+        Some("products") => {
+            BackwardMakes { key_grads: false, query_grads: false, delta_of_output: false, adds_query_grads: false }
+        }
+        Some("output") => BackwardMakes { key_grads: false, query_grads: false, delta_of_output: true, adds_query_grads: false },
         Some(other) => return Err(val_err(format!("unknown attention delta_form {other:?}"))),
     };
     let req = AttentionPlanRequest {

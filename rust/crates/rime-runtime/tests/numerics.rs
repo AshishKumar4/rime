@@ -305,35 +305,46 @@ fn a_row_norm_computes_each_row() {
     }
 }
 
-/// A product's right matrix that is the second of two in one tensor, a view of it there as a stack's layer is, is
-/// read where it is: its product is of that matrix, launched and replayed from a graph given the view each time. A view
-/// past the tensor's end is none.
+/// A product's right matrix that is the second of two in one tensor is read where it is, a view of the tensor there as
+/// a stack's layer is: from a graph given the stack each run, the product is of that matrix. A matrix copied over the
+/// view first, as a cache's layer is updated in place, is the one the product then reads, and is in the stack after the
+/// run. A view past the stack's end, or from a byte that no tensor may start at, is none.
 #[test]
 fn a_matrix_product_reads_a_matrix_where_it_is_in_a_stack() {
     let (gpu, mut stream, target) = device();
     let shape @ [m, n, k] = CLUSTERED;
-    let bf16 = |values: &[i32]| -> Vec<u16> { values.iter().map(|&value| ((value as f32).to_bits() >> 16) as u16).collect() };
-    let (left, first, second) = (matrix(m, k as usize, 1), matrix(n, k as usize, 2), matrix(n, k as usize, 3));
-    let both = [first, second.clone()].concat();
-    let stack = gpu.from_host(&mut stream, BufferDType::Bf16, &[2 * n, k], &bf16(&both)).unwrap();
-    let layer_bytes = n * k * 2;
-    let layer = stack.within(layer_bytes, BufferDType::Bf16, &[n, k]).unwrap();
-    let a = gpu.from_host(&mut stream, BufferDType::Bf16, &[m, k], &bf16(&left)).unwrap();
+    let bf16 = |values: &[i32]| -> Vec<u16> {
+        values.iter().map(|&value| ((value as f32).to_bits() >> 16) as u16).collect()
+    };
+    let matrices = [(m, 1), (n, 2), (n, 3), (n, 4)].map(|(rows, seed)| matrix(rows, k as usize, seed));
+    let [left, first, second, third] = &matrices;
+    let a = gpu.from_host(&mut stream, BufferDType::Bf16, &[m, k], &bf16(left)).unwrap();
     let y = gpu.zeros(&mut stream, BufferDType::F32, &[m, n]).unwrap();
     let kernel = load(&gpu, &gemm(target, shape));
-    stream.run(kernel.launch(&[&a, &layer], &[&y], &[]).unwrap()).unwrap();
-    let want = product(&left, &second, k as usize);
-    assert!(y.to_host::<f32>(&mut stream).unwrap() == want, "launched");
-
+    let layer_bytes = n * k * 2;
+    for updated in [false, true] {
+        let both = bf16(&[&first[..], second].concat());
+        let stack = gpu.from_host(&mut stream, BufferDType::Bf16, &[2 * n, k], &both).unwrap();
+        let fresh = gpu.from_host(&mut stream, BufferDType::Bf16, &[n, k], &bf16(third)).unwrap();
+        let mut step = Step::new();
+        let whole = step.argument(BufferDType::Bf16, &[2 * n, k]).unwrap();
+        let layer = step.within(whole, layer_bytes, BufferDType::Bf16, &[n, k]).unwrap();
+        let [from, to, new] = [&a, &y, &fresh].map(|tensor| step.tensor(tensor));
+        if updated {
+            step.copy(new, layer).unwrap();
+        }
+        step.launch(&kernel, &[from, layer], &[to], &[]).unwrap();
+        let mut graph = gpu.compile(&mut stream, step).unwrap();
+        stream.replay_with(&mut graph, &[&stack], None).unwrap();
+        let read = if updated { third } else { second };
+        assert!(y.to_host::<f32>(&mut stream).unwrap() == product(left, read, k as usize), "updated {updated}");
+        let held = stack.to_host::<u16>(&mut stream).unwrap();
+        assert!(held == bf16(&[&first[..], read].concat()), "updated {updated}: the stack after the run");
+    }
     let mut step = Step::new();
-    let by = step.argument(BufferDType::Bf16, &[n, k]).unwrap();
-    let [from, to] = [&a, &y].map(|tensor| step.tensor(tensor));
-    step.launch(&kernel, &[from, by], &[to], &[]).unwrap();
-    let mut graph = gpu.compile(&mut stream, step).unwrap();
-    graph.ready(&[&layer]).unwrap();
-    stream.replay_with(&mut graph, &[&layer], None).unwrap();
-    assert!(y.to_host::<f32>(&mut stream).unwrap() == want, "replayed");
-    assert!(stack.within(layer_bytes + 2, BufferDType::Bf16, &[n, k]).is_err());
+    let whole = step.argument(BufferDType::Bf16, &[2 * n, k]).unwrap();
+    assert!(step.within(whole, layer_bytes + 256, BufferDType::Bf16, &[n, k]).is_err(), "past its end");
+    assert!(step.within(whole, 2, BufferDType::Bf16, &[n - 1, k]).is_err(), "from a byte no tensor starts at");
 }
 
 /// `a @ b.T` over small integers, which BF16 holds and F32 sums exactly: launched, then replayed

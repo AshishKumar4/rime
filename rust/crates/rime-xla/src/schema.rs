@@ -50,6 +50,14 @@ pub const COMPOSITE_SPLITK_GEMV_MERGE: &str = "rime.splitk_gemv_merge";
 pub const COMPOSITE_LINEAR_CE: &str = "rime.linear_ce";
 pub const COMPOSITE_LINEAR_CE_MERGE: &str = "rime.linear_ce_merge";
 
+/// The composites whose kernels may sum a product's depth in parts (`requested_splits`, 0 where the planner chooses),
+/// each adding its own into the output as it ends, in whatever order they end: in one part, each sum has one order.
+pub const SUMMED_IN_PARTS: [&str; 2] = [COMPOSITE_STAGE4_GEMM, COMPOSITE_GROUPED_TGMM];
+
+/// The composites whose kernels add into their results in whatever order their blocks end, with no order to ask for:
+/// their sums differ from run to run.
+pub const SUMMED_IN_NO_ORDER: [&str; 1] = [COMPOSITE_QSA_ATTENTION_BWD];
+
 // Stage 4 specialized GEMM family.
 pub const COMPOSITE_SYRK: &str = "rime.syrk";
 pub const COMPOSITE_CHAINED_GEMM: &str = "rime.chained_gemm";
@@ -1243,9 +1251,12 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("lse_tail", "(direction == backward || direction == bwd || direction == delta)"),
             // `D`, or a delta's `O` where it is of the output form (a dropout's is of the products form, unless stated).
             opt_slot("d_scratch", "(direction == backward || direction == bwd) || direction == delta && delta_form == output || direction == delta && delta_form == none && dropout == none"),
-            opt_slot("dq_init", "(direction == backward || direction == bwd || direction == delta)"),
-            opt_slot("turns_init", "(direction == backward || direction == bwd || direction == delta) && deterministic || (direction == backward || direction == bwd) && rope != none && query_rope != false"),
-            opt_slot("ticket_init", "(direction == backward || direction == bwd || direction == delta) && deterministic"),
+            // `dQ`'s zeros (a delta's `D`'s terms), but of a backward of two passes (deterministic, or turning the queries'
+            // rotations back), whose pass of the queries' gradient writes `dQ` whole (`two_passes`).
+            opt_slot("dq_init", "direction == delta || (direction == backward || direction == bwd) && !deterministic && (rope == none || query_rope == false)"),
+            // A deterministic delta's turns at its partials of `D`, and the ticket its CTAs draw their tiles by.
+            opt_slot("turns_init", "direction == delta && deterministic"),
+            opt_slot("ticket_init", "direction == delta && deterministic"),
             opt_slot("span_starts", "spans"),
             opt_slot("span_ends", "spans"),
             opt_slot("span_q_ids", "spans && ids"),
@@ -1281,8 +1292,8 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("q_prologued", "(direction == forward || direction == fwd) && keeps_prologued"),
             opt_slot("dout_ungated", "direction == delta && gate != none"),
             opt_slot("dgate", "direction == delta && gate != none"),
-            opt_slot("turns", "(direction == backward || direction == bwd || direction == delta) && deterministic || (direction == backward || direction == bwd) && rope != none && query_rope != false"),
-            opt_slot("ticket", "(direction == backward || direction == bwd || direction == delta) && deterministic"),
+            opt_slot("turns", "direction == delta && deterministic"),
+            opt_slot("ticket", "direction == delta && deterministic"),
             opt_slot("dbias", "(direction == backward || direction == bwd) && bias_grads"),
             opt_slot("dbias_k", "(direction == backward || direction == bwd) && bias_grads && bias == separable"),
         ],

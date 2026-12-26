@@ -123,14 +123,19 @@ impl Bias {
         matches!(self, Self::Key { .. } | Self::Separable)
     }
 
-    /// Whether CTAs of different batch rows, heads or tiles of keys add into one place of its gradient: a term shared by
-    /// the rows or heads, or a band's shared by the queries (whose column `k - origin` keys of several tiles reach).
-    pub(super) fn grads_meet_across_ctas(self) -> bool {
+    /// Whether batch rows or heads share its terms, so that CTAs of several of them add into one place of its gradient:
+    /// a key's bias, a dense one or a band of no batch rows or heads of its own.
+    pub(super) const fn shared(self) -> bool {
         match self {
-            Self::Key { rows, heads } | Self::Dense { rows, heads } => !rows || !heads,
-            Self::Band { rows, heads, queries, .. } => !rows || !heads || !queries,
+            Self::Key { rows, heads } | Self::Dense { rows, heads } | Self::Band { rows, heads, .. } => !rows || !heads,
             Self::Separable => false,
         }
+    }
+
+    /// Whether the queries share a band's terms: the column `k - origin` of one is reached by the keys of several tiles,
+    /// and by several rows of one tile, which add into it in no order.
+    pub(super) const fn shared_by_queries(self) -> bool {
+        matches!(self, Self::Band { queries: false, .. })
     }
 }
 
@@ -361,6 +366,14 @@ impl AttentionSurface {
     /// the dropout, where a fill gives hidden keys probabilities or a dropout drops some, in a backward that makes `dV`.
     pub fn keeps_probabilities(&self) -> bool {
         self.bias_grads && !self.dq_only && (self.fill || self.dropout.is_some())
+    }
+
+    /// Backward: whether each batch row and query head adds its part of the bias's gradient into a row of scratch of its
+    /// own, laid out as the bias's terms, that the composite's next launch adds over the rows or heads the bias shares in
+    /// their order: a deterministic call's of a shared bias (`Bias::shared`), whose CTAs of several batch rows or heads
+    /// would otherwise add into one place in no order.
+    pub fn gathers_bias_grads(&self) -> bool {
+        self.deterministic && self.bias_grads && self.bias.is_some_and(Bias::shared)
     }
 
     /// Whether the forward is a quantized call's: its operands' scales, or its probabilities rounded to codes, which a
@@ -660,7 +673,9 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
             u64s.push("%rd_bias_aux".into());
         }
         if spec.surface.bias_grads {
-            u64s.extend(["%rd_dbias", "%rd_dbias_k"].map(String::from));
+            // The gradient's pointers, and the address of each add into it: registers of their own, so that an address
+            // of a gathered gradient's scratch (`AttentionSurface::gathers_bias_grads`) goes into no other.
+            u64s.extend(["%rd_dbias", "%rd_dbias_k", "%rd_dbias_at"].map(String::from));
             f32s.extend(["%f_g", "%f_gsum", "%f_gshfl", "%f_gsend", "%f_gkeep"].map(String::from));
             b32s.extend(["%r_gsh_in", "%r_gsh_out", "%r_gcol"].map(String::from));
             // A deterministic call's sums of each column, a tile's, until its warps add them in order
@@ -682,7 +697,13 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
                         u64s.push(format!("%rd_dbias_q{slot}"));
                         f32s.push(format!("%f_grow{slot}"));
                     }
-                    Bias::Dense { .. } | Bias::Band { .. } => u64s.push(format!("%rd_dbias_row{slot}")),
+                    Bias::Dense { .. } | Bias::Band { .. } => {
+                        u64s.push(format!("%rd_dbias_row{slot}"));
+                        // A gathered row's first term among the scratch's, whose start aligns 16 bytes: its phase.
+                        if spec.surface.gathers_bias_grads() {
+                            b32s.push(format!("%r_dbias_ph{slot}"));
+                        }
+                    }
                 }
             }
             if bias == Bias::Separable {
@@ -698,7 +719,7 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
     if spec.keeps_tail() {
         f32s.extend(["%f_lse_tail", "%f_lse_ta"].map(String::from));
         preds.push("%p_lse_tf".into());
-        if spec.direction == AttentionDirection::BackwardDkvDq {
+        if spec.backward() {
             u64s.push("%rd_lse_tail".into());
             f32s.extend(slots.iter().map(|slot| format!("%f_lse_tail{slot}")));
         }
@@ -770,7 +791,7 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
     }
     decls.extend(gate_registers(spec));
     decls.extend(prologue_registers(spec));
-    if spec.direction == AttentionDirection::BackwardDkvDq {
+    if spec.backward() {
         decls.extend(super::bwd::turn_registers(spec));
     }
     decls
@@ -943,6 +964,42 @@ pub(super) fn emit_backward_heads(body: &mut Vec<String>, spec: &AttentionCodege
     }
 }
 
+/// Emits `%r_bid_bh`, `%r_bid_kv`, `%r_batch`, `%r_q_head` and `%r_kv_head` of a CTA of a backward's walk of the keys
+/// (`AttentionCodegenSpec::walks_keys`), which holds a tile of one head's queries: its grid is a forward's of no split or
+/// part, `(query tiles, BH, 1)` for `[BH, S, D]` and `(query tiles, B, Hq)` for `[B, S, H, D]`, and its key head that of
+/// its query head's group.
+pub(super) fn emit_query_heads(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+    let (heads, kv_heads) = (spec.surface.heads, spec.kv_heads());
+    match spec.surface.layout {
+        AttentionLayout::Bhsd => {
+            body.push("mov.u32 %r_bid_bh, %ctaid.y;".into());
+            emit_divide(body, "%r_bid_kv", "%r_bid_bh", spec.gqa_ratio);
+            if spec.reads_rows() {
+                emit_divide(body, "%r_batch", "%r_bid_bh", heads);
+                body.extend([format!("mul.lo.u32 %r_q_head, %r_batch, {heads};"), "sub.u32 %r_q_head, %r_bid_bh, %r_q_head;".into()]);
+                emit_divide(body, "%r_kv_head", "%r_q_head", spec.gqa_ratio);
+            }
+        }
+        AttentionLayout::Bshd => {
+            body.extend([
+                "mov.u32 %r_batch, %ctaid.y;".into(),
+                "mov.u32 %r_q_head, %ctaid.z;".into(),
+                format!("mad.lo.u32 %r_bid_bh, %r_batch, {heads}, %r_q_head;"),
+            ]);
+            emit_divide(body, "%r_kv_head", "%r_q_head", spec.gqa_ratio);
+            body.push(format!("mad.lo.u32 %r_bid_kv, %r_batch, {kv_heads}, %r_kv_head;"));
+        }
+    }
+}
+
+/// Zeroes the sums of a separable bias's gradient over a thread's two rows (`%f_grow0`, `%f_grow1`), which a walk of the
+/// keys adds every tile's part into (`bwd::emit_query_grads_out`).
+pub(super) fn emit_bias_rows_zero(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+    if bias_sums_rows(spec) {
+        body.extend(["mov.f32 %f_grow0, 0f00000000;".into(), "mov.f32 %f_grow1, 0f00000000;".into()]);
+    }
+}
+
 /// `dst = src / by` for a constant `by`.
 fn emit_divide(body: &mut Vec<String>, dst: &str, src: &str, by: u32) {
     if by == 1 {
@@ -1033,7 +1090,7 @@ pub(super) fn emit_surface_setup(body: &mut Vec<String>, spec: &AttentionCodegen
             "@%p_valid min.f32 %f_fill, %f_fill, 0f7F7FFFFF;".into(),
         ]);
     }
-    if spec.keeps_tail() && spec.direction == AttentionDirection::BackwardDkvDq {
+    if spec.keeps_tail() && spec.backward() {
         pointer(body, "%rd_lse_tail", "ptr_lse_tail");
     }
     if let Some(dropout) = spec.surface.dropout {
@@ -1428,6 +1485,18 @@ pub(super) fn emit_row_terms(body: &mut Vec<String>, spec: &AttentionCodegenSpec
             }
             body.extend([format!("mul.lo.u64 %rd_sf, %rd_sf, {};", 4 * elems), format!("add.u64 {dst}, {base}, %rd_sf;")]);
         };
+    // `dst = base + ((index * Sq + %r_bias_q) * keys) * 4`: a dense bias's row of row `index` of the operand.
+    let dense_row = |body: &mut Vec<String>, dst: &str, base: &str, keys: &str| {
+        body.extend([
+            "mul.wide.u32 %rd_sf, %r_bias_c, %r_seq_q;".into(),
+            "cvt.u64.u32 %rd_sf_ptr, %r_bias_q;".into(),
+            "add.u64 %rd_sf, %rd_sf, %rd_sf_ptr;".into(),
+            format!("cvt.u64.u32 %rd_sf_ptr, {keys};"),
+            "mul.lo.u64 %rd_sf, %rd_sf, %rd_sf_ptr;".into(),
+            "shl.b64 %rd_sf, %rd_sf, 2;".into(),
+            format!("add.u64 {dst}, {base}, %rd_sf;"),
+        ]);
+    };
     // The terms of the keys are a slot's own where a tile packs heads, the CTA's once otherwise.
     let own_keys = slot == "0" || spec.packed_heads > 1;
     let keys = key_extent(spec);
@@ -1457,14 +1526,8 @@ pub(super) fn emit_row_terms(body: &mut Vec<String>, spec: &AttentionCodegenSpec
             body.extend([
                 format!("setp.lt.u32 %p_bias_q{slot}, {q_tok}, %r_seq_q;"),
                 format!("selp.u32 %r_bias_q, {q_tok}, 0, %p_bias_q{slot};"),
-                "mul.wide.u32 %rd_sf, %r_bias_c, %r_seq_q;".into(),
-                "cvt.u64.u32 %rd_sf_ptr, %r_bias_q;".into(),
-                "add.u64 %rd_sf, %rd_sf, %rd_sf_ptr;".into(),
-                format!("cvt.u64.u32 %rd_sf_ptr, {keys};"),
-                "mul.lo.u64 %rd_sf, %rd_sf, %rd_sf_ptr;".into(),
-                "shl.b64 %rd_sf, %rd_sf, 2;".into(),
-                format!("add.u64 %rd_bias_row{slot}, %rd_bias, %rd_sf;"),
             ]);
+            dense_row(body, &format!("%rd_bias_row{slot}"), "%rd_bias", keys);
         }
         Bias::Band { width, rows, heads, queries, origin_rows } => {
             body.push(format!("setp.lt.u32 %p_bias_q{slot}, {q_tok}, %r_seq_q;"));
@@ -1483,6 +1546,30 @@ pub(super) fn emit_row_terms(body: &mut Vec<String>, spec: &AttentionCodegenSpec
         }
     }
     if !spec.surface.bias_grads {
+        return;
+    }
+    if spec.surface.gathers_bias_grads() {
+        // The row's part goes to the row of the scratch of its batch row and query head, laid out as the bias's terms
+        // (`AttentionSurface::gathers_bias_grads`).
+        emit_bias_head(body, spec, "%r_bias_c", (true, true), head);
+        let row = format!("%rd_dbias_row{slot}");
+        match bias {
+            Bias::Key { .. } => {
+                if own_keys {
+                    address(body, "%rd_dbias_k", "%rd_dbias", ("%r_bias_c", keys), None, 1);
+                }
+            }
+            Bias::Dense { .. } => dense_row(body, &row, "%rd_dbias", keys),
+            Bias::Band { width, queries: true, .. } => {
+                address(body, &row, "%rd_dbias", ("%r_bias_c", "%r_seq_q"), Some("%r_bias_q"), width);
+            }
+            Bias::Band { width, queries: false, .. } => address(body, &row, "%rd_dbias", ("%r_bias_c", "1"), None, width),
+            Bias::Separable => unreachable!("a separable bias's terms are each batch row's and head's own"),
+        }
+        // `%rd_sf` holds the row's bytes from the scratch's start, whose phase `emit_bias_grad_points` takes.
+        if matches!(bias, Bias::Dense { .. } | Bias::Band { .. }) {
+            body.extend([format!("cvt.u32.u64 %r_dbias_ph{slot}, %rd_sf;"), format!("shr.u32 %r_dbias_ph{slot}, %r_dbias_ph{slot}, 2;")]);
+        }
         return;
     }
     // The gradient lies as the bias does: each of its pointers at the bias's offset.
@@ -1652,8 +1739,8 @@ pub(super) fn emit_bias_grad_point(body: &mut Vec<String>, spec: &AttentionCodeg
     body.extend([
         format!("and.pred %p_bias, %p_bias, %p_bias_q{slot};"),
         format!("mul.wide.u32 %rd_sf, {at}, 4;"),
-        format!("add.u64 %rd_sf_ptr, %rd_dbias_row{slot}, %rd_sf;"),
-        format!("@%p_bias red.global.add.f32 [%rd_sf_ptr], {g};"),
+        format!("add.u64 %rd_dbias_at, %rd_dbias_row{slot}, %rd_sf;"),
+        format!("@%p_bias red.global.add.f32 [%rd_dbias_at], {g};"),
     ]);
 }
 
@@ -1683,9 +1770,14 @@ pub(super) fn emit_bias_grad_points(
         None => body.push(format!("mov.u32 %r_bias_k0, {kv_first};")),
     }
     if first {
+        // The row's first term's place among 16-byte words: of its address, or of a gathered row, of its place in the
+        // scratch, whose start aligns them.
+        if spec.surface.gathers_bias_grads() {
+            body.push(format!("mov.u32 %r_bias_h, %r_dbias_ph{slot};"));
+        } else {
+            body.extend([format!("cvt.u32.u64 %r_bias_h, {row};"), "shr.u32 %r_bias_h, %r_bias_h, 2;".into()]);
+        }
         body.extend([
-            format!("cvt.u32.u64 %r_bias_h, {row};"),
-            "shr.u32 %r_bias_h, %r_bias_h, 2;".into(),
             "add.u32 %r_bias_h, %r_bias_h, %r_bias_k0;".into(),
             "neg.s32 %r_bias_h, %r_bias_h;".into(),
             "and.b32 %r_bias_h, %r_bias_h, 3;".into(),
@@ -1701,7 +1793,7 @@ pub(super) fn emit_bias_grad_points(
         }
     };
     let address = |body: &mut Vec<String>| {
-        body.extend(["mul.wide.u32 %rd_sf, %r_bias_c, 4;".into(), format!("add.u64 %rd_sf_ptr, {row}, %rd_sf;")]);
+        body.extend(["mul.wide.u32 %rd_sf, %r_bias_c, 4;".into(), format!("add.u64 %rd_dbias_at, {row}, %rd_sf;")]);
     };
     // One term at column `%r_bias_c`, where `guard` holds and the column is the row's.
     let scalar = |body: &mut Vec<String>, term: &str, guard: &str| {
@@ -1711,7 +1803,7 @@ pub(super) fn emit_bias_grad_points(
             format!("and.pred %p_bias, %p_bias, {in_row};"),
         ]);
         address(body);
-        body.push(format!("@%p_bias red.global.add.f32 [%rd_sf_ptr], {term};"));
+        body.push(format!("@%p_bias red.global.add.f32 [%rd_dbias_at], {term};"));
     };
     // Four terms from column `%r_bias_c` at once where `active` holds and all four are the row's, else each alone.
     let window = |body: &mut Vec<String>, terms: [String; 4], active: &str| {
@@ -1726,7 +1818,7 @@ pub(super) fn emit_bias_grad_points(
         ]);
         address(body);
         body.extend([
-            format!("@%p_bias_v red.global.add.v4.f32 [%rd_sf_ptr], {{{}}};", terms.join(", ")),
+            format!("@%p_bias_v red.global.add.v4.f32 [%rd_dbias_at], {{{}}};", terms.join(", ")),
             "not.pred %p_bias_s, %p_bias_v;".into(),
             format!("and.pred %p_bias_s, %p_bias_s, {active};"),
         ]);
@@ -1829,8 +1921,8 @@ pub(super) fn emit_bias_grad_column(body: &mut Vec<String>, kv_tok: &str, sum: &
         format!("setp.lt.u32 %p_bias, {kv_tok}, %r_seq_kv;"),
         format!("and.pred %p_bias, %p_bias, {lead};"),
         format!("mul.wide.u32 %rd_sf, {kv_tok}, 4;"),
-        "add.u64 %rd_sf_ptr, %rd_dbias_k, %rd_sf;".into(),
-        format!("@%p_bias red.global.add.f32 [%rd_sf_ptr], {sum};"),
+        "add.u64 %rd_dbias_at, %rd_dbias_k, %rd_sf;".into(),
+        format!("@%p_bias red.global.add.f32 [%rd_dbias_at], {sum};"),
     ]);
 }
 

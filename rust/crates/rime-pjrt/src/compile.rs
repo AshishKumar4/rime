@@ -206,7 +206,7 @@ fn each_way(
         }
         tries.push(local);
         for local in tries {
-            if let Some(taken) = take(finish(local, target, fingerprint.clone())?) {
+            if let Some(taken) = take(finish(local, (target, options.deterministic), fingerprint.clone())?) {
                 return Ok(Some(taken));
             }
         }
@@ -218,29 +218,34 @@ fn each_way(
     Ok(None)
 }
 
-/// The arguments of `program` that no result takes over, in the device's memory: nothing writes them, so what reads
-/// them may read them where they are.
+/// The arguments of `program` in the device's memory: what is side by side in one, or in a version of it that a run
+/// makes in place, may be read where it is, a view of it (`Fuser::may_view`).
 fn viewable(program: &Program) -> HashSet<Value> {
-    let read = |param: &Param| param.alias.is_none() && !param.donor && param.space == Space::Device;
     let args = program.bodies[program.main().body].args.iter();
-    args.zip(&program.main().params).filter(|(_, param)| read(param)).map(|(arg, _)| *arg).collect()
+    let on_device = |(_, param): &(&Value, &Param)| param.space == Space::Device;
+    args.zip(&program.main().params).filter(on_device).map(|(arg, _)| *arg).collect()
 }
 
-/// [`compile`] once the program is what each device does.
-pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> Result<Compiled, Error> {
+/// [`compile`] once the program is what each device does, its kernels each summing in one order where runs are to agree
+/// to the bit (`deterministic`).
+pub(crate) fn finish(
+    mut local: Local,
+    (target, deterministic): (&Target, bool),
+    fingerprint: String,
+) -> Result<Compiled, Error> {
     // What Rime's recognition finds of its kernels becomes their composites, before products are put in their order:
     // of each layer of a scan, written out turn by turn, as of a program that has its layers apart.
     let viewable = viewable(&local.program);
     if let Some(device) = &target.device {
         crate::apart::write_out(&mut local, &viewable)?;
-        crate::fusion::recognize(&mut local.program, device)?;
-        for_kernels(&mut local.program, device)?;
+        crate::fusion::recognize(&mut local.program, device, deterministic)?;
+        for_kernels(&mut local.program, device, deterministic)?;
         crate::simplify::simplify(&mut local.program)?;
     }
     let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let hosted = crate::spaces::hosted(&local.program)?;
     let stacked = stacked(&local.program);
-    let mut main = frames(&mut local, target, &mut without, &mut declined, &mut refused)?;
+    let mut main = frames(&mut local, (target, deterministic), &mut without, &mut declined, &mut refused)?;
     // Of what nothing here computes, only what runs is refused: a composite a kernel takes never runs its definition.
     let unknown = crate::frames::unknown(&local.program, &main);
     if !unknown.is_empty() {
@@ -261,7 +266,9 @@ pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> 
         let hosted = &hosted;
         let threads = resident_threads(device)?;
         let viewable = &viewable;
-        let mut fuser = Fuser { program: &mut local.program, threads, same, within, viewable, refused, hosted };
+        let updated = HashMap::new();
+        let program = &mut local.program;
+        let mut fuser = Fuser { program, threads, same, within, viewable, updated, refused, hosted };
         main = fuser.frame(main);
         if !fuser.refused.is_empty() {
             let refused: Vec<String> = without.into_iter().chain(fuser.refused).collect();
@@ -414,15 +421,20 @@ impl Placer<'_> {
         self.of.get(&value) == Some(&tensor)
     }
 
-    /// Whether nothing in `frame` needs `value` after its work number `nth`.
+    /// Whether nothing in `frame` needs `value` after its work number `nth`, itself or a view of it.
     fn is_over(&self, frame: &Frame, value: Value, nth: usize) -> bool {
-        let kept = frame.results.iter().any(|result| self.is(*result) == value);
+        let kept = frame.results.iter().any(|result| self.bytes_of(*result) == value);
         !kept && frame.work[nth + 1..].iter().all(|work| self.reads(work, value).is_empty())
     }
 
-    /// The places at which `work` reads `value`.
+    /// The value whose bytes `value` has: what it is a view of, or what it is by another name.
+    fn bytes_of(&self, value: Value) -> Value {
+        self.within.get(&self.is(value)).map_or(self.is(value), |(of, _)| self.is(*of))
+    }
+
+    /// The places at which `work` reads `value`, itself or a view of it.
     fn reads(&self, work: &Work, value: Value) -> Vec<usize> {
-        (0..work.reads.len()).filter(|nth| self.is(work.reads[*nth]) == value).collect()
+        (0..work.reads.len()).filter(|nth| self.bytes_of(work.reads[*nth]) == value).collect()
     }
 
     /// Whether `work` can compute `value` where `old` is: it does not read that, or only what it is about to replace.
@@ -500,7 +512,7 @@ impl Placer<'_> {
             if from == goal.tensor || goal.old == Some(*value) {
                 continue;
             }
-            if goals.iter().any(|other| other.old == Some(*value)) {
+            if goals.iter().any(|other| other.old == Some(self.bytes_of(*value))) {
                 let between = self.fresh(*value);
                 steps.push(Step { action: Action::Copy, reads: vec![from], writes: vec![between] });
                 late.push(Step { action: Action::Copy, reads: vec![between], writes: vec![goal.tensor] });
@@ -640,16 +652,18 @@ impl Placer<'_> {
             Action::Loop { own, .. } => (&own[..], false),
             _ => (&[][..], true),
         };
-        let only_read = step.reads.iter().filter(|tensor| !step.writes.contains(tensor));
+        // A view's bytes are those of the tensor it is of: what reads it reads that.
+        let of = |tensor: &usize| self.tensors[*tensor].within.map_or(*tensor, |(of, _)| of);
+        let reads: Vec<usize> = step.reads.iter().map(of).collect();
         let mut found: Vec<Access> = Vec::new();
-        for tensor in only_read {
+        for tensor in reads.iter().filter(|tensor| !step.writes.contains(tensor)) {
             if !found.iter().any(|access| access.tensor == *tensor) {
                 found.push(Access { tensor: *tensor, kind: AccessKind::Read });
             }
         }
         found.extend(step.writes.iter().map(|tensor| Access {
             tensor: *tensor,
-            kind: AccessKind::Write { reads: !whole || step.reads.contains(tensor), all: whole },
+            kind: AccessKind::Write { reads: !whole || reads.contains(tensor), all: whole },
         }));
         found.extend(own.iter().map(|tensor| Access {
             tensor: *tensor,

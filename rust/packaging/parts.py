@@ -25,22 +25,32 @@ from pathlib import Path
 _READS_VERSION = "CARGO_PKG_VERSION"
 
 
-def _is_type_only_class(node: ast.ClassDef) -> bool:
-    """Whether the stub's class is a `TypedDict` or `Protocol`, which only types have."""
-    for base in node.bases:
-        if isinstance(base, ast.Name) and base.id in ("TypedDict", "Protocol"):
-            return True
-        if isinstance(base, ast.Attribute) and base.attr in ("TypedDict", "Protocol"):
-            return True
-    return False
+def _base_name(base: ast.expr) -> str | None:
+    if isinstance(base, ast.Subscript):
+        base = base.value
+    if isinstance(base, ast.Name):
+        return base.id
+    if isinstance(base, ast.Attribute):
+        return base.attr
+    return None
 
 
 def runtime_names(stub_text: str) -> list[str]:
     """The public functions, classes and constants `rime._rime` has at run time, as its stub declares them: not the
-    type-only declarations (`TypedDict`, `Protocol`, type aliases)."""
+    type-only declarations (`TypedDict`, `Protocol`, their subclasses, type aliases)."""
+    body = ast.parse(stub_text).body
+    type_only: set[str] = {"TypedDict", "Protocol"}
+    classes = [node for node in body if isinstance(node, ast.ClassDef)]
+    changed = True
+    while changed:
+        changed = False
+        for node in classes:
+            if node.name not in type_only and any(_base_name(base) in type_only for base in node.bases):
+                type_only.add(node.name)
+                changed = True
     names: set[str] = set()
-    for node in ast.parse(stub_text).body:
-        if isinstance(node, ast.ClassDef) and not _is_type_only_class(node):
+    for node in body:
+        if isinstance(node, ast.ClassDef) and node.name not in type_only:
             names.add(node.name)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             names.add(node.name)

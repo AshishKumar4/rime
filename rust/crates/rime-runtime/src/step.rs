@@ -68,6 +68,8 @@ pub(crate) struct Slot {
     pub(crate) argument: Option<BufferContract>,
     /// The frame it lives in.
     pub(crate) frame: u64,
+    /// The slot whose bytes it is from the byte that says on, where it is a view of that one ([`Step::within`]).
+    pub(crate) within: Option<(usize, u64)>,
 }
 
 /// Operations that run in one graph: the step's, or one turn of a loop's.
@@ -270,6 +272,36 @@ fn scratch_accesses(views: &[(ScratchView, bool)], slots: &[Slot]) -> Vec<Access
     accesses
 }
 
+/// `accesses`, what each does with a view ([`Step::within`]) done with the slot it is of: of which a write keeps the
+/// rest. What one does with a view and another with the slot it is of, or with another view of it, is one access.
+fn of_whole(accesses: Vec<Access>, slots: &[Slot]) -> Vec<Access> {
+    let of = |access: &Access| slots[access.tensor].within.map(|(of, _)| of);
+    let viewed: Vec<usize> = accesses.iter().filter_map(of).collect();
+    let mut found: Vec<Access> = Vec::with_capacity(accesses.len());
+    for Access { tensor, kind } in accesses {
+        let (tensor, kind) = match (slots[tensor].within, kind) {
+            (Some((of, _)), AccessKind::Write { .. }) => (of, AccessKind::Write { reads: true, all: false }),
+            (Some((of, _)), AccessKind::Read) => (of, AccessKind::Read),
+            (None, kind) => (tensor, kind),
+        };
+        let other = found.iter_mut().find(|other| other.tensor == tensor).filter(|_| viewed.contains(&tensor));
+        let Some(other) = other else {
+            found.push(Access { tensor, kind });
+            continue;
+        };
+        other.kind = match (other.kind, kind) {
+            (AccessKind::Read, AccessKind::Read) => AccessKind::Read,
+            (AccessKind::Write { all, .. }, AccessKind::Read) | (AccessKind::Read, AccessKind::Write { all, .. }) => {
+                AccessKind::Write { reads: true, all }
+            }
+            (AccessKind::Write { reads, all }, AccessKind::Write { reads: more, all: rest }) => {
+                AccessKind::Write { reads: reads || more, all: all || rest }
+            }
+        };
+    }
+    found
+}
+
 fn read(tensor: usize) -> Access {
     Access {
         tensor,
@@ -327,6 +359,7 @@ impl Step {
             argument: None,
             // Usable everywhere, loops included.
             frame: self.id(),
+            within: None,
         });
         self.last_value(tensor.contract())
     }
@@ -347,6 +380,7 @@ impl Step {
             tensor: None,
             argument: Some(contract),
             frame: self.id(),
+            within: None,
         });
         Ok(self.last_value(contract))
     }
@@ -379,6 +413,27 @@ impl Step {
             }
         }
         Ok(Value { contract, ..value })
+    }
+
+    /// The bytes of `value` from its byte `from` on, as a `dtype` array of `dims`: a view, in the memory of `value`,
+    /// which what is launched on it reads and writes there. What an operation does with it counts as done with
+    /// `value`, so that whatever else reads or writes `value` waits for it as it would for `value`, and the memory
+    /// lives as long. It starts where any tensor may ([`rime_graph::ALIGN`]), and lies within `value`.
+    pub fn within(&mut self, value: Value, from: u64, dtype: BufferDType, dims: &[u64]) -> Result<Value, RuntimeError> {
+        let (_, slots) = self.operands(&[value])?;
+        let (contract, bytes) = contract(dtype, dims)?;
+        let whole = &self.slots[slots[0]];
+        let inside = from.checked_add(bytes as u64).is_some_and(|end| end <= whole.bytes);
+        if !inside || !from.is_multiple_of(rime_graph::ALIGN) {
+            let of = whole.bytes;
+            return Err(RuntimeError::Buffers(format!("a view of {bytes} bytes from byte {from} of {of}")));
+        }
+        // A view of a view is one of what that is of.
+        let (of, at) = whole.within.map_or((slots[0], from), |(of, at)| (of, at + from));
+        let frame = self.slots[of].frame;
+        let bytes = bytes as u64;
+        self.slots.push(Slot { bytes, least: bytes, tensor: None, argument: None, frame, within: Some((of, at)) });
+        Ok(self.last_value(contract))
     }
 
     /// A tensor only the step sees. All of it must be written before anything reads it, and a loop that
@@ -607,6 +662,7 @@ impl Step {
                     tensor: None,
                     argument: None,
                     frame: self.id(),
+                    within: None,
                 });
                 *self.network.insert(self.slots.len() - 1)
             }
@@ -874,6 +930,7 @@ impl Step {
             tensor: None,
             argument: None,
             frame,
+            within: None,
         });
         self.slots.len() - 1
     }
@@ -897,6 +954,7 @@ impl Step {
     }
 
     fn push(&mut self, accesses: Vec<Access>, action: Action) {
+        let accesses = of_whole(accesses, &self.slots);
         self.innermost().nodes.push(Node { accesses, action });
     }
 
