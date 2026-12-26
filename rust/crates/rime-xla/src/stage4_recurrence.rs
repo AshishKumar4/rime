@@ -2296,7 +2296,7 @@ mod tests {
         assert_eq!(decoded.encode().unwrap(), plan.backend_config);
         let compiled = compile_planned(&req, &plan);
         assert!(compiled.use_pdl);
-        assert_eq!(compiled.grid_dims, [8, 1, 1]);
+        assert_eq!(compiled.grid_dims, [8, 4, 1]);
         assert!(matches!(compiled.payload, CompiledKernelPayload::Ptx(_)));
         assert_eq!(compiled.arg_bindings.last(), Some(&KernelArgBinding::ScalarU32(2)));
 
@@ -2590,7 +2590,7 @@ mod tests {
         assert!(pool_plan.output_aliases.is_empty());
         let pool_compiled = compile_planned(&pool_req, &pool_plan);
         assert!(pool_compiled.use_pdl);
-        assert_eq!(pool_compiled.grid_dims, [4, 1, 1]);
+        assert_eq!(pool_compiled.grid_dims, [4, 4, 1]);
         assert_eq!(
             &pool_compiled.arg_bindings[pool_compiled.arg_bindings.len() - 2..],
             &[KernelArgBinding::ScalarU32(2), KernelArgBinding::ScalarU32(16)]
@@ -3004,7 +3004,7 @@ mod tests {
         assert_eq!(decoded_act.encode().unwrap(), act_plan.backend_config);
         let act_compiled = compile_planned(&act_step_req, &act_plan);
         assert!(act_compiled.entry_symbol.contains("_act"));
-        assert_eq!(act_compiled.grid_dims, [8, 1, 1]);
+        assert_eq!(act_compiled.grid_dims, [8, 2, 1]);
 
         // Legacy ABI v3 unmasked RecurrentStep RXR4 plans end immediately after `sm_count` with
         // no `has_active` trailer byte; verify both round-trip and legacy decoding.
